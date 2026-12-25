@@ -10,15 +10,15 @@ use alloc::vec::Vec;
 
 use tairix_abi::time::{Duration64, MonotonicClock};
 use tairix_parallel::Serial;
-use tairix_spirv::{Admitted, BindingKind, Stages};
+use tairix_spirv::{Admitted, BindingKind, EntryPoint, Stages};
 
 use crate::{
     level_extent, Allocation, AllocationDesc, Aspects, BindSet, BindSetEntry, BindSetLayout,
-    Buffer, BufferDesc, BufferImageCopy, BufferUsage, BufferView, BufferViewDesc, ComputePipeline,
-    ComputePipelineDesc, Context, ContextDesc, DescriptorType, Device, Error, Fence, Format, Image,
-    ImageDesc, ImageSubresource, ImageView, ImageViewDesc, LayoutBinding, NoThreads, Origin3d,
-    PipelineLayout, PushConstants, Resource, SampleType, Sampler, SamplerDesc, SamplerType,
-    ShaderModule, SoftwareDesc, Submission,
+    Buffer, BufferDesc, BufferImageCopy, BufferUsage, BufferView, BufferViewDesc, CommandBuffer,
+    ComputePipeline, ComputePipelineDesc, Context, ContextDesc, DescriptorType, Device, Error,
+    Fence, Format, Image, ImageDesc, ImageSubresource, ImageView, ImageViewDesc, LayoutBinding,
+    NoThreads, Origin3d, PipelineLayout, PushConstants, Resource, SampleType, Sampler, SamplerDesc,
+    SamplerType, ShaderModule, SoftwareDesc, Submission,
 };
 
 /// A clock that never moves, so no deadline passes however slowly the
@@ -55,10 +55,11 @@ impl SoftwareGpu {
         Ok(Self { device, context })
     }
 
-    /// The longest the device lets a submission run, and how long a wait for
-    /// one waits: the clock never moves, so neither is reached.
-    fn longest(&self) -> Duration64 {
-        self.device.info().limits.max_job_time
+    /// The context every module runs in, and the longest its device lets a
+    /// submission run, which is how long a wait for one waits: the clock never
+    /// moves, so neither is reached.
+    pub(super) fn context(&self) -> (&Context, Duration64) {
+        (&self.context, self.device.info().limits.max_job_time)
     }
 
     /// `module`'s first entry point run over `buffers`, the one at each index
@@ -76,14 +77,9 @@ impl SoftwareGpu {
         buffers: &[&[u32]],
         groups: [u32; 3],
     ) -> Result<Vec<Vec<u32>>, Error> {
-        let dispatched = dispatch(
-            &self.context,
-            module,
-            push,
-            buffers,
-            (groups, self.longest()),
-        )?;
-        dispatched.fence().wait(self.longest())?;
+        let (context, longest) = self.context();
+        let dispatched = dispatch(context, module, push, buffers, (groups, longest))?;
+        dispatched.fence().wait(longest)?;
         dispatched.words()
     }
 
@@ -103,7 +99,8 @@ impl SoftwareGpu {
         given: &[Vec<Given>],
         groups: [u32; 3],
     ) -> Result<Vec<Vec<Held>>, Error> {
-        run_given(&self.context, module, push, given, (groups, self.longest()))
+        let (context, longest) = self.context();
+        run_given(context, module, push, given, (groups, longest))
     }
 }
 
@@ -246,9 +243,18 @@ fn level_regions(desc: &ImageDesc) -> Result<Vec<BufferImageCopy>, Error> {
     Ok(regions)
 }
 
-/// A buffer over memory of its own holding `bytes`.
-fn filled(context: &Context, bytes: &[u8]) -> Result<(Allocation, Buffer), Error> {
-    let size = u64::try_from(bytes.len().max(4)).map_err(|_| Error::Malformed)?;
+/// A buffer over memory of its own holding `bytes`, a word at least.
+pub(super) fn filled(context: &Context, bytes: &[u8]) -> Result<(Allocation, Buffer), Error> {
+    holding(context, bytes, bytes.len().max(4))
+}
+
+/// A buffer of `size` bytes over memory of its own, `bytes` its first.
+pub(super) fn holding(
+    context: &Context,
+    bytes: &[u8],
+    size: usize,
+) -> Result<(Allocation, Buffer), Error> {
+    let size = u64::try_from(size).map_err(|_| Error::Malformed)?;
     let memory = context.allocate(&AllocationDesc {
         size,
         memory_type: 0,
@@ -289,12 +295,11 @@ impl Made {
     fn of(context: &Context, given: &Given) -> Result<Self, Error> {
         Ok(match given {
             Given::Buffer(words) => {
-                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-                let (memory, buffer) = filled(context, &bytes)?;
+                let (memory, buffer) = filled(context, &words_bytes(words))?;
                 Self::Buffer(memory, buffer, words.len())
             }
             Given::TexelBuffer(format, words) => {
-                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let bytes = words_bytes(words);
                 let (memory, buffer) = filled(context, &bytes)?;
                 let view = context.create_buffer_view(
                     &buffer,
@@ -362,13 +367,14 @@ impl Made {
     }
 }
 
-/// The layout binding `binding` of a module's entry point takes, given
+/// The layout binding `binding` of an entry point of `stages` takes, given
 /// `given`'s sample and sampler types.
 fn layout_binding(
     binding: &tairix_spirv::Binding,
     given: &[Given],
+    stages: Stages,
 ) -> Result<LayoutBinding, Error> {
-    if let Some(layout) = LayoutBinding::unsampled(binding, Stages::COMPUTE) {
+    if let Some(layout) = LayoutBinding::unsampled(binding, stages) {
         return Ok(layout);
     }
     let image = given.iter().find_map(|g| match g {
@@ -395,8 +401,166 @@ fn layout_binding(
         kind,
         count: binding.count,
         access: binding.access,
-        stages: Stages::COMPUTE,
+        stages,
     })
+}
+
+/// Descriptors made in a context, the layout of the entry points using them
+/// and the one set they are bound through.
+pub(super) struct Bindings<'a> {
+    given: &'a [Vec<Given>],
+    made: Vec<Vec<Made>>,
+    layout: PipelineLayout,
+    set: BindSet,
+}
+
+impl<'a> Bindings<'a> {
+    /// `given` made in `context` for the entry points `uses` names with the
+    /// stage of each, which take `push_bytes` of push constants.
+    pub(super) fn new(
+        context: &Context,
+        uses: &[(&EntryPoint, Stages)],
+        given: &'a [Vec<Given>],
+        push_bytes: usize,
+    ) -> Result<Self, Error> {
+        let mut bindings: Vec<LayoutBinding> = Vec::new();
+        for (entry, stages) in uses {
+            for binding in entry.bindings() {
+                let at = usize::try_from(binding.binding).map_err(|_| Error::Malformed)?;
+                let wanted =
+                    layout_binding(binding, given.get(at).ok_or(Error::Malformed)?, *stages)?;
+                match bindings
+                    .iter_mut()
+                    .find(|held| held.binding == wanted.binding)
+                {
+                    Some(held) => {
+                        held.access = held.access.with(wanted.access);
+                        held.stages = held.stages.with(wanted.stages);
+                    }
+                    None => bindings.push(wanted),
+                }
+            }
+        }
+        bindings.sort_by_key(|binding| binding.binding);
+        let set_layout = context.create_bind_set_layout(&bindings)?;
+        let push_constants = if push_bytes == 0 {
+            PushConstants::NONE
+        } else {
+            PushConstants {
+                bytes: u32::try_from(push_bytes).map_err(|_| Error::Malformed)?,
+                stages: uses
+                    .iter()
+                    .fold(Stages::NONE, |all, (_, stages)| all.with(*stages)),
+            }
+        };
+        let layout = context.create_pipeline_layout(&[&set_layout], push_constants)?;
+        let made: Vec<Vec<Made>> = given
+            .iter()
+            .map(|descriptors| descriptors.iter().map(|g| Made::of(context, g)).collect())
+            .collect::<Result<_, _>>()?;
+        let resources: Vec<Vec<Resource<'_>>> = made
+            .iter()
+            .map(|descriptors| descriptors.iter().map(Made::resource).collect())
+            .collect::<Result<_, _>>()?;
+        let mut entries = Vec::new();
+        for binding in &bindings {
+            let resources = resources
+                .get(usize::try_from(binding.binding).map_err(|_| Error::Malformed)?)
+                .ok_or(Error::Malformed)?;
+            entries.push(BindSetEntry {
+                binding: binding.binding,
+                resources,
+            });
+        }
+        let set = context.create_bind_set(&set_layout, &entries)?;
+        Ok(Self {
+            given,
+            made,
+            layout,
+            set,
+        })
+    }
+
+    /// The layout of what uses them.
+    pub(super) const fn layout(&self) -> &PipelineLayout {
+        &self.layout
+    }
+
+    /// The set binding them.
+    pub(super) const fn set(&self) -> &BindSet {
+        &self.set
+    }
+
+    /// Each image given texels, with the buffer staging them and where each
+    /// level lies in it.
+    fn staged(
+        &self,
+        mut copy: impl FnMut(&Image, &Buffer, &[BufferImageCopy]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for (made, given) in self.made.iter().flatten().zip(self.given.iter().flatten()) {
+            if let (
+                Made::Image {
+                    image,
+                    staging: Some((_, staging)),
+                    ..
+                },
+                Given::Image(given),
+            ) = (made, given)
+            {
+                copy(image, staging, &level_regions(&given.desc)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The copies filling each image recorded in `commands`.
+    pub(super) fn upload(&self, commands: &mut CommandBuffer) -> Result<(), Error> {
+        self.staged(|image, staging, regions| {
+            commands.copy_buffer_to_image(staging, image, regions)
+        })
+    }
+
+    /// The copies reading each image back recorded in `commands`.
+    pub(super) fn download(&self, commands: &mut CommandBuffer) -> Result<(), Error> {
+        self.staged(|image, staging, regions| {
+            commands.copy_image_to_buffer(image, staging, regions)
+        })
+    }
+
+    /// What each descriptor holds.
+    pub(super) fn held(&self) -> Result<Vec<Vec<Held>>, Error> {
+        self.made
+            .iter()
+            .map(|descriptors| descriptors.iter().map(held).collect())
+            .collect()
+    }
+}
+
+/// `module`'s first entry point.
+pub(super) fn entry(module: &Admitted) -> Result<&EntryPoint, Error> {
+    module.entry_points().first().ok_or(Error::Malformed)
+}
+
+/// `words` as a device takes them, little-endian.
+pub(super) fn words_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// `commands` submitted to `context`'s first queue under `deadline`.
+pub(super) fn submitted(
+    context: &Context,
+    commands: &CommandBuffer,
+    deadline: Duration64,
+) -> Result<Fence, Error> {
+    context
+        .queue(0, 0)?
+        .submit(&Submission {
+            command_buffers: &[commands],
+            waits: &[],
+            signals: &[],
+            deadline,
+        })
+        .map_err(|refused| refused.error)
 }
 
 /// `module`'s first entry point run in `context` over `given`, as
@@ -409,104 +573,23 @@ fn run_given(
     given: &[Vec<Given>],
     (groups, deadline): ([u32; 3], Duration64),
 ) -> Result<Vec<Vec<Held>>, Error> {
-    let entry = module.entry_points().first().ok_or(Error::Malformed)?;
+    let entry = entry(&module)?;
     let name = String::from(entry.name());
-    let mut bindings = Vec::new();
-    for binding in entry.bindings() {
-        let at = usize::try_from(binding.binding).map_err(|_| Error::Malformed)?;
-        bindings.push(layout_binding(
-            binding,
-            given.get(at).ok_or(Error::Malformed)?,
-        )?);
-    }
+    let push = words_bytes(push);
+    let bindings = Bindings::new(context, &[(entry, Stages::COMPUTE)], given, push.len())?;
     let module = context.create_shader_module(module)?;
-    let set_layout = context.create_bind_set_layout(&bindings)?;
-    let push_bytes = u32::try_from(push.len() * 4).map_err(|_| Error::Malformed)?;
-    let push_constants = if push_bytes == 0 {
-        PushConstants::NONE
-    } else {
-        PushConstants {
-            bytes: push_bytes,
-            stages: Stages::COMPUTE,
-        }
-    };
-    let layout = context.create_pipeline_layout(&[&set_layout], push_constants)?;
     let pipeline = context.create_compute_pipeline(&ComputePipelineDesc {
         module: &module,
         entry_point: &name,
-        layout: &layout,
+        layout: bindings.layout(),
         specialization: &[],
     })?;
-    let mut made: Vec<Vec<Made>> = Vec::new();
-    for descriptors in given {
-        made.push(
-            descriptors
-                .iter()
-                .map(|g| Made::of(context, g))
-                .collect::<Result<_, _>>()?,
-        );
-    }
     let mut commands = context.command_buffer();
-    for (descriptors, given) in made.iter().zip(given) {
-        for (made, given) in descriptors.iter().zip(given) {
-            if let (
-                Made::Image {
-                    image,
-                    staging: Some((_, staging)),
-                    ..
-                },
-                Given::Image(given),
-            ) = (made, given)
-            {
-                commands.copy_buffer_to_image(staging, image, &level_regions(&given.desc)?)?;
-            }
-        }
-    }
-    let resources: Vec<Vec<Resource<'_>>> = made
-        .iter()
-        .map(|descriptors| descriptors.iter().map(Made::resource).collect())
-        .collect::<Result<_, _>>()?;
-    let mut entries = Vec::new();
-    for binding in &bindings {
-        let resources = resources
-            .get(usize::try_from(binding.binding).map_err(|_| Error::Malformed)?)
-            .ok_or(Error::Malformed)?;
-        entries.push(BindSetEntry {
-            binding: binding.binding,
-            resources,
-        });
-    }
-    let set = context.create_bind_set(&set_layout, &entries)?;
-    let push_bytes: Vec<u8> = push.iter().flat_map(|word| word.to_le_bytes()).collect();
-    commands.dispatch(&pipeline, &[&set], &push_bytes, groups)?;
-    for (descriptors, given) in made.iter().zip(given) {
-        for (made, given) in descriptors.iter().zip(given) {
-            if let (
-                Made::Image {
-                    image,
-                    staging: Some((_, staging)),
-                    ..
-                },
-                Given::Image(given),
-            ) = (made, given)
-            {
-                commands.copy_image_to_buffer(image, staging, &level_regions(&given.desc)?)?;
-            }
-        }
-    }
-    let fence = context
-        .queue(0, 0)?
-        .submit(&Submission {
-            command_buffers: &[&commands],
-            waits: &[],
-            signals: &[],
-            deadline,
-        })
-        .map_err(|_| Error::Malformed)?;
-    fence.wait(deadline)?;
-    made.iter()
-        .map(|descriptors| descriptors.iter().map(held).collect())
-        .collect()
+    bindings.upload(&mut commands)?;
+    commands.dispatch(&pipeline, &[bindings.set()], &push, groups)?;
+    bindings.download(&mut commands)?;
+    submitted(context, &commands, deadline)?.wait(deadline)?;
+    bindings.held()
 }
 
 /// What `made` holds after a run.
@@ -561,7 +644,7 @@ impl Layouts {
     /// The device's refusal of any step, `Malformed` for a module of no entry
     /// point or a binding no buffer can take.
     pub fn new(context: &Context, module: Admitted, push_bytes: u32) -> Result<Self, Error> {
-        let entry = module.entry_points().first().ok_or(Error::Malformed)?;
+        let entry = entry(&module)?;
         let name = String::from(entry.name());
         let bindings: Vec<LayoutBinding> = entry
             .bindings()
@@ -680,7 +763,7 @@ impl Dispatched {
 /// # Errors
 ///
 /// The device's refusal of any step, `Malformed` for a binding no buffer can
-/// take or a submission refused.
+/// take.
 pub fn dispatch(
     context: &Context,
     module: Admitted,
@@ -699,8 +782,7 @@ pub fn dispatch(
             size,
             memory_type: 0,
         })?;
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        memory.write(0, &bytes)?;
+        memory.write(0, &words_bytes(words))?;
         let buffer = context.create_buffer(
             &memory,
             &BufferDesc {
@@ -714,17 +796,8 @@ pub fn dispatch(
     }
     let given: Vec<(&Buffer, u64)> = made.iter().map(|(buffer, size)| (buffer, *size)).collect();
     let set = layouts.set(context, &given)?;
-    let push: Vec<u8> = push.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut commands = context.command_buffer();
-    commands.dispatch(&pipeline, &[&set], &push, groups)?;
-    let fence = context
-        .queue(0, 0)?
-        .submit(&Submission {
-            command_buffers: &[&commands],
-            waits: &[],
-            signals: &[],
-            deadline,
-        })
-        .map_err(|_| Error::Malformed)?;
+    commands.dispatch(&pipeline, &[&set], &words_bytes(push), groups)?;
+    let fence = submitted(context, &commands, deadline)?;
     Ok(Dispatched { fence, held })
 }

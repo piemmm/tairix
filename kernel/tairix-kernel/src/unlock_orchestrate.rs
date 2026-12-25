@@ -39,6 +39,7 @@ use tairix_caps::CapabilitySet;
 use tairix_crypto::Ed25519PublicKey;
 use tairix_drv_fs_arxfs::{IntegrityLog, Keying, ARXFS};
 use tairix_drv_storage_virtio_blk::VirtioBlk;
+use tairix_kernel_core::memstats::MEM_STATS;
 use tairix_kernel_core::waitq::deadline_for;
 use tairix_kernel_core::{
     park_on_until, wait_now_ns, ConsoleRead, ConsoleWrite, CooperativeYield, DriverLock,
@@ -70,7 +71,7 @@ use crate::shared_block::{DriverStoreService, SharedBlock};
 use crate::system_mount::{
     install_system_mount, register_writable_state, KernelFs, ROOT_VOLUME_HANDLE, SYSTEM_WRITE_SET,
 };
-use crate::transform_cache::{SharedClusterCache, TransformClusterCache};
+use crate::transform_cache::SharedClusterCache;
 use crate::unlock_service::{
     autoload_caps, loader_caps, note, service_caps, set_store_service_task,
     store_endpoint_binder_caps, take_boot, KthreadConsoleRead, UNLOCK_SERVICE, UNLOCK_TASK,
@@ -529,10 +530,14 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
             return None;
         };
         grow_volume(&mut fs, self.audit);
-        let cache =
-            TransformClusterCache::for_volume(ROOT_VOLUME_HANDLE, self.pressure, self.audit)
-                .ok()
-                .and_then(|cache| alloc::boxed::Box::try_new(cache).ok());
+        let cache = SharedClusterCache::for_volume(
+            ROOT_VOLUME_HANDLE,
+            &MEM_STATS,
+            self.pressure,
+            self.audit,
+        )
+        .ok()
+        .and_then(|cache| alloc::boxed::Box::try_new(cache).ok());
         let Some(cache) = cache else {
             note(
                 self.audit,
@@ -681,18 +686,12 @@ fn boot_store<B: Block + 'static>(
 ) -> Result<&'static DriverStoreService<BlockCache<MeteredBlock<B>>>, &'static str> {
     let blk = MeteredBlock::new(blk, BOOT_DISK_DEV, audit);
     let io = blk.io_source();
-    let blk = BlockCache::for_disk(blk, crate::block_cache::BOOT_DISK_OWNER, pressure, audit)
-        .map_err(|err| match err {
+    let owner = crate::block_cache::BOOT_DISK_OWNER;
+    let blk =
+        BlockCache::for_disk(blk, owner, &MEM_STATS, pressure, audit).map_err(|err| match err {
             tairix_abi::DriverError::OutOfMemory => "root-unlock: no memory for the block cache",
             _ => "root-unlock: block device geometry",
         })?;
-    // `None` is a cache classification refused at birth, which admits nothing
-    // and is already audited.
-    if let Some(ledger) = blk.ledger() {
-        tairix_kernel_core::memstats::MEM_STATS
-            .register_ledger(ledger)
-            .map_err(|_| "root-unlock: no memory for the block cache")?;
-    }
     let store = DriverStoreService::new(
         SharedBlock::new(blk).map_err(|_| "root-unlock: block device geometry")?,
         io,
@@ -751,6 +750,8 @@ pub fn finish_unlock<B: Block + 'static>(
     // itself once it can park. This is the one place every port with a
     // storage floor passes through.
     crate::writeback_service::start(ctx, audit);
+    // And the reclaimer, before the first cache it has to shrink.
+    crate::reclaim_service::start(ctx, audit);
 
     let store = boot_store(blk, pressure, audit)?;
 

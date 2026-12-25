@@ -1,8 +1,8 @@
 //! What the V3D states of itself to `lib/gpu`: one memory, the machine's own;
-//! one family that transfers, reaching depth and stencil planes through the
-//! texel moves, and computes; and images, views, texel buffers and samplers
-//! as the compiler and the TMU serve them (`plans/GPU.md` GP9.7). Drawing is
-//! stated as GP9.8 lands.
+//! one family that transfers, computes and draws; images, views, texel
+//! buffers and samplers as the compiler and the TMU serve them, and
+//! attachments as the tile buffer holds them (`plans/GPU.md` GP9.7 and GP9.8
+//! decision 18).
 
 use tairix_abi::{DriverError, Duration64};
 use tairix_gpu::{
@@ -15,10 +15,14 @@ use tairix_spirv::enumerant::Capability;
 use tairix_spirv::Version;
 
 use crate::backend::{DEVICE_ADDRESSES, LARGEST_BLOCK_SLOTS};
+use crate::cl::MAX_TARGETS;
 use crate::csd::MAX_WORKGROUP_COUNT;
+use crate::frame::MAX_FRAME;
 use crate::program::{
-    Threads, LANES, MAX_INVOCATION_BYTES, MAX_WORKGROUP_BYTES, MAX_WORKGROUP_INVOCATIONS,
+    Threads, LANES, MAX_INVOCATION_BYTES, MAX_POINT_SIZE, MAX_VARYINGS, MAX_WORKGROUP_BYTES,
+    MAX_WORKGROUP_INVOCATIONS,
 };
+use crate::target::{ColourForm, DepthForm};
 use crate::texture::{Texture, MAX_ROW_TEXELS};
 
 /// The largest single allocation: the largest power of two whose
@@ -48,11 +52,39 @@ const MAX_BIND_SET_DESCRIPTORS: u32 = 1 << 16;
 /// The most push-constant bytes a pipeline layout holds.
 const MAX_PUSH_CONSTANT_BYTES: u32 = 256;
 
+/// The most attributes a vertex stage is fed, and the most buffers they are
+/// read from, as Mesa's `v3dv` states them.
+pub(crate) const MAX_ATTRIBUTES: usize = 16;
+pub(crate) const MAX_VERTEX_BUFFERS: usize = 16;
+
+/// The largest index the 4.2 reads: it numbers vertices in 24 bits.
+pub(crate) const MAX_DRAW_INDEX: u32 = (1 << 24) - 1;
+
+/// The most indices it reads at once: it counts them in 31 bits.
+pub(crate) const MAX_DRAW_INDICES: u32 = (1 << 31) - 1;
+
+/// The most records an indirect draw reads: each takes streams of its own of
+/// its pass's memory, which its context's limit bounds.
+const MAX_DRAW_RECORDS: u32 = (1 << 16) - 1;
+
+/// The widest line, in pixels, as Mesa's `v3dv` states the 4.2's.
+const MAX_LINE_WIDTH: u32 = 32;
+
+/// The most a sampler filters anisotropically, as the TMU's sampler state
+/// holds it.
+const MAX_ANISOTROPY: u32 = 16;
+
+/// How far a viewport's edges reach either way, as Mesa's `v3dv` states the
+/// 4.2's: twice the widest frame.
+#[expect(clippy::cast_possible_wrap, reason = "four thousand and ninety-six")]
+const VIEWPORT_REACH: i32 = 2 * MAX_FRAME as i32;
+
 /// The shader capabilities the compiler runs, by ascending value: `Shader`
-/// and the `Matrix` it implies, and the images it compiles: 1D images, cube
+/// and the `Matrix` it implies, the images it compiles — 1D images, cube
 /// arrays and texel buffers, gathers at computed offsets, the extended
-/// storage formats, queries, and storage reads naming no format.
-const CAPABILITIES: [Capability; 12] = [
+/// storage formats, queries, and storage reads naming no format — and
+/// derivatives fine or coarse.
+const CAPABILITIES: [Capability; 13] = [
     Capability::MATRIX,
     Capability::SHADER,
     Capability::IMAGE_GATHER_EXTENDED,
@@ -64,6 +96,7 @@ const CAPABILITIES: [Capability; 12] = [
     Capability::IMAGE_BUFFER,
     Capability::STORAGE_IMAGE_EXTENDED_FORMATS,
     Capability::IMAGE_QUERY,
+    Capability::DERIVATIVE_CONTROL,
     Capability::STORAGE_IMAGE_READ_WITHOUT_FORMAT,
 ];
 
@@ -84,11 +117,41 @@ const FILTER_PRECISION_BITS: u32 = 8;
 
 /// What the V3D states `format` can be used for: sampled where the TMU reads
 /// it, filtered where it filters it — a depth both read and compared — read
-/// and written by texel and through
-/// storage texel buffers where the compiler writes its storage format, read
-/// through uniform texel buffers where Mesa's `v3dv` reads a buffer of it —
-/// a colour neither sRGB nor of a shared exponent — and nothing it draws.
+/// and written by texel and through storage texel buffers where the compiler
+/// writes its storage format, read through uniform texel buffers where Mesa's
+/// `v3dv` reads a buffer of it — a colour neither sRGB nor of a shared
+/// exponent — rendered to with one sample or four where the tile buffer holds
+/// it, blended and resolved where it does either, and read as a vertex
+/// attribute where the compiler decodes one.
 fn features(format: Format) -> FormatFeatures {
+    let mut features = sampled(format).with(attached(format));
+    let decoded = format.storage_format().is_some_and(crate::compile::writes);
+    if decoded && format.features().contains(FormatFeatures::VERTEX_INPUT) {
+        features = features.with(FormatFeatures::VERTEX_INPUT);
+    }
+    features
+}
+
+/// What the V3D states a pass can render to `format` as.
+fn attached(format: Format) -> FormatFeatures {
+    if DepthForm::of(format).is_some() {
+        return FormatFeatures::DEPTH_STENCIL.with(FormatFeatures::MULTISAMPLED);
+    }
+    let Some(form) = ColourForm::of(format) else {
+        return FormatFeatures::NONE;
+    };
+    let rendered = FormatFeatures::COLOR_ATTACHMENT.with(FormatFeatures::MULTISAMPLED);
+    if form.blends() {
+        rendered
+            .with(FormatFeatures::BLENDED)
+            .with(FormatFeatures::RESOLVED)
+    } else {
+        rendered
+    }
+}
+
+/// What the V3D states a program can read and write `format` through.
+fn sampled(format: Format) -> FormatFeatures {
     let Some(texture) = Texture::of(format, format.aspects()) else {
         return FormatFeatures::NONE;
     };
@@ -142,7 +205,12 @@ pub fn info(total_ram_bytes: u64, qpus: u32) -> Result<DeviceInfo, DriverError> 
         limits: limits(heap, qpus),
         capabilities: ArrayVec::new(),
         spirv_version: Version::NEWEST,
-        features: Features::BINDING_ARRAYS,
+        features: Features::BINDING_ARRAYS
+            .with(Features::SAMPLER_ANISOTROPY)
+            .with(Features::WIDE_LINES)
+            .with(Features::LARGE_POINTS)
+            .with(Features::FRAGMENT_STORES)
+            .with(Features::DRAW_INDIRECT_FIRST_INSTANCE),
         formats: FormatTable::from_fn(features),
     };
     let filed = CAPABILITIES
@@ -169,9 +237,7 @@ pub fn info(total_ram_bytes: u64, qpus: u32) -> Result<DeviceInfo, DriverError> 
         && info
             .queue_families
             .try_push(QueueFamily {
-                capabilities: QueueCapabilities::TRANSFER
-                    .with(QueueCapabilities::COMPUTE)
-                    .with(QueueCapabilities::DEPTH_STENCIL),
+                capabilities: QueueCapabilities::ALL,
                 queues: 1,
                 granularity: Granularity::TEXEL,
             })
@@ -184,7 +250,13 @@ pub fn info(total_ram_bytes: u64, qpus: u32) -> Result<DeviceInfo, DriverError> 
 }
 
 /// The bounds a GPU of a heap of `heap` bytes and `qpus` puts on what it is
-/// asked: no render pipeline, as none is stated, and samplers isotropic.
+/// asked. An attribute is fetched by its program, so may start, and its
+/// elements lie, any distance on.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "each a small count, or the whole number of pixels a point is"
+)]
 const fn limits(heap: u64, qpus: u32) -> Limits {
     let max_allocation_size = if heap < MAX_ALLOCATION_BYTES {
         heap
@@ -200,7 +272,7 @@ const fn limits(heap: u64, qpus: u32) -> Limits {
         max_image_dimension_2d: MAX_IMAGE_DIMENSION,
         max_image_dimension_3d: MAX_IMAGE_DIMENSION,
         max_image_array_layers: MAX_IMAGE_LAYERS,
-        max_sampler_anisotropy: 1,
+        max_sampler_anisotropy: MAX_ANISOTROPY,
         max_sampler_lod_bias: MAX_SAMPLER_LOD_BIAS,
         sub_texel_precision_bits: FILTER_PRECISION_BITS,
         mipmap_precision_bits: FILTER_PRECISION_BITS,
@@ -226,18 +298,19 @@ const fn limits(heap: u64, qpus: u32) -> Limits {
         max_workgroup_memory: MAX_WORKGROUP_BYTES,
         max_invocation_memory: MAX_INVOCATION_BYTES,
         subgroup_size: LANES,
-        max_vertex_input_attributes: 0,
-        max_vertex_input_bindings: 0,
-        max_vertex_input_attribute_offset: 0,
-        max_vertex_input_binding_stride: 0,
-        max_vertex_output_components: 0,
-        max_fragment_input_components: 0,
-        max_color_attachments: 0,
-        max_viewport_dimensions: [0; 2],
-        viewport_bounds_range: [0; 2],
-        max_point_size: 0,
-        max_line_width: 0,
-        max_draw_indirect_count: 1,
+        max_vertex_input_attributes: MAX_ATTRIBUTES as u32,
+        max_vertex_input_bindings: MAX_VERTEX_BUFFERS as u32,
+        max_vertex_input_attribute_offset: u32::MAX,
+        max_vertex_input_binding_stride: u32::MAX,
+        max_vertex_output_components: MAX_VARYINGS,
+        max_fragment_input_components: MAX_VARYINGS,
+        max_color_attachments: MAX_TARGETS as u32,
+        max_viewport_dimensions: [MAX_FRAME; 2],
+        viewport_bounds_range: [-VIEWPORT_REACH, VIEWPORT_REACH - 1],
+        max_point_size: MAX_POINT_SIZE as u32,
+        max_line_width: MAX_LINE_WIDTH,
+        max_draw_indirect_count: MAX_DRAW_RECORDS,
+        max_draw_index: MAX_DRAW_INDEX,
     }
 }
 
@@ -257,13 +330,16 @@ mod tests {
         );
     }
 
-    /// Each format is stated as the compiler and the TMU serve it: sampled
-    /// where the TMU reads it and filtered where it filters, by texel and
-    /// through texel buffers where the compiler writes it, read through a
-    /// uniform texel buffer but for sRGB and a shared exponent, and nothing
-    /// drawn — each within what any device states of the format.
+    /// Each format is stated as the compiler, the TMU and the tile buffer
+    /// serve it: sampled where the TMU reads it and filtered where it filters,
+    /// by texel and through texel buffers where the compiler writes it, read
+    /// through a uniform texel buffer but for sRGB and a shared exponent,
+    /// rendered to with one sample or four where a tile holds it, blended and
+    /// resolved where its channels are normalised or halves, and read as an
+    /// attribute where the compiler decodes it — each within what any device
+    /// states of the format.
     #[test]
-    fn each_format_is_stated_as_the_compiler_and_the_tmu_serve_it() {
+    fn each_format_is_stated_as_the_v3d_serves_it() {
         use FormatFeatures as F;
         let info = info(1 << 30, 4).expect("stated");
         let stored = F::STORAGE
@@ -272,43 +348,41 @@ mod tests {
             .with(F::TEXEL_BUFFER_READ_WITHOUT_FORMAT);
         let read = F::SAMPLED.with(F::UNIFORM_TEXEL_BUFFER);
         let filtered = F::SAMPLED.with(F::FILTERED);
+        let drawn = F::COLOR_ATTACHMENT.with(F::MULTISAMPLED);
+        let blended = drawn.with(F::BLENDED).with(F::RESOLVED);
+        let depth = F::SAMPLED.with(F::DEPTH_STENCIL).with(F::MULTISAMPLED);
+        let fed = read.with(stored).with(F::VERTEX_INPUT);
         for (format, stated) in [
-            (Format::R32Uint, read.with(stored)),
-            (Format::R32Float, read.with(stored)),
-            (Format::Rgba8Unorm, read.with(stored).with(F::FILTERED)),
-            (Format::Rgb10A2Unorm, read.with(stored).with(F::FILTERED)),
-            (Format::Rg11B10Float, read.with(stored).with(F::FILTERED)),
-            (Format::Bgra8Unorm, read.with(F::FILTERED)),
-            (Format::Rgba8UnormSrgb, filtered),
+            (Format::R32Uint, fed.with(drawn)),
+            (Format::R32Float, fed.with(drawn)),
+            (Format::Rgba8Unorm, fed.with(F::FILTERED).with(blended)),
+            (Format::Rgb10A2Unorm, fed.with(F::FILTERED).with(blended)),
+            (Format::Rgba16Snorm, fed.with(F::FILTERED)),
+            (Format::Rg11B10Float, fed.with(F::FILTERED).with(blended)),
+            (Format::Bgra8Unorm, read.with(F::FILTERED).with(blended)),
+            (Format::Rgba8UnormSrgb, filtered.with(blended)),
             (Format::Rgb9E5Float, filtered),
-            (Format::Depth16Unorm, F::SAMPLED),
-            (Format::Depth32Float, F::SAMPLED),
-            (Format::Depth24PlusStencil8, F::SAMPLED),
+            (Format::Depth16Unorm, depth),
+            (Format::Depth32Float, depth),
+            (Format::Depth24PlusStencil8, depth),
             (Format::Stencil8, F::NONE),
             (Format::Depth32FloatStencil8, F::NONE),
         ] {
             assert_eq!(info.formats.get(format), stated, "{format:?}");
         }
-        let drawn = F::COLOR_ATTACHMENT
-            .with(F::DEPTH_STENCIL)
-            .with(F::MULTISAMPLED)
-            .with(F::BLENDED)
-            .with(F::RESOLVED)
-            .with(F::VERTEX_INPUT)
-            .with(F::STORAGE_WRITE_WITHOUT_FORMAT)
-            .with(F::TEXEL_BUFFER_WRITE_WITHOUT_FORMAT);
+        let unstated = F::STORAGE_WRITE_WITHOUT_FORMAT.with(F::TEXEL_BUFFER_WRITE_WITHOUT_FORMAT);
         for format in Format::ALL {
             let stated = info.formats.get(format);
             assert!(format.features().contains(stated), "{format:?}");
-            assert!(!stated.intersects(drawn), "{format:?}");
+            assert!(!stated.intersects(unstated), "{format:?}");
         }
     }
 
     /// The capabilities are stated in ascending order, each one the
-    /// validator admits, and the images' limits and the filter's precision as
-    /// Mesa's `v3dv` states the 4.2's, its samplers isotropic.
+    /// validator admits, and the images', samplers' and draws' limits and the
+    /// filter's precision as Mesa's `v3dv` states the 4.2's.
     #[test]
-    fn the_capabilities_and_image_limits_are_the_4_2_s() {
+    fn the_capabilities_and_limits_are_the_4_2_s() {
         let info = info(1 << 30, 4).expect("stated");
         assert!(info
             .capabilities
@@ -329,8 +403,20 @@ mod tests {
             ],
             [4096, 4096, 4096, 2048]
         );
-        assert_eq!(limits.max_sampler_anisotropy, 1);
-        assert!(!info.features.contains(Features::SAMPLER_ANISOTROPY));
+        assert_eq!(limits.max_sampler_anisotropy, 16);
+        assert!(info.features.contains(Features::SAMPLER_ANISOTROPY));
+        assert_eq!(
+            (limits.max_color_attachments, limits.max_point_size),
+            (4, 512)
+        );
+        assert_eq!(limits.viewport_bounds_range, [-8192, 8191]);
+        assert_eq!(limits.max_draw_index, 0x00ff_ffff);
+        assert!(!info.features.intersects(
+            Features::VERTEX_STORES
+                .with(Features::DUAL_SOURCE_BLEND)
+                .with(Features::LOGIC_OP)
+                .with(Features::DEPTH_CLAMP)
+        ));
         assert_eq!(limits.max_sampler_lod_bias, 14);
         assert!(limits.max_sampler_lod_bias <= tairix_gpu::MAX_LOD_BIAS);
         assert_eq!(
@@ -344,21 +430,16 @@ mod tests {
         assert_eq!(limits.max_storage_image_bytes, limits.max_allocation_size);
     }
 
-    /// The one family transfers and computes, its workgroups as large as the
+    /// The one family runs every kind of work, its workgroups as large as the
     /// core's QPUs hold.
     #[test]
-    fn the_one_family_transfers_and_computes_within_what_the_qpus_hold() {
+    fn the_one_family_runs_everything_within_what_the_qpus_hold() {
         for qpus in [4, 8] {
             let info = info(1 << 30, qpus).expect("stated");
             let [family] = info.queue_families.as_slice() else {
                 panic!("one family");
             };
-            assert_eq!(
-                family.capabilities,
-                QueueCapabilities::TRANSFER
-                    .with(QueueCapabilities::COMPUTE)
-                    .with(QueueCapabilities::DEPTH_STENCIL)
-            );
+            assert_eq!(family.capabilities, QueueCapabilities::ALL);
             let invocations = max_workgroup_invocations(qpus);
             assert_eq!(info.limits.max_workgroup_invocations, invocations);
             assert_eq!(info.limits.max_workgroup_size, [invocations; 3]);

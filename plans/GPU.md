@@ -86,8 +86,14 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.7.4 | The compiler's image operations: the IR carrying an image's declared shape; each operation a TMU sequence configured from the uniform stream, its state written beside the stream at dispatch; sizes from the stream; a texel pointer's atomic in general memory; reads, writes and atomics past a view answered as the software device answers them; admission of texture accesses; compiled programs on the QPU model held to the software device | done |
 | GP9.7.5 | Copies and clears: buffer–image and image–image copies and clears as dispatches of pinned programs through the TMU, any region of any layout, compiled as the driver starts and carved into each context with its arena; images, views, texel buffers and samplers stated; `gpucheck`'s image work held to the software device on the GPU model | done |
 | GP9.7.6 | The Pi 4 run: `gpucheck`'s image work on a Pi 4 — images through every tiling, every format sampled, every depth compared, samples filtered within the precision the V3D states, and the corpus's lookups — and the model's reading of the layouts and the TMU the run confirms | done |
-| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | planned |
-| GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs | planned |
+| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | in progress |
+| GP9.8.1 | The drawing packets and records: primitive lists, the fixed-function state, the shader state and attribute records, tiles sized by targets, samples and pixel, and the tile buffer's loads and stores of every format, placed as Mesa's packet table places them | done |
+| GP9.8.2 | The vertex, coordinate and fragment stages compiled and admitted: attributes fetched through the TMU, varyings loaded in the fragment stage's order, levels from a quad's derivatives, discards, coverage, depth and colour written to the tile buffer; the QPU model running vertex batches over the VPM and fragment quads over the tile buffer | done |
+| GP9.8.3 | The GPU model's binner and renderer: the drawing packets and records read back from memory, primitives covered, tested and blended by `lib/raster`, every format loaded and stored where its layout places it | done |
+| GP9.8.4 | Render pipelines and passes: a pipeline's memory charged as it is made, a pass's memory kept by its context and charged at submission, the binner's memory grown as it asks, draws direct and indirect, the V3D's drawing stated | done |
+| GP9.8.5 | Four-sample images: stated, moved by copies and clears over their doubled levels, drawn into and resolved | done |
+| GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | blocked: needs a run on a Pi 4 |
+| GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a lookup or the tile returns read by the operation wanting it, not unpacked first by one of its own | planned |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
@@ -438,15 +444,19 @@ device has not stated.
   finds a validator invariant broken refuses the module rather than trusting it.
 - **Robustness is one semantics on every backend**: a buffer access past the
   bound range reads zero and writes nothing; an access through an index past
-  its level of any other memory — push constants, private, function and
-  workgroup variables, the stage interface — and a dynamic component past its
-  vector read zero and write nothing; an image access past the view's extent,
-  levels or layers reads zero in every channel the format holds and one for an
-  alpha it lacks, and writes nothing; a vertex attribute past its buffer reads
-  zero with a missing alpha one, and an index past its buffer reads zero.
-  Venus requires the host's second robustness level and guards the rest with
-  `lib/spirv`'s guard pass; V3D's lowering injects both (`plans/SHADER.md`
-  SH6).
+  its level of any memory — a buffer's own arrays, matrices and vectors, push
+  constants, private, function and workgroup variables, the stage interface —
+  and a dynamic component past its vector read zero and write nothing; an image
+  access past the view's extent, levels or layers reads zero in every channel the
+  format holds and one for an alpha it lacks, and writes nothing, and its size at
+  a level past those is zero; a vertex attribute past its buffer reads
+  zero with a missing alpha one, and an index a draw's record takes from past
+  its buffer reads zero. A direct draw past its indices is refused at
+  submission, as every range a command itself names is: hosts that keep the
+  rule for a record break it there (lavapipe draws the primitives before the
+  end and drops the rest). Venus requires the host's second robustness level
+  and guards the rest with `lib/spirv`'s guard pass; V3D's lowering injects
+  both (`plans/SHADER.md` SH6).
 
 ### 1.3 The software backend
 
@@ -560,20 +570,22 @@ device has not stated.
 - **Every value is defined.** Arithmetic wraps; division by zero gives zero and
   `MIN / -1` gives `MIN`; a shift by the width or more gives zero; a dynamic
   component index past its vector reads zero and writes nothing; float to
-  integer saturates and a `NaN` is zero; `OpUndef`, an undefined shuffle
+  integer saturates and a `NaN` is zero, a normalised pack's as a stored texel's
+  channel's; `OpUndef`, an undefined shuffle
   component, an uninitialised variable, workgroup memory and an unwritten
   output read as zero; subgroup operations fold in active lanes only, and an
   index naming an inactive or absent lane reads zero; a sampling reaches the
   interpreter only through a sampler of a type its layout states takes it
-  (§1.1); `OpUnreachable` ends its lane. A participant clears the registers it runs in before each piece of a
-  job, so nothing of another context is ever read. Stores, atomics and image writes are
-  made for active lanes only, never for a helper. Lowering, interpretation and
-  the fixed-function stages are total over every bit pattern: no input panics
-  them.
+  (§1.1); `OpUnreachable` returns nought from its function. A participant clears
+  the registers it runs in before each piece of a job, so nothing of another
+  context is ever read. Stores, atomics and image writes are made for active
+  lanes only, never for a helper. Lowering, interpretation and the
+  fixed-function stages are total over every bit pattern: no input panics them.
 - **Memory is robust** (§1.2): a pointer is a memory object — a binding's
-  range, a variable — and an offset; every access is checked whole, scalar by
-  scalar, against the object's extent, whatever its indexes said, and an
-  invalid pointer stays invalid. `OpArrayLength` saturates at zero.
+  range, a variable — and an offset; an index past the level it steps through
+  makes it invalid, every access is checked whole, scalar by scalar, against the
+  object's extent, and an invalid pointer stays invalid. `OpArrayLength`
+  saturates at zero.
 - **Bounded and contained.** A job counts the work it does — the words each
   instruction, edge copy, tile start and frontier scan touches over its lanes,
   what locking and resolving a dispatch costs, samples, primitives, bytes — on
@@ -1014,7 +1026,9 @@ GP5's pieces, in the order they land:
     it defined — an `OpUndef` its null, every private, workgroup and function
     variable without an initializer given its null — so the host compiler
     receives no specialization to re-evaluate and no undefined value to
-    resolve its own way.
+    resolve its own way. Nor is it left anything to assume: the guard pass (SH6)
+    writes out the integer operations SPIR-V and Vulkan give no answer to,
+    withdraws what the module promises of itself, and starts every output.
   - **What a program reads past its bindings or before it wrote it** has the
     software device's one meaning on the host, so the host must offer both:
     `robustBufferAccess` with `robustBufferAccess2`, a binding's size a whole
@@ -1303,8 +1317,8 @@ settled decisions:
 **GP9.1 — the QPU instruction set.** `drivers/display/v3d`'s `qpu` models a
 V3D 4.2 instruction as the hardware holds one: an ALU instruction's add and
 multiply operations, each with its destination, its output pack and its
-operands — an accumulator, or the register file through the instruction's
-two read addresses, the second of which a signal may make one of the 48 small
+operands — an accumulator, or the register file through the instruction's two
+read addresses, the second of which a signal may make one of the 48 small
 immediates — with each operand's input unpack; the condition flags, or the
 destination of a signal that writes one; the signals, one of the 4.2 map's
 combinations; and a branch's condition, flag-mask selection, its destination
@@ -1316,23 +1330,22 @@ does not define; a destination an operation does not take, or of a kind its
 encoding does not hold; and a field the instruction does not read holding
 other than zero. Mesa's table also names `fxcd` with mux A 1 or 2 and `fycd`
 with 5 or 6, but never packs them and tells them from 0 and 4 by nothing, so
-no canonical model can hold them: they are refused until the Pi says what
-they change (GP9.8). The VPM loads write only the register file — `ldvpmp`
-among them, as Mesa's packer requires — the magic bit naming the output
-segment for the loads that have one. Encoding refuses a model no word
-encodes, and a model is canonical: a field the operation does not read holds
-its fixed value, so every word that decodes encodes back to itself and every
-model that encodes decodes back to itself, but that a pair told apart only by
-its operands' order — `fadd` and `faddnf`, `fmin` and `fmax`, the operations
-`AddOp::reorders_operands` names — comes back with its operands in the order
-the encoding requires; the forms no order gives, `faddnf` and `fmax` of two
-operands of equal order, are refused. One table places every operation in the
-encoding, and both directions read it. An instruction is shown in Mesa's
-notation — which is how the encoding is held to Mesa's disassembler vectors —
-but that every signal shows, where Mesa's omits `ucb` and `rot`; opcode 187
-with mux B and A 2 is `iid`, which Mesa's compiler emits and its decoder,
-giving 3.3's `vdwwt` no last version, shows as `vdwwt`; and magic address 44
-is `tmuhscm`, which Mesa misspells.
+no canonical model can hold them: they are refused, as no program needs them.
+The VPM loads write only the register file — `ldvpmp` among them, as Mesa's
+packer requires — the magic bit naming the output segment for the loads that
+have one. Encoding refuses a model no word encodes, and a model is canonical:
+a field the operation does not read holds its fixed value, so every word that
+decodes encodes back to itself and every model that encodes decodes back to
+itself, but that a pair told apart only by its operands' order — `fadd` and
+`faddnf`, `fmin` and `fmax`, the operations `AddOp::reorders_operands` names —
+comes back with its operands in the order the encoding requires; the forms no
+order gives, `faddnf` and `fmax` of two operands of equal order, are refused.
+One table places every operation in the encoding, and both directions read it.
+An instruction is shown in Mesa's notation — which is how the encoding is held
+to Mesa's disassembler vectors — but that every signal shows, where Mesa's
+omits `ucb` and `rot`; opcode 187 with mux B and A 2 is `iid`, which Mesa's
+compiler emits and its decoder, giving 3.3's `vdwwt` no last version, shows as
+`vdwwt`; and magic address 44 is `tmuhscm`, which Mesa misspells.
 
 **GP9.2 — the shared lowering front end.** `lib/shaderir` holds the IR every
 GPU back end lowers from and `lower`, which lowers an admitted entry point into
@@ -1370,9 +1383,8 @@ with `Lanes::OneWorkgroup` only where the workgroup's size is a multiple of
 sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
 
 1. **The V3D declares `Shader` alone** until GP9.9 and GP9.10 add theirs, and
-   the compiler refuses by name an image operation it does not run: a level
-   from a quad's derivatives, which waits for GP9.8, and a write of an image
-   declaring no format (GP9.7 decision 15).
+   the compiler refuses by name an image operation it does not run: a write of
+   an image declaring no format (GP9.7 decision 15).
 2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
    zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
    are a comparison and a selection, a float converted to an integer
@@ -1783,13 +1795,11 @@ dispatches through `lib/gpu`, each dispatch run as compute shader dispatcher
    malformed, a missing entry point, and otherwise unsupported.
 4. **A pipeline's memory is charged before any is carved** — each carve's
    whole pages and the tables the host keeps for it, through `Keep::charge`.
-   `Hardware::render` takes no `Keep` while no device keeps memory a
-   context's limit measures for a render pipeline; GP9.8 adds it with the
-   V3D's. Beside the `Read` carve, a program taking either has one `ReadWrite` carve:
-   workgroup memory for each of the slots a job's workgroups take
-   (decision 6), then a thread's scratch for each of the four thread indices
-   of every QPU. Each
-   part starts a cache line of its own, and a part the program does not take
+   Beside the `Read` carve, a program taking either has one `ReadWrite` carve:
+   workgroup memory for each of the slots a job's workgroups take (decision
+   6), then a thread's scratch for each of the four thread indices of every
+   QPU. Each part starts a cache line of its own, what the QPU fetches past a
+   program or a stream before the next, and a part the program does not take
    is named by the context's discard line.
 5. **Packing.** A workgroup of fewer than sixteen invocations shares a batch
    with the others of its supergroup, `16 / size` of them; a larger one takes
@@ -1809,16 +1819,16 @@ dispatches through `lib/gpu`, each dispatch run as compute shader dispatcher
    The payload numbers a workgroup only by its place in its supergroup,
    which supergroups held at once share, so no slot follows from it (D2144).
    A job starts only once the last is answered, so no two share a slot.
-7. **A dispatch's jobs.** Its push constants, each binding's address and
-   range — its descriptor found by `PipelineStage::first_descriptor`, the
-   numbering `Sets::resource` reads — and its workgroup counts are written
-   into the stream under one lock before its first job. A job writes the CSD's queued configuration from its
-   second word to its seventh, then its first, which queues it, and is
-   answered by its interrupt. What a job wrote is cleaned — the TMU's write
-   combiner, then the L2T — before anything runs after it or it is answered,
-   and read past a read barrier. An indirect dispatch's counts are read once
-   the jobs before it are cleaned: none runs no job, and one past 65535 loses
-   the context as a fault. Every job's floats propagate NaNs.
+7. **A dispatch's jobs.** Its push constants, each binding's address and range
+   — its descriptor found by `PipelineStage::first_descriptor`, the numbering
+   `Sets::resource` reads — and its workgroup counts are written into the
+   stream under one lock before its first job. A job writes the CSD's queued
+   configuration from its second word to its seventh, then its first, which
+   queues it, and is answered by its interrupt. What a job wrote is cleaned —
+   the TMU's write combiner, then the L2T — before anything runs after it or
+   it is answered, and read past a read barrier. An indirect dispatch's counts
+   are read once the jobs before it are cleaned: none runs no job, and one
+   past 65535 loses the context as a fault. Every job's floats propagate NaNs.
 8. **Atomics are the TMU's.** Each atomic on a buffer or workgroup word is
    one TMU operation — add, exchange, compare-exchange, the signed and
    unsigned minimum and maximum, and, or, xor — its comparand written before
@@ -1888,13 +1898,13 @@ decisions:
    image holds each level at twice its width and height, its first level UIF.
 2. **Copies and clears are dispatches.** The tile buffer stores each tile
    where the frame's own tile grid puts it, so it copies a subresource only
-   whole and from its origin, which is all Mesa's driver uses it for; Mesa
-   draws every other region, and the V3D draws nothing until GP9.8. Each copy
-   and clear is a dispatch of a pinned program (`lib/shaders`) moving texels
-   through the TMU, which reads and writes every layout itself, so every
-   region of every layout takes one path. A texel moves as the unsigned
-   integer format of its size, so a copy is bit for bit, and a stencil written
-   beside a depth rewrites its texel with the depth's bits kept.
+   whole and from its origin, which is all Mesa's driver uses it for, and Mesa
+   draws every other region. Each copy and clear is a dispatch of a pinned
+   program (`lib/shaders`) moving texels through the TMU, which reads and
+   writes every layout itself, so every region of every layout takes one path.
+   A texel moves as the unsigned integer format of its size, so a copy is bit
+   for bit, and a stencil written beside a depth rewrites its texel with the
+   depth's bits kept.
 3. **The pinned programs are compiled once**, as the driver starts,
    through one worker of its compile sandbox, and admitted as any program
    is; a driver whose moves will not compile does not open. Each is laid out
@@ -1949,17 +1959,16 @@ decisions:
     a buffer's choice takes, each lane keeping the answer of its own: the
     configuration word naming the state is a uniform. A write is issued only
     by the lanes naming the descriptor it is issued for.
-11. **Compute samples at a level.** A sample without one, or a query of
-    one, reads derivatives across a quad no compute invocation has, so it
-    waits for GP9.8. A sample
-    given derivatives takes its level from them in the shader, isotropically,
-    as the software device does: the V3D states no anisotropy until GP9.8.
+11. **Compute samples at a level.** A sample without one, or a query of one,
+    reads derivatives across a quad, which only a fragment stage has (GP9.8
+    decision 7). A sample given derivatives takes its level from them in the
+    shader, isotropically.
 12. **A texel buffer is a raster 1D texture** whose 28-bit width the state's
     width and height fields split, read and written through the TMU as an
     image is.
 13. **The model's TMU is Mesa's reading of a lookup.** One to three
-    configuration words come by `wrtmuc`: P0 the texture state's address and
-    a mask of the channels returned, P1 the sampler state's and the 32-bit
+    configuration words come by `wrtmuc`: P0 the texture state's address and a
+    mask of the channels returned, P1 the sampler state's and the 32-bit
     return, P2 offsets and a gather. The coordinate registers are written in
     any order before the write that issues the lookup: `tmusf` a fetch, or a
     texel written of exactly its own words of data before it, at integer
@@ -1969,24 +1978,24 @@ decisions:
     sample's level of detail is its level and the sampler's bias, held to the
     sampler's range, and a lookup whose coordinates count texels — of one
     level, as `lib/gpu` binds one — at a level of zero; a texel's channels
-    decode as its type holds them, sRGB made linear and a depth type's as
-    the 4.2 reads it (decision 25), and a border replaces them before the
-    swizzle as a texel does; a comparison compares the reference with the
-    depth as its type reads it, as the Pi 4 compares (decision 25), and a
-    fixed-point depth's reference outside `0..=1`, which no run has
-    measured, faults; a
+    decode as its type holds them, sRGB made linear and a depth type's as the
+    4.2 reads it (decision 25), and a border replaces them before the swizzle
+    as a texel does; a comparison compares the reference with the depth as its
+    type reads it, as the Pi 4 compares (decision 25), and a fixed-point
+    depth's reference outside `0..=1`, which no run has measured, faults; a
     gather returns the swizzled channel of its footprint in raster order. The
     TMU finds each level where `layout::Chain` lays it from the state's first,
     and texels are picked by `tairix_gpu::addressing`, as the software device
-    picks them. Where Mesa's reading is silent the model faults: an implicit
-    level, a 16-bit return, a sampler for a fetch, a coordinate written twice
-    or not by every issuing lane, a fetch or write past its texture, a state
-    whose levels lie elsewhere, a lookup left unissued at a thread switch. A
-    thread's writes toward one access, the issuing write included, fit its
-    share of the TMU's sixteen input slots, which a compiled lookup's thread
-    count leaves room for. The model filters exactly; the V3D states Mesa's
-    eight bits of a texel and of a level for its filter's weights (decision
-    24), and GP9.7.6's run holds the hardware's filtering to them.
+    picks them. Where Mesa's reading is silent the model faults: a level left
+    to its quad outside a fragment stage, a 16-bit return, a sampler for a
+    fetch, a coordinate written twice or not by every issuing lane, a fetch or
+    write past its texture, a state whose levels lie elsewhere, a lookup left
+    unissued at a thread switch. A thread's writes toward one access, the
+    issuing write included, fit its share of the TMU's sixteen input slots,
+    which a compiled lookup's thread count leaves room for. The model filters
+    exactly; the V3D states Mesa's eight bits of a texel and of a level for
+    its filter's weights (decision 24), and GP9.7.6's run holds the hardware's
+    filtering to them.
 
 14. **A computed gather offset is held to the offsets every device takes**,
     `tairix_spirv::TEXEL_OFFSETS`, -8 to 7, which the validator holds a
@@ -2021,21 +2030,20 @@ decisions:
     whose buffer rows lie further apart is cut into whole slices, else rows
     of a slice, each piece a dispatch from a base of its own, so no state
     reaches past the region it moves.
-19. **No four-sample image is moved before GP9.8**, which states them: a
-    move refuses one, and GP9.8 moves their doubled levels, where decision
-    7 places each sample.
-20. **The V3D states what the compiler and the TMU serve.** Every format
-    the TMU reads is sampled; filtered where Mesa's `v3dv` table filters
-    its type — a depth's read and compared types both — never an integer, a
-    32-bit float or a depth; read and written
-    by texel and through storage texel buffers, naming its format or none,
-    where the compiler writes its storage format; read through uniform
-    texel buffers but for sRGB and a shared exponent, as `v3dv` reads a
-    buffer; and drawn into by nothing. Images take 4096 texels an axis and
-    2048 layers, as `v3dv` states the 4.2's; texel buffers 2<sup>28</sup> − 1
-    texels, the state's; a storage image an allocation; samplers are
-    isotropic, biased up to 14 levels as `v3dv` states. Its family transfers
-    depth and stencil planes, which the moves reach.
+19. **A four-sample image moves over its doubled levels**, where decision 7
+    places each sample: a copy's region or a clear's level is moved as the
+    texels twice as wide and tall that hold its samples.
+20. **The V3D states what the compiler and the TMU serve.** Every format the
+    TMU reads is sampled; filtered where Mesa's `v3dv` table filters its type
+    — a depth's read and compared types both — never an integer, a 32-bit
+    float or a depth; read and written by texel and through storage texel
+    buffers, naming its format or none, where the compiler writes its storage
+    format; read through uniform texel buffers but for sRGB and a shared
+    exponent, as `v3dv` reads a buffer; what is drawn into is GP9.8 decision
+    18's. Images take 4096 texels an axis and 2048 layers, as `v3dv` states
+    the 4.2's; texel buffers 2<sup>28</sup> − 1 texels, the state's; a storage
+    image an allocation; samplers are biased up to 14 levels as `v3dv` states.
+    Its family transfers depth and stencil planes, which the moves reach.
 21. **A clear's texel is `lib/gpu`'s.** `ClearValue::texel` encodes a value
     as a copy of its plane holds it, the software device's own encoding, so
     a clear writes the texel the software device writes. The V3D's own
@@ -2121,6 +2129,216 @@ computed; the texture types, swizzles and the two states' fields are read
 from it too, and GP9.7.2's tests hold the packing to Mesa's own packer. A
 lookup's protocol is read from Mesa's compiler. GP9.7.6's run on the Pi holds
 each to the TMU as far as decision 23 lets a run see it.
+
+**GP9.8 — drawing.** The V3D serves render pipelines and their passes through
+`lib/gpu`, each pass one frame its binner bins and its renderer renders. Its
+settled decisions:
+
+1. **A pass is one frame, rendered where its area lies.** The frame is its
+   targets' extent; its draws are binned once and rendered in order over the
+   supertiles its area meets, each tile loaded from every target the pass
+   keeps, drawn and stored whole. The tile buffer's form of each format it
+   renders holds the format's every value, so a tile's pixels outside the area
+   are stored as they were loaded.
+2. **A program fetches its vertices.** An attribute is loaded through the TMU
+   as a storage buffer's words are, from the element its lane names, held to
+   the last its buffer holds whole: a lane past it loads from a line of zeros
+   the GPU only reads, so the attribute decodes to zeros with a missing alpha
+   of one. An element no wider than its channels' alignment promises is loaded
+   as the words holding its first and last byte, and shifted. The 4.2's own
+   fetch bounds an index in a way Mesa's reading leaves open, and this one is
+   exact. The hardware is given the one attribute it must have (Broadcom's
+   GFXH-930), which no program reads.
+3. **A program numbers its vertices and instances.** The hardware counts both
+   from nought, and the stream carries what each is added to, so both wrap in
+   32 bits as every device's do. The hardware's own count of vertices and
+   indices is 24 bits: `Limits::max_draw_index` states the largest index a
+   draw reads and one less than the most vertices a draw of no indices makes,
+   refused past it at submission, or for a record as the draw runs. An index
+   in a buffer past it names some other vertex, held to its buffers as any is.
+   A draw's indices are counted in 31 bits, more than any buffer of the V3D's
+   holds: a record of more loses its context.
+4. **The hardware is given no index past its buffer**: a Pi 4 reads no nought
+   there, whatever size the index buffer's packet carries. Only a record can
+   name one (§1.2), and the CPU reads every record (decision 15), so one
+   running past its buffer is drawn from a list of its own: the indices held
+   of it, then noughts. A primitive of two noughts has two corners alike and
+   covers nothing, so one nought serves every topology but points, and a count
+   however wild costs no more than the buffer it names. The list is copied as
+   the pass is written, into blocks each no smaller than those before it
+   together, charged as they are made and gone by the context's next pass, and
+   the watchdog ends the copy as it ends the pass's writing. A record within
+   its buffer, as an honest one is, costs a comparison. The model counts an
+   index read past its buffer as a rule broken.
+5. **Three programs, compiled in turn by a pipeline's one worker.** The
+   fragment stage's is first and names the components of its inputs it reads,
+   in order; the vertex stage's writes those alone; and the coordinate
+   stage's, which the binner runs, is the vertex stage with every output but
+   its position and point size dropped. `lib/shaderir` drops an output and all
+   that only it needs (`Shader::keep_outputs`). A pipeline with no fragment
+   stage runs a pinned one that writes nothing, compiled for it as its own
+   would be. The draw that averages samples (decision 12) is the driver's own,
+   compiled once with the texel moves and laid after them in each context's
+   carve.
+6. **A fragment loads its varyings as it starts**, each component once in the
+   order its program names them, since the hardware hands them out in turn:
+   interpolated with the pixel centre's W, or the centroid's, or without one,
+   or the first vertex's. A point's place on its square is two more the
+   hardware makes.
+7. **A quad computes together where a derivative asks.** A program taking a
+   derivative, a sample's implicit level or a level's query runs its loads,
+   samples and branches for its quads' helper lanes too, by the TMU's per-quad
+   mask and the branch's quad vote, so each derivative subtracts values its
+   own quad computed; a store, atomic or image write is made by covered lanes
+   alone, a helper reading nought back, from an atomic load too. A program
+   taking none runs no helper. Every derivative is the hardware's, taken per
+   row and column. A sample's implicit level, its bias, its anisotropic
+   footprint and a level's query are the TMU's; one given derivatives takes
+   its level from them isotropically, whatever its sampler. What a footprint
+   covers is one rule (`tairix_gpu::addressing::Footprint`): an anisotropic
+   sample averages as many places along its longer side as it is times as long
+   as its shorter, up to its sampler's and to the texels it covers, each at
+   the level that share of the side covers a texel of. The software device
+   averages by it too, and a level's query answers the level a sample reads,
+   held to the view's levels.
+8. **Depth and stencil are tested where the seam says.** A program that cannot
+   change a sample's fate — no discard, no written depth, sample mask or
+   coverage from alpha, no store — or that declares early tests leaves both to
+   the hardware, which makes them before it runs; so does one that only
+   narrows its coverage where the tests change nothing held. Any other writes
+   its depth to the tile buffer itself, its own or the rasteriser's, once its
+   coverage is final, which makes both tests then; so does one reading its
+   coverage as an input where a pixel holds four samples, since the tests
+   would narrow what it reads, and one writing no colour, as a fragment must
+   write something. One declaring early tests writes the tile buffer its
+   colours alone, or nothing, and discards them alone.
+9. **The early depth buffer hides only what the tests would drop.** It holds a
+   bound on each quad's depths, the farthest of a frame going nearer or the
+   nearest of one going farther, and drops ahead of shading what lies past it.
+   The frame goes the way of its first draw to use it whose comparison goes
+   one. A draw uses it where its depth is tested before its program runs, by a
+   comparison passing at most the depth held and those to one side of it,
+   where no stencil held would change for a sample it hides, and only while no
+   draw has moved depths the other way. A draw going neither way — `Equal`,
+   `Never` — may be hidden by it but never gives it depths, which would be a
+   failing fragment's. It is off for a frame without depth and for one loading
+   depth of odd size or four 16-bit samples (Broadcom's GFXH-1918).
+10. **Coverage is the software device's.** Coverage from alpha is its count of
+    lowest samples, a written sample mask narrows it, and the pipeline's mask
+    is the hardware's, each made before any test the program makes. The 4.2's
+    four samples lie at the standard places.
+11. **Colour goes to the tile buffer as its target holds it**: half floats for
+    a normalised format or one of halves, words for a 32-bit or integer one,
+    each channel the pipeline does not write masked in the hardware. The first
+    kind alone are the formats stated blended, and a factor reading the alpha
+    of a target that has none reads one. A target whose texels the tile holds
+    more finely is held within their range — an sRGB or ten-bit one's halves
+    from nought to one, an eleven-bit float's from nought up — by a clamp a
+    Pi 4 makes of what a fragment writes, *before* any blend: what a blend
+    leaves past the range stays past it, and nothing leans on where. So **the
+    tile buffer blends only where that is right**: a target held as its texels
+    are, by any blend; a normalised one held as halves by those that never
+    leave nought to one, which a rule says of each equation exactly; and one of
+    unsigned floats by those that take nothing away, light added to light among
+    them, the seam leaving a device to hold a channel below nought there before
+    a blend or after (`ColourForm::blends_by_tile`). A target keeping no alpha
+    is left the source's, which nothing reads. **Elsewhere the fragment program
+    blends**:
+    it reads back every sample of each such target, once the fragments before
+    it are done with the pixel and before it writes anything, and writes what
+    its equations leave, which the clamp then holds. Its record asks for one
+    primitive to a batch, so none holds two fragments of one pixel, and all
+    that needs no colour held is computed before the first read, from which
+    threads sharing a pixel wait for one another. The hardware's one blend
+    constant is held from nought to one where a normalised target it blends
+    reads it, and a float target reading it beside is then the program's.
+12. **The tile buffer clears and resolves whole supertiles**, which the
+    renderer is given whole. Where the pass's area is every pixel of the
+    supertiles it meets, a target is cleared in the tile buffer, by a clear of
+    every buffer, as Mesa's drivers clear, and its samples averaged as the
+    tile is stored. Elsewhere a clear is made first by the texel moves, over
+    the area's rectangle, and the target loaded; and a resolve is a second
+    frame, a pinned program fetching and averaging each pixel's samples into
+    the resolved image within the area. One aspect of a depth-stencil pair is
+    always cleared so, the tile buffer clearing both or neither (Broadcom's
+    GFXH-1461). A clear's colour in the tile buffer is `ClearValue::held`,
+    what `lib/gpu`'s own texel of it reads as, so it stores that texel.
+13. **A pass's memory is its context's.** Its lists, each draw's streams, push
+    constants, state records and shader record lie in one carve the GPU only
+    reads; the binner's tile state and lists in one it writes. Both are kept
+    for the context's next pass, made again larger where one needs more, and
+    cut once 128 passes together have needed no more than a quarter of what is
+    kept, the binner's own report of what it left (`PTB_BPCS`) saying what a
+    pass took. `Hardware::run_bytes` is told the context and answers what a
+    job's passes need past what it keeps, so a submission past the limit is
+    refused with nothing changed; the engine takes the growth out of the job's
+    own charge (`Job::keep`), and cuts what is kept only while no other job of
+    the context is charged against it (`Job::alone`).
+14. **The binner's memory grows as it asks.** A frame starts with every tile's
+    first block and what more its context keeps; each time it asks, the engine
+    gives it a block as large as all it has, charged as it is made. The next
+    pass finds all of it in one, as far as four times what passes have needed:
+    the binner asks before it is wholly out, so what it was given is no
+    measure of what it took. One the context's limit or the machine refuses
+    resets the GPU, which waits on it, and loses the context as out of memory.
+15. **A record is read before its pass runs.** An indirect draw's records are
+    read by the CPU once the jobs before are cleaned; one whose draw the V3D
+    does not make loses the context as a fault. Each record has vertex and
+    coordinate streams of its own, and the draw one fragment stream.
+16. **State is packed once.** A pipeline's fixed-function packets are packed
+    as it is made and appended where a draw changes pipeline; a draw appends
+    the viewport, scissor, reference and blend constant that differ from the
+    draw before. The clip window is the pixels whose centres the viewport
+    holds, within the scissor, so a viewport's edge between a pixel's samples
+    takes the whole pixel or none of it.
+17. **A stage is admitted by what its pipeline gives it.** Beside decision 7
+    of GP9.3: a vertex stage reads only the rows the hardware fills and writes
+    every row of its output on every path, since the VPM's memory holds what
+    another context's vertices left; a fragment stage reads the payload its
+    record asks for, takes exactly its varyings on every path, each constant
+    only once the hardware has landed it, and writes the tile buffer after a
+    last thread switch of its own alone, whole, each target once in order, as
+    its pipeline states them: that switch waits for the fragments before it to
+    be done with its pixels, without which Mesa says a tile's read hangs the
+    GPU, and a program started past it makes none. It sets its lanes' coverage
+    only to nought or to a value the walk proves within the coverage as it
+    stands: a lane covering what the hardware gave it nothing of would show what
+    another context's fragments left there. One whose pipeline has it blend reads those targets
+    back first, as stated, and from then on takes nothing from one lane to
+    another, branches on nothing and hands the TMU nothing: a lane beside no
+    fragment may have read a pixel another context left there.
+18. **The V3D states** four colour targets, 64 components between stages, 16
+    attributes and buffers, viewports of 4096 pixels, points to 512 and lines
+    to 32 pixels wide, fragment stores, records naming a first instance, 65535
+    records a draw, and samplers anisotropic to 16. It states no store from a
+    vertex stage, which runs once for each tile its primitives meet, no two
+    sources, logic operation, depth clamp or sampling per sample, which the
+    4.2 lacks or Mesa makes by reading the tile buffer back.
+19. **The models are the software device's stages.** The GPU model reads the
+    lists and records from memory, runs vertex batches and fragment quads on
+    the QPU model, and covers, tests and blends with `lib/raster`, so a
+    picture it leaves is the software device's wherever both are exact. It
+    faults on a packet out of place, state a draw reads that no packet stated,
+    a vertex put otherwise than its viewport puts it, a tile buffer read or
+    stored holding what a tile before left there, one blending past the range
+    its clamp holds a fragment to, a tile loaded or stored
+    where no level lies, a frame whose early depth would cull what the test
+    passes, and memory reached past its use.
+20. **What selection leaves twice, or for nothing, is not run.** Blocks a
+    structured construct alone kept apart are joined; a write every path makes
+    another over before it is read is dropped, and a copy of one value is read
+    where it was copied from; what then has no reader is dropped. Registers
+    prefer what they copy, and a result takes what its operand leaves. The
+    schedule fills a branch's delay slots and a thread switch's from the words
+    before them, ends a thread in its last three, and loads a varying a word.
+21. **What the GPU fetches ahead lies in memory it reaches**: the QPU a word
+    past a stream and an instruction past a program, the list executor 256
+    bytes past a list. Each part of a carve leaves room for what is fetched
+    past it, and both models fault where it is not there, as the MMU would.
+
+What the drawing packets, the shader record, the VPM, the payload, the tile
+buffer's writes and the errata mean is read from Mesa's `v3dv` and `v3d`
+(MIT), and the binner's asking for memory from the GPL-2.0+ `v3d` driver.
 
 ## 4. GP6 — presentation
 
@@ -3242,6 +3460,92 @@ Each needs sign-off before the item that depends on it; none is assumed.
     swizzle, a depth read as its code — `Depth24PlusStencil8`'s within a
     step — and compared through its depth type with the reference carried,
     and the filter within decision 24's eight bits of a texel and of a level.
+  - **GP9.8.1**: every drawing packet and record encodes as Mesa's packet
+    table places it and decodes back, a value past its field and a bit no
+    packet models refused; every colour format is held in the tile as Mesa's
+    `v3dv` holds it, held to its range where the tile is finer; and a tile of
+    every contents fills the tile buffer.
+  - **GP9.8.2**: compiled vertex stages on the QPU model fetch every vertex
+    format, step and end their attributes where their buffers do and place
+    every vertex alike for the binner and the renderer; fragment stages
+    interpolate each varying as it is declared, spill past their registers
+    between one varying's load and the next, take derivatives and sampled
+    levels a quad at a time as the software device drawing the same pixels
+    takes them, discard, cover and test as their pipeline says, and blend by
+    every factor and operation, over one sample and four and four targets at
+    once, as the software device does. Which blends the tile buffer makes is
+    exactly those a grid of every value finds never to leave its range, but
+    for the few of unsigned floats whose terms only cancel.
+    Admission refuses each of a vertex or fragment program's own offences by
+    name. `fuzz_qpu_admit` and `fuzz_qpu_compile` hold every stage, a generated
+    one drawn on both devices to the bit; and a program admitted that reads the
+    tile leaves the same in memory and in every pixel it covers whatever lies
+    beside them, though it is made to pass that on in each way there is.
+  - **GP9.8.3**: the GPU model breaches its own rule for each thing changed in
+    a frame the driver wrote: every packet of a draw's state left out in turn,
+    a shader record asking for what its draw or the VPM does not give, a
+    vertex put otherwise than its viewport puts it or by one of its two stages
+    alone, a fragment tested otherwise than its record says, a tile read or
+    stored stale or blended past its clamp's range, an early depth buffer that
+    hides what passes, an index read
+    past its buffer, and a list or a binner's memory with nothing past it to
+    fetch.
+  - **GP9.8.4**: `fuzz_pass` draws random scenes on the V3D over its model and
+    on the software device — every topology, format, blend, depth and stencil
+    state, passes over all, whole tiles or any part of a frame, indexed,
+    instanced and from records, which run past their indices, and targets of
+    every format blended past both ends of their range and back, an unsigned
+    float's from nought up — and leaves the
+    same of every target, with every domain and carve given back. For every
+    short list of every topology, what a record running past its indices is
+    given lacks only primitives of two corners past the end, and its list
+    holds its indices and then noughts, charged, in few blocks however many
+    lists, and gone by the next pass. Each stage reads its buffers, push
+    constants and textures; stages past their registers draw the same, what
+    the coordinate stage wrote cleaned before its frame is rendered; a
+    fragment's stores land once a covered pixel. A context keeps what its
+    passes need, charged as they are submitted, makes none of it twice, cuts
+    it only once 128 passes have long needed less and no work waits charged
+    against it, and gives it back whole; a binner short of memory is given
+    more, which the next pass starts with, one asking of every pass grows its
+    context's memory no further than what passes need, and one the kernel or
+    the limit refuses loses its own context, the GPU reset. A pipeline's three
+    programs are one worker's, charged with its scratch.
+  - **GP9.8.5**: a pass over part of a four-sample frame clears and averages
+    that part alone, whatever a pass before it left unaveraged round it, and
+    one over all of it does both in its one frame; `gpucheck`'s families
+    needing four samples run on the V3D's model.
+  - `gpucheck`'s render work asks the same of any device, and its **wide**
+    part what only pictures of many tiles and thousands of cells do: depths
+    tested both ways, a record's last index and a triangle's last corner read
+    past their buffers, and another's indices up to the end of theirs, a
+    page's end, a clear and cells over part of a frame, four samples averaged
+    over part of one, and three targets of unlike formats written past their
+    ranges, then by points whose indices run past theirs. It names every part
+    of its work that differs, and for a picture how many texels and where, so
+    one run on a board says all it found. The software device's pictures are
+    held to Vulkan's rules painted apart from it, and lavapipe through Venus
+    leaves the same. On the V3D's model the wide part runs the binner out of
+    memory and uses the early depth buffer. Its **small** parts ask what the
+    rest does not: a target of every format a device states and a depth of each,
+    of one sample and of four, each sample of a pixel read apart, cleared over
+    all and part, kept, masked, averaged, and blended past both ends of their
+    range and back; and what a fragment stage does beside writing a colour —
+    discards before and after its tests, a depth and a coverage of its own,
+    coverage from alpha and read, a point's place, varyings with perspective
+    and without, facings, and depths offset — each alone and beside a target it
+    blends into. A test tells each way those rules might be misread from them.
+    A driver at fault in what a Pi run once found, and a V3D model doing
+    otherwise than the driver believes in how a tile is read, written, clamped,
+    masked and shared, a point placed, a varying interpolated, a face told or a
+    depth offset, are each said by name.
+  - **GP9.8.6**: on a Pi 4 the whole of `gpucheck` agrees with the software
+    device but for what the V3D states nothing of, and so confirms what the
+    models read of the drawing hardware: the packets and records, both vertex
+    stages' VPM, a varying's order and interpolation, a point's, the tile
+    buffer's formats, clears, clamps, blends, reads and four samples, depth
+    early, late, written and offset, indices of either width up to a page's
+    end, and the binner's asking for memory and what it reports left.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id
@@ -3286,11 +3590,10 @@ Each needs sign-off before the item that depends on it; none is assumed.
 
 ## 11. Open decisions
 
-1. **GP9's value.** A first-party V3D back end is large, and how much of the
-   desktop and the game are GPU-bound on that board is a measurement from GP5,
-   not a preference. The ledger order stands: §7.2's peak figures say the V3D
-   offloads the Pi 4's desktop rather than speeding it, so the board's desktop
-   speed is the GD track's.
+1. **What the V3D should draw.** How much of the desktop and the game gains by
+   it on that board is a measurement on a Pi 4, not a preference. §7.2's peak
+   figures say it offloads the Pi 4's desktop rather than speeding it, so the
+   board's desktop speed is the GD track's.
 2. **What GP10 actually publishes.** A Vulkan-shaped C surface generated from
    Rust definitions (§9) is the obvious answer and is enormous; a smaller
    TAIRiX-native surface is tractable but is a porting burden on every game. The

@@ -70,26 +70,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 ";
 
-/// Reads and writes past private, workgroup and function arrays and past
-/// its buffer: every read past what it reaches is zero, so each word ends as
+/// Reads and writes past private, workgroup and function arrays, past an array
+/// of its buffer's with more of the buffer after it, and past its buffer: every
+/// read past what it reaches is zero, so each word past that array ends as
 /// twice its index, and every write past it lands nowhere.
 pub const PAST: &str = "
-@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+struct Data { head: array<u32, 4>, rest: array<u32> }
+@group(0) @binding(0) var<storage, read_write> data: Data;
 var<private> held: array<u32, 4>;
 var<workgroup> pool: array<u32, 4>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    let n = arrayLength(&data);
+    let n = arrayLength(&data.rest);
     let i = id.x;
     if i < n {
         var local: array<u32, 4>;
-        let far = data[i] + 4u;
+        let far = data.rest[i];
         held[far] = 9u;
         local[far] = 7u;
         pool[far] = 5u;
-        let past = held[far] + local[far] + pool[far] + data[n + i];
-        data[n + i] = 0xdeadbeefu;
-        data[i] = past * 1000u + held[i % 4u] + local[i % 4u] + 2u * i;
+        data.head[far] = 3u;
+        let past = held[far] + local[far] + pool[far] + data.head[far] + data.rest[n + i];
+        data.rest[n + i] = 0xdeadbeefu;
+        data.rest[i] = past * 1000u + held[i % 4u] + local[i % 4u] + 2u * far;
     }
 }
 ";

@@ -1377,6 +1377,9 @@ fn try_boot(
     // Record the device-tree-discovered installed-RAM total so the core
     // mints the `boot_facts_get` machine summary from it.
     .with_installed_memory(installed_memory_bytes)
+    // The image is identity-mapped, and the secondaries' stacks, which must
+    // lie in it, are allocated.
+    .with_heap_phys(PhysAddr::new(heap.base().addr() as u64))
     // Hand the shared identity cell to the core: the sec phase
     // publishes the compiled-in system identity into it, so the
     // system/service accounts resolve (spawn-as-user, filesystem

@@ -3079,7 +3079,7 @@ draw never yields a value a signed slot could not state.
 | `PermissionDenied`      | Caller lacks the syscall's `required_capability`.                                    |
 | `LengthOutOfRange`      | Trailing slot non-zero, or `Len` exceeds host `usize`.                               |
 | `BadAlignment`          | `UserPtr` argument is null.                                                          |
-| `OutOfMemory`           | `mem_map` could not obtain a backing frame (or page-table frame); deterministic OOM, never a panic (`AGENTS.md` §4). |
+| `OutOfMemory`           | the machine cannot back what was asked for, even with all its caches could give back ([memory](./memory.md) §7c), or the kernel has no memory of its own to hold the request in; decided when the memory is asked for, never a panic. |
 | `AbiVersionUnsupported` | `verify_table_hash` ran at kernel-init time and the recomputed digest disagreed.     |
 | *(propagated)*          | Anything else a handler returns is delivered to user space verbatim.                 |
 

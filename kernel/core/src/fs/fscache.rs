@@ -93,10 +93,13 @@
 //!
 //! # Concurrency
 //!
-//! `CachedFs` lives inside the per-mount `SleepLock`, so every operation
-//! holds `&mut self`: lookup racing reclaim, invalidation racing
-//! rebuild, and teardown racing reclaim are impossible by construction
-//! rather than by locking discipline.
+//! `CachedFs` lives inside the per-mount `SleepLock`, so one operation runs
+//! at a time: a lookup racing an invalidation, or teardown racing either, is
+//! impossible by construction. What it keeps lies in a cell of its own, let
+//! go before the driver is asked for anything, so memory can be taken back
+//! from a volume whose driver is waiting on its device ([`crate::reclaim`]).
+//! An entry may therefore go between two holds of one operation, as it may
+//! under pressure, and each hold looks for what it needs afresh.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -113,7 +116,7 @@ use tairix_abi::driver::filesystem::{
     Unpinned, VolumeHost, VolumeStats, VolumeTitle,
 };
 use tairix_abi::driver::DriverHandle;
-use tairix_abi::DriverError;
+use tairix_abi::{DriverError, Errno};
 use tairix_abi::{SeekRegion, TimesChange, TimesKept};
 use tairix_collections::{OrderedMap, OrderedSet};
 use tairix_kernel_mem::PAGE_SIZE;
@@ -129,6 +132,9 @@ use super::changelog::ChangeLog;
 use super::path::MAX_COMPONENT_LEN;
 use crate::cache_control::{CacheClass, CacheControl, CACHE_CONTROL};
 use crate::fswatch::Claim;
+use crate::memstats::MemStats;
+use crate::reclaim::{CacheCell, Reclaim};
+use crate::sleeplock::SleepLock;
 
 /// A cached file-data chunk covers exactly one page-aligned window.
 const CHUNK: usize = PAGE_SIZE;
@@ -138,7 +144,7 @@ const CHUNK: usize = PAGE_SIZE;
 /// real heap footprint, not just payload bytes.
 const ENTRY_OVERHEAD: usize = 96;
 
-/// What a cached listing entry adds to [`CachedFs::embedded`]: its key, in
+/// What a cached listing entry adds to [`VolumeCache::embedded`]: its key, in
 /// B-tree nodes at least half full, with their share of the nodes above.
 const EMBED_INDEX_OVERHEAD: usize = 3 * size_of::<(u64, u64, u64)>();
 
@@ -249,6 +255,18 @@ impl Names {
 /// at driver registration time.
 pub struct CachedFs<F> {
     inner: F,
+    /// What is kept of the volume, never held across a call into `inner`.
+    kept: Arc<SleepLock<VolumeCache>>,
+    /// The books `kept` charges its entries in.
+    accounting: Arc<CacheAccounting>,
+    /// Where every mutation is reported for the volume's watchers. Every
+    /// mutation passes through here, so nothing on a mounted volume changes
+    /// unreported — the same reason the invalidation is complete.
+    changes: Option<ChangeLog>,
+}
+
+/// What a [`CachedFs`] keeps of its volume.
+struct VolumeCache {
     budget: CacheBudget,
     /// The live cache-admission control (the operator's `cache.filesystem`
     /// / `cache.all` switch). Sampled at admission and at the head of every
@@ -298,10 +316,6 @@ pub struct CachedFs<F> {
     /// eviction for that admission leaves the index standing, emptied or
     /// not, for the name about to be filed.
     filing: Option<u64>,
-    /// Where every mutation is reported for the volume's watchers. Every
-    /// mutation passes through here, so nothing on a mounted volume changes
-    /// unreported — the same reason the invalidation above is complete.
-    changes: Option<ChangeLog>,
 }
 
 /// The single source of this cache's label stem. The cache-wide audit
@@ -360,7 +374,7 @@ impl<F> CachedFs<F> {
     ///
     /// # Errors
     ///
-    /// [`VfsError::OutOfMemory`] when the cache's accounting cannot be
+    /// [`VfsError::OutOfMemory`] when the cache or its accounting cannot be
     /// allocated.
     pub fn new(
         inner: F,
@@ -386,13 +400,12 @@ impl<F> CachedFs<F> {
             }
         };
         let accounting = Arc::try_new(CacheAccounting::new()).map_err(|_| VfsError::OutOfMemory)?;
-        Ok(Self {
-            inner,
+        let kept = VolumeCache {
             budget,
             control: &CACHE_CONTROL,
             pressure,
             sink,
-            accounting,
+            accounting: Arc::clone(&accounting),
             policies,
             tick: 0,
             poisoned: policies.is_none(),
@@ -406,6 +419,11 @@ impl<F> CachedFs<F> {
             lru_meta: OrderedMap::new(),
             slack: false,
             filing: None,
+        };
+        Ok(Self {
+            inner,
+            kept: Arc::try_new(SleepLock::new(kept)).map_err(|_| VfsError::OutOfMemory)?,
+            accounting,
             changes: None,
         })
     }
@@ -426,8 +444,8 @@ impl<F> CachedFs<F> {
     /// configuration to; this builder lets a host test drive the disable
     /// path against its own control without touching that global.
     #[must_use]
-    pub fn with_cache_control(mut self, control: &'static CacheControl) -> Self {
-        self.control = control;
+    pub fn with_cache_control(self, control: &'static CacheControl) -> Self {
+        self.kept.lock().control = control;
         self
     }
 
@@ -437,26 +455,35 @@ impl<F> CachedFs<F> {
         &self.accounting
     }
 
-    /// This cache's two classified pools described for the System
-    /// Information memory-statistics registry: clean file data and
-    /// filesystem metadata, each carrying a shared handle to the ledger
-    /// above. Observation-only — a holder gets lock-free reads of the
-    /// same saturating diagnostics this cache keeps.
+    /// List the cache's two classified pools with `stats`, for reclaim to
+    /// take back and for the per-cache export.
     ///
-    /// Both are exported, because both are really held: a registry given
+    /// Both are listed, because both are really held: a registry given
     /// only the file-data pool would report the metadata pool as empty
-    /// while the ledger behind it says otherwise. Each carries its own
-    /// pool's label, so the two rows a mount contributes name the pool
-    /// they measure instead of leaving a reader to infer it from the class
-    /// column; the volume charged separates one mount's rows from
-    /// another's.
+    /// while the ledger behind it says otherwise. A cache classification
+    /// refused at birth lists nothing: it admits nothing, and the refusal is
+    /// already in the audit log with its reason.
     ///
-    /// `None` when classification refused the cache (it is then poisoned
-    /// and admits nothing, so there is no footprint to attribute — the
-    /// refusal is already in the audit log with its reason).
-    #[must_use]
-    pub fn ledgers(&self) -> Option<[CacheLedger; 2]> {
-        let (data, metadata) = self.policies?;
+    /// # Errors
+    ///
+    /// [`Errno::OutOfMemory`] when either cannot be listed; the cache is then
+    /// to be let go, since nothing could take its memory back.
+    pub fn register(&self, stats: &MemStats) -> Result<(), Errno> {
+        let cell: Arc<CacheCell> = self.kept.clone();
+        let budget = self.budget();
+        for ledger in self.ledgers().into_iter().flatten() {
+            stats.register_cache(ledger, budget, &cell)?;
+        }
+        Ok(())
+    }
+
+    /// The cache's two pools described for the registry, each under its own
+    /// label, so the two rows a mount contributes name the pool they measure
+    /// instead of leaving a reader to infer it from the class column; the
+    /// volume charged separates one mount's rows from another's. `None` when
+    /// classification refused the cache.
+    fn ledgers(&self) -> Option<[CacheLedger; 2]> {
+        let (data, metadata) = self.kept.lock().policies?;
         Some(
             [(DATA_LABEL, data), (METADATA_LABEL, metadata)].map(|(label, policy)| {
                 CacheLedger::new(
@@ -472,7 +499,7 @@ impl<F> CachedFs<F> {
     /// The cache's grow/shrink bounds.
     #[must_use]
     pub fn budget(&self) -> CacheBudget {
-        self.budget
+        self.kept.lock().budget
     }
 
     /// The owner the cache's memory is charged to, or `None` when
@@ -480,7 +507,15 @@ impl<F> CachedFs<F> {
     /// admits nothing).
     #[must_use]
     pub fn owner(&self) -> Option<ReclaimOwner> {
-        self.policies.map(|(data, _)| data.owner())
+        self.kept.lock().owner()
+    }
+
+    /// Drop what a change to `node`'s record staled: its stat, and every
+    /// listing carrying it.
+    fn invalidate_record(&self, node: NodeId) {
+        let mut kept = self.kept.lock();
+        kept.invalidate_stat(node.raw());
+        kept.invalidate_dirents_embedding(node.raw());
     }
 
     /// The wrapped driver, for the host tests' call counting.
@@ -490,7 +525,13 @@ impl<F> CachedFs<F> {
     }
 }
 
-impl<F> CachedFs<F> {
+impl VolumeCache {
+    /// The owner the cache's memory is charged to, or `None` when
+    /// classification refused it.
+    fn owner(&self) -> Option<ReclaimOwner> {
+        self.policies.map(|(data, _)| data.owner())
+    }
+
     /// The next unique recency tick.
     fn next_tick(&mut self) -> u64 {
         self.tick += 1;
@@ -662,22 +703,26 @@ impl<F> CachedFs<F> {
     /// Evict least-recently-used entries until the ledger total is at
     /// most `target`, taking file data before metadata.
     fn evict_until(&mut self, target: usize) {
-        while self.accounting.total_bytes() > target {
-            let Some((_, key)) = self
-                .lru_data
-                .pop_first()
-                .or_else(|| self.lru_meta.pop_first())
-            else {
-                return;
-            };
-            if self.remove_entry(&key).is_none() {
-                // An index entry with no backing entry is a ledger
-                // defect; fail closed rather than loop.
-                self.poison("orphan_index_slot");
-                return;
-            }
-            self.accounting.record_eviction();
+        while self.accounting.total_bytes() > target
+            && (self.evict_oldest(ReclaimClass::CleanFileData)
+                || self.evict_oldest(ReclaimClass::FsMetadata))
+        {}
+    }
+
+    /// Evict the least recently used entry of `class`, answering whether one
+    /// went.
+    fn evict_oldest(&mut self, class: ReclaimClass) -> bool {
+        let Some((_, key)) = self.lru_of(class).pop_first() else {
+            return false;
+        };
+        if self.remove_entry(&key).is_none() {
+            // An index entry with no backing entry is a ledger defect; fail
+            // closed rather than go on.
+            self.poison("orphan_index_slot");
+            return false;
         }
+        self.accounting.record_eviction();
+        true
     }
 
     /// Apply the current pressure band's forced-shrink targets, called
@@ -730,6 +775,13 @@ impl<F> CachedFs<F> {
         } else if self.slack && band > PressureBand::Normal {
             self.release_flat_room();
         }
+    }
+
+    /// The cache under the current band's targets, for the look an operation
+    /// starts with.
+    fn settled(&mut self) -> &mut Self {
+        self.enforce_pressure();
+        self
     }
 
     /// Give the heap back the index room a forced shrink freed: all of an
@@ -904,83 +956,127 @@ impl<F> CachedFs<F> {
     }
 }
 
-impl<F: FilesystemRead> CachedFs<F> {
-    /// Whether the inner format's ids follow its files' contents, so nothing
-    /// may be kept by name.
-    fn ids_follow_contents(&self) -> bool {
-        self.inner.node_identity() == NodeIdentity::ContentDerived
+impl VolumeCache {
+    /// Refresh and answer the stat record kept for `node`, counting the hit
+    /// or the miss.
+    fn stat_hit(&mut self, node: u64) -> Option<NodeInfo> {
+        let Some((info, old_tick)) = self.stat.get(&node).map(|entry| (entry.info, entry.tick))
+        else {
+            self.accounting.record_miss(ReclaimClass::FsMetadata);
+            return None;
+        };
+        let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
+        if let Some(entry) = self.stat.get_mut(&node) {
+            entry.tick = tick;
+        }
+        self.accounting.record_hit(ReclaimClass::FsMetadata);
+        Some(info)
     }
 
-    /// Resolve the node `dir/name` currently names, for invalidation,
-    /// preferring the cache over a driver read.
-    ///
-    /// `Ok(None)` when no such child exists; `Err(())` when the driver
-    /// failed unexpectedly — the caller must then purge the whole cache
-    /// rather than leave a possibly-affected entry standing.
-    fn resolve_for_invalidation(&mut self, dir: NodeId, name: &[u8]) -> Result<Option<u64>, ()> {
-        if let Some(entry) = self
-            .lookup
-            .get(&dir.raw())
-            .and_then(|names| names.map.get(name))
-        {
-            return Ok(Some(entry.node));
+    /// Refresh and answer the security record kept for `node`, counting the
+    /// hit or the miss.
+    fn sec_hit(&mut self, node: u64) -> Option<NodeSecurity> {
+        let Some((sec, old_tick)) = self.sec.get(&node).map(|entry| (entry.sec, entry.tick)) else {
+            self.accounting.record_miss(ReclaimClass::FsMetadata);
+            return None;
+        };
+        let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
+        if let Some(entry) = self.sec.get_mut(&node) {
+            entry.tick = tick;
         }
-        match self.inner.lookup(dir, name) {
-            Ok(node) => Ok(Some(node.raw())),
-            Err(DriverError::NotFound) => Ok(None),
-            Err(_) => Err(()),
-        }
+        self.accounting.record_hit(ReclaimClass::FsMetadata);
+        Some(sec)
     }
 
-    /// `dir/name` through the lookup cache: a hit refreshes the entry's
-    /// recency, a miss asks the driver and keeps its answer.
-    fn cached_lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, DriverError> {
-        let dir_raw = dir.raw();
-        if let Some(entry) = self
-            .lookup
-            .get(&dir_raw)
-            .and_then(|names| names.map.get(name))
-        {
-            let node = entry.node;
-            let old_tick = entry.tick;
-            let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
-            if let Some(entry) = self
-                .lookup
-                .get_mut(&dir_raw)
-                .and_then(|names| names.map.get_mut(name))
-            {
-                entry.tick = tick;
+    /// Keep `sec` as `node`'s security record, unless the cache refuses it.
+    fn keep_sec(&mut self, node: u64, sec: NodeSecurity) {
+        let room = |cache: &mut Self| cache.sec.try_reserve(1).ok().map(|()| ((), 0));
+        let cost = (size_of::<NodeSecurity>(), ENTRY_OVERHEAD);
+        if let Some((tick, ())) = self.admit(KeyRef::Sec(node), cost, room) {
+            if self.sec.try_insert(node, SecEntry { sec, tick }).is_err() {
+                self.poison("index_divergence");
             }
-            self.accounting.record_hit(ReclaimClass::FsMetadata);
-            return Ok(NodeId::from_raw(node));
         }
-        self.accounting.record_miss(ReclaimClass::FsMetadata);
-        let node = self.inner.lookup(dir, name)?;
+    }
+
+    /// Refresh the listing entry kept for `cursor` of `dir` and copy its name
+    /// into `name`, answering the entry and the name's length.
+    fn dirent_hit(
+        &mut self,
+        dir: u64,
+        cursor: u64,
+        name: &mut [u8; MAX_COMPONENT_LEN],
+    ) -> Option<(DirEntry, usize)> {
+        let kept = self.dirent.get(&(dir, cursor))?;
+        let (entry, len, old_tick) = (kept.entry, kept.name.len(), kept.tick);
+        name.get_mut(..len)?.copy_from_slice(&kept.name);
+        let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
+        if let Some(kept) = self.dirent.get_mut(&(dir, cursor)) {
+            kept.tick = tick;
+        }
+        self.accounting.record_hit(ReclaimClass::FsMetadata);
+        Some((entry, len))
+    }
+
+    /// The node `dir/name` is kept as naming.
+    fn named(&self, dir: u64, name: &[u8]) -> Option<u64> {
+        self.lookup
+            .get(&dir)
+            .and_then(|names| names.map.get(name))
+            .map(|entry| entry.node)
+    }
+
+    /// Refresh and answer the node `dir/name` is kept as naming, counting the
+    /// hit or the miss.
+    fn lookup_hit(&mut self, dir: u64, name: &[u8]) -> Option<u64> {
+        let found = self
+            .lookup
+            .get(&dir)
+            .and_then(|names| names.map.get(name))
+            .map(|entry| (entry.node, entry.tick));
+        let Some((node, old_tick)) = found else {
+            self.accounting.record_miss(ReclaimClass::FsMetadata);
+            return None;
+        };
+        let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
+        if let Some(entry) = self
+            .lookup
+            .get_mut(&dir)
+            .and_then(|names| names.map.get_mut(name))
+        {
+            entry.tick = tick;
+        }
+        self.accounting.record_hit(ReclaimClass::FsMetadata);
+        Some(node)
+    }
+
+    /// Keep `dir/name` as naming `node`, unless the cache refuses it.
+    fn keep_lookup(&mut self, dir: u64, name: &[u8], node: u64) {
         // A name over the VFS component bound is unbounded input from
         // the cache's point of view and is served uncached.
         if name.len() > MAX_COMPONENT_LEN {
             self.accounting.record_refusal(ReclaimClass::FsMetadata);
-            return Ok(node);
+            return;
         }
         let Some(key_name) = Self::try_copy(name) else {
             self.accounting.record_refusal(ReclaimClass::FsMetadata);
-            return Ok(node);
+            return;
         };
         let Some(entry_name) = Self::try_copy(name).map(NameKey) else {
             self.accounting.record_refusal(ReclaimClass::FsMetadata);
-            return Ok(node);
+            return;
         };
         // Room for the name in its directory's index, which an eviction for
         // it leaves standing, or an index of its own where the directory has
         // none yet.
         let room = |cache: &mut Self| {
-            if let Some(names) = cache.lookup.get_mut(&dir_raw) {
+            if let Some(names) = cache.lookup.get_mut(&dir) {
                 names.map.try_reserve(1).ok()?;
                 if !names.recharge(&cache.accounting) {
                     cache.poison("ledger_imbalance");
                     return None;
                 }
-                cache.filing = Some(dir_raw);
+                cache.filing = Some(dir);
                 return Some((None, 0));
             }
             cache.lookup.try_reserve(1).ok()?;
@@ -989,50 +1085,55 @@ impl<F: FilesystemRead> CachedFs<F> {
             Some((Some(Names { map, charged: 0 }), held))
         };
         let cost = Self::lookup_cost(name.len());
-        let admitted = self.admit(KeyRef::Lookup(dir_raw, key_name), cost, room);
+        let admitted = self.admit(KeyRef::Lookup(dir, key_name), cost, room);
         self.filing = None;
         let Some((tick, fresh)) = admitted else {
             // An eviction ahead of the refusal may have emptied the index the
             // name was to join.
-            self.drop_names_if_empty(dir_raw);
-            return Ok(node);
+            self.drop_names_if_empty(dir);
+            return;
         };
-        let entry = LookupEntry {
-            node: node.raw(),
-            tick,
-        };
+        let entry = LookupEntry { node, tick };
         if let Some(mut names) = fresh {
             if names.map.try_insert(entry_name, entry).is_err() {
                 self.poison("index_divergence");
             } else if !names.recharge(&self.accounting) {
                 self.poison("ledger_imbalance");
-            } else if self.lookup.try_insert(dir_raw, names).is_err() {
+            } else if self.lookup.try_insert(dir, names).is_err() {
                 self.poison("index_divergence");
             }
         } else {
             let filed = self
                 .lookup
-                .get_mut(&dir_raw)
+                .get_mut(&dir)
                 .is_some_and(|names| names.map.try_insert(entry_name, entry).is_ok());
             if !filed {
                 self.poison("index_divergence");
             }
         }
-        Ok(node)
     }
 
     /// Drop what a byte write of `node` staled: its contents and size, and
-    /// every listing carrying them. On a format whose ids follow contents the
-    /// write may have moved the node off `node`, which a later node can then
-    /// take, so everything kept under it goes.
-    fn invalidate_written(&mut self, node: u64) {
+    /// every listing carrying them. On a format whose `ids_follow_contents`
+    /// the write may have moved the node off `node`, which a later node can
+    /// then take, so everything kept under it goes.
+    fn invalidate_written(&mut self, node: u64, ids_follow_contents: bool) {
         self.invalidate_dirents_embedding(node);
-        if self.ids_follow_contents() {
+        if ids_follow_contents {
             self.invalidate_node(node);
         } else {
             self.invalidate_stat(node);
             self.invalidate_data(node);
         }
+    }
+
+    /// Drop what a change to the names in `dir` staled: its lookups, its
+    /// listing, and its own stat with every listing carrying it.
+    fn invalidate_directory(&mut self, dir: u64) {
+        self.invalidate_lookups(dir);
+        self.invalidate_dirents(dir);
+        self.invalidate_stat(dir);
+        self.invalidate_dirents_embedding(dir);
     }
 
     /// Drop every cached lookup under `dir`.
@@ -1208,6 +1309,73 @@ impl<F: FilesystemRead> CachedFs<F> {
     }
 }
 
+impl Reclaim for VolumeCache {
+    fn books(&self) -> &CacheAccounting {
+        &self.accounting
+    }
+
+    fn shrink_to(&mut self, class: ReclaimClass, target: usize) {
+        while self.accounting.class_bytes(class) > target && self.evict_oldest(class) {}
+    }
+
+    fn release_slack(&mut self) {
+        if self.slack {
+            self.release_index_room();
+        }
+    }
+}
+
+impl<F: FilesystemRead> CachedFs<F> {
+    /// Whether the inner format's ids follow its files' contents, so nothing
+    /// may be kept by name.
+    fn ids_follow_contents(&self) -> bool {
+        self.inner.node_identity() == NodeIdentity::ContentDerived
+    }
+
+    /// Apply the pressure band's targets, as every operation does first.
+    fn enforce_pressure(&self) {
+        self.kept.lock().enforce_pressure();
+    }
+
+    /// Resolve the node `dir/name` currently names, for invalidation,
+    /// preferring the cache over a driver read.
+    ///
+    /// `Ok(None)` when no such child exists; `Err(())` when the driver
+    /// failed unexpectedly — the caller must then purge the whole cache
+    /// rather than leave a possibly-affected entry standing.
+    fn resolve_for_invalidation(&mut self, dir: NodeId, name: &[u8]) -> Result<Option<u64>, ()> {
+        let kept = self.kept.lock().named(dir.raw(), name);
+        if kept.is_some() {
+            return Ok(kept);
+        }
+        match self.inner.lookup(dir, name) {
+            Ok(node) => Ok(Some(node.raw())),
+            Err(DriverError::NotFound) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// `dir/name` through the lookup cache: a hit refreshes the entry's
+    /// recency, a miss asks the driver and keeps its answer.
+    fn cached_lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, DriverError> {
+        let hit = self.kept.lock().settled().lookup_hit(dir.raw(), name);
+        if let Some(node) = hit {
+            return Ok(NodeId::from_raw(node));
+        }
+        let node = self.inner.lookup(dir, name)?;
+        self.kept.lock().keep_lookup(dir.raw(), name, node.raw());
+        Ok(node)
+    }
+
+    /// Drop what a byte write of `file` staled.
+    fn invalidate_written(&self, file: NodeId) {
+        let ids_follow_contents = self.ids_follow_contents();
+        self.kept
+            .lock()
+            .invalidate_written(file.raw(), ids_follow_contents);
+    }
+}
+
 /// One read's staging for its coalesced chunk fetches.
 ///
 /// A miss fetches the whole run of chunks the read needs in **one**
@@ -1286,27 +1454,18 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
     }
 
     fn node_info(&mut self, node: NodeId) -> Result<NodeInfo, DriverError> {
-        self.enforce_pressure();
-        let raw = node.raw();
-        if let Some(entry) = self.stat.get(&raw) {
-            let info = entry.info;
-            let old_tick = entry.tick;
-            let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
-            if let Some(entry) = self.stat.get_mut(&raw) {
-                entry.tick = tick;
-            }
-            self.accounting.record_hit(ReclaimClass::FsMetadata);
+        let hit = self.kept.lock().settled().stat_hit(node.raw());
+        if let Some(info) = hit {
             return Ok(info);
         }
-        self.accounting.record_miss(ReclaimClass::FsMetadata);
         let info = self.inner.node_info(node)?;
-        self.keep_stat(raw, info);
+        self.kept.lock().keep_stat(node.raw(), info);
         Ok(info)
     }
 
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, DriverError> {
-        self.enforce_pressure();
         let node = if self.ids_follow_contents() {
+            self.enforce_pressure();
             self.inner.lookup(dir, name)?
         } else {
             self.cached_lookup(dir, name)?
@@ -1318,8 +1477,10 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
     }
 
     fn read_at(&mut self, file: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, DriverError> {
-        self.enforce_pressure();
-        if buf.is_empty() || self.poisoned {
+        let mut kept = self.kept.lock();
+        kept.enforce_pressure();
+        if buf.is_empty() || kept.poisoned {
+            drop(kept);
             return self.inner.read_at(file, offset, buf);
         }
         let raw = file.raw();
@@ -1331,9 +1492,9 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
                 break;
             };
             let base = pos - (pos % chunk_len);
-            let in_off = Self::offset_in_chunk(pos, base);
+            let in_off = VolumeCache::offset_in_chunk(pos, base);
             let want = (buf.len() - total).min(CHUNK - in_off);
-            if let Some(copied) = self.chunk_hit(raw, base, in_off, &mut buf[total..total + want]) {
+            if let Some(copied) = kept.chunk_hit(raw, base, in_off, &mut buf[total..total + want]) {
                 total += copied;
                 if copied < want {
                     break;
@@ -1342,7 +1503,8 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
             }
             self.accounting.record_miss(ReclaimClass::CleanFileData);
             let remaining = buf.len() - total;
-            let run = self.missing_run(raw, base, in_off, remaining);
+            let run = kept.missing_run(raw, base, in_off, remaining);
+            drop(kept);
             // Whole chunks the caller's own buffer can hold land there
             // directly and are admitted from it: staging them would cost a
             // zero-fill, a second copy and a wipe for nothing.
@@ -1355,7 +1517,8 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
                 let span = direct * CHUNK;
                 let landed = &mut buf[total..total + span];
                 let read = self.inner.read_at(file, base, landed)?.min(span);
-                self.admit_run(raw, base, &landed[..read]);
+                kept = self.kept.lock();
+                kept.admit_run(raw, base, &landed[..read]);
                 total += read;
                 if read < span {
                     break;
@@ -1370,6 +1533,7 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
                 let served = self
                     .inner
                     .read_at(file, pos, &mut buf[total..total + want])?;
+                kept = self.kept.lock();
                 total += served;
                 if served < want {
                     break;
@@ -1381,7 +1545,8 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
             let read = self.inner.read_at(file, base, window)?.min(span);
             let copied = (buf.len() - total).min(read.saturating_sub(in_off));
             buf[total..total + copied].copy_from_slice(&stage.bytes[in_off..in_off + copied]);
-            self.admit_run(raw, base, &stage.bytes[..read]);
+            kept = self.kept.lock();
+            kept.admit_run(raw, base, &stage.bytes[..read]);
             total += copied;
             // A run the driver could not fill completely is end-of-file.
             if read < span {
@@ -1412,18 +1577,17 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
             .get_mut(..after.len())
             .ok_or(DriverError::LengthOutOfRange)?
             .copy_from_slice(after);
-        while let Some(cached) = self.dirent.get(&(dir_raw, at)) {
-            let (entry, old_tick) = (cached.entry, cached.tick);
-            let flow = visit(&entry, &cached.name);
+        let mut name = Wiped::<MAX_COMPONENT_LEN>::new();
+        loop {
+            let hit = self.kept.lock().dirent_hit(dir_raw, at, &mut name);
+            let Some((entry, len)) = hit else {
+                break;
+            };
+            let flow = visit(&entry, &name[..len]);
             if flow == DirVisit::Take {
-                resume_len = cached.name.len();
-                resume[..resume_len].copy_from_slice(&cached.name);
+                resume_len = len;
+                resume[..len].copy_from_slice(&name[..len]);
             }
-            let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
-            if let Some(cached) = self.dirent.get_mut(&(dir_raw, at)) {
-                cached.tick = tick;
-            }
-            self.accounting.record_hit(ReclaimClass::FsMetadata);
             if flow == DirVisit::Stop {
                 return Ok(());
             }
@@ -1435,12 +1599,13 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
         // kept already, and charging it again would count it twice.
         let mut read: Vec<(u64, DirEntry, WipedBuf)> = Vec::new();
         let mut key = at;
-        let cached = &self.dirent;
+        let kept = &self.kept;
         let result = self
             .inner
             .read_dir(dir, at, &resume[..resume_len], &mut |entry, name| {
-                if !cached.contains_key(&(dir_raw, key)) && read.try_reserve(1).is_ok() {
-                    if let Some(copy) = Self::try_copy(name) {
+                let held = kept.lock().dirent.contains_key(&(dir_raw, key));
+                if !held && read.try_reserve(1).is_ok() {
+                    if let Some(copy) = VolumeCache::try_copy(name) {
                         read.push((key, *entry, copy));
                     }
                 }
@@ -1449,7 +1614,7 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
                 flow
             });
         for (cursor, entry, name) in read {
-            self.admit_dirent(dir_raw, cursor, entry, name);
+            kept.lock().admit_dirent(dir_raw, cursor, entry, name);
         }
         result
     }
@@ -1460,9 +1625,10 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
         self.enforce_pressure();
         let result = self.inner.pin(node);
         if self.ids_follow_contents() {
-            self.invalidate_everything_of(node.raw());
+            let mut kept = self.kept.lock();
+            kept.invalidate_everything_of(node.raw());
             if let Ok(pinned) = result {
-                self.invalidate_everything_of(pinned.raw());
+                kept.invalidate_everything_of(pinned.raw());
             }
         }
         if let (Some(changes), Ok(pinned)) = (self.changes.as_mut(), result.as_ref()) {
@@ -1476,9 +1642,9 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
     fn unpin(&mut self, pinned: NodeId) -> Result<Unpinned, DriverError> {
         self.enforce_pressure();
         let result = self.inner.unpin(pinned);
-        let kept = matches!(result, Ok(Unpinned::Held | Unpinned::Released));
-        if !kept || self.ids_follow_contents() {
-            self.invalidate_everything_of(pinned.raw());
+        let stands = matches!(result, Ok(Unpinned::Held | Unpinned::Released));
+        if !stands || self.ids_follow_contents() {
+            self.kept.lock().invalidate_everything_of(pinned.raw());
         }
         if !matches!(result, Ok(Unpinned::Held)) {
             if let Some(changes) = self.changes.as_mut() {
@@ -1490,7 +1656,7 @@ impl<F: FilesystemRead> FilesystemRead for CachedFs<F> {
 
     fn release_pins(&mut self) -> Result<(), DriverError> {
         let result = self.inner.release_pins();
-        self.purge();
+        self.kept.lock().purge();
         if let Some(changes) = self.changes.as_mut() {
             changes.released_all();
         }
@@ -1511,11 +1677,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     ) -> Result<NodeId, DriverError> {
         self.enforce_pressure();
         let result = self.inner.create_link(dir, name, target, record);
-        let dir_raw = dir.raw();
-        self.invalidate_lookups(dir_raw);
-        self.invalidate_dirents(dir_raw);
-        self.invalidate_stat(dir_raw);
-        self.invalidate_dirents_embedding(dir_raw);
+        self.kept.lock().invalidate_directory(dir.raw());
         if let (Some(changes), Ok(node)) = (self.changes.as_mut(), result.as_ref()) {
             changes.added(dir, name, Some(*node));
         }
@@ -1529,13 +1691,12 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     fn link(&mut self, dir: NodeId, name: &[u8], node: NodeId) -> Result<(), DriverError> {
         self.enforce_pressure();
         let result = self.inner.link(dir, name, node);
-        let dir_raw = dir.raw();
-        self.invalidate_lookups(dir_raw);
-        self.invalidate_dirents(dir_raw);
-        self.invalidate_dirents_embedding(node.raw());
-        self.invalidate_stat(node.raw());
-        self.invalidate_stat(dir_raw);
-        self.invalidate_dirents_embedding(dir_raw);
+        {
+            let mut kept = self.kept.lock();
+            kept.invalidate_directory(dir.raw());
+            kept.invalidate_stat(node.raw());
+            kept.invalidate_dirents_embedding(node.raw());
+        }
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.linked(dir, name, node);
         }
@@ -1556,11 +1717,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
         // entries standing (ARXFS rolls back, but the cache does not
         // assume it). Name bindings changed, so the directory's whole
         // lookup set goes (driver name matching may fold case).
-        let dir_raw = dir.raw();
-        self.invalidate_lookups(dir_raw);
-        self.invalidate_dirents(dir_raw);
-        self.invalidate_stat(dir_raw);
-        self.invalidate_dirents_embedding(dir_raw);
+        self.kept.lock().invalidate_directory(dir.raw());
         if let (Some(changes), Ok(node)) = (self.changes.as_mut(), result.as_ref()) {
             changes.added(dir, name, Some(*node));
         }
@@ -1572,7 +1729,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     fn write_at(&mut self, file: NodeId, offset: u64, data: &[u8]) -> Result<usize, DriverError> {
         self.enforce_pressure();
         let result = self.inner.write_at(file, offset, data);
-        self.invalidate_written(file.raw());
+        self.invalidate_written(file);
         if let (Some(changes), Ok(_)) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(file);
         }
@@ -1582,7 +1739,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     fn truncate(&mut self, file: NodeId, size: u64) -> Result<(), DriverError> {
         self.enforce_pressure();
         let result = self.inner.truncate(file, size);
-        self.invalidate_written(file.raw());
+        self.invalidate_written(file);
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(file);
         }
@@ -1594,8 +1751,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     fn set_times(&mut self, node: NodeId, change: TimesChange) -> Result<TimesKept, DriverError> {
         self.enforce_pressure();
         let result = self.inner.set_times(node, change);
-        self.invalidate_stat(node.raw());
-        self.invalidate_dirents_embedding(node.raw());
+        self.invalidate_record(node);
         if let (Some(changes), Ok(_)) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(node);
         }
@@ -1607,7 +1763,7 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
     fn punch(&mut self, file: NodeId, offset: u64, len: u64) -> Result<(), DriverError> {
         self.enforce_pressure();
         let result = self.inner.punch(file, offset, len);
-        self.invalidate_written(file.raw());
+        self.invalidate_written(file);
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(file);
         }
@@ -1618,20 +1774,19 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
         self.enforce_pressure();
         let target = self.resolve_for_invalidation(dir, name);
         let result = self.inner.remove(dir, name);
-        let dir_raw = dir.raw();
-        match target {
-            Ok(Some(node)) => {
-                self.invalidate_lookups(dir_raw);
-                self.invalidate_everything_of(node);
-                self.invalidate_dirents(dir_raw);
-                self.invalidate_stat(dir_raw);
-                self.invalidate_dirents_embedding(dir_raw);
+        {
+            let mut kept = self.kept.lock();
+            match target {
+                Ok(Some(node)) => {
+                    kept.invalidate_directory(dir.raw());
+                    kept.invalidate_everything_of(node);
+                }
+                Ok(None) => {
+                    kept.invalidate_lookups(dir.raw());
+                    kept.invalidate_dirents(dir.raw());
+                }
+                Err(()) => kept.purge(),
             }
-            Ok(None) => {
-                self.invalidate_lookups(dir_raw);
-                self.invalidate_dirents(dir_raw);
-            }
-            Err(()) => self.purge(),
         }
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.removed(dir, name, target.ok().flatten().map(NodeId::from_raw));
@@ -1669,23 +1824,16 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
                 overwritten.ok().flatten().map(NodeId::from_raw),
             );
         }
-        let src_raw = src_dir.raw();
-        let dst_raw = dst_dir.raw();
+        let mut kept = self.kept.lock();
         let (Ok(moved), Ok(overwritten)) = (moved, overwritten) else {
-            self.purge();
+            kept.purge();
             return result;
         };
         for node in [moved, overwritten].into_iter().flatten() {
-            self.invalidate_everything_of(node);
+            kept.invalidate_everything_of(node);
         }
-        self.invalidate_lookups(src_raw);
-        self.invalidate_lookups(dst_raw);
-        self.invalidate_dirents(src_raw);
-        self.invalidate_dirents(dst_raw);
-        self.invalidate_stat(src_raw);
-        self.invalidate_stat(dst_raw);
-        self.invalidate_dirents_embedding(src_raw);
-        self.invalidate_dirents_embedding(dst_raw);
+        kept.invalidate_directory(src_dir.raw());
+        kept.invalidate_directory(dst_dir.raw());
         result
     }
 
@@ -1707,27 +1855,12 @@ impl<F: FilesystemRead + FilesystemWrite> FilesystemWrite for CachedFs<F> {
 
 impl<F: FilesystemRead + FilesystemSecurity> FilesystemSecurity for CachedFs<F> {
     fn security(&mut self, node: NodeId) -> Result<NodeSecurity, DriverError> {
-        self.enforce_pressure();
-        let raw = node.raw();
-        if let Some(entry) = self.sec.get(&raw) {
-            let sec = entry.sec;
-            let old_tick = entry.tick;
-            let tick = self.touch(ReclaimClass::FsMetadata, old_tick);
-            if let Some(entry) = self.sec.get_mut(&raw) {
-                entry.tick = tick;
-            }
-            self.accounting.record_hit(ReclaimClass::FsMetadata);
+        let hit = self.kept.lock().settled().sec_hit(node.raw());
+        if let Some(sec) = hit {
             return Ok(sec);
         }
-        self.accounting.record_miss(ReclaimClass::FsMetadata);
         let sec = self.inner.security(node)?;
-        let room = |cache: &mut Self| cache.sec.try_reserve(1).ok().map(|()| ((), 0));
-        let cost = (size_of::<NodeSecurity>(), ENTRY_OVERHEAD);
-        if let Some((tick, ())) = self.admit(KeyRef::Sec(raw), cost, room) {
-            if self.sec.try_insert(raw, SecEntry { sec, tick }).is_err() {
-                self.poison("index_divergence");
-            }
-        }
+        self.kept.lock().keep_sec(node.raw(), sec);
         Ok(sec)
     }
 
@@ -1737,9 +1870,8 @@ impl<F: FilesystemRead + FilesystemSecurity> FilesystemSecurity for CachedFs<F> 
         // Invalidate on success and failure alike; the next `security`
         // re-reads the stored record, and the change time every record of the
         // node carries moved with it.
-        self.invalidate_sec(node.raw());
-        self.invalidate_stat(node.raw());
-        self.invalidate_dirents_embedding(node.raw());
+        self.kept.lock().invalidate_sec(node.raw());
+        self.invalidate_record(node);
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.security_changed(node);
         }
@@ -1770,7 +1902,7 @@ impl<F: FilesystemRead + FilesystemLabel> FilesystemLabel for CachedFs<F> {
         // A format may keep its title in the root's own record, as AmigaDOS
         // keeps it in the root block.
         let root = self.inner.root().raw();
-        self.invalidate_stat(root);
+        self.kept.lock().invalidate_stat(root);
         result
     }
 }
@@ -1807,8 +1939,7 @@ where
         // Invalidate on success and failure alike; the next `node_info`
         // re-reads the stored record (attribute blocks count against the
         // inode's allocation), and so does every listing entry naming it.
-        self.invalidate_stat(node.raw());
-        self.invalidate_dirents_embedding(node.raw());
+        self.invalidate_record(node);
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(node);
         }
@@ -1832,8 +1963,7 @@ where
             Some(inner) => inner.remove_attr(node, key),
             None => return Err(DriverError::Unsupported),
         };
-        self.invalidate_stat(node.raw());
-        self.invalidate_dirents_embedding(node.raw());
+        self.invalidate_record(node);
         if let (Some(changes), Ok(())) = (self.changes.as_mut(), result.as_ref()) {
             changes.changed(node);
         }

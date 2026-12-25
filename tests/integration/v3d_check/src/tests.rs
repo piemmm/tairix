@@ -9,7 +9,8 @@ use tairix_drv_display_v3d::engine::{Engine, Record};
 use tairix_drv_display_v3d::gpu_model::Model;
 use tairix_drv_display_v3d::platform::Platform;
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Aspects, Format, FormatFeatures};
+use tairix_gpu::{Aspects, Format, FormatFeatures, FormatTable};
+use tairix_gpucheck::{Rendered, Subject};
 
 /// The machine the V3D is opened on: a Pi 4's smallest.
 const RAM: u64 = 1 << 30;
@@ -95,22 +96,21 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         model.nudge();
         answered
     });
+    // First: a rule broken says why a picture differs.
+    assert_eq!(model.breaches(), []);
+    assert_eq!(*kept.0.lock().expect("the records"), []);
     let answered = answered.unwrap_or_else(|refused| panic!("the V3D refused {refused}"));
-    assert_eq!(
-        tairix_gpucheck::compare(&answered, &expected).map_err(|differs| differs.to_string()),
-        Ok(())
-    );
-    // What the V3D states nothing of: a family that draws, 64-bit and
-    // 16-bit numbers, subgroups and four samples.
+    let differences = tairix_gpucheck::compare(&answered, &expected);
+    let differences: Vec<String> = differences.iter().map(ToString::to_string).collect();
+    assert_eq!(differences, Vec::<String>::new());
+    // What the V3D states nothing of: 64-bit and 16-bit numbers and
+    // subgroups.
     assert_eq!(
         tairix_gpucheck::unheld(&answered),
         [
-            "the render work",
             "the corpus's wide numbers",
             "the corpus's narrow numbers",
             "the corpus's subgroups",
-            "the corpus's multisampled images",
-            "the corpus's fragment stage",
         ]
     );
     let images = answered.images.as_ref().expect("the image work held");
@@ -138,8 +138,51 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     );
     let filtered: Vec<Format> = images.filtered.iter().map(|&(format, _)| format).collect();
     assert_eq!(filtered, [Format::Rgba8Unorm, Format::Rgba16Float]);
-    assert_eq!(model.breaches(), []);
-    assert_eq!(*kept.0.lock().expect("the records"), []);
+    drawn_as_stated(
+        answered.render.as_ref().expect("the render work held"),
+        formats,
+    );
+    // What only pictures of many tiles and thousands of cells ask of it.
+    let counts = model.counts();
+    assert!(counts.overflows > 0, "a binner never short of memory");
+    assert!(counts.early_draws > 0, "no early depth");
+}
+
+/// Every format the V3D states as a target or a depth is drawn into in each
+/// way `formats` states, and every stage's picture made.
+fn drawn_as_stated(render: &Rendered, formats: &FormatTable) {
+    let made = |of: Subject| render.pictures.iter().any(|picture| picture.of == of);
+    for format in Format::ALL {
+        let states = |features| formats.get(format).contains(features);
+        for samples in [1, 4] {
+            for (of, feature) in [
+                (
+                    Subject::Drawn(format, samples),
+                    FormatFeatures::COLOR_ATTACHMENT,
+                ),
+                (Subject::Blended(format, samples), FormatFeatures::BLENDED),
+                (
+                    Subject::Tested(format, samples),
+                    FormatFeatures::DEPTH_STENCIL,
+                ),
+            ] {
+                assert_eq!(made(of), states(feature), "{of}");
+            }
+        }
+        for (of, feature) in [
+            (Subject::Averaged(format), FormatFeatures::RESOLVED),
+            (Subject::Offset(format), FormatFeatures::DEPTH_STENCIL),
+        ] {
+            assert_eq!(made(of), states(feature), "{of}");
+        }
+    }
+    let count = |of: fn(&Subject) -> bool| {
+        let subjects = render.pictures.iter().map(|picture| picture.of);
+        subjects.filter(of).count()
+    };
+    let effects = 5 + 7;
+    assert_eq!(count(|of| matches!(of, Subject::Beside(..))), effects);
+    assert_eq!(count(|of| matches!(of, Subject::Stage(..))), effects + 2);
 }
 
 #[test]

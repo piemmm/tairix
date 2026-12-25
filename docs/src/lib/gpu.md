@@ -22,7 +22,7 @@ A `Device` is described by a `DeviceInfo`:
 | `heaps` | pools of memory, each with its size and whether it is the device's own |
 | `memory_types` | the kinds of memory an allocation is made in, each over one heap, with its `MemoryProperties`: device-local, host-visible, host-coherent, host-cached |
 | `queue_families` | sets of queues running one kind of work — `QueueCapabilities::TRANSFER`, `COMPUTE`, `GRAPHICS`, and `DEPTH_STENCIL` for transfers an engine that draws makes of depth and stencil, whether or not the device states its draws — how many queues of each a context has, at most `MAX_QUEUES_PER_FAMILY`, and the least its image copies move (`Granularity`): single texels for any family but a copy engine — one running transfers alone — whose copies move blocks of a power of two along each axis or whole levels |
-| `limits` | the bounds it puts on what is asked of it: the largest allocation, the alignments a buffer and a binding's offset take and the granularity a binding's size takes, image sizes and layers, the bits of a texel and of a level a filter's weights are taken to, bind sets, push-constant bytes, binding ranges and texel-buffer elements, workgroup sizes, counts and memory, per-invocation memory, its subgroup size, the longest a submission may run, a render pipeline's vertex attributes, buffers, offsets, strides and stage components, its colour targets, viewports, point sizes and line widths, and the records an indirect draw reads |
+| `limits` | the bounds it puts on what is asked of it: the largest allocation, the alignments a buffer and a binding's offset take and the granularity a binding's size takes, image sizes and layers, the bits of a texel and of a level a filter's weights are taken to, bind sets, push-constant bytes, binding ranges and texel-buffer elements, workgroup sizes, counts and memory, per-invocation memory, its subgroup size, the longest a submission may run, a render pipeline's vertex attributes, buffers, offsets, strides and stage components, its colour targets, viewports, point sizes and line widths, the records an indirect draw reads, and the largest index a draw's buffer names a vertex by, one less than the most vertices a draw of no indices makes |
 | `capabilities` | the shader capabilities of `lib/spirv`'s allow-list it runs |
 | `spirv_version` | the newest SPIR-V version it takes, 1.3 to the newest `lib/spirv` admits |
 | `features` | what it offers past the portable core: anisotropic filtering, mirror-clamp-to-edge, dual-source blending, logic operations, depth clamping, wide lines, large points, storage writes and atomics from a vertex or fragment stage, indirect draw records naming a first instance, and bindings of more than one descriptor |
@@ -198,11 +198,16 @@ mirror-clamp-to-edge need their features, and unnormalised coordinates take
 only their restricted form.
 
 `addressing` is which texels a sample reads: the texel a coordinate falls in,
-an address mode's wrap, an arrayed coordinate's layer rounded to even, the
-levels a level of detail reads with a tie going finer, and a cube's faces and
-the texels past their edges. The software device samples by these rules, and
-a hardware backend's model of its lookups reads them too, so the two pick the
-same texels.
+an address mode's wrap, an arrayed coordinate's layer rounded to even, what a
+coordinate's derivatives make a sample cover, the levels a level of detail
+reads with a tie going finer, and a cube's faces and the texels past their
+edges. A sampler that filters anisotropically averages as many places along
+the longer side of what its sample covers as that side is times as long as the
+shorter, up to its `max_anisotropy` and to the texels it covers (`Footprint`),
+each read at the level that share of it covers a texel of; a query of a
+sample's level answers the level it reads, between two where they are blended.
+The software device samples by these rules, and a hardware backend's model of
+its lookups reads them too, so the two pick the same texels.
 
 A view holds its image, and a texel buffer its buffer, as a buffer holds its
 memory.
@@ -381,12 +386,18 @@ fixed:
 A hardware device computes the same within Vulkan's bounds, and may differ
 from the software device only there: coverage at sub-pixel precision;
 interpolation; a value converted to a normalised target, blended into one or
-resolved, which only nought and one convert to alike on every device; the
-samples alpha-to-coverage keeps; a depth bias's least step; a line's width and
-a point's size, to the device's granularity; whether a point centred outside
-the clip volume is drawn where its square reaches the viewport, and the
-samples near where a line leaves the clip volume; and, where a viewport's edge
-falls within a pixel, which of that pixel's samples a point or line covers.
+resolved, which only nought and one convert to alike on every device; whether a
+channel below nought, of a colour or of the blend constant, is held to nought
+before it is blended into a target of unsigned floats, or only what the blend
+leaves is, which certified devices differ in; the sign of a nought a blend
+leaves; the samples alpha-to-coverage keeps; a depth bias's least step, as much
+as two of a fixed-point depth's own; a line's width and a point's size, to the
+device's granularity; whether a point centred outside the clip volume is drawn
+where its square reaches the viewport, and the samples near where a line leaves
+the clip volume; where a viewport's edge falls within a pixel, which of that
+pixel's samples a point or line covers; and whether a fragment that breaks the
+order its stage promised of its depth (`DepthGreater`, `DepthLess`,
+`DepthUnchanged`) is drawn.
 
 ## Submitting work
 
@@ -399,11 +410,11 @@ A `CommandBuffer` records:
 | `update_buffer` | writes bytes recorded with the command | whole words, at most `MAX_UPDATE_BYTES` |
 | `copy_buffer_to_image`, `copy_image_to_buffer` | moves texels between a buffer laid out in rows and slices and one aspect of a single-sampled image's level and layers | each region within both; a row at least the region's width and whole texels, as many rows a slice as the region; a row's pitch at most `MAX_BYTES_PER_ROW`, 2<sup>31</sup> − 1 bytes (`Error::TooLarge`); the depth of `Depth24PlusStencil8` never copied; no texel or byte written twice; the buffer's range not meeting the image's placement |
 | `copy_image` | moves texels between images of one sample count, the same plane — `Depth24PlusStencil8`'s depth too, between images of the format — and texels of one size, of one kind or a rectangle's and a volume's | each region within both; no texel written twice, and within one image none both read and written; two images whose placements meet refused |
-| `clear_image` | writes one value over ranges of an image, in each aspect a range names, an integer channel keeping the value's low bits — `ClearValue::held` answers the value as a format holds it, and `ClearValue::texel` the texel a clear writes in a plane, as a copy of the plane to a buffer holds it, which a hardware backend's clear writes — every plane but a depth whose bits the device chooses | a float, signed or unsigned colour of the format's kind, or a depth within `0.0..=1.0` and a stencil value |
+| `clear_image` | writes one value over ranges of an image, in each aspect a range names, a float channel rounded to what its format holds and an integer one keeping the value's low bits — `ClearValue::held` answers the value as a format holds it, and `ClearValue::texel` the texel a clear writes in a plane, as a copy of the plane to a buffer holds it, which a hardware backend's clear writes — every plane but a depth whose bits the device chooses | a float, signed or unsigned colour of the format's kind, or a depth within `0.0..=1.0` and a stencil value |
 | `dispatch` | runs a compute pipeline's workgroups, so many along each axis, with its bind sets and push constants, read as words once as they are recorded and shared by every submission | one bind set for each set of the pipeline's layout, each laid out as that set (`Error::Bindings`); the push constants exactly the layout's bytes (`Error::Shape`); counts within `max_workgroup_count` (`Error::TooLarge`); at most `MAX_DISPATCH_SETS` sets and `MAX_PUSH_BYTES` bytes (`Error::TooMany`, when recorded) |
 | `dispatch_indirect` | `dispatch` with its counts three little-endian words read from a buffer when it runs | the buffer made `INDIRECT` (`Error::Usage`), the offset whole words (`Error::Misaligned`), and twelve bytes within the buffer (`Error::OutOfRange`) |
 | `render_pass` | loads its attachments — keeping what each held or clearing it within the pass's area — runs the draws its closure records in order, and resolves its four-sample targets | some attachment (`Error::Empty`); each a two-dimensional view of one level and layer of an image made for the attachment use (`Error::Usage`, `Error::Shape`), in a format the device states the use and sample count of (`Error::Unsupported`), a depth-stencil view of all its format's aspects (`Error::Aspect`); all of one extent (`Error::Shape`) and sample count (`Error::Samples`), none meeting another (`Error::Overlap`); a resolve from four samples to one (`Error::Samples`) of the same extent and format (`Error::Shape`) the device resolves (`Error::Unsupported`); a clear of the format's kind, its depth within `0.0..=1.0` (`Error::Shape`); an area not empty (`Error::Empty`) and within the attachments (`Error::OutOfRange`); at most `max_color_attachments` targets (`Error::TooMany`), and `MAX_PASS_ATTACHMENTS` when recorded |
-| `draw`, `draw_indexed` | within a pass: instances of a range of vertices, or of the vertices a range of indices names, each index added to a base vertex, drawn with a pipeline, its bind sets, push constants and vertex buffers, a viewport, a scissor, a stencil reference and a blend constant | the pipeline's targets and depth-stencil format the pass's (`Error::Interface`), at its sample count (`Error::Samples`); sets and push constants as a dispatch's; a vertex buffer made `VERTEX` for each of the pipeline's (`Error::Bindings`, `Error::Usage`), indices made `INDEX` at a multiple of their size, and each vertex buffer's offset into its memory a whole number of its attributes' widest alignment (`Error::Misaligned`); each buffer's offset within it, a viewport finite, wider than nought and not flat, within the device's dimensions and bounds and its depths within `0.0..=1.0`, a scissor whose far edges a `u32` holds, ranges in order and a blend constant finite (`Error::OutOfRange`); nothing a stage of it sees, nor its vertices, indices or records, reaching an attachment the pass writes, and nothing a stage of it writes reaching a depth-stencil attachment the pass only tests, which its loads keep and none of its draws writes (`Error::Overlap`); at most `MAX_DRAW_VERTEX_BUFFERS` vertex buffers when recorded (`Error::TooMany`) |
+| `draw`, `draw_indexed` | within a pass: instances of a range of vertices, or of the vertices a range of indices names, each index added to a base vertex, drawn with a pipeline, its bind sets, push constants and vertex buffers, a viewport, a scissor, a stencil reference and a blend constant | the pipeline's targets and depth-stencil format the pass's (`Error::Interface`), at its sample count (`Error::Samples`); sets and push constants as a dispatch's; a vertex buffer made `VERTEX` for each of the pipeline's (`Error::Bindings`, `Error::Usage`), indices made `INDEX` at a multiple of their size, and each vertex buffer's offset into its memory a whole number of its attributes' widest alignment (`Error::Misaligned`); each buffer's offset within it, a viewport finite, wider than nought and not flat, within the device's dimensions and bounds and its depths within `0.0..=1.0`, a scissor whose far edges a `u32` holds, ranges in order, one of indices within those its buffer holds, and a blend constant finite (`Error::OutOfRange`); no more vertices of a draw of no indices than one past `max_draw_index` (`Error::TooLarge`); nothing a stage of it sees, nor its vertices, indices or records, reaching an attachment the pass writes, and nothing a stage of it writes reaching a depth-stencil attachment the pass only tests, which its loads keep and none of its draws writes (`Error::Overlap`); at most `MAX_DRAW_VERTEX_BUFFERS` vertex buffers when recorded (`Error::TooMany`) |
 | `draw_indirect`, `draw_indexed_indirect` | within a pass: `draw` or `draw_indexed` once for each of `count` records in a buffer, `stride` bytes apart, each four little-endian words — its vertices, its instances, its first vertex and its first instance (`DRAW_RECORD_BYTES`) — or for an indexed draw five — its indices, its instances, its first index, the signed word added to each index and its first instance (`INDEXED_DRAW_RECORD_BYTES`) | as `draw` and `draw_indexed`; the buffer made `INDIRECT` (`Error::Usage`); its offset whole words, and where there are several records the stride too (`Error::Misaligned`); several records a record or more apart (`Error::OutOfRange`); no more than the device's `max_draw_indirect_count` (`Error::TooLarge`); every record within the buffer, and for none the offset (`Error::OutOfRange`) |
 
 Recording checks only that what is named belongs to the context. Everything
@@ -435,10 +446,10 @@ reaching the level's edge, or for whole levels the level itself
 copy engine has them run beside the work of the device's other families.
 
 A draw's scissor is held to its pass's area, and its samples to its viewport.
-Its vertex attributes and indices
-past their buffers read zero, as a shader's accesses past a binding do; an
-attribute's format lacking a channel its input reads gives it zero, its alpha
-one.
+Its vertex attributes past their buffers read zero, as a shader's accesses
+past a binding do, and so does an index a record takes from past its buffer;
+an attribute's format lacking a channel its input reads gives it zero, its
+alpha one.
 
 The bounds are security bounds rather than capacities: they cap the work one
 request asks of the checker and do not move to admit an oversize submission.
@@ -475,21 +486,34 @@ request asks of the checker and do not move to admit an oversize submission.
 Releasing a timeline while queued work still waits on or signals it lets that
 work finish first.
 
-A dispatch's workgroups run in no order against each other; every command after
-it sees everything it wrote. So with a pass: its draws' samples are tested,
-blended and written in the order drawn, but the memory its shaders write is
-ordered with nothing else in the pass, and a pass that reads through a binding
-memory one of its shaders writes, or whose fragments store to one word, leaves
-what it read and that word to the device, as racing workgroups do; every
-command after it sees everything it wrote. An indirect dispatch whose counts, read when it
-runs, pass the device's loses its context (`Loss::Fault`), and a count of zero
-along an axis runs nothing. An indirect draw reads each record once, as its
-pass reaches it, so the record an earlier command wrote is the one it draws,
-and one a shader of the same pass writes is the device's to read before the
-write or after it. Its vertex and instance numbers wrap past the last; an
-index's place does not, so one past the index buffer however far reads nought.
-A record naming a first instance other than nought loses the context on a
-device that does not state `DRAW_INDIRECT_FIRST_INSTANCE` (`Loss::Fault`).
+A dispatch's workgroups run in no order against each other; every command
+after it sees everything it wrote. So with a pass: its draws' samples are
+tested, blended and written in the order drawn, but the memory its shaders
+write is ordered with nothing else in the pass, and a pass that reads through
+a binding memory one of its shaders writes, or whose fragments store to one
+word, leaves what it read and that word to the device, as racing workgroups
+do; every command after it sees everything it wrote. A barrier that some of a
+workgroup's invocations end without reaching is the device's too, which may
+hold the others there until the job's deadline. An indirect dispatch whose
+counts, read when it runs, pass the device's loses its context
+(`Loss::Fault`), and a count of zero along an axis runs nothing. An indirect
+draw reads each record once, as its pass reaches it, so the record an earlier
+command wrote is the one it draws, and one a shader of the same pass writes is
+the device's to read before the write or after it. Its vertex and instance
+numbers wrap past the last; an index's place does not, so one past the index
+buffer however far reads nought. A record naming a first instance other than
+nought loses the context on a device that does not state
+`DRAW_INDIRECT_FIRST_INSTANCE` (`Loss::Fault`), and one of more vertices than
+a draw given its counts may make may.
+
+What a shader reads past a bound is zero and what it writes there lands nowhere
+([the bounds](spirv.md#the-guard-pass)). Four answers are a device's own, as
+Vulkan leaves them, and none is of memory past the bound: what an atomic answers
+past its buffer's range or its image, or a helper, for which it writes nothing;
+what a read past a range answers an invocation that wrote there itself, zero or
+what it wrote; what a read through one binding answers of memory written through
+another; and what a derivative, or a sample whose level comes of one, reads where
+a quad's invocations have parted.
 
 Whether two things a submission names **meet** is the model's decision, the
 same on every backend whatever its texel layout. A buffer's range meets the
@@ -591,31 +615,39 @@ hardware backend is its driver's own.
 A driver implements `Hardware` for its own device and makes a `Device` of it
 with `Device::hardware`, stating its `DeviceInfo`, each queue family's engine
 depth and the clock its deadlines are read from, and is refused in its own
-terms: `DriverError::Unsupported` for a description no context could be
-served by, `OutOfMemory` where the model cannot be held. The model checks,
-charges, files and orders everything; the backend makes a context's form on
-the device — told the bytes the context may hold, and answering the bytes of
-memory the device keeps for it besides, which are charged to the context as
-its own state is — and memory in a context, answering the bytes of the
-device's memory it took past those asked for, which are charged as those are;
-it reads and writes host-visible memory, and runs each ready job. The charges
-for what the device keeps are handed to the backend as an `Upkeep`, a
-context's through `keep` and a memory's through `pay`, and the backend holds
-each until its device has let that memory go, or `owe`s it where the device
-lets it go only as the context ends. A compute pipeline is made with a
-`Keep`, whose `charge` charges its context and the device's working heap for
-the device memory it keeps before that memory is made, the pipeline holding
-the `Upkeep` it answers; a render pipeline is made with none, as no device
-keeps memory a context's limit measures for one. `run` is
-handed a `Job` — its context, its queue, its deadline and its commands, every
-range proved within the memories they name, reached in order or by index
-(`Commands::get`) by a backend running a job a piece at a time — and answers
-it with `Job::finish`, run to its end or lost. `Job::answer` answers it the
-same way before the device has stopped it, the memory its commands reach held
-until the job is dropped; only the first answer counts. A job dropped
-unanswered loses its context as a fault, so none goes unaccounted. `run` is
-called without the model's lock and never waits; what the backend makes it
-may wait on its device for.
+terms: `DriverError::Unsupported` for a description no context could be served
+by, `OutOfMemory` where the model cannot be held. The model checks, charges,
+files and orders everything; the backend makes a context's form on the device
+— told the bytes the context may hold, and answering the bytes of memory the
+device keeps for it besides, which are charged to the context as its own state
+is — and memory in a context, answering the bytes of the device's memory it
+took past those asked for, which are charged as those are; it reads and writes
+host-visible memory, and runs each ready job. The charges for what the device
+keeps are handed to the backend as an `Upkeep`, a context's through `keep` and
+a memory's through `pay`, and the backend holds each until its device has let
+that memory go, or `owe`s it where the device lets it go only as the context
+ends. A pipeline is made with a `Keep`, whose `charge` charges its context and
+the device's working heap for the device memory it keeps before that memory is
+made, the pipeline holding the `Upkeep` it answers. `run` is handed a `Job` —
+its context, its queue, its deadline and its commands, every range proved
+within the memories they name, reached in order or by index (`Commands::get`)
+by a backend running a job a piece at a time — and answers it with
+`Job::finish`, run to its end or lost. `Job::answer` answers it the same way
+before the device has stopped it, the memory its commands reach held until the
+job is dropped; only the first answer counts. A job dropped unanswered loses
+its context as a fault, so none goes unaccounted. `run` is called without the
+model's lock and never waits; what the backend makes it may wait on its device
+for.
+
+What running a job makes beyond its commands and what the device keeps for the
+context already, `run_bytes` states, charged as the job is submitted. Memory a
+device goes on keeping for the context past the job — a tile renderer's, say —
+it pays for with `Job::keep`: out of that charge as far as it goes, then of
+the context's limit and the working heap, the `Upkeep` answered joined to what
+it holds already (`Upkeep::absorb`) and given back in part as it lets some go
+(`Upkeep::release`). It cuts what it keeps only within `Job::alone`, which
+runs where the context has no other work queued or running, since such work
+was charged against what was kept as it was submitted.
 
 No hardware device can stop a job once started, so the model watches each
 one: a job past its deadline is answered as overran, its context lost and the
@@ -899,21 +931,28 @@ fill of the whole heap runs far past a deadline.
 module's compute entry point on the software device over buffers of words,
 each bound at its place, and answers each buffer's words: what the pinned
 set's conformance cases and a hardware backend's tests hold a device to.
-`SoftwareGpu::run_given` runs one over images, samplers and texel buffers
-too (`testing::compute::Given`), each image's texels given and answered
-level by level, layer by layer, row by row (`texel_byte`), so a backend
-laying images out its own way is held to the same texels.
-`testing::compute::dispatch` submits the same dispatch on any device and
-answers its fence, so a backend whose test steps its own engine collects the
-words once it has, and `Layouts` makes one entry point's module and layouts
-for a test building its own pipelines and sets. `testing::software` makes
-the software device of a machine of the memory a test names, a second family
-stated beside its own where given, and `testing::software_limited` one
-stating the test's limits in place of its own, so a client is held to bounds
-smaller than the software device's.
-`Device::expire` (the same feature) answers every job past its deadline at a
-moment the test names as overran, as the runtime serving a device does, so a
-hardware backend's tests drive the watchdog with no channel served.
+`SoftwareGpu::run_given` runs one over images, samplers and texel buffers too
+(`testing::compute::Given`), each image's texels given and answered level by
+level, layer by layer, row by row (`texel_byte`), so a backend laying images
+out its own way is held to the same texels. `testing::compute::dispatch`
+submits the same dispatch on any device and answers its fence, so a backend
+whose test steps its own engine collects the words once it has, and `Layouts`
+makes one entry point's module and layouts for a test building its own
+pipelines and sets. `testing::software` makes the software device of a machine
+of the memory a test names, a second family stated beside its own where given,
+and `testing::software_limited` one stating the test's limits in place of its
+own, so a client is held to bounds smaller than the software device's.
+`testing::draw` does the same for drawing: a `Scene` is passes over targets of
+their own described whole, each `SceneDraw` its stages, what they and its
+vertices are read from and its pipeline's and its own state, drawn on the
+software device (`SoftwareGpu::draw`) or any other (`Scene::draw`) and
+answered as the texels of every target a buffer holds and the words of every
+descriptor (`Pictures`). `testing::texel` is the software device's texel
+codec, for a model of a device whose tile buffer moves texels to and from
+memory. `Device::expire` (the same feature) answers every job past its
+deadline at a moment the test names as overran, as the runtime serving a
+device does, so a hardware backend's tests drive the watchdog with no channel
+served.
 
 - The model's tests drive engines of any depth through dispatch, completion and
   reset: a reset losing the overrunning and begun contexts and running the rest
@@ -971,9 +1010,14 @@ hardware backend's tests drive the watchdog with no channel served.
 - The format, texel, layout, image, sampler and image-device tests hold every
   format's texels to a round trip through its encoding, the sRGB tables to
   `lib/colour`'s transfer, the packed and shared-exponent encodings to their
-  rounding and saturation, every image, view, texel-buffer and sampler
-  description to the device's refusals, and every copy and clear to the texels
-  it lands and the planes, layers and memory it leaves alone.
+  rounding and saturation, a clear's value a format does not hold to the one
+  its texel reads as, every image, view, texel-buffer and sampler description
+  to the device's refusals, and every copy and clear to the texels it lands
+  and the planes, layers and memory it leaves alone. The addressing tests hold
+  what a sample covers to its derivatives — one place at the level of its
+  longer side, or several laid evenly about its middle at its shorter's, no
+  more than the texels it covers — and a level's bias, its range and what a
+  query answers to the level read.
 - The binding tests make a layout of every kind of binding and a bind set
   whole over it, refuse each check on each kind, hold a bind set's memory past
   every handle it was made from, agree an assembled compute shader with a
@@ -1003,39 +1047,42 @@ hardware backend's tests drive the watchdog with no channel served.
 - The render pipeline tests make a pipeline and refuse each disagreement of
   its stages, targets and state, an attribute past the device's locations, a
   second colour read where its stage writes none or past the first target, and
-  a stage writing storage on a device not stating it. The pass tests refuse a
-  pass whose attachments or area disagree, a resolve into another extent or
-  from one sample, a draw its pipeline could not run, a draw binding or reading
-  as vertices, indices or records what its pass renders to — but only through
-  the stages that see it, not where it reads none of it, and a depth-stencil
-  attachment only tested read but not written — an attachment in a format the
-  device does not render to, an
-  indirect draw's records each way they are checked, at the edges they are
-  admitted, and past the records a device reads. The
-  render tests pin the pixels of coverage and shared edges, each
-  interpolation qualifier across a near-plane clip, depth, depth bias, stencil,
-  blending, write masks and the blend constant, points and lines, strips, fans
-  and a restarted indexed strip, four samples resolved and masked, early and
-  late tests counted, discards, quads of many primitives blended in order, a
-  pass of many bins and flushes, a culled face and a flipped viewport, a pass
-  of no draws, a target no output writes and an output of fewer components, a
-  depth-fail operation written though a fragment stage shades, a viewport
-  smaller than its scissor, plain and flipped, a sample mask holding early
-  depth writes to its samples, a fragment's `SampleMask` input and centroid
-  before its tests, and a stage reading its sample index shaded per sample,
-  each input interpolated where its sampling says; they draw a pass to the same bytes on one participant,
-  several in reverse order and several threads, pass over a draw of billions of
-  empty instances, restarting or not, gather the memories of thousands of
-  draws' distinct sets once, resolve a large set shared by thousands of draws
-  once, charge a queued pass for its own bytes, and name a refused draw among
-  its pass's commands. The indirect tests draw each record as the direct
-  draw it names, of vertices and of either width of index, blended and
-  replaced, its records apart by more than their size, a draw of no records
-  and one of one whose stride goes unread; read a record an earlier command
-  of the submission wrote and one written after the draw was recorded; wrap
-  vertex and instance numbers past the last and not an index's place; lose a
-  context to a record naming a first instance its device does not state; and
-  stop a draw of records enough to reach the clock at its deadline.
+  a stage writing storage on a device not stating it; a topology's primitives
+  read their run and nothing past it, and a depth state writes only where a
+  test may change what is held. The pass tests refuse a pass whose attachments
+  or area disagree, a resolve into another extent or from one sample, a draw
+  its pipeline could not run, a draw binding or reading as vertices, indices
+  or records what its pass renders to — but only through the stages that see
+  it, not where it reads none of it, and a depth-stencil attachment only
+  tested read but not written — an attachment in a format the device does not
+  render to, a draw of more vertices than its device makes at once or of
+  indices past those its buffer holds, an indirect draw's records each way
+  they are checked, at the edges they are admitted, and past the records a
+  device reads. The render tests pin the pixels of coverage and shared edges,
+  each interpolation qualifier across a near-plane clip, depth, depth bias,
+  stencil, blending, write masks and the blend constant, points and lines,
+  strips, fans and a restarted indexed strip, four samples resolved and
+  masked, early and late tests counted, discards, quads of many primitives
+  blended in order, a pass of many bins and flushes, a culled face and a
+  flipped viewport, a pass of no draws, a target no output writes and an
+  output of fewer components, a depth-fail operation written though a fragment
+  stage shades, a viewport smaller than its scissor, plain and flipped, a
+  sample mask holding early depth writes to its samples, a fragment's
+  `SampleMask` input and centroid before its tests, and a stage reading its
+  sample index shaded per sample, each input interpolated where its sampling
+  says; they draw a pass to the same bytes on one participant, several in
+  reverse order and several threads, pass over a draw of billions of empty
+  instances, restarting or not, gather the memories of thousands of draws'
+  distinct sets once, resolve a large set shared by thousands of draws once,
+  charge a queued pass for its own bytes, and name a refused draw among its
+  pass's commands. The indirect tests draw each record as the direct draw it
+  names, of vertices and of either width of index, blended and replaced, its
+  records apart by more than their size, a draw of no records and one of one
+  whose stride goes unread; read a record an earlier command of the submission
+  wrote and one written after the draw was recorded; wrap vertex and instance
+  numbers past the last and not an index's place; lose a context to a record
+  naming a first instance its device does not state; and stop a draw of
+  records enough to reach the clock at its deadline.
 - The lowering tests keep no room in a program's tables past their entries,
   give an insertion into a value it outlives that value's slot, and break a
   cycle of phi copies through the scratch planes; the register tests widen
@@ -1087,13 +1134,14 @@ hardware backend's tests drive the watchdog with no channel served.
   engine of a drawn granularity, its rules restated in the reference. One
   makes bind sets over ranges and views fit and not, and submits dispatches
   and passes, direct and indirect, their draws direct, indexed and indirect,
-  each sound or carrying faults from a stated catalogue: a refusal is at the
-  first command carrying faults, with one of its refusals, and changes
-  nothing; an admitted submission runs on a device of one participant and on a
-  twin of several drawing each record as the direct draw it names, every byte
-  of the two alike, every buffer byte the reference's, and an image's bytes
-  changed only where a pass renders or a clear writes; and an indirect
-  dispatch's counts past the device's lose the context.
+  their records' indices reaching past their buffers, each sound or carrying
+  faults from a stated catalogue: a refusal is at the first command carrying
+  faults, with one of its refusals, and changes nothing; an admitted
+  submission runs on a device of one participant and on a twin of several
+  drawing each record as the direct draw it names, every byte of the two
+  alike, every buffer byte the reference's, and an image's bytes changed only
+  where a pass renders or a clear writes; and an indirect dispatch's counts
+  past the device's lose the context.
 - `tests/fuzz_shader.rs` (in `cargo xtask fuzz`) generates compute modules the
   validator admits — every scalar kind, vectors, selections and data-dependent
   loops with early breaks, calls, barriers, subgroup operations, and memory
@@ -1104,21 +1152,23 @@ hardware backend's tests drive the watchdog with no channel served.
   depths no context could be served by refused as unsupported, a job reaching
   the device whole and its fence landing once answered, an engine starting no
   more jobs than its depth, a job answered with a loss or dropped unanswered
-  losing its context, the watchdog answering an overrun as overran and
-  telling the backend, a context going with the last of its memory and work,
-  what the device takes past an allocation's size and the host memory holding
-  it charged to the context and refused past its limit, an image made, placed
+  losing its context, the watchdog answering an overrun as overran and telling
+  the backend, a context going with the last of its memory and work, what the
+  device takes past an allocation's size and the host memory holding it
+  charged to the context and refused past its limit, an image made, placed
   where the device's requirements say and seen through the device in its own
-  context, a description stating draws served whole, a render pipeline and
-  its pass reaching the backend as the model checked them, a set and a
-  pipeline reaching it as checked and their dispatches as recorded, the
-  device memory a compute pipeline keeps charged before it is made, refused
-  past its context's limit with nothing kept and given back as it goes, each
-  binding placed among its set's descriptors as `Sets::resource` numbers
-  them, a set
-  binding samplers, images and texel buffers each as the device made it, and
-  a job carrying every image command, each naming where its memory and images
-  lie.
+  context, a description stating draws served whole, a render pipeline and its
+  pass reaching the backend as the model checked them, a set and a pipeline
+  reaching it as checked and their dispatches as recorded, the device memory a
+  compute or render pipeline keeps charged before it is made, refused past its
+  context's limit with nothing kept and given back as it goes, what running a
+  job makes charged as it is submitted and refused past the limit, what of it
+  the device keeps outliving the job, paid for out of its charge first and
+  joined to what the context already pays, a job alone only while its context
+  has no other, each binding placed among its set's descriptors as
+  `Sets::resource` numbers them, a set binding samplers, images and texel
+  buffers each as the device made it, and a job carrying every image command,
+  each naming where its memory and images lie.
 - The served tests serve the software device in this process and compare
   what a client sees with what the device answers directly — transfers,
   refusals (bits no usage names among them), timelines and fences, imports,
@@ -1164,8 +1214,9 @@ hardware backend's tests drive the watchdog with no channel served.
   atomic views on threads of their own, which the determinism tests run at a
   size the interpreter finishes. It skips the test that asks the host for an
   exbibyte, which the interpreter cannot represent, and the deadline,
-  lowering- and specialization-budget, instruction-case — guarded and not —
-  and many-draw pass tests whose extent is their assertion, and leaves out the
+  lowering- and specialization-budget, instruction-case — guarded and not, and
+  the guard's answers at their edges — and many-draw pass tests whose extent is
+  their assertion, and leaves out the
   `lowering_memory` binary, built to the lowering bound, the `served_memory`
   binary, whose one thread reaches no lock under contention, and the
   `fuzz_shader` harness, whose runners deal their pieces on one thread; those

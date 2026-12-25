@@ -1,6 +1,6 @@
 [package]
 name = "tairix-drv-display-v3d"
-description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation; the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver; and the GPU served through lib/gpu, its transfers run through the tile buffer and its compute dispatches on the compute shader dispatcher."
+description = "TAIRiX Raspberry Pi 4 GPU driver: the V3D 4.2's QPU instruction set, modelled, encoded and decoded totally and shown in Mesa's notation; the compiler from the shared shader IR to it, run in a compile sandbox and admitted by the driver; and the GPU served through lib/gpu, its transfers and render passes run through the tile buffer and its compute dispatches on the compute shader dispatcher."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,14 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The QPU model compiled programs run on in tests (`model`). Test
-# scaffolding; no TAIRiX build enables it.
-test-support = ["dep:tairix-util", "dep:tairix-mix", "dep:tairix-colour"]
+# The models compiled programs and the lists the driver writes run on in tests
+# (`model`, `gpu_model`). Test scaffolding; no TAIRiX build enables it.
+test-support = [
+    "dep:tairix-mix",
+    "dep:tairix-colour",
+    "dep:tairix-raster",
+    "tairix-gpu/test-support",
+]
 
 [dependencies]
 # The driver ABI: its errors, capabilities, bind keys and clock.
@@ -47,12 +52,16 @@ tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0" }
 # The pinned texel moves every copy and clear of an image runs.
 tairix-shaders = { path = "../../../lib/shaders", version = "=0.0.0" }
-# The model's SFU: the functions it computes, correctly rounded, and the
-# finaliser its coarse estimates are drawn through; and its TMU's decoding of
-# narrow floats and sRGB.
-tairix-util = { path = "../../../lib/util", version = "=0.0.0", optional = true }
+# The nearest half float to a blend's constant, the packets' flags, and the
+# functions the model's SFU and TMU compute, correctly rounded.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
+# The finaliser the model's coarse estimates are drawn through, and its TMU's
+# decoding of sRGB.
 tairix-mix = { path = "../../../lib/mix", version = "=0.0.0", optional = true }
 tairix-colour = { path = "../../../lib/colour", version = "=0.0.0", optional = true }
+# What the GPU model covers, tests and blends primitives with, as the software
+# device does.
+tairix-raster = { path = "../../../lib/raster", version = "=0.0.0", optional = true }
 
 # `src/main.rs` is the `Run` binary the signed bundle installs; it links the
 # userland runtime, so its own dependencies are pulled in only for the
@@ -74,6 +83,8 @@ tairix-drv-display-v3d = { path = ".", version = "=0.0.0", features = ["test-sup
 tairix-gpu = { path = "../../../lib/gpu", version = "=0.0.0", features = ["test-support"] }
 # The assembler the compiler's tests write modules in.
 tairix-spirv = { path = "../../../lib/spirv", version = "=0.0.0", features = ["test-support"] }
+# The front end the drawing tests write their stages in.
+tairix-wgsl = { path = "../../../lib/wgsl", version = "=0.0.0" }
 # The logged, replayable seed the instruction-set fuzz harness draws from.
 tairix-fuzzseed = { path = "../../../tests/fuzzseed", version = "=0.0.0" }
 # The runner the software device the transfer harness compares against runs

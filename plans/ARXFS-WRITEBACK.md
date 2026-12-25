@@ -613,7 +613,9 @@ volume mid-operation never delays the scan; `LateFilesystem` implements
 `VolumeHost` itself and is installed on every driver by `register` — one
 choke point, every port, every mount kind. `publish_due` takes the due set
 under the registry lock (consuming each deadline, so a fired one cannot re-arm
-in the past), then publishes in deadline order with the lock released. One task
+in the past), then publishes in deadline order with the lock released. It then
+frees what a last release left nameless, until none is queued, since a release
+during a publish may have spent its wake on that publish's own wait. One task
 serves every mount: `writeback_service::start`, admitted from the shared
 `finish_unlock` tail, parks on `WRITEBACK_WAITQ` with the soonest deadline any
 volume published. A driver reports a *sooner* deadline through

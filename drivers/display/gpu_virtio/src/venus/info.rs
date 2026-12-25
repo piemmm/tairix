@@ -1296,6 +1296,8 @@ fn limits(
         max_point_size: whole(host.point_sizes[1]),
         max_line_width: whole(host.line_widths[1]),
         max_draw_indirect_count: host.draw_indirect_count.max(1),
+        // Whole words, where it draws at all: `draw_features` enables them.
+        max_draw_index: u32::MAX,
     })
 }
 

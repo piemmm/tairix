@@ -6,9 +6,12 @@
 
 use alloc::vec::Vec;
 
-use tairix_gpu::{Aspects, ClearValue, Format, ImageRange};
+use tairix_gpu::{
+    Aspects, ClearValue, Extent3d, Format, ImageDesc, ImageDimension, ImageRange, ImageUsage, Rect,
+};
 
 use super::*;
+use crate::image::tests::view_of;
 use crate::texture::{depth24, TextureState};
 
 const MIB: u64 = 1 << 20;
@@ -256,4 +259,54 @@ fn a_clear_s_units_are_its_ranges_levels_in_turn() {
             None
         ]
     );
+}
+
+/// What a pass clears of a target is its area alone, in one move: each pixel
+/// of four samples a square of two texels.
+#[test]
+fn an_area_s_clear_is_one_move_over_every_sample_of_its_pixels() {
+    let area = Rect {
+        x: 3,
+        y: 5,
+        width: 10,
+        height: 7,
+    };
+    let value = ClearValue::Uint([9, 8, 7, 6]);
+    for (samples, sides) in [(1, 1), (4, 2)] {
+        let view = view_of(&ImageDesc {
+            dimension: ImageDimension::D2,
+            format: Format::Rgba8Uint,
+            extent: Extent3d {
+                width: 40,
+                height: 24,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples,
+            usage: ImageUsage::COLOR_ATTACHMENT,
+        });
+        let clear = Transfer::ClearArea {
+            image: view.image(),
+            value,
+            aspects: Aspects::COLOR,
+            at: view.first(),
+            area,
+            staged: 0x4000,
+        };
+        assert!(clear.has(0) && !clear.has(1));
+        let planned = clear
+            .plan(0, 0)
+            .unwrap_or_else(|loss| panic!("{loss:?}"))
+            .expect("a move");
+        assert_eq!(planned.push.to, [3 * sides, 5 * sides, 0, 0], "{samples}");
+        assert_eq!(planned.push.extent, [10 * sides, 7 * sides], "{samples}");
+        assert_eq!(planned.counts[2], 1);
+        assert_eq!(
+            planned.staged,
+            value.texel(Format::Rgba8Uint, Aspects::COLOR)
+        );
+        let past = clear.plan(0, 1).unwrap_or_else(|loss| panic!("{loss:?}"));
+        assert!(past.is_none(), "{samples}: one move");
+    }
 }

@@ -44,8 +44,9 @@ pub enum Error {
     NoSuchQueue,
     /// Past what the device takes: an allocation past its largest, an image,
     /// view, texel buffer, workgroup, working set or program past its limits,
-    /// a copy's row pitch past its bound, or a module whose constants or
-    /// lowering pass their fixed bounds.
+    /// a draw of more vertices than it makes at once, a copy's row pitch past
+    /// its bound, or a module whose constants or lowering pass their fixed
+    /// bounds.
     TooLarge,
     /// A size of zero, or a usage of none.
     Empty,

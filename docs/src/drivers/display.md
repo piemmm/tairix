@@ -169,7 +169,7 @@ desktop uses the layers and the plane is [the window manager's](../desktop/wm.md
 | gpu_virtio   | `tairix-drv-display-gpu-virtio`      | a virtio GPU on virtio-mmio or virtio-PCI: frames are resource backings, the pointer its cursor, the console hosted on it; where the device offers Venus, its contexts, host blobs in the host-visible region and command streams, and the GPU served on its node's channel | host-side tests against a model device and a model renderer, fuzz harnesses over its reading of the device's answers and the renderer's Venus replies, aarch64, riscv64 and x86_64 QEMU verticals, and the x86_64 Venus verticals — with no unit, behind VT-d, and beside a unit its PCI host bypasses |
 | bcm2711_hvs  | `tairix-drv-display-bcm2711-hvs`     | the Pi 4's HVS and HDMI pixel valves, driven natively, its encoders over `encoder-v1` | host-side tests against a register-level model |
 | bcm2711_hdmi | `tairix-drv-display-bcm2711-hdmi`    | not a surface: each Pi 4 HDMI block, an `encoder-v1` encoder of the display engine and an `audiochan-v1` audio device | host-side tests against a register-level model |
-| v3d          | `tairix-drv-display-v3d`             | not a surface: the Pi 4's V3D 4.2 GPU, served on its node's channel, its buffer transfers run through the tile buffer and its image copies and clears as texel moves; its QPU compiler and admission | host-side tests against a model of the GPU and the kernel, and a QPU model; Mesa's disassembler and packet vectors |
+| v3d          | `tairix-drv-display-v3d`             | not a surface: the Pi 4's V3D 4.2 GPU, served on its node's channel, its buffer transfers and render passes run through the tile buffer, its image copies and clears as texel moves and its dispatches on its compute dispatcher; its QPU compiler and admission | host-side tests against a model of the GPU and the kernel, and a QPU model; Mesa's disassembler and packet vectors |
 
 The two linear-surface drivers are deliberate siblings, not duplicates:
 `vesa` owns the VBE-specific decode, while the framebuffer path consumes an
@@ -537,12 +537,13 @@ the first marked `ConsoleHost`.
   its module, its sets' layouts and its pipeline layout, the module and the
   sets' layouts let go once it is made. Each module is folded before it is
   sent (`Admitted::fold`): specialized as the seam specialized it, and every
-  value it could read unwritten defined. It is then guarded
-  (`Admitted::guarded`): every dynamic index into push constants, private,
-  function, workgroup or interface memory, which Vulkan's robustness does not
-  bound, is held within the level it steps into, a read past it zero and a
-  write past it nothing, so the host compiles the one meaning the seam
-  admitted. The pinned modules are guarded alike. The guarded module, not its
+  value it could read unwritten defined. It is then
+  [guarded](../lib/spirv.md#the-guard-pass) (`Admitted::guarded`): every dynamic
+  index is held within the level it steps into, which Vulkan's robustness does
+  not do even of a buffer, a read past it zero and a write past it nothing;
+  every integer is given one answer, every promise the module makes of itself
+  withdrawn and every output started; so the host compiles the one meaning the
+  seam admitted. The pinned modules are guarded alike. The guarded module, not its
   source, is held to what the host states (`runs_module`): one whose guard
   needed a capability the host lacks is refused as `Error::Unsupported`. A dispatch binds its pipeline, sets and push
   constants after the barrier before it. An indirect dispatch's three counts

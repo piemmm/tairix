@@ -454,6 +454,12 @@ pub mod unlock_orchestrate;
 #[cfg(any(kernel_isa = "x86_64", kernel_isa = "aarch64", kernel_isa = "riscv64"))]
 pub mod writeback_service;
 
+// The reclaimer kthread: the one task that shrinks the kernel's caches as
+// memory runs short, in use or not (`plans/SMARTRAM.md` SMART2). Admitted from
+// the same shared tail, ahead of the first cache.
+#[cfg(any(kernel_isa = "x86_64", kernel_isa = "aarch64", kernel_isa = "riscv64"))]
+pub mod reclaim_service;
+
 // The binding kernel's `SupervisorHost` — the consumer wiring the arch-neutral
 // pre-boot Supervisor engine (`lib/supervisor`) to the real bootstrap-floor
 // state (`plans/NEW-SUPERVISOR.md`): each command reaches its one existing

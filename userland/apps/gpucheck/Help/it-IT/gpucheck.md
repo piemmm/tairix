@@ -35,7 +35,12 @@ può disegnare, disegna in alcune immagini forme,
 punti e una linea di colori noti, nascondendo ciò che sta dietro,
 tralasciando le forme rivolte dall'altra parte, fondendo i colori
 e lasciandone alcuni intatti, e riunisce quattro campioni di ogni
-pixel in uno solo. Disegna anche a partire da un elenco in memoria che
+pixel in uno solo.
+Disegna in un'immagine di ogni tipo in cui la GPU può disegnare,
+fondendo i colori oltre ciò che ciascun tipo può contenere, e verifica
+le altre cose che un programma di disegno può fare: tralasciare dei
+pixel, impostarne la profondità o coprirne solo una parte.
+Disegna anche a partire da un elenco in memoria che
 nomina la prima copia di una forma da disegnare, e una GPU che non può
 farlo deve rispondere abbandonando il disegno. Dopodiché a una GPU che
 esegue programmi viene chiesto di eseguirne uno su più gruppi di lavoro
@@ -51,22 +56,26 @@ stessa risposta a ciascuno di quei programmi. Una GPU viene valutata
 solo sui passi che dichiara di poter eseguire, quindi una che non esegue
 programmi viene verificata soltanto sulla copia e sul riempimento.
 
-Il comando stampa una riga per ogni GPU, che ne nomina il nodo hardware:
-o che la GPU concorda, indicando ogni passo su cui non è stata
-valutata, o la prima differenza trovata — il lavoro rifiutato, e a
-quale passo; un byte letto diversamente; una risposta diversa al
-riempimento; un valore lasciato diversamente da un programma grafico;
-un byte di un'immagine letto diversamente; un valore letto
-diversamente da un'immagine; un campione tra texel che si discosta da
-quello del dispositivo software più di quanto la GPU dichiari
-possibile; un byte di un
-disegno letto diversamente; una risposta diversa al disegno a partire da
-un elenco; una risposta diversa al lavoro oltre i limiti della GPU; o
+Per ogni GPU, di cui nomina il nodo hardware, il comando stampa o una
+riga che dice che la GPU concorda, indicando ogni passo su cui non è
+stata valutata, o una riga per ogni parte del lavoro che differisce, con
+la prima differenza trovata in essa — il lavoro rifiutato, e a quale
+passo; un byte letto diversamente; una risposta diversa al riempimento;
+un valore lasciato diversamente da un programma grafico; un byte di
+un'immagine letto diversamente; un valore letto diversamente da
+un'immagine; un campione tra texel che si discosta da quello del
+dispositivo software più di quanto la GPU dichiari possibile; un byte di
+un disegno letto diversamente; una risposta diversa al disegno a partire
+da un elenco; una risposta diversa al lavoro oltre i limiti della GPU; o
 un'istruzione, in uno dei piccoli programmi, la cui risposta si discosta
 da quella del dispositivo software più di quanto consenta la sua
 definizione.
 
 `sysinfo gpu` elenca le GPU che il comando verifica.
+
+Tutto ciò che dice di una GPU, e il motivo se ha dovuto fermarsi, viene
+scritto anche nel registro di sistema, da cui si può copiare il
+risultato.
 
 Con `--present` il comando mostra invece un'immagine nota: uno sfondo
 blu, una fascia di colori, una fila di riquadri a scacchi e un riquadro

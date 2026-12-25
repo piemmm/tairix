@@ -1,6 +1,7 @@
 //! `gpucheck`: the same work run on a GPU and on the software device, and
-//! where their answers differ (`plans/GPU.md` GP11.2, GP5.4, GP5.5, GP5.6),
-//! and a kernel a program supplies run the same way (`shader`, GP8).
+//! where their answers differ in each part of it (`plans/GPU.md` GP11.2,
+//! GP5.4, GP5.5, GP5.6), and a kernel a program supplies run the same way
+//! (`shader`, GP8).
 //!
 //! The work is, first, the transfers every device runs: words updated into
 //! host-visible memory, a fill beside them, both copied through memory the
@@ -36,12 +37,14 @@ static ALLOCATOR: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Mete
 
 mod corpus;
 mod images;
+pub mod record;
 mod render;
 mod scene;
 mod shader;
 
 pub use corpus::{Held, Output, Ran};
 pub use images::shapes::{place as shape_place, SHAPES};
+pub use render::picture::{Differing, Picture, Subject};
 pub use scene::{memory_for, rendered, Scene};
 pub use shader::{
     compare_kernel, lost, marked_at, run_kernel, Answered, Kernel, KernelDifference, KernelError,
@@ -269,6 +272,9 @@ pub struct Rendered {
     /// What its four-sample pass resolved to; `None` where the device
     /// states no four samples of the colour format.
     pub resolved: Option<Vec<u8>>,
+    /// The pictures its wide passes left and those of each format's target:
+    /// all whose formats' uses the device states.
+    pub pictures: Vec<Picture>,
     /// What a draw from a record naming its first instance left, or what
     /// its submission was answered with.
     pub first_instance: Result<Vec<u8>, Error>,
@@ -370,6 +376,17 @@ pub enum Difference {
         /// What the reference left there.
         reference: u8,
     },
+    /// Texels of a picture the render work left differ.
+    Picture {
+        /// What it is of.
+        of: Subject,
+        /// Those that do.
+        texels: Differing,
+        /// The first's bytes as the device left them.
+        device: Vec<u8>,
+        /// As the reference left them.
+        reference: Vec<u8>,
+    },
     /// A byte a draw from a record naming its first instance left differs.
     FirstInstance {
         /// Its place among the bytes the draw left.
@@ -458,6 +475,17 @@ impl fmt::Display for Difference {
                 f,
                 "byte {at} of the resolved samples reads {device:#04x} where the software device left {reference:#04x}"
             ),
+            Self::Picture {
+                of,
+                texels,
+                device,
+                reference,
+            } => {
+                write!(f, "{of} differs {texels}, reads ")?;
+                write_bytes(f, device)?;
+                f.write_str(" where the software device left ")?;
+                write_bytes(f, reference)
+            }
             Self::FirstInstance {
                 at,
                 device,
@@ -637,6 +665,15 @@ impl fmt::Display for ImageDifference {
             ),
         }
     }
+}
+
+/// `bytes` in the order memory holds them.
+fn write_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    for (at, byte) in bytes.iter().enumerate() {
+        let gap = if at == 0 { "" } else { " " };
+        write!(f, "{gap}{byte:02x}")?;
+    }
+    Ok(())
 }
 
 /// How a submission was answered: run, or refused and why.
@@ -1091,15 +1128,20 @@ fn past_counts(device: &Device, near: u32) -> Result<Option<Result<(), Error>>, 
     Ok(Some(submit(&context, compute, &commands)))
 }
 
-/// Where the transfers on any of a device's families, `answered`, differ
-/// from the reference's on its one family, the first of `expected`.
-fn compare_transfers(answered: &[Transferred], expected: &[Transferred]) -> Result<(), Difference> {
+/// Where the transfers on each of a device's families, `answered`, differ
+/// from the reference's on its one family, the first of `expected`: `found`
+/// takes each family's first byte that does, and its refusal.
+fn compare_transfers(
+    answered: &[Transferred],
+    expected: &[Transferred],
+    found: &mut Vec<Difference>,
+) {
     let Some(held) = expected.first() else {
-        return Ok(());
+        return;
     };
     for left in answered {
         if let Some((at, device, reference)) = first_difference(&left.bytes, &held.bytes) {
-            return Err(Difference::Byte {
+            found.push(Difference::Byte {
                 family: left.family,
                 at,
                 device,
@@ -1107,22 +1149,23 @@ fn compare_transfers(answered: &[Transferred], expected: &[Transferred]) -> Resu
             });
         }
         if left.refused != held.refused {
-            return Err(Difference::Refusal {
+            found.push(Difference::Refusal {
                 family: left.family,
                 device: left.refused,
                 reference: held.refused,
             });
         }
     }
-    Ok(())
 }
 
 /// Where the pinned passes' words a device left, `answered`, differ from the
-/// reference's, `expected`: the first, in the set's order.
+/// reference's, `expected`: `found` takes the first of each pass, in the set's
+/// order.
 fn compare_passes(
     answered: &[Vec<Vec<u32>>],
     expected: &[Vec<Vec<u32>>],
-) -> Result<(), Difference> {
+    found: &mut Vec<Difference>,
+) {
     for ((pinned, left), held) in SET.iter().zip(answered).zip(expected) {
         let mut words = left
             .iter()
@@ -1137,7 +1180,7 @@ fn compare_passes(
         if let Some((binding, at, device, reference)) =
             words.find(|&(_, _, device, reference)| device != reference)
         {
-            return Err(Difference::Pass {
+            found.push(Difference::Pass {
                 name: pinned.name,
                 binding,
                 at,
@@ -1146,7 +1189,6 @@ fn compare_passes(
             });
         }
     }
-    Ok(())
 }
 
 /// The steps of the work and the corpus's families `answer`'s device was not
@@ -1159,9 +1201,19 @@ pub fn unheld(answer: &Answer) -> Vec<&'static str> {
         (answer.render.is_none(), RENDER),
         (answer.past_counts.is_none(), PAST_COUNTS),
     ];
+    let pictures = answer.render.iter().flat_map(|render| {
+        let left = |name| {
+            let wide = Subject::Wide(name);
+            render.pictures.iter().any(|picture| picture.of == wide)
+        };
+        render::wide::PICTURES
+            .into_iter()
+            .filter(move |name| !left(*name))
+    });
     steps
         .into_iter()
         .filter_map(|(unheld, step)| unheld.then_some(step))
+        .chain(pictures)
         .chain(
             answer
                 .corpus
@@ -1186,83 +1238,102 @@ pub fn agreement(answer: &Answer) -> String {
 }
 
 /// Where `answered`, a device's answer to the work, differs from
-/// `expected`, the reference's: the first difference, in the order the work
-/// ran.
-///
-/// # Errors
-///
-/// [`Difference`] where they differ.
-pub fn compare(answered: &Answer, expected: &Answer) -> Result<(), Difference> {
-    compare_transfers(&answered.transfers, &expected.transfers)?;
+/// `expected`, the reference's: the first difference of each part of the
+/// work, in the order it ran. None where they agree.
+#[must_use]
+pub fn compare(answered: &Answer, expected: &Answer) -> Vec<Difference> {
+    let mut found = Vec::new();
+    compare_transfers(&answered.transfers, &expected.transfers, &mut found);
     // A device stating less than a step uses is not held to it.
     if let (Some(left), Some(held)) = (&answered.passes, &expected.passes) {
-        compare_passes(left, held)?;
+        compare_passes(left, held, &mut found);
     }
     if let (Some(left), Some(held)) = (&answered.images, &expected.images) {
-        compare_images(left, held)?;
+        let mut images = Vec::new();
+        compare_images(left, held, &mut images);
+        found.extend(images.into_iter().map(Difference::Image));
     }
     if let (Some(left), Some(held)) = (&answered.render, &expected.render) {
-        if let Some((at, device, reference)) = first_difference(&left.passes, &held.passes) {
-            return Err(Difference::Render {
+        compare_render(left, held, &mut found);
+    }
+    // A device whose counts no count is past cannot be held to this.
+    if answered.past_counts.is_some() && answered.past_counts != expected.past_counts {
+        found.push(Difference::PastCounts {
+            device: answered.past_counts,
+            reference: expected.past_counts,
+        });
+    }
+    corpus::compare(&answered.corpus, &expected.corpus, &mut found);
+    found
+}
+
+/// Where the render work a device left, `answered`, differs from the
+/// reference's, `expected`: `found` takes the first of its passes, of its
+/// resolved samples, of each picture both left and of the draw naming its
+/// first instance.
+fn compare_render(answered: &Rendered, expected: &Rendered, found: &mut Vec<Difference>) {
+    if let Some((at, device, reference)) = first_difference(&answered.passes, &expected.passes) {
+        found.push(Difference::Render {
+            at,
+            device,
+            reference,
+        });
+    }
+    if let (Some(left), Some(held)) = (&answered.resolved, &expected.resolved) {
+        if let Some((at, device, reference)) = first_difference(left, held) {
+            found.push(Difference::Resolved {
                 at,
                 device,
                 reference,
             });
         }
-        if let (Some(left), Some(held)) = (&left.resolved, &held.resolved) {
-            if let Some((at, device, reference)) = first_difference(left, held) {
-                return Err(Difference::Resolved {
+    }
+    found.extend(answered.pictures.iter().filter_map(|left| {
+        let held = expected.pictures.iter().find(|held| held.of == left.of)?;
+        let (texels, device, reference) = left.differing(held)?;
+        Some(Difference::Picture {
+            of: left.of,
+            texels,
+            device: device.to_vec(),
+            reference: reference.to_vec(),
+        })
+    }));
+    let wanted = if answered.states_first_instance {
+        &expected.first_instance
+    } else {
+        &LOST
+    };
+    match (&answered.first_instance, wanted) {
+        (Ok(drew), Ok(held)) => {
+            if let Some((at, device, reference)) = first_difference(drew, held) {
+                found.push(Difference::FirstInstance {
                     at,
                     device,
                     reference,
                 });
             }
         }
-        let wanted = if left.states_first_instance {
-            &held.first_instance
-        } else {
-            &LOST
-        };
-        match (&left.first_instance, wanted) {
-            (Ok(drew), Ok(held)) => {
-                if let Some((at, device, reference)) = first_difference(drew, held) {
-                    return Err(Difference::FirstInstance {
-                        at,
-                        device,
-                        reference,
-                    });
-                }
-            }
-            (answered, wanted) => {
-                let ran = |outcome: &Result<Vec<u8>, Error>| {
-                    outcome.as_ref().map(|_| ()).map_err(|why| *why)
-                };
-                if ran(answered) != ran(wanted) {
-                    return Err(Difference::FirstInstanceAnswer {
-                        device: ran(answered),
-                        expected: ran(wanted),
-                    });
-                }
+        (answered, wanted) => {
+            let ran =
+                |outcome: &Result<Vec<u8>, Error>| outcome.as_ref().map(|_| ()).map_err(|why| *why);
+            if ran(answered) != ran(wanted) {
+                found.push(Difference::FirstInstanceAnswer {
+                    device: ran(answered),
+                    expected: ran(wanted),
+                });
             }
         }
     }
-    // A device whose counts no count is past cannot be held to this.
-    if answered.past_counts.is_some() && answered.past_counts != expected.past_counts {
-        return Err(Difference::PastCounts {
-            device: answered.past_counts,
-            reference: expected.past_counts,
-        });
-    }
-    corpus::compare(&answered.corpus, &expected.corpus)
 }
 
 /// Where the image work a device left, `answered`, differs from the
-/// reference's, `expected`: each format held where both sampled or filtered
-/// it, a filtered sample within what the device states of its precision.
-fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference> {
-    let differs = |difference| Err(Difference::Image(difference));
+/// reference's, `expected`: `found` takes the first of its bytes, of each
+/// shape, and of each format fetched, compared and filtered. A format is held
+/// where both sampled or filtered it, a filtered sample within what the device
+/// states of its precision.
+fn compare_images(answered: &Images, expected: &Images, found: &mut Vec<ImageDifference>) {
     if let Some((at, device, reference)) = first_difference(&answered.bytes, &expected.bytes) {
-        return differs(ImageDifference::Byte {
+        found.push(ImageDifference::Byte {
             at,
             device,
             reference,
@@ -1271,7 +1342,7 @@ fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference
     for (shape, (left, held)) in answered.shapes.iter().zip(&expected.shapes).enumerate() {
         if let Some((at, device, reference)) = first_difference(left, held) {
             let (level, layer, at) = images::shapes::place(shape, at as u64).unwrap_or_default();
-            return differs(ImageDifference::Shape {
+            found.push(ImageDifference::Shape {
                 shape,
                 level,
                 layer,
@@ -1298,7 +1369,7 @@ fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference
                 !images::read_alike(*format, at % channels, (device, reference))
             })
         {
-            return differs(ImageDifference::Fetched {
+            found.push(ImageDifference::Fetched {
                 format: *format,
                 texel: at / channels,
                 channel: at % channels,
@@ -1318,7 +1389,7 @@ fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference
             .enumerate()
             .find(|&(_, (device, reference))| device != reference)
         {
-            return differs(ImageDifference::Compared {
+            found.push(ImageDifference::Compared {
                 format: *format,
                 texel: at / comparisons,
                 above: at % comparisons == 1,
@@ -1346,7 +1417,7 @@ fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference
             let apart =
                 (f64::from(f32::from_bits(device)) - f64::from(f32::from_bits(reference))).abs();
             if apart.is_nan() || apart > allowed {
-                return differs(ImageDifference::Filtered {
+                found.push(ImageDifference::Filtered {
                     format: *format,
                     sample: at / channels,
                     channel: at % channels,
@@ -1354,10 +1425,10 @@ fn compare_images(answered: &Images, expected: &Images) -> Result<(), Difference
                     reference,
                     allowed: allowed.to_bits(),
                 });
+                break;
             }
         }
     }
-    Ok(())
 }
 
 /// The first place `left` and `held` differ, and what each holds there.

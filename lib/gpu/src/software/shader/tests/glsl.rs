@@ -191,11 +191,20 @@ fn packing() -> Vec<Case> {
     let v4 = Ty::V(Scalar::F32, 4);
     let v2 = Ty::V(Scalar::F32, 2);
     let v2u = Ty::V(Scalar::U32, 2);
+    // Past one either way, and no number of either sign.
+    let unsaid = [
+        f(f32::INFINITY),
+        f(f32::NEG_INFINITY),
+        f(f32::NAN),
+        f(f32::NAN) | 1 << 31,
+    ];
     alloc::vec![
         Case::new(&[v4], U32, &ext("%uint", "PackSnorm4x8", "%a"))
-            .lane(&[f(1.0), f(-1.0), f(0.5), f(0.0)], &[0x0040_817f]),
+            .lane(&[f(1.0), f(-1.0), f(0.5), f(0.0)], &[0x0040_817f])
+            .lane(&unsaid, &[0x0000_817f]),
         Case::new(&[v4], U32, &ext("%uint", "PackUnorm4x8", "%a"))
-            .lane(&[f(1.0), f(0.0), f(0.5), f(0.25)], &[0x4080_00ff]),
+            .lane(&[f(1.0), f(0.0), f(0.5), f(0.25)], &[0x4080_00ff])
+            .lane(&unsaid, &[0x0000_00ff]),
         Case::new(&[v2], U32, &ext("%uint", "PackSnorm2x16", "%a"))
             .lane(&[f(1.0), f(-1.0)], &[0x8001_7fff]),
         Case::new(&[v2], U32, &ext("%uint", "PackUnorm2x16", "%a"))

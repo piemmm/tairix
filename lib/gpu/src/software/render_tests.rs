@@ -468,6 +468,63 @@ fn the_nearer_of_two_quads_is_kept_whatever_order_they_are_drawn_in() {
     );
 }
 
+/// A depth drawn again compares equal to itself however its format stores it:
+/// what is held and what is tested against it are read alike.
+#[test]
+fn a_depth_equals_itself_in_every_format() {
+    let device = rendering();
+    let context = context(&device);
+    let extent = (8, 8);
+    let targets = [plain(Format::Rgba8Unorm)];
+    let all = (0.0, 0.0, 8.0, 8.0);
+    for format in [
+        Format::Depth16Unorm,
+        Format::Depth32Float,
+        Format::Depth24PlusStencil8,
+    ] {
+        let of = |compare, write| {
+            let state = DepthStencilState {
+                format,
+                ..depth(compare, write)
+            };
+            depth_pipeline(&context, &targets, (Some(state), FILLED))
+        };
+        let laid = of(CompareOp::Always, true);
+        for (compare, passes) in [
+            (CompareOp::Equal, true),
+            (CompareOp::NotEqual, false),
+            (CompareOp::Less, false),
+            (CompareOp::LessOrEqual, true),
+            (CompareOp::Greater, false),
+            (CompareOp::GreaterOrEqual, true),
+        ] {
+            let tested = of(compare, true);
+            for step in [1.0, 37.0, 100.0, 183.0, 255.0] {
+                let deep = step / 256.0;
+                let mut points = rectangle(extent, all, (deep, [0.0, 1.0, 0.0, 1.0]));
+                points.extend(rectangle(extent, all, (deep, [1.0, 0.0, 0.0, 1.0])));
+                let (_held, buffer) = floats(&context, &corners(&points));
+                let colour = target(&context, Format::Rgba8Unorm, extent, 1);
+                let depth_target = target(&context, format, extent, 1);
+                render(
+                    &context,
+                    (&[&colour], Some(&depth_target)),
+                    &[(&laid, &buffer, 0..6), (&tested, &buffer, 6..12)],
+                    (0, [0.0; 4]),
+                );
+                let expected = if passes {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                for texel in read(&context, &colour).chunks(4) {
+                    assert_eq!(texel, expected, "{compare:?} at {deep} in {format:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_bias_lets_a_coplanar_quad_pass_a_strict_test() {
     let device = rendering();

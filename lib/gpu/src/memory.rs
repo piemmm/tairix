@@ -199,6 +199,16 @@ impl Charge {
         self.bytes
     }
 
+    /// `bytes` more taken from what it is of, refused as [`Self::take`]
+    /// refuses. The caller holds the device's lock.
+    pub(crate) fn alike(&self, bytes: u64) -> Result<Self, Error> {
+        let mut budgets = ArrayVec::<&Arc<Budget>, 2>::new();
+        for budget in &self.budgets {
+            budgets.try_push(budget).map_err(|_| Error::Malformed)?;
+        }
+        Self::take(&budgets, bytes, self.held)
+    }
+
     /// `bytes` of this charge, at most all of it, moved into one of their
     /// own, given back apart.
     pub(crate) fn split(&mut self, bytes: u64) -> Self {
@@ -211,17 +221,27 @@ impl Charge {
         }
     }
 
-    /// Fold `other` into this charge, to be given back with it: refused, and
-    /// `other` given back, unless both are of the same budgets and use.
-    pub(crate) fn absorb(&mut self, mut other: Self) -> Result<(), Error> {
-        let same = self.held == other.held
+    /// Whether `other` is of the same budgets and use.
+    fn matches(&self, other: &Self) -> bool {
+        self.held == other.held
             && self.budgets.len() == other.budgets.len()
             && self
                 .budgets
                 .iter()
                 .zip(&other.budgets)
-                .all(|(a, b)| Arc::ptr_eq(a, b));
-        if !same {
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Whether `other` is of the same context's memory.
+    fn shares_context(&self, other: &Self) -> bool {
+        let contexts = (self.budgets.first(), other.budgets.first());
+        matches!(contexts, (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// Fold `other` into this charge, to be given back with it: refused, and
+    /// `other` given back, unless both are of the same budgets and use.
+    pub(crate) fn absorb(&mut self, mut other: Self) -> Result<(), Error> {
+        if !self.matches(&other) {
             return Err(Error::Malformed);
         }
         self.bytes = self.bytes.saturating_add(core::mem::take(&mut other.bytes));
@@ -289,6 +309,43 @@ pub struct Upkeep {
 impl Upkeep {
     pub(crate) const fn of(charges: [Option<Charge>; 2]) -> Self {
         Self { charges }
+    }
+
+    /// Take in `other`, to be given back with it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`], `other` given back, where it pays for another
+    /// context's memory, or for a third kind of this one's.
+    pub fn absorb(&mut self, other: Self) -> Result<(), Error> {
+        let strange = |charge: &Charge| {
+            let mut held = self.charges.iter().flatten();
+            held.any(|held| !held.shares_context(charge))
+        };
+        if other.charges.iter().flatten().any(strange) {
+            return Err(Error::Malformed);
+        }
+        for charge in other.charges.into_iter().flatten() {
+            let mut held = self.charges.iter_mut().flatten();
+            if let Some(held) = held.find(|held| held.matches(&charge)) {
+                held.absorb(charge)?;
+                continue;
+            }
+            let free = self.charges.iter_mut().find(|slot| slot.is_none());
+            *free.ok_or(Error::Malformed)? = Some(charge);
+        }
+        Ok(())
+    }
+
+    /// Give back `bytes` of it, at most all, for memory the device has let go:
+    /// what was charged first, first.
+    pub fn release(&mut self, bytes: u64) {
+        let mut left = bytes;
+        for charge in self.charges.iter_mut().flatten() {
+            let given = left.min(charge.bytes());
+            charge.release(given);
+            left -= given;
+        }
     }
 
     /// Keep it charged until nothing of its context remains: for memory the

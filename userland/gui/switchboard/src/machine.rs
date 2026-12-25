@@ -100,7 +100,7 @@ fn cpu(sample: &Sample, meters: &RollingMeters) -> MachineCpu {
 fn memory(sample: &Sample, meters: &RollingMeters) -> MachineMemory {
     MachineMemory {
         committed: sample.memory_pressure.and_then(|memory| {
-            MachineCommitted::new(memory.total_bytes, share(memory.used_permille)?).ok()
+            MachineCommitted::new(memory.total_bytes, share(memory.committed_permille())?).ok()
         }),
         band: sample
             .pressure_band

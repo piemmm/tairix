@@ -52,7 +52,7 @@ use tairix_appload::{AppError, BundleContents, BundleStore, Clock, LoadedApp, Ve
 use tairix_crypto::{Ed25519PublicKey, Ed25519Signature, Sha256Stream};
 use tairix_log::Sink;
 use tairix_reclaim::{CacheBudget, MemoryPressure};
-use tairix_sync::RwLock;
+use tairix_sync::OnceCell;
 use tairix_util::fallible::{collected, concatenated};
 
 use crate::aspace::OpenBacking;
@@ -61,7 +61,10 @@ use crate::fs::{
     Acting, At, CreateMode, FilesystemService, FinalLink, NodeHandle, Start, VfsError,
 };
 use crate::launch_cache::LaunchCache;
+use crate::memstats::MemStats;
+use crate::reclaim::CacheCell;
 use crate::sched::SchedulerArch;
+use crate::sleeplock::SleepLock;
 
 /// The on-disk application store has not reached a terminal state yet: the
 /// boot path that mounts `/System` is still running.
@@ -91,7 +94,7 @@ pub struct AppStore {
     /// The semantic launch cache, absent until the boot path that
     /// publishes the `/System` mount installs its budget and pressure
     /// gauge; an uninstalled cache serves every launch uncached.
-    cache: RwLock<Option<LaunchCache>>,
+    cache: OnceCell<Arc<SleepLock<LaunchCache>>>,
 }
 
 impl AppStore {
@@ -102,7 +105,7 @@ impl AppStore {
         Self {
             state: AtomicU8::new(STORE_PENDING),
             anchor,
-            cache: RwLock::new(None),
+            cache: OnceCell::new(),
         }
     }
 
@@ -169,35 +172,46 @@ impl AppStore {
     }
 
     /// Install the semantic launch cache: bounded by `budget`, governed
-    /// by the system `pressure` gauge, and classified through the
-    /// `kernel/mem::reclaim` admission gate (`plans/SMARTRAM.md`
-    /// SMART4). Called once by the boot path that publishes the
+    /// by the system `pressure` gauge, listed with `stats` for reclaim to
+    /// take back, and classified through the reclaim admission gate
+    /// (`plans/SMARTRAM.md` SMART4). Called once by the boot path that publishes the
     /// `/System` mount, before it resolves the readiness latch; only the
-    /// first installation wins. Until it runs, and when the memory-statistics
-    /// registry cannot list the cache's ledger, every launch is served
-    /// uncached through the full load gate.
+    /// first installation wins. Until it runs, and when there is no memory for
+    /// the cache or to list it, every launch is served uncached through the
+    /// full load gate.
     pub fn install_reclaim(
         &self,
+        stats: &MemStats,
         budget: CacheBudget,
         pressure: &'static MemoryPressure,
         sink: &'static (dyn Sink + Sync),
     ) {
-        let mut cache = self.cache.write();
-        if cache.is_none() {
-            let launch = LaunchCache::new(budget, pressure, sink);
-            // Only the winning install registers the cache's ledger, and a
-            // cache the registry cannot list is not installed: it would spend
-            // memory no reclaim decision sees, so launches stay served
-            // uncached. A `None` ledger means classification refused the cache
-            // at birth (it is then poisoned and admits nothing), so there is
-            // nothing to register — the refusal is already in the audit log.
-            let registered = launch.ledger().map_or(Ok(()), |ledger| {
-                crate::memstats::MEM_STATS.register_ledger(ledger)
-            });
-            if registered.is_ok() {
-                *cache = Some(launch);
+        if self.launches().is_some() {
+            return;
+        }
+        let launch = LaunchCache::new(budget, pressure, sink);
+        let ledger = launch.ledger();
+        let Ok(launch) = Arc::try_new(SleepLock::new(launch)) else {
+            return;
+        };
+        // A cache the registry cannot list is not installed: nothing could
+        // take its memory back. A `None` ledger means classification refused
+        // the cache at birth (it is then poisoned and admits nothing), so
+        // there is nothing to register — the refusal is already in the audit
+        // log.
+        if let Some(ledger) = ledger {
+            let cell: Arc<CacheCell> = launch.clone();
+            if stats.register_cache(ledger, budget, &cell).is_err() {
+                return;
             }
         }
+        // An installation that lost the race goes, and its listing with it.
+        let _ = self.cache.set(launch);
+    }
+
+    /// The installed launch cache.
+    fn launches(&self) -> Option<&SleepLock<LaunchCache>> {
+        self.cache.get().ok().flatten().map(Arc::as_ref)
     }
 
     /// The cached verification result for `bundle`, refreshing its LRU
@@ -210,13 +224,13 @@ impl AppStore {
     /// authorises through the secured VFS before serving the hit.
     #[must_use]
     pub fn cached(&self, bundle: &str) -> Option<Arc<LoadedApp>> {
-        self.cache.write().as_mut()?.lookup(bundle)
+        self.launches()?.lock().lookup(bundle)
     }
 
     /// Whether a verified image for `bundle` is currently held — an
     /// advisory existence peek that does not disturb the cache (no LRU
-    /// restamp, no hit/miss accounting, no serving), taking only a read
-    /// lock ([`LaunchCache::contains`]).
+    /// restamp, no hit/miss accounting, no serving;
+    /// [`LaunchCache::contains`]).
     ///
     /// The synchronous spawn probe uses this to skip its filesystem
     /// existence lookup when the bundle is already cached: a hit is proof
@@ -227,10 +241,8 @@ impl AppStore {
     /// VFS, so the cache can never widen access.
     #[must_use]
     pub fn cached_present(&self, bundle: &str) -> bool {
-        self.cache
-            .read()
-            .as_ref()
-            .is_some_and(|cache| cache.contains(bundle))
+        self.launches()
+            .is_some_and(|launches| launches.lock().contains(bundle))
     }
 
     /// Record `app` as the verified result for `bundle`. Admission and
@@ -238,8 +250,8 @@ impl AppStore {
     /// ([`LaunchCache::insert`]); with no cache installed the result is
     /// served uncached.
     pub fn cache_verified(&self, bundle: &str, app: &Arc<LoadedApp>) {
-        if let Some(cache) = self.cache.write().as_mut() {
-            cache.insert(bundle, app);
+        if let Some(launches) = self.launches() {
+            launches.lock().insert(bundle, app);
         }
     }
 }

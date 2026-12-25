@@ -3,15 +3,16 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use tairix_gpu::testing::compute::SoftwareGpu;
-use tairix_spirv::{assemble, Admitted, Module};
+use tairix_shaderir::ir::Shader;
+use tairix_spirv::{assemble, Admitted, EntryPoint, Module, Stage};
 
 use super::flow::Flow;
 use super::mach::Loc;
-use super::select::{select, Selected};
-use super::{compile, lanes};
+use super::select::{Runs, Selected};
+use super::{compile, form, lanes, selected};
 use crate::admit::{admit, Layout};
 use crate::model::{run, Memory, Supply};
-use crate::program::{Program, Threads};
+use crate::program::{ComputeForm, Form, Program, Setting, Threads};
 
 /// The entry point of `text` compiled, and admitted as the driver admits it.
 fn compiled(text: &str) -> Program {
@@ -19,7 +20,7 @@ fn compiled(text: &str) -> Program {
 }
 
 /// The module `text` assembles to, admitted.
-pub(super) fn admitted_text(text: &str) -> Admitted {
+pub(crate) fn admitted_text(text: &str) -> Admitted {
     assemble::admit(text).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"))
 }
 
@@ -34,25 +35,52 @@ pub(super) fn compiled_from(admitted: &Admitted) -> Program {
     try_compiled(admitted).unwrap_or_else(|refusal| panic!("compiled: {refusal:?}"))
 }
 
+/// What a pipeline fixes of `admitted`'s first entry point, a compute one: the
+/// size of its workgroups.
+pub(super) fn dispatch(admitted: &Admitted) -> Setting {
+    let specialized = admitted.specialize(&[]).expect("specialized");
+    Setting::Compute(specialized.workgroup_size(0).expect("a size"))
+}
+
+/// The entry point of `admitted` of `setting`'s stage, lowered for it.
+pub(super) fn lowered<'a>(admitted: &'a Admitted, setting: &Setting) -> (Shader, &'a EntryPoint) {
+    let (at, point) = admitted
+        .entry_points()
+        .iter()
+        .enumerate()
+        .find(|(_, point)| point.stage() == setting.stage())
+        .expect("an entry point of the stage");
+    let specialized = admitted.specialize(&[]).expect("specialized");
+    let size = match point.stage() {
+        Stage::Compute => specialized.workgroup_size(at).expect("a size"),
+        _ => [1; 3],
+    };
+    let lanes = lanes(setting);
+    let shader =
+        tairix_shaderir::lower(admitted, point, &specialized, size, lanes).expect("lowered");
+    (shader, point)
+}
+
 /// `admitted`'s first entry point compiled, then admitted as the driver
 /// admits it.
 fn try_compiled(admitted: &Admitted) -> Result<Program, super::Refusal> {
-    let entry = admitted
-        .entry_points()
-        .first()
-        .expect("an entry point")
-        .clone();
-    let specialized = admitted.specialize(&[]).expect("specialized");
-    let size = specialized.workgroup_size(0).expect("a size");
-    let mut shader =
-        tairix_shaderir::lower(admitted, &entry, &specialized, size, lanes(size)).expect("lowered");
+    try_compiled_for(admitted, &dispatch(admitted))
+}
+
+/// `admitted`'s entry point of `setting`'s stage compiled, then admitted as
+/// the driver admits it.
+pub(crate) fn try_compiled_for(
+    admitted: &Admitted,
+    setting: &Setting,
+) -> Result<Program, super::Refusal> {
+    let (mut shader, point) = lowered(admitted, setting);
+    let form = form(&mut shader, point, setting)?;
     let flow = Flow::of(&shader);
     for threads in [Threads::Four, Threads::Two] {
-        let Some(selected) = flow
-            .as_ref()
-            .ok()
-            .and_then(|flow| select(&mut shader, flow, threads).ok())
-        else {
+        let Some(selected) = flow.as_ref().ok().and_then(|flow| {
+            let runs = Runs::of(setting, &form).ok()?;
+            selected(&mut shader, flow, runs, threads).ok()
+        }) else {
             continue;
         };
         if let Some((block, inst)) = undefined_read(&selected) {
@@ -62,7 +90,8 @@ fn try_compiled(admitted: &Admitted) -> Result<Program, super::Refusal> {
             );
         }
     }
-    let program = compile(shader)?;
+    let (shader, _) = lowered(admitted, setting);
+    let program = compile(shader, point, setting)?;
     let bindings = program.bindings.clone();
     let layout = Layout {
         bindings: &bindings,
@@ -70,7 +99,12 @@ fn try_compiled(admitted: &Admitted) -> Result<Program, super::Refusal> {
         max_scratch_bytes: 1 << 20,
         push_bytes: 256,
     };
-    admit(&program, &layout).unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    admit(&program, setting, &layout).unwrap_or_else(|refusal| {
+        panic!(
+            "{refusal:?} in\n{}",
+            crate::model::listing(&program, 0, usize::MAX)
+        )
+    });
     Ok(program)
 }
 
@@ -182,8 +216,8 @@ pub(super) fn ran_on(
         workgroup_memory: 0x30_0000,
         scratch: 0x38_0000,
         discard: 0x3f_0000,
-        steps: 0,
         sfu_skew: model.sfu_skew,
+        ..Supply::default()
     };
     run(program, &mut memory, &supply).unwrap_or_else(|fault| panic!("{fault:?}"));
     let mut out = Vec::new();
@@ -368,6 +402,8 @@ OpDecorate %block Block
 %int = OpTypeInt 32 1
 %float = OpTypeFloat 32
 %parts = OpTypeStruct %float %int
+%v2float = OpTypeVector %float 2
+%v4float = OpTypeVector %float 4
 %v3 = OpTypeVector %uint 3
 %pv3 = OpTypePointer Input %v3
 %gid = OpVariable %pv3 Input
@@ -866,6 +902,70 @@ OpStore %p %sum";
     same_as_software(&text, &[vec![0; 32]], &[], [1, 1, 1]);
 }
 
+/// A list a buffer holds is read and written no further than its length,
+/// however much of the buffer lies after it, and an index whose bytes come
+/// round to its start in a word reaches nothing.
+#[test]
+fn an_index_past_a_list_in_a_buffer_reaches_nothing_after_it() {
+    const HELD: u32 = 64;
+    let indexes = [
+        0,
+        2,
+        3,
+        4,
+        5,
+        62,
+        63,
+        64,
+        0x3fff_ffff,
+        0x4000_0000,
+        0x4000_0001,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xc000_0001,
+        0xffff_fffc,
+        u32::MAX,
+    ];
+    let body = "%from = OpAccessChain %puint %buf %zero %x
+%i = OpLoad %uint %from
+%at = OpAccessChain %puint %lists %zero %i
+%v = OpLoad %uint %at
+OpStore %from %v
+OpStore %at %x";
+    for length in [4, HELD, u32::MAX] {
+        let decls = alloc::format!(
+            "%length = OpConstant %uint {length}
+%list = OpTypeArray %uint %length
+%listed = OpTypeStruct %list
+%plisted = OpTypePointer StorageBuffer %listed
+%lists = OpVariable %plisted StorageBuffer"
+        );
+        let text = over_buffer(16, &decls, body)
+            .replace("%gid %buf\n", "%gid %buf %lists\n")
+            .replace(
+                "%void = OpTypeVoid\n",
+                "OpDecorate %list ArrayStride 4
+OpMemberDecorate %listed 0 Offset 0
+OpDecorate %listed Block
+OpDecorate %lists DescriptorSet 0
+OpDecorate %lists Binding 1
+%void = OpTypeVoid\n",
+            );
+        let held: Vec<u32> = (0..HELD).map(|k| 100 + k).collect();
+        let (mut read, mut written) = (indexes.to_vec(), held.clone());
+        for (lane, index) in (0..).zip(&mut read) {
+            let at = *index as usize;
+            let within = *index < length.min(HELD);
+            *index = if within { held[at] } else { 0 };
+            if within {
+                written[at] = lane;
+            }
+        }
+        let out = ran(&compiled(&text), &[indexes.to_vec(), held], &[], [1, 1, 1]);
+        assert_eq!(out, [read, written], "a list of {length}");
+    }
+}
+
 #[test]
 fn a_word_is_gathered_through_an_index_a_load_brings() {
     let decls = "%k16 = OpConstant %uint 16";
@@ -1031,6 +1131,28 @@ OpStore %p {acc}"
     same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
 }
 
+/// A function's result goes to scratch from the register file, the only place
+/// the SFU leaves one: two to each whole number, exact on any device.
+#[test]
+fn functions_past_the_register_file_spill_and_come_back() {
+    let mut body = alloc::string::String::from("%f0 = OpConvertUToF %float %w0\n");
+    for k in 0..90 {
+        let _ = writeln!(body, "%e{k} = OpExtInst %float %glsl Exp2 %f{k}");
+        let _ = writeln!(body, "%b_{k} = OpBitcast %uint %e{k}");
+        let _ = writeln!(body, "%f{} = OpFAdd %float %f{k} %e0", k + 1);
+    }
+    let mut acc = alloc::string::String::from("%w0");
+    for k in 0..90 {
+        let _ = writeln!(body, "%s{k} = OpBitwiseXor %uint {acc} %b_{}", 89 - k);
+        acc = alloc::format!("%s{k}");
+    }
+    let _ = write!(body, "%rw = OpCopyObject %uint {acc}");
+    let text = operation(1, &body);
+    let program = compiled(&text);
+    assert!(program.scratch_bytes > 0, "spilled");
+    same_as_software(&text, &[vec![0; 64], vec![1; 64]], &[], [1, 1, 1]);
+}
+
 #[test]
 fn a_loop_latch_a_skip_lands_on_reads_what_the_skip_passed() {
     // Each lane loops its own count: the body, skipped where no lane waits
@@ -1092,21 +1214,14 @@ fn a_workgroup_past_what_the_payload_indexes_is_refused() {
     // Nor does the model run one, admitted or not.
     let mut program = compiled(&over_buffer(1, "", ""));
     for size in [[512, 1, 1], [65536, 65536, 1], [0, 1, 1]] {
-        program.workgroup_size = size;
+        program.form = Form::Compute(ComputeForm {
+            workgroup_size: size,
+            workgroup_bytes: 0,
+        });
         let supply = Supply {
-            push: Vec::new(),
-            push_address: 0,
             descriptors: vec![vec![(0x1000, 4)]],
-            views: Vec::new(),
-            unnormalized: Vec::new(),
-            records: 0,
             workgroups: [1, 1, 1],
-            job_batches: 0,
-            workgroup_memory: 0,
-            scratch: 0,
-            discard: 0,
-            steps: 0,
-            sfu_skew: 0,
+            ..Supply::default()
         };
         let mut memory = Memory {
             words: vec![0; 1 << 12],
@@ -1136,7 +1251,8 @@ fn workgroup_memory_past_the_v3d_s_is_refused() {
         let text = over_buffer(64, &decls, body)
             .replace(r#""main" %gid %buf"#, r#""main" %gid %buf %shared"#);
         let module = assemble::admit(&text).expect("admitted");
-        let compiled = try_compiled(&module).map(|program| program.workgroup_bytes);
+        let compiled = try_compiled(&module)
+            .map(|program| program.compute().expect("a dispatch's").workgroup_bytes);
         let wanted = if fits {
             Ok(words * 4)
         } else {

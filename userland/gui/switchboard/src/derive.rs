@@ -114,10 +114,10 @@ pub fn derive_summary(sample: &Sample, hysteresis: &mut Hysteresis) -> TraySumma
         .then(|| (TrayPressureKind::Cpu, permille(cpu_busy_raw)));
 
     let memory_pressure = memory_pressured(sample).then(|| {
-        let used = sample
+        let committed = sample
             .memory_pressure
-            .map_or(0, |memory| memory.used_permille);
-        (TrayPressureKind::Memory, permille(used))
+            .map_or(0, |memory| memory.committed_permille());
+        (TrayPressureKind::Memory, permille(committed))
     });
 
     let pressure = dominant_pressure(cpu_pressure, memory_pressure);

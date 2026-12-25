@@ -38,7 +38,7 @@ fn software() -> Device {
     reference(Arc::new(Still)).expect("a software device")
 }
 
-fn expected() -> Answer {
+pub(crate) fn expected() -> Answer {
     work(&software()).expect("the reference ran")
 }
 
@@ -160,7 +160,12 @@ impl Hardware for Transfers {
         Ok(())
     }
 
-    fn render(&self, _: &Arc<Upkeep>, _: RenderStages<'_>) -> Result<Infallible, Error> {
+    fn render(
+        &self,
+        _: &Arc<Upkeep>,
+        _: RenderStages<'_>,
+        _: Keep<'_>,
+    ) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
@@ -207,7 +212,7 @@ impl Hardware for Transfers {
         job.finish(Ok(()));
     }
 
-    fn run_bytes(_: Commands<'_, Self>) -> u64 {
+    fn run_bytes(_: &Arc<Upkeep>, _: Commands<'_, Self>) -> u64 {
         0
     }
 
@@ -421,6 +426,8 @@ fn the_render_work_leaves_what_vulkan_defines_for_its_draws() {
         resolved,
         first_instance,
         states_first_instance,
+        // Their own tests hold them to the rules.
+        pictures: _,
     }) = expected().render
     else {
         panic!("the software device states every use the render work makes");
@@ -453,30 +460,30 @@ fn a_draw_naming_its_first_instance_is_held_to_what_the_device_states() {
         compare(&answered, &expected)
     };
     let lost = Err(Error::Lost(Loss::Fault));
-    assert_eq!(with(false, lost.clone()), Ok(()), "lost, stating none");
+    assert_eq!(with(false, lost.clone()), [], "lost, stating none");
     assert_eq!(
         with(false, Ok(first_instance_by_the_rules())),
-        Err(Difference::FirstInstanceAnswer {
+        [Difference::FirstInstanceAnswer {
             device: Ok(()),
             expected: Err(Error::Lost(Loss::Fault)),
-        }),
+        }],
         "drawn, stating none"
     );
     assert_eq!(
         with(true, lost),
-        Err(Difference::FirstInstanceAnswer {
+        [Difference::FirstInstanceAnswer {
             device: Err(Error::Lost(Loss::Fault)),
             expected: Ok(()),
-        }),
+        }],
         "lost, stating them"
     );
     let mut drawn = first_instance_by_the_rules();
     drawn[13] ^= 0x10;
-    let Err(Difference::FirstInstance {
+    let [Difference::FirstInstance {
         at,
         device,
         reference,
-    }) = with(true, Ok(drawn))
+    }] = with(true, Ok(drawn))[..]
     else {
         panic!("a byte the draw left");
     };
@@ -538,12 +545,12 @@ fn the_transfers_run_on_every_family_stating_them_each_held_to_the_reference() {
     };
     assert_eq!(
         compare(&copied, &reference),
-        Err(Difference::Byte {
+        [Difference::Byte {
             family: 1,
             at: 9,
             device: held.bytes[9] ^ 2,
             reference: held.bytes[9],
-        }),
+        }],
         "the copy engine's difference names it"
     );
 }
@@ -615,19 +622,19 @@ fn a_device_stating_less_than_the_image_work_uses_is_not_held_to_it() {
     let expected = expected();
     let mut stating_less = expected.clone();
     stating_less.images = None;
-    assert_eq!(compare(&stating_less, &expected), Ok(()));
+    assert_eq!(compare(&stating_less, &expected), []);
     let mut differing = expected.clone();
     if let Some(images) = differing.images.as_mut() {
         images.bytes[200] ^= 4;
     }
     differing.past_counts = Some(Ok(()));
-    let Err(Difference::Image(ImageDifference::Byte {
+    let [Difference::Image(ImageDifference::Byte {
         at,
         device,
         reference,
-    })) = compare(&differing, &expected)
+    }), Difference::PastCounts { .. }] = compare(&differing, &expected)[..]
     else {
-        panic!("an image byte, before the counts");
+        panic!("an image byte, and then the counts");
     };
     assert_eq!((at, device ^ reference), (200, 4));
 }
@@ -637,12 +644,12 @@ fn a_device_drawing_less_than_the_render_work_uses_is_not_held_to_it() {
     let expected = expected();
     let mut drawing_nothing = expected.clone();
     drawing_nothing.render = None;
-    assert_eq!(compare(&drawing_nothing, &expected), Ok(()));
+    assert_eq!(compare(&drawing_nothing, &expected), []);
     let mut one_sample = expected.clone();
     if let Some(render) = one_sample.render.as_mut() {
         render.resolved = None;
     }
-    assert_eq!(compare(&one_sample, &expected), Ok(()));
+    assert_eq!(compare(&one_sample, &expected), []);
 
     let mut resolving = expected.clone();
     if let Some(resolved) = resolving
@@ -653,26 +660,27 @@ fn a_device_drawing_less_than_the_render_work_uses_is_not_held_to_it() {
         resolved[9] ^= 2;
     }
     resolving.past_counts = Some(Ok(()));
-    let Err(Difference::Resolved {
+    let [Difference::Resolved {
         at,
         device,
         reference,
-    }) = compare(&resolving, &expected)
+    }, Difference::PastCounts { .. }] = compare(&resolving, &expected)[..]
     else {
-        panic!("a resolved byte, before the counts");
+        panic!("a resolved byte, and then the counts");
     };
     assert_eq!((at, device ^ reference), (9, 2));
     let mut drawing = resolving.clone();
     if let Some(render) = drawing.render.as_mut() {
         render.passes[700] ^= 8;
     }
-    let Err(Difference::Render {
+    let [Difference::Render {
         at,
         device,
         reference,
-    }) = compare(&drawing, &expected)
+    }, Difference::Resolved { .. }, Difference::PastCounts { .. }] =
+        compare(&drawing, &expected)[..]
     else {
-        panic!("a byte of the passes, before the resolved samples");
+        panic!("a byte of the passes, and then of the resolved samples");
     };
     assert_eq!((at, device ^ reference), (700, 8));
     if let Some(images) = drawing.images.as_mut() {
@@ -680,8 +688,13 @@ fn a_device_drawing_less_than_the_render_work_uses_is_not_held_to_it() {
     }
     assert!(
         matches!(
-            compare(&drawing, &expected),
-            Err(Difference::Image(ImageDifference::Byte { at: 0, .. }))
+            compare(&drawing, &expected)[..],
+            [
+                Difference::Image(ImageDifference::Byte { at: 0, .. }),
+                Difference::Render { .. },
+                Difference::Resolved { .. },
+                Difference::PastCounts { .. },
+            ]
         ),
         "an image byte, before the render work"
     );
@@ -690,7 +703,7 @@ fn a_device_drawing_less_than_the_render_work_uses_is_not_held_to_it() {
 #[test]
 fn two_devices_running_the_work_alike_agree() {
     let answered = work(&software()).expect("the device ran");
-    assert_eq!(compare(&answered, &expected()), Ok(()));
+    assert_eq!(compare(&answered, &expected()), []);
 }
 
 /// A device serving transfers alone is held to them and to nothing it
@@ -703,12 +716,12 @@ fn a_device_running_transfers_alone_is_held_to_its_transfers() {
     assert_eq!(answer.render, None);
     assert_eq!(answer.past_counts, None);
     let expected = expected();
-    assert_eq!(compare(&answer, &expected), Ok(()));
+    assert_eq!(compare(&answer, &expected), []);
     let mut wrong = answer;
     wrong.transfers[0].bytes[8] ^= 1;
     assert!(matches!(
-        compare(&wrong, &expected),
-        Err(Difference::Byte { at: 8, .. })
+        compare(&wrong, &expected)[..],
+        [Difference::Byte { at: 8, .. }]
     ));
 }
 
@@ -728,46 +741,47 @@ fn a_context_the_pinned_set_is_refused_is_named_for_the_set() {
 }
 
 #[test]
-fn every_difference_is_found_where_it_first_is() {
+fn each_part_s_difference_is_found_where_it_first_is() {
     let expected = expected();
     let mut byte = expected.clone();
     byte.transfers[0].bytes[16 << 10] ^= 1;
     byte.passes.as_mut().expect("passes")[3][0][5] ^= 1;
-    let Err(Difference::Byte {
+    let [Difference::Byte {
         family,
         at,
         device,
         reference,
-    }) = compare(&byte, &expected)
+    }, Difference::Pass { name, at: 5, .. }] = compare(&byte, &expected)[..]
     else {
-        panic!("a byte, the first difference");
+        panic!("a byte of the transfers, and then a pass's word");
     };
     assert_eq!((family, at, device ^ reference), (0, 16 << 10, 1));
+    assert_eq!(name, SET[3].name);
 
     let mut refusal = expected.clone();
     refusal.transfers[0].refused = None;
     assert!(matches!(
-        compare(&refusal, &expected),
-        Err(Difference::Refusal {
+        compare(&refusal, &expected)[..],
+        [Difference::Refusal {
             family: 0,
             device: None,
             ..
-        })
+        }]
     ));
 
     let mut word = expected.clone();
     let last = SET.len() - 1;
     word.passes.as_mut().expect("passes")[last][1][1] ^= 0x100;
     word.past_counts = Some(Ok(()));
-    let Err(Difference::Pass {
+    let [Difference::Pass {
         name,
         binding,
         at,
         device,
         reference,
-    }) = compare(&word, &expected)
+    }, Difference::PastCounts { .. }] = compare(&word, &expected)[..]
     else {
-        panic!("a pass's word, before the counts");
+        panic!("a pass's word, and then the counts");
     };
     assert_eq!((name, binding, at), (SET[last].name, 1, 1));
     assert_eq!(device ^ reference, 0x100);
@@ -776,16 +790,16 @@ fn every_difference_is_found_where_it_first_is() {
     ran.past_counts = Some(Ok(()));
     assert_eq!(
         compare(&ran, &expected),
-        Err(Difference::PastCounts {
+        [Difference::PastCounts {
             device: Some(Ok(())),
             reference: expected.past_counts,
-        })
+        }]
     );
     let mut unbounded = expected.clone();
     unbounded.past_counts = None;
     assert_eq!(
         compare(&unbounded, &expected),
-        Ok(()),
+        [],
         "a device no count is past is not held to it"
     );
 }
@@ -819,14 +833,14 @@ fn each_shape_fetched_texel_comparison_and_filtered_sample_is_held_where_it_firs
     images(&mut shape).shapes[2][64 * 64 * 4 * 2 + 32 * 32 * 4 + 5] ^= 2;
     assert!(
         matches!(
-            compare(&shape, &expected),
-            Err(Difference::Image(ImageDifference::Shape {
+            compare(&shape, &expected)[..],
+            [Difference::Image(ImageDifference::Shape {
                 shape: 2,
                 level: 1,
                 layer: 1,
                 at: 5,
                 ..
-            }))
+            })]
         ),
         "{:?}",
         compare(&shape, &expected)
@@ -835,42 +849,42 @@ fn each_shape_fetched_texel_comparison_and_filtered_sample_is_held_where_it_firs
     let mut fetched = expected.clone();
     words_of(&mut images(&mut fetched).fetched, R8Unorm)[3 * 4 + 1] ^= 1;
     assert!(matches!(
-        compare(&fetched, &expected),
-        Err(Difference::Image(ImageDifference::Fetched {
+        compare(&fetched, &expected)[..],
+        [Difference::Image(ImageDifference::Fetched {
             format: R8Unorm,
             texel: 3,
             channel: 1,
             ..
-        }))
+        })]
     ));
     let mut depth = expected.clone();
     words_of(&mut images(&mut depth).fetched, Depth32Float)[2 * 4 + 1] ^= 1;
     assert_eq!(
         compare(&depth, &expected),
-        Ok(()),
+        [],
         "a depth's other channels are the device's"
     );
     words_of(&mut images(&mut depth).fetched, Depth32Float)[2 * 4] ^= 1;
     assert!(matches!(
-        compare(&depth, &expected),
-        Err(Difference::Image(ImageDifference::Fetched {
+        compare(&depth, &expected)[..],
+        [Difference::Image(ImageDifference::Fetched {
             format: Depth32Float,
             texel: 2,
             channel: 0,
             ..
-        }))
+        })]
     ));
     let mut compared = expected.clone();
     words_of(&mut images(&mut compared).compared, Depth16Unorm)[2 * 2 + 1] = 0;
     assert!(matches!(
-        compare(&compared, &expected),
-        Err(Difference::Image(ImageDifference::Compared {
+        compare(&compared, &expected)[..],
+        [Difference::Image(ImageDifference::Compared {
             format: Depth16Unorm,
             texel: 2,
             above: true,
             device: 0,
             ..
-        }))
+        })]
     ));
     let mut fewer = expected.clone();
     images(&mut fewer)
@@ -879,7 +893,7 @@ fn each_shape_fetched_texel_comparison_and_filtered_sample_is_held_where_it_firs
     images(&mut fewer).filtered.clear();
     assert_eq!(
         compare(&fewer, &expected),
-        Ok(()),
+        [],
         "a device sampling fewer formats is held to those it samples"
     );
 
@@ -898,22 +912,22 @@ fn each_shape_fetched_texel_comparison_and_filtered_sample_is_held_where_it_firs
         reason = "an allowance well within a single"
     )]
     let allowed = allowed as f32;
-    assert_eq!(sample(allowed / 2.0), Ok(()));
+    assert_eq!(sample(allowed / 2.0), []);
     assert!(matches!(
-        sample(allowed * 2.0),
-        Err(Difference::Image(ImageDifference::Filtered {
+        sample(allowed * 2.0)[..],
+        [Difference::Image(ImageDifference::Filtered {
             format: Rgba8Unorm,
             sample: 5,
             channel: 2,
             ..
-        }))
+        })]
     ));
     assert!(matches!(
-        sample(f32::NAN),
-        Err(Difference::Image(ImageDifference::Filtered {
+        sample(f32::NAN)[..],
+        [Difference::Image(ImageDifference::Filtered {
             sample: 5,
             ..
-        }))
+        })]
     ));
 }
 
@@ -936,22 +950,22 @@ fn a_fixed_point_channel_is_read_as_its_own_code_and_every_other_to_the_bit() {
         words[at] = change(words[at]);
         compare(&answer, &expected)
     };
-    assert_eq!(nudged(R8Unorm, &|word| word + 1), Ok(()), "a place apart");
+    assert_eq!(nudged(R8Unorm, &|word| word + 1), [], "a place apart");
     let next_code = |word: u32| (f32::from_bits(word) + 1.0 / 255.0).to_bits();
     assert!(matches!(
-        nudged(R8Unorm, &next_code),
-        Err(Difference::Image(ImageDifference::Fetched {
+        nudged(R8Unorm, &next_code)[..],
+        [Difference::Image(ImageDifference::Fetched {
             format: R8Unorm,
             channel: 0,
             ..
-        }))
+        })]
     ));
     assert!(matches!(
-        nudged(R8Uint, &|word| word ^ 1),
-        Err(Difference::Image(ImageDifference::Fetched {
+        nudged(R8Uint, &|word| word ^ 1)[..],
+        [Difference::Image(ImageDifference::Fetched {
             format: R8Uint,
             ..
-        }))
+        })]
     ));
 }
 

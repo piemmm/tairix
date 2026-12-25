@@ -69,7 +69,7 @@ fn sampler_line(line: &str) -> (SamplerState, [u32; 6]) {
     let nearest = [flag(), flag(), flag()];
     let anisotropic = flag();
     let most = number(&mut fields);
-    let compare = compare_of(number(&mut fields)).expect("compare");
+    let compare = CompareOp::from_code(number(&mut fields)).expect("compare");
     let (min_lod, max_lod, bias) = (
         single(&mut fields),
         single(&mut fields),

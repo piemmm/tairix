@@ -8,8 +8,8 @@ use alloc::boxed::Box;
 
 use tairix_inline::ArrayVec;
 use tairix_raster::{
-    BlendInputs, BlendRange, CompareOp, Interpolation, Outcome, Primitive, StencilFace, StencilOp,
-    BLOCK, MESH_SUB_UNITS,
+    lane_pixel, quad_corner, quads, BlendInputs, BlendRange, CompareOp, Interpolation, Outcome,
+    Primitive, StencilOp, BLOCK, BLOCK_QUADS, MESH_SUB_UNITS,
 };
 use tairix_spirv::{Component, InterpolationSampling};
 use tairix_util::mathf;
@@ -29,6 +29,8 @@ use crate::MAX_PASS_ATTACHMENTS;
 
 /// The quads one fragment tile holds.
 const QUADS: usize = LANES / 4;
+
+const _: () = assert!(QUADS == BLOCK_QUADS, "a tile holds a whole block's quads");
 
 /// A piece of a primitive a tile's quads came from: where it is, by batch,
 /// primitive and piece, and the piece set up.
@@ -215,34 +217,6 @@ fn window(area: Area, (x, y): (u32, u32)) -> u64 {
     bits
 }
 
-/// The top-left pixel of quad `quad` of a block, from the block's.
-const fn quad_corner((x, y): (u32, u32), quad: u32) -> (u32, u32) {
-    (x + quad % 4 * 2, y + quad / 4 * 2)
-}
-
-/// The pixel of lane `lane` of a quad whose top-left is `(x, y)`.
-const fn lane_pixel((x, y): (u32, u32), lane: u32) -> (u32, u32) {
-    (x + (lane & 1), y + ((lane >> 1) & 1))
-}
-
-/// Each quad's pixels' covered samples, of the block `masks` covers: the
-/// sixteen quads in row order.
-fn quads(masks: &[u64; 4], samples: usize) -> [[u8; 4]; QUADS] {
-    let mut covered = [[0u8; 4]; QUADS];
-    for (quad, cover) in (0u32..).zip(&mut covered) {
-        for (lane, held) in (0u32..).zip(cover.iter_mut()) {
-            let (column, row) = lane_pixel(quad_corner((0, 0), quad), lane);
-            let bit = row * BLOCK + column;
-            for (sample, mask) in masks.iter().enumerate().take(samples) {
-                if mask >> bit & 1 != 0 {
-                    *held |= 1 << sample;
-                }
-            }
-        }
-    }
-    covered
-}
-
 impl Drawing<'_, '_, '_> {
     /// Rasterise the primitive `setup`, at `at`, into the bin: each piece of
     /// its polygon a block at a time, its covered quads tested where its draw
@@ -289,7 +263,7 @@ impl Drawing<'_, '_, '_> {
                     }
                     meter.charge(u64::from(BLOCK * BLOCK));
                     if masks.iter().any(|&mask| mask != 0) {
-                        for (quad, coverage) in (0u32..).zip(quads(&masks, samples)) {
+                        for (quad, coverage) in (0u32..).zip(quads(&masks)) {
                             let coverage = coverage.map(|cover| cover & sample_mask);
                             if coverage == [0; 4] {
                                 continue;
@@ -461,15 +435,7 @@ impl Drawing<'_, '_, '_> {
         };
         let faces = state.stencil.map(|faces| {
             let face = if piece.0.front { faces[0] } else { faces[1] };
-            StencilFace {
-                fail: face.fail,
-                pass: face.pass,
-                depth_fail: face.depth_fail,
-                compare: face.compare,
-                compare_mask: face.compare_mask,
-                write_mask: face.write_mask,
-                reference: drawn.work.stencil_reference,
-            }
+            face.against(drawn.work.stencil_reference)
         });
         let depth_format = drawn.depth_format;
         let srgb = self.frame.srgb;
@@ -478,12 +444,13 @@ impl Drawing<'_, '_, '_> {
             if cover >> sample & 1 == 0 {
                 continue;
             }
-            // The fragment's depth as the format holds it, where it is tested
+            // The fragment's depth as the format stores it, where it is tested
             // or written.
             let mine = depth_format
                 .filter(|_| state.depth_write || state.depth_compare != CompareOp::Always)
                 .map(|format| {
-                    format.load(format.store(self.depth_at(drawn, piece, (x, y, sample), written)))
+                    let depth = self.depth_at(drawn, piece, (x, y, sample), written);
+                    (format, format.store(depth))
                 });
             let mut raw = held.read((x, y), sample);
             let before = raw;
@@ -494,11 +461,13 @@ impl Drawing<'_, '_, '_> {
             };
             let depth_passes = stencil_passes
                 && match mine {
-                    Some(mine) if state.depth_compare != CompareOp::Always => {
-                        let theirs = f64::from(f32::from_bits(
-                            decode(held.format, Plane::Depth, raw, srgb)[0],
-                        ));
-                        state.depth_compare.passes(mine, theirs)
+                    // Both read of what is stored alike, so a depth equals
+                    // itself.
+                    Some((format, mine)) if state.depth_compare != CompareOp::Always => {
+                        let theirs = raw[0] & held.depth_bits[0];
+                        state
+                            .depth_compare
+                            .passes(format.load(mine), format.load(theirs))
                     }
                     _ => true,
                 };
@@ -520,14 +489,8 @@ impl Drawing<'_, '_, '_> {
                     );
                     merge(&mut raw, stored, held.stencil_bits);
                 }
-                if let (true, true, Some(mine)) = (depth_passes, state.depth_write, mine) {
-                    let stored = encode(
-                        held.format,
-                        Plane::Depth,
-                        [single_bits(mine), 0, 0, 0],
-                        srgb,
-                    );
-                    merge(&mut raw, stored, held.depth_bits);
+                if let (true, true, Some((_, mine))) = (depth_passes, state.depth_write, mine) {
+                    merge(&mut raw, [mine, 0, 0, 0], held.depth_bits);
                 }
                 if raw != before {
                     held.write((x, y), sample, raw);

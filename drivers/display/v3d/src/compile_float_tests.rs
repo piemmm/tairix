@@ -491,6 +491,40 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+/// Each packing of floats about those it keeps, and each unpacking of a word,
+/// a component at a time.
+fn packings() -> Vec<Case> {
+    let kept: fn(&mut Prng) -> [u32; 3] = |rng| words([(); 3].map(|()| between(rng, -1.25, 1.25)));
+    let any_word: fn(&mut Prng) -> [u32; 3] = |rng| [rng.next_u32(), 0, 0];
+    let mut cases = Vec::new();
+    for (name, packed) in [
+        ("PackSnorm4x8", "%v4float %a %b %c %a"),
+        ("PackUnorm4x8", "%v4float %a %b %c %a"),
+        ("PackSnorm2x16", "%v2float %a %b"),
+        ("PackUnorm2x16", "%v2float %a %b"),
+        ("PackHalf2x16", "%v2float %a %b"),
+    ] {
+        let expr =
+            format!("%v = OpCompositeConstruct {packed}\n%rw = OpExtInst %uint %glsl {name} %v");
+        cases.push(word(name, expr, kept));
+    }
+    for (name, count, bound) in [
+        ("UnpackSnorm4x8", 4, Bound::Ulps(1)),
+        ("UnpackUnorm4x8", 4, Bound::Ulps(1)),
+        ("UnpackSnorm2x16", 2, Bound::Ulps(1)),
+        ("UnpackUnorm2x16", 2, Bound::Ulps(1)),
+        ("UnpackHalf2x16", 2, Bound::Exact),
+    ] {
+        for component in 0..count {
+            let expr = float(&format!(
+                "%v = OpExtInst %v{count}float %glsl {name} %w0\n%r = OpCompositeExtract %float %v {component}"
+            ));
+            cases.push(bounded(name, expr, any_word, bound));
+        }
+    }
+    cases
+}
+
 /// `bits` placed on one line with the integers: neighbours one apart, the
 /// two zeros at one place.
 fn ordered(bits: u32) -> i64 {
@@ -651,7 +685,7 @@ fn misses(case: &Case, gpu: &SoftwareGpu, seed: u64) -> Vec<String> {
 fn every_float_operation_lies_within_its_bound_of_the_software_device() {
     let gpu = SoftwareGpu::new(LANES).expect("a software device");
     let mut all = Vec::new();
-    for (seed, case) in (1u64..).zip(cases()) {
+    for (seed, case) in (1u64..).zip(cases().into_iter().chain(packings())) {
         all.extend(misses(&case, &gpu, seed));
     }
     assert!(

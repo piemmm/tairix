@@ -32,7 +32,12 @@ device's as closely as the GPU says it weighs texels. Where the GPU can
 draw, it draws shapes, points and a line of known colours
 into pictures, hiding what lies behind, leaving out shapes facing away,
 blending colours and keeping some untouched, and gathers four samples of
-each pixel into one. It also draws from a list in memory that names the
+each pixel into one.
+It draws into a picture of every kind the GPU can draw into, mixing
+colours past what each can hold, and checks the other things a drawing
+program may do: leave pixels out, set their depth, or cover only part of
+one.
+It also draws from a list in memory that names the
 first copy of a shape to draw, which a GPU that cannot do that must
 answer by abandoning the drawing. A GPU that runs programs is then asked
 to run one over more groups of work than it allows, which it must answer
@@ -45,20 +50,23 @@ the same reason, abandons the same work, and answers each of those
 programs alike. A GPU is held only to the steps it says it can run, so
 one that runs no programs is checked on its copying and filling alone.
 
-It prints one line for each GPU, naming its hardware node: either that
-the GPU agrees, naming any step it was not held to, or the first
-difference found — the work refused, and at which step; a byte that
-reads differently; a different answer to the fill; a value a graphics
-program left differently; a byte of a picture that reads differently; a
-value read from a picture differently; a sample between texels further
-from the software device's than the GPU says it can be; a byte of a
-drawing that reads differently; a
-different answer to the drawing from a list; a different answer to the
-work past the GPU's limits; or an instruction of one of the small
-programs answered further from the software device's answer than it is
-defined to be.
+For each GPU it prints, naming its hardware node, either one line saying
+that the GPU agrees, and naming any step it was not held to, or a line
+for each part of the work that differs, giving the first difference
+found in it — the work refused, and at which step; a byte that reads
+differently; a different answer to the fill; a value a graphics program
+left differently; a byte of a picture that reads differently; a value
+read from a picture differently; a sample between texels further from
+the software device's than the GPU says it can be; a byte of a drawing
+that reads differently; a different answer to the drawing from a list; a
+different answer to the work past the GPU's limits; or an instruction of
+one of the small programs answered further from the software device's
+answer than it is defined to be.
 
 `sysinfo gpu` lists the GPUs the command checks.
+
+Everything it says about a GPU, and why it stopped if it did, is also
+written to the system log, so a result can be copied from there.
 
 With `--present` it shows a known picture instead: a blue ground, a
 band of colours, a row of checked tiles and one tile copied into the

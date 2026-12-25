@@ -4,6 +4,8 @@
 
 use alloc::vec::Vec;
 
+use tairix_spirv::Interpolation;
+
 use crate::program::Uniform;
 use crate::qpu::{
     AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, SmallImm, Unpack, Update,
@@ -22,6 +24,11 @@ pub(crate) enum Loc {
     /// A magic address, written and never read.
     Magic(Magic),
 }
+
+/// Where the VPM row a store writes is loaded for it alone where no small
+/// immediate names it: the accumulator `ldunif` loads, which admission follows
+/// the uniform into.
+pub(crate) const ROW: Loc = Loc::Acc(5);
 
 /// An operand.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -55,8 +62,22 @@ pub(crate) enum Sig {
     LdTmu,
     /// The next uniform written to the TMU as a lookup's configuration word.
     WrTmuc(Uniform),
+    /// The next word of a pixel the tile buffer is read of loaded into the
+    /// destination, the read opened by the uniform where one is given.
+    LdTile(Option<Uniform>),
     /// A thread switch, taking effect after its two delay slots.
     Thrsw,
+    /// The switch into the program's last segment, where alone the tile
+    /// buffer is reached: placed once, in the end's block, and nothing where
+    /// the program starts there.
+    LastThrsw,
+    /// A varying's next component interpolated into the destination, by the
+    /// W its first operand holds where it varies with perspective: one
+    /// instruction here, until the schedule lays each run of them.
+    Vary(Interpolation),
+    /// The next varying's slope loaded into the destination, its constant
+    /// landing in `r5` an instruction later: what [`Self::Vary`] is laid as.
+    LdVary,
 }
 
 /// One machine instruction.
@@ -124,6 +145,20 @@ impl MInst {
                 None,
             )
         }
+    }
+
+    /// Whether it switches threads, which loses the accumulators, flag A and
+    /// rtop.
+    pub(crate) fn switches(&self) -> bool {
+        matches!(self.sig, Sig::Thrsw | Sig::LastThrsw)
+    }
+
+    /// Whether it does nothing but copy its operand, whole.
+    pub(crate) fn copies(&self) -> bool {
+        self.op == Op::Mul(MulOp::Mov)
+            && self.unpack == [Unpack::None; 2]
+            && !self.writes_partly()
+            && !self.writes_flags()
     }
 
     /// Whether it writes flag A.

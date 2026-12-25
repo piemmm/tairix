@@ -1,9 +1,11 @@
 //! The V3D's images, views, texel buffers and samplers as `lib/gpu` makes
 //! them (`plans/GPU.md` GP9.7 decision 5): an image laid out as the TMU
 //! derives it and zeroed where it is placed, and each view's, texel buffer's
-//! and sampler's state packed once, as it is made, for a dispatch to write
-//! beside its stream.
+//! and sampler's state packed once, as it is made, for a dispatch or a draw to
+//! write beside its stream. A view a pass renders to names how the tile
+//! buffer moves its texels.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_gpu::{
@@ -13,10 +15,11 @@ use tairix_gpu::{
 use tairix_spirv::Component;
 
 use crate::backend::V3dMemory;
-use crate::layout::{ImageLayout, Shape, UTILE_STEPS};
+use crate::cl::{Decimate, ImageFormat, MemoryFormat, TileBuffer, Transfer};
+use crate::layout::{ImageLayout, Level, Shape, UTILE_STEPS};
 use crate::platform::{Carve, Platform};
 use crate::program::{RecordKind, ViewField};
-use crate::texture::{texel_bytes, Reference, SamplerState, Texture, TextureState};
+use crate::texture::{texel_bytes, Reference, SamplerState, StateWords, Texture, TextureState};
 
 /// The memory types an image may be placed in: the one the V3D states.
 const MEMORY_TYPES: u32 = 1;
@@ -230,15 +233,18 @@ fn zero_alpha(format: Format, aspects: Aspects) -> u32 {
 
 /// A view: its texture state to sample through, to access texels through —
 /// which differ for a cube array alone — and, of a depth, to compare through,
-/// and its words.
+/// and its words; and the part of its image it sees, which a pass renders to.
 #[derive(Debug)]
 pub struct V3dView {
+    image: Arc<V3dImage>,
+    /// Its first level and layer.
+    first: (u32, u32),
     /// The state a sample reads.
-    pub sampled: [u32; 6],
+    pub sampled: StateWords,
     /// The state a texel access reads.
-    pub texels: [u32; 6],
+    pub texels: StateWords,
     /// The state a comparison reads: a depth view's alone.
-    pub compared: Option<[u32; 6]>,
+    pub compared: Option<StateWords>,
     /// What it gives a program's stream.
     pub words: ViewWords,
 }
@@ -250,7 +256,7 @@ impl V3dView {
     ///
     /// [`Error::Unsupported`] for an image not placed, or a view the TMU
     /// reads no texture of.
-    pub fn new(image: &V3dImage, of: &ImageDesc, desc: &ImageViewDesc) -> Result<Self, Error> {
+    pub fn new(image: &Arc<V3dImage>, of: &ImageDesc, desc: &ImageViewDesc) -> Result<Self, Error> {
         let address = image.address().ok_or(Error::Unsupported)?;
         let state = |kind| {
             TextureState::of_view((&image.layout, address), of, desc, kind)
@@ -259,6 +265,8 @@ impl V3dView {
         };
         let compares = Texture::compared(desc.format, desc.range.aspects).is_some();
         Ok(Self {
+            image: Arc::clone(image),
+            first: (desc.range.base_level, desc.range.base_layer),
             sampled: state(RecordKind::Sampled)?,
             texels: state(RecordKind::Texels)?,
             compared: compares.then(|| state(RecordKind::Compared)).transpose()?,
@@ -268,11 +276,79 @@ impl V3dView {
     }
 }
 
+impl V3dView {
+    /// Its image.
+    pub(crate) fn image(&self) -> &V3dImage {
+        &self.image
+    }
+
+    /// Its first level and layer, a rendered view's one of each.
+    pub(crate) const fn first(&self) -> (u32, u32) {
+        self.first
+    }
+
+    /// Its first level.
+    fn level(&self) -> Option<&Level> {
+        self.image.layout.levels().get(self.first.0 as usize)
+    }
+
+    /// Its first level's pixels across and down.
+    pub(crate) const fn extent(&self) -> (u32, u32) {
+        (self.words.width, self.words.height)
+    }
+
+    /// The padded height of its first level in UIF blocks, and the rows of
+    /// texels of each; `None` for one tiled otherwise.
+    pub(crate) fn uif_blocks(&self) -> Option<(u32, u32)> {
+        let level = self.level()?;
+        let (_, rows) = self.image.layout.shape().texel.block();
+        matches!(level.tiling, MemoryFormat::Uif | MemoryFormat::UifXor)
+            .then_some((level.padded_height / rows, rows))
+    }
+
+    /// The samples a texel of its image holds.
+    pub(crate) fn samples(&self) -> u32 {
+        self.image.desc.samples
+    }
+
+    /// Its first level and layer moved to or from `buffer`, its texels held as
+    /// `format`, blue first where so said: every sample where it holds four,
+    /// or those of a tile of four averaged where `averaged`. `None` past the
+    /// GPU's addresses.
+    pub(crate) fn moved(
+        &self,
+        buffer: TileBuffer,
+        (format, blue_first): (ImageFormat, bool),
+        averaged: bool,
+    ) -> Option<Transfer> {
+        let level = self.level()?;
+        let layers = u64::from(self.first.1) * self.image.layout.layer_stride();
+        let address = u64::from(self.image.address()?) + layers + level.offset;
+        let pitch = match level.tiling {
+            MemoryFormat::Raster => level.stride,
+            _ => self.uif_blocks().map_or(0, |(blocks, _)| blocks.into()),
+        };
+        Some(Transfer {
+            buffer,
+            memory: level.tiling,
+            format,
+            blue_first,
+            decimate: match (self.samples(), averaged) {
+                (1, false) => Decimate::SampleZero,
+                (1, true) => Decimate::Four,
+                _ => Decimate::All,
+            },
+            pitch: u32::try_from(pitch).ok()?,
+            address: u32::try_from(address).ok()?,
+        })
+    }
+}
+
 /// A texel buffer: its texture state and its words.
 #[derive(Debug)]
 pub struct V3dBufferView {
     /// The state a texel access reads.
-    pub state: [u32; 6],
+    pub state: StateWords,
     /// What it gives a program's stream.
     pub words: ViewWords,
 }
@@ -315,7 +391,7 @@ impl V3dBufferView {
 #[derive(Debug)]
 pub struct V3dSampler {
     /// The state a sample reads.
-    pub state: [u32; 6],
+    pub state: StateWords,
     /// Whether its coordinates count texels.
     pub unnormalized: bool,
 }
@@ -336,4 +412,4 @@ impl V3dSampler {
 
 #[cfg(test)]
 #[path = "image_tests.rs"]
-mod tests;
+pub(crate) mod tests;

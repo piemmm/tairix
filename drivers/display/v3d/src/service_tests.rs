@@ -1,20 +1,26 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_gpu::{Blend, BlendFactor, BlendOp};
 use tairix_log::DiscardSink;
 use tairix_sandbox::loopback::LoopbackLauncher;
 use tairix_sandbox::wire::{Reader, Writer};
 use tairix_sandbox::{ParserSandbox, Service, MAX_FRAME};
-use tairix_spirv::{assemble, Admitted, Module, SpecValue, MAX_BINDINGS};
+use tairix_spirv::{assemble, Admitted, Interpolation, Module, SpecValue, MAX_BINDINGS};
 
-use super::{
-    answer, believed, compile, encoded, entry_bytes, put_uniform, take_program, take_record,
-    take_uniform, CompileFailure, CompileService, Request, MAX_ENTRY_BYTES, REFUSED_BUDGET,
-    REPLY_MALFORMED, REPLY_PROGRAM, REPLY_REFUSED, VALUE_BYTES, VIEW_FIELDS,
+use super::wire::{
+    answer, entry_bytes, put_setting, put_uniform, take_program, take_record, take_setting,
+    take_uniform, MAX_ENTRY_BYTES, MAX_SETTING_BYTES, REFUSED_BUDGET, REPLY_MALFORMED,
+    REPLY_PROGRAM, REPLY_REFUSED, VIEW_FIELDS,
 };
+use super::{believed, compile, encoded, CompileFailure, CompileService, Request, VALUE_BYTES};
 use crate::admit::{self, Layout};
 use crate::compile::{Refusal, Unsupported};
-use crate::program::{Axis, Binding, Program, Record, RecordKind, Uniform};
+use crate::program::{
+    Attribute, Axis, Binding, ComputeForm, Form, FragmentForm, FragmentSetting, Gives, OwnBlend,
+    Pixel, Program, Record, RecordKind, Setting, Tests, Uniform, Varying, VertexForm,
+    VertexSetting, ViewportTerm, MAX_VARYINGS,
+};
 use crate::qpu::Instruction;
 
 type Sandbox<S> = ParserSandbox<LoopbackLauncher<S>, DiscardSink>;
@@ -119,19 +125,35 @@ fn layout(bindings: &[Binding]) -> Layout<'_> {
     }
 }
 
-/// The entry point of `admitted` at `entry` under `values`, asked for as a
-/// pipeline asks: its workgroup the one `values` give it.
-fn request<'a>(admitted: &'a Admitted, entry: usize, values: &'a [SpecValue]) -> Request<'a> {
+/// What a pipeline fixes of the entry point of `admitted` at `entry` under
+/// `values`: the workgroup they give it.
+fn setting(admitted: &Admitted, entry: usize, values: &[SpecValue]) -> Setting {
     let specialized = admitted.specialize(values).expect("specialized");
+    Setting::Compute(
+        specialized
+            .workgroup_size(entry)
+            .expect("a compute entry point"),
+    )
+}
+
+/// The entry point of `admitted` at `entry` under `values`, asked for as a
+/// pipeline fixing `setting` of it asks.
+fn request<'a>(
+    admitted: &'a Admitted,
+    entry: usize,
+    values: &'a [SpecValue],
+    setting: &'a Setting,
+) -> Request<'a> {
     Request {
         module: admitted,
         entry: admitted.entry_points()[entry].name(),
         values,
-        workgroup: specialized
-            .workgroup_size(entry)
-            .expect("a compute entry point"),
+        setting,
     }
 }
+
+/// [`indexing`]'s entry point's setting unspecialized.
+const SIXTEEN: Setting = Setting::Compute([16, 1, 1]);
 
 /// The entry point of `admitted` at `entry` under `values`, compiled in this
 /// process.
@@ -142,15 +164,12 @@ fn compiled_here(
 ) -> Result<Program, Refusal> {
     let specialized = admitted.specialize(values).expect("specialized");
     let size = specialized.workgroup_size(entry).expect("a size");
-    let shader = tairix_shaderir::lower(
-        admitted,
-        &admitted.entry_points()[entry],
-        &specialized,
-        size,
-        crate::compile::lanes(size),
-    )
-    .expect("lowered");
-    crate::compile::compile(shader)
+    let setting = Setting::Compute(size);
+    let point = &admitted.entry_points()[entry];
+    let lanes = crate::compile::lanes(&setting);
+    let shader =
+        tairix_shaderir::lower(admitted, point, &specialized, size, lanes).expect("lowered");
+    crate::compile::compile(shader, point, &setting)
 }
 
 /// The honest worker's reply for `indexing`'s program, and that program.
@@ -159,10 +178,14 @@ fn honest() -> (Vec<u8>, Program) {
     (answer(&program), program)
 }
 
+/// Where the form's workgroup's size lies in a reply answering a compute
+/// program: past the threads, the segment and the form's stage.
+const SIZE_AT: usize = 1 + 4 + 1 + 1;
+
 /// Where the first instruction lies in a reply answering `program`: past the
-/// fixed fields, the bindings and the code's count.
+/// form, the scratch, the bindings and the code's count.
 fn first_word_at(program: &Program) -> usize {
-    1 + 4 + 1 + 12 + 4 + 4 + 4 + 12 * program.bindings.len() + 4
+    SIZE_AT + 12 + 4 + 4 + 4 + 12 * program.bindings.len() + 4
 }
 
 #[test]
@@ -172,9 +195,10 @@ fn every_pinned_pass_compiled_in_the_worker_is_the_one_compiled_here() {
         let admitted =
             Admitted::new(Module::decode(pinned.spirv).expect("decoded")).expect("admitted");
         let bindings = bindings_of(&admitted);
+        let setting = setting(&admitted, 0, &[]);
         let program = compile(
             &mut sandbox,
-            &request(&admitted, 0, &[]),
+            &request(&admitted, 0, &[], &setting),
             &layout(&bindings),
         )
         .unwrap_or_else(|failure| panic!("{}: {failure:?}", pinned.name));
@@ -194,32 +218,40 @@ fn the_values_given_reach_the_worker() {
     let bindings = bindings_of(&admitted);
     let mut sandbox = loopback();
     let wide = [SpecValue { id: 0, bits: 64 }];
+    let size = |program: &Program| program.compute().map(|form| form.workgroup_size);
     let program = compile(
         &mut sandbox,
-        &request(&admitted, 0, &wide),
+        &request(&admitted, 0, &wide, &Setting::Compute([64, 1, 1])),
         &layout(&bindings),
     )
     .expect("compiled");
-    assert_eq!(program.workgroup_size, [64, 1, 1]);
+    assert_eq!(size(&program), Some([64, 1, 1]));
     let program = compile(
         &mut sandbox,
-        &request(&admitted, 0, &[]),
+        &request(&admitted, 0, &[], &SIXTEEN),
         &layout(&bindings),
     )
     .expect("compiled");
-    assert_eq!(program.workgroup_size, [16, 1, 1]);
+    assert_eq!(size(&program), Some([16, 1, 1]));
 }
 
+/// A worker compiles no workgroup but the one its module's values give, and
+/// one answering a program of another is not believed.
 #[test]
 fn a_program_of_another_workgroup_is_not_believed() {
     let admitted = indexing();
     let bindings = bindings_of(&admitted);
-    let mut sandbox = loopback();
-    let mut asked = request(&admitted, 0, &[]);
-    asked.workgroup = [32, 1, 1];
+    let other = Setting::Compute([32, 1, 1]);
+    let asked = request(&admitted, 0, &[], &other);
+    let mut honest_worker = loopback();
+    assert_eq!(
+        compile(&mut honest_worker, &asked, &layout(&bindings)),
+        Err(CompileFailure::RequestRefused)
+    );
+    let mut sandbox = scripted(honest().0);
     assert_eq!(
         compile(&mut sandbox, &asked, &layout(&bindings)),
-        Err(CompileFailure::ReplyMalformed)
+        Err(CompileFailure::Unadmitted(admit::Refusal::Layout))
     );
     assert!(!sandbox.is_live(), "the worker that answered is retired");
 }
@@ -229,23 +261,36 @@ fn a_program_the_layout_does_not_allow_is_not_admitted() {
     let admitted = indexing();
     let mut sandbox = loopback();
     assert_eq!(
-        compile(&mut sandbox, &request(&admitted, 0, &[]), &layout(&[])),
+        compile(
+            &mut sandbox,
+            &request(&admitted, 0, &[], &SIXTEEN),
+            &layout(&[])
+        ),
         Err(CompileFailure::Unadmitted(admit::Refusal::Layout))
     );
     assert!(!sandbox.is_live());
 }
 
 #[test]
-fn an_entry_point_of_no_such_name_is_refused_unsent() {
+fn an_entry_point_of_no_such_name_or_stage_is_refused_unsent() {
     let admitted = indexing();
     let mut sandbox = loopback();
-    let mut asked = request(&admitted, 0, &[]);
-    asked.entry = "other";
-    assert_eq!(
-        compile(&mut sandbox, &asked, &layout(&[])),
-        Err(CompileFailure::EntryPoint)
-    );
-    assert!(!sandbox.is_live(), "no worker was started");
+    let mut named = request(&admitted, 0, &[], &SIXTEEN);
+    named.entry = "other";
+    let drawn = Setting::Fragment(FragmentSetting {
+        targets: [None; 4],
+        multisample: false,
+        points: false,
+        alpha_to_coverage: false,
+        tests_write: true,
+    });
+    for asked in [named, request(&admitted, 0, &[], &drawn)] {
+        assert_eq!(
+            compile(&mut sandbox, &asked, &layout(&[])),
+            Err(CompileFailure::EntryPoint)
+        );
+        assert!(!sandbox.is_live(), "no worker was started");
+    }
 }
 
 #[test]
@@ -255,7 +300,7 @@ fn a_request_past_a_frame_is_refused_unsent() {
     let values = vec![SpecValue { id: 0, bits: 0 }; MAX_FRAME / VALUE_BYTES + 1];
     let asked = Request {
         values: &values,
-        ..request(&admitted, 0, &[])
+        ..request(&admitted, 0, &[], &SIXTEEN)
     };
     assert_eq!(
         compile(&mut sandbox, &asked, &layout(&[])),
@@ -276,7 +321,7 @@ fn a_refusal_is_answered_and_the_worker_kept() {
     assert_eq!(
         compile(
             &mut sandbox,
-            &request(&admitted, 0, &[]),
+            &request(&admitted, 0, &[], &SIXTEEN),
             &layout(&bindings)
         ),
         Err(CompileFailure::Refused(Refusal::Unsupported(
@@ -303,7 +348,7 @@ fn a_reply_that_cannot_be_believed_retires_its_worker() {
     trailing.push(0);
     let mut crowded = program.clone();
     crowded.bindings = vec![program.bindings[0]; MAX_BINDINGS + 1];
-    let cases: [(Vec<u8>, CompileFailure); 12] = [
+    let cases: [(Vec<u8>, CompileFailure); 13] = [
         (answer(&crowded), CompileFailure::ReplyMalformed),
         (Vec::new(), CompileFailure::ReplyMalformed),
         (vec![9], CompileFailure::ReplyMalformed),
@@ -319,9 +364,10 @@ fn a_reply_that_cannot_be_believed_retires_its_worker() {
             CompileFailure::ReplyMalformed,
         ),
         (with(5..6, &[2]), CompileFailure::ReplyMalformed),
+        (with(6..7, &[9]), CompileFailure::ReplyMalformed),
         (
-            with(6..10, &32u32.to_le_bytes()),
-            CompileFailure::ReplyMalformed,
+            with(SIZE_AT..SIZE_AT + 4, &32u32.to_le_bytes()),
+            CompileFailure::Unadmitted(admit::Refusal::Layout),
         ),
         (
             with(word - 4..word, &u32::MAX.to_le_bytes()),
@@ -339,7 +385,7 @@ fn a_reply_that_cannot_be_believed_retires_its_worker() {
         assert_eq!(
             compile(
                 &mut sandbox,
-                &request(&admitted, 0, &[]),
+                &request(&admitted, 0, &[], &SIXTEEN),
                 &layout(&bindings)
             ),
             Err(failure)
@@ -353,7 +399,11 @@ fn an_honest_refusal_keeps_its_worker() {
     let admitted = indexing();
     let mut sandbox = scripted(vec![REPLY_REFUSED, REFUSED_BUDGET]);
     assert_eq!(
-        compile(&mut sandbox, &request(&admitted, 0, &[]), &layout(&[])),
+        compile(
+            &mut sandbox,
+            &request(&admitted, 0, &[], &SIXTEEN),
+            &layout(&[])
+        ),
         Err(CompileFailure::Refused(Refusal::Budget))
     );
     assert!(sandbox.is_live());
@@ -364,35 +414,38 @@ fn every_shortened_reply_is_malformed() {
     let (reply, _) = honest();
     let admitted = indexing();
     let bindings = bindings_of(&admitted);
-    let asked = request(&admitted, 0, &[]);
     for len in 0..reply.len() {
         assert_eq!(
-            believed(&reply[..len], &asked, &layout(&bindings)),
+            believed(&reply[..len], &SIXTEEN, &layout(&bindings)),
             Err(CompileFailure::ReplyMalformed),
             "{len} bytes"
         );
     }
-    assert!(believed(&reply, &asked, &layout(&bindings)).is_ok());
+    assert!(believed(&reply, &SIXTEEN, &layout(&bindings)).is_ok());
 }
 
 #[test]
 fn the_worker_answers_a_request_it_cannot_read_as_malformed() {
     let admitted = indexing();
-    let good = encoded(&request(&admitted, 0, &[]), 0).expect("encoded");
+    let good = encoded(&request(&admitted, 0, &[], &SIXTEEN), 0).expect("encoded");
     let mut trailing = good.clone();
     trailing.push(0);
     let mut no_entry = good.clone();
     no_entry[1..5].copy_from_slice(&1u32.to_le_bytes());
+    // The setting, a stage and three axes, then the values' count and the
+    // module's length.
+    let mut stageless = good.clone();
+    stageless[5] = 3;
     let mut counted = good.clone();
-    counted[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+    counted[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut not_spirv = good.clone();
-    let module_at = 13;
+    let module_at = 26;
     not_spirv[module_at..module_at + 4].copy_from_slice(&0u32.to_le_bytes());
     let unknown = [SpecValue { id: 7, bits: 1 }];
     let unknown_value = encoded(
         &Request {
             values: &unknown,
-            ..request(&admitted, 0, &[])
+            ..request(&admitted, 0, &[], &SIXTEEN)
         },
         0,
     )
@@ -403,6 +456,7 @@ fn the_worker_answers_a_request_it_cannot_read_as_malformed() {
         vec![2],
         trailing,
         no_entry,
+        stageless,
         counted,
         not_spirv,
         unknown_value,
@@ -449,7 +503,31 @@ fn every_uniform_entry_is_answered_as_it_is() {
             record: u32::MAX,
             channels: 0b1111,
         },
-        Uniform::Sampler { record: 7 },
+        Uniform::Sampler {
+            record: 7,
+            quads: false,
+        },
+        Uniform::Sampler {
+            record: 8,
+            quads: true,
+        },
+        Uniform::VertexBase,
+        Uniform::InstanceBase,
+        Uniform::Attribute(15),
+        Uniform::AttributeLast(u32::MAX),
+        Uniform::Zeros,
+        Uniform::Viewport(ViewportTerm::XScale),
+        Uniform::Viewport(ViewportTerm::YScale),
+        Uniform::Viewport(ViewportTerm::ZScale),
+        Uniform::Viewport(ViewportTerm::ZOffset),
+        Uniform::BlendConstant {
+            channel: 3,
+            normalised: false,
+        },
+        Uniform::BlendConstant {
+            channel: 0,
+            normalised: true,
+        },
     ];
     let views = VIEW_FIELDS.map(|field| Uniform::View {
         binding: 2,
@@ -458,9 +536,9 @@ fn every_uniform_entry_is_answered_as_it_is() {
     });
     let mut last = 0;
     for uniform in entries.into_iter().chain(views) {
-        let mut w = Writer::new();
+        let mut w = Writer::refusable();
         put_uniform(&mut w, uniform);
-        let bytes = w.finish();
+        let bytes = w.finish().expect("room");
         assert_eq!(bytes.len(), entry_bytes(uniform));
         assert!(bytes.len() <= MAX_ENTRY_BYTES);
         last = last.max(bytes[0]);
@@ -498,9 +576,190 @@ fn every_state_record_is_answered_as_it_is() {
     let reply = answer(&program);
     assert_eq!(reply[0], REPLY_PROGRAM);
     let mut r = Reader::new(&reply[1..]);
-    assert_eq!(take_program(&mut r), Ok(program));
+    assert_eq!(take_program(&mut r).ok(), Some(program));
     let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 4];
     assert!(take_record(&mut Reader::new(&unknown)).is_err());
+}
+
+/// The most a pipeline fixes of a vertex stage: every attribute and varying
+/// there may be, each unlike the last.
+fn crowded_vertices() -> VertexSetting {
+    let attributes = (0..tairix_gpu::MAX_VERTEX_ATTRIBUTES)
+        .map(|k| Attribute {
+            location: k,
+            format: tairix_gpu::Format::ALL[k as usize % tairix_gpu::Format::ALL.len()],
+            stride: 1 << (k % 12),
+            instanced: k % 2 == 1,
+            aligned: k % 3 == 0,
+        })
+        .collect();
+    VertexSetting {
+        attributes,
+        points: true,
+        gives: Gives::Shaded(
+            (0..MAX_VARYINGS)
+                .map(|k| (k / 4, u8::try_from(k % 4).expect("a component")))
+                .collect(),
+        ),
+    }
+}
+
+/// What a pipeline fixes of a stage reaches the worker as it was, and in no
+/// more than the bytes a request is made room for; a setting of no such stage,
+/// flag, format or pixel, or listing past its bounds, is malformed.
+#[test]
+fn every_setting_is_asked_as_it_is() {
+    let fragments = |targets, multisample, points, alpha_to_coverage| {
+        Setting::Fragment(FragmentSetting {
+            targets,
+            multisample,
+            points,
+            alpha_to_coverage,
+            tests_write: points,
+        })
+    };
+    let halves = |four| Some(Pixel::Halves { four });
+    let words = |n| Some(Pixel::Words(n));
+    let place = VertexSetting {
+        gives: Gives::Place,
+        points: false,
+        attributes: Vec::new(),
+    };
+    let blended = |blend, normalised, channels| {
+        Some(Pixel::Blended(OwnBlend {
+            blend,
+            normalised,
+            channels,
+        }))
+    };
+    let unlike = Blend {
+        source_color: BlendFactor::SourceAlphaSaturate,
+        destination_color: BlendFactor::Zero,
+        color: BlendOp::Max,
+        source_alpha: BlendFactor::OneMinusConstantAlpha,
+        destination_alpha: BlendFactor::DestinationColor,
+        alpha: BlendOp::ReverseSubtract,
+    };
+    let settings = [
+        Setting::Compute([3, 5, 7]),
+        Setting::Vertex(crowded_vertices()),
+        Setting::Vertex(place),
+        fragments([halves(true), None, words(1), words(4)], false, true, false),
+        fragments([halves(false), words(2), words(3), None], true, false, true),
+        fragments(
+            [
+                None,
+                blended(unlike, false, 3),
+                blended(Blend::OVER, true, 4),
+                words(1),
+            ],
+            true,
+            false,
+            false,
+        ),
+    ];
+    let written = |setting: &Setting| {
+        let mut w = Writer::refusable();
+        put_setting(&mut w, setting);
+        w.finish().expect("room")
+    };
+    for setting in &settings {
+        let bytes = written(setting);
+        assert!(bytes.len() <= MAX_SETTING_BYTES, "{setting:?}");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(take_setting(&mut r).ok().as_ref(), Some(setting));
+        assert!(r.is_exhausted());
+        for len in 0..bytes.len() {
+            assert!(take_setting(&mut Reader::new(&bytes[..len])).is_err());
+        }
+    }
+    assert_eq!(written(&settings[1]).len(), MAX_SETTING_BYTES);
+    let refused = |setting: &Setting, at: usize, byte: u8| {
+        let mut bytes = written(setting);
+        bytes[at] = byte;
+        assert!(
+            take_setting(&mut Reader::new(&bytes)).is_err(),
+            "byte {at} as {byte} of {setting:?}"
+        );
+    };
+    refused(&settings[0], 0, 3);
+    refused(&settings[1], 1, 1 << 2);
+    // The first attribute's format and flags, past the count and location.
+    refused(&settings[1], 10, 48);
+    refused(&settings[1], 15, 1 << 2);
+    refused(&settings[3], 1, 1 << 4);
+    refused(&settings[3], 2, 8);
+    // The second target's blend: a factor, an operation, whether it is
+    // normalised and how many channels its texels keep, past what each may be.
+    refused(&settings[5], 4, 15);
+    refused(&settings[5], 8, 5);
+    refused(&settings[5], 10, 3);
+    refused(&settings[5], 11, 0);
+    refused(&settings[5], 11, 5);
+    // A place gives no varying.
+    refused(&settings[1], 1, 1);
+}
+
+/// What a program runs as is answered as it is, whatever its stage.
+#[test]
+fn every_form_is_answered_as_it_is() {
+    let (_, program) = honest();
+    let varying = |k: u32, interpolation, centroid| Varying {
+        location: k / 4,
+        component: u8::try_from(k % 4).expect("a component"),
+        interpolation,
+        centroid,
+    };
+    let kinds = [
+        (Interpolation::Smooth, false),
+        (Interpolation::Smooth, true),
+        (Interpolation::NoPerspective, false),
+        (Interpolation::NoPerspective, true),
+        (Interpolation::Flat, false),
+    ];
+    let fragments = |varyings: u32, tests, flag: bool| {
+        Form::Fragment(FragmentForm {
+            varyings: (0..varyings)
+                .map(|k| {
+                    let (interpolation, centroid) = kinds[k as usize % kinds.len()];
+                    varying(k, interpolation, centroid)
+                })
+                .collect(),
+            point_place: flag,
+            centre_w: !flag,
+            quads: flag,
+            tests,
+        })
+    };
+    let forms = [
+        Form::Compute(ComputeForm {
+            workgroup_size: [1, 2, 3],
+            workgroup_bytes: 64,
+        }),
+        Form::Vertex(VertexForm::default()),
+        Form::Vertex(VertexForm {
+            instance: true,
+            vertex: false,
+        }),
+        Form::Vertex(VertexForm {
+            instance: false,
+            vertex: true,
+        }),
+        fragments(0, Tests::Early, false),
+        fragments(7, Tests::Late { own: false }, true),
+        fragments(MAX_VARYINGS, Tests::Late { own: true }, false),
+    ];
+    for form in forms {
+        let program = Program {
+            form,
+            ..program.clone()
+        };
+        let reply = answer(&program);
+        assert_eq!(reply[0], REPLY_PROGRAM);
+        let mut r = Reader::new(&reply[1..]);
+        assert_eq!(take_program(&mut r).ok(), Some(program));
+        assert!(r.is_exhausted());
+    }
 }
 
 /// Two entry points, each storing its own multiple of the invocation's index,
@@ -556,9 +815,10 @@ fn the_entry_point_named_is_the_one_compiled() {
     let bindings = bindings_of(&admitted);
     let mut sandbox = loopback();
     for (entry, name) in ["first", "second"].into_iter().enumerate() {
+        let setting = setting(&admitted, entry, &[]);
         let asked = Request {
             entry: name,
-            ..request(&admitted, entry, &[])
+            ..request(&admitted, entry, &[], &setting)
         };
         let program = compile(&mut sandbox, &asked, &layout(&bindings)).expect("compiled");
         assert_eq!(Ok(program), compiled_here(&admitted, entry, &[]), "{name}");

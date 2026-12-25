@@ -6,7 +6,9 @@
 //! swapchain and states whether every frame it presented was shown; asked
 //! `--shader`, runs the kernel a file holds the same way, WGSL compiled in a
 //! sandbox worker that is this binary in its worker role. Every refusal
-//! states its reason, and the step it met, on `stderr`.
+//! states its reason, and the step it met, on `stderr`; and what is found of a
+//! GPU, or stops the check short, goes to the system log too
+//! ([`tairix_gpucheck::record`]).
 //!
 //! On the host it is an inert stub so `cargo build --workspace`, clippy, and
 //! fmt still cover the file.
@@ -21,16 +23,19 @@ extern crate alloc;
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
     use alloc::format;
+    use alloc::string::{String, ToString};
     use alloc::sync::Arc;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use tairix_abi::gpu::GpuDeviceDescriptor;
     use tairix_gpu::Device;
     use tairix_gpucheck::{
-        agreement, command, compare, reference, work, Command, Difference, USAGE,
+        agreement, command, compare, record, reference, work, Answer, Command, Difference, USAGE,
     };
     use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
+    use tairix_rt::LogSink;
 
     pub(crate) const NAME: &str = "gpucheck";
 
@@ -38,13 +43,38 @@ mod program {
     /// largest transfer and its largest module, which crosses whole.
     pub(crate) const REGION: usize = 1 << 20;
 
-    pub(crate) fn fail(reason: &str) -> i32 {
+    /// Refuse what was asked for `reason`, stated on `stderr`.
+    pub(crate) fn refuse(reason: &str) -> i32 {
         write_stderr_line(format!("{NAME}: {reason}"));
         1
     }
 
+    /// Stop the check short for `reason`, recorded and stated.
+    pub(crate) fn fail(reason: &str) -> i32 {
+        record::stopped(&LogSink, reason);
+        refuse(reason)
+    }
+
     pub(crate) fn say(line: &str) -> bool {
         Stdout.write_all(line.as_bytes()).is_ok() && Stdout.write_all(b"\n").is_ok()
+    }
+
+    /// Record and print what GPU `node` was found to do: how it agrees, or
+    /// each thing it differs in. Whether it could be printed.
+    pub(crate) fn tell(node: u32, found: Result<String, Vec<String>>) -> bool {
+        let lines = match found {
+            Ok(agrees) => {
+                record::agreed(&LogSink, node, &agrees);
+                vec![agrees]
+            }
+            Err(differs) => {
+                for line in &differs {
+                    record::differed(&LogSink, Some(node), line);
+                }
+                differs
+            }
+        };
+        lines.iter().all(|line| say(&format!("gpu {node}: {line}")))
     }
 
     /// The GPUs drivers serve, or `None` where they could not be listed.
@@ -103,30 +133,32 @@ mod program {
         drop(reference);
         let mut agreed = true;
         for gpu in &served {
-            let line = match Device::connect(gpu.endpoint, REGION) {
-                Err(why) => {
-                    agreed = false;
-                    format!("gpu {}: could not be reached: {why}", gpu.node)
-                }
-                Ok(device) => {
-                    match work(&device)
-                        .map_err(Difference::Refused)
-                        .and_then(|answered| {
-                            compare(&answered, &expected).map(|()| agreement(&answered))
-                        }) {
-                        Ok(said) => format!("gpu {}: {said}", gpu.node),
-                        Err(difference) => {
-                            agreed = false;
-                            format!("gpu {}: {difference}", gpu.node)
-                        }
-                    }
-                }
+            let said = match Device::connect(gpu.endpoint, REGION) {
+                Err(why) => Err(vec![format!("could not be reached: {why}")]),
+                Ok(device) => held(&device, &expected),
             };
-            if !say(&line) {
+            agreed &= said.is_ok();
+            if !tell(gpu.node, said) {
                 return fail("standard output refused the answer");
             }
         }
         i32::from(!agreed)
+    }
+
+    /// The work run on `device` and held to `expected`: how it agrees, or each
+    /// of its differences.
+    fn held(device: &Device, expected: &Answer) -> Result<String, Vec<String>> {
+        let found = match work(device) {
+            Ok(answered) => {
+                let found = compare(&answered, expected);
+                if found.is_empty() {
+                    return Ok(agreement(&answered));
+                }
+                found
+            }
+            Err(refused) => vec![Difference::Refused(refused)],
+        };
+        Err(found.iter().map(ToString::to_string).collect())
     }
 
     tairix_rt::entry!(main);
@@ -147,7 +179,7 @@ mod present {
     use tairix_abi::window_ipc::{WindowEvent, WindowSizeState, WindowSizing};
     use tairix_abi::Errno;
     use tairix_gpu::{Context, ContextDesc, Device, Queue, Submission};
-    use tairix_gpucheck::{clearing, memory_for, software, Scene};
+    use tairix_gpucheck::{clearing, memory_for, record, software, Scene};
     use tairix_window::app::{self, RtWindowTransport, Wake};
     use tairix_window::swapchain::{PresentMode, Refused, Swapchain, Waits, WindowSpec};
     use tairix_window::{
@@ -540,6 +572,7 @@ mod present {
                 tally.presented, tally.shown
             )
         };
+        record::presented(&tairix_rt::LogSink, tally.all_shown(), &verdict);
         if !say(&verdict) {
             return fail("standard output refused the answer");
         }
@@ -552,8 +585,9 @@ mod present {
 #[cfg(all(freestanding, feature = "program"))]
 mod kernel {
     use alloc::format;
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
     use alloc::sync::Arc;
+    use alloc::vec;
 
     use tairix_gpu::Device;
     use tairix_gpucheck::{
@@ -566,7 +600,7 @@ mod kernel {
     use tairix_sandbox::wgsl::{compile, CompileFailure, Fault, WORKER_MEMORY};
     use tairix_wgsl::{Diagnostic, Severity};
 
-    use crate::program::{fail, say, served, REGION};
+    use crate::program::{fail, refuse, served, tell, REGION};
 
     /// What the marker a neighbour's memory holds always carries, so no word
     /// of a kernel's starting buffer could be it.
@@ -617,41 +651,32 @@ mod kernel {
         }
         let mut agreed = true;
         for gpu in &served {
-            let line = match Device::connect(gpu.endpoint, REGION) {
-                Err(why) => {
-                    agreed = false;
-                    format!("gpu {}: could not be reached: {why}", gpu.node)
-                }
+            let found = match Device::connect(gpu.endpoint, REGION) {
+                Err(why) => Err(format!("could not be reached: {why}")),
                 Ok(device) => match run_kernel(&device, &kernel, (words, marker)) {
-                    Err(refused) => {
-                        agreed = false;
-                        format!("gpu {}: refused {refused}", gpu.node)
-                    }
-                    Ok(answered) => match compare_kernel(&answered, &expected, marker) {
-                        Ok(()) => agreement(gpu.node, &answered),
-                        Err(difference) => {
-                            agreed = false;
-                            format!("gpu {}: {difference}", gpu.node)
-                        }
-                    },
+                    Err(refused) => Err(format!("refused {refused}")),
+                    Ok(answered) => compare_kernel(&answered, &expected, marker)
+                        .map(|()| agreement(&answered))
+                        .map_err(|difference| difference.to_string()),
                 },
             };
-            if !say(&line) {
+            agreed &= found.is_ok();
+            if !tell(gpu.node, found.map_err(|differs| vec![differs])) {
                 return fail("standard output refused the answer");
             }
         }
         i32::from(!agreed)
     }
 
-    /// The line for `node`, which answered as the software device did.
-    fn agreement(node: u32, answered: &Outcome) -> String {
+    /// How a GPU that answered as the software device did is said to agree.
+    fn agreement(answered: &Outcome) -> String {
         match answered {
             Outcome::Lost { loss, .. } => format!(
-                "gpu {node}: agrees with the software device: each lost the kernel as {}, and served on",
+                "agrees with the software device: each lost the kernel as {}, and served on",
                 lost(*loss)
             ),
             Outcome::Ran(_) | Outcome::Refused(_) | Outcome::Unanswered => {
-                format!("gpu {node}: agrees with the software device")
+                String::from("agrees with the software device")
             }
         }
     }
@@ -662,17 +687,17 @@ mod kernel {
         let bytes =
             tairix_rt::read_path_to_end(file.as_bytes(), MAX_FILE_BYTES).map_err(|raw| {
                 let why = tairix_abi::Errno::from_syscall(raw);
-                fail(&format!("{file}: {why}"))
+                refuse(&format!("{file}: {why}"))
             })?;
         if bytes.len() > MAX_FILE_BYTES {
-            return Err(fail(&format!("{file}: longer than any kernel may be")));
+            return Err(refuse(&format!("{file}: longer than any kernel may be")));
         }
         match Source::of(&bytes) {
-            None => Err(fail(&format!(
+            None => Err(refuse(&format!(
                 "{file}: neither a SPIR-V module nor WGSL source"
             ))),
             Some(Source::Spirv(module)) => {
-                Kernel::decode(module).map_err(|refused| fail(&format!("{file}: {refused}")))
+                Kernel::decode(module).map_err(|refused| refuse(&format!("{file}: {refused}")))
             }
             Some(Source::Wgsl(source)) => compiled(file, source),
         }
@@ -689,7 +714,7 @@ mod kernel {
                 state(file, &error);
                 1
             }
-            CompileFailure::TooLarge => fail(&format!("{file}: longer than WGSL source may be")),
+            CompileFailure::TooLarge => refuse(&format!("{file}: longer than WGSL source may be")),
             CompileFailure::Sandbox(why) => {
                 fail(&format!("{file}: the compiler's sandbox failed: {why}"))
             }
@@ -702,7 +727,7 @@ mod kernel {
         for diagnostic in &compiled.diagnostics {
             state(file, diagnostic);
         }
-        Kernel::new(compiled.module).map_err(|refused| fail(&format!("{file}: {refused}")))
+        Kernel::new(compiled.module).map_err(|refused| refuse(&format!("{file}: {refused}")))
     }
 
     /// `diagnostic` stated on `stderr` at its place in `file`.

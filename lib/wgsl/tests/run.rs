@@ -40,10 +40,12 @@ fn run(body: &str, input: &[u32], count: usize) -> Vec<u32> {
     run_with(body, &Options::default(), input, 1, count)
 }
 
-/// `module` guarded, admitted again as the device it was guarded for is
-/// handed it.
-fn guarded(module: Admitted) -> Admitted {
-    let guarded = module.guarded().expect("guarded");
+/// `module` folded and guarded, admitted again as the device it was guarded
+/// for is handed it.
+fn guarded(module: &Admitted) -> Admitted {
+    let specialized = module.specialize(&[]).expect("its own values");
+    let folded = module.fold(&specialized).expect("folded");
+    let guarded = folded.guarded().expect("guarded");
     let module = Module::decode(guarded.admitted().module().bytes()).expect("decoded");
     Admitted::new(module).expect("admitted")
 }
@@ -1286,7 +1288,7 @@ fn a_picture_is_sampled_loaded_and_queried() {
 }
 
 #[test]
-fn an_index_past_its_level_reads_zero_and_writes_nothing_outside_a_buffer() {
+fn an_index_past_its_level_reads_zero_and_writes_nothing() {
     let source = with_bindings(
         "
         var<private> grid: array<array<u32, 4>, 4>;
@@ -1314,14 +1316,14 @@ fn an_index_past_its_level_reads_zero_and_writes_nothing_outside_a_buffer() {
     let expected = [11, 0, 6, 0, 21, 0];
     assert_eq!(gpu.compute(module(), &[5], 1, 6), expected);
     assert_eq!(
-        gpu.compute(guarded(module()), &[5], 1, 6),
+        gpu.compute(guarded(&module()), &[5], 1, 6),
         expected,
-        "guarded, as a device bounding only buffers runs it"
+        "guarded, as a device bounding only its resources runs it"
     );
 }
 
 #[test]
-fn an_index_past_its_level_in_a_buffer_reaches_the_byte_its_layout_places() {
+fn an_index_past_its_level_in_a_buffer_reaches_nothing_after_it() {
     let source = "
         struct Wide { head: array<u32, 4>, rest: array<u32> }
         @group(0) @binding(0) var<storage, read_write> out: Wide;
@@ -1329,21 +1331,18 @@ fn an_index_past_its_level_in_a_buffer_reaches_the_byte_its_layout_places() {
         @compute @workgroup_size(1)
         fn main() {
             let past = input[0];
+            out.rest[0] = 9u;
+            out.rest[2] = out.head[past - 1u] + 1u;
             out.head[past] = 77u;
-            out.rest[0] = out.head[past - 1u] + 1u;
         }
     ";
-    // head[5] is byte 20, rest[1]; head[4] is rest[0], read before it is written.
+    // Laid out, head[4] would be rest[0] and head[5] rest[1].
     let gpu = Gpu::new();
     for module in [
         admitted(source, &Options::default()),
-        guarded(admitted(source, &Options::default())),
+        guarded(&admitted(source, &Options::default())),
     ] {
         let out = gpu.compute(module, &[5], 1, 8);
-        assert_eq!(
-            (out[5], out[4]),
-            (77, 1),
-            "a buffer is bounded by its binding alone"
-        );
+        assert_eq!(out[4..7], [9, 0, 1]);
     }
 }

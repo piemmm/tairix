@@ -1279,78 +1279,124 @@ dismissed, `1` refused or lost, or a usage error.
 
 `tairix-gpucheck` lists the GPUs drivers serve (the `GPU_DEVICES` query),
 reaches each through `Device::connect`, and runs the same work on it and on a
-software device: a pattern updated into host-visible memory, a fill beside
-it, both copied through memory the device keeps for itself and back, then a
-fill past its buffer that every device must refuse, all on every queue family
-stating transfers, a copy engine among them, each held to the software
-device's; every other step on the first family running each command it
-records — one that draws for transfers reaching depth or stencil, one that
-computes or draws for a colour clear; every pass of the pinned set on its
-sample (`tairix_shaders::SET`); the image work — copies between buffers and
-images and between images, clears of colour, depth and stencil, and a
-dispatch fetching a uniform texel buffer, writing a storage texel buffer and
-a storage image, sampling an integer image and comparing a depth image;
-images of every texel size and of shapes a tiled device lays out each its own
-way (`tairix_gpucheck::SHAPES`: full chains in layers, tall and odd heights, a
-row, a column, slices and rows in layers), each level of each layer filled
-with texels of its own, cleared and copied in part between them and read back
-whole; a square of texels of each format the device samples, fetched by a
-dispatch and held to the software device's decode, a channel of fixed point
-read as its own code (`Format::read_bounds`: within the half steps either side
-of it, as Vulkan states no rounding of the conversion) and every other to the
-bit — integer texels any bits, float channels values no device reads as
-NaN, infinite or subnormal, depths codes of as many bits as their texel holds
-to 24, read for their depth alone, the depth of `Depth24PlusStencil8` cleared
-texel by texel and held within a step of the 24 bits it keeps at least either
-side — each depth then compared at every texel with a reference just below
-and one just above what it may read as, which every conforming device passes;
-and samples filtered between texels and between levels
-of an eight-bit and a half-float image, each held to the software device's
-within a step of each weight, at the precision the device states
-(`Limits::sub_texel_precision_bits`, `mipmap_precision_bits`), across the
-texels it weighs, and a step of its format; the render work — instanced, indexed and indirect strips, a list, an indexed fan,
-points and a line, depth-tested and stencilled, culled, blended, masked,
-scissored and offset, into unsigned normalised, integer and float targets,
-four samples resolved, and last a record naming its first instance, which a
-device stating no first instances must answer by losing that context; and
-a fill dispatched indirectly with counts one past the device's own, which
-must lose its context; and last the differential corpus (`plans/SHADER.md`
-SH7). The corpus is every instruction the validator admits in a body and
-every `GLSL.std.450` instruction, written with the builder into kernels of
-families — numbers, structure, atomics, barriers across many workgroups at
-once, subgroups, images, and a draw's fragment stage — whose inputs are
-words of their buffer, never constants, so a device computes each
-instruction rather than folding it.
-Each word a kernel leaves is held to the software device's within what
-Vulkan states its instruction to (`tairix_gpucheck::Held`: bit for bit, units
-in the last place, or an absolute error), and every input is one whose answer
-every conforming device defines alike: no tie a rounding direction decides,
-no NaN or subnormal, no index out of range. A host test holds the corpus to
-`admitted_body_ops` and `admitted_glsl`, so an instruction the validator comes
-to admit fails the build until the corpus runs it. Every value the work reads
-is exact or held so on any conforming device. It prints one line per GPU:
-agreement — naming each step and corpus family the device was not held to
-(`tairix_gpucheck::agreement`), so a run shows what it checked — or the first
-`tairix_gpucheck::Difference` — a step of the work refused, named; a byte; a
-different answer to the fill; a pass's word, named by pass, binding and
-place; a byte of the image work, or of a shape named by level and layer, a
-fetched texel's channel named by format, a depth's comparison named by
-texel and side, or a filtered sample past what it is allowed
-(`ImageDifference`); a byte of the render work, of
-the resolved samples or of the draw naming its first instance; a different
-answer to that draw; a different answer to the dispatch past the counts; or a
-corpus word past what it is held to, named by family and instruction
-(`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8). A device stating less than the
-image or render work uses of its formats, or no family that draws, is not
-held to that step, one stating no family that computes to the pinned passes
-or the dispatch past the counts, one stating no four samples of the render
-work's colour to its resolve, one whose counts no count is past to the
-dispatch past them, nor one stating less than a corpus kernel's capabilities,
-formats, features or workgroup limits to that kernel — the corpus's
-multisampled image a family of its own, so a device without four samples is
-held to every other lookup — nor a format it does not sample or filter to
-that format's texels: a device serving transfers alone is held to its
-transfers.
+software device.
+
+Transfers run on every queue family stating them, a copy engine among them,
+each held to the software device's: a pattern updated into host-visible memory,
+a fill beside it, both copied through memory the device keeps for itself and
+back, then a fill past its buffer that every device must refuse. Every other
+step runs on the first family running each command it records — one that draws
+for transfers reaching depth or stencil, one that computes or draws for a
+colour clear:
+
+- **Passes.** Every pass of the pinned set on its sample
+  (`tairix_shaders::SET`).
+- **Images.** Copies between buffers and images and between images, clears of
+  colour, depth and stencil, and a dispatch fetching a uniform texel buffer,
+  writing a storage texel buffer and a storage image, sampling an integer image
+  and comparing a depth image. Images of every texel size and of shapes a tiled
+  device lays out each its own way (`tairix_gpucheck::SHAPES`: full chains in
+  layers, tall and odd heights, a row, a column, slices and rows in layers),
+  each level of each layer filled with texels of its own, cleared and copied in
+  part between them and read back whole.
+- **Texels.** A square of texels of each format the device samples, fetched by
+  a dispatch and held to the software device's decode, a channel of fixed point
+  read as its own code (`Format::read_bounds`: within the half steps either
+  side of it, as Vulkan states no rounding of the conversion) and every other
+  to the bit — integer texels any bits, float channels values no device reads
+  as NaN, infinite or subnormal, depths codes of as many bits as their texel
+  holds to 24, read for their depth alone, the depth of `Depth24PlusStencil8`
+  cleared texel by texel and held within a step of the 24 bits it keeps at
+  least either side — each depth then compared at every texel with a reference
+  just below and one just above what it may read as, which every conforming
+  device passes. Samples filtered between texels and between levels of an
+  eight-bit and a half-float image are each held to the software device's
+  within a step of each weight, at the precision the device states
+  (`Limits::sub_texel_precision_bits`, `mipmap_precision_bits`), across the
+  texels it weighs, and a step of its format.
+- **Drawing.** Instanced, indexed and indirect strips, a list, an indexed fan,
+  points and a line, depth-tested and stencilled, culled, blended, masked,
+  scissored and offset, into unsigned normalised, integer and float targets,
+  four samples resolved.
+- **Wide pictures**, many tiles across, whose layers of thousands of small
+  cells are tested nearer and then farther, a record's last index and a
+  triangle's last corner read past their buffers, whose memory goes on with
+  another, a triangle drawn of the last indices of a page of them, part of one
+  cleared and added into, part of a four-sample one averaged, and three targets
+  of unlike formats added into past their ranges, and then by points whose
+  indices run past theirs.
+- **Targets.** One of every format the device states and a depth of each, up to
+  four at once, of one sample and of four, each sample read apart by a
+  dispatch: cleared over all and over part, kept, written two channels at a
+  time, blended by equations of every kind past both ends of what their format
+  holds and back — an unsigned float's colours from nought up, and a nought's
+  sign not told — and averaged.
+- **Stages.** What a fragment stage does beside writing a colour, a picture to
+  each thing — leaving fragments out, before its tests and after, leaving a
+  colour unwritten, which is nought, giving a depth and a coverage of its own,
+  coverage from alpha and coverage read, a point's place, varyings with
+  perspective and without, the way a primitive faces, and a depth offset — each
+  beside a second target it blends into.
+- **Limits.** A record naming its first instance, which a device stating no
+  first instances must answer by losing that context, and a fill dispatched
+  indirectly with counts one past the device's own, which must lose its
+  context.
+- **The differential corpus** (`plans/SHADER.md` SH7): every instruction the
+  validator admits in a body and every `GLSL.std.450` instruction, written with
+  the builder into kernels of families — numbers, structure, atomics, barriers
+  across many workgroups at once, subgroups, images, and a draw's fragment
+  stage — whose inputs are words of their buffer, never constants, so a device
+  computes each instruction rather than folding it. Each word a kernel leaves
+  is held to the software device's within what Vulkan states its instruction to
+  (`tairix_gpucheck::Held`: bit for bit, units in the last place, or an
+  absolute error), and every input is one whose answer the seam defines alike
+  on every device: no tie a rounding direction decides, no NaN or subnormal, no
+  index out of range. A family of its own asks for what SPIR-V or Vulkan leaves
+  open and the seam does not: a division by nought, a remainder of negatives, a
+  shift past its width; and the images' asks an image's size either side of its
+  levels. A host test holds the corpus to `admitted_body_ops` and
+  `admitted_glsl`, so an instruction the validator comes to admit fails the
+  build until the corpus runs it.
+
+Every value the work reads is exact or held so on any conforming device.
+
+For each GPU it prints a line of agreement — naming each step and corpus family
+the device was not held to (`tairix_gpucheck::agreement`), so a run shows what
+it checked — or a line for each part of the work that differs, with the first
+`tairix_gpucheck::Difference` there, so one run on a board says all it found: a
+step of the work refused, named; a byte; a different answer to the fill; a
+pass's word, named by pass, binding and place; a byte of the image work, or of
+a shape named by level and layer, a fetched texel's channel named by format, a
+depth's comparison named by texel and side, or a filtered sample past what it
+is allowed (`ImageDifference`); a byte of the render work or of the resolved
+samples, a picture (`tairix_gpucheck::Picture`), named by what it is of
+(`tairix_gpucheck::Subject`), with how many of its texels differ, the columns
+and rows they lie in, the first and which of its samples, or a byte of the draw
+naming its first instance; a different answer to that draw; a different answer
+to the dispatch past the counts; or a corpus word past what it is held to,
+named by family and instruction (`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8).
+
+A device is held to what it states. One stating less than the image or render
+work uses of its formats, or no family that draws, is not held to that step;
+one stating no family that computes, to the pinned passes or the dispatch past
+the counts; one stating no four samples of the render work's colour, to its
+resolve; one stating less than a wide picture's formats take, to that picture,
+nor to a target or depth of a format it states no use of as one; one whose
+counts no count is past, to the dispatch past them; and one stating less than a
+corpus kernel's capabilities, formats, features or workgroup limits, to that
+kernel — the corpus's multisampled image a family of its own, so a device
+without four samples is held to every other lookup — nor a format it does not
+sample or filter to that format's texels. A device serving transfers alone is
+held to its transfers.
+
+Whatever it prints of a GPU it records in the system log too
+(`tairix_gpucheck::record`), so a run on a board can be read from its serial
+line: `44001` for one that agrees, at `Info`; `44002` for each thing one differs
+in, at `Error`, each with the GPU's `node` and the text whole in `said`, and
+`said_2` on where one field holds less; `44003` or `44004` where the screen
+showed every frame of `--present` or did not; and `44005` with the reason a
+check stopped short. A command line or a kernel's file refused is the caller's
+own, and is only printed.
 
 `gpucheck --present` shows a stated scene instead (`tairix_gpucheck::Scene`):
 an opaque blue ground, a band of colours, a row of checked tiles and the first
@@ -1382,36 +1428,41 @@ and its end is told only after, so a submission answered neither way in that
 time is a kernel the device never answered.
 
 The work and the comparison are the library, so `cargo test -p
-tairix-gpucheck` holds two software devices to agreement, the image work to
-the values it computes — each format's fetched texels to their bits decoded,
-none a NaN, infinity or subnormal, every depth's comparisons passed, each
-shape's bytes to their level and
-layer — and the render work to a model of Vulkan's rules, a
-device running transfers alone held to its transfers, the pinned set's
-context refused named for the set, a device whose first family runs
-transfers alone running its dispatches on the next,
-the transfers run on a copy engine beside a family running everything and
-each held to the software device's, each kind of difference found where it
-first is, a family's named, every corpus family run on
-the software device alike each time with known answers among them held to
-the specification's values, the corpus to every admitted instruction, each
-barrier family's invocations to reading their neighbour's word, each
-family's workgroup memory to what lowering measures, a device whose limits
-cannot hold a family's workgroups not held to it, and each of its inputs to
-answering alike on every device, an agreement to naming what was not held,
-and a filtered sample to its allowance; `tests/integration/v3d_check`
-holds the V3D's driver, run over its GPU model, to the whole work and its
-shapes to every tiling the V3D lays out; the Venus
-verticals hold the virtio-gpu driver's
-Venus backend to the same comparison, every step stated, with no translation
-unit and behind one translating the GPU, and the `gpucheck --shader` vertical
-hands it an honest kernel in WGSL and compiled, one reaching past every
-memory, one that never ends, and one each front end and validator refuse. The
-scene drawn on the software device is held to the scene stated, pixel by pixel,
-at every extent and in both frame formats, and the `gpucheck --present`
-vertical holds the screen of a desktop whose only display is a virtio GPU to
-the scene drawn on the host, its window promoted. Manifest:
-`CAP_GPU`, `CAP_SHM`, `CAP_CONSOLE_WRITE`, `CAP_FS_ACCESS`,
+tairix-gpucheck` holds:
+
+- two software devices to agreement, each kind of difference found where it
+  first is, a family's named, and an agreement to naming what was not held;
+- the image work to the values it computes — each format's fetched texels to
+  their bits decoded, none a NaN, infinity or subnormal, every depth's
+  comparisons passed, each shape's bytes to their level and layer — and a
+  filtered sample to its allowance;
+- the render work, every picture of it, to a model of Vulkan's rules painted
+  apart from it, which also shows each way a blend, a sample, a stage or an
+  offset might be misread to leave another picture;
+- a device running transfers alone to its transfers, the pinned set's context
+  refused named for the set, a device whose first family runs transfers alone
+  to running its dispatches on the next, and a copy engine's transfers, beside a
+  family running everything, to the software device's;
+- every corpus family, run on the software device, alike each time, known
+  answers among them to the specification's values, the corpus to every
+  admitted instruction, each barrier family's invocations to reading their
+  neighbour's word, each family's workgroup memory to what lowering measures, a
+  device whose limits cannot hold a family's workgroups not held to it, and each
+  input to answering alike on every device;
+- each record to the bounds the system log holds it to.
+
+`tests/integration/v3d_check` holds the V3D's driver, run over its GPU model, to
+the whole work and its shapes to every tiling the V3D lays out. The Venus
+verticals hold the virtio-gpu driver's Venus backend to the same comparison,
+every step stated, with no translation unit and behind one translating the GPU,
+and the `gpucheck --shader` vertical hands it an honest kernel in WGSL and
+compiled, one reaching past every memory, one that never ends, and one each
+front end and validator refuse. The scene drawn on the software device is held
+to the scene stated, pixel by pixel, at every extent and in both frame formats,
+and the `gpucheck --present` vertical holds the screen of a desktop whose only
+display is a virtio GPU to the scene drawn on the host, its window promoted.
+
+Manifest: `CAP_GPU`, `CAP_SHM`, `CAP_CONSOLE_WRITE`, `CAP_FS_ACCESS`,
 `CAP_SANDBOX_SPAWN` and `CAP_LOG_EMIT`, all within the session baseline. Exit
 status: `0` every served GPU agreed, with `--present` every frame presented
 was shown, or with `--shader` every served GPU agreed on the kernel; `1` one

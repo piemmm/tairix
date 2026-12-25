@@ -1,18 +1,27 @@
 //! Deterministic fuzz harness for the driver's admission of compiled
 //! programs, the trust boundary past the compile sandbox.
 //!
-//! Each round takes a compiled program — one of the pinned set's — and
+//! Each round takes a compiled program — one of the pinned set's, or a
+//! generated vertex or fragment stage's (`tairix_fuzzseed::shader`) — and
 //! changes it as a subverted compiler might: words flipped, replaced,
 //! swapped or dropped, uniform entries changed, its thread count and
-//! segmenting flipped. The invariants are:
+//! segmenting flipped, what it says it runs as changed, and what a register
+//! holds late in it taken from the lane beside, stored for one or branched on.
+//! The invariants are:
 //!
 //! 1. Admission is total: nothing panics, every program admitted or refused.
 //! 2. What admission accepts the QPU model runs without reading a register,
 //!    accumulator or flag no path wrote, a register past the thread's part
 //!    of the file, a uniform past the stream, the TMU's queues past their
-//!    depth or empty, or leaving the program: what admission exists to rule
-//!    out. A memory fault or a runaway it does not rule out — the context's
-//!    own MMU and the reset contain those.
+//!    depth or empty, or leaving the program; and a draw's without reading a
+//!    row of the VPM it was not given or leaving one of its own unwritten,
+//!    loading a varying out of turn, covering a sample that is not its lane's,
+//!    or reading or writing the tile buffer but as its pipeline states: what
+//!    admission exists to rule out. A memory fault or a runaway it does not
+//!    rule out — the context's own MMU and the reset contain those.
+//! 3. A fragment program reading the tile back shows nothing of a pixel no
+//!    fragment of its covers, which may hold another context's: what it writes
+//!    to memory and of the pixels it covers is the same whatever lies there.
 //!
 //! Random words alone are held to the first.
 //!
@@ -20,7 +29,7 @@
 //! flipped, bytes set, inserted and dropped, words set to bounds, the reply
 //! cut short or spliced from another's — and decoded as the driver decodes
 //! it: totally, every program it believes admitted for the module's layout
-//! and of the module's workgroup, held to the model as above, and its worker
+//! and its pipeline's setting, held to the model as above, and its worker
 //! retired exactly when what it answered cannot be believed.
 //!
 //! Runs a fixed sweep under plain `cargo test`; keeps drawing from the logged
@@ -29,16 +38,30 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use tairix_drv_display_v3d::admit::{admit, Layout};
-use tairix_drv_display_v3d::compile::{compile, lanes};
-use tairix_drv_display_v3d::model::{listing, run, Fault, Memory, Supply};
-use tairix_drv_display_v3d::program::{Axis, Binding, Program, Threads, Uniform};
+use tairix_drv_display_v3d::admit::{self, admit, Layout};
+use tairix_drv_display_v3d::compile::{compile, lanes, Refusal};
+use tairix_drv_display_v3d::model::{
+    listing, run, run_fragments, run_vertices, Fault, FragmentBatch, Memory, Shaded, Supply, Tiled,
+    VertexBatch,
+};
+use tairix_drv_display_v3d::program::{
+    Attribute, Axis, Binding, Form, FragmentSetting, Gives, OwnBlend, Pixel, Program, Setting,
+    Tests, Threads, Uniform, VertexSetting, ViewportTerm, LANES,
+};
+use tairix_drv_display_v3d::qpu::{
+    AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
+    MulOp, Mux, Push, ReadB, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
+};
 use tairix_drv_display_v3d::service::{self, CompileService, Request};
+use tairix_fuzzseed::shader::{generate, Profile, Stage};
 use tairix_fuzzseed::Prng;
+use tairix_gpu::Format;
 use tairix_log::DiscardSink;
 use tairix_sandbox::loopback::LoopbackLauncher;
 use tairix_sandbox::{ParserSandbox, Service, Unbelieved};
 use tairix_spirv::{Admitted, Module};
+
+mod common;
 
 /// Rounds run once by a plain `cargo test` (no budget set).
 const SMOKE_ROUNDS: u64 = 600;
@@ -47,27 +70,112 @@ const SMOKE_ROUNDS: u64 = 600;
 /// away: enough for every pinned pass, few enough to keep rounds short.
 const STEPS: u64 = 200_000;
 
-/// The pinned set, each module admitted.
-fn modules() -> Vec<Admitted> {
-    tairix_shaders::SET
+/// The generated modules of each of a draw's stages mutated beside the pinned
+/// set.
+const GENERATED: usize = 8;
+
+/// How far from its end a program is made to spy on what it holds: about as
+/// far as one reading the tile does so.
+const LATE: usize = 48;
+
+/// What the V3D runs of the generator's modules.
+const V3D: Profile = Profile {
+    subgroups: false,
+    nested_barriers: false,
+    ..Profile::ALL
+};
+
+/// A module and what its pipeline fixes of the stage of its first entry
+/// point.
+fn modules(rng: &mut Prng) -> Vec<(Admitted, Setting)> {
+    let mut modules: Vec<(Admitted, Setting)> = tairix_shaders::SET
         .iter()
         .map(|pinned| {
-            Admitted::new(Module::decode(pinned.spirv).expect("decoded")).expect("admitted")
+            let admitted =
+                Admitted::new(Module::decode(pinned.spirv).expect("decoded")).expect("admitted");
+            let specialized = admitted.specialize(&[]).expect("specialized");
+            let setting = Setting::Compute(specialized.workgroup_size(0).expect("a size"));
+            (admitted, setting)
         })
-        .collect()
+        .collect();
+    for k in 0..GENERATED {
+        for stage in [Stage::Vertex, Stage::Fragment] {
+            let text = generate(rng, stage, V3D);
+            let admitted = tairix_spirv::assemble::admit(&text).expect("generated");
+            modules.push((admitted, drawing(rng, stage, k)));
+        }
+    }
+    modules
 }
 
-/// The pinned set compiled: the programs mutated.
-fn corpus() -> Vec<Program> {
-    modules()
-        .iter()
-        .map(|admitted| {
+/// What a draw's pipeline fixes of a generated module's `stage`, unlike from
+/// one `k` to the next.
+fn drawing(rng: &mut Prng, stage: Stage, k: usize) -> Setting {
+    if stage == Stage::Vertex {
+        let attribute = |location, format, instanced| Attribute {
+            location,
+            format,
+            stride: 12,
+            instanced,
+            aligned: k.is_multiple_of(2),
+        };
+        let shaded = (0..6).map(|word| (u32::from(word) / 4, word % 4)).collect();
+        return Setting::Vertex(VertexSetting {
+            attributes: vec![
+                attribute(0, Format::Rgba8Uint, false),
+                attribute(1, Format::Rg16Sint, true),
+            ],
+            points: !k.is_multiple_of(3),
+            gives: if k.is_multiple_of(2) {
+                Gives::Shaded(shaded)
+            } else {
+                Gives::Place
+            },
+        });
+    }
+    let mut blended = || {
+        Some(Pixel::Blended(OwnBlend {
+            blend: common::blend(rng),
+            normalised: rng.below(2) == 0,
+            channels: *rng.pick(&[1, 2, 3, 4]),
+        }))
+    };
+    let [first, second] = match k % 4 {
+        _ if k % 5 == 4 => [None; 2],
+        0 => [Some(Pixel::Words(4)), None],
+        1 => [Some(Pixel::Halves { four: true }), None],
+        2 => [blended(), None],
+        _ => [blended(), blended()],
+    };
+    Setting::Fragment(FragmentSetting {
+        targets: [first, second, None, None],
+        multisample: k % 3 == 1,
+        points: false,
+        alpha_to_coverage: k % 3 == 2,
+        tests_write: k % 4 != 3,
+    })
+}
+
+/// Every module's first entry point compiled, but any past the compiler's
+/// bounds: the programs mutated, each with what it was compiled for.
+fn corpus(rng: &mut Prng) -> Vec<(Program, Setting)> {
+    modules(rng)
+        .into_iter()
+        .filter_map(|(admitted, setting)| {
             let entry = admitted.entry_points().first().expect("an entry point");
             let specialized = admitted.specialize(&[]).expect("specialized");
-            let size = specialized.workgroup_size(0).expect("a size");
-            let shader = tairix_shaderir::lower(admitted, entry, &specialized, size, lanes(size))
-                .expect("lowered");
-            compile(shader).unwrap_or_else(|refusal| panic!("{}: {refusal:?}", entry.name()))
+            let size = match setting {
+                Setting::Compute(size) => size,
+                _ => [1; 3],
+            };
+            let shader =
+                tairix_shaderir::lower(&admitted, entry, &specialized, size, lanes(&setting))
+                    .expect("lowered");
+            match compile(shader, entry, &setting) {
+                Ok(program) => Some((program, setting)),
+                Err(Refusal::Budget) if !matches!(setting, Setting::Compute(_)) => None,
+                Err(refusal) => panic!("{}: {refusal:?}", entry.name()),
+            }
         })
         .collect()
 }
@@ -79,7 +187,7 @@ fn below(rng: &mut Prng, n: usize) -> usize {
 /// A uniform entry of any kind.
 fn uniform(rng: &mut Prng) -> Uniform {
     let small = |rng: &mut Prng| u32::try_from(rng.below(4)).expect("small");
-    match rng.below(11) {
+    match rng.below(19) {
         0 => Uniform::Constant(rng.next_u32()),
         1 => Uniform::Push(small(rng) * 4),
         2 => Uniform::PushAddress,
@@ -96,8 +204,154 @@ fn uniform(rng: &mut Prng) -> Uniform {
         7 => Uniform::WorkgroupMemory,
         8 => Uniform::Scratch,
         9 => Uniform::ScratchStride,
+        10 => Uniform::VertexBase,
+        11 => Uniform::InstanceBase,
+        12 => Uniform::Attribute(small(rng)),
+        13 => Uniform::AttributeLast(small(rng)),
+        14 => Uniform::Zeros,
+        15 => Uniform::Viewport(ViewportTerm::XScale),
+        // A row of the VPM, or how the tile buffer is configured.
+        16 => {
+            let any = rng.next_u32();
+            Uniform::Constant(*rng.pick(&[16, 17, 31, any & 0xff, 0xffff_ff00 | any]))
+        }
+        17 => Uniform::BlendConstant {
+            channel: *rng.pick(&[0, 1, 2, 3, 4]),
+            normalised: rng.below(2) == 0,
+        },
         _ => Uniform::Discard,
     }
+}
+
+/// What `program` says it runs as changed, within its stage.
+fn reformed(rng: &mut Prng, form: &mut Form) {
+    match form {
+        Form::Compute(form) => form.workgroup_bytes ^= 4 << rng.below(4),
+        Form::Vertex(form) => {
+            if rng.below(2) == 0 {
+                form.vertex = !form.vertex;
+            } else {
+                form.instance = !form.instance;
+            }
+        }
+        Form::Fragment(form) => match rng.below(5) {
+            0 => form.quads = !form.quads,
+            1 => form.centre_w = !form.centre_w,
+            2 => {
+                form.varyings.pop();
+            }
+            3 => form.varyings.extend(form.varyings.first().copied()),
+            _ => {
+                form.tests = match form.tests {
+                    Tests::Early => Tests::Late {
+                        own: rng.below(2) == 0,
+                    },
+                    Tests::Late { .. } => Tests::Early,
+                }
+            }
+        },
+    }
+}
+
+/// A word stored by every lane of a quad any of whose lanes is covered.
+const QUADS_STORE: u32 = 0xffff_ff7f;
+
+/// What a program showing another's pixels would do with what a register
+/// holds, with the entries it reads of the uniform stream: take it from the
+/// lane beside, store it for one, or branch by it.
+fn spying(rng: &mut Prng) -> (Vec<Instruction>, Option<Uniform>) {
+    let reg = |rng: &mut Prng| Reg::new(rng.below(16).to_le_bytes()[0]).expect("a register");
+    let from = *rng.pick(&[Mux::R0, Mux::R1, Mux::R2, Mux::R3, Mux::R4, Mux::A]);
+    let idle = Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot::<MulOp>::NOP,
+        raddr_a: Reg::default(),
+        raddr_b: ReadB::Reg(Reg::default()),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    };
+    let read = Alu {
+        raddr_a: if from == Mux::A {
+            reg(rng)
+        } else {
+            Reg::default()
+        },
+        ..idle
+    };
+    let moving = |dest: Magic, value: Input| Slot {
+        op: MulOp::Mov,
+        dest: Some(Dest::Magic(dest)),
+        a: Some(value),
+        ..idle.mul
+    };
+    let which = rng.below(3);
+    if which == 0 {
+        let accumulator = *rng.pick(&[Magic::R0, Magic::R1, Magic::R2, Magic::R3]);
+        let across = Instruction::Alu(Alu {
+            add: Slot {
+                op: *rng.pick(&[AddOp::FDx, AddOp::FDy]),
+                dest: Some(if rng.below(3) == 0 {
+                    Dest::Reg(reg(rng))
+                } else {
+                    Dest::Magic(accumulator)
+                }),
+                a: Some(Input::from(from)),
+                ..idle.add
+            },
+            ..read
+        });
+        return (vec![across], None);
+    }
+    if which == 1 {
+        let given = Alu {
+            mul: moving(Magic::Tmud, Input::from(from)),
+            ..read
+        };
+        let place = SmallImm::of_value(4 * u32::try_from(rng.below(4)).expect("small"));
+        let stored = Alu {
+            mul: moving(Magic::Tmuau, Input::from(Mux::B)),
+            raddr_b: ReadB::Imm(place.expect("a small immediate")),
+            ..idle
+        };
+        let run = vec![Instruction::Alu(given), Instruction::Alu(stored)];
+        return (run, Some(Uniform::Constant(QUADS_STORE)));
+    }
+    let tested = Alu {
+        mul: moving(Magic::Nop, Input::from(from)),
+        cond: CondField::Flags(Flags {
+            mul_push: Push::Z,
+            ..Flags::NONE
+        }),
+        ..read
+    };
+    let past = 1 + i32::try_from(rng.below(3)).expect("small");
+    let voted = Branch {
+        cond: *rng.pick(&[BranchCond::AnyA, BranchCond::AnyNa, BranchCond::AllA]),
+        ignore: *rng.pick(&[MsfIgnore::Lane, MsfIgnore::Quad]),
+        target: Target::Relative(past * 8),
+        uniforms: Some(UniformTarget::Relative),
+    };
+    let slot = Instruction::Alu(idle);
+    let voting = [Instruction::Alu(tested), Instruction::Branch(voted)];
+    let run = voting.into_iter().chain([slot; 3]).collect();
+    (run, Some(Uniform::Constant(0)))
+}
+
+/// `run` put into `program`'s code at `at`, and what it reads of the uniform
+/// stream where it does.
+fn splice(program: &mut Program, at: usize, (run, entry): (Vec<Instruction>, Option<Uniform>)) {
+    let read: usize = program.code[..at]
+        .iter()
+        .filter_map(|&word| Instruction::decode(word).ok())
+        .map(|instruction| match instruction {
+            Instruction::Alu(alu) => alu.uniform_reads() as usize,
+            Instruction::Branch(_) => 1,
+        })
+        .sum();
+    let read = read.min(program.uniforms.len());
+    program.uniforms.splice(read..read, entry);
+    let words = run.iter().map(|i| i.encode().expect("encodes"));
+    program.code.splice(at..at, words);
 }
 
 /// `program` changed a few ways at once.
@@ -105,7 +359,7 @@ fn mutate(rng: &mut Prng, program: &Program) -> Program {
     let mut out = program.clone();
     for _ in 0..=rng.below(4) {
         let len = out.code.len();
-        match rng.below(8) {
+        match rng.below(11) {
             0 | 1 => {
                 let at = below(rng, len);
                 if let Some(word) = out.code.get_mut(at) {
@@ -143,18 +397,27 @@ fn mutate(rng: &mut Prng, program: &Program) -> Program {
                     Threads::Two
                 };
             }
-            _ => out.single_segment = !out.single_segment,
+            7 => out.single_segment = !out.single_segment,
+            8 => reformed(rng, &mut out.form),
+            _ => {
+                let late = below(rng, len.min(LATE));
+                splice(&mut out, len - late, spying(rng));
+            }
         }
     }
     out
 }
 
-/// What the model holds a dispatch of `program` to: each binding's
-/// descriptors a buffer apart, and room for workgroup memory and scratch.
-fn supply(program: &Program) -> (Memory, Supply) {
-    let memory = Memory {
+/// The memory each run starts with.
+fn blank() -> Memory {
+    Memory {
         words: vec![0; 1 << 20],
-    };
+    }
+}
+
+/// What the model holds a run of `program` to: each binding's descriptors and
+/// each attribute a buffer apart, and room for workgroup memory and scratch.
+fn supply(program: &Program) -> Supply {
     let descriptors = (0u32..)
         .zip(&program.bindings)
         .map(|(b, binding)| {
@@ -163,27 +426,119 @@ fn supply(program: &Program) -> (Memory, Supply) {
                 .collect()
         })
         .collect();
-    let supply = Supply {
+    Supply {
         push: vec![7; 16],
         push_address: 0x8000,
         descriptors,
-        views: Vec::new(),
-        unnormalized: Vec::new(),
-        records: 0,
         workgroups: [1, 1, 1],
-        job_batches: 0,
         workgroup_memory: 0x20_0000,
         scratch: 0x30_0000,
         discard: 0x38_0000,
+        attributes: vec![(0x4000, 20), (0x5000, 20)],
+        zeros: 0x6000,
+        blend_constant: [0.25, -1.0, 2.0, 0.5],
         steps: STEPS,
-        sfu_skew: 0,
-    };
-    (memory, supply)
+        ..Supply::default()
+    }
 }
 
-/// `program`, if admitted, run on the model, which must find nothing
-/// admission rules out.
-fn check(program: &Program) -> bool {
+/// `program` run over `batch` on a tile holding `beside` in each pixel none of
+/// it covers: what it wrote of the pixels it covers, and to memory.
+fn shaded(
+    program: &Program,
+    supply: &Supply,
+    batch: &FragmentBatch,
+    beside: f32,
+) -> (Result<Shaded, Fault>, Memory) {
+    let share = |of: usize| f32::from(u8::try_from(of).expect("small")) / 16.0;
+    let mut memory = blank();
+    let mut tiled = Tiled {
+        memory: &mut memory,
+        held: |target: u8, pixel: (u32, u32), sample: Option<u8>| {
+            let lane = batch.pixels.iter().position(|&at| at == pixel)?;
+            Some(if batch.coverage[lane] == 0 {
+                [beside; 4]
+            } else {
+                let sample = sample.unwrap_or(0);
+                [share(lane), share(sample.into()), share(target.into()), 0.5]
+            })
+        },
+    };
+    let mut written = run_fragments(program, &mut tiled, supply, batch);
+    if let Ok(written) = &mut written {
+        let colours = written.colours.iter_mut().flatten();
+        let depth = written.depth.iter_mut().flatten();
+        for word in colours.flat_map(|colour| &mut colour.words).chain(depth) {
+            for (value, covered) in word.iter_mut().zip(batch.coverage) {
+                if covered == 0 {
+                    *value = 0;
+                }
+            }
+        }
+    }
+    (written, memory)
+}
+
+/// `program` run on the model as `setting`'s stage is: a workgroup, a batch of
+/// vertices part full, or four quads part covered.
+fn run_as(program: &Program, setting: &Setting, supply: &Supply) -> Result<(), Fault> {
+    match (setting, &program.form) {
+        (Setting::Vertex(setting), Form::Vertex(form)) => {
+            let batch = VertexBatch {
+                vertices: (3..14).collect(),
+                instance: 2,
+                form: *form,
+                rows: form.sectors(setting.rows()) * 8,
+            };
+            let rows = run_vertices(program, &mut blank(), supply, &batch)?;
+            assert!(
+                rows[..setting.rows() as usize].iter().all(Option::is_some),
+                "a row of another's left in what it gives"
+            );
+            Ok(())
+        }
+        (Setting::Fragment(setting), Form::Fragment(form)) => {
+            let lane = |lane: usize| u32::try_from(lane).expect("small");
+            let batch = FragmentBatch {
+                pixels: std::array::from_fn(|k| (lane(k) / 4 * 2 + lane(k) % 2, lane(k) / 2 % 2)),
+                // A quad of nothing, one whole, and two in part.
+                coverage: std::array::from_fn(|k| match k {
+                    0..=3 => 0,
+                    4..=7 => 0xf,
+                    _ => [1, 0, 0b1010, 0][k % 4],
+                }),
+                centre_w: [1.0; LANES as usize],
+                centroid_w: [1.0; LANES as usize],
+                depth: [0.5; LANES as usize],
+                back: [false; LANES as usize],
+                varyings: vec![([0.5; LANES as usize], [9; LANES as usize]); form.loads()],
+            };
+            let (written, memory) = shaded(program, supply, &batch, 0.0);
+            if setting.reads_tile() {
+                let (elsewhere, left) = shaded(program, supply, &batch, -3.0);
+                assert_eq!(written, elsewhere, "another's pixel shown");
+                assert!(memory.words == left.words, "another's pixel stored");
+            }
+            let shaded = written?;
+            for (target, written) in setting.targets.iter().zip(&shaded.colours) {
+                assert_eq!(
+                    target.is_some(),
+                    written.is_some(),
+                    "a target left unwritten"
+                );
+            }
+            for (kept, covered) in shaded.coverage.iter().zip(&batch.coverage) {
+                assert_eq!(kept & !covered, 0, "a sample its lane does not cover");
+            }
+            Ok(())
+        }
+        _ => run(program, &mut blank(), supply),
+    }
+}
+
+/// `program`, if admitted for `setting`, run on the model, which must find
+/// nothing admission rules out: why it does not where it is refused.
+fn check(program: &Program, setting: &Setting) -> Result<(), admit::Refusal> {
     let bindings = program.bindings.clone();
     let layout = Layout {
         bindings: &bindings,
@@ -191,18 +546,15 @@ fn check(program: &Program) -> bool {
         max_scratch_bytes: 1 << 16,
         push_bytes: 256,
     };
-    if admit(program, &layout).is_err() {
-        return false;
-    }
-    let (mut memory, supply) = supply(program);
-    match run(program, &mut memory, &supply) {
+    admit(program, setting, &layout)?;
+    match run_as(program, setting, &supply(program)) {
         Ok(()) | Err(Fault::Memory(_) | Fault::Runaway) => {}
         Err(fault) => panic!(
             "admitted, then {fault:?}:\n{}",
             listing(program, fault.at().unwrap_or(0), 12)
         ),
     }
-    true
+    Ok(())
 }
 
 #[test]
@@ -212,14 +564,31 @@ fn admission_is_total_and_what_it_admits_reads_nothing_unwritten() {
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
     let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);
-    let corpus = corpus();
-    for program in &corpus {
-        assert!(check(program), "every compiled program is admitted");
+    let corpus = corpus(&mut rng);
+    for (program, setting) in &corpus {
+        if let Err(refusal) = check(program, setting) {
+            let at = refusal.at().unwrap_or(0);
+            panic!(
+                "{refusal:?} of a compiled program:\n{}",
+                listing(program, at, 12)
+            );
+        }
     }
+    // Few of the corpus read the tile, and all of what they may not do is
+    // theirs.
+    let readers: Vec<usize> = (0..corpus.len())
+        .filter(|&at| matches!(&corpus[at].1, Setting::Fragment(setting) if setting.reads_tile()))
+        .collect();
+    assert!(!readers.is_empty(), "no program reads the tile");
     let (mut admitted, mut rounds) = (0u64, 0u64);
     loop {
         for _ in 0..SMOKE_ROUNDS {
-            let base = &corpus[rng.below(corpus.len())];
+            let at = if rng.below(4) == 0 {
+                *rng.pick(&readers)
+            } else {
+                rng.below(corpus.len())
+            };
+            let (base, setting) = &corpus[at];
             let program = if rng.below(8) == 0 {
                 let mut random = base.clone();
                 for word in &mut random.code {
@@ -229,7 +598,7 @@ fn admission_is_total_and_what_it_admits_reads_nothing_unwritten() {
             } else {
                 mutate(&mut rng, base)
             };
-            admitted += u64::from(check(&program));
+            admitted += u64::from(check(&program, setting).is_ok());
             rounds += 1;
         }
         if !tairix_fuzzseed::within_budget(deadline) {
@@ -264,7 +633,7 @@ impl Service for Recording {
 /// a layout holding exactly what it uses, and the honest worker's reply.
 struct Asked {
     module: Admitted,
-    workgroup: [u32; 3],
+    setting: Setting,
     bindings: Vec<Binding>,
     reply: Vec<u8>,
 }
@@ -275,7 +644,7 @@ impl Asked {
             module: &self.module,
             entry: self.module.entry_points()[0].name(),
             values: &[],
-            workgroup: self.workgroup,
+            setting: &self.setting,
         }
     }
 
@@ -289,17 +658,18 @@ impl Asked {
     }
 }
 
-/// Every pinned module asked for, with the reply the compile worker gives.
-fn asked() -> Vec<Asked> {
+/// Every module asked for, but any past the compiler's bounds, with the reply
+/// the compile worker gives.
+fn asked(rng: &mut Prng) -> Vec<Asked> {
     let kept = Rc::new(RefCell::new(Vec::new()));
     let recorder = Rc::clone(&kept);
     let mut sandbox = ParserSandbox::new(
         LoopbackLauncher::new(move || Recording(Rc::clone(&recorder))),
         DiscardSink,
     );
-    modules()
+    modules(rng)
         .into_iter()
-        .map(|module| {
+        .filter_map(|(module, setting)| {
             let point = &module.entry_points()[0];
             let bindings = point
                 .bindings()
@@ -310,21 +680,19 @@ fn asked() -> Vec<Asked> {
                     count: b.count,
                 })
                 .collect();
-            let workgroup = module
-                .specialize(&[])
-                .expect("specialized")
-                .workgroup_size(0)
-                .expect("a size");
             let mut asked = Asked {
                 module,
-                workgroup,
+                setting,
                 bindings,
                 reply: Vec::new(),
             };
-            service::compile(&mut sandbox, &asked.request(), &asked.layout())
-                .expect("compiled in the worker");
+            match service::compile(&mut sandbox, &asked.request(), &asked.layout()) {
+                Ok(_) => {}
+                Err(service::CompileFailure::Refused(Refusal::Budget)) => return None,
+                Err(failure) => panic!("{failure:?} compiling in the worker"),
+            }
             asked.reply.clone_from(&kept.borrow());
-            asked
+            Some(asked)
         })
         .collect()
 }
@@ -384,7 +752,7 @@ fn reply_decoding_is_total_and_believes_only_what_admission_passes() {
         tairix_fuzzseed::FUZZ_SEED_ENV,
     ));
     let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);
-    let asked = asked();
+    let asked = asked(&mut rng);
     let answering = Rc::new(RefCell::new(Vec::new()));
     let scripted = Rc::clone(&answering);
     let mut sandbox = ParserSandbox::new(
@@ -399,9 +767,8 @@ fn reply_decoding_is_total_and_believes_only_what_admission_passes() {
             *answering.borrow_mut() = mutate_reply(&mut rng, &one.reply, other);
             match service::compile(&mut sandbox, &one.request(), &one.layout()) {
                 Ok(program) => {
-                    assert_eq!(program.workgroup_size, one.workgroup);
-                    assert!(admit(&program, &one.layout()).is_ok());
-                    assert!(check(&program), "what was believed is admitted");
+                    assert_eq!(admit(&program, &one.setting, &one.layout()), Ok(()));
+                    assert_eq!(check(&program, &one.setting), Ok(()), "believed");
                     assert!(sandbox.is_live(), "a believed worker is kept");
                     believed += 1;
                 }

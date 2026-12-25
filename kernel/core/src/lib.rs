@@ -135,6 +135,7 @@ pub mod procspace;
 pub mod procwait;
 pub mod pty;
 pub mod random;
+pub mod reclaim;
 pub mod resource;
 pub(crate) mod revoke;
 pub mod rlimit;
@@ -175,6 +176,11 @@ pub(crate) mod test_alloc;
 // signed-bundle composer), so the fake volume is defined once.
 #[cfg(test)]
 pub(crate) mod test_bundle;
+// A reclaimable cache whose entries are frames, and a machine to draw them
+// from, for the tests of what reclaim takes back and of who draws on it:
+// public under `test-arch` for the kernel binary's tests.
+#[cfg(any(test, feature = "test-arch"))]
+pub mod test_cache;
 // Shared host-test entropy stand-in for the reserve and `random_get` tests.
 #[cfg(test)]
 pub(crate) mod test_entropy;

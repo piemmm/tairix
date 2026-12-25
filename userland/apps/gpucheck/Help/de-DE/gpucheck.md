@@ -36,7 +36,12 @@ Kann die GPU zeichnen, so zeichnet die Arbeit Formen, Punkte
 und eine Linie in bekannten Farben in Bilder, wobei sie verdeckt, was
 dahinter liegt, abgewandte Formen weglässt, Farben mischt und einige
 unberührt lässt, und fasst vier Abtastwerte jedes Pixels zu einem
-zusammen. Außerdem zeichnet sie anhand einer Liste im Speicher, die die
+zusammen.
+Sie zeichnet in ein Bild jeder Art, in die die GPU zeichnen kann, mischt
+dabei Farben über das hinaus, was jede Art aufnehmen kann, und prüft,
+was ein Zeichenprogramm sonst noch tun darf: Pixel auslassen, ihre Tiefe
+festlegen oder nur einen Teil eines Pixels bedecken.
+Außerdem zeichnet sie anhand einer Liste im Speicher, die die
 erste zu zeichnende Kopie einer Form nennt, worauf eine GPU, die das
 nicht kann, antworten muss, indem sie das Zeichnen aufgibt. Anschließend
 soll eine GPU, die Programme ausführt, eines über mehr Gruppen von
@@ -53,22 +58,27 @@ wird nur an den Schritten gemessen, die sie nach eigener Angabe
 ausführen kann, sodass bei einer, die keine Programme ausführt, allein
 ihr Kopieren und Füllen geprüft wird.
 
-Der Befehl gibt für jede GPU eine Zeile aus, die ihren Hardwareknoten
-nennt: entweder dass die GPU übereinstimmt, unter Angabe jedes
-Schritts, an dem sie nicht gemessen wurde, oder den ersten gefundenen
-Unterschied — die abgelehnte Arbeit, und bei welchem Schritt; ein
-Byte, das anders gelesen wird; eine andere Antwort auf die Füllung;
-einen Wert, den ein Grafikprogramm anders hinterlassen hat; ein Byte
-eines Bildes, das anders gelesen wird; einen Wert, der anders aus einem
-Bild gelesen wird; einen Abtastwert zwischen Texeln, der weiter von
-dem des Software-Geräts abweicht, als es nach Angabe der GPU möglich
-ist; ein Byte einer Zeichnung, das anders
-gelesen wird; eine andere Antwort auf das Zeichnen anhand einer Liste;
-eine andere Antwort auf die Arbeit über die Grenzen der GPU hinaus; oder
-eine Instruktion, deren Antwort in einem der kleinen Programme weiter
-von der des Software-Geräts abweicht, als ihre Definition zulässt.
+Der Befehl nennt zu jeder GPU ihren Hardwareknoten und gibt entweder
+eine Zeile aus, dass die GPU übereinstimmt, unter Angabe jedes Schritts,
+an dem sie nicht gemessen wurde, oder für jeden abweichenden Teil der
+Arbeit eine Zeile, die den ersten Unterschied darin nennt — die
+abgelehnte Arbeit, und bei welchem Schritt; ein Byte, das anders gelesen
+wird; eine andere Antwort auf die Füllung; einen Wert, den ein
+Grafikprogramm anders hinterlassen hat; ein Byte eines Bildes, das
+anders gelesen wird; einen Wert, der anders aus einem Bild gelesen wird;
+einen Abtastwert zwischen Texeln, der weiter von dem des Software-Geräts
+abweicht, als es nach Angabe der GPU möglich ist; ein Byte einer
+Zeichnung, das anders gelesen wird; eine andere Antwort auf das Zeichnen
+anhand einer Liste; eine andere Antwort auf die Arbeit über die Grenzen
+der GPU hinaus; oder eine Instruktion, deren Antwort in einem der
+kleinen Programme weiter von der des Software-Geräts abweicht, als ihre
+Definition zulässt.
 
 `sysinfo gpu` listet die GPUs auf, die der Befehl prüft.
+
+Alles, was er über eine GPU ausgibt, und gegebenenfalls der Grund für
+einen Abbruch wird auch in das Systemprotokoll geschrieben, sodass sich
+ein Ergebnis von dort kopieren lässt.
 
 Mit `--present` zeigt der Befehl stattdessen ein bekanntes Bild: einen
 blauen Hintergrund, einen Farbstreifen, eine Reihe karierter Kacheln und

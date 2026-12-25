@@ -2347,12 +2347,14 @@ dependencies = [
  "tairix-mix",
  "tairix-parallel",
  "tairix-partids",
+ "tairix-raster",
  "tairix-rt",
  "tairix-sandbox",
  "tairix-shaderir",
  "tairix-shaders",
  "tairix-spirv",
  "tairix-util",
+ "tairix-wgsl",
 ]
 
 [[package]]
@@ -3237,6 +3239,7 @@ dependencies = [
  "tairix-fuzzseed",
  "tairix-gpu",
  "tairix-help",
+ "tairix-log",
  "tairix-mix",
  "tairix-parallel",
  "tairix-procinfo",
@@ -7583,6 +7586,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-kalloc",
+ "tairix-kernel-mem",
  "tairix-log",
 ]
 

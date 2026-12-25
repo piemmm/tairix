@@ -553,7 +553,8 @@ impl Format {
 
     /// The bytes a vertex attribute of it is read at a whole number of: its
     /// channel's, or a packed format's whole texel's.
-    pub(crate) const fn attribute_alignment(self) -> u32 {
+    #[must_use]
+    pub const fn attribute_alignment(self) -> u32 {
         match self.info().encoding {
             Encoding::Rgb10A2Unorm
             | Encoding::Rgb10A2Uint

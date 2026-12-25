@@ -4733,9 +4733,8 @@ fn marshal_log_fields<'e>(
     };
     for (slot, field) in pairs.iter_mut().zip(event.fields.iter()).take(kept) {
         let value = match field.value {
-            // Leave room for the value's tag + length prefix.
             tairix_abi::FieldValue::Str(s) => {
-                tairix_abi::FieldValue::Str(clamp_utf8(s, tairix_abi::LOG_FIELD_VALUE_MAX - 3))
+                tairix_abi::FieldValue::Str(clamp_utf8(s, tairix_abi::LOG_FIELD_TEXT_MAX))
             }
             other => other,
         };

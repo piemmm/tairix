@@ -1,16 +1,26 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{admit, Layout, Refusal};
-use crate::program::{Binding, Program, Record, RecordKind, Threads, Uniform};
+use super::{Layout, Refusal};
+use crate::program::{
+    Binding, ComputeForm, Form, Program, Record, RecordKind, Setting, Threads, Uniform,
+};
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
-    MsfIgnore, MulOp, Mux, Push, ReadB, Reg, Signals, Slot, Target, UniformTarget,
+    MsfIgnore, MulOp, Mux, Push, ReadB, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
 };
 
 const NO_BINDINGS: &[Binding] = &[];
 
-fn layout(bindings: &[Binding]) -> Layout<'_> {
+/// The workgroup the tests' compute programs run.
+const WORKGROUP: [u32; 3] = [16, 1, 1];
+
+/// `program`, a compute one, admitted for a pipeline of `layout`.
+fn admit(program: &Program, layout: &Layout<'_>) -> Result<(), Refusal> {
+    super::admit(program, &Setting::Compute(WORKGROUP), layout)
+}
+
+pub(crate) fn layout(bindings: &[Binding]) -> Layout<'_> {
     Layout {
         bindings,
         max_workgroup_bytes: 1024,
@@ -82,10 +92,67 @@ pub(crate) fn test(a: u8) -> Instruction {
     })
 }
 
+/// An operand: a register, an accumulator or a small immediate.
+#[derive(Copy, Clone)]
+pub(crate) enum Operand {
+    Rf(u8),
+    Acc(Mux),
+    Imm(u32),
+}
+
+/// `op dest, a, b` on the add ALU, one register and one immediate at most
+/// among its operands.
+pub(crate) fn op(
+    op: AddOp,
+    dest: Option<Dest>,
+    a: Option<Operand>,
+    b: Option<Operand>,
+) -> Instruction {
+    let mut raddr_a = rf(0);
+    let mut raddr_b = ReadB::Reg(rf(0));
+    let mut input = |operand: Operand| {
+        Input::from(match operand {
+            Operand::Rf(r) => {
+                raddr_a = rf(r);
+                Mux::A
+            }
+            Operand::Acc(mux) => mux,
+            Operand::Imm(value) => {
+                raddr_b = ReadB::Imm(SmallImm::of_value(value).expect("a small immediate"));
+                Mux::B
+            }
+        })
+    };
+    let (a, b) = (a.map(&mut input), b.map(&mut input));
+    Instruction::Alu(Alu {
+        add: Slot {
+            op,
+            dest,
+            pack: crate::qpu::Pack::None,
+            a,
+            b,
+        },
+        mul: Slot::<MulOp>::NOP,
+        raddr_a,
+        raddr_b,
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    })
+}
+
 /// The end of a program with no switch before it.
 pub(crate) fn end() -> [Instruction; 3] {
     [sig(Signals::THRSW, None), nop(), nop()]
 }
+
+/// A thread's last switch and its delay slots, past which a fragment stage may
+/// reach the tile buffer.
+pub(crate) fn last_switch() -> [Instruction; LAST] {
+    [sig(Signals::THRSW, None), sig(Signals::THRSW, None), nop()]
+}
+
+/// The instructions of [`last_switch`].
+pub(crate) const LAST: usize = 3;
 
 fn branch(cond: BranchCond, by: i32) -> Instruction {
     Instruction::Branch(Branch {
@@ -108,9 +175,11 @@ pub(crate) fn program(code: &[Instruction], uniforms: Vec<Uniform>) -> Program {
         single_segment: true,
         bindings: Vec::new(),
         records: Vec::new(),
-        workgroup_size: [16, 1, 1],
-        workgroup_bytes: 0,
         scratch_bytes: 0,
+        form: Form::Compute(ComputeForm {
+            workgroup_size: WORKGROUP,
+            workgroup_bytes: 0,
+        }),
     }
 }
 
@@ -263,7 +332,7 @@ fn add(op: AddOp, dest: Option<Dest>, a: Option<u8>) -> Instruction {
     })
 }
 
-fn magic(magic: Magic) -> Dest {
+pub(crate) fn magic(magic: Magic) -> Dest {
     Dest::Magic(magic)
 }
 
@@ -747,7 +816,10 @@ fn a_lookup_gives_a_reference_exactly_when_its_state_compares() {
                 record: 0,
                 channels: 0b1,
             },
-            Uniform::Sampler { record: 1 },
+            Uniform::Sampler {
+                record: 1,
+                quads: false,
+            },
         ];
         let mut p = lookup(&run, config, 1, Threads::Four);
         p.records[0].kind = kind;
@@ -779,7 +851,10 @@ fn a_lookup_s_configuration_words_are_its_states_and_fields() {
     ];
     assert_eq!(lookup_verdict(&fetch, fetch_config(0b1), 1), Ok(()));
     let mut sampler = fetch_config(0b1);
-    sampler[1] = Uniform::Sampler { record: 1 };
+    sampler[1] = Uniform::Sampler {
+        record: 1,
+        quads: false,
+    };
     assert_eq!(lookup_verdict(&fetch, sampler, 1), Ok(()));
     let mut swapped = fetch_config(0b1);
     swapped.swap(0, 1);
@@ -941,7 +1016,10 @@ fn a_configuration_word_names_a_record_of_its_kind() {
         "a texture word naming a sampler's record"
     );
     assert_eq!(
-        check(vec![Uniform::Sampler { record: 0 }]),
+        check(vec![Uniform::Sampler {
+            record: 0,
+            quads: false,
+        }]),
         Err(Refusal::Entry(0))
     );
     assert_eq!(

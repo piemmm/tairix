@@ -1,10 +1,12 @@
-//! Whether a machine window asks the desktop to enlarge its picture as a
-//! view, which a refusal at a window size withdraws at that size.
+//! Whether a machine's window asks the desktop to enlarge its picture as a
+//! view, and whether its user has been told it goes without one.
 
-/// The window size at which the desktop refused the window's view.
+/// What keeps a machine's window from the view it wants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewRefusal {
+    /// The window size at which the desktop refused it.
     at: Option<(u32, u32)>,
+    told: bool,
 }
 
 impl ViewRefusal {
@@ -25,6 +27,18 @@ impl ViewRefusal {
     #[must_use]
     pub fn allows(&self, size: (u32, u32)) -> bool {
         self.at != Some(size)
+    }
+
+    /// The window goes without its view: whether its user is yet to be told,
+    /// which this takes as done.
+    #[must_use]
+    pub const fn untold(&mut self) -> bool {
+        !core::mem::replace(&mut self.told, true)
+    }
+
+    /// The window has its view, so its user is told again if it loses it.
+    pub const fn shown(&mut self) {
+        self.told = false;
     }
 }
 

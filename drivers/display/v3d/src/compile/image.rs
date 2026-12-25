@@ -25,7 +25,7 @@ use super::{imm, push, Refusal, Unsupported};
 use crate::program::{Record, RecordKind, Uniform, UtileStep, ViewField, MAX_RECORDS};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 use crate::texture::{
-    config_word, sampler_word, LOOKUP_OP, OFFSET_BITS, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER,
+    sampler_word, LOOKUP_OP, OFFSET_BITS, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY,
     P2_OFFSETS, P2_OP,
 };
 
@@ -111,29 +111,32 @@ const fn size_field(axis: u32) -> ViewField {
 }
 
 /// The words an operation answers with: none for a write, one for a
-/// comparing sample, four for every other lookup.
+/// comparing sample, two for a level's query, four for every other lookup.
 const fn answer_words(op: ImageOp) -> u32 {
     match op {
         ImageOp::Write { .. } => 0,
         ImageOp::Sample { dref: true, .. } => 1,
+        ImageOp::QueryLod => 2,
         _ => 4,
     }
 }
 
-/// Refuse what the V3D does not run: a level of detail found from a quad's
-/// derivatives, which compute has no quad for, and a write packed by a
-/// format the image does not declare.
-fn refuse(image: &Image) -> Result<(), Refusal> {
-    let implicit = match image.op {
-        ImageOp::Sample { .. } => {
-            image.operands.bias.is_some()
-                || (image.operands.lod.is_none() && image.operands.grad.is_none())
-        }
+/// Whether `image`'s operation finds its level of detail from its quad's
+/// coordinates.
+pub(super) const fn implicit(image: &Image) -> bool {
+    match image.op {
+        ImageOp::Sample { .. } => image.operands.lod.is_none() && image.operands.grad.is_none(),
         ImageOp::QueryLod => true,
         _ => false,
-    };
-    if implicit {
-        return Err(Refusal::Unsupported(Unsupported::Fragment));
+    }
+}
+
+/// Refuse what the V3D does not run, a write packed by a format the image
+/// does not declare, and a level found from a quad where the lanes are in
+/// none.
+fn refuse(image: &Image, quads: bool) -> Result<(), Refusal> {
+    if implicit(image) && !quads {
+        return Err(Refusal::Malformed);
     }
     if matches!(image.op, ImageOp::Write { .. }) && image.shape.format == ImageFormat::UNKNOWN {
         return Err(Refusal::Unsupported(Unsupported::Image));
@@ -148,7 +151,7 @@ pub(crate) fn writes(format: ImageFormat) -> bool {
 
 /// How a storage format holds a texel, as the software device encodes it.
 #[derive(Copy, Clone)]
-enum Packing {
+pub(super) enum Packing {
     /// Each of `n` channels a word of its own.
     Words(u32),
     /// `n` channels of `bits` each, read as `kind`.
@@ -161,7 +164,7 @@ enum Packing {
 
 /// What a narrow channel holds.
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Int,
     Unorm,
     Snorm,
@@ -169,8 +172,8 @@ enum Kind {
 }
 
 impl Packing {
-    /// How `format` holds a texel; `None` for one the V3D does not write.
-    fn of(format: ImageFormat) -> Result<Self, Refusal> {
+    /// How `format` holds a texel; refused for one the V3D does not write.
+    pub(super) fn of(format: ImageFormat) -> Result<Self, Refusal> {
         use ImageFormat as F;
         let channels = |n, bits, kind| Ok(Self::Channels { n, bits, kind });
         match format {
@@ -209,7 +212,7 @@ impl Packing {
 
 impl Sel<'_> {
     pub(super) fn image(&mut self, image: &Image) -> Result<(), Refusal> {
-        refuse(image)?;
+        refuse(image, self.quads)?;
         if matches!(
             image.op,
             ImageOp::QuerySize
@@ -390,6 +393,7 @@ impl Sel<'_> {
             }
             ImageOp::Sample { .. } => self.sample(image, named, into),
             ImageOp::Gather { .. } => self.gather(image, named, into),
+            ImageOp::QueryLod => self.query_level(image, named, into),
             _ => Err(Refusal::Malformed),
         }
     }
@@ -662,7 +666,8 @@ impl Sel<'_> {
         let channels = if write { 0 } else { ALL_CHANNELS };
         let config = [
             Uniform::Texture { record, channels },
-            Uniform::Constant(sampler_word(0, false)),
+            // A covered lane alone writes.
+            Uniform::Constant(sampler_word(0, false, self.quads && !write)),
         ];
         self.issue(&Lookup {
             config: &config,
@@ -726,7 +731,7 @@ impl Sel<'_> {
 
     /// The constant offset `reg` holds along `axes` axes as configuration
     /// bits, or `None` where it is computed.
-    fn constant_offsets(&self, reg: Reg, first: u32, axes: u32) -> Option<u64> {
+    fn constant_offsets(&self, reg: Reg, first: u32, axes: u32) -> Option<u32> {
         let mut bits = 0;
         for (axis, field) in (0u32..).zip(P2_OFFSETS).take(axes as usize) {
             let value = self.constant(reg, first + axis)?;
@@ -743,7 +748,8 @@ impl Sel<'_> {
         self.record(binding, element, RecordKind::Sampler)
     }
 
-    /// A sample at a level, given or taken from derivatives.
+    /// A sample at a level given, taken from derivatives, or found by the TMU
+    /// from its quad's coordinates.
     fn sample(
         &mut self,
         image: &Image,
@@ -771,20 +777,25 @@ impl Sel<'_> {
             None
         };
         let level = match (image.operands.lod, image.operands.grad) {
-            (Some(lod), _) => self.src(lod, 0)?,
-            (None, Some(grad)) => self.gradient_level(image, element, grad, &point)?,
-            (None, None) => return Err(Refusal::Malformed),
+            (Some(lod), _) => Some(self.src(lod, 0)?),
+            (None, Some(grad)) => Some(self.gradient_level(image, element, grad, &point)?),
+            (None, None) => None,
+        };
+        let given = level.is_some();
+        let bias = match image.operands.bias {
+            Some(bias) if !given => Some(self.src(bias, 0)?),
+            _ => None,
         };
         let cube = shape.dim == ImageDim::Cube;
         let mut p2 = None;
-        if cube {
+        if cube && given {
             p2 = Some(P2_OP.put(LOOKUP_OP) | P2_AUTOLOD_OFF.put(1));
         }
         if let Some(offset) = image.operands.offset {
-            let bits = self
+            let shift = self
                 .constant_offsets(offset, 0, axes)
                 .ok_or(Refusal::Malformed)?;
-            p2 = Some(P2_OP.put(LOOKUP_OP) | bits);
+            p2 = Some(P2_OP.put(LOOKUP_OP) | shift);
         }
         let record = self.record(image.binding, element, sampled_record(dref))?;
         let sampler = self.sampler_record(image, sampler)?;
@@ -792,8 +803,8 @@ impl Sel<'_> {
         let mut config = ArrayVec::<Uniform, 3>::new();
         let words = [
             Some(Uniform::Texture { record, channels }),
-            Some(Uniform::Sampler { record: sampler }),
-            p2.map(|bits| Uniform::Constant(config_word(bits))),
+            Some(self.sampled_through(sampler)),
+            p2.map(Uniform::Constant),
         ];
         for uniform in words.into_iter().flatten() {
             config.try_push(uniform).map_err(|_| Refusal::Malformed)?;
@@ -803,7 +814,7 @@ impl Sel<'_> {
             (Magic::Tmut, point.get(1).copied()),
             (Magic::Tmur, point.get(2).copied()),
             (Magic::Tmui, layer),
-            (Magic::Tmub, Some(level)),
+            (Magic::Tmub, level.or(bias)),
             (Magic::Tmudref, reference),
         ];
         for (register, value) in registers {
@@ -818,7 +829,73 @@ impl Sel<'_> {
             config: &config,
             data: &[],
             coordinates: &coordinates,
-            issue: (if cube { Magic::Tmuscm } else { Magic::Tmuslod }, s),
+            issue: (
+                match (cube, given) {
+                    (true, _) => Magic::Tmuscm,
+                    (false, true) => Magic::Tmuslod,
+                    (false, false) => Magic::Tmus,
+                },
+                s,
+            ),
+            guard: None,
+            returns: channels.count_ones(),
+        })?;
+        for &t in into {
+            self.pending.queue(t, None)?;
+        }
+        Ok(())
+    }
+
+    /// The second configuration word of a lookup through sampler record
+    /// `record`, made for the lanes that compute.
+    const fn sampled_through(&self, record: u32) -> Uniform {
+        Uniform::Sampler {
+            record,
+            quads: self.quads,
+        }
+    }
+
+    /// The level of detail a quad's coordinates give a sample: the one the
+    /// sampler would read, then the one its view's levels are held from.
+    fn query_level(
+        &mut self,
+        image: &Image,
+        (element, sampler): (u32, Option<u32>),
+        into: &[u32],
+    ) -> Result<(), Refusal> {
+        let axes = sample_axes(image.shape.dim);
+        if image.shape.dim == ImageDim::Buffer || u32::from(image.coords) < axes {
+            return Err(Refusal::Malformed);
+        }
+        let s = self.src(image.coord, 0)?;
+        let mut coordinates = ArrayVec::<(Magic, Src), 2>::new();
+        for (axis, register) in [(1, Magic::Tmut), (2, Magic::Tmur)] {
+            if axis < axes {
+                let value = self.src(image.coord, axis)?;
+                coordinates
+                    .try_push((register, value))
+                    .map_err(|_| Refusal::Malformed)?;
+            }
+        }
+        let record = self.record(image.binding, element, RecordKind::Sampled)?;
+        let sampler = self.sampler_record(image, sampler)?;
+        let channels = 0b11;
+        self.issue(&Lookup {
+            config: &[
+                Uniform::Texture { record, channels },
+                self.sampled_through(sampler),
+                Uniform::Constant(P2_OP.put(LOOKUP_OP) | P2_LEVEL_QUERY.put(1)),
+            ],
+            data: &[],
+            coordinates: &coordinates,
+            issue: (
+                if image.shape.dim == ImageDim::Cube {
+                    Magic::Tmuscm
+                } else {
+                    Magic::Tmus
+                },
+                s,
+            ),
             guard: None,
             returns: channels.count_ones(),
         })?;
@@ -1034,8 +1111,8 @@ impl Sel<'_> {
                         record,
                         channels: 1,
                     },
-                    Uniform::Sampler { record: sampler },
-                    Uniform::Constant(config_word(gathering | bits)),
+                    self.sampled_through(sampler),
+                    Uniform::Constant(gathering | bits),
                 ];
                 self.issue(&Lookup {
                     config: &config,
@@ -1066,8 +1143,8 @@ impl Sel<'_> {
                 record,
                 channels: ALL_CHANNELS,
             },
-            Uniform::Sampler { record: sampler },
-            Uniform::Constant(config_word(p2)),
+            self.sampled_through(sampler),
+            Uniform::Constant(p2),
         ];
         self.issue(&Lookup {
             config: &config,

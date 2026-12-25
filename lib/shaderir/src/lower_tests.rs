@@ -33,12 +33,12 @@ fn lowered_as(text: &str, name: &str, lanes: Lanes) -> Result<Shader, Fault> {
     lower(&admitted, entry, &specialized, size, lanes)
 }
 
-fn lowered(text: &str, name: &str) -> Result<Shader, Fault> {
+pub(crate) fn lowered(text: &str, name: &str) -> Result<Shader, Fault> {
     lowered_as(text, name, Lanes::OneWorkgroup)
 }
 
 /// Every instruction of `shader`, block by block.
-fn insts(shader: &Shader) -> impl Iterator<Item = &Inst> {
+pub(crate) fn insts(shader: &Shader) -> impl Iterator<Item = &Inst> {
     shader.blocks.iter().flat_map(|block| &block.insts)
 }
 
@@ -393,7 +393,7 @@ OpFunctionEnd
     );
 }
 
-const fn located(location: u32, component: u32, index: u32) -> Carries {
+pub(crate) const fn located(location: u32, component: u32, index: u32) -> Carries {
     Carries::Located {
         location,
         component,
@@ -724,7 +724,16 @@ fn a_chain_takes_no_step_of_no_bytes_and_one_for_bytes_in_a_row() {
         "%p = OpAccessChain %uint_ptr %buf %zero %x %one %one\n%v = OpLoad %uint %p\nOpStore %p %v",
     );
     let shader = lowered(&text, "main").expect("lowered");
-    let steps = insts(&shader)
+    let steps = chained(&shader);
+    assert!(
+        matches!(steps, [Step::Index { stride: 16, .. }, Step::Bytes(12)]),
+        "the index, then the pair's offset and the component's as one: {steps:?}"
+    );
+}
+
+/// The steps of the first chain `shader` makes.
+fn chained(shader: &Shader) -> &[Step] {
+    insts(shader)
         .find_map(|inst| match inst {
             Inst::Chain {
                 steps: (first, last),
@@ -732,11 +741,34 @@ fn a_chain_takes_no_step_of_no_bytes_and_one_for_bytes_in_a_row() {
             } => shader.steps.get(*first as usize..*last as usize),
             _ => None,
         })
-        .expect("the chain");
-    assert!(
-        matches!(steps, [Step::Index { stride: 16, .. }, Step::Bytes(12)]),
-        "the index, then the pair's offset and the component's as one: {steps:?}"
-    );
+        .expect("the chain")
+}
+
+/// A list in a buffer is stepped through as far as it is declared, and as far
+/// as a pointer's offset holds the bytes of its elements.
+#[test]
+fn a_list_in_a_buffer_is_stepped_through_no_further_than_its_length() {
+    let through = |list: &str| {
+        let text = over_items(
+            "%p = OpAccessChain %uint_ptr %buf %zero %x %zero\n%v = OpLoad %uint %p\nOpStore %p %v",
+        )
+        .replace("%items = OpTypeRuntimeArray %item", list);
+        let shader = lowered(&text, "main").expect("lowered");
+        match chained(&shader) {
+            [Step::Index { stride, length, .. }] => (*stride, *length),
+            steps => panic!("one step through the list: {steps:?}"),
+        }
+    };
+    let listed = |length: u32| {
+        through(&format!(
+            "%length = OpConstant %uint {length}\n%items = OpTypeArray %item %length"
+        ))
+    };
+    assert_eq!(through("%items = OpTypeRuntimeArray %item"), (16, None));
+    assert_eq!(listed(4), (16, Some(4)));
+    assert_eq!(listed(1 << 28), (16, Some(1 << 28)));
+    assert_eq!(listed((1 << 28) + 1), (16, Some(1 << 28)));
+    assert_eq!(listed(u32::MAX), (16, Some(1 << 28)));
 }
 
 #[test]

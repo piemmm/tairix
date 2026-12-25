@@ -77,6 +77,34 @@ fn every_factor_scales_by_what_it_names() {
                     | BlendFactor::OneMinusSource1Alpha
             )
         );
+        let constant = matches!(
+            factor,
+            BlendFactor::ConstantColor
+                | BlendFactor::OneMinusConstantColor
+                | BlendFactor::ConstantAlpha
+                | BlendFactor::OneMinusConstantAlpha
+        );
+        let plain = equation(BlendFactor::One, BlendFactor::Zero, BlendOp::Add);
+        for reading in [
+            Blend {
+                source_color: factor,
+                ..plain
+            },
+            Blend {
+                destination_color: factor,
+                ..plain
+            },
+            Blend {
+                source_alpha: factor,
+                ..plain
+            },
+            Blend {
+                destination_alpha: factor,
+                ..plain
+            },
+        ] {
+            assert_eq!(reading.reads_constant(), constant, "{reading:?}");
+        }
     }
 }
 
@@ -107,6 +135,14 @@ fn every_operation_combines_as_it_says_and_the_extremes_are_unscaled() {
         scaled(BlendOp::Max),
         core::array::from_fn(|i| if s[i] > d[i] { s[i] } else { d[i] })
     ));
+}
+
+#[test]
+fn every_operation_is_listed_once() {
+    for (at, op) in BlendOp::ALL.into_iter().enumerate() {
+        assert_eq!(op as usize, at, "{op:?}");
+    }
+    assert_eq!(BlendOp::ALL.last(), Some(&BlendOp::Max));
 }
 
 #[test]

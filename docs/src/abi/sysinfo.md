@@ -278,7 +278,10 @@ kernel-wide operational state:
   gauge's current band (an index into `PRESSURE_BAND_NAMES`), the
   free/total/reserve readings, the derived per-band enter/exit
   watermarks actually in force (reported, never promised), and the
-  per-band transition counters since boot.
+  per-band transition counters since boot. Its `free_bytes` is what a new
+  request can still be met from: memory promised to a program and not yet
+  touched is left out, so it can be less than
+  `KernelMemoryStats::free_bytes`, which counts free frames.
 - `RECLAIM_STATS` — one `ReclaimClassRecord` per reclaim class: live
   payload/metadata byte and entry gauges plus the monotonic
   refusal/shrink/teardown/failure counters, aggregated across every

@@ -15,11 +15,12 @@ use tairix_util::mathf;
 use super::memory::{ImageAt, Resolved, INVALID};
 use super::{each_lane, low32, Machine};
 use crate::addressing::{
-    cube_face, cube_texel, face_derivatives, layer, levels, texel_index, wrap, Levels,
+    cube_face, cube_texel, face_derivatives, layer, level_of_detail, levels, texel_index, wrap,
+    Footprint, Levels,
 };
 use crate::format::{Aspects, Format};
 use crate::image::ViewDimension;
-use crate::sampler::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc, MAX_LOD_BIAS};
+use crate::sampler::{AddressMode, BorderColor, CompareOp, Filter, SamplerDesc};
 use crate::software::shader::ir::{Image, ImageOp, Num, Reg, LANES};
 use crate::software::shader::ops;
 use crate::software::texel::{self, missing, put_raw, raw_at, Plane, ONE};
@@ -240,45 +241,43 @@ impl Machine<'_, '_, '_> {
                 value
             }
         });
-        let grads = match operands.grad {
-            Some((along_x, along_y)) => {
-                let mut grads = ([0.0; 4], [0.0; 4]);
-                for (word, (x, y)) in (0u32..)
-                    .zip(grads.0.iter_mut().zip(&mut grads.1))
-                    .take(axes)
-                {
-                    *x = ops::float(image.coord_num, self.word(along_x, word, lane));
-                    *y = ops::float(image.coord_num, self.word(along_y, word, lane));
-                }
-                grads
+        let lod = if let Some(level) = operands.lod {
+            Lod {
+                footprint: Footprint::at(single(level)),
+                bias: 0.0,
+                rates: [[0.0; 4]; 2],
             }
-            None if operands.lod.is_none() => self.quad_grads(image, lane, (axes, projective)),
-            None => ([0.0; 4], [0.0; 4]),
-        };
-        let grads = if is_cube(at.view.dimension) {
-            let direction = [point[0], point[1], point[2]];
-            let onto = |d: &[f64; 4]| {
-                let [s, t] = face_derivatives(direction, [d[0], d[1], d[2]]);
-                [s, t, 0.0, 0.0]
-            };
-            (onto(&grads.0), onto(&grads.1))
         } else {
-            grads
+            let rates = match operands.grad {
+                Some((along_x, along_y)) => [along_x, along_y].map(|along| {
+                    let mut rates = [0.0; 4];
+                    for (word, rate) in (0u32..).zip(&mut rates).take(axes) {
+                        *rate = ops::float(image.coord_num, self.word(along, word, lane));
+                    }
+                    rates
+                }),
+                None => self.quad_rates(image, lane, (axes, projective)),
+            };
+            Lod {
+                footprint: footprint(at, sampler, &point, &rates),
+                bias: operands.bias.map_or(0.0, single),
+                rates,
+            }
         };
-        let level = Lod {
-            explicit: operands.lod.map(single),
-            bias: operands.bias.map_or(0.0, single),
-            grads,
-        };
+        let (raw, lambda) = lambda(sampler, &lod);
+        let levels = levels(
+            lambda,
+            at.view.range.levels,
+            sampler.mipmap_filter == Filter::Linear && !sampler.unnormalized,
+        );
         if image.op == ImageOp::QueryLod {
-            let (raw, clamped) = lambda(at, sampler, &level);
-            return [
-                u64::from(ops::single_bits(clamped)),
-                u64::from(ops::single_bits(raw)),
-                0,
-                0,
-            ];
+            return [levels.read(), raw, 0.0, 0.0].map(|level| u64::from(ops::single_bits(level)));
         }
+        let filter = if lambda <= 0.0 {
+            sampler.mag_filter
+        } else {
+            sampler.min_filter
+        };
         let reference =
             compares.then(|| depth_reference(at, operands.dref.map_or(0.0, single) / q));
         let offset = operands.offset.map(|reg| {
@@ -288,19 +287,32 @@ impl Machine<'_, '_, '_> {
             }
             offset
         });
-        widen(self.sample(at, sampler, (point, &level), reference, offset))
+        let compare = reference.map(|r| (r, sampler.compare.unwrap_or(CompareOp::LessOrEqual)));
+        let read = |point: [f64; 4]| {
+            let taps = |level| self.filtered(at, sampler, level, point, (filter, compare, offset));
+            match levels {
+                Levels::One(level) => taps(level),
+                Levels::Two { low, high, toward } => {
+                    // The last level is both taps, so it is filtered once.
+                    let lower = taps(low);
+                    let upper = if high == low { lower } else { taps(high) };
+                    mix_texels(&lower, &upper, toward)
+                }
+            }
+        };
+        widen(averaged(&lod, point, read))
     }
 
-    /// The derivatives across lane `lane`'s quad of the coordinate's first
-    /// `axes` components, each divided by its own lane's divisor where
-    /// `projective`, for an implicit level of detail; a neighbour not
-    /// running lends the lane's own.
-    fn quad_grads(
+    /// What lane `lane`'s coordinate's first `axes` components, each divided
+    /// by its own lane's divisor where `projective`, change by along the rows
+    /// and down the columns of its quad, for an implicit level of detail; a
+    /// neighbour not running lends the lane's own.
+    fn quad_rates(
         &self,
         image: &Image,
         lane: usize,
         (axes, projective): (usize, bool),
-    ) -> ([f64; 4], [f64; 4]) {
+    ) -> [[f64; 4]; 2] {
         let component =
             |at: usize, word: u32| ops::float(image.coord_num, self.word(image.coord, word, at));
         let divisor = u32::try_from(axes).unwrap_or(u32::MAX);
@@ -312,15 +324,13 @@ impl Machine<'_, '_, '_> {
                 component(at, word)
             }
         };
-        let mut grads = ([0.0; 4], [0.0; 4]);
-        for (word, (x, y)) in (0u32..)
-            .zip(grads.0.iter_mut().zip(&mut grads.1))
-            .take(axes)
-        {
-            *x = value(lane | 1, word) - value(lane & !1, word);
-            *y = value(lane | 2, word) - value(lane & !2, word);
-        }
-        grads
+        [1, 2].map(|step| {
+            let mut rates = [0.0; 4];
+            for (word, rate) in (0u32..).zip(&mut rates).take(axes) {
+                *rate = value(lane | step, word) - value(lane & !step, word);
+            }
+            rates
+        })
     }
 
     /// The texel an integer coordinate names at level `level` of the view,
@@ -418,35 +428,6 @@ impl Machine<'_, '_, '_> {
         }
         self.store(dst, 0, false, &element);
         self.store(dst, 1, false, &offset);
-    }
-
-    /// A filtered sample of the view at `point`.
-    fn sample(
-        &self,
-        at: &ImageAt<'_>,
-        desc: &SamplerDesc,
-        (point, lod): ([f64; 4], &Lod),
-        reference: Option<f64>,
-        offset: Option<[u64; 3]>,
-    ) -> Texel {
-        let (_, lambda) = lambda(at, desc, lod);
-        let filter = if lambda <= 0.0 {
-            desc.mag_filter
-        } else {
-            desc.min_filter
-        };
-        let compare = reference.map(|r| (r, desc.compare.unwrap_or(CompareOp::LessOrEqual)));
-        let taps = |level: u32| self.filtered(at, desc, level, point, (filter, compare, offset));
-        let linear = desc.mipmap_filter == Filter::Linear && !desc.unnormalized;
-        match levels(lambda, at.view.range.levels, linear) {
-            Levels::One(level) => taps(level),
-            Levels::Two { low, high, toward } => {
-                // The last level is both taps, so it is filtered once.
-                let lower = taps(low);
-                let upper = if high == low { lower } else { taps(high) };
-                mix_texels(&lower, &upper, toward)
-            }
-        }
     }
 
     /// The view filtered at one level past its base.
@@ -712,54 +693,65 @@ impl Machine<'_, '_, '_> {
 }
 
 /// `(λ', λ)`: the level of detail before and after the sampler's clamp.
-fn lambda(at: &ImageAt<'_>, sampler: &SamplerDesc, lod: &Lod) -> (f64, f64) {
+fn lambda(sampler: &SamplerDesc, lod: &Lod) -> (f64, f64) {
     if sampler.unnormalized {
         return (0.0, 0.0);
     }
-    let base = lod.explicit.unwrap_or_else(|| {
-        let extent = at.desc.level_extent(at.view.range.base_level);
-        let size = [
-            f64::from(extent.width),
-            f64::from(extent.height),
-            f64::from(extent.depth),
-        ];
-        let axes = if is_cube(at.view.dimension) {
-            2
+    level_of_detail(
+        lod.footprint.level,
+        f64::from(sampler.lod_bias) + lod.bias,
+        [sampler.lod_min, sampler.lod_max],
+    )
+}
+
+/// What a sample of the view at `point`, whose coordinate changes by `rates`
+/// along a row and down a column of pixels, covers of its first level: a
+/// cube's direction's rates carried onto the face it meets.
+fn footprint(
+    at: &ImageAt<'_>,
+    sampler: &SamplerDesc,
+    point: &[f64; 4],
+    rates: &[[f64; 4]; 2],
+) -> Footprint {
+    let extent = at.desc.level_extent(at.view.range.base_level);
+    let spatial = |of: &[f64; 4]| [of[0], of[1], of[2]];
+    let within = rates.each_ref().map(|along| {
+        if is_cube(at.view.dimension) {
+            let [across, down] = face_derivatives(spatial(point), spatial(along));
+            [across, down, 0.0]
         } else {
-            spatial_axes(at.view.dimension)
-        };
-        let scale = |d: &[f64; 4]| {
-            let sum = d
-                .iter()
-                .zip(&size)
-                .take(axes)
-                .fold(0.0, |total, (rate, side)| {
-                    total + (rate * side) * (rate * side)
-                });
-            mathf::sqrt(sum)
-        };
-        let (rx, ry) = (scale(&lod.grads.0), scale(&lod.grads.1));
-        let (most, least) = if rx < ry { (ry, rx) } else { (rx, ry) };
-        let anisotropy = f64::from(sampler.max_anisotropy.max(1));
-        let probes = if least > 0.0 {
-            mathf::fmin(mathf::ceil(most / least), anisotropy)
-        } else {
-            1.0
-        };
-        if most > 0.0 {
-            mathf::log2(most / probes)
-        } else {
-            f64::from(f32::MIN)
+            spatial(along)
         }
     });
-    let bias = (f64::from(sampler.lod_bias) + lod.bias)
-        .clamp(-f64::from(MAX_LOD_BIAS), f64::from(MAX_LOD_BIAS));
-    let raw = base + bias;
-    let raw = if raw.is_nan() { 0.0 } else { raw };
-    (
-        raw,
-        raw.clamp(f64::from(sampler.lod_min), f64::from(sampler.lod_max)),
+    Footprint::of(
+        within,
+        [extent.width, extent.height, extent.depth],
+        sampler.max_anisotropy,
     )
+}
+
+/// `read` at `point`, or averaged over the places along the longer side of
+/// what a sample there covers.
+fn averaged(lod: &Lod, point: [f64; 4], read: impl Fn([f64; 4]) -> Texel) -> Texel {
+    let Lod {
+        footprint,
+        rates: [row, column],
+        ..
+    } = lod;
+    if footprint.probes == 1 {
+        return read(point);
+    }
+    let along = if footprint.along_row { row } else { column };
+    let mut sum = [0.0; 4];
+    for probe in 0..footprint.probes {
+        let shift = footprint.shift(probe);
+        let mut place = point;
+        for (coordinate, rate) in place.iter_mut().zip(along) {
+            *coordinate += rate * shift;
+        }
+        accumulate(&mut sum, &read(place), 1.0);
+    }
+    rounded(sum.map(|total| total / f64::from(footprint.probes)))
 }
 
 /// The view's size at level `level` past its base, then its layers.
@@ -826,11 +818,13 @@ fn rounded(sum: [f64; 4]) -> Texel {
     sum.map(ops::single_bits)
 }
 
-/// The level of detail a sample is given or takes.
+/// The level of detail a sample is given or takes: what it covers, its bias,
+/// and what its coordinate changes by along a row and down a column of
+/// pixels.
 struct Lod {
-    explicit: Option<f64>,
+    footprint: Footprint,
     bias: f64,
-    grads: ([f64; 4], [f64; 4]),
+    rates: [[f64; 4]; 2],
 }
 
 /// The plane a view reads: its depth or stencil, or its colour.

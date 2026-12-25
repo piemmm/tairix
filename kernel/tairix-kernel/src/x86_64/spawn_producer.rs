@@ -46,7 +46,8 @@ use tairix_arch_api::AddressTag;
 use tairix_arch_x86_64::paging::{self, activate_user_root, AddressSpace as ArchAddressSpace};
 use tairix_arch_x86_64::syscall_entry;
 use tairix_arch_x86_64::userentry::{set_user_thread_pointer, USER_MODE};
-use tairix_kernel_core::spawn::build_retained;
+use tairix_kernel_core::memstats::MEM_STATS;
+use tairix_kernel_core::spawn::{build_retained, image_frame};
 use tairix_kernel_core::{
     refuse_build, spawn_image, ArchImageBuilder, BuiltImage, ImageBuildCtx, SpawnMode,
 };
@@ -218,12 +219,6 @@ impl ArchImageBuilder for X86_64ProcessSpawn {
 
         let physmap = ConfiguredPhysMap;
 
-        // The image and stack are *user* pages, so they draw through the
-        // reserve-gated user path: a spawn cannot dip into the kernel
-        // reserve, nor steal a frame a prior `mem_map`/stack reservation is
-        // guaranteeing, so it fails closed under genuine memory pressure
-        // rather than overcommitting. (The child's page-table frames are
-        // kernel structures drawn separately from the reserve above.)
         let frames = ctx.frames();
         // Build the child's ring-3 image (emits `ProcessSpawned`), then hand
         // its space to the child's threads as their process address space
@@ -250,7 +245,7 @@ impl ArchImageBuilder for X86_64ProcessSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc_user(spawn_layout::SPAWN_IMAGE_CLASS).ok(),
+                        move || image_frame(frames, &MEM_STATS),
                     )
                 }
             },

@@ -13,25 +13,57 @@ use alloc::vec::Vec;
 
 use tairix_codegen::moves::{self, Move, Place};
 use tairix_collections::OrderedMap;
-use tairix_shaderir::ir::{virtual_index, Edge, Inst, Reg, Root, Shader, Term, VIRTUAL};
+use tairix_shaderir::ir::{
+    virtual_index, Carries, Edge, Fixed, Inst, Parts, Reg, Root, Shader, Term, VIRTUAL,
+};
 
 use super::flow::Flow;
-use super::mach::{Exit, MBlock, MInst, Op, Sig, Src};
+use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::{filled, push, Refusal, Unsupported};
-use crate::compile::mach::Loc;
-use crate::program::{invocations, Record, Threads, Uniform, PAYLOAD};
+use crate::program::{
+    Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform, VertexForm,
+    VertexSetting, PAYLOAD,
+};
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm, Update};
 
 /// What the allocator needs to know of a temporary.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct TempInfo {
-    /// Its value must live in the register file: an SFU operation's result.
+    /// Its value must live in the register file: an SFU operation's result, a
+    /// row of the VPM's, or a varying's.
     pub rf_only: bool,
     /// The uniform it was loaded from, read again rather than spilled.
     pub remat: Option<Uniform>,
     /// Whether it is never spilled: spilling made it, and spilling it again
-    /// would only make another, or spill code reads it.
+    /// would only make another; spill code reads it; or admission proves it
+    /// where it stays in a register.
     pub no_spill: bool,
+    /// Whether the program's last instructions read it, which may read none
+    /// of the registers a thread's successor is started with.
+    pub late: bool,
+}
+
+/// What a stage's lanes run as.
+#[derive(Copy, Clone)]
+pub(super) enum Runs<'s> {
+    /// A dispatch's invocations.
+    Compute,
+    /// A draw's vertices.
+    Vertex(&'s VertexSetting, VertexForm),
+    /// A draw's fragments.
+    Fragment(&'s FragmentSetting, &'s FragmentForm),
+}
+
+impl<'s> Runs<'s> {
+    /// What a stage of `setting` compiled to run as `form` runs as.
+    pub(super) fn of(setting: &'s Setting, form: &'s Form) -> Result<Self, Refusal> {
+        match (setting, form) {
+            (Setting::Compute(_), Form::Compute(_)) => Ok(Self::Compute),
+            (Setting::Vertex(setting), Form::Vertex(form)) => Ok(Self::Vertex(setting, *form)),
+            (Setting::Fragment(setting), Form::Fragment(form)) => Ok(Self::Fragment(setting, form)),
+            _ => Err(Refusal::Malformed),
+        }
+    }
 }
 
 /// A shader selected.
@@ -42,12 +74,15 @@ pub(super) struct Selected {
     pub temps: Vec<TempInfo>,
     /// The scratch slots its private variables held in memory take.
     pub scratch_slots: u32,
-    /// Whether any thread switch precedes the end.
+    /// Whether it enters a last segment it does not start in: a thread switch
+    /// precedes the end's, or it writes the tile buffer.
     pub switches: bool,
     /// The execute register, where any block runs predicated.
     pub exec: Option<u32>,
     /// The state records its lookups read.
     pub records: Vec<Record>,
+    /// Whether its lanes read their quads' others.
+    pub quads: bool,
     /// The most writes any of its TMU accesses queues, the one issuing it
     /// included: no more than a thread of the threads it runs as may.
     pub access_writes: u32,
@@ -164,6 +199,10 @@ struct Escape {
 pub(super) struct Sel<'s> {
     pub(super) shader: &'s Shader,
     pub(super) flow: &'s Flow,
+    pub(super) runs: Runs<'s>,
+    /// Whether lanes read their quads' others, so that a lane beside a
+    /// covered one of its quad computes, loads and votes as it does.
+    pub(super) quads: bool,
     pub(super) threads: Threads,
     blocks: Vec<MBlock>,
     insts: Vec<MInst>,
@@ -179,13 +218,11 @@ pub(super) struct Sel<'s> {
     pub(super) divergent: bool,
     /// The IR block being selected.
     block: u32,
-    /// The payload's two registers, copied out at entry.
-    pub(super) payload: [u32; 2],
+    /// A dispatch's payload, copied out at entry.
+    pub(super) payload: Option<[Src; 2]>,
     /// Each lane's workgroup memory, found at entry where the shader takes
     /// any.
     pub(super) workgroup: Option<Src>,
-    /// The workgroup's invocations.
-    pub(super) invocations: u32,
     /// Uniforms already loaded in this machine block, each in its temporary.
     loaded: OrderedMap<Uniform, u32>,
     /// Each private word's place, then each shared word's.
@@ -199,6 +236,8 @@ pub(super) struct Sel<'s> {
     nest: Nest,
     /// Each virtual's defining block.
     def_block: Vec<u32>,
+    /// Each virtual word an instruction only copied a constant to.
+    known: Vec<Option<u32>>,
     pub(super) switches: bool,
     /// For each block, the phis of the blocks it immediately dominates whose
     /// copies some lanes write alone: each first register and its words.
@@ -257,13 +296,10 @@ impl Sel<'_> {
                 inst.b = Some(Src::Loc(Loc::Temp(t)));
             }
         }
-        if inst.writes_flags() {
+        if inst.writes_flags() || inst.switches() {
             self.flag_a = FlagA::Unknown;
         }
-        if inst.sig == Sig::Thrsw {
-            self.flag_a = FlagA::Unknown;
-            self.switches = true;
-        }
+        self.switches |= inst.sig == Sig::Thrsw;
         push(&mut self.insts, inst)
     }
 
@@ -371,6 +407,16 @@ impl Sel<'_> {
         Ok(Src::Loc(Loc::Temp(self.temp_of(reg, word)?)))
     }
 
+    /// Word `word` of `reg`, where it is a constant's or only a copy of one.
+    pub(super) fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
+        let slot = reg.slot().checked_add(word)?;
+        if reg.is_constant() {
+            return self.shader.constants.get(slot as usize).copied();
+        }
+        let word = slot.checked_sub(VIRTUAL)?;
+        self.known.get(word as usize).copied().flatten()
+    }
+
     /// Word `word` of `reg` as a destination: its own temporary, wherever
     /// it is written.
     pub(super) fn dst(reg: Reg, word: u32) -> Result<Loc, Refusal> {
@@ -425,6 +471,25 @@ impl Sel<'_> {
             Some(b),
         ))?;
         Ok(Src::Loc(Loc::Temp(t)))
+    }
+
+    /// What `op`, which takes no operand, answers, in a fresh temporary.
+    pub(super) fn add0(&mut self, op: AddOp) -> Result<Src, Refusal> {
+        let t = self.temp()?;
+        self.emit(MInst::alu(Op::Add(op), Some(Loc::Temp(t)), None, None))?;
+        Ok(Src::Loc(Loc::Temp(t)))
+    }
+
+    /// The lanes that vote on no branch: those no primitive covers, but where
+    /// lanes read their quads' others, only those of quads it covers none of.
+    /// What a lane never started holds is whatever its slot's last thread
+    /// left.
+    fn silent(&self) -> MsfIgnore {
+        if self.quads {
+            MsfIgnore::Quad
+        } else {
+            MsfIgnore::Lane
+        }
     }
 
     /// `op a` into a fresh temporary.
@@ -578,17 +643,6 @@ impl Sel<'_> {
     }
 }
 
-/// A terminator's edges.
-fn edges(term: &Term) -> impl Iterator<Item = &Edge> {
-    let (one, two, many): (Option<&Edge>, Option<&Edge>, &[Edge]) = match term {
-        Term::Branch(edge) | Term::Barrier(edge) => (Some(edge), None, &[]),
-        Term::Conditional { then, other, .. } => (Some(then), Some(other), &[]),
-        Term::Switch { edges, .. } => (None, None, edges),
-        Term::Exit | Term::Kill => (None, None, &[]),
-    };
-    one.into_iter().chain(two).chain(many)
-}
-
 /// For each block, the phis whose copies some lanes write alone — a copy
 /// along a predicated edge, or on either side of a uniform choice, which
 /// predicates its copies by the choice — listed at the nearest of their
@@ -603,7 +657,7 @@ fn held_phis(shader: &Shader, flow: &Flow, nest: &Nest) -> Result<Vec<Vec<(Reg, 
         if !apart {
             continue;
         }
-        for edge in edges(&block.term) {
+        for edge in block.term.edges() {
             let mut dominator = *flow
                 .idom
                 .get(edge.target as usize)
@@ -704,11 +758,16 @@ fn escapes(
     let mut uses: Vec<(u32, u32)> = Vec::new();
     let mut failed = false;
     let mut blocks = blocks;
+    let mut parts = Parts {
+        steps: &mut steps,
+        images: &mut images,
+        plans: &shader.plans,
+    };
     for (at, block) in (0u32..).zip(blocks.iter_mut()) {
         for inst in &mut block.insts {
-            inst.visit((&mut steps, &mut images), &mut |reg, def| {
+            inst.visit(&mut parts, &mut |reg, named| {
                 if let Some(v) = index(&shader_virtuals, *reg) {
-                    if def {
+                    if named.written {
                         if let Some(slot) = def_block.get_mut(v) {
                             *slot = at;
                         }
@@ -720,7 +779,7 @@ fn escapes(
                 }
             });
         }
-        for edge in edges(&block.term) {
+        for edge in block.term.edges() {
             for copy in &edge.copies {
                 if let Some(v) = index(&shader_virtuals, copy.to) {
                     if let Some(slot) = def_block.get_mut(v) {
@@ -800,7 +859,7 @@ fn skipped(
     }
     let mut phi = filled(shader.virtuals.len(), false)?;
     for block in &shader.blocks {
-        for edge in edges(&block.term) {
+        for edge in block.term.edges() {
             for copy in &edge.copies {
                 if let Some(slot) =
                     virtual_index(&shader.virtuals, copy.to).and_then(|v| phi.get_mut(v))
@@ -837,7 +896,7 @@ fn skipped(
     // The phis copied along edges from what a skip passes into where it
     // lands: on the skip's path no copy writes them.
     for (from, block) in (0u32..).zip(&shader.blocks) {
-        for edge in edges(&block.term) {
+        for edge in block.term.edges() {
             for &to in within
                 .get(edge.target as usize)
                 .map_or(&[][..], Vec::as_slice)
@@ -958,13 +1017,13 @@ fn machine_blocks(shader: &Shader, flow: &Flow) -> Result<(Vec<u32>, u32), Refus
     Ok((first, next))
 }
 
-/// `shader` selected for `threads`.
+/// `shader` selected to run as `runs` says, on `threads`.
 pub(super) fn select(
     shader: &mut Shader,
     flow: &Flow,
+    runs: Runs<'_>,
     threads: Threads,
 ) -> Result<Selected, Refusal> {
-    let invocations = invocations(shader.workgroup_size).ok_or(Refusal::Budget)?;
     let virtual_words = shader.virtuals.last().map_or(0, |v| v.first + v.words);
     let scratch = scratch_words(shader)?;
     let private_base = virtual_words;
@@ -1004,9 +1063,15 @@ pub(super) fn select(
             at,
         )?;
     }
+    let (fragment, quads) = match runs {
+        Runs::Fragment(_, form) => (true, form.quads),
+        Runs::Compute | Runs::Vertex(..) => (false, false),
+    };
     let mut sel = Sel {
         shader,
         flow,
+        runs,
+        quads,
         threads,
         blocks: Vec::new(),
         insts: Vec::new(),
@@ -1017,9 +1082,8 @@ pub(super) fn select(
         flag_a: FlagA::Unknown,
         divergent: false,
         block: 0,
-        payload: [0, 0],
+        payload: None,
         workgroup: None,
-        invocations,
         loaded: OrderedMap::new(),
         private,
         shared,
@@ -1028,7 +1092,8 @@ pub(super) fn select(
         nest,
         escapes,
         def_block,
-        switches: false,
+        known: filled(virtual_words as usize, None)?,
+        switches: fragment,
         held_phis: held,
         skipped,
         pending: super::memory::Pending::default(),
@@ -1054,29 +1119,52 @@ pub(super) fn select(
         switches: sel.switches,
         exec: sel.exec,
         records: sel.records,
+        quads: sel.quads,
         access_writes: sel.access_writes,
     })
 }
 
 impl Sel<'_> {
-    /// The payload copied out, the execute register cleared, the built-ins
-    /// given, every promoted variable zeroed and the workgroup's memory
-    /// zeroed for its invocations.
-    fn prologue(&mut self) -> Result<(), Refusal> {
-        for (k, &rf) in PAYLOAD.iter().enumerate() {
-            let t = self.temp()?;
-            self.mov(Loc::Temp(t), Src::Loc(Loc::Rf(rf)), false)?;
-            if let Some(slot) = self.payload.get_mut(k) {
-                *slot = t;
+    /// What the hardware left in register `rf` as the thread started, copied
+    /// out before anything else is written there.
+    pub(super) fn entered(&mut self, rf: u8) -> Result<Src, Refusal> {
+        let t = self.temp()?;
+        self.mov(Loc::Temp(t), Src::Loc(Loc::Rf(rf)), false)?;
+        Ok(Src::Loc(Loc::Temp(t)))
+    }
+
+    /// Whether each private word is one of what the stage is fed, and so
+    /// written before its blocks run.
+    fn fed(&self) -> Result<Vec<bool>, Refusal> {
+        let mut fed = filled(self.private.len(), false)?;
+        for port in &self.shader.inputs {
+            for word in port.first..port.first.saturating_add(port.words) {
+                *fed.get_mut(word as usize).ok_or(Refusal::Malformed)? = true;
             }
         }
+        Ok(fed)
+    }
+
+    /// What the thread is started with copied out, the execute register
+    /// cleared, every promoted variable zeroed, the stage given its inputs
+    /// and built-ins, and a workgroup's memory zeroed for its invocations.
+    fn prologue(&mut self) -> Result<(), Refusal> {
+        let varyings = match self.runs {
+            Runs::Compute => {
+                let [first, second] = PAYLOAD;
+                self.payload = Some([self.entered(first)?, self.entered(second)?]);
+                None
+            }
+            Runs::Vertex(..) => None,
+            Runs::Fragment(setting, form) => Some(self.varyings(setting, form)?),
+        };
         if self.flow.divergent.iter().any(|&d| d) {
             let exec = self.temp()?;
             self.mov(Loc::Temp(exec), Src::Imm(super::imm(0)?), false)?;
             self.exec = Some(exec);
         }
-        for held in self.private.clone() {
-            if let Held::Temp(t) = held {
+        for (held, fed) in self.private.clone().into_iter().zip(self.fed()?) {
+            if let (Held::Temp(t), false) = (held, fed) {
                 self.mov(Loc::Temp(t), Src::Imm(super::imm(0)?), false)?;
             }
         }
@@ -1098,8 +1186,16 @@ impl Sel<'_> {
         }
         self.zero_scratch()?;
         self.give_builtins()?;
-        self.place_workgroup()?;
-        self.zero_workgroup()?;
+        match self.runs {
+            Runs::Compute => {
+                self.place_workgroup()?;
+                self.zero_workgroup()?;
+            }
+            Runs::Vertex(setting, form) => self.fetch(setting, form)?,
+            Runs::Fragment(setting, _) => {
+                self.feed(setting, varyings.ok_or(Refusal::Malformed)?)?;
+            }
+        }
         // Its stores are collected before the first block, as every block's
         // accesses are before it ends.
         self.flush()?;
@@ -1175,7 +1271,7 @@ impl Sel<'_> {
             let target = self.landing(skip.to)?;
             self.close(Exit::Branch {
                 cond: BranchCond::AllNa,
-                ignore: MsfIgnore::Lane,
+                ignore: self.silent(),
                 target,
                 otherwise: None,
             })?;
@@ -1241,11 +1337,9 @@ impl Sel<'_> {
                     )
                 };
                 let target = self.landing(taken)?;
-                // A lane never dispatched votes on nothing: what it holds is
-                // whatever its slot's last thread left.
                 self.close(Exit::Branch {
                     cond,
-                    ignore: MsfIgnore::Lane,
+                    ignore: self.silent(),
                     target,
                     otherwise: fall,
                 })
@@ -1266,7 +1360,10 @@ impl Sel<'_> {
                     self.switch_uniform(at, *selector, *wide, edges, cases, *default)
                 }
             }
-            Term::Exit => {
+            Term::Exit | Term::Kill => {
+                if *term == Term::Kill {
+                    self.discard()?;
+                }
                 if self.flow.barrier {
                     if let Some(exec) = self.exec {
                         let ended = self.konst(self.ended()?)?;
@@ -1285,7 +1382,6 @@ impl Sel<'_> {
                     otherwise: None,
                 })
             }
-            Term::Kill => Err(Refusal::Unsupported(Unsupported::Fragment)),
         }
     }
 
@@ -1335,7 +1431,7 @@ impl Sel<'_> {
             let target = self.landing(edge.target)?;
             self.close(Exit::Branch {
                 cond: BranchCond::AnyA,
-                ignore: MsfIgnore::Lane,
+                ignore: self.silent(),
                 target,
                 otherwise: None,
             })?;
@@ -1358,7 +1454,7 @@ impl Sel<'_> {
         let mut back = None;
         // Where the block may branch back, a lane leaving for the next block
         // waits for it: execution returns to the header before reaching it.
-        let returns = edges(term).any(|edge| edge.target <= at);
+        let returns = term.edges().any(|edge| edge.target <= at);
         let mut leave = |sel: &mut Self, edge: &Edge, explicit: bool| -> Result<(), Refusal> {
             sel.copies(at, edge, Cond::IfA)?;
             if explicit || returns || edge.target != next {
@@ -1427,8 +1523,11 @@ impl Sel<'_> {
                 self.activity()?;
                 leave(self, edge, false)?;
             }
-            Term::Exit => {
+            Term::Exit | Term::Kill => {
                 self.activity()?;
+                if *term == Term::Kill {
+                    self.discard()?;
+                }
                 let ended = self.konst(self.ended()?)?;
                 let mut set = MInst::alu(
                     Op::Mul(MulOp::Mov),
@@ -1439,7 +1538,6 @@ impl Sel<'_> {
                 set.cond = Cond::IfA;
                 self.emit(set)?;
             }
-            Term::Kill => return Err(Refusal::Unsupported(Unsupported::Fragment)),
         }
         if let Some(header) = back {
             let waiting = self.konst(Self::waiting(header)?)?;
@@ -1454,7 +1552,7 @@ impl Sel<'_> {
             let target = self.landing(header)?;
             return self.close(Exit::Branch {
                 cond: BranchCond::AnyA,
-                ignore: MsfIgnore::Lane,
+                ignore: self.silent(),
                 target,
                 otherwise: None,
             });
@@ -1462,10 +1560,74 @@ impl Sel<'_> {
         self.close(Exit::Next)
     }
 
-    /// The end: every outstanding TMU access waited for, and the program's
-    /// end block.
+    /// The end's block, which every lane reaches: what the stage gives
+    /// written, and the thread ended.
     fn epilogue(&mut self) -> Result<(), Refusal> {
+        self.divergent = false;
+        match self.runs {
+            Runs::Compute => self.enter_last()?,
+            Runs::Vertex(setting, _) => self.give_vertices(setting)?,
+            Runs::Fragment(setting, form) => self.give_fragments(setting, form)?,
+        }
         self.close(Exit::End)
+    }
+
+    /// Every access collected and the program's last segment entered.
+    pub(super) fn enter_last(&mut self) -> Result<(), Refusal> {
+        self.flush()?;
+        self.emit(MInst::signal(Sig::LastThrsw, None))
+    }
+
+    /// The private word `word` as the lanes' blocks left it: one held in
+    /// scratch there once the queue is flushed.
+    pub(super) fn left(&mut self, word: u32) -> Result<Src, Refusal> {
+        match *self.private.get(word as usize).ok_or(Refusal::Malformed)? {
+            Held::Temp(t) => Ok(Src::Loc(Loc::Temp(t))),
+            Held::Scratch(slot) => {
+                let t = self.temp()?;
+                self.load_slot(slot, t)?;
+                Ok(Src::Loc(Loc::Temp(t)))
+            }
+        }
+    }
+
+    /// The words of the built-in `which` as the lanes' blocks left them, none
+    /// where the stage writes no such output.
+    pub(super) fn left_fixed(&mut self, which: Fixed) -> Result<Vec<Src>, Refusal> {
+        let port = self
+            .shader
+            .outputs
+            .iter()
+            .find(|port| port.carries == Carries::Fixed(which))
+            .copied();
+        let mut words = Vec::new();
+        for word in 0..port.map_or(0, |port| port.words) {
+            let word = port.map_or(0, |port| port.first).saturating_add(word);
+            push(&mut words, self.left(word)?)?;
+        }
+        Ok(words)
+    }
+
+    /// Component `component` of location `location` as the lanes' blocks left
+    /// it; `None` where the stage writes no such output.
+    pub(super) fn left_at(
+        &mut self,
+        location: u32,
+        component: u32,
+    ) -> Result<Option<Src>, Refusal> {
+        let word = self.shader.outputs.iter().find_map(|port| {
+            let Carries::Located {
+                location: at,
+                component: first,
+                index: 0,
+            } = port.carries
+            else {
+                return None;
+            };
+            let within = component.checked_sub(first)?;
+            (at == location && within < port.words).then_some(port.first + within)
+        });
+        word.map(|word| self.left(word)).transpose()
     }
 
     /// One IR instruction: queued loads collected first unless it is an
@@ -1482,9 +1644,17 @@ impl Sel<'_> {
         match *inst {
             Inst::Copy { dst, src, words } => {
                 for k in 0..words {
-                    let s = self.src(src, k)?;
-                    let d = Self::dst(dst, k)?;
-                    self.mov(d, s, false)?;
+                    let known = self.constant(src, k);
+                    let s = match known {
+                        Some(value) => self.konst(value)?,
+                        None => self.src(src, k)?,
+                    };
+                    let word = Self::own_temp(dst, k)?;
+                    *self
+                        .known
+                        .get_mut(word as usize)
+                        .ok_or(Refusal::Malformed)? = known;
+                    self.mov(Loc::Temp(word), s, false)?;
                 }
                 Ok(())
             }
@@ -1575,13 +1745,17 @@ impl Sel<'_> {
                 op,
                 num,
                 by,
+                bits_by,
                 count,
                 dst,
                 base,
                 insert,
                 offset,
                 bits,
-            } => self.bitfield(op, num, by, count, dst, base, insert, offset, bits),
+            } => {
+                let taken = ((offset, by), (bits, bits_by));
+                self.bitfield(op, (num, count), dst, (base, insert), taken)
+            }
             Inst::Ldexp {
                 num,
                 by,
@@ -1655,7 +1829,14 @@ impl Sel<'_> {
                 self.image(&image)
             }
             Inst::Group { .. } => Err(Refusal::Unsupported(Unsupported::Group)),
-            Inst::Derivative { .. } => Err(Refusal::Unsupported(Unsupported::Fragment)),
+            Inst::Derivative {
+                op,
+                num,
+                count,
+                dst,
+                a,
+                fine: _,
+            } => self.derivative(op, num, count, dst, a),
         }
     }
 }

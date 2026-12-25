@@ -1310,6 +1310,10 @@ fn enter_kernel_core(
     // Record the firmware-discovered installed-RAM total so the core mints
     // the `boot_facts_get` machine summary from it.
     .with_installed_memory(memory.installed_bytes)
+    // The secondaries' stacks, which must lie in the image, are allocated.
+    .with_heap_phys(PhysAddr::new(tairix_arch_aarch64::paging::image_phys(
+        heap.base().addr() as u64,
+    )))
     // Install the kernel seat registry (`plans/DISPLAY.md` D2 — input
     // follows the surface owner): its text sink is that same console's
     // keyboard queue, so an injected key press reaches the login by

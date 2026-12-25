@@ -4,7 +4,7 @@
 //! large for one job runs as several, each a slab of its grid. Read from
 //! Mesa's V3D drivers (MIT) and the GPL-2.0+ `v3d` driver's register header.
 
-use crate::program::{Threads, LANES, MAX_WORKGROUP_INVOCATIONS};
+use crate::program::{LANES, MAX_WORKGROUP_INVOCATIONS};
 
 /// The most workgroups a job runs along an axis: its counts are 16 bits, and
 /// one of zero would be read as 65536.
@@ -22,31 +22,11 @@ pub const RESIDENT_SUPERGROUPS: u32 = 16;
 /// less, and a larger workgroup does more work each.
 pub const WORKGROUP_MEMORY_BYTES: u32 = 1 << 20;
 
-/// [`program_config`]'s flag: float operations propagate NaNs, as IEEE has
-/// them.
-pub const PROPAGATES_NANS: u32 = 1 << 2;
-/// [`program_config`]'s flag: the program's first thread switch ends it.
-pub const SINGLE_SEGMENT: u32 = 1 << 1;
-/// [`program_config`]'s flag: the program runs as four threads, not two.
-pub const FOUR_THREADS: u32 = 1 << 0;
-
 /// The job configuration word stating `count` workgroups along an axis, their
 /// ids counted from zero.
 #[must_use]
 pub const fn count_config(count: u32) -> u32 {
     count << 16
-}
-
-/// The job configuration word stating the program at `code`, eight-byte
-/// aligned, which the flags of how it runs sit beside.
-#[must_use]
-pub const fn program_config(code: u32, threads: Threads, single_segment: bool) -> u32 {
-    let single = if single_segment { SINGLE_SEGMENT } else { 0 };
-    let four = match threads {
-        Threads::Two => 0,
-        Threads::Four => FOUR_THREADS,
-    };
-    code | PROPAGATES_NANS | single | four
 }
 
 /// How workgroups of one size are packed into batches, a supergroup at a

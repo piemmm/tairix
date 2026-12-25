@@ -4,12 +4,12 @@
 //! The consuming `Run` binary (`src/run.rs`) drives repeated spawn/wait
 //! cycles plus the `top`-refresh-shaped work on a live QEMU boot and samples
 //! [`KernelMemoryStats`] through the System Information API before and
-//! after. This library owns the parts of that fixture a host test can pin
-//! with no kernel: the cycle budgets, the sampled quantity, the strict
-//! baseline/final verdict, and the exact report lines the consuming
-//! vertical's serial script keys on. Keeping them here means the program,
-//! the vertical's script marker, and the unit tests all read one definition
-//! and cannot drift.
+//! after, then asks for more memory than is free (`plans/SMARTRAM.md` SMART2).
+//! This library owns the parts of that fixture a host test can pin with no
+//! kernel: the cycle budgets, the sampled quantity, the strict baseline/final
+//! verdict, the sizes asked for, and the exact report lines the consuming
+//! vertical's serial script keys on, so the program, the vertical's script
+//! marker, and the unit tests all read one definition and cannot drift.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,7 +20,10 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 
-use tairix_abi::sysinfo::KernelMemoryStats;
+use tairix_abi::sysinfo::{
+    CacheLedgerOrigin, CacheLedgerRecord, KernelMemoryStats, MemoryPressureStats,
+    CACHE_CLASS_PINNED,
+};
 
 /// The fixture's command word — the `AppInfo.toml` bundle name, the word
 /// the consuming vertical's script types at the shell, and the `comm` the
@@ -54,6 +57,39 @@ pub const MEASURED_CYCLES: u32 = 32;
 /// short so the soak's wall-clock cost is dominated by real work, not
 /// sleeping.
 pub const CYCLE_PARK_NANOS: u64 = 1_000_000;
+
+/// The store whose programs the fixture reads to have the kernel cache them.
+pub const CACHED_STORE: &[u8] = b"/System/Commands";
+
+/// How much the fixture has the kernel cache before it asks for more memory
+/// than is free: enough that what the machine's other programs take and return
+/// meanwhile decides nothing.
+pub const CACHED_BYTES: u64 = 16 << 20;
+
+/// The bytes `row` says the kernel can take back: none for another program's
+/// cache, or for memory pinned until it is written.
+#[must_use]
+pub fn reclaimable_bytes(row: &CacheLedgerRecord) -> u64 {
+    if row.origin == CacheLedgerOrigin::Kernel && row.class != CACHE_CLASS_PINNED {
+        row.resident_bytes()
+    } else {
+        0
+    }
+}
+
+/// How much to ask for on a machine reading `pressure` whose kernel caches
+/// hold `cached` bytes: first what it can meet only by taking half of them
+/// back, then all the memory it has, which it cannot meet at all. `None` where
+/// the machine is already short.
+#[must_use]
+pub fn requests(pressure: &MemoryPressureStats, cached: u64) -> Option<(usize, usize)> {
+    let spare = pressure.free_bytes.checked_sub(pressure.reserve_bytes)?;
+    let within = spare.checked_add(cached / 2)?;
+    Some((
+        usize::try_from(within).ok()?,
+        usize::try_from(pressure.total_bytes).ok()?,
+    ))
+}
 
 /// Leading marker of the success report line. The consuming vertical's
 /// serial script waits for this exact prefix before typing the shell `exit`
@@ -264,6 +300,45 @@ mod tests {
     fn the_sample_saturates_rather_than_wrapping() {
         assert_eq!(sample_bytes(&stats(u64::MAX, 4096)), u64::MAX);
         assert_eq!(sample_bytes(&heap_stats(u64::MAX, 0, 4096)), u64::MAX);
+    }
+
+    /// The request that must be met lies half-way into what is cached, past all
+    /// that is free above the reserve, and the one that must not be is the
+    /// whole machine.
+    #[test]
+    fn the_requests_straddle_what_the_caches_can_give_back() {
+        let pressure = MemoryPressureStats {
+            total_bytes: 256 << 20,
+            free_bytes: 100 << 20,
+            reserve_bytes: 4 << 20,
+            ..MemoryPressureStats::default()
+        };
+        let (within, beyond) = requests(&pressure, 16 << 20).expect("spare memory");
+        assert_eq!(within, (96 + 8) << 20);
+        assert_eq!(beyond, 256 << 20);
+        let short = MemoryPressureStats {
+            free_bytes: 3 << 20,
+            ..pressure
+        };
+        assert_eq!(requests(&short, 16 << 20), None);
+    }
+
+    /// Only the kernel's own caches count, and only what it may let go of.
+    #[test]
+    fn only_the_kernels_reclaimable_caches_are_counted() {
+        use tairix_abi::sysinfo::CacheOwnerKind;
+
+        let mut row = CacheLedgerRecord::new(b"block", CacheOwnerKind::KernelSubsystem, 0, 5)
+            .expect("a renderable label");
+        row.payload_bytes = 4096;
+        row.metadata_bytes = 96;
+        row.origin = CacheLedgerOrigin::Kernel;
+        assert_eq!(reclaimable_bytes(&row), 4192);
+        row.class = CACHE_CLASS_PINNED;
+        assert_eq!(reclaimable_bytes(&row), 0);
+        row.class = 5;
+        row.origin = CacheLedgerOrigin::SelfReported;
+        assert_eq!(reclaimable_bytes(&row), 0);
     }
 
     #[test]

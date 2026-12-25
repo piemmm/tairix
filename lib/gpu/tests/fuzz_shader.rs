@@ -1,7 +1,7 @@
 //! Deterministic fuzz harness for the software device's shader interpreter.
 //!
 //! Each round generates a random compute module the validator admits
-//! (`tairix_fuzzseed::compute`, all of it) — arithmetic over every scalar
+//! (`tairix_fuzzseed::shader`, all of it) — arithmetic over every scalar
 //! kind, vectors, conversions, selections and data-dependent loops with early
 //! breaks, calls, barriers, subgroup operations, and private, workgroup and
 //! input-buffer accesses at indexes drawn from the data — lowers it, and
@@ -28,7 +28,7 @@ use std::vec::Vec;
 
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::Duration64;
-use tairix_fuzzseed::compute::{generate, mutant, Profile};
+use tairix_fuzzseed::shader::{generate, mutant, Profile, Stage};
 use tairix_fuzzseed::Prng;
 use tairix_gpu::DescriptorType;
 use tairix_gpu::{
@@ -198,7 +198,7 @@ fn check(ran: &Ran, inputs: &Inputs) {
 
 fn run_round(rng: &mut Prng, serial: &Device, split: &Device) {
     let size = *rng.pick(&[1u32, 7, 32, 64, 100]);
-    let text = generate(rng, size, Profile::ALL);
+    let text = generate(rng, Stage::Compute(size), Profile::ALL);
     let admitted = tairix_spirv::assemble::admit(&text)
         .unwrap_or_else(|refusal| panic!("{refusal:?} refused the generated module\n{text}"));
     let mut allocation = vec![SENTINEL; place(ALLOCATION)];

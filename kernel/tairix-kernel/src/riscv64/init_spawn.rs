@@ -39,7 +39,7 @@ use tairix_arch_riscv64::paging::{
     activate_user_root, AddressSpace as ArchAddressSpace, PageTablePool, KERNEL_IDENTITY_GIGAPAGES,
 };
 use tairix_arch_riscv64::userentry::USER_MODE;
-use tairix_kernel_core::spawn::build_retained;
+use tairix_kernel_core::spawn::{build_retained, SPAWN_IMAGE_CLASS};
 use tairix_kernel_core::{spawn_image, InitSpawn, InitSpawnCtx, SpawnMode};
 use tairix_kernel_mem::{AddressSpace, PhysMap};
 use tairix_kernel_syscall::SYSCALL_TABLE_HASH;
@@ -167,7 +167,7 @@ impl InitSpawn for RiscvInitSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc(spawn_layout::SPAWN_IMAGE_CLASS).ok(),
+                        move || frames.alloc(SPAWN_IMAGE_CLASS).ok(),
                     )
                 }
             },

@@ -182,6 +182,7 @@ impl Backend for Test {
         _: &Arc<Upkeep>,
         _: &DeviceInfo,
         _: &RenderPlan<'_>,
+        _: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, ()>, Error> {
         Ok(Prepared {
             form: (),
@@ -190,7 +191,7 @@ impl Backend for Test {
         })
     }
 
-    fn run_bytes(_: &NoPool, _: &[Op<Self>]) -> u64 {
+    fn run_bytes(_: &NoPool, _: &Arc<Upkeep>, _: &[Op<Self>]) -> u64 {
         0
     }
 

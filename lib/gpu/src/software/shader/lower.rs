@@ -35,7 +35,8 @@ pub(crate) fn lower(
     } else {
         Lanes::ManyWorkgroups
     };
-    let shader = tairix_shaderir::lower(admitted, entry, specialized, workgroup, lanes)?;
+    let mut shader = tairix_shaderir::lower(admitted, entry, specialized, workgroup, lanes)?;
+    shader.keep_outputs(|_| true)?;
     let mut program = regs::allocate(shader)?;
     program.trim();
     Ok(program)

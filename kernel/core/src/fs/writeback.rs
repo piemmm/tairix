@@ -42,8 +42,10 @@
 //!
 //! A descriptor's last reference may drop where no driver's lock can be
 //! taken, so its pin is queued and the flusher woken ([`crate::fs::node`]);
-//! each pass first tells every driver a release left due of what was
-//! released, waiting for its lock as a publish does.
+//! each pass ends by telling every driver a release left due of what was
+//! released, passing over one that is busy. It is the end because a wake that
+//! lands while a publish waits on its device ends that wait, not the park the
+//! flusher comes back to.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -131,8 +133,8 @@ impl WritebackDue {
     }
 }
 
-/// Reap every registered volume a released pin left due, then publish every
-/// one whose write-back deadline is at or before `through_ns`, returning the
+/// Publish every registered volume whose write-back deadline is at or before
+/// `through_ns`, then reap every one a released pin left due, returning the
 /// soonest deadline still pending — the instant the flusher parks until, or
 /// `None` for "nothing is dirty, arm nothing".
 ///
@@ -151,10 +153,10 @@ pub fn publish_due<F>(
 where
     F: FilesystemRead + FilesystemWrite + Send + 'static,
 {
-    mounts.reap_due();
     for (volume, driver) in mounts.take_writeback_due(through_ns) {
         publish_one(volume, &driver, audit_sink);
     }
+    mounts.reap_due();
     mounts.earliest_writeback_due()
 }
 

@@ -339,7 +339,10 @@ impl Lowering<'_> {
                 let first = u32::try_from(self.shader.scalars.len()).map_err(|_| Fault::Budget)?;
                 self.scalars(pointee, (0, 0), (matrix, column))?;
                 let last = u32::try_from(self.shader.scalars.len()).map_err(|_| Fault::Budget)?;
-                Plan::Scalars(first, last)
+                Plan::Scalars {
+                    scalars: (first, last),
+                    words: self.words(pointee)?,
+                }
             }
         };
         let index = u32::try_from(self.shader.plans.len()).map_err(|_| Fault::Budget)?;
@@ -515,8 +518,7 @@ impl Lowering<'_> {
                         index: index_reg,
                         num: index_num,
                         stride,
-                        // A buffer is bounded by its binding's range alone.
-                        length: length.filter(|_| !matches!(root, Root::Binding(_))),
+                        length: length.map(|length| reached(length, stride)),
                     },
                 },
             };
@@ -794,6 +796,12 @@ fn plan_key(pointee: TypeId, layout: Layout) -> Option<u64> {
         } => return None,
     };
     Some(ty << 40 | u64::from(stride) << 8 | flags)
+}
+
+/// The elements of a level of `length`, `stride` bytes apart, whose bytes a
+/// pointer's offset holds.
+fn reached(length: u32, stride: u32) -> u32 {
+    length.min((u32::MAX / stride.max(1)).saturating_add(1))
 }
 
 /// `byte` plus `index` strides of `stride` bytes.

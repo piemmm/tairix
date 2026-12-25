@@ -11,12 +11,13 @@ as its `#[global_allocator]`. The arena is a plain
 `Arena::as_mut_ptr`, so no binary needs a `static mut` to back its heap; a
 test kernel's frame pool, stacks and buffers are `Arena`s the same way. A
 kernel that installs a `HeapSource` reserves `BOOT_HEAP_BYTES`, what boot
-allocates before the heap can grow; a test kernel that never grows lives on
-the default `HEAP_BYTES`.
+allocates before the heap can grow, and gives the machine back what boot leaves
+of it (`surrender_tail`); a test kernel that never grows lives on the default
+`HEAP_BYTES`.
 Defining the allocator once here satisfies
 `AGENTS.md` §2.2 (no duplication) and §6 (shared code lives in `lib/`).
 
-The allocator has **two tiers behind one `GlobalAlloc`**, both under the
+The allocator has **three tiers behind one `GlobalAlloc`**, all under the
 same lock.
 
 A request up to the page granule is served by the **slab** tier:
@@ -38,8 +39,13 @@ page charges more per object than a byte-tier block of the same width would
 byte tier instead. The granule class is exempt — it carries no descriptor at
 all, so it both undercuts the byte tier and fits one frame exactly.
 
-Anything larger, or in that middle band, is served by the **byte-granular**
-tier: a coalescing
+A request past a page is **whole pages of its own**, drawn from the source and
+given back the moment it is freed. It shares them with nothing, so no small
+neighbour can hold a region it lay in: what a cache of large buffers gives up is
+memory the machine has again. It costs under a page in rounding and no header.
+
+That middle band, and any alignment past a page, is served by the
+**byte-granular** tier: a coalescing
 segregated-fit allocator over in-band boundary tags, where free blocks are
 threaded onto per-size-class lists selected by a pair of bitmap scans and
 every block records its physical predecessor so coalescing reaches each
@@ -56,7 +62,8 @@ object's page is found through, and a returned region's header.
 
 Steady allocate/free traffic runs in bounded memory and exhaustion is a
 `null` return, never a panic (`AGENTS.md` §4). Before it refuses, the heap
-reclaims the one page each slab class keeps back as hysteresis. See the
+gives back what it keeps as hysteresis, one page for each slab class and one
+drained region, and tries again. See the
 crate-level rustdoc for the design and bounds-checking invariants.
 
 The shape is load-bearing, not incidental. The predecessor walked one

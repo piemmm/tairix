@@ -1,25 +1,25 @@
-//! Single physical frames handed out as direct-mapped pages.
+//! Physical frames handed out as direct-mapped pages.
 //!
-//! The kernel heap's slab tier (`lib/kalloc`) wants one whole page per slab,
-//! addressed by an ordinary pointer. That is exactly a frame plus the direct
-//! physical map: no remap-window slot, no page-table work, and no
-//! invalidation on either side — which is what lets a page-sized allocation
-//! cost exactly one frame.
+//! The kernel heap (`lib/kalloc`) wants whole pages addressed by an ordinary
+//! pointer. Contiguous frames plus the direct physical map are exactly that:
+//! no remap-window slot, no page-table work, and no invalidation on either
+//! side — which is what lets a page-sized allocation cost exactly one frame,
+//! and a large one be given back for the price of a free.
 //!
-//! # A page must be returnable before it is handed out
+//! # Pages must be returnable before they are handed out
 //!
-//! A page comes back by *virtual* address only, so recovering its frame means
+//! They come back by *virtual* address only, so recovering their frames means
 //! inverting the direct map ([`PhysMap::reverse`]). A map that cannot invert
 //! would leak every page it ever supplied, so [`FramePages::alloc`] proves the
-//! round trip before it hands one out and fails closed otherwise.
+//! round trip before it hands any out and fails closed otherwise.
 
 use core::ptr::NonNull;
 
 use crate::frame::{Frame, FrameAllocator, MemoryClass, PAGE_SIZE};
 use crate::phys::PhysMap;
 
-/// A supply of single frames, addressed through the kernel's direct physical
-/// map.
+/// A supply of contiguous frames, addressed through the kernel's direct
+/// physical map.
 ///
 /// Draws through the *kernel* commit path, so it may use the kernel reserve
 /// and keeps making progress under user memory pressure — the same rule the
@@ -37,42 +37,41 @@ impl FramePages {
         Self { frames, phys }
     }
 
-    /// Draw one page, or [`None`] when no frame is free or the direct map
-    /// cannot address and re-invert it (fail closed, never a panic).
+    /// Draw `pages` pages in one run, or [`None`] when no such run is free or
+    /// the direct map cannot address and re-invert it (fail closed, never a
+    /// panic).
     ///
-    /// The page's contents are whatever its last owner left; a caller that
-    /// hands the bytes to another principal zeroes them itself, exactly as
-    /// the frame allocator's other kernel-side consumers do.
+    /// Their contents are whatever the last owner left; a caller that hands
+    /// the bytes to another principal zeroes them itself, exactly as the frame
+    /// allocator's other kernel-side consumers do.
     #[must_use]
-    pub fn alloc(&self) -> Option<NonNull<u8>> {
-        let frame = self.frames.alloc(MemoryClass::Kernel).ok()?;
+    pub fn alloc(&self, pages: usize) -> Option<NonNull<u8>> {
+        let frame = self.frames.alloc_run(MemoryClass::Kernel, pages).ok()?;
         let phys = frame.start();
-        let Some(page) = self.phys.translate(phys, PAGE_SIZE) else {
-            // Outside the direct map: hand it back rather than fabricate a
-            // pointer. The frame was just drawn, so the free cannot
-            // legitimately fail and there is no recovery beyond declining.
-            let _ = self.frames.free(frame);
-            return None;
-        };
-        if self.phys.reverse(page.as_ptr() as usize) != Some(phys) {
-            // A map that cannot invert its own translation would strand this
-            // page on release, so refuse it now while the frame is still ours.
-            let _ = self.frames.free(frame);
-            return None;
+        let base = self
+            .phys
+            .translate(phys, pages * PAGE_SIZE)
+            .filter(|base| self.phys.reverse(base.as_ptr() as usize) == Some(phys));
+        if base.is_none() {
+            // Outside the direct map, or not to be found again in it: hand the
+            // frames back while they are still ours. They were just drawn, so
+            // the free cannot legitimately fail and there is no recovery
+            // beyond declining.
+            let _ = self.frames.free_run(frame, pages);
         }
-        Some(page)
+        base
     }
 
-    /// Return a page previously drawn by [`Self::alloc`].
+    /// Return the `pages` pages at `base`, a run [`Self::alloc`] drew.
     ///
-    /// A page this supply never issued names no frame it owns, so the
-    /// allocator refuses it; there is no recovery beyond declining, so the
-    /// result is dropped rather than raised.
-    pub fn free(&self, page: NonNull<u8>) {
-        let Some(phys) = self.phys.reverse(page.as_ptr() as usize) else {
+    /// Pages this supply never issued name no frames it owns, so the allocator
+    /// refuses them; there is no recovery beyond declining, so the result is
+    /// dropped rather than raised.
+    pub fn free(&self, base: NonNull<u8>, pages: usize) {
+        let Some(phys) = self.phys.reverse(base.as_ptr() as usize) else {
             return;
         };
-        let _ = self.frames.free(Frame::containing(phys));
+        let _ = self.frames.free_run(Frame::containing(phys), pages);
     }
 }
 
@@ -151,7 +150,7 @@ mod tests {
     fn a_page_costs_exactly_one_frame_and_comes_back() {
         let (supply, frames) = supply!(USABLE_PAGES);
         let before = frames.free_frames();
-        let page = supply.alloc().expect("a page");
+        let page = supply.alloc(1).expect("a page");
         assert_eq!(
             page.as_ptr() as usize % PAGE_SIZE,
             0,
@@ -164,15 +163,34 @@ mod tests {
         // else names these bytes.
         unsafe { core::ptr::write_bytes(page.as_ptr(), 0xA5, PAGE_SIZE) };
 
-        supply.free(page);
+        supply.free(page, 1);
         assert_eq!(frames.free_frames(), before, "the frame came back");
+    }
+
+    #[test]
+    fn a_run_costs_exactly_its_frames_and_is_one_piece() {
+        let (supply, frames) = supply!(USABLE_PAGES);
+        let before = frames.free_frames();
+        for pages in 1..=USABLE_PAGES {
+            let run = supply.alloc(pages).expect("a run");
+            assert_eq!(frames.free_frames(), before - pages);
+            // SAFETY: the supply owns these frames until they are returned.
+            unsafe { run.as_ptr().write_bytes(0xA5, pages * PAGE_SIZE) };
+            supply.free(run, pages);
+            assert_eq!(frames.free_frames(), before, "every frame came back");
+        }
+        assert!(
+            supply.alloc(USABLE_PAGES + 1).is_none(),
+            "more than there is"
+        );
+        assert_eq!(frames.free_frames(), before);
     }
 
     #[test]
     fn pages_are_disjoint_and_exhaustion_fails_closed() {
         let (supply, frames) = supply!(USABLE_PAGES);
         let mut pages: Vec<NonNull<u8>> = Vec::new();
-        while let Some(page) = supply.alloc() {
+        while let Some(page) = supply.alloc(1) {
             pages.push(page);
         }
         assert!(!pages.is_empty(), "the pool serves at least one page");
@@ -184,13 +202,13 @@ mod tests {
         assert_eq!(sorted.len(), pages.len(), "no frame backs two pages");
 
         // Exhausted: `None`, never a panic.
-        assert!(supply.alloc().is_none());
+        assert!(supply.alloc(1).is_none());
 
         // The pages go back as the pointers they were handed out as, so the
         // round trip is a derivation rather than an address rebuilt from an
         // integer.
         for page in pages {
-            supply.free(page);
+            supply.free(page, 1);
         }
         assert!(frames.free_frames() > 0, "every page came back");
     }
@@ -211,7 +229,7 @@ mod tests {
         let supply = FramePages::new(frames, one_way as &'static (dyn PhysMap + Sync));
         let before = frames.free_frames();
         assert!(
-            supply.alloc().is_none(),
+            supply.alloc(1).is_none(),
             "a page that could not be returned must not be handed out"
         );
         assert_eq!(
@@ -224,13 +242,13 @@ mod tests {
     #[test]
     fn freeing_an_address_the_supply_never_issued_frees_nothing() {
         let (supply, frames) = supply!(USABLE_PAGES);
-        let page = supply.alloc().expect("a page");
+        let page = supply.alloc(1).expect("a page");
         let before = frames.free_frames();
         // A real pointer the test owns, so it is genuinely outside the
         // direct map's window rather than an address minted from an integer.
         let mut stranger = 0u8;
-        supply.free(NonNull::from(&mut stranger));
+        supply.free(NonNull::from(&mut stranger), 1);
         assert_eq!(frames.free_frames(), before, "no frame was freed");
-        supply.free(page);
+        supply.free(page, 1);
     }
 }

@@ -47,6 +47,7 @@ use crate::aspace::AddressSpaceRegistry;
 use crate::audit::{emit, AuditEvent};
 use crate::bootinfo::{BootInfo, BootInfoError, IrqRouting, KernelArch};
 use crate::dispatch_slot::AlreadyInstalledError;
+use crate::memstats::MEM_STATS;
 use crate::peerwatch::PeerWatch;
 use crate::procwait::{KernelProcessWait, ProcessWait};
 use crate::random::{BootReserve, RandomReserve};
@@ -2192,7 +2193,7 @@ fn run_phases<A: KernelArch>(
 
     let BootInfo {
         cpu_count,
-        memory_map,
+        mut memory_map,
         system_memory,
         scheduler_config,
         arch,
@@ -2211,6 +2212,7 @@ fn run_phases<A: KernelArch>(
         volume_service,
         spawn_identity,
         heap,
+        heap_phys,
         installed_memory_bytes,
         malformed_units,
         ..
@@ -2224,6 +2226,12 @@ fn run_phases<A: KernelArch>(
 
     // Phase 2 — Mem.
     phase_started(log_sink, Phase::Mem);
+    let physmap = arch.direct_phys_map();
+    // Only a heap that can grow past what is left may give the rest up.
+    let released = match (heap_phys, physmap) {
+        (Some(heap_phys), Some(_)) => release_boot_heap(&mut memory_map, heap, heap_phys),
+        _ => 0,
+    };
     // Prove the installed RAM before trusting it with a single frame: a
     // quick self-test of every usable region (stuck-bit checks on a sampled
     // word of every page, power-of-two address-line checks) drawn on the boot
@@ -2246,7 +2254,6 @@ fn run_phases<A: KernelArch>(
         log_sink,
     );
     let dma_reaches = crate::hwtree::dma_reaches(hw_tree);
-    let physmap = arch.direct_phys_map();
     // The metadata scales with RAM, so it is carved from RAM rather than drawn
     // from a bootstrap arena sized before any RAM was discovered.
     let frames = match physmap {
@@ -2258,7 +2265,7 @@ fn run_phases<A: KernelArch>(
     // Growth is installed at the first point every component it needs exists:
     // everything allocated before this has to fit the bootstrap arena.
     let growth = install_heap_growth(&arch, heap, frame_allocator, physmap);
-    record_heap_growth(log_sink, heap, growth);
+    record_heap_growth(log_sink, heap, growth, released);
     phase_ready(log_sink, Phase::Mem);
 
     // Phase 3 — Sec. Build the compiled-in system identity (the OS-owned
@@ -2869,10 +2876,16 @@ fn live_producers<A: KernelArch>(
     // routing; the two facilities are distinct leaked instances of the one
     // type (each holds only the shared `'static` arch borrow).
     (
-        crate::forever(Box::new(crate::live_producer::LiveMemMap::new(arch))),
-        crate::forever(Box::new(crate::live_producer::LiveMemMap::new(arch))),
+        crate::forever(Box::new(crate::live_producer::LiveMemMap::new(
+            arch, &MEM_STATS,
+        ))),
+        crate::forever(Box::new(crate::live_producer::LiveMemMap::new(
+            arch, &MEM_STATS,
+        ))),
         crate::forever(Box::new(crate::live_producer::LiveMmioMap::new(arch))),
-        crate::forever(Box::new(crate::live_producer::LiveDmaAlloc::new(arch))),
+        crate::forever(Box::new(crate::live_producer::LiveDmaAlloc::new(
+            arch, &MEM_STATS,
+        ))),
         build_shared_mem_facility(arch, frames),
     )
 }
@@ -3263,7 +3276,7 @@ fn build_shared_mem_facility<A: KernelArch>(
         Some(physmap) => {
             let facility: &'static (dyn crate::devres::SharedMemFacility + 'static) =
                 crate::forever(Box::new(crate::live_producer::LiveSharedMem::new(
-                    arch, frames, physmap,
+                    arch, frames, physmap, &MEM_STATS,
                 )));
             // Record the production facility (first-wins) so kernel-side
             // shared-region consumers outside the boot handover — the
@@ -3423,9 +3436,38 @@ fn install_heap_growth<A: KernelArch + 'static>(
     }
 }
 
+/// What the bootstrap heap keeps free for what boot allocates between giving
+/// the rest of it up and the heap being able to grow: the frame allocator's own
+/// lists, some tens of bytes for each region of the firmware's map.
+const GROWTH_MARGIN_BYTES: usize = 1 << 20;
+
+/// Give the end of the bootstrap heap boot will not need back to the machine,
+/// as RAM of `map` that is proven and handed out like any other. Answers the
+/// bytes given back.
+fn release_boot_heap(
+    map: &mut tairix_kernel_mem::BootMemoryMap,
+    heap: &FreeListAllocator,
+    heap_phys: tairix_kernel_mem::PhysAddr,
+) -> u64 {
+    let Some(spare) = heap.surrender_tail(GROWTH_MARGIN_BYTES) else {
+        return 0;
+    };
+    let at = |offset: usize| {
+        tairix_kernel_mem::PhysAddr::new(heap_phys.as_u64().saturating_add(offset as u64))
+    };
+    map.release_range(at(spare.start), at(spare.end));
+    spare.len() as u64
+}
+
 /// Record how the heap grows, with what boot needed of its bootstrap arena
-/// before it could: the evidence the arena's size rests on.
-fn record_heap_growth(sink: &(dyn Sink + Sync), heap: &FreeListAllocator, growth: HeapGrowth) {
+/// before it could, and what it gave back of it: the evidence the arena's size
+/// rests on.
+fn record_heap_growth(
+    sink: &(dyn Sink + Sync),
+    heap: &FreeListAllocator,
+    growth: HeapGrowth,
+    released: u64,
+) {
     let (level, label) = match growth {
         HeapGrowth::Installed => (Level::Info, "installed"),
         HeapGrowth::None => (Level::Info, "none"),
@@ -3447,6 +3489,10 @@ fn record_heap_growth(sink: &(dyn Sink + Sync), heap: &FreeListAllocator, growth
             Field {
                 key: "peak_bytes",
                 value: tairix_log::FieldValue::UnsignedInt(heap.peak_used() as u64),
+            },
+            Field {
+                key: "released_bytes",
+                value: tairix_log::FieldValue::UnsignedInt(released),
             },
         ],
     );
@@ -3832,12 +3878,59 @@ mod tests {
             (HeapGrowth::Failed, Level::Warn, "failed"),
         ] {
             let sink = TestSink::new();
-            record_heap_growth(&sink, heap, growth);
+            record_heap_growth(&sink, heap, growth, 4096);
             let events = sink.snapshot();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].level, level);
             assert_eq!(events[0].fields[0], ("growth".into(), label.into()));
+            assert_eq!(
+                events[0].fields[3],
+                ("released_bytes".into(), "4096".into())
+            );
         }
+    }
+
+    /// What boot leaves of its heap's bootstrap region is RAM the machine
+    /// hands out, all but the margin boot still draws on, and what boot
+    /// allocated stands.
+    #[test]
+    fn the_unused_end_of_the_boot_heap_becomes_ram_of_the_machine() {
+        use core::alloc::{GlobalAlloc, Layout};
+        use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, PhysAddr, RegionKind};
+        const ARENA_BYTES: usize = 4 * GROWTH_MARGIN_BYTES;
+        const ARENA_PHYS: u64 = 0x4080_0000;
+        static ARENA: tairix_kalloc::Arena<ARENA_BYTES> = tairix_kalloc::Arena::ZERO;
+        // SAFETY: the static outlives the heap, and nothing else touches it.
+        let heap = unsafe { FreeListAllocator::new(ARENA.as_mut_ptr(), ARENA_BYTES) };
+        let layout = Layout::from_size_align(3 * PAGE_SIZE, 16).expect("a layout");
+        // SAFETY: a non-zero layout.
+        let held = unsafe { heap.alloc(layout) };
+        assert!(!held.is_null());
+
+        let mut map = BootMemoryMap::new();
+        map.push(MemoryRegion {
+            start: PhysAddr::new(0x4000_0000),
+            length: 0x0100_0000,
+            kind: RegionKind::Reserved,
+        });
+        let released = release_boot_heap(&mut map, &heap, PhysAddr::new(ARENA_PHYS));
+        let kept = ARENA_BYTES as u64 - released;
+        let margin = GROWTH_MARGIN_BYTES as u64;
+        assert!((margin..margin + 5 * PAGE_SIZE as u64).contains(&kept));
+        assert_eq!(heap.capacity() as u64, kept);
+        assert!(heap.remaining() >= GROWTH_MARGIN_BYTES);
+
+        let frames = FrameAllocator::new(&map).expect("the map is sound");
+        let mut free = alloc::vec::Vec::new();
+        frames.for_each_free_region(|base, len| free.push((base.as_u64(), len)));
+        assert_eq!(free, [(ARENA_PHYS + kept, released)], "its own end");
+        assert_eq!(
+            release_boot_heap(&mut map, &heap, PhysAddr::new(ARENA_PHYS)),
+            0,
+            "the margin is all that is left"
+        );
+        // SAFETY: `held` came from this heap with this layout.
+        unsafe { heap.dealloc(held, layout) };
     }
 
     #[test]

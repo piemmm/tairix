@@ -155,9 +155,9 @@ pub fn thread_reserve_pages(stack_bytes: u64) -> u64 {
 ///
 /// # Errors
 ///
-/// * [`Errno::NotImplemented`] — the build retained no live address space, so
-///   no stack can be reserved, or the process's siblings cannot be driven to a
-///   stopping point (fail closed).
+/// * [`Errno::NotImplemented`] — the build retained no live address space or
+///   installed no producer to back a stack in it, or the process's siblings
+///   cannot be driven to a stopping point (fail closed).
 /// * [`Errno::OutOfRange`] — the process is at its `threads` bound, the
 ///   requested stack exceeds its `stack-bytes` bound, or the stack's first
 ///   page would pass its `address-space-bytes` bound.
@@ -178,13 +178,13 @@ where
     A: KernelArch + 'static,
 {
     let process = caller.process();
-    let cpu = SchedulerArch::current_cpu(handlers.arch);
 
     // The process's shared execution context: its live space (to reserve the
     // stack in), its switch-in hook, and its port's enter-user handle. A build
     // that retained none can neither reserve a stack nor resume a thread, so it
     // fails closed rather than admitting a thread that could never run.
-    let space = crate::kthread::current_process_space(cpu).ok_or(Errno::NotImplemented)?;
+    let space = crate::kthread::current_process_space(SchedulerArch::current_cpu(handlers.arch))
+        .ok_or(Errno::NotImplemented)?;
     // A group whose siblings cannot be driven to a stopping point can never be
     // torn down: its death would either strand the process's kernel state or
     // reclaim its address space from under a running sibling. Refuse the second
@@ -218,18 +218,16 @@ where
         release_reservation(handlers, &space, process, reserve_base, reserve_pages);
         return Err(Errno::OutOfRange);
     };
-    // The one page the span names as committed, so the thread's first push lands
-    // on real memory: its headroom is taken and consumed here, the same
-    // commit-then-map pair the growth path performs per step.
-    if space
-        .with(|live| {
-            live.commit_anonymous(THREAD_STACK_COMMIT_PAGES)
-                .and_then(|()| live.map_anonymous(span.committed_base(), THREAD_STACK_COMMIT_PAGES))
-        })
-        .is_err()
-    {
+    // What the span names as committed is backed now, so the thread's first
+    // push lands on real memory.
+    let backed = handlers.mem_map.grow_down(
+        span.committed_base(),
+        THREAD_STACK_COMMIT_PAGES,
+        &mut |_| {},
+    );
+    if let Err(refused) = backed {
         release_reservation(handlers, &space, process, reserve_base, reserve_pages);
-        return Err(Errno::OutOfMemory);
+        return Err(refused);
     }
     // Publish the freshly backed page into the registry snapshot, so a syscall
     // that copies from the new thread's stack resolves it.
@@ -253,7 +251,7 @@ where
         handlers.sched,
         handlers.arch.context_switch(),
         kernel_stack,
-        cpu,
+        SchedulerArch::current_cpu(handlers.arch),
         Priority::Normal,
         pre_resume,
         Arc::clone(&space),

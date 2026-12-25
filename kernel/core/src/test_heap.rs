@@ -19,9 +19,9 @@ use tairix_kalloc::FreeListAllocator;
 
 /// Bytes of the arena [`leak_heap`] hands each allocator.
 ///
-/// Several pages, and page-aligned below, so both of the allocator's tiers
-/// work: the slab carves a granule-aligned page out of the arena through the
-/// byte tier, which a single-page arena cannot spare.
+/// Several pages, and page-aligned below, so each of the allocator's tiers
+/// works: whole pages are carved out of the arena, which a single-page one
+/// cannot spare.
 const ARENA_BYTES: usize = 16 * PAGE_SIZE;
 
 /// Leak a kernel heap for a host `BootInfo`, mirroring the bin-crate

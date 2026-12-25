@@ -1,0 +1,1001 @@
+//! The walk over every path of a program that [`admit`](super::admit()) is
+//! decided by: what each path has written, asked of the TMU, taken of the
+//! hardware and given it as it reaches each instruction. A state is kept
+//! where paths meet and at the entry alone, and the earliest instruction
+//! waiting is walked first, so most of a program is walked once.
+
+use alloc::collections::BinaryHeap;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+
+use super::{
+    acc_bit, is_sfu, is_vpm, issues_lookup, lookup_parameter, magic_acc, reads_tile, starts_work,
+    writes_tile, Refusal, Rules, TileUse,
+};
+use crate::program::{
+    tile_opening, Program, RecordKind, Uniform, DEFAULT_TILE_CONFIG, ENTRY_REGISTERS,
+};
+use crate::qpu::{
+    AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
+    MulOp, Mux, Push, ReadB, Signals, Update,
+};
+use crate::texture::{
+    ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE, LOOKUP_OP, P1_FLAGS, P1_PER_PIXEL,
+    P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
+};
+
+/// [`State::held`]'s bit for `r5`, where a uniform and a varying's constant
+/// land.
+const R5: u8 = 1 << 5;
+
+/// [`State::held`]'s bit for flag A, past the six accumulators'.
+const FLAGS: u8 = 1 << 6;
+
+/// [`State::held`]'s bit for rtop.
+const RTOP: u8 = 1 << 7;
+
+/// The instructions a thread switch or a branch takes effect after, its own
+/// included.
+const SWITCH: u8 = 3;
+const BRANCH: usize = 4;
+
+/// The most times each instruction may be walked, over the whole program
+/// together: more than paths meeting in loops nested as deep as the front end
+/// takes them make, and a bound on what an answer can cost its reader.
+const MAX_WALKS: usize = 64;
+
+/// The fields of a lookup's third configuration word the compiler sets: its
+/// level of detail off or answered, a gather's component, a gather, and
+/// four-bit offsets, beside the operation of a lookup.
+const P2_FIELDS: u32 = P2_AUTOLOD_OFF.mask()
+    | P2_LEVEL_QUERY.mask()
+    | P2_COMPONENT.mask()
+    | P2_GATHER.mask()
+    | P2_OFFSETS[0].mask()
+    | P2_OFFSETS[1].mask()
+    | P2_OFFSETS[2].mask();
+
+/// The channels a level's query answers.
+const QUERIED: u8 = 0b11;
+
+/// Where a lookup not yet issued stands toward a reference to compare: the
+/// TMU compares only through a depth's comparing state, and only with one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reference {
+    /// Its state does not compare, and none was given.
+    Unowed,
+    /// Its state compares, and none was given yet.
+    Owed,
+    /// Its state compares, and one was given.
+    Given,
+    /// Its state does not compare, and one was given.
+    Stray,
+}
+
+impl Reference {
+    /// Where it stands once given a reference.
+    const fn given(self) -> Self {
+        match self {
+            Self::Owed | Self::Given => Self::Given,
+            Self::Unowed | Self::Stray => Self::Stray,
+        }
+    }
+}
+
+/// What has been written toward a TMU access not yet issued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Access {
+    /// The words of data.
+    data: u8,
+    /// A lookup's configuration words.
+    config: u8,
+    /// The channels its first asks returned.
+    channels: u8,
+    /// Its coordinates and parameters.
+    params: u8,
+    /// Where it stands toward a reference to compare.
+    reference: Reference,
+    /// Whether its second asks it made for whole quads.
+    quads: bool,
+    /// Whether its third turns its own level of detail off, and whether it
+    /// asks for that level in place of the texture.
+    level_off: bool,
+    query: bool,
+}
+
+impl Access {
+    const NONE: Self = Self {
+        data: 0,
+        config: 0,
+        channels: 0,
+        params: 0,
+        reference: Reference::Unowed,
+        quads: false,
+        level_off: false,
+        query: false,
+    };
+}
+
+/// Registers and accumulators, each a bit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Covers {
+    rf: u64,
+    acc: u8,
+}
+
+impl Covers {
+    /// `dest`'s bit in each, where it has one.
+    fn bit(dest: Dest) -> Self {
+        match dest {
+            Dest::Reg(reg) => Self {
+                rf: 1 << reg.index(),
+                acc: 0,
+            },
+            Dest::Magic(magic) => Self {
+                rf: 0,
+                acc: magic_acc(magic).map_or(0, |k| 1 << k),
+            },
+        }
+    }
+
+    /// `dest` written, `whole` or by some lanes alone, with a value that is
+    /// one of them where `within`.
+    fn write(&mut self, dest: Dest, whole: bool, within: bool) {
+        let Self { rf, acc } = Self::bit(dest);
+        if !within {
+            self.rf &= !rf;
+            self.acc &= !acc;
+        } else if whole {
+            self.rf |= rf;
+            self.acc |= acc;
+        }
+    }
+}
+
+/// What a path has written when it reaches an instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a rule of the sequence a path stands toward apart"
+)]
+struct State {
+    rf: u64,
+    /// The accumulators, flag A and rtop written, each a bit: what a thread
+    /// switch loses. rtop is set only by an unconditional `multop`, which a
+    /// `umul24` adds.
+    held: u8,
+    /// Of those registers and accumulators, the ones each lane of which holds
+    /// no sample the lane does not cover.
+    covers: Covers,
+    uniform: u32,
+    /// The words the TMU has yet to be read of.
+    out: u8,
+    access: Access,
+    /// Whether the thread is in its last segment, where a switch ends it.
+    last: bool,
+    /// Whether the instruction before ran a thread switch.
+    after_switch: bool,
+    /// Instructions until a switch takes effect, or none.
+    switch: u8,
+    /// Instructions until the thread ends, or none.
+    ending: u8,
+    /// Whether a barrier waits for the next switch to take effect.
+    barrier: bool,
+    /// The SFU operations issued one and two instructions back, each a bit:
+    /// a result lands up to two instructions after its operation.
+    sfu_recent: u8,
+    /// The varyings loaded, and whether the instruction before loaded one,
+    /// whose constant lands in `r5` as this one ends.
+    varyings: u8,
+    landing: bool,
+    /// The row of the VPM `r5` names, where the stream's own constant did.
+    row: Option<u8>,
+    /// The rows written on every path here, each a bit; whether any path
+    /// wrote one; and whether any may still be landing.
+    rows: u128,
+    gave: bool,
+    unsettled: bool,
+    /// The instructions the tile buffer has been reached by.
+    tile: u8,
+    /// Whether the instruction before may have narrowed the lanes' coverage.
+    narrowed: bool,
+}
+
+impl State {
+    fn meet(&mut self, other: &Self, ip: usize) -> Result<bool, Refusal> {
+        let agreed = |s: &Self| {
+            (
+                (s.out, s.access, s.barrier),
+                (s.last, s.after_switch, s.switch, s.ending),
+                (s.varyings, s.landing, s.tile),
+            )
+        };
+        if self.uniform != other.uniform {
+            return Err(Refusal::Uniforms(ip));
+        }
+        if agreed(self) != agreed(other) {
+            return Err(Refusal::End(ip));
+        }
+        let before = *self;
+        self.rf &= other.rf;
+        self.held &= other.held;
+        self.covers.rf &= other.covers.rf;
+        self.covers.acc &= other.covers.acc;
+        self.sfu_recent |= other.sfu_recent;
+        if self.row != other.row {
+            self.row = None;
+        }
+        self.rows &= other.rows;
+        self.gave |= other.gave;
+        self.unsettled |= other.unsettled;
+        self.narrowed |= other.narrowed;
+        Ok(*self != before)
+    }
+
+    /// The constant of a varying loaded an instruction back landed, `loads`
+    /// whether this one loads another.
+    fn lands(&mut self, loads: bool) {
+        if self.landing {
+            self.write(Dest::Magic(Magic::R5), true, false);
+        }
+        self.landing = loads;
+    }
+
+    /// `dest` written: defined by a whole write, and by a conditional one only
+    /// where it already was; `within` where what is written covers no sample
+    /// its lane does not.
+    fn write(&mut self, dest: Dest, whole: bool, within: bool) {
+        self.covers.write(dest, whole, within);
+        match dest {
+            Dest::Reg(reg) => {
+                if whole {
+                    self.rf |= 1 << reg.index();
+                }
+            }
+            Dest::Magic(magic) => {
+                if let Some(k) = magic_acc(magic) {
+                    if whole {
+                        self.held |= 1 << k;
+                    }
+                    if 1 << k == R5 {
+                        self.row = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The words a TMU access configured by `config` returns to a program whose
+/// lanes read their quads' others where `quads`, given whether data was
+/// written before it, if it is one the compiler makes: every lane that
+/// computes is asked for whatever returns, so that none holds what the TMU
+/// last held for another.
+fn returned(config: u32, data: u8, quads: bool) -> Option<u8> {
+    if config & ACCESS_PAST != ACCESS_PAST {
+        return None;
+    }
+    let (op, ty) = (ACCESS_OP.get(config), ACCESS_TYPE.get(config));
+    let words = match ty {
+        7 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        _ => None,
+    };
+    let back = match (op, data) {
+        (15, 0) => words,
+        // A store's data is as many words as its type, no more and no fewer.
+        (15, _) if Some(data) == words => Some(0),
+        (0 | 2 | 4..=10, 1) if ty == 7 => Some(1),
+        (3, 2) if ty == 2 => Some(1),
+        _ => None,
+    }?;
+    let per_lane = ACCESS_PER_LANE.get(config) != 0;
+    let asked = if quads {
+        !per_lane || back == 0
+    } else {
+        per_lane
+    };
+    asked.then_some(back)
+}
+
+/// Where a branch lands, and where in the stream, once its delay slots have
+/// run; and whether it may fall through instead.
+struct Taken {
+    after: usize,
+    to: usize,
+    uniform: u32,
+    falls: bool,
+}
+
+/// Every path of `program`, whose instructions are `code` and whose branches
+/// land at `targets`, walked and held to `rules`.
+pub(super) fn walk(
+    program: &Program,
+    rules: &Rules,
+    code: &[Instruction],
+    targets: &[Option<usize>],
+) -> Result<(), Refusal> {
+    let mut places: Vec<Place> = Vec::new();
+    let mut met: Vec<Option<u32>> = Vec::new();
+    met.try_reserve_exact(code.len())
+        .map_err(|_| Refusal::Size)?;
+    met.resize(code.len(), None);
+    for at in core::iter::once(0).chain(targets.iter().copied().flatten()) {
+        let slot = met.get_mut(at).ok_or(Refusal::Size)?;
+        if slot.is_none() {
+            *slot = Some(u32::try_from(places.len()).map_err(|_| Refusal::Size)?);
+            places.try_reserve(1).map_err(|_| Refusal::Size)?;
+            places.push(Place::default());
+        }
+    }
+    let queue = u8::try_from(program.threads.queue_words()).map_err(|_| Refusal::Size)?;
+    let mut walk = Walk {
+        program,
+        rules,
+        code,
+        targets,
+        queue,
+        met,
+        places,
+        waiting: BinaryHeap::new(),
+    };
+    let entry = State {
+        rf: rules.entry,
+        held: 0,
+        covers: Covers::default(),
+        uniform: 0,
+        out: 0,
+        access: Access::NONE,
+        last: program.single_segment,
+        after_switch: false,
+        switch: 0,
+        ending: 0,
+        barrier: false,
+        sfu_recent: 0,
+        varyings: 0,
+        landing: false,
+        row: None,
+        rows: 0,
+        gave: false,
+        unsettled: false,
+        tile: 0,
+        narrowed: false,
+    };
+    walk.reach(0, entry)?;
+    walk.run()
+}
+
+/// An instruction paths may meet at: the entry, or where a branch lands.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// The state they reach it in; `None` before any has.
+    state: Option<State>,
+    /// Whether that changed since it was last walked from.
+    waits: bool,
+}
+
+struct Walk<'p> {
+    program: &'p Program,
+    rules: &'p Rules,
+    code: &'p [Instruction],
+    targets: &'p [Option<usize>],
+    /// The words the thread's share of the TMU's output queue holds.
+    queue: u8,
+    /// Each instruction's place in `places`, where paths may meet at it.
+    met: Vec<Option<u32>>,
+    places: Vec<Place>,
+    /// The places waiting to be walked from, by where they lie.
+    waiting: BinaryHeap<Reverse<usize>>,
+}
+
+impl Walk<'_> {
+    /// The place at `at`, if paths may meet there.
+    fn place(&mut self, at: usize) -> Option<&mut Place> {
+        let slot = self.met.get(at).copied().flatten()?;
+        self.places.get_mut(slot as usize)
+    }
+
+    /// The place at `at` reached in `state`.
+    fn reach(&mut self, at: usize, state: State) -> Result<(), Refusal> {
+        let place = self.place(at).ok_or(Refusal::End(at))?;
+        let changed = match &mut place.state {
+            None => {
+                place.state = Some(state);
+                true
+            }
+            Some(held) => held.meet(&state, at)?,
+        };
+        if changed && !core::mem::replace(&mut place.waits, true) {
+            self.waiting.try_reserve(1).map_err(|_| Refusal::Size)?;
+            self.waiting.push(Reverse(at));
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), Refusal> {
+        let mut walks = self.code.len().saturating_mul(MAX_WALKS);
+        while let Some(Reverse(from)) = self.waiting.pop() {
+            let place = self.place(from).ok_or(Refusal::End(from))?;
+            place.waits = false;
+            let mut s = place.state.ok_or(Refusal::End(from))?;
+            let mut taken: Option<Taken> = None;
+            let mut ip = from;
+            loop {
+                walks = walks.checked_sub(1).ok_or(Refusal::Size)?;
+                match *self.code.get(ip).ok_or(Refusal::End(ip))? {
+                    Instruction::Branch(branch) => {
+                        taken = Some(self.branch(&mut s, &branch, ip)?);
+                    }
+                    Instruction::Alu(alu) => self.alu(&mut s, &alu, ip)?,
+                }
+                self.settle(&mut s, ip)?;
+                if s.ending == 1 {
+                    break;
+                }
+                s.ending = s.ending.saturating_sub(1);
+                if let Some(branch) = taken.take_if(|branch| branch.after == ip) {
+                    let jumped = State {
+                        uniform: branch.uniform,
+                        ..s
+                    };
+                    self.reach(branch.to, jumped)?;
+                    if !branch.falls {
+                        break;
+                    }
+                }
+                if ip + 1 >= self.code.len() {
+                    return Err(Refusal::End(ip));
+                }
+                ip += 1;
+                if self.met.get(ip).copied().flatten().is_some() {
+                    self.reach(ip, s)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The branch at `ip`, whose own offset into the stream is the uniform it
+    /// reads.
+    fn branch(&self, s: &mut State, branch: &Branch, ip: usize) -> Result<Taken, Refusal> {
+        let decided = branch.cond != BranchCond::Always;
+        if decided && s.held & FLAGS == 0 {
+            return Err(Refusal::Undefined(ip));
+        }
+        if s.switch != 0 || s.ending != 0 {
+            return Err(Refusal::Branch(ip));
+        }
+        if self.holds_tile(s) {
+            return Err(Refusal::Tile(ip));
+        }
+        // The hardware votes over the coverage as it stood.
+        if decided && s.narrowed && branch.ignore != MsfIgnore::None {
+            return Err(Refusal::Sequence(ip));
+        }
+        let Uniform::Constant(skip) = self.uniform(s, ip)? else {
+            return Err(Refusal::Uniforms(ip));
+        };
+        let skip = skip.cast_signed();
+        if skip % 4 != 0 {
+            return Err(Refusal::Uniforms(ip));
+        }
+        let uniform = i64::from(s.uniform) + i64::from(skip / 4);
+        let to = self.targets.get(ip).copied().flatten();
+        s.after_switch = false;
+        s.narrowed = false;
+        s.lands(false);
+        Ok(Taken {
+            after: ip + BRANCH - 1,
+            to: to.ok_or(Refusal::Branch(ip))?,
+            uniform: u32::try_from(uniform).map_err(|_| Refusal::Uniforms(ip))?,
+            falls: decided,
+        })
+    }
+
+    /// The stream's next entry.
+    fn uniform(&self, s: &mut State, ip: usize) -> Result<Uniform, Refusal> {
+        let entry = self.program.uniforms.get(s.uniform as usize).copied();
+        s.uniform += 1;
+        entry.ok_or(Refusal::Uniforms(ip))
+    }
+
+    /// One instruction: what it reads, then what it writes, issues and
+    /// signals.
+    fn alu(&self, s: &mut State, alu: &Alu, ip: usize) -> Result<(), Refusal> {
+        for input in [alu.add.a, alu.add.b, alu.mul.a, alu.mul.b]
+            .into_iter()
+            .flatten()
+        {
+            read(s, alu, input, ip)?;
+        }
+        let flags = match alu.cond {
+            CondField::Flags(flags) => Some(flags),
+            CondField::SignalDest(_) => None,
+        };
+        let reads_flags = flags.is_some_and(|flags| {
+            flags.add_cond != Cond::Always
+                || flags.mul_cond != Cond::Always
+                || flags.add_update != Update::None
+                || flags.mul_update != Update::None
+        });
+        if (reads_flags && s.held & FLAGS == 0)
+            || (alu.mul.op == MulOp::UMul24 && s.held & RTOP == 0)
+        {
+            return Err(Refusal::Undefined(ip));
+        }
+        end_slot(s, alu, ip)?;
+        if s.switch != 0 && is_sfu(alu.add.op) {
+            return Err(Refusal::Sequence(ip));
+        }
+        if self.holds_tile(s) && reaches_past_lane(alu) {
+            return Err(Refusal::Tile(ip));
+        }
+        self.vpm(s, alu, ip)?;
+        if alu.signals.contains(Signals::WRTMUC) {
+            self.configure(s, ip)?;
+        }
+        let conds = flags.map_or((Cond::Always, Cond::Always), |f| (f.add_cond, f.mul_cond));
+        let within = coverage(s, alu, ip)?;
+        let written = [
+            (alu.add.dest, conds.0, within.0),
+            (alu.mul.dest, conds.1, within.1),
+        ];
+        for (dest, cond, within) in written {
+            let Some(dest) = dest else {
+                continue;
+            };
+            if s.landing && dest == Dest::Magic(Magic::R5) {
+                return Err(Refusal::Sequence(ip));
+            }
+            s.write(dest, cond == Cond::Always, within);
+            if let Dest::Magic(magic) = dest {
+                if writes_tile(magic) {
+                    let by = if alu.add.op == AddOp::VfPack && alu.add.dest == Some(dest) {
+                        TileUse::Halves
+                    } else {
+                        TileUse::Word
+                    };
+                    self.tile(s, (by, magic == Magic::Tlbu), ip)?;
+                } else {
+                    self.issue(s, magic, cond, ip)?;
+                }
+            }
+        }
+        if flags.is_some_and(|flags| {
+            flags.add_push != Push::None
+                || flags.mul_push != Push::None
+                || flags.add_update != Update::None
+                || flags.mul_update != Update::None
+        }) {
+            s.held |= FLAGS;
+        }
+        if alu.mul.op == MulOp::MultOp && conds.1 == Cond::Always {
+            s.held |= RTOP;
+        }
+        s.narrowed = alu.add.op == AddOp::SetMsf;
+        self.signals(s, alu, ip)
+    }
+
+    /// A read of a row the hardware filled, a write of one the program gives,
+    /// or a wait for the writes.
+    fn vpm(&self, s: &mut State, alu: &Alu, ip: usize) -> Result<(), Refusal> {
+        if !is_vpm(alu.add.op) {
+            return Ok(());
+        }
+        if alu.add.op == AddOp::VpmWt {
+            s.unsettled = false;
+            return Ok(());
+        }
+        let row = match (alu.add.a.map(|input| input.mux), alu.raddr_b) {
+            (Some(Mux::B), ReadB::Imm(row)) => Some(row.value()),
+            (Some(Mux::R5), _) => s.row.map(u32::from),
+            _ => None,
+        };
+        let refused = Refusal::Rows(ip);
+        let row = row.ok_or(refused)?;
+        if alu.add.op == AddOp::LdVpmVIn {
+            // What a program gives lies over what it was given.
+            return if row < self.rules.numbers && !s.gave {
+                Ok(())
+            } else {
+                Err(refused)
+            };
+        }
+        if row >= self.rules.rows {
+            return Err(refused);
+        }
+        s.rows |= 1u128.checked_shl(row).ok_or(refused)?;
+        s.gave = true;
+        s.unsettled = true;
+        Ok(())
+    }
+
+    /// Whether the lanes may hold what the tile held before their program ran:
+    /// of a pixel no fragment of its covers, what another context left there.
+    fn holds_tile(&self, s: &State) -> bool {
+        self.rules.reads_tile && s.tile != 0
+    }
+
+    /// The next of the tile buffer's accesses, made as `by`, the stream's next
+    /// entry configuring it where `configured`: past the thread's last switch,
+    /// which alone waits for the fragments before it to be done with its pixels.
+    fn tile(
+        &self,
+        s: &mut State,
+        (by, configured): (TileUse, bool),
+        ip: usize,
+    ) -> Result<(), Refusal> {
+        let config = configured.then(|| self.uniform(s, ip)).transpose()?;
+        let refused = Refusal::Tile(ip);
+        let part = self.rules.tile.get(usize::from(s.tile)).ok_or(refused)?;
+        let configured = match (config, part.config) {
+            (Some(Uniform::Constant(word)), Some(config)) => word == tile_opening(config),
+            (None, config) => config.is_none_or(|config| config == DEFAULT_TILE_CONFIG),
+            _ => false,
+        };
+        let waited = s.last && s.switch == 0 && !self.program.single_segment;
+        if !configured || by != part.by || !waited {
+            return Err(refused);
+        }
+        s.tile += 1;
+        Ok(())
+    }
+
+    /// A write of `magic`, under `cond`, toward a TMU access or a barrier.
+    fn issue(&self, s: &mut State, magic: Magic, cond: Cond, ip: usize) -> Result<(), Refusal> {
+        if magic.reaches_tmu() && s.barrier {
+            // A barrier blocks at the switch with nothing in the TMU.
+            return Err(Refusal::Sequence(ip));
+        }
+        let access = &mut s.access;
+        match magic {
+            Magic::Syncb => {
+                if s.out != 0 || access.data != 0 || s.barrier {
+                    return Err(Refusal::Sequence(ip));
+                }
+                s.barrier = true;
+            }
+            Magic::Tmud => {
+                access.data += 1;
+                if access.data > 4 {
+                    return Err(Refusal::Queue(ip));
+                }
+            }
+            magic if lookup_parameter(magic) => {
+                if access.config == 0 {
+                    return Err(Refusal::Sequence(ip));
+                }
+                access.params += 1;
+                if magic == Magic::Tmudref {
+                    access.reference = access.reference.given();
+                }
+            }
+            magic if issues_lookup(magic) => {
+                let back = self.lookup(*access, magic, cond, ip)?;
+                s.access = Access::NONE;
+                self.owes(s, back, ip)?;
+            }
+            Magic::Tmua | Magic::Tmuau => {
+                if access.config != 0 || access.params != 0 {
+                    return Err(Refusal::Sequence(ip));
+                }
+                let data = core::mem::take(&mut access.data);
+                let config = if magic == Magic::Tmuau {
+                    let Uniform::Constant(config) = self.uniform(s, ip)? else {
+                        return Err(Refusal::Uniforms(ip));
+                    };
+                    config
+                } else {
+                    u32::MAX
+                };
+                let back =
+                    returned(config, data, self.rules.quads).ok_or(Refusal::Operation(ip))?;
+                self.owes(s, back, ip)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `back` more words in the TMU's output queue.
+    fn owes(&self, s: &mut State, back: u8, ip: usize) -> Result<(), Refusal> {
+        s.out += back;
+        if s.out > self.queue {
+            return Err(Refusal::Queue(ip));
+        }
+        Ok(())
+    }
+
+    /// The words the lookup `access` configures returns as a write of `magic`
+    /// under `cond` issues it.
+    fn lookup(&self, access: Access, magic: Magic, cond: Cond, ip: usize) -> Result<u8, Refusal> {
+        if access.config == 0 {
+            return Err(Refusal::Sequence(ip));
+        }
+        let refused = Refusal::Operation(ip);
+        let writes = u32::from(access.data) + u32::from(access.params) + 1;
+        if writes > self.program.threads.access_writes() {
+            return Err(Refusal::Queue(ip));
+        }
+        if matches!(access.reference, Reference::Owed | Reference::Stray) {
+            return Err(refused);
+        }
+        // A level neither given nor turned off is found from the quad's other
+        // lanes' coordinates.
+        let found = matches!(magic, Magic::Tmus | Magic::Tmuscm) && !access.level_off;
+        let queried = !access.query || (found && access.channels & !QUERIED == 0);
+        if (found && !self.rules.quads) || !queried {
+            return Err(refused);
+        }
+        // A write returns nothing; anything else every lane that computes
+        // issues, reading back what it asked for.
+        if access.data != 0 {
+            let held = access.channels == 0 && (!access.quads || self.rules.quads);
+            return if held { Ok(0) } else { Err(refused) };
+        }
+        if cond != Cond::Always || access.channels == 0 || access.quads != self.rules.quads {
+            return Err(refused);
+        }
+        u8::try_from(access.channels.count_ones()).map_err(|_| refused)
+    }
+
+    /// The next configuration word of a lookup.
+    fn configure(&self, s: &mut State, ip: usize) -> Result<(), Refusal> {
+        if s.access.data != 0 || s.access.params != 0 {
+            return Err(Refusal::Sequence(ip));
+        }
+        let entry = self.uniform(s, ip)?;
+        let access = &mut s.access;
+        match (access.config, entry) {
+            (0, Uniform::Texture { record, channels }) => {
+                let kind = self.program.records.get(record as usize).map(|r| r.kind);
+                access.channels = channels;
+                access.reference = if kind == Some(RecordKind::Compared) {
+                    Reference::Owed
+                } else {
+                    Reference::Unowed
+                };
+            }
+            (1, Uniform::Sampler { quads, .. }) => access.quads = quads,
+            (1, Uniform::Constant(flags)) if flags & !P1_FLAGS == 0 => {
+                access.quads = P1_PER_PIXEL.get(flags) == 0;
+            }
+            (2, Uniform::Constant(word))
+                if P2_OP.get(word) == LOOKUP_OP && word & !(P2_FIELDS | P2_OP.mask()) == 0 =>
+            {
+                access.level_off = P2_AUTOLOD_OFF.get(word) != 0;
+                access.query = P2_LEVEL_QUERY.get(word) != 0;
+            }
+            _ => return Err(Refusal::Uniforms(ip)),
+        }
+        access.config += 1;
+        Ok(())
+    }
+
+    /// What an instruction's signals do past configuring a lookup, a thread
+    /// switch last.
+    fn signals(&self, s: &mut State, alu: &Alu, ip: usize) -> Result<(), Refusal> {
+        if alu.signals.contains(Signals::LDUNIF) || alu.signals.contains(Signals::LDUNIFRF) {
+            let entry = self.uniform(s, ip)?;
+            match alu.cond {
+                CondField::SignalDest(dest) if alu.signals.contains(Signals::LDUNIFRF) => {
+                    if s.landing && dest == Dest::Magic(Magic::R5) {
+                        return Err(Refusal::Sequence(ip));
+                    }
+                    s.write(dest, true, false);
+                }
+                _ => {
+                    // A varying's constant lands in the same register.
+                    if s.landing {
+                        return Err(Refusal::Sequence(ip));
+                    }
+                    s.write(Dest::Magic(Magic::R5), true, false);
+                    s.row = match entry {
+                        Uniform::Constant(row) => u8::try_from(row).ok(),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        if alu.signals.contains(Signals::LDTMU) {
+            s.out = s.out.checked_sub(1).ok_or(Refusal::Queue(ip))?;
+            if let CondField::SignalDest(dest) = alu.cond {
+                s.write(dest, true, false);
+            }
+        }
+        if reads_tile(alu.signals) {
+            let configured = alu.signals.contains(Signals::LDTLBU);
+            self.tile(s, (TileUse::Read, configured), ip)?;
+            if let CondField::SignalDest(dest) = alu.cond {
+                if s.landing && dest == Dest::Magic(Magic::R5) {
+                    return Err(Refusal::Sequence(ip));
+                }
+                s.write(dest, true, false);
+            }
+        }
+        let loads = alu.signals.contains(Signals::LDVARY);
+        if loads {
+            // Its constant would land in the thread switched to.
+            if s.switch != 0 {
+                return Err(Refusal::Sequence(ip));
+            }
+            s.varyings += 1;
+            if usize::from(s.varyings) > self.rules.varyings {
+                return Err(Refusal::Varyings(ip));
+            }
+            if let CondField::SignalDest(dest) = alu.cond {
+                s.write(dest, true, false);
+            }
+        }
+        s.lands(loads);
+        let switched = alu.signals.contains(Signals::THRSW);
+        if switched {
+            if s.ending != 0 {
+                return Err(Refusal::Sequence(ip));
+            }
+            if s.after_switch && !s.last {
+                s.last = true;
+            } else if s.switch != 0 {
+                return Err(Refusal::Sequence(ip));
+            } else if s.last {
+                if s.out != 0 || s.access != Access::NONE {
+                    return Err(Refusal::Queue(ip));
+                }
+                s.ending = SWITCH;
+            } else {
+                s.switch = SWITCH;
+            }
+        }
+        s.after_switch = switched;
+        Ok(())
+    }
+
+    /// An instruction's clocks run: an SFU's result a step nearer landing, a
+    /// switch a step nearer taking effect, and the thread, at its last, found
+    /// to have done what it must.
+    fn settle(&self, s: &mut State, ip: usize) -> Result<(), Refusal> {
+        let issued = matches!(self.code.get(ip), Some(Instruction::Alu(alu)) if is_sfu(alu.add.op));
+        s.sfu_recent = ((s.sfu_recent << 1) | u8::from(issued)) & 0b11;
+        if s.switch != 0 {
+            s.switch -= 1;
+            if s.switch == 0 {
+                // A store's data never waits across a switch for its address,
+                // nor a lookup's words for its issue.
+                if s.access != Access::NONE {
+                    return Err(Refusal::Queue(ip));
+                }
+                s.held = 0;
+                s.covers.acc = 0;
+                s.row = None;
+                s.barrier = false;
+            }
+        }
+        if s.ending == 1 {
+            if usize::from(s.varyings) != self.rules.varyings {
+                return Err(Refusal::Varyings(ip));
+            }
+            let all = (1u128 << self.rules.rows) - 1;
+            if s.rows != all || s.unsettled {
+                return Err(Refusal::Rows(ip));
+            }
+            if usize::from(s.tile) != self.rules.tile.len() {
+                return Err(Refusal::Tile(ip));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the add and the multiply operation each answer, in every lane,
+/// no sample the lane does not cover; refused where the coverage is set to
+/// anything else: a lane covering what the hardware did not give it would
+/// show what another context's fragments left there.
+fn coverage(s: &mut State, alu: &Alu, ip: usize) -> Result<(bool, bool), Refusal> {
+    let within = |input: Option<Input>| {
+        input.is_some_and(|input| match (input.mux, alu.raddr_b) {
+            (Mux::A, _) => s.covers.rf & (1 << alu.raddr_a.index()) != 0,
+            (Mux::B, ReadB::Reg(reg)) => s.covers.rf & (1 << reg.index()) != 0,
+            (Mux::B, ReadB::Imm(value)) => value.value() == 0,
+            (mux, _) => acc_bit(mux).is_some_and(|k| s.covers.acc & (1 << k) != 0),
+        })
+    };
+    let [a, b] = [within(alu.add.a), within(alu.add.b)];
+    let add = match alu.add.op {
+        AddOp::Msf => true,
+        AddOp::And => a || b,
+        AddOp::Or => a && b,
+        _ => false,
+    };
+    let mul = alu.mul.op == MulOp::Mov && within(alu.mul.a);
+    if alu.add.op == AddOp::SetMsf {
+        if !a {
+            return Err(Refusal::Coverage(ip));
+        }
+        // What was within the coverage before may not be within this.
+        s.covers = Covers::default();
+        return Ok((false, false));
+    }
+    Ok((add, mul))
+}
+
+/// Whether `alu` takes a value from one lane to another, or out of its thread
+/// but through the tile buffer.
+fn reaches_past_lane(alu: &Alu) -> bool {
+    matches!(alu.add.op, AddOp::FDx | AddOp::FDy)
+        || alu.signals.contains(Signals::WRTMUC)
+        || [alu.add.dest, alu.mul.dest]
+            .into_iter()
+            .flatten()
+            .any(|dest| matches!(dest, Dest::Magic(magic) if starts_work(magic)))
+}
+
+/// The end's switch and its delay slots: no register written, no register
+/// the thread's successor is given its payload in read, no uniform read
+/// after the switch, nothing left landing or in the TMU, and no wait where
+/// none may be.
+fn end_slot(s: &State, alu: &Alu, ip: usize) -> Result<(), Refusal> {
+    // In the last segment a switch ends the thread.
+    let ends_here = alu.signals.contains(Signals::THRSW) && s.last;
+    if s.ending == 0 && !ends_here {
+        return Ok(());
+    }
+    let dests = [alu.add.dest, alu.mul.dest];
+    let writes_file = dests
+        .into_iter()
+        .flatten()
+        .any(|dest| matches!(dest, Dest::Reg(_)))
+        || matches!(alu.cond, CondField::SignalDest(Dest::Reg(_)));
+    let reads_entry = [alu.add.a, alu.add.b, alu.mul.a, alu.mul.b]
+        .into_iter()
+        .flatten()
+        .any(|input| {
+            let reg = match (input.mux, alu.raddr_b) {
+                (Mux::A, _) => Some(alu.raddr_a.index()),
+                (Mux::B, ReadB::Reg(reg)) => Some(reg.index()),
+                _ => None,
+            };
+            reg.is_some_and(|reg| reg < ENTRY_REGISTERS)
+        });
+    let late_read = s.ending != 0 && alu.uniform_reads() > 0;
+    // An SFU result lands up to two instructions on: none may land in the
+    // end's window, where no register is written.
+    let sfu_lands = is_sfu(alu.add.op) || (ends_here && s.sfu_recent != 0);
+    // Nothing may be left in the TMU for the thread after it.
+    let works = dests
+        .into_iter()
+        .flatten()
+        .any(|dest| matches!(dest, Dest::Magic(magic) if starts_work(magic)));
+    let waits = is_vpm(alu.add.op) || (s.ending == 1 && alu.add.op == AddOp::TmuWt);
+    if writes_file
+        || reads_entry
+        || late_read
+        || sfu_lands
+        || works
+        || waits
+        || alu.add.op == AddOp::SetMsf
+        || alu.signals.contains(Signals::LDVARY)
+        || s.barrier
+    {
+        return Err(Refusal::Sequence(ip));
+    }
+    Ok(())
+}
+
+fn read(s: &State, alu: &Alu, input: Input, ip: usize) -> Result<(), Refusal> {
+    let defined = match input.mux {
+        Mux::A => s.rf & (1 << alu.raddr_a.index()) != 0,
+        Mux::B => match alu.raddr_b {
+            ReadB::Imm(_) => true,
+            ReadB::Reg(reg) => s.rf & (1 << reg.index()) != 0,
+        },
+        mux => acc_bit(mux).is_some_and(|k| s.held & (1 << k) != 0),
+    };
+    if defined {
+        Ok(())
+    } else {
+        Err(Refusal::Undefined(ip))
+    }
+}

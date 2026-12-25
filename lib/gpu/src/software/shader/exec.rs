@@ -746,13 +746,17 @@ impl<'r, 'd, 'w> Machine<'r, 'd, 'w> {
                 op,
                 num,
                 by,
+                bits_by,
                 count,
                 dst,
                 base,
                 insert,
                 offset,
                 bits,
-            } => self.bit_field(op, (num, by), count, dst, (base, insert, offset, bits)),
+            } => {
+                let taken = ((offset, by), (bits, bits_by));
+                self.bit_field(op, (num, count), dst, (base, insert), taken);
+            }
             Inst::Ldexp {
                 num,
                 by,

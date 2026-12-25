@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use tairix_shaderir::ir::{Block, Inst, Loop, Reg, Term, Virtual, VIRTUAL};
+use tairix_shaderir::ir::{Block, Inst, Loop, Parts, Reg, Term, Virtual, VIRTUAL};
 use tairix_shaderir::Fault;
 
 use super::{
@@ -206,7 +206,12 @@ fn a_copy_handing_its_slot_on_leaves_no_room_behind_it() {
         term: Term::Exit,
     }];
     let map = |reg| physical(&virtuals, &assigned, reg);
-    let rebuilt = rebuild(blocks, (&mut [], &mut []), &map, assigned.handed).expect("rebuilt");
+    let mut parts = Parts {
+        steps: &mut [],
+        images: &mut [],
+        plans: &[],
+    };
+    let rebuilt = rebuild(blocks, &mut parts, &map, assigned.handed).expect("rebuilt");
     assert_eq!(rebuilt.insts.len(), 1, "the copy dropped");
     assert_eq!(rebuilt.insts.capacity(), 1, "and no room kept for it");
 }

@@ -1961,6 +1961,37 @@ fn a_boot_s_failures_are_told_before_its_end() {
     assert!(!seen.iter().any(|s| matches!(s, Seen::BootOmitted(..))));
 }
 
+/// A boot's screen is out of sight until the boot writes to it, so a session
+/// starting puts no empty window on the desktop. One that writes is shown,
+/// and never waits at its end for a key, since every launch waits for it.
+#[test]
+fn a_boot_shows_its_screen_only_once_it_writes_and_ends_with_no_prompt() {
+    for (script, shows) in [
+        (&b"Set Probe$Seen x\n"[..], false),
+        (b"Echo Hello\nSet Probe$Seen x\n", true),
+    ] {
+        let home = Tree::new()
+            .dir("/home/!Boot/Choices/Boot/PreDesk")
+            .file("/home/!Boot/Choices/Boot/PreDesk/Greets,feb", script);
+        let booting = Fronting {
+            home: Some(&home),
+            ..Fronting::default()
+        };
+        let Served { end, seen, .. } = served(&BOOT_ONLY, booting);
+        assert_eq!(end, End::Closed);
+        assert_eq!(
+            seen.iter().any(|s| matches!(s, Seen::Screen(1, _))),
+            shows,
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&Seen::Ended(1, "exit 0".into())),
+            "{seen:?}"
+        );
+    }
+}
+
 #[test]
 fn a_boot_with_no_disc_of_its_own_runs_nothing_and_ends() {
     let Served { end, seen, .. } = served(&BOOT_ONLY, Fronting::default());

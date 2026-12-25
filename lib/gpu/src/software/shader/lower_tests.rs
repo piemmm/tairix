@@ -56,17 +56,14 @@ OpFunctionEnd
 fn a_lowered_program_holds_no_room_past_its_entries() {
     // Enough of every kind of entry that a table grown by doubling would
     // hold room past its last.
-    let mut decls = String::from("%fn_uint = OpTypePointer Function %uint\n");
-    let mut body = String::from("%x = OpVariable %fn_uint Function\nOpStore %x %zero\n");
+    let mut decls = String::new();
+    let mut body = String::from("%s0 = OpCompositeExtract %uint %id 0\n");
     for k in 0..37 {
         let _ = writeln!(decls, "%c{k} = OpConstant %uint {}", k + 2);
-        let _ = writeln!(
-            body,
-            "%l{k} = OpLoad %uint %x\n%s{k} = OpIAdd %uint %l{k} %c{k}\nOpStore %x %s{k}"
-        );
+        let _ = writeln!(body, "%s{} = OpIAdd %uint %s{k} %c{k}", k + 1);
     }
-    body.push_str("OpReturn\n");
-    let program = lowered(&compute(&decls, &body), "main").expect("lowered");
+    body.push_str("%result = OpCopyObject %uint %s37");
+    let program = lowered(&over_ids(&decls, &body), "main").expect("lowered");
     let tables = [
         (
             "instructions",
@@ -93,7 +90,7 @@ fn a_lowered_program_holds_no_room_past_its_entries() {
             program.constants.capacity(),
         ),
     ];
-    assert!(program.insts.len() > 37, "the stores and loads lowered");
+    assert!(program.insts.len() > 37, "each addition lowered");
     for (table, len, capacity) in tables {
         assert_eq!(len, capacity, "the program's {table}");
     }
@@ -153,17 +150,29 @@ fn copies(program: &Program) -> alloc::vec::Vec<u32> {
         .collect()
 }
 
+/// `%{name}`, the sum of every component of the vector `%{of}`.
+fn summed(name: &str, of: &str) -> String {
+    let mut text = String::new();
+    for k in 0..4 {
+        let _ = writeln!(text, "%{name}_{k} = OpCompositeExtract %uint %{of} {k}");
+    }
+    let _ = writeln!(text, "%{name}_a = OpIAdd %uint %{name}_0 %{name}_1");
+    let _ = writeln!(text, "%{name}_b = OpIAdd %uint %{name}_2 %{name}_3");
+    let _ = writeln!(text, "%{name} = OpIAdd %uint %{name}_a %{name}_b");
+    text
+}
+
 #[test]
 fn an_insertion_into_a_value_it_outlives_takes_its_place() {
-    let chain = "%a = OpCompositeExtract %uint %id 0\n%b = OpCompositeExtract %uint %id 1\n%v0 = OpCompositeConstruct %v4uint %a %a %b %b\n%v1 = OpCompositeInsert %v4uint %b %v0 0\n%v2 = OpCompositeInsert %v4uint %a %v1 1\n%v3 = OpCompositeInsert %v4uint %b %v2 2\n%v4 = OpCompositeInsert %v4uint %a %v3 3\n%result = OpCompositeExtract %uint %v4 1";
-    let program = lowered(&over_ids("", chain), "main").expect("lowered");
+    let made = "%a = OpCompositeExtract %uint %id 0\n%b = OpCompositeExtract %uint %id 1\n%v0 = OpCompositeConstruct %v4uint %a %a %b %b\n";
+    let inserted = "%v1 = OpCompositeInsert %v4uint %b %v0 0\n%v2 = OpCompositeInsert %v4uint %a %v1 1\n%v3 = OpCompositeInsert %v4uint %b %v2 2\n%v4 = OpCompositeInsert %v4uint %a %v3 3\n";
+    let (first, last) = (summed("first", "v0"), summed("last", "v4"));
+    let chain = format!("{made}{first}{inserted}{last}%result = OpIAdd %uint %first %last");
+    let program = lowered(&over_ids("", &chain), "main").expect("lowered");
     // The first value's parts, the second read after the first as a run,
     // then each insertion's own word.
     assert_eq!(copies(&program), [1, 2, 1, 1, 1, 1, 1]);
-    let kept_too = chain.replace(
-        "%result = OpCompositeExtract %uint %v4 1",
-        "%back = OpCompositeExtract %uint %v1 0\n%front = OpCompositeExtract %uint %v4 1\n%result = OpIAdd %uint %back %front",
-    );
+    let kept_too = format!("{made}{inserted}{first}{last}%result = OpIAdd %uint %first %last");
     let program = lowered(&over_ids("", &kept_too), "main").expect("lowered");
     assert_eq!(
         copies(&program).iter().filter(|&&words| words == 4).count(),

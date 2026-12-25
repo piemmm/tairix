@@ -4741,7 +4741,8 @@ pub struct MemoryPressureStats {
     pub reserved: [u8; 7],
     /// Byte size of the backing resource the gauge watches.
     pub total_bytes: u64,
-    /// Free bytes at the sample.
+    /// Bytes free and promised to no program at the sample, so it may be
+    /// less than [`KernelMemoryStats::free_bytes`].
     pub free_bytes: u64,
     /// The reserve floor in bytes: below this the system is critical
     /// regardless of band history, and no cache growth may dip into it.

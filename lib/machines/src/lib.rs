@@ -1,7 +1,8 @@
 //! The machine library the emulators keep their machines in: the record of
 //! every machine, the state each leaves behind, the library window that shows
 //! them, how each stands, the suspends that hold a window open until its
-//! machine is kept, the new-machine assistant, a card's menu and the
+//! machine is kept, the new-machine assistant, a card's menu, the view a
+//! machine's window asks for and the
 //! debugger window's frame (`plans/BEEB.md` §6, `plans/PCEMU.md` §3,
 //! `plans/RISCOS-EMULATOR.md` §15.4).
 //!
@@ -30,6 +31,7 @@ pub mod state;
 #[cfg(all(freestanding, feature = "rt"))]
 pub mod store;
 pub mod title;
+pub mod view;
 #[cfg(all(freestanding, feature = "rt"))]
 pub mod window;
 

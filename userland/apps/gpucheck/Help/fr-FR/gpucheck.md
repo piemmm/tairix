@@ -37,7 +37,13 @@ dessiner, le travail dessine dans des images des formes, des points et
 une ligne de couleurs connues, en masquant ce qui se trouve derrière, en
 omettant les formes vues de dos, en fusionnant des couleurs et en
 laissant certaines intactes, et réunit quatre échantillons de chaque
-pixel en un seul. Il dessine aussi à partir d'une liste en mémoire qui
+pixel en un seul.
+Il dessine dans une image de chaque type dans lequel le GPU peut
+dessiner, en fusionnant des couleurs au-delà de ce que chacun peut
+contenir, et vérifie les autres choses qu'un programme de dessin peut
+faire : omettre des pixels, fixer leur profondeur ou n'en couvrir qu'une
+partie.
+Il dessine aussi à partir d'une liste en mémoire qui
 nomme la première copie d'une forme à dessiner, ce à quoi un GPU qui ne
 peut pas le faire doit répondre en abandonnant le dessin. Ensuite, on
 demande à un GPU qui exécute des programmes d'en exécuter un sur plus de
@@ -53,12 +59,13 @@ de la même façon à chacun de ces programmes. Un GPU n'est tenu qu'aux
 étapes qu'il dit pouvoir exécuter, si bien que celui qui n'exécute aucun
 programme n'est vérifié que sur ses copies et ses remplissages.
 
-La commande affiche une ligne par GPU, qui nomme son nœud matériel :
-soit le GPU concorde, et toute étape à laquelle il n'a pas été tenu est
-nommée, soit la première différence trouvée est indiquée — le travail
-refusé, et à quelle étape ; un octet qui se lit autrement ; une réponse
-différente au remplissage ; une valeur qu'un programme graphique a
-laissée différente ; un octet d'une image qui se lit autrement ; une
+Pour chaque GPU, dont elle nomme le nœud matériel, la commande affiche
+soit une ligne disant que le GPU concorde, qui nomme toute étape à
+laquelle il n'a pas été tenu, soit une ligne pour chaque partie du
+travail qui diffère, avec la première différence qui s'y trouve — le
+travail refusé, et à quelle étape ; un octet qui se lit autrement ; une
+réponse différente au remplissage ; une valeur qu'un programme graphique
+a laissée différente ; un octet d'une image qui se lit autrement ; une
 valeur lue autrement dans une image ; un échantillon entre texels plus
 éloigné de celui du périphérique logiciel que le GPU ne dit qu'il peut
 l'être ; un octet d'un dessin qui se lit autrement ; une réponse
@@ -68,6 +75,10 @@ petits programmes, dont la réponse s'écarte de celle du périphérique
 logiciel plus que sa définition ne le permet.
 
 `sysinfo gpu` liste les GPU que la commande vérifie.
+
+Tout ce qu'elle dit d'un GPU, et la raison de son arrêt le cas échéant,
+est aussi écrit dans le journal système, d'où l'on peut copier un
+résultat.
 
 Avec `--present`, la commande affiche à la place une image connue : un
 fond bleu, une bande de couleurs, une rangée de carreaux en damier et un

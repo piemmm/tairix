@@ -16,8 +16,8 @@ use tairix_codegen::moves::{self, Move};
 use tairix_collections::RadixTree;
 use tairix_shaderir::bounded::{filled, next_index, push};
 use tairix_shaderir::ir::{
-    virtual_index, Block, Edge, Image, Inst, Loop, Reg, Shader, Step, Term, Virtual,
-    MAX_VIRTUAL_WORDS, VIRTUAL,
+    virtual_index, Block, Edge, Inst, Loop, Parts, Reg, Shader, Term, Virtual, MAX_VIRTUAL_WORDS,
+    VIRTUAL,
 };
 use tairix_shaderir::{Fault, MAX_PROGRAM_INSTRUCTIONS};
 
@@ -52,13 +52,17 @@ pub(super) fn allocate(shader: Shader) -> Result<Program, Fault> {
     } = shader;
     let scratch_words = sequence(&mut blocks)?;
     let starts = positions(&blocks)?;
-    let (mut ranges, copies) =
-        live_ranges(&virtuals, &mut blocks, (&mut steps, &mut images), &starts)?;
+    let mut parts = Parts {
+        steps: &mut steps,
+        images: &mut images,
+        plans: &plans,
+    };
+    let (mut ranges, copies) = live_ranges(&virtuals, &mut blocks, &mut parts, &starts)?;
     widen(&mut ranges, &virtuals, (&blocks, &loops), &starts)?;
     let constant_words = next_index(&constants)?;
     let assigned = assign(&virtuals, constant_words, &ranges, &copies)?;
     let map = |reg: Reg| physical(&virtuals, &assigned, reg);
-    let rebuilt = rebuild(blocks, (&mut steps, &mut images), &map, assigned.handed)?;
+    let rebuilt = rebuild(blocks, &mut parts, &map, assigned.handed)?;
     let mut placed = Vec::new();
     placed
         .try_reserve_exact(bindings.len())
@@ -125,19 +129,7 @@ fn sequence(blocks: &mut [Block]) -> Result<u32, Fault> {
         Ok(())
     };
     for block in blocks {
-        match &mut block.term {
-            Term::Branch(edge) | Term::Barrier(edge) => order(edge)?,
-            Term::Conditional { then, other, .. } => {
-                order(then)?;
-                order(other)?;
-            }
-            Term::Switch { edges, .. } => {
-                for edge in edges {
-                    order(edge)?;
-                }
-            }
-            Term::Exit | Term::Kill => {}
-        }
+        block.term.edges_mut().try_for_each(&mut order)?;
     }
     Ok(most)
 }
@@ -164,7 +156,7 @@ struct Range {
 fn live_ranges(
     virtuals: &[Virtual],
     blocks: &mut [Block],
-    (steps, images): (&mut [Step], &mut [Image]),
+    parts: &mut Parts<'_>,
     starts: &[u32],
 ) -> Result<(Vec<Option<Range>>, Vec<Copied>), Fault> {
     let mut ranges: Vec<Option<Range>> = filled(virtuals.len(), None)?;
@@ -190,9 +182,7 @@ fn live_ranges(
                 };
                 push(&mut copies, found, MAX_PROGRAM_INSTRUCTIONS)?;
             }
-            inst.visit((steps, images), &mut |reg, _| {
-                note(*reg, start + offset);
-            });
+            inst.visit(parts, &mut |reg, _| note(*reg, start + offset));
         }
         let at = start + next_index(&block.insts)?;
         block.term.visit(&mut |reg, _| note(*reg, at));
@@ -330,7 +320,7 @@ struct Rebuilt {
 /// mapped and the `handed` copies that pass a slot on dropped.
 fn rebuild(
     blocks: Vec<Block>,
-    (steps, images): (&mut [Step], &mut [Image]),
+    parts: &mut Parts<'_>,
     map: &dyn Fn(Reg) -> Reg,
     handed: usize,
 ) -> Result<Rebuilt, Fault> {
@@ -339,7 +329,7 @@ fn rebuild(
     for block in blocks {
         let first = next_index(&rebuilt.insts)?;
         for mut inst in block.insts {
-            inst.visit((steps, images), &mut |reg, _| *reg = map(*reg));
+            inst.visit(parts, &mut |reg, _| *reg = map(*reg));
             // A copy whose source handed it its slot moves nothing.
             if matches!(inst, Inst::Copy { dst, src, .. } if dst == src) {
                 continue;

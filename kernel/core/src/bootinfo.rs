@@ -1245,6 +1245,11 @@ where
     /// [`tairix_abi::sysinfo::KernelMemoryStats::kernel_heap_bytes`].
     pub heap: &'static FreeListAllocator,
 
+    /// Where the heap's bootstrap region lies in physical memory, so the end
+    /// of it boot never uses can go back to the machine. `None` keeps it all
+    /// ([`Self::with_heap_phys`]).
+    pub heap_phys: Option<PhysAddr>,
+
     /// Installed physical memory, in bytes, as the boot path's platform
     /// memory source reports it (the firmware map / device-tree memory
     /// node) **before** any kernel carve-outs — reported through the
@@ -1309,6 +1314,7 @@ where
             log_level,
             dispatcher_callback_slot,
             heap,
+            heap_phys: None,
             // Fail closed until the arch port installs its discovered
             // console list through `with_consoles`.
             consoles: &NO_CONSOLES,
@@ -1387,6 +1393,16 @@ where
     #[must_use]
     pub const fn with_installed_memory(mut self, bytes: u64) -> Self {
         self.installed_memory_bytes = bytes;
+        self
+    }
+
+    /// Record where the heap's bootstrap region lies in physical memory,
+    /// consuming and returning `self`: for a port that has made its last
+    /// allocation the region must hold, such as a stack a CPU runs on before
+    /// it translates.
+    #[must_use]
+    pub const fn with_heap_phys(mut self, phys: PhysAddr) -> Self {
+        self.heap_phys = Some(phys);
         self
     }
 

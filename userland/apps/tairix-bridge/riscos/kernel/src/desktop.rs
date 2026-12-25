@@ -333,9 +333,9 @@ pub struct WimpDesktop {
     pub quit: for<'a, 'b> fn(&'a mut Os<'b>, ContextId) -> bool,
     /// The current context, a program the desktop starts, given its command
     /// window, as `Wimp_StartTask` gives one: out of sight until the
-    /// program writes to its screen, and held with a prompt at its end where
-    /// it was used.
-    pub command_window: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Fail>,
+    /// program writes to its screen, and, for `true`, held with a prompt at
+    /// its end where it was used.
+    pub command_window: for<'a, 'b> fn(&'a mut Os<'b>, bool) -> Result<(), Fail>,
     /// The current context's open command window's title, at most
     /// [`COMMAND_TITLE_MOST`] bytes, and the number it took, which no other
     /// title of the session takes, handed to what is given: empty where the

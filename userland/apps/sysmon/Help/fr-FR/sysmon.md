@@ -63,7 +63,9 @@ renfort.
 - **`Pres`** — la barre de pression mémoire : une jauge à cinq bandes,
   chaque bande atteinte remplie de sa propre couleur de gravité, suivie du
   nom de la bande courante, des chiffres libre / réserve et du total des
-  entrées en bande.
+  entrées en bande. La mémoire déjà promise à un programme ne compte pas
+  ici comme libre : le chiffre peut donc être inférieur à ce que la barre
+  `Mem` laisse vide.
 - **`Hist`** — la bande d'historique de pression : un glyphe par
   rafraîchissement, le plus ancien à gauche, chacun coloré selon sa
   bande — `.` normale, `-` légère, `=` modérée, `#` sévère, `!` critique —

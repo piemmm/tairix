@@ -1,8 +1,8 @@
 //! Heap-free page-slot allocator for the kernel remap window.
 //!
-//! The growable kernel heap assembles each fresh region out of scattered
-//! physical chunks mapped into one virtually-contiguous run of the kernel
-//! remap window ([`crate::kvmap`]). Choosing that run is a placement
+//! The growable kernel heap assembles a run no contiguous frames hold out of
+//! scattered physical chunks mapped into one virtually-contiguous run of the
+//! kernel remap window ([`crate::kvmap`]). Choosing that run is a placement
 //! decision, and it carries one constraint the sibling placement allocators
 //! do not: it runs *inside* the kernel heap's own growth source, under that
 //! heap's non-reentrant lock, so it must not allocate from it. [`crate::anon_window::AnonWindowMap`] keeps its bookkeeping in

@@ -9,7 +9,8 @@ largest frame and snapshot), `shelf` (the library window's model), `standing`,
 new-machine dialog over an application's models), `menu` (a card's menu,
 the icon-bar row and a menu kept up), `input` (input held past a worker's
 credit, with places kept for releases), `title` (a machine window's title
-held to the title bound, and the hint a window holding the pointer carries)
+held to the title bound, and the hint a window holding the pointer carries),
+`view` (what keeps a machine's window from the view it asks of the desktop)
 and `debugger` (one debugger window for every emulator over its
 `Machine` — the controls, fields, panes and keys, the breakpoint list and
 what a refusal undoes, one look out at a time with turns of the wheel adding
@@ -26,5 +27,5 @@ emulator's debugger window and the dialog it adds a breakpoint through, over
 the window channel, and the icon-bar presence).
 
 Stability: `experimental`. Consumers: `PCEmulator.app`, `OpenMicro.app`, and TAIRiX
-Bridge's session (`input`) and front end (`debugger`, `window`).
+Bridge's session (`input`) and front end (`debugger`, `view`, `window`).
 Documentation: `docs/src/lib/machines.md`.

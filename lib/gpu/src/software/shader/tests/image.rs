@@ -1,8 +1,8 @@
 //! Images from a shader: a storage image written, read back, read past its
 //! edge and added to through texel pointers; a float image fetched, sampled
 //! nearest and linear, projectively, gathered and queried through separate
-//! and combined samplers; a depth image compared against; and a
-//! multisampled image's samples counted.
+//! and combined samplers, its size asked past its levels; a depth image
+//! compared against; and a multisampled image's samples counted.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,8 +18,8 @@ use super::f;
 use crate::device_tests::{context, device, memory, over, queue, submit};
 use crate::image_device_tests::image;
 use crate::{
-    Aspects, BindSetEntry, BufferImageCopy, CompareOp, ComputePipelineDesc, Context, Extent3d,
-    Filter, Format, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
+    AddressMode, Aspects, BindSetEntry, BufferImageCopy, CompareOp, ComputePipelineDesc, Context,
+    Extent3d, Filter, Format, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
     ImageViewDesc, LayoutBinding, Origin3d, PushConstants, Resource, SamplerDesc, ViewDimension,
 };
 
@@ -669,6 +669,115 @@ fn a_float_image_is_fetched_sampled_gathered_and_queried() {
     );
     assert_eq!(out[8], 2, "level 1 is 2 wide");
     assert_eq!(out[9], 3, "three levels");
+}
+
+/// A size asked at a level of each lane's own, either side of those its view
+/// has, is nought past them, guarded or not.
+#[test]
+fn a_size_past_a_view_s_levels_is_nought() {
+    const LANES: u32 = 8;
+    let (device, _) = device();
+    let context = context(&device);
+    let desc = square(Format::R32Float, ImageUsage::SAMPLED, 3);
+    let (_memory, picture) = image(&context, &desc);
+    let text = module(
+        "%sampled",
+        "OpDecorate %sampled DescriptorSet 0\nOpDecorate %sampled Binding 1",
+        r"%image_t = OpTypeImage %float 2D 0 0 0 1 Unknown
+%image_ptr = OpTypePointer UniformConstant %image_t
+%sampled = OpVariable %image_ptr UniformConstant
+%itwo = OpConstant %int 2",
+        "%img = OpLoad %image_t %sampled\n%li = OpBitcast %int %lane\n%level = OpISub %int %li %itwo\n%size = OpImageQuerySizeLod %v2uint %img %level\n%across = OpCompositeExtract %uint %size 0\n%down = OpCompositeExtract %uint %size 1\n%high = OpShiftLeftLogical %uint %across %four\n%both = OpBitwiseOr %uint %high %down\n%lx = OpAccessChain %word_ptr %out %zero %lane\nOpStore %lx %both",
+        LANES,
+    );
+    let kind = DescriptorType::SampledImage(
+        shape(Component::Float, ImageFormat::UNKNOWN, false),
+        SampleType::Float,
+    );
+    let admitted = || admit(&text).unwrap_or_else(|r| panic!("{r:?} in\n{text}"));
+    for (base_level, levels) in [(0, 3), (1, 2), (2, 1)] {
+        let whole = plain(Format::R32Float, Aspects::COLOR, levels);
+        let range = ImageRange {
+            base_level,
+            ..whole.range
+        };
+        let seen = view(&context, &picture, &ImageViewDesc { range, ..whole });
+        let asked = |module| {
+            let bound = Bound(kind, alloc::vec![Resource::Image(&seen)]);
+            dispatch_module(&context, module, &[bound], &[], LANES as usize)
+        };
+        let expected: Vec<u32> = (0..LANES)
+            .map(|lane| match lane.checked_sub(2) {
+                Some(level) if level < levels => (4 >> (base_level + level)) * 0x11,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(asked(admitted()), expected, "levels from {base_level}");
+        let guarded = asked(super::guarded(&admitted()));
+        assert_eq!(guarded, expected, "guarded, levels from {base_level}");
+    }
+}
+
+/// A gather each lane moves by an offset of its own, past the least and the
+/// greatest every device takes, is moved by the nearest it does, guarded or not.
+#[test]
+fn a_gather_s_computed_offset_is_held_to_what_every_device_takes() {
+    let (device, _) = device();
+    let context = context(&device);
+    let (_memory, picture) = filled(
+        &context,
+        &square(Format::R32Float, ImageUsage::SAMPLED, 1),
+        Aspects::COLOR,
+        |_, _, x, y| f(small(x + 4 * y)),
+    );
+    let texels = view(
+        &context,
+        &picture,
+        &plain(Format::R32Float, Aspects::COLOR, 1),
+    );
+    let wrapped = SamplerDesc {
+        address: [AddressMode::Repeat; 3],
+        ..nearest()
+    };
+    let wrapped = context.create_sampler(&wrapped).expect("a sampler");
+    let text = module(
+        "%combined",
+        "OpDecorate %combined DescriptorSet 0\nOpDecorate %combined Binding 1",
+        r"%image_t = OpTypeImage %float 2D 0 0 0 1 Unknown
+%si_t = OpTypeSampledImage %image_t
+%si_ptr = OpTypePointer UniformConstant %si_t
+%combined = OpVariable %si_ptr UniformConstant
+%quarter = OpConstant %float 0.25
+%corner = OpConstantComposite %v2float %quarter %quarter
+%eleven = OpConstant %int 11
+%seven = OpConstant %int 7",
+        "%comb = OpLoad %si_t %combined\n%li = OpBitcast %int %lane\n%x = OpISub %int %li %eleven\n%y = OpISub %int %seven %li\n%by = OpCompositeConstruct %v2int %x %y\n%four_of = OpImageGather %v4float %comb %corner %izero Offset %by\n%last = OpCompositeExtract %float %four_of 3\n%bits = OpBitcast %uint %last\n%lx = OpAccessChain %word_ptr %out %zero %lane\nOpStore %lx %bits",
+        16,
+    )
+    .replacen(
+        "OpCapability Shader",
+        "OpCapability Shader\nOpCapability ImageGatherExtended",
+        1,
+    );
+    let kind = DescriptorType::CombinedImageSampler(
+        shape(Component::Float, ImageFormat::UNKNOWN, false),
+        SampleType::Float,
+        SamplerType::NonFiltering,
+    );
+    let gathered = |module| {
+        let bound = Bound(kind, alloc::vec![Resource::ImageSampler(&texels, &wrapped)]);
+        dispatch_module(&context, module, &[bound], &[], 16)
+    };
+    // The texel at (0, 0) moved, about an image of four either way.
+    let expected: Vec<u32> = (0..16)
+        .map(|lane: i32| {
+            let held = |by: i32| u32::try_from(by.clamp(-8, 7).rem_euclid(4)).expect("a texel");
+            f(small(held(lane - 11) + 4 * held(7 - lane)))
+        })
+        .collect();
+    let admitted = || admit(&text).unwrap_or_else(|r| panic!("{r:?} in\n{text}"));
+    assert_eq!(gathered(admitted()), expected);
+    assert_eq!(gathered(super::guarded(&admitted())), expected, "guarded");
 }
 
 const DEPTH_DECLS: &str = r"%image_t = OpTypeImage %float 2D 1 0 0 1 Unknown

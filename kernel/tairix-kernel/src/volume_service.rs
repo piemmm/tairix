@@ -168,6 +168,7 @@ use tairix_kernel_core::fs::{
     VolumeNodes,
 };
 use tairix_kernel_core::fswatch::{ClaimRef, WatchRegistry};
+use tairix_kernel_core::memstats::{cache_budget, MEM_STATS};
 use tairix_kernel_core::sharedreg::kernel_hold;
 use tairix_kernel_core::{
     Attachment, BindsWithin, DriverLock, FilesystemService, Metadata, Mode, Path, SleepLock, Vfs,
@@ -177,11 +178,11 @@ use tairix_kernel_ipc::EndpointId;
 use tairix_kernel_sec::{GroupId, UserId};
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_partition::PartitionBlock;
-use tairix_reclaim::{CacheBudget, MemoryPressure};
+use tairix_reclaim::MemoryPressure;
 use tairix_sync::{OnceCell, SpinLock};
 use tairix_util::fallible::concatenated;
 
-use crate::block_cache::{BlockCache, REMOVABLE_DISK_OWNER};
+use crate::block_cache::{BlockCache, CachedBlocks, REMOVABLE_DISK_OWNER};
 use crate::hwtree_store::HwTreeStore;
 use crate::kernel_fs::KernelFs;
 use crate::served_volume::{Granted, ServedVolume, Window};
@@ -2228,6 +2229,8 @@ struct SharedDevice {
     endpoint: u64,
     /// The one client, shared and serialised, behind the disk cache.
     device: Arc<SharedBlock<BlockCache<BlkClient>>>,
+    /// The blocks that cache holds, reached without waiting for the client.
+    cached: CachedBlocks,
     /// The device's write policy, read once at connect.
     read_only: bool,
     /// The storage medium the device declared at connect, carried onto every
@@ -2288,22 +2291,25 @@ fn connect_device(
     // Every volume on the disk reads through one coherent cache of its
     // recently used blocks, on the device side of the sharing lock, so a
     // filesystem's metadata reads stop costing a device round trip each.
-    let client = BlockCache::for_disk(client, REMOVABLE_DISK_OWNER, wiring.pressure, wiring.audit)
-        .map_err(|err| match err {
-            DriverError::OutOfMemory => ("device_unallocated", Errno::OutOfMemory),
-            fault => ("geometry_unreadable", fault.as_errno()),
-        })?;
-    if let Some(ledger) = client.ledger() {
-        tairix_kernel_core::memstats::MEM_STATS
-            .register_ledger(ledger)
-            .map_err(|_| ("device_unallocated", Errno::OutOfMemory))?;
-    }
+    let client = BlockCache::for_disk(
+        client,
+        REMOVABLE_DISK_OWNER,
+        &MEM_STATS,
+        wiring.pressure,
+        wiring.audit,
+    )
+    .map_err(|err| match err {
+        DriverError::OutOfMemory => ("device_unallocated", Errno::OutOfMemory),
+        fault => ("geometry_unreadable", fault.as_errno()),
+    })?;
+    let cached = client.cached_blocks();
     // Wrapping caches the geometry, so the shared device answers it
     // lock-free; a device whose geometry cannot be read is never wrapped.
     let device = SharedBlock::new(client).map_err(|err| ("geometry_unreadable", err.as_errno()))?;
     Ok(SharedDevice {
         endpoint: request.endpoint,
         device: Arc::try_new(device).map_err(|_| ("device_unallocated", Errno::OutOfMemory))?,
+        cached,
         read_only,
         medium,
         health,
@@ -2402,10 +2408,7 @@ fn seeded_journal<B: Block>(
 ) -> Option<Arc<SpinLock<RetainedWrites>>> {
     let journal = Arc::try_new(SpinLock::new(RetainedWrites::new(
         block_size,
-        // Budget from discovered physical RAM (the growable kernel heap's
-        // bootstrap size is no longer the memory to size a cache against);
-        // falls back to the bootstrap size before RAM is published.
-        CacheBudget::from_backing(tairix_kernel_core::memstats::cache_backing_bytes()),
+        cache_budget(),
     )))
     .ok()?;
     if let Some((lba, len)) =
@@ -4244,9 +4247,10 @@ impl RuntimeVolumeService {
     }
 
     /// Drop what the vanished devices' caches hold, so a removed medium's
-    /// blocks do not outlive it in kernel memory. Only a cache nothing is
-    /// using this instant can be reached without waiting; one that is goes
-    /// with its device at the next attach or detach.
+    /// blocks do not outlive it in kernel memory, whether or not an operation
+    /// is still waiting on the device. A cache being looked into this instant
+    /// is not waited for, and goes with its device at the next attach or
+    /// detach.
     fn release_vanished_cache(&self, endpoint: u64, removal: Removal) {
         // A device at a time, in window order, each reached once the guard is
         // let go: neither a list nor a cache's release runs under it.
@@ -4268,7 +4272,7 @@ impl RuntimeVolumeService {
             };
             past = Some(window);
             if let Some(device) = device {
-                device.device.try_with_device(BlockCache::drop_all);
+                let _ = device.cached.forget_all();
             }
         }
     }

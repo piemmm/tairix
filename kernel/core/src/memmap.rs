@@ -21,7 +21,7 @@
 //! syscalls.
 
 use tairix_abi::{Errno, MapFlags};
-use tairix_kernel_mem::Retire;
+use tairix_kernel_mem::{Retire, PAGE_SIZE};
 
 /// The kernel-side producer of anonymous user memory.
 ///
@@ -76,6 +76,42 @@ pub trait MemMap: Sync {
     /// [`Errno::NotImplemented`].
     fn commit(&self, pages: u64) -> Result<(), Errno>;
 
+    /// Give back what [`MemMap::commit`] took for `pages` pages that were not
+    /// mapped after all.
+    fn uncommit(&self, pages: u64);
+
+    /// Grow a stack down onto the `pages` pages from `base`, highest first,
+    /// telling `backed` of each as it becomes resident, so a mark of how far
+    /// the stack reaches never passes the memory beneath it.
+    ///
+    /// Headroom is taken for all of them before any is mapped, so a stack
+    /// that cannot grow is refused whole. What no page used goes back: that
+    /// of one another resolution backed first, and of all past a refusal.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of [`MemMap::commit`] or [`MemMap::map`]; the pages
+    /// `backed` was told of stay resident.
+    fn grow_down(&self, base: u64, pages: u64, backed: &mut dyn FnMut(u64)) -> Result<(), Errno> {
+        self.commit(pages)?;
+        let mut unused = pages;
+        let grown = (0..pages).rev().try_for_each(|index| {
+            let page = base + index * PAGE_SIZE as u64;
+            match self.map(PAGE_SIZE, MapFlags::FIXED, page) {
+                Ok(_) => unused -= 1,
+                // Already resident, whoever backed it.
+                Err(Errno::AlreadyExists) => {}
+                Err(refused) => return Err(refused),
+            }
+            backed(page);
+            Ok(())
+        });
+        if unused > 0 {
+            self.uncommit(unused);
+        }
+        grown
+    }
+
     /// Map `len` bytes (rounded up to whole pages) of fresh anonymous `RW`
     /// memory into the caller's own address space, returning the base
     /// address of the new region.
@@ -92,7 +128,9 @@ pub trait MemMap: Sync {
     /// # Errors
     ///
     /// Returns [`Errno::OutOfMemory`] when no backing frame (or page-table
-    /// frame) is available — deterministic OOM, never a panic. The default producer ([`NullMemMap`])
+    /// frame) is available — deterministic OOM, never a panic — and
+    /// [`Errno::AlreadyExists`] when a page of it is already resident, as one
+    /// another fault backed first is. The default producer ([`NullMemMap`])
     /// returns [`Errno::NotImplemented`] to mark an inert interface.
     fn map(&self, len: usize, flags: MapFlags, addr_hint: u64) -> Result<u64, Errno>;
 
@@ -144,6 +182,8 @@ impl MemMap for NullMemMap {
     fn commit(&self, _pages: u64) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
+
+    fn uncommit(&self, _pages: u64) {}
 
     fn map(&self, _len: usize, _flags: MapFlags, _addr_hint: u64) -> Result<u64, Errno> {
         Err(Errno::NotImplemented)

@@ -24,9 +24,9 @@ static ALLOCATOR: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Mete
 pub(super) const RAM: u64 = 1 << 30;
 
 /// Every deadline the tests give a submission.
-pub(super) const DEADLINE: Duration64 = Duration64::from_secs(10);
+pub(crate) const DEADLINE: Duration64 = Duration64::from_secs(10);
 
-pub(super) struct Clock(AtomicU64);
+pub(crate) struct Clock(AtomicU64);
 
 impl MonotonicClock for Clock {
     fn now_ns(&self) -> u64 {
@@ -35,7 +35,7 @@ impl MonotonicClock for Clock {
 }
 
 #[derive(Default)]
-pub(super) struct Records(Vec<Record>);
+pub(crate) struct Records(Vec<Record>);
 
 impl Recorder<Record> for Records {
     fn record(&mut self, record: Record) {
@@ -43,15 +43,15 @@ impl Recorder<Record> for Records {
     }
 }
 
-pub(super) struct Rig {
-    pub(super) model: Model,
-    pub(super) clock: Arc<Clock>,
-    pub(super) device: Device,
-    pub(super) engine: Engine<Model, Records>,
+pub(crate) struct Rig {
+    pub(crate) model: Model,
+    pub(crate) clock: Arc<Clock>,
+    pub(crate) device: Device,
+    pub(crate) engine: Engine<Model, Records>,
 }
 
 /// The GPU opened on a model misbehaving as `knobs` say from the start.
-pub(super) fn rig_with(knobs: Knobs) -> Rig {
+pub(crate) fn rig_with(knobs: Knobs) -> Rig {
     let model = Model::new();
     model.set(knobs);
     let clock = Arc::new(Clock(AtomicU64::new(0)));
@@ -77,7 +77,7 @@ pub(super) fn rig() -> Rig {
 impl Rig {
     /// Step the engine as long as something would wake it: a nudge, or the
     /// interrupt it waits on, which a late GPU raises in its own time.
-    pub(super) fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         for _ in 0..10_000 {
             let sent = self.model.counts().nudges;
             self.engine.step();
@@ -97,10 +97,18 @@ impl Rig {
         panic!("the engine never settled");
     }
 
-    pub(super) fn context(&self) -> Context {
+    pub(crate) fn context(&self) -> Context {
         self.device
             .create_context(&ContextDesc::default())
             .expect("a context")
+    }
+
+    /// A job of `context`'s, taken before the engine starts it.
+    pub(crate) fn job(&self, context: &Context) -> Job<V3d<Model>> {
+        let (_memory, buffer) = make_buffer(context, 4096);
+        queue_fill(context, &buffer, 0);
+        let job = self.engine.shared.work.lock().jobs.pop_front();
+        job.expect("queued")
     }
 
     /// Move the clock past every deadline given so far and run the watchdog,
@@ -377,15 +385,15 @@ fn room_to_retire_every_context_is_had_as_each_is_made() {
     assert_eq!(work.retiring.capacity(), room, "never grown as one retired");
 }
 
-/// A context places the largest allocation its limit allows beside its
-/// arena and moves, at limits on and either side of a power of two past what
-/// it keeps, and at limits leaving less than that, in a domain reaching only
-/// what the context asked.
+/// A context places the largest allocation its limit allows beside its arena
+/// and the driver's own programs, at limits on and either side of a power of
+/// two past what it keeps, and at limits leaving less than that, in a domain
+/// reaching only what the context asked.
 #[test]
 fn a_context_places_the_largest_allocation_its_limit_allows() {
     let rig = rig();
     let page = tairix_abi::memory::PAGE_SIZE as u64;
-    let kept = crate::backend::kept_bytes(rig.engine.shared.moves.bytes());
+    let kept = crate::backend::kept_bytes(rig.engine.shared.programs.bytes());
     let mib = 1 << 20;
     let limits = [
         16 * page,
@@ -418,13 +426,13 @@ fn a_context_places_the_largest_allocation_its_limit_allows() {
     }
 }
 
-/// A limit that cannot hold the arena and the moves is refused before the
-/// kernel makes a domain, and one that cannot hold the domain's table beside
-/// them before either is carved, the domain ended at once.
+/// A limit that cannot hold the arena and the driver's own programs is refused
+/// before the kernel makes a domain, and one that cannot hold the domain's
+/// table beside them before either is carved, the domain ended at once.
 #[test]
 fn a_limit_short_of_what_the_device_keeps_is_refused_before_it_is_made() {
     let rig = rig();
-    let carved = u64::from(crate::transfer::ARENA_BYTES) + rig.engine.shared.moves.bytes() as u64;
+    let carved = u64::from(crate::transfer::ARENA_BYTES) + rig.engine.shared.programs.bytes();
     let refused = |limit| {
         rig.device
             .create_context(&ContextDesc {
@@ -1239,7 +1247,7 @@ fn a_gpu_whose_core_holds_no_qpus_does_not_open() {
     assert_eq!(
         opened.err(),
         Some(crate::OpenRefused {
-            step: "gpu: its core states no QPUs",
+            step: "gpu: its core states no QPUs or no VPM",
             reason: DriverError::Unsupported,
         })
     );

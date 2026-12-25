@@ -13,8 +13,10 @@ SMART2 (the VM pressure model and reclaim ordering, now
 `tairix_reclaim::pressure` with the kernel-only half in
 `kernel/mem::pressure`: the shared five-band gauge with hysteresis over
 the frame allocator, the reserve floor, per-band per-class shrink
-targets, the `ramzip` handoff gate, deterministic escalation, and the
-`CachedFs` per-operation enforcement), SMART3 (the ARXFS transform
+targets, the `ramzip` handoff gate, deterministic escalation, the
+`CachedFs` per-operation enforcement, and `kernel/core::reclaim`, which
+takes memory back from a registered cache in use or not), SMART3 (the
+ARXFS transform
 cache: the driver's injected `ClusterCache` seam and the kernel's
 classified, budgeted, pressure-governed, zeroing
 `TransformClusterCache`, installed on both boot volumes), SMART4
@@ -30,7 +32,7 @@ capability-gated System Information queries), SMART10 (the cross-cache integrati
 thrash, and benchmark-evidence suites over one shared gauge), and
 SMART11 (the whole-disk block-level LRU cache,
 `kernel/tairix-kernel::block_cache::BlockCache`: the classified,
-budgeted, pressure-governed, zeroing per-block cache the boot path
+budgeted, pressure-governed, zeroing cache of the disk's pages the boot path
 installs under the block-sharing layer; see
 `docs/src/architecture/memory.md` §7g–§7m for the done-state
 summaries), and SMART5 (the desktop/UI cache: the
@@ -304,8 +306,9 @@ classification gate at construction, write-through, below the secured VFS
 with hysteresis, zeroing every reclaimed buffer, invalidated precisely by
 the volume's single writer (the shared registered driver). Within one boot
 the driver instance is the volume generation (a mount starts an empty
-cache); removable-media generation tokens arrive with the storage
-subsystem that introduces removable volumes. Extended-attribute and
+cache), a removable volume's too: a medium that is taken away or changed
+retracts its device's publication and every volume on it, and what is put in
+its place mounts anew. Extended-attribute and
 content-hash caching land with their consumers.
 
 Rules:
@@ -833,14 +836,16 @@ complete one (`tairix_reclaim::pressure`; see
 `docs/src/architecture/memory.md` section 7h):
 
 - The five-band `MemoryPressure` gauge (the section 3/7 vocabulary) over a
-  `FreeMemorySource` — in production the physical `FrameAllocator`, sampled
-  on the consumers' own operations (no background workers, no tick) — with
+  `FreeMemorySource` — in production the physical `FrameAllocator`, whose
+  reading is what is free and promised to no one, sampled as memory is spent
+  and never on a tick — with
   per-band enter/exit watermarks derived from the backing size
   (hysteresis; the initial fractions follow the `SWAPSWAPSWAP.md` section 6
   shape and are benchmark-tunable constants, never ABI).
 - Reserve preservation: a reserve floor (1/64 of the backing) below which
-  every reading is critical, and `growth_permitted`, which admits cache
-  growth only at normal pressure and never into the reserve. A zero/unknown
+  every reading is critical, and `growth_permitted`, which bounds a cache's
+  growth by the band's own target for its class and never lets it into the
+  reserve. A zero/unknown
   backing reports critical and admits nothing (fail closed). The reserve is
   the kernel's: no kernel-path frame draw takes a frame a user commitment is
   owed, and one drawn on a process's demand — a restored compressed page, a
@@ -857,15 +862,36 @@ complete one (`tairix_reclaim::pressure`; see
 - `CachedFs` enforcement: the gauge is threaded from the boot path into
   every mounted volume's cache; every cache-touching operation applies the
   band's shrink targets before serving (data before metadata, evicted
-  buffers zeroed) and admission is refused outside normal pressure — the
-  driver always keeps serving.
+  buffers zeroed) and bounds admission by them — the driver always keeps
+  serving.
+- Reclaim from outside the cache (`kernel/core::reclaim`): each cache
+  registers its pools with `MemStats::register_cache` — books, budget, and
+  the `CacheCell` its entries lie behind, a leaf lock no driver or device is
+  called under — so its memory can be taken back while it is idle, busy, or
+  waiting on a disk that has stopped answering.
+  - `MemStats::settle_caches` brings every cache down to the band's targets.
+    The reclaimer kthread (`tairix_kernel::reclaim_service`) runs it each
+    time the gauge publishes a band other than normal.
+  - `MemStats::relieved` runs a draw of memory for a process again for as long
+    as it is refused and the caches can make up what it was short of, so
+    `OutOfMemory` means nothing reclaimable could have met it. Every producer
+    of a process's memory draws through it, above the live space's lock.
+  - Any program can ask for memory, so a draw takes only what it is short of
+    (256 KiB at the least), only while frames are short, and only where the
+    caches hold enough to meet it; what goes is shared out over a class's
+    pools by what each holds.
 
 The SMART2 test matrix lands with the stage: pressure-module unit tests
 (watermark ordering, hysteresis, growth per band, reserve/zero-backing
 fail-closed, determinism, class ordering, handoff, escalation, the
 allocator source) and `CachedFs` tests (admission refusal and recovery,
 moderate drain preserving metadata, severe full shrink, forced reclaim
-racing lookup, owner teardown after forced reclaim).
+racing lookup, owner teardown after forced reclaim). Reclaim from outside is
+held by `kernel/core/src/reclaim_tests.rs`, by a test per producer that its
+draw is relieved, by a volume cache and a block cache emptied during every
+driver and device call, and on the live system by the memory soak
+(`tests/integration/memsoak_qemu_aarch64`), which fills the caches and then
+reserves more than is free.
 
 ### SMART3 - Filesystem metadata and transformation caches
 
@@ -903,8 +929,7 @@ Status: **done** for every part with a current in-tree consumer
   (`plans/OPEN-DEFECTS.md` D993).
 - Within one boot the driver instance is the volume generation (mount
   starts empty; every mutation is seen by the one registered writer),
-  matching section 6.1; removable-media generation tokens still arrive
-  with the storage subsystem that introduces removable volumes. Keys
+  matching section 6.1. Keys
   are physical-run identities on the mounted volume, never
   discovery-order device names. Permissions are untouched: the cache
   sits below the driver's API and the secured VFS still checks every
@@ -1468,14 +1493,13 @@ What now holds:
 Scope decisions recorded:
 
 - A dedicated QEMU pressure-band vertical is not built: the gauge's
-  band arithmetic is pure and host-proven, and the frame allocator it
-  samples is already exercised by the existing
-  `tests/integration/memsoak_qemu_aarch64` soak.
-- Removable-media generation and multi-seat/desktop rows of the
-  section 13 matrix stay with their owning staged/shelved stages
-  (removable media has no kernel subsystem yet; SMART5–SMART8 are
-  shelved); the multi-user authorization rows are held by the
-  per-cache suites (authorisation-sensitive reuse in `CachedFs`,
+  band arithmetic is pure and host-proven, and the live reclaim path is held
+  by the `tests/integration/memsoak_qemu_aarch64` soak's last phase (SMART2).
+- The desktop rows of the section 13 matrix are SMART5's. The removable-media
+  generation row is held by the changed-medium scenario of
+  `kernel/tairix-kernel/src/volume_service_tests.rs`, which reads a second disc
+  through the endpoint of the first, and the multi-user authorization rows by
+  the per-cache suites (authorisation-sensitive reuse in `CachedFs`,
   hit/miss-identical decisions in `LaunchCache`).
 
 ### SMART11 - Whole-disk block-level LRU cache
@@ -1485,37 +1509,42 @@ filesystem block-level cache the section 6.1 model implies below the
 volume layer, subject to the same pressure-integration reclaim
 ordering as every other class:
 
-- `kernel/tairix-kernel::block_cache::BlockCache` wraps the one
-  brought-up boot disk **below** the block-sharing layer
+- `kernel/tairix-kernel::block_cache::BlockCache` wraps each disk
+  **below** the block-sharing layer
   (`shared_block::SharedBlock`), on the device side of its sleep
-  lock, so every window onto the disk — the `/System` driver-store
-  window, the root-unlock window, and the writable-root
-  window — reads through one coherent per-block LRU cache and every
+  lock, so every window onto the disk — on the boot disk the `/System`
+  driver-store window, the root-unlock window, and the writable-root
+  window, on a removable one each volume's — reads through one coherent LRU
+  cache and every
   mutation any window issues is observed serialised. Installed by the
   shared `finish_unlock` boot tail (both the virtio-blk and EMMC2
-  bring-ups), threaded the same gauge and audit sink as the volume
-  caches.
+  bring-ups) and by the volume service as it connects a removable disk,
+  threaded the same gauge and audit sink as the volume caches.
+- Kept in pages of the disk, each a page of memory and one index entry with a
+  note of which of its blocks have been read, so what it gives up is memory the
+  machine has again: a cached 512-byte block in an allocation of its own was had
+  back only with every other small allocation around it.
 - Classified through the SMART1 gate as `CleanFileData` (cheap to
-  rebuild — one bounded device read), owned by the
-  `boot_block_device` kernel subsystem, treated as user data (the
+  rebuild — one bounded device read), owned by its disk's kernel subsystem
+  (`boot_block_device` or `removable_block_device`), treated as user data (the
   disk carries the user volume), source-mutation
-  invalidated, droppable; a refusal — or a device block size the
-  per-block entry model cannot bound — poisons the cache from birth
+  invalidated, droppable; a refusal — or a block size no device may
+  present — poisons the cache from birth
   and every operation passes straight through (fail closed).
 - Pressure-enforced per operation under the SMART2 gauge: shrunk to
   the low watermark at mild pressure, drained to zero from moderate
-  on (before any `ramzip` handoff, matching section 7), growth only
-  at normal pressure outside the reserve, LRU eviction to the low
-  watermark on a full budget (hysteresis).
-- Coherence: a successful write refreshes cached copies in place
-  (admitting nothing new), a failed write invalidates its range (the
+  on (before any `ramzip` handoff, matching section 7), growth bounded
+  by the same targets and kept out of the reserve, LRU eviction to the
+  low watermark on a full budget (hysteresis).
+- Coherence: a successful write brings the cached pages it covers up to date
+  (admitting no new one), a failed write invalidates its range (the
   device state is unknown), and a discard invalidates its range.
 - Request size is not an admission rule: a filesystem that coalesces
   its reads into whole contiguous runs is exactly the caller whose
   repeats must be served from RAM, so a wide read is retained like any
   other. Only a request wider than the low watermark the cache evicts
-  down to — one it could not hold without evicting itself, a single
-  block always fitting — streams through uncached. The bound follows
+  down to — one it could not hold without evicting itself — streams
+  through uncached. The bound follows
   the machine's memory, never a hand-picked length.
 - Sequential readahead: the filesystem's per-block content path
   reads a file one `data_capacity()` block per iteration, so a cold
@@ -1539,9 +1568,9 @@ ordering as every other class:
   refused under pressure falls back to the exact read. Admission of
   the prefetched blocks still passes the SMART2 pressure/budget gate.
 - Secret hygiene: `BufferClass::Sensitive` reads and writes bypass
-  the cache entirely *and* evict any cached copy of their range, so
+  the cache entirely *and* erase any cached copy of their range, so
   no key-slot or credential-bearing block is ever retained; every
-  released buffer is volatilely wiped.
+  released page is volatilely wiped.
 - Observability rides SMART9 unchanged: cache label `block`, the
   split payload/metadata ledger, and the one-shot 2000/2001 audit
   events.
@@ -1570,22 +1599,18 @@ audit reporting, silence in normal operation, and wipe-in-place.
 
 Scope decisions recorded:
 
-- The cache is installed on the one persistent shared boot disk (the
-  only whole-disk device the kernel keeps mounted today); additional
-  disks receive the same wrap when the storage subsystem that
-  introduces them lands.
-- Removable-media generation tokens stay with the storage subsystem
-  that introduces removable volumes (section 6.1): within one boot
-  the wrapped device instance is the generation, and the cache dies
-  with it.
+- A cache belongs to one connection to a device, bound to one publication of
+  its medium, which is its generation: nothing cached of a removable disk is
+  served for another put in its place. The blocks of one taken away are let go
+  as it vanishes, whether or not an operation still waits on it.
 
 ---
 
 ## 13. Required test matrix summary
 
 The completed feature must include tests for the implemented and staged
-stages. The `UI and desktop cache`, `reliability and background cache`,
-and `predictive cache` blocks below belong to the shelved SMART5–SMART8
+stages. The `reliability and background cache`
+and `predictive cache` blocks below belong to the shelved SMART6–SMART8
 stages and apply only if those stages are ever un-shelved:
 
 ```text
@@ -1680,10 +1705,9 @@ Implementation is incomplete without performance evidence for any policy choice
 that affects thresholds, budgets, reclaim order, cache retention, or foreground
 latency.
 
-Required benchmark areas (the desktop asset render, background
-validation, and predictive prefetch entries belong to the shelved
-SMART5–SMART8 stages and apply only if those stages are ever
-un-shelved):
+Required benchmark areas (the background validation and predictive prefetch
+entries belong to the shelved SMART6–SMART8 stages and apply only if those
+stages are ever un-shelved):
 
 - cache lookup latency by class;
 - cache insert and invalidation cost by class;

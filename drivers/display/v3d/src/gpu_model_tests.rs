@@ -2,12 +2,29 @@
 //! each knob misbehaving as it says, so an engine test passing on the model
 //! proves what it claims.
 
+use tairix_gpu::testing::draw::{Drawn, Scene, SceneDraw, ScenePass};
+use tairix_gpu::{
+    Blend, BlendFactor, BlendOp, ClearValue, ColourTarget, CompareOp, DepthStencilState, Format,
+    Load,
+};
+
 use super::*;
-use crate::csd::{count_config, program_config};
-use crate::engine::{clean_caches, invalidate, kick_binning, kick_dispatch};
+use crate::cl::shader::{Asked, ShaderRecord, SHADER_RECORD_WORDS};
+use crate::cl::{
+    ClipperXy, Configuration, DepthDirection, GenericTileList, RenderConfig, Rendering,
+    ShaderState, Stages, MAX_PACKET_BYTES, WRITER_BYTES,
+};
+use crate::compile::tests::admitted_text;
+use crate::csd::count_config;
+use crate::engine::tests::{rig_with, Rig, DEADLINE};
+use crate::engine::{arena_tiles, clean_caches, invalidate, kick_binning, kick_dispatch};
+use crate::frame::{CHUNK_BYTES, TEXEL_BYTES};
+use crate::lists::{Lists, Span};
+use crate::program::{Threads, PROPAGATES_NANS};
+use crate::scene_tests::{covered, replacing, whole};
 use crate::transfer::{
-    write_lists, Lists, Source, TransferFrame, ARENA_BYTES, LISTS_BYTES, LISTS_OFFSET,
-    OVERFLOW_BYTES, TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET, TILE_STATE_OFFSET,
+    write_lists, Source, TransferFrame, ARENA_BYTES, LISTS_OFFSET, OVERFLOW_BYTES,
+    TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET, TILE_STATE_OFFSET,
 };
 
 /// The bytes a bench's fill covers: one row of texels.
@@ -16,6 +33,17 @@ const FILLED: usize = 4096;
 /// A device address no carve of a bench's domain holds: its carves lie at
 /// the top of its reach.
 const NOWHERE: u32 = 0x1000;
+
+/// The word starting a program there.
+fn from_nowhere() -> u32 {
+    ProgramWord {
+        code: NOWHERE,
+        threads: Threads::Four,
+        single_segment: false,
+    }
+    .bits()
+    .expect("an instruction's boundary")
+}
 
 /// A GPU out of reset with a context's domain current, the context's arena
 /// and a page to fill carved into it.
@@ -54,12 +82,7 @@ impl Bench {
     fn lists(&self, dst: u32, word: u32) -> Lists {
         let texels = u32::try_from(FILLED).expect("small") / TEXEL_BYTES;
         let frame = TransferFrame::new(texels, 1, dst, Source::Word(word)).expect("a frame");
-        let mut out = [0; LISTS_BYTES as usize];
-        let lists = write_lists(&frame, self.arena.address(), &mut out).expect("lists");
-        self.arena
-            .write(LISTS_OFFSET as usize, &out[..lists.len])
-            .expect("written");
-        lists
+        write_lists(&frame, &self.arena, &mut [0; WRITER_BYTES]).expect("written")
     }
 
     /// Render `lists`' frame, the caches invalidated first.
@@ -73,11 +96,17 @@ impl Bench {
             .expect("rendering");
     }
 
+    /// Start binning `lists`' frame into the arena's tile memory.
+    fn bin(&mut self, lists: Lists) {
+        let tiles = arena_tiles(self.arena.address()).expect("within reach");
+        kick_binning(&mut self.windows, tiles, lists.bin).expect("binning");
+    }
+
     /// Bin and render a fill of `word` over the target back to back, as the
     /// engine does on a GPU answering each job at once.
     fn fill(&mut self, word: u32) {
         let lists = self.lists(self.target.address(), word);
-        kick_binning(&mut self.windows, self.arena.address(), lists).expect("binning");
+        self.bin(lists);
         self.render(lists);
     }
 
@@ -204,7 +233,7 @@ fn a_list_of_what_no_packet_encodes_is_a_breach() {
         bin: (start, start + 64),
         ..Lists::default()
     };
-    kick_binning(&mut bench.windows, start, lists).expect("binning");
+    bench.bin(lists);
     assert_eq!(bench.model.breaches(), [Breach::List]);
 }
 
@@ -220,7 +249,7 @@ fn a_rendering_over_no_binning_is_a_breach() {
 fn an_access_no_carve_holds_is_a_breach() {
     let mut bench = bench();
     let lists = bench.lists(NOWHERE, 1);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     bench.render(lists);
     assert!(bench.model.breaches().contains(&Breach::Unreached));
     assert!(bench.target_holds(0), "nothing else written");
@@ -240,7 +269,7 @@ fn a_binner_short_of_tile_memory_or_given_a_pool_it_cannot_reach_is_a_breach() {
         ..Knobs::default()
     });
     let lists = pooled.lists(pooled.target.address(), 1);
-    kick_binning(&mut pooled.windows, pooled.arena.address(), lists).expect("binning");
+    pooled.bin(lists);
     assert_eq!(pooled.status() & regs::INT_OUTOMEM, regs::INT_OUTOMEM);
     pooled.give_pool(NOWHERE);
     assert_eq!(pooled.model.breaches(), [Breach::TileMemory]);
@@ -259,7 +288,7 @@ fn a_binning_started_holding_an_earlier_binning_s_pool_is_a_breach() {
             ..Knobs::default()
         });
         let lists = bench.lists(bench.target.address(), 2);
-        kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+        bench.bin(lists);
         bench.model.deliver();
         bench
             .windows
@@ -286,7 +315,7 @@ fn a_binning_started_holding_an_earlier_binning_s_pool_is_a_breach() {
         bench.model.deliver();
         assert_eq!(bench.model.breaches(), [Breach::StalePool], "late: {late}");
 
-        kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+        bench.bin(lists);
         bench.model.deliver();
         assert_eq!(bench.model.breaches(), [Breach::StalePool], "late: {late}");
     }
@@ -450,7 +479,7 @@ fn a_late_gpu_runs_each_job_only_once_delivered() {
         ..Knobs::default()
     });
     let lists = bench.lists(bench.target.address(), 3);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     assert_eq!(bench.status() & regs::INT_SERVED, 0, "not yet binned");
     assert!(!bench.model.raised());
     assert!(bench.model.deliver());
@@ -500,7 +529,7 @@ fn a_late_gpu_s_binner_and_dispatcher_queue_apart() {
         ..Knobs::default()
     });
     let lists = bench.lists(bench.target.address(), 3);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     kick_dispatch(&mut bench.windows, one_workgroup_from_nowhere()).expect("kicked");
     assert_eq!(bench.model.breaches(), [], "nothing run yet");
     assert!(bench.model.deliver());
@@ -537,13 +566,14 @@ fn a_late_binner_resumes_with_its_pool_only_once_delivered() {
         out_of_memory: 1,
         ..Knobs::default()
     });
+    let past = OVERFLOW_BYTES as usize + LIST_PREFETCH_BYTES;
     let pool = bench
         .model
-        .carve(&bench.domain, OVERFLOW_BYTES as usize, DmaAccess::ReadWrite)
+        .carve(&bench.domain, past, DmaAccess::ReadWrite)
         .expect("a pool");
     bench.give_pool(pool.address());
     let lists = bench.lists(bench.target.address(), 3);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     assert!(bench.model.deliver());
     assert_eq!(bench.status() & regs::INT_SERVED, regs::INT_OUTOMEM);
     bench
@@ -592,7 +622,7 @@ fn a_carve_of_the_current_domain_let_go_while_the_gpu_runs_is_a_breach() {
             .carve(&bench.domain, FILLED, DmaAccess::ReadWrite)
             .expect("memory");
         let lists = bench.lists(bench.target.address(), 1);
-        kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+        bench.bin(lists);
         drop(elsewhere);
         assert_eq!(bench.model.breaches(), [], "{knobs:?}: another domain's");
         drop(spare);
@@ -611,7 +641,7 @@ fn a_carve_of_the_current_domain_let_go_while_the_gpu_runs_is_a_breach() {
         .carve(&bench.domain, FILLED, DmaAccess::ReadWrite)
         .expect("memory");
     let lists = bench.lists(bench.target.address(), 1);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     assert!(bench.model.deliver());
     drop(spare);
     assert_eq!(bench.model.breaches(), [], "run all it was given");
@@ -650,7 +680,7 @@ fn a_binning_given_its_pool_with_its_traffic_stopped_never_resumes() {
         ..Knobs::default()
     });
     let lists = bench.lists(bench.target.address(), 3);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     assert_eq!(bench.status() & regs::INT_SERVED, regs::INT_OUTOMEM);
     bench
         .windows
@@ -675,7 +705,7 @@ fn a_hung_job_is_never_answered() {
         ..Knobs::default()
     });
     let lists = bench.lists(bench.target.address(), 2);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     assert!(!bench.model.deliver());
     assert_eq!(bench.status() & regs::INT_SERVED, 0);
 }
@@ -688,7 +718,7 @@ fn a_binning_asks_for_its_pool_as_often_as_told() {
         ..Knobs::default()
     });
     let lists = bench.lists(bench.target.address(), 5);
-    kick_binning(&mut bench.windows, bench.arena.address(), lists).expect("binning");
+    bench.bin(lists);
     let pool = bench.arena.address() + crate::transfer::OVERFLOW_OFFSET;
     for ask in 0..2 {
         assert_eq!(
@@ -839,9 +869,12 @@ impl Bench {
         invalidate(&mut self.windows).expect("invalidated");
         let mut state = self.model.state.lock();
         state.kick();
-        Qpus { state: &mut state }
-            .store(address, word)
-            .expect("reached");
+        Qpus {
+            state: &mut state,
+            tile: None,
+        }
+        .store(address, word)
+        .expect("reached");
     }
 }
 
@@ -858,7 +891,7 @@ fn a_compute_job_configured_as_the_driver_never_configures_one_is_a_breach() {
         count_config(1),
         packing.config(),
         0,
-        program_config(NOWHERE, Threads::Four, false),
+        from_nowhere(),
         NOWHERE,
     ];
     let breakings: [fn(&mut [u32; 7]); 5] = [
@@ -943,7 +976,7 @@ fn one_workgroup_from_nowhere() -> [u32; 7] {
         count_config(1),
         Packing::of(1).expect("packed").config(),
         0,
-        program_config(NOWHERE, Threads::Four, false),
+        from_nowhere(),
         NOWHERE,
     ]
 }
@@ -964,12 +997,8 @@ fn a_tmu_store_to_memory_the_gpu_only_reads_is_dropped_as_a_breach() {
     code.read(0, &mut word).expect("read");
     assert_eq!(word, [0; 4], "dropped");
     let state = bench.model.state.lock();
-    let base = u64::from(bench.target.address());
-    assert!(state.tmu_dirty.iter().any(|&(_, at)| at == base));
-    assert!(!state
-        .tmu_dirty
-        .iter()
-        .any(|&(_, at)| at == u64::from(code.address())));
+    let dirty = |carve: &ModelCarve| state.dirty((carve.domain, carve.address.into()), 0, 4);
+    assert!(dirty(&bench.target) && !dirty(&code));
 }
 
 /// The L2T dropped while it holds what the TMU wrote loses it, a breach;
@@ -1018,24 +1047,26 @@ fn a_nudge_wakes_an_engine_parked_on_the_model_and_one_given_answers_at_once() {
 }
 
 /// What the TMU wrote, reached by the CPU or the control list executor before
-/// the caches are cleaned, is a breach each time; cleaned, it is not.
+/// the caches are cleaned, is a breach each time, a line at a time; cleaned,
+/// it is not.
 #[test]
 fn memory_the_tmu_wrote_reached_before_a_clean_is_a_breach() {
     let mut bench = bench();
     bench.tmu_store(bench.target.address(), 9);
     let mut word = [0u8; 4];
+    bench
+        .target
+        .read(LINE_BYTES as usize, &mut word)
+        .expect("read");
+    assert_eq!(bench.model.breaches(), [], "a line it did not write");
     bench.target.read(0, &mut word).expect("read");
     assert_eq!(
         bench.model.breaches(),
         [Breach::Uncleaned],
         "the CPU's read"
     );
-    let held = bench
-        .model
-        .state
-        .lock()
-        .read_bytes(Some(bench.target.address()), 4);
-    assert_eq!(held, Some(9u32.to_le_bytes().to_vec()));
+    let held = bench.model.state.lock().bytes_at(bench.target.address(), 4);
+    assert_eq!(held, Ok(9u32.to_le_bytes().to_vec()));
     assert_eq!(
         bench.model.breaches(),
         [Breach::Uncleaned, Breach::Uncleaned],
@@ -1045,4 +1076,413 @@ fn memory_the_tmu_wrote_reached_before_a_clean_is_a_breach() {
     bench.target.read(0, &mut word).expect("read");
     assert_eq!(u32::from_le_bytes(word), 9);
     assert_eq!(bench.model.breaches().len(), 2, "none once cleaned");
+}
+
+/// The binner reports what it was given and did not take: a frame binning
+/// nothing takes its tiles' first blocks, a chunk at a time.
+#[test]
+fn the_binner_reports_the_bytes_it_was_given_and_left() {
+    let mut bench = bench();
+    bench.fill(7);
+    let left = TILE_ALLOC_BYTES - CHUNK_BYTES;
+    assert_eq!(bench.model.register(regs::PTB_BPCS), left);
+    bench.model.set(Knobs {
+        out_of_memory: 1,
+        ..Knobs::default()
+    });
+    let lists = bench.lists(bench.target.address(), 7);
+    bench.bin(lists);
+    bench.give_pool(bench.arena.address() + crate::transfer::OVERFLOW_OFFSET);
+    let left = left + OVERFLOW_BYTES;
+    assert_eq!(bench.model.register(regs::PTB_BPCS), left);
+    assert_eq!(bench.model.breaches(), []);
+}
+
+/// The executor fetches past the end of every list it runs, so one ending its
+/// memory is a breach, as is memory for tiles' lists ending its own.
+#[test]
+fn a_list_with_nothing_past_it_to_fetch_is_a_breach() {
+    let lists_at_the_end = |past: usize| {
+        let mut bench = bench();
+        let lists = bench.lists(bench.target.address(), 1);
+        let (start, end) = lists.bin;
+        let mut list = vec![0; (end - start) as usize];
+        let from = (start - bench.arena.address()) as usize;
+        bench.arena.read(from, &mut list).expect("read");
+        let carve = bench
+            .model
+            .carve(&bench.domain, list.len() + past, DmaAccess::Read)
+            .expect("memory");
+        carve.write(0, &list).expect("written");
+        let start = carve.address();
+        let bin = (start, start + (end - lists.bin.0));
+        bench.bin(Lists { bin, ..lists });
+        bench.model.breaches()
+    };
+    assert_eq!(lists_at_the_end(LIST_PREFETCH_BYTES), []);
+    assert_eq!(
+        lists_at_the_end(LIST_PREFETCH_BYTES - 4),
+        [Breach::Unreached]
+    );
+
+    let mut bench = bench();
+    let short = bench
+        .model
+        .carve(
+            &bench.domain,
+            TILE_ALLOC_BYTES as usize,
+            DmaAccess::ReadWrite,
+        )
+        .expect("memory");
+    let tiles = crate::kept::TileMemory {
+        lists: short.address(),
+        ..arena_tiles(bench.arena.address()).expect("within reach")
+    };
+    let lists = bench.lists(bench.target.address(), 1);
+    kick_binning(&mut bench.windows, tiles, lists.bin).expect("binning");
+    assert_eq!(bench.model.breaches(), [Breach::TileMemory]);
+}
+
+/// A flat fragment stage, its colour what its target blends.
+const PAINTED: &str = r#"OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %colour
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %colour Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%po4 = OpTypePointer Output %v4
+%colour = OpVariable %po4 Output
+%half = OpConstant %float 0.5
+%shade = OpConstantComposite %v4 %half %half %half %half
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpStore %colour %shade
+OpReturn
+OpFunctionEnd
+"#;
+
+/// A frame the driver wrote and binned nothing of yet: a triangle over a
+/// tile, blended into what its target held and nearer than a depth cleared,
+/// so every part of it is read by something.
+struct Written {
+    rig: Rig,
+    _drawn: Drawn<'static>,
+}
+
+/// Where the binner's work and the renderer's are queued.
+const BINNER: usize = 0;
+const RENDERER: usize = 1;
+
+impl Written {
+    fn new() -> Self {
+        const OVER: Blend = Blend {
+            source_color: BlendFactor::SourceAlpha,
+            destination_color: BlendFactor::OneMinusSourceAlpha,
+            color: BlendOp::Add,
+            source_alpha: BlendFactor::One,
+            destination_alpha: BlendFactor::OneMinusSourceAlpha,
+            alpha: BlendOp::Add,
+        };
+        const TARGETS: [ColourTarget; 1] = [ColourTarget {
+            blend: Some(OVER),
+            ..replacing(Format::Rgba8Unorm)
+        }];
+        const FAR: Load = Load::Clear(ClearValue::DepthStencil {
+            depth: 1.0,
+            stencil: 0,
+        });
+        let extent = [32, 32];
+        let mut rig = rig_with(Knobs {
+            late: true,
+            ..Knobs::default()
+        });
+        let context = rig.context();
+        let scene = Scene {
+            extent,
+            samples: 1,
+            colour: &[(Format::Rgba8Unorm, false)],
+            depth_stencil: Some(Format::Depth32Float),
+            passes: vec![ScenePass {
+                loads: &[Load::Keep],
+                depth_load: FAR,
+                stencil_load: FAR,
+                area: whole(extent),
+                resolves: true,
+                draws: vec![SceneDraw {
+                    depth_stencil: Some(DepthStencilState {
+                        format: Format::Depth32Float,
+                        depth_compare: CompareOp::Less,
+                        depth_write: true,
+                        stencil: None,
+                    }),
+                    ..covered(admitted_text(PAINTED), &[], extent, &TARGETS)
+                }],
+            }],
+        };
+        let drawn = scene.draw(&context, DEADLINE).expect("submitted");
+        rig.engine.step();
+        assert_eq!(rig.model.breaches(), []);
+        Self { rig, _drawn: drawn }
+    }
+
+    /// The list on `queue`, its packets as `edit` leaves them.
+    fn edit(&mut self, queue: usize, edit: impl FnOnce(&mut Vec<Packet>)) {
+        let mut state = self.rig.model.state.lock();
+        let list = match state.queued[queue].as_ref().expect("queued") {
+            Kicked::Bin { list, .. } | Kicked::Render { list, .. } => *list,
+            _ => panic!("no list"),
+        };
+        let edited = state.rewrite(list, edit);
+        match state.queued[queue].as_mut().expect("queued") {
+            Kicked::Bin { list, .. } | Kicked::Render { list, .. } => *list = edited,
+            _ => panic!("no list"),
+        }
+    }
+
+    /// The list each tile runs, its packets as `edit` leaves them.
+    fn edit_tile(&mut self, edit: impl FnOnce(&mut Vec<Packet>)) {
+        let mut each = None;
+        self.edit(RENDERER, |packets| {
+            each = packets.iter().find_map(|packet| match packet {
+                Packet::GenericTileList(list) => Some(*list),
+                _ => None,
+            });
+        });
+        let GenericTileList { start, end } = each.expect("a tile's list");
+        let edited = self.rig.model.state.lock().rewrite((start, end), edit);
+        self.edit(RENDERER, |packets| {
+            for packet in packets {
+                if let Packet::GenericTileList(list) = packet {
+                    (list.start, list.end) = edited;
+                }
+            }
+        });
+    }
+
+    /// The shader record its draw names, as `edit` leaves it.
+    fn edit_record(&mut self, edit: impl FnOnce(&mut ShaderRecord)) {
+        let mut at = None;
+        self.edit(BINNER, |packets| {
+            at = packets.iter().find_map(|packet| match packet {
+                Packet::ShaderState(ShaderState(at)) => Some(*at),
+                _ => None,
+            });
+        });
+        let at = at.expect("a record");
+        let mut state = self.rig.model.state.lock();
+        let bytes = state
+            .bytes_at(at, SHADER_RECORD_WORDS as u64 * 4)
+            .expect("held");
+        let mut words = [0; SHADER_RECORD_WORDS];
+        for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        let mut record = ShaderRecord::unpack(words).expect("a record");
+        edit(&mut record);
+        let words = record.pack().expect("packed");
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        state.put(at, &bytes);
+    }
+
+    /// Bin it, answering once it waits to be rendered.
+    fn bin(&mut self) {
+        assert!(self.rig.model.deliver());
+        self.rig.engine.step();
+    }
+
+    /// The rules running the rest of it breaks.
+    fn breaches(mut self) -> Vec<Breach> {
+        self.rig.settle();
+        self.rig.model.breaches()
+    }
+}
+
+impl State {
+    /// `bytes` written over what lies at `at`.
+    fn put(&mut self, at: Address, bytes: &[u8]) {
+        let reached = self.reach(at, bytes.len() as u64).expect("held");
+        reached.bytes.lock()[reached.at..reached.at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The list `list` rewritten where it lies, no longer than it was.
+    fn rewrite(&mut self, list: Span, edit: impl FnOnce(&mut Vec<Packet>)) -> Span {
+        let (start, end) = list;
+        let mut packets = self.packets(start, end).expect("a list");
+        edit(&mut packets);
+        let mut bytes = Vec::new();
+        for packet in packets {
+            let mut out = [0; MAX_PACKET_BYTES];
+            let len = packet.encode(&mut out).expect("encoded");
+            bytes.extend_from_slice(&out[..len]);
+        }
+        let len = u32::try_from(bytes.len()).expect("short");
+        assert!(len <= end - start, "no longer than it was");
+        self.put(start, &bytes);
+        (start, start + len)
+    }
+}
+
+#[test]
+fn a_frame_written_and_left_alone_breaks_nothing() {
+    let mut frame = Written::new();
+    frame.edit(BINNER, |_| {});
+    frame.edit_record(|_| {});
+    frame.bin();
+    frame.edit_tile(|_| {});
+    assert_eq!(frame.breaches(), []);
+}
+
+/// Everything a draw reads must be stated for it: each of a list's packets
+/// left out in turn is missed, but those of what the draw has none of.
+#[test]
+fn a_draw_reading_what_no_packet_stated_is_a_breach() {
+    let mut stating = Vec::new();
+    Written::new().edit(BINNER, |packets| {
+        stating.extend((4..packets.len() - 2).filter(|&at| {
+            // A triangle filled reads no line's width or point's size.
+            !matches!(packets[at], Packet::LineWidth(_) | Packet::PointSize(_))
+        }));
+    });
+    assert!(stating.len() > 12, "{stating:?}");
+    for at in stating {
+        let mut frame = Written::new();
+        let mut left_out = None;
+        frame.edit(BINNER, |packets| left_out = Some(packets.remove(at)));
+        assert_eq!(frame.breaches(), [Breach::Unstated], "{left_out:?}");
+    }
+}
+
+/// A change to a shader record, and what it makes of it.
+type Edit = (&'static str, fn(&mut ShaderRecord));
+
+/// A shader record asking for what its draw or the VPM does not give is a
+/// breach.
+#[test]
+fn a_record_no_draw_of_the_driver_s_has_is_a_breach() {
+    let edits: [Edit; 4] = [
+        ("more varyings than there are", |record| {
+            record.varyings = 65;
+        }),
+        ("a point's size of a triangle", |record| {
+            record.asked = record.asked.with(Asked::POINT_SIZE);
+        }),
+        ("late tests with no depth", |record| {
+            record.asked = record.asked.with(Asked::LATE_TESTS);
+        }),
+        ("batches past half the VPM", |record| {
+            record.coordinate.sectors = 14;
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut frame = Written::new();
+        frame.edit_record(edit);
+        assert_eq!(frame.breaches(), [Breach::Record], "{what}");
+    }
+}
+
+/// A vertex stage putting a vertex otherwise than its viewport does, or
+/// leaving a row the hardware reads unwritten, is a breach.
+#[test]
+fn a_vertex_put_otherwise_than_its_viewport_does_is_a_breach() {
+    let mut moved = Written::new();
+    moved.edit(BINNER, |packets| {
+        for packet in packets {
+            if let Packet::ClipperXy(ClipperXy { half_width, .. }) = packet {
+                *half_width *= 2.0;
+            }
+        }
+    });
+    assert_eq!(moved.breaches(), [Breach::Vertex]);
+
+    let mut unwritten = Written::new();
+    unwritten.edit_record(|record| record.coordinate.stage = record.vertex.stage);
+    assert_eq!(unwritten.breaches(), [Breach::Vertex]);
+
+    // Half its viewport's width, in the vertex stage's stream alone.
+    let mut apart = Written::new();
+    let mut stream = 0;
+    apart.edit_record(|record| stream = record.vertex.stage.uniforms);
+    apart.bin();
+    {
+        let mut state = apart.rig.model.state.lock();
+        let words = state.bytes_at(stream, 64).expect("held");
+        let half = 4096.0f32.to_bits().to_le_bytes();
+        let at = words.chunks(4).position(|word| word == half);
+        let at = stream + 4 * u32::try_from(at.expect("a width")).expect("near");
+        state.put(at, &2048.0f32.to_bits().to_le_bytes());
+    }
+    assert_eq!(apart.breaches(), [Breach::Vertex]);
+}
+
+/// A fragment program that writes no depth its record says tests its samples
+/// is a breach.
+#[test]
+fn a_fragment_tested_otherwise_than_its_record_says_is_a_breach() {
+    let mut frame = Written::new();
+    frame.edit_record(|record| {
+        record.asked = record
+            .asked
+            .with(Asked::WRITES_DEPTH)
+            .with(Asked::LATE_TESTS);
+    });
+    assert_eq!(frame.breaches(), [Breach::Fragment]);
+}
+
+/// A depth tested against, or a target blended into and stored, holding what a
+/// tile before it left there is a breach each time.
+#[test]
+fn a_tile_buffer_read_or_stored_stale_is_a_breach() {
+    let stale = |unloaded: bool| {
+        let mut frame = Written::new();
+        frame.bin();
+        frame.edit(RENDERER, |packets| {
+            packets.retain(|packet| *packet != Packet::ClearTileBuffers);
+        });
+        if unloaded {
+            frame.edit_tile(|packets| packets.retain(|packet| !matches!(packet, Packet::Load(_))));
+        }
+        let breaches = frame.breaches();
+        assert!(breaches.iter().all(|breach| *breach == Breach::Tile));
+        breaches.len()
+    };
+    let depths = stale(false);
+    assert!(depths > 0);
+    assert!(stale(true) > depths, "and its target's");
+}
+
+/// The early depth buffer used in a frame that has none, taking depths of a
+/// draw it is not used for, or going the way that hides what passes, is a
+/// breach.
+#[test]
+fn an_early_depth_buffer_hiding_what_the_tests_pass_is_a_breach() {
+    for early in [None, Some(DepthDirection::Greater)] {
+        let mut frame = Written::new();
+        frame.bin();
+        frame.edit(RENDERER, |packets| {
+            for packet in packets {
+                if let Packet::RenderConfig(RenderConfig::Frame(Rendering {
+                    early_depth, ..
+                })) = packet
+                {
+                    *early_depth = early;
+                }
+            }
+        });
+        let breaches = frame.breaches();
+        assert!(!breaches.is_empty(), "{early:?}");
+        let hides = |breach: &Breach| *breach == Breach::EarlyDepth;
+        assert!(breaches.iter().all(hides), "{early:?}: {breaches:?}");
+    }
+    let mut frame = Written::new();
+    frame.edit(BINNER, |packets| {
+        for packet in packets {
+            if let Packet::Configuration(Configuration { stages, .. }) = packet {
+                *stages = stages.without(Stages::EARLY_DEPTH);
+            }
+        }
+    });
+    assert_eq!(frame.breaches(), [Breach::EarlyDepth]);
 }

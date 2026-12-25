@@ -1098,10 +1098,9 @@ is fuzzed.
   - **Discs.** HostFS's roots reply names the shared session's own disc
     first. A session with none keeps `Choices:` on a memory disc beside
     `Scrap`, under the same bound, and runs no boot.
-  - **Getting the folder.** The grant is asked for on one of the
-    application's windows. A shared session therefore shows the session
-    window while it starts, and asks on it before the boot sequence or any
-    program runs.
+  - **Getting the folder.** The grant is asked for as the application starts
+    and answered to its icon-bar slot, so it needs no window. The boot
+    sequence and every program wait for it.
   - **A refusal.** A refusal leaves the session with `Choices:` in the
     worker's memory, and the session window says why.
 - **Names.**
@@ -2654,11 +2653,15 @@ it (`front::Front`, §15.1).
     `filing::boot::start` run as a context of its own, on the user's own disc
     in the shared session and setting `Choices:` alone elsewhere. Every
     failure it kept is told before its end, and no other launch is made until
-    it has ended.
+    it has ended. Its screen is a command window's (§9.1), out of sight until
+    the boot writes to it, and no prompt holds its end.
 - **Single-tasking screens (RO28.4).** Each context's screen is a window whose
   picture is the screen at its own pixels, which the desktop scales into the
   largest rectangle of the mode's pixel aspect the window holds, sharp or
-  smooth, the border's colour round it. The text cursor and the pointer, which
+  smooth, the border's colour round it. A picture the desktop refuses to scale,
+  or there is no memory for, is asked for again — at the window's next size, or
+  its next paint — and the session window says once why the screen is not
+  shown. The text cursor and the pointer, which
   the worker describes as they change, are drawn over the picture and never
   into the screen, and the desktop's own pointer is hidden over a screen whose
   guest shows one. The cursor inverts the lines it covers and flashes at a

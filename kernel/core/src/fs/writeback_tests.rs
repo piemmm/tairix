@@ -281,6 +281,38 @@ fn a_refused_publish_is_logged_and_leaves_the_due_set() {
     assert_eq!(flushes(mounts, volume), 1);
 }
 
+/// A descriptor dropped while a publish waits on its device is reaped by that
+/// very pass: its wake may have been spent ending that wait.
+///
+/// Regression: the pass reaped before it published, so the pin stayed, and
+/// what was unlinked under it kept its storage, until something else woke the
+/// flusher or used the volume.
+#[test]
+fn a_release_queued_while_a_publish_waits_is_reaped_by_the_same_pass() {
+    use crate::fs::NodeRef;
+    use tairix_abi::driver::filesystem::NodeKind;
+
+    let mounts = registry();
+    let volumes = dirty_volumes(mounts, 2, 1_000, 1_000);
+    let nodes = mounts.nodes(volumes[1]).expect("registered");
+    let held = {
+        let driver = mounts.driver(volumes[1]).expect("registered");
+        let mut fs = driver.lock();
+        let root = fs.root();
+        let slot = nodes.admit().expect("a release slot");
+        let pinned = fs.pin(root).expect("pin");
+        NodeRef::new(slot, pinned, NodeKind::Directory).expect("a pin")
+    };
+    mounts
+        .driver(volumes[0])
+        .expect("registered")
+        .lock()
+        .meanwhile = Some(Box::new(move || drop(held)));
+    assert_eq!(super::publish_due(mounts, sink(), 1_000), Some(2_000));
+    assert_eq!(flushes(mounts, volumes[0]), 1);
+    assert!(!nodes.is_reap_due(), "the pin was released");
+}
+
 #[test]
 fn a_volume_reporting_nothing_open_leaves_no_deadline_armed() {
     let mounts = registry();

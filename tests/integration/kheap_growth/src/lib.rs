@@ -1,16 +1,16 @@
-//! `plans/FIX-KHEAP.md` growth-path QEMU exercise: drive the kernel heap
-//! past its bootstrap region against the port's **real** kernel remap window
-//! and dereference every page of the assembled run.
+//! `plans/FIX-KHEAP.md` growth-path QEMU exercise: have the kernel heap serve
+//! a run of contiguous frames and one no contiguous block can hold, and
+//! dereference every page of each.
 //!
 //! ## Why it lives here rather than in each vertical
 //!
-//! The growth path assembles a region out of many physical chunks and maps
-//! them into one virtually-contiguous run of the port's remap window. A host
-//! test cannot dereference a window address — there is no hardware to map it
-//! — so `kernel/core`'s tests drive the growth source's *contract* over a
-//! non-allocating page-table double and stop there. What only a guest can
-//! prove is that the assembled run is genuinely readable and writable under
-//! the live translation root, on each port's own window placement.
+//! A run is contiguous frames through the port's direct map, or many physical
+//! chunks mapped into one virtually-contiguous run of its kernel remap window.
+//! A host test cannot dereference a window address — there is no hardware to
+//! map it — so `kernel/core`'s tests drive the growth source's *contract* over
+//! a non-allocating page-table double and stop there. What only a guest can
+//! prove is that each kind of run is genuinely readable and writable under the
+//! live translation root, on each port's own placement.
 //!
 //! The exercise itself is architecture-neutral: it reaches the hardware only
 //! through the heap. So it is one definition here, driven by each port's
@@ -18,24 +18,23 @@
 //!
 //! ## What [`verify`] proves
 //!
-//! 1. A request larger than the heap's free remainder is satisfied. Nothing
-//!    already mapped can serve it, so it must come from a freshly grown
-//!    region — the smallest request for which that is guaranteed.
-//! 2. The heap's capacity rose, so a region really was assembled rather than
-//!    the request being squeezed into existing space.
-//! 3. Every page of the run carries back the marker written to it. A
+//! 1. A run of a few pages, which contiguous frames hold, and one longer than
+//!    the largest contiguous block, which only the window can hold, are both
+//!    served.
+//! 2. The heap's capacity rose for each, so its pages really were drawn rather
+//!    than squeezed out of what the heap already had.
+//! 3. Every page of each run carries back the marker written to it. A
 //!    mistranslated leaf, a chunk mapped twice, or a run that overlaps
 //!    another allocation all show up as a mismatch.
-//! 4. Freeing the block drains the region, which drives `shrink` — the
-//!    teardown that unmaps the run, invalidates it, and hands the frames and
-//!    the window address space back.
+//! 4. Freeing each gives its frames back, and the assembled one's window
+//!    address space with them, unmapped and invalidated.
 //! 5. A second round succeeds identically. A teardown that stranded window
 //!    address space, leaked its bookkeeping, or left a stale leaf behind
 //!    cannot serve the same request twice.
 //!
 //! The post-free capacity is *reported* rather than asserted: another CPU may
-//! legitimately allocate into the drained region's remainder within the
-//! window, so a byte-exact verdict on it would be a load-dependent one.
+//! legitimately allocate meanwhile, so a byte-exact verdict on it would be a
+//! load-dependent one.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -44,11 +43,18 @@ use core::alloc::{GlobalAlloc, Layout};
 
 use tairix_abi::PAGE_SIZE;
 use tairix_kalloc::FreeListAllocator;
+use tairix_kernel_mem::MAX_ORDER;
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 
 /// Rounds the exercise runs. Two: the second is what proves the first
 /// round's teardown left the window reusable.
 const ROUNDS: usize = 2;
+
+/// Pages of the run contiguous frames hold.
+const CONTIGUOUS_PAGES: usize = 24;
+
+/// Pages of the run only the window can hold.
+const ASSEMBLED_PAGES: usize = (1 << MAX_ORDER) + 1;
 
 /// Marker base written once per page. Chosen so a zero page, an all-ones
 /// page, and a page holding another allocation's data are all
@@ -68,33 +74,28 @@ pub const KHEAP_GROWTH_FAULT: EventId = EventId(4381);
 
 /// What the exercise measured, for the QEMU transcript.
 ///
-/// `bootstrap_bytes` and `used_bytes` are the heap's capacity and live bytes
-/// as boot left them, so the transcript also carries the boot-time heap
-/// watermark a future change to the bootstrap arena's size would need.
+/// `capacity_bytes` and `used_bytes` are the heap as boot left it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Growth {
-    /// Heap capacity before the first forced grow.
-    pub bootstrap_bytes: usize,
-    /// Heap bytes live before the first forced grow.
+    /// Heap capacity before the first run.
+    pub capacity_bytes: usize,
+    /// Heap bytes live before the first run.
     pub used_bytes: usize,
-    /// Bytes the first forced request asked for.
-    pub request_bytes: usize,
-    /// Heap capacity at the peak of the first round.
+    /// Heap capacity while the first assembled run was held.
     pub grown_bytes: usize,
-    /// Heap capacity after both rounds freed their blocks.
+    /// Heap capacity after both rounds freed their runs.
     pub settled_bytes: usize,
 }
 
 /// Why the growth path failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
-    /// The request the bootstrap region cannot serve was refused, so no
-    /// region was grown (or the frame pool could not supply one).
+    /// A run was refused.
     Refused,
-    /// The request was served without the capacity rising, so it did not
-    /// come from a grown region and the exercise proves nothing.
+    /// A run was served without the capacity rising, so its pages were not
+    /// drawn for it and the exercise proves nothing.
     NoGrowth,
-    /// A page of the assembled run did not read back its marker.
+    /// A page of a run did not read back its marker.
     Corrupt,
     /// A layout the heap must accept could not be constructed.
     Layout,
@@ -119,19 +120,20 @@ impl Fault {
 /// figures whether the exercise passed or failed; the caller decides how to
 /// finish the run.
 pub fn verify(heap: &FreeListAllocator, sink: &(dyn Sink + Sync)) -> Result<Growth, Fault> {
-    let bootstrap_bytes = heap.capacity();
+    let capacity_bytes = heap.capacity();
     let used_bytes = heap.used();
-
-    let (request_bytes, grown_bytes) =
-        round(heap).inspect_err(|fault| report_fault(sink, *fault))?;
+    let round = || {
+        run(heap, CONTIGUOUS_PAGES)
+            .and_then(|_| run(heap, ASSEMBLED_PAGES))
+            .inspect_err(|fault| report_fault(sink, *fault))
+    };
+    let grown_bytes = round()?;
     for _ in 1..ROUNDS {
-        round(heap).inspect_err(|fault| report_fault(sink, *fault))?;
+        round()?;
     }
-
     let measured = Growth {
-        bootstrap_bytes,
+        capacity_bytes,
         used_bytes,
-        request_bytes,
         grown_bytes,
         settled_bytes: heap.capacity(),
     };
@@ -139,18 +141,12 @@ pub fn verify(heap: &FreeListAllocator, sink: &(dyn Sink + Sync)) -> Result<Grow
     Ok(measured)
 }
 
-/// One grow → dereference → free round, returning `(request, peak capacity)`.
-fn round(heap: &FreeListAllocator) -> Result<(usize, usize), Fault> {
+/// Take a run of `pages` pages, dereference each and free it, answering the
+/// heap's capacity while it was held.
+fn run(heap: &FreeListAllocator, pages: usize) -> Result<usize, Fault> {
     let before = heap.capacity();
-    // No single allocation can exceed the free remainder of what is already
-    // mapped, so one page past it is the smallest request that must be served
-    // out of a freshly grown region.
-    let request = heap
-        .remaining()
-        .checked_add(PAGE_SIZE)
-        .ok_or(Fault::Layout)?;
-    let layout =
-        Layout::from_size_align(request, 2 * size_of::<usize>()).map_err(|_| Fault::Layout)?;
+    let len = pages * PAGE_SIZE;
+    let layout = Layout::from_size_align(len, 2 * size_of::<usize>()).map_err(|_| Fault::Layout)?;
 
     // SAFETY: the layout has a non-zero size and a power-of-two alignment.
     let block = unsafe { heap.alloc(layout) };
@@ -158,19 +154,19 @@ fn round(heap: &FreeListAllocator) -> Result<(usize, usize), Fault> {
         return Err(Fault::Refused);
     }
     let peak = heap.capacity();
-    let mapped = peak > before;
-    let intact = mapped && scribble_and_verify(block, request);
+    let drawn = peak > before;
+    let intact = drawn && scribble_and_verify(block, len);
     // SAFETY: `block` came from this heap with this exact layout, and nothing
     // else holds a reference into it.
     unsafe { heap.dealloc(block, layout) };
 
-    if !mapped {
+    if !drawn {
         return Err(Fault::NoGrowth);
     }
     if !intact {
         return Err(Fault::Corrupt);
     }
-    Ok((request, peak))
+    Ok(peak)
 }
 
 /// Write a per-page marker across `[block, block + len)`, then read every
@@ -219,19 +215,15 @@ fn report(sink: &(dyn Sink + Sync), measured: &Growth) {
         &Event {
             level: Level::Info,
             id: KHEAP_GROWTH_MEASURED,
-            message: "kernel heap grew past its bootstrap region and the run dereferenced",
+            message: "kernel heap drew contiguous and assembled runs and both dereferenced",
             fields: &[
                 Field {
-                    key: "bootstrap_bytes",
-                    value: FieldValue::UnsignedInt(measured.bootstrap_bytes as u64),
+                    key: "capacity_bytes",
+                    value: FieldValue::UnsignedInt(measured.capacity_bytes as u64),
                 },
                 Field {
                     key: "used_bytes",
                     value: FieldValue::UnsignedInt(measured.used_bytes as u64),
-                },
-                Field {
-                    key: "request_bytes",
-                    value: FieldValue::UnsignedInt(measured.request_bytes as u64),
                 },
                 Field {
                     key: "grown_bytes",

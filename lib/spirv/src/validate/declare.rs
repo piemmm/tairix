@@ -178,7 +178,6 @@ impl Validator<'_> {
                 FPRoundingMode(value),
                 FPRoundingMode::RTE | FPRoundingMode::RTZ
             ),
-            Decoration::UNIFORM_ID => self.decoration_scope(instruction, deco),
             _ => true,
         };
         if ok {
@@ -190,10 +189,10 @@ impl Validator<'_> {
 
     /// Whether `UniformId`'s scope is a constant before its target naming a
     /// subgroup or workgroup.
-    fn decoration_scope(&self, instruction: &Instruction, deco: &Deco) -> bool {
+    pub(crate) fn decoration_scope(&self, deco: &Deco) -> bool {
         let Some(Value::Id(scope)) = self
             .m
-            .operands(instruction)
+            .operands(self.instruction(deco.at))
             .get(deco.param as usize)
             .map(|o| self.m.value(o))
         else {

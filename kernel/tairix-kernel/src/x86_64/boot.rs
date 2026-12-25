@@ -831,6 +831,9 @@ unsafe fn try_boot(
     // Record the firmware-reported installed-RAM total so the core mints
     // the `boot_facts_get` machine summary from it.
     .with_installed_memory(installed_memory_bytes)
+    .with_heap_phys(PhysAddr::new(
+        (heap.base().addr() as u64).wrapping_sub(paging::KERNEL_VMA_BASE),
+    ))
     // Hand the shared identity cell to the core: the sec phase
     // publishes the compiled-in system identity into it, so the
     // system/service accounts resolve (spawn-as-user, filesystem

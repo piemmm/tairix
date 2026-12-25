@@ -39,8 +39,9 @@ pub enum AuditEvent {
     /// The boot path decided whether the kernel heap grows past its bootstrap
     /// arena: `growth` is `installed`, `none` (the port has no direct physical
     /// map, by design) or `failed` (it has one, and emits at `Warn`), beside
-    /// the arena's `bootstrap_bytes` and the most of it boot used,
-    /// `peak_bytes`.
+    /// what the heap keeps of the arena, `bootstrap_bytes`, the most of it boot
+    /// used, `peak_bytes`, and what went back to the machine,
+    /// `released_bytes`.
     KernelHeapGrowth,
     /// The kernel panicked; the handler logged context and is halting.
     ///

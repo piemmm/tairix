@@ -3,39 +3,44 @@
 Stability: experimental.
 
 The `gpucheck` command runs the same work on each GPU a driver serves and on
-the software device, and states where their answers differ (`plans/GPU.md`
-GP11.2, GP5.4–GP5.6, GP8). It is the first holder of `CAP_GPU`.
+the software device, and states where their answers differ in each part of it
+(`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8). It is the first holder of
+`CAP_GPU`.
 
 The work updates words into host-visible memory, fills beside them, copies
-both through memory the device keeps for itself and back, and submits a
-fill past its buffer, which every device must refuse; then runs every pass
-of the pinned set on its sample; then, on a device stating the uses it
-makes of its formats, the image work: copies between buffers and images and
-between images, clears, and a dispatch reading and writing images, samplers
-and texel buffers; images of every texel size and of shapes a tiled device
-lays out each its own way, copied through and read back whole; a texel of
-each format the device samples, fetched, and each depth compared just either
-side of what it may read as; and samples filtered between texels
-and levels, held within the precision the device states of its filter's
-weights; then, on one that draws, the render work: strips, a list,
-a fan, points and a line, depth-tested, stencilled, culled, blended and
-masked, into unsigned normalised, integer and float targets, four samples
-resolved, and a draw from a record naming its first instance, which a device
-stating no first instances must answer by losing its context; then
-dispatches a fill indirectly with counts past the device's own, which must
-lose its context; and last runs the differential corpus (`plans/SHADER.md`
-SH7): every instruction the validator admits, written with the builder into
-kernels — and a draw's fragment stage — whose inputs are words of their
-buffer, each word they leave held to the software device's within the
-precision Vulkan states for the instruction that computed it. Every value is
-one every conforming device defines alike. The transfers run on every queue
-family stating them, a copy engine among them, each held to the software
-device's; every other step runs on the first family running each command it
-records. Two devices agree when they leave the
-same bytes and words, refuse that fill for the same reason, answer those
-draws and that dispatch alike, and leave every word of the corpus within
-what it is held to. A device stating less than a step or a kernel uses is not
-held to it, and its agreement names what it was not held to.
+both through memory the device keeps for itself and back, and submits a fill
+past its buffer, which every device must refuse; then runs every pass of the
+pinned set on its sample; then, on a device stating the uses it makes of its
+formats, the image work: copies between buffers and images and between images,
+clears, and a dispatch reading and writing images, samplers and texel buffers;
+images of every texel size and of shapes a tiled device lays out each its own
+way, copied through and read back whole; a texel of each format the device
+samples, fetched, and each depth compared just either side of what it may read
+as; and samples filtered between texels and levels, held within the precision
+the device states of its filter's weights; then, on one that draws, the render
+work: strips, a list, a fan, points and a line, depth-tested, stencilled,
+culled, blended and masked, into unsigned normalised, integer and float
+targets, four samples resolved; pictures many tiles across, whose thousands of
+cells are tested both ways, read past their buffers, cleared and averaged over
+part, and added into three unlike targets at once; a target of every format the
+device states and a depth of each, of one sample and of four, blended past both
+ends of what each holds and back; what a fragment stage does beside writing a
+colour, a picture to each thing; and a draw from a record
+naming its first instance, which a device stating no first instances must
+answer by losing its context; then dispatches a fill indirectly with counts
+past the device's own, which must lose its context; and last runs the
+differential corpus (`plans/SHADER.md` SH7): every instruction the validator
+admits, written with the builder into kernels — and a draw's fragment stage —
+whose inputs are words of their buffer, each word they leave held to the
+software device's within the precision Vulkan states for the instruction that
+computed it. Every value is one every conforming device defines alike. The
+transfers run on every queue family stating them, a copy engine among them,
+each held to the software device's; every other step runs on the first family
+running each command it records. Two devices agree when they leave the same
+bytes and words, refuse that fill for the same reason, answer those draws and
+that dispatch alike, and leave every word of the corpus within what it is held
+to. A device stating less than a step or a kernel uses is not held to it, and
+its agreement names what it was not held to.
 
 `gpucheck --shader FILE [--words N]` runs a kernel of the caller's own
 instead: WGSL, compiled in `lib/sandbox`'s `wgsl` worker, or SPIR-V, told
@@ -48,6 +53,10 @@ deadline and went on serving. The CPU waits on each submission its deadline
 twice over, since the deadline runs only once the device starts the work and
 its end is told only after; a submission answered neither way in that time
 is a kernel the device never answered.
+
+What it finds of each GPU, and why a check stopped short, it records in the
+system log beside printing it, whole: events `44001` to `44005`
+(`tairix_gpucheck::record`).
 
 It finds the served GPUs through the System Information API's `GPU_DEVICES`
 and reaches each with `Device::connect`.

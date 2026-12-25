@@ -1820,6 +1820,7 @@ impl Hardware for VenusDevice {
         &self,
         context: &Arc<VenusContext>,
         stages: RenderStages<'_>,
+        _: Keep<'_>,
     ) -> Result<VenusPipeline, Error> {
         render::make_render(context, stages)
     }
@@ -1835,7 +1836,7 @@ impl Hardware for VenusDevice {
         }
     }
 
-    fn run_bytes(commands: Commands<'_, Self>) -> u64 {
+    fn run_bytes(_: &Arc<VenusContext>, commands: Commands<'_, Self>) -> u64 {
         let count = |len: usize| len as u64;
         commands.iter().fold(stream::JOB, |total, command| {
             let own = match command {
@@ -2015,7 +2016,7 @@ fn prepared(context: &VenusContext, stage: PipelineStage<'_>) -> Result<Guarded,
     let guarded = folded.guarded().map_err(|refused| match refused {
         GuardError::OutOfMemory => Error::OutOfMemory,
         GuardError::TooLarge => Error::TooLarge,
-        GuardError::Refused(_) | GuardError::Unguarded => Error::Malformed,
+        GuardError::Unfolded | GuardError::Refused(_) | GuardError::Unguarded => Error::Malformed,
     })?;
     if context.core.statement.info.runs_module(guarded.admitted()) {
         Ok(guarded)

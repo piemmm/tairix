@@ -887,26 +887,40 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
     }
 
     /// Reap every registration a release left due whose driver is free: the
-    /// write-back flusher's pass. Registrations are visited in instance order
-    /// and one is taken from the registry at a time, so the pass allocates
-    /// nothing and one registered or withdrawn beneath it moves none of the
-    /// others. A volume busy elsewhere stays due, and the hold that frees it
-    /// wakes the flusher again. One [reaped inline](VolumeNodes::reaped_inline)
-    /// is never visited: its driver answers from a server the flusher must
-    /// not wait on.
+    /// write-back flusher's part, over until a pass reaps none, since a reap
+    /// may wait on its device and spend on that the wake of one queued behind
+    /// it. A volume busy elsewhere stays due, and the hold that frees it wakes
+    /// the flusher again. One [reaped inline](VolumeNodes::reaped_inline) is
+    /// never visited: its driver answers from a server the flusher must not
+    /// wait on.
     pub(super) fn reap_due(&self)
     where
         F: FilesystemRead,
     {
-        let mut after = None;
+        while self.reap_once() {
+            let _ = crate::preempt::yield_if_owed();
+        }
+    }
+
+    /// One pass of [`Self::reap_due`], answering whether it reaped any.
+    /// Registrations are visited in instance order and one is taken from the
+    /// registry at a time, so the pass allocates nothing and one registered or
+    /// withdrawn beneath it moves none of the others.
+    fn reap_once(&self) -> bool
+    where
+        F: FilesystemRead,
+    {
+        let (mut after, mut reaped) = (None, false);
         while let Some((driver, nodes)) = self.next_reap_due(after) {
             after = Some(nodes.instance());
             if let Some(mut fs) = driver.try_lock() {
                 if nodes.take_reap_due() {
                     nodes.reap(&mut *fs);
+                    reaped = true;
                 }
             }
         }
+        reaped
     }
 
     /// The due registration with the lowest instance number above `after`.

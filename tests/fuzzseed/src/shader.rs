@@ -1,16 +1,18 @@
-//! Random compute modules for the shader harnesses, as SPIR-V text the
-//! assembler admits, and mutants of a module's words: one generator, so the
-//! software device and every back end compiling for hardware are fuzzed over
-//! the same modules.
+//! Random modules for the shader harnesses, as SPIR-V text the assembler
+//! admits, and mutants of a module's words: one generator, so the software
+//! device and every back end compiling for hardware are fuzzed over the same
+//! modules.
 //!
-//! A module's interface: a storage buffer `out` at set 0 binding 0, read and
-//! written, each invocation's [`OWN_WORDS`] its global x times that many on;
-//! a storage buffer `in` at binding 1, read; sixteen bytes of push constants;
-//! 64 words of workgroup memory; sixteen words of private memory reached at
-//! any index, and four reached only at constant ones. Its accesses
-//! reach past each object's end as often as not, and it stores words a
-//! quarter of a gibibyte into `out`, so a device that does not hold an access
-//! to what its pointer reaches is caught writing elsewhere.
+//! A module's interface: a storage buffer `in` at set 0 binding 1, read;
+//! sixteen bytes of push constants; sixteen words of private memory reached at
+//! any index, and four reached only at constant ones; and, but in a vertex
+//! stage, a storage buffer `out` at binding 0, read and written, each
+//! invocation's [`OWN_WORDS`] its number times that many on. A compute stage
+//! has 64 words of workgroup memory beside them, and each of a draw's what
+//! [`Stage`] says. A module's accesses reach past each object's end as often
+//! as not, and it stores words a quarter of a gibibyte into `out`, so a device
+//! that does not hold an access to what its pointer reaches is caught writing
+//! elsewhere.
 
 use std::fmt::Write as _;
 use std::string::String;
@@ -21,13 +23,35 @@ use crate::Prng;
 /// The words each invocation owns, one per kind of value it ends with.
 pub const OWN_WORDS: u32 = 6;
 
+/// The pixels, or the vertices and instances, along each side of the square a
+/// draw's invocations are numbered over, row by row.
+pub const SIDE: u32 = 16;
+
+/// What a module's invocations run as.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Stage {
+    /// Workgroups of so many along x, each numbered by its global x.
+    Compute(u32),
+    /// A draw's vertices, numbered by their instance's row and their own
+    /// column. Each reads four unsigned integers at location 0 and four signed
+    /// at location 1, lies on its own pixel's centre a pixel wide, and gives
+    /// what it ends with as four unsigned integers at location 0 and two at
+    /// location 1, flat.
+    Vertex,
+    /// A draw's fragments, numbered by their pixel. Each reads an unsigned
+    /// integer at location 0, flat, and a float at location 1, and writes four
+    /// of what it ends with to the unsigned target at location 0: noughts
+    /// where it returns early, and nothing where it is discarded.
+    Fragment,
+}
+
 /// What a module may use past integer arithmetic, memory, selections, loops,
 /// calls, and barriers every invocation reaches. A module of neither floats
 /// nor shared writes has one output on every device.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent forms a module may use, each on or off"
+    reason = "five independent forms a module may use, each on or off"
 )]
 pub struct Profile {
     /// Subgroup operations.
@@ -40,6 +64,8 @@ pub struct Profile {
     /// Workgroup-memory stores, whose order between invocations is each
     /// device's own.
     pub shared_writes: bool,
+    /// Stores to `out` and atomics on it, which a vertex stage makes none of.
+    pub stores: bool,
 }
 
 impl Profile {
@@ -49,6 +75,7 @@ impl Profile {
         nested_barriers: true,
         floats: true,
         shared_writes: true,
+        stores: true,
     };
 }
 
@@ -105,17 +132,11 @@ OpCapability GroupNonUniformArithmetic
 OpCapability GroupNonUniformBallot
 ";
 
+/// A module's text up to its body, each `{…}` what its stage fills.
 const HEADER: &str = r#"OpCapability Shader
-{subgroups}%glsl = OpExtInstImport "GLSL.std.450"
+{capabilities}%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
-OpEntryPoint GLCompute %main "main" %gid %lid %wid %out %in %push %shared %private %held
-OpExecutionMode %main LocalSize {size} 1 1
-OpDecorate %gid BuiltIn GlobalInvocationId
-OpDecorate %lid BuiltIn LocalInvocationIndex
-OpDecorate %wid BuiltIn WorkgroupId
-OpDecorate %out DescriptorSet 0
-OpDecorate %out Binding 0
-OpDecorate %in DescriptorSet 0
+{entry}OpDecorate %in DescriptorSet 0
 OpDecorate %in Binding 1
 OpDecorate %block Block
 OpMemberDecorate %block 0 Offset 0
@@ -132,6 +153,7 @@ OpDecorate %push_words ArrayStride 4
 %v2uint = OpTypeVector %uint 2
 %v3uint = OpTypeVector %uint 3
 %v4uint = OpTypeVector %uint 4
+%v4int = OpTypeVector %int 4
 %v4float = OpTypeVector %float 4
 %c0 = OpConstant %uint 0
 %c1 = OpConstant %uint 1
@@ -154,24 +176,14 @@ OpDecorate %push_words ArrayStride 4
 %push_block = OpTypeStruct %push_words
 %push_ptr = OpTypePointer PushConstant %push_block
 %push_word = OpTypePointer PushConstant %uint
-%shared_t = OpTypeArray %uint %c64
-%shared_ptr = OpTypePointer Workgroup %shared_t
-%shared_word = OpTypePointer Workgroup %uint
 %private_t = OpTypeArray %uint %c16
 %private_ptr = OpTypePointer Private %private_t
 %private_word = OpTypePointer Private %uint
 %held_t = OpTypeArray %uint %c4
 %held_ptr = OpTypePointer Private %held_t
 %held_zero = OpConstantNull %held_t
-%v3_in = OpTypePointer Input %v3uint
-%uint_in = OpTypePointer Input %uint
-%gid = OpVariable %v3_in Input
-%lid = OpVariable %uint_in Input
-%wid = OpVariable %v3_in Input
-%out = OpVariable %block_ptr StorageBuffer
-%in = OpVariable %block_ptr StorageBuffer
+{globals}%in = OpVariable %block_ptr StorageBuffer
 %push = OpVariable %push_ptr PushConstant
-%shared = OpVariable %shared_ptr Workgroup
 %private = OpVariable %private_ptr Private
 %held = OpVariable %held_ptr Private %held_zero
 %helper_fn = OpTypeFunction %uint %uint %uint
@@ -192,12 +204,148 @@ OpReturnValue %hf
 OpFunctionEnd
 %main = OpFunction %void None %fn
 %entry = OpLabel
-%g = OpLoad %v3uint %gid
+{start}"#;
+
+/// What a stage's module declares and how it starts: its entry point and
+/// decorations, its own globals, and its body's first lines, which number the
+/// invocation `%gx`, and give `%lane` and `%wx`, its number's parts.
+struct Declared {
+    entry: &'static str,
+    globals: &'static str,
+    start: &'static str,
+}
+
+const COMPUTE: Declared = Declared {
+    entry: r#"OpEntryPoint GLCompute %main "main" %gid %lid %wid %out %in %push %shared %private %held
+OpExecutionMode %main LocalSize {size} 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %lid BuiltIn LocalInvocationIndex
+OpDecorate %wid BuiltIn WorkgroupId
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+"#,
+    globals: "%shared_t = OpTypeArray %uint %c64
+%shared_ptr = OpTypePointer Workgroup %shared_t
+%shared_word = OpTypePointer Workgroup %uint
+%v3_in = OpTypePointer Input %v3uint
+%uint_in = OpTypePointer Input %uint
+%gid = OpVariable %v3_in Input
+%lid = OpVariable %uint_in Input
+%wid = OpVariable %v3_in Input
+%out = OpVariable %block_ptr StorageBuffer
+%shared = OpVariable %shared_ptr Workgroup
+",
+    start: "%g = OpLoad %v3uint %gid
 %gx = OpCompositeExtract %uint %g 0
 %lane = OpLoad %uint %lid
 %w = OpLoad %v3uint %wid
 %wx = OpCompositeExtract %uint %w 0
-"#;
+",
+};
+
+const VERTEX: Declared = Declared {
+    entry: r#"OpEntryPoint Vertex %main "main" %vertex %instance %attr0 %attr1 %position %size %final0 %final1 %in %push %private %held
+OpDecorate %vertex BuiltIn VertexIndex
+OpDecorate %instance BuiltIn InstanceIndex
+OpDecorate %attr0 Location 0
+OpDecorate %attr1 Location 1
+OpDecorate %position BuiltIn Position
+OpDecorate %size BuiltIn PointSize
+OpDecorate %final0 Location 0
+OpDecorate %final0 Flat
+OpDecorate %final1 Location 1
+OpDecorate %final1 Flat
+"#,
+    globals: "%int_in = OpTypePointer Input %int
+%v4u_in = OpTypePointer Input %v4uint
+%v4i_in = OpTypePointer Input %v4int
+%v4f_out = OpTypePointer Output %v4float
+%float_out = OpTypePointer Output %float
+%v4u_out = OpTypePointer Output %v4uint
+%v2u_out = OpTypePointer Output %v2uint
+%vertex = OpVariable %int_in Input
+%instance = OpVariable %int_in Input
+%attr0 = OpVariable %v4u_in Input
+%attr1 = OpVariable %v4i_in Input
+%position = OpVariable %v4f_out Output
+%size = OpVariable %float_out Output
+%final0 = OpVariable %v4u_out Output
+%final1 = OpVariable %v2u_out Output
+%pixel = OpConstant %float 0.125
+%first = OpConstant %float -0.9375
+%zero4 = OpConstantNull %v4uint
+%zero2 = OpConstantNull %v2uint
+",
+    start: "%vi = OpLoad %int %vertex
+%lane = OpBitcast %uint %vi
+%ii = OpLoad %int %instance
+%wx = OpBitcast %uint %ii
+%rows = OpIMul %uint %wx %c16
+%gx = OpIAdd %uint %rows %lane
+%across = OpConvertUToF %float %lane
+%down = OpConvertUToF %float %wx
+%x0 = OpFMul %float %across %pixel
+%y0 = OpFMul %float %down %pixel
+%x1 = OpFAdd %float %x0 %first
+%y1 = OpFAdd %float %y0 %first
+%placed = OpCompositeConstruct %v4float %x1 %y1 %f0 %f3
+OpStore %position %placed
+OpStore %size %f3
+OpStore %final0 %zero4
+OpStore %final1 %zero2
+%a0 = OpLoad %v4uint %attr0
+%a00 = OpCompositeExtract %uint %a0 0
+%a03 = OpCompositeExtract %uint %a0 3
+%a1 = OpLoad %v4int %attr1
+%a11 = OpCompositeExtract %int %a1 1
+%a12 = OpCompositeExtract %int %a1 2
+",
+};
+
+const FRAGMENT: Declared = Declared {
+    entry: r#"OpEntryPoint Fragment %main "main" %coord %flat %slope %colour %out %in %push %private %held
+OpExecutionMode %main OriginUpperLeft
+{early}OpDecorate %coord BuiltIn FragCoord
+OpDecorate %flat Location 0
+OpDecorate %flat Flat
+OpDecorate %slope Location 1
+OpDecorate %colour Location 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+"#,
+    globals: "%v4f_in = OpTypePointer Input %v4float
+%uint_in = OpTypePointer Input %uint
+%float_in = OpTypePointer Input %float
+%v4u_out = OpTypePointer Output %v4uint
+%coord = OpVariable %v4f_in Input
+%flat = OpVariable %uint_in Input
+%slope = OpVariable %float_in Input
+%colour = OpVariable %v4u_out Output
+%out = OpVariable %block_ptr StorageBuffer
+%zero4 = OpConstantNull %v4uint
+",
+    start: "%at = OpLoad %v4float %coord
+%px = OpCompositeExtract %float %at 0
+%py = OpCompositeExtract %float %at 1
+%lane = OpConvertFToU %uint %px
+%wx = OpConvertFToU %uint %py
+%rows = OpIMul %uint %wx %c16
+%gx = OpIAdd %uint %rows %lane
+OpStore %colour %zero4
+%tint = OpLoad %uint %flat
+%rise = OpLoad %float %slope
+",
+};
+
+impl Stage {
+    const fn declared(self) -> &'static Declared {
+        match self {
+            Self::Compute(_) => &COMPUTE,
+            Self::Vertex => &VERTEX,
+            Self::Fragment => &FRAGMENT,
+        }
+    }
+}
 
 /// Integer and float operations by their spelling, each over operands of
 /// its result's kind.
@@ -271,6 +419,7 @@ const ATOMIC_BINARY: [&str; 10] = [
 /// values in scope, by kind.
 struct Generator<'r> {
     rng: &'r mut Prng,
+    stage: Stage,
     profile: Profile,
     text: String,
     next: u32,
@@ -579,7 +728,13 @@ impl Generator<'_> {
     /// object's end as often as not, or at a constant one.
     fn memory(&mut self) {
         let pointer = self.fresh("p");
-        match self.rng.below(5) {
+        // Only a compute stage has workgroup memory.
+        let held = if matches!(self.stage, Stage::Compute(_)) {
+            5
+        } else {
+            4
+        };
+        match self.rng.below(held) {
             0 => {
                 self.load_in();
             }
@@ -755,9 +910,22 @@ impl Generator<'_> {
         }
     }
 
-    /// Invocations a value picks returned early, a store of their own
-    /// first where another value says; at the top level, a condition on the
-    /// push constants returns every invocation or none.
+    /// What a whole number of the data changes by across its quad of pixels,
+    /// which every device computes alike, where every one of the quad runs.
+    fn quad(&mut self) {
+        let value = self.some(Kind::Uint);
+        let (low, real, rate) = (self.fresh("low"), self.fresh("real"), self.fresh("rate"));
+        let op = *self.rng.pick(&["OpDPdx", "OpDPdy", "OpFwidth"]);
+        // `%u6` leaves few enough bits that a single holds each difference.
+        self.line(&format!(
+            "{low} = OpBitwiseAnd %uint {value} %u6\n{real} = OpConvertUToF %float {low}\n{rate} = {op} %float {real}"
+        ));
+        self.define(Kind::Int, &format!("OpConvertFToS %int {rate}"));
+    }
+
+    /// Invocations a value picks returned early, or fragments discarded, a
+    /// store of their own first where another value says; at the top level, a
+    /// condition on the push constants picks every invocation or none.
     fn early_return(&mut self, depth: u32) {
         let condition = if depth == 0 && self.rng.below(2) == 0 {
             let word = self.rng.below(4);
@@ -780,7 +948,12 @@ impl Generator<'_> {
         if self.rng.below(2) == 0 {
             self.store_own();
         }
-        self.line(&format!("OpReturn\n{stay} = OpLabel"));
+        let ending = if self.stage == Stage::Fragment && self.rng.below(2) == 0 {
+            "OpKill"
+        } else {
+            "OpReturn"
+        };
+        self.line(&format!("{ending}\n{stay} = OpLabel"));
         self.block = stay;
     }
 
@@ -936,9 +1109,7 @@ impl Generator<'_> {
                 14 if self.profile.subgroups => self.subgroup(),
                 15 if depth < 3 => self.selection(depth),
                 16 if depth < 2 => self.iteration(depth),
-                17 if (depth == 0 || self.profile.nested_barriers) && !self.parted => {
-                    self.line("OpControlBarrier %workgroup %workgroup %shared_sem");
-                }
+                17 => self.together(depth),
                 18 if depth < 3 => self.switch(depth),
                 19 if depth < 2 => self.bottom_tested(),
                 20 => self.early_return(depth),
@@ -947,11 +1118,27 @@ impl Generator<'_> {
         }
     }
 
-    /// The module closed: the last value of each kind stored as a word of
-    /// the invocation's own.
+    /// What only invocations running together do: a workgroup's wait at a
+    /// barrier, and a quad's pixels are subtracted.
+    fn together(&mut self, depth: u32) {
+        if self.parted {
+            return;
+        }
+        match self.stage {
+            Stage::Compute(_) if depth == 0 || self.profile.nested_barriers => {
+                self.line("OpControlBarrier %workgroup %workgroup %shared_sem");
+            }
+            Stage::Fragment if depth == 0 => self.quad(),
+            _ => {}
+        }
+    }
+
+    /// The module closed: the last value of each kind a word of the
+    /// invocation's own, stored or given as its stage gives it.
     fn finish(mut self) -> String {
         let finals = self.latest();
-        for (word, (kind, value)) in KINDS.iter().zip(&finals).enumerate() {
+        let mut words = Vec::new();
+        for (kind, value) in KINDS.iter().zip(&finals) {
             let cast = self.fresh("w");
             match kind {
                 Kind::Uint => self.line(&format!("{cast} = OpCopyObject %uint {value}")),
@@ -963,10 +1150,25 @@ impl Generator<'_> {
                 }
                 Kind::Uvec2 => self.line(&format!("{cast} = OpCompositeExtract %uint {value} 1")),
             }
-            let (slot, at) = (self.fresh("slot"), self.fresh("at"));
-            self.line(&format!(
-                "{slot} = OpIAdd %uint %base %k{word}\n{at} = OpAccessChain %word_ptr %out %c0 {slot}\nOpStore {at} {cast}"
-            ));
+            words.push(cast);
+        }
+        let (four, two) = (words[..4].join(" "), words[4..].join(" "));
+        match self.stage {
+            Stage::Compute(_) => {}
+            Stage::Vertex => self.line(&format!(
+                "%all0 = OpCompositeConstruct %v4uint {four}\nOpStore %final0 %all0\n%all1 = OpCompositeConstruct %v2uint {two}\nOpStore %final1 %all1"
+            )),
+            Stage::Fragment => self.line(&format!(
+                "%all = OpCompositeConstruct %v4uint {four}\nOpStore %colour %all"
+            )),
+        }
+        if self.profile.stores {
+            for (word, cast) in words.iter().enumerate() {
+                let (slot, at) = (self.fresh("slot"), self.fresh("at"));
+                self.line(&format!(
+                    "{slot} = OpIAdd %uint %base %k{word}\n{at} = OpAccessChain %word_ptr %out %c0 {slot}\nOpStore {at} {cast}"
+                ));
+            }
         }
         self.line("OpReturn\nOpFunctionEnd");
         self.text
@@ -974,6 +1176,9 @@ impl Generator<'_> {
 
     /// One word of this invocation's own, or one past the output range.
     fn store_own(&mut self) {
+        if !self.profile.stores {
+            return;
+        }
         let at = self.own_word();
         let value = self.some(Kind::Uint);
         self.line(&format!("OpStore {at} {value}"));
@@ -983,6 +1188,9 @@ impl Generator<'_> {
     /// output range, which no other invocation reaches: what it held is a
     /// value of the run.
     fn atomic_own(&mut self) {
+        if !self.profile.stores {
+            return;
+        }
         let at = self.own_word();
         let value = self.operand();
         let rest = match self.rng.below(5) {
@@ -1027,61 +1235,106 @@ impl Generator<'_> {
 /// The unsigned constants `%u0` on, every one the same in every invocation.
 const UINT_CONSTANTS: usize = 12;
 
-/// A random module of `profile`, its workgroups `size` invocations.
+/// The constants of a module, and those of each scalar kind in scope from its
+/// start: unsigned, signed and float.
+struct Constants {
+    text: String,
+    uints: Vec<String>,
+    ints: Vec<String>,
+    floats: Vec<String>,
+}
+
+impl Constants {
+    fn draw(rng: &mut Prng) -> Self {
+        let mut text = String::new();
+        let mut uints = Vec::new();
+        let values: [u32; UINT_CONSTANTS] = [
+            0,
+            2,
+            7,
+            31,
+            32,
+            33,
+            255,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX,
+            rng.next_u32(),
+            rng.next_u32(),
+        ];
+        for (n, value) in values.iter().enumerate() {
+            let _ = writeln!(text, "%u{n} = OpConstant %uint {value}");
+            uints.push(format!("%u{n}"));
+        }
+        let mut ints = Vec::new();
+        for (n, value) in [0i32, 1, -1, i32::MIN, i32::MAX, -7].iter().enumerate() {
+            let _ = writeln!(text, "%i{n} = OpConstant %int {value}");
+            ints.push(format!("%i{n}"));
+        }
+        let mut floats = Vec::new();
+        for (n, value) in [
+            "0.0", "-0.0", "0.5", "1.0", "-1.5", "3.25", "1e30", "-1e-30", "65504.0",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = writeln!(text, "%f{n} = OpConstant %float {value}");
+            floats.push(format!("%f{n}"));
+        }
+        for word in 0..OWN_WORDS {
+            let _ = writeln!(text, "%k{word} = OpConstant %uint {word}");
+        }
+        let _ = writeln!(
+            text,
+            "%inf_bits = OpConstant %uint {}\n%nan_bits = OpConstant %uint {}",
+            f32::INFINITY.to_bits(),
+            f32::NAN.to_bits() | 1 << 31
+        );
+        Self {
+            text,
+            uints,
+            ints,
+            floats,
+        }
+    }
+}
+
+/// A random module of `stage` and `profile`: of a vertex stage's, one that
+/// stores nothing.
 #[must_use]
-pub fn generate(rng: &mut Prng, size: u32, profile: Profile) -> String {
-    let mut constants = String::new();
-    let mut uints = Vec::new();
-    let values: [u32; UINT_CONSTANTS] = [
-        0,
-        2,
-        7,
-        31,
-        32,
-        33,
-        255,
-        0x7fff_ffff,
-        0x8000_0000,
-        u32::MAX,
-        rng.next_u32(),
-        rng.next_u32(),
-    ];
-    for (n, value) in values.iter().enumerate() {
-        let _ = writeln!(constants, "%u{n} = OpConstant %uint {value}");
-        uints.push(format!("%u{n}"));
-    }
-    let mut ints = Vec::new();
-    for (n, value) in [0i32, 1, -1, i32::MIN, i32::MAX, -7].iter().enumerate() {
-        let _ = writeln!(constants, "%i{n} = OpConstant %int {value}");
-        ints.push(format!("%i{n}"));
-    }
-    let mut floats = Vec::new();
-    for (n, value) in [
-        "0.0", "-0.0", "0.5", "1.0", "-1.5", "3.25", "1e30", "-1e-30", "65504.0",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let _ = writeln!(constants, "%f{n} = OpConstant %float {value}");
-        floats.push(format!("%f{n}"));
-    }
-    for word in 0..OWN_WORDS {
-        let _ = writeln!(constants, "%k{word} = OpConstant %uint {word}");
-    }
-    let _ = writeln!(
-        constants,
-        "%inf_bits = OpConstant %uint {}\n%nan_bits = OpConstant %uint {}",
-        f32::INFINITY.to_bits(),
-        f32::NAN.to_bits() | 1 << 31
-    );
+pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
+    let profile = Profile {
+        stores: profile.stores && stage != Stage::Vertex,
+        ..profile
+    };
+    let Constants {
+        text: constants,
+        mut uints,
+        mut ints,
+        mut floats,
+    } = Constants::draw(rng);
     let subgroups = if profile.subgroups {
         SUBGROUP_CAPABILITIES
     } else {
         ""
     };
+    let declared = stage.declared();
+    let size = match stage {
+        Stage::Compute(size) => size.to_string(),
+        Stage::Vertex | Stage::Fragment => String::new(),
+    };
+    let early = if stage == Stage::Fragment && rng.below(4) == 0 {
+        "OpExecutionMode %main EarlyFragmentTests\n"
+    } else {
+        ""
+    };
     let mut text = HEADER
-        .replace("{subgroups}", subgroups)
-        .replace("{size}", &size.to_string())
+        .replace("{entry}", declared.entry)
+        .replace("{globals}", declared.globals)
+        .replace("{start}", declared.start)
+        .replace("{capabilities}", subgroups)
+        .replace("{size}", &size)
+        .replace("{early}", early)
         .replace("{own}", &OWN_WORDS.to_string())
         .replace("{constants}", &constants);
     // Infinities, NaNs and subnormals reach the floats through their bits.
@@ -1089,6 +1342,17 @@ pub fn generate(rng: &mut Prng, size: u32, profile: Profile) -> String {
     text.push_str("%v4a = OpCompositeConstruct %v4float %f3 %nan %f2 %tiny\n%u2a = OpCompositeConstruct %v2uint %lane %gx\n");
     floats.extend(["%inf".into(), "%nan".into(), "%tiny".into()]);
     uints.extend(["%gx".into(), "%lane".into(), "%base".into(), "%wx".into()]);
+    match stage {
+        Stage::Compute(_) => {}
+        Stage::Vertex => {
+            uints.extend(["%a00".into(), "%a03".into()]);
+            ints.extend(["%a11".into(), "%a12".into()]);
+        }
+        Stage::Fragment => {
+            uints.push("%tint".into());
+            floats.push("%rise".into());
+        }
+    }
     for word in 0..4 {
         let _ = writeln!(
             text,
@@ -1098,6 +1362,7 @@ pub fn generate(rng: &mut Prng, size: u32, profile: Profile) -> String {
     }
     let mut generator = Generator {
         rng,
+        stage,
         profile,
         text,
         next: 0,

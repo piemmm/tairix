@@ -400,7 +400,7 @@ where
     /// [`NULL_MEM_MAP`] (fail closed with [`Errno::NotImplemented`]); the boot path installs the concrete `kernel/mem`
     /// producer through [`Self::with_mem_map`] once `SP5b` lands. Held as a
     /// `'static` borrow, exactly like the console device and spawn producer.
-    mem_map: &'static (dyn MemMap + 'static),
+    pub(crate) mem_map: &'static (dyn MemMap + 'static),
     /// The architecture-specific demand-paged file-mapping producer the
     /// `file_map` / `file_unmap` syscalls and the user-fault resolver drive
     /// to reserve, back, and release read-only file regions in the caller's
@@ -5723,7 +5723,7 @@ where
             }
             // Already resident: another resolution won the race; the
             // retried access succeeds as-is.
-            Err(Errno::BadAddress) => Backing::Backed,
+            Err(Errno::AlreadyExists) => Backing::Backed,
             Err(refused) => Backing::Refused(refusal_unbacked(refused)),
         }
     }
@@ -5794,7 +5794,7 @@ where
                 // Publishing just this one page keeps per-fault work
                 // O(log n), where a re-freeze per fault would make touching
                 // a large mapping O(N²).
-                Ok(()) | Err(Errno::BadAddress) => {
+                Ok(()) | Err(Errno::AlreadyExists) => {
                     self.publish_region_mapping(process, page_va, 1);
                     return Backing::Backed;
                 }
@@ -5855,12 +5855,16 @@ where
         let Some(tier) = tairix_kernel_mem::ramzip::global() else {
             return Backing::Elsewhere;
         };
-        let cpu = SchedulerArch::current_cpu(self.arch);
-        let outcome = crate::kthread::with_current_live_space(cpu, |live| {
-            live.ramzip_fault_in(tier, fault_va, self.log_sink)
+        // Making room for the page may park the task onto another CPU, so each
+        // try reads its own.
+        let outcome = restored(&crate::memstats::MEM_STATS, || {
+            crate::kthread::with_current_live_space(SchedulerArch::current_cpu(self.arch), |live| {
+                live.ramzip_fault_in(tier, fault_va, self.log_sink)
+            })
         });
         match outcome {
             Some(RamzipFaultOutcome::Handled) => {
+                let cpu = SchedulerArch::current_cpu(self.arch);
                 let page_va = fault_va & !(PAGE_SIZE as u64 - 1);
                 // Opportunistic warm restores while memory is comfortable:
                 // fault clustering brings back the faulted page's near,
@@ -6005,9 +6009,9 @@ where
     /// [`Unbacked::NoMemory`]. A page that became
     /// resident since the fault (a concurrent resolution) is a benign race
     /// folded per page: the walk commits it and moves on. Frame exhaustion
-    /// part-way leaves the low-water mark naming exactly the pages that
-    /// are resident (never a claim on frames the task does not hold) and
-    /// reports the fault unresolvable.
+    /// part-way leaves the low-water mark, the published snapshot and the
+    /// charges naming exactly the pages that are resident, and reports the
+    /// fault unresolvable.
     ///
     /// `process` and `thread` are the kernel-trusted faulting task, never
     /// caller-supplied values.
@@ -6050,58 +6054,31 @@ where
         if let Err(refused) = charged {
             return Backing::Refused(refusal_unbacked(refused));
         }
-        // Reserve physical headroom for every growth page this fault will
-        // back, *before* touching any page table: stack growth is subject to
-        // the same no-overcommit budget as `mem_map`, so a stack that cannot
-        // grow because RAM is committed elsewhere fails closed here rather
-        // than being backed and then unable to fault a later page. The
-        // committed pages are consumed one at a time by the `map` calls
-        // below (each `map_anonymous` converts one reservation to
-        // residency), and any still-uncommitted on an early stop are
-        // released when the task is reclaimed.
-        let growth_pages = growth_bytes / PAGE_SIZE as u64;
-        let uncharge = |unmapped: u64| {
-            self.aspaces.write().credit_aspace_bytes(process, unmapped);
-        };
-        if let Err(refused) = self.mem_map.commit(growth_pages) {
-            uncharge(growth_bytes);
-            return Backing::Refused(refusal_unbacked(refused));
-        }
-        // Walk downward from the page below the committed base to the
-        // faulting page, committing each page as it is backed so the
-        // low-water mark is truthful even if the walk stops early.
-        // Cannot underflow: `page_va < committed_base` inside the growth
-        // room, so every `next` in the walk is `>= page_va > 0`.
-        let mut next = span.committed_base() - PAGE_SIZE as u64;
+        let pages = |bytes: u64| bytes / PAGE_SIZE as u64;
+        let mut lowest = span.committed_base();
         let mut committed = 0u64;
-        loop {
-            match self.mem_map.map(PAGE_SIZE, MapFlags::FIXED, next) {
-                // Freshly backed, or already resident because another
-                // resolution won the race — either way the page is there,
-                // and whichever resolution commits it keeps its charge.
-                Ok(_) | Err(Errno::BadAddress) => {
-                    committed += self.aspaces.write().commit_stack_page(thread, next);
-                }
-                // Frame exhaustion or an uninstalled producer, never a panic.
-                // Pages already committed above stay resident and recorded;
-                // the rest of the charge is given back.
-                Err(refused) => {
-                    uncharge(growth_bytes - committed);
-                    return Backing::Refused(refusal_unbacked(refused));
-                }
-            }
-            if next == page_va {
-                break;
-            }
-            next -= PAGE_SIZE as u64;
-        }
+        let grown = self
+            .mem_map
+            .grow_down(page_va, pages(growth_bytes), &mut |page| {
+                // A page another resolution backed first is charged by
+                // whichever commits it.
+                committed += self.aspaces.write().commit_stack_page(thread, page);
+                lowest = page;
+            });
         if committed < growth_bytes {
-            uncharge(growth_bytes - committed);
+            self.aspaces
+                .write()
+                .credit_aspace_bytes(process, growth_bytes - committed);
         }
-        // The walk backed exactly the pages it reserved room for, so publish
-        // that range rather than the caller's whole resident set.
-        self.publish_region_mapping(process, page_va, growth_pages);
-        Backing::Backed
+        // Refused or not, what was backed is the caller's to name in a call.
+        let backed = pages(span.committed_base() - lowest);
+        if backed > 0 {
+            self.publish_region_mapping(process, lowest, backed);
+        }
+        match grown {
+            Ok(()) => Backing::Backed,
+            Err(refused) => Backing::Refused(refusal_unbacked(refused)),
+        }
     }
 
     /// Reclaim every kernel-held resource of a task that has terminated —
@@ -8428,6 +8405,23 @@ pub(crate) fn ramzip_unbacked(failure: tairix_kernel_mem::FaultError) -> Unbacke
         | FaultError::PhysUnmapped
         | FaultError::PageTable(PageTableError::AllocFailed(_)) => Unbacked::NoMemory,
         _ => Unbacked::Invalid,
+    }
+}
+
+/// What `restore`, bringing one compressed page back, answers once the caches
+/// in `stats` can make it no more room: a restore refused for want of memory
+/// keeps its page, so it can be tried again.
+fn restored(
+    stats: &crate::memstats::MemStats,
+    mut restore: impl FnMut() -> Option<RamzipFaultOutcome>,
+) -> Option<RamzipFaultOutcome> {
+    let mut relief = stats.relief(PAGE_SIZE);
+    loop {
+        match restore() {
+            Some(RamzipFaultOutcome::Fatal(failure))
+                if ramzip_unbacked(failure) == Unbacked::NoMemory && relief.more() => {}
+            outcome => return outcome,
+        }
     }
 }
 
@@ -20316,6 +20310,119 @@ mod tests {
         );
     }
 
+    /// A signal producer that can stop a whole group, which `thread_create`
+    /// asks of the boot's before it admits a second thread.
+    struct StopsGroups;
+    impl crate::procsignal::ProcessSignal for StopsGroups {
+        fn resolve_child(&self, _sender: ProcessId, _pid: i64) -> Result<ProcessId, Errno> {
+            Err(Errno::NotFound)
+        }
+        fn signal_task(&self, _target: ProcessId, _signal: Signal) -> Result<(), Errno> {
+            Err(Errno::NotFound)
+        }
+        fn can_stop_group(&self) -> bool {
+            true
+        }
+    }
+
+    /// The stack each thread below asks for, a guard page short of the test
+    /// space's whole anonymous window.
+    const THREAD_STACK: usize = 7 * PAGE_SIZE;
+
+    /// A thread's first stack page is made room for from the kernel's caches,
+    /// as every draw for a process is.
+    #[test]
+    fn a_threads_first_stack_page_is_met_from_the_caches() {
+        use crate::memstats::MemStats;
+        use crate::test_cache::{promise_all_but, Hoard};
+
+        static POOL: tairix_sync::OnceCell<FrameAllocator> = tairix_sync::OnceCell::new();
+        install_trace_filter();
+        let sink = make_sink();
+        let cpu = crate::test_boot::claim_cpu();
+        let arch = Arc::new(TestArch::on_cpu(cpu));
+        // It admits the thread to this CPU.
+        let sched = Scheduler::new(SchedulerConfig::defaults_for(cpu + 1), arch.clone())
+            .expect("scheduler builds");
+        let task = crate::test_boot::claim_task();
+        let fixture = ThreadFixture::new(task, &[0u8; 8], sink);
+        let space = Arc::new(crate::procspace::ProcessSpace::for_test(
+            crate::procspace::host_test_space_over(&POOL, None),
+        ));
+        let _guard = crate::kthread::publish_live_space_for_test(cpu, Arc::clone(&space));
+        let frames = POOL.get().ok().flatten().expect("the space draws on it");
+        let stats: &'static MemStats = crate::forever(Box::new(MemStats::new()));
+        stats.system_pressure(frames);
+        let class = tairix_reclaim::ReclaimClass::CleanFileData;
+        let hoard = Hoard::registered(stats, class, frames, 100);
+        promise_all_but(frames, 0);
+        let promised = frames.committed_frames();
+        let producer = crate::live_producer::LiveMemMap::new(
+            crate::forever(Box::new(TestArch::on_cpu(cpu))),
+            stats,
+        );
+        let h = fixture
+            .handlers(&sched, &arch, sink)
+            .with_mem_map(crate::forever(Box::new(producer)))
+            .with_process_signal(&StopsGroups);
+
+        let thread = h
+            .thread_create(&fixture.context(task), THREAD_MAPPED, 0, THREAD_STACK, 0, 0)
+            .expect("room is made for its stack");
+        assert!(hoard.lock().pages() < 100);
+        assert_eq!(frames.committed_frames(), promised, "its page is resident");
+        let span = fixture
+            .aspaces
+            .read()
+            .stack_span(SecTaskId(thread))
+            .expect("recorded");
+        let first = Page::from_addr(VirtAddr::new(span.committed_base())).expect("aligned");
+        assert!(space.with(|live| live.translate_page(first)).is_some());
+
+        crate::procsignal::clear_kill_gate(thread);
+        tairix_kernel_sched_api::release_task_id(thread);
+    }
+
+    /// A thread refused its first stack page leaves its process and the
+    /// machine as they were: no reservation, no charge, no headroom held.
+    ///
+    /// Regression: one whose page was promised and then could not be mapped
+    /// left the promise standing until its process exited, so a program that
+    /// kept trying on a short machine made it shorter each time.
+    #[test]
+    fn a_thread_refused_its_stack_leaves_nothing_behind() {
+        install_trace_filter();
+        let sink = make_sink();
+        let cpu = crate::test_boot::claim_cpu();
+        let arch = Arc::new(TestArch::on_cpu(cpu));
+        let sched = make_sched(arch.clone());
+        let task = crate::test_boot::claim_task();
+        let fixture = ThreadFixture::new(task, &[0u8; 8], sink);
+        let space = Arc::new(crate::procspace::ProcessSpace::for_test(
+            crate::procspace::host_test_space!(),
+        ));
+        let _guard = crate::kthread::publish_live_space_for_test(cpu, Arc::clone(&space));
+        let producer: &'static StackGrowMemMap = crate::forever(Box::new(StackGrowMemMap::new()));
+        *producer.fail_from.lock() = Some(0);
+        let h = fixture
+            .handlers(&sched, &arch, sink)
+            .with_mem_map(producer)
+            .with_process_signal(&StopsGroups);
+        let charged = || fixture.aspaces.read().mapped_aspace_bytes(ProcessId(task));
+        let before = charged();
+        // Its reservation all but fills the window, so a second try shows the
+        // first gave it back.
+        for _ in 0..2 {
+            assert_eq!(
+                h.thread_create(&fixture.context(task), THREAD_MAPPED, 0, THREAD_STACK, 0, 0),
+                Err(Errno::OutOfMemory)
+            );
+            assert_eq!(*producer.promised.lock(), 0);
+            assert_eq!(charged(), before);
+        }
+        assert_eq!(producer.maps.lock().len(), 2, "each try reached its page");
+    }
+
     /// `futex_wait` refuses a misaligned word before registering anything, and
     /// answers `WouldBlock` — not a park — when the word no longer holds the
     /// value the caller observed. That is the lost-wake-up race closing: the
@@ -25664,6 +25771,7 @@ mod tests {
         // is born poisoned and every launch re-reads the bundle.
         crate::test_boot::publish_hash_key();
         store.install_reclaim(
+            &crate::memstats::MemStats::new(),
             tairix_reclaim::CacheBudget::from_backing(1 << 24),
             pressure,
             audit,
@@ -35320,6 +35428,7 @@ mod tests {
         fn commit(&self, _pages: u64) -> Result<(), Errno> {
             Ok(())
         }
+        fn uncommit(&self, _pages: u64) {}
         fn map(
             &self,
             len: usize,
@@ -37424,7 +37533,7 @@ mod tests {
         )
         .unwrap();
         let base = h.file_map(&ctx, fd, 0, 0x1000).expect("maps");
-        *fm.map_page_result.lock() = Err(Errno::BadAddress);
+        *fm.map_page_result.lock() = Err(Errno::AlreadyExists);
         assert_eq!(h.resolve_file_fault(ProcessId(2), base), Backing::Backed);
         *fm.map_page_result.lock() = Err(Errno::OutOfMemory);
         assert_eq!(
@@ -38579,6 +38688,8 @@ mod tests {
         /// Page counts the growth path took no-overcommit headroom for, so a
         /// test can assert a reservation is not charged twice.
         commits: tairix_sync::SpinLock<Vec<u64>>,
+        /// Pages of headroom taken and neither mapped nor given back.
+        promised: tairix_sync::SpinLock<u64>,
     }
     impl StackGrowMemMap {
         fn new() -> Self {
@@ -38587,6 +38698,7 @@ mod tests {
                 map_result: tairix_sync::SpinLock::new(Ok(())),
                 fail_from: tairix_sync::SpinLock::new(None),
                 commits: tairix_sync::SpinLock::new(Vec::new()),
+                promised: tairix_sync::SpinLock::new(0),
             }
         }
     }
@@ -38607,7 +38719,11 @@ mod tests {
             // double; the tests drive the exhaustion path through `map`'s
             // `fail_from`, which is where the fixtures model frame pressure.
             self.commits.lock().push(pages);
+            *self.promised.lock() += pages;
             Ok(())
+        }
+        fn uncommit(&self, pages: u64) {
+            *self.promised.lock() -= pages;
         }
         fn map(
             &self,
@@ -38625,7 +38741,11 @@ mod tests {
                     return Err(Errno::OutOfMemory);
                 }
             }
-            self.map_result.lock().map(|()| addr_hint)
+            let mapped = self.map_result.lock().map(|()| addr_hint);
+            if mapped.is_ok() {
+                *self.promised.lock() -= 1;
+            }
+            mapped
         }
         fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno> {
             if !holds() {
@@ -38653,10 +38773,21 @@ mod tests {
         KernelSyscallHandlers<'static, TestArch>,
         &'static TestSink,
     ) {
+        stack_fault_fixture_on(TestArch::with_cpus(1))
+    }
+
+    /// [`stack_fault_fixture`] over `arch`.
+    fn stack_fault_fixture_on(
+        arch: TestArch,
+    ) -> (
+        &'static StackGrowMemMap,
+        &'static RwLock<AddressSpaceRegistry>,
+        KernelSyscallHandlers<'static, TestArch>,
+        &'static TestSink,
+    ) {
         install_trace_filter();
         let sink = make_sink();
-        let arch: &'static Arc<TestArch> =
-            crate::forever(Box::new(Arc::new(TestArch::with_cpus(1))));
+        let arch: &'static Arc<TestArch> = crate::forever(Box::new(Arc::new(arch)));
         let sched = crate::forever(Box::new(make_sched(arch.clone())));
         let table = crate::forever(Box::new(RwLock::new(CapTable::new())));
         let ipc = crate::forever(Box::new(RwLock::new(PortRegistry::new())));
@@ -39029,11 +39160,18 @@ mod tests {
     fn resolve_stack_fault_folds_the_resident_race_and_fails_closed_on_oom() {
         let (producer, aspaces, h, _sink) = stack_fault_fixture();
         let fault = STACK_COMMITTED_BASE - PAGE_SIZE as u64;
+        // A frame nothing can reach to scrub is a refusal, not a page there.
         *producer.map_result.lock() = Err(Errno::BadAddress);
+        assert_eq!(
+            h.resolve_stack_fault(ProcessId(2), SecTaskId(2), fault),
+            Backing::Refused(Unbacked::Invalid)
+        );
+        *producer.map_result.lock() = Err(Errno::AlreadyExists);
         assert_eq!(
             h.resolve_stack_fault(ProcessId(2), SecTaskId(2), fault),
             Backing::Backed
         );
+        assert_eq!(*producer.promised.lock(), 0, "its headroom went unused");
         assert_eq!(
             aspaces
                 .read()
@@ -39081,6 +39219,51 @@ mod tests {
                 .committed_base(),
             STACK_COMMITTED_BASE - page
         );
+    }
+
+    /// A growth refused part-way leaves what it backed usable and nothing
+    /// else behind: those pages are in the snapshot a system call's copy
+    /// walks, and the rest's headroom is given back.
+    ///
+    /// Regression: a process that outlived the refusal, as one that meets it
+    /// in a copy does, was refused every buffer in those pages, and held the
+    /// rest's headroom until it exited.
+    #[test]
+    fn a_growth_refused_part_way_keeps_only_what_it_backed() {
+        let cpu = crate::test_boot::claim_cpu();
+        let (producer, aspaces, h, _sink) = stack_fault_fixture_on(TestArch::on_cpu(cpu));
+        let below = |pages: u64| {
+            Page::from_addr(VirtAddr::new(
+                STACK_COMMITTED_BASE - pages * PAGE_SIZE as u64,
+            ))
+            .expect("aligned")
+        };
+        // The snapshot as the fault finds it, and the live space as the walk
+        // leaves it, the one page it backed mapped.
+        let mut live = AddressSpace::new(HostPageTable::new());
+        aspaces
+            .write()
+            .register(
+                ProcessId(2),
+                Box::new(live.freeze().unwrap()),
+                Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE)),
+            )
+            .expect("registers");
+        live.map(below(1), Frame(9), MapFlags::READ | MapFlags::USER)
+            .expect("maps");
+        let (live, _observer) = PublishedLive::published(live);
+        let _guard = crate::kthread::publish_live_space_for_test(cpu, live);
+
+        *producer.fail_from.lock() = Some(1);
+        assert_eq!(
+            h.resolve_stack_fault(ProcessId(2), SecTaskId(2), below(3).start().as_u64()),
+            Backing::Refused(Unbacked::NoMemory)
+        );
+        let reg = aspaces.read();
+        let (snapshot, _) = reg.resolve(ProcessId(2)).expect("registered");
+        assert!(snapshot.translate(below(1)).is_some(), "backed and named");
+        assert!(snapshot.translate(below(2)).is_none());
+        assert_eq!(*producer.promised.lock(), 0);
     }
 
     /// A fault-kill inside the stack span names the stack classes: a
@@ -39258,6 +39441,7 @@ mod tests {
         fn commit_anonymous(&mut self, _pages: u64) -> Result<(), LiveSpaceError> {
             Err(LiveSpaceError::Anon(AnonError::OutOfMemory))
         }
+        fn uncommit_anonymous(&mut self, _pages: u64) {}
         fn reserve_anonymous_at(&mut self, _base: u64, _pages: u64) -> Result<u64, LiveSpaceError> {
             Err(LiveSpaceError::Anon(AnonError::OutOfMemory))
         }
@@ -44217,6 +44401,49 @@ mod tests {
         let ctl = crate::forever(Box::new(UnsupportedController));
         let h = KernelSyscallHandlers::new(sched, table, arch, sink, irq, ctl, ipc, aspaces, rng);
         (aspaces, h)
+    }
+
+    /// A compressed page the machine has no frame to restore into is made room
+    /// for from the caches, and its process ends only once they hold too
+    /// little; one whose contents are lost is not tried again.
+    #[test]
+    fn a_compressed_page_is_restored_into_room_the_caches_make() {
+        use crate::memstats::MemStats;
+        use crate::test_cache::{counted_ram, promise_all_but, Hoard};
+        use tairix_kernel_mem::FaultError;
+
+        let frames = counted_ram(4096);
+        let stats = MemStats::new();
+        stats.system_pressure(frames);
+        let class = tairix_reclaim::ReclaimClass::CleanFileData;
+        let hoard = Hoard::registered(&stats, class, frames, 100);
+        let restore = || {
+            Some(match frames.commit(1) {
+                Ok(()) => RamzipFaultOutcome::Handled,
+                Err(_) => RamzipFaultOutcome::Fatal(FaultError::OutOfMemory),
+            })
+        };
+        promise_all_but(frames, 0);
+        assert_eq!(restored(&stats, restore), Some(RamzipFaultOutcome::Handled));
+        assert!(hoard.lock().pages() < 100);
+
+        let mut tries = 0;
+        let lost = Some(RamzipFaultOutcome::Fatal(FaultError::Lost));
+        let answered = restored(&stats, || {
+            tries += 1;
+            lost
+        });
+        assert_eq!((answered, tries), (lost, 1));
+
+        while hoard.lock().pages() > 0 {
+            promise_all_but(frames, 0);
+            assert_eq!(restored(&stats, restore), Some(RamzipFaultOutcome::Handled));
+        }
+        promise_all_but(frames, 0);
+        assert_eq!(
+            restored(&stats, restore),
+            Some(RamzipFaultOutcome::Fatal(FaultError::OutOfMemory))
+        );
     }
 
     /// Direct reclaim is fail-closed before boot wires the tier: with no

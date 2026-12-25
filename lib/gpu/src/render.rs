@@ -22,7 +22,7 @@ use crate::pipeline::{plan_stage, PipelineState, Released, StagePlan};
 use crate::wire::{put_name, take_name, Reader, Wire, Writer};
 use crate::{CompareOp, Error, MAX_DRAW_VERTEX_BUFFERS, MAX_PASS_ATTACHMENTS};
 
-pub use tairix_raster::{Blend, BlendFactor, BlendOp, DepthBias, LogicOp, StencilOp};
+pub use tairix_raster::{Blend, BlendFactor, BlendOp, DepthBias, LogicOp, StencilFace, StencilOp};
 
 /// The most vertex attributes a device may state a render pipeline reads:
 /// past every device's.
@@ -90,6 +90,33 @@ pub enum Topology {
 }
 
 impl Topology {
+    /// The primitives a run of `positions` of its vertices makes.
+    #[must_use]
+    pub const fn primitives(self, positions: u32) -> u32 {
+        match self {
+            Self::Points => positions,
+            Self::Lines => positions / 2,
+            Self::LineStrip => positions.saturating_sub(1),
+            Self::Triangles => positions / 3,
+            Self::TriangleStrip | Self::TriangleFan => positions.saturating_sub(2),
+        }
+    }
+
+    /// The positions of its run primitive `i` reads, in the order its corners
+    /// are taken — the first is its provoking vertex — and how many it reads.
+    #[must_use]
+    pub const fn corners(self, i: u32) -> ([u32; 3], usize) {
+        match self {
+            Self::Points => ([i, 0, 0], 1),
+            Self::Lines => ([2 * i, 2 * i + 1, 0], 2),
+            Self::LineStrip => ([i, i + 1, 0], 2),
+            Self::Triangles => ([3 * i, 3 * i + 1, 3 * i + 2], 3),
+            Self::TriangleStrip if i % 2 == 1 => ([i, i + 2, i + 1], 3),
+            Self::TriangleStrip => ([i, i + 1, i + 2], 3),
+            Self::TriangleFan => ([i + 1, i + 2, 0], 3),
+        }
+    }
+
     /// Whether an index of all ones starts it afresh where restart is set.
     const fn restarts(self) -> bool {
         matches!(
@@ -154,6 +181,22 @@ pub struct StencilFaceState {
     pub write_mask: u8,
 }
 
+impl StencilFaceState {
+    /// The face's test of a draw naming `reference`.
+    #[must_use]
+    pub const fn against(self, reference: u8) -> StencilFace {
+        StencilFace {
+            fail: self.fail,
+            pass: self.pass,
+            depth_fail: self.depth_fail,
+            compare: self.compare,
+            compare_mask: self.compare_mask,
+            write_mask: self.write_mask,
+            reference,
+        }
+    }
+}
+
 /// The depth-stencil attachment a pipeline renders with, and how its draws
 /// test and write it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -167,6 +210,20 @@ pub struct DepthStencilState {
     pub depth_write: bool,
     /// The stencil test of front and back faces, where there is one.
     pub stencil: Option<[StencilFaceState; 2]>,
+}
+
+impl DepthStencilState {
+    /// Whether testing a fragment may change the depth or stencil held.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        let changes = |face: &StencilFaceState| {
+            face.write_mask != 0
+                && [face.fail, face.pass, face.depth_fail]
+                    .iter()
+                    .any(|&op| op != StencilOp::Keep)
+        };
+        self.depth_write || self.stencil.is_some_and(|faces| faces.iter().any(changes))
+    }
 }
 
 /// How many samples a pipeline renders with and which its draws may cover.
@@ -638,7 +695,9 @@ impl<B: Backend> Shared<B> {
         };
         #[cfg(test)]
         crate::fair::held::note_making();
-        let prepared = self.backend.render(&device, info, &plan)?;
+        let prepared = self.backend.render(&device, info, &plan, |bytes| {
+            self.model.lock().host_charge(context, bytes)
+        })?;
         drop(plan);
         let fixed = FixedFunction::of(&request.state)?;
         let held = [
@@ -805,10 +864,7 @@ fn components(varyings: &[Varying]) -> u32 {
 
 /// The varying of `varyings` holding component `component` of `location`.
 pub(crate) fn holding(varyings: &[Varying], location: u32, component: u32) -> Option<&Varying> {
-    varyings.iter().find(|v| {
-        v.location == location
-            && (v.component..v.component.saturating_add(v.components)).contains(&component)
-    })
+    varyings.iter().find(|v| v.holds(location, component))
 }
 
 /// The channels, red at bit 0, `entry`'s outputs write of each of `state`'s

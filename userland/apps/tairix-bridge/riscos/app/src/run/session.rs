@@ -27,7 +27,7 @@ use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launches::{task_line, Again, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
 use tairix_riscos_app::panes::{self, Held, Step, To, Was};
-use tairix_riscos_app::screen::{admits, footprint};
+use tairix_riscos_app::screen::{admits, footprint, unshown};
 use tairix_riscos_app::stacking::{self, Follow, Placed};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
 use tairix_riscos_arm::cpu::Unmodelled;
@@ -1474,7 +1474,7 @@ impl Session {
         let looks = (around.endpoint, around.desktop, around.theme);
         match ScreenWindow::open(around.client, looks, screen, &title, around.scaling) {
             Ok(window) => self.keep_screen(around.client, context, window),
-            Err(why) => self.note(format!("{title}'s screen could not be shown: {why}.")),
+            Err(why) => self.note(unshown(&title, &why)),
         }
     }
 
@@ -2424,12 +2424,13 @@ impl Session {
 
     /// The desktop refused a resize of `window`.
     pub fn resize_refused(&mut self, window: u64) {
-        if let Some(screen) = self
+        let note = self
             .screens
             .values_mut()
             .find(|screen| screen.id() == window)
-        {
-            screen.view_refused();
+            .and_then(ScreenWindow::view_refused);
+        if let Some(note) = note {
+            self.note(note);
         }
     }
 
@@ -2448,8 +2449,13 @@ impl Session {
         self.slots
             .follow((&mut *around.client, around.endpoint), &self.windows);
         self.follow_stacking(around.client);
-        for screen in self.screens.values_mut() {
-            screen.paint(around.client, (scale, theme));
+        let notes: Vec<String> = self
+            .screens
+            .values_mut()
+            .filter_map(|screen| screen.paint(around.client, (scale, theme)))
+            .collect();
+        for note in notes {
+            self.note(note);
         }
         for window in self.windows.values_mut() {
             window.paint(around.client, looks);

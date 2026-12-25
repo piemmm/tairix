@@ -615,12 +615,20 @@ pub enum ClearValue {
 }
 
 impl ClearValue {
-    /// The value as `format` holds it, which a clear writes: each integer
-    /// channel its value's low bits, read as the channel reads them.
+    /// The value as `format` holds it, which a clear writes: each float
+    /// channel the one a texel of it reads as, and each integer channel its
+    /// value's low bits, read as the channel reads them.
     #[must_use]
     pub fn held(self, format: Format) -> Self {
+        use crate::software::texel::{decode, encode, Plane, SrgbSearch};
         let widths = format.channel_widths();
         match self {
+            Self::Float(channels) => {
+                let bits = channels.map(f32::to_bits);
+                let texel = encode(format, Plane::Colour, bits, &SrgbSearch);
+                let read = decode(format, Plane::Colour, texel, &SrgbSearch);
+                Self::Float(read.map(f32::from_bits))
+            }
             Self::Uint(channels) => Self::Uint(core::array::from_fn(|at| {
                 let width = widths[at];
                 if width >= u32::BITS {
@@ -633,7 +641,7 @@ impl ClearValue {
                 let shift = u32::BITS.saturating_sub(widths[at]).min(u32::BITS - 1);
                 (channels[at] << shift) >> shift
             })),
-            value => value,
+            Self::DepthStencil { .. } => self,
         }
     }
 

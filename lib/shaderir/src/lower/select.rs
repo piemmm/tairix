@@ -485,20 +485,18 @@ impl Selection<'_, '_, '_> {
             Op::BIT_FIELD_INSERT => {
                 let (base, ty) = self.data(2)?;
                 let (insert, _) = self.data(3)?;
-                let (offset, by_ty) = self.data(4)?;
-                let (bits, _) = self.data(5)?;
-                self.bit_field(BitField::Insert, (base, ty), insert, (offset, by_ty), bits)
+                let (offset, bits) = (self.data(4)?, self.data(5)?);
+                self.bit_field(BitField::Insert, (base, ty), insert, (offset, bits))
             }
             Op::BIT_FIELD_S_EXTRACT | Op::BIT_FIELD_U_EXTRACT => {
                 let (base, ty) = self.data(2)?;
-                let (offset, by_ty) = self.data(3)?;
-                let (bits, _) = self.data(4)?;
+                let (offset, bits) = (self.data(3)?, self.data(4)?);
                 let kind = if op == Op::BIT_FIELD_S_EXTRACT {
                     BitField::SExtract
                 } else {
                     BitField::UExtract
                 };
-                self.bit_field(kind, (base, ty), base, (offset, by_ty), bits)
+                self.bit_field(kind, (base, ty), base, (offset, bits))
             }
             Op::BIT_REVERSE => self.map1(Op1::BitReverse),
             Op::BIT_COUNT => {
@@ -775,11 +773,11 @@ impl Selection<'_, '_, '_> {
         op: BitField,
         (base, ty): Data,
         insert: Reg,
-        (offset, by_ty): Data,
-        bits: Reg,
+        ((offset, by_ty), (bits, counted)): (Data, Data),
     ) -> Result<(), Fault> {
         let (scalar, count) = self.l.components(ty)?;
         let (by, _) = self.l.components(by_ty)?;
+        let (bits_by, _) = self.l.components(counted)?;
         let uniform =
             base.is_uniform() && insert.is_uniform() && offset.is_uniform() && bits.is_uniform();
         let dst = self.result(uniform)?;
@@ -787,6 +785,7 @@ impl Selection<'_, '_, '_> {
             op,
             num: scalar,
             by,
+            bits_by,
             count,
             dst,
             base,

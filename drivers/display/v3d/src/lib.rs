@@ -3,26 +3,32 @@
 //! [`qpu`] is the instruction set its shader processors run: every
 //! instruction modelled as the hardware holds it, encoded and decoded totally,
 //! and shown in the notation Mesa's V3D tools use. [`compile`] turns a lowered
-//! compute shader into a [`program::Program`] of those instructions, which
-//! [`admit`] checks whole before the driver runs it; [`service`] is the
-//! compile sandbox the compiler runs in.
+//! compute, vertex or fragment shader into a [`program::Program`] of those
+//! instructions, which [`admit`] checks whole before the driver runs it;
+//! [`service`] is the compile sandbox the compiler runs in.
 //!
-//! [`cl`] is the control lists its control list executor runs, [`transfer`]
-//! the frames a buffer copy, fill or update runs as through the tile buffer,
-//! [`layout`] where an image's texels lie as the TMU derives them,
-//! [`texture`] the texture and sampler states it reads them through,
+//! [`cl`] is the packets its control list executor runs and the records their
+//! draws name, [`lists`] the two lists every frame runs, [`frame`] how a frame
+//! falls in tiles, [`target`] how a tile holds each format it renders,
+//! [`transfer`] the frames a buffer copy, fill or update runs as through the
+//! tile buffer, [`layout`] where an image's texels lie as the TMU derives
+//! them, [`texture`] the texture and sampler states it reads them through,
 //! [`image`] the images, views, texel buffers and samplers `lib/gpu` makes,
 //! [`csd`] the compute jobs a dispatch runs as, [`pipeline`] a compute
-//! pipeline's program and memory, [`engine`] the thread that runs jobs on the
-//! GPU one at a time, and [`hang`] what it reads of the GPU as a reset stops
-//! work. The GPU is served through `lib/gpu` ([`backend`], [`info`]) over a
-//! [`platform`]: the kernel's DMA contexts and reset, the GPU's register
-//! windows, and the compile sandbox.
+//! pipeline's program and memory, [`render`] a render pipeline's programs and
+//! state, `pass` the steps a render pass runs as and `kept` the memory its
+//! frames lie in, `own` the programs the driver runs itself, [`engine`] the
+//! thread that runs jobs on the GPU one at a time, and [`hang`] what it reads
+//! of the GPU as a reset stops work. The GPU is served through `lib/gpu`
+//! ([`backend`], [`info`]) over a [`platform`]: the kernel's DMA contexts and
+//! reset, the GPU's register windows, and the compile sandbox.
 
 #![no_std]
 // Each table of every variant is sized by the compiler's own count of them,
 // so none can fall out of step with its enum.
 #![feature(variant_count)]
+// Memory the host refuses is an error to the client whose object wanted it.
+#![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -40,18 +46,24 @@ pub mod gpu_model;
 pub mod hang;
 pub mod image;
 pub mod info;
+mod kept;
 pub mod layout;
+pub mod lists;
 #[cfg(feature = "test-support")]
 pub mod model;
 mod moves;
+mod own;
+mod pass;
 pub mod pipeline;
 pub mod platform;
 pub mod program;
 pub mod qpu;
 pub mod regs;
+pub mod render;
 #[cfg(freestanding)]
 pub mod rt;
 pub mod service;
+pub mod target;
 mod texels;
 pub mod texture;
 pub mod transfer;
@@ -68,7 +80,7 @@ use tairix_partids::bcm2711::V3D_COMPATIBLE;
 
 use crate::backend::V3d;
 use crate::engine::{Engine, Record};
-use crate::moves::Moves;
+use crate::own::OwnPrograms;
 use crate::platform::Platform;
 
 /// The capabilities the driver runs with, which its signed manifest requests:
@@ -158,21 +170,25 @@ pub fn open<P: Platform, L: Recorder<Record>>(
     total_ram_bytes: u64,
     clock: Arc<dyn MonotonicClock + Send + Sync>,
 ) -> Result<(Device, Engine<P, L>), OpenRefused> {
-    let (windows, qpus) = engine::wake(&platform, &mut log)?;
-    let info = info::info(total_ram_bytes, qpus)
+    let (windows, core) = engine::wake(&platform, &mut log)?;
+    let info = info::info(total_ram_bytes, core.qpus)
         .map_err(OpenRefused::at("gpu: its statement could not be made"))?;
     let depths = info.engines(1);
-    let moves = Moves::compile(&platform, qpus)
-        .map_err(OpenRefused::at("gpu: its texel moves would not compile"))?;
-    if backend::kept_bytes(moves.bytes()) > info::MAX_ALLOCATION_BYTES {
+    let programs = OwnPrograms::compile(&platform, core)
+        .map_err(own::unmade)
+        .map_err(OpenRefused::at("gpu: its own programs would not compile"))?;
+    if backend::kept_bytes(programs.bytes()) > info::MAX_ALLOCATION_BYTES {
         return Err(OpenRefused {
-            step: "gpu: its texel moves are past what a context may hold",
+            step: "gpu: its own programs are past what a context may hold",
             reason: DriverError::Unsupported,
         });
     }
-    let (backend, shared) = V3d::new(platform, qpus, moves);
+    let (backend, shared) = V3d::new(platform, core, programs);
     let engine = Engine::new(shared, log, windows);
     let device = Device::hardware(backend, info, &depths, clock)
         .map_err(OpenRefused::at("gpu: its device could not be made"))?;
     Ok((device, engine))
 }
+
+#[cfg(test)]
+mod scene_tests;

@@ -379,7 +379,7 @@ impl Kit {
 }
 
 /// A uniform-constant variable of `ty` at set 0, `binding`.
-fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
+pub(crate) fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
     let pointer = b.pointer(StorageClass::UNIFORM_CONSTANT, ty)?;
     let variable = b.variable(pointer, StorageClass::UNIFORM_CONSTANT)?;
     b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;

@@ -1,13 +1,14 @@
 //! Which texels a sample reads: the texel a coordinate falls in, how an
-//! address mode wraps it, the layer an arrayed coordinate names, the levels a
-//! level of detail reads, and where a direction meets a cube — its face, its
-//! place there, and the face a texel past an edge lies on. The software
-//! device samples by these rules, and a device's model reads its hardware's
-//! lookups by them, so the two pick the same texels.
+//! address mode wraps it, the layer an arrayed coordinate names, what its
+//! derivatives make it cover, the levels a level of detail reads, and where a
+//! direction meets a cube — its face, its place there, and the face a texel
+//! past an edge lies on. The software device samples by these rules, and a
+//! device's model reads its hardware's lookups by them, so the two pick the
+//! same texels.
 
 use tairix_util::mathf;
 
-use crate::sampler::AddressMode;
+use crate::sampler::{AddressMode, MAX_LOD_BIAS};
 
 /// The texel the texel-space coordinate `x` falls in: its floor, held well
 /// within an `i64`, so a wild coordinate wraps or clamps like any other.
@@ -88,6 +89,100 @@ pub enum Levels {
     },
 }
 
+impl Levels {
+    /// The level read, one between the two where they are blended: what a
+    /// query of a sample's level answers.
+    #[must_use]
+    pub fn read(self) -> f64 {
+        match self {
+            Self::One(level) => f64::from(level),
+            Self::Two { low, toward, .. } => f64::from(low) + toward,
+        }
+    }
+}
+
+/// The level of detail of a sample whose coordinate does not change from one
+/// pixel to the next: the least a shader can hold.
+const STILL: f64 = f32::MIN as f64;
+
+/// What a sample covers of the first level its view sees.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Footprint {
+    /// The level of detail it is read at, before its sampler's bias.
+    pub level: f64,
+    /// The places along its longer side it averages: more than one for a
+    /// sampler that filters anisotropically alone.
+    pub probes: u32,
+    /// Whether its longer side is the change along a row of pixels, not down
+    /// a column.
+    pub along_row: bool,
+}
+
+impl Footprint {
+    /// That of a sample given its level of detail.
+    #[must_use]
+    pub const fn at(level: f64) -> Self {
+        Self {
+            level,
+            probes: 1,
+            along_row: false,
+        }
+    }
+
+    /// That of a sample whose coordinate changes by `rates` from one pixel to
+    /// the next along a row and down a column, of a level `size` texels along
+    /// each axis: as many places along its longer side as it is times as long
+    /// as its shorter, up to `anisotropy` and to the texels it covers, each
+    /// read at the level that share of the side covers a texel of.
+    #[must_use]
+    pub fn of([row, column]: [[f64; 3]; 2], size: [u32; 3], anisotropy: u32) -> Self {
+        let length = |rates: [f64; 3]| {
+            let squares = rates.iter().zip(size).fold(0.0, |sum, (rate, side)| {
+                let texels = rate * f64::from(side);
+                sum + texels * texels
+            });
+            mathf::sqrt(squares)
+        };
+        let (row, column) = (length(row), length(column));
+        let along_row = row > column;
+        let (most, least) = if along_row {
+            (row, column)
+        } else {
+            (column, row)
+        };
+        if most.is_nan() || most <= 0.0 {
+            return Self::at(STILL);
+        }
+        let probes = whole(mathf::ceil(mathf::fmin(most / least, most)))
+            .min(anisotropy)
+            .max(1);
+        Self {
+            level: mathf::log2(most / f64::from(probes)),
+            probes,
+            along_row,
+        }
+    }
+
+    /// How far along its longer side, of one, its place `probe` lies from its
+    /// middle.
+    #[must_use]
+    pub fn shift(self, probe: u32) -> f64 {
+        f64::from(probe + 1) / f64::from(self.probes + 1) - 0.5
+    }
+}
+
+/// The level of detail `level` moved by `bias`, itself held to
+/// [`MAX_LOD_BIAS`] either way, before and after it is held to `range`; one
+/// that is no number is nought.
+#[must_use]
+pub fn level_of_detail(level: f64, bias: f64, range: [f32; 2]) -> (f64, f64) {
+    let most = f64::from(MAX_LOD_BIAS);
+    let moved = level + bias.clamp(-most, most);
+    let moved = if moved.is_nan() { 0.0 } else { moved };
+    let [least, most] = range.map(f64::from);
+    (moved, mathf::fmin(mathf::fmax(moved, least), most))
+}
+
 /// The levels of `levels` a sample of level of detail `lambda` reads: two
 /// blended where `linear`, else the nearest, a tie going to the finer.
 #[must_use]
@@ -156,7 +251,8 @@ pub fn cube_face(x: f64, y: f64, z: f64) -> (u32, f64, f64) {
 /// The derivatives `d` of the cube direction `r` carried onto the face `r`
 /// meets, along its `s` and `t`: the place on a face is a quotient of the
 /// direction's components, and changes as both of them do.
-pub(crate) fn face_derivatives(r: [f64; 3], d: [f64; 3]) -> [f64; 2] {
+#[must_use]
+pub fn face_derivatives(r: [f64; 3], d: [f64; 3]) -> [f64; 2] {
     let face = major_face(r[0], r[1], r[2]);
     let [sc, tc, ma] = on_face(face, r);
     let [dsc, dtc, dma] = on_face(face, d);

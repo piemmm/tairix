@@ -64,6 +64,18 @@ impl BlendFactor {
                 | Self::OneMinusSource1Alpha
         )
     }
+
+    /// Whether it reads the blend's constant.
+    #[must_use]
+    pub const fn reads_constant(self) -> bool {
+        matches!(
+            self,
+            Self::ConstantColor
+                | Self::OneMinusConstantColor
+                | Self::ConstantAlpha
+                | Self::OneMinusConstantAlpha
+        )
+    }
 }
 
 /// How a blend equation's two scaled terms combine.
@@ -79,6 +91,17 @@ pub enum BlendOp {
     Min,
     /// The greater of the two, unscaled.
     Max,
+}
+
+impl BlendOp {
+    /// Every operation, in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Add,
+        Self::Subtract,
+        Self::ReverseSubtract,
+        Self::Min,
+        Self::Max,
+    ];
 }
 
 /// The range an attachment holds a blend's values and factors to.
@@ -158,6 +181,15 @@ impl Blend {
             || self.destination_color.reads_second_source()
             || self.source_alpha.reads_second_source()
             || self.destination_alpha.reads_second_source()
+    }
+
+    /// Whether either equation reads the blend's constant.
+    #[must_use]
+    pub const fn reads_constant(&self) -> bool {
+        self.source_color.reads_constant()
+            || self.destination_color.reads_constant()
+            || self.source_alpha.reads_constant()
+            || self.destination_alpha.reads_constant()
     }
 
     /// The colour a fragment leaves over the attachment: both equations over

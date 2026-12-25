@@ -1,7 +1,8 @@
-//! A model of the V3D 4.2's QPUs running a compute [`Program`]: the test
-//! double compiled programs are held to the software device on
-//! (`plans/GPU.md` GP9.3), and the QPUs the GPU model's dispatcher runs a job
-//! on from memory ([`run_job`]). Feature `test-support`.
+//! A model of the V3D 4.2's QPUs running a [`Program`]: the test double
+//! compiled programs are held to the software device on (`plans/GPU.md`
+//! GP9.3), and the QPUs the GPU model runs a dispatch's jobs and a draw's
+//! stages on from memory ([`run_job`], [`run_vertex_job`],
+//! [`run_fragment_job`]). Feature `test-support`.
 //!
 //! What it holds of the hardware — the payload, the flags each operation
 //! sets, the latencies, the TMU's configuration words — is Mesa's reading of
@@ -9,34 +10,46 @@
 //! the hardware is undefined: a register read before it is written, a flag
 //! no operation defined, a TMU queue overflowed or read empty, a lookup Mesa's
 //! reading does not describe, a uniform read past the stream's end — each a
-//! [`Fault`], never a value; an SFU result read before it lands is read once
+//! [`Fault`], never a value; and what no reference states of a value, a `NaN`
+//! beside a number in a minimum or a float past the integer made of it, is a
+//! word no program expects. An SFU result read before it lands is read once
 //! it does, as the QPU stalls for it. Floats are IEEE singles rounded to
 //! nearest; the SFU's functions are correctly rounded, which the hardware's
-//! are not. The TMU's lookups are [`tmu`]'s.
+//! are not. The TMU's lookups are `tmu`'s.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::ops::Range;
 
 use tairix_util::mathf;
 
 use crate::csd::{Packing, Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT, RESIDENT_SUPERGROUPS};
 use crate::image::ViewWords;
 use crate::program::{
-    index_bits, invocations, Program, Threads, Uniform, LANES, MAX_INSTRUCTIONS, PAYLOAD,
-    RECORD_BYTES, THREAD_SLOTS,
+    index_bits, invocations, Program, ProgramWord, Threads, Uniform, ViewportTerm, LANES,
+    MAX_INSTRUCTIONS, PAYLOAD, RECORD_BYTES, THREAD_SLOTS,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
-    MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update,
+    MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update, ACCUMULATORS,
 };
-use crate::texture::{sampler_word, texture_word};
+use crate::texture::{sampler_word, texture_word, ACCESS_OP, ACCESS_PER_LANE, ACCESS_TYPE};
+use draw::{quads, Given};
 use tmu::{Coordinate, Issue, Pending, Written};
 
+mod draw;
 mod tmu;
 
-const N: usize = LANES as usize;
+pub(crate) use draw::UNGIVEN;
+pub use draw::{
+    run_fragment_job, run_fragments, run_vertex_job, run_vertices, FragmentBatch, Shaded, StageJob,
+    VertexBatch, Written as WrittenColour,
+};
+
+/// The lanes of a thread.
+pub(crate) const N: usize = LANES as usize;
 
 /// The most instructions one thread runs before it is held to have run
 /// away, unless a dispatch says otherwise.
@@ -56,7 +69,8 @@ pub enum Fault {
     Undefined(usize),
     /// A register past the thread's part of the register file.
     Partition(usize),
-    /// A uniform read past the stream's end.
+    /// A uniform read past the stream's end, or one the QPU fetches ahead
+    /// where nothing is reached.
     Uniforms(usize),
     /// A uniform the dispatch does not supply.
     Unsupplied(usize),
@@ -71,7 +85,23 @@ pub enum Fault {
     /// not by every lane issuing it, a fetch or write past its texture, or
     /// writes toward an access left unissued across a thread switch.
     Lookup(usize),
-    /// Execution left the program.
+    /// A row of the VPM read that nothing filled or a program wrote over, one
+    /// written past its batch's or not by every lane, or a thread ended while
+    /// one landed.
+    Vpm(usize),
+    /// A varying loaded past the last, in a thread switch's delay slots, or
+    /// where another load lands its constant; or a thread ended with one
+    /// unloaded.
+    Varying(usize),
+    /// A lane told to cover a sample it did not.
+    Coverage(usize),
+    /// The tile buffer reached before the last segment or under a
+    /// configuration no program of the driver's gives it, written by some
+    /// lanes alone, or read once written or of what it does not hold; or a
+    /// thread ended in the middle of an access.
+    Tile(usize),
+    /// Execution left the program, or the instruction the QPU fetches ahead
+    /// lies where nothing is reached.
     Bounds(usize),
     /// A thread ran past its step budget.
     Runaway,
@@ -95,6 +125,10 @@ impl Fault {
             | Self::Memory(ip)
             | Self::Queue(ip)
             | Self::Lookup(ip)
+            | Self::Vpm(ip)
+            | Self::Varying(ip)
+            | Self::Coverage(ip)
+            | Self::Tile(ip)
             | Self::Bounds(ip) => Some(ip),
             Self::Runaway | Self::Workgroup => None,
         }
@@ -133,6 +167,13 @@ pub trait Reach {
     /// word, its byte mask leaving the rest of the word; or `None` where not
     /// all are reached.
     fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Option<()>;
+
+    /// The four channels, singles' bits, the tile holds of pixel `pixel` of
+    /// colour target `target`: of its sample `sample`, or where none is named
+    /// of a pixel of one; `None` where it holds none.
+    fn tile(&self, _target: u8, _pixel: (u32, u32), _sample: Option<u8>) -> Option<[u32; 4]> {
+        None
+    }
 }
 
 /// Memory the TMU reaches: bytes from address zero, a word at a time.
@@ -180,7 +221,38 @@ impl Reach for Memory {
     }
 }
 
-/// What the driver supplies a dispatch.
+/// Memory, and a tile.
+pub struct Tiled<'m, F> {
+    /// The memory.
+    pub memory: &'m mut Memory,
+    /// What the tile holds of a target's pixel's sample, as [`Reach::tile`]
+    /// names them.
+    pub held: F,
+}
+
+impl<F: Fn(u8, (u32, u32), Option<u8>) -> Option<[f32; 4]>> Reach for Tiled<'_, F> {
+    fn load(&mut self, address: u32) -> Option<u32> {
+        self.memory.load(address)
+    }
+
+    fn store(&mut self, address: u32, word: u32) -> Option<()> {
+        self.memory.store(address, word)
+    }
+
+    fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()> {
+        self.memory.load_bytes(address, out)
+    }
+
+    fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Option<()> {
+        self.memory.store_bytes(address, bytes)
+    }
+
+    fn tile(&self, target: u8, pixel: (u32, u32), sample: Option<u8>) -> Option<[u32; 4]> {
+        (self.held)(target, pixel, sample).map(|held| held.map(f32::to_bits))
+    }
+}
+
+/// What the driver supplies a dispatch or a draw.
 #[derive(Clone, Debug, Default)]
 pub struct Supply {
     /// The push constants.
@@ -210,6 +282,19 @@ pub struct Supply {
     pub scratch: u32,
     /// Where the discard region starts.
     pub discard: u32,
+    /// What a draw's vertices and instances are numbered from.
+    pub vertex_base: u32,
+    /// The instances'.
+    pub instance_base: u32,
+    /// Each of a draw's attributes' first element's address, and the number
+    /// of the last its buffer holds whole.
+    pub attributes: Vec<(u32, u32)>,
+    /// Where sixteen bytes of zeros lie.
+    pub zeros: u32,
+    /// The viewport's terms, in [`ViewportTerm`]'s order.
+    pub viewport: [f32; 4],
+    /// The blend's constant.
+    pub blend_constant: [f32; 4],
     /// The most instructions a thread runs before it is held to have run
     /// away: [`MAX_STEPS`] where zero.
     pub steps: u64,
@@ -248,14 +333,40 @@ impl Supply {
             Uniform::Scratch => self.scratch,
             Uniform::ScratchStride => program.scratch_bytes,
             Uniform::Discard => self.discard,
+            Uniform::VertexBase => self.vertex_base,
+            Uniform::InstanceBase => self.instance_base,
+            Uniform::Attribute(attribute) => self.attributes.get(attribute as usize)?.0,
+            Uniform::AttributeLast(attribute) => self.attributes.get(attribute as usize)?.1,
+            Uniform::Zeros => self.zeros,
+            Uniform::Viewport(term) => {
+                let at = match term {
+                    ViewportTerm::XScale => 0,
+                    ViewportTerm::YScale => 1,
+                    ViewportTerm::ZScale => 2,
+                    ViewportTerm::ZOffset => 3,
+                };
+                self.viewport[at].to_bits()
+            }
+            Uniform::BlendConstant {
+                channel,
+                normalised,
+            } => {
+                let value = *self.blend_constant.get(usize::from(channel))?;
+                let held = if normalised {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    value
+                };
+                held.to_bits()
+            }
             Uniform::Texture { record, channels } => texture_word(self.record(record)?, channels),
-            Uniform::Sampler { record } => {
+            Uniform::Sampler { record, quads } => {
                 let named = program.records.get(record as usize)?;
                 let unnormalized = *self
                     .unnormalized
                     .get(named.binding as usize)?
                     .get(named.element as usize)?;
-                sampler_word(self.record(record)?, unnormalized)
+                sampler_word(self.record(record)?, unnormalized, quads)
             }
             Uniform::View {
                 binding,
@@ -277,9 +388,10 @@ impl Supply {
     }
 }
 
-type Lanes = [u32; N];
+/// A word of every lane.
+pub type Lanes = [u32; N];
 
-/// A pending write the SFU makes after its latency.
+/// A pending write the SFU or a varying's load makes after its latency.
 #[derive(Copy, Clone, Debug)]
 struct Late {
     due: u64,
@@ -295,12 +407,13 @@ struct Late {
 struct Thread {
     rf: Vec<Lanes>,
     rf_set: Vec<bool>,
-    acc: [Lanes; 6],
-    acc_set: [bool; 6],
+    acc: [Lanes; ACCUMULATORS],
+    acc_set: [bool; ACCUMULATORS],
     a: [bool; N],
     b: [bool; N],
     flags_set: bool,
-    msf: [bool; N],
+    /// The samples each lane covers: none for one never started.
+    coverage: [u8; N],
     pc: usize,
     uniform: usize,
     steps: u64,
@@ -310,6 +423,8 @@ struct Thread {
     /// Instructions left before a thread switch takes effect.
     switch: Option<u32>,
     final_segment: bool,
+    /// Whether it came there by its last switch, not started there.
+    last_switch: bool,
     last_thrsw_at: Option<usize>,
     ended: Option<u32>,
     late: Vec<Late>,
@@ -323,6 +438,7 @@ struct Thread {
     waiting: bool,
     tidx: u32,
     done: bool,
+    given: Given,
 }
 
 fn f(x: u32) -> f32 {
@@ -364,8 +480,6 @@ fn unpack(x: u32, unpack: Unpack) -> Option<u32> {
 /// An add operation of one lane: its result, and its carry where it
 /// defines one.
 #[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "each cast is the QPU operation's own conversion"
 )]
@@ -396,6 +510,10 @@ fn add_op(op: AddOp, x: u32, y: u32, lane: u32, tidx: u32) -> Option<(u32, Optio
         AddOp::Neg => (x.wrapping_neg(), None),
         AddOp::FAdd => (bits(fx + fy), None),
         AddOp::FSub => (bits(fx - fy), None),
+        // Which a `NaN` beside a number answers is not known.
+        AddOp::FMin | AddOp::FMax if fx.is_nan() || fy.is_nan() => (UNGIVEN, None),
+        AddOp::FMin => (bits(fx.min(fy)), None),
+        AddOp::FMax => (bits(fx.max(fy)), None),
         AddOp::FCmp => {
             let r = bits(fx - fy);
             (r, Some(!fx.is_nan() && !fy.is_nan() && fx <= fy))
@@ -404,9 +522,9 @@ fn add_op(op: AddOp, x: u32, y: u32, lane: u32, tidx: u32) -> Option<(u32, Optio
         AddOp::FTrunc => (rounded(fx, x, mathf::trunc), None),
         AddOp::FFloor => (rounded(fx, x, mathf::floor), None),
         AddOp::FCeil => (rounded(fx, x, mathf::ceil), None),
-        AddOp::FToIn => (mathf::round_even(f64::from(fx)) as i32 as u32, None),
-        AddOp::FToIz => (fx as i32 as u32, None),
-        AddOp::FToUz => (fx as u32, None),
+        AddOp::FToIn => (whole(fx, mathf::round_even, SIGNED), None),
+        AddOp::FToIz => (whole(fx, mathf::trunc, SIGNED), None),
+        AddOp::FToUz => (whole(fx, mathf::trunc, UNSIGNED), None),
         AddOp::IToF => (bits(x.cast_signed() as f32), None),
         AddOp::UToF => (bits(x as f32), None),
         AddOp::Clz => (x.leading_zeros(), None),
@@ -443,6 +561,25 @@ fn skewed(result: u32, operand: u32, skew: u32) -> u32 {
     let distance = i64::from(tairix_mix::mix32(operand)) % span - i64::from(skew);
     let moved = (i64::from(result & 0x7fff_ffff) + distance).clamp(0x0080_0000, 0x7f7f_ffff);
     (result & 0x8000_0000) | u32::try_from(moved).unwrap_or(0x0080_0000)
+}
+
+/// The whole numbers a signed word holds, and an unsigned one.
+const SIGNED: Range<f64> = -2_147_483_648.0..2_147_483_648.0;
+const UNSIGNED: Range<f64> = 0.0..4_294_967_296.0;
+
+/// `fx` rounded by `g` to a whole number, as a word holding those of `held`:
+/// what one past them is made, or what is no number, is not known.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a word's bits, of a number it holds"
+)]
+fn whole(fx: f32, g: fn(f64) -> f64, held: Range<f64>) -> u32 {
+    let value = g(f64::from(fx));
+    if fx.is_nan() || !held.contains(&value) {
+        return UNGIVEN;
+    }
+    value as i64 as u32
 }
 
 /// `fx` rounded to an integer by `g`, a `NaN` kept as it was.
@@ -495,22 +632,23 @@ fn is_sfu(op: AddOp) -> bool {
 }
 
 impl Thread {
-    fn new(registers: u8, msf: [bool; N], tidx: u32, single: bool) -> Self {
+    fn new(registers: u8, coverage: [u8; N], tidx: u32, single: bool) -> Self {
         Self {
             rf: alloc::vec![[0; N]; usize::from(registers)],
             rf_set: alloc::vec![false; usize::from(registers)],
-            acc: [[0; N]; 6],
-            acc_set: [false; 6],
+            acc: [[0; N]; ACCUMULATORS],
+            acc_set: [false; ACCUMULATORS],
             a: [false; N],
             b: [false; N],
             flags_set: false,
-            msf,
+            coverage,
             pc: 0,
             uniform: 0,
             steps: 0,
             branch: None,
             switch: None,
             final_segment: single,
+            last_switch: false,
             last_thrsw_at: None,
             ended: None,
             late: Vec::new(),
@@ -522,6 +660,7 @@ impl Thread {
             waiting: false,
             tidx,
             done: false,
+            given: Given::Nothing,
         }
     }
 
@@ -653,6 +792,26 @@ struct Machine<'a, M: Reach> {
     sfu_skew: u32,
 }
 
+impl<'m, M: Reach> Machine<'m, M> {
+    /// One running `program` from `memory`, its uniforms from `stream`: the
+    /// QPU fetches the first whether or not the program reads any.
+    fn from_memory(memory: &'m mut M, program: ProgramWord, stream: u32) -> Result<Self, Fault> {
+        memory.load(stream).ok_or(Fault::Uniforms(0))?;
+        Ok(Self {
+            feed: Feed::Words {
+                code: program.code,
+                stream,
+                decoded: Vec::new(),
+            },
+            memory,
+            threads: program.threads,
+            single_segment: program.single_segment,
+            steps: MAX_STEPS,
+            sfu_skew: 0,
+        })
+    }
+}
+
 impl<M: Reach> Machine<'_, M> {
     fn next_uniform(&mut self, thread: &mut Thread, ip: usize) -> Result<u32, Fault> {
         let at = thread.uniform;
@@ -669,20 +828,28 @@ impl<M: Reach> Machine<'_, M> {
                     .uniform(uniform, program, *bases)
                     .ok_or(Fault::Unsupplied(ip))
             }
-            Feed::Words { stream, .. } => u32::try_from(at)
-                .ok()
-                .and_then(|at| at.checked_mul(4))
-                .and_then(|offset| stream.checked_add(offset))
-                .and_then(|address| self.memory.load(address))
-                .ok_or(Fault::Uniforms(ip)),
+            Feed::Words { stream, .. } => {
+                let address = u32::try_from(at)
+                    .ok()
+                    .and_then(|at| at.checked_mul(4))
+                    .and_then(|offset| stream.checked_add(offset))
+                    .ok_or(Fault::Uniforms(ip))?;
+                let word = self.memory.load(address);
+                let ahead = address
+                    .checked_add(4)
+                    .and_then(|next| self.memory.load(next));
+                word.and_then(|word| ahead.map(|_| word))
+                    .ok_or(Fault::Uniforms(ip))
+            }
         }
     }
 
-    /// A thread of the job, its lanes on as `msf` says, its thread index
+    /// A thread of the job, its lanes covering `coverage`, its thread index
     /// `tidx` and its payload loaded.
-    fn thread(&self, msf: [bool; N], tidx: u32, payload: [Lanes; PAYLOAD.len()]) -> Thread {
-        let mut thread = Thread::new(self.threads.registers(), msf, tidx, self.single_segment);
-        for (&r, values) in PAYLOAD.iter().zip(payload) {
+    fn thread(&self, coverage: [u8; N], tidx: u32, payload: &[(u8, Lanes)]) -> Thread {
+        let registers = self.threads.registers();
+        let mut thread = Thread::new(registers, coverage, tidx, self.single_segment);
+        for &(r, values) in payload {
             let r = usize::from(r);
             if let (Some(slot), Some(set)) = (thread.rf.get_mut(r), thread.rf_set.get_mut(r)) {
                 *slot = values;
@@ -713,6 +880,10 @@ impl<M: Reach> Machine<'_, M> {
                     .memory
                     .load(address.wrapping_add(4))
                     .ok_or(Fault::Bounds(ip))?;
+                address
+                    .checked_add(8)
+                    .and_then(|next| self.memory.load(next))
+                    .ok_or(Fault::Bounds(ip))?;
                 let word = u64::from(high) << 32 | u64::from(low);
                 let instruction = Instruction::decode(word).map_err(|_| Fault::Decode(ip))?;
                 if decoded.len() <= ip {
@@ -734,14 +905,15 @@ impl<M: Reach> Machine<'_, M> {
         config: u32,
         ip: usize,
     ) -> Result<(), Fault> {
-        let op = (config >> 3) & 0xf;
-        let ty = config & 7;
-        let per_pixel = config & 0x80 != 0;
+        let (op, ty) = (ACCESS_OP.get(config), ACCESS_TYPE.get(config));
+        let per_lane = ACCESS_PER_LANE.get(config) != 0;
         self.room(thread, ip)?;
         let written = core::mem::take(&mut thread.tmu)
             .general()
             .ok_or(Fault::Lookup(ip))?;
-        let lane_on = |lane: usize| enable[lane] && (!per_pixel || thread.msf[lane]);
+        let covered = thread.covered();
+        let made_for = if per_lane { covered } else { quads(covered) };
+        let lane_on = |lane: usize| enable[lane] && made_for[lane];
         if (0..N).any(|lane| lane_on(lane) && written.iter().any(|word| !word.lanes[lane])) {
             return Err(Fault::Undefined(ip));
         }
@@ -758,7 +930,7 @@ impl<M: Reach> Machine<'_, M> {
             (_, false) => 1,
             _ => return Err(Fault::Unmodelled(ip)),
         };
-        let mut results = alloc::vec![[0u32; N]; words_back];
+        let mut results = alloc::vec![[UNGIVEN; N]; words_back];
         for lane in 0..N {
             if !lane_on(lane) {
                 continue;
@@ -831,7 +1003,7 @@ impl<M: Reach> Machine<'_, M> {
     ) -> Result<(), Fault> {
         self.room(thread, ip)?;
         let pending = core::mem::take(&mut thread.tmu);
-        let words = tmu::issue(self.memory, &pending, (issue, s), &thread.msf, ip)?;
+        let words = tmu::issue(self.memory, &pending, (issue, s), &thread.covered(), ip)?;
         returned(thread, self.threads, words, ip)
     }
 
@@ -883,11 +1055,14 @@ impl<M: Reach> Machine<'_, M> {
             }
             let mut any = false;
             let mut all = true;
-            for lane in 0..N {
-                if branch.ignore == MsfIgnore::Lane && !thread.msf[lane] {
-                    continue;
-                }
-                let hit = thread.a[lane] == want;
+            let covered = thread.covered();
+            let votes = match branch.ignore {
+                MsfIgnore::None => [true; N],
+                MsfIgnore::Lane => covered,
+                MsfIgnore::Quad => quads(covered),
+            };
+            for (flag, _) in thread.a.iter().zip(votes).filter(|(_, votes)| *votes) {
+                let hit = *flag == want;
                 any |= hit;
                 all &= hit;
             }
@@ -944,17 +1119,21 @@ impl<M: Reach> Machine<'_, M> {
             };
             let mut values = [0u32; N];
             let mut carry = [None; N];
-            for lane in 0..N {
-                let (r, c) = add_op(
-                    alu.add.op,
-                    a[lane],
-                    b[lane],
-                    u32::try_from(lane).unwrap_or(0),
-                    thread.tidx,
-                )
-                .ok_or(Fault::Unmodelled(ip))?;
-                values[lane] = r;
-                carry[lane] = c;
+            if let Some(answered) = thread.stage_op(alu.add.op, (&a, &b), add_enable, ip)? {
+                values = answered;
+            } else {
+                for lane in 0..N {
+                    let (r, c) = add_op(
+                        alu.add.op,
+                        a[lane],
+                        b[lane],
+                        u32::try_from(lane).unwrap_or(0),
+                        thread.tidx,
+                    )
+                    .ok_or(Fault::Unmodelled(ip))?;
+                    values[lane] = r;
+                    carry[lane] = c;
+                }
             }
             if alu.add.pack != Pack::None {
                 return Err(Fault::Unmodelled(ip));
@@ -1090,13 +1269,14 @@ impl<M: Reach> Machine<'_, M> {
                         values,
                     });
                 } else {
-                    self.write_dest(thread, dest, values, add_enable, ip)?;
+                    let halves = alu.add.op == AddOp::VfPack;
+                    self.write_dest(thread, dest, (values, add_enable), halves, ip)?;
                 }
             }
         }
         if let Some((values, _, _, _)) = mul_result {
             if let Some(dest) = alu.mul.dest {
-                self.write_dest(thread, dest, values, mul_enable, ip)?;
+                self.write_dest(thread, dest, (values, mul_enable), false, ip)?;
             }
         }
         if let Some(a) = new_a {
@@ -1111,13 +1291,37 @@ impl<M: Reach> Machine<'_, M> {
                 CondField::SignalDest(dest) if signals.contains(Signals::LDUNIFRF) => dest,
                 _ => Dest::Magic(Magic::R5),
             };
+            let landing = |late: &Late| late.dest == dest && late.due == thread.steps + 1;
+            if thread.late.iter().any(landing) {
+                return Err(Fault::Varying(ip));
+            }
             thread.write(dest, [value; N], [true; N], ip)?;
+        }
+        if signals.contains(Signals::LDVARY) {
+            let CondField::SignalDest(dest) = alu.cond else {
+                return Err(Fault::Unmodelled(ip));
+            };
+            let slope = thread.load_varying(ip)?;
+            thread.write(dest, slope, [true; N], ip)?;
         }
         if signals.contains(Signals::LDTMU) {
             let CondField::SignalDest(dest) = alu.cond else {
                 return Err(Fault::Unmodelled(ip));
             };
             let word = thread.out.pop_front().ok_or(Fault::Queue(ip))?;
+            thread.write(dest, word, [true; N], ip)?;
+        }
+        let configured = signals.contains(Signals::LDTLBU);
+        if configured || signals.contains(Signals::LDTLB) {
+            let CondField::SignalDest(dest) = alu.cond else {
+                return Err(Fault::Unmodelled(ip));
+            };
+            let config = if configured {
+                Some(self.next_uniform(thread, ip)?)
+            } else {
+                None
+            };
+            let word = thread.read_tile(self.memory, config, ip)?;
             thread.write(dest, word, [true; N], ip)?;
         }
         if signals.contains(Signals::WRTMUC) {
@@ -1130,8 +1334,14 @@ impl<M: Reach> Machine<'_, M> {
             let word = self.next_uniform(thread, ip)?;
             thread.tmu.configure(word).ok_or(Fault::Lookup(ip))?;
         }
-        let known =
-            Signals::LDUNIF | Signals::LDUNIFRF | Signals::LDTMU | Signals::THRSW | Signals::WRTMUC;
+        let known = Signals::LDUNIF
+            | Signals::LDUNIFRF
+            | Signals::LDTMU
+            | Signals::THRSW
+            | Signals::WRTMUC
+            | Signals::LDVARY
+            | Signals::LDTLB
+            | Signals::LDTLBU;
         if !known.contains(signals) {
             return Err(Fault::Unmodelled(ip));
         }
@@ -1139,6 +1349,7 @@ impl<M: Reach> Machine<'_, M> {
             if thread.last_thrsw_at == Some(ip.wrapping_sub(1)) && !thread.final_segment {
                 // Two in a row: the switch before was the last.
                 thread.final_segment = true;
+                thread.last_switch = true;
             } else if thread.final_segment {
                 thread.ended = Some(2);
                 thread.last_thrsw_at = Some(ip);
@@ -1154,8 +1365,8 @@ impl<M: Reach> Machine<'_, M> {
         &mut self,
         thread: &mut Thread,
         dest: Dest,
-        values: Lanes,
-        enable: [bool; N],
+        (values, enable): (Lanes, [bool; N]),
+        halves: bool,
         ip: usize,
     ) -> Result<(), Fault> {
         let written = Written {
@@ -1197,6 +1408,11 @@ impl<M: Reach> Machine<'_, M> {
                 thread.barrier_request = true;
                 Ok(())
             }
+            Dest::Magic(Magic::Tlb) => thread.write_tile(values, enable, (None, halves), ip),
+            Dest::Magic(Magic::Tlbu) => {
+                let config = self.next_uniform(thread, ip)?;
+                thread.write_tile(values, enable, (Some(config), halves), ip)
+            }
             Dest::Magic(Magic::Nop) => Ok(()),
             Dest::Magic(Magic::R0 | Magic::R1 | Magic::R2 | Magic::R3 | Magic::R4 | Magic::R5)
             | Dest::Reg(_) => thread.write(dest, values, enable, ip),
@@ -1216,7 +1432,8 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
     for (ip, &word) in program.code.iter().enumerate() {
         code.push(Instruction::decode(word).map_err(|_| Fault::Decode(ip))?);
     }
-    let packing = invocations(program.workgroup_size)
+    let form = program.compute().ok_or(Fault::Workgroup)?;
+    let packing = invocations(form.workgroup_size)
         .and_then(Packing::of)
         .ok_or(Fault::Workgroup)?;
     if supply.workgroups.contains(&0) {
@@ -1226,7 +1443,7 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
         0 => MAX_JOB_BATCHES,
         limit => limit,
     };
-    let most = packing.most(limit, packing.slots(program.workgroup_bytes));
+    let most = packing.most(limit, packing.slots(form.workgroup_bytes));
     let slabs = Slabs::new(supply.workgroups, most).ok_or(Fault::Workgroup)?;
     for slab in slabs {
         let mut machine = Machine {
@@ -1254,14 +1471,10 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
 /// memory.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Job {
-    /// The address of the program's first instruction.
-    pub code: u32,
+    /// The program, and how it runs.
+    pub program: ProgramWord,
     /// The address of its uniform stream.
     pub uniforms: u32,
-    /// The threads it runs as.
-    pub threads: Threads,
-    /// Whether its first thread switch ends it.
-    pub single_segment: bool,
     /// How its workgroups are packed.
     pub packing: Packing,
     /// Its workgroups along each axis.
@@ -1275,18 +1488,7 @@ pub struct Job {
 ///
 /// A [`Fault`] where the program does what the model holds undefined.
 pub fn run_job<M: Reach>(memory: &mut M, job: &Job) -> Result<(), Fault> {
-    let mut machine = Machine {
-        feed: Feed::Words {
-            code: job.code,
-            stream: job.uniforms,
-            decoded: Vec::new(),
-        },
-        memory,
-        threads: job.threads,
-        single_segment: job.single_segment,
-        steps: MAX_STEPS,
-        sfu_skew: 0,
-    };
+    let mut machine = Machine::from_memory(memory, job.program, job.uniforms)?;
     run_batches(&mut machine, job.packing, job.counts)
 }
 
@@ -1334,8 +1536,8 @@ fn run_batches<M: Reach>(
             }
             left -= u64::from(held);
             for batch in 0..(held * size).div_ceil(LANES) {
-                let mut msf = [false; N];
-                let mut payload = [[0u32; N]; PAYLOAD.len()];
+                let mut started = [0; N];
+                let mut payload = PAYLOAD.map(|rf| (rf, [UNGIVEN; N]));
                 for lane in 0..LANES {
                     let at = batch * LANES + lane;
                     let place = at / size;
@@ -1344,15 +1546,15 @@ fn run_batches<M: Reach>(
                     }
                     let [x, y, z] = ids[place as usize];
                     let lane = lane as usize;
-                    msf[lane] = true;
-                    payload[0][lane] = x | y << 16;
-                    payload[1][lane] = z | place << 16 | (at % size) << shift;
+                    started[lane] = 1;
+                    payload[0].1[lane] = x | y << 16;
+                    payload[1].1[lane] = z | place << 16 | (at % size) << shift;
                 }
                 // Consecutive batches on consecutive QPUs: a workgroup's
                 // batches run apart, as they may.
                 let qpu = (first_qpu + held_batches) % QPUS;
                 let tidx = qpu * THREAD_SLOTS + held_batches / QPUS;
-                threads.push(machine.thread(msf, tidx, payload));
+                threads.push(machine.thread(started, tidx, &payload));
                 held_batches += 1;
             }
         }
@@ -1434,8 +1636,12 @@ fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) ->
                     return Err(Fault::Lookup(thread.pc));
                 }
                 thread.switch = None;
+                let r5 = Dest::Magic(Magic::R5);
+                if thread.late.iter().any(|late| late.dest == r5) {
+                    return Err(Fault::Varying(thread.pc));
+                }
                 // A switch loses the accumulators, the flags and rtop.
-                thread.acc_set = [false; 6];
+                thread.acc_set = [false; ACCUMULATORS];
                 thread.flags_set = false;
                 thread.rtop = [0; N];
                 thread.rtop_set = false;

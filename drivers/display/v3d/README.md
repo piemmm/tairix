@@ -18,41 +18,48 @@ TAIRiX's wrote. `tests/fuzz_qpu.rs` holds random words, and words a few bits
 from ones that decoded, to the round trip, and every model mutated from a
 decoded one as well.
 
-`compile` turns a compute shader lowered by `lib/shaderir` into a `program`
-of those instructions and its uniform stream: values as the software device
-computes them, image operations as TMU lookups reading state records beside
-the stream, divergent branches predicated, registers allocated over the
-accumulators and the register file a thread count leaves, spilling to
+`compile` turns a compute, vertex or fragment shader lowered by `lib/shaderir`
+into a `program` of those instructions and its uniform stream: values as the
+software device computes them, image operations as TMU lookups reading state
+records beside the stream, divergent branches predicated, a draw's attributes,
+varyings and tile writes as its pipeline has them, registers allocated over
+the accumulators and the register file a thread count leaves, spilling to
 scratch at two threads, and each straight run scheduled for the two ALUs.
 `admit` checks a program whole before the driver runs it — every word one the
-V3D defines and the compiler emits, every branch within it, every TMU access
-issued by every lane but a texel's write, each lookup configured from its
-records — a reference given exactly where its record's state compares — and
-issued whole, and every register read written first on every path —
-so admission, not the compiler, is the trust boundary. `service` is the
+V3D defines and the compiler emits for its stage, every branch within it,
+every TMU access issued by every lane but a texel's write, each lookup
+configured from its records — a reference given exactly where its record's
+state compares — and issued whole, every register read written first on every
+path, and what a draw's program gives written whole and as its pipeline states
+it — so admission, not the compiler, is the trust boundary. `service` is the
 compile sandbox: each pipeline is compiled by a worker of its own, the
 driver's own binary holding no capability, and its answer is believed only
 once admitted. `model` (feature `test-support`) runs programs in the driver's
 tests, held there to the software device, its TMU's lookups as Mesa reads
-them. `layout` lays images out as the
-TMU derives them from their first level, held to vectors Mesa's own layout
-code computed, and `texture` packs the texture and sampler states the TMU
-reads them through, held to Mesa's own packer; `image` is the images, views,
-texel buffers and samplers `lib/gpu` makes of them.
+them. `layout` lays images out as the TMU derives them from their first level,
+held to vectors Mesa's own layout code computed, and `texture` packs the
+texture and sampler states the TMU reads them through, held to Mesa's own
+packer; `image` is the images, views, texel buffers and samplers `lib/gpu`
+makes of them, and `target` how the tile buffer holds each format rendered to,
+held to Mesa's own tables.
 
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
-buffer copies, fills and updates run as frames through the tile buffer,
-copies and clears of images as texel moves — `lib/shaders`' pinned `texels`
-programs, compiled as the driver opens and carved into each context
-(`moves`), each region planned by `texels` — and compute dispatches, direct
-and indirect, as jobs of the compute shader dispatcher, by an engine thread that alone drives the GPU, woken by its
-interrupt, its caches kept between jobs and contexts, a hung or faulting GPU
-reset, what is let go given back only while it runs nothing, and its clock
-held at its most only while it works. `gpu_model`
-(feature `test-support`) stands in for the GPU and the kernel in the driver's
-tests, running programs on the QPU model, and `tests/fuzz_transfer.rs` holds
-random transfers on it to the software device's, byte for byte.
+buffer copies, fills and updates run as frames through the tile buffer, copies
+and clears of images as texel moves — `lib/shaders`' pinned `texels` programs,
+compiled as the driver opens and carved into each context (`moves`, `own`),
+each region planned by `texels` — compute dispatches, direct and indirect, as
+jobs of the compute shader dispatcher; and render passes as frames binned and
+rendered from the lists their draws are written as (`pass`, `render`, `cl`),
+in memory each context keeps from one to the next (`kept`). An engine thread
+alone drives the GPU, woken by its interrupt, its caches kept between jobs and
+contexts, a hung or faulting GPU reset, what is let go given back only while
+it runs nothing, and its clock held at its most only while it works.
+`gpu_model` (feature `test-support`) stands in for the GPU and the kernel in
+the driver's tests, binning, covering and blending as the hardware does and
+running programs on the QPU model; `tests/fuzz_transfer.rs` and
+`tests/fuzz_pass.rs` hold random transfers and scenes on it to the software
+device's.
 
 ## Supported hardware
 
@@ -63,14 +70,16 @@ one core.
 
 ## Limitations
 
-The GPU serves transfers and compute — copies, fills and updates of memory;
-copies between buffers and images and between images, and clears, as texel
-moves; and compute pipelines over buffers, images, texel buffers, samplers and
-push constants — and states no drawing capability. A sample of an implicit
-level waits for drawing; drawing, four-sample images, 16-bit arithmetic and
-subgroup operations are refused by name until GP9.8–GP9.10 bring them; 64-bit
-arithmetic always. QEMU has no V3D, so the driver runs only
-on the Pi; its tests run it against the model.
+The GPU serves transfers, compute and drawing: copies, fills and updates of
+memory; copies between buffers and images and between images, and clears, as
+texel moves; compute pipelines over buffers, images, texel buffers, samplers
+and push constants; and render passes of one sample a pixel or four, up to
+four colour targets with a depth and stencil. It draws no lines wider than 32
+pixels and no depth clamped, takes no second colour or logic operation, runs
+no fragment stage once a sample, stores nothing from a vertex stage, and
+blends no 32-bit float. 16-bit arithmetic and subgroup operations are refused
+by name until GP9.9 and GP9.10 bring them; 64-bit arithmetic always. QEMU has
+no V3D, so the driver runs only on the Pi; its tests run it against the model.
 
 ## Required capabilities
 

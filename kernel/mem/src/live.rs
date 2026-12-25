@@ -256,15 +256,21 @@ pub trait LiveUserSpace: Send {
     /// This is the commitment half of [`Self::reserve_anonymous`] without the
     /// address-space placement (the stack span owns the address space). The
     /// committed pages join this space's outstanding tally and are consumed
-    /// as they fault in or released on teardown, exactly like a `mem_map`
-    /// reservation, so stack growth is bounded by the same no-overcommit
-    /// budget and fails closed rather than killing the task on first touch.
+    /// as they fault in, given back by [`Self::uncommit_anonymous`], or
+    /// released on teardown, so stack growth is bounded by the same
+    /// no-overcommit budget and fails closed rather than killing the task on
+    /// first touch.
     ///
     /// # Errors
     ///
     /// [`LiveSpaceError::Anon`] ([`AnonError::OutOfMemory`]) when the
     /// commitment cannot be admitted without overcommitting.
     fn commit_anonymous(&mut self, page_count: u64) -> Result<(), LiveSpaceError>;
+
+    /// Give back the headroom [`Self::commit_anonymous`] took for `page_count`
+    /// pages that were not faulted in after all. A release of the region they
+    /// lie in cannot: it does not know which of its pages were committed.
+    fn uncommit_anonymous(&mut self, page_count: u64);
 
     /// Reserve `page_count` pages of *address space* for a demand-paged,
     /// read-only file mapping at a **kernel-chosen** base, returning that
@@ -864,16 +870,16 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     }
 
     /// Forget the range [`Self::prepare_anonymous`] admitted, now that its
-    /// pages are gone, with `tier`'s compressed copies of them: one left
-    /// behind would be restored into whatever is mapped there next, and its
-    /// charge would stand until exit.
+    /// pages are gone, with `tier`'s compressed copies of them, answering how
+    /// many it held: one left behind would be restored into whatever is mapped
+    /// there next, and its charge would stand until exit.
     fn forget_anonymous(
         &mut self,
         held: Held,
         base_va: u64,
         page_count: u64,
         tier: Option<&SpinLock<Ramzip>>,
-    ) {
+    ) -> u64 {
         match held {
             Held::Placed => {
                 let released = self.anon.release_pages(base_va, page_count);
@@ -884,10 +890,11 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
                 debug_assert!(removed.is_ok(), "a reserved split was refused");
             }
         }
-        if let Some(tier) = tier {
+        tier.map_or(0, |tier| {
             tier.lock()
-                .purge_range(self.space_id, base_va / PAGE_SIZE as u64, page_count);
-        }
+                .purge_range(self.space_id, base_va / PAGE_SIZE as u64, page_count)
+                as u64
+        })
     }
 
     /// [`LiveUserSpace::unmap_anonymous`] against `tier`.
@@ -900,10 +907,6 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     ) -> Result<(), LiveSpaceError> {
         let held = self.prepare_anonymous(base_va, page_count)?;
         let frames = self.frames;
-        // Count the frames actually reclaimed: a demand-paged region is
-        // sparsely resident, so the resident count tells us how many of its
-        // pages ever faulted in. The remainder are still committed-unbacked
-        // reservations whose physical headroom must be returned to the pool.
         let mut resident = 0u64;
         unmap_anonymous(
             &mut self.space,
@@ -916,28 +919,27 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
                 let _ = frames.free(frame);
             },
         )?;
-        // Release the reservation for every page that never became resident
-        // (an eager, fully-resident region leaves nothing to release). The
-        // resident pages already left the committed tally when they faulted
-        // in; their frames were just freed above.
-        //
-        // A growable region's unbacked pages were never committed at all, so
-        // crediting them would hand the pool budget it never received — the
-        // machine would then believe it has more headroom than it does and
-        // overcommit. Whatever such a region *did* commit was consumed by the
-        // growth step that mapped it; anything an interrupted step left
-        // outstanding is returned when the space is dropped.
-        let unbacked = if self.growable.remove(&base_va) {
-            0
-        } else {
-            page_count.saturating_sub(resident)
-        };
-        if unbacked > 0 {
-            self.frames.uncommit(unbacked);
-            self.committed_unbacked = self.committed_unbacked.saturating_sub(unbacked);
+        let compressed = self.forget_anonymous(held, base_va, page_count, tier);
+        // Only a page never touched is still owed its headroom: a resident one
+        // spent it as it faulted in, and one in the compressed tier did so
+        // before it was compressed. A growable region's were never committed.
+        // Crediting any of those would promise the machine's frames twice.
+        if !self.growable.remove(&base_va) {
+            self.give_back_headroom(page_count.saturating_sub(resident + compressed));
         }
-        self.forget_anonymous(held, base_va, page_count, tier);
         Ok(())
+    }
+
+    /// Return the headroom held for `page_count` pages that never faulted in.
+    fn give_back_headroom(&mut self, page_count: u64) {
+        debug_assert!(
+            page_count <= self.committed_unbacked,
+            "gave back headroom it does not hold"
+        );
+        // Never past this space's own, which would spend another's promise.
+        let back = page_count.min(self.committed_unbacked);
+        self.frames.uncommit(back);
+        self.committed_unbacked -= back;
     }
 
     /// Whether `extent`, the `page_count` pages from `base_va`, touches a
@@ -1357,15 +1359,15 @@ where
     }
 
     fn commit_anonymous(&mut self, page_count: u64) -> Result<(), LiveSpaceError> {
-        // Commitment only — the address space (the stack span's growth room)
-        // is already reserved. Charge the no-overcommit budget and join the
-        // pages to this space's outstanding tally; `map_anonymous` consumes
-        // them as each faults in, and teardown releases any that never did.
         self.frames
             .commit(page_count)
             .map_err(|_| LiveSpaceError::Anon(AnonError::OutOfMemory))?;
         self.committed_unbacked = self.committed_unbacked.saturating_add(page_count);
         Ok(())
+    }
+
+    fn uncommit_anonymous(&mut self, page_count: u64) {
+        self.give_back_headroom(page_count);
     }
 
     fn reserve_file_region(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {
@@ -2009,10 +2011,7 @@ impl<P: PageTable, M: PhysMap> Drop for LiveSpace<P, M> {
         //    resident siblings already left the tally as they faulted in and
         //    had their frames freed in step 2, so a task that dies holding
         //    untouched reservations leaks no committed headroom.
-        if self.committed_unbacked > 0 {
-            self.frames.uncommit(self.committed_unbacked);
-            self.committed_unbacked = 0;
-        }
+        self.give_back_headroom(self.committed_unbacked);
     }
 }
 
@@ -2751,6 +2750,25 @@ mod tests {
         assert_eq!(frames.committed_frames(), 0);
     }
 
+    /// Headroom taken for a growth step that maps only part of it is spent by
+    /// what it mapped and handed back for the rest, leaving nothing promised.
+    #[test]
+    fn headroom_a_growth_step_did_not_use_is_given_back() {
+        let (frames, simmap) = backing!();
+        let (mut live, _sim) = live_over(frames, simmap);
+        let base = live
+            .reserve_anonymous_growable(8)
+            .expect("heap window has room");
+        live.commit_anonymous(3).expect("headroom for three pages");
+        live.map_anonymous(base, 1).expect("back one page");
+        assert_eq!(frames.committed_frames(), 2);
+        live.uncommit_anonymous(2);
+        assert_eq!(frames.committed_frames(), 0);
+        live.unmap_anonymous(base, 8, &mut Unpublished)
+            .expect("sparse release");
+        assert_eq!(frames.committed_frames(), 0);
+    }
+
     #[test]
     fn a_growable_reservation_with_no_memory_for_its_mark_places_nothing() {
         let mut live = live_space!();
@@ -2783,6 +2801,22 @@ mod tests {
             0,
             "teardown released the untouched reservations"
         );
+    }
+
+    /// Headroom given back as a region is released is not given back again as
+    /// its space goes, which would spend what another process was promised.
+    #[test]
+    fn a_dropped_space_gives_back_only_what_it_still_holds() {
+        let (frames, simmap) = backing!();
+        frames.commit(3).expect("another's promise");
+        let (mut live, _sim) = live_over(frames, simmap);
+        let released = live.reserve_anonymous(4).expect("heap window has room");
+        live.unmap_anonymous(released, 4, &mut Unpublished)
+            .expect("released");
+        live.reserve_anonymous(2).expect("heap window has room");
+        assert_eq!(frames.committed_frames(), 5);
+        drop(live);
+        assert_eq!(frames.committed_frames(), 3);
     }
 
     /// The live space's DMA path must route the post-zero cache maintenance
@@ -4266,6 +4300,40 @@ mod tests {
                 live.ramzip_fault_in(&tier, kept, &sink),
                 RamzipFaultOutcome::Handled
             );
+        }
+
+        /// A page spends its headroom when it is first touched, so one that has
+        /// since been compressed gives none back as its region is released.
+        ///
+        /// Regression: it was taken for a page never touched, and its release
+        /// credited the machine with a frame promised to someone else.
+        #[test]
+        fn a_released_compressed_page_gives_back_no_headroom() {
+            let (mut live, frames, pressure, _simmap) = env!();
+            let tier = tier();
+            // Another region's promise, which too much given back would spend.
+            live.reserve_anonymous(3).expect("window has room");
+            let base = live.reserve_anonymous(4).expect("window has room");
+            for index in 0..3 {
+                live.map_anonymous(base + index * PAGE_SIZE as u64, 1)
+                    .expect("faulted in");
+            }
+            press_to(frames, &pressure, PressureBand::Moderate);
+            let summary = live.ramzip_reclaim(
+                &tier,
+                &pressure,
+                0,
+                2,
+                PageCandidate::cold_anonymous(),
+                &NullSink,
+                &mut Unpublished,
+            );
+            assert_eq!(summary.compressed, 2);
+            assert_eq!(frames.committed_frames(), 4, "three, and the untouched one");
+            live.release_anonymous(base, 4, &mut Unpublished, Some(&tier))
+                .expect("released");
+            assert_eq!(frames.committed_frames(), 3, "only the untouched one's");
+            assert_eq!(entries(&tier), 0);
         }
 
         #[test]

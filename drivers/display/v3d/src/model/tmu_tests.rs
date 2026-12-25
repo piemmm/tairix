@@ -9,7 +9,7 @@ use tairix_gpu::{
 };
 use tairix_util::mathf;
 
-use super::{issue, Coordinate, Issue, Lanes, Pending, Written, N};
+use super::{issue, Coordinate, Issue, Lanes, Pending, Written, N, UNGIVEN};
 use crate::admit::tests::{end, mov, program, rf, sig, test};
 use crate::layout::{ImageLayout, Shape};
 use crate::model::{run, Fault, Memory, Reach, Supply};
@@ -30,8 +30,11 @@ const WORDS32: u32 = 1;
 const UNNORMALIZED: u32 = 1 << 1;
 const P1_SAMPLED: u32 = SAMPLER | PER_PIXEL | WORDS32;
 const P1_FETCHED: u32 = PER_PIXEL | WORDS32;
+/// A sample made for whole quads.
+const P1_QUADS: u32 = SAMPLER | WORDS32;
 const AUTOLOD_OFF: u32 = 1 << 1;
 const GATHER: u32 = 1 << 7;
+const QUERY: u32 = 1 << 24;
 
 fn p0(returned: u32) -> u32 {
     STATE | returned
@@ -749,16 +752,17 @@ fn a_texel_written_takes_its_bytes_and_no_others() {
     }
 }
 
-/// A lane the issuing write leaves out, or the per-pixel mask holds off
-/// where the configuration asks for it, neither reads nor writes: it returns
-/// zero.
+/// A lane the issuing write leaves out, or one covering nothing — nor any
+/// lane of its quad, where the configuration asks for whole quads — neither
+/// reads nor writes: what it returns is nothing a program could mean.
 #[test]
 fn only_the_lanes_issuing_a_lookup_run_it() {
     let texels: [u32; 16] = core::array::from_fn(|x| 100 + index(x));
     let mut placed = plane(Format::R32Uint, 16, 1, &texels);
     let x = lanes(index);
     let issued: [bool; N] = core::array::from_fn(|lane| lane % 2 == 0);
-    let msf: [bool; N] = core::array::from_fn(|lane| lane % 3 != 0);
+    // The last quad covers nothing.
+    let msf: [bool; N] = core::array::from_fn(|lane| lane % 3 != 0 && lane < 12);
     let fetched = |placed: &mut Placed, p1: u32| {
         let pending = Call::new(&[p0(1), p1])
             .with(Coordinate::T, splat(0))
@@ -773,11 +777,15 @@ fn only_the_lanes_issuing_a_lookup_run_it() {
     let unmasked = fetched(&mut placed, WORDS32);
     for lane in 0..N {
         let held = 100 + index(lane);
-        let ran = issued[lane] && msf[lane];
-        assert_eq!(masked[lane], if ran { held } else { 0 }, "lane {lane}");
+        let answered = |ran: bool| if ran { held } else { UNGIVEN };
+        assert_eq!(
+            masked[lane],
+            answered(issued[lane] && msf[lane]),
+            "lane {lane}"
+        );
         assert_eq!(
             unmasked[lane],
-            if issued[lane] { held } else { 0 },
+            answered(issued[lane] && lane < 12),
             "lane {lane}"
         );
     }
@@ -791,7 +799,7 @@ fn only_the_lanes_issuing_a_lookup_run_it() {
     };
     issue(&mut placed.memory, &pending, (Issue::Fetch, s), &msf, 0).expect("written");
     let read = fetched(&mut placed, WORDS32);
-    for lane in (0..N).filter(|&lane| issued[lane]) {
+    for lane in (0..12).filter(|&lane| issued[lane]) {
         let kept = if msf[lane] { 7 } else { 100 + index(lane) };
         assert_eq!(read[lane], kept, "lane {lane}");
     }
@@ -1005,6 +1013,177 @@ fn a_sample_reads_or_blends_the_levels_its_level_of_detail_names() {
     };
     assert_eq!(read(&mut ramp, &sharp, 0.0), f(4.0));
     assert_eq!(read(&mut ramp, &sharp, 0.5), f(2.5));
+}
+
+/// Each lane's coordinate in four quads, each quad stepping `steps` texels of
+/// a side of `side` a pixel along a row and as many down a column from the
+/// middle of its ninth texel, half as many again in the next quad.
+fn stepping(side: f32, steps: [f32; 2]) -> [Lanes; 2] {
+    let quad = |lane: usize| 1.0 + float(index(lane / 4)) / 2.0;
+    let along = |lane: usize, bit: usize, step: f32| {
+        let at = 8.5 + quad(lane) * step * float(index(lane / bit % 2));
+        f(at / side)
+    };
+    [
+        lanes(|lane| along(lane, 1, steps[0])),
+        lanes(|lane| along(lane, 2, steps[1])),
+    ]
+}
+
+/// Each lane of `words`, a single, within two steps of its lane of
+/// `expected`.
+fn near(words: &Lanes, expected: &Lanes) -> bool {
+    words
+        .iter()
+        .zip(expected)
+        .all(|(&word, &want)| word.abs_diff(want) <= 2)
+}
+
+/// A sample given no level takes its quad's: the logarithm of what a pixel
+/// steps along the longer of its row and column, moved by the bias `tmub`
+/// holds and the sampler's, held to the sampler's range; a query answers the
+/// level read and the one it came from.
+#[test]
+fn a_sample_given_no_level_takes_its_quad_s() {
+    let mut placed = Placed::new(desc(
+        Format::R32Float,
+        ImageDimension::D2,
+        [64, 64, 1],
+        5,
+        1,
+    ));
+    // Each level holds its number.
+    placed.fill(|level, _, _| [f(float(level)), 0, 0, 0]);
+    let full = whole(&placed.desc);
+    placed.view(ViewDimension::D2, full, RecordKind::Sampled);
+    let [s, t] = stepping(64.0, [4.0, 1.0]);
+    let expected = |bias: f64, most: f64| -> Lanes {
+        lanes(|lane| {
+            let step = 4.0 * (1.0 + f64::from(index(lane / 4)) / 2.0);
+            f(mathf::single((step.log2() + bias).clamp(0.0, most)))
+        })
+    };
+    let sampled = [p0(1), P1_QUADS];
+    let biased = SamplerDesc {
+        lod_bias: 0.5,
+        ..SamplerDesc::LINEAR
+    };
+    for (desc, given, bias) in [
+        (SamplerDesc::LINEAR, None, 0.0),
+        (SamplerDesc::LINEAR, Some(-1.25), -1.25),
+        (biased, None, 0.5),
+        (biased, Some(0.75), 1.25),
+        (biased, Some(9.0), 9.5),
+    ] {
+        placed.sampler(&desc);
+        let mut call = Call::new(&sampled).with(Coordinate::T, t);
+        if let Some(given) = given {
+            call = call.with(Coordinate::B, splat(f(given)));
+        }
+        let read = call
+            .run(&mut placed.memory, Issue::Regular, s)
+            .expect("sampled");
+        assert!(near(&read[0], &expected(bias, 4.0)), "{given:?}: {read:?}");
+        if given.is_none() {
+            let query = Call::new(&[p0(0b11), P1_QUADS, p2(QUERY)]).with(Coordinate::T, t);
+            let answered = query
+                .run(&mut placed.memory, Issue::Regular, s)
+                .expect("queried");
+            assert!(near(&answered[0], &expected(bias, 4.0)), "{answered:?}");
+            assert!(near(&answered[1], &expected(bias, 1000.0)), "{answered:?}");
+        }
+    }
+    // Swapped, the longer side is the column's, and from the view's second
+    // level a pixel steps half as many texels.
+    placed.sampler(&SamplerDesc::LINEAR);
+    let later = ImageRange {
+        base_level: 1,
+        levels: 4,
+        ..full
+    };
+    placed.view(ViewDimension::D2, later, RecordKind::Sampled);
+    let [s, t] = stepping(64.0, [1.0, 4.0]);
+    let read = Call::new(&sampled)
+        .with(Coordinate::T, t)
+        .run(&mut placed.memory, Issue::Regular, s)
+        .expect("sampled");
+    // Its levels are the image's from the second, one deeper each.
+    let deeper = expected(-1.0, 3.0).map(|level| f(f32::from_bits(level) + 1.0));
+    assert!(near(&read[0], &deeper), "{read:?}");
+}
+
+/// A sampler filtering anisotropically reads a longer side at the level of a
+/// share of it, at as many places; and a cube's quad steps across the face
+/// its directions meet.
+#[test]
+fn an_anisotropic_or_cube_sample_takes_its_quad_s_footprint() {
+    let mut placed = Placed::new(desc(
+        Format::R32Float,
+        ImageDimension::D2,
+        [64, 64, 1],
+        1,
+        1,
+    ));
+    // Alternate columns of nought and one.
+    placed.fill(|_, _, [x, _, _]| [f(float(x % 2)), 0, 0, 0]);
+    let full = whole(&placed.desc);
+    placed.view(ViewDimension::D2, full, RecordKind::Sampled);
+    let [s, t] = stepping(64.0, [8.0, 1.0]);
+    let read = |placed: &mut Placed, max_anisotropy| {
+        placed.sampler(&SamplerDesc {
+            max_anisotropy,
+            ..SamplerDesc::LINEAR
+        });
+        let read = Call::new(&[p0(1), P1_QUADS]).with(Coordinate::T, t).run(
+            &mut placed.memory,
+            Issue::Regular,
+            s,
+        );
+        f32::from_bits(read.expect("sampled")[0][0])
+    };
+    // Eight places, eight ninths of a texel apart about a column of nought's
+    // middle.
+    assert!((read(&mut placed, 16) - 5.0 / 9.0).abs() < 1.0e-6);
+    // The column alone.
+    assert!(read(&mut placed, 1).abs() < 1.0e-6);
+
+    let mut faces = Placed::new(desc(
+        Format::R32Float,
+        ImageDimension::D2,
+        [64, 64, 1],
+        7,
+        6,
+    ));
+    faces.fill(|level, layer, _| [f(float(10 * layer + level)), 0, 0, 0]);
+    let range = whole(&faces.desc);
+    faces.view(ViewDimension::Cube, range, RecordKind::Sampled);
+    faces.sampler(&SamplerDesc::LINEAR);
+    // Each quad toward a face of its own, a quarter of the way across it a
+    // pixel along a row: 16 of its 64 texels, whose level is the fourth.
+    let axes: [[f32; 3]; 4] = [
+        [1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+    ];
+    let aside: [[f32; 3]; 4] = [
+        [0.0, 0.0, -0.5],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.0, 0.0],
+        [0.0, 0.0, 0.5],
+    ];
+    let direction = |axis: usize| {
+        lanes(|lane| f(axes[lane / 4][axis] + aside[lane / 4][axis] * float(index(lane % 2))))
+    };
+    let read = Call::new(&[p0(1), P1_QUADS])
+        .with(Coordinate::T, direction(1))
+        .with(Coordinate::R, direction(2))
+        .run(&mut faces.memory, Issue::Cube, direction(0))
+        .expect("sampled")[0];
+    for (quad, face) in [0u32, 3, 4, 1].into_iter().enumerate() {
+        let level = f(float(10 * face + 4));
+        assert_eq!(read[4 * quad..4 * quad + 4], [level; 4], "quad {quad}");
+    }
 }
 
 /// A volume's linear sample blends eight texels; an array's layer is its
@@ -1414,14 +1593,47 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
             0,
         ),
         (
-            "an implicit level",
+            "a quad's level for covered lanes alone",
             Call::new(&sampled).with(Coordinate::T, splat(f(0.5))),
             Issue::Regular,
             f(0.5),
         ),
         (
+            "a level queried for covered lanes alone",
+            Call::new(&[p0(1), P1_SAMPLED, p2(QUERY)]).with(Coordinate::T, splat(f(0.5))),
+            Issue::Regular,
+            f(0.5),
+        ),
+        (
+            "a level queried and off",
+            Call::new(&[p0(1), P1_QUADS, p2(QUERY | AUTOLOD_OFF)])
+                .with(Coordinate::T, splat(f(0.5))),
+            Issue::Regular,
+            f(0.5),
+        ),
+        (
+            "a level queried and moved",
+            Call::new(&[p0(1), P1_QUADS, p2(QUERY)])
+                .with(Coordinate::T, splat(f(0.5)))
+                .with(Coordinate::B, splat(f(1.0))),
+            Issue::Regular,
+            f(0.5),
+        ),
+        (
+            "a query of three words",
+            Call::new(&[p0(0b111), P1_QUADS, p2(QUERY)]).with(Coordinate::T, splat(f(0.5))),
+            Issue::Regular,
+            f(0.5),
+        ),
+        (
+            "a fetch querying its level",
+            fetch(&[p0(1), P1_FETCHED, p2(QUERY)]),
+            Issue::Fetch,
+            0,
+        ),
+        (
             "a gather at an implicit level",
-            Call::new(&[p0(0xf), P1_SAMPLED, p2(GATHER)]).with(Coordinate::T, splat(f(0.5))),
+            Call::new(&[p0(0xf), P1_QUADS, p2(GATHER)]).with(Coordinate::T, splat(f(0.5))),
             Issue::Regular,
             f(0.5),
         ),
@@ -1525,7 +1737,7 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
             0,
         ),
         (
-            "a cube at an implicit level",
+            "a cube's quad's level for covered lanes alone",
             cube(&sampled),
             Issue::Cube,
             0,
@@ -1612,6 +1824,27 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
         sample(&sampled).run(&mut comparing, Issue::Level, splat(f(0.5))),
         Err(Fault::Lookup(0)),
         "a comparison without a reference"
+    );
+    // A lane beside a covered one that did not write a coordinate.
+    let mut alone = Pending::default();
+    alone.configure(p0(1)).expect("room");
+    alone.configure(P1_QUADS).expect("room");
+    let first = Written {
+        values: splat(f(0.5)),
+        lanes: core::array::from_fn(|lane| lane == 0),
+    };
+    alone.write(Coordinate::T, first).expect("once");
+    let ran = issue(
+        &mut placed.memory,
+        &alone,
+        (Issue::Regular, first),
+        &[true; N],
+        0,
+    );
+    assert_eq!(
+        ran.map(|words| words.len()),
+        Err(Fault::Lookup(0)),
+        "a quad's other lanes' coordinates unwritten"
     );
     // A lane of the issuing write that did not write a coordinate.
     let mut half = Pending::default();

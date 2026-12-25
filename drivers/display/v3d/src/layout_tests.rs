@@ -2,6 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
+use crate::field::Coded as _;
 
 /// Mesa's own layout of 130 images — its `v3dv` slice setup and its tiling
 /// functions (MIT), compiled outside the tree and run over each texel size

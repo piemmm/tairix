@@ -34,6 +34,9 @@ impl Reg {
     }
 }
 
+/// The accumulators a thread has.
+pub const ACCUMULATORS: usize = 6;
+
 /// Where an ALU reads an operand: an accumulator, or the register file
 /// through the instruction's first or second read address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

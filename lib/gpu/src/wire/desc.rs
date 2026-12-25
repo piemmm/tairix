@@ -603,7 +603,8 @@ wire_struct!(Limits {
     viewport_bounds_range,
     max_point_size,
     max_line_width,
-    max_draw_indirect_count
+    max_draw_indirect_count,
+    max_draw_index
 });
 
 /// Write the device's description.

@@ -1025,3 +1025,77 @@ fn a_pipeline_reading_past_its_device_or_its_fragment_stage_is_refused() {
         }
     }
 }
+
+/// Every primitive a run makes reads positions of the run, and one more
+/// would not.
+#[test]
+fn a_topology_s_primitives_read_their_run_and_nothing_past_it() {
+    for topology in [
+        Topology::Points,
+        Topology::Lines,
+        Topology::LineStrip,
+        Topology::Triangles,
+        Topology::TriangleStrip,
+        Topology::TriangleFan,
+    ] {
+        for positions in 0..40 {
+            let made = topology.primitives(positions);
+            let last = |i: u32| {
+                let (corners, used) = topology.corners(i);
+                corners.into_iter().take(used).max().expect("a corner")
+            };
+            assert!((0..made).all(|i| last(i) < positions), "{topology:?}");
+            assert!(last(made) >= positions, "{topology:?} of {positions}");
+        }
+    }
+    assert_eq!(Topology::TriangleStrip.corners(3), ([3, 5, 4], 3));
+    assert_eq!(Topology::TriangleFan.corners(1), ([2, 3, 0], 3));
+}
+
+/// A depth state writes where a passing fragment writes its depth, or either
+/// face's stencil has an operation that changes bits it may write.
+#[test]
+fn a_depth_state_writes_where_a_test_may_change_what_is_held() {
+    use crate::{CompareOp, DepthStencilState, StencilFaceState, StencilOp};
+    let kept = StencilFaceState {
+        fail: StencilOp::Keep,
+        pass: StencilOp::Keep,
+        depth_fail: StencilOp::Keep,
+        compare: CompareOp::Always,
+        compare_mask: 0xff,
+        write_mask: 0xff,
+    };
+    let writes = |depth_write, stencil| {
+        DepthStencilState {
+            format: Format::Depth32FloatStencil8,
+            depth_compare: CompareOp::Always,
+            depth_write,
+            stencil,
+        }
+        .writes()
+    };
+    assert!(writes(true, None) && !writes(false, None));
+    assert!(!writes(false, Some([kept; 2])));
+    for changed in [
+        StencilFaceState {
+            fail: StencilOp::Zero,
+            ..kept
+        },
+        StencilFaceState {
+            pass: StencilOp::Invert,
+            ..kept
+        },
+        StencilFaceState {
+            depth_fail: StencilOp::Replace,
+            ..kept
+        },
+    ] {
+        assert!(writes(false, Some([changed, kept])));
+        assert!(writes(false, Some([kept, changed])));
+        let masked = StencilFaceState {
+            write_mask: 0,
+            ..changed
+        };
+        assert!(!writes(false, Some([masked, kept])), "no bit it may write");
+    }
+}

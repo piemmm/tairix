@@ -25,11 +25,21 @@ use crate::{
 };
 
 /// A context as the probe holds it: its number, the count of the probe's
-/// contexts alive, lowered as it goes, and what pays for what it keeps.
+/// contexts alive, lowered as it goes, what running work makes, and what pays
+/// for what it keeps.
 struct Tag {
     number: u32,
     alive: Arc<AtomicU32>,
+    runs: Arc<Runs>,
     upkeep: Upkeep,
+}
+
+/// What running work makes on the probe, and each context asked for some with
+/// how many commands of it, in turn.
+#[derive(Default)]
+struct Runs {
+    bytes: AtomicU64,
+    asked: Mutex<Vec<(u32, usize)>>,
 }
 
 impl Drop for Tag {
@@ -108,12 +118,14 @@ struct ProbePipeline {
     _upkeep: Upkeep,
 }
 
-/// A render pipeline as the probe holds it: its context, its stages' entry
-/// points, the channels it writes of each target, and its vertex buffers.
+/// A render pipeline as the probe is asked for it: its context, its stages'
+/// entry points and whether each writes memory, the channels it writes of each
+/// target, and its vertex buffers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProbeRender {
     context: u32,
     entries: (alloc::string::String, Option<alloc::string::String>),
+    stores: [bool; 2],
     writes: Vec<crate::ColourMask>,
     buffers: usize,
 }
@@ -173,6 +185,7 @@ type SetSeen = (u32, Vec<u32>, Vec<(u64, u64)>);
 pub(crate) struct Log {
     made: AtomicU32,
     alive: Arc<AtomicU32>,
+    runs: Arc<Runs>,
     /// What each context the device makes keeps of it.
     holds: AtomicU64,
     /// What each allocation takes whole multiples of, where not zero.
@@ -204,7 +217,8 @@ impl Hardware for Probe {
     type Sampler = (u32, SamplerDesc);
     type Set = ProbeSet;
     type Compute = ProbePipeline;
-    type Render = ProbeRender;
+    /// What was asked for, and what pays for what it keeps.
+    type Render = (ProbeRender, Upkeep);
 
     fn create_context(&self, limit: u64) -> Result<(Tag, u64), Error> {
         self.0.alive.fetch_add(1, Ordering::SeqCst);
@@ -212,6 +226,7 @@ impl Hardware for Probe {
         let tag = Tag {
             number: self.0.made.fetch_add(1, Ordering::SeqCst),
             alive: Arc::clone(&self.0.alive),
+            runs: Arc::clone(&self.0.runs),
             upkeep: Upkeep::default(),
         };
         Ok((tag, self.0.holds.load(Ordering::SeqCst)))
@@ -357,28 +372,40 @@ impl Hardware for Probe {
         })
     }
 
-    fn render(&self, context: &Arc<Tag>, stages: RenderStages<'_>) -> Result<ProbeRender, Error> {
+    fn render(
+        &self,
+        context: &Arc<Tag>,
+        stages: RenderStages<'_>,
+        keep: Keep<'_>,
+    ) -> Result<(ProbeRender, Upkeep), Error> {
+        let upkeep = keep.charge(self.0.kept.load(Ordering::SeqCst))?;
         let made = ProbeRender {
             context: context.number,
             entries: (
                 stages.vertex().entry_point().into(),
                 stages.fragment().map(|stage| stage.entry_point().into()),
             ),
+            stores: [
+                stages.vertex().writes_memory(),
+                stages.fragment().is_some_and(|stage| stage.writes_memory()),
+            ],
             writes: (0..stages.targets().len())
                 .map(|at| stages.writes(at))
                 .collect(),
             buffers: stages.vertex_buffers().len(),
         };
         self.0.rendered.lock().push(made.clone());
-        Ok(made)
+        Ok((made, upkeep))
     }
 
     fn run(&self, job: Job<Self>) {
         self.0.started.lock().push(job);
     }
 
-    fn run_bytes(_: Commands<'_, Self>) -> u64 {
-        0
+    fn run_bytes(context: &Arc<Tag>, commands: Commands<'_, Self>) -> u64 {
+        let asked = (context.number, commands.iter().count());
+        context.runs.asked.lock().push(asked);
+        context.runs.bytes.load(Ordering::SeqCst)
     }
 
     fn lost(&self, context: &Arc<Tag>) {
@@ -504,7 +531,7 @@ fn passed(
         draws: draws
             .iter()
             .map(|draw| Drew {
-                pipeline: (draw.pipeline.context, draw.pipeline.entries.0.clone()),
+                pipeline: (draw.pipeline.0.context, draw.pipeline.0.entries.0.clone()),
                 push: draw.push.to_vec(),
                 vertices: draw
                     .vertex_buffers
@@ -1280,6 +1307,7 @@ fn a_render_pipeline_and_its_pass_reach_the_backend_as_checked() {
         [ProbeRender {
             context: number,
             entries: ("main".into(), Some("main".into())),
+            stores: [false; 2],
             writes: alloc::vec![ColourMask::RED.with(ColourMask::GREEN)],
             buffers: 1,
         }],
@@ -1538,6 +1566,160 @@ fn what_a_device_keeps_for_a_pipeline_is_charged_before_it_is_made() {
     assert_eq!(short.memory_used(), unmade, "nothing kept");
     let (enough, program) = limited(before.total() + needs);
     assert!(probe_compute(&enough, &program).is_ok(), "paid for");
+}
+
+/// A render pipeline's is charged so too, and a stage of one says whether it
+/// writes memory.
+#[test]
+fn what_a_device_keeps_for_a_render_pipeline_is_charged_with_it() {
+    use crate::render::tests::{
+        counted_layout, counting, passing, pipeline, plain, Shape, FILLED, ONE_SAMPLE, VEC4,
+    };
+    const KEPT: u64 = 1 << 20;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = context(&device);
+    drop(probe_pipeline(&context));
+    let used = || context.memory_used().objects;
+    let before = used();
+    let plain_pipeline = probe_pipeline(&context);
+    let unkept = used() - before;
+    drop(plain_pipeline);
+    log.kept.store(KEPT, Ordering::SeqCst);
+    let kept = probe_pipeline(&context);
+    assert_eq!(used() - before, unkept + KEPT);
+    drop(kept);
+    assert_eq!(used(), before, "given back as it goes");
+
+    let (_set, layout) = counted_layout(&context, tairix_spirv::Stages::FRAGMENT);
+    let counted = pipeline(
+        &context,
+        &layout,
+        (&passing(VEC4, ""), Some(&counting(false))),
+        &Shape {
+            topology: crate::Topology::Triangles,
+            targets: &[plain(Format::Rgba32Float)],
+            depth_stencil: None,
+            multisample: ONE_SAMPLE,
+            rasterization: FILLED,
+            restart: false,
+        },
+    );
+    assert!(counted.is_ok());
+    let rendered = log.rendered.lock();
+    let stores: Vec<_> = rendered.iter().map(|made| made.stores).collect();
+    assert_eq!(stores, [[false; 2], [false; 2], [false; 2], [false, true]]);
+}
+
+/// A fill of `target`, recorded.
+fn filling(context: &Context, target: &Buffer) -> crate::CommandBuffer {
+    let mut commands = context.command_buffer();
+    commands.fill_buffer(target, 0, 16, 1).expect("recorded");
+    commands
+}
+
+/// What running work makes is charged to its context until the work goes, but
+/// for what of it the device keeps: taken out of that first and of the
+/// context's limit past it, and charged until the device lets it go.
+#[test]
+fn what_a_device_keeps_of_what_running_work_makes_outlives_the_work() {
+    const MADE: u64 = 1 << 20;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let _first = context(&device);
+    let context = context(&device);
+    let target = buffer(&context, 16);
+    let commands = filling(&context, &target);
+    let used = || context.memory_used().objects;
+    let run = || {
+        let fence = submit(&context, &commands);
+        let queued = used();
+        let job = log.take().pop().expect("the job");
+        (fence, queued, job)
+    };
+    // The first makes the room of the tables it joins.
+    run().2.finish(Ok(()));
+    let before = used();
+    let (_, plain, job) = run();
+    job.finish(Ok(()));
+
+    log.runs.bytes.store(MADE, Ordering::SeqCst);
+    let (fence, queued, job) = run();
+    assert_eq!(queued, plain + MADE, "as it is submitted");
+    let mut kept = job.keep(MADE / 4).expect("of what running it makes");
+    let rest = job.keep(MADE).expect("and of the limit past that");
+    assert_eq!(used(), queued + MADE / 4);
+    job.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+    assert_eq!(used(), before + MADE + MADE / 4, "past the work");
+    kept.absorb(rest).expect("one context's");
+    kept.release(MADE);
+    assert_eq!(used(), before + MADE / 4);
+    drop(kept);
+    assert_eq!(used(), before);
+    assert_eq!(*log.runs.asked.lock(), [(1, 1); 3], "of its own context");
+}
+
+/// Work whose running makes more than its context's limit leaves is refused as
+/// it is submitted, and what a device would keep past it as it asks, keeping
+/// nothing.
+#[test]
+fn what_running_work_makes_past_its_context_s_limit_is_refused() {
+    const LIMIT: u64 = 1 << 20;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(LIMIT),
+        })
+        .expect("a context");
+    let target = buffer(&context, 16);
+    let commands = filling(&context, &target);
+    log.runs.bytes.store(LIMIT, Ordering::SeqCst);
+    let refused = context.queue(0, 0).expect("a queue").submit(&Submission {
+        command_buffers: &[&commands],
+        waits: &[],
+        signals: &[],
+        deadline: SECOND,
+    });
+    assert_eq!(refused.err().map(|at| at.error), Some(Error::OverLimit));
+    log.runs.bytes.store(64, Ordering::SeqCst);
+    let fence = submit(&context, &commands);
+    let job = log.take().pop().expect("the job");
+    let queued = context.memory_used().total();
+    assert_eq!(job.keep(LIMIT).err(), Some(Error::OverLimit));
+    assert!(context.memory_used().total() <= queued, "keeping nothing");
+    job.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+}
+
+/// A job is alone while its context has no other queued or running, whatever
+/// other contexts have, and only then settles what its device keeps.
+#[test]
+fn a_job_is_alone_where_its_context_has_no_other() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device_of_depth(&clock, 2);
+    let (busy, idle) = (context(&device), context(&device));
+    let targets = (buffer(&busy, 16), buffer(&idle, 16));
+    let commands = (filling(&busy, &targets.0), filling(&idle, &targets.1));
+    let _fences = (submit(&busy, &commands.0), submit(&idle, &commands.1));
+    let mut jobs = log.take().into_iter();
+    let (first, other) = (jobs.next().expect("a job"), jobs.next().expect("another"));
+    let alone = |job: &Job<Probe>| {
+        let mut settled = false;
+        let answer = job.alone(|| settled = true);
+        assert_eq!(answer, settled, "settled where it says so");
+        answer
+    };
+    assert!(alone(&first) && alone(&other));
+    let _queued = submit(&busy, &commands.0);
+    assert!(!alone(&first), "one more waits");
+    assert!(alone(&other));
+    first.finish(Ok(()));
+    let second = log.take().pop().expect("the one that waited");
+    assert!(alone(&second));
+    second.finish(Ok(()));
+    other.finish(Ok(()));
 }
 
 /// Two square colour images for every transfer and sampling, placed one

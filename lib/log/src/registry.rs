@@ -168,6 +168,8 @@ pub const SETTINGS: EventRange = EventRange::new(41_000, 42_000);
 pub const SMBD: EventRange = EventRange::new(42_000, 43_000);
 /// The wireless service.
 pub const WLAND: EventRange = EventRange::new(43_000, 44_000);
+/// The GPU check.
+pub const GPUCHECK: EventRange = EventRange::new(44_000, 45_000);
 
 /// Every range and the crates that take identifiers from it.
 pub const OWNERS: &[Owner] = &[
@@ -430,6 +432,10 @@ pub const OWNERS: &[Owner] = &[
     Owner {
         range: SMBD,
         crates: &["userland/net/smbd"],
+    },
+    Owner {
+        range: GPUCHECK,
+        crates: &["userland/apps/gpucheck"],
     },
 ];
 

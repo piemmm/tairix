@@ -59,6 +59,8 @@ yw lliw.
 - **`Pres`** — y bar pwysedd cof: mesurydd o bum band, pob band a
   gyrhaeddwyd wedi'i lenwi yn ei liw difrifoldeb ei hun, yna enw'r band
   cyfredol, y ffigurau rhydd / wrth gefn, a chyfanswm y mynediadau i fand.
+  Nid yw cof a addawyd eisoes i raglen yn cyfrif fel cof rhydd yma, felly
+  gall y ffigur fod yn llai na'r hyn y mae'r bar `Mem` yn ei adael yn wag.
 - **`Hist`** — llain hanes y bandiau pwysedd: un glyff fesul adnewyddiad,
   yr hynaf ar y chwith, pob un wedi'i liwio yn ôl ei fand — `.` normal,
   `-` ysgafn, `=` cymedrol, `#` difrifol, `!` critigol — fel bod cyfnod o

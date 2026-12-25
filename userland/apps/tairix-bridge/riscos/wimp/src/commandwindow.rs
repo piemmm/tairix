@@ -68,15 +68,17 @@ pub(crate) fn command_window(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fai
 }
 
 /// The current context, which the desktop starts, given its command window,
-/// held with the prompt at its program's end: as `Wimp_StartTask` starts
-/// one.
-pub(crate) fn started(os: &mut Os<'_>) -> Result<(), Fail> {
+/// as `Wimp_StartTask` starts one: held with the prompt at its program's end
+/// where `held`.
+pub(crate) fn started(os: &mut Os<'_>, held: bool) -> Result<(), Fail> {
     open(os, Vec::new())?;
-    os.set_epilogue(Some(Epilogue {
-        swi: X | wimp::COMMAND_WINDOW,
-        r0: CLOSE,
-        wanted: used,
-    }));
+    if held {
+        os.set_epilogue(Some(Epilogue {
+            swi: X | wimp::COMMAND_WINDOW,
+            r0: CLOSE,
+            wanted: used,
+        }));
+    }
     Ok(())
 }
 

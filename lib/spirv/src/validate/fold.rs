@@ -1,8 +1,9 @@
 //! Folding (`plans/SHADER.md` SH8): an admitted module as a device that
 //! compiles modules of its own is given it — its specialization evaluated
 //! into it, so no device evaluates one a second way, and every value it could
-//! read before writing defined as zero, as on the software device, so no
-//! device reads memory another program left.
+//! read before writing, but an output's, defined as zero, as on the software
+//! device, so no device reads memory another program left. An output is the
+//! guard's to start.
 //!
 //! Every specialization constant becomes the constant it was evaluated to,
 //! with the id it had, and its `SpecId` goes with it; a composite whose
@@ -160,12 +161,8 @@ impl<'a> Folder<'a> {
             Some(Value::Word(class)) => StorageClass(class),
             _ => return Err(FoldError::Malformed),
         };
-        let held = matches!(
-            class,
-            StorageClass::PRIVATE | StorageClass::WORKGROUP | StorageClass::FUNCTION
-        );
         let pointee = self.pointee(instruction)?;
-        if operands.len() > 3 || !held || !self.nullable(pointee)? {
+        if operands.len() > 3 || !starts(class) || !self.nullable(pointee)? {
             return Ok(self.out.copy(module, instruction)?);
         }
         let null = match self.null_of(pointee) {
@@ -443,6 +440,34 @@ pub(super) fn literal(scalar: Scalar, bits: u64) -> Option<Arg<'static>> {
     } else {
         Arg::Word(bits as u32)
     })
+}
+
+/// Whether a fold gives a variable of `class` what it starts at.
+const fn starts(class: StorageClass) -> bool {
+    matches!(
+        class,
+        StorageClass::PRIVATE | StorageClass::WORKGROUP | StorageClass::FUNCTION
+    )
+}
+
+/// Whether a fold would keep `instruction` of `module`: no specialization
+/// constant, undefined value, or variable to start.
+pub(super) fn settled(module: &Module, instruction: &Instruction) -> bool {
+    let operands = module.operands(instruction);
+    match instruction.op() {
+        Op::UNDEF
+        | Op::SPEC_CONSTANT_TRUE
+        | Op::SPEC_CONSTANT_FALSE
+        | Op::SPEC_CONSTANT
+        | Op::SPEC_CONSTANT_COMPOSITE
+        | Op::SPEC_CONSTANT_OP => false,
+        Op::VARIABLE => {
+            let class = operands.get(2).map(|operand| module.value(operand));
+            operands.len() > 3
+                || matches!(class, Some(Value::Word(class)) if !starts(StorageClass(class)))
+        }
+        _ => true,
+    }
 }
 
 /// Whether `instruction`, an `OpDecorate`, decorates with `SpecId`.

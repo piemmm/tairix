@@ -48,7 +48,7 @@ impl Sense {
 }
 
 const SIGN: u32 = 0x8000_0000;
-const MAGNITUDE: u32 = 0x7fff_ffff;
+pub(super) const MAGNITUDE: u32 = 0x7fff_ffff;
 const INFINITY: u32 = 0x7f80_0000;
 pub(super) const ONE: u32 = 0x3f80_0000;
 const HALF: u32 = 0x3f00_0000;
@@ -415,7 +415,7 @@ impl Sel<'_> {
 
     /// `1 / x` for a quotient: the SFU's reciprocal sharpened by one Newton
     /// step, the SFU's own answer kept where the step has nothing to sharpen.
-    fn recip(&mut self, x: Src) -> Result<Src, Refusal> {
+    pub(super) fn recip(&mut self, x: Src) -> Result<Src, Refusal> {
         let r = self.sfu(AddOp::Recip, x)?;
         let two = self.f(2.0)?;
         let prod = self.fmul(x, r)?;
@@ -1556,7 +1556,7 @@ impl Sel<'_> {
     }
 
     /// The float a word's low or high half holds, as a single.
-    fn unpack_half(&mut self, x: Src, high: bool) -> Result<Src, Refusal> {
+    pub(super) fn unpack_half(&mut self, x: Src, high: bool) -> Result<Src, Refusal> {
         let t = self.temp()?;
         let mut inst = MInst::alu(Op::Mul(MulOp::FMov), Some(Loc::Temp(t)), Some(x), None);
         inst.unpack = [if high { Unpack::H } else { Unpack::L }, Unpack::None];
@@ -1586,6 +1586,19 @@ impl Sel<'_> {
         let offset = self.add(AddOp::Or, half, sign)?;
         let shifted = self.add(AddOp::FAdd, v, offset)?;
         self.add1(AddOp::FToIz, shifted)
+    }
+
+    /// The integer `code`, of `bits` bits, as a share of the largest so
+    /// wide: a normalized channel, a signed one's never below minus one.
+    pub(super) fn share(&mut self, code: Src, bits: u32, signed: bool) -> Result<Src, Refusal> {
+        let value = self.add1(if signed { AddOp::IToF } else { AddOp::UToF }, code)?;
+        let step = self.f(1.0 / norm_scale(bits, signed))?;
+        let share = self.fmul(value, step)?;
+        if !signed {
+            return Ok(share);
+        }
+        let least = self.f(-1.0)?;
+        self.fminmax(share, least, true)
     }
 
     pub(super) fn pack(&mut self, op: Pack, dst: Reg, a: Reg) -> Result<(), Refusal> {
@@ -1639,16 +1652,7 @@ impl Sel<'_> {
                     let down = self.i(32 - bits)?;
                     let v = self.add(AddOp::Shl, packed, up)?;
                     let v = self.add(if signed { AddOp::Asr } else { AddOp::Shr }, v, down)?;
-                    let f = self.add1(if signed { AddOp::IToF } else { AddOp::UToF }, v)?;
-                    let scale = norm_scale(bits, signed);
-                    let s = self.f(scale)?;
-                    let q = self.div(f, s)?;
-                    let r = if signed {
-                        let neg_one = self.f(-1.0)?;
-                        self.fminmax(q, neg_one, true)?
-                    } else {
-                        q
-                    };
+                    let r = self.share(v, bits, signed)?;
                     let d = Self::dst(dst, k)?;
                     self.mov(d, r, false)?;
                 }
@@ -1834,24 +1838,17 @@ impl Sel<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the IR instruction's own operands"
-    )]
     pub(super) fn bitfield(
         &mut self,
         op: BitField,
-        num: Num,
-        by: Num,
-        count: u32,
+        (num, count): (Num, u32),
         dst: Reg,
-        base: Reg,
-        insert: Reg,
-        offset: Reg,
-        bits: Reg,
+        (base, insert): (Reg, Reg),
+        ((offset, by), (bits, bits_by)): ((Reg, Num), (Reg, Num)),
     ) -> Result<(), Refusal> {
-        kind(num)?;
-        kind(by)?;
+        for num in [num, by, bits_by] {
+            kind(num)?;
+        }
         for c in 0..count {
             let x = self.src(base, c)?;
             let off = self.src(offset, 0)?;
@@ -2014,13 +2011,8 @@ impl Sel<'_> {
 
 /// The largest value a normalized packing's component of `bits` bits
 /// holds: the scale between it and `[0, 1]` or `[-1, 1]`.
-const fn norm_scale(bits: u32, signed: bool) -> f32 {
-    match (bits, signed) {
-        (8, true) => 127.0,
-        (8, false) => 255.0,
-        (16, true) => 32767.0,
-        _ => 65535.0,
-    }
+fn norm_scale(bits: u32, signed: bool) -> f32 {
+    f32::from(u16::MAX >> (16 - bits + u32::from(signed)))
 }
 
 /// The magic number, shift and whether the sum-halving step is needed for

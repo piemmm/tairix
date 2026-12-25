@@ -1154,10 +1154,10 @@ fn a_fault_carries_its_own_resource_cost_with_network_unmeasured() {
 fn shares(busy: Option<u16>, memory: Option<u16>) -> Sample {
     Sample {
         cpu_busy_permille: busy,
-        memory_pressure: memory.map(|used_permille| crate::sample::MemoryPressureSample {
+        memory_pressure: memory.map(|committed| crate::sample::MemoryPressureSample {
             band: 0,
-            used_permille,
             total_bytes: 16_000_000_000,
+            free_bytes: 16_000_000 * (1000 - u64::from(committed)),
         }),
         ..Sample::default()
     }

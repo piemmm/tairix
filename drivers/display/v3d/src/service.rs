@@ -3,12 +3,14 @@
 //! worker role, and the caller-side [`compile()`] believing the program it
 //! answers only once [`admit()`] has passed it for its pipeline.
 //!
-//! The request carries the module's bytes as this side admitted them, and
-//! the worker decodes, validates, specializes, lowers and compiles them
-//! itself, so nothing past the validator reads a client's module in the
-//! driver. A reply answering a program of another workgroup, one admission
-//! refuses, or one its grammar does not hold is a worker broken or
-//! subverted, and is contained as a crash is.
+//! The request carries what the pipeline fixes of the stage and the module's
+//! bytes as this side admitted them, and the worker decodes, validates,
+//! specializes, lowers and compiles them itself, so nothing past the
+//! validator reads a client's module in the driver. A reply answering a
+//! program admission refuses, or one its grammar does not hold, is a worker
+//! broken or subverted, and is contained as a crash is.
+
+mod wire;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -18,15 +20,14 @@ use tairix_sandbox::wire::{Reader, WireError, Writer};
 use tairix_sandbox::{
     Launcher, ParserSandbox, SandboxError, Service, Unbelieved, WorkerMemory, MAX_FRAME,
 };
-use tairix_spirv::{
-    Admitted, Fault as DecodeFault, Module, Rule, SpecError, SpecValue, Stage, MAX_BINDINGS,
-};
+use tairix_spirv::{Admitted, Fault as DecodeFault, Module, Rule, SpecError, SpecValue, Stage};
 
 use crate::admit::{self, admit, Layout};
-use crate::compile::{self, Refusal, Unsupported};
-use crate::program::{
-    Axis, Binding, Program, Record, RecordKind, Threads, Uniform, UtileStep, ViewField,
-    MAX_INSTRUCTIONS, MAX_RECORDS, MAX_UNIFORMS,
+use crate::compile::{self, Refusal};
+use crate::program::{Program, Setting};
+use wire::{
+    answer, put_setting, refusal_of, refused, take_program, take_setting, Untaken,
+    MAX_SETTING_BYTES, REPLY_MALFORMED, REPLY_PROGRAM, REPLY_REFUSED,
 };
 
 /// The service's name, as the driver's binary in a worker role is told which
@@ -39,120 +40,27 @@ pub const WORKER_MEMORY: WorkerMemory = WorkerMemory::Documents;
 
 const OP_COMPILE: u8 = 1;
 
-const REPLY_PROGRAM: u8 = 1;
-const REPLY_REFUSED: u8 = 2;
-const REPLY_MALFORMED: u8 = 3;
-
-const REFUSED_MALFORMED: u8 = 1;
-const REFUSED_BUDGET: u8 = 2;
-const REFUSED_MEMORY: u8 = 3;
-const REFUSED_IMAGE: u8 = 4;
-const REFUSED_GROUP: u8 = 5;
-const REFUSED_HALF: u8 = 6;
-const REFUSED_WIDE: u8 = 7;
-const REFUSED_FRAGMENT: u8 = 8;
-
-const UNIFORM_CONSTANT: u8 = 0;
-const UNIFORM_PUSH: u8 = 1;
-const UNIFORM_PUSH_ADDRESS: u8 = 2;
-const UNIFORM_PUSH_RANGE: u8 = 3;
-const UNIFORM_ADDRESS: u8 = 4;
-const UNIFORM_RANGE: u8 = 5;
-const UNIFORM_GROUPS_X: u8 = 6;
-const UNIFORM_GROUPS_Y: u8 = 7;
-const UNIFORM_GROUPS_Z: u8 = 8;
-const UNIFORM_WORKGROUP_MEMORY: u8 = 9;
-const UNIFORM_SCRATCH: u8 = 10;
-const UNIFORM_SCRATCH_STRIDE: u8 = 11;
-const UNIFORM_DISCARD: u8 = 12;
-const UNIFORM_BASE_X: u8 = 13;
-const UNIFORM_BASE_Y: u8 = 14;
-const UNIFORM_BASE_Z: u8 = 15;
-const UNIFORM_TEXTURE: u8 = 16;
-const UNIFORM_SAMPLER: u8 = 17;
-const UNIFORM_VIEW: u8 = 18;
-
-const RECORD_SAMPLED: u8 = 0;
-const RECORD_TEXELS: u8 = 1;
-const RECORD_SAMPLER: u8 = 2;
-const RECORD_COMPARED: u8 = 3;
-
-// Every field has a code.
-const _: () = assert!(
-    VIEW_FIELDS.len()
-        == core::mem::variant_count::<ViewField>() - 1 + core::mem::variant_count::<UtileStep>()
-);
-
-/// Each [`ViewField`] by its code in a reply.
-const VIEW_FIELDS: [ViewField; 19] = [
-    ViewField::Width,
-    ViewField::Height,
-    ViewField::Depth,
-    ViewField::Layers,
-    ViewField::Levels,
-    ViewField::Samples,
-    ViewField::Alpha,
-    ViewField::Base,
-    ViewField::LayerBytes,
-    ViewField::SliceBytes,
-    ViewField::Utile(UtileStep::Right),
-    ViewField::Utile(UtileStep::Down),
-    ViewField::Utile(UtileStep::Block),
-    ViewField::Utile(UtileStep::Column),
-    ViewField::Utile(UtileStep::Row),
-    ViewField::Utile(UtileStep::Swizzle),
-    ViewField::ReferenceScale,
-    ViewField::ReferenceFloor,
-    ViewField::ReferenceCeiling,
-];
-
-/// A request's fixed fields: its operation, the entry point and the two
-/// counts.
-const REQUEST_FIXED_BYTES: usize = 1 + 4 + 4 + 4;
+/// A request's fields of no length of their own: its operation, the entry
+/// point, the setting at its largest and the two counts.
+const REQUEST_FIXED_BYTES: usize = 1 + 4 + MAX_SETTING_BYTES + 4 + 4;
 
 /// A specialization value in a request: its id and its bits.
 const VALUE_BYTES: usize = 4 + 8;
 
-/// A reply's fixed fields: its kind, the threads, the segment, the
-/// workgroup's size, its memory, the scratch and the four counts.
-const REPLY_FIXED_BYTES: usize = 1 + 4 + 1 + 3 * 4 + 4 + 4 + 4 * 4;
-
-/// A binding in a reply: its set, number and descriptors.
-const BINDING_BYTES: usize = 3 * 4;
-
-/// An instruction in a reply.
-const WORD_BYTES: usize = 8;
-
-/// The most a uniform entry takes in a reply: its kind, two words and a
-/// field.
-const MAX_ENTRY_BYTES: usize = 1 + 2 * 4 + 1;
-
-/// A record in a reply: its binding, descriptor and kind.
-const RECORD_ENTRY_BYTES: usize = 2 * 4 + 1;
-
-// Every program within the compiler's bounds is answered in one frame.
-const _: () = assert!(
-    REPLY_FIXED_BYTES
-        + MAX_BINDINGS * BINDING_BYTES
-        + MAX_INSTRUCTIONS * WORD_BYTES
-        + MAX_UNIFORMS * MAX_ENTRY_BYTES
-        + MAX_RECORDS * RECORD_ENTRY_BYTES
-        <= MAX_FRAME
-);
-
 /// What a compile is asked for: an entry point of a module this side
-/// admitted, the values its specialization constants take, and the
-/// workgroup they give it.
+/// admitted, the values its specialization constants take, and what its
+/// pipeline fixes of it.
 #[derive(Copy, Clone, Debug)]
 pub struct Request<'a> {
     /// The module, admitted here.
     pub module: &'a Admitted,
-    /// The name of its compute entry point.
+    /// The name of its entry point of the setting's stage.
     pub entry: &'a str,
     /// The values its specialization constants take, by `SpecId`.
     pub values: &'a [SpecValue],
-    /// The size of workgroup `values` give the entry point.
-    pub workgroup: [u32; 3],
+    /// What the pipeline fixes of the stage: a compute one's workgroup is the
+    /// one `values` give the entry point.
+    pub setting: &'a Setting,
 }
 
 /// Why [`compile()`] answered no program.
@@ -160,7 +68,7 @@ pub struct Request<'a> {
 pub enum CompileFailure {
     /// The compiler refused the entry point.
     Refused(Refusal),
-    /// No compute entry point of the module has the name: refused here,
+    /// No entry point of the setting's stage has the name: refused here,
     /// unsent.
     EntryPoint,
     /// The module and its specialization are past what a request carries:
@@ -171,8 +79,7 @@ pub enum CompileFailure {
     Sandbox(SandboxError),
     /// The worker called the request malformed.
     RequestRefused,
-    /// The reply broke its grammar, or answered a program of another
-    /// workgroup's size.
+    /// The reply broke its grammar.
     ReplyMalformed,
     /// The reply answered a program admission refuses.
     Unadmitted(admit::Refusal),
@@ -219,6 +126,18 @@ impl From<WireError> for Unanswered {
     }
 }
 
+impl From<Untaken> for Unanswered {
+    fn from(untaken: Untaken) -> Self {
+        match untaken {
+            Untaken::Malformed => Self::Malformed,
+            Untaken::NoMemory => Self::Refused(Refusal::OutOfMemory),
+        }
+    }
+}
+
+/// The workgroup a stage that has none is lowered for.
+const ONE_INVOCATION: [u32; 3] = [1; 3];
+
 /// The program the request asks for, compiled.
 fn compiled(request: &[u8]) -> Result<Program, Unanswered> {
     let memory = |_| Unanswered::Refused(Refusal::OutOfMemory);
@@ -227,6 +146,7 @@ fn compiled(request: &[u8]) -> Result<Program, Unanswered> {
         return Err(Unanswered::Malformed);
     }
     let entry = r.u32()? as usize;
+    let setting = take_setting(&mut r)?;
     let count = r.u32()? as usize;
     if count > r.remaining() / VALUE_BYTES {
         return Err(Unanswered::Malformed);
@@ -256,321 +176,40 @@ fn compiled(request: &[u8]) -> Result<Program, Unanswered> {
     let point = admitted
         .entry_points()
         .get(entry)
-        .filter(|point| point.stage() == Stage::Compute)
+        .filter(|point| point.stage() == setting.stage())
         .ok_or(Unanswered::Malformed)?;
     let specialized = admitted.specialize(&values).map_err(|error| match error {
         SpecError::OutOfMemory => Unanswered::Refused(Refusal::OutOfMemory),
         SpecError::Budget => Unanswered::Refused(Refusal::Budget),
         _ => Unanswered::Malformed,
     })?;
-    let size = specialized
-        .workgroup_size(entry)
-        .ok_or(Unanswered::Malformed)?;
-    let shader = tairix_shaderir::lower(&admitted, point, &specialized, size, compile::lanes(size))
+    let size = match setting.stage() {
+        Stage::Compute => specialized
+            .workgroup_size(entry)
+            .ok_or(Unanswered::Malformed)?,
+        _ => ONE_INVOCATION,
+    };
+    if matches!(setting, Setting::Compute(fixed) if fixed != size) {
+        return Err(Unanswered::Malformed);
+    }
+    let lanes = compile::lanes(&setting);
+    let shader = tairix_shaderir::lower(&admitted, point, &specialized, size, lanes)
         .map_err(|fault| Unanswered::Refused(fault.into()))?;
-    compile::compile(shader).map_err(Unanswered::Refused)
+    compile::compile(shader, point, &setting).map_err(Unanswered::Refused)
 }
 
-/// The reply refusing a compile for `refusal`.
-fn refused(refusal: Refusal) -> Vec<u8> {
-    let code = match refusal {
-        Refusal::Malformed => REFUSED_MALFORMED,
-        Refusal::Budget => REFUSED_BUDGET,
-        Refusal::OutOfMemory => REFUSED_MEMORY,
-        Refusal::Unsupported(Unsupported::Image) => REFUSED_IMAGE,
-        Refusal::Unsupported(Unsupported::Group) => REFUSED_GROUP,
-        Refusal::Unsupported(Unsupported::Half) => REFUSED_HALF,
-        Refusal::Unsupported(Unsupported::Wide) => REFUSED_WIDE,
-        Refusal::Unsupported(Unsupported::Fragment) => REFUSED_FRAGMENT,
-    };
-    vec![REPLY_REFUSED, code]
-}
-
-/// The refusal `code` names.
-const fn refusal_of(code: u8) -> Option<Refusal> {
-    Some(match code {
-        REFUSED_MALFORMED => Refusal::Malformed,
-        REFUSED_BUDGET => Refusal::Budget,
-        REFUSED_MEMORY => Refusal::OutOfMemory,
-        REFUSED_IMAGE => Refusal::Unsupported(Unsupported::Image),
-        REFUSED_GROUP => Refusal::Unsupported(Unsupported::Group),
-        REFUSED_HALF => Refusal::Unsupported(Unsupported::Half),
-        REFUSED_WIDE => Refusal::Unsupported(Unsupported::Wide),
-        REFUSED_FRAGMENT => Refusal::Unsupported(Unsupported::Fragment),
-        _ => return None,
-    })
-}
-
-/// The bytes `uniform` takes in a reply.
-const fn entry_bytes(uniform: Uniform) -> usize {
-    match uniform {
-        Uniform::Constant(_) | Uniform::Push(_) | Uniform::Sampler { .. } => 1 + 4,
-        Uniform::Texture { .. } => 1 + 4 + 1,
-        Uniform::Address { .. } | Uniform::Range { .. } => 1 + 2 * 4,
-        Uniform::View { .. } => MAX_ENTRY_BYTES,
-        Uniform::PushAddress
-        | Uniform::PushRange
-        | Uniform::Workgroups(_)
-        | Uniform::WorkgroupBase(_)
-        | Uniform::WorkgroupMemory
-        | Uniform::Scratch
-        | Uniform::ScratchStride
-        | Uniform::Discard => 1,
-    }
-}
-
-/// The reply answering `program`, or refusing it past a frame.
-fn answer(program: &Program) -> Vec<u8> {
-    let entries = program.uniforms.iter().fold(0usize, |all, &uniform| {
-        all.saturating_add(entry_bytes(uniform))
-    });
-    let len = [
-        program.bindings.len().saturating_mul(BINDING_BYTES),
-        program.code.len().saturating_mul(WORD_BYTES),
-        entries,
-        program.records.len().saturating_mul(RECORD_ENTRY_BYTES),
-    ]
-    .into_iter()
-    .fold(REPLY_FIXED_BYTES, usize::saturating_add);
-    let counts = (
-        u32::try_from(program.bindings.len()),
-        u32::try_from(program.code.len()),
-        u32::try_from(program.uniforms.len()),
-        u32::try_from(program.records.len()),
-    );
-    let (Ok(bindings), Ok(code), Ok(uniforms), Ok(records)) = counts else {
-        return refused(Refusal::Budget);
-    };
-    if len > MAX_FRAME || program.records.len() > MAX_RECORDS {
-        return refused(Refusal::Budget);
-    }
-    let Some(mut w) = Writer::try_with_capacity(len) else {
-        return refused(Refusal::OutOfMemory);
-    };
-    w.u8(REPLY_PROGRAM);
-    w.u32(program.threads.count());
-    w.u8(u8::from(program.single_segment));
-    for axis in program.workgroup_size {
-        w.u32(axis);
-    }
-    w.u32(program.workgroup_bytes);
-    w.u32(program.scratch_bytes);
-    w.u32(bindings);
-    for binding in &program.bindings {
-        w.u32(binding.set);
-        w.u32(binding.number);
-        w.u32(binding.count);
-    }
-    w.u32(code);
-    for &word in &program.code {
-        w.u64(word);
-    }
-    w.u32(uniforms);
-    for &uniform in &program.uniforms {
-        put_uniform(&mut w, uniform);
-    }
-    w.u32(records);
-    for record in &program.records {
-        w.u32(record.binding);
-        w.u32(record.element);
-        w.u8(match record.kind {
-            RecordKind::Sampled => RECORD_SAMPLED,
-            RecordKind::Texels => RECORD_TEXELS,
-            RecordKind::Sampler => RECORD_SAMPLER,
-            RecordKind::Compared => RECORD_COMPARED,
-        });
-    }
-    w.finish()
-}
-
-/// `field`'s code in a reply.
-fn field_code(field: ViewField) -> u8 {
-    VIEW_FIELDS
-        .iter()
-        .position(|&f| f == field)
-        .and_then(|code| u8::try_from(code).ok())
-        .unwrap_or(u8::MAX)
-}
-
-fn put_uniform(w: &mut Writer, uniform: Uniform) {
-    match uniform {
-        Uniform::Texture { record, channels } => {
-            w.u8(UNIFORM_TEXTURE);
-            w.u32(record);
-            w.u8(channels);
-            return;
-        }
-        Uniform::View {
-            binding,
-            element,
-            field,
-        } => {
-            w.u8(UNIFORM_VIEW);
-            w.u32(binding);
-            w.u32(element);
-            w.u8(field_code(field));
-            return;
-        }
-        _ => {}
-    }
-    let (kind, words) = match uniform {
-        Uniform::Constant(word) => (UNIFORM_CONSTANT, [Some(word), None]),
-        Uniform::Push(byte) => (UNIFORM_PUSH, [Some(byte), None]),
-        Uniform::PushAddress => (UNIFORM_PUSH_ADDRESS, [None; 2]),
-        Uniform::PushRange => (UNIFORM_PUSH_RANGE, [None; 2]),
-        Uniform::Address { binding, element } => (UNIFORM_ADDRESS, [Some(binding), Some(element)]),
-        Uniform::Range { binding, element } => (UNIFORM_RANGE, [Some(binding), Some(element)]),
-        Uniform::Workgroups(Axis::X) => (UNIFORM_GROUPS_X, [None; 2]),
-        Uniform::Workgroups(Axis::Y) => (UNIFORM_GROUPS_Y, [None; 2]),
-        Uniform::Workgroups(Axis::Z) => (UNIFORM_GROUPS_Z, [None; 2]),
-        Uniform::WorkgroupBase(Axis::X) => (UNIFORM_BASE_X, [None; 2]),
-        Uniform::WorkgroupBase(Axis::Y) => (UNIFORM_BASE_Y, [None; 2]),
-        Uniform::WorkgroupBase(Axis::Z) => (UNIFORM_BASE_Z, [None; 2]),
-        Uniform::WorkgroupMemory => (UNIFORM_WORKGROUP_MEMORY, [None; 2]),
-        Uniform::Scratch => (UNIFORM_SCRATCH, [None; 2]),
-        Uniform::ScratchStride => (UNIFORM_SCRATCH_STRIDE, [None; 2]),
-        Uniform::Discard => (UNIFORM_DISCARD, [None; 2]),
-        Uniform::Sampler { record } => (UNIFORM_SAMPLER, [Some(record), None]),
-        Uniform::Texture { .. } | Uniform::View { .. } => return,
-    };
-    w.u8(kind);
-    for word in words.into_iter().flatten() {
-        w.u32(word);
-    }
-}
-
-fn take_uniform(r: &mut Reader<'_>) -> Result<Uniform, WireError> {
-    Ok(match r.u8()? {
-        UNIFORM_CONSTANT => Uniform::Constant(r.u32()?),
-        UNIFORM_PUSH => Uniform::Push(r.u32()?),
-        UNIFORM_PUSH_ADDRESS => Uniform::PushAddress,
-        UNIFORM_PUSH_RANGE => Uniform::PushRange,
-        UNIFORM_ADDRESS => Uniform::Address {
-            binding: r.u32()?,
-            element: r.u32()?,
-        },
-        UNIFORM_RANGE => Uniform::Range {
-            binding: r.u32()?,
-            element: r.u32()?,
-        },
-        UNIFORM_GROUPS_X => Uniform::Workgroups(Axis::X),
-        UNIFORM_GROUPS_Y => Uniform::Workgroups(Axis::Y),
-        UNIFORM_GROUPS_Z => Uniform::Workgroups(Axis::Z),
-        UNIFORM_BASE_X => Uniform::WorkgroupBase(Axis::X),
-        UNIFORM_BASE_Y => Uniform::WorkgroupBase(Axis::Y),
-        UNIFORM_BASE_Z => Uniform::WorkgroupBase(Axis::Z),
-        UNIFORM_WORKGROUP_MEMORY => Uniform::WorkgroupMemory,
-        UNIFORM_SCRATCH => Uniform::Scratch,
-        UNIFORM_SCRATCH_STRIDE => Uniform::ScratchStride,
-        UNIFORM_DISCARD => Uniform::Discard,
-        UNIFORM_TEXTURE => Uniform::Texture {
-            record: r.u32()?,
-            channels: r.u8()?,
-        },
-        UNIFORM_SAMPLER => Uniform::Sampler { record: r.u32()? },
-        UNIFORM_VIEW => Uniform::View {
-            binding: r.u32()?,
-            element: r.u32()?,
-            field: *VIEW_FIELDS
-                .get(usize::from(r.u8()?))
-                .ok_or(WireError::Malformed)?,
-        },
-        _ => return Err(WireError::Malformed),
-    })
-}
-
-fn take_record(r: &mut Reader<'_>) -> Result<Record, WireError> {
-    Ok(Record {
-        binding: r.u32()?,
-        element: r.u32()?,
-        kind: match r.u8()? {
-            RECORD_SAMPLED => RecordKind::Sampled,
-            RECORD_TEXELS => RecordKind::Texels,
-            RECORD_SAMPLER => RecordKind::Sampler,
-            RECORD_COMPARED => RecordKind::Compared,
-            _ => return Err(WireError::Malformed),
-        },
-    })
-}
-
-fn take_binding(r: &mut Reader<'_>) -> Result<Binding, WireError> {
-    Ok(Binding {
-        set: r.u32()?,
-        number: r.u32()?,
-        count: r.u32()?,
-    })
-}
-
-/// A list of at most `most` items, each `least` bytes or more, read by
-/// `item`: its count checked against both before anything is reserved.
-fn take_list<'a, T>(
-    r: &mut Reader<'a>,
-    (most, least): (usize, usize),
-    item: impl Fn(&mut Reader<'a>) -> Result<T, WireError>,
-) -> Result<Vec<T>, CompileFailure> {
-    let malformed = |_| CompileFailure::ReplyMalformed;
-    let count = r.u32().map_err(malformed)? as usize;
-    if count > most || count > r.remaining() / least {
-        return Err(CompileFailure::ReplyMalformed);
-    }
-    let mut items = Vec::new();
-    items
-        .try_reserve_exact(count)
-        .map_err(|_| CompileFailure::NoMemory)?;
-    for _ in 0..count {
-        items.push(item(r).map_err(malformed)?);
-    }
-    Ok(items)
-}
-
-/// The program a reply's fields hold.
-fn take_program(r: &mut Reader<'_>) -> Result<Program, CompileFailure> {
-    let malformed = |_| CompileFailure::ReplyMalformed;
-    let count = r.u32().map_err(malformed)?;
-    let threads = [Threads::Two, Threads::Four]
-        .into_iter()
-        .find(|threads| threads.count() == count)
-        .ok_or(CompileFailure::ReplyMalformed)?;
-    let single_segment = match r.u8().map_err(malformed)? {
-        0 => false,
-        1 => true,
-        _ => return Err(CompileFailure::ReplyMalformed),
-    };
-    let mut workgroup_size = [0; 3];
-    for axis in &mut workgroup_size {
-        *axis = r.u32().map_err(malformed)?;
-    }
-    let workgroup_bytes = r.u32().map_err(malformed)?;
-    let scratch_bytes = r.u32().map_err(malformed)?;
-    let bindings = take_list(r, (MAX_BINDINGS, BINDING_BYTES), take_binding)?;
-    let code = take_list(r, (MAX_INSTRUCTIONS, WORD_BYTES), Reader::u64)?;
-    let uniforms = take_list(r, (MAX_UNIFORMS, 1), take_uniform)?;
-    let records = take_list(r, (MAX_RECORDS, RECORD_ENTRY_BYTES), take_record)?;
-    Ok(Program {
-        code,
-        uniforms,
-        threads,
-        single_segment,
-        bindings,
-        records,
-        workgroup_size,
-        workgroup_bytes,
-        scratch_bytes,
-    })
-}
-
-/// The worker's reply to a compile of `request`, believed only as a program
-/// of its workgroup that admission passes for `layout`.
+/// The worker's reply to a compile of a stage of `setting`, believed only as
+/// a program admission passes for it and `layout`.
 fn believed(
     reply: &[u8],
-    request: &Request<'_>,
+    setting: &Setting,
     layout: &Layout<'_>,
 ) -> Result<Program, CompileFailure> {
     let mut r = Reader::new(reply);
     let malformed = |_| CompileFailure::ReplyMalformed;
     // Outside, what decoding the reply met; inside, what the worker answered.
     let answered = match r.u8().map_err(malformed)? {
-        REPLY_PROGRAM => take_program(&mut r).map(Ok),
+        REPLY_PROGRAM => Ok(Ok(take_program(&mut r)?)),
         REPLY_REFUSED => refusal_of(r.u8().map_err(malformed)?)
             .map(|refusal| Err(CompileFailure::Refused(refusal)))
             .ok_or(CompileFailure::ReplyMalformed),
@@ -581,15 +220,11 @@ fn believed(
         return Err(CompileFailure::ReplyMalformed);
     }
     let program = answered?;
-    if program.workgroup_size != request.workgroup {
-        return Err(CompileFailure::ReplyMalformed);
-    }
-    admit(&program, layout).map_err(CompileFailure::Unadmitted)?;
+    admit(&program, setting, layout).map_err(CompileFailure::Unadmitted)?;
     Ok(program)
 }
 
-/// The request asking for the compute entry point `entry` of `request`'s
-/// module.
+/// The request asking for the entry point `entry` of `request`'s module.
 fn encoded(request: &Request<'_>, entry: usize) -> Result<Vec<u8>, CompileFailure> {
     let bytes = request.module.module().bytes();
     let len = request
@@ -609,6 +244,7 @@ fn encoded(request: &Request<'_>, entry: usize) -> Result<Vec<u8>, CompileFailur
     let mut w = Writer::refusable_in(buffer);
     w.u8(OP_COMPILE);
     w.u32(entry);
+    put_setting(&mut w, request.setting);
     w.u32(count);
     for value in request.values {
         w.u32(value.id);
@@ -631,16 +267,17 @@ pub fn compile<L: Launcher, S: Sink>(
     request: &Request<'_>,
     layout: &Layout<'_>,
 ) -> Result<Program, CompileFailure> {
+    let stage = request.setting.stage();
     let entry = request
         .module
         .entry_points()
         .iter()
-        .position(|point| point.stage() == Stage::Compute && point.name() == request.entry)
+        .position(|point| point.stage() == stage && point.name() == request.entry)
         .ok_or(CompileFailure::EntryPoint)?;
     let payload = encoded(request, entry)?;
     sandbox.ask(|sandbox| {
         let reply = sandbox.request(&payload).map_err(CompileFailure::Sandbox)?;
-        believed(&reply, request, layout)
+        believed(&reply, request.setting, layout)
     })
 }
 

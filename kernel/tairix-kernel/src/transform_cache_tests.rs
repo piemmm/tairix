@@ -15,6 +15,7 @@ use tairix_abi::driver::block::{Block, BlockGeometry};
 use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemWrite, NodeKind, NodeSecurity};
 use tairix_abi::DriverError;
 use tairix_drv_fs_arxfs::{EntropySource, Keying, VolumeKey, ARXFS, VOLUME_KEY_LEN};
+use tairix_kernel_core::test_cache::{counted_ram, promise_all_but};
 use tairix_reclaim::{FreeMemorySource, PressureBand};
 
 /// The test gauge's backing size (1 GiB), so the band watermarks land
@@ -108,6 +109,23 @@ fn a_miss_then_a_put_then_a_hit_account_correctly() {
     let hit = cache.get(10).expect("retained");
     assert_eq!(hit, payload(0xAB).as_slice());
     assert_eq!(cache.accounting().hits(), 1);
+}
+
+/// A volume's cache is listed as it is made, so its plaintext is taken back
+/// while nothing reads the volume.
+#[test]
+fn an_idle_volumes_clusters_are_taken_back() {
+    let frames = counted_ram(4096);
+    let stats = MemStats::new();
+    stats.system_pressure(frames);
+    let mut shared =
+        SharedClusterCache::for_volume(7, &stats, unpressured(), sink()).expect("a cache");
+    shared.put(10, 3, &payload(0xAB));
+    let held = || shared.0.lock().accounting().total_bytes();
+    assert!(held() > 0);
+    promise_all_but(frames, 0);
+    stats.settle_caches();
+    assert_eq!(held(), 0);
 }
 
 #[test]

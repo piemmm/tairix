@@ -1,6 +1,7 @@
-//! `plans/FIX-KHEAP.md` slab tier on the aarch64 `virt` board: the kernel heap
-//! serves a page-sized allocation out of exactly one frame, addressed through
-//! the live direct map, and gives its pages back. Host tests prove the
+//! `plans/FIX-KHEAP.md` page supply on the aarch64 `virt` board: the kernel
+//! heap serves a page-sized allocation out of exactly one frame and a larger
+//! one out of exactly the frames that hold it, addressed through the live
+//! direct map, and gives them back. Host tests prove the
 //! bookkeeping over a simulated map; only a real frame allocator and MMU show
 //! a mistranslated or non-invertible direct map stranding every page.
 
@@ -56,27 +57,20 @@ mod kernel {
     /// The pool the frame allocator is built over.
     static FRAME_POOL: Arena<POOL_BYTES> = Arena::ZERO;
 
-    /// A source of pages only, the shape of a port with a direct map and no
-    /// remap window: the byte-granular tier stays on the bootstrap region, so
-    /// every frame the pool loses is one the slab took.
-    struct PageOnlySource {
+    /// A source of contiguous frames only, the shape of a port with a direct
+    /// map and no remap window.
+    struct DirectSource {
         /// The production page supply.
         pages: FramePages,
     }
 
-    impl HeapSource for PageOnlySource {
-        fn grow(&self, _min_len: usize) -> Option<(*mut u8, usize)> {
-            None
+    impl HeapSource for DirectSource {
+        fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+            self.pages.alloc(pages)
         }
 
-        fn shrink(&self, _base: *mut u8, _len: usize) {}
-
-        fn alloc_page(&self) -> Option<NonNull<u8>> {
-            self.pages.alloc()
-        }
-
-        fn free_page(&self, page: NonNull<u8>) {
-            self.pages.free(page);
+        fn free_pages(&self, base: NonNull<u8>, pages: usize) {
+            self.pages.free(base, pages);
         }
     }
 
@@ -87,7 +81,7 @@ mod kernel {
         let frames = supply();
         pages(frames);
         classes();
-        above_granule();
+        runs(frames);
         pass("one frame per page, reused and returned")
     }
 
@@ -119,7 +113,7 @@ mod kernel {
         };
         let frames: &'static FrameAllocator = forever(Box::new(frames));
         check(frames.free_frames() > 0, "the pool holds usable frames");
-        let source: &'static PageOnlySource = forever(Box::new(PageOnlySource {
+        let source: &'static DirectSource = forever(Box::new(DirectSource {
             pages: FramePages::new(frames, &SPAWN_TABLE_PHYSMAP),
         }));
         ALLOCATOR.install_source(source);
@@ -212,23 +206,35 @@ mod kernel {
         unsafe { ALLOCATOR.dealloc(page, aligned) };
     }
 
-    /// Above the granule the byte-granular tier serves, from the bootstrap
-    /// region, since this source grows none.
-    fn above_granule() {
-        let big = layout(4 * PAGE_SIZE);
-        let block = allocate(big, "a byte-granular allocation above the granule");
-        check(
-            in_heap(block),
-            "a byte-granular block comes from the bootstrap region",
-        );
-        scribble(
-            block,
-            big.size(),
-            0x3C,
-            "the byte-granular block is not writable",
-        );
-        // SAFETY: `block` came from this allocator with `big`.
-        unsafe { ALLOCATOR.dealloc(block, big) };
+    /// Past a page a request takes exactly the frames that hold it out of the
+    /// pool, one piece and writable end to end, and gives them all back the
+    /// moment it is freed.
+    fn runs(frames: &FrameAllocator) {
+        for pages in [2, 4, 7] {
+            let before = frames.free_frames();
+            let run = layout((pages - 1) * PAGE_SIZE + 1);
+            let block = allocate(run, "an allocation past a page");
+            check(
+                before.checked_sub(pages) == Some(frames.free_frames()),
+                "an allocation past a page must cost exactly the frames that hold it",
+            );
+            check(
+                !in_heap(block),
+                "it must come from the frame pool, not the bootstrap region",
+            );
+            scribble(
+                block,
+                pages * PAGE_SIZE,
+                0x3C,
+                "the run is not writable end to end",
+            );
+            // SAFETY: `block` came from this allocator with `run`.
+            unsafe { ALLOCATOR.dealloc(block, run) };
+            check(
+                frames.free_frames() == before,
+                "a freed run must give every frame back at once",
+            );
+        }
     }
 
     /// Where the pool lies in physical memory.

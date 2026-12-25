@@ -35,9 +35,26 @@ pub(crate) struct Srgb {
 impl Srgb {
     pub(crate) fn new() -> Self {
         Self {
-            linear: core::array::from_fn(|code| single(srgb_to_linear(byte_share(code, 0.0)))),
+            linear: core::array::from_fn(linear),
             thresholds: core::array::from_fn(threshold),
         }
+    }
+}
+
+/// How an sRGB code and the linear value it encodes are found of each other.
+pub(crate) trait SrgbCode {
+    /// The code `linear` encodes to, rounded to nearest: the count of
+    /// thresholds it reaches. A `NaN` reaches none.
+    fn to_code(&self, linear: f32) -> u32;
+
+    /// The linear value `code` encodes.
+    fn to_linear(&self, code: u32) -> f32;
+}
+
+impl SrgbCode for Srgb {
+    fn to_code(&self, linear: f32) -> u32 {
+        let reached = self.thresholds.partition_point(|&t| t <= linear);
+        u32::try_from(reached).unwrap_or(255)
     }
 
     fn to_linear(&self, code: u32) -> f32 {
@@ -48,25 +65,15 @@ impl Srgb {
     }
 }
 
-/// How the sRGB code a linear value encodes to is found.
-pub(crate) trait SrgbCode {
-    /// The code `linear` encodes to, rounded to nearest: the count of
-    /// thresholds it reaches. A `NaN` reaches none.
-    fn to_code(&self, linear: f32) -> u32;
-}
-
-impl SrgbCode for Srgb {
-    fn to_code(&self, linear: f32) -> u32 {
-        let reached = self.thresholds.partition_point(|&t| t <= linear);
-        u32::try_from(reached).unwrap_or(255)
-    }
-}
-
-/// The thresholds [`Srgb`] tabulates, searched one at a time: for an encode
-/// too rare to build the table for.
+/// What [`Srgb`] tabulates, computed one at a time: for a texel too rare to
+/// build the table for.
 pub(crate) struct SrgbSearch;
 
 impl SrgbCode for SrgbSearch {
+    fn to_linear(&self, code: u32) -> f32 {
+        linear(code as usize)
+    }
+
     fn to_code(&self, linear: f32) -> u32 {
         let (mut reached, mut past) = (0, 255);
         while reached < past {
@@ -79,6 +86,11 @@ impl SrgbCode for SrgbSearch {
         }
         u32::try_from(reached).unwrap_or(255)
     }
+}
+
+/// The linear value `code` encodes.
+fn linear(code: usize) -> f32 {
+    single(srgb_to_linear(byte_share(code, 0.0)))
 }
 
 /// The linear value where the encoding of `code` gives way to the next.
@@ -240,7 +252,13 @@ const fn extend(value: u32, bits: u32) -> i32 {
 }
 
 /// The bits of `channel` of a stored `encoding`, as the shader reads it.
-fn read_channel(encoding: Encoding, bits: u32, stored: u32, srgb: &Srgb, alpha: bool) -> u32 {
+fn read_channel(
+    encoding: Encoding,
+    bits: u32,
+    stored: u32,
+    srgb: &impl SrgbCode,
+    alpha: bool,
+) -> u32 {
     let max = mask(bits);
     match encoding {
         Encoding::Unorm8 | Encoding::Unorm16 | Encoding::Depth16 => unorm_to_float(stored, max),
@@ -288,7 +306,12 @@ pub(crate) const fn plane_bits(format: Format, plane: Plane) -> [u32; 4] {
 }
 
 /// Plane `plane` of the texel `raw` of `format`, as a shader reads it.
-pub(crate) fn decode(format: Format, plane: Plane, raw: [u32; 4], srgb: &Srgb) -> [u32; 4] {
+pub(crate) fn decode(
+    format: Format,
+    plane: Plane,
+    raw: [u32; 4],
+    srgb: &impl SrgbCode,
+) -> [u32; 4] {
     let encoding = format.encoding();
     let mut out = missing(format.component());
     match (encoding, plane) {

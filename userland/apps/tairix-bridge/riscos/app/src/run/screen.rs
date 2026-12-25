@@ -19,10 +19,11 @@ use tairix_display::fitted_damage;
 use tairix_geometry::{to_i32, Rect, Region, Scale};
 use tairix_machines::menu::Followed;
 use tairix_machines::title::{fitted, held_title};
+use tairix_machines::view::ViewRefusal;
 use tairix_raster::Surface;
 use tairix_riscos_app::bar::{self, Bar, Command, Shown};
 use tairix_riscos_app::input::{os_units, ButtonOrder, Held, Pointing};
-use tairix_riscos_app::screen::{border, colour, Picture};
+use tairix_riscos_app::screen::{border, colour, unshown, Picture};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::os::CENTISECOND_NS;
 use tairix_riscos_session::protocol::{Cursor, Screen, Shape};
@@ -63,8 +64,8 @@ pub struct ScreenWindow {
     border_owed: bool,
     /// The desktop's own pointer is hidden over the picture.
     hid_pointer: bool,
-    /// The window size the desktop refused to show the picture at.
-    refused_at: Option<(u32, u32)>,
+    /// What keeps the desktop from showing the picture.
+    refusal: ViewRefusal,
     /// When a flashing cursor next turns over.
     flash_due: Option<u64>,
     menu: Option<Followed<()>>,
@@ -146,7 +147,7 @@ impl ScreenWindow {
             frame_damage: whole(width, height),
             border_owed: false,
             hid_pointer: false,
-            refused_at: None,
+            refusal: ViewRefusal::default(),
             flash_due: None,
             menu: None,
             title: String::from(title),
@@ -299,21 +300,18 @@ impl ScreenWindow {
     }
 
     /// The desktop refused the last resize: the picture is not asked for
-    /// again at that size, and the user is told once.
-    pub fn view_refused(&mut self) {
+    /// again at that size. What to tell the user, where they are yet to be
+    /// told it is not shown.
+    pub fn view_refused(&mut self) -> Option<String> {
         let mode = self.pane.mode();
-        let size = (mode.width_px, mode.height_px);
-        if self.refused_at != Some(size) {
-            self.refused_at = Some(size);
-            app::report(
-                APP_NAME,
-                "the desktop would not show a screen at its window's size",
-            );
-        }
+        self.refusal.refused((mode.width_px, mode.height_px));
+        self.refusal
+            .untold()
+            .then(|| unshown(&self.title, "the desktop would not enlarge it"))
     }
 
     fn wanted_view(&self, mode: &DisplayMode, bar: u32) -> Option<WindowView> {
-        if self.refused_at == Some((mode.width_px, mode.height_px)) {
+        if !self.refusal.allows((mode.width_px, mode.height_px)) {
             return None;
         }
         let screen = self.picture.screen();
@@ -370,6 +368,7 @@ impl ScreenWindow {
         looks: (Scale, &Theme),
     ) {
         self.shown.fullscreen = state.is_fullscreen();
+        self.refusal.resized((width, height));
         let mode = app::mode_for(width, height);
         let view = self.wanted_view(&mode, Bar::height(looks.0, looks.1));
         if self.reshape(client, &mode, view) == Fitted::Kept {
@@ -377,18 +376,28 @@ impl ScreenWindow {
         }
     }
 
-    /// What changed painted and presented.
-    pub fn paint(&mut self, client: &mut Client, (scale, theme): (Scale, &Theme)) {
-        if !self.picture.settle() {
-            app::report(APP_NAME, "no memory for a screen's new mode");
-        }
+    /// What changed painted and presented. What to tell the user, where they
+    /// are yet to be told the screen is not shown.
+    pub fn paint(
+        &mut self,
+        client: &mut Client,
+        (scale, theme): (Scale, &Theme),
+    ) -> Option<String> {
+        let settled = self.picture.settle();
+        let mut why = (!settled).then_some("there was no memory for its new mode");
         let bar = Bar::height(scale, theme);
         let mode = *self.pane.mode();
         let wanted = self.wanted_view(&mode, bar);
         if wanted.as_ref() != self.pane.view() {
             match self.reshape(client, &mode, wanted) {
-                Fitted::Deferred => return,
-                Fitted::Kept | Fitted::Adopted => {}
+                Fitted::Deferred => return why.map(|why| unshown(&self.title, why)),
+                Fitted::Adopted => self.refusal.shown(),
+                // Asked for again at the next paint.
+                Fitted::Kept => {
+                    if self.refusal.untold() {
+                        why = Some("there is not enough free memory");
+                    }
+                }
             }
         }
         if core::mem::take(&mut self.border_owed) {
@@ -418,6 +427,7 @@ impl ScreenWindow {
                 format_args!("a screen could not be presented ({err})"),
             );
         }
+        why.map(|why| unshown(&self.title, why))
     }
 
     /// What the window's own picture owes, painted: the bar where any of it

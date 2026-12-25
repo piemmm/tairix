@@ -15,6 +15,8 @@ lowers an admitted SPIR-V entry point into it (`plans/GPU.md` GP9.2).
   layout, its built-ins given or carried by ports, and each edge's phi copies
   one parallel move. `Lanes` is the back end's word on whether the lanes it
   runs together hold one workgroup's invocations.
+- `Shader::keep_outputs`: the outputs a pipeline takes kept, component by
+  component, and every other dropped with whatever only it needed.
 - `ir`: the IR — registers, scalars, the operation families, instructions,
   blocks and edges, memory roots, steps, plans, ports and the `Shader`.
 - `bounded`: building refused past a bound and refused where memory runs out,

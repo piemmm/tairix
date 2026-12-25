@@ -31,7 +31,7 @@ pub use alu::{Alu, Slot};
 pub use branch::{Branch, BranchCond, MsfIgnore, Target, UniformTarget};
 pub use flags::{Cond, CondField, Flags, Push, Signals, Update};
 pub use op::{AddOp, MulOp};
-pub use operand::{Dest, Input, Magic, Mux, Pack, ReadB, Reg, SmallImm, Unpack};
+pub use operand::{Dest, Input, Magic, Mux, Pack, ReadB, Reg, SmallImm, Unpack, ACCUMULATORS};
 
 use field::{BRANCH_SIG, BRANCH_SIG_VALUE, OP_MUL};
 

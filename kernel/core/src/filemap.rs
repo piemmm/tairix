@@ -54,7 +54,7 @@ pub trait FileMap: Sync {
     /// [`Errno::NotFound`] when `va` lies outside every live reserved file
     /// region (fail closed — the fault path never backs address space the
     /// task did not map); [`Errno::OutOfMemory`] on frame exhaustion;
-    /// [`Errno::BadAddress`] when the page is already resident (a benign
+    /// [`Errno::AlreadyExists`] when the page is already resident (a benign
     /// fault race — the caller simply resumes the access).
     fn map_page(&self, va: u64, contents: &[u8]) -> Result<(), Errno>;
 

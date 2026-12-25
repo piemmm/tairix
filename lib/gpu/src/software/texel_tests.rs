@@ -202,7 +202,8 @@ fn the_srgb_tables_are_the_colour_crates_transfer() {
 }
 
 /// A code searched for alone is the code the table finds: at every
-/// threshold, a step either side, past both ends, and between.
+/// threshold, a step either side, past both ends, and between; and a code read
+/// alone is what the table reads it as.
 #[test]
 fn a_searched_srgb_code_is_the_tables() {
     let srgb = Srgb::new();
@@ -218,6 +219,10 @@ fn a_searched_srgb_code_is_the_tables() {
             srgb.to_code(value),
             "linear {value}"
         );
+    }
+    for code in 0..=255 {
+        let alone = SrgbSearch.to_linear(code);
+        assert_eq!(alone.to_bits(), srgb.to_linear(code).to_bits(), "{code}");
     }
 }
 

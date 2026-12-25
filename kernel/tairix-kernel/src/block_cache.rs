@@ -17,6 +17,15 @@
 //! from above is held here too, under a separate budget
 //! (`plans/OPEN-DEFECTS.md` D1082).
 //!
+//! # Kept in pages
+//!
+//! What is kept lies in pages of the disk, each a page of memory and one entry
+//! of the index, with which of its blocks have been read. So what is let go is
+//! memory the machine has again, where a small block would lie among others'
+//! and be had back only with all of them, and a 4 KiB request on a disk of
+//! 512-byte blocks is one look-up and not eight. A page costs the budget whole
+//! however few of its blocks it holds.
+//!
 //! # Classification, budget, pressure
 //!
 //! At construction the cache declares its [`CacheCandidate`] — class
@@ -38,14 +47,18 @@
 //! pages are handed to `ramzip` (`plans/SWAPSWAPSWAP.md` section 6).
 //! Growth is admitted only at normal pressure and never into the
 //! reserve ([`tairix_reclaim::PressureGauge::growth_permitted`]). Inserts
-//! over the hard limit first evict least-recently-used blocks down to the
-//! low watermark (hysteresis). A block the heap cannot index is not
-//! retained, the read served all the same: its copy and its room in both
+//! over the hard limit first evict least-recently-used pages down to the
+//! low watermark (hysteresis). A page the heap cannot index is not
+//! retained, the read served all the same: its memory and its room in both
 //! indexes are had before anything is evicted for it. Room a shrink or an
 //! invalidation frees goes back to the heap at the first operation above
 //! normal pressure.
 //!
 //! # Coherence and secret hygiene
+//!
+//! What is kept lies in a cell of its own, let go before the device is asked
+//! for anything, so its memory can be taken back while an operation waits on
+//! a slow or failing disk (`tairix_kernel_core::reclaim`).
 //!
 //! The cache sits on the device side of the `SharedBlock` sleep lock,
 //! so it observes **every** operation any window issues, serialised:
@@ -54,8 +67,8 @@
 //! range (the device state is unknown — fail closed). Reads and
 //! writes issued under [`BufferClass::Sensitive`] carry material the
 //! caller will scrub (key slots, credentials): they bypass the cache
-//! entirely *and* evict any cached copy of their range, so no
-//! credential-bearing block is ever retained. Every cached buffer erases
+//! entirely *and* erase any cached copy of their range, so no
+//! credential-bearing block is ever retained. Every cached page erases
 //! itself as its entry is released, on whichever path releases it, because
 //! the disk carries the user volume, whose cached blocks are user data even
 //! when they are ciphertext.
@@ -66,9 +79,9 @@
 //! coalesces its reads into whole contiguous runs is exactly the
 //! caller whose repeats must be served from RAM, so a wide read is
 //! retained like any other. Only a request the cache could not hold
-//! without evicting itself — one wider than the budget's low watermark
-//! (a single block always fits) — streams through uncached, a bound
-//! that scales with the machine rather than a hand-picked length.
+//! without evicting itself — one wider than the budget's low watermark —
+//! streams through uncached, a bound that scales with the machine rather than
+//! a hand-picked length.
 //! Unaligned or zero-length requests are the device's own error
 //! surface and are forwarded untouched.
 
@@ -78,13 +91,16 @@ use core::ops::Range;
 
 use tairix_abi::blkio::{BlkDeviceName, BlkMedium};
 use tairix_abi::driver::block::{
-    Block, BlockGeometry, DeviceHealth, DiscLayout, DiscardCapability, MAX_BLOCK_SIZE,
+    Block, BlockGeometry, DeviceHealth, DiscLayout, DiscardCapability, MAX_BLOCK_LEN,
+    MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
 };
 use tairix_abi::driver::BufferClass;
 use tairix_abi::sysinfo::MountAvailability;
-use tairix_abi::DriverError;
+use tairix_abi::{DriverError, PAGE_SHIFT, PAGE_SIZE};
 use tairix_collections::OrderedMap;
-use tairix_kernel_core::{CacheClass, CacheControl, CACHE_CONTROL};
+use tairix_kernel_core::memstats::{cache_budget, MemStats};
+use tairix_kernel_core::reclaim::{CacheCell, Reclaim};
+use tairix_kernel_core::{CacheClass, CacheControl, SleepLock, CACHE_CONTROL};
 use tairix_log::Sink;
 use tairix_reclaim::{
     log_cache_poisoned, log_cache_refused, shrink_target, CacheAccounting, CacheBudget,
@@ -92,7 +108,7 @@ use tairix_reclaim::{
     PressureBand, RebuildCost, ReclaimClass, ReclaimOwner, ReclaimRule, Sensitivity,
     MAP_ENTRY_OVERHEAD,
 };
-use tairix_util::secret::WipedBuf;
+use tairix_util::secret::{wipe, WipedBuf};
 
 /// The fixed `cache` label this cache's audit records carry.
 const CACHE_LABEL: &str = "block";
@@ -127,10 +143,134 @@ const READAHEAD_INIT_BYTES: u64 = 32 * 1024;
 /// by the budget and its LRU.
 const READAHEAD_MAX_BYTES: u64 = 256 * 1024;
 
-/// One retained device block: its bytes and its recency tick.
-struct Entry {
+/// Which blocks of a page of the disk are cached, the lowest bit its first.
+type Held = u8;
+
+const _: () = assert!(PAGE_SIZE / MIN_BLOCK_SIZE as usize <= Held::BITS as usize);
+const _: () = assert!(MAX_BLOCK_LEN <= PAGE_SIZE);
+
+/// One page of the disk: a page of memory, the blocks of it that are cached,
+/// and its recency tick.
+struct Page {
     data: WipedBuf,
+    held: Held,
     tick: u64,
+}
+
+/// The ledger bytes a page costs, however few of its blocks are cached.
+const PAGE_COST: usize = PAGE_SIZE + MAP_ENTRY_OVERHEAD;
+
+/// The pages in the order they were last used: each index key under the tick
+/// of its use. Ticks are never reused, so each names one use.
+#[derive(Default)]
+struct Recency {
+    tick: u64,
+    used: OrderedMap<u64, u64>,
+}
+
+impl Recency {
+    /// Note the page under `key` as used now, answering its tick; `None` when
+    /// the index refuses the slot.
+    fn note(&mut self, key: u64) -> Option<u64> {
+        self.tick += 1;
+        self.used.try_insert(self.tick, key).ok()?;
+        Some(self.tick)
+    }
+
+    /// Note `page`, under `key`, as used again. Recency is a hint, so a page
+    /// whose slot has no room to move stays where it stands. `false` when the
+    /// index refuses the slot it had room for.
+    fn touch(&mut self, key: u64, page: &mut Page) -> bool {
+        if self.used.try_reserve(1).is_err() {
+            return true;
+        }
+        self.used.remove(&page.tick);
+        let Some(tick) = self.note(key) else {
+            return false;
+        };
+        page.tick = tick;
+        true
+    }
+}
+
+/// How the disk's blocks lie in its pages, as powers of two.
+#[derive(Clone, Copy)]
+struct Paging {
+    /// Bytes to a block.
+    block_shift: u32,
+    /// Blocks to a page.
+    page_shift: u32,
+}
+
+/// One page's part of a request.
+struct Part {
+    /// The page's index key.
+    page: u64,
+    /// Its blocks the request covers.
+    held: Held,
+    /// Where they lie in the page, and in the request's buffer.
+    in_page: Range<usize>,
+    in_request: Range<usize>,
+}
+
+impl Paging {
+    /// A block to a page.
+    const WHOLE: Self = Self {
+        block_shift: PAGE_SHIFT,
+        page_shift: 0,
+    };
+
+    /// The paging of a disk of `block_size`-byte blocks; `None` for a size no
+    /// device may present.
+    fn of(block_size: u32) -> Option<Self> {
+        let presentable =
+            block_size.is_power_of_two() && (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size);
+        presentable.then(|| Self {
+            block_shift: block_size.trailing_zeros(),
+            page_shift: PAGE_SHIFT - block_size.trailing_zeros(),
+        })
+    }
+
+    const fn page_of(self, lba: u64) -> u64 {
+        lba >> self.page_shift
+    }
+
+    /// The blocks of page `page` lying in `[lba, end)`, counted from its first.
+    fn covered(self, page: u64, lba: u64, end: u64) -> Range<u8> {
+        let first = page << self.page_shift;
+        let within = |block: u64| {
+            let into = block.saturating_sub(first).min(1 << self.page_shift);
+            u8::try_from(into).unwrap_or(u8::MAX)
+        };
+        within(lba)..within(end)
+    }
+
+    fn held(blocks: &Range<u8>) -> Held {
+        let past = Held::BITS - u32::from(blocks.end - blocks.start);
+        Held::MAX.checked_shr(past).unwrap_or(0) << blocks.start
+    }
+
+    fn bytes(self, blocks: &Range<u8>) -> Range<usize> {
+        usize::from(blocks.start) << self.block_shift..usize::from(blocks.end) << self.block_shift
+    }
+
+    /// The parts blocks `[lba, lba + blocks)` fall into, in order.
+    fn parts(self, lba: u64, blocks: u64) -> impl Iterator<Item = Part> {
+        let end = lba.saturating_add(blocks);
+        let mut taken = 0;
+        (self.page_of(lba)..=self.page_of(end.saturating_sub(1))).map(move |page| {
+            let covered = self.covered(page, lba, end);
+            let in_page = self.bytes(&covered);
+            let in_request = taken..taken + in_page.len();
+            taken = in_request.end;
+            Part {
+                page,
+                held: Self::held(&covered),
+                in_page,
+                in_request,
+            }
+        })
+    }
 }
 
 /// The reclaimable whole-disk block cache the boot path wraps the
@@ -139,6 +279,50 @@ struct Entry {
 pub struct BlockCache<B: Block> {
     device: B,
     geometry: BlockGeometry,
+    kept: CachedBlocks,
+    /// The books `kept` charges its blocks in.
+    accounting: Arc<CacheAccounting>,
+    /// The LBA the next read is *expected* at if the caller is streaming
+    /// sequentially: the block just past the previous request's span.
+    /// A request whose start matches it is a sequential continuation and
+    /// arms readahead; any other start is random access and disarms it.
+    /// `None` before the first read and after a bypass breaks the run.
+    readahead_next: Option<u64>,
+    /// The current readahead window in device blocks: `0` while the
+    /// pattern looks random, ramping [`READAHEAD_INIT_BYTES`] →
+    /// [`READAHEAD_MAX_BYTES`] (doubling) across a sustained sequential
+    /// stream. Only ever a hint — a wrong guess costs at most one
+    /// bounded, budget-gated over-read, never a wrong result.
+    readahead_window: u64,
+    /// The blocks a failed speculative read covered past its request, one
+    /// of which faulted: no later window reaches into them, so a stream
+    /// nearing a bad block does not read it once per request. Forgotten
+    /// once a stream reads on past them.
+    readahead_suspect: Option<Range<u64>>,
+}
+
+/// A disk's cached blocks, reached apart from the disk.
+#[derive(Clone)]
+pub struct CachedBlocks(Arc<SleepLock<Blocks>>);
+
+impl CachedBlocks {
+    /// Let every block go, for a medium that is gone. Never waits: something
+    /// is looking a block up only if this answers `false`, and what is kept
+    /// then goes with the disk.
+    #[must_use]
+    pub fn forget_all(&self) -> bool {
+        let Some(mut blocks) = self.0.try_lock() else {
+            return false;
+        };
+        blocks.drop_all();
+        true
+    }
+}
+
+/// What a [`BlockCache`] keeps of its disk. Never held across an operation of
+/// the device.
+struct Blocks {
+    paging: Paging,
     budget: CacheBudget,
     /// The live cache-admission control (the operator's `cache.block` /
     /// `cache.all` switch). Sampled at the head of every operation: when
@@ -162,33 +346,12 @@ pub struct BlockCache<B: Block> {
     /// uncacheable geometry, or a detected ledger defect): every
     /// operation passes straight through to the device (fail closed).
     poisoned: bool,
-    /// Monotonic recency counter; every touch assigns a fresh tick,
-    /// so ticks are unique and the LRU index is keyed by them.
-    tick: u64,
-    /// Retained blocks, keyed by LBA.
-    entries: OrderedMap<u64, Entry>,
-    /// LRU index: tick (oldest first) to entry key.
-    lru: OrderedMap<u64, u64>,
-    /// A block left the indexes outside a forced shrink, so they may hold
+    /// Retained pages, keyed by their number on the disk.
+    entries: OrderedMap<u64, Page>,
+    recency: Recency,
+    /// A page left the indexes outside a forced shrink, so they may hold
     /// room they no longer need.
     slack: bool,
-    /// The LBA the next read is *expected* at if the caller is streaming
-    /// sequentially: the block just past the previous request's span.
-    /// A request whose start matches it is a sequential continuation and
-    /// arms readahead; any other start is random access and disarms it.
-    /// `None` before the first read and after a bypass breaks the run.
-    readahead_next: Option<u64>,
-    /// The current readahead window in device blocks: `0` while the
-    /// pattern looks random, ramping [`READAHEAD_INIT_BYTES`] →
-    /// [`READAHEAD_MAX_BYTES`] (doubling) across a sustained sequential
-    /// stream. Only ever a hint — a wrong guess costs at most one
-    /// bounded, budget-gated over-read, never a wrong result.
-    readahead_window: u64,
-    /// The blocks a failed speculative read covered past its request, one
-    /// of which faulted: no later window reaches into them, so a stream
-    /// nearing a bad block does not read it once per request. Forgotten
-    /// once a stream reads on past them.
-    readahead_suspect: Option<Range<u64>>,
 }
 
 impl<B: Block> BlockCache<B> {
@@ -196,17 +359,16 @@ impl<B: Block> BlockCache<B> {
     /// system `pressure` gauge, querying the device geometry once.
     ///
     /// The candidate declaration passes the `kernel/mem::reclaim`
-    /// classification gate; a refusal — or a device block size the
-    /// per-block entry model cannot bound (zero or wider than
-    /// `MAX_BLOCK_SIZE`) — poisons the cache from birth, so the disk
-    /// still serves and every operation passes straight through (fail
-    /// closed, never an unclassified or unbounded cache).
+    /// classification gate; a refusal — or a device block size no device may
+    /// present, which pages cannot be cut into — poisons the cache from birth,
+    /// so the disk still serves and every operation passes straight through
+    /// (fail closed, never an unclassified or unbounded cache).
     ///
     /// # Errors
     ///
     /// Propagates [`Block::geometry`]'s error: the device is never
     /// wrapped on a geometry fault, exactly as the block-sharing layer
-    /// refuses it. [`DriverError::OutOfMemory`] when the cache's ledger
+    /// refuses it. [`DriverError::OutOfMemory`] when the cache or its ledger
     /// cannot be allocated.
     pub fn new(
         device: B,
@@ -235,35 +397,39 @@ impl<B: Block> BlockCache<B> {
         };
         let accounting =
             Arc::try_new(CacheAccounting::new()).map_err(|_| DriverError::OutOfMemory)?;
-        let mut cache = Self {
-            device,
-            geometry,
+        let paging = Paging::of(geometry.block_size);
+        let mut blocks = Blocks {
+            paging: paging.unwrap_or(Paging::WHOLE),
             budget,
             control: &CACHE_CONTROL,
             pressure,
             sink,
-            accounting,
+            accounting: Arc::clone(&accounting),
             poisoned: policy.is_none(),
             policy,
-            tick: 0,
             entries: OrderedMap::new(),
-            lru: OrderedMap::new(),
+            recency: Recency::default(),
             slack: false,
+        };
+        if paging.is_none() {
+            blocks.poison("uncacheable_geometry");
+        }
+        let kept = Arc::try_new(SleepLock::new(blocks)).map_err(|_| DriverError::OutOfMemory)?;
+        Ok(Self {
+            device,
+            geometry,
+            kept: CachedBlocks(kept),
+            accounting,
             readahead_next: None,
             readahead_window: 0,
             readahead_suspect: None,
-        };
-        // Served uncached, so every entry stays individually bounded.
-        if geometry.block_size == 0 || geometry.block_size > MAX_BLOCK_SIZE {
-            cache.poison("uncacheable_geometry");
-        }
-        Ok(cache)
+        })
     }
 
     /// The cache a disk is wrapped in before the block-sharing layer, its
     /// memory charged to subsystem `owner`, budgeted from discovered RAM
-    /// exactly like the volume caches above it and governed by the system
-    /// `pressure` gauge.
+    /// exactly like the volume caches above it, governed by the system
+    /// `pressure` gauge, and listed with `stats` for reclaim to take back.
     ///
     /// # Errors
     ///
@@ -272,20 +438,29 @@ impl<B: Block> BlockCache<B> {
     pub fn for_disk(
         device: B,
         owner: &'static str,
+        stats: &MemStats,
         pressure: &'static MemoryPressure,
         sink: &'static (dyn Sink + Sync),
     ) -> Result<Self, DriverError> {
-        Self::new(
-            device,
-            owner,
-            // Budget from discovered physical RAM (the kernel heap is now
-            // growable, so its bootstrap size is no longer the memory to size
-            // a cache against); falls back to the bootstrap size before the
-            // boot path publishes RAM.
-            CacheBudget::from_backing(tairix_kernel_core::memstats::cache_backing_bytes()),
-            pressure,
-            sink,
-        )
+        let budget = cache_budget();
+        let cache = Self::new(device, owner, budget, pressure, sink)?;
+        // An unlisted cache would hold memory nothing could take back. `None`
+        // is a classification refused at birth, which admits nothing and is
+        // already audited.
+        if let Some(ledger) = cache.ledger() {
+            let cell: Arc<CacheCell> = cache.kept.0.clone();
+            stats
+                .register_cache(ledger, budget, &cell)
+                .map_err(|_| DriverError::OutOfMemory)?;
+        }
+        Ok(cache)
+    }
+
+    /// The blocks kept of the disk, for a holder that must let them go
+    /// without waiting for it.
+    #[must_use]
+    pub fn cached_blocks(&self) -> CachedBlocks {
+        self.kept.clone()
     }
 
     /// Bind a specific [`CacheControl`] instead of the process-global
@@ -294,8 +469,8 @@ impl<B: Block> BlockCache<B> {
     /// configuration to; a host test drives the disable path against its
     /// own control through this builder.
     #[must_use]
-    pub fn with_cache_control(mut self, control: &'static CacheControl) -> Self {
-        self.control = control;
+    pub fn with_cache_control(self, control: &'static CacheControl) -> Self {
+        self.kept.0.lock().control = control;
         self
     }
 
@@ -310,20 +485,14 @@ impl<B: Block> BlockCache<B> {
     /// serves every operation uncached).
     #[must_use]
     pub fn owner(&self) -> Option<ReclaimOwner> {
-        self.policy.map(CachePolicy::owner)
+        self.kept.0.lock().owner()
     }
 
-    /// This cache described for the System Information memory-statistics
-    /// registry: its label, owner, and class, plus a shared handle to the
-    /// ledger above.
-    ///
-    /// `None` when classification refused the cache (it is then poisoned
-    /// and serves every operation uncached, so there is no footprint to
-    /// attribute — the refusal is already in the audit log with its
-    /// reason).
-    #[must_use]
-    pub fn ledger(&self) -> Option<CacheLedger> {
-        let policy = self.policy?;
+    /// This cache described for the memory-statistics registry: its label,
+    /// owner, and class, plus a shared handle to the ledger above. `None`
+    /// when classification refused the cache.
+    fn ledger(&self) -> Option<CacheLedger> {
+        let policy = self.kept.0.lock().policy?;
         Some(CacheLedger::new(
             CACHE_LABEL,
             policy.owner(),
@@ -332,309 +501,18 @@ impl<B: Block> BlockCache<B> {
         ))
     }
 
-    /// The device block size in bytes.
-    fn block_size(&self) -> usize {
-        self.geometry.block_size as usize
-    }
-
-    /// The next unique recency tick.
-    fn next_tick(&mut self) -> u64 {
-        self.tick += 1;
-        self.tick
-    }
-
-    /// The accounted `(payload, metadata)` byte cost of one cached
-    /// block plus the fixed per-entry bookkeeping.
-    fn cost_of(&self) -> (usize, usize) {
-        (self.block_size(), MAP_ENTRY_OVERHEAD)
-    }
-
-    /// Remove the block cached at `lba`, its bytes erasing themselves,
-    /// dropping its LRU slot and discharging its cost. `false` when no such
-    /// entry exists.
-    fn remove_lba(&mut self, lba: u64) -> bool {
-        let Some(entry) = self.entries.remove(&lba) else {
-            return false;
-        };
-        self.lru.remove(&entry.tick);
-        self.slack = true;
-        let (payload, metadata) = self.cost_of();
-        if self
-            .accounting
-            .discharge(ReclaimClass::CleanFileData, payload, metadata)
-            .is_err()
-        {
-            self.poison("ledger_imbalance");
-        }
-        true
-    }
-
     /// Drop (and wipe) every cached block of the `len` bytes at `lba`, so the
     /// next read of them is the medium's: what a check that the medium is
     /// still what it was must read, since nothing outside this system's own
     /// writes reaches the cache.
     pub(crate) fn forget(&mut self, lba: u64, len: usize) {
-        let bs = self.block_size().max(1);
-        let blocks = u64::try_from(len.div_ceil(bs)).unwrap_or(u64::MAX);
-        self.invalidate_range(lba, blocks);
+        let blocks = u64::try_from(len.div_ceil(self.block_size().max(1))).unwrap_or(u64::MAX);
+        self.kept.0.lock().invalidate_range(lba, blocks);
     }
 
-    /// Remove (and wipe) every cached block in `lba .. lba + blocks`,
-    /// counting each as an invalidation.
-    fn invalidate_range(&mut self, lba: u64, blocks: u64) {
-        let end = lba.saturating_add(blocks);
-        while let Some((&key, _)) = self.entries.range(lba..end).next() {
-            if self.remove_lba(key) {
-                self.accounting.record_invalidation();
-            }
-            if self.poisoned {
-                return;
-            }
-        }
-    }
-
-    /// Drop every entry (wiped) and admit nothing further: the
-    /// fail-closed response to the internal defect named by `cause`.
-    /// The device keeps serving; only the cache is disabled. The
-    /// defect is counted and reported once through the audit sink.
-    fn poison(&mut self, cause: &'static str) {
-        if !self.poisoned {
-            self.accounting.record_failure(ReclaimClass::CleanFileData);
-            log_cache_poisoned(self.sink, CACHE_LABEL, self.owner(), cause);
-        }
-        self.poisoned = true;
-        self.drop_all();
-    }
-
-    /// Drop every entry, each block erasing itself, and rebalance the ledger
-    /// to empty, both indexes giving their room back. Every whole-cache
-    /// drain is counted as a teardown.
-    pub(crate) fn drop_all(&mut self) {
-        self.accounting.record_teardown(ReclaimClass::CleanFileData);
-        self.entries.clear();
-        self.lru.clear();
-        self.accounting.zero_ledger();
-        self.slack = false;
-    }
-
-    /// Evict least-recently-used blocks until the ledger total is at
-    /// most `target`.
-    fn evict_until(&mut self, target: usize) {
-        while self.accounting.total_bytes() > target {
-            let Some((_, &lba)) = self.lru.first_key_value() else {
-                return;
-            };
-            if !self.remove_lba(lba) {
-                // An index slot with no backing entry is a ledger
-                // defect; fail closed rather than loop.
-                self.poison("orphan_index_slot");
-                return;
-            }
-            self.accounting.record_eviction();
-        }
-    }
-
-    /// Apply the current pressure band's forced-shrink target for the
-    /// clean-file class, called at the head of every cache-touching
-    /// operation before the cache is read or grown
-    /// (`plans/SMARTRAM.md` section 7): shrunk to the low watermark at
-    /// mild pressure, drained to zero from moderate on. Every evicted
-    /// buffer erases itself on the way out, and at any band above normal
-    /// the room an earlier removal left in the indexes goes back to the heap.
-    ///
-    /// Returns the allowance the same reading yields, which the
-    /// operation then admits its whole run of blocks against. One
-    /// reading per *request* is the point: the gauge measures the
-    /// physical frame allocator, so re-reading it per device block took
-    /// the global frame-allocator lock a hundred-odd times to answer a
-    /// question that cannot change inside one request.
-    fn enforce_pressure(&mut self) -> GrowthAllowance {
-        if self.poisoned {
-            return GrowthAllowance::refused();
-        }
-        // The operator disabled the block cache (`cache.block` or the
-        // master `cache.all` off): drop (wiping) everything and admit
-        // nothing further — a real bypass, every operation passes straight
-        // through to the device. Re-enabling lets the next read refill it.
-        if !self.control.admits(CacheClass::Block) {
-            if self.accounting.total_bytes() > 0 {
-                self.drop_all();
-            }
-            return GrowthAllowance::refused();
-        }
-        let allowance = self.pressure.growth_allowance();
-        let target = shrink_target(allowance.band(), ReclaimClass::CleanFileData, self.budget);
-        if self.accounting.total_bytes() > target {
-            self.accounting
-                .record_pressure_shrink(ReclaimClass::CleanFileData);
-            self.evict_until(target);
-            self.release_index_room();
-        } else if self.slack && allowance.band() > PressureBand::Normal {
-            self.release_index_room();
-        }
-        allowance
-    }
-
-    /// Give the heap back the room the indexes hold beyond their entries:
-    /// all of an index emptied, and what a fitted arena spares of the rest.
-    fn release_index_room(&mut self) {
-        // A refused fit keeps the room it had, every entry in place.
-        let _ = [
-            self.entries.try_shrink_to_fit(),
-            self.lru.try_shrink_to_fit(),
-        ];
-        self.slack = false;
-    }
-
-    /// Serve `blocks` device blocks starting at `lba` into `buf` from
-    /// the cache, refreshing recency. `false` (with `buf` untouched)
-    /// unless every block in the span is cached.
-    fn try_serve(&mut self, lba: u64, blocks: u64, buf: &mut [u8]) -> bool {
-        for i in 0..blocks {
-            if !self.entries.contains_key(&(lba + i)) {
-                return false;
-            }
-        }
-        let bs = self.block_size();
-        let mut at = 0usize;
-        let mut indexed = true;
-        for i in 0..blocks {
-            let key = lba + i;
-            let tick = self.next_tick();
-            let Some(entry) = self.entries.get_mut(&key) else {
-                // Vanished between the presence check and the copy: a
-                // ledger/index defect; fail closed to the device path.
-                self.poison("index_desync");
-                return false;
-            };
-            buf[at..at + bs].copy_from_slice(&entry.data);
-            at += bs;
-            // Recency is a hint: a block whose slot has no room to move is
-            // served from where it stands.
-            if self.lru.try_reserve(1).is_ok() {
-                self.lru.remove(&entry.tick);
-                entry.tick = tick;
-                indexed &= self.lru.try_insert(tick, key).is_ok();
-            }
-        }
-        if !indexed {
-            self.poison("index_divergence");
-        }
-        true
-    }
-
-    /// Retain the just-read `buf` per block, replacing stale copies and
-    /// admitting new blocks under the budget and the request's
-    /// `allowance`. Stops at the first refused admission: one refusal
-    /// means the next insert faces the same gate.
-    ///
-    /// `allowance` is the one pressure reading the request took
-    /// ([`Self::enforce_pressure`]); each admitted block draws its cost
-    /// down from it, so the reserve floor bounds the whole run rather
-    /// than each block against a reading that never moves.
-    fn populate(&mut self, lba: u64, blocks: u64, buf: &[u8], allowance: &mut GrowthAllowance) {
-        let bs = self.block_size();
-        let (payload, metadata) = self.cost_of();
-        let cost = payload.saturating_add(metadata);
-        let mut at = 0usize;
-        for i in 0..blocks {
-            if self.poisoned {
-                return;
-            }
-            let key = lba + i;
-            let bytes = &buf[at..at + bs];
-            at += bs;
-            // A cached copy is refreshed in place: same length, so the
-            // ledger is unchanged and no re-admission is needed.
-            if let Some(entry) = self.entries.get_mut(&key) {
-                entry.data.copy_from_slice(bytes);
-                continue;
-            }
-            if !allowance.take(ReclaimClass::CleanFileData, self.budget, cost) {
-                self.accounting.record_refusal(ReclaimClass::CleanFileData);
-                return;
-            }
-            // An eviction only adds to the room the indexes have made, so the
-            // block's room comes first and a refusal evicts nothing for it.
-            let Some(data) = self.room_for(bytes) else {
-                return;
-            };
-            // The band's ceiling for this class bounds the *total*, not
-            // just the entry: a band that has begun reclaiming clean file
-            // data must not be grown back past its watermark by the very
-            // request that shrank to it.
-            let ceiling = shrink_target(allowance.band(), ReclaimClass::CleanFileData, self.budget);
-            if self.accounting.total_bytes().saturating_add(cost) > ceiling {
-                let headroom = self.budget.low().min(ceiling.saturating_sub(cost));
-                self.evict_until(headroom);
-                if self.poisoned {
-                    return;
-                }
-            }
-            if !self.keep_block(key, data) {
-                return;
-            }
-        }
-    }
-
-    /// A copy of `bytes` with room for it in both indexes, or `None`, the
-    /// refusal counted, when the heap has no room for either.
-    fn room_for(&mut self, bytes: &[u8]) -> Option<WipedBuf> {
-        let mut data = Vec::new();
-        if data.try_reserve_exact(bytes.len()).is_err()
-            || self.entries.try_reserve(1).is_err()
-            || self.lru.try_reserve(1).is_err()
-        {
-            self.accounting.record_refusal(ReclaimClass::CleanFileData);
-            return None;
-        }
-        data.extend_from_slice(bytes);
-        Some(WipedBuf::new(data))
-    }
-
-    /// Keep `data` as the block at `lba` under a fresh tick, in the room
-    /// [`Self::room_for`] made for it. Answers whether it was kept.
-    fn keep_block(&mut self, lba: u64, data: WipedBuf) -> bool {
-        let (payload, metadata) = self.cost_of();
-        if self
-            .accounting
-            .charge(ReclaimClass::CleanFileData, payload, metadata)
-            .is_err()
-        {
-            self.accounting.record_refusal(ReclaimClass::CleanFileData);
-            return false;
-        }
-        let tick = self.next_tick();
-        if self.lru.try_insert(tick, lba).is_err()
-            || self.entries.try_insert(lba, Entry { data, tick }).is_err()
-        {
-            self.poison("index_divergence");
-            return false;
-        }
-        true
-    }
-
-    /// Whether a request shaped `(lba, len)` is cacheable: block-
-    /// aligned, non-empty, holdable under the budget, and not wrapping
-    /// the LBA space. Anything else streams through uncached and takes
-    /// the device's own error surface.
-    ///
-    /// A request is refused only when the cache could not hold it
-    /// without evicting everything else to make room — wider than the
-    /// low watermark it evicts down to — so the bound follows the
-    /// machine's memory, not the request's length. A single block is
-    /// always cacheable, however small the budget.
-    fn cacheable_span(&self, lba: u64, len: usize) -> Option<u64> {
-        let bs = self.block_size();
-        if self.poisoned || len == 0 || bs == 0 || !len.is_multiple_of(bs) {
-            return None;
-        }
-        if len > self.budget.low().max(bs) {
-            return None;
-        }
-        let blocks = (len / bs) as u64;
-        lba.checked_add(blocks)?;
-        Some(blocks)
+    /// The device block size in bytes.
+    fn block_size(&self) -> usize {
+        self.geometry.block_size as usize
     }
 
     /// The device blocks `bytes` spans, never fewer than one.
@@ -675,7 +553,13 @@ impl<B: Block> BlockCache<B> {
     /// operator-disabled or poisoned cache, or any pressure band above
     /// normal — the over-read is discarded as fast as it arrives and
     /// there is nothing to win.
-    fn plan_readahead(&mut self, lba: u64, blocks: u64, sequential: bool, admissible: bool) -> u64 {
+    fn plan_readahead(
+        &mut self,
+        (lba, blocks): (u64, u64),
+        sequential: bool,
+        admissible: bool,
+        budget: CacheBudget,
+    ) -> u64 {
         if sequential
             && self
                 .readahead_suspect
@@ -692,7 +576,7 @@ impl<B: Block> BlockCache<B> {
         // before the stream reached it.
         let widest = self
             .span_blocks(READAHEAD_MAX_BYTES)
-            .min(self.span_blocks(self.budget.low() as u64));
+            .min(self.span_blocks(budget.low() as u64));
         let window = if self.readahead_window == 0 {
             self.span_blocks(READAHEAD_INIT_BYTES)
         } else {
@@ -721,8 +605,10 @@ impl<B: Block> BlockCache<B> {
         buf: &mut [u8],
         forward: impl Fn(&mut B, u64, &mut [u8]) -> Result<(), DriverError>,
     ) -> Result<(), DriverError> {
-        let mut allowance = self.enforce_pressure();
-        let Some(blocks) = self.cacheable_span(lba, buf.len()) else {
+        let mut kept = self.kept.0.lock();
+        let mut allowance = kept.enforce_pressure();
+        let Some(blocks) = kept.cacheable_span(lba, buf.len()) else {
+            drop(kept);
             // A bypassed (uncacheable or bulk) read breaks the tracked
             // sequential run; the next small read starts cold.
             self.readahead_reset();
@@ -733,22 +619,20 @@ impl<B: Block> BlockCache<B> {
         // and a miss advance the expectation to the block past this span.
         let sequential = self.readahead_next == Some(lba);
         self.readahead_next = Some(lba.saturating_add(blocks));
-        if self.try_serve(lba, blocks, buf) {
+        if kept.try_serve(lba, blocks, buf) {
             self.accounting.record_hit(ReclaimClass::CleanFileData);
             return Ok(());
         }
-        if self.poisoned {
+        if kept.poisoned {
+            drop(kept);
             self.readahead_reset();
             return forward(&mut self.device, lba, buf);
         }
         self.accounting.record_miss(ReclaimClass::CleanFileData);
-        let (payload, metadata) = self.cost_of();
-        let admissible = allowance.permits(
-            ReclaimClass::CleanFileData,
-            self.budget,
-            payload.saturating_add(metadata),
-        );
-        let prefetch = self.plan_readahead(lba, blocks, sequential, admissible);
+        let budget = kept.budget;
+        drop(kept);
+        let admissible = allowance.permits(ReclaimClass::CleanFileData, budget, PAGE_COST);
+        let prefetch = self.plan_readahead((lba, blocks), sequential, admissible, budget);
         let want_bytes = usize::try_from(prefetch)
             .unwrap_or(0)
             .saturating_mul(self.block_size());
@@ -759,7 +643,10 @@ impl<B: Block> BlockCache<B> {
                 let mut scratch = WipedBuf::new(scratch);
                 if forward(&mut self.device, lba, &mut scratch).is_ok() {
                     buf.copy_from_slice(&scratch[..buf.len()]);
-                    self.populate(lba, prefetch, &scratch, &mut allowance);
+                    self.kept
+                        .0
+                        .lock()
+                        .populate(lba, prefetch, &scratch, &mut allowance);
                     return Ok(());
                 }
                 // The coalesced read faulted: fall through to the
@@ -772,7 +659,10 @@ impl<B: Block> BlockCache<B> {
             }
         }
         forward(&mut self.device, lba, buf)?;
-        self.populate(lba, blocks, buf, &mut allowance);
+        self.kept
+            .0
+            .lock()
+            .populate(lba, blocks, buf, &mut allowance);
         Ok(())
     }
 
@@ -790,54 +680,366 @@ impl<B: Block> BlockCache<B> {
         // A write admits nothing new (it refreshes retained copies in
         // place), so the reading is taken for its forced-shrink side
         // effect alone and the allowance it yields is not drawn on.
-        self.enforce_pressure();
+        self.kept.0.lock().enforce_pressure();
         let result = forward(&mut self.device, lba, buf);
-        if let Some(blocks) = self.cacheable_span(lba, buf.len()) {
+        let mut kept = self.kept.0.lock();
+        if let Some(blocks) = kept.cacheable_span(lba, buf.len()) {
             match result {
-                Ok(()) => self.refresh_in_place(lba, blocks, buf),
-                Err(_) => self.invalidate_range(lba, blocks),
+                Ok(()) => kept.refresh_in_place(lba, blocks, buf),
+                Err(_) => kept.invalidate_range(lba, blocks),
             }
-        } else if !self.poisoned {
+        } else {
             // A bypassed write still mutates the device: nothing it
             // covers may be served stale.
-            let bs = self.block_size();
-            if bs != 0 && buf.len().is_multiple_of(bs) {
-                self.invalidate_range(lba, (buf.len() / bs) as u64);
-            } else {
-                // An unaligned mutation's extent is unknowable in
-                // block terms; drop everything rather than guess.
-                self.drop_all();
-            }
+            kept.scrub_span(lba, buf.len());
         }
         result
     }
+}
 
-    /// Overwrite the cached copies of the written blocks in place;
-    /// blocks not cached are left uncached (a write is not a read
-    /// prediction, so it admits nothing new).
-    fn refresh_in_place(&mut self, lba: u64, blocks: u64, buf: &[u8]) {
-        let bs = self.block_size();
-        let mut at = 0usize;
-        for i in 0..blocks {
-            if let Some(entry) = self.entries.get_mut(&(lba + i)) {
-                entry.data.copy_from_slice(&buf[at..at + bs]);
+impl Blocks {
+    /// The owner the cache's memory is charged to, or `None` when
+    /// classification refused it.
+    fn owner(&self) -> Option<ReclaimOwner> {
+        self.policy.map(CachePolicy::owner)
+    }
+
+    /// Remove the page kept under `key`, its bytes erasing themselves,
+    /// dropping its recency and discharging its cost. `false` when no such
+    /// entry exists.
+    fn remove_page(&mut self, key: u64) -> bool {
+        let Some(page) = self.entries.remove(&key) else {
+            return false;
+        };
+        self.recency.used.remove(&page.tick);
+        self.slack = true;
+        if self
+            .accounting
+            .discharge(ReclaimClass::CleanFileData, PAGE_SIZE, MAP_ENTRY_OVERHEAD)
+            .is_err()
+        {
+            self.poison("ledger_imbalance");
+        }
+        true
+    }
+
+    /// Let go of (and wipe) every cached block in `lba .. lba + blocks`,
+    /// counting an invalidation for each page that held any.
+    fn invalidate_range(&mut self, lba: u64, blocks: u64) {
+        let end = lba.saturating_add(blocks);
+        if end == lba {
+            return;
+        }
+        let last = self.paging.page_of(end - 1);
+        let mut from = self.paging.page_of(lba);
+        while let Some((&key, _)) = self.entries.range(from..=last).next() {
+            if self.let_go(key, &self.paging.covered(key, lba, end)) {
+                self.accounting.record_invalidation();
             }
-            at += bs;
+            if self.poisoned || key == last {
+                return;
+            }
+            from = key + 1;
         }
     }
 
-    /// Evict (wiped) whatever a sensitive-class request covers: key
-    /// slots and credentials are never cacheable, so no copy of the
-    /// range may be retained.
-    fn scrub_sensitive_span(&mut self, lba: u64, len: usize) {
+    /// Let go of (and wipe) `blocks` of the page kept under `key`, and of the
+    /// page with the last of them: whether it held any.
+    fn let_go(&mut self, key: u64, blocks: &Range<u8>) -> bool {
+        let gone = Paging::held(blocks);
+        let Some(page) = self
+            .entries
+            .get_mut(&key)
+            .filter(|page| page.held & gone != 0)
+        else {
+            return false;
+        };
+        page.held &= !gone;
+        if page.held == 0 {
+            return self.remove_page(key);
+        }
+        wipe(&mut page.data[self.paging.bytes(blocks)]);
+        true
+    }
+
+    /// Drop every entry (wiped) and admit nothing further: the
+    /// fail-closed response to the internal defect named by `cause`.
+    /// The device keeps serving; only the cache is disabled. The
+    /// defect is counted and reported once through the audit sink.
+    fn poison(&mut self, cause: &'static str) {
+        if !self.poisoned {
+            self.accounting.record_failure(ReclaimClass::CleanFileData);
+            log_cache_poisoned(self.sink, CACHE_LABEL, self.owner(), cause);
+        }
+        self.poisoned = true;
+        self.drop_all();
+    }
+
+    /// Drop every entry, each page erasing itself, and rebalance the ledger
+    /// to empty, both indexes giving their room back. Every whole-cache
+    /// drain is counted as a teardown.
+    fn drop_all(&mut self) {
+        self.accounting.record_teardown(ReclaimClass::CleanFileData);
+        self.entries.clear();
+        self.recency.used.clear();
+        self.accounting.zero_ledger();
+        self.slack = false;
+    }
+
+    /// Evict least-recently-used pages until the ledger total is at most
+    /// `target`.
+    fn evict_until(&mut self, target: usize) {
+        while self.accounting.total_bytes() > target {
+            let Some((_, &key)) = self.recency.used.first_key_value() else {
+                return;
+            };
+            if !self.remove_page(key) {
+                // An index slot with no backing entry is a ledger
+                // defect; fail closed rather than loop.
+                self.poison("orphan_index_slot");
+                return;
+            }
+            self.accounting.record_eviction();
+        }
+    }
+
+    /// Apply the current pressure band's forced-shrink target for the
+    /// clean-file class, called at the head of every cache-touching
+    /// operation before the cache is read or grown
+    /// (`plans/SMARTRAM.md` section 7): shrunk to the low watermark at
+    /// mild pressure, drained to zero from moderate on. Every evicted
+    /// buffer erases itself on the way out, and at any band above normal
+    /// the room an earlier removal left in the indexes goes back to the heap.
+    ///
+    /// Returns the allowance the same reading yields, which the operation
+    /// then admits its whole run of pages against. One reading per *request*
+    /// is the point: the gauge measures the physical frame allocator, behind
+    /// a global lock, and its answer cannot change inside one request.
+    fn enforce_pressure(&mut self) -> GrowthAllowance {
+        if self.poisoned {
+            return GrowthAllowance::refused();
+        }
+        // The operator disabled the block cache (`cache.block` or the
+        // master `cache.all` off): drop (wiping) everything and admit
+        // nothing further — a real bypass, every operation passes straight
+        // through to the device. Re-enabling lets the next read refill it.
+        if !self.control.admits(CacheClass::Block) {
+            if self.accounting.total_bytes() > 0 {
+                self.drop_all();
+            }
+            return GrowthAllowance::refused();
+        }
+        let allowance = self.pressure.growth_allowance();
+        let target = shrink_target(allowance.band(), ReclaimClass::CleanFileData, self.budget);
+        if self.accounting.total_bytes() > target {
+            self.accounting
+                .record_pressure_shrink(ReclaimClass::CleanFileData);
+            self.evict_until(target);
+            self.release_index_room();
+        } else if self.slack && allowance.band() > PressureBand::Normal {
+            self.release_index_room();
+        }
+        allowance
+    }
+
+    /// Give the heap back the room the indexes hold beyond their entries:
+    /// all of an index emptied, and what a fitted arena spares of the rest.
+    fn release_index_room(&mut self) {
+        // A refused fit keeps the room it had, every entry in place.
+        let _ = [
+            self.entries.try_shrink_to_fit(),
+            self.recency.used.try_shrink_to_fit(),
+        ];
+        self.slack = false;
+    }
+
+    /// Serve `blocks` device blocks starting at `lba` into `buf` from
+    /// the cache, refreshing recency. `false` (with `buf` untouched)
+    /// unless every block in the span is cached.
+    fn try_serve(&mut self, lba: u64, blocks: u64, buf: &mut [u8]) -> bool {
+        let paging = self.paging;
+        let whole = paging.parts(lba, blocks).all(|part| {
+            self.entries
+                .get(&part.page)
+                .is_some_and(|page| page.held & part.held == part.held)
+        });
+        if !whole {
+            return false;
+        }
+        let mut indexed = true;
+        for part in paging.parts(lba, blocks) {
+            let Some(page) = self.entries.get_mut(&part.page) else {
+                // Vanished between the presence check and the copy: a
+                // ledger/index defect; fail closed to the device path.
+                self.poison("index_desync");
+                return false;
+            };
+            buf[part.in_request].copy_from_slice(&page.data[part.in_page]);
+            indexed &= self.recency.touch(part.page, page);
+        }
+        if !indexed {
+            self.poison("index_divergence");
+        }
+        true
+    }
+
+    /// Retain the just-read `buf` page by page, adding to and refreshing the
+    /// pages kept and admitting new ones under the budget and the request's
+    /// `allowance`. Stops at the first refused admission: one refusal
+    /// means the next insert faces the same gate.
+    ///
+    /// `allowance` is the one pressure reading the request took
+    /// ([`Self::enforce_pressure`]); each admitted page draws its cost
+    /// down from it, so the reserve floor bounds the whole run. It is taken
+    /// afresh only where the band has deepened since.
+    fn populate(&mut self, lba: u64, blocks: u64, buf: &[u8], allowance: &mut GrowthAllowance) {
+        // The device may have kept the request waiting while the band moved.
+        if self.pressure.band() > allowance.band() {
+            *allowance = self.enforce_pressure();
+        }
+        for part in self.paging.parts(lba, blocks) {
+            if self.poisoned {
+                return;
+            }
+            let bytes = &buf[part.in_request];
+            // Paid for already, so what it holds more of costs nothing.
+            if let Some(page) = self.entries.get_mut(&part.page) {
+                page.data[part.in_page].copy_from_slice(bytes);
+                page.held |= part.held;
+                if !self.recency.touch(part.page, page) {
+                    self.poison("index_divergence");
+                }
+                continue;
+            }
+            if !allowance.take(ReclaimClass::CleanFileData, self.budget, PAGE_COST) {
+                self.accounting.record_refusal(ReclaimClass::CleanFileData);
+                return;
+            }
+            // An eviction only adds to the room the indexes have made, so the
+            // page's room comes first and a refusal evicts nothing for it.
+            let Some(data) = self.room_for(&part.in_page, bytes) else {
+                return;
+            };
+            // The band's ceiling for this class bounds the *total*, not
+            // just the entry: a band that has begun reclaiming clean file
+            // data must not be grown back past its watermark by the very
+            // request that shrank to it.
+            let ceiling = shrink_target(allowance.band(), ReclaimClass::CleanFileData, self.budget);
+            if self.accounting.total_bytes().saturating_add(PAGE_COST) > ceiling {
+                let headroom = self.budget.low().min(ceiling.saturating_sub(PAGE_COST));
+                self.evict_until(headroom);
+                if self.poisoned {
+                    return;
+                }
+            }
+            if !self.keep_page(part.page, part.held, data) {
+                return;
+            }
+        }
+    }
+
+    /// A page holding `bytes` at `at` and nothing else, with room for it in
+    /// both indexes, or `None`, the refusal counted, when the heap has no room
+    /// for either.
+    fn room_for(&mut self, at: &Range<usize>, bytes: &[u8]) -> Option<WipedBuf> {
+        let mut data = Vec::new();
+        if data.try_reserve_exact(PAGE_SIZE).is_err()
+            || self.entries.try_reserve(1).is_err()
+            || self.recency.used.try_reserve(1).is_err()
+        {
+            self.accounting.record_refusal(ReclaimClass::CleanFileData);
+            return None;
+        }
+        data.resize(at.start, 0);
+        data.extend_from_slice(bytes);
+        data.resize(PAGE_SIZE, 0);
+        Some(WipedBuf::new(data))
+    }
+
+    /// Keep `data`, `held` of it cached, as the page under `key` with a fresh
+    /// tick, in the room [`Self::room_for`] made for it. Answers whether it
+    /// was kept.
+    fn keep_page(&mut self, key: u64, held: Held, data: WipedBuf) -> bool {
+        if self
+            .accounting
+            .charge(ReclaimClass::CleanFileData, PAGE_SIZE, MAP_ENTRY_OVERHEAD)
+            .is_err()
+        {
+            self.accounting.record_refusal(ReclaimClass::CleanFileData);
+            return false;
+        }
+        let kept = self.recency.note(key).is_some_and(|tick| {
+            let page = Page { data, held, tick };
+            self.entries.try_insert(key, page).is_ok()
+        });
+        if !kept {
+            self.poison("index_divergence");
+        }
+        kept
+    }
+
+    /// Whether a request shaped `(lba, len)` is cacheable: block-
+    /// aligned, non-empty, holdable under the budget, and not wrapping
+    /// the LBA space. Anything else streams through uncached and takes
+    /// the device's own error surface.
+    ///
+    /// A request is refused only when the cache could not hold it
+    /// without evicting everything else to make room — wider than the
+    /// low watermark it evicts down to — so the bound follows the
+    /// machine's memory, not the request's length.
+    fn cacheable_span(&self, lba: u64, len: usize) -> Option<u64> {
+        let block = 1usize << self.paging.block_shift;
+        if self.poisoned || len == 0 || !len.is_multiple_of(block) {
+            return None;
+        }
+        if len > self.budget.low().max(block) {
+            return None;
+        }
+        let blocks = (len / block) as u64;
+        lba.checked_add(blocks)?;
+        Some(blocks)
+    }
+
+    /// Bring the cached pages up to the blocks just written, whole or in
+    /// part; a page not cached is left so (a write is not a read prediction,
+    /// so it admits nothing new).
+    fn refresh_in_place(&mut self, lba: u64, blocks: u64, buf: &[u8]) {
+        for part in self.paging.parts(lba, blocks) {
+            if let Some(page) = self.entries.get_mut(&part.page) {
+                page.data[part.in_page].copy_from_slice(&buf[part.in_request]);
+                page.held |= part.held;
+            }
+        }
+    }
+
+    /// Evict (wiped) whatever a request the cache may keep nothing of covers.
+    /// An unaligned one's extent is unknowable in block terms, so everything
+    /// goes rather than a guess.
+    fn scrub_span(&mut self, lba: u64, len: usize) {
         if self.poisoned {
             return;
         }
-        let bs = self.block_size();
-        if bs != 0 && len.is_multiple_of(bs) {
-            self.invalidate_range(lba, (len / bs) as u64);
+        let block = 1usize << self.paging.block_shift;
+        if len.is_multiple_of(block) {
+            self.invalidate_range(lba, (len / block) as u64);
         } else {
             self.drop_all();
+        }
+    }
+}
+
+impl Reclaim for Blocks {
+    fn books(&self) -> &CacheAccounting {
+        &self.accounting
+    }
+
+    fn shrink_to(&mut self, _class: ReclaimClass, target: usize) {
+        self.evict_until(target);
+    }
+
+    fn release_slack(&mut self) {
+        if self.slack {
+            self.release_index_room();
         }
     }
 }
@@ -889,7 +1091,7 @@ impl<B: Block> Block for BlockCache<B> {
             // Sensitive reads carry material the caller will scrub;
             // the cache must retain no copy of the range, before or
             // after.
-            self.scrub_sensitive_span(lba, buf.len());
+            self.kept.0.lock().scrub_span(lba, buf.len());
             return self.device.read_blocks_with_class(lba, buf, class);
         }
         self.cached_read(lba, buf, |device, lba, buf| {
@@ -906,7 +1108,7 @@ impl<B: Block> Block for BlockCache<B> {
         if class.is_sensitive() {
             // A sensitive write's bytes are never retained, and any
             // prior cached copy of the range goes with them.
-            self.scrub_sensitive_span(lba, buf.len());
+            self.kept.0.lock().scrub_span(lba, buf.len());
             return self.device.write_blocks_with_class(lba, buf, class);
         }
         self.cached_write(lba, buf, |device, lba, buf| {
@@ -921,9 +1123,7 @@ impl<B: Block> Block for BlockCache<B> {
     fn discard(&mut self, lba: u64, blocks: u64) -> Result<(), DriverError> {
         // Discarded blocks have no defined content either way: the
         // range is invalidated whether or not the device accepts it.
-        if !self.poisoned {
-            self.invalidate_range(lba, blocks);
-        }
+        self.kept.0.lock().invalidate_range(lba, blocks);
         self.device.discard(lba, blocks)
     }
 

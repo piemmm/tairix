@@ -2,9 +2,7 @@
 //! each frame a rectangle of 32-bit texels raster in memory, `width` to a row.
 //! A copy loads each tile from its source and stores it; a fill stores tiles
 //! cleared to its word. The binning list bins nothing, which writes every
-//! tile's list empty for the rendering list's branch into it, and the
-//! rendering list's first two tiles store nothing, as Mesa's driver opens
-//! every frame.
+//! tile's list empty for the rendering list's branch into it.
 //!
 //! Every list a frame runs, the binner's memory and a compute job's discard
 //! line lie in its context's arena, at offsets fixed here.
@@ -12,15 +10,19 @@
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_gpu::MAX_UPDATE_BYTES;
 
+use tairix_inline::ArrayVec;
+
 use crate::cl::{
-    Address, Binning, Clamp, Decimate, DepthType, ImageFormat, InternalType, ListWriter,
-    MemoryFormat, Packet, Rendering, Supertiles, TargetFormat, TileBuffer, Transfer, Unencodable,
+    Address, Clamp, Decimate, DepthType, ImageFormat, InternalType, ListWriter, MemoryFormat,
+    TargetFormat, TileBuffer, Transfer, Unencodable, MAX_TARGETS, WRITER_BYTES,
 };
 use crate::frame::{
-    tile_alloc_bytes, Tiling, CHUNK_BYTES, INITIAL_BLOCK, LIST_BLOCK, MAX_TRANSFER_TILES,
-    TEXEL_BYTES, TILE_STATE_BYTES, TRANSFER_BPP,
+    tile_alloc_bytes, Tiling, CHUNK_BYTES, MAX_TRANSFER_TILES, TEXEL_BYTES, TILE_STATE_BYTES,
+    TRANSFER_CONTENTS,
 };
 use crate::info::LINE_BYTES;
+use crate::lists::{Clear, FrameLists, Lists, FARTHEST};
+use crate::platform::Carve;
 use crate::program::DISCARD_BYTES;
 
 /// Where a frame's lists are written in its arena.
@@ -65,9 +67,6 @@ const _: () = assert!(
     "the discard line is one, the binner's memories start on pages, and staging holds an update"
 );
 
-/// What each list's start is aligned to.
-const LIST_ALIGN: usize = 64;
-
 /// What a frame's texels become.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Source {
@@ -93,7 +92,7 @@ impl TransferFrame {
     /// `None` past what a frame holds.
     #[must_use]
     pub fn new(width: u32, height: u32, dst: Address, source: Source) -> Option<Self> {
-        let tiling = Tiling::new(width, height, TRANSFER_BPP)?;
+        let tiling = Tiling::new(width, height, TRANSFER_CONTENTS)?;
         (tiling.tiles() <= MAX_TRANSFER_TILES).then_some(Self {
             tiling,
             dst,
@@ -108,187 +107,69 @@ impl TransferFrame {
     }
 }
 
-/// Where a frame's two lists lie: each one's first byte and the byte past
-/// its last, which starts it.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct Lists {
-    /// The binning list.
-    pub bin: (Address, Address),
-    /// The rendering list.
-    pub render: (Address, Address),
-    /// The bytes they take from the arena's lists' first.
-    pub len: usize,
-}
-
-/// Write `frame`'s lists into `out`, the arena's lists' bytes, the arena
-/// reached at `arena`.
+/// Write `frame`'s lists into `arena`, a context's, `buffer` at a time.
 ///
 /// # Errors
 ///
 /// Why a packet has no encoding, [`Unencodable::Full`] among them.
-pub fn write_lists(
+pub fn write_lists<C: Carve>(
     frame: &TransferFrame,
-    arena: Address,
-    out: &mut [u8],
+    arena: &C,
+    buffer: &mut [u8; WRITER_BYTES],
 ) -> Result<Lists, Unencodable> {
-    let mut list = ListWriter::new(out, arena_address(arena, LISTS_OFFSET)?);
-    let bin = write_binning(frame, &mut list)?;
-    list.align(LIST_ALIGN)?;
-    let tile = write_tile(frame, &mut list)?;
-    list.align(LIST_ALIGN)?;
-    let render = write_rendering(frame, arena, tile, &mut list)?;
-    Ok(Lists {
-        bin,
-        render,
-        len: list.written().len(),
-    })
-}
-
-/// The binning list: the frame binned, nothing in it.
-fn write_binning(
-    frame: &TransferFrame,
-    list: &mut ListWriter<'_>,
-) -> Result<(Address, Address), Unencodable> {
-    let start = list.address()?;
-    for packet in [
-        Packet::Layers(1),
-        Packet::Binning(Binning {
-            width: frame.tiling.width,
-            height: frame.tiling.height,
-            targets: 1,
-            bpp: TRANSFER_BPP,
-            multisample: false,
-            double_buffer: false,
-            initial_block: INITIAL_BLOCK,
-            block: LIST_BLOCK,
-        }),
-        Packet::FlushVcdCache,
-        Packet::StartTileBinning,
-        Packet::Flush,
-    ] {
-        list.push(&packet)?;
-    }
-    Ok((start, list.address()?))
-}
-
-/// The list every tile runs: a copy's source loaded, the tile's binned list
-/// run, and the tile stored.
-fn write_tile(
-    frame: &TransferFrame,
-    list: &mut ListWriter<'_>,
-) -> Result<(Address, Address), Unencodable> {
-    let stride = frame.tiling.width * TEXEL_BYTES;
     let texels = |address| Transfer {
         buffer: TileBuffer::Colour(0),
         memory: MemoryFormat::Raster,
         format: ImageFormat::Rgba8Ui,
+        blue_first: false,
         decimate: Decimate::SampleZero,
-        stride,
+        pitch: frame.tiling.width * TEXEL_BYTES,
         address,
     };
-    let start = list.address()?;
-    list.push(&Packet::TileCoordinatesImplicit)?;
-    if let Source::Texels(src) = frame.source {
-        list.push(&Packet::Load(texels(src)))?;
-    }
-    for packet in [
-        Packet::EndOfLoads,
-        Packet::BranchToImplicitTileList,
-        Packet::Store(texels(frame.dst)),
-        Packet::EndOfTile,
-        Packet::Return,
-    ] {
-        list.push(&packet)?;
-    }
-    Ok((start, list.address()?))
-}
-
-/// The rendering list over the binned frame, its tiles running `tile`, its
-/// tile memory in the arena at `arena`.
-fn write_rendering(
-    frame: &TransferFrame,
-    arena: Address,
-    (tile_start, tile_end): (Address, Address),
-    list: &mut ListWriter<'_>,
-) -> Result<(Address, Address), Unencodable> {
-    let tiling = &frame.tiling;
-    let narrow = |value: u32| u16::try_from(value).map_err(|_| Unencodable::Range);
-    let count = |value: u32| u8::try_from(value).map_err(|_| Unencodable::Range);
-    let start = list.address()?;
-    list.push(&Packet::Rendering(Rendering {
-        width: narrow(tiling.width)?,
-        height: narrow(tiling.height)?,
-        targets: 1,
-        bpp: TRANSFER_BPP,
-        multisample: false,
-        double_buffer: false,
-        early_z_disable: true,
-        depth: DepthType::F32,
-    }))?;
-    let fill = match frame.source {
-        Source::Word(word) => {
-            list.push(&Packet::ClearColour {
-                target: 0,
-                low: word,
-                next: 0,
-            })?;
-            true
-        }
-        Source::Texels(_) => false,
+    let mut targets = [TargetFormat::UNUSED; MAX_TARGETS];
+    targets[0] = TargetFormat {
+        bpp: TRANSFER_CONTENTS.bpp,
+        kind: InternalType::U8,
+        clamp: Clamp::None,
     };
-    for packet in [
-        Packet::RenderTarget(TargetFormat {
-            bpp: TRANSFER_BPP,
-            kind: InternalType::U8,
-            clamp: Clamp::None,
-        }),
-        Packet::DepthStencilClear {
-            depth: 1.0f32.to_bits(),
-            stencil: 0,
-        },
-        Packet::InitialBlockSize {
-            size: INITIAL_BLOCK,
-            auto_chained: true,
-        },
-        Packet::TileListBase(arena_address(arena, TILE_ALLOC_OFFSET)?),
-        Packet::Supertiles(Supertiles {
-            width: narrow(tiling.supertile_width)?,
-            height: narrow(tiling.supertile_height)?,
-            frame_width: count(tiling.supertiles_x)?,
-            frame_height: count(tiling.supertiles_y)?,
-            frame_width_tiles: narrow(tiling.tiles_x)?,
-            frame_height_tiles: narrow(tiling.tiles_y)?,
-        }),
-    ] {
-        list.push(&packet)?;
-    }
-    // A frame's first tiles store nothing, the first also clearing what a
-    // fill leaves in every tile (Broadcom's GFXH-1742).
-    for clears in [fill, false] {
-        list.push(&Packet::TileCoordinates { column: 0, row: 0 })?;
-        list.push(&Packet::EndOfLoads)?;
-        list.push(&Packet::StoreNone)?;
-        if clears {
-            list.push(&Packet::ClearTileBuffers {
-                colour: true,
-                depth_stencil: true,
-            })?;
+    let mut clears = [None; MAX_TARGETS];
+    let (mut loads, mut stores) = (ArrayVec::new(), ArrayVec::new());
+    stores
+        .try_push(texels(frame.dst))
+        .map_err(|_| Unencodable::Full)?;
+    match frame.source {
+        Source::Word(word) => {
+            clears[0] = Some(Clear {
+                pixel: word.into(),
+                padded_blocks: 0,
+            });
         }
-        list.push(&Packet::EndOfTile)?;
+        Source::Texels(src) => loads.try_push(texels(src)).map_err(|_| Unencodable::Full)?,
     }
-    list.push(&Packet::FlushVcdCache)?;
-    list.push(&Packet::GenericTileList {
-        start: tile_start,
-        end: tile_end,
-    })?;
-    for (column, row) in tiling.supertiles() {
-        list.push(&Packet::SupertileCoordinates {
-            column: count(column)?,
-            row: count(row)?,
-        })?;
-    }
-    list.push(&Packet::EndOfRendering)?;
-    Ok((start, list.address()?))
+    let lists = FrameLists {
+        tiling: frame.tiling,
+        contents: TRANSFER_CONTENTS,
+        targets,
+        clears,
+        depth: DepthType::F32,
+        depth_clear: FARTHEST,
+        cleared: clears[0].is_some(),
+        early: None,
+        area: frame.tiling.whole(),
+        loads,
+        stores,
+        draws: false,
+    };
+    let part = LISTS_OFFSET as usize..(LISTS_OFFSET + LISTS_BYTES) as usize;
+    let mut list = ListWriter::new(arena, part, buffer);
+    let bin = (
+        lists.open_binning(&mut list)?,
+        FrameLists::close_binning(&mut list)?,
+    );
+    let tile_alloc = arena_address(arena.address(), TILE_ALLOC_OFFSET)?;
+    let render = lists.write_rendering(tile_alloc, &mut list)?;
+    list.finish()?;
+    Ok(Lists { bin, render })
 }
 
 /// The device address `offset` into the arena reached at `arena`.

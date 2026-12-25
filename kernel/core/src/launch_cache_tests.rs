@@ -10,7 +10,9 @@ use alloc::boxed::Box;
 
 use tairix_reclaim::{FreeMemorySource, PressureBand};
 
+use crate::memstats::MemStats;
 use crate::test_bundle::{composed_bundle, gate_load, verified_app};
+use crate::test_cache::{counted_ram, promise_all_but};
 use crate::test_pressure::{free_for, pressured, unpressured, TEST_TOTAL};
 use crate::test_sink::TestSink;
 
@@ -298,13 +300,29 @@ fn the_store_serves_uncached_until_the_reclaim_install() {
     store.cache_verified("/System/Commands/a.app", &app);
     assert!(store.cached("/System/Commands/a.app").is_none());
     // After the boot path installs the classified cache, caching works.
-    store.install_reclaim(budget(), unpressured(), sink());
+    store.install_reclaim(&MemStats::new(), budget(), unpressured(), sink());
     store.cache_verified("/System/Commands/a.app", &app);
     assert!(store.cached("/System/Commands/a.app").is_some());
     // A second installation does not replace (and so does not drop) the
     // live cache.
-    store.install_reclaim(budget(), unpressured(), sink());
+    store.install_reclaim(&MemStats::new(), budget(), unpressured(), sink());
     assert!(store.cached("/System/Commands/a.app").is_some());
+}
+
+/// The store's cache is listed as it is installed, so its images are taken
+/// back while nothing is launched.
+#[test]
+fn an_installed_cache_gives_its_images_back_while_nothing_launches() {
+    let frames = counted_ram(4096);
+    let stats = MemStats::new();
+    stats.system_pressure(frames);
+    let store = crate::appspawn::AppStore::pending([1u8; 32]);
+    store.install_reclaim(&stats, budget(), unpressured(), sink());
+    store.cache_verified("/System/Commands/a.app", &verified_app());
+    assert!(store.cached_present("/System/Commands/a.app"));
+    promise_all_but(frames, 0);
+    stats.settle_caches();
+    assert!(!store.cached_present("/System/Commands/a.app"));
 }
 
 /// The store's `cached_present` existence peek — the spawn probe's
@@ -318,7 +336,7 @@ fn cached_present_reports_residency_without_serving() {
     // No cache installed: the peek reports absent, so the probe falls
     // through to its filesystem lookup rather than claiming a hit.
     assert!(!store.cached_present("/System/Commands/a.app"));
-    store.install_reclaim(budget(), unpressured(), sink());
+    store.install_reclaim(&MemStats::new(), budget(), unpressured(), sink());
     // An installed but empty cache: still absent.
     assert!(!store.cached_present("/System/Commands/a.app"));
     store.cache_verified("/System/Commands/a.app", &app);

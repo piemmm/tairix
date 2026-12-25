@@ -302,10 +302,9 @@ impl RetainedWrites {
     ///
     /// The gauge is read **at most once** for the whole write and each
     /// retained block draws its cost down from that one allowance: the
-    /// reading is the physical frame allocator, so re-asking per block took
-    /// the global frame-allocator lock once per 4 KiB of every write, and
-    /// answered from a free figure that does not move as blocks are
-    /// retained — so the reserve bounded each block instead of the run. A
+    /// reading is the physical frame allocator, behind a global lock, and a
+    /// block that comes out of room the heap already has leaves it where it
+    /// was, so asking per block would bound each block rather than the run. A
     /// write that refreshes only blocks already held admits nothing and so
     /// takes no reading at all.
     fn record(&mut self, lba: u64, data: &[u8], pressure: &MemoryPressure) {

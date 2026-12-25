@@ -326,8 +326,9 @@ impl<'d> Machine<'_, 'd, '_> {
                     self.store(dst, word, false, &values);
                 }
             }
-            Plan::Scalars(first, last) => {
-                let scalars = program.scalars.get(*first as usize..*last as usize)?;
+            Plan::Scalars { scalars, .. } => {
+                let scalars = scalars.0 as usize..scalars.1 as usize;
+                let scalars = program.scalars.get(scalars)?;
                 let mut element = [0; LANES];
                 self.fetch(ptr, 0, false, &mut element);
                 let reach = self.reach(root, ptr, &element);
@@ -362,8 +363,9 @@ impl<'d> Machine<'_, 'd, '_> {
                     self.put_words(root, &starts, word, &values);
                 }
             }
-            Plan::Scalars(first, last) => {
-                let scalars = program.scalars.get(*first as usize..*last as usize)?;
+            Plan::Scalars { scalars, .. } => {
+                let scalars = scalars.0 as usize..scalars.1 as usize;
+                let scalars = program.scalars.get(scalars)?;
                 let mut element = [0; LANES];
                 self.fetch(ptr, 0, false, &mut element);
                 let reach = self.reach(root, ptr, &element);

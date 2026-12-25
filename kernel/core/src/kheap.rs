@@ -9,9 +9,7 @@
 //! former fixed slab that a busy kernel could exhaust into an
 //! allocation-failure panic.
 //!
-//! One source feeds both of the allocator's tiers: whole regions for the
-//! byte-granular tier (below), and single direct-mapped frames for the slab
-//! tier that serves everything up to a page.
+//! One source feeds every tier of the allocator, in whole pages.
 //!
 //! The bin's allocator reaches the kernel core as a *handover value*, not
 //! through a registry: every bin hands its `#[global_allocator]` to `boot`,
@@ -27,40 +25,32 @@
 //! it covers every heap in the binary rather than only the one the handover
 //! names.
 //!
-//! # How a region is grown
+//! # How pages are supplied
 //!
-//! Each region is drawn as the **exact** page count the request needs and
-//! assembled from as many `<= MAX_ORDER` physical chunks as the pool can
-//! offer, mapped into one virtually-contiguous run of the port's kernel
-//! remap window ([`tairix_kernel_mem::KernelVirtMap`]). Two properties
-//! follow, and both are the point:
+//! A run is drawn as the **exact** page count asked for, and as contiguous
+//! frames wherever the pool has them, addressed through the direct map
+//! ([`tairix_kernel_mem::FramePages`]): no window slot, no page-table work,
+//! and no invalidation on either side, so a run costs what its frames cost and
+//! goes back for the price of a free.
 //!
-//! * Growth succeeds whenever the *total* free frame count suffices, in any
-//!   physical layout. It no longer needs one large physically-contiguous
-//!   block, so it cannot fail on a fragmented pool while gigabytes are
-//!   free, and the largest serviceable single allocation is bounded by RAM
-//!   rather than by the buddy allocator's contiguity order.
-//! * Internal waste is under one page, where a power-of-two growth granule
-//!   cost up to twice the request.
+//! A run no contiguous block holds — a fragmented pool, or one longer than
+//! `MAX_ORDER` — is **assembled** from as many `<= MAX_ORDER` physical chunks
+//! as the pool can offer, mapped into one virtually-contiguous run of the
+//! port's kernel remap window ([`tairix_kernel_mem::KernelVirtMap`]). So a
+//! draw succeeds whenever the *total* free frame count suffices, in any
+//! physical layout, and the largest allocation is bounded by RAM rather than
+//! by the buddy allocator's contiguity order.
 //!
-//! Growth draws through the frame allocator's **kernel** commit path, so it
-//! may use the kernel reserve and keeps making progress under user memory
+//! Both draw through the frame allocator's **kernel** commit path, so they may
+//! use the kernel reserve and keep making progress under user memory
 //! pressure. Window pages are mapped read/write and never executable.
-//!
-//! # How a slab page is supplied
-//!
-//! The slab tier wants one whole page addressed by an ordinary pointer, which
-//! is a frame plus the direct map ([`tairix_kernel_mem::FramePages`]) — no
-//! window slot, no page-table work, and no invalidation on either side. That
-//! is what lets a page-sized allocation cost exactly one frame: a window slot
-//! per single-page slab would put a first-fit walk back one layer down.
 //!
 //! # No re-entry into the heap being grown
 //!
 //! Every path here runs under the global heap's own non-reentrant lock, so
 //! it must allocate nothing from that heap: no `Vec` of chunks, no boxed
 //! side table of what was mapped. The page tables are the record —
-//! [`tairix_kalloc::HeapSource::shrink`] recovers each frame by walking
+//! [`tairix_kalloc::HeapSource::free_pages`] recovers each frame by walking
 //! them — and the address-space bookkeeping keeps its own state in frames
 //! drawn from the frame allocator ([`tairix_kernel_mem::SlotWindow`]),
 //! which is heap-independent by construction.
@@ -74,58 +64,53 @@ use core::ptr::NonNull;
 use tairix_kalloc::{FreeListAllocator, HeapSource};
 use tairix_kernel_mem::{
     back_run, release_run, FrameAllocator, FramePages, KernelVirtMap, PhysMap, SlotWindow,
-    PAGE_SIZE,
 };
 use tairix_sync::SpinLock;
 
-/// Minimum growth granule, in pages (64 KiB).
-///
-/// A miss draws at least this much even for a small allocation, so a burst
-/// of small allocations does not force a fresh frame draw each time
-/// (amortised growth); the remainder stays as free holes the next
-/// allocation reuses, and a wholly-drained region is returned intact.
-const MIN_GROW_PAGES: usize = 16;
-
-/// The production kernel-heap source: physical chunks from the frame
-/// allocator assembled into one virtually-contiguous region in the port's
-/// kernel remap window for the byte-granular tier, and plain direct-mapped
-/// frames for the slab tier.
+/// The production kernel-heap source: contiguous frames through the direct
+/// map, and scattered ones assembled in the port's kernel remap window where
+/// there are none contiguous.
 struct FrameHeapSource {
     frames: &'static FrameAllocator,
     kvmap: &'static dyn KernelVirtMap,
-    /// The slab tier's page supply. A slab page is one frame addressed
-    /// through the direct map: no window slot, no page-table work, and no
-    /// invalidation, which is what makes a page-sized allocation cost exactly
-    /// one frame.
+    /// The contiguous runs' supply.
     pages: FramePages,
     /// Which runs of the window are handed out. Locked rather than borrowed
     /// because the heap drives the source through a shared reference; the
     /// only caller already holds the global heap lock, whose hold masks this
     /// CPU's interrupts, so no interrupt service routine can reenter and the
     /// critical section is uncontended by construction. It is always taken
-    /// *before* the remap map's own lock, on both the grow and the shrink
-    /// path, so the two can never be acquired in opposing order.
+    /// *before* the remap map's own lock, whether assembling or dismantling,
+    /// so the two can never be acquired in opposing order.
     slots: SpinLock<SlotWindow>,
 }
 
 impl HeapSource for FrameHeapSource {
-    fn grow(&self, min_len: usize) -> Option<(*mut u8, usize)> {
-        // The exact page count, floored at the amortised growth granule —
-        // never rounded up to a power of two.
-        let pages = min_len.div_ceil(PAGE_SIZE).max(MIN_GROW_PAGES);
-        let len = pages.checked_mul(PAGE_SIZE)?;
-        let window = self.kvmap.window();
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+        self.pages.alloc(pages).or_else(|| self.assemble(pages))
+    }
 
+    fn free_pages(&self, base: NonNull<u8>, pages: usize) {
+        match self.kvmap.window().page_index(base.addr().get() as u64) {
+            Some(slot) => self.dismantle(slot, base, pages),
+            None => self.pages.free(base, pages),
+        }
+    }
+}
+
+impl FrameHeapSource {
+    /// `pages` pages from whatever frames there are, as one run of the window.
+    fn assemble(&self, pages: usize) -> Option<NonNull<u8>> {
         let mut slots = self.slots.lock();
         let slot = slots.allocate(pages).ok()?;
-        let Some(region) = window.page_ptr(slot) else {
+        let Some(run) = self.kvmap.window().page_ptr(slot) else {
             let _ = slots.release(slot, pages);
             return None;
         };
         // The address the page tables take is read back off the pointer the
-        // region is handed out as, so the mapped run and the run the heap
-        // writes through cannot drift apart.
-        let base = region.addr().get() as u64;
+        // run is handed out as, so the mapped run and the run the heap writes
+        // through cannot drift apart.
+        let base = run.addr().get() as u64;
         if !back_run(self.kvmap, self.frames, base, pages) {
             // Fail closed leaking nothing: hand back every chunk that did
             // land and release the address space.
@@ -133,46 +118,32 @@ impl HeapSource for FrameHeapSource {
             let _ = slots.release(slot, pages);
             return None;
         }
-        Some((region.as_ptr(), len))
+        Some(run)
     }
 
-    fn alloc_page(&self) -> Option<NonNull<u8>> {
-        self.pages.alloc()
-    }
-
-    fn free_page(&self, page: NonNull<u8>) {
-        self.pages.free(page);
-    }
-
-    fn shrink(&self, base: *mut u8, len: usize) {
-        let base_addr = base.addr() as u64;
-        let pages = len / PAGE_SIZE;
-        let Some(slot) = self.kvmap.window().page_index(base_addr) else {
-            // Not an address this source ever handed out: fail closed
-            // rather than unmap a region belonging to something else.
-            return;
-        };
+    /// Take apart the run of `pages` pages [`Self::assemble`] made at `base`,
+    /// window page `slot`.
+    fn dismantle(&self, slot: usize, base: NonNull<u8>, pages: usize) {
         let mut slots = self.slots.lock();
         // Release first: it accepts only an exact live run, so a mismatched
-        // `(base, len)` is refused *before* anything is unmapped or freed.
-        // The lock is held across the teardown, so the released address
-        // space cannot be re-handed out while its pages are still mapped.
+        // one is refused *before* anything is unmapped or freed. The lock is
+        // held across the teardown, so the released address space cannot be
+        // re-handed out while its pages are still mapped.
         if slots.release(slot, pages).is_err() {
             return;
         }
-        release_run(self.kvmap, self.frames, base_addr, pages);
+        release_run(self.kvmap, self.frames, base.addr().get() as u64, pages);
     }
 }
 
 /// Wire the frame-backed source into `heap` — the binary's
 /// `#[global_allocator]`, carried here from the bin through
-/// [`crate::BootInfo`] — so its byte-granular tier can grow past the
-/// bootstrap region and its slab tier can draw pages.
+/// [`crate::BootInfo`] — so it can grow past its bootstrap region.
 ///
 /// Called once from the boot path after the frame allocator, the arch direct
 /// physical map, and the port's kernel remap window all exist and are
 /// `'static`. `physmap` backs the address-space bookkeeping's own
-/// heap-independent record storage; `kvmap` is where the regions are
+/// heap-independent record storage; `kvmap` is where scattered runs are
 /// assembled. `window_pages` is the heap's share of the window — its low
 /// pages, the kthread stack tier holding the rest
 /// (`crate::kstack::install_kernel_stacks`) — so the two can never hand out
@@ -214,6 +185,7 @@ mod tests {
     use tairix_kernel_mem::MAX_ORDER;
     use tairix_kernel_mem::{
         BootMemoryMap, KernelRemap, MemoryClass, MemoryRegion, PhysAddr, RegionKind, SimPhysMap,
+        PAGE_SIZE,
     };
     use tairix_sync::Once;
 
@@ -437,15 +409,19 @@ mod tests {
     }
 
     impl Harness {
-        /// Run one small grow/shrink cycle so the address-space
-        /// bookkeeping's record arena has drawn the frame it keeps for
-        /// reuse. Every frame-accounting assertion is taken against the
-        /// steady state that follows, so the arena's retained frame is not
-        /// mistaken for a leak.
+        /// Assemble and dismantle one page so the address-space bookkeeping's
+        /// record arena has drawn the frame it keeps for reuse. Every
+        /// frame-accounting assertion is taken against the steady state that
+        /// follows, so the arena's retained frame is not mistaken for a leak.
         fn warm(&self) {
-            if let Some((base, len)) = self.source.grow(1) {
-                self.source.shrink(base, len);
+            if let Some(run) = self.source.assemble(1) {
+                self.source.free_pages(run, 1);
             }
+        }
+
+        /// The window page `run` starts at, where it lies in the window.
+        fn window_page(&self, run: NonNull<u8>) -> Option<usize> {
+            self.window.page_index(run.addr().get() as u64)
         }
     }
 
@@ -465,65 +441,47 @@ mod tests {
         }
     }
 
+    /// A run contiguous frames hold is those frames through the direct map:
+    /// exactly as many as it was asked for, no window space, and every one of
+    /// them back when it is freed.
     #[test]
-    fn grows_from_frames_and_shrinks_back() {
+    fn a_run_is_contiguous_frames_and_no_window_space_where_it_can_be() {
         let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
         let free_before = h.frames.free_frames();
-
-        // 128 KiB — the empty bootstrap cannot satisfy it — forcing a grow.
-        let (base, len) = h
-            .source
-            .grow(128 * 1024)
-            .expect("grow satisfied the large request");
-        assert!(len >= 128 * 1024);
-        assert!(
-            h.window.page_index(base.addr() as u64).is_some(),
-            "the region lives in the remap window"
-        );
-        assert!(
-            h.frames.free_frames() < free_before,
-            "growth drew frames from the allocator"
-        );
-
-        h.source.shrink(base, len);
-        assert_eq!(
-            h.frames.free_frames(),
-            free_before,
-            "shrink returned every drawn frame"
-        );
+        for pages in [1, 2, 17, 33] {
+            let run = h.source.alloc_pages(pages).expect("a run");
+            assert_eq!(h.frames.free_frames(), free_before - pages);
+            assert_eq!(run.addr().get() % PAGE_SIZE, 0);
+            assert_eq!(h.window_page(run), None, "never carved out of the window");
+            fill_and_check(run, pages);
+            h.source.free_pages(run, pages);
+            assert_eq!(h.frames.free_frames(), free_before, "{pages} pages");
+        }
+        let run = h.source.assemble(1).expect("a page");
+        assert_eq!(h.window_page(run), Some(0), "no slot was taken by those");
+        h.source.free_pages(run, 1);
     }
 
-    /// The pointer `grow` hands back addresses the run it mapped: the heap
-    /// receives this region as its own memory and writes allocation headers
-    /// straight into it, so a pointer that named anything else — or that
-    /// carried no provenance for these bytes — would corrupt the free-list
-    /// algebra silently.
-    #[test]
-    fn a_grown_region_is_writable_through_the_pointer_it_was_handed() {
-        let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        let (base, len) = h.source.grow(4 * PAGE_SIZE).expect("grows");
-
-        // SAFETY: the source mapped `len` bytes at `base` and the region is
-        // this test's until the `shrink` below returns it.
-        let region = unsafe { core::slice::from_raw_parts_mut(base, len) };
-        region.fill(0xA5);
-        region[0] = 0x5A;
-        region[len - 1] = 0x5A;
-        assert_eq!(region[0], 0x5A);
-        assert_eq!(region[len - 1], 0x5A);
-        assert!(
-            region[1..len - 1].iter().all(|byte| *byte == 0xA5),
-            "the region's interior held the pattern written through it"
-        );
-
-        h.source.shrink(base, len);
+    /// Write `pages` pages at `run` through the pointer it was handed out as,
+    /// and read them back: the heap writes its headers straight into them, so
+    /// a pointer naming anything else, or carrying no provenance for these
+    /// bytes, would corrupt the free-list algebra silently.
+    fn fill_and_check(run: NonNull<u8>, pages: usize) {
+        // SAFETY: the run is `pages` pages and this test's until it is freed.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(run.as_ptr(), pages * PAGE_SIZE) };
+        bytes.fill(0xA5);
+        bytes[0] = 0x5A;
+        let last = bytes.len() - 1;
+        bytes[last] = 0x5A;
+        assert_eq!((bytes[0], bytes[last]), (0x5A, 0x5A));
+        assert!(bytes[1..last].iter().all(|&byte| byte == 0xA5));
     }
 
     #[test]
-    fn grows_across_a_fragmented_pool_with_no_large_contiguous_block() {
+    fn a_fragmented_pool_with_no_contiguous_run_is_assembled_from() {
         // Enough RAM that the request also exceeds one `MAX_ORDER` block,
         // so this covers the headline regression: a fragmented pool *and* a
-        // region larger than the largest contiguous draw.
+        // run longer than the largest contiguous draw.
         let block_pages = LARGE_RUN_PAGES;
         let h = harness!(0x100_0000, block_pages + block_pages / 2, 2 * block_pages);
         fragment_pool(h.frames);
@@ -535,80 +493,49 @@ mod tests {
 
         let pages = block_pages + 1;
         assert!(pages <= free_before, "the pool has the frames in total");
-        let (base, len) = h
-            .source
-            .grow(pages * PAGE_SIZE)
-            .expect("growth served the request from a fragmented pool");
-        assert_eq!(len, pages * PAGE_SIZE);
+        let run = h.source.alloc_pages(pages).expect("assembled");
+        let base = run.addr().get() as u64;
+        assert!(h.window_page(run).is_some(), "in the window");
+        assert_eq!(h.frames.free_frames(), free_before - pages, "exactly");
 
-        // Every page of the region is backed by a distinct frame.
-        let mut seen = Vec::with_capacity(pages);
-        for index in 0..pages {
-            let vaddr = base.addr() as u64 + (index * PAGE_SIZE) as u64;
-            seen.push(
+        // Every page of the run is backed by a distinct frame.
+        let mut seen: Vec<_> = (0..pages)
+            .map(|index| {
                 h.source
                     .kvmap
-                    .translate(vaddr)
-                    .expect("every page of the region is mapped"),
-            );
-        }
-        let mut sorted = seen.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), pages, "no frame backs two pages");
+                    .translate(base + (index * PAGE_SIZE) as u64)
+                    .expect("every page of the run is mapped")
+            })
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), pages, "no frame backs two pages");
 
-        h.source.shrink(base, len);
-        assert_eq!(
-            h.frames.free_frames(),
-            free_before,
-            "shrink returned every frame the assembled region held"
-        );
+        h.source.free_pages(run, pages);
+        assert_eq!(h.frames.free_frames(), free_before, "every frame came back");
     }
 
     #[test]
-    fn grows_for_an_allocation_spanning_several_max_order_blocks() {
+    fn an_assembled_run_is_writable_through_the_pointer_it_was_handed() {
+        let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
+        let run = h.source.assemble(4).expect("assembled");
+        fill_and_check(run, 4);
+        h.source.free_pages(run, 4);
+    }
+
+    #[test]
+    fn a_run_may_span_several_max_order_blocks() {
         let block_pages = LARGE_RUN_PAGES;
         let pages = 2 * block_pages + 3;
         let h = harness!(0x100_0000, pages + 512, 4 * block_pages);
         let free_before = h.frames.free_frames();
-
-        let (base, len) = h
+        let run = h
             .source
-            .grow(pages * PAGE_SIZE)
-            .expect("growth is not capped at one contiguous block");
-        assert_eq!(len, pages * PAGE_SIZE);
-        assert!(h.frames.free_frames() < free_before, "growth drew frames");
-
-        h.source.shrink(base, len);
-        assert_eq!(
-            h.frames.free_frames(),
-            free_before,
-            "shrink returned every drawn frame"
-        );
-    }
-
-    #[test]
-    fn a_grown_region_wastes_less_than_one_page() {
-        let h = harness!(0x10_0000, 2048, ROOMY_WINDOW_PAGES);
-        // A request a page-exact draw serves with under a page of slack but
-        // a power-of-two granule would nearly double.
-        let min_len = 33 * PAGE_SIZE + 1;
-        let (base, len) = h.source.grow(min_len).expect("grows");
-        assert!(len >= min_len);
-        assert!(
-            len - min_len < PAGE_SIZE,
-            "waste of {} bytes must be under one page",
-            len - min_len
-        );
-        h.source.shrink(base, len);
-    }
-
-    #[test]
-    fn a_small_request_still_draws_the_amortised_granule() {
-        let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        let (base, len) = h.source.grow(1).expect("grows");
-        assert_eq!(len, MIN_GROW_PAGES * PAGE_SIZE);
-        h.source.shrink(base, len);
+            .alloc_pages(pages)
+            .expect("not capped at one contiguous block");
+        assert_eq!(h.frames.free_frames(), free_before - pages);
+        h.source.free_pages(run, pages);
+        assert_eq!(h.frames.free_frames(), free_before);
     }
 
     #[test]
@@ -617,120 +544,74 @@ mod tests {
         let free_before = h.frames.free_frames();
         // Far more pages than the pool holds: the partial fill must be
         // handed back whole.
-        assert!(h.source.grow(ROOMY_WINDOW_PAGES * PAGE_SIZE).is_none());
+        assert!(h.source.alloc_pages(ROOMY_WINDOW_PAGES).is_none());
         assert_eq!(
             h.frames.free_frames(),
             free_before,
-            "a refused grow returns every frame it drew"
+            "a refused run returns every frame it drew"
         );
         // And the address space is available again from the start.
-        let (base, len) = h.source.grow(PAGE_SIZE).expect("a small grow still fits");
-        assert_eq!(
-            h.window.page_index(base.addr() as u64),
-            Some(0),
-            "the refused reservation was released"
-        );
-        h.source.shrink(base, len);
+        let run = h.source.assemble(1).expect("a page still fits");
+        assert_eq!(h.window_page(run), Some(0), "the reservation was released");
+        h.source.free_pages(run, 1);
     }
 
     #[test]
-    fn a_window_too_small_for_the_granule_fails_closed() {
-        let h = harness!(0x10_0000, 512, MIN_GROW_PAGES - 1);
+    fn a_window_too_small_for_a_run_fails_closed() {
+        let h = harness!(0x10_0000, 512, 4);
+        fragment_pool(h.frames);
         let free_before = h.frames.free_frames();
-        assert!(h.source.grow(1).is_none());
+        assert!(h.source.alloc_pages(5).is_none());
         assert_eq!(h.frames.free_frames(), free_before);
+        let run = h.source.alloc_pages(4).expect("the whole window");
+        h.source.free_pages(run, 4);
     }
 
     #[test]
-    fn shrink_refuses_an_address_the_source_never_handed_out() {
+    fn a_run_the_source_never_handed_out_frees_nothing() {
         let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        let (base, len) = h.source.grow(PAGE_SIZE).expect("grows");
-        let free_after_grow = h.frames.free_frames();
+        let run = h.source.assemble(3).expect("assembled");
+        let free_after = h.frames.free_frames();
 
-        // Outside the window entirely.
-        h.source
-            .shrink(core::ptr::without_provenance_mut(PAGE_SIZE), len);
+        // Outside the window and the direct map both.
+        let mut stranger = 0u8;
+        h.source.free_pages(NonNull::from(&mut stranger), 3);
         // Inside the window but not a run this source reserved.
-        h.source.shrink(base.wrapping_add(len), len);
+        let past = h.window.page_ptr(3).expect("a window page");
+        h.source.free_pages(past, 3);
         // The right base with the wrong extent.
-        h.source.shrink(base, len + PAGE_SIZE);
-        assert_eq!(
-            h.frames.free_frames(),
-            free_after_grow,
-            "no refused shrink freed a frame"
-        );
+        h.source.free_pages(run, 4);
+        assert_eq!(h.frames.free_frames(), free_after, "none freed a frame");
 
-        // The matching shrink still works.
-        h.source.shrink(base, len);
-        assert!(h.frames.free_frames() > free_after_grow);
+        // The matching one still works.
+        h.source.free_pages(run, 3);
+        assert_eq!(h.frames.free_frames(), free_after + 3);
     }
 
     #[test]
     fn a_drained_window_is_reused_rather_than_marched_through() {
         let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        let (first, len) = h.source.grow(PAGE_SIZE).expect("grows");
-        h.source.shrink(first, len);
-        let (second, len2) = h.source.grow(PAGE_SIZE).expect("grows again");
+        let first = h.source.assemble(3).expect("assembled");
+        h.source.free_pages(first, 3);
+        let second = h.source.assemble(3).expect("assembled again");
         assert_eq!(first, second, "the released run was handed out again");
-        h.source.shrink(second, len2);
-    }
-
-    #[test]
-    fn a_slab_page_costs_one_frame_and_no_window_space() {
-        let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        let free_before = h.frames.free_frames();
-
-        let page = h.source.alloc_page().expect("a page");
-        assert_eq!(
-            h.frames.free_frames(),
-            free_before - 1,
-            "a slab page costs exactly one frame"
-        );
-        assert_eq!(
-            page.addr().get() % PAGE_SIZE,
-            0,
-            "a slab page is granule-aligned"
-        );
-        assert!(
-            h.window.page_index(page.addr().get() as u64).is_none(),
-            "a slab page is direct-mapped, never carved out of the remap window"
-        );
-        // The direct map is real storage in this harness, so the page is
-        // genuinely writable.
-        // SAFETY: the source owns the frame until the page is returned.
-        unsafe { core::ptr::write_bytes(page.as_ptr(), 0x5A, PAGE_SIZE) };
-
-        // The window is untouched, so a region still starts at its first slot.
-        let (base, len) = h.source.grow(PAGE_SIZE).expect("grows");
-        assert_eq!(
-            h.window.page_index(base.addr() as u64),
-            Some(0),
-            "the page draw consumed no window slot"
-        );
-        h.source.shrink(base, len);
-
-        h.source.free_page(page);
-        assert_eq!(
-            h.frames.free_frames(),
-            free_before,
-            "the page's frame came back"
-        );
+        h.source.free_pages(second, 3);
     }
 
     #[test]
     fn page_exhaustion_fails_closed_without_leaking() {
         let h = harness!(0x10_0000, 8, ROOMY_WINDOW_PAGES);
         let mut pages = Vec::new();
-        while let Some(page) = h.source.alloc_page() {
+        while let Some(page) = h.source.alloc_pages(1) {
             pages.push(page);
         }
         assert!(!pages.is_empty(), "the pool serves at least one page");
         assert_eq!(h.frames.free_frames(), 0, "the pool is drained");
         // Exhausted: `None`, never a panic.
-        assert!(h.source.alloc_page().is_none());
+        assert!(h.source.alloc_pages(1).is_none());
         let drawn = pages.len();
         for page in pages {
-            h.source.free_page(page);
+            h.source.free_pages(page, 1);
         }
         assert_eq!(
             h.frames.free_frames(),
@@ -741,10 +622,10 @@ mod tests {
 
     /// The invariant the whole design turns on: in production the heap being
     /// grown is the global heap, and its lock is not reentrant, so a single
-    /// allocation from either path deadlocks. It binds the slab tier's page
-    /// supply exactly as it binds region growth: both run under that lock.
+    /// allocation from either path deadlocks, whether the run is contiguous
+    /// frames or assembled ones.
     #[test]
-    fn neither_grow_nor_shrink_allocates_from_the_global_heap() {
+    fn no_draw_or_release_allocates_from_the_global_heap() {
         // Counts this thread's allocations only, so the rest of the test
         // binary cannot perturb the measurement.
         static COUNTER: LiveBytes = LiveBytes::new();
@@ -757,40 +638,20 @@ mod tests {
         // The harness has already warmed the record arena, so the measured
         // window covers steady-state growth.
         opt_in_current_thread(&COUNTER);
-        let grown = h.source.grow((block_pages + 1) * PAGE_SIZE);
-        let after_grow = COUNTER.allocations();
-        if let Some((base, len)) = grown {
-            h.source.shrink(base, len);
-        }
-        let after_shrink = COUNTER.allocations();
+        let served = [1, 9, block_pages + 1].map(|pages| {
+            let run = h.source.alloc_pages(pages);
+            let drawn = COUNTER.allocations();
+            if let Some(run) = run {
+                h.source.free_pages(run, pages);
+            }
+            (run.is_some(), drawn, COUNTER.allocations())
+        });
         opt_out_current_thread();
 
-        assert!(grown.is_some(), "the measured grow succeeded");
-        assert_eq!(after_grow, 0, "grow allocated from the global heap");
-        assert_eq!(after_shrink, 0, "shrink allocated from the global heap");
-    }
-
-    /// The same proof for the slab tier's page supply, which the heap drives
-    /// from inside that very lock every time a size class needs a page.
-    #[test]
-    fn neither_page_draw_nor_page_release_allocates_from_the_global_heap() {
-        static COUNTER: LiveBytes = LiveBytes::new();
-
-        let h = harness!(0x10_0000, 512, ROOMY_WINDOW_PAGES);
-        opt_in_current_thread(&COUNTER);
-        let page = h.source.alloc_page();
-        let after_draw = COUNTER.allocations();
-        if let Some(page) = page {
-            h.source.free_page(page);
-        }
-        let after_release = COUNTER.allocations();
-        opt_out_current_thread();
-
-        assert!(page.is_some(), "the measured draw succeeded");
-        assert_eq!(after_draw, 0, "a page draw allocated from the global heap");
         assert_eq!(
-            after_release, 0,
-            "a page release allocated from the global heap"
+            served,
+            [(true, 0, 0); 3],
+            "(served, after draw, after free)"
         );
     }
 }

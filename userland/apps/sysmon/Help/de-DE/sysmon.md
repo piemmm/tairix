@@ -61,7 +61,9 @@ Verstärkung.
 - **`Pres`** — der Speicherdruck-Balken: eine Anzeige mit fünf Bändern,
   jedes erreichte Band in seiner eigenen Schweregradfarbe gefüllt, gefolgt
   vom Namen des aktuellen Bandes, den Werten frei / Reserve und der
-  Gesamtzahl der Band-Eintritte.
+  Gesamtzahl der Band-Eintritte. Speicher, der einem Programm bereits
+  zugesagt ist, zählt hier nicht als frei; der Wert kann daher kleiner
+  sein als das, was der Balken `Mem` leer lässt.
 - **`Hist`** — der Streifen der Druckband-Historie: ein Glyph je
   Aktualisierung, das älteste links, jedes nach seinem Band eingefärbt —
   `.` normal, `-` gering, `=` mäßig, `#` schwer, `!` kritisch — sodass eine

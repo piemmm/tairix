@@ -587,6 +587,8 @@ pub(crate) struct FlushSpy {
     refuse: bool,
     /// The handle the host installed on this driver, if any.
     pub(crate) host_volume: Option<DriverHandle>,
+    /// What happens elsewhere while its next `flush` waits on the device.
+    pub(crate) meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FlushSpy {
@@ -596,6 +598,7 @@ impl FlushSpy {
             flushes: 0,
             refuse: false,
             host_volume: None,
+            meanwhile: None,
         }
     }
 
@@ -720,6 +723,9 @@ impl FilesystemWrite for FlushSpy {
 
     fn flush(&mut self) -> Result<(), DriverError> {
         self.flushes += 1;
+        if let Some(meanwhile) = self.meanwhile.take() {
+            meanwhile();
+        }
         if self.refuse {
             return Err(DriverError::DeviceFault);
         }

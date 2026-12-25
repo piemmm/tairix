@@ -19,7 +19,10 @@ extern crate alloc;
 #[cfg(freestanding)]
 mod program {
     use alloc::format;
+    use alloc::string::{String, ToString};
     use alloc::sync::Arc;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     use tairix_abi::driver::{DeviceWake, MemoryWindow, RegionCaching};
     use tairix_abi::DriverError;
@@ -32,9 +35,11 @@ mod program {
     use tairix_drv_display_gpu_virtio::{Done, Stream};
     use tairix_drvrt::serve::log_event;
     use tairix_gpu::Device;
+    use tairix_gpucheck::record::differed;
     use tairix_gpucheck::{compare, reference, work};
     use tairix_inline::ArrayVec;
     use tairix_log::{Field, FieldValue, Level};
+    use tairix_rt::LogSink;
     use tairix_spirv::enumerant::Capability;
     use tairix_test_venus_check::{FAILED, PASSED, PASSED_MESSAGE, UNSERVED};
     use tairix_virtio::{SharedMemory, Transport};
@@ -263,7 +268,7 @@ mod program {
             }
             Err(why) => Err(format!("the software device could not be made: {why}")),
         };
-        let agreed = expected.and_then(|expected| {
+        let differences = expected.and_then(|expected| {
             let answered = work(&device).map_err(|refused| format!("refused {refused}"))?;
             if answered.images.is_none() {
                 return Err("the GPU states less than the image work uses".into());
@@ -285,10 +290,14 @@ mod program {
             {
                 return Err(format!("the GPU states less than {} uses", skipped.family));
             }
-            compare(&answered, &expected).map_err(|difference| format!("{difference}"))
+            Ok(compare(&answered, &expected))
         });
-        match agreed {
-            Ok(()) => log_event(
+        let differences: Vec<String> = match differences {
+            Ok(found) => found.iter().map(ToString::to_string).collect(),
+            Err(why) => vec![why],
+        };
+        if differences.is_empty() {
+            return log_event(
                 Level::Info,
                 PASSED,
                 PASSED_MESSAGE,
@@ -296,23 +305,15 @@ mod program {
                     key: "caching",
                     value: FieldValue::UnsignedInt(u64::from(caching as u32)),
                 }],
-            ),
-            Err(why) => log_event(
-                Level::Error,
-                FAILED,
-                "venus check failed",
-                &[
-                    Field {
-                        key: "step",
-                        value: FieldValue::Str("the backend agrees with the software device"),
-                    },
-                    Field {
-                        key: "difference",
-                        value: FieldValue::Str(&why),
-                    },
-                ],
-            ),
+            );
         }
+        for difference in &differences {
+            differed(&LogSink, None, difference);
+        }
+        record(&Failed {
+            step: "the backend agrees with the software device",
+            why: DriverError::DeviceFault,
+        });
     }
 
     /// The check, then the seat's display served for the life of the process.

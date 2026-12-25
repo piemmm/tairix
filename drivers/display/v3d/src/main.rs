@@ -77,6 +77,7 @@ mod program {
                             ResetCause::Unswitched => {
                                 "the kernel would not switch from a domain to end"
                             }
+                            ResetCause::Starved => "the binner asked for memory there is none of",
                         }),
                     }],
                 ),

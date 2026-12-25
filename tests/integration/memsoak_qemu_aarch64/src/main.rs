@@ -4,7 +4,9 @@
 //! account, and prove — with a **numeric** `KernelMemoryStats` comparison on
 //! the live system — that the per-cycle process footprint is exactly
 //! reclaimed (the I2 teardown) and that the `top -d0` refresh shape retains
-//! no kernel memory (the I3 live re-test).
+//! no kernel memory (the I3 live re-test). Then prove that a request for more
+//! than is free is met from what the kernel caches, and that one past all
+//! there is costs the caches nothing (`plans/SMARTRAM.md` SMART2).
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]

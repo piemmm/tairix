@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use tairix_collections::{Key, SlotKey, SlotMap};
 use tairix_inline::ArrayVec;
-use tairix_rt::sync::Condvar;
+use tairix_rt::sync::{Condvar, Mutex};
 use tairix_util::fallible;
 
 use crate::backend::{Backend, Grown, Lease, Need, Plan, Pool};
@@ -368,10 +368,12 @@ fn release(
     }
 }
 
-/// A submission's work, and the charge for the host memory it and its
-/// dispatches' tables keep while it is queued and running.
+/// A submission's work, the charge for the host memory it keeps while it is
+/// queued and running, and the charge for what running it makes, which a
+/// device keeping some of that past it takes that part of.
 pub(crate) struct Work<B: Backend> {
     pub(crate) ops: Vec<Op<B>>,
+    pub(crate) run: Mutex<Charge>,
     _charge: Charge,
 }
 
@@ -393,18 +395,12 @@ pub(crate) struct Job<B: Backend> {
 }
 
 /// The host bytes a job keeps queued, its `points` waited for and signalled
-/// among them, and what its run makes on a device whose pool is `pool`. Its
-/// own entry and its signals' are the room of the tables and queues they
-/// join.
-fn job_bytes<B: Backend>(
-    pool: &B::Pool,
-    ops: &Vec<Op<B>>,
-    (waits, signals): (&Points, &Points),
-) -> u64 {
+/// among them. Its own entry and its signals' are the room of the tables and
+/// queues they join.
+fn job_bytes<B: Backend>(ops: &Vec<Op<B>>, (waits, signals): (&Points, &Points)) -> u64 {
     ops.iter()
         .map(Op::held_bytes)
         .chain([
-            B::run_bytes(pool, ops),
             shared_bytes::<Work<B>>(),
             fallible::held(ops),
             fallible::held(waits),
@@ -1437,14 +1433,16 @@ impl<B: Backend> Model<B> {
             .map_err(exhausted)?;
         signals.extend_from_slice(request.signals);
         signals.push(fence);
-        let bytes = job_bytes(&self.pool, resolved, (&waits, &signals));
+        let run = B::run_bytes(&self.pool, &context.device, resolved);
+        let bytes = job_bytes(resolved, (&waits, &signals)).saturating_add(run);
         // Before its work leaves `resolved`, so placing it is never refused.
         self.make_job_room(key, request.queue, &signals, bytes)?;
-        let charge = self.host_charge(key, bytes)?;
+        let mut charge = self.host_charge(key, bytes)?;
         let job = Job {
             queue: request.queue,
             ops: crate::shared(Work {
                 ops: core::mem::take(resolved),
+                run: Mutex::new(charge.split(run)),
                 _charge: charge,
             })?,
             waits,
@@ -1662,6 +1660,13 @@ impl<B: Backend> Model<B> {
         context.release(&job.signals, |gone| tell(Some(gone)));
         self.list_ready(id.context);
         woken
+    }
+
+    /// Whether job `id`'s context has no other queued or running.
+    pub(crate) fn alone(&self, id: JobId) -> bool {
+        self.contexts
+            .get(id.context)
+            .is_some_and(|context| context.jobs.len() == 1 && context.jobs.contains_key(id.job))
     }
 
     /// When the soonest running job's deadline falls, where the backend's

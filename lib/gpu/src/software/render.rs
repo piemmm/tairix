@@ -54,6 +54,16 @@ pub(super) struct Area {
 }
 
 impl Area {
+    /// The pixels of `rect`.
+    const fn of(rect: &crate::pass::Rect) -> Self {
+        Self {
+            x0: rect.x,
+            y0: rect.y,
+            x1: rect.x.saturating_add(rect.width),
+            y1: rect.y.saturating_add(rect.height),
+        }
+    }
+
     /// Whether it and `other` share a pixel.
     pub(super) const fn meets(self, other: Self) -> bool {
         self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
@@ -198,17 +208,11 @@ impl<'v> Frame<'v> {
         {
             side /= 2;
         }
-        let area = pass.area;
         Some(Self {
             targets,
             depth,
             samples,
-            area: Area {
-                x0: area.x,
-                y0: area.y,
-                x1: area.x + area.width,
-                y1: area.y + area.height,
-            },
+            area: Area::of(&pass.area),
             side,
             srgb,
         })
@@ -702,26 +706,10 @@ fn sample_areas(
     port: &crate::pass::Viewport,
     scissor: &crate::pass::Rect,
 ) -> ([Option<Area>; MAX_SAMPLES], Area) {
-    let fenced = Area {
-        x0: scissor.x,
-        y0: scissor.y,
-        x1: scissor.x.saturating_add(scissor.width),
-        y1: scissor.y.saturating_add(scissor.height),
-    }
-    .within(frame.area);
-    let (top, tall) = {
-        let (y, height) = (f64::from(port.y), f64::from(port.height));
-        if height < 0.0 {
-            (y + height, -height)
-        } else {
-            (y, height)
-        }
-    };
+    let fenced = Area::of(scissor).within(frame.area);
     let inside: [Option<Area>; MAX_SAMPLES] = core::array::from_fn(|sample| {
         let (dx, dy) = frame.sample_position(sample);
-        let (x0, x1) = sample_span(f64::from(port.x), f64::from(port.width), dx)?;
-        let (y0, y1) = sample_span(top, tall, dy)?;
-        Area { x0, y0, x1, y1 }.within(fenced?)
+        Area::of(&port.pixels([dx, dy])).within(fenced?)
     });
     let rect = inside
         .iter()
@@ -736,15 +724,6 @@ fn sample_areas(
             y1: 0,
         });
     (inside, rect)
-}
-
-/// The pixels whose sample `offset` into each lies on or past `start` and
-/// short of `start + length`, a primitive's left and top edges kept and its
-/// right and bottom ones not: `None` where there are none.
-fn sample_span(start: f64, length: f64, offset: f64) -> Option<(u32, u32)> {
-    let edge = |at: f64| u32::try_from(mathf::round_i32(mathf::ceil(at - offset)).max(0)).ok();
-    let (low, high) = (edge(start)?, edge(start + length)?);
-    (low < high).then_some((low, high))
 }
 
 /// Draw `draws` into `frame`: a flush of batches at a time set up across the

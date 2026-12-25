@@ -35,8 +35,8 @@ use tairix_abi::{CapabilityId, CapabilityQuery, Errno, SpawnSession};
 use tairix_arch_api::{AddressTag, EnterUser, UserEntry};
 use tairix_caps::CapabilitySet;
 use tairix_kernel_mem::{
-    build_process_image, AddressSpace, AllocError, Frame, FrameAllocator, LiveUserSpace, PageTable,
-    PhysMap, SpaceTlb, SpawnError, UserAddressSpace, UserStack,
+    build_process_image, AddressSpace, AllocError, Frame, FrameAllocator, LiveUserSpace,
+    MemoryClass, PageTable, PhysMap, SpaceTlb, SpawnError, UserAddressSpace, UserStack, PAGE_SIZE,
 };
 use tairix_kernel_sec::PlacementError;
 use tairix_log::{Event, Field, Level, Sink};
@@ -44,6 +44,7 @@ use tairix_util::fmt::format_hex_u64;
 
 use crate::aspace::{AddressSpaceRegistry, StackSpan};
 use crate::audit::AuditEvent;
+use crate::memstats::MemStats;
 use crate::procspace::ProcessSpace;
 
 /// The architecture-specific seam that spawns PID 1 (`init`) into user
@@ -755,6 +756,26 @@ pub fn refuse_build(ctx: &dyn ImageBuildCtx, cause: &'static str) -> Errno {
     refused(ctx.audit(), ctx.frames(), cause)
 }
 
+/// The memory class a spawn image's frames are charged to: the process's own
+/// code, data, bss and stack, copied into fresh frames.
+pub const SPAWN_IMAGE_CLASS: MemoryClass = MemoryClass::UserAnon;
+
+/// A frame for a child's image, drawn through the reserve-gated user path:
+/// a spawn cannot dip into the kernel reserve, nor steal a frame a prior
+/// `mem_map`/stack reservation is guaranteeing, so it fails closed rather
+/// than overcommitting. One the machine is short of is made up from the
+/// caches `stats` lists, so the caller holds no lock; `None` once they cannot.
+#[must_use]
+pub fn image_frame(frames: &FrameAllocator, stats: &MemStats) -> Option<Frame> {
+    stats
+        .relieved(PAGE_SIZE, || {
+            frames
+                .alloc_user(SPAWN_IMAGE_CLASS)
+                .map_err(AllocError::as_errno)
+        })
+        .ok()
+}
+
 /// Build a process image into `space` through `build`, then hand `space` to
 /// `retain` as its process's live address space whatever `build` answered,
 /// and answer what the spawn path admits.
@@ -1319,8 +1340,8 @@ mod tests {
     use tairix_abi::rxe::{LoadHeader, RxePermission, Segment, LOAD_FLAG_PIE};
     use tairix_abi::{ABI_VERSION_CURRENT, LOAD_MAGIC, SYSCALL_TABLE_HASH_LEN};
     use tairix_kernel_mem::{
-        AddressSpace, BootMemoryMap, HostPageTable, LiveSpace, MemoryClass, MemoryRegion, PhysAddr,
-        RegionKind, SimPhysMap, UserStack, VirtAddr, PAGE_SIZE,
+        AddressSpace, BootMemoryMap, HostPageTable, LiveSpace, MemoryRegion, PhysAddr, RegionKind,
+        SimPhysMap, UserStack, VirtAddr,
     };
     use tairix_log::{set_max_level, Level};
 
@@ -1328,6 +1349,21 @@ mod tests {
     use std::boxed::Box;
 
     const TAG: [u8; SYSCALL_TABLE_HASH_LEN] = [0x33; SYSCALL_TABLE_HASH_LEN];
+
+    /// A frame of a program's image is made room for from the kernel's
+    /// caches, and the spawn refused one only once they hold nothing.
+    #[test]
+    fn an_images_frames_are_met_from_the_caches() {
+        use crate::test_cache::{counted_ram, promise_all_but, Hoard};
+        let frames = counted_ram(4096);
+        let stats = MemStats::new();
+        stats.system_pressure(frames);
+        let class = tairix_reclaim::ReclaimClass::CleanFileData;
+        let hoard = Hoard::registered(&stats, class, frames, 100);
+        promise_all_but(frames, 0);
+        let drawn = core::iter::from_fn(|| image_frame(frames, &stats)).count();
+        assert_eq!((drawn, hoard.lock().pages()), (100, 0));
+    }
 
     /// A refused join reads as `NotFound` whatever refused it, so a spawner
     /// learns nothing of a session it cannot reach; every other refusal says

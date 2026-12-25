@@ -1697,6 +1697,11 @@ pub fn request_writeback_reap() {
     WRITEBACK_WAITQ.request_wake();
 }
 
+/// The wait-queue the reclaimer parks on ([`crate::reclaim`]): woken when the
+/// pressure band moves anywhere but to normal. Flagged, as the gauge is
+/// sampled from under the locks of whoever is spending memory.
+pub static RECLAIM_WAITQ: WaitQueue = WaitQueue::new();
+
 /// The wait-queue the IOMMU facility's deferred-free flusher parks on
 /// (`plans/IOMMU.md` IOM20.1): released by the timed sweep when the batch's
 /// window closes, and by [`WaitQueue::wake_by`] when a batch fills or opens
@@ -2247,6 +2252,11 @@ static ALL_QUEUES: &[GlobalQueue] = &[
     GlobalQueue {
         queue: &DEFERRED_FREE_WAITQ,
         timed: true,
+        deferred: true,
+    },
+    GlobalQueue {
+        queue: &RECLAIM_WAITQ,
+        timed: false,
         deferred: true,
     },
     GlobalQueue {

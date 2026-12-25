@@ -229,7 +229,8 @@ reservation: address space with no up-front no-overcommit charge. `LiveSpace`
 records such a region's base, and a release credits back nothing rather than the
 `page_count - resident` a fully-charged `mem_map` region owes — crediting pages
 that were never committed would hand the pool budget it never received and let
-the machine overcommit.
+the machine overcommit. Headroom a growth step took and did not use goes back at
+that step (`LiveUserSpace::uncommit_anonymous`, through `MemMap::grow_down`).
 
 **`kernel/core`:** decision 9's cloneable per-process `ProcessResume` hook and
 `UserThreadEntry`, so no per-arch producer is involved in creating a thread;

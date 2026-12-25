@@ -600,8 +600,8 @@ fn the_resource_panes_carry_both_a_trace_and_a_share_bar() {
         cpu_busy_permille: Some(180),
         memory_pressure: Some(MemoryPressureSample {
             band: 2,
-            used_permille: 530,
-            total_bytes: 16 * 1024 * 1024 * 1024,
+            total_bytes: 16_000_000_000,
+            free_bytes: 7_520_000_000,
         }),
         ..permitted()
     };
@@ -1332,6 +1332,27 @@ fn the_memory_pane_names_every_band_as_the_system_information_api_does() {
     }
 }
 
+/// What is committed and what is available make up the whole: memory promised
+/// to a program counts against what is available before it is touched, while
+/// its frames are still free.
+#[test]
+fn what_is_available_is_what_is_not_committed() {
+    let total = 16 << 30;
+    let sample = Sample {
+        memory_pressure: Some(MemoryPressureSample {
+            band: 0,
+            total_bytes: total,
+            free_bytes: 4 << 30,
+        }),
+        kernel_memory: Some(kernel_memory(total, total / 2, total / 2)),
+        ..permitted()
+    };
+    let report = report_of(&sample);
+    let hero = &device(&report, DeviceId::Memory).hero;
+    assert_eq!(hero.context[0], "75% committed \u{b7} 4.0 GiB available");
+    assert_eq!(hero.value, Reading::measured("12.0 GiB"));
+}
+
 #[test]
 fn the_memory_entry_carries_its_own_committed_share_trace() {
     // Its trace is the memory reading's own history, never the CPU's and
@@ -1341,8 +1362,8 @@ fn the_memory_entry_carries_its_own_committed_share_trace() {
     let sample = Sample {
         memory_pressure: Some(MemoryPressureSample {
             band: 0,
-            used_permille: 530,
             total_bytes: 16_000_000_000,
+            free_bytes: 7_520_000_000,
         }),
         cpu_busy_permille: Some(180),
         ..permitted()
@@ -1381,8 +1402,8 @@ fn rebuilding_a_report_never_advances_a_trace() {
     let sample = Sample {
         memory_pressure: Some(MemoryPressureSample {
             band: 0,
-            used_permille: 530,
             total_bytes: 16_000_000_000,
+            free_bytes: 7_520_000_000,
         }),
         cpu_busy_permille: Some(180),
         net_facts: Some(alloc::vec![iface("eth0")]),

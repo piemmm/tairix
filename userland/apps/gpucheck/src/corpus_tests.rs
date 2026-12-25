@@ -67,6 +67,13 @@ fn the_corpus_runs_every_instruction_the_validator_admits() {
     );
 }
 
+/// Every difference of `answered` from `expected`.
+fn differences(answered: &[Ran], expected: &[Ran]) -> Vec<Difference> {
+    let mut found = Vec::new();
+    compare(answered, expected, &mut found);
+    found
+}
+
 #[test]
 fn every_family_runs_on_the_software_device_and_agrees_with_itself() {
     let device = reference();
@@ -77,7 +84,7 @@ fn every_family_runs_on_the_software_device_and_agrees_with_itself() {
         assert!(!ran.outputs.is_empty(), "{} writes", ran.family);
     }
     let again = run(&device).expect("the corpus runs again");
-    assert_eq!(compare(&again, &answered), Ok(()));
+    assert_eq!(differences(&again, &answered), []);
     assert_eq!(
         again, answered,
         "the software device answers alike each time"
@@ -172,13 +179,13 @@ fn every_invocation_of_every_workgroup_reads_its_neighbour_s_word_across_the_bar
             let theirs = 3 * (lanes + (1 % lanes)) + 1;
             answered[place].left.as_mut().expect("ran")[first as usize] = theirs;
             assert_eq!(
-                compare(&answered, &expected),
-                Err(Difference::Corpus {
+                differences(&answered, &expected),
+                [Difference::Corpus {
                     family: ran.family,
                     case: "ControlBarrier",
                     device: theirs,
                     reference: left[first as usize],
-                }),
+                }],
                 "{}",
                 ran.family
             );
@@ -302,24 +309,24 @@ fn a_word_past_what_it_is_held_to_is_the_difference_named() {
         answered
     };
     assert_eq!(
-        compare(&with(word + 3), &expected),
-        Ok(()),
+        differences(&with(word + 3), &expected),
+        [],
         "within its three units"
     );
     assert_eq!(
-        compare(&with(word + 4), &expected),
-        Err(Difference::Corpus {
+        differences(&with(word + 4), &expected),
+        [Difference::Corpus {
             family: expected[family].family,
             case: "FDiv",
             device: word + 4,
             reference: word,
-        })
+        }]
     );
     let mut answered = expected.clone();
     answered[family].left = None;
     assert_eq!(
-        compare(&answered, &expected),
-        Ok(()),
+        differences(&answered, &expected),
+        [],
         "a device not running a family is not held to it"
     );
 }

@@ -56,7 +56,7 @@ pub fn start(ctx: &'static (dyn InitSpawnCtx + Sync), audit: &'static (dyn Sink 
 }
 
 /// Park until the soonest deadline any mounted volume published, or until a
-/// dropped descriptor's pin awaits its release; reap and publish every volume
+/// dropped descriptor's pin awaits its release; publish and reap every volume
 /// that is due, and repeat — for the life of the system.
 ///
 /// The park is registered *before* it is taken, so a deadline published or a

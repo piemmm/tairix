@@ -113,6 +113,54 @@ proptest! {
         }
     }
 
+    /// Runs of any length drawn and freed, whole or in two parts, share no
+    /// frame, cost exactly their length, and leave the pool one block again.
+    #[test]
+    fn runs_share_no_frame_and_merge_back(
+        ops in proptest::collection::vec((any::<u8>(), 1usize..24, any::<u8>()), 1..128),
+    ) {
+        const FRAMES: usize = 128;
+        let mut m = BootMemoryMap::new();
+        m.push(MemoryRegion {
+            start: PhysAddr::new((FRAMES * PAGE_SIZE) as u64),
+            length: (FRAMES * PAGE_SIZE) as u64,
+            kind: RegionKind::Usable,
+        });
+        let a = FrameAllocator::new(&m).unwrap();
+        let mut held: Vec<(Frame, usize)> = Vec::new();
+        let mut taken: HashSet<usize> = HashSet::new();
+        let release = |taken: &mut HashSet<usize>, (run, frames): (Frame, usize), cut: u8| {
+            let first = usize::from(cut) % (frames + 1);
+            for (at, part) in [(0, first), (first, frames - first)] {
+                if part != 0 {
+                    a.free_run(Frame(run.0 + at), part).unwrap();
+                }
+            }
+            for frame in run.0..run.0 + frames {
+                assert!(taken.remove(&frame));
+            }
+        };
+        for (op, frames, cut) in ops {
+            if op % 3 != 0 || held.is_empty() {
+                if let Ok(run) = a.alloc_run(MemoryClass::Kernel, frames) {
+                    for frame in run.0..run.0 + frames {
+                        prop_assert!((FRAMES..2 * FRAMES).contains(&frame));
+                        prop_assert!(taken.insert(frame), "frame {} drawn twice", frame);
+                    }
+                    held.push((run, frames));
+                }
+            } else {
+                let run = held.swap_remove(usize::from(op) % held.len());
+                release(&mut taken, run, cut);
+            }
+            prop_assert_eq!(a.free_frames(), FRAMES - taken.len());
+        }
+        for run in held {
+            release(&mut taken, run, 0);
+        }
+        prop_assert!(a.alloc_order(MemoryClass::Kernel, FRAMES.trailing_zeros()).is_ok());
+    }
+
     /// Mixed-order alloc/free preserves the free-frame total.
     #[test]
     fn mixed_order_alloc_free(orders in proptest::collection::vec(0u32..4u32, 1..32)) {

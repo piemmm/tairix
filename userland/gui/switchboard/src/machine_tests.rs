@@ -195,8 +195,8 @@ fn memory_reads_its_share_its_band_and_where_it_went() {
     let sample = Sample {
         memory_pressure: Some(MemoryPressureSample {
             band: 2,
-            used_permille: 640,
             total_bytes: 16 << 30,
+            free_bytes: (16 << 30) / 1000 * 360,
         }),
         pressure_band: Some(MemoryPressureBand {
             band: 2,
@@ -452,8 +452,8 @@ fn a_projected_report_is_a_frame_the_session_accepts_whole() {
         }],
         memory_pressure: Some(MemoryPressureSample {
             band: 0,
-            used_permille: 100,
             total_bytes: 1 << 30,
+            free_bytes: (1 << 30) / 1000 * 900,
         }),
         kernel_memory: Some(KernelMemoryStats {
             total_bytes: 1 << 30,

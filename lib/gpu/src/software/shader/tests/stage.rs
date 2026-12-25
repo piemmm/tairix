@@ -494,9 +494,10 @@ fn sampling((op, dref, projective): (&str, bool, bool)) -> String {
 #[test]
 fn an_implicit_level_is_the_one_its_quads_derivatives_choose() {
     // Each pixel steps `scale` texels of the first level along each axis, so
-    // the level of detail is the scale's logarithm. Each colour level holds
-    // its own number; each depth level holds a quarter of it, which the
-    // reference 0.4 is no further than from level two on.
+    // the level of detail is the scale's logarithm, and a scale past the last
+    // level's reads the last. Each colour level holds its own number; each
+    // depth level holds a quarter of it, which the reference 0.4 is no
+    // further than from level two on.
     let colour = Levels::new(Format::R32Float, Aspects::COLOR, |level| {
         real(level as usize)
     });
@@ -506,7 +507,13 @@ fn an_implicit_level_is_the_one_its_quads_derivatives_choose() {
     let plain = nearest(None);
     let compared = nearest(Some(CompareOp::LessOrEqual));
     for form @ (op, dref, projective) in SAMPLES {
-        for (scale, level) in [(1.0f32, 0u32), (2.0, 1), (4.0, 2), (8.0, 3)] {
+        for (scale, level, lod) in [
+            (1.0f32, 0u32, 0.0f32),
+            (2.0, 1, 1.0),
+            (4.0, 2, 2.0),
+            (8.0, 3, 3.0),
+            (32.0, 3, 5.0),
+        ] {
             let image = if dref { depth.at() } else { colour.at() };
             let sampler = if dref { &compared } else { &plain };
             let row = [Resolved::ImageSampler(image, sampler)];
@@ -544,7 +551,7 @@ fn an_implicit_level_is_the_one_its_quads_derivatives_choose() {
             }
             if op == "OpImageQueryLod" {
                 for &held in shaded.word(V, 1) {
-                    assert_eq!(word(held), f(real(level as usize)), "{op}'s level");
+                    assert_eq!(word(held), f(lod), "{op}'s level of detail");
                 }
             }
         }

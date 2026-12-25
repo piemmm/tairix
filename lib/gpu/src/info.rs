@@ -406,6 +406,10 @@ pub struct Limits {
     /// The most records one indirect draw reads: one where the device draws
     /// no more.
     pub max_draw_indirect_count: u32,
+    /// The largest index an indexed draw's buffer names a vertex by, a larger
+    /// one naming some other, and one less than the most vertices a draw of no
+    /// indices makes.
+    pub max_draw_index: u32,
 }
 
 /// The fewest bits a filter's weights are taken to: Vulkan's floor.

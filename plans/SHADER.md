@@ -34,7 +34,7 @@ bounds stay fixed), §26.4 (untrusted input is hostile).
 | SH5.2 | The meaning: declarations and scope, types and conversions, the built-in functions, const evaluation, memory layout, attributes and interfaces, statement behaviours, uniformity, and diagnostic filters | done | — |
 | SH5.3 | The module: SPIR-V written through the builder for every declaration, statement and expression, WGSL's arithmetic where SPIR-V leaves it undefined, `discard` as demotion, overrides given at compile time, pointer parameters specialised; every module written admitted | done | — |
 | SH4 | The compile sandbox: the `wgsl` service in `lib/sandbox`, its request/answer protocol, the caller's admission of what it answers, its capability floor, deadline and memory ceiling, and containment on crash | done | — |
-| SH6 | Enforced robustness: one access model on every backend — a buffer bounded by its range, every other memory object by each level an index steps through — and `lib/spirv`'s guard pass, checked, that Venus's lowering runs | done | — |
+| SH6 | Enforced robustness: one access model on every backend — every memory object bounded by each length an index steps through, a buffer by its range besides — and `lib/spirv`'s guard pass, checked, that Venus's lowering runs: accesses clamped, integers answered, a module's promises withdrawn and its outputs started | done | — |
 | SH7 | The verification battery: differential execution over every admitted opcode, fuzz targets, the property models, the hostile corpus, robustness on each backend, and sandbox containment | done | GP8 |
 
 Items are built in ledger order. SH7's harness is written *with* SH1–SH6 rather
@@ -482,23 +482,23 @@ item removes out-of-range indices into legitimate resources.
 
 There is one semantics on every backend, `plans/GPU.md` §1.2's: a read past the
 bound reads zero and a write past it does nothing — a predicated store and a
-select to zero, never a clamp. What *the bound* is depends on the memory:
+select to zero, never a clamp. What *the bound* is:
 
-- **A buffer a binding describes** — storage, uniform, texel — is bounded by
-  the range the binding was given, scalar by scalar, whatever its indexes said:
-  an explicitly laid out byte is that byte on every device.
-- **Every other memory object** — push constants, private, function, workgroup,
-  and the stage interface — is bounded by **each level an index steps
-  through**: an index past its array's, matrix's or vector's length reads
-  zero and writes nothing, even where it would have landed inside the
-  variable. These objects have no laid-out bytes for "inside" to mean.
+- **Each length an index steps through**, in any memory: an index past its
+  array's, matrix's or vector's reads zero and writes nothing, even where it
+  would have landed inside the variable, or the buffer. A buffer's own lengths
+  bound it as any other memory's do because Vulkan answers no index past a
+  length a block declares, whatever robustness its host offers.
+- **The range a binding was given**, scalar by scalar, for the buffer it
+  describes — storage, uniform, texel — besides: an array as long as its buffer
+  has no other bound.
 - **A dynamic component of a value** (`OpVectorExtractDynamic`,
   `OpVectorInsertDynamic`) is bounded by its vector: past it an extraction is
   zero and an insertion changes nothing.
 
 Where the device guarantees it in hardware, that is used: Venus requires the
-host's second robustness level for buffers and images, and Vulkan's
-robustness covers nothing else. Where it does not, the backend's own lowering
+host's second robustness level, which bounds a buffer by its range and an image
+by its view, and nothing else. Where it does not, the backend's own lowering
 runs `lib/spirv`'s guard pass (`Admitted::guarded`): every dynamic index into a
 level it bounds is compared with what it reaches of that level, the access made
 through the index clamped to the last element it reaches, a load's value
@@ -507,16 +507,50 @@ split around it, its merge taking the block's original terminator. A composite
 load before 1.4, whose `OpSelect` takes no composite, is predicated too, and a
 vector before 1.4 is selected by the comparison splatted. A loop header split
 keeps its merge instruction at its head, its body moved to a block of its own,
-so its back edge still returns to it; an `OpPhi` naming a split block names
-its last segment. The pass's output is admitted again, and an independent
-check confirms the guarantee rather than trusting that a pass ran: only that
-check makes a `Guarded` module, and it holds every dynamic index into a bounded
-level, and every dynamic vector component, to be a clamp to the last element
-it reaches. An access proven in range statically — a constant index, which the
-validator already holds within what it reaches — costs nothing. The software
-device implements the same model in its interpreter, so a guarded module and
-its source run alike there. Admission stays device-independent: the validator
-requires nothing of a module for this.
+so its back edge still returns to it; an `OpPhi` naming a split block names its
+last segment, and a sampled image taken past a split is made again there. The
+pass's output is admitted again, and an independent check confirms the guarantee
+rather than trusting that a pass ran: only that check makes a `Guarded` module,
+and it holds every dynamic index into a bounded level, and every dynamic vector
+component, to be a clamp to the last element it reaches. An access proven in
+range statically — a constant index, which the validator already holds within
+what it reaches — costs nothing. The software device implements the same model
+in its interpreter, so a guarded module and its source run alike there.
+Admission stays device-independent: the validator requires nothing of a module
+for this.
+
+**A host is left nothing to assume.** SPIR-V lets a consumer take a module never
+to do what it leaves undefined, so a host's compiler may drop the pass's own
+comparison as decided by an index computed from such, or by a promise the module
+makes of itself. The pass leaves neither, and the check holds a `Guarded` module
+to it:
+
+- **Every integer has one answer.** A division by nought, a remainder of a
+  negative, a shift by its width or more, a bit field past its base, a float
+  past what its integer holds or with no exponent, a pack of what is no number, a
+  clamp whose bounds cross, a shuffle's component of neither vector, a size at a
+  level its image has not, and a gather's offset past what every device takes are
+  written out of operations that answer every operand, as `lib/shaderir`'s IR
+  does, but where the operands are seen never to leave one open.
+- **Nothing is promised.** That an integer never wraps, that a value is uniform
+  or may be computed less exactly, that a loop runs only so often, that a
+  function has no effect, that a pointer is aligned or within its object: each
+  is withdrawn, what only asks — to unroll, to inline — kept. A point said never
+  to be reached returns nought from its function, on every device.
+- **Every output starts at nought**, and a point's size at one, as the fold
+  starts every other variable (§2.2), so none holds what another program left.
+
+Four things stay the host's, none of them a way past a bound. A float
+mathematics does not define is whatever float its arithmetic makes, since no
+module could prevent one; it is held where an integer is made of it. A depth
+order a fragment stage promises (`DepthGreater`) decides only whether a fragment
+breaking it is drawn. Of memory within the bounds, what is read where
+invocations race, or through one binding after a write through another, is as it
+happened to land; past a buffer's range, what an atomic answers, and whether an
+invocation reads back what it wrote there itself, are the host's. And what an
+atomic answers a helper invocation, or a derivative reads where a quad's
+invocations have parted, is what the device held there as it ran, which no
+compiler decides beforehand.
 
 Two readings make the model exact rather than approximate:
 

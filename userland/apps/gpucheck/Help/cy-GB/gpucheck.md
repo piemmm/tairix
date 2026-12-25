@@ -35,7 +35,12 @@ luniadu, mae'r gwaith yn lluniadu siapiau,
 pwyntiau a llinell o liwiau hysbys i mewn i luniau, gan guddio'r hyn
 sydd y tu ôl, gan hepgor siapiau sy'n wynebu i ffwrdd, gan gymysgu
 lliwiau a chadw rhai heb eu cyffwrdd, ac yn casglu pedwar sampl o bob
-picsel yn un. Mae hefyd yn lluniadu o restr yn y cof sy'n enwi'r copi
+picsel yn un.
+Mae'n lluniadu i mewn i lun o bob math y gall y GPU luniadu iddo, gan
+gymysgu lliwiau y tu hwnt i'r hyn y gall pob un ei ddal, ac yn gwirio'r
+pethau eraill y gall rhaglen luniadu eu gwneud: hepgor picseli, gosod eu
+dyfnder, neu orchuddio rhan o un yn unig.
+Mae hefyd yn lluniadu o restr yn y cof sy'n enwi'r copi
 cyntaf o siâp i'w luniadu, y mae'n rhaid i GPU na all wneud hynny ei
 ateb drwy roi'r gorau i'r lluniadu. Wedyn, gofynnir i GPU sy'n rhedeg
 rhaglenni redeg un dros fwy o grwpiau o waith nag y mae'n eu caniatáu, y
@@ -50,20 +55,24 @@ ac yn ateb pob un o'r rhaglenni hynny yn yr un modd. Ni chaiff GPU ei
 farnu ond ar y camau y mae'n dweud y gall eu rhedeg, felly caiff GPU nad
 yw'n rhedeg rhaglenni ei wirio o ran copïo a llenwi yn unig.
 
-Mae'r gorchymyn yn argraffu un llinell ar gyfer pob GPU, gan enwi ei
-nod caledwedd: naill ai bod y GPU yn cytuno, gan enwi unrhyw gam na
-chafodd ei farnu arno, neu'r gwahaniaeth cyntaf a ganfuwyd — y gwaith
-wedi'i wrthod, ac ar ba gam; beit sy'n darllen yn wahanol; ateb gwahanol
-i'r llenwad; gwerth a adawodd rhaglen graffeg yn wahanol; beit o lun
-sy'n darllen yn wahanol; gwerth a ddarllenwyd o lun yn wahanol; sampl
-rhwng tecseli ymhellach oddi wrth sampl y ddyfais feddalwedd nag y mae'r
-GPU yn dweud y gall fod; beit o luniad sy'n darllen
-yn wahanol; ateb gwahanol i'r lluniadu o restr; ateb gwahanol i'r gwaith
-heibio i derfynau'r GPU; neu gyfarwyddyd a roddodd, yn un o'r rhaglenni
-bach, ateb ymhellach oddi wrth ateb y ddyfais feddalwedd nag y mae ei
+Ar gyfer pob GPU, gan enwi ei nod caledwedd, mae'r gorchymyn yn argraffu
+naill ai un llinell yn dweud bod y GPU yn cytuno, gan enwi unrhyw gam na
+chafodd ei farnu arno, neu linell ar gyfer pob rhan o'r gwaith sy'n
+wahanol, gan roi'r gwahaniaeth cyntaf a ganfuwyd ynddi — y gwaith wedi'i
+wrthod, ac ar ba gam; beit sy'n darllen yn wahanol; ateb gwahanol i'r
+llenwad; gwerth a adawodd rhaglen graffeg yn wahanol; beit o lun sy'n
+darllen yn wahanol; gwerth a ddarllenwyd o lun yn wahanol; sampl rhwng
+tecseli ymhellach oddi wrth sampl y ddyfais feddalwedd nag y mae'r GPU
+yn dweud y gall fod; beit o luniad sy'n darllen yn wahanol; ateb
+gwahanol i'r lluniadu o restr; ateb gwahanol i'r gwaith heibio i
+derfynau'r GPU; neu gyfarwyddyd a roddodd, yn un o'r rhaglenni bach,
+ateb ymhellach oddi wrth ateb y ddyfais feddalwedd nag y mae ei
 ddiffiniad yn ei ganiatáu.
 
 Mae `sysinfo gpu` yn rhestru'r GPUau y mae'r gorchymyn yn eu gwirio.
+
+Mae popeth a ddywed am GPU, a pham y stopiodd os gwnaeth, hefyd yn cael
+ei ysgrifennu i log y system, felly gellir copïo canlyniad oddi yno.
 
 Gyda `--present` mae'r gorchymyn yn dangos llun hysbys yn lle hynny:
 cefndir glas, stribed o liwiau, rhes o deils sgwarog ac un deilsen

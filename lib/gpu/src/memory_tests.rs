@@ -90,3 +90,31 @@ fn a_context_s_budget_keeps_room_to_owe_every_heap_and_counts_it() {
         "what the model charges for it is what it holds"
     );
 }
+
+/// An upkeep takes in another's charges, each with the one of its kind, and
+/// gives them back together; another context's it refuses whole.
+#[test]
+fn an_upkeep_takes_in_its_context_s_charges_and_no_other_s() {
+    let (heap, context) = context_on(1 << 20, 64);
+    let of = |allocated, hosted| {
+        let take = |bytes, held| Charge::take(&[&context, &heap], bytes, held).expect("room");
+        let memory = take(allocated, Held::Allocation);
+        Upkeep::of([Some(memory), Some(take(hosted, Held::Host))])
+    };
+    let mut kept = Upkeep::default();
+    kept.absorb(of(4096, 32)).expect("into nothing");
+    kept.absorb(of(8192, 16)).expect("each into its kind");
+    assert_eq!(heap.taken_by(Held::Allocation), 4096 + 8192);
+    assert_eq!(heap.taken_by(Held::Host), 64 + 32 + 16);
+
+    let elsewhere = Arc::new(Budget::new(1 << 20, Error::HeapFull));
+    let stranger = Charge::take(&[&elsewhere, &heap], 512, Held::Allocation).expect("room");
+    let stranger = Upkeep::of([None, Some(stranger)]);
+    assert_eq!(kept.absorb(stranger), Err(Error::Malformed));
+    assert_eq!(elsewhere.taken(), 0, "given back");
+
+    kept.release(4096 + 8192 + 8);
+    assert_eq!(heap.taken(), 64 + 40, "the first kind whole, then the next");
+    kept.release(u64::MAX);
+    assert_eq!((heap.taken(), context.taken()), (64, 0));
+}

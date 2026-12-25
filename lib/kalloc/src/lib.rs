@@ -14,16 +14,15 @@
 //! The heap is *not* capped at a hand-picked constant. It starts on a
 //! small bootstrap region (a `.bss` arena that covers early boot, before a
 //! physical frame allocator exists) and, once the boot path installs a
-//! [`HeapSource`], **grows on demand** by drawing fresh regions from that
-//! source and **shrinks** by handing whole drained regions back. The
-//! production source assembles each region out of several physical chunks
-//! mapped into one virtually contiguous kernel window, so growth is bounded
-//! by total free RAM rather than by the largest physically contiguous block
-//! available; because the frame allocator and that window's bookkeeping are
-//! both heap-independent by construction, growth never re-enters this heap's
-//! own lock.
+//! [`HeapSource`], **grows on demand** by drawing pages from that source and
+//! **shrinks** by handing them back. The production source gives contiguous
+//! frames where there are any and otherwise maps scattered ones into one run
+//! of a kernel window, so growth is bounded by total free RAM rather than by
+//! the largest physically contiguous block available; because the frame
+//! allocator and that window's bookkeeping are both heap-independent by
+//! construction, growth never re-enters this heap's own lock.
 //!
-//! # Two tiers, one allocator
+//! # Three tiers, one allocator
 //!
 //! Requests up to the page granule are served by a **slab** tier: per-size-class
 //! pages, each drawn whole from the page supply, with the free list threaded
@@ -31,10 +30,18 @@
 //! rounding to a block boundary, so a page-sized allocation — the kernel's
 //! dominant traffic, the filesystem cache's chunk being exactly `PAGE_SIZE` —
 //! occupies exactly one frame instead of spilling a header into a second one.
-//! Anything larger goes to the byte-granular tier below.
+//!
+//! A request past a page is **whole pages of its own**, drawn from the source
+//! and given back the moment it is freed. It shares them with nothing, so no
+//! small neighbour outlives it on them: what a cache of large buffers gives up
+//! is memory the machine has again. It costs under a page in rounding, and no
+//! header.
+//!
+//! What is left — the widths no slab class serves, and alignments past a page
+//! — goes to the byte-granular tier below.
 //!
 //! Which tier serves a request is a pure function of its [`Layout`]
-//! (`slab_class`) and nothing else. `dealloc` is handed the allocating layout
+//! (`slab_class`, `is_run`) and nothing else. `dealloc` is handed the allocating layout
 //! by the [`GlobalAlloc`] contract, so both ends route identically with no side
 //! table and no header to consult — and, crucially, routing cannot shift under
 //! an object's feet: were it to depend on installed state, an object allocated
@@ -78,7 +85,10 @@
 //! Each grown region keeps its header separator, and the region list is
 //! doubly linked, so a drained region is unlinked and returned in constant
 //! time. A block that spans its whole region is recognised by its own flags
-//! (first *and* last block of the region) rather than by searching.
+//! (first *and* last block of the region) rather than by searching. One
+//! drained region of the ordinary size is kept back, as the slab keeps one
+//! page per class, so an allocate/free cycle at a region's edge does not draw
+//! and return it each time.
 //!
 //! # Interrupt-safe lock
 //!
@@ -115,6 +125,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use tairix_abi::PAGE_SIZE;
@@ -133,6 +144,8 @@ pub const HEAP_BYTES: usize = 64 * 1024 * 1024;
 /// (about 2.5 MiB at 4K) and that port's 64 KiB secondary-CPU stacks, which
 /// its MMU-off secondary entry needs inside the kernel image, take the rest,
 /// so this caps that port at about 200 cores (`plans/OPEN-DEFECTS.md` D974).
+/// What boot does not use of it goes back to the machine
+/// ([`FreeListAllocator::surrender_tail`]).
 pub const BOOT_HEAP_BYTES: usize = 16 * 1024 * 1024;
 
 /// `N` bytes of page-aligned storage a binary declares as a plain `static`:
@@ -349,11 +362,17 @@ unsafe fn links(block: NonNull<Block>) -> *mut FreeLinks {
 /// rather than a search.
 #[repr(C)]
 struct RegionHeader {
-    /// Total byte length of the chunk, as passed to [`HeapSource::shrink`].
-    total_len: usize,
+    /// The pages it was drawn as, which [`HeapSource::free_pages`] takes back.
+    pages: usize,
     next: Option<NonNull<RegionHeader>>,
     prev: Option<NonNull<RegionHeader>>,
 }
+
+/// The pages a region is drawn as where a request needs fewer (64 KiB), so a
+/// burst of small allocations costs one draw: what the first leaves over serves
+/// the rest. A larger one is never kept back, which bounds what an idle heap
+/// holds.
+const REGION_PAGES: usize = 16;
 
 /// Bytes reserved at the base of a grown region for its [`RegionHeader`],
 /// rounded up to [`ALIGN`] so the usable area that follows stays aligned.
@@ -496,6 +515,34 @@ fn slab_class(layout: Layout) -> Option<usize> {
     Some((want.trailing_zeros() - MIN_CLASS_SHIFT) as usize)
 }
 
+/// Whether `layout` is served as whole pages of its own: it is past a page, and
+/// a page's alignment does for it. As pure a function of the layout as
+/// [`slab_class`].
+fn is_run(layout: Layout) -> bool {
+    layout.size() > PAGE_SIZE && layout.align() <= PAGE_SIZE
+}
+
+/// The pages holding `layout`.
+fn pages_of(layout: Layout) -> usize {
+    layout.size().div_ceil(PAGE_SIZE)
+}
+
+/// A slab page.
+const PAGE: Layout = Layout::new::<Arena<PAGE_SIZE>>();
+
+/// What a byte-tier block for `layout` takes, and what a free block must hold
+/// to have it placed: the same but for an alignment past [`ALIGN`], which may
+/// push the block's start forward, over a front that must itself be a block.
+fn placement(layout: Layout) -> Option<(usize, usize)> {
+    let size = block_size(layout.size())?;
+    let need = if layout.align() > ALIGN {
+        size.checked_add(layout.align())?.checked_add(MIN_BLOCK)?
+    } else {
+        size
+    };
+    Some((size, need))
+}
+
 /// The page holding `obj`: its own pointer stepped back to the granule base.
 ///
 /// Stepping back rather than rebuilding from a masked address is what keeps
@@ -555,24 +602,16 @@ impl SlabClass {
 ///
 /// # Contract
 ///
-/// * [`grow`](Self::grow) returns a chunk of at least `min_len` writable
-///   bytes, aligned to two machine words, owned exclusively by the heap
-///   until it is handed back, or `None` on genuine exhaustion
-///   (deterministic OOM — the heap then returns null from `alloc`, never a
-///   panic).
-/// * [`shrink`](Self::shrink) is only ever called with the exact
-///   `(base, len)` pair a prior `grow` returned, once the heap has drained
-///   every byte of that chunk.
-/// * [`alloc_page`](Self::alloc_page) returns one granule-sized,
-///   granule-aligned writable page for the slab tier, and
-///   [`free_page`](Self::free_page) takes one back. These are deliberately
-///   *not* served out of [`grow`](Self::grow)'s regions: the slab wants a
-///   plain frame the kernel's direct map already addresses, where a region
-///   costs a slot in the remap window's own bookkeeping.
+/// * [`alloc_pages`](Self::alloc_pages) returns that many writable pages in
+///   one run, aligned to a page and owned exclusively by the heap until they
+///   are handed back, or `None` on genuine exhaustion (deterministic OOM — the
+///   heap then returns null from `alloc`, never a panic).
+/// * [`free_pages`](Self::free_pages) is only ever called with the exact run a
+///   prior draw returned, once the heap is done with every byte of it.
 ///
-/// One source supplies both tiers, and it is installed once
+/// One source supplies every tier, and it is installed once
 /// ([`FreeListAllocator::install_source`]) for the life of the binary. That
-/// is what lets the slab tell its two page supplies apart in constant time:
+/// is what lets the heap tell its two page supplies apart in constant time:
 /// before an install it carves pages out of the bootstrap region through the
 /// byte-granular tier, after one it draws them here, and a simple range test
 /// against the bootstrap region decides which way a page goes back.
@@ -584,26 +623,17 @@ impl SlabClass {
 /// the window's own address-space bookkeeping are all heap-independent by
 /// construction.
 pub trait HeapSource: Sync {
-    /// Provide a fresh chunk of at least `min_len` writable bytes, aligned to
-    /// two machine words, or `None` when no more memory can be given (fail
-    /// closed).
-    fn grow(&self, min_len: usize) -> Option<(*mut u8, usize)>;
-
-    /// Return a chunk previously produced by [`grow`](Self::grow), given its
-    /// exact base and length.
-    fn shrink(&self, base: *mut u8, len: usize);
-
-    /// Provide one writable page: exactly [`tairix_abi::PAGE_SIZE`] bytes,
-    /// aligned to that granule, or `None` on genuine exhaustion (fail
-    /// closed).
+    /// Provide `pages` writable pages in one run, or `None` when no more
+    /// memory can be given (fail closed).
     ///
-    /// A page must be returnable: an implementation that cannot recover what
-    /// it handed out returns `None` here rather than leaking it in
-    /// [`free_page`](Self::free_page).
-    fn alloc_page(&self) -> Option<NonNull<u8>>;
+    /// They must be returnable: an implementation that cannot recover what it
+    /// handed out returns `None` here rather than leaking it in
+    /// [`free_pages`](Self::free_pages).
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
 
-    /// Return a page previously produced by [`alloc_page`](Self::alloc_page).
-    fn free_page(&self, page: NonNull<u8>);
+    /// Return the `pages` pages at `base`, as
+    /// [`alloc_pages`](Self::alloc_pages) produced them.
+    fn free_pages(&self, base: NonNull<u8>, pages: usize);
 }
 
 /// The mutable allocator state, reached only through the allocator's
@@ -619,9 +649,13 @@ struct Inner {
     /// mapped grown region — the denominator `remaining` reports against.
     /// Grows and shrinks with the grown regions, never a fixed ceiling.
     capacity: usize,
+    /// Bytes at the allocator's base that are still the bootstrap region.
+    bootstrap: usize,
     /// Head of the doubly-linked list of grown regions (those obtained from
     /// the [`HeapSource`] and returnable to it).
     regions: Option<NonNull<RegionHeader>>,
+    /// The one drained region kept back, as its single free block.
+    spare_region: Option<NonNull<Block>>,
     /// The installed growth source, or `None` before the boot path installs
     /// one (the state in which the heap is capped at its bootstrap region).
     source: Option<&'static dyn HeapSource>,
@@ -647,7 +681,9 @@ impl Inner {
             used: 0,
             peak: 0,
             capacity: 0,
+            bootstrap: 0,
             regions: None,
+            spare_region: None,
             source: None,
             fl_bitmap: 0,
             sl_bitmap: [0; FL_COUNT],
@@ -930,6 +966,7 @@ impl FreeListAllocator {
         }
         inner.initialised = true;
         inner.capacity = self.heap_len;
+        inner.bootstrap = self.heap_len;
         let span = self.heap_len & !FLAG_MASK;
         if span >= MIN_BLOCK {
             // SAFETY: `heap_base` is `ALIGN`-aligned and owns `heap_len`
@@ -961,6 +998,72 @@ impl FreeListAllocator {
         }
         // SAFETY: just written, so non-null and live.
         unsafe { inner.push_free(NonNull::new_unchecked(block)) };
+    }
+
+    /// Where the bootstrap region starts.
+    #[must_use]
+    pub const fn base(&self) -> *mut u8 {
+        self.heap_base
+    }
+
+    /// Give up the unused end of the bootstrap region for good, all but `keep`
+    /// bytes of it: its whole pages, as offsets from [`Self::base`], the
+    /// caller's own from here on. `None` where no page is left over.
+    ///
+    /// A heap that can grow has no more use for them than for any other
+    /// memory, and only outside the heap can the machine use them for anything
+    /// else.
+    #[must_use]
+    pub fn surrender_tail(&self, keep: usize) -> Option<Range<usize>> {
+        self.with_inner(|inner| {
+            // SAFETY: under the lock, per `ensure_init`'s contract.
+            unsafe { self.ensure_init(inner) };
+            // SAFETY: under the lock, the region planted above.
+            unsafe { self.cut_tail(inner, keep) }
+        })
+    }
+
+    /// [`Self::surrender_tail`] over `inner`.
+    ///
+    /// # Safety
+    ///
+    /// Called under the lock, after [`Self::ensure_init`].
+    unsafe fn cut_tail(&self, inner: &mut Inner, keep: usize) -> Option<Range<usize>> {
+        if inner.bootstrap & !FLAG_MASK < MIN_BLOCK {
+            return None;
+        }
+        // `heap_base` is `ALIGN`-aligned by contract, which is
+        // `align_of::<Block>()` or more; the lint cannot see that invariant.
+        #[allow(clippy::cast_ptr_alignment)]
+        let mut last = NonNull::new(self.heap_base)?.cast::<Block>();
+        // SAFETY: the region's first header, then each live header's successor.
+        while let Some(next) = unsafe { Self::next_phys(last) } {
+            last = next;
+        }
+        // SAFETY: `last` is a live header.
+        let (free, size) = unsafe { (last.as_ref().has(FLAG_FREE), last.as_ref().size()) };
+        if !free {
+            return None;
+        }
+        // The front of it stays, so the region still ends in a block.
+        let start = last.addr().get();
+        let cut = align_up(start.checked_add(keep.max(MIN_BLOCK))?, PAGE_SIZE)?;
+        let kept = cut - start;
+        let pages = size.checked_sub(kept)? / PAGE_SIZE;
+        if pages == 0 {
+            return None;
+        }
+        // SAFETY: `last` is free, so it is on its list; `kept` is a size of
+        // its own bytes, `ALIGN`-aligned and at least `MIN_BLOCK`.
+        unsafe {
+            inner.pop_free(last);
+            (*last.as_ptr()).set_size(kept);
+            inner.push_free(last);
+        }
+        let given = cut - self.heap_base.addr();
+        inner.capacity = inner.capacity.saturating_sub(inner.bootstrap - given);
+        inner.bootstrap = given;
+        Some(given..given + pages * PAGE_SIZE)
     }
 
     /// Take and clear the test-only node-reach probe.
@@ -1031,7 +1134,7 @@ impl FreeListAllocator {
     /// Called under the lock with `block` already removed from its free list,
     /// `block.size() >= size`, and `size` `ALIGN`-aligned and at least
     /// [`MIN_BLOCK`].
-    unsafe fn occupy(inner: &mut Inner, block: NonNull<Block>, size: usize) -> *mut u8 {
+    unsafe fn occupy(inner: &mut Inner, block: NonNull<Block>, size: usize) -> NonNull<u8> {
         // SAFETY: `block` is a live, off-list header.
         let total = unsafe { block.as_ref().size() };
         let tail = total - size;
@@ -1068,7 +1171,7 @@ impl FreeListAllocator {
         // SAFETY: `block` is live and now sized to what it keeps.
         unsafe { (*block.as_ptr()).set(FLAG_FREE, false) };
         // SAFETY: the block owns at least `HEADER` bytes before its payload.
-        unsafe { block.as_ptr().cast::<u8>().add(HEADER) }
+        unsafe { block.cast::<u8>().byte_add(HEADER) }
     }
 
     /// Draw a fresh region from the installed source, big enough to host a
@@ -1079,33 +1182,28 @@ impl FreeListAllocator {
     /// Called under the lock.
     unsafe fn grow(inner: &mut Inner, size: usize) -> Option<()> {
         let source = inner.source?;
-        // Draw the class-rounded size, not the raw one, so the planted block
-        // is findable by a search for `size`; plus the region's own header.
-        let rounded = round_up_class(size);
-        let want = rounded.checked_add(REGION_HDR)?;
-        let (base, len) = source.grow(want)?;
-        if base.is_null() || len < want {
-            return None;
-        }
-        let span = (len - REGION_HDR) & !FLAG_MASK;
-        if span < MIN_BLOCK || span < rounded {
-            source.shrink(base, len);
-            return None;
-        }
-        // `base` is `ALIGN`-aligned by the source contract.
-        #[allow(clippy::cast_ptr_alignment)]
+        // The class-rounded size, not the raw one, so the planted block is
+        // findable by a search for `size`; plus the region's own header.
+        let want = round_up_class(size).checked_add(REGION_HDR)?;
+        let least = want.div_ceil(PAGE_SIZE);
+        let ample = least.max(REGION_PAGES);
+        let (base, pages) = match source.alloc_pages(ample) {
+            Some(base) => (base, ample),
+            // A machine too short for that may still hold the request.
+            None if least < ample => (source.alloc_pages(least)?, least),
+            None => return None,
+        };
+        let span = pages * PAGE_SIZE - REGION_HDR;
         let header = base.cast::<RegionHeader>();
-        // SAFETY: the source handed us `len >= REGION_HDR` exclusively-owned
-        // aligned bytes at `base`.
+        // SAFETY: the source handed us whole exclusively-owned pages at `base`,
+        // more than a header.
         unsafe {
             header.write(RegionHeader {
-                total_len: len,
+                pages,
                 next: inner.regions,
                 prev: None,
             });
         }
-        // SAFETY: just written, so non-null and live.
-        let header = unsafe { NonNull::new_unchecked(header) };
         if let Some(old) = inner.regions {
             // SAFETY: `old` is a live region header on the list.
             unsafe { (*old.as_ptr()).prev = Some(header) };
@@ -1114,46 +1212,55 @@ impl FreeListAllocator {
         inner.capacity = inner.capacity.saturating_add(span);
         // SAFETY: the usable area follows the region header, is `ALIGN`-aligned
         // and owns `span >= MIN_BLOCK` bytes no live block overlaps.
-        unsafe { Self::plant_region_block(inner, base.add(REGION_HDR), span) };
+        unsafe { Self::plant_region_block(inner, base.as_ptr().add(REGION_HDR), span) };
         Some(())
     }
 
     /// If the freed, coalesced `block` now spans the whole usable area of a
-    /// *grown* region, unlink it and hand the chunk back to the source — the
-    /// heap shrinks.
+    /// *grown* region, keep the region as the one spare, or hand it back where
+    /// one is kept already or it is larger than [`REGION_PAGES`].
     ///
     /// O(1): a block that spans its region is exactly one that is both the
-    /// region's first and last, so no search is needed, and the region list
-    /// is doubly linked so unlinking is a pair of pointer writes. The
-    /// bootstrap region carries no [`RegionHeader`] and is never returned,
-    /// which is what `heap_base` distinguishes.
+    /// region's first and last, so no search is needed. The bootstrap region
+    /// carries no [`RegionHeader`] and is never returned here.
     ///
     /// # Safety
     ///
     /// Called under the lock, with `block` free and on its list.
-    unsafe fn try_shrink(inner: &mut Inner, heap_base: *mut u8, block: NonNull<Block>) {
+    unsafe fn retain_or_release_region(&self, inner: &mut Inner, block: NonNull<Block>) {
+        // SAFETY: `block` is a live free header.
+        let whole = unsafe { block.as_ref().prev_phys.is_none() && block.as_ref().has(FLAG_LAST) };
+        if !whole || self.in_bootstrap(inner, block.cast()) {
+            return;
+        }
+        // SAFETY: as above.
+        let span = unsafe { block.as_ref().size() };
+        if inner.spare_region.is_none() && span < REGION_PAGES * PAGE_SIZE {
+            inner.spare_region = Some(block);
+            return;
+        }
+        // SAFETY: `block` spans its region, and is not the spare one.
+        unsafe { Self::release_region(inner, block) };
+    }
+
+    /// Unlink the grown region the free `block` spans and give its pages back.
+    ///
+    /// # Safety
+    ///
+    /// Called under the lock, with `block` free, on its list and spanning a
+    /// grown region that is not the kept spare.
+    unsafe fn release_region(inner: &mut Inner, block: NonNull<Block>) {
         let Some(source) = inner.source else {
             return;
         };
         // SAFETY: `block` is a live free header.
-        let b = unsafe { block.as_ref() };
-        if !(b.prev_phys.is_none() && b.has(FLAG_LAST)) {
-            return;
-        }
-        if block.addr().get() == heap_base.addr() {
-            // The bootstrap arena: not the source's, never handed back.
-            return;
-        }
+        let span = unsafe { block.as_ref().size() };
         // SAFETY: a grown region's usable area starts exactly `REGION_HDR`
-        // after its header, and the two were one chunk from the source, so
+        // after its header, and the two were one run from the source, so
         // stepping back reaches that live header inside the same allocation.
         let header = unsafe { block.byte_sub(REGION_HDR).cast::<RegionHeader>() };
         // SAFETY: `header` is live.
-        let RegionHeader {
-            total_len,
-            next,
-            prev,
-        } = unsafe { header.as_ptr().read() };
+        let RegionHeader { pages, next, prev } = unsafe { header.as_ptr().read() };
         #[cfg(test)]
         {
             inner.steps += 1;
@@ -1179,24 +1286,29 @@ impl FreeListAllocator {
             // SAFETY: `n` is a live region header on the list.
             unsafe { (*n.as_ptr()).prev = prev };
         }
-        inner.capacity = inner.capacity.saturating_sub(b.size());
-        source.shrink(header.as_ptr().cast::<u8>(), total_len);
+        inner.capacity = inner.capacity.saturating_sub(span);
+        source.free_pages(header.cast::<u8>(), pages);
     }
 }
 
 unsafe impl GlobalAlloc for FreeListAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with_inner(|inner| {
+        let served = self.with_inner(|inner| {
             // SAFETY: under the lock, per `ensure_init`'s contract.
             unsafe { self.ensure_init(inner) };
-            match slab_class(layout) {
-                // SAFETY: under the lock, and `class` is in range by
-                // construction.
-                Some(class) => unsafe { self.slab_alloc(inner, class) },
-                // SAFETY: under the lock.
-                None => unsafe { self.alloc_bytes(inner, layout.size(), layout.align()) },
+            // SAFETY: under the lock, after `ensure_init`.
+            unsafe {
+                self.serve(inner, layout).or_else(|| {
+                    // What the heap keeps back is the one pool it can reclaim
+                    // before refusing: memory of its own rejoins these free
+                    // lists, and pages of the source's can be drawn again.
+                    self.drop_spares(inner)
+                        .then(|| self.serve(inner, layout))
+                        .flatten()
+                })
             }
-        })
+        });
+        served.map_or(core::ptr::null_mut(), NonNull::as_ptr)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -1208,6 +1320,8 @@ unsafe impl GlobalAlloc for FreeListAllocator {
             // SAFETY: `ptr` came from `slab_alloc` with this same layout, so
             // it is a live object of `class`, and the lock makes it ours.
             Some(class) => unsafe { self.slab_dealloc(inner, class, ptr) },
+            // SAFETY: `ptr` came from `draw_pages` with this same layout.
+            None if is_run(layout) => unsafe { self.release_pages(inner, ptr, layout) },
             // SAFETY: `ptr` came from `alloc_bytes`, so its header sits
             // `HEADER` bytes below it.
             None => unsafe { self.dealloc_bytes(inner, ptr) },
@@ -1215,97 +1329,112 @@ unsafe impl GlobalAlloc for FreeListAllocator {
     }
 }
 
-// --- The byte-granular tier ---------------------------------------------
-
 impl FreeListAllocator {
-    /// Hand out `size` bytes at `align` from the byte-granular tier, or null
-    /// when neither the free lists nor a fresh region can satisfy it.
+    /// `layout` from the tier that serves it, or `None` when that has nothing
+    /// to give.
     ///
     /// # Safety
     ///
     /// Called under the lock, after [`Self::ensure_init`].
-    unsafe fn alloc_bytes(&self, inner: &mut Inner, size: usize, align: usize) -> *mut u8 {
-        let Some(size) = block_size(size) else {
-            return core::ptr::null_mut();
-        };
-        // A payload lands `HEADER` into an `ALIGN`-aligned block, so anything
-        // up to `ALIGN` is already satisfied. A wider alignment may need the
-        // block start pushed forward, and the skipped front must itself be a
-        // representable free block — so ask for the worst case.
-        let over = align > ALIGN;
-        let Some(need) = (if over {
-            size.checked_add(align)
-                .and_then(|s| s.checked_add(MIN_BLOCK))
-        } else {
-            Some(size)
-        }) else {
-            return core::ptr::null_mut();
-        };
-        // SAFETY: under the lock.
-        let mut found = unsafe { Self::find_or_grow(inner, need) };
-        // SAFETY: under the lock.
-        if found.is_none() && unsafe { self.drop_spares(inner) } {
-            // The slab's retained pages are the one pool the heap can reclaim
-            // before refusing: a bootstrap-region page rejoins these very free
-            // lists, and a frame page lets the next grow draw it.
+    unsafe fn serve(&self, inner: &mut Inner, layout: Layout) -> Option<NonNull<u8>> {
+        match slab_class(layout) {
+            // SAFETY: under the lock, and `class` is in range by construction.
+            Some(class) => unsafe { self.slab_alloc(inner, class) },
+            // SAFETY: under the lock, after `ensure_init`.
+            None if is_run(layout) => unsafe { self.draw_pages(inner, layout) },
             // SAFETY: under the lock.
-            found = unsafe { Self::find_or_grow(inner, need) };
+            None => unsafe { Self::alloc_bytes(inner, layout) },
         }
-        let Some(block) = found else {
-            return core::ptr::null_mut();
-        };
-        // SAFETY: `block` is on the free list for a class that fits.
-        unsafe { inner.pop_free(block) };
-        if !over {
-            // SAFETY: off-list free block of at least `size` bytes.
-            return unsafe { Self::occupy(inner, block, size) };
-        }
-        // Push the payload up to the requested alignment, keeping the skipped
-        // front as its own free block. `need` reserved the worst case, so a
-        // stride bump always leaves a whole block.
-        let start = block.addr().get();
-        let Some(mut payload) = start.checked_add(HEADER).and_then(|p| align_up(p, align)) else {
-            // SAFETY: still a valid free block; put it back.
-            unsafe { inner.push_free(block) };
-            return core::ptr::null_mut();
-        };
-        while payload - HEADER - start != 0 && payload - HEADER - start < MIN_BLOCK {
-            payload += align;
-        }
-        let front = payload - HEADER - start;
-        if front == 0 {
-            // SAFETY: off-list free block of at least `size` bytes.
-            return unsafe { Self::occupy(inner, block, size) };
-        }
-        // SAFETY: `block` owns `front + size` or more; split the front off as
-        // its own free block and occupy the remainder.
-        let split = unsafe { Self::split_front(inner, block, front) };
-        // SAFETY: `split` is the off-list tail, at least `size` bytes.
-        unsafe { Self::occupy(inner, split, size) }
     }
+}
 
-    /// The smallest free block that fits `need`, drawing a fresh region from
-    /// the source when none does.
+// --- The byte-granular tier ---------------------------------------------
+
+impl FreeListAllocator {
+    /// Hand out `layout` from the byte-granular tier, drawing a fresh region
+    /// where no free block holds it, or `None` when neither can.
     ///
     /// # Safety
     ///
     /// Called under the lock.
-    unsafe fn find_or_grow(inner: &mut Inner, need: usize) -> Option<NonNull<Block>> {
-        if let Some(block) = inner.find_free(need) {
-            return Some(block);
+    unsafe fn alloc_bytes(inner: &mut Inner, layout: Layout) -> Option<NonNull<u8>> {
+        let (size, need) = placement(layout)?;
+        let block = if let Some(block) = inner.find_free(need) {
+            block
+        } else {
+            // SAFETY: under the lock.
+            unsafe { Self::grow(inner, need) }?;
+            inner.find_free(need)?
+        };
+        if inner.spare_region == Some(block) {
+            inner.spare_region = None;
         }
-        // SAFETY: under the lock.
-        unsafe { Self::grow(inner, need) };
-        inner.find_free(need)
+        // SAFETY: a free block on its list, holding what `placement` asked.
+        Some(unsafe { Self::place(inner, block, size, layout.align()) })
     }
 
-    /// Return a block to the byte-granular tier, coalescing it with its free
-    /// neighbours and handing back a region it drains.
+    /// Hand out `layout` from the bootstrap region, or `None` when the free
+    /// block the lists offer is not one of its own: pages carved out of a
+    /// *grown* region could not be told from the source's when they come back.
     ///
     /// # Safety
     ///
-    /// Called under the lock. `ptr` is a live payload a prior
-    /// [`Self::alloc_bytes`] returned.
+    /// Called under the lock, after [`Self::ensure_init`].
+    unsafe fn alloc_bootstrap(&self, inner: &mut Inner, layout: Layout) -> Option<NonNull<u8>> {
+        let (size, need) = placement(layout)?;
+        let block = inner.find_free(need)?;
+        if !self.in_bootstrap(inner, block.cast()) {
+            return None;
+        }
+        // SAFETY: a free block on its list, holding what `placement` asked.
+        Some(unsafe { Self::place(inner, block, size, layout.align()) })
+    }
+
+    /// Place a `size`-byte block whose payload lies at `align` in the free
+    /// `block`, returning the payload. What is left at either end goes back to
+    /// the lists.
+    ///
+    /// # Safety
+    ///
+    /// Called under the lock with `block` on its free list, and `size` and
+    /// what `block` holds as [`placement`] gave them for `align`.
+    unsafe fn place(
+        inner: &mut Inner,
+        block: NonNull<Block>,
+        size: usize,
+        align: usize,
+    ) -> NonNull<u8> {
+        // SAFETY: `block` is on its free list.
+        unsafe { inner.pop_free(block) };
+        // A payload lands `HEADER` into an `ALIGN`-aligned block, so only a
+        // wider alignment can move it. The skipped front must be a block of its
+        // own, which another stride makes it where it is too short.
+        let start = block.addr().get();
+        let first = start + HEADER;
+        let mut payload = first.next_multiple_of(align.max(ALIGN));
+        while payload != first && payload - first < MIN_BLOCK {
+            payload += align;
+        }
+        if payload == first {
+            // SAFETY: off-list free block of at least `size` bytes.
+            return unsafe { Self::occupy(inner, block, size) };
+        }
+        // SAFETY: `placement` reserved the worst case, so `block` holds the
+        // front and `size` beyond it: split the front off as its own free
+        // block and occupy the remainder.
+        unsafe {
+            let split = Self::split_front(inner, block, payload - first);
+            Self::occupy(inner, split, size)
+        }
+    }
+
+    /// Return a block to the byte-granular tier, coalescing it with its free
+    /// neighbours.
+    ///
+    /// # Safety
+    ///
+    /// Called under the lock. `ptr` is a live payload a prior [`Self::place`]
+    /// returned.
     unsafe fn dealloc_bytes(&self, inner: &mut Inner, ptr: NonNull<u8>) {
         // SAFETY: a live payload's header sits `HEADER` bytes below it,
         // `ALIGN`-aligned.
@@ -1315,7 +1444,7 @@ impl FreeListAllocator {
         unsafe {
             inner.used = inner.used.saturating_sub(block.as_ref().size());
             let merged = Self::free_and_coalesce(inner, block);
-            Self::try_shrink(inner, self.heap_base, merged);
+            self.retain_or_release_region(inner, merged);
         }
     }
 }
@@ -1548,36 +1677,22 @@ unsafe fn init_page(base: NonNull<u8>) -> NonNull<SlabPage> {
 }
 
 impl FreeListAllocator {
-    /// Hand out one object of slab class `class`, or null on genuine
-    /// exhaustion (deterministic OOM, never a panic).
+    /// Hand out one object of slab class `class`, or `None` when no page can
+    /// be drawn for one.
     ///
     /// # Safety
     ///
     /// Called under the lock, after [`Self::ensure_init`], with `class` a
     /// class [`slab_class`] produced.
-    unsafe fn slab_alloc(&self, inner: &mut Inner, class: usize) -> *mut u8 {
-        // SAFETY: under the lock, per this function's own contract.
-        match unsafe { self.slab_alloc_object(inner, class) } {
-            Some(obj) => obj.as_ptr(),
-            None => core::ptr::null_mut(),
-        }
-    }
-
-    /// [`Self::slab_alloc`]'s body, in the fallible form the page supply
-    /// reports in.
-    ///
-    /// # Safety
-    ///
-    /// As [`Self::slab_alloc`].
-    unsafe fn slab_alloc_object(&self, inner: &mut Inner, class: usize) -> Option<NonNull<u8>> {
+    unsafe fn slab_alloc(&self, inner: &mut Inner, class: usize) -> Option<NonNull<u8>> {
         let size = class_size(class);
         if size == PAGE_SIZE {
             // The page *is* the object: no descriptor to plant, no list to
             // keep, and exactly one frame consumed.
             return match inner.slabs[class].spare.take() {
                 Some(page) => Some(page),
-                // SAFETY: under the lock.
-                None => unsafe { self.draw_page(inner) },
+                // SAFETY: under the lock, after `ensure_init`.
+                None => unsafe { self.draw_pages(inner, PAGE) },
             };
         }
         let total = objects_per_page(size);
@@ -1596,7 +1711,7 @@ impl FreeListAllocator {
             // A retained page kept its descriptor, so it is reusable as it is.
             Some(base) => base.cast::<SlabPage>(),
             // SAFETY: under the lock; a freshly drawn page is ours alone.
-            None => unsafe { init_page(self.draw_page(inner)?) },
+            None => unsafe { init_page(self.draw_pages(inner, PAGE)?) },
         };
         // SAFETY: the page is empty, so it has a free slot.
         let obj = unsafe { take_object(page, size) };
@@ -1650,39 +1765,28 @@ impl FreeListAllocator {
         }
     }
 
-    /// Draw one page for the slab tier, or `None` on genuine exhaustion.
+    /// Draw whole pages for `layout`, or `None` on genuine exhaustion.
     ///
-    /// The installed source supplies a plain frame, which the kernel's direct
-    /// map already addresses — no remap-window slot, which is the point.
-    /// Before an install the page is carved out of the bootstrap region
-    /// through the byte-granular tier instead, so the slab serves its classes
-    /// from the first allocation and routing never has to consult what is
-    /// installed.
+    /// Before a source is installed, and where it has none to give, they are
+    /// carved out of the bootstrap region through the byte-granular tier
+    /// instead, so every tier serves from the first allocation and routing
+    /// never has to consult what is installed.
     ///
     /// # Safety
     ///
     /// Called under the lock, after [`Self::ensure_init`].
-    unsafe fn draw_page(&self, inner: &mut Inner) -> Option<NonNull<u8>> {
-        if let Some(source) = inner.source {
-            if let Some(page) = source.alloc_page() {
-                // A frame was never part of the byte tier's space, so it joins
-                // both sides of the ledger and leaves `remaining` unmoved.
-                inner.capacity = inner.capacity.saturating_add(PAGE_SIZE);
-                inner.charge(PAGE_SIZE);
-                return Some(page);
-            }
-            // No frame left; the bootstrap region may still hold a page.
+    unsafe fn draw_pages(&self, inner: &mut Inner, layout: Layout) -> Option<NonNull<u8>> {
+        let pages = pages_of(layout);
+        if let Some(base) = inner.source.and_then(|source| source.alloc_pages(pages)) {
+            // They were never part of the byte tier's space, so they join both
+            // sides of the ledger and leave `remaining` unmoved.
+            let bytes = pages * PAGE_SIZE;
+            inner.capacity = inner.capacity.saturating_add(bytes);
+            inner.charge(bytes);
+            return Some(base);
         }
         // SAFETY: under the lock, after `ensure_init`.
-        let page = NonNull::new(unsafe { self.alloc_bytes(inner, PAGE_SIZE, PAGE_SIZE) })?;
-        if self.in_bootstrap(page) {
-            return Some(page);
-        }
-        // A page carved from a *grown* region could not be told from a frame
-        // when it came back, so it is refused rather than mis-returned.
-        // SAFETY: `page` is the payload this call just obtained.
-        unsafe { self.dealloc_bytes(inner, page) };
-        None
+        unsafe { self.alloc_bootstrap(inner, layout) }
     }
 
     /// Keep `page` as its class's one spare, or give it back when the class
@@ -1697,36 +1801,34 @@ impl FreeListAllocator {
             return;
         }
         // SAFETY: the page is drained and now unreferenced.
-        unsafe { self.release_page(inner, page) };
+        unsafe { self.release_pages(inner, page, PAGE) };
     }
 
-    /// Give `page` back to whichever supply produced it.
+    /// Give the pages [`Self::draw_pages`] drew for `layout` back to whichever
+    /// supply produced them.
     ///
     /// # Safety
     ///
-    /// Called under the lock. `page` is a drained page this allocator drew and
-    /// no longer references.
-    unsafe fn release_page(&self, inner: &mut Inner, page: NonNull<u8>) {
-        if self.in_bootstrap(page) {
-            // SAFETY: a bootstrap-region page is a byte-tier payload.
-            unsafe { self.dealloc_bytes(inner, page) };
+    /// Called under the lock. `base` is what that draw returned, and nothing
+    /// references it any more.
+    unsafe fn release_pages(&self, inner: &mut Inner, base: NonNull<u8>, layout: Layout) {
+        if self.in_bootstrap(inner, base) {
+            // SAFETY: pages of the bootstrap region are a byte-tier payload.
+            unsafe { self.dealloc_bytes(inner, base) };
             return;
         }
-        // Outside the bootstrap region the source produced it, and the source
-        // is set-once, so this is the very source that issued the page.
+        // Outside the bootstrap region the source produced them, and the
+        // source is set-once, so this is the very source that issued them.
         if let Some(source) = inner.source {
-            source.free_page(page);
-            inner.capacity = inner.capacity.saturating_sub(PAGE_SIZE);
-            inner.used = inner.used.saturating_sub(PAGE_SIZE);
+            let pages = pages_of(layout);
+            source.free_pages(base, pages);
+            inner.capacity = inner.capacity.saturating_sub(pages * PAGE_SIZE);
+            inner.used = inner.used.saturating_sub(pages * PAGE_SIZE);
         }
     }
 
-    /// Return every retained spare page to its supply, reporting whether
+    /// Return every retained page and region to its supply, reporting whether
     /// anything came back.
-    ///
-    /// This is the heap's one reclaim step before it refuses an allocation: a
-    /// bootstrap-region spare rejoins the byte tier's free lists directly, and
-    /// a frame spare lets the next region grow draw it.
     ///
     /// # Safety
     ///
@@ -1736,23 +1838,29 @@ impl FreeListAllocator {
         for class in 0..SLAB_CLASSES {
             if let Some(page) = inner.slabs[class].spare.take() {
                 // SAFETY: a spare is a drained page this allocator drew.
-                unsafe { self.release_page(inner, page) };
+                unsafe { self.release_pages(inner, page, PAGE) };
                 released = true;
             }
+        }
+        if let Some(block) = inner.spare_region.take() {
+            // SAFETY: the kept region is whole, or it would not be the spare.
+            unsafe { Self::release_region(inner, block) };
+            released = true;
         }
         released
     }
 
-    /// Whether `ptr` lies inside the fixed bootstrap region.
+    /// Whether `ptr` lies inside the bootstrap region.
     ///
-    /// This is how the slab tells its two page supplies apart, in constant
-    /// time, and it is total: [`Self::draw_page`] keeps no byte-tier page that
-    /// falls outside this range, and a frame can never alias the kernel image
-    /// the bootstrap region lives in.
-    fn in_bootstrap(&self, ptr: NonNull<u8>) -> bool {
-        let base = self.heap_base.addr();
-        let addr = ptr.addr().get();
-        addr >= base && addr - base < self.heap_len
+    /// This is how the heap tells its two page supplies apart, in constant
+    /// time, and it is total: [`Self::alloc_bootstrap`] hands out no pages that
+    /// fall outside this range, and a frame can never alias the kernel image
+    /// the bootstrap region lives in, nor the end of it once that is given up.
+    fn in_bootstrap(&self, inner: &Inner, ptr: NonNull<u8>) -> bool {
+        ptr.addr()
+            .get()
+            .checked_sub(self.heap_base.addr())
+            .is_some_and(|offset| offset < inner.bootstrap)
     }
 }
 

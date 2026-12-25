@@ -19,14 +19,18 @@
 //! `kernel/core` reads the current CPU without naming a concrete port. A call
 //! on a CPU with no published space (a task spawned without one) fails closed
 //! with [`Errno::NotImplemented`] rather than touching another task's memory.
+//!
+//! Every draw of memory for a process that the machine cannot spare is met
+//! from the kernel's caches while they hold any ([`crate::reclaim`]), outside
+//! the space's lock, before it is refused.
 
 use alloc::vec::Vec;
 
 use tairix_abi::{Errno, MapFlags};
 use tairix_kernel_mem::{
     page_count_for, AllocError, AnonError, DmaCustodian, DmaError, Frame, FrameAllocator,
-    FrameBlock, LiveSpaceError, MemoryClass, MmioError, PageTableError, PhysAddr, PhysMap, Retire,
-    SharedMemory, MAX_ORDER, PAGE_SIZE,
+    FrameBlock, LiveSpaceError, LiveUserSpace, MemoryClass, MmioError, PageTableError, PhysAddr,
+    PhysMap, Retire, SharedMemory, MAX_ORDER, PAGE_SIZE,
 };
 use tairix_kernel_sched_api::SchedulerArch;
 
@@ -37,12 +41,14 @@ use crate::devres::{
 use crate::filemap::FileMap;
 use crate::kthread::with_current_live_space;
 use crate::memmap::MemMap;
+use crate::memstats::MemStats;
 
 /// Fold an [`AnonError`] onto a stable [`Errno`]:
 /// allocator exhaustion is [`Errno::OutOfMemory`], a not-mapped range
 /// is [`Errno::NotFound`] (fail closed), a misalignment, an overflow or a
 /// range outside the user address space is [`Errno::OutOfRange`], and a
-/// caller-placed range over held memory is [`Errno::AlreadyExists`].
+/// caller-placed range over held memory, or a page already mapped, is
+/// [`Errno::AlreadyExists`].
 #[must_use]
 pub fn anon_errno(err: AnonError) -> Errno {
     match err {
@@ -52,11 +58,11 @@ pub fn anon_errno(err: AnonError) -> Errno {
         }
         AnonError::OutOfMemory => Errno::OutOfMemory,
         AnonError::NotMapped => Errno::NotFound,
-        AnonError::Overlap => Errno::AlreadyExists,
+        AnonError::Overlap | AnonError::Map(PageTableError::AlreadyMapped) => Errno::AlreadyExists,
         // The platform refused to fence every CPU's instruction fetch.
         AnonError::InstructionFence => Errno::DeviceFault,
-        // `PhysUnmapped`, `Map(_)`, and any future (`#[non_exhaustive]`)
-        // variant fold to the generic bad-address error, failing closed
+        // `PhysUnmapped`, any other `Map(_)`, and any future
+        // (`#[non_exhaustive]`) variant fold to the generic bad-address error, failing closed
         // rather than being silently dropped.
         _ => Errno::BadAddress,
     }
@@ -122,6 +128,35 @@ pub(crate) fn live_errno(err: LiveSpaceError) -> Errno {
     }
 }
 
+/// The bytes `pages` pages hold.
+fn page_bytes(pages: u64) -> usize {
+    usize::try_from(pages)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(PAGE_SIZE)
+}
+
+/// Run `op` on the live space of the process `arch`'s CPU is running.
+fn in_live_space<A: SchedulerArch, T>(
+    arch: &A,
+    op: impl FnOnce(&mut dyn LiveUserSpace) -> Result<T, LiveSpaceError>,
+) -> Result<T, Errno> {
+    with_current_live_space(arch.current_cpu(), op)
+        .ok_or(Errno::NotImplemented)?
+        .map_err(live_errno)
+}
+
+/// [`in_live_space`] for a `draw` of `pages` frames, tried again while the
+/// caches in `stats` can make up what the machine is short of. Making it up
+/// may park the task onto another CPU, so each try reads its own.
+fn drawn_in_live_space<A: SchedulerArch, T>(
+    arch: &A,
+    stats: &MemStats,
+    pages: u64,
+    mut draw: impl FnMut(&mut dyn LiveUserSpace) -> Result<T, LiveSpaceError>,
+) -> Result<T, Errno> {
+    stats.relieved(page_bytes(pages), || in_live_space(arch, &mut draw))
+}
+
 /// The production anonymous-memory producer: maps/unmaps `RW` anonymous
 /// pages in the **calling task's own** live address space (`plans/SPAWN.md`
 /// `SP5b` production form).
@@ -130,6 +165,8 @@ where
     A: SchedulerArch + Send + Sync + 'static,
 {
     arch: &'static A,
+    /// Whose caches make room for a draw the machine cannot spare.
+    stats: &'static MemStats,
 }
 
 impl<A> LiveMemMap<A>
@@ -138,10 +175,10 @@ where
 {
     /// Build the producer over the `'static` arch handle the CPU id is read
     /// from (the boot-leaked `KernelState` arch, exactly as
-    /// [`crate::procwait::KernelProcessWait`]).
+    /// [`crate::procwait::KernelProcessWait`]) and the caches `stats` lists.
     #[must_use]
-    pub const fn new(arch: &'static A) -> Self {
-        Self { arch }
+    pub const fn new(arch: &'static A, stats: &'static MemStats) -> Self {
+        Self { arch, stats }
     }
 }
 
@@ -151,7 +188,6 @@ where
 {
     fn reserve(&self, len: usize, flags: MapFlags, addr_hint: u64) -> Result<u64, Errno> {
         let page_count = page_count_for(len).map_err(anon_errno)?;
-        let cpu = self.arch.current_cpu();
         // Reserve address space only — no frame, no page-table entry. The
         // pages fault in one at a time (`map` below, from the anonymous
         // fault path), so a large `mem_map` never zeroes and commits
@@ -159,66 +195,70 @@ where
         // its own base; a non-`FIXED` request draws a base from this task's
         // own heap window (never a base guessed here that might collide with
         // the image, stack, or a granted device window).
-        if flags.is_fixed() {
-            with_current_live_space(cpu, |space| {
+        drawn_in_live_space(self.arch, self.stats, page_count, |space| {
+            if flags.is_fixed() {
                 space.reserve_anonymous_at(addr_hint, page_count)
-            })
-        } else {
-            with_current_live_space(cpu, |space| space.reserve_anonymous(page_count))
-        }
-        .ok_or(Errno::NotImplemented)?
-        .map_err(live_errno)
+            } else {
+                space.reserve_anonymous(page_count)
+            }
+        })
     }
 
     fn commit(&self, pages: u64) -> Result<(), Errno> {
-        let cpu = self.arch.current_cpu();
         // Reserve physical headroom for `pages` demand-paged pages whose
         // address space already exists (stack growth): commitment only, no
         // placement. Fails closed as a `Result` when the no-overcommit
         // budget cannot admit the growth, so the stack-fault path refuses
         // rather than killing the task on first touch.
-        with_current_live_space(cpu, |space| space.commit_anonymous(pages))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        drawn_in_live_space(self.arch, self.stats, pages, |space| {
+            space.commit_anonymous(pages)
+        })
+    }
+
+    fn uncommit(&self, pages: u64) {
+        // With no live space there was none to take headroom in.
+        let _ = in_live_space(self.arch, |space| {
+            space.uncommit_anonymous(pages);
+            Ok(())
+        });
     }
 
     fn map(&self, len: usize, flags: MapFlags, addr_hint: u64) -> Result<u64, Errno> {
         let page_count = page_count_for(len).map_err(anon_errno)?;
-        let cpu = self.arch.current_cpu();
         // The single-page commit the anonymous and stack fault paths use to
         // back one reserved page with a fresh zeroed `RW|USER` frame. Always
         // `FIXED` (the faulting page's own base); a non-`FIXED` request asks
         // the live space's per-task heap-window allocator to choose a base
         // out of this task's own free user-VA.
-        if flags.is_fixed() {
-            with_current_live_space(cpu, |space| space.map_anonymous(addr_hint, page_count))
-        } else {
-            with_current_live_space(cpu, |space| space.map_anonymous_placed(page_count))
-        }
-        .ok_or(Errno::NotImplemented)?
-        .map_err(live_errno)
+        drawn_in_live_space(self.arch, self.stats, page_count, |space| {
+            if flags.is_fixed() {
+                space.map_anonymous(addr_hint, page_count)
+            } else {
+                space.map_anonymous_placed(page_count)
+            }
+        })
     }
 
     fn map_held(&self, page_va: u64, holds: &dyn Fn() -> bool) -> Result<(), Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| {
-            if !holds() {
-                return Err(Errno::NotFound);
-            }
-            space
-                .map_anonymous(page_va, 1)
-                .map(drop)
-                .map_err(live_errno)
+        self.stats.relieved(PAGE_SIZE, || {
+            with_current_live_space(self.arch.current_cpu(), |space| {
+                if !holds() {
+                    return Err(Errno::NotFound);
+                }
+                space
+                    .map_anonymous(page_va, 1)
+                    .map(drop)
+                    .map_err(live_errno)
+            })
+            .ok_or(Errno::NotImplemented)?
         })
-        .ok_or(Errno::NotImplemented)?
     }
 
     fn unmap(&self, base: u64, len: usize, retire: &mut dyn Retire) -> Result<(), Errno> {
         let page_count = page_count_for(len).map_err(anon_errno)?;
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.unmap_anonymous(base, page_count, retire))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| {
+            space.unmap_anonymous(base, page_count, retire)
+        })
     }
 }
 
@@ -240,32 +280,25 @@ where
 {
     fn reserve(&self, len: u64) -> Result<u64, Errno> {
         let page_count = file_page_count(len)?;
-        let cpu = self.arch.current_cpu();
         // Pure address-space reservation out of this task's own
         // file-mapping window; no frame moves until a fault lands.
-        with_current_live_space(cpu, |space| space.reserve_file_region(page_count))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.reserve_file_region(page_count))
     }
 
     fn map_page(&self, va: u64, contents: &[u8]) -> Result<(), Errno> {
-        let cpu = self.arch.current_cpu();
         // The live space refuses an address outside every reserved file
         // region (`NotFound` after folding), so the fault path can never
         // materialise memory the task did not map.
-        with_current_live_space(cpu, |space| space.map_file_page_at(va, contents))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        drawn_in_live_space(self.arch, self.stats, 1, |space| {
+            space.map_file_page_at(va, contents)
+        })
     }
 
     fn release(&self, base: u64, len: u64, retire: &mut dyn Retire) -> Result<u64, Errno> {
         let page_count = file_page_count(len)?;
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| {
+        in_live_space(self.arch, |space| {
             space.release_file_region(base, page_count, retire)
         })
-        .ok_or(Errno::NotImplemented)?
-        .map_err(live_errno)
     }
 }
 
@@ -297,28 +330,19 @@ where
     A: SchedulerArch + Send + Sync + 'static,
 {
     fn map_window(&self, phys_base: u64, len: usize, kind: MmioMemoryKind) -> Result<u64, Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| match kind {
+        in_live_space(self.arch, |space| match kind {
             MmioMemoryKind::Device => space.map_device_window(phys_base, len),
             MmioMemoryKind::WriteBack => space.map_writeback_window(phys_base, len),
             MmioMemoryKind::WriteCombine => space.map_write_combining_window(phys_base, len),
         })
-        .ok_or(Errno::NotImplemented)?
-        .map_err(live_errno)
     }
 
     fn unmap_window(&self, base: u64) -> Result<u64, Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.unmap_device_window(base))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.unmap_device_window(base))
     }
 
     fn begin_reset(&self) -> Result<(), Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.begin_device_reset())
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.begin_device_reset())
     }
 
     fn end_reset(&self, answered: bool) {
@@ -337,16 +361,19 @@ where
     A: SchedulerArch + Send + Sync + 'static,
 {
     arch: &'static A,
+    /// Whose caches make room for a carve the machine cannot spare.
+    stats: &'static MemStats,
 }
 
 impl<A> LiveDmaAlloc<A>
 where
     A: SchedulerArch + Send + Sync + 'static,
 {
-    /// Build the producer over the `'static` arch handle.
+    /// Build the producer over the `'static` arch handle and the caches
+    /// `stats` lists.
     #[must_use]
-    pub const fn new(arch: &'static A) -> Self {
-        Self { arch }
+    pub const fn new(arch: &'static A, stats: &'static MemStats) -> Self {
+        Self { arch, stats }
     }
 }
 
@@ -360,22 +387,24 @@ where
         addr_limit: u64,
         custodian: DmaCustodian,
     ) -> Result<DmaCarve, Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.alloc_dma(len, addr_limit, custodian))
-            .ok_or(Errno::NotImplemented)?
-            .map(|mapping| DmaCarve {
-                cpu_va: mapping.cpu_va,
-                device_addr: mapping.device_addr,
-                len: mapping.len as u64,
-            })
-            .map_err(live_errno)
+        let pages = (len as u64).div_ceil(PAGE_SIZE as u64);
+        // Untranslated, the carve is one block, which rounds the pages up.
+        let pages = match custodian.translation() {
+            Some(_) => pages,
+            None => pages.checked_next_power_of_two().unwrap_or(pages),
+        };
+        drawn_in_live_space(self.arch, self.stats, pages, |space| {
+            space.alloc_dma(len, addr_limit, custodian)
+        })
+        .map(|mapping| DmaCarve {
+            cpu_va: mapping.cpu_va,
+            device_addr: mapping.device_addr,
+            len: mapping.len as u64,
+        })
     }
 
     fn free(&self, cpu_va: u64, retire: &mut dyn Retire) -> Result<usize, Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.free_dma(cpu_va, retire))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.free_dma(cpu_va, retire))
     }
 }
 
@@ -399,6 +428,8 @@ where
     arch: &'static A,
     frames: &'static FrameAllocator,
     physmap: &'static (dyn PhysMap + Sync),
+    /// Whose caches make room for a region the machine cannot spare.
+    stats: &'static MemStats,
 }
 
 impl<A> LiveSharedMem<A>
@@ -406,7 +437,8 @@ where
     A: SchedulerArch + Send + Sync + 'static,
 {
     /// Build the producer over the `'static` arch handle, the kernel frame
-    /// allocator, and the kernel direct physical map.
+    /// allocator, the kernel direct physical map, and the caches `stats`
+    /// lists.
     ///
     /// `physmap` is the kernel-privileged view of all RAM (identity on
     /// aarch64 / riscv64, higher-half on x86_64); the facility scrubs a
@@ -419,11 +451,13 @@ where
         arch: &'static A,
         frames: &'static FrameAllocator,
         physmap: &'static (dyn PhysMap + Sync),
+        stats: &'static MemStats,
     ) -> Self {
         Self {
             arch,
             frames,
             physmap,
+            stats,
         }
     }
 
@@ -471,10 +505,11 @@ where
         if pages == 0 {
             return Err(Errno::LengthOutOfRange);
         }
-        let blocks = self
-            .frames
-            .alloc_chunks_user(class, pages, ceiling)
-            .map_err(AllocError::as_errno)?;
+        let blocks = self.stats.relieved(page_bytes(pages), || {
+            self.frames
+                .alloc_chunks_user(class, pages, ceiling)
+                .map_err(AllocError::as_errno)
+        })?;
         let mut chunks: Vec<SharedChunk> = Vec::new();
         if chunks.try_reserve_exact(blocks.len()).is_err() {
             self.frames.free_chunks(&blocks);
@@ -537,10 +572,11 @@ where
             .try_reserve_exact(1)
             .map_err(|_| Errno::OutOfMemory)?;
         let ceiling = (limit != 0).then_some(PhysAddr::new(limit));
-        let frame = self
-            .frames
-            .alloc_order_under_user(MemoryClass::Dma, order, ceiling)
-            .map_err(AllocError::as_errno)?;
+        let frame = self.stats.relieved(page_bytes(1 << order), || {
+            self.frames
+                .alloc_order_under_user(MemoryClass::Dma, order, ceiling)
+                .map_err(AllocError::as_errno)
+        })?;
         let chunk = SharedChunk {
             phys_base: frame.start().as_u64(),
             order,
@@ -568,17 +604,11 @@ where
         for c in chunks {
             list.push((c.phys_base, c.pages));
         }
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.map_shared_chunks(&list, memory))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.map_shared_chunks(&list, memory))
     }
 
     fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
-        let cpu = self.arch.current_cpu();
-        with_current_live_space(cpu, |space| space.unmap_shared(base, len))
-            .ok_or(Errno::NotImplemented)?
-            .map_err(live_errno)
+        in_live_space(self.arch, |space| space.unmap_shared(base, len))
     }
 
     fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
@@ -627,6 +657,7 @@ mod tests {
     use crate::kthread::publish_live_space_for_test;
     use crate::procspace::ProcessSpace;
     use crate::test_arch::TestArch;
+    use crate::test_cache::promise_all_but;
     use crate::test_live::{FakeLive, DMA_PHYS, FILE_BASE, FILE_RESIDENT, PLACED_BASE};
 
     /// A window the mapper had no memory to record is reported as want of
@@ -659,6 +690,10 @@ mod tests {
             (AnonError::OutOfMemory, Errno::OutOfMemory),
             (AnonError::NotMapped, Errno::NotFound),
             (AnonError::Overlap, Errno::AlreadyExists),
+            (
+                AnonError::Map(PageTableError::AlreadyMapped),
+                Errno::AlreadyExists,
+            ),
             (AnonError::InstructionFence, Errno::DeviceFault),
             (AnonError::PhysUnmapped, Errno::BadAddress),
         ] {
@@ -688,6 +723,12 @@ mod tests {
     /// producers hold (mirroring the boot-global arch handle).
     fn arch_at(cpu: u32) -> &'static TestArch {
         crate::forever(Box::new(TestArch::on_cpu(cpu)))
+    }
+
+    /// A machine with no caches and no gauge of its memory, so what is refused
+    /// stays refused.
+    fn no_caches() -> &'static MemStats {
+        crate::forever(Box::new(MemStats::new()))
     }
 
     /// Wrap `fake` in the refcounted [`ProcessSpace`]
@@ -741,7 +782,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         let base = 0x4000;
         let got = producer.map(2 * PAGE, MapFlags::FIXED, base);
         assert_eq!(got, Ok(base));
@@ -758,7 +799,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(producer.unmap(0x4000, PAGE, &mut Unpublished), Ok(()));
         // SAFETY: see above.
         let recorded = unsafe { &*ptr };
@@ -771,7 +812,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         // A non-`FIXED` request asks the live space to choose the base; the
         // `addr_hint` is ignored, and the placed base flows back unchanged.
         let got = producer.map(2 * PAGE, MapFlags::empty(), 0xDEAD_0000);
@@ -790,7 +831,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         // A non-`FIXED` `mem_map` reserves address space only (no eager
         // commit); the placed base flows back unchanged.
         let got = MemMap::reserve(&producer, 2 * PAGE, MapFlags::empty(), 0xDEAD_0000);
@@ -809,7 +850,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         let base = 0x4000;
         let got = MemMap::reserve(&producer, 2 * PAGE, MapFlags::FIXED, base);
         assert_eq!(got, Ok(base));
@@ -824,7 +865,7 @@ mod tests {
         let cpu = crate::test_boot::claim_cpu();
         // No live space published on this CPU: a non-`FIXED` placement must
         // also fail closed rather than fabricating a base.
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(
             producer.map(PAGE, MapFlags::empty(), 0),
             Err(Errno::NotImplemented)
@@ -836,11 +877,39 @@ mod tests {
         let cpu = crate::test_boot::claim_cpu();
         // No live space published on this CPU: the producer must not map
         // anything (a task spawned without a retained space).
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(
             producer.map(PAGE, MapFlags::FIXED, 0x4000),
             Err(Errno::NotImplemented)
         );
+    }
+
+    /// A stack grown over a page something else had backed gives that page's
+    /// headroom back, in the space a process really runs in.
+    #[test]
+    fn growth_over_a_page_already_there_leaves_no_headroom_promised() {
+        static POOL: tairix_sync::OnceCell<FrameAllocator> = tairix_sync::OnceCell::new();
+        let space = Arc::new(ProcessSpace::for_test(
+            crate::procspace::host_test_space_over(&POOL, None),
+        ));
+        let frames = POOL.get().ok().flatten().expect("the space draws on it");
+        let cpu = crate::test_boot::claim_cpu();
+        let published = publish_live_space_for_test(cpu, Arc::clone(&space));
+        let base = space
+            .with(|live| live.reserve_anonymous_growable(4))
+            .expect("the window has room");
+        let page = |index: u64| base + index * PAGE as u64;
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
+        let mut told = Vec::new();
+        let mut backed = |page| told.push(page);
+        assert_eq!(producer.grow_down(page(2), 1, &mut backed), Ok(()));
+        assert_eq!(producer.grow_down(base, 4, &mut backed), Ok(()));
+        assert_eq!(told, [page(2), page(3), page(2), page(1), page(0)]);
+        assert_eq!(frames.committed_frames(), 0);
+        // Where no space is published there is none to give it back to.
+        drop(published);
+        producer.uncommit(1);
+        assert_eq!(frames.committed_frames(), 0);
     }
 
     #[test]
@@ -852,7 +921,7 @@ mod tests {
         });
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(
             producer.map(PAGE, MapFlags::FIXED, 0x4000),
             Err(Errno::OutOfMemory)
@@ -865,7 +934,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         // The byte length rounds up to whole pages; the reserved base flows
         // back unchanged.
         assert_eq!(FileMap::reserve(&producer, PAGE as u64 + 1), Ok(FILE_BASE));
@@ -880,7 +949,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(producer.map_page(FILE_BASE, &[7; 12]), Ok(()));
         assert_eq!(
             producer.release(FILE_BASE, 4 * PAGE as u64, &mut Unpublished),
@@ -899,7 +968,7 @@ mod tests {
         // announces the inert interface rather than pretending anything was
         // reserved, backed, or freed. A zero length is refused before the
         // space is even consulted.
-        let producer = LiveMemMap::new(arch_at(cpu));
+        let producer = LiveMemMap::new(arch_at(cpu), no_caches());
         assert_eq!(
             FileMap::reserve(&producer, PAGE as u64),
             Err(Errno::NotImplemented)
@@ -1013,7 +1082,7 @@ mod tests {
         let (fake, ptr) = shared_fake();
         let _guard = publish_live_space_for_test(cpu, fake);
 
-        let producer = LiveDmaAlloc::new(arch_at(cpu));
+        let producer = LiveDmaAlloc::new(arch_at(cpu), no_caches());
         let carve = producer.alloc(2 * PAGE, 0x4000_0000, test_custodian());
         // The CPU VA, the physical-base-as-device-address and the backing
         // length flow back from the live space unchanged.
@@ -1053,7 +1122,7 @@ mod tests {
             cpu,
             Arc::new(ProcessSpace::for_test(crate::procspace::host_test_space!())),
         );
-        let producer = LiveDmaAlloc::new(arch_at(cpu));
+        let producer = LiveDmaAlloc::new(arch_at(cpu), no_caches());
         let custodian = |node| {
             DmaCustodian::untranslated(
                 node,
@@ -1084,7 +1153,7 @@ mod tests {
             tairix_kernel_mem::SimPhysMap::new(PhysAddr::new(64 * PAGE as u64), PAGE),
         ));
         let cpu = crate::test_boot::claim_cpu();
-        let blind = LiveSharedMem::new(arch_at(cpu), frames, elsewhere);
+        let blind = LiveSharedMem::new(arch_at(cpu), frames, elsewhere, no_caches());
         let free = frames.free_frames();
         assert_eq!(blind.alloc_region(3), Err(Errno::BadAddress));
         assert_eq!(
@@ -1102,7 +1171,7 @@ mod tests {
         );
         assert_eq!(frames.free_frames(), free, "nothing drawn stays out");
 
-        let seeing = LiveSharedMem::new(arch_at(cpu), frames, reachable);
+        let seeing = LiveSharedMem::new(arch_at(cpu), frames, reachable, no_caches());
         let chunks = seeing.alloc_region(2).expect("reachable frames");
         blind.free_region(&chunks, SharedMemory::Cacheable);
         assert_eq!(
@@ -1114,13 +1183,132 @@ mod tests {
         assert_eq!(frames.free_frames(), free);
     }
 
+    /// `frames` with a cache registered holding `cached` pages of it, and the
+    /// rest of what it can spare promised away.
+    fn spent_machine(
+        frames: &'static FrameAllocator,
+        cached: usize,
+    ) -> (
+        &'static MemStats,
+        Arc<crate::SleepLock<crate::test_cache::Hoard>>,
+    ) {
+        let stats: &'static MemStats = crate::forever(Box::new(MemStats::new()));
+        stats.system_pressure(frames);
+        let class = tairix_reclaim::ReclaimClass::CleanFileData;
+        let hoard = crate::test_cache::Hoard::registered(stats, class, frames, cached);
+        promise_all_but(frames, 0);
+        (stats, hoard)
+    }
+
+    /// Every draw for a process that the machine cannot spare is met from the
+    /// kernel's caches, and refused only once they hold too little.
+    ///
+    /// Regression: each was refused at once, however much the caches held, so
+    /// a program short of a few pages stayed short for as long as nothing
+    /// happened to use the caches.
+    #[test]
+    fn every_draw_for_a_process_is_met_from_the_caches_before_it_is_refused() {
+        type Draw<'a> = (&'a str, &'a dyn Fn() -> Result<(), Errno>);
+        const PAGES: usize = 100;
+        let frames = crate::test_cache::counted_ram(4096);
+        let (stats, hoard) = spent_machine(frames, 1200);
+        let cpu = crate::test_boot::claim_cpu();
+        let space = FakeLive {
+            machine: Some(frames),
+            ..FakeLive::default()
+        };
+        let _guard = publish_live_space_for_test(cpu, shared_fake_with(space).0);
+        let mem = LiveMemMap::new(arch_at(cpu), stats);
+        let dma = LiveDmaAlloc::new(arch_at(cpu), stats);
+        let (placed, fixed) = (MapFlags::empty(), MapFlags::FIXED);
+        let draws: [Draw<'_>; 8] = [
+            ("reserve", &|| {
+                MemMap::reserve(&mem, PAGES * PAGE, placed, 0).map(drop)
+            }),
+            ("reserve at an address", &|| {
+                MemMap::reserve(&mem, PAGES * PAGE, fixed, 0x4000).map(drop)
+            }),
+            ("stack growth", &|| mem.commit(PAGES as u64)),
+            ("a touched page", &|| mem.map(PAGE, fixed, 0x4000).map(drop)),
+            ("an eager mapping", &|| {
+                mem.map(PAGES * PAGE, placed, 0).map(drop)
+            }),
+            ("a held page", &|| mem.map_held(0x4000, &|| true)),
+            ("a file page", &|| mem.map_page(0x4000, &[7])),
+            ("a device's carve", &|| {
+                dma.alloc(PAGES * PAGE, 0, test_custodian()).map(drop)
+            }),
+        ];
+        for (what, draw) in draws {
+            let held = hoard.lock().pages();
+            assert_eq!(draw(), Ok(()), "{what}");
+            assert!(hoard.lock().pages() < held, "{what} was short of memory");
+            promise_all_but(frames, 0);
+        }
+        let left = hoard.lock().pages();
+        assert!(left > 0);
+        assert_eq!(draws[0].1(), Ok(()));
+        while hoard.lock().pages() > 0 {
+            promise_all_but(frames, 0);
+            assert_eq!(mem.commit(1), Ok(()));
+        }
+        promise_all_but(frames, 0);
+        for (what, draw) in draws {
+            assert_eq!(draw(), Err(Errno::OutOfMemory), "{what}");
+        }
+    }
+
+    /// Shared and device regions the machine cannot spare are met from the
+    /// kernel's caches too, one unbroken block included.
+    #[test]
+    fn a_region_the_machine_cannot_spare_is_met_from_the_caches() {
+        let (frames, physmap) = simulated_ram(1024);
+        let (stats, hoard) = spent_machine(frames, 600);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            stats,
+        );
+        let scattered = DmaBacking::Scattered {
+            output_limit: u64::MAX,
+        };
+        let contiguous = DmaBacking::Contiguous { limit: 0 };
+        for (what, region) in [
+            ("shared", shared.alloc_region(100)),
+            ("scattered", {
+                promise_all_but(frames, 0);
+                shared.alloc_dma_region(100, scattered)
+            }),
+            ("contiguous", {
+                promise_all_but(frames, 0);
+                shared.alloc_dma_region(64, contiguous)
+            }),
+        ] {
+            let pages: u64 = region.expect(what).iter().map(|chunk| chunk.pages).sum();
+            assert!(pages >= 64, "{what}");
+        }
+        assert!(hoard.lock().pages() <= 600 - 264);
+        promise_all_but(frames, 0);
+        assert_eq!(
+            shared.alloc_region(600),
+            Err(Errno::OutOfMemory),
+            "more than the caches hold"
+        );
+    }
+
     /// A region a process asks for is admitted against the kernel's reserve
     /// before a frame is drawn, so no request can take what the kernel keeps.
     #[test]
     fn a_region_is_refused_before_it_could_take_the_kernel_s_reserve() {
         const RAM_PAGES: usize = 256;
         let (frames, physmap) = simulated_ram(RAM_PAGES);
-        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            no_caches(),
+        );
         let reserve = frames.reserve_frames();
         assert!(reserve > 0);
         let free = frames.free_frames();
@@ -1156,7 +1344,12 @@ mod tests {
         use tairix_kernel_mem::MemoryClass;
         let base = PhysAddr::new(SIM_BASE);
         let (frames, physmap) = simulated_ram(64);
-        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            no_caches(),
+        );
         let dma = || frames.snapshot().class[MemoryClass::Dma as usize];
         let free = frames.free_frames();
         // Below what the device's unit can name, though frames above are free.
@@ -1200,7 +1393,12 @@ mod tests {
         const RAM_PAGES: usize = 64;
         let base = PhysAddr::new(SIM_BASE);
         let (frames, physmap) = simulated_ram(RAM_PAGES);
-        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            no_caches(),
+        );
         let ram = physmap
             .translate(base, RAM_PAGES * PAGE)
             .expect("the window");
@@ -1247,7 +1445,12 @@ mod tests {
         // end past it.
         const RAM_PAGES: usize = 17;
         let (frames, physmap) = simulated_ram(RAM_PAGES);
-        let shared = LiveSharedMem::new(arch_at(crate::test_boot::claim_cpu()), frames, physmap);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            no_caches(),
+        );
         let chunks = shared.alloc_region(3).expect("drawn");
         assert_eq!(chunks.len(), 2, "three pages are never one block");
         for chunk in &chunks {
@@ -1270,7 +1473,7 @@ mod tests {
     #[test]
     fn dma_alloc_with_no_published_space_fails_closed() {
         let cpu = crate::test_boot::claim_cpu();
-        let producer = LiveDmaAlloc::new(arch_at(cpu));
+        let producer = LiveDmaAlloc::new(arch_at(cpu), no_caches());
         assert_eq!(
             producer.alloc(PAGE, 0, test_custodian()),
             Err(Errno::NotImplemented)
@@ -1290,7 +1493,7 @@ mod tests {
             });
             let _guard = publish_live_space_for_test(cpu, fake);
 
-            let producer = LiveDmaAlloc::new(arch_at(cpu));
+            let producer = LiveDmaAlloc::new(arch_at(cpu), no_caches());
             assert_eq!(
                 producer.alloc(PAGE, 0x1000, test_custodian()),
                 Err(errno),

@@ -152,7 +152,8 @@ fn a_kernel_reaching_past_every_memory_reads_zeros_and_holds_no_marker() {
     let Outcome::Ran(left) = run(&kernel(PAST), 128) else {
         panic!("ran");
     };
-    let expected: Vec<u32> = (0..128).map(|i| 2 * i).collect();
+    // Its first four words are the list every write past it misses.
+    let expected: Vec<u32> = (0..128).map(|i| if i < 4 { i } else { 2 * i }).collect();
     assert_eq!(left, expected, "every read past what it reaches is zero");
     assert_eq!(marked_at(&left, MARKER), None);
 }

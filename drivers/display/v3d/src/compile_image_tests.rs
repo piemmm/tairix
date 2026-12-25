@@ -17,7 +17,7 @@ use tairix_gpu::{
 use tairix_shaderir::ir::ImageOp;
 use tairix_spirv::Component;
 
-use super::tests::admitted_text;
+use super::tests::{admitted_text, dispatch, lowered};
 use crate::image::ViewWords;
 use crate::layout::{ImageLayout, Shape};
 use crate::model::{run, Memory, Reach, Supply};
@@ -31,7 +31,7 @@ const LIMIT: u32 = 0x30_0000;
 
 /// A descriptor placed in the model's memory: what the dispatch gives the
 /// program for it, and where its words or texels lie.
-struct Placed {
+pub(super) struct Placed {
     address: u32,
     range: u32,
     words: ViewWords,
@@ -230,7 +230,7 @@ fn ran_given(
 
 /// The model's memory and supply for `program` over `given`, as
 /// [`ran_given`] runs it, and where each descriptor lies.
-fn prepared(
+pub(super) fn prepared(
     program: &Program,
     given: &[Vec<Given>],
     push: &[u32],
@@ -284,12 +284,10 @@ fn prepared(
         unnormalized,
         records,
         workgroups: groups,
-        job_batches: 0,
         workgroup_memory: 0x30_0000,
         scratch: 0x38_0000,
         discard: 0x3f_0000,
-        steps: 0,
-        sfu_skew: 0,
+        ..Supply::default()
     };
     (memory, placed, supply)
 }
@@ -409,7 +407,7 @@ fn output(n: usize, fill: u32) -> Vec<Given> {
 
 /// An image of `format` and `dimension`, every level and layer viewed, its
 /// texels each byte a different pattern.
-fn image(
+pub(crate) fn image(
     format: Format,
     dimension: (ImageDimension, ViewDimension),
     extent: [u32; 3],
@@ -540,8 +538,8 @@ fn sampler(filter: Filter, mip: Filter, address: AddressMode) -> SamplerDesc {
     }
 }
 
-/// `image` sampled as a filtered float through `sampler`.
-fn sampled(mut image: GivenImage) -> GivenImage {
+/// `image`, its texels read as filtered floats.
+pub(crate) fn sampled(mut image: GivenImage) -> GivenImage {
     image.sample = SampleType::Float;
     image
 }
@@ -1423,16 +1421,8 @@ OpImageWrite %d %dat %value",
     .concat();
     let text = shader("OpCapability ImageQuery", "%imgs %dsts", decls, &body);
     let module = admitted_text(&text);
-    let entry = module
-        .entry_points()
-        .first()
-        .expect("an entry point")
-        .clone();
-    let specialized = module.specialize(&[]).expect("specialized");
-    let size = specialized.workgroup_size(0).expect("a size");
-    let mut lowered =
-        tairix_shaderir::lower(&module, &entry, &specialized, size, super::lanes(size))
-            .expect("lowered");
+    let setting = dispatch(&module);
+    let (mut lowered, point) = lowered(&module, &setting);
     // A fetch's and a query's handle the register holding the fetch's
     // coordinate, naming descriptor `x % 4` of three; a write's its own,
     // naming `x % 8` of two. A query's coordinate is its handle.
@@ -1448,9 +1438,10 @@ OpImageWrite %d %dat %value",
             _ => fetched,
         };
     }
-    let program = super::compile(lowered).expect("compiled");
+    let program = super::compile(lowered, point, &setting).expect("compiled");
     crate::admit::admit(
         &program,
+        &setting,
         &crate::admit::Layout {
             bindings: &program.bindings,
             max_workgroup_bytes: 1 << 16,
@@ -1957,22 +1948,14 @@ OpDecorate %src Binding 1
 %p = OpAccessChain %pu %out %u0 %x
 OpStore %p %first";
     let module = admitted_text(&shader("", "%src", decls, body));
-    let entry = module
-        .entry_points()
-        .first()
-        .expect("an entry point")
-        .clone();
-    let specialized = module.specialize(&[]).expect("specialized");
-    let size = specialized.workgroup_size(0).expect("a size");
-    let lowered = |coords: u8| {
-        let mut shader =
-            tairix_shaderir::lower(&module, &entry, &specialized, size, super::lanes(size))
-                .expect("lowered");
+    let setting = dispatch(&module);
+    let compiled = |coords: u8| {
+        let (mut shader, point) = lowered(&module, &setting);
         for image in &mut shader.images {
             image.coords = coords;
         }
-        super::compile(shader).map(drop)
+        super::compile(shader, point, &setting).map(drop)
     };
-    assert_eq!(lowered(3), Ok(()));
-    assert_eq!(lowered(2), Err(super::Refusal::Malformed));
+    assert_eq!(compiled(3), Ok(()));
+    assert_eq!(compiled(2), Err(super::Refusal::Malformed));
 }

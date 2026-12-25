@@ -679,4 +679,4 @@ pub(crate) const fn terminates(op: Op) -> bool {
 
 #[cfg(test)]
 #[path = "lower_tests.rs"]
-mod tests;
+pub(crate) mod tests;

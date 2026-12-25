@@ -208,16 +208,17 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     ) -> Result<Self::Compute, Error>;
 
     /// A render pipeline in `context` of `stages`, each agreed with its
-    /// layout and specialized, and the state its draws run through.
+    /// layout and specialized, and the state its draws run through, device
+    /// memory it keeps charged as [`Self::compute`]'s is.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfMemory`] where the device cannot hold it, and
-    /// [`Error::TooLarge`] for a program past what it can carry.
+    /// As [`Self::compute`].
     fn render(
         &self,
         context: &Arc<Self::Context>,
         stages: RenderStages<'_>,
+        keep: Keep<'_>,
     ) -> Result<Self::Render, Error>;
 
     /// Start `job`, answering it with [`Job::finish`] once the device has
@@ -225,9 +226,12 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     /// ready — another job's [`Job::finish`] among them — and never waits.
     fn run(&self, job: Job<Self>);
 
-    /// The host bytes running `commands` makes beyond what they hold, charged
-    /// to the job's context while it is queued and running.
-    fn run_bytes(commands: Commands<'_, Self>) -> u64;
+    /// The bytes running `commands` in `context` makes beyond what they hold
+    /// and what the device keeps for the context already, charged to the
+    /// context while the job is queued and running: what of them the device
+    /// keeps past the job it charges by [`Job::keep`]. Asked under the
+    /// device's lock, as [`Job::alone`] settles what is kept.
+    fn run_bytes(context: &Arc<Self::Context>, commands: Commands<'_, Self>) -> u64;
 
     /// `context` was lost: let it go once the device answers its work.
     fn lost(&self, context: &Arc<Self::Context>);
@@ -407,16 +411,19 @@ impl<H: Hardware> Backend for Driven<H> {
         context: &Arc<H::Context>,
         _: &DeviceInfo,
         plan: &RenderPlan<'_>,
+        keep: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, H::Render>, Error> {
         Ok(Prepared {
-            form: self.hardware.render(context, RenderStages { plan })?,
+            form: self
+                .hardware
+                .render(context, RenderStages { plan }, Keep { charge: &keep })?,
             need: (),
             held: 0,
         })
     }
 
-    fn run_bytes(_: &NoPool, ops: &[Op<Self>]) -> u64 {
-        H::run_bytes(Commands { ops })
+    fn run_bytes(_: &NoPool, context: &Arc<H::Context>, ops: &[Op<Self>]) -> u64 {
+        H::run_bytes(context, Commands { ops })
     }
 
     /// Each ready job is taken under the lock and started without it.
@@ -471,6 +478,45 @@ impl<H: Hardware> Job<H> {
         Commands {
             ops: &self.dispatch.ops.ops,
         }
+    }
+
+    /// The charge for `bytes` of memory the device keeps for its context past
+    /// it: taken out of what running it was charged, as far as that goes, then
+    /// of the context's limit and the device's working heap.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OverLimit`] or [`Error::HeapFull`] where the limit or the heap
+    /// would be passed, and [`Error::Destroyed`] once the device is gone.
+    pub fn keep(&self, bytes: u64) -> Result<Upkeep, Error> {
+        let mut kept = self.dispatch.ops.run.lock().split(bytes);
+        let rest = bytes - kept.bytes();
+        if rest > 0 {
+            let shared = self.device.upgrade().ok_or(Error::Destroyed)?;
+            let more = {
+                let _device = shared.model.lock();
+                kept.alike(rest)?
+            };
+            kept.absorb(more)?;
+        }
+        Ok(Upkeep::of([Some(kept), None]))
+    }
+
+    /// Run `settle` where its context has no other work queued or running,
+    /// none taken in until it has run: what a device keeps for a context's
+    /// work may only then be cut to less than that work was charged against.
+    /// Answers whether it ran, under the device's lock, so it only notes what
+    /// is settled.
+    pub fn alone(&self, settle: impl FnOnce()) -> bool {
+        let Some(shared) = self.device.upgrade() else {
+            return false;
+        };
+        let model = shared.model.lock();
+        let alone = model.alone(self.dispatch.job);
+        if alone {
+            settle();
+        }
+        alone
     }
 
     /// Answer it: run to its end, or ended losing its context for a loss.
@@ -945,6 +991,12 @@ impl<'a> PipelineStage<'a> {
         usize::try_from(first).ok()
     }
 
+    /// Whether it writes storage, images or atomics.
+    #[must_use]
+    pub fn writes_memory(&self) -> bool {
+        crate::render::writes_memory(self.plan.entry)
+    }
+
     /// Its pipeline layout's push constants.
     #[must_use]
     pub fn push_constants(&self) -> PushConstants {
@@ -1285,15 +1337,17 @@ impl<'a, H: Hardware> Sources<'a, H> {
     }
 }
 
-/// How many vertices and instances a draw makes: given, or read from records
-/// as it runs, each of [`DRAW_RECORD_BYTES`](crate::DRAW_RECORD_BYTES) or for
-/// an indexed draw [`INDEXED_DRAW_RECORD_BYTES`](crate::INDEXED_DRAW_RECORD_BYTES).
+/// How many vertices and instances a draw makes: given, and within what the
+/// device draws at once, or read from records as it runs, each of
+/// [`DRAW_RECORD_BYTES`](crate::DRAW_RECORD_BYTES) or for an indexed draw
+/// [`INDEXED_DRAW_RECORD_BYTES`](crate::INDEXED_DRAW_RECORD_BYTES).
 #[derive(Debug)]
 pub enum DrawCount<'a, M> {
     /// Once, as given.
     Direct(DrawCounts),
     /// Once for each record, read as it runs. A record naming a first instance
-    /// on a device stating none loses the context.
+    /// on a device stating none loses the context, as may one making more than
+    /// a draw given its counts makes at once.
     Indirect {
         /// What holds them.
         memory: &'a M,

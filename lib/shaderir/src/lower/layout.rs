@@ -83,8 +83,9 @@ pub(crate) struct Instance {
     /// may.
     pub(crate) private: u32,
     pub(crate) private_end: u32,
-    /// Where its returns go and the register a returned value lands in.
-    pub(crate) returns: Option<(Segment, Option<Reg>)>,
+    /// Where its returns go, and the register a returned value lands in and
+    /// its words.
+    pub(crate) returns: Option<(Segment, Option<(Reg, u32)>)>,
     /// Each block's first run's place once placed, whether it is reserved
     /// until the header that owns it releases it, and how many of the
     /// blocks it waits for are not yet placed.
@@ -454,7 +455,7 @@ impl Lowering<'_> {
         instances: &mut Vec<Instance>,
         function: u32,
         private: u32,
-        returns: Option<(Segment, Option<Reg>)>,
+        returns: Option<(Segment, Option<(Reg, u32)>)>,
     ) -> Result<u32, Fault> {
         self.shape_once(function)?;
         let f = self
@@ -751,7 +752,7 @@ impl Lowering<'_> {
             let reg = self.fresh(words, false)?;
             let id = self.module().result(&instruction).ok_or(Fault::Malformed)?;
             self.define(instances, caller, id, Val::Data { reg, ty: returns })?;
-            Some(reg)
+            Some((reg, words))
         };
         let private = instances
             .get(caller as usize)
@@ -1065,7 +1066,8 @@ impl Lowering<'_> {
                     default: find(default)?,
                 }
             }
-            Op::RETURN | Op::RETURN_VALUE => {
+            // A point its module says no lane reaches returns nought.
+            op @ (Op::RETURN | Op::RETURN_VALUE | Op::UNREACHABLE) => {
                 let returns = instances
                     .get(instance as usize)
                     .ok_or(Fault::Malformed)?
@@ -1074,25 +1076,15 @@ impl Lowering<'_> {
                     None => Term::Exit,
                     Some((after, result)) => {
                         let mut moves = Vec::new();
-                        if let (Some(dst), Op::RETURN_VALUE) = (result, instruction.op()) {
-                            let Val::Data { reg, ty } =
+                        if let Some((to, words)) = result.filter(|&(_, words)| words > 0) {
+                            let from = if op == Op::RETURN_VALUE {
                                 self.value(instances, instance, self.id(&instruction, 0)?)?
-                            else {
-                                return Err(Fault::Malformed);
+                                    .reg()
+                            } else {
+                                self.zeros(words)?
                             };
-                            let words = self.words(ty)?;
-                            if words > 0 {
-                                self.count(Count::Copies, 1)?;
-                                push(
-                                    &mut moves,
-                                    Move {
-                                        from: reg,
-                                        to: dst,
-                                        words,
-                                    },
-                                    1,
-                                )?;
-                            }
+                            self.count(Count::Copies, 1)?;
+                            push(&mut moves, Move { from, to, words }, 1)?;
                         }
                         Term::Branch(Edge {
                             target: after,
@@ -1101,7 +1093,6 @@ impl Lowering<'_> {
                     }
                 }
             }
-            Op::UNREACHABLE => Term::Exit,
             Op::KILL | Op::TERMINATE_INVOCATION => Term::Kill,
             _ => return Err(Fault::Malformed),
         };

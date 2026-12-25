@@ -72,6 +72,7 @@ use tairix_reclaim::{
 };
 
 use crate::cache_control::{CacheClass, CacheControl, CACHE_CONTROL};
+use crate::reclaim::Reclaim;
 
 /// Approximate per-entry bookkeeping cost (the index bucket, the recency
 /// node, the key copy's own allocation, the `Arc` control block) charged on
@@ -471,6 +472,16 @@ impl LaunchCache {
             .iter_lru()
             .map(|(key, _)| key.as_str())
             .collect()
+    }
+}
+
+impl Reclaim for LaunchCache {
+    fn books(&self) -> &CacheAccounting {
+        &self.accounting
+    }
+
+    fn shrink_to(&mut self, _class: ReclaimClass, target: usize) {
+        self.evict_until(target);
     }
 }
 

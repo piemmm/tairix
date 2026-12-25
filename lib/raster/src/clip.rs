@@ -199,6 +199,49 @@ pub struct Mapped {
     pub inverse_w: f64,
 }
 
+impl Mapped {
+    /// The corners, in order round it from its top left, of the square `size`
+    /// pixels a side about a point here: each what the point is.
+    #[must_use]
+    pub fn square(&self, size: f64) -> [Self; 4] {
+        let half = size * f64::from(MESH_SUB_UNITS) / 2.0;
+        [(-half, -half), (half, -half), (half, half), (-half, half)].map(|by| self.moved(by))
+    }
+
+    /// The corners, in order round it, of the rectangle `width` pixels wide
+    /// along the line from here to `end`, its ends square to it: each what
+    /// the end it lies at is. `None` for a line of no length.
+    #[must_use]
+    pub fn rectangle(&self, end: &Self, width: f64) -> Option<[Self; 4]> {
+        let along = (
+            f64::from(end.x) - f64::from(self.x),
+            f64::from(end.y) - f64::from(self.y),
+        );
+        let length = mathf::hypot(along.0, along.1);
+        if length.is_nan() || length <= 0.0 {
+            return None;
+        }
+        let half = width * f64::from(MESH_SUB_UNITS) / 2.0;
+        let normal = (-along.1 / length * half, along.0 / length * half);
+        let flip = (-normal.0, -normal.1);
+        Some([
+            self.moved(normal),
+            end.moved(normal),
+            end.moved(flip),
+            self.moved(flip),
+        ])
+    }
+
+    /// This corner moved by `by` sub-units.
+    fn moved(&self, by: (f64, f64)) -> Self {
+        Self {
+            x: mathf::round_i32(f64::from(self.x) + by.0),
+            y: mathf::round_i32(f64::from(self.y) + by.1),
+            ..*self
+        }
+    }
+}
+
 impl Viewport {
     /// The viewport whose top-left is `origin` and whose size is `size`
     /// pixels, mapping depth onto `range` — `(near, far)`, either way round —

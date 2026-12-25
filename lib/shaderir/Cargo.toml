@@ -1,6 +1,6 @@
 [package]
 name = "tairix-shaderir"
-description = "TAIRiX shader IR: an admitted SPIR-V entry point lowered once for every GPU back end — its calls inlined, its blocks laid out in structured order, each instruction read into the IR's operation families over virtual registers of a varying or a uniform class, every pointer rooted and each access laid out, its built-ins given or carried, and each edge's phi copies one parallel move — every step bounded and fallible (plans/GPU.md GP9.2). no_std + alloc, forbids unsafe."
+description = "TAIRiX shader IR: an admitted SPIR-V entry point lowered once for every GPU back end — its calls inlined, its blocks laid out in structured order, each instruction read into the IR's operation families over virtual registers of a varying or a uniform class, every pointer rooted and each access laid out, its built-ins given or carried, and each edge's phi copies one parallel move — and cut to the outputs a pipeline takes, every step bounded and fallible (plans/GPU.md GP9.2). no_std + alloc, forbids unsafe."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

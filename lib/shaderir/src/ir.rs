@@ -523,6 +523,32 @@ pub enum Linear {
     },
 }
 
+impl Linear {
+    /// The components of its result, then of each of its three operands, none
+    /// for one it takes none of.
+    const fn components(self) -> [u32; 4] {
+        match self {
+            Self::Scale { count } => [count, count, 1, 0],
+            Self::Dot { n } | Self::Distance { n } => [1, n, n, 0],
+            Self::MatrixVector { rows, cols } => [rows, rows * cols, cols, 0],
+            Self::VectorMatrix { rows, cols } => [cols, rows, rows * cols, 0],
+            Self::MatrixMatrix { rows, inner, cols } => {
+                [rows * cols, rows * inner, inner * cols, 0]
+            }
+            Self::Outer { rows, cols } => [rows * cols, rows, cols, 0],
+            Self::Transpose { rows, cols } => [rows * cols, rows * cols, 0, 0],
+            Self::Determinant { n } => [1, n * n, 0, 0],
+            Self::Inverse { n } => [n * n, n * n, 0, 0],
+            Self::Length { n } => [1, n, 0, 0],
+            Self::Normalize { n } => [n, n, 0, 0],
+            Self::Cross => [3, 3, 3, 0],
+            Self::FaceForward { n } => [n, n, n, n],
+            Self::Reflect { n } => [n, n, n, 0],
+            Self::Refract { n, .. } => [n, n, n, 1],
+        }
+    }
+}
+
 /// A packing of a vector into one scalar, or the reverse, by the
 /// `GLSL.std.450` function it is read from.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -558,6 +584,20 @@ pub enum Pack {
         /// The 16-bit components.
         count: u32,
     },
+}
+
+impl Pack {
+    /// The words of its result, then of its operand.
+    const fn words(self) -> [u32; 2] {
+        match self {
+            Self::Snorm4x8 | Self::Unorm4x8 => [1, 4],
+            Self::Snorm2x16 | Self::Unorm2x16 | Self::Half2x16 => [1, 2],
+            Self::UnpackSnorm4x8 | Self::UnpackUnorm4x8 => [4, 1],
+            Self::UnpackSnorm2x16 | Self::UnpackUnorm2x16 | Self::UnpackHalf2x16 => [2, 1],
+            Self::Halves { count } => [count / 2, count],
+            Self::UnpackHalves { count } => [count, count / 2],
+        }
+    }
 }
 
 /// An operation answering two results.
@@ -712,6 +752,30 @@ pub enum Group {
     },
 }
 
+/// The words of a ballot.
+const BALLOT_WORDS: u32 = 4;
+
+impl Group {
+    /// The words of its result, of its value, and of the lane or bit it names,
+    /// none for what it takes none of.
+    const fn words(self) -> [u32; 3] {
+        match self {
+            Self::Elect => [1, 0, 0],
+            Self::All | Self::Any => [1, 1, 0],
+            Self::AllEqual { num, count } => [1, count * num.words(), 0],
+            Self::Broadcast { words } => [words, words, 1],
+            Self::BroadcastFirst { words } => [words, words, 0],
+            Self::Ballot => [BALLOT_WORDS, 1, 0],
+            Self::BallotBitExtract => [1, BALLOT_WORDS, 1],
+            Self::InverseBallot
+            | Self::BallotBitCount(_)
+            | Self::BallotFindLsb
+            | Self::BallotFindMsb => [1, BALLOT_WORDS, 0],
+            Self::Fold { num, count, .. } => [count * num.words(), count * num.words(), 0],
+        }
+    }
+}
+
 /// Which lanes a subgroup fold folds for each lane.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Scan {
@@ -801,8 +865,8 @@ pub enum Step {
         num: Num,
         /// The bytes of each element.
         stride: u32,
-        /// The count of the level it steps through, where its root is
-        /// bounded level by level; a buffer is bounded by its range alone.
+        /// The count of the level it steps through, none for a runtime array:
+        /// the elements times `stride` within what a pointer's offset holds.
         length: Option<u32>,
     },
     /// The descriptor `index` names, of an arrayed binding.
@@ -830,18 +894,21 @@ pub struct Scalar {
 pub enum Plan {
     /// As the registers hold it: so many consecutive words.
     Words(u32),
-    /// Scalar by scalar, as a buffer's explicit layout places them: a range
-    /// of [`Shader::scalars`].
-    Scalars(u32, u32),
+    /// Scalar by scalar, as a buffer's explicit layout places them.
+    Scalars {
+        /// The scalars: a range of [`Shader::scalars`].
+        scalars: (u32, u32),
+        /// The value's words.
+        words: u32,
+    },
 }
 
 impl Plan {
-    /// The words a load or store of this plan moves.
+    /// The words of the value a load or store of this plan moves.
     #[must_use]
     pub const fn words(&self) -> u32 {
         match *self {
-            Self::Words(words) => words,
-            Self::Scalars(first, last) => last.saturating_sub(first),
+            Self::Words(words) | Self::Scalars { words, .. } => words,
         }
     }
 }
@@ -1200,8 +1267,10 @@ pub enum Inst {
         op: BitField,
         /// Each component's scalar.
         num: Num,
-        /// The scalar of `offset` and `bits`.
+        /// The scalar of `offset`.
         by: Num,
+        /// The scalar of `bits`.
+        bits_by: Num,
         /// How many components.
         count: u32,
         /// The result.
@@ -1374,140 +1443,320 @@ pub enum Inst {
     Fence(Order),
 }
 
+/// How an instruction or a terminator names a register.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Named {
+    /// Its words from the one named on: none for an operand its operation
+    /// takes none of.
+    pub words: u32,
+    /// Whether it writes them.
+    pub written: bool,
+}
+
+/// What a shader's instructions name registers through beside themselves.
+#[derive(Debug)]
+pub struct Parts<'a> {
+    /// Every access chain's steps.
+    pub steps: &'a mut [Step],
+    /// Each image instruction's operation.
+    pub images: &'a mut [Image],
+    /// Each load and store's plan.
+    pub plans: &'a [Plan],
+}
+
+/// A walk over the registers an instruction names.
+type Visitor<'v> = &'v mut dyn FnMut(&mut Reg, Named);
+
+fn read(f: Visitor<'_>, reg: &mut Reg, words: u32) {
+    f(
+        reg,
+        Named {
+            words,
+            written: false,
+        },
+    );
+}
+
+fn write(f: Visitor<'_>, reg: &mut Reg, words: u32) {
+    f(
+        reg,
+        Named {
+            words,
+            written: true,
+        },
+    );
+}
+
+/// The words of a pointer: its descriptor element and byte offset.
+pub(crate) const POINTER_WORDS: u32 = 2;
+
 impl Inst {
-    /// Each register it names, with whether it defines it: an access
-    /// chain's step indices from `steps`, an image operation's operands
-    /// from `images`.
+    /// Each register it names, every one it reads before those it writes: an
+    /// access chain's step indices, an image operation's operands and what a
+    /// load or store moves found through `parts`.
     #[expect(clippy::too_many_lines, reason = "one arm per instruction")]
-    pub fn visit(
-        &mut self,
-        (steps, images): (&mut [Step], &mut [Image]),
-        f: &mut dyn FnMut(&mut Reg, bool),
-    ) {
+    pub fn visit(&mut self, parts: &mut Parts<'_>, f: Visitor<'_>) {
+        let plan_words = |plan: u32| parts.plans.get(plan as usize).map_or(0, Plan::words);
         match self {
-            Inst::Copy { dst, src, .. } => {
-                f(src, false);
-                f(dst, true);
+            Inst::Copy { dst, src, words } => {
+                read(f, src, *words);
+                write(f, dst, *words);
             }
-            Inst::Zero { dst, .. } => f(dst, true),
-            Inst::Map1 { dst, a, .. }
-            | Inst::Convert { dst, a, .. }
-            | Inst::AnyAll { dst, a, .. }
-            | Inst::Pack { dst, a, .. }
-            | Inst::Derivative { dst, a, .. } => {
-                f(a, false);
-                f(dst, true);
+            Inst::Zero { dst, words } => write(f, dst, *words),
+            Inst::Map1 {
+                op,
+                num,
+                count,
+                dst,
+                a,
+            } => {
+                let words = *count * num.words();
+                read(f, a, words);
+                let answers = match op {
+                    Op1::IsNan | Op1::IsInf => *count,
+                    _ => words,
+                };
+                write(f, dst, answers);
             }
-            Inst::Map2 { dst, a, b, .. }
-            | Inst::Shift { dst, a, b, .. }
-            | Inst::Compare { dst, a, b, .. }
-            | Inst::Ldexp { dst, a, b, .. }
-            | Inst::Group { dst, a, b, .. } => {
-                f(a, false);
-                f(b, false);
-                f(dst, true);
+            Inst::Convert {
+                from,
+                to,
+                count,
+                dst,
+                a,
+                ..
+            } => {
+                read(f, a, *count * from.words());
+                write(f, dst, *count * to.words());
             }
-            Inst::Map3 { dst, a, b, c, .. } | Inst::Linear { dst, a, b, c, .. } => {
-                f(a, false);
-                f(b, false);
-                f(c, false);
-                f(dst, true);
+            Inst::AnyAll { count, dst, a, .. } => {
+                read(f, a, *count);
+                write(f, dst, 1);
+            }
+            Inst::Pack { op, dst, a } => {
+                let [packed, words] = op.words();
+                read(f, a, words);
+                write(f, dst, packed);
+            }
+            Inst::Derivative {
+                num, count, dst, a, ..
+            } => {
+                read(f, a, *count * num.words());
+                write(f, dst, *count * num.words());
+            }
+            Inst::Map2 {
+                num,
+                count,
+                dst,
+                a,
+                b,
+                ..
+            } => {
+                let words = *count * num.words();
+                read(f, a, words);
+                read(f, b, words);
+                write(f, dst, words);
+            }
+            Inst::Shift {
+                num,
+                by,
+                count,
+                dst,
+                a,
+                b,
+                ..
+            }
+            | Inst::Ldexp {
+                num,
+                by,
+                count,
+                dst,
+                a,
+                b,
+            } => {
+                read(f, a, *count * num.words());
+                read(f, b, *count * by.words());
+                write(f, dst, *count * num.words());
+            }
+            Inst::Compare {
+                num,
+                count,
+                dst,
+                a,
+                b,
+                ..
+            } => {
+                read(f, a, *count * num.words());
+                read(f, b, *count * num.words());
+                write(f, dst, *count);
+            }
+            Inst::Group { op, dst, a, b } => {
+                let [answers, value, named] = op.words();
+                read(f, a, value);
+                read(f, b, named);
+                write(f, dst, answers);
+            }
+            Inst::Map3 {
+                num,
+                count,
+                dst,
+                a,
+                b,
+                c,
+                ..
+            } => {
+                let words = *count * num.words();
+                read(f, a, words);
+                read(f, b, words);
+                read(f, c, words);
+                write(f, dst, words);
+            }
+            Inst::Linear {
+                op,
+                num,
+                dst,
+                a,
+                b,
+                c,
+            } => {
+                let [answers, x, y, z] = op.components();
+                let third = match op {
+                    Linear::Refract { eta, .. } => *eta,
+                    _ => *num,
+                };
+                read(f, a, x * num.words());
+                read(f, b, y * num.words());
+                read(f, c, z * third.words());
+                write(f, dst, answers * num.words());
             }
             Inst::Select {
-                dst, cond, a, b, ..
+                dst,
+                cond,
+                a,
+                b,
+                words,
+                per,
             } => {
-                f(cond, false);
-                f(a, false);
-                f(b, false);
-                f(dst, true);
+                read(f, cond, *words / (*per).max(1));
+                read(f, a, *words);
+                read(f, b, *words);
+                write(f, dst, *words);
             }
             Inst::Wide {
-                dst, second, a, b, ..
+                op,
+                num,
+                count,
+                dst,
+                second,
+                a,
+                b,
             } => {
-                f(a, false);
-                f(b, false);
-                f(dst, true);
-                f(second, true);
+                let words = *count * num.words();
+                let (other, beside) = match op {
+                    Wide::Modf => (0, words),
+                    Wide::Frexp => (0, *count),
+                    _ => (words, words),
+                };
+                read(f, a, words);
+                read(f, b, other);
+                write(f, dst, words);
+                write(f, second, beside);
             }
             Inst::BitField {
+                op,
+                num,
+                by,
+                bits_by,
+                count,
                 dst,
                 base,
                 insert,
                 offset,
                 bits,
-                ..
             } => {
-                f(base, false);
-                f(insert, false);
-                f(offset, false);
-                f(bits, false);
-                f(dst, true);
+                let words = *count * num.words();
+                read(f, base, words);
+                read(f, insert, if *op == BitField::Insert { words } else { 0 });
+                read(f, offset, by.words());
+                read(f, bits, bits_by.words());
+                write(f, dst, words);
             }
             Inst::Extract {
-                dst, vector, index, ..
+                dst,
+                vector,
+                index,
+                by,
+                count,
+                per,
             } => {
-                f(vector, false);
-                f(index, false);
-                f(dst, true);
+                read(f, vector, *count * *per);
+                read(f, index, by.words());
+                write(f, dst, *per);
             }
             Inst::Insert {
                 dst,
                 vector,
                 value,
                 index,
-                ..
+                by,
+                count,
+                per,
             } => {
-                f(vector, false);
-                f(value, false);
-                f(index, false);
-                f(dst, true);
+                read(f, vector, *count * *per);
+                read(f, value, *per);
+                read(f, index, by.words());
+                write(f, dst, *count * *per);
             }
-            Inst::Chain {
-                dst,
-                base,
-                steps: range,
-            } => {
-                f(base, false);
-                if let Some(steps) = steps.get_mut(range.0 as usize..range.1 as usize) {
-                    for step in steps {
-                        match step {
-                            Step::Index { index, .. } | Step::Element { index, .. } => {
-                                f(index, false);
-                            }
-                            Step::Bytes(_) => {}
+            Inst::Chain { dst, base, steps } => {
+                read(f, base, POINTER_WORDS);
+                let taken = parts.steps.get_mut(steps.0 as usize..steps.1 as usize);
+                for step in taken.into_iter().flatten() {
+                    match step {
+                        Step::Index { index, num, .. } | Step::Element { index, num } => {
+                            read(f, index, num.words());
                         }
+                        Step::Bytes(_) => {}
                     }
                 }
-                f(dst, true);
+                write(f, dst, POINTER_WORDS);
             }
-            Inst::Load { dst, ptr, .. } | Inst::ArrayLength { dst, ptr, .. } => {
-                f(ptr, false);
-                f(dst, true);
+            Inst::Load { dst, ptr, plan, .. } => {
+                read(f, ptr, POINTER_WORDS);
+                write(f, dst, plan_words(*plan));
             }
-            Inst::Store { src, ptr, .. } => {
-                f(src, false);
-                f(ptr, false);
+            Inst::ArrayLength { dst, ptr, .. } => {
+                read(f, ptr, POINTER_WORDS);
+                write(f, dst, 1);
             }
-            Inst::Atomic { ptr, dst, a, b, .. } => {
-                f(ptr, false);
-                f(a, false);
-                f(b, false);
-                f(dst, true);
+            Inst::Store { src, ptr, plan, .. } => {
+                read(f, src, plan_words(*plan));
+                read(f, ptr, POINTER_WORDS);
+            }
+            Inst::Atomic {
+                op, ptr, dst, a, b, ..
+            } => {
+                let value = !matches!(op, Atomic::Load | Atomic::Increment | Atomic::Decrement);
+                read(f, ptr, POINTER_WORDS);
+                read(f, a, u32::from(value));
+                read(f, b, u32::from(*op == Atomic::CompareExchange));
+                write(f, dst, 1);
             }
             Inst::TexelPointer {
                 dst,
+                shape,
                 handle,
                 coord,
+                coords,
                 sample,
                 ..
             } => {
-                f(handle, false);
-                f(coord, false);
-                f(sample, false);
-                f(dst, true);
+                read(f, handle, 1);
+                read(f, coord, u32::from(*coords));
+                read(f, sample, u32::from(shape.multisampled));
+                write(f, dst, POINTER_WORDS);
             }
             Inst::Image(at) => {
-                if let Some(image) = images.get_mut(*at as usize) {
+                if let Some(image) = parts.images.get_mut(*at as usize) {
                     image.visit(f);
                 }
             }
@@ -1516,71 +1765,122 @@ impl Inst {
     }
 }
 
-impl Image {
-    /// Each register it reads.
-    fn visit(&mut self, f: &mut dyn FnMut(&mut Reg, bool)) {
-        f(&mut self.handle, false);
-        f(&mut self.coord, false);
-        let o = &mut self.operands;
-        for reg in [
-            &mut o.dref,
-            &mut o.bias,
-            &mut o.lod,
-            &mut o.offset,
-            &mut o.offsets,
-            &mut o.sample,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            f(reg, false);
-        }
-        if let Some((x, y)) = &mut o.grad {
-            f(x, false);
-            f(y, false);
-        }
-        match &mut self.op {
-            ImageOp::Write { texel, .. }
-            | ImageOp::Gather {
-                component: Some(texel),
-                ..
-            } => f(texel, false),
-            ImageOp::QuerySizeLod { lod } => f(lod, false),
-            _ => {}
-        }
-        if !matches!(self.op, ImageOp::Write { .. }) {
-            f(&mut self.dst, true);
+impl ImageDim {
+    /// The axes a position within one of its layers has: a cube's direction's
+    /// three.
+    const fn axes(self) -> u32 {
+        match self {
+            Self::D1 | Self::Buffer => 1,
+            Self::D2 => 2,
+            Self::D3 | Self::Cube => 3,
         }
     }
 }
 
+impl Image {
+    fn visit(&mut self, f: Visitor<'_>) {
+        read(f, &mut self.handle, 1 + u32::from(self.sampler.is_some()));
+        let coords = u32::from(self.coords);
+        let (coord, answers) = match self.op {
+            ImageOp::Sample { dref: true, .. } => (coords, 1),
+            ImageOp::Sample { .. } | ImageOp::Fetch | ImageOp::Gather { .. } | ImageOp::Read => {
+                (coords, 4)
+            }
+            ImageOp::Write { .. } => (coords, 0),
+            // A size is answered as a coordinate of so many components, none
+            // of which it reads.
+            ImageOp::QuerySizeLod { .. } | ImageOp::QuerySize => (0, coords),
+            ImageOp::QueryLevels | ImageOp::QuerySamples => (0, 1),
+            ImageOp::QueryLod => (coords, 2),
+        };
+        read(f, &mut self.coord, coord);
+        let axes = self.shape.dim.axes();
+        let o = &mut self.operands;
+        for (reg, words) in [
+            (&mut o.dref, 1),
+            (&mut o.bias, 1),
+            (&mut o.lod, 1),
+            (&mut o.offset, axes),
+            (&mut o.offsets, GATHERED_OFFSET_WORDS),
+            (&mut o.sample, 1),
+        ] {
+            if let Some(reg) = reg {
+                read(f, reg, words);
+            }
+        }
+        if let Some((x, y)) = &mut o.grad {
+            read(f, x, axes);
+            read(f, y, axes);
+        }
+        match &mut self.op {
+            ImageOp::Write { texel, components } => read(f, texel, u32::from(*components)),
+            ImageOp::Gather {
+                component: Some(component),
+                ..
+            } => read(f, component, 1),
+            ImageOp::QuerySizeLod { lod } => read(f, lod, 1),
+            _ => {}
+        }
+        if answers > 0 {
+            write(f, &mut self.dst, answers);
+        }
+    }
+}
+
+/// The words of a gather's four offsets, each of two components.
+const GATHERED_OFFSET_WORDS: u32 = 8;
+
 impl Term {
-    /// Each register it names, with whether it defines it: an edge's
-    /// copies define their destinations.
-    pub fn visit(&mut self, f: &mut dyn FnMut(&mut Reg, bool)) {
-        let edge = |e: &mut Edge, f: &mut dyn FnMut(&mut Reg, bool)| {
+    /// Each register it names, an edge's copies writing their destinations.
+    pub fn visit(&mut self, f: Visitor<'_>) {
+        let edge = |e: &mut Edge, f: Visitor<'_>| {
             for m in &mut e.copies {
-                f(&mut m.from, false);
-                f(&mut m.to, true);
+                read(f, &mut m.from, m.words);
+                write(f, &mut m.to, m.words);
             }
         };
         match self {
             Term::Branch(e) | Term::Barrier(e) => edge(e, f),
             Term::Conditional { cond, then, other } => {
-                f(cond, false);
+                read(f, cond, 1);
                 edge(then, f);
                 edge(other, f);
             }
             Term::Switch {
-                selector, edges, ..
+                selector,
+                wide,
+                edges,
+                ..
             } => {
-                f(selector, false);
+                read(f, selector, 1 + u32::from(*wide));
                 for e in edges {
                     edge(e, f);
                 }
             }
             Term::Exit | Term::Kill => {}
         }
+    }
+
+    /// Each edge its lanes leave by.
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+        let (one, two, many): (Option<&Edge>, Option<&Edge>, &[Edge]) = match self {
+            Self::Branch(edge) | Self::Barrier(edge) => (Some(edge), None, &[]),
+            Self::Conditional { then, other, .. } => (Some(then), Some(other), &[]),
+            Self::Switch { edges, .. } => (None, None, edges),
+            Self::Exit | Self::Kill => (None, None, &[]),
+        };
+        one.into_iter().chain(two).chain(many)
+    }
+
+    /// [`Self::edges`], each to be changed.
+    pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
+        let (one, two, many): (Option<&mut Edge>, Option<&mut Edge>, &mut [Edge]) = match self {
+            Self::Branch(edge) | Self::Barrier(edge) => (Some(edge), None, &mut []),
+            Self::Conditional { then, other, .. } => (Some(then), Some(other), &mut []),
+            Self::Switch { edges, .. } => (None, None, edges),
+            Self::Exit | Self::Kill => (None, None, &mut []),
+        };
+        one.into_iter().chain(two).chain(many)
     }
 }
 

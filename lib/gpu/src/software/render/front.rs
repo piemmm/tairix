@@ -66,32 +66,6 @@ pub(super) struct Planner {
     cut: bool,
 }
 
-/// The primitives `length` positions of `topology` make.
-const fn primitives(topology: Topology, length: u32) -> u32 {
-    match topology {
-        Topology::Points => length,
-        Topology::Lines => length / 2,
-        Topology::LineStrip => length.saturating_sub(1),
-        Topology::Triangles => length / 3,
-        Topology::TriangleStrip | Topology::TriangleFan => length.saturating_sub(2),
-    }
-}
-
-/// The positions, within its run, primitive `i` of `topology` reads, in the
-/// order its corners are taken — the first is its provoking vertex — and how
-/// many it reads.
-const fn corners(topology: Topology, i: u32) -> ([u32; 3], usize) {
-    match topology {
-        Topology::Points => ([i, 0, 0], 1),
-        Topology::Lines => ([2 * i, 2 * i + 1, 0], 2),
-        Topology::LineStrip => ([i, i + 1, 0], 2),
-        Topology::Triangles => ([3 * i, 3 * i + 1, 3 * i + 2], 3),
-        Topology::TriangleStrip if i % 2 == 1 => ([i, i + 2, i + 1], 3),
-        Topology::TriangleStrip => ([i, i + 1, i + 2], 3),
-        Topology::TriangleFan => ([i + 1, i + 2, 0], 3),
-    }
-}
-
 impl Planner {
     pub(super) const fn new() -> Self {
         Self {
@@ -144,7 +118,7 @@ impl Planner {
                     .find_run(drawn, &counts, meter)
                     .ok_or(Outcome::Overran)?,
             };
-            let made = primitives(drawn.render.fixed.topology, length);
+            let made = drawn.render.fixed.topology.primitives(length);
             if self.next >= made {
                 // The run's end, and past the restart that ended it.
                 let after = self.run.saturating_add(length).saturating_add(1);
@@ -521,7 +495,7 @@ pub(super) fn run_batch(
     let topology = drawn.render.fixed.topology;
     for i in planned.first..planned.first + planned.count {
         let mut records = [0u32; 3];
-        let (taken, used) = corners(topology, i);
+        let (taken, used) = topology.corners(i);
         for (record, &position) in records.iter_mut().zip(&taken).take(used) {
             let Some(slot) = slot_of(topology, planned, &gathered, position) else {
                 return false;
@@ -749,17 +723,8 @@ fn set_up_triangle(drawn: &Drawn<'_>, batch: &mut Batch, records: [u32; 3]) -> b
     )
 }
 
-/// A corner of an expanded point or line: `end` moved by `by` sub-units.
-fn moved(end: &Mapped, by: (f64, f64)) -> Mapped {
-    Mapped {
-        x: mathf::round_i32(f64::from(end.x) + by.0),
-        y: mathf::round_i32(f64::from(end.y) + by.1),
-        ..*end
-    }
-}
-
 /// The square or rectangle `corners`, in order round it, as a fan.
-fn square(corners: &[Mapped; 4]) -> Option<ArrayVec<Mapped, MAX_CLIP_CORNERS>> {
+fn fanned(corners: &[Mapped; 4]) -> Option<ArrayVec<Mapped, MAX_CLIP_CORNERS>> {
     ArrayVec::try_from(&corners[..]).ok()
 }
 
@@ -784,26 +749,16 @@ fn set_up_point(drawn: &Drawn<'_>, batch: &mut Batch, record: u32) -> bool {
     } else {
         size
     };
-    let sub = f64::from(MESH_SUB_UNITS);
-    let half = size * sub / 2.0;
-    let centre = Mapped {
-        weights: [1.0, 0.0, 0.0],
-        linear: [1.0, 0.0, 0.0],
-        ..centre
-    };
-    let corner = |dx: f64, dy: f64| moved(&centre, (dx * half, dy * half));
-    let Some(polygon) = square(&[
-        corner(-1.0, -1.0),
-        corner(1.0, -1.0),
-        corner(1.0, 1.0),
-        corner(-1.0, 1.0),
-    ]) else {
+    let corners = centre.square(size);
+    let Some(polygon) = fanned(&corners) else {
         return false;
     };
-    let left_top = polygon.first().map_or((0.0, 0.0), |corner| {
-        (f64::from(corner.x) / sub, f64::from(corner.y) / sub)
-    });
-    let square_at = (left_top.0, left_top.1, size);
+    let sub = f64::from(MESH_SUB_UNITS);
+    let square_at = (
+        f64::from(corners[0].x) / sub,
+        f64::from(corners[0].y) / sub,
+        size,
+    );
     file(
         drawn,
         batch,
@@ -817,24 +772,11 @@ fn set_up_line(drawn: &Drawn<'_>, batch: &mut Batch, records: [u32; 2]) -> bool 
     let Some([a, b]) = drawn.viewport.clip_line(ends[0], ends[1]) else {
         return true;
     };
-    let along = (
-        f64::from(b.x) - f64::from(a.x),
-        f64::from(b.y) - f64::from(a.y),
-    );
-    let length = mathf::hypot(along.0, along.1);
-    if length.is_nan() || length <= 0.0 {
+    let width = f64::from(drawn.render.fixed.rasterization.line_width);
+    let Some(corners) = a.rectangle(&b, width) else {
         return true;
-    }
-    let half =
-        f64::from(drawn.render.fixed.rasterization.line_width) * f64::from(MESH_SUB_UNITS) / 2.0;
-    let normal = (-along.1 / length * half, along.0 / length * half);
-    let flip = (-normal.0, -normal.1);
-    let Some(polygon) = square(&[
-        moved(&a, normal),
-        moved(&b, normal),
-        moved(&b, flip),
-        moved(&a, flip),
-    ]) else {
+    };
+    let Some(polygon) = fanned(&corners) else {
         return false;
     };
     file(

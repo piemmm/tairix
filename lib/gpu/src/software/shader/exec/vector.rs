@@ -6,6 +6,8 @@
 use super::{Lanes, Machine};
 use crate::software::shader::ir::{BitField, Linear, Num, Pack, Reg, Wide, LANES};
 use crate::software::shader::ops;
+use crate::software::texel::{decode, encode, Plane, SrgbSearch};
+use crate::Format;
 use tairix_spirv::{MAX_MATRIX_COLUMNS, MAX_VECTOR_COMPONENTS as MAX_VECTOR};
 use tairix_util::mathf;
 
@@ -424,16 +426,16 @@ impl Machine<'_, '_, '_> {
     pub(super) fn bit_field(
         &mut self,
         op: BitField,
-        (num, by): (Num, Num),
-        count: u32,
+        (num, count): (Num, u32),
         dst: Reg,
-        (base, insert, offset, bits): (Reg, Reg, Reg, Reg),
+        (base, insert): (Reg, Reg),
+        ((offset, by), (bits, bits_by)): ((Reg, Num), (Reg, Num)),
     ) {
         let words = num.words();
         let wide = words == 2;
         let (mut at, mut span) = ([0; LANES], [0; LANES]);
         self.fetch(offset, 0, by.words() == 2, &mut at);
-        self.fetch(bits, 0, by.words() == 2, &mut span);
+        self.fetch(bits, 0, bits_by.words() == 2, &mut span);
         let (mut x, mut y) = ([0; LANES], [0; LANES]);
         for component in 0..count {
             self.fetch(base, component * words, wide, &mut x);
@@ -446,7 +448,7 @@ impl Machine<'_, '_, '_> {
                 else {
                     continue;
                 };
-                let (o, c) = (o & ops::mask(by.bits()), c & ops::mask(by.bits()));
+                let (o, c) = (o & ops::mask(by.bits()), c & ops::mask(bits_by.bits()));
                 *xv = match op {
                     BitField::Insert => ops::bit_insert(num, *xv, yv, o, c),
                     BitField::SExtract => ops::bit_extract(num, *xv, o, c, true),
@@ -576,11 +578,6 @@ fn wide_lane(op: Wide, num: Num, x: u64, y: u64) -> (u64, u64) {
     }
 }
 
-/// A packed code of at most sixteen bits, as a double.
-fn code_value(code: i64) -> f64 {
-    i32::try_from(code).map_or(0.0, f64::from)
-}
-
 #[allow(
     clippy::cast_possible_truncation,
     reason = "the low 64 bits of a 128-bit value are asked for"
@@ -589,97 +586,40 @@ const fn low(v: u128) -> u64 {
     v as u64
 }
 
+/// A lane's packing or unpacking: a packed word is one texel of a format, but
+/// where halves alone are moved.
 fn pack_lane(op: Pack, input: [u64; 4]) -> [u64; 4] {
-    let single = |bits: u64| f64::from(f32::from_bits(super::low32(bits)));
-    let as_single = |value: f64| u64::from(ops::single_bits(value));
-    let norm = |value: f64, low: f64, scale: f64| mathf::round(value.clamp(low, 1.0) * scale);
-    let mut out = [0; 4];
+    let words = input.map(super::low32);
+    let texel = |format| encode(format, Plane::Colour, words, &SrgbSearch).map(u64::from);
+    let channels = |format| decode(format, Plane::Colour, words, &SrgbSearch).map(u64::from);
     match op {
-        Pack::Snorm4x8 | Pack::Unorm4x8 => {
-            let mut word = 0u64;
-            for (k, &component) in input.iter().enumerate() {
-                let code = if op == Pack::Snorm4x8 {
-                    signed_code(norm(single(component), -1.0, 127.0)) & 0xff
-                } else {
-                    unsigned_code(norm(single(component), 0.0, 255.0)) & 0xff
-                };
-                word |= code << (8 * k);
-            }
-            out[0] = word;
-        }
-        Pack::Snorm2x16 | Pack::Unorm2x16 => {
-            let mut word = 0u64;
-            for (k, &component) in input.iter().take(2).enumerate() {
-                let code = if op == Pack::Snorm2x16 {
-                    signed_code(norm(single(component), -1.0, 32767.0)) & 0xffff
-                } else {
-                    unsigned_code(norm(single(component), 0.0, 65535.0)) & 0xffff
-                };
-                word |= code << (16 * k);
-            }
-            out[0] = word;
-        }
-        Pack::Half2x16 => {
-            let half = |bits: u64| u64::from(mathf::to_half(f32::from_bits(super::low32(bits))));
-            out[0] = half(input[0]) | half(input[1]) << 16;
-        }
-        Pack::UnpackSnorm4x8 | Pack::UnpackUnorm4x8 => {
-            for (k, slot) in out.iter_mut().enumerate() {
-                let byte = input[0] >> (8 * k) & 0xff;
-                *slot = if op == Pack::UnpackSnorm4x8 {
-                    as_single((code_value(ops::signed(byte, 8)) / 127.0).clamp(-1.0, 1.0))
-                } else {
-                    as_single(code_value(byte.cast_signed()) / 255.0)
-                };
-            }
-        }
-        Pack::UnpackSnorm2x16 | Pack::UnpackUnorm2x16 => {
-            for (k, slot) in out.iter_mut().take(2).enumerate() {
-                let half = input[0] >> (16 * k) & 0xffff;
-                *slot = if op == Pack::UnpackSnorm2x16 {
-                    as_single((code_value(ops::signed(half, 16)) / 32767.0).clamp(-1.0, 1.0))
-                } else {
-                    as_single(code_value(half.cast_signed()) / 65535.0)
-                };
-            }
-        }
-        Pack::UnpackHalf2x16 => {
-            for (k, slot) in out.iter_mut().take(2).enumerate() {
-                let half = u16::try_from(input[0] >> (16 * k) & 0xffff).unwrap_or(0);
-                *slot = u64::from(mathf::from_half(half).to_bits());
-            }
-        }
+        Pack::Snorm4x8 => texel(Format::Rgba8Snorm),
+        Pack::Unorm4x8 => texel(Format::Rgba8Unorm),
+        Pack::Snorm2x16 => texel(Format::Rg16Snorm),
+        Pack::Unorm2x16 => texel(Format::Rg16Unorm),
+        Pack::Half2x16 => texel(Format::Rg16Float),
+        Pack::UnpackSnorm4x8 => channels(Format::Rgba8Snorm),
+        Pack::UnpackUnorm4x8 => channels(Format::Rgba8Unorm),
+        Pack::UnpackSnorm2x16 => channels(Format::Rg16Snorm),
+        Pack::UnpackUnorm2x16 => channels(Format::Rg16Unorm),
+        Pack::UnpackHalf2x16 => channels(Format::Rg16Float),
         Pack::Halves { count } => {
+            let mut out = [0; 4];
             for (k, slot) in out.iter_mut().enumerate().take(count.div_ceil(2) as usize) {
                 let low_half = input.get(2 * k).copied().unwrap_or(0) & 0xffff;
                 let high_half = input.get(2 * k + 1).copied().unwrap_or(0) & 0xffff;
                 *slot = low_half | high_half << 16;
             }
+            out
         }
         Pack::UnpackHalves { count } => {
+            let mut out = [0; 4];
             for (k, slot) in out.iter_mut().enumerate().take(count as usize) {
                 *slot = input.get(k / 2).copied().unwrap_or(0) >> (16 * (k % 2)) & 0xffff;
             }
+            out
         }
     }
-    out
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the value was rounded and clamped into range"
-)]
-fn signed_code(value: f64) -> u64 {
-    (value as i64).cast_unsigned()
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value was rounded and clamped into range"
-)]
-fn unsigned_code(value: f64) -> u64 {
-    value as u64
 }
 
 /// The determinant of the column-major square matrix `m` of side `n`, by

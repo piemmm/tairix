@@ -130,6 +130,23 @@ pub fn admit_version(text: &str, version: Version) -> Result<Admitted, Refusal> 
     Admitted::new(module)
 }
 
+/// Assemble `text` as a module of `version`, validate it, and fold it with its
+/// specialization constants as it gives them.
+///
+/// # Errors
+///
+/// The validator's refusal.
+///
+/// # Panics
+///
+/// On a line it cannot read, or a module the decoder refuses or that does not
+/// fold.
+pub fn admit_folded(text: &str, version: Version) -> Result<Admitted, Refusal> {
+    let admitted = admit_version(text, version)?;
+    let specialized = admitted.specialize(&[]).expect("its own values");
+    Ok(admitted.fold(&specialized).expect("a module that folds"))
+}
+
 struct Assembler {
     encoder: Encoder,
     ids: BTreeMap<String, Id>,

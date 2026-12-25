@@ -366,11 +366,12 @@ impl Backend for Software {
         _: &Arc<Upkeep>,
         info: &DeviceInfo,
         plan: &RenderPlan<'_>,
+        _: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, pipeline::Render>, Error> {
         Self::render_form(info, plan)
     }
 
-    fn run_bytes(pool: &dispatch::Workspaces, ops: &[Op<Self>]) -> u64 {
+    fn run_bytes(pool: &dispatch::Workspaces, _: &Arc<Upkeep>, ops: &[Op<Self>]) -> u64 {
         let participants = pool.width();
         let most = |bytes: &dyn Fn(&Op<Self>) -> u64| ops.iter().map(bytes).max().unwrap_or(0);
         let run = most(&|op| match op {
@@ -602,6 +603,7 @@ pub(crate) const fn limits(heap: u64) -> Limits {
         // A record is read as its pass reaches it and none is kept, so a
         // count costs time alone, which the deadline bounds.
         max_draw_indirect_count: u32::MAX,
+        max_draw_index: u32::MAX,
     }
 }
 

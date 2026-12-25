@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_collections::{Key, SlotKey};
+use tairix_util::mathf;
 
 use crate::backend::Backend;
 use crate::binding::{identity, BindSet, BindSetState, Touched};
@@ -19,7 +20,7 @@ use crate::image::{ClearValue, ImageUsage, ViewDimension};
 use crate::info::{BufferUsage, DeviceInfo};
 use crate::model::{BindSetKey, BufferKey, ContextState, RenderPipelineKey, ViewKey};
 use crate::objects::ImageView;
-use crate::render::{FixedFunction, RenderPipeline, RenderPipelineState};
+use crate::render::{RenderPipeline, RenderPipelineState};
 use crate::resource::ViewState;
 use crate::wire::{put_key, take_key, Reader, Wire, Writer};
 use crate::{Error, MAX_DISPATCH_SETS, MAX_PUSH_BYTES, MAX_SUBMISSION_COMMANDS};
@@ -92,7 +93,8 @@ pub struct Rect {
 impl Rect {
     /// The pixels it shares with `other`: none, at `other`'s corner, where
     /// they share none, so the result lies within `other` either way.
-    pub(crate) fn within(self, other: Self) -> Self {
+    #[must_use]
+    pub fn within(self, other: Self) -> Self {
         let span = |start: u32, len: u32, other_start: u32, other_len: u32| {
             let from = start.max(other_start);
             let to = start
@@ -151,6 +153,31 @@ pub struct Viewport {
     pub max_depth: f32,
 }
 
+impl Viewport {
+    /// The pixels whose point `into` each lies within it, on its left and top
+    /// edges but not its right and bottom ones.
+    #[must_use]
+    pub fn pixels(&self, into: [f64; 2]) -> Rect {
+        let span = |start: f32, length: f32, into: f64| {
+            let (start, length) = (f64::from(start), f64::from(length));
+            let edge = |at: f64| {
+                let first = mathf::round_i32(mathf::ceil(at - into));
+                first.max(0).cast_unsigned()
+            };
+            let first = edge(start + mathf::fmin(length, 0.0));
+            (first, edge(start + mathf::fmax(length, 0.0)) - first)
+        };
+        let (x, width) = span(self.x, self.width, into[0]);
+        let (y, height) = span(self.y, self.height, into[1]);
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 /// What a draw binds and sets: everything it runs with but its vertices.
 #[derive(Copy, Clone, Debug)]
 pub struct Draw<'a> {
@@ -184,7 +211,8 @@ pub enum IndexFormat {
 
 impl IndexFormat {
     /// The bytes one index takes.
-    pub(crate) const fn bytes(self) -> u64 {
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
         match self {
             Self::U16 => 2,
             Self::U32 => 4,
@@ -275,7 +303,8 @@ pub struct DrawCounts {
 impl DrawCounts {
     /// What a record of `words` names, the first four of them a draw of
     /// vertices' and all five an indexed draw's.
-    pub(crate) const fn of_record(words: [u32; 5], indexed: bool) -> Self {
+    #[must_use]
+    pub const fn of_record(words: [u32; 5], indexed: bool) -> Self {
         let [positions, instances, first, fourth, fifth] = words;
         if indexed {
             Self {
@@ -634,7 +663,8 @@ impl Drawer<'_> {
     }
 
     /// Draw `instances` instances of the vertices the indices of `range`
-    /// name, each index added to `base_vertex`.
+    /// name, each index added to `base_vertex`. A range past what `indices`
+    /// holds refuses its submission.
     ///
     /// # Errors
     ///
@@ -662,7 +692,8 @@ impl Drawer<'_> {
     /// buffer as the draw runs: four words, [`DRAW_RECORD_BYTES`]. A record
     /// naming a first instance on a device that does not state
     /// [`Features::DRAW_INDIRECT_FIRST_INSTANCE`](crate::Features::DRAW_INDIRECT_FIRST_INSTANCE)
-    /// loses the context.
+    /// loses the context, as may one of more vertices than
+    /// [`Self::draw`] takes.
     ///
     /// # Errors
     ///
@@ -674,7 +705,8 @@ impl Drawer<'_> {
 
     /// [`Self::draw_indexed`] once for each of `records`' records, read as
     /// [`Self::draw_indirect`]'s are: five words,
-    /// [`INDEXED_DRAW_RECORD_BYTES`].
+    /// [`INDEXED_DRAW_RECORD_BYTES`]. An index a record takes from past what
+    /// `indices` holds reads as nought.
     ///
     /// # Errors
     ///
@@ -1137,9 +1169,10 @@ pub(crate) fn resolve<B: Backend>(
         };
         !cleared(depth.depth, Aspects::DEPTH)
             && !cleared(depth.stencil, Aspects::STENCIL)
-            && !draws
-                .iter()
-                .any(|draw| writes_depth_stencil(&draw.pipeline.stages.fixed))
+            && !draws.iter().any(|draw| {
+                let tests = &draw.pipeline.stages.fixed.depth_stencil;
+                tests.is_some_and(|tests| tests.writes())
+            })
     });
     let reached = match spans.split_last() {
         Some((depth, colour)) if tested_only => (colour, Some(depth)),
@@ -1155,21 +1188,6 @@ pub(crate) fn resolve<B: Backend>(
     })
     .map_err(|_| Error::OutOfMemory)?;
     Ok(Op::Pass(work))
-}
-
-/// Whether a draw of `render` writes depth or stencil.
-fn writes_depth_stencil(render: &FixedFunction) -> bool {
-    render.depth_stencil.is_some_and(|state| {
-        state.depth_write
-            || state.stencil.is_some_and(|faces| {
-                faces.iter().any(|face| {
-                    face.write_mask != 0
-                        && [face.fail, face.pass, face.depth_fail]
-                            .iter()
-                            .any(|&op| op != crate::render::StencilOp::Keep)
-                })
-            })
-    })
 }
 
 /// A draw checked against its pass's attachments: its pipeline renders to
@@ -1263,7 +1281,10 @@ fn check_draw<B: Backend>(
     if !recorded.blend_constant.iter().all(|c| c.is_finite()) {
         return Err(Error::OutOfRange);
     }
-    let count = counted(info, context, &recorded.count, index.is_some())?;
+    let indices = index
+        .as_ref()
+        .map(|(source, format)| source.size / format.bytes());
+    let count = counted(info, context, &recorded.count, indices)?;
     Ok(DrawWork {
         pipeline,
         sets,
@@ -1278,15 +1299,16 @@ fn check_draw<B: Backend>(
     })
 }
 
-/// A draw's count checked: its ranges each in order; or its records whole
-/// words into a buffer made for them, whole words apart, a record or more
-/// apart where there are several, within the buffer, and no more of them than
-/// the device reads.
+/// A draw's count checked: its ranges each in order, and no more vertices than
+/// the device makes at once, or of the `indices` it holds none past the last;
+/// or its records whole words into a buffer made for them, whole words apart,
+/// a record or more apart where there are several, within the buffer, and no
+/// more of them than the device reads.
 fn counted<B: Backend>(
     info: &DeviceInfo,
     context: &ContextState<B>,
     count: &Count,
-    indexed: bool,
+    indices: Option<u64>,
 ) -> Result<Counted<B>, Error> {
     let (key, offset, count, stride) = match count {
         Count::Direct {
@@ -1297,9 +1319,17 @@ fn counted<B: Backend>(
             if positions.start > positions.end || instances.start > instances.end {
                 return Err(Error::OutOfRange);
             }
+            let made = positions.end - positions.start;
+            match indices {
+                Some(held) if u64::from(positions.end) > held => return Err(Error::OutOfRange),
+                None if made > info.limits.max_draw_index.saturating_add(1) => {
+                    return Err(Error::TooLarge);
+                }
+                _ => {}
+            }
             return Ok(Counted::Direct(DrawCounts {
                 first: positions.start,
-                positions: positions.end - positions.start,
+                positions: made,
                 base_vertex: *base_vertex,
                 first_instance: instances.start,
                 instances: instances.end - instances.start,
@@ -1320,7 +1350,7 @@ fn counted<B: Backend>(
     if count > info.limits.max_draw_indirect_count {
         return Err(Error::TooLarge);
     }
-    let record = if indexed {
+    let record = if indices.is_some() {
         INDEXED_DRAW_RECORD_BYTES
     } else {
         DRAW_RECORD_BYTES

@@ -144,14 +144,28 @@ pub struct ProcessSummary {
 pub struct MemoryPressureSample {
     /// The current pressure band depth (`0` = normal).
     pub band: u8,
-    /// The honest used-memory fraction at the sample, in permille:
-    /// `(total_bytes - free_bytes) * 1000 / total_bytes`, clamped to
-    /// `1000`, or `0` when `total_bytes` is zero.
-    pub used_permille: u16,
     /// The machine's total usable memory in bytes, as the same reading
     /// reported it — what a per-process `mem_bytes` is a fraction *of* in
     /// the pressure card's cause text.
     pub total_bytes: u64,
+    /// The bytes free and promised to no program: what a new request can
+    /// still be met from.
+    pub free_bytes: u64,
+}
+
+impl MemoryPressureSample {
+    /// The bytes in use or promised to a program.
+    #[must_use]
+    pub const fn committed_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
+
+    /// [`Self::committed_bytes`] as a share of the whole, in permille: nought
+    /// of a machine that reported no memory.
+    #[must_use]
+    pub fn committed_permille(&self) -> u16 {
+        permille_of(self.committed_bytes(), self.total_bytes).unwrap_or(0)
+    }
 }
 
 /// Which kind of measurement degraded to its honest empty value this
@@ -795,16 +809,6 @@ pub(crate) fn permille_of(part: u64, whole: u64) -> Option<u16> {
     Some(u16::try_from(permille).unwrap_or(1000))
 }
 
-/// The honest used-memory fraction, in permille, given the reported totals.
-fn used_permille(total_bytes: u64, free_bytes: u64) -> u16 {
-    if total_bytes == 0 {
-        return 0;
-    }
-    let used = total_bytes.saturating_sub(free_bytes);
-    let permille = (u128::from(used) * 1000 / u128::from(total_bytes)).min(1000);
-    u16::try_from(permille).unwrap_or(1000)
-}
-
 /// One paged reading's fixed description: which query answers it, which
 /// field kind to blame when it cannot be read, the wire size of one record,
 /// and how many records the sampler will retain.
@@ -1167,8 +1171,8 @@ impl Sampler {
                 self.note_success(DegradedField::MemoryPressure);
                 self.last_memory = Some(MemoryPressureSample {
                     band: stats.band,
-                    used_permille: used_permille(stats.total_bytes, stats.free_bytes),
                     total_bytes: stats.total_bytes,
+                    free_bytes: stats.free_bytes,
                 });
             }
             Err(_) => {

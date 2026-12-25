@@ -61,7 +61,9 @@ a key-hint footer. The seven summary rows, top to bottom, are:
 3. the **memory-pressure** gauge (`Pres`) — a five-segment bar, one
    segment per pressure band, each entered band filled in its band
    colour, followed by the current band name and the `free`/`reserve`
-   byte figures and the total band-entry count. The pressure band is the
+   byte figures and the total band-entry count. `free` there is the gauge's
+   own reading, memory free and promised to no program, so it can be less
+   than the memory gauge leaves blank. The pressure band is the
    kernel's coarse "how close to reclaim distress" signal: `normal`,
    `mild`, `moderate`, `severe`, `critical`;
 4. the **aggregate CPU** gauge (`CPU`, described under *Bar key*);

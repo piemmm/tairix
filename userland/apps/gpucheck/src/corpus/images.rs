@@ -1,9 +1,9 @@
 //! The corpus's images: samples and gathers at an explicit level, the image
-//! a sampled image holds, the size and level queries, a storage image read
-//! and written, and atomics through a texel pointer, over the image work's
-//! sampled images and a storage image of known words; and, a family of its
-//! own so a device without them is held to the rest, a multisampled image's
-//! size and samples queried.
+//! a sampled image holds, its levels, and its size at one it has and either
+//! side of them, a storage image read and written, and atomics through a texel
+//! pointer, over the image work's sampled images and a storage image of known
+//! words; and, a family of its own so a device without them is held to the
+//! rest, a multisampled image's size and samples queried.
 
 use alloc::vec::Vec;
 
@@ -174,12 +174,18 @@ fn sampled(
         exact("ImageQueryLevels"),
         (Op::IMAGE_QUERY_LEVELS, kit.uint, &[image]),
     )?;
-    op(
-        f,
-        io,
-        exact("ImageQuerySizeLod"),
-        (Op::IMAGE_QUERY_SIZE_LOD, kit.uvec(2), &[image, level]),
-    )?;
+    for (case, asked) in [
+        ("ImageQuerySizeLod", level),
+        ("ImageQuerySizeLod past its levels", io.int(f, 5)?),
+        ("ImageQuerySizeLod below its levels", io.int(f, -1)?),
+    ] {
+        op(
+            f,
+            io,
+            exact(case),
+            (Op::IMAGE_QUERY_SIZE_LOD, kit.uvec(2), &[image, asked]),
+        )?;
+    }
     for (case, code, at) in [
         (
             "ImageSampleExplicitLod",

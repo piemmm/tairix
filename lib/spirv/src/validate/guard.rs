@@ -1,8 +1,11 @@
-//! The guard pass (`plans/SHADER.md` SH6): an admitted module as a device
-//! that bounds only buffers and images is given it, every dynamic index into
-//! an array, matrix or vector of other memory held within the level it steps
-//! into — a read past it zero, a write past it nothing — as the software
-//! device holds every access; a dynamic vector component likewise.
+//! The guard pass (`plans/SHADER.md` SH6): a folded module as a device that
+//! hands it to a host's compiler is given it. Every dynamic index into an array,
+//! matrix or vector is held within the level it steps into — a read past it
+//! zero, a write past it nothing — as the software device holds every access; a
+//! dynamic vector component likewise. And the host is left nothing to assume:
+//! every integer has the software device's answer, whatever it is computed from
+//! ([`open`], [`parts`]), the module promises nothing ([`promise`]), and every
+//! output starts at nought ([`outputs`]).
 //!
 //! Each such index is compared with what it reaches of its level, and the
 //! access made through it clamped to the last element it reaches. A load's
@@ -14,15 +17,27 @@
 use alloc::vec::Vec;
 
 use super::allow::{class, Class, V1_4};
-use super::fold::literal;
+use super::fold::{literal, settled};
 use super::memory::reach;
 use super::types::{Holds, Scalar as Resolved, Ty};
 use super::view::{Scalar, Type, TypeId};
 use super::{Admitted, Refusal, Rule};
 use crate::decode::decode_owned;
 use crate::encode::{Arg, Encoder};
-use crate::enumerant::{Capability, MemoryAccess, StorageClass};
+use crate::enumerant::{Capability, Decoration, MemoryAccess, StorageClass};
 use crate::{EncodeError, Fault, Id, Instruction, Module, Op, Operand, Value, MAX_INSTRUCTIONS};
+
+mod open;
+mod outputs;
+mod parts;
+mod promise;
+mod seen;
+
+use open::Open;
+use outputs::Output;
+use parts::Parts;
+use promise::Promise;
+use seen::{bits_of, constant, shape};
 
 /// Why a module could not be guarded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -32,10 +47,13 @@ pub enum GuardError {
     /// The guarded module would pass a module's bounds: its bytes, its
     /// instructions or ids, or one of the validator's.
     TooLarge,
+    /// The module is not [folded](Admitted::fold), so a host would evaluate a
+    /// specialization its own way, or read what was never written.
+    Unfolded,
     /// The validator refused the guarded module: the pass's fault.
     Refused(Refusal),
-    /// The pass could not write the module, or left an index unbounded that
-    /// [`Guarded::new`] found: its fault.
+    /// The pass could not write the module, or left what [`Guarded::new`] found:
+    /// its fault.
     Unguarded,
 }
 
@@ -51,19 +69,29 @@ impl From<EncodeError> for GuardError {
     }
 }
 
-/// An admitted module every dynamic index of which, into a level of memory no
-/// device bounds, is held within that level.
+/// An admitted module that leaves a host no index past a length, nothing to
+/// assume, no output to start and nothing a fold evaluates or defines.
 #[derive(Debug)]
 pub struct Guarded(Admitted);
 
 impl Guarded {
-    /// `admitted`, where every dynamic index into an array, matrix or vector of
-    /// function, private, workgroup, push-constant or interface memory, and
-    /// every dynamic vector component, is clamped to the last element it
-    /// reaches; `None` where one is not.
+    /// `admitted`, where it is folded, every dynamic index into an array, matrix
+    /// or vector and every dynamic vector component is clamped to the last
+    /// element it reaches, every operation making an integer answers whatever it
+    /// may be given, nothing is promised, and each entry point starts its
+    /// outputs; `None` where any of it is not so.
     #[must_use]
     pub fn new(admitted: Admitted) -> Option<Self> {
-        bounds_every_index(&admitted).then_some(Self(admitted))
+        let held = |instruction: &Instruction| {
+            settled(admitted.module(), instruction)
+                && bounded(&admitted, instruction)
+                && Open::of(&admitted, instruction).is_none()
+                && !Parts::of(&admitted, instruction).is_some_and(Parts::is_open)
+                && Promise::of(admitted.module(), instruction).is_none()
+        };
+        let every = admitted.module().instructions().iter().all(held);
+        let started = outputs::started(&admitted).unwrap_or(false);
+        (every && started).then_some(Self(admitted))
     }
 
     /// The module.
@@ -74,16 +102,21 @@ impl Guarded {
 }
 
 impl Admitted {
-    /// This module guarded: as it stands where nothing in it needs the pass,
-    /// rewritten and admitted again where something does.
+    /// This module, a folded one, guarded: as it stands where nothing in it
+    /// needs the pass, rewritten and admitted again where something does.
     ///
     /// # Errors
     ///
+    /// [`GuardError::Unfolded`] for a module no fold made or would keep,
     /// [`GuardError::TooLarge`] for a guarded module past a module's bounds,
     /// [`GuardError::OutOfMemory`] for memory the host refuses, and
     /// [`GuardError::Refused`] or [`GuardError::Unguarded`] for the pass's
     /// own fault.
     pub fn guarded(self) -> Result<Guarded, GuardError> {
+        let module = self.module();
+        if !module.instructions().iter().all(|i| settled(module, i)) {
+            return Err(GuardError::Unfolded);
+        }
         let written = {
             let mut pass = Pass::new(&self)?;
             if pass.survey()? {
@@ -119,7 +152,7 @@ enum Plan {
     /// A copy of a reached pointer.
     Alias,
     /// A load through a reached pointer.
-    Load(Load),
+    Load(Nought),
     /// A store through a reached pointer.
     Store,
     /// An atomic through a reached pointer.
@@ -128,18 +161,22 @@ enum Plan {
     /// pointee, guarded where its source is, then a store, predicated where
     /// its target is.
     Memory {
-        load: Option<Load>,
+        load: Option<Nought>,
         store: bool,
         pointee: Id,
     },
     /// A dynamic vector extraction or insertion by an index that may be past
     /// the vector.
     Vector(Index),
+    /// An operation some of whose operands it has no answer for.
+    Open(Open),
+    /// A float split in two, of no exponent or through a reached pointer.
+    Parts(Parts),
 }
 
-/// How a load through a reached pointer reads zero past its level.
+/// How a value read past what holds it is nought.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Load {
+enum Nought {
     /// Its value selected by the condition.
     Select,
     /// Its value, a vector of this many components, selected by the condition
@@ -205,13 +242,24 @@ struct Pass<'a> {
     wide: Option<Held>,
     /// Boolean vectors of two, three and four components.
     vectors: [Option<Held>; 3],
-    /// Each constant declared, by its type and value.
+    /// Each constant declared, by its type and its value, which each component
+    /// of a vector takes.
     constants: Vec<(Id, u64, Option<Id>)>,
     /// Each null declared, by its type.
     nulls: Vec<(Id, Option<Id>)>,
+    /// Each structure declared, by its two members' types.
+    pairs: Vec<((Id, Id), Option<Id>)>,
     /// The arithmetic capabilities a value the pass selects or merges needs
     /// that the module does not declare.
     capabilities: Vec<Capability>,
+    /// The outputs entry points are to start, by function, and the types
+    /// that point to members of them.
+    outputs: Vec<Output>,
+    pointers: Vec<(TypeId, Held)>,
+    /// The function whose outputs wait to be started.
+    starting: Option<Id>,
+    /// The type the function at hand returns a value of.
+    returns: Option<Id>,
     /// The dynamic bounded indexes of the access chain at hand.
     steps: Vec<Step>,
     /// The operands of the instruction being written.
@@ -225,6 +273,10 @@ struct Pass<'a> {
     left: u32,
     segment: Option<Id>,
     head: bool,
+    /// Each sampled image the block being written, where it is split, has made
+    /// so far, by its ascending position: the id it was last made as, and in
+    /// which segment.
+    sampled: Vec<(u32, Id, Option<Id>)>,
 }
 
 impl<'a> Pass<'a> {
@@ -240,7 +292,12 @@ impl<'a> Pass<'a> {
             vectors: [None; 3],
             constants: Vec::new(),
             nulls: Vec::new(),
+            pairs: Vec::new(),
             capabilities: Vec::new(),
+            outputs: Vec::new(),
+            pointers: Vec::new(),
+            starting: None,
+            returns: None,
             steps: Vec::new(),
             args: Vec::new(),
             conditions: Vec::new(),
@@ -248,6 +305,7 @@ impl<'a> Pass<'a> {
             left: 0,
             segment: None,
             head: false,
+            sampled: Vec::new(),
         })
     }
 
@@ -255,10 +313,15 @@ impl<'a> Pass<'a> {
     /// constant and null it will name: whether it must do anything.
     fn survey(&mut self) -> Result<bool, GuardError> {
         let module = self.module;
-        let mut any = false;
+        let mut any = self.need_outputs()?;
         let mut block: Option<(Id, u32, Option<u32>)> = None;
         for (position, instruction) in (0u32..).zip(module.instructions()) {
+            any |= self.need_promise(instruction)?;
             match instruction.op() {
+                Op::FUNCTION => {
+                    self.enter(instruction)?;
+                    continue;
+                }
                 Op::LABEL => {
                     block = module.result(instruction).map(|label| (label, 0, None));
                     continue;
@@ -301,8 +364,8 @@ impl<'a> Pass<'a> {
                     0
                 }
                 Plan::Load(form) => {
-                    self.need_load(operand_id(module, instruction, 0)?, form)?;
-                    u32::from(form == Load::Split)
+                    self.need_nought(operand_id(module, instruction, 0)?, form)?;
+                    u32::from(form == Nought::Split)
                 }
                 Plan::Store => 1,
                 Plan::Atomic => {
@@ -317,9 +380,9 @@ impl<'a> Pass<'a> {
                     pointee,
                 } => {
                     if let Some(form) = load {
-                        self.need_load(pointee, form)?;
+                        self.need_nought(pointee, form)?;
                     }
-                    u32::from(store) + u32::from(load == Some(Load::Split))
+                    u32::from(store) + u32::from(load == Some(Nought::Split))
                 }
                 Plan::Vector(index) => {
                     self.need_clamp(index)?;
@@ -327,6 +390,14 @@ impl<'a> Pass<'a> {
                         self.need_null(operand_id(module, instruction, 0)?)?;
                     }
                     0
+                }
+                Plan::Open(open) => {
+                    self.need_open(open, instruction)?;
+                    0
+                }
+                Plan::Parts(parts) => {
+                    self.need_parts(parts, instruction)?;
+                    u32::from(parts.through().is_some_and(|to| self.is_reached(to)))
                 }
             };
             any = true;
@@ -348,10 +419,15 @@ impl<'a> Pass<'a> {
             .dedup_by_key(|&mut (ty, value, _)| (ty, value));
         self.nulls.sort_unstable_by_key(|&(ty, _)| ty);
         self.nulls.dedup_by_key(|&mut (ty, _)| ty);
+        self.pairs.sort_unstable_by_key(|&(of, _)| of);
+        self.pairs.dedup_by_key(|&mut (of, _)| of);
         for (_, _, id) in &mut self.constants {
             *id = Some(self.out.next_id()?);
         }
         for (_, id) in &mut self.nulls {
+            *id = Some(self.out.next_id()?);
+        }
+        for (_, id) in &mut self.pairs {
             *id = Some(self.out.next_id()?);
         }
         Ok(())
@@ -424,7 +500,18 @@ impl<'a> Pass<'a> {
             }
             Op::VECTOR_EXTRACT_DYNAMIC => self.vector_index(id(2)?, id(3)?)?,
             Op::VECTOR_INSERT_DYNAMIC => self.vector_index(id(2)?, id(4)?)?,
-            _ => Plan::Keep,
+            _ => match (
+                Open::of(self.admitted, instruction),
+                Parts::of(self.admitted, instruction),
+            ) {
+                (Some(open), _) => Plan::Open(open),
+                (None, Some(parts))
+                    if parts.is_open() || parts.through().is_some_and(|to| self.is_reached(to)) =>
+                {
+                    Plan::Parts(parts)
+                }
+                _ => Plan::Keep,
+            },
         })
     }
 
@@ -443,7 +530,7 @@ impl<'a> Pass<'a> {
                 return Err(GuardError::Unguarded);
             };
             let (length, next) = level(admitted, ty, index).ok_or(GuardError::Unguarded)?;
-            if let Some(length) = length.filter(|_| constant(admitted, index).is_none()) {
+            if let Some(length) = length.filter(|&length| !clamped(admitted, index, length)) {
                 let (ty, width) = integer(admitted, index).ok_or(GuardError::Unguarded)?;
                 let index = Index {
                     id: index,
@@ -461,7 +548,7 @@ impl<'a> Pass<'a> {
     }
 
     /// A dynamic vector operation's plan: the vector `vector` indexed by
-    /// `index`, kept where `index` is a constant within it.
+    /// `index`, kept where `index` is always within it.
     fn vector_index(&self, vector: Id, index: Id) -> Result<Plan, GuardError> {
         let admitted = self.admitted;
         let Some(Type::Vector { count, .. }) =
@@ -469,7 +556,7 @@ impl<'a> Pass<'a> {
         else {
             return Err(GuardError::Unguarded);
         };
-        if constant(admitted, index).is_some_and(|(value, width)| value < reach(count, width)) {
+        if clamped(admitted, index, count) {
             return Ok(Plan::Keep);
         }
         let (ty, width) = integer(admitted, index).ok_or(GuardError::Unguarded)?;
@@ -481,16 +568,16 @@ impl<'a> Pass<'a> {
         }))
     }
 
-    /// How a load of `ty` through a reached pointer reads zero past its level.
-    fn form(&self, ty: Id) -> Result<Load, GuardError> {
+    /// How a value of `ty` is nought where it is read past what holds it.
+    fn form(&self, ty: Id) -> Result<Nought, GuardError> {
         let modern = self.module.version() >= V1_4;
         let of = self.admitted.type_id(ty).ok_or(GuardError::Unguarded)?;
         Ok(match self.admitted.ty(of).ok_or(GuardError::Unguarded)? {
-            Type::Vector { count, .. } if !modern => Load::Splat(count),
+            Type::Vector { count, .. } if !modern => Nought::Splat(count),
             Type::Array { .. } | Type::Struct { .. } | Type::Matrix { .. } if !modern => {
-                Load::Split
+                Nought::Split
             }
-            _ => Load::Select,
+            _ => Nought::Select,
         })
     }
 
@@ -512,9 +599,9 @@ impl<'a> Pass<'a> {
             .ok_or(GuardError::Unguarded)
     }
 
-    fn need_load(&mut self, ty: Id, form: Load) -> Result<(), GuardError> {
+    fn need_nought(&mut self, ty: Id, form: Nought) -> Result<(), GuardError> {
         self.need_null(ty)?;
-        if let Load::Splat(count) = form {
+        if let Nought::Splat(count) = form {
             self.need_vector(count)?;
         }
         Ok(())
@@ -532,7 +619,7 @@ impl<'a> Pass<'a> {
         let bound = reach(index.length, width);
         let last = bound.checked_sub(1).ok_or(GuardError::Unguarded)?;
         for value in [bound, last] {
-            push(&mut self.constants, (ty, value, None))?;
+            note(&mut self.constants, (ty, value, None))?;
         }
         Ok(())
     }
@@ -562,7 +649,7 @@ impl<'a> Pass<'a> {
                 push(&mut self.capabilities, capability)?;
             }
         }
-        push(&mut self.nulls, (ty, None))
+        note(&mut self.nulls, (ty, None))
     }
 
     fn need_bool(&mut self) -> Result<Id, GuardError> {
@@ -677,6 +764,9 @@ impl<'a> Pass<'a> {
         }
         for &(ty, value, id) in &self.constants {
             let id = id.ok_or(GuardError::Unguarded)?;
+            if component_type(self.module, ty).is_some() {
+                continue;
+            }
             let scalar = if self.wide.is_some_and(|held| held.fresh && held.id == ty) {
                 Scalar::Int {
                     width: 32,
@@ -696,18 +786,49 @@ impl<'a> Pass<'a> {
             self.out
                 .emit(Op::CONSTANT, &[Arg::Id(ty), Arg::Id(id), value])?;
         }
+        for &(ty, value, id) in &self.constants {
+            let Some(component) = component_type(self.module, ty) else {
+                continue;
+            };
+            let Some(Type::Vector { count, .. }) = self
+                .admitted
+                .type_id(ty)
+                .and_then(|of| self.admitted.ty(of))
+            else {
+                return Err(GuardError::Unguarded);
+            };
+            let component = declared(&self.constants, (component, value))?;
+            let id = id.ok_or(GuardError::Unguarded)?;
+            let args = [ty, id, component, component, component, component].map(Arg::Id);
+            let used = args
+                .get(..vector_slot(count)? + 4)
+                .ok_or(GuardError::Unguarded)?;
+            self.out.emit(Op::CONSTANT_COMPOSITE, used)?;
+        }
         for &(ty, id) in &self.nulls {
             let id = id.ok_or(GuardError::Unguarded)?;
             self.out
                 .emit(Op::CONSTANT_NULL, &[Arg::Id(ty), Arg::Id(id)])?;
         }
-        Ok(())
+        for &((first, second), id) in &self.pairs {
+            let id = id.ok_or(GuardError::Unguarded)?;
+            self.out
+                .emit(Op::TYPE_STRUCT, &[id, first, second].map(Arg::Id))?;
+        }
+        self.declare_pointers()
     }
 
     fn instruction(&mut self, position: u32, instruction: &Instruction) -> Result<(), GuardError> {
         let module = self.module;
         let op = instruction.op();
+        self.start_outputs(instruction)?;
         match op {
+            Op::FUNCTION => {
+                self.enter(instruction)?;
+                self.starting = module.result(instruction);
+                return self.keep(instruction);
+            }
+            Op::DECORATE if self.bars_combining(instruction) => return Ok(()),
             Op::LABEL => return self.label(instruction),
             Op::PHI => return self.phi(instruction),
             Op::LINE | Op::NO_LINE => return Ok(self.out.copy(module, instruction)?),
@@ -723,8 +844,12 @@ impl<'a> Pass<'a> {
         if terminates(op) && self.left != 0 {
             return Err(GuardError::Unguarded);
         }
+        if op == Op::SAMPLED_IMAGE && self.block.is_some() {
+            let made = module.result(instruction).ok_or(GuardError::Unguarded)?;
+            push(&mut self.sampled, (position, made, self.segment))?;
+        }
         match self.plan(instruction)? {
-            Plan::Keep => Ok(self.out.copy(module, instruction)?),
+            Plan::Keep => self.keep(instruction),
             Plan::Chain => self.chain(position, instruction),
             Plan::Alias => {
                 let condition = self.condition(operand_id(module, instruction, 2)?)?;
@@ -745,7 +870,7 @@ impl<'a> Pass<'a> {
             Plan::Store => {
                 let condition = self.condition(operand_id(module, instruction, 0)?)?;
                 let (_, merge) = self.open(condition)?;
-                self.out.copy(module, instruction)?;
+                self.keep(instruction)?;
                 self.close(merge).map(drop)
             }
             Plan::Atomic => self.atomic(instruction),
@@ -755,7 +880,23 @@ impl<'a> Pass<'a> {
                 pointee,
             } => self.memory(instruction, (load, store), pointee),
             Plan::Vector(index) => self.vector(instruction, index),
+            Plan::Open(open) => self.write_open(open, instruction),
+            Plan::Parts(parts) => self.write_parts(parts, instruction),
         }
+    }
+
+    /// Whether `decoration` keeps an operation the pass writes out of others from
+    /// being combined with them, which says nothing of an integer and only the
+    /// operation as it stood could bear.
+    fn bars_combining(&self, decoration: &Instruction) -> bool {
+        let module = self.module;
+        let bars = Value::Word(Decoration::NO_CONTRACTION.0);
+        let operands = module.operands(decoration);
+        operands.get(1).map(|operand| module.value(operand)) == Some(bars)
+            && operand_id(module, decoration, 0)
+                .ok()
+                .and_then(|target| module.definition(target))
+                .is_some_and(|operation| Open::of(self.admitted, operation).is_some())
     }
 
     fn label(&mut self, instruction: &Instruction) -> Result<(), GuardError> {
@@ -767,7 +908,52 @@ impl<'a> Pass<'a> {
         self.left = self.block.map_or(0, |split| split.count);
         self.head = self.block.is_some_and(|split| split.merge.is_some());
         self.segment = Some(label);
+        self.sampled.clear();
         Ok(self.out.copy(self.module, instruction)?)
+    }
+
+    /// The sampled image `instruction` takes, made again in its own segment where
+    /// a split has left it in an earlier one: a sampled image is taken only in
+    /// the block that makes it. `None` where the one it names stands.
+    fn made_here(&mut self, instruction: &Instruction) -> Result<Option<Id>, GuardError> {
+        if self.block.is_none() {
+            return Ok(None);
+        }
+        let module = self.module;
+        let Some((named, made)) = operand_id(module, instruction, SAMPLED)
+            .ok()
+            .and_then(|named| Some((named, module.definition(named)?)))
+            .filter(|(_, made)| made.op() == Op::SAMPLED_IMAGE)
+        else {
+            return Ok(None);
+        };
+        let at = module
+            .position(named)
+            .and_then(|at| u32::try_from(at).ok())
+            .and_then(|at| self.sampled.binary_search_by_key(&at, |held| held.0).ok())
+            .ok_or(GuardError::Unguarded)?;
+        let (_, id, segment) = self.sampled.get_mut(at).ok_or(GuardError::Unguarded)?;
+        if *segment != self.segment {
+            let again = self.out.next_id()?;
+            let part = |n| operand_id(module, made, n).map(Arg::Id);
+            let args = [part(0)?, Arg::Id(again), part(2)?, part(3)?];
+            self.out.emit(Op::SAMPLED_IMAGE, &args)?;
+            (*id, *segment) = (again, self.segment);
+        }
+        Ok((*id != named).then_some(*id))
+    }
+
+    /// Write `instruction` with the arguments held, but for the sampled image it
+    /// takes, which is `sampled` where that is one.
+    fn emit_held(
+        &mut self,
+        instruction: &Instruction,
+        sampled: Option<Id>,
+    ) -> Result<(), GuardError> {
+        if let Some(sampled) = sampled {
+            *self.args.get_mut(SAMPLED).ok_or(GuardError::Unguarded)? = Arg::Id(sampled);
+        }
+        Ok(self.out.emit(instruction.op(), &self.args)?)
     }
 
     fn split_of(&self, label: Id) -> Option<Split> {
@@ -815,13 +1001,11 @@ impl<'a> Pass<'a> {
             .and_then(|at| module.instructions().get(at as usize))
             .ok_or(GuardError::Unguarded)?;
         let body = self.out.next_id()?;
-        self.args.clear();
-        reserve(&mut self.args, module.operands(merge).len())?;
-        for (n, operand) in module.operands(merge).iter().enumerate() {
-            self.args.push(match arg_of(module, *operand) {
-                Arg::Id(target) if n == 1 && target == split.label => Arg::Id(body),
-                arg => arg,
-            });
+        self.set_kept(merge)?;
+        if let Some(Arg::Id(target)) = self.args.get_mut(1) {
+            if *target == split.label {
+                *target = body;
+            }
         }
         self.out.emit(Op::LOOP_MERGE, &self.args)?;
         self.out.emit(Op::BRANCH, &[Arg::Id(body)])?;
@@ -879,7 +1063,7 @@ impl<'a> Pass<'a> {
             };
             self.args.push(arg);
         }
-        self.out.emit(chain.op(), &self.args)?;
+        self.out.emit(Op::ACCESS_CHAIN, &self.args)?;
         push(
             &mut self.conditions,
             (position, condition.ok_or(GuardError::Unguarded)?),
@@ -947,14 +1131,7 @@ impl<'a> Pass<'a> {
     }
 
     fn constant(&self, ty: Id, value: u64) -> Result<Id, GuardError> {
-        let at = self
-            .constants
-            .binary_search_by_key(&(ty, value), |&(of, v, _)| (of, v))
-            .map_err(|_| GuardError::Unguarded)?;
-        self.constants
-            .get(at)
-            .and_then(|&(_, _, id)| id)
-            .ok_or(GuardError::Unguarded)
+        declared(&self.constants, (ty, value))
     }
 
     fn null(&self, ty: Id) -> Result<Id, GuardError> {
@@ -972,40 +1149,51 @@ impl<'a> Pass<'a> {
     /// `condition`, with the memory operands `masks`: zero past them.
     fn guarded_load(
         &mut self,
-        form: Load,
+        form: Nought,
         (ty, result, pointer): (Id, Id, Id),
         condition: Id,
-        masks: &'a [Operand],
+        masks: &[Operand],
     ) -> Result<(), GuardError> {
-        let null = self.null(ty)?;
         let loaded = self.out.next_id()?;
-        if form == Load::Split {
+        if form == Nought::Split {
             let (then, merge) = self.open(condition)?;
             self.load((ty, loaded, pointer), masks)?;
             let before = self.close(merge)?;
+            let null = self.null(ty)?;
             let merged = [ty, result, loaded, then, null, before].map(Arg::Id);
             return Ok(self.out.emit(Op::PHI, &merged)?);
         }
         self.load((ty, loaded, pointer), masks)?;
+        self.or_nought(form, (ty, result), (condition, loaded))
+    }
+
+    /// `value`, of `ty`, into `result` where `condition` holds, else nought: a
+    /// type [`Self::form`] selects rather than splits for, as `form` says.
+    fn or_nought(
+        &mut self,
+        form: Nought,
+        (ty, result): (Id, Id),
+        (condition, value): (Id, Id),
+    ) -> Result<(), GuardError> {
         let chooser = match form {
-            Load::Splat(count) => self.splat(condition, count)?,
-            Load::Select | Load::Split => condition,
+            Nought::Splat(count) => self.splat(condition, count)?,
+            Nought::Select => condition,
+            Nought::Split => return Err(GuardError::Unguarded),
         };
-        let selected = [ty, result, chooser, loaded, null].map(Arg::Id);
+        let null = self.null(ty)?;
+        let selected = [ty, result, chooser, value, null].map(Arg::Id);
         Ok(self.out.emit(Op::SELECT, &selected)?)
     }
 
     fn load(
         &mut self,
         (ty, result, pointer): (Id, Id, Id),
-        masks: &'a [Operand],
+        masks: &[Operand],
     ) -> Result<(), GuardError> {
-        let module = self.module;
         self.args.clear();
-        reserve(&mut self.args, masks.len() + 3)?;
+        reserve(&mut self.args, 3)?;
         self.args.extend([ty, result, pointer].map(Arg::Id));
-        self.args
-            .extend(masks.iter().map(|mask| arg_of(module, *mask)));
+        self.push_masks(masks)?;
         Ok(self.out.emit(Op::LOAD, &self.args)?)
     }
 
@@ -1097,7 +1285,7 @@ impl<'a> Pass<'a> {
     fn memory(
         &mut self,
         instruction: &Instruction,
-        (load, store): (Option<Load>, bool),
+        (load, store): (Option<Nought>, bool),
         pointee: Id,
     ) -> Result<(), GuardError> {
         let module = self.module;
@@ -1121,10 +1309,9 @@ impl<'a> Pass<'a> {
             None
         };
         self.args.clear();
-        reserve(&mut self.args, to.len() + 2)?;
+        reserve(&mut self.args, 2)?;
         self.args.extend([target, value].map(Arg::Id));
-        self.args
-            .extend(to.iter().map(|mask| arg_of(module, *mask)));
+        self.push_masks(to)?;
         self.out.emit(Op::STORE, &self.args)?;
         match merge {
             Some(merge) => self.close(merge).map(drop),
@@ -1155,21 +1342,85 @@ impl<'a> Pass<'a> {
         let insert = [ty, result, vector, kept, clamped].map(Arg::Id);
         Ok(self.out.emit(Op::VECTOR_INSERT_DYNAMIC, &insert)?)
     }
+
+    /// `op` of `args`, of the type `ty`, into an id of its own.
+    fn make(&mut self, op: Op, ty: Id, args: &[Id]) -> Result<Id, GuardError> {
+        let made = self.out.next_id()?;
+        self.give((op, ty, made), args)?;
+        Ok(made)
+    }
+
+    fn give(&mut self, (op, ty, result): Written, args: &[Id]) -> Result<(), GuardError> {
+        self.args.clear();
+        reserve(&mut self.args, 2 + args.len())?;
+        self.args.extend([ty, result].map(Arg::Id));
+        self.args.extend(args.iter().copied().map(Arg::Id));
+        Ok(self.out.emit(op, &self.args)?)
+    }
+
+    /// The type of the value `id`.
+    fn typed(&self, id: Id) -> Result<Id, GuardError> {
+        self.module
+            .definition(id)
+            .and_then(|definition| self.module.result_type(definition))
+            .ok_or(GuardError::Unguarded)
+    }
+
+    /// The bits of each component of the type `ty`.
+    fn width(&self, ty: Id) -> Result<u32, GuardError> {
+        shape(self.admitted, ty)
+            .map(|(scalar, _)| bits_of(scalar))
+            .ok_or(GuardError::Unguarded)
+    }
+
+    /// Declare what comparing values of the type `ty` answers.
+    fn need_truth(&mut self, ty: Id) -> Result<(), GuardError> {
+        match shape(self.admitted, ty) {
+            Some((_, 1)) => self.need_bool().map(drop),
+            Some((_, count)) => self.need_vector(count),
+            None => Err(GuardError::Unguarded),
+        }
+    }
+
+    /// What [`Self::need_truth`] declared.
+    fn truth(&self, ty: Id) -> Result<Id, GuardError> {
+        let held: Option<Held> = match shape(self.admitted, ty) {
+            Some((_, 1)) => self.boolean,
+            Some((_, count)) => self.vectors.get(vector_slot(count)?).copied().flatten(),
+            None => None,
+        };
+        held.map(|held| held.id).ok_or(GuardError::Unguarded)
+    }
+
+    /// Declare a constant of the type `ty`, each of its components `value`.
+    fn need_constant(&mut self, ty: Id, value: u64) -> Result<(), GuardError> {
+        if let Some(component) = component_type(self.module, ty) {
+            note(&mut self.constants, (component, value, None))?;
+        }
+        note(&mut self.constants, (ty, value, None))
+    }
 }
 
-/// Whether every dynamic index of `admitted` into a bounded level, and every
+/// The constant among `constants`, in order, of a type and value.
+fn declared(constants: &[(Id, u64, Option<Id>)], of: (Id, u64)) -> Result<Id, GuardError> {
+    constants
+        .binary_search_by_key(&of, |&(ty, value, _)| (ty, value))
+        .ok()
+        .and_then(|at| constants.get(at)?.2)
+        .ok_or(GuardError::Unguarded)
+}
+
+/// Whether every dynamic index of `instruction` into a bounded level, and its
 /// dynamic vector component, is clamped to the last element it reaches.
-fn bounds_every_index(admitted: &Admitted) -> bool {
+fn bounded(admitted: &Admitted, instruction: &Instruction) -> bool {
     let module = admitted.module();
-    module.instructions().iter().all(|instruction| {
-        let id = |n| operand_id(module, instruction, n).ok();
-        match instruction.op() {
-            Op::ACCESS_CHAIN | Op::IN_BOUNDS_ACCESS_CHAIN => chain_bounded(admitted, instruction),
-            Op::VECTOR_EXTRACT_DYNAMIC => vector_bounded(admitted, id(2), id(3)),
-            Op::VECTOR_INSERT_DYNAMIC => vector_bounded(admitted, id(2), id(4)),
-            _ => true,
-        }
-    })
+    let id = |n| operand_id(module, instruction, n).ok();
+    match instruction.op() {
+        Op::ACCESS_CHAIN | Op::IN_BOUNDS_ACCESS_CHAIN => chain_bounded(admitted, instruction),
+        Op::VECTOR_EXTRACT_DYNAMIC => vector_bounded(admitted, id(2), id(3)),
+        Op::VECTOR_INSERT_DYNAMIC => vector_bounded(admitted, id(2), id(4)),
+        _ => true,
+    }
 }
 
 fn chain_bounded(admitted: &Admitted, chain: &Instruction) -> bool {
@@ -1246,9 +1497,9 @@ fn clamped(admitted: &Admitted, index: Id, length: u32) -> bool {
     }
 }
 
-/// Whether the pass bounds indexes into memory of `class`: what no device
-/// bounds by the resource bound, as it does a buffer, an image and a
-/// descriptor.
+/// Whether the pass bounds indexes into memory of `class`: any but a handle's.
+/// A device bounds a buffer by the range it was bound, never by what its module
+/// declares of it, and Vulkan answers no index past that.
 const fn guarded_class(class: StorageClass) -> bool {
     matches!(
         class,
@@ -1258,16 +1509,19 @@ const fn guarded_class(class: StorageClass) -> bool {
             | StorageClass::PUSH_CONSTANT
             | StorageClass::INPUT
             | StorageClass::OUTPUT
+            | StorageClass::UNIFORM
+            | StorageClass::STORAGE_BUFFER
     )
 }
 
 /// Stepping into `ty` by `index`: the length of the level a dynamic index is
-/// bounded by — an array's, a matrix's columns, a vector's components — and
-/// the type stepped to, where there is one; `None` for a type an access chain
-/// may not step into here.
+/// bounded by — an array's, a matrix's columns, a vector's components, none for
+/// an array as long as its buffer — and the type stepped to, where there is
+/// one; `None` for a type an access chain may not step into here.
 fn level(admitted: &Admitted, ty: TypeId, index: Id) -> Option<(Option<u32>, Option<TypeId>)> {
     Some(match admitted.ty(ty)? {
         Type::Array { element, length } => (Some(length), Some(element)),
+        Type::RuntimeArray { element } => (None, Some(element)),
         Type::Matrix {
             column, columns, ..
         } => (Some(columns), Some(column)),
@@ -1279,26 +1533,6 @@ fn level(admitted: &Admitted, ty: TypeId, index: Id) -> Option<(Option<u32>, Opt
         }
         _ => return None,
     })
-}
-
-/// The value of the integer `OpConstant` `id`, within its width, and the
-/// width.
-fn constant(admitted: &Admitted, id: Id) -> Option<(u64, u32)> {
-    let module = admitted.module();
-    let instruction = module
-        .definition(id)
-        .filter(|instruction| instruction.op() == Op::CONSTANT)?;
-    let Type::Scalar(Scalar::Int { width, .. }) = admitted.ty(admitted.result_type(instruction)?)?
-    else {
-        return None;
-    };
-    let Value::Number(value) = module.value(module.operands(instruction).get(2)?) else {
-        return None;
-    };
-    let mask = u64::MAX
-        .checked_shr(64u32.saturating_sub(width))
-        .unwrap_or(0);
-    Some((value & mask, width))
 }
 
 /// The type of the value `id`.
@@ -1425,8 +1659,29 @@ const fn vector_slot(count: u32) -> Result<usize, GuardError> {
     }
 }
 
+/// An operation to write, and its result's type and id.
+type Written = (Op, Id, Id);
+
+/// Where an instruction taking a sampled image names it.
+const SAMPLED: usize = 2;
+
 fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), GuardError> {
     reserve(list, 1)?;
+    list.push(item);
+    Ok(())
+}
+
+/// Note `item` in `list`, put in order without its repeats whenever it is full
+/// and made longer only once half of it differs: never much longer than what
+/// differs in it, however often each is noted.
+fn note<T: Ord>(list: &mut Vec<T>, item: T) -> Result<(), GuardError> {
+    if list.len() == list.capacity() {
+        list.sort_unstable();
+        list.dedup();
+        if list.len() >= list.capacity() / 2 {
+            reserve(list, list.len().max(16))?;
+        }
+    }
     list.push(item);
     Ok(())
 }

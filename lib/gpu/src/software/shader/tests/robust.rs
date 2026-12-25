@@ -1,10 +1,11 @@
 //! Accesses past every kind of resource: a storage and a uniform buffer
-//! bound over less than their block, texel buffers, a storage image viewed
-//! at one level and an array at one layer, a sampled image viewed at one
-//! level, push constants, and workgroup, private and function arrays. Each
-//! reads zero past what it reaches and writes nothing there. An array of
-//! descriptors is indexed only by constants within it, which its layout
-//! covers, so none is reached past.
+//! bound over less than their block, an array and a vector of theirs with more
+//! of the buffer after them, texel buffers, a storage image viewed at one level
+//! and an array at one layer, a sampled image viewed at one level, push
+//! constants, and workgroup, private and function arrays. Each reads zero past
+//! what it reaches and writes nothing there. An array of descriptors is indexed
+//! only by constants within it, which its layout covers, so none is reached
+//! past.
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -51,7 +52,8 @@ OpMemberDecorate %block 0 Offset 0
 OpDecorate %words ArrayStride 4
 OpDecorate %data_block Block
 OpMemberDecorate %data_block 0 Offset 0
-OpDecorate %sixteen_words ArrayStride 4
+OpMemberDecorate %data_block 1 Offset 16
+OpDecorate %twelve_words ArrayStride 4
 OpDecorate %ubo_block Block
 OpMemberDecorate %ubo_block 0 Offset 0
 OpDecorate %four_vecs ArrayStride 16
@@ -67,10 +69,12 @@ OpDecorate %four_words ArrayStride 4
 %v3uint = OpTypeVector %uint 3
 %v4uint = OpTypeVector %uint 4
 %c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
 %c2 = OpConstant %uint 2
 %c4 = OpConstant %uint 4
-%c16 = OpConstant %uint 16
+%c12 = OpConstant %uint 12
 %c100 = OpConstant %uint 100
+%c200 = OpConstant %uint 200
 %c300 = OpConstant %uint 300
 %c600 = OpConstant %uint 600
 %c700 = OpConstant %uint 700
@@ -85,8 +89,9 @@ OpDecorate %four_words ArrayStride 4
 %block = OpTypeStruct %words
 %block_ptr = OpTypePointer StorageBuffer %block
 %word_ptr = OpTypePointer StorageBuffer %uint
-%sixteen_words = OpTypeArray %uint %c16
-%data_block = OpTypeStruct %sixteen_words
+%four_words = OpTypeArray %uint %c4
+%twelve_words = OpTypeArray %uint %c12
+%data_block = OpTypeStruct %four_words %twelve_words
 %data_ptr = OpTypePointer StorageBuffer %data_block
 %four_vecs = OpTypeArray %v4uint %c4
 %ubo_block = OpTypeStruct %four_vecs
@@ -102,7 +107,6 @@ OpDecorate %four_words ArrayStride 4
 %storage_array_ptr = OpTypePointer UniformConstant %storage_array
 %sampled_2d = OpTypeImage %uint 2D 0 0 0 1 Unknown
 %sampled_2d_ptr = OpTypePointer UniformConstant %sampled_2d
-%four_words = OpTypeArray %uint %c4
 %push_block = OpTypeStruct %four_words
 %push_ptr = OpTypePointer PushConstant %push_block
 %push_word = OpTypePointer PushConstant %uint
@@ -150,8 +154,14 @@ OpDecorate %four_words ArrayStride 4
 %dp = OpAccessChain %word_ptr %data %c0 %i
 OpStore %dp %v100
 %d = OpLoad %uint %dp
+%v200 = OpIAdd %uint %i %c200
+%rp = OpAccessChain %word_ptr %data %c1 %i
+OpStore %rp %v200
+%rest = OpLoad %uint %rp
 %up = OpAccessChain %uniform_word %ubo %c0 %y %x
 %u = OpLoad %uint %up
+%cp = OpAccessChain %uniform_word %ubo %c0 %c0 %i
+%c = OpLoad %uint %cp
 %st = OpLoad %storage_texels_t %stexels
 %v300 = OpIAdd %uint %i %c300
 %v300v = OpCompositeConstruct %v4uint %v300 %c0 %c0 %c0
@@ -208,8 +218,9 @@ OpFunctionEnd
 "#;
 
 /// What each lane writes, in order.
-const READ: [&str; 14] = [
-    "%d", "%u", "%s", "%t", "%l", "%a", "%f", "%p", "%wgv", "%wgg", "%pvv", "%pgv", "%fvv", "%fgv",
+const READ: [&str; 16] = [
+    "%d", "%rest", "%u", "%c", "%s", "%t", "%l", "%a", "%f", "%p", "%wgv", "%wgg", "%pvv", "%pgv",
+    "%fvv", "%fgv",
 ];
 
 const SENTINEL: u32 = 0xa5a5_a5a5;
@@ -246,8 +257,10 @@ fn expected(i: u32) -> [u32; READ.len()] {
     let below = |limit: u32, value: u32| if i < limit { value } else { 0 };
     let in_level = x < 2 && y < 2;
     [
-        below(8, 100 + i),
+        below(4, 100 + i),
+        below(8, 200 + i),
         below(8, 2000 + i),
+        below(4, 2000 + i),
         below(4, 300 + i),
         below(4, 500 + i),
         if in_level { 600 + i } else { 0 },
@@ -382,7 +395,7 @@ fn an_access_past_every_kind_of_resource_reads_zero_and_writes_nothing() {
 fn guarded_the_module_reads_and_leaves_what_its_source_does() {
     let source = admitted();
     let bytes = source.module().bytes().to_vec();
-    let guarded = super::guarded(source);
+    let guarded = super::guarded(&source);
     assert_ne!(
         guarded.module().bytes(),
         bytes.as_slice(),
@@ -431,7 +444,7 @@ fn past_every_resource(module: Admitted) {
         &context,
         module,
         &[
-            Bound(DescriptorType::StorageBuffer, alloc::vec![range(DATA, 32)]),
+            Bound(DescriptorType::StorageBuffer, alloc::vec![range(DATA, 48)]),
             Bound(
                 DescriptorType::UniformBuffer,
                 alloc::vec![range(UNIFORM, 32)],
@@ -468,7 +481,8 @@ fn past_every_resource(module: Admitted) {
     }
 
     let mut landed = initial;
-    fill(&mut landed, (DATA, 8), 100);
+    fill(&mut landed, (DATA, 4), 100);
+    fill(&mut landed, (DATA + 16, 8), 200);
     fill(&mut landed, (STORAGE_TEXELS, 4), 300);
     assert_eq!(
         read_words(&held, 512),

@@ -3,6 +3,8 @@
 //! and the pointer drawn over them and never into them, and what has
 //! changed since the picture was last painted.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::display::{DamageList, MAX_DAMAGE_RECTS};
@@ -54,6 +56,13 @@ pub struct Picture {
     at: Option<(i32, i32)>,
     /// What changed since the picture was last painted.
     changed: Region,
+}
+
+/// What the user is told of the screen titled `title` that is not shown,
+/// `why` saying what stopped it.
+#[must_use]
+pub fn unshown(title: &str, why: &str) -> String {
+    format!("{title}'s screen could not be shown: {why}.")
 }
 
 /// `&RRGGBB` as an opaque colour: a border's, or a guest pixel's.

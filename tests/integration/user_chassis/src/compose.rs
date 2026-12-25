@@ -11,6 +11,7 @@ use tairix_itest_heap_frames::heap_pool;
 use tairix_itest_port_kernel::{fail, fail_with, pass, NOTED, SERIAL_SINK};
 use tairix_kernel::dispatch_core::DISPATCH_SLOT;
 use tairix_kernel::hwtree_store::HW_TREE_SOURCE;
+use tairix_kernel_core::memstats::MEM_STATS;
 use tairix_kernel_core::sysmem::SystemMemory;
 use tairix_kernel_core::{
     build_dma_quarantine, forever, publish_scheduler_hooks, AddressSpaceRegistry, DispatchHook,
@@ -600,7 +601,7 @@ fn services<V: Vertical>(
         forever(Box::new(KernelProcessWait::new(arch)));
     let signal: &'static KernelProcessSignal<PortArch, Scheduler<PortArch>> =
         forever(Box::new(KernelProcessSignal::new(wait, sched, caps)));
-    let live: &'static LiveMemMap<PortArch> = forever(Box::new(LiveMemMap::new(arch)));
+    let live: &'static LiveMemMap<PortArch> = forever(Box::new(LiveMemMap::new(arch, &MEM_STATS)));
 
     let kernel = Kernel {
         audit,
@@ -630,7 +631,7 @@ fn services<V: Vertical>(
             &NULL_SEAT_REGISTRY,
             live,
             forever(Box::new(LiveMmioMap::new(arch))),
-            forever(Box::new(LiveDmaAlloc::new(arch))),
+            forever(Box::new(LiveDmaAlloc::new(arch, &MEM_STATS))),
         )
         .with_peer_watch(peer_watch)
         .with_hw_tree(&HW_TREE_SOURCE)

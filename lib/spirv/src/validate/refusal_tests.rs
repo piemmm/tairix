@@ -7,7 +7,7 @@ use core::fmt::Write as _;
 
 use super::assemble::{admit, admit_version, refused, with};
 use super::tests::{COMPUTE, FRAGMENT, VERTEX};
-use crate::enumerant::{Capability, Decoration, Dim, ExecutionMode};
+use crate::enumerant::{Capability, Decoration, Dim, ExecutionMode, Scope};
 use crate::{Kind, Limit, Op, Rule, Version};
 
 /// `COMPUTE` with `line` added after the line holding `anchor`.
@@ -98,6 +98,27 @@ fn instructions_out_of_section_order_are_refused() {
         "OpSourceContinued \"more\"",
     );
     assert_eq!(refused(&module), Rule::Layout);
+}
+
+#[test]
+fn a_value_is_said_to_be_uniform_only_over_a_subgroup_or_a_workgroup() {
+    let said = |target: &str, scope: Scope| {
+        let module = after(
+            COMPUTE,
+            "OpDecorate %block Block",
+            &format!("OpDecorateId {target} UniformId %over"),
+        );
+        let over = format!("%over = OpConstant %uint {}", scope.0);
+        after(&module, "%zero = OpConstant %uint 0", &over)
+    };
+    for scope in [Scope::SUBGROUP, Scope::WORKGROUP] {
+        admit(&said("%w", scope)).expect("admitted");
+    }
+    let refusal = Rule::DecorationTarget(Decoration::UNIFORM_ID);
+    for scope in [Scope::DEVICE, Scope::INVOCATION] {
+        assert_eq!(refused(&said("%w", scope)), refusal);
+    }
+    assert_eq!(refused(&said("%buf", Scope::SUBGROUP)), refusal);
 }
 
 #[test]
@@ -1033,24 +1054,32 @@ fn an_integer_fragment_input_that_is_not_flat_is_refused() {
     super::assemble::admit(&flat).expect("admitted");
 }
 
+/// Written or only read: what a stage reads there before it writes it is its
+/// own depth, which takes the fragment's place.
 #[test]
-fn a_written_depth_without_depth_replacing_is_refused() {
+fn a_depth_named_without_depth_replacing_is_refused() {
     let module = after(FRAGMENT, "%colour = OpVariable %out_v4 Output", "%out_float = OpTypePointer Output %float\n%depth = OpVariable %out_float Output\n%near = OpConstant %float 0");
     let module = after(
         &module,
         "OpDecorate %colour Location 0",
         "OpDecorate %depth BuiltIn FragDepth",
     );
-    let module = after(&module, "OpStore %colour %d", "OpStore %depth %near");
     let module = with(
         &module,
         "\"main\" %uv %colour %tex",
         "\"main\" %uv %colour %tex %depth",
     );
-    assert_eq!(
-        refused(&module),
-        Rule::ExecutionMode(ExecutionMode::DEPTH_REPLACING)
-    );
+    for named in ["OpStore %depth %near", "%own = OpLoad %float %depth"] {
+        let module = after(&module, "OpStore %colour %d", named);
+        assert_eq!(
+            refused(&module),
+            Rule::ExecutionMode(ExecutionMode::DEPTH_REPLACING)
+        );
+        let mode = "OpExecutionMode %main OriginUpperLeft";
+        let replacing = after(&module, mode, "OpExecutionMode %main DepthReplacing");
+        super::assemble::admit(&replacing).expect("admitted");
+    }
+    super::assemble::admit(&module).expect("one listed and never named is none of its own");
 }
 
 #[test]

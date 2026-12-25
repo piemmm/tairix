@@ -181,9 +181,11 @@ when convenient), with one staged follow-up below.
   `KernelMemoryStats.free_bytes` — read through sysinfod's
   `KERNEL_MEMORY_STATS` query under its manifest's `CAP_SYSINFO_KERNEL` —
   equals the baseline **exactly** (the host-tested
-  `tairix_test_memsoak::verdict`). On failure it prints `MEMSOAK FAIL
-  baseline=… final=…` and parks forever, so the run times out fail-loud
-  with the numbers in the transcript.
+  `tairix_test_memsoak::verdict`). It then asks for more memory than is
+  free, which the kernel's caches must make up (`plans/SMARTRAM.md` SMART2).
+  On failure it prints `MEMSOAK FAIL baseline=… final=…`, or what was
+  refused, and parks forever, so the run times out fail-loud with the
+  reason in the transcript.
 
 ### I3. `top -d0` crashes the OS after ~1 h on a 180 MiB instance
 

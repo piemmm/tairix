@@ -1573,7 +1573,7 @@ impl Round {
         let indexed = rng.below(2) == 0;
         let index = indexed.then(|| draw_index_buffer(rng, (&mut faults, &mut reaches)));
         let count = if rng.below(2) == 0 {
-            draw_direct_count(rng, indexed, &mut faults)
+            draw_direct_count(rng, index.map(|index| self.held(index)), &mut faults)
         } else {
             Self::draw_records(rng, indexed, (&mut faults, &mut reaches))
         };
@@ -1783,8 +1783,16 @@ impl Round {
         }
     }
 
+    /// The whole indices `index` holds.
+    fn held(&self, (buffer, offset, format): (usize, u64, IndexFormat)) -> u32 {
+        let held = self.shapes[buffer].size.saturating_sub(offset) / format.bytes();
+        u32::try_from(held).expect("a small buffer")
+    }
+
     /// The direct draws `draw`'s records name, read from `staged` as the
-    /// pass reaches them: `draw` itself where it is direct.
+    /// pass reaches them: `draw` itself where it is direct, and a record of
+    /// its own where it reads indices past those held, which no direct draw
+    /// may.
     fn direct(&self, staged: &[Vec<u8>], draw: &DrawSpec) -> Vec<DrawSpec> {
         let Count::Indirect {
             buffer,
@@ -1811,12 +1819,26 @@ impl Round {
                         .checked_add(count)
                         .expect("records the twin draws directly")
                 };
-                DrawSpec {
-                    count: Count::Direct {
-                        positions: words[2]..end(words[2], words[0]),
+                let positions = words[2]..end(words[2], words[0]);
+                let past = draw
+                    .index
+                    .is_some_and(|index| positions.end > self.held(index));
+                let count = if past {
+                    Count::Indirect {
+                        buffer,
+                        offset: offset + record * u64::from(stride),
+                        count: 1,
+                        stride: 0,
+                    }
+                } else {
+                    Count::Direct {
+                        positions,
                         base_vertex,
                         instances: first_instance..end(first_instance, words[1]),
-                    },
+                    }
+                };
+                DrawSpec {
+                    count,
                     ..draw.clone()
                 }
             })
@@ -2107,23 +2129,25 @@ fn draw_index_buffer(
     index
 }
 
-/// A direct draw's positions and instances, of few, or a range of them
-/// reversed now and then.
-fn draw_direct_count(rng: &mut Prng, indexed: bool, faults: &mut Faults) -> Count {
-    let first = below(rng, if indexed { 41 } else { 13 });
-    let mut positions = first..first + below(rng, 13);
+/// A direct draw's positions and instances, of few, an indexed one's within
+/// the `held` indices; or now and then a range of either reversed, or of
+/// indices past the last.
+fn draw_direct_count(rng: &mut Prng, held: Option<u32>, faults: &mut Faults) -> Count {
+    let first = below(rng, held.map_or(13, |held| held.min(40) + 1));
+    let room = held.map_or(12, |held| (held - first).min(12));
+    let mut positions = first..first + below(rng, room + 1);
     let first_instance = below(rng, 4);
     let mut instances = first_instance..first_instance + below(rng, 4);
     if faults.inject(rng, Error::OutOfRange) {
-        if rng.below(2) == 0 {
-            positions = positions.end + 1..positions.end;
-        } else {
-            instances = instances.end + 1..instances.end;
+        match (rng.below(3), held) {
+            (0, Some(held)) => positions.end = held + 1 + below(rng, 4),
+            (1, _) => positions = positions.end + 1..positions.end,
+            _ => instances = instances.end + 1..instances.end,
         }
     }
     Count::Direct {
         positions,
-        base_vertex: if indexed {
+        base_vertex: if held.is_some() {
             below(rng, 9).cast_signed() - 4
         } else {
             0

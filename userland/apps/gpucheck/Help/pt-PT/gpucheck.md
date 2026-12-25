@@ -35,7 +35,12 @@ Quando a GPU consegue desenhar, desenha em imagens formas,
 pontos e uma linha de cores conhecidas, ocultando o que fica atrás,
 omitindo as formas viradas para o lado oposto, misturando cores e
 deixando algumas intactas, e junta quatro amostras de cada píxel
-numa só. Também desenha a partir de uma lista em memória que nomeia
+numa só.
+Desenha numa imagem de cada tipo em que a GPU consegue desenhar,
+misturando cores para além do que cada um consegue conter, e verifica as
+outras coisas que um programa de desenho pode fazer: omitir píxeis,
+definir a sua profundidade ou cobrir apenas parte de um.
+Também desenha a partir de uma lista em memória que nomeia
 a primeira cópia de uma forma a desenhar, ao que uma GPU que não
 consiga fazê-lo tem de responder abandonando o desenho. A seguir,
 uma GPU que execute programas recebe o pedido de executar um
@@ -52,21 +57,25 @@ cada um desses programas. Uma GPU só fica sujeita aos passos que declara
 conseguir executar, pelo que uma GPU que não execute programas é
 verificada apenas quanto à cópia e ao preenchimento.
 
-O comando imprime uma linha por cada GPU, que nomeia o seu nó de
-hardware: ou que a GPU concorda, indicando qualquer passo a que não
-ficou sujeita, ou a primeira diferença encontrada — o trabalho
-recusado, e em que passo; um byte que se lê de outra forma; uma
-resposta diferente ao preenchimento; um valor que um programa gráfico
-deixou diferente; um byte de uma imagem que se lê de outra forma; um
-valor lido de uma imagem de outra forma; uma amostra entre texels que
-se afasta da do dispositivo de software mais do que a GPU declara ser
-possível; um byte de um desenho que se lê de outra forma; uma resposta
-diferente ao desenho a partir de uma lista; uma resposta diferente ao
-trabalho para além dos limites da GPU; ou uma instrução, num dos
-pequenos programas, cuja resposta se afasta da resposta do dispositivo
-de software mais do que a sua definição permite.
+Para cada GPU, cujo nó de hardware nomeia, o comando imprime ou uma
+linha a dizer que a GPU concorda, indicando qualquer passo a que não
+ficou sujeita, ou uma linha por cada parte do trabalho que difere, com a
+primeira diferença encontrada nela — o trabalho recusado, e em que
+passo; um byte que se lê de outra forma; uma resposta diferente ao
+preenchimento; um valor que um programa gráfico deixou diferente; um
+byte de uma imagem que se lê de outra forma; um valor lido de uma imagem
+de outra forma; uma amostra entre texels que se afasta da do dispositivo
+de software mais do que a GPU declara ser possível; um byte de um
+desenho que se lê de outra forma; uma resposta diferente ao desenho a
+partir de uma lista; uma resposta diferente ao trabalho para além dos
+limites da GPU; ou uma instrução, num dos pequenos programas, cuja
+resposta se afasta da resposta do dispositivo de software mais do que a
+sua definição permite.
 
 `sysinfo gpu` lista as GPU que o comando verifica.
+
+Tudo o que diz sobre uma GPU, e o motivo se tiver de parar, é também
+escrito no registo do sistema, de onde se pode copiar o resultado.
 
 Com `--present`, o comando mostra em vez disso uma imagem conhecida: um
 fundo azul, uma faixa de cores, uma fila de mosaicos axadrezados e um

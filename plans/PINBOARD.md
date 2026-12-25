@@ -170,7 +170,7 @@ One document, one engine, one writer.
   Discovery walks exactly one category level and fails the build closed on a
   stray file at the store root or a category name no gallery could offer
   (`tairix_wallpaper::is_wallpaper_category_name`). The default is
-  `Nature/sandstone.jpg`, named once by
+  `TAIRiX/tairix-daymark.jpg`, named once by
   `tairix_wallpaper::{DEFAULT_WALLPAPER_CATEGORY, DEFAULT_WALLPAPER}` and
   spelled by `default_wallpaper_path()`.
 - **A shipped master is authored no larger than the renderer's own maximum

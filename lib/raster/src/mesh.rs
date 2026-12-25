@@ -43,6 +43,9 @@ pub const WEIGHT_ONE: u32 = 1 << 16;
 /// fragment tile, sixteen 2 × 2 quads.
 pub const BLOCK: u32 = 8;
 
+/// The quads of a [`BLOCK`]-square block.
+pub const BLOCK_QUADS: usize = (BLOCK * BLOCK / 4) as usize;
+
 /// The most samples a [`Lattice`] places in a pixel.
 pub const MAX_SAMPLES: usize = 4;
 
@@ -72,6 +75,37 @@ impl Lattice {
             ],
         }
     }
+}
+
+/// The top-left pixel of quad `quad` of the block at pixel `(x, y)`, its quads
+/// in row order.
+#[must_use]
+pub const fn quad_corner((x, y): (u32, u32), quad: u32) -> (u32, u32) {
+    (x + quad % (BLOCK / 2) * 2, y + quad / (BLOCK / 2) * 2)
+}
+
+/// The pixel of lane `lane` of the quad whose top-left is `(x, y)`: right of
+/// the lane before, or below the one two before.
+#[must_use]
+pub const fn lane_pixel((x, y): (u32, u32), lane: u32) -> (u32, u32) {
+    (x + (lane & 1), y + ((lane >> 1) & 1))
+}
+
+/// The samples covered of each lane of each quad of a block whose pixels
+/// `masks` covers, as [`Footprint::block`] answers them.
+#[must_use]
+pub fn quads(masks: &[u64; MAX_SAMPLES]) -> [[u8; 4]; BLOCK_QUADS] {
+    let mut covered = [[0u8; 4]; BLOCK_QUADS];
+    // A sample at a time, so a pixel of one costs one.
+    for (sample, mask) in masks.iter().enumerate().filter(|(_, &mask)| mask != 0) {
+        for (quad, cover) in (0u32..).zip(&mut covered) {
+            for (lane, held) in (0u32..).zip(cover) {
+                let (column, row) = lane_pixel(quad_corner((0, 0), quad), lane);
+                *held |= u8::from(mask >> (row * BLOCK + column) & 1 != 0) << sample;
+            }
+        }
+    }
+    covered
 }
 
 /// Reciprocal depth: larger is nearer.

@@ -32,7 +32,7 @@ pub(super) fn device(
         sample,
         DegradedField::MemoryPressure,
         sample.memory_pressure,
-        |memory| percent(memory.used_permille),
+        |memory| percent(memory.committed_permille()),
     );
     ResourceDevice {
         id: DeviceId::Memory,
@@ -50,11 +50,12 @@ pub(super) fn device(
             value: reading_of(
                 sample,
                 DegradedField::MemoryPressure,
-                in_use_bytes(sample),
-                |bytes| hero_parts(sample, bytes).0,
+                sample.memory_pressure,
+                |memory| hero_parts(sample, memory.committed_bytes()).0,
             ),
-            unit: in_use_bytes(sample)
-                .map(|bytes| hero_parts(sample, bytes).1)
+            unit: sample
+                .memory_pressure
+                .map(|memory| hero_parts(sample, memory.committed_bytes()).1)
                 .unwrap_or_default(),
             context: context(sample, meters),
             // The committed share both ways, as the boards draw it: the trace
@@ -64,20 +65,13 @@ pub(super) fn device(
                 PressureKind::Memory.signal_role(),
                 meters.system.memory_history().to_vec(),
             ))
-            .with_track(sample.memory_pressure.map(|m| m.used_permille)),
+            .with_track(sample.memory_pressure.map(|m| m.committed_permille())),
             caption: String::from("committed share"),
         },
         blocks: blocks(sample, bundles),
         banner: banner(sample, meters),
         actions: actions(),
     }
-}
-
-/// The bytes in use, from the total and the free reading behind it.
-fn in_use_bytes(sample: &Sample) -> Option<u64> {
-    let memory = sample.memory_pressure?;
-    let used = u64::from(memory.used_permille);
-    Some(memory.total_bytes.saturating_mul(used) / 1_000)
 }
 
 /// The hero's figure and the unit that trails it, both scaled to the machine's
@@ -92,32 +86,21 @@ fn hero_parts(sample: &Sample, bytes: u64) -> (String, String) {
     }
 }
 
-/// What share is committed, what is reclaimable, and how long the band has
-/// stood.
+/// What share is committed, what is left of the whole, and how long the band
+/// has stood.
 fn context(sample: &Sample, meters: &RollingMeters) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(memory) = sample.memory_pressure {
         lines.push(format!(
             "{} committed · {} available",
-            percent(memory.used_permille),
-            format_bytes(available_bytes(sample).unwrap_or(0))
+            percent(memory.committed_permille()),
+            format_bytes(memory.free_bytes)
         ));
     }
     if let Some(elapsed) = band_age(sample, meters) {
         lines.push(format!("Band held for {elapsed}"));
     }
     lines
-}
-
-/// How many bytes are free, from the kernel's own accounting where it is
-/// readable and from the pressure reading otherwise.
-fn available_bytes(sample: &Sample) -> Option<u64> {
-    if let Some(kernel) = sample.kernel_memory {
-        return Some(kernel.free_bytes);
-    }
-    let memory = sample.memory_pressure?;
-    let free = 1_000u64.saturating_sub(u64::from(memory.used_permille));
-    Some(memory.total_bytes.saturating_mul(free) / 1_000)
 }
 
 /// How long the memory band has stood, as the service's own clock measured
@@ -214,7 +197,7 @@ fn memory_facts(sample: &Sample) -> Vec<ReadingFact> {
                 sample,
                 DegradedField::MemoryPressure,
                 sample.memory_pressure,
-                |memory| percent(memory.used_permille),
+                |memory| percent(memory.committed_permille()),
             ),
         ),
         ReadingFact::new(

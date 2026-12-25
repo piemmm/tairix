@@ -27,9 +27,15 @@
 //!    self-scoped process-list walk, and a memory query round trip over the
 //!    live `sysinfod` IPC endpoint.
 //! 4. **Verdict** — one more sample; the strict comparison lives in the
-//!    host-tested library (`lib.rs`). On `Stable` it prints the
-//!    `MEMSOAK PASS …` line and exits `0`; the consuming vertical's script
-//!    keys its PASS chain on that marker.
+//!    host-tested library (`lib.rs`).
+//! 5. **Squeeze** — read programs until the kernel caches a good deal of them,
+//!    then reserve all that is free and half of that besides, which the kernel
+//!    must take back for it, and ask for the whole machine, which must be
+//!    refused with the caches left standing.
+//!
+//! On a stable soak and a met request it prints the `MEMSOAK PASS …` line and
+//! exits `0`; the consuming vertical's script keys its PASS chain on that
+//! marker.
 //!
 //! **A failed soak never exits.** The vertical's guest-side sink arms its
 //! PASS chain on this program's audited `exit`, so the failure path prints
@@ -48,12 +54,22 @@
 // --- Pure-Rust program --------------------------------------------------
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
+    extern crate alloc;
+
+    use alloc::format;
+    use alloc::string::String;
+
+    use tairix_abi::fs::DirEntries;
     use tairix_abi::sysinfo::{KernelMemoryStats, SysinfoQueryId};
-    use tairix_procinfo::{call, for_each_process, IpcTransport, Transport, WalkStep};
+    use tairix_abi::{Errno, MapFlags};
+    use tairix_procinfo::{
+        call, for_each_cache_ledger, for_each_process, memory_pressure, IpcTransport, Transport,
+        WalkStep,
+    };
     use tairix_rt::io::{write_stderr_line, Stdin, Stdout, Write};
     use tairix_test_memsoak::{
-        partitions, report_line, sample_bytes, verdict, Verdict, CHILD_PATH, CYCLE_PARK_NANOS,
-        MEASURED_CYCLES, WARMUP_CYCLES,
+        partitions, reclaimable_bytes, report_line, requests, sample_bytes, verdict, Verdict,
+        CACHED_BYTES, CACHED_STORE, CHILD_PATH, CYCLE_PARK_NANOS, MEASURED_CYCLES, WARMUP_CYCLES,
     };
 
     /// Take one soak sample through the System Information API: one
@@ -104,6 +120,84 @@ mod program {
         Ok(())
     }
 
+    /// The bytes the kernel's caches could give back.
+    fn cached(transport: &dyn Transport) -> Result<u64, &'static str> {
+        let mut held = 0u64;
+        for_each_cache_ledger(transport, |row| {
+            held = held.saturating_add(reclaimable_bytes(row));
+            Ok(WalkStep::Continue)
+        })
+        .map_err(|_| "memsoak: CACHE_LEDGERS walk failed")?;
+        Ok(held)
+    }
+
+    /// Read the store's programs until the kernel caches [`CACHED_BYTES`],
+    /// answering what it holds.
+    fn fill_caches(transport: &dyn Transport) -> Result<u64, &'static str> {
+        let store = tairix_rt::Dir::open(CACHED_STORE).map_err(|_| "memsoak: no program store")?;
+        let listing = store
+            .read_all()
+            .map_err(|_| "memsoak: program store unreadable")?;
+        let mut chunk = [0u8; 4096];
+        for entry in DirEntries::new(&listing).flatten() {
+            let Ok(program) = store
+                .open_dir(entry.name)
+                .and_then(|bundle| bundle.open_file(b"Run", tairix_abi::OpenFlags::READ))
+            else {
+                continue;
+            };
+            let mut at = 0u64;
+            while let Ok(read @ 1..) = program.read_at(at, &mut chunk) {
+                at += read as u64;
+            }
+            let held = cached(transport)?;
+            if held >= CACHED_BYTES {
+                return Ok(held);
+            }
+        }
+        Err("memsoak: the kernel cached too little of the store to judge")
+    }
+
+    /// Have the kernel promise `len` bytes, and give them straight back.
+    fn reserve(len: usize) -> Result<(), Errno> {
+        let base = tairix_rt::mem_map(len, MapFlags::empty(), 0);
+        let base = u64::try_from(base).map_err(|_| Errno::from_syscall(base))?;
+        match tairix_rt::mem_unmap(base, len) {
+            0 => Ok(()),
+            refused => Err(Errno::from_syscall(refused)),
+        }
+    }
+
+    /// Ask for more than is free: what the kernel's caches can make up must be
+    /// met, and what nothing could meet must cost them nothing.
+    fn squeeze(transport: &dyn Transport) -> Result<(), String> {
+        let before = fill_caches(transport)?;
+        let pressure =
+            memory_pressure(transport).map_err(|_| "memsoak: MEMORY_PRESSURE query refused")?;
+        let (within, beyond) =
+            requests(&pressure, before).ok_or("memsoak: the machine is short already")?;
+        let refused = reserve(beyond);
+        let kept = cached(transport)?;
+        if refused != Err(Errno::OutOfMemory) || kept < before / 2 {
+            return Err(format!(
+                "memsoak: {beyond} bytes, all there is, answered {refused:?}, \
+                 the caches going from {before} to {kept}"
+            ));
+        }
+        let met = reserve(within);
+        let left = cached(transport)?;
+        if met != Ok(()) || left >= kept {
+            let free = memory_pressure(transport).map_or(0, |after| after.free_bytes);
+            return Err(format!(
+                "memsoak: {within} bytes, {} more than was free, answered {met:?}, \
+                 the caches going from {kept} to {left} and what is free from {} to {free}",
+                before / 2,
+                pressure.free_bytes
+            ));
+        }
+        Ok(())
+    }
+
     /// Terminal failure: report the reason on standard error, then park
     /// forever off the run queue. This program must **never exit** on a
     /// failure — the consuming vertical arms its PASS chain on this
@@ -121,8 +215,8 @@ mod program {
 
     /// Program entry point. `tairix-rt`'s `_start` calls it once the
     /// runtime is set up and routes its return value through the `exit`
-    /// syscall. Returns `0` only for a proven-stable soak; every other
-    /// outcome diverges into [`fail`].
+    /// syscall. Returns `0` only for a proven-stable soak and a met request;
+    /// every other outcome diverges into [`fail`].
     fn main() -> i32 {
         let transport = IpcTransport;
         for _ in 0..WARMUP_CYCLES {
@@ -147,6 +241,9 @@ mod program {
         let line = report_line(outcome, baseline, final_free);
         match outcome {
             Verdict::Stable => {
+                if let Err(reason) = squeeze(&transport) {
+                    fail(&reason);
+                }
                 if Stdout.write_all(line.as_bytes()).is_err() {
                     // A PASS the transcript never carried is not a PASS the
                     // vertical may act on: park rather than exit.

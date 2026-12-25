@@ -74,6 +74,7 @@ use tairix_abi::{DriverHandle, Errno};
 use tairix_drv_fs_arxfs::{IntegrityLog, Keying, ARXFS};
 use tairix_kernel_core::fs::blkmeter::VolumeIoSource;
 use tairix_kernel_core::fswatch::{ClaimRef, ClaimRefused, WatchRegistry};
+use tairix_kernel_core::memstats::{cache_budget, MEM_STATS};
 use tairix_kernel_core::{
     Attachment, CachedFs, DriverLock, LateFilesystem, MountedFilesystemService, Path, Vfs,
     VfsError, VolumeForest,
@@ -81,11 +82,11 @@ use tairix_kernel_core::{
 use tairix_kernel_sec::{GroupId, UserId};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
 use tairix_partition::{parse_partition_table, PartitionBlock, PartitionType};
-use tairix_reclaim::{CacheBudget, MemoryPressure, ReclaimOwner};
+use tairix_reclaim::{MemoryPressure, ReclaimOwner};
 
 use crate::root_mount::LATE_IDENTITY;
 use crate::shared_block::DriverStoreService;
-use crate::transform_cache::{SharedClusterCache, TransformClusterCache};
+use crate::transform_cache::SharedClusterCache;
 
 pub use crate::kernel_fs::KernelFs;
 
@@ -148,10 +149,7 @@ where
         };
     let cache = CachedFs::new(
         driver,
-        // Budget from discovered physical RAM (the growable kernel heap's
-        // bootstrap size is no longer the memory to size a cache against);
-        // falls back to the bootstrap size before RAM is published.
-        CacheBudget::from_backing(tairix_kernel_core::memstats::cache_backing_bytes()),
+        cache_budget(),
         ReclaimOwner::FilesystemVolume { volume },
         pressure,
         audit,
@@ -165,12 +163,7 @@ where
         None => cache,
     };
     let cache = Box::try_new(cache).map_err(|_| Errno::OutOfMemory)?;
-    // Both pools are listed, or the cache is refused: an unlisted one would
-    // spend memory reclaim cannot see. `None` is a pool classification refused
-    // at birth, which admits nothing and is already audited.
-    for ledger in cache.ledgers().into_iter().flatten() {
-        tairix_kernel_core::memstats::MEM_STATS.register_ledger(ledger)?;
-    }
+    cache.register(&MEM_STATS)?;
     Ok((cache, reference))
 }
 
@@ -432,8 +425,8 @@ pub fn install_system_mount<B: Block + 'static>(
         unavailable(audit, "system_mount_failed");
         return None;
     };
-    let Ok(cache) = TransformClusterCache::for_volume(SYSTEM_MOUNT_HANDLE, pressure, audit)
-        .and_then(SharedClusterCache::new)
+    let Ok(cache) =
+        SharedClusterCache::for_volume(SYSTEM_MOUNT_HANDLE, &MEM_STATS, pressure, audit)
     else {
         unavailable(audit, "transform_cache_unbuilt");
         return None;
@@ -504,17 +497,10 @@ pub fn install_system_mount<B: Block + 'static>(
     // audited and leaves the volume reachable through the `/` view.
     let _ = publish_volume_identity(volume_uuid, &["System"], "ARXFSSystem", audit);
     // The on-disk application store is now readable. Install its semantic
-    // launch cache — budgeted from discovered RAM exactly like the volume
-    // caches above and governed by the same pressure gauge
-    // (`plans/SMARTRAM.md` SMART4) — then resolve the readiness latch so a
-    // `spawn` parked on a pending store wakes and proceeds through the
-    // load gate (`plans/APPS.md` deliverable 8).
-    crate::app_store::APP_STORE.install_reclaim(
-        // Budget from discovered physical RAM (see `cached`).
-        CacheBudget::from_backing(tairix_kernel_core::memstats::cache_backing_bytes()),
-        pressure,
-        audit,
-    );
+    // launch cache (`plans/SMARTRAM.md` SMART4), then resolve the readiness
+    // latch so a `spawn` parked on a pending store wakes and proceeds through
+    // the load gate (`plans/APPS.md` deliverable 8).
+    crate::app_store::APP_STORE.install_reclaim(&MEM_STATS, cache_budget(), pressure, audit);
     crate::app_store::APP_STORE.note_available();
     Some(cache)
 }

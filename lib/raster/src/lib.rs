@@ -100,9 +100,9 @@ pub use drop_shadow::{
 };
 pub use lent::PixelMemory;
 pub use mesh::{
-    Depth, DepthBand, DepthBuffer, DepthPlane, DepthTest, EdgeNear, EdgeRecord, Footprint,
-    Fragment, Lattice, MeshVertex, Occlusion, Toward, Triangle, Weights, BLOCK, MAX_SAMPLES,
-    MESH_SUB_UNITS, WEIGHT_ONE,
+    lane_pixel, quad_corner, quads, Depth, DepthBand, DepthBuffer, DepthPlane, DepthTest, EdgeNear,
+    EdgeRecord, Footprint, Fragment, Lattice, MeshVertex, Occlusion, Toward, Triangle, Weights,
+    BLOCK, BLOCK_QUADS, MAX_SAMPLES, MESH_SUB_UNITS, WEIGHT_ONE,
 };
 pub use paint::{
     Gradient, GradientKind, GradientStop, Paint, Pattern, SpreadMethod, TileFold, MAX_TILE_EXTENT,

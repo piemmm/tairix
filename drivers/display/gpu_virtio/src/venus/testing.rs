@@ -390,7 +390,12 @@ impl Hardware for Idle {
         Err(Error::Unsupported)
     }
 
-    fn render(&self, _: &Arc<Upkeep>, _: RenderStages<'_>) -> Result<Infallible, Error> {
+    fn render(
+        &self,
+        _: &Arc<Upkeep>,
+        _: RenderStages<'_>,
+        _: Keep<'_>,
+    ) -> Result<Infallible, Error> {
         Err(Error::Unsupported)
     }
 
@@ -398,7 +403,7 @@ impl Hardware for Idle {
         job.finish(Ok(()));
     }
 
-    fn run_bytes(_: Commands<'_, Self>) -> u64 {
+    fn run_bytes(_: &Arc<Upkeep>, _: Commands<'_, Self>) -> u64 {
         0
     }
 

@@ -86,6 +86,15 @@ written alone keeps of the other. Its push is `texels::Push`, its workgroup a
 row of 64 where both sides are rows and a square of `GROUP` otherwise, and
 `Move::index` its place in `texels::SET`.
 
+## Draws
+
+`draws` is what a hardware backend draws with itself (`plans/GPU.md` GP9.8
+decisions 5 and 12): `COVERING`, a vertex stage whose one triangle covers its
+viewport; `NOTHING`, the fragment stage of a pipeline a client gives none; and
+`RESOLVE`, a fragment stage writing the mean of its pixel's four samples of
+the image at `draws::RESOLVED`, which averages part of a target where the
+device's own resolve would average past it.
+
 ## Samples
 
 Each entry of `SET` carries `sample`: the pass run on a known input — every
@@ -97,11 +106,11 @@ device and holds the two to the bit.
 ## The drift guard
 
 `cargo xtask shaders`, among `ci`'s static gates, builds every committed
-module (`committed`: the passes of `SET` and the moves of `texels::SET`) from
-its source and fails closed where a committed file has drifted, is missing,
-or names no module. `--write` commits what the sources build. A
-new pass's file is committed empty first, since the set compiles its committed
-bytes in.
+module (`committed`: the passes of `SET`, the moves of `texels::SET` and the
+draws of `draws::SET`) from its source and fails closed where a committed file
+has drifted, is missing, or names no module. `--write` commits what the
+sources build. A new pass's file is committed empty first, since the set
+compiles its committed bytes in.
 
 ## Tests
 
@@ -113,6 +122,11 @@ bytes in.
   the run's seed between texel buffers, 2D layers and 3D slices at a level
   past the first, keeping what a 32-bit move keeps, and leaves its region
   carried bit for bit and every other texel as it was.
+- Each draw's module is admitted binding exactly what it states, and drawn on
+  the software device reaches every pixel of its viewport and no other, one
+  writing nothing and the other its image's mean, there of samples all nought;
+  the [V3D's](../drivers/v3d.md#drawing) passes hold that mean, of samples
+  apart, to the software device's own resolve.
 - The conformance cases run each committed module on `lib/gpu`'s software
   device over pictures drawn from the run's seed: the frost passes against
   `halved_reference` at sizes down to one pixel and radii from 1 to 43, and

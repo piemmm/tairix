@@ -28,7 +28,8 @@ The other modules in `src/` are arch-neutral and serve every port.
 Each bin registers the shared `tairix_kalloc::FreeListAllocator`
 (`lib/kalloc`, re-exported through `src/kalloc.rs`) as its
 `#[global_allocator]` over a plain `static` bootstrap arena of
-`BOOT_HEAP_BYTES`, and phase `Mem` installs the frame-backed growth source
+`BOOT_HEAP_BYTES`. Phase `Mem` gives the machine back what boot leaves of it and
+installs the frame-backed growth source
 (`kernel/core::kheap`). The allocator's design is in `lib/kalloc/README.md`.
 
 ## Production dispatch callback

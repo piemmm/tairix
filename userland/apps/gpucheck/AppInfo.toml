@@ -12,7 +12,8 @@
 #   CAP_SANDBOX_SPAWN  its own binary re-entered as the capability-empty
 #                      worker a WGSL kernel is compiled in, the only child
 #                      it starts.
-#   CAP_LOG_EMIT       a compile worker replaced after a crash, recorded.
+#   CAP_LOG_EMIT       what it found and why it stopped, and a compile
+#                      worker replaced after a crash, recorded.
 id = "os.tairix.gpucheck"
 name = "gpucheck"
 title = "GPU check"

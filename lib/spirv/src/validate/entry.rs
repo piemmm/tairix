@@ -86,6 +86,16 @@ pub struct Varying {
     pub sampling: InterpolationSampling,
 }
 
+impl Varying {
+    /// Whether it holds component `component` of location `location`.
+    #[must_use]
+    pub const fn holds(&self, location: u32, component: u32) -> bool {
+        self.location == location
+            && self.component <= component
+            && component - self.component < self.components
+    }
+}
+
 /// An admitted entry point: what it is, and what a pipeline must provide
 /// it.
 #[derive(Clone, Debug)]
@@ -760,7 +770,7 @@ impl Validator<'_> {
                 if depth.into_iter().filter(|&m| has(m)).count() > 1 {
                     return Err(Rule::ExecutionMode(ExecutionMode::DEPTH_UNCHANGED));
                 }
-                if self.writes_built_in(reach, BuiltIn::FRAG_DEPTH)
+                if self.names_output(reach, BuiltIn::FRAG_DEPTH)
                     && !has(ExecutionMode::DEPTH_REPLACING)
                 {
                     return Err(Rule::ExecutionMode(ExecutionMode::DEPTH_REPLACING));
@@ -797,20 +807,18 @@ impl Validator<'_> {
             .map(|d| d.target)
     }
 
-    /// Whether the call tree writes the output built-in `built_in`.
-    fn writes_built_in(&self, reach: &Reach, built_in: BuiltIn) -> bool {
-        reach.globals.iter().any(|&(slot, access)| {
-            access.contains(Access::WRITE)
-                && self
-                    .m
-                    .definitions
-                    .get(slot as usize)
-                    .is_some_and(|&(id, _)| {
-                        self.class_of(id) == Ok(StorageClass::OUTPUT)
-                            && (self.decoration_value_of(id, NONE, Decoration::BUILT_IN)
-                                == Some(built_in.0)
-                                || self.struct_built_in(id, built_in))
-                    })
+    /// Whether the call tree names the output built-in `built_in`.
+    fn names_output(&self, reach: &Reach, built_in: BuiltIn) -> bool {
+        reach.globals.iter().any(|&(slot, _)| {
+            self.m
+                .definitions
+                .get(slot as usize)
+                .is_some_and(|&(id, _)| {
+                    self.class_of(id) == Ok(StorageClass::OUTPUT)
+                        && (self.decoration_value_of(id, NONE, Decoration::BUILT_IN)
+                            == Some(built_in.0)
+                            || self.struct_built_in(id, built_in))
+                })
         })
     }
 

@@ -157,17 +157,19 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
     ) -> Result<Prepared<Self, Self::Compute>, Error>;
 
     /// A render pipeline's programs and tables in `context` from its checked
-    /// stages and state, made without the device's lock.
+    /// stages and state, made as [`Self::compute`]'s are.
     fn render(
         &self,
         context: &Arc<Self::Context>,
         info: &DeviceInfo,
         plan: &RenderPlan<'_>,
+        keep: impl Fn(u64) -> Result<Charge, Error>,
     ) -> Result<Prepared<Self, Self::Render>, Error>;
 
-    /// The host bytes a job of `ops` makes as it runs, beyond what they hold
-    /// queued, on a device whose pool is `pool`.
-    fn run_bytes(pool: &Self::Pool, ops: &[Op<Self>]) -> u64;
+    /// The bytes a job of `ops` in `context` makes as it runs, beyond what
+    /// they hold queued and what the device keeps for the context already, on
+    /// a device whose pool is `pool`.
+    fn run_bytes(pool: &Self::Pool, context: &Arc<Self::Context>, ops: &[Op<Self>]) -> u64;
 
     /// Have the work the model holds ready run: `model` is the device's lock,
     /// held as the change that made it ready left it.

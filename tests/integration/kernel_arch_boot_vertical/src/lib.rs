@@ -40,6 +40,8 @@ tairix_itest_finisher::failure_table! {
         BootCpuHeld = 7 => "the boot CPU is not held to the protections the run models",
         /// A secondary CPU is not held as modelled.
         SecondaryHeld = 8 => "a secondary CPU is not held to the protections the run models",
+        /// The heap kept the arena boot reserved for it.
+        HeapArena = 9 => "the kernel heap kept the whole bootstrap arena",
     }
 }
 
@@ -282,7 +284,7 @@ mod tests {
 
     #[test]
     fn a_failing_kernel_check_fails_the_run_at_its_own_step() {
-        for step in [Step::HeapGrowth, Step::FaultHandler] {
+        for step in [Step::HeapGrowth, Step::FaultHandler, Step::HeapArena] {
             let witness = BootCompleted::new(BootCpuAlone, Kernel::answering(Err(step)));
             assert_eq!(attested(&witness, COMPLETED), Verdict::Fail(step));
         }

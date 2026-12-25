@@ -924,6 +924,8 @@ fn edges(device: &Device) -> Vec<u8> {
         })
         .expect("memory");
     index_memory.write(0, &[0, 0, 0, 0, 1, 0]).expect("written");
+    // A record's indices alone may reach past those held.
+    let (_record_memory, records) = holding(device, &context, &[3, 1, 0, 0, 0]);
     let indices = context
         .create_buffer(
             &index_memory,
@@ -970,15 +972,19 @@ fn edges(device: &Device) -> Vec<u8> {
             },
             |drawer| {
                 drawer.draw(&draw(&at_end, (viewport, scissor)), 0..3, 0..1)?;
-                drawer.draw_indexed(
+                drawer.draw_indexed_indirect(
                     &draw(&from_start, (viewport, scissor)),
                     &Indices {
                         buffer: &indices,
                         offset: 0,
                         format: IndexFormat::U32,
                     },
-                    (0..3, 0),
-                    0..1,
+                    &Indirect {
+                        buffer: &records,
+                        offset: 0,
+                        count: 1,
+                        stride: 0,
+                    },
                 )?;
                 drawer.draw(&draw(&from_start, (viewport, far)), 0..3, 0..1)?;
                 drawer.draw(&draw(&from_start, (half, scissor)), 0..3, 0..1)

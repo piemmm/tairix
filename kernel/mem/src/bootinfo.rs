@@ -129,13 +129,37 @@ impl BootMemoryMap {
     /// memory (e.g. the UEFI `EfiLoaderData`/`EfiConventionalMemory` the
     /// x86_64 boot path sees). A zero-width or inverted range is a no-op.
     pub fn reserve_range(&mut self, start: PhysAddr, end: PhysAddr) {
+        self.carve(RegionKind::Usable, start, end);
+    }
+
+    /// Make the physical range `[start, end)` usable RAM, out of whatever
+    /// reserves it: the dual of [`Self::reserve_range`], for memory boot held
+    /// and has no more use for. A zero-width or inverted range is a no-op.
+    ///
+    /// A range already usable in part would then overlap itself, which
+    /// [`crate::FrameAllocator::new`] refuses.
+    pub fn release_range(&mut self, start: PhysAddr, end: PhysAddr) {
+        let Some(length) = end.as_u64().checked_sub(start.as_u64()).filter(|&n| n > 0) else {
+            return;
+        };
+        self.carve(RegionKind::Reserved, start, end);
+        self.push(MemoryRegion {
+            start,
+            length,
+            kind: RegionKind::Usable,
+        });
+    }
+
+    /// Drop `[start, end)` from every region of `kind`, each overlapping one
+    /// split into what lies outside it.
+    fn carve(&mut self, kind: RegionKind, start: PhysAddr, end: PhysAddr) {
         let (cs, ce) = (start.as_u64(), end.as_u64());
         if ce <= cs {
             return;
         }
         let mut out: Vec<MemoryRegion> = Vec::with_capacity(self.regions.len() + 1);
         for r in self.regions.drain(..) {
-            if r.kind != RegionKind::Usable {
+            if r.kind != kind {
                 out.push(r);
                 continue;
             }
@@ -147,27 +171,18 @@ impl BootMemoryMap {
             };
             let (rs, re) = (r.start.as_u64(), r_end.as_u64());
             if re <= cs || rs >= ce {
-                // Disjoint from the carved range.
                 out.push(r);
                 continue;
             }
-            // Left remainder `[rs, cs)` stays usable.
-            if rs < cs {
-                out.push(MemoryRegion {
-                    start: PhysAddr::new(rs),
-                    length: cs - rs,
-                    kind: RegionKind::Usable,
-                });
+            for (from, to) in [(rs, cs), (ce, re)] {
+                if from < to {
+                    out.push(MemoryRegion {
+                        start: PhysAddr::new(from),
+                        length: to - from,
+                        kind,
+                    });
+                }
             }
-            // Right remainder `[ce, re)` stays usable.
-            if ce < re {
-                out.push(MemoryRegion {
-                    start: PhysAddr::new(ce),
-                    length: re - ce,
-                    kind: RegionKind::Usable,
-                });
-            }
-            // The overlapping middle is dropped (becomes a reserved gap).
         }
         self.regions = out;
     }
@@ -372,6 +387,52 @@ mod tests {
         m.reserve_range(PhysAddr::new(0x8000), PhysAddr::new(0x4000));
         assert_eq!(m.regions().len(), 1);
         assert_eq!(m.regions()[0].length, 0x10_0000);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// `mib` mebibytes from `at` mebibytes, of `kind`.
+    fn region(at: u64, mib: u64, kind: RegionKind) -> MemoryRegion {
+        MemoryRegion {
+            start: PhysAddr::new(at * MIB),
+            length: mib * MIB,
+            kind,
+        }
+    }
+
+    /// Memory boot held is handed out once released, wherever the map kept it:
+    /// in a reserved region (a device-tree port's kernel image) or in none at
+    /// all (the image carved out of a PC's), and nothing beside it is.
+    #[test]
+    fn released_memory_is_handed_out_and_nothing_beside_it() {
+        use crate::frame::FrameAllocator;
+        let reserved = [
+            region(64, 16, RegionKind::Reserved),
+            region(80, 16, RegionKind::Usable),
+        ];
+        let absent = [region(80, 16, RegionKind::Usable)];
+        for regions in [&reserved[..], &absent[..]] {
+            let mut m = BootMemoryMap::new();
+            for &region in regions {
+                m.push(region);
+            }
+            m.release_range(PhysAddr::new(70 * MIB), PhysAddr::new(75 * MIB));
+            let frames = FrameAllocator::new(&m).expect("no region overlaps another");
+            let mut free = Vec::new();
+            frames.for_each_free_region(|base, len| free.push((base.as_u64(), len)));
+            assert_eq!(free, [(70 * MIB, 5 * MIB), (80 * MIB, 16 * MIB)]);
+        }
+        let mut m = BootMemoryMap::new();
+        for region in reserved {
+            m.push(region);
+        }
+        for (start, end) in [(70, 70), (75, 70)] {
+            m.release_range(PhysAddr::new(start * MIB), PhysAddr::new(end * MIB));
+        }
+        assert_eq!(m.regions(), reserved, "nothing named, nothing released");
+        // Memory already usable was never boot's to release.
+        m.release_range(PhysAddr::new(79 * MIB), PhysAddr::new(81 * MIB));
+        assert!(FrameAllocator::new(&m).is_err());
     }
 
     /// The carved range becomes an implicit reserved gap, so a frame

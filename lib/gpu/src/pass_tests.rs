@@ -247,6 +247,103 @@ fn a_draw_its_pipeline_could_not_run_is_refused_at_the_draw() {
     );
 }
 
+/// A draw given its counts makes no more vertices at once than its device
+/// does, and reads no index past those it is given.
+#[test]
+fn a_draw_past_its_device_or_its_indices_is_refused() {
+    let device = crate::binding::tests::device_stating(|info| {
+        info.limits.max_draw_index = 5;
+    });
+    let context = context(&device);
+    let layout = bare(&context);
+    let targets = [plain(Format::Rgba8Unorm)];
+    let pipeline = plain_pipeline(&context, &layout, &targets, None);
+    let (_held, vertices) = floats(&context, &corners(&[([0.0; 4], [0.0; 4]); 6]));
+    let small = target(&context, Format::Rgba8Unorm, (8, 8), 1);
+    let (viewport, scissor) = whole((8, 8));
+    let draw = Draw {
+        pipeline: &pipeline,
+        sets: &[],
+        push_constants: &[],
+        vertex_buffers: &[(&vertices, 0)],
+        viewport,
+        scissor,
+        stencil_reference: 0,
+        blend_constant: [0.0; 4],
+    };
+    let verdict = |range: core::ops::Range<u32>, from: Option<(u64, IndexFormat)>| {
+        let mut commands = context.command_buffer();
+        let pass = Pass {
+            colour: &[attachment(&small.view)],
+            depth_stencil: None,
+            area: scissor,
+        };
+        commands
+            .render_pass(&pass, |drawer| match from {
+                Some((offset, format)) => {
+                    let buffer = &vertices;
+                    let indices = Indices {
+                        buffer,
+                        offset,
+                        format,
+                    };
+                    drawer.draw_indexed(&draw, &indices, (range, 0), 0..0)
+                }
+                None => drawer.draw(&draw, range, 0..0),
+            })
+            .expect("recorded");
+        refusal(&context, &commands)
+    };
+    assert_eq!(verdict(0..6, None), Ok(()));
+    assert_eq!(verdict(0..7, None), Err((Some(1), Error::TooLarge)));
+
+    let past = Err((Some(1), Error::OutOfRange));
+    let bytes = 6 * 8 * 4;
+    for (offset, format, held) in [
+        (0, IndexFormat::U32, bytes / 4),
+        (8, IndexFormat::U32, bytes / 4 - 2),
+        (2, IndexFormat::U16, bytes / 2 - 1),
+    ] {
+        let from = Some((offset, format));
+        assert_eq!(verdict(0..held, from), Ok(()), "{from:?}: every one");
+        assert_eq!(verdict(held..held, from), Ok(()), "{from:?}: none");
+        assert_eq!(verdict(held - 1..held + 1, from), past, "{from:?}");
+        assert_eq!(verdict(held + 1..held + 1, from), past, "{from:?}");
+        assert_eq!(verdict(u32::MAX - 1..u32::MAX, from), past, "{from:?}");
+    }
+}
+
+/// A viewport's pixels are those whose point lies within it, its left and top
+/// edges its own, however it is turned, and none left of or above the frame.
+#[test]
+fn a_viewport_s_pixels_are_those_whose_point_lies_within_it() {
+    let of = |[x, y, width, height]: [f32; 4], into| {
+        let viewport = Viewport {
+            x,
+            y,
+            width,
+            height,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = viewport.pixels(into);
+        [x, y, width, height]
+    };
+    let middle = [0.5; 2];
+    assert_eq!(of([2.0, 3.0, 10.0, 5.0], middle), [2, 3, 10, 5]);
+    assert_eq!(of([2.5, 3.5, 1.0, 1.0], middle), [2, 3, 1, 1]);
+    assert_eq!(of([2.75, 3.25, 1.0, 1.0], middle), [3, 3, 1, 1]);
+    assert_eq!(of([2.0, 3.0, 0.25, 0.25], middle), [2, 3, 0, 0]);
+    assert_eq!(of([2.0, 3.0, 0.25, 0.25], [0.0; 2]), [2, 3, 1, 1]);
+    assert_eq!(of([-4.0, -4.0, 6.0, 3.0], middle), [0, 0, 2, 0]);
+    assert_eq!(of([2.0, 8.0, 4.0, -5.0], middle), [2, 3, 4, 5]);
+}
+
 /// A pass over an 8 × 8 target of one draw of three vertices, by the plain
 /// pipeline, to record indirect draws into.
 struct IndirectRig {
@@ -621,12 +718,12 @@ fn aliased(context: &Context, format: Format) -> Aliased {
     }
 }
 
-/// What a draw reads from where: its vertices, its indices, or its records,
-/// so many of them, the indexed ones with indices from elsewhere.
+/// What a draw reads from where: its vertices; its indices or its records, so
+/// many of them, the indexed ones with indices from elsewhere.
 #[derive(Copy, Clone)]
 enum Read<'b> {
     Vertices(&'b crate::Buffer, u64),
-    Indices(&'b crate::Buffer, u64),
+    Indices(&'b crate::Buffer, u64, u32),
     Records(&'b crate::Buffer, u64, u32),
     IndexedRecords(&'b crate::Buffer, u64, u32),
 }
@@ -651,10 +748,10 @@ fn a_draw_reading_as_vertices_indices_or_records_what_its_pass_renders_to_is_ref
     let half = crate::device_tests::over(&context, &rendered.memory, 0, 128);
     let cases = [
         ("vertices over the target", Read::Vertices(over, 0), true),
-        ("indices over the target", Read::Indices(over, 0), true),
+        ("indices over the target", Read::Indices(over, 0, 3), true),
         ("records over the target", Read::Records(over, 0, 1), true),
         ("vertices past it", Read::Vertices(beyond, 0), false),
-        ("indices past it", Read::Indices(beyond, 0), false),
+        ("indices past it", Read::Indices(beyond, 0, 3), false),
         ("records past it", Read::IndexedRecords(beyond, 0, 1), false),
         (
             "no vertices from within it",
@@ -663,7 +760,7 @@ fn a_draw_reading_as_vertices_indices_or_records_what_its_pass_renders_to_is_ref
         ),
         (
             "no indices from within it",
-            Read::Indices(&half, 128),
+            Read::Indices(&half, 128, 0),
             false,
         ),
         ("no records within it", Read::Records(over, 128, 0), false),
@@ -700,8 +797,9 @@ fn a_draw_reading_as_vertices_indices_or_records_what_its_pass_renders_to_is_ref
                 };
                 match read {
                     Read::Vertices(..) => drawer.draw(&draw, 0..3, 0..1),
-                    Read::Indices(buffer, offset) => {
-                        drawer.draw_indexed(&draw, &indices(buffer, offset), (0..3, 0), 0..1)
+                    Read::Indices(buffer, offset, count) => {
+                        let indices = indices(buffer, offset);
+                        drawer.draw_indexed(&draw, &indices, (0..count, 0), 0..1)
                     }
                     Read::Records(buffer, offset, count) => {
                         drawer.draw_indirect(&draw, &records(buffer, offset, count))

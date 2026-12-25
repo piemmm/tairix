@@ -144,16 +144,18 @@ This crate owns:
   into any band of a `DepthBuffer` cut as a surface's rows are, under a
   `DepthTest`, handing each fragment that passes to the caller's shader and
   recording, if asked (`EdgeRecord`), how near its triangle's edge lies — what
-  a silhouette pass resolves against. Coverage is integer: one half-plane
-  per edge, which `covers` asks of a sample and `block` of a fragment tile
-  of samples at the centre or the four-sample `Lattice`. The depth and
-  weight planes are `f64` set up once per triangle and evaluated in a fixed
-  order, so a mesh draws the same pixels on every target.
+  a silhouette pass resolves against. Coverage is integer: one half-plane per
+  edge, which `covers` asks of a sample and `block` of a fragment tile of
+  samples at the centre or the four-sample `Lattice`, and `quads` deals out to
+  the tile's 2 × 2 quads, whose pixels `quad_corner` and `lane_pixel` name.
+  The depth and weight planes are `f64` set up once per triangle and evaluated
+  in a fixed order, so a mesh draws the same pixels on every target.
 - `clip`, `primitive`, `depth`, `stencil`, `blend` — the general pipeline's
   stages: the one cut every clip shares and a `Viewport` mapping clip space
-  onto the grid, a triangle's polygon or a segment's two ends; a `Primitive`'s
-  coverage, depth plane, reciprocal `w` and perspective-correct, linear or flat
-  weights; the depth formats, the eight-way `CompareOp` and the
+  onto the grid, a triangle's polygon or a segment's two ends, each `Mapped`
+  point the square a point is drawn as and each two the rectangle a line is; a
+  `Primitive`'s coverage, depth plane, reciprocal `w` and perspective-correct,
+  linear or flat weights; the depth formats, the eight-way `CompareOp` and the
   depth bias; the stencil face; the device's blend equations and logic
   operations.
 - `view::Perspective` — the view a mesh is seen through: world points into

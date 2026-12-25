@@ -1,26 +1,28 @@
 //! The engine: the one thread that drives the GPU. It runs one job at a time,
 //! making the job's context's domain current first; each of a job's
-//! transfers runs as frames, each a binning job then a rendering job, each
-//! started by its list's end address and answered by its interrupt, and each
-//! dispatch as compute jobs, a slab of its workgroups apiece, each started by
-//! its configuration's first word and answered by its interrupt.
+//! transfers and passes runs as frames, each a binning job then a rendering
+//! job, each started by its list's end address and answered by its interrupt,
+//! and each dispatch, and each move of an image's texels, as compute jobs, a
+//! slab of its workgroups apiece, each started by its configuration's first
+//! word and answered by its interrupt.
 //!
 //! The V3D's caches sit ahead of its MMU, indexed by device address: every
 //! job begins with them invalidated, so none reads what another job or
 //! context left, and a context is switched away from only once they are
 //! cleaned, so nothing it dirtied is written back through another's table.
-//! What a compute job's TMU writes is cleaned back once it ends, before the
-//! CPU reads a count or writes a list and before its job is answered.
+//! What a program's TMU writes is cleaned back once what ran it ends, before
+//! the CPU reads a count or writes a list, before a frame binned is rendered
+//! and before its job is answered.
 //!
 //! A job the GPU may still be running when it fails is answered at once but
 //! held until a reset has stopped the GPU, so the memory it reaches outlives
 //! every access the GPU makes. Memory and pipelines let go are given back
 //! only while the GPU runs nothing: the kernel confirms a carve gone from the
 //! domain current only once the GPU falls idle, and stops the traffic of one
-//! still busy, which would stop a job mid-flight. A reset stopping work records first what the
-//! GPU's registers and counters read of it. A refused reset leaves the GPU
-//! untouched, its domain current: each later job asks for the reset again,
-//! losing its context while it is refused.
+//! still busy, which would stop a job mid-flight. A reset stopping work records
+//! first what the GPU's registers and counters read of it. A refused reset
+//! leaves the GPU untouched, its domain current: each later job asks for the
+//! reset again, losing its context while it is refused.
 //!
 //! The GPU's clock is held at its most from a job's start and let rest once
 //! the GPU has idled [`REST_AFTER_NS`].
@@ -33,22 +35,26 @@ use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_dma_barrier::{dma_rmb, dma_wmb};
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Counts, Job, JobCommand, Loss, Sets, Upkeep};
+use tairix_gpu::{Counts, Job, JobCommand, Loss, PassTarget, Sets, Upkeep};
 use tairix_shaders::texels::Move;
 
-use crate::backend::{Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
+use crate::backend::{Core, Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
+use crate::cl::WRITER_BYTES;
 use crate::csd::{Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT};
 use crate::frame::{transfer_frame, TEXEL_BYTES};
 use crate::hang;
+use crate::kept::TileMemory;
+use crate::lists::Span;
 use crate::moves::Moves;
+use crate::own::OwnPrograms;
+use crate::pass::{resolve_bytes, Pass, Room, Step, Written};
 use crate::pipeline::V3dCompute;
 use crate::platform::{Carve, Platform, Refused, Windows};
 use crate::regs;
 use crate::texels::Transfer;
 use crate::transfer::{
-    arena_address, write_lists, Lists, Source, TransferFrame, LISTS_BYTES, LISTS_OFFSET,
-    OVERFLOW_BYTES, OVERFLOW_OFFSET, STAGING_OFFSET, TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET,
-    TILE_STATE_OFFSET,
+    arena_address, write_lists, Source, TransferFrame, DISCARD_OFFSET, OVERFLOW_BYTES,
+    OVERFLOW_OFFSET, STAGING_OFFSET, TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET, TILE_STATE_OFFSET,
 };
 use crate::OpenRefused;
 
@@ -125,6 +131,9 @@ pub enum ResetCause {
     /// The kernel would not switch from a domain to be ended, which no domain
     /// is current after a reset.
     Unswitched,
+    /// The binner asked for more memory than its context's limit or the
+    /// machine has.
+    Starved,
 }
 
 impl ResetCause {
@@ -132,6 +141,7 @@ impl ResetCause {
     const fn loss(self) -> Loss {
         match self {
             Self::Overran => Loss::Overran,
+            Self::Starved => Loss::OutOfMemory,
             Self::Fault | Self::Stopped | Self::CacheStuck | Self::Unswitched => Loss::Fault,
         }
     }
@@ -163,6 +173,8 @@ pub enum Phase {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Cursor {
     command: usize,
+    /// A pass's step.
+    step: usize,
     /// A copy's span, or an image transfer's region or clear's level.
     span: usize,
     /// Bytes of the command, or of its span, already moved; or the pieces of
@@ -176,24 +188,49 @@ struct Cursor {
     moving: Option<Move>,
 }
 
+/// Where the binner is given more memory from once it asks for it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum More {
+    /// The arena's overflow pool, once: a transfer's frame bins nothing, so
+    /// asks for no more.
+    Pool,
+    /// Nowhere, that pool given.
+    Nowhere,
+    /// What its context keeps for its passes, each time it asks.
+    Kept,
+}
+
+/// A frame as it runs: its rendering list, where its binner is given more
+/// memory from, and whether binning it and rendering it leave the TMU's cache
+/// holding what it wrote.
+#[derive(Copy, Clone, Debug)]
+struct Frame {
+    render: Span,
+    more: More,
+    dirties: [bool; 2],
+}
+
 /// The job the GPU runs.
 struct Running<P: Platform> {
     job: Job<V3d<P>>,
     cursor: Cursor,
-    lists: Lists,
+    /// Its frame, while it runs one.
+    frame: Option<Frame>,
     phase: Phase,
-    /// Whether the binner's overflow pool went to the frame binning.
-    overflowed: bool,
-    /// Whether a compute job ran since the caches were last cleaned.
+    /// Whether what ran since the caches were last cleaned wrote through the
+    /// TMU.
     dirty: bool,
 }
 
 /// What the running job puts on the GPU next.
-enum Work {
+enum Work<'a, P: Platform> {
     /// A transfer's frame.
     Frame(TransferFrame),
     /// A compute job: its configuration, the first word starting it.
     Dispatch([u32; 7]),
+    /// A pass's frame: the pass's own, or the one averaging a target's
+    /// samples.
+    Pass(Pass<'a, P>, Option<PassTarget<'a, V3d<P>>>),
 }
 
 /// How a job failed.
@@ -241,7 +278,8 @@ pub struct Engine<P: Platform, L: Recorder<Record>> {
     /// what pays for it.
     stalled: Vec<(P::Domain, Upkeep)>,
     pace: Pace,
-    lists: [u8; LISTS_BYTES as usize],
+    /// What its frames are written through: their data, and their lists.
+    buffers: [[u8; WRITER_BYTES]; 2],
     /// The most batches a compute job runs.
     job_batches: u64,
 }
@@ -249,16 +287,17 @@ pub struct Engine<P: Platform, L: Recorder<Record>> {
 /// The GPU woken for its driver: its clock asked to work, as the bridges a
 /// reset cycles answer only with it running; reset from the hold the kernel
 /// keeps it in; checked a V3D 4.2 of one core; and settled. Its windows, and
-/// the QPUs its core holds.
+/// what its core holds.
 ///
 /// # Errors
 ///
 /// The step that refused: the reset's refusal, or
-/// [`DriverError::Unsupported`] for another GPU or a core stating no QPUs.
+/// [`DriverError::Unsupported`] for another GPU or a core stating no QPUs or
+/// no VPM.
 pub(crate) fn wake<P: Platform, L: Recorder<Record>>(
     platform: &P,
     log: &mut L,
-) -> Result<(P::Windows, u32), OpenRefused> {
+) -> Result<(P::Windows, Core), OpenRefused> {
     if let Err(reason) = platform.pace(true) {
         log.record(Record::ClockRefused { reason });
     }
@@ -280,20 +319,23 @@ pub(crate) fn wake<P: Platform, L: Recorder<Record>>(
             reason: DriverError::Unsupported,
         });
     }
-    let qpus = windows
+    let core = windows
         .read(regs::CTL_IDENT1)
-        .map(regs::qpus)
+        .map(|word| Core {
+            qpus: regs::qpus(word),
+            vpm_bytes: regs::vpm_bytes(word),
+        })
         .map_err(OpenRefused::at(
             "gpu: its core's identity could not be read",
         ))?;
-    if qpus == 0 {
+    if core.qpus == 0 || core.vpm_bytes == 0 {
         return Err(OpenRefused {
-            step: "gpu: its core states no QPUs",
+            step: "gpu: its core states no QPUs or no VPM",
             reason: DriverError::Unsupported,
         });
     }
     settle(&mut windows).map_err(OpenRefused::at("gpu: its interrupts would not settle"))?;
-    Ok((windows, qpus))
+    Ok((windows, core))
 }
 
 impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
@@ -311,7 +353,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             current: None,
             stalled: Vec::new(),
             pace: Pace::Idle { since },
-            lists: [0; LISTS_BYTES as usize],
+            buffers: [[0; WRITER_BYTES]; 2],
             job_batches: MAX_JOB_BATCHES,
         }
     }
@@ -494,6 +536,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
     /// Take the GPU's answer to the work in flight. One raised while none
     /// is, which no job asks, is cleared so the line cannot storm.
     fn answer(&mut self) -> After {
+        let platform = &self.shared.platform;
         let Gpu::Up { windows, running } = &mut self.gpu else {
             return After::Wait;
         };
@@ -512,21 +555,8 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             return After::Wait;
         };
         if served & regs::INT_OUTOMEM != 0 {
-            if running.phase != Phase::Binning || running.overflowed {
-                return fault;
-            }
-            running.overflowed = true;
-            let pool = running
-                .job
-                .context()
-                .own()
-                .and_then(|own| arena_address(own.arena.address(), OVERFLOW_OFFSET).ok());
-            let given = pool.is_some_and(|pool| {
-                windows.write(regs::PTB_BPOA, pool).is_ok()
-                    && windows.write(regs::PTB_BPOS, OVERFLOW_BYTES).is_ok()
-            });
-            if !given {
-                return fault;
+            if let Err(why) = running.give_more(platform, windows) {
+                return After::Fail(Failure::Reset(why));
             }
         }
         match (
@@ -534,18 +564,16 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             served & (regs::INT_FLDONE | regs::INT_FRDONE | regs::INT_CSDDONE),
         ) {
             (_, 0) => After::Wait,
-            (Phase::Binning, regs::INT_FLDONE) => {
-                let render = running.lists.render;
-                let kicked = invalidate(windows)
-                    .and_then(|()| windows.write(regs::CLE_CT1QBA, render.0))
-                    .and_then(|()| windows.write(regs::CLE_CT1QEA, render.1));
-                if kicked.is_err() {
-                    return fault;
-                }
-                running.phase = Phase::Rendering;
-                After::Wait
-            }
+            (Phase::Binning, regs::INT_FLDONE) => match running.render(platform, windows) {
+                Ok(()) => After::Wait,
+                Err(why) => After::Fail(Failure::Reset(why)),
+            },
             (Phase::Rendering, regs::INT_FRDONE) => {
+                let [_, dirties] = running
+                    .frame
+                    .take()
+                    .map_or([false; 2], |frame| frame.dirties);
+                running.dirty |= dirties;
                 // What the frame stored is read only after its answer.
                 dma_rmb();
                 After::Advance
@@ -597,20 +625,20 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
     /// let go unended.
     fn retire(&mut self) {
         while !self.shared.work.lock().retiring.is_empty() && self.stalled.try_reserve(1).is_ok() {
-            let Some(Retiring {
-                id,
-                domain,
-                arena,
-                moves,
-                upkeep,
-            }) = self.shared.work.lock().retiring.pop()
-            else {
+            let Some(Retiring { id, own }) = self.shared.work.lock().retiring.pop() else {
                 return;
             };
             if self.current == Some(id) {
                 self.leave_current();
             }
-            drop((arena, moves));
+            let Own {
+                domain,
+                arena,
+                programs,
+                kept,
+                upkeep,
+            } = own;
+            drop((arena, programs, kept));
             if !end(&self.shared.platform, &mut self.log, &domain) {
                 self.stalled.push((domain, upkeep));
             }
@@ -673,9 +701,8 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         *running = Some(Running {
             job,
             cursor: Cursor::default(),
-            lists: Lists::default(),
+            frame: None,
             phase: Phase::Binning,
-            overflowed: false,
             dirty: false,
         });
         self.advance();
@@ -789,11 +816,11 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
         let lost = Failure::Lost(Loss::Fault);
         let own = running.job.context().own().ok_or(lost)?;
-        let arena = own.arena.address();
+        let programs = &self.shared.programs;
         let Some(work) = next(
             &running.job,
             &mut running.cursor,
-            (own, &self.shared.moves),
+            (own, &programs.moves),
             self.job_batches,
         )
         .map_err(Failure::Lost)?
@@ -802,18 +829,38 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         };
         let kicked = match work {
             Work::Frame(frame) => {
-                let lists = write_lists(&frame, arena, &mut self.lists).map_err(|_| lost)?;
-                let written = self.lists.get(..lists.len).ok_or(lost)?;
-                own.arena
-                    .write(LISTS_OFFSET as usize, written)
-                    .map_err(|_| lost)?;
-                running.lists = lists;
+                let [_, buffer] = &mut self.buffers;
+                let lists = write_lists(&frame, &own.arena, buffer).map_err(|_| lost)?;
                 running.phase = Phase::Binning;
-                running.overflowed = false;
+                running.frame = Some(Frame {
+                    render: lists.render,
+                    more: More::Pool,
+                    dirties: [false; 2],
+                });
                 // The lists, and what an update staged, reach memory before
                 // the GPU is told to read them.
                 dma_wmb();
-                kick_binning(windows, arena, lists)
+                let tiles = arena_tiles(own.arena.address()).ok_or(lost)?;
+                kick_binning(windows, tiles, lists.bin)
+            }
+            Work::Pass(pass, resolved) => {
+                let (written, tiles) = framed(
+                    (&pass, resolved.as_ref()),
+                    (&self.shared.platform, own, programs),
+                    &running.job,
+                    &mut self.buffers,
+                )
+                .map_err(Failure::Lost)?;
+                running.phase = Phase::Binning;
+                running.frame = Some(Frame {
+                    render: written.lists.render,
+                    more: More::Kept,
+                    dirties: written.dirties,
+                });
+                // The lists, streams and records reach memory before the GPU
+                // is told to read them.
+                dma_wmb();
+                kick_binning(windows, tiles, written.lists.bin)
             }
             Work::Dispatch(config) => {
                 running.phase = Phase::Computing;
@@ -827,6 +874,103 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         kicked.map_err(|_| Failure::Reset(ResetCause::Fault))?;
         Ok(true)
     }
+}
+
+impl<P: Platform> Running<P> {
+    /// Give the binner more memory for the frame it bins, or answer why the GPU
+    /// must be reset instead.
+    fn give_more(&mut self, platform: &P, windows: &mut P::Windows) -> Result<(), ResetCause> {
+        let own = self.job.context().own().ok_or(ResetCause::Fault)?;
+        let frame = self
+            .frame
+            .as_mut()
+            .filter(|_| self.phase == Phase::Binning)
+            .ok_or(ResetCause::Fault)?;
+        let (pool, bytes) = match frame.more {
+            More::Pool => {
+                frame.more = More::Nowhere;
+                let pool = arena_address(own.arena.address(), OVERFLOW_OFFSET)
+                    .map_err(|_| ResetCause::Fault)?;
+                (pool, OVERFLOW_BYTES)
+            }
+            More::Nowhere => return Err(ResetCause::Fault),
+            More::Kept => own
+                .kept
+                .more((platform, &own.domain), &self.job)
+                .map_err(|_| ResetCause::Starved)?,
+        };
+        windows
+            .write(regs::PTB_BPOA, pool)
+            .and_then(|()| windows.write(regs::PTB_BPOS, bytes))
+            .map_err(|_| ResetCause::Fault)
+    }
+
+    /// Render the frame binned, or answer why the GPU must be reset instead.
+    fn render(&mut self, platform: &P, windows: &mut P::Windows) -> Result<(), ResetCause> {
+        let frame = self.frame.as_ref().ok_or(ResetCause::Fault)?;
+        if frame.more == More::Kept {
+            let left = windows
+                .read(regs::PTB_BPCS)
+                .map_err(|_| ResetCause::Fault)?;
+            let own = self.job.context().own().ok_or(ResetCause::Fault)?;
+            own.kept.binned(left);
+        }
+        if frame.dirties[0] {
+            clean_caches(platform, windows)?;
+        }
+        let (start, end) = frame.render;
+        invalidate(windows)
+            .and_then(|()| windows.write(regs::CLE_CT1QBA, start))
+            .and_then(|()| windows.write(regs::CLE_CT1QEA, end))
+            .map_err(|_| ResetCause::Fault)?;
+        self.phase = Phase::Rendering;
+        Ok(())
+    }
+}
+
+/// Write the frame of `pass`, its own or the one averaging the samples of
+/// `resolved`, into the memory `job`'s context keeps for its passes, fitted to
+/// it: the frame, and where its tiles are binned.
+fn framed<P: Platform>(
+    (pass, resolved): (&Pass<'_, P>, Option<&PassTarget<'_, V3d<P>>>),
+    (platform, own, programs): (&P, &Own<P>, &OwnPrograms),
+    job: &Job<V3d<P>>,
+    buffers: &mut [[u8; WRITER_BYTES]; 2],
+) -> Result<(Written, TileMemory), Loss> {
+    let resolve = programs.resolve();
+    let bytes = match resolved {
+        None => pass.draw_bytes(),
+        Some(_) => resolve_bytes(resolve),
+    };
+    let tiling = pass.tiling();
+    let kept = (platform, &own.domain);
+    let mut fitted = own.kept.fit(kept, job, bytes.needs(tiling))?;
+    let tiles = fitted.tiles(tiling.tile_state_bytes())?;
+    let (read, mut lists) = fitted.read(kept, job)?;
+    let room = Room {
+        read,
+        bytes,
+        tile_lists: tiles.lists,
+        discard: arena_address(own.arena.address(), DISCARD_OFFSET).map_err(|_| Loss::Fault)?,
+        buffers,
+        make_list: &mut |list| lists.make(&list),
+        lost: &job.context().lost,
+    };
+    let written = match resolved {
+        None => pass.write(room)?,
+        Some(target) => pass.write_resolve(target, (resolve, own.programs.address()), room)?,
+    };
+    Ok((written, tiles))
+}
+
+/// Where a transfer's frame is binned in the arena at `arena`.
+pub(crate) fn arena_tiles(arena: u32) -> Option<TileMemory> {
+    let at = |offset| arena_address(arena, offset).ok();
+    Some(TileMemory {
+        lists: at(TILE_ALLOC_OFFSET)?,
+        list_bytes: TILE_ALLOC_BYTES,
+        state: at(TILE_STATE_OFFSET)?,
+    })
 }
 
 /// Set the GPU's invariant state after a reset: every L2T flush whole, the
@@ -927,23 +1071,22 @@ pub(crate) fn invalidate<W: Windows>(windows: &mut W) -> Result<(), DriverError>
     windows.write(regs::CTL_SLCACTL, regs::SLCACTL_ALL)
 }
 
-/// Start binning `lists`' frame, its tile memory in the arena at `arena`, the
+/// Start binning the frame whose binning list is `bin` into `tiles`, the
 /// caches invalidated and the counters zeroed first.
 pub(crate) fn kick_binning<W: Windows>(
     windows: &mut W,
-    arena: u32,
-    lists: Lists,
+    tiles: TileMemory,
+    bin: Span,
 ) -> Result<(), DriverError> {
-    let at = |offset| arena_address(arena, offset).map_err(|_| DriverError::OutOfRange);
     invalidate(windows)?;
     hang::zero(windows)?;
     // No overflow pool a previous frame was given.
     windows.write(regs::PTB_BPOS, 0)?;
-    windows.write(regs::CLE_CT0QMA, at(TILE_ALLOC_OFFSET)?)?;
-    windows.write(regs::CLE_CT0QMS, TILE_ALLOC_BYTES)?;
-    windows.write(regs::CLE_CT0QTS, at(TILE_STATE_OFFSET)? | regs::QTS_ENABLE)?;
-    windows.write(regs::CLE_CT0QBA, lists.bin.0)?;
-    windows.write(regs::CLE_CT0QEA, lists.bin.1)
+    windows.write(regs::CLE_CT0QMA, tiles.lists)?;
+    windows.write(regs::CLE_CT0QMS, tiles.list_bytes)?;
+    windows.write(regs::CLE_CT0QTS, tiles.state | regs::QTS_ENABLE)?;
+    windows.write(regs::CLE_CT0QBA, bin.0)?;
+    windows.write(regs::CLE_CT0QEA, bin.1)
 }
 
 /// Start the compute job `config` states, the caches invalidated and the
@@ -970,16 +1113,16 @@ struct Piece {
 
 /// The next work of `job` from `cursor`, which it moves past the work: a
 /// transfer's frame, an update's bytes staged into its context's arena as its
-/// first frame is made, or a compute job of at most `job_batches` — of a
-/// dispatch, its counts read and its stream's values written as its first job
-/// is made, or of a texel move of an image transfer, one of `moves`. `None`
-/// once every command is done.
-fn next<P: Platform>(
-    job: &Job<V3d<P>>,
+/// first frame is made; a frame of a pass's; or a compute job of at most
+/// `job_batches` — of a dispatch, its counts read and its stream's values
+/// written as its first job is made, or of a texel move of an image transfer
+/// or a pass's clear, one of `moves`. `None` once every command is done.
+fn next<'j, P: Platform>(
+    job: &'j Job<V3d<P>>,
     cursor: &mut Cursor,
     (own, moves): (&Own<P>, &Moves),
     job_batches: u64,
-) -> Result<Option<Work>, Loss> {
+) -> Result<Option<Work<'j, P>>, Loss> {
     let arena = &own.arena;
     let commands = job.commands();
     loop {
@@ -990,8 +1133,8 @@ fn next<P: Platform>(
             JobCommand::Copy { src, dst, spans } => match spans.get(cursor.span) {
                 Some(span) => Some(Piece {
                     len: span.len,
-                    dst: device(dst, span.dst)?,
-                    source: Source::Texels(device(src, span.src)?),
+                    dst: dst.address(span.dst)?,
+                    source: Source::Texels(src.address(span.src)?),
                 }),
                 None => None,
             },
@@ -1002,7 +1145,7 @@ fn next<P: Platform>(
                 word,
             } if cursor.span == 0 => Some(Piece {
                 len: size,
-                dst: device(dst, offset)?,
+                dst: dst.address(offset)?,
                 source: Source::Word(word),
             }),
             JobCommand::Update { dst, offset, data } if cursor.span == 0 => {
@@ -1016,7 +1159,7 @@ fn next<P: Platform>(
                     arena_address(arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
                 Some(Piece {
                     len: data.len() as u64,
-                    dst: device(dst, offset)?,
+                    dst: dst.address(offset)?,
                     source: Source::Texels(staged),
                 })
             }
@@ -1042,8 +1185,13 @@ fn next<P: Platform>(
                 }
                 None
             }
-            // The device states no drawing.
-            JobCommand::Pass { .. } => return Err(Loss::Fault),
+            JobCommand::Pass { .. } => {
+                let pass = Pass::of(&command)?.ok_or(Loss::Fault)?;
+                if let Some(work) = passed(pass, cursor, (own, moves), job_batches)? {
+                    return Ok(Some(work));
+                }
+                None
+            }
         };
         let Some(Piece { len, dst, source }) = piece else {
             *cursor = Cursor {
@@ -1072,6 +1220,36 @@ fn next<P: Platform>(
     }
 }
 
+/// The next work of `pass` from `cursor`, which it moves past the work: a
+/// compute job of a clear's texel move, one of `moves`, or a frame. `None` once
+/// its every step has run.
+fn passed<'a, P: Platform>(
+    pass: Pass<'a, P>,
+    cursor: &mut Cursor,
+    (own, moves): (&Own<P>, &Moves),
+    job_batches: u64,
+) -> Result<Option<Work<'a, P>>, Loss> {
+    let staged = arena_address(own.arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
+    while let Some(step) = pass.step(cursor.step, staged) {
+        if let Step::Clear(transfer) = &step {
+            if let Some(work) = moved(transfer, cursor, (own, moves), job_batches)? {
+                return Ok(Some(work));
+            }
+        }
+        *cursor = Cursor {
+            command: cursor.command,
+            step: cursor.step + 1,
+            ..Cursor::default()
+        };
+        match step {
+            Step::Clear(_) => {}
+            Step::Draw => return Ok(Some(Work::Pass(pass, None))),
+            Step::Resolve(target) => return Ok(Some(Work::Pass(pass, Some(target)))),
+        }
+    }
+    Ok(None)
+}
+
 /// The next compute job of a dispatch of `pipeline` from `cursor`, which it
 /// moves past the job: its counts read and its stream's values written as
 /// its first job is made. `None` once every slab has run.
@@ -1080,7 +1258,7 @@ fn dispatched<P: Platform>(
     (sets, push, counts): (Sets<'_, V3d<P>>, &[u32], Counts<'_, V3dMemory<P>>),
     cursor: &mut Cursor,
     job_batches: u64,
-) -> Result<Option<Work>, Loss> {
+) -> Result<Option<Work<'static, P>>, Loss> {
     if cursor.slabs.is_none() {
         let counts = match counts {
             Counts::Direct(counts) => counts,
@@ -1117,7 +1295,7 @@ fn image_transfer<'a, P: Platform>(
             regions,
             direction,
         } => Transfer::BufferImage {
-            buffer: device(memory, offset)?,
+            buffer: memory.address(offset)?,
             image,
             regions,
             direction,
@@ -1146,12 +1324,12 @@ fn moved<P: Platform>(
     cursor: &mut Cursor,
     (own, moves): (&Own<P>, &Moves),
     job_batches: u64,
-) -> Result<Option<Work>, Loss> {
+) -> Result<Option<Work<'static, P>>, Loss> {
     loop {
         if let (Some(slabs), Some(moving)) = (cursor.slabs.as_mut(), cursor.moving) {
             if let Some(slab) = slabs.next() {
                 let laid = moves.laid(moving).ok_or(Loss::Fault)?;
-                return Ok(Some(Work::Dispatch(laid.job(&own.moves, &slab)?)));
+                return Ok(Some(Work::Dispatch(laid.job(&own.programs, &slab)?)));
             }
             cursor.slabs = None;
             cursor.moving = None;
@@ -1176,7 +1354,12 @@ fn moved<P: Platform>(
                 .map_err(|_| Loss::Fault)?;
         }
         let laid = moves.laid(planned.moves).ok_or(Loss::Fault)?;
-        laid.supply(&own.moves, &planned, &planned.push.words(), planned.counts)?;
+        laid.supply(
+            &own.programs,
+            &planned,
+            &planned.push.words(),
+            planned.counts,
+        )?;
         cursor.slabs = Some(Slabs::new(planned.counts, laid.most(job_batches)).ok_or(Loss::Fault)?);
         cursor.moving = Some(planned.moves);
     }
@@ -1198,18 +1381,9 @@ fn indirect<P: Platform>(memory: &V3dMemory<P>, offset: u64) -> Result<[u32; 3],
     Ok(counts)
 }
 
-/// The device address `offset` into `memory`.
-fn device<P: Platform>(memory: &V3dMemory<P>, offset: u64) -> Result<u32, Loss> {
-    let carve = memory.carve().ok_or(Loss::Fault)?;
-    u32::try_from(offset)
-        .ok()
-        .and_then(|offset| carve.address().checked_add(offset))
-        .ok_or(Loss::Fault)
-}
-
 #[cfg(test)]
 #[path = "engine_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "engine_compute_tests.rs"]
@@ -1218,3 +1392,7 @@ mod compute_tests;
 #[cfg(test)]
 #[path = "engine_image_tests.rs"]
 mod image_tests;
+
+#[cfg(test)]
+#[path = "engine_pass_tests.rs"]
+mod pass_tests;

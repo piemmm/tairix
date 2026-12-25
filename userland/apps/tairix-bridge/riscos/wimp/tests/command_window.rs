@@ -85,7 +85,7 @@ fn started() -> Session {
     });
     let mut os = s.kernel.os();
     let desktop = os.wimp_desktop().expect("the Wimp's desktop");
-    (desktop.command_window)(&mut os).expect("given one");
+    (desktop.command_window)(&mut os, true).expect("given one");
     s
 }
 
@@ -172,7 +172,7 @@ fn a_started_program_ends_holding_a_used_window_until_a_key_and_its_end_is_kept(
     let mut s = wimp_session();
     let mut os = s.kernel.os();
     let desktop = os.wimp_desktop().expect("the Wimp's desktop");
-    (desktop.command_window)(&mut os).expect("given one");
+    (desktop.command_window)(&mut os, true).expect("given one");
     assert_eq!(
         title(&mut s).map(|(_, own)| own),
         Some(Vec::new()),
@@ -194,7 +194,7 @@ fn a_started_program_ends_holding_a_used_window_until_a_key_and_its_end_is_kept(
 
     let mut s = wimp_session();
     let mut os = s.kernel.os();
-    (desktop.command_window)(&mut os).expect("given one");
+    (desktop.command_window)(&mut os, true).expect("given one");
     assert_eq!(
         basic(&mut s, "X%=1"),
         Outcome::Ended(Ended::Exit { code: 0 }),
@@ -207,7 +207,7 @@ fn a_task_closes_its_window_unseen_and_closing_down_gives_one_again_untitled() {
     let mut s = wimp_session();
     let mut os = s.kernel.os();
     let desktop = os.wimp_desktop().expect("the Wimp's desktop");
-    (desktop.command_window)(&mut os).expect("given one");
+    (desktop.command_window)(&mut os, true).expect("given one");
     s.kernel.os().write_text(b"before").expect("written");
     assert!(shown(&mut s));
     let task = initialise(&mut s, "Task", Some(&[]));

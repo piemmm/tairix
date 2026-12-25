@@ -26,9 +26,10 @@
 //! 9. Every specialization of an admitted module folds into a module the
 //!    validator admits, holding no specialization constant and specializing
 //!    to the same workgroup sizes, or is refused as too large.
-//! 10. Every admitted module, and every module a specialization of one folds
-//!     into, guards into a module the validator admits and the guard's
-//!     independent check confirms, or is refused as too large.
+//! 10. Every module a specialization of an admitted one folds into guards into a
+//!     module the validator admits and the guard's independent check confirms,
+//!     which guards into itself, or is refused as too large; and an admitted
+//!     one no fold would keep is refused as unfolded.
 //!
 //! Runs the fixed smoke sweep under plain `cargo test`; keeps drawing from the
 //! same seeded stream until `TAIRIX_FUZZ_BUDGET_SECS` elapses under
@@ -511,6 +512,160 @@ OpReturn
 OpFunctionEnd
 "#;
 
+/// A fragment shader the guard leaves no line of as it was: promising that
+/// integers never wrap, a value is uniform or less exact, a loop ends, a
+/// function has no effect, pointers are aligned and in bounds and a point is
+/// never reached; leaving integers open every way there is, a gather's offset
+/// and an image's level among them; splitting a float through an index, between a
+/// sampled image and what takes it; and leaving an output, a depth and a coverage
+/// unwritten.
+const PROMISING: &str = r#"OpCapability Shader
+OpCapability ImageGatherExtended
+OpCapability ImageQuery
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %at %tex %how %store %held %colour %depth %mask
+OpExecutionMode %main OriginUpperLeft
+OpExecutionMode %main DepthReplacing
+OpDecorate %at Location 0
+OpDecorate %at Flat
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 0
+OpDecorate %how DescriptorSet 0
+OpDecorate %how Binding 2
+OpDecorate %store DescriptorSet 0
+OpDecorate %store Binding 1
+OpDecorate %stored Block
+OpMemberDecorate %stored 0 Offset 0
+OpMemberDecorate %stored 0 RelaxedPrecision
+OpMemberDecorate %stored 1 Offset 16
+OpDecorate %four ArrayStride 4
+OpDecorate %words ArrayStride 4
+OpDecorate %colour Location 0
+OpDecorate %depth BuiltIn FragDepth
+OpDecorate %mask BuiltIn SampleMask
+OpDecorate %sum NoSignedWrap
+OpDecorate %left NoUnsignedWrap
+OpDecorate %quotient Uniform
+OpDecorateId %remainder UniformId %u3
+OpDecorate %field RelaxedPrecision
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%v2int = OpTypeVector %int 2
+%v2float = OpTypeVector %float 2
+%v4float = OpTypeVector %float 4
+%parts = OpTypeStruct %float %int
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u3 = OpConstant %uint 3
+%u4 = OpConstant %uint 4
+%f0 = OpConstant %float 0.0
+%f1 = OpConstant %float 1.0
+%four = OpTypeArray %uint %u4
+%words = OpTypeRuntimeArray %uint
+%stored = OpTypeStruct %four %words
+%ints = OpTypeArray %int %u4
+%masks = OpTypeArray %int %u1
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%sampler = OpTypeSampler
+%helper_fn = OpTypeFunction %uint %uint
+%in_v2int = OpTypePointer Input %v2int
+%tex_ptr = OpTypePointer UniformConstant %image
+%how_ptr = OpTypePointer UniformConstant %sampler
+%store_ptr = OpTypePointer StorageBuffer %stored
+%word_ptr = OpTypePointer StorageBuffer %uint
+%ints_ptr = OpTypePointer Private %ints
+%int_ptr = OpTypePointer Private %int
+%out_v4 = OpTypePointer Output %v4float
+%out_float = OpTypePointer Output %float
+%out_masks = OpTypePointer Output %masks
+%at = OpVariable %in_v2int Input
+%tex = OpVariable %tex_ptr UniformConstant
+%how = OpVariable %how_ptr UniformConstant
+%store = OpVariable %store_ptr StorageBuffer
+%held = OpVariable %ints_ptr Private
+%colour = OpVariable %out_v4 Output
+%depth = OpVariable %out_float Output
+%mask = OpVariable %out_masks Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%place = OpLoad %v2int %at
+%x = OpCompositeExtract %int %place 0
+%y = OpCompositeExtract %int %place 1
+%ux = OpBitcast %uint %x
+%uy = OpBitcast %uint %y
+%wp = OpInBoundsAccessChain %word_ptr %store %u0 %ux
+%w = OpLoad %uint %wp Aligned 16
+%rp = OpAccessChain %word_ptr %store %u1 %uy
+OpStore %rp %w Volatile|Aligned 4
+OpCopyMemory %rp %wp Aligned 4 Aligned 64
+%sum = OpIAdd %int %x %y
+%left = OpShiftLeftLogical %uint %ux %uy
+%quotient = OpSDiv %int %x %y
+%remainder = OpSMod %int %x %y
+%field = OpBitFieldSExtract %int %x %y %x
+%fx = OpConvertSToF %float %x
+%fy = OpBitcast %float %y
+%whole = OpConvertFToU %uint %fy
+%some = OpExtInst %int %glsl SClamp %sum %quotient %remainder
+%mixed = OpVectorShuffle %v2int %place %place 0xFFFFFFFF 2
+%im = OpLoad %image %tex
+%sm = OpLoad %sampler %how
+%t = OpSampledImage %sampled %im %sm
+%ep = OpInBoundsAccessChain %int_ptr %held %some
+%significand = OpExtInst %float %glsl Frexp %fy %ep
+%split = OpExtInst %parts %glsl FrexpStruct %fx
+%got = OpFunctionCall %uint %helper %whole
+%middle = OpCompositeConstruct %v2float %fx %fy
+%gathered = OpImageGather %v4float %t %middle %u0 Offset %place
+%packed = OpExtInst %uint %glsl PackSnorm2x16 %middle
+OpStore %rp %packed
+%size = OpImageQuerySizeLod %v2int %im %y
+%across = OpCompositeExtract %int %size 0
+%sp = OpAccessChain %int_ptr %held %across
+OpStore %sp %x
+OpBranch %head
+%head = OpLabel
+%i = OpPhi %uint %u0 %entry %next %head
+%hp = OpAccessChain %int_ptr %held %i
+OpStore %hp %x
+%next = OpIAdd %uint %i %u1
+%again = OpULessThan %bool %next %got
+OpLoopMerge %done %head MaxIterations|PartialCount 9 2
+OpBranchConditional %again %head %done
+%done = OpLabel
+%lit = OpFOrdLessThan %bool %fx %f1
+OpSelectionMerge %drawn None
+OpBranchConditional %lit %draw %drawn
+%draw = OpLabel
+OpStore %colour %gathered
+OpBranch %drawn
+%drawn = OpLabel
+%seen = OpLoad %float %depth
+%deeper = OpFAdd %float %seen %significand
+OpStore %depth %deeper
+%all = OpLoad %masks %mask
+OpStore %mask %all
+OpReturn
+OpFunctionEnd
+%helper = OpFunction %uint Pure|DontInline %helper_fn
+%n = OpFunctionParameter %uint
+%helper_entry = OpLabel
+%few = OpULessThan %bool %n %u4
+OpSelectionMerge %met None
+OpBranchConditional %few %met %never
+%never = OpLabel
+OpUnreachable
+%met = OpLabel
+OpReturnValue %n
+OpFunctionEnd
+"#;
+
 /// [`BOUNDED`] at `version`.
 fn bounded(version: Version) -> Vec<u8> {
     let interface = if version.minor >= 4 {
@@ -617,13 +772,20 @@ fn check_accepted(module: &Module) {
     assert_eq!(other_order.instructions(), module.instructions());
 }
 
-/// Invariant 10: `admitted` guards into a module the validator admits and the
-/// guard's independent check confirms, or is refused as too large.
-fn check_guarded(admitted: Admitted) {
-    match admitted.guarded() {
-        Ok(_) | Err(GuardError::TooLarge | GuardError::OutOfMemory) => {}
-        Err(refused) => panic!("an admitted module guards: {refused:?}"),
-    }
+/// Invariant 10: `folded` guards into a module the validator admits and the
+/// guard's independent check confirms, which guards into itself, or is refused
+/// as too large.
+fn check_guarded(folded: Admitted) {
+    let guarded = match folded.guarded() {
+        Ok(guarded) => guarded,
+        Err(GuardError::TooLarge | GuardError::OutOfMemory) => return,
+        Err(refused) => panic!("a folded module guards: {refused:?}"),
+    };
+    let bytes = guarded.admitted().module().bytes();
+    let again = Module::decode(bytes).expect("a guarded module decodes");
+    let again = Admitted::new(again).expect("a guarded module is admitted");
+    let again = again.guarded().expect("a guarded module guards");
+    assert_eq!(again.admitted().module().bytes(), bytes);
 }
 
 /// Hold a decoded module to the fifth to tenth invariants.
@@ -722,7 +884,19 @@ fn check_validated(input: &[u8], module: Module) {
         }
     }
     if let Ok(again) = again {
-        check_guarded(again);
+        check_unfolded(again);
+    }
+}
+
+/// The last of invariant 10: `admitted`, where no fold would keep it as it is,
+/// is refused as unfolded.
+fn check_unfolded(admitted: Admitted) {
+    let kept = admitted.specialize(&[]).is_ok_and(|specialized| {
+        let folded = admitted.fold(&specialized);
+        folded.is_ok_and(|folded| folded.module().bytes() == admitted.module().bytes())
+    });
+    if !kept {
+        assert_eq!(admitted.guarded().err(), Some(GuardError::Unfolded));
     }
 }
 
@@ -786,12 +960,13 @@ fn the_decoder_is_total_over_mutated_modules() {
         specialized(),
         bounded(Version { major: 1, minor: 3 }),
         bounded(Version::NEWEST),
+        tairix_spirv::assemble::assemble(PROMISING, Version::NEWEST),
         strings().expect("encoded"),
     ];
     for module in &corpus {
         check_accepted(&Module::decode(module).expect("the corpus is valid"));
     }
-    for module in &corpus[..6] {
+    for module in &corpus[..7] {
         Admitted::new(Module::decode(module).expect("decoded")).expect("the shaders are admitted");
     }
     let seed = Admitted::new(Module::decode(&corpus[3]).expect("decoded")).expect("admitted");

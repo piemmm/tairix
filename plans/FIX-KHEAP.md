@@ -1,10 +1,17 @@
 # FIX-KHEAP — Fragmentation-immune kernel-heap growth
 
-Status: **done** (K1–K6 landed).
+| Item | What it is | Status |
+|---|---|---|
+| K1 | The heap-free allocator of kernel window space (`kernel/mem::kvslots`) | done |
+| K2 | Runs assembled from scattered frames in the remap window (`kvmap`, `kernel/core::kheap`) | done |
+| K3 | A request's size owing nothing to `MAX_ORDER`, and O(1) allocate, free and reclaim | done |
+| K4 | Growth proven on the metal of every port (`tests/integration/kheap_growth`) | done |
+| K5 | The heap handed over by the binary, its size read live | done |
+| K6 | The slab tier: a page-sized allocation is one frame | done |
+| K7 | A request past a page is whole pages of its own, contiguous where they can be; one drained region kept back; the machine given what boot leaves of the bootstrap arena | done |
 
-Binding under `AGENTS.md`. The kernel heap grows by adding whole regions,
-and one allocation must fit inside one region, so growth needs a
-*virtually contiguous* run. It used to draw that run as a single
+Binding under `AGENTS.md`. The kernel heap grows in runs of whole pages, and
+a run is one *virtually contiguous* piece. It used to be a single
 physically contiguous buddy block, which meant three defects at once:
 growth refused a large region on a fragmented pool while gigabytes were
 free (load-dependent — green on a quiet developer machine, fatal once the
@@ -19,23 +26,25 @@ Read first: `kernel/mem/src/kvmap.rs`, `kernel/mem/src/kvslots.rs`,
 `kernel/core/src/kheap.rs`, each port's `paging.rs`
 `reserve_kernel_window` / `new_kernel_window`, and `lib/kalloc/src/lib.rs`.
 The architecture-level description is `docs/src/architecture/memory.md`
-§7u (growth) and §7v (the two tiers).
+§7u (growth) and §7v (the three tiers).
 
 ## What it now guarantees
 
-1. **Virtual contiguity, not physical.** A region is assembled from as many
-   `≤ MAX_ORDER` chunks as the pool can offer, mapped into one run of a
-   kernel remap window, so growth succeeds whenever *total* free frames
-   suffice in **any** physical layout and fails closed only on genuine
-   exhaustion.
-2. **The exact page count**, rounded to a page — never a power of two.
-   Internal waste is under one page.
-3. **Zero global-heap allocation on `grow`/`shrink`.** Both run under the
+1. **Contiguous frames where there are any, virtual contiguity always.** A run
+   is contiguous frames through the direct map wherever the pool has them: no
+   page-table work and no invalidation on either side. One no contiguous block
+   holds is assembled from as many `≤ MAX_ORDER` chunks as the pool can offer,
+   mapped into one run of a kernel remap window, so growth succeeds whenever
+   *total* free frames suffice in **any** physical layout and fails closed only
+   on genuine exhaustion.
+2. **The exact page count**, rounded to a page — never a power of two
+   (`FrameAllocator::alloc_run`). Internal waste is under one page.
+3. **Zero global-heap allocation on a draw or a release.** Both run under the
    heap's own non-reentrant lock, so a single allocation there would
    deadlock. A counting-allocator host test pins it.
-4. **The page tables are the record.** `shrink` recovers each frame by
-   walking them; no side table remembers what was drawn.
-5. **Kernel commit.** Growth uses `alloc_order` (not `alloc_order_user`), so
+4. **The page tables are the record** of an assembled run: its release recovers
+   each frame by walking them; no side table remembers what was drawn.
+5. **Kernel commit.** Growth draws as the kernel (never `alloc_order_user`), so
    it may draw the `RESERVE_DIVISOR` kernel reserve and keeps making
    progress under user memory pressure.
 6. **W^X.** Window leaves are `RW`, kernel-only, never executable.
@@ -56,8 +65,23 @@ The architecture-level description is `docs/src/architecture/memory.md`
    slab pages with the free list threaded through the free objects
    themselves — no per-object header, no rounding to a block boundary — so
    the filesystem cache's `PAGE_SIZE` chunk occupies exactly one frame
-   instead of spilling a header into a second. Larger requests fall through
-   to the byte-granular tier above.
+   instead of spilling a header into a second.
+10. **A request past a page is whole pages of its own, given back the moment it
+    is freed.** It shares them with nothing, so what a cache of large
+    buffers gives up is memory the machine has again. In a region shared with
+    small allocations it was not: the transform cache, the launch cache and the
+    block cache gave up 32 MB on a 256 MiB guest and 9 MB came back, the rest
+    held by the few small blocks scattered over the bootstrap arena and 166
+    grown regions. Now 99% of what they give up does. The byte-granular tier
+    serves only what is left: the widths between the slab's classes and the
+    granule, and alignments past it.
+11. **One drained region is kept back**, as the slab keeps a page per class, so
+    a cycle at a region's edge draws nothing; it is never larger than the
+    ordinary sixteen pages, and is given back before the heap refuses anything.
+12. **A small request needs no region's worth of free memory.** Where the
+    machine has not sixteen pages left, its region is the fewest that hold it.
+13. **The machine has what boot leaves of the bootstrap arena**: 15.6 MB of
+    the 16 MiB on that guest.
 
 The superseded design walked one address-sorted hole list on both `alloc`
 and `dealloc`, plus the whole region list on *every* `dealloc`. Because a
@@ -71,18 +95,19 @@ measured 370 MB/s flat, and it taxed every unrelated subsystem equally.
 `slab_per_operation_node_reach_stays_constant_as_pages_accumulate` pins the
 slab's.
 
-## The slab tier as built (K6)
+## The tiers as built
 
 The architecture-level description is `docs/src/architecture/memory.md` §7v;
 what a future change must not undo:
 
-- **One allocator, two tiers, one lock.** The slab lives inside
+- **One allocator, three tiers, one lock.** The slab lives inside
   `tairix_kalloc::FreeListAllocator` behind the same `GlobalAlloc` façade,
   never a second kernel allocator. `GlobalAlloc`'s bodies route to private
-  `alloc_bytes`/`dealloc_bytes` (the byte-granular tier) or to
-  `slab_alloc`/`slab_dealloc`, so the slab draws a page *through* the byte
-  tier without re-entering the lock.
-- **Routing is a pure function of `layout`.** `slab_class` reads nothing but
+  `alloc_bytes`/`dealloc_bytes` (the byte-granular tier),
+  `draw_pages`/`release_pages` (whole pages) or
+  `slab_alloc`/`slab_dealloc`, so each draws on another without re-entering the
+  lock.
+- **Routing is a pure function of `layout`.** `slab_class` and `is_run` read nothing but
   the size and alignment, so both ends of an allocation agree with no side
   table and no header. Routing that consulted whether a supply were
   installed would free a pre-install object down the wrong tier.
@@ -115,23 +140,23 @@ what a future change must not undo:
   doubly-linked partial-list links) lives in the page's own first object
   slot, so an object finds its page by masking to the granule. The granule
   class has no descriptor and needs none: one object per page.
-- **Page supply, and provenance.** `HeapSource` supplies both tiers —
-  `grow`/`shrink` for regions, `alloc_page`/`free_page` for pages — and is
-  **set-once**, because the regions and pages outstanding belong to the
-  source that issued them. After the install a page is one frame drawn
+- **Page supply, and provenance.** `HeapSource` supplies every tier through one
+  pair, `alloc_pages`/`free_pages`, and is
+  **set-once**, because the pages outstanding belong to the
+  source that issued them. After the install a run is contiguous frames drawn
   through `kernel/mem::FramePages` (the kernel commit path) and addressed by
-  the direct map, with no `kvslots` slot, which is the point. Before it, the
-  slab carves a granule-aligned block out of the bootstrap region through
-  the byte tier; a carve that lands outside that region is handed straight
-  back, so the O(1) range test that decides how a page goes home is total.
+  the direct map, with no `kvslots` slot, which is the point, or an assembled
+  one where there are none. Before it, pages are carved
+  out of the bootstrap region through the byte tier, and never out of a grown
+  region, so the O(1) range test that decides how they go home is total.
   `FramePages` proves the direct map inverts its own translation before
-  handing a page out, so a map that could not return the page refuses it
-  rather than stranding it.
-- **Reclaim.** A drained page goes back to its supply; one page per class is
-  kept as the hysteresis that stops an allocate/free cycle at a class
-  boundary thrashing the frame allocator. Those retained pages are also the
-  heap's one reclaim step before it refuses: `alloc_bytes` releases every
-  spare and retries once before returning null.
+  handing pages out, so a map that could not return them refuses them
+  rather than stranding them.
+- **Reclaim.** A drained page or region goes back to its supply; one page per
+  class and one region are kept as the hysteresis that stops an allocate/free
+  cycle at a boundary thrashing the frame allocator. Those are also the
+  heap's one reclaim step before it refuses: they are released and the request
+  is tried once more before `alloc` returns null.
 
 ## The per-request read cost above the driver — measured, and it was not the block layer
 
@@ -160,10 +185,10 @@ work-per-block where the answer cannot change within a request:
   gauge once per **device block**. That reading is the physical frame
   allocator's free-frame count, so a 128-block coalesced read took the global
   frame-allocator lock 257 times per request. `tairix_reclaim::GrowthAllowance`
-  is now one reading per request that each block draws its cost down from —
-  and it is the *stricter* bound, because admitted bytes come from heap slack,
-  so the free reading does not move and re-asking per block let one run admit
-  many multiples of the headroom its first answer covered.
+  is now one reading per request that each entry draws its cost down from —
+  and it is the *stricter* bound, because an entry that comes out of room the
+  heap already has leaves the free reading where it was, so re-asking could
+  admit many multiples of the headroom its first answer covered.
 - `SleepLock::release` consulted its wait queue — a spin lock and a `BTreeMap`
   probe — on every release just to learn nobody was waiting, and this lock
   serialises every block-device operation on a shared disk. Contention now
@@ -221,7 +246,8 @@ first would leave a stale translation aliasing reallocated memory. A batch
 that tore down no leaf owes nothing and skips it. `CrossCpuTlbShootdown`
 gained a range form for this (per-page on the default, one broadcast barrier
 on aarch64, one SBI RFENCE on riscv64, one IPI round-trip on x86_64), so a
-large region does not pay one cross-CPU round-trip per 4 KiB leaf.
+large run does not pay one cross-CPU round-trip per 4 KiB leaf, and a run of
+contiguous frames pays none.
 
 Installing a leaf is the opposite case and must not be confused with it: a
 not-present entry is never cached, so what the walker needs is the table
@@ -235,8 +261,8 @@ path's cost then rose with fragmentation, which is exactly what the design
 exists to stop.
 
 **Ordering.** `slots` is always locked before the remap map, on both paths;
-`shrink` releases the address space *first* (which accepts only an exact
-live run, so a mismatched `(base, len)` frees nothing) and tears down under
+a release gives the address space back *first* (which accepts only an exact
+live run, so a mismatched one frees nothing) and tears down under
 the same guard, so a released run cannot be re-handed out while still
 mapped.
 
@@ -249,15 +275,15 @@ mapped.
   `kernel/core::kheap`'s tests root the window in memory the test owns
   (`KernelWindow::from_root`), so they drive the growth source's whole
   contract over a non-allocating page-table double — extents, frame
-  accounting, fail-closed paths, the no-allocation proof, and a region
-  written and read back through the very pointer `grow` returned — and they
+  accounting, fail-closed paths, the no-allocation proof, and a run of each
+  kind written and read back through the very pointer it was handed out as — and they
   run under the undefined-behaviour oracle with every fixture accountable to
   its leak checker. What they cannot exercise is the port's own mapping, so
   the on-the-metal half is `tests/integration/kheap_growth`, one arch-neutral
   exercise the three boot-completed verticals drive after `BootCompleted`:
-  force a request one page past the heap's free remainder, check the capacity
-  rose, marker-check **every page** of the assembled run, free it so the
-  drained region drives `shrink`, and repeat. Booting alone proves nothing
+  take a run contiguous frames hold and one longer than the largest contiguous
+  block, check the capacity rose for each, marker-check **every page** of both,
+  free them, and repeat. Booting alone proves nothing
   here: a test kernel that publishes no allocator never installs the source
   (`plans/OPEN-DEFECTS.md` D69).
 - **The bootstrap arena is sized to boot.** A kernel that installs the source
@@ -266,8 +292,12 @@ mapped.
   records the arena's peak use before growth (`4006`): 41 KiB on x86_64,
   80 KiB on riscv64 and 654 KiB on a four-core aarch64 `virt`, whose
   secondary-CPU stacks and boot-console grids must come from it
-  (`plans/OPEN-DEFECTS.md` D974). The `kernel_arch_boot` verticals boot the
-  production pipeline in that arena. The hand-rolled test kernels that
+  (`plans/OPEN-DEFECTS.md` D974). What boot leaves of it, all but a 1 MiB
+  margin for the frame allocator's own lists, joins the memory map as usable RAM
+  before the self-test proves it and the allocator is built. The
+  `kernel_arch_boot` verticals boot the
+  production pipeline in that arena and check that it was given back. The
+  hand-rolled test kernels that
   install no source keep `HEAP_BYTES` (64 MiB).
 - **The teardown batch is a batching granule**, not a limit on how much may
   be torn down: a longer run is simply processed in more batches.

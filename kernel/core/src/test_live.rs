@@ -7,8 +7,8 @@ use std::vec::Vec;
 use alloc::sync::Arc;
 
 use tairix_kernel_mem::{
-    AddressSpace, DmaCustodian, DmaMapping, FrozenAddressSpace, HostPageTable, LiveSpaceError,
-    LiveUserSpace, Retire, SharedMemory, TlbContext,
+    AddressSpace, AnonError, DmaCustodian, DmaMapping, FrameAllocator, FrozenAddressSpace,
+    HostPageTable, LiveSpaceError, LiveUserSpace, Retire, SharedMemory, TlbContext, PAGE_SIZE,
 };
 
 /// A recording [`LiveUserSpace`] double: it logs each call and returns a
@@ -34,6 +34,9 @@ pub(crate) struct FakeLive {
     pub(crate) file_page_maps: Vec<(u64, usize)>,
     pub(crate) file_releases: Vec<(u64, u64)>,
     pub(crate) next: Option<LiveSpaceError>,
+    /// The machine what it maps is promised from, refused as the real space's
+    /// is; one that names none is never short.
+    pub(crate) machine: Option<&'static FrameAllocator>,
     /// Its device windows, held and reset as the real space's are.
     pub(crate) windows: Windows,
 }
@@ -50,6 +53,14 @@ pub(crate) enum Windows {
 }
 
 impl FakeLive {
+    /// Take `pages` for something mapped.
+    fn draw(&mut self, pages: u64) -> Result<(), LiveSpaceError> {
+        self.next.take().map_or(Ok(()), Err)?;
+        self.machine
+            .map_or(Ok(()), |frames| frames.commit(pages))
+            .map_err(|_| LiveSpaceError::Anon(AnonError::OutOfMemory))
+    }
+
     fn window_result(&mut self, base: u64) -> Result<u64, LiveSpaceError> {
         match self.windows {
             Windows::Open => self.next.take().map_or(Ok(base), Err),
@@ -102,26 +113,17 @@ impl LiveUserSpace for FakeLive {
 
     fn map_anonymous(&mut self, base_va: u64, page_count: u64) -> Result<u64, LiveSpaceError> {
         self.anon_maps.push((base_va, page_count));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(base_va),
-        }
+        self.draw(page_count).map(|()| base_va)
     }
 
     fn map_anonymous_placed(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {
         self.anon_placed.push(page_count);
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(PLACED_BASE),
-        }
+        self.draw(page_count).map(|()| PLACED_BASE)
     }
 
     fn reserve_anonymous(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {
         self.anon_reserves.push(page_count);
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(PLACED_BASE),
-        }
+        self.draw(page_count).map(|()| PLACED_BASE)
     }
 
     fn reserve_anonymous_growable(&mut self, page_count: u64) -> Result<u64, LiveSpaceError> {
@@ -134,9 +136,12 @@ impl LiveUserSpace for FakeLive {
 
     fn commit_anonymous(&mut self, page_count: u64) -> Result<(), LiveSpaceError> {
         self.anon_commits.push(page_count);
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(()),
+        self.draw(page_count)
+    }
+
+    fn uncommit_anonymous(&mut self, page_count: u64) {
+        if let Some(frames) = self.machine {
+            frames.uncommit(page_count);
         }
     }
 
@@ -146,10 +151,7 @@ impl LiveUserSpace for FakeLive {
         page_count: u64,
     ) -> Result<u64, LiveSpaceError> {
         self.anon_reserves_at.push((base_va, page_count));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(base_va),
-        }
+        self.draw(page_count).map(|()| base_va)
     }
 
     fn unmap_anonymous(
@@ -175,10 +177,7 @@ impl LiveUserSpace for FakeLive {
 
     fn map_file_page_at(&mut self, va: u64, contents: &[u8]) -> Result<(), LiveSpaceError> {
         self.file_page_maps.push((va, contents.len()));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.draw(1)
     }
 
     fn release_file_region(
@@ -269,14 +268,12 @@ impl LiveUserSpace for FakeLive {
     ) -> Result<DmaMapping, LiveSpaceError> {
         self.dma_allocs
             .push((len, addr_limit, custodian.node, custodian.generation));
-        match self.next.take() {
-            Some(err) => Err(err),
-            None => Ok(DmaMapping {
-                cpu_va: 0xD000_2000,
-                device_addr: DMA_PHYS,
-                len: 2 * tairix_kernel_mem::PAGE_SIZE,
-            }),
-        }
+        self.draw(len.div_ceil(PAGE_SIZE).next_power_of_two() as u64)?;
+        Ok(DmaMapping {
+            cpu_va: 0xD000_2000,
+            device_addr: DMA_PHYS,
+            len: 2 * PAGE_SIZE,
+        })
     }
 
     fn free_dma(&mut self, cpu_va: u64, _retire: &mut dyn Retire) -> Result<usize, LiveSpaceError> {

@@ -390,3 +390,56 @@ fn a_clamped_viewport_cuts_no_segments_depth() {
         [0.0f64, 1.0, 0.0].map(f64::to_bits)
     );
 }
+
+/// A mapped corner at `x`, `y` sub-units, its weights and depth its own.
+fn at(x: i32, y: i32) -> Mapped {
+    Mapped {
+        weights: [0.25, 0.75, 0.0],
+        linear: [0.5, 0.5, 0.0],
+        x,
+        y,
+        depth: 0.125,
+        inverse_w: 0.5,
+    }
+}
+
+#[test]
+fn a_point_s_square_and_a_line_s_rectangle_keep_what_their_ends_are() {
+    let unit = MESH_SUB_UNITS;
+    let point = at(10 * unit, 20 * unit);
+    let square = point.square(3.0);
+    let half = 3 * unit / 2;
+    assert_eq!(
+        square.map(|corner| (corner.x - point.x, corner.y - point.y)),
+        [(-half, -half), (half, -half), (half, half), (-half, half)]
+    );
+    let end = Mapped {
+        depth: 0.75,
+        ..at(18 * unit, 20 * unit)
+    };
+    let across = point.rectangle(&end, 2.0).expect("a line of some length");
+    assert_eq!(
+        across.map(|corner| (corner.x / unit, corner.y / unit)),
+        [(10, 21), (18, 21), (18, 19), (10, 19)],
+        "a pixel either side of it, no further than its ends"
+    );
+    assert_eq!(
+        across.map(|corner| corner.depth.to_bits()),
+        [0.125f64, 0.75, 0.75, 0.125].map(f64::to_bits)
+    );
+    for (corner, whole) in square
+        .iter()
+        .chain(&across)
+        .zip([&point; 4].into_iter().chain([&point, &end, &end, &point]))
+    {
+        assert_eq!(
+            Mapped {
+                x: whole.x,
+                y: whole.y,
+                ..*corner
+            },
+            *whole
+        );
+    }
+    assert_eq!(point.rectangle(&point, 2.0), None, "it goes nowhere");
+}

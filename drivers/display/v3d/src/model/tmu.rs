@@ -1,8 +1,9 @@
 //! The model's TMU (`plans/GPU.md` GP9.7 decision 13): a lookup's
 //! configuration words and coordinates, the write that issues it, the texture
 //! and sampler states it reads, its texels where [`Chain`] lays them, decoded
-//! as each type holds them and sampled, compared and gathered by
-//! `tairix_gpu`'s [`addressing`] rules, or written, and the words it returns.
+//! as each type holds them and sampled at the level its quad's coordinates or
+//! its own word give, compared and gathered by `tairix_gpu`'s [`addressing`]
+//! rules, or written, and the words it returns.
 //!
 //! What each word holds is Mesa's reading of the 4.2 (MIT). Where that reading
 //! is silent the model faults rather than guess, and it filters exactly where
@@ -11,18 +12,21 @@
 use core::mem::variant_count;
 
 use tairix_colour::srgb_to_linear;
-use tairix_gpu::addressing::{cube_face, cube_texel, layer, levels, texel_index, wrap, Levels};
+use tairix_gpu::addressing::{
+    cube_face, cube_texel, face_derivatives, layer, level_of_detail, levels, texel_index, wrap,
+    Footprint, Levels,
+};
 use tairix_gpu::{AddressMode, CompareOp, Extent3d, ImageDimension};
 use tairix_inline::ArrayVec;
 use tairix_util::mathf::{self, from_half, from_shared_exponent, from_small_float, single};
 
-use super::{Fault, Lanes, Reach, N};
+use super::{quads, Fault, Lanes, Reach, N, UNGIVEN};
 use crate::cl::MemoryFormat;
 use crate::layout::{Chain, TexelBytes};
 use crate::texture::{
-    config_word, Border, SamplerState, Swizzle, TextureState, TextureType, Wrap, DEPTH24_SHIFT,
-    LOOKUP_OP, OFFSET_BITS, P0_RETURNED, P1_FLAGS, P1_PER_PIXEL, P1_UNNORMALIZED, P1_WORDS32,
-    P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_OFFSETS, P2_OP,
+    Border, SamplerState, Swizzle, TextureState, TextureType, Wrap, DEPTH24_SHIFT, LOOKUP_OP,
+    OFFSET_BITS, P0_RETURNED, P1_FLAGS, P1_PER_PIXEL, P1_UNNORMALIZED, P1_WORDS32, P2_AUTOLOD_OFF,
+    P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
 };
 
 /// A register a lookup's coordinates and parameters are written to before
@@ -35,7 +39,8 @@ pub(super) enum Coordinate {
     R,
     /// The array index.
     I,
-    /// The level a sample or fetch reads.
+    /// The level a sample or fetch reads, or what moves the one a sample's
+    /// quad gives it.
     B,
     /// The depth reference.
     Dref,
@@ -46,11 +51,12 @@ pub(super) enum Coordinate {
 /// The write that issues a lookup, its `s` coordinate.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum Issue {
-    /// `tmus`: a gather.
+    /// `tmus`: a sample at the level its quad's coordinates give, that
+    /// level's query, or a gather.
     Regular,
     /// `tmuslod`: a sample at the level `tmub` holds.
     Level,
-    /// `tmuscm`: a cube's sample or gather.
+    /// `tmuscm`: a cube's sample, at either, its level's query or its gather.
     Cube,
     /// `tmusf`: a fetch, or a texel written.
     Fetch,
@@ -128,13 +134,13 @@ impl Pending {
 }
 
 /// The bits of P2 no lookup the model runs sets: eight-bit offsets, a
-/// sample's number, derivatives, a level query and the pad above it.
-const P2_UNMODELLED: u32 = 0xff00_001d;
+/// sample's number, derivatives and the pad above a level's query.
+const P2_UNMODELLED: u32 = 0xfe00_001d;
 
 /// What P1 and P2 hold where a lookup writes neither: the per-pixel mask,
 /// no sampler, 16-bit returns, and a lookup of no offsets.
-const P1_DEFAULT: u32 = 1 << 2;
-const P2_DEFAULT: u32 = LOOKUP_OP << 20;
+const P1_DEFAULT: u32 = P1_PER_PIXEL.mask();
+const P2_DEFAULT: u32 = P2_OP.put(LOOKUP_OP);
 
 /// The configuration of one lookup, as its three words hold it.
 #[expect(
@@ -151,6 +157,8 @@ struct Config {
     autolod_off: bool,
     gather: Option<usize>,
     offsets: [i64; 3],
+    /// Whether it answers the level a sample would read, not a sample.
+    query: bool,
 }
 
 impl Config {
@@ -163,8 +171,7 @@ impl Config {
             [p0, p1, p2] => (p0, p1, p2),
             _ => return None,
         };
-        let (p1, p2) = (u64::from(p1), u64::from(p2));
-        if p2 & u64::from(P2_UNMODELLED) != 0 || P2_OP.get(p2) != LOOKUP_OP {
+        if p2 & P2_UNMODELLED != 0 || P2_OP.get(p2) != LOOKUP_OP {
             return None;
         }
         let gather = P2_GATHER.get(p2) != 0;
@@ -172,15 +179,16 @@ impl Config {
             return None;
         }
         Some(Self {
-            state: p0 & !config_word(P0_RETURNED.mask()),
-            returned: P0_RETURNED.get(u64::from(p0)),
-            sampler: (p1 & !u64::from(P1_FLAGS)).try_into().ok()?,
+            state: p0 & !P0_RETURNED.mask(),
+            returned: P0_RETURNED.get(p0),
+            sampler: p1 & !P1_FLAGS,
             per_pixel: P1_PER_PIXEL.get(p1) != 0,
             unnormalized: P1_UNNORMALIZED.get(p1) != 0,
             words32: P1_WORDS32.get(p1) != 0,
             autolod_off: P2_AUTOLOD_OFF.get(p2) != 0,
             gather: gather.then(|| P2_COMPONENT.get(p2) as usize),
             offsets: P2_OFFSETS.map(|field| signed4(field.get(p2))),
+            query: P2_LEVEL_QUERY.get(p2) != 0,
         })
     }
 }
@@ -621,6 +629,21 @@ enum Stop {
     Undefined,
 }
 
+impl Given {
+    /// Its `s`, `t` and `r`.
+    fn point(&self) -> [f64; 3] {
+        [self.s, self.t, self.r].map(|word| f64::from(f32::from_bits(word)))
+    }
+}
+
+/// What a lane's sample covers, what moves its level, and what its
+/// coordinates change by along a row and down a column of its quad.
+struct Covers {
+    footprint: Footprint,
+    bias: f64,
+    rates: [[f64; 3]; 2],
+}
+
 impl Stop {
     const fn at(self, ip: usize) -> Fault {
         match self {
@@ -781,90 +804,179 @@ impl Lookup {
         })
     }
 
-    /// The level of detail a sample at a level reads, held to the sampler's
-    /// range: none for unnormalised coordinates.
-    fn lambda(&self, sampler: &SamplerState, given: &Given) -> Result<f64, Stop> {
-        let b = f64::from(f32::from_bits(given.b.ok_or(Stop::Undefined)?));
+    /// Whether each lane's level is the one its quad's coordinates give it.
+    fn implicit(&self, issue: Issue) -> bool {
+        matches!(issue, Issue::Regular | Issue::Cube) && !self.config.autolod_off
+    }
+
+    /// What lane `lane`'s sample covers, by the level `tmub` gives it or, where
+    /// `implicit`, by what its quad's `lanes` were given.
+    fn covers(
+        &self,
+        lanes: &[Option<Given>; N],
+        lane: usize,
+        implicit: bool,
+    ) -> Result<Covers, Stop> {
+        let held = |lane: usize| lanes[lane].as_ref().ok_or(Stop::Undefined);
+        let given = held(lane)?;
+        let b = given.b.map(|word| f64::from(f32::from_bits(word)));
+        if !implicit {
+            return Ok(Covers {
+                footprint: Footprint::at(b.ok_or(Stop::Undefined)?),
+                bias: 0.0,
+                rates: [[0.0; 3]; 2],
+            });
+        }
+        let across = |step: usize| -> Result<[f64; 3], Stop> {
+            let (from, to) = (held(lane & !step)?.point(), held(lane | step)?.point());
+            Ok(core::array::from_fn(|axis| to[axis] - from[axis]))
+        };
+        let rates = [across(1)?, across(2)?];
+        let within = rates.map(|rates| {
+            if self.shape == Shape::Cube {
+                let [s, t] = face_derivatives(given.point(), rates);
+                [s, t, 0.0]
+            } else {
+                rates
+            }
+        });
+        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let first = self
+            .bound
+            .size(self.bound.state.base_level)
+            .ok_or(Stop::Undefined)?;
+        Ok(Covers {
+            footprint: Footprint::of(within, first, sampler.probes()),
+            bias: b.unwrap_or(0.0),
+            rates,
+        })
+    }
+
+    /// The level of detail of what a lane `covers`, before and after it is
+    /// held to the sampler's range: none for unnormalised coordinates.
+    fn lambda(&self, covers: &Covers) -> Result<(f64, f64), Stop> {
         // Coordinates counting texels read one level, as `lib/gpu` binds
         // them, whose level of detail picks nothing: its two filters agree.
         if self.config.unnormalized {
             let state = &self.bound.state;
             return if state.base_level == state.max_level {
-                Ok(0.0)
+                Ok((0.0, 0.0))
             } else {
                 Err(Stop::Undefined)
             };
         }
-        let (least, most) = (f64::from(sampler.min_lod), f64::from(sampler.max_lod));
-        if least > most {
+        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        if sampler.min_lod > sampler.max_lod {
             return Err(Stop::Undefined);
         }
-        let raw = b + f64::from(sampler.bias);
-        Ok(if raw.is_nan() {
-            0.0
-        } else {
-            raw.clamp(least, most)
-        })
+        Ok(level_of_detail(
+            covers.footprint.level,
+            f64::from(sampler.bias) + covers.bias,
+            [sampler.min_lod, sampler.max_lod],
+        ))
     }
 
-    /// A sample at the level `tmub` holds, of a row, plane or volume, or a
-    /// cube.
-    fn sample<M: Reach>(&self, memory: &mut M, given: &Given) -> Result<[u32; 4], Stop> {
+    /// The levels past the first seen a sample of level of detail `lambda`
+    /// reads.
+    fn levels(&self, lambda: f64) -> Result<Levels, Stop> {
+        let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
+        let state = &self.bound.state;
+        let linear = !sampler.mip_nearest && !self.config.unnormalized;
+        let seen = state.max_level - state.base_level + 1;
+        Ok(levels(lambda, seen, linear))
+    }
+
+    /// The level a sample of what a lane `covers` would read, then the level
+    /// of detail that chose it.
+    fn query(&self, covers: &Covers) -> Result<[u32; 4], Stop> {
+        let (raw, lambda) = self.lambda(covers)?;
+        let read = self.levels(lambda)?.read();
+        Ok([single(read).to_bits(), single(raw).to_bits(), 0, 0])
+    }
+
+    /// A sample of what a lane `covers` of a row, plane or volume, or a cube:
+    /// of each place along its longer side its sampler averages.
+    fn sample<M: Reach>(
+        &self,
+        memory: &mut M,
+        given: &Given,
+        covers: &Covers,
+    ) -> Result<[u32; 4], Stop> {
         let sampler = self.sampler.as_ref().ok_or(Stop::Undefined)?;
         let compare = self.compare(sampler, given)?;
-        let lambda = self.lambda(sampler, given)?;
+        let taps = (sampler, compare);
+        let (_, lambda) = self.lambda(covers)?;
         let nearest = if lambda <= 0.0 {
             sampler.mag_nearest
         } else {
             sampler.min_nearest
         };
-        let state = &self.bound.state;
-        let views = state.max_level - state.base_level + 1;
-        let linear = !sampler.mip_nearest && !self.config.unnormalized;
+        let levels = self.levels(lambda)?;
         let offsets = self.offsets(given)?;
-        let mut at_level = |level: u32| {
-            let absolute = state.base_level + level;
-            if self.shape == Shape::Cube {
-                self.cube_level(memory, (sampler, compare), given, absolute, nearest)
-            } else {
-                self.level(
-                    memory,
-                    (sampler, compare),
-                    given,
-                    (absolute, offsets),
-                    nearest,
-                )
+        let layer = self.layer(given);
+        let mut read = |point: [f64; 3]| {
+            let mut at_level = |level: u32| {
+                let level = self.bound.state.base_level + level;
+                if self.shape == Shape::Cube {
+                    self.cube_level(memory, taps, (point, layer), level, nearest)
+                } else {
+                    self.level(memory, taps, (point, layer), (level, offsets), nearest)
+                }
+            };
+            match levels {
+                Levels::One(level) => at_level(level),
+                Levels::Two { low, high, toward } => {
+                    let lower = at_level(low)?;
+                    let upper = if high == low { lower } else { at_level(high)? };
+                    mix(lower, upper, toward)
+                }
             }
         };
-        let value = match levels(lambda, views, linear) {
-            Levels::One(level) => at_level(level)?,
-            Levels::Two { low, high, toward } => {
-                let lower = at_level(low)?;
-                let upper = if high == low { lower } else { at_level(high)? };
-                mix(lower, upper, toward)?
+        let Covers {
+            footprint,
+            rates: [row, column],
+            ..
+        } = covers;
+        let value = if footprint.probes == 1 {
+            read(given.point())?
+        } else {
+            let along = if footprint.along_row { row } else { column };
+            let mut sum = [0f64; 4];
+            for probe in 0..footprint.probes {
+                let shift = footprint.shift(probe);
+                let mut place = given.point();
+                for (coordinate, rate) in place.iter_mut().zip(along) {
+                    *coordinate += rate * shift;
+                }
+                accumulate(&mut sum, read(place)?, 1.0)?;
             }
+            Value::Float(sum.map(|total| single(total / f64::from(footprint.probes))))
         };
-        Ok(swizzled(value, state.texture.swizzle))
+        Ok(swizzled(value, self.bound.state.texture.swizzle))
     }
 
-    /// The sample of a row, plane or volume at absolute level `level`.
+    /// The layer, or cube of an array, `given` names.
+    fn layer(&self, given: &Given) -> u32 {
+        if self.arrayed {
+            layer(f64::from(f32::from_bits(given.i)), self.bound.state.depth)
+        } else {
+            0
+        }
+    }
+
+    /// The sample of a row, plane or volume at `point` of a layer, at
+    /// absolute level `level`.
     fn level<M: Reach>(
         &self,
         memory: &mut M,
         taps: (&SamplerState, Option<(CompareOp, f64)>),
-        given: &Given,
+        (point, layer): ([f64; 3], u32),
         (level, offsets): (u32, [i64; 3]),
         nearest: bool,
     ) -> Result<Value, Stop> {
         let sampler = taps.0;
         let size = self.bound.size(level).ok_or(Stop::Undefined)?;
         let axes = self.shape.axes();
-        let point = [given.s, given.t, given.r].map(|w| f64::from(f32::from_bits(w)));
-        let layer = if self.arrayed {
-            layer(f64::from(f32::from_bits(given.i)), self.bound.state.depth)
-        } else {
-            0
-        };
         let scaled = |axis: usize| {
             if self.config.unnormalized {
                 point[axis]
@@ -910,17 +1022,15 @@ impl Lookup {
         Ok(Value::Float(sum.map(single)))
     }
 
-    /// Where the direction `given` names meets the cube at absolute level
+    /// Where the direction `point` meets cube `cube` at absolute level
     /// `level`: the layer of its cube's first face, its face and side, and
     /// its place on the face in texels.
-    fn on_cube(&self, given: &Given, level: u32) -> Result<(u32, u32, u32, f64, f64), Stop> {
+    fn on_cube(
+        &self,
+        ([x, y, z], cube): ([f64; 3], u32),
+        level: u32,
+    ) -> Result<(u32, u32, u32, f64, f64), Stop> {
         let side = self.bound.size(level).ok_or(Stop::Undefined)?[0];
-        let [x, y, z] = [given.s, given.t, given.r].map(|w| f64::from(f32::from_bits(w)));
-        let cube = if self.arrayed {
-            layer(f64::from(f32::from_bits(given.i)), self.bound.state.depth)
-        } else {
-            0
-        };
         let (face, across, down) = cube_face(x, y, z);
         let first = cube.checked_mul(6).ok_or(Stop::Undefined)?;
         Ok((
@@ -932,17 +1042,18 @@ impl Lookup {
         ))
     }
 
-    /// The sample of a cube at absolute level `level`: a nearest texel held
-    /// to its face, linear taps carried onto the faces beside it.
+    /// The sample of a cube at `on`, a direction and its cube, at absolute
+    /// level `level`: a nearest texel held to its face, linear taps carried
+    /// onto the faces beside it.
     fn cube_level<M: Reach>(
         &self,
         memory: &mut M,
         taps: (&SamplerState, Option<(CompareOp, f64)>),
-        given: &Given,
+        on: ([f64; 3], u32),
         level: u32,
         nearest: bool,
     ) -> Result<Value, Stop> {
-        let (first, face, side, across, down) = self.on_cube(given, level)?;
+        let (first, face, side, across, down) = self.on_cube(on, level)?;
         let mut tap = |i: i64, j: i64| {
             let (on, x, y) = cube_texel(face, i, j, side);
             self.tap(
@@ -988,7 +1099,8 @@ impl Lookup {
         };
         let mut footprint = [0u32; 4];
         if self.shape == Shape::Cube {
-            let (first, face, side, across, down) = self.on_cube(given, level)?;
+            let on = (given.point(), self.layer(given));
+            let (first, face, side, across, down) = self.on_cube(on, level)?;
             let (i, j) = (texel_index(across - 0.5), texel_index(down - 0.5));
             for (slot, (di, dj)) in footprint.iter_mut().zip([(0, 0), (1, 0), (0, 1), (1, 1)]) {
                 let (on, x, y) = cube_texel(face, i + di, j + dj, side);
@@ -1004,12 +1116,8 @@ impl Lookup {
         }
         let size = self.bound.size(level).ok_or(Stop::Undefined)?;
         let offsets = self.offsets(given)?;
-        let point = [given.s, given.t].map(|w| f64::from(f32::from_bits(w)));
-        let layer = if self.arrayed {
-            layer(f64::from(f32::from_bits(given.i)), self.bound.state.depth)
-        } else {
-            0
-        };
+        let point = given.point();
+        let layer = self.layer(given);
         let low: [i64; 2] = core::array::from_fn(|axis| {
             texel_index(point[axis] * f64::from(size[axis]) - 0.5) + offsets[axis]
         });
@@ -1049,41 +1157,51 @@ fn mix(low: Value, high: Value, toward: f64) -> Result<Value, Stop> {
 }
 
 /// The lookup `pending` and the write `issue` of `s` describe, run against
-/// `memory` for each lane `s` enables — and the per-pixel mask `msf` holds,
-/// where its configuration asks — and the words it returns.
+/// `memory` for each lane `s` enables — and of those `covered`, or of the
+/// quads holding one, as its configuration says — and the words it returns.
 pub(super) fn issue<M: Reach>(
     memory: &mut M,
     pending: &Pending,
     (issue, s): (Issue, Written),
-    msf: &[bool; N],
+    covered: &[bool; N],
     ip: usize,
 ) -> Result<ArrayVec<Lanes, 4>, Fault> {
     let lookup = prepare(memory, pending, issue, ip)?;
     let config = &lookup.config;
-    let active: [bool; N] =
-        core::array::from_fn(|lane| s.lanes[lane] && (!config.per_pixel || msf[lane]));
+    let made_for = if config.per_pixel {
+        *covered
+    } else {
+        quads(*covered)
+    };
     let writes = !pending.data.is_empty();
-    let mut results = [[0u32; 4]; N];
+    let implicit = lookup.implicit(issue);
+    let lanes: [Option<Given>; N] = core::array::from_fn(|lane| given(pending, s, lane));
+    let mut results = [[UNGIVEN; 4]; N];
     for (lane, result) in results.iter_mut().enumerate() {
-        if !active[lane] {
+        if !s.lanes[lane] || !made_for[lane] {
             continue;
         }
-        let given = given(pending, s, lane).ok_or(Fault::Lookup(ip))?;
+        let given = lanes[lane].as_ref().ok_or(Fault::Lookup(ip))?;
         let ran = if writes {
             let mut data = ArrayVec::<u32, MAX_DATA>::new();
             for word in &pending.data {
                 let value = word.lane(lane).ok_or(Fault::Lookup(ip))?;
                 data.try_push(value).map_err(|_| Fault::Lookup(ip))?;
             }
-            lookup.write(memory, &given, &data).map(|()| [0; 4])
+            lookup.write(memory, given, &data).map(|()| [UNGIVEN; 4])
+        } else if issue == Issue::Fetch {
+            lookup.fetch(memory, given)
+        } else if config.gather.is_some() {
+            lookup.gather(memory, given)
         } else {
-            match issue {
-                Issue::Fetch => lookup.fetch(memory, &given),
-                Issue::Regular | Issue::Cube if config.gather.is_some() => {
-                    lookup.gather(memory, &given)
+            let covers = lookup.covers(&lanes, lane, implicit);
+            covers.and_then(|covers| {
+                if config.query {
+                    lookup.query(&covers)
+                } else {
+                    lookup.sample(memory, given, &covers)
                 }
-                Issue::Level | Issue::Regular | Issue::Cube => lookup.sample(memory, &given),
-            }
+            })
         };
         *result = ran.map_err(|stop| stop.at(ip))?;
     }
@@ -1139,11 +1257,22 @@ fn prepare<M: Reach>(
     let offsets = has(Coordinate::Offsets);
     let gather = config.gather.is_some();
     let with_sampler = issue != Issue::Fetch;
+    // A level found from a quad is found for every lane of it.
+    let quads = !config.per_pixel;
     let allowed = match issue {
-        Issue::Fetch => !gather && !dref && !config.autolod_off && !(writes && (b || offsets)),
-        Issue::Level => reads && !gather && b,
-        Issue::Regular => reads && gather && config.autolod_off && !b && shape == Shape::Plane,
-        Issue::Cube => reads && config.autolod_off && (gather != b) && !offsets,
+        Issue::Fetch => {
+            !gather && !dref && !config.autolod_off && !config.query && !(writes && (b || offsets))
+        }
+        Issue::Level => reads && !gather && !config.query && b,
+        Issue::Regular | Issue::Cube if config.query => {
+            let sampled = !(gather || config.autolod_off || i || b || dref || offsets);
+            reads && quads && sampled && config.offsets == [0; 3] && config.returned & !0b11 == 0
+        }
+        Issue::Regular | Issue::Cube if !config.autolod_off => {
+            reads && quads && !gather && !(shape == Shape::Cube && offsets)
+        }
+        Issue::Regular => reads && gather && !b && shape == Shape::Plane,
+        Issue::Cube => reads && (gather != b) && !offsets,
     };
     let unnormalized = !config.unnormalized
         || (issue == Issue::Level

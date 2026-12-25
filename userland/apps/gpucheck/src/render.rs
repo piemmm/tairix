@@ -13,16 +13,19 @@
 //! point and line centred on a row of pixels, its depths far apart and its
 //! tags integers. An unsigned normalised target is given nought and one
 //! alone, the only values every device converts to it alike, and the samples
-//! averaged into a float, whose sums of these are exact.
+//! averaged into a float, whose sums of these are exact. Before the last draw,
+//! the same is asked of pictures many tiles across (`wide`), of a target and a
+//! depth of every format the device states (`targets`), and of what else a
+//! fragment stage does (`stages`).
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_gpu::{
-    Allocation, Aspects, Blend, BlendFactor, BlendOp, Buffer, BufferImageCopy, BufferUsage,
-    ClearValue, ColourAttachment, ColourMask, ColourTarget, CommandBuffer, CompareOp, Context,
-    ContextDesc, CullMode, DepthStencilAttachment, DepthStencilState, Device, Draw, Error,
+    Allocation, Aspects, Blend, BlendFactor, BlendOp, Buffer, BufferDesc, BufferImageCopy,
+    BufferUsage, ClearValue, ColourAttachment, ColourMask, ColourTarget, CommandBuffer, CompareOp,
+    Context, ContextDesc, CullMode, DepthStencilAttachment, DepthStencilState, Device, Draw, Error,
     Extent3d, Features, Format, FormatFeatures, FrontFace, Image, ImageDesc, ImageDimension,
     ImageRange, ImageUsage, ImageView, IndexFormat, Indices, Indirect, Load, Multisample, Pass,
     PipelineLayout, PushConstants, QueueCapabilities, QueueFamily, Rasterization, Rect,
@@ -32,10 +35,18 @@ use tairix_gpu::{
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass,
 };
-use tairix_spirv::{Admitted, Arg, BuildError, Builder, Function, Id, Op, Version};
+use tairix_spirv::{Admitted, Arg, BuildError, Builder, Component, Function, Id, Op, Version};
 
 use super::images::{packed, placed, read_back, whole_view};
 use super::{buffer, bytes_of, family, family_where, states_uses, submit, Rendered};
+
+pub(crate) mod picture;
+#[cfg(test)]
+mod rules;
+mod small;
+mod stages;
+mod targets;
+pub(crate) mod wide;
 
 /// The colour target's format.
 const COLOUR: Format = Format::Rgba8Unorm;
@@ -187,6 +198,18 @@ const fn untested(rect: [f32; 4], colour: [f32; 4]) -> Instance {
     }
 }
 
+impl Instance {
+    /// Its element of the instances' buffer.
+    fn words(&self) -> [u32; INSTANCE_WORDS] {
+        let mut words = [0; INSTANCE_WORDS];
+        let values = self.rect.iter().chain(&self.colour).chain([&self.depth]);
+        for (word, value) in words.iter_mut().zip(values) {
+            *word = value.to_bits();
+        }
+        words
+    }
+}
+
 /// The instances, by index: two overlapping rectangles and a mirrored one
 /// the first draw makes; the indexed strip's; the first indirect draw's;
 /// the second pass's three; the four-sample pass's; the points and the
@@ -230,7 +253,7 @@ const STRIP_INSTANCE: u32 = 3;
 
 /// The instance the first indirect draw reads, its instances' buffer bound
 /// from it.
-const INDIRECT_INSTANCE: u64 = 4;
+const INDIRECT_INSTANCE: u32 = 4;
 
 /// The instance the second pass's masked draw draws.
 const MASKED_INSTANCE: u32 = 5;
@@ -375,20 +398,19 @@ const TAGGED: [ColourTarget; 2] = [
     target(TAGS, None, ColourMask::ALL),
 ];
 
+/// Every channel added to what is held.
+const ADDING: Blend = Blend {
+    source_color: BlendFactor::One,
+    destination_color: BlendFactor::One,
+    color: BlendOp::Add,
+    source_alpha: BlendFactor::One,
+    destination_alpha: BlendFactor::One,
+    alpha: BlendOp::Add,
+};
+
 /// The colour added to what is held, the tags left.
 const ADDED: [ColourTarget; 2] = [
-    target(
-        COLOUR,
-        Some(Blend {
-            source_color: BlendFactor::One,
-            destination_color: BlendFactor::One,
-            color: BlendOp::Add,
-            source_alpha: BlendFactor::One,
-            destination_alpha: BlendFactor::One,
-            alpha: BlendOp::Add,
-        }),
-        ColourMask::ALL,
-    ),
+    target(COLOUR, Some(ADDING), ColourMask::ALL),
     target(TAGS, None, ColourMask::NONE),
 ];
 
@@ -444,10 +466,10 @@ pub(crate) fn built_in(
 }
 
 /// The vertex stage: each corner scaled by its instance's rectangle, from
-/// pixels of a viewport [`SIDE`] square into clip space at the instance's
+/// pixels of a viewport `viewed` square into clip space at the instance's
 /// depth, its instance's colour and index passed on; a point it draws no
 /// size for is a pixel wide.
-fn vertex() -> Result<Admitted, BuildError> {
+fn vertex(viewed: u16) -> Result<Admitted, BuildError> {
     let mut b = Builder::new(Version::OLDEST, 0)?;
     b.capability(Capability::SHADER)?;
     let (float, uint, int) = (b.float(32)?, b.int(32, false)?, b.int(32, true)?);
@@ -479,7 +501,7 @@ fn vertex() -> Result<Admitted, BuildError> {
         let (origin, extent) = (half(f, 0)?, half(f, 2)?);
         let across = f.op(Op::F_MUL, v2, &[at, extent])?;
         let pixel = f.op(Op::F_ADD, v2, &[origin, across])?;
-        let scale = f.module().real(2.0 / f32::from(SIDE))?;
+        let scale = f.module().real(2.0 / f32::from(viewed))?;
         let one = f.module().real(1.0)?;
         let scaled = f.op(Op::VECTOR_TIMES_SCALAR, v2, &[pixel, scale])?;
         let centred = |f: &mut Function<'_>, word: u32| {
@@ -515,10 +537,10 @@ fn vertex() -> Result<Admitted, BuildError> {
     b.finish()
 }
 
-/// The fragment stage: the colour passed on and, where `tagged`, a tag of
-/// the instance's index and the pixel's place, the instance's
-/// [`SIDE`]-squared tags past the last's.
-fn fragment(tagged: bool) -> Result<Admitted, BuildError> {
+/// The fragment stage: the colour passed on and, where `tagged` with a square
+/// so many pixels across, a tag of the instance's index and the pixel's place
+/// in it, each instance's as many tags past the last's as the square holds.
+fn fragment(tagged: Option<u16>) -> Result<Admitted, BuildError> {
     let mut b = Builder::new(Version::OLDEST, 0)?;
     b.capability(Capability::SHADER)?;
     let (float, uint) = (b.float(32)?, b.int(32, false)?);
@@ -526,12 +548,12 @@ fn fragment(tagged: bool) -> Result<Admitted, BuildError> {
     let colour = flat(&mut b, (StorageClass::INPUT, v4), 0)?;
     let written = located(&mut b, (StorageClass::OUTPUT, v4), 0)?;
     let mut interface = vec![colour, written];
-    let tagging = if tagged {
+    let tagging = if let Some(across) = tagged {
         let instance = flat(&mut b, (StorageClass::INPUT, uint), 1)?;
         let coordinate = built_in(&mut b, (StorageClass::INPUT, v4), BuiltIn::FRAG_COORD)?;
         let tag = located(&mut b, (StorageClass::OUTPUT, uint), 1)?;
         interface.extend([instance, coordinate, tag]);
-        Some((instance, coordinate, tag))
+        Some((instance, coordinate, tag, u32::from(across)))
     } else {
         None
     };
@@ -539,7 +561,7 @@ fn fragment(tagged: bool) -> Result<Admitted, BuildError> {
     b.define(main, void, &[], |f, _| {
         let shade = f.op(Op::LOAD, v4, &[colour])?;
         f.emit(Op::STORE, &[written, shade])?;
-        if let Some((instance, coordinate, tag)) = tagging {
+        if let Some((instance, coordinate, tag, across)) = tagging {
             let index = f.op(Op::LOAD, uint, &[instance])?;
             let centre = f.op(Op::LOAD, v4, &[coordinate])?;
             let whole = |f: &mut Function<'_>, word: u32| {
@@ -551,8 +573,8 @@ fn fragment(tagged: bool) -> Result<Admitted, BuildError> {
                 f.op(Op::CONVERT_F_TO_U, uint, &[real])
             };
             let (column, line) = (whole(f, 0)?, whole(f, 1)?);
-            let side = f.module().uint(u32::from(SIDE))?;
-            let tags = f.module().uint(u32::from(SIDE) * u32::from(SIDE))?;
+            let side = f.module().uint(across)?;
+            let tags = f.module().uint(across * across)?;
             let row = f.op(Op::I_MUL, uint, &[line, side])?;
             let pixel = f.op(Op::I_ADD, uint, &[row, column])?;
             let first = f.op(Op::I_MUL, uint, &[index, tags])?;
@@ -566,6 +588,54 @@ fn fragment(tagged: bool) -> Result<Admitted, BuildError> {
     b.finish()
 }
 
+/// A fragment stage writing its instance's colour, each channel as a
+/// `component`, to each of so many targets, made in `context`.
+fn painting(
+    context: &Context,
+    (component, targets): (Component, usize),
+) -> Result<ShaderModule, Error> {
+    let written = |targets: u32| {
+        let mut b = Builder::new(Version::OLDEST, 0)?;
+        b.capability(Capability::SHADER)?;
+        let float = b.float(32)?;
+        let v4 = b.vector(float, 4)?;
+        let (channels, convert) = match component {
+            Component::Float => (v4, None),
+            Component::Sint => {
+                let int = b.int(32, true)?;
+                (b.vector(int, 4)?, Some(Op::CONVERT_F_TO_S))
+            }
+            Component::Uint => {
+                let uint = b.int(32, false)?;
+                (b.vector(uint, 4)?, Some(Op::CONVERT_F_TO_U))
+            }
+        };
+        let colour = flat(&mut b, (StorageClass::INPUT, v4), 0)?;
+        let mut interface = vec![colour];
+        for location in 0..targets {
+            interface.push(located(&mut b, (StorageClass::OUTPUT, channels), location)?);
+        }
+        let (void, main) = (b.void()?, b.id()?);
+        b.define(main, void, &[], |f, _| {
+            let shade = f.op(Op::LOAD, v4, &[colour])?;
+            let shade = match convert {
+                Some(convert) => f.op(convert, channels, &[shade])?,
+                None => shade,
+            };
+            for &output in &interface[1..] {
+                f.emit(Op::STORE, &[output, shade])?;
+            }
+            f.emit(Op::RETURN, &[])
+        })?;
+        b.entry_point(ExecutionModel::FRAGMENT, main, "main", &interface)?;
+        b.execution_mode(main, ExecutionMode::ORIGIN_UPPER_LEFT, &[])?;
+        b.finish()
+    };
+    let targets = u32::try_from(targets).map_err(|_| Error::TooMany)?;
+    let admitted = written(targets).map_err(|_: BuildError| Error::Malformed)?;
+    context.create_shader_module(admitted)
+}
+
 /// The work's pipeline layout, binding nothing, and its stages' modules.
 struct Programs {
     layout: PipelineLayout,
@@ -574,73 +644,92 @@ struct Programs {
     untagged: ShaderModule,
 }
 
-/// What a pipeline varies: its fragment stage's tags, what its vertices
-/// make and whether a strip or fan restarts, its depth and stencil, its
-/// targets, and its samples.
+/// The fragment stage a pipeline shades by.
+#[derive(Clone, Copy)]
+enum Shades<'a> {
+    /// The instance's colour, into the first target.
+    Colour,
+    /// The same, and a tag into the second.
+    Tagged,
+    /// One of the caller's own.
+    Own(&'a ShaderModule),
+    /// A vertex stage of the caller's own, and a fragment stage.
+    Both(&'a ShaderModule, &'a ShaderModule),
+}
+
+/// What a pipeline varies: its stages, what its vertices make and whether a
+/// strip or fan restarts, its depth and stencil, its targets, its samples, and
+/// how it is rasterised.
 struct Fixed<'a> {
-    tagged: bool,
+    shades: Shades<'a>,
     topology: Topology,
     restart: bool,
     depth_stencil: Option<DepthStencilState>,
     targets: &'a [ColourTarget],
     multisample: Multisample,
+    rasterization: Rasterization,
 }
+
+/// Back faces culled, the clockwise ones on screen facing the front.
+const CULLED: Rasterization = Rasterization {
+    cull: CullMode::Back,
+    front_face: FrontFace::Clockwise,
+    depth_bias: None,
+    depth_clamp: false,
+    line_width: 1.0,
+};
 
 impl Fixed<'static> {
     /// A pipeline of one sample drawing `topology` without restarts into
     /// `targets` alone, untagged.
     const fn plain(topology: Topology, targets: &'static [ColourTarget]) -> Self {
         Self {
-            tagged: false,
+            shades: Shades::Colour,
             topology,
             restart: false,
             depth_stencil: None,
             targets,
             multisample: ONE_SAMPLE,
+            rasterization: CULLED,
         }
     }
 }
 
 impl Programs {
-    fn new(context: &Context) -> Result<Self, Error> {
+    /// The programs drawing through a viewport `viewed` pixels square.
+    fn new(context: &Context, viewed: u16) -> Result<Self, Error> {
         let module = |admitted: Result<Admitted, BuildError>| {
             context.create_shader_module(admitted.map_err(|_| Error::Malformed)?)
         };
         Ok(Self {
             layout: context.create_pipeline_layout(&[], PushConstants::NONE)?,
-            vertex: module(vertex())?,
-            tagged: module(fragment(true))?,
-            untagged: module(fragment(false))?,
+            vertex: module(vertex(viewed))?,
+            tagged: module(fragment(Some(viewed)))?,
+            untagged: module(fragment(None))?,
         })
     }
 
-    /// A pipeline culling back faces, the clockwise ones on screen facing
-    /// the front.
+    /// The pipeline `fixed` says.
     fn pipeline(&self, context: &Context, fixed: &Fixed<'_>) -> Result<RenderPipeline, Error> {
         let stage = |module| StageDesc {
             module,
             entry_point: "main",
             specialization: &[],
         };
-        let fragment = if fixed.tagged {
-            &self.tagged
-        } else {
-            &self.untagged
+        let (vertex, fragment) = match fixed.shades {
+            Shades::Colour => (&self.vertex, &self.untagged),
+            Shades::Tagged => (&self.vertex, &self.tagged),
+            Shades::Own(fragment) => (&self.vertex, fragment),
+            Shades::Both(vertex, fragment) => (vertex, fragment),
         };
         context.create_render_pipeline(&RenderPipelineDesc {
             layout: &self.layout,
-            vertex: stage(&self.vertex),
+            vertex: stage(vertex),
             fragment: Some(stage(fragment)),
             vertex_buffers: &VERTEX_BUFFERS,
             topology: fixed.topology,
             primitive_restart: fixed.restart,
-            rasterization: Rasterization {
-                cull: CullMode::Back,
-                front_face: FrontFace::Clockwise,
-                depth_bias: None,
-                depth_clamp: false,
-                line_width: 1.0,
-            },
+            rasterization: fixed.rasterization,
             depth_stencil: fixed.depth_stencil,
             multisample: fixed.multisample,
             targets: fixed.targets,
@@ -649,13 +738,26 @@ impl Programs {
     }
 }
 
+/// A buffer, and the memory it lies in.
+type Held = (Allocation, Buffer);
+
 /// The buffers the draws read, in host-visible memory: the corners, the
 /// instances, the restarted indices and the records.
 struct Sources {
-    corners: (Allocation, Buffer),
-    instances: (Allocation, Buffer),
-    restarted: (Allocation, Buffer),
-    records: (Allocation, Buffer),
+    corners: Held,
+    instances: Held,
+    restarted: Held,
+    records: Held,
+}
+
+/// The vertex buffers a draw of `corners` binds, its instances those of
+/// `instances` from `first` on.
+fn from_instance<'a>(
+    (corners, instances): (&'a Buffer, &'a Held),
+    first: u32,
+) -> [(&'a Buffer, u64); 2] {
+    let start = u64::from(first) * u64::from(INSTANCE_STRIDE);
+    [(corners, 0), (&instances.1, start)]
 }
 
 /// A buffer of `bytes` for `usage` in memory of type `near`, written.
@@ -663,11 +765,27 @@ fn filled(
     context: &Context,
     near: u32,
     (bytes, usage): (&[u8], BufferUsage),
-) -> Result<(Allocation, Buffer), Error> {
+) -> Result<Held, Error> {
     let size = u64::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
     let (memory, written) = buffer(context, (near, size.next_multiple_of(4)), usage)?;
     memory.write(0, bytes)?;
     Ok((memory, written))
+}
+
+/// The same memory, and a buffer over the first `held` of its bytes alone.
+fn begun(
+    context: &Context,
+    (near, held): (u32, u64),
+    (bytes, usage): (&[u8], BufferUsage),
+) -> Result<Held, Error> {
+    let (memory, _) = filled(context, near, (bytes, usage))?;
+    let desc = BufferDesc {
+        offset: 0,
+        size: held,
+        usage,
+    };
+    let buffer = context.create_buffer(&memory, &desc)?;
+    Ok((memory, buffer))
 }
 
 impl Sources {
@@ -677,19 +795,7 @@ impl Sources {
             .flatten()
             .map(|axis| axis.to_bits())
             .collect();
-        let mut instances = Vec::new();
-        for instance in &INSTANCES {
-            let mut words = [0u32; INSTANCE_WORDS];
-            let values = instance
-                .rect
-                .iter()
-                .chain(&instance.colour)
-                .chain([&instance.depth]);
-            for (word, value) in words.iter_mut().zip(values) {
-                *word = value.to_bits();
-            }
-            instances.extend(words);
-        }
+        let instances: Vec<u32> = INSTANCES.iter().flat_map(Instance::words).collect();
         let restarted: Vec<u8> = RESTARTED
             .iter()
             .flat_map(|index| index.to_le_bytes())
@@ -704,11 +810,8 @@ impl Sources {
 
     /// The vertex buffers a draw binds: the corners, and the instances from
     /// the instance `first`.
-    fn bound(&self, first: u64) -> [(&Buffer, u64); 2] {
-        [
-            (&self.corners.1, 0),
-            (&self.instances.1, first * u64::from(INSTANCE_STRIDE)),
-        ]
+    fn bound(&self, first: u32) -> [(&Buffer, u64); 2] {
+        from_instance((&self.corners.1, &self.instances), first)
     }
 
     /// Where the restarted indices lie.
@@ -767,6 +870,15 @@ fn square(
         image,
         view,
     })
+}
+
+/// `target` attached, nothing averaged of it.
+const fn attached(target: &Target, load: Load) -> ColourAttachment<'_> {
+    ColourAttachment {
+        view: &target.view,
+        resolve: None,
+        load,
+    }
 }
 
 /// The viewport every draw renders through, `x` columns along.
@@ -838,7 +950,7 @@ pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Rendered>, Error
     };
     let queues = (near, transfer, graphics);
     let context = device.create_context(&ContextDesc::default())?;
-    let programs = Programs::new(&context)?;
+    let programs = Programs::new(&context, SIDE)?;
     let sources = Sources::new(&context, near)?;
     let passes = passes(&context, queues, &programs, &sources)?;
     let resolved = if info.formats.get(RESOLVED_COLOUR).contains(RESOLVING) {
@@ -846,11 +958,16 @@ pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Rendered>, Error
     } else {
         None
     };
+    let mut pictures = wide::work(device, &context, queues, &sources.corners.1)?;
+    let small = small::Work::new(device, &context, queues, &sources.corners.1)?;
+    pictures.extend(targets::pictures(&small)?);
+    pictures.extend(stages::pictures(&small)?);
     // Last, since a device stating no first instances loses the context.
     let first_instance = first_instance(&context, queues, &programs, &sources)?;
     Ok(Some(Rendered {
         passes,
         resolved,
+        pictures,
         first_instance,
         states_first_instance: info
             .features
@@ -952,12 +1069,13 @@ impl Pipelines {
     fn new(context: &Context, programs: &Programs) -> Result<Self, Error> {
         let make = |fixed: Fixed<'_>| programs.pipeline(context, &fixed);
         let tagged = |depth_stencil, targets: &'static [ColourTarget], restart| Fixed {
-            tagged: true,
+            shades: Shades::Tagged,
             topology: Topology::TriangleStrip,
             restart,
             depth_stencil,
             targets,
             multisample: ONE_SAMPLE,
+            rasterization: CULLED,
         };
         Ok(Self {
             stamping: make(tagged(STAMPING, &TAGGED, false))?,

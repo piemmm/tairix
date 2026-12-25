@@ -1,9 +1,11 @@
 use alloc::vec::Vec;
 
 use super::{allocate, Failure, RangeMax};
-use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
+use tairix_spirv::Interpolation;
+
+use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src, ROW};
 use crate::compile::select::{Selected, TempInfo};
-use crate::program::Threads;
+use crate::program::{Threads, Uniform, ENTRY_REGISTERS};
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm};
 
 /// More values live at once than two threads' registers hold.
@@ -69,6 +71,7 @@ fn selected(blocks: Vec<MBlock>, count: u32, exec: Option<u32>) -> Selected {
         switches: false,
         exec,
         records: Vec::new(),
+        quads: false,
         access_writes: 0,
     }
 }
@@ -526,4 +529,191 @@ fn a_range_maximum_is_every_run_s_greatest() {
             }
         }
     }
+}
+
+/// `insts` over `temps`, allocated at four threads: the one block's
+/// instructions.
+fn placed(insts: Vec<MInst>, temps: Vec<TempInfo>) -> Vec<MInst> {
+    let selected = Selected {
+        temps,
+        ..selected(one(insts), 0, None)
+    };
+    let mut allocated =
+        allocate(selected, Threads::Four, false).unwrap_or_else(|failure| panic!("{failure:?}"));
+    allocated.blocks.remove(0).insts
+}
+
+fn lane(t: u32) -> MInst {
+    MInst::alu(Op::Add(AddOp::Eidx), Some(temp(t)), None, None)
+}
+
+fn add(dst: u32, a: Src, b: Src) -> MInst {
+    MInst::alu(Op::Add(AddOp::Add), Some(temp(dst)), Some(a), Some(b))
+}
+
+/// `value` stored through the TMU: what keeps it live until here.
+fn stored(value: u32) -> MInst {
+    MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(Loc::Magic(Magic::Tlb)),
+        Some(read(value)),
+        None,
+    )
+}
+
+/// An operand read for the last time leaves its register to the result, so a
+/// chain takes one.
+#[test]
+fn a_result_takes_the_register_its_operand_leaves() {
+    let mut insts = defined(12);
+    insts.push(stored(11));
+    let temps = alloc::vec![TempInfo::default(); 12];
+    let left = placed(insts, temps);
+    for inst in &left[..12] {
+        assert_eq!(inst.dst, Some(Loc::Acc(0)));
+    }
+}
+
+/// A copy of a value read nowhere past it is that value: nothing moves.
+#[test]
+fn a_copy_of_a_value_that_ends_there_is_no_move() {
+    let copy = |dst, src| MInst::alu(Op::Mul(MulOp::Mov), Some(temp(dst)), Some(read(src)), None);
+    let moves = |insts| {
+        let temps = alloc::vec![TempInfo::default(); 5];
+        placed(insts, temps)
+            .iter()
+            .filter(|inst| {
+                inst.op == Op::Mul(MulOp::Mov) && !matches!(inst.dst, Some(Loc::Magic(_)))
+            })
+            .count()
+    };
+    // Among others live beside it, so chance would not place it alike.
+    let over = alloc::vec![
+        lane(0),
+        lane(1),
+        lane(2),
+        copy(3, 1),
+        add(4, read(3), read(0)),
+        add(4, read(4), read(2)),
+        stored(4),
+    ];
+    assert_eq!(moves(over), 0);
+    let kept = alloc::vec![
+        lane(0),
+        lane(1),
+        lane(2),
+        copy(3, 1),
+        add(3, read(3), read(0)),
+        add(4, read(1), read(2)),
+        stored(3),
+        stored(4),
+    ];
+    assert_eq!(moves(kept), 1, "one still read is moved from");
+}
+
+/// `r5` holds a VPM row from its load to its store, so a uniform live across
+/// them lies elsewhere.
+#[test]
+fn a_uniform_live_across_a_row_lies_out_of_its_way() {
+    let uniform = Uniform::Push(0);
+    let mut temps = alloc::vec![TempInfo::default(); 3];
+    temps[0].remat = Some(uniform);
+    let load = MInst::signal(Sig::LdUnif(uniform), Some(temp(0)));
+    let row = MInst::signal(Sig::LdUnif(Uniform::Constant(16)), Some(ROW));
+    let store = MInst::alu(
+        Op::Add(AddOp::StVpmV),
+        None,
+        Some(Src::Loc(ROW)),
+        Some(read(1)),
+    );
+    let across = placed(
+        alloc::vec![
+            lane(1),
+            load,
+            row,
+            store,
+            add(2, read(0), read(1)),
+            stored(2),
+        ],
+        temps.clone(),
+    );
+    assert_ne!(across[1].dst, Some(ROW));
+    assert_eq!(across[2].dst, Some(ROW));
+    let before = placed(
+        alloc::vec![
+            lane(1),
+            load,
+            add(2, read(0), read(1)),
+            row,
+            store,
+            stored(2),
+        ],
+        temps,
+    );
+    assert_eq!(before[1].dst, Some(ROW), "one over before it takes it");
+}
+
+/// What a varying's load leaves in the accumulators is its own: a value live
+/// across one lies in the register file, and what the program's last
+/// instructions read past the registers the next thread is started with.
+#[test]
+fn a_value_live_across_a_varying_or_read_last_lies_where_it_is_kept() {
+    let vary = |t| MInst {
+        a: Some(Src::Loc(Loc::Rf(0))),
+        ..MInst::signal(Sig::Vary(Interpolation::Smooth), Some(temp(t)))
+    };
+    let mut temps = alloc::vec![TempInfo::default(); 4];
+    temps[1].rf_only = true;
+    temps[1].late = true;
+    temps[2].rf_only = true;
+    let last = MInst::signal(Sig::LastThrsw, None);
+    let left = placed(
+        alloc::vec![
+            lane(0),
+            vary(1),
+            vary(2),
+            add(3, read(0), read(2)),
+            last,
+            stored(1),
+            stored(3),
+        ],
+        temps,
+    );
+    let rf = |inst: &MInst| match inst.dst {
+        Some(Loc::Rf(at)) => at,
+        other => panic!("{other:?}"),
+    };
+    let _ = rf(&left[0]);
+    assert!(rf(&left[1]) >= ENTRY_REGISTERS);
+}
+
+/// What stands in for a spilled value lies where the value had to: an SFU's
+/// result, which goes to scratch from the register file alone, and what the
+/// program's last instructions read, past the registers the next thread is
+/// started with.
+#[test]
+fn what_stands_in_for_a_spilled_value_lies_where_it_had_to() {
+    let mut insts = defined(PRESSURE);
+    insts[1] = MInst::alu(Op::Add(AddOp::Exp), Some(temp(1)), Some(read(0)), None);
+    read_back(&mut insts, PRESSURE, 2);
+    insts.push(MInst::signal(Sig::LastThrsw, None));
+    insts.extend([stored(PRESSURE), stored(1)]);
+    let mut selected = selected(one(insts), PRESSURE, None);
+    selected.temps[1].rf_only = true;
+    selected.temps[1].late = true;
+    let left = allocate(selected, Threads::Two, true)
+        .unwrap_or_else(|failure| panic!("{failure:?}"))
+        .blocks
+        .remove(0)
+        .insts;
+    let wrote = left.iter().find(|inst| inst.op == Op::Add(AddOp::Exp));
+    let wrote = wrote.and_then(|inst| inst.dst).expect("computed");
+    assert!(matches!(wrote, Loc::Rf(_)), "{wrote:?}");
+    let last = left.last().and_then(|inst| inst.a.or(inst.b));
+    let kept = Some(Src::Loc(wrote)) == last;
+    assert!(!kept, "spilled between");
+    assert!(
+        matches!(last, Some(Src::Loc(Loc::Rf(at))) if at >= ENTRY_REGISTERS),
+        "{last:?}"
+    );
 }

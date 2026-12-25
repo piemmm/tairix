@@ -1,14 +1,13 @@
 //! Kernel virtual remapping — assembling a contiguous kernel window out of
 //! scattered physical chunks.
 //!
-//! The kernel heap grows by adding whole regions, and a single allocation
-//! must fit inside one region, so growth needs a *virtually* contiguous
-//! run. Drawing it as one physically contiguous block welds the largest
-//! serviceable allocation to the buddy allocator's maximum contiguity order
-//! and makes growth fail on a fragmented pool while gigabytes are still
-//! free. Mapping several `<= MAX_ORDER` chunks into one virtual window
-//! removes both limits: growth then succeeds whenever the *total* free
-//! frame count suffices, in any physical layout.
+//! The kernel heap grows in runs of pages, each *virtually* contiguous.
+//! Contiguous frames alone would weld the largest serviceable allocation to
+//! the buddy allocator's maximum contiguity order and make growth fail on a
+//! fragmented pool while gigabytes are still free. Mapping several
+//! `<= MAX_ORDER` chunks into one virtual window removes both limits: growth
+//! then succeeds whenever the *total* free frame count suffices, in any
+//! physical layout.
 //!
 //! # Why this needs the port's help
 //!
@@ -21,8 +20,8 @@
 //!
 //! # The re-entrancy rule
 //!
-//! Every path here runs inside the kernel heap's own growth source (the
-//! `tairix_kalloc` `HeapSource` `grow`/`shrink` pair), under that heap's
+//! Every path here runs inside the kernel heap's own growth source
+//! (`tairix_kalloc`'s `HeapSource`), under that heap's
 //! non-reentrant lock, and must therefore allocate nothing from it. The only allocation it
 //! makes is a page-table frame, drawn from the physical
 //! [`crate::FrameAllocator`] through

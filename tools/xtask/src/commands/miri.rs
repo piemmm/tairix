@@ -382,6 +382,7 @@ pub const TARGETS: &[Target] = &[
                 "software::shader::tests::every_case_runs_as_expected",
                 "software::shader::tests::every_case_runs_alike_guarded",
                 "software::shader::tests::every_admitted_instruction_has_a_case_that_runs_it",
+                "software::shader::tests::open::",
                 "software::render::tests::a_pass_of_many_bins_and_flushes_draws_whole",
                 "software::render::tests::a_pass_of_many_draws_binding_distinct_sets_gathers_their_memories_once",
                 "software::render::tests::a_pass_of_many_draws_sharing_a_large_set_resolves_it_once",
@@ -397,7 +398,8 @@ pub const TARGETS: &[Target] = &[
                      three checks 25, the specialization budget's 16, the instruction-case \
                      test 69 as it lowers and runs hundreds of modules, its guarded twin \
                      unfinished after fifty as it guards each one first, and the coverage \
-                     test 8 as it admits them. The \
+                     test 8 as it admits them; the guard's answers at their edges are more \
+                     of its twin, hundreds of modules each over every pair of edge values. The \
                      pass tests of many draws and flushes are their extent too — past five \
                      hundred primitives to cut a second flush, three thousand draws over sets \
                      of their own, two thousand over one set of four thousand descriptors — \

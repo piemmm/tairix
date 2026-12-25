@@ -1461,10 +1461,14 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         }
         let ran = match *launching {
             Launching::Line { line, .. } | Launching::Start { line, .. } => {
-                self.command_window();
+                self.command_window(true);
                 self.command(line)
             }
-            Launching::Boot { .. } => self.boot(context),
+            // Every launch waits for the boot, so no prompt holds its end.
+            Launching::Boot { .. } => {
+                self.command_window(false);
+                self.boot(context)
+            }
         };
         self.session_due = self.kernel.os().deadlines().session;
         match ran {
@@ -1493,12 +1497,13 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
     }
 
     /// The current context, a program the desktop starts, given its command
-    /// window by the session's Wimp: a machine's program has the machine's
-    /// screen. Without one, its screen shows from the start.
-    fn command_window(&mut self) {
+    /// window by the session's Wimp, `held` with its prompt at its end: a
+    /// machine's program has the machine's screen. Without one, its screen
+    /// shows from the start.
+    fn command_window(&mut self, held: bool) {
         let mut os = self.kernel.os();
         if let Some(desktop) = os.wimp_desktop().filter(|_| !self.machine) {
-            let _ = (desktop.command_window)(&mut os);
+            let _ = (desktop.command_window)(&mut os, held);
         }
     }
 

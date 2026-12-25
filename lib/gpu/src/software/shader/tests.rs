@@ -12,6 +12,7 @@ mod glsl;
 mod group;
 mod image;
 mod memory;
+mod open;
 mod robust;
 mod sampling;
 mod stage;
@@ -430,8 +431,10 @@ fn admitted(case: &Case) -> Admitted {
 
 /// `module` guarded, and admitted again as the device it was guarded for is
 /// handed it.
-pub(crate) fn guarded(module: Admitted) -> Admitted {
-    let guarded = module.guarded().expect("guarded");
+pub(crate) fn guarded(module: &Admitted) -> Admitted {
+    let specialized = module.specialize(&[]).expect("its own values");
+    let folded = module.fold(&specialized).expect("folded");
+    let guarded = folded.guarded().expect("guarded");
     let module = Module::decode(guarded.admitted().module().bytes()).expect("decoded");
     Admitted::new(module).expect("admitted")
 }
@@ -587,7 +590,7 @@ fn all_cases() -> Vec<Case> {
 #[test]
 fn every_case_runs_alike_guarded() {
     for case in all_cases() {
-        check_as(&case, guarded(admitted(&case)));
+        check_as(&case, guarded(&admitted(&case)));
     }
 }
 

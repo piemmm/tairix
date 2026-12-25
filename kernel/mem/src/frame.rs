@@ -279,6 +279,19 @@ impl Zone {
     }
 }
 
+/// The order of the largest block frames `[start, end)`, not empty, can open
+/// with: bounded by `start`'s alignment, by what is left, and by the largest
+/// order there is.
+fn leading_order(start: usize, end: usize) -> u32 {
+    let aligned = if start == 0 {
+        MAX_ORDER
+    } else {
+        start.trailing_zeros()
+    };
+    let left = (end - start).checked_ilog2().unwrap_or(0);
+    aligned.min(left).min(MAX_ORDER)
+}
+
 /// The frame index `ceiling` falls at; one past the index space constrains
 /// nothing.
 fn frame_ceiling(ceiling: PhysAddr) -> usize {
@@ -790,33 +803,22 @@ impl FrameAllocatorState {
     /// As [`Self::add_free_block`].
     fn populate_run(&mut self, mut start: usize, end: usize) -> Result<(), AllocError> {
         while start < end {
-            // The largest order we can place at `start` is bounded by
-            // (a) alignment of `start` and (b) the number of frames left
-            // and (c) MAX_ORDER.
-            let align_order = if start == 0 {
-                MAX_ORDER
-            } else {
-                core::cmp::min(start.trailing_zeros(), MAX_ORDER)
-            };
-            let max_by_remaining = (end - start)
-                .checked_ilog2()
-                .map_or(0, |o| core::cmp::min(o, MAX_ORDER));
-            let order = core::cmp::min(align_order, max_by_remaining);
+            let order = leading_order(start, end);
             self.add_free_block(start, order)?;
             start += 1usize << order;
         }
         Ok(())
     }
 
-    /// The lowest order at or above `order` zone `z` holds a free block of,
-    /// where taking `2^order` frames leaves the zone its reserve when
-    /// `guarded`.
-    fn zone_source(&self, z: usize, order: u32, guarded: bool) -> Option<u32> {
+    /// The lowest order holding `frames` frames that zone `z` has a free
+    /// block of, where taking them leaves the zone its reserve when `guarded`.
+    fn zone_source(&self, z: usize, frames: usize, guarded: bool) -> Option<u32> {
         let zone = &self.zones[z];
-        if guarded && zone.free_frames < zone.reserve.saturating_add(1usize << order) {
+        if guarded && zone.free_frames < zone.reserve.saturating_add(frames) {
             return None;
         }
-        (order..=MAX_ORDER).find(|&o| !zone.free_lists[o as usize].is_empty())
+        let holding = frames.checked_next_power_of_two()?.trailing_zeros();
+        (holding..=MAX_ORDER).find(|&o| !zone.free_lists[o as usize].is_empty())
     }
 
     /// The order of zone `z`'s list to split and the order up to `order` of
@@ -836,13 +838,14 @@ impl FrameAllocatorState {
         Some((from, got))
     }
 
-    /// Take the front block of zone `z`'s order-`from` list, split it down to
-    /// a `2^order` block, and charge that.
+    /// Take `frames` frames off the start of the front block of zone `z`'s
+    /// order-`from` list, the rest of it going back to the lists, and charge
+    /// them.
     fn take_front(
         &mut self,
         z: usize,
         from: u32,
-        order: u32,
+        frames: usize,
         class: MemoryClass,
     ) -> Result<usize, AllocError> {
         // The lists are LIFO, so the front is the block most recently freed
@@ -854,8 +857,8 @@ impl FrameAllocatorState {
         if !self.remove_free_block(start, from)? {
             return Err(AllocError::InvariantViolation);
         }
-        self.split_around(start, from, start, order)?;
-        self.charge(start, order, class);
+        self.populate_run(start + frames, start + (1usize << from))?;
+        self.charge(start, frames, class);
         Ok(start)
     }
 
@@ -880,13 +883,14 @@ impl FrameAllocatorState {
             .map_or(self.base_frame + self.span, |next| next.start);
         if ceiling >= zone_end {
             let source = if exact {
-                self.zone_source(z, order, false).map(|from| (from, order))
+                self.zone_source(z, 1 << order, false)
+                    .map(|from| (from, order))
             } else {
                 self.zone_largest(z, order, false)
             };
             return source
                 .map(|(from, got)| {
-                    self.take_front(z, from, got, class)
+                    self.take_front(z, from, 1 << got, class)
                         .map(|start| (start, got))
                 })
                 .transpose();
@@ -899,24 +903,32 @@ impl FrameAllocatorState {
             return Ok(None);
         };
         self.claim_free_run(start, got)?;
-        self.charge(start, got, class);
+        self.charge(start, 1 << got, class);
         Ok(Some((start, got)))
     }
 
-    /// Serve an ordinary request from the highest zone that has the block,
-    /// a lower zone only while it keeps its reserve for the requests that
-    /// can be served nowhere higher.
-    fn alloc_order(&mut self, class: MemoryClass, order: u32) -> Result<usize, AllocError> {
-        if order > MAX_ORDER {
+    /// Serve an ordinary request for `frames` contiguous frames from the
+    /// highest zone that has a block holding them, a lower zone only while it
+    /// keeps its reserve for the requests that can be served nowhere higher.
+    fn alloc_run(&mut self, class: MemoryClass, frames: usize) -> Result<usize, AllocError> {
+        if !(1..=1usize << MAX_ORDER).contains(&frames) {
             return Err(AllocError::SizeUnsupported);
         }
         let top = self.zones.len() - 1;
         for z in (0..=top).rev() {
-            if let Some(from) = self.zone_source(z, order, z < top) {
-                return self.take_front(z, from, order, class);
+            if let Some(from) = self.zone_source(z, frames, z < top) {
+                return self.take_front(z, from, frames, class);
             }
         }
         Err(AllocError::OutOfMemory)
+    }
+
+    /// [`Self::alloc_run`] for a whole `2^order` block.
+    fn alloc_order(&mut self, class: MemoryClass, order: u32) -> Result<usize, AllocError> {
+        if order > MAX_ORDER {
+            return Err(AllocError::SizeUnsupported);
+        }
+        self.alloc_run(class, 1 << order)
     }
 
     /// Carve a `2^order` block lying wholly below frame `ceiling`.
@@ -945,8 +957,8 @@ impl FrameAllocatorState {
             return Ok(start);
         }
         for z in (0..zone_of(&self.zones, ceiling - 1)).rev() {
-            if let Some(from) = self.zone_source(z, order, true) {
-                return self.take_front(z, from, order, class);
+            if let Some(from) = self.zone_source(z, 1 << order, true) {
+                return self.take_front(z, from, 1 << order, class);
             }
         }
         Err(AllocError::OutOfMemory)
@@ -980,7 +992,7 @@ impl FrameAllocatorState {
         for z in (0..below).rev() {
             if let Some((from, got)) = self.zone_largest(z, order, z < top) {
                 return self
-                    .take_front(z, from, got, class)
+                    .take_front(z, from, 1 << got, class)
                     .map(|start| (start, got));
             }
         }
@@ -1086,32 +1098,55 @@ impl FrameAllocatorState {
         Ok(())
     }
 
-    /// Mark the claimed `2^order` block at `start` used and charge it.
-    fn charge(&mut self, start: usize, order: u32, class: MemoryClass) {
-        let n = 1usize << order;
-        self.mark_run(start, n, ALL_USED);
-        // Charge every frame of the block, so a free of any part of it reads
-        // its own charge back rather than trusting a caller to restate one.
+    /// Mark the `frames` claimed frames at `start` used and charge them.
+    fn charge(&mut self, start: usize, frames: usize, class: MemoryClass) {
+        self.mark_run(start, frames, ALL_USED);
+        // Charge every frame, so a free of any part of the run reads its own
+        // charge back rather than trusting a caller to restate one.
         let rel = start - self.base_frame;
-        self.tags[rel..rel + n].fill(FrameTag::allocated(class));
-        self.class_frames[class.index()] += n;
+        self.tags[rel..rel + frames].fill(FrameTag::allocated(class));
+        self.class_frames[class.index()] += frames;
     }
 
+    /// [`Self::free_run`] for a whole `2^order` block.
     fn free_order(&mut self, start: usize, order: u32) -> Result<(), AllocError> {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
-        let n = 1usize << order;
-        // A validly-freed block lies wholly inside the usable span, since it
+        let frames = 1usize << order;
+        if start & (frames - 1) != 0 {
+            return Err(AllocError::InvariantViolation);
+        }
+        self.free_run(start, frames)
+    }
+
+    /// Return the `frames` allocated frames at `start` to the lists.
+    fn free_run(&mut self, start: usize, frames: usize) -> Result<(), AllocError> {
+        self.discharge(start, frames)?;
+        let end = start + frames;
+        let mut at = start;
+        while at < end {
+            let order = leading_order(at, end);
+            self.merge_free(at, order)?;
+            at += 1usize << order;
+        }
+        Ok(())
+    }
+
+    /// Take the charge off the `frames` frames at `start` and mark them free,
+    /// refusing with nothing changed a run that is not all allocated to one
+    /// class.
+    fn discharge(&mut self, start: usize, n: usize) -> Result<(), AllocError> {
+        if n == 0 {
+            return Err(AllocError::SizeUnsupported);
+        }
+        // A validly-freed run lies wholly inside the usable span, since it
         // was handed out from a usable run.
         let Some(rel) = start.checked_sub(self.base_frame) else {
             return Err(AllocError::OutOfRange);
         };
         if rel.checked_add(n).is_none_or(|e| e > self.span) {
             return Err(AllocError::OutOfRange);
-        }
-        if start & (n - 1) != 0 {
-            return Err(AllocError::InvariantViolation);
         }
         // Every frame must read allocated and be charged to the head's class:
         // the bitmap alone cannot tell an allocated frame from a reserved one.
@@ -1130,8 +1165,12 @@ impl FrameAllocatorState {
         self.class_frames[class.index()] = self.class_frames[class.index()].saturating_sub(n);
         self.tags[rel..rel + n].fill(FrameTag::UNTRACKED);
         self.mark_run(start, n, ALL_FREE);
+        Ok(())
+    }
 
-        // Try to merge with successive buddies.
+    /// Put the discharged `2^order` block at `start` on the lists, merged with
+    /// each successive buddy that is free whole.
+    fn merge_free(&mut self, start: usize, order: u32) -> Result<(), AllocError> {
         let mut cur_start = start;
         let mut cur_order = order;
         while cur_order < MAX_ORDER {
@@ -1160,8 +1199,7 @@ impl FrameAllocatorState {
             cur_start = parent_start;
             cur_order += 1;
         }
-        self.add_free_block(cur_start, cur_order)?;
-        Ok(())
+        self.add_free_block(cur_start, cur_order)
     }
 }
 
@@ -1454,6 +1492,24 @@ impl FrameAllocator {
         self.alloc_order_under(class, order, None)
     }
 
+    /// Allocate `frames` physically contiguous frames charged to `class`, as
+    /// [`Self::alloc_order`] draws a block, keeping only what was asked: the
+    /// rest of the block that holds them goes straight back.
+    ///
+    /// # Errors
+    ///
+    /// - [`AllocError::SizeUnsupported`] if `frames` is zero, or more than the
+    ///   largest block holds.
+    /// - [`AllocError::OutOfMemory`] if `class` may not take `frames` more, or
+    ///   no block that holds them is free.
+    pub fn alloc_run(&self, class: MemoryClass, frames: FrameCount) -> Result<Frame, AllocError> {
+        let mut g = self.inner.lock();
+        if frames > g.kernel_headroom(class) {
+            return Err(AllocError::OutOfMemory);
+        }
+        g.alloc_run(class, frames).map(Frame)
+    }
+
     /// [`Self::alloc_order`] for hardware that reaches only part of RAM:
     /// every frame of the block lies below `ceiling` when one is given, found
     /// as [`Self::alloc_order_under_user`] finds one.
@@ -1598,6 +1654,9 @@ impl FrameAllocator {
     /// down). Saturating, so a double release or a miscount can never wrap
     /// the counter below zero and spuriously admit a later commit.
     pub fn uncommit(&self, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         let pages = usize::try_from(pages).unwrap_or(usize::MAX);
         let mut g = self.inner.lock();
         g.committed_frames = g.committed_frames.saturating_sub(pages);
@@ -1706,6 +1765,17 @@ impl FrameAllocator {
     pub fn free_order(&self, frame: Frame, order: u32) -> Result<(), AllocError> {
         let mut g = self.inner.lock();
         g.free_order(frame.0, order)
+    }
+
+    /// Free the `frames` frames at `frame`, a run [`Self::alloc_run`]
+    /// returned or any part of one, under one lock.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::free`], plus [`AllocError::SizeUnsupported`] for no
+    /// frames; nothing is freed unless all of them can be.
+    pub fn free_run(&self, frame: Frame, frames: FrameCount) -> Result<(), AllocError> {
+        self.inner.lock().free_run(frame.0, frames)
     }
 
     /// Allocate `pages` frames on behalf of **userland** as a *set* of
@@ -1834,6 +1904,14 @@ impl FrameAllocator {
     #[must_use]
     pub fn free_frames(&self) -> FrameCount {
         self.inner.lock().free_frames
+    }
+
+    /// Frames free and promised to no user commitment: what a new draw or
+    /// promise can still be met from, the kernel reserve included.
+    #[must_use]
+    pub fn unpromised_frames(&self) -> FrameCount {
+        let g = self.inner.lock();
+        g.free_frames.saturating_sub(g.committed_frames)
     }
 
     /// Total frames the allocator is aware of (usable + reserved + holes).
@@ -2387,6 +2465,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_run_costs_exactly_its_frames_and_merges_back_whole() {
+        let a = FrameAllocator::new(&map_of_runs(&[(64, 64)])).unwrap();
+        for frames in 1..=64 {
+            let run = a.alloc_run(MemoryClass::Kernel, frames).unwrap();
+            assert_eq!(run, Frame(64), "the start of the one block");
+            let left: &[(u64, u64)] = &[(64 + frames as u64, 64 - frames as u64)];
+            assert_eq!(free_runs(&a), left[usize::from(frames == 64)..]);
+            assert_partitions(&a, 64);
+            a.free_run(run, frames).unwrap();
+            assert_partitions(&a, 64);
+            let whole = a
+                .alloc_order(MemoryClass::Kernel, 6)
+                .expect("one block again");
+            a.free_order(whole, 6).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_run_of_nothing_past_a_block_or_past_the_headroom_is_refused() {
+        let most = 1usize << MAX_ORDER;
+        let a = FrameAllocator::new(&map_of_runs(&[(most, 2 * most)])).unwrap();
+        for (frames, refusal) in [
+            (0, AllocError::SizeUnsupported),
+            (most + 1, AllocError::SizeUnsupported),
+            (usize::MAX, AllocError::OutOfMemory),
+        ] {
+            assert_eq!(
+                a.alloc_run(MemoryClass::Kernel, frames).err(),
+                Some(refusal),
+                "{frames} frames"
+            );
+        }
+        assert_eq!(a.free_run(Frame(most), 0), Err(AllocError::SizeUnsupported));
+        // A promise made to a user leaves the kernel what is over, exactly.
+        a.commit(most as u64).unwrap();
+        let over = a.unpromised_frames();
+        let run = a.alloc_run(MemoryClass::Kernel, over).unwrap();
+        assert_eq!(
+            a.alloc_run(MemoryClass::Kernel, 1).err(),
+            Some(AllocError::OutOfMemory)
+        );
+        a.free_run(run, over).unwrap();
+        assert_eq!(a.free_frames(), 2 * most);
+    }
+
+    #[test]
+    fn a_run_is_freed_in_any_parts_and_never_beyond_what_is_allocated() {
+        let a = FrameAllocator::new(&map_of_runs(&[(64, 64)])).unwrap();
+        let run = a.alloc_run(MemoryClass::Kernel, 21).unwrap();
+        let part = |at: usize| Frame(run.0 + at);
+        a.free_run(part(5), 7).unwrap();
+        let held = a.snapshot();
+        for (at, frames) in [(0, 21), (4, 2), (11, 2), (0, 22)] {
+            assert_eq!(
+                a.free_run(part(at), frames),
+                Err(AllocError::InvariantViolation),
+                "{frames} frames from {at}"
+            );
+        }
+        assert_eq!(a.snapshot(), held, "a refused free changes nothing");
+        a.free_run(part(12), 9).unwrap();
+        a.free_run(part(0), 5).unwrap();
+        assert_eq!(free_runs(&a), [(64, 64)]);
+        assert!(
+            a.alloc_order(MemoryClass::Kernel, 6).is_ok(),
+            "one block again"
+        );
+        // A run past the pool's end, and one of two owners' frames.
+        assert_eq!(a.free_run(Frame(120), 9), Err(AllocError::OutOfRange));
+        let two = FrameAllocator::new(&map_of_runs(&[(64, 2)])).unwrap();
+        two.alloc(MemoryClass::Kernel).unwrap();
+        two.alloc(MemoryClass::Dma).unwrap();
+        assert_eq!(
+            two.free_run(Frame(64), 2),
+            Err(AllocError::InvariantViolation)
+        );
+    }
+
     /// Total frames across a chunk list.
     fn chunk_frames(chunks: &[FrameBlock]) -> u64 {
         chunks.iter().map(|block| 1u64 << block.order).sum()
@@ -2558,6 +2715,21 @@ mod tests {
             "the reserve is not an ordinary request's"
         );
         assert_eq!(a.free_frames(), reserve);
+    }
+
+    #[test]
+    fn a_run_takes_a_lower_zone_down_to_exactly_its_reserve() {
+        let a = FrameAllocator::with_dma_reaches(&map_between(32, 128), &[LOW_REACH]).unwrap();
+        for _ in 0..2 {
+            a.alloc_order(MemoryClass::Kernel, MAX_ORDER).unwrap();
+        }
+        let spare = ZONE_GRANULE - 2 * ZONE_GRANULE / ZONE_RESERVE_RATIO;
+        assert_eq!(
+            a.alloc_run(MemoryClass::Kernel, spare + 1).err(),
+            Some(AllocError::OutOfMemory)
+        );
+        let run = a.alloc_run(MemoryClass::Kernel, spare).unwrap();
+        assert!(run.start().as_u64() < 64 * MIB);
     }
 
     #[test]

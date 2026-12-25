@@ -61,7 +61,9 @@ refuerza.
 - **`Pres`** — la barra de presión de memoria: un indicador de cinco
   bandas, cada banda alcanzada rellena con su propio color de severidad,
   seguida del nombre de la banda actual, las cifras de libre / reserva y
-  el total de entradas en banda.
+  el total de entradas en banda. La memoria ya prometida a un programa no
+  cuenta aquí como libre, así que la cifra puede ser menor que lo que la
+  barra `Mem` deja en blanco.
 - **`Hist`** — la tira del historial de bandas de presión: un glifo por
   refresco, el más antiguo a la izquierda, cada uno coloreado por su
   banda — `.` normal, `-` leve, `=` moderada, `#` severa, `!` crítica —

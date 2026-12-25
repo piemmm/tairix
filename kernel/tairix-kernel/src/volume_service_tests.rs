@@ -3109,11 +3109,9 @@ fn pulling_a_partitioned_stick_retracts_every_volume_scenario(
         .filter(|slot| slot.endpoint == endpoint_id)
         .filter_map(|slot| slot.connected.as_ref())
         .map(|shared| {
-            let mut held = usize::MAX;
             shared
                 .device
-                .try_with_device(|cache| held = cache.accounting().total_bytes());
-            held
+                .with_device(|cache| cache.accounting().total_bytes())
         })
         .collect();
     assert!(

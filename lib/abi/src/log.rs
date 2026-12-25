@@ -95,6 +95,10 @@ pub const LOG_FIELD_KEY_MAX: usize = 32;
 /// hostile record cannot inflate the buffer (a security bound, fixed).
 pub const LOG_FIELD_VALUE_MAX: usize = 256;
 
+/// Maximum length, in bytes, of a text field's text: what its encoded value
+/// holds past the tag and the length it starts with.
+pub const LOG_FIELD_TEXT_MAX: usize = LOG_FIELD_VALUE_MAX - 3;
+
 /// Fixed size, in bytes, of the record header that precedes the message.
 pub const LOG_RECORD_HEADER_LEN: usize = 8;
 
@@ -312,7 +316,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<LogRecordRef<'_>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_record, encode_record, LOG_FIELDS_MAX, LOG_FIELD_KEY_MAX, LOG_FIELD_VALUE_MAX,
+        decode_record, encode_record, LOG_FIELDS_MAX, LOG_FIELD_KEY_MAX, LOG_FIELD_TEXT_MAX,
         LOG_LEVEL_MAX, LOG_MESSAGE_MAX, LOG_RECORD_HEADER_LEN, LOG_RECORD_MAX,
     };
     use crate::field::FieldValue;
@@ -389,7 +393,7 @@ mod tests {
     fn encode_rejects_fields_past_the_payload_budget() {
         // Within the field *count* but past the byte budget: refused rather
         // than encoded into a record no consumer may copy.
-        let long_bytes = [b'v'; LOG_FIELD_VALUE_MAX - 3];
+        let long_bytes = [b'v'; LOG_FIELD_TEXT_MAX];
         let long = core::str::from_utf8(&long_bytes).expect("ASCII");
         let fields = [("k", FieldValue::Str(long)); LOG_FIELDS_MAX];
         let mut buf = [0u8; LOG_RECORD_MAX * 2];
@@ -397,6 +401,17 @@ mod tests {
             encode_record(&mut buf, 2, 0, "x", &fields),
             Err(Errno::BufferTooSmall | Errno::LengthOutOfRange)
         ));
+    }
+
+    #[test]
+    fn a_text_field_holds_its_longest_text_and_no_more() {
+        let text = [b't'; LOG_FIELD_TEXT_MAX + 1];
+        let text = core::str::from_utf8(&text).expect("ASCII");
+        let mut buf = [0u8; LOG_RECORD_MAX];
+        let mut encoded =
+            |text| encode_record(&mut buf, 2, 0, "x", &[("k", FieldValue::Str(text))]);
+        assert!(encoded(&text[1..]).is_ok());
+        assert_eq!(encoded(text), Err(Errno::LengthOutOfRange));
     }
 
     #[test]

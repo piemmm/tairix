@@ -17,9 +17,9 @@
 //!   help.
 //!
 //! It also binds the physical [`FrameAllocator`] to the shared gauge as
-//! its production [`FreeMemorySource`]: the free-frame count is the
-//! authoritative "how much RAM is left" figure the whole model folds
-//! into bands.
+//! its production [`FreeMemorySource`]: the frames free and promised to
+//! no one are the authoritative "how much RAM is left" figure the whole
+//! model folds into bands.
 
 use tairix_reclaim::{FreeMemorySource, PressureBand};
 
@@ -27,7 +27,7 @@ use crate::frame::{FrameAllocator, PAGE_SIZE};
 
 impl FreeMemorySource for FrameAllocator {
     fn free_bytes(&self) -> usize {
-        self.free_frames().saturating_mul(PAGE_SIZE)
+        self.unpromised_frames().saturating_mul(PAGE_SIZE)
     }
 
     fn total_bytes(&self) -> usize {
@@ -319,5 +319,26 @@ mod tests {
         assert_eq!(after + PAGE_SIZE, before);
         allocator.free(frame).expect("free the frame");
         assert_eq!(FreeMemorySource::free_bytes(&allocator), before);
+    }
+
+    /// A machine whose memory is all promised refuses every request, so it
+    /// reads as short of memory whatever is still untouched.
+    #[test]
+    fn promised_memory_reads_as_spent() {
+        use tairix_reclaim::MemoryPressure;
+
+        let (frames, _) = crate::test_fixture::frame_backing!(PAGE_SIZE as u64, 256);
+        let pressure = MemoryPressure::over(frames);
+        assert_eq!(pressure.sample(), PressureBand::Normal);
+        let spare = frames.free_frames() - frames.reserve_frames();
+        frames
+            .commit(spare as u64)
+            .expect("all the machine can promise");
+        assert_eq!(frames.commit(1), Err(crate::AllocError::OutOfMemory));
+        assert_eq!(pressure.sample(), PressureBand::Critical);
+        assert_eq!(pressure.shortfall(PAGE_SIZE), PAGE_SIZE);
+        frames.uncommit(spare as u64);
+        assert_eq!(pressure.shortfall(spare * PAGE_SIZE), 0);
+        assert_eq!(frames.commit(spare as u64), Ok(()));
     }
 }

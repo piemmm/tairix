@@ -57,6 +57,24 @@ OpUnreachable
 OpFunctionEnd
 ";
 
+/// A function whose module says no lane given `%some` true goes past its
+/// first block.
+const NEVER: &str = "%never_fn = OpTypeFunction %v2uint %bool
+%nine = OpConstant %uint 9
+%ones = OpConstantComposite %v2uint %one %one
+%never = OpFunction %v2uint None %never_fn
+%some = OpFunctionParameter %bool
+%never_entry = OpLabel
+OpSelectionMerge %never_merge None
+OpBranchConditional %some %never_there %never_merge
+%never_there = OpLabel
+OpUnreachable
+%never_merge = OpLabel
+%nines = OpCompositeConstruct %v2uint %nine %nine
+OpReturnValue %nines
+OpFunctionEnd
+";
+
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = parted();
     cases.extend(laid_out());
@@ -132,6 +150,16 @@ fn parted() -> Vec<Case> {
         )
         .lane(&[0], &[1])
         .lane(&[1], &[0]),
+        // In a function a caller waits on, it returns nought to it, and the
+        // caller goes on.
+        Case::new(
+            &[Bool],
+            Ty::V(super::Scalar::U32, 2),
+            "%got = OpFunctionCall %v2uint %never %a\n%r = OpIAdd %v2uint %got %ones",
+        )
+        .decls(NEVER)
+        .lane(&[0], &[10, 10])
+        .lane(&[1], &[1, 1]),
     ]
 }
 

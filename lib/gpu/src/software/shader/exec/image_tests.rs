@@ -93,7 +93,7 @@ fn a_projective_coordinate_s_implicit_derivatives_are_of_the_projected_point() {
         component: Component::Float,
         dst: Reg::varying(9),
     };
-    let (along_x, along_y) = machine.quad_grads(&image, 0, (2, true));
-    assert_eq!(&along_x[..2], &[0.25, 0.0], "from lane 0 to lane 1");
-    assert_eq!(&along_y[..2], &[0.0, 0.25], "from lane 0 to lane 2");
+    let [row, column] = machine.quad_rates(&image, 0, (2, true));
+    assert_eq!(&row[..2], &[0.25, 0.0], "from lane 0 to lane 1");
+    assert_eq!(&column[..2], &[0.0, 0.25], "from lane 0 to lane 2");
 }

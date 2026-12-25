@@ -402,7 +402,10 @@ fn a_clear_value_is_held_as_its_format_holds_it() {
     for (value, format) in [
         (ClearValue::Uint([u32::MAX; 4]), Format::Rgba32Uint),
         (ClearValue::Sint([i32::MIN; 4]), Format::Rgba32Sint),
-        (ClearValue::Float([2.0, -1.0, 0.5, 9.0]), Format::Rgba8Unorm),
+        (
+            ClearValue::Float([2.0, -1.0, 0.5, 9.0]),
+            Format::Rgba16Float,
+        ),
         (
             ClearValue::DepthStencil {
                 depth: 0.5,
@@ -412,6 +415,38 @@ fn a_clear_value_is_held_as_its_format_holds_it() {
         ),
     ] {
         assert_eq!(value.held(format), value, "{format:?} holds it whole");
+    }
+    assert_eq!(
+        ClearValue::Float([2.0, -1.0, 0.5, 9.0]).held(Format::Rgba8Unorm),
+        ClearValue::Float([1.0, 0.0, 128.0 / 255.0, 1.0])
+    );
+}
+
+/// A float a format does not hold is held as the one its texel reads as, so a
+/// clear of what is held leaves the same texel, and holding it again changes
+/// nothing.
+#[test]
+fn a_float_held_leaves_the_texel_the_value_does() {
+    let mut value = 0.0f32;
+    while value < 1.0 {
+        let clear = ClearValue::Float([value, 1.0 - value, value * value, value]);
+        for format in [
+            Format::Rgba8Unorm,
+            Format::Bgra8Unorm,
+            Format::Rgba8UnormSrgb,
+            Format::Rgb10A2Unorm,
+            Format::Rg11B10Float,
+            Format::Rgba16Float,
+        ] {
+            let held = clear.held(format);
+            assert_eq!(
+                held.texel(format, Aspects::COLOR),
+                clear.texel(format, Aspects::COLOR),
+                "{value} in {format:?}"
+            );
+            assert_eq!(held.held(format), held, "{value} in {format:?}");
+        }
+        value += 1.0 / 4093.0;
     }
 }
 

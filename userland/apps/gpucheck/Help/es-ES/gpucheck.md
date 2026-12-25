@@ -35,7 +35,12 @@ la GPU dice ponderar los téxeles. Si la GPU puede dibujar,
 el trabajo dibuja en imágenes formas, puntos y una línea de colores
 conocidos, ocultando lo que queda detrás, omitiendo las formas que están
 de espaldas, mezclando colores y dejando algunos intactos, y reúne
-cuatro muestras de cada píxel en una. También dibuja a partir de una
+cuatro muestras de cada píxel en una.
+Dibuja en una imagen de cada tipo en el que la GPU puede dibujar,
+mezclando colores más allá de lo que cada uno admite, y comprueba las
+demás cosas que puede hacer un programa de dibujo: omitir píxeles, fijar
+su profundidad o cubrir solo parte de uno.
+También dibuja a partir de una
 lista en memoria que nombra la primera copia de una forma que se va a
 dibujar, a lo que una GPU que no pueda hacerlo debe responder
 abandonando el dibujo. A continuación, se pide a una GPU que ejecuta
@@ -52,21 +57,26 @@ esos programas. Una GPU solo queda sujeta a los pasos que dice poder
 ejecutar, por lo que de una que no ejecuta programas se comprueban
 únicamente la copia y el relleno.
 
-La orden imprime una línea por cada GPU, que nombra su nodo de hardware:
-o bien que la GPU coincide, nombrando cualquier paso al que no haya
-quedado sujeta, o bien la primera diferencia encontrada: el trabajo
+Para cada GPU, cuyo nodo de hardware nombra, la orden imprime o bien una
+línea que dice que la GPU coincide, nombrando cualquier paso al que no
+haya quedado sujeta, o bien una línea por cada parte del trabajo que
+difiere, con la primera diferencia encontrada en ella: el trabajo
 rechazado, y en qué paso; un byte que se lee distinto; una respuesta
 distinta al relleno; un valor que un programa gráfico dejó distinto; un
 byte de una imagen que se lee distinto; un valor que se lee distinto de
 una imagen; una muestra entre téxeles más alejada de la del dispositivo
-de software de lo que la GPU dice que puede estar; un byte de un
-dibujo que se lee distinto; una respuesta distinta al dibujo a partir de
-una lista; una respuesta distinta al trabajo más allá de los límites de
-la GPU; o una instrucción, en uno de los pequeños programas, cuya
-respuesta se aleja de la del dispositivo de software más de lo que
-permite su definición.
+de software de lo que la GPU dice que puede estar; un byte de un dibujo
+que se lee distinto; una respuesta distinta al dibujo a partir de una
+lista; una respuesta distinta al trabajo más allá de los límites de la
+GPU; o una instrucción, en uno de los pequeños programas, cuya respuesta
+se aleja de la del dispositivo de software más de lo que permite su
+definición.
 
 `sysinfo gpu` enumera las GPU que comprueba la orden.
+
+Todo lo que dice sobre una GPU, y el motivo si tuvo que detenerse, se
+escribe también en el registro del sistema, desde donde se puede copiar
+el resultado.
 
 Con `--present`, la orden muestra en su lugar una imagen conocida: un
 fondo azul, una franja de colores, una fila de baldosas a cuadros y una

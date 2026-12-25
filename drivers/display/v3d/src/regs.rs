@@ -203,6 +203,12 @@ pub const fn ident(word: u32) -> ((u32, u32), u32) {
     ((word & 0xf, (word >> 4) & 0xf), (word >> 8) & 0xf)
 }
 
+/// The bytes of VPM [`CTL_IDENT1`] states.
+#[must_use]
+pub const fn vpm_bytes(word: u32) -> u32 {
+    (word >> 28) * (8 << 10)
+}
+
 /// The QPUs [`CTL_IDENT1`] states: its slices, each of the QPUs it states.
 #[must_use]
 pub const fn qpus(word: u32) -> u32 {

@@ -597,6 +597,6 @@ fn before_1_4_a_guarded_module_reads_and_writes_as_its_source() {
     ]
     .concat();
     assert_eq!(dispatch_module(&context, module(), &[], &[], 20), expected);
-    let guarded = super::guarded(module());
+    let guarded = super::guarded(&module());
     assert_eq!(dispatch_module(&context, guarded, &[], &[], 20), expected);
 }

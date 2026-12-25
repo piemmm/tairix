@@ -1,0 +1,264 @@
+//! What Vulkan defines for a draw, by the rules alone, which the tests paint
+//! each picture by: what a primitive covers, what a blend leaves, and what a
+//! texel of a format holds.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use tairix_gpu::{Blend, BlendFactor, BlendOp, Format, Rect};
+use tairix_spirv::Component;
+
+/// The four standard sample positions of a pixel.
+pub(super) const STANDARD: [(f32, f32); 4] = [
+    (0.375, 0.125),
+    (0.875, 0.375),
+    (0.125, 0.625),
+    (0.625, 0.875),
+];
+
+pub(super) const CENTRE: (f32, f32) = (0.5, 0.5);
+
+/// Where a fragment of a pixel holding `samples` is tested.
+pub(super) fn positions(samples: u32) -> &'static [(f32, f32)] {
+    if samples > 1 {
+        &STANDARD
+    } else {
+        &[CENTRE]
+    }
+}
+
+/// The pixels of a square of `side` whose point `into` each lies in `rect`: no
+/// point ever lies on one of its edges.
+pub(super) fn covered(side: u16, rect: [f32; 4], into: (f32, f32)) -> Vec<(u16, u16)> {
+    let span = |from: f32, extent: f32, into: f32| {
+        let (from, to) = (from.min(from + extent), from.max(from + extent));
+        (0..side).filter(move |&at| {
+            let at = f32::from(at) + into;
+            assert!(at.to_bits() != from.to_bits() && at.to_bits() != to.to_bits());
+            from < at && at < to
+        })
+    };
+    let [left, top, width, height] = rect;
+    span(top, height, into.1)
+        .flat_map(|y| span(left, width, into.0).map(move |x| (x, y)))
+        .collect()
+}
+
+pub(super) fn inside(area: Rect, (x, y): (u16, u16)) -> bool {
+    let (x, y) = (u32::from(x), u32::from(y));
+    (area.x..area.x + area.width).contains(&x) && (area.y..area.y + area.height).contains(&y)
+}
+
+/// Every pixel of a square of `side`, row by row.
+pub(super) fn every_pixel(side: u16) -> impl Iterator<Item = (u16, u16)> {
+    (0..side).flat_map(move |y| (0..side).map(move |x| (x, y)))
+}
+
+/// A small whole number from nought as an unsigned float of `mantissa` bits
+/// under five of exponent.
+pub(super) fn unsigned_float(value: f32, mantissa: u32) -> u32 {
+    match value.to_bits() {
+        0 => 0,
+        bits => {
+            let (exponent, fraction) = ((bits >> 23) - 112, bits & 0x7f_ffff);
+            assert_eq!(fraction << (9 + mantissa), 0, "{value} is no such float");
+            exponent << mantissa | fraction >> (23 - mantissa)
+        }
+    }
+}
+
+/// What a channel of a format holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Kind {
+    /// Nought to one.
+    Normalised,
+    /// Any float, or one from nought.
+    Float,
+    Unsigned,
+    /// Whole numbers.
+    Whole,
+}
+
+/// How `format` holds its channels: what of, and the bits of each.
+pub(super) fn held(format: Format) -> (Kind, Vec<u32>) {
+    let name = alloc::format!("{format:?}");
+    let bits = match format {
+        Format::Rgb10A2Unorm | Format::Rgb10A2Uint => vec![10, 10, 10, 2],
+        Format::Rg11B10Float => vec![11, 11, 10],
+        _ => {
+            let bytes = format
+                .copy_bytes(format.aspects())
+                .expect("a colour's texel");
+            vec![8 * bytes / format.channels(); format.channels() as usize]
+        }
+    };
+    let kind = if format == Format::Rg11B10Float {
+        Kind::Unsigned
+    } else if name.contains("Unorm") {
+        Kind::Normalised
+    } else if format.component() == Component::Float {
+        Kind::Float
+    } else {
+        Kind::Whole
+    };
+    (kind, bits)
+}
+
+/// `value` as a target of `format` holds it: each channel held to what one of
+/// it may be, and a channel its texels lack as one reads.
+pub(super) fn kept(format: Format, value: [f32; 4]) -> [f32; 4] {
+    let (kind, bits) = held(format);
+    core::array::from_fn(|channel| {
+        if channel >= bits.len() {
+            return if channel == 3 { 1.0 } else { 0.0 };
+        }
+        match kind {
+            Kind::Normalised => value[channel].clamp(0.0, 1.0),
+            Kind::Unsigned => value[channel].max(0.0),
+            Kind::Float | Kind::Whole => value[channel],
+        }
+    })
+}
+
+/// The bytes of a texel of `format` holding `value` exactly.
+pub(super) fn texel(format: Format, value: [f32; 4]) -> Vec<u8> {
+    let (kind, bits) = held(format);
+    let blue_first = alloc::format!("{format:?}").starts_with("Bgra");
+    let mut word = 0u128;
+    let mut at = 0;
+    for (channel, &bits) in bits.iter().enumerate() {
+        let value = value[if blue_first && channel < 3 {
+            2 - channel
+        } else {
+            channel
+        }];
+        assert!(
+            value.to_bits() != (-0.0f32).to_bits(),
+            "{format:?} given a nought below nought"
+        );
+        let most = u32::MAX >> (32 - bits);
+        let code = match kind {
+            Kind::Normalised => {
+                assert!(value.to_bits() == 0 || value.to_bits() == 1.0f32.to_bits());
+                if value > 0.5 {
+                    most
+                } else {
+                    0
+                }
+            }
+            Kind::Unsigned => unsigned_float(value, bits - 5),
+            Kind::Float if bits == 16 => {
+                u32::from(value < 0.0) << 15 | unsigned_float(value.abs(), 10)
+            }
+            Kind::Float => value.to_bits(),
+            Kind::Whole => whole(format.component(), value) & most,
+        };
+        word |= u128::from(code) << at;
+        at += bits;
+    }
+    word.to_le_bytes()[..at as usize / 8].to_vec()
+}
+
+/// The word a channel of `component` holding `value` is read as.
+pub(super) fn word(component: Component, value: f32) -> u32 {
+    if component == Component::Float {
+        value.to_bits()
+    } else {
+        whole(component, value)
+    }
+}
+
+/// `value`, a whole number, as a word of `component`.
+fn whole(component: Component, value: f32) -> u32 {
+    assert!(value.fract() == 0.0 && value.abs() < 1024.0);
+    let mut number = 0i32;
+    while f64::from(number) < f64::from(value.abs()) {
+        number += 1;
+    }
+    let number = if value < 0.0 { -number } else { number };
+    assert!(component == Component::Sint || number >= 0);
+    number.cast_unsigned()
+}
+
+/// What a blend might be misread to do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Misread {
+    /// A colour, and one read as blended by, not held to what a normalised
+    /// target holds before they are blended.
+    Unheld,
+    /// The constant not held so.
+    Constant,
+    /// An alpha the target lacks read as nought.
+    Lacking,
+    /// What a blend leaves not held to what the target holds until every draw
+    /// is done.
+    Late,
+}
+
+/// What `blend` leaves of `source` over `below` in a target of `format`, by
+/// `constant`, misread as `misread` where it is.
+pub(super) fn blended(
+    format: Format,
+    blend: Blend,
+    (source, below, constant): ([f32; 4], [f32; 4], [f32; 4]),
+    misread: Option<Misread>,
+) -> [f32; 4] {
+    let (kind, bits) = held(format);
+    let within = |value: [f32; 4], unless| {
+        if kind == Kind::Normalised && misread != Some(unless) {
+            value.map(|channel| channel.clamp(0.0, 1.0))
+        } else {
+            value
+        }
+    };
+    let source = within(source, Misread::Unheld);
+    let constant = within(constant, Misread::Constant);
+    let mut below = below;
+    if bits.len() < 4 {
+        below[3] = if misread == Some(Misread::Lacking) {
+            0.0
+        } else {
+            1.0
+        };
+    }
+    let left = core::array::from_fn(|channel| {
+        use BlendFactor as F;
+        let by = |factor| match factor {
+            F::Zero => 0.0,
+            F::One => 1.0,
+            F::SourceColor => source[channel],
+            F::OneMinusSourceColor => 1.0 - source[channel],
+            F::DestinationColor => below[channel],
+            F::OneMinusDestinationColor => 1.0 - below[channel],
+            F::SourceAlpha => source[3],
+            F::OneMinusSourceAlpha => 1.0 - source[3],
+            F::DestinationAlpha => below[3],
+            F::OneMinusDestinationAlpha => 1.0 - below[3],
+            F::ConstantColor => constant[channel],
+            F::OneMinusConstantColor => 1.0 - constant[channel],
+            F::ConstantAlpha => constant[3],
+            F::OneMinusConstantAlpha => 1.0 - constant[3],
+            F::SourceAlphaSaturate if channel == 3 => 1.0,
+            F::SourceAlphaSaturate => source[3].min(1.0 - below[3]),
+            _ => panic!("a second source"),
+        };
+        let (from, op, onto) = if channel == 3 {
+            (blend.source_alpha, blend.alpha, blend.destination_alpha)
+        } else {
+            (blend.source_color, blend.color, blend.destination_color)
+        };
+        let (over, under) = (source[channel], below[channel]);
+        match op {
+            BlendOp::Add => over * by(from) + under * by(onto),
+            BlendOp::Subtract => over * by(from) - under * by(onto),
+            BlendOp::ReverseSubtract => under * by(onto) - over * by(from),
+            BlendOp::Min => over.min(under),
+            BlendOp::Max => over.max(under),
+        }
+    });
+    if misread == Some(Misread::Late) {
+        left
+    } else {
+        kept(format, left)
+    }
+}

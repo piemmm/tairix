@@ -1,7 +1,8 @@
 //! An image read at its edges: a fetch moved by its offset, a projective
 //! coordinate longer than its view needs, the border colour of a format of
 //! fewer channels or of a stencil, a depth reference past a normalized
-//! format's range, and a cube's level of detail from its gradients.
+//! format's range, a cube's level of detail from its gradients, and what an
+//! anisotropic sample averages.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -448,6 +449,125 @@ fn a_cube_s_level_of_detail_follows_its_gradients_across_the_face() {
         "half a unit across the +X face is a quarter of it, 16 of 64 texels: \
          level 4 along s and along t; along the major axis it does not move"
     );
+}
+
+const STRIPED_DECLS: &str = r"%flat_t = OpTypeImage %float 2D 0 0 0 1 Unknown
+%flat_si = OpTypeSampledImage %flat_t
+%flat_ptr = OpTypePointer UniformConstant %flat_si
+%flat = OpVariable %flat_ptr UniformConstant
+%plain = OpVariable %flat_ptr UniformConstant
+%cube_t = OpTypeImage %float Cube 0 0 0 1 Unknown
+%cube_si = OpTypeSampledImage %cube_t
+%cube_ptr = OpTypePointer UniformConstant %cube_si
+%cube = OpVariable %cube_ptr UniformConstant
+%f1 = OpConstant %float 1.0
+%column8 = OpConstant %float 0.1328125
+%eight = OpConstant %float 0.125
+%texel = OpConstant %float 0.015625
+%at = OpConstantComposite %v2float %column8 %column8
+%long = OpConstantComposite %v2float %eight %fzero
+%short = OpConstantComposite %v2float %fzero %texel
+%z = OpConstant %float 0.734375
+%dz = OpConstant %float -0.25
+%dy = OpConstant %float -0.03125
+%direction = OpConstantComposite %v3float %f1 %fzero %z
+%around = OpConstantComposite %v3float %fzero %fzero %dz
+%under = OpConstantComposite %v3float %fzero %dy %fzero";
+
+/// Alternate columns of nought and one, each sample at the middle of a column
+/// of nought and eight texels long by one: an anisotropic sampler averages
+/// eight places along it, whichever way it lies, on a cube's face as on a
+/// plane; one that is not reads the column alone.
+#[test]
+fn an_anisotropic_sample_averages_along_its_longer_side() {
+    let (device, _) = device();
+    let context = context(&device);
+    let desc = ImageDesc {
+        extent: Extent3d {
+            width: 64,
+            height: 64,
+            depth: 1,
+        },
+        array_layers: 6,
+        ..square(Format::Rgba8Unorm, ImageUsage::SAMPLED, 1)
+    };
+    let (_memory, picture) = filled(&context, &desc, Aspects::COLOR, |_, _, x, _| {
+        if x % 2 == 1 {
+            u32::MAX
+        } else {
+            0
+        }
+    });
+    let seen = |dimension, layers| {
+        view(
+            &context,
+            &picture,
+            &ImageViewDesc {
+                format: Format::Rgba8Unorm,
+                dimension,
+                range: ImageRange {
+                    aspects: Aspects::COLOR,
+                    base_level: 0,
+                    levels: 1,
+                    base_layer: 0,
+                    layers,
+                },
+            },
+        )
+    };
+    let (flat, cube) = (seen(ViewDimension::D2, 1), seen(ViewDimension::Cube, 6));
+    let sampler = |max_anisotropy| {
+        context
+            .create_sampler(&SamplerDesc {
+                max_anisotropy,
+                ..SamplerDesc::LINEAR
+            })
+            .expect("a sampler")
+    };
+    let (stretched, plain) = (sampler(8), sampler(1));
+    let mut body = String::from(
+        "%f = OpLoad %flat_si %flat\n%p = OpLoad %flat_si %plain\n%c = OpLoad %cube_si %cube\n%a = OpImageSampleExplicitLod %v4float %f %at Grad %long %short\n%b = OpImageSampleExplicitLod %v4float %f %at Grad %short %long\n%d = OpImageSampleExplicitLod %v4float %c %direction Grad %around %under\n%g = OpImageSampleExplicitLod %v4float %p %at Grad %long %short\n",
+    );
+    floats_out(&mut body, &[("%a", 0), ("%b", 0), ("%d", 0), ("%g", 0)]);
+    let text = module(
+        "%flat %cube %plain",
+        "OpDecorate %flat DescriptorSet 0\nOpDecorate %flat Binding 1\nOpDecorate %cube DescriptorSet 0\nOpDecorate %cube Binding 2\nOpDecorate %plain DescriptorSet 0\nOpDecorate %plain Binding 3",
+        STRIPED_DECLS,
+        &body,
+        1,
+    );
+    let plane = shape(Component::Float, ImageFormat::UNKNOWN, false);
+    let kind = |shape| {
+        DescriptorType::CombinedImageSampler(shape, SampleType::Float, SamplerType::Filtering)
+    };
+    let faces = ImageShape {
+        dim: Dim::CUBE,
+        ..plane
+    };
+    let bound = |shape, view, sampler| {
+        Bound(
+            kind(shape),
+            alloc::vec![Resource::ImageSampler(view, sampler)],
+        )
+    };
+    let out = dispatch(
+        &context,
+        &text,
+        &[
+            bound(plane, &flat, &stretched),
+            bound(faces, &cube, &stretched),
+            bound(plane, &flat, &plain),
+        ],
+        &[],
+        4,
+    );
+    // Its places lie eight ninths of a texel apart, in ninths past a column's
+    // middle 1, 2, 3 and 4 either way of it.
+    let expected = [5.0 / 9.0, 5.0 / 9.0, 5.0 / 9.0, 0.0f32];
+    for (k, (&got, want)) in out.iter().zip(expected).enumerate() {
+        let got = f32::from_bits(got);
+        assert!((got - want).abs() < 1.0e-6, "sample {k}: {got}, not {want}");
+    }
 }
 
 const EDGE_DECLS: &str = r"%cube_t = OpTypeImage %float Cube 0 0 0 1 Unknown

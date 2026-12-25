@@ -44,20 +44,22 @@
 //! how every consumer of the gauge reads it).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use tairix_abi::sysinfo::{CacheLedgerOrigin, CacheLedgerRecord, RamzipStats};
 use tairix_abi::Errno;
 use tairix_reclaim::{
-    BandObserver, CacheLedger, FreeMemorySource, MemoryPressure, PinnedLedger, PressureBand,
-    ReclaimClass, ReclaimClassStats,
+    BandObserver, CacheBudget, CacheLedger, FreeMemorySource, MemoryPressure, PinnedLedger,
+    PressureBand, ReclaimClass, ReclaimClassStats,
 };
 use tairix_sync::RwLock;
 
+use crate::reclaim::CacheCell;
+
 /// Turns a published band change into a deferred wake of every task
-/// parked on a system-notice wait-set member.
+/// parked on a system-notice wait-set member, and of the reclaimer.
 ///
 /// The band *is* the memory-pressure topic's generation, so there is nothing
 /// to store: the wake alone is what a subscriber needs, and it then reads the
@@ -72,8 +74,10 @@ struct PressureBandWake;
 
 impl BandObserver for PressureBandWake {
     fn band_changed(&self, band: PressureBand) {
-        let _ = band;
         crate::waitq::notice_wake(tairix_abi::NoticeTopic::MemoryPressure);
+        if band > PressureBand::Normal {
+            crate::waitq::RECLAIM_WAITQ.request_wake();
+        }
     }
 }
 
@@ -110,6 +114,13 @@ pub fn cache_backing_bytes() -> usize {
     }
 }
 
+/// The budget one kernel cache grows within, cut from the discovered RAM
+/// ([`cache_backing_bytes`]).
+#[must_use]
+pub fn cache_budget() -> CacheBudget {
+    CacheBudget::from_backing(cache_backing_bytes())
+}
+
 /// A live `ramzip` tier's stats feed.
 ///
 /// The production source ([`install_global_ramzip_stats`]) reads the one
@@ -134,17 +145,18 @@ pub struct MemStats {
     /// volume caches, the launch cache, and the export) so band
     /// hysteresis and transition counters have a single history.
     pressure: RwLock<Option<&'static MemoryPressure>>,
-    /// Every registered live cache's identity plus a shared handle to its
-    /// ledger. Growable (one per mounted volume or attached device cache
+    /// Every registered live cache's pools: each one's identity, a shared
+    /// handle to its ledger, and the cell its entries are taken back
+    /// through. Growable (one per mounted volume or attached device cache
     /// plus the boot singletons), never a fixed ceiling. A torn-down
     /// cache's books stay readable until the next registration, which
     /// drops them, so a volume attached and detached over and over cannot
     /// grow the list. Registration order is preserved, so
     /// [`Self::cache_ledger_records`] pages a stable list.
-    ledgers: RwLock<Vec<Registered<CacheLedger>>>,
+    pools: RwLock<Vec<Registered<Pool>>>,
     /// Every registered **pinned** pool: memory the reclaim model
     /// measures but can never take (a mounted volume's unwritten blocks).
-    /// Held apart from [`Self::ledgers`] because it must never reach
+    /// Held apart from [`Self::pools`] because it must never reach
     /// [`Self::reclaim_class_stats`] — a reclaim decision that counted
     /// unwritable-away bytes as reclaimable headroom would stall reclaim
     /// waiting for memory nothing can free. Growable, registration order
@@ -168,58 +180,78 @@ fn measured(record: Result<CacheLedgerRecord, Errno>) -> Option<CacheLedgerRecor
     Some(record)
 }
 
-/// A registered ledger and the order it was registered in, which the paged
+/// What was registered and the order it was registered in, which the paged
 /// list keeps.
-struct Registered<L> {
+struct Registered<T> {
     seq: u64,
-    ledger: L,
+    entry: T,
 }
 
-/// Drop every ledger whose cache is gone: one whose books nothing but this
-/// list's own ledgers still holds. `books` names a ledger's shared books
+/// A pool of a reclaimable cache: its books, the budget the pressure band's
+/// targets are cut from, and the cell its entries lie in.
+struct Pool {
+    ledger: CacheLedger,
+    budget: CacheBudget,
+    cell: Weak<CacheCell>,
+}
+
+/// A live cache's pool as reclaim reaches it ([`MemStats::pool_after`]).
+pub(crate) struct ReachedPool {
+    /// Its number in the registry.
+    pub(crate) seq: u64,
+    /// The bytes it holds.
+    pub(crate) bytes: usize,
+    /// The bounds it grows and shrinks within.
+    pub(crate) budget: CacheBudget,
+    /// Where its entries lie.
+    pub(crate) cell: Arc<CacheCell>,
+}
+
+/// Drop every pool whose cache is gone: one whose books nothing but this
+/// list's own entries still holds. `books` names an entry's shared books
 /// and how many hold them; pools of one cache share one set.
 ///
-/// Sorted in place by books, so a set's ledgers lie together and are counted
+/// Sorted in place by books, so a set's pools lie together and are counted
 /// in one pass, then back into registration order: O(n log n), with nothing
 /// the heap could refuse.
-fn retain_live<L>(ledgers: &mut Vec<Registered<L>>, books: impl Fn(&L) -> (*const (), usize)) {
-    ledgers.sort_unstable_by_key(|held| (books(&held.ledger).0, held.seq));
+fn retain_live<T>(listed: &mut Vec<Registered<T>>, books: impl Fn(&T) -> (*const (), usize)) {
+    listed.sort_unstable_by_key(|held| (books(&held.entry).0, held.seq));
     let (mut kept, mut at) = (0, 0);
-    while let Some(first) = ledgers.get(at) {
-        let (shared, holders) = books(&first.ledger);
-        let listed = ledgers[at..]
+    while let Some(first) = listed.get(at) {
+        let (shared, holders) = books(&first.entry);
+        let alike = listed[at..]
             .iter()
-            .take_while(|held| books(&held.ledger).0 == shared)
+            .take_while(|held| books(&held.entry).0 == shared)
             .count();
-        // Dropping a ledger lowers its books' holders and their listing
+        // Dropping an entry lowers its books' holders and their listing
         // alike, so a set this list alone holds stays at its listing.
-        if holders > listed {
-            for offset in 0..listed {
-                ledgers.swap(kept + offset, at + offset);
+        if holders > alike {
+            for offset in 0..alike {
+                listed.swap(kept + offset, at + offset);
             }
-            kept += listed;
+            kept += alike;
         }
-        at += listed;
+        at += alike;
     }
-    ledgers.truncate(kept);
-    ledgers.sort_unstable_by_key(|held| held.seq);
+    listed.truncate(kept);
+    listed.sort_unstable_by_key(|held| held.seq);
 }
 
-/// Register `ledger` after the live ones in `ledgers`, the gone dropped
+/// Register `entry` after the live ones in `listed`, the gone dropped
 /// first.
 ///
 /// # Errors
 ///
 /// [`Errno::OutOfMemory`] when the heap has no room to list it; nothing is
 /// registered.
-fn register<L>(
-    ledgers: &mut Vec<Registered<L>>,
-    ledger: L,
-    books: impl Fn(&L) -> (*const (), usize),
+fn register<T>(
+    listed: &mut Vec<Registered<T>>,
+    entry: T,
+    books: impl Fn(&T) -> (*const (), usize),
 ) -> Result<(), Errno> {
-    retain_live(ledgers, books);
-    let seq = ledgers.last().map_or(0, |last| last.seq.saturating_add(1));
-    if tairix_util::fallible::push(ledgers, Registered { seq, ledger }) {
+    retain_live(listed, books);
+    let seq = listed.last().map_or(0, |last| last.seq.saturating_add(1));
+    if tairix_util::fallible::push(listed, Registered { seq, entry }) {
         Ok(())
     } else {
         Err(Errno::OutOfMemory)
@@ -232,7 +264,7 @@ impl MemStats {
     pub const fn new() -> Self {
         Self {
             pressure: RwLock::new(None),
-            ledgers: RwLock::new(Vec::new()),
+            pools: RwLock::new(Vec::new()),
             pinned: RwLock::new(Vec::new()),
             ramzip: RwLock::new(None),
         }
@@ -320,25 +352,80 @@ impl MemStats {
             .unwrap_or(usize::MAX)
     }
 
-    /// Register a live cache's ledger for the reclaim and per-cache
+    /// Register a pool of a live cache bounded by `budget`, whose entries lie
+    /// in `cell`: for reclaim to take back, and for the reclaim and per-cache
     /// exports.
     ///
     /// Called by the production construction sites (a mounted volume's
     /// filesystem cache, the block/transform caches, the launch cache);
     /// unit-test caches simply never register. A site refuses its cache when
-    /// this refuses: an unlisted cache would spend memory the reclaim
-    /// decision cannot see, since [`Self::ramzip_reclaimable_residue`] reads
-    /// only the listed ledgers.
+    /// this refuses: an unlisted cache would spend memory no reclaim decision
+    /// sees and nothing could take back.
     ///
     /// # Errors
     ///
     /// [`Errno::OutOfMemory`] when the heap has no room to list it; nothing is
     /// registered.
-    pub fn register_ledger(&self, ledger: CacheLedger) -> Result<(), Errno> {
-        register(&mut self.ledgers.write(), ledger, |held| {
-            let books = held.accounting();
+    pub fn register_cache(
+        &self,
+        ledger: CacheLedger,
+        budget: CacheBudget,
+        cell: &Arc<CacheCell>,
+    ) -> Result<(), Errno> {
+        let pool = Pool {
+            ledger,
+            budget,
+            cell: Arc::downgrade(cell),
+        };
+        register(&mut self.pools.write(), pool, |held| {
+            let books = held.ledger.accounting();
             (Arc::as_ptr(books).cast(), Arc::strong_count(books))
         })
+    }
+
+    /// The live pool of `class` registered next after the one numbered
+    /// `after`, or the first of them. A walk by number, so the registry is
+    /// held for a step of it and never while a cell is.
+    pub(crate) fn pool_after(
+        &self,
+        class: ReclaimClass,
+        after: Option<u64>,
+    ) -> Option<ReachedPool> {
+        let pools = self.pools.read();
+        let from = after.map_or(0, |after| pools.partition_point(|held| held.seq <= after));
+        pools
+            .get(from..)?
+            .iter()
+            .filter(|held| held.entry.ledger.class() == class)
+            .find_map(|held| {
+                Some(ReachedPool {
+                    seq: held.seq,
+                    bytes: held.entry.ledger.accounting().class_bytes(class),
+                    budget: held.entry.budget,
+                    cell: held.entry.cell.upgrade()?,
+                })
+            })
+    }
+
+    /// The bytes every live pool of `class` holds between them.
+    pub(crate) fn class_bytes(&self, class: ReclaimClass) -> usize {
+        self.pool_bytes(|of| of == class)
+    }
+
+    /// The bytes that could be taken back: what every registered pool holds.
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        self.pool_bytes(|_| true)
+    }
+
+    fn pool_bytes(&self, counted: impl Fn(ReclaimClass) -> bool) -> usize {
+        self.pools
+            .read()
+            .iter()
+            .map(|held| &held.entry.ledger)
+            .filter(|ledger| counted(ledger.class()))
+            .fold(0, |sum, ledger| {
+                sum.saturating_add(ledger.accounting().class_bytes(ledger.class()))
+            })
     }
 
     /// Install the live `ramzip` tier's stats feed. First install wins.
@@ -377,9 +464,9 @@ impl MemStats {
     /// yet — never an error a gated client would mistake for a refusal.
     #[must_use]
     pub fn reclaim_class_stats(&self, class: ReclaimClass) -> ReclaimClassStats {
-        let ledgers = self.ledgers.read();
+        let pools = self.pools.read();
         let mut total = ReclaimClassStats::default();
-        let listed = ledgers.iter().map(|held| &held.ledger);
+        let listed = pools.iter().map(|held| &held.entry.ledger);
         for ledger in listed.filter(|ledger| ledger.class() == class) {
             let stats = ledger.accounting().class_stats(class);
             total.payload_bytes = total.payload_bytes.saturating_add(stats.payload_bytes);
@@ -439,14 +526,14 @@ impl MemStats {
         // taking both at once would create a lock order for no reason. Each
         // list is reserved whole first, so no record grows the buffer.
         {
-            let ledgers = self.ledgers.read();
+            let pools = self.pools.read();
             records
-                .try_reserve(ledgers.len())
+                .try_reserve(pools.len())
                 .map_err(|_| Errno::OutOfMemory)?;
             records.extend(
-                ledgers
+                pools
                     .iter()
-                    .filter_map(|held| measured(held.ledger.to_record())),
+                    .filter_map(|held| measured(held.entry.ledger.to_record())),
             );
         }
         {
@@ -457,7 +544,7 @@ impl MemStats {
             records.extend(
                 pinned
                     .iter()
-                    .filter_map(|held| measured(held.ledger.to_record())),
+                    .filter_map(|held| measured(held.entry.to_record())),
             );
         }
         Ok(records)
@@ -526,6 +613,21 @@ mod tests {
         }
     }
 
+    /// The budget of a cache whose bounds no test looks at.
+    const BUDGET: CacheBudget = CacheBudget::from_ceiling(1 << 20);
+
+    /// A cell for books registered on their own, holding nothing.
+    fn bare_cell() -> Arc<CacheCell> {
+        struct Bare(CacheAccounting);
+        impl crate::reclaim::Reclaim for Bare {
+            fn books(&self) -> &CacheAccounting {
+                &self.0
+            }
+            fn shrink_to(&mut self, _class: ReclaimClass, _target: usize) {}
+        }
+        Arc::new(crate::SleepLock::new(Bare(CacheAccounting::new())))
+    }
+
     fn leaked_fake() -> &'static Fake {
         crate::forever(Box::new(Fake {
             free: AtomicUsize::new(1 << 30),
@@ -550,14 +652,26 @@ mod tests {
         // One cache, two pools over one set of books, as a volume cache has.
         let detached = Arc::new(CacheAccounting::new());
         stats
-            .register_ledger(CacheLedger::new("a", owner, class, Arc::clone(&detached)))
+            .register_cache(
+                CacheLedger::new("a", owner, class, Arc::clone(&detached)),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         stats
-            .register_ledger(CacheLedger::new("b", owner, class, Arc::clone(&detached)))
+            .register_cache(
+                CacheLedger::new("b", owner, class, Arc::clone(&detached)),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         let live = Arc::new(CacheAccounting::new());
         stats
-            .register_ledger(CacheLedger::new("c", owner, class, Arc::clone(&live)))
+            .register_cache(
+                CacheLedger::new("c", owner, class, Arc::clone(&live)),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         assert_eq!(
             stats.cache_ledger_records().expect("records").len(),
@@ -567,7 +681,11 @@ mod tests {
         drop(detached);
         let next = Arc::new(CacheAccounting::new());
         stats
-            .register_ledger(CacheLedger::new("d", owner, class, Arc::clone(&next)))
+            .register_cache(
+                CacheLedger::new("d", owner, class, Arc::clone(&next)),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         let records = stats.cache_ledger_records().expect("records");
         let labels: Vec<&str> = records.iter().map(CacheLedgerRecord::label).collect();
@@ -597,12 +715,20 @@ mod tests {
         ];
         for (label, books) in pools {
             stats
-                .register_ledger(CacheLedger::new(label, owner, class, Arc::clone(books)))
+                .register_cache(
+                    CacheLedger::new(label, owner, class, Arc::clone(books)),
+                    BUDGET,
+                    &bare_cell(),
+                )
                 .expect("registers");
         }
         drop(gone);
         stats
-            .register_ledger(CacheLedger::new("d", owner, class, Arc::clone(&last)))
+            .register_cache(
+                CacheLedger::new("d", owner, class, Arc::clone(&last)),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         let records = stats.cache_ledger_records().expect("records");
         let labels: Vec<&str> = records.iter().map(CacheLedgerRecord::label).collect();
@@ -623,9 +749,14 @@ mod tests {
         let class = ReclaimClass::CleanFileData;
         let owner = ReclaimOwner::KernelSubsystem("mem");
         let books = Arc::new(CacheAccounting::new());
+        let cell = bare_cell();
         let pool = Arc::new(PinnedAccounting::new());
         let cache = crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || {
-            stats.register_ledger(CacheLedger::new("listed", owner, class, Arc::clone(&books)))
+            stats.register_cache(
+                CacheLedger::new("listed", owner, class, Arc::clone(&books)),
+                BUDGET,
+                &cell,
+            )
         });
         let pinned = crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || {
             stats.register_pinned_ledger(PinnedLedger::new("pinned", owner, Arc::clone(&pool)))
@@ -653,20 +784,28 @@ mod tests {
         let a = Arc::new(CacheAccounting::new());
         let b = Arc::new(CacheAccounting::new());
         stats
-            .register_ledger(CacheLedger::new(
-                "cache-a",
-                ReclaimOwner::KernelSubsystem("mem"),
-                class,
-                a.clone(),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "cache-a",
+                    ReclaimOwner::KernelSubsystem("mem"),
+                    class,
+                    a.clone(),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         stats
-            .register_ledger(CacheLedger::new(
-                "cache-b",
-                ReclaimOwner::KernelSubsystem("mem"),
-                class,
-                b.clone(),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "cache-b",
+                    ReclaimOwner::KernelSubsystem("mem"),
+                    class,
+                    b.clone(),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
 
         a.charge(class, 4096, 64).expect("charges");
@@ -715,7 +854,11 @@ mod tests {
         let accounting = Arc::new(CacheAccounting::new());
         for (label, class, payload, metadata) in pools {
             shared
-                .register_ledger(CacheLedger::new(label, owner, class, accounting.clone()))
+                .register_cache(
+                    CacheLedger::new(label, owner, class, accounting.clone()),
+                    BUDGET,
+                    &bare_cell(),
+                )
                 .expect("registers");
             charge(&accounting, class, payload, metadata);
         }
@@ -728,7 +871,11 @@ mod tests {
             let own = Arc::new(CacheAccounting::new());
             charge(&own, class, payload, metadata);
             separate
-                .register_ledger(CacheLedger::new(label, owner, class, Arc::clone(&own)))
+                .register_cache(
+                    CacheLedger::new(label, owner, class, Arc::clone(&own)),
+                    BUDGET,
+                    &bare_cell(),
+                )
                 .expect("registers");
             caches.push(own);
         }
@@ -775,24 +922,32 @@ mod tests {
             .charge(ReclaimClass::DisposableUi, 4096, 64)
             .expect("charges");
         stats
-            .register_ledger(CacheLedger::new(
-                "wm.cursor",
-                ReclaimOwner::DesktopSession { seat: 1 },
-                ReclaimClass::DisposableUi,
-                Arc::clone(&first),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "wm.cursor",
+                    ReclaimOwner::DesktopSession { seat: 1 },
+                    ReclaimClass::DisposableUi,
+                    Arc::clone(&first),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         let second = Arc::new(CacheAccounting::new());
         second
             .charge(ReclaimClass::CleanFileData, 1024, 32)
             .expect("charges");
         stats
-            .register_ledger(CacheLedger::new(
-                "arxfs.clean",
-                ReclaimOwner::FilesystemVolume { volume: 3 },
-                ReclaimClass::CleanFileData,
-                Arc::clone(&second),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "arxfs.clean",
+                    ReclaimOwner::FilesystemVolume { volume: 3 },
+                    ReclaimClass::CleanFileData,
+                    Arc::clone(&second),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
 
         let records = stats.cache_ledger_records().expect("records");
@@ -825,12 +980,16 @@ mod tests {
         let stats = MemStats::new();
         let owner = ReclaimOwner::KernelSubsystem("mem");
         stats
-            .register_ledger(CacheLedger::new(
-                "clean",
-                owner,
-                ReclaimClass::CleanFileData,
-                Arc::new(CacheAccounting::new()),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "clean",
+                    owner,
+                    ReclaimClass::CleanFileData,
+                    Arc::new(CacheAccounting::new()),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         stats
             .register_pinned_ledger(PinnedLedger::new(
@@ -855,12 +1014,16 @@ mod tests {
             .charge(ReclaimClass::CleanFileData, 1024, 32)
             .expect("a fresh ledger accepts a charge");
         stats
-            .register_ledger(CacheLedger::new(
-                "arxfs.clean",
-                ReclaimOwner::FilesystemVolume { volume: 3 },
-                ReclaimClass::CleanFileData,
-                clean,
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "arxfs.clean",
+                    ReclaimOwner::FilesystemVolume { volume: 3 },
+                    ReclaimClass::CleanFileData,
+                    clean,
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         let pinned = Arc::new(PinnedAccounting::new());
         pinned.set(1 << 20, 512);
@@ -899,20 +1062,28 @@ mod tests {
         // query must still answer with every other registered row rather
         // than failing the whole page over one defective cache.
         stats
-            .register_ledger(CacheLedger::new(
-                "broken\u{1b}[2Jlabel",
-                ReclaimOwner::KernelSubsystem("mem"),
-                ReclaimClass::DisposableUi,
-                Arc::new(CacheAccounting::new()),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "broken\u{1b}[2Jlabel",
+                    ReclaimOwner::KernelSubsystem("mem"),
+                    ReclaimClass::DisposableUi,
+                    Arc::new(CacheAccounting::new()),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
         stats
-            .register_ledger(CacheLedger::new(
-                "good-cache",
-                ReclaimOwner::KernelSubsystem("mem"),
-                ReclaimClass::DisposableUi,
-                Arc::new(CacheAccounting::new()),
-            ))
+            .register_cache(
+                CacheLedger::new(
+                    "good-cache",
+                    ReclaimOwner::KernelSubsystem("mem"),
+                    ReclaimClass::DisposableUi,
+                    Arc::new(CacheAccounting::new()),
+                ),
+                BUDGET,
+                &bare_cell(),
+            )
             .expect("registers");
 
         let records = stats.cache_ledger_records().expect("records");
@@ -948,12 +1119,16 @@ mod tests {
             ReclaimClass::DisposableUi,
         ] {
             stats
-                .register_ledger(CacheLedger::new(
-                    "test-cache",
-                    ReclaimOwner::KernelSubsystem("mem"),
-                    class,
-                    ledger.clone(),
-                ))
+                .register_cache(
+                    CacheLedger::new(
+                        "test-cache",
+                        ReclaimOwner::KernelSubsystem("mem"),
+                        class,
+                        ledger.clone(),
+                    ),
+                    BUDGET,
+                    &bare_cell(),
+                )
                 .expect("registers");
         }
         // Clean file data and transform cache both count, payload+metadata.

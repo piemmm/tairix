@@ -3,6 +3,8 @@
 //! uniform stream and its push constants' copy carved where the GPU only
 //! reads, its workgroup memory and scratch where it writes, and the entries
 //! of the stream each dispatch, and each job of one, writes before it runs.
+//! What a render pipeline makes of its stages alike — their compiling, and
+//! what a run's descriptors and push constants give a program — is here too.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -12,21 +14,23 @@ use core::mem::size_of;
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_gpu::{Error, Keep, Loss, PipelineStage, SetResource, Sets};
-use tairix_sandbox::{SandboxError, WorkerEnd};
+use tairix_log::Sink;
+use tairix_sandbox::{Launcher, ParserSandbox, SandboxError, WorkerEnd};
 
 use crate::admit::Layout;
 use crate::backend::{error, Held, V3d, V3dContext};
 use crate::compile::Refusal;
-use crate::csd::{count_config, program_config, Packing, Slab};
+use crate::csd::{count_config, Packing, Slab};
 use crate::image::ViewWords;
 use crate::info::LINE_BYTES;
 use crate::platform::{Carve, Platform};
 use crate::program::{
-    invocations, Axis, Binding, Program, Record, RecordKind, Threads, Uniform, ViewField,
-    MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES, PREFETCH_BYTES, RECORD_BYTES, THREAD_SLOTS,
+    invocations, Axis, Binding, Program, ProgramWord, Record, RecordKind, Setting, Threads,
+    Uniform, MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES, PREFETCH_BYTES, RECORD_BYTES,
+    STREAM_PREFETCH_BYTES, THREAD_SLOTS,
 };
 use crate::service::{self, CompileFailure, Request};
-use crate::texture::{sampler_word, texture_word};
+use crate::texture::{sampler_word, texture_word, StateWords, STATE_WORDS};
 use crate::transfer::{arena_address, DISCARD_OFFSET};
 
 /// A compute pipeline: its program, uniform stream and push constants' copy
@@ -38,9 +42,7 @@ pub struct V3dCompute<P: Platform> {
     /// where it takes neither.
     held: Held<P>,
     laid: Laid,
-    /// Each of the program's bindings: the bind set holding it, and the
-    /// first of its descriptors there.
-    slots: Vec<(usize, usize)>,
+    slots: Slots,
 }
 
 impl<P: Platform> fmt::Debug for V3dCompute<P> {
@@ -96,16 +98,20 @@ pub(crate) trait Descriptors {
     fn view(&self, binding: u32, element: u32) -> Option<ViewWords>;
 
     /// The state of `kind` a descriptor holds.
-    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<[u32; 6]>;
+    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<StateWords>;
 
     /// Whether a sampler descriptor's coordinates count texels.
     fn unnormalized(&self, binding: u32, element: u32) -> Option<bool>;
 }
 
-/// A dispatch's bind sets, as the program's bindings find them.
-struct Bound<'s, P: Platform> {
-    sets: Sets<'s, V3d<P>>,
-    slots: &'s [(usize, usize)],
+/// Where a program's bindings lie in the sets bound for it: each one's set,
+/// and the first of its descriptors there.
+pub(crate) type Slots = Vec<(usize, usize)>;
+
+/// What a dispatch or draw binds, as its program's bindings find it.
+pub(crate) struct Bound<'s, P: Platform> {
+    pub(crate) sets: Sets<'s, V3d<P>>,
+    pub(crate) slots: &'s [(usize, usize)],
 }
 
 impl<'s, P: Platform> Bound<'s, P> {
@@ -123,13 +129,7 @@ impl<P: Platform> Descriptors for Bound<'_, P> {
                 memory,
                 offset,
                 size,
-            } => Some((
-                memory
-                    .carve()?
-                    .address()
-                    .checked_add(u32::try_from(offset).ok()?)?,
-                u32::try_from(size).ok()?,
-            )),
+            } => Some((memory.address(offset).ok()?, u32::try_from(size).ok()?)),
             resource => view_words(&resource).map(|words| (words.address, words.range)),
         }
     }
@@ -138,7 +138,7 @@ impl<P: Platform> Descriptors for Bound<'_, P> {
         view_words(&self.resource(binding, element)?)
     }
 
-    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<[u32; 6]> {
+    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<StateWords> {
         record_state(kind, &self.resource(binding, element)?)
     }
 
@@ -155,7 +155,7 @@ pub(crate) struct Laid {
     parts: Parts,
     /// The stream's entries each dispatch supplies, by offset into the
     /// carve.
-    patches: Vec<(usize, Patch)>,
+    patches: Vec<(usize, Uniform)>,
     /// The stream's entries each job of a dispatch supplies, its first
     /// workgroup's id along an axis, by offset into the carve.
     bases: Vec<(usize, Axis)>,
@@ -179,10 +179,12 @@ impl Laid {
         push_bytes: u32,
         qpus: u32,
     ) -> Result<Self, Error> {
-        let size = invocations(program.workgroup_size).ok_or(Error::Malformed)?;
+        let form = program.compute().ok_or(Error::Malformed)?;
+        let size = invocations(form.workgroup_size).ok_or(Error::Malformed)?;
         let packing = Packing::of(size).ok_or(Error::Malformed)?;
-        let workgroup_slots = packing.slots(program.workgroup_bytes);
-        let parts = Parts::of(program, workgroup_slots, push_bytes, qpus).shifted(at);
+        let workgroup_slots = packing.slots(form.workgroup_bytes);
+        let workgroups = u64::from(workgroup_slots.unwrap_or(0)) * u64::from(form.workgroup_bytes);
+        let parts = Parts::of(program, workgroups, push_bytes, qpus).shifted(at);
         let supplied = |by: fn(Supplier) -> bool| {
             program
                 .uniforms
@@ -193,7 +195,7 @@ impl Laid {
         let room = |_| Error::OutOfMemory;
         let mut patches = Vec::new();
         patches
-            .try_reserve_exact(supplied(|by| matches!(by, Supplier::Dispatch(_))))
+            .try_reserve_exact(supplied(|by| by == Supplier::Dispatch))
             .map_err(room)?;
         let mut bases = Vec::new();
         bases
@@ -209,8 +211,9 @@ impl Laid {
             let at = stream_at + 4 * i;
             match Supplier::of(uniform) {
                 Supplier::Pipeline => {}
-                Supplier::Dispatch(patch) => patches.push((at, patch)),
+                Supplier::Dispatch => patches.push((at, uniform)),
                 Supplier::Job(axis) => bases.push((at, axis)),
+                Supplier::Draw => return Err(Error::Malformed),
             }
         }
         Ok(Self {
@@ -228,7 +231,7 @@ impl Laid {
 
     /// The host bytes it holds past its own size.
     pub(crate) const fn held_bytes(&self) -> usize {
-        self.patches.capacity() * size_of::<(usize, Patch)>()
+        self.patches.capacity() * size_of::<(usize, Uniform)>()
             + self.bases.capacity() * size_of::<(usize, Axis)>()
             + self.records.capacity() * size_of::<Record>()
     }
@@ -283,24 +286,14 @@ impl Laid {
         let narrow = |offset: u64| usize::try_from(offset).map_err(|_| Loss::Fault);
         let copy = self.parts.push.map(narrow).transpose()?;
         let first = narrow(self.parts.records)?;
-        let patched = self.patches.iter().map(|&(at, patch)| {
-            let word = match patch {
-                Patch::Push(byte) => push.get(byte as usize / 4).copied(),
-                Patch::Address { binding, element } => descriptors
-                    .memory(binding, element)
-                    .map(|(address, _)| address),
-                Patch::Range { binding, element } => {
-                    descriptors.memory(binding, element).map(|(_, range)| range)
-                }
-                Patch::Workgroups(axis) => counts.get(axis as usize).copied(),
-                Patch::Sampler { record } => self.sampler(code.address(), descriptors, record),
-                Patch::View {
-                    binding,
-                    element,
-                    field,
-                } => descriptors
-                    .view(binding, element)
-                    .map(|words| words.get(field)),
+        let records = u32::try_from(self.parts.records)
+            .ok()
+            .and_then(|offset| code.address().checked_add(offset))
+            .ok_or(Loss::Fault)?;
+        let patched = self.patches.iter().map(|&(at, uniform)| {
+            let word = match uniform {
+                Uniform::Workgroups(axis) => counts.get(axis as usize).copied(),
+                uniform => given(uniform, descriptors, push, (&self.records, records)),
             };
             unresolved |= word.is_none();
             (at, word.unwrap_or(0))
@@ -314,7 +307,8 @@ impl Laid {
             let state = descriptors.state(record.kind, record.binding, record.element);
             stateless |= state.is_none();
             let at = first + k * RECORD_BYTES as usize;
-            (0..6).map(move |i| (at + 4 * i, state.map_or(0, |words| words[i])))
+            let words = state.unwrap_or([0; STATE_WORDS]).into_iter().enumerate();
+            words.map(move |(i, word)| (at + 4 * i, word))
         });
         code.write_words(patched.chain(copied).chain(states))
             .map_err(|_| Loss::Fault)?;
@@ -323,18 +317,6 @@ impl Laid {
         } else {
             Ok(())
         }
-    }
-
-    /// The second configuration word of a lookup reading sampler record
-    /// `record`, the carve at `code`.
-    fn sampler(&self, code: u32, descriptors: &impl Descriptors, record: u32) -> Option<u32> {
-        let named = self.records.get(record as usize)?;
-        let unnormalized = descriptors.unnormalized(named.binding, named.element)?;
-        let first = usize::try_from(self.parts.records).ok()?;
-        Some(sampler_word(
-            record_address(code, first, record)?,
-            unnormalized,
-        ))
     }
 
     /// The configuration of the job running `slab` of a dispatch, the carve
@@ -363,13 +345,20 @@ impl Laid {
                 .and_then(|offset| code.address().checked_add(offset))
                 .ok_or(Loss::Fault)
         };
+        let program = ProgramWord {
+            code: at(self.parts.code)?,
+            threads: self.threads,
+            single_segment: self.single_segment,
+        }
+        .bits()
+        .ok_or(Loss::Fault)?;
         Ok([
             count_config(x),
             count_config(y),
             count_config(z),
             self.packing.config(),
             batches,
-            program_config(at(self.parts.code)?, self.threads, self.single_segment),
+            program,
             at(self.parts.stream)?,
         ])
     }
@@ -399,7 +388,7 @@ fn sampler_unnormalized<P: Platform>(resource: &SetResource<'_, V3d<P>>) -> Opti
 fn record_state<P: Platform>(
     kind: RecordKind,
     resource: &SetResource<'_, V3d<P>>,
-) -> Option<[u32; 6]> {
+) -> Option<StateWords> {
     match (kind, resource) {
         (RecordKind::Sampled, SetResource::Image(view) | SetResource::ImageSampler(view, _)) => {
             Some(view.sampled)
@@ -419,48 +408,59 @@ fn record_state<P: Platform>(
     }
 }
 
+/// The word a run's `push` constants or `descriptors` give `uniform`, the
+/// state records its program names lying in turn from device address `at`:
+/// `None` for one neither gives, or that they lack.
+pub(crate) fn given(
+    uniform: Uniform,
+    descriptors: &impl Descriptors,
+    push: &[u32],
+    (records, at): (&[Record], u32),
+) -> Option<u32> {
+    match uniform {
+        Uniform::Push(byte) => push.get(byte as usize / 4).copied(),
+        Uniform::Address { binding, element } => descriptors
+            .memory(binding, element)
+            .map(|(address, _)| address),
+        Uniform::Range { binding, element } => {
+            descriptors.memory(binding, element).map(|(_, range)| range)
+        }
+        Uniform::Sampler { record, quads } => {
+            let named = records.get(record as usize)?;
+            let unnormalized = descriptors.unnormalized(named.binding, named.element)?;
+            Some(sampler_word(
+                record_address(at, record)?,
+                unnormalized,
+                quads,
+            ))
+        }
+        Uniform::View {
+            binding,
+            element,
+            field,
+        } => descriptors
+            .view(binding, element)
+            .map(|words| words.get(field)),
+        _ => None,
+    }
+}
+
 /// Who writes an entry of the uniform stream.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Supplier {
     /// The pipeline, as it is made.
     Pipeline,
     /// Each dispatch.
-    Dispatch(Patch),
+    Dispatch,
     /// Each job of a dispatch: its first workgroup's id along the axis.
     Job(Axis),
+    /// Each draw, which a dispatch makes none of.
+    Draw,
 }
 
-/// An entry of the uniform stream each dispatch writes, as its
-/// [`Uniform`] namesake describes it.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Patch {
-    Push(u32),
-    Address {
-        binding: u32,
-        element: u32,
-    },
-    Range {
-        binding: u32,
-        element: u32,
-    },
-    Workgroups(Axis),
-    Sampler {
-        record: u32,
-    },
-    View {
-        binding: u32,
-        element: u32,
-        field: ViewField,
-    },
-}
-
-/// The address of state record `record`, the records from byte `first` of
-/// code at `code`.
-fn record_address(code: u32, first: usize, record: u32) -> Option<u32> {
-    let offset = u32::try_from(first)
-        .ok()?
-        .checked_add(record.checked_mul(RECORD_BYTES)?)?;
-    code.checked_add(offset)
+/// The device address of state record `record` of those from `at` on.
+pub(crate) fn record_address(at: u32, record: u32) -> Option<u32> {
+    at.checked_add(record.checked_mul(RECORD_BYTES)?)
 }
 
 impl Supplier {
@@ -474,25 +474,20 @@ impl Supplier {
             | Uniform::ScratchStride
             | Uniform::Discard
             | Uniform::Texture { .. } => Self::Pipeline,
-            Uniform::Push(byte) => Self::Dispatch(Patch::Push(byte)),
-            Uniform::Sampler { record } => Self::Dispatch(Patch::Sampler { record }),
-            Uniform::View {
-                binding,
-                element,
-                field,
-            } => Self::Dispatch(Patch::View {
-                binding,
-                element,
-                field,
-            }),
-            Uniform::Address { binding, element } => {
-                Self::Dispatch(Patch::Address { binding, element })
-            }
-            Uniform::Range { binding, element } => {
-                Self::Dispatch(Patch::Range { binding, element })
-            }
-            Uniform::Workgroups(axis) => Self::Dispatch(Patch::Workgroups(axis)),
+            Uniform::Push(_)
+            | Uniform::Sampler { .. }
+            | Uniform::View { .. }
+            | Uniform::Address { .. }
+            | Uniform::Range { .. }
+            | Uniform::Workgroups(_) => Self::Dispatch,
             Uniform::WorkgroupBase(axis) => Self::Job(axis),
+            Uniform::VertexBase
+            | Uniform::InstanceBase
+            | Uniform::Attribute(_)
+            | Uniform::AttributeLast(_)
+            | Uniform::Zeros
+            | Uniform::Viewport(_)
+            | Uniform::BlendConstant { .. } => Self::Draw,
         }
     }
 }
@@ -505,8 +500,8 @@ struct Fixed {
     scratch: u32,
     scratch_stride: u32,
     discard: u32,
-    /// The program's code's address, and where in it its records start.
-    records: (u32, usize),
+    /// The device address of its first state record.
+    records: u32,
 }
 
 impl Fixed {
@@ -528,29 +523,24 @@ impl Fixed {
             _ => Ok(discard),
         };
         let taken = |bytes: u32, offset: u64| (bytes != 0).then_some(offset);
+        let workgroup_bytes = program.compute().map_or(0, |form| form.workgroup_bytes);
         Ok(Self {
             push: part(Some(code), parts.push)?,
             push_bytes,
-            workgroup_memory: part(work, taken(program.workgroup_bytes, 0))?,
+            workgroup_memory: part(work, taken(workgroup_bytes, 0))?,
             scratch: part(work, taken(program.scratch_bytes, parts.scratch))?,
             scratch_stride: program.scratch_bytes,
             discard,
-            records: (
-                code.address(),
-                usize::try_from(parts.records).map_err(|_| Error::TooLarge)?,
-            ),
+            records: part(Some(code), Some(parts.records))?,
         })
     }
 
     /// What the pipeline writes for `uniform`: its value, or nought where
-    /// each dispatch or job writes it.
+    /// each dispatch, job or draw writes it.
     fn word(&self, uniform: Uniform) -> u32 {
         match uniform {
-            Uniform::Texture { record, channels } => {
-                let (code, first) = self.records;
-                record_address(code, first, record)
-                    .map_or(0, |address| texture_word(address, channels))
-            }
+            Uniform::Texture { record, channels } => record_address(self.records, record)
+                .map_or(0, |address| texture_word(address, channels)),
             Uniform::Constant(word) => word,
             Uniform::PushAddress => self.push,
             Uniform::PushRange => self.push_bytes,
@@ -564,7 +554,14 @@ impl Fixed {
             | Uniform::Workgroups(_)
             | Uniform::WorkgroupBase(_)
             | Uniform::Sampler { .. }
-            | Uniform::View { .. } => 0,
+            | Uniform::View { .. }
+            | Uniform::VertexBase
+            | Uniform::InstanceBase
+            | Uniform::Attribute(_)
+            | Uniform::AttributeLast(_)
+            | Uniform::Zeros
+            | Uniform::Viewport(_)
+            | Uniform::BlendConstant { .. } => 0,
         }
     }
 }
@@ -577,7 +574,8 @@ struct Parts {
     code: u64,
     /// The uniform stream, past the program and what the QPU fetches ahead.
     stream: u64,
-    /// The push constants' copy, past the stream, where the program reads it.
+    /// The push constants' copy, past the stream and what the QPU fetches
+    /// ahead, where the program reads it.
     push: Option<u64>,
     /// The state records, past the copy, on a line of their own.
     records: u64,
@@ -590,11 +588,15 @@ struct Parts {
 }
 
 impl Parts {
-    fn of(program: &Program, slots: Option<u32>, push_bytes: u32, qpus: u32) -> Self {
+    /// The parts of `program`, given `push_bytes` of push constants, its
+    /// workgroup memory's slots `workgroups` bytes together, on a GPU of
+    /// `qpus`.
+    fn of(program: &Program, workgroups: u64, push_bytes: u32, qpus: u32) -> Self {
         let line = u64::from(LINE_BYTES);
         let code = program.code.len() as u64 * 8 + u64::from(PREFETCH_BYTES);
         let stream = code.next_multiple_of(line);
-        let stream_end = stream + program.uniforms.len() as u64 * 4;
+        let stream_end =
+            stream + program.uniforms.len() as u64 * 4 + u64::from(STREAM_PREFETCH_BYTES);
         let push = program
             .uniforms
             .contains(&Uniform::PushAddress)
@@ -602,7 +604,6 @@ impl Parts {
         let copy_end = push.map_or(stream_end, |push| push + u64::from(push_bytes));
         let records = copy_end.next_multiple_of(line);
         let records_end = records + program.records.len() as u64 * u64::from(RECORD_BYTES);
-        let workgroups = u64::from(slots.unwrap_or(0)) * u64::from(program.workgroup_bytes);
         let scratch = workgroups.next_multiple_of(line);
         // Each thread index of every QPU has a thread's scratch.
         let threads = u64::from(THREAD_SLOTS) * u64::from(qpus);
@@ -655,19 +656,10 @@ pub(crate) fn create<P: Platform>(
     let own = context.own().ok_or(Error::Lost(Loss::Fault))?;
     let platform = &backend.shared.platform;
     let push_bytes = stage.push_constants().bytes;
-    let program = compile(platform, stage, push_bytes)?;
-    let laid = Laid::new(&program, 0, push_bytes, backend.qpus)?;
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(program.bindings.len())
-        .map_err(|_| Error::OutOfMemory)?;
-    for binding in &program.bindings {
-        let set = usize::try_from(binding.set).map_err(|_| Error::Malformed)?;
-        let first = stage
-            .first_descriptor(set, binding.number)
-            .ok_or(Error::Malformed)?;
-        slots.push((set, first));
-    }
+    let setting = Setting::Compute(stage.workgroup());
+    let program = compile(&mut platform.compile_sandbox(), stage, &setting)?;
+    let laid = Laid::new(&program, 0, push_bytes, backend.core.qpus)?;
+    let slots = slots(&program, stage)?;
     let (read, work) = laid.extent();
     let host = laid.held_bytes() + slots.capacity() * size_of::<(usize, usize)>();
     let page = PAGE_SIZE as u64;
@@ -695,28 +687,45 @@ pub(crate) fn create<P: Platform>(
     Ok(V3dCompute { held, laid, slots })
 }
 
-/// `stage`'s entry point compiled by a worker of its own, which the program
-/// is admitted from only once it keeps to `stage`'s layout's bindings and
-/// `push_bytes` of push constants.
-fn compile<P: Platform>(
-    platform: &P,
+/// `stage`'s entry point compiled for `setting` by `sandbox`'s worker, which
+/// the program is admitted from only once it keeps to `stage`'s layout's
+/// bindings and push constants.
+pub(crate) fn compile<L: Launcher, S: Sink>(
+    sandbox: &mut ParserSandbox<L, S>,
     stage: PipelineStage<'_>,
-    push_bytes: u32,
+    setting: &Setting,
 ) -> Result<Program, Error> {
     let bindings = bindings(stage)?;
     let layout = Layout {
         bindings: &bindings,
         max_workgroup_bytes: MAX_WORKGROUP_BYTES,
         max_scratch_bytes: MAX_SCRATCH_BYTES,
-        push_bytes,
+        push_bytes: stage.push_constants().bytes,
     };
     let request = Request {
         module: stage.module(),
         entry: stage.entry_point(),
         values: stage.values(),
-        workgroup: stage.workgroup(),
+        setting,
     };
-    service::compile(&mut platform.compile_sandbox(), &request, &layout).map_err(failure)
+    service::compile(sandbox, &request, &layout).map_err(failure)
+}
+
+/// Where each of `program`'s bindings, one compiled from `stage`, lies in the
+/// sets `stage`'s layout names.
+pub(crate) fn slots(program: &Program, stage: PipelineStage<'_>) -> Result<Slots, Error> {
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(program.bindings.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    for binding in &program.bindings {
+        let set = usize::try_from(binding.set).map_err(|_| Error::Malformed)?;
+        let first = stage
+            .first_descriptor(set, binding.number)
+            .ok_or(Error::Malformed)?;
+        slots.push((set, first));
+    }
+    Ok(slots)
 }
 
 /// The bindings of `stage`'s layout, set by set: the only bindings a program
@@ -741,7 +750,7 @@ fn bindings(stage: PipelineStage<'_>) -> Result<Vec<Binding>, Error> {
 
 /// Each of `code`'s instructions as memory holds it, two little-endian
 /// words, by byte offset.
-fn instruction_words(code: &[u64]) -> impl Iterator<Item = (usize, u32)> + '_ {
+pub(crate) fn instruction_words(code: &[u64]) -> impl Iterator<Item = (usize, u32)> + '_ {
     code.iter().enumerate().flat_map(|(i, instruction)| {
         let [b0, b1, b2, b3, b4, b5, b6, b7] = instruction.to_le_bytes();
         [
@@ -752,7 +761,7 @@ fn instruction_words(code: &[u64]) -> impl Iterator<Item = (usize, u32)> + '_ {
 }
 
 /// What `lib/gpu` is told of a compile that answered no program.
-fn failure(failure: CompileFailure) -> Error {
+pub(crate) fn failure(failure: CompileFailure) -> Error {
     match failure {
         CompileFailure::Refused(Refusal::OutOfMemory) | CompileFailure::NoMemory => {
             Error::OutOfMemory

@@ -60,6 +60,8 @@ use alloc::vec::Vec;
 use tairix_abi::DriverError;
 use tairix_collections::OrderedMap;
 use tairix_drv_fs_arxfs::{ClusterCache, MAX_CLUSTER_PLAINTEXT};
+use tairix_kernel_core::memstats::{cache_budget, MemStats};
+use tairix_kernel_core::reclaim::{CacheCell, Reclaim};
 use tairix_kernel_core::{CacheClass, CacheControl, SleepLock, CACHE_CONTROL};
 use tairix_log::Sink;
 use tairix_reclaim::{
@@ -179,38 +181,6 @@ impl TransformClusterCache {
     pub fn with_cache_control(mut self, control: &'static CacheControl) -> Self {
         self.control = control;
         self
-    }
-
-    /// The cache a mounted volume installs into its driver, budgeted from
-    /// discovered RAM exactly like the volume's clean filesystem cache and
-    /// charged to the volume identified by its stable per-boot mount handle.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::new`].
-    pub fn for_volume(
-        volume: u64,
-        pressure: &'static MemoryPressure,
-        sink: &'static (dyn Sink + Sync),
-    ) -> Result<Self, DriverError> {
-        let cache = Self::new(
-            // Budget from discovered physical RAM (the growable kernel heap's
-            // bootstrap size is no longer the memory to size a cache against);
-            // falls back to the bootstrap size before RAM is published.
-            CacheBudget::from_backing(tairix_kernel_core::memstats::cache_backing_bytes()),
-            ReclaimOwner::FilesystemVolume { volume },
-            pressure,
-            sink,
-        )?;
-        // A cache the registry cannot list would spend memory reclaim cannot
-        // see. `None` is a cache classification refused at birth, which admits
-        // nothing and is already audited.
-        if let Some(ledger) = cache.ledger() {
-            tairix_kernel_core::memstats::MEM_STATS
-                .register_ledger(ledger)
-                .map_err(|_| DriverError::OutOfMemory)?;
-        }
-        Ok(cache)
     }
 
     /// The cache's byte ledger and event counters.
@@ -500,18 +470,66 @@ impl ClusterCache for TransformClusterCache {
     }
 }
 
-/// One [`TransformClusterCache`] that several mounts of a volume share, so
+impl Reclaim for TransformClusterCache {
+    fn books(&self) -> &CacheAccounting {
+        &self.accounting
+    }
+
+    fn shrink_to(&mut self, _class: ReclaimClass, target: usize) {
+        self.evict_until(target);
+    }
+
+    fn release_slack(&mut self) {
+        if self.slack {
+            self.release_index_room();
+        }
+    }
+}
+
+/// One [`TransformClusterCache`] that every mount of a volume shares, so
 /// plaintext one of them decompressed serves the others' reads under a
 /// single budget and ledger.
 ///
 /// Each clone is a handle installed into one mount's driver. The lock is held
-/// for one lookup, offer or invalidation and never across a device read; its
-/// contenders park rather than spin, since a pressure shrink can wipe the
-/// whole cache under it.
+/// for one lookup, offer or invalidation and never across a device read, so
+/// its memory can be taken back at any moment; its contenders park rather
+/// than spin, since a pressure shrink can wipe the whole cache under it.
 #[derive(Clone)]
 pub struct SharedClusterCache(Arc<SleepLock<TransformClusterCache>>);
 
 impl SharedClusterCache {
+    /// The cache the mounts of a volume install into their drivers, budgeted
+    /// from discovered RAM exactly like the volume's clean filesystem cache,
+    /// charged to the volume identified by its stable per-boot mount handle,
+    /// and listed with `stats` for reclaim to take back.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::OutOfMemory`] when the cache cannot be allocated or
+    /// listed.
+    pub fn for_volume(
+        volume: u64,
+        stats: &MemStats,
+        pressure: &'static MemoryPressure,
+        sink: &'static (dyn Sink + Sync),
+    ) -> Result<Self, DriverError> {
+        let budget = cache_budget();
+        let owner = ReclaimOwner::FilesystemVolume { volume };
+        let cache = TransformClusterCache::new(budget, owner, pressure, sink)?;
+        let ledger = cache.ledger();
+        let cache = Self::new(cache)?;
+        // An unlisted cache would hold memory nothing could take back. `None`
+        // is a classification refused at birth, which admits nothing and is
+        // already audited.
+        if let Some(ledger) = ledger {
+            let cell: Arc<CacheCell> = cache.0.clone();
+            stats
+                .register_cache(ledger, budget, &cell)
+                .map_err(|_| DriverError::OutOfMemory)?;
+        }
+        Ok(cache)
+    }
+
     /// Share `cache` between the mounts given clones of the result.
     ///
     /// # Errors

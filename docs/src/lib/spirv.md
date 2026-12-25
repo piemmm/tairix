@@ -264,7 +264,8 @@ module of its own, admitted again, for a backend that hands a host compiler
 one: every specialization constant the constant it evaluated to, its `SpecId`
 decorations gone, and every value the module could read before writing it
 defined — an `OpUndef` its type's null, and a private, workgroup or function
-variable without an initializer given its null — so the host compiles the one
+variable without an initializer given its null; an output is [the
+guard's](#what-a-host-may-not-assume) to start — so the host compiles the one
 meaning the seam admitted, and nothing another program left shows through. A
 module with nothing to fold folds to its own bytes. Another module's
 specialization is refused (`FoldError::Malformed`), as are a folded module past
@@ -275,39 +276,107 @@ the encoder's bounds (`TooLarge`) and one the validator would not admit again
 
 Every buffer, texture and shared-memory access an admitted module makes falls
 within what is actually bound, whatever the shader computes (`plans/SHADER.md`
-SH6). A buffer a binding describes is bounded by the range it was given, which
-devices bound themselves; every other memory object — push constants,
-private, function, workgroup and the stage interface — is bounded by each
-level an index steps through, and a dynamic vector component by its vector: a
-read past the bound is zero and a write past it does nothing. A device that
-bounds only buffers and images is given a module through
-`Admitted::guarded`, which writes that out:
+SH6). Memory is bounded by each length an index steps through — an array's, a
+matrix's, a vector's, in a buffer as in push constants, private, function,
+workgroup and interface memory — and a dynamic vector component by its vector; a
+buffer is bounded besides by the range its binding was given, which devices bound
+themselves, and an array as long as its buffer by that alone. A read past a bound
+is zero and a write past it does nothing. A device that hands its modules to a
+host's compiler gives it each through `Admitted::guarded`, which writes that out:
 
-- each dynamic index into an array, matrix or vector of other memory is
-  compared with what it reaches of its level — its length or, an index being
-  a signed count, 2^(w−1) for an index `w` bits wide, whichever is less — and
-  the access clamped to the last element it reaches; a 16-bit index is
-  widened, sign-extended, first;
+- each dynamic index into an array, matrix or vector is compared with what it
+  reaches of its level — its length or, an index being a signed count,
+  2^(w−1) for an index `w` bits wide, whichever is less — and the access clamped
+  to the last element it reaches; a 16-bit index is widened, sign-extended,
+  first;
 - a load's value is selected to its type's null, and a store or an atomic
-  predicated on the comparison, its block split around it; before 1.4, where
-  `OpSelect` takes no composite, a composite load is predicated too and a
-  vector selected by the comparison splatted;
+  predicated on the comparison, its block split around it, a sampled image made
+  before the split and taken after it made again there, as only its own block
+  may take it; before 1.4, where `OpSelect` takes no composite, a composite load
+  is predicated too and a vector selected by the comparison splatted;
 - a dynamic vector component is handled alike, an insertion past the vector
   keeping the component it would have replaced;
-- `OpCopyMemory` becomes a guarded load and a guarded store.
+- `OpCopyMemory` becomes a guarded load and a guarded store, and a `Modf` or
+  `Frexp` through such a pointer keeps its second part to store so.
 
-A constant index costs nothing: the validator already holds it within what it
-reaches. A module needing none of this is answered as it stands. Otherwise the
-rewritten module is admitted again, and only the independent check
-`Guarded::new` makes a `Guarded` one: it trusts nothing of the pass and holds
-every dynamic index into a bounded level, and every dynamic component, to be a
-clamp to the last element it reaches. A selection or merge over 16-bit data
-the module only moved needs the arithmetic capability, which the pass declares;
-a device is then held to the guarded module, not its source. A `GuardError`
-names what stopped the pass: memory, a module past its bounds, or the pass's
-own fault — refused, or an index left unbounded. The software device bounds
-every access the same way in its interpreter, so a module and its guarded form
-run alike there.
+A constant index costs nothing, since the validator already holds it within what
+it reaches, nor one the module clamps so itself.
+
+### What a host may not assume
+
+SPIR-V lets a consumer take a module never to do what it leaves undefined, so a
+host's compiler may drop a comparison above as already decided by an index
+computed from such, or by what the module promises of itself. A guarded module
+leaves it neither.
+
+**Every integer has one answer**, whatever it is computed from. The
+[IR](shaderir.md#the-ir) answers every operation, and the pass writes each that
+SPIR-V, or Vulkan's environment for it, does not out of ones that answer every
+operand, as the IR does:
+
+| Operation | What leaves it open | Written as |
+|---|---|---|
+| `OpUDiv`, `OpUMod`, `OpSDiv` | a divisor of nought; the least integer by minus one | a division by one there, a quotient by nought nought |
+| `OpSRem`, `OpSMod` | those, and in Vulkan any negative operand | the dividend less its quotient's multiple of the divisor, for `OpSMod` moved by the divisor where the signs differ |
+| a shift | its width or more | a shift by nought there, its result nought |
+| a bit field | bits past its base | as many as the base has from its offset |
+| `OpConvertFToU`, `OpConvertFToS` | a float past what the integer holds, or no number | the nearest integer it holds, or nought |
+| `Frexp`, `FrexpStruct` | an infinity, or no number | an exponent of nought, the float as it was |
+| a `GLSL.std.450` clamp | its least past its greatest | the greater of its value and its least, then the lesser of that and its greatest |
+| a normalised pack (`PackSnorm4x8` and its kin) | what is no number | nought packed in its place |
+| `OpImageQuerySizeLod` | a level the image has not | a size of nought there |
+| `OpVectorShuffle` | a component of neither vector | nought |
+| a gather's computed `Offset` | one past what every device takes (`TEXEL_OFFSETS`) | the nearest every device takes |
+
+One whose operands are seen never to leave it open costs nothing: constants it
+answers, an image's first level, a shift masked below its width, a float clamped
+by `NClamp` to constants its integer holds, a divisor chosen to be one where it
+would, as the WGSL front end chooses its own. What a specialization constant is
+computed by is [folded](#the-lowering-view) before the module is guarded; one not
+folded is refused.
+
+**Nothing is promised.** What a module says of itself that nothing holds it to is
+withdrawn, and only what it asks for kept:
+
+| What it says | What is written |
+|---|---|
+| a value `NoSignedWrap`, `NoUnsignedWrap`, `Uniform` or `UniformId`, or of `RelaxedPrecision` | the value without it |
+| `OpInBoundsAccessChain` | `OpAccessChain` |
+| an access `Aligned` | the access without it |
+| a loop's iterations, dependencies or peeling | whether it asks to be unrolled |
+| a function `Pure` or `Const` | whether it asks to be inlined |
+| `OpUnreachable` | a return, of nought where its function returns a value |
+
+**Every output starts at nought**, as the fold starts every other variable: each
+entry point stores it before it does anything else, and a point's size as one,
+which is what a size of nought is held to. A block's `ClipDistance` and
+`CullDistance` no stage may name are left alone.
+
+A float mathematics does not define stays the host's: Vulkan answers for none,
+and nothing a module could write prevents one, so it is held where an integer is
+made of it. An integer of a float's own bits, by `OpBitcast` or `PackHalf2x16`,
+is of whichever float the host made. Whether a fragment that breaks the depth
+order its stage promised (`DepthGreater`, `DepthLess`, `DepthUnchanged`) is drawn
+is the host's too, and reaches no memory, as are
+[the answers Vulkan leaves a device](gpu.md#order-and-synchronisation). Subgroup
+operations are written as they stand, their answers open for an invocation not
+running: a device that hands its modules to a host states none.
+
+### The check
+
+A module needing none of this is answered as it stands. Otherwise the rewritten
+module is admitted again, and only the independent check `Guarded::new` makes a
+`Guarded` one: it trusts nothing of the pass and holds the module to be folded,
+every dynamic index into a level of a length, and every dynamic component, to be
+a clamp to the last element it reaches, every operation above to answer whatever
+it may be given, the module to promise nothing, and each entry point to start its
+outputs. A selection or merge over 16-bit data the module only moved needs the
+arithmetic capability, which the pass declares; a device is then held to the
+guarded module, not its source. A `GuardError` names what stopped the pass: a
+module not folded, memory, a module past its bounds, or the pass's own fault —
+refused, or something left open. The software device bounds every access and
+answers every operation the same way in its interpreter, so a module and its
+guarded form run alike there.
 
 ## Encoding
 
@@ -396,11 +465,18 @@ way.
   arrays of matrices, wide built-in and located blocks, and many entry points
   sharing deep outputs. Each is decided in milliseconds; a regression shows as
   a slow test, not a failing one.
-- The guard pass's tests guard every kind of access at every version, and a
-  split at every place a block may stand, each result admitted and confirmed
-  by the check; a module needing nothing is kept as it stands, one input
-  writes one module, narrow data gains the capability it is selected with,
-  and the check believes a clamp whoever wrote it and nothing less.
+- The guard pass's tests guard every kind of access at every version, a buffer's
+  own lengths among them, and a split at every place a block may stand, each
+  result admitted and confirmed by the check; a module needing nothing is kept as
+  it stands, a guarded one is its own guarded form, one input writes one module,
+  narrow data gains the capability it is selected with, and the check believes a
+  clamp whoever wrote it and nothing less. Every operation left open is written
+  out of ones that are not, every promise is withdrawn wherever it stands,
+  leaving the module that never made it, and every output is started; one whose
+  operands are seen to be answered, and what is only asked for, are kept; and the
+  check refuses each written by hand short of that. `lib/gpu`'s tests run every
+  such operation at its edges on the software device, its guarded form leaving
+  the same words.
 - `tests/fuzz_spirv.rs` (in `cargo xtask fuzz`) mutates valid modules: bits,
   boundary words, insertions, deletions, duplications, truncations, either byte
   order. It holds the decoder total, its refusals within the module, and every
@@ -419,9 +495,11 @@ way.
   nested selections and loops, early returns, arithmetic, extended
   instructions and the locals that carry values out of a construct — and
   holds each to being admitted and to building the same bytes twice. Every
-  admitted module guards into one the validator admits and the check confirms.
+  folded module guards into one the validator admits and the check confirms,
+  which guards into itself, and one no fold would keep is refused as unfolded.
 - `cargo xtask miri` interprets the crate's tests, dealt across the host's
-  cores, and the harness. It leaves out twelve whose extent is their
+  cores, and the harness, taking every fifth case of the guard's longest
+  tables. It leaves out twelve whose extent is their
   assertion and costs minutes to hours interpreted: the bounds on nesting,
   call depth, bindings, globals, locals, members and cases, samplings and
   sampling work, a hundred thousand selections, a ladder as deep as nesting

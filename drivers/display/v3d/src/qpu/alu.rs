@@ -136,6 +136,19 @@ const fn key(unpack: u8, mux: u8) -> u8 {
 }
 
 impl Alu {
+    /// The entries of the uniform stream it reads.
+    #[must_use]
+    pub fn uniform_reads(&self) -> u32 {
+        let raises = |signal| self.signals.contains(signal);
+        let configured = [self.add.dest, self.mul.dest]
+            .iter()
+            .any(|dest| matches!(dest, Some(Dest::Magic(Magic::Tmuau | Magic::Tlbu))));
+        u32::from(raises(Signals::LDUNIF) || raises(Signals::LDUNIFRF))
+            + u32::from(raises(Signals::WRTMUC))
+            + u32::from(raises(Signals::LDTLBU))
+            + u32::from(configured)
+    }
+
     pub(super) fn encode(&self) -> Result<u64, Refusal> {
         let add = encode_slot(&self.add)?;
         let mul = encode_slot(&self.mul)?;

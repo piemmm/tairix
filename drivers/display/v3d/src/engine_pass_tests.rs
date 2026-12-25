@@ -1,0 +1,1251 @@
+//! Render passes run on the GPU model through `lib/gpu`: each picture held to
+//! the software device's, what a context keeps for its passes, and how a pass
+//! fails.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use tairix_abi::Duration64;
+use tairix_gpu::testing::compute::{Given, Held, SoftwareGpu};
+use tairix_gpu::testing::draw::{Pictures, Scene, SceneCount, SceneDraw, ScenePass};
+use tairix_gpu::{
+    AddressMode, Blend, BlendFactor, BlendOp, ClearValue, ColourTarget, CompareOp, Context,
+    ContextDesc, DepthStencilState, Error, Filter, Format, ImageDimension, IndexFormat, Load, Loss,
+    Multisample, PushConstants, Rect, RenderPipeline, RenderPipelineDesc, SamplerDesc, SamplerType,
+    ShaderModule, StageDesc, StencilFaceState, StencilOp, Topology, ViewDimension,
+};
+use tairix_spirv::{Admitted, Module};
+
+use super::tests::{rig, rig_with, Rig, DEADLINE};
+use super::{Pass, Record, ResetCause, Step};
+use crate::compile::image_tests::{image, sampled};
+use crate::compile::tests::try_compiled_for;
+use crate::gpu_model::Knobs;
+use crate::info::{MAX_DRAW_INDEX, MAX_DRAW_INDICES};
+use crate::program::{FragmentSetting, Gives, Pixel, Setting, VertexSetting, LANES};
+use crate::scene_tests::{filling, replacing, whole, FILLED, ONE_SAMPLE};
+
+/// `source`'s module.
+fn wgsl(source: &str) -> Admitted {
+    let compiled = tairix_wgsl::compile(source, &tairix_wgsl::Options::default());
+    let compiled = compiled.unwrap_or_else(|refused| panic!("{refused:?} in {source}"));
+    Admitted::new(Module::decode(&compiled.module).expect("decoded")).expect("admitted")
+}
+
+impl Rig {
+    /// What `scene` leaves, drawn on the V3D.
+    fn draw(&mut self, scene: Scene<'_>) -> Result<Pictures, Error> {
+        let context = self.context();
+        self.draw_in(&context, scene)
+    }
+
+    /// The same, drawn in `context`.
+    fn draw_in(&mut self, context: &Context, scene: Scene<'_>) -> Result<Pictures, Error> {
+        let drawn = scene.draw(context, DEADLINE)?;
+        self.settle();
+        drawn.fence().wait(Duration64::ZERO)?;
+        drawn.pictures()
+    }
+}
+
+/// `drawn` is what the software device leaves of `scene`.
+fn matches(what: &str, drawn: &Pictures, scene: Scene<'_>) {
+    let expected = SoftwareGpu::new(LANES)
+        .expect("a software device")
+        .draw(scene)
+        .expect("drawn by software");
+    for (at, (drawn, expected)) in drawn.colour.iter().zip(&expected.colour).enumerate() {
+        let differs = tairix_fuzzseed::first_difference(drawn, expected);
+        assert_eq!(differs, None, "{what}: byte of target {at}");
+    }
+    assert_eq!(drawn.depth, expected.depth, "{what}: depths");
+    assert_eq!(drawn.stencil, expected.stencil, "{what}: stencils");
+    assert_eq!(drawn.held, expected.held, "{what}: descriptors");
+}
+
+/// A scene drawn on the V3D leaves what the software device leaves of it, no
+/// rule of the GPU's broken: the GPU it was drawn on, and what it left.
+fn agrees<'a>(what: &str, scene: impl Fn() -> Scene<'a>) -> (Rig, Pictures) {
+    let mut rig = rig();
+    let drawn = rig.draw(scene());
+    assert_eq!(rig.model.breaches(), [], "{what}");
+    let drawn = drawn.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
+    matches(what, &drawn, scene());
+    (rig, drawn)
+}
+
+const COVERING: &str = "
+@vertex fn covering(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let x = select(-1.0, 3.0, i == 1u);
+    let y = select(-1.0, 3.0, i == 2u);
+    return vec4f(x, y, 0.25, 1.0);
+}";
+
+fn draw_of<'a>(vertex: Admitted, fragment: Option<Admitted>, extent: [u32; 2]) -> SceneDraw<'a> {
+    SceneDraw {
+        vertex,
+        fragment,
+        push: &[],
+        given: &[],
+        buffers: &[],
+        indices: None,
+        count: SceneCount::Direct {
+            positions: 0..3,
+            base_vertex: 0,
+            instances: 0..1,
+        },
+        topology: Topology::Triangles,
+        restart: false,
+        rasterization: FILLED,
+        depth_stencil: None,
+        multisample: ONE_SAMPLE,
+        targets: &[],
+        viewport: filling(extent),
+        scissor: whole(extent),
+        stencil_reference: 0,
+        blend_constant: [0.0; 4],
+    }
+}
+
+/// A pass over all of a target of `extent` cleared to zeros, and to a depth of
+/// one and a stencil of none, `draws` drawn.
+fn cleared<'a>(extent: [u32; 2], loads: &'a [Load], draws: Vec<SceneDraw<'a>>) -> ScenePass<'a> {
+    let farthest = Load::Clear(ClearValue::DepthStencil {
+        depth: 1.0,
+        stencil: 0,
+    });
+    ScenePass {
+        loads,
+        depth_load: farthest,
+        stencil_load: farthest,
+        area: whole(extent),
+        resolves: true,
+        draws,
+    }
+}
+
+/// A target of whole words, and what clears it to zeros.
+const WORDS: [(Format, bool); 1] = [(Format::Rgba32Uint, false)];
+const NO_WORDS: [Load; 1] = [Load::Clear(ClearValue::Uint([0; 4]))];
+
+/// A target of bytes, and what clears it to zeros.
+const BYTES: [(Format, bool); 1] = [(Format::Rgba8Unorm, false)];
+const NO_BYTES: [Load; 1] = [Load::Clear(ClearValue::Float([0.0; 4]))];
+
+/// `draws` over a target `colour` of `extent`, cleared by `loads`.
+fn one_pass<'a>(
+    extent: [u32; 2],
+    (colour, loads): (&'a [(Format, bool)], &'a [Load]),
+    draws: Vec<SceneDraw<'a>>,
+) -> Scene<'a> {
+    Scene {
+        extent,
+        samples: 1,
+        colour,
+        depth_stencil: None,
+        passes: vec![cleared(extent, loads, draws)],
+    }
+}
+
+#[test]
+fn a_covering_triangle_paints_the_pass_s_area() {
+    let extent = [150, 90];
+    let targets = [replacing(Format::Rgba8Unorm)];
+    let fragment = "
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(floor(at.xy) / 255.0, 0.5, 1.0);
+}";
+    let area = Rect {
+        x: 5,
+        y: 9,
+        width: 100,
+        height: 70,
+    };
+    let loads = [Load::Clear(ClearValue::Float([0.2, 0.4, 0.6, 0.8]))];
+    agrees("a covering triangle", || Scene {
+        extent,
+        samples: 1,
+        colour: &BYTES,
+        depth_stencil: None,
+        passes: vec![ScenePass {
+            loads: &loads,
+            depth_load: Load::Keep,
+            stencil_load: Load::Keep,
+            area,
+            resolves: true,
+            draws: vec![SceneDraw {
+                targets: &targets,
+                ..draw_of(wgsl(COVERING), Some(wgsl(fragment)), extent)
+            }],
+        }],
+    });
+}
+
+/// Each stage reads its buffers and its push constants, given as they are or
+/// by an address where a lane's own number picks one.
+#[test]
+fn each_stage_reads_its_buffers_and_push_constants() {
+    let given_as = "
+struct Given { columns: mat2x4f, deep: f32, first: u32 }
+var<immediate> given: Given;";
+    let vertex = format!(
+        "{given_as}
+struct Moved {{ scale: vec2f, by: vec2f }}
+@group(0) @binding(0) var<uniform> moved: Moved;
+@vertex fn place(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {{
+    let x = select(-1.0, 3.0, i == 1u);
+    let y = select(-1.0, 3.0, i == 2u);
+    return vec4f(vec2f(x, y) * moved.scale + moved.by, given.deep, 1.0);
+}}"
+    );
+    let fragment = format!(
+        "{given_as}
+@group(0) @binding(1) var<storage, read> tints: array<vec4u>;
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4u {{
+    let place = vec2u(at.xy);
+    let column = given.columns[place.x & 1u];
+    let tint = tints[(given.first + place.y) % arrayLength(&tints)];
+    return tint + vec4u(column) + vec4u(u32(at.z * 256.0));
+}}"
+    );
+    let extent = [70, 40];
+    let moved = [0.5f32, 0.75, 0.5, -0.25].map(f32::to_bits).to_vec();
+    let tints = (0..28).map(|word| 1000 + 17 * word).collect();
+    let bound = [vec![Given::Buffer(moved)], vec![Given::Buffer(tints)]];
+    let columns = (0..8u8).map(|n| f32::from(3 * n + 1).to_bits());
+    let mut push: Vec<u32> = columns.collect();
+    push.extend([0.375f32.to_bits(), 5, 0, 0]);
+    let targets = [replacing(Format::Rgba32Uint)];
+    agrees("buffers and push constants", || {
+        let draw = SceneDraw {
+            push: &push,
+            given: &bound,
+            targets: &targets,
+            ..draw_of(wgsl(&vertex), Some(wgsl(&fragment)), extent)
+        };
+        one_pass(extent, (&WORDS, &NO_WORDS), vec![draw])
+    });
+}
+
+/// A texture minified four times across and twice down is read at its level
+/// two, as its quads' coordinates give it.
+#[test]
+fn a_fragment_stage_samples_a_texture_at_the_level_its_quads_give() {
+    let fragment = "
+@group(0) @binding(0) var seen: texture_2d<f32>;
+@group(0) @binding(1) var by: sampler;
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return textureSample(seen, by, at.xy * 0.125);
+}";
+    let extent = [40, 24];
+    let planes = (ImageDimension::D2, ViewDimension::D2);
+    let seen = sampled(image(Format::Rgba8Unorm, planes, [32, 16, 1], (6, 1)));
+    let nearest = SamplerDesc {
+        mag_filter: Filter::Nearest,
+        min_filter: Filter::Nearest,
+        mipmap_filter: Filter::Nearest,
+        address: [AddressMode::Repeat; 3],
+        ..SamplerDesc::LINEAR
+    };
+    let bound = [
+        vec![Given::Image(seen)],
+        vec![Given::Sampler(nearest, SamplerType::Filtering)],
+    ];
+    let targets = [replacing(Format::Rgba8Unorm)];
+    agrees("a sampled texture", || {
+        let draw = SceneDraw {
+            given: &bound,
+            targets: &targets,
+            ..draw_of(wgsl(COVERING), Some(wgsl(fragment)), extent)
+        };
+        one_pass(extent, (&BYTES, &NO_BYTES), vec![draw])
+    });
+}
+
+/// A vertex stage of a triangle over half the target, its long edge crossing
+/// quads.
+const HALF: &str = "
+@vertex fn half(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 1.0, i == 1u), select(-1.0, 1.0, i == 2u), 0.25, 1.0);
+}";
+
+/// What a fragment stage stores and counts lands once for each pixel its
+/// primitive covers, a quad's other pixels storing nothing.
+#[test]
+fn a_fragment_stage_s_stores_and_atomics_land_once_a_pixel() {
+    let fragment = "
+@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>, 2>;
+@group(0) @binding(1) var<storage, read_write> cells: array<u32>;
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4u {
+    let place = vec2u(at.xy);
+    let cell = place.y * 40u + place.x;
+    atomicAdd(&counts[0], 1u);
+    atomicMax(&counts[1], cell);
+    cells[cell] = cell * 7u + 1u;
+    return vec4u(cell, 0u, 0u, 1u);
+}";
+    let extent = [40, 24];
+    let bound = [
+        vec![Given::Buffer(vec![0; 2])],
+        vec![Given::Buffer(vec![0; 40 * 24])],
+    ];
+    let targets = [replacing(Format::Rgba32Uint)];
+    let (_, drawn) = agrees("stores and atomics", || {
+        let draw = SceneDraw {
+            given: &bound,
+            targets: &targets,
+            ..draw_of(wgsl(HALF), Some(wgsl(fragment)), extent)
+        };
+        one_pass(extent, (&WORDS, &NO_WORDS), vec![draw])
+    });
+    let painted = drawn.colour[0].chunks(16).filter(|texel| texel[12] != 0);
+    let Held::Words(counts) = &drawn.held[0][0][0] else {
+        panic!("a buffer's words");
+    };
+    assert_eq!(counts[0] as usize, painted.count());
+}
+
+/// The values [`crowded`] keeps live at once: more than any thread sharing its
+/// QPU has registers.
+const CROWD: u32 = 96;
+
+/// A function of `x` keeping [`CROWD`] values it makes of it live at once.
+fn crowded() -> String {
+    let values = (0..CROWD).map(|at| format!("    let v{at} = (x + {at}u) * {}u;\n", 2 * at + 3));
+    let folded = (0..CROWD)
+        .rev()
+        .map(|at| format!("    y = (y ^ v{at}) * 5u;\n"));
+    format!(
+        "fn crowded(x: u32) -> u32 {{\n{}    var y = 1u;\n{}    return y;\n}}",
+        values.collect::<String>(),
+        folded.collect::<String>()
+    )
+}
+
+/// The scratch each thread of `module`'s stage takes compiled for `setting`.
+fn scratch(module: &Admitted, setting: &Setting) -> u32 {
+    try_compiled_for(module, setting)
+        .expect("compiled")
+        .scratch_bytes
+}
+
+/// Every stage keeps what its registers do not hold in the pipeline's scratch:
+/// what the coordinate stage writes there is cleaned before its frame is
+/// rendered, and what the others do before anything after reads memory.
+#[test]
+fn stages_past_their_registers_spill_to_scratch_and_draw_the_same() {
+    let crowded = crowded();
+    let vertex = format!(
+        "{crowded}
+struct Placed {{
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) tint: u32,
+}}
+@vertex fn place(
+    @builtin(vertex_index) i: u32,
+    @builtin(instance_index) k: u32,
+) -> Placed {{
+    let x = select(-1.0, 3.0, i == 1u);
+    let y = select(-1.0, 3.0, i == 2u);
+    let mixed = crowded(k);
+    return Placed(vec4f(x, y, f32(mixed & 255u) / 256.0, 1.0), mixed);
+}}"
+    );
+    let fragment = format!(
+        "{crowded}
+@fragment fn paint(
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) tint: u32,
+) -> @location(0) vec4u {{
+    let place = vec2u(at.xy);
+    return vec4u(crowded(tint ^ (place.x * 3u + place.y)), tint, 0u, 1u);
+}}"
+    );
+    let vertices = |gives| {
+        Setting::Vertex(VertexSetting {
+            attributes: Vec::new(),
+            points: false,
+            gives,
+        })
+    };
+    let mut targets = [None; 4];
+    targets[0] = Some(Pixel::Words(4));
+    let fragments = Setting::Fragment(FragmentSetting {
+        targets,
+        multisample: false,
+        points: false,
+        alpha_to_coverage: false,
+        tests_write: true,
+    });
+    for (stage, setting) in [
+        (&vertex, vertices(Gives::Place)),
+        (&vertex, vertices(Gives::Shaded(vec![(0, 0)]))),
+        (&fragment, fragments),
+    ] {
+        assert!(scratch(&wgsl(stage), &setting) > 0, "{setting:?}");
+    }
+    let extent = [70, 40];
+    let targets = [replacing(Format::Rgba32Uint)];
+    agrees("spilling stages", || Scene {
+        depth_stencil: Some(Format::Depth32Float),
+        ..one_pass(
+            extent,
+            (&WORDS, &NO_WORDS),
+            vec![SceneDraw {
+                targets: &targets,
+                depth_stencil: Some(tested(Format::Depth32Float, CompareOp::Less, true)),
+                count: SceneCount::Direct {
+                    positions: 0..3,
+                    base_vertex: 0,
+                    instances: 0..3,
+                },
+                ..draw_of(wgsl(&vertex), Some(wgsl(&fragment)), extent)
+            }],
+        )
+    });
+}
+
+/// A depth test of `format` with no stencil's.
+const fn tested(format: Format, compare: CompareOp, write: bool) -> DepthStencilState {
+    DepthStencilState {
+        format,
+        depth_compare: compare,
+        depth_write: write,
+        stencil: None,
+    }
+}
+
+/// A pass over part of a frame of four samples clears that part of its targets
+/// and averages that part of them alone, however unlike what a pass before it
+/// left unaveraged round it.
+#[test]
+fn a_pass_clears_and_resolves_its_area_alone() {
+    let extent = [150, 90];
+    let four = Multisample {
+        samples: 4,
+        mask: u32::MAX,
+        alpha_to_coverage: false,
+    };
+    let fragment = "
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(floor(at.xy / 4.0) * 4.0 / 256.0, 0.25, 0.5);
+}";
+    let targets = [replacing(Format::Rgba16Float)];
+    let part = Rect {
+        x: 21,
+        y: 13,
+        width: 90,
+        height: 51,
+    };
+    let to = |shade| [Load::Clear(ClearValue::Float(shade))];
+    let passes = [
+        (to([1.0, 0.5, 0.25, 0.75]), whole(extent), true),
+        (to([0.5, 0.25, 0.75, 1.0]), whole(extent), false),
+        (to([0.125, 0.75, 1.0, 0.5]), part, true),
+    ];
+    let (rig, _) = agrees("part of a frame", || Scene {
+        extent,
+        samples: 4,
+        colour: &[(Format::Rgba16Float, true)],
+        depth_stencil: None,
+        passes: passes
+            .iter()
+            .map(|&(ref loads, area, resolves)| ScenePass {
+                loads,
+                depth_load: Load::Keep,
+                stencil_load: Load::Keep,
+                area,
+                resolves,
+                draws: vec![SceneDraw {
+                    targets: &targets,
+                    multisample: four,
+                    ..draw_of(wgsl(HALF), Some(wgsl(fragment)), extent)
+                }],
+            })
+            .collect(),
+    });
+    // One each for the two over all of it, and the third's own and average.
+    assert_eq!(rig.model.counts().frames, 4);
+}
+
+/// A pass clearing one aspect of a pair keeps the other, tested against and
+/// written as each was left.
+#[test]
+fn a_pass_clears_a_depth_or_a_stencil_keeping_the_other() {
+    let extent = [130, 70];
+    let vertex = "
+var<immediate> deep: f32;
+@vertex fn half(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 1.0, i == 1u), select(-1.0, 1.0, i == 2u), deep, 1.0);
+}";
+    let to = |depth, stencil| Load::Clear(ClearValue::DepthStencil { depth, stencil });
+    let raised = StencilFaceState {
+        fail: StencilOp::Keep,
+        pass: StencilOp::IncrementAndWrap,
+        depth_fail: StencilOp::Invert,
+        compare: CompareOp::Always,
+        compare_mask: 0xff,
+        write_mask: 0xff,
+    };
+    let state = DepthStencilState {
+        stencil: Some([raised; 2]),
+        ..tested(Format::Depth24PlusStencil8, CompareOp::Less, true)
+    };
+    let (near, middle) = ([0.25f32.to_bits()], [0.5f32.to_bits()]);
+    let draw = |push| SceneDraw {
+        push,
+        depth_stencil: Some(state),
+        ..draw_of(wgsl(vertex), None, extent)
+    };
+    agrees("one aspect at a time", || Scene {
+        extent,
+        samples: 1,
+        colour: &[],
+        depth_stencil: Some(Format::Depth24PlusStencil8),
+        passes: [
+            (to(0.75, 3), to(0.75, 3), whole(extent), &middle),
+            (to(0.375, 0), Load::Keep, whole(extent), &near),
+            (
+                Load::Keep,
+                to(0.0, 9),
+                Rect {
+                    x: 3,
+                    y: 5,
+                    width: 60,
+                    height: 33,
+                },
+                &middle,
+            ),
+        ]
+        .into_iter()
+        .map(|(depth_load, stencil_load, area, push)| ScenePass {
+            loads: &[],
+            depth_load,
+            stencil_load,
+            area,
+            resolves: true,
+            draws: vec![draw(push)],
+        })
+        .collect(),
+    });
+}
+
+/// The early depth buffer hides nothing a later draw is to show: a draw whose
+/// every fragment fails a test going neither way leaves in it none of the
+/// nearer depths it was drawn at.
+#[test]
+fn depths_a_failing_draw_was_drawn_at_never_reach_the_early_depth_buffer() {
+    let vertex = "
+struct Given { deep: f32, tint: u32 }
+var<immediate> given: Given;
+@vertex fn covering(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), given.deep, 1.0);
+}";
+    let fragment = "
+struct Given { deep: f32, tint: u32 }
+var<immediate> given: Given;
+@fragment fn paint() -> @location(0) vec4u { return vec4u(given.tint); }";
+    let extent = [70, 40];
+    let targets = [replacing(Format::Rgba32Uint)];
+    let format = Format::Depth32Float;
+    let pushes = [(0.5f32, 1), (0.25, 2), (0.375, 3)].map(|(deep, tint)| [deep.to_bits(), tint]);
+    for failing in [CompareOp::Equal, CompareOp::Never] {
+        let compares = [CompareOp::Less, failing, CompareOp::Less];
+        let what = format!("{failing:?}");
+        let (rig, drawn) = agrees(&what, || Scene {
+            depth_stencil: Some(format),
+            ..one_pass(
+                extent,
+                (&WORDS, &NO_WORDS),
+                pushes
+                    .iter()
+                    .zip(compares)
+                    .map(|(push, compare)| SceneDraw {
+                        push,
+                        targets: &targets,
+                        depth_stencil: Some(tested(format, compare, true)),
+                        ..draw_of(wgsl(vertex), Some(wgsl(fragment)), extent)
+                    })
+                    .collect(),
+            )
+        });
+        assert_eq!(rig.model.counts().early_draws, 3, "{what}: each uses it");
+        assert_eq!(drawn.colour[0][0], 3, "{what}: the last shows");
+    }
+}
+
+/// The steps of each pass of the job first queued.
+fn steps(rig: &Rig) -> Vec<Vec<&'static str>> {
+    let work = rig.engine.shared.work.lock();
+    let job = work.jobs.front().expect("a job queued");
+    let commands = job.commands();
+    let passes = commands
+        .iter()
+        .filter_map(|command| Pass::of(&command).unwrap_or_else(|loss| panic!("{loss:?}")));
+    let named = |step| match step {
+        Step::Clear(_) => "clear",
+        Step::Draw => "draw",
+        Step::Resolve(_) => "resolve",
+    };
+    passes
+        .map(|pass| (0..).map_while(|at| pass.step(at, 0)).map(named).collect())
+        .collect()
+}
+
+/// A pass clears and averages in its one frame what whole tiles hold, and in
+/// steps of their own round it what they do not; one left nothing to do has no
+/// step at all.
+#[test]
+fn a_pass_is_the_steps_its_area_needs() {
+    let extent = [150, 90];
+    let part = Rect {
+        x: 21,
+        y: 13,
+        width: 90,
+        height: 51,
+    };
+    let clear = Load::Clear(ClearValue::DepthStencil {
+        depth: 0.5,
+        stencil: 1,
+    });
+    let shade = [Load::Clear(ClearValue::Float([0.5; 4]))];
+    let kept = [Load::Keep];
+    let passes = |cases: &[(Rect, bool, [Load; 2])]| {
+        cases
+            .iter()
+            .map(|&(area, clears, [depth_load, stencil_load])| ScenePass {
+                loads: if clears { &shade } else { &kept },
+                depth_load,
+                stencil_load,
+                area,
+                resolves: true,
+                draws: Vec::new(),
+            })
+            .collect()
+    };
+    let of = |samples, resolved, cases: &[(Rect, bool, [Load; 2])]| {
+        let rig = rig();
+        let context = rig.context();
+        let scene = Scene {
+            extent,
+            samples,
+            colour: &[(Format::Rgba8Unorm, resolved)],
+            depth_stencil: Some(Format::Depth24PlusStencil8),
+            passes: passes(cases),
+        };
+        let _drawn = scene.draw(&context, DEADLINE).expect("submitted");
+        steps(&rig)
+    };
+    let (keep, both) = ([Load::Keep; 2], [clear; 2]);
+    let resolved = of(
+        4,
+        true,
+        &[
+            (whole(extent), true, both),
+            (whole(extent), false, keep),
+            (part, true, both),
+            (part, false, keep),
+        ],
+    );
+    let expected: [&[&str]; 4] = [
+        &["draw"],
+        &["draw"],
+        &["clear", "clear", "resolve"],
+        &["resolve"],
+    ];
+    assert_eq!(resolved, expected);
+    let kept = of(
+        1,
+        false,
+        &[
+            (whole(extent), false, keep),
+            (whole(extent), false, [clear, Load::Keep]),
+            (whole(extent), false, [Load::Keep, clear]),
+            (part, false, both),
+        ],
+    );
+    let expected: [&[&str]; 4] = [&[], &["clear"], &["clear"], &["clear"]];
+    assert_eq!(kept, expected);
+}
+
+/// A pipeline of [`COVERING`]'s vertices and `fragment`'s shading, made in
+/// `context`.
+fn pipeline(
+    context: &Context,
+    (vertex, fragment): (&ShaderModule, &ShaderModule),
+) -> Result<RenderPipeline, Error> {
+    let layout = context.create_pipeline_layout(&[], PushConstants::NONE)?;
+    let stage = |module, entry_point| StageDesc {
+        module,
+        entry_point,
+        specialization: &[],
+    };
+    context.create_render_pipeline(&RenderPipelineDesc {
+        layout: &layout,
+        vertex: stage(vertex, "covering"),
+        fragment: Some(stage(fragment, "paint")),
+        vertex_buffers: &[],
+        topology: Topology::Triangles,
+        primitive_restart: false,
+        rasterization: FILLED,
+        depth_stencil: None,
+        multisample: ONE_SAMPLE,
+        targets: &[replacing(Format::Rgba32Uint)],
+        logic_op: None,
+    })
+}
+
+/// A pipeline's three programs are compiled by one worker into memory of their
+/// own, its scratch beside it, both charged; what was made of one refused, or
+/// let go, the engine gives back.
+#[test]
+fn a_render_pipeline_is_one_worker_s_and_charged_for_all_it_keeps() {
+    let fragment = format!(
+        "{}
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4u {{
+    return vec4u(crowded(u32(at.x)), 0u, 0u, 1u);
+}}",
+        crowded()
+    );
+    let mut rig = rig();
+    let context = rig.context();
+    let module = |source| {
+        context
+            .create_shader_module(wgsl(source))
+            .expect("a module")
+    };
+    let modules = (&module(COVERING), &module(&fragment));
+    let before = (
+        context.memory_used().total(),
+        rig.model.carves(),
+        rig.model.carved_bytes(),
+    );
+    let compiles = rig.model.counts().compiles;
+    let made = pipeline(&context, modules).expect("made");
+    assert_eq!(rig.model.counts().compiles, compiles + 1);
+    assert_eq!(rig.model.carves(), before.1 + 2, "its programs and scratch");
+    let carved = (rig.model.carved_bytes() - before.2) as u64;
+    assert!(context.memory_used().total() - before.0 > carved);
+    drop(made);
+    rig.settle();
+    let left = (
+        context.memory_used().total(),
+        rig.model.carves(),
+        rig.model.carved_bytes(),
+    );
+    assert_eq!((left.1, left.2), (before.1, before.2));
+
+    for (carves_first, refused) in [(0, "its programs'"), (1, "its scratch")] {
+        rig.model.set(Knobs {
+            refuse_carves: 1,
+            carves_first,
+            ..Knobs::default()
+        });
+        let error = pipeline(&context, modules).err();
+        assert_eq!(error, Some(Error::OutOfMemory), "{refused}");
+        let still = usize::from(carves_first);
+        assert_eq!(rig.model.carves(), before.1 + still, "{refused}");
+        rig.settle();
+        assert_eq!(rig.model.carves(), before.1, "{refused}");
+        assert_eq!(context.memory_used().total(), left.0, "{refused}");
+    }
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// `count` passes, each clearing a target of `extent` and drawing nothing.
+fn clearing<'a>(extent: [u32; 2], count: usize) -> Scene<'a> {
+    Scene {
+        extent,
+        samples: 1,
+        colour: &BYTES,
+        depth_stencil: None,
+        passes: (0..count)
+            .map(|_| cleared(extent, &NO_BYTES, Vec::new()))
+            .collect(),
+    }
+}
+
+/// A frame of one tile, and one of as many as a square of a thousand pixels
+/// holds.
+const SMALL: [u32; 2] = [16, 16];
+const LARGE: [u32; 2] = [1024, 1024];
+
+/// A context's memory while a scene of its is queued, and what it and the GPU
+/// hold once everything of the scene has gone.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Passed {
+    queued: u64,
+    charged: u64,
+    carves: usize,
+    carved: usize,
+}
+
+impl Rig {
+    fn pass(&mut self, context: &Context, scene: Scene<'_>) -> Passed {
+        let drawn = scene.draw(context, DEADLINE).expect("submitted");
+        let queued = context.memory_used().total();
+        self.settle();
+        drawn.fence().wait(Duration64::ZERO).expect("drawn");
+        drop(drawn);
+        self.settle();
+        Passed {
+            queued,
+            charged: context.memory_used().total(),
+            carves: self.model.carves(),
+            carved: self.model.carved_bytes(),
+        }
+    }
+}
+
+/// What a pass's frame lies in is charged as it is submitted and kept for the
+/// next, made larger where one needs more, cut once passes enough have needed
+/// far less, and given back with its context.
+#[test]
+fn a_context_keeps_what_its_passes_need_and_cuts_what_they_long_have_not() {
+    let looked_back = crate::kept::PASSES_LOOKED_BACK as usize;
+    let mut rig = rig();
+    let domains = rig.model.domains();
+    let context = rig.context();
+    let bare = (rig.model.carves(), rig.model.carved_bytes());
+    let first = rig.pass(&context, clearing(SMALL, 1));
+    assert_eq!(first.carves, bare.0 + 2, "what is read, and what is binned");
+    let again = rig.pass(&context, clearing(SMALL, 1));
+    assert_eq!(again, first, "charged what it keeps, and makes no more");
+
+    let grown = rig.pass(&context, clearing(LARGE, 1));
+    assert_eq!(grown.carves, first.carves, "made again, not beside");
+    let more = grown.carved - first.carved;
+    assert!(more > 0);
+    assert_eq!(grown.charged - first.charged, more as u64, "charged whole");
+    let seen = rig.pass(&context, clearing(SMALL, looked_back - 3));
+    assert_eq!(seen.carved, grown.carved, "one of those passes needed it");
+    let still = rig.pass(&context, clearing(SMALL, looked_back - 1));
+    assert_eq!(still.carved, grown.carved, "not yet looked back at again");
+    let cut = rig.pass(&context, clearing(SMALL, 1));
+    assert_eq!((cut.carves, cut.carved), (first.carves, first.carved));
+    assert_eq!(grown.charged - cut.charged, more as u64, "given back whole");
+
+    drop(context);
+    rig.settle();
+    assert_eq!((rig.model.carves(), rig.model.domains()), (0, domains));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// What is kept is not cut while work submitted against it waits, which then
+/// needs no more than it was charged.
+#[test]
+fn what_is_kept_is_not_cut_while_work_charged_against_it_waits() {
+    let looked_back = crate::kept::PASSES_LOOKED_BACK as usize;
+    let mut rig = rig();
+    let context = rig.context();
+    let grown = rig.pass(&context, clearing(LARGE, 1));
+    let small = clearing(SMALL, 2 * looked_back).draw(&context, DEADLINE);
+    let small = small.expect("submitted");
+    let large = clearing(LARGE, 1).draw(&context, DEADLINE);
+    let large = large.expect("submitted");
+    let carves = rig.model.counts().carves;
+    rig.settle();
+    for drawn in [&small, &large] {
+        drawn.fence().wait(Duration64::ZERO).expect("drawn");
+    }
+    assert_eq!(rig.model.counts().carves, carves, "none made again");
+    drop((small, large));
+    rig.settle();
+    assert_eq!(rig.model.carved_bytes(), grown.carved);
+    assert_eq!(rig.model.breaches(), []);
+}
+
+impl Rig {
+    fn limited(&self, limit: u64) -> Context {
+        self.device
+            .create_context(&ContextDesc {
+                memory_limit: Some(limit),
+            })
+            .expect("a context")
+    }
+
+    /// The limit a context is left nothing of once `scene` is submitted in it.
+    /// Its domain's table shrinks with its limit, so it is found in steps.
+    fn exactly<'a>(&mut self, scene: impl Fn() -> Scene<'a>) -> u64 {
+        let queued = |context: &Context| {
+            let _drawn = scene().draw(context, DEADLINE).expect("submitted");
+            context.memory_used().total()
+        };
+        let mut limit = queued(&self.context());
+        loop {
+            let used = queued(&self.limited(limit));
+            if used == limit {
+                break;
+            }
+            limit = used;
+        }
+        self.settle();
+        limit
+    }
+}
+
+/// A submission whose passes need more than the context's limit leaves is
+/// refused, the context losing nothing.
+#[test]
+fn a_pass_past_the_context_s_limit_is_refused_as_it_is_submitted() {
+    let mut rig = rig();
+    let limit = rig.exactly(|| clearing(LARGE, 1));
+    let (enough, short) = (rig.limited(limit), rig.limited(limit - 1));
+    let refused = clearing(LARGE, 1).draw(&short, DEADLINE).err();
+    assert_eq!(refused, Some(Error::OverLimit));
+    rig.pass(&short, clearing(SMALL, 1));
+    rig.pass(&enough, clearing(LARGE, 1));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// A pass the kernel refuses either kind of its memory loses its own context,
+/// nothing of it run and the GPU not reset.
+#[test]
+fn a_pass_refused_its_memory_loses_its_context_alone() {
+    let mut rig = rig();
+    for carves_first in [0, 1] {
+        let context = rig.context();
+        let drawn = clearing(SMALL, 1).draw(&context, DEADLINE);
+        let drawn = drawn.expect("submitted");
+        rig.model.set(Knobs {
+            refuse_carves: 1,
+            carves_first,
+            ..Knobs::default()
+        });
+        rig.settle();
+        let lost = drawn.fence().wait(Duration64::ZERO);
+        assert_eq!(lost, Err(Error::Lost(Loss::OutOfMemory)), "{carves_first}");
+    }
+    assert_eq!(rig.model.counts().frames, 0);
+    assert_eq!(
+        rig.logged(|record| matches!(record, Record::Reset { .. })),
+        0
+    );
+    let next = rig.context();
+    rig.pass(&next, clearing(SMALL, 1));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// The points of a draw whose lists take more than a tile's memory starts
+/// with.
+const MANY: u32 = 4096;
+
+/// Many points over one tile, each shaded by its own number.
+fn many_points(targets: &[tairix_gpu::ColourTarget; 1]) -> Scene<'_> {
+    let vertex = "
+struct Placed {
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) tint: u32,
+}
+@vertex fn place(@builtin(vertex_index) i: u32) -> Placed {
+    let at = vec2f(vec2u(i % 13u, i % 15u)) + 0.5;
+    return Placed(vec4f(at / 8.0 - 1.0, 0.25, 1.0), i);
+}";
+    let fragment = "
+@fragment fn paint(@location(0) @interpolate(flat) tint: u32) -> @location(0) vec4u {
+    return vec4u(tint, 0u, 0u, 1u);
+}";
+    let draw = SceneDraw {
+        targets,
+        topology: Topology::Points,
+        count: SceneCount::Direct {
+            positions: 0..MANY,
+            base_vertex: 0,
+            instances: 0..1,
+        },
+        ..draw_of(wgsl(vertex), Some(wgsl(fragment)), SMALL)
+    };
+    one_pass(SMALL, (&WORDS, &NO_WORDS), vec![draw])
+}
+
+/// A frame whose lists outgrow what its tiles start with is given more as its
+/// binner asks, kept with the rest and made one with it for the next, which
+/// then asks for none.
+#[test]
+fn a_binner_out_of_memory_is_given_more_which_the_next_pass_starts_with() {
+    let targets = [replacing(Format::Rgba32Uint)];
+    let mut rig = rig();
+    let context = rig.context();
+    let bare = rig.model.carves();
+    let drawn = rig.draw_in(&context, many_points(&targets));
+    matches("many points", &drawn.expect("drawn"), many_points(&targets));
+    rig.settle();
+    let given = rig.model.counts().overflows;
+    assert!(given > 0, "asked for more");
+    assert_eq!(rig.model.carves(), bare + 2 + given as usize, "kept apart");
+    let grown = rig.model.carved_bytes();
+    let drawn = rig.draw_in(&context, many_points(&targets));
+    matches(
+        "many points again",
+        &drawn.expect("drawn"),
+        many_points(&targets),
+    );
+    rig.settle();
+    assert_eq!(rig.model.counts().overflows, given, "asked for none");
+    assert_eq!(rig.model.carves(), bare + 2, "one carve");
+    assert_eq!(rig.model.carved_bytes(), grown, "of all that was given");
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// A binner asks before it is wholly out of what it was given, so may ask
+/// however much that is: one asking of every pass leaves its context keeping a
+/// few times what they need, however many run.
+#[test]
+fn a_binner_asking_for_what_it_does_not_take_is_not_kept_ever_more() {
+    let mut rig = rig_with(Knobs {
+        out_of_memory: 1,
+        ..Knobs::default()
+    });
+    let context = rig.context();
+    let bare = rig.model.carved_bytes();
+    let first = rig.pass(&context, clearing(SMALL, 1));
+    let after = |rig: &mut Rig, passes| rig.pass(&context, clearing(SMALL, passes)).carved;
+    let settled = after(&mut rig, 10);
+    assert_eq!(rig.model.counts().overflows, 11, "asked of every pass");
+    assert_eq!(after(&mut rig, 30), settled, "and kept no more for asking");
+    assert!(settled - bare <= 8 * (first.carved - bare), "{settled}");
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// A binner asking for memory the kernel or the context's limit refuses has
+/// the GPU reset under it, its context alone lost for memory.
+#[test]
+fn a_binner_starved_of_memory_loses_its_context_and_resets_the_gpu() {
+    let targets = [replacing(Format::Rgba32Uint)];
+    let starved = |rig: &mut Rig, context: &Context, knobs: Knobs| {
+        let drawn = many_points(&targets).draw(context, DEADLINE);
+        let drawn = drawn.expect("submitted");
+        rig.engine.step();
+        assert!(rig.engine.busy(), "its memory made and its binning begun");
+        rig.model.set(knobs);
+        rig.settle();
+        let lost = drawn.fence().wait(Duration64::ZERO);
+        assert_eq!(lost, Err(Error::Lost(Loss::OutOfMemory)));
+        let why = ResetCause::Starved;
+        assert_eq!(rig.logged(|record| *record == Record::Reset { why }), 1);
+        drop(drawn);
+        rig.model.set(Knobs::default());
+        let next = rig.context();
+        rig.pass(&next, clearing(SMALL, 1));
+        assert_eq!(rig.model.breaches(), []);
+    };
+    let late = Knobs {
+        late: true,
+        ..Knobs::default()
+    };
+    let mut refused = rig_with(late);
+    let context = refused.context();
+    starved(
+        &mut refused,
+        &context,
+        Knobs {
+            refuse_carves: 1,
+            ..late
+        },
+    );
+
+    let mut limited = rig();
+    let limit = limited.exactly(|| many_points(&targets));
+    limited.model.set(late);
+    let context = limited.limited(limit);
+    starved(&mut limited, &context, late);
+}
+
+/// A draw of eight indices of `format`, over part of their numbers, once for
+/// each of `records`, adding each fragment's shade to what is there, so every
+/// primitive drawn shows, and how often.
+fn listed<'a>(
+    (topology, restart): (Topology, bool),
+    (format, indices): (IndexFormat, &'a [u8]),
+    records: &'a [[u32; 5]],
+    targets: &'a [ColourTarget; 1],
+) -> Scene<'a> {
+    let vertex = "
+struct Placed {
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) shade: vec4f,
+}
+@vertex fn place(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Placed {
+    let turned = vec2f(f32(i * 11u % 16u), f32(i * 5u % 14u)) + 0.5;
+    let shade = vec4f(1.0, f32(i % 4u), f32(k), 1.0);
+    return Placed(vec4f((turned + f32(k)) / 8.0 - 1.0, 0.25, 1.0), shade);
+}";
+    let fragment = "
+@fragment fn paint(@location(0) @interpolate(flat) shade: vec4f) -> @location(0) vec4f {
+    return shade;
+}";
+    let draw = SceneDraw {
+        targets,
+        topology,
+        restart,
+        indices: Some((format, indices)),
+        count: SceneCount::Indirect {
+            records: records.as_flattened(),
+            count: u32::try_from(records.len()).expect("few"),
+            stride: 20,
+        },
+        ..draw_of(wgsl(vertex), Some(wgsl(fragment)), SMALL)
+    };
+    one_pass(SMALL, (&HALVES, &NO_BYTES), vec![draw])
+}
+
+/// A target of halves, whose sums of whole numbers are exact.
+const HALVES: [(Format, bool); 1] = [(Format::Rgba16Float, false)];
+
+/// [`HALVES`] added into.
+const ADDING: [ColourTarget; 1] = [ColourTarget {
+    blend: Some(Blend {
+        source_color: BlendFactor::One,
+        destination_color: BlendFactor::One,
+        color: BlendOp::Add,
+        source_alpha: BlendFactor::One,
+        destination_alpha: BlendFactor::One,
+        alpha: BlendOp::Add,
+    }),
+    ..replacing(Format::Rgba16Float)
+}];
+
+/// Eight indices, their fifth starting a strip or fan afresh where `restart`.
+fn eight(format: IndexFormat, restart: bool) -> Vec<u8> {
+    let indices = [9, 2, 7, 12, if restart { u32::MAX } else { 3 }, 14, 5, 8];
+    let width = usize::try_from(format.bytes()).expect("small");
+    let bytes = indices.iter().map(|index| index.to_le_bytes());
+    bytes.flat_map(|bytes| bytes[..width].to_vec()).collect()
+}
+
+/// Records of every sort beside the eight indices: within them, running past
+/// them by one and by many, begun at their end and past it, and within them
+/// again, each instanced and with a base vertex of its own.
+const REACHING: [[u32; 5]; 6] = [
+    [6, 2, 0, 1, 0],
+    [5, 1, 4, 2, 0],
+    [40, 2, 1, 5, 1],
+    [7, 1, 8, 3, 0],
+    [9, 2, 11, 4, 0],
+    [8, 1, 0, 0, 2],
+];
+
+/// What a record's indices past its buffer draw is what noughts there would,
+/// whatever they make and however wide, instance by instance and in order.
+#[test]
+fn a_record_past_its_buffer_s_indices_draws_as_noughts_there_would() {
+    for (topology, restart) in [
+        (Topology::Points, false),
+        (Topology::Lines, false),
+        (Topology::LineStrip, true),
+        (Topology::Triangles, false),
+        (Topology::TriangleStrip, false),
+        (Topology::TriangleStrip, true),
+        (Topology::TriangleFan, true),
+    ] {
+        for format in [IndexFormat::U16, IndexFormat::U32] {
+            let indices = eight(format, restart);
+            let what = format!("{topology:?} of {format:?}, restarting: {restart}");
+            let (_, drawn) = agrees(&what, || {
+                listed((topology, restart), (format, &indices), &REACHING, &ADDING)
+            });
+            assert!(drawn.colour[0].iter().any(|&byte| byte != 0), "{what}");
+        }
+    }
+}
+
+/// A pass's index lists are charged as they are made, a few blocks for however
+/// many, and go with their charge once the next pass is fitted.
+#[test]
+fn a_pass_s_index_lists_are_charged_in_a_few_blocks_and_gone_by_the_next() {
+    const LISTS: usize = 300;
+    const HELD: u16 = 999;
+    // Lines of no length, but the last, from the last index to nought.
+    let indices = vec![9u16.to_le_bytes(); HELD.into()].concat();
+    let lines = |positions: u16| [[positions.into(), 1, 0, 0, 0]; LISTS];
+    let (within, past) = (lines(HELD), lines(HELD + 500));
+    let scene = |records| {
+        let of = (Topology::Lines, false);
+        listed(of, (IndexFormat::U16, &indices), records, &ADDING)
+    };
+    let mut rig = rig();
+    let context = rig.context();
+    // Its binner asks for no more once this has run.
+    rig.pass(&context, scene(&past));
+    let made = rig.pass(&context, scene(&past));
+    assert_eq!(rig.pass(&context, scene(&past)), made, "none kept beside");
+    let bare = rig.pass(&context, scene(&within));
+    let blocks = made.carves - bare.carves;
+    assert!((2..12).contains(&blocks), "{blocks} blocks");
+    let lists = made.carved - bare.carved;
+    let least = LISTS * 2 * usize::from(HELD + 1);
+    assert!((least..=2 * least).contains(&lists), "{lists} bytes");
+    assert_eq!(made.charged - bare.charged, lists as u64);
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// An index list the machine or the context's limit refuses loses its context
+/// for memory, nothing of its pass run and the GPU not reset.
+#[test]
+fn an_index_list_refused_its_memory_loses_its_context_alone() {
+    let indices = eight(IndexFormat::U32, false);
+    let points = (Topology::Points, false);
+    let scene = |records| listed(points, (IndexFormat::U32, &indices), records, &ADDING);
+    let mut rig = rig();
+    let frames = rig.model.counts().frames;
+    // More noughts than a context may hold, and one list the kernel refuses.
+    let vast = [[1 << 30, 1, 0, 0, 0]];
+    let past = [[9, 1, 0, 0, 0]];
+    for (records, refuse_carves) in [(&vast, 0), (&past, 1)] {
+        let context = rig.context();
+        let drawn = scene(records).draw(&context, DEADLINE).expect("submitted");
+        rig.model.set(Knobs {
+            refuse_carves,
+            carves_first: 2,
+            ..Knobs::default()
+        });
+        rig.settle();
+        let lost = drawn.fence().wait(Duration64::ZERO);
+        assert_eq!(lost, Err(Error::Lost(Loss::OutOfMemory)), "{records:?}");
+    }
+    rig.model.set(Knobs::default());
+    assert_eq!(rig.model.counts().frames, frames);
+    let reset = |record: &Record| matches!(record, Record::Reset { .. });
+    assert_eq!(rig.logged(reset), 0);
+    let next = rig.context();
+    rig.pass(&next, scene(&past));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// Records of one more vertex, and of one more index, than the V3D draws at
+/// once.
+const PAST: [u32; 5] = [MAX_DRAW_INDEX + 2, 1, 0, 0, 0];
+const PAST_INDICES: [u32; 5] = [MAX_DRAW_INDICES + 1, 1, 0, 0, 0];
+
+/// A record making more than the V3D draws at once loses its context, the GPU
+/// not reset.
+#[test]
+fn a_record_past_what_the_gpu_draws_at_once_loses_its_context() {
+    let targets = [replacing(Format::Rgba32Uint)];
+    let fragment = "@fragment fn paint() -> @location(0) vec4u { return vec4u(1u); }";
+    let scene = |records: &'static [u32], indexed: bool| {
+        let draw = SceneDraw {
+            targets: &targets,
+            count: SceneCount::Indirect {
+                records,
+                count: 1,
+                stride: 20,
+            },
+            indices: indexed.then_some((tairix_gpu::IndexFormat::U32, &[0; 12][..])),
+            ..draw_of(wgsl(COVERING), Some(wgsl(fragment)), SMALL)
+        };
+        one_pass(SMALL, (&WORDS, &NO_WORDS), vec![draw])
+    };
+    let mut rig = rig();
+    for (records, indexed) in [(&PAST, false), (&PAST_INDICES, true)] {
+        let lost = rig.draw(scene(records, indexed)).err();
+        assert_eq!(lost, Some(Error::Lost(Loss::Fault)), "indexed: {indexed}");
+    }
+    assert_eq!(
+        rig.logged(|record| matches!(record, Record::Reset { .. })),
+        0
+    );
+    assert_eq!(rig.model.breaches(), []);
+}

@@ -278,7 +278,7 @@ impl LiveMeters {
             self.cpu.push(busy);
         }
         if let Some(memory) = sample.memory_pressure {
-            self.memory.push(memory.used_permille);
+            self.memory.push(memory.committed_permille());
         }
         if let Some(count) = process_count(sample) {
             self.processes.push(count);

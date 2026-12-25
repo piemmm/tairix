@@ -15,8 +15,9 @@ use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::select::{FlagA, Held, Sel};
 use super::{imm, push, Refusal, Unsupported};
-use crate::program::{index_bits, Axis, Uniform, LANES};
+use crate::program::{index_bits, invocations, Axis, Uniform, LANES};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
+use crate::texture::{ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
 
 /// A pointer's offset once it is past its object.
 pub(super) const INVALID: u32 = u32::MAX;
@@ -27,15 +28,34 @@ const MAX_OPS: u32 = 8;
 /// The most descriptors of one binding a varying element is chosen among.
 pub(super) const MAX_LADDER: u32 = 64;
 
-/// The TMU's configuration word: all ones but the operation, per-pixel
-/// lanes and the data's type.
+/// The configuration word of an access of covered lanes.
 fn config(op: u32, vec2: bool) -> u32 {
     let ty = if vec2 { 2 } else { 7 };
-    0xffff_ff00 | (op << 3) | (1 << 7) | ty
+    ACCESS_PAST | ACCESS_OP.put(op) | ACCESS_PER_LANE.mask() | ACCESS_TYPE.put(ty)
 }
 
 /// A regular access of one 32-bit word, which `tmua` implies.
 const REGULAR: u32 = 0xffff_ffff;
+
+/// The configuration of a regular access every lane that computes makes: a
+/// covered lane, or where lanes read their quads' others, each of a quad.
+pub(super) const fn regular(quads: bool) -> u32 {
+    if quads {
+        REGULAR & !ACCESS_PER_LANE.mask()
+    } else {
+        REGULAR
+    }
+}
+
+/// The register an access configured by `config` is issued through, and the
+/// uniform configuring it where that register implies none.
+pub(super) const fn issue(config: u32) -> (Magic, Option<Uniform>) {
+    if config == REGULAR {
+        (Magic::Tmua, None)
+    } else {
+        (Magic::Tmuau, Some(Uniform::Constant(config)))
+    }
+}
 
 /// A load issued and not yet collected: its destination, and the temporary
 /// set where the lane issued it with what a lane that did not reads instead.
@@ -168,6 +188,21 @@ impl Sel<'_> {
         Ok(())
     }
 
+    /// Flag A narrowed to covered lanes where lanes read their quads' others:
+    /// an atomic is made by none beside them, which reads back nought.
+    fn and_covered(&mut self) -> Result<(), Refusal> {
+        if !self.quads {
+            return Ok(());
+        }
+        let covered = self.coverage()?;
+        self.update(Op::Mul(MulOp::Mov), covered, None, Update::AndNz)
+    }
+
+    /// The configuration of a regular access every lane that computes makes.
+    fn regular(&self) -> u32 {
+        regular(self.quads)
+    }
+
     /// Each of `data` written for the next access, ahead of its guard: the
     /// guard's flag lives to the address, and spill code cannot fill a value
     /// read while it does.
@@ -213,11 +248,7 @@ impl Sel<'_> {
         } else {
             None
         };
-        let magic = if cfg == REGULAR {
-            Magic::Tmua
-        } else {
-            Magic::Tmuau
-        };
+        let (magic, uniform) = issue(cfg);
         // Every lane issues the access, so none reads back what the TMU last
         // held for another.
         let mut addr = if guard {
@@ -248,9 +279,7 @@ impl Sel<'_> {
                 Some(byte),
             )
         };
-        if cfg != REGULAR {
-            addr.uniform = Some(Uniform::Constant(cfg));
-        }
+        addr.uniform = uniform;
         self.emit(addr)?;
         self.pending.ops += 1;
         match dst {
@@ -263,18 +292,6 @@ impl Sel<'_> {
     /// The pointer `reg`'s element and offset.
     fn pointer(&mut self, reg: Reg) -> Result<(Src, Src), Refusal> {
         Ok((self.src(reg, 0)?, self.src(reg, 1)?))
-    }
-
-    /// The constant word `word` of `reg`, where it is a constant.
-    pub(super) fn constant(&self, reg: Reg, word: u32) -> Option<u32> {
-        reg.is_constant()
-            .then(|| {
-                self.shader
-                    .constants
-                    .get((reg.slot() + word) as usize)
-                    .copied()
-            })
-            .flatten()
     }
 
     /// `offset + by`, past its object where it was already, or where the
@@ -556,7 +573,7 @@ impl Sel<'_> {
         self.room(1, &[element, offset])?;
         let (base, range) = self.base(space, element, known)?;
         let byte = self.within(offset, scalar, range)?;
-        self.access((base, byte), REGULAR, true, Some(dst))
+        self.access((base, byte), self.regular(), true, Some(dst))
     }
 
     /// `value` stored as a scalar.
@@ -581,6 +598,20 @@ impl Sel<'_> {
         let six = self.konst(6)?;
         let bytes = self.add(AddOp::Shl, slot, six)?;
         self.add(AddOp::Add, base, bytes)
+    }
+
+    /// The word each lane holds in its scratch slot `slot` loaded into `dst`.
+    pub(super) fn load_slot(&mut self, slot: u32, dst: u32) -> Result<(), Refusal> {
+        self.room(1, &[])?;
+        let slot = self.konst(slot)?;
+        let address = self.slot_address(slot)?;
+        self.load_at((address, Src::Imm(imm(0)?)), dst)
+    }
+
+    /// The word a base and its offset address in every lane loaded into
+    /// `dst`, the queue having room for it.
+    pub(super) fn load_at(&mut self, place: (Src, Src), dst: u32) -> Result<(), Refusal> {
+        self.access(place, self.regular(), false, Some(dst))
     }
 
     /// The scratch slot of a held word `first + offset / 4 + k`.
@@ -719,11 +750,11 @@ impl Sel<'_> {
                     push(&mut out, (k, k * 4))?;
                 }
             }
-            Plan::Scalars(first, last) => {
+            Plan::Scalars { scalars, .. } => {
                 let laid = self
                     .shader
                     .scalars
-                    .get(first as usize..last as usize)
+                    .get(scalars.0 as usize..scalars.1 as usize)
                     .ok_or(Refusal::Malformed)?;
                 for scalar in laid {
                     match scalar.bits {
@@ -762,10 +793,7 @@ impl Sel<'_> {
                         let Loc::Temp(t) = d else {
                             return Err(Refusal::Malformed);
                         };
-                        let s = self.konst(slot)?;
-                        self.room(1, &[])?;
-                        let address = self.slot_address(s)?;
-                        self.access((address, Src::Imm(imm(0)?)), REGULAR, false, Some(t))?;
+                        self.load_slot(slot, t)?;
                     }
                     None => self.mov(d, Src::Imm(imm(0)?), false)?,
                 }
@@ -788,7 +816,8 @@ impl Sel<'_> {
                     let slot = self.held_slot(first_slot, offset, k)?;
                     let address = self.slot_address(slot)?;
                     self.held_valid(offset, words, n)?;
-                    self.access((address, Src::Imm(imm(0)?)), REGULAR, true, Some(t))?;
+                    let config = self.regular();
+                    self.access((address, Src::Imm(imm(0)?)), config, true, Some(t))?;
                 }
                 Ok(())
             }
@@ -888,8 +917,8 @@ impl Sel<'_> {
                         let address = self.slot_address(s)?;
                         self.flag_a = FlagA::Unknown;
                         self.activity()?;
-                        let guard = self.divergent;
-                        self.access((address, Src::Imm(imm(0)?)), REGULAR, guard, None)?;
+                        let (config, guard) = (self.regular(), self.divergent);
+                        self.access((address, Src::Imm(imm(0)?)), config, guard, None)?;
                     }
                     None => {}
                 }
@@ -910,7 +939,8 @@ impl Sel<'_> {
             let slot = self.held_slot(first_slot, offset, k)?;
             let address = self.slot_address(slot)?;
             self.held_valid(offset, words, n)?;
-            self.access((address, Src::Imm(imm(0)?)), REGULAR, true, None)?;
+            let config = self.regular();
+            self.access((address, Src::Imm(imm(0)?)), config, true, None)?;
         }
         Ok(())
     }
@@ -1023,7 +1053,14 @@ impl Sel<'_> {
                 self.tmu_data(if compare { &data } else { &data[1..] })?;
                 let (base, range) = self.base(space, element, known)?;
                 let byte = self.within_space(space, offset, range)?;
-                self.access((base, byte), config(code, compare), true, Some(t))?;
+                self.and_covered()?;
+                // Every lane issues it, those beside a covered one of their
+                // quad on the discard region, so each reads back its own.
+                let mut config = config(code, compare);
+                if self.quads {
+                    config &= !ACCESS_PER_LANE.mask();
+                }
+                self.access((base, byte), config, true, Some(t))?;
             }
         }
         if matches!(
@@ -1057,7 +1094,8 @@ impl Sel<'_> {
         self.room(1, &[element, offset])?;
         let (base, range) = self.base(space, element, known)?;
         let byte = self.within_space(space, offset, range)?;
-        self.access((base, byte), REGULAR, true, Some(dst))
+        self.and_covered()?;
+        self.access((base, byte), self.regular(), true, Some(dst))
     }
 
     fn atomic_store(
@@ -1098,10 +1136,15 @@ impl Sel<'_> {
 
     /// The local invocation index: the payload's top bits.
     fn local_index(&mut self) -> Result<Src, Refusal> {
-        let shift = 32 - index_bits(self.invocations);
+        let [_, placed] = self.payload.ok_or(Refusal::Malformed)?;
+        let shift = 32 - index_bits(self.invocations()?);
         let s = self.konst(shift)?;
-        let p = Src::Loc(Loc::Temp(self.payload[1]));
-        self.add(AddOp::Shr, p, s)
+        self.add(AddOp::Shr, placed, s)
+    }
+
+    /// The workgroup's invocations.
+    fn invocations(&self) -> Result<u32, Refusal> {
+        invocations(self.shader.workgroup_size).ok_or(Refusal::Budget)
     }
 
     /// Each lane's workgroup memory, found once at entry: the slot of its
@@ -1136,23 +1179,11 @@ impl Sel<'_> {
     fn scratch_base(&mut self) -> Result<Src, Refusal> {
         let base = self.uniform(Uniform::Scratch)?;
         let stride = self.uniform(Uniform::ScratchStride)?;
-        let tidx = self.temp()?;
-        self.emit(MInst::alu(
-            Op::Add(AddOp::Tidx),
-            Some(Loc::Temp(tidx)),
-            None,
-            None,
-        ))?;
-        let thread = self.imul(Src::Loc(Loc::Temp(tidx)), stride)?;
-        let eidx = self.temp()?;
-        self.emit(MInst::alu(
-            Op::Add(AddOp::Eidx),
-            Some(Loc::Temp(eidx)),
-            None,
-            None,
-        ))?;
+        let thread = self.add0(AddOp::Tidx)?;
+        let thread = self.imul(thread, stride)?;
+        let lane = self.add0(AddOp::Eidx)?;
         let two = Src::Imm(imm(2)?);
-        let lane = self.add(AddOp::Shl, Src::Loc(Loc::Temp(eidx)), two)?;
+        let lane = self.add(AddOp::Shl, lane, two)?;
         let base = self.add(AddOp::Add, base, thread)?;
         self.add(AddOp::Add, base, lane)
     }
@@ -1164,7 +1195,8 @@ impl Sel<'_> {
             self.tmu_data(&[Src::Imm(imm(0)?)])?;
             let s = self.konst(slot)?;
             let address = self.slot_address(s)?;
-            self.access((address, Src::Imm(imm(0)?)), REGULAR, false, None)?;
+            let config = self.regular();
+            self.access((address, Src::Imm(imm(0)?)), config, false, None)?;
         }
         Ok(())
     }
@@ -1176,7 +1208,7 @@ impl Sel<'_> {
         if words == 0 {
             return Ok(());
         }
-        let size = self.invocations;
+        let size = self.invocations()?;
         let index = self.local_index()?;
         let base = self.workgroup_base()?;
         let two = Src::Imm(imm(2)?);
@@ -1201,7 +1233,6 @@ impl Sel<'_> {
     }
 
     /// Each built-in the shader is given, written where it is held.
-    #[expect(clippy::too_many_lines, reason = "one arm per built-in")]
     pub(super) fn give_builtins(&mut self) -> Result<(), Refusal> {
         use tairix_shaderir::ir::Builtin;
         for given in self.shader.given.clone() {
@@ -1244,7 +1275,8 @@ impl Sel<'_> {
                 }
                 Builtin::SubgroupSize => push(&mut values, self.konst(LANES)?)?,
                 Builtin::NumSubgroups => {
-                    push(&mut values, self.konst(self.invocations.div_ceil(LANES))?)?;
+                    let batches = self.invocations()?.div_ceil(LANES);
+                    push(&mut values, self.konst(batches)?)?;
                 }
                 Builtin::SubgroupId => {
                     let index = self.local_index()?;
@@ -1252,30 +1284,16 @@ impl Sel<'_> {
                     push(&mut values, self.add(AddOp::Shr, index, four)?)?;
                 }
                 Builtin::SubgroupLocalInvocationId => {
-                    let t = self.temp()?;
-                    self.emit(MInst::alu(
-                        Op::Add(AddOp::Eidx),
-                        Some(Loc::Temp(t)),
-                        None,
-                        None,
-                    ))?;
-                    push(&mut values, Src::Loc(Loc::Temp(t)))?;
+                    push(&mut values, self.add0(AddOp::Eidx)?)?;
                 }
                 Builtin::SubgroupEqMask
                 | Builtin::SubgroupGeMask
                 | Builtin::SubgroupGtMask
                 | Builtin::SubgroupLeMask
                 | Builtin::SubgroupLtMask => {
-                    let eidx = self.temp()?;
-                    self.emit(MInst::alu(
-                        Op::Add(AddOp::Eidx),
-                        Some(Loc::Temp(eidx)),
-                        None,
-                        None,
-                    ))?;
-                    let e = Src::Loc(Loc::Temp(eidx));
+                    let lane = self.add0(AddOp::Eidx)?;
                     let one = Src::Imm(imm(1)?);
-                    let bit = self.add(AddOp::Shl, one, e)?;
+                    let bit = self.add(AddOp::Shl, one, lane)?;
                     let below = self.add(AddOp::Sub, bit, one)?;
                     let lanes = self.konst(0xffff)?;
                     let mask = match given.which {
@@ -1298,24 +1316,36 @@ impl Sel<'_> {
                     }
                 }
                 Builtin::HelperInvocation => {
-                    return Err(Refusal::Unsupported(Unsupported::Fragment))
+                    let covered = self.coverage()?;
+                    self.zero_test(covered)?;
+                    push(
+                        &mut values,
+                        self.pick(Src::Imm(imm(1)?), Src::Imm(imm(0)?))?,
+                    )?;
                 }
             }
             for (k, value) in (0u32..).zip(values) {
-                match self.held_word(given.root, 0, k, 1)? {
-                    Some(Held::Temp(t)) => self.mov(Loc::Temp(t), value, false)?,
-                    Some(Held::Scratch(slot)) => {
-                        self.room(0, &[value])?;
-                        self.tmu_data(&[value])?;
-                        let s = self.konst(slot)?;
-                        let address = self.slot_address(s)?;
-                        self.access((address, Src::Imm(imm(0)?)), REGULAR, false, None)?;
-                    }
-                    None => return Err(Refusal::Malformed),
-                }
+                let held = self
+                    .held_word(given.root, 0, k, 1)?
+                    .ok_or(Refusal::Malformed)?;
+                self.give(held, value)?;
             }
         }
         Ok(())
+    }
+
+    /// `value` written where every lane holds it before its blocks run.
+    pub(super) fn give(&mut self, held: Held, value: Src) -> Result<(), Refusal> {
+        match held {
+            Held::Temp(t) => self.mov(Loc::Temp(t), value, false),
+            Held::Scratch(slot) => {
+                self.room(0, &[value])?;
+                self.tmu_data(&[value])?;
+                let s = self.konst(slot)?;
+                let address = self.slot_address(s)?;
+                self.access((address, Src::Imm(imm(0)?)), self.regular(), false, None)
+            }
+        }
     }
 
     /// The lane's workgroup's ids in the job's slab of the grid: the
@@ -1323,8 +1353,7 @@ impl Sel<'_> {
     fn slab_ids(&mut self) -> Result<[Src; 3], Refusal> {
         let low = self.konst(0xffff)?;
         let sixteen = self.konst(16)?;
-        let p0 = Src::Loc(Loc::Temp(self.payload[0]));
-        let p1 = Src::Loc(Loc::Temp(self.payload[1]));
+        let [p0, p1] = self.payload.ok_or(Refusal::Malformed)?;
         Ok([
             self.add(AddOp::And, p0, low)?,
             self.add(AddOp::Shr, p0, sixteen)?,

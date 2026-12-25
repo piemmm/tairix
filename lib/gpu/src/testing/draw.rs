@@ -1,0 +1,524 @@
+//! Passes of draws over targets of their own, described whole and drawn on
+//! any device: what a device's drawing is held to the software device's by.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use tairix_abi::time::Duration64;
+use tairix_spirv::{Admitted, Stages};
+
+use super::compute::{
+    entry, filled, holding, submitted, words_bytes, Bindings, Given, Held, SoftwareGpu,
+};
+use crate::{
+    Allocation, AllocationDesc, Aspects, Buffer, BufferImageCopy, ColourAttachment, ColourTarget,
+    Context, DepthStencilAttachment, DepthStencilState, Draw, Drawer, Error, Extent3d, Fence,
+    Format, Image, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageView,
+    ImageViewDesc, IndexFormat, Indices, Indirect, Load, Multisample, Origin3d, Pass,
+    Rasterization, Rect, RenderPipeline, RenderPipelineDesc, StageDesc, Topology, VertexBuffer,
+    ViewDimension, Viewport,
+};
+
+/// Passes drawn in turn over one set of targets, each left zero before them.
+pub struct Scene<'a> {
+    /// Each target's pixels across and down.
+    pub extent: [u32; 2],
+    /// The samples each of their pixels holds: one, or four.
+    pub samples: u32,
+    /// Each colour target's format, and whether it has a target of one sample
+    /// that passes resolve its samples into.
+    pub colour: &'a [(Format, bool)],
+    /// The depth-stencil target's format.
+    pub depth_stencil: Option<Format>,
+    /// The passes.
+    pub passes: Vec<ScenePass<'a>>,
+}
+
+/// A pass of a [`Scene`].
+pub struct ScenePass<'a> {
+    /// What each colour target holds as it begins.
+    pub loads: &'a [Load],
+    /// What the depth-stencil target's depth does.
+    pub depth_load: Load,
+    /// What its stencil does.
+    pub stencil_load: Load,
+    /// The pixels it touches.
+    pub area: Rect,
+    /// Whether it resolves the colour targets that have one to resolve into.
+    pub resolves: bool,
+    /// Its draws.
+    pub draws: Vec<SceneDraw<'a>>,
+}
+
+/// A draw of a [`ScenePass`]: its stages' modules, whose first entry points
+/// it runs, what they and its vertices are read from, and its pipeline's and
+/// its own state.
+pub struct SceneDraw<'a> {
+    /// The vertex stage's module.
+    pub vertex: Admitted,
+    /// The fragment stage's.
+    pub fragment: Option<Admitted>,
+    /// Both stages' push constants.
+    pub push: &'a [u32],
+    /// The descriptors each binding of both stages' set 0 holds.
+    pub given: &'a [Vec<Given>],
+    /// Each vertex buffer, and the bytes it holds and no more.
+    pub buffers: &'a [(VertexBuffer<'a>, &'a [u8])],
+    /// The indices' format, and the bytes they hold.
+    pub indices: Option<(IndexFormat, &'a [u8])>,
+    /// Its vertices and instances.
+    pub count: SceneCount<'a>,
+    /// What its vertices make.
+    pub topology: Topology,
+    /// Whether an index of all ones restarts a strip or fan.
+    pub restart: bool,
+    /// How its primitives are rasterised.
+    pub rasterization: Rasterization,
+    /// Its depth and stencil tests.
+    pub depth_stencil: Option<DepthStencilState>,
+    /// Its samples.
+    pub multisample: Multisample,
+    /// How it writes each colour target.
+    pub targets: &'a [ColourTarget],
+    /// Its viewport.
+    pub viewport: Viewport,
+    /// The pixels it may touch.
+    pub scissor: Rect,
+    /// What its stencil test compares with and writes.
+    pub stencil_reference: u8,
+    /// What its blend factors read.
+    pub blend_constant: [f32; 4],
+}
+
+/// The vertices and instances a [`SceneDraw`] makes.
+#[derive(Clone, Debug)]
+pub enum SceneCount<'a> {
+    /// These vertices, or indices each added to `base_vertex`, for each of
+    /// these instances.
+    Direct {
+        /// The vertices, or indices.
+        positions: Range<u32>,
+        /// What each index is added to.
+        base_vertex: i32,
+        /// The instances.
+        instances: Range<u32>,
+    },
+    /// Those of each of `count` records.
+    Indirect {
+        /// The words holding the records.
+        records: &'a [u32],
+        /// How many there are.
+        count: u32,
+        /// The bytes from one to the next.
+        stride: u32,
+    },
+}
+
+/// What a [`Scene`]'s targets and descriptors hold once it is drawn.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Pictures {
+    /// Each colour target's texels, tightly packed from its top row: a
+    /// resolved target's one-sample twin's, none for a multisampled target
+    /// that is not.
+    pub colour: Vec<Vec<u8>>,
+    /// The depth-stencil target's depths, none for one a buffer cannot hold.
+    pub depth: Vec<u8>,
+    /// Its stencils, so.
+    pub stencil: Vec<u8>,
+    /// What each draw's descriptors hold, draw by draw of every pass.
+    pub held: Vec<Vec<Vec<Held>>>,
+}
+
+/// A plane read back: its buffer, held while the copy into it may run, its
+/// memory, and the bytes it takes.
+struct Landed {
+    memory: Allocation,
+    _buffer: Buffer,
+    size: usize,
+}
+
+/// An image a scene renders to, its view and its memory.
+struct Target {
+    image: Image,
+    view: ImageView,
+    _memory: Allocation,
+}
+
+impl Target {
+    fn new(
+        context: &Context,
+        format: Format,
+        [width, height]: [u32; 2],
+        samples: u32,
+    ) -> Result<Self, Error> {
+        let aspects = format.aspects();
+        let usage = if aspects == Aspects::COLOR {
+            ImageUsage::COLOR_ATTACHMENT
+        } else {
+            ImageUsage::DEPTH_STENCIL_ATTACHMENT
+        };
+        let usage = if samples == 1 {
+            usage.with(ImageUsage::TRANSFER_SRC)
+        } else {
+            usage
+        };
+        let desc = ImageDesc {
+            dimension: ImageDimension::D2,
+            format,
+            extent: Extent3d {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples,
+            usage,
+        };
+        let needs = context.image_requirements(&desc)?;
+        let memory = context.allocate(&AllocationDesc {
+            size: needs.size,
+            memory_type: needs.memory_types.trailing_zeros(),
+        })?;
+        let image = context.create_image(&memory, 0, &desc)?;
+        let view = context.create_image_view(
+            &image,
+            &ImageViewDesc {
+                format,
+                dimension: ViewDimension::D2,
+                range: ImageRange {
+                    aspects,
+                    base_level: 0,
+                    levels: 1,
+                    base_layer: 0,
+                    layers: 1,
+                },
+            },
+        )?;
+        Ok(Self {
+            image,
+            view,
+            _memory: memory,
+        })
+    }
+
+    /// A copy of its plane `aspect` out recorded in `commands`: where its
+    /// texels land, or none for a plane no buffer holds.
+    fn read_back(
+        &self,
+        context: &Context,
+        commands: &mut crate::CommandBuffer,
+        aspect: Aspects,
+    ) -> Result<Option<Landed>, Error> {
+        let desc = self.image.desc();
+        if desc.samples != 1 || !desc.format.aspects().contains(aspect) {
+            return Ok(None);
+        }
+        let Some(texel) = desc.format.copy_bytes(aspect) else {
+            return Ok(None);
+        };
+        let row = desc.extent.width * texel;
+        let size = usize::try_from(u64::from(row) * u64::from(desc.extent.height))
+            .map_err(|_| Error::TooLarge)?;
+        let (memory, buffer) = filled(context, &vec![0; size.next_multiple_of(4)])?;
+        commands.copy_image_to_buffer(
+            &self.image,
+            &buffer,
+            &[BufferImageCopy {
+                buffer_offset: 0,
+                bytes_per_row: row,
+                rows_per_image: desc.extent.height,
+                image: ImageSubresource {
+                    aspect,
+                    level: 0,
+                    base_layer: 0,
+                    layers: 1,
+                },
+                origin: Origin3d::default(),
+                extent: desc.extent,
+            }],
+        )?;
+        Ok(Some(Landed {
+            memory,
+            _buffer: buffer,
+            size,
+        }))
+    }
+}
+
+/// A draw's objects, made in a context, and what it sets of its own.
+struct MadeDraw<'a> {
+    bindings: Bindings<'a>,
+    pipeline: RenderPipeline,
+    push: Vec<u8>,
+    buffers: Vec<(Allocation, Buffer)>,
+    indices: Option<(Allocation, Buffer, IndexFormat)>,
+    records: Option<(Allocation, Buffer)>,
+    count: SceneCount<'a>,
+    viewport: Viewport,
+    scissor: Rect,
+    stencil_reference: u8,
+    blend_constant: [f32; 4],
+}
+
+impl<'a> MadeDraw<'a> {
+    fn new(context: &Context, draw: SceneDraw<'a>) -> Result<Self, Error> {
+        let push = words_bytes(draw.push);
+        let vertex = entry(&draw.vertex)?;
+        let vertex_name = String::from(vertex.name());
+        let mut uses = vec![(vertex, Stages::VERTEX)];
+        let fragment_name = match &draw.fragment {
+            Some(module) => {
+                let fragment = entry(module)?;
+                uses.push((fragment, Stages::FRAGMENT));
+                String::from(fragment.name())
+            }
+            None => String::new(),
+        };
+        let bindings = Bindings::new(context, &uses, draw.given, push.len())?;
+        let vertex = context.create_shader_module(draw.vertex)?;
+        let fragment = draw
+            .fragment
+            .map(|module| context.create_shader_module(module))
+            .transpose()?;
+        let forms: Vec<VertexBuffer<'_>> = draw.buffers.iter().map(|(form, _)| *form).collect();
+        let pipeline = context.create_render_pipeline(&RenderPipelineDesc {
+            layout: bindings.layout(),
+            vertex: StageDesc {
+                module: &vertex,
+                entry_point: &vertex_name,
+                specialization: &[],
+            },
+            fragment: fragment.as_ref().map(|module| StageDesc {
+                module,
+                entry_point: &fragment_name,
+                specialization: &[],
+            }),
+            vertex_buffers: &forms,
+            topology: draw.topology,
+            primitive_restart: draw.restart,
+            rasterization: draw.rasterization,
+            depth_stencil: draw.depth_stencil,
+            multisample: draw.multisample,
+            targets: draw.targets,
+            logic_op: None,
+        })?;
+        let buffers = draw
+            .buffers
+            .iter()
+            .map(|(_, bytes)| holding(context, bytes, bytes.len()))
+            .collect::<Result<_, _>>()?;
+        let indices = match draw.indices {
+            Some((format, bytes)) => {
+                let (memory, buffer) = filled(context, bytes)?;
+                Some((memory, buffer, format))
+            }
+            None => None,
+        };
+        let records = match draw.count {
+            SceneCount::Direct { .. } => None,
+            SceneCount::Indirect { records, .. } => Some(filled(context, &words_bytes(records))?),
+        };
+        Ok(Self {
+            bindings,
+            pipeline,
+            push,
+            buffers,
+            indices,
+            records,
+            count: draw.count,
+            viewport: draw.viewport,
+            scissor: draw.scissor,
+            stencil_reference: draw.stencil_reference,
+            blend_constant: draw.blend_constant,
+        })
+    }
+
+    fn record(&self, drawer: &mut Drawer<'_>) -> Result<(), Error> {
+        let sets = [self.bindings.set()];
+        let vertex_buffers: Vec<(&Buffer, u64)> =
+            self.buffers.iter().map(|(_, buffer)| (buffer, 0)).collect();
+        let bound = Draw {
+            pipeline: &self.pipeline,
+            sets: &sets,
+            push_constants: &self.push,
+            vertex_buffers: &vertex_buffers,
+            viewport: self.viewport,
+            scissor: self.scissor,
+            stencil_reference: self.stencil_reference,
+            blend_constant: self.blend_constant,
+        };
+        let indices = self.indices.as_ref().map(|(_, buffer, format)| Indices {
+            buffer,
+            offset: 0,
+            format: *format,
+        });
+        match (&self.count, &self.records) {
+            (
+                SceneCount::Direct {
+                    positions,
+                    base_vertex,
+                    instances,
+                },
+                _,
+            ) => match indices {
+                Some(indices) => drawer.draw_indexed(
+                    &bound,
+                    &indices,
+                    (positions.clone(), *base_vertex),
+                    instances.clone(),
+                ),
+                None => drawer.draw(&bound, positions.clone(), instances.clone()),
+            },
+            (&SceneCount::Indirect { count, stride, .. }, Some((_, buffer))) => {
+                let records = Indirect {
+                    buffer,
+                    offset: 0,
+                    count,
+                    stride,
+                };
+                match indices {
+                    Some(indices) => drawer.draw_indexed_indirect(&bound, &indices, &records),
+                    None => drawer.draw_indirect(&bound, &records),
+                }
+            }
+            (SceneCount::Indirect { .. }, None) => Err(Error::Malformed),
+        }
+    }
+}
+
+/// A scene [`Scene::draw`] submitted: the fence it signals, and where what it
+/// leaves lands.
+pub struct Drawn<'a> {
+    fence: Fence,
+    colour: Vec<Option<Landed>>,
+    planes: [Option<Landed>; 2],
+    draws: Vec<MadeDraw<'a>>,
+}
+
+impl Drawn<'_> {
+    /// The fence it signals once it is done.
+    #[must_use]
+    pub const fn fence(&self) -> &Fence {
+        &self.fence
+    }
+
+    /// What it left.
+    ///
+    /// # Errors
+    ///
+    /// A read's refusal.
+    pub fn pictures(&self) -> Result<Pictures, Error> {
+        let read = |landed: &Option<Landed>| -> Result<Vec<u8>, Error> {
+            let Some(landed) = landed else {
+                return Ok(Vec::new());
+            };
+            let mut bytes = vec![0; landed.size];
+            landed.memory.read(0, &mut bytes)?;
+            Ok(bytes)
+        };
+        let [depth, stencil] = &self.planes;
+        Ok(Pictures {
+            colour: self.colour.iter().map(read).collect::<Result<_, _>>()?,
+            depth: read(depth)?,
+            stencil: read(stencil)?,
+            held: self
+                .draws
+                .iter()
+                .map(|draw| draw.bindings.held())
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl<'a> Scene<'a> {
+    /// It drawn in `context`, submitted to its first queue under `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// The device's refusal of any step, `Malformed` for a binding nothing is
+    /// given for or given what it cannot take.
+    pub fn draw(self, context: &Context, deadline: Duration64) -> Result<Drawn<'a>, Error> {
+        let one = |format| Target::new(context, format, self.extent, 1);
+        let of = |format| Target::new(context, format, self.extent, self.samples);
+        let mut colour = Vec::new();
+        for &(format, resolved) in self.colour {
+            let twin = resolved.then(|| one(format)).transpose()?;
+            colour.push((of(format)?, twin));
+        }
+        let depth_stencil = self.depth_stencil.map(of).transpose()?;
+        let mut commands = context.command_buffer();
+        let mut draws: Vec<MadeDraw<'a>> = Vec::new();
+        for pass in self.passes {
+            let attachments: Vec<ColourAttachment<'_>> = colour
+                .iter()
+                .zip(pass.loads)
+                .map(|((target, twin), load)| ColourAttachment {
+                    view: &target.view,
+                    resolve: twin
+                        .as_ref()
+                        .filter(|_| pass.resolves)
+                        .map(|twin| &twin.view),
+                    load: *load,
+                })
+                .collect();
+            let first = draws.len();
+            for draw in pass.draws {
+                let draw = MadeDraw::new(context, draw)?;
+                draw.bindings.upload(&mut commands)?;
+                draws.push(draw);
+            }
+            let made = draws.get(first..).unwrap_or(&[]);
+            let attached = Pass {
+                colour: &attachments,
+                depth_stencil: depth_stencil.as_ref().map(|target| DepthStencilAttachment {
+                    view: &target.view,
+                    depth_load: pass.depth_load,
+                    stencil_load: pass.stencil_load,
+                }),
+                area: pass.area,
+            };
+            commands.render_pass(&attached, |drawer| {
+                made.iter().try_for_each(|draw| draw.record(drawer))
+            })?;
+            for draw in made {
+                draw.bindings.download(&mut commands)?;
+            }
+        }
+        let landed = colour
+            .iter()
+            .map(|(target, twin)| {
+                let read = twin.as_ref().unwrap_or(target);
+                read.read_back(context, &mut commands, Aspects::COLOR)
+            })
+            .collect::<Result<_, _>>()?;
+        let mut plane = |aspect| match &depth_stencil {
+            Some(target) => target.read_back(context, &mut commands, aspect),
+            None => Ok(None),
+        };
+        let planes = [plane(Aspects::DEPTH)?, plane(Aspects::STENCIL)?];
+        let fence = submitted(context, &commands, deadline)?;
+        Ok(Drawn {
+            fence,
+            colour: landed,
+            planes,
+            draws,
+        })
+    }
+}
+
+impl SoftwareGpu {
+    /// What `scene` leaves, drawn on the software device.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scene::draw`]'s.
+    pub fn draw(&self, scene: Scene<'_>) -> Result<Pictures, Error> {
+        let (context, longest) = self.context();
+        let drawn = scene.draw(context, longest)?;
+        drawn.fence().wait(longest)?;
+        drawn.pictures()
+    }
+}

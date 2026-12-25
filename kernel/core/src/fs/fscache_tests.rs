@@ -13,6 +13,7 @@ use crate::fs::wrapper_conformance as conformance;
 use crate::test_alloc::{
     opt_in_current_thread, opt_out_current_thread, past_each_refusal, LiveBytes,
 };
+use crate::test_cache::{counted_ram, promise_all_but};
 use crate::test_pressure::{free_for, pressured, unpressured, TestSource};
 use crate::test_sink::TestSink;
 
@@ -31,11 +32,28 @@ use tairix_reclaim::PressureBand;
 struct Counting<F> {
     inner: F,
     calls: u64,
+    /// The cell of the cache above, emptied at every call as a task short of
+    /// memory may while the driver works.
+    emptied: Option<Arc<SleepLock<VolumeCache>>>,
 }
 
 impl<F> Counting<F> {
     fn new(inner: F) -> Self {
-        Self { inner, calls: 0 }
+        Self {
+            inner,
+            calls: 0,
+            emptied: None,
+        }
+    }
+
+    /// A call reached the driver.
+    fn called(&mut self) {
+        self.calls += 1;
+        if let Some(cell) = &self.emptied {
+            let mut kept = cell.try_lock().expect("held while the driver works");
+            kept.shrink_to(ReclaimClass::CleanFileData, 0);
+            kept.shrink_to(ReclaimClass::FsMetadata, 0);
+        }
     }
 }
 
@@ -53,7 +71,7 @@ impl<F: FilesystemRead> FilesystemRead for Counting<F> {
     }
 
     fn node_info(&mut self, node: NodeId) -> Result<NodeInfo, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.node_info(node)
     }
 
@@ -63,27 +81,27 @@ impl<F: FilesystemRead> FilesystemRead for Counting<F> {
         offset: u64,
         region: tairix_abi::SeekRegion,
     ) -> Result<Option<u64>, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.seek_region(file, offset, region)
     }
 
     fn read_link(&mut self, node: NodeId, out: &mut [u8]) -> Result<usize, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.read_link(node, out)
     }
 
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.lookup(dir, name)
     }
 
     fn parent(&mut self, dir: NodeId) -> Result<NodeId, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.parent(dir)
     }
 
     fn read_at(&mut self, file: NodeId, offset: u64, buf: &mut [u8]) -> Result<usize, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.read_at(file, offset, buf)
     }
 
@@ -94,22 +112,22 @@ impl<F: FilesystemRead> FilesystemRead for Counting<F> {
         after: &[u8],
         visit: &mut dyn FnMut(&DirEntry, &[u8]) -> DirVisit,
     ) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.read_dir(dir, cursor, after, visit)
     }
 
     fn pin(&mut self, node: NodeId) -> Result<NodeId, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.pin(node)
     }
 
     fn unpin(&mut self, pinned: NodeId) -> Result<Unpinned, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.unpin(pinned)
     }
 
     fn release_pins(&mut self) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.release_pins()
     }
 }
@@ -122,7 +140,7 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
         kind: NodeKind,
         record: &NodeSecurity,
     ) -> Result<NodeId, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.create(dir, name, kind, record)
     }
 
@@ -133,22 +151,22 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
         target: &[u8],
         record: &NodeSecurity,
     ) -> Result<NodeId, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.create_link(dir, name, target, record)
     }
 
     fn link(&mut self, dir: NodeId, name: &[u8], node: NodeId) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.link(dir, name, node)
     }
 
     fn write_at(&mut self, file: NodeId, offset: u64, data: &[u8]) -> Result<usize, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.write_at(file, offset, data)
     }
 
     fn truncate(&mut self, file: NodeId, size: u64) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.truncate(file, size)
     }
 
@@ -157,17 +175,17 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
         node: NodeId,
         change: tairix_abi::TimesChange,
     ) -> Result<tairix_abi::TimesKept, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.set_times(node, change)
     }
 
     fn punch(&mut self, file: NodeId, offset: u64, len: u64) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.punch(file, offset, len)
     }
 
     fn remove(&mut self, dir: NodeId, name: &[u8]) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.remove(dir, name)
     }
 
@@ -178,12 +196,12 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
         dst_dir: NodeId,
         dst_name: &[u8],
     ) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.rename(src_dir, src_name, dst_dir, dst_name)
     }
 
     fn flush(&mut self) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.flush()
     }
 
@@ -192,7 +210,7 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
         volume: DriverHandle,
         host: &'static dyn tairix_abi::driver::filesystem::VolumeHost,
     ) {
-        self.calls += 1;
+        self.called();
         self.inner.set_volume_host(volume, host);
     }
 
@@ -203,24 +221,24 @@ impl<F: FilesystemWrite> FilesystemWrite for Counting<F> {
 
 impl<F: FilesystemSecurity> FilesystemSecurity for Counting<F> {
     fn security(&mut self, node: NodeId) -> Result<NodeSecurity, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.security(node)
     }
 
     fn set_security(&mut self, node: NodeId, security: NodeSecurity) -> Result<(), DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.set_security(node, security)
     }
 
     fn records_ownership(&mut self, node: NodeId) -> Result<bool, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.records_ownership(node)
     }
 }
 
 impl<F: FilesystemStats> FilesystemStats for Counting<F> {
     fn stats(&mut self) -> Result<VolumeStats, DriverError> {
-        self.calls += 1;
+        self.called();
         self.inner.stats()
     }
 }
@@ -297,6 +315,34 @@ fn dir_of(cache: &mut CachedFs<Counting<RwMockFs>>) -> NodeId {
 fn file_of(cache: &mut CachedFs<Counting<RwMockFs>>) -> NodeId {
     let dir = dir_of(cache);
     cache.lookup(dir, b"file.txt").expect("file resolves")
+}
+
+/// A registered volume's pools are taken back each as its own class, while
+/// nothing uses the volume: the band that empties one leaves the other.
+#[test]
+fn a_registered_volume_gives_back_each_pool_as_the_band_asks() {
+    let frames = counted_ram(4096);
+    let stats = MemStats::new();
+    stats.system_pressure(frames);
+    let mut cache = fixture(&[7; 3 * CHUNK]);
+    cache.register(&stats).expect("listed");
+    let file = file_of(&mut cache);
+    cache
+        .read_at(file, 0, &mut [0; 3 * CHUNK])
+        .expect("a read worth keeping");
+    let held = || {
+        [ReclaimClass::CleanFileData, ReclaimClass::FsMetadata]
+            .map(|class| cache.accounting().class_bytes(class))
+    };
+    let [data, metadata] = held();
+    assert!(data > 0 && metadata > 0);
+    promise_all_but(frames, 250);
+    stats.settle_caches();
+    assert_eq!(stats.published_band(), PressureBand::Moderate);
+    assert_eq!(held(), [0, metadata]);
+    promise_all_but(frames, 0);
+    stats.settle_caches();
+    assert_eq!(held(), [0, 0]);
 }
 
 #[test]
@@ -684,10 +730,10 @@ fn a_change_through_one_name_refreshes_a_listing_holding_another() {
 
 /// Every cached listing entry is indexed under the child it names, and the
 /// index holds nothing else — what keeps its per-entry charge honest.
-fn assert_index_matches(cache: &CachedFs<Counting<RwMockFs>>) {
-    assert_eq!(cache.embedded.len(), cache.dirent.len());
-    for (&(dir, cursor), entry) in &cache.dirent {
-        assert!(cache
+fn assert_index_matches(kept: &VolumeCache) {
+    assert_eq!(kept.embedded.len(), kept.dirent.len());
+    for (&(dir, cursor), entry) in &kept.dirent {
+        assert!(kept
             .embedded
             .contains(&(entry.entry.node.raw(), dir, cursor)));
     }
@@ -706,6 +752,8 @@ fn refilling_a_hole_in_a_cached_listing_charges_each_entry_once() {
     }
     listed(&mut cache, dir, 0, &[]).expect("warm the listing");
     let first = cache
+        .kept
+        .lock()
         .dirent
         .range((dir.raw(), 0)..=(dir.raw(), u64::MAX))
         .next()
@@ -713,7 +761,7 @@ fn refilling_a_hole_in_a_cached_listing_charges_each_entry_once() {
         .expect("a cached entry");
     let node = cache.lookup(dir, &first).expect("the first entry resolves");
     let charged = cache.accounting().class_bytes(ReclaimClass::FsMetadata);
-    let slots = cache.lru_meta.len();
+    let slots = cache.kept.lock().lru_meta.len();
 
     cache.write_at(node, 0, b"x").expect("write");
     let relisted = listed(&mut cache, dir, 0, &[]).expect("relist");
@@ -723,8 +771,9 @@ fn refilling_a_hole_in_a_cached_listing_charges_each_entry_once() {
         cache.accounting().class_bytes(ReclaimClass::FsMetadata),
         charged
     );
-    assert_eq!(cache.lru_meta.len(), slots, "one LRU slot per cached entry");
-    assert_index_matches(&cache);
+    let kept = cache.kept.lock();
+    assert_eq!(kept.lru_meta.len(), slots, "one LRU slot per cached entry");
+    assert_index_matches(&kept);
 }
 
 /// A change to a node drops exactly the listing entries that embed its
@@ -766,6 +815,8 @@ fn a_change_to_a_node_drops_exactly_the_listing_entries_naming_it() {
     };
     let cached = |cache: &CachedFs<Counting<RwMockFs>>, listing: NodeId| -> Vec<Vec<u8>> {
         cache
+            .kept
+            .lock()
             .dirent
             .range((listing.raw(), 0)..=(listing.raw(), u64::MAX))
             .map(|(_, entry)| entry.name.to_vec())
@@ -804,7 +855,7 @@ fn a_change_to_a_node_drops_exactly_the_listing_entries_naming_it() {
         "the parent's entry for the changed directory is dropped"
     );
     assert!(cached(&cache, root).contains(&b"unrelated".to_vec()));
-    assert_index_matches(&cache);
+    assert_index_matches(&cache.kept.lock());
 }
 
 #[test]
@@ -1427,7 +1478,7 @@ fn payload_and_metadata_bytes_are_accounted_separately() {
 #[test]
 fn a_detected_defect_is_counted_and_reported_once() {
     let captured = sink();
-    let mut cache = CachedFs::new(
+    let cache = CachedFs::new(
         Counting::new(RwMockFs::new()),
         budget(),
         owner(),
@@ -1435,7 +1486,7 @@ fn a_detected_defect_is_counted_and_reported_once() {
         captured,
     )
     .expect("a cache");
-    cache.poison("ledger_imbalance");
+    cache.kept.lock().poison("ledger_imbalance");
     // The poison disables the whole cache, so the one defect is
     // attributed to both classes this cache serves.
     assert_eq!(
@@ -1462,7 +1513,7 @@ fn a_detected_defect_is_counted_and_reported_once() {
     assert_eq!(events[0].fields[2].1, "1");
     assert_eq!(events[0].fields[3].1, "ledger_imbalance");
     // An already-poisoned cache never reports again.
-    cache.poison("orphan_index_slot");
+    cache.kept.lock().poison("orphan_index_slot");
     assert_eq!(captured.snapshot().len(), 1);
     assert_eq!(cache.accounting().failures(), 2);
 }
@@ -1573,6 +1624,34 @@ fn the_cache_forwards_every_facet_method() {
     conformance::assert_label_forwards(&mut cache);
 }
 
+/// Memory can be taken from a cache whose driver is at work: no operation
+/// holds what is kept while it asks the driver anything, and what goes
+/// meanwhile is only a miss.
+///
+/// Regression: what a volume's cache kept lay behind the lock its operations
+/// hold across their device waits, so none of it could be had while the disk
+/// was slow, or failing.
+#[test]
+fn memory_can_be_taken_back_while_the_driver_works() {
+    let mut cache = CachedFs::new(
+        Counting::new(conformance::fixture()),
+        budget(),
+        owner(),
+        unpressured(),
+        sink(),
+    )
+    .expect("a cache");
+    cache.inner.emptied = Some(Arc::clone(&cache.kept));
+    // Asked twice, so the second time meets what the first left kept.
+    conformance::assert_read_forwards(&mut cache);
+    conformance::assert_read_forwards(&mut cache);
+    conformance::assert_write_forwards(&mut cache);
+    conformance::assert_security_forwards(&mut cache);
+    conformance::assert_stats_forwards(&mut cache);
+    assert!(calls(&cache) > 0);
+    assert_books_balance(&cache);
+}
+
 #[test]
 fn the_counting_shim_forwards_every_facet_method_it_claims() {
     // The test shim stands between the cache and the driver in most of the
@@ -1594,41 +1673,45 @@ fn names_of<F: FilesystemRead>(cache: &mut F, dir: NodeId) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A cache whose accounting the heap cannot hold is refused, not aborted on.
+/// A cache the heap cannot hold, or whose accounting it cannot, is refused,
+/// not aborted on.
 #[test]
 fn a_cache_the_heap_cannot_hold_is_refused() {
-    let (fs, budget, owner, pressure, sink) =
-        (RwMockFs::new(), budget(), owner(), unpressured(), sink());
-    crate::test_alloc::refuse_allocations_on_current_thread(true);
-    let built = CachedFs::new(fs, budget, owner, pressure, sink).map(drop);
-    crate::test_alloc::refuse_allocations_on_current_thread(false);
-    assert_eq!(built, Err(VfsError::OutOfMemory));
+    let (budget, owner, pressure, sink) = (budget(), owner(), unpressured(), sink());
+    let mut volumes: Vec<RwMockFs> = (0..3).map(|_| RwMockFs::new()).collect();
+    let built = past_each_refusal(&Err(VfsError::OutOfMemory), || {
+        let fs = volumes.pop().expect("a volume for each run");
+        CachedFs::new(fs, budget, owner, pressure, sink).map(drop)
+    });
+    assert_eq!(built, Ok(()));
+    assert!(volumes.is_empty(), "the books and the cell refused in turn");
 }
 
 /// What every pool holds is exactly what its recency index slots and the
 /// ledger charges.
 fn assert_books_balance(cache: &CachedFs<Counting<RwMockFs>>) {
-    let lookups: usize = cache.lookup.values().map(|names| names.map.len()).sum();
-    assert_eq!(cache.lru_data.len(), cache.data.len());
+    let kept = cache.kept.lock();
+    let lookups: usize = kept.lookup.values().map(|names| names.map.len()).sum();
+    assert_eq!(kept.lru_data.len(), kept.data.len());
     assert_eq!(
-        cache.lru_meta.len(),
-        cache.stat.len() + cache.sec.len() + cache.dirent.len() + lookups
+        kept.lru_meta.len(),
+        kept.stat.len() + kept.sec.len() + kept.dirent.len() + lookups
     );
-    assert_index_matches(cache);
-    for names in cache.lookup.values() {
+    assert_index_matches(&kept);
+    for names in kept.lookup.values() {
         assert_eq!(
             names.charged,
             names.map.allocated_bytes(),
             "a name index is charged the room it holds"
         );
     }
-    let room: usize = cache.lookup.values().map(|names| names.charged).sum();
-    let charged: usize = cache
+    let room: usize = kept.lookup.values().map(|names| names.charged).sum();
+    let charged: usize = kept
         .lru_data
         .values()
-        .chain(cache.lru_meta.values())
+        .chain(kept.lru_meta.values())
         .map(|key| {
-            let (payload, metadata) = cache.cost_of(key);
+            let (payload, metadata) = kept.cost_of(key);
             payload + metadata
         })
         .sum();
@@ -1690,13 +1773,13 @@ fn letting_cached_lookups_go_allocates_nothing() {
     };
     warm(&mut cache);
     opt_in_current_thread(&COUNTER);
-    cache.invalidate_lookups(dir.raw());
+    cache.kept.lock().invalidate_lookups(dir.raw());
     opt_out_current_thread();
     assert_eq!(COUNTER.allocations(), 0, "an invalidation copied a name");
-    assert!(cache.lookup.get(&dir.raw()).is_none());
+    assert!(cache.kept.lock().lookup.get(&dir.raw()).is_none());
     warm(&mut cache);
     opt_in_current_thread(&COUNTER);
-    cache.evict_until(0);
+    cache.kept.lock().evict_until(0);
     opt_out_current_thread();
     assert_eq!(COUNTER.allocations(), 0, "an eviction copied a name");
     assert_eq!(cache.accounting().total_bytes(), 0);
@@ -1705,15 +1788,16 @@ fn letting_cached_lookups_go_allocates_nothing() {
 
 /// The room each of the flat indexes holds.
 fn index_room(cache: &CachedFs<Counting<RwMockFs>>) -> [usize; 8] {
+    let kept = cache.kept.lock();
     [
-        cache.stat.allocated_bytes(),
-        cache.sec.allocated_bytes(),
-        cache.lookup.allocated_bytes(),
-        cache.dirent.allocated_bytes(),
-        cache.embedded.allocated_bytes(),
-        cache.data.allocated_bytes(),
-        cache.lru_data.allocated_bytes(),
-        cache.lru_meta.allocated_bytes(),
+        kept.stat.allocated_bytes(),
+        kept.sec.allocated_bytes(),
+        kept.lookup.allocated_bytes(),
+        kept.dirent.allocated_bytes(),
+        kept.embedded.allocated_bytes(),
+        kept.data.allocated_bytes(),
+        kept.lru_data.allocated_bytes(),
+        kept.lru_meta.allocated_bytes(),
     ]
 }
 
@@ -1721,8 +1805,9 @@ fn index_room(cache: &CachedFs<Counting<RwMockFs>>) -> [usize; 8] {
 #[test]
 fn a_drain_gives_the_heap_back_the_index_room() {
     let (source, mut cache) = pressured_fixture(b"room to give back");
-    assert!(cache.data.allocated_bytes() > 0, "file data is indexed");
-    assert!(cache.lru_meta.allocated_bytes() > 0, "metadata is indexed");
+    let [.., data, _, lru_meta] = index_room(&cache);
+    assert!(data > 0, "file data is indexed");
+    assert!(lru_meta > 0, "metadata is indexed");
     source.set_free(free_for(PressureBand::Severe));
     let root = cache.root();
     cache.lookup(root, b"dir").expect("still served");
@@ -1759,10 +1844,8 @@ fn room_a_change_freed_is_given_back_once_pressure_rises() {
         0,
         "everything kept went with its change"
     );
-    assert!(
-        cache.lru_meta.allocated_bytes() > 0,
-        "the indexes kept their room"
-    );
+    let [.., lru_meta] = index_room(&cache);
+    assert!(lru_meta > 0, "the indexes kept their room");
     // Mild pressure keeps metadata, so nothing here is over its target.
     source.set_free(free_for(PressureBand::Mild));
     cache.parent(dir).expect("served");
@@ -1785,7 +1868,7 @@ fn an_entry_refused_its_room_evicts_nothing_for_it() {
     let file = file_of(&mut cache);
     cache.node_info(file).expect("stat");
     // A ceiling the cache fills already, so the next entry has to evict.
-    cache.budget = CacheBudget::from_ceiling(cache.accounting().total_bytes());
+    cache.kept.lock().budget = CacheBudget::from_ceiling(cache.accounting().total_bytes());
     let held = cache.accounting().total_bytes();
     let evictions = cache.accounting().evictions();
     // The name's copies are had; a fresh index's room is not.
@@ -1800,7 +1883,7 @@ fn an_entry_refused_its_room_evicts_nothing_for_it() {
     );
     assert_eq!(cache.accounting().total_bytes(), held);
     assert!(
-        cache.lookup.get(&other.raw()).is_none(),
+        cache.kept.lock().lookup.get(&other.raw()).is_none(),
         "and nothing was kept"
     );
     assert_books_balance(&cache);
@@ -1814,16 +1897,19 @@ fn a_directorys_name_index_is_charged_the_room_it_holds() {
     let dir = dir_of(&mut cache);
     let before = cache.accounting().class_bytes(ReclaimClass::FsMetadata);
     cache.lookup(dir, b"file.txt").expect("resolves");
-    let names = cache.lookup.get(&dir.raw()).expect("an index");
-    let room = names.map.allocated_bytes();
+    let room = {
+        let kept = cache.kept.lock();
+        let names = kept.lookup.get(&dir.raw()).expect("an index");
+        names.map.allocated_bytes()
+    };
     assert!(room > 0, "the index holds room");
-    let (payload, metadata) = CachedFs::<Counting<RwMockFs>>::lookup_cost(b"file.txt".len());
+    let (payload, metadata) = VolumeCache::lookup_cost(b"file.txt".len());
     assert_eq!(
         cache.accounting().class_bytes(ReclaimClass::FsMetadata),
         before + payload + metadata + room
     );
     assert_books_balance(&cache);
-    cache.invalidate_lookups(dir.raw());
+    cache.kept.lock().invalidate_lookups(dir.raw());
     assert_eq!(
         cache.accounting().class_bytes(ReclaimClass::FsMetadata),
         before
@@ -1841,6 +1927,6 @@ fn every_buffer_the_cache_keeps_or_copies_erases_itself() {
     erases::<DirentEntry>(|entry| &entry.name);
     erases::<NameKey>(|key| &key.0);
     erases::<ReadStage>(|stage| &stage.bytes);
-    let copy: fn(&[u8]) -> Option<WipedBuf> = CachedFs::<RwMockFs>::try_copy;
+    let copy: fn(&[u8]) -> Option<WipedBuf> = VolumeCache::try_copy;
     assert!(copy(b"name").is_some_and(|name| *name == *b"name"));
 }

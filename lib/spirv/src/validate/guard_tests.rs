@@ -4,14 +4,21 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use super::{GuardError, Guarded};
-use crate::assemble::{admit, admit_version};
+use super::{note, GuardError, Guarded};
+use crate::assemble::{admit, admit_folded, admit_version};
 use crate::enumerant::Capability;
-use crate::{Admitted, Version, MAX_NESTING};
+use crate::{Admitted, Op, Version, MAX_NESTING};
 
 const V1_3: Version = Version { major: 1, minor: 3 };
+
+/// `cases`, each fifth of them interpreted: admitting and guarding a module
+/// costs seconds there.
+pub(super) fn sampled<T>(cases: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
+    cases.into_iter().step_by(if cfg!(miri) { 5 } else { 1 })
+}
 
 /// The declarations every module here shares, its entry point's interface
 /// as `interface` lists it.
@@ -107,7 +114,7 @@ OpStore %lp %c3
 %lv = OpLoad %uint %lp
 %pv = OpAccessChain %priv_v4 %private %i
 %v = OpLoad %v4float %pv
-%pf = OpAccessChain %priv_float %pv %i
+%pf = OpInBoundsAccessChain %priv_float %pv %i
 %f = OpLoad %float %pf
 %pf2 = OpCopyObject %priv_float %pf
 OpStore %pf2 %f
@@ -205,7 +212,7 @@ OpFunctionEnd
 
 /// `text` admitted as `version`.
 fn admitted(text: &str, version: Version) -> Admitted {
-    admit_version(text, version).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"))
+    admit_folded(text, version).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"))
 }
 
 /// `text`, which needs the pass, guarded.
@@ -233,8 +240,8 @@ fn every_place_a_block_may_stand_is_split_as_the_validator_admits() {
     }
 }
 
-#[test]
-fn a_module_needing_nothing_is_kept_as_it_stands() {
+/// A module nothing of which the pass writes, once it is folded.
+fn plain() -> String {
     let mut text = head("", interface(Version::NEWEST));
     text.push_str(
         r"%main = OpFunction %void None %fn
@@ -250,10 +257,43 @@ OpReturn
 OpFunctionEnd
 ",
     );
-    let source = admitted(&text, Version::NEWEST);
+    text
+}
+
+#[test]
+fn a_module_needing_nothing_is_kept_as_it_stands() {
+    let source = admitted(&plain(), Version::NEWEST);
     let bytes = source.module().bytes().to_vec();
     let guarded = source.guarded().expect("guarded");
     assert_eq!(guarded.admitted().module().bytes(), bytes.as_slice());
+}
+
+/// What a fold evaluates or defines, one a host would answer its own way, is
+/// refused before anything else is asked of the module.
+#[test]
+fn a_module_not_folded_is_refused_as_such() {
+    let folded = accesses(Version::NEWEST);
+    let sized = folded.replacen(
+        "%c1 = OpConstant %uint 1",
+        "%c1 = OpSpecConstant %uint 1",
+        1,
+    );
+    let read = folded.replacen(
+        "%lv = OpLoad %uint %lp",
+        "%lv = OpLoad %uint %lp\n%nothing = OpUndef %uint",
+        1,
+    );
+    for text in [folded, sized, read] {
+        let unfolded = admit_version(&text, Version::NEWEST).expect("admitted");
+        assert_eq!(unfolded.guarded().err(), Some(GuardError::Unfolded));
+        assert!(admitted(&text, Version::NEWEST).guarded().is_ok());
+    }
+    let unfolded = admit_version(&plain(), Version::NEWEST).expect("admitted");
+    assert!(
+        Guarded::new(unfolded).is_none(),
+        "nor believed as it stands"
+    );
+    assert!(Guarded::new(admitted(&plain(), Version::NEWEST)).is_some());
 }
 
 #[test]
@@ -458,6 +498,245 @@ fn the_check_believes_a_clamp_whoever_wrote_it_and_nothing_less() {
             "{forgery} is believed"
         );
     }
+}
+
+/// An access of a buffer in `body`: a storage buffer's list of four, matrix and
+/// run-time list, and a uniform buffer's list of vectors, by the words `%i`
+/// and `%j`.
+fn buffers(body: &str) -> String {
+    format!(
+        r#"OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %pc %store %given
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 4
+OpDecorate %store DescriptorSet 0
+OpDecorate %store Binding 0
+OpDecorate %given DescriptorSet 0
+OpDecorate %given Binding 1
+OpDecorate %stored Block
+OpMemberDecorate %stored 0 Offset 0
+OpMemberDecorate %stored 1 Offset 16
+OpMemberDecorate %stored 1 ColMajor
+OpMemberDecorate %stored 1 MatrixStride 16
+OpMemberDecorate %stored 2 Offset 80
+OpDecorate %taken Block
+OpMemberDecorate %taken 0 Offset 0
+OpDecorate %four ArrayStride 4
+OpDecorate %vectors ArrayStride 16
+OpDecorate %words ArrayStride 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%v4float = OpTypeVector %float 4
+%mat = OpTypeMatrix %v4float 4
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%c2 = OpConstant %uint 2
+%c3 = OpConstant %uint 3
+%c4 = OpConstant %uint 4
+%f0 = OpConstant %float 0.0
+%four = OpTypeArray %uint %c4
+%vectors = OpTypeArray %v4float %c4
+%words = OpTypeRuntimeArray %uint
+%push = OpTypeStruct %uint %uint
+%stored = OpTypeStruct %four %mat %words
+%taken = OpTypeStruct %vectors
+%pc_ptr = OpTypePointer PushConstant %push
+%pc_uint = OpTypePointer PushConstant %uint
+%stored_ptr = OpTypePointer StorageBuffer %stored
+%word_ptr = OpTypePointer StorageBuffer %uint
+%entry_ptr = OpTypePointer StorageBuffer %float
+%taken_ptr = OpTypePointer Uniform %taken
+%vector_ptr = OpTypePointer Uniform %v4float
+%channel_ptr = OpTypePointer Uniform %float
+%pc = OpVariable %pc_ptr PushConstant
+%store = OpVariable %stored_ptr StorageBuffer
+%given = OpVariable %taken_ptr Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%ip = OpAccessChain %pc_uint %pc %c0
+%i = OpLoad %uint %ip
+%jp = OpAccessChain %pc_uint %pc %c1
+%j = OpLoad %uint %jp
+{body}
+OpReturn
+OpFunctionEnd
+"#
+    )
+}
+
+/// Vulkan answers no index past a length a buffer's block declares, whatever
+/// the buffer holds after it, so each is bounded as any other memory's is; an
+/// array as long as its buffer the device bounds.
+#[test]
+fn an_index_into_a_buffer_is_held_to_every_length_its_block_declares() {
+    for access in sampled([
+        "%p = OpAccessChain %word_ptr %store %c0 %i\nOpStore %p %c1",
+        "%p = OpAccessChain %word_ptr %store %c0 %i\n%v = OpLoad %uint %p",
+        "%p = OpAccessChain %word_ptr %store %c0 %i\n%v = OpAtomicIAdd %uint %p %c1 %c0 %c1",
+        "%p = OpAccessChain %entry_ptr %store %c1 %c0 %i\nOpStore %p %f0",
+        "%p = OpAccessChain %entry_ptr %store %c1 %i %c0\nOpStore %p %f0",
+        "%p = OpAccessChain %vector_ptr %given %c0 %i\n%v = OpLoad %v4float %p",
+        "%p = OpAccessChain %channel_ptr %given %c0 %c1 %j\n%v = OpLoad %float %p",
+    ]) {
+        guard(&buffers(access), Version::NEWEST);
+    }
+    let own = "%p = OpAccessChain %word_ptr %store %c2 %i\nOpStore %p %c1";
+    assert!(Guarded::new(admitted(&buffers(own), Version::NEWEST)).is_some());
+}
+
+/// An index its source clamps itself is not clamped again.
+#[test]
+fn an_index_clamped_already_is_kept_as_it_stands() {
+    let text = computed(
+        "%below = OpULessThan %bool %x %c4\n%k = OpSelect %uint %below %x %c3",
+        "%k",
+    );
+    let source = admitted(&text, Version::NEWEST);
+    let bytes = source.module().bytes().to_vec();
+    let guarded = source.guarded().expect("guarded");
+    assert_eq!(guarded.admitted().module().bytes(), bytes.as_slice());
+    let once = guard(&accesses(Version::NEWEST), Version::NEWEST);
+    let bytes = once.admitted().module().bytes().to_vec();
+    let twice = crate::Module::decode(&bytes).expect("a module");
+    let twice = Admitted::new(twice).expect("admitted").guarded();
+    let twice = twice.expect("guarded again");
+    assert_eq!(twice.admitted().module().bytes(), bytes.as_slice());
+}
+
+/// A fragment shader sampling through images it makes, `body` its entry block
+/// from `%i`, a word of its push constants, on.
+fn sampling(body: &str, version: Version) -> String {
+    let listed = if version.minor >= 4 {
+        "%pc %image %how %colour"
+    } else {
+        "%colour"
+    };
+    format!(
+        r#"OpCapability Shader
+OpCapability ImageGatherExtended
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" {listed}
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpDecorate %image DescriptorSet 0
+OpDecorate %image Binding 0
+OpDecorate %how DescriptorSet 0
+OpDecorate %how Binding 1
+OpDecorate %colour Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%v2int = OpTypeVector %int 2
+%float = OpTypeFloat 32
+%v2float = OpTypeVector %float 2
+%v4float = OpTypeVector %float 4
+%c0 = OpConstant %uint 0
+%c4 = OpConstant %uint 4
+%half = OpConstant %float 0.5
+%middle = OpConstantComposite %v2float %half %half
+%list = OpTypeArray %uint %c4
+%image_t = OpTypeImage %float 2D 0 0 0 1 Unknown
+%how_t = OpTypeSampler
+%sampled_t = OpTypeSampledImage %image_t
+%push = OpTypeStruct %uint
+%pc_ptr = OpTypePointer PushConstant %push
+%pc_uint = OpTypePointer PushConstant %uint
+%image_ptr = OpTypePointer UniformConstant %image_t
+%how_ptr = OpTypePointer UniformConstant %how_t
+%out_ptr = OpTypePointer Output %v4float
+%list_ptr = OpTypePointer Function %list
+%word_ptr = OpTypePointer Function %uint
+%pc = OpVariable %pc_ptr PushConstant
+%image = OpVariable %image_ptr UniformConstant
+%how = OpVariable %how_ptr UniformConstant
+%colour = OpVariable %out_ptr Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%words = OpVariable %list_ptr Function
+%ip = OpAccessChain %pc_uint %pc %c0
+%i = OpLoad %uint %ip
+%to = OpAccessChain %word_ptr %words %i
+%im = OpLoad %image_t %image
+%sm = OpLoad %how_t %how
+{body}
+OpReturn
+OpFunctionEnd
+"#
+    )
+}
+
+/// A sampled image is taken only in the block that makes it, so one a split
+/// leaves behind is made again past it: once for all that take it there.
+#[test]
+fn a_sampled_image_is_made_again_past_each_split_that_takes_it() {
+    let made = "%a = OpSampledImage %sampled_t %im %sm\n%b = OpSampledImage %sampled_t %im %sm";
+    let taken = |n: u32| {
+        format!(
+            "%s{n} = OpImageSampleImplicitLod %v4float %a %middle
+%o{n} = OpBitcast %int %i
+%v{n} = OpCompositeConstruct %v2int %o{n} %o{n}
+%g{n} = OpImageGather %v4float %a %middle %c0 Offset %v{n}
+%p{n} = OpImage %image_t %b
+OpStore %colour %g{n}"
+        )
+    };
+    let split = "OpStore %to %c4";
+    for version in [V1_3, Version::NEWEST] {
+        for (splits, sampled) in [(0, 2), (1, 4), (3, 8)] {
+            let mut body = format!("{made}\n{}", taken(0));
+            for n in 1..=splits {
+                let _ = write!(body, "\n{split}\n{}", taken(n));
+            }
+            let guarded = guard(&sampling(&body, version), version);
+            let module = guarded.admitted().module();
+            let count = |op: Op| {
+                let instructions = module.instructions().iter();
+                instructions.filter(|made| made.op() == op).count()
+            };
+            assert_eq!(count(Op::SAMPLED_IMAGE), sampled, "{splits} splits");
+        }
+        // Past a split nothing takes it after, it is not.
+        let body = format!("{made}\n{}\n{split}", taken(0));
+        let guarded = guard(&sampling(&body, version), version);
+        let module = guarded.admitted().module();
+        let instructions = module.instructions().iter();
+        let sampled = instructions.filter(|made| made.op() == Op::SAMPLED_IMAGE);
+        assert_eq!(sampled.count(), 2);
+    }
+}
+
+/// What a module names over and over is held a few times and no more, so a
+/// module of nothing but operations to write out makes the pass hold no list as
+/// long as it is; what differs is all held.
+#[test]
+fn what_is_noted_over_and_over_is_held_a_few_times() {
+    let (over, apart_in_all) = if cfg!(miri) {
+        (1_000, 200)
+    } else {
+        (100_000, 5_000)
+    };
+    let mut noted = Vec::new();
+    for at in 0..over {
+        note(&mut noted, at % 9).expect("noted");
+    }
+    assert!(noted.capacity() <= 64, "{} held", noted.capacity());
+    noted.sort_unstable();
+    noted.dedup();
+    assert_eq!(noted, (0..9).collect::<Vec<u32>>());
+    let mut apart = Vec::new();
+    for at in (0..apart_in_all).rev() {
+        note(&mut apart, at).expect("noted");
+    }
+    apart.sort_unstable();
+    assert_eq!(apart, (0..apart_in_all).collect::<Vec<u32>>());
 }
 
 /// Selections nested `depth` deep, the innermost storing through a dynamic

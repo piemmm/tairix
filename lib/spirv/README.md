@@ -31,11 +31,14 @@ view backends read an admitted module through, and its encoder.
   `EntryPoint::agree` decides a pipeline layout against them, the stages that
   may see each binding included. `Admitted::held_bytes` states the host memory
   an admitted module keeps.
-- `Admitted::guarded` — the guard pass: every dynamic index into memory no
-  device bounds, and every dynamic vector component, clamped to the last
-  element it reaches, a read past it zero and a write past it nothing; the
-  result admitted again and made a `Guarded` module only by the independent
-  check `Guarded::new`, or a `GuardError`.
+- `Admitted::guarded` — the guard pass, for a module a host's compiler is given:
+  every dynamic index into a level of a length, and every dynamic vector
+  component, clamped to the last element it reaches, a read past it zero and a
+  write past it nothing; every operation making an integer SPIR-V or Vulkan has
+  no answer for written out of ones that answer every operand; what the module
+  promises of itself withdrawn, and every output started; the result admitted
+  again and made a `Guarded` module only by the independent check
+  `Guarded::new`, or a `GuardError`.
 - The lowering view — an admitted module's resolved types (`TypeId`, `Type`,
   `Member` with its explicit layout) and decorations, and `specialize`: every
   constant evaluated, total over every bit pattern, once a pipeline's

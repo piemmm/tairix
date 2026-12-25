@@ -6,11 +6,12 @@ use tairix_shaders::texels::SET;
 use super::Moves;
 use crate::gpu_model::Model;
 use crate::info::LINE_BYTES;
+use crate::platform::Platform;
 
 #[test]
 fn every_move_compiles_through_one_sandbox_onto_lines_of_its_own() {
     let model = Model::new();
-    let moves = Moves::compile(&model, 4).expect("every move compiles");
+    let moves = Moves::compile(&mut model.compile_sandbox(), 4).expect("every move compiles");
     assert_eq!(model.counts().compiles, 1, "one worker compiled them all");
     let mut end = 0;
     for texels in SET {
@@ -20,5 +21,5 @@ fn every_move_compiles_through_one_sandbox_onto_lines_of_its_own() {
         assert!(read > end, "{} past the one before", texels.name);
         end = read.next_multiple_of(u64::from(LINE_BYTES));
     }
-    assert_eq!(moves.bytes() as u64, end);
+    assert_eq!(moves.bytes(), end);
 }

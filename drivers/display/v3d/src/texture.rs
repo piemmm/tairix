@@ -10,7 +10,7 @@ use tairix_gpu::{
 };
 
 use crate::cl::MemoryFormat;
-use crate::field::{coded, Field};
+use crate::field::{coded, Coded as _, Field};
 use crate::layout::{ImageLayout, TexelBytes};
 use crate::program::RecordKind;
 
@@ -482,28 +482,43 @@ pub struct TextureState {
     pub uif: Option<Uif>,
 }
 
-/// The bits of a 24-byte state: three 64-bit words, each field in one.
-type Bits = [u64; 3];
+/// The words of a texture or sampler state.
+pub const STATE_WORDS: usize = 6;
+
+/// A texture or sampler state as memory holds it, each word little-endian.
+pub type StateWords = [u32; STATE_WORDS];
+
+/// The bits of a state: three 64-bit words, each field in one.
+type Bits = [u64; STATE_WORDS / 2];
+
+/// A general access's configuration word's fields — the type of its data, its
+/// operation, and whether it is made for covered lanes alone, not for each
+/// whole quad holding one — and the bits past them, each set.
+pub(crate) const ACCESS_TYPE: Field<3, u32> = Field::new(0);
+pub(crate) const ACCESS_OP: Field<4, u32> = Field::new(3);
+pub(crate) const ACCESS_PER_LANE: Field<1, u32> = Field::new(7);
+pub(crate) const ACCESS_PAST: u32 = 0xffff_ff00;
 
 /// A lookup's first configuration word's mask of the channels it returns,
 /// below its texture state's address (Mesa's `V3D_TMU_CONFIG_P0`).
-pub(crate) const P0_RETURNED: Field<4> = Field::new(0);
+pub(crate) const P0_RETURNED: Field<4, u32> = Field::new(0);
 /// A lookup's second configuration word's fields, below its sampler state's
 /// address: 32-bit returns, coordinates counting texels, the per-pixel mask.
-pub(crate) const P1_WORDS32: Field<1> = Field::new(0);
-pub(crate) const P1_UNNORMALIZED: Field<1> = Field::new(1);
-pub(crate) const P1_PER_PIXEL: Field<1> = Field::new(2);
+pub(crate) const P1_WORDS32: Field<1, u32> = Field::new(0);
+pub(crate) const P1_UNNORMALIZED: Field<1, u32> = Field::new(1);
+pub(crate) const P1_PER_PIXEL: Field<1, u32> = Field::new(2);
 /// A lookup's third configuration word's fields: its level of detail off,
-/// the component a gather returns, a gather, each axis's offset and the
-/// operation.
-pub(crate) const P2_AUTOLOD_OFF: Field<1> = Field::new(1);
-pub(crate) const P2_COMPONENT: Field<2> = Field::new(5);
-pub(crate) const P2_GATHER: Field<1> = Field::new(7);
-pub(crate) const P2_OFFSETS: [Field<4>; 3] = [Field::new(8), Field::new(12), Field::new(16)];
-pub(crate) const P2_OP: Field<4> = Field::new(20);
+/// the component a gather returns, a gather, each axis's offset, the
+/// operation, and its level of detail answered in place of the texture.
+pub(crate) const P2_AUTOLOD_OFF: Field<1, u32> = Field::new(1);
+pub(crate) const P2_COMPONENT: Field<2, u32> = Field::new(5);
+pub(crate) const P2_GATHER: Field<1, u32> = Field::new(7);
+pub(crate) const P2_OFFSETS: [Field<4, u32>; 3] = [Field::new(8), Field::new(12), Field::new(16)];
+pub(crate) const P2_OP: Field<4, u32> = Field::new(20);
+pub(crate) const P2_LEVEL_QUERY: Field<1, u32> = Field::new(24);
 
 /// The bits of P1 below its sampler state's address.
-pub(crate) const P1_FLAGS: u32 = 0x7;
+pub(crate) const P1_FLAGS: u32 = P1_WORDS32.mask() | P1_UNNORMALIZED.mask() | P1_PER_PIXEL.mask();
 
 /// The operation of a lookup rather than an atomic.
 pub(crate) const LOOKUP_OP: u32 = 15;
@@ -511,28 +526,22 @@ pub(crate) const LOOKUP_OP: u32 = 15;
 /// The bits each of the three offsets of a lane's `tmuoff` word takes.
 pub(crate) const OFFSET_BITS: u32 = 4;
 
-/// A configuration word holding `fields`, which lie in its 32 bits.
-#[allow(clippy::cast_possible_truncation)] // a configuration word's fields lie in its 32 bits
-pub(crate) const fn config_word(fields: u64) -> u32 {
-    fields as u32
-}
-
 /// A lookup's first configuration word: the texture state at `address`, and
 /// the mask of the four channels it returns.
 #[must_use]
 pub fn texture_word(address: u32, channels: u8) -> u32 {
-    address | config_word(P0_RETURNED.put(u32::from(channels)))
+    address | P0_RETURNED.put(u32::from(channels))
 }
 
 /// A lookup's second configuration word: the sampler state at `address` —
-/// none at zero — the per-pixel mask and 32-bit returns, and whether its
-/// coordinates count texels.
+/// none at zero — and 32-bit returns, whether its coordinates count texels,
+/// and whether it is made for whole quads, not covered lanes alone.
 #[must_use]
-pub fn sampler_word(address: u32, unnormalized: bool) -> u32 {
+pub fn sampler_word(address: u32, unnormalized: bool, quads: bool) -> u32 {
     address
-        | config_word(
-            P1_PER_PIXEL.put(1) | P1_WORDS32.put(1) | P1_UNNORMALIZED.put(u32::from(unnormalized)),
-        )
+        | P1_WORDS32.put(1)
+        | P1_UNNORMALIZED.put(u32::from(unnormalized))
+        | P1_PER_PIXEL.put(u32::from(!quads))
 }
 
 const TSS_SRGB: Field<1> = Field::new(3);
@@ -594,7 +603,7 @@ const SIZE_BITS: u32 = 14;
 
 /// `value` in `field`, or `None` past its width.
 const fn put<const WIDTH: u32>(field: Field<WIDTH>, value: u32) -> Option<u64> {
-    if Field::<WIDTH>::holds(value) {
+    if Field::<WIDTH, u64>::holds(value) {
         Some(field.put(value))
     } else {
         None
@@ -603,7 +612,7 @@ const fn put<const WIDTH: u32>(field: Field<WIDTH>, value: u32) -> Option<u64> {
 
 /// The six little-endian words of `bits`.
 #[allow(clippy::cast_possible_truncation)] // each half of a 64-bit word
-const fn words(bits: Bits) -> [u32; 6] {
+const fn words(bits: Bits) -> StateWords {
     [
         bits[0] as u32,
         (bits[0] >> 32) as u32,
@@ -616,7 +625,7 @@ const fn words(bits: Bits) -> [u32; 6] {
 
 /// The bits six little-endian words hold.
 #[cfg(any(test, feature = "test-support"))]
-const fn bits_of(words: [u32; 6]) -> Bits {
+const fn bits_of(words: StateWords) -> Bits {
     [
         (words[1] as u64) << 32 | words[0] as u64,
         (words[3] as u64) << 32 | words[2] as u64,
@@ -628,7 +637,7 @@ impl TextureState {
     /// Its 24 bytes, as six little-endian words; `None` for an address or
     /// stride off its alignment or a field past its width.
     #[must_use]
-    pub fn pack(&self) -> Option<[u32; 6]> {
+    pub fn pack(&self) -> Option<StateWords> {
         if !self.base.is_multiple_of(BASE_ALIGNMENT)
             || !self.array_stride.is_multiple_of(ARRAY_STRIDE_UNIT)
             || self.width >> SIZE_BITS != 0
@@ -663,7 +672,7 @@ impl TextureState {
     /// field holds or a bit no state of the driver's sets.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn unpack(words: [u32; 6]) -> Option<Self> {
+    pub fn unpack(words: StateWords) -> Option<Self> {
         let bits = bits_of(words);
         let mut swizzle = [Swizzle::Zero; 4];
         for (slot, field) in swizzle.iter_mut().zip(TSS_SWIZZLE) {
@@ -843,8 +852,8 @@ pub struct SamplerState {
     pub min_nearest: bool,
     /// Whether the nearest level is sampled rather than two blended.
     pub mip_nearest: bool,
-    /// The most texels along a footprint's longer axis, where it filters
-    /// anisotropically: 2, 4, 8 or 16 for codes 0 to 3.
+    /// The most places along a footprint's longer side it averages, where it
+    /// filters anisotropically: 2, 4, 8 or 16 for codes 0 to 3.
     pub anisotropy: Option<u32>,
     /// The comparison a depth reference makes.
     pub compare: CompareOp,
@@ -945,7 +954,7 @@ impl SamplerState {
     /// Its 24 bytes, as six little-endian words: no border colour of its own
     /// follows. `None` for a field past its width.
     #[must_use]
-    pub fn pack(&self) -> Option<[u32; 6]> {
+    pub fn pack(&self) -> Option<StateWords> {
         let (anisotropic, most) = match self.anisotropy {
             Some(code) => (1, code),
             None => (0, 0),
@@ -955,7 +964,7 @@ impl SamplerState {
             | SAMPLER_MIP_NEAREST.put(u32::from(self.mip_nearest))
             | SAMPLER_ANISOTROPY.put(anisotropic)
             | put(SAMPLER_MAX_ANISOTROPY, most)?
-            | SAMPLER_COMPARE.put(compare_code(self.compare))
+            | SAMPLER_COMPARE.put(self.compare.code())
             | fixed(SAMPLER_MIN_LOD, self.min_lod, false)?
             | fixed(SAMPLER_MAX_LOD, self.max_lod, false)?
             | fixed(SAMPLER_BIAS, self.bias, true)?
@@ -966,11 +975,18 @@ impl SamplerState {
         Some(words([word, 0, 0]))
     }
 
+    /// The most places along a footprint's longer side it averages.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn probes(&self) -> u32 {
+        self.anisotropy.map_or(1, |code| 2 << code)
+    }
+
     /// The state `words` pack, as the TMU reads it; `None` for a code no
     /// field holds or a bit no state of the driver's sets.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn unpack(words: [u32; 6]) -> Option<Self> {
+    pub fn unpack(words: StateWords) -> Option<Self> {
         let [word, ..] = bits_of(words);
         let lod = |field: Field<12>| {
             u16::try_from(field.get(word))
@@ -987,7 +1003,7 @@ impl SamplerState {
             mip_nearest: SAMPLER_MIP_NEAREST.get(word) != 0,
             anisotropy: (SAMPLER_ANISOTROPY.get(word) != 0)
                 .then(|| SAMPLER_MAX_ANISOTROPY.get(word)),
-            compare: compare_of(SAMPLER_COMPARE.get(word))?,
+            compare: CompareOp::from_code(SAMPLER_COMPARE.get(word))?,
             min_lod: lod(SAMPLER_MIN_LOD)?,
             max_lod: lod(SAMPLER_MAX_LOD)?,
             bias: f32::from(u16::try_from(SAMPLER_BIAS.get(word)).ok()?.cast_signed())
@@ -999,39 +1015,17 @@ impl SamplerState {
     }
 }
 
-/// Each comparison, in the order of its code: the 4.2 orders them as
-/// `lib/gpu` does.
-#[cfg(any(test, feature = "test-support"))]
-const COMPARISONS: [CompareOp; 8] = [
-    CompareOp::Never,
-    CompareOp::Less,
-    CompareOp::Equal,
-    CompareOp::LessOrEqual,
-    CompareOp::Greater,
-    CompareOp::NotEqual,
-    CompareOp::GreaterOrEqual,
-    CompareOp::Always,
-];
-
-/// The comparison of `code`.
-#[cfg(any(test, feature = "test-support"))]
-fn compare_of(code: u32) -> Option<CompareOp> {
-    COMPARISONS.get(usize::try_from(code).ok()?).copied()
-}
-
-/// A comparison's code.
-const fn compare_code(op: CompareOp) -> u32 {
-    match op {
-        CompareOp::Never => 0,
-        CompareOp::Less => 1,
-        CompareOp::Equal => 2,
-        CompareOp::LessOrEqual => 3,
-        CompareOp::Greater => 4,
-        CompareOp::NotEqual => 5,
-        CompareOp::GreaterOrEqual => 6,
-        CompareOp::Always => 7,
-    }
-}
+// The TMU's comparisons, and the tile buffer's.
+coded!(CompareOp {
+    Never = 0,
+    Less = 1,
+    Equal = 2,
+    LessOrEqual = 3,
+    Greater = 4,
+    NotEqual = 5,
+    GreaterOrEqual = 6,
+    Always = 7,
+});
 
 #[cfg(test)]
 #[path = "texture_tests.rs"]

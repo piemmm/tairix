@@ -37,6 +37,7 @@ extern crate alloc;
 
 pub mod chrome;
 pub mod compose;
+pub mod draws;
 pub mod frost;
 pub mod indirect;
 mod kit;
@@ -88,7 +89,10 @@ pub fn committed(
     let moves = texels::SET
         .iter()
         .map(|texels| (texels.name, texels.spirv, texels::build(texels.moves)));
-    passes.chain(moves)
+    let draws = draws::SET
+        .iter()
+        .map(|drawn| (drawn.name, drawn.spirv, (drawn.build)()));
+    passes.chain(moves).chain(draws)
 }
 
 /// Every pass of the set.

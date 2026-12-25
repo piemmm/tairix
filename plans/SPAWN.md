@@ -1241,10 +1241,11 @@ this plan.
   the write-fatal file rule can never kill a growth fault — backing
   **every page from the committed base down to the faulting page** with
   zeroed `RW` pages through the installed `MemMap` producer
-  (`MapFlags::FIXED`, `Errno::BadAddress` folded per page as the benign
-  resident race), lowering the committed base per page (truthful even on
-  a mid-walk frame exhaustion), and publishing exactly that page range
-  into the snapshot.
+  (`MapFlags::FIXED`, `Errno::AlreadyExists` folded per page as the benign
+  resident race), lowering the committed base per page and publishing exactly
+  the pages it backed into the snapshot, both truthful even on a mid-walk frame
+  exhaustion. The step itself is `MemMap::grow_down`, which a new thread's
+  first page shares: headroom for every page first, and what no page used back.
   Contiguous growth is the invariant that makes a large frame's
   first-touch-anywhere order safe: no unmapped hole can ever strand above
   the low-water mark (the single-faulting-page walk it replaced wrongly

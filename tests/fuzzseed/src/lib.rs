@@ -450,12 +450,12 @@ pub fn first_difference<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
 }
 
 pub mod asm;
-pub mod compute;
 pub mod firmware;
 pub mod meter;
 pub mod region;
 pub mod registry;
 pub mod scratch;
+pub mod shader;
 pub mod sources;
 
 /// The shared `proptest` stateful-model runner used by the models.

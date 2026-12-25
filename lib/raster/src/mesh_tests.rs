@@ -699,3 +699,27 @@ fn an_occluded_fill_shows_only_in_front_and_is_the_plain_fill_there() {
         "a band shows what the whole does"
     );
 }
+
+#[test]
+fn a_block_s_quads_hold_each_pixel_s_samples_once() {
+    let mut rng = Prng::new(0x7121_0021);
+    for _ in 0..50 {
+        let masks: [u64; MAX_SAMPLES] = core::array::from_fn(|_| rng.next_u64());
+        let origin = (8 * u32::from(rng.next_u8()), 8 * u32::from(rng.next_u8()));
+        let mut seen = [0u64; MAX_SAMPLES];
+        for (quad, lanes) in (0u32..).zip(quads(&masks)) {
+            for (lane, cover) in (0u32..).zip(lanes) {
+                let (x, y) = lane_pixel(quad_corner(origin, quad), lane);
+                assert!(x >= origin.0 && x < origin.0 + BLOCK, "within its block");
+                assert!(y >= origin.1 && y < origin.1 + BLOCK, "within its block");
+                let bit = (y - origin.1) * BLOCK + x - origin.0;
+                for (sample, mask) in seen.iter_mut().enumerate() {
+                    let held = u64::from(cover >> sample & 1) << bit;
+                    assert_eq!(*mask & held, 0, "each pixel in one lane");
+                    *mask |= held;
+                }
+            }
+        }
+        assert_eq!(seen, masks);
+    }
+}

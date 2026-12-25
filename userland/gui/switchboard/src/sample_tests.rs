@@ -977,7 +977,8 @@ fn memory_pressure_reading_is_carried_forward_between_queries() {
     let mut sampler = Sampler::new(granted());
     let first = sampler.sample(&fixture, 0).memory_pressure.expect("read");
     assert_eq!(first.band, 3);
-    assert_eq!(first.used_permille, 900);
+    assert_eq!(first.free_bytes, 100);
+    assert_eq!(first.committed_permille(), 900);
 
     // Change the backing data; the next four samples do not re-query, so
     // the carried-forward reading is unchanged.

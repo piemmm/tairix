@@ -314,6 +314,21 @@ fn fields() -> Vec<Case> {
         )
         .lane(&[0xf000, 12, 4], &[0xf])
         .lane(&[0xf000, 12, 0], &[0]),
+        // An offset and a count of widths of their own, each read whole.
+        Case::new(
+            &[U32, Ty::U16, Ty::U64],
+            U32,
+            "%r = OpBitFieldUExtract %uint %a %b %c"
+        )
+        .lane(&[0xabcd_ef01, 4, 8, 0], &[0xf0])
+        .lane(&[0xabcd_ef01, 4, 8, 1], &[0x0abc_def0]),
+        Case::new(
+            &[U32, U32, Ty::U64, Ty::U16],
+            U32,
+            "%r = OpBitFieldInsert %uint %a %b %c %d"
+        )
+        .lane(&[0xffff_0000, 0xab, 4, 0, 8], &[0xffff_0ab0])
+        .lane(&[0xffff_0000, 0xab, 4, 1, 8], &[0xffff_0000]),
         Case::new(&[U32], U32, "%r = OpBitReverse %uint %a").lane(&[1], &[0x8000_0000]),
         Case::new(&[U32], U32, "%r = OpBitCount %uint %a").lane(&[0xf0f0], &[8]),
     ]

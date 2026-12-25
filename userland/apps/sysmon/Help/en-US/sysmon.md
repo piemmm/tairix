@@ -55,6 +55,8 @@ the left so it reads without colour; colour is only reinforcement.
 - **`Pres`** — the memory-pressure bar: a five-band gauge, each entered
   band filled in its own severity colour, followed by the current band
   name and the free / reserve figures and the total band-entry count.
+  Memory already promised to a program is not counted as free here, so
+  the figure can be less than the `Mem` bar leaves blank.
 - **`Hist`** — the pressure-band history strip: one glyph per refresh,
   oldest at the left, each coloured by its band — `.` normal, `-` mild,
   `=` moderate, `#` severe, `!` critical — so a stretch of pressure reads

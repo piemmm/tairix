@@ -450,7 +450,11 @@ fn check(source: &str, options: &Options<'_>) {
             let admitted = Admitted::new(module).unwrap_or_else(|refusal| {
                 panic!("a compiled module was refused again: {refusal:?}\n{source}")
             });
-            match admitted.guarded() {
+            let specialized = admitted.specialize(&[]).expect("its own values");
+            let folded = admitted
+                .fold(&specialized)
+                .unwrap_or_else(|refused| panic!("a compiled module folds: {refused:?}\n{source}"));
+            match folded.guarded() {
                 Ok(_) | Err(GuardError::TooLarge) => {}
                 Err(refused) => panic!("a compiled module guards: {refused:?}\n{source}"),
             }

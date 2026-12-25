@@ -1,7 +1,7 @@
 //! Host tests for the whole-disk block cache (`plans/SMARTRAM.md`
 //! SMART11): classification, hit/miss accounting, write-through
 //! coherence, discard and failed-write invalidation, sensitive-class
-//! scrubbing, budget-bounded admission of a wide read, LRU eviction
+//! scrubbing, pages held in part, budget-bounded admission of a wide read, LRU eviction
 //! with hysteresis, pressure-band enforcement, fail-closed poisoning,
 //! and secret wiping.
 
@@ -13,6 +13,7 @@ use alloc::vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use tairix_kernel_core::test_cache::{counted_ram, promise_all_but};
 use tairix_reclaim::{FreeMemorySource, PressureBand};
 
 /// The test gauge's backing size (1 GiB), so the band watermarks land
@@ -75,22 +76,32 @@ fn free_for(band: PressureBand) -> usize {
     }
 }
 
-/// A comfortable test budget: 4 KiB hard limit, 3 KiB low watermark.
+/// A test budget of 32 KiB, 24 KiB its low watermark: room for
+/// [`BUDGET_PAGES`] pages, and five once it has evicted down.
 fn budget() -> CacheBudget {
-    CacheBudget::from_backing(64 * 1024)
+    CacheBudget::from_backing(512 * 1024)
 }
+
+/// The pages [`budget`] holds.
+const BUDGET_PAGES: u64 = 7;
 
 /// A leaked capturing sink for the cache's audit records.
 fn sink() -> &'static tairix_kernel_core::test_sink::TestSink {
     tairix_kernel_core::forever(Box::new(tairix_kernel_core::test_sink::TestSink::new()))
 }
 
-/// The test device block size: 512-byte blocks, so one cached block
-/// costs `512 + MAP_ENTRY_OVERHEAD` ledger bytes.
+/// The test device block size.
 const BS: u32 = 512;
 
-/// One cached block's ledger cost against the 4 KiB test budget.
-const COST: usize = BS as usize + MAP_ENTRY_OVERHEAD;
+/// The blocks of one page of the test disk.
+const PER_PAGE: u64 = (PAGE_SIZE / BS as usize) as u64;
+
+/// Read the first block of page `page`, which no stream reaches: pages read
+/// this way in any order are single random reads.
+fn read_page<B: Block>(cache: &mut BlockCache<B>, page: u64) -> Result<Vec<u8>, DriverError> {
+    let mut buf = block_of(0);
+    cache.read_blocks(page * PER_PAGE, &mut buf).map(|()| buf)
+}
 
 /// The shared backing a test disk and its observer both hold: the byte
 /// store plus operation counters, so a test can count device reads and
@@ -264,6 +275,23 @@ fn classification_admits_and_charges_the_block_device_subsystem() {
     );
 }
 
+/// A disk's cache is listed as it is made, so its blocks are taken back while
+/// nothing reads the disk.
+#[test]
+fn an_idle_disks_blocks_are_taken_back() {
+    let frames = counted_ram(4096);
+    let stats = MemStats::new();
+    stats.system_pressure(frames);
+    let (_store, disk) = MemDisk::new();
+    let mut cache = BlockCache::for_disk(disk, BOOT_DISK_OWNER, &stats, unpressured(), sink())
+        .expect("geometry queried");
+    cache.read_blocks(0, &mut block_of(0)).expect("read");
+    assert!(cache.accounting().total_bytes() > 0);
+    promise_all_but(frames, 0);
+    stats.settle_caches();
+    assert_eq!(cache.accounting().total_bytes(), 0);
+}
+
 #[test]
 fn a_miss_reads_the_device_and_a_hit_never_does() {
     let (store, mut cache) = cached();
@@ -282,7 +310,7 @@ fn a_miss_reads_the_device_and_a_hit_never_does() {
     assert_eq!(cache.accounting().hits(), 1);
     assert_eq!(
         cache.accounting().class_bytes(ReclaimClass::CleanFileData),
-        COST
+        PAGE_COST
     );
 }
 
@@ -365,11 +393,11 @@ fn a_discard_invalidates_its_range_and_is_forwarded() {
     let (store, mut cache) = cached();
     let mut buf = vec![0u8; 2 * BS as usize];
     cache.read_blocks(10, &mut buf).unwrap();
-    assert_eq!(cache.accounting().total_bytes(), 2 * COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
     cache.discard(10, 2).unwrap();
     assert_eq!(store.borrow().discards.as_slice(), &[(10, 2)]);
-    assert_eq!(cache.accounting().invalidations(), 2);
+    assert_eq!(cache.accounting().invalidations(), 1);
     assert_eq!(cache.accounting().total_bytes(), 0);
 }
 
@@ -378,7 +406,7 @@ fn a_sensitive_read_bypasses_the_cache_and_scrubs_the_range() {
     let (store, mut cache) = cached();
     let mut plain = block_of(0);
     cache.read_blocks(5, &mut plain).unwrap();
-    assert_eq!(cache.accounting().total_bytes(), COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
     // The sensitive read reaches the device and evicts the cached
     // copy: no block a key slot lives in is ever retained.
@@ -421,7 +449,7 @@ fn a_non_sensitive_classified_read_is_cached_like_a_plain_one() {
     cache
         .read_blocks_with_class(8, &mut buf, BufferClass::NonSensitive)
         .unwrap();
-    assert_eq!(cache.accounting().total_bytes(), COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
     let mut again = block_of(0);
     cache
         .read_blocks_with_class(8, &mut again, BufferClass::NonSensitive)
@@ -463,7 +491,7 @@ fn a_wide_read_the_budget_holds_is_retained_and_repeats_from_the_cache() {
     );
     assert_eq!(
         cache.accounting().total_bytes(),
-        blocks * COST,
+        blocks * BS as usize / PAGE_SIZE * PAGE_COST,
         "every block of the run is retained"
     );
 
@@ -498,7 +526,7 @@ fn one_request_takes_one_pressure_reading_however_many_blocks_it_retains() {
     assert_eq!(store.borrow().reads, 1, "one device request for the run");
     assert_eq!(
         cache.accounting().total_bytes(),
-        blocks * COST,
+        blocks * BS as usize / PAGE_SIZE * PAGE_COST,
         "every block of the run is retained"
     );
     assert_eq!(
@@ -515,6 +543,118 @@ fn one_request_takes_one_pressure_reading_however_many_blocks_it_retains() {
     let write = source.readings();
     cache.write_blocks(0, &run).unwrap();
     assert_eq!(source.readings() - write, 1, "a write reads once");
+}
+
+/// A disk whose every operation first lets `meanwhile` run, as other tasks do
+/// while a real one is waited on.
+struct Waiting<F: FnMut()> {
+    disk: MemDisk,
+    meanwhile: F,
+}
+
+impl<F: FnMut()> Block for Waiting<F> {
+    fn geometry(&self) -> Result<BlockGeometry, DriverError> {
+        self.disk.geometry()
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
+        (self.meanwhile)();
+        self.disk.read_blocks(lba, buf)
+    }
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), DriverError> {
+        (self.meanwhile)();
+        self.disk.write_blocks(lba, buf)
+    }
+    fn flush(&mut self) -> Result<(), DriverError> {
+        (self.meanwhile)();
+        self.disk.flush()
+    }
+    fn discard_capability(&self) -> Result<DiscardCapability, DriverError> {
+        self.disk.discard_capability()
+    }
+    fn discard(&mut self, lba: u64, blocks: u64) -> Result<(), DriverError> {
+        (self.meanwhile)();
+        self.disk.discard(lba, blocks)
+    }
+}
+
+/// Memory can be taken from the cache of a disk that is being waited on: no
+/// operation holds what is kept while the device works, and what goes
+/// meanwhile is only a miss.
+///
+/// Regression: the blocks lay behind the lock held across every device
+/// operation, so none could be had while the disk was slow, or failing, and a
+/// removed disk's stayed for as long as an operation on it hung.
+#[test]
+fn memory_can_be_taken_back_while_the_disk_is_waited_on() {
+    let cell: Rc<RefCell<Option<CachedBlocks>>> = Rc::default();
+    let taken = Rc::new(RefCell::new(0));
+    let (_store, disk) = MemDisk::with_geometry(BS, 256);
+    let waiting = Waiting {
+        disk,
+        meanwhile: {
+            let (cell, taken) = (Rc::clone(&cell), Rc::clone(&taken));
+            move || {
+                if let Some(blocks) = cell.borrow().as_ref() {
+                    assert!(blocks.forget_all(), "held while the disk is waited on");
+                    *taken.borrow_mut() += 1;
+                }
+            }
+        },
+    };
+    let mut cache = BlockCache::new(
+        waiting,
+        BOOT_DISK_OWNER,
+        roomy_budget(),
+        unpressured(),
+        sink(),
+    )
+    .unwrap();
+    *cell.borrow_mut() = Some(cache.cached_blocks());
+    let mut buf = block_of(0);
+    // Single reads, a sequential pair that reads ahead, a sensitive one, a
+    // write over what is kept, a discard and a flush.
+    for lba in [8u64, 20, 21] {
+        cache.read_blocks(lba, &mut buf).unwrap();
+    }
+    cache
+        .read_blocks_with_class(21, &mut buf, BufferClass::Sensitive)
+        .unwrap();
+    cache.write_blocks(8, &block_of(7)).unwrap();
+    cache.discard(21, 1).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(*taken.borrow(), 7, "every operation went to the disk");
+    cache.read_blocks(8, &mut buf).unwrap();
+    assert_eq!(
+        buf,
+        block_of(7),
+        "read back from the disk, not a stale copy"
+    );
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
+}
+
+/// What a request was allowed to keep before it waited for the disk stands
+/// only while the pressure band does.
+#[test]
+fn a_band_that_deepens_while_the_disk_is_waited_on_bounds_what_is_kept() {
+    let (gauge_source, pressure) = pressured(free_for(PressureBand::Normal));
+    let (_store, disk) = MemDisk::with_geometry(BS, 256);
+    let waiting = Waiting {
+        disk,
+        meanwhile: || {
+            let free = free_for(PressureBand::Moderate);
+            gauge_source.free.store(free, Ordering::Relaxed);
+            pressure.sample();
+        },
+    };
+    let mut cache =
+        BlockCache::new(waiting, BOOT_DISK_OWNER, roomy_budget(), pressure, sink()).unwrap();
+    let mut run = vec![0u8; 16 * BS as usize];
+    cache.read_blocks(0, &mut run).unwrap();
+    assert_eq!(
+        cache.accounting().total_bytes(),
+        0,
+        "moderate pressure keeps no clean data"
+    );
 }
 
 #[test]
@@ -536,7 +676,7 @@ fn a_cache_that_can_retain_nothing_does_not_speculate() {
     cache.read_blocks(1, &mut one).unwrap();
     let admitted = cache.accounting().total_bytes();
     assert!(
-        admitted > 2 * COST,
+        admitted > 2 * PAGE_COST,
         "the sequential second read prefetched a window"
     );
 
@@ -565,40 +705,31 @@ fn an_unaligned_request_takes_the_device_error_surface() {
 }
 
 #[test]
-fn eviction_takes_the_least_recently_used_block_first() {
-    // Six 608-byte blocks fit under the 4096 hard limit (3648); a
-    // seventh evicts down past the 3072 low watermark, taking the
-    // oldest untouched block. The LBAs are spaced apart so this tests
-    // pure LRU eviction, never the sequential-readahead path (which a
-    // 0,1,2,… run would arm).
+fn eviction_takes_the_least_recently_used_page_first() {
     let (store, mut cache) = cached();
-    for lba in [0u64, 2, 4, 6, 8, 10] {
-        let mut buf = block_of(0);
-        cache.read_blocks(lba, &mut buf).unwrap();
+    for page in 0..BUDGET_PAGES {
+        read_page(&mut cache, page).unwrap();
     }
-    // Touch block 0 so recency, not insertion order, decides.
-    let mut touch = block_of(0);
-    cache.read_blocks(0, &mut touch).unwrap();
+    assert_eq!(cache.accounting().evictions(), 0, "they all fit");
+    // Touch page 0 so recency, not insertion order, decides.
+    read_page(&mut cache, 0).unwrap();
 
-    let mut seventh = block_of(0);
-    cache.read_blocks(12, &mut seventh).unwrap();
+    read_page(&mut cache, BUDGET_PAGES).unwrap();
     assert!(cache.accounting().evictions() >= 1);
     assert!(
         cache.accounting().total_bytes() <= budget().hard(),
         "the ledger respects the hard limit"
     );
 
-    // Block 2 (the least recently used) went; block 0 survived.
+    // Page 1 (the least recently used) went; page 0 survived.
     let reads_before = store.borrow().reads;
-    let mut hit = block_of(0);
-    cache.read_blocks(0, &mut hit).unwrap();
-    assert_eq!(store.borrow().reads, reads_before, "the touched block held");
-    let mut miss = block_of(0);
-    cache.read_blocks(2, &mut miss).unwrap();
+    read_page(&mut cache, 0).unwrap();
+    assert_eq!(store.borrow().reads, reads_before, "the touched page held");
+    read_page(&mut cache, 1).unwrap();
     assert_eq!(
         store.borrow().reads,
         reads_before + 1,
-        "the least recently used block was evicted"
+        "the least recently used page was evicted"
     );
 }
 
@@ -609,7 +740,7 @@ fn growth_follows_the_band_ceiling_and_moderate_drains_the_class() {
     let mut cache = BlockCache::new(disk, BOOT_DISK_OWNER, budget(), pressure, sink()).unwrap();
     let mut buf = block_of(0);
     cache.read_blocks(0, &mut buf).unwrap();
-    assert_eq!(cache.accounting().total_bytes(), COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
     // Mild pressure begins reclaiming clean file data rather than
     // stopping it: the class may hold its low watermark, so a read under
@@ -617,10 +748,7 @@ fn growth_follows_the_band_ceiling_and_moderate_drains_the_class() {
     gauge_source
         .free
         .store(free_for(PressureBand::Mild), Ordering::Relaxed);
-    // Block 2 (not the adjacent block 1) so the read is random, not a
-    // sequential continuation that would arm readahead.
-    let mut other = block_of(0);
-    cache.read_blocks(2, &mut other).unwrap();
+    read_page(&mut cache, 1).unwrap();
     assert_eq!(cache.accounting().refusals(), 0, "growth to the watermark");
     assert!(cache.accounting().total_bytes() <= budget().low());
     let reads_before = store.borrow().reads;
@@ -640,7 +768,7 @@ fn growth_follows_the_band_ceiling_and_moderate_drains_the_class() {
     assert_eq!(cache.accounting().total_bytes(), 0);
     assert!(cache.accounting().pressure_shrinks() >= 1);
     // A drained class admits nothing there either.
-    cache.read_blocks(4, &mut other).unwrap();
+    read_page(&mut cache, 2).unwrap();
     assert_eq!(cache.accounting().total_bytes(), 0);
 
     // Recovery: normal pressure admits growth again.
@@ -648,7 +776,7 @@ fn growth_follows_the_band_ceiling_and_moderate_drains_the_class() {
         .free
         .store(free_for(PressureBand::Normal), Ordering::Relaxed);
     cache.read_blocks(0, &mut buf).unwrap();
-    assert_eq!(cache.accounting().total_bytes(), COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 }
 
 #[test]
@@ -656,18 +784,15 @@ fn mild_pressure_shrinks_a_full_cache_to_the_low_watermark() {
     let (gauge_source, pressure) = pressured(free_for(PressureBand::Normal));
     let (_store, disk) = MemDisk::new();
     let mut cache = BlockCache::new(disk, BOOT_DISK_OWNER, budget(), pressure, sink()).unwrap();
-    // Spaced LBAs: fill the cache without arming sequential readahead.
-    for lba in [0u64, 2, 4, 6, 8, 10] {
-        let mut buf = block_of(0);
-        cache.read_blocks(lba, &mut buf).unwrap();
+    for page in 0..BUDGET_PAGES {
+        read_page(&mut cache, page).unwrap();
     }
     assert!(cache.accounting().total_bytes() > budget().low());
 
     gauge_source
         .free
         .store(free_for(PressureBand::Mild), Ordering::Relaxed);
-    let mut buf = block_of(0);
-    cache.read_blocks(0, &mut buf).unwrap();
+    read_page(&mut cache, 0).unwrap();
     assert!(
         cache.accounting().total_bytes() <= budget().low(),
         "mild pressure shrinks the class to the low watermark"
@@ -774,9 +899,9 @@ fn payload_and_metadata_bytes_are_accounted_separately() {
     cache.read_blocks(0, &mut buf).unwrap();
     let acct = cache.accounting();
     let class = ReclaimClass::CleanFileData;
-    assert_eq!(acct.class_payload_bytes(class), BS as usize);
+    assert_eq!(acct.class_payload_bytes(class), PAGE_SIZE);
     assert_eq!(acct.class_metadata_bytes(class), MAP_ENTRY_OVERHEAD);
-    assert_eq!(acct.class_bytes(class), COST);
+    assert_eq!(acct.class_bytes(class), PAGE_COST);
 }
 
 #[test]
@@ -787,7 +912,7 @@ fn a_detected_defect_is_counted_and_reported_once() {
         BlockCache::new(disk, BOOT_DISK_OWNER, budget(), unpressured(), captured).unwrap();
     let mut buf = block_of(0);
     cache.read_blocks(0, &mut buf).unwrap();
-    cache.poison("ledger_imbalance");
+    cache.kept.0.lock().poison("ledger_imbalance");
     assert_eq!(cache.accounting().failures(), 1);
     assert!(cache.accounting().teardowns() >= 1);
     assert_eq!(cache.accounting().total_bytes(), 0);
@@ -803,7 +928,7 @@ fn a_detected_defect_is_counted_and_reported_once() {
     assert_eq!(events[0].fields[2].1, "0");
     assert_eq!(events[0].fields[3].1, "ledger_imbalance");
     // An already-poisoned cache never reports again, and still serves.
-    cache.poison("orphan_index_slot");
+    cache.kept.0.lock().poison("orphan_index_slot");
     assert_eq!(captured.snapshot().len(), 1);
     let reads_before = store.borrow().reads;
     cache.read_blocks(0, &mut buf).unwrap();
@@ -825,13 +950,199 @@ fn normal_operation_emits_no_audit_records() {
     assert!(captured.snapshot().is_empty());
 }
 
-/// A retained block erases itself as it is let go, on whichever path lets it
+/// A retained page erases itself as it is let go, on whichever path lets it
 /// go — an index that would not take it included — because it is a wiping
 /// buffer: this stops compiling if it becomes a plain vector again.
 #[test]
-fn a_retained_block_erases_itself() {
+fn a_retained_page_erases_itself() {
     fn erases<T>(_: fn(&T) -> &WipedBuf) {}
-    erases::<Entry>(|entry| &entry.data);
+    erases::<Page>(|page| &page.data);
+}
+
+/// What is kept of the page `lba` lies in.
+fn kept_page<B: Block, T>(
+    cache: &BlockCache<B>,
+    lba: u64,
+    look: impl FnOnce(&Page) -> T,
+) -> Option<T> {
+    let kept = cache.kept.0.lock();
+    kept.entries.get(&kept.paging.page_of(lba)).map(look)
+}
+
+/// Blocks of a page read one by one share the one page it costs, and none is
+/// served before it has been read.
+#[test]
+fn a_page_costs_once_and_serves_only_the_blocks_read() {
+    let (store, mut cache) = cached();
+    let on_disk = store.borrow().data.clone();
+    // Backwards, so that no stream is seen and each read is its own.
+    for (read, lba) in (0..PER_PAGE).rev().enumerate() {
+        let mut buf = block_of(0);
+        cache.read_blocks(lba, &mut buf).unwrap();
+        assert_eq!(store.borrow().reads, read as u64 + 1, "block {lba} missed");
+        assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
+    }
+    let mut page = vec![0u8; PAGE_SIZE];
+    cache.read_blocks(0, &mut page).unwrap();
+    assert_eq!(store.borrow().reads, PER_PAGE, "all of it is held now");
+    assert_eq!(page, on_disk[..PAGE_SIZE]);
+    // A page of memory of its own, which goes back to the machine whole.
+    assert_eq!(
+        kept_page(&cache, 0, |page| page.data.len()),
+        Some(PAGE_SIZE)
+    );
+}
+
+/// A page more of which is read is a page in use: filling it in pieces keeps
+/// it from being the first to go.
+#[test]
+fn a_page_being_filled_is_a_page_in_use() {
+    let (store, mut cache) = cached();
+    for page in 0..BUDGET_PAGES {
+        read_page(&mut cache, page).unwrap();
+    }
+    let mut more = block_of(0);
+    cache.read_blocks(5, &mut more).unwrap();
+    read_page(&mut cache, BUDGET_PAGES).unwrap();
+    let reads = store.borrow().reads;
+    read_page(&mut cache, 0).unwrap();
+    assert_eq!(store.borrow().reads, reads, "page 0 was used last but one");
+}
+
+/// A sensitive read leaves nothing of its block in the page kept around it,
+/// and the blocks beside it are still served.
+#[test]
+fn a_sensitive_read_erases_its_block_and_no_other() {
+    let (store, mut cache) = cached();
+    let on_disk = store.borrow().data.clone();
+    let mut page = vec![0u8; PAGE_SIZE];
+    cache.read_blocks(0, &mut page).unwrap();
+    let mut secret = block_of(0);
+    cache
+        .read_blocks_with_class(5, &mut secret, BufferClass::Sensitive)
+        .unwrap();
+    let bytes = 5 * BS as usize..6 * BS as usize;
+    let erased = kept_page(&cache, 5, |page| {
+        page.data[bytes.clone()].iter().all(|&b| b == 0)
+    });
+    assert_eq!(erased, Some(true), "no copy of it is left in memory");
+    assert!(on_disk[bytes].iter().any(|&b| b != 0), "it held something");
+
+    let reads = store.borrow().reads;
+    let mut beside = block_of(0);
+    for lba in [4, 6] {
+        cache.read_blocks(lba, &mut beside).unwrap();
+        let at = usize::try_from(lba).unwrap() * BS as usize;
+        assert_eq!(beside, on_disk[at..at + BS as usize]);
+    }
+    assert_eq!(store.borrow().reads, reads, "its neighbours are still held");
+    cache.read_blocks(5, &mut beside).unwrap();
+    assert_eq!(store.borrow().reads, reads + 1, "and it is not");
+}
+
+/// A write over part of a kept page is served back from it, the blocks that
+/// had not been read with the rest: the page is paid for.
+#[test]
+fn a_write_into_a_kept_page_is_served_back() {
+    let (store, mut cache) = cached();
+    read_page(&mut cache, 0).unwrap();
+    let written = vec![0x5Au8; 3 * BS as usize];
+    cache.write_blocks(2, &written).unwrap();
+    let reads = store.borrow().reads;
+    let mut back = vec![0u8; 3 * BS as usize];
+    cache.read_blocks(2, &mut back).unwrap();
+    assert_eq!((back, store.borrow().reads), (written, reads));
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
+}
+
+/// Letting go of an endless range costs what is kept of it, and takes only the
+/// blocks it covers of the page it starts in.
+#[test]
+fn an_endless_range_lets_go_of_what_is_kept_of_it() {
+    let (store, mut cache) = roomy_cached();
+    let mut run = vec![0u8; 5 * PAGE_SIZE];
+    cache.read_blocks(0, &mut run).unwrap();
+    assert!(cache.discard(3, u64::MAX).is_err(), "past the disk's end");
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
+    assert_eq!(cache.accounting().invalidations(), 5);
+    let reads = store.borrow().reads;
+    let mut first = vec![0u8; 3 * BS as usize];
+    cache.read_blocks(0, &mut first).unwrap();
+    assert_eq!(store.borrow().reads, reads, "what lies before it is held");
+}
+
+/// Whatever is read, written, discarded and scrubbed, in whatever pieces, on a
+/// disk of any block size: every read answers what the disk holds, and every
+/// block kept is the disk's own.
+#[test]
+fn what_is_kept_is_always_the_disks_own() {
+    // The interpreter needs each path, not the search.
+    const STEPS: usize = if cfg!(miri) { 40 } else { 600 };
+    let mut rng = tairix_fuzzseed::Prng::new(0x51CA_CE1E);
+    for block_size in [512u32, 1024, 2048, 4096] {
+        let bs = block_size as usize;
+        // Twice what is kept, so that reads meet kept pages and pages leave.
+        let blocks = 2 * usize::try_from(BUDGET_PAGES).unwrap() * PAGE_SIZE / bs;
+        let (store, disk) = MemDisk::with_geometry(block_size, blocks as u64);
+        let mut cache =
+            BlockCache::new(disk, BOOT_DISK_OWNER, budget(), unpressured(), sink()).unwrap();
+        for step in 0..STEPS {
+            let first = rng.below(blocks);
+            let run = 1 + rng.below((blocks - first).min(20));
+            let on_disk = first * bs..(first + run) * bs;
+            let lba = first as u64;
+            let mut buf = vec![0u8; run * bs];
+            let told = match rng.below(8) {
+                0 => {
+                    rng.fill(&mut buf);
+                    cache.write_blocks(lba, &buf).unwrap();
+                    true
+                }
+                // Which says nothing of what the blocks hold.
+                1 => {
+                    cache.discard(lba, run as u64).unwrap();
+                    false
+                }
+                2 => {
+                    let class = BufferClass::Sensitive;
+                    cache.read_blocks_with_class(lba, &mut buf, class).unwrap();
+                    true
+                }
+                _ => {
+                    cache.read_blocks(lba, &mut buf).unwrap();
+                    true
+                }
+            };
+            assert!(!told || buf == store.borrow().data[on_disk], "step {step}");
+            let kept = cache.kept.0.lock();
+            assert_eq!(kept.entries.len(), kept.recency.used.len());
+            assert_eq!(
+                cache.accounting().total_bytes(),
+                kept.entries.len() * PAGE_COST
+            );
+            for (&page, held) in &kept.entries {
+                assert_ne!(held.held, 0, "a page is kept for what it holds");
+                let start = usize::try_from(page).unwrap() * PAGE_SIZE;
+                for block in 0..PAGE_SIZE / bs {
+                    if held.held >> block & 1 == 1 {
+                        let bytes = block * bs..(block + 1) * bs;
+                        let on_disk = &store.borrow().data[start..start + PAGE_SIZE];
+                        assert_eq!(held.data[bytes.clone()], on_disk[bytes], "step {step}");
+                    }
+                }
+            }
+        }
+        assert!(cache.accounting().hits() > 0 && cache.accounting().evictions() > 0);
+    }
+}
+
+/// The room each index holds.
+fn index_room<B: Block>(cache: &BlockCache<B>) -> [usize; 2] {
+    let kept = cache.kept.0.lock();
+    [
+        kept.entries.allocated_bytes(),
+        kept.recency.used.allocated_bytes(),
+    ]
 }
 
 /// Room an invalidation freed in the indexes goes back to the heap once
@@ -842,44 +1153,34 @@ fn room_an_invalidation_freed_is_given_back_once_pressure_rises() {
     let (gauge_source, pressure) = pressured(free_for(PressureBand::Normal));
     let (_store, disk) = MemDisk::new();
     let mut cache = BlockCache::new(disk, BOOT_DISK_OWNER, budget(), pressure, sink()).unwrap();
-    // Spaced LBAs: fill the indexes without arming sequential readahead.
-    for lba in [0u64, 2, 4] {
-        let mut buf = block_of(0);
-        cache.read_blocks(lba, &mut buf).unwrap();
+    for page in 0..3 {
+        read_page(&mut cache, page).unwrap();
     }
-    cache.discard(0, 8).unwrap();
+    cache.discard(0, 3 * PER_PAGE).unwrap();
     assert_eq!(cache.accounting().total_bytes(), 0);
-    assert!(
-        cache.entries.allocated_bytes() > 0,
-        "the indexes kept their room"
-    );
+    assert!(index_room(&cache)[0] > 0, "the indexes kept their room");
     // Mild pressure holds the class to its low watermark, which it is under.
     gauge_source
         .free
         .store(free_for(PressureBand::Mild), Ordering::Relaxed);
     cache.write_blocks(6, &block_of(1)).unwrap();
-    assert_eq!(
-        [cache.entries.allocated_bytes(), cache.lru.allocated_bytes()],
-        [0, 0],
-        "the heap has the room back"
-    );
+    assert_eq!(index_room(&cache), [0, 0], "the heap has the room back");
 }
 
-/// A block the heap refuses room for is refused before anything is evicted
+/// A page the heap refuses room for is refused before anything is evicted
 /// for it, so the cache is left exactly as it was.
 #[test]
-fn a_block_refused_its_room_evicts_nothing_for_it() {
+fn a_page_refused_its_room_evicts_nothing_for_it() {
     let (_store, mut cache) = cached();
-    // Six spaced blocks fill the cache, so a seventh has to evict.
-    for lba in [0u64, 2, 4, 6, 8, 10] {
-        let mut buf = block_of(0);
-        cache.read_blocks(lba, &mut buf).unwrap();
+    for page in 0..BUDGET_PAGES {
+        read_page(&mut cache, page).unwrap();
     }
     let held = cache.accounting().total_bytes();
     let evictions = cache.accounting().evictions();
-    let mut seventh = block_of(0);
-    // The block's copy is refused; the read itself asks for nothing.
-    let read = tairix_fuzzseed::meter::refusing_above(256, || cache.read_blocks(12, &mut seventh));
+    let mut next = block_of(0);
+    let lba = BUDGET_PAGES * PER_PAGE;
+    // The page is refused; the read itself asks for nothing.
+    let read = tairix_fuzzseed::meter::refusing_above(256, || cache.read_blocks(lba, &mut next));
     assert_eq!(read, Ok(()));
     assert_eq!(
         cache.accounting().evictions(),
@@ -992,9 +1293,9 @@ fn a_prefetched_block_is_served_from_cache_not_the_device() {
 #[test]
 fn random_access_never_speculates() {
     // Readahead arms only on a sequential continuation; scattered reads
-    // each cost exactly one single-block device read and admit exactly
-    // one block, so a random workload is never penalised by speculative
-    // over-reads.
+    // each cost exactly one single-block device read and admit no page
+    // but their own, so a random workload is never penalised by speculative
+    // over-reads. Blocks 3 and 1 share a page.
     let (store, mut cache) = roomy_cached();
     let pattern = [10u64, 3, 40, 1, 99];
     for lba in pattern {
@@ -1008,8 +1309,8 @@ fn random_access_never_speculates() {
     );
     assert_eq!(
         cache.accounting().total_bytes(),
-        pattern.len() * COST,
-        "random access admitted exactly the requested blocks"
+        4 * PAGE_COST,
+        "random access admitted only the pages of the requested blocks"
     );
 }
 
@@ -1220,7 +1521,7 @@ fn flipping_the_block_switch_off_purges_the_held_blocks() {
         .with_cache_control(control);
     let mut buf = block_of(0);
     cache.read_blocks(3, &mut buf).unwrap();
-    assert_eq!(cache.accounting().total_bytes(), COST);
+    assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
     // The operator disables the class: the next operation drops (wiping)
     // everything the cache held, then serves from the device.
@@ -1240,18 +1541,19 @@ fn a_block_the_heap_cannot_index_is_served_and_not_kept() {
     let on_disk = store.borrow().data[3 * BS as usize..4 * BS as usize].to_vec();
     let mut granted = 0;
     loop {
-        cache.drop_all();
+        cache.kept.0.lock().drop_all();
         let mut block = block_of(0);
         let read =
             tairix_fuzzseed::meter::refusing_after(granted, || cache.read_blocks(3, &mut block));
         assert_eq!(read, Ok(()), "served after {granted} grants");
         assert_eq!(block, on_disk);
-        assert_eq!(cache.entries.len(), cache.lru.len());
+        let kept = cache.kept.0.lock();
+        assert_eq!(kept.entries.len(), kept.recency.used.len());
         assert_eq!(
             cache.accounting().class_bytes(ReclaimClass::CleanFileData),
-            cache.entries.len() * COST
+            kept.entries.len() * PAGE_COST
         );
-        if !cache.entries.is_empty() {
+        if !kept.entries.is_empty() {
             break;
         }
         granted += 1;

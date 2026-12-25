@@ -4,22 +4,25 @@
 //!
 //! Pairing is held to what the V3D 4.2 encodes — the instruction is built and
 //! encoded, and a pairing it refuses is not made — and to what encoding does
-//! not see: one peripheral access and one uniform read an instruction, and a
-//! result read only once it is written. A thread switch is moved back so its
-//! two delay slots hold the instructions before it.
+//! not see: one peripheral access an instruction, but for a lookup's
+//! configuration word beside one of its coordinates, one uniform read, and a
+//! result read only once it is written. A thread switch, a branch and the
+//! program's end are each moved back so that their delay slots hold the
+//! instructions before them.
 
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use tairix_inline::ArrayVec;
-use tairix_shaderir::ir::Shader;
+use tairix_spirv::Interpolation;
 
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::Allocated;
 use super::{filled, push, Refusal};
 use crate::program::{
-    Program, Threads, Uniform, MAX_INSTRUCTIONS, MAX_SCRATCH_BYTES, MAX_UNIFORMS, SLOT_BYTES,
+    Binding, Form, Program, Threads, Uniform, ENTRY_REGISTERS, MAX_INSTRUCTIONS, MAX_SCRATCH_BYTES,
+    MAX_UNIFORMS, SLOT_BYTES,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
@@ -52,9 +55,10 @@ struct Word {
 }
 
 impl Word {
-    /// `inst` taken where the instruction still encodes with it, an integer
-    /// sum or difference moved to the multiply ALU where the add ALU is
-    /// taken.
+    /// `inst` taken where the instruction still encodes with it, on its own
+    /// ALU or, where that is taken, on the other as the operation doing the
+    /// same there: an integer's sum or difference on the multiply ALU, and a
+    /// move as a value's or with itself on the add ALU.
     fn take(&mut self, inst: MInst) -> bool {
         if self.insts.try_push(inst).is_err() {
             return false;
@@ -63,15 +67,16 @@ impl Word {
             return true;
         }
         let moved = match inst.op {
-            Op::Add(AddOp::Add) => Some(MulOp::Add),
-            Op::Add(AddOp::Sub) => Some(MulOp::Sub),
+            Op::Add(AddOp::Add) => Some((Op::Mul(MulOp::Add), inst.b)),
+            Op::Add(AddOp::Sub) => Some((Op::Mul(MulOp::Sub), inst.b)),
+            Op::Mul(MulOp::Mov) => Some((Op::Add(AddOp::Or), inst.a)),
             _ => None,
         };
-        if let Some(op) =
+        if let Some((op, b)) =
             moved.filter(|_| inst.unpack == [Unpack::None; 2] && inst.pack == Pack::None)
         {
             if let Some(last) = self.insts.last_mut() {
-                last.op = Op::Mul(op);
+                (last.op, last.b) = (op, b);
             }
             if build(&self.insts, false).is_some() {
                 return true;
@@ -82,13 +87,19 @@ impl Word {
     }
 }
 
-/// Whether `op` reaches a peripheral: the TMU, the SFU or a sync.
-fn peripheral(inst: &MInst) -> bool {
-    let magic = matches!(
+/// Whether `inst` hands the TMU or the barrier work.
+fn starts_work(inst: &MInst) -> bool {
+    matches!(
         inst.dst,
         Some(Loc::Magic(m)) if m.reaches_tmu()
             || matches!(m, Magic::Syncb | Magic::Sync | Magic::Syncu)
-    );
+    ) || matches!(inst.sig, Sig::WrTmuc(_))
+}
+
+/// Whether `inst` reaches a peripheral: the TMU, the SFU, the VPM, the tile
+/// buffer or a sync.
+fn peripheral(inst: &MInst) -> bool {
+    let tile = matches!(inst.dst, Some(Loc::Magic(Magic::Tlb | Magic::Tlbu)));
     let op = matches!(
         inst.op,
         Op::Add(
@@ -99,9 +110,29 @@ fn peripheral(inst: &MInst) -> bool {
                 | AddOp::Sin
                 | AddOp::Rsqrt2
                 | AddOp::TmuWt
+                | AddOp::LdVpmVIn
+                | AddOp::StVpmV
+                | AddOp::VpmWt
         )
     );
-    magic || op || matches!(inst.sig, Sig::LdTmu | Sig::WrTmuc(_))
+    starts_work(inst) || tile || op || matches!(inst.sig, Sig::LdTmu | Sig::LdTile(_))
+}
+
+/// Whether `inst` gives the TMU a lookup's data, coordinate or parameter,
+/// issuing nothing.
+fn feeds_lookup(inst: &MInst) -> bool {
+    matches!(
+        inst.dst,
+        Some(Loc::Magic(
+            Magic::Tmud
+                | Magic::Tmut
+                | Magic::Tmur
+                | Magic::Tmui
+                | Magic::Tmub
+                | Magic::Tmudref
+                | Magic::Tmuoff
+        ))
+    )
 }
 
 fn sfu(inst: &MInst) -> bool {
@@ -115,6 +146,7 @@ fn sfu(inst: &MInst) -> bool {
 fn reads_uniform(inst: &MInst) -> Option<Uniform> {
     match inst.sig {
         Sig::LdUnif(uniform) | Sig::WrTmuc(uniform) => Some(uniform),
+        Sig::LdTile(opening) => opening,
         _ => inst.uniform,
     }
 }
@@ -255,8 +287,11 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
                         None => return None,
                     },
                     Sig::LdTmu => (Signals::LDTMU, Some(dest_of(inst.dst?)?)),
+                    Sig::LdVary => (Signals::LDVARY, Some(dest_of(inst.dst?)?)),
+                    Sig::LdTile(None) => (Signals::LDTLB, Some(dest_of(inst.dst?)?)),
+                    Sig::LdTile(Some(_)) => (Signals::LDTLBU, Some(dest_of(inst.dst?)?)),
                     Sig::WrTmuc(_) => (Signals::WRTMUC, None),
-                    Sig::Thrsw | Sig::None => return None,
+                    Sig::Thrsw | Sig::LastThrsw | Sig::Vary(_) | Sig::None => return None,
                 };
                 if signals.contains(sig) || (dest.is_some() && sig_dest.is_some()) {
                     return None;
@@ -300,9 +335,14 @@ fn place(loc: Loc) -> Option<usize> {
 }
 
 /// Whether an instruction keeps its order with every other such: a
-/// peripheral's, or rtop's, which a `multop` sets for its `umul24`.
+/// peripheral's; rtop's, which a `multop` sets for its `umul24`; or the
+/// lanes' coverage's, which an access and the tile buffer take as it stands.
 fn ordered(inst: &MInst) -> bool {
-    peripheral(inst) || matches!(inst.op, Op::Mul(MulOp::MultOp | MulOp::UMul24))
+    peripheral(inst)
+        || matches!(
+            inst.op,
+            Op::Mul(MulOp::MultOp | MulOp::UMul24) | Op::Add(AddOp::Msf | AddOp::SetMsf)
+        )
 }
 
 /// A run's dependences: each instruction's successors with the instructions
@@ -330,7 +370,9 @@ impl Graph {
         let mut reads: Vec<(u32, Option<u32>)> = Vec::new();
         let mut flag_writer: Option<u32> = None;
         let mut flag_readers: Vec<u32> = Vec::new();
-        let (mut last_ordered, mut last_uniform) = (None, None);
+        // The last ordered instruction, and whether it configures a lookup.
+        let mut last_ordered: Option<(u32, bool)> = None;
+        let mut last_uniform = None;
         for (i, inst) in (0..len).zip(run) {
             let kept = inst.dst.filter(|_| inst.writes_partly());
             let write = inst.dst.and_then(place);
@@ -366,8 +408,10 @@ impl Graph {
                 }
             }
             if ordered(inst) {
-                if let Some(o) = last_ordered.replace(i) {
-                    push(&mut edges, (o, i, 1))?;
+                let configures = matches!(inst.sig, Sig::WrTmuc(_));
+                if let Some((o, configured)) = last_ordered.replace((i, configures)) {
+                    let latency = u32::from(!(configured && feeds_lookup(inst)));
+                    push(&mut edges, (o, i, latency))?;
                 }
             }
             if reads_uniform(inst).is_some() {
@@ -464,12 +508,14 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
         }
         let mut word = Word::default();
         let mut used_uniform = false;
-        let mut used_peripheral = false;
+        // A peripheral reached, and whether only by a configuration word.
+        let mut used_peripheral = None;
         let mut trials = 0;
         while let Some(Reverse(i)) = ready.pop() {
             let inst = *run.get(i as usize).ok_or(Refusal::Malformed)?;
+            let joins = used_peripheral == Some(true) && feeds_lookup(&inst);
             let busy = (reads_uniform(&inst).is_some() && used_uniform)
-                || (peripheral(&inst) && used_peripheral);
+                || (peripheral(&inst) && used_peripheral.is_some() && !joins);
             if busy || !word.take(inst) {
                 // Alone it must encode: a selection defect otherwise.
                 if word.insts.is_empty() {
@@ -484,7 +530,9 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
             }
             left -= 1;
             used_uniform |= reads_uniform(&inst).is_some();
-            used_peripheral |= peripheral(&inst);
+            if peripheral(&inst) {
+                used_peripheral = Some(matches!(inst.sig, Sig::WrTmuc(_)));
+            }
             for &(next, latency) in graph.successors(i) {
                 let at = earliest.get_mut(next as usize).ok_or(Refusal::Malformed)?;
                 *at = (*at).max(cycle + latency);
@@ -507,74 +555,206 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
     Ok(words)
 }
 
-/// A block's machine instructions scheduled, its thread switches placed:
-/// each moved back up to two words, where those words may run in its delay
-/// slots and the signal merges, else given words of its own.
-fn schedule_block(
-    block: &MBlock,
-    last_switch: &mut Option<usize>,
-    base: usize,
-) -> Result<(Vec<Word>, Vec<usize>), Refusal> {
-    let mut words: Vec<Word> = Vec::new();
-    let mut switches: Vec<usize> = Vec::new();
-    let mut run: Vec<MInst> = Vec::new();
-    let mut place_switch =
-        |words: &mut Vec<Word>, switches: &mut Vec<usize>| -> Result<(), Refusal> {
-            let n = words.len();
-            let earliest = last_switch.map_or(0, |s| s + 3);
-            for back in [SWITCH_SLOTS, 1, 0] {
-                let Some(at) = n.checked_sub(back + 1) else {
-                    continue;
-                };
-                if base + at < earliest {
-                    continue;
-                }
-                let slots_ok = words
-                    .get(at + 1..)
-                    .is_some_and(|slots| slots.iter().all(|w| !w.insts.iter().any(sfu)));
-                let merges = words
-                    .get(at)
-                    .is_some_and(|w| build(&w.insts, true).is_some());
-                if slots_ok && merges {
-                    for _ in 0..(SWITCH_SLOTS - back) {
-                        push(words, Word::default())?;
-                    }
-                    push(switches, at)?;
-                    *last_switch = Some(base + at);
-                    return Ok(());
-                }
-            }
-            while base + words.len() < earliest {
-                push(words, Word::default())?;
-            }
-            let at = words.len();
-            push(words, Word::default())?;
-            for _ in 0..SWITCH_SLOTS {
-                push(words, Word::default())?;
-            }
-            push(switches, at)?;
-            *last_switch = Some(base + at);
-            Ok(())
+/// Where a varying's slope is loaded, and its product with W left.
+const SLOPE: Loc = Loc::Acc(0);
+const SCALED: Loc = Loc::Acc(1);
+/// Where a varying's constant lands, an instruction after its slope's load.
+const CONSTANT: Loc = Loc::Acc(5);
+
+/// `run`'s components of varyings interpolated, one a word: each slope loaded
+/// a word after the one before, multiplied by its W in the next word and
+/// added to its constant in the one after, which lands there and is replaced
+/// by the next component's.
+fn interpolated(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
+    let mut words = filled(run.len() + 2, Word::default())?;
+    let from = |loc: Loc| Some(Src::Loc(loc));
+    for (k, inst) in run.iter().enumerate() {
+        let Sig::Vary(how) = inst.sig else {
+            return Err(Refusal::Malformed);
         };
-    for inst in &block.insts {
-        if inst.sig == Sig::Thrsw {
-            words.extend(schedule_run(&run)?);
-            run.clear();
-            place_switch(&mut words, &mut switches)?;
-        } else {
-            push(&mut run, *inst)?;
+        let load = MInst::signal(Sig::LdVary, Some(SLOPE));
+        let fmul = Op::Mul(MulOp::FMul);
+        let scale = match how {
+            Interpolation::Smooth => Some(MInst::alu(fmul, Some(SCALED), from(SLOPE), inst.a)),
+            Interpolation::NoPerspective => Some(MInst::alu(
+                Op::Mul(MulOp::Mov),
+                Some(SCALED),
+                from(SLOPE),
+                None,
+            )),
+            Interpolation::Flat => None,
+        };
+        let sum = match how {
+            Interpolation::Flat => (AddOp::Or, CONSTANT),
+            Interpolation::Smooth | Interpolation::NoPerspective => (AddOp::FAdd, SCALED),
+        };
+        let sum = MInst::alu(Op::Add(sum.0), inst.dst, from(sum.1), from(CONSTANT));
+        for (at, step) in (k..).zip([Some(load), scale, Some(sum)]) {
+            let word = words.get_mut(at).ok_or(Refusal::Malformed)?;
+            if step.is_some_and(|step| !word.take(step)) {
+                return Err(Refusal::Malformed);
+            }
         }
     }
-    words.extend(schedule_run(&run)?);
-    Ok((words, switches))
+    Ok(words)
+}
+
+/// Whether `word` holds an instruction `of` is true of.
+fn holds(word: &Word, of: impl Fn(&MInst) -> bool) -> bool {
+    word.insts.iter().any(of)
+}
+
+/// Whether a thread switch may be raised in the first of `words` and take
+/// effect after the two behind it: an SFU's result would land past it, and a
+/// varying's constant.
+fn switches(words: &[Word]) -> bool {
+    let (Some(first), slots) = (words.first(), words.get(1..).unwrap_or(&[])) else {
+        return false;
+    };
+    let lands_late = |inst: &MInst| sfu(inst) || inst.sig == Sig::LdVary;
+    build(&first.insts, true).is_some() && !slots.iter().any(|word| holds(word, lands_late))
+}
+
+/// Whether the two switches into the last segment may be raised in the first
+/// two of `words`.
+fn enters_last(words: &[Word]) -> bool {
+    switches(words)
+        && words
+            .get(1)
+            .is_none_or(|second| build(&second.insts, true).is_some())
+}
+
+/// Whether the switch ending the thread may be raised in the first of
+/// `words`: none of them writes the register file or reads what the thread's
+/// successor is started with, waits for the VPM, starts work or leaves an
+/// SFU's result to land; the first alone reads the stream, and the last waits
+/// for no store.
+fn ends(words: &[Word]) -> bool {
+    let barred = |slot: usize, inst: &MInst| {
+        let entry = |loc: Loc| matches!(loc, Loc::Rf(r) if r < ENTRY_REGISTERS);
+        matches!(inst.dst, Some(Loc::Rf(_)))
+            || inst.reads().any(entry)
+            || (slot > 0 && reads_uniform(inst).is_some())
+            || inst.op == Op::Add(AddOp::VpmWt)
+            || (slot == SWITCH_SLOTS && inst.op == Op::Add(AddOp::TmuWt))
+            || inst.sig == Sig::LdVary
+            || starts_work(inst)
+            || sfu(inst)
+    };
+    switches(words)
+        && !words
+            .iter()
+            .enumerate()
+            .any(|(slot, word)| holds(word, |inst| barred(slot, inst)))
+}
+
+/// A block being laid: its words, the thread switches among them, and where
+/// the program's last switch lies.
+struct Laying<'p> {
+    words: Vec<Word>,
+    switches: Vec<usize>,
+    /// Its first word's place in the program.
+    base: usize,
+    /// The last switch's place in the program, this block's or one before.
+    last_switch: &'p mut Option<usize>,
+    /// How many of its first words nothing may be moved among: a varying's
+    /// constant lasts one.
+    fixed: usize,
+}
+
+impl Laying<'_> {
+    /// `run`, which it empties, scheduled into further words.
+    fn schedule(&mut self, run: &mut Vec<MInst>) -> Result<(), Refusal> {
+        self.words.extend(schedule_run(run)?);
+        run.clear();
+        Ok(())
+    }
+
+    /// The first word past the last switch's delay slots.
+    fn settled(&self) -> usize {
+        self.last_switch
+            .map_or(0, |at| (at + SWITCH_SLOTS + 1).saturating_sub(self.base))
+    }
+
+    /// Words of nothing up to `len`.
+    fn pad(&mut self, len: usize) -> Result<(), Refusal> {
+        while self.words.len() < len {
+            push(&mut self.words, Word::default())?;
+        }
+        Ok(())
+    }
+
+    /// A switch raised in the furthest back of the last words `may` answers
+    /// for, given those from it on, so its delay slots are as full as they
+    /// may be; else in a word of its own. Answers which.
+    fn raise(&mut self, may: impl Fn(&[Word]) -> bool) -> Result<usize, Refusal> {
+        let (len, settled) = (self.words.len(), self.settled());
+        let at = (1..=SWITCH_SLOTS + 1)
+            .rev()
+            .filter_map(|back| len.checked_sub(back))
+            .find(|&at| at >= settled && self.words.get(at..).is_some_and(&may))
+            .unwrap_or(len.max(settled));
+        self.pad(at + SWITCH_SLOTS + 1)?;
+        push(&mut self.switches, at)?;
+        *self.last_switch = Some(self.base + at);
+        Ok(at)
+    }
+
+    /// The branch deciding `cond` over the lanes `ignore` leaves laid after
+    /// the words, but for as many of the last as may run in its delay slots:
+    /// how many.
+    fn branch(&mut self, cond: BranchCond, ignore: MsfIgnore) -> Result<usize, Refusal> {
+        let decided = cond != BranchCond::Always;
+        self.pad(self.settled())?;
+        let first = self.settled().max(self.fixed);
+        let stays =
+            |inst: &MInst| reads_uniform(inst).is_some() || (decided && inst.writes_flags());
+        let mut riding = self
+            .words
+            .get(first..)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .take(BRANCH_SLOTS)
+            .take_while(|word| !holds(word, stays))
+            .count();
+        // An SFU's result lands before the first instruction branched to.
+        if riding == BRANCH_SLOTS && self.words.last().is_some_and(|word| holds(word, sfu)) {
+            riding -= 1;
+        }
+        // No branch voting over the lanes' coverage follows its narrowing.
+        let before = self.words.len() - riding;
+        let narrows = |inst: &MInst| inst.op == Op::Add(AddOp::SetMsf);
+        let votes = decided && ignore != MsfIgnore::None;
+        if votes
+            && before
+                .checked_sub(1)
+                .and_then(|last| self.words.get(last))
+                .is_some_and(|word| holds(word, narrows))
+        {
+            push(&mut self.words, Word::default())?;
+            if let Some(moved) = self.words.get_mut(before..) {
+                moved.rotate_right(1);
+            }
+        }
+        Ok(riding)
+    }
 }
 
 /// A block's words, the thread switches among them, and its branches.
 struct Laid {
     words: Vec<Word>,
     switches: Vec<usize>,
-    branches: Vec<(BranchCond, MsfIgnore, u32)>,
-    end: bool,
+    branches: ArrayVec<(BranchCond, MsfIgnore, u32), 2>,
+    /// How many of its last words run in its first branch's delay slots.
+    riding: usize,
+}
+
+impl Laid {
+    /// The instructions it takes.
+    fn len(&self) -> usize {
+        self.words.len() + self.branches.len() * (1 + BRANCH_SLOTS) - self.riding
+    }
 }
 
 /// An instruction laid out: an ALU instruction, or a branch to a block
@@ -591,78 +771,102 @@ enum Emitted {
     },
 }
 
-/// The instructions the end takes: the last switch and its slots where any
-/// switch came before, then the switch ending the thread and its two.
-const fn end_words(switches: bool) -> usize {
-    if switches {
-        6
-    } else {
-        3
+/// `block` laid out from `base` on in the program, whose last switch so far
+/// is `last_switch`: its runs scheduled, its thread switches raised — the one
+/// into the last segment only where the program `enters` it — then its
+/// branches or the thread's end.
+fn lay_block(
+    block: &MBlock,
+    base: usize,
+    last_switch: &mut Option<usize>,
+    enters: bool,
+) -> Result<Laid, Refusal> {
+    let mut laying = Laying {
+        words: Vec::new(),
+        switches: Vec::new(),
+        base,
+        last_switch,
+        fixed: 0,
+    };
+    let mut run: Vec<MInst> = Vec::new();
+    let mut insts = block.insts.iter().copied().peekable();
+    while let Some(inst) = insts.next() {
+        match inst.sig {
+            Sig::Thrsw => {
+                laying.schedule(&mut run)?;
+                laying.raise(switches)?;
+            }
+            Sig::LastThrsw => {
+                laying.schedule(&mut run)?;
+                if enters {
+                    let first = laying.raise(enters_last)?;
+                    push(&mut laying.switches, first + 1)?;
+                }
+            }
+            Sig::Vary(_) => {
+                laying.schedule(&mut run)?;
+                let mut varyings = Vec::new();
+                push(&mut varyings, inst)?;
+                while let Some(next) = insts.next_if(|next| matches!(next.sig, Sig::Vary(_))) {
+                    push(&mut varyings, next)?;
+                }
+                laying.words.extend(interpolated(&varyings)?);
+                laying.fixed = laying.words.len();
+            }
+            _ => push(&mut run, inst)?,
+        }
     }
+    laying.schedule(&mut run)?;
+    let mut branches = ArrayVec::new();
+    let mut riding = 0;
+    match block.exit {
+        Some(Exit::Next) | None => {
+            // An SFU's result lands before the next block's first instruction.
+            if laying.words.last().is_some_and(|word| holds(word, sfu)) {
+                laying.pad(laying.words.len() + 1)?;
+            }
+        }
+        Some(Exit::Branch {
+            cond,
+            ignore,
+            target,
+            otherwise,
+        }) => {
+            riding = laying.branch(cond, ignore)?;
+            let other = otherwise.map(|other| (BranchCond::Always, MsfIgnore::None, other));
+            for branch in [Some((cond, ignore, target)), other].into_iter().flatten() {
+                branches.try_push(branch).map_err(|_| Refusal::Malformed)?;
+            }
+        }
+        Some(Exit::End) => {
+            laying.raise(ends)?;
+        }
+    }
+    Ok(Laid {
+        words: laying.words,
+        switches: laying.switches,
+        branches,
+        riding,
+    })
 }
 
-/// Every block scheduled, a branch padded out of a thread switch's delay
-/// slots and the end placed three past the last switch.
-fn lay_out(blocks: &[MBlock], switches: bool) -> Result<Vec<Laid>, Refusal> {
+/// Every block laid out, `enters` whether the program enters a last segment
+/// it did not start in, and each block's first instruction.
+fn lay_out(blocks: &[MBlock], enters: bool) -> Result<(Vec<Laid>, Vec<usize>), Refusal> {
     let mut laid: Vec<Laid> = Vec::new();
+    let mut starts = Vec::new();
     let mut ip = 0usize;
     let mut last_switch: Option<usize> = None;
     for block in blocks {
-        let (mut words, block_switches) = schedule_block(block, &mut last_switch, ip)?;
-        let mut branches = Vec::new();
-        let mut end = false;
-        match block.exit {
-            Some(Exit::Next) | None => {}
-            Some(Exit::Branch {
-                cond,
-                ignore,
-                target,
-                otherwise,
-            }) => {
-                push(&mut branches, (cond, ignore, target))?;
-                if let Some(other) = otherwise {
-                    push(&mut branches, (BranchCond::Always, MsfIgnore::None, other))?;
-                }
-            }
-            Some(Exit::End) => end = true,
-        }
-        if !branches.is_empty() || end {
-            while last_switch.is_some_and(|s| ip + words.len() < s + 3) {
-                push(&mut words, Word::default())?;
-            }
-        }
-        ip += words.len() + branches.len() * (1 + BRANCH_SLOTS);
-        if end {
-            ip += end_words(switches);
-        }
+        let block = lay_block(block, ip, &mut last_switch, enters)?;
+        push(&mut starts, ip)?;
+        ip += block.len();
         if ip > MAX_INSTRUCTIONS {
             return Err(Refusal::Budget);
         }
-        push(
-            &mut laid,
-            Laid {
-                words,
-                switches: block_switches,
-                branches,
-                end,
-            },
-        )?;
+        push(&mut laid, block)?;
     }
-    Ok(laid)
-}
-
-/// Each block's first instruction.
-fn starts(laid: &[Laid], switches: bool) -> Result<Vec<usize>, Refusal> {
-    let mut starts = Vec::new();
-    let mut at = 0usize;
-    for block in laid {
-        push(&mut starts, at)?;
-        at += block.words.len() + block.branches.len() * (1 + BRANCH_SLOTS);
-        if block.end {
-            at += end_words(switches);
-        }
-    }
-    Ok(starts)
+    Ok((laid, starts))
 }
 
 /// Every instruction in place, the uniform stream in the order the program
@@ -674,24 +878,24 @@ struct Stream {
 }
 
 /// The stream of `laid`.
-fn emit(laid: &[Laid], starts: &[usize], switches: bool) -> Result<Stream, Refusal> {
+fn emit(laid: &[Laid], starts: &[usize]) -> Result<Stream, Refusal> {
     let mut code: Vec<Emitted> = Vec::new();
     let mut uniforms: Vec<Uniform> = Vec::new();
     let mut block_uniforms: Vec<usize> = Vec::new();
     let nop = build(&[], false).ok_or(Refusal::Malformed)?;
-    let nop_thrsw = build(&[], true).ok_or(Refusal::Malformed)?;
     for block in laid {
         push(&mut block_uniforms, uniforms.len())?;
         let mut switches_at = block.switches.iter().copied().peekable();
-        for (k, word) in block.words.iter().enumerate() {
+        let before = block.words.len() - block.riding;
+        let mut alus = block.words.iter().enumerate().map(|(k, word)| {
             let thrsw = switches_at.next_if_eq(&k).is_some();
-            let alu = build(&word.insts, thrsw).ok_or(Refusal::Malformed)?;
-            for inst in &word.insts {
-                if let Some(uniform) = reads_uniform(inst) {
-                    push(&mut uniforms, uniform)?;
-                }
+            build(&word.insts, thrsw).ok_or(Refusal::Malformed)
+        });
+        for (alu, word) in alus.by_ref().zip(&block.words).take(before) {
+            push(&mut code, Emitted::Alu(alu?))?;
+            for uniform in word.insts.iter().filter_map(reads_uniform) {
+                push(&mut uniforms, uniform)?;
             }
-            push(&mut code, Emitted::Alu(alu))?;
         }
         for &(cond, ignore, target) in &block.branches {
             let first = *starts.get(target as usize).ok_or(Refusal::Malformed)?;
@@ -706,19 +910,11 @@ fn emit(laid: &[Laid], starts: &[usize], switches: bool) -> Result<Stream, Refus
             )?;
             // Its offset in the stream, once every block's first is known.
             push(&mut uniforms, Uniform::Constant(0))?;
+            // The words riding the first branch leave none for the second.
             for _ in 0..BRANCH_SLOTS {
-                push(&mut code, Emitted::Alu(nop))?;
+                let alu = alus.next().unwrap_or(Ok(nop))?;
+                push(&mut code, Emitted::Alu(alu))?;
             }
-        }
-        if block.end {
-            if switches {
-                push(&mut code, Emitted::Alu(nop_thrsw))?;
-                push(&mut code, Emitted::Alu(nop_thrsw))?;
-                push(&mut code, Emitted::Alu(nop))?;
-            }
-            push(&mut code, Emitted::Alu(nop_thrsw))?;
-            push(&mut code, Emitted::Alu(nop))?;
-            push(&mut code, Emitted::Alu(nop))?;
         }
     }
     if uniforms.len() > MAX_UNIFORMS {
@@ -776,11 +972,13 @@ fn encode(
     Ok(words)
 }
 
-/// The program `allocated` is, laid out and encoded.
+/// The program `allocated` is, laid out and encoded, which reaches
+/// `bindings` and runs as `form`.
 pub(super) fn program(
     allocated: Allocated,
-    shader: &Shader,
+    bindings: &[Binding],
     threads: Threads,
+    form: Form,
 ) -> Result<Program, Refusal> {
     let Allocated {
         blocks,
@@ -788,34 +986,29 @@ pub(super) fn program(
         switches,
         records,
     } = allocated;
-    let laid = lay_out(&blocks, switches)?;
-    let starts = starts(&laid, switches)?;
+    let (laid, starts) = lay_out(&blocks, switches)?;
     let Stream {
         code,
         mut uniforms,
         block_uniforms,
-    } = emit(&laid, &starts, switches)?;
+    } = emit(&laid, &starts)?;
     let words = encode(&code, &mut uniforms, &block_uniforms)?;
-    let mut bindings = Vec::new();
-    for binding in &shader.bindings {
-        push(&mut bindings, *binding)?;
+    let mut reached = Vec::new();
+    for binding in bindings {
+        push(&mut reached, *binding)?;
     }
     Ok(Program {
         code: words,
         uniforms,
         threads,
         single_segment: !switches,
-        bindings,
+        bindings: reached,
         records,
-        workgroup_size: shader.workgroup_size,
-        workgroup_bytes: shader
-            .workgroup_words
-            .checked_mul(4)
-            .ok_or(Refusal::Budget)?,
         scratch_bytes: scratch_slots
             .checked_mul(SLOT_BYTES)
             .filter(|&bytes| bytes <= MAX_SCRATCH_BYTES)
             .ok_or(Refusal::Budget)?,
+        form,
     })
 }
 

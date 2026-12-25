@@ -426,7 +426,7 @@ pub(crate) fn bound_in_order<const N: usize>(
 }
 
 /// The invocation's id in its dispatch: an input of `v3uint`.
-fn global_id(b: &mut Builder, v3uint: Id) -> Result<Id, BuildError> {
+pub(crate) fn global_id(b: &mut Builder, v3uint: Id) -> Result<Id, BuildError> {
     let input = b.pointer(StorageClass::INPUT, v3uint)?;
     let global = b.variable(input, StorageClass::INPUT)?;
     b.decorate(
@@ -439,7 +439,11 @@ fn global_id(b: &mut Builder, v3uint: Id) -> Result<Id, BuildError> {
 
 /// A storage buffer of `uint` words at set 0, `binding`: its variable, and
 /// the type of a pointer to one of its words.
-fn words_buffer(b: &mut Builder, uint: Id, binding: u32) -> Result<(Id, Id), BuildError> {
+pub(crate) fn words_buffer(
+    b: &mut Builder,
+    uint: Id,
+    binding: u32,
+) -> Result<(Id, Id), BuildError> {
     let words = b.runtime_array(uint)?;
     b.decorate(words, Decoration::ARRAY_STRIDE, &[4])?;
     let block = b.structure(&[words])?;
@@ -454,7 +458,7 @@ fn words_buffer(b: &mut Builder, uint: Id, binding: u32) -> Result<(Id, Id), Bui
 }
 
 /// A uniform-constant variable of `ty` at set 0, `binding`.
-fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
+pub(crate) fn resource(b: &mut Builder, ty: Id, binding: u32) -> Result<Id, BuildError> {
     let pointer = b.pointer(StorageClass::UNIFORM_CONSTANT, ty)?;
     let variable = b.variable(pointer, StorageClass::UNIFORM_CONSTANT)?;
     b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;

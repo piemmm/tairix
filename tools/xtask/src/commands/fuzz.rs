@@ -878,13 +878,13 @@ pub const TARGETS: &[Target] = &[
         package: "tairix-drv-display-v3d",
         test: "fuzz_qpu_admit",
         description:
-            "V3D program admission over the pinned set's compiled programs and their mutants (words flipped, replaced, swapped and dropped, uniform entries, thread counts and segmenting changed) and random words: total, and every program it admits run on the QPU model reading no register, accumulator or flag no path wrote, nothing past the thread's registers or the uniform stream, and the TMU's queues within their depth; and the compile sandbox's replies mutated as bytes, decoded totally, every program believed admitted and of its module's workgroup, the worker retired exactly when a reply cannot be believed (hostile compile-sandbox output)",
+            "V3D program admission over the compiled programs of the pinned set and of generated vertex and fragment stages, and their mutants (words flipped, replaced, swapped and dropped, uniform entries, thread counts, segmenting and what each says it runs as changed) and random words: total, and every program it admits run on the QPU model reading no register, accumulator or flag no path wrote, nothing past the thread's registers or the uniform stream, and the TMU's queues within their depth, a draw's reading no row of the VPM it was not given, leaving none of its own unwritten, loading no varying out of turn, covering no sample not its lane's and writing the tile buffer only as its pipeline states; and the compile sandbox's replies mutated as bytes, decoded totally, every program believed admitted for its module's layout and its pipeline's setting, the worker retired exactly when a reply cannot be believed (hostile compile-sandbox output)",
     },
     Target {
         package: "tairix-drv-display-v3d",
         test: "fuzz_qpu_compile",
         description:
-            "V3D QPU compiler over generated compute modules (32-bit arithmetic, vectors, conversions, selections, switches, divergent loops with breaks and continues, bottom-tested loops, early returns, calls, barriers every invocation reaches, private, workgroup, push-constant and buffer accesses past each object's end) and their admitted mutants: total, every program compiled admitted, run on the QPU model writing nothing but its buffers, workgroup memory and scratch, and a module of neither floats nor shared writes leaving its output as the software device does, to the bit (hostile modules in the compile sandbox)",
+            "V3D QPU compiler over generated compute, vertex and fragment modules (32-bit arithmetic, vectors, conversions, selections, switches, divergent loops with breaks and continues, bottom-tested loops, early returns, calls, barriers every invocation reaches, private, workgroup, push-constant and buffer accesses past each object's end) and their admitted mutants: total, every program compiled admitted, run on the QPU model writing nothing but its buffers, workgroup memory and scratch, and a module of neither floats nor shared writes leaving its output, and giving of each vertex or writing of each pixel, as the software device does, to the bit (hostile modules in the compile sandbox)",
     },
     Target {
         package: "tairix-drv-display-v3d",
@@ -897,6 +897,12 @@ pub const TARGETS: &[Target] = &[
         test: "fuzz_transfer",
         description:
             "V3D transfers on the GPU model beside the software device: copies, fills and updates sized about where frames are cut, fitting their buffers or drawn within, at and past their ends, from contexts in turn, some dropped with their work queued, on a GPU now and then running its jobs late, asking for its overflow pool, refusing a switch, sticking a cache, refusing its clock or faulting a binning: every submission recorded and answered alike, every byte alike, a fault losing its own context alone, no rule the model holds broken, and every domain and carve given back (hostile client transfers)",
+    },
+    Target {
+        package: "tairix-drv-display-v3d",
+        test: "fuzz_pass",
+        description:
+            "V3D render passes on the GPU model beside the software device: scenes of up to three passes over any format the V3D renders, one sample or four, resolved or not, loaded, cleared or drawn over all, whole tiles or part of their targets, their draws of every topology, counted, indexed, restarted, instanced or read from records, reaching past their buffers, through any viewport, cull, depth, stencil, blend, mask and coverage state and every way a fragment stage writes: every target, depth and stencil left alike, but for a channel a code apart where it was interpolated or averaged, no rule the model holds broken, no reset, and every domain and carve given back (hostile client draws)",
     },
     Target {
         package: "tairix-usb",

@@ -9,8 +9,9 @@
 //! dispatches; those only a fragment stage runs, in a draw (`fragment`).
 //!
 //! Every value is one whose result every conforming device defines alike:
-//! no NaN, infinity or subnormal, no integer past what its instruction
-//! defines, every index in range, one invocation where order would show. A
+//! no NaN, infinity or subnormal, every index in range, one invocation where
+//! order would show, and no integer past what its instruction defines but
+//! where the seam answers it, whatever the device a kernel is handed to. A
 //! device that does not state what a kernel needs — its capabilities, the
 //! formats and features it uses, or limits holding its workgroups — is not
 //! held to it.
@@ -291,13 +292,9 @@ fn layout(
 }
 
 /// Where `answered`, a device's answer to the corpus, differs from
-/// `expected`, the software device's: the first word past what it is held
-/// to.
-///
-/// # Errors
-///
-/// [`Difference::Corpus`] where they differ.
-pub(crate) fn compare(answered: &[Ran], expected: &[Ran]) -> Result<(), Difference> {
+/// `expected`, the software device's: `found` takes each family's first word
+/// past what it is held to.
+pub(crate) fn compare(answered: &[Ran], expected: &[Ran], found: &mut Vec<Difference>) {
     for (ran, reference) in answered.iter().zip(expected) {
         let (Some(left), Some(held)) = (&ran.left, &reference.left) else {
             continue;
@@ -312,16 +309,16 @@ pub(crate) fn compare(answered: &[Ran], expected: &[Ran]) -> Result<(), Differen
                 continue;
             };
             if !output.held.holds(device, reference) {
-                return Err(Difference::Corpus {
+                found.push(Difference::Corpus {
                     family: ran.family,
                     case: output.case,
                     device,
                     reference,
                 });
+                break;
             }
         }
     }
-    Ok(())
 }
 
 /// A family of the corpus: its name as a step of the work, the capabilities

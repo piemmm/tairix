@@ -29,7 +29,7 @@ pub const MAX_LAYERS: u32 = 2048;
 const ALIGNMENT_BYTES: u32 = 64;
 
 /// A utile: the least unit of every tiling.
-const UTILE_BYTES: u32 = 64;
+pub(crate) const UTILE_BYTES: u32 = 64;
 
 /// The UIF blocks a UIF column is wide.
 const COLUMN_BLOCKS: u32 = 4;
@@ -116,7 +116,7 @@ impl TexelBytes {
     }
 
     /// A UIF block's width and height in texels.
-    const fn block(self) -> (u32, u32) {
+    pub(crate) const fn block(self) -> (u32, u32) {
         let (width, height) = self.utile();
         (2 * width, 2 * height)
     }

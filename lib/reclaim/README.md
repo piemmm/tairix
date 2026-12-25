@@ -86,10 +86,12 @@ that enforces all of it.
 `PressureGauge` has one implementation per vantage point:
 
 - `MemoryPressure` **measures**. It samples a `FreeMemorySource` — in
-  production the kernel's physical frame allocator — and folds the reading
+  production the kernel's physical frame allocator, reading what is free and
+  promised to no one — and folds the reading
   into a band with hysteresis, so a reading hovering on one threshold
-  cannot oscillate the band. It is sampled on its consumers' own
-  operations; there is no background worker and no tick.
+  cannot oscillate the band. It is sampled as its consumers spend memory,
+  never on a tick, and tells its observer whenever the band moves: the
+  kernel's wakes the thread that shrinks the caches nothing is using.
 - `ReportedPressure` **receives**. A userland process cannot see free
   frames, watermarks, or the reserve floor, so it is told the band and
   stores it here. Until it is told, it answers `critical`: an unknown band

@@ -55,8 +55,14 @@ Hybrid **buddy + bitmap**:
   out (`FrameAllocator::with_dma_reaches_carved`), rather than drawn from a
   bootstrap heap sized before any RAM was discovered.
 
-The allocator never panics on OOM: `alloc` / `alloc_order` return
-`AllocError::OutOfMemory`. The constructor refuses overlapping or
+A **run** of any length up to the largest block (`alloc_run`) is cut off the
+start of the smallest free block that holds it and the rest goes straight back
+to the lists, so it costs exactly its frames. `free_run` returns one, whole or
+in parts, merging it as blocks are; a run that is not all allocated to one
+class is refused with nothing changed.
+
+The allocator never panics on OOM: `alloc`, `alloc_order` and `alloc_run`
+return `AllocError::OutOfMemory`. The constructor refuses overlapping or
 malformed boot maps.
 
 **Zones keep the memory a device that reaches less needs for it.** The
@@ -1136,12 +1142,25 @@ demand — a restored compressed page, a file page, the compressed store itself
 — stops at the reserve's upper half, so a machine whose processes have used
 all they may still leaves the kernel half a reserve to grow its own heap and
 page tables in.
+
+**A refusal means nothing reclaimable could have met it.** A draw for a process
+that the machine cannot spare — a reservation, stack growth, the page a fault
+backs, an eager or a shared region, a device's carve, a thread's stack, a page
+brought back from the compressed tier, a new program's image — takes back what
+it is short of from the kernel's own caches and is tried again
+(`MemStats::relieved`, §7h). `OutOfMemory` is answered once they hold too
+little to make it up.
+
 This replaces the earlier overcommit-and-fault-time-kill behaviour, whose
 `stress --vm 4 --vm-bytes 76M` on a ~175 MiB machine surfaced out-of-memory
-only as a fault-time task kill mislabelled a "wild" fault. Stack growth takes
-the same commitment one page at a time (`resolve_stack_fault` commits before
-it backs each growth page), and a reservation's still-unbacked pages are
-returned to the budget on `mem_unmap` and on task teardown, so a task that
+only as a fault-time task kill mislabelled a "wild" fault. A growing stack takes
+the same commitment for the pages it is about to back, then maps them highest
+first, and gives back what no page used (`MemMap::grow_down`, one step for a
+stack fault and for a new thread's first page). A page spends its headroom when
+it is first touched, so releasing a region returns that of the pages never
+touched and of no other: not one the compressed tier holds, which was touched
+before it was compressed, nor one of a stack, whose untouched pages took none.
+What a process still holds goes back as it is torn down, so a task that
 dies holding untouched reservations leaks no headroom. `mem_unmap` takes
 every page of the caller-named `(base, page_count)` out of what the caller
 holds before it releases any (fail closed with `NotFound` when one is not
@@ -1471,7 +1490,8 @@ by the same `stack-bytes` limit.
 The reservation is address space only (`reserve_anonymous_growable`), not the
 up-front no-overcommit charge a `mem_map` reservation takes: a stack's depth is
 unknown and mostly untouched, so headroom is taken per growth step and the release
-credits back nothing it never charged. Why the kernel owns the stack rather than
+credits back nothing it never charged. A thread refused its first page gives back
+the headroom taken for it with the reservation. Why the kernel owns the stack rather than
 accepting a caller-supplied base is the [threads page](./threads.md).
 
 ## 7f. Non-`FIXED` `mem_map` placement allocator (`anon_window`)
@@ -1608,6 +1628,10 @@ properties:
   engine share the single registered driver behind one `SleepLock`
   (`LateFilesystem::register` returns the leaked lock precisely so a
   second, coherence-breaking window over the same device cannot exist).
+  The entries lie behind a lock of their own, let go before the driver is
+  called, so reclaim takes them back while the driver waits on its device
+  (§7h); nothing but reclaim takes one away unseen by the operation that
+  holds the driver.
 - **Precise, fail-closed invalidation.** A cached listing entry embeds
   its child's metadata, and an index records which entries embed each
   node, so any change to a node — a write or truncate, a link or unlink, a
@@ -1663,17 +1687,20 @@ normal, mild, moderate, severe, critical — is shared with
 `plans/SWAPSWAPSWAP.md`; there is no parallel model.
 
 - **The gauge.** `MemoryPressure` samples a `FreeMemorySource` — in
-  production the physical `FrameAllocator` (free frames are the
-  authoritative reading; the boot path builds one gauge over the leaked
-  allocator and every mounted volume's cache shares it) — and folds
+  production the physical `FrameAllocator`, whose reading is the frames
+  free and promised to no one: a machine that has promised all it can
+  refuses every request, so it reads as short of memory whatever is still
+  untouched. The boot path builds one gauge over the leaked
+  allocator and every cache shares it. It folds
   each reading into a banded state machine with **hysteresis**: a band
   is entered below one watermark and left above a strictly higher one
   (initial targets: mild 20%/25% free, moderate 10%/14%, severe
   6.25%/8%, critical 3.125%/5% — implementation constants in the
   `plans/SWAPSWAPSWAP.md` section 6 shape, backed by the §7l benchmark
   evidence, never ABI). Deepening applies immediately; relaxing steps
-  one band at a time past each exit watermark. Sampling happens on the consumers'
-  own operations — no background worker, no periodic tick. Every
+  one band at a time past each exit watermark. Sampling happens as memory is
+  spent — by a cache as it works, and by a draw the machine could not
+  spare — and never on a tick. Every
   *stored* band change counts one entry into the new band
   (`MemoryPressure::band_entries`, one atomic per band; the starting
   band and hysteresis holds count nothing), so pressure-state
@@ -1688,15 +1715,15 @@ normal, mild, moderate, severe, critical — is shared with
 - **One reading per request, not per entry.** `growth_allowance` takes
   the reading once and returns a `GrowthAllowance` carrying the folded
   band and the headroom above the reserve; a consumer admitting a whole
-  *run* of entries (the block cache retaining each device block of one
+  *run* of entries (the block cache retaining each page of one
   coalesced read, the write journal recording each block of one write)
   draws each entry's cost down from that one allowance.
   `growth_permitted` is a run of one over the same definition, so the
   two cannot diverge. This is the stricter bound as well as the cheaper
-  one: admitted bytes come from heap slack, so the free reading does not
-  move as entries are admitted, and re-asking per entry returned the
-  same verdict every time — letting one run admit many multiples of the
-  headroom its first answer covered. It is also the difference between
+  one: an entry may come out of room the heap already has, which leaves the
+  free reading where it was, so re-asking per entry could admit many
+  multiples of the headroom its first answer covered. It is also the
+  difference between
   one and 2N acquisitions of the global frame-allocator lock per
   request, since in the kernel the reading *is* that allocator.
 - **Reclaim ordering, and admission with it.** `shrink_target(band,
@@ -1744,12 +1771,38 @@ normal, mild, moderate, severe, critical — is shared with
   any remain, then hand off to `ramzip` (moderate/severe), then the VM
   pressure policy (critical). These are the seams the SWAP3 stage binds
   to when the `ramzip` store lands.
-- **The consumers.** `CachedFs` (§7g) and the transform cache (§7i)
-  sample the gauge at the head of every cache-touching operation: the
-  band's forced-shrink targets are applied (data before metadata, every
-  evicted buffer zeroed) before the cache is read, and admission is
-  refused outside normal pressure — the volume is always still served
-  straight from the driver.
+- **The consumers.** Every kernel cache samples the gauge at the head of
+  each operation that touches it: the band's targets are applied (data
+  before metadata, every evicted buffer zeroed) before the cache is read,
+  and admission is bounded by the same figures — the volume is always still
+  served straight from the driver.
+- **Reclaim reaches a cache in use or not** (`tairix_kernel_core::reclaim`).
+  Each cache registers its pools with `MemStats::register_cache`: the books,
+  the budget the targets are cut from, and the `CacheCell` its entries lie
+  behind. Two things take entries back through it:
+  - *A deeper band.* The gauge's observer flags `RECLAIM_WAITQ` whenever the
+    band moves anywhere but to normal, and the reclaimer kthread
+    (`tairix_kernel::reclaim_service`) brings every listed cache down to its
+    target, in the reclaim order. It goes round again while the band it
+    finds at the end is deeper than any it shrank for, so a wake spent on a
+    wait inside the pass is not lost. If it cannot be started it says so
+    (event 4222), and a cache is still shrunk as it is next used and as draws
+    want its memory.
+  - *A draw for a process that the machine could not spare* (§7c). It takes
+    back what it was short of, or 256 KiB where that is less so that a run of
+    small draws makes one pass for many, and is tried again.
+- **What asking for memory may cost the others is bounded.** Any program can
+  ask, so nothing is taken unless the machine is short of frames, nor unless
+  the caches hold enough to make up the difference: a request nothing could
+  meet is refused having cost no one anything. What is taken goes in the
+  reclaim order, every pool of a class giving the same share of what it holds,
+  its least recently used first, so no volume's cache is emptied to spare
+  another's.
+- **A cell is a leaf lock, held only while entries are looked up, kept or
+  dropped.** No driver or device is called under one, so reclaim waits for
+  neither a slow disk nor one that has stopped answering, and no memory is
+  drawn for a process under one. Reclaim takes a mebibyte at most per hold and
+  may be preempted between two.
 
 ## 7i. The ARXFS transform cache (SMART3)
 
@@ -1768,12 +1821,13 @@ with it, once per *cluster*.
   implementation is `tairix_kernel::transform_cache::TransformClusterCache`,
   installed by the boot path on both mounted volumes (`system_mount`
   for the read-only `/System` volume, the unlock path for the writable
-  root) via `ARXFS::with_cluster_cache`. The driver-store server's own
-  read-only window on `/System` shares the `/System` mount's cache
-  (`SharedClusterCache`), so a bundle devmgr's scan or a driver load
+  root) via `ARXFS::with_cluster_cache`, behind the cell reclaim reaches it
+  through (`SharedClusterCache`, §7h). The driver-store server's own
+  read-only window on `/System` shares the `/System` mount's, so a bundle
+  devmgr's scan or a driver load
   decompressed is served to the other from the one copy. A hit lends the
   plaintext to the driver (`ClusterCache::lend`) rather than returning it,
-  which is what lets the shared cache keep it behind its lock.
+  which is what lets it stay behind its lock.
   A volume without a cache
   behaves exactly as before, and the integrity passes (scrub, check,
   rescue) never consult it — they exist to verify the on-disk bytes.
@@ -1797,7 +1851,7 @@ with it, once per *cluster*.
   index room are had before anything is evicted for it or charged — and
   room the indexes keep beyond their entries goes back to the heap at the
   first operation above normal pressure. A cache the heap cannot build at
-  all — its ledger, or the cell two mounts share it through — refuses the
+  all — its ledger, or the cell it lies in — refuses the
   mount it was for rather than aborting the kernel.
 - **Coherent by construction.** Entries are keyed by the cluster's
   first stored physical block and carry the run length. Every block
@@ -1886,9 +1940,10 @@ queries `MEMORY_PRESSURE`, `RECLAIM_STATS`, `CACHE_LEDGERS`, and
 and no text-scrape file. The kernel's half of the export is the one
 arch-neutral memory-statistics registry
 (`kernel/core::memstats::MEM_STATS`): the boot path publishes the single
-system pressure gauge through it, every production cache registers its
-`CacheLedger` at construction (observation-only, lock-free reads of
-saturating diagnostics) and is refused construction when the registry
+system pressure gauge through it, every production cache registers each of
+its pools at construction — the `CacheLedger` the exports read (lock-free
+reads of saturating diagnostics) and the budget and cell reclaim takes its
+entries back through (§7h) — and is refused construction when the registry
 cannot list it, so no cache spends memory the reclaim decision cannot see,
 and the process-global `ramzip` tier's stats
 feed is installed there by the boot path
@@ -2022,22 +2077,26 @@ plan binds, over **one** shared gauge:
   and the bundle-verification helpers in
   `kernel/core/src/test_bundle.rs`.
 
-The gauge's QEMU-level behaviour rides the existing memory soak
-(`tests/integration/memsoak_qemu_aarch64`), which exercises the frame
-allocator the production gauge samples; a dedicated in-guest
-pressure-band vertical is deliberately not built while the gauge's
-consumers are all host-provable — the band arithmetic is pure and the
-allocator reading is already soaked.
+On the live system, the memory soak (`tests/integration/memsoak_qemu_aarch64`)
+ends by filling the kernel's caches and reserving more than is free: what they
+can make up must be met, and a request past all there is must be refused and
+leave them standing. A dedicated in-guest pressure-band vertical is deliberately
+not built: the band arithmetic is pure and host-proven.
 
 ## 7m. The whole-disk block cache (SMART11)
 
 `kernel/tairix-kernel/src/block_cache.rs` is the block-level LRU cache
 under the entire mounted storage stack (`plans/SMARTRAM.md` SMART11):
-the boot path wraps the one brought-up disk in a `BlockCache` **before**
-the block-sharing layer (`shared_block::SharedBlock`), so every window
-onto the disk — the `/System` driver-store window, the encrypted-root
-unlock window, and the writable-root window — reads through one
-coherent cache of recently used device blocks. It complements the
+each disk is wrapped in a `BlockCache` of its own **before**
+the block-sharing layer (`shared_block::SharedBlock`), the boot disk by the
+boot path and a removable one by the volume service as it connects it. So every
+window onto the disk — on the boot disk the `/System` driver-store window, the
+encrypted-root unlock window, and the writable-root window, on a removable one
+each volume's — reads through one
+coherent cache of recently used device blocks. They are kept in **pages** of
+the disk, each a page of memory and one index entry with a note of which of its
+blocks have been read: what is let go is memory the machine has again, and a
+4 KiB request on a disk of 512-byte blocks is one look-up. It complements the
 layers above rather than duplicating them: `CachedFs` (§7g) retains
 served plaintext per volume and the transform cache (§7i) retains
 decompressed cluster plaintext; the block cache retains the raw device
@@ -2048,26 +2107,32 @@ calling task across a completion interrupt.
 
 - **Classification and budget.** Classified through the §7g gate as
   `CleanFileData` (clean, rebuildable, one bounded device read),
-  owned by the `boot_block_device` kernel subsystem, treated as user
+  owned by its disk's kernel subsystem (`boot_block_device` or
+  `removable_block_device`), treated as user
   data (the disk carries the user volume), droppable, and
   precisely invalidated by the device's single serialised writer. A
-  refusal — or a block size the per-block entry model cannot bound —
+  refusal — or a block size no device may present —
   poisons the cache from birth: every operation passes straight
-  through to the device (fail closed). Bounded by the same
-  kernel-heap-derived `CacheBudget` as the volume caches.
+  through to the device (fail closed). Bounded by the same RAM-derived
+  `CacheBudget` as the volume caches, each page costing it whole however few
+  of its blocks are cached.
 - **Pressure.** Every operation first applies the band's forced-shrink
   target for the clean-file class (§7h): shrunk to the low watermark
   at mild pressure and drained to zero from moderate on, before any
-  `ramzip` handoff; growth only at normal pressure and never into the
-  reserve. Inserts over the hard limit evict least-recently-used
-  blocks down to the low watermark (hysteresis). A block the heap cannot
+  `ramzip` handoff; growth is bounded by the same target and never reaches
+  the reserve. The blocks lie in a cell apart from the device, so they are
+  taken back while it is slow or has stopped answering, and a removed disk's
+  go at once. What a read may keep is asked for again where the band
+  deepened while its device was waited on.
+  Inserts over the hard limit evict least-recently-used
+  pages down to the low watermark (hysteresis). A page the heap cannot
   index is not retained — the read is served all the same, and nothing is
   evicted for it — and room the indexes keep beyond their entries goes
   back to the heap at the first operation above normal pressure.
 - **Coherence.** The cache sits on the device side of the sharing
   lock, so it observes every operation any window issues, serialised:
-  a successful write refreshes the cached copies of the written blocks
-  in place (admitting nothing new), a failed write invalidates the
+  a successful write brings the cached pages it covers up to date
+  (admitting no new one), a failed write invalidates the
   range (the device state is unknown — fail closed), and a discard
   invalidates its range.
 - **Request size is not an admission rule.** A filesystem that
@@ -2075,9 +2140,8 @@ calling task across a completion interrupt.
   window) is exactly the caller whose repeats must be served from RAM,
   so a wide read is retained like any other. Only a request the cache
   could not hold without evicting itself — wider than the low watermark
-  it evicts down to, a single block always fitting — streams through
-  uncached, a bound that scales with the machine rather than a
-  hand-picked length.
+  it evicts down to — streams through uncached, a bound that scales with
+  the machine rather than a hand-picked length.
 - **Sequential readahead.** The filesystem serves file content one
   block per iteration, so a cold sequential load (a program image, a
   bundle, the users database) would otherwise cost one device
@@ -2101,9 +2165,10 @@ calling task across a completion interrupt.
   to the exact read. Prefetched blocks still pass the pressure/budget
   admission gate.
 - **Secret hygiene.** `BufferClass::Sensitive` reads and writes (key
-  slots, credentials) bypass the cache entirely *and* evict any cached
-  copy of their range, so no credential-bearing block is ever
-  retained; every released buffer is volatilely wiped (invalidation,
+  slots, credentials) bypass the cache entirely *and* erase any cached
+  copy of their range, the blocks beside it in its page still served, so no
+  credential-bearing block is ever
+  retained; every released page is volatilely wiped (invalidation,
   eviction, pressure shrink, poisoning, teardown).
 - **Observability.** The §7k ledger/counters and audit events apply
   unchanged: the cache label is `block`, a classification refusal
@@ -2124,9 +2189,12 @@ bypass-resets-the-run, a window clamped to what the budget retains,
 coalesced-fault fallback, and a bad block read once ahead of a stream
 rather than once per request), LRU eviction with
 hysteresis, per-band growth/shrink/drain enforcement with recovery,
-zero-backing refusal, a block the heap cannot index served from the device
+zero-backing refusal, a page the heap cannot index served from the device
 and not kept, uncacheable-geometry poisoning with the device still
-serving, the closed audit field shape, and wipe-in-place.
+serving, the closed audit field shape, wipe-in-place, a page held in part
+served only where it was read, and, against a model of the disk at every block
+size, that every read answers what the disk holds and every block kept is its
+own.
 
 ## 7n. The encrypted compressed anonymous-memory tier (`ramzip`)
 
@@ -2880,22 +2948,21 @@ user data.
 
 ## 7u. Kernel remap window and heap growth (`kvmap`, `kvslots`)
 
-The kernel heap adds whole regions as it grows, and one allocation must fit
-inside one region, so growth needs a *virtually contiguous* run. Drawing
-that run as a single physically contiguous buddy block has three
-consequences, and all three were defects (`plans/FIX-KHEAP.md`):
+The kernel heap grows in runs of whole pages, each *virtually contiguous*. A
+run is contiguous frames wherever the pool has them, addressed through the
+direct map (`FramePages`, §7v): no page-table work and no invalidation on either
+side, so it goes back for the price of a free. `FrameAllocator::alloc_run` draws
+exactly the frames asked for, the rest of the block that holds them going
+straight back. Contiguous frames alone would not do (`plans/FIX-KHEAP.md`):
 
-- growth fails on a fragmented pool even when tens of gigabytes are free,
+- growth would fail on a fragmented pool even with tens of gigabytes free,
   because no large *contiguous* block exists;
-- rounding the request up to a power of two wastes up to twice the bytes
-  asked for;
-- the largest serviceable single allocation is welded to `MAX_ORDER` rather
-  than to installed RAM.
+- the largest serviceable single allocation would be welded to `MAX_ORDER`
+  rather than to installed RAM.
 
-`kernel/mem::kvmap` removes all three by requiring *virtual* contiguity
-only: a region is drawn as the **exact page count** rounded to a page and
-assembled from as many `<= MAX_ORDER` chunks as the pool can offer, mapped
-into one run of a kernel **remap window**.
+So a run no contiguous block holds is **assembled**: the exact page count, from
+as many `<= MAX_ORDER` chunks as the pool can offer, mapped into one run of a
+kernel **remap window** (`kernel/mem::kvmap`).
 
 - **The window is shared by every root.** Kernel code runs with the current
   task's translation root active, so a kernel address must resolve
@@ -2948,18 +3015,25 @@ into one run of a kernel **remap window**.
   from the physical frame allocator. Record storage is bounded by the number
   of live plus freed runs, never by the window's page count (§24.1), and a
   heap that grows and fully drains leaves the window pristine.
-- **The bootstrap arena holds only what boot allocates before growth.** A
+- **The bootstrap arena holds only what boot allocates before growth, and the
+  machine has the rest.** A
   kernel that installs the source reserves `tairix_kalloc::BOOT_HEAP_BYTES`
-  (16 MiB); a test kernel that never grows lives on `HEAP_BYTES` (64 MiB).
-  Phase `Mem` records the decision and the arena's peak use before it
-  (`4006` `KERNEL_HEAP_GROWTH`): under 1 MiB on every port, plus the aarch64
+  (16 MiB) in its image; a test kernel that never grows lives on `HEAP_BYTES`
+  (64 MiB). Boot peaks under 1 MiB of it on every port, plus the aarch64
   boot console's text grids and that port's 64 KiB secondary-CPU stacks,
-  which must lie in the kernel image (`plans/OPEN-DEFECTS.md` D974).
+  which must lie in the kernel image (`plans/OPEN-DEFECTS.md` D974). Phase
+  `Mem` therefore gives its unused end back before anything else, all but a
+  1 MiB margin for the frame allocator's own lists: a usable region of the
+  memory map, which the self-test proves and the allocator zones and hands out
+  like any other. A port names where the arena lies in physical memory
+  (`BootInfo::with_heap_phys`) once it has made its last allocation the image
+  must hold. The phase records what was given back beside the peak (`4006`
+  `KERNEL_HEAP_GROWTH`).
 - **Fail closed, leak nothing.** A refused reservation, a refused leaf, or
   genuine frame exhaustion returns every chunk already drawn and releases the
-  address space; `shrink` accepts only an exact live run, so a mismatched
-  `(base, len)` frees nothing. Growth draws through the *kernel* commit path
-  (`alloc_order`), so it may use the kernel reserve and keeps making progress
+  address space; a window run is given back only as exactly the live run it
+  was, so a mismatched one frees nothing. Growth draws through the *kernel*
+  commit path, so it may use the kernel reserve and keeps making progress
   under user memory pressure.
 - **Tested.** `kvslots` host-unit tests (cursor growth, first-fit reuse and
   split, two-sided coalescing, cursor retraction, exact-match release,
@@ -2967,32 +3041,32 @@ into one run of a kernel **remap window**.
   exhaustion); `kvmap` host-unit tests (chunk mapping, W^X and kernel-only
   leaves, out-of-window refusal, whole-chunk rollback, multi-chunk frame
   recovery, batched invalidation before every free); and `kernel/core::kheap`
-  host-unit tests over a non-allocating page-table double — growth across a
-  deliberately fragmented pool with no four-frame contiguous block *and* a
-  region larger than one `MAX_ORDER` block, a region spanning several such
-  blocks, sub-page waste, fail-closed exhaustion and window exhaustion,
-  refused mismatched shrink, address-space reuse, a grown region written and
-  read back through the very pointer `grow` returned, and a counting-allocator
-  proof that neither `grow` nor `shrink` performs a single global-heap
-  allocation. The harness roots its window in memory the test owns, so those
-  run under the undefined-behaviour oracle
+  host-unit tests over a non-allocating page-table double — a run costing
+  exactly its frames and no window space where contiguous ones hold it, one
+  assembled across a
+  deliberately fragmented pool with no four-frame contiguous block *and* longer
+  than one `MAX_ORDER` block, one spanning several such
+  blocks, fail-closed exhaustion and window exhaustion, a mismatched release
+  refused, address-space reuse, a run of each kind written and
+  read back through the very pointer it was handed out as, and a
+  counting-allocator proof that neither a draw nor a release performs a single
+  global-heap allocation. The harness roots its window in memory the test owns,
+  so those run under the undefined-behaviour oracle
   (`MIRIFLAGS=-Zmiri-strict-provenance`) with every fixture accountable to its
   leak checker. What a host test cannot exercise is the *page-table* half, so
   the on-the-metal proof is the
   `tests/integration/kheap_growth` exercise the three boot-completed
-  verticals drive on each port after `BootCompleted`: it forces a request
-  one page past the heap's free remainder (nothing already mapped can serve
-  it), checks the capacity rose, writes and reads back a marker on **every
-  page** of the assembled run, frees it so the drained region drives
-  `shrink`, and repeats — a teardown that stranded window address space or
-  left a stale leaf cannot serve the same request twice. Measured: each port
-  grows a region the size of the bootstrap arena's free remainder out of a
-  fragmented pool, dereferences all of it, and settles back at exactly the
-  bootstrap capacity.
+  verticals drive on each port after `BootCompleted`: it takes a run contiguous
+  frames hold and one longer than the largest contiguous block, which only the
+  window can hold, checks the capacity rose for each, writes and reads back a
+  marker on **every page** of each, frees them, and repeats — a teardown that
+  stranded window address space or left a stale leaf cannot serve the same
+  request twice. The same verticals check that a booted kernel's heap is far
+  under the arena boot reserved for it.
 
-## 7v. The kernel heap's two tiers (`lib/kalloc`, `framepages`)
+## 7v. The kernel heap's three tiers (`lib/kalloc`, `framepages`)
 
-The kernel `#[global_allocator]` is one allocator with **two tiers behind one
+The kernel `#[global_allocator]` is one allocator with **three tiers behind one
 `GlobalAlloc`**, under one interrupt-safe lock (`lib/kalloc`). That lock is the
 shared `tairix_sync::IrqSafeSpinLock` over an `InterruptControl` bound to
 kalloc's installed mask hooks, not a spin gate of its own, so it appears on the
@@ -3009,8 +3083,17 @@ rather than attributed to whichever outer lock it was holding.
   allocation — the kernel's dominant traffic, the filesystem cache's chunk
   being exactly `PAGE_SIZE` — occupies **exactly one frame** where a
   byte-granular heap spilled a header into a second one.
-- **Above it: the byte-granular tier** described in §7u — coalescing
-  segregated fit over in-band boundary tags, O(1) throughout.
+- **Past a page: whole pages of its own**, drawn from the source (§7u) and
+  given back the moment it is freed. It shares them with nothing. A large
+  buffer that lay in a region among small ones kept the whole region while any
+  of those lived, so a cache could give up tens of megabytes and leave the
+  machine hardly richer; now what it gives up is what the machine has again. It
+  costs under a page in rounding, and no header.
+- **What is left: the byte-granular tier** — the widths between the slab's
+  classes and the granule, and alignments past it: coalescing
+  segregated fit over in-band boundary tags, O(1) throughout, in regions of
+  sixteen pages, or of the fewest that hold the request where the machine has
+  not that many left.
 
 **Routing is a pure function of the `Layout`, and nothing else.** `dealloc`
 receives the allocating layout, so both ends decide the same way with no side
@@ -3040,43 +3123,45 @@ binary, so every kernel bin hands its allocator to `boot` and the compiler
 refuses a bin that does not. It used to publish it through a registry call
 instead, which every QEMU test kernel omitted — so the install silently
 no-op'd and the growth and slab-page paths were inert in the whole matrix
-(`plans/OPEN-DEFECTS.md` D69). After the install the slab draws one frame per
-page through `kernel/mem::FramePages` — the
-kernel commit path, so it may use the reserve exactly as region growth does —
-and addresses it through the direct physical map. No remap-window slot is
-consumed, which is the point: `kvslots` allocates first-fit, so a slot per
-single-page slab would reintroduce a walk one layer down. `FramePages` proves
-the direct map inverts its own translation *before* handing a page out, so a
-map that could not return the page refuses it rather than stranding it.
-Before the source exists the slab carves its pages out of the bootstrap
+(`plans/OPEN-DEFECTS.md` D69). After the install every tier draws its pages
+from that one source, `HeapSource::alloc_pages` — the
+kernel commit path, so it may use the reserve — and contiguous ones are
+addressed through the direct physical map by `kernel/mem::FramePages`. No
+remap-window slot is consumed, which is the point: `kvslots` allocates
+first-fit, so a slot per single-page slab would reintroduce a walk one layer
+down. `FramePages` proves
+the direct map inverts its own translation *before* handing pages out, so a
+map that could not return them refuses them rather than stranding them.
+Before the source exists pages are carved out of the bootstrap
 region through the byte-granular tier, so the kernel has a working heap from
-its first allocation; which supply a page came from is recovered in O(1) by a
-range test against the bootstrap region, and a byte-tier carve that falls
-*outside* that range (a grown region) is handed straight back rather than
-kept, so the test is total.
+its first allocation; which supply they came from is recovered in O(1) by a
+range test against the bootstrap region, and pages are never carved from a
+grown region, so the test is total.
 
-**Reclaim.** A drained page goes back to its supply rather than being cached,
-so an idle system does not hold memory it has freed; one page per class is
-kept as the hysteresis that stops an allocate/free cycle at a class boundary
-thrashing the frame allocator. Those retained pages are also the heap's one
-reclaim step before it refuses an allocation: a bootstrap-region spare
-rejoins the byte tier's free lists and a frame spare lets the next region
-grow draw it, so the heap reclaims before it fails closed.
+**Reclaim.** A drained page or region goes back to its supply rather than
+being cached, so an idle system does not hold memory it has freed; one page per
+class and one region, never larger than sixteen pages, are kept as the
+hysteresis that stops an allocate/free
+cycle at a boundary thrashing the frame allocator. Those are also the heap's one
+reclaim step before it refuses an allocation: they go back to where they came
+from and the request is tried once more, so the heap reclaims before it fails
+closed.
 
 **Tested.** `lib/kalloc` host-unit tests (routing purity across every size
 and alignment; every class round-tripping with its object reusable; objects
 disjoint and never overlapping the descriptor; a page-sized allocation
-costing exactly one page with no header; a drained page returning with
-exactly one kept; routing and provenance surviving the source install; a
-page the source cannot supply never carved from a grown region; the source
-set-once; retained pages reclaimed before a refusal; and the per-operation
+costing exactly one page with no header; a larger one exactly the pages that
+hold it, all back at once however many small allocations made between them live
+on; a drained page or region returning with
+exactly one kept, never a larger region, and that one given back before a
+refusal; a small request served from the source's last page; routing and
+provenance surviving the source install; pages the source cannot supply never
+carved from a grown region; the bootstrap region's unused end given up for good
+and never served from again; the source set-once; and the per-operation
 node reach staying constant as pages accumulate); `kernel/mem::framepages`
-host-unit tests over a dereferenceable simulated map (one frame per page,
-disjointness, fail-closed exhaustion, a non-invertible map refused rather
-than leaked); `kernel/core::kheap` host-unit tests (a slab page costing one
-frame and no window space, page exhaustion failing closed, and the
-counting-allocator proof that neither a page draw nor a page release
-allocates from the global heap it is serving); and the
+host-unit tests over a dereferenceable simulated map (a run costing exactly its
+frames, disjointness, fail-closed exhaustion, a non-invertible map refused
+rather than leaked); the `kernel/core::kheap` tests of §7u; and the
 `kslab_qemu_aarch64` vertical, which enables the MMU, installs the
 production supply, and proves the same page accounting — including writing
 and reading back a whole page through the live direct map — on the metal.

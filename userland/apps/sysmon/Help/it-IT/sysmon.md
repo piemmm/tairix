@@ -62,7 +62,9 @@ rinforzo.
 - **`Pres`** — la barra di pressione della memoria: un indicatore a cinque
   bande, ogni banda raggiunta riempita nel proprio colore di gravità,
   seguito dal nome della banda corrente, dai valori libero / riserva e dal
-  totale degli ingressi in banda.
+  totale degli ingressi in banda. La memoria già promessa a un programma
+  qui non conta come libera, quindi il valore può essere inferiore a ciò
+  che la barra `Mem` lascia vuoto.
 - **`Hist`** — la striscia della storia delle bande di pressione: un glifo
   per aggiornamento, il più vecchio a sinistra, ciascuno colorato secondo
   la sua banda — `.` normale, `-` lieve, `=` moderata, `#` grave, `!`

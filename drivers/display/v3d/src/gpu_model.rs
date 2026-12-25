@@ -1,24 +1,27 @@
 //! A model of the V3D for the driver's tests, standing in for the GPU behind
 //! the [`Platform`] seam: the kernel's domains, carves, switch and reset, the
-//! registers the engine drives, the control list executor running the lists
-//! a transfer's frames are made of — the binner writing every tile's list,
-//! the renderer loading, clearing and storing raster tiles through a tile
-//! buffer — the compute shader dispatcher running a job's program from memory
-//! on the QPU [`model`], the interrupts each raises, and the
-//! compile workers, the driver's own service in process.
+//! registers the engine drives, the control list executor running a frame's
+//! lists — the binner writing every tile's from the state and draws a binning
+//! list gives it, the renderer drawing them into a tile buffer it loads,
+//! clears and stores — the compute shader dispatcher running a job's program,
+//! every program read from memory and run on the QPU [`model`], the
+//! interrupts each raises, and the compile workers, the driver's own service
+//! in process.
 //!
 //! It holds the driver to the rules the hardware and the kernel set: caches
 //! invalidated before every job and cleaned before a context is switched away
 //! from, what the TMU wrote cleaned before the CPU, the control list executor
-//! or the tile buffer reaches it and never invalidated away, no TMU store to
+//! or the tile buffer reaches it and never invalidated away, no store to
 //! memory the GPU only reads, a compute job configured consistently, a
-//! rendering list only over the frame its binning wrote, no binning started
-//! holding the overflow pool an earlier one was given, no job queued over one
-//! its queue has not run, no register touched while the GPU is held, no reset
-//! asked for with windows kept or before the clock was first asked to work,
-//! no domain ended while holding memory or current on a running GPU, no carve
-//! of the current domain let go while the GPU runs, no job started without
-//! the clock asked to work.
+//! rendering list only over the frame its binning wrote, everything a draw
+//! reads stated for it, no tile stored or tested against holding what another
+//! left there, no early depth hiding what the tests would pass, no binning
+//! started holding the overflow pool an earlier one was given, no job queued
+//! over one its queue has not run, no register touched while the GPU is held,
+//! no reset asked for with windows kept or before the clock was first asked to
+//! work, no domain ended while holding memory or current on a running GPU, no
+//! carve of the current domain let go while the GPU runs, no job started
+//! without the clock asked to work.
 //! A breach is recorded as a [`Breach`] and the job still answered, so a test
 //! fails on its record rather than hanging. What the model holds of the 4.2
 //! is read from Mesa and the GPL-2.0+ `v3d` driver, so the Pi, not the model,
@@ -28,6 +31,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
@@ -38,14 +42,22 @@ use tairix_sandbox::loopback::{LoopbackLauncher, ServiceFactory};
 use tairix_sandbox::ParserSandbox;
 
 use crate::backend::DEVICE_ADDRESSES;
-use crate::cl::{self, Bpp, ImageFormat, MemoryFormat, Packet, TileBuffer, Transfer};
-use crate::csd::{Packing, FOUR_THREADS, PROPAGATES_NANS, SINGLE_SEGMENT};
-use crate::frame::{Tiling, CHUNK_BYTES, INITIAL_BLOCK, TEXEL_BYTES};
+use crate::cl::{self, Address, Packet};
+use crate::csd::Packing;
+use crate::info::LINE_BYTES;
 use crate::model::{self, Fault, Job, Reach};
+use crate::pass::LIST_PREFETCH_BYTES;
 use crate::platform::{Carve, Platform, Refused, Windows};
-use crate::program::Threads;
+use crate::program::ProgramWord;
 use crate::regs::{self, Reg, Window};
 use crate::service::CompileService;
+use bin::{Binned, Waiting};
+use tile::Tile;
+
+mod bin;
+mod draw;
+mod frame;
+mod tile;
 
 /// A rule the driver broke, as the model saw it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -62,7 +74,8 @@ pub enum Breach {
     List,
     /// A rendering list over no frame its binning wrote, or another.
     Unbinned,
-    /// An access no carve of the current domain holds.
+    /// An access no carve of the current domain holds, or a fetch past the end
+    /// of a list.
     Unreached,
     /// The binner given less tile memory or state than its frame needs, or
     /// an overflow pool it cannot reach.
@@ -90,15 +103,37 @@ pub enum Breach {
     /// words out of step, a count of none or an id the dispatcher offsets,
     /// or floats that do not propagate NaNs.
     Dispatch,
-    /// A TMU store to memory the GPU only reads, which the MMU drops.
+    /// A store by the TMU or the tile buffer to memory the GPU only reads,
+    /// which the MMU drops.
     ReadOnly,
     /// The L2T dropped while it held lines the TMU wrote, which are lost.
     Discarded,
     /// Memory the TMU wrote reached by the CPU, the control list executor or
     /// the tile buffer before the caches were cleaned.
     Uncleaned,
-    /// A compute job's program did what the QPU model holds undefined.
+    /// A program did what the QPU model holds undefined.
     Qpu(Fault),
+    /// A draw reads what no packet of its list had stated.
+    Unstated,
+    /// An index read past its buffer, which the 4.2 answers with no nought.
+    PastIndices,
+    /// A shader record no draw of the driver's has, or one asking for what
+    /// its draw or the VPM does not give.
+    Record,
+    /// A vertex stage left unwritten what the hardware reads of a vertex, or
+    /// put one otherwise than its position and viewport do, or than the
+    /// draw's other vertex stage.
+    Vertex,
+    /// A fragment program that tests its samples otherwise than its record
+    /// says, or covers part of a pixel of one sample.
+    Fragment,
+    /// A buffer of the tile stored, tested against or blended into while it
+    /// held what a tile before left there, or moved or written as its frame
+    /// does not hold it.
+    Tile,
+    /// The early depth buffer used in a frame it is off for, or where it loads
+    /// wrong, or hiding a sample the tests would pass or write the stencil of.
+    EarlyDepth,
     /// A job queued before the one before it on its queue had run, which a
     /// driver running one job at a time never does.
     Requeued,
@@ -113,7 +148,7 @@ pub enum Breach {
 pub struct Knobs {
     /// The next job is never answered, until a reset.
     pub hang: bool,
-    /// Each binning asks for its overflow pool this many times.
+    /// Each binning asks for its overflow pool this many times at least.
     pub out_of_memory: u8,
     /// The kernel stopped the GPU's traffic: every switch is refused and
     /// whatever the GPU is given hangs, until a reset.
@@ -151,6 +186,8 @@ pub struct Knobs {
     /// This many carves are refused, as the kernel refuses one it has no
     /// memory for.
     pub refuse_carves: u8,
+    /// This many are made before any is refused.
+    pub carves_first: u8,
 }
 
 /// What the model has seen.
@@ -162,6 +199,10 @@ pub struct Counts {
     pub selects: u32,
     /// Frames rendered.
     pub frames: u32,
+    /// Draws binned.
+    pub draws: u32,
+    /// Those of them using the early depth buffer.
+    pub early_draws: u32,
     /// Overflow pools given.
     pub overflows: u32,
     /// Nudges.
@@ -208,6 +249,12 @@ struct Reached {
     at: usize,
 }
 
+impl Reached {
+    fn read_only(&self) -> bool {
+        self.access == DmaAccess::Read
+    }
+}
+
 struct DomainState {
     /// The end of its device addresses, its first page never handed out.
     reach: u64,
@@ -237,27 +284,12 @@ impl DomainState {
     }
 }
 
-/// What a binning wrote: its tile lists' memory and its frame.
-#[derive(Copy, Clone)]
-struct Binned {
-    tile_alloc: u32,
-    tiling: Tiling,
-}
-
-/// A binning waiting for its overflow pool.
-#[derive(Copy, Clone)]
-struct Waiting {
-    binned: Binned,
-    asks: u8,
-}
-
 /// The queues a job waits in: the binner's, the renderer's and the
 /// dispatcher's.
 const QUEUES: usize = 3;
 
 /// What the driver started the GPU on, with the registers it started it with:
 /// a job, or a binning resumed with its overflow pool.
-#[derive(Copy, Clone)]
 enum Kicked {
     /// A binning: its list's bounds and the tile memory it was given.
     Bin { list: (u32, u32), tile: TileMemory },
@@ -381,8 +413,8 @@ struct State {
     /// A job was given while it hangs, and runs until a reset.
     hung: bool,
     caches: Caches,
-    /// The carves, by domain and base, holding lines the TMU wrote that no
-    /// clean has written back.
+    /// The lines, by domain and number, the TMU wrote that no clean has written
+    /// back.
     tmu_dirty: BTreeSet<(u64, u64)>,
     binned: Option<Binned>,
     waiting: Option<Waiting>,
@@ -417,12 +449,12 @@ impl Default for Model {
 /// The hub identity a V3D 4.2 of one core states.
 pub const IDENT1: u32 = 0x0000_0124;
 
-/// The core identity a core of two slices of four QPUs states, as a Pi 4's
-/// does.
-pub const CORE_IDENT1: u32 = 0x0000_0420;
+/// The core identity a core of two slices of four QPUs and 64 KiB of VPM
+/// states, as a Pi 4's does.
+pub const CORE_IDENT1: u32 = 0x8000_0420;
 
 /// The core identity of two slices holding no QPUs.
-const QPULESS_IDENT1: u32 = 0x0000_0020;
+const QPULESS_IDENT1: u32 = 0x8000_0020;
 
 const _: () = assert!(
     regs::qpus(CORE_IDENT1) == model::QPUS && regs::qpus(QPULESS_IDENT1) == 0,
@@ -449,7 +481,7 @@ impl Model {
                 core: BTreeMap::new(),
                 hub: BTreeMap::new(),
                 pending: 0,
-                queued: [None; QUEUES],
+                queued: Default::default(),
                 hung: false,
                 caches: Caches::default(),
                 tmu_dirty: BTreeSet::new(),
@@ -518,6 +550,18 @@ impl Model {
             .domains
             .values()
             .map(|domain| domain.carves.len())
+            .sum()
+    }
+
+    /// The bytes of the carves alive, every domain's together.
+    #[must_use]
+    pub fn carved_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .domains
+            .values()
+            .flat_map(|domain| domain.carves.values())
+            .map(|carved| carved.bytes.lock().len())
             .sum()
     }
 
@@ -632,11 +676,28 @@ impl State {
         })
     }
 
-    /// Record that what is `reached` past the L2T — by the CPU, the control
-    /// list executor or the tile buffer — holds lines the TMU wrote that no
-    /// clean has written back.
-    fn uncleaned(&mut self, reached: &Reached) {
-        if self.tmu_dirty.contains(&(reached.domain, reached.base)) {
+    /// Whether `len` bytes from byte `at` of what is `reached` hold lines the
+    /// TMU wrote that no clean has written back.
+    fn dirtied(&self, reached: &Reached, at: usize, len: usize) -> bool {
+        self.dirty((reached.domain, reached.base), at, len)
+    }
+
+    /// [`Self::dirtied`] of the carve of `domain` at `base`.
+    fn dirty(&self, (domain, base): (u64, u64), at: usize, len: usize) -> bool {
+        !self.tmu_dirty.is_empty()
+            && self
+                .tmu_dirty
+                .range(lines(domain, base, at, len))
+                .next()
+                .is_some()
+    }
+
+    /// Record that `len` bytes `reached` past the L2T — by the control list
+    /// executor or the tile buffer — hold lines the TMU wrote that no clean
+    /// has written back.
+    fn uncleaned(&mut self, reached: &Reached, len: u64) {
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        if self.dirtied(reached, reached.at, len) {
             self.breach(Breach::Uncleaned);
         }
     }
@@ -647,58 +708,33 @@ impl State {
         let Some(reached) = self.reach(address, len) else {
             return false;
         };
-        self.uncleaned(&reached);
+        self.uncleaned(&reached, len);
         true
     }
 
-    /// Where `len` bytes at `address` the control list executor or the tile
-    /// buffer reaches lie, recorded where no carve holds them all.
-    fn reach_past_l2t(&mut self, address: Option<u32>, len: u64) -> Option<Reached> {
-        let Some(reached) = address.and_then(|address| self.reach(address, len)) else {
-            self.breach(Breach::Unreached);
-            return None;
-        };
-        self.uncleaned(&reached);
-        Some(reached)
-    }
-
-    /// `len` bytes at `address`, or `None` where no carve holds them all.
-    fn read_bytes(&mut self, address: Option<u32>, len: u64) -> Option<Vec<u8>> {
-        let reached = self.reach_past_l2t(address, len)?;
-        let end = reached.at.checked_add(usize::try_from(len).ok()?)?;
+    /// The `len` bytes at `address` the control list executor reads.
+    fn bytes_at(&mut self, address: Address, len: u64) -> Result<Vec<u8>, Breach> {
+        let reached = self.reach(address, len).ok_or(Breach::Unreached)?;
+        self.uncleaned(&reached, len);
         let bytes = reached.bytes.lock();
-        bytes.get(reached.at..end).map(<[u8]>::to_vec)
+        let len = usize::try_from(len).map_err(|_| Breach::Unreached)?;
+        Ok(bytes[reached.at..reached.at + len].to_vec())
     }
 
-    /// Write `words` at `address`, or record that no carve holds them all.
-    fn write_words(&mut self, address: Option<u32>, words: &[u32]) {
-        let len = (words.len() * TEXEL_BYTES as usize) as u64;
-        let Some(reached) = self.reach_past_l2t(address, len) else {
-            return;
-        };
-        let mut bytes = reached.bytes.lock();
-        let Some(run) = bytes.get_mut(reached.at..) else {
-            return;
-        };
-        for (texel, word) in run.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            *texel = word.to_le_bytes();
-        }
+    /// Whether the current domain holds what the list executor fetches past a
+    /// list ending at `end`.
+    fn holds_prefetch(&self, end: Address) -> bool {
+        self.reach(end, LIST_PREFETCH_BYTES as u64).is_some()
     }
 
-    /// The packets of the list from `start` to `end`, or `None`, recorded.
-    fn packets(&mut self, start: u32, end: u32) -> Option<Vec<Packet>> {
-        let bytes = self.read_bytes(Some(start), u64::from(end.checked_sub(start)?))?;
-        let mut packets = Vec::new();
-        let mut at = 0;
-        while at < bytes.len() {
-            let Ok((packet, len)) = cl::decode(&bytes[at..]) else {
-                self.breach(Breach::List);
-                return None;
-            };
-            packets.push(packet);
-            at += len;
+    /// The packets of the list from `start` to `end`.
+    fn packets(&mut self, start: Address, end: Address) -> Result<Vec<Packet>, Breach> {
+        let len = end.checked_sub(start).ok_or(Breach::List)?;
+        let bytes = self.bytes_at(start, len.into())?;
+        if !self.holds_prefetch(end) {
+            return Err(Breach::Unreached);
         }
-        Some(packets)
+        cl::decode_list(&bytes).map_err(|_| Breach::List)
     }
 
     /// A job is about to start: the caches must be fresh, a context's domain
@@ -765,93 +801,23 @@ impl State {
         match job {
             Kicked::Bin { list, tile } => self.bin_list(list, tile),
             Kicked::Resume { pool, bytes } => self.overflow(pool, bytes),
-            Kicked::Render { list, binned } => self.render_list(list, binned),
+            Kicked::Render { list, binned } => self.render_list(list, binned.as_ref()),
             Kicked::Compute(config) => self.compute(config),
         }
     }
 
-    /// Bin the list between `start` and `end` into `tile`.
-    fn bin_list(&mut self, (start, end): (u32, u32), tile: TileMemory) {
-        if tile.held_pool != 0 {
-            self.breach(Breach::StalePool);
-        }
-        let Some(packets) = self.packets(start, end) else {
-            self.raise(regs::INT_FLDONE);
-            return;
-        };
-        let binning = match packets.as_slice() {
-            [Packet::Layers(1), Packet::Binning(binning), Packet::FlushVcdCache, Packet::StartTileBinning, Packet::Flush]
-                if binning.targets == 1 && !binning.multisample && !binning.double_buffer =>
-            {
-                *binning
-            }
-            _ => {
-                self.breach(Breach::List);
-                self.raise(regs::INT_FLDONE);
-                return;
-            }
-        };
-        let Some(tiling) = Tiling::new(binning.width, binning.height, binning.bpp) else {
-            self.breach(Breach::List);
-            self.raise(regs::INT_FLDONE);
-            return;
-        };
-        let tile_memory = tile.alloc_bytes >= tiling.tile_alloc_bytes()
-            && self.holds_past_l2t(tile.alloc, u64::from(tiling.tile_alloc_bytes()))
-            && tile.state & regs::QTS_ENABLE != 0
-            && self.holds_past_l2t(
-                tile.state & !regs::QTS_ENABLE,
-                u64::from(tiling.tile_state_bytes()),
-            );
-        if !tile_memory {
-            self.breach(Breach::TileMemory);
-        }
-        let binned = Binned {
-            tile_alloc: tile.alloc,
-            tiling,
-        };
-        if self.knobs.hang {
-            return;
-        }
-        if self.knobs.out_of_memory > 0 {
-            self.waiting = Some(Waiting { binned, asks: 1 });
-            self.raise(regs::INT_OUTOMEM);
-            return;
-        }
-        self.binned = Some(binned);
-        self.raise(regs::INT_FLDONE);
-    }
-
-    /// The waiting binning resumes with `bytes` of overflow pool at `pool`.
-    fn overflow(&mut self, pool: u32, bytes: u32) {
-        let Some(waiting) = self.waiting else {
-            return;
-        };
-        if bytes < CHUNK_BYTES || !self.holds_past_l2t(pool, u64::from(bytes)) {
-            self.breach(Breach::TileMemory);
-        }
-        self.counts.overflows += 1;
-        if waiting.asks < self.knobs.out_of_memory {
-            self.waiting = Some(Waiting {
-                asks: waiting.asks + 1,
-                ..waiting
-            });
-            self.raise(regs::INT_OUTOMEM);
-            return;
-        }
-        self.waiting = None;
-        self.binned = Some(waiting.binned);
-        self.raise(regs::INT_FLDONE);
-    }
-
     /// Render the list between `start` and `end` over what `binned` holds.
-    fn render_list(&mut self, (start, end): (u32, u32), binned: Option<Binned>) {
-        if let Some(frame) = self
-            .packets(start, end)
-            .and_then(|packets| self.frame(&packets, binned))
-        {
-            self.run(&frame);
-            self.counts.frames += 1;
+    fn render_list(&mut self, (start, end): (Address, Address), binned: Option<&Binned>) {
+        let frame = self.packets(start, end).and_then(|packets| {
+            let binned = binned.ok_or(Breach::Unbinned)?;
+            Ok((self.frame(&packets, binned)?, binned))
+        });
+        match frame {
+            Ok((frame, binned)) => {
+                self.run(&frame, binned);
+                self.counts.frames += 1;
+            }
+            Err(breach) => self.breach(breach),
         }
         if !self.knobs.hang {
             self.raise(regs::INT_FRDONE);
@@ -864,7 +830,11 @@ impl State {
         match csd_job(config) {
             Some(job) => {
                 self.counts.dispatches += 1;
-                if let Err(fault) = model::run_job(&mut Qpus { state: self }, &job) {
+                let mut qpus = Qpus {
+                    state: self,
+                    tile: None,
+                };
+                if let Err(fault) = model::run_job(&mut qpus, &job) {
                     self.breach(Breach::Qpu(fault));
                 }
             }
@@ -874,221 +844,13 @@ impl State {
             self.raise(regs::INT_CSDDONE);
         }
     }
-
-    /// The frame a rendering list's `packets` render over what its binning
-    /// wrote, held to the order the executor runs them in.
-    fn frame(&mut self, packets: &[Packet], binned: Option<Binned>) -> Option<Frame> {
-        let parsed = binned
-            .ok_or(Breach::Unbinned)
-            .and_then(|binned| rendering(packets, binned).map(|parsed| (binned, parsed)));
-        let (
-            binned,
-            Rendered {
-                clear,
-                tile_list: (start, end),
-                supertiles,
-            },
-        ) = match parsed {
-            Ok(parsed) => parsed,
-            Err(breach) => {
-                self.breach(breach);
-                return None;
-            }
-        };
-        let tile = self.packets(start, end)?;
-        match tile_list(&tile, clear.is_some()) {
-            Ok((load, store)) => Some(Frame {
-                tiling: binned.tiling,
-                supertiles,
-                load,
-                store,
-                clear: clear.unwrap_or(0),
-            }),
-            Err(breach) => {
-                self.breach(breach);
-                None
-            }
-        }
-    }
-
-    /// Run every tile of `frame`, supertile by supertile, through a tile
-    /// buffer the frame's clear leaves in every texel: each of a tile's rows
-    /// loaded and stored as one run.
-    fn run(&mut self, frame: &Frame) {
-        let tiling = frame.tiling;
-        let (tile_width, tile_height) = (tiling.tile_width, tiling.tile_height);
-        let mut buffer = vec![frame.clear; tile_width as usize];
-        let texel = |transfer: &Transfer, x: u32, y: u32| {
-            y.checked_mul(transfer.stride)
-                .and_then(|row| row.checked_add(x * TEXEL_BYTES))
-                .and_then(|offset| transfer.address.checked_add(offset))
-        };
-        let span = |tile: u32, size: u32, image: u32| tile * size..((tile + 1) * size).min(image);
-        for &(column, row) in &frame.supertiles {
-            let tiles_x = column * tiling.supertile_width
-                ..((column + 1) * tiling.supertile_width).min(tiling.tiles_x);
-            let tiles_y = row * tiling.supertile_height
-                ..((row + 1) * tiling.supertile_height).min(tiling.tiles_y);
-            for ty in tiles_y {
-                for tx in tiles_x.clone() {
-                    let columns = span(tx, tile_width, tiling.width);
-                    let run = &mut buffer[..(columns.end - columns.start) as usize];
-                    for y in span(ty, tile_height, tiling.height) {
-                        run.fill(frame.clear);
-                        if let Some(load) = &frame.load {
-                            let len = (run.len() * TEXEL_BYTES as usize) as u64;
-                            if let Some(bytes) = self.read_bytes(texel(load, columns.start, y), len)
-                            {
-                                for (cell, word) in run.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                                    *cell = u32::from_le_bytes(*word);
-                                }
-                            }
-                        }
-                        self.write_words(texel(&frame.store, columns.start, y), run);
-                    }
-                }
-            }
-        }
-    }
 }
 
-/// What a rendering list renders over `binned`: a fill's clear, where its
-/// tile list lies and the supertiles it names, held to the order the
-/// executor runs them in.
-fn rendering(packets: &[Packet], binned: Binned) -> Result<Rendered, Breach> {
-    let mut rest = packets.iter().copied();
-    let mut next = || rest.next();
-    let (Some(Packet::Rendering(rendering)), mut packet) = (next(), next()) else {
-        return Err(Breach::List);
-    };
-    let mut clear = None;
-    if let Some(Packet::ClearColour {
-        target: 0,
-        low,
-        next: 0,
-    }) = packet
-    {
-        clear = Some(low);
-        packet = next();
-    }
-    let (
-        Some(Packet::RenderTarget(target)),
-        Some(Packet::DepthStencilClear { .. }),
-        Some(Packet::InitialBlockSize {
-            size,
-            auto_chained: true,
-        }),
-        Some(Packet::TileListBase(base)),
-        Some(Packet::Supertiles(supertiles)),
-    ) = (packet, next(), next(), next(), next())
-    else {
-        return Err(Breach::List);
-    };
-    let tiling = binned.tiling;
-    let agrees = u32::from(rendering.width) == tiling.width
-        && u32::from(rendering.height) == tiling.height
-        && rendering.targets == 1
-        && rendering.bpp == Bpp::Bits32
-        && target.bpp == Bpp::Bits32
-        && target.kind == cl::InternalType::U8
-        && u32::from(supertiles.width) == tiling.supertile_width
-        && u32::from(supertiles.height) == tiling.supertile_height
-        && u32::from(supertiles.frame_width) == tiling.supertiles_x
-        && u32::from(supertiles.frame_height) == tiling.supertiles_y
-        && u32::from(supertiles.frame_width_tiles) == tiling.tiles_x
-        && u32::from(supertiles.frame_height_tiles) == tiling.tiles_y;
-    if size != INITIAL_BLOCK {
-        return Err(Breach::List);
-    }
-    if base != binned.tile_alloc || !agrees {
-        return Err(Breach::Unbinned);
-    }
-    // Two tiles storing nothing, the first clearing a fill's tile buffer.
-    for clears in [clear.is_some(), false] {
-        let opening = [
-            next() == Some(Packet::TileCoordinates { column: 0, row: 0 }),
-            next() == Some(Packet::EndOfLoads),
-            next() == Some(Packet::StoreNone),
-            !clears
-                || next()
-                    == Some(Packet::ClearTileBuffers {
-                        colour: true,
-                        depth_stencil: true,
-                    }),
-            next() == Some(Packet::EndOfTile),
-        ];
-        if opening.contains(&false) {
-            return Err(Breach::List);
-        }
-    }
-    let (Some(Packet::FlushVcdCache), Some(Packet::GenericTileList { start, end })) =
-        (next(), next())
-    else {
-        return Err(Breach::List);
-    };
-    let mut named = Vec::new();
-    loop {
-        match next() {
-            Some(Packet::SupertileCoordinates { column, row }) => {
-                named.push((u32::from(column), u32::from(row)));
-            }
-            Some(Packet::EndOfRendering) => break,
-            _ => return Err(Breach::List),
-        }
-    }
-    let mut wanted: Vec<_> = tiling.supertiles().collect();
-    let mut given = named.clone();
-    wanted.sort_unstable();
-    given.sort_unstable();
-    if next().is_some() || wanted != given {
-        return Err(Breach::List);
-    }
-    Ok(Rendered {
-        clear,
-        tile_list: (start, end),
-        supertiles: named,
-    })
-}
-
-/// What a rendering list renders.
-struct Rendered {
-    clear: Option<u32>,
-    tile_list: (u32, u32),
-    supertiles: Vec<(u32, u32)>,
-}
-
-/// A tile list's load, where it has one, and its store, both of raster
-/// texels: a copy's loads, a fill's does not.
-fn tile_list(packets: &[Packet], fill: bool) -> Result<(Option<Transfer>, Transfer), Breach> {
-    let (load, store) = match packets {
-        [Packet::TileCoordinatesImplicit, Packet::Load(load), Packet::EndOfLoads, Packet::BranchToImplicitTileList, Packet::Store(store), Packet::EndOfTile, Packet::Return] => {
-            (Some(*load), *store)
-        }
-        [Packet::TileCoordinatesImplicit, Packet::EndOfLoads, Packet::BranchToImplicitTileList, Packet::Store(store), Packet::EndOfTile, Packet::Return] => {
-            (None, *store)
-        }
-        _ => return Err(Breach::List),
-    };
-    let raster = |transfer: &Transfer| {
-        transfer.buffer == TileBuffer::Colour(0)
-            && transfer.memory == MemoryFormat::Raster
-            && transfer.format == ImageFormat::Rgba8Ui
-            && transfer.decimate == cl::Decimate::SampleZero
-    };
-    if !raster(&store) || load.as_ref().is_some_and(|load| !raster(load)) || load.is_some() == fill
-    {
-        return Err(Breach::List);
-    }
-    Ok((load, store))
-}
-
-/// A rendering list's frame, as the model runs it.
-struct Frame {
-    tiling: Tiling,
-    supertiles: Vec<(u32, u32)>,
-    load: Option<Transfer>,
-    store: Transfer,
-    clear: u32,
+/// The lines, by domain and number, that `len` bytes from byte `at` of the
+/// carve of `domain` at `base` lie in.
+fn lines(domain: u64, base: u64, at: usize, len: usize) -> RangeInclusive<(u64, u64)> {
+    let line = |at: usize| (base + at as u64) / u64::from(LINE_BYTES);
+    (domain, line(at))..=(domain, line(at.saturating_add(len.saturating_sub(1))))
 }
 
 /// The job the dispatcher's queued configuration `config` states, or `None`
@@ -1104,27 +866,22 @@ fn csd_job(config: [u32; 7]) -> Option<Job> {
     };
     let packing = Packing::of(size)?;
     let workgroups = counts.iter().map(|&n| u64::from(n)).product();
-    let consistent = packed == packing.config()
-        && u64::from(batches) + 1 == packing.batches(workgroups)
-        && program & PROPAGATES_NANS != 0;
+    let program = ProgramWord::of(program)?;
+    let consistent =
+        packed == packing.config() && u64::from(batches) + 1 == packing.batches(workgroups);
     consistent.then_some(Job {
-        code: program & !0x7,
+        program,
         uniforms,
-        threads: if program & FOUR_THREADS == 0 {
-            Threads::Two
-        } else {
-            Threads::Four
-        },
-        single_segment: program & SINGLE_SEGMENT != 0,
         packing,
         counts,
     })
 }
 
-/// What the QPUs reach through the current domain: the TMU's accesses, and
-/// the program and uniforms the caches fetch.
+/// What the QPUs reach: through the current domain the TMU's accesses, and the
+/// program and uniforms the caches fetch; and the tile, where they render one.
 struct Qpus<'a> {
     state: &'a mut State,
+    tile: Option<&'a Tile>,
 }
 
 impl Qpus<'_> {
@@ -1148,6 +905,10 @@ impl Qpus<'_> {
 }
 
 impl Reach for Qpus<'_> {
+    fn tile(&self, target: u8, pixel: (u32, u32), sample: Option<u8>) -> Option<[u32; 4]> {
+        self.tile?.read(target.into(), pixel, sample)
+    }
+
     fn load(&mut self, address: u32) -> Option<u32> {
         let reached = self.word(address)?;
         let bytes = reached.bytes.lock();
@@ -1171,7 +932,7 @@ impl Reach for Qpus<'_> {
 
     fn store_bytes(&mut self, address: u32, written: &[u8]) -> Option<()> {
         let reached = self.reached(address, written.len() as u64)?;
-        if reached.access == DmaAccess::Read {
+        if reached.read_only() {
             // The MMU aborts the write, and the job runs on.
             self.state.breach(Breach::ReadOnly);
             return Some(());
@@ -1181,7 +942,10 @@ impl Reach for Qpus<'_> {
             .lock()
             .get_mut(reached.at..reached.at + written.len())?
             .copy_from_slice(written);
-        self.state.tmu_dirty.insert((reached.domain, reached.base));
+        let lines = lines(reached.domain, reached.base, reached.at, written.len());
+        for line in lines.start().1..=lines.end().1 {
+            self.state.tmu_dirty.insert((reached.domain, line));
+        }
         Some(())
     }
 }
@@ -1199,15 +963,13 @@ pub struct ModelCarve {
 }
 
 impl ModelCarve {
-    /// Record a CPU access of lines the TMU wrote that no clean has written
-    /// back, the model's state looked at before the carve's bytes are held.
-    fn touched(&self) {
+    /// Record a CPU access of `len` bytes at `offset` holding lines the TMU
+    /// wrote that no clean has written back, the model's state looked at before
+    /// the carve's bytes are held.
+    fn touched(&self, offset: usize, len: usize) {
         if let Some(state) = self.state.upgrade() {
             let mut state = state.lock();
-            if state
-                .tmu_dirty
-                .contains(&(self.domain, u64::from(self.address)))
-            {
+            if state.dirty((self.domain, self.address.into()), offset, len) {
                 state.breach(Breach::Uncleaned);
             }
         }
@@ -1224,7 +986,7 @@ impl Carve for ModelCarve {
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError> {
-        self.touched();
+        self.touched(offset, bytes.len());
         let mut held = self.bytes.lock();
         let end = offset
             .checked_add(bytes.len())
@@ -1236,7 +998,7 @@ impl Carve for ModelCarve {
     }
 
     fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError> {
-        self.touched();
+        self.touched(offset, len);
         let mut held = self.bytes.lock();
         let end = offset.checked_add(len).ok_or(DriverError::OutOfRange)?;
         held.get_mut(offset..end)
@@ -1249,7 +1011,10 @@ impl Carve for ModelCarve {
         &self,
         words: impl IntoIterator<Item = (usize, u32)>,
     ) -> Result<(), DriverError> {
-        self.touched();
+        let words: Vec<(usize, u32)> = words.into_iter().collect();
+        for &(offset, _) in &words {
+            self.touched(offset, 4);
+        }
         let mut held = self.bytes.lock();
         for (offset, word) in words {
             let end = offset.checked_add(4).ok_or(DriverError::OutOfRange)?;
@@ -1261,7 +1026,7 @@ impl Carve for ModelCarve {
     }
 
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError> {
-        self.touched();
+        self.touched(offset, out.len());
         let held = self.bytes.lock();
         let end = offset
             .checked_add(out.len())
@@ -1495,8 +1260,11 @@ impl Platform for Model {
     ) -> Result<ModelCarve, DriverError> {
         let mut state = self.state.lock();
         if state.knobs.refuse_carves > 0 {
-            state.knobs.refuse_carves -= 1;
-            return Err(DriverError::OutOfMemory);
+            if state.knobs.carves_first == 0 {
+                state.knobs.refuse_carves -= 1;
+                return Err(DriverError::OutOfMemory);
+            }
+            state.knobs.carves_first -= 1;
         }
         let held = state
             .domains
@@ -1510,7 +1278,9 @@ impl Platform for Model {
             .ok_or(DriverError::OutOfMemory)?;
         let at = held.place(block).ok_or(DriverError::OutOfMemory)?;
         let address = u32::try_from(at).map_err(|_| DriverError::OutOfMemory)?;
-        let bytes = Arc::new(Mutex::new(vec![0u8; len]));
+        // The kernel maps whole pages: a word holding a last byte is reached
+        // whole, and nothing past it that a page's end would hide.
+        let bytes = Arc::new(Mutex::new(vec![0u8; len.next_multiple_of(4)]));
         held.carves.insert(
             at,
             Carved {
@@ -1587,7 +1357,7 @@ impl Platform for Model {
         // current, none stopped, and a job queued behind the hold never runs.
         state.held = true;
         state.current = Current::None;
-        state.queued = [None; QUEUES];
+        state.queued = Default::default();
         state.hung = false;
         state.knobs.stop_switches = false;
         if state.knobs.refuse_resets > 0 {

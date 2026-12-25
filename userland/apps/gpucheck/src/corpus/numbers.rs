@@ -5,12 +5,13 @@
 //! it.
 
 use tairix_spirv::enumerant::Capability;
-use tairix_spirv::{BuildError, Function, GlslStd450, Id, Op};
+use tairix_spirv::{Arg, BuildError, Function, GlslStd450, Id, Op};
 
 use super::{local, member, op, rows, Family, Held, Io};
 
 pub(super) const FAMILIES: &[Family] = &[
     Family::compute("the corpus's integer arithmetic", &[], integer_arithmetic),
+    Family::compute("the corpus's arithmetic at its edges", &[], edges),
     Family::compute("the corpus's integer comparisons", &[], integer_comparisons),
     Family::compute("the corpus's float arithmetic", &[], float_arithmetic),
     Family::compute("the corpus's float functions", &[], float_functions),
@@ -148,6 +149,183 @@ fn integer_arithmetic(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildErro
         }
     }
     Ok(())
+}
+
+/// What SPIR-V, or Vulkan's environment for it, gives no answer to and the seam
+/// does.
+fn edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    division_edges(f, io)?;
+    field_edges(f, io)?;
+    range_edges(f, io)
+}
+
+/// A division by nought or whose quotient overflows, and a remainder of
+/// negatives.
+fn division_edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let (uint, int, ivec) = (io.kit.uint, io.kit.int, io.kit.ivec(4));
+    let (word, nought) = (io.word(f, 0x9e37_79b9)?, io.word(f, 0)?);
+    let (seven, zero) = (io.int(f, 7)?, io.int(f, 0)?);
+    let (least, minus) = (io.int(f, i32::MIN)?, io.int(f, -1)?);
+    let signs = [io.ints(f, &[7, -7, 7, -7])?, io.ints(f, &[3, 3, -3, -3])?];
+    rows(
+        f,
+        io,
+        Held::Exact,
+        &[
+            ("UDiv by nought", Op::U_DIV, uint, &[word, nought]),
+            ("UMod by nought", Op::U_MOD, uint, &[word, nought]),
+            ("SDiv by nought", Op::S_DIV, int, &[seven, zero]),
+            ("SRem by nought", Op::S_REM, int, &[seven, zero]),
+            ("SMod by nought", Op::S_MOD, int, &[seven, zero]),
+            ("SDiv overflowing", Op::S_DIV, int, &[least, minus]),
+            ("SRem overflowing", Op::S_REM, int, &[least, minus]),
+            ("SMod overflowing", Op::S_MOD, int, &[least, minus]),
+            ("SRem of each sign", Op::S_REM, ivec, &signs),
+            ("SMod of each sign", Op::S_MOD, ivec, &signs),
+        ],
+    )
+}
+
+/// A shift by its width or more, and a bit field past its base.
+fn field_edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let (uint, int) = (io.kit.uint, io.kit.int);
+    let (ivec, uvec) = (io.kit.ivec(4), io.kit.uvec(4));
+    let words = io.uints(f, &[1, 0x8000_0000, u32::MAX, 0x1234_5678])?;
+    let amounts = io.uints(f, &[32, 33, u32::MAX, 31])?;
+    let signed = io.ints(f, &[-1, i32::MIN, 5, -64])?;
+    let (word, nought) = (io.word(f, 0x9e37_79b9)?, io.word(f, 0)?);
+    let (least, wide) = (io.int(f, i32::MIN)?, io.word(f, 8)?);
+    let (late, past) = (io.word(f, 28)?, io.word(f, 40)?);
+    rows(
+        f,
+        io,
+        Held::Exact,
+        &[
+            (
+                "ShiftLeftLogical past its width",
+                Op::SHIFT_LEFT_LOGICAL,
+                uvec,
+                &[words, amounts],
+            ),
+            (
+                "ShiftRightLogical past its width",
+                Op::SHIFT_RIGHT_LOGICAL,
+                uvec,
+                &[words, amounts],
+            ),
+            (
+                "ShiftRightArithmetic past its width",
+                Op::SHIFT_RIGHT_ARITHMETIC,
+                ivec,
+                &[signed, amounts],
+            ),
+            (
+                "BitFieldInsert past its base",
+                Op::BIT_FIELD_INSERT,
+                uint,
+                &[nought, word, late, wide],
+            ),
+            (
+                "BitFieldInsert outside its base",
+                Op::BIT_FIELD_INSERT,
+                uint,
+                &[word, nought, past, wide],
+            ),
+            (
+                "BitFieldSExtract past its base",
+                Op::BIT_FIELD_S_EXTRACT,
+                int,
+                &[least, late, wide],
+            ),
+            (
+                "BitFieldUExtract outside its base",
+                Op::BIT_FIELD_U_EXTRACT,
+                uint,
+                &[word, past, wide],
+            ),
+        ],
+    )
+}
+
+/// A float past what its integer holds, a clamp whose bounds cross, and a
+/// shuffle's component of neither vector.
+fn range_edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let (uint, int, float) = (io.kit.uint, io.kit.int, io.kit.float);
+    let (ivec, uvec) = (io.kit.ivec(4), io.kit.uvec(4));
+    let whole = io.floats(f, &[-1.5, 5e9, 4_294_967_040.0, 0.75])?;
+    let deep = io.floats(f, &[3e9, -3e9, -2_147_483_648.0, -0.75])?;
+    rows(
+        f,
+        io,
+        Held::Exact,
+        &[
+            (
+                "ConvertFToU past its word",
+                Op::CONVERT_F_TO_U,
+                uvec,
+                &[whole],
+            ),
+            (
+                "ConvertFToS past its word",
+                Op::CONVERT_F_TO_S,
+                ivec,
+                &[deep],
+            ),
+        ],
+    )?;
+    let words = [io.word(f, 40)?, io.word(f, 0x9e37_79b9)?, io.word(f, 8)?];
+    let signed = [io.int(f, 0)?, io.int(f, 7)?, io.int(f, -1)?];
+    let reals = [io.float(f, 1.5)?, io.float(f, 2.0)?, io.float(f, -2.0)?];
+    let exact = Held::Exact;
+    glsl(
+        f,
+        io,
+        &[
+            (
+                "UClamp of crossed bounds",
+                exact,
+                GlslStd450::U_CLAMP,
+                uint,
+                &words,
+            ),
+            (
+                "SClamp of crossed bounds",
+                exact,
+                GlslStd450::S_CLAMP,
+                int,
+                &signed,
+            ),
+            (
+                "FClamp of crossed bounds",
+                exact,
+                GlslStd450::F_CLAMP,
+                float,
+                &reals,
+            ),
+            (
+                "NClamp of crossed bounds",
+                exact,
+                GlslStd450::N_CLAMP,
+                float,
+                &reals,
+            ),
+        ],
+    )?;
+    let (one, other) = (io.uints(f, &[1, 2, 3, 4])?, io.uints(f, &[5, 6, 7, 8])?);
+    let shuffled = f.op_args(
+        Op::VECTOR_SHUFFLE,
+        uvec,
+        &[
+            Arg::Id(one),
+            Arg::Id(other),
+            Arg::Word(u32::MAX),
+            Arg::Word(7),
+            Arg::Word(0),
+            Arg::Word(u32::MAX),
+        ],
+    )?;
+    let case = "VectorShuffle of neither vector";
+    io.out(f, (case, exact), (shuffled, uvec))
 }
 
 /// Integer comparisons, the logical instructions, a selection, and the

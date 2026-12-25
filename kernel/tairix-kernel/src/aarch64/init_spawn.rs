@@ -33,7 +33,7 @@ use tairix_arch_aarch64::paging::{
 };
 use tairix_arch_aarch64::userentry::USER_MODE;
 use tairix_arch_api::AddressTag;
-use tairix_kernel_core::spawn::build_retained;
+use tairix_kernel_core::spawn::{build_retained, SPAWN_IMAGE_CLASS};
 use tairix_kernel_core::{spawn_image, InitSpawn, InitSpawnCtx, SpawnMode};
 use tairix_kernel_mem::{AddressSpace, PhysMap};
 use tairix_kernel_syscall::SYSCALL_TABLE_HASH;
@@ -171,7 +171,7 @@ impl InitSpawn for Aarch64InitSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc(spawn_layout::SPAWN_IMAGE_CLASS).ok(),
+                        move || frames.alloc(SPAWN_IMAGE_CLASS).ok(),
                     )
                 }
             },

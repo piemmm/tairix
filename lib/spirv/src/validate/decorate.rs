@@ -102,7 +102,8 @@ impl Validator<'_> {
             Decoration::RESTRICT | Decoration::ALIASED => {
                 (variable || def.what == What::Parameter) && pointee.is_some()
             }
-            Decoration::UNIFORM | Decoration::UNIFORM_ID => def.what == What::Value,
+            Decoration::UNIFORM => def.what == What::Value,
+            Decoration::UNIFORM_ID => def.what == What::Value && self.decoration_scope(deco),
             Decoration::FP_ROUNDING_MODE => {
                 op == Op::F_CONVERT
                     && matches!(

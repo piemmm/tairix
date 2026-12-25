@@ -3,7 +3,9 @@
 //! order the renderer walks them in; the binner writes each tile a list,
 //! and the memory those lists and their state take is the frame's own.
 
-use crate::cl::{BlockSize, Bpp};
+use tairix_gpu::Rect;
+
+use crate::cl::{BlockSize, Bpp, TileContents};
 
 /// The widest and tallest frame the 4.2 renders.
 pub const MAX_FRAME: u32 = 4096;
@@ -36,18 +38,40 @@ pub const MAX_TRANSFER_TILES: u32 = 256;
 /// A transfer's texel: one 32-bit word, moved whole.
 pub const TEXEL_BYTES: u32 = 4;
 
-/// A transfer's pixel in the tile buffer: its one word.
-pub const TRANSFER_BPP: Bpp = Bpp::Bits32;
+/// What a transfer's tiles hold: the one word of each pixel.
+pub const TRANSFER_CONTENTS: TileContents = TileContents {
+    targets: 1,
+    bpp: Bpp::Bits32,
+    multisample: false,
+};
 
-/// A tile's width and height for one render target of one sample a pixel at
-/// `bpp`: the tile buffer holds the same bytes whatever the pixel's size.
+/// The widths and heights of a tile, the largest first.
+const TILE_SIZES: [(u32, u32); 7] = [
+    (64, 64),
+    (64, 32),
+    (32, 32),
+    (32, 16),
+    (16, 16),
+    (16, 8),
+    (8, 8),
+];
+
+/// The width and height of a tile of `contents`: halved as the pixel's widest
+/// target, its targets or its samples double what the tile buffer holds of it.
 #[must_use]
-pub const fn tile_size(bpp: Bpp) -> (u32, u32) {
-    match bpp {
-        Bpp::Bits32 => (64, 64),
-        Bpp::Bits64 => (64, 32),
-        Bpp::Bits128 => (32, 32),
-    }
+pub const fn tile_size(contents: TileContents) -> (u32, u32) {
+    let targets = match contents.targets {
+        0 | 1 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    let samples = if contents.multisample { 2 } else { 0 };
+    let pixel = match contents.bpp {
+        Bpp::Bits32 => 0,
+        Bpp::Bits64 => 1,
+        Bpp::Bits128 => 2,
+    };
+    TILE_SIZES[targets + samples + pixel]
 }
 
 /// A frame's tiling.
@@ -76,15 +100,14 @@ pub struct Tiling {
 }
 
 impl Tiling {
-    /// The tiling of a frame of `width` by `height` pixels of one render
-    /// target and one sample a pixel at `bpp`, or `None` past
-    /// [`MAX_FRAME`] or for no pixels.
+    /// The tiling of a frame of `width` by `height` pixels whose tiles hold
+    /// `contents`, or `None` past [`MAX_FRAME`] or for no pixels.
     #[must_use]
-    pub fn new(width: u32, height: u32, bpp: Bpp) -> Option<Self> {
+    pub fn new(width: u32, height: u32, contents: TileContents) -> Option<Self> {
         if !(1..=MAX_FRAME).contains(&width) || !(1..=MAX_FRAME).contains(&height) {
             return None;
         }
-        let (tile_width, tile_height) = tile_size(bpp);
+        let (tile_width, tile_height) = tile_size(contents);
         let tiles_x = width.div_ceil(tile_width);
         let tiles_y = height.div_ceil(tile_height);
         let (mut supertile_width, mut supertile_height) = (1, 1);
@@ -135,11 +158,55 @@ impl Tiling {
         self.tiles() * TILE_STATE_BYTES
     }
 
-    /// Each supertile, column by row, in the order the renderer is given
-    /// them.
-    pub fn supertiles(&self) -> impl Iterator<Item = (u32, u32)> {
-        let columns = self.supertiles_x;
-        (0..self.supertiles_y).flat_map(move |row| (0..columns).map(move |column| (column, row)))
+    /// Every pixel of it.
+    #[must_use]
+    pub const fn whole(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Whether `area` is every pixel of the supertiles it meets.
+    #[must_use]
+    pub const fn holds_whole(&self, area: Rect) -> bool {
+        const fn along(at: u32, size: u32, all: u32, supertile: u32) -> bool {
+            let end = at.saturating_add(size);
+            at.is_multiple_of(supertile) && (end.is_multiple_of(supertile) || end >= all)
+        }
+        let across = self.supertile_width * self.tile_width;
+        let down = self.supertile_height * self.tile_height;
+        along(area.x, area.width, self.width, across)
+            && along(area.y, area.height, self.height, down)
+    }
+
+    /// Each supertile, column by row, that `area` of the frame meets, in the
+    /// order the renderer is given them.
+    pub fn supertiles(&self, area: Rect) -> impl Iterator<Item = (u32, u32)> {
+        let met = |at: u32, size: u32, all: u32, supertile: u32| {
+            let first = at / supertile;
+            let end = if size == 0 {
+                first
+            } else {
+                at.saturating_add(size).div_ceil(supertile).min(all)
+            };
+            first..end
+        };
+        let columns = met(
+            area.x,
+            area.width,
+            self.supertiles_x,
+            self.supertile_width * self.tile_width,
+        );
+        met(
+            area.y,
+            area.height,
+            self.supertiles_y,
+            self.supertile_height * self.tile_height,
+        )
+        .flat_map(move |row| columns.clone().map(move |column| (column, row)))
     }
 }
 
@@ -158,7 +225,7 @@ pub fn transfer_frame(texels: u64) -> Option<(u32, u32)> {
     if width == 0 {
         return None;
     }
-    let (tile_width, tile_height) = tile_size(TRANSFER_BPP);
+    let (tile_width, tile_height) = tile_size(TRANSFER_CONTENTS);
     let tile_rows = MAX_TRANSFER_TILES / width.div_ceil(tile_width);
     let most_rows = (tile_rows * tile_height).min(MAX_FRAME);
     let rows = u32::try_from((texels / u64::from(width)).min(u64::from(most_rows))).ok()?;

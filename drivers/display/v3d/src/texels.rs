@@ -1,17 +1,18 @@
 //! A copy or clear of an image as the texel moves run it (`plans/GPU.md`
-//! GP9.7 decision 2): each region of a copy, and each level of a clear's
-//! range, one move — a few, where a row of texels spans more than a texel
-//! buffer's state holds — each side seen through a state of the unsigned
-//! integer format of its texels' size, so a move carries their bits whatever
-//! format they hold. A 1D image's level is a row, as a texel buffer is. A
-//! stencil beside a depth is read with it, written into a buffer as the byte
-//! its format holds, and written into an image as its whole texel with the
-//! depth's bits kept. No four-sample image is moved: none is made before
-//! GP9.8 states them.
+//! GP9.7 decision 2): each region of a copy, each level of a clear's range,
+//! and what a pass clears of a target its area holds no whole tiles of, one
+//! move — a few, where a row of texels spans more than a texel buffer's state
+//! holds — each side seen through a state of the unsigned integer format of
+//! its texels' size, so a move carries their bits whatever format they hold.
+//! A 1D image's level is a row, as a texel buffer is. A stencil beside a depth
+//! is read with it, written into a buffer as the byte its format holds, and
+//! written into an image as its whole texel with the depth's bits kept. A
+//! four-sample image is moved as the one of twice its sides it is laid out as,
+//! each pixel's samples a square of two texels.
 
 use tairix_gpu::{
     level_extent, Aspects, BufferImageCopy, ClearValue, Direction, Format, ImageCopy, ImageDesc,
-    ImageDimension, ImageRange, ImageViewDesc, Loss, ViewDimension,
+    ImageDimension, ImageRange, ImageViewDesc, Loss, Rect, ViewDimension,
 };
 use tairix_shaders::texels::{Move, Push, Side, Texel, SOURCE, TARGET};
 
@@ -20,7 +21,7 @@ use crate::layout::TexelBytes;
 use crate::pipeline::Descriptors;
 use crate::program::RecordKind;
 use crate::texture::{
-    depth24, texel_bytes, TextureState, BASE_ALIGNMENT, DEPTH24_SHIFT, MAX_ROW_TEXELS,
+    depth24, texel_bytes, StateWords, TextureState, BASE_ALIGNMENT, DEPTH24_SHIFT, MAX_ROW_TEXELS,
 };
 
 /// The bits of a [`Format::Depth24PlusStencil8`] texel its stencil takes.
@@ -61,6 +62,16 @@ pub(crate) enum Transfer<'a> {
         ranges: &'a [ImageRange],
         staged: u32,
     },
+    /// Every texel of `area` of `aspects` of one level and layer of `image`,
+    /// `at`, set as [`Self::Clear`] sets them.
+    ClearArea {
+        image: &'a V3dImage,
+        value: ClearValue,
+        aspects: Aspects,
+        at: (u32, u32),
+        area: Rect,
+        staged: u32,
+    },
 }
 
 /// One dispatch of a move: the move, what its source and target see, its
@@ -78,7 +89,7 @@ pub(crate) struct Planned {
 /// view's words.
 #[derive(Copy, Clone, Debug)]
 struct Seen {
-    state: [u32; 6],
+    state: StateWords,
     words: ViewWords,
 }
 
@@ -102,7 +113,7 @@ impl Descriptors for Planned {
         Some(self.seen(binding, element)?.words)
     }
 
-    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<[u32; 6]> {
+    fn state(&self, kind: RecordKind, binding: u32, element: u32) -> Option<StateWords> {
         let seen = self.seen(binding, element)?;
         matches!(kind, RecordKind::Sampled | RecordKind::Texels).then_some(seen.state)
     }
@@ -181,6 +192,7 @@ impl Transfer<'_> {
             Self::BufferImage { regions, .. } => unit < regions.len(),
             Self::Images { regions, .. } => unit < regions.len(),
             Self::Clear { ranges, .. } => level_of(ranges, unit).is_some(),
+            Self::ClearArea { .. } => unit == 0,
         }
     }
 
@@ -205,8 +217,37 @@ impl Transfer<'_> {
                 ranges,
                 staged,
             } => level_of(ranges, unit)
-                .map(|(range, level)| clear(image, value, (range, level), staged))
+                .map(|(range, level)| {
+                    let desc = laid(image.desc());
+                    let size = level_extent(desc.extent, desc.dimension, level);
+                    let (first, slices) = if desc.dimension == ImageDimension::D3 {
+                        (0, size.depth)
+                    } else {
+                        (range.base_layer, range.layers)
+                    };
+                    let all = [size.width, size.height, slices];
+                    let part = (level, first, [0; 2], all);
+                    clear(image, (value, range.aspects), part, staged)
+                })
                 .transpose(),
+            Self::ClearArea {
+                image,
+                value,
+                aspects,
+                at: (level, layer),
+                area,
+                staged,
+            } if unit == 0 => {
+                let sides = sides(image.desc());
+                let part = (
+                    level,
+                    layer,
+                    [area.x * sides, area.y * sides],
+                    [area.width * sides, area.height * sides, 1],
+                );
+                clear(image, (value, aspects), part, staged).map(Some)
+            }
+            Self::ClearArea { .. } => Ok(None),
         }
     }
 }
@@ -225,26 +266,35 @@ fn level_of(ranges: &[ImageRange], unit: usize) -> Option<(&ImageRange, u32)> {
     None
 }
 
-/// What `image` was made of: one sample a texel, as every image a move
-/// reaches holds.
-fn single(image: &V3dImage) -> Result<&ImageDesc, Loss> {
-    let desc = image.desc();
-    if desc.samples == 1 {
-        Ok(desc)
+/// The texels along each side of a pixel an image of `desc` is laid out in: a
+/// square of its samples'.
+const fn sides(desc: &ImageDesc) -> u32 {
+    if desc.samples > 1 {
+        2
     } else {
-        Err(Loss::Fault)
+        1
     }
 }
 
+/// An image of `desc` as it is laid out: a sample a texel.
+const fn laid(desc: &ImageDesc) -> ImageDesc {
+    let sides = sides(desc);
+    let mut laid = *desc;
+    laid.samples = 1;
+    laid.extent.width *= sides;
+    laid.extent.height *= sides;
+    laid
+}
+
 /// Where `layers` of `image`'s level `level` lie from `base_layer`, from
-/// texel `origin`, read as `read` holds them.
+/// texel `origin` as it is laid out, read as `read` holds them.
 fn image_place(
     image: &V3dImage,
     (level, base_layer, layers): (u32, u32, u32),
     origin: [u32; 3],
     read: (Format, Aspects),
 ) -> Result<Place<'_>, Loss> {
-    let desc = single(image)?;
+    let desc = laid(image.desc());
     let (format, aspects) = read;
     let view = |dimension, (base_layer, layers)| ImageViewDesc {
         format,
@@ -279,13 +329,13 @@ fn image_place(
         }
         ImageDimension::D2 => Place::Image {
             image,
-            of: *desc,
+            of: desc,
             view: view(ViewDimension::D2Array, (base_layer, layers)),
             origin,
         },
         ImageDimension::D3 => Place::Image {
             image,
-            of: *desc,
+            of: desc,
             view: view(ViewDimension::D3, (0, 1)),
             origin,
         },
@@ -300,7 +350,7 @@ fn buffer_image<'a>(
     region: &BufferImageCopy,
     direction: Direction,
 ) -> Result<Region<'a>, Loss> {
-    let desc = single(image)?;
+    let desc = image.desc();
     let aspect = region.image.aspect;
     let (outside, inside) = (
         desc.format.copy_bytes(aspect).ok_or(Loss::Fault)?,
@@ -346,14 +396,16 @@ fn buffer_image<'a>(
     })
 }
 
-/// A copy's region between two images.
+/// A copy's region between two images, of texels of one size and as many
+/// samples.
 fn images<'a>(
     src: &'a V3dImage,
     dst: &'a V3dImage,
     region: &ImageCopy,
 ) -> Result<Region<'a>, Loss> {
     let texel = of_bytes(image_texel(src)?)?;
-    if image_texel(dst)? != image_texel(src)? {
+    let sides = sides(src.desc());
+    if image_texel(dst)? != image_texel(src)? || self::sides(dst.desc()) != sides {
         return Err(Loss::Fault);
     }
     let read = (moved(texel), Aspects::COLOR);
@@ -361,13 +413,13 @@ fn images<'a>(
         image_place(
             image,
             (sub.level, sub.base_layer, sub.layers),
-            [at.x, at.y, at.z],
+            [at.x * sides, at.y * sides, at.z],
             read,
         )
     };
     let extent = [
-        region.extent.width,
-        region.extent.height,
+        region.extent.width * sides,
+        region.extent.height * sides,
         region.extent.depth * region.src.layers,
     ];
     Ok(Region {
@@ -380,24 +432,23 @@ fn images<'a>(
     })
 }
 
-/// Level `level` of `range` of `image` cleared to `value`, read from the
-/// texel staged at device address `staged`.
-fn clear<'a>(
-    image: &'a V3dImage,
-    value: ClearValue,
-    (range, level): (&ImageRange, u32),
+/// A part of a level of an image, in texels as it is laid out: the level, its
+/// first layer, its first texel across and down, and its texels along each
+/// axis, its layers or slices the third.
+type Part = (u32, u32, [u32; 2], [u32; 3]);
+
+/// The part of `image` cleared to `value` in `aspects`, read from the texel
+/// staged at device address `staged`.
+fn clear(
+    image: &V3dImage,
+    (value, aspects): (ClearValue, Aspects),
+    (level, first, [x, y], extent): Part,
     staged: u32,
-) -> Result<Region<'a>, Loss> {
-    let desc = single(image)?;
+) -> Result<Region<'_>, Loss> {
+    let desc = image.desc();
     let bytes = image_texel(image)?;
     let texel = of_bytes(bytes)?;
-    let (words, keep) = cleared(desc.format, range.aspects, value).ok_or(Loss::Fault)?;
-    let size = level_extent(desc.extent, desc.dimension, level);
-    let slices = if desc.dimension == ImageDimension::D3 {
-        size.depth
-    } else {
-        range.layers
-    };
+    let (words, keep) = cleared(desc.format, aspects, value).ok_or(Loss::Fault)?;
     let read = (moved(texel), Aspects::COLOR);
     Ok(Region {
         from: Place::Row {
@@ -406,8 +457,8 @@ fn clear<'a>(
             pitches: [0; 3],
             read,
         },
-        to: image_place(image, (level, range.base_layer, range.layers), [0; 3], read)?,
-        extent: [size.width, size.height, slices],
+        to: image_place(image, (level, first, extent[2]), [x, y, 0], read)?,
+        extent,
         texel,
         keep,
         staged: Some(words),

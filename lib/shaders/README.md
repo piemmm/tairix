@@ -39,10 +39,14 @@ loads.
   integer format of that size, bit for bit, a 32-bit move keeping the bits
   its push names (`plans/GPU.md` GP9.7) — in `texels::SET`, each at its
   `Move::index`.
+- `draws`: what a hardware backend draws with itself — a triangle covering its
+  viewport, the fragment stage of a pipeline given none, and the one averaging
+  a pixel's four samples (`plans/GPU.md` GP9.8) — in `draws::SET`.
 - `SET`: every pass's name, the source that builds it, its committed bytes,
   and a `Sample` of it run on a known input, which `gpucheck` holds every
-  device to; `committed`: every committed module, passes and moves, with the
-  module its source builds, for `cargo xtask shaders` to hold together.
+  device to; `committed`: every committed module, passes, moves and draws,
+  with the module its source builds, for `cargo xtask shaders` to hold
+  together.
 - `GROUP` and `groups`: the square workgroup every pass runs in, and the
   dispatch that covers a grid.
 
@@ -63,9 +67,9 @@ loads.
 ## Adding a pass
 
 Write its module with its source, enter it in `SET`, commit an empty
-`spv/<name>.spv` (the set compiles its committed bytes in), then run
-`cargo xtask shaders --write`. A move is entered in `texels::SET` the same
-way.
+`spv/<name>.spv` (the set compiles its committed bytes in), then run `cargo
+xtask shaders --write`. A move is entered in `texels::SET` and a draw in
+`draws::SET` the same way.
 
 ## Tests
 
@@ -78,13 +82,14 @@ alone; the encode writing both display orders as `ChannelOrder::encode_run`
 does; the body over random windows — decorated and plain, cut and square,
 presented short, translucent, partly off the frame, their clients' pixels
 premultiplied or not — equal to `Body`, and exact at `MAX_PASS_RADIUS` with
-clients far past their cut; the shadow at either level and between them
-equal to `shadow_row`'s rows; the resample reducing, enlarging and copying
-equal to `resample_window_into`; plates, washes, rings, covered and washed
-shapes, strokes, tinted masks and rounded and toned pictures equal to the
-`Surface` calls they are; each description refused just past each bound;
-the indirect counts' check zeroing a slot past the device's and keeping one
-within; every sample changing what it is given; every move at its index,
-admitted needing exactly what it states; and every move run over seeded
-regions between texel buffers, layers and slices, carrying its region bit
-for bit, keeping what a 32-bit move keeps and touching nothing else.
+clients far past their cut; the shadow at either level and between them equal
+to `shadow_row`'s rows; the resample reducing, enlarging and copying equal to
+`resample_window_into`; plates, washes, rings, covered and washed shapes,
+strokes, tinted masks and rounded and toned pictures equal to the `Surface`
+calls they are; each description refused just past each bound; the indirect
+counts' check zeroing a slot past the device's and keeping one within; every
+sample changing what it is given; every move at its index, admitted needing
+exactly what it states; every move run over seeded regions between texel
+buffers, layers and slices, carrying its region bit for bit, keeping what a
+32-bit move keeps and touching nothing else; and each draw admitted binding
+what it states and painting its viewport alone.

@@ -4958,10 +4958,12 @@ static TESTS: &[QemuTest] = &[
     // spawn+reap of `true.app` (the full teardown path), a timed `stream_read`
     // whose bound elapses (the `top -d0` refresh park), a self-scoped
     // process-list walk, and a live sysinfod IPC round trip — then requires the
-    // final sample to equal the baseline **exactly**. On a stable soak it
-    // prints `MEMSOAK PASS baseline=… final=…` and exits 0; on any failure it
-    // prints the reason and parks forever (it never exits), so the run times
-    // out fail-loud with the numbers in the transcript. The guest audit sink
+    // final sample to equal the baseline **exactly**, and a request for more
+    // than is free to be met from what the kernel caches (`plans/SMARTRAM.md`
+    // SMART2). With both it prints `MEMSOAK PASS baseline=… final=…` and exits
+    // 0; on any failure it prints the reason and parks forever (it never
+    // exits), so the run times out fail-loud with the numbers in the
+    // transcript. The guest audit sink
     // passes on the shell's audited `exit` after the fixture's
     // (`FixtureExit`), typed only after the `MEMSOAK PASS` marker appeared. A
     // 300-second budget covers boot + bounded
@@ -9672,7 +9674,7 @@ static TESTS: &[QemuTest] = &[
         "tairix-test-timer-preempt-qemu-aarch64",
         "aarch64-unknown-none",
     ),
-    // `plans/FIX-KHEAP.md` slab tier: `tairix-test-kslab-qemu-aarch64` proves
+    // `plans/FIX-KHEAP.md` page supply: `tairix-test-kslab-qemu-aarch64` proves
     // the kernel heap's page accounting on real hardware. It builds a
     // `FrameAllocator` over a `.bss` pool,
     // installs the production `kernel/mem::FramePages` supply into the
@@ -9682,8 +9684,8 @@ static TESTS: &[QemuTest] = &[
     // page is writable end to end through the live direct map, that a drained
     // page is kept back once and reused without a draw while the next is
     // returned, that every size class round-trips aligned to its own width,
-    // and that a request above the granule still comes from the byte-granular
-    // tier. A regression in the routing, the descriptor placement, or the page
+    // and that a request past a page costs exactly the frames that hold it and
+    // gives them back at once. A regression in the routing, the descriptor placement, or the page
     // provenance reports FAILURE explicitly. Single CPU and a 60-second budget
     // match the other boot-then-do-fixed-work aarch64 tests.
     QemuTest::plain("tairix-test-kslab-qemu-aarch64", "aarch64-unknown-none"),

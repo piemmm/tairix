@@ -17,13 +17,13 @@
 //!
 //! - [`MemoryPressure`] — the kernel's *measuring* gauge. It samples a
 //!   [`FreeMemorySource`] (in production the physical frame allocator,
-//!   whose free-frame count is the authoritative "how much RAM is
-//!   left" figure) and folds the reading into a banded state machine
-//!   with hysteresis: each band is entered below one watermark and left
-//!   above a strictly higher one, so a reading that hovers on a single
-//!   threshold cannot oscillate the band. Sampling happens on the
-//!   caller's own operations (a cache consults the gauge as it works);
-//!   there is no background worker and no periodic tick.
+//!   whose frames free and promised to no one are the authoritative "how
+//!   much RAM is left" figure) and folds the reading into a banded state
+//!   machine with hysteresis: each band is entered below one watermark and
+//!   left above a strictly higher one, so a reading that hovers on a single
+//!   threshold cannot oscillate the band. Sampling happens as memory is
+//!   spent, never on a tick; a watcher is told whenever the band moves
+//!   ([`BandObserver`]).
 //! - [`ReportedPressure`] — a *receiving* gauge for a process that
 //!   cannot see physical memory at all. It holds the band the kernel
 //!   last reported and answers from that, so a userland cache obeys
@@ -169,11 +169,13 @@ impl PressureBand {
 /// A live "how much memory is left" reading the gauge samples.
 ///
 /// The production source is the kernel's physical frame allocator,
-/// which implements this trait over its free-frame count; tests inject
+/// which implements this trait over its frame counts; tests inject
 /// a controllable double. Both figures are byte counts of the same
 /// backing resource, so `free <= total` for an honest source.
 pub trait FreeMemorySource: Sync {
-    /// Bytes of the backing resource currently free.
+    /// Bytes of the backing free and promised to no one: a byte already
+    /// promised is as good as spent, and a source counting it would read
+    /// plentiful while refusing every request made of it.
     fn free_bytes(&self) -> usize;
     /// Total bytes of the backing resource.
     fn total_bytes(&self) -> usize;
@@ -378,8 +380,8 @@ pub trait BandObserver: Sync {
 }
 
 /// The banded memory-pressure gauge: one shared state machine over one
-/// [`FreeMemorySource`], sampled by its consumers on their own
-/// operations (no background worker, no tick).
+/// [`FreeMemorySource`], sampled as its consumers spend memory and never on
+/// a tick.
 ///
 /// The published band is a single atomic, so concurrent samplers never
 /// block each other; two racing samples fold the same reading to the
@@ -388,8 +390,7 @@ pub trait BandObserver: Sync {
 ///
 /// Each stored band change bumps the entered band's transition counter
 /// (a saturation-free `u64` per band), so pressure-state transitions
-/// stay observable through the internal diagnostics without any
-/// background worker or public ABI (`plans/SMARTRAM.md` SMART9).
+/// stay observable (`plans/SMARTRAM.md` SMART9).
 pub struct MemoryPressure {
     source: &'static (dyn FreeMemorySource + 'static),
     thresholds: PressureThresholds,
@@ -484,6 +485,17 @@ impl MemoryPressure {
         self.source.free_bytes()
     }
 
+    /// How many bytes a draw of `bytes` is short of what the backing can
+    /// spare above its reserve: nought where it can spare them.
+    #[must_use]
+    pub fn shortfall(&self, bytes: usize) -> usize {
+        let spare = self
+            .source
+            .free_bytes()
+            .saturating_sub(self.thresholds.reserve);
+        bytes.saturating_sub(spare)
+    }
+
     /// Byte size of the backing resource the gauge watches.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
@@ -511,19 +523,15 @@ impl MemoryPressure {
 /// One gauge reading, from which a caller admitting a **run** of entries
 /// decides every one of them without touching the gauge's source again.
 ///
-/// A cache that retains many entries per operation — a block cache
-/// holding each device block of one coalesced read, a write journal
-/// recording each block of one write — asked the gauge per *entry*
-/// before this existed. In the kernel that reading is the physical
-/// frame allocator, so a 64-block admission took the global
-/// frame-allocator lock 128 times to answer a question whose answer
-/// cannot change between two entries of the same operation.
+/// For a cache that retains many entries per operation — a block cache
+/// holding each page of one coalesced read, a write journal recording each
+/// block of one write. In the kernel the reading is the physical frame
+/// allocator, behind a global lock an entry apiece would take.
 ///
-/// The allowance is also the *stricter* answer. Admitted bytes come
-/// from the kernel heap's existing slack, so the free reading does not
-/// fall as entries are admitted: re-asking per entry returns the same
-/// verdict every time and lets a run admit many multiples of the
-/// headroom the first answer covered. Drawing each entry's cost down
+/// The allowance is also the *stricter* answer. An entry may come out of
+/// room the kernel heap already has, which leaves the free reading where it
+/// was, so re-asking per entry could admit many multiples of the headroom
+/// the first answer covered. Drawing each entry's cost down
 /// from one headroom is what makes the reserve floor bound the *run*.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct GrowthAllowance {
@@ -906,14 +914,26 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_is_short_of_what_lies_above_the_reserve() {
+        let t = PressureThresholds::from_total(TOTAL);
+        let (source, pressure) = gauge(t.reserve + 8192);
+        assert_eq!(pressure.shortfall(0), 0);
+        assert_eq!(pressure.shortfall(8192), 0, "all that can be spared");
+        assert_eq!(pressure.shortfall(8193), 1);
+        assert_eq!(pressure.shortfall(usize::MAX), usize::MAX - 8192);
+        // Nothing can be spared at the reserve or below it.
+        for free in [t.reserve, t.reserve / 2, 0] {
+            set_free(source, free);
+            assert_eq!(pressure.shortfall(0), 0);
+            assert_eq!(pressure.shortfall(4096), 4096, "{free} free");
+        }
+    }
+
+    #[test]
     fn one_allowance_bounds_a_whole_run_of_admissions() {
-        // The block cache admits every device block of one coalesced
-        // read from one reading. Asking the gauge per block returned the
-        // same verdict every time (admitted bytes come from heap slack,
-        // so the free reading does not move), which let a run admit many
-        // multiples of the headroom the first answer covered. Drawing
-        // each block down from one allowance is what makes the reserve
-        // floor bound the run.
+        // The gauge's source stands still here, as it does for entries that
+        // come out of room the heap already has: asked per entry, it would
+        // admit them for ever.
         let t = PressureThresholds::from_total(TOTAL);
         let free = t.enter[0] + 4096;
         let (_, pressure) = gauge(free);

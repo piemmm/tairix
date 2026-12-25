@@ -49,6 +49,8 @@
 #define TAIRIX_LOG_FIELD_KEY_MAX ((uintptr_t)32u)
 /* Maximum encoded field-value length, in bytes (tag + payload). */
 #define TAIRIX_LOG_FIELD_VALUE_MAX ((uintptr_t)256u)
+/* Maximum length of a STR field's text, in bytes. */
+#define TAIRIX_LOG_FIELD_TEXT_MAX ((uintptr_t)253u)
 /* Byte budget for all of a record's encoded fields together: a
  * record whose fields exceed it is refused even when it is within
  * TAIRIX_LOG_FIELDS_MAX. */
