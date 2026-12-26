@@ -4,9 +4,66 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
-use tairix_gpu::{Blend, BlendFactor, BlendOp, Format, Rect};
+use tairix_gpu::{Blend, BlendFactor, BlendOp, ColourMask, CompareOp, Format, Rect};
 use tairix_spirv::Component;
+
+use super::picture::{Picture, Subject};
+
+/// The one of `pictures` that is `of` something.
+pub(super) fn found(pictures: &[Picture], of: Subject) -> &Picture {
+    let picture = pictures.iter().find(|picture| picture.of == of);
+    picture.unwrap_or_else(|| panic!("no {of}"))
+}
+
+/// Hold `picture` to `bytes`, those the rules leave of it.
+pub(super) fn hold(picture: &Picture, bytes: Vec<u8>) {
+    assert_eq!(bytes.len(), picture.bytes.len(), "{}", picture.of);
+    let rules = Picture {
+        bytes,
+        ..picture.clone()
+    };
+    assert_eq!(picture.differing(&rules), None, "{}", picture.of);
+}
+
+/// Every two of `all` that differ: one asked for, and one read in its place.
+pub(super) fn swapped<T: Copy + PartialEq>(all: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
+    all.iter().flat_map(move |&asked| {
+        let others = all.iter().filter(move |&&read| read != asked);
+        others.map(move |&read| (asked, read))
+    })
+}
+
+/// `field` as a device reading one thing for another reads it.
+pub(super) fn read_as<T: PartialEq>(field: &mut T, (asked, read): (T, T)) {
+    if *field == asked {
+        *field = read;
+    }
+}
+
+/// Whether `compare` passes a value that is `than` the one held.
+pub(super) fn passes(compare: CompareOp, than: Ordering) -> bool {
+    match compare {
+        CompareOp::Never => false,
+        CompareOp::Less => than.is_lt(),
+        CompareOp::Equal => than.is_eq(),
+        CompareOp::LessOrEqual => than.is_le(),
+        CompareOp::Greater => than.is_gt(),
+        CompareOp::NotEqual => than.is_ne(),
+        CompareOp::GreaterOrEqual => than.is_ge(),
+        CompareOp::Always => true,
+    }
+}
+
+/// The whole number below `value`, which a device finding it a little otherwise
+/// finds too: it is within a twentieth of none, but for how it rounds here.
+pub(super) fn floor(value: f32) -> f32 {
+    let floor = value.floor();
+    let past = value - floor;
+    assert!((0.049..=0.951).contains(&past), "{value} is near one");
+    floor
+}
 
 /// The four standard sample positions of a pixel.
 pub(super) const STANDARD: [(f32, f32); 4] = [
@@ -47,6 +104,11 @@ pub(super) fn covered(side: u16, rect: [f32; 4], into: (f32, f32)) -> Vec<(u16, 
 pub(super) fn inside(area: Rect, (x, y): (u16, u16)) -> bool {
     let (x, y) = (u32::from(x), u32::from(y));
     (area.x..area.x + area.width).contains(&x) && (area.y..area.y + area.height).contains(&y)
+}
+
+/// Where a pixel of a square of `side` lies among all of them, row by row.
+pub(super) fn index(side: u16, (x, y): (u16, u16)) -> usize {
+    usize::from(y) * usize::from(side) + usize::from(x)
 }
 
 /// Every pixel of a square of `side`, row by row.
@@ -159,6 +221,12 @@ pub(super) fn texel(format: Format, value: [f32; 4]) -> Vec<u8> {
     word.to_le_bytes()[..at as usize / 8].to_vec()
 }
 
+/// The whole number `value`, from nought, is.
+pub(super) fn number(value: f32) -> u32 {
+    let found = (0..u16::MAX).find(|&at| f32::from(at).to_bits() == value.to_bits());
+    found.expect("a small whole number").into()
+}
+
 /// The word a channel of `component` holding `value` is read as.
 pub(super) fn word(component: Component, value: f32) -> u32 {
     if component == Component::Float {
@@ -178,6 +246,17 @@ fn whole(component: Component, value: f32) -> u32 {
     let number = if value < 0.0 { -number } else { number };
     assert!(component == Component::Sint || number >= 0);
     number.cast_unsigned()
+}
+
+/// `value`'s channels `mask` names, over the rest of `held`.
+pub(super) fn masked(mask: ColourMask, value: [f32; 4], held: [f32; 4]) -> [f32; 4] {
+    core::array::from_fn(|channel| {
+        if mask.bits() >> channel & 1 != 0 {
+            value[channel]
+        } else {
+            held[channel]
+        }
+    })
 }
 
 /// What a blend might be misread to do.

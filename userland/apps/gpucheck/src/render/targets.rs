@@ -30,10 +30,11 @@ use tairix_spirv::Component;
 use super::picture::{Picture, Subject};
 use super::small::{
     apart, asked, attach, covering, every, everywhere, part, picked, place, whole, Layer, Of,
-    Reading, Work, FIRSTS, LAYER, PLACES, SIDE,
+    Reading, Through, Work, FIRSTS, LAYER, PLACES, PLAINLY, SIDE,
 };
 use super::{
-    attached, face, painting, square, target, Held, Instance, Shades, ADDING, COLOUR, SQUARE,
+    attached, cleared, face, nearer, painting, square, target, Held, Instance, Shades, ADDING,
+    COLOUR, FARTHEST, SQUARE,
 };
 
 /// The most targets drawn into at once.
@@ -395,8 +396,13 @@ impl<'w> Painter<'w> {
             area: everywhere(),
         };
         let mut commands = self.work.context.command_buffer();
-        let read = (&self.instances, SQUARE, self.kind.constant());
-        self.work.lay(&mut commands, &pass, read, &layers)?;
+        let through = Through {
+            constant: self.kind.constant(),
+            ..PLAINLY
+        };
+        let layers = layers.into_iter().map(|layer| (layer, through));
+        self.work
+            .lay(&mut commands, &pass, (&self.instances, SQUARE), layers)?;
         self.work.run(&commands)
     }
 
@@ -465,12 +471,7 @@ impl<'w> Tester<'w> {
             let face = face(compare, (StencilOp::Keep, pass, StencilOp::Keep));
             stencilled.then_some([face; 2])
         };
-        let nearer = DepthStencilState {
-            format,
-            depth_compare: CompareOp::Less,
-            depth_write: true,
-            stencil: None,
-        };
+        let nearer = nearer(format);
         let counted = DepthStencilState {
             stencil: stencil(CompareOp::Always, StencilOp::IncrementAndClamp),
             ..nearer
@@ -493,22 +494,18 @@ impl<'w> Tester<'w> {
         let last = drawn(behind, every(samples))?;
         let first: Vec<Layer<'_>> = first.iter().zip(layers(NEARER, LAYER)).collect();
         let [ground, _] = grounds(Component::Float).map(Load::Clear);
-        let cleared = |depth| Load::Clear(ClearValue::DepthStencil { depth, stencil: 0 });
         let kept = (Load::Keep, Load::Keep);
         let mut commands = work.context.command_buffer();
         for (load, (depth_load, stencil_load), area, layers) in [
             (
                 ground,
-                (
-                    cleared(1.0),
-                    if stencilled { cleared(1.0) } else { Load::Keep },
-                ),
+                (FARTHEST, if stencilled { FARTHEST } else { Load::Keep }),
                 everywhere(),
                 &first[..],
             ),
             (
                 Load::Keep,
-                (cleared(0.5), Load::Keep),
+                (cleared(0.5, 0), Load::Keep),
                 part(samples),
                 &[(&second, NEARER..BEHIND)],
             ),

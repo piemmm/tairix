@@ -15,8 +15,11 @@
 //! alone, the only values every device converts to it alike, and the samples
 //! averaged into a float, whose sums of these are exact. Before the last draw,
 //! the same is asked of pictures many tiles across (`wide`), of a target and a
-//! depth of every format the device states (`targets`), and of what else a
-//! fragment stage does (`stages`).
+//! depth of every format the device states (`targets`), of every level of a
+//! chain drawn into (`levels`), of what else a fragment stage does (`stages`),
+//! of what a draw goes through beside its programs (`states`), of each shape
+//! its corners make (`shapes`), of what its programs are given and keep
+//! (`programs`), and of what they sample (`samples`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -40,11 +43,16 @@ use tairix_spirv::{Admitted, Arg, BuildError, Builder, Component, Function, Id, 
 use super::images::{packed, placed, read_back, whole_view};
 use super::{buffer, bytes_of, family, family_where, states_uses, submit, Rendered};
 
+mod levels;
 pub(crate) mod picture;
+mod programs;
 #[cfg(test)]
 mod rules;
+mod samples;
+mod shapes;
 mod small;
 mod stages;
+mod states;
 mod targets;
 pub(crate) mod wide;
 
@@ -182,6 +190,7 @@ const FAN_BASE: i32 = 18;
 
 /// What one instance draws: a rectangle's corner and extent in pixels, an
 /// extent below zero mirroring it; its colour; and its depth.
+#[derive(Clone, Copy, Debug)]
 struct Instance {
     rect: [f32; 4],
     colour: [f32; 4],
@@ -280,28 +289,21 @@ const FIRST_INSTANCE: u32 = 12;
 /// its depth, padded to whole vectors.
 const INSTANCE_WORDS: usize = 12;
 
-const CORNER_ATTRIBUTES: [VertexAttribute; 1] = [VertexAttribute {
-    location: 0,
-    format: Format::Rg32Float,
-    offset: 0,
-}];
+/// What a vertex reads at `location`: `format`, `offset` bytes into its element.
+const fn attribute(location: u32, format: Format, offset: u32) -> VertexAttribute {
+    VertexAttribute {
+        location,
+        format,
+        offset,
+    }
+}
+
+const CORNER_ATTRIBUTES: [VertexAttribute; 1] = [attribute(0, Format::Rg32Float, 0)];
 
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 3] = [
-    VertexAttribute {
-        location: 1,
-        format: Format::Rgba32Float,
-        offset: 0,
-    },
-    VertexAttribute {
-        location: 2,
-        format: Format::Rgba32Float,
-        offset: 16,
-    },
-    VertexAttribute {
-        location: 3,
-        format: Format::R32Float,
-        offset: 32,
-    },
+    attribute(1, Format::Rgba32Float, 0),
+    attribute(2, Format::Rgba32Float, 16),
+    attribute(3, Format::R32Float, 32),
 ];
 
 /// The bytes from one instance's element to the next.
@@ -339,20 +341,27 @@ const fn face(
     }
 }
 
-/// The nearer fragment wins and records its depth, its stencil as `stencil`
-/// sets for both faces.
-const fn nearer(stencil: StencilFaceState) -> DepthStencilState {
+/// The nearer fragment wins and records its depth of `format`.
+const fn nearer(format: Format) -> DepthStencilState {
     DepthStencilState {
-        format: DEPTH_STENCIL,
+        format,
         depth_compare: CompareOp::Less,
         depth_write: true,
+        stencil: None,
+    }
+}
+
+/// The same, its stencil as `stencil` sets for both faces.
+const fn stencilled(stencil: StencilFaceState) -> DepthStencilState {
+    DepthStencilState {
         stencil: Some([stencil; 2]),
+        ..nearer(DEPTH_STENCIL)
     }
 }
 
 /// The first draw's: every fragment stamps the stencil, and one behind
 /// what is held counts up instead.
-const STAMPING: Option<DepthStencilState> = Some(nearer(face(
+const STAMPING: Option<DepthStencilState> = Some(stencilled(face(
     CompareOp::Always,
     (
         StencilOp::Keep,
@@ -363,7 +372,7 @@ const STAMPING: Option<DepthStencilState> = Some(nearer(face(
 
 /// The indexed strip's: drawn only where the stencil holds the reference,
 /// counting it up, and inverting it where it does not.
-const STENCILLED: Option<DepthStencilState> = Some(nearer(face(
+const STENCILLED: Option<DepthStencilState> = Some(stencilled(face(
     CompareOp::Equal,
     (
         StencilOp::Invert,
@@ -374,11 +383,18 @@ const STENCILLED: Option<DepthStencilState> = Some(nearer(face(
 
 /// The first indirect draw's: no test, and nothing written.
 const UNTESTED: Option<DepthStencilState> = Some(DepthStencilState {
-    format: DEPTH_STENCIL,
     depth_compare: CompareOp::Always,
     depth_write: false,
-    stencil: None,
+    ..nearer(DEPTH_STENCIL)
 });
+
+/// A depth and a stencil cleared.
+const fn cleared(depth: f32, stencil: u8) -> Load {
+    Load::Clear(ClearValue::DepthStencil { depth, stencil })
+}
+
+/// The same, to the farthest depth and nought.
+const FARTHEST: Load = cleared(1.0, 0);
 
 pub(crate) const fn target(
     format: Format,
@@ -465,75 +481,127 @@ pub(crate) fn built_in(
     Ok(variable)
 }
 
+/// Part `at` of `of`, a vector of `ty`s.
+fn part(f: &mut Function<'_>, ty: Id, of: Id, at: u32) -> Result<Id, BuildError> {
+    f.op_args(Op::COMPOSITE_EXTRACT, ty, &[Arg::Id(of), Arg::Word(at)])
+}
+
+/// The inputs of a vertex stage: a corner, and its instance's rectangle, colour
+/// and depth.
+struct Inputs([Id; 4]);
+
+/// What such a stage is given: how far along its rectangle and down it a vertex
+/// lies, the pixel that is, and its instance's colour and depth.
+struct Given {
+    along: Id,
+    down: Id,
+    pixel: [Id; 2],
+    colour: Id,
+    depth: Id,
+}
+
+impl Inputs {
+    fn new(b: &mut Builder) -> Result<Self, BuildError> {
+        let float = b.float(32)?;
+        let (v2, v4) = (b.vector(float, 2)?, b.vector(float, 4)?);
+        let mut inputs = [v2, v4, v4, float];
+        for (location, input) in (0..).zip(&mut inputs) {
+            *input = located(b, (StorageClass::INPUT, *input), location)?;
+        }
+        Ok(Self(inputs))
+    }
+
+    fn read(&self, f: &mut Function<'_>) -> Result<Given, BuildError> {
+        let b = f.module();
+        let float = b.float(32)?;
+        let (v2, v4) = (b.vector(float, 2)?, b.vector(float, 4)?);
+        let [corner, rect, colour, depth] = self.0;
+        let corner = f.op(Op::LOAD, v2, &[corner])?;
+        let rect = f.op(Op::LOAD, v4, &[rect])?;
+        let [along, down] = [part(f, float, corner, 0)?, part(f, float, corner, 1)?];
+        let mut pixel = [along, down];
+        for (axis, to) in (0..).zip(&mut pixel) {
+            let (from, extent) = (part(f, float, rect, axis)?, part(f, float, rect, axis + 2)?);
+            let across = f.op(Op::F_MUL, float, &[*to, extent])?;
+            *to = f.op(Op::F_ADD, float, &[from, across])?;
+        }
+        Ok(Given {
+            along,
+            down,
+            pixel,
+            colour: f.op(Op::LOAD, v4, &[colour])?,
+            depth: f.op(Op::LOAD, float, &[depth])?,
+        })
+    }
+}
+
+/// The place in clip space of `pixel` of a viewport `viewed` pixels square,
+/// `depth` deep and, where it says how far, `away` from the eye.
+fn in_clip_space(
+    f: &mut Function<'_>,
+    (viewed, pixel): (u16, [Id; 2]),
+    (depth, away): (Id, Option<Id>),
+) -> Result<Id, BuildError> {
+    let b = f.module();
+    let float = b.float(32)?;
+    let v4 = b.vector(float, 4)?;
+    let (scale, one) = (b.real(2.0 / f32::from(viewed))?, b.real(1.0)?);
+    let mut place = [pixel[0], pixel[1], depth, one];
+    for axis in &mut place[..2] {
+        let scaled = f.op(Op::F_MUL, float, &[*axis, scale])?;
+        *axis = f.op(Op::F_SUB, float, &[scaled, one])?;
+    }
+    if let Some(away) = away {
+        for axis in &mut place[..3] {
+            *axis = f.op(Op::F_MUL, float, &[*axis, away])?;
+        }
+        place[3] = away;
+    }
+    f.op(Op::COMPOSITE_CONSTRUCT, v4, &place)
+}
+
+/// `stage`'s module in `context`.
+fn module(context: &Context, stage: Result<Admitted, BuildError>) -> Result<ShaderModule, Error> {
+    context.create_shader_module(stage.map_err(|_| Error::Malformed)?)
+}
+
 /// The vertex stage: each corner scaled by its instance's rectangle, from
 /// pixels of a viewport `viewed` square into clip space at the instance's
-/// depth, its instance's colour and index passed on; a point it draws no
-/// size for is a pixel wide.
-fn vertex(viewed: u16) -> Result<Admitted, BuildError> {
+/// depth, or, where `sloped`, as much deeper along it as its alpha; its
+/// instance's colour and index passed on; a point it draws no size for is a
+/// pixel wide.
+fn vertex(viewed: u16, sloped: bool) -> Result<Admitted, BuildError> {
     let mut b = Builder::new(Version::OLDEST, 0)?;
     b.capability(Capability::SHADER)?;
     let (float, uint, int) = (b.float(32)?, b.int(32, false)?, b.int(32, true)?);
-    let (v2, v4) = (b.vector(float, 2)?, b.vector(float, 4)?);
-    let corner = located(&mut b, (StorageClass::INPUT, v2), 0)?;
-    let rect = located(&mut b, (StorageClass::INPUT, v4), 1)?;
-    let colour = located(&mut b, (StorageClass::INPUT, v4), 2)?;
-    let depth = located(&mut b, (StorageClass::INPUT, float), 3)?;
+    let v4 = b.vector(float, 4)?;
+    let inputs = Inputs::new(&mut b)?;
     let instance = built_in(&mut b, (StorageClass::INPUT, int), BuiltIn::INSTANCE_INDEX)?;
     let position = built_in(&mut b, (StorageClass::OUTPUT, v4), BuiltIn::POSITION)?;
     let passed_colour = flat(&mut b, (StorageClass::OUTPUT, v4), 0)?;
     let passed_instance = flat(&mut b, (StorageClass::OUTPUT, uint), 1)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
-        let at = f.op(Op::LOAD, v2, &[corner])?;
-        let rectangle = f.op(Op::LOAD, v4, &[rect])?;
-        let half = |f: &mut Function<'_>, first: u32| {
-            f.op_args(
-                Op::VECTOR_SHUFFLE,
-                v2,
-                &[
-                    Arg::Id(rectangle),
-                    Arg::Id(rectangle),
-                    Arg::Word(first),
-                    Arg::Word(first + 1),
-                ],
-            )
-        };
-        let (origin, extent) = (half(f, 0)?, half(f, 2)?);
-        let across = f.op(Op::F_MUL, v2, &[at, extent])?;
-        let pixel = f.op(Op::F_ADD, v2, &[origin, across])?;
-        let scale = f.module().real(2.0 / f32::from(viewed))?;
-        let one = f.module().real(1.0)?;
-        let scaled = f.op(Op::VECTOR_TIMES_SCALAR, v2, &[pixel, scale])?;
-        let centred = |f: &mut Function<'_>, word: u32| {
-            let value = f.op_args(
-                Op::COMPOSITE_EXTRACT,
-                float,
-                &[Arg::Id(scaled), Arg::Word(word)],
-            )?;
-            f.op(Op::F_SUB, float, &[value, one])
-        };
-        let (x, y) = (centred(f, 0)?, centred(f, 1)?);
-        let z = f.op(Op::LOAD, float, &[depth])?;
-        let placed = f.op(Op::COMPOSITE_CONSTRUCT, v4, &[x, y, z, one])?;
-        f.emit(Op::STORE, &[position, placed])?;
-        let shade = f.op(Op::LOAD, v4, &[colour])?;
-        f.emit(Op::STORE, &[passed_colour, shade])?;
+        let given = inputs.read(f)?;
+        let mut depth = given.depth;
+        if sloped {
+            let alpha = part(f, float, given.colour, 3)?;
+            let deeper = f.op(Op::F_MUL, float, &[given.along, alpha])?;
+            depth = f.op(Op::F_ADD, float, &[depth, deeper])?;
+        }
+        let place = in_clip_space(f, (viewed, given.pixel), (depth, None))?;
+        f.emit(Op::STORE, &[position, place])?;
+        f.emit(Op::STORE, &[passed_colour, given.colour])?;
         let index = f.op(Op::LOAD, int, &[instance])?;
         let unsigned = f.op(Op::BITCAST, uint, &[index])?;
         f.emit(Op::STORE, &[passed_instance, unsigned])?;
         f.emit(Op::RETURN, &[])
     })?;
     let interface = [
-        corner,
-        rect,
-        colour,
-        depth,
-        instance,
-        position,
-        passed_colour,
-        passed_instance,
+        &inputs.0[..],
+        &[instance, position, passed_colour, passed_instance],
     ];
-    b.entry_point(ExecutionModel::VERTEX, main, "main", &interface)?;
+    b.entry_point(ExecutionModel::VERTEX, main, "main", &interface.concat())?;
     b.finish()
 }
 
@@ -632,8 +700,7 @@ fn painting(
         b.finish()
     };
     let targets = u32::try_from(targets).map_err(|_| Error::TooMany)?;
-    let admitted = written(targets).map_err(|_: BuildError| Error::Malformed)?;
-    context.create_shader_module(admitted)
+    module(context, written(targets))
 }
 
 /// The work's pipeline layout, binding nothing, and its stages' modules.
@@ -655,13 +722,18 @@ enum Shades<'a> {
     Own(&'a ShaderModule),
     /// A vertex stage of the caller's own, and a fragment stage.
     Both(&'a ShaderModule, &'a ShaderModule),
+    /// None: depths alone are drawn.
+    Nothing,
 }
 
-/// What a pipeline varies: its stages, what its vertices make and whether a
-/// strip or fan restarts, its depth and stencil, its targets, its samples, and
-/// how it is rasterised.
+/// What a pipeline varies: its stages, its layout where they bind anything, the
+/// buffers its vertices read, what they make and whether a strip or fan
+/// restarts, its depth and stencil, its targets, its samples, and how it is
+/// rasterised.
 struct Fixed<'a> {
     shades: Shades<'a>,
+    layout: Option<&'a PipelineLayout>,
+    vertex_buffers: &'a [VertexBuffer<'a>],
     topology: Topology,
     restart: bool,
     depth_stencil: Option<DepthStencilState>,
@@ -679,12 +751,20 @@ const CULLED: Rasterization = Rasterization {
     line_width: 1.0,
 };
 
-impl Fixed<'static> {
+/// The same, neither face culled.
+const UNCULLED: Rasterization = Rasterization {
+    cull: CullMode::None,
+    ..CULLED
+};
+
+impl<'a> Fixed<'a> {
     /// A pipeline of one sample drawing `topology` without restarts into
     /// `targets` alone, untagged.
-    const fn plain(topology: Topology, targets: &'static [ColourTarget]) -> Self {
+    const fn plain(topology: Topology, targets: &'a [ColourTarget]) -> Self {
         Self {
             shades: Shades::Colour,
+            layout: None,
+            vertex_buffers: &VERTEX_BUFFERS,
             topology,
             restart: false,
             depth_stencil: None,
@@ -698,14 +778,11 @@ impl Fixed<'static> {
 impl Programs {
     /// The programs drawing through a viewport `viewed` pixels square.
     fn new(context: &Context, viewed: u16) -> Result<Self, Error> {
-        let module = |admitted: Result<Admitted, BuildError>| {
-            context.create_shader_module(admitted.map_err(|_| Error::Malformed)?)
-        };
         Ok(Self {
             layout: context.create_pipeline_layout(&[], PushConstants::NONE)?,
-            vertex: module(vertex(viewed))?,
-            tagged: module(fragment(Some(viewed)))?,
-            untagged: module(fragment(None))?,
+            vertex: module(context, vertex(viewed, false))?,
+            tagged: module(context, fragment(Some(viewed)))?,
+            untagged: module(context, fragment(None))?,
         })
     }
 
@@ -717,16 +794,17 @@ impl Programs {
             specialization: &[],
         };
         let (vertex, fragment) = match fixed.shades {
-            Shades::Colour => (&self.vertex, &self.untagged),
-            Shades::Tagged => (&self.vertex, &self.tagged),
-            Shades::Own(fragment) => (&self.vertex, fragment),
-            Shades::Both(vertex, fragment) => (vertex, fragment),
+            Shades::Colour => (&self.vertex, Some(&self.untagged)),
+            Shades::Tagged => (&self.vertex, Some(&self.tagged)),
+            Shades::Own(fragment) => (&self.vertex, Some(fragment)),
+            Shades::Both(vertex, fragment) => (vertex, Some(fragment)),
+            Shades::Nothing => (&self.vertex, None),
         };
         context.create_render_pipeline(&RenderPipelineDesc {
-            layout: &self.layout,
+            layout: fixed.layout.unwrap_or(&self.layout),
             vertex: stage(vertex),
-            fragment: Some(stage(fragment)),
-            vertex_buffers: &VERTEX_BUFFERS,
+            fragment: fragment.map(stage),
+            vertex_buffers: fixed.vertex_buffers,
             topology: fixed.topology,
             primitive_restart: fixed.restart,
             rasterization: fixed.rasterization,
@@ -848,14 +926,23 @@ fn square(
     (format, side, samples): (Format, u16, u32),
     usage: ImageUsage,
 ) -> Result<Target, Error> {
+    oblong(context, (format, [side; 2], samples), usage)
+}
+
+/// The same of `width` texels by `height`.
+fn oblong(
+    context: &Context,
+    (format, [width, height], samples): (Format, [u16; 2], u32),
+    usage: ImageUsage,
+) -> Result<Target, Error> {
     let (memory, image) = placed(
         context,
         &ImageDesc {
             dimension: ImageDimension::D2,
             format,
             extent: Extent3d {
-                width: u32::from(side),
-                height: u32::from(side),
+                width: u32::from(width),
+                height: u32::from(height),
                 depth: 1,
             },
             mip_levels: 1,
@@ -934,6 +1021,19 @@ fn plane(aspect: Aspects, side: u16, per_texel: u32) -> [BufferImageCopy; 1] {
     [packed(0, (aspect, 0, 1), (u32::from(side), per_texel))]
 }
 
+/// Every picture called by a name of its own, in the order the work leaves them:
+/// each made only where the device states all it takes.
+pub(crate) fn named() -> impl Iterator<Item = &'static str> {
+    wide::PICTURES
+        .into_iter()
+        .chain([stages::POINTS, stages::VARYINGS])
+        .chain(states::PICTURES)
+        .chain(shapes::PICTURES)
+        .chain(programs::PICTURES)
+        .chain(levels::PICTURES)
+        .chain(samples::PICTURES)
+}
+
 /// What the render work leaves on `device`, through host-visible memory of
 /// type `near`; `None` where the device draws nothing or states not every
 /// use it makes of its formats.
@@ -962,6 +1062,11 @@ pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Rendered>, Error
     let small = small::Work::new(device, &context, queues, &sources.corners.1)?;
     pictures.extend(targets::pictures(&small)?);
     pictures.extend(stages::pictures(&small)?);
+    pictures.extend(states::pictures(&small)?);
+    pictures.extend(shapes::pictures(&small)?);
+    pictures.extend(programs::pictures(&small)?);
+    pictures.extend(levels::pictures(&small)?);
+    pictures.extend(samples::pictures(&small)?);
     // Last, since a device stating no first instances loses the context.
     let first_instance = first_instance(&context, queues, &programs, &sources)?;
     Ok(Some(Rendered {
@@ -1070,12 +1175,9 @@ impl Pipelines {
         let make = |fixed: Fixed<'_>| programs.pipeline(context, &fixed);
         let tagged = |depth_stencil, targets: &'static [ColourTarget], restart| Fixed {
             shades: Shades::Tagged,
-            topology: Topology::TriangleStrip,
             restart,
             depth_stencil,
-            targets,
-            multisample: ONE_SAMPLE,
-            rasterization: CULLED,
+            ..Fixed::plain(Topology::TriangleStrip, targets)
         };
         Ok(Self {
             stamping: make(tagged(STAMPING, &TAGGED, false))?,
@@ -1121,10 +1223,6 @@ fn first_pass(
     let whole = everywhere();
     let (from_start, from_indirect) = (sources.bound(0), sources.bound(INDIRECT_INSTANCE));
     let restarted = restarted()?;
-    let cleared = Load::Clear(ClearValue::DepthStencil {
-        depth: 1.0,
-        stencil: 0,
-    });
     commands.render_pass(
         &Pass {
             colour: &[
@@ -1141,8 +1239,8 @@ fn first_pass(
             ],
             depth_stencil: Some(DepthStencilAttachment {
                 view: &attachments.depth_stencil.view,
-                depth_load: cleared,
-                stencil_load: cleared,
+                depth_load: FARTHEST,
+                stencil_load: FARTHEST,
             }),
             area: rect(u32::from(SIDE), u32::from(SIDE) - 1),
         },

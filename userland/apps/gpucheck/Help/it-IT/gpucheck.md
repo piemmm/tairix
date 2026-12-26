@@ -39,7 +39,10 @@ pixel in uno solo.
 Disegna in un'immagine di ogni tipo in cui la GPU può disegnare,
 fondendo i colori oltre ciò che ciascun tipo può contenere, e verifica
 le altre cose che un programma di disegno può fare: tralasciare dei
-pixel, impostarne la profondità o coprirne solo una parte.
+pixel, impostarne la profondità o coprirne solo una parte. Prova ogni tipo
+di forma e diversi spessori di linea, ogni regola con cui un disegno può
+nascondere, fondere o collocare ciò che disegna, e ogni modo in cui un
+programma di disegno può leggere dati e immagini.
 Disegna anche a partire da un elenco in memoria che
 nomina la prima copia di una forma da disegnare, e una GPU che non può
 farlo deve rispondere abbandonando il disegno. Dopodiché a una GPU che

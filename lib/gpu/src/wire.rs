@@ -342,9 +342,8 @@ pub(crate) use wire_flags;
 
 wire_enum!(Loss {
     Overran = 0,
-    Reset = 1,
-    Fault = 2,
-    OutOfMemory = 3,
+    Fault = 1,
+    OutOfMemory = 2,
 });
 
 /// The code a refusal crosses as, and the detail its reply's body carries.

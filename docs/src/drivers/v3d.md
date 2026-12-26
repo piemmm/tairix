@@ -73,9 +73,9 @@ texel and through storage texel buffers, naming its format or none, where the
 compiler writes its storage format; and read through uniform texel buffers but
 for sRGB and a shared exponent. Images take 4096 texels an axis and 2048
 layers, texel buffers 2<sup>28</sup> − 1 texels and a storage image an
-allocation; samplers average up to 16 places anisotropically and are biased up
-to 14 levels, their weights taken to eight bits of a texel and of a level, as
-Mesa's `v3dv` states.
+allocation; samplers wrap every way the seam names, average up to 16 places
+anisotropically and are biased up to 14 levels, their weights taken to eight
+bits of a texel and of a level, as Mesa's `v3dv` states.
 
 It renders to the formats a tile holds (`target`), of one sample or four: a
 colour of 8-bit normalised, sRGB, ten-bit, eleven-bit float, half-float,
@@ -603,7 +603,9 @@ channel its targets have none of.
 - **Fragments** (`compile::fragment`). The program loads its varyings as it
   starts, one a word, in the order its vertex stage is told to give them, each
   interpolated by the W at its pixel's centre or centroid, without one, or
-  flat. Where it takes a derivative, a sample's own level or a level's query
+  flat. A point's place on its square comes ahead of them, its row counted up
+  from the lower edge, so the program takes that from one. Where it takes a
+  derivative, a sample's own level or a level's query
   (`FragmentForm::quads`), its quads' helper lanes load, sample and branch
   with the covered ones, and store nothing; elsewhere nothing is loaded for
   them. Its samples are tested before it runs where nothing it does could
@@ -1216,9 +1218,12 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   `Depth24PlusStencil8`'s within a step — and compared through its depth type
   with the reference carried into that type's reading, and filtered samples
   within the eight bits of a texel and a level the V3D states (GP9.7.6); and
-  what is drawn: pictures many tiles wide, a target and a depth of every format,
-  and what else a fragment stage does (GP9.8.6). QEMU has no V3D, so the
-  Pi run is the driver's acceptance (`plans/GPU.md` MG4).
+  what is drawn: pictures many tiles wide, a target and a depth of every format
+  and every level of a chain, each test, stencil rule, blend factor, viewport,
+  shape and line width, triangles cut behind the eye, vertices of every format,
+  64 numbers between stages, programs that spill, fragments that store, every
+  way a draw samples, and what else a fragment stage does (GP9.8.6). QEMU has
+  no V3D, so the Pi run is the driver's acceptance (`plans/GPU.md` MG4).
 
 The crate carries no `unsafe`. Its engine and backend share their work under
 `lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake

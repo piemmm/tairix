@@ -40,13 +40,9 @@ OpDecorate %words ArrayStride 4
 %buf = OpVariable %block_ptr StorageBuffer
 "#;
 
-/// The readings a submission takes besides its work's: one to start it,
-/// and one to reset the engine it overran.
-const OVERRUN_READINGS: u64 = 2;
-
-/// The readings a completed submission takes besides its work's: one to
-/// start it.
-const DONE_READINGS: u64 = 1;
+/// The readings a submission takes besides its work's: one, its time counted
+/// from it.
+const START_READINGS: u64 = 1;
 
 /// Submit one workgroup of `rig` while the clock steps `step` nanoseconds
 /// a reading, past the submission's one-second deadline at the reading
@@ -91,7 +87,7 @@ fn a_module_looping_forever_through_empty_blocks_stops_at_the_first_check_past_i
         // The checks read 0.3, 0.6, 0.9 and then 1.2 seconds.
         let (state, readings) = timed(&clock, &context, &rig, 300 * MILLISECOND);
         assert_eq!(state, Err(Error::Lost(Loss::Overran)), "in\n{body}");
-        assert_eq!(readings, OVERRUN_READINGS + 4, "in\n{body}");
+        assert_eq!(readings, START_READINGS + 4, "in\n{body}");
     }
 }
 
@@ -119,7 +115,7 @@ fn a_huge_straight_line_block_reads_the_clock_at_each_fixed_amount_of_its_work()
     assert_eq!(state, Ok(()));
     assert_eq!(
         readings,
-        DONE_READINGS + 2,
+        START_READINGS + 2,
         "a reading at each check's worth of work, and no more"
     );
     let expected: alloc::vec::Vec<u32> = (0..64).map(|lane| lane + added).collect();
@@ -128,7 +124,7 @@ fn a_huge_straight_line_block_reads_the_clock_at_each_fixed_amount_of_its_work()
     // The second check reads 1.2 seconds, in the block's middle.
     let (state, readings) = timed(&clock, &context, &rig, 600 * MILLISECOND);
     assert_eq!(state, Err(Error::Lost(Loss::Overran)));
-    assert_eq!(readings, OVERRUN_READINGS + 2);
+    assert_eq!(readings, START_READINGS + 2);
 }
 
 #[test]
@@ -148,7 +144,7 @@ fn a_dispatch_whose_last_work_is_done_is_never_stopped() {
         let (mut low, mut high) = (WORK_PER_CHECK / 64, WORK_PER_CHECK * 2 / 64);
         while low + 1 < high {
             let middle = low + (high - low) / 2;
-            if readings(middle) >= DONE_READINGS + 2 {
+            if readings(middle) >= START_READINGS + 2 {
                 high = middle;
             } else {
                 low = middle;
@@ -216,7 +212,7 @@ fn a_dispatch_of_no_workgroups_after_a_job_s_last_work_reads_no_clock() {
         (&wide.pipeline, &[&wide.set]),
     );
     assert_eq!(state, Ok(()), "its last work was done");
-    assert_eq!(readings, DONE_READINGS);
+    assert_eq!(readings, START_READINGS);
     assert_eq!(words(&memory, 1), [7]);
 }
 
@@ -254,7 +250,7 @@ fn a_dispatch_of_nothing_reads_no_clock_however_much_came_before() {
         (&pipeline, &[]),
     );
     assert_eq!(state, Ok(()), "its last work was done");
-    assert_eq!(readings, DONE_READINGS);
+    assert_eq!(readings, START_READINGS);
 }
 
 #[test]
@@ -362,7 +358,7 @@ fn the_memories_a_dispatch_views_are_counted_as_it_views_them() {
         Err(Error::Lost(Loss::Overran)),
         "the clock is read among the views, before the rest of the work"
     );
-    assert_eq!(readings, OVERRUN_READINGS + 1);
+    assert_eq!(readings, START_READINGS + 1);
 }
 
 #[test]
@@ -391,7 +387,7 @@ OpFunctionEnd
     let (state, readings) = timed(&clock, &context, &rig, 0);
     assert_eq!(state, Ok(()));
     assert!(
-        readings >= DONE_READINGS + 2,
+        readings >= START_READINGS + 2,
         "three million words of tile starts read the clock among them: {readings}"
     );
     // The second reading falls among the tile starts, past the deadline.
@@ -432,7 +428,7 @@ fn a_piece_that_claims_no_workgroups_leaves_the_job_s_count_to_those_that_do() {
         .expect("admitted");
     assert_eq!(
         clock.readings.load(Ordering::SeqCst),
-        DONE_READINGS + 1,
+        START_READINGS + 1,
         "one check passed, read by the piece that worked"
     );
 }
@@ -454,7 +450,7 @@ fn pieces_run_in_turn_on_one_thread_read_the_clock_as_one_piece_would() {
     run(&context, &rig, [8, 1, 1]).expect("dispatched");
     assert_eq!(
         clock.readings.load(Ordering::SeqCst),
-        DONE_READINGS + 3,
+        START_READINGS + 3,
         "three and a fifth checks' work, whichever pieces did it"
     );
 }
@@ -502,7 +498,7 @@ fn work_is_counted_over_the_lanes_a_tile_computes_however_few_it_keeps() {
     }
     assert_eq!(
         taken,
-        [DONE_READINGS + 2; 2],
+        [START_READINGS + 2; 2],
         "the first and last lanes alone compute all 64 between them"
     );
 }
@@ -575,7 +571,7 @@ fn a_chain_of_many_blocks_reads_the_clock_only_as_its_work_says() {
     assert_eq!(state, Ok(()));
     assert_eq!(
         readings,
-        DONE_READINGS + 2,
+        START_READINGS + 2,
         "the next block found from the last, not looked for from the first"
     );
     let added = u32::try_from(blocks).expect("a few thousand");
@@ -626,7 +622,7 @@ fn a_fan_out_of_calls_runs_inlined_stops_at_its_deadline_and_is_refused_past_the
     let looping = rig(&context, &calling(8, true), 256, &[]).expect("a pipeline");
     let (state, readings) = timed(&clock, &context, &looping, 300 * MILLISECOND);
     assert_eq!(state, Err(Error::Lost(Loss::Overran)));
-    assert_eq!(readings, OVERRUN_READINGS + 4);
+    assert_eq!(readings, START_READINGS + 4);
 
     let other = crate::device_tests::context(&device);
     assert_eq!(
@@ -1338,7 +1334,7 @@ fn a_dispatch_lends_the_set_fitted_to_what_is_still_held() {
         dispatch.lease.iter().all(|w| w.size() == fitted),
         "fitted to the small pipeline alone"
     );
-    let woken = model.complete(dispatch.engine, dispatch.job, None);
+    let woken = model.complete(dispatch.engine, dispatch.job, None, &|| 0);
     let given = model.give_back(core::mem::take(&mut dispatch.lease));
     drop(model);
     drop((dispatch, woken, given));
@@ -2242,7 +2238,7 @@ fn a_job_s_descriptors_are_counted_as_they_are_resolved() {
     assert_eq!(many(&clock, &context, job, (count, [0, 0, 0]), 0), Ok(()));
     assert_eq!(
         clock.readings.load(Ordering::SeqCst),
-        DONE_READINGS + 2,
+        START_READINGS + 2,
         "a reading at each check's worth of descriptors"
     );
 }

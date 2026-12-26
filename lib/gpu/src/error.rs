@@ -8,9 +8,6 @@ use core::fmt;
 pub enum Loss {
     /// A submission of its own ran past its deadline.
     Overran,
-    /// A submission of its own had begun on an engine reset for another
-    /// context's overrun, so what it had done cannot be vouched for.
-    Reset,
     /// The device found a submission of its own malformed while running it.
     Fault,
     /// The host refused memory a submission of its own needed as it ran,
@@ -116,9 +113,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Lost(Loss::Overran) => "the context was lost: a submission ran past its deadline",
-            Self::Lost(Loss::Reset) => {
-                "the context was lost: a device reset took work it had begun"
-            }
             Self::Lost(Loss::Fault) => {
                 "the context was lost: the device found a submission malformed"
             }

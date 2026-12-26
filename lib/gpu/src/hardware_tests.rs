@@ -725,6 +725,14 @@ fn buffer(context: &Context, size: u64) -> Buffer {
 
 /// Submit `commands` to the context's first queue with a deadline of a second.
 fn submit(context: &Context, commands: &crate::CommandBuffer) -> crate::Fence {
+    submit_within(context, commands, SECOND)
+}
+
+fn submit_within(
+    context: &Context,
+    commands: &crate::CommandBuffer,
+    deadline: Duration64,
+) -> crate::Fence {
     context
         .queue(0, 0)
         .expect("a queue")
@@ -732,7 +740,7 @@ fn submit(context: &Context, commands: &crate::CommandBuffer) -> crate::Fence {
             command_buffers: &[commands],
             waits: &[],
             signals: &[],
-            deadline: SECOND,
+            deadline,
         })
         .expect("admitted")
 }
@@ -947,7 +955,7 @@ fn the_watchdog_answers_an_overrun_job_as_overran_and_tells_the_backend() {
         .expect("in this process")
         .earliest_deadline()
         .expect("watched");
-    assert_eq!(deadline, job.deadline());
+    assert_eq!(deadline, SECOND.saturating_total_nanos());
     device
         .served
         .as_ref()
@@ -976,6 +984,142 @@ fn the_watchdog_answers_an_overrun_job_as_overran_and_tells_the_backend() {
         fence.wait(Duration64::ZERO),
         Err(Error::Lost(Loss::Overran))
     );
+}
+
+/// A context let go while its work runs is still held to that work's deadline:
+/// the device is told to stop it, and runs what is next.
+#[test]
+fn work_outliving_its_context_is_ended_at_its_deadline() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let endless = context(&device);
+    let target = buffer(&endless, 16);
+    let mut commands = endless.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    let _fence = submit(&endless, &commands);
+    let job = log.take().pop().expect("the job");
+    let served = device.served.as_ref().expect("in this process");
+    let deadline = served.earliest_deadline().expect("watched");
+    drop((commands, target, endless));
+    assert_eq!(served.earliest_deadline(), Some(deadline), "watched still");
+
+    let next = context(&device);
+    let next_target = buffer(&next, 16);
+    let mut next_commands = next.command_buffer();
+    next_commands
+        .fill_buffer(&next_target, 0, 16, 2)
+        .expect("recorded");
+    let fence = submit(&next, &next_commands);
+    assert!(log.take().is_empty(), "behind the first");
+    served.expire(deadline);
+    assert_eq!(*log.lost.lock(), [0], "told to stop it");
+    let started = log.take().pop().expect("the engine free for the next");
+    started.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+    // The device's own answer, when it comes, finds nothing to complete.
+    job.finish(Err(Loss::Overran));
+}
+
+/// What a context lost at a deadline had queued is let go as it is lost, not
+/// once the device answers the work it was running.
+#[test]
+fn work_queued_behind_an_overrun_goes_as_its_context_is_lost() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = context(&device);
+    for word in 0..2 {
+        let target = buffer(&context, 64);
+        let mut commands = context.command_buffer();
+        commands
+            .fill_buffer(&target, 0, 64, word)
+            .expect("recorded");
+        let _fence = submit(&context, &commands);
+    }
+    let running = log.take();
+    assert_eq!(running.len(), 1, "the second waits behind it");
+    assert_eq!(context.memory_used().allocations, 128, "held by the work");
+    let served = device.served.as_ref().expect("in this process");
+    served.expire(SECOND.saturating_total_nanos());
+    assert_eq!(context.memory_used().allocations, 64, "the running job's");
+    drop(running);
+    assert_eq!(context.memory_used().allocations, 0);
+}
+
+/// A job behind another on an engine running several is held to its own
+/// deadline from when the one before it ends, not from when it was handed over:
+/// however long that one takes, it has all it was given.
+#[test]
+fn a_job_s_deadline_is_counted_from_when_it_is_next_to_run() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device_of_depth(&clock, 2);
+    let (slow, quick) = (context(&device), context(&device));
+    let served = device.served.as_ref().expect("in this process");
+    let mut fences = Vec::new();
+    for (context, nanos) in [(&slow, 100), (&quick, 10)] {
+        let target = buffer(context, 16);
+        let mut commands = context.command_buffer();
+        commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+        fences.push(submit_within(
+            context,
+            &commands,
+            Duration64::from_nanos(nanos),
+        ));
+    }
+    let mut jobs = log.take();
+    assert_eq!(jobs.len(), 2, "both handed over");
+    let second = jobs.pop().expect("the second");
+    let first = jobs.pop().expect("the first");
+    assert_eq!(served.earliest_deadline(), Some(100), "the first's alone");
+    served.expire(99);
+    assert_eq!(quick.status(), Ok(()), "it waits behind the first");
+    clock.now.store(90, Ordering::SeqCst);
+    first.finish(Ok(()));
+    assert_eq!(served.earliest_deadline(), Some(100), "ten from its turn");
+    served.expire(99);
+    assert_eq!(quick.status(), Ok(()));
+    served.expire(100);
+    assert_eq!(quick.status(), Err(Error::Lost(Loss::Overran)));
+    assert_eq!(slow.status(), Ok(()));
+    second.finish(Ok(()));
+}
+
+/// How often a device told its watch of a sooner deadline.
+#[derive(Default)]
+struct Sooner(AtomicU32);
+
+impl crate::model::Watch for Sooner {
+    fn moved(&self, _: crate::model::ContextKey, _: Option<crate::model::TimelineKey>) {}
+
+    fn sooner(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A job whose time starts as the one ahead of it ends is told of where it
+/// falls due before that one would have, as a wait for the old deadline would
+/// answer it late, and not where it falls due after.
+#[test]
+fn a_deadline_sooner_than_the_one_it_follows_is_told_of() {
+    for (span, told) in [(5, 2), (200, 1)] {
+        let clock = Arc::new(Clock::default());
+        let (device, log) = device_of_depth(&clock, 2);
+        let served = device.served.as_ref().expect("in this process");
+        let watch = Arc::new(Sooner::default());
+        served.watch(Arc::clone(&watch) as Arc<dyn crate::model::Watch>);
+        let contexts = [context(&device), context(&device)];
+        for (context, nanos) in contexts.iter().zip([100, span]) {
+            let target = buffer(context, 16);
+            let mut commands = context.command_buffer();
+            commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+            submit_within(context, &commands, Duration64::from_nanos(nanos));
+        }
+        assert_eq!(watch.0.load(Ordering::SeqCst), 1, "the first's alone");
+        let mut jobs = log.take().into_iter();
+        clock.now.store(10, Ordering::SeqCst);
+        jobs.next().expect("the first").finish(Ok(()));
+        assert_eq!(served.earliest_deadline(), Some(10 + span));
+        assert_eq!(watch.0.load(Ordering::SeqCst), told, "due in {span}");
+    }
 }
 
 #[test]

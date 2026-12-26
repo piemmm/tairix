@@ -39,7 +39,10 @@ numa só.
 Desenha numa imagem de cada tipo em que a GPU consegue desenhar,
 misturando cores para além do que cada um consegue conter, e verifica as
 outras coisas que um programa de desenho pode fazer: omitir píxeis,
-definir a sua profundidade ou cobrir apenas parte de um.
+definir a sua profundidade ou cobrir apenas parte de um. Experimenta cada
+tipo de forma e várias espessuras de linha, cada regra pela qual um
+desenho pode ocultar, misturar ou posicionar o que desenha, e cada maneira
+como um programa de desenho pode ler dados e imagens.
 Também desenha a partir de uma lista em memória que nomeia
 a primeira cópia de uma forma a desenhar, ao que uma GPU que não
 consiga fazê-lo tem de responder abandonando o desenho. A seguir,

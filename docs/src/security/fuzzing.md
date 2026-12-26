@@ -147,6 +147,14 @@ mixed. The one exception is code under test that itself consumes
 weak bits, because there are none. The bounded draws reduce by
 multiply-shift from the high word, so no choice depends on the low bits.
 
+A value the code under test holds to a limit is drawn with
+`edge_biased_at_most(max)`, `max` the limit's own constant and never a copy
+of its value. A uniform draw over a wide range all but never lands on the
+limit, so a limit written wrong, in the code or in the harness, passes unseen
+for millions of runs; drawn often, it fails the first smoke sweep.
+`word_extent(limit)` draws an offset or size within, at and past a limit,
+aligned or not, for code that must refuse the rest.
+
 Random shader modules come from one generator too, `tairix_fuzzseed::shader`,
 of compute, vertex and fragment stages: the software device's `fuzz_shader`
 draws its compute modules, the V3D compiler's `fuzz_qpu_compile` every stage's

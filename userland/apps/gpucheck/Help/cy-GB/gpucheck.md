@@ -39,7 +39,10 @@ picsel yn un.
 Mae'n lluniadu i mewn i lun o bob math y gall y GPU luniadu iddo, gan
 gymysgu lliwiau y tu hwnt i'r hyn y gall pob un ei ddal, ac yn gwirio'r
 pethau eraill y gall rhaglen luniadu eu gwneud: hepgor picseli, gosod eu
-dyfnder, neu orchuddio rhan o un yn unig.
+dyfnder, neu orchuddio rhan o un yn unig. Mae'n rhoi cynnig ar bob math o
+siâp a sawl lled llinell, pob rheol y gall lluniad ei defnyddio i guddio,
+cymysgu neu osod yr hyn y mae'n ei luniadu, a phob ffordd y gall rhaglen
+luniadu ddarllen data a lluniau.
 Mae hefyd yn lluniadu o restr yn y cof sy'n enwi'r copi
 cyntaf o siâp i'w luniadu, y mae'n rhaid i GPU na all wneud hynny ei
 ateb drwy roi'r gorau i'r lluniadu. Wedyn, gofynnir i GPU sy'n rhedeg

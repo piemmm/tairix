@@ -22,25 +22,33 @@ work: strips, a list, a fan, points and a line, depth-tested, stencilled,
 culled, blended and masked, into unsigned normalised, integer and float
 targets, four samples resolved; pictures many tiles across, whose thousands of
 cells are tested both ways, read past their buffers, cleared and averaged over
-part, and added into three unlike targets at once; a target of every format the
-device states and a depth of each, of one sample and of four, blended past both
-ends of what each holds and back; what a fragment stage does beside writing a
-colour, a picture to each thing; and a draw from a record
-naming its first instance, which a device stating no first instances must
-answer by losing its context; then dispatches a fill indirectly with counts
-past the device's own, which must lose its context; and last runs the
-differential corpus (`plans/SHADER.md` SH7): every instruction the validator
-admits, written with the builder into kernels — and a draw's fragment stage —
-whose inputs are words of their buffer, each word they leave held to the
-software device's within the precision Vulkan states for the instruction that
-computed it. Every value is one every conforming device defines alike. The
-transfers run on every queue family stating them, a copy engine among them,
-each held to the software device's; every other step runs on the first family
-running each command it records. Two devices agree when they leave the same
-bytes and words, refuse that fill for the same reason, answer those draws and
-that dispatch alike, and leave every word of the corpus within what it is held
-to. A device stating less than a step or a kernel uses is not held to it, and
-its agreement names what it was not held to.
+part, and added into three unlike targets at once; a target of every format
+the device states and a depth of each, of one sample and of four, blended past
+both ends of what each holds and back; what a fragment stage does beside
+writing a colour, a picture to each thing; every level of a chain drawn into,
+and a target as wide or tall as every device draws; depths compared, stencils
+tested and written, and colours blended every way there is, through viewports
+of every kind, and depths drawn with no fragment stage; every shape corners
+make, drawn by indices of either width and from none, lines of several widths,
+and triangles cut where they reach behind the eye or past what is seen;
+vertices of every format the device reads, sixty-four numbers passed between
+stages, programs holding more than their registers, and fragments storing;
+textures sampled by a fragment stage every way a sampler reads one; and a draw
+from a record naming its first instance, which a device stating no first
+instances must answer by losing its context; then dispatches a fill indirectly
+with counts past the device's own, which must lose its context; and last runs
+the differential corpus (`plans/SHADER.md` SH7): every instruction the
+validator admits, written with the builder into kernels — and a draw's
+fragment stage — whose inputs are words of their buffer, each word they leave
+held to the software device's within the precision Vulkan states for the
+instruction that computed it. Every value is one every conforming device
+defines alike. The transfers run on every queue family stating them, a copy
+engine among them, each held to the software device's; every other step runs
+on the first family running each command it records. Two devices agree when
+they leave the same bytes and words, refuse that fill for the same reason,
+answer those draws and that dispatch alike, and leave every word of the corpus
+within what it is held to. A device stating less than a step or a kernel uses
+is not held to it, and its agreement names what it was not held to.
 
 `gpucheck --shader FILE [--words N]` runs a kernel of the caller's own
 instead: WGSL, compiled in `lib/sandbox`'s `wgsl` worker, or SPIR-V, told

@@ -36,7 +36,9 @@ each pixel into one.
 It draws into a picture of every kind the GPU can draw into, mixing
 colours past what each can hold, and checks the other things a drawing
 program may do: leave pixels out, set their depth, or cover only part of
-one.
+one. It tries every kind of shape and several widths of line, every rule
+by which a drawing may hide, mix or place what it draws, and every way a
+drawing program may read data and pictures.
 It also draws from a list in memory that names the
 first copy of a shape to draw, which a GPU that cannot do that must
 answer by abandoning the drawing. A GPU that runs programs is then asked

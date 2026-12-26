@@ -30,15 +30,22 @@ use tairix_spirv::Component;
 
 use super::picture::{Picture, Subject};
 use super::{
-    attached, begun, draw, filled, from_instance, painting, plane, plane_bytes, rect, square,
-    target, Fixed, Held, Instance, Programs, Shades, Target, ADDING, COLOUR, CULLED, ONE_SAMPLE,
-    RESOLVED_COLOUR, RESOLVING, SQUARE, TAGS,
+    attached, begun, draw, filled, from_instance, nearer, painting, plane, plane_bytes, rect,
+    square, target, Fixed, Held, Instance, Programs, Shades, Target, ADDING, COLOUR, FARTHEST,
+    ONE_SAMPLE, RESOLVED_COLOUR, RESOLVING, SQUARE, TAGS,
 };
 use crate::images::read_back;
 use crate::{bytes_of, states_uses, submit};
 
-/// The side of every picture: no whole number of tiles.
+/// The side of every picture but the mixed targets': no whole number of tiles.
 pub(super) const SIDE: u16 = 250;
+
+/// The side of the mixed targets': no whole number of tiles either and, of the
+/// small ones a device may draw three unlike targets in, more than twice as many
+/// as it may render one by one. Their cells start so far in from the corner, and
+/// so reach the edges across from it.
+pub(super) const MIXED_SIDE: u16 = 370;
+pub(super) const MIXED_FROM: f32 = 120.0;
 
 /// The side of the square every viewport spans, a power of two so each place
 /// in it is exact.
@@ -259,12 +266,7 @@ pub(super) fn instance(at: u32) -> Instance {
 
 /// The nearer fragment wins and records its depth; or the farther, or every
 /// one, is shown and records nothing.
-const NEARER: DepthStencilState = DepthStencilState {
-    format: DEPTH,
-    depth_compare: CompareOp::Less,
-    depth_write: true,
-    stencil: None,
-};
+const NEARER: DepthStencilState = nearer(DEPTH);
 const BEHIND: DepthStencilState = DepthStencilState {
     depth_compare: CompareOp::Greater,
     depth_write: false,
@@ -362,12 +364,9 @@ impl<'a> Wide<'a> {
             self.context,
             &Fixed {
                 shades,
-                topology,
-                restart: false,
                 depth_stencil,
-                targets,
                 multisample,
-                rasterization: CULLED,
+                ..Fixed::plain(topology, targets)
             },
         )
     }
@@ -399,10 +398,6 @@ impl<'a> Wide<'a> {
             Self::indices(&self.last_indices),
         );
         let everything = rect(u32::from(SIDE), u32::from(SIDE));
-        let farthest = Load::Clear(ClearValue::DepthStencil {
-            depth: 1.0,
-            stencil: 0,
-        });
         let mut commands = self.context.command_buffer();
         commands.render_pass(
             &Pass {
@@ -412,7 +407,7 @@ impl<'a> Wide<'a> {
                 ],
                 depth_stencil: Some(DepthStencilAttachment {
                     view: &depth.view,
-                    depth_load: farthest,
+                    depth_load: FARTHEST,
                     stencil_load: Load::Keep,
                 }),
                 area: everything,
@@ -460,11 +455,14 @@ impl<'a> Wide<'a> {
             },
         )?;
         submit(self.context, self.graphics, &commands)?;
-        self.read(&[
-            (&colour, Aspects::COLOR, 4),
-            (&tags, Aspects::COLOR, 4),
-            (&depth, Aspects::DEPTH, 4),
-        ])
+        self.read(
+            SIDE,
+            &[
+                (&colour, Aspects::COLOR, 4),
+                (&tags, Aspects::COLOR, 4),
+                (&depth, Aspects::DEPTH, 4),
+            ],
+        )
     }
 
     /// Three passes over a target of four samples, the first and last of them
@@ -509,7 +507,7 @@ impl<'a> Wide<'a> {
         pass(unaveraged, false, everything, 0..0)?;
         pass(part, true, AVERAGED_PART, HALVED..MIXED)?;
         submit(self.context, self.graphics, &commands)?;
-        self.read(&[(&averaged, Aspects::COLOR, 8)])
+        self.read(SIDE, &[(&averaged, Aspects::COLOR, 8)])
     }
 
     /// A pass over three targets of unlike formats: what it leaves of each.
@@ -517,7 +515,7 @@ impl<'a> Wide<'a> {
         let usage = ImageUsage::COLOR_ATTACHMENT.with(ImageUsage::TRANSFER_SRC);
         let mut targets = Vec::new();
         for format in MIXED_FORMATS {
-            targets.push(square(self.context, (format, SIDE, 1), usage)?);
+            targets.push(square(self.context, (format, MIXED_SIDE, 1), usage)?);
         }
         let fragment = painting(self.context, (Component::Float, MIXED_FORMATS.len()))?;
         let mixing = |topology| {
@@ -532,7 +530,12 @@ impl<'a> Wide<'a> {
             .collect();
         let (bound, from_points) = (self.bound(0), self.bound(POINTS));
         let past = Self::indices(&self.past_indices);
-        let everything = rect(u32::from(SIDE), u32::from(SIDE));
+        let everything = rect(u32::from(MIXED_SIDE), u32::from(MIXED_SIDE));
+        let moved = |by: f32| Viewport {
+            x: MIXED_FROM + by,
+            y: MIXED_FROM + by,
+            ..viewport(1.0)
+        };
         let mut commands = self.context.command_buffer();
         commands.render_pass(
             &Pass {
@@ -541,16 +544,11 @@ impl<'a> Wide<'a> {
                 area: everything,
             },
             |drawer| {
-                for moved in [0.0, MIXED_SHIFT] {
-                    let through = Viewport {
-                        x: moved,
-                        y: moved,
-                        ..viewport(1.0)
-                    };
-                    let cells = draw(&mixed, &bound, (through, everything), 0);
+                for by in [0.0, MIXED_SHIFT] {
+                    let cells = draw(&mixed, &bound, (moved(by), everything), 0);
                     drawer.draw(&cells, 0..SQUARE, MIXED..FARTHER)?;
                 }
-                let points = draw(&pointed, &from_points, (viewport(1.0), everything), 0);
+                let points = draw(&pointed, &from_points, (moved(0.0), everything), 0);
                 drawer.draw_indexed_indirect(&points, &past, &self.past_record(1))
             },
         )?;
@@ -560,17 +558,18 @@ impl<'a> Wide<'a> {
             .zip([4, 4, 16])
             .map(|(target, bytes)| (target, Aspects::COLOR, bytes))
             .collect();
-        self.read(&read)
+        self.read(MIXED_SIDE, &read)
     }
 
-    /// The plane of each of `parts`, of so many bytes a texel, read back.
-    fn read(&self, parts: &[(&Target, Aspects, u32)]) -> Result<Vec<Vec<u8>>, Error> {
+    /// The plane of each of `parts`, `side` texels square of so many bytes each,
+    /// read back.
+    fn read(&self, side: u16, parts: &[(&Target, Aspects, u32)]) -> Result<Vec<Vec<u8>>, Error> {
         parts
             .iter()
             .map(|&(target, aspect, bytes)| {
-                let copy = plane(aspect, SIDE, bytes);
-                let size = plane_bytes(SIDE, bytes);
-                read_back(self.context, self.reach, &[(&target.image, &copy, size)])
+                let copy = plane(aspect, side, bytes);
+                let all = plane_bytes(side, bytes);
+                read_back(self.context, self.reach, &[(&target.image, &copy, all)])
             })
             .collect()
     }
@@ -603,11 +602,11 @@ pub(super) fn work(
     let wide = Wide::new(context, queues, corners)?;
     let [colour, tags, depth, averaged, ten, eleven, singles] = PICTURES;
     let mut left = Vec::new();
-    let mut keep = |named: &[(&'static str, u32)], pictures: Vec<Vec<u8>>| {
+    let mut keep = |side, named: &[(&'static str, u32)], pictures: Vec<Vec<u8>>| {
         for (&(name, sample_bytes), bytes) in named.iter().zip(pictures) {
             left.push(Picture {
-                of: Subject::Wide(name),
-                side: SIDE,
+                of: Subject::Named(name),
+                side,
                 samples: 1,
                 sample_bytes,
                 bytes,
@@ -615,10 +614,10 @@ pub(super) fn work(
         }
     };
     if states_uses(device, &[(DEPTH, FormatFeatures::DEPTH_STENCIL)]) {
-        keep(&[(colour, 4), (tags, 4), (depth, 4)], wide.passes()?);
+        keep(SIDE, &[(colour, 4), (tags, 4), (depth, 4)], wide.passes()?);
     }
     if states_uses(device, &[(RESOLVED_COLOUR, RESOLVING)]) {
-        keep(&[(averaged, 8)], wide.averaged()?);
+        keep(SIDE, &[(averaged, 8)], wide.averaged()?);
     }
     let mixes = [
         (MIXED_FORMATS[0], ADDED_INTO),
@@ -626,7 +625,8 @@ pub(super) fn work(
         (MIXED_FORMATS[2], FormatFeatures::COLOR_ATTACHMENT),
     ];
     if states_uses(device, &mixes) {
-        keep(&[(ten, 4), (eleven, 4), (singles, 16)], wide.mixed()?);
+        let three = [(ten, 4), (eleven, 4), (singles, 16)];
+        keep(MIXED_SIDE, &three, wide.mixed()?);
     }
     Ok(left)
 }

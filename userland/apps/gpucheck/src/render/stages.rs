@@ -19,9 +19,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Aspects, ClearValue, ColourMask, ColourTarget, CompareOp, CullMode, DepthBias,
-    DepthStencilAttachment, DepthStencilState, Error, Format, FormatFeatures, ImageUsage, Load,
-    Multisample, Pass, Rasterization, RenderPipeline, ShaderModule, Topology,
+    Aspects, ClearValue, ColourMask, ColourTarget, DepthBias, DepthStencilAttachment, Error,
+    Format, FormatFeatures, ImageUsage, Load, Multisample, Pass, Rasterization, ShaderModule,
+    Topology,
 };
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass,
@@ -30,12 +30,12 @@ use tairix_spirv::{Admitted, Arg, BuildError, Builder, Component, Function, Id, 
 
 use super::picture::{Picture, Subject};
 use super::small::{
-    asked, attach, covering, every, everywhere, picked, place, whole, Layer, Of, Reading, Work,
-    LAYER, SAMPLES, SIDE, VIEWED,
+    asked, attach, binary, covering, every, everywhere, picked, place, whole, Layer, Of, Reading,
+    Work, LAYER, MEASURED, PLAINLY, SAMPLES, SIDE, VIEWED,
 };
 use super::{
-    attached, built_in, flat, located, painting, square, target, Fixed, Held, Instance, Shades,
-    Target, ADDING, COLOUR, CULLED, ONE_SAMPLE, SQUARE,
+    built_in, flat, in_clip_space, located, module, nearer, painting, part, square, target, Fixed,
+    Held, Inputs, Instance, Shades, Target, ADDING, COLOUR, CULLED, FARTHEST, SQUARE, UNCULLED,
 };
 
 /// What a fragment stage does beside writing its colour.
@@ -84,16 +84,13 @@ pub(super) const EFFECTS: [(Effect, &str, bool); AFFECTING as usize] = [
 pub(super) const POINTS: &str = "the picture of points";
 pub(super) const VARYINGS: &str = "the picture of varyings";
 
-/// The depth an effect's picture is tested by, the target it is added into
-/// beside, whose format holds nothing below nought, and the target a stage
-/// writes what it measures to.
+/// The depth an effect's picture is tested by, and the target it is added into
+/// beside, whose format holds nothing below nought.
 const DEPTH: Format = Format::Depth32Float;
 pub(super) const BESIDE: Format = Format::Rg11B10Float;
-const MEASURED: Format = Format::Rgba32Uint;
 
-/// What an effect's picture and one a stage measures into are cleared to.
+/// What an effect's picture is cleared to.
 pub(super) const UNPAINTED: [f32; 4] = [0.0; 4];
-pub(super) const UNMEASURED: [u32; 4] = [99; 4];
 
 /// Where each layer starts among the instances: that before an effect's, that
 /// after it, each effect's, the points, and the two an offset is told by.
@@ -126,7 +123,7 @@ const SEED: u64 = 0x57a6_e515;
 /// Instance `at` of the stages'.
 pub(super) fn staged(at: u32) -> Instance {
     let key = tairix_mix::numbered(SEED, u64::from(at));
-    let binary = |pair| picked([0.0, 1.0, 0.0, 1.0], key, pair);
+    let binary = |pair| binary(key, pair);
     let thirty_seconds = |first: f32| (first + picked([0.0, 8.0, 16.0, 24.0], key, 3)) / 32.0;
     let plain = |depth| Instance {
         rect: covering(place(at % LAYER)),
@@ -242,10 +239,7 @@ fn affecting(effect: Effect, targets: u32) -> Result<Admitted, BuildError> {
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let shade = f.op(Op::LOAD, v4, &[colour])?;
-        let part = |f: &mut Function<'_>, of: Id, at: u32| {
-            f.op_args(Op::COMPOSITE_EXTRACT, float, &[Arg::Id(of), Arg::Word(at)])
-        };
-        let alpha = part(f, shade, 3)?;
+        let alpha = part(f, float, shade, 3)?;
         let (one, zero) = (f.module().real(1.0)?, f.module().sint(0)?);
         let mut shown = f.op_args(
             Op::COMPOSITE_INSERT,
@@ -329,11 +323,7 @@ fn measured() -> Result<Admitted, BuildError> {
     b.capability(Capability::SHADER)?;
     let float = b.float(32)?;
     let (v2, v4) = (b.vector(float, 2)?, b.vector(float, 4)?);
-    let input = StorageClass::INPUT;
-    let corner = located(&mut b, (input, v2), 0)?;
-    let rect = located(&mut b, (input, v4), 1)?;
-    let colour = located(&mut b, (input, v4), 2)?;
-    let depth = located(&mut b, (input, float), 3)?;
+    let inputs = Inputs::new(&mut b)?;
     let output = StorageClass::OUTPUT;
     let position = built_in(&mut b, (output, v4), BuiltIn::POSITION)?;
     let size = built_in(&mut b, (output, float), BuiltIn::POINT_SIZE)?;
@@ -341,47 +331,29 @@ fn measured() -> Result<Admitted, BuildError> {
     let varyings = varied(&mut b, (output, v2))?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
-        let loaded = |f: &mut Function<'_>, ty: Id, of: Id| f.op(Op::LOAD, ty, &[of]);
-        let part = |f: &mut Function<'_>, of: Id, at: u32| {
-            f.op_args(Op::COMPOSITE_EXTRACT, float, &[Arg::Id(of), Arg::Word(at)])
-        };
-        let (at, rectangle) = (loaded(f, v2, corner)?, loaded(f, v4, rect)?);
-        let (shade, level) = (loaded(f, v4, colour)?, loaded(f, float, depth)?);
+        let given = inputs.read(f)?;
         let one = f.module().real(1.0)?;
         // One at its near edge, and as much as its alpha at its far.
-        let (along, far) = (part(f, at, 0)?, part(f, shade, 3)?);
+        let far = part(f, float, given.colour, 3)?;
         let more = f.op(Op::F_SUB, float, &[far, one])?;
-        let more = f.op(Op::F_MUL, float, &[along, more])?;
+        let more = f.op(Op::F_MUL, float, &[given.along, more])?;
         let away = f.op(Op::F_ADD, float, &[one, more])?;
-        let scale = f.module().real(2.0 / f32::from(VIEWED))?;
-        let mut axes = [one; 2];
-        for (axis, to) in (0..).zip(&mut axes) {
-            let (from, extent) = (part(f, rectangle, axis)?, part(f, rectangle, axis + 2)?);
-            let of = part(f, at, axis)?;
-            let along = f.op(Op::F_MUL, float, &[of, extent])?;
-            let pixel = f.op(Op::F_ADD, float, &[from, along])?;
-            let scaled = f.op(Op::F_MUL, float, &[pixel, scale])?;
-            let centred = f.op(Op::F_SUB, float, &[scaled, one])?;
-            *to = f.op(Op::F_MUL, float, &[centred, away])?;
-        }
-        let deep = f.op(Op::F_MUL, float, &[level, away])?;
-        let placed = [axes[0], axes[1], deep, away];
-        let placed = f.op(Op::COMPOSITE_CONSTRUCT, v4, &placed)?;
-        f.emit(Op::STORE, &[position, placed])?;
-        let wide = part(f, shade, 0)?;
+        let place = in_clip_space(f, (VIEWED, given.pixel), (given.depth, Some(away)))?;
+        f.emit(Op::STORE, &[position, place])?;
+        let wide = part(f, float, given.colour, 0)?;
         f.emit(Op::STORE, &[size, wide])?;
-        f.emit(Op::STORE, &[passed, shade])?;
+        f.emit(Op::STORE, &[passed, given.colour])?;
         let (run, fall) = (f.module().real(ACROSS)?, f.module().real(SIDE.into())?);
-        let run = f.op(Op::F_MUL, float, &[along, run])?;
-        let down = part(f, at, 1)?;
-        let fall = f.op(Op::F_MUL, float, &[down, fall])?;
-        let given = f.op(Op::COMPOSITE_CONSTRUCT, v2, &[run, fall])?;
+        let run = f.op(Op::F_MUL, float, &[given.along, run])?;
+        let fall = f.op(Op::F_MUL, float, &[given.down, fall])?;
+        let varied = f.op(Op::COMPOSITE_CONSTRUCT, v2, &[run, fall])?;
         for varying in varyings {
-            f.emit(Op::STORE, &[varying, given])?;
+            f.emit(Op::STORE, &[varying, varied])?;
         }
         f.emit(Op::RETURN, &[])
     })?;
-    let mut interface = vec![corner, rect, colour, depth, position, size, passed];
+    let mut interface = Vec::from(inputs.0);
+    interface.extend([position, size, passed]);
     interface.extend(varyings);
     b.entry_point(ExecutionModel::VERTEX, main, "main", &interface)?;
     b.finish()
@@ -413,26 +385,23 @@ fn measuring(points: bool) -> Result<Admitted, BuildError> {
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let shade = f.op(Op::LOAD, v4, &[colour])?;
-        let part = |f: &mut Function<'_>, of: Id, at: u32| {
-            f.op_args(Op::COMPOSITE_EXTRACT, float, &[Arg::Id(of), Arg::Word(at)])
-        };
         let whole = |f: &mut Function<'_>, value: Id| f.op(Op::CONVERT_F_TO_U, uint, &[value]);
         let (one, nought) = (f.module().uint(1)?, f.module().uint(0)?);
         let front = f.op(Op::LOAD, boolean, &[faces])?;
         let front = f.op(Op::SELECT, uint, &[front, one, nought])?;
-        let tag = part(f, shade, 1)?;
+        let tag = part(f, float, shade, 1)?;
         let tag = whole(f, tag)?;
         let measured = if points {
             let along = f.op(Op::LOAD, v2, &[interface[3]])?;
-            let wide = part(f, shade, 0)?;
+            let wide = part(f, float, shade, 0)?;
             let pixel = f.op(Op::VECTOR_TIMES_SCALAR, v2, &[along, wide])?;
-            let (column, row) = (part(f, pixel, 0)?, part(f, pixel, 1)?);
+            let (column, row) = (part(f, float, pixel, 0)?, part(f, float, pixel, 1)?);
             [whole(f, column)?, whole(f, row)?, front, tag]
         } else {
             let tagged = f.op(Op::I_ADD, uint, &[front, tag])?;
             let given = |f: &mut Function<'_>, varying: usize, axis: u32| {
                 let varying = f.op(Op::LOAD, v2, &[interface[3 + varying]])?;
-                let value = part(f, varying, axis)?;
+                let value = part(f, float, varying, axis)?;
                 whole(f, value)
             };
             let deep = given(f, 0, 0)?;
@@ -452,16 +421,6 @@ fn measuring(points: bool) -> Result<Admitted, BuildError> {
     b.finish()
 }
 
-/// The nearer fragment wins and records its depth of `format`.
-const fn nearer(format: Format) -> DepthStencilState {
-    DepthStencilState {
-        format,
-        depth_compare: CompareOp::Less,
-        depth_write: true,
-        stencil: None,
-    }
-}
-
 /// What draws the stages' pictures.
 struct Stages<'w> {
     work: &'w Work<'w>,
@@ -471,12 +430,6 @@ struct Stages<'w> {
 }
 
 impl Stages<'_> {
-    /// `stage`'s module.
-    fn module(&self, stage: Result<Admitted, BuildError>) -> Result<ShaderModule, Error> {
-        let admitted = stage.map_err(|_| Error::Malformed)?;
-        self.work.context.create_shader_module(admitted)
-    }
-
     /// A pass over a target of each of `formats` and a depth of `format`, each of
     /// `samples` samples a pixel and cleared, `layers` drawn into it: the
     /// targets.
@@ -492,16 +445,12 @@ impl Stages<'_> {
             .collect::<Result<_, _>>()?;
         let usage = ImageUsage::DEPTH_STENCIL_ATTACHMENT;
         let depth: Target = square(work.context, (format, SIDE, samples), usage)?;
-        let cleared = Load::Clear(ClearValue::DepthStencil {
-            depth: 1.0,
-            stencil: 0,
-        });
         let unpainted = Load::Clear(ClearValue::Float(UNPAINTED));
         let pass = Pass {
             colour: &attach(shown.iter(), unpainted),
             depth_stencil: Some(DepthStencilAttachment {
                 view: &depth.view,
-                depth_load: cleared,
+                depth_load: FARTHEST,
                 stencil_load: Load::Keep,
             }),
             area: everywhere(),
@@ -532,7 +481,7 @@ impl Stages<'_> {
             (one, &[whole(COLOUR)])
         };
         let count = u32::try_from(targets.len()).map_err(|_| Error::TooMany)?;
-        let stage = self.module(affecting(effect, count))?;
+        let stage = module(work.context, affecting(effect, count))?;
         let drawn = |stage, multisample: Multisample| {
             let tests = (Some(nearer(DEPTH)), multisample);
             work.pipeline(Shades::Own(stage), targets, tests)
@@ -579,15 +528,12 @@ impl Stages<'_> {
             });
             self.work.varied(&Fixed {
                 shades: Shades::Own(&self.plain[0]),
-                topology: Topology::TriangleStrip,
-                restart: false,
                 depth_stencil: Some(nearer(format)),
-                targets: &[whole(COLOUR)],
-                multisample: ONE_SAMPLE,
                 rasterization: Rasterization {
                     depth_bias,
                     ..CULLED
                 },
+                ..Fixed::plain(Topology::TriangleStrip, &[whole(COLOUR)])
             })
         };
         let (level, up, down) = (
@@ -609,47 +555,26 @@ impl Stages<'_> {
     /// What the fragments of the points measure, or of the two rectangles.
     fn measured(&self, points: bool) -> Result<Vec<Picture>, Error> {
         let work = self.work;
-        let (vertex, fragment) = (self.module(measured())?, self.module(measuring(points))?);
-        let drawn: RenderPipeline = work.varied(&Fixed {
-            shades: Shades::Both(&vertex, &fragment),
-            topology: if points {
-                Topology::Points
-            } else {
-                Topology::TriangleStrip
-            },
-            restart: false,
-            depth_stencil: None,
-            targets: &[whole(MEASURED)],
-            multisample: ONE_SAMPLE,
-            rasterization: Rasterization {
-                cull: CullMode::None,
-                ..CULLED
-            },
-        })?;
-        let shown = work.target(MEASURED, 1)?;
-        let pass = Pass {
-            colour: &[attached(
-                &shown.1,
-                Load::Clear(ClearValue::Uint(UNMEASURED)),
-            )],
-            depth_stencil: None,
-            area: everywhere(),
-        };
-        let (name, corners, layer) = if points {
-            (POINTS, 1, DOTTED..BETWEEN)
+        let vertex = module(work.context, measured())?;
+        let fragment = module(work.context, measuring(points))?;
+        let (name, topology, corners, layer) = if points {
+            (POINTS, Topology::Points, 1, DOTTED..BETWEEN)
         } else {
-            (VARYINGS, SQUARE, RECTANGLES..INSTANCES)
+            (
+                VARYINGS,
+                Topology::TriangleStrip,
+                SQUARE,
+                RECTANGLES..INSTANCES,
+            )
         };
-        let mut commands = work.context.command_buffer();
-        work.lay(
-            &mut commands,
-            &pass,
-            (&self.instances, corners, [0.0; 4]),
-            &[(&drawn, layer)],
-        )?;
-        work.run(&commands)?;
-        work.pictures(core::iter::once(&shown), (1, None), |_| {
-            Subject::Stage(name, 1)
+        let drawn = work.varied(&Fixed {
+            shades: Shades::Both(&vertex, &fragment),
+            rasterization: UNCULLED,
+            ..Fixed::plain(topology, &[whole(MEASURED)])
+        })?;
+        let bound = work.bound(&self.instances);
+        work.measured(name, |drawer| {
+            drawer.draw(&PLAINLY.draw(&drawn, &bound), 0..corners, layer)
         })
     }
 }
@@ -688,7 +613,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
         }
     }
     if work.states(MEASURED, asked(1)) {
-        if f64::from(work.largest_point()) >= f64::from(LARGEST_POINT) {
+        if f64::from(work.limits().max_point_size) >= f64::from(LARGEST_POINT) {
             left.extend(stages.measured(true)?);
         }
         left.extend(stages.measured(false)?);

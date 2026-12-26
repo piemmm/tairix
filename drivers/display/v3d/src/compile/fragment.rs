@@ -164,11 +164,13 @@ fn reads_quads(shader: &Shader) -> bool {
 }
 
 /// What a fragment stage's varyings and payload gave, until each input is
-/// fed: the W at each pixel's centre and its depth, where they were taken,
+/// fed: the W at each pixel's centre and its depth, where they were taken, how
+/// far across its point's square it lies and how far up, where it is on one,
 /// and each varying whose word is held in scratch.
 pub(super) struct Entered {
     centre: Option<Src>,
     depth: Option<Src>,
+    place: Option<[Src; 2]>,
     stored: Vec<(Held, Src)>,
 }
 
@@ -179,42 +181,36 @@ impl Sel<'_> {
         self.add0(AddOp::Msf)
     }
 
-    /// The payload taken and every varying `form` loads interpolated, before
-    /// anything else is computed: the hardware gives them in turn, each into
-    /// the word it feeds.
-    pub(super) fn varyings(
-        &mut self,
-        setting: &FragmentSetting,
-        form: &FragmentForm,
-    ) -> Result<Entered, Refusal> {
-        let placed = |which| {
-            self.shader
-                .inputs
-                .iter()
-                .find(|port| port.carries == Carries::Fixed(which))
-                .copied()
-        };
-        let (frag_coord, point) = (placed(Fixed::FragCoord), placed(Fixed::PointCoord));
-        let point = point.filter(|_| setting.points && form.point_place);
+    /// The payload taken, a point's place and every varying `form` loads
+    /// interpolated, before anything else is computed: the hardware gives them
+    /// in that order, a varying into the word it feeds.
+    pub(super) fn varyings(&mut self, form: &FragmentForm) -> Result<Entered, Refusal> {
+        let shader = self.shader;
+        let frag_coord = shader
+            .inputs
+            .iter()
+            .any(|port| port.carries == Carries::Fixed(Fixed::FragCoord));
         let smooth = |centroid: bool| {
             form.varyings.iter().any(|varying| {
                 varying.interpolation == Interpolation::Smooth && varying.centroid == centroid
             })
         };
         let mut taken = |wanted: bool, rf: u8| wanted.then(|| self.entered(rf)).transpose();
-        let centre = taken(
-            frag_coord.is_some() || point.is_some() || smooth(false),
-            CENTRE_W,
-        )?;
+        let centre = taken(frag_coord || form.point_place || smooth(false), CENTRE_W)?;
         let centroid = taken(smooth(true), CENTROID_W)?;
-        let depth = taken(frag_coord.is_some(), RASTER_DEPTH)?;
+        let depth = taken(frag_coord, RASTER_DEPTH)?;
+        let place = if form.point_place {
+            let mut axis = || {
+                let into = self.temp()?;
+                self.interpolated(into, Interpolation::Smooth, centre)
+            };
+            Some([axis()?, axis()?])
+        } else {
+            None
+        };
         let mut stored = Vec::new();
         let words = |port: &Port| port.first..port.first.saturating_add(port.words);
-        for word in point.iter().flat_map(words) {
-            self.vary(word, Interpolation::Smooth, centre, &mut stored)?;
-        }
         let located = |port: &&Port| matches!(port.carries, Carries::Located { .. });
-        let shader = self.shader;
         let mut loads = form.varyings.iter();
         for word in shader.inputs.iter().filter(located).flat_map(words) {
             let varying = loads.next().ok_or(Refusal::Malformed)?;
@@ -224,13 +220,13 @@ impl Sel<'_> {
         Ok(Entered {
             centre,
             depth,
+            place,
             stored,
         })
     }
 
-    /// The next component of a varying interpolated as `how` says, by `w`
-    /// where it varies with perspective, into the private word `word`, or
-    /// listed in `stored` where that is held in scratch.
+    /// The next component of a varying into the private word `word`, or listed
+    /// in `stored` where that is held in scratch.
     fn vary(
         &mut self,
         word: u32,
@@ -238,11 +234,24 @@ impl Sel<'_> {
         w: Option<Src>,
         stored: &mut Vec<(Held, Src)>,
     ) -> Result<(), Refusal> {
-        let held = *self.private.get(word as usize).ok_or(Refusal::Malformed)?;
-        let into = match held {
-            Held::Temp(t) => t,
-            Held::Scratch(_) => self.temp()?,
-        };
+        match *self.private.get(word as usize).ok_or(Refusal::Malformed)? {
+            Held::Temp(into) => self.interpolated(into, how, w).map(drop),
+            held @ Held::Scratch(_) => {
+                let into = self.temp()?;
+                let value = self.interpolated(into, how, w)?;
+                push(stored, (held, value))
+            }
+        }
+    }
+
+    /// The next component of a varying interpolated as `how` says, by `w`
+    /// where it varies with perspective, in the temporary `into`.
+    fn interpolated(
+        &mut self,
+        into: u32,
+        how: Interpolation,
+        w: Option<Src>,
+    ) -> Result<Src, Refusal> {
         self.temps
             .get_mut(into as usize)
             .ok_or(Refusal::Malformed)?
@@ -252,10 +261,7 @@ impl Sel<'_> {
             load.a = Some(w.ok_or(Refusal::Malformed)?);
         }
         self.emit(load)?;
-        if matches!(held, Held::Scratch(_)) {
-            push(stored, (held, Src::Loc(Loc::Temp(into))))?;
-        }
-        Ok(())
+        Ok(Src::Loc(Loc::Temp(into)))
     }
 
     /// Each input a varying did not feed as it was loaded.
@@ -296,10 +302,15 @@ impl Sel<'_> {
                         self.pick(zero, one)?
                     })?;
                 }
-                // A point's place came with the varyings; no other primitive
-                // has one.
-                Fixed::PointCoord if setting.points => continue,
-                Fixed::PointCoord => {}
+                Fixed::PointCoord => {
+                    // No other primitive has a place, and the hardware counts
+                    // a point's rows from its lower edge.
+                    if let Some([across, up]) = entered.place {
+                        value(across)?;
+                        let height = self.f(1.0)?;
+                        value(self.add(AddOp::FSub, height, up)?)?;
+                    }
+                }
                 Fixed::SampleId | Fixed::SamplePosition => {
                     return Err(Refusal::Unsupported(Unsupported::PerSample))
                 }

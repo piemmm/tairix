@@ -254,7 +254,6 @@ impl fmt::Display for Answered {
 pub const fn lost(loss: Loss) -> &'static str {
     match loss {
         Loss::Overran => "it ran past its deadline",
-        Loss::Reset => "a reset took its work",
         Loss::Fault => "the device found it malformed",
         Loss::OutOfMemory => "the host refused memory it needed",
     }

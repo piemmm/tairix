@@ -84,16 +84,16 @@ pub(crate) struct Imported {
 }
 
 /// What is told each time a timeline advances or goes, a context ends, or a
-/// watched job starts due before every other: a server answering waits it
-/// holds for its clients, and watching their jobs.
+/// watched job's time begins, due before every other: a server answering waits
+/// it holds for its clients, and watching their jobs.
 pub(crate) trait Watch: Send + Sync {
     /// `timeline` of `context` advanced or went, or, for `None`, the context
     /// was lost or destroyed. Told under the device's lock: it must only note
     /// it.
     fn moved(&self, context: ContextKey, timeline: Option<TimelineKey>);
-    /// A job started whose deadline falls before any other running job's, so
-    /// a wait bounded by the soonest deadline must be bounded again. Told
-    /// under the device's lock: it must only note it.
+    /// A job's time began to count, its deadline before every other there was,
+    /// so a wait bounded by the soonest must be bounded again. Told under the
+    /// device's lock: it must only note it.
     fn sooner(&self);
 }
 
@@ -389,7 +389,6 @@ pub(crate) struct Job<B: Backend> {
     /// Its own signals, then its queue's fence.
     signals: Points,
     span: u64,
-    deadline: Option<u64>,
     /// What its pipelines need of the device's pool.
     need: Need<B>,
 }
@@ -416,15 +415,26 @@ pub(crate) struct JobId {
     pub(crate) job: JobKey,
 }
 
-/// One queue family's engine: how much it runs at once, what it runs now,
-/// the queues of the jobs a reset spared, in the order those first ran, to
-/// be served ahead of the queues with work ready for it, which are served in
-/// turn, and how many queues of live contexts it serves, so its list of them
-/// always has room for all, that room charged to the heap.
-struct Engine {
+/// A job on an engine, kept apart from its context's own record so that it is
+/// ended at its deadline though its context goes first.
+struct Running<B: Backend> {
+    job: JobId,
+    /// Never the last hold on it: the job's [`Dispatch`] has one until the job
+    /// has left its engine.
+    context: Arc<B::Context>,
+    span: u64,
+}
+
+/// One queue family's engine: how much it runs at once, what it runs now, in
+/// the order it was handed over, when the first of those is past its deadline,
+/// the queues with work ready for it, served in turn, and how many queues of
+/// live contexts it serves, so its list of them always has room for all, that
+/// room charged to the heap.
+struct Engine<B: Backend> {
     depth: usize,
-    in_flight: Vec<JobId>,
-    spared: VecDeque<(ContextKey, usize)>,
+    in_flight: VecDeque<Running<B>>,
+    /// The first's alone, as those behind it may not have started.
+    due: Option<u64>,
     runnable: Charged<VecDeque<(ContextKey, usize)>>,
     queues: usize,
 }
@@ -438,7 +448,8 @@ pub(crate) struct Dispatch<B: Backend> {
     pub(crate) context: Arc<B::Context>,
     pub(crate) queue: usize,
     pub(crate) ops: Arc<Work<B>>,
-    pub(crate) deadline: u64,
+    /// How long it may run, in nanoseconds.
+    pub(crate) span: u64,
     /// What it borrows of the pool, given back when it is done.
     pub(crate) lease: Lease<B>,
 }
@@ -461,7 +472,7 @@ pub(crate) enum Point {
 pub(crate) struct Model<B: Backend> {
     info: DeviceInfo,
     heaps: ArrayVec<Arc<Budget>, MAX_MEMORY_HEAPS>,
-    engines: ArrayVec<Engine, MAX_QUEUE_FAMILIES>,
+    engines: ArrayVec<Engine<B>, MAX_QUEUE_FAMILIES>,
     /// Each context's state, apart, so a slot a released one leaves keeps
     /// little: the table's room is the device's, charged to the heap.
     contexts: Table<ContextKey, Box<ContextState<B>>>,
@@ -498,15 +509,13 @@ impl<B: Backend> Model<B> {
         let none = || Charge::take(&[&heap], 0, Held::Host);
         let mut engines = ArrayVec::new();
         for &depth in depths {
-            let mut in_flight = Vec::new();
+            let mut in_flight = VecDeque::new();
             in_flight.try_reserve_exact(depth).map_err(exhausted)?;
-            let mut spared = VecDeque::new();
-            spared.try_reserve_exact(depth).map_err(exhausted)?;
             engines
                 .try_push(Engine {
                     depth,
                     in_flight,
-                    spared,
+                    due: None,
                     runnable: Charged::new(VecDeque::new(), none()?)?,
                     queues: 0,
                 })
@@ -525,7 +534,7 @@ impl<B: Backend> Model<B> {
 
     /// Tell `watch` of every timeline that advances or goes, every context
     /// that ends — told once, for its timelines too — and every watched job
-    /// that starts due before every other.
+    /// whose time begins, due before every other.
     pub(crate) fn watch(&mut self, watch: Arc<dyn Watch>) {
         self.watch = Some(watch);
     }
@@ -545,10 +554,9 @@ impl<B: Backend> Model<B> {
     /// Whether an engine with room has work ready for it: what
     /// [`Self::dispatch`] would hand out.
     pub(crate) fn has_ready(&self) -> bool {
-        self.engines.iter().any(|engine| {
-            engine.in_flight.len() < engine.depth
-                && !(engine.spared.is_empty() && engine.runnable.is_empty())
-        })
+        self.engines
+            .iter()
+            .any(|engine| engine.in_flight.len() < engine.depth && !engine.runnable.is_empty())
     }
 
     pub(crate) const fn info(&self) -> &DeviceInfo {
@@ -953,13 +961,12 @@ impl<B: Backend> Model<B> {
     /// Release the context, answering everything it held for the caller to
     /// let go without the device's lock, and then to fit the pool to the
     /// pipelines still alive. Its queued work goes with it; work already
-    /// on an engine is let finish and then discarded.
+    /// on an engine runs on to its end or its deadline and is then discarded.
     pub(crate) fn destroy_context(&mut self, key: ContextKey) -> Option<Box<ContextState<B>>> {
         let context = self.contexts.remove(key)?;
         self.tell(key, None);
         for engine in &mut self.engines {
             engine.runnable.retain(|&(owner, _)| owner != key);
-            engine.spared.retain(|&(owner, _)| owner != key);
         }
         for queue in &context.queues {
             if let Some(engine) = self.engines.get_mut(queue.engine) {
@@ -1448,7 +1455,6 @@ impl<B: Backend> Model<B> {
             waits,
             signals,
             span: request.span,
-            deadline: None,
             need,
         };
         let Self {
@@ -1532,8 +1538,8 @@ impl<B: Backend> Model<B> {
     }
 
     /// The next job any engine with room should run, the queues ready for
-    /// each served in turn, its deadline counted from `clock` once what it
-    /// borrows of the pool is had. The pool is looked at first, as a job just
+    /// each served in turn, its time counted from `clock` where it is the
+    /// first its engine has. The pool is looked at first, as a job just
     /// ended may have let go the last of a pipeline, and fitted again as it
     /// lends: answers too what the look let go, to be dropped without the
     /// device's lock.
@@ -1556,8 +1562,7 @@ impl<B: Backend> Model<B> {
             if engine.in_flight.len() >= engine.depth {
                 return None;
             }
-            let spared = engine.spared.pop_front();
-            let (key, queue_index) = spared.or_else(|| engine.runnable.pop_front())?;
+            let (key, queue_index) = engine.runnable.pop_front()?;
             let Some(context) = contexts.get_mut(key).map(Box::as_mut) else {
                 continue;
             };
@@ -1571,14 +1576,11 @@ impl<B: Backend> Model<B> {
             let Some(queue) = queues.get_mut(queue_index) else {
                 continue;
             };
-            // A spared job's queue may be listed too, for the job after it.
-            if spared.is_none() {
-                queue.listed = false;
-            }
+            queue.listed = false;
             let Some(&job_key) = queue.jobs.get(queue.dispatched) else {
                 continue;
             };
-            let Some(job) = jobs.get_mut(job_key) else {
+            let Some(job) = jobs.get(job_key) else {
                 continue;
             };
             if !live || !reached(timelines, &job.waits) {
@@ -1586,37 +1588,82 @@ impl<B: Backend> Model<B> {
             }
             queue.dispatched += 1;
             let lease = pool.take(job.need);
-            let deadline = clock().saturating_add(job.span);
-            job.deadline = Some(deadline);
             let id = JobId {
                 context: key,
                 job: job_key,
             };
-            engine.in_flight.push(id);
+            engine.in_flight.push_back(Running {
+                job: id,
+                context: Arc::clone(&context.device),
+                span: job.span,
+            });
             let dispatch = Dispatch {
                 engine: engine_index,
                 job: id,
                 context: Arc::clone(&context.device),
                 queue: queue_index,
                 ops: Arc::clone(&job.ops),
-                deadline,
+                span: job.span,
                 lease,
             };
-            if B::WATCHED && soonest.is_none_or(|at| deadline < at) {
-                if let Some(watch) = &self.watch {
-                    watch.sooner();
-                }
-            }
+            self.time_first(engine_index, soonest, clock);
             self.list_ready(key);
             return Some(dispatch);
         }
     }
 
+    /// Count the time of the first job on the engine from `clock`, unless it
+    /// is counted already, telling the watch where it runs out before
+    /// `soonest`, the soonest deadline there was. A backend that meters its
+    /// own work counts its own.
+    fn time_first(&mut self, engine: usize, soonest: Option<u64>, clock: &dyn Fn() -> u64) {
+        let Some(engine) = self.engines.get_mut(engine).filter(|_| B::WATCHED) else {
+            return;
+        };
+        if engine.due.is_some() {
+            return;
+        }
+        let Some(first) = engine.in_flight.front() else {
+            return;
+        };
+        let due = clock().saturating_add(first.span);
+        engine.due = Some(due);
+        if soonest.is_none_or(|at| due < at) {
+            if let Some(watch) = &self.watch {
+                watch.sooner();
+            }
+        }
+    }
+
+    /// Take the job off its engine, the time of the one behind it counted
+    /// from `clock` where it was the first.
+    fn leave_engine(&mut self, index: usize, id: JobId, clock: &dyn Fn() -> u64) {
+        let soonest = self.earliest_deadline();
+        let Some(engine) = self.engines.get_mut(index) else {
+            return;
+        };
+        let Some(at) = engine.in_flight.iter().position(|held| held.job == id) else {
+            return;
+        };
+        let _ = engine.in_flight.remove(at);
+        if at == 0 {
+            engine.due = None;
+            self.time_first(index, soonest, clock);
+        }
+    }
+
     /// The job ran to its end on `engine`, or ended losing its context for
-    /// `lost`. A job whose context was lost or released meanwhile signals
-    /// nothing.
-    pub(crate) fn complete(&mut self, engine: usize, id: JobId, lost: Option<Loss>) -> Woken {
+    /// `lost`; the time of the one behind it there is counted from `clock`. A
+    /// job whose context was lost or released meanwhile signals nothing.
+    pub(crate) fn complete(
+        &mut self,
+        engine: usize,
+        id: JobId,
+        lost: Option<Loss>,
+        clock: &dyn Fn() -> u64,
+    ) -> Woken {
         let mut woken = Woken::new();
+        self.leave_engine(engine, id, clock);
         let Self {
             contexts,
             engines,
@@ -1630,9 +1677,6 @@ impl<B: Backend> Model<B> {
                 watch.moved(id.context, timeline);
             }
         };
-        if let Some(engine) = engines.get_mut(engine) {
-            engine.in_flight.retain(|&running| running != id);
-        }
         let Some(context) = contexts.get_mut(id.context).map(Box::as_mut) else {
             return woken;
         };
@@ -1672,127 +1716,23 @@ impl<B: Backend> Model<B> {
     /// When the soonest running job's deadline falls, where the backend's
     /// work is watched from outside.
     pub(crate) fn earliest_deadline(&self) -> Option<u64> {
-        if !B::WATCHED {
-            return None;
-        }
-        self.engines
-            .iter()
-            .flat_map(|engine| engine.in_flight.iter())
-            .filter_map(|id| self.contexts.get(id.context)?.jobs.get(id.job)?.deadline)
-            .min()
+        self.engines.iter().filter_map(|engine| engine.due).min()
     }
 
     /// Answer one running job past its deadline at `now` as overran, losing
-    /// its context, and answer that context as the device holds it: no
-    /// device that needs watching can stop its work, so its own answer, when
-    /// it comes, finds nothing to complete.
+    /// its context, and answer that context as the device holds it, gone from
+    /// the model though it may be: the device's own answer to the job, when it
+    /// comes, finds nothing to complete.
     pub(crate) fn expire_one(&mut self, now: u64) -> Option<Arc<B::Context>> {
-        let (engine, id, device) = self.engines.iter().enumerate().find_map(|(engine, held)| {
-            held.in_flight.iter().find_map(|&id| {
-                let context = self.contexts.get(id.context)?;
-                let due = context.jobs.get(id.job)?.deadline? <= now;
-                due.then(|| (engine, id, Arc::clone(&context.device)))
-            })
+        let (engine, id, device) = self.engines.iter().enumerate().find_map(|(at, engine)| {
+            let first = engine.in_flight.front()?;
+            (engine.due? <= now).then(|| (at, first.job, Arc::clone(&first.context)))
         })?;
         // A lost context's waiters are woken as it is lost, so nothing else
         // is left to rouse.
-        let _woken = self.complete(engine, id, Some(Loss::Overran));
+        let _woken = self.complete(engine, id, Some(Loss::Overran), &|| now);
         Some(device)
     }
-
-    /// The engine was reset because a job on it overran: of the jobs
-    /// `started` says had begun, the context of every one past its deadline
-    /// is lost for that, and the context of every other is lost for the
-    /// reset; the rest, which overran nothing, run again first, in the order
-    /// they first ran, ahead of what came after them.
-    pub(crate) fn reset(&mut self, engine_index: usize, now: u64, started: &dyn Fn(JobId) -> bool) {
-        let Self {
-            contexts,
-            engines,
-            discarded,
-            watch,
-            ..
-        } = self;
-        let watch = watch.as_deref();
-        let tell = |context| {
-            if let Some(watch) = watch {
-                watch.moved(context, None);
-            }
-        };
-        let Some(engine) = engines.get_mut(engine_index) else {
-            return;
-        };
-        let mut in_flight = core::mem::take(&mut engine.in_flight);
-        // Overruns first, so a context whose own work overran is lost for
-        // that, whatever else of its had begun.
-        for &id in &in_flight {
-            if let Some((context, true)) = begun(contexts, id, now, started) {
-                lose((context, id.context), Loss::Overran, engines, discarded);
-                tell(id.context);
-            }
-        }
-        for &id in &in_flight {
-            if let Some((context, _)) = begun(contexts, id, now, started) {
-                lose((context, id.context), Loss::Reset, engines, discarded);
-                tell(id.context);
-            }
-        }
-        // In reverse, each ahead of the last: ahead too of any an earlier
-        // reset spared, as those first ran after these.
-        for &id in in_flight.iter().rev() {
-            let Some(context) = contexts.get_mut(id.context).map(Box::as_mut) else {
-                continue;
-            };
-            // Its loss already told of every timeline it held.
-            if context.lost.is_some() {
-                if let Some(job) = context.jobs.remove(id.job) {
-                    leave_queue(context, &job, id.job);
-                    context.release(&job.waits, |_| ());
-                    context.release(&job.signals, |_| ());
-                }
-                continue;
-            }
-            let Some(job) = context.jobs.get_mut(id.job) else {
-                continue;
-            };
-            job.deadline = None;
-            let Some(queue) = context.queues.get_mut(job.queue) else {
-                continue;
-            };
-            queue.dispatched = queue.dispatched.saturating_sub(1);
-            if let Some(engine) = engines.get_mut(engine_index) {
-                // The room reserved for the engine's depth holds it: spared
-                // and running jobs together never pass that depth.
-                if engine.spared.len() < engine.spared.capacity() {
-                    engine.spared.push_front((id.context, job.queue));
-                }
-            }
-        }
-        in_flight.clear();
-        if let Some(engine) = engines.get_mut(engine_index) {
-            engine.in_flight = in_flight;
-        }
-    }
-}
-
-/// The context of a job `started` says had begun, and whether the job is
-/// past its deadline at `now`: work that had not begun overran nothing.
-fn begun<'c, B: Backend>(
-    contexts: &'c mut Table<ContextKey, Box<ContextState<B>>>,
-    id: JobId,
-    now: u64,
-    started: &dyn Fn(JobId) -> bool,
-) -> Option<(&'c mut ContextState<B>, bool)> {
-    if !started(id) {
-        return None;
-    }
-    let context = contexts.get_mut(id.context).map(Box::as_mut)?;
-    let overran = context
-        .jobs
-        .get(id.job)?
-        .deadline
-        .is_some_and(|deadline| deadline <= now);
-    Some((context, overran))
 }
 
 /// Whether every wait has been met.
@@ -1809,7 +1749,7 @@ fn reached(timelines: &SlotMap<TimelineKey, TimelineState>, waits: &[(TimelineKe
 /// it serves, and a queue is filed once, so filing allocates nothing.
 fn list_ready<B: Backend>(
     contexts: &mut Table<ContextKey, Box<ContextState<B>>>,
-    engines: &mut ArrayVec<Engine, MAX_QUEUE_FAMILIES>,
+    engines: &mut ArrayVec<Engine<B>, MAX_QUEUE_FAMILIES>,
     key: ContextKey,
 ) {
     let Some(context) = contexts.get_mut(key).map(Box::as_mut) else {
@@ -1906,7 +1846,7 @@ fn leave_queue<B: Backend>(context: &mut ContextState<B>, job: &Job<B>, key: Job
 fn lose<B: Backend>(
     (context, key): (&mut ContextState<B>, ContextKey),
     loss: Loss,
-    engines: &mut ArrayVec<Engine, MAX_QUEUE_FAMILIES>,
+    engines: &mut ArrayVec<Engine<B>, MAX_QUEUE_FAMILIES>,
     discarded: &mut Vec<Job<B>>,
 ) {
     if context.lost.is_some() {
@@ -1936,7 +1876,6 @@ fn lose<B: Backend>(
     }
     for engine in engines.iter_mut() {
         engine.runnable.retain(|&(owner, _)| owner != key);
-        engine.spared.retain(|&(owner, _)| owner != key);
     }
     timelines.values().for_each(TimelineState::rouse_waiters);
 }

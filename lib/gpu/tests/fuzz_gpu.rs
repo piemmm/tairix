@@ -46,7 +46,7 @@ mod work;
 
 use std::sync::Arc;
 
-use common::{below, draw_word_extent, index_of, sweep, MEMORY};
+use common::{below, index_of, sweep, MEMORY};
 use tairix_abi::time::MonotonicClock;
 use tairix_gpu::{Device, NoThreads, QueueFamily, SoftwareDesc, DEFAULT_SUBGROUP_SIZE};
 

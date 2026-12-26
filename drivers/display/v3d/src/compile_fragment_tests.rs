@@ -479,8 +479,9 @@ OpStore %second %two",
     }
 }
 
-/// A point's place comes ahead of its varyings; what draws no points has
-/// none, and is given nought.
+/// A point's place comes ahead of its varyings, its row counted up from its
+/// square's lower edge and given counted down; what draws no points has none,
+/// and is given nought.
 #[test]
 fn a_point_s_place_is_loaded_only_where_points_are_drawn() {
     let points = Stage {
@@ -498,7 +499,8 @@ OpStore %colour %all",
         ..Stage::default()
     };
     let across = each(|lane| lane / 16.0);
-    let down = each(|lane| 1.0 - lane / 32.0);
+    let up = each(|lane| lane / 32.0);
+    let down = up.map(|up| 1.0 - up);
     let tint = each(|lane| lane * lane);
     let at = |values| component(values, [1.0; N], 0.5);
     for drawn in [true, false] {
@@ -511,7 +513,7 @@ OpStore %colour %all",
         assert_eq!(form(&program).varyings.len(), 1);
         let mut batch = quads();
         let place = if drawn {
-            batch.varyings = vec![at(across), at(down), at(tint)];
+            batch.varyings = vec![at(across), at(up), at(tint)];
             [across, down]
         } else {
             batch.varyings = vec![at(tint)];

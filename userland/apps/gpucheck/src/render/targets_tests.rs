@@ -9,7 +9,8 @@ use tairix_gpu::ColourMask;
 
 use super::*;
 use crate::render::rules::{
-    self, blended, covered, every_pixel, held, inside, kept, positions, texel, word, Misread,
+    self, blended, covered, every_pixel, held, hold, index, inside, kept, masked, positions, texel,
+    word, Misread,
 };
 use crate::render::small::{unsigned_noughts, COUNTED, DRAWN_INTO, SAMPLES};
 use crate::tests::expected;
@@ -30,7 +31,7 @@ impl Canvas {
     }
 
     fn at(&mut self, (x, y): (u16, u16), sample: usize) -> &mut [f32; 4] {
-        let pixel = usize::from(y) * usize::from(SIDE) + usize::from(x);
+        let pixel = index(SIDE, (x, y));
         &mut self.held[pixel * self.samples as usize + sample]
     }
 
@@ -78,17 +79,6 @@ fn cleared(value: ClearValue) -> [f32; 4] {
         ClearValue::Sint(value) => value.map(|word| f32::from(i16::try_from(word).expect("small"))),
         ClearValue::DepthStencil { .. } => panic!("a depth"),
     }
-}
-
-/// `value`'s channels `mask` names, over the rest of `held`.
-fn masked(mask: ColourMask, value: [f32; 4], held: [f32; 4]) -> [f32; 4] {
-    core::array::from_fn(|channel| {
-        if mask.bits() >> channel & 1 != 0 {
-            value[channel]
-        } else {
-            held[channel]
-        }
-    })
 }
 
 /// The samples each of a picture's first layers is drawn into.
@@ -249,12 +239,7 @@ fn each_format_is_left_as_vulkan_defines() {
             Subject::Tested(format, samples) => (testing(format, samples), COLOUR),
             _ => panic!("{}", picture.of),
         };
-        let rules = Picture {
-            bytes: canvas.bytes(format),
-            ..picture.clone()
-        };
-        assert_eq!(rules.bytes.len(), picture.bytes.len(), "{}", picture.of);
-        assert_eq!(picture.differing(&rules), None, "{}", picture.of);
+        hold(picture, canvas.bytes(format));
         assert!(!seen.contains(&picture.of), "{} twice", picture.of);
         seen.push(picture.of);
     }

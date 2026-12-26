@@ -25,27 +25,6 @@ pub(crate) fn index_of(value: u64) -> usize {
     usize::try_from(value).expect("within a small memory")
 }
 
-/// An offset or size drawn to land inside, at the edge of, or past `limit`.
-pub(crate) fn draw_extent(rng: &mut Prng, limit: u64) -> u64 {
-    match rng.below(8) {
-        0 => 0,
-        1 => limit,
-        2 => limit + 4,
-        3 => u64::MAX - rng.below(8) as u64,
-        _ => rng.below(usize::try_from(limit).unwrap_or(0) + 1) as u64,
-    }
-}
-
-/// [`draw_extent`], whole words three times in four.
-pub(crate) fn draw_word_extent(rng: &mut Prng, limit: u64) -> u64 {
-    let raw = draw_extent(rng, limit);
-    if rng.below(4) == 0 {
-        raw
-    } else {
-        raw & !3
-    }
-}
-
 /// Run `round` with `test`'s seeded stream, `rounds` at a time, until the
 /// budget elapses, or once where there is none.
 pub(crate) fn sweep(test: &str, rounds: u32, mut round: impl FnMut(&mut Prng)) {

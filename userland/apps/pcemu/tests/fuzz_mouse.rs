@@ -233,14 +233,12 @@ fn run(rng: &mut Prng) {
             // The host's pointer the driver follows, anywhere, under the
             // same hostile modes and ranges as the motion.
             6 => {
-                let mut edge_biased = || match rng.below(4) {
-                    0 => 0,
-                    1 => u16::MAX,
-                    _ => rng.next_u16(),
+                let mut coordinate = || {
+                    u16::try_from(rng.edge_biased_at_most(usize::from(u16::MAX))).expect("a word")
                 };
                 let at = HostPointer {
-                    x: edge_biased(),
-                    y: edge_biased(),
+                    x: coordinate(),
+                    y: coordinate(),
                 };
                 let buttons = rng.next_u8();
                 run.machine.board_mut().point(at, buttons);

@@ -207,6 +207,7 @@ pub fn info(total_ram_bytes: u64, qpus: u32) -> Result<DeviceInfo, DriverError> 
         spirv_version: Version::NEWEST,
         features: Features::BINDING_ARRAYS
             .with(Features::SAMPLER_ANISOTROPY)
+            .with(Features::MIRROR_CLAMP_TO_EDGE)
             .with(Features::WIDE_LINES)
             .with(Features::LARGE_POINTS)
             .with(Features::FRAGMENT_STORES)
@@ -404,7 +405,9 @@ mod tests {
             [4096, 4096, 4096, 2048]
         );
         assert_eq!(limits.max_sampler_anisotropy, 16);
-        assert!(info.features.contains(Features::SAMPLER_ANISOTROPY));
+        assert!(info
+            .features
+            .contains(Features::SAMPLER_ANISOTROPY.with(Features::MIRROR_CLAMP_TO_EDGE)));
         assert_eq!(
             (limits.max_color_attachments, limits.max_point_size),
             (4, 512)

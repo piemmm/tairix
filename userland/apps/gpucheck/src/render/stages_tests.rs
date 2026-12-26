@@ -5,14 +5,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::render::rules::{covered, every_pixel, kept, positions, texel, word, CENTRE};
+use crate::render::rules::{
+    covered, every_pixel, floor, hold, index, kept, positions, texel, word, CENTRE,
+};
+use crate::render::small::UNMEASURED;
 use crate::tests::expected;
 
 const PIXELS: usize = SIDE as usize * SIDE as usize;
-
-fn index((x, y): (u16, u16)) -> usize {
-    usize::from(y) * usize::from(SIDE) + usize::from(x)
-}
 
 /// A target's samples, what each is added to beside, and their depths, as the
 /// rules leave them.
@@ -50,13 +49,13 @@ impl Tested {
                 // A pixel of one sample may lie on the edge between the two,
                 // which one or the other covers alike.
                 assert!(self.samples == 1 || (along + down - 1.0).abs() > 0.01);
-                covers[index((x, y))][usize::from(along + down > 1.0)] |= 1 << sample;
+                covers[index(SIDE, (x, y))][usize::from(along + down > 1.0)] |= 1 << sample;
             }
         }
         for pixel in every_pixel(SIDE) {
-            for covers in covers[index(pixel)] {
+            for covers in covers[index(SIDE, pixel)] {
                 for sample in (0..self.samples as usize).filter(|at| covers >> at & 1 != 0) {
-                    let at = index(pixel) * self.samples as usize + sample;
+                    let at = index(SIDE, pixel) * self.samples as usize + sample;
                     let (depth, colour) = gives(pixel, sample, covers);
                     let Some(depth) = depth else { continue };
                     assert!((depth - self.depth[at]).abs() > 0.01, "too near to call");
@@ -175,13 +174,6 @@ fn offset(scale: f32) -> Tested {
     tested
 }
 
-/// `value`, from nought, as a whole number: none is near one.
-fn whole_number(value: f32) -> f32 {
-    let whole = value.floor();
-    assert!((0.05..0.95).contains(&(value - whole)), "{value}");
-    whole
-}
-
 /// The pictures of what is measured, by the rules.
 fn points() -> Vec<[f32; 4]> {
     let mut held =
@@ -191,8 +183,8 @@ fn points() -> Vec<[f32; 4]> {
         let [side, tag, ..] = colour;
         let corner = [rect[0] - side / 2.0, rect[1] - side / 2.0];
         for (x, y) in covered(SIDE, [corner[0], corner[1], side, side], CENTRE) {
-            let along = |at: u16, corner: f32| whole_number(f32::from(at) + 0.5 - corner);
-            held[index((x, y))] = [along(x, corner[0]), along(y, corner[1]), 1.0, tag];
+            let along = |at: u16, corner: f32| floor(f32::from(at) + 0.5 - corner);
+            held[index(SIDE, (x, y))] = [along(x, corner[0]), along(y, corner[1]), 1.0, tag];
         }
     }
     held
@@ -210,11 +202,11 @@ fn varyings(deep: bool) -> Vec<[f32; 4]> {
             // Each end's share of a value given over its distance.
             let (near, far) = (1.0 - along, along / FARTHER);
             let seen = if deep { far / (near + far) } else { along };
-            let seen = whole_number(ACROSS * seen);
-            held[index((x, y))] = [
+            let seen = floor(ACROSS * seen);
+            held[index(SIDE, (x, y))] = [
                 seen,
-                whole_number(ACROSS * along),
-                whole_number(f32::from(y) + 0.5),
+                floor(ACROSS * along),
+                floor(f32::from(y) + 0.5),
                 seen * f32::from(CENTROIDS) + colour[1] + f32::from(rect[2] > 0.0),
             ];
         }
@@ -235,8 +227,8 @@ fn each_stage_leaves_what_vulkan_defines() {
     let mut seen = 0;
     for picture in &pictures {
         let rules = match picture.of {
-            Subject::Stage(POINTS, _) => measured_bytes(&points()),
-            Subject::Stage(VARYINGS, _) => measured_bytes(&varyings(true)),
+            Subject::Named(POINTS) => measured_bytes(&points()),
+            Subject::Named(VARYINGS) => measured_bytes(&varyings(true)),
             Subject::Stage(name, samples) | Subject::Beside(_, name, samples) => {
                 let at = EFFECTS.iter().position(|(_, called, _)| *called == name);
                 let at = at.expect("an effect's");
@@ -249,12 +241,7 @@ fn each_stage_leaves_what_vulkan_defines() {
             Subject::Offset(_) => offset(1.0).bytes(),
             _ => continue,
         };
-        let rules = Picture {
-            bytes: rules,
-            ..picture.clone()
-        };
-        assert_eq!(rules.bytes.len(), picture.bytes.len(), "{}", picture.of);
-        assert_eq!(picture.differing(&rules), None, "{}", picture.of);
+        hold(picture, rules);
         seen += 1;
     }
     // Five of one sample and all seven of four, each with what it is added to

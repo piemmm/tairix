@@ -14,7 +14,7 @@ use tairix_gpu::{
 };
 
 use super::common::Make;
-use super::{draw_word_extent, index_of};
+use super::index_of;
 
 /// Rounds per sweep. Miri interprets every operation, so it drives a handful.
 pub(super) const ROUNDS: u32 = if cfg!(miri) { 2 } else { 300 };
@@ -217,28 +217,28 @@ pub(super) fn draw_command(rng: &mut Prng, shapes: &[Shape]) -> Recorded {
             let count = 1 + rng.below(4);
             let regions = (0..count)
                 .map(|_| CopyRegion {
-                    src_offset: draw_word_extent(rng, shapes[src].size),
-                    dst_offset: draw_word_extent(rng, limit),
-                    size: draw_word_extent(rng, limit.min(shapes[src].size) / 2),
+                    src_offset: rng.word_extent(shapes[src].size),
+                    dst_offset: rng.word_extent(limit),
+                    size: rng.word_extent(limit.min(shapes[src].size) / 2),
                 })
                 .collect();
             Recorded::Copy { src, dst, regions }
         }
         1 => Recorded::Fill {
             dst,
-            offset: draw_word_extent(rng, limit),
-            size: draw_word_extent(rng, limit),
+            offset: rng.word_extent(limit),
+            size: rng.word_extent(limit),
             word: rng.next_u32(),
         },
         _ => {
-            let len = usize::try_from(draw_word_extent(rng, limit))
+            let len = usize::try_from(rng.word_extent(limit))
                 .unwrap_or(0)
                 .min(MAX_UPDATE_BYTES);
             let mut data = vec![0u8; len];
             rng.fill(&mut data);
             Recorded::Update {
                 dst,
-                offset: draw_word_extent(rng, limit),
+                offset: rng.word_extent(limit),
                 data,
             }
         }

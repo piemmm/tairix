@@ -40,7 +40,10 @@ zusammen.
 Sie zeichnet in ein Bild jeder Art, in die die GPU zeichnen kann, mischt
 dabei Farben über das hinaus, was jede Art aufnehmen kann, und prüft,
 was ein Zeichenprogramm sonst noch tun darf: Pixel auslassen, ihre Tiefe
-festlegen oder nur einen Teil eines Pixels bedecken.
+festlegen oder nur einen Teil eines Pixels bedecken. Sie probiert jede Art
+von Form und mehrere Linienbreiten aus, jede Regel, nach der eine
+Zeichnung Gezeichnetes verdecken, mischen oder platzieren kann, und jede
+Art, auf die ein Zeichenprogramm Daten und Bilder lesen kann.
 Außerdem zeichnet sie anhand einer Liste im Speicher, die die
 erste zu zeichnende Kopie einer Form nennt, worauf eine GPU, die das
 nicht kann, antworten muss, indem sie das Zeichnen aufgibt. Anschließend

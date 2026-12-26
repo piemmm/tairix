@@ -1203,12 +1203,10 @@ pub fn unheld(answer: &Answer) -> Vec<&'static str> {
     ];
     let pictures = answer.render.iter().flat_map(|render| {
         let left = |name| {
-            let wide = Subject::Wide(name);
-            render.pictures.iter().any(|picture| picture.of == wide)
+            let named = Subject::Named(name);
+            render.pictures.iter().any(|picture| picture.of == named)
         };
-        render::wide::PICTURES
-            .into_iter()
-            .filter(move |name| !left(*name))
+        render::named().filter(move |name| !left(*name))
     });
     steps
         .into_iter()

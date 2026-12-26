@@ -147,6 +147,6 @@ Waits, completions and the watchdog stay on the loop, and so does noting a
 client's exit or `Close`, whose contexts a worker destroys. The loop takes
 one call a turn, so no stream of calls holds back an exit, a completion or
 the watchdog, and refuses a call whose caller the kernel cannot attest in the
-shared status frame, unread. A device that
-cannot stop a job once started has one past its deadline answered as overran:
-its context is lost and its driver told.
+shared status frame, unread. A job past its deadline is answered as overran,
+though its client has gone: its context is lost and its driver told, on every
+device that does not time its own work.

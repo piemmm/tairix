@@ -15,9 +15,10 @@
 //!   a hostile event it refuses changes nothing;
 //! * a credit never lets more than its window be outstanding.
 //!
-//! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
-//! plain `cargo test` and `cargo xtask fuzz` extends it to a wall-clock
-//! budget.
+//! Inputs are drawn from a per-run-seeded `Prng`, a number the protocol
+//! limits often at either limit, so that a limit written wrong shows in the
+//! smoke sweep. That sweep runs on a plain `cargo test`, and `cargo xtask
+//! fuzz` extends it to a wall-clock budget.
 
 use tairix_abi::font_ipc::FamilyKey;
 use tairix_fuzzseed::Prng;
@@ -25,22 +26,25 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_arm::cpu::Unmodelled;
+use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::desktop::menu::{
     MenuPlateView, MenuRowMarks, MenuRowView, MenuTree, MENU_DEPTH_MOST, MENU_ROWS_MOST,
     MENU_TEXT_MOST,
 };
 use tairix_riscos_kernel::desktop::{
-    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST, COORD_MOST,
-    OPEN_MOST,
+    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST,
+    BAR_PICTURE_MOST, COORD_MOST, OPEN_MOST,
 };
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
+use tairix_riscos_kernel::memory::policy::MOST_PAGES;
 use tairix_riscos_kernel::memory::{Bits, Shared};
 use tairix_riscos_kernel::probe::session::{
     Breakpoint, Fpa, Go, Line, Look, Reason, Registers, Request, Seen, Traced, Vfp, MOST_AFTER,
     MOST_BEFORE, MOST_MEMORY, MOST_STACK, SWI_LIMIT,
 };
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_kernel::swi::X;
 use tairix_riscos_machine::boundary::{Refusal, Register, Why, KINDS};
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
@@ -51,9 +55,33 @@ use tairix_riscos_session::protocol::{
     SOUND_FRAME, SPEAKER_RATE_MOST, SPEAKER_TARGET_MOST, TYPED_MOST,
 };
 use tairix_riscos_session::ring::{Ring, RECORD_MOST, RING_BYTES};
+use tairix_riscos_vdu::display::{
+    EIG_MOST, POINTER_COLOURS, POINTER_HEIGHT_MOST, POINTER_WIDTH_MOST,
+};
 use tairix_sandbox::wire::Writer;
 
 const SMOKE_RUNS: u64 = 2000;
+
+/// A number of `0..=most`, either end of it often.
+fn up_to(rng: &mut Prng, most: u32) -> u32 {
+    u32::try_from(rng.edge_biased_at_most(most as usize)).expect("at most a word")
+}
+
+/// A number of `1..=most`, either end of it often.
+fn from_one(rng: &mut Prng, most: u32) -> u32 {
+    1 + up_to(rng, most - 1)
+}
+
+/// A colour word.
+fn colour(rng: &mut Prng) -> u32 {
+    up_to(rng, 0xFF_FFFF)
+}
+
+/// Rows of the tallest screen: the first, and how many.
+fn rows(rng: &mut Prng) -> [u32; 2] {
+    let lines = from_one(rng, SCREEN_MOST);
+    [up_to(rng, SCREEN_MOST - lines), lines]
+}
 
 fn input(rng: &mut Prng) -> InputEvent {
     match rng.below(9) {
@@ -68,7 +96,7 @@ fn input(rng: &mut Prng) -> InputEvent {
             buttons: rng.next_u32() & 7,
         },
         5 => InputEvent::Typed {
-            code: rng.next_u32() % (TYPED_MOST + 1),
+            code: up_to(rng, TYPED_MOST),
         },
         6 => InputEvent::Focus {
             window: rng.next_u32(),
@@ -96,7 +124,8 @@ fn input(rng: &mut Prng) -> InputEvent {
 
 /// A coordinate within the desktop's bound.
 fn coord(rng: &mut Prng) -> i32 {
-    rng.next_u32().cast_signed() % COORD_MOST
+    let from_least = up_to(rng, 2 * COORD_MOST.unsigned_abs());
+    from_least.cast_signed() - COORD_MOST
 }
 
 /// Edges the protocol carries: within the desktop's bound, the right way
@@ -131,7 +160,7 @@ fn menu_tree(rng: &mut Prng, window: Option<u32>) -> Vec<u8> {
                 .map(|text| MenuRowView {
                     text,
                     marks: MenuRowMarks::from_bits(rng.next_u8() & 0xF).expect("known"),
-                    writable: (rng.below(2) == 0).then(|| rng.next_u32() % (room_most + 1)),
+                    writable: (rng.below(2) == 0).then(|| up_to(rng, room_most)),
                 })
                 .collect()
         })
@@ -163,7 +192,7 @@ fn menu_tree(rng: &mut Prng, window: Option<u32>) -> Vec<u8> {
 fn menu_answered(rng: &mut Prng) -> MenuAnswered {
     let rows_most = u32::try_from(MENU_ROWS_MOST).expect("a small bound");
     let rows: Vec<u32> = (0..=rng.below(MENU_DEPTH_MOST))
-        .map(|_| rng.next_u32() % rows_most)
+        .map(|_| up_to(rng, rows_most - 1))
         .collect();
     let path = MenuPath::of(&rows).expect("a path");
     let serial = rng.next_u32();
@@ -206,23 +235,23 @@ fn font(rng: &mut Prng) -> DesktopFont {
         } else {
             FamilyKey::MONO
         },
-        size: (rng.below(2) == 0).then(|| 1 + rng.next_u16() % 0xFFFF),
+        size: (rng.below(2) == 0)
+            .then(|| u16::try_from(from_one(rng, u16::MAX.into())).expect("a size")),
     }
 }
 
 /// A sound desktop screen: every field within the bounds the protocol
 /// carries.
 fn desktop_screen(rng: &mut Prng) -> DesktopScreen {
-    let side = |rng: &mut Prng| rng.next_u32() % (Furniture::MOST + 1);
     DesktopScreen {
-        width: 1 + rng.next_u32() % SCREEN_MOST,
-        height: 1 + rng.next_u32() % SCREEN_MOST,
-        eig: rng.next_u32() % (DesktopScreen::EIG_MOST + 1),
+        width: from_one(rng, SCREEN_MOST),
+        height: from_one(rng, SCREEN_MOST),
+        eig: up_to(rng, DesktopScreen::EIG_MOST),
         furniture: Furniture {
-            title: side(rng),
-            vertical_bar: side(rng),
-            horizontal_bar: side(rng),
-            border: side(rng),
+            title: up_to(rng, Furniture::MOST),
+            vertical_bar: up_to(rng, Furniture::MOST),
+            horizontal_bar: up_to(rng, Furniture::MOST),
+            border: up_to(rng, Furniture::MOST),
         },
     }
 }
@@ -251,6 +280,10 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         Platform::Bits32,
         Platform::Machine(Machine::Archimedes),
     ]);
+    let ram_most = match platform.machine() {
+        Some(machine) => machine.ram_pages(),
+        None => u32::try_from(MOST_PAGES).expect("32-bit addresses"),
+    };
     let command = match rng.below(21) {
         20 => Command::Menu(menu_answered(rng)),
         16 => Command::QuitTask {
@@ -274,25 +307,22 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         15 => Command::DesktopScreen(desktop_screen(rng)),
         14 => Command::Debug(debug_request(rng)),
         13 => Command::Speaker((rng.below(2) == 0).then(|| Speaker {
-            rate: 1 + rng.next_u32() % SPEAKER_RATE_MOST,
-            target: rng.next_u32() % (SPEAKER_TARGET_MOST + 1),
+            rate: from_one(rng, SPEAKER_RATE_MOST),
+            target: up_to(rng, SPEAKER_TARGET_MOST),
             queued: rng.next_u32(),
             received: rng.next_u64(),
         })),
         8 => Command::Begin(Begin {
-            ram_pages: match platform.machine() {
-                Some(machine) => rng.next_u32() % (machine.ram_pages() + 1),
-                None => rng.next_u32() % (1 << 20),
-            },
+            ram_pages: up_to(rng, ram_most),
             platform,
-            memo_pages: 1 + rng.next_u32() % MEMO_MOST,
-            slot_bytes: (1 + rng.next_u32() % 0x2000) * 0x1000,
+            memo_pages: from_one(rng, MEMO_MOST),
+            slot_bytes: from_one(rng, u32::MAX / PAGE_SIZE) * PAGE_SIZE,
             real_time: rng.next_u64(),
             zone: (rng.below(2) == 0).then(|| Zoned {
                 store: &bytes,
                 name: &name,
             }),
-            keyboard: rng.next_u32() % 0x80,
+            keyboard: up_to(rng, 0x7F),
             font: font(rng),
             screen: desktop_screen(rng),
             pressure: band(rng),
@@ -367,8 +397,11 @@ impl Bodies {
         let text = (0..rng.at_most(64))
             .map(|_| 1 + rng.next_u8() % 255)
             .collect();
-        let (width, height) = (1 + rng.next_u32() % 32, 1 + rng.next_u32() % 32);
-        let pixels = (0..width * height).map(|_| rng.next_u8() % 4).collect();
+        let width = from_one(rng, POINTER_WIDTH_MOST);
+        let height = from_one(rng, POINTER_HEIGHT_MOST);
+        let pixels = (0..width * height)
+            .map(|_| rng.next_u8() % (POINTER_COLOURS + 1))
+            .collect();
         let line = noise(rng, LINE_MOST);
         let printed = printable(rng, 64);
         let rings: Vec<[i32; 4]> = (0..rng.below(4)).map(|_| edges(rng)).collect();
@@ -387,10 +420,12 @@ impl Bodies {
             })
             .collect();
         let nested = Nested::encode(&views).expect("room");
-        let bar_size = if rng.below(8) == 0 {
-            [0, 0]
-        } else {
-            [1 + rng.next_u32() % 8, 1 + rng.next_u32() % 8]
+        let few = 1 + rng.next_u32() % 8;
+        let bar_size = match rng.below(8) {
+            0 => [0, 0],
+            1 => [from_one(rng, BAR_PICTURE_MOST), few],
+            2 => [few, from_one(rng, BAR_PICTURE_MOST)],
+            _ => [few, 1 + rng.next_u32() % 8],
         };
         let bar_pixels = (0..bar_size[0] * bar_size[1])
             .flat_map(|_| {
@@ -438,20 +473,23 @@ fn event(rng: &mut Prng) -> Vec<u8> {
 fn breakpoint(rng: &mut Prng) -> Breakpoint {
     match rng.below(4) {
         0 => Breakpoint::Code(rng.next_u32() & !1),
-        1 => Breakpoint::Memory(Watch {
-            start: rng.next_u32() >> 1,
-            length: 1 + rng.next_u32() % 0x1000,
-            watching: if rng.below(2) == 0 {
-                Watching::Writes
-            } else {
-                Watching::Accesses
-            },
-        }),
+        1 => {
+            let length = from_one(rng, u32::MAX);
+            Breakpoint::Memory(Watch {
+                start: up_to(rng, u32::MAX - (length - 1)),
+                length,
+                watching: if rng.below(2) == 0 {
+                    Watching::Writes
+                } else {
+                    Watching::Accesses
+                },
+            })
+        }
         2 => {
             let either = rng.below(2) == 0;
-            let most = if either { 0x2_0000 } else { SWI_LIMIT };
+            let number = up_to(rng, SWI_LIMIT - 1);
             Breakpoint::Swi {
-                number: rng.next_u32() % most,
+                number: if either { number & !X } else { number },
                 either,
             }
         }
@@ -461,6 +499,8 @@ fn breakpoint(rng: &mut Prng) -> Breakpoint {
 
 /// A sound request of the session's debugger.
 fn debug_request(rng: &mut Prng) -> Request {
+    let count =
+        |rng: &mut Prng, most: u8| u8::try_from(up_to(rng, most.into())).expect("at most a byte");
     match rng.below(7) {
         0 => Request::Attach,
         1 => Request::Detach,
@@ -472,13 +512,10 @@ fn debug_request(rng: &mut Prng) -> Request {
             number: rng.next_u32(),
             code: rng.next_u32(),
             thumb: rng.below(2) == 0,
-            lines: (
-                rng.next_u8() % (MOST_BEFORE + 1),
-                rng.next_u8() % (MOST_AFTER + 1),
-            ),
+            lines: (count(rng, MOST_BEFORE), count(rng, MOST_AFTER)),
             memory: rng.next_u32(),
-            bytes: u16::try_from(rng.next_u32() % (u32::from(MOST_MEMORY) + 1)).expect("a size"),
-            stack: rng.next_u8() % (MOST_STACK + 1),
+            bytes: u16::try_from(up_to(rng, MOST_MEMORY.into())).expect("a size"),
+            stack: count(rng, MOST_STACK),
         }),
     }
 }
@@ -565,13 +602,13 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
         0 => Event::Cursor {
             context: rng.next_u32(),
             cursor: (rng.below(2) == 0).then(|| {
-                let top = rng.next_u32() % 16;
+                let bottom = up_to(rng, SCREEN_MOST - 1);
                 Cursor {
-                    x: rng.next_u32() % 4096,
-                    y: rng.next_u32() % 4096,
-                    width: 1 + rng.next_u32() % 64,
-                    top,
-                    bottom: top + rng.next_u32() % 16,
+                    x: up_to(rng, SCREEN_MOST - 1),
+                    y: up_to(rng, SCREEN_MOST - 1),
+                    width: from_one(rng, SCREEN_MOST),
+                    top: up_to(rng, bottom),
+                    bottom,
                     flash: flash(rng),
                 }
             }),
@@ -582,7 +619,7 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
                 width: bodies.width,
                 height: bodies.height,
                 active: (rng.next_u8(), rng.next_u8()),
-                colours: [0; 3].map(|_| rng.next_u32() & 0xFF_FFFF),
+                colours: [0; 3].map(|_| colour(rng)),
                 pixels: &bodies.pixels,
             }),
         },
@@ -597,11 +634,11 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
         4 => Event::Screen {
             context: rng.next_u32(),
             screen: Screen {
-                width: 1 + rng.next_u32() % 4096,
-                height: 1 + rng.next_u32() % 4096,
-                x_eig: rng.next_u32() % 4,
-                y_eig: rng.next_u32() % 4,
-                border: rng.next_u32() & 0xFF_FFFF,
+                width: from_one(rng, SCREEN_MOST),
+                height: from_one(rng, SCREEN_MOST),
+                x_eig: up_to(rng, EIG_MOST),
+                y_eig: up_to(rng, EIG_MOST),
+                border: colour(rng),
                 blanked: rng.below(2) == 0,
             },
         },
@@ -609,12 +646,15 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
             context: rng.next_u32(),
             shown: rng.below(2) == 0,
         },
-        _ => Event::Damage {
-            context: rng.next_u32(),
-            first: rng.next_u32() % 4096,
-            lines: 1 + rng.next_u32() % 4096,
-            offset: rng.next_u32(),
-        },
+        _ => {
+            let [first, lines] = rows(rng);
+            Event::Damage {
+                context: rng.next_u32(),
+                first,
+                lines,
+                offset: rng.next_u32(),
+            }
+        }
     }
 }
 
@@ -650,14 +690,11 @@ fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
                 furniture: rng.next_u32(),
                 bordered: rng.below(2) == 0,
                 title: &bodies.printed,
-                pixels: [
-                    1 + rng.next_u32() % SCREEN_MOST,
-                    1 + rng.next_u32() % SCREEN_MOST,
-                ],
+                pixels: [from_one(rng, SCREEN_MOST), from_one(rng, SCREEN_MOST)],
                 in_front: rng.next_u32(),
                 caret: (rng.below(2) == 0).then(|| Caret {
                     at: [coord(rng), coord(rng), coord(rng)],
-                    ink: rng.next_u32() & 0xFF_FFFF,
+                    ink: colour(rng),
                 }),
                 answered: rng.next_u32(),
                 nested: Nested::of(&bodies.nested).expect("encoded"),
@@ -666,12 +703,15 @@ fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
         1 => Event::WindowGone {
             window: rng.next_u32(),
         },
-        2 => Event::WindowDamage {
-            window: rng.next_u32(),
-            first: rng.next_u32() % 4096,
-            lines: 1 + rng.next_u32() % 4096,
-            offset: rng.next_u32(),
-        },
+        2 => {
+            let [first, lines] = rows(rng);
+            Event::WindowDamage {
+                window: rng.next_u32(),
+                first,
+                lines,
+                offset: rng.next_u32(),
+            }
+        }
         3 => Event::Task {
             context: rng.next_u32(),
             name: (rng.below(2) == 0).then_some(&bodies.printed[..]),
@@ -763,7 +803,7 @@ fn told_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
 
 /// A sound ending of a context, its error's text `text`.
 fn ending<'a>(rng: &mut Prng, text: &'a [u8]) -> Ending<'a> {
-    match rng.below(6) {
+    match rng.below(8) {
         0 => Ending::Exit {
             code: rng.next_u32(),
         },
@@ -792,6 +832,11 @@ fn ending<'a>(rng: &mut Prng, text: &'a [u8]) -> Ending<'a> {
                 bits26: rng.below(2) == 0,
             }
         }
+        5 => Ending::Fault,
+        6 => Ending::Unmodelled(Unmodelled::System {
+            register: rng.next_u32().to_le_bytes(),
+            write: rng.below(2) == 0,
+        }),
         _ => Ending::Quit,
     }
 }
@@ -850,10 +895,16 @@ fn whatever_decodes_reencodes_to_its_own_bytes() {
             _ => {}
         }
         let sound = command(&mut rng);
-        assert!(Command::decode(&sound).is_ok(), "a sound command decodes");
+        assert!(
+            Command::decode(&sound).is_ok(),
+            "a sound command decodes: {sound:?}"
+        );
         reencodes_command(&hostile(&mut rng, &sound));
         let sound = event(&mut rng);
-        assert!(Event::decode(&sound).is_ok(), "a sound event decodes");
+        assert!(
+            Event::decode(&sound).is_ok(),
+            "a sound event decodes: {sound:?}"
+        );
         reencodes_event(&hostile(&mut rng, &sound));
         runs += 1;
     }
@@ -878,8 +929,8 @@ fn a_ring_believes_only_records_the_worker_could_have_put() {
         for _ in 0..200 {
             if rng.below(3) == 0 {
                 let before = front;
-                let offset = rng.next_u32() % (RING_BYTES + 1);
-                let bytes = rng.next_u32() % (RECORD_MOST + 2);
+                let offset = up_to(&mut rng, RING_BYTES);
+                let bytes = up_to(&mut rng, RECORD_MOST + 1);
                 let honest = worker.place(bytes);
                 match front.accept(offset, bytes) {
                     Ok(placed) => {
@@ -889,7 +940,7 @@ fn a_ring_believes_only_records_the_worker_could_have_put() {
                     Err(_) => assert_eq!(front, before, "nothing moved"),
                 }
             }
-            let bytes = 1 + rng.next_u32() % RECORD_MOST;
+            let bytes = from_one(&mut rng, RECORD_MOST);
             if let Some(placed) = worker.place(bytes) {
                 worker.take(placed);
                 assert_eq!(front.accept(placed.offset, placed.bytes), Ok(placed));

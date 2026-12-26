@@ -5,7 +5,7 @@ use tairix_abi::Duration64;
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::{Condvar, Mutex};
 
-use super::{BufferKey, ContextKey, JobId, Point, Request, TimelineKey};
+use super::{BufferKey, ContextKey, Point, Request, TimelineKey};
 use crate::backend::tests::Test;
 use crate::backend::{Backend, NoPool};
 use crate::command::Command;
@@ -155,93 +155,6 @@ fn take(model: &mut Model, now: u64) -> Dispatch {
 }
 
 #[test]
-fn a_reset_spares_every_context_whose_work_had_not_begun() {
-    let mut model = model(1, 3);
-    let contexts: Vec<ContextKey> = (0..3)
-        .map(|_| {
-            model
-                .create_context(None, Upkeep::default(), 0)
-                .expect("a context")
-        })
-        .collect();
-    let (guilty, bystander, collateral) = (contexts[0], contexts[1], contexts[2]);
-    let buffers: Vec<BufferKey> = contexts.iter().map(|&c| buffer(&mut model, c)).collect();
-    let _ = job(&mut model, guilty, 0, buffers[0], &[], &[], 10);
-    let spared = job(&mut model, bystander, 0, buffers[1], &[], &[], 100);
-    let _ = job(&mut model, collateral, 0, buffers[2], &[], &[], 100);
-    let running: Vec<JobId> = (0..3).map(|_| take(&mut model, 0).job).collect();
-    assert!(model.dispatch(&|| 0).0.is_none(), "the engine is full");
-    let (overran, begun) = (running[0], running[2]);
-    model.reset(0, 10, &|job| job == overran || job == begun);
-    assert_eq!(model.status(guilty), Err(Error::Lost(Loss::Overran)));
-    assert_eq!(model.status(collateral), Err(Error::Lost(Loss::Reset)));
-    assert_eq!(model.status(bystander), Ok(()));
-    assert_eq!(reached(&model, bystander, spared), Ok(false));
-    let again = take(&mut model, 20);
-    assert_eq!(again.job, running[1], "the spared job runs again, first");
-    assert!(model.dispatch(&|| 20).0.is_none());
-    let _ = model.complete(again.engine, again.job, None);
-    assert_eq!(reached(&model, bystander, spared), Ok(true));
-}
-
-#[test]
-fn a_spared_job_goes_back_ahead_of_what_was_dispatched_after_it() {
-    let mut model = model(1, 3);
-    let contexts: Vec<ContextKey> = (0..3)
-        .map(|_| {
-            model
-                .create_context(None, Upkeep::default(), 0)
-                .expect("a context")
-        })
-        .collect();
-    let (first, second, guilty) = (contexts[0], contexts[1], contexts[2]);
-    let buffers: Vec<BufferKey> = contexts.iter().map(|&c| buffer(&mut model, c)).collect();
-    // The first context's queue is listed again for its next job as soon as
-    // its first is running.
-    let _ = job(&mut model, first, 0, buffers[0], &[], &[], 100);
-    let _ = job(&mut model, first, 0, buffers[0], &[], &[], 100);
-    let _ = job(&mut model, second, 0, buffers[1], &[], &[], 100);
-    let _ = job(&mut model, guilty, 0, buffers[2], &[], &[], 10);
-    let running: Vec<JobId> = (0..3).map(|_| take(&mut model, 0).job).collect();
-    let overran = running[2];
-    model.reset(0, 10, &|job| job == overran);
-    assert_eq!(model.status(guilty), Err(Error::Lost(Loss::Overran)));
-    let order: Vec<JobId> = (0..2).map(|_| take(&mut model, 20).job).collect();
-    assert_eq!(order, running[..2], "each spared job ahead of the next");
-}
-
-#[test]
-fn spared_jobs_run_again_in_the_order_they_first_ran() {
-    let mut model = model(1, 4);
-    let contexts: Vec<ContextKey> = (0..3)
-        .map(|_| {
-            model
-                .create_context(None, Upkeep::default(), 0)
-                .expect("a context")
-        })
-        .collect();
-    let (first, second, guilty) = (contexts[0], contexts[1], contexts[2]);
-    let buffers: Vec<BufferKey> = contexts.iter().map(|&c| buffer(&mut model, c)).collect();
-    // The first context's two jobs run before the second's, and a job of
-    // the second's waits behind them all.
-    let _ = job(&mut model, first, 0, buffers[0], &[], &[], 100);
-    let _ = job(&mut model, first, 0, buffers[0], &[], &[], 100);
-    let early = take(&mut model, 0).job;
-    let middle = take(&mut model, 0).job;
-    let _ = job(&mut model, second, 0, buffers[1], &[], &[], 100);
-    let late = take(&mut model, 0).job;
-    let _ = job(&mut model, guilty, 0, buffers[2], &[], &[], 10);
-    let overran = take(&mut model, 0).job;
-    let _ = job(&mut model, second, 0, buffers[1], &[], &[], 100);
-    model.reset(0, 10, &|job| job == overran);
-    assert_eq!(model.status(guilty), Err(Error::Lost(Loss::Overran)));
-    let order: Vec<JobId> = (0..3).map(|_| take(&mut model, 20).job).collect();
-    assert_eq!(order, [early, middle, late], "as they first ran");
-    let after = take(&mut model, 20).job;
-    assert_eq!(after.context, second, "then what came after them");
-}
-
-#[test]
 fn an_engine_s_list_grows_by_doubling_so_a_burst_of_contexts_moves_it_few_times() {
     let mut model = model(2, 1);
     let mut rooms = Vec::new();
@@ -278,9 +191,9 @@ fn completions_of_another_context_s_lost_work_signal_nothing() {
     let first = take(&mut model, 0);
     let second_fence = job(&mut model, doomed, 0, mine, &[], &[], 10);
     let second = take(&mut model, 0);
-    let _ = model.complete(first.engine, first.job, Some(Loss::Fault));
+    let _ = model.complete(first.engine, first.job, Some(Loss::Fault), &|| 0);
     assert_eq!(model.status(doomed), Err(Error::Lost(Loss::Fault)));
-    let woken = model.complete(second.engine, second.job, None);
+    let woken = model.complete(second.engine, second.job, None, &|| 0);
     assert!(woken.is_empty());
     assert_eq!(
         reached(&model, doomed, fence),
@@ -311,10 +224,10 @@ fn a_value_is_reached_only_once_every_signal_up_to_it_has_landed() {
         .collect();
     let first = take(&mut model, 0);
     let second = take(&mut model, 0);
-    let woken = model.complete(second.engine, second.job, None);
+    let woken = model.complete(second.engine, second.job, None, &|| 0);
     assert_eq!(model.timeline_value(context, timeline), Ok(0));
     assert_eq!(woken.len(), 1, "only the second queue's fence moved");
-    let woken = model.complete(first.engine, first.job, None);
+    let woken = model.complete(first.engine, first.job, None, &|| 0);
     assert_eq!(model.timeline_value(context, timeline), Ok(2));
     assert_eq!(woken.len(), 2);
 }
@@ -373,79 +286,18 @@ fn a_timeline_no_one_waits_on_wakes_no_one_as_it_moves() {
     let unwatched = take(&mut model, 0);
     assert!(
         model
-            .complete(unwatched.engine, unwatched.job, None)
+            .complete(unwatched.engine, unwatched.job, None, &|| 0)
             .is_empty(),
         "no waiter, so no wake to make"
     );
     let (fence, value) = job(&mut model, context, 0, target, &[], &[], 10);
     let _waiter = model.point(context, fence, value).expect("waited");
     let watched = take(&mut model, 0);
-    assert_eq!(model.complete(watched.engine, watched.job, None).len(), 1);
-}
-
-#[test]
-fn a_context_whose_own_work_overran_is_lost_for_that() {
-    let mut model = model(2, 2);
-    let context = model
-        .create_context(None, Upkeep::default(), 0)
-        .expect("a context");
-    let target = buffer(&mut model, context);
-    let _ = job(&mut model, context, 0, target, &[], &[], 100);
-    let _ = job(&mut model, context, 1, target, &[], &[], 10);
-    let _ = take(&mut model, 0);
-    let _ = take(&mut model, 0);
-    // The job that had begun but not overrun is met first.
-    model.reset(0, 10, &|_| true);
-    assert_eq!(model.status(context), Err(Error::Lost(Loss::Overran)));
-}
-
-#[test]
-fn work_that_had_not_begun_overran_nothing() {
-    let mut model = model(1, 2);
-    let guilty = model
-        .create_context(None, Upkeep::default(), 0)
-        .expect("a context");
-    let waiting = model
-        .create_context(None, Upkeep::default(), 0)
-        .expect("a context");
-    let buffers = [buffer(&mut model, guilty), buffer(&mut model, waiting)];
-    let _ = job(&mut model, guilty, 0, buffers[0], &[], &[], 10);
-    let _ = job(&mut model, waiting, 0, buffers[1], &[], &[], 5);
-    let overran = take(&mut model, 0).job;
-    let _ = take(&mut model, 0);
-    // The waiting job's deadline, counted from its dispatch, has passed too.
-    model.reset(0, 10, &|job| job == overran);
-    assert_eq!(model.status(guilty), Err(Error::Lost(Loss::Overran)));
-    assert_eq!(model.status(waiting), Ok(()), "it never ran");
-}
-
-#[test]
-fn a_second_reset_puts_what_it_spares_ahead_of_what_the_first_left() {
-    let mut model = model(1, 4);
-    let contexts: Vec<ContextKey> = (0..4)
-        .map(|_| {
-            model
-                .create_context(None, Upkeep::default(), 0)
-                .expect("a context")
-        })
-        .collect();
-    let buffers: Vec<BufferKey> = contexts.iter().map(|&c| buffer(&mut model, c)).collect();
-    for (at, span) in [10, 100, 1000, 1000].into_iter().enumerate() {
-        let _ = job(&mut model, contexts[at], 0, buffers[at], &[], &[], span);
-    }
-    let running: Vec<JobId> = (0..4).map(|_| take(&mut model, 0).job).collect();
-    let first = running[0];
-    model.reset(0, 10, &|job| job == first);
-    // Two of the three spared run again before the next reset.
-    let again: Vec<JobId> = (0..2).map(|_| take(&mut model, 20).job).collect();
-    assert_eq!(again, running[1..3]);
-    let overran = again[0];
-    model.reset(0, 130, &|job| job == overran);
-    let order: Vec<JobId> = (0..2).map(|_| take(&mut model, 140).job).collect();
     assert_eq!(
-        order,
-        [running[2], running[3]],
-        "in the order they first ran"
+        model
+            .complete(watched.engine, watched.job, None, &|| 0)
+            .len(),
+        1
     );
 }
 
@@ -469,7 +321,7 @@ fn an_engine_serves_the_queues_ready_for_it_in_turn() {
     ];
     let mut order = Vec::new();
     while let Some(dispatch) = model.dispatch(&|| 0).0 {
-        let _ = model.complete(dispatch.engine, dispatch.job, None);
+        let _ = model.complete(dispatch.engine, dispatch.job, None, &|| 0);
         let ran_one = a_jobs
             .iter()
             .filter(|&&f| reached(&model, one, f) == Ok(true))
@@ -531,7 +383,7 @@ fn a_released_timeline_stays_while_queued_work_holds_it() {
     model.destroy_timeline(context, timeline);
     assert_eq!(model.timeline_value(context, timeline), Ok(0));
     let running = take(&mut model, 0);
-    let _ = model.complete(running.engine, running.job, None);
+    let _ = model.complete(running.engine, running.job, None, &|| 0);
     assert_eq!(model.timeline_value(context, timeline), Err(Error::Stale));
 }
 
@@ -608,7 +460,8 @@ fn a_timeline_let_go_rouses_its_waiters_and_tells_its_watcher() {
     assert!(rouses(&wake, || drop(model.complete(
         running.engine,
         running.job,
-        None
+        None,
+        &|| 0
     ))));
     assert_eq!(
         *told.0.lock(),
@@ -754,10 +607,12 @@ fn a_released_context_s_running_work_is_let_finish_and_discarded() {
     let kept = job(&mut model, staying, 0, b, &[], &[], 10);
     let running = take(&mut model, 0);
     model.destroy_context(gone);
-    assert!(model.complete(running.engine, running.job, None).is_empty());
+    assert!(model
+        .complete(running.engine, running.job, None, &|| 0)
+        .is_empty());
     assert_eq!(model.status(gone), Err(Error::Destroyed));
     let next = take(&mut model, 0);
-    let _ = model.complete(next.engine, next.job, None);
+    let _ = model.complete(next.engine, next.job, None, &|| 0);
     assert_eq!(reached(&model, staying, kept), Ok(true));
     assert!(
         model.dispatch(&|| 0).0.is_none(),
@@ -842,7 +697,7 @@ fn a_timeline_s_pending_signals_are_charged_for_their_room_and_give_it_back_as_t
     assert!(model.memory_taken(context).expect("live").objects >= before + burst);
     let _ = model.signal(context, gate, 1).expect("opened");
     while let Some(dispatch) = model.dispatch(&|| 0).0 {
-        let _ = model.complete(dispatch.engine, dispatch.job, None);
+        let _ = model.complete(dispatch.engine, dispatch.job, None, &|| 0);
     }
     assert_eq!(model.timeline_value(context, timeline), Ok(512));
     assert!(
@@ -854,34 +709,28 @@ fn a_timeline_s_pending_signals_are_charged_for_their_room_and_give_it_back_as_t
 
 #[test]
 fn work_a_lost_context_drops_lets_go_of_the_timelines_it_held() {
-    for overrun in [false, true] {
-        let mut model = model(1, 1);
-        let context = model
-            .create_context(None, Upkeep::default(), 0)
-            .expect("a context");
-        let target = buffer(&mut model, context);
-        let timeline = model.create_timeline(context, 0).expect("a timeline");
-        let _ = job(&mut model, context, 0, target, &[], &[(timeline, 1)], 10);
-        let _ = job(&mut model, context, 0, target, &[], &[(timeline, 2)], 10);
-        let first = take(&mut model, 0);
-        if overrun {
-            model.reset(first.engine, 10, &|_| true);
-        } else {
-            let _ = model.complete(first.engine, first.job, Some(Loss::Fault));
-        }
-        let held = |model: &Model| {
-            model
-                .contexts
-                .get(context)
-                .expect("kept")
-                .timelines
-                .get(timeline)
-                .map(|t| t.holds)
-        };
-        assert_eq!(held(&model), Some(0), "overrun {overrun}");
-        model.destroy_timeline(context, timeline);
-        assert_eq!(held(&model), None, "let go at once, overrun {overrun}");
-    }
+    let mut model = model(1, 1);
+    let context = model
+        .create_context(None, Upkeep::default(), 0)
+        .expect("a context");
+    let target = buffer(&mut model, context);
+    let timeline = model.create_timeline(context, 0).expect("a timeline");
+    let _ = job(&mut model, context, 0, target, &[], &[(timeline, 1)], 10);
+    let _ = job(&mut model, context, 0, target, &[], &[(timeline, 2)], 10);
+    let first = take(&mut model, 0);
+    let _ = model.complete(first.engine, first.job, Some(Loss::Fault), &|| 0);
+    let held = |model: &Model| {
+        model
+            .contexts
+            .get(context)
+            .expect("kept")
+            .timelines
+            .get(timeline)
+            .map(|t| t.holds)
+    };
+    assert_eq!(held(&model), Some(0));
+    model.destroy_timeline(context, timeline);
+    assert_eq!(held(&model), None, "let go at once");
 }
 
 #[test]

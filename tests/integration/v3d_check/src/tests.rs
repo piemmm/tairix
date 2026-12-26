@@ -149,7 +149,8 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
 }
 
 /// Every format the V3D states as a target or a depth is drawn into in each
-/// way `formats` states, and every stage's picture made.
+/// way `formats` states, and every effect's picture made; that every one called
+/// by a name of its own is, [`tairix_gpucheck::unheld`] says.
 fn drawn_as_stated(render: &Rendered, formats: &FormatTable) {
     let made = |of: Subject| render.pictures.iter().any(|picture| picture.of == of);
     for format in Format::ALL {
@@ -182,7 +183,7 @@ fn drawn_as_stated(render: &Rendered, formats: &FormatTable) {
     };
     let effects = 5 + 7;
     assert_eq!(count(|of| matches!(of, Subject::Beside(..))), effects);
-    assert_eq!(count(|of| matches!(of, Subject::Stage(..))), effects + 2);
+    assert_eq!(count(|of| matches!(of, Subject::Stage(..))), effects);
 }
 
 #[test]

@@ -521,6 +521,28 @@ fn a_hung_job_is_answered_overran_at_its_deadline_and_the_gpu_reset() {
     assert_eq!(rig.model.breaches(), []);
 }
 
+/// A job that never ends is stopped at its deadline though its program let its
+/// context go: the GPU is reset, and the next program's work runs.
+#[test]
+fn a_hung_job_whose_context_is_gone_is_stopped_at_its_deadline() {
+    let mut rig = rig();
+    let (context, memory, buffer, fence) = hung_fill(&mut rig);
+    drop((fence, buffer, memory, context));
+    let next = rig.context();
+    let (memory, buffer) = make_buffer(&next, 4096);
+    let queued = queue_fill(&next, &buffer, 2);
+    rig.settle();
+    assert_eq!(queued.is_signalled(), Ok(false), "behind the hung job");
+    let resets = rig.model.counts().resets;
+    rig.model.set(Knobs::default());
+    rig.overrun();
+    rig.settle();
+    assert_eq!(rig.model.counts().resets, resets + 1);
+    assert_eq!(queued.wait(Duration64::ZERO), Ok(()));
+    assert!(holds_only(&memory, 4096, 2));
+    assert_eq!(rig.model.breaches(), []);
+}
+
 /// The fill a hanging GPU never answers, left running, and what it holds.
 fn hung_fill(rig: &mut Rig) -> (Context, Allocation, Buffer, Fence) {
     let context = rig.context();

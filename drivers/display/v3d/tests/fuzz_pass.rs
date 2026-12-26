@@ -32,7 +32,8 @@
 //!    depth buffer, a frame resolved past its tiles, a blend made by the
 //!    fragment stage, and the binner's asking for memory.
 //!
-//! Runs a fixed sweep under plain `cargo test`; under `cargo xtask fuzz` it
+//! Under plain `cargo test` it draws a few rounds, and more until each of those
+//! paths is reached, so none is missed by chance; under `cargo xtask fuzz` it
 //! keeps drawing rounds from the logged seed until `TAIRIX_FUZZ_BUDGET_SECS`
 //! has elapsed, and a run stopping short of that fails.
 
@@ -62,8 +63,13 @@ mod common;
 
 use common::blend;
 
-/// Rounds every run makes, all a plain `cargo test` makes.
+/// The rounds every run makes.
 const SMOKE_ROUNDS: usize = 24;
+
+/// The rounds past which a path still unreached never will be: the rarest is
+/// missed by the first [`SMOKE_ROUNDS`] of one run in seventy, so by these of
+/// none.
+const MOST_ROUNDS: usize = 10 * SMOKE_ROUNDS;
 
 /// The most scenes a round draws in its one context.
 const SCENES: usize = 4;
@@ -1302,6 +1308,13 @@ impl Rig {
             "every domain and carve given back"
         );
         assert_eq!(self.model.breaches(), []);
+        let counts = self.model.counts();
+        if counts.overflows > 0 {
+            seen.note(PATHS[4]);
+        }
+        if counts.early_draws > 0 {
+            seen.note(PATHS[5]);
+        }
     }
 }
 
@@ -1316,7 +1329,8 @@ fn scenes_on_the_v3d_are_drawn_as_on_the_software_device() {
     let mut seen = Seen::default();
     let mut rig = Rig::new();
     for number in 0.. {
-        if number >= SMOKE_ROUNDS && !tairix_fuzzseed::within_budget(deadline) {
+        let done = seen.unreached().is_empty() || number >= MOST_ROUNDS;
+        if number >= SMOKE_ROUNDS && done && !tairix_fuzzseed::within_budget(deadline) {
             break;
         }
         rig.round(&mut rng, &software, &mut seen);
@@ -1325,12 +1339,5 @@ fn scenes_on_the_v3d_are_drawn_as_on_the_software_device() {
         !tairix_fuzzseed::within_budget(deadline),
         "a budgeted run spends its budget"
     );
-    let counts = rig.model.counts();
-    if counts.overflows > 0 {
-        seen.note(PATHS[4]);
-    }
-    if counts.early_draws > 0 {
-        seen.note(PATHS[5]);
-    }
     assert_eq!(seen.unreached(), Vec::<String>::new(), "every path reached");
 }

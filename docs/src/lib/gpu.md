@@ -531,11 +531,14 @@ that runs past it **loses its context** (`Loss::Overran`); a lost context
 refuses all work (`Error::Lost`), its waiters wake to the loss, and it only
 releases what it holds. Every other context's work goes on.
 
-A device engine running several jobs at once is reset when one overruns: the
-context of every job past its deadline is lost, as is the context of every
-other job that had begun (`Loss::Reset`), since what it had done cannot be
-vouched for; the rest go back to wait their turn, ahead of what came after
-them. Work the device finds malformed while running it loses its context too
+An engine handed several jobs at once does not say when each starts, so only
+the first of them is held to its deadline, counted from when it became the
+first: a short job behind a long one has all its time once the long one ends,
+and several that never end are stopped one after another, each in its own time.
+Work whose program has ended, or let its context go, is held to its deadline
+like any other, so none is left running with nobody to stop it.
+
+Work the device finds malformed while running it loses its context too
 (`Loss::Fault`), and so does work whose tables the host refuses as it starts,
 past what its submission reserved (`Loss::OutOfMemory`).
 
@@ -599,8 +602,8 @@ and how a ready job runs on an engine. A backend states the device's
 the model took for it, and reads and writes the host-visible kinds; states an
 image's requirements and how its texels lie; makes a bind set's descriptors
 and each pipeline's programs from what the model checked; keeps, under the
-device's lock, whatever its pipelines reserve and their jobs borrow; runs a
-ready job and answers its outcome; and resets an engine.
+device's lock, whatever its pipelines reserve and their jobs borrow; and runs
+a ready job and answers its outcome.
 
 No backend's work — a lowering, a host round trip — is done under the
 device's lock. Memory, and the working memory a pipeline reserves, are charged
@@ -629,7 +632,7 @@ that memory go, or `owe`s it where the device lets it go only as the context
 ends. A pipeline is made with a `Keep`, whose `charge` charges its context and
 the device's working heap for the device memory it keeps before that memory is
 made, the pipeline holding the `Upkeep` it answers. `run` is handed a `Job` —
-its context, its queue, its deadline and its commands, every range proved
+its context, its queue and its commands, every range proved
 within the memories they name, reached in order or by index (`Commands::get`)
 by a backend running a job a piece at a time — and answers it with
 `Job::finish`, run to its end or lost. `Job::answer` answers it the same way
@@ -649,10 +652,12 @@ it holds already (`Upkeep::absorb`) and given back in part as it lets some go
 runs where the context has no other work queued or running, since such work
 was charged against what was kept as it was submitted.
 
-No hardware device can stop a job once started, so the model watches each
-one: a job past its deadline is answered as overran, its context lost and the
-backend told through `lost`, and the job's own answer, when the device gives
-it, finds nothing to complete.
+No hardware device times its own work, so the model watches each engine's
+first job: one past its deadline is answered as overran, its context lost,
+what the context had queued let go, and the backend told through `lost`,
+though its program had let the context go already, so a device that can stop
+the job does. The job's own answer, when the device gives it, finds nothing to
+complete.
 
 The seam carries memory, transfers, compute and rendering over buffers and
 images. A backend makes images (`image`, placed in memory by `place`), their
@@ -693,7 +698,7 @@ driver's process, speaking [`gpu-v1`](../abi/gpu.md) to every process holding
 slow request holds back no other; waits, client exits — their contexts
 destroyed by a worker — and the watchdog stay on the loop, whose wait is
 bounded by the soonest wait's timeout and the device's soonest job deadline;
-a job a worker starts due before every other running job's rouses the loop to
+a job whose time begins, due before every other there was, rouses the loop to
 bound its wait again. Each context's soonest timeout is kept in a
 heap, exact as its waits come and go, so what falls due is found among the
 contexts it is due in alone. The loop looks at what fell due on every turn,
@@ -954,16 +959,12 @@ deadline at a moment the test names as overran, as the runtime serving a
 device does, so a hardware backend's tests drive the watchdog with no channel
 served.
 
-- The model's tests drive engines of any depth through dispatch, completion and
-  reset: a reset losing the overrunning and begun contexts and running the rest
-  again first, in the order they first ran and ahead of any an earlier reset
-  left, a context whose own work overran lost for that, and work that had not
-  begun spared whatever its deadline, out-of-order completions holding a
-  timeline until every earlier signal lands, a timeline no one waits on waking
-  no one, queues served in turn, a queue's order kept with room to spare, an
-  engine's list grown by doubling, memory made for a context released
-  meanwhile refused and given back, work a queue's family does not run
-  refused, and descriptions refused.
+- The model's tests drive engines of any depth through dispatch and
+  completion: out-of-order completions holding a timeline until every earlier
+  signal lands, a timeline no one waits on waking no one, queues served in
+  turn, a queue's order kept with room to spare, an engine's list grown by
+  doubling, memory made for a context released meanwhile refused and given
+  back, work a queue's family does not run refused, and descriptions refused.
 - The backend tests run the model over the software backend and a test
   backend of another texel layout, padded, aligned to pages and placeable in
   one memory type alone: an image is placed by each one's own requirements,
@@ -1153,7 +1154,10 @@ served.
   the device whole and its fence landing once answered, an engine starting no
   more jobs than its depth, a job answered with a loss or dropped unanswered
   losing its context, the watchdog answering an overrun as overran and telling
-  the backend, a context going with the last of its memory and work, what the
+  the backend, though the job's context is gone, and letting go what the
+  context had queued, a job behind another held to its deadline from when that
+  one ends and the loop told where it then falls due sooner, a context going
+  with the last of its memory and work, what the
   device takes past an allocation's size and the host memory holding it
   charged to the context and refused past its limit, an image made, placed
   where the device's requirements say and seen through the device in its own

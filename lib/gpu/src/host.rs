@@ -617,7 +617,10 @@ impl<B: Backend> Served for Shared<B> {
                 self.drive(model);
                 return;
             };
+            let discarded = model.take_discarded();
             drop(model);
+            // Without the device's lock: any may hold the last of a memory.
+            drop(discarded);
             self.backend.lost(&device);
         }
     }

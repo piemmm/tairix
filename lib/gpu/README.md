@@ -52,8 +52,9 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
   range is clamped. A queue runs its work in the order submitted.
 - `Timeline`, `Fence` — a value is reached only once every signal up to it has
   landed; a wait parks and is woken by what advances it.
-- Deadlines — every submission carries one, and one that overruns loses its own
-  context alone.
+- Deadlines — every submission carries one, counted from when it is next to
+  run, and one that overruns loses its own context alone, though its program is
+  gone.
 
 ## Design notes
 
@@ -108,8 +109,8 @@ and render pipelines and `lib/raster`'s stages rasterising its passes.
 
 ## Tests
 
-The model's own tests drive engines of any depth through dispatch, completion
-and reset over a test backend; the backend tests hold an image's placement to
+The model's own tests drive engines of any depth through dispatch and
+completion over a test backend; the backend tests hold an image's placement to
 each backend's requirements and what a binding reaches to the same answer over
 the software backend and a test backend of another layout; the device's tests run the seam on the software device, threads and
 its worker included; the format, texel, image and sampler tests hold every

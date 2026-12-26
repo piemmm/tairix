@@ -1156,7 +1156,7 @@ impl Sel<'_> {
                 None
             }
             Runs::Vertex(..) => None,
-            Runs::Fragment(setting, form) => Some(self.varyings(setting, form)?),
+            Runs::Fragment(_, form) => Some(self.varyings(form)?),
         };
         if self.flow.divergent.iter().any(|&d| d) {
             let exec = self.temp()?;

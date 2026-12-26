@@ -39,7 +39,10 @@ cuatro muestras de cada píxel en una.
 Dibuja en una imagen de cada tipo en el que la GPU puede dibujar,
 mezclando colores más allá de lo que cada uno admite, y comprueba las
 demás cosas que puede hacer un programa de dibujo: omitir píxeles, fijar
-su profundidad o cubrir solo parte de uno.
+su profundidad o cubrir solo parte de uno. Prueba cada tipo de forma y
+varios grosores de línea, cada regla con la que un dibujo puede ocultar,
+mezclar o situar lo que dibuja, y cada manera en que un programa de
+dibujo puede leer datos e imágenes.
 También dibuja a partir de una
 lista en memoria que nombra la primera copia de una forma que se va a
 dibujar, a lo que una GPU que no pueda hacerlo debe responder

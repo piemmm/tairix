@@ -44,7 +44,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::vec::Vec;
 
-use common::{below, draw_word_extent, index_of, sweep, MEMORY};
+use common::{below, index_of, sweep, MEMORY};
 use tairix_abi::gpu::{
     decode_reply, GpuOp, GpuRequest, GpuStatus, GPU_HEADER_LEN, GPU_MAX_REQUEST,
     MAX_CLIENT_CONTEXTS,
@@ -416,7 +416,7 @@ fn change_writes(rng: &mut Prng, writes: &mut [(usize, Vec<u8>)]) {
             *byte ^= 1 << below(rng, 8);
         }
     } else {
-        *at = index_of(draw_word_extent(rng, REGION as u64));
+        *at = index_of(rng.word_extent(REGION as u64));
     }
 }
 

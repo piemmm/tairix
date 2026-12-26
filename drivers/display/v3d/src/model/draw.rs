@@ -64,8 +64,8 @@ pub struct FragmentBatch {
     /// Whether each lane's primitive faces away.
     pub back: [bool; N],
     /// Each component of a varying in the order the program loads them, a
-    /// point's place first: its slope, over W where it varies with
-    /// perspective, and its constant.
+    /// point's place first, across its square and then up it: its slope, over
+    /// W where it varies with perspective, and its constant.
     pub varyings: Vec<([f32; N], Lanes)>,
 }
 

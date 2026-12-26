@@ -1,16 +1,16 @@
-//! What the small pictures share, a target of each format's (`targets`) and
-//! of what else a fragment stage does (`stages`): places of a few pixels, a
-//! layer of them drawn at a time, into one sample a pixel or four, and a
-//! picture read back whole, every sample of a pixel apart.
+//! What the small pictures share: places of a few pixels, a layer of them
+//! drawn at a time, into one sample a pixel or four, and a picture read back
+//! whole, every sample of a pixel apart.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_gpu::{
-    Aspects, BindSetLayout, Buffer, BufferUsage, ColourAttachment, ColourMask, ColourTarget,
-    CommandBuffer, ComputePipeline, Context, DepthStencilState, DescriptorType, Device, Draw,
-    Error, Format, FormatFeatures, ImageUsage, Load, Multisample, Pass, QueueCapabilities, Rect,
-    RenderPipeline, Resource, SampleType, Topology, Viewport,
+    Aspects, BindSetLayout, Buffer, BufferImageCopy, BufferUsage, ClearValue, ColourAttachment,
+    ColourMask, ColourTarget, CommandBuffer, ComputePipeline, Context, DepthStencilState,
+    DescriptorType, Device, Draw, Drawer, Error, Features, Format, FormatFeatures, Image,
+    ImageUsage, Limits, Load, Multisample, Pass, QueueCapabilities, Rect, RenderPipeline, Resource,
+    SampleType, Topology, Viewport,
 };
 use tairix_spirv::enumerant::{
     Capability, Dim, ExecutionMode, ExecutionModel, ImageFormat, ImageOperands,
@@ -22,8 +22,8 @@ use tairix_spirv::{
 
 use super::picture::{Picture, Subject};
 use super::{
-    attached, draw, filled, from_instance, plane, plane_bytes, rect, square, Fixed, Held, Instance,
-    Programs, Shades, Target, CULLED, ONE_SAMPLE, SQUARE,
+    attached, draw, filled, from_instance, plane, rect, square, Fixed, Held, Instance, Programs,
+    Shades, Target, ONE_SAMPLE, SQUARE,
 };
 use crate::images::{bound_in_order, global_id, read_back, resource, words_buffer, CHANNELS};
 use crate::{buffer, bytes_of, compute_pipeline, family, in_binding_order, submit};
@@ -74,9 +74,23 @@ pub(super) const DRAWN_INTO: [u32; FIRSTS as usize] = [0b0011, 0b0110, 0b0100];
 /// The stencil's reference.
 pub(super) const COUNTED: u8 = 1;
 
+/// `value`, one of a picture's own, in the width its pixels are counted in.
+pub(super) fn narrow(value: u32) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+/// The same as a float, exactly.
+pub(super) fn real(value: u32) -> f32 {
+    f32::from(narrow(value))
+}
+
+/// How many `of` holds.
+pub(super) fn count<T>(of: &[T]) -> u32 {
+    u32::try_from(of.len()).unwrap_or(u32::MAX)
+}
+
 /// The column and row of place `at` of a layer.
 pub(super) fn place(at: u32) -> (u16, u16) {
-    let narrow = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
     let across = u32::from(PLACES);
     (narrow(at % across), narrow(at / across))
 }
@@ -92,22 +106,78 @@ pub(super) fn picked(values: [f32; 4], key: u64, pair: u32) -> f32 {
     values[usize::from((key >> (2 * pair)).to_le_bytes()[0] & 3)]
 }
 
-/// All of a picture.
-pub(super) fn everywhere() -> Rect {
-    rect(SIDE.into(), SIDE.into())
+/// Nought or one, by the pair of `key`'s bits numbered `pair`.
+pub(super) fn binary(key: u64, pair: u32) -> f32 {
+    picked([0.0, 1.0, 0.0, 1.0], key, pair)
 }
 
-/// The square every draw is viewed through.
-fn viewport() -> Viewport {
-    Viewport {
-        x: 0.0,
-        y: 0.0,
-        width: f32::from(VIEWED),
-        height: f32::from(VIEWED),
-        min_depth: 0.0,
-        max_depth: 1.0,
+/// The target a stage writes what it measures to, and what it is cleared to.
+pub(super) const MEASURED: Format = Format::Rgba32Uint;
+pub(super) const UNMEASURED: [u32; 4] = [99; 4];
+
+/// All of a picture.
+pub(super) const fn everywhere() -> Rect {
+    rect(SIDE as u32, SIDE as u32)
+}
+
+/// The square every draw is viewed through, but where it says otherwise.
+pub(super) const VIEW: Viewport = Viewport {
+    x: 0.0,
+    y: 0.0,
+    width: VIEWED as f32,
+    height: VIEWED as f32,
+    min_depth: 0.0,
+    max_depth: 1.0,
+};
+
+/// The rectangle, in the pixels a square viewport spans, that `view` puts at
+/// `rect`.
+pub(super) fn seen(view: &Viewport, [left, top, width, height]: [f32; 4]) -> [f32; 4] {
+    let across = f32::from(VIEWED) / view.width;
+    let down = f32::from(VIEWED) / view.height;
+    [
+        (left - view.x) * across,
+        (top - view.y) * down,
+        width * across,
+        height * down,
+    ]
+}
+
+/// What a draw goes through beside its pipeline: a viewport, a stencil
+/// reference and a blend constant.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Through {
+    pub(super) viewport: Viewport,
+    pub(super) reference: u8,
+    pub(super) constant: [f32; 4],
+}
+
+impl Through {
+    /// A draw through this and `pipeline`, of all of a picture, reading
+    /// `vertex_buffers`.
+    pub(super) const fn draw<'a>(
+        &self,
+        pipeline: &'a RenderPipeline,
+        vertex_buffers: &'a [(&'a Buffer, u64)],
+    ) -> Draw<'a> {
+        Draw {
+            blend_constant: self.constant,
+            ..draw(
+                pipeline,
+                vertex_buffers,
+                (self.viewport, everywhere()),
+                self.reference,
+            )
+        }
     }
 }
+
+/// What a draw goes through where nothing says otherwise.
+pub(super) const PLAINLY: Through = Through {
+    viewport: VIEW,
+    reference: COUNTED,
+    constant: [0.0; 4],
+};
 
 /// Every sample of a pixel holding `samples`.
 pub(super) const fn every(samples: u32) -> Multisample {
@@ -196,20 +266,60 @@ impl<'a> Work<'a> {
 
     /// The most of `targets` targets the device draws into at once.
     pub(super) fn most(&self, targets: usize) -> usize {
-        let stated = self.device.info().limits.max_color_attachments;
+        let stated = self.limits().max_color_attachments;
         usize::try_from(stated).map_or(targets, |stated| stated.clamp(1, targets))
     }
 
-    /// The largest point the device draws.
-    pub(super) fn largest_point(&self) -> u32 {
-        self.device.info().limits.max_point_size
+    /// The bounds the device puts on what is asked of it.
+    pub(super) fn limits(&self) -> &Limits {
+        &self.device.info().limits
+    }
+
+    /// Whether the device offers `feature`.
+    pub(super) fn offers(&self, feature: Features) -> bool {
+        self.device.info().features.contains(feature)
     }
 
     /// `instances`, where a draw reads them.
     pub(super) fn hold(&self, instances: impl Iterator<Item = Instance>) -> Result<Held, Error> {
         let words: Vec<u32> = instances.flat_map(|instance| instance.words()).collect();
-        let bytes = bytes_of(&words);
-        filled(self.context, self.reach.0, (&bytes, BufferUsage::VERTEX))
+        self.holding(&bytes_of(&words), BufferUsage::VERTEX)
+    }
+
+    /// A buffer of `bytes` for `usage`.
+    pub(super) fn holding(&self, bytes: &[u8], usage: BufferUsage) -> Result<Held, Error> {
+        filled(self.context, self.reach.0, (bytes, usage))
+    }
+
+    /// The picture called `name` that the draws `record` records leave of a
+    /// target of [`MEASURED`], one sample a pixel.
+    pub(super) fn measured(
+        &self,
+        name: &'static str,
+        record: impl FnOnce(&mut Drawer<'_>) -> Result<(), Error>,
+    ) -> Result<Vec<Picture>, Error> {
+        self.measured_of(Subject::Named(name), record)
+    }
+
+    /// The same, as a picture `of` them.
+    pub(super) fn measured_of(
+        &self,
+        of: Subject,
+        record: impl FnOnce(&mut Drawer<'_>) -> Result<(), Error>,
+    ) -> Result<Vec<Picture>, Error> {
+        let shown = self.target(MEASURED, 1)?;
+        let pass = Pass {
+            colour: &attach(
+                core::iter::once(&shown),
+                Load::Clear(ClearValue::Uint(UNMEASURED)),
+            ),
+            depth_stencil: None,
+            area: everywhere(),
+        };
+        let mut commands = self.context.command_buffer();
+        commands.render_pass(&pass, record)?;
+        self.run(&commands)?;
+        self.pictures(core::iter::once(&shown), (1, None), |_| of)
     }
 
     /// A target of `format` holding `samples` samples a pixel, to be drawn into
@@ -235,12 +345,9 @@ impl<'a> Work<'a> {
     ) -> Result<RenderPipeline, Error> {
         self.varied(&Fixed {
             shades,
-            topology: Topology::TriangleStrip,
-            restart: false,
             depth_stencil,
-            targets,
             multisample,
-            rasterization: CULLED,
+            ..Fixed::plain(Topology::TriangleStrip, targets)
         })
     }
 
@@ -249,31 +356,32 @@ impl<'a> Work<'a> {
         self.programs.pipeline(self.context, fixed)
     }
 
-    /// `pass` recorded into `commands`, each of `layers` drawn into it in turn,
-    /// each instance of `instances` a corner's place or a whole square's, and
-    /// blended by `blend_constant` where one is.
-    pub(super) fn lay(
+    /// `pass` recorded into `commands`, each of `layers` drawn into it in turn
+    /// through what it says, each instance of `instances` a corner's place or a
+    /// whole square's.
+    pub(super) fn lay<'l>(
         &self,
         commands: &mut CommandBuffer,
         pass: &Pass<'_>,
-        (instances, corners, blend_constant): (&Held, u32, [f32; 4]),
-        layers: &[Layer<'_>],
+        (instances, corners): (&Held, u32),
+        layers: impl IntoIterator<Item = (Layer<'l>, Through)>,
     ) -> Result<(), Error> {
-        let bound = from_instance((self.corners, instances), 0);
-        let through = (viewport(), everywhere());
+        let bound = self.bound(instances);
         commands.render_pass(pass, |drawer| {
-            for (pipeline, places) in layers {
-                let layer = Draw {
-                    blend_constant,
-                    ..draw(pipeline, &bound, through, COUNTED)
-                };
-                drawer.draw(&layer, 0..corners, places.clone())?;
+            for ((pipeline, places), through) in layers {
+                drawer.draw(&through.draw(pipeline, &bound), 0..corners, places)?;
             }
             Ok(())
         })
     }
 
-    /// [`Self::lay`] of whole squares, none blended by a constant.
+    /// The vertex buffers a draw of the unit square's corners by `instances`
+    /// binds.
+    pub(super) fn bound<'b>(&'b self, instances: &'b Held) -> [(&'b Buffer, u64); 2] {
+        from_instance((self.corners, instances), 0)
+    }
+
+    /// [`Self::lay`] of whole squares, each drawn [`PLAINLY`].
     pub(super) fn lay_squares(
         &self,
         commands: &mut CommandBuffer,
@@ -281,12 +389,23 @@ impl<'a> Work<'a> {
         instances: &Held,
         layers: &[Layer<'_>],
     ) -> Result<(), Error> {
-        self.lay(commands, pass, (instances, SQUARE, [0.0; 4]), layers)
+        let layers = layers.iter().map(|layer| (layer.clone(), PLAINLY));
+        self.lay(commands, pass, (instances, SQUARE), layers)
+    }
+
+    /// Whether the device runs modules declaring `capability`.
+    pub(super) fn runs(&self, capability: Capability) -> bool {
+        self.device.info().runs(capability)
     }
 
     /// Run `commands` where the device draws.
     pub(super) fn run(&self, commands: &CommandBuffer) -> Result<(), Error> {
         submit(self.context, self.graphics, commands)
+    }
+
+    /// Run `commands` where the device copies.
+    pub(super) fn copy(&self, commands: &CommandBuffer) -> Result<(), Error> {
+        submit(self.context, self.reach.1, commands)
     }
 
     /// What reads the samples of images of `component`, where any family
@@ -345,13 +464,30 @@ impl<'a> Work<'a> {
         targets
             .map(|(format, target)| {
                 let bytes = format.copy_bytes(Aspects::COLOR).ok_or(Error::Malformed)?;
-                let copy = plane(Aspects::COLOR, SIDE, bytes);
-                let part = (&target.image, &copy[..], plane_bytes(SIDE, bytes));
-                let left = read_back(self.context, self.reach, &[part])?;
+                let [copy] = plane(Aspects::COLOR, SIDE, bytes);
+                let left = self.copied(&target.image, copy)?;
                 let left = unsigned_noughts(left, signed_floats(*format));
                 Ok(picture(*format, bytes, left))
             })
             .collect()
+    }
+
+    /// The stencils `target` holds, one sample a pixel, as a picture `of` them.
+    pub(super) fn stencils(&self, target: &Target, of: Subject) -> Result<Picture, Error> {
+        let [copy] = plane(Aspects::STENCIL, SIDE, 1);
+        Ok(Picture {
+            of,
+            side: SIDE,
+            samples: 1,
+            sample_bytes: 1,
+            bytes: self.copied(&target.image, copy)?,
+        })
+    }
+
+    /// The bytes `copy` copies of `image`, packed.
+    pub(super) fn copied(&self, image: &Image, copy: BufferImageCopy) -> Result<Vec<u8>, Error> {
+        let size = u64::from(copy.bytes_per_row) * u64::from(copy.rows_per_image);
+        read_back(self.context, self.reach, &[(image, &[copy], size)])
     }
 
     /// Every sample of each of `targets`, as [`reading`] writes them.

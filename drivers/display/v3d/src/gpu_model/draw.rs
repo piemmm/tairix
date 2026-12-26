@@ -325,7 +325,7 @@ struct Place {
 
 /// A primitive set up: the convex polygon its clip left, the vertices it was
 /// of, whether it faces away, what its depth is offset by, the pixels it may
-/// reach, and a point's square: its left and top edges and its side.
+/// reach, and a point's square: its left and lower edges and its side.
 struct Setup {
     polygon: ArrayVec<Mapped, MAX_CLIP_CORNERS>,
     corners: [usize; 3],
@@ -637,7 +637,7 @@ impl Fixed {
                 let [centre, _] = viewport.clip_line(of[0].clip, of[0].clip)?;
                 let corners = own(centre, of).square(of[0].size);
                 let edge = |sub: i32| f64::from(sub) / f64::from(MESH_SUB_UNITS);
-                square = Some((edge(corners[0].x), edge(corners[0].y), of[0].size));
+                square = Some((edge(corners[0].x), edge(corners[2].y), of[0].size));
                 polygon = ArrayVec::try_from(&corners[..]).ok()?;
                 false
             }
@@ -1008,8 +1008,8 @@ impl Shaded<'_> {
                 batch.depth[at] = single(setup.depth(&quad.piece, middle));
                 batch.back[at] = setup.back;
                 let mut loaded = batch.varyings.iter_mut();
-                if let Some((left, top, side)) = setup.square.filter(|_| on_point) {
-                    for along in [(middle.0 - left) / side, (middle.1 - top) / side] {
+                if let Some((left, lower, side)) = setup.square.filter(|_| on_point) {
+                    for along in [(middle.0 - left) / side, (lower - middle.1) / side] {
                         if let Some((slopes, constants)) = loaded.next() {
                             slopes[at] = single(along * over_w[0]);
                             constants[at] = 0;

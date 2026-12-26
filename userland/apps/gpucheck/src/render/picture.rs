@@ -10,8 +10,8 @@ use tairix_gpu::Format;
 /// What a picture is of.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Subject {
-    /// A target of the wide work, by what it is called.
-    Wide(&'static str),
+    /// One of one sample a pixel, by what it is called.
+    Named(&'static str),
     /// A target of a format, holding so many samples a pixel, drawn into.
     Drawn(Format, u32),
     /// The same, blended into.
@@ -28,14 +28,22 @@ pub enum Subject {
     Stage(&'static str, u32),
     /// The target of a format such a stage blends its colour into, beside.
     Beside(Format, &'static str, u32),
+    /// What vertices read of attributes of a format.
+    Fed(Format),
+    /// A layer's level of an image of a format, a target of its own.
+    Level(Format, u32, u32),
 }
 
 impl fmt::Display for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let samples = match self {
-            Self::Wide(name) => return f.write_str(name),
+            Self::Named(name) => return f.write_str(name),
             Self::Averaged(format) => return write!(f, "the averaged {format:?} target"),
             Self::Offset(format) => return write!(f, "the target offset in {format:?}"),
+            Self::Fed(format) => return write!(f, "the picture of vertices fed {format:?}"),
+            Self::Level(format, layer, level) => {
+                return write!(f, "level {level} of layer {layer} of the {format:?} target")
+            }
             Self::Drawn(format, samples) => {
                 write!(f, "the {format:?} target drawn into")?;
                 samples

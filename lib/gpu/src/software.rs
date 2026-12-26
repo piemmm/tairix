@@ -480,22 +480,19 @@ fn run_ready<'a>(shared: &'a Shared<Software>, mut model: FairGuard<'a, Model<So
         let Some(mut dispatch) = next else {
             return;
         };
-        let outcome = run(
+        let lost = match run(
             &dispatch.ops.ops,
-            dispatch.deadline,
+            now().saturating_add(dispatch.span),
             shared,
             &mut dispatch.lease,
-        );
+        ) {
+            Outcome::Done => None,
+            Outcome::Overran => Some(Loss::Overran),
+            Outcome::Fault => Some(Loss::Fault),
+            Outcome::OutOfMemory => Some(Loss::OutOfMemory),
+        };
         model = shared.model.lock();
-        let (engine, job) = (dispatch.engine, dispatch.job);
-        match outcome {
-            Outcome::Done => woken = model.complete(engine, job, None),
-            Outcome::Fault => woken = model.complete(engine, job, Some(Loss::Fault)),
-            Outcome::OutOfMemory => {
-                woken = model.complete(engine, job, Some(Loss::OutOfMemory));
-            }
-            Outcome::Overran => model.reset(engine, now(), &|_| true),
-        }
+        woken = model.complete(dispatch.engine, dispatch.job, lost, &now);
         let lease = core::mem::take(&mut dispatch.lease);
         let given = model.give_back(lease);
         let discarded = model.take_discarded();

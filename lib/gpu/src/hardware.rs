@@ -41,9 +41,10 @@ use crate::{Error, Loss};
 /// what is ready.
 ///
 /// What it makes it may wait on its device for: the model never holds its
-/// lock across a call. No device here can stop a job once started, so the
-/// model's watchdog answers one past its deadline as overran, losing its
-/// context, and [`lost`](Self::lost) tells the backend so.
+/// lock across a call. The model's watchdog answers a job past its deadline as
+/// overran, losing its context, and [`lost`](Self::lost) tells the backend so:
+/// each engine's first job alone is held to one, counted from when it became
+/// the first, as those behind it may not have started.
 pub trait Hardware: Send + Sync + Sized + 'static {
     /// A context as the device holds it, let go once the model's context and
     /// the last of its memory and jobs are.
@@ -233,7 +234,9 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     /// device's lock, as [`Job::alone`] settles what is kept.
     fn run_bytes(context: &Arc<Self::Context>, commands: Commands<'_, Self>) -> u64;
 
-    /// `context` was lost: let it go once the device answers its work.
+    /// Work of `context` ran past its deadline, losing it: stop that work
+    /// where the device can, and let the context go once the device answers
+    /// it. Told of a context its program has let go too.
     fn lost(&self, context: &Arc<Self::Context>);
 }
 
@@ -466,12 +469,6 @@ impl<H: Hardware> Job<H> {
         self.dispatch.queue
     }
 
-    /// When on the device's clock its deadline falls.
-    #[must_use]
-    pub const fn deadline(&self) -> u64 {
-        self.dispatch.deadline
-    }
-
     /// Its commands, in order.
     #[must_use]
     pub fn commands(&self) -> Commands<'_, H> {
@@ -536,7 +533,12 @@ impl<H: Hardware> Job<H> {
             return;
         };
         let mut model = shared.model.lock();
-        let mut woken = model.complete(self.dispatch.engine, self.dispatch.job, outcome.err());
+        let mut woken = model.complete(
+            self.dispatch.engine,
+            self.dispatch.job,
+            outcome.err(),
+            &|| shared.clock.now_ns(),
+        );
         let given = model.give_back(());
         let discarded = model.take_discarded();
         shared.drive(model);

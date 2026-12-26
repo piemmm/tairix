@@ -42,7 +42,10 @@ Il dessine dans une image de chaque type dans lequel le GPU peut
 dessiner, en fusionnant des couleurs au-delà de ce que chacun peut
 contenir, et vérifie les autres choses qu'un programme de dessin peut
 faire : omettre des pixels, fixer leur profondeur ou n'en couvrir qu'une
-partie.
+partie. Il essaie chaque type de forme et plusieurs largeurs de ligne,
+chaque règle selon laquelle un dessin peut masquer, fusionner ou placer ce
+qu'il dessine, et chaque façon dont un programme de dessin peut lire des
+données et des images.
 Il dessine aussi à partir d'une liste en mémoire qui
 nomme la première copie d'une forme à dessiner, ce à quoi un GPU qui ne
 peut pas le faire doit répondre en abandonnant le dessin. Ensuite, on

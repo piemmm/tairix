@@ -104,7 +104,7 @@ fn every_descriptor_type_round_trips_and_an_unknown_one_is_refused() {
 /// naming the furthest command it can.
 #[test]
 fn every_refusal_crosses_with_its_detail_within_a_body() {
-    let losses = [Loss::Overran, Loss::Reset, Loss::Fault, Loss::OutOfMemory];
+    let losses = [Loss::Overran, Loss::Fault, Loss::OutOfMemory];
     let disagreements = [
         Disagreement::Unordered,
         Disagreement::Missing(1, 2),

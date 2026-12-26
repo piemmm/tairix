@@ -5,7 +5,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::render::rules::{self, every_pixel, inside, unsigned_float, CENTRE, STANDARD};
+use crate::render::rules::{
+    self, every_pixel, hold, index, inside, unsigned_float, CENTRE, STANDARD,
+};
 use crate::tests::expected;
 use crate::{agreement, compare, unheld, Answer, Difference};
 
@@ -16,8 +18,8 @@ fn covered(rect: [f32; 4], into: (f32, f32)) -> Vec<(u16, u16)> {
     rules::covered(SIDE, rect, into)
 }
 
-fn place((x, y): (u16, u16)) -> usize {
-    usize::from(y) * usize::from(SIDE) + usize::from(x)
+fn place(pixel: (u16, u16)) -> usize {
+    index(SIDE, pixel)
 }
 
 /// A channel of nought or one as an eight-bit one.
@@ -35,7 +37,8 @@ fn passes() -> [Vec<u8>; 3] {
     let mut colour = vec![GROUND; PIXELS];
     let mut tags = vec![UNTAGGED; PIXELS];
     let mut depths = vec![1.0f32; PIXELS];
-    let tag = |at: u32, (x, y): (u16, u16)| (at << 16) + (u32::from(y) << 8) + u32::from(x);
+    let across = u32::from(VIEWED);
+    let tag = |at: u32, (x, y): (u16, u16)| (at * across + u32::from(y)) * across + u32::from(x);
     for at in (0..HALVED).chain([FARTHER]) {
         let Instance {
             rect,
@@ -147,17 +150,20 @@ fn averaged() -> Vec<u8> {
 /// The mixed targets by the rules: each write held to what its format holds
 /// before the next adds to it.
 fn mixed() -> [Vec<u8>; 3] {
-    let mut held = MIXED_GROUNDS.map(|ground| vec![ground; PIXELS]);
-    let mut write = |rect: [f32; 4], colour: [f32; 4]| {
-        for pixel in covered(rect, CENTRE) {
+    let side = usize::from(MIXED_SIDE);
+    let mut held = MIXED_GROUNDS.map(|ground| vec![ground; side * side]);
+    let mut write = |[left, top, width, height]: [f32; 4], colour: [f32; 4]| {
+        let rect = [left + MIXED_FROM, top + MIXED_FROM, width, height];
+        for (x, y) in rules::covered(MIXED_SIDE, rect, CENTRE) {
+            let at = usize::from(y) * side + usize::from(x);
             let [ten, eleven, singles] = &mut held;
-            for (channel, more) in ten[place(pixel)].iter_mut().zip(colour) {
+            for (channel, more) in ten[at].iter_mut().zip(colour) {
                 *channel = (*channel + more.min(1.0)).min(1.0);
             }
-            for (channel, more) in eleven[place(pixel)].iter_mut().zip(colour) {
+            for (channel, more) in eleven[at].iter_mut().zip(colour) {
                 *channel += more;
             }
-            singles[place(pixel)] = colour;
+            singles[at] = colour;
         }
     };
     for moved in [0.0, MIXED_SHIFT] {
@@ -204,7 +210,11 @@ fn wide(answer: &mut Answer) -> &mut Vec<Picture> {
 /// Only the wide work's pictures.
 fn alone(answer: &mut Answer) -> &mut Vec<Picture> {
     let pictures = wide(answer);
-    pictures.retain(|picture| matches!(picture.of, Subject::Wide(_)));
+    pictures.retain(|picture| {
+        PICTURES
+            .iter()
+            .any(|name| picture.of == Subject::Named(name))
+    });
     pictures
 }
 
@@ -215,15 +225,11 @@ fn the_wide_work_leaves_what_vulkan_defines_for_its_draws() {
     let [ten, eleven, singles] = mixed();
     let rules = [colour, tags, depths, averaged(), ten, eleven, singles];
     let names: Vec<_> = left.iter().map(|picture| picture.of).collect();
-    assert_eq!(names, PICTURES.map(Subject::Wide), "every picture");
+    assert_eq!(names, PICTURES.map(Subject::Named), "every picture");
     for (left, rules) in left.iter().zip(&rules) {
-        let len = PIXELS * left.sample_bytes as usize;
-        assert_eq!((left.bytes.len(), rules.len()), (len, len), "{}", left.of);
-        let rules = Picture {
-            bytes: rules.clone(),
-            ..left.clone()
-        };
-        assert_eq!(left.differing(&rules), None, "{}", left.of);
+        let len = usize::from(left.side).pow(2) * left.sample_bytes as usize;
+        assert_eq!(left.bytes.len(), len, "{}", left.of);
+        hold(left, rules.clone());
     }
 }
 
@@ -235,9 +241,10 @@ fn the_wide_pictures_show_every_rule_they_ask_of() {
     let [_, tags, _] = passes();
     let shown = |range: Range<u32>| {
         let (words, _) = tags.as_chunks::<4>();
+        let each = u32::from(VIEWED).pow(2);
         words
             .iter()
-            .filter(|word| range.contains(&(u32::from_le_bytes(**word) >> 16)))
+            .filter(|word| range.contains(&(u32::from_le_bytes(**word) / each)))
             .count()
     };
     let layer = LAYER as usize * 16;
@@ -268,7 +275,7 @@ fn a_wide_picture_differing_is_told_by_its_texels() {
     }
     let found = compare(&answered, &expected);
     let [Difference::Picture {
-        of: Subject::Wide("the wide picture of tags"),
+        of: Subject::Named("the wide picture of tags"),
         texels: lone,
         ..
     }, averaged] = &found[..]
@@ -289,10 +296,12 @@ fn a_wide_picture_differing_is_told_by_its_texels() {
 /// rest, and said to be held to no more.
 #[test]
 fn a_device_is_held_to_the_wide_pictures_it_states() {
-    let mut expected = expected();
-    alone(&mut expected);
+    let expected = expected();
     let mut fewer = expected.clone();
-    wide(&mut fewer).truncate(3);
+    wide(&mut fewer).retain(|picture| {
+        let mut unmade = PICTURES[3..].iter();
+        !unmade.any(|name| picture.of == Subject::Named(name))
+    });
     assert_eq!(compare(&fewer, &expected), []);
     assert_eq!(unheld(&fewer), PICTURES[3..]);
     assert!(agreement(&fewer).contains("not held to the wide averaged picture"));

@@ -77,8 +77,9 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
         beyond: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<Self::Memory, Error>;
 
-    /// `context` was lost: a device running work it cannot stop lets the
-    /// context go once that work is answered.
+    /// Work of `context` ran past its deadline, losing it, its program gone or
+    /// not: a device running work it cannot stop lets the context go once that
+    /// work is answered.
     fn lost(&self, context: &Arc<Self::Context>);
 
     /// Write `data` at `offset` from the CPU, the range proved within it.

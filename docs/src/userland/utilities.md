@@ -1337,6 +1337,34 @@ colour clear:
   coverage from alpha and coverage read, a point's place, varyings with
   perspective and without, the way a primitive faces, and a depth offset — each
   beside a second target it blends into.
+- **Levels.** Every level of a chain of two layers a target of its own, down to
+  one texel, of a format of every size of texel: cleared and drawn into, then
+  kept and drawn into again in half its channels; and the far corner of a target
+  4096 texels wide, and of one as tall.
+- **States.** What a draw goes through beside its programs, a picture to each:
+  depths compared all eight ways, recorded or not; stencils tested against a
+  masked reference and written every way, each face by rules of its own, and
+  the stencils left; colours blended by every factor of either term; viewports
+  moved past a target's edges, stretched, upside down, and of depths reversed
+  and of one; depths no fragment stage draws, beside a colour and alone; depths
+  offset by how steep they are, some no further than a bound; and a depth and a
+  stencil cleared to neither the farthest nor nought.
+- **Shapes.** Points, lines and triangles, listed, in strips and in fans, drawn
+  by a count and by indices of either width, a strip or a fan begun afresh among
+  them, each telling the corner its unvarying values come from; lines of one
+  pixel to thirty-one; and triangles cut where they reach behind the eye, nearer
+  than what is seen or farther, or thousands of pixels off.
+- **Programs.** What a draw's programs are given and keep: vertices of every
+  format the device states it reads, off a word's edge; as many numbers as every
+  device passes between stages, interpolated each way; programs holding more
+  words at once than a few registers, and an array reached by places computed as
+  it runs; and fragments storing, those left out or hidden as they ought.
+- **Sampling** in a fragment stage, a picture to each way: every wrap and border;
+  textures of one, two and three dimensions, nearest and filtered, layers, cubes
+  and layers of cubes, a cube filtered across its edges however its sampler
+  wraps; offsets and gathers; the level derivatives give, biased either way,
+  clamped, of stated gradients, and along a footprint of several samples;
+  coordinates counted in texels; and a depth compared every way.
 - **Limits.** A record naming its first instance, which a device stating no
   first instances must answer by losing that context, and a fill dispatched
   indirectly with counts one past the device's own, which must lose its
@@ -1380,8 +1408,9 @@ A device is held to what it states. One stating less than the image or render
 work uses of its formats, or no family that draws, is not held to that step;
 one stating no family that computes, to the pinned passes or the dispatch past
 the counts; one stating no four samples of the render work's colour, to its
-resolve; one stating less than a wide picture's formats take, to that picture,
-nor to a target or depth of a format it states no use of as one; one whose
+resolve; one stating less than a picture takes — a use of its formats, a
+capability, a feature or a limit — to that picture, nor to a target or depth of
+a format it states no use of as one; one whose
 counts no count is past, to the dispatch past them; and one stating less than a
 corpus kernel's capabilities, formats, features or workgroup limits, to that
 kernel — the corpus's multisampled image a family of its own, so a device
@@ -1437,8 +1466,8 @@ tairix-gpucheck` holds:
   comparisons passed, each shape's bytes to their level and layer — and a
   filtered sample to its allowance;
 - the render work, every picture of it, to a model of Vulkan's rules painted
-  apart from it, which also shows each way a blend, a sample, a stage or an
-  offset might be misread to leave another picture;
+  apart from it, which also shows each way a state, a shape, a program, a
+  sampler or a stage might be misread to leave another picture;
 - a device running transfers alone to its transfers, the pinned set's context
   refused named for the set, a device whose first family runs transfers alone
   to running its dispatches on the next, and a copy engine's transfers, beside a

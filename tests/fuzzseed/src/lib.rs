@@ -354,10 +354,35 @@ impl Prng {
     /// value otherwise: the two a pixel kernel treats specially, drawn often
     /// enough that a sweep crosses them every few pixels.
     pub fn edge_biased_u8(&mut self) -> u8 {
+        u8::try_from(self.edge_biased_at_most(usize::from(u8::MAX))).unwrap_or(u8::MAX)
+    }
+
+    /// A value in `0..=max` that is `0` a quarter of the time and `max` a
+    /// quarter: a uniform draw over a wide range all but never lands on the
+    /// limit a check is written against, so a limit one off passes unseen.
+    pub fn edge_biased_at_most(&mut self, max: usize) -> usize {
         match self.below(4) {
             0 => 0,
-            1 => u8::MAX,
-            _ => self.next_u8(),
+            1 => max,
+            _ => self.at_most(max),
+        }
+    }
+
+    /// An offset or size within, at the end of, or past `limit`, a whole
+    /// number of 32-bit words three times in four: what a range check and an
+    /// alignment check must each tell apart.
+    pub fn word_extent(&mut self, limit: u64) -> u64 {
+        let raw = match self.below(8) {
+            0 => 0,
+            1 => limit,
+            2 => limit + 4,
+            3 => u64::MAX - self.below(8) as u64,
+            _ => self.at_most(usize::try_from(limit).unwrap_or(usize::MAX)) as u64,
+        };
+        if self.below(4) == 0 {
+            raw
+        } else {
+            raw & !3
         }
     }
 
@@ -853,6 +878,48 @@ mod tests {
                 .any(|v| v > usize::from(u16::MAX)),
             "a wide bound is reached past sixteen bits"
         );
+    }
+
+    /// Either end of a range of millions turns up within a few draws, and
+    /// nothing past it ever does.
+    #[test]
+    fn an_edge_biased_draw_reaches_both_ends_of_any_range() {
+        let mut rng = Prng::new(21);
+        for max in [0, 1, 255, 1 << 20, usize::MAX] {
+            let draws: Vec<usize> = (0..400).map(|_| rng.edge_biased_at_most(max)).collect();
+            assert!(draws.iter().all(|&drawn| drawn <= max), "past {max}");
+            for end in [0, max] {
+                let hits = draws.iter().filter(|&&drawn| drawn == end).count();
+                assert!(hits >= 60, "{end} of {max} came up {hits} times in 400");
+            }
+        }
+        let between = (0..400)
+            .map(|_| rng.edge_biased_at_most(1 << 20))
+            .filter(|&drawn| drawn != 0 && drawn != 1 << 20)
+            .count();
+        assert!(between >= 140, "only {between} in 400 were anything else");
+    }
+
+    #[test]
+    fn a_word_extent_lands_within_at_and_past_its_limit() {
+        let mut rng = Prng::new(22);
+        let limit = 4096;
+        let draws: Vec<u64> = (0..1000).map(|_| rng.word_extent(limit)).collect();
+        for (what, hits) in [
+            ("within", draws.iter().filter(|&&at| at < limit).count()),
+            ("at", draws.iter().filter(|&&at| at == limit).count()),
+            (
+                "just past",
+                draws.iter().filter(|&&at| at == limit + 4).count(),
+            ),
+            (
+                "far past",
+                draws.iter().filter(|&&at| at > limit + 4).count(),
+            ),
+            ("unaligned", draws.iter().filter(|&&at| at % 4 != 0).count()),
+        ] {
+            assert!(hits >= 40, "{what} came up {hits} times in 1000");
+        }
     }
 
     #[test]

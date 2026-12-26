@@ -29,7 +29,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 |---|---|---|
 | GP0 | This plan, `plans/SHADER.md`, the jump-sheet rows, the §3 map entries, the `PLAN.md` section | done |
 | GP1 | `drivers/display/gpu_virtio`: the 2D driver — `register`, `BIND_KEYS`, resources, scanout, and the flip-completion interrupt | done: delivered by `plans/FIX-DISPLAY-ACCELERATION.md` C |
-| GP2 | The memory and submission model in `lib/gpu`: contexts as the unit of isolation, typed allocations charged to a context and a heap, buffers made for stated uses, submissions checked whole, in-order queues, timelines and fences, deadlines and the engine reset — software-complete | done |
+| GP2 | The memory and submission model in `lib/gpu`: contexts as the unit of isolation, typed allocations charged to a context and a heap, buffers made for stated uses, submissions checked whole, in-order queues, timelines and fences, deadlines and loss — software-complete | done |
 | GP3 | `lib/gpu`: the device-neutral **render and compute** vocabulary, and the software backend — including the tile-wide SPIR-V interpreter that makes it complete rather than render-only (§1) | done |
 | GP3.1 | Device-stated capabilities, features and format features, the render ones left to GP3.4; formats, images, views, buffer views and samplers; the buffer-image, image-image and clear commands; word memory, the device's own worker and the process's `JobRunner` | done |
 | GP3.2 | Bind set layouts, bind sets, pipeline layouts with stage visibility, and shader modules | done |
@@ -95,6 +95,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | blocked: needs a run on a Pi 4 |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a lookup or the tile returns read by the operation wanting it, not unpacked first by one of its own | planned |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
+| GP9.11 | Jobs side by side: a submission's next frame written and binned while the last one renders, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt, and the GPU model finding a wrong overlap whatever order it runs in; built only where a Pi 4's timings say it pays | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -711,11 +712,12 @@ process. The design is `docs/src/lib/gpu.md`'s.
   Timelines order work across queues and with the CPU, and a value is reached
   only once every signal up to it has landed; a fence is one submission's
   completion. A wait parks on the timeline it waits for.
-- **Deadlines and reset.** Every submission carries a deadline counted from its
-  start. An overrun loses its own context; an engine reset loses the context of
-  every job past its deadline and of every other job that had begun, and puts
-  the rest back first in their turn. A lost context only releases what it
-  holds; every other context goes on. Nothing retries forever (§2.1, §26.5).
+- **Deadlines and loss.** Every submission carries a deadline counted from when
+  it is the first its engine has to run, since an engine handed several jobs
+  does not say when each starts. An overrun loses its own context, though its
+  program let that context go: the engine keeps what ends a job apart from the
+  context's own record. A lost context only releases what it holds; every
+  other context goes on. Nothing retries forever (§2.1, §26.5).
 - **Capacities scale, bounds stay fixed** (§24). The software heap is half the
   discovered memory and the tables grow on demand; the submission bounds are
   security bounds and do not move (§24.4).
@@ -735,8 +737,8 @@ a hardware backend is its driver's own (§2.22).
   requirements; makes the device's form of each object the model files that
   it needs one of, from the model's checked description — images, bind sets
   and pipelines for the software device, and views, texel buffers, samplers,
-  layouts and modules as a hardware backend needs them (GP5.4, GP5.5); runs a
-  ready job and answers its outcome; and resets an engine.
+  layouts and modules as a hardware backend needs them (GP5.4, GP5.5); and
+  runs a ready job and answers its outcome.
 - **No backend's work is done under the device's lock** — a lowering, a host
   round trip. What the model checks and charges is had under it, what the
   backend makes is made with it let go and filed under it; memory and working
@@ -846,10 +848,10 @@ a hardware backend is its driver's own (§2.22).
   context, so no client spends the driver's memory for every other (§26.2).
 - **The watchdog** is the serve loop's own deadline: its wait is bounded by the
   earliest running job's, tickless (§17.1). A device that meters its own work
-  ends an overrun itself through GP2's reset; one that cannot stop a job once
-  started — every hardware device here — has it answered overran at its
-  deadline, its context lost and its backend told, and the job's own answer,
-  when the device gives it, finds nothing to complete.
+  ends an overrun itself; one that does not — every hardware device here — has
+  it answered overran at its deadline, its context lost and its backend told,
+  and the job's own answer, when the device gives it, finds nothing to
+  complete.
 
 **GP11.3 — the IOMMU requirement** (decision 8): a device that no IOMMU
 confines, on a platform with one, serves no context; where a platform has
@@ -2184,7 +2186,8 @@ settled decisions:
    order its program names them, since the hardware hands them out in turn:
    interpolated with the pixel centre's W, or the centroid's, or without one,
    or the first vertex's. A point's place on its square is two more the
-   hardware makes.
+   hardware makes, ahead of them, its row counted up from the square's lower
+   edge, so the program takes that from one.
 7. **A quad computes together where a derivative asks.** A program taking a
    derivative, a sample's implicit level or a level's query runs its loads,
    samples and branches for its quads' helper lanes too, by the TMU's per-quad
@@ -2339,6 +2342,84 @@ settled decisions:
 What the drawing packets, the shader record, the VPM, the payload, the tile
 buffer's writes and the errata mean is read from Mesa's `v3dv` and `v3d`
 (MIT), and the binner's asking for memory from the GPL-2.0+ `v3d` driver.
+
+**GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
+dispatcher are queues of their own, and the driver keeps one busy at a time
+(GP9.5 decision 8). This item writes and bins a submission's next frame while
+the frame before it renders. What it holds to:
+
+1. **Only one context's work is on the GPU.** The MMU walks one table, so
+   nothing of another context's starts until the GPU is idle and its caches
+   are cleaned. A reset stops every queue and loses that one context alone.
+2. **Independence is proved, never assumed.** A command sees everything the
+   commands before it wrote, and the seam has no barrier to say less. A frame
+   is written and binned early only where its records, its indices, its
+   attributes and what its coordinate stages' bindings reach meet nothing the
+   frame rendering writes: its attachments, its resolves and what its fragment
+   stages may store. What the next frame's fragments read is no bar, as its
+   own rendering waits for the one before. `lib/gpu` judges it, as it judges
+   whatever meets, keeping what a bind set's vertex stage reaches apart from
+   what its fragment stage does. A frame with other work before it — a copy, a
+   dispatch, a clear made by the texel moves — waits.
+3. **Each frame keeps its memory until it has rendered**: its lists, its
+   streams, its index lists and all its binner was given. A context keeps two
+   sets, each charged as GP9.8 decision 13 charges the one. Letting a carve of
+   the current domain go stops a running GPU's traffic (GP9.6 decision 12), so
+   what a set outgrows goes only once the GPU is idle.
+4. **Nothing starts beside a program that writes through the TMU.** Every
+   start invalidates the L2T, which may drop what that program stored or
+   spilled before it is cleaned. A frame whose draws store or spill renders
+   alone.
+5. **Each queue is answered by its own interrupt**, two in one read among
+   them, and an ask for memory is the binner's. The clock works while any
+   queue does. A hang report names what each queue ran, its counters zeroed
+   only on an idle GPU.
+6. **A submission still ends on an idle GPU**, its one deadline covering all
+   its frames, so memory let go, a switch and a context's end wait no longer
+   than they do without it. A frame that cannot be written while another
+   renders loses its context once that rendering has ended or been reset.
+7. **The GPU model finds a wrong overlap whatever order it runs in.** A test
+   picks which queue runs next. The model records the lines each piece of work
+   reads and writes, and a breach is two alive together, or the CPU and one,
+   reaching a line either writes; the L2T invalidated under work that writes
+   through it; or a context switched under any. Each queue's threads have
+   indices of their own, so frames sharing a pipeline's scratch are no breach.
+   Passes drawn back to back leave the software device's pictures in every
+   order, and a count shows that frames did overlap.
+
+**Measured first**, on a Pi 4 whose drawing GP9.8.6 has confirmed: the engine
+times each frame's writing, its binning, its rendering and the GPU's idling
+between them, over WinterSun's 3D frame (GP7) and three stated scenes — many
+small triangles, few large ones, and the two in balance. An overlap saves at
+most the lesser of a rendering and the binning after it, and the idling while
+a frame is written. Pairs within a submission and pairs across two are counted
+apart, as they say which step pays, and a step saving under a tenth of
+WinterSun's frame is not built. The run also starts a binning beside a
+rendering, to show that both run at once and what each costs the other, and
+reads a dispatch's writes back after an invalidation in place of their clean,
+which settles decision 4.
+
+**What may follow**, each step held to the same measure:
+
+- **The context's next submission**, binned while its last renders: what a
+  game drawing one heavy pass a frame needs. `lib/gpu` hands over a second job
+  only of the context running, and only while no other context's is ready, and
+  the swapchain holds a second image, as with one no frame is queued behind
+  another.
+- **A dispatch beside a frame**, once decision 4 is settled, each dispatch
+  writing a stream of its own as each draw does.
+
+The texture formatting unit is driven by nothing, so nothing of it overlaps.
+
+**The Pi run shows** `gpucheck` agreeing with the software device with frames
+overlapped, a submission of several heavy passes back to back among its work;
+no reset, and no fault in the kernel's record; and each scene timed with the
+overlap and without it, WinterSun's frame the faster and none the slower.
+
+That the queues run at once, that a thread's index is its own whichever queue
+started it, and that binning and rendering share the VPM in halves is read
+from the GPL-2.0+ `v3d` driver and Mesa's `v3dv` (MIT), and is unconfirmed
+until that run.
 
 ## 4. GP6 — presentation
 
@@ -3087,12 +3168,12 @@ Each needs sign-off before the item that depends on it; none is assumed.
   changes no byte, signal or fence; a range past what it names is refused, not
   clamped; memory is reached from another context only once imported; limits
   fail closed after the attempt; a value is reached only once every signal up
-  to it has landed; an overrun loses its own context alone, and an engine reset
-  loses the overrunning and begun contexts and puts the rest back first; the
+  to it has landed; an overrun loses its own context alone, is ended though
+  that context is gone, and is timed from when the job ahead of it ended; the
   submission path agrees with a byte-array reference under fuzzing.
 - **GP11**: a client reaches only its own contexts; a caller without the
   capability is refused at dispatch; queued work per context is bounded; the
-  watchdog's timer resets an engine while every other context survives; a
+  watchdog's timer ends an overrun while every other context survives; a
   device not behind an IOMMU where the platform has one serves no context.
   - **GP11.1**: the software device's tests pass through the seam unchanged
     but where an overlap is now decided by placement and subresource, a view
@@ -3545,7 +3626,17 @@ Each needs sign-off before the item that depends on it; none is assumed.
     stages' VPM, a varying's order and interpolation, a point's, the tile
     buffer's formats, clears, clamps, blends, reads and four samples, depth
     early, late, written and offset, indices of either width up to a page's
-    end, and the binner's asking for memory and what it reports left.
+    end, and the binner's asking for memory and what it reports left. Its pictures
+    ask every setting the driver writes for a draw and every lookup and
+    instruction its compiler emits for one: each comparison, stencil operation,
+    clear, blend factor, offset and its bound, viewport and culling, primitive
+    and line width, triangles cut behind the eye and at either end of the
+    depths, targets 4096 texels long, vertex format, 64 components between
+    stages, spills, fragment stores, tiles joined into supertiles, every level
+    of a chain as a target, and each wrap, border, dimension, offset, gather,
+    bias, clamp, gradient, anisotropic footprint and comparison of a sampler.
+    Host tests hold every picture to Vulkan's rules worked out apart from it,
+    and each way those rules might be misread to being told by one.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

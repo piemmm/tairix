@@ -237,23 +237,6 @@ impl Drawn {
     }
 }
 
-/// An offset or size within, at the edge of, or past `limit`, a word's
-/// multiple three times in four.
-fn anywhere(rng: &mut Prng, limit: u64) -> u64 {
-    let raw = match rng.below(6) {
-        0 => 0,
-        1 => limit,
-        2 => limit + 4,
-        3 => u64::MAX - rng.below(8) as u64,
-        _ => rng.at_most(index(limit)) as u64,
-    };
-    if rng.below(4) == 0 {
-        raw
-    } else {
-        raw & !3
-    }
-}
-
 /// A context on each device, allocations and buffers alike in both.
 struct Pair {
     contexts: [Context; 2],
@@ -417,24 +400,24 @@ impl Pair {
                 let from = self.shapes[src].size;
                 let regions = (0..=rng.below(4))
                     .map(|_| CopyRegion {
-                        src_offset: anywhere(rng, from),
-                        dst_offset: anywhere(rng, limit),
-                        size: anywhere(rng, limit.min(from)),
+                        src_offset: rng.word_extent(from),
+                        dst_offset: rng.word_extent(limit),
+                        size: rng.word_extent(limit.min(from)),
                     })
                     .collect();
                 Drawn::Copy { src, dst, regions }
             }
             1 => Drawn::Fill {
                 dst,
-                offset: anywhere(rng, limit),
-                size: anywhere(rng, limit),
+                offset: rng.word_extent(limit),
+                size: rng.word_extent(limit),
                 word: rng.next_u32(),
             },
             _ => {
-                let len = anywhere(rng, limit).min(MAX_UPDATE_BYTES as u64 + 4);
+                let len = rng.word_extent(limit).min(MAX_UPDATE_BYTES as u64 + 4);
                 Drawn::Update {
                     dst,
-                    offset: anywhere(rng, limit),
+                    offset: rng.word_extent(limit),
                     data: rng.noise(index(len)),
                 }
             }
