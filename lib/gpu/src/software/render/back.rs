@@ -19,7 +19,7 @@ use super::{merge, Area, Drawn, Frame};
 use crate::format::Format;
 use crate::render::ColourMask;
 use crate::software::dispatch::Workspace;
-use crate::software::pipeline::{Effects, Shading};
+use crate::software::pipeline::{Effects, Output, Shading};
 use crate::software::shader::exec::{shade, Lanes, Placement};
 use crate::software::shader::ir::{Carries, Fixed, LANES};
 use crate::software::shader::ops::{low32, single_bits};
@@ -1001,15 +1001,7 @@ fn take(shading: &Shading, (port, word): (usize, u32), values: &Lanes, shaded: &
     let Some(carries) = shading.program.outputs.get(port).map(|p| p.carries) else {
         return;
     };
-    let narrow = shading.narrow_outputs >> port & 1 != 0;
-    let widen = |value: u64| {
-        let bits = low32(value);
-        if narrow {
-            mathf::from_half(u16::try_from(bits & 0xffff).unwrap_or(0)).to_bits()
-        } else {
-            bits
-        }
-    };
+    let output = shading.outputs.get(port).copied().unwrap_or(Output::Word);
     match carries {
         Carries::Located {
             location,
@@ -1025,7 +1017,7 @@ fn take(shading: &Shading, (port, word): (usize, u32), values: &Lanes, shaded: &
             if let Some(lanes) = lanes {
                 for (held, &value) in lanes.iter_mut().zip(values) {
                     if let Some(slot) = held.get_mut(channel) {
-                        *slot = widen(value);
+                        *slot = output.widened(low32(value));
                     }
                 }
             }

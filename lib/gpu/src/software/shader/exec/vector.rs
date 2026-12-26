@@ -270,7 +270,7 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// `a` negated where `c` faces along `b`: `FaceForward(N, I, Nref)`.
+    /// `a` negated but where `c` faces against `b`: `FaceForward(N, I, Nref)`.
     fn face_forward(&mut self, num: Num, dst: Reg, (a, b, c): (Reg, Reg, Reg), n: u32) {
         let facing = self.dot(num, (c, b), n);
         let mut values = [0.0; LANES];
@@ -278,7 +278,8 @@ impl Machine<'_, '_, '_> {
             self.floats(a, num, component, &mut values);
             for lane in self.span.clone() {
                 if let (Some(value), Some(&along)) = (values.get_mut(lane), facing.get(lane)) {
-                    if along >= 0.0 {
+                    let against = along < 0.0;
+                    if !against {
                         *value = -*value;
                     }
                 }

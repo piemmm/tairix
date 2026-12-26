@@ -3,21 +3,22 @@
 //! variable held in registers — every scalar checked against what its pointer
 //! reaches, a lane past it reading zero and writing nothing.
 //!
-//! A TMU access is one 32-bit scalar, so each is checked alone. Loads queue
-//! until something needs their words, the TMU's output queue would overflow,
-//! or the block ends; then one thread switch covers them all and each word is
-//! collected in turn, a lane that issued nothing given zero.
+//! A TMU access is one scalar of 32 bits or 16, so each is checked alone.
+//! Loads queue until something needs their words, the TMU's output queue would
+//! overflow, or the block ends; then one thread switch covers them all and each
+//! word is collected in turn, a lane that issued nothing given zero.
 
 use alloc::vec::Vec;
 
 use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 
 use super::mach::{Loc, MInst, Op, Sig, Src};
+use super::narrow::HIGH_HALF;
 use super::select::{FlagA, Held, Sel};
 use super::{imm, push, Refusal, Unsupported};
-use crate::program::{index_bits, invocations, Axis, Uniform, LANES};
+use crate::program::{index_bits, invocations, Axis, Uniform, LANES, SLOT_BYTES};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
-use crate::texture::{ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
+use crate::texture::{AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
 
 /// A pointer's offset once it is past its object.
 pub(super) const INVALID: u32 = u32::MAX;
@@ -29,9 +30,8 @@ const MAX_OPS: u32 = 8;
 pub(super) const MAX_LADDER: u32 = 64;
 
 /// The configuration word of an access of covered lanes.
-fn config(op: u32, vec2: bool) -> u32 {
-    let ty = if vec2 { 2 } else { 7 };
-    ACCESS_PAST | ACCESS_OP.put(op) | ACCESS_PER_LANE.mask() | ACCESS_TYPE.put(ty)
+fn config(op: u32, ty: AccessType) -> u32 {
+    ACCESS_PAST | ACCESS_OP.put(op) | ACCESS_PER_LANE.mask() | ACCESS_TYPE.put(ty.code())
 }
 
 /// A regular access of one 32-bit word, which `tmua` implies.
@@ -47,6 +47,15 @@ pub(super) const fn regular(quads: bool) -> u32 {
     }
 }
 
+/// `config`, a regular access's, of a scalar of `bytes` bytes.
+const fn of_width(config: u32, bytes: u32) -> u32 {
+    if bytes == HALF_BYTES {
+        config & !ACCESS_TYPE.mask() | ACCESS_TYPE.put(AccessType::Half.code())
+    } else {
+        config
+    }
+}
+
 /// The register an access configured by `config` is issued through, and the
 /// uniform configuring it where that register implies none.
 pub(super) const fn issue(config: u32) -> (Magic, Option<Uniform>) {
@@ -55,6 +64,19 @@ pub(super) const fn issue(config: u32) -> (Magic, Option<Uniform>) {
     } else {
         (Magic::Tmuau, Some(Uniform::Constant(config)))
     }
+}
+
+/// The bytes of a 16-bit scalar and of a 32-bit one.
+const HALF_BYTES: u32 = 2;
+const WORD_BYTES: u32 = 4;
+
+/// One scalar of a value a buffer's access moves: the value's word holding it,
+/// and its first byte past the pointer and its bytes there.
+#[derive(Copy, Clone, Debug)]
+struct Part {
+    word: u32,
+    byte: u32,
+    bytes: u32,
 }
 
 /// A load issued and not yet collected: its destination, and the temporary
@@ -297,6 +319,10 @@ impl Sel<'_> {
     /// `offset + by`, past its object where it was already, or where the
     /// sum leaves what a pointer holds.
     fn advance(&mut self, offset: Src, by: Src) -> Result<Src, Refusal> {
+        if let (Some(offset), Some(by)) = (self.literal(offset), self.literal(by)) {
+            let sum = offset.checked_add(by).filter(|_| offset != INVALID);
+            return self.konst(sum.unwrap_or(INVALID));
+        }
         let sum = self.temp()?;
         let mut add = MInst::alu(
             Op::Add(AddOp::Add),
@@ -361,14 +387,22 @@ impl Sel<'_> {
                     if num.words() != 1 {
                         return Err(Refusal::Unsupported(Unsupported::Wide));
                     }
-                    let value = self.src(index, 0)?;
+                    let value = self.extended(num, index, 0)?;
                     let s = self.konst(stride)?;
                     offset = match length {
                         Some(length) => {
                             // Within a level the product is the level's bytes
                             // at most, so the word holds it.
                             let product = self.imul(value, s)?;
-                            let moved = self.advance(offset, product)?;
+                            let whole = |&from: &u32| {
+                                let bytes = u64::from(length) * u64::from(stride);
+                                u64::from(from) + bytes <= u64::from(INVALID)
+                            };
+                            let moved = match self.literal(offset).filter(whole) {
+                                Some(0) => product,
+                                Some(_) => self.add(AddOp::Add, product, offset)?,
+                                None => self.advance(offset, product)?,
+                            };
                             let l = self.konst(length)?;
                             let mut inside = MInst::alu(
                                 Op::Add(AddOp::Sub),
@@ -381,7 +415,11 @@ impl Sel<'_> {
                             let inv = self.konst(INVALID)?;
                             self.pick(moved, inv)?
                         }
-                        None => self.advance_wide(offset, value, stride)?,
+                        None => match self.literal(offset) {
+                            Some(INVALID) => offset,
+                            Some(from) if stride > 1 => self.advance_from(from, value, stride)?,
+                            _ => self.advance_wide(offset, value, stride)?,
+                        },
                     };
                 }
             }
@@ -389,6 +427,37 @@ impl Sel<'_> {
         let (d0, d1) = (Self::dst(dst, 0)?, Self::dst(dst, 1)?);
         self.mov(d0, element, false)?;
         self.mov(d1, offset, false)
+    }
+
+    /// [`Self::advance_wide`] from an offset known as `from`, a pointer's, by a
+    /// stride past one: the indexes whose sum a pointer holds are one run of
+    /// `below` before nought and `above` after, both short of a sign, so one
+    /// comparison tells them.
+    fn advance_from(&mut self, from: u32, value: Src, stride: u32) -> Result<Src, Refusal> {
+        let (below, above) = (from / stride, (INVALID - 1 - from) / stride);
+        let place = if below == 0 {
+            value
+        } else {
+            let below = self.konst(below)?;
+            self.add(AddOp::Add, value, below)?
+        };
+        let stride = self.konst(stride)?;
+        let mut sum = self.imul(value, stride)?;
+        if from != 0 {
+            let from = self.konst(from)?;
+            sum = self.add(AddOp::Add, sum, from)?;
+        }
+        let last = self.konst(below + above)?;
+        let mut past = MInst::alu(
+            Op::Add(AddOp::Sub),
+            Some(Loc::Magic(Magic::Nop)),
+            Some(last),
+            Some(place),
+        );
+        past.push = Push::C;
+        self.emit(past)?;
+        let inv = self.konst(INVALID)?;
+        self.pick(inv, sum)
     }
 
     /// `offset + value * stride` for a signed index and an unsigned stride,
@@ -520,44 +589,58 @@ impl Sel<'_> {
         }
     }
 
-    /// Flag A set where a scalar of four bytes at byte `scalar` past
+    /// How many bytes of `range` a scalar of `bytes` may start at: all but its
+    /// last, and none of fewer than it takes. Worked out once in a machine
+    /// block.
+    fn starts(&mut self, range: Src, bytes: u32) -> Result<Src, Refusal> {
+        let rest = bytes - 1;
+        if let Some(range) = self.literal(range) {
+            return self.konst(range.saturating_sub(rest));
+        }
+        let Src::Loc(Loc::Temp(of)) = range else {
+            return Err(Refusal::Malformed);
+        };
+        if let Some(&held) = self.starts.get(&(of, bytes)) {
+            return Ok(Src::Loc(Loc::Temp(held)));
+        }
+        let rest = self.konst(rest)?;
+        let floor = self.add(AddOp::UMax, range, rest)?;
+        let starts = self.add(AddOp::Sub, floor, rest)?;
+        if let Src::Loc(Loc::Temp(held)) = starts {
+            self.starts
+                .try_insert((of, bytes), held)
+                .map_err(|_| Refusal::OutOfMemory)?;
+        }
+        Ok(starts)
+    }
+
+    /// Flag A set where the scalar of `bytes` bytes at byte `scalar` past
     /// `offset` lies within `range` bytes, aligned, and the lane is active;
     /// the scalar's byte returned.
-    fn within(&mut self, offset: Src, scalar: u32, range: Src) -> Result<Src, Refusal> {
-        let byte = self.temp()?;
-        let s = self.konst(scalar)?;
-        let mut add = MInst::alu(
-            Op::Add(AddOp::Add),
-            Some(Loc::Temp(byte)),
-            Some(offset),
-            Some(s),
-        );
-        add.push = Push::C;
-        self.emit(add)?;
-        let byte_src = Src::Loc(Loc::Temp(byte));
-        // The scalar's starts within the range: max(range, 3) - 3, none
-        // below a word.
-        let three = Src::Imm(imm(3)?);
-        let floor = self.add(AddOp::UMax, range, three)?;
-        let starts = self.add(AddOp::Sub, floor, three)?;
-        let mut inside = MInst::alu(
-            Op::Add(AddOp::Sub),
-            Some(Loc::Magic(Magic::Nop)),
-            Some(byte_src),
-            Some(starts),
-        );
-        inside.update = Update::NorNc;
-        self.emit(inside)?;
-        let mut aligned = MInst::alu(
-            Op::Add(AddOp::And),
-            Some(Loc::Magic(Magic::Nop)),
-            Some(byte_src),
-            Some(three),
-        );
-        aligned.update = Update::AndZ;
-        self.emit(aligned)?;
+    fn within(
+        &mut self,
+        offset: Src,
+        (scalar, bytes): (u32, u32),
+        range: Src,
+    ) -> Result<Src, Refusal> {
+        let starts = self.starts(range, bytes)?;
+        let below = Op::Add(AddOp::Sub);
+        let byte = if scalar == 0 {
+            self.flags(below, offset, Some(starts), Push::C)?;
+            offset
+        } else {
+            let scalar = self.konst(scalar)?;
+            let byte = self.add(AddOp::Add, offset, scalar)?;
+            self.flags(below, byte, Some(starts), Push::C)?;
+            // Past a pointer's reach the sum comes round, to less than what was
+            // added.
+            self.update(below, byte, Some(scalar), Update::AndNc)?;
+            byte
+        };
+        let rest = self.konst(bytes - 1)?;
+        self.update(Op::Add(AddOp::And), byte, Some(rest), Update::AndZ)?;
         self.and_active()?;
-        Ok(byte_src)
+        Ok(byte)
     }
 
     /// A scalar of a buffer, the push constants' copy or workgroup memory
@@ -567,13 +650,14 @@ impl Sel<'_> {
         space: Space,
         (element, known): (Src, Option<u32>),
         offset: Src,
-        scalar: u32,
+        part: Part,
         dst: u32,
     ) -> Result<(), Refusal> {
         self.room(1, &[element, offset])?;
         let (base, range) = self.base(space, element, known)?;
-        let byte = self.within(offset, scalar, range)?;
-        self.access((base, byte), self.regular(), true, Some(dst))
+        let byte = self.within(offset, (part.byte, part.bytes), range)?;
+        let config = of_width(self.regular(), part.bytes);
+        self.access((base, byte), config, true, Some(dst))
     }
 
     /// `value` stored as a scalar.
@@ -582,30 +666,28 @@ impl Sel<'_> {
         space: Space,
         (element, known): (Src, Option<u32>),
         offset: Src,
-        scalar: u32,
+        part: Part,
         value: Src,
     ) -> Result<(), Refusal> {
         self.room(0, &[element, offset, value])?;
         self.tmu_data(&[value])?;
         let (base, range) = self.base(space, element, known)?;
-        let byte = self.within(offset, scalar, range)?;
-        self.access((base, byte), REGULAR, true, None)
+        let byte = self.within(offset, (part.byte, part.bytes), range)?;
+        self.access((base, byte), of_width(REGULAR, part.bytes), true, None)
     }
 
-    /// Each lane's scratch slot `slot`.
-    fn slot_address(&mut self, slot: Src) -> Result<Src, Refusal> {
+    /// Each lane's word of scratch slot `slot`: its scratch, and how far on.
+    fn slot(&mut self, slot: u32) -> Result<(Src, Src), Refusal> {
         let base = self.scratch_base()?;
-        let six = self.konst(6)?;
-        let bytes = self.add(AddOp::Shl, slot, six)?;
-        self.add(AddOp::Add, base, bytes)
+        let bytes = slot.checked_mul(SLOT_BYTES).ok_or(Refusal::Budget)?;
+        Ok((base, self.konst(bytes)?))
     }
 
     /// The word each lane holds in its scratch slot `slot` loaded into `dst`.
     pub(super) fn load_slot(&mut self, slot: u32, dst: u32) -> Result<(), Refusal> {
         self.room(1, &[])?;
-        let slot = self.konst(slot)?;
-        let address = self.slot_address(slot)?;
-        self.load_at((address, Src::Imm(imm(0)?)), dst)
+        let place = self.slot(slot)?;
+        self.load_at(place, dst)
     }
 
     /// The word a base and its offset address in every lane loaded into
@@ -614,12 +696,13 @@ impl Sel<'_> {
         self.access(place, self.regular(), false, Some(dst))
     }
 
-    /// The scratch slot of a held word `first + offset / 4 + k`.
-    fn held_slot(&mut self, first_slot: u32, offset: Src, k: u32) -> Result<Src, Refusal> {
-        let two = Src::Imm(imm(2)?);
-        let index = self.add(AddOp::Shr, offset, two)?;
-        let at = self.konst(first_slot + k)?;
-        self.add(AddOp::Add, index, at)
+    /// Each lane's scratch as far on as the slots before byte `offset` of a
+    /// variable held there, a word to each.
+    fn moved_on(&mut self, offset: Src) -> Result<Src, Refusal> {
+        let base = self.scratch_base()?;
+        let slots = self.konst(SLOT_BYTES / WORD_BYTES)?;
+        let bytes = self.imul(offset, slots)?;
+        self.add(AddOp::Add, base, bytes)
     }
 
     /// Flag A set where an access of `n` words at byte `offset` lies within a
@@ -731,23 +814,28 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         let known = self.constant(ptr, 0);
         let (element, offset) = self.pointer(ptr)?;
-        for (word, byte) in self.scalars(plan)? {
-            let d = Self::dst(dst, word)?;
+        for part in self.parts(plan)? {
+            let d = Self::dst(dst, part.word)?;
             let Loc::Temp(t) = d else {
                 return Err(Refusal::Malformed);
             };
-            self.load_scalar(space, (element, known), offset, byte, t)?;
+            self.load_scalar(space, (element, known), offset, part, t)?;
         }
         Ok(())
     }
 
-    /// The word and byte of each 32-bit scalar `plan` moves.
-    fn scalars(&self, plan: &Plan) -> Result<Vec<(u32, u32)>, Refusal> {
+    /// Each scalar `plan` moves.
+    fn parts(&self, plan: &Plan) -> Result<Vec<Part>, Refusal> {
         let mut out = Vec::new();
         match *plan {
             Plan::Words(n) => {
-                for k in 0..n {
-                    push(&mut out, (k, k * 4))?;
+                for word in 0..n {
+                    let part = Part {
+                        word,
+                        byte: word * WORD_BYTES,
+                        bytes: WORD_BYTES,
+                    };
+                    push(&mut out, part)?;
                 }
             }
             Plan::Scalars { scalars, .. } => {
@@ -757,11 +845,17 @@ impl Sel<'_> {
                     .get(scalars.0 as usize..scalars.1 as usize)
                     .ok_or(Refusal::Malformed)?;
                 for scalar in laid {
-                    match scalar.bits {
-                        32 => push(&mut out, (scalar.word, scalar.byte))?,
-                        64 => return Err(Refusal::Unsupported(Unsupported::Wide)),
-                        _ => return Err(Refusal::Unsupported(Unsupported::Half)),
-                    }
+                    let bytes = match scalar.bits {
+                        16 => HALF_BYTES,
+                        32 => WORD_BYTES,
+                        _ => return Err(Refusal::Unsupported(Unsupported::Wide)),
+                    };
+                    let part = Part {
+                        word: scalar.word,
+                        byte: scalar.byte,
+                        bytes,
+                    };
+                    push(&mut out, part)?;
                 }
             }
         }
@@ -769,13 +863,27 @@ impl Sel<'_> {
     }
 
     /// Push constants at a constant offset: each scalar a uniform the driver
-    /// writes from the dispatch's push constants.
+    /// writes from the dispatch's push constants, or a half of one.
     fn load_push_constant(&mut self, dst: Reg, offset: u32, plan: &Plan) -> Result<(), Refusal> {
-        for (word, byte) in self.scalars(plan)? {
-            let d = Self::dst(dst, word)?;
-            let value = match offset.checked_add(byte) {
-                Some(at) if offset != INVALID => self.uniform(Uniform::Push(at))?,
-                _ => Src::Imm(imm(0)?),
+        for part in self.parts(plan)? {
+            let d = Self::dst(dst, part.word)?;
+            let at = offset
+                .checked_add(part.byte)
+                .filter(|at| offset != INVALID && at.is_multiple_of(part.bytes));
+            let value = match at {
+                Some(at) => {
+                    let within = at % WORD_BYTES;
+                    let word = self.uniform(Uniform::Push(at - within))?;
+                    if part.bytes == WORD_BYTES {
+                        word
+                    } else if within == 0 {
+                        self.cut(word)?
+                    } else {
+                        let down = self.konst(HIGH_HALF)?;
+                        self.add(AddOp::Shr, word, down)?
+                    }
+                }
+                None => Src::Imm(imm(0)?),
             };
             self.mov(d, value, false)?;
         }
@@ -807,17 +915,18 @@ impl Sel<'_> {
                 else {
                     return Err(Refusal::Malformed);
                 };
+                self.collect(&[offset])?;
+                let from = self.moved_on(offset)?;
                 for k in 0..n {
                     let d = Self::dst(dst, k)?;
                     let Loc::Temp(t) = d else {
                         return Err(Refusal::Malformed);
                     };
                     self.room(1, &[offset])?;
-                    let slot = self.held_slot(first_slot, offset, k)?;
-                    let address = self.slot_address(slot)?;
+                    let (_, on) = self.slot(first_slot + k)?;
                     self.held_valid(offset, words, n)?;
                     let config = self.regular();
-                    self.access((address, Src::Imm(imm(0)?)), config, true, Some(t))?;
+                    self.access((from, on), config, true, Some(t))?;
                 }
                 Ok(())
             }
@@ -883,13 +992,18 @@ impl Sel<'_> {
             Root::Binding(binding) => {
                 let known = self.constant(ptr, 0);
                 let (element, offset) = self.pointer(ptr)?;
-                for (word, byte) in self.scalars(&plan)? {
-                    let value = self.src(src, word)?;
+                for part in self.parts(&plan)? {
+                    // The TMU takes a 16-bit scalar of its word's low half.
+                    let value = if part.bytes == HALF_BYTES {
+                        self.low_half(src, part.word)?
+                    } else {
+                        self.src(src, part.word)?
+                    };
                     self.store_scalar(
                         Space::Binding(binding),
                         (element, known),
                         offset,
-                        byte,
+                        part,
                         value,
                     )?;
                 }
@@ -913,12 +1027,11 @@ impl Sel<'_> {
                     Some(Held::Scratch(slot)) => {
                         self.room(0, &[value])?;
                         self.tmu_data(&[value])?;
-                        let s = self.konst(slot)?;
-                        let address = self.slot_address(s)?;
+                        let place = self.slot(slot)?;
                         self.flag_a = FlagA::Unknown;
                         self.activity()?;
                         let (config, guard) = (self.regular(), self.divergent);
-                        self.access((address, Src::Imm(imm(0)?)), config, guard, None)?;
+                        self.access(place, config, guard, None)?;
                     }
                     None => {}
                 }
@@ -932,15 +1045,16 @@ impl Sel<'_> {
         let Some(Held::Scratch(first_slot)) = self.private.get(first as usize).copied() else {
             return Err(Refusal::Malformed);
         };
+        self.collect(&[offset])?;
+        let from = self.moved_on(offset)?;
         for k in 0..n {
             let value = self.src(src, k)?;
             self.room(0, &[offset, value])?;
             self.tmu_data(&[value])?;
-            let slot = self.held_slot(first_slot, offset, k)?;
-            let address = self.slot_address(slot)?;
+            let (_, on) = self.slot(first_slot + k)?;
             self.held_valid(offset, words, n)?;
             let config = self.regular();
-            self.access((address, Src::Imm(imm(0)?)), config, true, None)?;
+            self.access((from, on), config, true, None)?;
         }
         Ok(())
     }
@@ -968,7 +1082,8 @@ impl Sel<'_> {
         // range - from, saturating: max(range, from) - from.
         let top = self.add(AddOp::UMax, range, from)?;
         let rest = self.add(AddOp::Sub, top, from)?;
-        let (count, _) = self.udivmod_by(rest, stride)?;
+        let stride = self.konst(stride)?;
+        let (count, _) = self.udivmod(rest, stride)?;
         let inv = self.konst(INVALID)?;
         let mut test = MInst::alu(
             Op::Add(AddOp::Xor),
@@ -1056,7 +1171,12 @@ impl Sel<'_> {
                 self.and_covered()?;
                 // Every lane issues it, those beside a covered one of their
                 // quad on the discard region, so each reads back its own.
-                let mut config = config(code, compare);
+                let ty = if compare {
+                    AccessType::Pair
+                } else {
+                    AccessType::Word
+                };
+                let mut config = config(code, ty);
                 if self.quads {
                     config &= !ACCESS_PER_LANE.mask();
                 }
@@ -1080,7 +1200,7 @@ impl Sel<'_> {
                 self.held_valid(offset, words, 1)?;
                 Ok(offset)
             }
-            _ => self.within(offset, 0, range),
+            _ => self.within(offset, (0, WORD_BYTES), range),
         }
     }
 
@@ -1175,17 +1295,10 @@ impl Sel<'_> {
         self.workgroup.ok_or(Refusal::Malformed)
     }
 
-    /// Each lane's scratch: its thread's, then its lane's word in a slot.
-    fn scratch_base(&mut self) -> Result<Src, Refusal> {
-        let base = self.uniform(Uniform::Scratch)?;
-        let stride = self.uniform(Uniform::ScratchStride)?;
-        let thread = self.add0(AddOp::Tidx)?;
-        let thread = self.imul(thread, stride)?;
-        let lane = self.add0(AddOp::Eidx)?;
-        let two = Src::Imm(imm(2)?);
-        let lane = self.add(AddOp::Shl, lane, two)?;
-        let base = self.add(AddOp::Add, base, thread)?;
-        self.add(AddOp::Add, base, lane)
+    /// Each lane's scratch, which the program starts by finding.
+    fn scratch_base(&self) -> Result<Src, Refusal> {
+        let base = self.scratch.ok_or(Refusal::Malformed)?;
+        Ok(Src::Loc(Loc::Temp(base)))
     }
 
     /// Every private word held in scratch zeroed.
@@ -1193,10 +1306,8 @@ impl Sel<'_> {
         for slot in 0..self.scratch_slots {
             self.room(0, &[])?;
             self.tmu_data(&[Src::Imm(imm(0)?)])?;
-            let s = self.konst(slot)?;
-            let address = self.slot_address(s)?;
-            let config = self.regular();
-            self.access((address, Src::Imm(imm(0)?)), config, false, None)?;
+            let place = self.slot(slot)?;
+            self.access(place, self.regular(), false, None)?;
         }
         Ok(())
     }
@@ -1242,8 +1353,9 @@ impl Sel<'_> {
                 Builtin::LocalInvocationIndex => push(&mut values, self.local_index()?)?,
                 Builtin::LocalInvocationId | Builtin::GlobalInvocationId => {
                     let index = self.local_index()?;
-                    let (y_and_z, x) = self.udivmod_by(index, sx)?;
-                    let (z, y) = self.udivmod_by(y_and_z, sy)?;
+                    let (across, down) = (self.konst(sx)?, self.konst(sy)?);
+                    let (y_and_z, x) = self.udivmod_narrow(index, across)?;
+                    let (z, y) = self.udivmod_narrow(y_and_z, down)?;
                     let local = [x, y, z];
                     if given.which == Builtin::LocalInvocationId {
                         for v in local {
@@ -1341,9 +1453,8 @@ impl Sel<'_> {
             Held::Scratch(slot) => {
                 self.room(0, &[value])?;
                 self.tmu_data(&[value])?;
-                let s = self.konst(slot)?;
-                let address = self.slot_address(s)?;
-                self.access((address, Src::Imm(imm(0)?)), self.regular(), false, None)
+                let place = self.slot(slot)?;
+                self.access(place, self.regular(), false, None)
             }
         }
     }

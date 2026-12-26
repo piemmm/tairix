@@ -2,18 +2,21 @@
 //! through variables, control flow, atomics, barriers across many workgroups
 //! at once, and the subgroup instructions over a subgroup of one.
 
+use alloc::vec::Vec;
+
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, GroupOperation, MemorySemantics, Scope, StorageClass,
 };
 use tairix_spirv::{Arg, BuildError, Function, Id, Op, Version};
 
-use super::{exact, local, member, op, Family, Held, Io};
+use super::{exact, folded, local, member, op, Family, Held, Io, CROWD};
 
 pub(super) const FAMILIES: &[Family] = &[
     Family::compute("the corpus's composites", &[], composites),
     Family::compute("the corpus's logical copy", &[], logical).at(Version { major: 1, minor: 4 }),
     Family::compute("the corpus's memory", &[], memory),
     Family::compute("the corpus's control flow", &[], control),
+    Family::compute("the corpus's choices held at once", &[], choices),
     Family::compute("the corpus's atomics", &[], atomics),
     // Workgroups packed several to a sixteen-lane subgroup, filling one and
     // spanning several, up to 256: about a thousand invocations each, so that
@@ -161,9 +164,34 @@ fn memory(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let length = f.op_args(
         Op::ARRAY_LENGTH,
         kit.uint,
-        &[Arg::Id(kit.words), Arg::Word(0)],
+        &[Arg::Id(kit.words), Arg::Word(kit.runtime)],
     )?;
     io.out(f, exact("ArrayLength"), (length, kit.uint))
+}
+
+/// What each choice is between, and what it is made by: about half fall either
+/// way.
+pub(super) const CHOSEN: [u32; 2] = [0x0002_0202, 0x5a5a_a5a5];
+
+pub(super) const fn chosen_by(at: u32) -> u32 {
+    at * 0x0b0b + 1
+}
+
+/// [`CROWD`] words, each chosen between two by a comparison of its own, held
+/// from the first made until the last is read.
+fn choices(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let kit = io.kit;
+    let (left, right) = (io.word(f, CHOSEN[0])?, io.word(f, CHOSEN[1])?);
+    let mut held = Vec::new();
+    for at in 0..CROWD {
+        let by = f.module().uint(chosen_by(at))?;
+        let more = f.op(Op::U_LESS_THAN, kit.boolean, &[left, by])?;
+        let sum = f.op(Op::I_ADD, kit.uint, &[left, by])?;
+        let mixed = f.op(Op::BITWISE_XOR, kit.uint, &[right, by])?;
+        held.push(f.op(Op::SELECT, kit.uint, &[more, sum, mixed])?);
+    }
+    let all = folded(f, kit.uint, &held, |_, word| Ok(word))?;
+    io.out(f, exact("Select"), (all, kit.uint))
 }
 
 /// A call answered by a value, a selection merged by a phi, a switch, a

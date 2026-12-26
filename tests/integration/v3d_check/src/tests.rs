@@ -103,15 +103,10 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     let differences = tairix_gpucheck::compare(&answered, &expected);
     let differences: Vec<String> = differences.iter().map(ToString::to_string).collect();
     assert_eq!(differences, Vec::<String>::new());
-    // What the V3D states nothing of: 64-bit and 16-bit numbers and
-    // subgroups.
+    // What the V3D states nothing of: 64-bit numbers and subgroups.
     assert_eq!(
         tairix_gpucheck::unheld(&answered),
-        [
-            "the corpus's wide numbers",
-            "the corpus's narrow numbers",
-            "the corpus's subgroups",
-        ]
+        ["the corpus's wide numbers", "the corpus's subgroups"]
     );
     let images = answered.images.as_ref().expect("the image work held");
     let formats = &v3d.info().formats;
@@ -187,6 +182,8 @@ fn drawn_as_stated(render: &Rendered, formats: &FormatTable) {
     let effects = 5 + 7;
     assert_eq!(count(|of| matches!(of, Subject::Beside(..))), effects);
     assert_eq!(count(|of| matches!(of, Subject::Stage(..))), effects);
+    // Halves and integers of each sign, in targets of 16 bits and of 32.
+    assert_eq!(count(|of| matches!(of, Subject::Narrow(..))), 6);
 }
 
 #[test]

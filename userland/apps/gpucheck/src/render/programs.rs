@@ -1,9 +1,9 @@
 //! The programs' render work: what a draw's programs are given and what they
 //! keep. A vertex reads an attribute of every format, each element off a
 //! word's edge; a fragment reads as many values as every device passes between
-//! stages, interpolated each way in turn, and where it lies; and programs hold
-//! more words at once than a few registers, and reach an array by places each
-//! computed from the last.
+//! stages, singles and halves, interpolated each way in turn, and where it lies;
+//! and programs hold more words at once than a few registers, and reach an array
+//! by places each computed from the last.
 //!
 //! A value a stage converts is read back as its code, none given is a float no
 //! device need keep, and none interpolated is read near a whole number. So any
@@ -23,6 +23,7 @@ use tairix_spirv::{
     Admitted, BuildError, Builder, Component, Function, GlslStd450, Id, Op, Version,
 };
 
+use super::narrow::narrow;
 use super::picture::{Picture, Subject};
 use super::small::{asked, real, whole, Layer, Work, MEASURED, PLAINLY, SIDE, VIEWED};
 use super::{
@@ -32,8 +33,9 @@ use super::{
 
 /// What each picture is called, but those of a format's.
 pub(super) const PASSED: &str = "the picture of values between stages";
+pub(super) const HALVED: &str = "the picture of halves between stages";
 pub(super) const CROWDED: &str = "the picture of crowded programs";
-pub(super) const PICTURES: [&str; 2] = [PASSED, CROWDED];
+pub(super) const PICTURES: [&str; 3] = [PASSED, HALVED, CROWDED];
 
 /// The seed every attribute's bytes are keyed from.
 const SEED: u64 = 0x9e06_4a35;
@@ -184,17 +186,53 @@ const fn interpolated(location: u32) -> Option<Decoration> {
     }
 }
 
-/// The vectors passed between stages, of `v4` in `class`.
-fn passed(b: &mut Builder, (class, v4): (StorageClass, Id)) -> Result<Vec<Id>, BuildError> {
-    (0..LOCATIONS)
-        .map(|location| {
-            let variable = located(b, (class, v4), location)?;
-            if let Some(how) = interpolated(location) {
-                b.decorate(variable, how, &[])?;
-            }
-            Ok(variable)
-        })
-        .collect()
+/// How a vector passes between stages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Passing {
+    /// As singles.
+    Whole,
+    /// As halves, each a single is converted to and from.
+    Halved,
+}
+
+impl Passing {
+    fn begun(self) -> Result<Builder, BuildError> {
+        if self == Self::Halved {
+            return narrow(&[]);
+        }
+        let mut b = Builder::new(Version::OLDEST, 0)?;
+        b.capability(Capability::SHADER)?;
+        Ok(b)
+    }
+
+    /// The vector of four passed.
+    fn vector(self, b: &mut Builder) -> Result<Id, BuildError> {
+        let one = b.float(if self == Self::Halved { 16 } else { 32 })?;
+        b.vector(one, 4)
+    }
+
+    /// `value`, a vector of four, as one of `ty`: itself where singles pass.
+    fn converted(self, f: &mut Function<'_>, (value, ty): (Id, Id)) -> Result<Id, BuildError> {
+        if self == Self::Halved {
+            f.op(Op::F_CONVERT, ty, &[value])
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// The vectors passed, in `class`.
+    fn vectors(self, b: &mut Builder, class: StorageClass) -> Result<Vec<Id>, BuildError> {
+        let ty = self.vector(b)?;
+        (0..LOCATIONS)
+            .map(|location| {
+                let variable = located(b, (class, ty), location)?;
+                if let Some(how) = interpolated(location) {
+                    b.decorate(variable, how, &[])?;
+                }
+                Ok(variable)
+            })
+            .collect()
+    }
 }
 
 /// What each component passed is at its rectangle's near edge, past its
@@ -211,17 +249,17 @@ pub(super) const FARTHER: f32 = 2.0;
 pub(super) const DEPTHS: f32 = 32.0;
 pub(super) const NEARNESSES: f32 = 16.0;
 
-/// The vertex stage passing every component on, each rising along its
-/// rectangle, whose far edge lies [`FARTHER`] times as far away.
-fn passing() -> Result<Admitted, BuildError> {
-    let mut b = Builder::new(Version::OLDEST, 0)?;
-    b.capability(Capability::SHADER)?;
+/// The vertex stage passing every component on as `how` says, each rising along
+/// its rectangle, whose far edge lies [`FARTHER`] times as far away.
+fn passing(how: Passing) -> Result<Admitted, BuildError> {
+    let mut b = how.begun()?;
     let float = b.float(32)?;
     let v4 = b.vector(float, 4)?;
     let inputs = Inputs::new(&mut b)?;
     let output = StorageClass::OUTPUT;
     let position = built_in(&mut b, (output, v4), BuiltIn::POSITION)?;
-    let vectors = passed(&mut b, (output, v4))?;
+    let typed = how.vector(&mut b)?;
+    let vectors = how.vectors(&mut b, output)?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let given = inputs.read(f)?;
@@ -241,6 +279,7 @@ fn passing() -> Result<Admitted, BuildError> {
                 *component = f.op(Op::F_ADD, float, &[from, own])?;
             }
             let value = f.op(Op::COMPOSITE_CONSTRUCT, v4, &components)?;
+            let value = how.converted(f, (value, typed))?;
             f.emit(Op::STORE, &[vector, value])?;
         }
         f.emit(Op::RETURN, &[])
@@ -255,15 +294,15 @@ fn passing() -> Result<Admitted, BuildError> {
 /// How a word mixes in another: so many times itself, and that.
 pub(super) const MIXED: u32 = 33;
 
-/// The fragment stage reading every component passed: each third of the
-/// locations mixed whole into a word of its own, and where the fragment lies, its
-/// depth and its distance from the eye in the last.
-fn mixing() -> Result<Admitted, BuildError> {
-    let mut b = Builder::new(Version::OLDEST, 0)?;
-    b.capability(Capability::SHADER)?;
+/// The fragment stage reading every component passed as `how` says: each third
+/// of the locations mixed whole into a word of its own, and where the fragment
+/// lies, its depth and its distance from the eye in the last.
+fn mixing(how: Passing) -> Result<Admitted, BuildError> {
+    let mut b = how.begun()?;
     let (float, uint) = (b.float(32)?, b.int(32, false)?);
     let (v4, v4uint) = (b.vector(float, 4)?, b.vector(uint, 4)?);
-    let vectors = passed(&mut b, (StorageClass::INPUT, v4))?;
+    let typed = how.vector(&mut b)?;
+    let vectors = how.vectors(&mut b, StorageClass::INPUT)?;
     let place = built_in(&mut b, (StorageClass::INPUT, v4), BuiltIn::FRAG_COORD)?;
     let written = located(&mut b, (StorageClass::OUTPUT, v4uint), 0)?;
     let (void, main) = (b.void()?, b.id()?);
@@ -276,7 +315,8 @@ fn mixing() -> Result<Admitted, BuildError> {
         };
         let mut words = [nought; 4];
         for (location, &vector) in vectors.iter().enumerate() {
-            let value = f.op(Op::LOAD, v4, &[vector])?;
+            let value = f.op(Op::LOAD, typed, &[vector])?;
+            let value = how.converted(f, (value, v4))?;
             for at in 0..4 {
                 let component = part(f, float, value, at)?;
                 let whole = f.op(Op::CONVERT_F_TO_U, uint, &[component])?;
@@ -560,10 +600,16 @@ pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), E
         .max_vertex_output_components
         .min(limits.max_fragment_input_components);
     if passed >= COMPONENTS {
-        let mixed = drawing(&module(context, passing())?, &module(context, mixing())?)?;
         let count = CROSSED[0] * CROSSED[1];
-        let all = [(&mixed, 0..u32::from(count))];
-        left.extend(drawn(work, PASSED, (0..count).map(crossed), &all)?);
+        for (name, how) in [(PASSED, Passing::Whole), (HALVED, Passing::Halved)] {
+            if how == Passing::Halved && !work.runs(Capability::STORAGE_INPUT_OUTPUT16) {
+                continue;
+            }
+            let (vertex, fragment) = (passing(how), mixing(how));
+            let mixed = drawing(&module(context, vertex)?, &module(context, fragment)?)?;
+            let all = [(&mixed, 0..u32::from(count))];
+            left.extend(drawn(work, name, (0..count).map(crossed), &all)?);
+        }
     }
     let vertex = module(context, crowded_vertices())?;
     let crowds: Vec<RenderPipeline> = HELD_BY_FRAGMENTS

@@ -6,7 +6,7 @@ use tairix_spirv::Interpolation;
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src, ROW};
 use crate::compile::select::{Selected, TempInfo};
 use crate::program::{Threads, Uniform, ENTRY_REGISTERS};
-use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm};
+use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, SmallImm, Unpack};
 
 /// More values live at once than two threads' registers hold.
 const PRESSURE: u32 = 90;
@@ -68,6 +68,7 @@ fn selected(blocks: Vec<MBlock>, count: u32, exec: Option<u32>) -> Selected {
         blocks,
         temps: (0..=count).map(|_| TempInfo::default()).collect(),
         scratch_slots: 0,
+        scratch: None,
         switches: false,
         exec,
         records: Vec::new(),
@@ -336,6 +337,61 @@ fn a_value_defined_in_a_tmu_window_is_stored_past_the_window() {
         code[closed..].iter().any(|inst| inst.sig == Sig::Thrsw),
         "the victim was spilled after the window"
     );
+}
+
+/// `insts`, one value more than the registers hold once `second` completes
+/// what `mov` starts of the last: the first spilled, and what lies about
+/// `second` once it was.
+fn about_a_word_completed(first: &[MInst], second: MInst) -> [MInst; 3] {
+    let victim = HELD;
+    let mut insts = defined(HELD);
+    insts.extend(first);
+    insts.push(MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(temp(victim)),
+        Some(read(2)),
+        None,
+    ));
+    insts.push(second);
+    read_back(&mut insts, HELD + 1, victim);
+    let code = allocated(insts, HELD + 1);
+    let at = code
+        .iter()
+        .position(MInst::writes_partly)
+        .expect("what completes it");
+    [code[at - 1], code[at], code[at + 1]]
+}
+
+/// A word written whole and in part straight after is one value: a half
+/// rounded over another, stored once and never read again between, and one a
+/// flag chooses, which no spill code may part from the flag.
+#[test]
+fn a_word_completed_straight_after_is_spilled_as_one() {
+    let victim = HELD;
+    let rounded = MInst {
+        pack: Pack::L,
+        unpack: [Unpack::L; 2],
+        ..MInst::alu(
+            Op::Add(AddOp::FAdd),
+            Some(temp(victim)),
+            Some(read(victim)),
+            Some(read(3)),
+        )
+    };
+    let flag = [test_of(1)];
+    for (first, second) in [(&[][..], rounded), (&flag, predicated(victim))] {
+        let [started, completed, stored] = about_a_word_completed(first, second);
+        assert_eq!(
+            (started.op, started.dst),
+            (Op::Mul(MulOp::Mov), completed.dst),
+            "{second:?}"
+        );
+        assert_eq!(
+            (stored.dst, stored.a),
+            (Some(Loc::Magic(Magic::Tmud)), completed.dst.map(Src::Loc)),
+            "{second:?}"
+        );
+    }
 }
 
 #[test]

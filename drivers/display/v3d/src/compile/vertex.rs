@@ -6,13 +6,13 @@
 use alloc::vec::Vec;
 
 use tairix_collections::OrderedMap;
-use tairix_shaderir::ir::{Carries, Fixed, Shader};
+use tairix_shaderir::ir::{Carries, Fixed, Num, Shader};
 use tairix_spirv::Component;
 
 use super::image::{Kind, Packing};
 use super::mach::{Loc, MInst, Op, Sig, Src, ROW};
 use super::math::ONE;
-use super::select::{Held, Sel};
+use super::select::{narrow, Held, Sel};
 use super::{imm, push, Refusal};
 use crate::program::{
     Attribute, Gives, Uniform, VertexForm, VertexSetting, ViewportTerm, MAX_POINT_SIZE,
@@ -123,8 +123,13 @@ impl Channel {
                     Kind::Int => integer,
                     Kind::Unorm => Holds::Share { signed: false },
                     Kind::Snorm => Holds::Share { signed: true },
-                    Kind::Float => Holds::Half,
                 },
+            }),
+            Packing::Halves(n) => (channel < n).then_some(Self {
+                word: channel / 2,
+                low: channel % 2 * 16,
+                bits: 16,
+                holds: Holds::Half,
             }),
             Packing::TenTenTenTwo { normalized } => {
                 let holds = if normalized {
@@ -158,6 +163,20 @@ struct Fetched {
 enum Piece {
     Whole(Src),
     Split { first: Src, last: Src, up: Src },
+}
+
+/// A channel of an attribute, read into a word of an input.
+#[derive(Copy, Clone)]
+struct Read {
+    /// The attribute, by its place among the pipeline's.
+    attribute: u32,
+    /// Which of its channels, and where in its element that lies: nowhere for
+    /// one its format has none of.
+    component: u32,
+    channel: Option<Channel>,
+    into: Held,
+    /// Whether the input is of 16 bits.
+    narrow: bool,
 }
 
 impl Sel<'_> {
@@ -201,12 +220,10 @@ impl Sel<'_> {
             .then(|| self.number(form.vertex_row(), Uniform::VertexBase))
             .transpose()?;
         let shader = self.shader;
-        // Each channel read: its attribute, where in the element it lies, and
-        // the word it feeds.
-        let mut reads: Vec<(u32, Option<Channel>, u32, Held)> = Vec::new();
+        let mut reads: Vec<Read> = Vec::new();
         for port in &shader.inputs {
             for (word, at) in (0..port.words).zip(port.first..) {
-                let held = *self.private.get(at as usize).ok_or(Refusal::Malformed)?;
+                let into = *self.private.get(at as usize).ok_or(Refusal::Malformed)?;
                 match port.carries {
                     Carries::Fixed(which) => {
                         let number = if which == Fixed::InstanceIndex {
@@ -214,7 +231,7 @@ impl Sel<'_> {
                         } else {
                             vertex
                         };
-                        self.give(held, number.ok_or(Refusal::Malformed)?)?;
+                        self.give(into, number.ok_or(Refusal::Malformed)?)?;
                     }
                     Carries::Located {
                         location,
@@ -222,11 +239,15 @@ impl Sel<'_> {
                         ..
                     } => {
                         let (place, attribute) = attribute_at(setting, location)?;
-                        let channel = component + word;
-                        push(
-                            &mut reads,
-                            (place, Channel::of(attribute, channel)?, channel, held),
-                        )?;
+                        let component = component + word;
+                        let read = Read {
+                            attribute: place,
+                            component,
+                            channel: Channel::of(attribute, component)?,
+                            into,
+                            narrow: narrow(self.point.inputs(), location, component).is_some(),
+                        };
+                        push(&mut reads, read)?;
                     }
                 }
             }
@@ -235,12 +256,11 @@ impl Sel<'_> {
         let mut scaled = OrderedMap::new();
         for (place, attribute) in (0u32..).zip(&setting.attributes) {
             let mut wanted = [false; 4];
-            for (_, channel, ..) in reads.iter().filter(|(at, ..)| *at == place) {
-                if let Some(channel) = channel {
-                    *wanted
-                        .get_mut(channel.word as usize)
-                        .ok_or(Refusal::Malformed)? = true;
-                }
+            let of = reads.iter().filter(|read| read.attribute == place);
+            for channel in of.filter_map(|read| read.channel) {
+                *wanted
+                    .get_mut(channel.word as usize)
+                    .ok_or(Refusal::Malformed)? = true;
             }
             let index = if attribute.instanced {
                 instance
@@ -255,18 +275,26 @@ impl Sel<'_> {
             push(&mut fetched, words)?;
         }
         self.flush()?;
-        for (place, channel, component, held) in reads {
-            let (Some(words), Some(attribute)) = (
-                fetched.get(place as usize),
-                setting.attributes.get(place as usize),
-            ) else {
+        for read in reads {
+            let at = read.attribute as usize;
+            let (Some(words), Some(attribute)) = (fetched.get(at), setting.attributes.get(at))
+            else {
                 return Err(Refusal::Malformed);
             };
-            let value = match channel {
+            let kind = attribute.format.component();
+            let value = match read.channel {
+                Some(channel) if read.narrow => self.decoded_narrow(words, channel, kind)?,
                 Some(channel) => self.decoded(words, channel)?,
-                None => missing(attribute, component)?,
+                None => {
+                    let value = missing(attribute, read.component)?;
+                    if read.narrow && kind == Component::Float {
+                        self.rounded(Num::F16, value)?
+                    } else {
+                        value
+                    }
+                }
             };
-            self.give(held, value)?;
+            self.give(read.into, value)?;
         }
         Ok(())
     }
@@ -374,15 +402,57 @@ impl Sel<'_> {
         self.add(AddOp::Or, low, high)
     }
 
-    /// `channel` of the element `fetched` holds, as the stage reads it.
-    fn decoded(&mut self, fetched: &Fetched, channel: Channel) -> Result<Src, Refusal> {
+    /// The word of the element `fetched` holds that `channel` lies in.
+    fn word_of(&mut self, fetched: &Fetched, channel: Channel) -> Result<Src, Refusal> {
         let piece = fetched
             .words
             .get(channel.word as usize)
             .copied()
             .flatten()
             .ok_or(Refusal::Malformed)?;
-        let word = self.joined(piece)?;
+        self.joined(piece)
+    }
+
+    /// `channel` of the element `fetched` holds, as a stage reads it in 16
+    /// bits of what `component` says: a half as it is held, any other float
+    /// rounded to one, an integer's low half.
+    fn decoded_narrow(
+        &mut self,
+        fetched: &Fetched,
+        channel: Channel,
+        component: Component,
+    ) -> Result<Src, Refusal> {
+        match channel.holds {
+            Holds::Half => {
+                let word = self.word_of(fetched, channel)?;
+                self.field(word, (channel.low, channel.bits), false)
+            }
+            Holds::Small => {
+                let word = self.word_of(fetched, channel)?;
+                self.small_half(word, channel)
+            }
+            Holds::Integer { signed: false } => self.decoded(fetched, channel),
+            Holds::Itself | Holds::Integer { signed: true } | Holds::Share { .. } => {
+                let value = self.decoded(fetched, channel)?;
+                if component == Component::Float {
+                    self.rounded(Num::F16, value)
+                } else {
+                    self.cut(value)
+                }
+            }
+        }
+    }
+
+    /// The half whose magnitude the small float `channel` of `word` cuts short.
+    fn small_half(&mut self, word: Src, channel: Channel) -> Result<Src, Refusal> {
+        let code = self.field(word, (channel.low, channel.bits), false)?;
+        let up = self.konst(15 - channel.bits)?;
+        self.add(AddOp::Shl, code, up)
+    }
+
+    /// `channel` of the element `fetched` holds, as the stage reads it.
+    fn decoded(&mut self, fetched: &Fetched, channel: Channel) -> Result<Src, Refusal> {
+        let word = self.word_of(fetched, channel)?;
         let Channel {
             low, bits, holds, ..
         } = channel;
@@ -395,10 +465,7 @@ impl Sel<'_> {
             }
             Holds::Half => self.unpack_half(word, low != 0),
             Holds::Small => {
-                // A small float is a half's magnitude cut short.
-                let code = self.field(word, (low, bits), false)?;
-                let up = self.konst(15 - bits)?;
-                let half = self.add(AddOp::Shl, code, up)?;
+                let half = self.small_half(word, channel)?;
                 self.unpack_half(half, false)
             }
         }
@@ -448,8 +515,10 @@ impl Sel<'_> {
         let mut varyings = Vec::new();
         if let Gives::Shaded(components) = &setting.gives {
             for &(location, component) in components {
-                let value = self.left_at(location, component.into())?.unwrap_or(zero);
-                push(&mut varyings, value)?;
+                let component = component.into();
+                let value = self.left_at(location, component)?.unwrap_or(zero);
+                let held = narrow(self.point.outputs(), location, component);
+                push(&mut varyings, (value, held == Some(Component::Float)))?;
             }
         }
         self.flush()?;
@@ -483,7 +552,17 @@ impl Sel<'_> {
             };
             push(&mut rows, size)?;
         }
-        for (row, value) in (0u32..).zip(rows.into_iter().chain(varyings)) {
+        let first = u32::try_from(rows.len()).map_err(|_| Refusal::Budget)?;
+        for (row, value) in (0u32..).zip(rows) {
+            self.store_row(row, value)?;
+        }
+        for (row, (value, half)) in (first..).zip(varyings) {
+            // The hardware interpolates singles.
+            let value = if half {
+                self.single_of(Num::F16, value)?
+            } else {
+                value
+            };
             self.store_row(row, value)?;
         }
         self.enter_last()?;

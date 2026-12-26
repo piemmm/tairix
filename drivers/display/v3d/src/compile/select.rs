@@ -16,9 +16,11 @@ use tairix_collections::OrderedMap;
 use tairix_shaderir::ir::{
     virtual_index, Carries, Edge, Fixed, Inst, Parts, Reg, Root, Shader, Term, VIRTUAL,
 };
+use tairix_spirv::{Component, EntryPoint, Varying};
 
 use super::flow::Flow;
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
+use super::regs::place_scratch_base;
 use super::{filled, push, Refusal, Unsupported};
 use crate::program::{
     Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform, VertexForm,
@@ -26,7 +28,18 @@ use crate::program::{
 };
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm, Update};
 
-/// What the allocator needs to know of a temporary.
+/// What a temporary is known to hold.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum Value {
+    /// A word.
+    #[default]
+    Word,
+    /// A half, its high half clear.
+    Half,
+}
+
+/// What the allocator, and what goes over a program before it, need to know of
+/// a temporary.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct TempInfo {
     /// Its value must live in the register file: an SFU operation's result, a
@@ -41,6 +54,8 @@ pub(super) struct TempInfo {
     /// Whether the program's last instructions read it, which may read none
     /// of the registers a thread's successor is started with.
     pub late: bool,
+    /// What it holds.
+    pub holds: Value,
 }
 
 /// What a stage's lanes run as.
@@ -66,14 +81,36 @@ impl<'s> Runs<'s> {
     }
 }
 
+/// What component `component` of location `location` of `varyings` holds,
+/// where it is of 16 bits.
+pub(super) fn narrow(varyings: &[Varying], location: u32, component: u32) -> Option<Component> {
+    varyings
+        .iter()
+        .find(|varying| varying.index == 0 && varying.holds(location, component))
+        .filter(|varying| varying.width == 16)
+        .map(|varying| varying.scalar)
+}
+
+/// When a program's stores are waited for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum Stores {
+    /// With whatever is next collected.
+    Gathered,
+    /// Before anything but another access, as loads are: nothing computed while
+    /// one is outstanding may be spilled.
+    Settled,
+}
+
 /// A shader selected.
 pub(super) struct Selected {
     /// Its machine blocks: the prologue, the IR blocks' and the end.
     pub blocks: Vec<MBlock>,
     /// Each temporary.
     pub temps: Vec<TempInfo>,
-    /// The scratch slots its private variables held in memory take.
+    /// The scratch slots its private variables held in memory take, and the
+    /// temporary each lane's scratch is found in where they take any.
     pub scratch_slots: u32,
+    pub scratch: Option<u32>,
     /// Whether it enters a last segment it does not start in: a thread switch
     /// precedes the end's, or it writes the tile buffer.
     pub switches: bool,
@@ -198,12 +235,14 @@ struct Escape {
 /// The selection of one shader.
 pub(super) struct Sel<'s> {
     pub(super) shader: &'s Shader,
+    pub(super) point: &'s EntryPoint,
     pub(super) flow: &'s Flow,
     pub(super) runs: Runs<'s>,
     /// Whether lanes read their quads' others, so that a lane beside a
     /// covered one of its quad computes, loads and votes as it does.
     pub(super) quads: bool,
     pub(super) threads: Threads,
+    stores: Stores,
     blocks: Vec<MBlock>,
     insts: Vec<MInst>,
     pub(super) temps: Vec<TempInfo>,
@@ -225,10 +264,18 @@ pub(super) struct Sel<'s> {
     pub(super) workgroup: Option<Src>,
     /// Uniforms already loaded in this machine block, each in its temporary.
     loaded: OrderedMap<Uniform, u32>,
+    /// The temporaries of 16-bit integers this machine block made, each with
+    /// the word its high half was cleared of.
+    pub(super) left: OrderedMap<u32, u32>,
+    /// How many bytes of each range this machine block holds scalars to one of
+    /// so many bytes may start at.
+    pub(super) starts: OrderedMap<(u32, u32), u32>,
     /// Each private word's place, then each shared word's.
     pub(super) private: Vec<Held>,
     pub(super) shared: Vec<u32>,
     pub(super) scratch_slots: u32,
+    /// Each lane's scratch, where any private word is held there.
+    pub(super) scratch: Option<u32>,
     /// The escapes, by value then loop.
     escapes: Vec<Escape>,
     /// Each loop's escapes, by their places in `escapes`.
@@ -314,6 +361,8 @@ impl Sel<'_> {
             },
         )?;
         self.loaded.clear();
+        self.left.clear();
+        self.starts.clear();
         self.flag_a = FlagA::Unknown;
         Ok(())
     }
@@ -1017,12 +1066,13 @@ fn machine_blocks(shader: &Shader, flow: &Flow) -> Result<(Vec<u32>, u32), Refus
     Ok((first, next))
 }
 
-/// `shader` selected to run as `runs` says, on `threads`.
+/// `shader`, `point`'s, selected to run as `runs` says, on `threads`, its stores
+/// waited for as `stores` says.
 pub(super) fn select(
-    shader: &mut Shader,
+    (shader, point): (&mut Shader, &EntryPoint),
     flow: &Flow,
     runs: Runs<'_>,
-    threads: Threads,
+    (threads, stores): (Threads, Stores),
 ) -> Result<Selected, Refusal> {
     let virtual_words = shader.virtuals.last().map_or(0, |v| v.first + v.words);
     let scratch = scratch_words(shader)?;
@@ -1067,12 +1117,14 @@ pub(super) fn select(
         Runs::Fragment(_, form) => (true, form.quads),
         Runs::Compute | Runs::Vertex(..) => (false, false),
     };
-    let mut sel = Sel {
+    Sel {
         shader,
+        point,
         flow,
         runs,
         quads,
         threads,
+        stores,
         blocks: Vec::new(),
         insts: Vec::new(),
         temps: filled(first_free as usize, TempInfo::default())?,
@@ -1085,9 +1137,12 @@ pub(super) fn select(
         payload: None,
         workgroup: None,
         loaded: OrderedMap::new(),
+        left: OrderedMap::new(),
+        starts: OrderedMap::new(),
         private,
         shared,
         scratch_slots: slots,
+        scratch: None,
         by_loop,
         nest,
         escapes,
@@ -1100,31 +1155,56 @@ pub(super) fn select(
         records: Vec::new(),
         record_index: OrderedMap::new(),
         access_writes: 0,
-    };
-    sel.prologue()?;
-    for at in 0..shader.blocks.len() {
-        sel.select_block(u32::try_from(at).map_err(|_| Refusal::Budget)?)?;
-        // Every branch was aimed by the numbering, so a block selected into
-        // other than the machine blocks it was numbered would misdirect them.
-        let numbered = sel.first.get(at + 1).copied().unwrap_or(sel.end);
-        if sel.blocks.len() != numbered as usize {
-            return Err(Refusal::Malformed);
-        }
     }
-    sel.epilogue()?;
-    Ok(Selected {
-        blocks: sel.blocks,
-        temps: sel.temps,
-        scratch_slots: sel.scratch_slots,
-        switches: sel.switches,
-        exec: sel.exec,
-        records: sel.records,
-        quads: sel.quads,
-        access_writes: sel.access_writes,
-    })
+    .selected()
 }
 
 impl Sel<'_> {
+    /// The shader selected, from its prologue to its end.
+    fn selected(mut self) -> Result<Selected, Refusal> {
+        self.scratch = self.scratch_temp()?;
+        self.prologue()?;
+        for at in 0..self.shader.blocks.len() {
+            self.select_block(u32::try_from(at).map_err(|_| Refusal::Budget)?)?;
+            // Every branch was aimed by the numbering, so a block selected into
+            // other than the machine blocks it was numbered would misdirect
+            // them.
+            let numbered = self.first.get(at + 1).copied().unwrap_or(self.end);
+            if self.blocks.len() != numbered as usize {
+                return Err(Refusal::Malformed);
+            }
+        }
+        self.epilogue()?;
+        if let Some(base) = self.scratch {
+            place_scratch_base(&mut self.blocks, &mut self.temps, base)?;
+        }
+        Ok(Selected {
+            blocks: self.blocks,
+            temps: self.temps,
+            scratch_slots: self.scratch_slots,
+            scratch: self.scratch,
+            switches: self.switches,
+            exec: self.exec,
+            records: self.records,
+            quads: self.quads,
+            access_writes: self.access_writes,
+        })
+    }
+
+    /// Where each lane's scratch is to be found, where any private word is held
+    /// there: spill code reads it too, so it is never spilled.
+    fn scratch_temp(&mut self) -> Result<Option<u32>, Refusal> {
+        if self.scratch_slots == 0 {
+            return Ok(None);
+        }
+        let base = self.temp()?;
+        self.temps
+            .get_mut(base as usize)
+            .ok_or(Refusal::Malformed)?
+            .no_spill = true;
+        Ok(Some(base))
+    }
+
     /// What the hardware left in register `rf` as the thread started, copied
     /// out before anything else is written there.
     pub(super) fn entered(&mut self, rf: u8) -> Result<Src, Refusal> {
@@ -1630,15 +1710,16 @@ impl Sel<'_> {
         word.map(|word| self.left(word)).transpose()
     }
 
-    /// One IR instruction: queued loads collected first unless it is an
-    /// access, which collects them only where it needs their words.
+    /// One IR instruction: queued loads collected first, and stores where they
+    /// are settled, unless it is an access, which collects them only where it
+    /// needs their words.
     #[expect(clippy::too_many_lines, reason = "one arm per IR instruction")]
     fn select_inst(&mut self, inst: &Inst) -> Result<(), Refusal> {
         let access = matches!(
             inst,
             Inst::Load { .. } | Inst::Store { .. } | Inst::Atomic { .. } | Inst::Chain { .. }
         );
-        if !access && self.pending.has_loads() {
+        if !access && (self.stores == Stores::Settled || self.pending.has_loads()) {
             self.flush()?;
         }
         match *inst {

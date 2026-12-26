@@ -93,10 +93,11 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.8.4 | Render pipelines and passes: a pipeline's memory charged as it is made, a pass's memory kept by its context and charged at submission, the binner's memory grown as it asks, draws direct and indirect, the V3D's drawing stated | done |
 | GP9.8.5 | Four-sample images: stated, moved by copies and clears over their doubled levels, drawn into and resolved | done |
 | GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | done |
-| GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | blocked: needs a run on a Pi 4 |
-| GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a lookup or the tile returns read by the operation wanting it, not unpacked first by one of its own | planned |
+| GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | done |
+| GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a word or the tile holds read by the operation wanting it, not unpacked first by one of its own | done |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
 | GP9.11 | Jobs side by side: a submission's next frame written and binned while the last one renders, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt, and the GPU model finding a wrong overlap whatever order it runs in; built only where a Pi 4's timings say it pays | planned |
+| GP9.13 | Vectors in one access: the words of a load or store that lie together, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within; built only where a Pi 4's timings say it pays | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -1385,9 +1386,9 @@ workgroup memory it needs. A batch is sixteen lanes, and the shader is lowered
 with `Lanes::OneWorkgroup` only where the workgroup's size is a multiple of
 sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
 
-1. **The V3D declares `Shader` alone** until GP9.9 and GP9.10 add theirs, and
-   the compiler refuses by name an image operation it does not run: a write of
-   an image declaring no format (GP9.7 decision 15).
+1. **What the V3D does not run is refused by name**: subgroup operations until
+   GP9.10 brings them, 64-bit scalars always, and a write of an image declaring
+   no format (GP9.7 decision 15).
 2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
    zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
    are a comparison and a selection, a float converted to an integer
@@ -1423,14 +1424,17 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    passed is zeroed at the entry of the first block skipping there, but for a
    phi made whole before the loop, which lanes that left it still hold.
 4. **Memory.** Buffers and workgroup memory are reached through the TMU, a
-   workgroup's memory placed once at entry by its place in its job's slab
-   (GP9.6 decision 6) and zeroed by its invocations before they run. Push constants are uniforms at
-   constant offsets and read through the TMU from their copy beside the
-   stream at computed ones. A private variable every access of which is at a
-   constant offset lives in registers, any other in its lane's scratch. A
-   store writes its data before its guard is computed: the guard's flag
-   lives to the address, and a value read while it does could not be
-   spilled. Loads queue until a word is needed, the TMU's queues would
+   workgroup's memory placed once at entry by its place in its job's slab (GP9.6
+   decision 6) and zeroed by its invocations before they run. Push constants are
+   uniforms at constant offsets and read through the TMU from their copy beside
+   the stream at computed ones. A private variable every access of which is at a
+   constant offset lives in registers, any other in its lane's scratch. A store
+   writes its data before its guard is computed: the guard's flag lives to the
+   address, and a value read while it does could not be spilled. A scalar lies
+   in its buffer where its offset is below how many places one of its size may
+   start at, worked out once in a block, and an index into a run-time array,
+   from an offset the compiler knows, is held to what a pointer reaches by one
+   comparison. Loads queue until a word is needed, the TMU's queues would
    overflow or the block ends; a queued word is collected before anything
    computes on it, and an instruction reading or writing one still queued is
    refused, since allocation could hide that read from admission behind an
@@ -1442,16 +1446,20 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    switch crosses; the register file is 32 registers at four threads and 64
    at two. Four threads are tried first, without spilling, then two, which
    spill to scratch through the TMU — two also where four run out with
-   nothing they may spill; a uniform or a constant is read again rather than
+   nothing they may spill — and last two whose stores are waited for before
+   anything but another access, as nothing computed while one is under way may
+   be spilled; a uniform or a constant is read again rather than
    spilled. A value is spilled only where its spill code lands outside every
    TMU window and its thread switch, which loses flag A and rtop, loses
    nothing read later that spill code cannot make again: flag A holding each
    lane's activity, pushed from the execute register and that unwritten
    since, is pushed again after it, the execute register never spilled.
    Whether flag A holds the activity, met over every way into a block, and
-   whether it or rtop is read later, are found over the blocks' graph. A
-   round spills every value its scan runs out of registers for, in one
-   rewrite.
+   whether it or rtop is read later, are found over the blocks' graph. A word
+   the next instruction completes — one a flag chooses between two values, or a
+   half rounded over another — is stored once, after both. A round spills every
+   value its scan runs out of registers for, in one rewrite, and where each
+   lane's scratch lies is worked out once, as the program starts.
 6. **Scheduling** lists each straight run after allocation over dependences
    linear in its length, each on the last instruction that orders it,
    pairing an add and a multiply operation and merging the signals the 4.2
@@ -1931,7 +1939,8 @@ decisions:
    its cubes for sampling, its layers for a texel access.
 6. **Every return is 32 bits.** The TMU returns a channel a word where
    asked, which holds each format's channels as the software device converts
-   them; its 16-bit return is a precision no module relaxes to.
+   them; how its 16-bit return rounds one no reference states, so a module
+   asking for halves has them rounded from the word.
 7. **Past a view, the shader answers.** Each texel access's coordinates,
    level, layer and sample are checked against the view's sizes, which the
    stream carries, before the TMU is asked. A read past the view reads a
@@ -2359,6 +2368,43 @@ What the drawing packets, the shader record, the VPM, the payload, the tile
 buffer's writes and the errata mean is read from Mesa's `v3dv` and `v3d`
 (MIT), and the binner's asking for memory from the GPL-2.0+ `v3d` driver.
 
+**GP9.9 — 16-bit numbers.** The V3D computes with halves and 16-bit integers,
+keeps them in buffers and push constants, and passes them between stages. Its
+settled decisions:
+
+1. **A 16-bit scalar is its word's low half, the high half clear**, as the IR
+   holds it, so what reads a word whole reads the number.
+2. **A half is computed as the single it is and rounded once**, to the nearest,
+   a tie to even. What adds, compares, multiplies or converts one reads it where
+   it lies, through its operand's unpack. A sum, a difference, a product or an
+   integer made a half is rounded by the ALU that computes it, whose pack writes
+   half a word: over an operand that ends there, or over nought where the other
+   ALU can set it. A single holds twice a half's bits and two more, so rounding
+   that is rounding once. Any other result is rounded by `vfpack`.
+3. **A 16-bit integer is computed in its whole word**, its high half cleared
+   only for what reads the word whole. Two signed ones are ordered at their
+   words' tops, and a product is `smul24`'s, which reads no rtop.
+4. **Division is by way of singles**, a word's too. A 16-bit quotient is one
+   product by a reciprocal taken 2<sup>-19</sup> over, whose whole part is the
+   quotient; a word's is two by one taken 2<sup>-20</sup> short, neither past
+   the truth, and one correction. Both are exact wherever the SFU's estimate
+   lies within 2<sup>-12</sup> of the truth.
+5. **Memory is reached two bytes at a time**, by the TMU's own access of 16
+   bits: a load leaves the word's high half clear and a store writes its low
+   half. A push constant is the half of its word in the stream.
+6. **Between stages a half goes as its single**, which the hardware
+   interpolates, and is rounded in the fragment stage; a 16-bit integer goes as
+   its word. A colour target takes a half's single and an integer's word, a
+   signed one's sign carried up it.
+7. **Admission lets a half be written into a register or an accumulator alone**,
+   with no flag beside it, and counts it as writing none of a word nothing else
+   wrote.
+8. **What only the Pi tells**: how a pack rounds and that it leaves its word's
+   other half; an unpack in each operation that takes one; a two-byte load's
+   high half and a two-byte store's neighbours; and `smul24` reading no rtop.
+   Mesa's `v3dv` states 16-bit arithmetic from the 7.1 on alone, so nothing
+   vouches for the 4.2's but a run.
+
 **GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
 dispatcher are queues of their own, and the driver keeps one busy at a time
 (GP9.5 decision 8). This item writes and bins a submission's next frame while
@@ -2437,6 +2483,21 @@ That the queues run at once, that a thread's index is its own whichever queue
 started it, and that binning and rendering share the VPM in halves is read
 from the GPL-2.0+ `v3d` driver and Mesa's `v3dv` (MIT), and is unconfirmed
 until that run.
+
+**GP9.13 — vectors in one access.** The TMU moves up to four words of a lane in
+one general access, and the compiler issues one for each scalar, checked alone
+(GP9.3 decision 4): a matrix read of a uniform buffer is sixteen accesses where
+four would do, and four halves are four where two would. Its settled decisions:
+
+1. **One check answers for a vector.** The scalars of a load or store that lie
+   together are one access where every lane's lie whole within its buffer. Where
+   a lane's run past its end, which a branch tells, they are taken one by one,
+   so each still reads or writes what lies within, as the software device does.
+2. **Two halves are a word** where the compiler knows their offset a multiple of
+   four, from its pointer's steps.
+3. **Measured first**, on a Pi 4: matrix products over a uniform buffer, a
+   kernel of 16-bit vectors, and WinterSun's vertex stages (GP7). A gain under a
+   tenth on all three is not built.
 
 ## 4. GP6 — presentation
 
@@ -3679,6 +3740,22 @@ Each needs sign-off before the item that depends on it; none is assumed.
     or covering samples a draw leaves out, is each told by a picture's name. On
     a Pi 4 they agree with the software device, and so confirm that a masked
     pixel leaves its target as it was and completes the tests put off.
+  - **GP9.9**: on the QPU model, every half by each operation of one whose
+    result Vulkan defines, every single beside a tie of two halves rounded as
+    each mode names, pairs of any bits by each such operation of two, and every
+    16-bit integer operation, at its edges and by constants, make what the
+    software device makes to the bit, and a function of halves its half or the
+    one beside it. A quotient of words, and one of 16 bits, is exact beside the
+    multiples of divisors of every width, with estimates 2<sup>-13</sup> out. A
+    16-bit scalar is reached alone wherever it is kept, every vertex format is
+    read as 16-bit inputs, and `fuzz_qpu_compile` computes, keeps and passes
+    16-bit numbers in every stage. More words, halves and chosen values than two
+    threads' registers hold come back from scratch as they were. `gpucheck` runs
+    ten families of 16-bit numbers and draws eight pictures of them; lavapipe
+    through Venus leaves the families' words alike, stating nothing of a stage's
+    16-bit interface. With the driver untouched, a V3D model taking any of
+    decision 8's otherwise is told by a family's name. On a Pi 4 they agree with
+    the software device, and so confirm them.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

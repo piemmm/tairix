@@ -2449,3 +2449,127 @@ fn a_fragments_sample_mask_and_centroid_are_its_coverage_before_its_tests() {
         "interpolated at sample 1, not 3: {got}"
     );
 }
+
+/// What each pixel of a target of `to` holds once fragments leave in it four of
+/// `scalar`, a 16-bit type, that each vertex read of `element`, an attribute of
+/// `from`, and passed on flat.
+fn carried(scalar: &str, (from, to): (Format, Format), element: &[u8]) -> Vec<u8> {
+    let device = rendering();
+    let context = context(&device);
+    let narrow = |stage: String| {
+        stage.replacen(
+            "OpCapability Shader\n",
+            "OpCapability Shader\nOpCapability StorageInputOutput16\n",
+            1,
+        )
+    };
+    let declared = format!("%scalar = {scalar}\n%four = OpTypeVector %scalar 4");
+    let vertex = narrow(passing(("%four", &declared), "OpDecorate %out_value Flat"));
+    let fragment = narrow(painting("OpDecorate %in_colour Flat")).replacen(
+        "%v4 = OpTypeVector %float 4",
+        &format!("%scalar = {scalar}\n%v4 = OpTypeVector %scalar 4"),
+        1,
+    );
+    let [vertex, fragment] = [vertex, fragment].map(|text| {
+        let module = tairix_spirv::assemble::admit(&text).expect("admitted");
+        context.create_shader_module(module).expect("a module")
+    });
+    let stage = |module| crate::StageDesc {
+        module,
+        entry_point: "main",
+        specialization: &[],
+    };
+    let mut attributes = crate::render::tests::ATTRIBUTES;
+    attributes[1].format = from;
+    let stride = 16 + u32::try_from(element.len()).expect("small");
+    let pipeline = context
+        .create_render_pipeline(&crate::RenderPipelineDesc {
+            layout: &bare(&context),
+            vertex: stage(&vertex),
+            fragment: Some(stage(&fragment)),
+            vertex_buffers: &[crate::VertexBuffer {
+                stride,
+                step: crate::VertexStep::Vertex,
+                attributes: &attributes,
+            }],
+            topology: Topology::Triangles,
+            primitive_restart: false,
+            rasterization: FILLED,
+            depth_stencil: None,
+            multisample: ONE_SAMPLE,
+            targets: &[plain(to)],
+            logic_op: None,
+        })
+        .expect("a pipeline");
+    let extent = (2, 2);
+    let corners = rectangle(extent, (0.0, 0.0, 2.0, 2.0), (0.5, [0.0; 4]));
+    let bytes: Vec<u8> = corners
+        .iter()
+        .flat_map(|(position, _)| {
+            let position = position.iter().flat_map(|axis| axis.to_le_bytes());
+            position.chain(element.iter().copied()).collect::<Vec<u8>>()
+        })
+        .collect();
+    let size = (bytes.len() as u64).next_multiple_of(16);
+    let held = crate::device_tests::memory(&context, size);
+    let buffer = crate::device_tests::over(&context, &held, 0, size);
+    held.write(0, &bytes).expect("written");
+    let target = target(&context, to, extent, 1);
+    let count = u32::try_from(corners.len()).expect("small");
+    render(
+        &context,
+        (&[&target], None),
+        &[(&pipeline, &buffer, 0..count)],
+        (0, [0.0; 4]),
+    );
+    let pixels = read(&context, &target);
+    let texel = pixels[..pixels.len() / 4].to_vec();
+    assert_eq!(pixels, texel.repeat(4), "one colour throughout");
+    texel
+}
+
+/// A half is widened to the single it is, a signed integer with its sign and an
+/// unsigned one with noughts, whichever width it comes from and goes to.
+#[test]
+fn a_16_bit_value_goes_from_an_attribute_to_a_target_as_the_kind_it_is() {
+    let bytes = |words: [u32; 4], narrow: bool| -> Vec<u8> {
+        let each = words.iter().flat_map(|word| {
+            let bytes = word.to_le_bytes();
+            bytes[..if narrow { 2 } else { 4 }].to_vec()
+        });
+        each.collect()
+    };
+    let halves = [0x3e00, 0xc000, 0x2e66, 0x7bff];
+    let singles = [1.5f32, -2.0, 0.099_975_586, 65504.0].map(f32::to_bits);
+    // What a half or a sign misread of any of them would leave is another word.
+    let signed = [-1i32, -32768, 32767, 0x3c00].map(i32::cast_unsigned);
+    let unsigned = [1, 0x8000, 0xffff, 0x3c00];
+    for (scalar, [narrow, wide], [low, whole]) in [
+        (
+            "OpTypeFloat 16",
+            [Format::Rgba16Float, Format::Rgba32Float],
+            [halves, singles],
+        ),
+        (
+            "OpTypeInt 16 1",
+            [Format::Rgba16Sint, Format::Rgba32Sint],
+            [signed; 2],
+        ),
+        (
+            "OpTypeInt 16 0",
+            [Format::Rgba16Uint, Format::Rgba32Uint],
+            [unsigned; 2],
+        ),
+    ] {
+        let given = [(narrow, bytes(low, true)), (wide, bytes(whole, false))];
+        for (from, element) in &given {
+            for (to, texel) in &given {
+                assert_eq!(
+                    carried(scalar, (*from, *to), element),
+                    *texel,
+                    "{scalar} from {from:?} to {to:?}"
+                );
+            }
+        }
+    }
+}

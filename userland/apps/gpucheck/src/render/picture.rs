@@ -30,6 +30,8 @@ pub enum Subject {
     Beside(Format, &'static str, u32),
     /// What vertices read of attributes of a format.
     Fed(Format),
+    /// What 16-bit values leave in a target of a format.
+    Narrow(Format),
     /// A layer's level of an image of a format, a target of its own.
     Level(Format, u32, u32),
 }
@@ -41,6 +43,7 @@ impl fmt::Display for Subject {
             Self::Averaged(format) => return write!(f, "the averaged {format:?} target"),
             Self::Offset(format) => return write!(f, "the target offset in {format:?}"),
             Self::Fed(format) => return write!(f, "the picture of vertices fed {format:?}"),
+            Self::Narrow(format) => return write!(f, "the {format:?} target of 16-bit values"),
             Self::Level(format, layer, level) => {
                 return write!(f, "level {level} of layer {layer} of the {format:?} target")
             }

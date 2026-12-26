@@ -85,13 +85,18 @@ pub(super) const BLENDS: [(Blend, ColourMask); 10] = {
     let all = ColourMask::ALL;
     [
         (ADDING, all),
-        (alike((F::One, ReverseSubtract, F::One)), all),
+        // A lesser and a greater each beside a difference, with which a device
+        // may make them in the shader.
         (
-            alike((F::One, Subtract, F::One)),
+            blend((F::One, ReverseSubtract, F::One), (F::One, Min, F::One)),
+            all,
+        ),
+        (
+            blend((F::One, Subtract, F::One), (F::One, Max, F::One)),
             ColourMask::RED.with(ColourMask::ALPHA),
         ),
         (
-            blend((F::One, Min, F::One), (F::One, Max, F::One)),
+            blend((F::One, Min, F::One), (F::One, ReverseSubtract, F::One)),
             ColourMask::GREEN.with(ColourMask::ALPHA),
         ),
         (Blend::OVER, all),
@@ -109,7 +114,7 @@ pub(super) const BLENDS: [(Blend, ColourMask); 10] = {
         (
             blend(
                 (F::ConstantColor, Add, F::One),
-                (F::One, Add, F::OneMinusConstantAlpha),
+                (F::One, Subtract, F::OneMinusConstantAlpha),
             ),
             all,
         ),

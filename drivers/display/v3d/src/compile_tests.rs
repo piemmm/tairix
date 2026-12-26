@@ -2,17 +2,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::SoftwareGpu;
 use tairix_shaderir::ir::Shader;
 use tairix_spirv::{assemble, Admitted, EntryPoint, Module, Stage};
 
 use super::flow::Flow;
-use super::mach::Loc;
+use super::mach::{Loc, MInst};
 use super::select::{Runs, Selected};
-use super::{compile, form, lanes, selected};
+use super::{compile, form, lanes, selected, ATTEMPTS};
 use crate::admit::{admit, Layout};
 use crate::model::{run, Memory, Supply};
-use crate::program::{ComputeForm, Form, Program, Setting, Threads};
+use crate::program::{ComputeForm, Form, Program, Setting};
 
 /// The entry point of `text` compiled, and admitted as the driver admits it.
 fn compiled(text: &str) -> Program {
@@ -76,10 +77,10 @@ pub(crate) fn try_compiled_for(
     let (mut shader, point) = lowered(admitted, setting);
     let form = form(&mut shader, point, setting)?;
     let flow = Flow::of(&shader);
-    for threads in [Threads::Four, Threads::Two] {
+    for attempt in ATTEMPTS {
         let Some(selected) = flow.as_ref().ok().and_then(|flow| {
             let runs = Runs::of(setting, &form).ok()?;
-            selected(&mut shader, flow, runs, threads).ok()
+            selected((&mut shader, point), flow, runs, attempt).ok()
         }) else {
             continue;
         };
@@ -106,6 +107,23 @@ pub(crate) fn try_compiled_for(
         )
     });
     Ok(program)
+}
+
+/// The machine instructions the entry point of `text`, a compute one, is
+/// selected as for four threads, before they are given registers.
+pub(super) fn chosen(text: &str) -> Vec<MInst> {
+    let admitted = admitted_text(text);
+    let setting = dispatch(&admitted);
+    let (mut shader, point) = lowered(&admitted, &setting);
+    let form = form(&mut shader, point, &setting).expect("a form");
+    let flow = Flow::of(&shader).expect("a flow");
+    let runs = Runs::of(&setting, &form).expect("a dispatch's");
+    let selected = selected((&mut shader, point), &flow, runs, ATTEMPTS[0]).expect("selected");
+    selected
+        .blocks
+        .into_iter()
+        .flat_map(|block| block.insts)
+        .collect()
 }
 
 /// The first read selection makes — an operand, or what a predicated or
@@ -164,7 +182,12 @@ fn undefined_read(selected: &Selected) -> Option<(usize, usize)> {
 
 /// `program` run over `groups` workgroups with the buffer of `buffers` at
 /// each binding's number bound there: what each buffer holds afterwards.
-fn ran(program: &Program, buffers: &[Vec<u32>], push: &[u32], groups: [u32; 3]) -> Vec<Vec<u32>> {
+pub(super) fn ran(
+    program: &Program,
+    buffers: &[Vec<u32>],
+    push: &[u32],
+    groups: [u32; 3],
+) -> Vec<Vec<u32>> {
     ran_on(program, buffers, (push, groups), Model::default())
 }
 
@@ -529,6 +552,85 @@ fn every_integer_operation_computes_what_the_software_device_does() {
                 "{op} of {:#x} and {:#x}",
                 a[k], b[k]
             );
+        }
+    }
+}
+
+/// A quotient and its remainder are exact on either side of every multiple of a
+/// divisor of any width, given or known to the compiler, however far out the
+/// SFU's estimate is within what its refinement absorbs.
+#[test]
+fn a_word_s_quotient_is_exact_about_every_multiple() {
+    const COARSE: u32 = 1 << 11;
+    let mut rng = Prng::new(0x9d1f);
+    let width = |rng: &mut Prng| rng.next_u32() >> rng.below(32);
+    let known = [
+        3,
+        7,
+        10,
+        255,
+        641,
+        1000,
+        65_537,
+        0x7fff_ffff,
+        0x8000_0001,
+        u32::MAX,
+    ];
+    let mut lanes: Vec<(u32, u32)> = Vec::new();
+    while lanes.len() < 4096 {
+        let (a, any) = (width(&mut rng), width(&mut rng));
+        let b = if lanes.len().is_multiple_of(2) {
+            any
+        } else {
+            known[rng.below(known.len())]
+        };
+        let multiple = a - a.checked_rem(b).unwrap_or(0);
+        for a in [
+            a,
+            multiple,
+            multiple.wrapping_sub(1),
+            multiple.wrapping_add(b.wrapping_sub(1)),
+        ] {
+            lanes.push((a, b));
+        }
+    }
+    lanes.extend([0, 1, 2, u32::MAX].map(|a| (a, 0)));
+    lanes.extend([0, 1, 2, u32::MAX].map(|a| (a, 1)));
+    lanes.resize(lanes.len().next_multiple_of(64), (0, 0));
+    let groups = [u32::try_from(lanes.len() / 64).expect("small"), 1, 1];
+    let dividends: Vec<u32> = lanes.iter().map(|&(a, _)| a).collect();
+    let held = |program: &Program, divisors: &[u32], skew: u32| {
+        let buffers = [dividends.clone(), divisors.to_vec(), vec![0; lanes.len()]];
+        let model = Model {
+            sfu_skew: skew,
+            ..Model::default()
+        };
+        ran_on(program, &buffers, (&[], groups), model).swap_remove(2)
+    };
+    let of = |op: &str, by: &str| operation(2, &alloc::format!("{by}%rw = {op} %uint %w0 %b"));
+    let divisors: Vec<u32> = lanes.iter().map(|&(_, b)| b).collect();
+    for (op, answers) in [
+        ("OpUDiv", u32::checked_div as fn(u32, u32) -> Option<u32>),
+        ("OpUMod", u32::checked_rem),
+    ] {
+        let given = compiled(&of(op, "%b = OpCopyObject %uint %w1\n"));
+        for skew in [0, COARSE] {
+            for (&(a, b), got) in lanes.iter().zip(held(&given, &divisors, skew)) {
+                assert_eq!(got, answers(a, b).unwrap_or(0), "{op} of {a} by {b}");
+            }
+        }
+        for b in known {
+            let text = of(op, "").replace(
+                "%main = OpFunction",
+                &alloc::format!("%b = OpConstant %uint {b}\n%main = OpFunction"),
+            );
+            for (&(a, _), got) in lanes.iter().zip(held(&compiled(&text), &divisors, 0)) {
+                assert_eq!(
+                    got,
+                    answers(a, b).unwrap_or(0),
+                    "{op} of {a} by a known {b}"
+                );
+            }
         }
     }
 }
@@ -902,13 +1004,13 @@ OpStore %p %sum";
     same_as_software(&text, &[vec![0; 32]], &[], [1, 1, 1]);
 }
 
-/// A list a buffer holds is read and written no further than its length,
-/// however much of the buffer lies after it, and an index whose bytes come
-/// round to its start in a word reaches nothing.
+/// A list a buffer holds, first in it or after two words, is read and written no
+/// further than its length, however much of the buffer lies after it, and an
+/// index whose bytes come round to its start in a word reaches nothing.
 #[test]
 fn an_index_past_a_list_in_a_buffer_reaches_nothing_after_it() {
     const HELD: u32 = 64;
-    let indexes = [
+    let mut indexes = alloc::vec![
         0,
         2,
         3,
@@ -917,6 +1019,8 @@ fn an_index_past_a_list_in_a_buffer_reaches_nothing_after_it() {
         62,
         63,
         64,
+        0x3fff_fffd,
+        0x3fff_fffe,
         0x3fff_ffff,
         0x4000_0000,
         0x4000_0001,
@@ -924,45 +1028,144 @@ fn an_index_past_a_list_in_a_buffer_reaches_nothing_after_it() {
         0x8000_0000,
         0xc000_0001,
         0xffff_fffc,
+        0xffff_fffe,
         u32::MAX,
     ];
-    let body = "%from = OpAccessChain %puint %buf %zero %x
-%i = OpLoad %uint %from
-%at = OpAccessChain %puint %lists %zero %i
-%v = OpLoad %uint %at
-OpStore %from %v
-OpStore %at %x";
-    for length in [4, HELD, u32::MAX] {
+    indexes.resize(32, 0x5555_5555);
+    let after = [
+        ("", "%zero", 0, "OpMemberDecorate %listed 0 Offset 0\n"),
+        (
+            "%uint %uint ",
+            "%two",
+            2,
+            "OpMemberDecorate %listed 0 Offset 0
+OpMemberDecorate %listed 1 Offset 4
+OpMemberDecorate %listed 2 Offset 8\n",
+        ),
+    ];
+    for (length, (head, member, first, places)) in [4, HELD, u32::MAX]
+        .into_iter()
+        .flat_map(|length| after.map(|after| (length, after)))
+    {
         let decls = alloc::format!(
             "%length = OpConstant %uint {length}
+%two = OpConstant %uint 2
 %list = OpTypeArray %uint %length
-%listed = OpTypeStruct %list
+%listed = OpTypeStruct {head}%list
 %plisted = OpTypePointer StorageBuffer %listed
 %lists = OpVariable %plisted StorageBuffer"
         );
-        let text = over_buffer(16, &decls, body)
+        let body = alloc::format!(
+            "%from = OpAccessChain %puint %buf %zero %x
+%i = OpLoad %uint %from
+%at = OpAccessChain %puint %lists {member} %i
+%v = OpLoad %uint %at
+OpStore %from %v
+OpStore %at %x"
+        );
+        let text = over_buffer(32, &decls, &body)
             .replace("%gid %buf\n", "%gid %buf %lists\n")
             .replace(
                 "%void = OpTypeVoid\n",
-                "OpDecorate %list ArrayStride 4
-OpMemberDecorate %listed 0 Offset 0
-OpDecorate %listed Block
+                &alloc::format!(
+                    "OpDecorate %list ArrayStride 4
+{places}OpDecorate %listed Block
 OpDecorate %lists DescriptorSet 0
 OpDecorate %lists Binding 1
-%void = OpTypeVoid\n",
+%void = OpTypeVoid\n"
+                ),
             );
         let held: Vec<u32> = (0..HELD).map(|k| 100 + k).collect();
-        let (mut read, mut written) = (indexes.to_vec(), held.clone());
+        let (mut read, mut written) = (indexes.clone(), held.clone());
         for (lane, index) in (0..).zip(&mut read) {
-            let at = *index as usize;
-            let within = *index < length.min(HELD);
+            let within = *index < length.min(HELD - first);
+            let at = if within { (*index + first) as usize } else { 0 };
             *index = if within { held[at] } else { 0 };
             if within {
                 written[at] = lane;
             }
         }
-        let out = ran(&compiled(&text), &[indexes.to_vec(), held], &[], [1, 1, 1]);
-        assert_eq!(out, [read, written], "a list of {length}");
+        let out = ran(&compiled(&text), &[indexes.clone(), held], &[], [1, 1, 1]);
+        assert_eq!(out, [read, written], "a list of {length} after {first}");
+    }
+}
+
+/// A run-time array lying after a buffer's first words is reached by every
+/// signed index a pointer holds a place for, those before it among them, and by
+/// none whose bytes come round in a word.
+#[test]
+fn an_index_past_or_before_a_run_time_array_reaches_what_a_pointer_holds() {
+    const HELD: u32 = 64;
+    for (head, stride) in [(0u32, 4u32), (4, 4), (12, 4), (0, 12), (24, 12), (16, 16)] {
+        // Every place about the array's ends, the buffer's, a pointer's and a
+        // sign's.
+        let first = head / stride;
+        let count = (HELD * 4 - head) / stride;
+        let most = (u32::MAX - 1 - head) / stride;
+        let round = u32::try_from((1u64 << 32) / u64::from(stride)).expect("a word");
+        let about = [0, 0u32.wrapping_sub(first), count, most, round, 1 << 31];
+        let mut indexes: Vec<u32> = about
+            .iter()
+            .flat_map(|&at| (0..4).map(move |k| at.wrapping_add(k).wrapping_sub(2)))
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes.resize(32, 0x5555_5555);
+        let decls = alloc::format!(
+            "%element = OpTypeStruct %uint
+%tail = OpTypeRuntimeArray %element
+%count = OpConstant %uint {}
+%head = OpTypeArray %uint %count
+%tailed = OpTypeStruct %head %tail
+%ptailed = OpTypePointer StorageBuffer %tailed
+%lists = OpVariable %ptailed StorageBuffer",
+            (head / 4).max(1)
+        );
+        let body = "%from = OpAccessChain %puint %buf %zero %x
+%i = OpLoad %uint %from
+%s = OpBitcast %int %i
+%at = OpAccessChain %puint %lists %one %s %zero
+%v = OpLoad %uint %at
+OpStore %from %v
+OpStore %at %x";
+        // A head of nothing is one that lies after the array it has none of.
+        let (headed, tailed) = if head == 0 {
+            (
+                decls
+                    .replace(
+                        "%tailed = OpTypeStruct %head %tail",
+                        "%tailed = OpTypeStruct %tail",
+                    )
+                    .replace("%head = OpTypeArray %uint %count\n", ""),
+                body.replace("%lists %one %s", "%lists %zero %s"),
+            )
+        } else {
+            (decls, body.into())
+        };
+        let placed = if head == 0 {
+            "OpMemberDecorate %tailed 0 Offset 0\n".into()
+        } else {
+            alloc::format!(
+                "OpDecorate %head ArrayStride 4
+OpMemberDecorate %tailed 0 Offset 0
+OpMemberDecorate %tailed 1 Offset {head}\n"
+            )
+        };
+        let text = over_buffer(32, &headed, &tailed)
+            .replace("%gid %buf\n", "%gid %buf %lists\n")
+            .replace(
+                "%void = OpTypeVoid\n",
+                &alloc::format!(
+                    "OpMemberDecorate %element 0 Offset 0
+OpDecorate %tail ArrayStride {stride}
+{placed}OpDecorate %tailed Block
+OpDecorate %lists DescriptorSet 0
+OpDecorate %lists Binding 1
+%void = OpTypeVoid\n"
+                ),
+            );
+        let held: Vec<u32> = (0..HELD).map(|k| 100 + k).collect();
+        same_as_software(&text, &[indexes, held], &[], [1, 1, 1]);
     }
 }
 
@@ -1108,26 +1311,100 @@ OpStore %p %x";
     same_as_software(&text, &[vec![9; 32]], &[], [1, 1, 1]);
 }
 
-#[test]
-fn values_past_the_register_file_spill_and_come_back() {
-    // Ninety values all live at once: more than four threads' registers.
+/// More values than two threads' registers hold.
+pub(super) const PAST_REGISTERS: u32 = 90;
+
+/// `%{name}0` on, [`PAST_REGISTERS`] of them, joined to `first` by `op` from the
+/// last back, which holds them all at once: what names the result.
+pub(super) fn joined(
+    body: &mut alloc::string::String,
+    op: &str,
+    first: &str,
+    name: &str,
+) -> alloc::string::String {
+    let mut last = alloc::string::String::from(first);
+    for k in (0..PAST_REGISTERS).rev() {
+        let _ = writeln!(body, "%s{k} = {op} {last} %{name}{k}");
+        last = alloc::format!("%s{k}");
+    }
+    last
+}
+
+/// A program of [`over_buffer`]'s declaring a constant `%c{k}` for each value
+/// `value` makes of it as `%w{k}`, all held at once and stored as one word.
+fn holding(value: impl Fn(u32) -> alloc::string::String) -> alloc::string::String {
     let mut decls = alloc::string::String::new();
     let mut body = alloc::string::String::new();
-    for k in 0..90 {
+    for k in 0..PAST_REGISTERS {
         let _ = writeln!(decls, "%c{k} = OpConstant %uint {}", k * 7 + 1);
-        let _ = writeln!(body, "%w{k} = OpIMul %uint %x %c{k}");
+        let _ = writeln!(body, "{}", value(k));
     }
-    let mut acc = alloc::string::String::from("%x");
-    for k in 0..90 {
-        let _ = writeln!(body, "%s{k} = OpBitwiseXor %uint {acc} %w{}", 89 - k);
-        acc = alloc::format!("%s{k}");
-    }
+    let all = joined(&mut body, "OpBitwiseXor %uint", "%x", "w");
     let _ = write!(
         body,
         "%p = OpAccessChain %puint %buf %zero %x
-OpStore %p {acc}"
+OpStore %p {all}"
     );
-    let text = over_buffer(16, &decls, &body);
+    over_buffer(16, &decls, &body)
+}
+
+#[test]
+fn values_past_the_register_file_spill_and_come_back() {
+    let text = holding(|k| alloc::format!("%w{k} = OpIMul %uint %x %c{k}"));
+    same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
+}
+
+/// What a flag chooses may be spilled as any other value may, its two writes
+/// one, though nothing goes between the flag and the second.
+#[test]
+fn values_a_flag_chooses_past_the_register_file_spill_and_come_back() {
+    let text = holding(|k| {
+        alloc::format!(
+            "%b{k} = OpULessThan %bool %x %c{k}
+%a{k} = OpIMul %uint %x %c{k}
+%w{k} = OpSelect %uint %b{k} %a{k} %c{k}"
+        )
+    });
+    assert!(compiled(&text).scratch_bytes > 0, "spilled");
+    same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
+}
+
+/// A variable the program starts by zeroing is spilled there, before any of it
+/// but where its scratch lies, beside an array that lives in scratch itself.
+#[test]
+fn a_variable_spilled_as_the_program_starts_finds_the_scratch_an_array_lies_in() {
+    let mut decls = alloc::string::String::from(
+        "%k7 = OpConstant %uint 7
+%k8 = OpConstant %uint 8
+%held = OpTypeArray %uint %k8
+%pheld = OpTypePointer Private %held
+%pword = OpTypePointer Private %uint
+%array = OpVariable %pheld Private
+%kept = OpVariable %pword Private\n",
+    );
+    let mut body = alloc::string::String::from(
+        "%start = OpLoad %uint %kept
+%first = OpIAdd %uint %start %x
+OpStore %kept %first
+%at = OpBitwiseAnd %uint %x %k7
+%into = OpAccessChain %pword %array %at
+OpStore %into %x\n",
+    );
+    for k in 0..PAST_REGISTERS {
+        let _ = writeln!(decls, "%c{k} = OpConstant %uint {}", k * 7 + 1);
+        let _ = writeln!(body, "%w{k} = OpIMul %uint %x %c{k}");
+    }
+    let held = joined(&mut body, "OpBitwiseXor %uint", "%x", "w");
+    let _ = write!(
+        body,
+        "%left = OpLoad %uint %into
+%last = OpLoad %uint %kept
+%both = OpIMul %uint %left %last
+%all = OpBitwiseXor %uint {held} %both
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %all"
+    );
+    let text = over_buffer(16, &decls, &body).replace("%gid %buf\n", "%gid %buf %array %kept\n");
     same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
 }
 
@@ -1136,17 +1413,13 @@ OpStore %p {acc}"
 #[test]
 fn functions_past_the_register_file_spill_and_come_back() {
     let mut body = alloc::string::String::from("%f0 = OpConvertUToF %float %w0\n");
-    for k in 0..90 {
+    for k in 0..PAST_REGISTERS {
         let _ = writeln!(body, "%e{k} = OpExtInst %float %glsl Exp2 %f{k}");
         let _ = writeln!(body, "%b_{k} = OpBitcast %uint %e{k}");
         let _ = writeln!(body, "%f{} = OpFAdd %float %f{k} %e0", k + 1);
     }
-    let mut acc = alloc::string::String::from("%w0");
-    for k in 0..90 {
-        let _ = writeln!(body, "%s{k} = OpBitwiseXor %uint {acc} %b_{}", 89 - k);
-        acc = alloc::format!("%s{k}");
-    }
-    let _ = write!(body, "%rw = OpCopyObject %uint {acc}");
+    let all = joined(&mut body, "OpBitwiseXor %uint", "%w0", "b_");
+    let _ = write!(body, "%rw = OpCopyObject %uint {all}");
     let text = operation(1, &body);
     let program = compiled(&text);
     assert!(program.scratch_bytes > 0, "spilled");

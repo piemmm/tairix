@@ -283,7 +283,8 @@ hidden character it needs is `lib/visible`'s (`docs/src/lib/visible.md`).
   as its bits, a half through a single rounded to odd, where rounding to
   nearest twice would land some values just past a tie on it, and a `NaN` as
   its width's one quiet `NaN`, since the sign and payload a cast keeps differ
-  between targets. `quantized_to_half` rounds a single to the nearest half
+  between targets; `with_one_nan` gives a single's `NaN` as that one too, for a
+  draw's blend. `quantized_to_half` rounds a single to the nearest half
   and back, flushing what no normal half holds to zero of its sign. The three
   serve `lib/spirv`'s specialization and test assembler and `lib/gpu`'s
   shader arithmetic. `Phasor` sweeps

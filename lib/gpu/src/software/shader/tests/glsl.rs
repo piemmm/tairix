@@ -244,7 +244,9 @@ fn geometry() -> Vec<Case> {
         Case::new(&[v2], v2, &ext("%v2float", "Normalize", "%a")).lane(&[f(3.0), f(4.0)], &[f(0.6), f(0.8)]).within(1),
         Case::new(&[v2, v2, v2], v2, &ext("%v2float", "FaceForward", "%a %b %c"))
             .lane(&[0, f(1.0), 0, f(-1.0), 0, f(1.0)], &[0, f(1.0)])
-            .lane(&[0, f(1.0), 0, f(1.0), 0, f(1.0)], &[f(-0.0), f(-1.0)]),
+            .lane(&[0, f(1.0), 0, f(1.0), 0, f(1.0)], &[f(-0.0), f(-1.0)])
+            // Facing no way that is less than nought: a dot product of `NaN`.
+            .lane(&[0, f(1.0), 0x7fc0_0000, 0, 0, f(1.0)], &[f(-0.0), f(-1.0)]),
         Case::new(&[v2, v2], v2, &ext("%v2float", "Reflect", "%a %b")).lane(&[f(1.0), f(-1.0), 0, f(1.0)], &[f(1.0), f(1.0)]),
         Case::new(&[v2, v2, F32], v2, &ext("%v2float", "Refract", "%a %b %c"))
             .lane(&[0, f(-1.0), 0, f(1.0), f(1.0)], &[0, f(-1.0)])

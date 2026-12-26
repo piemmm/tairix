@@ -18,9 +18,10 @@
 //! (`wide`), of a target and a depth of every format the device states
 //! (`targets`), of what else a fragment stage does (`stages`), of what a draw
 //! goes through beside its programs (`states`), of each shape its corners make
-//! (`shapes`), of what its programs are given and keep (`programs`), of every
-//! level of a chain drawn into (`levels`), of what fragments sample
-//! (`samples`), and of what they store (`stores`).
+//! (`shapes`), of what its programs are given and keep (`programs`), of 16-bit
+//! values they are given, pass on and leave (`narrow`), of every level of a chain
+//! drawn into (`levels`), of what fragments sample (`samples`), and of what they
+//! store (`stores`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -47,6 +48,7 @@ use super::{
 };
 
 mod levels;
+mod narrow;
 pub(crate) mod picture;
 mod programs;
 #[cfg(test)]
@@ -1039,6 +1041,7 @@ pub(crate) fn named() -> impl Iterator<Item = &'static str> {
         .chain(states::PICTURES)
         .chain(shapes::PICTURES)
         .chain(programs::PICTURES)
+        .chain(narrow::PICTURES)
         .chain(levels::PICTURES)
         .chain(samples::PICTURES)
         .chain(stores::PICTURES)
@@ -1052,13 +1055,14 @@ type Part = (
 );
 
 /// Each part, in the order the work draws them.
-const PARTS: [Part; 9] = [
+const PARTS: [Part; 10] = [
     ("the wide pictures", wide::pictures),
     ("the targets' pictures", targets::pictures),
     ("the stages' pictures", stages::pictures),
     ("the states' pictures", states::pictures),
     ("the shapes' pictures", shapes::pictures),
     ("the programs' pictures", programs::pictures),
+    ("the narrow pictures", narrow::pictures),
     ("the levels' pictures", levels::pictures),
     ("the samples' pictures", samples::pictures),
     ("the stores' pictures", stores::pictures),

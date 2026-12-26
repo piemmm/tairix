@@ -80,13 +80,16 @@ const MAX_ANISOTROPY: u32 = 16;
 const VIEWPORT_REACH: i32 = 2 * MAX_FRAME as i32;
 
 /// The shader capabilities the compiler runs, by ascending value: `Shader`
-/// and the `Matrix` it implies, the images it compiles — 1D images, cube
-/// arrays and texel buffers, gathers at computed offsets, the extended
-/// storage formats, queries, and storage reads naming no format — and
+/// and the `Matrix` it implies, 16-bit floats and integers and their storage in
+/// buffers, push constants and between stages, the images it compiles — 1D
+/// images, cube arrays and texel buffers, gathers at computed offsets, the
+/// extended storage formats, queries, and storage reads naming no format — and
 /// derivatives fine or coarse.
-const CAPABILITIES: [Capability; 13] = [
+const CAPABILITIES: [Capability; 19] = [
     Capability::MATRIX,
     Capability::SHADER,
+    Capability::FLOAT16,
+    Capability::INT16,
     Capability::IMAGE_GATHER_EXTENDED,
     Capability::IMAGE_CUBE_ARRAY,
     Capability::SAMPLED1D,
@@ -98,6 +101,10 @@ const CAPABILITIES: [Capability; 13] = [
     Capability::IMAGE_QUERY,
     Capability::DERIVATIVE_CONTROL,
     Capability::STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+    Capability::STORAGE_BUFFER16_BIT_ACCESS,
+    Capability::UNIFORM_AND_STORAGE_BUFFER16_BIT_ACCESS,
+    Capability::STORAGE_PUSH_CONSTANT16,
+    Capability::STORAGE_INPUT_OUTPUT16,
 ];
 
 /// The most texels an image takes along any axis, as Mesa's `v3dv` states
@@ -393,6 +400,19 @@ mod tests {
                 tairix_spirv::CAPABILITIES.contains(capability),
                 "{capability:?}"
             );
+        }
+        for stated in [
+            Capability::FLOAT16,
+            Capability::INT16,
+            Capability::STORAGE_BUFFER16_BIT_ACCESS,
+            Capability::UNIFORM_AND_STORAGE_BUFFER16_BIT_ACCESS,
+            Capability::STORAGE_PUSH_CONSTANT16,
+            Capability::STORAGE_INPUT_OUTPUT16,
+        ] {
+            assert!(info.capabilities.contains(&stated), "{stated:?}");
+        }
+        for unstated in [Capability::FLOAT64, Capability::INT64] {
+            assert!(!info.capabilities.contains(&unstated), "{unstated:?}");
         }
         let limits = info.limits;
         assert_eq!(

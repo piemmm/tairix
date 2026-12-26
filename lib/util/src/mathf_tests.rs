@@ -14,8 +14,8 @@ use super::{
     double_to_half, exp, exp2, fabs, float_bits, float_of, floor, fmax, fmin, from_half,
     from_shared_exponent, from_small_float, hypot, ln, log2, power, quantized_to_half, real,
     reduce, round, round_even, round_i32, share, sin, single, sinh, smoothstep, smoothstepf, sqrt,
-    tan, tanh, to_half, to_shared_exponent, to_small_float, trunc, Phasor, Turn, EXP_MAX_ARG,
-    EXP_MIN_ARG, REDUCIBLE,
+    tan, tanh, to_half, to_shared_exponent, to_small_float, trunc, with_one_nan, Phasor, Turn,
+    EXP_MAX_ARG, EXP_MIN_ARG, REDUCIBLE,
 };
 use super::{expm1, log1p};
 
@@ -1343,6 +1343,16 @@ fn a_double_rounds_to_a_half_once() {
     assert_eq!(double_to_half(1e-300), 0x0000);
     assert_eq!(double_to_half(-1e-300), 0x8000);
     assert_eq!(double_to_half(f64::NAN) & 0x7e00, 0x7e00);
+}
+
+#[test]
+fn any_nan_is_the_one_nan_and_every_other_single_itself() {
+    for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001, 0xffff_ffff] {
+        assert_eq!(with_one_nan(f32::from_bits(bits)).to_bits(), 0x7fc0_0000);
+    }
+    for bits in [0u32, 0x8000_0000, 1, 0x7f7f_ffff, 0x7f80_0000, 0xff80_0000] {
+        assert_eq!(with_one_nan(f32::from_bits(bits)).to_bits(), bits);
+    }
 }
 
 #[test]

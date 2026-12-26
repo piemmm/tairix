@@ -7,8 +7,10 @@ use crate::program::{
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
-    MsfIgnore, MulOp, Mux, Push, ReadB, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
+    MsfIgnore, MulOp, Mux, Pack, Push, ReadB, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
+    Unpack,
 };
+use crate::texture::{AccessType, ACCESS_OP, ACCESS_TYPE};
 
 const NO_BINDINGS: &[Binding] = &[];
 
@@ -259,6 +261,99 @@ fn an_accumulator_does_not_survive_a_thread_switch() {
     assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Undefined(4)));
 }
 
+/// `fadd dest, rf(a), rf(a)`, its result packed as `pack` says and either
+/// operand unpacked as `unpack` does.
+fn fadd(dest: Dest, pack: Pack, a: u8, unpack: Unpack) -> Instruction {
+    let input = Some(Input {
+        mux: Mux::A,
+        unpack,
+    });
+    Instruction::Alu(Alu {
+        add: Slot {
+            op: AddOp::FAdd,
+            dest: Some(dest),
+            pack,
+            a: input,
+            b: input,
+        },
+        mul: Slot::<MulOp>::NOP,
+        raddr_a: rf(a),
+        raddr_b: ReadB::Reg(rf(0)),
+        signals: Signals::NONE,
+        cond: CondField::Flags(Flags::NONE),
+    })
+}
+
+/// A half written keeps the register's other half: what it held where the
+/// program wrote it, and where it did not, what another context's left there.
+#[test]
+fn a_half_written_over_nothing_the_program_wrote_leaves_a_register_unwritten() {
+    let five = Dest::Reg(rf(5));
+    let one = Dest::Magic(Magic::R1);
+    let from_r1 = op(
+        AddOp::Or,
+        Some(Dest::Reg(rf(6))),
+        Some(Operand::Acc(Mux::R1)),
+        Some(Operand::Acc(Mux::R1)),
+    );
+    let half = |dest| fadd(dest, Pack::L, 0, Unpack::L);
+    let from_five = mov(Dest::Reg(rf(6)), 5, Cond::Always);
+    let low = fadd(Dest::Reg(rf(6)), Pack::None, 5, Unpack::L);
+    for (code, expected) in [
+        (
+            vec![mov(five, 0, Cond::Always), half(five), from_five],
+            Ok(()),
+        ),
+        (vec![half(five), from_five], Err(Refusal::Undefined(1))),
+        // Its low half alone, which was written: held to the same.
+        (vec![half(five), low], Err(Refusal::Undefined(1))),
+        (vec![mov(one, 0, Cond::Always), half(one), from_r1], Ok(())),
+        (vec![half(one), from_r1], Err(Refusal::Undefined(1))),
+    ] {
+        let mut code = code;
+        code.extend(end());
+        assert_eq!(verdict(&code, Vec::new()), expected);
+    }
+}
+
+/// A half goes into the low half of what has another to keep, and answers no
+/// flag; a magnitude is taken by no operand.
+#[test]
+fn a_half_is_packed_and_read_only_as_the_compiler_has_it() {
+    let mut flagged = fadd(Dest::Reg(rf(5)), Pack::L, 0, Unpack::L);
+    if let Instruction::Alu(alu) = &mut flagged {
+        alu.add.op = AddOp::FCmp;
+        alu.cond = CondField::Flags(Flags {
+            add_push: Push::Z,
+            ..Flags::NONE
+        });
+    }
+    let five = Dest::Reg(rf(5));
+    for (name, inst) in [
+        ("the high half", fadd(five, Pack::H, 0, Unpack::L)),
+        (
+            "the TMU's data",
+            fadd(magic(Magic::Tmud), Pack::L, 0, Unpack::L),
+        ),
+        ("nothing", fadd(magic(Magic::Nop), Pack::L, 0, Unpack::L)),
+        ("a flag", flagged),
+        ("a magnitude", fadd(five, Pack::None, 0, Unpack::Abs)),
+    ] {
+        let mut code = vec![mov(five, 0, Cond::Always), inst];
+        code.extend(end());
+        assert_eq!(
+            verdict(&code, Vec::new()),
+            Err(Refusal::Operation(1)),
+            "{name}"
+        );
+    }
+    for unpack in [Unpack::None, Unpack::L, Unpack::H] {
+        let mut code = vec![fadd(five, Pack::None, 0, unpack)];
+        code.extend(end());
+        assert_eq!(verdict(&code, Vec::new()), Ok(()), "{unpack:?}");
+    }
+}
+
 /// `op rf(5), rf(0), rf(0)` on the multiply ALU: `multop` or `umul24`.
 fn multiply(op: MulOp) -> Instruction {
     let dest = if op == MulOp::MultOp {
@@ -448,6 +543,34 @@ fn a_store_s_data_is_its_type_s_words_and_never_waits_across_a_switch() {
     let mut p = program(&code, Vec::new());
     p.single_segment = false;
     assert_eq!(admit(&p, &layout(NO_BINDINGS)), Err(Refusal::Queue(3)));
+}
+
+/// An access of two bytes gives a word or takes one, and is no atomic; one of
+/// a type the compiler asks for no access of is refused.
+#[test]
+fn an_access_of_two_bytes_is_a_load_or_a_store() {
+    let access = |data: usize, operation: u32, ty: u32, back: usize| {
+        let mut code = vec![mov(magic(Magic::Tmud), 0, Cond::Always); data];
+        code.push(mov(magic(Magic::Tmuau), 0, Cond::Always));
+        code.extend([sig(Signals::THRSW, None), nop(), nop()]);
+        code.extend(vec![sig(Signals::LDTMU, Some(Dest::Reg(rf(5)))); back]);
+        code.extend(last_switch());
+        code.extend(end());
+        let cleared = !(ACCESS_TYPE.mask() | ACCESS_OP.mask());
+        let config = cleared | ACCESS_TYPE.put(ty) | ACCESS_OP.put(operation);
+        let mut p = program(&code, vec![Uniform::Constant(config)]);
+        p.single_segment = false;
+        admit(&p, &layout(NO_BINDINGS))
+    };
+    let half = AccessType::Half.code();
+    assert_eq!(access(0, 15, half, 1), Ok(()));
+    assert_eq!(access(1, 15, half, 0), Ok(()));
+    assert_eq!(access(2, 15, half, 0), Err(Refusal::Operation(2)));
+    assert_eq!(access(1, 0, half, 1), Err(Refusal::Operation(1)));
+    assert_eq!(access(1, 0, AccessType::Word.code(), 1), Ok(()));
+    for ty in [0, 1, 5] {
+        assert_eq!(access(0, 15, ty, 1), Err(Refusal::Operation(0)), "{ty}");
+    }
 }
 
 #[test]

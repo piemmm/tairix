@@ -1,7 +1,8 @@
 //! Selection of the arithmetic: each component-wise operation as the IR
 //! defines it — the software device's semantics, `docs/src/lib/shaderir.md` —
-//! from the QPU's 32-bit operations. Integer and bit operations are exact;
-//! the transcendental functions lean on the SFU.
+//! from the QPU's 32-bit operations, a half computed as a single and rounded
+//! once (`narrow`). Integer and bit operations are exact; the transcendental
+//! functions lean on the SFU.
 
 // The arithmetic's operands keep the names its formulas give them: x and y,
 // quotient q and remainder r, a sign s.
@@ -10,16 +11,21 @@
     reason = "operands named as the formulas they implement name them"
 )]
 
+use alloc::vec::Vec;
+
+use tairix_util::mathf::single;
+
 use tairix_shaderir::ir::{
     BitField, Cmp, Conv, Linear, Num, Op1, Op2, Op3, Pack, Reg, Relation, Shift, Wide,
 };
 
 use super::mach::{Loc, MInst, Op, Src};
+use super::narrow::{Made, HIGH_HALF};
 use super::select::Sel;
 use super::{imm, Refusal, Unsupported};
-use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Unpack, Update};
+use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
-/// What a 32-bit lane word holds.
+/// What a lane's word holds.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Kind {
     Int,
@@ -29,10 +35,31 @@ enum Kind {
 /// The kind of a scalar the V3D holds in a word.
 fn kind(num: Num) -> Result<Kind, Refusal> {
     match num {
-        Num::Bool | Num::I32 => Ok(Kind::Int),
-        Num::F32 => Ok(Kind::Float),
-        Num::I16 | Num::F16 => Err(Refusal::Unsupported(Unsupported::Half)),
+        Num::Bool | Num::I16 | Num::I32 => Ok(Kind::Int),
+        Num::F16 | Num::F32 => Ok(Kind::Float),
         Num::I64 | Num::F64 => Err(Refusal::Unsupported(Unsupported::Wide)),
+    }
+}
+
+/// The fields of a float in its word.
+struct Fields {
+    sign: u32,
+    magnitude: u32,
+    infinity: u32,
+}
+
+const fn fields(num: Num) -> Fields {
+    match num {
+        Num::F16 => Fields {
+            sign: 0x8000,
+            magnitude: 0x7fff,
+            infinity: 0x7c00,
+        },
+        _ => Fields {
+            sign: SIGN,
+            magnitude: MAGNITUDE,
+            infinity: INFINITY,
+        },
     }
 }
 
@@ -40,7 +67,7 @@ fn kind(num: Num) -> Result<Kind, Refusal> {
 /// clear.
 #[must_use]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct Sense(bool);
+pub(super) struct Sense(bool);
 
 impl Sense {
     const SET: Self = Self(true);
@@ -52,7 +79,10 @@ pub(super) const MAGNITUDE: u32 = 0x7fff_ffff;
 const INFINITY: u32 = 0x7f80_0000;
 pub(super) const ONE: u32 = 0x3f80_0000;
 const HALF: u32 = 0x3f00_0000;
-const CANONICAL_NAN: u32 = 0x7fc0_0000;
+
+/// How far short of a divisor's reciprocal [`Sel::udivmod`] takes one: past
+/// what the refined estimate, the conversions and the products err by together.
+const SHORT: f32 = -1.0 / 1_048_576.0;
 
 impl Sel<'_> {
     pub(super) fn f(&mut self, value: f32) -> Result<Src, Refusal> {
@@ -64,7 +94,7 @@ impl Sel<'_> {
     }
 
     /// `op a` on the add ALU, its result an SFU's, so in the register file.
-    fn sfu(&mut self, op: AddOp, a: Src) -> Result<Src, Refusal> {
+    pub(super) fn sfu(&mut self, op: AddOp, a: Src) -> Result<Src, Refusal> {
         let t = self.temp()?;
         if let Some(info) = self.temps.get_mut(t as usize) {
             info.rf_only = true;
@@ -115,7 +145,12 @@ impl Sel<'_> {
     }
 
     /// `when` where a comparison of `sense` holds, `otherwise` where it fails.
-    fn choose(&mut self, sense: Sense, when: Src, otherwise: Src) -> Result<Src, Refusal> {
+    pub(super) fn choose(
+        &mut self,
+        sense: Sense,
+        when: Src,
+        otherwise: Src,
+    ) -> Result<Src, Refusal> {
         if sense == Sense::SET {
             self.pick(when, otherwise)
         } else {
@@ -157,7 +192,7 @@ impl Sel<'_> {
     /// Flag A left as the float comparison answers it, in the answered sense.
     /// `fcmp x, y` zeroes where `x == y`, goes negative where `x < y` and
     /// carries where `x <= y`, none of them for an unordered pair.
-    fn fcmp(
+    pub(super) fn fcmp(
         &mut self,
         relation: Relation,
         ordered: bool,
@@ -189,12 +224,22 @@ impl Sel<'_> {
         }
     }
 
-    /// Flag A set where `x` is a `NaN`.
-    fn nan_test(&mut self, x: Src) -> Result<(), Refusal> {
-        let m = self.i(MAGNITUDE)?;
-        let abs = self.add(AddOp::And, x, m)?;
-        let inf = self.i(INFINITY)?;
+    /// `x`, a float of `num`, without its sign.
+    pub(super) fn magnitude(&mut self, num: Num, x: Src) -> Result<Src, Refusal> {
+        let m = self.i(fields(num).magnitude)?;
+        self.add(AddOp::And, x, m)
+    }
+
+    /// Flag A set where `x`, a float of `num`, is a `NaN`.
+    fn nan_test_of(&mut self, num: Num, x: Src) -> Result<(), Refusal> {
+        let abs = self.magnitude(num, x)?;
+        let inf = self.i(fields(num).infinity)?;
         self.flags(Op::Add(AddOp::Sub), inf, Some(abs), Push::C)
+    }
+
+    /// Flag A set where the single `x` is a `NaN`.
+    fn nan_test(&mut self, x: Src) -> Result<(), Refusal> {
+        self.nan_test_of(Num::F32, x)
     }
 
     /// `x`, or zero where it is a `NaN`: how the rounding functions answer one.
@@ -203,8 +248,13 @@ impl Sel<'_> {
         self.pick(Src::Imm(imm(0)?), x)
     }
 
-    /// `a * b`, the low 32 bits.
+    /// `a * b`, the low 32 bits: a shift by a power of two.
     pub(super) fn imul(&mut self, a: Src, b: Src) -> Result<Src, Refusal> {
+        for (x, by) in [(a, self.literal(b)), (b, self.literal(a))] {
+            if let Some(by) = by.filter(|by| by.is_power_of_two()) {
+                return self.shifted(x, by.trailing_zeros());
+            }
+        }
         self.emit(MInst::alu(
             Op::Mul(MulOp::MultOp),
             Some(Loc::Magic(Magic::Nop)),
@@ -219,6 +269,15 @@ impl Sel<'_> {
             Some(b),
         ))?;
         Ok(Src::Loc(Loc::Temp(t)))
+    }
+
+    /// `x` shifted left by `by` bits.
+    fn shifted(&mut self, x: Src, by: u32) -> Result<Src, Refusal> {
+        if by == 0 {
+            return Ok(x);
+        }
+        let by = self.i(by)?;
+        self.add(AddOp::Shl, x, by)
     }
 
     /// The unsigned 64-bit product of `a` and `b`: its low then high word.
@@ -255,123 +314,94 @@ impl Sel<'_> {
         Ok((low, high))
     }
 
-    /// `a / b` and `a % b`, unsigned: both zero for a zero divisor.
-    fn udivmod(&mut self, a: Src, b: Src) -> Result<(Src, Src), Refusal> {
+    /// `a / b` and `a % b`, unsigned, where `b` is known to be zero, which gives
+    /// zeros, or a power of two.
+    pub(super) fn udivmod_known(&mut self, a: Src, b: Src) -> Result<Option<(Src, Src)>, Refusal> {
         let zero = Src::Imm(imm(0)?);
-        let one = Src::Imm(imm(1)?);
-        // A divisor of the top bit: the quotient is at most one.
-        let top_q = {
-            self.flags(Op::Add(AddOp::Sub), a, Some(b), Push::C)?;
-            self.truth(Sense::CLEAR)?
-        };
-        let top_r = {
-            let take = self.imul(top_q, b)?;
-            self.add(AddOp::Sub, a, take)?
-        };
-        // Below it, binary long division: the remainder stays below the
-        // divisor, so its doubling never leaves the word.
-        let q = self.temp()?;
-        let r = self.temp()?;
-        self.emit(MInst::alu(
-            Op::Mul(MulOp::Mov),
-            Some(Loc::Temp(q)),
-            Some(a),
-            None,
-        ))?;
-        self.emit(MInst::alu(
-            Op::Mul(MulOp::Mov),
-            Some(Loc::Temp(r)),
-            Some(zero),
-            None,
-        ))?;
-        let thirty_one = self.i(31)?;
-        for _ in 0..32 {
-            let (qs, rs) = (Src::Loc(Loc::Temp(q)), Src::Loc(Loc::Temp(r)));
-            let top = self.add(AddOp::Shr, qs, thirty_one)?;
-            let doubled = self.add(AddOp::Shl, rs, one)?;
-            self.emit(MInst::alu(
-                Op::Add(AddOp::Or),
-                Some(Loc::Temp(r)),
-                Some(doubled),
-                Some(top),
-            ))?;
-            self.emit(MInst::alu(
-                Op::Add(AddOp::Shl),
-                Some(Loc::Temp(q)),
-                Some(qs),
-                Some(one),
-            ))?;
-            self.flags(Op::Add(AddOp::Sub), rs, Some(b), Push::C)?;
-            let mut take = MInst::alu(Op::Add(AddOp::Sub), Some(Loc::Temp(r)), Some(rs), Some(b));
-            take.cond = Cond::IfNa;
-            self.emit(take)?;
-            let mut bit = MInst::alu(Op::Add(AddOp::Or), Some(Loc::Temp(q)), Some(qs), Some(one));
-            bit.cond = Cond::IfNa;
-            self.emit(bit)?;
+        match self.literal(b) {
+            Some(0) => Ok(Some((zero, zero))),
+            Some(d) if d.is_power_of_two() => {
+                let shift = self.i(d.trailing_zeros())?;
+                let quotient = self.add(AddOp::Shr, a, shift)?;
+                let mask = self.i(d - 1)?;
+                let rest = self.add(AddOp::And, a, mask)?;
+                Ok(Some((quotient, rest)))
+            }
+            _ => Ok(None),
         }
-        let (qs, rs) = (Src::Loc(Loc::Temp(q)), Src::Loc(Loc::Temp(r)));
-        let big = self.i(SIGN)?;
-        self.flags(Op::Add(AddOp::Sub), b, Some(big), Push::C)?;
-        // Flag A: the divisor is below the top bit.
-        let q = self.pick(qs, top_q)?;
-        let r = self.pick(rs, top_r)?;
-        self.zero_test(b)?;
-        let q = self.pick(zero, q)?;
-        let r = self.pick(zero, r)?;
-        Ok((q, r))
     }
 
-    /// `a / d` and `a % d` for a constant divisor: a multiply by its magic
-    /// number where it is not a power of two (Granlund and Montgomery).
-    pub(super) fn udivmod_by(&mut self, a: Src, d: u32) -> Result<(Src, Src), Refusal> {
+    /// The single nearest `1 / b` for a word `b` that is not zero, `over` of it
+    /// more: the SFU's estimate, refined once, where `b` is not known.
+    pub(super) fn reciprocal(&mut self, b: Src, over: f32) -> Result<Src, Refusal> {
+        if let Some(d) = self.literal(b) {
+            return self.f(single((1.0 + f64::from(over)) / f64::from(d)));
+        }
+        let by = self.add1(AddOp::UToF, b)?;
+        let estimate = self.sfu(AddOp::Recip, by)?;
+        let product = self.fmul(by, estimate)?;
+        let two = self.f(2.0 + over)?;
+        let step = self.add(AddOp::FSub, two, product)?;
+        self.fmul(estimate, step)
+    }
+
+    /// `(a, b)`, a quotient and a remainder, both zero where the divisor `by`
+    /// is.
+    pub(super) fn unless_by_zero(
+        &mut self,
+        by: Src,
+        (a, b): (Src, Src),
+    ) -> Result<(Src, Src), Refusal> {
+        if self.literal(by).is_some_and(|by| by != 0) {
+            return Ok((a, b));
+        }
         let zero = Src::Imm(imm(0)?);
-        if d == 0 {
-            return Ok((zero, zero));
+        self.zero_test(by)?;
+        Ok((self.pick(zero, a)?, self.pick(zero, b)?))
+    }
+
+    /// `a / b` and `a % b`, unsigned: both zero for a zero divisor. Two
+    /// quotients through singles, the first of `a` and the second of what that
+    /// leaves, each taken a little short ([`SHORT`]) and so never over: the
+    /// first leaves the divisor and 2<sup>13</sup> at most, and the second less
+    /// than two divisors.
+    pub(super) fn udivmod(&mut self, a: Src, b: Src) -> Result<(Src, Src), Refusal> {
+        if let Some(known) = self.udivmod_known(a, b)? {
+            return Ok(known);
         }
-        if d.is_power_of_two() {
-            let shift = self.i(d.trailing_zeros())?;
-            let q = self.add(AddOp::Shr, a, shift)?;
-            let m = self.i(d - 1)?;
-            let r = self.add(AddOp::And, a, m)?;
-            return Ok((q, r));
-        }
-        let (magic, shift, add) = magic_u32(d);
-        let m = self.i(magic)?;
-        let (_, high) = self.umul_wide(a, m)?;
-        let q = if add {
-            let diff = self.add(AddOp::Sub, a, high)?;
-            let one = Src::Imm(imm(1)?);
-            let half = self.add(AddOp::Shr, diff, one)?;
-            let sum = self.add(AddOp::Add, half, high)?;
-            let s = self.i(shift - 1)?;
-            self.add(AddOp::Shr, sum, s)?
-        } else {
-            let s = self.i(shift)?;
-            self.add(AddOp::Shr, high, s)?
+        let share = self.reciprocal(b, SHORT)?;
+        let part = |sel: &mut Self, of: Src| {
+            let dividend = sel.add1(AddOp::UToF, of)?;
+            let quotient = sel.fmul(dividend, share)?;
+            let quotient = sel.add1(AddOp::FToUz, quotient)?;
+            let taken = sel.imul(quotient, b)?;
+            Ok::<_, Refusal>((quotient, sel.add(AddOp::Sub, of, taken)?))
         };
-        let dd = self.i(d)?;
-        let back = self.imul(q, dd)?;
-        let r = self.add(AddOp::Sub, a, back)?;
-        Ok((q, r))
+        let (first, rest) = part(self, a)?;
+        let (second, rest) = part(self, rest)?;
+        let quotient = self.add(AddOp::Add, first, second)?;
+        let next = self.add(AddOp::Add, quotient, Src::Imm(imm(1)?))?;
+        let less = self.temp()?;
+        let mut last = MInst::alu(
+            Op::Add(AddOp::Sub),
+            Some(Loc::Temp(less)),
+            Some(rest),
+            Some(b),
+        );
+        last.push = Push::C;
+        self.emit(last)?;
+        let quotient = self.pick(quotient, next)?;
+        let rest = self.pick(rest, Src::Loc(Loc::Temp(less)))?;
+        self.unless_by_zero(b, (quotient, rest))
     }
 
-    /// Unsigned division and remainder of `a` by `b`'s word `k`.
-    fn udiv_any(&mut self, a: Src, b: Reg, k: u32) -> Result<(Src, Src), Refusal> {
-        if b.is_constant() {
-            let slot = (b.slot() + k) as usize;
-            let d = *self.shader.constants.get(slot).ok_or(Refusal::Malformed)?;
-            return self.udivmod_by(a, d);
+    /// `|x|` of a signed integer: the greater of it and its negative.
+    pub(super) fn iabs(&mut self, x: Src) -> Result<Src, Refusal> {
+        if let Some(word) = self.literal(x) {
+            return self.i(word.cast_signed().unsigned_abs());
         }
-        let bv = self.src(b, k)?;
-        self.udivmod(a, bv)
-    }
-
-    /// `|x|` of a signed integer, and flag-free: `(x ^ s) - s`.
-    fn iabs(&mut self, x: Src) -> Result<Src, Refusal> {
-        let thirty_one = self.i(31)?;
-        let s = self.add(AddOp::Asr, x, thirty_one)?;
-        let flipped = self.add(AddOp::Xor, x, s)?;
-        self.add(AddOp::Sub, flipped, s)
+        let negative = self.add1(AddOp::Neg, x)?;
+        self.add(AddOp::Max, x, negative)
     }
 
     /// `x` negated where `negate`'s word is all ones.
@@ -380,19 +410,19 @@ impl Sel<'_> {
         self.add(AddOp::Sub, flipped, negate)
     }
 
-    fn signed_div(&mut self, op: Op2, a: Src, b: Reg, k: u32) -> Result<Src, Refusal> {
-        let bv = self.src(b, k)?;
+    /// `a` divided by `b` as `op` says, both signed, their magnitudes divided
+    /// by `divided`.
+    pub(super) fn signed_div(
+        &mut self,
+        op: Op2,
+        (a, b): (Src, Src),
+        divided: impl FnOnce(&mut Self, Src, Src) -> Result<(Src, Src), Refusal>,
+    ) -> Result<Src, Refusal> {
         let thirty_one = self.i(31)?;
-        let (aa, ab) = (self.iabs(a)?, self.iabs(bv)?);
-        let (q, r) = if b.is_constant() {
-            let slot = (b.slot() + k) as usize;
-            let d = *self.shader.constants.get(slot).ok_or(Refusal::Malformed)?;
-            self.udivmod_by(aa, d.cast_signed().unsigned_abs())?
-        } else {
-            self.udivmod(aa, ab)?
-        };
+        let (aa, ab) = (self.iabs(a)?, self.iabs(b)?);
+        let (q, r) = divided(self, aa, ab)?;
         let sa = self.add(AddOp::Asr, a, thirty_one)?;
-        let sb = self.add(AddOp::Asr, bv, thirty_one)?;
+        let sb = self.add(AddOp::Asr, b, thirty_one)?;
         match op {
             Op2::SDiv => {
                 let s = self.add(AddOp::Xor, sa, sb)?;
@@ -407,7 +437,7 @@ impl Sel<'_> {
                 let zero = Src::Imm(imm(0)?);
                 let nonzero_sign = self.pick(zero, differ)?;
                 self.zero_test(nonzero_sign)?;
-                let adjusted = self.add(AddOp::Add, rem, bv)?;
+                let adjusted = self.add(AddOp::Add, rem, b)?;
                 self.pick(rem, adjusted)
             }
         }
@@ -557,30 +587,41 @@ impl Sel<'_> {
         self.fmul(l, k)
     }
 
-    /// The single-component float function `op`.
-    #[expect(clippy::too_many_lines, reason = "one arm per function")]
-    fn float1(&mut self, op: Op1, x: Src) -> Result<Src, Refusal> {
-        let half = || 0.5f32;
-        Ok(match op {
-            Op1::FNegate => {
-                let s = self.i(SIGN)?;
-                self.add(AddOp::Xor, x, s)?
-            }
-            Op1::FAbs => {
-                let m = self.i(MAGNITUDE)?;
-                self.add(AddOp::And, x, m)?
-            }
+    /// `x`, a float of `num`, negated.
+    fn negated(&mut self, num: Num, x: Src) -> Result<Src, Refusal> {
+        let s = self.i(fields(num).sign)?;
+        self.add(AddOp::Xor, x, s)
+    }
+
+    /// The single-component float function `op` of a word of `num`: of its
+    /// bits alone where they say it, else of the single it is.
+    fn float1(&mut self, op: Op1, num: Num, x: Src) -> Result<Src, Refusal> {
+        match op {
+            Op1::FNegate => self.negated(num, x),
+            Op1::FAbs => self.magnitude(num, x),
             Op1::IsNan => {
-                self.nan_test(x)?;
-                self.truth(Sense::SET)?
+                self.nan_test_of(num, x)?;
+                self.truth(Sense::SET)
             }
             Op1::IsInf => {
-                let m = self.i(MAGNITUDE)?;
-                let abs = self.add(AddOp::And, x, m)?;
-                let inf = self.i(INFINITY)?;
+                let abs = self.magnitude(num, x)?;
+                let inf = self.i(fields(num).infinity)?;
                 self.flags(Op::Add(AddOp::Xor), abs, Some(inf), Push::Z)?;
-                self.truth(Sense::SET)?
+                self.truth(Sense::SET)
             }
+            _ => {
+                let x = self.single_of(num, x)?;
+                let r = self.single1(op, x)?;
+                self.rounded(num, r)
+            }
+        }
+    }
+
+    /// The function `op` of the single `x`.
+    #[expect(clippy::too_many_lines, reason = "one arm per function")]
+    fn single1(&mut self, op: Op1, x: Src) -> Result<Src, Refusal> {
+        let half = || 0.5f32;
+        Ok(match op {
             Op1::Trunc => {
                 let r = self.add1(AddOp::FTrunc, x)?;
                 self.nan_to_zero(r)?
@@ -711,7 +752,7 @@ impl Sel<'_> {
     }
 
     /// The single-component integer function `op`.
-    fn int1(&mut self, op: Op1, x: Src) -> Result<Src, Refusal> {
+    pub(super) fn int1(&mut self, op: Op1, x: Src) -> Result<Src, Refusal> {
         Ok(match op {
             Op1::SNegate => self.add1(AddOp::Neg, x)?,
             Op1::Not => self.add1(AddOp::Not, x)?,
@@ -815,47 +856,77 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         let k = kind(num)?;
         for c in 0..count {
-            let x = self.src(a, c)?;
-            let r = match (k, op) {
-                (Kind::Float, _) | (_, Op1::IsNan | Op1::IsInf) => self.float1(op, x)?,
-                (Kind::Int, _) => self.int1(op, x)?,
+            let made = match (k, num) {
+                (_, Num::I16) => self.narrow1(op, a, c)?,
+                (Kind::Float, _) => {
+                    let x = self.src(a, c)?;
+                    Made::Whole(self.float1(op, num, x)?)
+                }
+                (Kind::Int, _) => {
+                    let x = self.src(a, c)?;
+                    Made::Whole(self.int1(op, x)?)
+                }
             };
-            let d = Self::dst(dst, c)?;
-            self.mov(d, r, false)?;
+            self.put(dst, c, made)?;
         }
         Ok(())
     }
 
-    /// `x` as a float operation reads it, a subnormal flushed to a zero of
-    /// its sign.
-    fn flushed(&mut self, x: Src) -> Result<Src, Refusal> {
+    /// `x`, a float of `num`, as a float operation reads it, a subnormal
+    /// flushed to a zero of its sign: no half is a subnormal single.
+    fn flushed(&mut self, num: Num, x: Src) -> Result<Src, Refusal> {
+        if num == Num::F16 {
+            return Ok(x);
+        }
         let one = self.f(1.0)?;
         self.fmul(x, one)
     }
 
-    /// GLSL's minimum or maximum of floats: `y` where it is the lesser
+    /// GLSL's minimum or maximum of singles, as [`Self::fminmax_of`] has it.
+    pub(super) fn fminmax(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+        self.fminmax_of(Num::F32, x, y, max)
+    }
+
+    /// GLSL's minimum or maximum of floats of `num`: `y` where it is the lesser
     /// (greater), else `x`. The comparison reads a subnormal as a zero, so a
     /// selection answered as a result is [`Self::flushed`] the same way.
-    pub(super) fn fminmax(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+    fn fminmax_of(&mut self, num: Num, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+        let (left, right) = (self.single_of(num, x)?, self.single_of(num, y)?);
         let other = if max {
-            self.fcmp(Relation::Less, true, x, y)?
+            self.fcmp(Relation::Less, true, left, right)?
         } else {
-            self.fcmp(Relation::Less, true, y, x)?
+            self.fcmp(Relation::Less, true, right, left)?
         };
         self.choose(other, y, x)
     }
 
-    /// GLSL's numeric minimum or maximum: of a `NaN` and a number, the
-    /// number.
-    fn nminmax(&mut self, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
-        let r = self.fminmax(x, y, max)?;
-        self.nan_test(y)?;
+    /// GLSL's numeric minimum or maximum of floats of `num`: of a `NaN` and a
+    /// number, the number.
+    fn nminmax(&mut self, num: Num, x: Src, y: Src, max: bool) -> Result<Src, Refusal> {
+        let r = self.fminmax_of(num, x, y, max)?;
+        self.nan_test_of(num, y)?;
         let r = self.pick(x, r)?;
-        self.nan_test(x)?;
+        self.nan_test_of(num, x)?;
         self.pick(y, r)
     }
 
-    fn float2(&mut self, op: Op2, x: Src, y: Src) -> Result<Src, Refusal> {
+    /// The function `op` of `x` and `y`, words of `num`.
+    fn float2(&mut self, op: Op2, num: Num, x: Src, y: Src) -> Result<Src, Refusal> {
+        let max = matches!(op, Op2::FMax | Op2::NMax);
+        let chosen = match op {
+            Op2::FMin | Op2::FMax => self.fminmax_of(num, x, y, max)?,
+            Op2::NMin | Op2::NMax => self.nminmax(num, x, y, max)?,
+            _ => {
+                let (x, y) = (self.single_of(num, x)?, self.single_of(num, y)?);
+                let r = self.single2(op, x, y)?;
+                return self.rounded(num, r);
+            }
+        };
+        self.flushed(num, chosen)
+    }
+
+    /// The function `op` of the singles `x` and `y`.
+    fn single2(&mut self, op: Op2, x: Src, y: Src) -> Result<Src, Refusal> {
         Ok(match op {
             Op2::FAdd => self.add(AddOp::FAdd, x, y)?,
             Op2::FSub => self.add(AddOp::FSub, x, y)?,
@@ -876,15 +947,6 @@ impl Sel<'_> {
                 let l = self.log2(x)?;
                 let p = self.fmul(y, l)?;
                 self.exp2(p)?
-            }
-            Op2::FMin | Op2::FMax | Op2::NMin | Op2::NMax => {
-                let max = matches!(op, Op2::FMax | Op2::NMax);
-                let r = if matches!(op, Op2::FMin | Op2::FMax) {
-                    self.fminmax(x, y, max)?
-                } else {
-                    self.nminmax(x, y, max)?
-                };
-                self.flushed(r)?
             }
             Op2::Step => {
                 let zero = self.f(0.0)?;
@@ -907,6 +969,11 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         let k = kind(num)?;
         for c in 0..count {
+            if num == Num::I16 {
+                let made = self.narrow2(op, (a, b), c)?;
+                self.put(dst, c, made)?;
+                continue;
+            }
             let x = self.src(a, c)?;
             let r = match op {
                 Op2::IAdd => {
@@ -922,14 +989,18 @@ impl Sel<'_> {
                     self.imul(x, y)?
                 }
                 Op2::UDiv | Op2::UMod => {
-                    let (q, r) = self.udiv_any(x, b, c)?;
+                    let y = self.src(b, c)?;
+                    let (q, r) = self.udivmod(x, y)?;
                     if op == Op2::UDiv {
                         q
                     } else {
                         r
                     }
                 }
-                Op2::SDiv | Op2::SRem | Op2::SMod => self.signed_div(op, x, b, c)?,
+                Op2::SDiv | Op2::SRem | Op2::SMod => {
+                    let y = self.src(b, c)?;
+                    self.signed_div(op, (x, y), Self::udivmod)?
+                }
                 Op2::BitAnd | Op2::LogicalAnd => {
                     let y = self.src(b, c)?;
                     self.add(AddOp::And, x, y)?
@@ -960,7 +1031,7 @@ impl Sel<'_> {
                 }
                 _ if k == Kind::Float => {
                     let y = self.src(b, c)?;
-                    self.float2(op, x, y)?
+                    self.float2(op, num, x, y)?
                 }
                 _ => return Err(Refusal::Malformed),
             };
@@ -986,17 +1057,22 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         kind(num)?;
         for c in 0..count {
+            if num == Num::I16 {
+                let made = self.narrow3(op, (a, b, c3), c)?;
+                self.put(dst, c, made)?;
+                continue;
+            }
             let (x, y, z) = (self.src(a, c)?, self.src(b, c)?, self.src(c3, c)?);
             let r = match op {
                 Op3::FClamp => {
-                    let lo = self.fminmax(x, y, true)?;
-                    let r = self.fminmax(lo, z, false)?;
-                    self.flushed(r)?
+                    let lo = self.fminmax_of(num, x, y, true)?;
+                    let r = self.fminmax_of(num, lo, z, false)?;
+                    self.flushed(num, r)?
                 }
                 Op3::NClamp => {
-                    let lo = self.nminmax(x, y, true)?;
-                    let r = self.nminmax(lo, z, false)?;
-                    self.flushed(r)?
+                    let lo = self.nminmax(num, x, y, true)?;
+                    let r = self.nminmax(num, lo, z, false)?;
+                    self.flushed(num, r)?
                 }
                 Op3::UClamp => {
                     let lo = self.add(AddOp::UMax, x, y)?;
@@ -1006,38 +1082,52 @@ impl Sel<'_> {
                     let lo = self.add(AddOp::Max, x, y)?;
                     self.add(AddOp::Min, lo, z)?
                 }
-                Op3::FMix => {
-                    let one = self.f(1.0)?;
-                    let inv = self.add(AddOp::FSub, one, z)?;
-                    let p = self.fmul(x, inv)?;
-                    let q = self.fmul(y, z)?;
-                    self.add(AddOp::FAdd, p, q)?
-                }
-                Op3::SmoothStep => {
-                    let span = self.add(AddOp::FSub, y, x)?;
-                    let num = self.add(AddOp::FSub, z, x)?;
-                    let t = self.div(num, span)?;
-                    let zero = self.f(0.0)?;
-                    let one = self.f(1.0)?;
-                    let t = self.fminmax(t, zero, true)?;
-                    let t = self.fminmax(t, one, false)?;
-                    let t = self.nan_to_zero(t)?;
-                    let two = self.f(2.0)?;
-                    let three = self.f(3.0)?;
-                    let tt = self.fmul(t, t)?;
-                    let twice = self.fmul(two, t)?;
-                    let rest = self.add(AddOp::FSub, three, twice)?;
-                    self.fmul(tt, rest)?
-                }
-                Op3::Fma => {
-                    let p = self.fmul(x, y)?;
-                    self.add(AddOp::FAdd, p, z)?
+                Op3::FMix | Op3::SmoothStep | Op3::Fma => {
+                    let x = self.single_of(num, x)?;
+                    let y = self.single_of(num, y)?;
+                    let z = self.single_of(num, z)?;
+                    let r = self.single3(op, x, y, z)?;
+                    self.rounded(num, r)?
                 }
             };
             let d = Self::dst(dst, c)?;
             self.mov(d, r, false)?;
         }
         Ok(())
+    }
+
+    /// The function `op` of the singles `x`, `y` and `z`.
+    fn single3(&mut self, op: Op3, x: Src, y: Src, z: Src) -> Result<Src, Refusal> {
+        Ok(match op {
+            Op3::FMix => {
+                let one = self.f(1.0)?;
+                let inv = self.add(AddOp::FSub, one, z)?;
+                let p = self.fmul(x, inv)?;
+                let q = self.fmul(y, z)?;
+                self.add(AddOp::FAdd, p, q)?
+            }
+            Op3::SmoothStep => {
+                let span = self.add(AddOp::FSub, y, x)?;
+                let num = self.add(AddOp::FSub, z, x)?;
+                let t = self.div(num, span)?;
+                let zero = self.f(0.0)?;
+                let one = self.f(1.0)?;
+                let t = self.fminmax(t, zero, true)?;
+                let t = self.fminmax(t, one, false)?;
+                let t = self.nan_to_zero(t)?;
+                let two = self.f(2.0)?;
+                let three = self.f(3.0)?;
+                let tt = self.fmul(t, t)?;
+                let twice = self.fmul(two, t)?;
+                let rest = self.add(AddOp::FSub, three, twice)?;
+                self.fmul(tt, rest)?
+            }
+            Op3::Fma => {
+                let p = self.fmul(x, y)?;
+                self.add(AddOp::FAdd, p, z)?
+            }
+            _ => return Err(Refusal::Malformed),
+        })
     }
 
     #[expect(
@@ -1056,21 +1146,37 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         kind(num)?;
         kind(by)?;
+        let zero = Src::Imm(imm(0)?);
         for c in 0..count {
-            let (x, y) = (self.src(a, c)?, self.src(b, c)?);
-            let inst = match op {
-                Shift::Left => AddOp::Shl,
-                Shift::RightLogical => AddOp::Shr,
-                Shift::RightArithmetic => AddOp::Asr,
-            };
-            let shifted = self.add(inst, x, y)?;
+            let y = self.src(b, c)?;
             // A count of the width or more gives zero.
-            let width = self.i(32)?;
-            self.flags(Op::Add(AddOp::Sub), y, Some(width), Push::C)?;
-            let zero = Src::Imm(imm(0)?);
-            let r = self.pick(shifted, zero)?;
-            let d = Self::dst(dst, c)?;
-            self.mov(d, r, false)?;
+            let known = self.literal(y);
+            if known.is_some_and(|count| count >= num.bits()) {
+                self.put(dst, c, Made::Whole(zero))?;
+                continue;
+            }
+            let shifted = if num == Num::I16 {
+                self.narrow_shift(op, (a, c), y)?
+            } else {
+                let x = self.src(a, c)?;
+                let inst = match op {
+                    Shift::Left => AddOp::Shl,
+                    Shift::RightLogical => AddOp::Shr,
+                    Shift::RightArithmetic => AddOp::Asr,
+                };
+                Made::Whole(self.add(inst, x, y)?)
+            };
+            let made = if known.is_some() {
+                shifted
+            } else {
+                let width = self.i(num.bits())?;
+                self.flags(Op::Add(AddOp::Sub), y, Some(width), Push::C)?;
+                match shifted {
+                    Made::Whole(r) => Made::Whole(self.pick(r, zero)?),
+                    Made::Low(r) => Made::Low(self.pick(r, zero)?),
+                }
+            };
+            self.put(dst, c, made)?;
         }
         Ok(())
     }
@@ -1086,10 +1192,20 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         kind(num)?;
         for c in 0..count {
-            let (x, y) = (self.src(a, c)?, self.src(b, c)?);
-            let sense = match op {
-                Cmp::Float { relation, ordered } => self.fcmp(relation, ordered, x, y)?,
-                _ => self.icmp(op, x, y)?,
+            let sense = if let Cmp::Float { relation, ordered } = op {
+                let (x, y) = (self.single(num, a, c)?, self.single(num, b, c)?);
+                self.fcmp(relation, ordered, x, y)?
+            } else {
+                let (x, y) = if num == Num::I16 {
+                    let signed = matches!(
+                        op,
+                        Cmp::SLess | Cmp::SLessEqual | Cmp::SGreater | Cmp::SGreaterEqual
+                    );
+                    self.narrow_compared(signed, (a, b), c)?
+                } else {
+                    (self.src(a, c)?, self.src(b, c)?)
+                };
+                self.icmp(op, x, y)?
             };
             let r = self.truth(sense)?;
             let d = Self::dst(dst, c)?;
@@ -1098,77 +1214,68 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// A float converted to an integer: saturated at the bounds, `NaN` as
-    /// zero, truncated between.
-    fn float_to_int(&mut self, x: Src, signed: bool) -> Result<Src, Refusal> {
+    /// The single `x` converted to an integer of `bits` bits, extended into its
+    /// word: saturated at the bounds, `NaN` as zero, truncated between.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a bound past a single's precision rounds to the power of two it is one short of"
+    )]
+    fn float_to_int(&mut self, x: Src, signed: bool, bits: u32) -> Result<Src, Refusal> {
+        let most = u32::MAX >> (32 - bits + u32::from(signed));
+        let high = self.f(most as f32)?;
+        let most = self.i(most)?;
         if signed {
-            let low = self.f(-2_147_483_648.0)?;
-            let high = self.f(2_147_483_647.0)?;
+            let least = i32::MIN >> (32 - bits);
+            let low = self.f(least as f32)?;
+            let least = self.i(least.cast_unsigned())?;
             let t = self.add1(AddOp::FToIz, x)?;
             let under = self.fcmp(Relation::LessEqual, true, x, low)?;
-            let min = self.i(0x8000_0000)?;
-            let t = self.choose(under, min, t)?;
+            let t = self.choose(under, least, t)?;
             let over = self.fcmp(Relation::GreaterEqual, true, x, high)?;
-            let max = self.i(0x7fff_ffff)?;
-            let t = self.choose(over, max, t)?;
+            let t = self.choose(over, most, t)?;
             self.nan_test(x)?;
             self.pick(Src::Imm(imm(0)?), t)
         } else {
             let zero_f = self.f(0.0)?;
-            let high = self.f(4_294_967_295.0)?;
             let t = self.add1(AddOp::FToUz, x)?;
             let none = self.fcmp(Relation::LessEqual, false, x, zero_f)?;
             let zero = Src::Imm(imm(0)?);
             let t = self.choose(none, zero, t)?;
             let over = self.fcmp(Relation::GreaterEqual, true, x, high)?;
-            let max = self.i(u32::MAX)?;
-            self.choose(over, max, t)
+            self.choose(over, most, t)
         }
     }
 
-    /// A single rounded to the nearest half and back, a half no normal half
-    /// holds flushed to zero of its sign: integer work on its fields.
+    /// The single `x` as the nearest half and back, a half no normal one is
+    /// flushed to a zero of its sign.
     fn quantize(&mut self, x: Src) -> Result<Src, Refusal> {
+        let half = self.rounded(Num::F16, x)?;
+        let back = self.unpack_half(half, false)?;
         let sign_mask = self.i(SIGN)?;
         let sign = self.add(AddOp::And, x, sign_mask)?;
-        let m = self.i(MAGNITUDE)?;
-        let abs = self.add(AddOp::And, x, m)?;
-        // Round the 23-bit mantissa to 10 bits, ties to even, on the
-        // magnitude's bits: a carry steps the exponent as a half's does.
-        let thirteen = self.i(13)?;
-        let one = Src::Imm(imm(1)?);
-        let lsb = self.add(AddOp::Shr, abs, thirteen)?;
-        let lsb = self.add(AddOp::And, lsb, one)?;
-        let bias = self.i(0x0fff)?;
-        let biased = self.add(AddOp::Add, abs, bias)?;
-        let rounded = self.add(AddOp::Add, biased, lsb)?;
-        let keep = self.i(0xffff_e000)?;
-        let rounded = self.add(AddOp::And, rounded, keep)?;
-        // Past the half's largest finite value: infinity.
-        let inf = self.i(INFINITY)?;
-        let top = self.i(0x477f_e000)?;
-        self.flags(Op::Add(AddOp::Sub), top, Some(rounded), Push::C)?;
-        let r = self.pick(inf, rounded)?;
-        // Just below the half's least normal value a single rounds as a
-        // subnormal half, at bit 14: up to the least normal from 0x387fe000,
-        // and flushed to zero below.
-        let least = self.i(0x3880_0000)?;
-        self.flags(Op::Add(AddOp::Sub), r, Some(least), Push::C)?;
-        let r = self.pick(least, r)?;
-        let threshold = self.i(0x387f_e000)?;
-        self.flags(Op::Add(AddOp::Sub), abs, Some(threshold), Push::C)?;
-        let zero = Src::Imm(imm(0)?);
-        let r = self.pick(zero, r)?;
-        // An infinity keeps; a NaN keeps quiet with its top payload bits.
-        self.flags(Op::Add(AddOp::Sub), inf, Some(abs), Push::C)?;
-        let quiet = self.i(0x0040_0000)?;
-        let payload = self.i(0xffff_e000)?;
-        let nan = self.add(AddOp::And, abs, payload)?;
-        let nan = self.add(AddOp::Or, nan, quiet)?;
-        let r = self.pick(nan, r)?;
-        self.flags(Op::Add(AddOp::Xor), abs, Some(inf), Push::Z)?;
-        let r = self.pick(inf, r)?;
-        self.add(AddOp::Or, r, sign)
+        let exponent = self.i(fields(Num::F16).infinity)?;
+        self.flags(Op::Add(AddOp::And), half, Some(exponent), Push::Z)?;
+        self.pick(sign, back)
+    }
+
+    /// Component `c` of `a`, a Boolean or an integer of `from`, converted by
+    /// `op` to a word of `to`.
+    fn convert_integer(
+        &mut self,
+        op: Conv,
+        (from, to): (Num, Num),
+        a: Reg,
+        c: u32,
+    ) -> Result<Made, Refusal> {
+        if from == Num::Bool || to == Num::Bool {
+            let x = self.src(a, c)?;
+            return Ok(Made::Whole(self.add(AddOp::And, x, Src::Imm(imm(1)?))?));
+        }
+        Ok(match (op, to) {
+            (_, Num::I16) => Made::Low(self.low_half(a, c)?),
+            (Conv::Signed, _) => Made::Whole(self.extended(from, a, c)?),
+            _ => Made::Whole(self.src(a, c)?),
+        })
     }
 
     pub(super) fn convert(
@@ -1183,39 +1290,55 @@ impl Sel<'_> {
         kind(from)?;
         kind(to)?;
         for c in 0..count {
-            let x = self.src(a, c)?;
-            let r = match op {
-                Conv::FloatToUnsigned => self.float_to_int(x, false)?,
-                Conv::FloatToSigned => self.float_to_int(x, true)?,
-                Conv::SignedToFloat => self.add1(AddOp::IToF, x)?,
-                Conv::UnsignedToFloat => {
-                    if from == Num::Bool {
-                        let one = self.i(ONE)?;
-                        self.zero_test(x)?;
-                        let zero = Src::Imm(imm(0)?);
-                        self.pick(zero, one)?
+            let made = match op {
+                Conv::FloatToUnsigned | Conv::FloatToSigned => {
+                    let x = self.single(from, a, c)?;
+                    let signed = op == Conv::FloatToSigned;
+                    let r = self.float_to_int(x, signed, to.bits())?;
+                    if signed && to == Num::I16 {
+                        Made::Low(r)
                     } else {
-                        self.add1(AddOp::UToF, x)?
+                        Made::Whole(r)
                     }
                 }
-                Conv::Unsigned | Conv::Signed => {
-                    if from == Num::Bool || to == Num::Bool {
-                        let one = Src::Imm(imm(1)?);
-                        self.add(AddOp::And, x, one)?
+                Conv::SignedToFloat => {
+                    let x = self.extended(from, a, c)?;
+                    let r = self.add1(AddOp::IToF, x)?;
+                    Made::Whole(self.rounded(to, r)?)
+                }
+                Conv::UnsignedToFloat => {
+                    let x = self.src(a, c)?;
+                    let r = if from == Num::Bool {
+                        let one = self.f(1.0)?;
+                        let one = self.rounded(to, one)?;
+                        self.zero_test(x)?;
+                        self.pick(Src::Imm(imm(0)?), one)?
+                    } else {
+                        let r = self.add1(AddOp::UToF, x)?;
+                        self.rounded(to, r)?
+                    };
+                    Made::Whole(r)
+                }
+                Conv::Unsigned | Conv::Signed => self.convert_integer(op, (from, to), a, c)?,
+                Conv::Float => {
+                    let x = self.single(from, a, c)?;
+                    Made::Whole(self.rounded(to, x)?)
+                }
+                Conv::FloatTowardZero => {
+                    let x = self.single(from, a, c)?;
+                    // Every half is a single.
+                    Made::Whole(if to == Num::F16 {
+                        self.rounded_toward_zero(x)?
                     } else {
                         x
-                    }
+                    })
                 }
-                Conv::Float | Conv::FloatTowardZero => {
-                    // A single to a single: itself, a NaN canonical.
-                    self.nan_test(x)?;
-                    let nan = self.i(CANONICAL_NAN)?;
-                    self.pick(nan, x)?
+                Conv::QuantizeToF16 => {
+                    let x = self.src(a, c)?;
+                    Made::Whole(self.quantize(x)?)
                 }
-                Conv::QuantizeToF16 => self.quantize(x)?,
             };
-            let d = Self::dst(dst, c)?;
-            self.mov(d, r, false)?;
+            self.put(dst, c, made)?;
         }
         Ok(())
     }
@@ -1260,18 +1383,27 @@ impl Sel<'_> {
         self.mov(d, acc, false)
     }
 
+    /// The single `r` as component `k` of `dst`, a float of `num`.
+    fn give_float(&mut self, dst: Reg, k: u32, num: Num, r: Src) -> Result<(), Refusal> {
+        let r = self.rounded(num, r)?;
+        let d = Self::dst(dst, k)?;
+        self.mov(d, r, false)
+    }
+
+    /// The sum, a single, of the products of `n` components of `a` and `b`,
+    /// floats of `num`, each reached from its first by its stride.
     fn dot(
         &mut self,
-        a: Reg,
-        b: Reg,
+        num: Num,
+        (a, b): (Reg, Reg),
         n: u32,
         (sa, sb): (u32, u32),
         (oa, ob): (u32, u32),
     ) -> Result<Src, Refusal> {
         let mut acc = None;
         for k in 0..n {
-            let x = self.src(a, oa + k * sa)?;
-            let y = self.src(b, ob + k * sb)?;
+            let x = self.single(num, a, oa + k * sa)?;
+            let y = self.single(num, b, ob + k * sb)?;
             let p = self.fmul(x, y)?;
             acc = Some(match acc {
                 None => p,
@@ -1296,51 +1428,45 @@ impl Sel<'_> {
         }
         match op {
             Linear::Scale { count } => {
-                let s = self.src(b, 0)?;
+                let s = self.single(num, b, 0)?;
                 for k in 0..count {
-                    let x = self.src(a, k)?;
+                    let x = self.single(num, a, k)?;
                     let r = self.fmul(x, s)?;
-                    let d = Self::dst(dst, k)?;
-                    self.mov(d, r, false)?;
+                    self.give_float(dst, k, num, r)?;
                 }
             }
             Linear::Dot { n } => {
-                let r = self.dot(a, b, n, (1, 1), (0, 0))?;
-                let d = Self::dst(dst, 0)?;
-                self.mov(d, r, false)?;
+                let r = self.dot(num, (a, b), n, (1, 1), (0, 0))?;
+                self.give_float(dst, 0, num, r)?;
             }
             Linear::MatrixVector { rows, cols } => {
                 // Column-major: element (r, c) at c * rows + r.
                 for r in 0..rows {
-                    let v = self.dot(a, b, cols, (rows, 1), (r, 0))?;
-                    let d = Self::dst(dst, r)?;
-                    self.mov(d, v, false)?;
+                    let v = self.dot(num, (a, b), cols, (rows, 1), (r, 0))?;
+                    self.give_float(dst, r, num, v)?;
                 }
             }
             Linear::VectorMatrix { rows, cols } => {
                 for col in 0..cols {
-                    let v = self.dot(a, b, rows, (1, 1), (0, col * rows))?;
-                    let d = Self::dst(dst, col)?;
-                    self.mov(d, v, false)?;
+                    let v = self.dot(num, (a, b), rows, (1, 1), (0, col * rows))?;
+                    self.give_float(dst, col, num, v)?;
                 }
             }
             Linear::MatrixMatrix { rows, inner, cols } => {
                 for col in 0..cols {
                     for r in 0..rows {
-                        let v = self.dot(a, b, inner, (rows, 1), (r, col * inner))?;
-                        let d = Self::dst(dst, col * rows + r)?;
-                        self.mov(d, v, false)?;
+                        let v = self.dot(num, (a, b), inner, (rows, 1), (r, col * inner))?;
+                        self.give_float(dst, col * rows + r, num, v)?;
                     }
                 }
             }
             Linear::Outer { rows, cols } => {
                 for col in 0..cols {
                     for r in 0..rows {
-                        let x = self.src(a, r)?;
-                        let y = self.src(b, col)?;
+                        let x = self.single(num, a, r)?;
+                        let y = self.single(num, b, col)?;
                         let v = self.fmul(x, y)?;
-                        let d = Self::dst(dst, col * rows + r)?;
-                        self.mov(d, v, false)?;
+                        self.give_float(dst, col * rows + r, num, v)?;
                     }
                 }
             }
@@ -1354,22 +1480,21 @@ impl Sel<'_> {
                 }
             }
             Linear::Determinant { n } => {
-                let r = self.determinant(a, n)?;
-                let d = Self::dst(dst, 0)?;
-                self.mov(d, r, false)?;
+                let words = self.square(num, a, n)?;
+                let r = self.det_of(&words, n)?;
+                self.give_float(dst, 0, num, r)?;
             }
-            Linear::Inverse { n } => self.inverse(dst, a, n)?,
+            Linear::Inverse { n } => self.inverse(num, dst, a, n)?,
             Linear::Length { n } => {
-                let s = self.dot(a, a, n, (1, 1), (0, 0))?;
+                let s = self.dot(num, (a, a), n, (1, 1), (0, 0))?;
                 let r = self.sqrt(s)?;
-                let d = Self::dst(dst, 0)?;
-                self.mov(d, r, false)?;
+                self.give_float(dst, 0, num, r)?;
             }
             Linear::Distance { n } => {
                 let mut acc = None;
                 for k in 0..n {
-                    let x = self.src(a, k)?;
-                    let y = self.src(b, k)?;
+                    let x = self.single(num, a, k)?;
+                    let y = self.single(num, b, k)?;
                     let diff = self.add(AddOp::FSub, x, y)?;
                     let sq = self.fmul(diff, diff)?;
                     acc = Some(match acc {
@@ -1378,39 +1503,35 @@ impl Sel<'_> {
                     });
                 }
                 let r = self.sqrt(acc.ok_or(Refusal::Malformed)?)?;
-                let d = Self::dst(dst, 0)?;
-                self.mov(d, r, false)?;
+                self.give_float(dst, 0, num, r)?;
             }
             Linear::Normalize { n } => {
-                let s = self.dot(a, a, n, (1, 1), (0, 0))?;
+                let s = self.dot(num, (a, a), n, (1, 1), (0, 0))?;
                 let inv = self.rsqrt(s)?;
                 for k in 0..n {
-                    let x = self.src(a, k)?;
+                    let x = self.single(num, a, k)?;
                     let r = self.fmul(x, inv)?;
-                    let d = Self::dst(dst, k)?;
-                    self.mov(d, r, false)?;
+                    self.give_float(dst, k, num, r)?;
                 }
             }
             Linear::Cross => {
-                for (k, (i, j)) in [(1u32, 2u32), (2, 0), (0, 1)].into_iter().enumerate() {
-                    let (ai, aj) = (self.src(a, i)?, self.src(a, j)?);
-                    let (bi, bj) = (self.src(b, i)?, self.src(b, j)?);
+                for (k, (i, j)) in (0u32..).zip([(1u32, 2u32), (2, 0), (0, 1)]) {
+                    let (ai, aj) = (self.single(num, a, i)?, self.single(num, a, j)?);
+                    let (bi, bj) = (self.single(num, b, i)?, self.single(num, b, j)?);
                     let p = self.fmul(ai, bj)?;
                     let q = self.fmul(aj, bi)?;
                     let r = self.add(AddOp::FSub, p, q)?;
-                    let d = Self::dst(dst, u32::try_from(k).map_err(|_| Refusal::Malformed)?)?;
-                    self.mov(d, r, false)?;
+                    self.give_float(dst, k, num, r)?;
                 }
             }
             Linear::FaceForward { n } => {
-                let dp = self.dot(c, b, n, (1, 1), (0, 0))?;
+                let dp = self.dot(num, (c, b), n, (1, 1), (0, 0))?;
                 let zero = self.f(0.0)?;
                 let facing = self.fcmp(Relation::Less, true, dp, zero)?;
                 let keep_flag = self.truth(facing)?;
                 for k in 0..n {
                     let x = self.src(a, k)?;
-                    let s = self.i(SIGN)?;
-                    let neg = self.add(AddOp::Xor, x, s)?;
+                    let neg = self.negated(num, x)?;
                     self.zero_test(keep_flag)?;
                     let r = self.pick(neg, x)?;
                     let d = Self::dst(dst, k)?;
@@ -1418,23 +1539,22 @@ impl Sel<'_> {
                 }
             }
             Linear::Reflect { n } => {
-                let dp = self.dot(b, a, n, (1, 1), (0, 0))?;
+                let dp = self.dot(num, (b, a), n, (1, 1), (0, 0))?;
                 let two = self.f(2.0)?;
                 let s = self.fmul(two, dp)?;
                 for k in 0..n {
-                    let (i, nn) = (self.src(a, k)?, self.src(b, k)?);
+                    let (i, nn) = (self.single(num, a, k)?, self.single(num, b, k)?);
                     let p = self.fmul(s, nn)?;
                     let r = self.add(AddOp::FSub, i, p)?;
-                    let d = Self::dst(dst, k)?;
-                    self.mov(d, r, false)?;
+                    self.give_float(dst, k, num, r)?;
                 }
             }
             Linear::Refract { n, eta } => {
                 if kind(eta)? != Kind::Float {
                     return Err(Refusal::Malformed);
                 }
-                let e = self.src(c, 0)?;
-                let ni = self.dot(b, a, n, (1, 1), (0, 0))?;
+                let e = self.single(eta, c, 0)?;
+                let ni = self.dot(num, (b, a), n, (1, 1), (0, 0))?;
                 let one = self.f(1.0)?;
                 let ni2 = self.fmul(ni, ni)?;
                 let rest = self.add(AddOp::FSub, one, ni2)?;
@@ -1448,13 +1568,13 @@ impl Sel<'_> {
                 let total = self.fcmp(Relation::Less, true, k, zero)?;
                 let total = self.truth(total)?;
                 for w in 0..n {
-                    let (i, nn) = (self.src(a, w)?, self.src(b, w)?);
+                    let (i, nn) = (self.single(num, a, w)?, self.single(num, b, w)?);
                     let p = self.fmul(e, i)?;
                     let q = self.fmul(s, nn)?;
                     let r = self.add(AddOp::FSub, p, q)?;
+                    let r = self.rounded(num, r)?;
                     self.zero_test(total)?;
-                    let zero_f = self.f(0.0)?;
-                    let r = self.pick(r, zero_f)?;
+                    let r = self.pick(r, Src::Imm(imm(0)?))?;
                     let d = Self::dst(dst, w)?;
                     self.mov(d, r, false)?;
                 }
@@ -1463,16 +1583,18 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// The determinant of the `n`-square column-major matrix at `a`, by
-    /// cofactor expansion along its first column.
-    fn determinant(&mut self, a: Reg, n: u32) -> Result<Src, Refusal> {
-        let mut words = alloc::vec::Vec::new();
+    /// The elements, as singles, of the `n`-square column-major matrix of
+    /// floats of `num` at `a`.
+    fn square(&mut self, num: Num, a: Reg, n: u32) -> Result<Vec<Src>, Refusal> {
+        let mut words = Vec::new();
         for k in 0..n * n {
-            super::push(&mut words, self.src(a, k)?)?;
+            super::push(&mut words, self.single(num, a, k)?)?;
         }
-        self.det_of(&words, n)
+        Ok(words)
     }
 
+    /// The determinant of the `n`-square column-major matrix `m`, by cofactor
+    /// expansion along its first column.
     fn det_of(&mut self, m: &[Src], n: u32) -> Result<Src, Refusal> {
         let at = |r: u32, c: u32| {
             m.get((c * n + r) as usize)
@@ -1489,7 +1611,7 @@ impl Sel<'_> {
             _ => {
                 let mut acc: Option<Src> = None;
                 for r in 0..n {
-                    let mut minor = alloc::vec::Vec::new();
+                    let mut minor = Vec::new();
                     for c in 1..n {
                         for rr in 0..n {
                             if rr != r {
@@ -1512,18 +1634,15 @@ impl Sel<'_> {
 
     /// The inverse of the `n`-square column-major matrix at `a`: its
     /// adjugate over its determinant.
-    fn inverse(&mut self, dst: Reg, a: Reg, n: u32) -> Result<(), Refusal> {
-        let mut m = alloc::vec::Vec::new();
-        for k in 0..n * n {
-            super::push(&mut m, self.src(a, k)?)?;
-        }
+    fn inverse(&mut self, num: Num, dst: Reg, a: Reg, n: u32) -> Result<(), Refusal> {
+        let m = self.square(num, a, n)?;
         let det = self.det_of(&m, n)?;
         let one = self.f(1.0)?;
         let inv_det = self.div(one, det)?;
         for r in 0..n {
             for c in 0..n {
                 // Element (r, c) of the inverse is the cofactor of (c, r).
-                let mut minor = alloc::vec::Vec::new();
+                let mut minor = Vec::new();
                 for cc in 0..n {
                     for rr in 0..n {
                         if rr != c && cc != r {
@@ -1548,20 +1667,10 @@ impl Sel<'_> {
                     cof
                 };
                 let v = self.fmul(cof, inv_det)?;
-                let d = Self::dst(dst, c * n + r)?;
-                self.mov(d, v, false)?;
+                self.give_float(dst, c * n + r, num, v)?;
             }
         }
         Ok(())
-    }
-
-    /// The float a word's low or high half holds, as a single.
-    pub(super) fn unpack_half(&mut self, x: Src, high: bool) -> Result<Src, Refusal> {
-        let t = self.temp()?;
-        let mut inst = MInst::alu(Op::Mul(MulOp::FMov), Some(Loc::Temp(t)), Some(x), None);
-        inst.unpack = [if high { Unpack::H } else { Unpack::L }, Unpack::None];
-        self.emit(inst)?;
-        Ok(Src::Loc(Loc::Temp(t)))
     }
 
     /// `round(clamp(x, lo, 1) * scale)` as an integer: a normalized packing's
@@ -1628,12 +1737,8 @@ impl Sel<'_> {
                 self.mov(d0, acc.ok_or(Refusal::Malformed)?, false)
             }
             Pack::Half2x16 => {
-                let (lo, hi) = (self.src(a, 0)?, self.src(a, 1)?);
-                let qlo = self.quantize_bits(lo)?;
-                let qhi = self.quantize_bits(hi)?;
-                let sixteen = self.i(16)?;
-                let hi_shift = self.add(AddOp::Shl, qhi, sixteen)?;
-                let r = self.add(AddOp::Or, qlo, hi_shift)?;
+                let (low, high) = (self.src(a, 0)?, self.src(a, 1)?);
+                let r = self.halves(low, high)?;
                 self.mov(d0, r, false)
             }
             Pack::UnpackSnorm4x8
@@ -1666,76 +1771,31 @@ impl Sel<'_> {
                 self.mov(d0, lo, false)?;
                 self.mov(d1, hi, false)
             }
-            Pack::Halves { .. } | Pack::UnpackHalves { .. } => {
-                Err(Refusal::Unsupported(Unsupported::Half))
+            Pack::Halves { count } => {
+                let up = self.i(HIGH_HALF)?;
+                for k in 0..count / 2 {
+                    let low = self.src(a, 2 * k)?;
+                    let high = self.low_half(a, 2 * k + 1)?;
+                    let high = self.add(AddOp::Shl, high, up)?;
+                    let r = self.add(AddOp::Or, low, high)?;
+                    self.mov(Self::dst(dst, k)?, r, false)?;
+                }
+                Ok(())
+            }
+            Pack::UnpackHalves { count } => {
+                let down = self.i(HIGH_HALF)?;
+                for k in 0..count {
+                    let packed = self.src(a, k / 2)?;
+                    let r = if k % 2 == 0 {
+                        self.cut(packed)?
+                    } else {
+                        self.add(AddOp::Shr, packed, down)?
+                    };
+                    self.mov(Self::dst(dst, k)?, r, false)?;
+                }
+                Ok(())
             }
         }
-    }
-
-    /// A single as a half's 16 bits, rounded to nearest, ties to even, a
-    /// subnormal half kept: integer work on its fields.
-    pub(super) fn quantize_bits(&mut self, x: Src) -> Result<Src, Refusal> {
-        let sixteen = self.i(16)?;
-        let thirteen = self.i(13)?;
-        let twenty_three = self.i(23)?;
-        let one = Src::Imm(imm(1)?);
-        let sign_bit = self.i(0x8000)?;
-        let shifted = self.add(AddOp::Shr, x, sixteen)?;
-        let sign = self.add(AddOp::And, shifted, sign_bit)?;
-        let m = self.i(MAGNITUDE)?;
-        let abs = self.add(AddOp::And, x, m)?;
-        // A normal half: rebias, round at bit 13.
-        let rebias = self.i(0x3800_0000)?;
-        let normal = self.add(AddOp::Sub, abs, rebias)?;
-        let lsb = self.add(AddOp::Shr, abs, thirteen)?;
-        let lsb = self.add(AddOp::And, lsb, one)?;
-        let bias = self.i(0x0fff)?;
-        let normal = self.add(AddOp::Add, normal, bias)?;
-        let normal = self.add(AddOp::Add, normal, lsb)?;
-        let normal = self.add(AddOp::Shr, normal, thirteen)?;
-        // A subnormal half: the significand shifted by 126 less the
-        // exponent, rounded to nearest, ties to even.
-        let field = self.add(AddOp::Shr, abs, twenty_three)?;
-        let mant_mask = self.i(0x007f_ffff)?;
-        let implicit = self.i(0x0080_0000)?;
-        let sig = self.add(AddOp::And, abs, mant_mask)?;
-        let sig = self.add(AddOp::Or, sig, implicit)?;
-        let k126 = self.i(126)?;
-        let shift = self.add(AddOp::Sub, k126, field)?;
-        let kept = self.add(AddOp::Shr, sig, shift)?;
-        let all = self.i(u32::MAX)?;
-        let low_mask = self.add(AddOp::Shl, all, shift)?;
-        let low_mask = self.add1(AddOp::Not, low_mask)?;
-        let rest = self.add(AddOp::And, sig, low_mask)?;
-        let shift_less = self.add(AddOp::Sub, shift, one)?;
-        let halfway = self.add(AddOp::Shl, one, shift_less)?;
-        let odd = self.add(AddOp::And, kept, one)?;
-        let tie_up = self.add(AddOp::Add, rest, odd)?;
-        self.flags(Op::Add(AddOp::Sub), halfway, Some(tie_up), Push::C)?;
-        let up = self.truth(Sense::SET)?;
-        let sub = self.add(AddOp::Add, kept, up)?;
-        let least = self.i(0x3880_0000)?;
-        self.flags(Op::Add(AddOp::Sub), abs, Some(least), Push::C)?;
-        let h = self.pick(sub, normal)?;
-        // Below every subnormal half: zero.
-        let floor = self.i(0x3300_0000)?;
-        self.flags(Op::Add(AddOp::Sub), abs, Some(floor), Push::C)?;
-        let h = self.pick(Src::Imm(imm(0)?), h)?;
-        // Rounded past the largest finite half: infinity.
-        let inf_h = self.i(0x7c00)?;
-        let top = self.i(0x477f_efff)?;
-        self.flags(Op::Add(AddOp::Sub), top, Some(abs), Push::C)?;
-        let h = self.pick(inf_h, h)?;
-        // A NaN: quiet, its payload's top bits kept.
-        let inf = self.i(INFINITY)?;
-        self.flags(Op::Add(AddOp::Sub), inf, Some(abs), Push::C)?;
-        let payload = self.add(AddOp::Shr, abs, thirteen)?;
-        let pm = self.i(0x03ff)?;
-        let payload = self.add(AddOp::And, payload, pm)?;
-        let quiet = self.i(0x7e00)?;
-        let nan = self.add(AddOp::Or, quiet, payload)?;
-        let h = self.pick(nan, h)?;
-        self.add(AddOp::Or, h, sign)
     }
 
     #[expect(
@@ -1754,7 +1814,13 @@ impl Sel<'_> {
     ) -> Result<(), Refusal> {
         kind(num)?;
         for c in 0..count {
-            let x = self.src(a, c)?;
+            if num == Num::I16 {
+                let (first, other) = self.narrow_wide(op, (a, b), c)?;
+                self.put(dst, c, first)?;
+                self.put(second, c, other)?;
+                continue;
+            }
+            let x = self.single(num, a, c)?;
             let (first, other) = match op {
                 Wide::AddCarry => {
                     let y = self.src(b, c)?;
@@ -1798,7 +1864,7 @@ impl Sel<'_> {
                     let inf = self.i(INFINITY)?;
                     self.flags(Op::Add(AddOp::Xor), abs, Some(inf), Push::Z)?;
                     let frac = self.pick(sign, frac)?;
-                    (frac, whole)
+                    (self.rounded(num, frac)?, self.rounded(num, whole)?)
                 }
                 Wide::Frexp => {
                     // Normal singles: the exponent field less 126, the
@@ -1827,7 +1893,7 @@ impl Sel<'_> {
                     // Flag A: finite.
                     let sig = self.pick(sig, x)?;
                     let e = self.pick(e, zero)?;
-                    (sig, e)
+                    (self.rounded(num, sig)?, e)
                 }
             };
             let d = Self::dst(dst, c)?;
@@ -1846,7 +1912,11 @@ impl Sel<'_> {
         (base, insert): (Reg, Reg),
         ((offset, by), (bits, bits_by)): ((Reg, Num), (Reg, Num)),
     ) -> Result<(), Refusal> {
-        for num in [num, by, bits_by] {
+        // The validator admits them of words alone.
+        if num != Num::I32 {
+            return Err(Refusal::Malformed);
+        }
+        for num in [by, bits_by] {
             kind(num)?;
         }
         for c in 0..count {
@@ -1912,8 +1982,8 @@ impl Sel<'_> {
         kind(num)?;
         kind(by)?;
         for c in 0..count {
-            let x = self.src(a, c)?;
-            let e = self.src(b, c)?;
+            let x = self.single(num, a, c)?;
+            let e = self.extended(by, b, c)?;
             // On the exponent field: clamped so the sum never wraps, an
             // overflow infinity, an underflow zero of the sign.
             let m = self.i(MAGNITUDE)?;
@@ -1947,8 +2017,7 @@ impl Sel<'_> {
             let r = self.pick(sign, r)?;
             self.flags(Op::Add(AddOp::Sub), abs, Some(inf), Push::C)?;
             let r = self.pick(r, x)?;
-            let d = Self::dst(dst, c)?;
-            self.mov(d, r, false)?;
+            self.give_float(dst, c, num, r)?;
         }
         Ok(())
     }
@@ -2013,22 +2082,4 @@ impl Sel<'_> {
 /// holds: the scale between it and `[0, 1]` or `[-1, 1]`.
 fn norm_scale(bits: u32, signed: bool) -> f32 {
     f32::from(u16::MAX >> (16 - bits + u32::from(signed)))
-}
-
-/// The magic number, shift and whether the sum-halving step is needed for
-/// an unsigned division by `d`, neither zero nor a power of two: the
-/// least `2^(32+s) / d` rounded up that a 32-bit multiply-high holds
-/// (Granlund and Montgomery, "Division by Invariant Integers using
-/// Multiplication", 1994).
-fn magic_u32(d: u32) -> (u32, u32, bool) {
-    let d64 = u64::from(d);
-    let s = 32 - (d - 1).leading_zeros();
-    // m = ceil(2^(32+s) / d), 33 bits at most.
-    let m = (1u128 << (32 + s)).div_ceil(u128::from(d64));
-    if m < (1u128 << 32) {
-        (u32::try_from(m).unwrap_or(0), s, false)
-    } else {
-        let low = u32::try_from(m - (1u128 << 32)).unwrap_or(0);
-        (low, s, true)
-    }
 }

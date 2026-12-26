@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use tairix_spirv::Interpolation;
-use tairix_util::mathf::to_half;
+use tairix_util::mathf::{from_half, to_half};
 
 use super::tests::{admitted_text, try_compiled_for};
 use super::{Refusal, Unsupported};
@@ -881,6 +881,127 @@ fn each_target_is_written_as_its_pipeline_has_it() {
     assert_eq!(program.uniforms.iter().filter(configured).count(), 3);
 }
 
+/// What a stage of 16-bit inputs and outputs adds to its own.
+const NARROW: &str = "OpCapability StorageInputOutput16";
+
+/// A stage writing a half interpolated each way to one target, and a 16-bit
+/// integer of each sign to one each.
+fn crossed() -> String {
+    Stage {
+        capabilities: NARROW,
+        interface: "%smooth %linear %flat %signed %counted %colour %below %above",
+        decorations: "OpDecorate %smooth Location 0
+OpDecorate %linear Location 1
+OpDecorate %linear NoPerspective
+OpDecorate %flat Location 2
+OpDecorate %flat Flat
+OpDecorate %signed Location 3
+OpDecorate %signed Flat
+OpDecorate %counted Location 4
+OpDecorate %counted Flat
+OpDecorate %colour Location 0
+OpDecorate %below Location 1
+OpDecorate %above Location 2",
+        decls: "%half = OpTypeFloat 16
+%short = OpTypeInt 16 1
+%ushort = OpTypeInt 16 0
+%v3half = OpTypeVector %half 3
+%ih = OpTypePointer Input %half
+%is = OpTypePointer Input %short
+%ius = OpTypePointer Input %ushort
+%o3h = OpTypePointer Output %v3half
+%os = OpTypePointer Output %short
+%ous = OpTypePointer Output %ushort
+%smooth = OpVariable %ih Input
+%linear = OpVariable %ih Input
+%flat = OpVariable %ih Input
+%signed = OpVariable %is Input
+%counted = OpVariable %ius Input
+%colour = OpVariable %o3h Output
+%below = OpVariable %os Output
+%above = OpVariable %ous Output",
+        body: "%a = OpLoad %half %smooth
+%b = OpLoad %half %linear
+%c = OpLoad %half %flat
+%s = OpLoad %short %signed
+%u = OpLoad %ushort %counted
+%part0 = OpAccessChain %oh %colour %u0
+%part1 = OpAccessChain %oh %colour %u1
+%part2 = OpAccessChain %oh %colour %u2
+OpStore %part0 %a
+OpStore %part1 %b
+OpStore %part2 %c
+OpStore %below %s
+OpStore %above %u",
+        ..Stage::default()
+    }
+    .text()
+    .replace(
+        "%os = OpTypePointer Output %short\n",
+        "%os = OpTypePointer Output %short\n%oh = OpTypePointer Output %half\n",
+    )
+}
+
+/// Halves interpolated each way are the nearest to what the hardware
+/// interpolates of them as singles, and a colour is taken as the kind it is: a
+/// half as its single or the tile's own half, a signed integer with its sign and
+/// an unsigned one without.
+#[test]
+fn a_16_bit_value_crosses_a_fragment_stage_as_the_kind_it_is() {
+    // Singles no half is, about each way one rounds.
+    let smooth = each(|lane| (lane - 7.0) / 3.0);
+    let linear = each(|lane| 1.0 + lane / 2048.0);
+    let flat = each(|lane| lane * 0.25);
+    let codes: Lanes = core::array::from_fn(|lane| [0x7fff, 0x8000, 0xfffe, 3][lane % 4]);
+    let mut batch = quads();
+    batch.centre_w = [0.5; N];
+    batch.varyings = vec![
+        component(smooth, batch.centre_w, 2.0),
+        component(linear, [1.0; N], 0.0),
+        ([0.0; N], bits(flat)),
+        ([0.0; N], codes),
+        ([0.0; N], codes),
+    ];
+    let nearest = |value: f32| u32::from(to_half(value));
+    let single = |value: f32| from_half(to_half(value)).to_bits();
+    let ones = Some(Pixel::Words(1));
+    for (first, colour) in [
+        (
+            Pixel::Words(4),
+            vec![
+                smooth.map(single),
+                linear.map(single),
+                flat.map(single),
+                [0; N],
+            ],
+        ),
+        (
+            Pixel::Halves { four: true },
+            vec![
+                core::array::from_fn(|at| nearest(smooth[at]) | nearest(linear[at]) << 16),
+                flat.map(nearest),
+            ],
+        ),
+    ] {
+        let setting = FragmentSetting {
+            targets: [Some(first), ones, ones, None],
+            ..WORDS
+        };
+        let shaded = shaded(&compiled(&crossed(), &setting), &batch);
+        let written = |target: usize| &shaded.colours[target].as_ref().expect("written").words;
+        assert_eq!(*written(0), colour, "{first:?}");
+        let signed = codes.map(|code| {
+            if code >> 15 == 1 {
+                code | 0xffff_0000
+            } else {
+                code
+            }
+        });
+        assert_eq!(*written(1), [signed], "beside {first:?}");
+        assert_eq!(*written(2), [codes], "beside {first:?}");
+    }
+}
+
 /// Outputs of targets a pipeline does not draw into are dropped, with all
 /// only they needed; a program left writing nothing leaves its tests to the
 /// hardware as any does, and gives the tile the pixel its pipeline masks.
@@ -953,9 +1074,9 @@ OpStore %colour %v",
     assert_eq!(shaded(&program, &batch).depth, None);
 }
 
-/// A stage giving its first target's alpha from a varying and, where `mask`,
-/// its own sample mask from another.
-fn covering(mask: bool) -> String {
+/// A stage giving its first target's alpha from a varying, its colour halves
+/// where `halves`, and, where `mask`, its own sample mask from another.
+fn covering(mask: bool, halves: bool) -> String {
     let (interface, store) = if mask {
         (
             "%alpha %samples %colour %mask",
@@ -978,10 +1099,27 @@ OpDecorate %colour Location 0
             ""
         }
     );
+    let (capabilities, colour, stored) = if halves {
+        (
+            NARROW,
+            "%half = OpTypeFloat 16
+%v4half = OpTypeVector %half 4
+%o4h = OpTypePointer Output %v4half
+%colour = OpVariable %o4h Output",
+            "%narrowed = OpFConvert %v4half %all
+OpStore %colour %narrowed",
+        )
+    } else {
+        (
+            "",
+            "%colour = OpVariable %o4 Output",
+            "OpStore %colour %all",
+        )
+    };
     let decls = format!(
         "%alpha = OpVariable %if Input
 %samples = OpVariable %ii Input
-%colour = OpVariable %o4 Output
+{colour}
 {}",
         if mask {
             "%masks = OpTypeArray %int %u1
@@ -995,9 +1133,10 @@ OpDecorate %colour Location 0
         "%a = OpLoad %float %alpha
 {store}
 %all = OpCompositeConstruct %v4 %f1 %f0 %f1 %a
-OpStore %colour %all"
+{stored}"
     );
     Stage {
+        capabilities,
         interface,
         decorations: &decorations,
         decls: &decls,
@@ -1007,8 +1146,8 @@ OpStore %colour %all"
     .text()
 }
 
-/// Coverage from alpha is so many of the lowest samples, and a written mask
-/// keeps those it names, of four samples a pixel or one.
+/// Coverage from alpha, a single or a half, is so many of the lowest samples,
+/// and a written mask keeps those it names, of four samples a pixel or one.
 #[test]
 fn coverage_is_narrowed_as_the_software_device_narrows_it() {
     let alphas = each(|lane| match lane {
@@ -1023,15 +1162,25 @@ fn coverage_is_narrowed_as_the_software_device_narrows_it() {
         2 => 0b1001,
         _ => 0b0011,
     });
-    for multisample in [false, true] {
+    let shapes = [false, true]
+        .into_iter()
+        .flat_map(|multisample| [false, true].map(|halves| (multisample, halves)));
+    for (multisample, halves) in shapes {
         let samples = if multisample { 4u32 } else { 1 };
+        let alphas = alphas.map(|alpha| {
+            if halves {
+                from_half(to_half(alpha))
+            } else {
+                alpha
+            }
+        });
         for (mask, alpha_to_coverage) in [(true, false), (false, true), (true, true)] {
             let setting = FragmentSetting {
                 multisample,
                 alpha_to_coverage,
                 ..writing(Pixel::Halves { four: true })
             };
-            let program = compiled(&covering(mask), &setting);
+            let program = compiled(&covering(mask, halves), &setting);
             assert_eq!(form(&program).tests, Tests::Late { own: false });
             let mut batch = quads();
             // A pixel of one sample is covered as four of the tile's are.
@@ -1068,7 +1217,7 @@ fn coverage_is_narrowed_as_the_software_device_narrows_it() {
                 };
                 assert_eq!(
                     shaded.coverage[lane], expected,
-                    "lane {lane} of {samples} samples, mask {mask}, alpha {alpha_to_coverage}"
+                    "lane {lane} of {samples} samples, mask {mask}, alpha {alpha_to_coverage}, halves {halves}"
                 );
             }
         }

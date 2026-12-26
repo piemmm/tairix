@@ -18,13 +18,15 @@
 
 mod fragment;
 mod images;
+mod narrow;
 mod numbers;
 mod structure;
 
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Buffer, BufferUsage, Context, DescriptorType, Device, Error, LayoutBinding, Limits,
+    BindSetLayout, Buffer, BufferUsage, ComputePipeline, Context, DescriptorType, Device, Error,
+    LayoutBinding, Limits, Resource,
 };
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass,
@@ -32,7 +34,7 @@ use tairix_spirv::enumerant::{
 use tairix_spirv::{Admitted, Arg, BuildError, Builder, Function, Id, Op, Stage, Stages, Version};
 
 use crate::shader::{read_words, run_over, Kernel, Outcome};
-use crate::{Difference, Refusal};
+use crate::{in_binding_order, submit, Difference, Refusal};
 
 /// The step a refusal to make the corpus names.
 const CORPUS: &str = "the corpus";
@@ -46,6 +48,13 @@ const LISTS_EVERY_GLOBAL: Version = Version { major: 1, minor: 4 };
 
 /// A word's place in a kernel's buffer.
 type At = u32;
+
+/// The values a kernel holds at once to hold more than a small GPU's registers
+/// do.
+const CROWD: u32 = 96;
+
+/// What [`folded`] multiplies by before each word it adds.
+const FOLD: u32 = 31;
 
 /// How a device's word is held to the software device's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,11 +121,11 @@ pub struct Ran {
 
 /// The corpus's families, in the order each device runs them.
 fn families() -> impl Iterator<Item = &'static Family> {
-    numbers::FAMILIES.iter().chain(structure::FAMILIES).chain([
-        &images::FAMILY,
-        &images::MULTISAMPLED,
-        &fragment::FAMILY,
-    ])
+    let written = [numbers::FAMILIES, narrow::FAMILIES, structure::FAMILIES];
+    written
+        .into_iter()
+        .flatten()
+        .chain([&images::FAMILY, &images::MULTISAMPLED, &fragment::FAMILY])
 }
 
 /// One kernel of the corpus: how it runs, the bytes its buffer starts as,
@@ -137,6 +146,8 @@ enum Run {
     Kernel(Kernel, u32),
     /// Binding the images it names beside its buffer.
     Images(Admitted, images::Bound),
+    /// Given 16-bit values beside its buffer.
+    Given(Admitted, narrow::Given),
     /// As a draw's fragment stage.
     Fragment(Admitted),
 }
@@ -145,7 +156,7 @@ impl Run {
     fn module(&self) -> &Admitted {
         match self {
             Self::Kernel(kernel, _) => kernel.module(),
-            Self::Images(module, _) | Self::Fragment(module) => module,
+            Self::Images(module, _) | Self::Given(module, _) | Self::Fragment(module) => module,
         }
     }
 }
@@ -163,27 +174,7 @@ pub(crate) fn run(device: &Device) -> Result<Vec<Ran>, Refusal> {
         .try_reserve_exact(families().count())
         .map_err(|_| refusal(Error::OutOfMemory))?;
     for family in families() {
-        let Entry {
-            run,
-            start,
-            outputs,
-            workgroup_bytes,
-        } = family.build().map_err(refusal)?;
-        let left = if family.fits(&device.info().limits, workgroup_bytes) {
-            left_by(device, run, &start).map_err(|why| Refusal {
-                step: family.name,
-                family: None,
-                why,
-            })?
-        } else {
-            None
-        };
-        answers.push(Ran {
-            family: family.name,
-            capabilities: family.capabilities,
-            outputs,
-            left,
-        });
+        answers.push(family.ran(device)?);
     }
     Ok(answers)
 }
@@ -215,6 +206,7 @@ fn left_by(device: &Device, run: Run, start: &[u8]) -> Result<Option<Vec<u32>>, 
             }
         }
         Run::Images(module, bound) => images::dispatch(device, (module, bound), start),
+        Run::Given(module, given) => narrow::dispatch(device, (module, given), start).map(Some),
         Run::Fragment(module) => fragment::draw(device, module, start),
     }
 }
@@ -291,6 +283,42 @@ fn layout(
     Ok(bindings)
 }
 
+/// A pipeline of a family's kernel, and its set's layout.
+struct Dispatched {
+    pipeline: ComputePipeline,
+    layout: BindSetLayout,
+}
+
+impl Dispatched {
+    /// The pipeline of `module` in `context`, each sampled binding of the
+    /// kind `sampled` names for its number, `pushed` bytes pushed to it.
+    fn new(
+        context: &Context,
+        module: Admitted,
+        (sampled, pushed): (&[(u32, DescriptorType)], usize),
+    ) -> Result<Self, Error> {
+        let bindings = layout(&module, (Stage::Compute, Stages::COMPUTE), sampled)?;
+        let pushed = u32::try_from(pushed).map_err(|_| Error::TooLarge)?;
+        let (pipeline, layout) =
+            crate::compute_pipeline(context, (module, "main"), (&bindings, pushed))?;
+        Ok(Self { pipeline, layout })
+    }
+
+    /// One workgroup run on a queue of family `compute`, `resources` bound in
+    /// binding order and `pushed` pushed.
+    fn run<'a, const N: usize>(
+        &self,
+        context: &Context,
+        compute: u32,
+        (resources, pushed): (&'a [Resource<'a>; N], &[u8]),
+    ) -> Result<(), Error> {
+        let set = context.create_bind_set(&self.layout, &in_binding_order(resources))?;
+        let mut commands = context.command_buffer();
+        commands.dispatch(&self.pipeline, &[&set], pushed, [1, 1, 1])?;
+        submit(context, compute, &commands)
+    }
+}
+
 /// Where `answered`, a device's answer to the corpus, differs from
 /// `expected`, the software device's: `found` takes each family's first word
 /// past what it is held to.
@@ -321,10 +349,18 @@ pub(crate) fn compare(answered: &[Ran], expected: &[Ran], found: &mut Vec<Differ
     }
 }
 
+/// What a buffer holds before its words: a structure, and the words it starts
+/// as, each held too as the kernel leaves it.
+#[derive(Clone, Copy)]
+pub(crate) struct Before {
+    ty: fn(&mut Builder) -> Result<Id, BuildError>,
+    words: &'static [u32],
+}
+
 /// A family of the corpus: its name as a step of the work, the capabilities
 /// and extensions its kernel declares past `Shader`, the version it is
 /// written in, its workgroup's invocations and the workgroups it runs as,
-/// how it runs, and what writes its body.
+/// what its buffer begins with, how it runs, and what writes its body.
 pub(crate) struct Family {
     name: &'static str,
     capabilities: &'static [Capability],
@@ -332,6 +368,7 @@ pub(crate) struct Family {
     version: Version,
     invocations: u32,
     groups: u32,
+    before: Option<Before>,
     kind: Kind,
     body: fn(&mut Function<'_>, &mut Io) -> Result<(), BuildError>,
 }
@@ -343,6 +380,8 @@ enum Kind {
     Kernel,
     /// A compute kernel binding images beside its buffer.
     Images(images::Bound),
+    /// A compute kernel given 16-bit values beside its buffer.
+    Given(narrow::Given),
     /// A draw's fragment stage, each of its pixels an invocation.
     Fragment,
 }
@@ -362,6 +401,7 @@ impl Family {
             version: VERSION,
             invocations: 1,
             groups: 1,
+            before: None,
             kind: Kind::Kernel,
             body,
         }
@@ -371,6 +411,22 @@ impl Family {
     const fn binding_images(self, bound: images::Bound) -> Self {
         Self {
             kind: Kind::Images(bound),
+            ..self
+        }
+    }
+
+    /// The family given 16-bit values beside its buffer, as `given` says.
+    const fn given(self, given: narrow::Given) -> Self {
+        Self {
+            kind: Kind::Given(given),
+            ..self
+        }
+    }
+
+    /// The family's buffer beginning with `before`.
+    const fn beginning(self, before: Before) -> Self {
+        Self {
+            before: Some(before),
             ..self
         }
     }
@@ -415,11 +471,37 @@ impl Family {
                 && self.groups <= limits.max_workgroup_count[0])
     }
 
+    /// What the family's kernel leaves on `device`.
+    fn ran(&self, device: &Device) -> Result<Ran, Refusal> {
+        let Entry {
+            run,
+            start,
+            outputs,
+            workgroup_bytes,
+        } = self.build().map_err(refusal)?;
+        let left = if self.fits(&device.info().limits, workgroup_bytes) {
+            left_by(device, run, &start).map_err(|why| Refusal {
+                step: self.name,
+                family: None,
+                why,
+            })?
+        } else {
+            None
+        };
+        Ok(Ran {
+            family: self.name,
+            capabilities: self.capabilities,
+            outputs,
+            left,
+        })
+    }
+
     /// The family's kernel, built: a module the builder, the validator or
-    /// the kernel's interface refuses, or image work or a draw asked to run
-    /// as many workgroups, is the corpus's own defect, [`Error::Malformed`].
+    /// the kernel's interface refuses, or one of more than its buffer asked
+    /// to run as many workgroups, is the corpus's own defect,
+    /// [`Error::Malformed`].
     fn build(&self) -> Result<Entry, Error> {
-        // The image work and a draw each run as one.
+        // All but a kernel over its buffer alone run as one.
         if self.groups != 1 && self.kind != Kind::Kernel {
             return Err(Error::Malformed);
         }
@@ -436,6 +518,7 @@ impl Family {
                 self.groups,
             ),
             Kind::Images(bound) => Run::Images(module, bound),
+            Kind::Given(given) => Run::Given(module, given),
             Kind::Fragment => Run::Fragment(module),
         };
         let mut start = Vec::new();
@@ -464,8 +547,18 @@ impl Family {
         for extension in self.extensions {
             builder.extension(extension)?;
         }
-        let kit = Kit::declare(&mut builder)?;
+        let kit = Kit::declare(&mut builder, self.before.as_ref())?;
         let mut io = Io::new(kit, (self.invocations, self.groups));
+        for &word in self.before.iter().flat_map(|before| before.words) {
+            let at = io.next(word)?;
+            io.record(
+                at,
+                Output {
+                    case: "Store",
+                    held: Held::Exact,
+                },
+            )?;
+        }
         let (void, main) = (builder.void()?, builder.id()?);
         builder.define(main, void, &[], |f, _| {
             (self.body)(f, &mut io)?;
@@ -493,13 +586,16 @@ pub(crate) struct Kit {
     /// Vectors of two, three and four components of each of the four, in
     /// their order.
     vectors: [[Id; 3]; 4],
-    /// The buffer, its one member the runtime array of its words.
+    /// The buffer, and its last member, the runtime array of its words.
     pub(crate) words: Id,
+    pub(crate) runtime: u32,
+    /// The words before that array.
+    before: u32,
     word: Id,
 }
 
 impl Kit {
-    fn declare(b: &mut Builder) -> Result<Self, BuildError> {
+    fn declare(b: &mut Builder, before: Option<&Before>) -> Result<Self, BuildError> {
         let scalars = [
             b.boolean()?,
             b.int(32, false)?,
@@ -516,13 +612,19 @@ impl Kit {
         let [boolean, uint, int, float] = scalars;
         let array = b.runtime_array(uint)?;
         b.decorate(array, Decoration::ARRAY_STRIDE, &[4])?;
-        let block = b.structure(&[array])?;
+        let mut members = Vec::new();
+        let mut words = 0;
+        if let Some(before) = before {
+            members.push(((before.ty)(b)?, 0));
+            words = At::try_from(before.words.len()).map_err(|_| BuildError::OutOfMemory)?;
+        }
+        members.push((array, words * 4));
+        let block = laid(b, &members)?;
         b.decorate(block, Decoration::BLOCK, &[])?;
-        b.member_decorate(block, 0, Decoration::OFFSET, &[0])?;
         let buffer = b.pointer(StorageClass::STORAGE_BUFFER, block)?;
-        let words = b.variable(buffer, StorageClass::STORAGE_BUFFER)?;
-        b.decorate(words, Decoration::DESCRIPTOR_SET, &[0])?;
-        b.decorate(words, Decoration::BINDING, &[0])?;
+        let variable = b.variable(buffer, StorageClass::STORAGE_BUFFER)?;
+        b.decorate(variable, Decoration::DESCRIPTOR_SET, &[0])?;
+        b.decorate(variable, Decoration::BINDING, &[0])?;
         let word = b.pointer(StorageClass::STORAGE_BUFFER, uint)?;
         Ok(Self {
             boolean,
@@ -530,7 +632,9 @@ impl Kit {
             int,
             float,
             vectors,
-            words,
+            words: variable,
+            runtime: u32::from(before.is_some()),
+            before: words,
             word,
         })
     }
@@ -612,19 +716,25 @@ impl Io {
         self.lanes
     }
 
-    /// The pointer to the buffer's word at `index`, a word.
+    /// The pointer to the word of the buffer's array of them at `index`, a
+    /// word.
     fn pointer_at(&self, f: &mut Function<'_>, index: Id) -> Result<Id, BuildError> {
-        let zero = f.module().uint(0)?;
+        let array = f.module().uint(self.kit.runtime)?;
         f.op(
             Op::ACCESS_CHAIN,
             self.kit.word,
-            &[self.kit.words, zero, index],
+            &[self.kit.words, array, index],
         )
     }
 
-    /// The pointer to the buffer's word `at`.
+    /// Where the buffer's word `at` lies in its array of them.
+    fn index(&self, f: &mut Function<'_>, at: At) -> Result<Id, BuildError> {
+        f.module().uint(at - self.kit.before)
+    }
+
+    /// The pointer to the buffer's word `at`, one of its array.
     fn pointer(&self, f: &mut Function<'_>, at: At) -> Result<Id, BuildError> {
-        let index = f.module().uint(at)?;
+        let index = self.index(f, at)?;
         self.pointer_at(f, index)
     }
 
@@ -796,7 +906,7 @@ impl Io {
             self.record(at, Output { case, held })?;
         }
         let word = self.as_word(f, (value, ty))?;
-        let base = f.module().uint(first)?;
+        let base = self.index(f, first)?;
         let index = f.op(Op::I_ADD, self.kit.uint, &[base, invocation])?;
         let pointer = self.pointer_at(f, index)?;
         f.emit(Op::STORE, &[pointer, word])
@@ -922,6 +1032,34 @@ fn member(f: &mut Function<'_>, value: Id, ty: Id, index: u32) -> Result<Id, Bui
         ty,
         &[Arg::Id(value), Arg::Word(index)],
     )
+}
+
+/// What the values `held`, each read as the word `read` makes of it, come to
+/// from the last back: the first is held until every other is read.
+fn folded(
+    f: &mut Function<'_>,
+    uint: Id,
+    held: &[Id],
+    read: impl Fn(&mut Function<'_>, Id) -> Result<Id, BuildError>,
+) -> Result<Id, BuildError> {
+    let times = f.module().uint(FOLD)?;
+    let mut all = f.module().uint(0)?;
+    for &value in held.iter().rev() {
+        let word = read(f, value)?;
+        let many = f.op(Op::I_MUL, uint, &[all, times])?;
+        all = f.op(Op::I_ADD, uint, &[many, word])?;
+    }
+    Ok(all)
+}
+
+/// The structure of `members`, each its type and its bytes from the start.
+fn laid(b: &mut Builder, members: &[(Id, u32)]) -> Result<Id, BuildError> {
+    let types: Vec<Id> = members.iter().map(|&(ty, _)| ty).collect();
+    let structure = b.structure(&types)?;
+    for (at, &(_, offset)) in (0..).zip(members) {
+        b.member_decorate(structure, at, Decoration::OFFSET, &[offset])?;
+    }
+    Ok(structure)
 }
 
 /// A `Function` variable of `ty`.

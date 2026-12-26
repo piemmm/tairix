@@ -11,7 +11,8 @@ use tairix_shaderir::{lower, Lanes};
 use tairix_spirv::assemble::{admitted_body_ops, admitted_glsl};
 use tairix_spirv::{Op, Value};
 
-use super::{compare, families, run, Family, Held, Output, Ran};
+use super::structure::{chosen_by, CHOSEN};
+use super::{compare, families, run, Family, Held, Output, Ran, CROWD, FOLD};
 use crate::{Difference, REFERENCE_MEMORY};
 
 /// A clock that never moves, so no deadline passes while the corpus runs.
@@ -25,6 +26,18 @@ impl MonotonicClock for Still {
 
 fn reference() -> tairix_gpu::Device {
     crate::reference(Arc::new(Still)).expect("a software device")
+}
+
+/// The words family `name` leaves for `case` on the software device, in order.
+pub(super) fn left(name: &str, case: &str) -> Vec<u32> {
+    let family = families().find(|family| family.name == name);
+    let family = family.unwrap_or_else(|| panic!("no family {name}"));
+    let ran = family.ran(&reference()).expect("it runs");
+    let words = ran.left.expect("held");
+    let of = ran.outputs.iter().filter(|(_, output)| output.case == case);
+    let of: Vec<u32> = of.map(|&(at, _)| words[at as usize]).collect();
+    assert!(!of.is_empty(), "{name} runs no {case}");
+    of
 }
 
 #[test]
@@ -357,6 +370,25 @@ fn no_input_rounds_in_a_direction_a_device_chooses() {
         CONVERTED >> CONVERTED.trailing_zeros() < 1 << 24,
         "within a single's precision"
     );
+}
+
+/// Words held at once are each the one its own comparison chose, some either way.
+#[test]
+fn a_choice_held_is_the_one_made() {
+    let [one, other] = CHOSEN;
+    let more = |at: u32| one < chosen_by(at);
+    assert!((0..CROWD).any(more) && !(0..CROWD).all(more));
+    let all = (0..CROWD).rev().fold(0u32, |all, at| {
+        let by = chosen_by(at);
+        let chosen = if more(at) {
+            one.wrapping_add(by)
+        } else {
+            other ^ by
+        };
+        all.wrapping_mul(FOLD).wrapping_add(chosen)
+    });
+    let family = "the corpus's choices held at once";
+    assert_eq!(left(family, "Select"), [all]);
 }
 
 #[test]

@@ -9,9 +9,9 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use tairix_util::mathf;
-
-use super::{bits, f, Fault, Feed, Lanes, Machine, Memory, Reach, Supply, Thread, MAX_STEPS, N};
+use super::{
+    bits, f, half, Fault, Feed, Lanes, Machine, Memory, Reach, Supply, Thread, MAX_STEPS, N,
+};
 use crate::cl::MAX_TARGETS;
 use crate::program::{
     Pixel, Program, ProgramWord, TileAccess, VertexForm, CENTRE_W, CENTROID_W, DEFAULT_TILE_CONFIG,
@@ -203,10 +203,7 @@ impl Thread {
         };
         let whole = enable == [true; N];
         Ok(Some(match (op, &mut self.given) {
-            (AddOp::VfPack, _) => {
-                let half = |x: u32| u32::from(mathf::to_half(f(x)));
-                core::array::from_fn(|lane| half(a[lane]) | half(b[lane]) << 16)
-            }
+            (AddOp::VfPack, _) => core::array::from_fn(|lane| half(a[lane]) | half(b[lane]) << 16),
             (AddOp::FDx, Given::Fragments(_)) => core::array::from_fn(|lane| quad(lane, 1)),
             (AddOp::FDy, Given::Fragments(_)) => core::array::from_fn(|lane| quad(lane, 2)),
             (AddOp::FxCd, Given::Fragments(tile)) => tile.pixels.map(|(x, _)| bits(centre(x))),
@@ -372,8 +369,7 @@ impl Thread {
         for (lane, slot) in word.iter_mut().enumerate() {
             match reach.tile(target, tile.pixels[lane], sample) {
                 Some(channels) => {
-                    let half = |at: usize| u32::from(mathf::to_half(f(channels[at])));
-                    *slot = half(first) | half(first + 1) << 16;
+                    *slot = half(channels[first]) | half(channels[first + 1]) << 16;
                 }
                 None if covered[lane] => return Err(refused),
                 None => {}

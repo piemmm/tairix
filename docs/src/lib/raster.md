@@ -174,8 +174,9 @@ the software device draws the same bits on every target.
   the write mask.
 - **Blending** (`blend`). `Blend` is the device's pair of equations over the
   source, a second source, the colour held and the blend constant, every value
-  and factor held to a normalised attachment's `BlendRange` first; `LogicOp`
-  replaces it on stored bits. The desktop's own composite stays `Pixel::over`.
+  and factor held to a normalised attachment's `BlendRange` first and what is no
+  number the one quiet `NaN`, on every target alike; `LogicOp` replaces it on
+  stored bits. The desktop's own composite stays `Pixel::over`.
 
 ## The perspective
 

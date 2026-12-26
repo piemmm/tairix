@@ -30,9 +30,8 @@ pub(super) const REFUSED_BUDGET: u8 = 2;
 const REFUSED_MEMORY: u8 = 3;
 const REFUSED_IMAGE: u8 = 4;
 const REFUSED_GROUP: u8 = 5;
-const REFUSED_HALF: u8 = 6;
-const REFUSED_WIDE: u8 = 7;
-const REFUSED_PER_SAMPLE: u8 = 8;
+const REFUSED_WIDE: u8 = 6;
+const REFUSED_PER_SAMPLE: u8 = 7;
 
 /// A stage in a setting, and in the form of a program of it.
 const STAGE_COMPUTE: u8 = 0;
@@ -559,7 +558,6 @@ pub(super) fn refused(refusal: Refusal) -> Vec<u8> {
         Refusal::OutOfMemory => REFUSED_MEMORY,
         Refusal::Unsupported(Unsupported::Image) => REFUSED_IMAGE,
         Refusal::Unsupported(Unsupported::Group) => REFUSED_GROUP,
-        Refusal::Unsupported(Unsupported::Half) => REFUSED_HALF,
         Refusal::Unsupported(Unsupported::Wide) => REFUSED_WIDE,
         Refusal::Unsupported(Unsupported::PerSample) => REFUSED_PER_SAMPLE,
     };
@@ -574,7 +572,6 @@ pub(super) const fn refusal_of(code: u8) -> Option<Refusal> {
         REFUSED_MEMORY => Refusal::OutOfMemory,
         REFUSED_IMAGE => Refusal::Unsupported(Unsupported::Image),
         REFUSED_GROUP => Refusal::Unsupported(Unsupported::Group),
-        REFUSED_HALF => Refusal::Unsupported(Unsupported::Half),
         REFUSED_WIDE => Refusal::Unsupported(Unsupported::Wide),
         REFUSED_PER_SAMPLE => Refusal::Unsupported(Unsupported::PerSample),
         _ => return None,

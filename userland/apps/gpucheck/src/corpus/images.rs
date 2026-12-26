@@ -8,20 +8,17 @@
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Aspects, BindSetLayout, BufferUsage, ComputePipeline, Context, ContextDesc, DescriptorType,
-    Device, Error, Format, FormatFeatures, ImageDesc, ImageUsage, QueueCapabilities, QueueFamily,
-    Resource, SampleType,
+    Aspects, BufferUsage, ContextDesc, DescriptorType, Device, Error, Format, FormatFeatures,
+    ImageDesc, ImageUsage, QueueCapabilities, QueueFamily, Resource, SampleType,
 };
 use tairix_spirv::enumerant::{
     Capability, Dim, ImageFormat, ImageOperands, MemorySemantics, Scope, StorageClass,
 };
-use tairix_spirv::{
-    Admitted, Arg, BuildError, Component, Function, Id, ImageShape, ImageType, Op, Stage, Stages,
-};
+use tairix_spirv::{Admitted, Arg, BuildError, Component, Function, Id, ImageShape, ImageType, Op};
 
-use super::{declare_sampled, exact, layout, op, sampled_bindings, through_buffer, Family, Io};
+use super::{declare_sampled, exact, op, sampled_bindings, through_buffer, Dispatched, Family, Io};
 use crate::images::{image_type, packed, placed, square, whole_view, Sampled, SampledTypes, SIDE};
-use crate::{buffer, family, family_where, in_binding_order, near, states_uses, submit};
+use crate::{buffer, family, family_where, near, states_uses, submit};
 
 pub(super) const FAMILY: Family =
     Family::compute("the corpus's images", &[Capability::IMAGE_QUERY], images)
@@ -346,24 +343,21 @@ fn sampling(device: &Device, module: Admitted, start: &[u8]) -> Result<Option<Ve
     )?;
     submit(&context, transfer, &filling)?;
     let storage_view = whole_view(&context, &storage, (Format::R32Uint, Aspects::COLOR))?;
-    let dispatched = Dispatched::new(&context, module, &sampled_bindings())?;
+    let dispatched = Dispatched::new(&context, module, (&sampled_bindings(), 0))?;
     through_buffer(&context, near, start, |words, size| {
         let [combined, depth, comparing] = sampled.resources();
-        dispatched.run(
-            &context,
-            compute,
-            &[
-                Resource::Buffer {
-                    buffer: words,
-                    offset: 0,
-                    size,
-                },
-                combined,
-                depth,
-                comparing,
-                Resource::Image(&storage_view),
-            ],
-        )
+        let bound = [
+            Resource::Buffer {
+                buffer: words,
+                offset: 0,
+                size,
+            },
+            combined,
+            depth,
+            comparing,
+            Resource::Image(&storage_view),
+        ];
+        dispatched.run(&context, compute, (&bound, &[]))
     })
     .map(Some)
 }
@@ -393,55 +387,18 @@ fn querying(device: &Device, module: Admitted, start: &[u8]) -> Result<Option<Ve
         &multisampled,
         (Format::Rgba8Unorm, Aspects::COLOR),
     )?;
-    let dispatched = Dispatched::new(&context, module, &[(MULTISAMPLED_AT, MULTISAMPLED_KIND)])?;
+    let sampled = [(MULTISAMPLED_AT, MULTISAMPLED_KIND)];
+    let dispatched = Dispatched::new(&context, module, (&sampled, 0))?;
     through_buffer(&context, near, start, |words, size| {
-        dispatched.run(
-            &context,
-            compute,
-            &[
-                Resource::Buffer {
-                    buffer: words,
-                    offset: 0,
-                    size,
-                },
-                Resource::Image(&view),
-            ],
-        )
+        let bound = [
+            Resource::Buffer {
+                buffer: words,
+                offset: 0,
+                size,
+            },
+            Resource::Image(&view),
+        ];
+        dispatched.run(&context, compute, (&bound, &[]))
     })
     .map(Some)
-}
-
-/// A family's pipeline and its set's layout.
-struct Dispatched {
-    pipeline: ComputePipeline,
-    layout: BindSetLayout,
-}
-
-impl Dispatched {
-    /// The pipeline of `module` in `context`, each sampled binding of the
-    /// kind `sampled` names for its number.
-    fn new(
-        context: &Context,
-        module: Admitted,
-        sampled: &[(u32, DescriptorType)],
-    ) -> Result<Self, Error> {
-        let bindings = layout(&module, (Stage::Compute, Stages::COMPUTE), sampled)?;
-        let (pipeline, layout) =
-            crate::compute_pipeline(context, (module, "main"), (&bindings, 0))?;
-        Ok(Self { pipeline, layout })
-    }
-
-    /// One workgroup run on a queue of family `compute`, `resources` bound in
-    /// binding order.
-    fn run<'a, const N: usize>(
-        &self,
-        context: &Context,
-        compute: u32,
-        resources: &'a [Resource<'a>; N],
-    ) -> Result<(), Error> {
-        let set = context.create_bind_set(&self.layout, &in_binding_order(resources))?;
-        let mut commands = context.command_buffer();
-        commands.dispatch(&self.pipeline, &[&set], &[], [1, 1, 1])?;
-        submit(context, compute, &commands)
-    }
 }

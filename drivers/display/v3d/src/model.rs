@@ -35,7 +35,9 @@ use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
     MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update, ACCUMULATORS,
 };
-use crate::texture::{sampler_word, texture_word, ACCESS_OP, ACCESS_PER_LANE, ACCESS_TYPE};
+use crate::texture::{
+    sampler_word, texture_word, AccessType, ACCESS_OP, ACCESS_PER_LANE, ACCESS_TYPE,
+};
 use draw::{quads, Given};
 use tmu::{Coordinate, Issue, Pending, Written};
 
@@ -467,6 +469,11 @@ fn single(v: f64) -> f32 {
     v as f32
 }
 
+/// The nearest half to the single `x`, a tie to even.
+fn half(x: u32) -> u32 {
+    mathf::to_half(f(x)).into()
+}
+
 fn unpack(x: u32, unpack: Unpack) -> Option<u32> {
     Some(match unpack {
         Unpack::None => x,
@@ -704,6 +711,26 @@ impl Thread {
         Ok(values)
     }
 
+    /// What `dest` holds, and whether every lane of it has been written: `None`
+    /// for a magic address that is no accumulator.
+    fn held(&mut self, dest: Dest, ip: usize) -> Result<Option<(&mut Lanes, &mut bool)>, Fault> {
+        let k = match dest {
+            Dest::Reg(reg) => {
+                let r = usize::from(reg.index());
+                let held = self.rf.get_mut(r).zip(self.rf_set.get_mut(r));
+                return held.map(Some).ok_or(Fault::Partition(ip));
+            }
+            Dest::Magic(Magic::R0) => 0,
+            Dest::Magic(Magic::R1) => 1,
+            Dest::Magic(Magic::R2) => 2,
+            Dest::Magic(Magic::R3) => 3,
+            Dest::Magic(Magic::R4) => 4,
+            Dest::Magic(Magic::R5) => 5,
+            Dest::Magic(_) => return Ok(None),
+        };
+        Ok(Some((&mut self.acc[k], &mut self.acc_set[k])))
+    }
+
     fn write(
         &mut self,
         dest: Dest,
@@ -711,37 +738,35 @@ impl Thread {
         enable: [bool; N],
         ip: usize,
     ) -> Result<(), Fault> {
-        let partial = enable.iter().any(|e| !e);
-        match dest {
-            Dest::Reg(reg) => {
-                let r = usize::from(reg.index());
-                let set = self.rf_set.get_mut(r).ok_or(Fault::Partition(ip))?;
-                // A write some lanes make leaves an unwritten register so.
-                *set |= !partial;
-                let slot = self.rf.get_mut(r).ok_or(Fault::Partition(ip))?;
-                for lane in 0..N {
-                    if enable[lane] {
-                        slot[lane] = values[lane];
-                    }
-                }
+        if let Some((held, set)) = self.held(dest, ip)? {
+            // A write some lanes make leaves an unwritten register so.
+            *set |= enable == [true; N];
+            for lane in (0..N).filter(|&lane| enable[lane]) {
+                held[lane] = values[lane];
             }
-            Dest::Magic(magic) => {
-                let k = match magic {
-                    Magic::R0 => 0,
-                    Magic::R1 => 1,
-                    Magic::R2 => 2,
-                    Magic::R3 => 3,
-                    Magic::R4 => 4,
-                    Magic::R5 => 5,
-                    _ => return Ok(()),
-                };
-                self.acc_set[k] |= !partial;
-                for lane in 0..N {
-                    if enable[lane] {
-                        self.acc[k][lane] = values[lane];
-                    }
-                }
-            }
+        }
+        Ok(())
+    }
+
+    /// The singles `values` written as halves into the half of `dest` that
+    /// `pack` names: its other half is kept, and an unwritten register is left
+    /// so.
+    fn write_half(
+        &mut self,
+        dest: Dest,
+        values: Lanes,
+        enable: [bool; N],
+        pack: Pack,
+        ip: usize,
+    ) -> Result<(), Fault> {
+        let (held, _) = self.held(dest, ip)?.ok_or(Fault::Unmodelled(ip))?;
+        for lane in (0..N).filter(|&lane| enable[lane]) {
+            let value = half(values[lane]);
+            held[lane] = match pack {
+                Pack::L => held[lane] & 0xffff_0000 | value,
+                Pack::H => held[lane] & 0xffff | value << 16,
+                Pack::None => return Err(Fault::Unmodelled(ip)),
+            };
         }
         Ok(())
     }
@@ -905,7 +930,8 @@ impl<M: Reach> Machine<'_, M> {
         config: u32,
         ip: usize,
     ) -> Result<(), Fault> {
-        let (op, ty) = (ACCESS_OP.get(config), ACCESS_TYPE.get(config));
+        let op = ACCESS_OP.get(config);
+        let ty = AccessType::of(ACCESS_TYPE.get(config)).ok_or(Fault::Unmodelled(ip))?;
         let per_lane = ACCESS_PER_LANE.get(config) != 0;
         self.room(thread, ip)?;
         let written = core::mem::take(&mut thread.tmu)
@@ -919,15 +945,9 @@ impl<M: Reach> Machine<'_, M> {
         }
         let data: Vec<Lanes> = written.iter().map(|word| word.values).collect();
         let words_back = match (op, data.is_empty()) {
-            (15, true) => match ty {
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                7 => 1,
-                _ => return Err(Fault::Unmodelled(ip)),
-            },
+            (15, true) => usize::from(ty.words()),
             (15, false) => 0,
-            (_, false) => 1,
+            (_, false) if ty != AccessType::Half => 1,
             _ => return Err(Fault::Unmodelled(ip)),
         };
         let mut results = alloc::vec![[UNGIVEN; N]; words_back];
@@ -936,6 +956,25 @@ impl<M: Reach> Machine<'_, M> {
                 continue;
             }
             let at = address[lane];
+            if op == 15 && ty == AccessType::Half {
+                let reached = match (data.as_slice(), results.first_mut()) {
+                    ([d], _) => {
+                        let [low, high, _, _] = d[lane].to_le_bytes();
+                        self.memory.store_bytes(at, &[low, high])
+                    }
+                    ([], Some(result)) => {
+                        let mut bytes = [0; 4];
+                        let read = self.memory.load_bytes(at, &mut bytes[..2]);
+                        result[lane] = u32::from_le_bytes(bytes);
+                        read
+                    }
+                    _ => return Err(Fault::Unmodelled(ip)),
+                };
+                reached
+                    .filter(|()| at.is_multiple_of(2))
+                    .ok_or(Fault::Memory(ip))?;
+                continue;
+            }
             if op == 15 && data.is_empty() {
                 for (k, result) in results.iter_mut().enumerate() {
                     result[lane] = self
@@ -1135,9 +1174,6 @@ impl<M: Reach> Machine<'_, M> {
                     carry[lane] = c;
                 }
             }
-            if alu.add.pack != Pack::None {
-                return Err(Fault::Unmodelled(ip));
-            }
             add_result = Some((values, carry, a, b));
         }
         if alu.mul.op != MulOp::Nop {
@@ -1163,25 +1199,30 @@ impl<M: Reach> Machine<'_, M> {
                 values[lane] = r;
                 carry[lane] = c;
             }
-            if alu.mul.pack != Pack::None {
-                return Err(Fault::Unmodelled(ip));
-            }
             mul_result = Some((values, carry, a, b));
         }
         // The flags each ALU pushes or updates, from the flags before.
         let old_a = thread.a;
         let mut new_a = None;
-        for (push, update, result, op_is_fcmp) in [
+        for (push, update, result, (pack, op_is_fcmp)) in [
             (
                 flags.add_push,
                 flags.add_update,
                 &add_result,
-                alu.add.op == AddOp::FCmp,
+                (alu.add.pack, alu.add.op == AddOp::FCmp),
             ),
-            (flags.mul_push, flags.mul_update, &mul_result, false),
+            (
+                flags.mul_push,
+                flags.mul_update,
+                &mul_result,
+                (alu.mul.pack, false),
+            ),
         ] {
             if push == Push::None && update == Update::None {
                 continue;
+            }
+            if pack != Pack::None {
+                return Err(Fault::Unmodelled(ip));
             }
             let Some((values, carry, lhs, rhs)) = result else {
                 return Err(Fault::Unmodelled(ip));
@@ -1268,15 +1309,21 @@ impl<M: Reach> Machine<'_, M> {
                         dest,
                         values,
                     });
-                } else {
+                } else if alu.add.pack == Pack::None {
                     let halves = alu.add.op == AddOp::VfPack;
                     self.write_dest(thread, dest, (values, add_enable), halves, ip)?;
+                } else {
+                    thread.write_half(dest, values, add_enable, alu.add.pack, ip)?;
                 }
             }
         }
         if let Some((values, _, _, _)) = mul_result {
             if let Some(dest) = alu.mul.dest {
-                self.write_dest(thread, dest, (values, mul_enable), false, ip)?;
+                if alu.mul.pack == Pack::None {
+                    self.write_dest(thread, dest, (values, mul_enable), false, ip)?;
+                } else {
+                    thread.write_half(dest, values, mul_enable, alu.mul.pack, ip)?;
+                }
             }
         }
         if let Some(a) = new_a {
@@ -1652,3 +1699,7 @@ fn run_to_switch<M: Reach>(machine: &mut Machine<'_, M>, thread: &mut Thread) ->
         }
     }
 }
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod tests;

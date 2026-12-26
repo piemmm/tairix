@@ -1360,9 +1360,12 @@ colour clear:
   than what is seen or farther, or thousands of pixels off.
 - **Programs.** What a draw's programs are given and keep: vertices of every
   format the device states it reads, off a word's edge; as many numbers as every
-  device passes between stages, interpolated each way; programs holding more
-  words at once than a few registers, and an array reached by places computed as
-  it runs.
+  device passes between stages, interpolated each way, as singles and as halves;
+  programs holding more words at once than a few registers, and an array reached
+  by places computed as it runs.
+- **16-bit values.** Halves and integers of each sign read from attributes of 16
+  bits and of 32, passed on as they are and left in a target as wide; and
+  fragments covering some of a pixel's four samples by a half's alpha.
 - **Sampling** in a fragment stage, a picture to each way: every wrap and border;
   textures of one, two and three dimensions, nearest and filtered, layers, cubes
   and layers of cubes, a cube filtered across its edges however its sampler
@@ -1381,17 +1384,19 @@ colour clear:
   context.
 - **The differential corpus** (`plans/SHADER.md` SH7): every instruction the
   validator admits in a body and every `GLSL.std.450` instruction, written with
-  the builder into kernels of families — numbers, structure, atomics, barriers
-  across many workgroups at once, subgroups, images, and a draw's fragment
-  stage — whose inputs are words of their buffer, never constants, so a device
-  computes each instruction rather than folding it. Each word a kernel leaves
-  is held to the software device's within what Vulkan states its instruction to
-  (`tairix_gpucheck::Held`: bit for bit, units in the last place, or an
-  absolute error), and every input is one whose answer the seam defines alike
-  on every device: no tie a rounding direction decides, no NaN or subnormal, no
-  index out of range. A family of its own asks for what SPIR-V or Vulkan leaves
-  open and the seam does not: a division by nought, a remainder of negatives, a
-  shift past its width; and the images' asks an image's size either side of its
+  the builder into kernels of families — numbers, 16-bit integers and halves,
+  and where a kernel finds and leaves them, structure, more values held at once
+  than a small GPU's registers hold, atomics, barriers across many workgroups at
+  once, subgroups, images, and a draw's fragment stage — whose inputs are words
+  of their buffer, never constants, so a device computes each instruction rather
+  than folding it. Each word a kernel leaves is held to the software device's
+  within what Vulkan states its instruction to (`tairix_gpucheck::Held`: bit for
+  bit, units in the last place, or an absolute error), and every input is one
+  whose answer the seam defines alike on every device: no tie a rounding
+  direction decides, no NaN or subnormal, no index out of range. Two families,
+  of words and of 16-bit integers, ask for what SPIR-V or Vulkan leaves open and
+  the seam does not: a division by nought, a remainder of negatives, a shift
+  past its width; and the images' asks an image's size either side of its
   levels. A host test holds the corpus to `admitted_body_ops` and
   `admitted_glsl`, so an instruction the validator comes to admit fails the
   build until the corpus runs it.

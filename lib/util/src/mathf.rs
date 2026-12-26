@@ -286,6 +286,20 @@ pub fn float_of(width: u32, bits: u64) -> f64 {
     }
 }
 
+/// The bits of the one quiet `NaN` a single is given as.
+const SINGLE_NAN: u32 = 0x7fc0_0000;
+
+/// `x`, any `NaN` the one quiet `NaN`: the sign and payload an operation gives
+/// one differ between targets, and with the order its operands are taken in.
+#[must_use]
+pub const fn with_one_nan(x: f32) -> f32 {
+    if x.is_nan() {
+        f32::from_bits(SINGLE_NAN)
+    } else {
+        x
+    }
+}
+
 /// `x` rounded once to nearest, ties to even, to a float `width` bits wide,
 /// as its bits: a half at 16, a double at 64, and a single at any other width.
 /// A `NaN` is that width's one quiet `NaN`, since the sign and payload a cast
@@ -295,7 +309,7 @@ pub fn float_bits(width: u32, x: f64) -> u64 {
     match width {
         16 if x.is_nan() => 0x7e00,
         64 if x.is_nan() => 0x7ff8_0000_0000_0000,
-        _ if x.is_nan() => 0x7fc0_0000,
+        _ if x.is_nan() => u64::from(SINGLE_NAN),
         16 => u64::from(double_to_half(x)),
         64 => x.to_bits(),
         _ => u64::from(single(x).to_bits()),

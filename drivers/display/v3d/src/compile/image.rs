@@ -154,6 +154,8 @@ pub(crate) fn writes(format: ImageFormat) -> bool {
 pub(super) enum Packing {
     /// Each of `n` channels a word of its own.
     Words(u32),
+    /// Each of `n` channels a half.
+    Halves(u32),
     /// `n` channels of `bits` each, read as `kind`.
     Channels { n: u32, bits: u32, kind: Kind },
     /// Three ten-bit channels and a two-bit one, normalised or not.
@@ -168,7 +170,6 @@ pub(super) enum Kind {
     Int,
     Unorm,
     Snorm,
-    Float,
 }
 
 impl Packing {
@@ -180,9 +181,9 @@ impl Packing {
             F::RGBA32F | F::RGBA32I | F::RGBA32UI => Ok(Self::Words(4)),
             F::RG32F | F::RG32I | F::RG32UI => Ok(Self::Words(2)),
             F::R32F | F::R32I | F::R32UI => Ok(Self::Words(1)),
-            F::RGBA16F => channels(4, 16, Kind::Float),
-            F::RG16F => channels(2, 16, Kind::Float),
-            F::R16F => channels(1, 16, Kind::Float),
+            F::RGBA16F => Ok(Self::Halves(4)),
+            F::RG16F => Ok(Self::Halves(2)),
+            F::R16F => Ok(Self::Halves(1)),
             F::RGBA16 => channels(4, 16, Kind::Unorm),
             F::RG16 => channels(2, 16, Kind::Unorm),
             F::R16 => channels(1, 16, Kind::Unorm),
@@ -1282,7 +1283,9 @@ impl Sel<'_> {
                     self.minified(value, lod)?
                 }
                 (ViewField::Layers, _) if shape.dim == ImageDim::Cube => {
-                    self.udivmod_by(value, 6)?.0
+                    // A view's layers are 16 bits' at most.
+                    let faces = self.konst(6)?;
+                    self.udivmod_narrow(value, faces)?.0
                 }
                 _ => value,
             };
@@ -1454,6 +1457,14 @@ impl Sel<'_> {
                     words.try_push(v).map_err(|_| Refusal::Malformed)?;
                 }
             }
+            Packing::Halves(n) => {
+                for first in (0..n as usize).step_by(2) {
+                    let second = value.get(first + 1).filter(|_| first + 1 < n as usize);
+                    let low = *value.get(first).ok_or(Refusal::Malformed)?;
+                    let word = self.halves(low, second.copied().unwrap_or(zero))?;
+                    words.try_push(word).map_err(|_| Refusal::Malformed)?;
+                }
+            }
             Packing::Channels { n, bits, kind } => {
                 let mut fields = ArrayVec::<Src, 4>::new();
                 for &v in value.iter().take(n as usize) {
@@ -1522,7 +1533,6 @@ impl Sel<'_> {
             Kind::Unorm => self.norm_component(value, false, max as f32)?,
             #[allow(clippy::cast_precision_loss)] // at most 32767, exact
             Kind::Snorm => self.norm_component(value, true, (max >> 1) as f32)?,
-            Kind::Float => self.quantize_bits(value)?,
         };
         let mask = self.konst(max)?;
         self.add(AddOp::And, field, mask)

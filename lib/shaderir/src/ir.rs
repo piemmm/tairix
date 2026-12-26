@@ -504,7 +504,8 @@ pub enum Linear {
     },
     /// `Cross`.
     Cross,
-    /// `a` facing away from `c` as `b` says: `FaceForward(N, I, Nref)`.
+    /// `a`, negated but where the dot product of `c` and `b` is less than
+    /// nought: `FaceForward(N, I, Nref)`.
     FaceForward {
         /// The vectors' components.
         n: u32,

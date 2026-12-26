@@ -17,7 +17,7 @@ use core::ops::Range;
 use tairix_gpu::testing::texel::Texels;
 use tairix_gpu::{Aspects, Blend, ColourMask, CompareOp, Format};
 use tairix_raster::{BlendInputs, BlendRange, DepthFormat, Outcome, StencilFace};
-use tairix_util::mathf::{clamp, from_half, single};
+use tairix_util::mathf::{clamp, from_half, single, with_one_nan};
 
 use super::frame::Frame;
 use super::{Breach, Reached, State};
@@ -391,7 +391,7 @@ impl Tile {
                 *total += f64::from(f32::from_bits(bits));
             }
         }
-        sum.map(|total| single(total / 4.0).to_bits())
+        sum.map(|total| with_one_nan(single(total / 4.0)).to_bits())
     }
 
     /// What `transfer` moves, where the frame holds the buffer it names as its

@@ -389,7 +389,8 @@ a value converted to a normalised target, blended into one or resolved, which
 only nought and one convert to alike on every device; whether a channel below
 nought, of a colour or of the blend constant, is held to nought before it is
 blended into a target of unsigned floats, or only what the blend leaves is,
-which certified devices differ in; the sign of a nought a blend leaves; the
+which certified devices differ in; the sign of a nought a blend leaves, and the
+bits of a `NaN`, which the software device gives as one quiet `NaN`; the
 samples alpha-to-coverage keeps; a depth bias's least step, as much as two of a
 fixed-point depth's own; a line's width and a point's size, to the device's
 granularity; whether a point centred outside the clip volume is drawn where its
@@ -1068,7 +1069,8 @@ served.
   masked, early and late tests counted, discards, quads of many primitives
   blended in order, a pass of many bins and flushes, a culled face and a
   flipped viewport, a pass of no draws, a target no output writes and an
-  output of fewer components, a depth-fail operation written though a fragment
+  output of fewer components, a half and an integer of 16 bits of each sign
+  carried from attribute to target as the number each is, a depth-fail operation written though a fragment
   stage shades, a viewport smaller than its scissor, plain and flipped, a
   sample mask holding early depth writes to its samples, a fragment's
   `SampleMask` input and centroid before its tests, and a stage reading its

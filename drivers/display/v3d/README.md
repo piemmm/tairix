@@ -20,28 +20,28 @@ decoded one as well.
 
 `compile` turns a compute, vertex or fragment shader lowered by `lib/shaderir`
 into a `program` of those instructions and its uniform stream: values as the
-software device computes them, image operations as TMU lookups reading state
-records beside the stream, divergent branches predicated, a draw's attributes,
-varyings and tile writes as its pipeline has them, registers allocated over
-the accumulators and the register file a thread count leaves, spilling to
-scratch at two threads, and each straight run scheduled for the two ALUs.
-`admit` checks a program whole before the driver runs it — every word one the
-V3D defines and the compiler emits for its stage, every branch within it,
-every TMU access issued by every lane but a texel's write, each lookup
-configured from its records — a reference given exactly where its record's
-state compares — and issued whole, every register read written first on every
-path, and what a draw's program gives written whole and as its pipeline states
-it — so admission, not the compiler, is the trust boundary. `service` is the
-compile sandbox: each pipeline is compiled by a worker of its own, the
-driver's own binary holding no capability, and its answer is believed only
-once admitted. `model` (feature `test-support`) runs programs in the driver's
-tests, held there to the software device, its TMU's lookups as Mesa reads
-them. `layout` lays images out as the TMU derives them from their first level,
-held to vectors Mesa's own layout code computed, and `texture` packs the
-texture and sampler states the TMU reads them through, held to Mesa's own
-packer; `image` is the images, views, texel buffers and samplers `lib/gpu`
-makes of them, and `target` how the tile buffer holds each format rendered to,
-held to Mesa's own tables.
+software device computes them, 16-bit ones rounded where they are computed,
+image operations as TMU lookups reading state records beside the stream,
+divergent branches predicated, a draw's attributes, varyings and tile writes as
+its pipeline has them, registers allocated over the accumulators and the
+register file a thread count leaves, spilling to scratch at two threads, and
+each straight run scheduled for the two ALUs. `admit` checks a program whole
+before the driver runs it — every word one the V3D defines and the compiler
+emits for its stage, every branch within it, every TMU access issued by every
+lane but a texel's write, each lookup configured from its records — a reference
+given exactly where its record's state compares — and issued whole, every
+register read written first on every path, and what a draw's program gives
+written whole and as its pipeline states it — so admission, not the compiler, is
+the trust boundary. `service` is the compile sandbox: each pipeline is compiled
+by a worker of its own, the driver's own binary holding no capability, and its
+answer is believed only once admitted. `model` (feature `test-support`) runs
+programs in the driver's tests, held there to the software device, its TMU's
+lookups as Mesa reads them. `layout` lays images out as the TMU derives them
+from their first level, held to vectors Mesa's own layout code computed, and
+`texture` packs the texture and sampler states the TMU reads them through, held
+to Mesa's own packer; `image` is the images, views, texel buffers and samplers
+`lib/gpu` makes of them, and `target` how the tile buffer holds each format
+rendered to, held to Mesa's own tables.
 
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
@@ -77,9 +77,9 @@ and push constants; and render passes of one sample a pixel or four, up to
 four colour targets with a depth and stencil. It draws no lines wider than 32
 pixels and no depth clamped, takes no second colour or logic operation, runs
 no fragment stage once a sample, stores nothing from a vertex stage, and
-blends no 32-bit float. 16-bit arithmetic and subgroup operations are refused
-by name until GP9.9 and GP9.10 bring them; 64-bit arithmetic always. QEMU has
-no V3D, so the driver runs only on the Pi; its tests run it against the model.
+blends no 32-bit float. Subgroup operations are refused by name until GP9.10
+brings them; 64-bit arithmetic always. QEMU has no V3D, so the driver runs only
+on the Pi; its tests run it against the model.
 
 ## Required capabilities
 

@@ -8,6 +8,8 @@
 //! none. The desktop's own composite is [`Pixel::over`](crate::Pixel::over),
 //! its premultiplied eight-bit arithmetic and dither, which no draw changes.
 
+use tairix_util::mathf::with_one_nan;
+
 /// What a term of a blend equation is scaled by.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BlendFactor {
@@ -193,7 +195,8 @@ impl Blend {
     }
 
     /// The colour a fragment leaves over the attachment: both equations over
-    /// `inputs`, every value and factor held to `range` first.
+    /// `inputs`, every value and factor held to `range` first, and what is no
+    /// number the one quiet `NaN`.
     #[must_use]
     pub fn apply(&self, range: BlendRange, inputs: BlendInputs) -> [f32; 4] {
         let held = BlendInputs {
@@ -211,7 +214,7 @@ impl Blend {
             let s = held.source[channel];
             let d = held.destination[channel];
             let scaled = |factor| range.hold(factor_value(factor, channel, &held));
-            match op {
+            with_one_nan(match op {
                 BlendOp::Add => s * scaled(source) + d * scaled(destination),
                 BlendOp::Subtract => s * scaled(source) - d * scaled(destination),
                 BlendOp::ReverseSubtract => d * scaled(destination) - s * scaled(source),
@@ -229,7 +232,7 @@ impl Blend {
                         s
                     }
                 }
-            }
+            })
         })
     }
 }

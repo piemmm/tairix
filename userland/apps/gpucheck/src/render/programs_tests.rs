@@ -6,22 +6,10 @@ use alloc::string::String;
 
 use super::*;
 use crate::bytes_of;
-use crate::render::rules::{covered, floor, ground, held, hold, index, number, CENTRE};
+use crate::render::rules::{
+    covered, float_of, floor, ground, held, hold, index, number, CENTRE, UNKEPT,
+};
 use crate::tests::expected;
-
-/// What stands for a float a device need not keep: no code, and no float given.
-const UNKEPT: u32 = 0x7fc0_0bad;
-
-/// A float of an exponent of five bits over `mantissa` of fraction and, past
-/// them, a sign, as a single.
-fn single(code: u32, mantissa: u32) -> u32 {
-    let exponent = code >> mantissa & 31;
-    if !(1..31).contains(&exponent) {
-        return UNKEPT;
-    }
-    let sign = code >> (mantissa + 5) & 1;
-    sign << 31 | (exponent + 112) << 23 | (code & ((1 << mantissa) - 1)) << (23 - mantissa)
-}
 
 /// What a vertex reads of an element of `format` whose bytes are `bytes`.
 fn read(format: Format, bytes: &[u8]) -> [u32; 4] {
@@ -54,7 +42,7 @@ fn read(format: Format, bytes: &[u8]) -> [u32; 4] {
         } else if format.component() == Component::Sint {
             signed.cast_unsigned()
         } else if name.ends_with("Float") && bits < 32 {
-            single(code, if bits == 16 { 10 } else { bits - 5 })
+            float_of(code, if bits == 16 { 10 } else { bits - 5 })
         } else {
             code
         }
@@ -193,7 +181,7 @@ fn each_program_leaves_what_it_computes() {
                     .any(|&word| word == UNKEPT));
                 bytes_of(words.as_flattened())
             }
-            Subject::Named(PASSED) => bytes_of(between(reads).as_flattened()),
+            Subject::Named(PASSED | HALVED) => bytes_of(between(reads).as_flattened()),
             Subject::Named(CROWDED) => bytes_of(crowds().as_flattened()),
             _ => continue,
         };

@@ -3,7 +3,8 @@
 
 use alloc::vec::Vec;
 
-use tairix_spirv::{EntryPoint, Interpolation, InterpolationSampling};
+use tairix_spirv::{Component, EntryPoint, Interpolation, InterpolationSampling};
+use tairix_util::mathf::from_half;
 
 use super::dispatch::{self, Need};
 use super::shader::ir::{Carries, Fixed, Program, Term, LANES};
@@ -42,6 +43,30 @@ pub(crate) struct Link {
     pub(crate) narrow: bool,
 }
 
+/// What a word of a fragment output is, as its target takes it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Output {
+    /// Itself: 32 bits, or an unsigned integer of 16, its high half clear.
+    Word,
+    /// The half in its low half.
+    Half,
+    /// The signed integer of 16 bits in its low half.
+    Short,
+}
+
+impl Output {
+    /// The 32 bits `word` is.
+    pub(crate) fn widened(self, word: u32) -> u32 {
+        let [low, high, ..] = word.to_le_bytes();
+        let held = u16::from_le_bytes([low, high]);
+        match self {
+            Self::Word => word,
+            Self::Half => from_half(held).to_bits(),
+            Self::Short => i32::from(held.cast_signed()).cast_unsigned(),
+        }
+    }
+}
+
 tairix_util::flags! {
     /// What a fragment stage does that decides when its tests may run.
     pub(crate) struct Effects(u8) {
@@ -69,8 +94,8 @@ pub(crate) struct Shading {
     /// first of each input port's: none for a built-in's.
     pub(crate) links: Vec<Link>,
     pub(crate) starts: Vec<u32>,
-    /// Which of its output ports, by place, are 16 bits wide.
-    pub(crate) narrow_outputs: u64,
+    /// What each of its output ports' words are.
+    pub(crate) outputs: Vec<Output>,
     /// The channels, red at bit 0, each target is written in; a target of
     /// none is left as it was.
     pub(crate) channels: [u8; MAX_PASS_ATTACHMENTS],
@@ -318,7 +343,7 @@ fn shading(
             })
     };
     let (links, firsts) = links_of(&program, entry, source)?;
-    let narrow_outputs = narrow_outputs(&program, entry)?;
+    let outputs = outputs_of(&program, entry)?;
     let writes = |which: Fixed| {
         program
             .outputs
@@ -342,7 +367,7 @@ fn shading(
         effects,
         links,
         starts: firsts,
-        narrow_outputs,
+        outputs,
         channels: plan.channels,
         second_channels: plan.second_channels,
         per_sample: entry.per_sample(),
@@ -398,26 +423,30 @@ fn links_of(
     Ok((links, firsts))
 }
 
-/// Which of `program`'s output ports, by place, are 16 bits wide.
-fn narrow_outputs(program: &Program, entry: &EntryPoint) -> Result<u64, Error> {
-    let mut narrow_outputs = 0u64;
-    for (port, place) in program.outputs.iter().zip(0u32..) {
-        if let Carries::Located {
+/// What the words of each of `program`'s output ports are.
+fn outputs_of(program: &Program, entry: &EntryPoint) -> Result<Vec<Output>, Error> {
+    let mut outputs = Vec::new();
+    outputs
+        .try_reserve_exact(program.outputs.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    outputs.extend(program.outputs.iter().map(|port| {
+        let Carries::Located {
             location,
             component,
             index,
         } = port.carries
-        {
-            let narrow = entry.outputs().iter().any(|v| {
-                v.location == location
-                    && v.component == component
-                    && v.index == index
-                    && v.width == 16
-            });
-            if narrow {
-                narrow_outputs |= 1u64.checked_shl(place).ok_or(Error::TooLarge)?;
-            }
+        else {
+            return Output::Word;
+        };
+        let narrow = entry.outputs().iter().find(|held| {
+            (held.location, held.component, held.index, held.width)
+                == (location, component, index, 16)
+        });
+        match narrow.map(|held| held.scalar) {
+            Some(Component::Float) => Output::Half,
+            Some(Component::Sint) => Output::Short,
+            Some(Component::Uint) | None => Output::Word,
         }
-    }
-    Ok(narrow_outputs)
+    }));
+    Ok(outputs)
 }

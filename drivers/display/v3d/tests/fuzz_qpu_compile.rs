@@ -59,6 +59,7 @@ const V3D: Profile = Profile {
     floats: true,
     shared_writes: true,
     stores: true,
+    narrow: true,
 };
 
 /// The part of it whose output is one on every device.
@@ -197,7 +198,7 @@ fn entry(admitted: &Admitted, stage: tairix_spirv::Stage) -> Option<(usize, &Ent
 /// what they read, and give what is taken, of the types they are of.
 fn agrees(point: &EntryPoint, setting: &Setting) -> bool {
     let of = |varying: &Varying, taken: &[(u32, Component)]| {
-        varying.width == 32
+        varying.width <= 32
             && varying.index == 0
             && taken.contains(&(varying.location, varying.scalar))
     };
@@ -518,7 +519,9 @@ fn draw(
     let vertices = stage == Stage::Vertex;
     let plain = |text: &str| tairix_spirv::assemble::admit(text).expect("a plain stage");
     let (vertex, fragment) = if vertices {
-        (admitted, plain(PASSED))
+        let (_, point) = entry(&admitted, tairix_spirv::Stage::Vertex).expect("a vertex stage");
+        let passed = passed(point);
+        (admitted, plain(&passed))
     } else {
         (plain(ACROSS), admitted)
     };
@@ -628,6 +631,31 @@ OpStore %out1 %wide
 OpReturn
 OpFunctionEnd
 "#;
+
+/// [`PASSED`], reading what `point` gives in 16 bits as that.
+fn passed(point: &EntryPoint) -> String {
+    if point.outputs().iter().all(|varying| varying.width == 32) {
+        return PASSED.into();
+    }
+    [
+        (
+            "OpCapability Shader\n",
+            "OpCapability Shader\nOpCapability StorageInputOutput16\n",
+        ),
+        (
+            "%i2 = OpTypePointer Input %v2uint\n",
+            "%ushort = OpTypeInt 16 0\n%v2ushort = OpTypeVector %ushort 2\n%i2 = OpTypePointer Input %v2ushort\n",
+        ),
+        (
+            "%two = OpLoad %v2uint %in1\n",
+            "%shorts = OpLoad %v2ushort %in1\n%two = OpUConvert %v2uint %shorts\n",
+        ),
+    ]
+    .iter()
+    .fold(PASSED.into(), |text: String, (from, to)| {
+        text.replacen(from, to, 1)
+    })
+}
 
 /// A vertex stage whose triangle runs from the square's corner as far along
 /// each side as [`is_covered`]'s pixels do, between two pixels' centres, and

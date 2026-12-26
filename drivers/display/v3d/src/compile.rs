@@ -18,11 +18,13 @@ mod copies;
 mod dead;
 mod flow;
 mod fragment;
+mod halves;
 mod image;
 mod join;
 mod mach;
 mod math;
 mod memory;
+mod narrow;
 mod regs;
 mod schedule;
 mod select;
@@ -33,7 +35,7 @@ pub(crate) use image::writes;
 use alloc::vec::Vec;
 
 use mach::{Loc, MBlock};
-use select::{Runs, Selected};
+use select::{Runs, Selected, Stores};
 use tairix_codegen::moves;
 use tairix_shaderir::ir::Shader;
 use tairix_shaderir::{bounded, Fault, Lanes};
@@ -68,8 +70,6 @@ pub enum Unsupported {
     Image,
     /// A subgroup operation, which GP9.10 brings.
     Group,
-    /// A 16-bit scalar, which GP9.9 brings.
-    Half,
     /// A 64-bit scalar, which the V3D never runs.
     Wide,
     /// A fragment stage run once for each sample it covers, not each pixel.
@@ -153,20 +153,52 @@ fn form(shader: &mut Shader, point: &EntryPoint, setting: &Setting) -> Result<Fo
     }
 }
 
-/// `shader` selected to run as `runs` says on `threads`, its straight runs
-/// joined and what nothing needs of them dropped.
+/// One way a program is tried.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Attempt {
+    /// The threads it runs as: the fewer, the more registers each has.
+    threads: Threads,
+    /// Whether what its registers do not hold is spilled.
+    spills: bool,
+    stores: Stores,
+}
+
+/// Each, the fastest first.
+const ATTEMPTS: [Attempt; 3] = [
+    Attempt {
+        threads: Threads::Four,
+        spills: false,
+        stores: Stores::Gathered,
+    },
+    Attempt {
+        threads: Threads::Two,
+        spills: true,
+        stores: Stores::Gathered,
+    },
+    Attempt {
+        threads: Threads::Two,
+        spills: true,
+        stores: Stores::Settled,
+    },
+];
+
+/// `shader`, `point`'s, selected to run as `runs` says for `attempt`, its
+/// straight runs joined, what nothing needs of them dropped, and halves
+/// rounded as what is rounded is computed.
 fn selected(
-    shader: &mut Shader,
+    (shader, point): (&mut Shader, &EntryPoint),
     flow: &flow::Flow,
     runs: Runs<'_>,
-    threads: Threads,
+    attempt: Attempt,
 ) -> Result<Selected, Refusal> {
-    let mut selected = select::select(shader, flow, runs, threads)?;
+    let run = (attempt.threads, attempt.stores);
+    let mut selected = select::select((shader, point), flow, runs, run)?;
     selected.blocks = join::join(selected.blocks)?;
     let temps = selected.temps.len();
     dead::drop_overwritten(&mut selected.blocks, temps)?;
     copies::forward(&mut selected.blocks, &mut selected.temps)?;
     dead::drop_dead(&mut selected.blocks, temps)?;
+    halves::round_in_place(&mut selected.blocks, &selected.temps)?;
     Ok(selected)
 }
 
@@ -199,9 +231,12 @@ pub fn compile(
 ) -> Result<Program, Refusal> {
     let mut form = form(&mut shader, point, setting)?;
     let flow = flow::Flow::of(&shader)?;
-    for threads in [Threads::Four, Threads::Two] {
+    for attempt in ATTEMPTS {
+        let Attempt {
+            threads, spills, ..
+        } = attempt;
         let runs = Runs::of(setting, &form)?;
-        let selected = selected(&mut shader, &flow, runs, threads)?;
+        let selected = selected((&mut shader, point), &flow, runs, attempt)?;
         // A lookup queuing more writes than a thread's share of the TMU's
         // input queue holds runs on fewer threads.
         if selected.access_writes > threads.access_writes() {
@@ -210,11 +245,9 @@ pub fn compile(
         if let Form::Fragment(form) = &mut form {
             form.centre_w = reads_centre_w(&selected.blocks);
         }
-        let spill = threads == Threads::Two;
-        match regs::allocate(selected, threads, spill) {
+        match regs::allocate(selected, threads, spills) {
             Ok(allocated) => return schedule::program(allocated, &shader.bindings, threads, form),
-            Err(regs::Failure::Exhausted) if !spill => {}
-            Err(regs::Failure::Exhausted) => return Err(Refusal::Budget),
+            Err(regs::Failure::Exhausted) => {}
             Err(regs::Failure::Refused(refusal)) => return Err(refusal),
         }
     }
@@ -228,6 +261,10 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "compile_float_tests.rs"]
 mod float_tests;
+
+#[cfg(test)]
+#[path = "compile_narrow_tests.rs"]
+mod narrow_tests;
 
 #[cfg(test)]
 #[path = "compile_divergence_tests.rs"]

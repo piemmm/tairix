@@ -32,8 +32,8 @@ with no fragment stage, alone and under colour; every shape corners make, drawn
 by indices of either width and from none, lines of several widths, and triangles
 cut where they reach behind the eye or past what is seen; vertices of every
 format the device reads, sixty-four numbers passed between stages and programs
-holding more than their registers; textures sampled by a fragment stage every way
-a sampler reads one;
+holding more than their registers; 16-bit values read, passed on and drawn as
+they are; textures sampled by a fragment stage every way a sampler reads one;
 what fragments store, and what a stage asking for its tests first stores over
 everything that may hide it; and a draw from a record naming its first instance,
 which a device stating no first instances must answer by losing its context —

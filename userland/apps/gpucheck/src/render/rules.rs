@@ -135,6 +135,20 @@ pub(super) fn unsigned_float(value: f32, mantissa: u32) -> u32 {
     }
 }
 
+/// What stands for a float a device need not keep: no code, and no float given.
+pub(super) const UNKEPT: u32 = 0x7fc0_0bad;
+
+/// A float of an exponent of five bits over `mantissa` of fraction and, past
+/// them, a sign, as a single.
+pub(super) fn float_of(code: u32, mantissa: u32) -> u32 {
+    let exponent = code >> mantissa & 31;
+    if !(1..31).contains(&exponent) {
+        return UNKEPT;
+    }
+    let sign = code >> (mantissa + 5) & 1;
+    sign << 31 | (exponent + 112) << 23 | (code & ((1 << mantissa) - 1)) << (23 - mantissa)
+}
+
 /// What a channel of a format holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Kind {

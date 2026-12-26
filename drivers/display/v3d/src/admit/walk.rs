@@ -17,11 +17,11 @@ use crate::program::{
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
-    MulOp, Mux, Push, ReadB, Signals, Update,
+    MulOp, Mux, Pack, Push, ReadB, Signals, Update,
 };
 use crate::texture::{
-    ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE, LOOKUP_OP, P1_FLAGS, P1_PER_PIXEL,
-    P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
+    AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE, LOOKUP_OP, P1_FLAGS,
+    P1_PER_PIXEL, P2_AUTOLOD_OFF, P2_COMPONENT, P2_GATHER, P2_LEVEL_QUERY, P2_OFFSETS, P2_OP,
 };
 
 /// [`State::held`]'s bit for `r5`, where a uniform and a varying's constant
@@ -241,9 +241,9 @@ impl State {
         self.landing = loads;
     }
 
-    /// `dest` written: defined by a whole write, and by a conditional one only
-    /// where it already was; `within` where what is written covers no sample
-    /// its lane does not.
+    /// `dest` written: defined by a whole write, and by a conditional one or a
+    /// half's only where it already was; `within` where what is written covers
+    /// no sample its lane does not.
     fn write(&mut self, dest: Dest, whole: bool, within: bool) {
         self.covers.write(dest, whole, within);
         match dest {
@@ -275,22 +275,15 @@ fn returned(config: u32, data: u8, quads: bool) -> Option<u8> {
     if config & ACCESS_PAST != ACCESS_PAST {
         return None;
     }
-    let (op, ty) = (ACCESS_OP.get(config), ACCESS_TYPE.get(config));
-    let words = match ty {
-        7 => Some(1),
-        2 => Some(2),
-        3 => Some(3),
-        4 => Some(4),
-        _ => None,
-    };
-    let back = match (op, data) {
-        (15, 0) => words,
+    let ty = AccessType::of(ACCESS_TYPE.get(config))?;
+    let back = match (ACCESS_OP.get(config), data) {
+        (15, 0) => ty.words(),
         // A store's data is as many words as its type, no more and no fewer.
-        (15, _) if Some(data) == words => Some(0),
-        (0 | 2 | 4..=10, 1) if ty == 7 => Some(1),
-        (3, 2) if ty == 2 => Some(1),
-        _ => None,
-    }?;
+        (15, _) if data == ty.words() => 0,
+        (0 | 2 | 4..=10, 1) if ty == AccessType::Word => 1,
+        (3, 2) if ty == AccessType::Pair => 1,
+        _ => return None,
+    };
     let per_lane = ACCESS_PER_LANE.get(config) != 0;
     let asked = if quads {
         !per_lane || back == 0
@@ -540,17 +533,17 @@ impl Walk<'_> {
         let conds = flags.map_or((Cond::Always, Cond::Always), |f| (f.add_cond, f.mul_cond));
         let within = coverage(s, alu, ip)?;
         let written = [
-            (alu.add.dest, conds.0, within.0),
-            (alu.mul.dest, conds.1, within.1),
+            (alu.add.dest, conds.0, alu.add.pack, within.0),
+            (alu.mul.dest, conds.1, alu.mul.pack, within.1),
         ];
-        for (dest, cond, within) in written {
+        for (dest, cond, pack, within) in written {
             let Some(dest) = dest else {
                 continue;
             };
             if s.landing && dest == Dest::Magic(Magic::R5) {
                 return Err(Refusal::Sequence(ip));
             }
-            s.write(dest, cond == Cond::Always, within);
+            s.write(dest, cond == Cond::Always && pack == Pack::None, within);
             if let Dest::Magic(magic) = dest {
                 if writes_tile(magic) {
                     let by = if alu.add.op == AddOp::VfPack && alu.add.dest == Some(dest) {

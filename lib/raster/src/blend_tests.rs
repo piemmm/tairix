@@ -137,6 +137,42 @@ fn every_operation_combines_as_it_says_and_the_extremes_are_unscaled() {
     ));
 }
 
+/// What is no number is the one quiet `NaN`, whichever operand held one and
+/// whatever its bits, or where the equation makes it of two infinities.
+#[test]
+fn what_is_no_number_is_one_nan() {
+    let odd = f32::from_bits(0xffc0_1234);
+    let infinite = [f32::INFINITY; 4];
+    for op in BlendOp::ALL {
+        let blend = equation(BlendFactor::One, BlendFactor::One, op);
+        let apart = if op == BlendOp::Add {
+            [f32::NEG_INFINITY; 4]
+        } else {
+            infinite
+        };
+        let extreme = matches!(op, BlendOp::Min | BlendOp::Max);
+        for (source, destination) in [([odd; 4], [odd; 4]), ([odd; 4], [1.0; 4])]
+            .into_iter()
+            .chain((!extreme).then_some(([1.0; 4], [odd; 4])))
+            .chain((!extreme).then_some((infinite, apart)))
+        {
+            let left = blend.apply(
+                BlendRange::Unbounded,
+                BlendInputs {
+                    source,
+                    destination,
+                    ..INPUTS
+                },
+            );
+            assert_eq!(
+                left.map(f32::to_bits),
+                [f32::NAN.to_bits(); 4],
+                "{op:?} of {source:?} and {destination:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_operation_is_listed_once() {
     for (at, op) in BlendOp::ALL.into_iter().enumerate() {

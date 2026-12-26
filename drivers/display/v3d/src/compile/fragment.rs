@@ -11,13 +11,13 @@ use tairix_shaderir::ir::{
     Atomic, Block, Carries, Derivative, Fixed, ImageOp, Inst, Num, Order, Port, Reg, Root, Shader,
     Term,
 };
-use tairix_spirv::{EntryPoint, Interpolation, InterpolationSampling};
+use tairix_spirv::{Component, EntryPoint, Interpolation, InterpolationSampling};
 
 use super::blend::{opening, Blending, ALPHA, MAX_BLENDED};
 use super::image::implicit;
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::math::MAGNITUDE;
-use super::select::{Held, Sel};
+use super::select::{narrow, Held, Sel};
 use super::{imm, push, Refusal, Unsupported};
 use crate::cl::MAX_TARGETS;
 use crate::program::{
@@ -105,8 +105,8 @@ fn varyings(shader: &Shader, point: &EntryPoint) -> Result<Vec<Varying>, Refusal
                 .iter()
                 .find(|input| input.holds(location, component))
                 .ok_or(Refusal::Malformed)?;
-            if input.width != 32 {
-                return Err(Refusal::Unsupported(Unsupported::Half));
+            if input.width > 32 {
+                return Err(Refusal::Unsupported(Unsupported::Wide));
             }
             let centroid = match input.sampling {
                 InterpolationSampling::Centre => false,
@@ -164,12 +164,13 @@ fn reads_quads(shader: &Shader) -> bool {
 /// What a fragment stage's varyings and payload gave, until each input is
 /// fed: the W at each pixel's centre and its depth, where they were taken, how
 /// far across its point's square it lies and how far up, where it is on one,
-/// and each varying whose word is held in scratch.
+/// and each varying whose word is held in scratch or is a half, and whether it
+/// is.
 pub(super) struct Entered {
     centre: Option<Src>,
     depth: Option<Src>,
     place: Option<[Src; 2]>,
-    stored: Vec<(Held, Src)>,
+    stored: Vec<(Held, Src, bool)>,
 }
 
 impl Sel<'_> {
@@ -213,7 +214,7 @@ impl Sel<'_> {
         for word in shader.inputs.iter().filter(located).flat_map(words) {
             let varying = loads.next().ok_or(Refusal::Malformed)?;
             let w = if varying.centroid { centroid } else { centre };
-            self.vary(word, varying.interpolation, w, &mut stored)?;
+            self.vary(word, *varying, w, &mut stored)?;
         }
         Ok(Entered {
             centre,
@@ -223,21 +224,26 @@ impl Sel<'_> {
         })
     }
 
-    /// The next component of a varying into the private word `word`, or listed
-    /// in `stored` where that is held in scratch.
+    /// The next component, `varying`, into the private word `word`, or listed in
+    /// `stored` where that is held in scratch or a half, which it is rounded to
+    /// once every one is loaded.
     fn vary(
         &mut self,
         word: u32,
-        how: Interpolation,
+        varying: Varying,
         w: Option<Src>,
-        stored: &mut Vec<(Held, Src)>,
+        stored: &mut Vec<(Held, Src, bool)>,
     ) -> Result<(), Refusal> {
+        let how = varying.interpolation;
+        let inputs = self.point.inputs();
+        let held = narrow(inputs, varying.location, varying.component.into());
+        let half = held == Some(Component::Float);
         match *self.private.get(word as usize).ok_or(Refusal::Malformed)? {
-            Held::Temp(into) => self.interpolated(into, how, w).map(drop),
-            held @ Held::Scratch(_) => {
+            Held::Temp(into) if !half => self.interpolated(into, how, w).map(drop),
+            held => {
                 let into = self.temp()?;
                 let value = self.interpolated(into, how, w)?;
-                push(stored, (held, value))
+                push(stored, (held, value, half))
             }
         }
     }
@@ -268,7 +274,12 @@ impl Sel<'_> {
         setting: &FragmentSetting,
         entered: Entered,
     ) -> Result<(), Refusal> {
-        for (held, value) in entered.stored {
+        for (held, value, half) in entered.stored {
+            let value = if half {
+                self.rounded(Num::F16, value)?
+            } else {
+                value
+            };
             self.give(held, value)?;
         }
         let zero = Src::Imm(imm(0)?);
@@ -347,10 +358,9 @@ impl Sel<'_> {
         dst: Reg,
         a: Reg,
     ) -> Result<(), Refusal> {
-        match num {
-            Num::F32 => {}
-            Num::F16 => return Err(Refusal::Unsupported(Unsupported::Half)),
-            _ => return Err(Refusal::Malformed),
+        // The validator admits them of singles alone.
+        if num != Num::F32 {
+            return Err(Refusal::Malformed);
         }
         for c in 0..count {
             let x = self.src(a, c)?;
@@ -377,9 +387,9 @@ impl Sel<'_> {
     fn narrow(&mut self, setting: &FragmentSetting) -> Result<(), Refusal> {
         let mask = self.left_fixed(Fixed::SampleMask)?.first().copied();
         let zero = Src::Imm(imm(0)?);
+        let channel = u32::try_from(ALPHA).map_err(|_| Refusal::Malformed)?;
         let alpha = if setting.alpha_to_coverage {
-            let alpha = u32::try_from(ALPHA).map_err(|_| Refusal::Malformed)?;
-            Some(self.left_at(0, alpha)?.unwrap_or(zero))
+            Some(self.left_at(0, channel)?.unwrap_or(zero))
         } else {
             None
         };
@@ -390,6 +400,7 @@ impl Sel<'_> {
         // So many of the lowest samples as the alpha's share of them.
         let share = match alpha {
             Some(alpha) => {
+                let alpha = self.widened(alpha, 0, channel)?;
                 let samples = if setting.multisample { 4.0 } else { 1.0 };
                 let count = self.norm_component(alpha, false, samples)?;
                 let above = self.add(AddOp::Shl, Src::Imm(imm(-1)?), count)?;
@@ -467,6 +478,11 @@ impl Sel<'_> {
         self.flush()?;
         let mut blends = ArrayVec::<Blending, MAX_TARGETS>::new();
         for (write, values) in &mut writes {
+            if let TileAccess::Colour { target, .. } = *write {
+                for (channel, value) in (0u32..).zip(values.iter_mut()) {
+                    *value = self.widened(*value, target.into(), channel)?;
+                }
+            }
             if let TileAccess::Colour {
                 pixel: Pixel::Blended(own),
                 ..
@@ -496,6 +512,16 @@ impl Sel<'_> {
             self.tile_write(*write, values)?;
         }
         Ok(())
+    }
+
+    /// `value`, component `component` of the output at `location`, as the tile
+    /// buffer takes it: a half's single, and a 16-bit integer's word.
+    fn widened(&mut self, value: Src, location: u32, component: u32) -> Result<Src, Refusal> {
+        match narrow(self.point.outputs(), location, component) {
+            Some(Component::Float) => self.single_of(Num::F16, value),
+            Some(Component::Sint) => self.extend(value),
+            Some(Component::Uint) | None => Ok(value),
+        }
     }
 
     /// Each part of `values`, what `write` writes, held where the instruction

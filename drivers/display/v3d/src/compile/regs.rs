@@ -635,6 +635,7 @@ pub(super) fn allocate(
         mut blocks,
         mut temps,
         mut scratch_slots,
+        scratch: mut spill_base,
         mut switches,
         exec,
         records,
@@ -656,7 +657,6 @@ pub(super) fn allocate(
             }
         }
     }
-    let mut spill_base: Option<u32> = None;
     for _ in 0..MAX_ROUNDS {
         let shape = Shape::of(&blocks)?;
         let lost = SwitchLost::of(&blocks, exec)?;
@@ -697,7 +697,7 @@ pub(super) fn allocate(
                         base
                     } else {
                         let base = new_temp(&mut temps, TempInfo::default())?;
-                        place_spill_base(&mut blocks, &mut temps, base)?;
+                        place_scratch_base(&mut blocks, &mut temps, base)?;
                         spill_base = Some(base);
                         moved = true;
                         base
@@ -961,6 +961,15 @@ fn activity(blocks: &[MBlock], exec: Option<u32>) -> Result<(Vec<bool>, Vec<bool
     Ok((before, at_end))
 }
 
+/// Whether the instruction at `at` writes part of the word the one before it
+/// wrote: the two make one value, which spill code never parts.
+fn completes(insts: &[MInst], at: usize) -> bool {
+    let started = at.checked_sub(1).and_then(|before| insts.get(before)?.dst);
+    insts.get(at).is_some_and(|inst| {
+        inst.writes_partly() && inst.dst == started && started.and_then(temp_of).is_some()
+    })
+}
+
 /// Whether each temporary can be spilled: no use inside a window reached by
 /// a definition inside it, and none of its spill code — a fill before each
 /// use or the window holding it, a store after each definition or its window
@@ -978,11 +987,13 @@ fn spillable(
     let mut pos = 0u32;
     for (k, block) in blocks.iter().enumerate() {
         let end = pos + u32::try_from(block.insts.len()).map_err(|_| Refusal::Budget)?;
-        for inst in &block.insts {
+        for (at, inst) in block.insts.iter().enumerate() {
             let window = shape.window(pos);
             let fill_lost = lost.at(shape.fill_before(pos), end, k) == Lost::Held;
             let partial = inst.dst.filter(|_| inst.writes_partly());
-            for t in inst.reads().chain(partial).filter_map(temp_of) {
+            let held = partial.filter(|_| completes(&block.insts, at));
+            let filled = inst.reads().chain(partial).filter(|&loc| Some(loc) != held);
+            for t in filled.filter_map(temp_of) {
                 let def_inside = window.is_some_and(|(start, _)| {
                     last_def
                         .get(t as usize)
@@ -996,7 +1007,8 @@ fn spillable(
             }
             if let Some(t) = inst.dst.and_then(temp_of) {
                 *last_def.get_mut(t as usize).ok_or(Refusal::Malformed)? = Some(pos);
-                if lost.at(shape.store_after(pos) + 1, end, k) == Lost::Held {
+                let stored = !completes(&block.insts, at + 1);
+                if stored && lost.at(shape.store_after(pos) + 1, end, k) == Lost::Held {
                     *ok.get_mut(t as usize).ok_or(Refusal::Malformed)? = false;
                 }
             }
@@ -1058,8 +1070,10 @@ fn reload(
     Ok(())
 }
 
-/// The spill base — the lane's scratch — computed at the program's start.
-fn place_spill_base(
+/// Each lane's scratch — its thread's, then its lane's word in a slot — worked
+/// out into `base` at the program's start, before anything that may be spilled
+/// there.
+pub(super) fn place_scratch_base(
     blocks: &mut [MBlock],
     temps: &mut Vec<TempInfo>,
     base: u32,
@@ -1146,9 +1160,10 @@ struct Scratch {
 
 /// Each of `victims` spilled to its own slot from `first_slot` on: stored
 /// after each definition, or after the window holding it, and loaded into a
-/// fresh temporary before each use, or before the window holding it. A
-/// block's spill code is placed by position, then laid with it in one pass,
-/// each lane's activity pushed again after it where flag A held it.
+/// fresh temporary before each use, or before the window holding it; one its
+/// definition's next instruction completes is kept between them. A block's
+/// spill code is placed by position, then laid with it in one pass, each
+/// lane's activity pushed again after it where flag A held it.
 #[expect(
     clippy::too_many_lines,
     reason = "one pass placing a block's spill code and one laying it"
@@ -1185,13 +1200,19 @@ fn spill_to(
         let mut kept: Vec<MInst> = Vec::new();
         kept.try_reserve(insts.len())
             .map_err(|_| Refusal::OutOfMemory)?;
-        for mut inst in insts {
+        // The spilled value the last instruction started and this one
+        // completes, and what stands in for it.
+        let mut started: Option<(u32, u32)> = None;
+        for (index, mut inst) in insts.iter().copied().enumerate() {
             let here = pos;
             pos = pos.checked_add(1).ok_or(Refusal::Budget)?;
             let local = |at: u32| at.checked_sub(block_start).ok_or(Refusal::Malformed);
             let kept_dst = inst.dst.filter(|_| inst.writes_partly());
             // Each spilled value it reads, filled once into a fresh temporary.
             let mut fills: ArrayVec<(u32, u32), 3> = ArrayVec::new();
+            if let Some(kept) = started.take() {
+                fills.try_push(kept).map_err(|_| Refusal::Malformed)?;
+            }
             for loc in inst.reads().chain(kept_dst) {
                 let Some((t, at)) = temp_of(loc).and_then(|t| offset(t).map(|at| (t, at))) else {
                     continue;
@@ -1231,14 +1252,18 @@ fn spill_to(
                         .ok_or(Refusal::Malformed)?
                         .rf_only |= rf_only;
                     inst.dst = Some(Loc::Temp(fresh));
-                    let from = code.len();
-                    for piece in store_code(temps, scratch, at, fresh)? {
-                        push(&mut code, piece)?;
+                    if completes(&insts, index + 1) {
+                        started = Some((t, fresh));
+                    } else {
+                        let from = code.len();
+                        for piece in store_code(temps, scratch, at, fresh)? {
+                            push(&mut code, piece)?;
+                        }
+                        push(
+                            &mut placed,
+                            (local(shape.store_after(here))?, true, from, code.len()),
+                        )?;
                     }
-                    push(
-                        &mut placed,
-                        (local(shape.store_after(here))?, true, from, code.len()),
-                    )?;
                 }
             }
             push(&mut kept, inst)?;

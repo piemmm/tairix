@@ -499,6 +499,52 @@ pub(crate) const ACCESS_OP: Field<4, u32> = Field::new(3);
 pub(crate) const ACCESS_PER_LANE: Field<1, u32> = Field::new(7);
 pub(crate) const ACCESS_PAST: u32 = 0xffff_ff00;
 
+/// What a general access moves of a lane, each by its code in
+/// [`ACCESS_TYPE`] (Mesa's `GENERAL_TMU_LOOKUP_TYPE`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum AccessType {
+    /// Two words.
+    Pair = 2,
+    /// Three.
+    Three = 3,
+    /// Four.
+    Four = 4,
+    /// Two bytes, a word's low half, its high half clear once loaded.
+    Half = 6,
+    /// A word.
+    Word = 7,
+}
+
+impl AccessType {
+    /// Its code.
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// The type `code` names, of those there are.
+    pub(crate) const fn of(code: u32) -> Option<Self> {
+        Some(match code {
+            2 => Self::Pair,
+            3 => Self::Three,
+            4 => Self::Four,
+            6 => Self::Half,
+            7 => Self::Word,
+            _ => return None,
+        })
+    }
+
+    /// The words it takes of a lane, or gives one.
+    pub(crate) const fn words(self) -> u8 {
+        match self {
+            Self::Half | Self::Word => 1,
+            Self::Pair => 2,
+            Self::Three => 3,
+            Self::Four => 4,
+        }
+    }
+}
+
 /// A lookup's first configuration word's mask of the channels it returns,
 /// below its texture state's address (Mesa's `V3D_TMU_CONFIG_P0`).
 pub(crate) const P0_RETURNED: Field<4, u32> = Field::new(0);

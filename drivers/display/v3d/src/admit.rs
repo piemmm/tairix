@@ -252,12 +252,7 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
             AddOp::FMin | AddOp::FMax => rules.reads_tile,
             _ => matches!(
                 op,
-                AddOp::Msf
-                    | AddOp::SetMsf
-                    | AddOp::Revf
-                    | AddOp::FxCd
-                    | AddOp::FyCd
-                    | AddOp::VfPack
+                AddOp::Msf | AddOp::SetMsf | AddOp::Revf | AddOp::FxCd | AddOp::FyCd
             ),
         },
     };
@@ -283,6 +278,7 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
                 | AddOp::Not
                 | AddOp::Neg
                 | AddOp::FCmp
+                | AddOp::VfPack
                 | AddOp::FRound
                 | AddOp::FToIn
                 | AddOp::FTrunc
@@ -473,19 +469,23 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     if !known.contains(alu.signals) {
         return Err(Refusal::Operation(ip));
     }
-    for pack in [alu.add.pack, alu.mul.pack] {
-        if pack != Pack::None {
+    // A half goes into the low half of a register or an accumulator, which
+    // keeps its high half: neither a peripheral nor nothing has one.
+    for (pack, dest) in [(alu.add.pack, alu.add.dest), (alu.mul.pack, alu.mul.dest)] {
+        let kept = match dest {
+            Some(Dest::Reg(_)) => true,
+            Some(Dest::Magic(magic)) => magic_acc(magic).is_some(),
+            None => false,
+        };
+        if pack != Pack::None && (pack != Pack::L || !kept) {
             return Err(Refusal::Operation(ip));
         }
     }
     let inputs = [alu.add.a, alu.add.b, alu.mul.a, alu.mul.b];
     for input in inputs.into_iter().flatten() {
         let unpack_ok = match input.unpack {
-            Unpack::None => true,
-            Unpack::L | Unpack::H | Unpack::Abs => {
-                alu.mul.op == MulOp::FMov && (alu.mul.a == Some(input))
-            }
-            _ => false,
+            Unpack::None | Unpack::L | Unpack::H => true,
+            Unpack::Abs | Unpack::Ff | Unpack::Ll | Unpack::Hh | Unpack::Swp => false,
         };
         if !unpack_ok {
             return Err(Refusal::Operation(ip));
@@ -580,7 +580,8 @@ fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
 }
 
 /// The conditions and flag writes of an instruction: none the compiler does
-/// not use, and a flag taken only from an operation that defines it.
+/// not use, and a flag taken only from an operation that defines it, its result
+/// whole.
 fn check_flags(alu: &Alu, flags: Flags, ip: usize) -> Result<(), Refusal> {
     use crate::qpu::Push;
     for cond in [flags.add_cond, flags.mul_cond] {
@@ -608,8 +609,8 @@ fn check_flags(alu: &Alu, flags: Flags, ip: usize) -> Result<(), Refusal> {
     }
     let add_kind = flag_kind(flags.add_push, flags.add_update);
     let mul_kind = flag_kind(flags.mul_push, flags.mul_update);
-    if add_kind.is_some_and(|kind| !add_flags(alu.add.op, kind))
-        || mul_kind.is_some_and(|kind| !mul_flags(alu.mul.op, kind))
+    if add_kind.is_some_and(|kind| !add_flags(alu.add.op, kind) || alu.add.pack != Pack::None)
+        || mul_kind.is_some_and(|kind| !mul_flags(alu.mul.op, kind) || alu.mul.pack != Pack::None)
     {
         return Err(Refusal::Operation(ip));
     }

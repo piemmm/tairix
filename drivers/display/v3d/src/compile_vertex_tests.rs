@@ -34,12 +34,59 @@ const SIDE: u32 = LANES;
 const ATTRIBUTES: u32 = 0x1000;
 const ZEROS: u32 = 0x100;
 
-/// The SPIR-V type a component's attribute of four is.
-const fn vector(component: Component) -> &'static str {
-    match component {
-        Component::Float => "%v4float",
-        Component::Uint => "%v4uint",
-        Component::Sint => "%v4int",
+/// How many bits each value a stage is given and gives has.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Width {
+    Thirty2,
+    Sixteen,
+}
+
+impl Width {
+    /// The name of four of a component's.
+    const fn four(self, component: Component) -> &'static str {
+        match (self, component) {
+            (Self::Thirty2, Component::Float) => "v4float",
+            (Self::Thirty2, Component::Uint) => "v4uint",
+            (Self::Thirty2, Component::Sint) => "v4int",
+            (Self::Sixteen, Component::Float) => "v4half",
+            (Self::Sixteen, Component::Uint) => "v4ushort",
+            (Self::Sixteen, Component::Sint) => "v4short",
+        }
+    }
+
+    /// What a module of them declares past `Shader`, and past [`TYPES`].
+    const fn declared(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Thirty2 => ("", ""),
+            Self::Sixteen => (
+                "OpCapability StorageInputOutput16\n",
+                "%half = OpTypeFloat 16
+%ushort = OpTypeInt 16 0
+%short = OpTypeInt 16 1
+%v4half = OpTypeVector %half 4
+%v4ushort = OpTypeVector %ushort 4
+%v4short = OpTypeVector %short 4
+%i_v4half = OpTypePointer Input %v4half
+%i_v4ushort = OpTypePointer Input %v4ushort
+%i_v4short = OpTypePointer Input %v4short
+%o_v4half = OpTypePointer Output %v4half
+%o_v4ushort = OpTypePointer Output %v4ushort
+%o_v4short = OpTypePointer Output %v4short
+",
+            ),
+        }
+    }
+
+    /// The word a row gives of `component` as the 32 bits it is: an integer of
+    /// 16 lies in its low half, the high one clear.
+    fn given(self, component: Component, row: u32) -> u32 {
+        if (self, component) != (Self::Sixteen, Component::Sint) {
+            return row;
+        }
+        let [low, high, 0, 0] = row.to_le_bytes() else {
+            panic!("{row:#x} is no 16-bit integer's word");
+        };
+        i32::from(i16::from_le_bytes([low, high])).cast_unsigned()
     }
 }
 
@@ -63,11 +110,12 @@ const TYPES: &str = "%void = OpTypeVoid
 
 /// A vertex stage passing an attribute of four of each of `kinds` at its own
 /// location through to its output there, its place that of its pixel.
-fn passing(kinds: &[Component]) -> String {
+fn passing(kinds: &[Component], width: Width) -> String {
+    let (capability, types) = width.declared();
     let (mut interface, mut marks, mut decls, mut body) =
         (String::new(), String::new(), String::new(), String::new());
     for (k, kind) in kinds.iter().enumerate() {
-        let kind = vector(*kind).trim_start_matches('%');
+        let kind = width.four(*kind);
         let _ = write!(interface, " %in{k} %out{k}");
         let _ = writeln!(
             marks,
@@ -88,13 +136,13 @@ OpStore %out{k} %value{k}"
     }
     format!(
         r#"OpCapability Shader
-OpMemoryModel Logical GLSL450
+{capability}OpMemoryModel Logical GLSL450
 OpEntryPoint Vertex %main "main" %vertex %instance %position %size{interface}
 OpDecorate %vertex BuiltIn VertexIndex
 OpDecorate %instance BuiltIn InstanceIndex
 OpDecorate %position BuiltIn Position
 OpDecorate %size BuiltIn PointSize
-{marks}{TYPES}%vertex = OpVariable %i_int Input
+{marks}{TYPES}{types}%vertex = OpVariable %i_int Input
 %instance = OpVariable %i_int Input
 %position = OpVariable %o_v4float Output
 %size = OpVariable %o_float Output
@@ -126,11 +174,12 @@ OpFunctionEnd
 
 /// The fragment stage writing each flat input of four of `kinds` to the
 /// target at its location.
-fn writing(kinds: &[Component]) -> String {
+fn writing(kinds: &[Component], width: Width) -> String {
+    let (capability, types) = width.declared();
     let (mut interface, mut marks, mut decls, mut body) =
         (String::new(), String::new(), String::new(), String::new());
     for (k, kind) in kinds.iter().enumerate() {
-        let kind = vector(*kind).trim_start_matches('%');
+        let kind = width.four(*kind);
         let _ = write!(interface, " %in{k} %out{k}");
         let _ = writeln!(
             marks,
@@ -151,10 +200,10 @@ OpStore %out{k} %value{k}"
     }
     format!(
         r#"OpCapability Shader
-OpMemoryModel Logical GLSL450
+{capability}OpMemoryModel Logical GLSL450
 OpEntryPoint Fragment %main "main"{interface}
 OpExecutionMode %main OriginUpperLeft
-{marks}{TYPES}{decls}%main = OpFunction %void None %fn
+{marks}{TYPES}{types}{decls}%main = OpFunction %void None %fn
 %entry = OpLabel
 {body}OpReturn
 OpFunctionEnd
@@ -275,17 +324,21 @@ fn count(value: usize) -> u32 {
 }
 
 /// Whether a channel of `format` fetched as `got` is `want`: the same, or both
-/// no number, or for a share of the most its code holds the single beside it,
-/// as the V3D multiplies where the software device divides — but its ends
-/// exactly.
-fn alike(format: Format, got: u32, want: u32) -> bool {
+/// no number, or for a share of the most its code holds the value of its
+/// `width` beside it, as the V3D multiplies where the software device divides —
+/// but its ends exactly.
+fn alike((format, width): (Format, Width), got: u32, want: u32) -> bool {
     if got == want || format.component() != Component::Float {
         return got == want;
     }
     let [g, w] = [got, want].map(f32::from_bits);
     let shares = format!("{format:?}").contains("norm");
     let end = w.to_bits().trailing_zeros() >= 23;
-    (g.is_nan() && w.is_nan()) || (shares && !end && got.abs_diff(want) == 1)
+    let beside = match width {
+        Width::Thirty2 => 1,
+        Width::Sixteen => 1 << 13,
+    };
+    (g.is_nan() && w.is_nan()) || (shares && !end && got.abs_diff(want) == beside)
 }
 
 /// What the software device's vertices are given of `sources`, of components
@@ -293,7 +346,7 @@ fn alike(format: Format, got: u32, want: u32) -> bool {
 /// pixel.
 fn given_by_software(
     sources: &[Source],
-    kinds: &[Component],
+    (kinds, width): (&[Component], Width),
     (vertex_base, instance_base): (u32, u32),
 ) -> Vec<Vec<[u32; 4]>> {
     let attributes: Vec<[VertexAttribute; 1]> = (0..)
@@ -337,8 +390,8 @@ fn given_by_software(
         .flat_map(|v| vertex_base.wrapping_add(v).to_le_bytes())
         .collect();
     let draw = SceneDraw {
-        vertex: admitted_text(&passing(kinds)),
-        fragment: Some(admitted_text(&writing(kinds))),
+        vertex: admitted_text(&passing(kinds, width)),
+        fragment: Some(admitted_text(&writing(kinds, width))),
         push: &[],
         given: &[],
         buffers: &buffers,
@@ -364,14 +417,14 @@ fn given_by_software(
 }
 
 /// `sources` fetched for sixteen vertices of sixteen instances, numbered from
-/// `bases`, and passed through: each held to what the software device's
-/// vertices are given.
-fn fetched_alike(sources: &[Source], bases: (u32, u32)) {
+/// `bases`, and passed through as values of `width`: each held to what the
+/// software device's vertices are given.
+fn fetched_alike(sources: &[Source], bases: (u32, u32), width: Width) {
     let kinds: Vec<Component> = sources
         .iter()
         .map(|source| source.format.component())
         .collect();
-    let text = passing(&kinds);
+    let text = passing(&kinds, width);
     let varyings: Vec<(u32, u8)> = (0..count(sources.len()))
         .flat_map(|location| (0..4).map(move |component| (location, component)))
         .collect();
@@ -386,7 +439,7 @@ fn fetched_alike(sources: &[Source], bases: (u32, u32)) {
     let program = compiled(&text, &setting);
     let (mut memory, supply) = supplied(sources, bases);
 
-    let software = given_by_software(sources, &kinds, bases);
+    let software = given_by_software(sources, (&kinds, width), bases);
     let counted: Vec<u32> = (0..SIDE).collect();
     for instance in 0..SIDE {
         let given = rows(
@@ -403,10 +456,11 @@ fn fetched_alike(sources: &[Source], bases: (u32, u32)) {
             for (k, (source, software)) in sources.iter().zip(&software).enumerate() {
                 for (c, &want) in software[pixel].iter().enumerate() {
                     // The points' size lies before the varyings.
-                    let got = given[SHADED_ROWS as usize + 1 + 4 * k + c][lane];
+                    let row = given[SHADED_ROWS as usize + 1 + 4 * k + c][lane];
+                    let got = width.given(kinds[k], row);
                     assert!(
-                        alike(source.format, got, want),
-                        "{:?} every {} bytes from {}, vertex {vertex} of instance {instance}, channel {c}: {got:#x}, not {want:#x}",
+                        alike((source.format, width), got, want),
+                        "{:?} as {width:?} every {} bytes from {}, vertex {vertex} of instance {instance}, channel {c}: {got:#x}, not {want:#x}",
                         source.format,
                         source.stride,
                         source.offset,
@@ -424,10 +478,10 @@ fn bytes(len: usize, seed: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Every format a vertex is read through, its elements starting on whole
-/// words and wherever its channels' alignment lets them, its codes of every
-/// kind: all ones, all noughts, the least and most of each sign and the rest
-/// between.
+/// Every format a vertex is read through into 32 bits and into 16, its elements
+/// starting on whole words and wherever its channels' alignment lets them, its
+/// codes of every kind: all ones, all noughts, the least and most of each sign
+/// and the rest between.
 #[test]
 fn every_format_is_fetched_as_the_software_device_fetches_it() {
     let mut read = 0;
@@ -460,17 +514,17 @@ fn every_format_is_fetched_as_the_software_device_fetches_it() {
                     *byte = if top { high } else { low };
                 }
             }
-            fetched_alike(
-                &[Source {
-                    format,
-                    stride,
-                    instanced: false,
-                    start,
-                    offset,
-                    bytes,
-                }],
-                (0, 0),
-            );
+            let source = Source {
+                format,
+                stride,
+                instanced: false,
+                start,
+                offset,
+                bytes,
+            };
+            for width in [Width::Thirty2, Width::Sixteen] {
+                fetched_alike(core::slice::from_ref(&source), (0, 0), width);
+            }
         }
     }
     assert_eq!(read, 39, "each storage format's");
@@ -497,7 +551,7 @@ fn attributes_step_and_end_where_their_buffers_do() {
         source(Format::Rgb10A2Unorm, 12, false, 12 * 5 + 3, 9),
     ];
     for bases in [(0, 0), (3, 9), (u32::MAX - 7, 30)] {
-        fetched_alike(&sources, bases);
+        fetched_alike(&sources, bases, Width::Thirty2);
     }
     // Buffers holding no whole element give every vertex zeros, whether the
     // number they are read by is held to nought or their stride is.
@@ -505,7 +559,7 @@ fn attributes_step_and_end_where_their_buffers_do() {
         source(Format::Rgba32Uint, 16, false, 15, 1),
         source(Format::Rg8Unorm, 0, true, 1, 1),
     ];
-    fetched_alike(&none, (0, 0));
+    fetched_alike(&none, (0, 0), Width::Thirty2);
 }
 
 /// Sixteen attributes passed whole are the most varyings a vertex gives, some
@@ -533,7 +587,7 @@ fn the_most_attributes_give_the_most_varyings() {
         points: false,
         gives: Gives::Shaded(varyings),
     };
-    let program = compiled(&passing(&kinds), &setting);
+    let program = compiled(&passing(&kinds, Width::Thirty2), &setting);
     assert_eq!(setting.rows(), SHADED_ROWS + 64);
     assert_eq!(form(&program).sectors(setting.rows()), 9);
     let (mut memory, supply) = supplied(&sources, (0, 0));
@@ -545,7 +599,7 @@ fn the_most_attributes_give_the_most_varyings() {
             gives: Gives::Shaded((0..4).map(|component| (location, component)).collect()),
             ..setting.clone()
         };
-        let program = compiled(&passing(&kinds), &one);
+        let program = compiled(&passing(&kinds, Width::Thirty2), &one);
         let alone = rows(&program, &one, (&mut memory, &supply), (&counted, 2));
         for c in 0..4 {
             let row = (SHADED_ROWS + 4 * location) as usize + c;
@@ -562,7 +616,10 @@ fn the_most_attributes_give_the_most_varyings() {
         ..setting
     };
     assert_eq!(
-        try_compiled_for(&admitted_text(&passing(&kinds)), &Setting::Vertex(refused)),
+        try_compiled_for(
+            &admitted_text(&passing(&kinds, Width::Thirty2)),
+            &Setting::Vertex(refused)
+        ),
         Err(Refusal::Budget)
     );
 }
@@ -768,7 +825,7 @@ fn a_batch_part_full_gives_its_vertices() {
         points: false,
         gives: Gives::Shaded((0..4).map(|component| (0, component)).collect()),
     };
-    let program = compiled(&passing(&[Component::Uint]), &setting);
+    let program = compiled(&passing(&[Component::Uint], Width::Thirty2), &setting);
     let sources = [source.clone()];
     let (mut memory, supply) = supplied(&sources, (0, 0));
     let given = rows(&program, &setting, (&mut memory, &supply), (&[9, 2, 4], 0));

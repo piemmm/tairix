@@ -9,10 +9,13 @@
 //! stage, a storage buffer `out` at binding 0, read and written, each
 //! invocation's [`OWN_WORDS`] its number times that many on. A compute stage
 //! has 64 words of workgroup memory beside them, and each of a draw's what
-//! [`Stage`] says. A module's accesses reach past each object's end as often
-//! as not, and it stores words a quarter of a gibibyte into `out`, so a device
-//! that does not hold an access to what its pointer reaches is caught writing
-//! elsewhere.
+//! [`Stage`] says. A module of 16-bit scalars reaches `in`, `out` and the push
+//! constants as words and, past `WORDS_BEFORE_HALVES` of them, as those, each
+//! invocation's own of `out` a word of two, and half of them give and take some
+//! of what [`Stage`] says so. A module's accesses reach past each
+//! object's end as often as not, and it stores words a quarter of a gibibyte
+//! into `out`, so a device that does not hold an access to what its pointer
+//! reaches is caught writing elsewhere.
 
 use std::fmt::Write as _;
 use std::string::String;
@@ -22,6 +25,10 @@ use crate::Prng;
 
 /// The words each invocation owns, one per kind of value it ends with.
 pub const OWN_WORDS: u32 = 6;
+
+/// The words `out` and `in` begin with in a module of 16-bit scalars, which
+/// follow them: more than its invocations own of `out`, 340 of them at most.
+const WORDS_BEFORE_HALVES: [u32; 2] = [2048, 128];
 
 /// The pixels, or the vertices and instances, along each side of the square a
 /// draw's invocations are numbered over, row by row.
@@ -34,14 +41,15 @@ pub enum Stage {
     Compute(u32),
     /// A draw's vertices, numbered by their instance's row and their own
     /// column. Each reads four unsigned integers at location 0 and four signed
-    /// at location 1, lies on its own pixel's centre a pixel wide, and gives
-    /// what it ends with as four unsigned integers at location 0 and two at
-    /// location 1, flat.
+    /// at location 1, of 32 bits or 16, lies on its own pixel's centre a pixel
+    /// wide, and gives what it ends with as four unsigned integers at location 0
+    /// and two at location 1, of 32 bits or 16, flat.
     Vertex,
     /// A draw's fragments, numbered by their pixel. Each reads an unsigned
-    /// integer at location 0, flat, and a float at location 1, and writes four
-    /// of what it ends with to the unsigned target at location 0: noughts
-    /// where it returns early, and nothing where it is discarded.
+    /// integer at location 0, flat, and a float at location 1, a single or a
+    /// half, and writes four of what it ends with, of 32 bits or 16, to the
+    /// unsigned target at location 0: noughts where it returns early, and
+    /// nothing where it is discarded.
     Fragment,
 }
 
@@ -51,7 +59,7 @@ pub enum Stage {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "five independent forms a module may use, each on or off"
+    reason = "six independent forms a module may use, each on or off"
 )]
 pub struct Profile {
     /// Subgroup operations.
@@ -66,6 +74,9 @@ pub struct Profile {
     pub shared_writes: bool,
     /// Stores to `out` and atomics on it, which a vertex stage makes none of.
     pub stores: bool,
+    /// 16-bit integers, in memory and between stages, and halves where floats
+    /// are: every other module.
+    pub narrow: bool,
 }
 
 impl Profile {
@@ -76,6 +87,7 @@ impl Profile {
         floats: true,
         shared_writes: true,
         stores: true,
+        narrow: true,
     };
 }
 
@@ -88,19 +100,20 @@ enum Kind {
     Bool,
     Vec4,
     Uvec2,
+    Ushort,
+    Half,
 }
 
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 8] = [
     Kind::Uint,
     Kind::Int,
     Kind::Float,
     Kind::Bool,
     Kind::Vec4,
     Kind::Uvec2,
+    Kind::Ushort,
+    Kind::Half,
 ];
-
-/// The kinds a module without floats computes.
-const EXACT_KINDS: [Kind; 4] = [Kind::Uint, Kind::Int, Kind::Bool, Kind::Uvec2];
 
 impl Kind {
     const fn ty(self) -> &'static str {
@@ -111,6 +124,8 @@ impl Kind {
             Self::Bool => "%bool",
             Self::Vec4 => "%v4float",
             Self::Uvec2 => "%v2uint",
+            Self::Ushort => "%ushort",
+            Self::Half => "%half",
         }
     }
 
@@ -122,9 +137,42 @@ impl Kind {
             Self::Bool => 3,
             Self::Vec4 => 4,
             Self::Uvec2 => 5,
+            Self::Ushort => 6,
+            Self::Half => 7,
+        }
+    }
+
+    /// Whether a module of `profile` declares it.
+    const fn is_of(self, profile: Profile) -> bool {
+        match self {
+            Self::Ushort => profile.narrow,
+            Self::Half => profile.narrow && profile.floats,
+            _ => true,
+        }
+    }
+
+    /// The kinds a module of `profile` declares.
+    fn of(profile: Profile) -> impl Iterator<Item = Self> {
+        KINDS.into_iter().filter(move |kind| kind.is_of(profile))
+    }
+
+    /// Whether a module of `profile` computes it: one without floats holds
+    /// those it starts with alone.
+    const fn is_computed(self, profile: Profile) -> bool {
+        match self {
+            Self::Float | Self::Vec4 => profile.floats,
+            _ => self.is_of(profile),
         }
     }
 }
+
+/// What a module of 16-bit integers declares, and what one of halves does.
+const NARROW_CAPABILITIES: &str = "OpCapability Int16
+OpCapability StorageBuffer16BitAccess
+OpCapability StoragePushConstant16
+";
+const HALF_CAPABILITY: &str = "OpCapability Float16\n";
+const INTERFACE_CAPABILITY: &str = "OpCapability StorageInputOutput16\n";
 
 const SUBGROUP_CAPABILITIES: &str = "OpCapability GroupNonUniform
 OpCapability GroupNonUniformVote
@@ -138,13 +186,10 @@ const HEADER: &str = r#"OpCapability Shader
 OpMemoryModel Logical GLSL450
 {entry}OpDecorate %in DescriptorSet 0
 OpDecorate %in Binding 1
-OpDecorate %block Block
-OpMemberDecorate %block 0 Offset 0
-OpDecorate %words ArrayStride 4
 OpDecorate %push_block Block
 OpMemberDecorate %push_block 0 Offset 0
 OpDecorate %push_words ArrayStride 4
-%void = OpTypeVoid
+{laid}%void = OpTypeVoid
 %fn = OpTypeFunction %void
 %bool = OpTypeBool
 %uint = OpTypeInt 32 0
@@ -168,12 +213,7 @@ OpDecorate %push_words ArrayStride 4
 %shared_sem = OpConstant %uint 264
 %true = OpConstantTrue %bool
 %false = OpConstantFalse %bool
-{constants}%words = OpTypeRuntimeArray %uint
-%block = OpTypeStruct %words
-%block_ptr = OpTypePointer StorageBuffer %block
-%word_ptr = OpTypePointer StorageBuffer %uint
-%push_words = OpTypeArray %uint %c4
-%push_block = OpTypeStruct %push_words
+{constants}{memory}%word_ptr = OpTypePointer StorageBuffer %uint
 %push_ptr = OpTypePointer PushConstant %push_block
 %push_word = OpTypePointer PushConstant %uint
 %private_t = OpTypeArray %uint %c16
@@ -182,7 +222,7 @@ OpDecorate %push_words ArrayStride 4
 %held_t = OpTypeArray %uint %c4
 %held_ptr = OpTypePointer Private %held_t
 %held_zero = OpConstantNull %held_t
-{globals}%in = OpVariable %block_ptr StorageBuffer
+{globals}%in = OpVariable %in_ptr StorageBuffer
 %push = OpVariable %push_ptr PushConstant
 %private = OpVariable %private_ptr Private
 %held = OpVariable %held_ptr Private %held_zero
@@ -206,13 +246,95 @@ OpFunctionEnd
 %entry = OpLabel
 {start}"#;
 
+/// How a module's buffers and push constants are laid out, and their types: of
+/// words, or of words and then 16-bit integers.
+struct Laid {
+    laid: &'static str,
+    memory: &'static str,
+}
+
+const WORDS: Laid = Laid {
+    laid: "OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %words ArrayStride 4
+",
+    memory: "%words = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %words
+%in_ptr = OpTypePointer StorageBuffer %block
+%out_ptr = OpTypePointer StorageBuffer %block
+%push_words = OpTypeArray %uint %c4
+%push_block = OpTypeStruct %push_words
+",
+};
+
+const NARROW: Laid = Laid {
+    laid: "OpMemberDecorate %push_block 1 Offset 8
+OpDecorate %push_shorts ArrayStride 2
+OpDecorate %out_words ArrayStride 4
+OpDecorate %in_words ArrayStride 4
+OpDecorate %shorts ArrayStride 2
+OpDecorate %out_block Block
+OpMemberDecorate %out_block 0 Offset 0
+OpMemberDecorate %out_block 1 Offset {out_shorts}
+OpDecorate %in_block Block
+OpMemberDecorate %in_block 0 Offset 0
+OpMemberDecorate %in_block 1 Offset {in_shorts}
+",
+    memory: "%ushort = OpTypeInt 16 0
+%short = OpTypeInt 16 1
+%v2ushort = OpTypeVector %ushort 2
+%v4ushort = OpTypeVector %ushort 4
+%v4short = OpTypeVector %short 4
+%s0 = OpConstant %ushort 0
+%s1 = OpConstant %ushort 1
+%s2 = OpConstant %ushort 9
+%s3 = OpConstant %ushort 32767
+%s4 = OpConstant %ushort 32768
+%s5 = OpConstant %ushort 65535
+%out_count = OpConstant %uint {out_words}
+%in_count = OpConstant %uint {in_words}
+%c2 = OpConstant %uint 2
+%shorts = OpTypeRuntimeArray %ushort
+%out_words = OpTypeArray %uint %out_count
+%in_words = OpTypeArray %uint %in_count
+%out_block = OpTypeStruct %out_words %shorts
+%in_block = OpTypeStruct %in_words %shorts
+%out_ptr = OpTypePointer StorageBuffer %out_block
+%in_ptr = OpTypePointer StorageBuffer %in_block
+%short_ptr = OpTypePointer StorageBuffer %ushort
+%push_words = OpTypeArray %uint %c2
+%push_shorts = OpTypeArray %ushort %c4
+%push_block = OpTypeStruct %push_words %push_shorts
+%push_short = OpTypePointer PushConstant %ushort
+%private_short = OpTypePointer Private %ushort
+%kept_t = OpTypeArray %ushort %c4
+%kept_ptr = OpTypePointer Private %kept_t
+%kept_zero = OpConstantNull %kept_t
+%kept = OpVariable %kept_ptr Private %kept_zero
+",
+};
+
+/// The constants of halves a module of them starts with.
+const HALVES: &str = "%half = OpTypeFloat 16
+%h0 = OpConstant %half 0.0
+%h1 = OpConstant %half -0.0
+%h2 = OpConstant %half 1.0
+%h3 = OpConstant %half -2.5
+%h4 = OpConstant %half 65504.0
+%h5 = OpConstant %half 0.333
+";
+
 /// What a stage's module declares and how it starts: its entry point and
 /// decorations, its own globals, and its body's first lines, which number the
-/// invocation `%gx`, and give `%lane` and `%wx`, its number's parts.
+/// invocation `%gx`, and give `%lane` and `%wx`, its number's parts; and the
+/// lines of the last two that read otherwise where what it gives and takes is
+/// integers of 16 bits, and halves.
 struct Declared {
     entry: &'static str,
     globals: &'static str,
     start: &'static str,
+    shorts: &'static [(&'static str, &'static str)],
+    halves: &'static [(&'static str, &'static str)],
 }
 
 const COMPUTE: Declared = Declared {
@@ -232,7 +354,7 @@ OpDecorate %out Binding 0
 %gid = OpVariable %v3_in Input
 %lid = OpVariable %uint_in Input
 %wid = OpVariable %v3_in Input
-%out = OpVariable %block_ptr StorageBuffer
+%out = OpVariable %out_ptr StorageBuffer
 %shared = OpVariable %shared_ptr Workgroup
 ",
     start: "%g = OpLoad %v3uint %gid
@@ -241,6 +363,8 @@ OpDecorate %out Binding 0
 %w = OpLoad %v3uint %wid
 %wx = OpCompositeExtract %uint %w 0
 ",
+    shorts: &[],
+    halves: &[],
 };
 
 const VERTEX: Declared = Declared {
@@ -300,6 +424,16 @@ OpStore %final1 %zero2
 %a11 = OpCompositeExtract %int %a1 1
 %a12 = OpCompositeExtract %int %a1 2
 ",
+    shorts: &[
+        ("Input %v4int\n", "Input %v4short\n"),
+        ("Output %v2uint\n", "Output %v2ushort\n"),
+        ("OpConstantNull %v2uint\n", "OpConstantNull %v2ushort\n"),
+        (
+            "%a1 = OpLoad %v4int %attr1\n",
+            "%as = OpLoad %v4short %attr1\n%a1 = OpSConvert %v4int %as\n",
+        ),
+    ],
+    halves: &[],
 };
 
 const FRAGMENT: Declared = Declared {
@@ -321,7 +455,7 @@ OpDecorate %out Binding 0
 %flat = OpVariable %uint_in Input
 %slope = OpVariable %float_in Input
 %colour = OpVariable %v4u_out Output
-%out = OpVariable %block_ptr StorageBuffer
+%out = OpVariable %out_ptr StorageBuffer
 %zero4 = OpConstantNull %v4uint
 ",
     start: "%at = OpLoad %v4float %coord
@@ -335,6 +469,17 @@ OpStore %colour %zero4
 %tint = OpLoad %uint %flat
 %rise = OpLoad %float %slope
 ",
+    shorts: &[
+        ("Output %v4uint\n", "Output %v4ushort\n"),
+        ("OpConstantNull %v4uint\n", "OpConstantNull %v4ushort\n"),
+    ],
+    halves: &[
+        ("Input %float\n", "Input %half\n"),
+        (
+            "%rise = OpLoad %float %slope\n",
+            "%risen = OpLoad %half %slope\n%rise = OpFConvert %float %risen\n",
+        ),
+    ],
 };
 
 impl Stage {
@@ -364,6 +509,33 @@ const UINT_BINARY: [&str; 11] = [
 ];
 const INT_BINARY: [&str; 6] = ["OpIAdd", "OpISub", "OpIMul", "OpSDiv", "OpSRem", "OpSMod"];
 const FLOAT_BINARY: [&str; 6] = ["OpFAdd", "OpFSub", "OpFMul", "OpFDiv", "OpFRem", "OpFMod"];
+/// The operations of 16-bit integers whose result is as wide, signed or not:
+/// each takes and gives the unsigned.
+const SHORT_BINARY: [&str; 14] = [
+    "OpIAdd",
+    "OpISub",
+    "OpIMul",
+    "OpUDiv",
+    "OpUMod",
+    "OpSDiv",
+    "OpSRem",
+    "OpSMod",
+    "OpBitwiseAnd",
+    "OpBitwiseOr",
+    "OpBitwiseXor",
+    "OpShiftLeftLogical",
+    "OpShiftRightLogical",
+    "OpShiftRightArithmetic",
+];
+const SHORT_GLSL_BINARY: [&str; 4] = ["UMin", "UMax", "SMin", "SMax"];
+const SHORT_COMPARISONS: [&str; 6] = [
+    "OpIEqual",
+    "OpINotEqual",
+    "OpULessThan",
+    "OpUGreaterThanEqual",
+    "OpSLessThan",
+    "OpSGreaterThanEqual",
+];
 const UINT_GLSL: [&str; 3] = ["FindUMsb", "FindILsb", "FindSMsb"];
 const UINT_GLSL_BINARY: [&str; 2] = ["UMin", "UMax"];
 const INT_GLSL: [&str; 2] = ["SAbs", "SSign"];
@@ -423,13 +595,15 @@ struct Generator<'r> {
     profile: Profile,
     text: String,
     next: u32,
-    scope: [Vec<String>; 6],
+    scope: [Vec<String>; KINDS.len()],
     /// The label of the block instructions are being written into.
     block: String,
     budget: u32,
     /// Whether some invocations may have returned while others run on, past
     /// which a barrier would wait for invocations that never reach it.
     parted: bool,
+    /// Whether its stage gives and takes 16-bit integers, and halves.
+    passes_shorts: bool,
 }
 
 impl Generator<'_> {
@@ -458,6 +632,12 @@ impl Generator<'_> {
 
     fn value(&mut self, kind: Kind) {
         let ty = kind.ty();
+        if self.profile.narrow && self.rng.below(4) == 0 {
+            if let Some(rest) = self.widened(kind) {
+                self.define(kind, &rest);
+                return;
+            }
+        }
         let rest = match kind {
             Kind::Uint => self.uint(ty),
             Kind::Int => self.int(ty),
@@ -465,8 +645,96 @@ impl Generator<'_> {
             Kind::Bool => self.boolean(ty),
             Kind::Vec4 => self.vec4(ty),
             Kind::Uvec2 => self.uvec2(ty),
+            Kind::Ushort => self.ushort(ty),
+            Kind::Half => self.half(ty),
         };
         self.define(kind, &rest);
+    }
+
+    /// A value of a kind no wider than a word computed from 16-bit ones in
+    /// scope, where one is.
+    fn widened(&mut self, kind: Kind) -> Option<String> {
+        let short = self.some(Kind::Ushort);
+        let halves = Kind::Half.is_of(self.profile) && self.rng.below(2) == 0;
+        Some(match kind {
+            Kind::Uint if self.rng.below(3) == 0 => {
+                let other = self.some(Kind::Ushort);
+                let pair = self.fresh("pair");
+                self.line(&format!(
+                    "{pair} = OpCompositeConstruct %v2ushort {short} {other}"
+                ));
+                format!("OpBitcast %uint {pair}")
+            }
+            Kind::Uint if halves => format!("OpConvertFToU %uint {}", self.some(Kind::Half)),
+            Kind::Uint => format!("OpUConvert %uint {short}"),
+            Kind::Int => format!("OpSConvert %int {short}"),
+            Kind::Float if halves => format!("OpFConvert %float {}", self.some(Kind::Half)),
+            Kind::Float => format!("OpConvertSToF %float {short}"),
+            Kind::Bool if halves => format!(
+                "OpFOrdLessThan %bool {} {}",
+                self.some(Kind::Half),
+                self.some(Kind::Half)
+            ),
+            Kind::Bool => {
+                let op = *self.rng.pick(&SHORT_COMPARISONS);
+                format!("{op} %bool {short} {}", self.some(Kind::Ushort))
+            }
+            Kind::Vec4 | Kind::Uvec2 | Kind::Ushort | Kind::Half => return None,
+        })
+    }
+
+    /// A 16-bit integer computed from what is in scope.
+    fn ushort(&mut self, ty: &str) -> String {
+        let (a, b) = (self.some(Kind::Ushort), self.some(Kind::Ushort));
+        match self.rng.below(12) {
+            0..=4 => format!("{} {ty} {a} {b}", self.rng.pick(&SHORT_BINARY)),
+            5 => format!(
+                "OpExtInst {ty} %glsl {} {a} {b}",
+                self.rng.pick(&SHORT_GLSL_BINARY)
+            ),
+            6 if self.rng.below(2) == 0 => {
+                format!("{} {ty} {a}", self.rng.pick(&["OpNot", "OpSNegate"]))
+            }
+            6 => format!("OpExtInst {ty} %glsl {} {a}", self.rng.pick(&INT_GLSL)),
+            7 => format!("OpSelect {ty} {} {a} {b}", self.some(Kind::Bool)),
+            8 if self.profile.floats => {
+                let (op, from) = *self.rng.pick(&[
+                    ("OpBitcast", Kind::Half),
+                    ("OpConvertFToU", Kind::Half),
+                    ("OpConvertFToS", Kind::Float),
+                ]);
+                format!("{op} {ty} {}", self.some(from))
+            }
+            9 => {
+                let pair = self.fresh("pair");
+                let word = self.some(Kind::Uint);
+                self.line(&format!("{pair} = OpBitcast %v2ushort {word}"));
+                format!("OpCompositeExtract {ty} {pair} {}", self.rng.below(2))
+            }
+            10 => format!("OpShiftLeftLogical {ty} {a} {}", self.some(Kind::Uint)),
+            _ => format!("OpUConvert {ty} {}", self.some(Kind::Uint)),
+        }
+    }
+
+    /// A half computed from what is in scope.
+    fn half(&mut self, ty: &str) -> String {
+        let (a, b) = (self.some(Kind::Half), self.some(Kind::Half));
+        match self.rng.below(10) {
+            0..=3 => format!("{} {ty} {a} {b}", self.rng.pick(&FLOAT_BINARY)),
+            4 => format!("OpExtInst {ty} %glsl {} {a}", self.rng.pick(&FLOAT_GLSL)),
+            5 => format!(
+                "OpExtInst {ty} %glsl {} {a} {b}",
+                self.rng.pick(&FLOAT_GLSL_BINARY)
+            ),
+            6 => format!(
+                "OpExtInst {ty} %glsl {} {a} {b} {}",
+                self.rng.pick(&FLOAT_GLSL_TERNARY),
+                self.some(Kind::Half)
+            ),
+            7 => format!("OpBitcast {ty} {}", self.some(Kind::Ushort)),
+            8 => format!("OpConvertSToF {ty} {}", self.some(Kind::Ushort)),
+            _ => format!("OpFConvert {ty} {}", self.some(Kind::Float)),
+        }
     }
 
     /// An unsigned integer computed from what is in scope.
@@ -704,6 +972,56 @@ impl Generator<'_> {
         index
     }
 
+    /// Reads and writes of 16-bit integers in memory: `in`'s, `out`'s own two
+    /// of an invocation, the push constants' and a lane's own.
+    fn narrow_memory(&mut self) {
+        let pointer = self.fresh("p");
+        match self.rng.below(5) {
+            0 | 1 => {
+                let index = self.index();
+                self.line(&format!(
+                    "{pointer} = OpAccessChain %short_ptr %in %c1 {index}"
+                ));
+                self.define(Kind::Ushort, &format!("OpLoad %ushort {pointer}"));
+            }
+            2 => {
+                let index = if self.rng.below(2) == 0 {
+                    self.index()
+                } else {
+                    (*self.rng.pick(&["%c0", "%c1", "%c3"])).into()
+                };
+                self.line(&format!(
+                    "{pointer} = OpAccessChain %push_short %push %c1 {index}"
+                ));
+                self.define(Kind::Ushort, &format!("OpLoad %ushort {pointer}"));
+            }
+            3 => {
+                let index = if self.rng.below(2) == 0 {
+                    self.index()
+                } else {
+                    (*self.rng.pick(&["%c0", "%c1", "%c3"])).into()
+                };
+                self.line(&format!(
+                    "{pointer} = OpAccessChain %private_short %kept {index}"
+                ));
+                let stored = self.some(Kind::Ushort);
+                self.line(&format!("OpStore {pointer} {stored}"));
+                self.define(Kind::Ushort, &format!("OpLoad %ushort {pointer}"));
+            }
+            _ if self.profile.stores => {
+                let (twice, slot) = (self.fresh("twice"), self.fresh("slot"));
+                let which = *self.rng.pick(&["%c0", "%c1", "%far"]);
+                self.line(&format!(
+                    "{twice} = OpIMul %uint %gx %c2\n{slot} = OpIAdd %uint {twice} {which}\n{pointer} = OpAccessChain %short_ptr %out %c1 {slot}"
+                ));
+                let stored = self.some(Kind::Ushort);
+                self.line(&format!("OpStore {pointer} {stored}"));
+                self.define(Kind::Ushort, &format!("OpLoad %ushort {pointer}"));
+            }
+            _ => {}
+        }
+    }
+
     /// A word of `in`, past its end as often as not, loaded.
     fn load_in(&mut self) -> String {
         let index = self.index();
@@ -727,6 +1045,9 @@ impl Generator<'_> {
     /// Reads and writes of memory at indexes from the data, past each
     /// object's end as often as not, or at a constant one.
     fn memory(&mut self) {
+        if self.profile.narrow && self.rng.below(2) == 0 {
+            return self.narrow_memory();
+        }
         let pointer = self.fresh("p");
         // Only a compute stage has workgroup memory.
         let held = if matches!(self.stage, Stage::Compute(_)) {
@@ -834,7 +1155,7 @@ impl Generator<'_> {
     }
 
     /// The last value of each kind in scope.
-    fn latest(&self) -> [String; 6] {
+    fn latest(&self) -> [String; KINDS.len()] {
         core::array::from_fn(|k| self.scope[k].last().cloned().unwrap_or_default())
     }
 
@@ -861,7 +1182,7 @@ impl Generator<'_> {
                 "OpSelectionMerge {merge} None\nOpSwitch {selector} {merge} 0 {merge}\n{merge} = OpLabel"
             ));
             self.block.clone_from(&merge);
-            for kind in KINDS {
+            for kind in Kind::of(self.profile) {
                 let held = self.scope[kind.index()].last().cloned().unwrap_or_default();
                 let name = self.fresh("phi");
                 let _ = writeln!(self.text, "{name} = OpPhi {} {held} {from}", kind.ty());
@@ -884,7 +1205,7 @@ impl Generator<'_> {
     /// Each of `labels` a construct's arm, every arm then branching to
     /// `merge`, where a phi of each kind takes each arm's last value.
     fn arms(&mut self, depth: u32, labels: &[String], merge: &str) {
-        let saved: [usize; 6] = core::array::from_fn(|k| self.scope[k].len());
+        let saved = self.scope.each_ref().map(Vec::len);
         let mut arms = Vec::new();
         for label in labels {
             self.line(&format!("{label} = OpLabel"));
@@ -898,7 +1219,7 @@ impl Generator<'_> {
         }
         self.line(&format!("{merge} = OpLabel"));
         self.block = merge.into();
-        for kind in KINDS {
+        for kind in Kind::of(self.profile) {
             let k = kind.index();
             let name = self.fresh("phi");
             let mut line = format!("{name} = OpPhi {}", kind.ty());
@@ -988,7 +1309,7 @@ impl Generator<'_> {
         ));
         let go = self.fresh("go");
         self.line(&format!("{go} = OpULessThan %bool {i} {trips}\nOpBranchConditional {go} {body} {merge}\n{body} = OpLabel"));
-        let saved: [usize; 6] = core::array::from_fn(|k| self.scope[k].len());
+        let saved = self.scope.each_ref().map(Vec::len);
         self.scope[Kind::Uint.index()].extend([i.clone(), sum.clone()]);
         self.block = body;
         self.body(depth + 1);
@@ -1076,12 +1397,13 @@ impl Generator<'_> {
     fn straight(&mut self) {
         match self.rng.below(9) {
             0..=4 => {
-                let kind = if self.profile.floats {
-                    *self.rng.pick(&KINDS)
-                } else {
-                    *self.rng.pick(&EXACT_KINDS)
-                };
-                self.value(kind);
+                let computed = KINDS.map(|kind| (kind, kind.is_computed(self.profile)));
+                let count = computed.iter().filter(|(_, computed)| *computed).count();
+                let chosen = self.rng.below(count);
+                let mut computed = computed.into_iter().filter(|(_, computed)| *computed);
+                if let Some((kind, _)) = computed.nth(chosen) {
+                    self.value(kind);
+                }
             }
             5 => self.memory(),
             6 => {
@@ -1138,9 +1460,21 @@ impl Generator<'_> {
     fn finish(mut self) -> String {
         let finals = self.latest();
         let mut words = Vec::new();
-        for (kind, value) in KINDS.iter().zip(&finals) {
+        // A 16-bit value ends in the word of the kind it is a narrower of.
+        let narrower = |kind: Kind| {
+            let kind = match kind {
+                Kind::Uint => Kind::Ushort,
+                Kind::Float => Kind::Half,
+                _ => return None,
+            };
+            kind.is_of(self.profile)
+                .then(|| (kind, finals[kind.index()].clone()))
+        };
+        let narrow = KINDS.map(narrower);
+        for ((kind, value), narrow) in KINDS.iter().zip(&finals).zip(narrow) {
             let cast = self.fresh("w");
             match kind {
+                Kind::Ushort | Kind::Half => continue,
                 Kind::Uint => self.line(&format!("{cast} = OpCopyObject %uint {value}")),
                 Kind::Int | Kind::Float => self.line(&format!("{cast} = OpBitcast %uint {value}")),
                 Kind::Bool => self.line(&format!("{cast} = OpSelect %uint {value} %c1 %c0")),
@@ -1150,17 +1484,44 @@ impl Generator<'_> {
                 }
                 Kind::Uvec2 => self.line(&format!("{cast} = OpCompositeExtract %uint {value} 1")),
             }
-            words.push(cast);
+            let Some((kind, value)) = narrow else {
+                words.push(cast);
+                continue;
+            };
+            let (bits, wide, both) = (self.fresh("w"), self.fresh("w"), self.fresh("w"));
+            let op = if kind == Kind::Half {
+                "OpBitcast"
+            } else {
+                "OpCopyObject"
+            };
+            self.line(&format!(
+                "{bits} = {op} %ushort {value}\n{wide} = OpUConvert %uint {bits}\n{both} = OpBitwiseXor %uint {cast} {wide}"
+            ));
+            words.push(both);
         }
         let (four, two) = (words[..4].join(" "), words[4..].join(" "));
         match self.stage {
             Stage::Compute(_) => {}
-            Stage::Vertex => self.line(&format!(
-                "%all0 = OpCompositeConstruct %v4uint {four}\nOpStore %final0 %all0\n%all1 = OpCompositeConstruct %v2uint {two}\nOpStore %final1 %all1"
-            )),
-            Stage::Fragment => self.line(&format!(
-                "%all = OpCompositeConstruct %v4uint {four}\nOpStore %colour %all"
-            )),
+            Stage::Vertex => {
+                let last = if self.passes_shorts {
+                    "%short1 = OpUConvert %v2ushort %all1\nOpStore %final1 %short1"
+                } else {
+                    "OpStore %final1 %all1"
+                };
+                self.line(&format!(
+                    "%all0 = OpCompositeConstruct %v4uint {four}\nOpStore %final0 %all0\n%all1 = OpCompositeConstruct %v2uint {two}\n{last}"
+                ));
+            }
+            Stage::Fragment => {
+                let last = if self.passes_shorts {
+                    "%shorts4 = OpUConvert %v4ushort %all\nOpStore %colour %shorts4"
+                } else {
+                    "OpStore %colour %all"
+                };
+                self.line(&format!(
+                    "%all = OpCompositeConstruct %v4uint {four}\n{last}"
+                ));
+            }
         }
         if self.profile.stores {
             for (word, cast) in words.iter().enumerate() {
@@ -1299,44 +1660,143 @@ impl Constants {
     }
 }
 
+/// What is drawn of a module before its body: what it runs as, what it may use,
+/// and whether what its stage gives and takes is of 16 bits.
+struct Module {
+    stage: Stage,
+    profile: Profile,
+    passes_shorts: bool,
+}
+
+impl Module {
+    fn draw(rng: &mut Prng, stage: Stage, profile: Profile) -> Self {
+        let narrow = profile.narrow && rng.below(2) == 0;
+        Self {
+            stage,
+            profile: Profile {
+                stores: profile.stores && stage != Stage::Vertex,
+                narrow,
+                ..profile
+            },
+            passes_shorts: narrow && !matches!(stage, Stage::Compute(_)) && rng.below(2) == 0,
+        }
+    }
+
+    fn capabilities(&self) -> String {
+        [
+            (self.profile.subgroups, SUBGROUP_CAPABILITIES),
+            (self.profile.narrow, NARROW_CAPABILITIES),
+            (Kind::Half.is_of(self.profile), HALF_CAPABILITY),
+            (self.passes_shorts, INTERFACE_CAPABILITY),
+        ]
+        .iter()
+        .filter(|(declared, _)| *declared)
+        .map(|(_, text)| *text)
+        .collect()
+    }
+
+    /// Its stage's own globals and its body's first lines, of what it gives and
+    /// takes.
+    fn own(&self) -> [String; 2] {
+        let declared = self.stage.declared();
+        let halves = self.passes_shorts && Kind::Half.is_of(self.profile);
+        let mut own = [declared.globals, declared.start].map(String::from);
+        for (lines, read) in [
+            (declared.shorts, self.passes_shorts),
+            (declared.halves, halves),
+        ] {
+            for (from, to) in lines.iter().filter(|_| read) {
+                own = own.map(|text| text.replacen(from, to, 1));
+            }
+        }
+        own
+    }
+
+    /// Its text up to its body, declaring `constants`.
+    fn header(&self, rng: &mut Prng, constants: &str) -> String {
+        let laid = if self.profile.narrow { &NARROW } else { &WORDS };
+        let [out_words, in_words] = WORDS_BEFORE_HALVES;
+        let size = match self.stage {
+            Stage::Compute(size) => size.to_string(),
+            Stage::Vertex | Stage::Fragment => String::new(),
+        };
+        let early = if self.stage == Stage::Fragment && rng.below(4) == 0 {
+            "OpExecutionMode %main EarlyFragmentTests\n"
+        } else {
+            ""
+        };
+        // A module of 16-bit integers keeps some in a lane's own memory.
+        let kept = if self.profile.narrow {
+            "%private %held %kept"
+        } else {
+            "%private %held"
+        };
+        let entry = self.stage.declared().entry;
+        let [globals, start] = self.own();
+        let halves = if Kind::Half.is_of(self.profile) {
+            HALVES
+        } else {
+            ""
+        };
+        HEADER
+            .replace("{entry}", &entry.replacen("%private %held", kept, 1))
+            .replace("{globals}", &globals)
+            .replace("{start}", &start)
+            .replace("{laid}", laid.laid)
+            .replace("{memory}", &format!("{}{halves}", laid.memory))
+            .replace("{out_shorts}", &(out_words * 4).to_string())
+            .replace("{in_shorts}", &(in_words * 4).to_string())
+            .replace("{out_words}", &out_words.to_string())
+            .replace("{in_words}", &in_words.to_string())
+            .replace("{capabilities}", &self.capabilities())
+            .replace("{size}", &size)
+            .replace("{early}", early)
+            .replace("{own}", &OWN_WORDS.to_string())
+            .replace("{constants}", constants)
+    }
+
+    /// Each word of its push constants loaded at the end of `text`, the last
+    /// two as 16-bit integers where it has them: the words' names.
+    fn pushed(&self, text: &mut String) -> impl Iterator<Item = String> {
+        let words = if self.profile.narrow { 2 } else { 4 };
+        for word in 0..4 {
+            let _ = if word < words {
+                writeln!(
+                    text,
+                    "%push_at{word} = OpAccessChain %push_word %push %c0 %k{word}\n%push{word} = OpLoad %uint %push_at{word}"
+                )
+            } else {
+                writeln!(
+                    text,
+                    "%push_at{word} = OpAccessChain %push_short %push %c1 %k{word}\n%push_as{word} = OpLoad %ushort %push_at{word}\n%push{word} = OpUConvert %uint %push_as{word}"
+                )
+            };
+        }
+        (0..4).map(|word| format!("%push{word}"))
+    }
+
+    /// The six constants of `kind`, named from `stem`, where it has any.
+    fn numbered(&self, stem: &str, kind: Kind) -> Vec<String> {
+        if kind.is_of(self.profile) {
+            (0..6).map(|n| format!("%{stem}{n}")).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// A random module of `stage` and `profile`: of a vertex stage's, one that
 /// stores nothing.
 #[must_use]
 pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
-    let profile = Profile {
-        stores: profile.stores && stage != Stage::Vertex,
-        ..profile
-    };
+    let module = Module::draw(rng, stage, profile);
     let Constants {
         text: constants,
         mut uints,
         mut ints,
         mut floats,
     } = Constants::draw(rng);
-    let subgroups = if profile.subgroups {
-        SUBGROUP_CAPABILITIES
-    } else {
-        ""
-    };
-    let declared = stage.declared();
-    let size = match stage {
-        Stage::Compute(size) => size.to_string(),
-        Stage::Vertex | Stage::Fragment => String::new(),
-    };
-    let early = if stage == Stage::Fragment && rng.below(4) == 0 {
-        "OpExecutionMode %main EarlyFragmentTests\n"
-    } else {
-        ""
-    };
-    let mut text = HEADER
-        .replace("{entry}", declared.entry)
-        .replace("{globals}", declared.globals)
-        .replace("{start}", declared.start)
-        .replace("{capabilities}", subgroups)
-        .replace("{size}", &size)
-        .replace("{early}", early)
-        .replace("{own}", &OWN_WORDS.to_string())
-        .replace("{constants}", &constants);
+    let mut text = module.header(rng, &constants);
     // Infinities, NaNs and subnormals reach the floats through their bits.
     text.push_str("%dynamic_zero = OpISub %uint %lane %lane\n%base = OpIMul %uint %gx %own\n%inf = OpBitcast %float %inf_bits\n%nan = OpBitcast %float %nan_bits\n%tiny = OpBitcast %float %c1\n");
     text.push_str("%v4a = OpCompositeConstruct %v4float %f3 %nan %f2 %tiny\n%u2a = OpCompositeConstruct %v2uint %lane %gx\n");
@@ -1353,17 +1813,11 @@ pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
             floats.push("%rise".into());
         }
     }
-    for word in 0..4 {
-        let _ = writeln!(
-            text,
-            "%push_at{word} = OpAccessChain %push_word %push %c0 %k{word}\n%push{word} = OpLoad %uint %push_at{word}"
-        );
-        uints.push(format!("%push{word}"));
-    }
+    uints.extend(module.pushed(&mut text));
     let mut generator = Generator {
         rng,
         stage,
-        profile,
+        profile: module.profile,
         text,
         next: 0,
         scope: [
@@ -1373,10 +1827,13 @@ pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
             vec!["%true".into(), "%false".into()],
             vec!["%v4a".into()],
             vec!["%u2a".into()],
+            module.numbered("s", Kind::Ushort),
+            module.numbered("h", Kind::Half),
         ],
         block: String::from("%entry"),
         budget: 160,
         parted: false,
+        passes_shorts: module.passes_shorts,
     };
     generator.body(0);
     generator.finish()

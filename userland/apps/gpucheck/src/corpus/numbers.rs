@@ -1,8 +1,7 @@
 //! The corpus's numbers: integer and float arithmetic, comparisons,
 //! conversions and bit fields, the extended arithmetic, the matrices, the
-//! packings, the widths past 32 bits and short of them, and every
-//! `GLSL.std.450` instruction, each held to the precision Vulkan states for
-//! it.
+//! packings, the 64-bit widths, and every `GLSL.std.450` instruction, each held
+//! to the precision Vulkan states for it.
 
 use tairix_spirv::enumerant::Capability;
 use tairix_spirv::{Arg, BuildError, Function, GlslStd450, Id, Op};
@@ -23,11 +22,6 @@ pub(super) const FAMILIES: &[Family] = &[
         "the corpus's wide numbers",
         &[Capability::INT64, Capability::FLOAT64],
         wide,
-    ),
-    Family::compute(
-        "the corpus's narrow numbers",
-        &[Capability::INT16, Capability::FLOAT16],
-        narrow,
     ),
 ];
 
@@ -159,10 +153,35 @@ fn edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     range_edges(f, io)
 }
 
-/// A division by nought or whose quotient overflows, and a remainder of
-/// negatives.
+/// Dividends one short of a multiple of the divisor below each, one on its own
+/// and one past it: what a device dividing through floats first rounds to the
+/// wrong side of.
+const DIVIDED: [[u32; 4]; 2] = [
+    [0xffff_fffe, 0xffff_fffb, 0x7fff_fffe, 0xffff_ffff],
+    [0x0001_0000, 0xfffe_0000, 0xffff_fd7f, 0xaaaa_aaa9],
+];
+const DIVISORS: [[u32; 4]; 2] = [
+    [0xffff_ffff, 1023, 3, 1],
+    [0x0000_ffff, 0xffff, 641, 0x5555_5555],
+];
+
+/// A division by nought or whose quotient overflows, a remainder of negatives,
+/// and divisions about a multiple.
 fn division_edges(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let (uint, int, ivec) = (io.kit.uint, io.kit.int, io.kit.ivec(4));
+    let uvec = io.kit.uvec(4);
+    for (dividends, divisors) in DIVIDED.iter().zip(&DIVISORS) {
+        let both = [io.uints(f, dividends)?, io.uints(f, divisors)?];
+        rows(
+            f,
+            io,
+            Held::Exact,
+            &[
+                ("UDiv about a multiple", Op::U_DIV, uvec, &both),
+                ("UMod about a multiple", Op::U_MOD, uvec, &both),
+            ],
+        )?;
+    }
     let (word, nought) = (io.word(f, 0x9e37_79b9)?, io.word(f, 0)?);
     let (seven, zero) = (io.int(f, 7)?, io.int(f, 0)?);
     let (least, minus) = (io.int(f, i32::MIN)?, io.int(f, -1)?);
@@ -917,35 +936,4 @@ fn wide(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     io.out(f, ("UnpackDouble2x32", Held::Exact), (unpacked, pair))?;
     let rebuilt = f.glsl(GlslStd450::PACK_DOUBLE2X32, double, &[unpacked])?;
     out_wide(f, io, "PackDouble2x32", rebuilt)
-}
-
-/// The 16-bit widths: conversions to them and back, and their arithmetic.
-fn narrow(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
-    let module = f.module();
-    let (ushort, short, half) = (
-        module.int(16, false)?,
-        module.int(16, true)?,
-        module.float(16)?,
-    );
-    let (word, signed, real) = (
-        io.word(f, 0x1234_9abc)?,
-        io.int(f, -12_345)?,
-        io.float(f, 1.75)?,
-    );
-    let kit = io.kit;
-    let narrowed = f.op(Op::U_CONVERT, ushort, &[word])?;
-    let summed = f.op(Op::I_ADD, ushort, &[narrowed, narrowed])?;
-    let shortened = f.op(Op::S_CONVERT, short, &[signed])?;
-    let halved = f.op(Op::F_CONVERT, half, &[real])?;
-    let added = f.op(Op::F_ADD, half, &[halved, halved])?;
-    rows(
-        f,
-        io,
-        Held::Exact,
-        &[
-            ("UConvert", Op::U_CONVERT, kit.uint, &[summed]),
-            ("SConvert", Op::S_CONVERT, kit.int, &[shortened]),
-            ("FConvert", Op::F_CONVERT, kit.float, &[added]),
-        ],
-    )
 }
