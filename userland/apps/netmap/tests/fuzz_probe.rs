@@ -182,7 +182,10 @@ impl Driven {
             | Finding::Silent { target }
             | Finding::Port { target, .. }) = finding;
             self.reach.record(finding);
-            assert!(self.reach.of(&[target.addr]).is_some());
+            assert!(self
+                .reach
+                .of(Some(target.interface), &[target.addr])
+                .is_some());
         }
     }
 

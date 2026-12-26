@@ -8,9 +8,9 @@
 //! doing. The neighbour cache and routes change with no event to wake on, so
 //! while a window is open the map is re-read on a one-shot deadline; the
 //! discovery service rings the map's doorbell port, a member of the event
-//! wait-set, when its answers move. A spread of services moving out or in owes
-//! frames, each a one-shot deadline beside the refresh one. On the host it is
-//! an inert stub.
+//! wait-set, when its answers move. A list of services unrolling or folding
+//! owes frames, and a held scroll bar steps, each a one-shot deadline beside
+//! the refresh one. On the host it is an inert stub.
 
 #![cfg_attr(freestanding, no_std)]
 #![cfg_attr(freestanding, no_main)]
@@ -49,7 +49,7 @@ mod program {
     use tairix_controls::Keystroke;
     use tairix_devids::{DbKind, DevIds};
     use tairix_discovery::{DiscoveryError, RtTransport, Session};
-    use tairix_geometry::{Rect, Region};
+    use tairix_geometry::Region;
     use tairix_input::InputEvent;
     use tairix_log::{Event, EventId, Field, Level};
     use tairix_netmap::events::{
@@ -57,10 +57,10 @@ mod program {
     };
     use tairix_netmap::settings::{ProbePane, Request as SettingsRequest};
     use tairix_netmap::{
-        discover, layout, settings, win_sizing, AdvertisedService, Collect, Command, Discovery,
-        Finding, Inventory, MapView, NodeMenu, OpenSession, Pass, Posture, Probe, ProbeAction,
-        ProbeProfile, ProbeSettings, Reaction, Snapshot, Survey, Target, Turn, Turns, REFRESH_NS,
-        WIN_HEIGHT, WIN_WIDTH,
+        discover, settings, win_sizing, AdvertisedService, Collect, Command, Discovery, Finding,
+        Inventory, MapView, NodeMenu, OpenSession, Pass, Posture, Probe, ProbeAction, ProbeProfile,
+        ProbeSettings, Reaction, Snapshot, Survey, Target, Turn, Turns, REFRESH_NS, WIN_HEIGHT,
+        WIN_WIDTH,
     };
     use tairix_procinfo::IpcTransport;
     use tairix_raster::Surface;
@@ -546,7 +546,7 @@ mod program {
 
     /// The production event source: the app's own authenticated mailbox,
     /// parked on with the worker's wake until the earlier of the refresh and
-    /// the next animation frame.
+    /// what the view next has due.
     struct RtEventSource<'a> {
         mailbox: EventMailbox,
         set: u64,
@@ -562,7 +562,8 @@ mod program {
     }
 
     /// The two one-shot deadlines the loop parks against, each `None` when
-    /// unarmed: the next re-read of the network, and the next animation frame.
+    /// unarmed: the next re-read of the network, and what the view next has
+    /// due — a frame of something moving, or a held scroll bar's step.
     #[derive(Default)]
     struct Deadlines {
         refresh_ns: Cell<Option<u64>>,
@@ -726,10 +727,6 @@ mod program {
     }
 
     impl NetMap {
-        fn canvas(&self) -> Rect {
-            Rect::new(0, 0, self.mode.width_px, self.mode.height_px)
-        }
-
         /// Open the map's window and present its first frame, answering the
         /// reserved exit code for a window that could not be asked for; the
         /// desktop's refusal arrives later.
@@ -748,7 +745,7 @@ mod program {
                 .open(event_endpoint, &self.mode, title, sizing)
                 .map_err(|err| app::fail(APP_NAME, err.code(), err))?;
             self.tip = DeclaredTip::new();
-            self.view.resize(self.canvas());
+            self.view.resize((self.mode.width_px, self.mode.height_px));
             let whole = DamageRect::full(&self.mode);
             if self.present(tairix_rt::clock_get(), whole).is_err() {
                 let _ = self.window.close();
@@ -929,21 +926,15 @@ mod program {
 
         /// Draw `area` of the map as it stands at `now_ns`, and present it.
         fn present(&mut self, now_ns: u64, area: DamageRect) -> Result<(), Errno> {
-            let scale = self.desktop.scale();
-            let theme = self.themes.active();
             let view = &mut self.view;
-            self.window.present(area, |surface| {
-                view.render(surface, scale, theme, now_ns);
-            })
+            self.window
+                .present(area, |surface| view.render(surface, now_ns))
         }
 
-        /// What a frame that only moves services repaints, or `None` with
-        /// nothing of it in the window.
-        fn frame_area(&mut self) -> Option<DamageRect> {
-            let rect = self
-                .view
-                .frame_damage(self.desktop.scale(), self.themes.active())?;
-            damage_in(&self.mode, rect)
+        /// What a frame that only moves a list of services repaints, or `None`
+        /// with nothing of it in the window.
+        fn frame_area(&self) -> Option<DamageRect> {
+            damage_in(&self.mode, self.view.frame_damage()?)
         }
 
         /// Ask the desktop for the menu the view built, at the press that
@@ -1091,13 +1082,13 @@ mod program {
             }
         }
 
-        /// Declare the tooltip for the plate under the pointer, or withdraw
+        /// Declare the tooltip for what is under the pointer, or withdraw
         /// the last one.
         fn declare_tip(&mut self, now_ns: u64) {
             let Some(window_id) = self.window.window_id() else {
                 return;
             };
-            let wanted = self.view.tip(self.desktop.scale(), now_ns);
+            let wanted = self.view.tip(now_ns);
             self.tip.declare(
                 self.window.client(),
                 window_id,
@@ -1141,9 +1132,8 @@ mod program {
 
         /// Project the inventory into the map shown.
         fn rebuild(&mut self) {
-            let mut map = self.inventory.build(tairix_rt::clock_get());
-            layout(&mut map);
-            self.view.set_map(map);
+            self.view
+                .set_map(self.inventory.build(tairix_rt::clock_get()));
             self.state_notices();
         }
 
@@ -1208,14 +1198,13 @@ mod program {
         /// asks for, and answer whether the picture changed; `None` for an
         /// event that carries no input.
         fn route_input(&mut self, event: &WindowEvent, now_ns: u64) -> Option<bool> {
-            let scale = self.desktop.scale();
             let held = |modifiers| held_modifiers(modifiers);
             let mut asked = None;
             let view = &mut self.view;
             let mut route = |inputs: &mut dyn Iterator<Item = InputEvent>| {
                 let mut changed = false;
                 for input in inputs {
-                    match view.on_input(&input, scale, now_ns) {
+                    match view.on_input(&input, now_ns) {
                         Reaction::Idle => {}
                         Reaction::Repaint => changed = true,
                         Reaction::Menu(menu) => asked = Some(menu),
@@ -1284,7 +1273,7 @@ mod program {
                     match self.window.resize(mode) {
                         app::Fitted::Adopted => {
                             self.mode = mode;
-                            self.view.resize(self.canvas());
+                            self.view.resize((width_px, height_px));
                         }
                         app::Fitted::Deferred => {}
                         app::Fitted::Kept => app::report(APP_NAME, app::SIZE_KEPT),
@@ -1533,7 +1522,7 @@ mod program {
                     Ok(changed) => {
                         app_state
                             .view
-                            .set_motion(app_state.themes.active().motion());
+                            .set_desktop(app_state.desktop.scale(), app_state.themes.active());
                         app_state.refit_settings();
                         repaint |= changed;
                     }
@@ -1660,12 +1649,15 @@ mod program {
                 outstanding.ask_read(workers.reader);
             }
             let frame_due = Deadlines::take_due(&deadlines.frame_ns, now);
+            if frame_due {
+                repaint |= app_state.view.step(now);
+            }
             outstanding.ask_discover(workers.reader, &app_state.inventory);
             if let Some(prober) = workers.prober {
                 outstanding.ask_probe(prober, app_state);
             }
-            // A frame that only moves services repaints what they can reach;
-            // anything else may have moved the whole map.
+            // A frame that only moves a list of services repaints what it can
+            // cover; anything else may have moved the whole map.
             let area = if repaint {
                 Some(DamageRect::full(&app_state.mode))
             } else if frame_due {
@@ -1683,9 +1675,7 @@ mod program {
                 app_state.view.settle(now);
             }
             if (area.is_some() || frame_due) && app_state.window.is_open() {
-                let next = app_state
-                    .view
-                    .next_frame_in(now, app_state.desktop.refresh());
+                let next = app_state.view.next_due_in(now, app_state.desktop.refresh());
                 deadlines
                     .frame_ns
                     .set(next.map(|wait| now.saturating_add(wait)));
@@ -1993,8 +1983,7 @@ mod program {
         let _publisher_guard = WorkerGuard::new(&publisher);
 
         declare_app_bar(window.client(), event_endpoint);
-        let canvas = Rect::new(0, 0, mode.width_px, mode.height_px);
-        let view = MapView::new(canvas, themes.active().motion());
+        let view = MapView::new((width, height), desktop.scale(), themes.active());
         let mut state = NetMap {
             window,
             desktop,

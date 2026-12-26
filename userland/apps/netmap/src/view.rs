@@ -1,106 +1,75 @@
-//! The interactive map: what the pointer, the wheel, a trackpad's two-finger
-//! scroll and a pinch do to the view, and how the map is drawn.
+//! The interactive map: the page [`layout`](mod@crate::layout) lays out, shown
+//! through a window, and what the pointer, the wheel, a trackpad's two-finger
+//! scroll, a pinch and the keyboard do to it.
 //!
-//! Nodes are drawn at a constant on-screen size whatever the zoom — a map pin,
-//! not a scaled picture — so zooming spreads the network out rather than
-//! inflating it, and labels appear once the nodes are far enough apart to
-//! carry them.
+//! The view opens on the page at its own size, as many columns wide as the
+//! window holds, and scrolls to the rest: a busy network is a longer page, not
+//! a smaller one. It is fitted whole to the window only when asked.
 //!
-//! A service is folded into its host until the user spreads it: the host wears
-//! a count of what it offers and names it in its tooltip, and a click fans the
-//! services out around it. One placement says where every plate stands, and
-//! drawing, clicking and the tooltip all read it, so a plate is hit where it
-//! is drawn.
+//! A service is folded into its host until the user opens that host: the host
+//! wears a count of what it offers and names it in its tooltip, and a click
+//! lists the services beside its card. One placement says where every card
+//! and every listed service is, and drawing, clicking and the tooltip all read
+//! it, so a node is hit where it is drawn.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::f64::consts::FRAC_PI_2;
-use core::ops::Range;
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::net_ipc::address_parts;
 use tairix_abi::touch::PINCH_SCALE_ONE;
 use tairix_abi::window_ipc::TOOLTIP_TEXT_MAX;
 use tairix_abi::Errno;
-use tairix_controls::{wheel_steps, Fact, FactList, WHEEL_STEP};
-use tairix_font::{BitmapFont, ELLIPSIS};
-use tairix_geometry::{to_i32, Point, Rect, Scale};
-use tairix_icon::{badge, glyph_mask, BadgeHue, IconKind, PlateShape};
-use tairix_input::{past_drag_slop, InputEvent, Key, NamedKey, PinchPhase, PointerButton};
-use tairix_procinfo::{render_ip, render_mac};
-use tairix_raster::{Canvas, Color, ScanScratch, Surface, SUBPIXEL};
-use tairix_theme::motion::smoothstep;
-use tairix_theme::{Fade, MotionInteraction, MotionTheme, TextRole, Theme};
-use tairix_util::join::join_within;
-use tairix_util::mathf;
-
-use crate::infer::{Evidence, Seen};
-use crate::ingest::assigned_oui;
-use crate::menu::{elide, menu, NodeMenu, Steer, Subject};
-use crate::model::{
-    DeviceClass, EdgeKind, Liveness, Map, Node, NodeId, NodeKey, NodeKind, OsFamily,
+use tairix_controls::{
+    fill_area, paint_surface_plate, plate_border, wheel_steps, withheld, ChromeLayer, FactList,
+    ScrollAction, ScrollBar, ScrollModel, ScrollOrientation, ScrollRange, ScrollView,
 };
-use crate::viewport::Viewport;
+use tairix_font::BitmapFont;
+use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
+use tairix_icon::BadgeHue;
+use tairix_input::{past_drag_slop, InputEvent, Key, NamedKey, PinchPhase, PointerButton};
+use tairix_raster::{Color, Surface};
+use tairix_theme::motion::smoothstep;
+use tairix_theme::{Fade, MotionInteraction, TextRole, Theme};
+use tairix_util::join::join_within;
 
-/// A node's plate radius, in logical pixels: every node is drawn this size
-/// whatever the zoom.
-pub const NODE_RADIUS: u32 = 18;
-/// The side of the square cells the placed plates and names are indexed
-/// by, in device pixels: about a name's width, so a claim looks in a few.
-const OCCUPANCY_CELL: u32 = 64;
-/// The widest a node label is drawn, in logical pixels.
-const LABEL_WIDTH: u32 = 150;
-/// The detail panel's width, in logical pixels.
-const PANEL_WIDTH: u32 = 300;
-/// The room a fitted map keeps clear of the canvas edge for its outermost
-/// plates and labels, in logical pixels.
-const FIT_MARGIN: u32 = 64;
-/// One wheel detent of Ctrl-zoom, as a ratio.
-const ZOOM_STEP: (u32, u32) = (5, 4);
+use crate::facts::{card_lines, node_facts, service_line};
+use crate::layout::{Arrangement, Form, Layout, Title, CARD_HEIGHT};
+use crate::look::{node_look, Look};
+use crate::menu::{elide, menu, NodeMenu, Steer, Subject};
+use crate::model::{slot, EdgeKind, Map, Node, NodeId, NodeKey};
+use crate::paint::{write, Card, Painter, Rasters};
+use crate::tray::Tray;
+use crate::viewport::{Viewport, DEFAULT_ZOOM_PER_MILLE, ZOOM_STEP};
+
+/// The details panel's width, in logical pixels.
+const PANEL_WIDTH: u32 = 320;
+/// Between the details panel, the notices, and what is around them, in logical
+/// pixels.
+const PANEL_MARGIN: u32 = 12;
+/// The details panel's corner radius, in logical pixels.
+const PANEL_RADIUS: u32 = 10;
 /// The most zoom steps one wheel event applies, so a hostile or wild delta
 /// costs a bounded loop.
 const MAX_ZOOM_STEPS: i64 = 16;
-/// Vertices on the circle a halo or light is drawn as.
-const CIRCLE_VERTICES: usize = 40;
-/// The sticker a host's system emblem is drawn on, the same on either theme:
-/// the emblem reads as part of the node's badge, not as the desktop's text.
-const EMBLEM_PLATE: Color = Color::rgb(255, 255, 255);
-/// The emblem's own colour on its sticker.
-const EMBLEM_INK: Color = Color::rgb(0x2a, 0x2a, 0x30);
-/// The rasters each cache keeps between frames before it is emptied. Plates
-/// and glyphs are keyed by kind, hue or ink, and side, which a theme or density
-/// change replaces wholesale, so a bound this size is never reached in steady
-/// use.
-const MAX_CACHED_RASTERS: usize = 96;
-/// How far from a spread host's centre its nearest services stand, in logical
-/// pixels: clear of its plate, its count and their own plates.
-const SPREAD_FIRST_ARC: u32 = 68;
-/// How much further out each further arc of services stands, in logical
-/// pixels: a plate and the name under it.
-const SPREAD_ARC_STEP: u32 = 64;
-/// How far apart two services on one arc stand, in logical pixels: two
-/// plates with their halos, and a gap.
-const SPREAD_PITCH: u32 = 52;
-/// The widest an arc of services reaches, in thousandths of a radian (three
-/// quarters of a turn), centred on the host's outward direction: the quarter
-/// it leaves open is where the line into the host arrives.
-const SPREAD_ARC_MILLIRADIANS: u32 = 4712;
-/// Hosts whose services are drawn at once: the one spreading, and the one
+/// Hosts whose services are listed at once: the one opening, and the one
 /// still folding.
 const MAX_SPREADS: usize = 2;
-/// What a host's count reads for each number of services it states exactly;
-/// a host offering more reads [`COUNT_MORE`].
-const COUNTS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-/// What a host offering more services than [`COUNTS`] states reads.
-const COUNT_MORE: &str = "9+";
-/// How far a spread service's backing reaches past its name, in logical
-/// pixels.
-const BACKING_PAD: u32 = 2;
 
-/// A primary press in progress.
+/// How the page is sized to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// At its own size, as many columns wide as the window holds.
+    Natural,
+    /// Whole, at the width that shows it largest.
+    Whole,
+    /// As the user zoomed it.
+    Free,
+}
+
+/// A primary press in progress on the page.
 #[derive(Clone, Copy, Debug)]
 struct Press {
     origin: Point,
@@ -108,30 +77,75 @@ struct Press {
     dragged: bool,
 }
 
-/// A host whose services are out, or on their way out or in.
+/// A host whose services are listed, or on their way out or in.
 #[derive(Clone, Debug)]
 struct Spread {
     host: NodeKey,
-    /// How far out its services are: none at `0`, all the way at `u8::MAX`.
+    /// How far out its list is: not at all at `0`, all the way at `u8::MAX`.
     fade: Fade,
 }
 
-/// Which plates a plate is drawn over: the map's own, then the services a
-/// spread host has out, then the spread hosts, which cover their services as
-/// those leave and return.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layer {
-    Map,
-    Service,
-    SpreadHost,
+/// A scroll bar, and where it stands while there is anything to scroll.
+#[derive(Clone, Copy, Debug)]
+struct Bar {
+    control: ScrollBar,
+    bounds: Option<Rect>,
 }
 
-/// One plate the view draws: the node, where its centre is, and its layer.
-#[derive(Clone, Copy, Debug)]
-struct Plate {
-    id: NodeId,
-    at: Point,
-    layer: Layer,
+impl Bar {
+    fn new(axis: Axis) -> Self {
+        let orientation = match axis {
+            Axis::Down | Axis::Facts => ScrollOrientation::Vertical,
+            Axis::Across => ScrollOrientation::Horizontal,
+        };
+        Self {
+            control: ScrollBar::new(orientation, ScrollModel::in_pixels(ScrollRange::EMPTY, 1)),
+            bounds: None,
+        }
+    }
+
+    /// Stand at `bounds`, or nowhere, over `content` pixels of which `shown`
+    /// show from `offset`, stepping `line` at a time.
+    fn show(&mut self, bounds: Option<Rect>, (content, shown, offset): (u64, u64, u64), line: u32) {
+        if bounds.is_none() && self.bounds.is_some() {
+            self.control.let_go();
+        }
+        self.bounds = bounds;
+        self.control.set_model(ScrollModel::in_pixels(
+            ScrollRange::new(content, shown, offset),
+            u64::from(line),
+        ));
+    }
+
+    fn offset(&self) -> u64 {
+        self.control.model().offset()
+    }
+}
+
+/// Which way a scroll bar moves, and what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    /// The page, up and down.
+    Down,
+    /// The page, across.
+    Across,
+    /// The details panel, up and down.
+    Facts,
+}
+
+impl Axis {
+    const ALL: [Self; 3] = [Self::Down, Self::Across, Self::Facts];
+}
+
+/// The selected node's details, on a panel over the page.
+struct Details {
+    title: String,
+    facts: FactList,
+    /// Whether the panel stands at the leading edge, clear of a node selected
+    /// near the other.
+    leading: bool,
+    /// Where the panel stands, once there is room for it.
+    bounds: Option<Rect>,
 }
 
 /// What an input event asks of the shell the view runs in.
@@ -145,194 +159,95 @@ pub enum Reaction {
     Menu(Result<Box<NodeMenu>, Errno>),
 }
 
+/// What the pointer is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Under {
+    /// A node, and where in the view it is drawn.
+    Node(NodeId, Rect),
+    /// The details panel, a scroll bar or a list's own ground: something over
+    /// the page that is no node.
+    Cover,
+    /// Bare page.
+    Nothing,
+}
+
 /// The map as the user sees and steers it.
 pub struct MapView {
     map: Map,
+    arrangement: Arrangement,
+    layout: Layout,
+    /// The width the page is laid out at.
+    columns: usize,
+    /// Whether the map has changed since the page was laid out.
+    stale: bool,
+    /// What each node's card or list row says under its name, at the slot its
+    /// id names.
+    lines: Vec<Vec<String>>,
+    framing: Framing,
     viewport: Viewport,
+    /// The window's client area.
     canvas: Rect,
+    /// The part of it the page shows through.
+    area: Rect,
+    /// The scroll bars, each at its [`Axis`].
+    bars: [Bar; Axis::ALL.len()],
     selected: Option<NodeKey>,
+    details: Option<Details>,
     pointer: Point,
     press: Option<Press>,
     pinch_from: Option<u32>,
     ctrl: bool,
     zoom_carry: i64,
-    pan_carry: (i64, i64),
-    /// Whether the view keeps the whole map in sight as it changes: until the
-    /// user zooms or pans it, and again once they ask with Home.
-    follow: bool,
-    /// The density last drawn or steered at, which a fit's margin is sized by.
-    scale: Scale,
+    density: Scale,
+    theme: Theme,
     notices: Vec<String>,
     /// The host each service is offered by.
     owners: BTreeMap<NodeId, NodeId>,
     /// Each host's services, ordered by identity.
     offered: BTreeMap<NodeId, Vec<NodeId>>,
-    /// The hosts whose services are drawn, oldest first.
+    /// The hosts whose services are listed, oldest first.
     spreads: Vec<Spread>,
-    motion: MotionTheme,
-    /// Every plate the view draws, in drawing order.
-    plates: Vec<Plate>,
-    /// Where the detail panel was last drawn: it covers the map under it, so
-    /// nothing there is hit or tipped.
-    panel: Option<Rect>,
-    /// A spread host's services' offsets from its centre, kept between uses.
-    offsets: Vec<(i32, i32)>,
-    unit_circle: Vec<(f64, f64)>,
-    painter: Painter,
-}
-
-/// The renderer's reusable working storage: rasterised plates and glyphs, and
-/// the scratch the scan converter and the ring polygons need.
-#[derive(Default)]
-struct Painter {
-    plates: BTreeMap<(IconKind, BadgeHue, u32), Surface>,
-    glyphs: BTreeMap<(IconKind, u32), Surface>,
-    /// What the map's own names keep clear of.
-    occupancy: Occupancy,
-    /// What a spread's names keep clear of.
-    overlay: Occupancy,
-    scratch: ScanScratch,
-    polygon: Vec<(i32, i32)>,
-}
-
-/// The plates and names already on the canvas, so a name is drawn only where
-/// it overlaps neither. Each is tested exactly; a grid of cells, each holding
-/// a list threaded through one flat table, finds the few near a claim, and
-/// every table is kept from frame to frame.
-#[derive(Default)]
-struct Occupancy {
-    origin: Point,
-    cols: usize,
-    rows: usize,
-    /// Each cell's latest entry, one past its index; zero for none.
-    heads: Vec<usize>,
-    /// The placed box an entry stands for, and the cell's entry before it.
-    entries: Vec<(usize, usize)>,
-    placed: Vec<Rect>,
-}
-
-impl Occupancy {
-    /// Forget everything placed, over `canvas`.
-    fn reset(&mut self, canvas: Rect) {
-        self.origin = canvas.origin;
-        self.cols = usize::try_from(canvas.width.div_ceil(OCCUPANCY_CELL)).unwrap_or(0);
-        self.rows = usize::try_from(canvas.height.div_ceil(OCCUPANCY_CELL)).unwrap_or(0);
-        self.heads.clear();
-        self.heads.resize(self.cols * self.rows, 0);
-        self.entries.clear();
-        self.placed.clear();
-    }
-
-    /// The columns and the rows of cells `rect` covers, clipped to the canvas.
-    fn span(&self, rect: Rect) -> (Range<usize>, Range<usize>) {
-        let axis = |start: i32, len: u32, origin: i32, count: usize| {
-            let cell = i64::from(OCCUPANCY_CELL);
-            let count = i64::try_from(count).unwrap_or(i64::MAX);
-            let from = i64::from(start) - i64::from(origin);
-            let lo = from.div_euclid(cell).clamp(0, count);
-            let hi = (from + i64::from(len) + cell - 1)
-                .div_euclid(cell)
-                .clamp(lo, count);
-            usize::try_from(lo).unwrap_or(0)..usize::try_from(hi).unwrap_or(0)
-        };
-        (
-            axis(rect.left(), rect.width, self.origin.x, self.cols),
-            axis(rect.top(), rect.height, self.origin.y, self.rows),
-        )
-    }
-
-    /// Whether anything placed overlaps `rect`.
-    fn overlaps(&self, rect: Rect) -> bool {
-        let (cols, rows) = self.span(rect);
-        rows.flat_map(|row| cols.clone().map(move |col| row * self.cols + col))
-            .any(|cell| {
-                let mut next = self.heads.get(cell).copied().unwrap_or(0);
-                while let Some(&(placed, before)) =
-                    next.checked_sub(1).and_then(|at| self.entries.get(at))
-                {
-                    if self
-                        .placed
-                        .get(placed)
-                        .is_some_and(|other| !other.intersection(&rect).is_empty())
-                    {
-                        return true;
-                    }
-                    next = before;
-                }
-                false
-            })
-    }
-
-    /// Place `rect`, whatever it overlaps.
-    fn mark(&mut self, rect: Rect) {
-        let index = self.placed.len();
-        self.placed.push(rect);
-        let (cols, rows) = self.span(rect);
-        for row in rows {
-            for col in cols.clone() {
-                let cell = row * self.cols + col;
-                if let Some(head) = self.heads.get_mut(cell) {
-                    self.entries.push((index, *head));
-                    *head = self.entries.len();
-                }
-            }
-        }
-    }
-
-    /// Place `rect` if nothing placed overlaps it, and say whether it did.
-    fn claim(&mut self, rect: Rect) -> bool {
-        if self.overlaps(rect) {
-            return false;
-        }
-        self.mark(rect);
-        true
-    }
-}
-
-/// How a node is drawn: its glyph, and the hue of the plate it stands on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Look {
-    /// The glyph.
-    pub glyph: IconKind,
-    /// The plate's hue, which the edges leading to the node wear too.
-    pub hue: BadgeHue,
+    /// Whether a list that folded away left the page to be framed again.
+    unframed: bool,
+    rasters: Rasters,
 }
 
 impl MapView {
-    /// An empty view over `canvas`, animating at the pace `motion` sets.
+    /// An empty map in a window of `size`, on a desktop drawn at `density` in
+    /// `theme`.
     #[must_use]
-    pub fn new(canvas: Rect, motion: MotionTheme) -> Self {
-        let unit_circle = (0..CIRCLE_VERTICES)
-            .map(|i| {
-                let angle = core::f64::consts::TAU * f64::from(u32::try_from(i).unwrap_or(0))
-                    / f64::from(u32::try_from(CIRCLE_VERTICES).unwrap_or(1));
-                (mathf::cos(angle), mathf::sin(angle))
-            })
-            .collect();
-        Self {
+    pub fn new(size: (u32, u32), density: Scale, theme: &Theme) -> Self {
+        let canvas = Rect::new(0, 0, size.0, size.1);
+        let mut view = Self {
             map: Map::new(),
-            viewport: Viewport::new(canvas.width, canvas.height),
+            arrangement: Arrangement::default(),
+            layout: Layout::default(),
+            columns: 0,
+            stale: true,
+            lines: Vec::new(),
+            framing: Framing::Natural,
+            viewport: Viewport::new(size.0, size.1),
             canvas,
+            area: canvas,
+            bars: Axis::ALL.map(Bar::new),
             selected: None,
+            details: None,
             pointer: Point::ORIGIN,
             press: None,
             pinch_from: None,
             ctrl: false,
             zoom_carry: 0,
-            pan_carry: (0, 0),
-            follow: true,
-            scale: Scale::ONE,
+            density,
+            theme: theme.clone(),
             notices: Vec::new(),
             owners: BTreeMap::new(),
             offered: BTreeMap::new(),
             spreads: Vec::new(),
-            motion,
-            plates: Vec::new(),
-            panel: None,
-            offsets: Vec::new(),
-            unit_circle,
-            painter: Painter::default(),
-        }
+            unframed: false,
+            rasters: Rasters::default(),
+        };
+        view.frame();
+        view
     }
 
     /// The map being shown.
@@ -341,7 +256,7 @@ impl MapView {
         &self.map
     }
 
-    /// The current pan and zoom.
+    /// The current zoom and scroll.
     #[must_use]
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
@@ -354,7 +269,7 @@ impl MapView {
         self.map.node(self.map.id_for(key)?)
     }
 
-    /// Whether `host`'s services are out, or on their way out.
+    /// Whether `host`'s services are listed, or on their way out.
     #[must_use]
     pub fn is_spread(&self, host: &NodeKey) -> bool {
         self.spreads
@@ -362,10 +277,19 @@ impl MapView {
             .any(|spread| spread.host == *host && spread.fade.target() == u8::MAX)
     }
 
-    /// Show `map`, already laid out. The selection and the spread services
-    /// follow their nodes across the rebuild by identity, and are dropped only
-    /// if the nodes are gone.
+    /// Where in the window node `key` is drawn, for one that has a place on
+    /// the page.
+    #[must_use]
+    pub fn position(&self, key: &NodeKey) -> Option<Rect> {
+        let place = self.layout.place(self.map.id_for(key)?)?;
+        Some(self.viewport.to_view(place.rect))
+    }
+
+    /// Show `map`. The selection and the listed services follow their nodes
+    /// across the rebuild, and are dropped only if the nodes are gone; what is
+    /// being read stays where it is on screen as cards come and go above it.
     pub fn set_map(&mut self, map: Map) {
+        let reading = self.reading();
         self.owners.clear();
         self.offered.clear();
         for edge in map
@@ -380,148 +304,324 @@ impl MapView {
         for services in self.offered.values_mut() {
             services.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
         }
+        self.lines = map
+            .nodes()
+            .iter()
+            .map(|node| match &node.endpoint {
+                Some(endpoint) => Vec::from([service_line(endpoint)]),
+                None => card_lines(node),
+            })
+            .collect();
+        self.arrangement = Arrangement::of(&map);
         self.map = map;
+
         let (map, offered) = (&self.map, &self.offered);
-        self.spreads.retain(|spread| {
-            map.id_for(&spread.host)
-                .is_some_and(|id| offered.contains_key(&id))
+        self.spreads.retain_mut(|spread| {
+            let host = map
+                .id_for(&spread.host)
+                .filter(|id| offered.contains_key(id))
+                .and_then(|id| map.node(id));
+            // A device can come to be known by another of its addresses.
+            host.is_some_and(|host| {
+                spread.host.clone_from(&host.key);
+                true
+            })
         });
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|key| self.map.id_for(key).is_none())
-        {
-            self.deselect();
-        }
-        self.reframe();
-    }
-
-    /// Clear the selection, answering whether there was one. Its panel goes
-    /// with it.
-    fn deselect(&mut self) -> bool {
-        self.panel = None;
-        self.selected.take().is_some()
-    }
-
-    /// Whether `at` lies on the detail panel rather than the map.
-    fn on_panel(&self, at: Point) -> bool {
-        self.panel.is_some_and(|panel| panel.contains(at))
-    }
-
-    /// Keep the whole map in sight while the view follows it, else keep the
-    /// pan where the map can still be reached.
-    fn reframe(&mut self) {
-        if self.follow {
-            let margin = self.scale.scale_length(FIT_MARGIN);
-            self.viewport.fit(&self.map, margin);
-        } else {
-            self.viewport.clamp_pan(&self.map);
+        let selected = self.selected().map(|node| node.key.clone());
+        self.selected = selected;
+        self.stale = true;
+        self.frame();
+        let leading = self.details.as_ref().is_some_and(|details| details.leading);
+        self.detail(leading);
+        if let Some((node, at)) = reading {
+            if let Some(now) = self.position(&node) {
+                self.viewport
+                    .scroll_by(0, i64::from(now.top()) - i64::from(at));
+                self.show_bars();
+            }
         }
     }
 
-    /// Fit the whole map and keep following it, answering whether the view
-    /// moved.
-    fn fit(&mut self) -> bool {
-        let before = (self.viewport.zoom(), self.viewport.center());
-        self.follow = true;
-        self.reframe();
-        before != (self.viewport.zoom(), self.viewport.center())
+    /// The node being read and how far down the view it is, once the page is
+    /// scrolled from its head: the selection while it shows, else the first
+    /// card that does.
+    fn reading(&self) -> Option<(NodeKey, i32)> {
+        if self.viewport.scroll().1 == 0 {
+            return None;
+        }
+        let shown = |id: NodeId, rect: Rect| {
+            let at = self.viewport.to_view(rect);
+            (!at.intersection(&self.area).is_empty()).then_some((id, at))
+        };
+        let selected = self.selected().and_then(|node| {
+            let place = self.layout.place(node.id)?;
+            shown(node.id, place.rect)
+        });
+        let (id, at) = selected.or_else(|| {
+            self.layout
+                .places()
+                .filter_map(|(id, place)| shown(id, place.rect))
+                .filter(|(_, at)| at.top() >= self.area.top())
+                .min_by_key(|(_, at)| (at.top(), at.left()))
+        })?;
+        Some((self.map.node(id)?.key.clone(), at.top()))
     }
 
     /// The lines stated under the map: what a source could not tell, and why.
     pub fn set_notices(&mut self, notices: Vec<String>) {
-        self.notices = notices;
+        if self.notices != notices {
+            self.notices = notices;
+            self.frame();
+        }
     }
 
-    /// Animate at the pace `motion` sets from the next change on.
-    pub fn set_motion(&mut self, motion: MotionTheme) {
-        self.motion = motion;
+    /// Draw at `density` in `theme` from now on.
+    pub fn set_desktop(&mut self, density: Scale, theme: &Theme) {
+        self.density = density;
+        self.theme = theme.clone();
+        self.frame();
     }
 
-    /// Move the view onto a resized canvas.
-    pub fn resize(&mut self, canvas: Rect) {
-        self.canvas = canvas;
-        self.viewport.set_view_size(canvas.width, canvas.height);
-        self.reframe();
+    /// Move the view onto a window of `size`.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        self.canvas = Rect::new(0, 0, size.0, size.1);
+        self.frame();
+    }
+
+    fn px(&self, logical: u32) -> u32 {
+        self.density.scale_length(logical)
+    }
+
+    /// The whole logical pixels `physical` ones hold: rounded down, so what is
+    /// laid out in them never outgrows the room it was given.
+    fn logical(&self, physical: u32) -> u32 {
+        let logical = u64::from(physical) * 100 / u64::from(self.density.percent());
+        u32::try_from(logical).unwrap_or(u32::MAX)
+    }
+
+    fn face(&self, role: TextRole) -> BitmapFont {
+        BitmapFont::for_role(self.theme.fonts(), role, self.density)
+    }
+
+    /// Every line stated under the map, the map's own bound first.
+    fn stated(&self) -> impl Iterator<Item = &str> {
+        self.map
+            .truncated()
+            .then_some("Some of the network is not shown: the map is full.")
+            .into_iter()
+            .chain(self.notices.iter().map(String::as_str))
+    }
+
+    /// How tall the notices stand under the page: at most a third of the
+    /// window, whatever there is to say.
+    fn footer(&self) -> u32 {
+        let lines = u32::try_from(self.stated().count()).unwrap_or(u32::MAX);
+        if lines == 0 {
+            return 0;
+        }
+        let line = self.face(TextRole::Caption).line_height();
+        line.saturating_mul(lines)
+            .saturating_add(self.px(PANEL_MARGIN))
+            .min(self.canvas.height / 3)
+    }
+
+    /// Lay the page out for the window as it is framed, and show it.
+    fn frame(&mut self) {
+        let scroll = self.viewport.scroll();
+        // A bar takes room, which can only call for the other one too.
+        let mut bars = (false, false);
+        loop {
+            let view = self.view_with(bars);
+            let logical = (self.logical(view.0), self.logical(view.1));
+            let columns = match self.framing {
+                Framing::Free => self.columns,
+                Framing::Natural => self.arrangement.columns_across(logical.0),
+                Framing::Whole => {
+                    let across = self.arrangement.columns_across(logical.0);
+                    let (wide, tall) = self.arrangement.size(across);
+                    if wide <= logical.0 && tall <= logical.1 {
+                        across
+                    } else {
+                        self.arrangement.columns_within(logical.0, logical.1)
+                    }
+                }
+            };
+            if core::mem::take(&mut self.stale) || columns != self.columns {
+                self.columns = columns;
+                self.layout = self.arrangement.lay(columns);
+            }
+            self.viewport.show(self.layout.size, view, self.density);
+            if self.framing == Framing::Whole {
+                self.viewport.set_zoom(self.viewport.zoom_to_fit());
+            }
+            let needed = self.bars_needed(view);
+            let next = (bars.0 | needed.0, bars.1 | needed.1);
+            if next == bars {
+                break;
+            }
+            bars = next;
+        }
+        self.show_page(scroll);
+    }
+
+    /// Show the page and whatever lists stand over it from `scroll`, or as
+    /// near it as they reach, with the bars that takes. The page keeps its
+    /// width.
+    fn show_page(&mut self, scroll: (i64, i64)) {
+        self.unframed = false;
+        let page = self
+            .trays()
+            .fold(self.layout.size, |page, (_, tray)| tray.on_page(page));
+        let mut bars = (false, false);
+        loop {
+            let view = self.view_with(bars);
+            self.viewport.show(page, view, self.density);
+            let needed = self.bars_needed(view);
+            let next = (bars.0 | needed.0, bars.1 | needed.1);
+            if next == bars {
+                self.area = Rect::new(0, 0, view.0, view.1);
+                break;
+            }
+            bars = next;
+        }
+        self.viewport.scroll_to(scroll);
+        self.show_bars();
+        self.place_details();
+    }
+
+    /// The room the page has beside its bars: one down the side, one across
+    /// the foot.
+    fn view_with(&self, (down, across): (bool, bool)) -> (u32, u32) {
+        let breadth = ScrollBar::breadth(self.density, &self.theme);
+        let less = |room: u32, bar: bool| room.saturating_sub(if bar { breadth } else { 0 });
+        (
+            less(self.canvas.width, down),
+            less(self.canvas.height.saturating_sub(self.footer()), across),
+        )
+    }
+
+    fn bars_needed(&self, view: (u32, u32)) -> (bool, bool) {
+        let extent = self.viewport.extent();
+        (extent.1 > i64::from(view.1), extent.0 > i64::from(view.0))
+    }
+
+    /// Bring the page's bars in line with where it is scrolled.
+    fn show_bars(&mut self) {
+        let breadth = ScrollBar::breadth(self.density, &self.theme);
+        let (needs_down, needs_across) = self.bars_needed((self.area.width, self.area.height));
+        let length = |pixels: i64| u64::try_from(pixels).unwrap_or(0);
+        let (extent, scroll) = (self.viewport.extent(), self.viewport.scroll());
+        let line = u32::try_from(self.viewport.pixels(to_i32(CARD_HEIGHT))).unwrap_or(1);
+        let area = self.area;
+        self.bar_mut(Axis::Down).show(
+            needs_down.then(|| Rect::new(area.right(), area.top(), breadth, area.height)),
+            (length(extent.1), u64::from(area.height), length(scroll.1)),
+            line,
+        );
+        self.bar_mut(Axis::Across).show(
+            needs_across.then(|| Rect::new(area.left(), area.bottom(), area.width, breadth)),
+            (length(extent.0), u64::from(area.width), length(scroll.0)),
+            line,
+        );
+    }
+
+    /// Frame the page as `framing` from its head, answering whether the view
+    /// moved.
+    fn frame_as(&mut self, framing: Framing) -> bool {
+        let before = (
+            self.viewport.magnification(),
+            self.viewport.scroll(),
+            self.columns,
+        );
+        self.framing = framing;
+        if framing == Framing::Natural {
+            self.viewport.set_zoom(DEFAULT_ZOOM_PER_MILLE);
+        }
+        self.viewport.scroll_to((0, 0));
+        self.frame();
+        before
+            != (
+                self.viewport.magnification(),
+                self.viewport.scroll(),
+                self.columns,
+            )
+    }
+
+    /// Scroll the page by `dx` and `dy` pixels, answering whether it moved.
+    fn scroll_by(&mut self, dx: i64, dy: i64) -> bool {
+        let moved = self.viewport.scroll_by(dx, dy);
+        if moved {
+            self.show_bars();
+        }
+        moved
+    }
+
+    /// Zoom the page to `zoom` about `at`, answering whether it changed.
+    fn zoom_about(&mut self, at: Point, zoom: u32) -> bool {
+        let changed = self.viewport.set_zoom_about(at, zoom);
+        if changed {
+            self.framing = Framing::Free;
+            self.show_page(self.viewport.scroll());
+        }
+        changed
     }
 
     /// The hue `node` is drawn in: what it is, or for a service, the hue of
     /// the host offering it.
     fn hue(&self, node: &Node) -> BadgeHue {
-        match node.kind {
-            NodeKind::Service => self
-                .owners
-                .get(&node.id)
-                .and_then(|host| self.map.node(*host))
-                .map_or(BadgeHue::Grey, |host| node_look(host).hue),
-            _ => node_look(node).hue,
-        }
-    }
-
-    fn local(&self, at: Point) -> Point {
-        Point::new(at.x - self.canvas.left(), at.y - self.canvas.top())
+        let host = self
+            .owners
+            .get(&node.id)
+            .and_then(|host| self.map.node(*host));
+        node_look(host.unwrap_or(node)).hue
     }
 
     /// Route one input event arriving at `now_ns`, answering what it asks of
     /// the shell.
-    pub fn on_input(&mut self, event: &InputEvent, scale: Scale, now_ns: u64) -> Reaction {
-        self.scale = scale;
-        let changed = match *event {
-            InputEvent::KeyPressed {
-                key: Key::Named(NamedKey::Home),
-                modifiers,
-            } => {
-                self.ctrl = modifiers.ctrl;
-                self.fit()
-            }
-            InputEvent::KeyPressed {
-                key: Key::Named(NamedKey::Escape),
-                modifiers,
-            } => {
-                self.ctrl = modifiers.ctrl;
-                let deselected = self.deselect();
-                self.fold_all(now_ns) | deselected
-            }
-            InputEvent::ModifiersChanged { modifiers }
-            | InputEvent::KeyPressed { modifiers, .. }
-            | InputEvent::KeyReleased { modifiers, .. } => {
-                self.ctrl = modifiers.ctrl;
-                false
-            }
-            InputEvent::PointerMoved { to } => self.pointer_moved(to, scale),
-            InputEvent::PointerPressed {
-                button: PointerButton::Primary,
-            } => {
-                self.press = Some(Press {
-                    origin: self.pointer,
-                    last: self.pointer,
-                    dragged: false,
-                });
-                false
-            }
-            InputEvent::PointerReleased {
-                button: PointerButton::Primary,
-            } => self.released(scale, now_ns),
-            InputEvent::PointerPressed {
-                button: PointerButton::Secondary,
-            } => return Reaction::Menu(self.context_menu(scale, now_ns)),
-            InputEvent::PointerPressed { .. }
-            | InputEvent::PointerReleased { .. }
-            | InputEvent::PointerMotion { .. } => false,
-            InputEvent::PointerCancelled => self.press.take().is_some(),
-            InputEvent::PointerScrolled { dx, dy } => {
-                if self.ctrl {
-                    self.wheel_zoom(dy)
-                } else {
-                    self.wheel_pan(dx, dy)
+    pub fn on_input(&mut self, event: &InputEvent, now_ns: u64) -> Reaction {
+        if let InputEvent::ModifiersChanged { modifiers }
+        | InputEvent::KeyPressed { modifiers, .. }
+        | InputEvent::KeyReleased { modifiers, .. } = event
+        {
+            self.ctrl = modifiers.ctrl;
+        }
+        if let InputEvent::PointerMoved { to } = event {
+            self.pointer = *to;
+        }
+        let (taken, mut changed) = self.work_bars(event);
+        if !taken {
+            changed |= match *event {
+                InputEvent::KeyPressed { key, .. } => self.key(key, now_ns),
+                InputEvent::PointerMoved { to } => self.pointer_moved(to),
+                InputEvent::PointerPressed {
+                    button: PointerButton::Primary,
+                } => {
+                    self.press = (!self.on_cover()).then_some(Press {
+                        origin: self.pointer,
+                        last: self.pointer,
+                        dragged: false,
+                    });
+                    false
                 }
-            }
-            InputEvent::Pinch {
-                phase,
-                scale: ratio,
-                at,
-            } => self.pinch(phase, ratio, at),
-        };
+                InputEvent::PointerReleased {
+                    button: PointerButton::Primary,
+                } => match self.press.take() {
+                    Some(press) if !press.dragged => self.clicked(now_ns),
+                    _ => false,
+                },
+                InputEvent::PointerPressed {
+                    button: PointerButton::Secondary,
+                } => return Reaction::Menu(self.context_menu(now_ns)),
+                InputEvent::PointerCancelled => self.press.take().is_some(),
+                InputEvent::PointerScrolled { dx, dy } => self.wheel(dx, dy),
+                InputEvent::Pinch { phase, scale, at } => self.pinch(phase, scale, at),
+                InputEvent::ModifiersChanged { .. }
+                | InputEvent::KeyReleased { .. }
+                | InputEvent::PointerPressed { .. }
+                | InputEvent::PointerReleased { .. }
+                | InputEvent::PointerMotion { .. } => false,
+            };
+        }
         if changed {
             Reaction::Repaint
         } else {
@@ -535,61 +635,208 @@ impl MapView {
         match steer {
             Steer::ShowServices(host) => self.spread(host, now_ns),
             Steer::HideServices(host) => self.fold(host, now_ns),
-            Steer::Fit => self.fit(),
+            Steer::Fit => self.frame_as(Framing::Whole),
+            Steer::ActualSize => self.frame_as(Framing::Natural),
         }
     }
 
-    fn pointer_moved(&mut self, to: Point, scale: Scale) -> bool {
-        self.pointer = to;
+    fn key(&mut self, key: Key, now_ns: u64) -> bool {
+        let line = i64::from(self.viewport.pixels(to_i32(CARD_HEIGHT))).max(1);
+        let page = (i64::from(self.area.height) - line).max(line);
+        let Key::Named(key) = key else {
+            return false;
+        };
+        match key {
+            NamedKey::Home => self.frame_as(Framing::Natural),
+            NamedKey::End => self.scroll_by(0, i64::from(i32::MAX)),
+            NamedKey::PageUp => self.scroll_by(0, -page),
+            NamedKey::PageDown => self.scroll_by(0, page),
+            NamedKey::Up => self.scroll_by(0, -line),
+            NamedKey::Down => self.scroll_by(0, line),
+            NamedKey::Left => self.scroll_by(-line, 0),
+            NamedKey::Right => self.scroll_by(line, 0),
+            NamedKey::Escape => {
+                let deselected = self.select(None);
+                self.fold_all(now_ns) | deselected
+            }
+            _ => false,
+        }
+    }
+
+    fn bar(&self, axis: Axis) -> &Bar {
+        &self.bars[axis as usize]
+    }
+
+    fn bar_mut(&mut self, axis: Axis) -> &mut Bar {
+        &mut self.bars[axis as usize]
+    }
+
+    /// Run `act` on the bar `axis` where it stands, and scroll what it moves
+    /// as it asks, answering whether anything is now drawn differently.
+    fn with_bar(
+        &mut self,
+        axis: Axis,
+        act: impl FnOnce(&mut ScrollBar, Rect, (Scale, &Theme), &mut Region) -> Option<ScrollAction>,
+    ) -> bool {
+        let mut damage = Region::new();
+        let bar = &mut self.bars[axis as usize];
+        let drawing = (self.density, &self.theme);
+        let asked = bar
+            .bounds
+            .and_then(|bounds| act(&mut bar.control, bounds, drawing, &mut damage));
+        if let Some(ScrollAction::ScrollTo { offset }) = asked {
+            let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+            let (x, y) = self.viewport.scroll();
+            match axis {
+                Axis::Down => self.viewport.scroll_to((x, offset)),
+                Axis::Across => self.viewport.scroll_to((offset, y)),
+                // The panel is drawn from its bar's own offset.
+                Axis::Facts => false,
+            };
+        }
+        asked.is_some() || !damage.is_empty()
+    }
+
+    /// Give a pointer `event` to the scroll bars, answering whether one took
+    /// it, and whether any is now drawn differently. A bar being pressed has
+    /// every event until the press ends.
+    fn work_bars(&mut self, event: &InputEvent) -> (bool, bool) {
+        let pressing = Axis::ALL
+            .into_iter()
+            .find(|axis| self.bar(*axis).control.is_pressing());
+        let starts = matches!(event, InputEvent::PointerPressed { .. });
+        let ends = matches!(
+            event,
+            InputEvent::PointerReleased { .. } | InputEvent::PointerCancelled
+        );
+        let moves = matches!(event, InputEvent::PointerMoved { .. });
+        if !(starts || ends || moves) {
+            return (false, false);
+        }
+        let mut changed = false;
+        let mut taken = pressing.is_some();
+        for axis in Axis::ALL {
+            let on_it = self
+                .bar(axis)
+                .bounds
+                .is_some_and(|bounds| bounds.contains(self.pointer));
+            let reaches = match pressing {
+                Some(held) => held == axis,
+                None => moves && self.press.is_none() || starts && on_it,
+            };
+            if reaches {
+                taken |= starts;
+                changed |= self.with_bar(axis, |bar, bounds, (density, theme), damage| {
+                    bar.on_pointer(event, bounds, density, theme, damage)
+                });
+            }
+        }
+        (taken, changed)
+    }
+
+    fn pointer_moved(&mut self, to: Point) -> bool {
+        let density = self.density;
         let Some(press) = self.press.as_mut() else {
             return false;
         };
-        if !press.dragged && !past_drag_slop(press.origin, to, scale) {
+        if !press.dragged && !past_drag_slop(press.origin, to, density) {
             return false;
         }
         press.dragged = true;
-        let (dx, dy) = (to.x - press.last.x, to.y - press.last.y);
+        let (dx, dy) = (press.last.x - to.x, press.last.y - to.y);
         press.last = to;
-        self.follow = false;
-        self.viewport.pan_by(dx, dy);
-        self.viewport.clamp_pan(&self.map);
-        dx != 0 || dy != 0
+        self.scroll_by(i64::from(dx), i64::from(dy))
     }
 
-    fn released(&mut self, scale: Scale, now_ns: u64) -> bool {
-        let Some(press) = self.press.take() else {
-            return false;
-        };
-        if press.dragged {
-            return false;
-        }
-        self.clicked(scale, now_ns)
+    /// Whether the pointer is on something over the page that a press never
+    /// reaches the page through.
+    fn on_cover(&self) -> bool {
+        let details = self.details.as_ref().and_then(|details| details.bounds);
+        !self.area.contains(self.pointer)
+            || details.is_some_and(|panel| panel.contains(self.pointer))
     }
 
-    /// A click selects what it lands on. On a host with services it spreads
-    /// them, or folds them when that host was already selected and spread; on
-    /// a spread service it keeps its host spread; anywhere else it folds every
-    /// spread, and on empty canvas it clears the selection too.
-    fn clicked(&mut self, scale: Scale, now_ns: u64) -> bool {
-        if self.on_panel(self.pointer) {
-            return false;
+    /// What the pointer is on at `now_ns`: the topmost thing there, a listed
+    /// service before the card beneath it.
+    fn under(&self, now_ns: u64) -> Under {
+        if self.on_cover() {
+            return Under::Cover;
         }
-        self.lay_plates(scale, now_ns);
-        let Some(node) = self
-            .hit(self.pointer, scale.scale_length(NODE_RADIUS))
-            .and_then(|plate| self.map.node(plate.id))
-        else {
-            let deselected = self.deselect();
-            return self.fold_all(now_ns) | deselected;
+        for spread in self.spreads.iter().rev() {
+            let Some((host, tray)) = self.tray(spread) else {
+                continue;
+            };
+            let shown = self.unrolled(spread, &tray, now_ns);
+            if !shown.contains(self.pointer) {
+                continue;
+            }
+            let row = self
+                .offered
+                .get(&host)
+                .into_iter()
+                .flatten()
+                .zip(0..)
+                .map(|(id, index)| (*id, self.viewport.to_view(tray.row(index))))
+                .find(|(_, row)| row.contains(self.pointer));
+            return row.map_or(Under::Cover, |(id, row)| {
+                Under::Node(id, row.intersection(&shown))
+            });
+        }
+        let at = self.viewport.to_page(self.pointer);
+        self.layout
+            .places()
+            .find(|(_, place)| place.rect.contains(at))
+            .map_or(Under::Nothing, |(id, place)| {
+                Under::Node(id, self.viewport.to_view(place.rect))
+            })
+    }
+
+    /// The host `spread` lists the services of, and where the list stands:
+    /// within the page, or the window where a short page leaves it bare. The
+    /// window counts at the page's own size, so a zoom never moves the list.
+    fn tray(&self, spread: &Spread) -> Option<(NodeId, Tray)> {
+        let host = self.map.id_for(&spread.host)?;
+        let services = self.offered.get(&host)?.len();
+        let card = self.layout.place(host)?.rect;
+        let window = self.canvas.height.saturating_sub(self.footer());
+        let (across, down) = self.layout.size;
+        let room = (across, down.max(self.logical(window)));
+        Some((host, Tray::beside(card, services, room)))
+    }
+
+    fn trays(&self) -> impl Iterator<Item = (NodeId, Tray)> + '_ {
+        self.spreads.iter().filter_map(|spread| self.tray(spread))
+    }
+
+    /// What of `spread`'s list shows in the view at `now_ns`.
+    fn unrolled(&self, spread: &Spread, tray: &Tray, now_ns: u64) -> Rect {
+        let out = smoothstep(spread.fade.strength(now_ns));
+        self.viewport.to_view(tray.unrolled(out))
+    }
+
+    /// A click selects what it lands on. On a host with services it lists
+    /// them, or folds them when that host was already selected and listed; on
+    /// a listed service it keeps its host open; anywhere else it folds every
+    /// list, and on bare page it clears the selection too.
+    fn clicked(&mut self, now_ns: u64) -> bool {
+        let (id, _) = match self.under(now_ns) {
+            Under::Node(id, at) => (id, at),
+            Under::Cover => return false,
+            Under::Nothing => {
+                let deselected = self.select(None);
+                return self.fold_all(now_ns) | deselected;
+            }
         };
-        let (id, key) = (node.id, node.key.clone());
+        let Some(key) = self.map.node(id).map(|node| node.key.clone()) else {
+            return false;
+        };
         let again = self.selected.as_ref() == Some(&key);
         let host = self
             .owners
             .get(&id)
             .and_then(|host| self.map.node(*host))
             .map(|host| host.key.clone());
-        let spread = if self.offered.contains_key(&id) {
+        let moved = if self.offered.contains_key(&id) {
             if again && self.is_spread(&key) {
                 self.fold(&key, now_ns)
             } else {
@@ -600,20 +847,96 @@ impl MapView {
         } else {
             self.fold_all(now_ns)
         };
-        self.selected = Some(key);
-        spread || !again
+        let selected = self.select(Some(key));
+        moved | selected
+    }
+
+    /// Select `key`, or nothing, answering whether that is news. Its card is
+    /// brought into sight, and its details stand clear of it.
+    fn select(&mut self, key: Option<NodeKey>) -> bool {
+        if self.selected == key {
+            return false;
+        }
+        self.selected = key;
+        let place = self
+            .selected()
+            .and_then(|node| self.layout.place(node.id))
+            .map(|place| place.rect);
+        let mut leading = false;
+        if let Some(place) = place {
+            if self.viewport.reveal(place) {
+                self.show_bars();
+            }
+            let at = self.viewport.to_view(place);
+            leading = at.center().x > self.area.center().x;
+        }
+        *self.bar_mut(Axis::Facts) = Bar::new(Axis::Facts);
+        self.detail(leading);
+        true
+    }
+
+    /// State the selected node's details as the map now has them, on a panel
+    /// at the page's leading edge or its trailing one.
+    fn detail(&mut self, leading: bool) {
+        self.details = self.selected().map(|node| Details {
+            title: node.label.clone(),
+            facts: FactList::new(node_facts(node)),
+            leading,
+            bounds: None,
+        });
+        self.place_details();
+    }
+
+    /// Put the details panel in the page's upper corner away from the
+    /// selected card, as tall as its facts or as there is room for.
+    fn place_details(&mut self) {
+        let margin = self.px(PANEL_MARGIN);
+        let head = self.face(TextRole::SectionHeader).line_height() + 2 * margin;
+        let room = self.area.inset(margin);
+        let width = self.px(PANEL_WIDTH).min(room.width);
+        let line = FactList::row_height(self.density, &self.theme);
+        let breadth = ScrollBar::breadth(self.density, &self.theme);
+        let offset = self.bar(Axis::Facts).offset();
+        let mut bar = (None, (0, 0, 0));
+        if let Some(details) = self.details.as_mut() {
+            let list = details.facts.measured_height(self.density, &self.theme);
+            let height = (head + list + margin).min(room.height);
+            let fits = height > head + line && width > 2 * margin + breadth;
+            let left = if details.leading {
+                room.left()
+            } else {
+                room.right() - to_i32(width)
+            };
+            details.bounds = fits.then(|| Rect::new(left, room.top(), width, height));
+            let shown = height.saturating_sub(head + margin);
+            if let Some(panel) = details.bounds.filter(|_| shown < list) {
+                bar = (
+                    Some(Rect::new(
+                        panel.right() - to_i32(breadth + margin / 3),
+                        panel.top() + to_i32(head),
+                        breadth,
+                        shown,
+                    )),
+                    (u64::from(list), u64::from(shown), offset),
+                );
+            }
+        }
+        self.bar_mut(Axis::Facts).show(bar.0, bar.1, line);
     }
 
     /// The menu for whatever the secondary press landed on, anchored at it:
     /// the node under it, the selected node when it is the panel describing
     /// that node, else the map's own.
-    fn context_menu(&mut self, scale: Scale, now_ns: u64) -> Result<Box<NodeMenu>, Errno> {
-        self.lay_plates(scale, now_ns);
-        let pressed = if self.on_panel(self.pointer) {
-            self.selected.as_ref().and_then(|key| self.map.id_for(key))
-        } else {
-            self.hit(self.pointer, scale.scale_length(NODE_RADIUS))
-                .map(|plate| plate.id)
+    fn context_menu(&mut self, now_ns: u64) -> Result<Box<NodeMenu>, Errno> {
+        let on_details = self
+            .details
+            .as_ref()
+            .and_then(|details| details.bounds)
+            .is_some_and(|panel| panel.contains(self.pointer));
+        let pressed = match self.under(now_ns) {
+            Under::Node(id, _) => Some(id),
+            Under::Cover if on_details => self.selected().map(|node| node.id),
+            Under::Cover | Under::Nothing => None,
         };
         menu(pressed.and_then(|id| self.subject(id)), self.pointer).map(Box::new)
     }
@@ -636,9 +959,13 @@ impl MapView {
         })
     }
 
-    /// Spread `host`'s services and fold every other host's, answering whether
+    fn unroll_ms(&self) -> u16 {
+        self.theme.motion().duration(MotionInteraction::PanelOpen)
+    }
+
+    /// List `host`'s services and fold every other host's, answering whether
     /// anything is now on its way somewhere new. A host with no services has
-    /// nothing to spread.
+    /// nothing to list.
     fn spread(&mut self, host: &NodeKey, now_ns: u64) -> bool {
         if !self
             .map
@@ -647,80 +974,113 @@ impl MapView {
         {
             return false;
         }
-        let duration = self.motion.duration(MotionInteraction::PanelOpen);
+        let duration = self.unroll_ms();
         let mut changed = false;
         for other in self.spreads.iter_mut().filter(|other| other.host != *host) {
             changed |= retarget(&mut other.fade, now_ns, duration, 0);
         }
         if let Some(open) = self.spreads.iter_mut().find(|open| open.host == *host) {
-            return retarget(&mut open.fade, now_ns, duration, u8::MAX) | changed;
+            changed |= retarget(&mut open.fade, now_ns, duration, u8::MAX);
+        } else {
+            if self.spreads.len() >= MAX_SPREADS {
+                // Every list left is folding by now; the oldest snaps shut.
+                self.spreads.remove(0);
+            }
+            self.spreads.push(Spread {
+                host: host.clone(),
+                fade: Fade::start(now_ns, duration, 0, u8::MAX),
+            });
+            changed = true;
         }
-        if self.spreads.len() >= MAX_SPREADS {
-            // Every spread left is folding by now; the oldest snaps shut.
-            self.spreads.remove(0);
+        if changed {
+            self.show_page(self.viewport.scroll());
+            let tray = self
+                .spreads
+                .iter()
+                .find(|open| open.host == *host)
+                .and_then(|open| self.tray(open));
+            if let Some((_, tray)) = tray {
+                self.viewport.reveal(tray.rect);
+                self.show_bars();
+            }
         }
-        self.spreads.push(Spread {
-            host: host.clone(),
-            fade: Fade::start(now_ns, duration, 0, u8::MAX),
-        });
-        true
+        changed
     }
 
     /// Fold `host`'s services back in.
     fn fold(&mut self, host: &NodeKey, now_ns: u64) -> bool {
-        let duration = self.motion.duration(MotionInteraction::PanelOpen);
+        let duration = self.unroll_ms();
         self.spreads
             .iter_mut()
             .find(|spread| spread.host == *host)
             .is_some_and(|spread| retarget(&mut spread.fade, now_ns, duration, 0))
     }
 
-    /// Fold every spread host's services back in.
+    /// Fold every listed host's services back in.
     fn fold_all(&mut self, now_ns: u64) -> bool {
-        let duration = self.motion.duration(MotionInteraction::PanelOpen);
+        let duration = self.unroll_ms();
         self.spreads.iter_mut().fold(false, |changed, spread| {
             retarget(&mut spread.fade, now_ns, duration, 0) | changed
         })
     }
 
-    /// Nanoseconds until the next animation frame is due on a display
-    /// refreshing at `refresh`, or `None` when nothing is moving.
-    #[must_use]
-    pub fn next_frame_in(&self, now_ns: u64, refresh: RefreshRate) -> Option<u64> {
-        self.spreads
+    /// Nanoseconds until something is next due on a display refreshing at
+    /// `refresh`, or `None` when nothing is: the next frame of a moving list,
+    /// a held scroll bar's next step, or the page to be framed once more.
+    pub fn next_due_in(&mut self, now_ns: u64, refresh: RefreshRate) -> Option<u64> {
+        let frame = self
+            .spreads
             .iter()
             .filter_map(|spread| spread.fade.next_frame_in(now_ns, refresh))
+            .min();
+        let step = Axis::ALL
+            .into_iter()
+            .filter_map(|axis| self.bar_mut(axis).control.repeat_deadline(now_ns))
             .min()
+            .map(|due| due.saturating_sub(now_ns));
+        let framing = self.unframed.then_some(0);
+        [frame, step, framing].into_iter().flatten().min()
     }
 
-    /// The tooltip for the plate under the pointer: the region it covers and
+    /// Take the steps due at `now_ns` that move more than a list: a held
+    /// scroll bar's, and the page's framing once a list has folded away.
+    /// Answers whether the whole picture may have changed.
+    pub fn step(&mut self, now_ns: u64) -> bool {
+        let mut changed = core::mem::take(&mut self.unframed);
+        if changed {
+            self.show_page(self.viewport.scroll());
+        }
+        for axis in Axis::ALL {
+            if self.bar_mut(axis).control.repeat_due(now_ns) {
+                changed |= self.with_bar(axis, |bar, bounds, (density, theme), damage| {
+                    bar.repeat(now_ns, bounds, density, theme, damage)
+                });
+            }
+        }
+        changed
+    }
+
+    /// The tooltip for what is under the pointer: the region it covers and
     /// its one line. None while a gesture or an animation is under way, since
-    /// a tip would chase a moving plate.
-    pub fn tip(&mut self, scale: Scale, now_ns: u64) -> Option<(Rect, String)> {
+    /// a tip would chase a moving node.
+    #[must_use]
+    pub fn tip(&self, now_ns: u64) -> Option<(Rect, String)> {
         let moving = self.spreads.iter().any(|spread| spread.fade.running());
         if self.press.is_some() || self.pinch_from.is_some() || moving {
             return None;
         }
-        if self.on_panel(self.pointer) {
+        let Under::Node(id, at) = self.under(now_ns) else {
             return None;
-        }
-        self.lay_plates(scale, now_ns);
-        let radius = scale.scale_length(NODE_RADIUS);
-        let plate = self.hit(self.pointer, radius)?;
-        let node = self.map.node(plate.id)?;
-        Some((plate_rect(plate.at, radius), self.tip_line(node)))
+        };
+        let node = self.map.node(id)?;
+        Some((at.intersection(&self.area), self.tip_line(node)))
     }
 
     /// What a node's tooltip says: a service's name, type and port; a host's
     /// name and the services it offers; anything else's full name.
     fn tip_line(&self, node: &Node) -> String {
         let line = match (&node.endpoint, self.offered.get(&node.id)) {
-            (Some(endpoint), _) => format!(
-                "{} — {}, port {}",
-                node.label,
-                endpoint.short_type(),
-                endpoint.port
-            ),
+            (Some(endpoint), _) => format!("{} — {}", node.label, service_line(endpoint)),
             (None, Some(services)) => self.offering(&node.label, services),
             (None, None) => node.label.clone(),
         };
@@ -758,18 +1118,27 @@ impl MapView {
         format!("{head}{list}")
     }
 
-    fn wheel_pan(&mut self, dx: i32, dy: i32) -> bool {
-        let px_x = wheel_steps(dx, u64::from(WHEEL_STEP), &mut self.pan_carry.0);
-        let px_y = wheel_steps(dy, u64::from(WHEEL_STEP), &mut self.pan_carry.1);
-        if px_x == 0 && px_y == 0 {
-            return false;
+    /// Turn the wheel: with `Ctrl` it zooms the page about the pointer, and
+    /// without it scrolls the details panel under the pointer, else the page.
+    fn wheel(&mut self, dx: i32, dy: i32) -> bool {
+        if self.ctrl {
+            return self.wheel_zoom(dy);
         }
-        // Scrolling toward the end moves the view on, as dragging the content
-        // the other way does.
-        self.follow = false;
-        self.viewport.pan_by(clamp_i32(-px_x), clamp_i32(-px_y));
-        self.viewport.clamp_pan(&self.map);
-        true
+        let on_details = self
+            .details
+            .as_ref()
+            .and_then(|details| details.bounds)
+            .is_some_and(|panel| panel.contains(self.pointer));
+        let axes: &[Axis] = if on_details {
+            &[Axis::Facts]
+        } else {
+            &[Axis::Down, Axis::Across]
+        };
+        axes.iter().fold(false, |changed, axis| {
+            self.with_bar(*axis, |bar, bounds, (density, _), damage| {
+                bar.wheel(dx, dy, density, bounds, damage)
+            }) | changed
+        })
     }
 
     fn wheel_zoom(&mut self, dy: i32) -> bool {
@@ -787,20 +1156,12 @@ impl MapView {
         for _ in 0..steps.unsigned_abs() {
             zoom = zoom * u64::from(num) / u64::from(den);
         }
-        self.follow = false;
-        let before = self.viewport.zoom();
-        self.viewport.set_zoom_about(
-            self.local(self.pointer),
-            u32::try_from(zoom).unwrap_or(u32::MAX),
-        );
-        self.viewport.clamp_pan(&self.map);
-        self.viewport.zoom() != before
+        self.zoom_about(self.pointer, u32::try_from(zoom).unwrap_or(u32::MAX))
     }
 
     fn pinch(&mut self, phase: PinchPhase, ratio: u32, at: Point) -> bool {
         if phase == PinchPhase::Begin {
             self.pinch_from = Some(self.viewport.zoom());
-            self.follow = false;
         }
         let Some(from) = self.pinch_from else {
             return false;
@@ -814,396 +1175,296 @@ impl MapView {
             let scaled = u64::from(from) * u64::from(ratio) / u64::from(PINCH_SCALE_ONE);
             u32::try_from(scaled).unwrap_or(u32::MAX)
         };
-        let before = self.viewport.zoom();
-        self.viewport.set_zoom_about(self.local(at), target);
-        self.viewport.clamp_pan(&self.map);
-        self.viewport.zoom() != before
+        self.zoom_about(at, target)
     }
 
-    /// Draw the whole canvas into `surface` as it stands at `now_ns`, then let
+    /// Draw the whole window into `surface` as it stands at `now_ns`, then let
     /// go of every animation that frame finished.
-    pub fn render(&mut self, surface: &mut Surface, scale: Scale, theme: &Theme, now_ns: u64) {
-        if scale != self.scale {
-            self.scale = scale;
-            self.reframe();
-        }
-        let canvas = self.canvas;
-        if let (Ok(x), Ok(y)) = (u32::try_from(canvas.left()), u32::try_from(canvas.top())) {
-            surface.fill_rect(
-                x,
-                y,
-                canvas.width,
-                canvas.height,
-                Color::from(theme.palette().surface),
+    pub fn render(&mut self, surface: &mut Surface, now_ns: u64) {
+        let ground = Color::from(self.theme.palette().surface);
+        fill_area(surface, self.canvas, ground);
+        let mut rasters = core::mem::take(&mut self.rasters);
+        let mut painter = Painter::new(&self.viewport, self.density, &self.theme, &mut rasters);
+        let (x, y) = self.viewport.scroll();
+        surface.with_clip(0, 0, self.area.width, self.area.height, |surface| {
+            surface.with_origin(
+                u32::try_from(x).unwrap_or(0),
+                u32::try_from(y).unwrap_or(0),
+                |surface| {
+                    self.draw_page(surface, &mut painter);
+                    for spread in &self.spreads {
+                        self.draw_list(surface, &mut painter, spread, now_ns);
+                    }
+                },
             );
-        }
-        let body = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
-        let radius = scale.scale_length(NODE_RADIUS);
-        let frame = Frame {
-            radius,
-            bounds: canvas_bounds(canvas, radius),
-            selected: self.selected.as_ref().and_then(|key| self.map.id_for(key)),
-        };
-        self.lay_plates(scale, now_ns);
-        self.draw_map_edges(surface, scale);
-        self.painter.occupancy.reset(canvas);
-        self.draw_plates(surface, frame, theme, Layer::Map);
-        self.mark_plates(frame, Layer::Map, Pass::Map);
-        self.mark_plates(frame, Layer::SpreadHost, Pass::Map);
-        self.draw_names(surface, frame, scale, theme, body, Pass::Map);
-        if !self.spreads.is_empty() {
-            self.draw_spread_lines(surface, scale);
-            self.painter.overlay.reset(canvas);
-            self.draw_plates(surface, frame, theme, Layer::Service);
-            self.mark_plates(frame, Layer::Service, Pass::Spread);
-            self.mark_plates(frame, Layer::SpreadHost, Pass::Spread);
-            self.draw_names(surface, frame, scale, theme, body, Pass::Spread);
-            self.draw_plates(surface, frame, theme, Layer::SpreadHost);
-        }
-        self.panel = self.selected().and_then(|node| {
-            let facts = node_facts(node);
-            draw_panel(surface, canvas, &facts, &node.label, scale, theme, body)
         });
-        draw_notices(
-            surface,
-            canvas,
-            &self.notices,
-            self.map.truncated(),
-            scale,
-            theme,
-            body,
-        );
+        self.rasters = rasters;
+        for axis in [Axis::Down, Axis::Across] {
+            self.draw_bar(surface, axis);
+        }
+        self.draw_details(surface);
+        self.draw_notices(surface);
         self.settle(now_ns);
     }
 
-    /// Let go of every animation finished by `now_ns`: a host whose services
-    /// came all the way out keeps them there, and one whose services are all
-    /// the way in is no longer spread. [`render`](Self::render) does this once
-    /// it has drawn the frame; a shell whose due frame had nothing in sight to
-    /// draw calls it itself.
+    fn draw_page(&self, surface: &mut Surface, painter: &mut Painter<'_>) {
+        let drawn = |rect: Rect| self.viewport.drawn(rect);
+        for panel in &self.layout.panels {
+            let rule = panel
+                .rule
+                .map(|rule| self.viewport.drawn_point(Point::new(0, rule)).y);
+            painter.panel(surface, drawn(panel.rect), rule);
+        }
+        for line in &self.layout.lines {
+            if let Some(to) = self.map.node(line.to) {
+                let points = line.points.iter().map(|at| self.viewport.drawn_point(*at));
+                painter.line(surface, points, self.hue(to), line.heavy);
+            }
+        }
+        for heading in &self.layout.headings {
+            let area = drawn(heading.rect);
+            if !withheld(surface, area) {
+                painter.heading(surface, area, &self.title(heading.title));
+            }
+        }
+        let selected = self.selected().map(|node| node.id);
+        for (id, place) in self.layout.places() {
+            let area = drawn(place.rect);
+            let Some(node) = self.map.node(id).filter(|_| !withheld(surface, area)) else {
+                continue;
+            };
+            let look = node_look(node);
+            let selected = selected == Some(id);
+            match place.form {
+                Form::Card => painter.card(
+                    surface,
+                    area,
+                    &Card {
+                        node,
+                        look,
+                        lines: self.lines.get(slot(id)).map_or(&[], Vec::as_slice),
+                        selected,
+                        services: self.offered.get(&id).map_or(0, Vec::len),
+                    },
+                ),
+                Form::Chip => painter.chip(surface, area, look, &node.label, selected),
+            }
+        }
+    }
+
+    /// `spread`'s list of services as far out as it has come.
+    fn draw_list(
+        &self,
+        surface: &mut Surface,
+        painter: &mut Painter<'_>,
+        spread: &Spread,
+        now_ns: u64,
+    ) {
+        let Some((host, tray)) = self.tray(spread) else {
+            return;
+        };
+        let (Some(node), Some(card)) = (self.map.node(host), self.layout.place(host)) else {
+            return;
+        };
+        let shown = self
+            .viewport
+            .drawn(tray.unrolled(smoothstep(spread.fade.strength(now_ns))));
+        let Some((x, y)) = shown.surface_origin() else {
+            return;
+        };
+        let hue = node_look(node).hue;
+        let (from, to) = tray.stem(card.rect);
+        let stem = (
+            self.viewport.drawn_point(from),
+            self.viewport.drawn_point(to),
+        );
+        painter.tray(surface, shown, stem, hue);
+        surface.with_clip(x, y, shown.width, shown.height, |surface| {
+            let services = self.offered.get(&host).into_iter().flatten();
+            for (service, index) in services.filter_map(|id| self.map.node(*id)).zip(0..) {
+                painter.service(
+                    surface,
+                    self.viewport.drawn(tray.row(index)),
+                    Look {
+                        hue,
+                        ..node_look(service)
+                    },
+                    (
+                        &service.label,
+                        self.lines
+                            .get(slot(service.id))
+                            .and_then(|lines| lines.first())
+                            .map_or("", String::as_str),
+                    ),
+                    self.selected.as_ref() == Some(&service.key),
+                );
+            }
+        });
+    }
+
+    fn title(&self, title: Title) -> String {
+        match title {
+            Title::Group(group, hosts) => format!("{} · {hosts}", group.title()),
+            Title::Through(router) => {
+                let router = self.map.node(router).map_or("", |node| node.label.as_str());
+                format!("Through {router}")
+            }
+            Title::Elsewhere => String::from("On none of this machine's links"),
+        }
+    }
+
+    fn draw_bar(&self, surface: &mut Surface, axis: Axis) {
+        let bar = self.bar(axis);
+        if let Some(bounds) = bar.bounds {
+            bar.control
+                .render(surface, bounds, self.density, &self.theme);
+        }
+    }
+
+    /// The selected node's details, its facts scrolled as far as their bar
+    /// says.
+    fn draw_details(&self, surface: &mut Surface) {
+        let Some((details, panel)) = self
+            .details
+            .as_ref()
+            .and_then(|details| Some((details, details.bounds?)))
+        else {
+            return;
+        };
+        let palette = self.theme.palette();
+        if let Some((x, y)) = panel.surface_origin() {
+            let _ = paint_surface_plate(
+                surface,
+                (x, y, panel.width, panel.height),
+                (
+                    self.px(PANEL_RADIUS),
+                    plate_border(&self.theme, self.density),
+                ),
+                &self.theme,
+                (palette.surface_raised, ChromeLayer::Plate),
+            );
+        }
+        let margin = self.px(PANEL_MARGIN);
+        let font = self.face(TextRole::SectionHeader);
+        let inner = panel.inset(margin);
+        let title = Rect::new(inner.left(), inner.top(), inner.width, font.line_height());
+        write(
+            surface,
+            font,
+            title,
+            &details.title,
+            Color::from(palette.on_surface),
+        );
+        let top = title.bottom() + to_i32(margin);
+        let shown = Rect::new(
+            inner.left(),
+            top,
+            match self.bar(Axis::Facts).bounds {
+                Some(bar) => u32::try_from(bar.left() - inner.left())
+                    .unwrap_or(0)
+                    .saturating_sub(margin / 2),
+                None => inner.width,
+            },
+            u32::try_from(inner.bottom() - top).unwrap_or(0),
+        );
+        let list = details.facts.measured_height(self.density, &self.theme);
+        ScrollView::new(
+            ScrollOrientation::Vertical,
+            shown,
+            self.bar(Axis::Facts).offset(),
+        )
+        .paint(surface, |surface| {
+            details.facts.render(
+                surface,
+                Rect::new(shown.left(), shown.top(), shown.width, list),
+                self.density,
+                &self.theme,
+            );
+        });
+        self.draw_bar(surface, Axis::Facts);
+    }
+
+    fn draw_notices(&self, surface: &mut Surface) {
+        let footer = self.footer();
+        if footer == 0 {
+            return;
+        }
+        let palette = self.theme.palette();
+        let margin = self.px(PANEL_MARGIN);
+        let font = self.face(TextRole::Caption);
+        let band = Rect::new(
+            self.canvas.left(),
+            self.canvas.bottom() - to_i32(footer),
+            self.canvas.width,
+            footer,
+        );
+        fill_area(
+            surface,
+            Rect::new(
+                band.left(),
+                band.top(),
+                band.width,
+                plate_border(&self.theme, self.density),
+            ),
+            Color::from(palette.rim),
+        );
+        let mut row = Rect::new(
+            band.left() + to_i32(margin),
+            band.top() + to_i32(margin / 2),
+            band.width.saturating_sub(2 * margin),
+            font.line_height(),
+        );
+        let ink = Color::from(palette.on_surface_muted);
+        let room = usize::try_from(footer.saturating_sub(margin) / row.height.max(1)).unwrap_or(0);
+        let said = self.stated().count();
+        let kept = if said > room {
+            room.saturating_sub(1)
+        } else {
+            said
+        };
+        let rest = (said > kept).then(|| format!("And {} more.", said - kept));
+        for text in self.stated().take(kept).chain(rest.as_deref()) {
+            write(surface, font, row, text, ink);
+            row = Rect::new(row.left(), row.bottom(), row.width, row.height);
+        }
+    }
+
+    /// Let go of every animation finished by `now_ns`: a list that came all
+    /// the way out stays there, and one that is all the way in is gone.
+    /// [`render`](Self::render) does this once it has drawn the frame; a shell
+    /// whose due frame had nothing in sight to draw calls it itself.
     pub fn settle(&mut self, now_ns: u64) {
         for spread in &mut self.spreads {
             if spread.fade.running() && spread.fade.strength(now_ns) == spread.fade.target() {
                 spread.fade.settle();
             }
         }
+        let before = self.spreads.len();
         self.spreads
             .retain(|spread| spread.fade.running() || spread.fade.target() != 0);
+        self.unframed |= self.spreads.len() != before;
     }
 
-    /// Where every plate stands at `now_ns`, in drawing order: the map's own
-    /// nodes that are in sight, then each spread host's services as far out as
-    /// its spread has come, then the spread hosts themselves.
-    fn lay_plates(&mut self, scale: Scale, now_ns: u64) {
-        let bounds = canvas_bounds(self.canvas, scale.scale_length(NODE_RADIUS));
-        let mut hosts = [None; MAX_SPREADS];
-        for (slot, spread) in hosts.iter_mut().zip(&self.spreads) {
-            *slot = self.map.id_for(&spread.host);
-        }
-        let mut plates = core::mem::take(&mut self.plates);
-        let mut offsets = core::mem::take(&mut self.offsets);
-        plates.clear();
-        for node in self.map.nodes() {
-            if node.kind == NodeKind::Service || hosts.contains(&Some(node.id)) {
-                continue;
-            }
-            let at = self.window_point(node);
-            if bounds.contains(at) {
-                plates.push(Plate {
-                    id: node.id,
-                    at,
-                    layer: Layer::Map,
-                });
-            }
-        }
-        for (spread, host) in self.spreads.iter().zip(hosts) {
-            let Some(host) = host.and_then(|id| self.map.node(id)) else {
-                continue;
-            };
-            let Some(services) = self.offered.get(&host.id) else {
-                continue;
-            };
-            let out = i64::from(smoothstep(spread.fade.strength(now_ns)));
-            if out == 0 {
-                continue;
-            }
-            let centre = self.window_point(host);
-            spread_offsets(services.len(), outward(host.pos), scale, &mut offsets);
-            let travel = |offset: i32| {
-                i32::try_from(i64::from(offset) * out / i64::from(u8::MAX)).unwrap_or(offset)
-            };
-            for (&id, &(dx, dy)) in services.iter().zip(&offsets) {
-                plates.push(Plate {
-                    id,
-                    at: Point::new(
-                        centre.x.saturating_add(travel(dx)),
-                        centre.y.saturating_add(travel(dy)),
-                    ),
-                    layer: Layer::Service,
-                });
-            }
-        }
-        for host in hosts.into_iter().flatten() {
-            if let Some(node) = self.map.node(host) {
-                plates.push(Plate {
-                    id: host,
-                    at: self.window_point(node),
-                    layer: Layer::SpreadHost,
-                });
-            }
-        }
-        self.plates = plates;
-        self.offsets = offsets;
-    }
-
-    /// The topmost laid plate whose disc of `radius` holds `at`.
-    fn hit(&self, at: Point, radius: u32) -> Option<Plate> {
-        let limit = i64::from(radius) * i64::from(radius);
-        self.plates.iter().rev().copied().find(|plate| {
-            let dx = i64::from(plate.at.x) - i64::from(at.x);
-            let dy = i64::from(plate.at.y) - i64::from(at.y);
-            dx * dx + dy * dy <= limit
-        })
-    }
-
-    /// Where `node` is drawn on the canvas when it is not out of a spread host.
-    fn window_point(&self, node: &Node) -> Point {
-        let at = self.viewport.to_window(node.pos);
-        Point::new(at.x + self.canvas.origin.x, at.y + self.canvas.origin.y)
-    }
-
-    /// The rectangle a frame that only moves services must repaint: all that
-    /// every moving spread can reach — its host, its services' plates at their
-    /// farthest, the lines to them and the names under them — clipped to the
-    /// canvas, or `None` when nothing in sight moves. The map beneath a spread
-    /// is laid out as if nothing were spread, so nothing outside it changes.
-    pub fn frame_damage(&mut self, scale: Scale, theme: &Theme) -> Option<Rect> {
-        let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
-        let radius = scale.scale_length(NODE_RADIUS);
-        let reach = to_i32(plate_reach(radius));
-        let pad = scale.scale_length(BACKING_PAD);
-        let side = reach.max(to_i32(
-            scale.scale_length(LABEL_WIDTH) / 2 + font.text_width(ELLIPSIS) + pad,
-        ));
-        let below = reach.max(to_i32(radius + radius / 3 + font.line_height() + pad));
-        let mut offsets = core::mem::take(&mut self.offsets);
-        let mut damage: Option<Rect> = None;
-        for spread in self.spreads.iter().filter(|spread| spread.fade.running()) {
-            let Some(host) = self
-                .map
-                .id_for(&spread.host)
-                .and_then(|id| self.map.node(id))
-            else {
-                continue;
-            };
-            let Some(services) = self.offered.get(&host.id) else {
-                continue;
-            };
-            spread_offsets(services.len(), outward(host.pos), scale, &mut offsets);
-            let (left, right, top, bottom) =
-                offsets
-                    .iter()
-                    .fold((0, 0, 0, 0), |(left, right, top, bottom), &(dx, dy)| {
-                        (left.min(dx), right.max(dx), top.min(dy), bottom.max(dy))
-                    });
-            let centre = self.window_point(host);
-            let x = centre.x.saturating_add(left).saturating_sub(side);
-            let y = centre.y.saturating_add(top).saturating_sub(reach);
-            let far_x = centre.x.saturating_add(right).saturating_add(side);
-            let far_y = centre.y.saturating_add(bottom).saturating_add(below);
-            let reached = Rect::new(
-                x,
-                y,
-                u32::try_from(far_x.saturating_sub(x)).unwrap_or(0),
-                u32::try_from(far_y.saturating_sub(y)).unwrap_or(0),
-            );
-            damage = Some(damage.map_or(reached, |so_far| so_far.union(&reached)));
-        }
-        self.offsets = offsets;
-        damage
-            .map(|damage| damage.intersection(&self.canvas))
-            .filter(|damage| !damage.is_empty())
-    }
-
-    /// Every edge between the map's own nodes, each in the hue of the node it
-    /// leads to; the default route and named routes heavier.
-    fn draw_map_edges(&self, surface: &mut Surface, scale: Scale) {
-        let thin = line_weight(scale, 2);
-        let thick = line_weight(scale, 3);
-        for edge in self.map.edges() {
-            let (Some(from), Some(to)) = (self.map.node(edge.from), self.map.node(edge.to)) else {
-                continue;
-            };
-            if from.kind == NodeKind::Service || to.kind == NodeKind::Service {
-                continue;
-            }
-            let weight = match edge.kind {
-                EdgeKind::Default | EdgeKind::Routes => thick,
-                _ => thin,
-            };
-            stroke(
-                surface,
-                self.window_point(from),
-                self.window_point(to),
-                weight,
-                self.hue(to),
-            );
-        }
-    }
-
-    /// The line from each spread host to each of its services that is out, in
-    /// the host's hue.
-    fn draw_spread_lines(&self, surface: &mut Surface, scale: Scale) {
-        let thin = line_weight(scale, 2);
-        for plate in self
-            .plates
+    /// The rectangle a frame that only moves lists must repaint: all that each
+    /// moving list can cover, and the stem to its card, clipped to the view —
+    /// or `None` when nothing in sight moves. The page beneath a list is laid
+    /// out as if nothing were listed, so nothing outside it changes.
+    #[must_use]
+    pub fn frame_damage(&self) -> Option<Rect> {
+        self.spreads
             .iter()
-            .filter(|plate| plate.layer == Layer::Service)
-        {
-            let host = self
-                .owners
-                .get(&plate.id)
-                .and_then(|host| self.map.node(*host));
-            if let Some(host) = host {
-                stroke(
-                    surface,
-                    self.window_point(host),
-                    plate.at,
-                    thin,
-                    node_look(host).hue,
-                );
-            }
-        }
-    }
-
-    /// Every laid plate of `layer` that is in sight.
-    fn draw_plates(&mut self, surface: &mut Surface, frame: Frame, theme: &Theme, layer: Layer) {
-        let small = BitmapFont::for_role(theme.fonts(), TextRole::Caption, self.scale);
-        for plate in self.plates.iter().filter(|plate| plate.layer == layer) {
-            if !frame.bounds.contains(plate.at) {
-                continue;
-            }
-            let Some(node) = self.map.node(plate.id) else {
-                continue;
-            };
-            let badge = Badge {
-                node,
-                centre: plate.at,
-                radius: frame.radius,
-                look: Look {
-                    hue: self.hue(node),
-                    ..node_look(node)
-                },
-                selected: frame.selected == Some(node.id),
-                services: self.offered.get(&node.id).map_or(0, Vec::len),
-            };
-            self.painter
-                .node(surface, &self.unit_circle, &badge, theme, small);
-        }
-    }
-
-    /// Mark every laid plate of `layer` in `pass`'s occupancy, so none of its
-    /// names is drawn over one.
-    fn mark_plates(&mut self, frame: Frame, layer: Layer, pass: Pass) {
-        let occupancy = self.painter.occupancy_for(pass);
-        for plate in self.plates.iter().filter(|plate| plate.layer == layer) {
-            if frame.bounds.contains(plate.at) {
-                occupancy.mark(plate_rect(plate.at, frame.radius));
-            }
-        }
-    }
-
-    /// Every name in `pass` that has room, the selection's first, none drawn
-    /// over a plate or another name of that pass. The map's names belong to
-    /// its own nodes and the spread hosts; a spread's names belong to the
-    /// services out, and stand on a backing so they read over the map beneath.
-    fn draw_names(
-        &mut self,
-        surface: &mut Surface,
-        frame: Frame,
-        scale: Scale,
-        theme: &Theme,
-        font: BitmapFont,
-        pass: Pass,
-    ) {
-        let selected = frame.selected;
-        let ours = |plate: &&Plate| (plate.layer == Layer::Service) == (pass == Pass::Spread);
-        let chosen = self
-            .plates
-            .iter()
-            .filter(ours)
-            .filter(|plate| Some(plate.id) == selected);
-        let rest = self
-            .plates
-            .iter()
-            .filter(ours)
-            .filter(|plate| Some(plate.id) != selected);
-        let pad = scale.scale_length(BACKING_PAD);
-        let occupancy = self.painter.occupancy_for(pass);
-        for plate in chosen.chain(rest) {
-            if !frame.bounds.contains(plate.at) {
-                continue;
-            }
-            let Some(node) = self.map.node(plate.id) else {
-                continue;
-            };
-            let Some(label) = Label::plan(font, plate.at, frame.radius, &node.label, scale) else {
-                continue;
-            };
-            let footprint = match pass {
-                Pass::Map => label.rect,
-                Pass::Spread => label.rect.outset(pad),
-            };
-            if Some(node.id) == selected {
-                occupancy.mark(footprint);
-            } else if !occupancy.claim(footprint) {
-                continue;
-            }
-            if pass == Pass::Spread {
-                fill_backing(surface, footprint, theme);
-            }
-            label.draw(surface, font, theme);
-        }
-    }
-}
-
-/// Which of a frame's two name passes a plate's name belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pass {
-    /// The map's own nodes, laid out as if nothing were spread.
-    Map,
-    /// The services spread hosts have out, over the map.
-    Spread,
-}
-
-/// A line from `a` to `b`, `weight` subpixels wide, in `hue`.
-fn stroke(surface: &mut Surface, a: Point, b: Point, weight: i32, hue: BadgeHue) {
-    surface.stroke_polyline(
-        &[
-            (a.x * SUBPIXEL, a.y * SUBPIXEL),
-            (b.x * SUBPIXEL, b.y * SUBPIXEL),
-        ],
-        weight,
-        hue.middle(),
-    );
-}
-
-/// A line `logical` pixels wide at `scale`, in subpixels.
-fn line_weight(scale: Scale, logical: u32) -> i32 {
-    to_i32(scale.scale_length(logical)).saturating_mul(SUBPIXEL)
-}
-
-/// The canvas-coloured pill a spread service's name stands on.
-fn fill_backing(surface: &mut Surface, backing: Rect, theme: &Theme) {
-    if let Some((x, y)) = backing.surface_origin() {
-        surface.fill_round_rect(
-            x,
-            y,
-            backing.width,
-            backing.height,
-            backing.height / 2,
-            Color::from(theme.palette().surface),
-        );
+            .filter(|spread| spread.fade.running())
+            .filter_map(|spread| {
+                let (host, tray) = self.tray(spread)?;
+                let card = self.layout.place(host)?.rect;
+                Some(
+                    self.viewport
+                        .to_view(tray.rect.union(&card))
+                        .intersection(&self.area),
+                )
+            })
+            .filter(|reach| !reach.is_empty())
+            .reduce(|reach, other| reach.union(&other))
     }
 }
 
@@ -1215,585 +1476,6 @@ fn retarget(fade: &mut Fade, now_ns: u64, duration_ms: u16, to: u8) -> bool {
     }
     *fade = Fade::start(now_ns, duration_ms, fade.strength(now_ns), to);
     true
-}
-
-/// The direction away from this machine at graph point `pos`, in radians;
-/// straight up for this machine itself.
-fn outward(pos: Point) -> f64 {
-    if pos == Point::ORIGIN {
-        -FRAC_PI_2
-    } else {
-        mathf::atan2(f64::from(pos.y), f64::from(pos.x))
-    }
-}
-
-/// Where each of `count` services stands around its host when fully spread,
-/// as offsets from the host's centre in device pixels at `scale`: on arcs
-/// centred on `outward`, the nearest [`SPREAD_FIRST_ARC`] out and each further
-/// one [`SPREAD_ARC_STEP`] beyond, each holding as many as fit along it
-/// [`SPREAD_PITCH`] apart.
-fn spread_offsets(count: usize, outward: f64, scale: Scale, out: &mut Vec<(i32, i32)>) {
-    out.clear();
-    let pitch = scale.scale_length(SPREAD_PITCH).max(1);
-    let step = scale.scale_length(SPREAD_ARC_STEP).max(1);
-    let mut radius = scale.scale_length(SPREAD_FIRST_ARC).max(1);
-    while out.len() < count {
-        let carries =
-            u64::from(SPREAD_ARC_MILLIRADIANS) * u64::from(radius) / (1000 * u64::from(pitch)) + 1;
-        let here = usize::try_from(carries)
-            .unwrap_or(usize::MAX)
-            .min(count - out.len());
-        let gap = f64::from(pitch) / f64::from(radius);
-        let first = outward - gap * f64::from(u32::try_from(here - 1).unwrap_or(0)) / 2.0;
-        for place in 0..here {
-            let angle = first + gap * f64::from(u32::try_from(place).unwrap_or(0));
-            out.push((
-                mathf::round_i32(f64::from(radius) * mathf::cos(angle)),
-                mathf::round_i32(f64::from(radius) * mathf::sin(angle)),
-            ));
-        }
-        radius = radius.saturating_add(step);
-    }
-}
-
-/// What one frame's node and label passes share.
-#[derive(Clone, Copy)]
-struct Frame {
-    /// A node's plate radius at this frame's density.
-    radius: u32,
-    /// The canvas widened by a plate, so a node half off the edge still draws.
-    bounds: Rect,
-    /// The selected node, if it is still on the map.
-    selected: Option<NodeId>,
-}
-
-/// One node's whole badge as a frame draws it.
-struct Badge<'a> {
-    node: &'a Node,
-    centre: Point,
-    radius: u32,
-    look: Look,
-    selected: bool,
-    /// How many services the node offers, which its count states.
-    services: usize,
-}
-
-impl Painter {
-    fn occupancy_for(&mut self, pass: Pass) -> &mut Occupancy {
-        match pass {
-            Pass::Map => &mut self.occupancy,
-            Pass::Spread => &mut self.overlay,
-        }
-    }
-
-    /// A node's halo (accented when selected), its badge, the liveness light
-    /// on one lower shoulder, its system's emblem on the other, and the count
-    /// of the services it offers on its upper shoulder.
-    fn node(
-        &mut self,
-        surface: &mut Surface,
-        unit_circle: &[(f64, f64)],
-        badge: &Badge<'_>,
-        theme: &Theme,
-        small: BitmapFont,
-    ) {
-        let palette = theme.palette();
-        let (centre, radius) = (badge.centre, badge.radius);
-        // A halo in the canvas colour parts the plate from the edges passing
-        // under it; a selected node's is the accent, and wider.
-        let (halo, halo_width) = if badge.selected {
-            (Color::from(palette.accent), radius / 5)
-        } else {
-            (Color::from(palette.surface), radius / 10)
-        };
-        self.disc(
-            surface,
-            unit_circle,
-            centre,
-            radius + halo_width.max(1),
-            halo,
-        );
-        let r = i32::try_from(radius).unwrap_or(0);
-        if let Some(plate) = self.plate(badge.look.glyph, badge.look.hue, radius * 2) {
-            surface.blit(centre.x - r, centre.y - r, plate);
-        }
-
-        let shoulder = i32::try_from(radius * 7 / 10).unwrap_or(0);
-        if let Some(emblem) = os_emblem(badge.node.classification.os) {
-            let at = Point::new(centre.x - shoulder, centre.y + shoulder);
-            let sticker = (radius / 2).max(2);
-            self.disc(
-                surface,
-                unit_circle,
-                at,
-                sticker + 1,
-                Color::from(palette.surface),
-            );
-            self.disc(surface, unit_circle, at, sticker, EMBLEM_PLATE);
-            let side = sticker * 8 / 5;
-            let inset = i32::try_from(side / 2).unwrap_or(0);
-            if let Some(mask) = self.glyph(emblem, side) {
-                surface.blit_tinted(at.x - inset, at.y - inset, mask, EMBLEM_INK);
-            }
-        }
-
-        let light = match badge.node.liveness {
-            Liveness::Reachable => Some(Color::from(palette.success)),
-            Liveness::Unreachable => Some(Color::from(palette.danger)),
-            Liveness::Advertised => Some(Color::from(palette.accent)),
-            Liveness::Unknown => None,
-        };
-        if let Some(light) = light {
-            let dot = Point::new(centre.x + shoulder, centre.y + shoulder);
-            let dot_radius = (radius / 4).max(2);
-            self.disc(
-                surface,
-                unit_circle,
-                dot,
-                dot_radius + 1,
-                Color::from(palette.surface),
-            );
-            self.disc(surface, unit_circle, dot, dot_radius, light);
-        }
-
-        if badge.services > 0 {
-            let count = COUNTS.get(badge.services).copied().unwrap_or(COUNT_MORE);
-            let at = Point::new(centre.x + shoulder, centre.y - shoulder);
-            draw_count(surface, at, count, theme, small);
-        }
-    }
-
-    fn disc(
-        &mut self,
-        surface: &mut Surface,
-        unit_circle: &[(f64, f64)],
-        centre: Point,
-        radius: u32,
-        ink: Color,
-    ) {
-        let r = f64::from(radius) * f64::from(SUBPIXEL);
-        let (cx, cy) = (centre.x * SUBPIXEL, centre.y * SUBPIXEL);
-        self.polygon.clear();
-        self.polygon.extend(
-            unit_circle
-                .iter()
-                .map(|&(c, s)| (cx + mathf::round_i32(r * c), cy + mathf::round_i32(r * s))),
-        );
-        Canvas::fill_polygon_subpixel(surface, &self.polygon, ink, &mut self.scratch);
-    }
-
-    /// `kind` in white on a disc of `hue` `side` pixels across, rasterised
-    /// once and kept.
-    fn plate(&mut self, kind: IconKind, hue: BadgeHue, side: u32) -> Option<&Surface> {
-        let key = (kind, hue, side);
-        if !self.plates.contains_key(&key) {
-            if self.plates.len() >= MAX_CACHED_RASTERS {
-                self.plates.clear();
-            }
-            let raster = badge(kind, hue, PlateShape::Round, side)?;
-            self.plates.insert(key, raster);
-        }
-        self.plates.get(&key)
-    }
-
-    /// `kind`'s coverage mask at `side` pixels, rasterised once and kept: the
-    /// ink is applied as it is drawn, so one mask serves every colour.
-    fn glyph(&mut self, kind: IconKind, side: u32) -> Option<&Surface> {
-        let key = (kind, side);
-        if !self.glyphs.contains_key(&key) {
-            if self.glyphs.len() >= MAX_CACHED_RASTERS {
-                self.glyphs.clear();
-            }
-            let raster = glyph_mask(kind, side)?;
-            self.glyphs.insert(key, raster);
-        }
-        self.glyphs.get(&key)
-    }
-}
-
-/// A host's count of services: `text` on an accent pill centred at `at`,
-/// rimmed in the canvas colour so it reads apart from the plate under it.
-fn draw_count(surface: &mut Surface, at: Point, text: &str, theme: &Theme, font: BitmapFont) {
-    let palette = theme.palette();
-    let height = font.line_height();
-    let width = (font.text_width(text) + height / 2).max(height);
-    let pill = Rect::new(
-        at.x - i32::try_from(width / 2).unwrap_or(0),
-        at.y - i32::try_from(height / 2).unwrap_or(0),
-        width,
-        height,
-    );
-    let (Ok(left), Ok(top)) = (
-        u32::try_from(pill.left().saturating_sub(1)),
-        u32::try_from(pill.top().saturating_sub(1)),
-    ) else {
-        return;
-    };
-    surface.fill_round_rect(
-        left,
-        top,
-        width + 2,
-        height + 2,
-        height / 2 + 1,
-        Color::from(palette.surface),
-    );
-    surface.fill_round_rect(
-        left + 1,
-        top + 1,
-        width,
-        height,
-        height / 2,
-        Color::from(palette.accent),
-    );
-    let pen = pill.left() + i32::try_from((width - font.text_width(text)) / 2).unwrap_or(0);
-    font.draw_text(
-        surface,
-        pen,
-        pill.top(),
-        text,
-        Color::from(palette.on_accent),
-    );
-}
-
-/// How a node is drawn: what it is when that is fixed, else what passive
-/// inference made of it. Computers are blue, servers graphite, the routers and
-/// switches traffic passes through orange, interfaces and the air sky,
-/// networks indigo, printers purple, storage teal, phones green, connected
-/// devices pink, and what nothing has identified grey. A service is drawn as
-/// what it is shared from; [`MapView`] gives it its host's hue.
-#[must_use]
-pub fn node_look(node: &Node) -> Look {
-    let (glyph, hue) = match node.kind {
-        NodeKind::LocalHost => (IconKind::Computer, BadgeHue::Blue),
-        NodeKind::Interface => (IconKind::Ethernet, BadgeHue::Sky),
-        NodeKind::Subnet => (IconKind::Subnet, BadgeHue::Indigo),
-        NodeKind::Service => (IconKind::Sharing, BadgeHue::Grey),
-        NodeKind::Switch => (IconKind::NetworkSwitch, BadgeHue::Orange),
-        NodeKind::AccessPoint => (IconKind::WiFi, BadgeHue::Sky),
-        NodeKind::Beyond => (IconKind::Networking, BadgeHue::Indigo),
-        NodeKind::Neighbour | NodeKind::RemoteHost | NodeKind::Router | NodeKind::Gateway => {
-            match node.classification.device {
-                DeviceClass::Unknown => match node.kind {
-                    NodeKind::Router | NodeKind::Gateway => (IconKind::Router, BadgeHue::Orange),
-                    _ => (IconKind::DeviceUnknown, BadgeHue::Grey),
-                },
-                DeviceClass::LocalHost | DeviceClass::Desktop => {
-                    (IconKind::Computer, BadgeHue::Blue)
-                }
-                DeviceClass::Laptop => (IconKind::Laptop, BadgeHue::Blue),
-                DeviceClass::Server => (IconKind::Server, BadgeHue::Graphite),
-                DeviceClass::Router => (IconKind::Router, BadgeHue::Orange),
-                DeviceClass::Switch => (IconKind::NetworkSwitch, BadgeHue::Orange),
-                DeviceClass::AccessPoint => (IconKind::WiFi, BadgeHue::Sky),
-                DeviceClass::Printer => (IconKind::Printer, BadgeHue::Purple),
-                DeviceClass::Phone => (IconKind::Phone, BadgeHue::Green),
-                DeviceClass::Nas => (IconKind::Nas, BadgeHue::Teal),
-                DeviceClass::Iot => (IconKind::IotDevice, BadgeHue::Pink),
-            }
-        }
-    };
-    Look { glyph, hue }
-}
-
-/// The emblem a host's inferred operating system is marked with, for a
-/// family that has one: a router's or switch's own glyph already says what
-/// it runs, and this machine is labelled as itself.
-#[must_use]
-pub fn os_emblem(os: OsFamily) -> Option<IconKind> {
-    match os {
-        OsFamily::Linux => Some(IconKind::OsLinux),
-        OsFamily::Android => Some(IconKind::OsAndroid),
-        OsFamily::Windows => Some(IconKind::OsWindows),
-        OsFamily::MacOs | OsFamily::Ios => Some(IconKind::OsApple),
-        OsFamily::Unknown | OsFamily::Tairix | OsFamily::NetworkOs => None,
-    }
-}
-
-/// What the detail panel says of a node.
-fn node_facts(node: &Node) -> Vec<Fact> {
-    let mut facts =
-        Vec::with_capacity(8 + node.addrs.len() + node.facts.len() + node.evidence.len());
-    facts.push(Fact::new("Kind", kind_name(node.kind)));
-    let class = node.classification;
-    if class.device != DeviceClass::Unknown {
-        facts.push(Fact::new(
-            "Looks like",
-            guess(class_name(class.device), class.device_confidence),
-        ));
-    }
-    if class.os != OsFamily::Unknown {
-        facts.push(Fact::new(
-            "Runs",
-            guess(os_name(class.os), class.os_confidence),
-        ));
-    }
-    for addr in &node.addrs {
-        let (family, bytes) = address_parts(*addr);
-        facts.push(Fact::new("Address", render_ip(family, &bytes)));
-    }
-    if let Some(mac) = node.mac {
-        let rendered = render_mac(mac);
-        let shown = if assigned_oui(mac).is_some() {
-            rendered
-        } else {
-            format!("{rendered} (locally administered)")
-        };
-        facts.push(Fact::new("Hardware address", shown));
-    }
-    if let Some(endpoint) = &node.endpoint {
-        facts.push(Fact::new("Service type", endpoint.service_type.as_str()));
-        facts.push(Fact::new("Port", format!("{}", endpoint.port)));
-        facts.push(Fact::new("Host", endpoint.host.as_str()));
-        if !endpoint.text.is_empty() {
-            facts.push(Fact::new("TXT data", endpoint.text.join(" ")));
-        }
-    }
-    for (key, value) in &node.facts {
-        facts.push(Fact::new(fact_label(key), value.as_str()));
-    }
-    for evidence in &node.evidence {
-        facts.push(Fact::new("Evidence", evidence_line(evidence)));
-    }
-    facts
-}
-
-/// A guess as the panel states it: the name, and how sure unless certain.
-fn guess(name: &str, confidence: u8) -> String {
-    if confidence >= 100 {
-        String::from(name)
-    } else {
-        format!("{name} ({confidence}% sure)")
-    }
-}
-
-/// What one piece of evidence was, and what it suggested.
-fn evidence_line(evidence: &Evidence) -> String {
-    let seen = match &evidence.seen {
-        Seen::Gateway => String::from("Is the default gateway"),
-        Seen::Router => String::from("Routes to another network"),
-        Seen::Vendor(name) => format!("Made by {name}"),
-        Seen::Service(service) => format!("Advertises {service}"),
-        Seen::Model(model) => format!("Names its model {model}"),
-        Seen::MacOsVersion => String::from("States a macOS version"),
-        Seen::ReplyTtl(ttl) => format!("Replied with hop limit {ttl}"),
-        Seen::OpenPort(port) => format!("Has port {port} open"),
-    };
-    let device = evidence.device.map(|(class, _)| class_name(class));
-    let os = evidence.os.map(|(family, _)| os_name(family));
-    match (device, os) {
-        (Some(device), Some(os)) => format!("{seen} ({device}, {os})"),
-        (Some(one), None) | (None, Some(one)) => format!("{seen} ({one})"),
-        (None, None) => seen,
-    }
-}
-
-fn kind_name(kind: NodeKind) -> &'static str {
-    match kind {
-        NodeKind::LocalHost => "This machine",
-        NodeKind::Interface => "Network interface",
-        NodeKind::Subnet => "Network",
-        NodeKind::Neighbour => "Host on the network",
-        NodeKind::Service => "Service",
-        NodeKind::Router => "Router",
-        NodeKind::Gateway => "Default gateway",
-        NodeKind::Switch => "Switch",
-        NodeKind::AccessPoint => "Access point",
-        NodeKind::RemoteHost => "Remote host",
-        NodeKind::Beyond => "Beyond this network",
-    }
-}
-
-fn os_name(os: OsFamily) -> &'static str {
-    match os {
-        OsFamily::Unknown => "Unknown",
-        OsFamily::Tairix => "TAIRiX",
-        OsFamily::Linux => "Linux",
-        OsFamily::Android => "Android",
-        OsFamily::Windows => "Windows",
-        OsFamily::MacOs => "macOS",
-        OsFamily::Ios => "iOS",
-        OsFamily::NetworkOs => "Network equipment OS",
-    }
-}
-
-fn class_name(class: DeviceClass) -> &'static str {
-    match class {
-        DeviceClass::Unknown => "Unknown",
-        DeviceClass::LocalHost => "This machine",
-        DeviceClass::Desktop => "Desktop computer",
-        DeviceClass::Laptop => "Laptop",
-        DeviceClass::Server => "Server",
-        DeviceClass::Router => "Router",
-        DeviceClass::Switch => "Switch",
-        DeviceClass::AccessPoint => "Access point",
-        DeviceClass::Printer => "Printer",
-        DeviceClass::Phone => "Phone",
-        DeviceClass::Nas => "Network storage",
-        DeviceClass::Iot => "Connected device",
-    }
-}
-
-fn fact_label(key: &str) -> &str {
-    match key {
-        "vendor" => "Made by",
-        "mtu" => "MTU",
-        "kind" => "Link",
-        "neighbor" => "Reachability",
-        "dns name" => "DNS name",
-        "local name" => "Local name",
-        other => other,
-    }
-}
-
-/// The canvas widened by a node's radius, so a node half off the edge still
-/// draws its visible half.
-fn canvas_bounds(canvas: Rect, radius: u32) -> Rect {
-    canvas.outset(radius.saturating_mul(2))
-}
-
-/// How far a node's plate and its widest halo reach from its centre.
-fn plate_reach(radius: u32) -> u32 {
-    radius + radius / 5 + 1
-}
-
-/// The square a node's plate and halo cover.
-fn plate_rect(centre: Point, radius: u32) -> Rect {
-    let reach = plate_reach(radius);
-    let half = to_i32(reach);
-    Rect::new(centre.x - half, centre.y - half, reach * 2, reach * 2)
-}
-
-/// A node's name as it will be drawn under its plate: the text, elided to the
-/// widest a label is drawn, and the box it fills.
-struct Label<'a> {
-    shown: &'a str,
-    elided: bool,
-    rect: Rect,
-}
-
-impl<'a> Label<'a> {
-    /// Where `label` goes under the plate of a node at `centre`, or `None` for
-    /// a node with no name.
-    fn plan(
-        font: BitmapFont,
-        centre: Point,
-        radius: u32,
-        label: &'a str,
-        scale: Scale,
-    ) -> Option<Self> {
-        if label.is_empty() {
-            return None;
-        }
-        let (shown, elided) = font.elide_to_width(label, scale.scale_length(LABEL_WIDTH));
-        let ellipsis = if elided { font.text_width(ELLIPSIS) } else { 0 };
-        let width = font.text_width(shown) + ellipsis;
-        let x = centre.x - i32::try_from(width / 2).unwrap_or(0);
-        let y = centre.y + i32::try_from(radius + radius / 3).unwrap_or(0);
-        Some(Self {
-            shown,
-            elided,
-            rect: Rect::new(x, y, width, font.line_height()),
-        })
-    }
-
-    fn draw(&self, surface: &mut Surface, font: BitmapFont, theme: &Theme) {
-        let ink = Color::from(theme.palette().on_surface);
-        let pen = font.draw_text(surface, self.rect.left(), self.rect.top(), self.shown, ink);
-        if self.elided {
-            font.draw_text(surface, pen, self.rect.top(), ELLIPSIS, ink);
-        }
-    }
-}
-
-/// The detail panel in the canvas's top-right corner, answering the rectangle
-/// it covers, or `None` when the canvas has no room for one.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the panel's whole drawing context, each part used once"
-)]
-fn draw_panel(
-    surface: &mut Surface,
-    canvas: Rect,
-    facts: &[Fact],
-    title: &str,
-    scale: Scale,
-    theme: &Theme,
-    font: BitmapFont,
-) -> Option<Rect> {
-    let palette = theme.palette();
-    let margin = scale.scale_length(12);
-    let width = scale
-        .scale_length(PANEL_WIDTH)
-        .min(canvas.width.saturating_sub(margin * 2));
-    if width == 0 {
-        return None;
-    }
-    let list = FactList::new(facts.to_vec());
-    let title_height = font.line_height() + margin;
-    let height = (title_height + list.measured_height(scale, theme) + margin)
-        .min(canvas.height.saturating_sub(margin * 2));
-    let x = canvas.right() - i32::try_from(width + margin).unwrap_or(0);
-    let y = canvas.top() + i32::try_from(margin).unwrap_or(0);
-    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
-        return None;
-    };
-    surface.fill_round_rect(
-        px,
-        py,
-        width,
-        height,
-        scale.scale_length(8),
-        Color::from(palette.surface_raised),
-    );
-    let inset = i32::try_from(margin).unwrap_or(0);
-    let (shown, _) = font.elide_to_width(title, width.saturating_sub(margin * 2));
-    font.draw_text(
-        surface,
-        x + inset,
-        y + inset / 2,
-        shown,
-        Color::from(palette.on_surface),
-    );
-    let list_top = y + i32::try_from(title_height).unwrap_or(0);
-    list.render(
-        surface,
-        Rect::new(
-            x + inset,
-            list_top,
-            width.saturating_sub(margin * 2),
-            height.saturating_sub(title_height + margin),
-        ),
-        scale,
-        theme,
-    );
-    Some(Rect::new(x, y, width, height))
-}
-
-fn draw_notices(
-    surface: &mut Surface,
-    canvas: Rect,
-    notices: &[String],
-    truncated: bool,
-    scale: Scale,
-    theme: &Theme,
-    font: BitmapFont,
-) {
-    let ink = Color::from(theme.palette().on_surface_muted);
-    let margin = i32::try_from(scale.scale_length(12)).unwrap_or(0);
-    let line = i32::try_from(font.line_height()).unwrap_or(0);
-    let mut y = canvas.bottom() - margin - line;
-    let truncation = truncated.then_some("Some of the network is not shown: the map is full.");
-    for text in truncation
-        .into_iter()
-        .chain(notices.iter().map(String::as_str))
-    {
-        font.draw_text(surface, canvas.left() + margin, y, text, ink);
-        y -= line;
-    }
-}
-
-fn clamp_i32(value: i64) -> i32 {
-    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
 }
 
 #[cfg(test)]

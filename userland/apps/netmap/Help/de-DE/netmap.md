@@ -19,26 +19,36 @@ führt. Ein Host, dessen Betriebssystem die Karte erkennt, trägt dessen Emblem,
 und eine Leuchte neben einem Host oder einer Schnittstelle zeigt, ob er
 zuletzt erreichbar war (grün) oder nicht (rot).
 
-Ziehen Sie mit der Haupttaste, drehen Sie das Mausrad oder scrollen Sie mit
-zwei Fingern auf einem Touchpad, um sich auf der Karte zu bewegen. Halten Sie
-`Ctrl` und drehen Sie das Rad, oder ziehen Sie auf einem Touchpad oder
-Touchscreen die Finger zusammen und auseinander, um um den Punkt unter dem
-Zeiger zu zoomen; mit `Home` passt die ganze Karte wieder ins Fenster. Klicken
-Sie auf einen Knoten, um zu sehen, was über ihn bekannt ist — seine Adressen,
-seine Hardwareadresse und seinen Hersteller, seine Erreichbarkeit und welche
-Art Gerät er zu sein scheint und was darauf läuft, samt wie sicher sich die
-Karte ist und warum —, und klicken Sie auf eine leere Stelle, um die Details
-wieder zu schließen. Namen erscheinen überall, wo Platz für sie ist.
+Jede Netzwerkverbindung hat ein eigenes Feld: oben ihre Schnittstelle, die
+Netze daran und ihre Router, darunter die Hosts in Gruppen nach dem, was sie
+sind — Server und Speicher, Rechner, Telefone, Drucker, vernetzte Geräte und
+solche, die die Karte nicht erkennt. Ein Gerät erscheint einmal, gleich welche
+Adressen es hat. Die Netze, die über einen Router erreicht werden, und alles
+jenseits des Standard-Gateways stehen über dem Feld, verbunden mit dem Router,
+der dorthin führt.
+
+Ziehen Sie mit der Haupttaste, drehen Sie das Mausrad, scrollen Sie mit zwei
+Fingern auf einem Touchpad oder benutzen Sie die Bildlaufleisten, die
+Pfeiltasten, `Page Up` und `Page Down`, um sich auf der Karte zu bewegen.
+Halten Sie `Ctrl` und drehen Sie das Rad, oder ziehen Sie auf einem Touchpad
+oder Touchscreen die Finger zusammen und auseinander, um um den Punkt unter
+dem Zeiger zu zoomen; mit `Home` kehren Sie zum Anfang der Karte in ihrer
+eigenen Größe zurück, und mit *Fit Map to Window* in einem ihrer Menüs sehen
+Sie sie ganz auf einmal. Klicken Sie auf einen Knoten, um zu sehen, was über
+ihn bekannt ist — seine Adressen, seine Hardwareadresse und seinen Hersteller,
+seine Erreichbarkeit und welche Art Gerät er zu sein scheint und was darauf
+läuft, samt wie sicher sich die Karte ist und warum —, und klicken Sie auf
+eine leere Stelle, um die Details wieder zu schließen.
 
 Ein Host, der Dienste anbietet, trägt ihre Anzahl auf einem kleinen Abzeichen.
 Lassen Sie den Zeiger auf einem Knoten ruhen, um seinen vollen Namen zu sehen,
 und auf einem solchen Host, um seine Dienste genannt zu bekommen; klicken Sie
-auf den Host, um seine Dienste um ihn herum aufzufächern, und klicken Sie
-erneut darauf, klicken Sie anderswohin oder drücken Sie `Escape`, um sie
-wieder einzuklappen. Klicken Sie mit der Nebentaste auf einen Knoten, um sein
-Menü zu öffnen: seine Dienste zeigen oder ausblenden oder seine Adresse,
-seinen Namen oder seine Hardwareadresse kopieren — bei einem Dienst seine
-Adresse mit Port, bei einem Webdienst seine URL.
+auf den Host, um seine Dienste neben ihm aufzulisten, und klicken Sie erneut
+darauf, klicken Sie anderswohin oder drücken Sie `Escape`, um sie wieder
+einzuklappen. Klicken Sie mit der Nebentaste auf einen Knoten, um sein Menü zu
+öffnen: seine Dienste zeigen oder ausblenden oder seine Adresse, seinen Namen
+oder seine Hardwareadresse kopieren — bei einem Dienst seine Adresse mit Port,
+bei einem Webdienst seine URL.
 
 Die Karte wird über die Systeminformations-API und den Erkennungsdienst
 gelesen, und ihre Hosts werden von den eingestellten DNS-Servern benannt oder

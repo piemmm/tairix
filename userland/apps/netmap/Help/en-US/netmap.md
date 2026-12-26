@@ -18,18 +18,26 @@ operating system the map recognises wears its emblem, and a light beside a
 host or interface shows whether it was last seen reachable (green) or not
 (red).
 
-Drag with the primary button, turn the wheel, or scroll with two fingers on a
-touchpad to move around the map. Hold `Ctrl` and turn the wheel, or pinch on a
-touchpad or touchscreen, to zoom about the point under the pointer; press
-`Home` to fit the whole map in the window again. Click a node to see what is
-known about it — its addresses, hardware address and maker, reachability, and
-what kind of device it appears to be and what it runs, with how sure the map
-is and why — and click empty space to put the details away. Names appear
-wherever there is room for them.
+Each network connection has a panel of its own: its interface, the networks on
+it and its routers along the top, and the hosts below in groups of what they
+are — servers and storage, computers, phones, printers, connected devices, and
+those the map cannot identify. A device appears once, whatever addresses it
+holds. The networks reached through a router, and everything beyond the
+default gateway, stand above the panel, joined to the router that leads there.
+
+Drag with the primary button, turn the wheel, scroll with two fingers on a
+touchpad, or use the scroll bars, the arrow keys, `Page Up` and `Page Down` to
+move around the map. Hold `Ctrl` and turn the wheel, or pinch on a touchpad or
+touchscreen, to zoom about the point under the pointer; press `Home` to return
+to the top of the map at its own size, or choose *Fit Map to Window* in any of
+its menus to see all of it at once. Click a node to see what is known about it
+— its addresses, hardware address and maker, reachability, and what kind of
+device it appears to be and what it runs, with how sure the map is and why —
+and click empty space to put the details away.
 
 A host that advertises services wears how many on a small badge. Rest the
 pointer on any node to see its full name, and on such a host to see its
-services named; click the host to spread its services around it, and click it
+services named; click the host to list its services beside it, and click it
 again, click elsewhere, or press `Escape` to fold them away. Click a node with
 the secondary button for its menu: show or hide its services, or copy its
 address, name, or hardware address — for a service, its address and port, and

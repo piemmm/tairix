@@ -19,22 +19,31 @@ lo que lleva. Un host cuyo sistema operativo reconoce el mapa lleva su
 emblema, y una luz junto a un host o una interfaz muestra si estaba accesible
 la última vez que se vio (verde) o no (rojo).
 
-Arrastre con el botón principal, gire la rueda o desplace con dos dedos en un
-panel táctil para moverse por el mapa. Mantenga `Ctrl` y gire la rueda, o
+Cada conexión de red tiene su propio panel: arriba, su interfaz, las redes en
+las que está y sus routers; debajo, los hosts agrupados según lo que son
+—servidores y almacenamiento, ordenadores, teléfonos, impresoras, dispositivos
+conectados y los que el mapa no puede identificar—. Un dispositivo aparece una
+sola vez, sean cuales sean sus direcciones. Las redes a las que se llega por
+un router, y todo lo que hay más allá de la puerta de enlace predeterminada,
+están encima del panel, unidas al router que lleva a ellas.
+
+Arrastre con el botón principal, gire la rueda, desplace con dos dedos en un
+panel táctil o use las barras de desplazamiento, las teclas de flecha, `Page
+Up` y `Page Down` para moverse por el mapa. Mantenga `Ctrl` y gire la rueda, o
 pellizque en un panel o pantalla táctil, para ampliar alrededor del punto bajo
-el puntero; pulse `Home` para que todo el mapa vuelva a caber en la ventana.
-Haga clic en un nodo para ver lo que se sabe de él —sus direcciones, su
-dirección de hardware y su fabricante, su accesibilidad, el tipo de
-dispositivo que parece ser y lo que ejecuta, con lo seguro que está el mapa y
-por qué— y haga clic en un espacio vacío para ocultar los detalles. Los
-nombres aparecen allí donde caben.
+el puntero; pulse `Home` para volver al principio del mapa a su propio tamaño,
+o elija *Fit Map to Window* en cualquiera de sus menús para verlo entero. Haga
+clic en un nodo para ver lo que se sabe de él —sus direcciones, su dirección
+de hardware y su fabricante, su accesibilidad, el tipo de dispositivo que
+parece ser y lo que ejecuta, con lo seguro que está el mapa y por qué— y haga
+clic en un espacio vacío para ocultar los detalles.
 
 Un host que anuncia servicios muestra cuántos en una pequeña insignia. Deje el
 puntero sobre un nodo para ver su nombre completo, y sobre un host así para
-ver sus servicios nombrados; haga clic en el host para desplegar sus servicios
-a su alrededor, y vuelva a hacer clic en él, haga clic en otro sitio o pulse
-`Escape` para recogerlos. Haga clic en un nodo con el botón secundario para
-abrir su menú: mostrar u ocultar sus servicios, o copiar su dirección, su
+ver sus servicios nombrados; haga clic en el host para ver la lista de sus
+servicios junto a él, y vuelva a hacer clic en él, haga clic en otro sitio o
+pulse `Escape` para recogerlos. Haga clic en un nodo con el botón secundario
+para abrir su menú: mostrar u ocultar sus servicios, o copiar su dirección, su
 nombre o su dirección de hardware —en un servicio, su dirección y puerto, y en
 un servicio web, su URL—.
 

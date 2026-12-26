@@ -20,11 +20,12 @@ ahead of it (§2.4).
 
 | id | What it is | Status |
 |---|---|---|
-| NM1 | The pure `tairix-netmap` engine: the complete map model (every node/edge kind, the device-class/OS-guess field), ingest from the landed interface facts/state, the deterministic radial layout over the full model, the graph-space viewport (zoom/pan/anchor) | done |
+| NM1 | The pure `tairix-netmap` engine: the complete map model (every node/edge kind, the device-class/OS-guess field), ingest from the landed interface facts/state, the viewport (zoom/scroll/anchor) | done |
 | NM2 | The GUI app: the `Run` binary, the window, the map renderer drawing the device glyphs, pointer/scroll/pinch routing, the System Information reads on a worker off the loop, the bundle (manifest, 256² icon master, Help×13), docs | done |
 | NM2b | Advertised services and names on the map: the discovery-v1 browse/resolve ingest (`Session` on the app's own port, `CAP_NET` + `CAP_NET_DISCOVER_ALL`) with peer-authored labels escaped, and reverse DNS for host labels | done |
 | NM2c | The live QEMU vertical: open `netmap` from the Library on the graphical desktop with a router-advertising link peer, and assert the interface, subnet and gateway tiers against a screendump | done |
-| NM2d | Services folded into their host: no service is drawn until asked for — a host wears a count of what it offers and names it in its tooltip, a click spreads its services around it (animated) and folds them again, and a secondary press opens the node's or the map's context menu through the desktop's one menu chain (show/hide services, copy address, name, hardware address, network and URL, fit the map) | done |
+| NM2d | Services folded into their host: no service is drawn until asked for — a host wears a count of what it offers and names it in its tooltip, a click lists its services beside it (animated) and folds them again, and a secondary press opens the node's or the map's context menu through the desktop's one menu chain (show/hide services, copy address, name, hardware address, network and URL, fit the map, actual size) | done |
+| NM2f | The map as a page of panels: one device one node whatever addresses it holds, hosts identified on their link, a panel for each link with its hosts in titled groups of equal cards, the networks behind each router and everything beyond the gateway over it, and a page that grows and scrolls rather than crowding | done |
 | NM2e | *Open in Browser* on an `http`/`https` service's context menu: the service's URL handed to the application that opens its scheme | blocked — the desktop's URL hand-off and an application that opens `http`/`https`: `plans/BROWSER.md` BR4 and BR12 |
 | NM-ICONS | The first-class device-class icon vocabulary (desktop, laptop, server, router, switch, access point, printer, phone, NAS, IoT, the local host, unknown) in `lib/icon`, shared and scalable, drawn by the map and reusable desktop-wide | done |
 | NM-S1 | Neighbour-cache read seam (ARP + NDP): `lib/net` iterator, the `NetNeighborRecord` ABI + `NET_NEIGHBORS` query, netstack serve, `lib/procinfo` resolver + `state:net/<iface>/neighbors`; engine L2-adjacency ingest | done |
@@ -35,7 +36,7 @@ ahead of it (§2.4).
 | NM4 | Inter-network topology: engine hop-by-hop path discovery to user-entered targets (LAN or WAN) over NM-S3, per-hop reverse DNS, and the "beyond the gateway" map region | planned |
 | NM-S4 | The passive packet-capture seam: a receive-only, capability-gated, bounded link-layer capture socket from netstack, and the driver capture tap upstream of the receive pre-filter so non-IP ethertypes (STP, LLDP, …) reach it; `lib/rt` wrappers; audited | planned |
 | NM-S5 | Layer-2 topology from capture: the sandboxed STP/LLDP/CDP parsers (`lib/net` engines behind a §19.5 `lib/sandbox` capture-decode worker), feeding `Switch`/`AccessPoint` nodes and `Bridged` port edges — switch diagramming, best-effort | planned |
-| NM5 | UX completion: node detail panel, search/filter, service-type badges, liveness/freshness, keyboard navigation, the map legend, the complete settings pane, the README currency review | planned |
+| NM5 | UX completion: search/filter, service-type badges, freshness, keyboard selection of nodes, the map legend, the complete settings pane, the README currency review | planned |
 
 The ledger above is the one status record (§13); the prose states design and
 invariants, never status.
@@ -148,13 +149,15 @@ invariants, never status.
 
 ## 1. The map model (binding)
 
-The map is a graph in a fixed integer **graph-space** coordinate system,
-rendered through a viewport. The model is deliberately small and total.
+The map is a graph laid out as a page and shown through a viewport. The model is
+deliberately small and total.
 
-- **`Node`** — one discovered thing. `NodeId` is a stable, content-derived
+- **`Node`** — one discovered thing. `NodeKey` is a stable, content-derived
   identity so re-ingesting the same source does not duplicate or churn a node
-  (an interface by its name, a host by its primary address, a service by its
-  instance+type+interface, a router/switch by its address or bridge id). The
+  (an interface by its name, a host or router by its link and the address that
+  stands for it there, a service by its host and instance+type, a switch by its
+  bridge id), and a node is found by every other address it holds too
+  (`Map::alias`). The
   `NodeKind` closed set is `LocalHost`, `Interface`, `Subnet`, `Neighbour`,
   `Service`, `Router`, `Gateway`, `Switch`, `AccessPoint`, `RemoteHost`,
   `Beyond` (the "rest of the network / WAN" sink a default route points at).
@@ -175,24 +178,16 @@ rendered through a viewport. The model is deliberately small and total.
   place and retires what a flush/retire event withdrew (the discovery
   `Change::{Added,Refreshed,Retired}` and `Flush` discipline). No source
   clears another's contribution.
-- **Layout is deterministic and pure.** A tiered radial layout places the
-  local host at the origin, its interfaces around it, each interface's subnet
-  beyond it, neighbours and services on each subnet's ring, and routers /
-  gateway / beyond on the outward tier; hop paths extend outward from the
-  gateway. Given the same graph the layout is byte-identical, which is what
-  makes it testable and the viewport reproducible. It is not a force-directed
-  simulation (non-deterministic, unbounded, hard to test); a map wants a
-  stable, legible arrangement, not jitter. A service is not on a ring: it is
-  folded into its host until the user spreads it (NM2d).
-- **The viewport** maps graph-space to window-space through an integer zoom
-  (per-mille, clamped to a documented range) and a pan offset, with
-  anchor-preserving zoom (`zoom_about(factor, anchor)`) so a pinch or
-  Ctrl+wheel keeps the point under the pointer fixed — the exact contract
-  `userland/apps/view`'s `Viewport::zoom_about` keeps, re-expressed for graph
-  coordinates (the arithmetic is the same *shape*, but the space differs, so
-  it is a sibling, not a shared type). `pan_by` and `clamp_pan` bound the pan
-  to the laid-out extent plus a margin. Hit-testing is the view's, against the
-  plates it draws (NM2d).
+- **Layout is deterministic and pure**: a function of the graph and a width in
+  columns, ordered by key, so it is testable and the page reproducible (NM2f). It
+  is not a force-directed simulation (non-deterministic, unbounded, hard to
+  test): a map wants a stable, legible arrangement, not jitter.
+- **The viewport** maps the page to the window through an integer zoom
+  (per-mille of its natural size at the desktop's density, clamped to a
+  documented range) and a scroll counted in pixels, with anchor-preserving zoom
+  so a pinch or Ctrl+wheel keeps the point under the pointer fixed. The page
+  scrolls to its own edges and no further. Hit-testing is the view's, against
+  what it draws.
 - **All bounds are fixed security/containment bounds, not capacities a machine
   scales (§24.4):** the maximum node and edge counts, the maximum label
   length, the maximum hops a path holds. A source that would exceed one is
@@ -257,12 +252,7 @@ minimalism test is met by *not* minting anything.
 - `ingest` — `Inventory`, the source of truth, and `Inventory::build`, which
   projects it into a fresh `Map` each time it changes rather than mutating one
   in place, so a withdrawn record simply is not projected next time.
-- `layout` — the deterministic radial tree: the local host at the origin,
-  breadth-first rings `RING_STEP` apart, children ordered by `NodeKey`, wedges
-  shared by subtree leaf count; unreachable nodes hang off the root.
-- `viewport` — the graph-space `Viewport`: window↔graph mapping, the
-  anchor-holding `set_zoom_about` (pinch and Ctrl+wheel), `pan_by`, and
-  `clamp_pan` to the laid-out extent plus a margin.
+- `layout` and `viewport` — the page and the window onto it (NM2f).
 
 ### NM2 — the GUI app
 
@@ -270,23 +260,10 @@ minimalism test is met by *not* minting anything.
   (`NET_INTERFACE_FACTS`, `NET_INTERFACE_STATE`, `NET_NEIGHBORS`,
   `NET_ROUTES`), each whole or refused and held to `MAX_NODES` records; a
   refusal becomes a stated notice, never a failure.
-- `view::MapView` is the one input entry point and the renderer: primary drag,
-  wheel and two-finger scroll pan (through `lib/controls`' `wheel_steps`);
-  `Ctrl`+wheel and pinch zoom about the pointer, a pinch relative to where it
-  began and a cancel returning there; a click selects by hit-test and the
-  selection follows its node across rebuilds by `NodeKey`. The view fits the
-  whole map (`Viewport::fit`, never past 1×) until the user pans or zooms, and
-  `Home` fits it again. Nodes are constant-size `lib/icon` round badges — the
-  glyph in white on a plate of the node's `BadgeHue` (`node_look`), a service in
-  its host's hue — from bounded raster caches, and each edge is drawn in the
-  hue of the node it leads to, the default route and named routes heavier.
-  Plates and then names are placed into an `Occupancy` index (exact boxes,
-  bucketed by cell, every table reused between frames): the selection's name
-  first, then the map's own order, each only where it overlaps no plate and no
-  earlier name; a spread's names are a pass of their own (NM2d). The selected
-  node's facts — its
-  guesses with their confidence and every piece of evidence — are a
-  `lib/controls` `FactList`.
+- `view::MapView` is the one input entry point and the renderer (NM2f). The
+  selected node's facts — its guesses with their confidence, and every piece of
+  evidence beside what it suggested — are a `lib/controls` `FactList` on a panel
+  that scrolls when they outgrow it.
 - `run.rs`: the window over `tairix_window::app`, every read on a
   `tairix_rt::work::Worker` whose wake joins the event wait-set, one present
   per drained burst, and the re-read on a one-shot deadline (`REFRESH_NS`) only
@@ -381,59 +358,45 @@ minimalism test is met by *not* minting anything.
 ### NM2d — services folded into their host
 
 A printer typically advertises IPP, IPPS, its web console, raw printing and
-scanning. Drawn as nodes, those stand five plates on the outer ring, each
-taking a wedge from its neighbours. A map of a busy segment then becomes a
-crowd of services that hides the hosts. So a service is a fact *about* its
-host until the user asks to see it:
+scanning. A service is a fact *about* its host until the user asks to see it:
 
-- **Folded is the default.** `layout` puts no `Service` node on a ring: each
-  sits at its host's position, so a host with twenty services lays out exactly
-  as one with none. A folded service is not drawn, has no edge or name drawn,
-  and cannot be hit. The model is unchanged: services stay nodes, keep their
-  facts and feed the inference. Only their drawing is gated.
-- **The host says what it offers.** A host with services wears a count pip on
-  its upper shoulder, capped at `9+`; the two lower shoulders already carry the
-  liveness light and the OS emblem. Its tooltip — the seat's one line,
-  `plans/TOOLTIPS.md` — names the host and its distinct service types in short
-  form: `printer.local — 4 services: http, ipp, ipps, uscan`. The line holds
-  whole entries only and ends `and N more` at the line's bound. Every other
-  node's tooltip is its full name, since the label pass may have had no room
-  for it. Tips are declared through `DeclaredTip`, so pointer samples over one
-  plate ask once, and none is declared while a drag or pinch is under way.
-- **A click spreads, and folds.** A primary click on a host with services
-  selects it and spreads its services around it. Clicking the spread host
-  again folds them and keeps it selected. Selecting anything else, clicking
-  empty space, or pressing `Escape` folds them. A spread service can be
-  selected, and selecting it keeps its host spread. At most one host is spread
-  at a time: the one folding finishes as the next spreads, and past two the
-  older snaps shut.
-- **The spread is drawn in window space and is deterministic.** Services stand
-  on concentric arcs of fixed on-screen radius around the host, centred on the
-  host's outward direction (away from this machine). They fan away from the
-  edge that leads in, and stay legible at any zoom. Each arc holds what it can
-  carry at one plate pitch. Services are ordered by `NodeKey`, so the same
-  services always spread the same way.
-- **The animation uses the shared motion machinery.** A spread is a
+- **Folded is the default.** A `Service` node has no place on the page, so a
+  host with twenty services lays out exactly as one with none. The model is
+  unchanged: services stay nodes, keep their facts and feed the inference. Only
+  their drawing is gated.
+- **The host says what it offers.** A host with services wears their count on a
+  pill. Its tooltip — the seat's one line, `plans/TOOLTIPS.md` — names the host
+  and its distinct service types in short form: `printer.local — 4 services:
+  http, ipp, ipps, uscan`. The line holds whole entries only and ends `and N
+  more` at the line's bound. Every other node's tooltip is its full name, since
+  its card may have had to elide it. Tips are declared through `DeclaredTip`, so
+  pointer samples over one card ask once, and none is declared while a press or
+  a pinch is under way.
+- **A click lists, and folds.** A primary click on a host with services selects
+  it and lists them beside its card (`tray`): under it, or over it where only
+  that keeps the list on the page. Clicking the open host again folds them and
+  keeps it selected. Selecting anything else, clicking bare page, or pressing
+  `Escape` folds them. A listed service can be selected, and selecting it keeps
+  its host open. At most one host is open at a time: the one folding finishes as
+  the next opens, and past two the older snaps shut.
+- **The list is deterministic**: services in `NodeKey` order down one column,
+  and more columns the more there are.
+- **The animation uses the shared motion machinery.** A list is a
   `tairix_theme::motion::Fade` of the `PanelOpen` duration, running from the
-  strength on screen to full or to none. A fold that interrupts a spread
-  therefore reverses from where it stands rather than jumping. Positions follow
-  the smoothstep of the strength. The services travel out from under the
-  host's plate and are drawn beneath it. Reduced motion is a zero duration: the
-  spread lands at once and no frame is owed. Frames are one-shot deadlines
-  (`next_frame_in`) folded into the loop's park beside the refresh deadline,
-  never a poll, and a settled map arms nothing.
-- **A spread is an overlay, so a frame repaints only what it moves.** The map
-  beneath is laid out — its names included — as if nothing were spread: a
-  spread's lines, plates and names are drawn over it, its names on a backing
-  of the canvas colour in an occupancy pass of their own, and the spread host
-  on top. A moving service therefore changes nothing outside the reach of its
-  spread, and a frame that only moves services presents that reach
-  (`frame_damage`) rather than the window.
-- **What is drawn is what is hit.** One placement says where every plate
-  stands at an instant, and drawing, hit-testing and the tooltip all read it.
-  A press finds the topmost plate under the pointer, so a spread service is
-  clicked where it is seen, mid-animation included. The detail panel covers
-  the map beneath it: nothing under it is hit or tipped.
+  strength on screen to full or to none, unrolling from the card's edge at the
+  smoothstep of the strength. A fold that interrupts one therefore reverses from
+  where it stands rather than jumping. Reduced motion is a zero duration: the
+  list lands at once and no frame is owed. Frames are one-shot deadlines
+  (`next_due_in`) folded into the loop's park beside the refresh deadline, never
+  a poll, and a settled map arms nothing.
+- **A list is an overlay, so a frame repaints only what it moves.** The page
+  beneath is laid out as if nothing were listed, so a moving list changes
+  nothing outside its own reach, and a frame that only moves one presents that
+  reach (`frame_damage`) rather than the window.
+- **What is drawn is what is hit.** One placement says where every card and
+  listed service is at an instant, and drawing, hit-testing and the tooltip all
+  read it, mid-animation included. A list's ground, the details panel and the
+  scroll bars cover the page beneath them: nothing under one is hit or tipped.
 - **The context menu is the desktop's.** A secondary press asks for the menu of
   the node under the pointer, of the selected node when it lands on that
   node's panel, or of the map itself on empty canvas, anchored at the press (`WindowClient::open_menu`, `plans/NEW-MENUS.md`). The desktop
@@ -448,7 +411,7 @@ host until the user asks to see it:
   - On a service, *Copy Address* as `host:port` with an IPv6 host bracketed,
     and *Copy URL* for `_http._tcp` and `_https._tcp`.
   - On a network, *Copy Network*.
-  - *Fit Map to Window* on every menu.
+  - *Fit Map to Window* and *Actual Size* on every menu.
 - **A URL is built only from parts that are valid in one.** The host is an
   IPv4 or routable IPv6 address, else the advertised host name when it is a
   plain DNS name. The port is written unless it is the scheme's default. The
@@ -465,6 +428,47 @@ host until the user asks to see it:
   services change under a resting pointer then re-declares its tip, and a line
   the wire cannot carry withdraws the last one rather than leaving it standing
   (fail closed).
+
+### NM2f — the map as a page of panels
+
+A ring of hosts around a subnet has a circumference, not an area: past a dozen or
+so the plates touch, their names no longer fit between them, and fitting the ring
+to a window shrinks it further. Hosts keyed by address made it worse, since a
+machine with an IPv4 address, a link-local one and two routable IPv6 ones stood
+on it four times.
+
+- **One device is one node.** The neighbour entries that share a hardware
+  address on a link are one device (`Inventory::primaries`), unless two of them
+  are IPv4: a machine seldom holds two on a link, while a repeater or a proxy
+  answers for many machines at its own hardware address, and those are never
+  drawn as one. An IPv4 address stands for the device, else its link-local one,
+  which outlives its routable IPv6 ones. The hardware address of a host that
+  answered a probe is remembered while it goes on answering, so the cache
+  letting go of an entry does not split the device.
+- **A host is identified on its link.** A link-local address names a different
+  machine on every link, so `NodeKey::{Neighbour, Router, Gateway}` carry the
+  interface, a service is keyed by its host, and `Reachability::of` judges a
+  link-local address on its own link alone.
+- **The page has a panel for each link** (`Arrangement`, `Layout`). This machine
+  is at its head. A panel's header is the path off the link — interface,
+  networks, routers, gateways last — and stays one row however many routers
+  there are, the page widening to hold it. What lies past the routers stands
+  over the panel, so the lines to it are short and never cross a host. Hosts
+  stand below in titled groups of what they are, a group that fits beside the
+  last sharing its band. A node on no link has a panel at the foot, so the
+  layout is total over kinds later increments add.
+- **A card has one size and none overlaps another.** A busy network is a longer
+  page, never a denser one. A card names its host and says its address and maker
+  without a selection.
+- **The view opens at the page's own size**, as many columns wide as the window
+  holds. *Fit Map to Window* shows it whole instead, at the width
+  `columns_within` finds shows it largest. A zoom by hand keeps the columns. A
+  rebuild keeps what is being read where it is on screen.
+- **Text follows the zoom in steps**, so a pinch asks the font service for a few
+  sizes rather than one each frame, and a name never falls below ten logical
+  pixels while its card has room for it.
+- **Notices have a band of their own** under the page rather than being drawn
+  over it.
 
 ### NM2e — *Open in Browser*
 
@@ -706,9 +710,8 @@ seen, nothing is drawn (§2.24). Every byte displayed is escaped (§5).
 
 ### NM5 — UX completion
 
-The node detail panel (`FactList`), search/filter over labels and addresses,
-service-type badges, liveness/freshness shading, keyboard navigation, the map
-legend, and the complete settings pane. The README currency review (§13) and
+Search/filter over labels and addresses, service-type badges, freshness shading,
+keyboard selection of nodes, the map legend, and the complete settings pane. The README currency review (§13) and
 the `docs/src/` page are brought final.
 
 ## 5. Tests, docs, and gate (binding)

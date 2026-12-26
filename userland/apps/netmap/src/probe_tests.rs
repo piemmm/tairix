@@ -447,14 +447,14 @@ fn a_host_that_answers_has_each_port_checked_in_turn_with_the_others() {
         reach.record(finding);
     }
     assert_eq!(
-        reach.of(&[one]),
+        reach.of(None, &[one]),
         Some(HostReach {
             live: true,
             reply_hop_limit: Some(64),
             open_ports: vec![22, 445],
         })
     );
-    assert_eq!(reach.of(&[two]).expect("probed").open_ports, [9100]);
+    assert_eq!(reach.of(None, &[two]).expect("probed").open_ports, [9100]);
     let checked: Vec<IpAddr> = net.connected.iter().map(|(_, addr, _)| *addr).collect();
     assert_eq!(checked[..4], [one, two, one, two], "no host takes a run");
 }
@@ -710,11 +710,13 @@ fn a_host_is_up_if_any_of_its_addresses_answered() {
         port: 22,
         open: true
     }));
-    let host = reach.of(&[dead.addr, alive.addr]).expect("both probed");
+    let host = reach
+        .of(None, &[dead.addr, alive.addr])
+        .expect("both probed");
     assert!(host.live);
     assert_eq!(host.open_ports, [22, 445]);
-    assert!(!reach.of(&[dead.addr]).expect("probed").live);
-    assert_eq!(reach.of(&[v4(10, 0, 0, 7)]), None);
+    assert!(!reach.of(None, &[dead.addr]).expect("probed").live);
+    assert_eq!(reach.of(None, &[v4(10, 0, 0, 7)]), None);
 
     // A port that shut, and a host that went, say so.
     assert!(reach.record(Finding::Port {
@@ -722,13 +724,16 @@ fn a_host_is_up_if_any_of_its_addresses_answered() {
         port: 445,
         open: false
     }));
-    assert_eq!(reach.of(&[alive.addr]).expect("probed").open_ports, [22]);
+    assert_eq!(
+        reach.of(None, &[alive.addr]).expect("probed").open_ports,
+        [22]
+    );
     assert!(reach.record(Finding::Silent { target: alive }));
-    assert_eq!(reach.of(&[alive.addr]), Some(HostReach::default()));
+    assert_eq!(reach.of(None, &[alive.addr]), Some(HostReach::default()));
 }
 
 #[test]
-fn a_link_local_address_is_judged_over_every_link_it_was_probed_on() {
+fn a_link_local_address_is_judged_on_its_own_link_and_a_routable_one_on_every() {
     let mut reach = Reachability::default();
     reach.record(Finding::Silent {
         target: on("eth0", link_local(1)),
@@ -737,11 +742,27 @@ fn a_link_local_address_is_judged_over_every_link_it_was_probed_on() {
         target: on("wlan0", link_local(1)),
         hop_limit: None,
     });
-    assert!(reach.of(&[link_local(1)]).expect("probed").live);
+    let live = |reach: &Reachability, link: &str, addr| {
+        let link = on(link, addr).interface;
+        reach.of(Some(link), &[addr]).map(|host| host.live)
+    };
+    assert_eq!(live(&reach, "eth0", link_local(1)), Some(false));
+    assert_eq!(live(&reach, "wlan0", link_local(1)), Some(true));
     assert_eq!(
         reach.answered().collect::<Vec<_>>(),
         [on("wlan0", link_local(1))]
     );
+    assert!(reach.has_answered(on("wlan0", link_local(1))));
+    assert!(
+        !reach.has_answered(on("eth0", link_local(1))),
+        "it was silent"
+    );
+
+    reach.record(Finding::Answered {
+        target: on("wlan0", v4(10, 0, 0, 1)),
+        hop_limit: None,
+    });
+    assert_eq!(live(&reach, "eth0", v4(10, 0, 0, 1)), Some(true));
 }
 
 #[test]

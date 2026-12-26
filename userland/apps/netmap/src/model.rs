@@ -8,13 +8,14 @@
 //! scales: a source that would exceed one is truncated and [`Map::truncated`]
 //! is set, never grown without bound.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use tairix_abi::net_ipc::IF_NAME_LEN;
-use tairix_geometry::Point;
+use tairix_net::mdns::is_link_local_address;
 
 use crate::infer::Evidence;
 
@@ -25,10 +26,14 @@ pub const MAX_EDGES: usize = 16_384;
 /// Longest display label a node keeps; a longer one is truncated on a `char`
 /// boundary.
 pub const MAX_LABEL_LEN: usize = 128;
-/// Most addresses one node accrues.
+/// Most addresses one node lists.
 pub const MAX_NODE_ADDRS: usize = 16;
 /// Most facts one node accrues.
 pub const MAX_NODE_FACTS: usize = 16;
+
+/// The fact that names an interface's kind of link, as
+/// [`NetIfKind::name`](tairix_abi::net_ipc::NetIfKind::name) spells it.
+pub const LINK_FACT: &str = "kind";
 
 /// An interface's NUL-padded admin-chosen name, the stack's own identifier.
 pub type InterfaceName = [u8; IF_NAME_LEN];
@@ -133,9 +138,10 @@ pub struct Classification {
 /// A node's content-derived identity, so re-ingesting a source updates a node
 /// in place rather than duplicating it.
 ///
-/// Text identities (a service instance, a switch's chassis id) hold the
-/// peer-authored, already-escaped display string, which is injective enough to
-/// key on.
+/// A host is identified on the link it was seen on: a link-local address names
+/// a different machine on every link. Text identities (a service instance, a
+/// switch's chassis id) hold the peer-authored, already-escaped display string,
+/// which is injective enough to key on.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum NodeKey {
     /// This machine.
@@ -151,14 +157,34 @@ pub enum NodeKey {
         /// The prefix length.
         prefix: u8,
     },
-    /// A neighbour, by its address.
-    Neighbour(IpAddr),
-    /// A service, by its escaped `instance._type` identity.
-    Service(String),
-    /// A router, by its address.
-    Router(IpAddr),
-    /// The gateway, by its address.
-    Gateway(IpAddr),
+    /// A neighbour, by its link and the address that stands for it there.
+    Neighbour {
+        /// The interface it was seen through.
+        iface: InterfaceName,
+        /// Its address.
+        addr: IpAddr,
+    },
+    /// A service, by the node offering it and its escaped `instance._type`.
+    Service {
+        /// The node offering it.
+        host: Box<NodeKey>,
+        /// Its instance and type.
+        name: String,
+    },
+    /// A router, by its link and address.
+    Router {
+        /// The interface it is reached through.
+        iface: InterfaceName,
+        /// Its address.
+        addr: IpAddr,
+    },
+    /// A gateway, by its link and address.
+    Gateway {
+        /// The interface it is reached through.
+        iface: InterfaceName,
+        /// Its address.
+        addr: IpAddr,
+    },
     /// A switch, by its escaped chassis/bridge identity.
     Switch(String),
     /// An access point, by its escaped identity.
@@ -167,6 +193,26 @@ pub enum NodeKey {
     RemoteHost(IpAddr),
     /// The WAN sink.
     Beyond,
+}
+
+impl NodeKey {
+    /// The interface the node was found through, for one found on a link.
+    #[must_use]
+    pub fn link(&self) -> Option<InterfaceName> {
+        match self {
+            Self::Interface(iface)
+            | Self::Subnet { iface, .. }
+            | Self::Neighbour { iface, .. }
+            | Self::Router { iface, .. }
+            | Self::Gateway { iface, .. } => Some(*iface),
+            Self::Service { host, .. } => host.link(),
+            Self::LocalHost
+            | Self::Switch(_)
+            | Self::AccessPoint(_)
+            | Self::RemoteHost(_)
+            | Self::Beyond => None,
+        }
+    }
 }
 
 /// A stable handle to a node within one [`Map`], assigned on insertion.
@@ -234,7 +280,8 @@ pub struct Node {
     pub kind: NodeKind,
     /// Its display label — already escaped display-safe text.
     pub label: String,
-    /// The addresses accrued for it.
+    /// The addresses accrued for it, the one it is best known by first: a
+    /// routable IPv4 address, then a routable IPv6 one, then a link-local one.
     pub addrs: Vec<IpAddr>,
     /// Its hardware address, when one is known.
     pub mac: Option<[u8; 6]>,
@@ -250,8 +297,17 @@ pub struct Node {
     pub liveness: Liveness,
     /// Monotonic nanoseconds of the most recent observation.
     pub last_seen_ns: u64,
-    /// Its laid-out position in graph space (set by [`crate::layout()`]).
-    pub pos: Point,
+}
+
+impl Node {
+    /// What is known of it under `key`.
+    #[must_use]
+    pub fn fact(&self, key: &str) -> Option<&str> {
+        self.facts
+            .iter()
+            .find(|(held, _)| held == key)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// What one edge means.
@@ -287,13 +343,18 @@ pub struct Edge {
 /// The discovered network as a bounded graph.
 #[derive(Debug, Default)]
 pub struct Map {
+    /// Each node at the slot its id names.
     nodes: Vec<Node>,
+    /// Each node by its own key and by every other it is known by.
     by_key: BTreeMap<NodeKey, NodeId>,
-    by_id: BTreeMap<NodeId, usize>,
     edges: Vec<Edge>,
     edge_set: BTreeSet<(NodeId, NodeId, EdgeKind)>,
-    next_id: u32,
     truncated: bool,
+}
+
+/// The slot `id` names in a table with one entry a node.
+pub(crate) fn slot(id: NodeId) -> usize {
+    usize::try_from(id.0).unwrap_or(usize::MAX)
 }
 
 impl Map {
@@ -315,8 +376,9 @@ impl Map {
         &self.edges
     }
 
-    /// `true` when a node or edge was dropped because a containment bound was
-    /// reached, so the view can say the map is incomplete.
+    /// `true` when a node, an edge or an address was dropped because a
+    /// containment bound was reached, so the view can say the map is
+    /// incomplete.
     #[must_use]
     pub fn truncated(&self) -> bool {
         self.truncated
@@ -331,17 +393,24 @@ impl Map {
     /// The node for `id`, if present.
     #[must_use]
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.by_id.get(&id).map(|&slot| &self.nodes[slot])
+        self.nodes.get(slot(id))
     }
 
-    /// The id interned for `key`, if present.
+    /// The node `key` names, by its own key or one it is also known by.
     #[must_use]
     pub fn id_for(&self, key: &NodeKey) -> Option<NodeId> {
         self.by_key.get(key).copied()
     }
 
     fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.by_id.get(&id).map(|&slot| &mut self.nodes[slot])
+        self.nodes.get_mut(slot(id))
+    }
+
+    /// Know node `id` by `key` too, unless `key` already names a node.
+    pub fn alias(&mut self, key: NodeKey, id: NodeId) {
+        if self.node(id).is_some() {
+            self.by_key.entry(key).or_insert(id);
+        }
     }
 
     /// Insert the node for `key` (or fetch it if already present), refreshing
@@ -354,13 +423,14 @@ impl Map {
             }
             return Some(id);
         }
-        if self.nodes.len() >= MAX_NODES {
+        let next = u32::try_from(self.nodes.len())
+            .ok()
+            .filter(|_| self.nodes.len() < MAX_NODES);
+        let Some(next) = next else {
             self.truncated = true;
             return None;
-        }
-        let id = NodeId(self.next_id);
-        self.next_id += 1;
-        let slot = self.nodes.len();
+        };
+        let id = NodeId(next);
         self.nodes.push(Node {
             id,
             key: key.clone(),
@@ -374,10 +444,8 @@ impl Map {
             evidence: Vec::new(),
             liveness: Liveness::default(),
             last_seen_ns: now_ns,
-            pos: Point::ORIGIN,
         });
         self.by_key.insert(key, id);
-        self.by_id.insert(id, slot);
         Some(id)
     }
 
@@ -391,11 +459,21 @@ impl Map {
         }
     }
 
-    /// Record an address for a node (deduplicated, bounded).
+    /// Record an address for a node: deduplicated, in the order a node is best
+    /// known by them, and the least of them dropped past [`MAX_NODE_ADDRS`].
     pub fn add_addr(&mut self, id: NodeId, addr: IpAddr) {
-        if let Some(node) = self.node_mut(id) {
-            if node.addrs.len() < MAX_NODE_ADDRS && !node.addrs.contains(&addr) {
-                node.addrs.push(addr);
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let rank = |addr: &IpAddr| (is_link_local_address(*addr), addr.is_ipv6(), *addr);
+        if let Err(at) = node
+            .addrs
+            .binary_search_by(|held| rank(held).cmp(&rank(&addr)))
+        {
+            node.addrs.insert(at, addr);
+            if node.addrs.len() > MAX_NODE_ADDRS {
+                node.addrs.pop();
+                self.truncated = true;
             }
         }
     }
@@ -444,13 +522,6 @@ impl Map {
     pub fn set_liveness(&mut self, id: NodeId, liveness: Liveness) {
         if let Some(node) = self.node_mut(id) {
             node.liveness = liveness;
-        }
-    }
-
-    /// Set a node's laid-out position.
-    pub fn set_pos(&mut self, id: NodeId, pos: Point) {
-        if let Some(node) = self.node_mut(id) {
-            node.pos = pos;
         }
     }
 

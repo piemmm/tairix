@@ -36,24 +36,27 @@ the shipped code are the same code.
   content.
 - `ingest` — `Inventory`, the source of truth: `Inventory::survey`, what may be
   probed, and `Inventory::build`, which projects interfaces, subnets,
-  neighbours, routers, the gateway and services into a fresh `Map`, one node per
-  device, and classifies every host. An address that resolved to no hardware
-  address and answered no probe is not a host.
-- `layout` — the deterministic radial tree around this machine, with each
-  service folded into the host that offers it.
-- `viewport` — the graph-space `Viewport`: fit, anchor-holding zoom, clamped
-  pan.
-- `view` — `MapView`: drag, wheel and two-finger scroll pan, `Ctrl`+wheel and
-  pinch zoom, `Home` to fit, selection, a click spreading a host's services
-  around it (animated at the theme's pace) and folding them again, the
-  tooltip line for the plate under the pointer, and the renderer: hued badges,
-  OS emblems, a host's count of services, lines in the hue they lead to, and
-  names placed where they have room. One placement says where every plate
-  stands; drawing, hit-testing and the tooltip all read it.
+  neighbours, routers, the gateway and services into a fresh `Map` and
+  classifies every host. The addresses that share a hardware address on a link
+  are one node, unless two of them are IPv4. An address that resolved to no
+  hardware address and answered no probe is not a host.
+- `layout` — the page: `Arrangement` sorts a map into links, and lays it out at
+  any width as a panel for each, its header running from the interface to the
+  routers, its hosts below in titled groups of equal cards, and what lies past
+  the routers over it. Pure, and the same whatever order the nodes were found in.
+- `viewport` — the `Viewport` onto the page: fit, anchor-holding zoom, and a
+  scroll that keeps the page in the window.
+- `look` — the glyph, hue and emblem a node is drawn with.
+- `view` — `MapView`: scrolling by drag, wheel, two fingers, bars and keys,
+  `Ctrl`+wheel and pinch zoom, selection with its details panel, a click listing
+  a host's services beside its card (unrolled at the theme's pace) and folding
+  them again, the tooltip line for what is under the pointer, and the frame. One
+  placement says where every card and listed service is; drawing, hit-testing
+  and the tooltip all read it.
 - `menu` — the context menu a secondary press opens, built as the desktop's
   menu model: show or hide a host's services, copy its address, name or
   hardware address, a service's `host:port` or web URL, a network, open the
-  probe-settings window, and fit the map. A URL is built only from parts valid
+  probe-settings window, fit the map, and return it to its own size. A URL is built only from parts valid
   in one.
 
 Copying uses the desktop clipboard from the map's window. *Open in Browser*
@@ -85,7 +88,8 @@ its evidence.
 
 Host tests cover interning and the containment bounds; the projection of
 interfaces, subnets, neighbours, routers, the gateway and services; one node
-per device; the survey's target set (named hosts first, the link each is
+per device, by either family, on each link, and as the cache lets go of it; the
+survey's target set (named hosts first, the link each is
 reached over, nothing off the attached links, the sweep skipping network and
 broadcast, no IPv6 sweep, the caps); the engine's pacing, concurrency bounds,
 attribution, expiry, passes, rests, retries and changes of brief; the
@@ -94,14 +98,17 @@ and the settings pane; the discovery walk and its bounds; every inference rule
 table, its
 matching boundaries, the combination of evidence and ties, and that every
 maker rule names an organisation the committed registry lists; maker naming
-and its notice; the layout's determinism; the viewport's round trip, fit,
-anchor-holding zoom and pan clamping; every gesture and the fit that follows
-the map until steered; the selection across a rebuild; folded services, the
-spread and fold with their animation and its interruption, reduced motion,
-the spread's geometry, hit-testing what is drawn, and the panel covering the
-map; tooltip lines and their bound; every context menu, its commands, and
-URL composition from hostile parts; the glyphs, hues, emblems and count;
-label placement; refused sources becoming notices; and drawing.
+and its notice; over networks of many shapes and widths, that no two nodes
+overlap, none leaves the page, no title covers one and no line crosses a host;
+the layout's determinism, grouping and fitting width; the viewport's round trip,
+fit, anchor-holding zoom, scroll bounds and slow drags; every gesture, key and
+scroll bar; the map opening at its own size with every card in sight named, the
+fit, and what is being read staying put; the selection across a rebuild; folded
+services, their list's geometry, animation and its interruption, reduced motion,
+hit-testing what is drawn, and what covers the page; the details panel's place
+and scrolling; tooltip lines and their bound; every context menu, its commands,
+and URL composition from hostile parts; each card's lines; the glyphs, hues,
+emblems and count; notices clear of the page; and views of any size.
 
 The `netmap_qemu_aarch64` vertical opens the map from the program library on a
 booted desktop whose NIC has autoconfigured against a router-advertising peer,

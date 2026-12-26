@@ -1,6 +1,6 @@
 use super::*;
 use alloc::string::ToString;
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tairix_abi::window_ipc::AppMenuRowView;
 
@@ -13,6 +13,13 @@ fn node(map: &mut Map, key: NodeKey, kind: NodeKind, label: &str, addrs: &[IpAdd
         map.add_addr(id, *addr);
     }
     map.node(id).unwrap().clone()
+}
+
+fn host_key(addr: IpAddr) -> NodeKey {
+    NodeKey::Neighbour {
+        iface: [0; tairix_abi::net_ipc::IF_NAME_LEN],
+        addr,
+    }
 }
 
 fn v4(d: u8) -> IpAddr {
@@ -75,7 +82,10 @@ fn service(endpoint: Endpoint, addrs: &[IpAddr]) -> Node {
     let mut map = Map::new();
     let mut node = node(
         &mut map,
-        NodeKey::Service(String::from("Console._http._tcp")),
+        NodeKey::Service {
+            host: alloc::boxed::Box::new(host_key(v4(20))),
+            name: String::from("Console._http._tcp"),
+        },
         NodeKind::Service,
         "Console",
         addrs,
@@ -89,7 +99,7 @@ fn a_host_offering_services_can_spread_them_and_names_how_to_reach_it() {
     let mut map = Map::new();
     let mut printer = node(
         &mut map,
-        NodeKey::Neighbour(v4(20)),
+        host_key(v4(20)),
         NodeKind::Neighbour,
         "printer.local",
         &[v4(20)],
@@ -129,6 +139,10 @@ fn a_host_offering_services_can_spread_them_and_names_how_to_reach_it() {
                 String::from("Fit Map to Window"),
                 Command::Steer(Steer::Fit)
             ),
+            (
+                String::from("Actual Size"),
+                Command::Steer(Steer::ActualSize)
+            ),
             (String::from("Probe Settings…"), Command::OpenSettings),
         ]
     );
@@ -159,7 +173,7 @@ fn every_row_but_the_one_opening_a_window_can_be_chosen_with_the_menu_kept_up() 
     let mut map = Map::new();
     let printer = node(
         &mut map,
-        NodeKey::Neighbour(v4(20)),
+        host_key(v4(20)),
         NodeKind::Neighbour,
         "printer.local",
         &[v4(20)],
@@ -189,6 +203,7 @@ fn every_row_but_the_one_opening_a_window_can_be_chosen_with_the_menu_kept_up() 
             (String::from("Copy Address"), true),
             (String::from("Copy Name"), true),
             (String::from("Fit Map to Window"), true),
+            (String::from("Actual Size"), true),
             (String::from("Probe Settings…"), false),
         ]
     );
@@ -196,14 +211,14 @@ fn every_row_but_the_one_opening_a_window_can_be_chosen_with_the_menu_kept_up() 
 }
 
 /// A restate can put another command at a row's id — Show Services becomes
-/// Hide Services once they are spread — which is why the map numbers its
+/// Hide Services once they are listed — which is why the map numbers its
 /// statements and reads a row against the rows it was chosen from.
 #[test]
 fn a_rows_id_stands_for_another_command_once_restated() {
     let mut map = Map::new();
     let printer = node(
         &mut map,
-        NodeKey::Neighbour(v4(20)),
+        host_key(v4(20)),
         NodeKind::Neighbour,
         "printer.local",
         &[v4(20)],
@@ -232,7 +247,7 @@ fn an_unnamed_host_offers_no_name_and_one_address_per_family() {
     let mut map = Map::new();
     let bare = node(
         &mut map,
-        NodeKey::Neighbour(v4(7)),
+        host_key(v4(7)),
         NodeKind::Neighbour,
         "192.168.1.7",
         &[v4(7), link_v6(), global_v6()],
@@ -244,6 +259,7 @@ fn an_unnamed_host_offers_no_name_and_one_address_per_family() {
             "Copy IPv4 Address",
             "Copy IPv6 Address",
             "Fit Map to Window",
+            "Actual Size",
             "Probe Settings…"
         ]
     );
@@ -273,7 +289,12 @@ fn a_network_offers_itself_and_this_machine_offers_only_the_map() {
     let built = menu(Some(subject(&subnet)), Point::ORIGIN).unwrap();
     assert_eq!(
         labels(&built),
-        ["Copy Network", "Fit Map to Window", "Probe Settings…"]
+        [
+            "Copy Network",
+            "Fit Map to Window",
+            "Actual Size",
+            "Probe Settings…"
+        ]
     );
     assert_eq!(
         copied(&built, "Copy Network").as_deref(),
@@ -288,7 +309,10 @@ fn a_network_offers_itself_and_this_machine_offers_only_the_map() {
         &[],
     );
     let built = menu(Some(subject(&local)), Point::ORIGIN).unwrap();
-    assert_eq!(labels(&built), ["Fit Map to Window", "Probe Settings…"]);
+    assert_eq!(
+        labels(&built),
+        ["Fit Map to Window", "Actual Size", "Probe Settings…"]
+    );
 }
 
 #[test]
@@ -301,6 +325,10 @@ fn the_maps_own_menu_fits_it() {
             (
                 String::from("Fit Map to Window"),
                 Command::Steer(Steer::Fit)
+            ),
+            (
+                String::from("Actual Size"),
+                Command::Steer(Steer::ActualSize)
             ),
             (String::from("Probe Settings…"), Command::OpenSettings),
         ]
@@ -318,6 +346,7 @@ fn a_web_service_offers_where_it_is_and_its_url() {
             "Copy URL",
             "Copy Name",
             "Fit Map to Window",
+            "Actual Size",
             "Probe Settings…"
         ]
     );
@@ -425,7 +454,7 @@ fn a_long_name_is_elided_to_what_a_title_carries() {
     let long = "a-very-long-host-name-that-runs-on.example.org";
     let named = node(
         &mut map,
-        NodeKey::Neighbour(v4(40)),
+        host_key(v4(40)),
         NodeKind::Neighbour,
         long,
         &[v4(40)],

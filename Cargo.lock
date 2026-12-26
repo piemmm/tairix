@@ -4397,6 +4397,7 @@ dependencies = [
  "tairix-appconf",
  "tairix-appdata",
  "tairix-buildcfg",
+ "tairix-colour",
  "tairix-controls",
  "tairix-devids",
  "tairix-discovery",

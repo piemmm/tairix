@@ -20,21 +20,31 @@ d'exploitation en porte l'emblème, et un voyant à côté d'un hôte ou d'une
 interface indique s'il était joignable lors de la dernière observation (vert)
 ou non (rouge).
 
-Faites glisser avec le bouton principal, tournez la molette ou faites défiler
-à deux doigts sur un pavé tactile pour vous déplacer sur la carte. Maintenez
-`Ctrl` en tournant la molette, ou pincez sur un pavé ou un écran tactile, pour
-zoomer autour du point sous le pointeur ; appuyez sur `Home` pour faire tenir
-de nouveau toute la carte dans la fenêtre. Cliquez sur un nœud pour voir ce
-que l'on sait de lui — ses adresses, son adresse matérielle et son fabricant,
-sa joignabilité, le type d'appareil qu'il semble être et ce qu'il exécute,
-avec le degré de certitude de la carte et ses raisons — et cliquez dans le
-vide pour ranger ces détails. Les noms apparaissent partout où ils ont la
-place.
+Chaque connexion réseau a son propre panneau : en haut, son interface, les
+réseaux où elle se trouve et ses routeurs ; en dessous, les hôtes regroupés
+selon ce qu'ils sont — serveurs et stockage, ordinateurs, téléphones,
+imprimantes, appareils connectés, et ceux que la carte ne sait pas identifier.
+Un appareil n'apparaît qu'une fois, quelles que soient ses adresses. Les
+réseaux atteints par un routeur, et tout ce qui se trouve au-delà de la
+passerelle par défaut, figurent au-dessus du panneau, reliés au routeur qui y
+mène.
+
+Faites glisser avec le bouton principal, tournez la molette, faites défiler à
+deux doigts sur un pavé tactile ou utilisez les barres de défilement, les
+touches fléchées, `Page Up` et `Page Down` pour vous déplacer sur la carte.
+Maintenez `Ctrl` en tournant la molette, ou pincez sur un pavé ou un écran
+tactile, pour zoomer autour du point sous le pointeur ; appuyez sur `Home`
+pour revenir en haut de la carte à sa propre taille, ou choisissez *Fit Map to
+Window* dans l'un de ses menus pour la voir tout entière. Cliquez sur un nœud
+pour voir ce que l'on sait de lui — ses adresses, son adresse matérielle et
+son fabricant, sa joignabilité, le type d'appareil qu'il semble être et ce
+qu'il exécute, avec le degré de certitude de la carte et ses raisons — et
+cliquez dans le vide pour ranger ces détails.
 
 Un hôte qui annonce des services en porte le nombre sur un petit badge.
 Laissez le pointeur sur un nœud pour voir son nom complet, et sur un tel hôte
-pour voir ses services nommés ; cliquez sur l'hôte pour déployer ses services
-autour de lui, puis cliquez de nouveau dessus, cliquez ailleurs ou appuyez sur
+pour voir ses services nommés ; cliquez sur l'hôte pour lister ses services à
+côté de lui, puis cliquez de nouveau dessus, cliquez ailleurs ou appuyez sur
 `Escape` pour les replier. Cliquez sur un nœud avec le bouton secondaire pour
 ouvrir son menu : afficher ou masquer ses services, ou copier son adresse, son
 nom ou son adresse matérielle — pour un service, son adresse et son port, et

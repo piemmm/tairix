@@ -1,115 +1,123 @@
 use super::*;
-use core::net::{IpAddr, Ipv4Addr};
 
-use tairix_geometry::Point;
+/// A page wider and taller than the view it is shown through.
+const PAGE: (u32, u32) = (1000, 3000);
+const VIEW: (u32, u32) = (800, 600);
 
-use crate::layout;
-use crate::model::{Map, NodeKey, NodeKind};
-
-fn close(a: i32, b: i32, tolerance: i32) -> bool {
-    (a - b).abs() <= tolerance
+fn shown(density: Scale) -> Viewport {
+    let mut view = Viewport::new(VIEW.0, VIEW.1);
+    view.show(PAGE, VIEW, density);
+    view
 }
 
 #[test]
-fn window_and_graph_round_trip_at_unit_zoom() {
-    let vp = Viewport::new(800, 600);
-    let graph = Point::new(123, -45);
-    let back = vp.to_graph(vp.to_window(graph));
-    assert!(close(back.x, graph.x, 1));
-    assert!(close(back.y, graph.y, 1));
+fn a_point_of_the_page_maps_to_the_view_and_back() {
+    let mut view = shown(Scale::ONE);
+    view.scroll_by(37, 1200);
+    for zoom in [400, 640, 1000, 2500] {
+        view.set_zoom_about(Point::new(400, 300), zoom);
+        let at = Point::new(500, 1400);
+        let drawn = view.to_view(Rect::new(at.x, at.y, 0, 0)).origin;
+        let back = view.to_page(drawn);
+        // A pixel is more than a unit of a page drawn small.
+        let within = 1000 / i32::try_from(zoom).unwrap() + 1;
+        assert!(
+            (back.x - at.x).abs() <= within && (back.y - at.y).abs() <= within,
+            "{back:?} at {zoom}"
+        );
+    }
 }
 
 #[test]
-fn zoom_about_holds_the_anchor_point_fixed() {
-    let mut vp = Viewport::new(800, 600);
+fn the_page_is_drawn_at_the_desktops_density() {
+    let view = shown(Scale::from_percent(200).unwrap());
+    assert_eq!(view.pixels(10), 20);
+    assert_eq!(view.extent(), (2000, 6000));
+}
+
+#[test]
+fn zooming_holds_what_is_under_the_anchor() {
+    let mut view = shown(Scale::ONE);
+    view.scroll_by(0, 1000);
     let anchor = Point::new(620, 180);
-    let graph_under_anchor = vp.to_graph(anchor);
-    vp.set_zoom_about(anchor, 2500);
-    let moved = vp.to_window(graph_under_anchor);
-    assert!(close(moved.x, anchor.x, 2));
-    assert!(close(moved.y, anchor.y, 2));
-    assert_eq!(vp.zoom(), 2500);
+    let under = view.to_page(anchor);
+    assert!(view.set_zoom_about(anchor, 2500));
+    let now = view.to_view(Rect::new(under.x, under.y, 0, 0)).origin;
+    assert!((now.x - anchor.x).abs() <= 3 && (now.y - anchor.y).abs() <= 3);
+    assert!(!view.set_zoom_about(anchor, 2500), "it is there already");
 }
 
 #[test]
 fn zoom_is_clamped_to_its_range() {
-    let mut vp = Viewport::new(800, 600);
-    vp.set_zoom_about(Point::new(400, 300), u32::MAX);
-    assert_eq!(vp.zoom(), MAX_ZOOM_PER_MILLE);
-    vp.set_zoom_about(Point::new(400, 300), 1);
-    assert_eq!(vp.zoom(), MIN_ZOOM_PER_MILLE);
+    let mut view = shown(Scale::ONE);
+    let anchor = Point::new(400, 300);
+    view.set_zoom_about(anchor, u32::MAX);
+    assert_eq!(view.zoom(), MAX_ZOOM_PER_MILLE);
+    view.set_zoom_about(anchor, 1);
+    assert_eq!(view.zoom(), MIN_ZOOM_PER_MILLE);
 }
 
 #[test]
-fn pan_moves_the_centred_graph_point() {
-    let mut vp = Viewport::new(800, 600);
-    let before = vp.center();
-    vp.pan_by(100, 0);
-    assert_eq!(vp.center().x, before.x - 100);
-    assert_eq!(vp.center().y, before.y);
+fn the_page_scrolls_to_its_edges_and_no_further() {
+    let mut view = shown(Scale::ONE);
+    assert!(!view.scroll_by(-10, -10), "already at its head");
+    assert!(view.scroll_by(i64::MAX, i64::MAX));
+    assert_eq!(view.scroll(), (200, 2400));
+    assert_eq!(view.to_view(Rect::new(1000, 3000, 0, 0)).origin.x, 800);
+    // A shorter page leaves no gap where it used to reach.
+    view.show((1000, 700), VIEW, Scale::ONE);
+    assert_eq!(view.scroll(), (200, 100));
 }
 
-fn sample_map() -> Map {
-    let mut map = Map::new();
-    let local = map
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
-        .unwrap();
-    let peer = map
-        .intern(
-            NodeKey::Neighbour(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
-            NodeKind::Neighbour,
-            0,
-        )
-        .unwrap();
-    map.link(local, peer, crate::model::EdgeKind::OnLink);
-    layout(&mut map);
-    map
-}
-
+/// A drag of one pixel is one pixel, however far the page is magnified.
 #[test]
-fn clamp_keeps_the_centre_within_the_extent() {
-    let map = sample_map();
-    let mut vp = Viewport::new(800, 600);
-    vp.pan_by(-1_000_000, -1_000_000);
-    vp.clamp_pan(&map);
-    let (mut min, mut max) = (
-        Point::new(i32::MAX, i32::MAX),
-        Point::new(i32::MIN, i32::MIN),
-    );
-    for node in map.nodes() {
-        min = Point::new(min.x.min(node.pos.x), min.y.min(node.pos.y));
-        max = Point::new(max.x.max(node.pos.x), max.y.max(node.pos.y));
+fn a_slow_drag_is_never_lost_to_the_zoom() {
+    let mut view = shown(Scale::ONE);
+    view.set_zoom_about(Point::new(0, 0), MAX_ZOOM_PER_MILLE);
+    for _ in 0..5 {
+        assert!(view.scroll_by(1, 1));
     }
-    assert!(vp.center().x >= min.x - 400 && vp.center().x <= max.x + 400);
-    assert!(vp.center().y >= min.y - 400 && vp.center().y <= max.y + 400);
+    assert_eq!(view.scroll(), (5, 5));
 }
 
 #[test]
-fn fit_shows_the_whole_extent_inside_the_margin_and_never_magnifies() {
-    let map = sample_map();
-    let mut view = Viewport::new(120, 90);
-    view.fit(&map, 20);
-    for node in map.nodes() {
-        let at = view.to_window(node.pos);
-        assert!(
-            (20..=100).contains(&at.x) && (20..=70).contains(&at.y),
-            "{at:?}"
-        );
-    }
-    assert!(view.zoom() < DEFAULT_ZOOM_PER_MILLE, "zoomed out to fit");
-
-    let mut roomy = Viewport::new(100_000, 100_000);
-    roomy.fit(&map, 20);
+fn a_narrow_page_stands_centred_across_the_view() {
+    let mut view = Viewport::new(800, 600);
+    view.show((400, 200), VIEW, Scale::ONE);
     assert_eq!(
-        roomy.zoom(),
+        view.to_view(Rect::new(0, 0, 400, 200)),
+        Rect::new(200, 0, 400, 200)
+    );
+    assert_eq!(view.to_page(Point::new(200, 0)), Point::ORIGIN);
+    assert!(!view.scroll_by(50, 50), "there is nowhere to go");
+}
+
+#[test]
+fn the_whole_page_fits_and_is_never_magnified() {
+    let mut view = shown(Scale::ONE);
+    view.set_zoom(view.zoom_to_fit());
+    let (across, down) = view.extent();
+    assert!(across <= 800 && down <= 600, "{across} by {down}");
+    assert!(down > 590, "and no smaller than it need be: {down}");
+
+    view.show((100, 100), VIEW, Scale::ONE);
+    assert_eq!(view.zoom_to_fit(), DEFAULT_ZOOM_PER_MILLE);
+    view.show((0, 0), VIEW, Scale::ONE);
+    assert_eq!(
+        view.zoom_to_fit(),
         DEFAULT_ZOOM_PER_MILLE,
-        "a small map keeps its own size"
+        "or an empty one"
     );
+}
 
-    let mut untouched = Viewport::new(400, 300);
-    untouched.fit(&Map::new(), 20);
-    assert_eq!(
-        (untouched.zoom(), untouched.center()),
-        (DEFAULT_ZOOM_PER_MILLE, Point::ORIGIN)
-    );
+#[test]
+fn revealing_scrolls_the_least_that_shows_it() {
+    let mut view = shown(Scale::ONE);
+    assert!(!view.reveal(Rect::new(10, 10, 100, 100)), "it shows");
+    assert!(view.reveal(Rect::new(10, 900, 100, 100)));
+    assert_eq!(view.scroll(), (0, 400), "its foot at the view's");
+    assert!(view.reveal(Rect::new(10, 300, 100, 100)));
+    assert_eq!(view.scroll(), (0, 300), "its head at the view's");
+    assert!(view.reveal(Rect::new(10, 1000, 100, 900)));
+    assert_eq!(view.scroll(), (0, 1000), "its head, when it is too tall");
 }

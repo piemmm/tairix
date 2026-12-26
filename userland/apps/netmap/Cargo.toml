@@ -18,23 +18,24 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The one text spelling of a network or link-layer address every surface
 # prints, so the map never spells an address the way no other tool does.
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0" }
-# The shared integer screen geometry (`Point`) node positions and the viewport
-# are expressed in.
+# The shared integer screen geometry the page is laid out and shown in, and the
+# desktop's density.
 tairix-geometry = { path = "../../../lib/geometry", version = "=0.0.0" }
-# First-party `no_std` trigonometry for the radial layout — keeps an external
-# libm out of the trusted computing base.
+# The one joining of a list into a bounded line, and the workers' job queues.
 tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 # The shared desktop input vocabulary the view's one input entry point takes.
 tairix-input = { path = "../../../lib/input", version = "=0.0.0" }
-# Rasterisation: plates, edges and glyph blits.
+# Rasterisation: panels, cards, lines and glyph blits.
 tairix-raster = { path = "../../../lib/raster", version = "=0.0.0" }
-# The one desktop theme the map is drawn in.
+# The one desktop theme the map is drawn in, and the colours it is a table of.
 tairix-theme = { path = "../../../lib/theme", version = "=0.0.0" }
+tairix-colour = { path = "../../../lib/colour", version = "=0.0.0" }
 # Labels and the detail panel's text.
 tairix-font = { path = "../../../lib/font", version = "=0.0.0" }
 # The device-class glyphs a node is drawn with.
 tairix-icon = { path = "../../../lib/icon", version = "=0.0.0" }
-# The detail panel's fact list, and the one wheel-to-pixel conversion.
+# The scroll bars, the detail panel's fact list, the plates they stand on, and
+# the one wheel-to-pixel conversion.
 tairix-controls = { path = "../../../lib/controls", version = "=0.0.0" }
 # The discovery-v1 client the advertised services are kept current through.
 tairix-discovery = { path = "../../../lib/discovery", version = "=0.0.0" }

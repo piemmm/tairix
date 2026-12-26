@@ -344,11 +344,13 @@ impl Reachability {
         }
     }
 
-    /// What was found of the host with `addrs`, over every link: it is up if
-    /// any of them answered. `None` when none was probed.
+    /// What was found of the host with `addrs` seen on `link`: it is up if any
+    /// of them answered. A routable address is the same host over whichever
+    /// link it was probed; a link-local one is that host only on `link`. `None`
+    /// when none was probed.
     #[must_use]
-    pub fn of(&self, addrs: &[IpAddr]) -> Option<HostReach> {
-        let mut found = addrs.iter().flat_map(|addr| self.at(*addr));
+    pub fn of(&self, link: Option<InterfaceName>, addrs: &[IpAddr]) -> Option<HostReach> {
+        let mut found = addrs.iter().flat_map(|addr| self.at(link, *addr));
         let mut host = found.next()?.clone();
         for also in found {
             host.join(also);
@@ -356,14 +358,21 @@ impl Reachability {
         Some(host)
     }
 
-    fn at(&self, addr: IpAddr) -> impl Iterator<Item = &HostReach> {
-        let over = |fill| Target {
-            addr,
-            interface: [fill; IF_NAME_LEN],
+    fn at(&self, link: Option<InterfaceName>, addr: IpAddr) -> impl Iterator<Item = &HostReach> {
+        let over = |interface| Target { addr, interface };
+        let (first, last) = match link.filter(|_| is_link_local_address(addr)) {
+            Some(link) => (link, link),
+            None => ([u8::MIN; IF_NAME_LEN], [u8::MAX; IF_NAME_LEN]),
         };
         self.hosts
-            .range(over(u8::MIN)..=over(u8::MAX))
+            .range(over(first)..=over(last))
             .map(|(_, host)| host)
+    }
+
+    /// Whether `target` answered.
+    #[must_use]
+    pub fn has_answered(&self, target: Target) -> bool {
+        self.hosts.get(&target).is_some_and(|host| host.live)
     }
 
     /// Every host that answered.

@@ -19,21 +19,30 @@ cujo sistema operativo o mapa reconhece usa o respetivo emblema, e uma luz
 junto a um anfitrião ou interface mostra se estava alcançável da última vez
 que foi visto (verde) ou não (vermelho).
 
-Arraste com o botão principal, rode a roda ou percorra com dois dedos num
-painel tátil para se deslocar pelo mapa. Mantenha `Ctrl` e rode a roda, ou
-belisque num painel ou ecrã tátil, para ampliar em torno do ponto sob o
-ponteiro; prima `Home` para que todo o mapa volte a caber na janela. Clique
-num nó para ver o que se sabe sobre ele — os seus endereços, o endereço de
+Cada ligação de rede tem o seu próprio painel: em cima, a sua interface, as
+redes em que está e os seus routers; em baixo, os anfitriões agrupados pelo
+que são — servidores e armazenamento, computadores, telefones, impressoras,
+dispositivos ligados e os que o mapa não consegue identificar. Um dispositivo
+aparece uma só vez, sejam quais forem os seus endereços. As redes a que se
+chega por um router, e tudo o que está para lá do gateway predefinido, ficam
+por cima do painel, unidas ao router que lá leva.
+
+Arraste com o botão principal, rode a roda, percorra com dois dedos num painel
+tátil ou use as barras de deslocamento, as teclas de seta, `Page Up` e `Page
+Down` para se deslocar pelo mapa. Mantenha `Ctrl` e rode a roda, ou belisque
+num painel ou ecrã tátil, para ampliar em torno do ponto sob o ponteiro; prima
+`Home` para voltar ao início do mapa no seu próprio tamanho, ou escolha *Fit
+Map to Window* em qualquer dos seus menus para o ver por inteiro. Clique num
+nó para ver o que se sabe sobre ele — os seus endereços, o endereço de
 hardware e o seu fabricante, a alcançabilidade, o tipo de dispositivo que
 parece ser e o que executa, com a certeza que o mapa tem e porquê — e clique
-num espaço vazio para fechar os detalhes. Os nomes aparecem onde houver espaço
-para eles.
+num espaço vazio para fechar os detalhes.
 
 Um anfitrião que anuncia serviços mostra quantos num pequeno distintivo. Deixe
 o ponteiro sobre um nó para ver o seu nome completo, e sobre um anfitrião
-assim para ver os seus serviços nomeados; clique no anfitrião para abrir em
-leque os seus serviços à sua volta, e clique de novo nele, clique noutro sítio
-ou prima `Escape` para os recolher. Clique num nó com o botão secundário para
+assim para ver os seus serviços nomeados; clique no anfitrião para listar os
+seus serviços ao lado dele, e clique de novo nele, clique noutro sítio ou
+prima `Escape` para os recolher. Clique num nó com o botão secundário para
 abrir o seu menu: mostrar ou ocultar os seus serviços, ou copiar o seu
 endereço, nome ou endereço de hardware — num serviço, o seu endereço e porta,
 e num serviço web, o seu URL.

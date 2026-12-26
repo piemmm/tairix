@@ -3,10 +3,9 @@
 //! The host-testable core of the map: the device and service [`model`], the
 //! [`source`] reads, the advertised services [`discover`] keeps current, the
 //! passive [`mod@infer`]ence of what each host is, the [`ingest`] that projects
-//! them into it, the deterministic radial
-//! [`mod@layout`], the graph-space [`viewport`], the interactive [`view`]
-//! that draws it and answers the pointer, and the context [`mod@menu`] a
-//! secondary press opens. The library performs no I/O of its
+//! them into it, the page of panels [`mod@layout`] sets it out as, the
+//! [`viewport`] onto that page, the interactive [`view`] that draws it and
+//! answers the pointer, and the context [`mod@menu`] a secondary press opens. The library performs no I/O of its
 //! own beyond reads and requests over injected seams; the `Run` binary is thin
 //! glue over `tairix-rt`, so the tested code and the shipped code are the same
 //! code.
@@ -22,26 +21,32 @@ extern crate alloc;
 
 pub mod discover;
 pub mod events;
+mod facts;
 pub mod infer;
 pub mod ingest;
 pub mod layout;
+pub mod look;
 pub mod menu;
 pub mod model;
+mod paint;
 pub mod probe;
 pub mod settings;
 pub mod source;
+mod tray;
 pub mod view;
 pub mod viewport;
 
 pub use discover::{AdvertisedService, Collect, Directory, OpenSession};
 pub use infer::{infer, Evidence, Role, Seen, Signals};
 pub use ingest::{assigned_oui, InterfaceObservation, Inventory};
-pub use layout::{layout, RING_STEP};
+pub use layout::{Arrangement, Layout, PAGE_MARGIN};
+pub use look::{node_look, os_emblem, Look};
 pub use menu::{Command, NodeMenu, Steer, Subject};
 pub use model::{
     Classification, DeviceClass, Edge, EdgeKind, Endpoint, InterfaceName, Liveness, Map, Node,
     NodeId, NodeKey, NodeKind, OsFamily, MAX_EDGES, MAX_LABEL_LEN, MAX_NODES,
 };
+pub use paint::{CARD_BADGE, CHIP_BADGE};
 pub use probe::{
     Attachment, Finding, HostReach, Pass, Probe, ProbeAction, ProbeProfile, Reachability, Survey,
     Target, Turn, Turns, ANSWER_WAIT_NS, MAX_NAMED_TARGETS, MAX_PROBE_TARGETS, REPROBE_NS,
@@ -50,7 +55,7 @@ pub use probe::{
 pub use settings::{Posture, ProbeKey, ProbeSettings};
 pub use source::Snapshot;
 pub use tairix_discovery::walk::Discovery;
-pub use view::{node_look, os_emblem, Look, MapView, Reaction, NODE_RADIUS};
+pub use view::{MapView, Reaction};
 pub use viewport::{Viewport, DEFAULT_ZOOM_PER_MILLE, MAX_ZOOM_PER_MILLE, MIN_ZOOM_PER_MILLE};
 
 /// How often an open map re-reads the network, and the pace a request that

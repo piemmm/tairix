@@ -1,10 +1,10 @@
 # Network Map
 
-`netmap.app` (`userland/apps/netmap`, `plans/NETMAP.md`) is a pannable,
+`netmap.app` (`userland/apps/netmap`, `plans/NETMAP.md`) is a scrolling,
 zoomable map of the networks this machine is on: its interfaces, the subnets
 they are on, the hosts its neighbour cache has seen, the routers its routes go
-through, the default gateway that leads beyond the local network, and the
-services the hosts on the local link advertise.
+through and the networks behind them, the default gateway that leads beyond the
+local network, and the services the hosts on the local link advertise.
 
 ## What it reads
 
@@ -81,8 +81,10 @@ another by an invisible difference.
 A service belongs to the node at one of its host's addresses — a neighbour, a
 router, or this machine — to a neighbour made for it when only discovery knows
 the host, and to its interface until the host's addresses are known. It is
-folded into that node until the user spreads it (see *Services*, below). A host is labelled with its reverse DNS name, else with what the
-segment calls it, else with its address; both names are kept as facts. Reverse
+folded into that node until the user opens it (see *Services*, below). A host is
+labelled with the reverse DNS name of any of its addresses, else with what the
+segment calls one, else with the address it is best known by; both names are
+kept as facts. Reverse
 DNS runs on a worker of its own, one lookup at a time, so a slow resolver never
 holds up a refresh; each routable address is looked up once per run. A
 discovery session that fails, or a DNS transport refused, is stated on the map
@@ -167,76 +169,131 @@ evidence behind it. The organisation table is the IEEE registry as `lib/devids`
 vets and compiles it; a block the registry holds to sub-allocate, or one listed
 for several organisations, names no maker rather than a wrong one.
 
-## The map
+## One device, one node
 
 `Inventory::build` projects what was read into a fresh `Map` each time, so a
-withdrawn record simply is not drawn next time. One device is one node: a
-router the routing table names and the neighbour cache resolves is drawn once,
-with its hardware address. Default routes are projected first, so a next hop
-that carries both the default route and named routes is drawn as the gateway.
-The layout is a deterministic radial tree around this machine, so the same
-network always draws the same way. Services take no place on it: each is
-folded into its host, so a host advertising a dozen services lays out as one
-offering none.
+withdrawn record simply is not drawn next time. A machine usually holds an IPv4
+address, a link-local IPv6 one and several routable IPv6 ones, and the
+neighbour cache lists each apart. The entries that share a hardware address on a
+link are one device: one node, listing every address, best known by a routable
+IPv4 address before a routable IPv6 one before a link-local one, and with the
+best-confirmed of its cache states. Two IPv4 addresses at one hardware address
+stay two hosts, since a repeater or a proxy answers for many machines at its own.
+The hardware address of a host that answered a probe is remembered while it goes
+on answering, so the cache letting go of one entry does not split a device in
+two.
 
-Nodes are drawn at a constant size whatever the zoom, each as its glyph in
-white on a round plate of the hue of what it is, the badge hues the desktop's
-Settings categories use (`lib/icon`'s `BadgeHue`): computers blue, servers
-graphite, routers and switches orange, interfaces and wireless sky, networks
-indigo, printers purple, storage teal, phones green, connected devices pink,
-and what nothing has identified grey. A service wears its host's hue, and every
-line wears the hue of the node it leads to, so the map reads by colour before
-its names do; the default route and named routes are drawn heavier. A host
-no inference has classified draws `DeviceUnknown`, never nothing. One shoulder
-carries a light saying whether the node was last seen reachable; the other
-carries its system's emblem on a white sticker when one was inferred — a
-penguin for Linux, the Android robot's head, a four-paned window for Windows,
-the looped square for Apple's systems.
+A router the routing table names and the neighbour cache resolves is likewise
+one node, and one that is the default gateway for both families is one gateway.
+Default routes are projected first, so a next hop that carries both the default
+route and named routes is drawn as the gateway.
 
-Every name that has room is drawn, the selection's first and then in the map's
-own order (this machine, its interfaces, networks, routers, hosts):
-plates and names are placed into an index of the canvas and a name that would
-overlap either is left out, so a zoomed-out map is never a smear of text and a
-sparse one is named at any zoom.
+A host is identified on the link it was seen on: `fe80::1` is a different
+machine on every link, and a machine reached over two links stands in the panel
+of each. This machine's own address, seen from another of its links, is no
+neighbour.
 
-The view keeps the whole map in sight as it changes — fitted with a margin,
-never magnified past its own size — until it is panned or zoomed; from then on a
-refresh leaves it where it was put, and `Home` fits it again.
+## The page
+
+`Arrangement::of` sorts the map into links and `Arrangement::lay` sets it out as
+a page some number of columns wide, a pure function of the two: ordered by the
+nodes' keys, never by the order they were found in.
+
+- **This machine** stands at the head of the page, and **each of its links is a
+  panel** under it, joined to it.
+- **A panel's header is the path off the link**: the interface at the leading
+  end, the networks on it beside that, and its routers at the trailing end, the
+  gateways last.
+- **What lies past the routers stands over the panel**, joined to the router that
+  leads there: the networks routed through each in a panel titled by it, and
+  everything beyond the default gateway. A gateway on another link is joined to
+  that up the page's trailing margin.
+- **The hosts stand below the header in titled groups** of what they are —
+  network equipment, servers and storage, computers, phones and tablets,
+  printers, connected devices, and those nothing has identified — each titled
+  with how many there are. A group that fits beside the last one shares its band.
+- A node on none of this machine's links has a panel of its own at the foot.
+
+Every host has a card of one size, and no card overlaps another: a busy network
+makes a longer page, not a denser one. A card carries the host's badge, its name,
+and two lines of what is known of it — its address and its maker, or what it
+looks like — so a host is told from the next without selecting either. Lines
+bend only at right angles and never cross a host.
+
+A badge is the node's glyph in white on a disc of the hue of what it is, the
+hues the desktop's Settings categories use (`lib/icon`'s `BadgeHue`): computers
+blue, servers graphite, routers and switches orange, interfaces and wireless
+sky, networks indigo, printers purple, storage teal, phones green, connected
+devices pink, and what nothing has identified grey. A service wears its host's
+hue, and every line wears the hue of the node it leads to; those that carry
+traffic off the link are drawn heavier. A host no inference has classified draws
+`DeviceUnknown`, never nothing. One shoulder of a badge carries a light saying
+whether the node was last seen reachable; the other carries its system's emblem
+on a white sticker when one was inferred — a penguin for Linux, the Android
+robot's head, a four-paned window for Windows, the looped square for Apple's
+systems.
+
+## The view
+
+The map opens at its own size, as many columns wide as the window holds, and
+scrolls to the rest; a window of another width lays the page out anew. *Fit Map
+to Window* shows the whole page instead, at the width that shows it largest and
+never past its own size, and keeps it fitted as it changes. `Home` and *Actual
+Size* return to the first. Zooming by hand leaves the columns as they are.
+
+A name is written no smaller than ten logical pixels however far out the page is
+zoomed, while its card has the room, so a network of a hundred hosts fitted to a
+window is still read by name; the lines under the name are left out first. Text
+is set at steps of the zoom rather than at every size a pinch passes through,
+since each size is asked of the font service.
+
+The page scrolls to its own edges and no further, with a bar on each axis it
+overflows. The scroll is counted in pixels, so a slow drag moves the page at any
+zoom. When the map changes while the page is scrolled, what is being read — the
+selection while it shows, else the first card in sight — stays where it is on
+screen as cards come and go above it.
+
+Selecting a node brings its card into sight and states everything known of it on
+a panel over the page, in the corner away from the card. Each piece of evidence
+is stated beside what it suggested. A panel with more to say than it has room
+for scrolls.
+
+Whatever could not be read, and why, is stated in a band under the page, which
+the page never runs beneath; the band takes at most a third of the window, and
+says how many more there are than it holds.
 
 ## Services
 
-A host that advertises services wears their count on a pill at its upper
-shoulder (`9+` past nine), and its tooltip names it and the services it
-offers by type — `printer.local — 4 services: http (2), ipp, uscan` — whole
-entries only, ending `and N more` at the tooltip's one-line bound. Every
-other node's tooltip is its full name, which the label pass may have had no
-room for. The map declares the tip for the plate under the pointer through
-the seat's one tooltip (`plans/TOOLTIPS.md`), asking again only when the plate
-or its line changes, and declares none while a drag, a pinch or a spread is
+A host that advertises services wears their count on a pill, and its tooltip
+names it and the services it offers by type — `printer.local — 4 services: http
+(2), ipp, uscan` — whole entries only, ending `and N more` at the tooltip's
+one-line bound. Every other node's tooltip is its full name, which its card may
+have had to elide. The map declares the tip for what is under the pointer
+through the seat's one tooltip (`plans/TOOLTIPS.md`), asking again only when the
+region or its line changes, and declares none while a press, a pinch or a list is
 moving.
 
-Clicking a host that offers services spreads them around it: each stands on an
-arc of fixed on-screen size around the host, fanned away from this machine so
-they clear the line that leads in, nearer arcs filled first, ordered by
-identity so the same services always spread the same way. They travel out from
-under the host's plate over the theme's panel-opening time, smoothed at both
-ends; with reduced motion they land at once. Clicking the spread host again
-folds them, and so do selecting anything else, clicking empty space and
-`Escape`. A fold that interrupts a spread reverses from where it stands. A
-spread service can be selected like any node, and keeps its host spread. Each
-frame of the movement is a one-shot deadline folded into the window's park
-beside the refresh, never a poll; a map at rest arms nothing.
+Clicking a host that offers services lists them beside its card, each with its
+type and port, ordered by identity: under the card, or over it where only that
+keeps the list on the page, and brought into sight. The list unrolls from the
+card's edge over the theme's panel-opening time, smoothed at both ends; with
+reduced motion it lands at once. Clicking the open host again folds it, and so do
+selecting anything else, clicking bare page and `Escape`. A fold that interrupts
+a list reverses from where it stands. A listed service can be selected like any
+node, and keeps its host open. Each frame of the movement is a one-shot deadline
+folded into the window's park beside the refresh, never a poll; a map at rest
+arms nothing.
 
-A spread is drawn over the map, which is laid out — names included — as if
-nothing were spread: the lines to the services, their plates, and their names
-on a backing of the canvas colour, then the host on top. So a moving service
-changes nothing beyond its spread's reach, and a frame that only moves
-services repaints and presents that reach rather than the window.
+A list is drawn over the page, which is laid out as if nothing were listed: no
+card moves to make room. So a moving list changes nothing beyond its own reach,
+and a frame that only moves one repaints and presents that reach rather than the
+window.
 
-One placement says where every plate stands at a given instant, and drawing,
-hit-testing and the tooltip all read it, so a plate is clicked where it is
-drawn — the topmost one under the pointer — including mid-movement. The detail
-panel covers the map beneath it: nothing under it is clicked or tipped.
+One placement says where every card and every listed service is at a given
+instant, and drawing, hit-testing and the tooltip all read it, so a node is
+clicked where it is drawn, mid-movement included. A list's ground, the details
+panel and the scroll bars cover the page beneath them: nothing under one is
+clicked or tipped.
 
 ## The context menu
 
@@ -247,14 +304,15 @@ builds the model and the desktop places, draws, grabs and answers it once
 
 | Row | Offered on | Does |
 |---|---|---|
-| *Show Services* / *Hide Services* | a host offering services | spreads or folds them |
+| *Show Services* / *Hide Services* | a host offering services | lists or folds them |
 | *Copy Address* | a host known by one family of address; a service | the address; for a service `host:port`, an IPv6 host in brackets |
 | *Copy IPv4 Address*, *Copy IPv6 Address* | a host known by both families | the first of each, a routable IPv6 address before a link-local one |
 | *Copy URL* | a `_http._tcp` or `_https._tcp` service | its URL |
 | *Copy Name* | a node named other than by its address | its name |
 | *Copy Hardware Address* | a node whose MAC is known | its MAC |
 | *Copy Network* | a network | its prefix |
-| *Fit Map to Window* | every menu | as `Home` |
+| *Fit Map to Window* | every menu | shows the whole map, and keeps it fitted |
+| *Actual Size* | every menu | as `Home` |
 | *Probe Settings…* | every menu | opens the probe-posture window |
 
 A URL is built only from parts valid in one, since every part of it was
@@ -273,14 +331,16 @@ carries on. *Open in Browser* waits on a web browser and a desktop URL hand-off
 
 | Gesture | Effect |
 |---|---|
-| Primary drag | Pan |
-| Wheel, two-finger touchpad scroll | Pan, both axes |
+| Primary drag | Scroll |
+| Wheel, two-finger touchpad scroll | Scroll, both axes; over the details panel, its facts |
+| Scroll bars | Scroll by the thumb, a page or a line; a held press repeats |
 | `Ctrl` + wheel | Zoom about the pointer |
 | Pinch | Zoom about the pinch, relative to where it began; a cancelled pinch returns there |
-| `Home` | Fit the whole map, and keep it fitted as it changes |
+| Arrow keys, `Page Up`, `Page Down`, `End` | Scroll by a card, a window, or to the page's foot |
+| `Home` | The map at its own size, from its head |
 | Click a node | Show its details |
-| Click a host offering services | Show its details and spread its services; again folds them |
-| Click empty space, `Escape` | Put the details away and fold any spread |
+| Click a host offering services | Show its details and list its services; again folds them |
+| Click bare page, `Escape` | Put the details away and fold any list |
 | Secondary click | The context menu |
 
 A burst of input is drained and drawn once.

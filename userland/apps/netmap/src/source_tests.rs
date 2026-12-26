@@ -86,9 +86,10 @@ fn a_refresh_maps_every_source_it_may_read() {
         .iter()
         .any(|node| node.kind == NodeKind::Gateway));
     assert!(map
-        .id_for(&NodeKey::Neighbour(core::net::IpAddr::V4(
-            core::net::Ipv4Addr::new(10, 0, 0, 7)
-        )))
+        .id_for(&NodeKey::Neighbour {
+            iface: eth0(),
+            addr: core::net::IpAddr::V4(core::net::Ipv4Addr::new(10, 0, 0, 7))
+        })
         .is_some());
 }
 

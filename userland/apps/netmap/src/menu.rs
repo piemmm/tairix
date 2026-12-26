@@ -8,9 +8,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::IpAddr;
 
-use tairix_abi::net_ipc::address_parts;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuRow, AppMenuSymbol,
     APP_MENU_LABEL_MAX,
@@ -19,8 +17,9 @@ use tairix_abi::Errno;
 use tairix_font::ELLIPSIS;
 use tairix_geometry::Point;
 use tairix_net::mdns::is_link_local_address;
-use tairix_procinfo::{render_ip, render_mac};
+use tairix_procinfo::render_mac;
 
+use crate::facts::spell;
 use crate::model::{Endpoint, Node, NodeKey, NodeKind};
 
 /// The title a menu on empty canvas carries.
@@ -50,6 +49,7 @@ impl Command {
             Self::Steer(Steer::ShowServices(_)) => AppMenuSymbol::Visible,
             Self::Steer(Steer::HideServices(_)) => AppMenuSymbol::Hidden,
             Self::Steer(Steer::Fit) => AppMenuSymbol::ZoomFit,
+            Self::Steer(Steer::ActualSize) => AppMenuSymbol::ZoomActual,
             Self::Copy(_) => AppMenuSymbol::Copy,
             Self::OpenSettings => AppMenuSymbol::Settings,
         }
@@ -59,12 +59,15 @@ impl Command {
 /// What a menu row asks of the view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Steer {
-    /// Spread this host's services around it.
+    /// List this host's services by it.
     ShowServices(NodeKey),
     /// Fold this host's services back into it.
     HideServices(NodeKey),
     /// Fit the whole map in the window, and keep it fitted.
     Fit,
+    /// Show the map at its own size, from its head, filling the window's
+    /// width.
+    ActualSize,
 }
 
 /// One context menu: where it was asked for, the node it is for, the model
@@ -112,7 +115,7 @@ pub struct Subject<'a> {
     pub node: &'a Node,
     /// How many services it offers.
     pub services: usize,
-    /// Whether those services are spread around it now.
+    /// Whether those services are listed by it now.
     pub spread: bool,
 }
 
@@ -139,6 +142,7 @@ pub fn menu(subject: Option<Subject<'_>>, anchor: Point) -> Result<NodeMenu, Err
     }
     built.group(Vec::from([
         ("Fit Map to Window", Command::Steer(Steer::Fit)),
+        ("Actual Size", Command::Steer(Steer::ActualSize)),
         ("Probe Settings…", Command::OpenSettings),
     ]))?;
     Ok(NodeMenu {
@@ -246,12 +250,6 @@ fn names_itself(node: &Node) -> bool {
         NodeKind::LocalHost | NodeKind::Subnet | NodeKind::Beyond
     ) && !node.label.is_empty()
         && !node.addrs.iter().any(|addr| spell(*addr) == node.label)
-}
-
-/// An address in the one text spelling every surface prints.
-fn spell(addr: IpAddr) -> String {
-    let (family, bytes) = address_parts(addr);
-    render_ip(family, &bytes)
 }
 
 /// Where a client connects to reach the service: `host:port`, an IPv6 host

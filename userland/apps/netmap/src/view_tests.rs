@@ -2,80 +2,80 @@ use super::*;
 use alloc::string::ToString;
 use core::net::{IpAddr, Ipv4Addr};
 
-use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::net_ipc::IF_NAME_LEN;
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::AppMenuRowView;
+use tairix_controls::{ScrollPart, REPEAT_DELAY_NS};
 use tairix_input::Modifiers;
-use tairix_theme::ThemeRegistry;
+use tairix_theme::{Accessibility, Motion};
 
-use crate::layout;
 use crate::menu::Command;
-use crate::model::{EdgeKind, Endpoint, Map, NodeKey, NodeKind};
+use crate::model::{Classification, DeviceClass, Endpoint, NodeKind, OsFamily};
+use crate::paint::CARD_BADGE;
 
-const CANVAS: Rect = Rect::new(0, 0, 800, 600);
+const SIZE: (u32, u32) = (960, 640);
 /// The instant the tests' gestures arrive at, well clear of zero.
 const NOW: u64 = NANOS_PER_SEC_U64;
+const IFACE: [u8; IF_NAME_LEN] = [b'n'; IF_NAME_LEN];
+/// The host that offers services in every map here.
+const PRINTER: u8 = 2;
+
+fn addr(n: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, n))
+}
 
 fn host(n: u8) -> NodeKey {
-    NodeKey::Neighbour(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
+    NodeKey::Neighbour {
+        iface: IFACE,
+        addr: addr(n),
+    }
 }
 
 fn service(name: &str) -> NodeKey {
-    NodeKey::Service(String::from(name))
-}
-
-/// Motion that lands every change at once.
-fn instant() -> MotionTheme {
-    Theme::dark().motion().with_reduced_motion(true)
+    NodeKey::Service {
+        host: Box::new(host(PRINTER)),
+        name: String::from(name),
+    }
 }
 
 /// The desktop's own pace.
-fn paced() -> MotionTheme {
-    Theme::dark().motion()
+fn paced() -> Theme {
+    Theme::dark()
 }
 
-fn panel_open_ns() -> u64 {
-    u64::from(paced().duration(MotionInteraction::PanelOpen)) * 1_000_000
+/// A theme that lands every change at once.
+fn instant() -> Theme {
+    Theme::dark().with_axes(Accessibility {
+        motion: Motion::Reduced,
+        ..Accessibility::default()
+    })
 }
 
-/// The local host and two neighbours, laid out.
-fn sample() -> Map {
+fn unroll_ns() -> u64 {
+    u64::from(paced().motion().duration(MotionInteraction::PanelOpen)) * 1_000_000
+}
+
+/// This machine on a link with hosts `2..2 + hosts`, each named, the first of
+/// them a printer offering its queue and two web pages.
+fn network(hosts: u8) -> Map {
     let mut map = Map::new();
     let local = map
         .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
         .unwrap();
-    for n in [2, 3] {
-        let id = map.intern(host(n), NodeKind::Neighbour, 0).unwrap();
-        map.link(local, id, EdgeKind::OnLink);
-    }
-    layout(&mut map);
-    map
-}
-
-/// [`sample`] with host 2 a printer offering three services: two web pages
-/// and its print queue.
-fn printing() -> Map {
-    let mut map = Map::new();
-    let local = map
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
+    map.set_label(local, "This machine");
+    let link = map
+        .intern(NodeKey::Interface(IFACE), NodeKind::Interface, 0)
         .unwrap();
-    let mut hosts = Vec::new();
-    for n in [2, 3] {
+    map.link(local, link, EdgeKind::Hosts);
+    for n in PRINTER..PRINTER + hosts {
         let id = map.intern(host(n), NodeKind::Neighbour, 0).unwrap();
-        map.set_label(id, &alloc::format!("host{n}"));
-        map.add_addr(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)));
-        map.link(local, id, EdgeKind::OnLink);
-        hosts.push(id);
+        map.set_label(id, &format!("host{n}"));
+        map.add_addr(id, addr(n));
+        map.link(link, id, EdgeKind::OnLink);
     }
-    map.set_classification(
-        hosts[0],
-        crate::model::Classification {
-            device: DeviceClass::Printer,
-            device_confidence: 80,
-            ..crate::model::Classification::default()
-        },
-        Vec::new(),
-    );
+    let Some(printer) = map.id_for(&host(PRINTER)) else {
+        return map;
+    };
     for (name, kind, port) in [
         ("Admin._http._tcp", "_http._tcp", 80),
         ("Office._ipp._tcp", "_ipp._tcp", 631),
@@ -93,138 +93,242 @@ fn printing() -> Map {
                 text: Vec::new(),
             },
         );
-        map.add_addr(id, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-        map.link(hosts[0], id, EdgeKind::Serves);
+        map.link(printer, id, EdgeKind::Serves);
     }
-    layout(&mut map);
     map
 }
 
-fn view() -> MapView {
-    let mut view = MapView::new(CANVAS, instant());
-    view.set_map(sample());
+/// [`network`] with the printer offering `more` services of as many types.
+fn offering(hosts: u8, more: u16) -> Map {
+    let mut map = network(hosts);
+    let printer = map.id_for(&host(PRINTER)).unwrap();
+    for n in 0..more {
+        let kind = format!("_kind{n:02}-type._tcp");
+        let key = service(&format!("s{n}.{kind}"));
+        let id = map.intern(key, NodeKind::Service, 0).unwrap();
+        map.set_endpoint(
+            id,
+            Endpoint {
+                service_type: kind,
+                port: 1000,
+                ..Endpoint::default()
+            },
+        );
+        map.link(printer, id, EdgeKind::Serves);
+    }
+    map
+}
+
+/// A view of a network with few enough hosts to show whole.
+fn quiet(theme: &Theme) -> MapView {
+    let mut view = MapView::new(SIZE, Scale::ONE, theme);
+    view.set_map(network(3));
     view
 }
 
-fn printing_view(motion: MotionTheme) -> MapView {
-    let mut view = MapView::new(CANVAS, motion);
-    view.set_map(printing());
+/// A view of a network with more hosts than the window shows.
+fn busy() -> MapView {
+    let mut view = MapView::new(SIZE, Scale::ONE, &instant());
+    view.set_map(network(200));
     view
 }
 
-fn window_point(view: &MapView, key: &NodeKey) -> Point {
-    let node = view.map().node(view.map().id_for(key).unwrap()).unwrap();
-    view.viewport().to_window(node.pos)
+fn at(view: &MapView, key: &NodeKey) -> Point {
+    view.position(key).expect("it has a place").center()
 }
+
+/// Where the page is bare: its margin.
+const BARE: Point = Point::new(4, 4);
 
 fn repaints(reaction: &Reaction) -> bool {
     matches!(reaction, Reaction::Repaint)
 }
 
-fn input(view: &mut MapView, event: &InputEvent, now: u64) -> Reaction {
-    view.on_input(event, Scale::ONE, now)
+fn input(view: &mut MapView, event: &InputEvent, now: u64) -> bool {
+    repaints(&view.on_input(event, now))
 }
 
-fn click_at(view: &mut MapView, at: Point, now: u64) -> bool {
-    input(view, &InputEvent::PointerMoved { to: at }, now);
-    input(
-        view,
-        &InputEvent::PointerPressed {
-            button: PointerButton::Primary,
-        },
-        now,
-    );
-    repaints(&input(
-        view,
-        &InputEvent::PointerReleased {
-            button: PointerButton::Primary,
-        },
-        now,
-    ))
+fn primary(pressed: bool) -> InputEvent {
+    let button = PointerButton::Primary;
+    if pressed {
+        InputEvent::PointerPressed { button }
+    } else {
+        InputEvent::PointerReleased { button }
+    }
 }
 
-fn click(view: &mut MapView, at: Point) -> bool {
-    click_at(view, at, NOW)
+fn move_to(view: &mut MapView, to: Point) -> bool {
+    input(view, &InputEvent::PointerMoved { to }, NOW)
 }
 
-/// Where each service is laid at `now`, by key.
-fn services_out(view: &mut MapView, now: u64) -> Vec<(NodeKey, Point)> {
-    view.lay_plates(Scale::ONE, now);
-    view.plates
-        .iter()
-        .filter(|plate| plate.layer == Layer::Service)
-        .map(|plate| (view.map().node(plate.id).unwrap().key.clone(), plate.at))
-        .collect()
+fn click_at(view: &mut MapView, to: Point, now: u64) -> bool {
+    input(view, &InputEvent::PointerMoved { to }, now);
+    input(view, &primary(true), now);
+    input(view, &primary(false), now)
+}
+
+fn click(view: &mut MapView, to: Point) -> bool {
+    click_at(view, to, NOW)
+}
+
+fn key(view: &mut MapView, key: NamedKey) -> bool {
+    let event = InputEvent::KeyPressed {
+        key: Key::Named(key),
+        modifiers: Modifiers::default(),
+    };
+    input(view, &event, NOW)
+}
+
+fn selected(view: &MapView) -> Option<NodeKey> {
+    view.selected().map(|node| node.key.clone())
 }
 
 fn render(view: &mut MapView, now: u64) -> Surface {
-    let themes = ThemeRegistry::with_builtins();
-    let mut surface = Surface::new(CANVAS.width, CANVAS.height).unwrap();
-    view.render(&mut surface, Scale::ONE, themes.active(), now);
+    let size = view.canvas;
+    let mut surface = Surface::new(size.width, size.height).unwrap();
+    view.render(&mut surface, now);
     surface
 }
 
-fn distance(a: Point, b: Point) -> f64 {
-    mathf::hypot(f64::from(a.x - b.x), f64::from(a.y - b.y))
+fn pixels(surface: &Surface, area: Rect) -> Vec<tairix_raster::Pixel> {
+    let (x, y) = area.surface_origin().expect("it is on the surface");
+    (y..y + area.height)
+        .flat_map(|y| (x..x + area.width).map(move |x| (x, y)))
+        .filter_map(|(x, y)| surface.get(x, y))
+        .collect()
+}
+
+/// How much of the printer's list shows at `now`, and where.
+fn listed(view: &MapView, now: u64) -> Option<Rect> {
+    let spread = view.spreads.last()?;
+    let (_, tray) = view.tray(spread)?;
+    let shown = view.unrolled(spread, &tray, now);
+    (!shown.is_empty()).then_some(shown)
+}
+
+/// Where service `name` is drawn in the printer's open list.
+fn row(view: &MapView, name: &str) -> Point {
+    let spread = view.spreads.last().expect("a list is open");
+    let (host, tray) = view.tray(spread).unwrap();
+    let id = view.map().id_for(&service(name)).unwrap();
+    let index = view.offered[&host].iter().position(|held| *held == id);
+    view.viewport().to_view(tray.row(index.unwrap())).center()
 }
 
 #[test]
 fn a_click_on_a_node_selects_it_and_a_click_on_nothing_clears_it() {
-    let mut view = view();
-    let at = window_point(&view, &host(2));
-    assert!(click(&mut view, at));
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(host(2)));
-    assert!(click(&mut view, Point::new(799, 1)));
-    assert!(view.selected().is_none());
+    let mut view = quiet(&instant());
+    let to = at(&view, &host(3));
+    assert!(click(&mut view, to));
+    assert_eq!(selected(&view), Some(host(3)));
+    assert!(click(&mut view, BARE));
+    assert_eq!(selected(&view), None);
 }
 
 #[test]
-fn a_drag_pans_and_does_not_select() {
-    let mut view = view();
-    let at = window_point(&view, &host(2));
-    let before = view.viewport().center();
-    input(&mut view, &InputEvent::PointerMoved { to: at }, NOW);
-    input(
-        &mut view,
-        &InputEvent::PointerPressed {
-            button: PointerButton::Primary,
-        },
-        NOW,
-    );
-    assert!(repaints(&input(
-        &mut view,
-        &InputEvent::PointerMoved {
-            to: Point::new(at.x + 60, at.y),
-        },
-        NOW,
-    )));
-    input(
-        &mut view,
-        &InputEvent::PointerReleased {
-            button: PointerButton::Primary,
-        },
-        NOW,
-    );
-    let dragged = i32::try_from(60 * 1000 / view.viewport().zoom()).unwrap();
-    assert_eq!(view.viewport().center().x, before.x - dragged);
-    assert!(view.selected().is_none());
+fn a_node_is_hit_all_over_its_card() {
+    let mut view = quiet(&instant());
+    let card = view.position(&host(3)).unwrap();
+    for to in [
+        card.origin,
+        Point::new(card.right() - 1, card.bottom() - 1),
+        Point::new(card.right() - 1, card.top()),
+    ] {
+        click(&mut view, to);
+        assert_eq!(selected(&view), Some(host(3)), "{to:?}");
+        click(&mut view, BARE);
+    }
+}
+
+/// However busy the network, a card is its own size and its name is drawn.
+#[test]
+fn a_map_opens_at_its_own_size_from_its_head_however_busy_it_is() {
+    for hosts in [3, 60, 200] {
+        let mut view = MapView::new(SIZE, Scale::ONE, &instant());
+        view.set_map(network(hosts));
+        assert_eq!(view.viewport().zoom(), DEFAULT_ZOOM_PER_MILLE);
+        assert_eq!(view.viewport().scroll(), (0, 0));
+        assert_eq!(view.viewport().extent().0, 944, "{hosts}: fills the width");
+        let surface = render(&mut view, NOW);
+        let ground = Color::from(view.theme.palette().document).premultiply();
+        let mut drawn = 0;
+        for n in PRINTER..PRINTER + hosts {
+            let card = view.position(&host(n)).unwrap();
+            if card.intersection(&view.area) != card {
+                continue;
+            }
+            drawn += 1;
+            let name = Rect::new(
+                card.left() + 60,
+                card.top() + 6,
+                card.width - 100,
+                card.height - 12,
+            );
+            assert!(
+                pixels(&surface, name).iter().any(|pixel| *pixel != ground),
+                "host{n} of {hosts} is not named"
+            );
+        }
+        assert!(drawn >= hosts.min(20), "{drawn} of {hosts}");
+    }
 }
 
 #[test]
-fn a_two_finger_scroll_pans_both_axes_and_ctrl_wheel_zooms_about_the_pointer() {
-    let mut view = view();
-    let before = view.viewport().center();
-    assert!(repaints(&input(
-        &mut view,
-        &InputEvent::PointerScrolled { dx: 120, dy: 240 },
-        NOW,
-    )));
-    let after = view.viewport().center();
-    assert!(after.x > before.x && after.y > before.y);
+fn a_page_longer_than_the_window_has_a_bar_and_a_short_one_none() {
+    let bar = |view: &MapView| view.bar(Axis::Down).bounds;
+    assert_eq!(bar(&quiet(&instant())), None);
+    let mut view = busy();
+    let down = bar(&view).expect("a bar down its side");
+    assert_eq!(down.left(), view.area.right());
+    assert_eq!(view.bar(Axis::Across).bounds, None);
+    view.set_map(network(3));
+    assert_eq!(bar(&view), None, "and none once it is short again");
+}
 
+#[test]
+fn a_drag_scrolls_and_does_not_select() {
+    let mut view = busy();
+    let to = at(&view, &host(20));
+    move_to(&mut view, to);
+    input(&mut view, &primary(true), NOW);
+    assert!(move_to(&mut view, Point::new(to.x, to.y - 60)));
+    input(&mut view, &primary(false), NOW);
+    assert_eq!(view.viewport().scroll(), (0, 60));
+    assert_eq!(selected(&view), None);
+}
+
+#[test]
+fn the_wheel_and_the_keys_scroll_to_the_ends_of_the_page() {
+    let mut view = busy();
+    assert!(!key(&mut view, NamedKey::Up), "already at its head");
+    let turn = InputEvent::PointerScrolled { dx: 0, dy: 120 };
+    assert!(input(&mut view, &turn, NOW));
+    let detent = view.viewport().scroll().1;
+    assert!(detent > 0);
+    assert!(key(&mut view, NamedKey::Down));
+    assert!(key(&mut view, NamedKey::PageDown));
+    let paged = view.viewport().scroll().1;
+    assert!(paged > detent + i64::from(SIZE.1) / 2);
+    assert!(key(&mut view, NamedKey::End));
+    let (_, down) = view.viewport().extent();
+    assert_eq!(
+        view.viewport().scroll().1,
+        down - i64::from(view.area.height)
+    );
+    assert!(!input(&mut view, &turn, NOW), "there is no further");
+    let last = view.position(&host(201)).unwrap();
+    assert_eq!(last.intersection(&view.area), last, "the last host shows");
+    assert!(key(&mut view, NamedKey::Home));
+    assert_eq!(view.viewport().scroll(), (0, 0));
+}
+
+#[test]
+fn ctrl_and_the_wheel_zoom_about_the_pointer() {
+    let mut view = busy();
+    key(&mut view, NamedKey::PageDown);
     let anchor = Point::new(500, 200);
-    input(&mut view, &InputEvent::PointerMoved { to: anchor }, NOW);
-    let under = view.viewport().to_graph(anchor);
+    move_to(&mut view, anchor);
+    let under = view.viewport().to_page(anchor);
     let ctrl = Modifiers {
         ctrl: true,
         ..Modifiers::default()
@@ -234,441 +338,453 @@ fn a_two_finger_scroll_pans_both_axes_and_ctrl_wheel_zooms_about_the_pointer() {
         &InputEvent::ModifiersChanged { modifiers: ctrl },
         NOW,
     );
-    let zoom = view.viewport().zoom();
-    assert!(repaints(&input(
+    let columns = view.columns;
+    assert!(input(
         &mut view,
         &InputEvent::PointerScrolled { dx: 0, dy: -120 },
         NOW,
-    )));
-    assert!(view.viewport().zoom() > zoom);
-    let held = view.viewport().to_window(under);
-    assert!((held.x - anchor.x).abs() <= 2 && (held.y - anchor.y).abs() <= 2);
+    ));
+    assert_eq!(view.viewport().zoom(), 1250);
+    assert_eq!(view.columns, columns, "zooming moves no card on the page");
+    let now = view.viewport().to_page(anchor);
+    assert!((now.x - under.x).abs() <= 2 && (now.y - under.y).abs() <= 2);
 }
 
 #[test]
 fn a_pinch_zooms_from_where_it_began_and_a_cancel_returns_there() {
-    let mut view = view();
-    let at = Point::new(300, 300);
-    let start = view.viewport().zoom();
-    let pinch = |phase, scale| InputEvent::Pinch { phase, scale, at };
+    let mut view = busy();
+    let spot = Point::new(300, 300);
+    let pinch = |phase, scale| InputEvent::Pinch {
+        phase,
+        scale,
+        at: spot,
+    };
     input(&mut view, &pinch(PinchPhase::Begin, PINCH_SCALE_ONE), NOW);
-    input(
-        &mut view,
-        &pinch(PinchPhase::Update, PINCH_SCALE_ONE * 2),
-        NOW,
-    );
-    assert_eq!(view.viewport().zoom(), start * 2);
-    // Each update is relative to the zoom the pinch began at, not the last.
-    input(
-        &mut view,
-        &pinch(PinchPhase::Update, PINCH_SCALE_ONE * 3 / 2),
-        NOW,
-    );
-    assert_eq!(view.viewport().zoom(), start * 3 / 2);
+    for (ratio, zoom) in [(PINCH_SCALE_ONE * 2, 2000), (PINCH_SCALE_ONE * 3 / 2, 1500)] {
+        input(&mut view, &pinch(PinchPhase::Update, ratio), NOW);
+        // Each update is relative to the zoom the pinch began at, not the last.
+        assert_eq!(view.viewport().zoom(), zoom);
+    }
     input(
         &mut view,
         &pinch(PinchPhase::Cancel, PINCH_SCALE_ONE * 4),
         NOW,
     );
-    assert_eq!(view.viewport().zoom(), start);
-    // An update with no pinch begun does nothing.
-    assert!(!repaints(&input(
-        &mut view,
-        &pinch(PinchPhase::Update, PINCH_SCALE_ONE * 2),
-        NOW,
-    )));
-}
-
-#[test]
-fn the_selection_follows_its_node_across_a_rebuild_and_drops_when_it_goes() {
-    let mut view = view();
-    let at = window_point(&view, &host(3));
-    click(&mut view, at);
-    view.set_map(sample());
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(host(3)));
-    view.set_map(Map::new());
-    assert!(view.selected().is_none());
-}
-
-#[test]
-fn every_device_class_has_its_own_glyph_and_an_unknown_host_is_never_blank() {
-    let mut map = Map::new();
-    let id = map.intern(host(9), NodeKind::Neighbour, 0).unwrap();
-    assert_eq!(
-        node_look(map.node(id).unwrap()).glyph,
-        IconKind::DeviceUnknown
+    assert_eq!(view.viewport().zoom(), 1000);
+    assert!(
+        !input(
+            &mut view,
+            &pinch(PinchPhase::Update, PINCH_SCALE_ONE * 2),
+            NOW
+        ),
+        "an update with no pinch begun does nothing"
     );
-    let gateway = map
-        .intern(
-            NodeKey::Gateway(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
-            NodeKind::Gateway,
-            0,
-        )
-        .unwrap();
-    assert_eq!(
-        node_look(map.node(gateway).unwrap()).glyph,
-        IconKind::Router
-    );
-    map.set_classification(
-        id,
-        crate::model::Classification {
-            device: DeviceClass::Printer,
-            device_confidence: 70,
-            ..crate::model::Classification::default()
-        },
-        Vec::new(),
-    );
-    assert_eq!(node_look(map.node(id).unwrap()).glyph, IconKind::Printer);
 }
 
 #[test]
-fn a_node_wears_the_hue_of_what_it_is() {
-    let mut map = Map::new();
-    let id = map.intern(host(9), NodeKind::Neighbour, 0).unwrap();
-    assert_eq!(node_look(map.node(id).unwrap()).hue, BadgeHue::Grey);
-    let gateway = map
-        .intern(
-            NodeKey::Gateway(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
-            NodeKind::Gateway,
-            0,
-        )
-        .unwrap();
-    assert_eq!(node_look(map.node(gateway).unwrap()).hue, BadgeHue::Orange);
-    for (class, hue) in [
-        (DeviceClass::Printer, BadgeHue::Purple),
-        (DeviceClass::Phone, BadgeHue::Green),
-        (DeviceClass::Nas, BadgeHue::Teal),
-        (DeviceClass::Iot, BadgeHue::Pink),
-        (DeviceClass::Server, BadgeHue::Graphite),
-        (DeviceClass::Laptop, BadgeHue::Blue),
-    ] {
-        map.set_classification(
-            id,
-            crate::model::Classification {
-                device: class,
-                device_confidence: 50,
-                ..crate::model::Classification::default()
-            },
-            Vec::new(),
-        );
-        assert_eq!(node_look(map.node(id).unwrap()).hue, hue, "{class:?}");
-    }
-}
-
-#[test]
-fn a_hosts_services_are_neither_drawn_nor_hit_until_it_is_spread() {
-    let mut view = printing_view(instant());
-    assert!(services_out(&mut view, NOW).is_empty(), "folded by default");
-    // Every folded service lies under its host, so a click there is the host's.
-    let printer = window_point(&view, &host(2));
-    click(&mut view, printer);
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(host(2)));
-    let out = services_out(&mut view, NOW);
-    assert_eq!(out.len(), 3, "the click spread all three: {out:?}");
-    for (key, at) in &out {
-        assert!(
-            distance(*at, printer) >= f64::from(SPREAD_FIRST_ARC) - 1.0,
-            "{key:?} stands clear of its host"
-        );
-    }
-}
-
-#[test]
-fn a_click_on_the_spread_host_folds_it_and_keeps_it_selected() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
-    click(&mut view, printer);
-    assert!(view.is_spread(&host(2)));
-    assert!(click(&mut view, printer), "folding is a change");
-    assert!(!view.is_spread(&host(2)));
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(host(2)));
-    render(&mut view, NOW);
-    assert!(services_out(&mut view, NOW).is_empty());
-    click(&mut view, printer);
-    assert!(view.is_spread(&host(2)), "and a third click spreads again");
-}
-
-#[test]
-fn choosing_anything_else_folds_the_spread_and_escape_folds_and_deselects() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
-    click(&mut view, printer);
-    let at = window_point(&view, &host(3));
-    click(&mut view, at);
-    assert!(!view.is_spread(&host(2)), "another host folds it");
-
-    click(&mut view, printer);
-    click(&mut view, Point::new(799, 1));
-    assert!(!view.is_spread(&host(2)), "empty canvas folds it");
-    assert!(view.selected().is_none());
-
-    click(&mut view, printer);
-    let escape = InputEvent::KeyPressed {
-        key: Key::Named(NamedKey::Escape),
-        modifiers: Modifiers::default(),
+fn a_map_fitted_to_the_window_shows_every_host_until_home_returns() {
+    let mut view = busy();
+    assert!(view.steer(&Steer::Fit, NOW));
+    assert!(!view.steer(&Steer::Fit, NOW), "it already is");
+    let whole = |view: &MapView| {
+        (PRINTER..=201).all(|n| {
+            let card = view.position(&host(n)).unwrap();
+            card.intersection(&view.area) == card
+        })
     };
-    assert!(repaints(&input(&mut view, &escape, NOW)));
-    assert!(!view.is_spread(&host(2)));
-    assert!(view.selected().is_none());
-    assert!(
-        !repaints(&input(&mut view, &escape, NOW)),
-        "nothing left to put away"
-    );
+    assert!(whole(&view));
+    view.set_map(network(199));
+    view.resize((1200, 700));
+    view.set_map(network(200));
+    assert!(whole(&view), "and stays so as it changes");
+    assert!(key(&mut view, NamedKey::Home));
+    assert_eq!(view.viewport().zoom(), DEFAULT_ZOOM_PER_MILLE);
+    assert!(!whole(&view));
+    assert!(!view.steer(&Steer::ActualSize, NOW), "which is that size");
+}
+
+/// The map is read again every few seconds, however it is being looked at.
+#[test]
+fn a_refresh_leaves_a_zoomed_map_as_it_is_laid_out() {
+    let mut view = busy();
+    view.steer(&Steer::Fit, NOW);
+    let columns = view.columns;
+    let pinch = |phase, scale| InputEvent::Pinch {
+        phase,
+        scale,
+        at: Point::new(500, 300),
+    };
+    input(&mut view, &pinch(PinchPhase::Begin, PINCH_SCALE_ONE), NOW);
+    let wider = pinch(PinchPhase::End, PINCH_SCALE_ONE * 3);
+    input(&mut view, &wider, NOW);
+    let looking = (view.viewport().zoom(), view.viewport().scroll());
+    view.set_map(network(200));
+    assert_eq!(view.columns, columns);
+    assert_eq!((view.viewport().zoom(), view.viewport().scroll()), looking);
 }
 
 #[test]
-fn a_spread_service_is_hit_where_it_is_drawn_and_keeps_its_host_spread() {
-    let mut view = printing_view(instant());
-    let at = window_point(&view, &host(2));
-    click(&mut view, at);
-    let (key, at) = services_out(&mut view, NOW)[0].clone();
-    assert!(CANVAS.contains(at), "{at:?} is on the canvas");
-    assert!(click(&mut view, at));
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(key));
-    assert!(view.is_spread(&host(2)));
+fn a_page_is_laid_out_anew_for_a_window_of_another_width() {
+    let mut view = busy();
+    let columns = view.columns;
+    view.resize((1600, 640));
+    assert!(view.columns > columns);
+    assert_eq!(view.viewport().zoom(), DEFAULT_ZOOM_PER_MILLE);
+    view.set_desktop(Scale::from_percent(200).unwrap(), &instant());
+    assert!(view.columns < columns, "fewer fit drawn twice the size");
 }
 
+/// A page laid out to the window's width is never a pixel wider than it.
 #[test]
-fn a_spread_comes_out_over_the_panels_duration_and_then_owes_no_frame() {
-    let mut view = printing_view(paced());
-    let printer = window_point(&view, &host(2));
-    click_at(&mut view, printer, NOW);
-    let first = view
-        .next_frame_in(NOW, RefreshRate::ASSUMED)
-        .expect("a frame is owed");
-    assert!(first <= RefreshRate::ASSUMED.frame_ns());
-
-    let span = panel_open_ns();
-    let halfway = services_out(&mut view, NOW + span / 2);
-    let landed = services_out(&mut view, NOW + span);
-    assert_eq!((halfway.len(), landed.len()), (3, 3));
-    for ((key, mid), (_, end)) in halfway.iter().zip(&landed) {
-        let (mid, end) = (distance(*mid, printer), distance(*end, printer));
-        assert!(
-            0.0 < mid && mid < end,
-            "{key:?} is on its way: {mid} of {end}"
-        );
-    }
-
-    render(&mut view, NOW + span);
-    assert_eq!(
-        view.next_frame_in(NOW + span, RefreshRate::ASSUMED),
-        None,
-        "the finished frame was drawn, so nothing more is owed"
-    );
-    assert_eq!(
-        services_out(&mut view, NOW + span * 4),
-        landed,
-        "and it stays out"
-    );
-}
-
-#[test]
-fn a_fold_that_interrupts_a_spread_reverses_from_where_it_stands() {
-    let mut view = printing_view(paced());
-    let printer = window_point(&view, &host(2));
-    click_at(&mut view, printer, NOW);
-    let turn = NOW + panel_open_ns() / 3;
-    let before = services_out(&mut view, turn);
-    assert_eq!(before.len(), 3, "part of the way out");
-    click_at(&mut view, printer, turn);
-    assert!(!view.is_spread(&host(2)));
-    assert_eq!(
-        services_out(&mut view, turn),
-        before,
-        "the fold starts where the spread stood"
-    );
-    let end = turn + panel_open_ns();
-    render(&mut view, end);
-    assert!(
-        services_out(&mut view, end).is_empty(),
-        "folded all the way"
-    );
-    assert_eq!(view.next_frame_in(end, RefreshRate::ASSUMED), None);
-}
-
-#[test]
-fn reduced_motion_lands_a_spread_at_once_and_arms_nothing() {
-    let mut view = printing_view(instant());
-    let at = window_point(&view, &host(2));
-    click(&mut view, at);
-    assert_eq!(view.next_frame_in(NOW, RefreshRate::ASSUMED), None);
-    assert_eq!(services_out(&mut view, NOW).len(), 3);
-}
-
-#[test]
-fn a_spread_follows_its_host_across_a_rebuild_and_drops_when_it_goes() {
-    let mut view = printing_view(instant());
-    let at = window_point(&view, &host(2));
-    click(&mut view, at);
-    view.set_map(printing());
-    assert!(view.is_spread(&host(2)));
-    assert_eq!(services_out(&mut view, NOW).len(), 3);
-    view.set_map(sample());
-    assert!(
-        !view.is_spread(&host(2)),
-        "a host with no services keeps no spread"
-    );
-}
-
-#[test]
-fn a_host_with_no_services_has_nothing_to_spread() {
-    let mut view = printing_view(instant());
-    assert!(!view.steer(&Steer::ShowServices(host(3)), NOW));
-    assert!(!view.is_spread(&host(3)));
-}
-
-#[test]
-fn services_fan_away_from_this_machine_on_arcs_that_never_crowd() {
-    // A plate and its halo's whole square, so two never touch.
-    let footprint = f64::from(2 * (NODE_RADIUS + NODE_RADIUS / 5 + 1));
-    let mut offsets = Vec::new();
-    for outward in [0.0, 1.0, -2.5, FRAC_PI_2] {
-        for count in 1..48 {
-            spread_offsets(count, outward, Scale::ONE, &mut offsets);
-            assert_eq!(offsets.len(), count);
-            for (i, &(ax, ay)) in offsets.iter().enumerate() {
-                let (x, y) = (f64::from(ax), f64::from(ay));
-                let towards =
-                    (x * mathf::cos(outward) + y * mathf::sin(outward)) / mathf::hypot(x, y);
-                assert!(
-                    towards > mathf::cos(0.76 * core::f64::consts::PI),
-                    "{count} services: #{i} faces into the line that reaches the host"
-                );
-                for &(bx, by) in &offsets[i + 1..] {
-                    let apart = mathf::hypot(x - f64::from(bx), y - f64::from(by));
-                    assert!(apart >= footprint, "{count} services crowd: {apart}");
-                }
-            }
+fn a_page_at_its_own_size_never_scrolls_across_at_any_density() {
+    for percent in [75, 100, 110, 125, 133, 150, 175, 225] {
+        let density = Scale::from_percent(percent).unwrap();
+        let mut view = MapView::new((1, 1), density, &instant());
+        view.set_map(network(60));
+        // Wide enough for the narrowest page there is.
+        for width in 1300..1900 {
+            view.resize((width, 700));
+            assert_eq!(
+                view.bar(Axis::Across).bounds,
+                None,
+                "{width} pixels at {percent}%"
+            );
         }
     }
 }
 
 #[test]
-fn a_host_with_services_wears_their_count_on_its_shoulder() {
-    let shoulder_pixels = |map: Map| {
-        let mut view = MapView::new(CANVAS, instant());
-        view.set_map(map);
-        let surface = render(&mut view, NOW);
-        let centre = window_point(&view, &host(2));
-        let offset = i32::try_from(NODE_RADIUS * 7 / 10).unwrap();
-        (-3..=3)
-            .flat_map(|dy| (-3..=3).map(move |dx| (dx, dy)))
-            .map(|(dx, dy)| {
-                let x = u32::try_from(centre.x + offset + dx).unwrap();
-                let y = u32::try_from(centre.y - offset + dy).unwrap();
-                surface.get(x, y).unwrap()
-            })
-            .collect::<Vec<_>>()
+fn what_is_being_read_stays_put_as_hosts_come_and_go_above_it() {
+    let mut view = busy();
+    key(&mut view, NamedKey::PageDown);
+    key(&mut view, NamedKey::PageDown);
+    let (reading, top) = view.reading().expect("it is scrolled");
+    let mut fewer = network(200);
+    // A server appears, whose group stands over every host here.
+    let server = fewer.id_for(&host(150)).unwrap();
+    let class = Classification {
+        device: DeviceClass::Server,
+        device_confidence: 90,
+        ..Classification::default()
     };
-    let themes = ThemeRegistry::with_builtins();
-    let accent = Color::from(themes.active().palette().accent).premultiply();
-    assert!(
-        shoulder_pixels(printing()).contains(&accent),
-        "the count's pill is drawn"
-    );
-    assert!(
-        !shoulder_pixels(sample()).contains(&accent),
-        "a host offering nothing wears no count"
+    fewer.set_classification(server, class, Vec::new());
+    let before = view.position(&reading).unwrap().top();
+    assert_eq!(before, top);
+    view.set_map(fewer);
+    assert_eq!(view.position(&reading).unwrap().top(), top);
+
+    key(&mut view, NamedKey::Home);
+    view.set_map(network(200));
+    assert_eq!(
+        view.viewport().scroll(),
+        (0, 0),
+        "a page at its head stays there"
     );
 }
 
 #[test]
-fn a_spread_service_and_the_line_to_it_wear_its_hosts_hue() {
-    let mut map = printing();
-    // Unnamed, so no label is drawn across the line.
-    map.set_label(map.id_for(&host(2)).unwrap(), "");
-    let mut view = MapView::new(CANVAS, instant());
+fn the_selection_follows_its_node_across_a_rebuild_and_drops_when_it_goes() {
+    let mut view = quiet(&instant());
+    let to = at(&view, &host(3));
+    click(&mut view, to);
+    view.set_map(network(3));
+    assert_eq!(selected(&view), Some(host(3)));
+
+    // The device turns out to hold a better-known address.
+    let mut renamed = network(1);
+    let better = NodeKey::Neighbour {
+        iface: IFACE,
+        addr: addr(90),
+    };
+    let id = renamed
+        .intern(better.clone(), NodeKind::Neighbour, 0)
+        .unwrap();
+    renamed.alias(host(3), id);
+    view.set_map(renamed);
+    assert_eq!(selected(&view), Some(better));
+
+    view.set_map(Map::new());
+    assert_eq!(selected(&view), None);
+    assert!(view.details.is_none());
+}
+
+#[test]
+fn a_hosts_services_are_neither_drawn_nor_hit_until_it_is_opened() {
+    let mut view = quiet(&instant());
+    assert_eq!(listed(&view, NOW), None, "folded by default");
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    assert_eq!(selected(&view), Some(host(PRINTER)));
+    let list = listed(&view, NOW).expect("the click lists them");
+    let card = view.position(&host(PRINTER)).unwrap();
+    assert!(list.intersection(&card).is_empty(), "clear of its card");
+    for name in ["Admin._http._tcp", "Office._ipp._tcp", "Status._http._tcp"] {
+        assert!(list.contains(row(&view, name)));
+    }
+}
+
+#[test]
+fn a_click_on_the_open_host_folds_it_and_keeps_it_selected() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    assert!(view.is_spread(&host(PRINTER)));
+    assert!(click(&mut view, printer), "folding is a change");
+    assert!(!view.is_spread(&host(PRINTER)));
+    assert_eq!(selected(&view), Some(host(PRINTER)));
+    render(&mut view, NOW);
+    assert_eq!(listed(&view, NOW), None);
+    click(&mut view, printer);
+    assert!(view.is_spread(&host(PRINTER)), "and a third opens it again");
+}
+
+#[test]
+fn choosing_anything_else_folds_the_list_and_escape_folds_and_deselects() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    let other = at(&view, &host(4));
+    click(&mut view, printer);
+    click(&mut view, other);
+    assert!(!view.is_spread(&host(PRINTER)), "another host folds it");
+    click(&mut view, BARE);
+
+    click(&mut view, printer);
+    click(&mut view, BARE);
+    assert!(!view.is_spread(&host(PRINTER)), "bare page folds it");
+    assert_eq!(selected(&view), None);
+
+    click(&mut view, printer);
+    assert!(key(&mut view, NamedKey::Escape));
+    assert!(!view.is_spread(&host(PRINTER)));
+    assert_eq!(selected(&view), None);
+    assert!(
+        !key(&mut view, NamedKey::Escape),
+        "nothing left to put away"
+    );
+}
+
+#[test]
+fn a_listed_service_is_hit_where_it_is_drawn_and_keeps_its_host_open() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    let to = row(&view, "Office._ipp._tcp");
+    assert!(click(&mut view, to));
+    assert_eq!(selected(&view), Some(service("Office._ipp._tcp")));
+    assert!(view.is_spread(&host(PRINTER)));
+
+    // The list's own ground hides what is under it, and is no node.
+    let list = listed(&view, NOW).unwrap();
+    assert!(!click(
+        &mut view,
+        Point::new(list.left() + 1, list.top() + 1)
+    ));
+    assert_eq!(selected(&view), Some(service("Office._ipp._tcp")));
+}
+
+/// A short page leaves the window bare below it, which a list opens into
+/// rather than up over the page.
+#[test]
+fn a_list_opens_down_into_the_window_under_a_short_page() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    let card = view.position(&host(PRINTER)).unwrap();
+    let list = listed(&view, NOW).unwrap();
+    assert!(list.top() >= card.bottom());
+    assert_eq!(list.intersection(&view.area), list);
+    assert_eq!(view.bar(Axis::Down).bounds, None, "with no bar to reach it");
+    for zoom in [500, 2000, 4000] {
+        view.zoom_about(card.origin, zoom);
+        let card = view.position(&host(PRINTER)).unwrap();
+        let list = listed(&view, NOW).unwrap();
+        assert!(
+            list.top() >= card.bottom(),
+            "nor does a zoom move it: {zoom}"
+        );
+    }
+}
+
+/// Opening a host near the foot of the window brings its list into sight, on
+/// a page that did not reach that far too.
+#[test]
+fn a_list_opened_at_the_edge_of_sight_is_scrolled_to() {
+    let mut view = MapView::new((960, 360), Scale::ONE, &instant());
+    view.set_map(offering(3, 9));
+    let columns = view.columns;
+    let printer = at(&view, &host(PRINTER));
+    assert!(view.area.contains(printer));
+    click(&mut view, printer);
+    let list = listed(&view, NOW).unwrap();
+    assert_eq!(list.intersection(&view.area), list, "all of it shows");
+    assert_eq!(view.columns, columns, "and no card moved to make room");
+    let scrolled = view.viewport().scroll();
+    assert!(scrolled.1 > 0);
+    view.set_map(offering(3, 9));
+    assert_eq!(view.viewport().scroll(), scrolled, "a refresh keeps it so");
+    view.resize((960, 360));
+    assert_eq!(view.viewport().scroll(), scrolled, "as does a resize");
+    key(&mut view, NamedKey::Escape);
+    render(&mut view, NOW);
+    assert_eq!(
+        view.next_due_in(NOW, RefreshRate::ASSUMED),
+        Some(0),
+        "the page is framed again once the list has gone"
+    );
+    assert!(view.step(NOW));
+    assert_eq!(view.next_due_in(NOW, RefreshRate::ASSUMED), None);
+}
+
+#[test]
+fn a_list_unrolls_over_the_panels_duration_and_then_owes_no_frame() {
+    let mut view = quiet(&paced());
+    let printer = at(&view, &host(PRINTER));
+    click_at(&mut view, printer, NOW);
+    let first = view
+        .next_due_in(NOW, RefreshRate::ASSUMED)
+        .expect("a frame is owed");
+    assert!(first <= RefreshRate::ASSUMED.frame_ns());
+
+    let span = unroll_ns();
+    let halfway = listed(&view, NOW + span / 2).expect("on its way");
+    let landed = listed(&view, NOW + span).unwrap();
+    assert!(halfway.height < landed.height);
+    assert_eq!(halfway.origin, landed.origin);
+
+    render(&mut view, NOW + span);
+    assert_eq!(
+        view.next_due_in(NOW + span, RefreshRate::ASSUMED),
+        None,
+        "the finished frame was drawn, so nothing more is owed"
+    );
+    assert_eq!(listed(&view, NOW + span * 4), Some(landed), "and it stays");
+}
+
+#[test]
+fn a_fold_that_interrupts_a_list_reverses_from_where_it_stands() {
+    let mut view = quiet(&paced());
+    let printer = at(&view, &host(PRINTER));
+    click_at(&mut view, printer, NOW);
+    let turn = NOW + unroll_ns() / 3;
+    let before = listed(&view, turn).expect("part of the way out");
+    click_at(&mut view, printer, turn);
+    assert!(!view.is_spread(&host(PRINTER)));
+    assert_eq!(listed(&view, turn), Some(before));
+    let end = turn + unroll_ns();
+    render(&mut view, end);
+    assert_eq!(listed(&view, end), None, "folded all the way");
+}
+
+#[test]
+fn reduced_motion_lands_a_list_at_once_and_arms_nothing() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    assert_eq!(view.next_due_in(NOW, RefreshRate::ASSUMED), None);
+    assert!(listed(&view, NOW).is_some());
+}
+
+#[test]
+fn a_list_follows_its_host_across_a_rebuild_and_drops_when_it_goes() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    view.set_map(network(3));
+    assert!(view.is_spread(&host(PRINTER)));
+    let mut bare = Map::new();
+    bare.intern(host(PRINTER), NodeKind::Neighbour, 0).unwrap();
+    view.set_map(bare);
+    assert!(
+        !view.is_spread(&host(PRINTER)),
+        "a host with no services keeps no list"
+    );
+    assert!(!view.steer(&Steer::ShowServices(host(PRINTER)), NOW));
+}
+
+#[test]
+fn a_host_with_services_wears_their_count_and_one_without_none() {
+    let mut view = quiet(&instant());
+    let surface = render(&mut view, NOW);
+    let accent = Color::from(view.theme.palette().accent).premultiply();
+    let counted = |n| {
+        let card = view.position(&host(n)).unwrap();
+        let end = Rect::new(card.right() - 40, card.top() + 8, 36, card.height - 16);
+        pixels(&surface, end).contains(&accent)
+    };
+    assert!(counted(PRINTER));
+    assert!(!counted(3));
+}
+
+#[test]
+fn a_listed_service_wears_its_hosts_hue() {
+    let mut map = network(3);
+    let class = Classification {
+        device: DeviceClass::Printer,
+        device_confidence: 80,
+        ..Classification::default()
+    };
+    map.set_classification(map.id_for(&host(PRINTER)).unwrap(), class, Vec::new());
+    let mut view = MapView::new(SIZE, Scale::ONE, &instant());
     view.set_map(map);
-    let printer = window_point(&view, &host(2));
     let id = view.map().id_for(&service("Office._ipp._tcp")).unwrap();
     assert_eq!(view.hue(view.map().node(id).unwrap()), BadgeHue::Purple);
-    click(&mut view, printer);
-    let surface = render(&mut view, NOW);
-    let out = services_out(&mut view, NOW);
-    let (_, at) = out
-        .iter()
-        .find(|(key, _)| *key == service("Office._ipp._tcp"))
-        .unwrap();
-    // Halfway out is past the host's plate and short of the service's.
-    let x = printer.x + (at.x - printer.x) / 2;
-    let y = printer.y + (at.y - printer.y) / 2;
-    let mid = surface
-        .get(u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
-        .unwrap();
-    let want = BadgeHue::Purple.middle();
-    assert!(
-        mid.r.abs_diff(want.r) <= 8 && mid.g.abs_diff(want.g) <= 8 && mid.b.abs_diff(want.b) <= 8,
-        "the line is drawn in its host's hue: {mid:?}"
+}
+
+#[test]
+fn a_hosts_system_emblem_is_drawn_on_its_badge() {
+    let badge = |os| {
+        let mut map = network(3);
+        let class = Classification {
+            os,
+            os_confidence: 60,
+            ..Classification::default()
+        };
+        map.set_classification(map.id_for(&host(3)).unwrap(), class, Vec::new());
+        let mut view = MapView::new(SIZE, Scale::ONE, &instant());
+        view.set_map(map);
+        let surface = render(&mut view, NOW);
+        let card = view.position(&host(3)).unwrap();
+        pixels(
+            &surface,
+            Rect::new(card.left() + 2, card.top() + 8, CARD_BADGE, CARD_BADGE + 8),
+        )
+    };
+    let (plain, linux, apple) = (
+        badge(OsFamily::Unknown),
+        badge(OsFamily::Linux),
+        badge(OsFamily::MacOs),
     );
+    assert_ne!(plain, linux, "the emblem is drawn");
+    assert_ne!(linux, apple, "each family is its own emblem");
 }
 
 #[test]
 fn a_hosts_tip_names_it_and_what_it_offers() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
-    input(&mut view, &InputEvent::PointerMoved { to: printer }, NOW);
-    let (region, line) = view.tip(Scale::ONE, NOW).expect("a tip");
-    assert!(region.contains(printer));
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
+    move_to(&mut view, printer);
+    let (region, line) = view.tip(NOW).expect("a tip");
+    assert_eq!(Some(region), view.position(&host(PRINTER)));
     assert_eq!(line, "host2 — 3 services: http (2), ipp");
+    let other = at(&view, &host(3));
+    move_to(&mut view, other);
+    assert_eq!(view.tip(NOW).unwrap().1, "host3");
+    move_to(&mut view, BARE);
+    assert_eq!(view.tip(NOW), None, "nothing under the pointer");
 
-    let at = window_point(&view, &host(3));
-
-    input(&mut view, &InputEvent::PointerMoved { to: at }, NOW);
-    assert_eq!(view.tip(Scale::ONE, NOW).unwrap().1, "host3");
-    input(
-        &mut view,
-        &InputEvent::PointerMoved {
-            to: Point::new(799, 1),
-        },
-        NOW,
-    );
-    assert!(
-        view.tip(Scale::ONE, NOW).is_none(),
-        "nothing under the pointer"
-    );
-}
-
-#[test]
-fn a_spread_services_tip_names_its_type_and_port() {
-    let mut view = printing_view(instant());
-    let at = window_point(&view, &host(2));
-    click(&mut view, at);
-    let (key, at) = services_out(&mut view, NOW)
-        .into_iter()
-        .find(|(key, _)| *key == service("Status._http._tcp"))
-        .unwrap();
-    input(&mut view, &InputEvent::PointerMoved { to: at }, NOW);
-    assert_eq!(
-        view.tip(Scale::ONE, NOW).unwrap().1,
-        "Status — http, port 8080",
-        "{key:?}"
-    );
+    click(&mut view, printer);
+    let to = row(&view, "Status._http._tcp");
+    move_to(&mut view, to);
+    assert_eq!(view.tip(NOW).unwrap().1, "Status — http, port 8080");
 }
 
 #[test]
 fn a_long_offering_keeps_whole_types_within_the_tooltips_bound() {
-    let mut map = printing();
-    let printer = map.id_for(&host(2)).unwrap();
-    for i in 0..24 {
-        let key = service(&alloc::format!("s{i}._kind{i:02}-type._tcp"));
-        let id = map.intern(key, NodeKind::Service, 0).unwrap();
-        map.set_endpoint(
-            id,
-            Endpoint {
-                service_type: alloc::format!("_kind{i:02}-type._tcp"),
-                port: 1000,
-                ..Endpoint::default()
-            },
-        );
-        map.link(printer, id, EdgeKind::Serves);
-    }
-    layout(&mut map);
-    let mut view = MapView::new(CANVAS, instant());
-    view.set_map(map);
-    let at = window_point(&view, &host(2));
-    input(&mut view, &InputEvent::PointerMoved { to: at }, NOW);
-    let line = view.tip(Scale::ONE, NOW).unwrap().1;
+    let mut view = MapView::new(SIZE, Scale::ONE, &instant());
+    view.set_map(offering(1, 24));
+    let to = at(&view, &host(PRINTER));
+    move_to(&mut view, to);
+    let line = view.tip(NOW).unwrap().1;
     assert!(line.len() <= TOOLTIP_TEXT_MAX, "{line}");
     assert!(line.starts_with("host2 — 27 services: "), "{line}");
     let (_, more) = line.rsplit_once(", and ").expect("a count of the rest");
@@ -680,35 +796,16 @@ fn a_long_offering_keeps_whole_types_within_the_tooltips_bound() {
 }
 
 #[test]
-fn no_tip_is_offered_while_a_spread_moves_or_a_drag_is_under_way() {
-    let mut view = printing_view(paced());
-    let printer = window_point(&view, &host(2));
+fn no_tip_is_offered_while_a_list_moves_or_a_press_is_under_way() {
+    let mut view = quiet(&paced());
+    let printer = at(&view, &host(PRINTER));
     click_at(&mut view, printer, NOW);
-    assert!(view.tip(Scale::ONE, NOW).is_none(), "a plate is moving");
-    let span = panel_open_ns();
+    assert_eq!(view.tip(NOW), None, "something is moving");
+    let span = unroll_ns();
     render(&mut view, NOW + span);
-    assert!(
-        view.tip(Scale::ONE, NOW + span).is_some(),
-        "and at rest it has one"
-    );
-    input(
-        &mut view,
-        &InputEvent::PointerPressed {
-            button: PointerButton::Primary,
-        },
-        NOW + span,
-    );
-    assert!(
-        view.tip(Scale::ONE, NOW + span).is_none(),
-        "a press is under way"
-    );
-}
-
-fn menu_of(reaction: Reaction) -> Box<NodeMenu> {
-    match reaction {
-        Reaction::Menu(Ok(menu)) => menu,
-        other => panic!("no menu: {other:?}"),
-    }
+    assert!(view.tip(NOW + span).is_some(), "and at rest it has one");
+    input(&mut view, &primary(true), NOW + span);
+    assert_eq!(view.tip(NOW + span), None, "a press is under way");
 }
 
 fn row_labels(menu: &NodeMenu) -> Vec<String> {
@@ -721,21 +818,21 @@ fn row_labels(menu: &NodeMenu) -> Vec<String> {
         .collect()
 }
 
-fn secondary_press(view: &mut MapView, at: Point) -> Box<NodeMenu> {
-    input(view, &InputEvent::PointerMoved { to: at }, NOW);
-    menu_of(input(
-        view,
-        &InputEvent::PointerPressed {
-            button: PointerButton::Secondary,
-        },
-        NOW,
-    ))
+fn secondary_press(view: &mut MapView, to: Point) -> Box<NodeMenu> {
+    move_to(view, to);
+    let pressed = InputEvent::PointerPressed {
+        button: PointerButton::Secondary,
+    };
+    match view.on_input(&pressed, NOW) {
+        Reaction::Menu(Ok(menu)) => menu,
+        other => panic!("no menu: {other:?}"),
+    }
 }
 
 #[test]
 fn a_secondary_press_asks_for_the_menu_of_what_it_lands_on() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
     let menu = secondary_press(&mut view, printer);
     assert_eq!(menu.anchor(), printer);
     assert_eq!(menu.model().title(), "host2");
@@ -746,32 +843,28 @@ fn a_secondary_press_asks_for_the_menu_of_what_it_lands_on() {
             "Copy Address",
             "Copy Name",
             "Fit Map to Window",
+            "Actual Size",
             "Probe Settings…"
         ]
     );
 
     click(&mut view, printer);
-    let spread = secondary_press(&mut view, printer);
-    assert_eq!(row_labels(&spread)[0], "Hide Services");
-
-    let canvas = secondary_press(&mut view, Point::new(799, 599));
-    assert_eq!(canvas.model().title(), "Network Map");
-    assert_eq!(
-        row_labels(&canvas),
-        ["Fit Map to Window", "Probe Settings…"]
-    );
+    let open = secondary_press(&mut view, printer);
+    assert_eq!(row_labels(&open)[0], "Hide Services");
+    let bare = secondary_press(&mut view, BARE);
+    assert_eq!(bare.model().title(), "Network Map");
     assert!(
-        view.is_spread(&host(2)),
+        view.is_spread(&host(PRINTER)),
         "asking for a menu changes nothing"
     );
 }
 
 #[test]
 fn a_menu_reopened_offers_what_its_node_now_holds_until_the_node_goes() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
     let menu = secondary_press(&mut view, printer);
-    let canvas = secondary_press(&mut view, Point::new(799, 599));
+    let bare = secondary_press(&mut view, BARE);
     let reopened = |view: &MapView, shown: &NodeMenu| {
         view.reopened(shown)
             .map(|built| built.expect("the rows fit the menu bounds"))
@@ -781,30 +874,27 @@ fn a_menu_reopened_offers_what_its_node_now_holds_until_the_node_goes() {
         Some(*menu.model()),
         "nothing moved, so the rows stand"
     );
-
-    assert!(view.steer(&Steer::ShowServices(host(2)), NOW));
+    assert!(view.steer(&Steer::ShowServices(host(PRINTER)), NOW));
     let now = reopened(&view, &menu).expect("the printer is on the map");
-    assert_eq!((now.anchor(), now.subject()), (printer, Some(&host(2))));
+    assert_eq!(
+        (now.anchor(), now.subject()),
+        (printer, Some(&host(PRINTER)))
+    );
     assert_eq!(row_labels(&now)[0], "Hide Services");
 
-    let mut emptied = Map::new();
-    emptied
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
-        .unwrap();
-    layout(&mut emptied);
-    view.set_map(emptied);
+    view.set_map(Map::new());
     assert!(reopened(&view, &menu).is_none(), "its node has gone");
     assert_eq!(
-        reopened(&view, &canvas).map(|now| row_labels(&now)),
-        Some(row_labels(&canvas)),
+        reopened(&view, &bare).map(|now| row_labels(&now)),
+        Some(row_labels(&bare)),
         "the map's own menu outlives every node"
     );
 }
 
 #[test]
 fn what_a_menu_row_asks_is_what_the_view_does() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
     let menu = secondary_press(&mut view, printer);
     let command = |label: &str| {
         let (row, _) = menu
@@ -821,380 +911,221 @@ fn what_a_menu_row_asks_is_what_the_view_does() {
         panic!("showing is the view's");
     };
     assert!(view.steer(&show, NOW));
-    assert!(view.is_spread(&host(2)));
+    assert!(view.is_spread(&host(PRINTER)));
     assert_eq!(
         command("Copy Address"),
         Command::Copy(String::from("10.0.0.2"))
     );
-
-    input(
-        &mut view,
-        &InputEvent::PointerScrolled { dx: 0, dy: 600 },
-        NOW,
-    );
-    let Command::Steer(fit) = command("Fit Map to Window") else {
-        panic!("fitting is the view's");
-    };
-    assert!(view.steer(&fit, NOW), "the scrolled map is fitted again");
-    assert!(!view.steer(&fit, NOW), "and is already fitted");
 }
 
 #[test]
-fn rendering_draws_the_map_and_a_selected_nodes_panel() {
-    let themes = ThemeRegistry::with_builtins();
-    let theme = themes.active();
-    let mut view = view();
-    let surface = render(&mut view, NOW);
-    let background = Color::from(theme.palette().surface).premultiply();
-    let centre = window_point(&view, &host(2));
-    let x = u32::try_from(centre.x).unwrap();
-    let y = u32::try_from(centre.y).unwrap();
-    assert_ne!(surface.get(x, y).unwrap(), background, "a node is drawn");
-
-    let corner = (CANVAS.width - 40, 40);
-    let empty = surface.get(corner.0, corner.1).unwrap();
-    click(&mut view, centre);
-    let surface = render(&mut view, NOW);
-    assert_ne!(
-        surface.get(corner.0, corner.1).unwrap(),
-        empty,
-        "the detail panel is drawn"
-    );
-}
-
-#[test]
-fn the_panel_states_a_typed_hardware_address_and_where_a_service_is() {
-    let mut map = printing();
-    let printer = map.id_for(&host(2)).unwrap();
-    map.set_mac(printer, [0x02, 0, 0, 0, 0, 7]);
-    let facts = node_facts(map.node(printer).unwrap());
-    let stated = |label: &str| {
-        facts
-            .iter()
-            .find(|fact| fact.label() == label)
-            .map(|fact| fact.value().to_string())
-    };
-    assert_eq!(
-        stated("Hardware address").as_deref(),
-        Some("02:00:00:00:00:07 (locally administered)")
-    );
-
-    let queue = map.id_for(&service("Office._ipp._tcp")).unwrap();
-    let facts = node_facts(map.node(queue).unwrap());
-    let stated = |label: &str| {
-        facts
-            .iter()
-            .find(|fact| fact.label() == label)
-            .map(|fact| fact.value().to_string())
-    };
-    assert_eq!(stated("Service type").as_deref(), Some("_ipp._tcp"));
-    assert_eq!(stated("Port").as_deref(), Some("631"));
-    assert_eq!(stated("Host").as_deref(), Some("printer.local"));
-    assert_eq!(stated("Address").as_deref(), Some("10.0.0.2"));
-}
-
-#[test]
-fn a_family_with_an_emblem_is_marked_with_it() {
-    use crate::model::OsFamily;
-    assert_eq!(os_emblem(OsFamily::Linux), Some(IconKind::OsLinux));
-    assert_eq!(os_emblem(OsFamily::Android), Some(IconKind::OsAndroid));
-    assert_eq!(os_emblem(OsFamily::Windows), Some(IconKind::OsWindows));
-    assert_eq!(os_emblem(OsFamily::MacOs), Some(IconKind::OsApple));
-    assert_eq!(os_emblem(OsFamily::Ios), Some(IconKind::OsApple));
-    for none in [OsFamily::Unknown, OsFamily::Tairix, OsFamily::NetworkOs] {
-        assert_eq!(os_emblem(none), None, "{none:?}");
+fn a_selected_nodes_details_stand_clear_of_it() {
+    let mut view = quiet(&instant());
+    for n in [PRINTER, 4] {
+        let to = at(&view, &host(n));
+        click(&mut view, to);
+        let card = view.position(&host(n)).unwrap();
+        let panel = view.details.as_ref().and_then(|held| held.bounds);
+        let panel = panel.expect("the panel has room");
+        assert!(panel.intersection(&card).is_empty(), "host{n}");
+        assert_eq!(view.area.intersection(&panel), panel);
+        click(&mut view, BARE);
     }
 }
 
 #[test]
-fn a_hosts_system_emblem_is_drawn_on_its_shoulder() {
-    let shoulder = |os| {
-        let mut map = sample();
-        let id = map.id_for(&host(2)).unwrap();
-        map.set_classification(
-            id,
-            crate::model::Classification {
-                os,
-                os_confidence: 60,
-                ..crate::model::Classification::default()
-            },
-            Vec::new(),
-        );
-        let mut view = MapView::new(CANVAS, instant());
-        view.set_map(map);
-        let surface = render(&mut view, NOW);
-        let centre = window_point(&view, &host(2));
-        let offset = i32::try_from(NODE_RADIUS * 7 / 10).unwrap();
-        let mut drawn = Vec::new();
-        for dy in -4..=4 {
-            for dx in -4..=4 {
-                let x = u32::try_from(centre.x - offset + dx).unwrap();
-                let y = u32::try_from(centre.y + offset + dy).unwrap();
-                drawn.push(surface.get(x, y).unwrap());
-            }
-        }
-        drawn
-    };
-    let plain = shoulder(crate::model::OsFamily::Unknown);
-    let linux = shoulder(crate::model::OsFamily::Linux);
-    let apple = shoulder(crate::model::OsFamily::MacOs);
-    assert_ne!(plain, linux, "the emblem is drawn");
-    assert_ne!(linux, apple, "each family is its own emblem");
-}
-
-/// A map that spreads wider than the canvas: this machine, its interface, a
-/// network, and the hosts on it, each a ring further out.
-fn wide() -> Map {
-    let mut map = Map::new();
-    let local = map
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
-        .unwrap();
-    let mut eth0 = [0u8; tairix_abi::net_ipc::IF_NAME_LEN];
-    eth0[..4].copy_from_slice(b"eth0");
-    let iface = map
-        .intern(NodeKey::Interface(eth0), NodeKind::Interface, 0)
-        .unwrap();
-    map.link(local, iface, EdgeKind::Hosts);
-    let subnet = map
-        .intern(
-            NodeKey::Subnet {
-                iface: eth0,
-                network: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
-                prefix: 24,
-            },
-            NodeKind::Subnet,
-            0,
-        )
-        .unwrap();
-    map.link(iface, subnet, EdgeKind::OnLink);
-    for n in 2..40 {
-        let id = map.intern(host(n), NodeKind::Neighbour, 0).unwrap();
-        map.link(subnet, id, EdgeKind::OnLink);
-    }
-    layout(&mut map);
-    map
-}
-
-fn all_in_sight(view: &MapView) -> bool {
-    view.map().nodes().iter().all(|node| {
-        let at = view.viewport().to_window(node.pos);
-        CANVAS.contains(at)
-    })
-}
-
-#[test]
-fn a_fresh_view_keeps_the_whole_map_in_sight_until_it_is_steered() {
-    let mut view = MapView::new(CANVAS, instant());
-    view.set_map(wide());
-    assert!(all_in_sight(&view), "the first map is fitted");
-    view.resize(Rect::new(0, 0, 400, 300));
-    assert!(
-        view.map().nodes().iter().all(|node| {
-            Rect::new(0, 0, 400, 300).contains(view.viewport().to_window(node.pos))
-        }),
-        "and refitted as the window changes"
-    );
-    view.resize(CANVAS);
-
-    input(
-        &mut view,
-        &InputEvent::PointerScrolled { dx: 0, dy: 240 },
-        NOW,
-    );
-    let steered = (view.viewport().zoom(), view.viewport().center());
-    view.set_map(wide());
-    assert_eq!(
-        (view.viewport().zoom(), view.viewport().center()),
-        steered,
-        "a refresh leaves a steered view where the user put it"
-    );
-
-    let home = InputEvent::KeyPressed {
-        key: Key::Named(NamedKey::Home),
-        modifiers: Modifiers::default(),
-    };
-    assert!(
-        repaints(&input(&mut view, &home, NOW)),
-        "Home brings it all back"
-    );
-    assert!(all_in_sight(&view));
-    assert!(!repaints(&input(&mut view, &home, NOW)), "already in sight");
-}
-
-#[test]
-fn a_claim_succeeds_only_where_nothing_is_yet() {
-    let mut occupancy = Occupancy::default();
-    occupancy.reset(Rect::new(10, 10, 100, 100));
-    assert!(occupancy.claim(Rect::new(10, 10, 30, 10)));
-    assert!(
-        !occupancy.claim(Rect::new(30, 15, 30, 10)),
-        "it overlaps the first"
-    );
-    assert!(
-        occupancy.claim(Rect::new(60, 10, 30, 10)),
-        "beside it is free"
-    );
-    occupancy.mark(Rect::new(10, 60, 100, 10));
-    assert!(
-        !occupancy.claim(Rect::new(40, 62, 5, 5)),
-        "a mark is a claim too"
-    );
-    assert!(
-        occupancy.claim(Rect::new(-500, -500, 20, 20)),
-        "off the canvas costs nothing"
-    );
-    assert!(
-        occupancy.claim(Rect::new(105, 105, 40, 40)),
-        "clipped to what is on it"
-    );
-    assert!(!occupancy.claim(Rect::new(108, 108, 1, 1)));
-}
-
-#[test]
-fn a_zoomed_out_map_still_names_what_has_room() {
-    let themes = ThemeRegistry::with_builtins();
-    let theme = themes.active();
-    let font = BitmapFont::for_role(theme.fonts(), tairix_theme::TextRole::Body, Scale::ONE);
-    let mut map = wide();
-    let local = map.id_for(&NodeKey::LocalHost).unwrap();
-    map.set_label(local, "This machine");
-    let mut view = MapView::new(CANVAS, instant());
-    view.set_map(map);
-    assert!(view.viewport().zoom() < 600, "the fit zooms out");
-    let surface = render(&mut view, NOW);
-    let centre = window_point(&view, &NodeKey::LocalHost);
-    let label = Label::plan(
-        font,
-        centre,
-        Scale::ONE.scale_length(NODE_RADIUS),
-        "This machine",
-        Scale::ONE,
-    )
-    .unwrap();
-    let background = Color::from(theme.palette().surface).premultiply();
-    let inked = (0..label.rect.width).any(|dx| {
-        (0..label.rect.height).any(|dy| {
-            let x = u32::try_from(label.rect.left()).unwrap() + dx;
-            let y = u32::try_from(label.rect.top()).unwrap() + dy;
-            surface.get(x, y).unwrap() != background
-        })
-    });
-    assert!(inked, "the name is drawn");
-}
-
-#[test]
-fn a_nodes_own_plate_never_keeps_its_name_off_the_map() {
-    let themes = ThemeRegistry::with_builtins();
-    let theme = themes.active();
-    let font = BitmapFont::for_role(theme.fonts(), tairix_theme::TextRole::Body, Scale::ONE);
-    let radius = Scale::ONE.scale_length(NODE_RADIUS);
-    for step in 0..64 {
-        let mut occupancy = Occupancy::default();
-        occupancy.reset(CANVAS);
-        let centre = Point::new(200 + step, 200 + step);
-        occupancy.mark(plate_rect(centre, radius));
-        let label = Label::plan(font, centre, radius, "printer.local", Scale::ONE).unwrap();
-        assert!(occupancy.claim(label.rect), "at {centre:?}");
-    }
-}
-
-#[test]
-fn the_detail_panel_covers_the_map_under_it() {
-    let mut view = printing_view(instant());
-    let printer = window_point(&view, &host(2));
+fn the_details_cover_the_page_under_them() {
+    let mut view = quiet(&instant());
+    let printer = at(&view, &host(PRINTER));
     click(&mut view, printer);
-    render(&mut view, NOW);
-    let panel = view.panel.expect("the panel is drawn");
+    let panel = view.details.as_ref().unwrap().bounds.unwrap();
     let inside = Point::new(panel.left() + 8, panel.top() + 8);
-
-    input(&mut view, &InputEvent::PointerMoved { to: inside }, NOW);
-    assert!(
-        view.tip(Scale::ONE, NOW).is_none(),
-        "no tip for what it hides"
-    );
+    move_to(&mut view, inside);
+    assert_eq!(view.tip(NOW), None, "no tip for what it hides");
     assert!(!click(&mut view, inside), "a click on it changes nothing");
-    assert_eq!(view.selected().map(|n| n.key.clone()), Some(host(2)));
-
+    assert_eq!(selected(&view), Some(host(PRINTER)));
     let menu = secondary_press(&mut view, inside);
     assert_eq!(
         menu.model().title(),
         "host2",
         "its menu is the node it describes"
     );
-
-    click(&mut view, Point::new(1, 1));
-    assert!(view.panel.is_none(), "the panel goes with the selection");
+    // Nor does a press on it drag the page beneath.
+    let mut view = busy();
+    let to = at(&view, &host(3));
+    click(&mut view, to);
+    let panel = view.details.as_ref().unwrap().bounds.unwrap();
+    move_to(&mut view, panel.center());
+    input(&mut view, &primary(true), NOW);
+    let away = Point::new(panel.center().x, panel.center().y - 80);
+    assert!(!move_to(&mut view, away));
+    assert_eq!(view.viewport().scroll(), (0, 0));
 }
 
-/// This machine, a network, and a ring of named hosts on it, the fifth of
-/// them offering services, so a spread fans out among its neighbours' names.
-fn crowded() -> Map {
-    let mut map = Map::new();
-    let local = map
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
-        .unwrap();
-    map.set_label(local, "This machine");
-    let subnet = map
-        .intern(
-            NodeKey::Subnet {
-                iface: [0; tairix_abi::net_ipc::IF_NAME_LEN],
-                network: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
-                prefix: 24,
-            },
-            NodeKind::Subnet,
-            0,
-        )
-        .unwrap();
-    map.set_label(subnet, "10.0.0.0/24");
-    map.link(local, subnet, EdgeKind::OnLink);
-    for n in 2..14 {
-        let id = map.intern(host(n), NodeKind::Neighbour, 0).unwrap();
-        map.set_label(id, &alloc::format!("neighbour-{n}.example.org"));
-        map.link(subnet, id, EdgeKind::OnLink);
-        if n == 5 {
-            for name in ["Files._smb._tcp", "Web._http._tcp", "Shell._ssh._tcp"] {
-                let service = map.intern(service(name), NodeKind::Service, 0).unwrap();
-                let (instance, kind) = name.split_once('.').unwrap();
-                map.set_label(service, &alloc::format!("{instance} on neighbour-5"));
-                map.set_endpoint(
-                    service,
-                    Endpoint {
-                        service_type: String::from(kind),
-                        port: 1,
-                        ..Endpoint::default()
-                    },
-                );
-                map.link(id, service, EdgeKind::Serves);
-            }
-        }
+/// A device with more to say than the panel holds has the rest scrolled to.
+#[test]
+fn details_longer_than_the_panel_scroll() {
+    let mut map = network(3);
+    let id = map.id_for(&host(3)).unwrap();
+    for n in 0..14 {
+        map.add_addr(id, format!("2001:db8::{n:x}").parse().unwrap());
+        map.set_fact(id, &format!("fact {n}"), "stated");
     }
-    layout(&mut map);
-    map
+    let mut view = MapView::new((960, 400), Scale::ONE, &instant());
+    view.set_map(map);
+    let to = at(&view, &host(3));
+    click(&mut view, to);
+    let bar = view.bar(Axis::Facts).bounds.expect("it has a bar");
+    let panel = view.details.as_ref().unwrap().bounds.unwrap();
+    assert_eq!(bar.intersection(&panel), bar);
+    let before = pixels(&render(&mut view, NOW), panel);
+
+    move_to(&mut view, panel.center());
+    let page = view.viewport().scroll();
+    let turn = InputEvent::PointerScrolled { dx: 0, dy: 1200 };
+    assert!(input(&mut view, &turn, NOW));
+    assert_eq!(view.viewport().scroll(), page, "the page stays");
+    let model = view.bar(Axis::Facts).control.model();
+    assert_eq!(model.offset(), model.range().max_offset());
+    assert_ne!(pixels(&render(&mut view, NOW), panel), before);
+
+    let quiet = at(&view, &host(4));
+    click(&mut view, quiet);
+    assert_eq!(view.bar(Axis::Facts).offset(), 0, "another's start afresh");
 }
 
 #[test]
-fn a_frame_that_only_moves_services_changes_nothing_outside_its_damage() {
-    let themes = ThemeRegistry::with_builtins();
-    let theme = themes.active();
-    let mut view = MapView::new(CANVAS, paced());
-    view.set_map(crowded());
-    let at = window_point(&view, &host(5));
-    click(&mut view, at);
-    let span = panel_open_ns();
+fn the_details_state_a_typed_hardware_address_and_where_a_service_is() {
+    let mut map = network(1);
+    let printer = map.id_for(&host(PRINTER)).unwrap();
+    map.set_mac(printer, [0x02, 0, 0, 0, 0, 7]);
+    let stated = |key: &NodeKey, label: &str| {
+        let facts = node_facts(map.node(map.id_for(key).unwrap()).unwrap());
+        facts
+            .iter()
+            .find(|fact| fact.label() == label)
+            .map(|fact| fact.value().to_string())
+    };
+    assert_eq!(
+        stated(&host(PRINTER), "Hardware address").as_deref(),
+        Some("02:00:00:00:00:07 (locally administered)")
+    );
+    let queue = service("Office._ipp._tcp");
+    for (label, value) in [
+        ("Service type", "_ipp._tcp"),
+        ("Port", "631"),
+        ("Host", "printer.local"),
+    ] {
+        assert_eq!(stated(&queue, label).as_deref(), Some(value));
+    }
+}
+
+#[test]
+fn a_held_scroll_bar_goes_on_stepping_until_it_is_let_go() {
+    let mut view = busy();
+    let bar = view.bar(Axis::Down);
+    let end = bar
+        .control
+        .part_rect(
+            ScrollPart::Increment,
+            bar.bounds.unwrap(),
+            Scale::ONE,
+            &view.theme,
+        )
+        .unwrap();
+    move_to(&mut view, end.center());
+    assert!(input(&mut view, &primary(true), NOW));
+    let once = view.viewport().scroll().1;
+    assert!(once > 0);
+    assert_eq!(
+        view.next_due_in(NOW, RefreshRate::ASSUMED),
+        Some(REPEAT_DELAY_NS)
+    );
+    assert!(!view.step(NOW), "not yet");
+    assert!(view.step(NOW + REPEAT_DELAY_NS));
+    assert!(view.viewport().scroll().1 > once);
+    input(&mut view, &primary(false), NOW + REPEAT_DELAY_NS);
+    assert_eq!(
+        view.next_due_in(NOW + REPEAT_DELAY_NS, RefreshRate::ASSUMED),
+        None
+    );
+    assert_eq!(selected(&view), None, "and it was never the page's press");
+}
+
+#[test]
+fn dragging_a_bars_thumb_scrolls_the_page_with_it() {
+    let mut view = busy();
+    let bar = view.bar(Axis::Down);
+    let thumb = bar
+        .control
+        .part_rect(
+            ScrollPart::Thumb,
+            bar.bounds.unwrap(),
+            Scale::ONE,
+            &view.theme,
+        )
+        .unwrap();
+    move_to(&mut view, thumb.center());
+    input(&mut view, &primary(true), NOW);
+    // Off the bar and over the page, it is still the bar's.
+    assert!(move_to(&mut view, Point::new(300, SIZE.1.cast_signed())));
+    let (_, down) = view.viewport().extent();
+    assert_eq!(
+        view.viewport().scroll().1,
+        down - i64::from(view.area.height)
+    );
+    input(&mut view, &primary(false), NOW);
+    let to = Point::new(300, 300);
+    assert!(!move_to(&mut view, to), "and not once it is let go");
+}
+
+#[test]
+fn notices_stand_under_the_page_and_never_over_it() {
+    let mut view = busy();
+    let area = view.area;
+    view.set_notices(Vec::from([String::from("Hosts are not probed.")]));
+    assert!(view.area.height < area.height);
+    let surface = render(&mut view, NOW);
+    let ground = Color::from(view.theme.palette().surface).premultiply();
+    let band = Rect::new(
+        12,
+        view.area.bottom() + 4,
+        200,
+        view.canvas.height - view.area.height - 5,
+    );
+    assert!(pixels(&surface, band).iter().any(|pixel| *pixel != ground));
+
+    // However much there is to say, the page keeps most of the window.
+    let many = |last: usize| (0..last).map(|n| format!("Notice {n}")).collect();
+    view.set_notices(many(90));
+    assert!(view.area.height >= view.canvas.height / 2);
+    let ninety = render(&mut view, NOW);
+    view.set_notices(many(500));
+    let foot = Rect::new(0, view.area.bottom(), 400, SIZE.1 - view.area.height);
+    assert_ne!(
+        pixels(&ninety, foot),
+        pixels(&render(&mut view, NOW), foot),
+        "how many more there are is said"
+    );
+    view.set_notices(Vec::new());
+    assert_eq!(view.area, area);
+}
+
+#[test]
+fn a_frame_that_only_moves_a_list_changes_nothing_outside_its_damage() {
+    let mut view = quiet(&paced());
+    let printer = at(&view, &host(PRINTER));
+    click(&mut view, printer);
+    let span = unroll_ns();
     let earlier = render(&mut view, NOW + span / 3);
-    let damage = view
-        .frame_damage(Scale::ONE, theme)
-        .expect("a moving spread has a damage");
+    let damage = view.frame_damage().expect("a moving list has a damage");
     let later = render(&mut view, NOW + 2 * span / 3);
+    let points = || (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
     let mut changed = 0;
-    for y in 0..CANVAS.height {
-        for x in 0..CANVAS.width {
-            if earlier.get(x, y) != later.get(x, y) {
-                changed += 1;
-                let at = Point::new(i32::try_from(x).unwrap(), i32::try_from(y).unwrap());
-                assert!(damage.contains(at), "{at:?} changed outside {damage:?}");
-            }
-        }
+    for (x, y) in points().filter(|&(x, y)| earlier.get(x, y) != later.get(x, y)) {
+        changed += 1;
+        let spot = Point::new(to_i32(x), to_i32(y));
+        assert!(damage.contains(spot), "{spot:?} changed outside {damage:?}");
     }
     assert!(changed > 0, "the frames differ");
 
@@ -1203,77 +1134,28 @@ fn a_frame_that_only_moves_services_changes_nothing_outside_its_damage() {
     let mut scoped = earlier;
     let (x, y) = damage.surface_origin().unwrap();
     scoped.with_clip(x, y, damage.width, damage.height, |surface| {
-        view.render(surface, Scale::ONE, theme, NOW + 2 * span / 3);
+        view.render(surface, NOW + 2 * span / 3);
     });
-    for y in 0..CANVAS.height {
-        for x in 0..CANVAS.width {
-            assert_eq!(scoped.get(x, y), later.get(x, y), "at ({x}, {y})");
+    assert!(points().all(|(x, y)| scoped.get(x, y) == later.get(x, y)));
+
+    render(&mut view, NOW + span);
+    assert_eq!(view.frame_damage(), None, "a settled list moves nothing");
+}
+
+/// A window too small for anything, and one of no size at all, still draw.
+#[test]
+fn a_view_of_any_size_draws_without_failing() {
+    for size in [(1, 1), (40, 30), (320, 20), (20, 320)] {
+        for percent in [25, 100, 800] {
+            let density = Scale::from_percent(percent).unwrap();
+            let mut view = MapView::new(size, density, &instant());
+            view.set_notices(Vec::from([String::from("A notice")]));
+            view.set_map(network(30));
+            view.steer(&Steer::ShowServices(host(PRINTER)), NOW);
+            view.select(Some(host(PRINTER)));
+            render(&mut view, NOW);
+            view.steer(&Steer::Fit, NOW);
+            render(&mut view, NOW);
         }
     }
-}
-
-#[test]
-fn a_map_at_rest_has_no_frame_damage() {
-    let themes = ThemeRegistry::with_builtins();
-    let mut view = MapView::new(CANVAS, paced());
-    view.set_map(crowded());
-    assert_eq!(view.frame_damage(Scale::ONE, themes.active()), None);
-    let at = window_point(&view, &host(5));
-    click(&mut view, at);
-    render(&mut view, NOW + panel_open_ns());
-    assert_eq!(
-        view.frame_damage(Scale::ONE, themes.active()),
-        None,
-        "a settled spread moves nothing"
-    );
-}
-
-/// A host straight below this machine offering one service, which spreads
-/// further down, and beside it a neighbour whose long name runs across the
-/// service's path and far past it: placed by hand, at one-to-one zoom, so
-/// the service crosses the name partway through its travel.
-fn beside_a_name() -> Map {
-    let mut map = Map::new();
-    let local = map
-        .intern(NodeKey::LocalHost, NodeKind::LocalHost, 0)
-        .unwrap();
-    let spreading = map.intern(host(2), NodeKind::Neighbour, 0).unwrap();
-    let named = map.intern(host(3), NodeKind::Neighbour, 0).unwrap();
-    map.set_label(named, "a-neighbour-with-a-long-name.example.org");
-    let shared = map
-        .intern(service("Web._http._tcp"), NodeKind::Service, 0)
-        .unwrap();
-    map.set_label(shared, "Web");
-    map.link(local, spreading, EdgeKind::OnLink);
-    map.link(local, named, EdgeKind::OnLink);
-    map.link(spreading, shared, EdgeKind::Serves);
-    map.set_pos(spreading, Point::new(0, 200));
-    map.set_pos(shared, Point::new(0, 200));
-    map.set_pos(named, Point::new(60, 230));
-    map
-}
-
-#[test]
-fn a_spread_crossing_a_neighbours_name_never_reaches_past_its_damage() {
-    let themes = ThemeRegistry::with_builtins();
-    let theme = themes.active();
-    let mut view = MapView::new(CANVAS, paced());
-    view.set_map(beside_a_name());
-    assert_eq!(
-        view.viewport().zoom(),
-        crate::DEFAULT_ZOOM_PER_MILLE,
-        "drawn one to one"
-    );
-    let at = window_point(&view, &host(2));
-    click(&mut view, at);
-    let span = panel_open_ns();
-    let earlier = render(&mut view, NOW + span / 3);
-    let damage = view.frame_damage(Scale::ONE, theme).expect("it moves");
-    let later = render(&mut view, NOW + 2 * span / 3);
-    let outside = (0..CANVAS.height)
-        .flat_map(|y| (0..CANVAS.width).map(move |x| (x, y)))
-        .filter(|&(x, y)| earlier.get(x, y) != later.get(x, y))
-        .map(|(x, y)| Point::new(i32::try_from(x).unwrap(), i32::try_from(y).unwrap()))
-        .find(|at| !damage.contains(*at));
-    assert_eq!(outside, None, "a pixel changed outside {damage:?}");
 }

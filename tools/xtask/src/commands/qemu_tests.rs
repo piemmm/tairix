@@ -17090,9 +17090,9 @@ const NETMAP_TIER_HUES: [(tairix_icon::BadgeHue, &str); 3] = [
     (tairix_icon::BadgeHue::Orange, "gateway"),
 ];
 
-/// Fewest pixels of a tier's hue that count as that tier drawn. A node plate's
-/// body below its sheen is several hundred pixels, so this clears stray
-/// anti-aliasing while staying well under one plate.
+/// Fewest pixels of a tier's hue that count as that tier drawn. The body of the
+/// smallest plate below its sheen, a network's, is more than this, so it clears
+/// stray anti-aliasing while staying under one plate.
 const NETMAP_MIN_TIER_PIXELS: usize = 80;
 
 /// Largest RGB distance from a hue's ramp at which a pixel still counts as that
@@ -17277,8 +17277,8 @@ fn netmap_posture_choice(theme: &tairix_theme::Theme) -> Result<NetmapPostureCho
         tairix_netmap::WIN_RESIZABLE,
         theme,
     );
-    // The view keeps every plate clear of its client's edges.
-    let inset = tairix_geometry::to_i32(tairix_netmap::NODE_RADIUS);
+    // The page opens at its head, whose margin holds nothing.
+    let inset = tairix_geometry::to_i32(tairix_netmap::PAGE_MARGIN / 2);
     let local = Point::new(inset, inset);
     let canvas = Point::new(map.client.left() + inset, map.client.top() + inset);
     let menu = tairix_netmap::menu::menu(None, local)
@@ -17670,11 +17670,12 @@ fn assert_openmicro_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Resu
 ///
 /// The map is laid out from the live guest's own addresses and routes, so its
 /// exact node positions are not the host's to predict; what is certain is that
-/// the view fits the whole map inside its client. So the assertion counts the
-/// client's pixels on each tier hue's ramp — a plate's body is that ramp
-/// rasterised, and a line is drawn in the hue of the node it leads to — rather
-/// than looking for a node at a reconstructed point. Either is drawn only when
-/// a node of that tier is on the map.
+/// it opens on the head of its page, where a link's interface, networks and
+/// gateway stand. So the assertion counts the client's pixels on each tier
+/// hue's ramp — a plate's body is that ramp rasterised, and a line is drawn in
+/// the hue of the node it leads to — rather than looking for a node at a
+/// reconstructed point. Either is drawn only when a node of that tier is on the
+/// map.
 fn assert_netmap_screendump(t: &QemuTest, path: &Path, _serial: &str) -> Result<(), String> {
     let theme = booted_theme();
     let image = read_screendump(t, path)?;
@@ -20320,7 +20321,7 @@ mod tests {
 
     /// No hue the map draws lies within twice the matching tolerance of a
     /// tier's ramp, so a pixel can count toward one tier at most, and neither
-    /// theme's surface — the map's background — toward any.
+    /// theme's grounds — the page's, its panels' and its cards' — toward any.
     #[test]
     fn the_netmap_tier_ramps_are_told_apart() {
         use super::{hue_ramp, on_ramp, NETMAP_RAMP_TOLERANCE, NETMAP_TIER_HUES};
@@ -20339,23 +20340,25 @@ mod tests {
                 );
             }
             for theme in [tairix_theme::Theme::light(), tairix_theme::Theme::dark()] {
-                let surface = theme.palette().surface;
-                assert!(
-                    !on_ramp((surface.r, surface.g, surface.b), ramp),
-                    "the surface counts toward the {name} tier"
-                );
+                let palette = theme.palette();
+                for ground in [palette.surface, palette.surface_raised, palette.document] {
+                    assert!(
+                        !on_ramp((ground.r, ground.g, ground.b), ramp),
+                        "a ground counts toward the {name} tier"
+                    );
+                }
             }
         }
     }
 
-    /// A plate as the map draws it counts toward its own tier and no other,
-    /// and one plate alone clears the minimum: the assertion passes on a single
+    /// A plate as small as the map draws one counts toward its own tier and no
+    /// other, and one alone clears the minimum: the assertion passes on a single
     /// node of a tier and cannot pass on another tier's. The plate's colour is
     /// its hue's alone, so one glyph serves every tier.
     #[test]
     fn a_netmap_plate_counts_toward_its_own_tier_only() {
         use super::{hue_ramp, on_ramp, NETMAP_MIN_TIER_PIXELS, NETMAP_TIER_HUES};
-        let side = tairix_netmap::NODE_RADIUS * 2;
+        let side = tairix_netmap::CHIP_BADGE.min(tairix_netmap::CARD_BADGE);
         for (tier, name) in NETMAP_TIER_HUES {
             let plate = tairix_icon::badge(
                 tairix_icon::IconKind::Subnet,
