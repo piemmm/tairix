@@ -149,7 +149,7 @@ fn drawing(rng: &mut Prng, stage: Stage, k: usize) -> Setting {
     };
     Setting::Fragment(FragmentSetting {
         targets: [first, second, None, None],
-        spare: *rng.pick(&[Pixel::Words(1), Pixel::Halves { four: false }]),
+        halves: rng.below(2) == 0,
         multisample: k % 3 == 1,
         points: false,
         alpha_to_coverage: k % 3 == 2,
@@ -522,9 +522,13 @@ fn run_as(program: &Program, setting: &Setting, supply: &Supply) -> Result<(), F
             }
             let shaded = written?;
             for (target, written) in (0u8..).zip(&shaded.colours) {
-                let asked = setting.tile_accesses(form.tests).any(|access| {
-                    matches!(access, TileAccess::Colour { target: at, .. } if at == target)
-                });
+                let asked = setting
+                    .tile_accesses(form.tests)
+                    .any(|access| match access {
+                        TileAccess::Colour { target: at, .. } => at == target,
+                        TileAccess::Masked { .. } => target == 0,
+                        TileAccess::Read { .. } | TileAccess::Depth { .. } => false,
+                    });
                 assert_eq!(asked, written.is_some(), "target {target} left unwritten");
             }
             for (kept, covered) in shaded.coverage.iter().zip(&batch.coverage) {

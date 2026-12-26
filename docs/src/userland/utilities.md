@@ -1330,7 +1330,8 @@ colour clear:
   dispatch: cleared over all and over part, kept, written two channels at a
   time, blended by equations of every kind past both ends of what their format
   holds and back — an unsigned float's colours from nought up, and a nought's
-  sign not told — and averaged.
+  sign not told — and averaged. A depth is laid by draws of a colour and then by
+  draws of none, each into some of its samples where it has four.
 - **Stages.** What a fragment stage does beside writing a colour, a picture to
   each thing — leaving fragments out, before its tests and after, leaving a
   colour unwritten, which is nought, giving a depth and a coverage of its own,
@@ -1347,8 +1348,11 @@ colour clear:
   the stencils left; colours blended by every factor of either term; viewports
   moved past a target's edges, stretched, upside down, and of depths reversed
   and of one; depths no fragment stage draws, beside a colour and alone; depths
-  offset by how steep they are, some no further than a bound; and a depth and a
-  stencil cleared to neither the farthest nor nought.
+  offset by how steep they are, some no further than a bound; a depth and a
+  stencil cleared to neither the farthest nor nought; and depth passes, colour
+  drawn over depths laid by draws of none, beside targets of four, eight and
+  sixteen bytes a pixel, going nearer and farther, and some cut out by a stage
+  dropping pixels.
 - **Shapes.** Points, lines and triangles, listed, in strips and in fans, drawn
   by a count and by indices of either width, a strip or a fan begun afresh among
   them, each telling the corner its unvarying values come from; lines of one
@@ -1368,9 +1372,9 @@ colour clear:
 - **Stores.** What fragments store in a buffer: by those left out before they
   store and after, hidden, and tested once they have run or first; and by a
   stage asking for its tests first, a picture to each thing that hides it — a
-  depth its pass loads, one another program drew just before, writing its own or
-  not, its own draw's, or a stencil — over whole quads, parts of them and some
-  of a pixel's four samples, and beside no colour.
+  depth its pass loads, one drawn just before by a program writing its own or
+  not, or by none, its own draw's, or a stencil — over whole quads, parts of them
+  and some of a pixel's four samples, and beside a colour it masks or none.
 - **Limits.** A record naming its first instance, which a device stating no
   first instances must answer by losing that context, and a fill dispatched
   indirectly with counts one past the device's own, which must lose its

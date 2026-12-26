@@ -279,7 +279,7 @@ fn an_entry_point_of_no_such_name_or_stage_is_refused_unsent() {
     named.entry = "other";
     let drawn = Setting::Fragment(FragmentSetting {
         targets: [None; 4],
-        spare: Pixel::Words(1),
+        halves: false,
         multisample: false,
         points: false,
         alpha_to_coverage: false,
@@ -613,11 +613,7 @@ fn every_setting_is_asked_as_it_is() {
     let fragments = |targets, multisample, points, alpha_to_coverage| {
         Setting::Fragment(FragmentSetting {
             targets,
-            spare: if points {
-                Pixel::Halves { four: false }
-            } else {
-                Pixel::Words(1)
-            },
+            halves: points,
             multisample,
             points,
             alpha_to_coverage,
@@ -693,16 +689,8 @@ fn every_setting_is_asked_as_it_is() {
     // The first attribute's format and flags, past the count and location.
     refused(&settings[1], 10, 48);
     refused(&settings[1], 15, 1 << 2);
-    refused(&settings[3], 1, 1 << 4);
+    refused(&settings[3], 1, 1 << 5);
     refused(&settings[3], 2, 8);
-    // Its spare write, last: there must be one, which blends nothing.
-    refused(&settings[3], written(&settings[3]).len() - 1, 0);
-    let Setting::Fragment(mut blending) = settings[3].clone() else {
-        panic!("a fragment stage's");
-    };
-    blending.spare = blended(unlike, false, 3).expect("a blend");
-    let bytes = written(&Setting::Fragment(blending));
-    assert!(take_setting(&mut Reader::new(&bytes)).is_err());
     // The second target's blend: a factor, an operation, whether it is
     // normalised and how many channels its texels keep, past what each may be.
     refused(&settings[5], 4, 15);

@@ -4,8 +4,10 @@
 //! written every way, each face by rules of its own; colours blended by every
 //! factor of either term; places drawn through viewports moved, stretched,
 //! upside down and of other depths than from nought to one, one way they may
-//! face dropped; depths no fragment stage draws, beside a colour and alone; and
-//! depths offset by how steep they are.
+//! face dropped; depths no fragment stage draws, beside a colour and alone;
+//! depths offset by how steep they are; and depth passes, colour drawn over
+//! depths laid by draws of none, beside targets of four, eight and sixteen bytes
+//! a pixel, going either way, and some cut out by a stage that drops pixels.
 //!
 //! Depths compared are the same, of the same place drawn by one vertex stage,
 //! or far apart, and what is blended is what its target holds exactly. So any
@@ -25,20 +27,24 @@ use tairix_spirv::Component;
 use super::picture::{Picture, Subject};
 use super::small::{
     attach, binary, count, covering, everywhere, picked, place, real, seen, Through, Work, LAYER,
-    PLACE, PLAINLY, SIDE, VIEW, VIEWED,
+    PLACE, PLACES, PLAINLY, SIDE, VIEW, VIEWED,
 };
+use super::stages::{affecting, Effect};
 use super::{
     cleared, module, nearer, painting, square, target, vertex, Fixed, Instance, Shades, ADDING,
     COLOUR, CULLED, DEPTH_STENCIL, FARTHEST, SQUARE, UNCULLED,
 };
 
 /// What a step of a scene leaves of its colour.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Painted {
     /// These channels, blended so.
     Into(Option<Blend>, ColourMask),
     /// Nothing: no fragment stage draws it, beside the colour.
     Nothing,
+    /// Nothing, by a fragment stage dropping every other pixel, beside the
+    /// colour.
+    Cut,
     /// Nothing, no colour beside it either.
     Alone,
 }
@@ -123,7 +129,7 @@ pub(super) const FACTORS: [BlendFactor; FACTORED as usize] = [
 ];
 
 /// Every picture's name.
-pub(super) const PICTURES: [&str; 8] = [
+pub(super) const PICTURES: [&str; 12] = [
     "the picture of depth comparisons",
     "the picture of stencil rules",
     "the picture of stencils kept",
@@ -132,6 +138,10 @@ pub(super) const PICTURES: [&str; 8] = [
     "the picture of viewports",
     "the picture of depths drawn alone",
     "the picture of sloped offsets",
+    "the picture of a depth pass",
+    "the picture of a depth pass beside halves",
+    "the picture of a depth pass beside words",
+    "the picture of a depth pass cut out in part",
 ];
 
 /// The seed every instance's colour and depth are keyed from.
@@ -671,8 +681,115 @@ fn slopes() -> Scene {
     }
 }
 
+/// The layers of depths a depth pass lays, each of every place; one more is
+/// drawn over them.
+const LAID: u32 = 3;
+
+/// The rows of places a depth pass lays, those it then draws in colour as deep,
+/// and those it draws the last layer over. Where that alone is drawn, and is
+/// hidden, the ground shows as the depths laid there left it.
+const EVERY: Range<u32> = 0..PLACES as u32;
+const ALIKE: Range<u32> = 0..14;
+const OVER: Range<u32> = 7..EVERY.end;
+
+/// The instances of `rows` of layer `layer`.
+const fn rows(layer: u32, rows: &Range<u32>) -> Range<u32> {
+    let first = layer * LAYER;
+    first + rows.start * EVERY.end..first + rows.end * EVERY.end
+}
+
+/// Which way a depth pass goes.
+struct Goes {
+    /// How each depth laid compares with what is held, and each drawn over them.
+    laying: CompareOp,
+    over: CompareOp,
+    /// The depth it begins at, and the foremost of two.
+    from: f32,
+    foremost: fn(f32, f32) -> f32,
+}
+
+const NEARER: Goes = Goes {
+    laying: CompareOp::Less,
+    over: CompareOp::LessOrEqual,
+    from: 1.0,
+    foremost: f32::min,
+};
+
+const FARTHER: Goes = Goes {
+    laying: CompareOp::GreaterOrEqual,
+    over: CompareOp::Greater,
+    from: 0.0,
+    foremost: f32::max,
+};
+
+/// A depth pass called `name` beside a target of `format`: every layer laid by
+/// draws of no colour; the same drawn again in colour where it is as deep as
+/// what is held; and the last, a little nearer than the foremost laid, as deep
+/// or a little farther, drawn over. Where `cut`, the first layer and the third
+/// are laid by a stage dropping every other pixel, and each row's in turn, so
+/// that what is laid by none lies over what a program wrote and under it.
+fn depth_pass(name: &'static str, format: Format, goes: &Goes, cut: bool) -> Scene {
+    let laid = |layer: u32, at: u32| {
+        real(layer + 1) / 32.0 + picked([0.0, 0.25, 0.5, 0.75], key(4 + layer, at), 0)
+    };
+    let instance = |layer: u32, at: u32| {
+        let own = key(4 + layer, at);
+        let depth = if layer < LAID {
+            laid(layer, at)
+        } else {
+            let foremost = (1..LAID).fold(laid(0, at), |one, layer| {
+                (goes.foremost)(one, laid(layer, at))
+            });
+            foremost + picked([-0.015_625, 0.0, 0.015_625, 0.0], own, 0)
+        };
+        Instance {
+            rect: covering(place(at)),
+            colour: [binary(own, 1), binary(own, 2), binary(own, 3), 1.0],
+            depth,
+        }
+    };
+    let order: Vec<(u32, Range<u32>)> = if cut {
+        let turns = |row| (0..LAID).map(move |layer| (layer, row..row + 1));
+        EVERY.flat_map(turns).collect()
+    } else {
+        (0..LAID).map(|layer| (layer, EVERY)).collect()
+    };
+    let step = |painted, (depth_compare, depth_write), instances| Step {
+        painted,
+        tests: Some(compared(depth_compare, depth_write)),
+        instances,
+        ..PLAIN
+    };
+    let laying = order.into_iter().map(|(layer, of)| {
+        let painted = if cut && layer % 2 == 0 {
+            Painted::Cut
+        } else {
+            Painted::Nothing
+        };
+        step(painted, (goes.laying, true), rows(layer, &of))
+    });
+    let shown = |tests, instances| step(PLAIN.painted, tests, instances);
+    let alike = (0..LAID).map(|layer| shown((CompareOp::Equal, false), rows(layer, &ALIKE)));
+    Scene {
+        name,
+        stencils: None,
+        // No channel nought, as the pixel a device masks may well be.
+        colour: (format, [1.0; 4]),
+        deep: Some(cleared(goes.from, 0)),
+        sloped: false,
+        instances: (0..=LAID)
+            .flat_map(|layer| (0..LAYER).map(move |at| (layer, at)))
+            .map(|(layer, at)| instance(layer, at))
+            .collect(),
+        steps: laying
+            .chain(alike)
+            .chain([shown((goes.over, true), rows(LAID, &OVER))])
+            .collect(),
+    }
+}
+
 /// Every scene.
-pub(super) fn scenes() -> [Scene; 7] {
+pub(super) fn scenes() -> [Scene; 11] {
     [
         comparisons(),
         stencils(),
@@ -681,7 +798,28 @@ pub(super) fn scenes() -> [Scene; 7] {
         viewports(),
         depths_alone(),
         slopes(),
+        depth_pass(PICTURES[8], COLOUR, &NEARER, false),
+        depth_pass(PICTURES[9], Format::Rgba16Float, &FARTHER, false),
+        depth_pass(PICTURES[10], Format::Rgba32Float, &NEARER, false),
+        depth_pass(PICTURES[11], COLOUR, &NEARER, true),
     ]
+}
+
+/// The stages a scene's steps are drawn by, beside the vertex stage most are:
+/// one sloping each instance's depth, one writing its colour, and one dropping
+/// every other pixel and writing none.
+struct Shading {
+    sloped: ShaderModule,
+    painting: ShaderModule,
+    cutting: ShaderModule,
+}
+
+impl Step {
+    /// Whether one pipeline draws both it and `other`.
+    fn drawn_as(&self, other: &Self) -> bool {
+        let how = |step: &Self| (step.painted, step.tests, step.rasterization);
+        how(self) == how(other)
+    }
 }
 
 impl Scene {
@@ -695,28 +833,26 @@ impl Scene {
         work.states(self.colour.0, colour)
     }
 
-    /// The pipeline `step` draws by, its depths sloped by `sloped` where this
-    /// scene's are and its colour written by `stage`.
+    /// The pipeline `step` draws by, of the stages of `shading` it takes.
     fn pipeline(
         &self,
         work: &Work<'_>,
-        (sloped, stage): (&ShaderModule, &ShaderModule),
+        shading: &Shading,
         step: &Step,
     ) -> Result<RenderPipeline, Error> {
         let (format, _) = self.colour;
+        let masked = Some(target(format, None, ColourMask::NONE));
         let (shades, targets) = match step.painted {
             Painted::Into(blend, mask) => (
                 if self.sloped {
-                    Shades::Both(sloped, stage)
+                    Shades::Both(&shading.sloped, &shading.painting)
                 } else {
-                    Shades::Own(stage)
+                    Shades::Own(&shading.painting)
                 },
                 Some(target(format, blend, mask)),
             ),
-            Painted::Nothing => (
-                Shades::Nothing,
-                Some(target(format, None, ColourMask::NONE)),
-            ),
+            Painted::Nothing => (Shades::Nothing, masked),
+            Painted::Cut => (Shades::Own(&shading.cutting), masked),
             Painted::Alone => (Shades::Nothing, None),
         };
         work.varied(&Fixed {
@@ -730,27 +866,23 @@ impl Scene {
     /// What it leaves on `work`'s device: its colour, and its stencils where it
     /// is of them. Steps with a colour beside them share a pass, as do those
     /// without.
-    fn left(
-        &self,
-        work: &Work<'_>,
-        stages: (&ShaderModule, &ShaderModule),
-    ) -> Result<Vec<Picture>, Error> {
+    fn left(&self, work: &Work<'_>, shading: &Shading) -> Result<Vec<Picture>, Error> {
         let (format, ground) = self.colour;
         let shown = work.target(format, 1)?;
         let usage = ImageUsage::DEPTH_STENCIL_ATTACHMENT.with(ImageUsage::TRANSFER_SRC);
         let deep = |_| square(work.context, (DEPTH_STENCIL, SIDE, 1), usage);
         let depth = self.deep.map(deep).transpose()?;
         let instances = work.hold(self.instances.iter().copied())?;
-        let pipelines: Vec<RenderPipeline> = self
-            .steps
-            .iter()
-            .map(|step| self.pipeline(work, stages, step))
-            .collect::<Result<_, _>>()?;
+        let mut pipelines: Vec<(&Step, RenderPipeline)> = Vec::new();
+        for step in &self.steps {
+            if !pipelines.iter().any(|(made, _)| made.drawn_as(step)) {
+                pipelines.push((step, self.pipeline(work, shading, step)?));
+            }
+        }
         let mut colour_load = Load::Clear(ClearValue::Float(ground));
         let mut depth_load = self.deep.unwrap_or(Load::Keep);
         let mut commands = work.context.command_buffer();
         let alone = |step: &Step| matches!(step.painted, Painted::Alone);
-        let mut made = pipelines.iter();
         for steps in self.steps.chunk_by(|one, next| alone(one) == alone(next)) {
             let beside = !steps.first().is_some_and(alone);
             let colour = attach(beside.then_some(&shown).into_iter(), colour_load);
@@ -765,8 +897,12 @@ impl Scene {
             };
             let layers = steps
                 .iter()
-                .zip(made.by_ref())
-                .map(|(step, pipeline)| ((pipeline, step.instances.clone()), step.through));
+                .map(|step| {
+                    let made = pipelines.iter().find(|(made, _)| made.drawn_as(step));
+                    let (_, pipeline) = made.ok_or(Error::Malformed)?;
+                    Ok(((pipeline, step.instances.clone()), step.through))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
             work.lay(&mut commands, &pass, (&instances, SQUARE), layers)?;
             depth_load = Load::Keep;
             if beside {
@@ -787,11 +923,14 @@ impl Scene {
 /// What each scene leaves, of those whose colour's format the device states the
 /// uses of.
 pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
-    let sloped = module(work.context, vertex(VIEWED, true))?;
-    let stage = painting(work.context, (Component::Float, 1))?;
+    let shading = Shading {
+        sloped: module(work.context, vertex(VIEWED, true))?,
+        painting: painting(work.context, (Component::Float, 1))?,
+        cutting: module(work.context, affecting(Effect::Leaves, 0))?,
+    };
     for scene in scenes() {
         if scene.stated(work) {
-            left.extend(scene.left(work, (&sloped, &stage))?);
+            left.extend(scene.left(work, &shading)?);
         }
     }
     Ok(())

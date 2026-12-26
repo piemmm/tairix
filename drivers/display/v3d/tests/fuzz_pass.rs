@@ -9,9 +9,10 @@
 //! from records, its attributes packed or spread, its vertex and instance
 //! numbers, and the indices its records name, reaching past their buffers;
 //! through any viewport, scissor, cull, depth, stencil, blend, mask and
-//! coverage state; and by a fragment stage writing flat or interpolated
-//! colours, discarding, writing or reading its coverage, writing its depth, or
-//! counting its fragments in a buffer, its tests asked for first or not.
+//! coverage state; and by no fragment stage, or by one writing flat or
+//! interpolated colours, discarding, writing or reading its coverage, writing
+//! its depth, or counting its fragments in a buffer, its tests asked for first
+//! or not.
 //! What a scene draws is exact in every number either device holds — places on
 //! 64ths of a pixel, colours 256ths, W a power of two — so both leave the same
 //! bytes, but where a colour is interpolated or averaged, which may leave a
@@ -32,9 +33,9 @@
 //! 4. Once a round's context is gone, every domain and carve is given back.
 //! 5. A sweep reaches every topology, every kind of fragment stage, the early
 //!    depth buffer, a frame resolved past its tiles, a blend made by the
-//!    fragment stage, the binner's asking for memory, tests asked for first
-//!    over depths a program wrote, and fragments the GPU runs before it tests
-//!    them.
+//!    fragment stage, the binner's asking for memory, depths laid beside a
+//!    colour left as it is and over depths a program wrote, tests asked for
+//!    first over either, and fragments the GPU runs before it tests them.
 //!
 //! Under plain `cargo test` it draws a few rounds, and more until each of those
 //! paths is reached, so none is missed by chance; under `cargo xtask fuzz` it
@@ -71,7 +72,7 @@ use common::blend;
 const SMOKE_ROUNDS: usize = 24;
 
 /// The rounds past which a path still unreached never will be: the rarest is
-/// missed by the first [`SMOKE_ROUNDS`] of one run in seventy, so by these of
+/// missed by the first [`SMOKE_ROUNDS`] of one run in twenty, so by these of
 /// none.
 const MOST_ROUNDS: usize = 10 * SMOKE_ROUNDS;
 
@@ -398,7 +399,7 @@ struct OwnedScene {
 
 /// The paths the harness exists to reach beside each topology and each kind of
 /// fragment stage.
-const PATHS: [&str; 11] = [
+const PATHS: [&str; 14] = [
     "depth alone",
     "indexed",
     "read from records",
@@ -410,6 +411,9 @@ const PATHS: [&str; 11] = [
     "tested first",
     "tested first over depths a program wrote",
     "run before it is tested",
+    "depth alone beside a colour",
+    "depth alone over depths a program wrote",
+    "tested first over depths laid alone",
 ];
 
 /// Each path a sweep has reached, by name.
@@ -878,7 +882,7 @@ impl Attached<'_> {
                 }
             }
         };
-        let painted = !(formats.is_empty() && rng.below(2) == 0);
+        let painted = rng.below(if formats.is_empty() { 2 } else { 5 }) != 0;
         // Whether samples its tests dropped are among those a stage tested
         // first reads itself covering is a device's own.
         let open = paints == Paints::Covered && self.samples > 1;
@@ -1010,9 +1014,24 @@ impl Attached<'_> {
         let draws = if rng.below(6) == 0 { 12 } else { rng.below(5) };
         let draws: Vec<OwnedDraw> = (0..draws).map(|_| self.draw(rng, seen)).collect();
         // One storing whatever its tests say writes its own depth.
-        let mut after = draws.iter().skip_while(|draw| draw.stores != Some(false));
-        if after.any(|draw| draw.stores == Some(true) && draw.depth_stencil.is_some()) {
-            seen.note(PATHS[9]);
+        let writes = |draw: &OwnedDraw| draw.stores == Some(false);
+        let lays = |draw: &OwnedDraw| {
+            let written = draw.depth_stencil.is_some_and(|state| state.depth_write);
+            draw.fragment.is_none() && written
+        };
+        let first = |draw: &OwnedDraw| draw.stores == Some(true) && draw.depth_stencil.is_some();
+        let follows = |before: &dyn Fn(&OwnedDraw) -> bool, after: &dyn Fn(&OwnedDraw) -> bool| {
+            draws.iter().skip_while(|draw| !before(draw)).any(after)
+        };
+        for (path, reached) in [
+            (PATHS[9], follows(&writes, &first)),
+            (PATHS[11], !self.colour.is_empty() && draws.iter().any(lays)),
+            (PATHS[12], follows(&writes, &lays)),
+            (PATHS[13], follows(&lays, &first)),
+        ] {
+            if reached {
+                seen.note(path);
+            }
         }
         OwnedPass {
             loads,

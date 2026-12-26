@@ -224,6 +224,8 @@ pub struct Counts {
     /// Threads of fragments run before the tests their draw's record asks for
     /// first.
     pub untested: u32,
+    /// Quads their draw's tests dropped before its program ran.
+    pub spared: u32,
 }
 
 /// Which domain the GPU reaches memory through.

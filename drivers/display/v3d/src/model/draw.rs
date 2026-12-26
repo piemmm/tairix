@@ -424,6 +424,8 @@ impl Tile {
                 }
                 self.read |= bit;
             }
+            // Opened as the colour it is.
+            TileAccess::Masked { .. } => return None,
             TileAccess::Depth { own } => {
                 if self.shaded.depth.is_some() {
                     return None;

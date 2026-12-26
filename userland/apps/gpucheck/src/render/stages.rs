@@ -202,7 +202,7 @@ fn every_other(f: &mut Function<'_>, centre: Id, op: Op) -> Result<Id, BuildErro
 
 /// The fragment stage of `effect`, writing its colour to each of `targets`
 /// targets.
-fn affecting(effect: Effect, targets: u32) -> Result<Admitted, BuildError> {
+pub(super) fn affecting(effect: Effect, targets: u32) -> Result<Admitted, BuildError> {
     let mut b = Builder::new(Version::OLDEST, 0)?;
     b.capability(Capability::SHADER)?;
     let (float, int) = (b.float(32)?, b.int(32, true)?);

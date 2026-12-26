@@ -267,17 +267,19 @@ A pass (`pass::Pass`) runs as steps, each to its end before the next:
 **When a fragment is tested** is its program's (`program::Tests`, decision 8).
 One that leaves the same whichever comes first leaves its depth to the hardware,
 which tests first. One that writes a depth of its own, stores, drops samples its
-tests would write, reads its coverage of four samples or writes no colour gives
-the tile its depth itself once its coverage is final, and is tested then. One
-whose stage declares `EarlyFragmentTests` and stores or drops samples is tested
-first (`Tests::First`), and what it stores must land for no fragment the tests
-drop. A Pi 4 does not always wait for them: while depths a program wrote are on
-their way, it runs a draw's first five quads in a tile before it tests them. So
-such a draw shares no frame with one whose program writes its depth, before it
-or after (`Pass::part`): the pass begins another frame, which loads what the
-last stored. With no colour to write it gives the first target a pixel the
-hardware masks, since a fragment must write something of the tile and its depth
-is not its own to write (`FragmentSetting::spare`).
+tests would write or reads its coverage of four samples gives the tile its depth
+itself once its coverage is final, and is tested then. One whose stage declares
+`EarlyFragmentTests` and stores or drops samples is tested first
+(`Tests::First`), and what it stores must land for no fragment the tests drop. A
+Pi 4 does not always wait for them: while depths a program wrote are on their
+way, it runs a draw's first five quads in a tile before it tests them. So such a
+draw shares no frame with one whose program writes its depth, before it or after
+(`Pass::part`): the pass begins another frame, which loads what the last stored.
+
+A fragment must write something of the tile. One that leaves its depth to the
+hardware and has no colour to write gives the first target a pixel the hardware
+masks whole (`TileAccess::Masked`), its value whatever takes no instruction of
+its own to make. So a depth pass's draws are tested as any other's are.
 
 A frame's data — a line of zeros, then each draw's state records, push
 constants, uniform streams and shader record — and its two lists are written
@@ -307,7 +309,8 @@ before their program runs that a hidden sample would leave nothing of —
 neither depth nor stencil — and only while no draw has moved depths the other
 way. A draw comparing for equality may be hidden by it but gives it no depths.
 It is off for a frame without depth and for one loading depths it would load
-wrong (Broadcom's GFXH-1918).
+wrong (Broadcom's GFXH-1918). A depth pass fills it, so what those depths hide of
+the colour drawn over them is dropped by it too.
 
 ### The memory of a pass
 
@@ -1169,7 +1172,10 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   stages past their registers, spilling to scratch; a depth or a stencil cleared
   alone; part of a four-sample target cleared and averaged beside samples left
   unaveraged; draws failing their depth test leaving the early depth buffer
-  hiding nothing; and records running past their indices, of every topology, at
+  hiding nothing; a depth pass, every quad it hides of the draws over it dropped
+  before it is shaded, as the model counts them; depths laid alone while a
+  program's are on their way; and records running past their indices, of every
+  topology, at
   either width and restarting or not, each drawn as noughts there would be. The
   list such a record is given holds its indices and then noughts, and for every
   short list of every topology leaves undrawn only primitives of two corners
@@ -1187,7 +1193,8 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   starved as it runs loses its own with one.
 - A pass's draws share a frame but where one tested first and one whose program
   writes its depth would, in either order; only the first of its frames clears,
-  and only the last averages. A program of any setting writes the tile.
+  and only the last averages. A program of any setting writes the tile, and one
+  with nothing else to do is two thread switches and that write.
 - A render pipeline's three programs are compiled by one worker and charged
   with their scratch, both given back if either is refused.
 - The models hold a draw to what the hardware does: each rule of the VPM, the
@@ -1203,7 +1210,8 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   or four, each loaded, cleared over any rectangle and resolved or not; every
   topology, counted, indexed and restarted, based, instanced or read from
   records, attributes and indices reaching past their buffers; fragments counted
-  in a buffer, tested first or not; through any viewport, scissor, cull, depth,
+  in a buffer, tested first or not; depths laid by no fragment stage, beside
+  targets or none; through any viewport, scissor, cull, depth,
   stencil, blend, mask and coverage state. Scenes of whole colours, from below
   nought to past one, blend targets of every format past their range and over
   again, an eleven-bit float's given none below nought. Both leave the same
@@ -1212,8 +1220,8 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   engine records nothing and the model no `Breach`; and a sweep reaches every
   topology, a record running past its indices, the early depth buffer, a frame
   resolved past its tiles, a blend the fragment stage makes, the binner's asking
-  for memory, a stage tested first over depths a program wrote, and fragments
-  run before they are tested.
+  for memory, depths laid alone beside a colour and over depths a program wrote,
+  a stage tested first over either, and fragments run before they are tested.
 - `tests/fuzz_qpu_admit.rs` splices into admitted programs what one showing
   another context's pixels would do with what a register holds — take it from
   the lane beside, store it for one, branch by it — and holds every program
@@ -1249,8 +1257,11 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   stencil rule, blend factor, viewport, shape and line width, triangles cut
   behind the eye, vertices of every format, 64 numbers between stages, programs
   that spill, fragments that store, whatever hides them, every way a draw
-  samples, and what else a fragment stage does (GP9.8.6). QEMU has no V3D, so
-  the Pi run is the driver's acceptance (`plans/GPU.md` MG4).
+  samples, and what else a fragment stage does (GP9.8.6); and depths laid by
+  draws of no colour — beside a target of each width of pixel, in one sample and
+  some of four, among depths a program wrote — and what is drawn and stored over
+  them (GP9.12). QEMU has no V3D, so the Pi run is the driver's acceptance
+  (`plans/GPU.md` MG4).
 
 The crate carries no `unsafe`. Its engine and backend share their work under
 `lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake

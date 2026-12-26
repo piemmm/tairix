@@ -303,6 +303,17 @@ fn a_tile_access_is_named_by_its_configuration() {
     };
     assert_eq!(known(false), 2 + 8 * 2 * 2 + 8 * 4 * 2);
     assert_eq!(tile_opening(0x84), 0xffff_ff84);
+    // One its pipeline masks is configured as the least of the first target's.
+    for (halves, least) in [
+        (false, Pixel::Words(1)),
+        (true, Pixel::Halves { four: false }),
+    ] {
+        let (masked, colour) = (TileAccess::Masked { halves }, of(0, least, false));
+        assert_eq!(
+            (masked.config(), masked.parts()),
+            (colour.config(), colour.parts())
+        );
+    }
 
     // A read is configured as the write of the same four halves.
     for (config, target, by_sample) in [(0xff, 0, false), (0xfb, 0, true), (0xe3, 3, true)] {

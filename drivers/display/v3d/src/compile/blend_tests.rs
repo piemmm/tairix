@@ -64,7 +64,7 @@ const fn own(blend: Blend, normalised: bool, channels: u8) -> OwnBlend {
 fn pipeline(targets: [Option<Pixel>; MAX_TARGETS], multisample: bool) -> FragmentSetting {
     FragmentSetting {
         targets,
-        spare: Pixel::Halves { four: false },
+        halves: true,
         multisample,
         points: false,
         alpha_to_coverage: false,

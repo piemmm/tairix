@@ -295,11 +295,6 @@ impl<'a> Described<'a> {
             }
             None => TargetFormat::UNUSED,
         };
-        let spare = if first.floats() {
-            Pixel::Halves { four: false }
-        } else {
-            Pixel::Words(1)
-        };
         let mut targets = [None; MAX_TARGETS];
         let described = self.targets.iter().zip(blends);
         for (pixel, ((target, written), blending)) in targets.iter_mut().zip(described) {
@@ -320,7 +315,7 @@ impl<'a> Described<'a> {
         }
         Ok(FragmentSetting {
             targets,
-            spare,
+            halves: first.floats(),
             multisample: self.multisample.samples > 1,
             points: self.points(),
             alpha_to_coverage: self.multisample.alpha_to_coverage,

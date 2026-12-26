@@ -175,7 +175,7 @@ fn setting(admitted: &Admitted, stage: Stage) -> Option<Setting> {
         }),
         Stage::Fragment => Setting::Fragment(FragmentSetting {
             targets: [Some(Pixel::Words(4)), None, None, None],
-            spare: Pixel::Words(1),
+            halves: false,
             multisample: false,
             points: false,
             alpha_to_coverage: false,

@@ -9,7 +9,8 @@
 //! brings half of it back. One of four samples has its first places drawn into
 //! some of them and then others, and is averaged where the device states that,
 //! its samples then alike. A depth hides, shows and is cleared over a part in
-//! the same way, seen by what of a colour it lets through.
+//! the same way, and is laid there by draws of no colour, seen by what of a
+//! colour it lets through.
 //!
 //! Every value a target is given is one its format holds exactly or is held to
 //! one, a nought's sign aside, and no two depths compared are equal. What is
@@ -236,16 +237,17 @@ pub(super) fn drawn(kind: Kind, at: u32) -> Instance {
 }
 
 /// Where each of a depth's layers starts among its instances, past those its
-/// first draws are, each of every place: every place again, and every place
-/// shown only behind what it finds.
-const NEARER: u32 = FIRSTS * LAYER;
+/// first draws are, each of every place: every place laid alone, every place
+/// again, and every place shown only behind what it finds.
+const LAID: u32 = FIRSTS * LAYER;
+const NEARER: u32 = LAID + LAYER;
 const BEHIND: u32 = NEARER + LAYER;
 const TESTED: u32 = BEHIND + LAYER;
 
 /// Instance `at` of a depth's, one of four depths a quarter apart, each
 /// layer's apart from every other's and from what a depth is cleared to.
 pub(super) fn tested(at: u32) -> Instance {
-    let nearest = [1.0, 2.0, 3.0, 5.0, 7.0][(at / LAYER) as usize] / 32.0;
+    let nearest = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0][(at / LAYER) as usize] / 32.0;
     let key = tairix_mix::numbered(!SEED, u64::from(at));
     Instance {
         rect: covering(place(at % LAYER)),
@@ -458,9 +460,10 @@ impl<'w> Tester<'w> {
 
     /// The picture a target of `samples` samples a pixel leaves, its draws
     /// tested by depths of `format`: every place drawn where it is nearer;
-    /// again over a part whose depths are cleared, counting a stencil up where
-    /// the format has one; and every place shown where it is behind what it
-    /// finds and that stencil was counted.
+    /// again over a part whose depths are cleared and then laid by draws of no
+    /// colour, into some of its samples where it has several, counting a stencil
+    /// up where the format has one; and every place shown where it is behind
+    /// what it finds and that stencil was counted.
     fn test(&self, format: Format, samples: u32) -> Result<Vec<Picture>, Error> {
         let work = self.work;
         let shown = work.target(COLOUR, samples)?;
@@ -486,13 +489,17 @@ impl<'w> Tester<'w> {
             let shades = Shades::Own(&self.stage);
             work.pipeline(shades, &[whole(COLOUR)], (Some(tests), multisample))
         };
-        let first: Vec<RenderPipeline> = apart(samples)
-            .into_iter()
-            .map(|samples| drawn(nearer, samples))
+        let apart = apart(samples);
+        let first: Vec<RenderPipeline> = apart
+            .iter()
+            .map(|&samples| drawn(nearer, samples))
             .collect::<Result<_, _>>()?;
+        let some = *apart.first().ok_or(Error::TooMany)?;
+        let masked = [target(COLOUR, None, ColourMask::NONE)];
+        let laid = work.pipeline(Shades::Nothing, &masked, (Some(nearer), some))?;
         let second = drawn(counted, every(samples))?;
         let last = drawn(behind, every(samples))?;
-        let first: Vec<Layer<'_>> = first.iter().zip(layers(NEARER, LAYER)).collect();
+        let first: Vec<Layer<'_>> = first.iter().zip(layers(LAID, LAYER)).collect();
         let [ground, _] = grounds(Component::Float).map(Load::Clear);
         let kept = (Load::Keep, Load::Keep);
         let mut commands = work.context.command_buffer();
@@ -507,7 +514,7 @@ impl<'w> Tester<'w> {
                 Load::Keep,
                 (cleared(0.5, 0), Load::Keep),
                 part(samples),
-                &[(&second, NEARER..BEHIND)],
+                &[(&laid, LAID..NEARER), (&second, NEARER..BEHIND)],
             ),
             (Load::Keep, kept, everywhere(), &[(&last, BEHIND..TESTED)]),
         ] {

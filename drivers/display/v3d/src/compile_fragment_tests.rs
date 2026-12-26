@@ -94,7 +94,7 @@ OpFunctionEnd
 const fn writing(pixel: Pixel) -> FragmentSetting {
     FragmentSetting {
         targets: [Some(pixel), None, None, None],
-        spare: Pixel::Words(1),
+        halves: false,
         multisample: false,
         points: false,
         alpha_to_coverage: false,
@@ -882,7 +882,8 @@ fn each_target_is_written_as_its_pipeline_has_it() {
 }
 
 /// Outputs of targets a pipeline does not draw into are dropped, with all
-/// only they needed; a program left writing nothing writes its depth.
+/// only they needed; a program left writing nothing leaves its tests to the
+/// hardware as any does, and gives the tile the pixel its pipeline masks.
 #[test]
 fn a_program_computes_only_what_its_targets_take() {
     let one = FragmentSetting {
@@ -891,20 +892,23 @@ fn a_program_computes_only_what_its_targets_take() {
     };
     let program = compiled(&targets(), &one);
     assert!(form(&program).varyings.is_empty(), "its colour is constant");
-    let none = FragmentSetting {
-        targets: [None; 4],
-        ..WORDS
-    };
-    let program = compiled(&targets(), &none);
-    assert_eq!(form(&program).tests, Tests::Late { own: false });
-    let written = shaded(&program, &quads());
-    assert_eq!(written.depth, Some(None));
-    assert_eq!(written.colours, [None, None, None, None]);
-    assert_eq!(
-        program.code.len(),
-        6,
-        "two switches and the tile's one write"
-    );
+    for halves in [false, true] {
+        let none = FragmentSetting {
+            targets: [None; 4],
+            halves,
+            ..WORDS
+        };
+        let program = compiled(&targets(), &none);
+        assert_eq!(form(&program).tests, Tests::Early);
+        let written = shaded(&program, &quads());
+        assert_eq!(written.depth, None);
+        masked(&written, halves);
+        assert_eq!(
+            program.code.len(),
+            6,
+            "two switches and the tile's one write"
+        );
+    }
 }
 
 /// A fragment's own depth is held to the range every depth is, a number no
@@ -1099,19 +1103,16 @@ OpStore %colour %f1",
         assert_eq!(form(&program).tests, Tests::Late { own: false });
     }
     // Tested first, a stage leaves its depth to the hardware whatever the
-    // tests write, and one writing no colour gives the tile a spare one.
+    // tests write, and one writing no colour gives the tile one it masks.
     let early = "OpExecutionMode %main EarlyFragmentTests";
     let mut batch = quads();
     batch.coverage = [0; N];
     batch.coverage[2] = 1;
-    for (spare, halves) in [
-        (Pixel::Words(1), false),
-        (Pixel::Halves { four: false }, true),
-    ] {
+    for halves in [false, true] {
         for tests_write in [true, false] {
             let none = FragmentSetting {
                 targets: [None; 4],
-                spare,
+                halves,
                 tests_write,
                 ..one
             };
@@ -1121,12 +1122,59 @@ OpStore %colour %f1",
             assert_eq!(held[0], [9, 3, 9]);
             assert_eq!(shaded.coverage, batch.coverage);
             assert_eq!(shaded.depth, None);
-            let nothing = Some(crate::model::WrittenColour {
-                halves,
-                by_sample: false,
-                words: vec![[0; N]],
-            });
-            assert_eq!(shaded.colours, [nothing, None, None, None]);
+            masked(&shaded, halves);
+        }
+    }
+}
+
+/// Hold `shaded` to what a program with no colour to write gives the tile: a
+/// pixel of the first target alone, as its halves or as a word, whatever it is.
+fn masked(shaded: &Shaded, halves: bool) {
+    let [Some(first), None, None, None] = &shaded.colours else {
+        panic!("{:?}", shaded.colours);
+    };
+    assert_eq!(
+        (first.halves, first.by_sample, first.words.len()),
+        (halves, false, 1)
+    );
+}
+
+/// A stage of no colour is tested as one of a colour is: by the depth its
+/// program writes only where it drops what its tests write or gives a depth of
+/// its own.
+#[test]
+fn a_stage_of_no_colour_is_tested_as_one_of_a_colour_is() {
+    let deep = Stage {
+        interface: "%depth %colour",
+        modes: "OpExecutionMode %main DepthReplacing",
+        decorations: "OpDecorate %depth BuiltIn FragDepth
+OpDecorate %colour Location 0",
+        decls: "%depth = OpVariable %of Output
+%colour = OpVariable %of Output",
+        body: "OpStore %depth %f1
+OpStore %colour %f1",
+        ..Stage::default()
+    };
+    let one = writing(Pixel::Words(1));
+    let none = FragmentSetting {
+        targets: [None; 4],
+        ..one
+    };
+    let dropped = Tests::Late { own: false };
+    for (stage, tests_write, tests) in [
+        (targets(), true, Tests::Early),
+        (targets(), false, Tests::Early),
+        (discarding(""), true, dropped),
+        (discarding(""), false, Tests::Early),
+        (deep.text(), true, Tests::Late { own: true }),
+    ] {
+        for setting in [one, none] {
+            let setting = FragmentSetting {
+                tests_write,
+                ..setting
+            };
+            let program = compiled(&stage, &setting);
+            assert_eq!(form(&program).tests, tests, "{setting:?}");
         }
     }
 }

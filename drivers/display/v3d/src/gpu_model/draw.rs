@@ -929,20 +929,28 @@ impl Shaded<'_> {
         tile: &mut Tile,
         (mut quad, when): (Quad, Tested),
     ) -> Option<Quad> {
+        if quad.cover == [0; 4] {
+            return None;
+        }
+        if when != Tested::First {
+            return Some(quad);
+        }
         let samples = tile.samples();
         let fixed = &self.drawn.fixed;
         let setup = &self.setups[quad.setup];
-        if when == Tested::First {
-            for lane in QUAD_LANES {
-                let cover = quad.cover[lane as usize];
-                let pixel = (lane_pixel(quad.corner, lane), cover, setup.back);
-                let passed = tile.test(state, &fixed.tests, pixel, |sample| {
-                    setup.depth(&quad.piece, quad.at(lane, samples, sample))
-                });
-                quad.cover[lane as usize] = fixed.covered(samples, passed);
-            }
+        for lane in QUAD_LANES {
+            let cover = quad.cover[lane as usize];
+            let pixel = (lane_pixel(quad.corner, lane), cover, setup.back);
+            let passed = tile.test(state, &fixed.tests, pixel, |sample| {
+                setup.depth(&quad.piece, quad.at(lane, samples, sample))
+            });
+            quad.cover[lane as usize] = fixed.covered(samples, passed);
         }
-        (quad.cover != [0; 4]).then_some(quad)
+        if quad.cover == [0; 4] {
+            state.counts.spared += 1;
+            return None;
+        }
+        Some(quad)
     }
 
     /// Run the fragment stage over `quads`, then test what of them nothing

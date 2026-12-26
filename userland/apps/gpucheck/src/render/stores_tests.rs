@@ -96,7 +96,7 @@ fn words(scene: &Scene, runs: Runs) -> Vec<u32> {
             for (&(x, y), &(covers, passing)) in &reached {
                 let quad = (x / 2, y / 2);
                 let runs = match (by, runs) {
-                    (By::Colour(_) | By::Marking, _) => false,
+                    (By::Laid | By::Colour(_) | By::Marking, _) => false,
                     (By::Storing, _) | (By::First, Runs::Untested) => covers != 0,
                     (By::First, Runs::Asked) => passing != 0,
                     (By::First, Runs::Started { quads, tile }) => {

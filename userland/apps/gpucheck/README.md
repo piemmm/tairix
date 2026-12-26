@@ -28,11 +28,12 @@ holds and back; what a fragment stage does beside writing a colour, a picture to
 each thing; every level of a chain drawn into, and a target as wide or tall as
 every device draws; depths compared, stencils tested and written, and colours
 blended every way there is, through viewports of every kind, and depths drawn
-with no fragment stage; every shape corners make, drawn by indices of either
-width and from none, lines of several widths, and triangles cut where they reach
-behind the eye or past what is seen; vertices of every format the device reads,
-sixty-four numbers passed between stages and programs holding more than their
-registers; textures sampled by a fragment stage every way a sampler reads one;
+with no fragment stage, alone and under colour; every shape corners make, drawn
+by indices of either width and from none, lines of several widths, and triangles
+cut where they reach behind the eye or past what is seen; vertices of every
+format the device reads, sixty-four numbers passed between stages and programs
+holding more than their registers; textures sampled by a fragment stage every way
+a sampler reads one;
 what fragments store, and what a stage asking for its tests first stores over
 everything that may hide it; and a draw from a record naming its first instance,
 which a device stating no first instances must answer by losing its context —

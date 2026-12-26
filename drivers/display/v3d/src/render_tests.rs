@@ -582,17 +582,16 @@ fn a_draw_is_tested_first_where_its_stage_asks_and_a_test_may_tell() {
     }
 }
 
-/// A stage given no colour to write is given a pixel of its first target's
-/// form, or of what a frame of no targets holds in its place.
+/// A stage given no colour to write is given a pixel as its first target is
+/// held, or as what a frame of no targets holds in its place, to be masked.
 #[test]
 fn a_stage_of_no_colour_has_a_pixel_of_its_first_target_s_to_write() {
-    let (halves, word) = (Pixel::Halves { four: false }, Pixel::Words(1));
-    for (formats, spare) in [
-        (&[][..], word),
-        (&[Format::Rgba8Unorm], halves),
-        (&[Format::Rg11B10Float, Format::R32Uint], halves),
-        (&[Format::Rgba32Float], word),
-        (&[Format::R8Uint, Format::Rgba8Unorm], word),
+    for (formats, halves) in [
+        (&[][..], false),
+        (&[Format::Rgba8Unorm], true),
+        (&[Format::Rg11B10Float, Format::R32Uint], true),
+        (&[Format::Rgba32Float], false),
+        (&[Format::R8Uint, Format::Rgba8Unorm], false),
     ] {
         let mut described = plain();
         for &format in formats {
@@ -600,21 +599,14 @@ fn a_stage_of_no_colour_has_a_pixel_of_its_first_target_s_to_write() {
             described.targets.try_push(masked).expect("room");
         }
         let setting = setting_of(&described).expect("rendered");
-        assert_eq!(
-            (setting.targets, setting.spare),
-            ([None; 4], spare),
-            "{formats:?}"
-        );
-        let mut writes = setting.tile_accesses(Tests::First);
-        assert_eq!(
-            writes.next(),
-            Some(TileAccess::Colour {
-                target: 0,
-                pixel: spare,
-                by_sample: false
-            })
-        );
-        assert_eq!(writes.next(), None);
+        assert_eq!(setting.targets, [None; 4], "{formats:?}");
+        let masks = |packet: &Packet| matches!(packet, Packet::ColourMasks(masks) if *masks == ColourMasks([ColourMask::NONE; 4]));
+        assert!(packed(&described, &loading(Vec::new())).iter().any(masks));
+        for tests in [Tests::Early, Tests::First] {
+            let mut writes = setting.tile_accesses(tests);
+            let written = (writes.next(), writes.next());
+            assert_eq!(written, (Some(TileAccess::Masked { halves }), None));
+        }
     }
 }
 

@@ -4,9 +4,9 @@
 //! made once it has run or before. And a stage asking for its tests first is
 //! run over none of what hides it: a depth its pass loads, another program's
 //! drawn after or none; one drawn just before it, by a program a device may
-//! test first too or by one that stores, so writes its own; its own draw's; or a
-//! stencil; over whole quads, parts of them or some of a pixel's samples, and
-//! beside no colour.
+//! test first too, by none, or by one that stores, so writes its own; its own
+//! draw's; or a stencil; over whole quads, parts of them or some of a pixel's
+//! samples, and beside a colour it masks or none.
 //!
 //! A fragment sets a bit of its own, so one a device runs twice leaves the same,
 //! and so does any that tests as it is asked.
@@ -46,14 +46,17 @@ pub(super) const STORED: &str = "the words fragments store";
 const LOADED: &str = "the words stored over depths loaded";
 const FOLLOWED: &str = "the words stored over depths loaded, another program's after";
 const DRAWN: &str = "the words stored over depths just drawn";
+const LAID: &str = "the words stored over depths laid alone";
 const WRITTEN: &str = "the words stored over depths a program wrote";
 const OWN: &str = "the words stored over a draw's own depths";
 const MARKED: &str = "the words stored over stencils";
 const PARTED: &str = "the words stored in parts of quads";
 const SAMPLED: &str = "the words stored by some of four samples";
 const COLOURLESS: &str = "the words stored beside no colour";
-pub(super) const PICTURES: [&str; 11] = [
-    STORING, STORED, LOADED, FOLLOWED, DRAWN, WRITTEN, OWN, MARKED, PARTED, SAMPLED, COLOURLESS,
+const MASKED: &str = "the words stored beside a colour masked";
+pub(super) const PICTURES: [&str; 13] = [
+    STORING, STORED, LOADED, FOLLOWED, DRAWN, LAID, WRITTEN, OWN, MARKED, PARTED, SAMPLED,
+    COLOURLESS, MASKED,
 ];
 
 /// Which of its fragments a stage leaves out, and when it does what: every other
@@ -292,6 +295,8 @@ fn banded(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
 /// What a step of a scene draws by.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum By {
+    /// No fragment stage, beside the colour.
+    Laid,
     /// A stage writing its colour alone, into these samples of each pixel.
     Colour(u32),
     /// The same, marking each pixel's stencil and nothing of its depth.
@@ -302,14 +307,24 @@ pub(super) enum By {
     First,
 }
 
+/// What a scene's steps have beside them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Beside {
+    /// A colour, written by every stage there is.
+    Colour,
+    /// One every pipeline masks whole.
+    Masked,
+    /// No colour.
+    Nothing,
+}
+
 /// What hides some of what a stage tested first stores in, and all that draws
 /// it.
 pub(super) struct Scene {
     pub(super) name: &'static str,
     /// The samples each of its pixels holds.
     pub(super) samples: u32,
-    /// Whether its steps have a colour beside them.
-    pub(super) coloured: bool,
+    pub(super) beside: Beside,
     pub(super) instances: Vec<Instance>,
     /// What each of its passes draws in turn, the first over nothing and each
     /// after it over what the last left.
@@ -348,7 +363,7 @@ const fn all(layer: u32) -> Range<u32> {
 }
 
 /// Every scene.
-pub(super) fn scenes() -> [Scene; 9] {
+pub(super) fn scenes() -> [Scene; 11] {
     // What hides some places and lies behind the rest, what each is stored in
     // by, and what stores in all of them whatever hides them.
     let hiding = |layer: u32, past: f32| {
@@ -381,11 +396,15 @@ pub(super) fn scenes() -> [Scene; 9] {
     let scene = |name, instances, passes| Scene {
         name,
         samples: 1,
-        coloured: true,
+        beside: Beside::Colour,
         instances,
         passes,
     };
     let two = |past| hiding(0, past).chain(stored()).collect::<Vec<_>>();
+    let uncoloured = |name, beside| Scene {
+        beside,
+        ..scene(name, two(0.0), by_turns(&[(By::First, 0), (By::First, 1)]))
+    };
     let loaded = vec![(every_sample, all(0))];
     [
         scene(
@@ -403,6 +422,7 @@ pub(super) fn scenes() -> [Scene; 9] {
             two(0.0),
             by_turns(&[(every_sample, 0), (By::First, 1)]),
         ),
+        scene(LAID, two(0.0), by_turns(&[(By::Laid, 0), (By::First, 1)])),
         scene(
             WRITTEN,
             two(0.0),
@@ -441,14 +461,8 @@ pub(super) fn scenes() -> [Scene; 9] {
                 ]),
             )
         },
-        Scene {
-            coloured: false,
-            ..scene(
-                COLOURLESS,
-                two(0.0),
-                by_turns(&[(By::First, 0), (By::First, 1)]),
-            )
-        },
+        uncoloured(COLOURLESS, Beside::Nothing),
+        uncoloured(MASKED, Beside::Masked),
     ]
 }
 
@@ -456,9 +470,9 @@ pub(super) fn scenes() -> [Scene; 9] {
 struct Shading {
     /// One writing its colour alone.
     painting: ShaderModule,
-    /// Those that store, tested once they have run and before, beside a colour.
+    /// Those that store, tested once they have run and before, and show it.
     storing: [ShaderModule; 2],
-    /// One tested before it runs, beside none.
+    /// One tested before it runs, that writes no colour.
     colourless: ShaderModule,
 }
 
@@ -494,7 +508,8 @@ impl Scene {
             }
         };
         work.states(DEPTH_STENCIL, of(FormatFeatures::DEPTH_STENCIL))
-            && (!self.coloured || work.states(MEASURED, of(FormatFeatures::COLOR_ATTACHMENT)))
+            && (self.beside == Beside::Nothing
+                || work.states(MEASURED, of(FormatFeatures::COLOR_ATTACHMENT)))
     }
 
     /// What a step drawing `by` something is tested by.
@@ -519,19 +534,25 @@ impl Scene {
         (shading, cells): (&Shading, &Cells),
         by: By,
     ) -> Result<RenderPipeline, Error> {
-        let (stage, stores) = match by {
-            By::Colour(_) | By::Marking => (&shading.painting, false),
-            By::Storing => (&shading.storing[0], true),
-            By::First if self.coloured => (&shading.storing[1], true),
-            By::First => (&shading.colourless, true),
+        let (shades, stores) = match by {
+            By::Laid => (Shades::Nothing, false),
+            By::Colour(_) | By::Marking => (Shades::Own(&shading.painting), false),
+            By::Storing => (Shades::Own(&shading.storing[0]), true),
+            By::First if self.beside == Beside::Colour => (Shades::Own(&shading.storing[1]), true),
+            By::First => (Shades::Own(&shading.colourless), true),
         };
-        let targets: &[ColourTarget] = if self.coloured {
-            &[whole(MEASURED)]
+        let written = if by == By::Laid || self.beside == Beside::Masked {
+            target(MEASURED, None, ColourMask::NONE)
         } else {
+            whole(MEASURED)
+        };
+        let targets: &[ColourTarget] = if self.beside == Beside::Nothing {
             &[]
+        } else {
+            &[written]
         };
         work.varied(&Fixed {
-            shades: Shades::Own(stage),
+            shades,
             layout: stores.then_some(&cells.layout),
             depth_stencil: Some(self.tests(by)),
             multisample: match by {
@@ -562,10 +583,10 @@ impl Scene {
         };
         let instances = work.hold(self.instances.iter().copied())?;
         let bound = work.bound(&instances);
-        let shown = if self.coloured {
-            Some(work.target(MEASURED, self.samples)?)
-        } else {
+        let shown = if self.beside == Beside::Nothing {
             None
+        } else {
+            Some(work.target(MEASURED, self.samples)?)
         };
         let depth = square(
             work.context,

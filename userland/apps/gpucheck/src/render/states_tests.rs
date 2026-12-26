@@ -138,6 +138,7 @@ fn by_rules(scene: &Scene) -> Canvas {
                 if !within(across, view.x, view.width)
                     || !within(down, view.y, view.height)
                     || !(0.0..=1.0).contains(&deep)
+                    || matches!(step.painted, Painted::Cut) && (x + y) % 2 != 0
                 {
                     continue;
                 }
@@ -395,7 +396,103 @@ fn what_a_depth_and_a_stencil_begin_as_is_told() {
             told += 1;
         }
     }
-    assert_eq!(told, 2, "a depth and a stencil");
+    assert_eq!(told, 3, "two depths and a stencil");
+}
+
+/// The scenes of the depth passes.
+fn depth_passes() -> impl Iterator<Item = Scene> {
+    let scenes = scenes().into_iter();
+    scenes.filter(|scene| PICTURES[8..].contains(&scene.name))
+}
+
+#[test]
+fn a_depth_pass_misread_is_told() {
+    let lays = |step: &Step| matches!(step.painted, Painted::Nothing | Painted::Cut);
+    let compare = |step: &Step| step.tests.as_ref().expect("tested").depth_compare;
+    let mut seen = 0;
+    for scene in depth_passes() {
+        let what = scene.name;
+        let right = by_rules(&scene).colour;
+        let tells = |misread: &dyn Fn(&mut DepthStencilState, bool)| {
+            let wrong = misreading(&scene, |step| {
+                let lays = lays(step);
+                misread(step.tests.as_mut().expect("tested"), lays);
+            });
+            wrong.colour != right
+        };
+        let unlaid = tells(&|tests, lays| tests.depth_write &= !lays);
+        assert!(unlaid, "{what}: no depth laid");
+        let untested = tells(&|tests, lays| {
+            if lays {
+                tests.depth_compare = CompareOp::Always;
+            }
+        });
+        assert!(untested, "{what}: each laid whatever is held");
+        // Nothing drawn again lies before the foremost laid, but where that was
+        // cut out, so what is as deep is all of it that goes its way.
+        let cut = |step: &Step| matches!(step.painted, Painted::Cut);
+        let whole = !scene.steps.iter().any(cut);
+        let alike = match compare(&scene.steps[0]) {
+            CompareOp::Less => (CompareOp::Equal, CompareOp::LessOrEqual),
+            _ => (CompareOp::Equal, CompareOp::GreaterOrEqual),
+        };
+        for swap in swapped(&COMPARES) {
+            let mut colour = scene.steps.iter().filter(|step| !lays(step));
+            if colour.any(|step| compare(step) == swap.0) {
+                let told = tells(&|tests, lays| {
+                    if !lays {
+                        read_as(&mut tests.depth_compare, swap);
+                    }
+                });
+                assert_eq!(told, !(whole && swap == alike), "{what}: {swap:?}");
+            }
+        }
+        // A pixel masked whole landing all the same, in the channels it gives.
+        let landing = misreading(&scene, |step| {
+            if lays(step) {
+                step.painted = Painted::Into(None, ColourMask::RED);
+            }
+        });
+        assert_ne!(landing.colour, right, "{what}: masked");
+        seen += 1;
+    }
+    assert_eq!(seen, 4);
+}
+
+/// A depth pass cut out in part tells what became of a draw's first quads where
+/// a device puts off their tests, as one may over depths a program wrote: each
+/// place of a draw is a quad.
+#[test]
+fn depths_put_off_and_never_laid_are_told() {
+    // As many as such a GPU was seen to put off.
+    const PUT_OFF: u32 = 5;
+    let scene = scene(PICTURES[11]);
+    let right = by_rules(&scene).colour;
+    let put_off = |tests: Option<DepthStencilState>| {
+        let mut wrong = scene.clone();
+        wrong.steps = scene
+            .steps
+            .iter()
+            .flat_map(|step| {
+                let Range { start, end } = step.instances;
+                let first = if matches!(step.painted, Painted::Nothing) {
+                    start + PUT_OFF
+                } else {
+                    start
+                };
+                [(start..first, tests), (first..end, step.tests)].map(|(instances, tests)| Step {
+                    tests,
+                    instances,
+                    ..step.clone()
+                })
+            })
+            .collect();
+        by_rules(&wrong).colour
+    };
+    let how = |depth_write| Some(compared(CompareOp::Always, depth_write));
+    assert_eq!(put_off(Some(compared(CompareOp::Less, true))), right);
+    assert_ne!(put_off(how(false)), right, "their depths dropped");
+    assert_ne!(put_off(how(true)), right, "their depths laid untested");
 }
 
 #[test]

@@ -147,6 +147,7 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     let counts = model.counts();
     assert!(counts.overflows > 0, "a binner never short of memory");
     assert!(counts.early_draws > 0, "no early depth");
+    assert!(counts.spared > 0, "no quad hidden before it is shaded");
     assert!(counts.untested > 0, "no fragments run before their tests");
 }
 

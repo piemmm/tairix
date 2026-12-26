@@ -381,7 +381,7 @@ struct Placed {{
     targets[0] = Some(Pixel::Words(4));
     let fragments = Setting::Fragment(FragmentSetting {
         targets,
-        spare: Pixel::Words(1),
+        halves: false,
         multisample: false,
         points: false,
         alpha_to_coverage: false,
@@ -725,9 +725,8 @@ enum Told {
     /// Its program writes its depth, or would where it draws anything.
     Writes,
     WritesNothingDrawn,
-    /// No fragment stage, so a program writing its depth.
+    /// Either may come first, of no fragment stage or of one writing its colour.
     DepthAlone,
-    /// Either may come first.
     Plain,
     /// It counts, tested first, or with nothing to test.
     CountsFirst,
@@ -788,12 +787,13 @@ fn told<'a>(
 fn a_draw_tested_first_shares_no_frame_with_a_program_writing_depths() {
     use Told::{CountsFirst, CountsUntested, DepthAlone, Plain, Writes, WritesNothingDrawn};
     // How many of its draws each frame draws.
-    let cases: [(&[Told], &[usize]); 9] = [
+    let cases: [(&[Told], &[usize]); 10] = [
         (&[], &[0]),
         (&[Plain, CountsFirst, CountsFirst], &[3]),
         (&[Plain, CountsFirst, Writes, Plain], &[2, 2]),
         (&[Writes, Plain, CountsFirst], &[2, 1]),
-        (&[DepthAlone, CountsFirst], &[1, 1]),
+        (&[DepthAlone, CountsFirst], &[2]),
+        (&[DepthAlone, Writes, DepthAlone, CountsFirst], &[3, 1]),
         (
             &[Writes, CountsFirst, CountsFirst, Writes, CountsFirst],
             &[1, 2, 1, 1],
@@ -921,24 +921,82 @@ fn a_stage_tested_first_stores_nothing_of_what_a_program_s_depths_hide() {
 
 /// Fragments the GPU runs before it tests them, as it may those drawn after a
 /// program's own depths, leave what they would tested first where nothing they
-/// do tells.
+/// do tells: their depths too, of a draw writing no colour.
 #[test]
 fn a_draw_run_before_its_tests_leaves_the_same() {
     let targets = [replacing(Format::Rgba8Unorm)];
-    let deep = [0.25f32, 0.5].map(|deep| [deep.to_bits()]);
-    let (rig, _) = agrees("tested once it has run", || Scene {
-        depth_stencil: Some(Format::Depth32Float),
-        ..one_pass(
-            [70, 40],
-            (&BYTES, &NO_BYTES),
-            [Told::Writes, Told::Plain]
-                .into_iter()
-                .zip(&deep)
-                .map(|(draw, deep)| told(draw, (deep, 1), (&targets, &[])))
-                .collect(),
-        )
-    });
-    assert!(rig.model.counts().untested > 0, "the model runs none so");
+    let deep = [0.5f32, 0.25, 0.75, 0.375].map(|deep| [deep.to_bits()]);
+    for draws in [
+        [Told::Writes, Told::Plain, Told::Plain, Told::Plain],
+        [
+            Told::Writes,
+            Told::DepthAlone,
+            Told::DepthAlone,
+            Told::DepthAlone,
+        ],
+    ] {
+        let what = format!("{draws:?}");
+        let (rig, _) = agrees(&what, || Scene {
+            depth_stencil: Some(Format::Depth32Float),
+            ..one_pass(
+                [70, 40],
+                (&BYTES, &NO_BYTES),
+                draws
+                    .iter()
+                    .zip(&deep)
+                    .map(|(&draw, deep)| told(draw, (deep, 1), (&targets, &[])))
+                    .collect(),
+            )
+        });
+        let counts = rig.model.counts();
+        assert!(counts.untested > 0, "{what}: the model runs none so");
+        assert_eq!(counts.spared, 0, "{what}: none is tested first");
+    }
+}
+
+/// Of the draws over a depth pass, only what shows is shaded, and of its own no
+/// more than nothing before it hides: beside a colour it masks, or none.
+#[test]
+fn a_depth_pass_spares_the_draws_over_it_what_it_hides() {
+    /// The quads of each draw, which covers every pixel.
+    const QUADS: u32 = 35 * 20;
+    let extent = [70, 40];
+    let format = Format::Depth32Float;
+    let masked = [ColourTarget {
+        write_mask: ColourMask::NONE,
+        ..replacing(Format::Rgba8Unorm)
+    }];
+    let written = [replacing(Format::Rgba8Unorm)];
+    let deep = [0.75f32, 0.5, 0.25].map(|deep| [deep.to_bits()]);
+    let draw = |deep, fragment, targets, (compare, write)| SceneDraw {
+        push: deep,
+        targets,
+        depth_stencil: Some(tested(format, compare, write)),
+        ..draw_of(wgsl(ALL_DEEP), fragment, extent)
+    };
+    let laid = |deep| draw(deep, None, &masked, (CompareOp::Less, true));
+    let shown = |deep| draw(deep, Some(wgsl(PLAIN)), &written, (CompareOp::Equal, false));
+    for (order, hidden) in [([0, 1, 2], 2), ([2, 1, 0], 4), ([1, 2, 0], 3)] {
+        let (rig, _) = agrees("a depth pass", || Scene {
+            depth_stencil: Some(format),
+            ..one_pass(
+                extent,
+                (&BYTES, &NO_BYTES),
+                order
+                    .iter()
+                    .map(|&at| laid(&deep[at]))
+                    .chain(deep.iter().map(|deep| shown(deep)))
+                    .collect(),
+            )
+        });
+        let counts = rig.model.counts();
+        assert_eq!(counts.spared, hidden * QUADS, "{order:?}");
+        assert_eq!(counts.untested, 0, "{order:?}: each tested first");
+        assert_eq!(
+            counts.early_draws, 6,
+            "{order:?}: by the early depth buffer"
+        );
+    }
 }
 
 /// A stage tested first that writes no colour, into a target it masks or into

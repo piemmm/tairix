@@ -52,8 +52,12 @@ const FRAGMENT_MULTISAMPLE: u8 = 1;
 const FRAGMENT_POINTS: u8 = 1 << 1;
 const FRAGMENT_ALPHA_TO_COVERAGE: u8 = 1 << 2;
 const FRAGMENT_TESTS_WRITE: u8 = 1 << 3;
-const FRAGMENT_FLAGS: u8 =
-    FRAGMENT_MULTISAMPLE | FRAGMENT_POINTS | FRAGMENT_ALPHA_TO_COVERAGE | FRAGMENT_TESTS_WRITE;
+const FRAGMENT_HALVES: u8 = 1 << 4;
+const FRAGMENT_FLAGS: u8 = FRAGMENT_MULTISAMPLE
+    | FRAGMENT_POINTS
+    | FRAGMENT_ALPHA_TO_COVERAGE
+    | FRAGMENT_TESTS_WRITE
+    | FRAGMENT_HALVES;
 
 /// Each thing a fragment program writes of a target, by its code in a
 /// setting.
@@ -343,7 +347,7 @@ pub(super) fn put_setting(w: &mut Writer<Refusable>, setting: &Setting) {
         }
         Setting::Fragment(FragmentSetting {
             targets,
-            spare,
+            halves,
             multisample,
             points,
             alpha_to_coverage,
@@ -353,11 +357,11 @@ pub(super) fn put_setting(w: &mut Writer<Refusable>, setting: &Setting) {
             w.u8(flag(*multisample, FRAGMENT_MULTISAMPLE)
                 | flag(*points, FRAGMENT_POINTS)
                 | flag(*alpha_to_coverage, FRAGMENT_ALPHA_TO_COVERAGE)
-                | flag(*tests_write, FRAGMENT_TESTS_WRITE));
+                | flag(*tests_write, FRAGMENT_TESTS_WRITE)
+                | flag(*halves, FRAGMENT_HALVES));
             for pixel in targets {
                 put_pixel(w, *pixel);
             }
-            put_pixel(w, Some(*spare));
         }
     }
 }
@@ -457,12 +461,9 @@ pub(super) fn take_setting(r: &mut Reader<'_>) -> Result<Setting, Untaken> {
             for pixel in &mut targets {
                 *pixel = take_pixel(r)?;
             }
-            let spare = take_pixel(r)?
-                .filter(|pixel| !matches!(pixel, Pixel::Blended(_)))
-                .ok_or(WireError::Malformed)?;
             Setting::Fragment(FragmentSetting {
                 targets,
-                spare,
+                halves: how & FRAGMENT_HALVES != 0,
                 multisample: how & FRAGMENT_MULTISAMPLE != 0,
                 points: how & FRAGMENT_POINTS != 0,
                 alpha_to_coverage: how & FRAGMENT_ALPHA_TO_COVERAGE != 0,

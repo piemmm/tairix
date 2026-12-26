@@ -521,10 +521,10 @@ pub struct FragmentSetting {
     /// What it writes of a pixel of each colour target; `None` of one it
     /// leaves as it is.
     pub targets: [Option<Pixel>; MAX_TARGETS],
-    /// What a program leaving all of them writes of the first, which its
-    /// pipeline masks whole, where its depth is not its own to write either: a
-    /// fragment must write something of the tile. It blends nothing.
-    pub spare: Pixel,
+    /// Whether the first's pixels are written as half floats, not as words:
+    /// as one its pipeline masks is, where a program leaves every target as it
+    /// is and its depth to the hardware.
+    pub halves: bool,
     /// Whether a pixel holds four samples.
     pub multisample: bool,
     /// Whether it draws points, each fragment's place on whose square the
@@ -637,6 +637,12 @@ pub enum TileAccess {
         /// Whether each sample's in turn, not one value for all of them.
         by_sample: bool,
     },
+    /// A pixel of the first colour target, which its pipeline masks whole, so
+    /// of any value: a fragment must write something of the tile.
+    Masked {
+        /// Whether as half floats, not a word.
+        halves: bool,
+    },
 }
 
 /// The configuration byte the tile buffer's first access takes where none is
@@ -681,6 +687,8 @@ impl TileAccess {
                 pixel,
                 by_sample,
             } => Self::colour(target, pixel, by_sample),
+            Self::Masked { halves: true } => Self::colour(0, Pixel::Halves { four: false }, false),
+            Self::Masked { halves: false } => Self::colour(0, Pixel::Words(1), false),
         }
     }
 
@@ -698,7 +706,8 @@ impl TileAccess {
     }
 
     /// The access the byte `config` opens, a read where `reads`; `None` for one
-    /// no program of the driver's opens an access by.
+    /// no program of the driver's opens an access by. Nothing of the byte says
+    /// that a colour is masked.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn of(config: u8, reads: bool) -> Option<Self> {
@@ -725,7 +734,7 @@ impl TileAccess {
 
     /// The values each of its instructions moves: one a word, or two as
     /// halves of one. A blended pixel's are halves of one before they are
-    /// written, and a read's as they come.
+    /// written, a read's as they come, and a masked pixel's whatever they are.
     #[must_use]
     pub const fn part_words(self) -> u8 {
         match self {
@@ -733,7 +742,7 @@ impl TileAccess {
                 pixel: Pixel::Halves { .. },
                 ..
             } => 2,
-            Self::Colour { .. } | Self::Depth { .. } | Self::Read { .. } => 1,
+            Self::Colour { .. } | Self::Depth { .. } | Self::Read { .. } | Self::Masked { .. } => 1,
         }
     }
 
@@ -741,7 +750,7 @@ impl TileAccess {
     #[must_use]
     pub const fn parts(self) -> u8 {
         let (parts, by_sample) = match self {
-            Self::Depth { .. } => (1, false),
+            Self::Depth { .. } | Self::Masked { .. } => (1, false),
             Self::Read { by_sample, .. } => (2, by_sample),
             Self::Colour {
                 pixel, by_sample, ..
@@ -767,12 +776,6 @@ impl Tests {
 }
 
 impl FragmentSetting {
-    /// Whether it writes any colour.
-    #[must_use]
-    pub fn writes_colour(&self) -> bool {
-        self.targets.iter().any(Option::is_some)
-    }
-
     /// Whether it reads back what the tile holds of any.
     #[must_use]
     pub fn reads_tile(&self) -> bool {
@@ -794,11 +797,9 @@ impl FragmentSetting {
             Tests::Early | Tests::First => None,
             Tests::Late { own } => Some(TileAccess::Depth { own }),
         };
-        let nothing = depth.is_none() && !self.writes_colour();
-        let spare = nothing.then_some(TileAccess::Colour {
-            target: 0,
-            pixel: self.spare,
-            by_sample: false,
+        let nothing = depth.is_none() && self.targets.iter().all(Option::is_none);
+        let masked = nothing.then_some(TileAccess::Masked {
+            halves: self.halves,
         });
         let colours = targets().filter_map(move |(target, pixel)| {
             let pixel = pixel?;
@@ -808,7 +809,7 @@ impl FragmentSetting {
                 by_sample: by_sample && matches!(pixel, Pixel::Blended(_)),
             })
         });
-        reads.chain(depth).chain(colours).chain(spare)
+        reads.chain(depth).chain(colours).chain(masked)
     }
 }
 

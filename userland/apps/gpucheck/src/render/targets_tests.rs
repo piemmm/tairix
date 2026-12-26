@@ -155,13 +155,14 @@ fn averaging(format: Format) -> Canvas {
     canvas
 }
 
-/// A target whose draws a depth of `format` tests, by the rules.
-fn testing(format: Format, samples: u32) -> Canvas {
+/// A target whose draws a depth of `format` tests, by the rules, or where
+/// those laid alone go unlaid.
+fn testing(format: Format, samples: u32, lays: bool) -> Canvas {
     let mut canvas = Canvas::new(samples, kept(COLOUR, cleared(grounds(Component::Float)[0])));
     let mut depths = Canvas::new(samples, [1.0, 0.0, 0.0, 0.0]);
     let stencilled = format.aspects().contains(Aspects::STENCIL);
     let mut layer = |layer: core::ops::Range<u32>, mask: u32| {
-        if layer.start == NEARER {
+        if layer.start == LAID {
             for pixel in every_pixel(SIDE).filter(|&pixel| inside(part(samples), pixel)) {
                 for sample in 0..samples as usize {
                     depths.at(pixel, sample)[0] = 0.5;
@@ -178,7 +179,8 @@ fn testing(format: Format, samples: u32) -> Canvas {
                 let tests = depths.at(pixel, sample);
                 assert!((depth - tests[0]).abs() > 0.01, "too near to call");
                 let shown = match at {
-                    NEARER..BEHIND if !inside(part(samples), pixel) => false,
+                    LAID..NEARER if !lays => false,
+                    LAID..BEHIND if !inside(part(samples), pixel) => false,
                     BEHIND..TESTED => {
                         depth > tests[0]
                             && (!stencilled || tests[1].to_bits() == f32::from(COUNTED).to_bits())
@@ -191,7 +193,7 @@ fn testing(format: Format, samples: u32) -> Canvas {
                         tests[1] += 1.0;
                     }
                 }
-                if shown {
+                if shown && !(LAID..NEARER).contains(&at) {
                     kept(COLOUR, colour)
                 } else {
                     held
@@ -199,9 +201,10 @@ fn testing(format: Format, samples: u32) -> Canvas {
             });
         }
     };
-    for (mask, each) in first(samples).zip(layers(NEARER, LAYER)) {
+    for (mask, each) in first(samples).zip(layers(LAID, LAYER)) {
         layer(each, mask);
     }
+    layer(LAID..NEARER, first(samples).next().expect("a layer"));
     layer(NEARER..BEHIND, u32::MAX);
     layer(BEHIND..TESTED, u32::MAX);
     canvas
@@ -236,7 +239,12 @@ fn each_format_is_left_as_vulkan_defines() {
             Subject::Drawn(format, samples) => (drawing(format, samples), format),
             Subject::Blended(format, samples) => (blending(format, samples, None), format),
             Subject::Averaged(format) => (averaging(format), format),
-            Subject::Tested(format, samples) => (testing(format, samples), COLOUR),
+            Subject::Tested(format, samples) => {
+                let unlaid = testing(format, samples, false).held;
+                let laid = testing(format, samples, true);
+                assert_ne!(unlaid, laid.held, "{}: none laid alone", picture.of);
+                (laid, COLOUR)
+            }
             _ => panic!("{}", picture.of),
         };
         hold(picture, canvas.bytes(format));

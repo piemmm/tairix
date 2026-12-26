@@ -72,12 +72,7 @@ pub(super) fn form(
         });
     let tests = if early && tells {
         Tests::First
-    } else if tells
-        || own
-        || (setting.multisample && reads(Fixed::SampleMask))
-        // A fragment must write something of the tile.
-        || !setting.writes_colour()
-    {
+    } else if tells || own || (setting.multisample && reads(Fixed::SampleMask)) {
         Tests::Late { own }
     } else {
         Tests::Early
@@ -448,7 +443,7 @@ impl Sel<'_> {
             let mut values = ArrayVec::new();
             match access {
                 TileAccess::Read { .. } => continue,
-                TileAccess::Depth { own: false } => {}
+                TileAccess::Depth { own: false } | TileAccess::Masked { .. } => {}
                 TileAccess::Depth { own: true } => {
                     let depth = self.left_fixed(Fixed::FragDepth)?;
                     let depth = *depth.first().ok_or(Refusal::Malformed)?;
@@ -538,8 +533,9 @@ impl Sel<'_> {
     fn tile_write(&mut self, write: TileAccess, values: &[Src]) -> Result<(), Refusal> {
         let mut opening = opening(write);
         if values.is_empty() {
-            // The primitive's own depth, whatever is written: what takes no
-            // operand leaves the thread's end free to come with it.
+            // Whatever is written, the tile takes the primitive's own depth or
+            // masks it: what takes no operand leaves the thread's end free to
+            // come with it.
             let tile = Some(Loc::Magic(Magic::Tlbu));
             return self.emit(MInst {
                 uniform: opening,
