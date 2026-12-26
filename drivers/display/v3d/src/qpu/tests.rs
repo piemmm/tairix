@@ -12,8 +12,8 @@ use super::field::{
 use super::op::Operation;
 use super::{
     AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
-    MulOp, Mux, Pack, Push, ReadB, Refusal, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
-    Unit, Unpack, Update,
+    MulOp, Mux, Pack, Push, ReadB, Refusal, Reg, Rotation, Signals, Slot, SmallImm, Target,
+    UniformTarget, Unit, Unpack, Update,
 };
 
 /// Mesa's V3D 4.2 disassembler vectors (`src/broadcom/qpu/tests/qpu_disasm.c`,
@@ -513,6 +513,89 @@ fn the_small_immediates_are_the_v3d_table() {
     assert_eq!(SmallImm::new(SmallImm::COUNT), None);
     for value in expected {
         assert_eq!(SmallImm::of_value(value).map(SmallImm::value), Some(value));
+    }
+}
+
+/// Each rotation the second read address holds under `rot`, by the lanes it
+/// moves a value up as `py-videocore6` packs them: from 1 to 15 as itself, down
+/// by so many as 32 less, and by `r5` as none. None is by sixteen or read from a
+/// word past them, and one shows after its signal.
+#[test]
+fn a_rotation_is_the_second_read_address_under_its_signal() {
+    let moved = Slot {
+        op: MulOp::Mov,
+        dest: Some(Dest::Magic(Magic::R1)),
+        pack: Pack::None,
+        a: Some(Input::from(Mux::R0)),
+        b: None,
+    };
+    let rotating = |raddr_b| {
+        Instruction::Alu(Alu {
+            add: Slot::<AddOp>::NOP,
+            mul: moved,
+            raddr_a: Reg::default(),
+            raddr_b,
+            signals: Signals::ROT,
+            cond: CondField::default(),
+        })
+    };
+    let by = |code: u8| Rotation::new(code).map(|rotation| rotating(ReadB::Rotate(rotation)));
+    let base = by(1).and_then(|one| one.encode().ok()).expect("encodes");
+    for code in 0..Reg::COUNT {
+        let word = with(base, RADDR_B, code.into());
+        let lanes = match code {
+            0 => Some(None),
+            1..=15 => Some(Some(code)),
+            17..=31 => Some(Some(code - 16)),
+            _ => None,
+        };
+        assert_eq!(Rotation::new(code).map(Rotation::lanes), lanes, "{code}");
+        assert_eq!(
+            Instruction::decode(word),
+            by(code).ok_or(Refusal::Rotation),
+            "{code}"
+        );
+        if let Some(instruction) = holds_round_trip(word) {
+            let shown = lanes.flatten().map_or("r5".into(), |up| up.to_string());
+            let text = instruction.to_string();
+            assert!(text.contains("; mov r1, r0"), "{text}");
+            assert!(text.ends_with(&std::format!("; rot.{shown}")), "{text}");
+        }
+    }
+    for up in 0..=Reg::COUNT {
+        let one = Rotation::up(up);
+        assert_eq!(
+            one.and_then(Rotation::lanes),
+            (1..=15).contains(&up).then_some(up)
+        );
+    }
+}
+
+/// A rotation goes with its signal alone, and no operand reads where it lies.
+#[test]
+fn a_rotation_without_its_signal_or_beside_an_operand_of_mux_b_is_refused() {
+    let moved = |mux| Slot {
+        op: MulOp::Mov,
+        dest: Some(Dest::Magic(Magic::R1)),
+        pack: Pack::None,
+        a: Some(Input::from(mux)),
+        b: None,
+    };
+    let three = ReadB::Rotate(Rotation::up(3).expect("in range"));
+    for (mux, raddr_b, signals) in [
+        (Mux::R0, three, Signals::NONE),
+        (Mux::R0, ReadB::default(), Signals::ROT),
+        (Mux::B, three, Signals::ROT),
+    ] {
+        let model = Instruction::Alu(Alu {
+            add: Slot::<AddOp>::NOP,
+            mul: moved(mux),
+            raddr_a: Reg::default(),
+            raddr_b,
+            signals,
+            cond: CondField::default(),
+        });
+        assert_eq!(model.encode(), Err(Refusal::Rotation), "{model:?}");
     }
 }
 

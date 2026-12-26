@@ -2,9 +2,9 @@
 //! reader of a client's module.
 //!
 //! Each round generates a random module of a stage (`tairix_fuzzseed::shader`,
-//! the V3D's part of it: no subgroup operations, and barriers only where
-//! every invocation reaches them), compiles it, admits it, and runs it on the
-//! QPU model over random inputs — a dispatch, a square of vertices, or the
+//! the V3D's part of it: barriers only where every invocation reaches them),
+//! compiles it, admits it, and runs it on the QPU model over random inputs,
+//! whatever a lane given none holds — a dispatch, a square of vertices, or the
 //! quads of a triangle over a square of pixels, some of each covered; then
 //! mutates its words and does the same with whichever mutants the validator
 //! admits. The invariants are:
@@ -54,7 +54,7 @@ const MUTANTS_PER_ROUND: u32 = 12;
 
 /// What the V3D runs of the generator's modules.
 const V3D: Profile = Profile {
-    subgroups: false,
+    subgroups: true,
     nested_barriers: false,
     floats: true,
     shared_writes: true,
@@ -107,11 +107,13 @@ const SENTINEL: u32 = 0xa5a5_a5a5;
 /// A thread's instructions before it is held to have run away.
 const STEPS: u64 = 1 << 22;
 
-/// The model's memory and the dispatch a round runs its programs over.
+/// The model's memory and the dispatch a round runs its programs over, and what
+/// a lane given nothing holds.
 struct Inputs {
     memory: Vec<u32>,
     push: [u32; 4],
     groups: u32,
+    leftover: u32,
 }
 
 impl Inputs {
@@ -134,6 +136,7 @@ impl Inputs {
             memory,
             push,
             groups: 1 + rng.next_u32() % MOST_GROUPS,
+            leftover: rng.next_u32(),
         }
     }
 }
@@ -268,6 +271,24 @@ fn is_covered((x, y): (u32, u32)) -> bool {
     x + y <= HYPOTENUSE
 }
 
+/// The pixels along each side of the blocks the software device shades a
+/// triangle's quads by.
+const BLOCK: u32 = 8;
+
+/// The quads of the square it covers any of, by the pixel at each one's corner,
+/// in the order the software device shades them: so four in a row are a
+/// subgroup of its as they are a batch.
+fn covered_quads() -> Vec<(u32, u32)> {
+    let corners = |from: u32, side: u32, step: usize| {
+        let along = move || (from..from + side).step_by(step);
+        along().flat_map(move |y| along().map(move |x| (x, y)))
+    };
+    corners(0, SIDE, BLOCK as usize)
+        .flat_map(|(x, y)| corners(0, BLOCK, 2).map(move |(across, down)| (x + across, y + down)))
+        .filter(|&corner| is_covered(corner))
+        .collect()
+}
+
 /// The unsigned integer every fragment is given flat, and what the float it
 /// is given beside it is.
 const TINT: u32 = 0x00c0_ffee;
@@ -305,14 +326,12 @@ fn ran(
         }
         (Setting::Fragment(_), Form::Fragment(form)) => {
             drawn.resize((SIDE * SIDE) as usize, None);
-            for batch in 0..SIDE * SIDE / LANES {
+            for batch in covered_quads().chunks(lanes / 4) {
+                // A batch of fewer quads has none past them.
                 let pixels: [(u32, u32); LANES as usize] = std::array::from_fn(|lane| {
+                    let (x, y) = batch.get(lane / 4).copied().unwrap_or((SIDE, SIDE));
                     let lane = u32::try_from(lane).expect("small");
-                    let (quad, across) = (batch * 4 + lane / 4, SIDE / 2);
-                    (
-                        quad % across * 2 + lane % 2,
-                        quad / across * 2 + lane / 2 % 2,
-                    )
+                    (x + lane % 2, y + lane / 2 % 2)
                 });
                 let shaded = run_fragments(
                     program,
@@ -411,6 +430,7 @@ fn check(program: &Program, setting: &Setting, inputs: &Inputs, generated: bool)
         attributes,
         zeros: ZEROS_AT,
         steps: STEPS,
+        leftover: inputs.leftover,
         ..Supply::default()
     };
     let mut memory = Memory {

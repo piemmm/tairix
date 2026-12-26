@@ -14,7 +14,7 @@ use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::narrow::HIGH_HALF;
-use super::select::{FlagA, Held, Sel};
+use super::select::{FlagA, Held, Runs, Sel};
 use super::{imm, push, Refusal, Unsupported};
 use crate::program::{index_bits, invocations, Axis, Uniform, LANES, SLOT_BYTES};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
@@ -216,8 +216,7 @@ impl Sel<'_> {
         if !self.quads {
             return Ok(());
         }
-        let covered = self.coverage()?;
-        self.update(Op::Mul(MulOp::Mov), covered, None, Update::AndNz)
+        self.covers_nothing(Push::None, Update::AndNz)
     }
 
     /// The configuration of a regular access every lane that computes makes.
@@ -1395,15 +1394,13 @@ impl Sel<'_> {
                     let four = Src::Imm(imm(4)?);
                     push(&mut values, self.add(AddOp::Shr, index, four)?)?;
                 }
-                Builtin::SubgroupLocalInvocationId => {
-                    push(&mut values, self.add0(AddOp::Eidx)?)?;
-                }
+                Builtin::SubgroupLocalInvocationId => push(&mut values, self.subgroup_place()?)?,
                 Builtin::SubgroupEqMask
                 | Builtin::SubgroupGeMask
                 | Builtin::SubgroupGtMask
                 | Builtin::SubgroupLeMask
                 | Builtin::SubgroupLtMask => {
-                    let lane = self.add0(AddOp::Eidx)?;
+                    let lane = self.subgroup_place()?;
                     let one = Src::Imm(imm(1)?);
                     let bit = self.add(AddOp::Shl, one, lane)?;
                     let below = self.add(AddOp::Sub, bit, one)?;
@@ -1428,8 +1425,7 @@ impl Sel<'_> {
                     }
                 }
                 Builtin::HelperInvocation => {
-                    let covered = self.coverage()?;
-                    self.zero_test(covered)?;
+                    self.covers_nothing(Push::Z, Update::None)?;
                     push(
                         &mut values,
                         self.pick(Src::Imm(imm(1)?), Src::Imm(imm(0)?))?,
@@ -1444,6 +1440,18 @@ impl Sel<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Each lane's place in its subgroup: its own, but where a batch holds
+    /// several workgroups each less than one, its invocation's index.
+    fn subgroup_place(&mut self) -> Result<Src, Refusal> {
+        let shared = matches!(self.runs, Runs::Compute(form)
+            if form.packing().is_some_and(|packing| packing.groups() > 1));
+        if shared {
+            self.local_index()
+        } else {
+            self.add0(AddOp::Eidx)
+        }
     }
 
     /// `value` written where every lane holds it before its blocks run.

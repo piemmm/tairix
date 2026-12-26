@@ -13,9 +13,14 @@
 //! that tells each pair apart.
 //!
 //! An instruction displays in the notation of Mesa's V3D disassembler, but
-//! that every signal shows, `ucb` and `rot` among them; opcode 187 with both
-//! muxes 2 is `iid`, which Mesa's decoder shows as V3D 3.3's `vdwwt`; and
-//! magic address 44 is `tmuhscm`, which Mesa misspells.
+//! that every signal shows, `ucb` and `rot` among them, a rotation with how far;
+//! opcode 187 with both muxes 2 is `iid`, which Mesa's decoder shows as V3D
+//! 3.3's `vdwwt`; and magic address 44 is `tmuhscm`, which Mesa misspells.
+//!
+//! What `rot` and `r5rep` do is Idein's reading, as `py-videocore6` (MIT) tests
+//! it and `qmkl6` (BSD-3-Clause) leans on it on a Pi 4: Mesa's compiler emits
+//! neither. That a rotation takes some lanes of what the instruction before
+//! wrote as they were is a Pi 4's own answer to `gpucheck`.
 
 mod alu;
 mod branch;
@@ -31,7 +36,9 @@ pub use alu::{Alu, Slot};
 pub use branch::{Branch, BranchCond, MsfIgnore, Target, UniformTarget};
 pub use flags::{Cond, CondField, Flags, Push, Signals, Update};
 pub use op::{AddOp, MulOp};
-pub use operand::{Dest, Input, Magic, Mux, Pack, ReadB, Reg, SmallImm, Unpack, ACCUMULATORS};
+pub use operand::{
+    Dest, Input, Magic, Mux, Pack, ReadB, Reg, Rotation, SmallImm, Unpack, ACCUMULATORS,
+};
 
 use field::{BRANCH_SIG, BRANCH_SIG_VALUE, OP_MUL};
 
@@ -114,6 +121,9 @@ pub enum Refusal {
     Flags,
     /// A small-immediate index past the ones the V3D defines.
     SmallImmediate,
+    /// A rotation no reference shows the V3D taking, one without its signal or
+    /// the reverse, or an operand read where a rotation's amount lies.
+    Rotation,
     /// A field the instruction does not read holding other than zero.
     Unread,
     /// A branch condition the V3D does not define.

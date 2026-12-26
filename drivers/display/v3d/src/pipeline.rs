@@ -25,9 +25,9 @@ use crate::image::ViewWords;
 use crate::info::LINE_BYTES;
 use crate::platform::{Carve, Platform};
 use crate::program::{
-    invocations, Axis, Binding, Program, ProgramWord, Record, RecordKind, Setting, Threads,
-    Uniform, MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES, PREFETCH_BYTES, RECORD_BYTES,
-    STREAM_PREFETCH_BYTES, THREAD_SLOTS,
+    Axis, Binding, Program, ProgramWord, Record, RecordKind, Setting, Threads, Uniform,
+    MAX_SCRATCH_BYTES, MAX_WORKGROUP_BYTES, PREFETCH_BYTES, RECORD_BYTES, STREAM_PREFETCH_BYTES,
+    THREAD_SLOTS,
 };
 use crate::service::{self, CompileFailure, Request};
 use crate::texture::{sampler_word, texture_word, StateWords, STATE_WORDS};
@@ -180,8 +180,7 @@ impl Laid {
         qpus: u32,
     ) -> Result<Self, Error> {
         let form = program.compute().ok_or(Error::Malformed)?;
-        let size = invocations(form.workgroup_size).ok_or(Error::Malformed)?;
-        let packing = Packing::of(size).ok_or(Error::Malformed)?;
+        let packing = form.packing().ok_or(Error::Malformed)?;
         let workgroup_slots = packing.slots(form.workgroup_bytes);
         let workgroups = u64::from(workgroup_slots.unwrap_or(0)) * u64::from(form.workgroup_bytes);
         let parts = Parts::of(program, workgroups, push_bytes, qpus).shifted(at);

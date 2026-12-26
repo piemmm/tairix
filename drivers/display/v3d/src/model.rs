@@ -15,7 +15,9 @@
 //! word no program expects. An SFU result read before it lands is read once
 //! it does, as the QPU stalls for it. Floats are IEEE singles rounded to
 //! nearest; the SFU's functions are correctly rounded, which the hardware's
-//! are not. The TMU's lookups are `tmu`'s.
+//! are not. The TMU's lookups are `tmu`'s. How values cross lanes is Idein's
+//! reading of the 4.2 (`qpu`). Every lane of a thread runs each instruction,
+//! started or not; what the hardware gives, it gives those started alone.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -28,8 +30,8 @@ use tairix_util::mathf;
 use crate::csd::{Packing, Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT, RESIDENT_SUPERGROUPS};
 use crate::image::ViewWords;
 use crate::program::{
-    index_bits, invocations, Program, ProgramWord, Threads, Uniform, ViewportTerm, LANES,
-    MAX_INSTRUCTIONS, PAYLOAD, RECORD_BYTES, THREAD_SLOTS,
+    index_bits, Program, ProgramWord, Threads, Uniform, ViewportTerm, LANES, MAX_INSTRUCTIONS,
+    PAYLOAD, RECORD_BYTES, THREAD_SLOTS,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Input, Instruction, Magic, MsfIgnore,
@@ -97,6 +99,9 @@ pub enum Fault {
     Varying(usize),
     /// A lane told to cover a sample it did not.
     Coverage(usize),
+    /// An accumulator rotated by the instruction after one wrote it: a Pi 4
+    /// takes some lanes of it as they were.
+    Rotated(usize),
     /// The tile buffer reached before the last segment or under a
     /// configuration no program of the driver's gives it, written by some
     /// lanes alone, or read once written or of what it does not hold; or a
@@ -130,6 +135,7 @@ impl Fault {
             | Self::Vpm(ip)
             | Self::Varying(ip)
             | Self::Coverage(ip)
+            | Self::Rotated(ip)
             | Self::Tile(ip)
             | Self::Bounds(ip) => Some(ip),
             Self::Runaway | Self::Workgroup => None,
@@ -205,7 +211,8 @@ impl Reach for Memory {
     }
 
     fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()> {
-        for (at, byte) in (address..).zip(out) {
+        for (k, byte) in (0u32..).zip(out) {
+            let at = address.checked_add(k)?;
             let word = self.word(at & !3)?;
             *byte = word.to_le_bytes()[(at & 3) as usize];
         }
@@ -213,7 +220,8 @@ impl Reach for Memory {
     }
 
     fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Option<()> {
-        for (at, &byte) in (address..).zip(bytes) {
+        for (k, &byte) in (0u32..).zip(bytes) {
+            let at = address.checked_add(k)?;
             let word = self.word(at & !3)?;
             let mut held = word.to_le_bytes();
             held[(at & 3) as usize] = byte;
@@ -305,9 +313,22 @@ pub struct Supply {
     /// operand picks: an estimate as coarse as the hardware's may be. Zero is
     /// exact.
     pub sfu_skew: u32,
+    /// What a lane holds wherever the hardware gives it nothing, one never
+    /// started among them, as its slot's last thread may have left it: a number
+    /// no program should make anything of, where zero.
+    pub leftover: u32,
 }
 
 impl Supply {
+    /// [`Self::leftover`], where one is named.
+    const fn leftover(&self) -> u32 {
+        if self.leftover == 0 {
+            UNGIVEN
+        } else {
+            self.leftover
+        }
+    }
+
     /// `uniform`'s value in the job whose first workgroup's ids are `bases`.
     fn uniform(&self, uniform: Uniform, program: &Program, bases: [u32; 3]) -> Option<u32> {
         let descriptor = |binding: u32, element: u32| {
@@ -430,6 +451,8 @@ struct Thread {
     last_thrsw_at: Option<usize>,
     ended: Option<u32>,
     late: Vec<Late>,
+    /// The step each accumulator was last written at.
+    written: [Option<u64>; ACCUMULATORS],
     tmu: Pending,
     out: VecDeque<Lanes>,
     rtop: Lanes,
@@ -638,6 +661,11 @@ fn is_sfu(op: AddOp) -> bool {
     )
 }
 
+/// Whether a write to `dest` gives several lanes what one of them does.
+const fn replicates(dest: Dest) -> bool {
+    matches!(dest, Dest::Magic(Magic::R5 | Magic::R5rep))
+}
+
 impl Thread {
     fn new(registers: u8, coverage: [u8; N], tidx: u32, single: bool) -> Self {
         Self {
@@ -659,6 +687,7 @@ impl Thread {
             last_thrsw_at: None,
             ended: None,
             late: Vec::new(),
+            written: [None; ACCUMULATORS],
             tmu: Pending::default(),
             out: VecDeque::new(),
             rtop: [0; N],
@@ -689,16 +718,10 @@ impl Thread {
                     }
                     *self.rf.get(r).ok_or(Fault::Partition(ip))?
                 }
+                ReadB::Rotate(_) => return Err(Fault::Unmodelled(ip)),
             },
             mux => {
-                let k = match mux {
-                    Mux::R0 => 0,
-                    Mux::R1 => 1,
-                    Mux::R2 => 2,
-                    Mux::R3 => 3,
-                    Mux::R4 => 4,
-                    _ => 5,
-                };
+                let k = usize::from(mux.accumulator().ok_or(Fault::Unmodelled(ip))?);
                 if !self.acc_set[k] {
                     return Err(Fault::Undefined(ip));
                 }
@@ -711,23 +734,21 @@ impl Thread {
         Ok(values)
     }
 
-    /// What `dest` holds, and whether every lane of it has been written: `None`
-    /// for a magic address that is no accumulator.
-    fn held(&mut self, dest: Dest, ip: usize) -> Result<Option<(&mut Lanes, &mut bool)>, Fault> {
+    /// What `dest` holds as this step writes it, and whether every lane of it has
+    /// been written: `None` for a magic address that is no accumulator.
+    fn writing(&mut self, dest: Dest, ip: usize) -> Result<Option<(&mut Lanes, &mut bool)>, Fault> {
         let k = match dest {
             Dest::Reg(reg) => {
                 let r = usize::from(reg.index());
                 let held = self.rf.get_mut(r).zip(self.rf_set.get_mut(r));
                 return held.map(Some).ok_or(Fault::Partition(ip));
             }
-            Dest::Magic(Magic::R0) => 0,
-            Dest::Magic(Magic::R1) => 1,
-            Dest::Magic(Magic::R2) => 2,
-            Dest::Magic(Magic::R3) => 3,
-            Dest::Magic(Magic::R4) => 4,
-            Dest::Magic(Magic::R5) => 5,
-            Dest::Magic(_) => return Ok(None),
+            Dest::Magic(magic) => match magic.accumulator() {
+                Some(k) => usize::from(k),
+                None => return Ok(None),
+            },
         };
+        self.written[k] = Some(self.steps);
         Ok(Some((&mut self.acc[k], &mut self.acc_set[k])))
     }
 
@@ -738,7 +759,7 @@ impl Thread {
         enable: [bool; N],
         ip: usize,
     ) -> Result<(), Fault> {
-        if let Some((held, set)) = self.held(dest, ip)? {
+        if let Some((held, set)) = self.writing(dest, ip)? {
             // A write some lanes make leaves an unwritten register so.
             *set |= enable == [true; N];
             for lane in (0..N).filter(|&lane| enable[lane]) {
@@ -746,6 +767,40 @@ impl Thread {
             }
         }
         Ok(())
+    }
+
+    /// The multiply ALU's operand `input` rotated as `alu` says: an
+    /// accumulator's lanes, each moved up so many, past the last to the first.
+    fn rotated(&self, input: Input, alu: &Alu, ip: usize) -> Result<Lanes, Fault> {
+        let ReadB::Rotate(rotation) = alu.raddr_b else {
+            return Err(Fault::Unmodelled(ip));
+        };
+        let from = input.mux.accumulator().zip(rotation.lanes());
+        let (k, up) = from.ok_or(Fault::Unmodelled(ip))?;
+        if self.written[usize::from(k)].is_some_and(|at| at + 1 == self.steps) {
+            return Err(Fault::Rotated(ip));
+        }
+        let values = self.read(input, alu, ip)?;
+        Ok(core::array::from_fn(|lane| {
+            values[(lane + N - usize::from(up)) % N]
+        }))
+    }
+
+    /// `values` as the ALUs write them to `r5`: the first lane's of each
+    /// quad, or by `r5rep` of all, in every other. Neither is shown made by
+    /// some lanes alone.
+    fn replicate(
+        &mut self,
+        values: &Lanes,
+        lanes: usize,
+        enable: [bool; N],
+        ip: usize,
+    ) -> Result<(), Fault> {
+        if enable != [true; N] {
+            return Err(Fault::Unmodelled(ip));
+        }
+        let first = core::array::from_fn(|lane| values[lane - lane % lanes]);
+        self.write(Dest::Magic(Magic::R5), first, enable, ip)
     }
 
     /// The singles `values` written as halves into the half of `dest` that
@@ -759,7 +814,10 @@ impl Thread {
         pack: Pack,
         ip: usize,
     ) -> Result<(), Fault> {
-        let (held, _) = self.held(dest, ip)?.ok_or(Fault::Unmodelled(ip))?;
+        if replicates(dest) {
+            return Err(Fault::Unmodelled(ip));
+        }
+        let (held, _) = self.writing(dest, ip)?.ok_or(Fault::Unmodelled(ip))?;
         for lane in (0..N).filter(|&lane| enable[lane]) {
             let value = half(values[lane]);
             held[lane] = match pack {
@@ -815,6 +873,8 @@ struct Machine<'a, M: Reach> {
     /// The most instructions a thread runs.
     steps: u64,
     sfu_skew: u32,
+    /// What a lane holds wherever the hardware gives it nothing.
+    leftover: u32,
 }
 
 impl<'m, M: Reach> Machine<'m, M> {
@@ -833,6 +893,7 @@ impl<'m, M: Reach> Machine<'m, M> {
             single_segment: program.single_segment,
             steps: MAX_STEPS,
             sfu_skew: 0,
+            leftover: UNGIVEN,
         })
     }
 }
@@ -950,7 +1011,7 @@ impl<M: Reach> Machine<'_, M> {
             (_, false) if ty != AccessType::Half => 1,
             _ => return Err(Fault::Unmodelled(ip)),
         };
-        let mut results = alloc::vec![[UNGIVEN; N]; words_back];
+        let mut results = alloc::vec![[self.leftover; N]; words_back];
         for lane in 0..N {
             if !lane_on(lane) {
                 continue;
@@ -1042,7 +1103,8 @@ impl<M: Reach> Machine<'_, M> {
     ) -> Result<(), Fault> {
         self.room(thread, ip)?;
         let pending = core::mem::take(&mut thread.tmu);
-        let words = tmu::issue(self.memory, &pending, (issue, s), &thread.covered(), ip)?;
+        let lanes = (&thread.covered(), self.leftover);
+        let words = tmu::issue(self.memory, &pending, (issue, s), lanes, ip)?;
         returned(thread, self.threads, words, ip)
     }
 
@@ -1176,8 +1238,13 @@ impl<M: Reach> Machine<'_, M> {
             }
             add_result = Some((values, carry, a, b));
         }
+        let rotates = alu.signals.contains(Signals::ROT);
+        if rotates && alu.mul.op != MulOp::Mov {
+            return Err(Fault::Unmodelled(ip));
+        }
         if alu.mul.op != MulOp::Nop {
             let a = match alu.mul.a {
+                Some(input) if rotates => thread.rotated(input, alu, ip)?,
                 Some(input) => thread.read(input, alu, ip)?,
                 None => [0; N],
             };
@@ -1330,8 +1397,14 @@ impl<M: Reach> Machine<'_, M> {
             thread.a = a;
             thread.flags_set = true;
         }
-        // Signals.
+        // Signals: what one loads into `r5`, but a uniform by the signal that
+        // names it, no reference shows.
         let signals = alu.signals;
+        if let CondField::SignalDest(dest) = alu.cond {
+            if replicates(dest) {
+                return Err(Fault::Unmodelled(ip));
+            }
+        }
         if signals.contains(Signals::LDUNIF) || signals.contains(Signals::LDUNIFRF) {
             let value = self.next_uniform(thread, ip)?;
             let dest = match alu.cond {
@@ -1388,7 +1461,8 @@ impl<M: Reach> Machine<'_, M> {
             | Signals::WRTMUC
             | Signals::LDVARY
             | Signals::LDTLB
-            | Signals::LDTLBU;
+            | Signals::LDTLBU
+            | Signals::ROT;
         if !known.contains(signals) {
             return Err(Fault::Unmodelled(ip));
         }
@@ -1461,7 +1535,9 @@ impl<M: Reach> Machine<'_, M> {
                 thread.write_tile(values, enable, (Some(config), halves), ip)
             }
             Dest::Magic(Magic::Nop) => Ok(()),
-            Dest::Magic(Magic::R0 | Magic::R1 | Magic::R2 | Magic::R3 | Magic::R4 | Magic::R5)
+            Dest::Magic(Magic::R5) => thread.replicate(&values, 4, enable, ip),
+            Dest::Magic(Magic::R5rep) => thread.replicate(&values, N, enable, ip),
+            Dest::Magic(Magic::R0 | Magic::R1 | Magic::R2 | Magic::R3 | Magic::R4)
             | Dest::Reg(_) => thread.write(dest, values, enable, ip),
             Dest::Magic(_) => Err(Fault::Unmodelled(ip)),
         }
@@ -1480,9 +1556,7 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
         code.push(Instruction::decode(word).map_err(|_| Fault::Decode(ip))?);
     }
     let form = program.compute().ok_or(Fault::Workgroup)?;
-    let packing = invocations(form.workgroup_size)
-        .and_then(Packing::of)
-        .ok_or(Fault::Workgroup)?;
+    let packing = form.packing().ok_or(Fault::Workgroup)?;
     if supply.workgroups.contains(&0) {
         return Ok(());
     }
@@ -1508,6 +1582,7 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
                 steps => steps,
             },
             sfu_skew: supply.sfu_skew,
+            leftover: supply.leftover(),
         };
         run_batches(&mut machine, packing, slab.counts)?;
     }
@@ -1584,7 +1659,7 @@ fn run_batches<M: Reach>(
             left -= u64::from(held);
             for batch in 0..(held * size).div_ceil(LANES) {
                 let mut started = [0; N];
-                let mut payload = PAYLOAD.map(|rf| (rf, [UNGIVEN; N]));
+                let mut payload = PAYLOAD.map(|rf| (rf, [machine.leftover; N]));
                 for lane in 0..LANES {
                     let at = batch * LANES + lane;
                     let place = at / size;

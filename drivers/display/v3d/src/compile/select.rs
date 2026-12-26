@@ -23,8 +23,8 @@ use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::place_scratch_base;
 use super::{filled, push, Refusal, Unsupported};
 use crate::program::{
-    Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform, VertexForm,
-    VertexSetting, PAYLOAD,
+    ComputeForm, Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform,
+    VertexForm, VertexSetting, PAYLOAD,
 };
 use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, SmallImm, Update};
 
@@ -38,13 +38,35 @@ pub(super) enum Value {
     Half,
 }
 
+/// Where a temporary must live.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum Kept {
+    /// Wherever there is room.
+    #[default]
+    Anywhere,
+    /// The register file: an SFU operation's result, a row of the VPM's, or a
+    /// varying's.
+    File,
+    /// An accumulator but `r5`, as a rotation reads its operand.
+    Rotated,
+    /// `r5`, written through `r5rep`: the first lane's value in every lane.
+    Replicated,
+}
+
+impl Kept {
+    /// Whether it lives in an accumulator from its first write to its last
+    /// read, all of them in one block and no thread switch among them.
+    pub(super) const fn briefly(self) -> bool {
+        matches!(self, Self::Rotated | Self::Replicated)
+    }
+}
+
 /// What the allocator, and what goes over a program before it, need to know of
 /// a temporary.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct TempInfo {
-    /// Its value must live in the register file: an SFU operation's result, a
-    /// row of the VPM's, or a varying's.
-    pub rf_only: bool,
+    /// Where it must live.
+    pub kept: Kept,
     /// The uniform it was loaded from, read again rather than spilled.
     pub remat: Option<Uniform>,
     /// Whether it is never spilled: spilling made it, and spilling it again
@@ -62,7 +84,7 @@ pub(super) struct TempInfo {
 #[derive(Copy, Clone)]
 pub(super) enum Runs<'s> {
     /// A dispatch's invocations.
-    Compute,
+    Compute(&'s ComputeForm),
     /// A draw's vertices.
     Vertex(&'s VertexSetting, VertexForm),
     /// A draw's fragments.
@@ -73,7 +95,7 @@ impl<'s> Runs<'s> {
     /// What a stage of `setting` compiled to run as `form` runs as.
     pub(super) fn of(setting: &'s Setting, form: &'s Form) -> Result<Self, Refusal> {
         match (setting, form) {
-            (Setting::Compute(_), Form::Compute(_)) => Ok(Self::Compute),
+            (Setting::Compute(_), Form::Compute(form)) => Ok(Self::Compute(form)),
             (Setting::Vertex(setting), Form::Vertex(form)) => Ok(Self::Vertex(setting, *form)),
             (Setting::Fragment(setting), Form::Fragment(form)) => Ok(Self::Fragment(setting, form)),
             _ => Err(Refusal::Malformed),
@@ -1115,7 +1137,7 @@ pub(super) fn select(
     }
     let (fragment, quads) = match runs {
         Runs::Fragment(_, form) => (true, form.quads),
-        Runs::Compute | Runs::Vertex(..) => (false, false),
+        Runs::Compute(_) | Runs::Vertex(..) => (false, false),
     };
     Sel {
         shader,
@@ -1230,7 +1252,7 @@ impl Sel<'_> {
     /// and built-ins, and a workgroup's memory zeroed for its invocations.
     fn prologue(&mut self) -> Result<(), Refusal> {
         let varyings = match self.runs {
-            Runs::Compute => {
+            Runs::Compute(_) => {
                 let [first, second] = PAYLOAD;
                 self.payload = Some([self.entered(first)?, self.entered(second)?]);
                 None
@@ -1267,7 +1289,7 @@ impl Sel<'_> {
         self.zero_scratch()?;
         self.give_builtins()?;
         match self.runs {
-            Runs::Compute => {
+            Runs::Compute(_) => {
                 self.place_workgroup()?;
                 self.zero_workgroup()?;
             }
@@ -1645,7 +1667,7 @@ impl Sel<'_> {
     fn epilogue(&mut self) -> Result<(), Refusal> {
         self.divergent = false;
         match self.runs {
-            Runs::Compute => self.enter_last()?,
+            Runs::Compute(_) => self.enter_last()?,
             Runs::Vertex(setting, _) => self.give_vertices(setting)?,
             Runs::Fragment(setting, form) => self.give_fragments(setting, form)?,
         }
@@ -1909,7 +1931,7 @@ impl Sel<'_> {
                     .ok_or(Refusal::Malformed)?;
                 self.image(&image)
             }
-            Inst::Group { .. } => Err(Refusal::Unsupported(Unsupported::Group)),
+            Inst::Group { op, dst, a, b } => self.group(op, dst, a, b),
             Inst::Derivative {
                 op,
                 num,

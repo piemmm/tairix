@@ -20,8 +20,8 @@
 //! goes through beside its programs (`states`), of each shape its corners make
 //! (`shapes`), of what its programs are given and keep (`programs`), of 16-bit
 //! values they are given, pass on and leave (`narrow`), of every level of a chain
-//! drawn into (`levels`), of what fragments sample (`samples`), and of what they
-//! store (`stores`).
+//! drawn into (`levels`), of what fragments sample (`samples`), of what they
+//! store (`stores`), and of what those shaded together compute (`groups`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -47,6 +47,7 @@ use super::{
     buffer, bytes_of, family, family_where, states_uses, submit, Picture, Refusal, Rendered,
 };
 
+mod groups;
 mod levels;
 mod narrow;
 pub(crate) mod picture;
@@ -1045,6 +1046,7 @@ pub(crate) fn named() -> impl Iterator<Item = &'static str> {
         .chain(levels::PICTURES)
         .chain(samples::PICTURES)
         .chain(stores::PICTURES)
+        .chain(groups::PICTURES)
 }
 
 /// A part of the pictures: what it is called, and what draws it, adding each to
@@ -1055,7 +1057,7 @@ type Part = (
 );
 
 /// Each part, in the order the work draws them.
-const PARTS: [Part; 10] = [
+const PARTS: [Part; 11] = [
     ("the wide pictures", wide::pictures),
     ("the targets' pictures", targets::pictures),
     ("the stages' pictures", stages::pictures),
@@ -1066,6 +1068,7 @@ const PARTS: [Part; 10] = [
     ("the levels' pictures", levels::pictures),
     ("the samples' pictures", samples::pictures),
     ("the stores' pictures", stores::pictures),
+    ("the groups' pictures", groups::pictures),
 ];
 
 /// The pictures `parts` leave on `device`, reached as `queues` says, and each

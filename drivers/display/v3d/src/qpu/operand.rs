@@ -80,6 +80,15 @@ impl Mux {
     pub(super) fn of(code: u8) -> Self {
         Self::ALL[usize::from(code & 7)]
     }
+
+    /// The accumulator it reads, by its number, where it reads one.
+    #[must_use]
+    pub const fn accumulator(self) -> Option<u8> {
+        match self {
+            Self::R0 | Self::R1 | Self::R2 | Self::R3 | Self::R4 | Self::R5 => Some(self.code()),
+            Self::A | Self::B => None,
+        }
+    }
 }
 
 /// How an operand's 32 bits are read.
@@ -223,7 +232,7 @@ pub enum Magic {
     R3 = 3,
     /// Accumulator `r4`.
     R4 = 4,
-    /// Accumulator `r5`.
+    /// Accumulator `r5`, every lane of a quad the value of its first.
     R5 = 5,
     /// Nowhere: the result is dropped.
     Nop = 6,
@@ -294,7 +303,7 @@ pub enum Magic {
     Tmuhsf = 45,
     /// The TMU register Mesa names `tmuhslod`.
     Tmuhslod = 46,
-    /// `r5`, the value replicated across the QPU's lanes.
+    /// `r5`, every lane of it the value of the first.
     R5rep = 55,
 }
 
@@ -325,6 +334,17 @@ impl Magic {
                 | Self::Tmuhsf
                 | Self::Tmuhslod
         )
+    }
+
+    /// The accumulator a write to it writes, by its number, where it writes
+    /// one.
+    #[must_use]
+    pub const fn accumulator(self) -> Option<u8> {
+        match self {
+            Self::R0 | Self::R1 | Self::R2 | Self::R3 | Self::R4 | Self::R5 => Some(self.code()),
+            Self::R5rep => Self::R5.accumulator(),
+            _ => None,
+        }
     }
 
     /// Every magic address.
@@ -471,6 +491,58 @@ impl SmallImm {
     }
 }
 
+/// How far up the lanes `rot` moves each value the multiply ALU reads: by so
+/// many from 1 to 15, by as many down, or by what `r5` holds. No reference
+/// shows a rotation by none or by sixteen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Rotation(u8);
+
+impl Rotation {
+    /// By what `r5` holds.
+    pub const BY_R5: Self = Self(0);
+
+    /// The codes there are: the small immediates' of the integers from -16.
+    const CODES: u8 = 32;
+
+    /// The rotation the second read address holding `code` asks for, if there
+    /// is one.
+    #[must_use]
+    pub const fn new(code: u8) -> Option<Self> {
+        if code < Self::CODES && code != Self::CODES / 2 {
+            Some(Self(code))
+        } else {
+            None
+        }
+    }
+
+    /// The rotation up by `lanes`, from 1 to 15.
+    #[must_use]
+    pub const fn up(lanes: u8) -> Option<Self> {
+        if lanes == 0 || lanes >= Self::CODES / 2 {
+            None
+        } else {
+            Some(Self(lanes))
+        }
+    }
+
+    /// The code the second read address holds.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self.0
+    }
+
+    /// The lanes each value moves up, past the last to the first: `None` by
+    /// what `r5` holds.
+    #[must_use]
+    pub const fn lanes(self) -> Option<u8> {
+        if self.0 == Self::BY_R5.0 {
+            None
+        } else {
+            Some(self.0 % (Self::CODES / 2))
+        }
+    }
+}
+
 /// What the second read address holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ReadB {
@@ -478,6 +550,9 @@ pub enum ReadB {
     Reg(Reg),
     /// A small immediate, which a signal puts in its place.
     Imm(SmallImm),
+    /// How far the multiply ALU's operands are rotated, which `rot` puts in
+    /// its place: no operand reads it.
+    Rotate(Rotation),
 }
 
 impl Default for ReadB {

@@ -77,9 +77,8 @@ and push constants; and render passes of one sample a pixel or four, up to
 four colour targets with a depth and stencil. It draws no lines wider than 32
 pixels and no depth clamped, takes no second colour or logic operation, runs
 no fragment stage once a sample, stores nothing from a vertex stage, and
-blends no 32-bit float. Subgroup operations are refused by name until GP9.10
-brings them; 64-bit arithmetic always. QEMU has no V3D, so the driver runs only
-on the Pi; its tests run it against the model.
+blends no 32-bit float. It refuses 64-bit arithmetic by name. QEMU has no V3D,
+so the driver runs only on the Pi; its tests run it against the model.
 
 ## Required capabilities
 

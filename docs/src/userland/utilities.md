@@ -1378,6 +1378,13 @@ colour clear:
   depth its pass loads, one drawn just before by a program writing its own or
   not, or by none, its own draw's, or a stencil — over whole quads, parts of them
   and some of a pixel's four samples, and beside a colour it masks or none.
+- **Subgroups.** What the vertices a device shades together, and the fragments,
+  compute together. Which those are is the device's, so each is asked only what
+  is so of any it might be shaded with, and shows a bit for each thing that was:
+  that as many are folded as voted, each once, that the one elected is the
+  first, that every one is its own draw's, and that a lane beside a primitive
+  answers nought. And the fragment each subgroup elects adds what it makes to
+  its draw's totals, which are then of every pixel covered, however they fell.
 - **Limits.** A record naming its first instance, which a device stating no
   first instances must answer by losing that context, and a fill dispatched
   indirectly with counts one past the device's own, which must lose its
@@ -1387,21 +1394,27 @@ colour clear:
   the builder into kernels of families — numbers, 16-bit integers and halves,
   and where a kernel finds and leaves them, structure, more values held at once
   than a small GPU's registers hold, atomics, barriers across many workgroups at
-  once, subgroups, images, and a draw's fragment stage — whose inputs are words
-  of their buffer, never constants, so a device computes each instruction rather
-  than folding it. Each word a kernel leaves is held to the software device's
-  within what Vulkan states its instruction to (`tairix_gpucheck::Held`: bit for
-  bit, units in the last place, or an absolute error), and every input is one
-  whose answer the seam defines alike on every device: no tie a rounding
-  direction decides, no NaN or subnormal, no index out of range. Two families,
-  of words and of 16-bit integers, ask for what SPIR-V or Vulkan leaves open and
-  the seam does not: a division by nought, a remainder of negatives, a shift
-  past its width; and the images' asks an image's size either side of its
-  levels. A host test holds the corpus to `admitted_body_ops` and
-  `admitted_glsl`, so an instruction the validator comes to admit fails the
-  build until the corpus runs it.
+  once, images, and a draw's fragment stage — whose inputs are words of their
+  buffer, never constants, so a device computes each instruction rather than
+  folding it. Every subgroup instruction is asked by workgroups of 1, 5, 16, 24
+  and 64 over a value each invocation has its own of, by all of them and by some
+  round a branch, and a scan and a broadcast by fewer at each turn of a loop.
+  Each word a kernel leaves is held to the software device's within what Vulkan
+  states its instruction to (`tairix_gpucheck::Held`: bit for bit, units in the
+  last place, or an absolute error), and every input is one whose answer the
+  seam defines alike on every device: no tie a rounding direction decides, no
+  NaN or subnormal, no index out of range. Two families, of words and of 16-bit
+  integers, ask for what SPIR-V or Vulkan leaves open and the seam does not: a
+  division by nought, a remainder of negatives, a shift past its width; and the
+  images' asks an image's size either side of its levels. A host test holds the
+  corpus to `admitted_body_ops` and `admitted_glsl`, so an instruction the
+  validator comes to admit fails the build until the corpus runs it.
 
 Every value the work reads is exact or held so on any conforming device.
+
+A GPU that runs subgroup operations is held to a software device whose
+subgroups are as wide as its own, since what they answer depends on that; one
+run of it serves every GPU as wide.
 
 For each GPU it prints a line of agreement — naming each step and corpus family
 the device was not held to (`tairix_gpucheck::agreement`), so a run shows what
@@ -1419,7 +1432,8 @@ named by what it is of (`tairix_gpucheck::Subject`), with how many of its texels
 differ, the columns and rows they lie in, the first and which of its samples, or
 a byte of the draw naming its first instance; a different answer to that draw; a
 different answer to the dispatch past the counts; or a corpus word past what it
-is held to, named by family and instruction (`plans/GPU.md` GP11.2, GP5.4–GP5.6,
+is held to, named by family and instruction, with how many of the family's words
+are and every other instruction they answer (`plans/GPU.md` GP11.2, GP5.4–GP5.6,
 GP8).
 
 A device is held to what it states. One stating less than the image or render

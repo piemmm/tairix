@@ -109,6 +109,8 @@ impl Alu {
         match (input.mux, self.raddr_b) {
             (Mux::A, _) => write!(line, "rf{}", self.raddr_a.index())?,
             (Mux::B, ReadB::Reg(reg)) => write!(line, "rf{}", reg.index())?,
+            // No word holds an operand read there: a model may.
+            (Mux::B, ReadB::Rotate(_)) => line.write_char('?')?,
             (Mux::B, ReadB::Imm(imm)) => {
                 let value = imm.value().cast_signed();
                 if (-16..=15).contains(&value) {
@@ -135,6 +137,12 @@ impl Alu {
             write!(line, "; {name}")?;
             if let (true, CondField::SignalDest(dest)) = (signal.writes(), self.cond) {
                 write!(line, ".{}", DestName(dest))?;
+            }
+            if let (Signals::ROT, ReadB::Rotate(rotation)) = (signal, self.raddr_b) {
+                match rotation.lanes() {
+                    Some(lanes) => write!(line, ".{lanes}")?,
+                    None => line.write_str(".r5")?,
+                }
             }
         }
         Ok(())

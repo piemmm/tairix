@@ -1,10 +1,8 @@
 //! Each format's texels as the software device fetches them: the bits they
 //! hold, decoded.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use tairix_abi::time::MonotonicClock;
 use tairix_gpu::{Aspects, ClearValue, Format};
 use tairix_spirv::Component;
 use tairix_util::mathf::single;
@@ -12,17 +10,9 @@ use tairix_util::mathf::single;
 use super::{channel_value, depth, key, texels, CHANNELS, TEXELS};
 use crate::Images;
 
-struct Still;
-
-impl MonotonicClock for Still {
-    fn now_ns(&self) -> u64 {
-        0
-    }
-}
-
 /// What the software device's image work answered.
 fn images() -> Images {
-    let device = crate::reference(Arc::new(Still)).expect("a software device");
+    let device = crate::tests::software();
     crate::work(&device)
         .expect("the work ran")
         .images

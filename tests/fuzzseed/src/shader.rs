@@ -62,7 +62,7 @@ pub enum Stage {
     reason = "six independent forms a module may use, each on or off"
 )]
 pub struct Profile {
-    /// Subgroup operations.
+    /// Subgroup operations: every other module.
     pub subgroups: bool,
     /// Barriers inside selections and loops, where a divergent one leaves
     /// SPIR-V's behaviour undefined.
@@ -1102,56 +1102,124 @@ impl Generator<'_> {
         }
     }
 
+    /// What a subgroup's running lanes compute together: which of them is the
+    /// first, what they vote or cast, a lane's value given the rest, or a fold
+    /// of them.
     fn subgroup(&mut self) {
-        let rest = match self.rng.below(7) {
-            0 => format!(
-                "OpGroupNonUniformIAdd %uint %subgroup {} {}",
-                self.rng.pick(&["Reduce", "InclusiveScan", "ExclusiveScan"]),
-                self.some(Kind::Uint)
-            ),
-            1 => format!(
-                "OpGroupNonUniformUMax %uint %subgroup Reduce {}",
-                self.some(Kind::Uint)
-            ),
-            2 => format!(
-                "OpGroupNonUniformBroadcastFirst %uint %subgroup {}",
-                self.some(Kind::Uint)
-            ),
-            3 => format!(
-                "OpGroupNonUniformBroadcast %uint %subgroup {} %c3",
-                self.some(Kind::Uint)
-            ),
-            4 => {
-                let ballot = self.fresh("ballot");
-                let held = self.some(Kind::Bool);
-                self.line(&format!(
-                    "{ballot} = OpGroupNonUniformBallot %v4uint %subgroup {held}"
-                ));
-                format!("OpGroupNonUniformBallotBitCount %uint %subgroup Reduce {ballot}")
+        match self.rng.below(8) {
+            0 => {
+                let elected = "OpGroupNonUniformElect %bool %subgroup";
+                self.define(Kind::Bool, elected);
             }
-            5 => {
-                let vote = self.fresh("vote");
+            1 => {
+                let vote = *self.rng.pick(&["All", "Any"]);
                 let held = self.some(Kind::Bool);
-                let op = *self
-                    .rng
-                    .pick(&["OpGroupNonUniformAll", "OpGroupNonUniformAny"]);
-                self.line(&format!("{vote} = {op} %bool %subgroup {held}"));
-                format!("OpSelect %uint {vote} %c1 %c0")
+                let voted = format!("OpGroupNonUniform{vote} %bool %subgroup {held}");
+                self.define(Kind::Bool, &voted);
             }
-            _ if !self.profile.floats => format!(
-                "OpGroupNonUniformIAdd %uint %subgroup Reduce {}",
-                self.some(Kind::Uint)
+            2 => {
+                let of = self.shown();
+                let value = self.some(of);
+                let alike = format!("OpGroupNonUniformAllEqual %bool %subgroup {value}");
+                self.define(Kind::Bool, &alike);
+            }
+            3 => {
+                let of = self.shown();
+                let (ty, value) = (of.ty(), self.some(of));
+                let first = format!("OpGroupNonUniformBroadcastFirst {ty} %subgroup {value}");
+                // Lanes that may not run, and one past the narrower subgroups.
+                let named = *self.rng.pick(&["%c0", "%c1", "%c3", "%c4", "%c16"]);
+                let given = if self.rng.below(2) == 0 {
+                    first
+                } else {
+                    format!("OpGroupNonUniformBroadcast {ty} %subgroup {value} {named}")
+                };
+                self.define(of, &given);
+            }
+            4 => self.ballot(),
+            _ => self.fold(),
+        }
+    }
+
+    /// A kind a subgroup's lanes may be shown: any of 32 bits.
+    fn shown(&mut self) -> Kind {
+        let held = [Kind::Uint, Kind::Int, Kind::Bool, Kind::Uvec2];
+        let floats = [Kind::Float, Kind::Vec4];
+        if self.profile.floats && self.rng.below(3) == 0 {
+            *self.rng.pick(&floats)
+        } else {
+            *self.rng.pick(&held)
+        }
+    }
+
+    /// A ballot, of its lanes' votes or of four words of each lane's own, and
+    /// what one reading makes of it.
+    fn ballot(&mut self) {
+        let ballot = self.fresh("ballot");
+        let cast = if self.rng.below(4) == 0 {
+            let words: [String; 4] = core::array::from_fn(|_| self.some(Kind::Uint));
+            format!("OpCompositeConstruct %v4uint {}", words.join(" "))
+        } else {
+            let held = self.some(Kind::Bool);
+            format!("OpGroupNonUniformBallot %v4uint %subgroup {held}")
+        };
+        self.line(&format!("{ballot} = {cast}"));
+        let (kind, read) = match self.rng.below(5) {
+            0 => (
+                Kind::Bool,
+                format!("InverseBallot %bool %subgroup {ballot}"),
             ),
-            _ => {
-                let sum = self.fresh("fsum");
-                let held = self.some(Kind::Float);
-                self.line(&format!(
-                    "{sum} = OpGroupNonUniformFAdd %float %subgroup Reduce {held}"
-                ));
-                format!("OpBitcast %uint {sum}")
+            1 => {
+                let at = self.index();
+                let bit = format!("BallotBitExtract %bool %subgroup {ballot} {at}");
+                (Kind::Bool, bit)
+            }
+            2 => {
+                let scan = self.scan();
+                let count = format!("BallotBitCount %uint %subgroup {scan} {ballot}");
+                (Kind::Uint, count)
+            }
+            find => {
+                let end = if find == 3 { "LSB" } else { "MSB" };
+                let found = format!("BallotFind{end} %uint %subgroup {ballot}");
+                (Kind::Uint, found)
             }
         };
-        self.define(Kind::Uint, &rest);
+        self.define(kind, &format!("OpGroupNonUniform{read}"));
+    }
+
+    fn scan(&mut self) -> &'static str {
+        self.rng.pick(&["Reduce", "InclusiveScan", "ExclusiveScan"])
+    }
+
+    fn fold(&mut self) {
+        let words: &[&str] = &[
+            "IAdd",
+            "IMul",
+            "UMin",
+            "UMax",
+            "BitwiseAnd",
+            "BitwiseOr",
+            "BitwiseXor",
+        ];
+        let logical: &[&str] = &["LogicalAnd", "LogicalOr", "LogicalXor"];
+        let floats: &[&str] = &["FAdd", "FMul", "FMin", "FMax"];
+        let folded = [
+            (Kind::Uint, words),
+            (Kind::Uint, words),
+            (Kind::Uvec2, words),
+            (Kind::Int, &["SMin", "SMax", "IAdd"]),
+            (Kind::Bool, logical),
+            (Kind::Float, floats),
+            (Kind::Vec4, floats),
+        ];
+        let real = if self.profile.floats { 0 } else { 2 };
+        let (kind, folds) = folded[self.rng.below(folded.len() - real)];
+        let fold = *self.rng.pick(folds);
+        let (scan, value) = (self.scan(), self.some(kind));
+        let ty = kind.ty();
+        let folded = format!("OpGroupNonUniform{fold} {ty} %subgroup {scan} {value}");
+        self.define(kind, &folded);
     }
 
     /// The last value of each kind in scope.
@@ -1428,7 +1496,7 @@ impl Generator<'_> {
             self.budget -= 1;
             match self.rng.below(24) {
                 0..=13 => self.straight(),
-                14 if self.profile.subgroups => self.subgroup(),
+                14 | 21 | 22 if self.profile.subgroups => self.subgroup(),
                 15 if depth < 3 => self.selection(depth),
                 16 if depth < 2 => self.iteration(depth),
                 17 => self.together(depth),
@@ -1671,9 +1739,11 @@ struct Module {
 impl Module {
     fn draw(rng: &mut Prng, stage: Stage, profile: Profile) -> Self {
         let narrow = profile.narrow && rng.below(2) == 0;
+        let subgroups = profile.subgroups && rng.below(2) == 0;
         Self {
             stage,
             profile: Profile {
+                subgroups,
                 stores: profile.stores && stage != Stage::Vertex,
                 narrow,
                 ..profile

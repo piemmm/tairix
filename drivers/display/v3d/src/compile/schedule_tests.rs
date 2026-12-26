@@ -6,7 +6,8 @@ use super::{emit, encode, ends, interpolated, lay_out, schedule_run, switches, W
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use crate::program::Uniform;
 use crate::qpu::{
-    AddOp, BranchCond, Instruction, Magic, MsfIgnore, MulOp, Push, Signals, SmallImm,
+    AddOp, Alu, BranchCond, Dest, Instruction, Magic, MsfIgnore, MulOp, Push, Rotation, Signals,
+    SmallImm,
 };
 
 fn rf(r: u8) -> Loc {
@@ -461,4 +462,140 @@ fn a_lookup_and_a_move_pair_where_they_may() {
     ];
     let words = schedule_run(&moves).expect("scheduled");
     assert_eq!(words.len(), 1, "one on each ALU");
+}
+
+/// Accumulator `k` moved up `lanes` lanes into `to`.
+fn rotated(to: Loc, k: u8, lanes: u8) -> MInst {
+    let mut inst = MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(to),
+        Some(Src::Loc(Loc::Acc(k))),
+        None,
+    );
+    inst.sig = Sig::Rot(Rotation::up(lanes).expect("so many lanes"));
+    inst
+}
+
+/// What a word wrote, however it did, is rotated by the one after next: some
+/// lanes of it are still as they were to the next.
+#[test]
+fn a_rotation_waits_until_every_lane_of_what_it_reads_is_written() {
+    let summed = MInst::alu(
+        Op::Add(AddOp::Add),
+        Some(Loc::Acc(0)),
+        Some(Src::Loc(rf(7))),
+        Some(imm(1)),
+    );
+    let product = MInst::alu(
+        Op::Mul(MulOp::FMul),
+        Some(Loc::Acc(0)),
+        Some(Src::Loc(rf(7))),
+        Some(Src::Loc(rf(8))),
+    );
+    let moved = MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(Loc::Acc(0)),
+        Some(Src::Loc(rf(7))),
+        None,
+    );
+    let loaded = MInst::signal(Sig::LdUnif(Uniform::Push(0)), Some(Loc::Acc(0)));
+    let lone = MInst {
+        dst: Some(rf(9)),
+        ..summed
+    };
+    for wrote in [summed, product, moved, loaded] {
+        let run = [wrote, rotated(Loc::Acc(1), 0, 3)];
+        let words = schedule_run(&run).expect("scheduled");
+        assert_eq!(placed(&run, &words), [0, 2], "{wrote:?}");
+        // What reads it as it is waits for nothing more.
+        let mut plain = run;
+        plain[1].sig = Sig::None;
+        let words = schedule_run(&plain).expect("scheduled");
+        assert_eq!(placed(&plain, &words), [0, 1], "{wrote:?}");
+    }
+    // What wrote it may have run just before.
+    let run = [rotated(Loc::Acc(1), 0, 3), lone];
+    let words = schedule_run(&run).expect("scheduled");
+    assert_eq!(placed(&run, &words), [1, 0]);
+}
+
+/// A block rotating what the block before it wrote last does so no sooner than
+/// one rotating its own.
+#[test]
+fn a_rotation_waits_for_what_a_block_before_it_wrote() {
+    let moved = MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(Loc::Acc(0)),
+        Some(Src::Loc(rf(7))),
+        None,
+    );
+    let turned = block(&[rotated(rf(9), 0, 3)], Exit::End);
+    let jumps = Exit::Branch {
+        cond: BranchCond::Always,
+        ignore: MsfIgnore::None,
+        target: 1,
+        otherwise: None,
+    };
+    for exit in [Exit::Next, jumps] {
+        let code = laid(&[block(&[moved], exit), turned.clone()]);
+        let alu = |of: &dyn Fn(&Alu) -> bool| {
+            code.iter()
+                .position(|inst| matches!(inst, Instruction::Alu(alu) if of(alu)))
+                .expect("laid")
+        };
+        let wrote = alu(&|alu| alu.mul.dest == Some(Dest::Magic(Magic::R0)));
+        let rotated = alu(&|alu| alu.signals.contains(Signals::ROT));
+        assert!(rotated >= wrote + 2, "{exit:?}: {code:?}");
+    }
+}
+
+/// A rotation takes the second read address, so what is issued beside it on
+/// the add ALU reads accumulators and one register; and the multiply ALU alone
+/// makes one.
+#[test]
+fn a_rotation_leaves_one_register_to_the_sum_beside_it() {
+    let turned = rotated(Loc::Acc(1), 0, 3);
+    let sum = |a, b| MInst::alu(Op::Add(AddOp::Add), Some(rf(5)), Some(a), Some(b));
+    let (reg, other, acc) = (Src::Loc(rf(7)), Src::Loc(rf(8)), Src::Loc(Loc::Acc(2)));
+    for (beside, together) in [
+        (sum(reg, acc), true),
+        (sum(acc, reg), true),
+        (sum(reg, reg), true),
+        (sum(reg, other), false),
+        (sum(acc, imm(1)), false),
+        (rotated(Loc::Acc(3), 2, 1), false),
+    ] {
+        for [first, second] in [[turned, beside], [beside, turned]] {
+            let mut word = word(&[first]);
+            assert_eq!(word.take(second), together, "{beside:?}");
+        }
+    }
+    let mut held = word(&[MInst::alu(
+        Op::Mul(MulOp::FMul),
+        Some(rf(5)),
+        Some(reg),
+        Some(acc),
+    )]);
+    assert!(!held.take(turned), "never moved to the add ALU");
+}
+
+/// What is spread through `r5rep` is read from `r5` by the word after.
+#[test]
+fn what_is_spread_is_read_from_r5_by_the_next_word() {
+    let mut spread = rotated(Loc::Magic(Magic::R5rep), 0, 3);
+    let copied = MInst::alu(
+        Op::Mul(MulOp::Mov),
+        Some(rf(6)),
+        Some(Src::Loc(Loc::Acc(5))),
+        None,
+    );
+    for sig in [spread.sig, Sig::None] {
+        spread.sig = sig;
+        let run = [spread, copied];
+        let words = schedule_run(&run).expect("scheduled");
+        let [wrote, read] = placed(&run, &words)[..] else {
+            panic!("two placed");
+        };
+        assert_eq!(read, wrote + 1);
+    }
 }

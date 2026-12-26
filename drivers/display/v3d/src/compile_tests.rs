@@ -198,6 +198,8 @@ pub(super) struct Model {
     pub(super) sfu_skew: u32,
     /// The most batches one job runs, the driver's own limit where zero.
     pub(super) job_batches: u64,
+    /// What a lane it never started holds, its own choice where zero.
+    pub(super) leftover: u32,
 }
 
 /// [`ran`] on `model`.
@@ -240,6 +242,7 @@ pub(super) fn ran_on(
         scratch: 0x38_0000,
         discard: 0x3f_0000,
         sfu_skew: model.sfu_skew,
+        leftover: model.leftover,
         ..Supply::default()
     };
     run(program, &mut memory, &supply).unwrap_or_else(|fault| panic!("{fault:?}"));
@@ -1369,6 +1372,41 @@ fn values_a_flag_chooses_past_the_register_file_spill_and_come_back() {
     same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
 }
 
+/// Values each made of the last, and read last by a product or as what a flag
+/// chooses: more than the registers hold, every one spilled round the two
+/// instructions reading it.
+#[test]
+fn values_multiplied_or_chosen_past_the_register_file_spill_and_come_back() {
+    let mut decls = alloc::string::String::from("%k1000 = OpConstant %uint 1000\n");
+    let mut body = alloc::string::String::from("%m0 = OpBitwiseXor %uint %x %k1000\n");
+    for k in 1..PAST_REGISTERS {
+        let _ = writeln!(decls, "%c{k} = OpConstant %uint {}", k * 7 + 1);
+        let _ = writeln!(body, "%w{k} = OpIMul %uint %m{} %c{k}", k - 1);
+        let _ = writeln!(body, "%m{k} = OpIAdd %uint %w{k} %x");
+    }
+    let mut last = alloc::string::String::from("%x");
+    for k in 1..PAST_REGISTERS {
+        let read = if k % 2 == 0 {
+            alloc::format!("%r{k} = OpIMul %uint %m{k} %m{k}")
+        } else {
+            alloc::format!(
+                "%b{k} = OpULessThan %bool {last} %k1000
+%r{k} = OpSelect %uint %b{k} %m{k} {last}"
+            )
+        };
+        let _ = writeln!(body, "{read}\n%s{k} = OpIAdd %uint %r{k} {last}");
+        last = alloc::format!("%s{k}");
+    }
+    let _ = write!(
+        body,
+        "%p = OpAccessChain %puint %buf %zero %x
+OpStore %p {last}"
+    );
+    let text = over_buffer(16, &decls, &body);
+    assert!(compiled(&text).scratch_bytes > 0, "spilled");
+    same_as_software(&text, &[vec![0; 16]], &[], [1, 1, 1]);
+}
+
 /// A variable the program starts by zeroing is spilled there, before any of it
 /// but where its scratch lies, beside an array that lives in scratch itself.
 #[test]
@@ -1490,6 +1528,7 @@ fn a_workgroup_past_what_the_payload_indexes_is_refused() {
         program.form = Form::Compute(ComputeForm {
             workgroup_size: size,
             workgroup_bytes: 0,
+            apart: false,
         });
         let supply = Supply {
             descriptors: vec![vec![(0x1000, 4)]],

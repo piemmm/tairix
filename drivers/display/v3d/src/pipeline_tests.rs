@@ -36,6 +36,7 @@ fn program(
         form: Form::Compute(ComputeForm {
             workgroup_size: [64, 1, 1],
             workgroup_bytes,
+            apart: false,
         }),
     }
 }
@@ -229,7 +230,7 @@ fn each_part_of_a_pipeline_s_memory_starts_a_line_of_its_own() {
         100,
         48,
     );
-    let slots = Packing::of(64).and_then(|packing| packing.slots(100));
+    let slots = Packing::of(64, false).and_then(|packing| packing.slots(100));
     let workgroups = u64::from(slots.expect("slots")) * 100;
     let parts = Parts::of(&read, workgroups, 16, QPUS);
     let code = 5 * 8 + u64::from(PREFETCH_BYTES);

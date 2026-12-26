@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use super::{
-    acc_bit, is_sfu, is_vpm, issues_lookup, lookup_parameter, magic_acc, reads_tile, starts_work,
-    writes_tile, Refusal, Rules, TileUse,
+    is_first, is_sfu, is_vpm, issues_lookup, lookup_parameter, reads_tile, starts_work,
+    writes_tile, Refusal, Rules, Started, TileUse,
 };
 use crate::program::{
     tile_opening, Program, RecordKind, Uniform, DEFAULT_TILE_CONFIG, ENTRY_REGISTERS,
@@ -26,7 +26,7 @@ use crate::texture::{
 
 /// [`State::held`]'s bit for `r5`, where a uniform and a varying's constant
 /// land.
-const R5: u8 = 1 << 5;
+const R5: u8 = 1 << super::R5;
 
 /// [`State::held`]'s bit for flag A, past the six accumulators'.
 const FLAGS: u8 = 1 << 6;
@@ -118,12 +118,12 @@ impl Access {
 
 /// Registers and accumulators, each a bit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Covers {
+struct Places {
     rf: u64,
     acc: u8,
 }
 
-impl Covers {
+impl Places {
     /// `dest`'s bit in each, where it has one.
     fn bit(dest: Dest) -> Self {
         match dest {
@@ -133,8 +133,20 @@ impl Covers {
             },
             Dest::Magic(magic) => Self {
                 rf: 0,
-                acc: magic_acc(magic).map_or(0, |k| 1 << k),
+                acc: magic.accumulator().map_or(0, |k| 1 << k),
             },
+        }
+    }
+
+    /// Whether what `input` of `alu` reads is one of them, a small immediate as
+    /// `immediate` says of it.
+    fn hold(self, alu: &Alu, input: Input, immediate: impl Fn(u32) -> bool) -> bool {
+        match (input.mux, alu.raddr_b) {
+            (Mux::A, _) => self.rf & (1 << alu.raddr_a.index()) != 0,
+            (Mux::B, ReadB::Reg(reg)) => self.rf & (1 << reg.index()) != 0,
+            (Mux::B, ReadB::Imm(value)) => immediate(value.value()),
+            (Mux::B, ReadB::Rotate(_)) => false,
+            (mux, _) => mux.accumulator().is_some_and(|k| self.acc & (1 << k) != 0),
         }
     }
 
@@ -148,6 +160,98 @@ impl Covers {
         } else if whole {
             self.rf |= rf;
             self.acc |= acc;
+        }
+    }
+}
+
+/// What is known of a value in every lane of a batch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Known {
+    /// It covers no sample its lane does not: none in a lane covering nothing.
+    within: bool,
+    /// It is what the program made of its own, not what the hardware left in a
+    /// lane it never started or gave nothing.
+    own: bool,
+}
+
+impl Known {
+    /// A uniform's.
+    const UNIFORM: Self = Self {
+        within: false,
+        own: true,
+    };
+}
+
+/// What is known of flag A.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Flag {
+    /// In a lane covering nothing it is the program's own.
+    own: bool,
+    /// Every lane it is set in covers something.
+    set: bool,
+    /// Every lane it is clear in does.
+    clear: bool,
+}
+
+impl Flag {
+    /// Whether a value the lanes `cond` holds in write, `own` or not, is own in
+    /// each of them and those lanes chosen by nothing left there.
+    const fn admits(self, cond: Cond, own: bool) -> bool {
+        match cond {
+            Cond::Always => own,
+            Cond::IfA => self.set || (self.own && own),
+            Cond::IfNa => self.clear || (self.own && own),
+            Cond::IfB | Cond::IfNb => false,
+        }
+    }
+
+    /// Flag A once pushed, or updated, from a result `known` of.
+    fn after(self, push: Push, update: Update, known: Known) -> Self {
+        let own = self.own && known.own;
+        match (push, update) {
+            (Push::Z, _) if known.within => Self {
+                own: true,
+                set: false,
+                clear: true,
+            },
+            (Push::None, Update::AndNz) if known.within => Self {
+                own: true,
+                set: true,
+                clear: false,
+            },
+            (
+                Push::None,
+                Update::AndZ
+                | Update::AndNz
+                | Update::AndN
+                | Update::AndNn
+                | Update::AndC
+                | Update::AndNc,
+            ) => Self {
+                own: self.set || own,
+                set: self.set,
+                clear: false,
+            },
+            // Set only where it was clear.
+            (
+                Push::None,
+                Update::NorZ
+                | Update::NorNz
+                | Update::NorN
+                | Update::NorNn
+                | Update::NorC
+                | Update::NorNc,
+            ) => Self {
+                own: self.clear || own,
+                set: self.clear,
+                clear: false,
+            },
+            (Push::None, Update::None) => self,
+            (Push::Z | Push::N | Push::C, _) => Self {
+                own: known.own,
+                set: false,
+                clear: false,
+            },
         }
     }
 }
@@ -166,7 +270,16 @@ struct State {
     held: u8,
     /// Of those registers and accumulators, the ones each lane of which holds
     /// no sample the lane does not cover.
-    covers: Covers,
+    covers: Places,
+    /// The ones each lane of which holds the program's own.
+    own: Places,
+    /// What is known of flag A, and whether rtop is the program's own in every
+    /// lane.
+    flag: Flag,
+    rtop_own: bool,
+    /// The accumulators the instruction before wrote: rotated now, some lanes
+    /// would be taken as they were.
+    just_written: u8,
     uniform: u32,
     /// The words the TMU has yet to be read of.
     out: u8,
@@ -219,8 +332,15 @@ impl State {
         let before = *self;
         self.rf &= other.rf;
         self.held &= other.held;
-        self.covers.rf &= other.covers.rf;
-        self.covers.acc &= other.covers.acc;
+        for (mine, theirs) in [(&mut self.covers, other.covers), (&mut self.own, other.own)] {
+            mine.rf &= theirs.rf;
+            mine.acc &= theirs.acc;
+        }
+        self.flag.own &= other.flag.own;
+        self.flag.set &= other.flag.set;
+        self.flag.clear &= other.flag.clear;
+        self.rtop_own &= other.rtop_own;
+        self.just_written |= other.just_written;
         self.sfu_recent |= other.sfu_recent;
         if self.row != other.row {
             self.row = None;
@@ -236,16 +356,17 @@ impl State {
     /// whether this one loads another.
     fn lands(&mut self, loads: bool) {
         if self.landing {
-            self.write(Dest::Magic(Magic::R5), true, false);
+            self.write(Dest::Magic(Magic::R5), true, Known::default());
         }
         self.landing = loads;
     }
 
     /// `dest` written: defined by a whole write, and by a conditional one or a
-    /// half's only where it already was; `within` where what is written covers
-    /// no sample its lane does not.
-    fn write(&mut self, dest: Dest, whole: bool, within: bool) {
-        self.covers.write(dest, whole, within);
+    /// half's only where it already was; `known` what is of what is written, in
+    /// the lanes writing it.
+    fn write(&mut self, dest: Dest, whole: bool, known: Known) {
+        self.covers.write(dest, whole, known.within);
+        self.own.write(dest, whole, known.own);
         match dest {
             Dest::Reg(reg) => {
                 if whole {
@@ -253,7 +374,7 @@ impl State {
                 }
             }
             Dest::Magic(magic) => {
-                if let Some(k) = magic_acc(magic) {
+                if let Some(k) = magic.accumulator() {
                     if whole {
                         self.held |= 1 << k;
                     }
@@ -337,7 +458,18 @@ pub(super) fn walk(
     let entry = State {
         rf: rules.entry,
         held: 0,
-        covers: Covers::default(),
+        covers: Places::default(),
+        own: Places {
+            rf: if rules.started == Started::Every {
+                rules.entry
+            } else {
+                0
+            },
+            acc: 0,
+        },
+        flag: Flag::default(),
+        rtop_own: false,
+        just_written: 0,
         uniform: 0,
         out: 0,
         access: Access::NONE,
@@ -479,6 +611,7 @@ impl Walk<'_> {
         let to = self.targets.get(ip).copied().flatten();
         s.after_switch = false;
         s.narrowed = false;
+        s.just_written = 0;
         s.lands(false);
         Ok(Taken {
             after: ip + BRANCH - 1,
@@ -508,12 +641,13 @@ impl Walk<'_> {
             CondField::Flags(flags) => Some(flags),
             CondField::SignalDest(_) => None,
         };
-        let reads_flags = flags.is_some_and(|flags| {
-            flags.add_cond != Cond::Always
-                || flags.mul_cond != Cond::Always
-                || flags.add_update != Update::None
-                || flags.mul_update != Update::None
-        });
+        let reads_flags = is_first(alu.add.op)
+            || flags.is_some_and(|flags| {
+                flags.add_cond != Cond::Always
+                    || flags.mul_cond != Cond::Always
+                    || flags.add_update != Update::None
+                    || flags.mul_update != Update::None
+            });
         if (reads_flags && s.held & FLAGS == 0)
             || (alu.mul.op == MulOp::UMul24 && s.held & RTOP == 0)
         {
@@ -531,19 +665,26 @@ impl Walk<'_> {
             self.configure(s, ip)?;
         }
         let conds = flags.map_or((Cond::Always, Cond::Always), |f| (f.add_cond, f.mul_cond));
-        let within = coverage(s, alu, ip)?;
+        let (add, mul) = answers(s, alu, ip)?;
+        crosses(s, alu, (add, mul), ip)?;
         let written = [
-            (alu.add.dest, conds.0, alu.add.pack, within.0),
-            (alu.mul.dest, conds.1, alu.mul.pack, within.1),
+            (alu.add.dest, conds.0, alu.add.pack, add),
+            (alu.mul.dest, conds.1, alu.mul.pack, mul),
         ];
-        for (dest, cond, pack, within) in written {
+        let flag = s.flag;
+        for (dest, cond, pack, known) in written {
             let Some(dest) = dest else {
                 continue;
             };
-            if s.landing && dest == Dest::Magic(Magic::R5) {
+            let spread = dest == Dest::Magic(Magic::R5rep);
+            if s.landing && spread {
                 return Err(Refusal::Sequence(ip));
             }
-            s.write(dest, cond == Cond::Always && pack == Pack::None, within);
+            let known = Known {
+                within: known.within && !spread,
+                own: flag.admits(cond, known.own),
+            };
+            s.write(dest, cond == Cond::Always && pack == Pack::None, known);
             if let Dest::Magic(magic) = dest {
                 if writes_tile(magic) {
                     let by = if alu.add.op == AddOp::VfPack && alu.add.dest == Some(dest) {
@@ -565,11 +706,29 @@ impl Walk<'_> {
         }) {
             s.held |= FLAGS;
         }
+        if let Some(flags) = flags {
+            s.flag = flag.after(flags.add_push, flags.add_update, add).after(
+                flags.mul_push,
+                flags.mul_update,
+                mul,
+            );
+        }
         if alu.mul.op == MulOp::MultOp && conds.1 == Cond::Always {
             s.held |= RTOP;
+            s.rtop_own = mul.own;
         }
+        s.just_written = accumulators(alu);
         s.narrowed = alu.add.op == AddOp::SetMsf;
         self.signals(s, alu, ip)
+    }
+
+    /// What is known of what the hardware gives a lane: nothing of one it never
+    /// started, or gave nothing.
+    const fn loaded(&self) -> Known {
+        Known {
+            within: false,
+            own: matches!(self.rules.started, Started::Every),
+        }
     }
 
     /// A read of a row the hardware filled, a write of one the program gives,
@@ -775,17 +934,14 @@ impl Walk<'_> {
             let entry = self.uniform(s, ip)?;
             match alu.cond {
                 CondField::SignalDest(dest) if alu.signals.contains(Signals::LDUNIFRF) => {
-                    if s.landing && dest == Dest::Magic(Magic::R5) {
-                        return Err(Refusal::Sequence(ip));
-                    }
-                    s.write(dest, true, false);
+                    s.write(dest, true, Known::UNIFORM);
                 }
                 _ => {
                     // A varying's constant lands in the same register.
                     if s.landing {
                         return Err(Refusal::Sequence(ip));
                     }
-                    s.write(Dest::Magic(Magic::R5), true, false);
+                    s.write(Dest::Magic(Magic::R5), true, Known::UNIFORM);
                     s.row = match entry {
                         Uniform::Constant(row) => u8::try_from(row).ok(),
                         _ => None,
@@ -796,17 +952,14 @@ impl Walk<'_> {
         if alu.signals.contains(Signals::LDTMU) {
             s.out = s.out.checked_sub(1).ok_or(Refusal::Queue(ip))?;
             if let CondField::SignalDest(dest) = alu.cond {
-                s.write(dest, true, false);
+                s.write(dest, true, self.loaded());
             }
         }
         if reads_tile(alu.signals) {
             let configured = alu.signals.contains(Signals::LDTLBU);
             self.tile(s, (TileUse::Read, configured), ip)?;
             if let CondField::SignalDest(dest) = alu.cond {
-                if s.landing && dest == Dest::Magic(Magic::R5) {
-                    return Err(Refusal::Sequence(ip));
-                }
-                s.write(dest, true, false);
+                s.write(dest, true, self.loaded());
             }
         }
         let loads = alu.signals.contains(Signals::LDVARY);
@@ -820,7 +973,7 @@ impl Walk<'_> {
                 return Err(Refusal::Varyings(ip));
             }
             if let CondField::SignalDest(dest) = alu.cond {
-                s.write(dest, true, false);
+                s.write(dest, true, self.loaded());
             }
         }
         s.lands(loads);
@@ -862,6 +1015,9 @@ impl Walk<'_> {
                 }
                 s.held = 0;
                 s.covers.acc = 0;
+                s.own.acc = 0;
+                s.flag = Flag::default();
+                s.rtop_own = false;
                 s.row = None;
                 s.barrier = false;
             }
@@ -882,47 +1038,97 @@ impl Walk<'_> {
     }
 }
 
-/// Whether the add and the multiply operation each answer, in every lane,
-/// no sample the lane does not cover; refused where the coverage is set to
-/// anything else: a lane covering what the hardware did not give it would
-/// show what another context's fragments left there.
-fn coverage(s: &mut State, alu: &Alu, ip: usize) -> Result<(bool, bool), Refusal> {
+/// What is known of what the add and the multiply operation each answer;
+/// refused where the coverage is set to anything but some of what each lane
+/// covers: a lane covering what the hardware did not give it would show what
+/// another context's fragments left there.
+fn answers(s: &mut State, alu: &Alu, ip: usize) -> Result<(Known, Known), Refusal> {
     let within = |input: Option<Input>| {
-        input.is_some_and(|input| match (input.mux, alu.raddr_b) {
-            (Mux::A, _) => s.covers.rf & (1 << alu.raddr_a.index()) != 0,
-            (Mux::B, ReadB::Reg(reg)) => s.covers.rf & (1 << reg.index()) != 0,
-            (Mux::B, ReadB::Imm(value)) => value.value() == 0,
-            (mux, _) => acc_bit(mux).is_some_and(|k| s.covers.acc & (1 << k) != 0),
-        })
+        input.is_some_and(|input| s.covers.hold(alu, input, |value| value == 0))
     };
+    let own = |input: Option<Input>| input.is_none_or(|input| s.own.hold(alu, input, |_| true));
     let [a, b] = [within(alu.add.a), within(alu.add.b)];
-    let add = match alu.add.op {
-        AddOp::Msf => true,
-        AddOp::And => a || b,
-        AddOp::Or => a && b,
-        _ => false,
+    let add = Known {
+        within: match alu.add.op {
+            AddOp::Msf => true,
+            AddOp::And => a || b,
+            AddOp::Or => a && b,
+            _ => false,
+        },
+        own: own(alu.add.a)
+            && own(alu.add.b)
+            && match alu.add.op {
+                AddOp::FlaFirst | AddOp::FlnaFirst => s.flag.own,
+                AddOp::LdVpmVIn | AddOp::Revf | AddOp::FxCd | AddOp::FyCd => false,
+                _ => true,
+            },
     };
-    let mul = alu.mul.op == MulOp::Mov && within(alu.mul.a);
+    let rotates = alu.signals.contains(Signals::ROT);
+    let mul = Known {
+        within: alu.mul.op == MulOp::Mov && within(alu.mul.a) && !rotates,
+        own: own(alu.mul.a) && own(alu.mul.b) && (alu.mul.op != MulOp::UMul24 || s.rtop_own),
+    };
     if alu.add.op == AddOp::SetMsf {
         if !a {
             return Err(Refusal::Coverage(ip));
         }
         // What was within the coverage before may not be within this.
-        s.covers = Covers::default();
-        return Ok((false, false));
+        s.covers = Places::default();
+        (s.flag.set, s.flag.clear) = (false, false);
+        return Ok((
+            add,
+            Known {
+                within: false,
+                ..mul
+            },
+        ));
     }
     Ok((add, mul))
+}
+
+/// What `alu` takes from one lane to another, `add` and `mul` its answers: only
+/// what the program made in every lane, rotated only once every lane has it.
+fn crosses(s: &State, alu: &Alu, (add, mul): (Known, Known), ip: usize) -> Result<(), Refusal> {
+    let spread = Some(Dest::Magic(Magic::R5rep));
+    let rotates = alu.signals.contains(Signals::ROT);
+    let own = (alu.add.dest != spread || add.own)
+        && ((alu.mul.dest != spread && !rotates) || mul.own)
+        && (!is_first(alu.add.op) || s.flag.own);
+    if !own {
+        return Err(Refusal::Crossing(ip));
+    }
+    let source = alu.mul.a.and_then(|input| input.mux.accumulator());
+    if rotates && source.is_none_or(|k| s.just_written & (1 << k) != 0) {
+        return Err(Refusal::Sequence(ip));
+    }
+    Ok(())
+}
+
+/// The accumulators `alu` writes, each a bit.
+fn accumulators(alu: &Alu) -> u8 {
+    let loaded = match alu.cond {
+        CondField::SignalDest(dest) => Some(dest),
+        CondField::Flags(_) => None,
+    };
+    [alu.add.dest, alu.mul.dest, loaded]
+        .into_iter()
+        .flatten()
+        .fold(0, |written, dest| written | Places::bit(dest).acc)
 }
 
 /// Whether `alu` takes a value from one lane to another, or out of its thread
 /// but through the tile buffer.
 fn reaches_past_lane(alu: &Alu) -> bool {
     matches!(alu.add.op, AddOp::FDx | AddOp::FDy)
+        || is_first(alu.add.op)
+        || alu.signals.contains(Signals::ROT)
         || alu.signals.contains(Signals::WRTMUC)
         || [alu.add.dest, alu.mul.dest]
             .into_iter()
             .flatten()
-            .any(|dest| matches!(dest, Dest::Magic(magic) if starts_work(magic)))
+            .any(|dest| {
+                matches!(dest, Dest::Magic(magic) if starts_work(magic) || magic == Magic::R5rep)
+            })
 }
 
 /// The end's switch and its delay slots: no register written, no register
@@ -983,8 +1189,9 @@ fn read(s: &State, alu: &Alu, input: Input, ip: usize) -> Result<(), Refusal> {
         Mux::B => match alu.raddr_b {
             ReadB::Imm(_) => true,
             ReadB::Reg(reg) => s.rf & (1 << reg.index()) != 0,
+            ReadB::Rotate(_) => false,
         },
-        mux => acc_bit(mux).is_some_and(|k| s.held & (1 << k) != 0),
+        mux => mux.accumulator().is_some_and(|k| s.held & (1 << k) != 0),
     };
     if defined {
         Ok(())
@@ -992,3 +1199,7 @@ fn read(s: &State, alu: &Alu, input: Input, ip: usize) -> Result<(), Refusal> {
         Err(Refusal::Undefined(ip))
     }
 }
+
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod tests;

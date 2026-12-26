@@ -838,7 +838,8 @@ runs a workgroup's tiles in turn, each to its end, in one tile's memory, so its
 workspace holds one tile's however many a workgroup takes. Where each tile's
 lanes stand is laid out once a piece, and each batch writes only its
 workgroups' ids. A subgroup is the device's subgroup size of a workgroup's
-invocations, in order.
+invocations, in order; a draw's is of the vertices or the fragments the device
+shades together, which are its own to choose: here a tile's, in order.
 
 **Every value is defined** as the IR defines it ([`lib/shaderir`](shaderir.md#the-ir)),
 so nothing a module computes depends on the machine, the run or another

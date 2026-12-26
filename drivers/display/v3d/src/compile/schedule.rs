@@ -6,9 +6,9 @@
 //! encoded, and a pairing it refuses is not made — and to what encoding does
 //! not see: one peripheral access an instruction, but for a lookup's
 //! configuration word beside one of its coordinates, one uniform read, and a
-//! result read only once it is written. A thread switch, a branch and the
-//! program's end are each moved back so that their delay slots hold the
-//! instructions before them.
+//! result read, or rotated, only once it is there to be. A thread switch, a
+//! branch and the program's end are each moved back so that their delay slots
+//! hold the instructions before them.
 
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
@@ -67,6 +67,8 @@ impl Word {
             return true;
         }
         let moved = match inst.op {
+            // The multiply ALU alone rotates.
+            _ if inst.rotates() => None,
             Op::Add(AddOp::Add) => Some((Op::Mul(MulOp::Add), inst.b)),
             Op::Add(AddOp::Sub) => Some((Op::Mul(MulOp::Sub), inst.b)),
             Op::Mul(MulOp::Mov) => Some((Op::Add(AddOp::Or), inst.a)),
@@ -195,8 +197,14 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
     let mut sig_dest: Option<Dest> = None;
     let mut rfs: ArrayVec<u8, 2> = ArrayVec::new();
     let mut imm = None;
-    // The register-file reads and the immediate the operands need.
+    let mut rotation = None;
+    // The register-file reads and the immediate the operands need, or how far
+    // one is rotated in its place.
     for inst in word {
+        if let Sig::Rot(by) = inst.sig {
+            rotation = Some(by);
+            signals = signals | Signals::ROT;
+        }
         for src in [inst.a, inst.b].into_iter().flatten() {
             match src {
                 Src::Loc(Loc::Rf(r)) => {
@@ -214,9 +222,15 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
             }
         }
     }
-    let (raddr_a, raddr_b) = match (imm, rfs.as_slice()) {
-        (Some(value), []) => (Reg::new(0)?, ReadB::Imm(value)),
-        (Some(value), [a]) => (Reg::new(*a)?, ReadB::Imm(value)),
+    let second = match (rotation, imm) {
+        (Some(by), None) => Some(ReadB::Rotate(by)),
+        (None, Some(value)) => Some(ReadB::Imm(value)),
+        (None, None) => None,
+        (Some(_), Some(_)) => return None,
+    };
+    let (raddr_a, raddr_b) = match (second, rfs.as_slice()) {
+        (Some(second), []) => (Reg::new(0)?, second),
+        (Some(second), [a]) => (Reg::new(*a)?, second),
         (None, []) => (Reg::new(0)?, ReadB::Reg(Reg::new(0)?)),
         (None, [a]) => (Reg::new(*a)?, ReadB::Reg(Reg::new(0)?)),
         (None, [a, b]) => (Reg::new(*a)?, ReadB::Reg(Reg::new(*b)?)),
@@ -291,7 +305,9 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
                     Sig::LdTile(None) => (Signals::LDTLB, Some(dest_of(inst.dst?)?)),
                     Sig::LdTile(Some(_)) => (Signals::LDTLBU, Some(dest_of(inst.dst?)?)),
                     Sig::WrTmuc(_) => (Signals::WRTMUC, None),
-                    Sig::Thrsw | Sig::LastThrsw | Sig::Vary(_) | Sig::None => return None,
+                    Sig::Thrsw | Sig::LastThrsw | Sig::Vary(_) | Sig::Rot(_) | Sig::None => {
+                        return None
+                    }
                 };
                 if signals.contains(sig) || (dest.is_some() && sig_dest.is_some()) {
                     return None;
@@ -327,6 +343,7 @@ fn build(word: &[MInst], thrsw: bool) -> Option<Alu> {
 /// the tables follow: nothing writes `-`, and no temporary is left.
 fn place(loc: Loc) -> Option<usize> {
     match loc {
+        Loc::Magic(Magic::R5rep) => place(Loc::Acc(5)),
         Loc::Acc(k) => Some(usize::from(k)),
         Loc::Rf(r) => Some(6 + usize::from(r)),
         Loc::Magic(Magic::Nop) | Loc::Temp(_) => None,
@@ -345,13 +362,20 @@ fn ordered(inst: &MInst) -> bool {
         )
 }
 
-/// A run's dependences: each instruction's successors with the instructions
-/// they wait after it, and how many it waits on itself.
+/// The words a rotation waits after what wrote its operand, however it did: an
+/// instruction writes its lanes four a clock, so the next would take the last
+/// of them as they were into the first.
+const ROTATED: u32 = 2;
+
+/// A run's dependences: each instruction's successors with the words they wait
+/// after it, how many it waits on itself, and the first word it may run in
+/// after what ran before the run.
 struct Graph {
     /// Each instruction's successors, from `first[i]` to `first[i + 1]`.
     first: Vec<u32>,
     successors: Vec<(u32, u32)>,
     waits: Vec<u32>,
+    earliest: Vec<u32>,
 }
 
 impl Graph {
@@ -373,15 +397,22 @@ impl Graph {
         // The last ordered instruction, and whether it configures a lookup.
         let mut last_ordered: Option<(u32, bool)> = None;
         let mut last_uniform = None;
-        for (i, inst) in (0..len).zip(run) {
+        let mut earliest = filled(run.len(), 0u32)?;
+        for ((i, inst), soonest) in (0..len).zip(run).zip(&mut earliest) {
             let kept = inst.dst.filter(|_| inst.writes_partly());
             let write = inst.dst.and_then(place);
+            let written = |loc| place(loc).is_none_or(|p| matches!(writer.get(p), Some(Some(_))));
+            if inst.rotates() && !inst.reads().all(written) {
+                // The word before the run may have written it.
+                *soonest = ROTATED - 1;
+            }
             // An SFU's result lands two instructions on: what reads or
             // overwrites it waits that long.
             let after = |(at, sfu): (u32, bool)| (at, if sfu { 2 } else { 1 });
             for loc in inst.reads().chain(kept) {
                 if let Some(w) = place(loc).and_then(|p| writer.get(p).copied().flatten()) {
                     let (at, latency) = after(w);
+                    let latency = if inst.rotates() { ROTATED } else { latency };
                     push(&mut edges, (at, i, latency))?;
                 }
             }
@@ -436,9 +467,15 @@ impl Graph {
                 flag_readers.clear();
             }
         }
-        let mut first = filled(run.len() + 1, 0u32)?;
-        let mut waits = filled(run.len(), 0u32)?;
-        for &(from, to, _) in &edges {
+        Self::laid(earliest, &edges)
+    }
+
+    /// The dependences of instructions each `earliest` in its word, each of
+    /// `edges` one's, another's that waits on it, and how long.
+    fn laid(earliest: Vec<u32>, edges: &[(u32, u32, u32)]) -> Result<Self, Refusal> {
+        let mut first = filled(earliest.len() + 1, 0u32)?;
+        let mut waits = filled(earliest.len(), 0u32)?;
+        for &(from, to, _) in edges {
             *first.get_mut(from as usize + 1).ok_or(Refusal::Malformed)? += 1;
             *waits.get_mut(to as usize).ok_or(Refusal::Malformed)? += 1;
         }
@@ -450,7 +487,7 @@ impl Graph {
         }
         let mut fill = first.clone();
         let mut successors = filled(edges.len(), (0u32, 0u32))?;
-        for &(from, to, latency) in &edges {
+        for &(from, to, latency) in edges {
             let slot = fill.get_mut(from as usize).ok_or(Refusal::Malformed)?;
             *successors
                 .get_mut(*slot as usize)
@@ -461,6 +498,7 @@ impl Graph {
             first,
             successors,
             waits,
+            earliest,
         })
     }
 
@@ -478,7 +516,7 @@ impl Graph {
 fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
     let mut graph = Graph::of(run)?;
     let mut waits = core::mem::take(&mut graph.waits);
-    let mut earliest = filled(run.len(), 0u32)?;
+    let mut earliest = core::mem::take(&mut graph.earliest);
     // Ready by this word, by place in the run; and ready only at a later
     // word, by that word.
     let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
@@ -490,9 +528,9 @@ fn schedule_run(run: &[MInst]) -> Result<Vec<Word>, Refusal> {
     refused
         .try_reserve(run.len())
         .map_err(|_| Refusal::OutOfMemory)?;
-    for (i, &w) in (0u32..).zip(&waits) {
+    for ((i, &w), &at) in (0u32..).zip(&waits).zip(&earliest) {
         if w == 0 {
-            ready.push(Reverse(i));
+            later.push(Reverse((at, i)));
         }
     }
     let mut words: Vec<Word> = Vec::new();

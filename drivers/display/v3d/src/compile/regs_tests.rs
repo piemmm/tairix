@@ -1,12 +1,16 @@
 use alloc::vec::Vec;
 
-use super::{allocate, Failure, RangeMax};
+use super::{
+    allocate, intervals, merged, spillable, Failure, RangeMax, Reserved, Shape, Spilled, SwitchLost,
+};
 use tairix_spirv::Interpolation;
 
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src, ROW};
-use crate::compile::select::{Selected, TempInfo};
+use crate::compile::select::{Kept, Selected, TempInfo};
 use crate::program::{Threads, Uniform, ENTRY_REGISTERS};
-use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, SmallImm, Unpack};
+use crate::qpu::{
+    AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, SmallImm, Unpack,
+};
 
 /// More values live at once than two threads' registers hold.
 const PRESSURE: u32 = 90;
@@ -337,6 +341,78 @@ fn a_value_defined_in_a_tmu_window_is_stored_past_the_window() {
         code[closed..].iter().any(|inst| inst.sig == Sig::Thrsw),
         "the victim was spilled after the window"
     );
+}
+
+/// Whether `code` switches threads between any write of flag A or rtop and
+/// what reads it next.
+fn parts_a_pair(code: &[MInst]) -> bool {
+    let reads = |inst: &MInst| inst.reads_flags() || inst.reads_rtop();
+    let mut held = false;
+    let mut lost = false;
+    for inst in code {
+        held &= !inst.switches();
+        lost |= reads(inst) && !held;
+        held |= inst.writes_flags() || inst.sets_rtop();
+    }
+    lost
+}
+
+/// Values that nothing but a product's second instruction, or a write a flag
+/// predicates, reads again are more than the registers hold: each is loaded
+/// before the first instruction of the two, and nothing comes between them.
+#[test]
+fn a_value_read_beside_a_flag_or_rtop_is_loaded_before_either_is_written() {
+    let product = |t: u32| {
+        let with = |op, dst| MInst::alu(Op::Mul(op), Some(dst), Some(read(t)), Some(imm(3)));
+        [
+            with(MulOp::MultOp, Loc::Magic(Magic::Nop)),
+            with(MulOp::UMul24, temp(PRESSURE + 1)),
+        ]
+    };
+    let chosen = |t: u32| {
+        let mut chosen = add(PRESSURE + 1, read(t), imm(0));
+        chosen.cond = Cond::IfA;
+        [test_of(0), chosen]
+    };
+    for pair in [&product as &dyn Fn(u32) -> [MInst; 2], &chosen] {
+        let mut insts = defined(PRESSURE);
+        insts.push(add(PRESSURE + 1, read(0), imm(0)));
+        insts.push(add(PRESSURE, read(0), imm(0)));
+        for t in 1..PRESSURE {
+            insts.extend(pair(t));
+            insts.push(add(PRESSURE, read(PRESSURE), read(PRESSURE + 1)));
+        }
+        insts.push(stored(PRESSURE));
+        let code = allocated(insts, PRESSURE + 1);
+        assert!(code.iter().any(MInst::switches), "nothing was spilled");
+        assert!(!parts_a_pair(&code), "{code:#?}");
+    }
+}
+
+/// A value read or written between a write of flag A and what reads it is
+/// spilled once nothing else may be; one the write alone reads, or that is
+/// written after, as soon as any.
+#[test]
+fn a_value_used_while_a_flag_is_held_is_spilled_last() {
+    let mut chosen = add(4, read(1), imm(0));
+    chosen.cond = Cond::IfA;
+    let blocks = one(alloc::vec![
+        lane(0),
+        lane(1),
+        lane(2),
+        lane(4),
+        test_of(0),
+        add(3, read(2), imm(0)),
+        chosen,
+        add(5, read(3), read(4)),
+        stored(5),
+    ]);
+    let temps = [TempInfo::default(); 6];
+    let lost = SwitchLost::of(&blocks, None).expect("followed");
+    let shape = Shape::of(&blocks, &temps, &lost).expect("a shape");
+    let when = spillable(&blocks, &shape, &lost, temps.len()).expect("ranked");
+    let (soon, late) = (Spilled::Freely, Spilled::Last);
+    assert_eq!(when, [soon, late, late, late, late, soon]);
 }
 
 /// `insts`, one value more than the registers hold once `second` completes
@@ -719,9 +795,9 @@ fn a_value_live_across_a_varying_or_read_last_lies_where_it_is_kept() {
         ..MInst::signal(Sig::Vary(Interpolation::Smooth), Some(temp(t)))
     };
     let mut temps = alloc::vec![TempInfo::default(); 4];
-    temps[1].rf_only = true;
+    temps[1].kept = Kept::File;
     temps[1].late = true;
-    temps[2].rf_only = true;
+    temps[2].kept = Kept::File;
     let last = MInst::signal(Sig::LastThrsw, None);
     let left = placed(
         alloc::vec![
@@ -755,7 +831,7 @@ fn what_stands_in_for_a_spilled_value_lies_where_it_had_to() {
     insts.push(MInst::signal(Sig::LastThrsw, None));
     insts.extend([stored(PRESSURE), stored(1)]);
     let mut selected = selected(one(insts), PRESSURE, None);
-    selected.temps[1].rf_only = true;
+    selected.temps[1].kept = Kept::File;
     selected.temps[1].late = true;
     let left = allocate(selected, Threads::Two, true)
         .unwrap_or_else(|failure| panic!("{failure:?}"))
@@ -771,5 +847,108 @@ fn what_stands_in_for_a_spilled_value_lies_where_it_had_to() {
     assert!(
         matches!(last, Some(Src::Loc(Loc::Rf(at))) if at >= ENTRY_REGISTERS),
         "{last:?}"
+    );
+}
+
+/// `t` moved a lane up into `dst`.
+fn turned(dst: u32, t: u32) -> MInst {
+    let mut inst = MInst::alu(Op::Mul(MulOp::Mov), Some(temp(dst)), Some(read(t)), None);
+    inst.sig = Sig::Rot(Rotation::up(1).expect("a lane"));
+    inst
+}
+
+/// What crosses the lanes lives in accumulators, `r5` where it is spread and
+/// another where it is rotated, whatever else is live; a row of the VPM has
+/// `r5` between one spread and the next.
+#[test]
+fn what_crosses_the_lanes_is_given_its_accumulators_first() {
+    let row = MInst::signal(Sig::LdUnif(Uniform::Constant(16)), Some(ROW));
+    let store = |value| {
+        MInst::alu(
+            Op::Add(AddOp::StVpmV),
+            None,
+            Some(Src::Loc(ROW)),
+            Some(read(value)),
+        )
+    };
+    let copy = |dst, src| MInst::alu(Op::Mul(MulOp::Mov), Some(temp(dst)), Some(read(src)), None);
+    // Five short values first, which would have every accumulator.
+    let insts = alloc::vec![
+        lane(0),
+        lane(1),
+        lane(2),
+        lane(3),
+        lane(4),
+        copy(5, 0),
+        turned(6, 5),
+        copy(7, 6),
+        copy(8, 7),
+        row,
+        store(8),
+        copy(9, 1),
+        turned(10, 9),
+        add(11, read(2), read(10)),
+        add(12, read(4), read(8)),
+        row,
+        store(11),
+        add(13, read(12), read(3)),
+        stored(13),
+    ];
+    let mut temps = alloc::vec![TempInfo::default(); 14];
+    for (t, kept) in [
+        (5, Kept::Rotated),
+        (7, Kept::Replicated),
+        (9, Kept::Rotated),
+        (10, Kept::Replicated),
+    ] {
+        (temps[t].kept, temps[t].no_spill) = (kept, true);
+    }
+    let left = placed(insts, temps);
+    let rotations: Vec<&MInst> = left.iter().filter(|inst| inst.rotates()).collect();
+    assert_eq!(rotations.len(), 2);
+    for inst in &rotations {
+        assert!(matches!(inst.a, Some(Src::Loc(Loc::Acc(0..5)))), "{inst:?}");
+    }
+    let spread = Some(Loc::Magic(Magic::R5rep));
+    assert_eq!(rotations[1].dst, spread);
+    assert_eq!(left.iter().filter(|inst| inst.dst == spread).count(), 2);
+    let r5 = Src::Loc(Loc::Acc(5));
+    let readers = left
+        .iter()
+        .filter(|inst| inst.reads().any(|loc| Src::Loc(loc) == r5));
+    assert_eq!(readers.count(), 4, "each spread's, and each row's");
+}
+
+/// Each accumulator's runs are in order and apart, whichever of the rows and
+/// the values spoken for comes first.
+#[test]
+fn what_is_spoken_for_is_in_order_and_apart() {
+    let copy = |dst, src| MInst::alu(Op::Mul(MulOp::Mov), Some(temp(dst)), Some(read(src)), None);
+    let row = MInst::signal(Sig::LdUnif(Uniform::Constant(16)), Some(ROW));
+    let store = MInst::alu(
+        Op::Add(AddOp::StVpmV),
+        None,
+        Some(Src::Loc(ROW)),
+        Some(read(0)),
+    );
+    let mut insts = alloc::vec![lane(0)];
+    let mut temps = alloc::vec![TempInfo::default(); 9];
+    for k in 0..4 {
+        temps[1 + 2 * k as usize].kept = Kept::Replicated;
+        insts.extend([copy(1 + 2 * k, 0), copy(2 + 2 * k, 1 + 2 * k)]);
+        insts.extend([row, store]);
+    }
+    let blocks = one(insts);
+    let lost = SwitchLost::of(&blocks, None).expect("followed");
+    let shape = Shape::of(&blocks, &temps, &lost).expect("a shape");
+    let live = intervals(&blocks, &shape, temps.len()).expect("intervals");
+    let reserved = Reserved::of(&shape.rows, &live, &temps).expect("spoken for");
+    let runs = &reserved.runs[5];
+    assert_eq!(runs.len(), 8);
+    assert!(runs.is_sorted_by(|a, b| a.1 <= b.0), "{runs:?}");
+    assert!(reserved.runs[..5].iter().all(Vec::is_empty));
+    assert_eq!(
+        merged(alloc::vec![(4, 6), (0, 1), (6, 9), (2, 3)]),
+        [(0, 1), (2, 3), (4, 9)]
     );
 }

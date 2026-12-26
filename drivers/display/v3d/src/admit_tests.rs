@@ -156,7 +156,7 @@ pub(crate) fn last_switch() -> [Instruction; LAST] {
 /// The instructions of [`last_switch`].
 pub(crate) const LAST: usize = 3;
 
-fn branch(cond: BranchCond, by: i32) -> Instruction {
+pub(crate) fn branch(cond: BranchCond, by: i32) -> Instruction {
     Instruction::Branch(Branch {
         cond,
         ignore: if cond == BranchCond::Always {
@@ -181,6 +181,7 @@ pub(crate) fn program(code: &[Instruction], uniforms: Vec<Uniform>) -> Program {
         form: Form::Compute(ComputeForm {
             workgroup_size: WORKGROUP,
             workgroup_bytes: 0,
+            apart: false,
         }),
     }
 }
@@ -354,8 +355,8 @@ fn a_half_is_packed_and_read_only_as_the_compiler_has_it() {
     }
 }
 
-/// `op rf(5), rf(0), rf(0)` on the multiply ALU: `multop` or `umul24`.
-fn multiply(op: MulOp) -> Instruction {
+/// `op rf(5), rf(a), rf(a)` on the multiply ALU: `multop` or `umul24`.
+pub(crate) fn multiply(op: MulOp, a: u8) -> Instruction {
     let dest = if op == MulOp::MultOp {
         Dest::Magic(Magic::Nop)
     } else {
@@ -370,7 +371,7 @@ fn multiply(op: MulOp) -> Instruction {
             a: Some(Input::from(Mux::A)),
             b: Some(Input::from(Mux::A)),
         },
-        raddr_a: rf(0),
+        raddr_a: rf(a),
         raddr_b: ReadB::Reg(rf(0)),
         signals: Signals::NONE,
         cond: CondField::Flags(Flags::NONE),
@@ -379,20 +380,20 @@ fn multiply(op: MulOp) -> Instruction {
 
 #[test]
 fn rtop_read_before_a_multop_set_it_is_refused() {
-    let mut code = vec![multiply(MulOp::MultOp), multiply(MulOp::UMul24)];
+    let mut code = vec![multiply(MulOp::MultOp, 0), multiply(MulOp::UMul24, 0)];
     code.extend(end());
     assert_eq!(verdict(&code, Vec::new()), Ok(()));
     // Left by whatever ran before: another context's partial product.
-    let mut code = vec![multiply(MulOp::UMul24)];
+    let mut code = vec![multiply(MulOp::UMul24, 0)];
     code.extend(end());
     assert_eq!(verdict(&code, Vec::new()), Err(Refusal::Undefined(0)));
     // A switch loses it.
     let mut code = vec![
-        multiply(MulOp::MultOp),
+        multiply(MulOp::MultOp, 0),
         sig(Signals::THRSW, None),
         nop(),
         nop(),
-        multiply(MulOp::UMul24),
+        multiply(MulOp::UMul24, 0),
         sig(Signals::THRSW, None),
         sig(Signals::THRSW, None),
         nop(),
@@ -453,7 +454,7 @@ fn a_signal_never_writes_a_peripheral() {
 #[test]
 fn an_operation_writes_only_where_the_compiler_has_it_write() {
     let tmu_wait = add(AddOp::TmuWt, Some(Dest::Reg(rf(5))), None);
-    let mut multop = multiply(MulOp::MultOp);
+    let mut multop = multiply(MulOp::MultOp, 0);
     if let Instruction::Alu(alu) = &mut multop {
         alu.mul.dest = Some(Dest::Reg(rf(5)));
     }

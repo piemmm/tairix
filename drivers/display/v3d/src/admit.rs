@@ -9,10 +9,13 @@
 //! over every path (`walk`) proves each register, accumulator and flag
 //! written before it is read — the payload alone written at entry, a thread
 //! switch losing the accumulators, the flags and rtop — so no context reads
-//! another's leftovers in the register file, and that a draw's program leaves
-//! none of another's in what it gives. The walk also holds the uniform stream
-//! to one position on every path and never past its end, holds the TMU's
-//! queues to their depth, and finds every path ending at the thread's end.
+//! another's leftovers in the register file, that a draw's program leaves
+//! none of another's in what it gives, and that nothing crosses the lanes but
+//! what the program made in every one of them: a lane the hardware never
+//! started, or gave nothing, may hold another context's. The walk also holds
+//! the uniform stream to one position on every path and never past its end,
+//! holds the TMU's queues to their depth, and finds every path ending at the
+//! thread's end.
 
 mod walk;
 
@@ -23,9 +26,9 @@ use tairix_spirv::Stage;
 
 use crate::cl::MAX_TARGETS;
 use crate::program::{
-    invocations, Binding, Form, Program, RecordKind, Setting, Threads, TileAccess, Uniform,
-    CENTRE_W, CENTROID_W, MAX_INSTRUCTIONS, MAX_RECORDS, MAX_UNIFORMS, MAX_VARYINGS, PAYLOAD,
-    RASTER_DEPTH, SAMPLES, SHADED_ROWS, SLOT_BYTES,
+    fills_batches, invocations, Binding, Form, Program, RecordKind, Setting, Threads, TileAccess,
+    Uniform, CENTRE_W, CENTROID_W, MAX_INSTRUCTIONS, MAX_RECORDS, MAX_UNIFORMS, MAX_VARYINGS,
+    PAYLOAD, RASTER_DEPTH, SAMPLES, SHADED_ROWS, SLOT_BYTES,
 };
 use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Instruction, Magic, MsfIgnore,
@@ -65,7 +68,8 @@ pub enum Refusal {
     Branch(usize),
     /// A sequence rule broken: two peripheral accesses or two uniform reads
     /// in one instruction, thread switches too close, an SFU result landing
-    /// past a switch, or the end's instructions doing what they may not.
+    /// past a switch, an accumulator rotated the instruction after it was
+    /// written, or the end's instructions doing what they may not.
     Sequence(usize),
     /// The uniform stream read past its end, at two positions where paths
     /// meet, or a branch's entry not its offset.
@@ -86,6 +90,9 @@ pub enum Refusal {
     Varyings(usize),
     /// The lanes told to cover a sample not proved theirs.
     Coverage(usize),
+    /// A value crossing the lanes that is not proved the program's own in every
+    /// one, or the first lane of a flag that is not.
+    Crossing(usize),
     /// The tile buffer reached before the program's last switch, which one
     /// started past it never makes, or other than as its pipeline has it in
     /// turn; a path ending with an access unmade; or, once it is read, anything
@@ -114,6 +121,7 @@ impl Refusal {
             | Self::Rows(at)
             | Self::Varyings(at)
             | Self::Coverage(at)
+            | Self::Crossing(at)
             | Self::Tile(at)
             | Self::End(at) => Some(at),
             Self::Size | Self::Layout => None,
@@ -140,6 +148,20 @@ struct Rules {
     tile: ArrayVec<TilePart, MAX_TILE_PARTS>,
     /// Whether it reads the tile buffer.
     reads_tile: bool,
+    /// The lanes of its batches the hardware starts.
+    started: Started,
+}
+
+/// Which lanes of a batch the hardware starts, and for whom.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Started {
+    /// Every one, for one workgroup.
+    Every,
+    /// Some, for one workgroup or one draw: the rest hold what another
+    /// context's thread may have left there.
+    Some,
+    /// Some for each of several workgroups, none of which reads another's.
+    Several,
 }
 
 /// How an instruction reaches the tile buffer.
@@ -186,11 +208,20 @@ impl Rules {
             rows: 0,
             tile: ArrayVec::new(),
             reads_tile: false,
+            started: Started::Some,
         };
         match (setting, form) {
             (Setting::Compute(size), Form::Compute(form)) if form.workgroup_size == *size => {
+                let packing = form.packing().ok_or(Refusal::Layout)?;
                 Ok(Self {
                     entry: registers(&PAYLOAD),
+                    started: if packing.groups() > 1 {
+                        Started::Several
+                    } else if fills_batches(*size) {
+                        Started::Every
+                    } else {
+                        Started::Some
+                    },
                     ..rules
                 })
             }
@@ -233,6 +264,12 @@ impl Rules {
             _ => Err(Refusal::Layout),
         }
     }
+
+    /// Whether anything may cross its lanes: they compute for one workgroup, or
+    /// one draw.
+    fn together(&self) -> bool {
+        self.started != Started::Several
+    }
 }
 
 fn is_sfu(op: AddOp) -> bool {
@@ -249,19 +286,18 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
         Stage::Vertex => is_vpm(op),
         Stage::Fragment => match op {
             AddOp::FDx | AddOp::FDy => rules.quads,
-            AddOp::FMin | AddOp::FMax => rules.reads_tile,
-            _ => matches!(
-                op,
-                AddOp::Msf | AddOp::SetMsf | AddOp::Revf | AddOp::FxCd | AddOp::FyCd
-            ),
+            _ => matches!(op, AddOp::SetMsf | AddOp::Revf | AddOp::FxCd | AddOp::FyCd),
         },
     };
     its_stage_s
+        || (is_first(op) && rules.together())
         || matches!(
             op,
             AddOp::Nop
                 | AddOp::FAdd
                 | AddOp::FSub
+                | AddOp::FMin
+                | AddOp::FMax
                 | AddOp::Add
                 | AddOp::Sub
                 | AddOp::Min
@@ -291,9 +327,15 @@ fn add_allowed(op: AddOp, rules: &Rules) -> bool {
                 | AddOp::Clz
                 | AddOp::Tidx
                 | AddOp::Eidx
+                | AddOp::Msf
                 | AddOp::TmuWt
         )
         || is_sfu(op)
+}
+
+/// Whether `op` answers which lane is the first a flag is set, or clear, in.
+const fn is_first(op: AddOp) -> bool {
+    matches!(op, AddOp::FlaFirst | AddOp::FlnaFirst)
 }
 
 /// Whether `op` reads or writes the VPM or waits for it.
@@ -327,14 +369,16 @@ fn mul_allowed(op: MulOp) -> bool {
     )
 }
 
-/// Whether the compiler writes the magic address in a program of `stage`.
-fn magic_allowed(magic: Magic, stage: Stage) -> bool {
-    let its_stage_s = match stage {
+/// Whether the compiler writes the magic address in a program of `rules`: never
+/// `r5`, which copies each quad's first lane to its others.
+fn magic_allowed(magic: Magic, rules: &Rules) -> bool {
+    let its_stage_s = match rules.stage {
         Stage::Compute => magic == Magic::Syncb,
         Stage::Vertex => false,
         Stage::Fragment => writes_tile(magic),
     };
     its_stage_s
+        || (magic == Magic::R5rep && rules.together())
         || matches!(
             magic,
             Magic::R0
@@ -342,7 +386,6 @@ fn magic_allowed(magic: Magic, stage: Stage) -> bool {
                 | Magic::R2
                 | Magic::R3
                 | Magic::R4
-                | Magic::R5
                 | Magic::Nop
                 | Magic::Tmud
                 | Magic::Tmua
@@ -368,28 +411,14 @@ const fn issues_lookup(magic: Magic) -> bool {
     )
 }
 
-fn acc_bit(mux: Mux) -> Option<u8> {
-    match mux {
-        Mux::R0 => Some(0),
-        Mux::R1 => Some(1),
-        Mux::R2 => Some(2),
-        Mux::R3 => Some(3),
-        Mux::R4 => Some(4),
-        Mux::R5 => Some(5),
-        Mux::A | Mux::B => None,
-    }
-}
+/// `r5`, which holds what a uniform or a varying's constant is loaded as, and
+/// what one lane gives several.
+const R5: u8 = 5;
 
-fn magic_acc(magic: Magic) -> Option<u8> {
-    match magic {
-        Magic::R0 => Some(0),
-        Magic::R1 => Some(1),
-        Magic::R2 => Some(2),
-        Magic::R3 => Some(3),
-        Magic::R4 => Some(4),
-        Magic::R5 => Some(5),
-        _ => None,
-    }
+/// Whether a write to `magic` writes each lane its own of an accumulator: any
+/// but `r5`.
+fn lane_acc(magic: Magic) -> bool {
+    magic.accumulator().is_some_and(|k| k != R5)
 }
 
 /// Which of an operation's flags a push or update reads.
@@ -422,6 +451,7 @@ fn flag_kind(push: crate::qpu::Push, update: Update) -> Option<FlagKind> {
 fn add_flags(op: AddOp, kind: FlagKind) -> bool {
     match kind {
         FlagKind::Carry => matches!(op, AddOp::Add | AddOp::Sub | AddOp::Min | AddOp::FCmp),
+        FlagKind::Zero if matches!(op, AddOp::Msf | AddOp::Eidx) => true,
         FlagKind::Zero | FlagKind::Negative => matches!(
             op,
             AddOp::Add
@@ -466,6 +496,9 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     if rules.reads_tile {
         known = known | Signals::LDTLB | Signals::LDTLBU;
     }
+    if rules.together() {
+        known = known | Signals::ROT;
+    }
     if !known.contains(alu.signals) {
         return Err(Refusal::Operation(ip));
     }
@@ -474,7 +507,7 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     for (pack, dest) in [(alu.add.pack, alu.add.dest), (alu.mul.pack, alu.mul.dest)] {
         let kept = match dest {
             Some(Dest::Reg(_)) => true,
-            Some(Dest::Magic(magic)) => magic_acc(magic).is_some(),
+            Some(Dest::Magic(magic)) => lane_acc(magic),
             None => false,
         };
         if pack != Pack::None && (pack != Pack::L || !kept) {
@@ -510,7 +543,7 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     for dest in dests.into_iter().flatten() {
         match dest {
             Dest::Reg(reg) if reg.index() >= partition => return Err(Refusal::Partition(ip)),
-            Dest::Magic(magic) if !magic_allowed(magic, rules.stage) => {
+            Dest::Magic(magic) if !magic_allowed(magic, rules) => {
                 return Err(Refusal::Operation(ip))
             }
             _ => {}
@@ -523,7 +556,33 @@ fn check_static(alu: &Alu, ip: usize, threads: Threads, rules: &Rules) -> Result
     if let CondField::Flags(flags) = alu.cond {
         check_flags(alu, flags, ip)?;
     }
+    check_rotation(alu, ip)?;
     check_sequence(alu, ip)
+}
+
+/// A rotation as the compiler makes one: of an accumulator but `r5`, up so many
+/// lanes, moved whole into every lane.
+fn check_rotation(alu: &Alu, ip: usize) -> Result<(), Refusal> {
+    let ReadB::Rotate(rotation) = alu.raddr_b else {
+        return Ok(());
+    };
+    let across = alu
+        .mul
+        .a
+        .is_some_and(|input| input.mux.accumulator().is_some_and(|k| k != R5));
+    let plain = match alu.cond {
+        CondField::Flags(flags) => {
+            flags.mul_cond == Cond::Always
+                && flags.mul_push == crate::qpu::Push::None
+                && flags.mul_update == Update::None
+        }
+        CondField::SignalDest(_) => false,
+    };
+    if alu.mul.op == MulOp::Mov && rotation.lanes().is_some() && across && plain {
+        Ok(())
+    } else {
+        Err(Refusal::Operation(ip))
+    }
 }
 
 /// Whether a write to `magic` hands the TMU or the barrier work.
@@ -532,21 +591,20 @@ const fn starts_work(magic: Magic) -> bool {
 }
 
 /// Each destination one its operation writes as the compiler writes it: a
-/// signal's into the register file or an accumulator, never a peripheral, and
-/// a varying's never where its constant lands; a wait, `multop` and a
-/// narrowed coverage into nothing; `syncb` by `barrierid` alone, which writes
-/// nothing else; the TMU's data, its addresses, a sync, the VPM's rows and the
-/// tile buffer whole, so every lane issues each access and reads back what it
-/// asked for, and gives what it was asked for.
+/// signal's into the register file or an accumulator each lane has its own of,
+/// never a peripheral; a wait, `multop` and a narrowed coverage into nothing;
+/// `syncb` by `barrierid` alone, which writes nothing else; `r5rep`, the TMU's
+/// data, its addresses, a sync, the VPM's rows and the tile buffer whole, so
+/// every lane issues each access and reads back what it asked for, and gives
+/// what it was asked for.
 fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
     let refused = Err(Refusal::Operation(ip));
     if let CondField::SignalDest(dest) = alu.cond {
         let held = match dest {
             Dest::Reg(_) => true,
-            Dest::Magic(magic) => magic_acc(magic).is_some(),
+            Dest::Magic(magic) => lane_acc(magic),
         };
-        let lands = alu.signals.contains(Signals::LDVARY) && dest == Dest::Magic(Magic::R5);
-        if !held || lands {
+        if !held {
             return refused;
         }
     }
@@ -568,7 +626,9 @@ fn check_destinations(alu: &Alu, ip: usize) -> Result<(), Refusal> {
     // lanes it writes, which the walk holds to a write.
     for (dest, cond) in [(alu.add.dest, add_cond), (alu.mul.dest, mul_cond)] {
         let whole_only = matches!(dest, Some(Dest::Magic(magic))
-            if (starts_work(magic) && !issues_lookup(magic)) || writes_tile(magic));
+            if (starts_work(magic) && !issues_lookup(magic))
+                || writes_tile(magic)
+                || magic == Magic::R5rep);
         if whole_only && cond != Cond::Always {
             return refused;
         }
@@ -850,6 +910,9 @@ pub fn admit(program: &Program, setting: &Setting, layout: &Layout<'_>) -> Resul
 #[cfg(test)]
 #[path = "admit_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod cross_tests;
 
 #[cfg(test)]
 mod draw_tests;

@@ -5,9 +5,11 @@
 //! appearance, widened over each loop it is live into: an interval. An
 //! interval a thread switch or a varying's load crosses lives in the register
 //! file, the accumulators being lost across one; an SFU's result lives there
-//! too, and `r5` holds only what `ldunif` loads. Where the registers run out
-//! at two threads, a value is spilled to the lane's scratch through the TMU,
-//! and one loaded from the uniform stream is read again instead.
+//! too, and `r5` holds only what `ldunif` loads and what `r5rep` spreads. What
+//! crosses the lanes lives in accumulators alone, given them before the rest
+//! are placed around it. Where the registers run out at two threads, a value is
+//! spilled to the lane's scratch through the TMU, and one loaded from the
+//! uniform stream is read again instead.
 
 use alloc::vec::Vec;
 
@@ -15,7 +17,7 @@ use tairix_inline::ArrayVec;
 
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src, ROW};
 use super::memory::{issue, regular};
-use super::select::{Selected, TempInfo};
+use super::select::{Kept, Selected, TempInfo};
 use super::{filled, imm, push, Refusal};
 use crate::program::{Record, Threads, Uniform, ENTRY_REGISTERS};
 use crate::qpu::{AddOp, BranchCond, Magic, MulOp, Push, ACCUMULATORS};
@@ -62,8 +64,6 @@ struct Interval {
     end: u32,
     /// Whether what the accumulators hold is lost strictly inside it.
     crosses: bool,
-    /// Whether `r5` holds a row of the VPM at any point inside it.
-    meets_row: bool,
 }
 
 /// The positions of the program's instructions, its loops and the runs of
@@ -76,8 +76,10 @@ struct Shape {
     loops: Vec<(u32, u32)>,
     /// The first and last positions of each run no spill code enters: from
     /// the first TMU write after a collection to the last word it collects,
-    /// from a VPM row's load to its store, and the program's last segment
-    /// with the switch into it.
+    /// from a VPM row's load to its store, from a write of flag A or rtop that
+    /// spill code cannot make again to its last read, while a value lives in
+    /// accumulators alone, and the program's last segment with the switch into
+    /// it.
     windows: Vec<(u32, u32)>,
     /// The first and last positions of each run `r5` holds a VPM row in.
     rows: Vec<(u32, u32)>,
@@ -114,8 +116,47 @@ fn ends_window(inst: &MInst) -> bool {
     inst.sig == Sig::LdTmu || inst.op == Op::Add(AddOp::TmuWt)
 }
 
+/// `runs` in order, each taking in those that reach into it.
+fn merged(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    runs.sort_unstable();
+    runs.dedup_by(|next, run| {
+        let within = next.0 <= run.1;
+        if within {
+            run.1 = run.1.max(next.1);
+        }
+        within
+    });
+    runs
+}
+
+/// The first and last positions each of `temps` that lives in accumulators
+/// alone is named at in `blocks`.
+fn brief(blocks: &[MBlock], temps: &[TempInfo]) -> Result<Vec<(u32, u32)>, Refusal> {
+    if !temps.iter().any(|temp| temp.kept.briefly()) {
+        return Ok(Vec::new());
+    }
+    let mut spans: Vec<Option<(u32, u32)>> = filled(temps.len(), None)?;
+    let insts = blocks.iter().flat_map(|block| &block.insts);
+    for (pos, inst) in (0u32..).zip(insts) {
+        for t in inst.reads().chain(inst.dst).filter_map(temp_of) {
+            if temps
+                .get(t as usize)
+                .is_some_and(|temp| temp.kept.briefly())
+            {
+                let span = spans.get_mut(t as usize).ok_or(Refusal::Malformed)?;
+                *span = Some(span.map_or((pos, pos), |(first, _)| (first, pos)));
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    for run in spans.into_iter().flatten() {
+        push(&mut runs, run)?;
+    }
+    Ok(runs)
+}
+
 impl Shape {
-    fn of(blocks: &[MBlock]) -> Result<Self, Refusal> {
+    fn of(blocks: &[MBlock], temps: &[TempInfo], lost: &SwitchLost) -> Result<Self, Refusal> {
         let mut starts = Vec::new();
         let mut losses = Vec::new();
         let mut windows = Vec::new();
@@ -123,7 +164,8 @@ impl Shape {
         let mut pos = 0u32;
         let mut tmu = Window::default();
         for block in blocks {
-            push(&mut starts, pos)?;
+            let first = pos;
+            push(&mut starts, first)?;
             let mut row = None;
             let mut last_segment = None;
             for inst in &block.insts {
@@ -166,8 +208,21 @@ impl Shape {
             if let Some(switch) = last_segment {
                 push(&mut windows, (switch, pos - 1))?;
             }
+            let lost = lost.before.get(first as usize..pos as usize);
+            let mut at = first;
+            for run in lost.unwrap_or(&[]).chunk_by(|a, b| a == b) {
+                let next = at + u32::try_from(run.len()).map_err(|_| Refusal::Budget)?;
+                if run.first() == Some(&Lost::Held) {
+                    push(&mut windows, (at.saturating_sub(1).max(first), next - 1))?;
+                }
+                at = next;
+            }
         }
         push(&mut starts, pos)?;
+        for run in brief(blocks, temps)? {
+            push(&mut windows, run)?;
+        }
+        let windows = merged(windows);
         let mut loops = Vec::new();
         for (at, block) in blocks.iter().enumerate() {
             if let Some(Exit::Branch {
@@ -177,12 +232,8 @@ impl Shape {
                 for t in [Some(target), otherwise].into_iter().flatten() {
                     if t as usize <= at {
                         let first = *starts.get(t as usize).ok_or(Refusal::Malformed)?;
-                        let last = starts
-                            .get(at + 1)
-                            .copied()
-                            .ok_or(Refusal::Malformed)?
-                            .saturating_sub(1);
-                        push(&mut loops, (first, last.max(first)))?;
+                        let end = *starts.get(at + 1).ok_or(Refusal::Malformed)?;
+                        push(&mut loops, (first, end.saturating_sub(1).max(first)))?;
                     }
                 }
             }
@@ -279,15 +330,10 @@ fn intervals(
             let at = shape.losses.partition_point(|&s| s <= start);
             shape.losses.get(at).is_some_and(|&s| s < end)
         };
-        let meets_row = {
-            let at = shape.rows.partition_point(|&(_, stored)| stored <= start);
-            shape.rows.get(at).is_some_and(|&(loaded, _)| loaded < end)
-        };
         *out.get_mut(t).ok_or(Refusal::Malformed)? = Some(Interval {
             start,
             end,
             crosses,
-            meets_row,
         });
     }
     Ok(out)
@@ -335,6 +381,79 @@ impl RangeMax {
     }
 }
 
+/// A run of positions an accumulator is spoken for in: one `r5` holds a row of
+/// the VPM in, or one a temporary is live in.
+struct Spoken {
+    run: (u32, u32),
+    held: Option<(u32, Kept)>,
+}
+
+/// The accumulators spoken for before the scan: `r5` where it holds a row of
+/// the VPM, and each a temporary living in accumulators alone is given.
+struct Reserved {
+    /// Each accumulator's runs, in order and apart.
+    runs: [Vec<(u32, u32)>; ACCUMULATORS],
+    given: Vec<(u32, Loc)>,
+}
+
+impl Reserved {
+    /// What `temps`, live as `intervals` say, and `rows` take. Selection holds
+    /// no more at once than there are, none across what loses them.
+    fn of(
+        rows: &[(u32, u32)],
+        intervals: &[Option<Interval>],
+        temps: &[TempInfo],
+    ) -> Result<Self, Refusal> {
+        let mut order: Vec<Spoken> = Vec::new();
+        for &run in rows {
+            push(&mut order, Spoken { run, held: None })?;
+        }
+        for (t, (interval, temp)) in (0u32..).zip(intervals.iter().zip(temps)) {
+            if let Some(interval) = interval.filter(|_| temp.kept.briefly()) {
+                if interval.crosses {
+                    return Err(Refusal::Malformed);
+                }
+                let run = (interval.start, interval.end);
+                let held = Some((t, temp.kept));
+                push(&mut order, Spoken { run, held })?;
+            }
+        }
+        order.sort_unstable_by_key(|spoken| spoken.run.0);
+        let mut runs: [Vec<(u32, u32)>; ACCUMULATORS] = [const { Vec::new() }; ACCUMULATORS];
+        let mut given = Vec::new();
+        for Spoken { run, held } in order {
+            let across = held.is_some_and(|(_, kept)| kept == Kept::Rotated);
+            let of = if across { 0..5 } else { 5..ACCUMULATORS };
+            let free = |runs: &Vec<(u32, u32)>| runs.last().is_none_or(|&(_, last)| last <= run.0);
+            let (k, taken) = runs
+                .iter_mut()
+                .enumerate()
+                .skip(of.start)
+                .take(of.len())
+                .find(|(_, runs)| free(runs))
+                .ok_or(Refusal::Malformed)?;
+            push(taken, run)?;
+            if let Some((t, _)) = held {
+                let k = u8::try_from(k).map_err(|_| Refusal::Malformed)?;
+                push(&mut given, (t, Loc::Acc(k)))?;
+            }
+        }
+        Ok(Self { runs, given })
+    }
+
+    /// The accumulators, a bit each, spoken for at any point inside `interval`.
+    fn during(&self, interval: Interval) -> u8 {
+        let mut taken = 0;
+        for (k, runs) in self.runs.iter().enumerate() {
+            let at = runs.partition_point(|&(_, last)| last <= interval.start);
+            if runs.get(at).is_some_and(|&(first, _)| first < interval.end) {
+                taken |= 1 << k;
+            }
+        }
+        taken
+    }
+}
+
 /// A temporary's register each, or the values to spill where the registers
 /// ran out.
 enum Scan {
@@ -342,17 +461,14 @@ enum Scan {
     Spill(Vec<u32>),
 }
 
+/// [`Needs::acc`]'s bit for `r5`, past those any value may be given.
+const R5: u8 = 1 << 5;
+
 /// What a temporary's register may be, and would best be.
 #[derive(Copy, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bars or prefers registers of its own"
-)]
 struct Needs {
-    /// Whether it may be an accumulator.
-    acc: bool,
-    /// Whether it may be `r5`.
-    r5: bool,
+    /// The accumulators it may be, a bit each.
+    acc: u8,
     /// Whether it is live so briefly that an accumulator is best.
     short: bool,
     /// Whether one of the registers a thread's successor is started with is
@@ -380,8 +496,7 @@ impl Busy {
         let held = Some((end, t));
         if let Some(loc) = needs.copied {
             let slot = match loc {
-                Loc::Acc(5) if !needs.r5 => None,
-                Loc::Acc(k) if needs.acc => self.acc.get_mut(usize::from(k)),
+                Loc::Acc(k) if needs.acc & 1 << k != 0 => self.acc.get_mut(usize::from(k)),
                 Loc::Rf(at) if !needs.late || at >= ENTRY_REGISTERS => {
                     self.rf.get_mut(usize::from(at))
                 }
@@ -393,7 +508,7 @@ impl Busy {
             }
         }
         let take_acc = |acc: &mut [Option<(u32, u32)>; ACCUMULATORS]| -> Option<Loc> {
-            if needs.r5 && acc[5].is_none() {
+            if needs.acc & R5 != 0 && acc[5].is_none() {
                 acc[5] = held;
                 return Some(Loc::Acc(5));
             }
@@ -401,11 +516,11 @@ impl Busy {
                 .iter_mut()
                 .enumerate()
                 .take(5)
-                .find(|(_, s)| s.is_none())?;
+                .find(|(k, s)| needs.acc & 1 << k != 0 && s.is_none())?;
             *slot = held;
             u8::try_from(k).ok().map(Loc::Acc)
         };
-        if needs.acc && (needs.short || needs.r5) {
+        if needs.short || needs.acc & R5 != 0 {
             if let Some(loc) = take_acc(&mut self.acc) {
                 return Some(loc);
             }
@@ -420,22 +535,16 @@ impl Busy {
             self.next_rf = at + 1;
             return u8::try_from(at).ok().map(Loc::Rf);
         }
-        if needs.acc {
-            return take_acc(&mut self.acc);
-        }
-        None
+        take_acc(&mut self.acc)
     }
 
     /// The occupants a temporary of these needs could be given the place of.
     fn rivals(&self, needs: Needs) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let accs = match (needs.acc, needs.r5) {
-            (false, _) => 0,
-            (true, false) => ACCUMULATORS - 1,
-            (true, true) => ACCUMULATORS,
-        };
+        let accs = self.acc.iter().enumerate();
+        let accs = accs.filter(move |(k, _)| needs.acc & 1 << k != 0);
         self.rf
             .iter()
-            .chain(self.acc.iter().take(accs))
+            .chain(accs.map(|(_, slot)| slot))
             .flatten()
             .copied()
     }
@@ -449,15 +558,28 @@ impl Busy {
     }
 }
 
-/// The registers' assignment by linear scan, `copied` naming what each
-/// temporary first written by a copy copies.
+/// Whether a temporary is spilled where the registers run out.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Spilled {
+    /// Never.
+    Never,
+    /// Once nothing else may be: its spill code goes round a write of flag A or
+    /// rtop and what reads that, so it is held over both all the same.
+    Last,
+    /// As soon as it reaches furthest.
+    Freely,
+}
+
+/// The registers' assignment by linear scan around those `fixed` and those
+/// `reserved`, `copied` naming what each temporary first written by a copy
+/// copies.
 fn scan(
     intervals: &[Option<Interval>],
     info: &[TempInfo],
-    fixed: &[(u32, u8)],
+    (fixed, reserved): (&[(u32, u8)], &Reserved),
     copied: &[Option<u32>],
     threads: Threads,
-    spillable: &dyn Fn(u32) -> bool,
+    spilled_when: &dyn Fn(u32) -> Spilled,
 ) -> Result<Scan, Failure> {
     let mut order: Vec<u32> = Vec::new();
     for (t, interval) in intervals.iter().enumerate() {
@@ -490,9 +612,12 @@ fn scan(
             *slot = Some(Loc::Rf(rf));
         }
     }
+    for &(t, loc) in &reserved.given {
+        *assigned.get_mut(t as usize).ok_or(Refusal::Malformed)? = Some(loc);
+    }
     let mut spilled = Vec::new();
     for &t in &order {
-        if fixed.iter().any(|&(f, _)| f == t) {
+        if assigned.get(t as usize).copied().flatten().is_some() {
             continue;
         }
         let Some(interval) = intervals.get(t as usize).copied().flatten() else {
@@ -509,8 +634,16 @@ fn scan(
         busy.acc.iter_mut().for_each(expire);
         let temp = info.get(t as usize).copied().unwrap_or_default();
         let needs = Needs {
-            acc: !interval.crosses && !temp.rf_only,
-            r5: temp.remat.is_some() && !interval.meets_row,
+            acc: if interval.crosses || temp.kept == Kept::File {
+                0
+            } else {
+                let any = if temp.remat.is_some() {
+                    R5 | (R5 - 1)
+                } else {
+                    R5 - 1
+                };
+                any & !reserved.during(interval)
+            },
             short: interval.end - interval.start <= SHORT,
             late: temp.late,
             copied: copied
@@ -528,7 +661,7 @@ fn scan(
             let victim = furthest(
                 rivals.chain(core::iter::once((interval.end, t))),
                 fixed,
-                spillable,
+                spilled_when,
             )
             .ok_or(Failure::Exhausted)?;
             push(&mut spilled, victim)?;
@@ -570,27 +703,36 @@ fn copied(blocks: &[MBlock], temps: usize) -> Result<Vec<Option<u32>>, Refusal> 
     Ok(copied)
 }
 
-/// Of `live` intervals, by their ends and temporaries, the spillable one
-/// reaching furthest.
+/// Of `live` intervals, by their ends and temporaries, the one spilled: of
+/// those spilled soonest, the one reaching furthest.
 fn furthest(
     live: impl Iterator<Item = (u32, u32)>,
     fixed: &[(u32, u8)],
-    spillable: &dyn Fn(u32) -> bool,
+    spilled_when: &dyn Fn(u32) -> Spilled,
 ) -> Option<u32> {
     let mut victim = None;
-    let mut reach = 0;
+    let mut most = (Spilled::Last, 0);
     for (end, holder) in live {
-        if end >= reach && spillable(holder) && !fixed.iter().any(|&(f, _)| f == holder) {
-            reach = end;
+        let rank = (spilled_when(holder), end);
+        if rank >= most && !fixed.iter().any(|&(f, _)| f == holder) {
+            most = rank;
             victim = Some(holder);
         }
     }
     victim
 }
 
-/// Every temporary in `blocks` replaced by its register, and each move of a
-/// register onto itself dropped.
-fn rewrite(blocks: &mut [MBlock], assigned: &[Option<Loc>]) -> Result<(), Refusal> {
+/// Every temporary in `blocks`, of `temps`, replaced by its register, `r5`
+/// written through `r5rep`, and each move of a register onto itself dropped.
+fn rewrite(
+    blocks: &mut [MBlock],
+    temps: &[TempInfo],
+    assigned: &[Option<Loc>],
+) -> Result<(), Refusal> {
+    let replicated = |loc: Loc| {
+        let kept = temp_of(loc).and_then(|t| temps.get(t as usize));
+        kept.is_some_and(|temp| temp.kept == Kept::Replicated)
+    };
     let place = |loc: Loc| -> Result<Loc, Refusal> {
         match loc {
             Loc::Temp(t) => assigned
@@ -610,9 +752,14 @@ fn rewrite(blocks: &mut [MBlock], assigned: &[Option<Loc>]) -> Result<(), Refusa
                 }
             }
             if let Some(dst) = inst.dst {
-                inst.dst = Some(place(dst)?);
+                inst.dst = Some(if replicated(dst) {
+                    Loc::Magic(Magic::R5rep)
+                } else {
+                    place(dst)?
+                });
             }
             let trivial = inst.op == Op::Mul(MulOp::Mov)
+                && !inst.rotates()
                 && !inst.writes_flags()
                 && inst.a.is_some_and(|a| Some(a) == inst.dst.map(Src::Loc));
             if !trivial {
@@ -622,6 +769,20 @@ fn rewrite(blocks: &mut [MBlock], assigned: &[Option<Loc>]) -> Result<(), Refusa
         block.insts = kept;
     }
     Ok(())
+}
+
+/// The payload's copies, which keep its registers: each the temporary of one,
+/// and the register it copies.
+fn payload(blocks: &[MBlock]) -> Result<Vec<(u32, u8)>, Refusal> {
+    let mut fixed = Vec::new();
+    for inst in blocks.first().into_iter().flat_map(|first| &first.insts) {
+        if let (Op::Mul(MulOp::Mov), Some(Loc::Temp(t)), Some(Src::Loc(Loc::Rf(rf)))) =
+            (inst.op, inst.dst, inst.a)
+        {
+            push(&mut fixed, (t, rf))?;
+        }
+    }
+    Ok(fixed)
 }
 
 /// The program's temporaries all given registers: four threads' or two's,
@@ -646,33 +807,30 @@ pub(super) fn allocate(
     if let Some(info) = exec.and_then(|exec| temps.get_mut(exec as usize)) {
         info.no_spill = true;
     }
-    // The payload's copies keep its registers.
-    let mut fixed = Vec::new();
-    if let Some(first) = blocks.first() {
-        for inst in &first.insts {
-            if let (Op::Mul(MulOp::Mov), Some(Loc::Temp(t)), Some(Src::Loc(Loc::Rf(rf)))) =
-                (inst.op, inst.dst, inst.a)
-            {
-                push(&mut fixed, (t, rf))?;
-            }
-        }
-    }
+    let fixed = payload(&blocks)?;
     for _ in 0..MAX_ROUNDS {
-        let shape = Shape::of(&blocks)?;
         let lost = SwitchLost::of(&blocks, exec)?;
+        let shape = Shape::of(&blocks, &temps, &lost)?;
         let intervals = intervals(&blocks, &shape, temps.len())?;
-        let may_spill = spillable(&blocks, &shape, &lost, temps.len())?;
+        let reserved = Reserved::of(&shape.rows, &intervals, &temps)?;
+        let spillable = spillable(&blocks, &shape, &lost, temps.len())?;
         // A uniform is read again by an ldunif alone, which neither waits
         // on the TMU nor switches threads.
-        let spillable = |t: u32| {
+        let spilled_when = |t: u32| {
             let info = temps.get(t as usize).copied().unwrap_or_default();
-            !info.no_spill
-                && (info.remat.is_some() || may_spill.get(t as usize).copied().unwrap_or(false))
+            if info.no_spill {
+                Spilled::Never
+            } else if info.remat.is_some() {
+                Spilled::Freely
+            } else {
+                spillable.get(t as usize).copied().unwrap_or(Spilled::Never)
+            }
         };
         let copied = copied(&blocks, temps.len())?;
-        match scan(&intervals, &temps, &fixed, &copied, threads, &spillable)? {
+        let taken = (fixed.as_slice(), &reserved);
+        match scan(&intervals, &temps, taken, &copied, threads, &spilled_when)? {
             Scan::Assigned(assigned) => {
-                rewrite(&mut blocks, &assigned)?;
+                rewrite(&mut blocks, &temps, &assigned)?;
                 return Ok(Allocated {
                     blocks,
                     scratch_slots,
@@ -704,7 +862,8 @@ pub(super) fn allocate(
                     };
                     // Code placed before an instruction moved it.
                     let (shape, lost) = if moved {
-                        (Shape::of(&blocks)?, SwitchLost::of(&blocks, exec)?)
+                        let lost = SwitchLost::of(&blocks, exec)?;
+                        (Shape::of(&blocks, &temps, &lost)?, lost)
                     } else {
                         (shape, lost)
                     };
@@ -973,16 +1132,22 @@ fn completes(insts: &[MInst], at: usize) -> bool {
 /// Whether each temporary can be spilled: no use inside a window reached by
 /// a definition inside it, and none of its spill code — a fill before each
 /// use or the window holding it, a store after each definition or its window
-/// — where flag A or rtop holds a value read later that spill code cannot
-/// make again: its thread switch loses them, and only flag A holding each
-/// lane's activity is pushed again after it.
+/// — where flag A or rtop holds, from one block to another, a value that spill
+/// code cannot make again: its thread switch loses them, and only flag A
+/// holding each lane's activity is pushed again after it. One read or written
+/// while either holds such a value is spilled last.
 fn spillable(
     blocks: &[MBlock],
     shape: &Shape,
     lost: &SwitchLost,
     temps: usize,
-) -> Result<Vec<bool>, Refusal> {
-    let mut ok = filled(temps, true)?;
+) -> Result<Vec<Spilled>, Refusal> {
+    let mut when = filled(temps, Spilled::Freely)?;
+    let mut held_to = |t: u32, most: Spilled| {
+        let slot = when.get_mut(t as usize).ok_or(Refusal::Malformed)?;
+        *slot = most.min(*slot);
+        Ok::<_, Refusal>(())
+    };
     let mut last_def: Vec<Option<u32>> = filled(temps, None)?;
     let mut pos = 0u32;
     for (k, block) in blocks.iter().enumerate() {
@@ -1002,20 +1167,25 @@ fn spillable(
                         .is_some_and(|d| d >= start)
                 });
                 if def_inside || fill_lost {
-                    *ok.get_mut(t as usize).ok_or(Refusal::Malformed)? = false;
+                    held_to(t, Spilled::Never)?;
+                } else if lost.at(pos, end, k) == Lost::Held {
+                    held_to(t, Spilled::Last)?;
                 }
             }
             if let Some(t) = inst.dst.and_then(temp_of) {
                 *last_def.get_mut(t as usize).ok_or(Refusal::Malformed)? = Some(pos);
-                let stored = !completes(&block.insts, at + 1);
-                if stored && lost.at(shape.store_after(pos) + 1, end, k) == Lost::Held {
-                    *ok.get_mut(t as usize).ok_or(Refusal::Malformed)? = false;
+                if !completes(&block.insts, at + 1) {
+                    if lost.at(shape.store_after(pos) + 1, end, k) == Lost::Held {
+                        held_to(t, Spilled::Never)?;
+                    } else if lost.at(pos + 1, end, k) == Lost::Held {
+                        held_to(t, Spilled::Last)?;
+                    }
                 }
             }
             pos += 1;
         }
     }
-    Ok(ok)
+    Ok(when)
 }
 
 /// Each use of `victims`, uniforms each, read again from the stream into a
@@ -1246,11 +1416,12 @@ fn spill_to(
                         None => new_temp(temps, TempInfo::default())?,
                     };
                     // What writes it may write nowhere else.
-                    let rf_only = temps.get(t as usize).ok_or(Refusal::Malformed)?.rf_only;
-                    temps
-                        .get_mut(fresh as usize)
-                        .ok_or(Refusal::Malformed)?
-                        .rf_only |= rf_only;
+                    if temps.get(t as usize).ok_or(Refusal::Malformed)?.kept == Kept::File {
+                        temps
+                            .get_mut(fresh as usize)
+                            .ok_or(Refusal::Malformed)?
+                            .kept = Kept::File;
+                    }
                     inst.dst = Some(Loc::Temp(fresh));
                     if completes(&insts, index + 1) {
                         started = Some((t, fresh));

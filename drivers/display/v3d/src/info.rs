@@ -83,9 +83,10 @@ const VIEWPORT_REACH: i32 = 2 * MAX_FRAME as i32;
 /// and the `Matrix` it implies, 16-bit floats and integers and their storage in
 /// buffers, push constants and between stages, the images it compiles — 1D
 /// images, cube arrays and texel buffers, gathers at computed offsets, the
-/// extended storage formats, queries, and storage reads naming no format — and
-/// derivatives fine or coarse.
-const CAPABILITIES: [Capability; 19] = [
+/// extended storage formats, queries, and storage reads naming no format —
+/// derivatives fine or coarse, and what a subgroup elects, votes, folds and
+/// casts.
+const CAPABILITIES: [Capability; 23] = [
     Capability::MATRIX,
     Capability::SHADER,
     Capability::FLOAT16,
@@ -101,6 +102,10 @@ const CAPABILITIES: [Capability; 19] = [
     Capability::IMAGE_QUERY,
     Capability::DERIVATIVE_CONTROL,
     Capability::STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+    Capability::GROUP_NON_UNIFORM,
+    Capability::GROUP_NON_UNIFORM_VOTE,
+    Capability::GROUP_NON_UNIFORM_ARITHMETIC,
+    Capability::GROUP_NON_UNIFORM_BALLOT,
     Capability::STORAGE_BUFFER16_BIT_ACCESS,
     Capability::UNIFORM_AND_STORAGE_BUFFER16_BIT_ACCESS,
     Capability::STORAGE_PUSH_CONSTANT16,
@@ -408,6 +413,10 @@ mod tests {
             Capability::UNIFORM_AND_STORAGE_BUFFER16_BIT_ACCESS,
             Capability::STORAGE_PUSH_CONSTANT16,
             Capability::STORAGE_INPUT_OUTPUT16,
+            Capability::GROUP_NON_UNIFORM,
+            Capability::GROUP_NON_UNIFORM_VOTE,
+            Capability::GROUP_NON_UNIFORM_ARITHMETIC,
+            Capability::GROUP_NON_UNIFORM_BALLOT,
         ] {
             assert!(info.capabilities.contains(&stated), "{stated:?}");
         }

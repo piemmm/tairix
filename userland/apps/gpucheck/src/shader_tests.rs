@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_abi::time::MonotonicClock;
-use tairix_gpu::{Device, Error, Loss};
+use tairix_gpu::{Device, Error, Loss, DEFAULT_SUBGROUP_SIZE};
 use tairix_spirv::{Admitted, Module, Version};
 use tairix_wgsl::Options;
 
@@ -52,7 +52,7 @@ fn kernel(source: &str) -> Kernel {
 }
 
 fn device(clock: Arc<dyn MonotonicClock + Send + Sync>) -> Device {
-    reference(clock).expect("a software device")
+    reference(DEFAULT_SUBGROUP_SIZE, clock).expect("a software device")
 }
 
 fn run(kernel: &Kernel, words: u32) -> Outcome {

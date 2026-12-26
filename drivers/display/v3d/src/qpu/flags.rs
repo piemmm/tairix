@@ -249,7 +249,9 @@ impl Signals {
     pub const LDTLBU: Self = Self(1 << 8);
     /// Mesa's `ucb`, whose effect no reference here documents.
     pub const UCB: Self = Self(1 << 9);
-    /// Mesa's `rot`, whose effect no reference here documents.
+    /// Rotate what the multiply ALU reads up the lanes, past the last to the
+    /// first, by what the second read address holds: an accumulator across all
+    /// sixteen, a register-file register within each quad.
     pub const ROT: Self = Self(1 << 10);
     /// Take the next uniform as a TMU write's configuration.
     pub const WRTMUC: Self = Self(1 << 11);

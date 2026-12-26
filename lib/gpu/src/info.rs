@@ -375,7 +375,8 @@ pub struct Limits {
     pub max_workgroup_memory: u32,
     /// The most bytes of registers and private memory one invocation holds.
     pub max_invocation_memory: u32,
-    /// The invocations a subgroup holds.
+    /// The invocations a subgroup holds: a workgroup's, in their order; of a
+    /// draw's, those the device shades together.
     pub subgroup_size: u32,
     /// The most vertex attributes a render pipeline reads, and one past the
     /// highest location one feeds: at most

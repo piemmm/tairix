@@ -10,6 +10,7 @@ use tairix_spirv::{Interpolation, Stage};
 pub use tairix_shaderir::ir::Binding;
 
 use crate::cl::MAX_TARGETS;
+use crate::csd::Packing;
 pub use crate::layout::UtileStep;
 
 /// The most instructions a program holds: with [`MAX_UNIFORMS`], what one
@@ -37,6 +38,13 @@ pub fn invocations(size: [u32; 3]) -> Option<u32> {
     size.iter()
         .try_fold(1u32, |all, &n| all.checked_mul(n))
         .filter(|n| (1..=MAX_WORKGROUP_INVOCATIONS).contains(n))
+}
+
+/// Whether a workgroup of `size` fills whole batches, so that the hardware
+/// starts every lane of each and no batch holds two workgroups' lanes.
+#[must_use]
+pub fn fills_batches(size: [u32; 3]) -> bool {
+    invocations(size).is_some_and(|n| n.is_multiple_of(LANES))
 }
 
 /// The bits of a compute payload's last word holding an invocation's index in
@@ -831,6 +839,17 @@ pub struct ComputeForm {
     pub workgroup_size: [u32; 3],
     /// The workgroup memory each workgroup takes, in bytes.
     pub workgroup_bytes: u32,
+    /// Whether no two workgroups share a batch, whose lanes compute together.
+    pub apart: bool,
+}
+
+impl ComputeForm {
+    /// How its workgroups are packed; `None` where the V3D runs none their
+    /// size.
+    #[must_use]
+    pub fn packing(&self) -> Option<Packing> {
+        Packing::of(invocations(self.workgroup_size)?, self.apart)
+    }
 }
 
 /// The numbers a vertex program reads, which the hardware fills rows of the

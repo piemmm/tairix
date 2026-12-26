@@ -135,10 +135,10 @@ struct Open {
 }
 
 impl Given {
-    pub(super) fn vertices(batch: &VertexBatch) -> Self {
+    pub(super) fn vertices(batch: &VertexBatch, leftover: u32) -> Self {
         let mut rows = alloc::vec![None; batch.rows as usize];
         let instance = batch.form.instance.then_some([batch.instance; N]);
-        let mut numbers = [UNGIVEN; N];
+        let mut numbers = [leftover; N];
         for (slot, &vertex) in numbers.iter_mut().zip(&batch.vertices) {
             *slot = vertex;
         }
@@ -202,7 +202,17 @@ impl Thread {
             bits(to - from)
         };
         let whole = enable == [true; N];
+        let first = |set: bool| {
+            let first = self.a.iter().position(|&flag| flag == set);
+            // What the rest are answered no reference states.
+            core::array::from_fn(|lane| if Some(lane) == first { 1 } else { UNGIVEN })
+        };
         Ok(Some(match (op, &mut self.given) {
+            (AddOp::FlaFirst | AddOp::FlnaFirst, _) if !self.flags_set => {
+                return Err(Fault::Undefined(ip))
+            }
+            (AddOp::FlaFirst, _) => first(true),
+            (AddOp::FlnaFirst, _) => first(false),
             (AddOp::VfPack, _) => core::array::from_fn(|lane| half(a[lane]) | half(b[lane]) << 16),
             (AddOp::FDx, Given::Fragments(_)) => core::array::from_fn(|lane| quad(lane, 1)),
             (AddOp::FDy, Given::Fragments(_)) => core::array::from_fn(|lane| quad(lane, 2)),
@@ -210,6 +220,10 @@ impl Thread {
             (AddOp::FyCd, Given::Fragments(tile)) => tile.pixels.map(|(_, y)| bits(centre(y))),
             (AddOp::Revf, Given::Fragments(tile)) => tile.back,
             (AddOp::Msf, Given::Fragments(_)) => self.coverage.map(u32::from),
+            // Which flags a vertex or an invocation has, only that it has some.
+            (AddOp::Msf, _) => self
+                .coverage
+                .map(|started| if started == 0 { 0 } else { UNGIVEN }),
             (AddOp::SetMsf, Given::Fragments(_)) => {
                 for lane in (0..N).filter(|&lane| enable[lane]) {
                     // The hardware is only ever told to cover less.
@@ -473,7 +487,8 @@ fn vertices<M: Reach>(
     batch: &VertexBatch,
 ) -> Result<Vec<Option<Lanes>>, Fault> {
     let coverage = core::array::from_fn(|lane| u8::from(lane < batch.vertices.len()));
-    run_one(machine, coverage, &[], Given::vertices(batch))?.gave()
+    let given = Given::vertices(batch, machine.leftover);
+    run_one(machine, coverage, &[], given)?.gave()
 }
 
 /// `batch`'s quads run on `machine`: what they wrote.
@@ -515,6 +530,7 @@ fn with_program<M: Reach, T>(
             steps => steps,
         },
         sfu_skew: supply.sfu_skew,
+        leftover: supply.leftover(),
     })
 }
 

@@ -23,8 +23,8 @@ use core::mem::variant_count;
 
 use tairix_drv_display_v3d::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Input, Instruction, Magic,
-    MsfIgnore, MulOp, Mux, Pack, Push, ReadB, Reg, Signals, Slot, SmallImm, Target, UniformTarget,
-    Unpack, Update, INSTRUCTION_BYTES,
+    MsfIgnore, MulOp, Mux, Pack, Push, ReadB, Reg, Rotation, Signals, Slot, SmallImm, Target,
+    UniformTarget, Unpack, Update, INSTRUCTION_BYTES,
 };
 use tairix_fuzzseed::Prng;
 
@@ -83,23 +83,33 @@ const IGNORES: [MsfIgnore; variant_count::<MsfIgnore>()] =
 struct Corpus([Vec<u64>; 2]);
 
 impl Corpus {
-    /// Both ALUs doing nothing, and a branch.
+    /// Both ALUs doing nothing, without a rotation and with one, and a branch.
     fn new() -> Self {
-        let nop = Instruction::Alu(Alu {
+        let idle = Alu {
             add: Slot::<AddOp>::NOP,
             mul: Slot::<MulOp>::NOP,
             raddr_a: Reg::default(),
             raddr_b: ReadB::default(),
             signals: Signals::NONE,
             cond: CondField::default(),
-        });
+        };
+        let rotating = Alu {
+            raddr_b: ReadB::Rotate(Rotation::BY_R5),
+            signals: Signals::ROT,
+            ..idle
+        };
         let branch = Instruction::Branch(Branch {
             cond: BranchCond::Always,
             ignore: MsfIgnore::None,
             target: Target::Relative(0),
             uniforms: None,
         });
-        Self([nop, branch].map(|seed| vec![seed.encode().expect("a seed encodes")]))
+        let kinds = [
+            vec![Instruction::Alu(idle), Instruction::Alu(rotating)],
+            vec![branch],
+        ];
+        let word = |seed: Instruction| seed.encode().expect("a seed encodes");
+        Self(kinds.map(|seeds| seeds.into_iter().map(word).collect()))
     }
 
     /// A kept word of either kind, a few of its bits flipped.
@@ -224,8 +234,10 @@ fn mutate_alu(rng: &mut Prng, mut alu: Alu) -> Alu {
         9 => alu.mul.dest = dest(rng),
         10 => alu.raddr_a = reg(rng),
         11 => {
-            alu.raddr_b = match SmallImm::new(rng.next_u8() % Reg::COUNT) {
-                Some(imm) if rng.below(2) == 0 => ReadB::Imm(imm),
+            let code = rng.next_u8() % Reg::COUNT;
+            alu.raddr_b = match (rng.below(3), SmallImm::new(code), Rotation::new(code)) {
+                (0, Some(imm), _) => ReadB::Imm(imm),
+                (1, _, Some(rotation)) => ReadB::Rotate(rotation),
                 _ => ReadB::Reg(reg(rng)),
             }
         }

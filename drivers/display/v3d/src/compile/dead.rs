@@ -20,7 +20,7 @@ const NONE: u32 = u32::MAX;
 fn acts(inst: &MInst) -> bool {
     let written =
         matches!(inst.dst, Some(loc) if !matches!(loc, Loc::Temp(_) | Loc::Magic(Magic::Nop)));
-    let signalled = !matches!(inst.sig, Sig::None | Sig::LdUnif(_));
+    let signalled = !matches!(inst.sig, Sig::None | Sig::LdUnif(_) | Sig::Rot(_));
     let done = matches!(
         inst.op,
         Op::Add(AddOp::TmuWt | AddOp::VpmWt | AddOp::StVpmV | AddOp::SetMsf)

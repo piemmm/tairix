@@ -17,12 +17,14 @@
 //! held to it.
 
 mod fragment;
+mod groups;
 mod images;
 mod narrow;
 mod numbers;
 mod structure;
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_gpu::{
     BindSetLayout, Buffer, BufferUsage, ComputePipeline, Context, DescriptorType, Device, Error,
@@ -38,6 +40,9 @@ use crate::{in_binding_order, submit, Difference, Refusal};
 
 /// The step a refusal to make the corpus names.
 const CORPUS: &str = "the corpus";
+
+/// What a module asking for a subgroup's operations declares, every one.
+pub use groups::CAPABILITIES as SUBGROUPS;
 
 /// The version a corpus kernel is written in unless its family says
 /// otherwise: the first with the non-uniform group instructions.
@@ -121,7 +126,12 @@ pub struct Ran {
 
 /// The corpus's families, in the order each device runs them.
 fn families() -> impl Iterator<Item = &'static Family> {
-    let written = [numbers::FAMILIES, narrow::FAMILIES, structure::FAMILIES];
+    let written = [
+        numbers::FAMILIES,
+        narrow::FAMILIES,
+        structure::FAMILIES,
+        groups::FAMILIES,
+    ];
     written
         .into_iter()
         .flatten()
@@ -321,12 +331,14 @@ impl Dispatched {
 
 /// Where `answered`, a device's answer to the corpus, differs from
 /// `expected`, the software device's: `found` takes each family's first word
-/// past what it is held to.
+/// past what it is held to, how many are, and every instruction they answer.
 pub(crate) fn compare(answered: &[Ran], expected: &[Ran], found: &mut Vec<Difference>) {
     for (ran, reference) in answered.iter().zip(expected) {
         let (Some(left), Some(held)) = (&ran.left, &reference.left) else {
             continue;
         };
+        let (mut wrong, mut first) = (0, None);
+        let mut others = Vec::new();
         for &(at, output) in &reference.outputs {
             let word = |words: &[u32]| {
                 usize::try_from(at)
@@ -336,15 +348,24 @@ pub(crate) fn compare(answered: &[Ran], expected: &[Ran], found: &mut Vec<Differ
             let (Some(device), Some(reference)) = (word(left), word(held)) else {
                 continue;
             };
-            if !output.held.holds(device, reference) {
-                found.push(Difference::Corpus {
-                    family: ran.family,
-                    case: output.case,
-                    device,
-                    reference,
-                });
-                break;
+            if output.held.holds(device, reference) {
+                continue;
             }
+            wrong += 1;
+            let (named, ..) = *first.get_or_insert((output.case, device, reference));
+            if output.case != named && !others.contains(&output.case) {
+                others.push(output.case);
+            }
+        }
+        if let Some((case, device, held)) = first {
+            found.push(Difference::Corpus {
+                family: ran.family,
+                case,
+                device,
+                reference: held,
+                words: [wrong, reference.outputs.len()],
+                others,
+            });
         }
     }
 }
@@ -885,9 +906,44 @@ impl Io {
         self.record(at, Output { case, held })
     }
 
-    /// Write `value`, a scalar of the kit's type `ty`, as each invocation's
-    /// own word of `case`'s answer, `invocation` its place among every
-    /// workgroup's invocations.
+    /// A word for each invocation of every workgroup, `invocation` its place
+    /// among them, starting as `value` of that: each one's place in the buffer,
+    /// in turn, and the pointer to its own.
+    fn words_apart(
+        &mut self,
+        f: &mut Function<'_>,
+        value: impl Fn(u32) -> u32,
+        invocation: Id,
+    ) -> Result<(Range<At>, Id), BuildError> {
+        let invocations = self
+            .lanes
+            .checked_mul(self.groups)
+            .ok_or(BuildError::OutOfMemory)?;
+        let first = self.next(value(0))?;
+        for at in 1..invocations {
+            self.next(value(at))?;
+        }
+        let base = self.index(f, first)?;
+        let index = f.op(Op::I_ADD, self.kit.uint, &[base, invocation])?;
+        let pointer = self.pointer_at(f, index)?;
+        Ok((first..first + invocations, pointer))
+    }
+
+    /// An input word of each invocation's own, `value` of its place
+    /// `invocation` among every workgroup's, read.
+    pub(crate) fn own(
+        &mut self,
+        f: &mut Function<'_>,
+        value: impl Fn(u32) -> u32,
+        invocation: Id,
+    ) -> Result<Id, BuildError> {
+        let (_, pointer) = self.words_apart(f, value, invocation)?;
+        f.op(Op::LOAD, self.kit.uint, &[pointer])
+    }
+
+    /// Write `value`, of the kit's type `ty` or a vector of it, as each
+    /// invocation's own word of `case`'s answer, `invocation` its place among
+    /// every workgroup's invocations.
     pub(crate) fn out_lanes(
         &mut self,
         f: &mut Function<'_>,
@@ -895,20 +951,18 @@ impl Io {
         (value, ty): (Id, Id),
         invocation: Id,
     ) -> Result<(), BuildError> {
-        let invocations = self
-            .lanes
-            .checked_mul(self.groups)
-            .ok_or(BuildError::OutOfMemory)?;
-        let first = self.next(0)?;
-        self.record(first, Output { case, held })?;
-        for _ in 1..invocations {
-            let at = self.next(0)?;
+        if let Some((component, count)) = self.kit.vector(ty) {
+            for index in 0..count {
+                let part = member(f, value, component, index)?;
+                self.out_lanes(f, (case, held), (part, component), invocation)?;
+            }
+            return Ok(());
+        }
+        let (words, pointer) = self.words_apart(f, |_| 0, invocation)?;
+        for at in words {
             self.record(at, Output { case, held })?;
         }
         let word = self.as_word(f, (value, ty))?;
-        let base = self.index(f, first)?;
-        let index = f.op(Op::I_ADD, self.kit.uint, &[base, invocation])?;
-        let pointer = self.pointer_at(f, index)?;
         f.emit(Op::STORE, &[pointer, word])
     }
 

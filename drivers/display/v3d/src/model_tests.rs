@@ -1,15 +1,15 @@
-//! What the model makes of 16-bit operands, results and accesses, each asked
-//! of it by an instruction written out.
+//! What the model makes of 16-bit operands, results and accesses, and of what
+//! crosses lanes, each asked of it by an instruction written out.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{run, Fault, Memory, Supply};
-use crate::admit::tests::{end, magic, mov, program, rf, sig};
-use crate::program::Uniform;
+use super::{run, Fault, Lanes, Memory, Reach, Supply, N, UNGIVEN};
+use crate::admit::tests::{end, magic, mov, nop, op, program, rf, sig, Operand};
+use crate::program::{ComputeForm, Form, Uniform};
 use crate::qpu::{
     AddOp, Alu, Cond, CondField, Dest, Flags, Input, Instruction, Magic, MulOp, Mux, Pack, Push,
-    ReadB, Signals, Slot, Unpack,
+    ReadB, Rotation, Signals, Slot, Unpack,
 };
 use crate::texture::{AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
 
@@ -146,4 +146,284 @@ fn an_access_of_two_bytes_moves_a_word_s_low_half() {
     assert_eq!(left(AT), Ok(0x8001_beef));
     assert_eq!(left(AT + 2), Ok(0xbeef_7fff));
     assert_eq!(left(AT + 1), Err(Fault::Memory(3)));
+}
+
+/// Memory ends where its words do, and its addresses do.
+#[test]
+fn a_byte_past_the_last_is_not_reached() {
+    let mut memory = Memory {
+        words: vec![0x0403_0201],
+    };
+    let mut held = [0; 2];
+    assert_eq!(memory.load_bytes(2, &mut held), Some(()));
+    assert_eq!(held, [3, 4]);
+    for address in [3, u32::MAX - 1, u32::MAX] {
+        assert_eq!(memory.load_bytes(address, &mut held), None);
+        assert_eq!(memory.store_bytes(address, &held), None);
+    }
+}
+
+/// `mov dest, from`, rotated up by `up` lanes, or as it lies where that is
+/// none, written where `cond` holds.
+fn moved(dest: Dest, from: Mux, up: u8, cond: Cond) -> Instruction {
+    let rotation = Rotation::up(up);
+    Instruction::Alu(Alu {
+        add: Slot::<AddOp>::NOP,
+        mul: Slot {
+            op: MulOp::Mov,
+            dest: Some(dest),
+            pack: Pack::None,
+            a: Some(Input::from(from)),
+            b: None,
+        },
+        raddr_a: rf(0),
+        raddr_b: rotation.map_or(ReadB::Reg(rf(0)), ReadB::Rotate),
+        signals: if rotation.is_some() {
+            Signals::ROT
+        } else {
+            Signals::NONE
+        },
+        cond: CondField::Flags(Flags {
+            mul_cond: cond,
+            ..Flags::NONE
+        }),
+    })
+}
+
+/// `first`'s add operation and `second`'s multiply operation issued together,
+/// `second` naming the read addresses.
+fn together(first: Instruction, second: Instruction) -> Instruction {
+    let (Instruction::Alu(first), Instruction::Alu(second)) = (first, second) else {
+        panic!("two ALU instructions");
+    };
+    Instruction::Alu(Alu {
+        add: first.add,
+        ..second
+    })
+}
+
+const NOT_ALWAYS: Cond = Cond::IfA;
+
+/// What `code` leaves each lane of `r1` holding in a workgroup of `started`
+/// invocations, zero in one never started, which stores nothing.
+fn lanes(started: u32, code: &[Instruction]) -> Result<Lanes, Fault> {
+    let acc = |mux| Some(Operand::Acc(mux));
+    let mut whole = code.to_vec();
+    whole.extend([
+        mov_acc(Dest::Reg(rf(6)), Mux::R1),
+        op(AddOp::Eidx, Some(magic(Magic::R2)), None, None),
+        op(
+            AddOp::Shl,
+            Some(magic(Magic::R2)),
+            acc(Mux::R2),
+            Some(Operand::Imm(2)),
+        ),
+        mov(magic(Magic::Tmud), 6, Cond::Always),
+        mov_acc(magic(Magic::Tmua), Mux::R2),
+    ]);
+    whole.extend(end());
+    let mut program = program(&whole, Vec::new());
+    program.form = Form::Compute(ComputeForm {
+        workgroup_size: [started, 1, 1],
+        workgroup_bytes: 0,
+        apart: true,
+    });
+    let supply = Supply {
+        workgroups: [1, 1, 1],
+        ..Supply::default()
+    };
+    let mut memory = Memory { words: vec![0; N] };
+    run(&program, &mut memory, &supply)?;
+    Ok(core::array::from_fn(|lane| memory.words[lane]))
+}
+
+/// `mov dest, from`, as it lies, in every lane.
+fn mov_acc(dest: Dest, from: Mux) -> Instruction {
+    moved(dest, from, 0, Cond::Always)
+}
+
+/// `from` by its number: each lane's index and one more, so none is nought; and
+/// an instruction more, that it may be rotated by the next.
+fn numbered(dest: Magic) -> [Instruction; 3] {
+    [
+        op(AddOp::Eidx, Some(magic(dest)), None, None),
+        op(
+            AddOp::Add,
+            Some(magic(dest)),
+            Some(Operand::Acc(match dest {
+                Magic::R0 => Mux::R0,
+                _ => Mux::R3,
+            })),
+            Some(Operand::Imm(1)),
+        ),
+        nop(),
+    ]
+}
+
+/// Lane `lane`'s number where every lane holds the one `down` below it, round
+/// past the first to the last.
+fn number(lane: usize, down: usize) -> u32 {
+    u32::try_from((lane + N - down) % N + 1).expect("small")
+}
+
+/// A rotation moves each lane's value up so many lanes, past the last to the
+/// first, down as many being up the rest; and the add operation issued beside
+/// one reads its own lanes.
+#[test]
+fn a_rotation_moves_values_up_the_lanes_and_leaves_the_add_alu_its_own() {
+    for up in 1..=15 {
+        let mut code = numbered(Magic::R0).to_vec();
+        code.push(moved(magic(Magic::R1), Mux::R0, up, Cond::Always));
+        let expected = core::array::from_fn(|lane| number(lane, up.into()));
+        assert_eq!(lanes(16, &code), Ok(expected), "up {up}");
+        // `r1` its own number beside its neighbour's rotated into `r2`.
+        let mut code = numbered(Magic::R0).to_vec();
+        let own = op(
+            AddOp::Or,
+            Some(magic(Magic::R1)),
+            Some(Operand::Acc(Mux::R0)),
+            Some(Operand::Acc(Mux::R0)),
+        );
+        let neighbours = moved(magic(Magic::R2), Mux::R0, up, Cond::Always);
+        code.push(together(own, neighbours));
+        let expected = core::array::from_fn(|lane| number(lane, 0));
+        assert_eq!(lanes(16, &code), Ok(expected), "beside one up {up}");
+    }
+    // Fifteen down is one up.
+    let mut down = moved(magic(Magic::R1), Mux::R0, 1, Cond::Always);
+    if let Instruction::Alu(alu) = &mut down {
+        alu.raddr_b = ReadB::Rotate(Rotation::new(17).expect("down by fifteen"));
+    }
+    let mut code = numbered(Magic::R0).to_vec();
+    code.push(down);
+    let expected = core::array::from_fn(|lane| number(lane, 1));
+    assert_eq!(lanes(16, &code), Ok(expected));
+}
+
+/// A rotation of what the instruction before wrote, however it did, is a fault,
+/// and so is what no reference shows of one: by `r5`, of the register file, or
+/// of any operation but a move.
+#[test]
+fn a_rotation_too_soon_or_that_no_reference_shows_is_a_fault() {
+    let by_three = moved(magic(Magic::R1), Mux::R3, 3, Cond::Always);
+    let copied = mov_acc(magic(Magic::R3), Mux::R0);
+    let loaded = sig(Signals::LDUNIFRF, Some(magic(Magic::R3)));
+    let [first, second, _] = numbered(Magic::R0);
+    let summed = [
+        first,
+        second,
+        moved(magic(Magic::R1), Mux::R0, 3, Cond::Always),
+    ];
+    assert_eq!(lanes(16, &summed), Err(Fault::Rotated(2)));
+    let at_once = [first, second, copied, by_three];
+    assert_eq!(lanes(16, &at_once), Err(Fault::Rotated(3)));
+    let apart = [first, second, copied, nop(), by_three];
+    let expected = core::array::from_fn(|lane| number(lane, 3));
+    assert_eq!(lanes(16, &apart), Ok(expected));
+    let constants = vec![Uniform::Constant(7)];
+    for (code, fault) in [
+        (vec![loaded, by_three], Some(Fault::Rotated(1))),
+        (vec![loaded, nop(), by_three], None),
+    ] {
+        let code: Vec<Instruction> = code.into_iter().chain(end()).collect();
+        let supply = Supply {
+            workgroups: [1, 1, 1],
+            ..Supply::default()
+        };
+        let mut memory = Memory { words: vec![0; N] };
+        let ran = run(&program(&code, constants.clone()), &mut memory, &supply);
+        assert_eq!(ran.err(), fault);
+    }
+    let changed = |change: fn(&mut Alu)| {
+        let mut code = numbered(Magic::R3).to_vec();
+        let Instruction::Alu(mut alu) = by_three else {
+            panic!("an ALU instruction");
+        };
+        change(&mut alu);
+        code.push(Instruction::Alu(alu));
+        lanes(16, &code)
+    };
+    let unmodelled = Err(Fault::Unmodelled(3));
+    assert_eq!(
+        changed(|alu| alu.raddr_b = ReadB::Rotate(Rotation::BY_R5)),
+        unmodelled
+    );
+    assert_eq!(
+        changed(|alu| alu.mul.a = Some(Input::from(Mux::A))),
+        unmodelled
+    );
+    assert_eq!(changed(|alu| alu.mul.op = MulOp::FMov), unmodelled);
+}
+
+/// What an ALU writes to `r5` is its quad's first lane's in every lane, and to
+/// `r5rep` the first of all, rotated or not; neither made by some lanes alone.
+#[test]
+fn a_write_of_r5_is_its_first_lanes_in_every_other() {
+    let of = |dest: Magic, up: u8, cond: Cond| {
+        let mut code = numbered(Magic::R0).to_vec();
+        code.push(test_even());
+        code.push(moved(magic(dest), Mux::R0, up, cond));
+        code.push(mov_acc(magic(Magic::R1), Mux::R5));
+        lanes(16, &code)
+    };
+    for up in 0..=15 {
+        let below = usize::from(up);
+        let quads = core::array::from_fn(|lane| number(lane & !3, below));
+        assert_eq!(of(Magic::R5, up, Cond::Always), Ok(quads), "up {up}");
+        assert_eq!(
+            of(Magic::R5rep, up, Cond::Always),
+            Ok([number(0, below); N]),
+            "up {up}"
+        );
+    }
+    for dest in [Magic::R5, Magic::R5rep] {
+        let some = of(dest, 0, NOT_ALWAYS);
+        assert_eq!(some, Err(Fault::Unmodelled(4)), "{dest:?}");
+    }
+}
+
+/// Flag A pushed: set in the lanes whose number, held in `r0`, is even.
+fn test_even() -> Instruction {
+    let mut test = op(
+        AddOp::And,
+        Some(magic(Magic::Nop)),
+        Some(Operand::Acc(Mux::R0)),
+        Some(Operand::Imm(1)),
+    );
+    if let Instruction::Alu(alu) = &mut test {
+        alu.cond = CondField::Flags(Flags {
+            add_push: Push::Z,
+            ..Flags::NONE
+        });
+    }
+    test
+}
+
+/// The first lane whose flag A is set, or clear, is answered one, and what the
+/// others are is no number a program should make anything of: nor is there an
+/// answer before a flag is set.
+#[test]
+fn the_first_lane_of_a_flag_is_answered_one() {
+    for (which, first) in [(AddOp::FlaFirst, 1), (AddOp::FlnaFirst, 0)] {
+        let asked = op(which, Some(magic(Magic::R1)), None, None);
+        let mut code = numbered(Magic::R0).to_vec();
+        code.extend([test_even(), asked]);
+        let expected = core::array::from_fn(|lane| if lane == first { 1 } else { UNGIVEN });
+        assert_eq!(lanes(16, &code), Ok(expected), "{which:?}");
+        assert_eq!(lanes(16, &[asked]), Err(Fault::Undefined(0)));
+    }
+}
+
+/// A lane never started covers nothing, and one started covers something no
+/// reference says more of, in a workgroup as in a draw.
+#[test]
+fn a_lane_never_started_has_no_multisample_flags() {
+    let flags = op(AddOp::Msf, Some(magic(Magic::R0)), None, None);
+    for up in 1..=15u8 {
+        // Lane nought is shown the lane so many below it.
+        let shown = moved(magic(Magic::R1), Mux::R0, up, Cond::Always);
+        let seen = lanes(5, &[flags, nop(), shown]).expect("it runs")[0];
+        let started = N - usize::from(up) < 5;
+        assert_eq!(seen != 0, started, "lane {}", N - usize::from(up));
+    }
 }

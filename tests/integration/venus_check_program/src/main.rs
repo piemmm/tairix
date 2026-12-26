@@ -36,7 +36,7 @@ mod program {
     use tairix_drvrt::serve::log_event;
     use tairix_gpu::Device;
     use tairix_gpucheck::record::differed;
-    use tairix_gpucheck::{compare, reference, work};
+    use tairix_gpucheck::{compare, reference, reference_width, work, SUBGROUPS};
     use tairix_inline::ArrayVec;
     use tairix_log::{Field, FieldValue, Level};
     use tairix_rt::LogSink;
@@ -50,15 +50,6 @@ mod program {
 
     /// Bytes of each blob: two pages.
     const BLOB_BYTES: u64 = 8192;
-
-    /// The subgroup capabilities, none of which a Vulkan host can offer the
-    /// seam.
-    const SUBGROUP_CAPABILITIES: [Capability; 4] = [
-        Capability::GROUP_NON_UNIFORM,
-        Capability::GROUP_NON_UNIFORM_VOTE,
-        Capability::GROUP_NON_UNIFORM_BALLOT,
-        Capability::GROUP_NON_UNIFORM_ARITHMETIC,
-    ];
 
     /// Where the check failed, and why.
     struct Failed {
@@ -262,7 +253,8 @@ mod program {
                 })
             }
         };
-        let expected = match reference(Arc::new(tairix_rt::ClockDelay)) {
+        let width = reference_width(device.info());
+        let expected = match reference(width, Arc::new(tairix_rt::ClockDelay)) {
             Ok(reference) => {
                 work(&reference).map_err(|refused| format!("the software device refused {refused}"))
             }
@@ -282,7 +274,7 @@ mod program {
             }
             // A Vulkan host never offers the seam's subgroups, so only a kernel
             // needing one may go unrun (plans/GPU.md).
-            let subgroup = |capability: &Capability| SUBGROUP_CAPABILITIES.contains(capability);
+            let subgroup = |capability: &Capability| SUBGROUPS.contains(capability);
             if let Some(skipped) = answered
                 .corpus
                 .iter()

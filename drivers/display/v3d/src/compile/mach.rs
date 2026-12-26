@@ -8,7 +8,8 @@ use tairix_spirv::Interpolation;
 
 use crate::program::Uniform;
 use crate::qpu::{
-    AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, SmallImm, Unpack, Update,
+    AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Pack, Push, Rotation, SmallImm, Unpack,
+    Update,
 };
 
 /// Where a value lives: a temporary before allocation, a register after, or
@@ -78,6 +79,9 @@ pub(crate) enum Sig {
     /// The next varying's slope loaded into the destination, its constant
     /// landing in `r5` an instruction later: what [`Self::Vary`] is laid as.
     LdVary,
+    /// The operand of the move it is raised beside, an accumulator, rotated
+    /// across the lanes.
+    Rot(Rotation),
 }
 
 /// One machine instruction.
@@ -156,6 +160,7 @@ impl MInst {
     /// Whether it does nothing but copy its operand, whole.
     pub(crate) fn copies(&self) -> bool {
         self.op == Op::Mul(MulOp::Mov)
+            && self.sig == Sig::None
             && self.unpack == [Unpack::None; 2]
             && !self.writes_partly()
             && !self.writes_flags()
@@ -168,7 +173,14 @@ impl MInst {
 
     /// Whether it reads flag A.
     pub(crate) fn reads_flags(&self) -> bool {
-        self.cond != Cond::Always || self.update != Update::None
+        self.cond != Cond::Always
+            || self.update != Update::None
+            || matches!(self.op, Op::Add(AddOp::FlaFirst | AddOp::FlnaFirst))
+    }
+
+    /// Whether it rotates its operand across the lanes.
+    pub(crate) fn rotates(&self) -> bool {
+        matches!(self.sig, Sig::Rot(_))
     }
 
     /// Whether it reads rtop: a `umul24` adds the cross terms its `multop`

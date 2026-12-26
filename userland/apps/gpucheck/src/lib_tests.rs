@@ -16,7 +16,7 @@ use tairix_gpu::{
     BufferViewDesc, Commands, Device, DeviceInfo, Error, Features, FormatFeatures, FormatTable,
     Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding, Loss,
     MemoryProperties, MemoryRequirements, PipelineStage, QueueCapabilities, RenderStages,
-    SamplerDesc, SetResource, Upkeep,
+    SamplerDesc, SetResource, Upkeep, DEFAULT_SUBGROUP_SIZE,
 };
 use tairix_shaders::SET;
 
@@ -35,7 +35,7 @@ impl MonotonicClock for Still {
 }
 
 pub(crate) fn software() -> Device {
-    reference(Arc::new(Still)).expect("a software device")
+    reference(DEFAULT_SUBGROUP_SIZE, Arc::new(Still)).expect("a software device")
 }
 
 pub(crate) fn expected() -> Answer {

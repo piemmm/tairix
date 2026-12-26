@@ -20,7 +20,7 @@ use tairix_gpu::{AddressMode, CompareOp, Extent3d, ImageDimension};
 use tairix_inline::ArrayVec;
 use tairix_util::mathf::{self, from_half, from_shared_exponent, from_small_float, single};
 
-use super::{quads, Fault, Lanes, Reach, N, UNGIVEN};
+use super::{quads, Fault, Lanes, Reach, N};
 use crate::cl::MemoryFormat;
 use crate::layout::{Chain, TexelBytes};
 use crate::texture::{
@@ -1158,12 +1158,13 @@ fn mix(low: Value, high: Value, toward: f64) -> Result<Value, Stop> {
 
 /// The lookup `pending` and the write `issue` of `s` describe, run against
 /// `memory` for each lane `s` enables — and of those `covered`, or of the
-/// quads holding one, as its configuration says — and the words it returns.
+/// quads holding one, as its configuration says — and the words it returns,
+/// `leftover` to every other lane.
 pub(super) fn issue<M: Reach>(
     memory: &mut M,
     pending: &Pending,
     (issue, s): (Issue, Written),
-    covered: &[bool; N],
+    (covered, leftover): (&[bool; N], u32),
     ip: usize,
 ) -> Result<ArrayVec<Lanes, 4>, Fault> {
     let lookup = prepare(memory, pending, issue, ip)?;
@@ -1176,7 +1177,7 @@ pub(super) fn issue<M: Reach>(
     let writes = !pending.data.is_empty();
     let implicit = lookup.implicit(issue);
     let lanes: [Option<Given>; N] = core::array::from_fn(|lane| given(pending, s, lane));
-    let mut results = [[UNGIVEN; 4]; N];
+    let mut results = [[leftover; 4]; N];
     for (lane, result) in results.iter_mut().enumerate() {
         if !s.lanes[lane] || !made_for[lane] {
             continue;
@@ -1188,7 +1189,7 @@ pub(super) fn issue<M: Reach>(
                 let value = word.lane(lane).ok_or(Fault::Lookup(ip))?;
                 data.try_push(value).map_err(|_| Fault::Lookup(ip))?;
             }
-            lookup.write(memory, given, &data).map(|()| [UNGIVEN; 4])
+            lookup.write(memory, given, &data).map(|()| [leftover; 4])
         } else if issue == Issue::Fetch {
             lookup.fetch(memory, given)
         } else if config.gather.is_some() {

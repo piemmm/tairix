@@ -31,7 +31,8 @@ mod program {
     use tairix_abi::gpu::GpuDeviceDescriptor;
     use tairix_gpu::Device;
     use tairix_gpucheck::{
-        agreement, command, compare, record, reference, work, Answer, Command, Difference, USAGE,
+        agreement, command, compare, record, reference, reference_width, work, Answer, Command,
+        Difference, USAGE,
     };
     use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
@@ -91,6 +92,35 @@ mod program {
         Some(served)
     }
 
+    /// What the software device left that a GPU was last held to, and how wide
+    /// its subgroups were.
+    pub(crate) struct Reference<T>(Option<(u32, T)>);
+
+    impl<T> Reference<T> {
+        /// None yet.
+        pub(crate) const NONE: Self = Self(None);
+
+        /// What the software device `device` is held to left, as `left` runs it
+        /// where the last was not as wide; or the status its refusal ends the
+        /// command with.
+        pub(crate) fn of(
+            &mut self,
+            device: &Device,
+            left: impl FnOnce(&Device) -> Result<T, i32>,
+        ) -> Result<&T, i32> {
+            let width = reference_width(device.info());
+            let last = self.0.take().filter(|&(held, _)| held == width);
+            let held = if let Some(held) = last {
+                held
+            } else {
+                let reference = reference(width, Arc::new(tairix_rt::ClockDelay))
+                    .map_err(|_| fail("the software device could not be made"))?;
+                (width, left(&reference)?)
+            };
+            Ok(&self.0.insert(held).1)
+        }
+    }
+
     /// Program entry point: what the command line asks, its exit status.
     fn main() -> i32 {
         // This binary re-spawned as its own sandbox worker compiles WGSL and
@@ -123,19 +153,22 @@ mod program {
         if served.is_empty() {
             return fail("no GPU is served");
         }
-        let Ok(reference) = reference(Arc::new(tairix_rt::ClockDelay)) else {
-            return fail("the software device could not be made");
-        };
-        let expected = match work(&reference) {
-            Ok(expected) => expected,
-            Err(refused) => return fail(&format!("the software device refused {refused}")),
-        };
-        drop(reference);
+        let mut reference = Reference::NONE;
         let mut agreed = true;
         for gpu in &served {
             let said = match Device::connect(gpu.endpoint, REGION) {
                 Err(why) => Err(vec![format!("could not be reached: {why}")]),
-                Ok(device) => held(&device, &expected),
+                Ok(device) => {
+                    let expected = reference.of(&device, |reference| {
+                        work(reference).map_err(|refused| {
+                            fail(&format!("the software device refused {refused}"))
+                        })
+                    });
+                    match expected {
+                        Ok(expected) => held(&device, expected),
+                        Err(status) => return status,
+                    }
+                }
             };
             agreed &= said.is_ok();
             if !tell(gpu.node, said) {
@@ -586,13 +619,11 @@ mod present {
 mod kernel {
     use alloc::format;
     use alloc::string::{String, ToString};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     use tairix_gpu::Device;
     use tairix_gpucheck::{
-        compare_kernel, lost, marked_at, reference, run_kernel, Kernel, Outcome, Source,
-        MAX_FILE_BYTES,
+        compare_kernel, lost, marked_at, run_kernel, Kernel, Outcome, Source, MAX_FILE_BYTES,
     };
     use tairix_rt::io::write_stderr_line;
     use tairix_sandbox::host::ParserSandbox;
@@ -600,7 +631,7 @@ mod kernel {
     use tairix_sandbox::wgsl::{compile, CompileFailure, Fault, WORKER_MEMORY};
     use tairix_wgsl::{Diagnostic, Severity};
 
-    use crate::program::{fail, refuse, served, tell, REGION};
+    use crate::program::{fail, refuse, served, tell, Reference, REGION};
 
     /// What the marker a neighbour's memory holds always carries, so no word
     /// of a kernel's starting buffer could be it.
@@ -625,40 +656,26 @@ mod kernel {
         if served.is_empty() {
             return fail("no GPU is served");
         }
-        let Ok(device) = reference(Arc::new(tairix_rt::ClockDelay)) else {
-            return fail("the software device could not be made");
-        };
-        let expected = match run_kernel(&device, &kernel, (words, marker)) {
-            Ok(Outcome::Refused(why)) => {
-                return fail(&format!("the software device refused the kernel: {why}"));
-            }
-            Ok(Outcome::Lost { serves: false, .. }) => {
-                return fail("the software device served nothing after losing the kernel");
-            }
-            Ok(Outcome::Unanswered) => {
-                return fail("the software device never answered the kernel");
-            }
-            Ok(expected) => expected,
-            Err(refused) => return fail(&format!("the software device refused {refused}")),
-        };
-        drop(device);
-        if let Outcome::Ran(left) = &expected {
-            if let Some(at) = marked_at(left, marker) {
-                return fail(&format!(
-                    "word {at} on the software device holds its neighbour's marker"
-                ));
-            }
-        }
+        let mut reference = Reference::NONE;
         let mut agreed = true;
         for gpu in &served {
             let found = match Device::connect(gpu.endpoint, REGION) {
                 Err(why) => Err(format!("could not be reached: {why}")),
-                Ok(device) => match run_kernel(&device, &kernel, (words, marker)) {
-                    Err(refused) => Err(format!("refused {refused}")),
-                    Ok(answered) => compare_kernel(&answered, &expected, marker)
-                        .map(|()| agreement(&answered))
-                        .map_err(|difference| difference.to_string()),
-                },
+                Ok(device) => {
+                    let expected = reference.of(&device, |reference| {
+                        left_by(reference, &kernel, words, marker)
+                    });
+                    let expected = match expected {
+                        Ok(expected) => expected,
+                        Err(status) => return status,
+                    };
+                    match run_kernel(&device, &kernel, (words, marker)) {
+                        Err(refused) => Err(format!("refused {refused}")),
+                        Ok(answered) => compare_kernel(&answered, expected, marker)
+                            .map(|()| agreement(&answered))
+                            .map_err(|difference| difference.to_string()),
+                    }
+                }
             };
             agreed &= found.is_ok();
             if !tell(gpu.node, found.map_err(|differs| vec![differs])) {
@@ -666,6 +683,34 @@ mod kernel {
             }
         }
         i32::from(!agreed)
+    }
+
+    /// What `kernel` left on the software device `reference`, run over `words`
+    /// beside a neighbour's memory holding `marker`; or the status a refusal
+    /// ends the command with.
+    fn left_by(
+        reference: &Device,
+        kernel: &Kernel,
+        words: u32,
+        marker: u32,
+    ) -> Result<Outcome, i32> {
+        let left = run_kernel(reference, kernel, (words, marker))
+            .map_err(|refused| fail(&format!("the software device refused {refused}")))?;
+        let refused = match &left {
+            Outcome::Refused(why) => format!("the software device refused the kernel: {why}"),
+            Outcome::Lost { serves: false, .. } => {
+                String::from("the software device served nothing after losing the kernel")
+            }
+            Outcome::Unanswered => String::from("the software device never answered the kernel"),
+            Outcome::Ran(words) => match marked_at(words, marker) {
+                Some(at) => {
+                    format!("word {at} on the software device holds its neighbour's marker")
+                }
+                None => return Ok(left),
+            },
+            Outcome::Lost { .. } => return Ok(left),
+        };
+        Err(fail(&refused))
     }
 
     /// How a GPU that answered as the software device did is said to agree.

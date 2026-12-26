@@ -9,7 +9,8 @@ use tairix_gpu::{
 };
 use tairix_util::mathf;
 
-use super::{issue, Coordinate, Issue, Lanes, Pending, Written, N, UNGIVEN};
+use super::super::UNGIVEN;
+use super::{issue, Coordinate, Issue, Lanes, Pending, Written, N};
 use crate::admit::tests::{end, mov, program, rf, sig, test};
 use crate::layout::{ImageLayout, Shape};
 use crate::model::{run, Fault, Memory, Reach, Supply};
@@ -262,7 +263,14 @@ impl Call {
     /// The lookup issued by `kind` of `s` on every lane: the words it
     /// returns.
     fn run(&self, memory: &mut Memory, kind: Issue, s: Lanes) -> Result<Vec<Lanes>, Fault> {
-        issue(memory, &self.pending(), (kind, every(s)), &[true; N], 0).map(|w| w.to_vec())
+        issue(
+            memory,
+            &self.pending(),
+            (kind, every(s)),
+            (&[true; N], UNGIVEN),
+            0,
+        )
+        .map(|w| w.to_vec())
     }
 }
 
@@ -734,7 +742,7 @@ fn a_texel_written_takes_its_bytes_and_no_others() {
                     &mut written.memory,
                     &pending,
                     (Issue::Fetch, s),
-                    &[true; N],
+                    (&[true; N], UNGIVEN),
                     0,
                 )
                 .expect("written");
@@ -771,7 +779,14 @@ fn only_the_lanes_issuing_a_lookup_run_it() {
             values: x,
             lanes: issued,
         };
-        issue(&mut placed.memory, &pending, (Issue::Fetch, s), &msf, 0).expect("fetched")[0]
+        issue(
+            &mut placed.memory,
+            &pending,
+            (Issue::Fetch, s),
+            (&msf, UNGIVEN),
+            0,
+        )
+        .expect("fetched")[0]
     };
     let masked = fetched(&mut placed, P1_FETCHED);
     let unmasked = fetched(&mut placed, WORDS32);
@@ -797,7 +812,14 @@ fn only_the_lanes_issuing_a_lookup_run_it() {
         values: x,
         lanes: issued,
     };
-    issue(&mut placed.memory, &pending, (Issue::Fetch, s), &msf, 0).expect("written");
+    issue(
+        &mut placed.memory,
+        &pending,
+        (Issue::Fetch, s),
+        (&msf, UNGIVEN),
+        0,
+    )
+    .expect("written");
     let read = fetched(&mut placed, WORDS32);
     for lane in (0..12).filter(|&lane| issued[lane]) {
         let kept = if msf[lane] { 7 } else { 100 + index(lane) };
@@ -1838,7 +1860,7 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
         &mut placed.memory,
         &alone,
         (Issue::Regular, first),
-        &[true; N],
+        (&[true; N], UNGIVEN),
         0,
     );
     assert_eq!(
@@ -1859,7 +1881,7 @@ fn a_lookup_mesa_does_not_describe_is_a_fault() {
         &mut placed.memory,
         &half,
         (Issue::Fetch, every(splat(0))),
-        &[true; N],
+        (&[true; N], UNGIVEN),
         0,
     );
     assert_eq!(

@@ -21,7 +21,7 @@ use tairix_shaderir::ir::{
 
 use super::mach::{Loc, MInst, Op, Src};
 use super::narrow::{Made, HIGH_HALF};
-use super::select::Sel;
+use super::select::{Kept, Sel};
 use super::{imm, Refusal, Unsupported};
 use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
 
@@ -97,7 +97,7 @@ impl Sel<'_> {
     pub(super) fn sfu(&mut self, op: AddOp, a: Src) -> Result<Src, Refusal> {
         let t = self.temp()?;
         if let Some(info) = self.temps.get_mut(t as usize) {
-            info.rf_only = true;
+            info.kept = Kept::File;
         }
         self.emit(MInst::alu(Op::Add(op), Some(Loc::Temp(t)), Some(a), None))?;
         Ok(Src::Loc(Loc::Temp(t)))

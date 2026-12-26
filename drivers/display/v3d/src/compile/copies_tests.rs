@@ -2,10 +2,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::forward;
-use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Src};
-use crate::compile::select::TempInfo;
+use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
+use crate::compile::select::{Kept, TempInfo};
 use crate::program::Uniform;
-use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, SmallImm, Unpack};
+use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Rotation, SmallImm, Unpack};
 
 fn temp(t: u32) -> Src {
     Src::Loc(Loc::Temp(t))
@@ -236,4 +236,46 @@ fn what_is_read_late_through_a_copy_is_read_late() {
     let (left, temps) = forwarded(&[lane(0), mov(1, temp(0)), store], temps);
     assert_eq!(left[2].a, Some(temp(0)));
     assert!(temps[0].late);
+}
+
+/// `t` moved three lanes up into `dst`.
+fn turned(dst: u32, t: u32) -> MInst {
+    let mut turned = mov(dst, temp(t));
+    turned.sig = Sig::Rot(Rotation::up(3).expect("three lanes"));
+    turned
+}
+
+/// What a rotation makes is not what it was made of, wherever that lives.
+#[test]
+fn a_rotation_is_no_copy() {
+    let insts = [
+        lane(0),
+        turned(1, 0),
+        mov(2, temp(1)),
+        add(3, temp(2), temp(0)),
+    ];
+    let (left, _) = forwarded(&insts, plain(4));
+    assert_eq!(left[2], mov(2, temp(1)));
+    assert_eq!(left[3], add(3, temp(1), temp(0)));
+}
+
+/// A rotation reads what was put in an accumulator for it, and what lives in
+/// one alone is read there and no later.
+#[test]
+fn what_crosses_the_lanes_is_read_where_it_was_put() {
+    let turned = turned(2, 1);
+    let insts = [
+        lane(0),
+        mov(1, temp(0)),
+        turned,
+        mov(3, temp(2)),
+        mov(4, temp(1)),
+        add(5, temp(3), temp(4)),
+    ];
+    let mut temps = plain(6);
+    temps[1].kept = Kept::Rotated;
+    let (left, _) = forwarded(&insts, temps);
+    assert_eq!(left[2], turned, "not what the accumulator was filled from");
+    assert_eq!(left[3], mov(3, temp(2)));
+    assert_eq!(left[5], add(5, temp(2), temp(4)), "its copy, not itself");
 }

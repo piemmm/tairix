@@ -869,7 +869,8 @@ fn csd_job(config: [u32; 7]) -> Option<Job> {
         0 => 256,
         size => size,
     };
-    let packing = Packing::of(size)?;
+    // One a supergroup, whatever would fit: a program keeping them apart.
+    let packing = Packing::of(size, packed >> 8 & 0xf == 1)?;
     let workgroups = counts.iter().map(|&n| u64::from(n)).product();
     let program = ProgramWord::of(program)?;
     let consistent =

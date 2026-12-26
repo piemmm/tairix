@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn small_workgroups_share_a_batch_and_large_ones_take_whole_batches() {
-    let packed = |size| Packing::of(size).map(|p| (p.groups, p.batches));
+    let packed = |size| Packing::of(size, false).map(|p| (p.groups, p.batches));
     assert_eq!(packed(1), Some((16, 1)));
     assert_eq!(packed(8), Some((2, 1)));
     assert_eq!(packed(12), Some((1, 1)));
@@ -17,8 +17,21 @@ fn small_workgroups_share_a_batch_and_large_ones_take_whole_batches() {
 }
 
 #[test]
+fn workgroups_kept_apart_take_whole_batches_whatever_their_size() {
+    for size in 1..=MAX_WORKGROUP_INVOCATIONS {
+        let apart = Packing::of(size, true).expect("packed");
+        assert_eq!((apart.groups, apart.batches), (1, size.div_ceil(LANES)));
+        assert_eq!(apart.batches(3), 3 * u64::from(size.div_ceil(LANES)));
+        // The rest never share one.
+        let shared = Packing::of(size, false).expect("packed");
+        assert_eq!(apart == shared, shared.groups == 1, "{size}");
+    }
+    assert_eq!(Packing::of(5, true).map(Packing::config), Some(0x105));
+}
+
+#[test]
 fn a_part_supergroup_takes_only_the_batches_its_lanes_fill() {
-    let batches = |size, workgroups| Packing::of(size).map(|p| p.batches(workgroups));
+    let batches = |size, workgroups| Packing::of(size, false).map(|p| p.batches(workgroups));
     assert_eq!(batches(12, 5), Some(5));
     assert_eq!(batches(8, 5), Some(3));
     assert_eq!(batches(1, 17), Some(2));
@@ -29,7 +42,7 @@ fn a_part_supergroup_takes_only_the_batches_its_lanes_fill() {
 
 #[test]
 fn the_configuration_word_states_sixteen_workgroups_and_256_invocations_as_zero() {
-    let config = |size| Packing::of(size).map(Packing::config);
+    let config = |size| Packing::of(size, false).map(Packing::config);
     assert_eq!(config(8), Some(0x208));
     assert_eq!(config(1), Some(0x001));
     assert_eq!(config(256), Some(0xf100));
@@ -39,7 +52,7 @@ fn the_configuration_word_states_sixteen_workgroups_and_256_invocations_as_zero(
 #[test]
 fn the_most_a_job_holds_is_exactly_what_its_batch_limit_allows() {
     for size in 1..=MAX_WORKGROUP_INVOCATIONS {
-        let Some(packing) = Packing::of(size) else {
+        let Some(packing) = Packing::of(size, false) else {
             panic!("{size} invocations packed");
         };
         for limit in [MAX_JOB_BATCHES, 1, 7, 100] {
@@ -57,7 +70,7 @@ fn the_most_a_job_holds_is_exactly_what_its_batch_limit_allows() {
 /// slots.
 #[test]
 fn a_job_of_workgroups_taking_memory_holds_no_more_than_its_slots() {
-    let packed = |size| Packing::of(size).expect("packed");
+    let packed = |size| Packing::of(size, false).expect("packed");
     let (one, two, wide) = (packed(1), packed(2), packed(64));
     assert_eq!(one.slots(0), None, "no memory, no slots");
     assert_eq!(one.slots(4), Some(WORKGROUP_MEMORY_BYTES / 4));

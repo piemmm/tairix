@@ -131,7 +131,12 @@ fn instead(inst: &MInst, k: usize, held: &Held) -> Option<(Src, Unpack)> {
 /// Every read in `blocks` of a copy forwarded to what it copies, and of a
 /// half's single to the half.
 pub(super) fn forward(blocks: &mut [MBlock], temps: &mut [TempInfo]) -> Result<(), Refusal> {
-    let settled = settled(blocks, temps.len())?;
+    let mut settled = settled(blocks, temps.len())?;
+    // What lives in accumulators alone is read where selection reads it: by a
+    // rotation, which reads nothing else, and no later.
+    for (settled, temp) in settled.iter_mut().zip(temps.iter()) {
+        *settled &= !temp.kept.briefly();
+    }
     let one = |t: u32| settled.get(t as usize) == Some(&true);
     // What each temporary of one value holds. What it holds is written before
     // it is read, so one of another holds what that one did.

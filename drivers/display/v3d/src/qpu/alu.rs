@@ -7,8 +7,8 @@ use super::field::{
 };
 use super::op::{Form, Operation, Order, Writes};
 use super::{
-    AddOp, CondField, Dest, Input, Magic, MulOp, Mux, Pack, ReadB, Refusal, Reg, Signals, SmallImm,
-    Unit, Unpack,
+    AddOp, CondField, Dest, Input, Magic, MulOp, Mux, Pack, ReadB, Refusal, Reg, Rotation, Signals,
+    SmallImm, Unit, Unpack,
 };
 
 /// One ALU's operation, its destination and its operands.
@@ -67,7 +67,8 @@ pub struct Alu {
     pub mul: Slot<MulOp>,
     /// The register an operand of mux A reads; register 0 where none does.
     pub raddr_a: Reg,
-    /// What an operand of mux B reads; register 0 where none does.
+    /// What an operand of mux B reads, or how far `rot` rotates; register 0
+    /// where neither does.
     pub raddr_b: ReadB,
     /// The signals raised.
     pub signals: Signals,
@@ -157,7 +158,12 @@ impl Alu {
         if !reads_a && self.raddr_a != Reg::default() {
             return Err(Refusal::Unread);
         }
+        let rotates = self.signals.contains(Signals::ROT);
+        if rotates != matches!(self.raddr_b, ReadB::Rotate(_)) || rotates && reads_b {
+            return Err(Refusal::Rotation);
+        }
         let (raddr_b, imm) = match self.raddr_b {
+            ReadB::Rotate(rotation) => (rotation.code(), false),
             ReadB::Imm(imm) if reads_b => (imm.index(), true),
             ReadB::Reg(reg) if reads_b || reg == Reg::default() => (reg.index(), false),
             ReadB::Imm(_) | ReadB::Reg(_) => return Err(Refusal::Unread),
@@ -183,7 +189,12 @@ impl Alu {
         if !reads_a && raddr_a != Reg::default() {
             return Err(Refusal::Unread);
         }
-        let raddr_b = if imm {
+        let raddr_b = if signals.contains(Signals::ROT) {
+            if reads_b {
+                return Err(Refusal::Rotation);
+            }
+            ReadB::Rotate(Rotation::new(RADDR_B.byte(word)).ok_or(Refusal::Rotation)?)
+        } else if imm {
             let imm = SmallImm::new(RADDR_B.byte(word)).ok_or(Refusal::SmallImmediate)?;
             if !reads_b {
                 return Err(Refusal::Unread);

@@ -17,14 +17,14 @@ use super::blend::{opening, Blending, ALPHA, MAX_BLENDED};
 use super::image::implicit;
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::math::MAGNITUDE;
-use super::select::{narrow, Held, Sel};
+use super::select::{narrow, Held, Kept, Sel};
 use super::{imm, push, Refusal, Unsupported};
 use crate::cl::MAX_TARGETS;
 use crate::program::{
     FragmentForm, FragmentSetting, Pixel, Tests, TileAccess, Varying, CENTRE_W, CENTROID_W,
     MAX_VARYINGS, RASTER_DEPTH,
 };
-use crate::qpu::{AddOp, Magic, MulOp, Push};
+use crate::qpu::{AddOp, Magic, MulOp, Push, Update};
 
 /// What `shader`, entered at `point`, runs as in a pipeline fixing
 /// `setting`: its outputs cut to those the tile buffer takes first, with all
@@ -180,6 +180,15 @@ impl Sel<'_> {
         self.add0(AddOp::Msf)
     }
 
+    /// Flag A pushed, or updated, by whether each lane covers nothing: one no
+    /// primitive covers, or the hardware never started.
+    pub(super) fn covers_nothing(&mut self, push: Push, update: Update) -> Result<(), Refusal> {
+        let nowhere = Some(Loc::Magic(Magic::Nop));
+        let mut test = MInst::alu(Op::Add(AddOp::Msf), nowhere, None, None);
+        (test.push, test.update) = (push, update);
+        self.emit(test)
+    }
+
     /// The payload taken, a point's place and every varying `form` loads
     /// interpolated, before anything else is computed: the hardware gives them
     /// in that order, a varying into the word it feeds.
@@ -259,7 +268,7 @@ impl Sel<'_> {
         self.temps
             .get_mut(into as usize)
             .ok_or(Refusal::Malformed)?
-            .rf_only = true;
+            .kept = Kept::File;
         let mut load = MInst::signal(Sig::Vary(how), Some(Loc::Temp(into)));
         if how == Interpolation::Smooth {
             load.a = Some(w.ok_or(Refusal::Malformed)?);

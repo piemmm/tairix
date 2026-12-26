@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use tairix_gpu::{Blend, Format};
 use tairix_spirv::Interpolation;
 
+use super::cross_tests::{rotated, uncovered};
 use super::tests::{
     end, last_switch, layout, magic, mov, nop, op, program, rf, sig, test, Operand, LAST,
 };
@@ -18,7 +19,7 @@ use crate::program::{
 };
 use crate::qpu::{
     AddOp, Branch, BranchCond, Cond, CondField, Dest, Flags, Instruction, Magic, MsfIgnore, Mux,
-    ReadB, Signals, Target, UniformTarget,
+    Push, ReadB, Signals, Target, UniformTarget, Update,
 };
 use crate::texture::{LOOKUP_OP, P2_AUTOLOD_OFF, P2_LEVEL_QUERY, P2_OP};
 
@@ -33,7 +34,7 @@ fn under(mut inst: Instruction, cond: Cond) -> Instruction {
     inst
 }
 
-const NOWHERE: Option<Dest> = Some(Dest::Magic(Magic::Nop));
+pub(super) const NOWHERE: Option<Dest> = Some(Dest::Magic(Magic::Nop));
 
 fn deciding(ignore: MsfIgnore, by: i32) -> Instruction {
     Instruction::Branch(Branch {
@@ -47,7 +48,7 @@ fn deciding(ignore: MsfIgnore, by: i32) -> Instruction {
 // A vertex stage.
 
 /// A batch given its vertex's number, giving its place alone.
-fn placing() -> (VertexSetting, VertexForm) {
+pub(super) fn placing() -> (VertexSetting, VertexForm) {
     (
         VertexSetting {
             attributes: vec![Attribute {
@@ -88,7 +89,7 @@ fn vertex(code: &[Instruction], uniforms: Vec<Uniform>, form: VertexForm) -> Pro
 }
 
 /// Whether a vertex stage's program of `code` is admitted for `setting`.
-fn vertices(
+pub(super) fn vertices(
     code: &[Instruction],
     uniforms: Vec<Uniform>,
     (setting, form): (VertexSetting, VertexForm),
@@ -101,7 +102,7 @@ fn vertices(
 }
 
 /// The number read, each row of a vertex's place given it, and the end.
-fn placed() -> Vec<Instruction> {
+pub(super) fn placed() -> Vec<Instruction> {
     let mut code = vec![row_read(Operand::Imm(0))];
     code.extend((0..PLACE_ROWS).map(|row| row_given(Operand::Imm(row))));
     code.push(vpm_wait());
@@ -228,17 +229,15 @@ fn a_row_no_immediate_names_is_the_stream_s_constant() {
             "{uniform:?}"
         );
     }
-    let changed = given(&[load, mov(magic(Magic::R5), 5, Cond::Always)]);
-    assert_eq!(
-        vertices(&changed, sixteen(), shading(13)),
-        Err(Refusal::Rows(at + 1))
-    );
-    let some = given(&[test(5), load, mov(magic(Magic::R5), 5, Cond::IfA)]);
-    assert_eq!(
-        vertices(&some, sixteen(), shading(13)),
-        Err(Refusal::Rows(at + 2)),
-        "by some lanes alone"
-    );
+    let beside = sig(Signals::LDUNIFRF, Some(Dest::Reg(rf(6))));
+    let changed = |by| {
+        let code = given(&[beside, load, by]);
+        let uniforms = vec![Uniform::Constant(16), Uniform::Constant(16)];
+        vertices(&code, uniforms, shading(13))
+    };
+    let spread = mov(magic(Magic::R5rep), 6, Cond::Always);
+    assert_eq!(changed(nop()), Ok(()));
+    assert_eq!(changed(spread), Err(Refusal::Rows(at + 2)));
 }
 
 #[test]
@@ -254,8 +253,8 @@ fn a_stage_does_only_what_its_own_can() {
             op(AddOp::FxCd, Some(Dest::Reg(rf(6))), None, None),
         ),
         (
-            "a coverage",
-            op(AddOp::Msf, Some(Dest::Reg(rf(6))), None, None),
+            "a coverage narrowed",
+            op(AddOp::SetMsf, NOWHERE, Some(Operand::Imm(0)), None),
         ),
         (
             "a derivative",
@@ -363,7 +362,7 @@ const COLOUR: TileAccess = colour(0, Pixel::Words(1));
 
 /// `run`, then, past the last switch, a word of the first target written from
 /// the rasterised depth, and the end.
-fn shaded(run: &[Instruction]) -> Vec<Instruction> {
+pub(super) fn shaded(run: &[Instruction]) -> Vec<Instruction> {
     let mut code = run.to_vec();
     code.extend(last_switch());
     code.push(mov(magic(Magic::Tlbu), 2, Cond::Always));
@@ -407,7 +406,7 @@ fn past_last(
     painted(&code, uniforms, stage)
 }
 
-fn fragments(code: &[Instruction], uniforms: Vec<Uniform>) -> Result<(), Refusal> {
+pub(super) fn fragments(code: &[Instruction], uniforms: Vec<Uniform>) -> Result<(), Refusal> {
     fragments_of(code, uniforms, writing())
 }
 
@@ -467,13 +466,18 @@ fn each_varying_is_loaded_once_and_its_constant_read_as_it_lands() {
     assert_eq!(verdict(&beside), Err(Refusal::Sequence(1)));
     let written = [
         loads,
+        sig(Signals::LDUNIFRF, Some(Dest::Reg(rf(8)))),
         load(5),
-        mov(magic(Magic::R5), 2, Cond::Always),
+        mov(magic(Magic::R5rep), 8, Cond::Always),
         load(6),
         nop(),
         nop(),
     ];
-    assert_eq!(verdict(&written), Err(Refusal::Sequence(2)));
+    let given = vec![Uniform::Constant(3), Uniform::Constant(3)];
+    assert_eq!(
+        fragments_of(&shaded(&written), given, (setting, two.clone())),
+        Err(Refusal::Sequence(3))
+    );
     let into = [
         loads,
         sig(Signals::LDVARY, Some(magic(Magic::R5))),
@@ -655,16 +659,10 @@ fn the_tile_buffer_is_read_as_the_pipeline_states_it() {
     let tile = |at| Err(Refusal::Tile(LAST + at));
     let into = |signals, r| sig(signals, Some(Dest::Reg(rf(r))));
     let word = |dest, r| mov(magic(dest), r, Cond::Always);
-    let greater = op(
-        AddOp::FMax,
-        Some(Dest::Reg(rf(5))),
-        Some(Operand::Rf(5)),
-        Some(Operand::Imm(0)),
-    );
     let code = [
         into(Signals::LDTLBU, 5),
         into(Signals::LDTLB, 6),
-        greater,
+        nop(),
         word(Magic::Tlbu, 5),
         word(Magic::Tlb, 6),
         word(Magic::Tlbu, 5),
@@ -702,16 +700,16 @@ fn the_tile_buffer_is_read_as_the_pipeline_states_it() {
         "configured for a pixel's one value"
     );
 
-    // No pipeline whose tile buffer makes every blend reads it back, or takes
-    // the lesser and greater its own blends are held by.
+    // No pipeline whose tile buffer makes every blend reads it back.
     let (plain, _) = writing();
-    let refused = |run: &[Instruction]| {
-        let mut code = run.to_vec();
-        code.push(word(Magic::Tlbu, 5));
-        verdict_of(plain, &code, vec![opening(COLOUR)])
-    };
-    assert_eq!(refused(&[code[1]]), Err(Refusal::Operation(LAST)));
-    assert_eq!(refused(&[greater]), Err(Refusal::Operation(LAST)));
+    assert_eq!(
+        verdict_of(
+            plain,
+            &[code[1], word(Magic::Tlbu, 5)],
+            vec![opening(COLOUR)]
+        ),
+        Err(Refusal::Operation(LAST))
+    );
 
     // One word of the tile an instruction, and one of the stream.
     let mut paired = code;
@@ -784,6 +782,26 @@ fn a_lane_that_read_the_tile_keeps_what_it_read() {
     assert_eq!(verdict(&[], &configured, extra), tile(2));
     let voted = [test(5), deciding(MsfIgnore::Quad, 0), nop(), nop(), nop()];
     assert_eq!(verdict(&[], &voted, extra), tile(3));
+    // Its own number, which nothing left there changes, crosses before alone.
+    let lane = op(AddOp::Eidx, Some(magic(Magic::R1)), None, None);
+    let told = [lane, test(2)];
+    let nought = Some(Operand::Imm(0));
+    for (name, crosses) in [
+        ("a rotation", rotated()),
+        (
+            "a spread",
+            op(AddOp::Or, Some(magic(Magic::R5rep)), nought, nought),
+        ),
+    ] {
+        let run = [&told[..], &[crosses]].concat();
+        assert_eq!(verdict(&run, &[], None), Ok(()), "{name}");
+        assert_eq!(verdict(&[], &run, None), tile(4), "{name}");
+    }
+    let first = op(AddOp::FlaFirst, Some(Dest::Reg(rf(7))), None, None);
+    let covered = uncovered(Push::Z, Update::None);
+    let run = [covered, first];
+    assert_eq!(verdict(&run, &[], None), Ok(()));
+    assert_eq!(verdict(&[], &run, None), tile(3));
 }
 
 /// A draw's constant is given a fragment stage alone, a channel it has.

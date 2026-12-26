@@ -30,8 +30,8 @@ pub const fn count_config(count: u32) -> u32 {
 }
 
 /// How workgroups of one size are packed into batches, a supergroup at a
-/// time: workgroups smaller than a batch share one, larger ones take whole
-/// batches of their own.
+/// time: workgroups smaller than a batch share one, larger ones and those kept
+/// apart take whole batches of their own.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Packing {
     size: u32,
@@ -40,14 +40,15 @@ pub struct Packing {
 }
 
 impl Packing {
-    /// Workgroups of `size` invocations packed, where they are from one to
+    /// Workgroups of `size` invocations packed, no two in one batch where they
+    /// are kept `apart`, where they are from one to
     /// [`MAX_WORKGROUP_INVOCATIONS`].
     #[must_use]
-    pub const fn of(size: u32) -> Option<Self> {
+    pub const fn of(size: u32, apart: bool) -> Option<Self> {
         if size == 0 || size > MAX_WORKGROUP_INVOCATIONS {
             return None;
         }
-        let (groups, batches) = if size < LANES {
+        let (groups, batches) = if size < LANES && !apart {
             (LANES / size, 1)
         } else {
             (1, size.div_ceil(LANES))

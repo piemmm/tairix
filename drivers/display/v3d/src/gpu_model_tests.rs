@@ -884,7 +884,7 @@ impl Bench {
 /// configured as it does runs, here from memory nothing holds.
 #[test]
 fn a_compute_job_configured_as_the_driver_never_configures_one_is_a_breach() {
-    let packing = Packing::of(1).expect("packed");
+    let packing = Packing::of(1, false).expect("packed");
     let good = [
         count_config(1),
         count_config(1),
@@ -897,7 +897,7 @@ fn a_compute_job_configured_as_the_driver_never_configures_one_is_a_breach() {
     let breakings: [fn(&mut [u32; 7]); 5] = [
         |config| config[0] = 0,
         |config| config[1] |= 3,
-        |config| config[3] ^= 1 << 8,
+        |config| config[3] ^= 2 << 8,
         |config| config[4] += 1,
         |config| config[5] &= !PROPAGATES_NANS,
     ];
@@ -974,7 +974,7 @@ fn one_workgroup_from_nowhere() -> [u32; 7] {
         count_config(1),
         count_config(1),
         count_config(1),
-        Packing::of(1).expect("packed").config(),
+        Packing::of(1, false).expect("packed").config(),
         0,
         from_nowhere(),
         NOWHERE,

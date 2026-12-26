@@ -77,9 +77,6 @@ fn drive(engine: &mut Engine<Model, Kept>, model: &Model, clock: &Moved, stop: &
 
 #[test]
 fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
-    let reference =
-        tairix_gpucheck::reference(Arc::new(Moved::default())).expect("the software device");
-    let expected = tairix_gpucheck::work(&reference).expect("the software device's work");
     let (model, kept, clock) = (Model::new(), Kept::default(), Arc::new(Moved::default()));
     let (v3d, mut engine) = tairix_drv_display_v3d::open(
         model.clone(),
@@ -88,6 +85,10 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         Arc::clone(&clock) as Arc<dyn MonotonicClock + Send + Sync>,
     )
     .expect("the GPU opens");
+    let width = tairix_gpucheck::reference_width(v3d.info());
+    let reference =
+        tairix_gpucheck::reference(width, Arc::new(Moved::default())).expect("the software device");
+    let expected = tairix_gpucheck::work(&reference).expect("the software device's work");
     let stop = AtomicBool::new(false);
     let answered = std::thread::scope(|scope| {
         scope.spawn(|| drive(&mut engine, &model, &clock, &stop));
@@ -103,10 +104,10 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     let differences = tairix_gpucheck::compare(&answered, &expected);
     let differences: Vec<String> = differences.iter().map(ToString::to_string).collect();
     assert_eq!(differences, Vec::<String>::new());
-    // What the V3D states nothing of: 64-bit numbers and subgroups.
+    // What the V3D states nothing of: 64-bit numbers.
     assert_eq!(
         tairix_gpucheck::unheld(&answered),
-        ["the corpus's wide numbers", "the corpus's subgroups"]
+        ["the corpus's wide numbers"]
     );
     let images = answered.images.as_ref().expect("the image work held");
     let formats = &v3d.info().formats;

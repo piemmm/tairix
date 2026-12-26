@@ -18,6 +18,7 @@ mod copies;
 mod dead;
 mod flow;
 mod fragment;
+mod group;
 mod halves;
 mod image;
 mod join;
@@ -37,12 +38,13 @@ use alloc::vec::Vec;
 use mach::{Loc, MBlock};
 use select::{Runs, Selected, Stores};
 use tairix_codegen::moves;
-use tairix_shaderir::ir::Shader;
+use tairix_shaderir::ir::{Inst, Shader};
 use tairix_shaderir::{bounded, Fault, Lanes};
 use tairix_spirv::EntryPoint;
 
 use crate::program::{
-    invocations, ComputeForm, Form, Program, Setting, Threads, CENTRE_W, LANES, MAX_WORKGROUP_BYTES,
+    fills_batches, invocations, ComputeForm, Form, Program, Setting, Threads, CENTRE_W,
+    MAX_WORKGROUP_BYTES,
 };
 use crate::qpu::SmallImm;
 
@@ -68,8 +70,6 @@ pub enum Unsupported {
     /// An image operation the V3D runs none of: a write of a storage image
     /// declaring no format, which its packing is chosen by.
     Image,
-    /// A subgroup operation, which GP9.10 brings.
-    Group,
     /// A 64-bit scalar, which the V3D never runs.
     Wide,
     /// A fragment stage run once for each sample it covers, not each pixel.
@@ -119,9 +119,7 @@ fn imm(value: i32) -> Result<SmallImm, Refusal> {
 #[must_use]
 pub fn lanes(setting: &Setting) -> Lanes {
     match setting {
-        Setting::Compute(size) if invocations(*size).is_some_and(|n| n % LANES == 0) => {
-            Lanes::OneWorkgroup
-        }
+        Setting::Compute(size) if fills_batches(*size) => Lanes::OneWorkgroup,
         _ => Lanes::ManyWorkgroups,
     }
 }
@@ -143,9 +141,14 @@ fn form(shader: &mut Shader, point: &EntryPoint, setting: &Setting) -> Result<Fo
                 .filter(|&bytes| bytes <= MAX_WORKGROUP_BYTES && invocations(*size).is_some())
                 .ok_or(Refusal::Budget)?;
             shader.keep_outputs(|_| true)?;
+            // A subgroup is one workgroup's, so its lanes share a batch with no
+            // other's.
+            let mut insts = shader.blocks.iter().flat_map(|block| &block.insts);
+            let apart = insts.any(|inst| matches!(inst, Inst::Group { .. }));
             Ok(Form::Compute(ComputeForm {
                 workgroup_size: *size,
                 workgroup_bytes,
+                apart,
             }))
         }
         Setting::Vertex(setting) => vertex::form(shader, setting).map(Form::Vertex),

@@ -95,7 +95,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | done |
 | GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | done |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a word or the tile holds read by the operation wanting it, not unpacked first by one of its own | done |
-| GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
+| GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | blocked: needs a run on a Pi 4 |
 | GP9.11 | Jobs side by side: a submission's next frame written and binned while the last one renders, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt, and the GPU model finding a wrong overlap whatever order it runs in; built only where a Pi 4's timings say it pays | planned |
 | GP9.13 | Vectors in one access: the words of a load or store that lie together, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within; built only where a Pi 4's timings say it pays | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
@@ -568,8 +568,9 @@ device has not stated.
   quads, so a derivative reads its neighbours.
 - **Subgroups** are the device's stated size, a power of two up to 64: a
   tile's lanes in order, chunked; a small workgroup's own lanes; a vertex
-  batch's consecutive vertices. Helper invocations take part in derivatives and
-  in no subgroup operation; absent lanes are inactive.
+  batch's consecutive vertices. Which of a draw's vertices or fragments share
+  one is each device's own. Helper invocations take part in derivatives and in
+  no subgroup operation; absent lanes are inactive.
 - **Every value is defined.** Arithmetic wraps; division by zero gives zero and
   `MIN / -1` gives `MIN`; a shift by the width or more gives zero; a dynamic
   component index past its vector reads zero and writes nothing; float to
@@ -1318,38 +1319,38 @@ settled decisions:
    than the software device runs it on the CPU beside it, so the V3D declares
    neither capability and a module needing one is the software device's.
 
-**GP9.1 — the QPU instruction set.** `drivers/display/v3d`'s `qpu` models a
-V3D 4.2 instruction as the hardware holds one: an ALU instruction's add and
-multiply operations, each with its destination, its output pack and its
-operands — an accumulator, or the register file through the instruction's two
-read addresses, the second of which a signal may make one of the 48 small
-immediates — with each operand's input unpack; the condition flags, or the
-destination of a signal that writes one; the signals, one of the 4.2 map's
-combinations; and a branch's condition, flag-mask selection, its destination
-and that of its uniform stream, and its offset in bytes. Decoding is total: a
-word either decodes to the one instruction it encodes or is refused — an
-opcode, operand selection, signal, flag combination, magic address, small
-immediate, branch condition, flag-mask selection or destination the hardware
-does not define; a destination an operation does not take, or of a kind its
-encoding does not hold; and a field the instruction does not read holding
-other than zero. Mesa's table also names `fxcd` with mux A 1 or 2 and `fycd`
-with 5 or 6, but never packs them and tells them from 0 and 4 by nothing, so
-no canonical model can hold them: they are refused, as no program needs them.
-The VPM loads write only the register file — `ldvpmp` among them, as Mesa's
-packer requires — the magic bit naming the output segment for the loads that
-have one. Encoding refuses a model no word encodes, and a model is canonical:
-a field the operation does not read holds its fixed value, so every word that
-decodes encodes back to itself and every model that encodes decodes back to
-itself, but that a pair told apart only by its operands' order — `fadd` and
-`faddnf`, `fmin` and `fmax`, the operations `AddOp::reorders_operands` names —
-comes back with its operands in the order the encoding requires; the forms no
+**GP9.1 — the QPU instruction set.** `drivers/display/v3d`'s `qpu` models a V3D
+4.2 instruction as the hardware holds one: an ALU instruction's add and multiply
+operations, each with its destination, its output pack and its operands — an
+accumulator, or the register file through the instruction's two read addresses,
+the second of which a signal may make one of the 48 small immediates, or how far
+a move's operand is rotated across the lanes — with each operand's input unpack;
+the condition flags, or the destination of a signal that writes one; the
+signals, one of the 4.2 map's combinations; and a branch's condition, flag-mask
+selection, its destination and that of its uniform stream, and its offset in
+bytes. Decoding is total: a word either decodes to the one instruction it
+encodes or is refused — an opcode, operand selection, signal, flag combination,
+magic address, small immediate, branch condition, flag-mask selection or
+destination the hardware does not define; a destination an operation does not
+take, or of a kind its encoding does not hold; and a field the instruction does
+not read holding other than zero. Mesa's table also names `fxcd` with mux A 1 or
+2 and `fycd` with 5 or 6, but never packs them and tells them from 0 and 4 by
+nothing, so no canonical model can hold them: they are refused, as no program
+needs them. The VPM loads write only the register file — `ldvpmp` among them, as
+Mesa's packer requires — the magic bit naming the output segment for the loads
+that have one. Encoding refuses a model no word encodes, and a model is
+canonical: a field the operation does not read holds its fixed value, so every
+word that decodes encodes back to itself and every model that encodes decodes
+back to itself, but that a pair told apart only by its operands' order — `fadd`
+and `faddnf`, `fmin` and `fmax`, the operations `AddOp::reorders_operands` names
+— comes back with its operands in the order the encoding requires; the forms no
 order gives, `faddnf` and `fmax` of two operands of equal order, are refused.
 One table places every operation in the encoding, and both directions read it.
 An instruction is shown in Mesa's notation — which is how the encoding is held
-to Mesa's disassembler vectors — but that every signal shows, where Mesa's
-omits `ucb` and `rot`; opcode 187 with mux B and A 2 is `iid`, which Mesa's
-compiler emits and its decoder, giving 3.3's `vdwwt` no last version, shows as
-`vdwwt`; and magic address 44 is `tmuhscm`, which Mesa misspells.
+to Mesa's disassembler vectors — but that every signal shows, where Mesa's omits
+`ucb` and `rot`; opcode 187 with mux B and A 2 is `iid`, which Mesa's compiler
+emits and its decoder, giving 3.3's `vdwwt` no last version, shows as `vdwwt`;
+and magic address 44 is `tmuhscm`, which Mesa misspells.
 
 **GP9.2 — the shared lowering front end.** `lib/shaderir` holds the IR every
 GPU back end lowers from and `lower`, which lowers an admitted entry point into
@@ -1386,9 +1387,8 @@ workgroup memory it needs. A batch is sixteen lanes, and the shader is lowered
 with `Lanes::OneWorkgroup` only where the workgroup's size is a multiple of
 sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
 
-1. **What the V3D does not run is refused by name**: subgroup operations until
-   GP9.10 brings them, 64-bit scalars always, and a write of an image declaring
-   no format (GP9.7 decision 15).
+1. **What the V3D does not run is refused by name**: 64-bit scalars, and a write
+   of an image declaring no format (GP9.7 decision 15).
 2. **Every value is the IR's.** Arithmetic wraps, division by zero gives
    zero, a shift past the width gives zero, GLSL's minimum, maximum and clamp
    are a comparison and a selection, a float converted to an integer
@@ -1430,36 +1430,38 @@ sixteen, so a batch never holds two workgroups' lanes. Its settled decisions:
    the stream at computed ones. A private variable every access of which is at a
    constant offset lives in registers, any other in its lane's scratch. A store
    writes its data before its guard is computed: the guard's flag lives to the
-   address, and a value read while it does could not be spilled. A scalar lies
-   in its buffer where its offset is below how many places one of its size may
-   start at, worked out once in a block, and an index into a run-time array,
-   from an offset the compiler knows, is held to what a pointer reaches by one
-   comparison. Loads queue until a word is needed, the TMU's queues would
-   overflow or the block ends; a queued word is collected before anything
-   computes on it, and an instruction reading or writing one still queued is
-   refused, since allocation could hide that read from admission behind an
-   earlier occupant's write.
-5. **Registers** are allocated by linear scan over the program's own order,
-   each interval widened over the loops it crosses: the order the predicated
-   program runs in, so a value live into a block a skipping branch reaches is
-   live across what runs between. Accumulators hold intervals no thread
-   switch crosses; the register file is 32 registers at four threads and 64
-   at two. Four threads are tried first, without spilling, then two, which
-   spill to scratch through the TMU — two also where four run out with
-   nothing they may spill — and last two whose stores are waited for before
-   anything but another access, as nothing computed while one is under way may
-   be spilled; a uniform or a constant is read again rather than
-   spilled. A value is spilled only where its spill code lands outside every
-   TMU window and its thread switch, which loses flag A and rtop, loses
-   nothing read later that spill code cannot make again: flag A holding each
-   lane's activity, pushed from the execute register and that unwritten
-   since, is pushed again after it, the execute register never spilled.
-   Whether flag A holds the activity, met over every way into a block, and
-   whether it or rtop is read later, are found over the blocks' graph. A word
-   the next instruction completes — one a flag chooses between two values, or a
-   half rounded over another — is stored once, after both. A round spills every
-   value its scan runs out of registers for, in one rewrite, and where each
-   lane's scratch lies is worked out once, as the program starts.
+   address, and a value read while it does is spilled last (decision 5). A
+   scalar lies in its buffer where its offset is below how many places one of
+   its size may start at, worked out once in a block, and an index into a
+   run-time array, from an offset the compiler knows, is held to what a pointer
+   reaches by one comparison. Loads queue until a word is needed, the TMU's
+   queues would overflow or the block ends; a queued word is collected before
+   anything computes on it, and an instruction reading or writing one still
+   queued is refused, since allocation could hide that read from admission
+   behind an earlier occupant's write.
+5. **Registers** are allocated by linear scan over the program's own order, each
+   interval widened over the loops it crosses: the order the predicated program
+   runs in, so a value live into a block a skipping branch reaches is live
+   across what runs between. Accumulators hold intervals no thread switch
+   crosses; the register file is 32 registers at four threads and 64 at two.
+   Four threads are tried first, without spilling, then two, which spill to
+   scratch through the TMU — two also where four run out with nothing they may
+   spill — and last two whose stores are waited for before anything but another
+   access, as nothing computed while one is under way may be spilled; a uniform
+   or a constant is read again rather than spilled. A value's spill code goes
+   round every window it would fall in: an access of the TMU, what crosses the
+   lanes (GP9.10), and a write of flag A or rtop with what reads it, as its
+   thread switch loses both. A value read or written inside that last is held
+   over it all the same, so is spilled once nothing else may be, and never where
+   what reads the flag is in a later block. Flag A holding each lane's activity,
+   pushed from the execute register and that unwritten since, needs no window:
+   it is pushed again, the execute register never spilled. Whether flag A holds
+   the activity, met over every way into a block, and whether it or rtop is read
+   later, are found over the blocks' graph. A word the next instruction
+   completes — one a flag chooses between two values, or a half rounded over
+   another — is stored once, after both. A round spills every value its scan
+   runs out of registers for, in one rewrite, and where each lane's scratch lies
+   is worked out once, as the program starts.
 6. **Scheduling** lists each straight run after allocation over dependences
    linear in its length, each on the last instruction that orders it,
    pairing an add and a multiply operation and merging the signals the 4.2
@@ -1813,10 +1815,11 @@ dispatches through `lib/gpu`, each dispatch run as compute shader dispatcher
    program or a stream before the next, and a part the program does not take
    is named by the context's discard line.
 5. **Packing.** A workgroup of fewer than sixteen invocations shares a batch
-   with the others of its supergroup, `16 / size` of them; a larger one takes
-   `⌈size / 16⌉` batches of its own. A workgroup holds at most what the QPUs
-   run at once at two threads, `min(256, 32 × QPUs)`, so a barrier never
-   waits on an invocation that cannot start.
+   with the others of its supergroup, `16 / size` of them, unless its program
+   computes across its lanes (GP9.10 decision 3); a larger one takes
+   `⌈size / 16⌉` batches of its own. A workgroup holds at most what the QPUs run
+   at once at two threads, `min(256, 32 × QPUs)`, so a barrier never waits on an
+   invocation that cannot start.
 6. **Slabs, and a slot of workgroup memory each.** A job holds no more
    workgroups than its pipeline's workgroup memory has slots — enough to
    fill 1 MiB, never fewer than the core holds at once, 16 supergroups — nor
@@ -2404,6 +2407,57 @@ settled decisions:
    high half and a two-byte store's neighbours; and `smul24` reading no rtop.
    Mesa's `v3dv` states 16-bit arithmetic from the 7.1 on alone, so nothing
    vouches for the 4.2's but a run.
+
+**GP9.10 — subgroups.** The lanes of a batch are a subgroup, and a program of
+any stage has them elect, vote, broadcast, cast ballots and fold together. Its
+settled decisions:
+
+1. **Lanes meet by a rotation.** The 4.2 computes across a batch only by the
+   multiply ALU's move of an accumulator so many lanes up, and by `r5rep`, which
+   gives every lane the first's. What no order changes is folded in four steps,
+   each lane taking in as many as it has from one, two, four, then eight below,
+   or, of one word alone, in two of three times as many, since a rotation waits
+   on what it rotates (decision 4). A scan is the four, but that a lane with
+   none so far below is done. A sum or a product of floats takes each lane in
+   its turn, as the IR has it, and a scan of one shows every lane each in turn,
+   of which it takes those up to its own. A `NaN` in a minimum or maximum is met
+   as the identity, and the first lane's answer given to all, since zeros of
+   either sign would leave each its own.
+2. **A lane takes part where it runs and has multisample flags.** The hardware
+   starts a lane for each invocation, vertex and quad's pixel it has, and the
+   rest have none; nor has a fragment's helper. One taking no part is written
+   over with what changes no answer before another reads it, and a helper
+   answers nought.
+3. **A subgroup is one workgroup's**, so a program computing across lanes keeps
+   its workgroups apart, each in batches of its own, and any other packs them as
+   it did. A lane's place in its subgroup is its place in its batch or, where
+   workgroups share one, its invocation's index.
+4. **What crosses the lanes lives in accumulators** from where it is written to
+   where it is last read: it is given them before the rest are placed, and no
+   spill code falls inside. It is rotated no sooner than two words after it was
+   written, whichever ALU or signal did and in whichever block: an instruction
+   writes its lanes four a clock, and a Pi 4 rotates the last of them as they
+   were into the first a word after.
+5. **Admission lets nothing cross the lanes but the program's own.** What a lane
+   never started holds may be another context's, so a rotation, a spread and the
+   first lane of a flag are admitted only of what every path is proved to have
+   made in every lane, or to have written over in each whose flags say it was
+   given nothing. None is where workgroups share a batch, or once a lane has
+   read the tile. No ALU writes `r5` by its own name, which gives each quad's
+   others what its first lane holds.
+6. **A device is held to its own width.** What a subgroup answers depends on how
+   many it holds, so `gpucheck` runs its reference as wide as each GPU. Which
+   vertices or fragments one holds is the device's choice, so a picture asks
+   only what is so whichever they are.
+7. **What only the Pi tells**: that a lane never started has no multisample flag
+   and one started has, in a dispatch and in a vertex stage; that an ALU's write
+   lands in it all the same; that `flafirst` answers one in the first lane of a
+   flag and in no other; how far a rotation goes, and which way; that the add
+   operation beside one reads its own lanes; that every lane of what was written
+   two words before is rotated as written; and that `r5rep` spreads the first
+   lane's to all sixteen. Mesa's `v3dv` states these operations from the 7.1 on
+   alone, so nothing vouches for the 4.2's but the tests Idein runs on the board
+   (`py-videocore6`, MIT; `qmkl6`, BSD-3-Clause) and a run.
 
 **GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
 dispatcher are queues of their own, and the driver keeps one busy at a time
@@ -3756,6 +3810,22 @@ Each needs sign-off before the item that depends on it; none is assumed.
     16-bit interface. With the driver untouched, a V3D model taking any of
     decision 8's otherwise is told by a family's name. On a Pi 4 they agree with
     the software device, and so confirm them.
+  - **GP9.10**: on the QPU model, every operation a module may ask of a subgroup
+    — each fold of each kind, of one value or several, reduced or scanned —
+    leaves in every lane what the software device does, to the bit, whatever a
+    lane never started holds: in workgroups of less than a batch, of whole ones
+    and of some of each, their lanes together, parted by a branch or leaving a
+    loop in turn, and in batches of vertices and of fragments, some of them
+    never given, discarded or beside a primitive. More values than two threads'
+    registers hold are kept across folds. `fuzz_qpu_compile` asks them in random
+    programs of every stage; `fuzz_qpu_admit` runs everything admitted twice, a
+    lane given nothing holding something else each time, to one answer; and one
+    instruction breaks each of decision 5's rules in a program otherwise
+    admitted. `gpucheck` asks every subgroup instruction in workgroups of 1, 5,
+    16, 24 and 64, and draws what vertices and what fragments compute together.
+    With the driver untouched, a V3D model taking any of decision 7's otherwise
+    is told by the name of a family or a picture. On a Pi 4 they agree with the
+    software device, and so confirm them.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

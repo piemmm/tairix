@@ -173,7 +173,7 @@ fn a_dispatch_past_its_workgroup_memory_s_slots_runs_as_several_jobs() {
     let context = rig.context();
     let words = crate::program::MAX_WORKGROUP_BYTES / 4;
     let module = assemble::admit(&neighbours(64, words)).expect("admitted");
-    let slots = crate::csd::Packing::of(64)
+    let slots = crate::csd::Packing::of(64, false)
         .and_then(|packing| packing.slots(words * 4))
         .expect("slots");
     let groups = slots + slots / 2;

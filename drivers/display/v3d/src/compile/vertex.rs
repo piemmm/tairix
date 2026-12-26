@@ -12,7 +12,7 @@ use tairix_spirv::Component;
 use super::image::{Kind, Packing};
 use super::mach::{Loc, MInst, Op, Sig, Src, ROW};
 use super::math::ONE;
-use super::select::{narrow, Held, Sel};
+use super::select::{narrow, Held, Kept, Sel};
 use super::{imm, push, Refusal};
 use crate::program::{
     Attribute, Gives, Uniform, VertexForm, VertexSetting, ViewportTerm, MAX_POINT_SIZE,
@@ -194,7 +194,7 @@ impl Sel<'_> {
         self.temps
             .get_mut(t as usize)
             .ok_or(Refusal::Malformed)?
-            .rf_only = true;
+            .kept = Kept::File;
         self.emit(MInst::alu(
             Op::Add(AddOp::LdVpmVIn),
             Some(Loc::Temp(t)),

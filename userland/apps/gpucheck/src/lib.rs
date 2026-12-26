@@ -42,7 +42,7 @@ mod render;
 mod scene;
 mod shader;
 
-pub use corpus::{Held, Output, Ran};
+pub use corpus::{Held, Output, Ran, SUBGROUPS};
 pub use images::shapes::{place as shape_place, SHAPES};
 pub use render::picture::{Differing, Picture, Subject};
 pub use scene::{memory_for, rendered, Scene};
@@ -62,12 +62,13 @@ use tairix_abi::Duration64;
 use tairix_gpu::{
     Allocation, AllocationDesc, BindSetEntry, BindSetLayout, Buffer, BufferDesc, BufferUsage,
     CommandBuffer, ComputePipeline, ComputePipelineDesc, Context, ContextDesc, CopyRegion,
-    DescriptorType, Device, Error, Format, FormatFeatures, LayoutBinding, Limits, Loss,
+    DescriptorType, Device, DeviceInfo, Error, Format, FormatFeatures, LayoutBinding, Limits, Loss,
     MemoryProperties, NoThreads, PushConstants, QueueCapabilities, QueueFamily, Resource,
     SoftwareDesc, Submission, SubmitError, DEFAULT_SUBGROUP_SIZE,
 };
 use tairix_shaders::compose::fill;
 use tairix_shaders::{Pinned, Refused, SET};
+use tairix_spirv::enumerant::Capability;
 use tairix_spirv::{Admitted, Module, Stage, Stages};
 use tairix_util::getopt::{Arg, Opt, Order, Scan, Takes};
 use tairix_util::quote::quote;
@@ -418,16 +419,20 @@ pub enum Difference {
         /// The reference's.
         reference: Option<Result<(), Error>>,
     },
-    /// A word a kernel of the corpus left is past what it is held to.
+    /// Words a kernel of the corpus left are past what they are held to.
     Corpus {
         /// The kernel's family.
         family: &'static str,
-        /// The instruction the word answers.
+        /// The instruction the first answers.
         case: &'static str,
-        /// What the device left.
+        /// What the device left there.
         device: u32,
-        /// What the reference left.
+        /// What the reference left there.
         reference: u32,
+        /// How many they are, and how many are held.
+        words: [usize; 2],
+        /// The other instructions any answers.
+        others: Vec<&'static str>,
     },
 }
 
@@ -521,12 +526,27 @@ impl fmt::Display for Difference {
                 case,
                 device,
                 reference,
-            } => write!(
-                f,
-                "{family}: {case} left {device:#010x} where the software device left {reference:#010x}"
-            ),
+                words: [wrong, held],
+                others,
+            } => {
+                write!(
+                    f,
+                    "{family}: {case} left {device:#010x} where the software device left \
+                     {reference:#010x}; {wrong} of its {held} words differ"
+                )?;
+                write_others(f, others)
+            }
         }
     }
+}
+
+/// The instructions past the first a family's words differ in, where any do.
+fn write_others(f: &mut fmt::Formatter<'_>, others: &[&str]) -> fmt::Result {
+    for (at, other) in others.iter().enumerate() {
+        f.write_str(if at == 0 { ", also from " } else { ", " })?;
+        f.write_str(other)?;
+    }
+    Ok(())
 }
 
 /// Where the image work a device left differs from the reference's.
@@ -710,14 +730,29 @@ fn write_ran(f: &mut fmt::Formatter<'_>, ran: &Result<(), Error>) -> fmt::Result
     }
 }
 
-/// The software device the work is held to, reading its deadlines from
-/// `clock`.
+/// How wide the subgroups are of the software device a device of `info` is
+/// held to: as its own where it runs their operations, whose answers depend on
+/// it.
+#[must_use]
+pub fn reference_width(info: &DeviceInfo) -> u32 {
+    if info.runs(Capability::GROUP_NON_UNIFORM) {
+        info.limits.subgroup_size
+    } else {
+        DEFAULT_SUBGROUP_SIZE
+    }
+}
+
+/// The software device the work is held to, its subgroups `width` invocations
+/// wide, reading its deadlines from `clock`.
 ///
 /// # Errors
 ///
 /// What the software device refused.
-pub fn reference(clock: Arc<dyn MonotonicClock + Send + Sync>) -> Result<Device, Error> {
-    software(REFERENCE_MEMORY, clock)
+pub fn reference(
+    width: u32,
+    clock: Arc<dyn MonotonicClock + Send + Sync>,
+) -> Result<Device, Error> {
+    grouping((REFERENCE_MEMORY, width), clock)
 }
 
 /// A software device of a machine of `memory_bytes`, reading its deadlines
@@ -730,12 +765,20 @@ pub fn software(
     memory_bytes: u64,
     clock: Arc<dyn MonotonicClock + Send + Sync>,
 ) -> Result<Device, Error> {
+    grouping((memory_bytes, DEFAULT_SUBGROUP_SIZE), clock)
+}
+
+/// The same, its subgroups `width` invocations wide.
+fn grouping(
+    (memory_bytes, width): (u64, u32),
+    clock: Arc<dyn MonotonicClock + Send + Sync>,
+) -> Result<Device, Error> {
     Device::software(&SoftwareDesc {
         memory_bytes,
         clock,
         runner: Arc::new(tairix_parallel::Serial),
         threads: &NoThreads,
-        subgroup_size: DEFAULT_SUBGROUP_SIZE,
+        subgroup_size: width,
     })
 }
 

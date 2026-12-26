@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use super::{drop_dead, drop_overwritten};
 use crate::compile::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use crate::program::Uniform;
-use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, Update};
+use crate::qpu::{AddOp, BranchCond, Cond, Magic, MsfIgnore, MulOp, Push, Rotation, Update};
 
 fn temp(t: u32) -> Loc {
     Loc::Temp(t)
@@ -276,4 +276,42 @@ fn an_overwritten_write_with_an_effect_stays() {
     flagged.push = Push::Z;
     let insts = [load(0), word, flagged, mov(temp(2), 0), stored(2)];
     assert_eq!(overwritten(&[(&insts, Exit::End)]), [insts]);
+}
+
+/// A rotation nothing reads goes with what it alone read, and the first lane of
+/// a flag with the flag.
+#[test]
+fn what_crosses_the_lanes_for_nothing_is_dropped() {
+    let turned = |dst, src| {
+        let mut inst = mov(temp(dst), src);
+        inst.sig = Sig::Rot(Rotation::up(1).expect("a lane"));
+        inst
+    };
+    let first = |dst| MInst::alu(Op::Add(AddOp::FlaFirst), Some(temp(dst)), None, None);
+    let pushed = compared(1, 2);
+    let insts = [
+        load(0),
+        load(1),
+        load(2),
+        turned(3, 0),
+        turned(4, 1),
+        pushed,
+        first(5),
+        add(AddOp::Add, 6, 4, 5),
+        stored(6),
+    ];
+    assert_eq!(left_of(&insts), [&insts[1..3], &insts[4..]].concat());
+    let flagless = [
+        load(1),
+        load(2),
+        pushed,
+        first(5),
+        compared(1, 1),
+        stored(1),
+    ];
+    let left = left_of(&flagless);
+    assert!(
+        !left.contains(&first(5)) && !left.contains(&pushed),
+        "{left:?}"
+    );
 }

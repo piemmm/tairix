@@ -2,11 +2,13 @@
 //! device, and its comparison.
 
 use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::time::MonotonicClock;
-use tairix_gpu::Limits;
+use tairix_gpu::{Limits, DEFAULT_SUBGROUP_SIZE};
 use tairix_shaderir::{lower, Lanes};
 use tairix_spirv::assemble::{admitted_body_ops, admitted_glsl};
 use tairix_spirv::{Op, Value};
@@ -24,15 +26,25 @@ impl MonotonicClock for Still {
     }
 }
 
+/// The software device, its subgroups `width` invocations wide.
+pub(super) fn grouping(width: u32) -> tairix_gpu::Device {
+    crate::reference(width, Arc::new(Still)).expect("a software device")
+}
+
 fn reference() -> tairix_gpu::Device {
-    crate::reference(Arc::new(Still)).expect("a software device")
+    grouping(DEFAULT_SUBGROUP_SIZE)
 }
 
 /// The words family `name` leaves for `case` on the software device, in order.
 pub(super) fn left(name: &str, case: &str) -> Vec<u32> {
+    left_by(&reference(), name, case)
+}
+
+/// The same on `device`.
+pub(super) fn left_by(device: &tairix_gpu::Device, name: &str, case: &str) -> Vec<u32> {
     let family = families().find(|family| family.name == name);
     let family = family.unwrap_or_else(|| panic!("no family {name}"));
-    let ran = family.ran(&reference()).expect("it runs");
+    let ran = family.ran(device).expect("it runs");
     let words = ran.left.expect("held");
     let of = ran.outputs.iter().filter(|(_, output)| output.case == case);
     let of: Vec<u32> = of.map(|&(at, _)| words[at as usize]).collect();
@@ -81,7 +93,7 @@ fn the_corpus_runs_every_instruction_the_validator_admits() {
 }
 
 /// Every difference of `answered` from `expected`.
-fn differences(answered: &[Ran], expected: &[Ran]) -> Vec<Difference> {
+pub(super) fn differences(answered: &[Ran], expected: &[Ran]) -> Vec<Difference> {
     let mut found = Vec::new();
     compare(answered, expected, &mut found);
     found
@@ -198,6 +210,8 @@ fn every_invocation_of_every_workgroup_reads_its_neighbour_s_word_across_the_bar
                     case: "ControlBarrier",
                     device: theirs,
                     reference: left[first as usize],
+                    words: [1, expected[place].outputs.len()],
+                    others: Vec::new(),
                 }],
                 "{}",
                 ran.family
@@ -333,6 +347,8 @@ fn a_word_past_what_it_is_held_to_is_the_difference_named() {
             case: "FDiv",
             device: word + 4,
             reference: word,
+            words: [1, expected[family].outputs.len()],
+            others: Vec::new(),
         }]
     );
     let mut answered = expected.clone();
@@ -342,6 +358,42 @@ fn a_word_past_what_it_is_held_to_is_the_difference_named() {
         [],
         "a device not running a family is not held to it"
     );
+}
+
+/// Every word past what it is held to is counted, and each instruction any
+/// answers named once, so one run on a board says how much of a family is wrong.
+#[test]
+fn a_family_s_difference_counts_its_words_and_names_every_instruction() {
+    let expected = run(&reference()).expect("the corpus runs");
+    let (family, _, _) = first_of(&expected, "FDiv");
+    let mut answered = expected.clone();
+    let mut cases: Vec<&str> = Vec::new();
+    for &(at, output) in &expected[family].outputs {
+        let left = answered[family].left.as_mut().expect("ran");
+        left[at as usize] ^= 0x5555_5555;
+        if !cases.contains(&output.case) {
+            cases.push(output.case);
+        }
+    }
+    let found = differences(&answered, &expected);
+    let [Difference::Corpus {
+        case,
+        words,
+        others,
+        ..
+    }] = &found[..]
+    else {
+        panic!("one difference: {found:?}");
+    };
+    assert_eq!([&[*case], &others[..]].concat(), cases);
+    assert_eq!(words, &[expected[family].outputs.len(); 2]);
+    let said = found[0].to_string();
+    let counted = format!(
+        "; {} of its {} words differ, also from ",
+        words[0], words[1]
+    );
+    assert!(said.contains(&counted), "{said}");
+    assert!(said.ends_with(&others.join(", ")), "{said}");
 }
 
 #[test]
@@ -392,27 +444,11 @@ fn a_choice_held_is_the_one_made() {
 }
 
 #[test]
-fn a_float_reduction_holds_either_zero() {
-    let subgroups = families()
-        .find(|family| family.name == "the corpus's subgroups")
-        .expect("the subgroup family")
-        .build()
-        .expect("built");
-    let sums: Vec<Held> = subgroups
-        .outputs
-        .iter()
-        .filter(|(_, output)| output.case == "GroupNonUniformFAdd")
-        .map(|(_, output)| output.held)
-        .collect();
-    assert_eq!(sums, [Held::Ulps(0); 3]);
-    assert!(Held::Ulps(0).holds(1 << 31, 0), "minus zero is zero");
-    assert!(!Held::Ulps(0).holds(1, 0));
-}
-
-#[test]
 fn each_hold_is_kept_to_its_bound() {
     assert!(Held::Exact.holds(7, 7));
     assert!(!Held::Exact.holds(7, 8));
+    assert!(Held::Ulps(0).holds(1 << 31, 0), "minus zero is zero");
+    assert!(!Held::Ulps(0).holds(1, 0));
     let one = 1.0f32.to_bits();
     assert!(Held::Ulps(2).holds(one + 2, one));
     assert!(!Held::Ulps(2).holds(one + 3, one));

@@ -29,9 +29,8 @@ const REFUSED_MALFORMED: u8 = 1;
 pub(super) const REFUSED_BUDGET: u8 = 2;
 const REFUSED_MEMORY: u8 = 3;
 const REFUSED_IMAGE: u8 = 4;
-const REFUSED_GROUP: u8 = 5;
-const REFUSED_WIDE: u8 = 6;
-const REFUSED_PER_SAMPLE: u8 = 7;
+const REFUSED_WIDE: u8 = 5;
+const REFUSED_PER_SAMPLE: u8 = 6;
 
 /// A stage in a setting, and in the form of a program of it.
 const STAGE_COMPUTE: u8 = 0;
@@ -77,6 +76,9 @@ const _: () = assert!(PIXELS.len() == PIXEL_BLENDED as usize);
 
 /// Such a blend's flags.
 const BLENDED_NORMALISED: u8 = 1;
+
+/// A compute program's form's flag.
+const KEEPS_APART: u8 = 1;
 
 /// A vertex program's form's flags.
 const READS_INSTANCE: u8 = 1;
@@ -194,8 +196,9 @@ const VARYING_BYTES: usize = 4 + 1 + 1;
 /// the count of its varyings before them.
 const MAX_FORM_BYTES: usize = 1 + 1 + 1 + 4 + MAX_VARYINGS as usize * VARYING_BYTES;
 
-// A compute program's workgroup and memory take no more.
-const _: () = assert!(1 + 3 * 4 + 4 <= MAX_FORM_BYTES);
+/// A compute program's form: its stage, workgroup, memory and flag.
+const COMPUTE_FORM_BYTES: usize = 1 + 3 * 4 + 4 + 1;
+const _: () = assert!(COMPUTE_FORM_BYTES <= MAX_FORM_BYTES);
 
 /// A reply's fixed fields: its kind, the threads, the segment, the scratch and
 /// the four counts.
@@ -478,12 +481,14 @@ fn put_form(w: &mut Writer<Refusable>, form: &Form) {
         Form::Compute(ComputeForm {
             workgroup_size,
             workgroup_bytes,
+            apart,
         }) => {
             w.u8(STAGE_COMPUTE);
             for &axis in workgroup_size {
                 w.u32(axis);
             }
             w.u32(*workgroup_bytes);
+            w.u8(flag(*apart, KEEPS_APART));
         }
         Form::Vertex(VertexForm { instance, vertex }) => {
             w.u8(STAGE_VERTEX);
@@ -516,6 +521,7 @@ fn take_form(r: &mut Reader<'_>) -> Result<Form, Untaken> {
         STAGE_COMPUTE => Form::Compute(ComputeForm {
             workgroup_size: [r.u32()?, r.u32()?, r.u32()?],
             workgroup_bytes: r.u32()?,
+            apart: flags(r, KEEPS_APART)? != 0,
         }),
         STAGE_VERTEX => {
             let how = flags(r, READS_INSTANCE | READS_VERTEX)?;
@@ -557,7 +563,6 @@ pub(super) fn refused(refusal: Refusal) -> Vec<u8> {
         Refusal::Budget => REFUSED_BUDGET,
         Refusal::OutOfMemory => REFUSED_MEMORY,
         Refusal::Unsupported(Unsupported::Image) => REFUSED_IMAGE,
-        Refusal::Unsupported(Unsupported::Group) => REFUSED_GROUP,
         Refusal::Unsupported(Unsupported::Wide) => REFUSED_WIDE,
         Refusal::Unsupported(Unsupported::PerSample) => REFUSED_PER_SAMPLE,
     };
@@ -571,7 +576,6 @@ pub(super) const fn refusal_of(code: u8) -> Option<Refusal> {
         REFUSED_BUDGET => Refusal::Budget,
         REFUSED_MEMORY => Refusal::OutOfMemory,
         REFUSED_IMAGE => Refusal::Unsupported(Unsupported::Image),
-        REFUSED_GROUP => Refusal::Unsupported(Unsupported::Group),
         REFUSED_WIDE => Refusal::Unsupported(Unsupported::Wide),
         REFUSED_PER_SAMPLE => Refusal::Unsupported(Unsupported::PerSample),
         _ => return None,

@@ -182,10 +182,13 @@ fn honest() -> (Vec<u8>, Program) {
 /// program: past the threads, the segment and the form's stage.
 const SIZE_AT: usize = 1 + 4 + 1 + 1;
 
+/// Where a compute program's form's flags lie in it: past its size and memory.
+const APART_AT: usize = SIZE_AT + 12 + 4;
+
 /// Where the first instruction lies in a reply answering `program`: past the
 /// form, the scratch, the bindings and the code's count.
 fn first_word_at(program: &Program) -> usize {
-    SIZE_AT + 12 + 4 + 4 + 4 + 12 * program.bindings.len() + 4
+    APART_AT + 1 + 4 + 4 + 12 * program.bindings.len() + 4
 }
 
 #[test]
@@ -349,7 +352,7 @@ fn a_reply_that_cannot_be_believed_retires_its_worker() {
     trailing.push(0);
     let mut crowded = program.clone();
     crowded.bindings = vec![program.bindings[0]; MAX_BINDINGS + 1];
-    let cases: [(Vec<u8>, CompileFailure); 13] = [
+    let cases: [(Vec<u8>, CompileFailure); 14] = [
         (answer(&crowded), CompileFailure::ReplyMalformed),
         (Vec::new(), CompileFailure::ReplyMalformed),
         (vec![9], CompileFailure::ReplyMalformed),
@@ -369,6 +372,10 @@ fn a_reply_that_cannot_be_believed_retires_its_worker() {
         (
             with(SIZE_AT..SIZE_AT + 4, &32u32.to_le_bytes()),
             CompileFailure::Unadmitted(admit::Refusal::Layout),
+        ),
+        (
+            with(APART_AT..APART_AT + 1, &[2]),
+            CompileFailure::ReplyMalformed,
         ),
         (
             with(word - 4..word, &u32::MAX.to_le_bytes()),
@@ -737,6 +744,12 @@ fn every_form_is_answered_as_it_is() {
         Form::Compute(ComputeForm {
             workgroup_size: [1, 2, 3],
             workgroup_bytes: 64,
+            apart: false,
+        }),
+        Form::Compute(ComputeForm {
+            workgroup_size: [1, 2, 3],
+            workgroup_bytes: 0,
+            apart: true,
         }),
         Form::Vertex(VertexForm::default()),
         Form::Vertex(VertexForm {
