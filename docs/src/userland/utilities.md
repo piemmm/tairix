@@ -1358,13 +1358,19 @@ colour clear:
   format the device states it reads, off a word's edge; as many numbers as every
   device passes between stages, interpolated each way; programs holding more
   words at once than a few registers, and an array reached by places computed as
-  it runs; and fragments storing, those left out or hidden as they ought.
+  it runs.
 - **Sampling** in a fragment stage, a picture to each way: every wrap and border;
   textures of one, two and three dimensions, nearest and filtered, layers, cubes
   and layers of cubes, a cube filtered across its edges however its sampler
   wraps; offsets and gathers; the level derivatives give, biased either way,
   clamped, of stated gradients, and along a footprint of several samples;
   coordinates counted in texels; and a depth compared every way.
+- **Stores.** What fragments store in a buffer: by those left out before they
+  store and after, hidden, and tested once they have run or first; and by a
+  stage asking for its tests first, a picture to each thing that hides it — a
+  depth its pass loads, one another program drew just before, writing its own or
+  not, its own draw's, or a stencil — over whole quads, parts of them and some
+  of a pixel's four samples, and beside no colour.
 - **Limits.** A record naming its first instance, which a device stating no
   first instances must answer by losing that context, and a fill dispatched
   indirectly with counts one past the device's own, which must lose its
@@ -1392,17 +1398,20 @@ For each GPU it prints a line of agreement — naming each step and corpus famil
 the device was not held to (`tairix_gpucheck::agreement`), so a run shows what
 it checked — or a line for each part of the work that differs, with the first
 `tairix_gpucheck::Difference` there, so one run on a board says all it found: a
-step of the work refused, named; a byte; a different answer to the fill; a
-pass's word, named by pass, binding and place; a byte of the image work, or of
-a shape named by level and layer, a fetched texel's channel named by format, a
-depth's comparison named by texel and side, or a filtered sample past what it
-is allowed (`ImageDifference`); a byte of the render work or of the resolved
-samples, a picture (`tairix_gpucheck::Picture`), named by what it is of
-(`tairix_gpucheck::Subject`), with how many of its texels differ, the columns
-and rows they lie in, the first and which of its samples, or a byte of the draw
-naming its first instance; a different answer to that draw; a different answer
-to the dispatch past the counts; or a corpus word past what it is held to,
-named by family and instruction (`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8).
+step of the work refused, named, or a part of its pictures, each drawn in a
+context of its own so that every other is still held — and one the software
+device refused itself, so that no picture goes unheld unsaid; a byte; a
+different answer to the fill; a pass's word, named by pass, binding and place; a
+byte of the image work, or of a shape named by level and layer, a fetched
+texel's channel named by format, a depth's comparison named by texel and side,
+or a filtered sample past what it is allowed (`ImageDifference`); a byte of the
+render work or of the resolved samples, a picture (`tairix_gpucheck::Picture`),
+named by what it is of (`tairix_gpucheck::Subject`), with how many of its texels
+differ, the columns and rows they lie in, the first and which of its samples, or
+a byte of the draw naming its first instance; a different answer to that draw; a
+different answer to the dispatch past the counts; or a corpus word past what it
+is held to, named by family and instruction (`plans/GPU.md` GP11.2, GP5.4–GP5.6,
+GP8).
 
 A device is held to what it states. One stating less than the image or render
 work uses of its formats, or no family that draws, is not held to that step;
@@ -1461,6 +1470,8 @@ tairix-gpucheck` holds:
 
 - two software devices to agreement, each kind of difference found where it
   first is, a family's named, and an agreement to naming what was not held;
+- a part of the pictures refused to leaving what it had drawn and every other
+  part, and to being named beside them, whichever device refused it;
 - the image work to the values it computes — each format's fetched texels to
   their bits decoded, none a NaN, infinity or subnormal, every depth's
   comparisons passed, each shape's bytes to their level and layer — and a

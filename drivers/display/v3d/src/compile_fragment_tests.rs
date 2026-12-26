@@ -94,6 +94,7 @@ OpFunctionEnd
 const fn writing(pixel: Pixel) -> FragmentSetting {
     FragmentSetting {
         targets: [Some(pixel), None, None, None],
+        spare: Pixel::Words(1),
         multisample: false,
         points: false,
         alpha_to_coverage: false,
@@ -578,18 +579,21 @@ fn a_discarded_fragment_is_written_nowhere() {
     // the discard the colour alone.
     let early = "OpExecutionMode %main EarlyFragmentTests";
     let program = compiled(&discarding(early), &writing(Pixel::Words(1)));
-    assert_eq!(form(&program).tests, Tests::Early);
+    assert_eq!(form(&program).tests, Tests::First);
     let written = shaded(&program, &batch);
     assert_eq!((written.coverage, written.depth), (kept, None));
-    // So does a stage whose tests leave what they test as it was.
+    // So does a stage whose tests leave what they test as it was, which then
+    // tells nothing of when they were made.
     let kept_as_it_was = FragmentSetting {
         tests_write: false,
         ..writing(Pixel::Words(1))
     };
-    let program = compiled(&discarding(""), &kept_as_it_was);
-    assert_eq!(form(&program).tests, Tests::Early);
-    let written = shaded(&program, &batch);
-    assert_eq!((written.coverage, written.depth), (kept, None));
+    for mode in ["", early] {
+        let program = compiled(&discarding(mode), &kept_as_it_was);
+        assert_eq!(form(&program).tests, Tests::Early);
+        let written = shaded(&program, &batch);
+        assert_eq!((written.coverage, written.depth), (kept, None));
+    }
 }
 
 #[test]
@@ -1094,24 +1098,94 @@ OpStore %colour %f1",
         let program = compiled(&storing(""), &setting);
         assert_eq!(form(&program).tests, Tests::Late { own: false });
     }
-    // Tested first, and writing no colour, a stage writes the tile nothing.
+    // Tested first, a stage leaves its depth to the hardware whatever the
+    // tests write, and one writing no colour gives the tile a spare one.
     let early = "OpExecutionMode %main EarlyFragmentTests";
-    let none = FragmentSetting {
-        targets: [None; 4],
-        ..one
-    };
-    let program = compiled(&storing(early), &none);
-    assert_eq!(form(&program).tests, Tests::Early);
     let mut batch = quads();
     batch.coverage = [0; N];
     batch.coverage[2] = 1;
-    let (shaded, held) = shaded_over(&program, &batch, &[&[9, 9, 9]]);
-    assert_eq!(held[0], [9, 3, 9]);
-    assert_eq!(shaded.coverage, batch.coverage);
-    assert_eq!(
-        (shaded.depth, shaded.colours),
-        (None, [None, None, None, None])
-    );
+    for (spare, halves) in [
+        (Pixel::Words(1), false),
+        (Pixel::Halves { four: false }, true),
+    ] {
+        for tests_write in [true, false] {
+            let none = FragmentSetting {
+                targets: [None; 4],
+                spare,
+                tests_write,
+                ..one
+            };
+            let program = compiled(&storing(early), &none);
+            assert_eq!(form(&program).tests, Tests::First);
+            let (shaded, held) = shaded_over(&program, &batch, &[&[9, 9, 9]]);
+            assert_eq!(held[0], [9, 3, 9]);
+            assert_eq!(shaded.coverage, batch.coverage);
+            assert_eq!(shaded.depth, None);
+            let nothing = Some(crate::model::WrittenColour {
+                halves,
+                by_sample: false,
+                words: vec![[0; N]],
+            });
+            assert_eq!(shaded.colours, [nothing, None, None, None]);
+        }
+    }
+}
+
+/// A program of any setting writes something of the tile, whenever its samples
+/// are tested.
+#[test]
+fn every_fragment_program_writes_the_tile() {
+    for tests in [
+        Tests::Early,
+        Tests::First,
+        Tests::Late { own: false },
+        Tests::Late { own: true },
+    ] {
+        for targets in [[None; 4], [None, Some(Pixel::Words(2)), None, None]] {
+            let setting = FragmentSetting {
+                targets,
+                ..writing(Pixel::Words(1))
+            };
+            let mut writes = setting.tile_accesses(tests);
+            assert!(writes.next().is_some(), "{tests:?} of {targets:?}");
+        }
+    }
+}
+
+/// Tests asked for first of a stage nothing of which tells when they were made
+/// are made as its setting would have them: so its coverage reads as it was
+/// before them.
+#[test]
+fn tests_asked_for_first_are_made_whenever_nothing_tells() {
+    let covering = Stage {
+        interface: "%mask %colour",
+        modes: "OpExecutionMode %main EarlyFragmentTests",
+        decorations: "OpDecorate %mask BuiltIn SampleMask
+OpDecorate %mask Flat
+OpDecorate %colour Location 0",
+        decls: "%one = OpTypeArray %int %u1
+%pone = OpTypePointer Input %one
+%mask = OpVariable %pone Input
+%colour = OpVariable %ou Output",
+        body: "%pm = OpAccessChain %ii %mask %u0
+%m = OpLoad %int %pm
+%covered = OpBitcast %uint %m
+OpStore %colour %covered",
+        ..Stage::default()
+    };
+    for multisample in [false, true] {
+        let setting = FragmentSetting {
+            multisample,
+            ..writing(Pixel::Words(1))
+        };
+        let program = compiled(&covering.text(), &setting);
+        let tests = if multisample {
+            Tests::Late { own: false }
+        } else {
+            Tests::Early
+        };
+        assert_eq!(form(&program).tests, tests);
+    }
 }
 
 #[test]

@@ -521,6 +521,10 @@ pub struct FragmentSetting {
     /// What it writes of a pixel of each colour target; `None` of one it
     /// leaves as it is.
     pub targets: [Option<Pixel>; MAX_TARGETS],
+    /// What a program leaving all of them writes of the first, which its
+    /// pipeline masks whole, where its depth is not its own to write either: a
+    /// fragment must write something of the tile. It blends nothing.
+    pub spare: Pixel,
     /// Whether a pixel holds four samples.
     pub multisample: bool,
     /// Whether it draws points, each fragment's place on whose square the
@@ -592,8 +596,11 @@ pub struct Varying {
 /// When a fragment's samples are tested against the depth and stencil held.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Tests {
-    /// Before its program runs.
+    /// Before its program runs, or after it: nothing it leaves tells which.
     Early,
+    /// Before its program runs, as its stage asks: it writes memory, or drops
+    /// samples its tests have already written the depths or stencils of.
+    First,
     /// Where its program writes its depth to the tile buffer.
     Late {
         /// Whether the depth is the program's own, not its primitive's.
@@ -751,6 +758,14 @@ impl TileAccess {
     }
 }
 
+impl Tests {
+    /// Whether they are made where its program writes its depth.
+    #[must_use]
+    pub const fn late(self) -> bool {
+        matches!(self, Self::Late { .. })
+    }
+}
+
 impl FragmentSetting {
     /// Whether it writes any colour.
     #[must_use]
@@ -767,7 +782,8 @@ impl FragmentSetting {
     }
 
     /// The accesses of the tile buffer a program of it makes whose fragments
-    /// are tested as `tests` says, in turn: every read before any write.
+    /// are tested as `tests` says, in turn: every read before any write, and
+    /// one write at least.
     pub fn tile_accesses(&self, tests: Tests) -> impl Iterator<Item = TileAccess> {
         let by_sample = self.multisample;
         let targets = || (0u8..).zip(self.targets);
@@ -775,9 +791,15 @@ impl FragmentSetting {
             .filter(|(_, pixel)| matches!(pixel, Some(Pixel::Blended(_))))
             .map(move |(target, _)| TileAccess::Read { target, by_sample });
         let depth = match tests {
-            Tests::Early => None,
+            Tests::Early | Tests::First => None,
             Tests::Late { own } => Some(TileAccess::Depth { own }),
         };
+        let nothing = depth.is_none() && !self.writes_colour();
+        let spare = nothing.then_some(TileAccess::Colour {
+            target: 0,
+            pixel: self.spare,
+            by_sample: false,
+        });
         let colours = targets().filter_map(move |(target, pixel)| {
             let pixel = pixel?;
             Some(TileAccess::Colour {
@@ -786,7 +808,7 @@ impl FragmentSetting {
                 by_sample: by_sample && matches!(pixel, Pixel::Blended(_)),
             })
         });
-        reads.chain(depth).chain(colours)
+        reads.chain(depth).chain(colours).chain(spare)
     }
 }
 

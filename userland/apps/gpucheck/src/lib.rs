@@ -275,6 +275,8 @@ pub struct Rendered {
     /// The pictures its wide passes left and those of each format's target:
     /// all whose formats' uses the device states.
     pub pictures: Vec<Picture>,
+    /// Each part of them the device refused before it had drawn them all.
+    pub refused: Vec<Refusal>,
     /// What a draw from a record naming its first instance left, or what
     /// its submission was answered with.
     pub first_instance: Result<Vec<u8>, Error>,
@@ -291,7 +293,8 @@ const LOST: Result<Vec<u8>, Error> = Err(Error::Lost(Loss::Fault));
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Refusal {
     /// The transfers, the pinned set or a pass of it by name, the image
-    /// work, the render work, or the dispatch past the device's counts.
+    /// work, the render work or a part of its pictures, or the dispatch past
+    /// the device's counts.
     pub step: &'static str,
     /// The queue family the step ran on, where it runs on each.
     pub family: Option<u32>,
@@ -321,6 +324,9 @@ const PAST_COUNTS: &str = "a dispatch past the device's counts";
 pub enum Difference {
     /// The device refused a step of the work, where the reference ran it.
     Refused(Refusal),
+    /// The reference refused a step of the work, so the device was not held to
+    /// all it left.
+    Unheld(Refusal),
     /// A byte of the transfers' memory differs: the family they ran on, the
     /// byte's offset, the device's and the reference's.
     Byte {
@@ -429,6 +435,10 @@ impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "refused {refusal}"),
+            Self::Unheld(refusal) => write!(
+                f,
+                "could not be held to all of the work: the software device refused {refusal}"
+            ),
             Self::Byte {
                 family,
                 at,
@@ -1268,7 +1278,7 @@ pub fn compare(answered: &Answer, expected: &Answer) -> Vec<Difference> {
 /// Where the render work a device left, `answered`, differs from the
 /// reference's, `expected`: `found` takes the first of its passes, of its
 /// resolved samples, of each picture both left and of the draw naming its
-/// first instance.
+/// first instance, and each part of its pictures either refused.
 fn compare_render(answered: &Rendered, expected: &Rendered, found: &mut Vec<Difference>) {
     if let Some((at, device, reference)) = first_difference(&answered.passes, &expected.passes) {
         found.push(Difference::Render {
@@ -1296,6 +1306,8 @@ fn compare_render(answered: &Rendered, expected: &Rendered, found: &mut Vec<Diff
             reference: reference.to_vec(),
         })
     }));
+    found.extend(answered.refused.iter().cloned().map(Difference::Refused));
+    found.extend(expected.refused.iter().cloned().map(Difference::Unheld));
     let wanted = if answered.states_first_instance {
         &expected.first_instance
     } else {

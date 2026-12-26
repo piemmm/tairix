@@ -7,7 +7,8 @@
 //!
 //! It is strict where the hardware is undefined: a buffer stored, tested or
 //! blended with while it holds what a tile before left there is a breach, as
-//! is a sample the early depth buffer hides that the tests would pass.
+//! is a sample the early depth buffer hides that the tests would pass. Where
+//! the hardware may run a program before its fragments are tested, it does.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -105,6 +106,9 @@ pub(super) struct Tile {
     /// The way the frame's early depth goes, and the bound it holds of each
     /// sample: as tight as any the hardware keeps of a quad.
     early: Option<(DepthDirection, Vec<u32>)>,
+    /// Whether a program drawn into it, or into a tile of the frame before it,
+    /// wrote its depths itself, which may still be on their way.
+    unsettled: bool,
     texels: Texels,
 }
 
@@ -195,6 +199,7 @@ impl Tile {
             depth: Buffer::new(held, Some(stored(frame.depth).store(f64::from(depth)))),
             stencil: Buffer::new(held, Some(stencil)),
             early: frame.early.map(|direction| (direction, vec![0; held])),
+            unsettled: false,
             texels: Texels::new(),
         })
     }
@@ -230,6 +235,19 @@ impl Tile {
         }
         self.depth.next();
         self.stencil.next();
+    }
+
+    /// A program drawn into it writes its depths itself.
+    pub(super) const fn unsettle(&mut self) {
+        self.unsettled = true;
+    }
+
+    /// Whether what is drawn into it now may be tested only once its program
+    /// has run: a Pi 4 leaves a draw's first quads so while depths a program
+    /// before it wrote are on their way, for all that is known those of an
+    /// earlier tile among them.
+    pub(super) const fn defers_tests(&self) -> bool {
+        self.unsettled
     }
 
     /// Its loads are done: the early depth buffer takes the depths it starts
@@ -581,13 +599,18 @@ impl Tile {
         let form = held.form;
         let floats = form.floats();
         let blend = writes.blend;
-        let reads_held = blend.is_some() || writes.mask != ColourMask::ALL;
+        // One masked whole leaves a pixel as it was, whoever's it is.
+        let kept = writes.mask == ColourMask::NONE;
+        let reads_held = !kept && (blend.is_some() || writes.mask != ColourMask::ALL);
         if floats != written.halves
             || (blend.is_some() && !floats)
             || (written.by_sample && samples != u32::from(SAMPLES))
             || (reads_held && held.pixels.filled == Filled::Stale)
         {
             state.breach(Breach::Tile);
+            return;
+        }
+        if kept {
             return;
         }
         let bits = channel_bits(form.kind, writes.mask);

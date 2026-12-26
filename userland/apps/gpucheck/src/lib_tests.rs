@@ -34,7 +34,7 @@ impl MonotonicClock for Still {
     }
 }
 
-fn software() -> Device {
+pub(crate) fn software() -> Device {
     reference(Arc::new(Still)).expect("a software device")
 }
 
@@ -428,10 +428,12 @@ fn the_render_work_leaves_what_vulkan_defines_for_its_draws() {
         states_first_instance,
         // Their own tests hold them to the rules.
         pictures: _,
+        refused,
     }) = expected().render
     else {
         panic!("the software device states every use the render work makes");
     };
+    assert_eq!(refused, [], "every part of its pictures drawn");
     let rules = passes_by_the_rules();
     assert_eq!(passes.len(), rules.len());
     if let Some(at) = passes
@@ -447,6 +449,47 @@ fn the_render_work_leaves_what_vulkan_defines_for_its_draws() {
     assert_eq!(resolved, Some(resolved_by_the_rules()));
     assert!(states_first_instance);
     assert_eq!(first_instance, Ok(first_instance_by_the_rules()));
+}
+
+/// A part of the pictures a device refused is said beside what it drew of every
+/// other, each still held to the reference.
+#[test]
+fn a_part_of_the_pictures_refused_hides_nothing_of_the_rest() {
+    let expected = expected();
+    let mut answered = expected.clone();
+    let render = answered.render.as_mut().expect("drawn");
+    let refusal = Refusal {
+        step: "the stores' pictures",
+        family: None,
+        why: Error::Lost(Loss::Overran),
+    };
+    render.refused.push(refusal.clone());
+    render.pictures.pop();
+    let first = render.pictures.first_mut().expect("a picture");
+    first.bytes[0] ^= 1;
+    let found = compare(&answered, &expected);
+    let [Difference::Picture { of, .. }, refused] = found.as_slice() else {
+        panic!("a picture and a refusal, not {found:?}");
+    };
+    assert_eq!(*of, expected.render.as_ref().expect("drawn").pictures[0].of);
+    assert_eq!(*refused, Difference::Refused(refusal));
+}
+
+/// A part of the pictures the reference itself refused is said: a device whose
+/// pictures nothing was held to agrees to nothing.
+#[test]
+fn a_part_of_the_pictures_the_reference_refused_is_not_passed_over() {
+    let answered = expected();
+    let mut expected = answered.clone();
+    let render = expected.render.as_mut().expect("drawn");
+    let refusal = Refusal {
+        step: "the stores' pictures",
+        family: None,
+        why: Error::OutOfMemory,
+    };
+    render.refused.push(refusal.clone());
+    render.pictures.pop();
+    assert_eq!(compare(&answered, &expected), [Difference::Unheld(refusal)]);
 }
 
 #[test]
@@ -1029,6 +1072,17 @@ fn a_refusal_names_its_step_and_a_transfer_difference_its_queue_family() {
     assert!(
         alloc::format!("{step}").starts_with("refused a dispatch past the device's counts: "),
         "{step}"
+    );
+    let unheld = Difference::Unheld(Refusal {
+        step: "the stores' pictures",
+        family: None,
+        why: Error::OutOfMemory,
+    });
+    assert!(
+        alloc::format!("{unheld}").starts_with(
+            "could not be held to all of the work: the software device refused the stores' pictures: "
+        ),
+        "{unheld}"
     );
     let on_family = Refusal {
         step: TRANSFERS,

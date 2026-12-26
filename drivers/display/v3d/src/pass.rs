@@ -1,14 +1,21 @@
-//! A render pass as the steps it runs (`plans/GPU.md` GP9.8 decisions 1, 9
+//! A render pass as the steps it runs (`plans/GPU.md` GP9.8 decisions 1, 8, 9
 //! and 12 to 16): what its area holds of an attachment cleared by the texel
-//! moves where the tile buffer would clear past it, its one frame, and then
-//! each target's samples averaged by a frame of its own where the tile buffer
-//! would average past the area.
+//! moves where the tile buffer would clear past it, the frames of its draws,
+//! and then each target's samples averaged by a frame of its own where the
+//! tile buffer would average past the area.
+//!
+//! One frame is nearly always all its draws'. A Pi 4 starts a draw's first
+//! quads before it has tested them while depths a program wrote are on their
+//! way, and nothing says it waits for those of the tile before. So a draw whose
+//! tests must come first shares no frame with one whose program writes its
+//! depths.
 //!
 //! A frame is written into the memory its context keeps for its passes: the
 //! zeros it was made of, which attributes past their buffers read; then each
 //! draw's state records, push constants, streams and shader records; then its
 //! two lists. What the QPU fetches past a stream's end is the next part's.
 
+use core::iter;
 use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +30,7 @@ use tairix_util::mathf::{clamp, fabs, fmax, fmin, round_i32, single};
 
 use crate::backend::{V3d, V3dMemory};
 use crate::cl::shader::{
-    unread_attribute, ShaderRecord, StageRecord, VertexRecord, ATTRIBUTE_RECORD_WORDS,
+    unread_attribute, Asked, ShaderRecord, StageRecord, VertexRecord, ATTRIBUTE_RECORD_WORDS,
     DEFAULT_ATTRIBUTE_BYTES, SHADER_RECORD_WORDS,
 };
 use crate::cl::{
@@ -92,10 +99,31 @@ pub(crate) struct Pass<'a, P: Platform> {
 pub(crate) enum Step<'a, P: Platform> {
     /// The texel moves clearing what the area holds of an attachment.
     Clear(Transfer<'a>),
-    /// The pass's frame.
-    Draw,
-    /// The frame averaging a target's samples into its resolve's image.
+    /// A frame.
+    Frame(PassFrame<'a, P>),
+}
+
+/// A frame of a pass.
+pub(crate) enum PassFrame<'a, P: Platform> {
+    /// A part of its draws.
+    Draw(Part),
+    /// What averages a target's samples into its resolve's image.
     Resolve(PassTarget<'a, V3d<P>>),
+}
+
+/// The draws of a pass one of its frames draws, by their numbers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Part {
+    pub(crate) draws: Range<usize>,
+    /// Whether no part comes after it.
+    pub(crate) last: bool,
+}
+
+impl Part {
+    /// Whether no part comes before it.
+    const fn first(&self) -> bool {
+        self.draws.start == 0
+    }
 }
 
 /// The bytes a frame's draws take of its memory: beside its lists, and in its
@@ -222,8 +250,9 @@ impl<'a, P: Platform> Pass<'a, P> {
         }))
     }
 
-    /// Its step `at`, a clear's texel staged at device address `staged`.
-    pub(crate) fn step(&self, at: usize, staged: Address) -> Option<Step<'a, P>> {
+    /// Its step `at`, a clear's texel staged at device address `staged`. The
+    /// frames of its draws are one step, the one from draw `drawn` on given.
+    pub(crate) fn step(&self, at: usize, drawn: usize, staged: Address) -> Option<Step<'a, P>> {
         let area = self.area;
         let clear = move |view: &'a V3dView, aspects, value| {
             Step::Clear(Transfer::ClearArea {
@@ -250,16 +279,48 @@ impl<'a, P: Platform> Pass<'a, P> {
             .targets
             .iter()
             .filter(move |target| !whole && target.resolve.is_some())
-            .map(Step::Resolve);
-        colours
+            .map(|target| Step::Frame(PassFrame::Resolve(target)));
+        // Its draws' frame is found only where it is the step asked for.
+        let step = colours
             .chain(depth)
-            .chain(self.renders().then_some(Step::Draw))
-            .chain(resolves)
-            .nth(at)
+            .map(Some)
+            .chain(self.renders().then_some(None))
+            .chain(resolves.map(Some))
+            .nth(at)?;
+        Some(step.unwrap_or_else(|| Step::Frame(PassFrame::Draw(self.part(drawn)))))
     }
 
-    /// Whether its frame does anything: a pass whose clears are made before it
-    /// and which draws nothing has none.
+    /// The part of its draws from draw `from` on that one frame draws: as far as
+    /// it holds none that must be tested before its program runs, or none whose
+    /// program writes its depths.
+    fn part(&self, from: usize) -> Part {
+        let count = self.draws.len();
+        let (mut first, mut written) = (false, false);
+        let draws = self.draws.within(from..count);
+        let end = draws.iter().position(|draw| {
+            let drawing = draw.pipeline.drawing();
+            if !drawing.state.nothing {
+                first |= drawing.state.tested_first;
+                written |= drawing.asked.contains(Asked::WRITES_DEPTH);
+            }
+            first && written
+        });
+        let end = end.map_or(count, |drawn| from + drawn);
+        Part {
+            draws: from..end,
+            last: end == count,
+        }
+    }
+
+    /// Every part of its draws, in order: one, of none, where it has none.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Part> + '_ {
+        iter::successors(Some(self.part(0)), |part| {
+            (!part.last).then(|| self.part(part.draws.end))
+        })
+    }
+
+    /// Whether a frame of its draws does anything: a pass whose clears are made
+    /// before it and which draws nothing has none.
     fn renders(&self) -> bool {
         let tile_clears = self.whole
             && self
@@ -268,13 +329,9 @@ impl<'a, P: Platform> Pass<'a, P> {
                 .any(|target| target.resolve.is_some() || cleared(target.load).is_some());
         !self.draws.is_empty()
             || tile_clears
-            || (self.depth_stencil.is_some() && !self.loads_depth())
-    }
-
-    /// Whether its frame loads depths.
-    fn loads_depth(&self) -> bool {
-        self.depth_stencil
-            .is_some_and(|target| !matches!(self.depth_start(&target), DepthStart::InTile(..)))
+            || self
+                .depth_stencil
+                .is_some_and(|target| matches!(self.depth_start(&target), DepthStart::InTile(..)))
     }
 
     /// How `target` comes to hold what it holds as the pass begins: one aspect
@@ -309,17 +366,17 @@ impl<'a, P: Platform> Pass<'a, P> {
         }
     }
 
-    /// How its frame falls in tiles: that of a target's samples averaged, of
+    /// How its frames fall in tiles: that of a target's samples averaged, of
     /// one target and one sample, falls in none smaller.
     pub(crate) const fn tiling(&self) -> &Tiling {
         &self.tiling
     }
 
-    /// What its draws take of its frame's memory.
-    pub(crate) fn draw_bytes(&self) -> DrawBytes {
+    /// What the draws of `part` take of their frame's memory.
+    pub(crate) fn draw_bytes(&self, part: &Part) -> DrawBytes {
         let mut bytes = DrawBytes::default();
         let mut last = None::<&Drawing>;
-        for draw in self.draws.iter() {
+        for draw in self.draws.within(part.draws.clone()).iter() {
             let drawing = draw.pipeline.drawing();
             if !drawing.state.nothing {
                 let fresh = !last.is_some_and(|last| ptr::eq(last, drawing));
@@ -333,7 +390,9 @@ impl<'a, P: Platform> Pass<'a, P> {
     /// The most any of its frames needs of the memory its context keeps,
     /// `resolve` what averages its samples.
     pub(crate) fn needs(&self, resolve: &Drawing) -> Needs {
-        let drawn = self.draw_bytes().needs(&self.tiling);
+        let needs = self.parts().map(|part| self.draw_bytes(&part));
+        let needs = needs.map(|bytes| bytes.needs(&self.tiling));
+        let drawn = needs.fold(Needs::default(), Needs::most);
         let resolves = !self.whole && self.targets.iter().any(|target| target.resolve.is_some());
         if resolves {
             drawn.most(resolve_bytes(resolve).needs(&self.tiling))
@@ -342,15 +401,17 @@ impl<'a, P: Platform> Pass<'a, P> {
         }
     }
 
-    /// Its frame's lists, its early depth buffer's way and whether it draws
-    /// anything still to be found.
-    fn frame(&self) -> Result<FrameLists, Loss> {
-        let whole = self.whole;
+    /// The lists of the frame of `part`, its early depth buffer's way and
+    /// whether it draws anything still to be found. Only the first clears
+    /// anything, those after it loading what the last left, and only the last
+    /// averages.
+    pub(crate) fn frame(&self, part: &Part) -> Result<FrameLists, Loss> {
+        let (clears, averages) = (self.whole && part.first(), self.whole && part.last);
         let attached = self.targets.iter().map(|target| Attached {
             view: target.view,
             format: target.format,
-            clear: cleared(target.load).filter(|_| whole),
-            averaged: target.resolve.filter(|_| whole),
+            clear: cleared(target.load).filter(|_| clears),
+            averaged: target.resolve.filter(|_| averages),
         });
         let mut lists = frame_lists(self.tiling, self.contents, self.area, attached)?;
         if let Some(target) = &self.depth_stencil {
@@ -366,7 +427,8 @@ impl<'a, P: Platform> Pass<'a, P> {
                 .moved(buffer, (form.image, false), false)
                 .ok_or(Loss::Fault)?;
             lists.depth = form.depth;
-            if let DepthStart::InTile(depth, stencil) = self.depth_start(target) {
+            let start = self.depth_start(target);
+            if let (DepthStart::InTile(depth, stencil), true) = (start, part.first()) {
                 lists.depth_clear = (depth, stencil);
                 lists.cleared = true;
             } else {
@@ -377,24 +439,27 @@ impl<'a, P: Platform> Pass<'a, P> {
         Ok(lists)
     }
 
-    /// Its early depth buffer before any draw: none for a frame of no depth,
-    /// nor for one loading depths it would load wrong (Broadcom's GFXH-1918).
+    /// The early depth buffer of the frame of `lists` before any draw: none for
+    /// one of no depth, nor for one loading depths it would load wrong
+    /// (Broadcom's GFXH-1918).
     fn early(&self, lists: &FrameLists) -> Early {
+        let deep = |buffer| matches!(buffer, TileBuffer::Depth | TileBuffer::DepthStencil);
+        let loads = lists.loads.iter().any(|load| deep(load.buffer));
         let odd = !self.tiling.width.is_multiple_of(2) || !self.tiling.height.is_multiple_of(2);
         let narrow = lists.depth == DepthType::D16 && self.contents.multisample;
         Early {
-            allowed: self.depth_stencil.is_some() && !(self.loads_depth() && (odd || narrow)),
+            allowed: self.depth_stencil.is_some() && !(loads && (odd || narrow)),
             ..Early::default()
         }
     }
 
-    /// Write its frame into `room`: its lists, and whether binning it and
-    /// rendering it leave the TMU's cache holding what it wrote.
-    pub(crate) fn write(&self, room: Room<'_, P::Carve>) -> Result<Written, Loss> {
-        let mut lists = self.frame()?;
+    /// Write the frame of `part` into `room`: its lists, and whether binning it
+    /// and rendering it leave the TMU's cache holding what it wrote.
+    pub(crate) fn write(&self, part: &Part, room: Room<'_, P::Carve>) -> Result<Written, Loss> {
+        let mut lists = self.frame(part)?;
         let early = self.early(&lists);
         let mut frame = Writer::open(room, &lists, early)?;
-        for draw in self.draws.iter() {
+        for draw in self.draws.within(part.draws.clone()).iter() {
             let (code, scratch) = draw.pipeline.placed()?;
             let drawing = draw.pipeline.drawing();
             let attributes = attributes(drawing, &draw, frame.zeros)?;
@@ -459,7 +524,7 @@ impl<'a, P: Platform> Pass<'a, P> {
             clear: None,
             averaged: None,
         };
-        let mut lists = frame_lists(tiling, contents, self.area, core::iter::once(attached))?;
+        let mut lists = frame_lists(tiling, contents, self.area, iter::once(attached))?;
         let early = Early::default();
         let mut frame = Writer::open(room, &lists, early)?;
         let side = |pixels: u32| single(f64::from(pixels));
@@ -491,7 +556,7 @@ impl<'a, P: Platform> Pass<'a, P> {
         frame.draw(
             &call,
             |_| Resolved(target.view),
-            (None, core::iter::once(Ok(covering))),
+            (None, iter::once(Ok(covering))),
         )?;
         frame.close(&mut lists)
     }

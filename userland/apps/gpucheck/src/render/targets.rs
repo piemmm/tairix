@@ -532,13 +532,12 @@ impl<'w> Tester<'w> {
 
 /// What a target and a depth of each format leave, as the device states it
 /// uses it.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     let stating = |features| {
         Format::ALL
             .into_iter()
             .filter(move |&format| work.states(format, features))
     };
-    let mut left = Vec::new();
     for kind in Kind::ALL {
         let painter = Painter::new(work, kind)?;
         for samples in work.counts() {
@@ -564,7 +563,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
             left.extend(tester.test(format, samples)?);
         }
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

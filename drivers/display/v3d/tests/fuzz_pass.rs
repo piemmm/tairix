@@ -10,7 +10,8 @@
 //! numbers, and the indices its records name, reaching past their buffers;
 //! through any viewport, scissor, cull, depth, stencil, blend, mask and
 //! coverage state; and by a fragment stage writing flat or interpolated
-//! colours, discarding, writing or reading its coverage, or writing its depth.
+//! colours, discarding, writing or reading its coverage, writing its depth, or
+//! counting its fragments in a buffer, its tests asked for first or not.
 //! What a scene draws is exact in every number either device holds — places on
 //! 64ths of a pixel, colours 256ths, W a power of two — so both leave the same
 //! bytes, but where a colour is interpolated or averaged, which may leave a
@@ -24,13 +25,16 @@
 //! are:
 //!
 //! 1. Nothing panics, and the engine settles every scene, answered done.
-//! 2. Every target, depth and stencil is as the software device leaves it.
+//! 2. Every target, depth, stencil and buffer is as the software device leaves
+//!    it.
 //! 3. The model records no breach of a rule the GPU or the kernel sets, and
 //!    the engine nothing at all.
 //! 4. Once a round's context is gone, every domain and carve is given back.
 //! 5. A sweep reaches every topology, every kind of fragment stage, the early
 //!    depth buffer, a frame resolved past its tiles, a blend made by the
-//!    fragment stage, and the binner's asking for memory.
+//!    fragment stage, the binner's asking for memory, tests asked for first
+//!    over depths a program wrote, and fragments the GPU runs before it tests
+//!    them.
 //!
 //! Under plain `cargo test` it draws a few rounds, and more until each of those
 //! paths is reached, so none is missed by chance; under `cargo xtask fuzz` it
@@ -49,8 +53,8 @@ use tairix_drv_display_v3d::program::LANES;
 use tairix_drv_display_v3d::target::{ColourForm, DepthForm};
 use tairix_drvrt::Recorder;
 use tairix_fuzzseed::Prng;
-use tairix_gpu::testing::compute::SoftwareGpu;
-use tairix_gpu::testing::draw::{Pictures, Scene, SceneCount, SceneDraw, ScenePass};
+use tairix_gpu::testing::compute::{Given, SoftwareGpu};
+use tairix_gpu::testing::draw::{tested_first, Pictures, Scene, SceneCount, SceneDraw, ScenePass};
 use tairix_gpu::{
     Aspects, Blend, BlendFactor, BlendOp, ClearValue, ColourMask, ColourTarget, CompareOp,
     ContextDesc, CullMode, DepthBias, DepthStencilState, Device, Format, FrontFace, IndexFormat,
@@ -123,9 +127,11 @@ enum Paints {
     Masks,
     /// Its colour from the samples it covers.
     Covered,
+    /// Counts its fragments in a buffer.
+    Stores,
 }
 
-const PAINTS: [Paints; 7] = [
+const PAINTS: [Paints; 8] = [
     Paints::Flat,
     Paints::Placed,
     Paints::Smooth,
@@ -133,7 +139,12 @@ const PAINTS: [Paints; 7] = [
     Paints::Deep,
     Paints::Masks,
     Paints::Covered,
+    Paints::Stores,
 ];
+
+/// The words of the buffer a stage counts its fragments in, a pixel's own but
+/// for those as far apart.
+const COUNTS: usize = 1024;
 
 const TOPOLOGIES: [Topology; 6] = [
     Topology::Points,
@@ -231,6 +242,12 @@ fn painter(paints: Paints, targets: &[Format], samples: u32, tones: Tones) -> St
         let _ = writeln!(source, "struct Painted {{\n{outputs}}}");
     }
     let covers = paints == Paints::Covered;
+    if paints == Paints::Stores {
+        let _ = writeln!(
+            source,
+            "@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>, {COUNTS}>;"
+        );
+    }
     let _ = writeln!(
         source,
         "@fragment fn paints(
@@ -249,7 +266,7 @@ fn painter(paints: Paints, targets: &[Format], samples: u32, tones: Tones) -> St
         if written { "-> Painted" } else { "" }
     );
     let colour = match paints {
-        Paints::Flat | Paints::Discards | Paints::Deep | Paints::Masks => "tint",
+        Paints::Flat | Paints::Discards | Paints::Deep | Paints::Masks | Paints::Stores => "tint",
         Paints::Placed => "vec4u(place.x & 255u, place.y & 255u, select(40u, 200u, front), tint.w)",
         Paints::Smooth => "vec4u(smooth_tint * 256.0)",
         Paints::Covered => "vec4u(covered * 16u, tint.yzw)",
@@ -257,6 +274,12 @@ fn painter(paints: Paints, targets: &[Format], samples: u32, tones: Tones) -> St
     let _ = writeln!(source, "    let whole = {colour};");
     if paints == Paints::Discards {
         source.push_str("    if ((place.x ^ place.y) & 1u) == 0u { discard; }\n");
+    }
+    if paints == Paints::Stores {
+        let _ = writeln!(
+            source,
+            "    atomicAdd(&counts[(place.y * 37u + place.x) % {COUNTS}u], 1u + (tint.x << 8u));"
+        );
     }
     if written {
         source.push_str("    var painted: Painted;\n");
@@ -306,6 +329,9 @@ const fn swizzle(at: usize) -> &'static str {
 struct OwnedDraw {
     vertex: Vec<u8>,
     fragment: Option<Vec<u8>>,
+    given: Vec<Vec<Given>>,
+    /// Whether its tests are asked for first, where it stores.
+    stores: Option<bool>,
     layout: Vec<Fed>,
     indices: Option<(IndexFormat, Vec<u8>)>,
     count: OwnedCount,
@@ -372,7 +398,7 @@ struct OwnedScene {
 
 /// The paths the harness exists to reach beside each topology and each kind of
 /// fragment stage.
-const PATHS: [&str; 8] = [
+const PATHS: [&str; 11] = [
     "depth alone",
     "indexed",
     "read from records",
@@ -381,6 +407,9 @@ const PATHS: [&str; 8] = [
     "the early depth buffer",
     "past its buffer's indices",
     "blended by its fragment stage",
+    "tested first",
+    "tested first over depths a program wrote",
+    "run before it is tested",
 ];
 
 /// Each path a sweep has reached, by name.
@@ -839,6 +868,8 @@ impl Attached<'_> {
         let formats = self.formats();
         let paints = if self.tones == Tones::Smooth && rng.below(2) == 0 {
             Paints::Smooth
+        } else if rng.below(4) == 0 {
+            Paints::Stores
         } else {
             loop {
                 let paints = *rng.pick(&PAINTS);
@@ -848,10 +879,17 @@ impl Attached<'_> {
             }
         };
         let painted = !(formats.is_empty() && rng.below(2) == 0);
+        // Whether samples its tests dropped are among those a stage tested
+        // first reads itself covering is a device's own.
+        let open = paints == Paints::Covered && self.samples > 1;
+        let first = painted && !open && rng.below(2) == 0;
         if painted {
             seen.note(paints);
         } else {
             seen.note(PATHS[0]);
+        }
+        if first {
+            seen.note(PATHS[8]);
         }
         let topology = *rng.pick(&TOPOLOGIES);
         seen.note(topology);
@@ -888,10 +926,23 @@ impl Attached<'_> {
                 ]);
             }
         }
+        let stores = painted && paints == Paints::Stores;
         OwnedDraw {
             vertex: compiled(PLACES),
-            fragment: painted
-                .then(|| compiled(&painter(paints, &formats, self.samples, self.tones))),
+            fragment: painted.then(|| {
+                let module = compiled(&painter(paints, &formats, self.samples, self.tones));
+                if first {
+                    let module = Module::decode(&module).expect("decoded");
+                    tested_first(&module).expect("a fragment stage's")
+                } else {
+                    module
+                }
+            }),
+            given: stores
+                .then(|| vec![Given::Buffer(vec![0; COUNTS])])
+                .into_iter()
+                .collect(),
+            stores: stores.then_some(first),
             layout,
             indices,
             count,
@@ -957,13 +1008,19 @@ impl Attached<'_> {
         // Now and then enough of them that their lists outgrow what the
         // binner starts with.
         let draws = if rng.below(6) == 0 { 12 } else { rng.below(5) };
+        let draws: Vec<OwnedDraw> = (0..draws).map(|_| self.draw(rng, seen)).collect();
+        // One storing whatever its tests say writes its own depth.
+        let mut after = draws.iter().skip_while(|draw| draw.stores != Some(false));
+        if after.any(|draw| draw.stores == Some(true) && draw.depth_stencil.is_some()) {
+            seen.note(PATHS[9]);
+        }
         OwnedPass {
             loads,
             depth_load,
             stencil_load,
             area,
             resolves,
-            draws: (0..draws).map(|_| self.draw(rng, seen)).collect(),
+            draws,
         }
     }
 }
@@ -1079,7 +1136,7 @@ impl OwnedDraw {
             vertex: admitted(&self.vertex),
             fragment: self.fragment.as_deref().map(admitted),
             push: &[],
-            given: &[],
+            given: &self.given,
             buffers: &borrowed.buffers,
             indices: self
                 .indices
@@ -1176,6 +1233,7 @@ impl OwnedScene {
             None,
             "a stencil"
         );
+        assert_eq!(drawn.held, expected.held, "the fragments counted");
     }
 }
 
@@ -1314,6 +1372,9 @@ impl Rig {
         }
         if counts.early_draws > 0 {
             seen.note(PATHS[5]);
+        }
+        if counts.untested > 0 {
+            seen.note(PATHS[10]);
         }
     }
 }

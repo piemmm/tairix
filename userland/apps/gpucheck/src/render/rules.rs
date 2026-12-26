@@ -10,6 +10,7 @@ use tairix_gpu::{Blend, BlendFactor, BlendOp, ColourMask, CompareOp, Format, Rec
 use tairix_spirv::Component;
 
 use super::picture::{Picture, Subject};
+use super::small::{SIDE, UNMEASURED};
 
 /// The one of `pictures` that is `of` something.
 pub(super) fn found(pictures: &[Picture], of: Subject) -> &Picture {
@@ -109,6 +110,11 @@ pub(super) fn inside(area: Rect, (x, y): (u16, u16)) -> bool {
 /// Where a pixel of a square of `side` lies among all of them, row by row.
 pub(super) fn index(side: u16, (x, y): (u16, u16)) -> usize {
     usize::from(y) * usize::from(side) + usize::from(x)
+}
+
+/// A small picture of what is measured, nothing drawn into it.
+pub(super) fn ground() -> Vec<[u32; 4]> {
+    vec![UNMEASURED; every_pixel(SIDE).count()]
 }
 
 /// Every pixel of a square of `side`, row by row.

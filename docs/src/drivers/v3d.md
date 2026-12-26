@@ -256,22 +256,38 @@ A pass (`pass::Pass`) runs as steps, each to its end before the next:
    of a target the tile buffer cannot clear alone — the tile buffer clears and
    stores whole tiles, and the depth and stencil of a pair together or not at
    all (Broadcom's GFXH-1461);
-2. its one frame, over the supertiles its area meets, each target loaded where
-   it is kept or was cleared by a move, else cleared in the tile;
+2. the frames of its draws, nearly always one, over the supertiles its area
+   meets, each target loaded where it is kept, was cleared by a move or was
+   stored by the frame before, else cleared in the tile;
 3. where its area is less than the supertiles it meets, a frame averaging each
    resolved target's samples within the area: the driver's own draw, which
-   fetches a pixel's four. Elsewhere the tile buffer averages them as it
-   stores.
+   fetches a pixel's four. Elsewhere the tile buffer averages them as the last
+   frame stores.
 
-The frame's data — a line of zeros, then each draw's state records, push
+**When a fragment is tested** is its program's (`program::Tests`, decision 8).
+One that leaves the same whichever comes first leaves its depth to the hardware,
+which tests first. One that writes a depth of its own, stores, drops samples its
+tests would write, reads its coverage of four samples or writes no colour gives
+the tile its depth itself once its coverage is final, and is tested then. One
+whose stage declares `EarlyFragmentTests` and stores or drops samples is tested
+first (`Tests::First`), and what it stores must land for no fragment the tests
+drop. A Pi 4 does not always wait for them: while depths a program wrote are on
+their way, it runs a draw's first five quads in a tile before it tests them. So
+such a draw shares no frame with one whose program writes its depth, before it
+or after (`Pass::part`): the pass begins another frame, which loads what the
+last stored. With no colour to write it gives the first target a pixel the
+hardware masks, since a fragment must write something of the tile and its depth
+is not its own to write (`FragmentSetting::spare`).
+
+A frame's data — a line of zeros, then each draw's state records, push
 constants, uniform streams and shader record — and its two lists are written
 through a kilobyte of the writer's own at a time, since the GPU's memory is
 mapped uncached. A draw states only what differs from the one before it. Each
-stream is written for its draw, so a pipeline drawn by many passes at once
-holds nothing of any. An indirect draw's records are read by the CPU as the
-pass is written, once every job before it is cleaned, each its own vertex and
-coordinate streams; one of more vertices than the V3D draws at once loses its
-context (`Loss::Fault`).
+stream is written for its draw, so a pipeline drawn by many passes at once holds
+nothing of any. An indirect draw's records are read by the CPU as the pass is
+written, once every job before it is cleaned, each its own vertex and coordinate
+streams; one of more vertices than the V3D draws at once loses its context
+(`Loss::Fault`).
 
 A program fetches its own attributes, through the TMU as a buffer's words are,
 from the element its lane names, held to the last its buffer holds whole: one
@@ -848,23 +864,28 @@ are, and a test sets what a register reads as the GPU's own state
 
 It holds the driver to the rules the hardware and the kernel set, recording a
 `Breach` rather than hanging: the caches invalidated before every job and
-cleaned before a switch away; every packet in its place, everything a draw
-reads stated for it, no index read past its buffer, and what the executor
-fetches past a list reached; a rendering list only over the frame its binning
-wrote; the binner given the tile memory its frame needs and holding no
-overflow pool an earlier binning was given; a vertex put where its position
-and viewport put it, by both of its stages alike; a fragment's samples tested
-where its record says; no tile stored, tested, read or blended against while
-it holds what a tile before left there, and none left past its clamp's range by
-a blend of its own; no early depth hiding what the tests
-would pass; a compute job configured as the driver configures one; no job
+cleaned before a switch away; every packet in its place, everything a draw reads
+stated for it, no index read past its buffer, and what the executor fetches past
+a list reached; a rendering list only over the frame its binning wrote; the
+binner given the tile memory its frame needs and holding no overflow pool an
+earlier binning was given; a vertex put where its position and viewport put it,
+by both of its stages alike; a fragment's samples tested where its record says,
+and something written of the tile by its program; no tile stored, tested, read
+or blended against while it holds what a tile before left there, and none left
+past its clamp's range by a blend of its own; no early depth hiding what the
+tests would pass; a compute job configured as the driver configures one; no job
 queued over one its queue has not yet run; no access outside the current
-domain's carves; no store to memory the GPU only reads; no L2T dropped while
-it holds what the TMU wrote and no such memory reached before it is cleaned;
-no register touched while the GPU is held; no domain ended while current or
-holding memory; no carve of the current domain let go while the GPU runs; and
-no job started without a domain current or the clock asked to work. A program
-the QPU model faults on is a breach too.
+domain's carves; no store to memory the GPU only reads; no L2T dropped while it
+holds what the TMU wrote and no such memory reached before it is cleaned; no
+register touched while the GPU is held; no domain ended while current or holding
+memory; no carve of the current domain let go while the GPU runs; and no job
+started without a domain current or the clock asked to work. A program the QPU
+model faults on is a breach too.
+
+Where a Pi 4 may run fragments before the tests their draw asks for first, it
+always does: once a program of a frame has written depths itself, whatever the
+frame draws after it, in that tile and every later one, is tested only when its
+program has run.
 
 Its `Knobs` make it misbehave as a healthy GPU never does: a job that never
 ends, a binner asking for memory it does not take, carves, switches and resets
@@ -1143,15 +1164,16 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
 - Pictures drawn through `lib/gpu` on the GPU model are the software device's,
   with no `Breach` recorded: a pass over part of its target; stages reading
   buffers, push constants and a texture at the level their quads give; stores
-  and atomics landing once for each pixel covered; stages past their
-  registers, spilling to scratch; a depth or a stencil cleared alone; part of
-  a four-sample target cleared and averaged beside samples left unaveraged;
-  draws failing their depth test leaving the early depth buffer hiding
-  nothing; and records running past their indices, of every topology, at
-  either width and restarting or not, each drawn as noughts there would be.
-  The list such a record is given holds its indices and then noughts, and for
-  every short list of every topology leaves undrawn only primitives of two
-  corners past the end.
+  and atomics landing once for each pixel covered, and by a stage tested first,
+  beside a colour or none, only where nothing hides it, whichever draw does;
+  stages past their registers, spilling to scratch; a depth or a stencil cleared
+  alone; part of a four-sample target cleared and averaged beside samples left
+  unaveraged; draws failing their depth test leaving the early depth buffer
+  hiding nothing; and records running past their indices, of every topology, at
+  either width and restarting or not, each drawn as noughts there would be. The
+  list such a record is given holds its indices and then noughts, and for every
+  short list of every topology leaves undrawn only primitives of two corners
+  past the end.
 - A pass's memory is charged as it is submitted, made larger where one needs
   more, cut once enough have needed far less but never under work charged
   against it, and given back with its context. A binner past its first memory
@@ -1163,6 +1185,9 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   submitted; one the kernel refuses its memory, or a record making more than
   the V3D draws at once, loses its own context with no reset; and a binner
   starved as it runs loses its own with one.
+- A pass's draws share a frame but where one tested first and one whose program
+  writes its depth would, in either order; only the first of its frames clears,
+  and only the last averages. A program of any setting writes the tile.
 - A render pipeline's three programs are compiled by one worker and charged
   with their scratch, both given back if either is refused.
 - The models hold a draw to what the hardware does: each rule of the VPM, the
@@ -1174,19 +1199,21 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   list with nothing past it to fetch — broken by one edit of a frame the
   driver wrote, is a `Breach` of the GPU model's.
 - `tests/fuzz_pass.rs` draws random scenes on the model beside the software
-  device: a few passes over targets of any format the V3D renders, at one
-  sample or four, each loaded, cleared over any rectangle and resolved or not;
-  every topology, counted, indexed and restarted, based, instanced or read
-  from records, attributes and indices reaching past their buffers; through
-  any viewport, scissor, cull, depth, stencil, blend, mask and coverage state.
-  Scenes of whole colours, from below nought to past one, blend targets of every
-  format past their range and over again, an eleven-bit float's given none below
-  nought. Both leave the same bytes, but for a
-  channel a code apart where a colour is interpolated and another where it is
-  averaged, and for the sign of a nought in halves; the engine records nothing and the model no
-  `Breach`; and a sweep reaches every topology, a record running past its
-  indices, the early depth buffer, a frame resolved past its tiles, a blend the
-  fragment stage makes and the binner's asking for memory.
+  device: a few passes over targets of any format the V3D renders, at one sample
+  or four, each loaded, cleared over any rectangle and resolved or not; every
+  topology, counted, indexed and restarted, based, instanced or read from
+  records, attributes and indices reaching past their buffers; fragments counted
+  in a buffer, tested first or not; through any viewport, scissor, cull, depth,
+  stencil, blend, mask and coverage state. Scenes of whole colours, from below
+  nought to past one, blend targets of every format past their range and over
+  again, an eleven-bit float's given none below nought. Both leave the same
+  bytes, but for a channel a code apart where a colour is interpolated and
+  another where it is averaged, and for the sign of a nought in halves; the
+  engine records nothing and the model no `Breach`; and a sweep reaches every
+  topology, a record running past its indices, the early depth buffer, a frame
+  resolved past its tiles, a blend the fragment stage makes, the binner's asking
+  for memory, a stage tested first over depths a program wrote, and fragments
+  run before they are tested.
 - `tests/fuzz_qpu_admit.rs` splices into admitted programs what one showing
   another context's pixels would do with what a register holds — take it from
   the lane beside, store it for one, branch by it — and holds every program
@@ -1208,22 +1235,22 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   subgroups, is all it goes unasked. A nudge wakes an engine parked on the
   model, and one given a nudge it has not seen answers at once.
 - `gpucheck` holds a device to what it states: the V3D to its transfers, its
-  dispatches, the pinned set, its image work, the corpus and its drawing on
-  the Pi, confirming what the model reads of the 4.2 — the CSD's
-  configuration, each workgroup's memory its own in the slot of its place in
-  its job's slab, a supergroup's batches resident together across a barrier
-  and compare-exchange's comparand written first (`plans/GPU.md` GP9.6.4);
-  each level of every tiling sized and placed where `layout` lays it out, each
-  sampled format's texture type and swizzle, a depth read as its code —
-  `Depth24PlusStencil8`'s within a step — and compared through its depth type
-  with the reference carried into that type's reading, and filtered samples
-  within the eight bits of a texel and a level the V3D states (GP9.7.6); and
-  what is drawn: pictures many tiles wide, a target and a depth of every format
-  and every level of a chain, each test, stencil rule, blend factor, viewport,
-  shape and line width, triangles cut behind the eye, vertices of every format,
-  64 numbers between stages, programs that spill, fragments that store, every
-  way a draw samples, and what else a fragment stage does (GP9.8.6). QEMU has
-  no V3D, so the Pi run is the driver's acceptance (`plans/GPU.md` MG4).
+  dispatches, the pinned set, its image work, the corpus and its drawing on the
+  Pi, confirming what the model reads of the 4.2 — the CSD's configuration, each
+  workgroup's memory its own in the slot of its place in its job's slab, a
+  supergroup's batches resident together across a barrier and compare-exchange's
+  comparand written first (`plans/GPU.md` GP9.6.4); each level of every tiling
+  sized and placed where `layout` lays it out, each sampled format's texture
+  type and swizzle, a depth read as its code — `Depth24PlusStencil8`'s within a
+  step — and compared through its depth type with the reference carried into
+  that type's reading, and filtered samples within the eight bits of a texel and
+  a level the V3D states (GP9.7.6); and what is drawn: pictures many tiles wide,
+  a target and a depth of every format and every level of a chain, each test,
+  stencil rule, blend factor, viewport, shape and line width, triangles cut
+  behind the eye, vertices of every format, 64 numbers between stages, programs
+  that spill, fragments that store, whatever hides them, every way a draw
+  samples, and what else a fragment stage does (GP9.8.6). QEMU has no V3D, so
+  the Pi run is the driver's acceptance (`plans/GPU.md` MG4).
 
 The crate carries no `unsafe`. Its engine and backend share their work under
 `lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake

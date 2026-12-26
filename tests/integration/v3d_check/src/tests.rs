@@ -142,10 +142,12 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         answered.render.as_ref().expect("the render work held"),
         formats,
     );
-    // What only pictures of many tiles and thousands of cells ask of it.
+    // What only pictures of many tiles and thousands of cells ask of it, and
+    // what a Pi 4 may do once a program has written depths.
     let counts = model.counts();
     assert!(counts.overflows > 0, "a binner never short of memory");
     assert!(counts.early_draws > 0, "no early depth");
+    assert!(counts.untested > 0, "no fragments run before their tests");
 }
 
 /// Every format the V3D states as a target or a depth is drawn into in each

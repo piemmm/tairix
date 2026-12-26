@@ -9,17 +9,18 @@ use alloc::vec::Vec;
 
 use tairix_abi::Duration64;
 use tairix_gpu::testing::compute::{Given, Held, SoftwareGpu};
-use tairix_gpu::testing::draw::{Pictures, Scene, SceneCount, SceneDraw, ScenePass};
+use tairix_gpu::testing::draw::{tested_first, Pictures, Scene, SceneCount, SceneDraw, ScenePass};
 use tairix_gpu::{
-    AddressMode, Blend, BlendFactor, BlendOp, ClearValue, ColourTarget, CompareOp, Context,
-    ContextDesc, DepthStencilState, Error, Filter, Format, ImageDimension, IndexFormat, Load, Loss,
-    Multisample, PushConstants, Rect, RenderPipeline, RenderPipelineDesc, SamplerDesc, SamplerType,
-    ShaderModule, StageDesc, StencilFaceState, StencilOp, Topology, ViewDimension,
+    AddressMode, Blend, BlendFactor, BlendOp, ClearValue, ColourMask, ColourTarget, CompareOp,
+    Context, ContextDesc, CullMode, DepthStencilState, Error, Filter, Format, ImageDimension,
+    IndexFormat, Load, Loss, Multisample, PushConstants, Rasterization, Rect, RenderPipeline,
+    RenderPipelineDesc, SamplerDesc, SamplerType, ShaderModule, StageDesc, StencilFaceState,
+    StencilOp, Topology, ViewDimension,
 };
 use tairix_spirv::{Admitted, Module};
 
 use super::tests::{rig, rig_with, Rig, DEADLINE};
-use super::{Pass, Record, ResetCause, Step};
+use super::{Pass, PassFrame, Record, ResetCause, Step};
 use crate::compile::image_tests::{image, sampled};
 use crate::compile::tests::try_compiled_for;
 use crate::gpu_model::Knobs;
@@ -32,6 +33,12 @@ fn wgsl(source: &str) -> Admitted {
     let compiled = tairix_wgsl::compile(source, &tairix_wgsl::Options::default());
     let compiled = compiled.unwrap_or_else(|refused| panic!("{refused:?} in {source}"));
     Admitted::new(Module::decode(&compiled.module).expect("decoded")).expect("admitted")
+}
+
+/// The same, a fragment stage's asking for its tests before it runs.
+fn wgsl_tested_first(source: &str) -> Admitted {
+    let module = tested_first(wgsl(source).module()).expect("a fragment stage's");
+    Admitted::new(Module::decode(&module).expect("decoded")).expect("admitted")
 }
 
 impl Rig {
@@ -374,6 +381,7 @@ struct Placed {{
     targets[0] = Some(Pixel::Words(4));
     let fragments = Setting::Fragment(FragmentSetting {
         targets,
+        spare: Pixel::Words(1),
         multisample: false,
         points: false,
         alpha_to_coverage: false,
@@ -586,11 +594,14 @@ fn steps(rig: &Rig) -> Vec<Vec<&'static str>> {
         .filter_map(|command| Pass::of(&command).unwrap_or_else(|loss| panic!("{loss:?}")));
     let named = |step| match step {
         Step::Clear(_) => "clear",
-        Step::Draw => "draw",
-        Step::Resolve(_) => "resolve",
+        Step::Frame(PassFrame::Draw(_)) => "draw",
+        Step::Frame(PassFrame::Resolve(_)) => "resolve",
     };
     passes
-        .map(|pass| (0..).map_while(|at| pass.step(at, 0)).map(named).collect())
+        .map(|pass| {
+            let steps = (0..).map_while(|at| pass.step(at, 0, 0));
+            steps.map(named).collect()
+        })
         .collect()
 }
 
@@ -668,6 +679,308 @@ fn a_pass_is_the_steps_its_area_needs() {
     );
     let expected: [&[&str]; 4] = [&[], &["clear"], &["clear"], &["clear"]];
     assert_eq!(kept, expected);
+}
+
+/// A triangle over the upper left half of a target or over all of it, as deep
+/// as its push constant says.
+const HALF_DEEP: &str = "
+var<immediate> deep: f32;
+@vertex fn half(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 1.0, i == 1u), select(-1.0, 1.0, i == 2u), deep, 1.0);
+}";
+const ALL_DEEP: &str = "
+var<immediate> deep: f32;
+@vertex fn all(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u), deep, 1.0);
+}";
+
+/// A fragment stage writing its depth by its program, as it drops pixels its
+/// tests write the depths of; one that need not; and one counting its fragments
+/// in a buffer.
+const DROPPING: &str = "
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let place = vec2u(at.xy);
+    if ((place.x ^ place.y) & 1u) == 0u { discard; }
+    return vec4f(0.25, 0.5, 0.75, 1.0);
+}";
+const PLAIN: &str = "
+@fragment fn paint() -> @location(0) vec4f { return vec4f(1.0, 0.5, 0.25, 1.0); }";
+const COUNTING: &str = "
+@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let place = vec2u(at.xy);
+    atomicAdd(&counts[(place.y * 70u + place.x) % arrayLength(&counts)], 1u);
+    return vec4f(0.5, 0.25, 1.0, 0.75);
+}";
+const COUNTING_ALONE: &str = "
+@group(0) @binding(0) var<storage, read_write> counts: array<atomic<u32>>;
+@fragment fn paint(@builtin(position) at: vec4f) {
+    let place = vec2u(at.xy);
+    atomicAdd(&counts[(place.y * 70u + place.x) % arrayLength(&counts)], 1u);
+}";
+
+/// A draw of a pass its frames are told by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Told {
+    /// Its program writes its depth, or would where it draws anything.
+    Writes,
+    WritesNothingDrawn,
+    /// No fragment stage, so a program writing its depth.
+    DepthAlone,
+    /// Either may come first.
+    Plain,
+    /// It counts, tested first, or with nothing to test.
+    CountsFirst,
+    CountsUntested,
+}
+
+/// The draw `told` is, at `deep`, of `samples` samples a pixel into `targets`,
+/// `counts` its buffer where it counts.
+fn told<'a>(
+    told: Told,
+    (deep, samples): (&'a [u32; 1], u32),
+    (targets, counts): (&'a [ColourTarget], &'a [Vec<Given>]),
+) -> SceneDraw<'a> {
+    let (vertex, fragment) = match told {
+        Told::Writes | Told::WritesNothingDrawn => (HALF_DEEP, Some(wgsl(DROPPING))),
+        Told::DepthAlone => (HALF_DEEP, None),
+        Told::Plain => (HALF_DEEP, Some(wgsl(PLAIN))),
+        Told::CountsFirst | Told::CountsUntested => {
+            let counting = if targets.is_empty() {
+                COUNTING_ALONE
+            } else {
+                COUNTING
+            };
+            (ALL_DEEP, Some(wgsl_tested_first(counting)))
+        }
+    };
+    let compare = match told {
+        Told::CountsUntested => (CompareOp::Always, false),
+        _ => (CompareOp::Less, true),
+    };
+    let counting = matches!(told, Told::CountsFirst | Told::CountsUntested);
+    SceneDraw {
+        push: deep,
+        given: if counting { counts } else { &[] },
+        targets,
+        depth_stencil: Some(tested(Format::Depth32Float, compare.0, compare.1)),
+        multisample: Multisample {
+            samples,
+            mask: u32::MAX,
+            alpha_to_coverage: false,
+        },
+        rasterization: Rasterization {
+            cull: if told == Told::WritesNothingDrawn {
+                CullMode::Both
+            } else {
+                CullMode::None
+            },
+            ..FILLED
+        },
+        ..draw_of(wgsl(vertex), fragment, [70, 40])
+    }
+}
+
+/// A pass's draws share a frame but where one must be tested before its program
+/// runs and another's program writes its depths, whichever comes first, and
+/// what its later frames clear and its earlier ones average is nothing.
+#[test]
+fn a_draw_tested_first_shares_no_frame_with_a_program_writing_depths() {
+    use Told::{CountsFirst, CountsUntested, DepthAlone, Plain, Writes, WritesNothingDrawn};
+    // How many of its draws each frame draws.
+    let cases: [(&[Told], &[usize]); 9] = [
+        (&[], &[0]),
+        (&[Plain, CountsFirst, CountsFirst], &[3]),
+        (&[Plain, CountsFirst, Writes, Plain], &[2, 2]),
+        (&[Writes, Plain, CountsFirst], &[2, 1]),
+        (&[DepthAlone, CountsFirst], &[1, 1]),
+        (
+            &[Writes, CountsFirst, CountsFirst, Writes, CountsFirst],
+            &[1, 2, 1, 1],
+        ),
+        (&[WritesNothingDrawn, CountsFirst], &[2]),
+        (&[Writes, CountsUntested], &[2]),
+        (&[Writes, CountsUntested, CountsFirst], &[2, 1]),
+    ];
+    let targets = [replacing(Format::Rgba8Unorm)];
+    let counts = [vec![Given::Buffer(vec![0; 70 * 40])]];
+    let deep = [0.5f32.to_bits()];
+    for (draws, expected) in cases {
+        let rig = rig();
+        let context = rig.context();
+        let scene = Scene {
+            extent: [70, 40],
+            samples: 4,
+            colour: &[(Format::Rgba8Unorm, true)],
+            depth_stencil: Some(Format::Depth32Float),
+            passes: vec![cleared(
+                [70, 40],
+                &NO_BYTES,
+                draws
+                    .iter()
+                    .map(|&draw| told(draw, (&deep, 4), (&targets, &counts)))
+                    .collect(),
+            )],
+        };
+        let _drawn = scene.draw(&context, DEADLINE).expect("submitted");
+        let work = rig.engine.shared.work.lock();
+        let commands = work.jobs.front().expect("a job queued").commands();
+        let pass = commands
+            .iter()
+            .find_map(|command| Pass::of(&command).ok().flatten());
+        let pass = pass.expect("the pass");
+        let each: Vec<usize> = pass.parts().map(|part| part.draws.len()).collect();
+        assert_eq!(each, expected, "{draws:?}");
+        let mut next = 0;
+        for part in pass.parts() {
+            assert_eq!(part.draws.start, next, "{draws:?}: {part:?}");
+            next = part.draws.end;
+            let lists = pass.frame(&part).expect("its lists");
+            let (first, last) = (part.draws.start == 0, next == draws.len());
+            assert_eq!(lists.cleared, first, "{draws:?}: {part:?}");
+            assert_eq!(
+                lists.loads.len(),
+                if first { 0 } else { 2 },
+                "{draws:?}: {part:?}"
+            );
+            // Its samples and its depths, and their average.
+            assert_eq!(
+                lists.stores.len(),
+                2 + usize::from(last),
+                "{draws:?}: {part:?}"
+            );
+        }
+    }
+}
+
+/// A stage tested first stores only where it is not hidden, though an earlier
+/// program's depths hide it and the GPU may run it before those land; and what
+/// a pass of several frames leaves is what one would, over part of its targets
+/// or all of them, of one sample or four.
+#[test]
+fn a_stage_tested_first_stores_nothing_of_what_a_program_s_depths_hide() {
+    use Told::{CountsFirst, DepthAlone, Plain, Writes};
+    let extent = [70, 40];
+    let part = Rect {
+        x: 5,
+        y: 3,
+        width: 60,
+        height: 33,
+    };
+    let targets = [replacing(Format::Rgba16Float)];
+    let counts = [vec![Given::Buffer(vec![0; 70 * 40])]];
+    let kept = [Load::Keep];
+    // Each counting draw lies behind one before it, the last draw behind them
+    // all.
+    let deep = [0.25f32, 0.5, 0.375, 0.75, 0.125, 0.625, 0.875].map(|deep| [deep.to_bits()]);
+    let drawn = [
+        Writes,
+        CountsFirst,
+        DepthAlone,
+        CountsFirst,
+        Plain,
+        CountsFirst,
+        Writes,
+    ];
+    for (samples, area) in [(1, whole(extent)), (1, part), (4, whole(extent)), (4, part)] {
+        let what = format!("{samples} samples over {area:?}");
+        // Whose samples' average is exact.
+        let colour = [(Format::Rgba16Float, samples == 4)];
+        let (rig, left) = agrees(&what, || Scene {
+            extent,
+            samples,
+            colour: &colour,
+            depth_stencil: Some(Format::Depth32Float),
+            passes: vec![
+                ScenePass {
+                    area: whole(extent),
+                    ..cleared(extent, &NO_BYTES, Vec::new())
+                },
+                ScenePass {
+                    area,
+                    ..cleared(
+                        extent,
+                        &kept,
+                        drawn
+                            .iter()
+                            .zip(&deep)
+                            .map(|(&draw, deep)| told(draw, (deep, samples), (&targets, &counts)))
+                            .collect(),
+                    )
+                },
+            ],
+        });
+        assert_eq!(rig.model.counts().untested, 0, "{what}: each frame settled");
+        let Held::Words(first) = &left.held[1][0][0] else {
+            panic!("a buffer's words");
+        };
+        let hidden = first.iter().filter(|&&count| count == 0).count();
+        assert!(hidden > 0, "{what}: something of the first is hidden");
+    }
+}
+
+/// Fragments the GPU runs before it tests them, as it may those drawn after a
+/// program's own depths, leave what they would tested first where nothing they
+/// do tells.
+#[test]
+fn a_draw_run_before_its_tests_leaves_the_same() {
+    let targets = [replacing(Format::Rgba8Unorm)];
+    let deep = [0.25f32, 0.5].map(|deep| [deep.to_bits()]);
+    let (rig, _) = agrees("tested once it has run", || Scene {
+        depth_stencil: Some(Format::Depth32Float),
+        ..one_pass(
+            [70, 40],
+            (&BYTES, &NO_BYTES),
+            [Told::Writes, Told::Plain]
+                .into_iter()
+                .zip(&deep)
+                .map(|(draw, deep)| told(draw, (deep, 1), (&targets, &[])))
+                .collect(),
+        )
+    });
+    assert!(rig.model.counts().untested > 0, "the model runs none so");
+}
+
+/// A stage tested first that writes no colour, into a target it masks or into
+/// none, stores what it covers and tests, and leaves its target alone.
+#[test]
+fn a_stage_tested_first_stores_with_no_colour_to_write() {
+    let extent = [70, 40];
+    let counts = [vec![Given::Buffer(vec![0; 70 * 40])]];
+    let deep = [0.25f32, 0.5].map(|deep| [deep.to_bits()]);
+    for format in [
+        None,
+        Some(Format::Rgba8Unorm),
+        Some(Format::Rgba16Float),
+        Some(Format::Rgba32Float),
+    ] {
+        let what = format!("beside {format:?}");
+        let masked: Vec<ColourTarget> = format
+            .iter()
+            .map(|&format| ColourTarget {
+                write_mask: ColourMask::NONE,
+                ..replacing(format)
+            })
+            .collect();
+        let colour: Vec<(Format, bool)> = format.iter().map(|&format| (format, false)).collect();
+        let (_, left) = agrees(&what, || Scene {
+            depth_stencil: Some(Format::Depth32Float),
+            ..one_pass(
+                extent,
+                (&colour, &NO_BYTES[..colour.len()]),
+                [Told::DepthAlone, Told::CountsFirst]
+                    .into_iter()
+                    .zip(&deep)
+                    .map(|(draw, deep)| told(draw, (deep, 1), (&masked, &counts)))
+                    .collect(),
+            )
+        });
+        let Held::Words(stored) = &left.held[1][0][0] else {
+            panic!("a buffer's words");
+        };
+        let count = stored.iter().filter(|&&count| count == 1).count();
+        assert!(count > 0 && count < stored.len(), "{what}: half is hidden");
+    }
 }
 
 /// A pipeline of [`COVERING`]'s vertices and `fragment`'s shading, made in

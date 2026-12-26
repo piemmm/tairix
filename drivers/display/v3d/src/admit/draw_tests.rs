@@ -329,6 +329,7 @@ fn writing() -> (FragmentSetting, FragmentForm) {
     (
         FragmentSetting {
             targets: [Some(Pixel::Words(1)), None, None, None],
+            spare: Pixel::Words(1),
             multisample: false,
             points: false,
             alpha_to_coverage: false,

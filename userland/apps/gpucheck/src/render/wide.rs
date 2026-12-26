@@ -22,13 +22,14 @@ use core::ops::Range;
 
 use tairix_gpu::{
     Aspects, Buffer, BufferUsage, ClearValue, ColourAttachment, ColourMask, ColourTarget,
-    CompareOp, Context, DepthStencilAttachment, DepthStencilState, Device, Error, Format,
-    FormatFeatures, ImageUsage, IndexFormat, Indices, Indirect, Load, Multisample, Pass, Rect,
-    RenderPipeline, Topology, Viewport, INDEXED_DRAW_RECORD_BYTES,
+    CompareOp, Context, DepthStencilAttachment, DepthStencilState, Error, Format, FormatFeatures,
+    ImageUsage, IndexFormat, Indices, Indirect, Load, Multisample, Pass, Rect, RenderPipeline,
+    Topology, Viewport, INDEXED_DRAW_RECORD_BYTES,
 };
 use tairix_spirv::Component;
 
 use super::picture::{Picture, Subject};
+use super::small::Work;
 use super::{
     attached, begun, draw, filled, from_instance, nearer, painting, plane, plane_bytes, rect,
     square, target, Fixed, Held, Instance, Programs, Shades, Target, ADDING, COLOUR, FARTHEST,
@@ -588,20 +589,14 @@ fn viewport(deep: f32) -> Viewport {
     }
 }
 
-/// What the wide work leaves on `device`, in `context`, reached as `queues`
-/// says and its cells' corners in `corners`: each picture the device states it
-/// holds.
-pub(super) fn work(
-    device: &Device,
-    context: &Context,
-    queues: (u32, u32, u32),
-    corners: &Buffer,
-) -> Result<Vec<Picture>, Error> {
+/// Each wide picture the device states it holds.
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     const ADDED_INTO: FormatFeatures =
         FormatFeatures::COLOR_ATTACHMENT.with(FormatFeatures::BLENDED);
-    let wide = Wide::new(context, queues, corners)?;
+    let (near, transfer) = work.reach;
+    let queues = (near, transfer, work.graphics);
+    let wide = Wide::new(work.context, queues, &work.corners.1)?;
     let [colour, tags, depth, averaged, ten, eleven, singles] = PICTURES;
-    let mut left = Vec::new();
     let mut keep = |side, named: &[(&'static str, u32)], pictures: Vec<Vec<u8>>| {
         for (&(name, sample_bytes), bytes) in named.iter().zip(pictures) {
             left.push(Picture {
@@ -613,10 +608,10 @@ pub(super) fn work(
             });
         }
     };
-    if states_uses(device, &[(DEPTH, FormatFeatures::DEPTH_STENCIL)]) {
+    if states_uses(work.device, &[(DEPTH, FormatFeatures::DEPTH_STENCIL)]) {
         keep(SIDE, &[(colour, 4), (tags, 4), (depth, 4)], wide.passes()?);
     }
-    if states_uses(device, &[(RESOLVED_COLOUR, RESOLVING)]) {
+    if states_uses(work.device, &[(RESOLVED_COLOUR, RESOLVING)]) {
         keep(SIDE, &[(averaged, 8)], wide.averaged()?);
     }
     let mixes = [
@@ -624,11 +619,11 @@ pub(super) fn work(
         (MIXED_FORMATS[1], ADDED_INTO),
         (MIXED_FORMATS[2], FormatFeatures::COLOR_ATTACHMENT),
     ];
-    if states_uses(device, &mixes) {
+    if states_uses(work.device, &mixes) {
         let three = [(ten, 4), (eleven, 4), (singles, 16)];
         keep(MIXED_SIDE, &three, wide.mixed()?);
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

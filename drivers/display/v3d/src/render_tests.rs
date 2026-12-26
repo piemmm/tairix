@@ -8,7 +8,7 @@ use tairix_gpu::VertexAttribute;
 use super::*;
 use crate::backend::tests::CORE;
 use crate::cl::decode;
-use crate::program::{Gives, MAX_VARYINGS};
+use crate::program::{Gives, TileAccess, MAX_VARYINGS};
 use crate::scene_tests::{replacing, FILLED, ONE_SAMPLE};
 use DepthDirection::{Greater, Less};
 
@@ -511,13 +511,10 @@ fn each_comparison_is_told_to_the_early_depth_buffer() {
             culls: false,
             ..written
         };
-        let early = Tests::Early;
-        assert_eq!(
-            depth_use(compare, true, None, early),
-            written,
-            "{compare:?}"
-        );
-        assert_eq!(depth_use(compare, false, None, early), read, "{compare:?}");
+        for early in [Tests::Early, Tests::First] {
+            let to = |writes| depth_use(compare, writes, None, early);
+            assert_eq!((to(true), to(false)), (written, read), "{compare:?}");
+        }
         for own in [false, true] {
             let tests = Tests::Late { own };
             assert_eq!(depth_use(compare, true, None, tests), late, "{compare:?}");
@@ -544,6 +541,83 @@ fn a_stencil_a_hidden_sample_would_change_keeps_it_from_being_hidden() {
     }));
 }
 
+/// A draw's tests must come before its program where its stage asks for them
+/// first and any of them may drop or write something.
+#[test]
+fn a_draw_is_tested_first_where_its_stage_asks_and_a_test_may_tell() {
+    let state = |depth_compare, depth_write, stencil| DepthStencilState {
+        format: Format::Depth24PlusStencil8,
+        depth_compare,
+        depth_write,
+        stencil,
+    };
+    let always = CompareOp::Always;
+    for (depth_stencil, tells) in [
+        (None, false),
+        (Some(state(always, false, None)), false),
+        (Some(state(always, true, None)), true),
+        (Some(state(CompareOp::Less, false, None)), true),
+        (Some(state(always, false, Some([ALWAYS; 2]))), true),
+    ] {
+        let described = Described {
+            depth_stencil,
+            ..plain()
+        };
+        for (tests, asks) in [
+            (Tests::Early, false),
+            (Tests::First, true),
+            (Tests::Late { own: false }, false),
+        ] {
+            let form = FragmentForm {
+                tests,
+                ..loading(Vec::new())
+            };
+            let state = state_of(&described, &form);
+            assert_eq!(
+                state.tested_first,
+                asks && tells,
+                "{tests:?} {depth_stencil:?}"
+            );
+        }
+    }
+}
+
+/// A stage given no colour to write is given a pixel of its first target's
+/// form, or of what a frame of no targets holds in its place.
+#[test]
+fn a_stage_of_no_colour_has_a_pixel_of_its_first_target_s_to_write() {
+    let (halves, word) = (Pixel::Halves { four: false }, Pixel::Words(1));
+    for (formats, spare) in [
+        (&[][..], word),
+        (&[Format::Rgba8Unorm], halves),
+        (&[Format::Rg11B10Float, Format::R32Uint], halves),
+        (&[Format::Rgba32Float], word),
+        (&[Format::R8Uint, Format::Rgba8Unorm], word),
+    ] {
+        let mut described = plain();
+        for &format in formats {
+            let masked = (replacing(format), ColourMask::NONE);
+            described.targets.try_push(masked).expect("room");
+        }
+        let setting = setting_of(&described).expect("rendered");
+        assert_eq!(
+            (setting.targets, setting.spare),
+            ([None; 4], spare),
+            "{formats:?}"
+        );
+        let mut writes = setting.tile_accesses(Tests::First);
+        assert_eq!(
+            writes.next(),
+            Some(TileAccess::Colour {
+                target: 0,
+                pixel: spare,
+                by_sample: false
+            })
+        );
+        assert_eq!(writes.next(), None);
+    }
+}
+
 /// Vertices are kept in what half the VPM has room for beside the batch being
 /// shaded, never fewer batches than the hardware takes.
 #[test]
@@ -567,7 +641,13 @@ fn the_hardware_is_asked_for_what_the_programs_read() {
         vertex: true,
     };
     let plain = setting_of(&plain()).expect("rendered");
-    assert_eq!(asked(none, none, &form, &plain), Asked::NO_POINT_PLACE);
+    let first = FragmentForm {
+        tests: Tests::First,
+        ..form.clone()
+    };
+    for form in [&form, &first] {
+        assert_eq!(asked(none, none, form, &plain), Asked::NO_POINT_PLACE);
+    }
     assert_eq!(
         asked(both, none, &form, &plain),
         Asked::COORDINATE_INSTANCE

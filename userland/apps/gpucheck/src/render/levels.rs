@@ -245,9 +245,8 @@ fn corner(work: &Work<'_>, stage: &ShaderModule, reach: usize) -> Result<Picture
 
 /// The far corners, and the levels of an image of each format the device states
 /// as a target.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     let stage = painting(work.context, (Component::Float, 1))?;
-    let mut left = Vec::new();
     for reach in 0..REACHES.len() {
         left.push(corner(work, &stage, reach)?);
     }
@@ -257,7 +256,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
             left.extend(levels(work, format, (&stage, &drawn))?);
         }
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

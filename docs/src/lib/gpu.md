@@ -383,19 +383,21 @@ fixed:
   refused at pipeline creation. A four-sample target resolves by its samples'
   average, in linear light for an sRGB format.
 
-A hardware device computes the same within Vulkan's bounds, and may differ
-from the software device only there: coverage at sub-pixel precision;
-interpolation; a value converted to a normalised target, blended into one or
-resolved, which only nought and one convert to alike on every device; whether a
-channel below nought, of a colour or of the blend constant, is held to nought
-before it is blended into a target of unsigned floats, or only what the blend
-leaves is, which certified devices differ in; the sign of a nought a blend
-leaves; the samples alpha-to-coverage keeps; a depth bias's least step, as much
-as two of a fixed-point depth's own; a line's width and a point's size, to the
-device's granularity; whether a point centred outside the clip volume is drawn
-where its square reaches the viewport, and the samples near where a line leaves
-the clip volume; where a viewport's edge falls within a pixel, which of that
-pixel's samples a point or line covers; and whether a fragment that breaks the
+A hardware device computes the same within Vulkan's bounds, and may differ from
+the software device only there: coverage at sub-pixel precision; interpolation;
+a value converted to a normalised target, blended into one or resolved, which
+only nought and one convert to alike on every device; whether a channel below
+nought, of a colour or of the blend constant, is held to nought before it is
+blended into a target of unsigned floats, or only what the blend leaves is,
+which certified devices differ in; the sign of a nought a blend leaves; the
+samples alpha-to-coverage keeps; a depth bias's least step, as much as two of a
+fixed-point depth's own; a line's width and a point's size, to the device's
+granularity; whether a point centred outside the clip volume is drawn where its
+square reaches the viewport, and the samples near where a line leaves the clip
+volume; where a viewport's edge falls within a pixel, which of that pixel's
+samples a point or line covers; whether a stage declaring `EarlyFragmentTests`
+reads as its `SampleMask` input, and takes a centroid of, its coverage before
+those tests or what they leave of it; and whether a fragment that breaks the
 order its stage promised of its depth (`DepthGreater`, `DepthLess`,
 `DepthUnchanged`) is drawn.
 

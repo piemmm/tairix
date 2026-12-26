@@ -3,6 +3,7 @@
 
 use alloc::sync::{Arc, Weak};
 use core::fmt;
+use core::ops::Range;
 
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::DriverError;
@@ -1227,6 +1228,16 @@ impl<'a, H: Hardware> Draws<'a, H> {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.draws.is_empty()
+    }
+
+    /// Those of them numbered in `range`, none for one reaching past them: a
+    /// backend drawing a pass a part at a time resumes where it left off.
+    #[must_use]
+    pub fn within(&self, range: Range<usize>) -> Self {
+        Self {
+            draws: self.draws.get(range).unwrap_or_default(),
+            area: self.area,
+        }
     }
 
     /// Each in turn.

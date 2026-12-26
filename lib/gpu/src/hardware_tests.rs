@@ -3,6 +3,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tairix_abi::time::MonotonicClock;
@@ -199,6 +200,9 @@ pub(crate) struct Log {
     dispatched: Mutex<Vec<Dispatched>>,
     rendered: Mutex<Vec<ProbeRender>>,
     passed: Mutex<Vec<Passed>>,
+    /// The first position of each draw of parts of the last pass run, taken
+    /// as a backend drawing it a part at a time takes them.
+    parts: Mutex<Vec<Vec<u32>>>,
     /// Where each binding of the last compute pipeline made starts among its
     /// set's descriptors, then the answers for a binding and a set its layout
     /// lacks.
@@ -499,10 +503,21 @@ fn execute(job: &Job<Probe>, log: &Log) {
                 depth_stencil,
                 area,
                 draws,
-            } => log
-                .passed
-                .lock()
-                .push(passed(targets, depth_stencil, area, draws)),
+            } => {
+                let numbered = |range: Range<usize>| {
+                    let first = |draw: crate::DrawCommand<'_, Probe>| match draw.count {
+                        DrawCount::Direct(counts) => counts.first,
+                        DrawCount::Indirect { .. } => u32::MAX,
+                    };
+                    draws.within(range).iter().map(first).collect()
+                };
+                let count = draws.len();
+                *log.parts.lock() = [0..1, 1..count, count..count, 1..count + 1, 0..count]
+                    .map(numbered)
+                    .into();
+                let pass = passed(targets, depth_stencil, area, draws);
+                log.passed.lock().push(pass);
+            }
         }
     }
 }
@@ -1507,6 +1522,18 @@ fn a_render_pipeline_and_its_pass_reach_the_backend_as_checked() {
             ],
         }],
         "each scissor within the area, an empty one at its corner, every offset into its memory"
+    );
+    let (direct, indexed, indirect) = (0, 3, u32::MAX);
+    assert_eq!(
+        *log.parts.lock(),
+        [
+            alloc::vec![direct],
+            alloc::vec![indexed, indirect],
+            alloc::vec![],
+            alloc::vec![],
+            alloc::vec![direct, indexed, indirect],
+        ],
+        "each part its own, one reaching past them none"
     );
 }
 

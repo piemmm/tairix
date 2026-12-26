@@ -47,19 +47,19 @@ The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
 buffer copies, fills and updates run as frames through the tile buffer, copies
 and clears of images as texel moves — `lib/shaders`' pinned `texels` programs,
-compiled as the driver opens and carved into each context (`moves`, `own`),
-each region planned by `texels` — compute dispatches, direct and indirect, as
-jobs of the compute shader dispatcher; and render passes as frames binned and
-rendered from the lists their draws are written as (`pass`, `render`, `cl`),
-in memory each context keeps from one to the next (`kept`). An engine thread
+compiled as the driver opens and carved into each context (`moves`, `own`), each
+region planned by `texels` — compute dispatches, direct and indirect, as jobs of
+the compute shader dispatcher; and render passes as frames binned and rendered
+from the lists their draws are written as (`pass`, `render`, `cl`), in memory
+each context keeps from one to the next (`kept`), one to a pass but where what a
+fragment stores must wait for depths another program writes. An engine thread
 alone drives the GPU, woken by its interrupt, its caches kept between jobs and
-contexts, a hung or faulting GPU reset, what is let go given back only while
-it runs nothing, and its clock held at its most only while it works.
-`gpu_model` (feature `test-support`) stands in for the GPU and the kernel in
-the driver's tests, binning, covering and blending as the hardware does and
-running programs on the QPU model; `tests/fuzz_transfer.rs` and
-`tests/fuzz_pass.rs` hold random transfers and scenes on it to the software
-device's.
+contexts, a hung or faulting GPU reset, what is let go given back only while it
+runs nothing, and its clock held at its most only while it works. `gpu_model`
+(feature `test-support`) stands in for the GPU and the kernel in the driver's
+tests, binning, covering and blending as the hardware does and running programs
+on the QPU model; `tests/fuzz_transfer.rs` and `tests/fuzz_pass.rs` hold random
+transfers and scenes on it to the software device's.
 
 ## Supported hardware
 

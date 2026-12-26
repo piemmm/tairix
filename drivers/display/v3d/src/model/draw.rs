@@ -392,7 +392,8 @@ impl Thread {
         }
     }
 
-    /// What quads wrote, once their thread has ended.
+    /// What quads wrote, once their thread has ended: something, as the
+    /// hardware is only ever given a fragment program that does.
     fn shaded(self) -> Result<Shaded, Fault> {
         let Given::Fragments(tile) = self.given else {
             return Err(Fault::Tile(self.pc));
@@ -400,19 +401,10 @@ impl Thread {
         if !tile.varyings.is_empty() {
             return Err(Fault::Varying(self.pc));
         }
-        if tile.open.is_some() {
+        if tile.open.is_some() || !tile.wrote {
             return Err(Fault::Tile(self.pc));
         }
-        // A program that writes nothing leaves its coverage as it stood.
-        let wrote = tile.shaded.depth.is_some() || tile.shaded.colours.iter().any(Option::is_some);
-        Ok(if wrote {
-            tile.shaded
-        } else {
-            Shaded {
-                coverage: self.coverage,
-                ..tile.shaded
-            }
-        })
+        Ok(tile.shaded)
     }
 }
 

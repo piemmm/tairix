@@ -1282,18 +1282,17 @@ impl Sampled {
 }
 
 /// What each picture's samples read, of those the device states all of.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     if !work.states(MEASURED, asked(1)) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let vertex = module(work.context, placing())?;
-    let mut left = Vec::new();
     for sampled in sampled() {
         if sampled.stated(work) {
             left.extend(sampled.left(work, &vertex)?);
         }
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -5,15 +5,9 @@
 use alloc::string::String;
 
 use super::*;
-use crate::render::rules::{covered, floor, held, hold, index, number, CENTRE};
+use crate::bytes_of;
+use crate::render::rules::{covered, floor, ground, held, hold, index, number, CENTRE};
 use crate::tests::expected;
-
-const PIXELS: usize = SIDE as usize * SIDE as usize;
-
-/// A picture of what is measured.
-fn ground() -> Vec<[u32; 4]> {
-    vec![UNMEASURED; PIXELS]
-}
 
 /// What stands for a float a device need not keep: no code, and no float given.
 const UNKEPT: u32 = 0x7fc0_0bad;
@@ -184,38 +178,10 @@ fn crowds() -> Vec<[u32; 4]> {
     left
 }
 
-/// What the bands show and store, each storing as `does` says; and, where
-/// `beside`, whatever lies beside a pixel of a band in its quad too.
-fn bands(does: impl Fn(Stores) -> Stores, beside: bool) -> (Vec<[u32; 4]>, Vec<u32>) {
-    let (mut shown, mut stored) = (ground(), vec![0u32; PIXELS]);
-    let hiding = covered(SIDE, hidden().rect, CENTRE);
-    for (at, asked) in (0..).zip(STORES) {
-        let does = does(asked);
-        let bits = 1 << at | QUADS;
-        let mut store = |pixel: (u16, u16)| stored[index(SIDE, pixel)] |= bits;
-        for (x, y) in covered(SIDE, band(at).rect, CENTRE) {
-            let odd = (x + y) % 2 != 0;
-            let hides = hiding.contains(&(x, y));
-            if !(does == Stores::LeavingFirst && odd || does == Stores::Early && hides) {
-                store((x, y));
-            }
-            if beside {
-                store((x ^ 1, y));
-            }
-            let left_out = matches!(does, Stores::LeavingFirst | Stores::LeavingLast) && odd;
-            if !left_out && !hides {
-                shown[index(SIDE, (x, y))] = [bits, x.into(), y.into(), 1];
-            }
-        }
-    }
-    (shown, stored)
-}
-
 #[test]
 fn each_program_leaves_what_it_computes() {
     let pictures = expected().render.expect("drawn").pictures;
     let straight = |at: u32, stride: u32, start: u32| at * stride + start;
-    let (shown, stored) = bands(|stores| stores, false);
     let mut seen: Vec<String> = Vec::new();
     for picture in &pictures {
         let rules = match picture.of {
@@ -229,8 +195,6 @@ fn each_program_leaves_what_it_computes() {
             }
             Subject::Named(PASSED) => bytes_of(between(reads).as_flattened()),
             Subject::Named(CROWDED) => bytes_of(crowds().as_flattened()),
-            Subject::Named(STORING) => bytes_of(shown.as_flattened()),
-            Subject::Named(STORED) => bytes_of(&stored),
             _ => continue,
         };
         hold(picture, rules);
@@ -276,17 +240,4 @@ fn a_value_between_stages_misread_is_told() {
             assert_ne!(wrong, right, "location {location} read {other:?}");
         }
     }
-}
-
-#[test]
-fn a_store_misread_is_told() {
-    let right = bands(|stores| stores, false);
-    for asked in STORES {
-        for does in STORES.into_iter().filter(|&does| does != asked) {
-            let wrong = bands(|stores| if stores == asked { does } else { stores }, false);
-            assert_ne!(wrong, right, "{asked:?} as {does:?}");
-        }
-    }
-    let beside = bands(|stores| stores, true);
-    assert_ne!(beside.1, right.1, "a quad's own beside what is drawn");
 }

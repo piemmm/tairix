@@ -221,6 +221,9 @@ pub struct Counts {
     pub compiles: u32,
     /// Compute jobs run.
     pub dispatches: u32,
+    /// Threads of fragments run before the tests their draw's record asks for
+    /// first.
+    pub untested: u32,
 }
 
 /// Which domain the GPU reaches memory through.

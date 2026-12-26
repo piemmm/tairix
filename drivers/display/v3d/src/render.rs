@@ -28,8 +28,8 @@ use crate::backend::{error, Core, Held, V3d, V3dContext};
 use crate::cl::shader::Asked;
 use crate::cl::{
     BlendConfig, BlendEnables, CentroidFlags, ColourMasks, DepthDirection, DepthOffset, FlatFlags,
-    LineWidth, NoPerspectiveFlags, Packet, PointSize, SampleMask, Stages, VaryingFlags,
-    VertexCache, FLAGGED_VARYINGS, MAX_PACKET_BYTES, MAX_TARGETS, VARYING_RUNS,
+    LineWidth, NoPerspectiveFlags, Packet, PointSize, SampleMask, Stages, TargetFormat,
+    VaryingFlags, VertexCache, FLAGGED_VARYINGS, MAX_PACKET_BYTES, MAX_TARGETS, VARYING_RUNS,
 };
 use crate::info::LINE_BYTES;
 use crate::pipeline::{compile, instruction_words, slots, Slots};
@@ -137,6 +137,9 @@ pub(crate) struct DrawState {
     /// held from nought to one.
     pub(crate) constant: Option<Normalised>,
     pub(crate) depth: DepthUse,
+    /// Whether its tests, which may drop or write something, must be made
+    /// before its fragment program runs.
+    pub(crate) tested_first: bool,
     pub(crate) topology: Topology,
     pub(crate) restart: bool,
     /// Whether none of its primitives or their samples can be drawn.
@@ -285,6 +288,18 @@ impl<'a> Described<'a> {
     /// What its fragment stage is compiled for, its targets blended into as
     /// `blends` says.
     fn fragment(&self, blends: &[Option<Blending>; MAX_TARGETS]) -> Result<FragmentSetting, Error> {
+        let first = match self.targets.first() {
+            Some((target, _)) => {
+                let form = ColourForm::of(target.format).ok_or(Error::Unsupported)?;
+                form.target
+            }
+            None => TargetFormat::UNUSED,
+        };
+        let spare = if first.floats() {
+            Pixel::Halves { four: false }
+        } else {
+            Pixel::Words(1)
+        };
         let mut targets = [None; MAX_TARGETS];
         let described = self.targets.iter().zip(blends);
         for (pixel, ((target, written), blending)) in targets.iter_mut().zip(described) {
@@ -305,6 +320,7 @@ impl<'a> Described<'a> {
         }
         Ok(FragmentSetting {
             targets,
+            spare,
             multisample: self.multisample.samples > 1,
             points: self.points(),
             alpha_to_coverage: self.multisample.alpha_to_coverage,
@@ -547,6 +563,8 @@ impl<'a> Described<'a> {
             stencil,
             constant,
             depth: depth_use(compare, writes, stencil, form.tests),
+            tested_first: form.tests == Tests::First
+                && (writes || stencil.is_some() || compare != CompareOp::Always),
             topology: self.topology,
             restart: self.restart,
             nothing: samples == 0 || faces.iter().all(|(on, _)| !on),
@@ -592,7 +610,7 @@ fn asked(
         (shades.vertex, Asked::VERTEX_VERTEX),
         (shades.instance, Asked::VERTEX_INSTANCE),
         (
-            form.tests != Tests::Early,
+            form.tests.late(),
             Asked::WRITES_DEPTH.with(Asked::LATE_TESTS),
         ),
         (form.centre_w, Asked::CENTRE_W),
@@ -762,7 +780,7 @@ fn depth_use(
             .all(|face| face.compare == CompareOp::Always && face.depth_fail == StencilOp::Keep)
     });
     DepthUse {
-        culls: compared && still && tests == Tests::Early,
+        culls: compared && still && !tests.late(),
         way,
         taken: writes && way.is_some(),
         moves: [Less, Greater].map(|to| writes && (!compared || way == Some(to))),

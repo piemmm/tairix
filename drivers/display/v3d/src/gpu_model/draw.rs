@@ -761,6 +761,17 @@ pub(super) struct Shaded<'b> {
 /// The lanes of a quad.
 const QUAD_LANES: [u32; 4] = [0, 1, 2, 3];
 
+/// When a draw's quads in a tile are tested.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Tested {
+    /// Before its program runs over them.
+    First,
+    /// Once its program has run, though its record asks for them first.
+    Deferred,
+    /// By the depth its program writes.
+    ByProgram,
+}
+
 /// Where the tile buffer samples a pixel of `samples`.
 const fn lattice(samples: u32) -> Lattice {
     if samples == 4 {
@@ -851,6 +862,7 @@ impl Shaded<'_> {
     fn painted(&self, state: &mut State, tile: &mut Tile) -> Result<(), Breach> {
         let samples = tile.samples();
         let fixed = &self.drawn.fixed;
+        let when = self.tests(tile);
         let (tile_columns, tile_rows) = tile.pixels();
         let blocks =
             |span: &Range<u32>| (span.start / BLOCK..span.end.div_ceil(BLOCK)).map(|at| at * BLOCK);
@@ -882,29 +894,45 @@ impl Shaded<'_> {
                             raster,
                             cover: raster,
                         };
-                        waiting.extend(self.tested(state, tile, quad));
+                        waiting.extend(self.tested(state, tile, (quad, when)));
                         if waiting.len() == QUADS {
-                            self.shade(state, tile, &waiting)?;
+                            self.shade(state, tile, (&waiting, when))?;
                             waiting.clear();
                         }
                     }
                 }
             }
             if alone {
-                self.shade(state, tile, &waiting)?;
+                self.shade(state, tile, (&waiting, when))?;
                 waiting.clear();
             }
         }
-        self.shade(state, tile, &waiting)
+        self.shade(state, tile, (&waiting, when))
     }
 
-    /// `quad` left what of it passes where its draw tests it before its
-    /// program runs; `None` where that is nothing.
-    fn tested(&self, state: &mut State, tile: &mut Tile, mut quad: Quad) -> Option<Quad> {
+    /// When its quads in `tile` are tested.
+    const fn tests(&self, tile: &Tile) -> Tested {
+        if !self.tests_first() {
+            Tested::ByProgram
+        } else if tile.defers_tests() {
+            Tested::Deferred
+        } else {
+            Tested::First
+        }
+    }
+
+    /// `quad` left what of it passes where it is tested before its program
+    /// runs; `None` where that is nothing.
+    fn tested(
+        &self,
+        state: &mut State,
+        tile: &mut Tile,
+        (mut quad, when): (Quad, Tested),
+    ) -> Option<Quad> {
         let samples = tile.samples();
         let fixed = &self.drawn.fixed;
         let setup = &self.setups[quad.setup];
-        if self.tests_first() {
+        if when == Tested::First {
             for lane in QUAD_LANES {
                 let cover = quad.cover[lane as usize];
                 let pixel = (lane_pixel(quad.corner, lane), cover, setup.back);
@@ -919,7 +947,12 @@ impl Shaded<'_> {
 
     /// Run the fragment stage over `quads`, then test what of them nothing
     /// has, and write what each leaves covered.
-    fn shade(&self, state: &mut State, tile: &mut Tile, quads: &[Quad]) -> Result<(), Breach> {
+    fn shade(
+        &self,
+        state: &mut State,
+        tile: &mut Tile,
+        (quads, when): (&[Quad], Tested),
+    ) -> Result<(), Breach> {
         if quads.is_empty() {
             return Ok(());
         }
@@ -940,10 +973,18 @@ impl Shaded<'_> {
         if shaded.depth.is_some() == self.tests_first() || shaded.coverage.iter().any(parted) {
             return Err(Breach::Fragment);
         }
-        // The record turns the early depth buffer off for a late test.
-        let late = DepthStencil {
-            early: None,
-            ..fixed.tests
+        if when == Tested::Deferred {
+            state.counts.untested += 1;
+        }
+        let tests = if when == Tested::ByProgram {
+            tile.unsettle();
+            // The record turns the early depth buffer off for a late test.
+            DepthStencil {
+                early: None,
+                ..fixed.tests
+            }
+        } else {
+            fixed.tests
         };
         for (slot, quad) in quads.iter().enumerate() {
             let setup = &self.setups[quad.setup];
@@ -951,9 +992,10 @@ impl Shaded<'_> {
                 let at = 4 * slot + lane as usize;
                 let mut cover = shaded.coverage[at];
                 let pixel = lane_pixel(quad.corner, lane);
-                if let Some(own) = &shaded.depth {
+                if when != Tested::First {
+                    let own = shaded.depth.flatten();
                     let own = own.map(|depths| f64::from(f32::from_bits(depths[at])));
-                    cover = tile.test(state, &late, (pixel, cover, setup.back), |sample| {
+                    cover = tile.test(state, &tests, (pixel, cover, setup.back), |sample| {
                         own.unwrap_or_else(|| {
                             setup.depth(&quad.piece, quad.at(lane, samples, sample))
                         })

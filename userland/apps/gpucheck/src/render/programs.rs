@@ -1,10 +1,9 @@
 //! The programs' render work: what a draw's programs are given and what they
 //! keep. A vertex reads an attribute of every format, each element off a
 //! word's edge; a fragment reads as many values as every device passes between
-//! stages, interpolated each way in turn, and where it lies; programs hold more
-//! words at once than a few registers, and reach an array by places each
-//! computed from the last; and fragments store, those left out, hidden or
-//! beside what is drawn as they ought.
+//! stages, interpolated each way in turn, and where it lies; and programs hold
+//! more words at once than a few registers, and reach an array by places each
+//! computed from the last.
 //!
 //! A value a stage converts is read back as its code, none given is a float no
 //! device need keep, and none interpolated is read near a whole number. So any
@@ -14,36 +13,27 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Aspects, BufferUsage, ClearValue, ColourMask, DepthStencilAttachment, DescriptorType, Draw,
-    Error, Features, Format, FormatFeatures, ImageUsage, LayoutBinding, Load, Pass, PushConstants,
-    RenderPipeline, Resource, ShaderModule, Topology, VertexBuffer, VertexStep,
+    Aspects, BufferUsage, Error, Format, FormatFeatures, RenderPipeline, ShaderModule, Topology,
+    VertexBuffer, VertexStep,
 };
 use tairix_spirv::enumerant::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass,
 };
 use tairix_spirv::{
-    Access, Admitted, BuildError, Builder, Component, Function, GlslStd450, Id, Op, Stages, Version,
+    Admitted, BuildError, Builder, Component, Function, GlslStd450, Id, Op, Version,
 };
 
 use super::picture::{Picture, Subject};
-use super::small::{
-    asked, attach, everywhere, real, whole, Layer, Work, MEASURED, PLAINLY, SIDE, UNMEASURED,
-    VIEWED,
-};
+use super::small::{asked, real, whole, Layer, Work, MEASURED, PLAINLY, SIDE, VIEWED};
 use super::{
-    attribute, built_in, flat, in_clip_space, located, module, nearer, part, square, target, Fixed,
-    Inputs, Instance, Shades, DEPTH_STENCIL, FARTHEST, SQUARE, VERTEX_BUFFERS,
+    attribute, built_in, flat, in_clip_space, located, module, part, Fixed, Inputs, Instance,
+    Shades, SQUARE, VERTEX_BUFFERS,
 };
-use crate::images::words_buffer;
-use crate::shader::read_words;
-use crate::{bytes_of, in_binding_order};
 
 /// What each picture is called, but those of a format's.
 pub(super) const PASSED: &str = "the picture of values between stages";
 pub(super) const CROWDED: &str = "the picture of crowded programs";
-pub(super) const STORING: &str = "the picture of fragments that store";
-pub(super) const STORED: &str = "the words fragments store";
-pub(super) const PICTURES: [&str; 4] = [PASSED, CROWDED, STORING, STORED];
+pub(super) const PICTURES: [&str; 2] = [PASSED, CROWDED];
 
 /// The seed every attribute's bytes are keyed from.
 const SEED: u64 = 0x9e06_4a35;
@@ -467,102 +457,6 @@ fn crowded_fragments(count: u32) -> Result<Admitted, BuildError> {
     b.finish()
 }
 
-/// Which of its fragments a stage leaves out, and when it does what: every other
-/// pixel's before it stores or after, or none, its tests made after it runs or
-/// before.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Stores {
-    All,
-    LeavingFirst,
-    LeavingLast,
-    Early,
-}
-
-/// Every one, a band to each.
-const BANDS: u16 = 4;
-pub(super) const STORES: [Stores; BANDS as usize] = [
-    Stores::All,
-    Stores::LeavingFirst,
-    Stores::LeavingLast,
-    Stores::Early,
-];
-
-/// The pixels from one band to the next, and how far short of the next it stops
-/// and of either end: so quads lie across each of its edges.
-pub(super) const BAND: u16 = SIDE / BANDS;
-pub(super) const SHORT: u16 = 1;
-
-/// The fragment stage of a band: the bit its instance's red numbers set in its
-/// pixel's word, with how far its quad's next pixel is, and that bit shown.
-fn storing(stores: Stores) -> Result<Admitted, BuildError> {
-    let mut b = Builder::new(Version::OLDEST, 0)?;
-    b.capability(Capability::SHADER)?;
-    let (float, uint, boolean) = (b.float(32)?, b.int(32, false)?, b.boolean()?);
-    let (v4, v4uint) = (b.vector(float, 4)?, b.vector(uint, 4)?);
-    let input = StorageClass::INPUT;
-    let colour = flat(&mut b, (input, v4), 0)?;
-    let place = built_in(&mut b, (input, v4), BuiltIn::FRAG_COORD)?;
-    let written = located(&mut b, (StorageClass::OUTPUT, v4uint), 0)?;
-    let (words, word) = words_buffer(&mut b, uint, 0)?;
-    let (void, main) = (b.void()?, b.id()?);
-    b.define(main, void, &[], |f, _| {
-        let (nought, one) = (f.module().uint(0)?, f.module().uint(1)?);
-        let lies = f.op(Op::LOAD, v4, &[place])?;
-        let across = part(f, float, lies, 0)?;
-        let next = f.op(Op::D_PDX, float, &[across])?;
-        let half = f.module().real(0.5)?;
-        let next = f.op(Op::F_ADD, float, &[next, half])?;
-        let next = f.op(Op::CONVERT_F_TO_U, uint, &[next])?;
-        let column = f.op(Op::CONVERT_F_TO_U, uint, &[across])?;
-        let down = part(f, float, lies, 1)?;
-        let row = f.op(Op::CONVERT_F_TO_U, uint, &[down])?;
-        let sum = f.op(Op::I_ADD, uint, &[column, row])?;
-        let odd = f.op(Op::BITWISE_AND, uint, &[sum, one])?;
-        let odd = f.op(Op::I_NOT_EQUAL, boolean, &[odd, nought])?;
-        if stores == Stores::LeavingFirst {
-            f.if_then(odd, |f| f.emit(Op::KILL, &[]))?;
-        }
-        let shade = f.op(Op::LOAD, v4, &[colour])?;
-        let red = part(f, float, shade, 0)?;
-        let number = f.op(Op::CONVERT_F_TO_U, uint, &[red])?;
-        let bit = f.op(Op::SHIFT_LEFT_LOGICAL, uint, &[one, number])?;
-        let many = f.module().uint(QUADS)?;
-        let quads = f.op(Op::I_MUL, uint, &[next, many])?;
-        let bits = f.op(Op::BITWISE_OR, uint, &[bit, quads])?;
-        let side = f.module().uint(SIDE.into())?;
-        let before = f.op(Op::I_MUL, uint, &[row, side])?;
-        let at = f.op(Op::I_ADD, uint, &[before, column])?;
-        let of = f.op(Op::ACCESS_CHAIN, word, &[words, nought, at])?;
-        let (device, unordered) = (f.module().uint(1)?, f.module().uint(0)?);
-        f.op(Op::ATOMIC_OR, uint, &[of, device, unordered, bits])?;
-        if stores == Stores::LeavingLast {
-            f.if_then(odd, |f| f.emit(Op::KILL, &[]))?;
-        }
-        let shown = f.op(Op::COMPOSITE_CONSTRUCT, v4uint, &[bits, column, row, one])?;
-        f.emit(Op::STORE, &[written, shown])?;
-        f.emit(Op::RETURN, &[])
-    })?;
-    b.entry_point(
-        ExecutionModel::FRAGMENT,
-        main,
-        "main",
-        &[colour, place, written],
-    )?;
-    b.execution_mode(main, ExecutionMode::ORIGIN_UPPER_LEFT, &[])?;
-    if stores == Stores::Early {
-        b.execution_mode(main, ExecutionMode::EARLY_FRAGMENT_TESTS, &[])?;
-    }
-    b.finish()
-}
-
-/// What a pixel to the next of its quad adds to a word.
-pub(super) const QUADS: u32 = 1 << 8;
-
-/// The depth the stores' bands lie at, and the depth above whose lower half
-/// they are hidden behind.
-const BEHIND: f32 = 0.75;
-const HIDING: f32 = 0.25;
-
 /// The picture of vertices fed attributes of `format`, a pixel to each, by
 /// `stages`.
 fn fed_by(
@@ -614,93 +508,6 @@ fn drawn(
     })
 }
 
-/// The bands that store, each half hidden: what they show and what they store.
-fn stored(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
-    let context = work.context;
-    let count = u32::from(SIDE) * u32::from(SIDE);
-    let set_layout = context.create_bind_set_layout(&[LayoutBinding {
-        binding: 0,
-        kind: DescriptorType::StorageBuffer,
-        count: 1,
-        access: Access::READ.with(Access::WRITE),
-        stages: Stages::FRAGMENT,
-    }])?;
-    let layout = context.create_pipeline_layout(&[&set_layout], PushConstants::NONE)?;
-    let (memory, words) = work.holding(&vec![0; count as usize * 4], BufferUsage::STORAGE)?;
-    let resources = [Resource::Buffer {
-        buffer: &words,
-        offset: 0,
-        size: u64::from(count) * 4,
-    }];
-    let set = context.create_bind_set(&set_layout, &in_binding_order(&resources))?;
-    let tests = Some(nearer(DEPTH_STENCIL));
-    let pipelines: Vec<RenderPipeline> = STORES
-        .iter()
-        .map(|&stores| {
-            let fragment = module(context, storing(stores))?;
-            work.varied(&Fixed {
-                shades: Shades::Own(&fragment),
-                layout: Some(&layout),
-                depth_stencil: tests,
-                ..Fixed::plain(Topology::TriangleStrip, &[whole(MEASURED)])
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let hiding = work.varied(&Fixed {
-        shades: Shades::Nothing,
-        depth_stencil: tests,
-        ..Fixed::plain(
-            Topology::TriangleStrip,
-            &[target(MEASURED, None, ColourMask::NONE)],
-        )
-    })?;
-    let instances = work.hold(core::iter::once(hidden()).chain((0..BANDS).map(band)))?;
-    let bound = work.bound(&instances);
-    let shown = work.target(MEASURED, 1)?;
-    let depth = square(
-        context,
-        (DEPTH_STENCIL, SIDE, 1),
-        ImageUsage::DEPTH_STENCIL_ATTACHMENT,
-    )?;
-    let pass = Pass {
-        colour: &attach(
-            core::iter::once(&shown),
-            Load::Clear(ClearValue::Uint(UNMEASURED)),
-        ),
-        depth_stencil: Some(DepthStencilAttachment {
-            view: &depth.view,
-            depth_load: FARTHEST,
-            stencil_load: FARTHEST,
-        }),
-        area: everywhere(),
-    };
-    let mut commands = context.command_buffer();
-    commands.render_pass(&pass, |drawer| {
-        drawer.draw(&PLAINLY.draw(&hiding, &bound), 0..SQUARE, 0..1)?;
-        for (at, pipeline) in (1..).zip(&pipelines) {
-            let sets = [&set];
-            let band = Draw {
-                sets: &sets,
-                ..PLAINLY.draw(pipeline, &bound)
-            };
-            drawer.draw(&band, 0..SQUARE, at..at + 1)?;
-        }
-        Ok(())
-    })?;
-    work.run(&commands)?;
-    let mut left = work.pictures(core::iter::once(&shown), (1, None), |_| {
-        Subject::Named(STORING)
-    })?;
-    left.push(Picture {
-        of: Subject::Named(STORED),
-        side: SIDE,
-        samples: 1,
-        sample_bytes: 4,
-        bytes: bytes_of(&read_words(&memory, count)?),
-    });
-    Ok(left)
-}
-
 /// The rectangles the values between stages cross, four pixels by three, no
 /// pixel's centre on their diagonals: so many across and down.
 pub(super) const CROSSED: [u16; 2] = [10, 13];
@@ -726,37 +533,13 @@ pub(super) fn crowded(at: u16) -> Instance {
     }
 }
 
-/// The lower half of a picture, nearer than any band; and band `at`, whose bit
-/// is numbered as it is.
-pub(super) fn hidden() -> Instance {
-    let side = f32::from(SIDE);
-    Instance {
-        rect: [0.0, side / 2.0, side, side / 2.0],
-        colour: [0.0; 4],
-        depth: HIDING,
-    }
-}
-pub(super) fn band(at: u16) -> Instance {
-    Instance {
-        rect: [
-            f32::from(at * BAND + SHORT),
-            f32::from(SHORT),
-            f32::from(BAND - SHORT),
-            f32::from(SIDE - 2 * SHORT),
-        ],
-        colour: [f32::from(at), 0.0, 0.0, 1.0],
-        depth: BEHIND,
-    }
-}
-
 /// What each program leaves, as the device states it runs it.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     if !work.states(MEASURED, asked(1)) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let context = work.context;
     let relay = module(context, relaying())?;
-    let mut left = Vec::new();
     for component in [Component::Float, Component::Uint, Component::Sint] {
         let vertex = module(context, feeding(component))?;
         for format in Format::ALL {
@@ -789,10 +572,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
         .collect::<Result<_, _>>()?;
     let halves: Vec<Layer<'_>> = crowds.iter().zip([0..1, 1..2]).collect();
     left.extend(drawn(work, CROWDED, (0..2).map(crowded), &halves)?);
-    if work.offers(Features::FRAGMENT_STORES) {
-        left.extend(stored(work)?);
-    }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

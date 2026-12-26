@@ -46,7 +46,7 @@ use tairix_drv_display_v3d::model::{
 };
 use tairix_drv_display_v3d::program::{
     Attribute, Axis, Binding, Form, FragmentSetting, Gives, OwnBlend, Pixel, Program, Setting,
-    Tests, Threads, Uniform, VertexSetting, ViewportTerm, LANES,
+    Tests, Threads, TileAccess, Uniform, VertexSetting, ViewportTerm, LANES,
 };
 use tairix_drv_display_v3d::qpu::{
     AddOp, Alu, Branch, BranchCond, CondField, Dest, Flags, Input, Instruction, Magic, MsfIgnore,
@@ -149,6 +149,7 @@ fn drawing(rng: &mut Prng, stage: Stage, k: usize) -> Setting {
     };
     Setting::Fragment(FragmentSetting {
         targets: [first, second, None, None],
+        spare: *rng.pick(&[Pixel::Words(1), Pixel::Halves { four: false }]),
         multisample: k % 3 == 1,
         points: false,
         alpha_to_coverage: k % 3 == 2,
@@ -243,7 +244,7 @@ fn reformed(rng: &mut Prng, form: &mut Form) {
             3 => form.varyings.extend(form.varyings.first().copied()),
             _ => {
                 form.tests = match form.tests {
-                    Tests::Early => Tests::Late {
+                    Tests::Early | Tests::First => Tests::Late {
                         own: rng.below(2) == 0,
                     },
                     Tests::Late { .. } => Tests::Early,
@@ -520,12 +521,11 @@ fn run_as(program: &Program, setting: &Setting, supply: &Supply) -> Result<(), F
                 assert!(memory.words == left.words, "another's pixel stored");
             }
             let shaded = written?;
-            for (target, written) in setting.targets.iter().zip(&shaded.colours) {
-                assert_eq!(
-                    target.is_some(),
-                    written.is_some(),
-                    "a target left unwritten"
-                );
+            for (target, written) in (0u8..).zip(&shaded.colours) {
+                let asked = setting.tile_accesses(form.tests).any(|access| {
+                    matches!(access, TileAccess::Colour { target: at, .. } if at == target)
+                });
+                assert_eq!(asked, written.is_some(), "target {target} left unwritten");
             }
             for (kept, covered) in shaded.coverage.iter().zip(&batch.coverage) {
                 assert_eq!(kept & !covered, 0, "a sample its lane does not cover");

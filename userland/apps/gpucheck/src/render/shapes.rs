@@ -751,12 +751,12 @@ impl<'w> Shaper<'w> {
 }
 
 /// Every shape, and the lines as wide as the device draws them.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     if !work.states(MEASURED, asked(1)) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let shaper = Shaper::new(work)?;
-    let mut left = shaper.shapes()?;
+    left.extend(shaper.shapes()?);
     for widths in WIDTHS {
         let widest = widths.1.into_iter().max().unwrap_or(1);
         if work.offers(Features::WIDE_LINES) && work.limits().max_line_width >= u32::from(widest) {
@@ -764,7 +764,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
         }
     }
     left.extend(triangles_cut(work)?);
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

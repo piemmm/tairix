@@ -86,13 +86,14 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.7.4 | The compiler's image operations: the IR carrying an image's declared shape; each operation a TMU sequence configured from the uniform stream, its state written beside the stream at dispatch; sizes from the stream; a texel pointer's atomic in general memory; reads, writes and atomics past a view answered as the software device answers them; admission of texture accesses; compiled programs on the QPU model held to the software device | done |
 | GP9.7.5 | Copies and clears: buffer–image and image–image copies and clears as dispatches of pinned programs through the TMU, any region of any layout, compiled as the driver starts and carved into each context with its arena; images, views, texel buffers and samplers stated; `gpucheck`'s image work held to the software device on the GPU model | done |
 | GP9.7.6 | The Pi 4 run: `gpucheck`'s image work on a Pi 4 — images through every tiling, every format sampled, every depth compared, samples filtered within the precision the V3D states, and the corpus's lookups — and the model's reading of the layouts and the TMU the run confirms | done |
-| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | in progress |
+| GP9.8 | Drawing: binning and render control lists, coordinate, vertex and fragment shaders, the tile buffer's depth, stencil and four samples, blending, indirect draws; four-sample images stated, and moved by copies and clears over their doubled levels | done |
 | GP9.8.1 | The drawing packets and records: primitive lists, the fixed-function state, the shader state and attribute records, tiles sized by targets, samples and pixel, and the tile buffer's loads and stores of every format, placed as Mesa's packet table places them | done |
 | GP9.8.2 | The vertex, coordinate and fragment stages compiled and admitted: attributes fetched through the TMU, varyings loaded in the fragment stage's order, levels from a quad's derivatives, discards, coverage, depth and colour written to the tile buffer; the QPU model running vertex batches over the VPM and fragment quads over the tile buffer | done |
 | GP9.8.3 | The GPU model's binner and renderer: the drawing packets and records read back from memory, primitives covered, tested and blended by `lib/raster`, every format loaded and stored where its layout places it | done |
 | GP9.8.4 | Render pipelines and passes: a pipeline's memory charged as it is made, a pass's memory kept by its context and charged at submission, the binner's memory grown as it asks, draws direct and indirect, the V3D's drawing stated | done |
 | GP9.8.5 | Four-sample images: stated, moved by copies and clears over their doubled levels, drawn into and resolved | done |
-| GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | blocked: needs a run on a Pi 4 |
+| GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | done |
+| GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | planned |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a lookup or the tile returns read by the operation wanting it, not unpacked first by one of its own | planned |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | planned |
 | GP9.11 | Jobs side by side: a submission's next frame written and binned while the last one renders, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt, and the GPU model finding a wrong overlap whatever order it runs in; built only where a Pi 4's timings say it pays | planned |
@@ -643,11 +644,11 @@ device has not stated.
     then, a passing one tested again and written after shading. A pixel that
     fails an early test stays in its quad as a helper. The pipeline's sample
     mask applies before any test, and the `SampleMask` input and centroid are
-    the coverage before them. A primitive clipped to its guard band has its
+    the coverage before them; a device may give a stage asking for its tests
+    first what they leave of it. A primitive clipped to its guard band has its
     samples held to its viewport's rectangle, so a draw touches no pixel outside
-    it. Quads of several
-    primitives share a tile; every per-sample test, blend and write is made in
-    primitive order.
+    it. Quads of several primitives share a tile; every per-sample test, blend
+    and write is made in primitive order.
   - Derivatives are fine, taken per quad row and column. The level of detail,
     its rounding and the anisotropic footprint follow stated formulas; these,
     filter weights, transcendental precision and coverage patterns are the
@@ -2133,15 +2134,17 @@ lookup's protocol is read from Mesa's compiler. GP9.7.6's run on the Pi holds
 each to the TMU as far as decision 23 lets a run see it.
 
 **GP9.8 — drawing.** The V3D serves render pipelines and their passes through
-`lib/gpu`, each pass one frame its binner bins and its renderer renders. Its
-settled decisions:
+`lib/gpu`, each pass a frame its binner bins and its renderer renders, or a few.
+Its settled decisions:
 
-1. **A pass is one frame, rendered where its area lies.** The frame is its
-   targets' extent; its draws are binned once and rendered in order over the
-   supertiles its area meets, each tile loaded from every target the pass
-   keeps, drawn and stored whole. The tile buffer's form of each format it
-   renders holds the format's every value, so a tile's pixels outside the area
-   are stored as they were loaded.
+1. **A pass is one frame, rendered where its area lies**, but where its draws'
+   tests must be kept apart (decision 8). A frame is its targets' extent; its
+   draws are binned once and rendered in order over the supertiles its area
+   meets, each tile loaded from every target the pass keeps, drawn and stored
+   whole. The tile buffer's form of each format it renders holds the format's
+   every value, so a tile's pixels outside the area are stored as they were
+   loaded. Of a pass's several frames only the first clears, each after it
+   loading what the last stored, and only the last averages.
 2. **A program fetches its vertices.** An attribute is loaded through the TMU
    as a storage buffer's words are, from the element its lane names, held to
    the last its buffer holds whole: a lane past it loads from a line of zeros
@@ -2207,14 +2210,23 @@ settled decisions:
 8. **Depth and stencil are tested where the seam says.** A program that cannot
    change a sample's fate — no discard, no written depth, sample mask or
    coverage from alpha, no store — or that declares early tests leaves both to
-   the hardware, which makes them before it runs; so does one that only
-   narrows its coverage where the tests change nothing held. Any other writes
-   its depth to the tile buffer itself, its own or the rasteriser's, once its
-   coverage is final, which makes both tests then; so does one reading its
-   coverage as an input where a pixel holds four samples, since the tests
-   would narrow what it reads, and one writing no colour, as a fragment must
-   write something. One declaring early tests writes the tile buffer its
-   colours alone, or nothing, and discards them alone.
+   the hardware, which makes them before it runs; so does one that only narrows
+   its coverage where the tests change nothing held. Any other writes its depth
+   to the tile buffer itself, its own or the rasteriser's, once its coverage is
+   final, which makes both tests then; so does one reading its coverage as an
+   input where a pixel holds four samples, since the tests would narrow what it
+   reads, and one writing no colour, as a fragment must write something. One
+   declaring early tests writes the tile buffer its colours alone and discards
+   them alone; one with none to write gives the first target a pixel the
+   hardware masks whole. **What such a stage stores shows when its tests were
+   made**, and a Pi 4 does not always make them first: while depths a program
+   wrote are on their way, it runs the first five quads of a draw in a tile
+   before it tests them, their colours alone held to the tests after. Nothing
+   says it waits for those of the tile before. So a draw whose stage declares
+   early tests and tells when they were made, where any of them may drop or
+   write something, shares no frame with one whose program writes its depth: the
+   pass begins another, its depths settled and loaded again. A pass that does
+   not mix the two, as few do, stays one frame.
 9. **The early depth buffer hides only what the tests would drop.** It holds a
    bound on each quad's depths, the farthest of a frame going nearer or the
    nearest of one going farther, and drops ahead of shading what lies past it.
@@ -2318,15 +2330,16 @@ settled decisions:
     sources, logic operation, depth clamp or sampling per sample, which the
     4.2 lacks or Mesa makes by reading the tile buffer back.
 19. **The models are the software device's stages.** The GPU model reads the
-    lists and records from memory, runs vertex batches and fragment quads on
-    the QPU model, and covers, tests and blends with `lib/raster`, so a
-    picture it leaves is the software device's wherever both are exact. It
-    faults on a packet out of place, state a draw reads that no packet stated,
-    a vertex put otherwise than its viewport puts it, a tile buffer read or
-    stored holding what a tile before left there, one blending past the range
-    its clamp holds a fragment to, a tile loaded or stored
-    where no level lies, a frame whose early depth would cull what the test
-    passes, and memory reached past its use.
+    lists and records from memory, runs vertex batches and fragment quads on the
+    QPU model, and covers, tests and blends with `lib/raster`, so a picture it
+    leaves is the software device's wherever both are exact. Where a Pi 4 may
+    run a quad before it tests it, the model always does. It faults on a packet
+    out of place, state a draw reads that no packet stated, a vertex put
+    otherwise than its viewport puts it, a tile buffer read or stored holding
+    what a tile before left there, one blending past the range its clamp holds a
+    fragment to, a tile loaded or stored where no level lies, a frame whose
+    early depth would cull what the test passes, and memory reached past its
+    use.
 20. **What selection leaves twice, or for nothing, is not run.** Blocks a
     structured construct alone kept apart are joined; a write every path makes
     another over before it is read is dropped, and a copy of one value is read
@@ -2342,6 +2355,20 @@ settled decisions:
 What the drawing packets, the shader record, the VPM, the payload, the tile
 buffer's writes and the errata mean is read from Mesa's `v3dv` and `v3d`
 (MIT), and the binner's asking for memory from the GPL-2.0+ `v3d` driver.
+
+**GP9.12 — depth passes.** A fragment must write something of the tile, and a
+draw writing no colour writes its depth there (GP9.8 decision 8), so its program
+makes its tests. It neither uses the early depth buffer nor fills it: a depth
+pass hides nothing of the colour drawn over it, and shares no frame with a draw
+tested first. A stage tested first with no colour to write gives the first
+target a pixel the hardware masks whole, which a Pi 4 has shown to be harmless
+where there is no such target. This item gives that pixel to every draw of no
+colour that nothing tells when it was tested; one that stores, drops samples or
+has a depth of its own writes its depth as it does now. The GPU model counts
+the quads a depth pass spares the draws over it. `gpucheck` lays depths beside a
+target masked whole, then draws colour into it `Equal` to them and going their
+way, which asks a Pi 4 for the masked pixel beside a target too. GP9.11's
+measuring run times a scene with a depth pass and without.
 
 **GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
 dispatcher are queues of their own, and the driver keeps one busy at a time
@@ -3562,81 +3589,91 @@ Each needs sign-off before the item that depends on it; none is assumed.
     one drawn on both devices to the bit; and a program admitted that reads the
     tile leaves the same in memory and in every pixel it covers whatever lies
     beside them, though it is made to pass that on in each way there is.
-  - **GP9.8.3**: the GPU model breaches its own rule for each thing changed in
-    a frame the driver wrote: every packet of a draw's state left out in turn,
-    a shader record asking for what its draw or the VPM does not give, a
-    vertex put otherwise than its viewport puts it or by one of its two stages
-    alone, a fragment tested otherwise than its record says, a tile read or
-    stored stale or blended past its clamp's range, an early depth buffer that
-    hides what passes, an index read
-    past its buffer, and a list or a binner's memory with nothing past it to
-    fetch.
+  - **GP9.8.3**: the GPU model breaches its own rule for each thing changed in a
+    frame the driver wrote: every packet of a draw's state left out in turn, a
+    shader record asking for what its draw or the VPM does not give, a vertex
+    put otherwise than its viewport puts it or by one of its two stages alone, a
+    fragment tested otherwise than its record says, a tile read or stored stale
+    or blended past its clamp's range, an early depth buffer that hides what
+    passes, an index read past its buffer, and a list or a binner's memory with
+    nothing past it to fetch. A fragment program that writes nothing of the tile
+    is a fault.
   - **GP9.8.4**: `fuzz_pass` draws random scenes on the V3D over its model and
     on the software device — every topology, format, blend, depth and stencil
     state, passes over all, whole tiles or any part of a frame, indexed,
     instanced and from records, which run past their indices, and targets of
     every format blended past both ends of their range and back, an unsigned
-    float's from nought up — and leaves the
-    same of every target, with every domain and carve given back. For every
-    short list of every topology, what a record running past its indices is
-    given lacks only primitives of two corners past the end, and its list
-    holds its indices and then noughts, charged, in few blocks however many
-    lists, and gone by the next pass. Each stage reads its buffers, push
-    constants and textures; stages past their registers draw the same, what
-    the coordinate stage wrote cleaned before its frame is rendered; a
-    fragment's stores land once a covered pixel. A context keeps what its
-    passes need, charged as they are submitted, makes none of it twice, cuts
-    it only once 128 passes have long needed less and no work waits charged
-    against it, and gives it back whole; a binner short of memory is given
-    more, which the next pass starts with, one asking of every pass grows its
-    context's memory no further than what passes need, and one the kernel or
-    the limit refuses loses its own context, the GPU reset. A pipeline's three
+    float's from nought up — and leaves the same of every target, with every
+    domain and carve given back. For every short list of every topology, what a
+    record running past its indices is given lacks only primitives of two
+    corners past the end, and its list holds its indices and then noughts,
+    charged, in few blocks however many lists, and gone by the next pass. Each
+    stage reads its buffers, push constants and textures; stages past their
+    registers draw the same, what the coordinate stage wrote cleaned before its
+    frame is rendered; a fragment's stores land once a covered pixel, and a
+    stage asking for its tests first, with a colour to write or none, stores
+    nothing of what hides it, whichever of a pass's draws hid it. A pass begins
+    a frame exactly where its draws' tests must be kept apart. A context keeps
+    what its passes need, charged as they are submitted, makes none of it twice,
+    cuts it only once 128 passes have long needed less and no work waits charged
+    against it, and gives it back whole; a binner short of memory is given more,
+    which the next pass starts with, one asking of every pass grows its
+    context's memory no further than what passes need, and one the kernel or the
+    limit refuses loses its own context, the GPU reset. A pipeline's three
     programs are one worker's, charged with its scratch.
   - **GP9.8.5**: a pass over part of a four-sample frame clears and averages
     that part alone, whatever a pass before it left unaveraged round it, and
     one over all of it does both in its one frame; `gpucheck`'s families
     needing four samples run on the V3D's model.
-  - `gpucheck`'s render work asks the same of any device, and its **wide**
-    part what only pictures of many tiles and thousands of cells do: depths
-    tested both ways, a record's last index and a triangle's last corner read
-    past their buffers, and another's indices up to the end of theirs, a
-    page's end, a clear and cells over part of a frame, four samples averaged
-    over part of one, and three targets of unlike formats written past their
-    ranges, then by points whose indices run past theirs. It names every part
-    of its work that differs, and for a picture how many texels and where, so
-    one run on a board says all it found. The software device's pictures are
-    held to Vulkan's rules painted apart from it, and lavapipe through Venus
-    leaves the same. On the V3D's model the wide part runs the binner out of
-    memory and uses the early depth buffer. Its **small** parts ask what the
-    rest does not: a target of every format a device states and a depth of each,
-    of one sample and of four, each sample of a pixel read apart, cleared over
-    all and part, kept, masked, averaged, and blended past both ends of their
-    range and back; and what a fragment stage does beside writing a colour —
-    discards before and after its tests, a depth and a coverage of its own,
-    coverage from alpha and read, a point's place, varyings with perspective
-    and without, facings, and depths offset — each alone and beside a target it
-    blends into. A test tells each way those rules might be misread from them.
-    A driver at fault in what a Pi run once found, and a V3D model doing
-    otherwise than the driver believes in how a tile is read, written, clamped,
-    masked and shared, a point placed, a varying interpolated, a face told or a
-    depth offset, are each said by name.
+  - `gpucheck`'s render work asks the same of any device, and its **wide** part
+    what only pictures of many tiles and thousands of cells do: depths tested
+    both ways, a record's last index and a triangle's last corner read past
+    their buffers, and another's indices up to the end of theirs, a page's end,
+    a clear and cells over part of a frame, four samples averaged over part of
+    one, and three targets of unlike formats written past their ranges, then by
+    points whose indices run past theirs. It names every part of its work that
+    differs, and for a picture how many texels and where, so one run on a board
+    says all it found. The software device's pictures are held to Vulkan's rules
+    painted apart from it, and lavapipe through Venus leaves the same. On the
+    V3D's model the wide part runs the binner out of memory and uses the early
+    depth buffer. Its **small** parts ask what the rest does not: a target of
+    every format a device states and a depth of each, of one sample and of four,
+    each sample of a pixel read apart, cleared over all and part, kept, masked,
+    averaged, and blended past both ends of their range and back; and what a
+    fragment stage does beside writing a colour — discards before and after its
+    tests, a depth and a coverage of its own, coverage from alpha and read, a
+    point's place, varyings with perspective and without, facings, and depths
+    offset — each alone and beside a target it blends into; and what a stage
+    asking for its tests first stores, whatever hides it: a depth loaded, one
+    drawn just before it by a program writing none itself or by one writing its
+    own, its own draw's, or a stencil, over whole quads, parts of them or some
+    of four samples, and beside no colour. A test tells each way those rules
+    might be misread from them, a Pi 4's five quads run too soon among them.
+    Each part draws in a context of its own, so one a device refuses, or loses
+    its context to, is named beside what every other left. A driver at fault in
+    what a Pi run once found, and a V3D model doing otherwise than the driver
+    believes in how a tile is read, written, clamped, masked and shared, a point
+    placed, a varying interpolated, a face told or a depth offset, are each said
+    by name.
   - **GP9.8.6**: on a Pi 4 the whole of `gpucheck` agrees with the software
     device but for what the V3D states nothing of, and so confirms what the
     models read of the drawing hardware: the packets and records, both vertex
     stages' VPM, a varying's order and interpolation, a point's, the tile
     buffer's formats, clears, clamps, blends, reads and four samples, depth
-    early, late, written and offset, indices of either width up to a page's
-    end, and the binner's asking for memory and what it reports left. Its pictures
-    ask every setting the driver writes for a draw and every lookup and
-    instruction its compiler emits for one: each comparison, stencil operation,
-    clear, blend factor, offset and its bound, viewport and culling, primitive
-    and line width, triangles cut behind the eye and at either end of the
-    depths, targets 4096 texels long, vertex format, 64 components between
-    stages, spills, fragment stores, tiles joined into supertiles, every level
-    of a chain as a target, and each wrap, border, dimension, offset, gather,
-    bias, clamp, gradient, anisotropic footprint and comparison of a sampler.
-    Host tests hold every picture to Vulkan's rules worked out apart from it,
-    and each way those rules might be misread to being told by one.
+    early, late, written and offset, indices of either width up to a page's end,
+    and the binner's asking for memory and what it reports left. Its pictures
+    ask every setting the driver writes for a draw, but a target masked whole
+    under a stage tested first (GP9.12), and every lookup and instruction its
+    compiler emits for one: each comparison, stencil operation, clear, blend
+    factor, offset and its bound, viewport and culling, primitive and line
+    width, triangles cut behind the eye and at either end of the depths, targets
+    4096 texels long, vertex format, 64 components between stages, spills,
+    fragment stores, hidden each way a stage tested first may be, tiles joined
+    into supertiles, every level of a chain as a target, and each wrap, border,
+    dimension, offset, gather, bias, clamp, gradient, anisotropic footprint and
+    comparison of a sampler. Host tests hold every picture to Vulkan's rules
+    worked out apart from it, and each way those rules might be misread to being
+    told by one.
   - **GP9.2**: the software device's tests and `fuzz_shader` run every module
     through `lib/shaderir`; its own tests hold the front end — an edge's swap
     left one parallel move, a switch's cases sorted, the workgroup's id

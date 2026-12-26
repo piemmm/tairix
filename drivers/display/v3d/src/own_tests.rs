@@ -8,7 +8,7 @@ use super::*;
 use crate::backend::tests::{backend, CORE};
 use crate::gpu_model::Model;
 use crate::image::tests::placed_view;
-use crate::program::{FragmentSetting, PREFETCH_BYTES};
+use crate::program::{FragmentSetting, Pixel, PREFETCH_BYTES};
 
 fn own() -> (Model, OwnPrograms) {
     let model = Model::new();
@@ -79,6 +79,7 @@ fn a_pipeline_of_no_fragment_stage_runs_one_writing_nothing() {
     for (multisample, alpha_to_coverage) in [(false, false), (true, false), (true, true)] {
         let setting = Setting::Fragment(FragmentSetting {
             targets: [None; 4],
+            spare: Pixel::Words(1),
             multisample,
             points: false,
             alpha_to_coverage,

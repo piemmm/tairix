@@ -65,19 +65,22 @@ pub(super) fn form(
         || setting.alpha_to_coverage
         || any(shader, |block| block.term == Term::Kill);
     // Whatever changes which samples its tests write, or what a failing one
-    // leaves behind, is settled before they are made; and a fragment must
-    // write something of the tile.
-    let settles = own
-        || (narrows && setting.tests_write)
-        || (setting.multisample && reads(Fixed::SampleMask))
-        || !setting.writes_colour()
+    // leaves behind, tells which came first.
+    let tells = (narrows && setting.tests_write)
         || any(shader, |block| {
             block.insts.iter().any(|inst| stores(shader, inst))
         });
-    let tests = if early || !settles {
-        Tests::Early
-    } else {
+    let tests = if early && tells {
+        Tests::First
+    } else if tells
+        || own
+        || (setting.multisample && reads(Fixed::SampleMask))
+        // A fragment must write something of the tile.
+        || !setting.writes_colour()
+    {
         Tests::Late { own }
+    } else {
+        Tests::Early
     };
     Ok(FragmentForm {
         varyings,

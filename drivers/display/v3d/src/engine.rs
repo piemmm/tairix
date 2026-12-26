@@ -35,7 +35,7 @@ use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
 use tairix_dma_barrier::{dma_rmb, dma_wmb};
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Counts, Job, JobCommand, Loss, PassTarget, Sets, Upkeep};
+use tairix_gpu::{Counts, Job, JobCommand, Loss, Sets, Upkeep};
 use tairix_shaders::texels::Move;
 
 use crate::backend::{Core, Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
@@ -47,7 +47,7 @@ use crate::kept::TileMemory;
 use crate::lists::Span;
 use crate::moves::Moves;
 use crate::own::OwnPrograms;
-use crate::pass::{resolve_bytes, Pass, Room, Step, Written};
+use crate::pass::{resolve_bytes, Pass, PassFrame, Room, Step, Written};
 use crate::pipeline::V3dCompute;
 use crate::platform::{Carve, Platform, Refused, Windows};
 use crate::regs;
@@ -175,6 +175,8 @@ struct Cursor {
     command: usize,
     /// A pass's step.
     step: usize,
+    /// The draws of the pass the frames of its step have drawn.
+    drawn: usize,
     /// A copy's span, or an image transfer's region or clear's level.
     span: usize,
     /// Bytes of the command, or of its span, already moved; or the pieces of
@@ -228,9 +230,8 @@ enum Work<'a, P: Platform> {
     Frame(TransferFrame),
     /// A compute job: its configuration, the first word starting it.
     Dispatch([u32; 7]),
-    /// A pass's frame: the pass's own, or the one averaging a target's
-    /// samples.
-    Pass(Pass<'a, P>, Option<PassTarget<'a, V3d<P>>>),
+    /// A pass's frame.
+    Pass(Pass<'a, P>, PassFrame<'a, P>),
 }
 
 /// How a job failed.
@@ -843,9 +844,9 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
                 let tiles = arena_tiles(own.arena.address()).ok_or(lost)?;
                 kick_binning(windows, tiles, lists.bin)
             }
-            Work::Pass(pass, resolved) => {
+            Work::Pass(pass, frame) => {
                 let (written, tiles) = framed(
-                    (&pass, resolved.as_ref()),
+                    (&pass, &frame),
                     (&self.shared.platform, own, programs),
                     &running.job,
                     &mut self.buffers,
@@ -928,19 +929,18 @@ impl<P: Platform> Running<P> {
     }
 }
 
-/// Write the frame of `pass`, its own or the one averaging the samples of
-/// `resolved`, into the memory `job`'s context keeps for its passes, fitted to
-/// it: the frame, and where its tiles are binned.
+/// Write `frame` of `pass` into the memory `job`'s context keeps for its
+/// passes, fitted to it: the frame, and where its tiles are binned.
 fn framed<P: Platform>(
-    (pass, resolved): (&Pass<'_, P>, Option<&PassTarget<'_, V3d<P>>>),
+    (pass, frame): (&Pass<'_, P>, &PassFrame<'_, P>),
     (platform, own, programs): (&P, &Own<P>, &OwnPrograms),
     job: &Job<V3d<P>>,
     buffers: &mut [[u8; WRITER_BYTES]; 2],
 ) -> Result<(Written, TileMemory), Loss> {
     let resolve = programs.resolve();
-    let bytes = match resolved {
-        None => pass.draw_bytes(),
-        Some(_) => resolve_bytes(resolve),
+    let bytes = match frame {
+        PassFrame::Draw(part) => pass.draw_bytes(part),
+        PassFrame::Resolve(_) => resolve_bytes(resolve),
     };
     let tiling = pass.tiling();
     let kept = (platform, &own.domain);
@@ -956,9 +956,11 @@ fn framed<P: Platform>(
         make_list: &mut |list| lists.make(&list),
         lost: &job.context().lost,
     };
-    let written = match resolved {
-        None => pass.write(room)?,
-        Some(target) => pass.write_resolve(target, (resolve, own.programs.address()), room)?,
+    let written = match frame {
+        PassFrame::Draw(part) => pass.write(part, room)?,
+        PassFrame::Resolve(target) => {
+            pass.write_resolve(target, (resolve, own.programs.address()), room)?
+        }
     };
     Ok((written, tiles))
 }
@@ -1230,21 +1232,24 @@ fn passed<'a, P: Platform>(
     job_batches: u64,
 ) -> Result<Option<Work<'a, P>>, Loss> {
     let staged = arena_address(own.arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
-    while let Some(step) = pass.step(cursor.step, staged) {
+    while let Some(step) = pass.step(cursor.step, cursor.drawn, staged) {
         if let Step::Clear(transfer) = &step {
             if let Some(work) = moved(transfer, cursor, (own, moves), job_batches)? {
                 return Ok(Some(work));
             }
         }
+        let (next, drawn) = match &step {
+            Step::Frame(PassFrame::Draw(part)) if !part.last => (cursor.step, part.draws.end),
+            _ => (cursor.step + 1, 0),
+        };
         *cursor = Cursor {
             command: cursor.command,
-            step: cursor.step + 1,
+            step: next,
+            drawn,
             ..Cursor::default()
         };
-        match step {
-            Step::Clear(_) => {}
-            Step::Draw => return Ok(Some(Work::Pass(pass, None))),
-            Step::Resolve(target) => return Ok(Some(Work::Pass(pass, Some(target)))),
+        if let Step::Frame(frame) = step {
+            return Ok(Some(Work::Pass(pass, frame)));
         }
     }
     Ok(None)

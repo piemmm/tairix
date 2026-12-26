@@ -22,8 +22,8 @@ use tairix_spirv::{
 
 use super::picture::{Picture, Subject};
 use super::{
-    attached, draw, filled, from_instance, plane, rect, square, Fixed, Held, Instance, Programs,
-    Shades, Target, ONE_SAMPLE, SQUARE,
+    attached, corners, draw, filled, from_instance, plane, rect, square, Fixed, Held, Instance,
+    Programs, Shades, Target, ONE_SAMPLE, SQUARE,
 };
 use crate::images::{bound_in_order, global_id, read_back, resource, words_buffer, CHANNELS};
 use crate::{buffer, bytes_of, compute_pipeline, family, in_binding_order, submit};
@@ -222,31 +222,29 @@ pub(super) type Of = (Format, Target);
 
 /// What the small pictures are drawn with, in one context.
 pub(super) struct Work<'a> {
-    device: &'a Device,
+    pub(super) device: &'a Device,
     pub(super) context: &'a Context,
     programs: Programs,
-    corners: &'a Buffer,
+    pub(super) corners: Held,
     /// The host-visible memory type and the family reading back.
-    reach: (u32, u32),
+    pub(super) reach: (u32, u32),
     /// The family drawing, and one that computes where any does.
-    graphics: u32,
+    pub(super) graphics: u32,
     compute: Option<u32>,
 }
 
 impl<'a> Work<'a> {
-    /// `device`'s work in `context`, reached as `queues` says and its places'
-    /// corners in `corners`.
+    /// `device`'s work in `context`, reached as `queues` says.
     pub(super) fn new(
         device: &'a Device,
         context: &'a Context,
         (near, transfer, graphics): (u32, u32, u32),
-        corners: &'a Buffer,
     ) -> Result<Self, Error> {
         Ok(Self {
             device,
             context,
             programs: Programs::new(context, VIEWED)?,
-            corners,
+            corners: corners(context, near)?,
             reach: (near, transfer),
             graphics,
             compute: family(device, QueueCapabilities::COMPUTE).ok(),
@@ -378,7 +376,7 @@ impl<'a> Work<'a> {
     /// The vertex buffers a draw of the unit square's corners by `instances`
     /// binds.
     pub(super) fn bound<'b>(&'b self, instances: &'b Held) -> [(&'b Buffer, u64); 2] {
-        from_instance((self.corners, instances), 0)
+        from_instance((&self.corners.1, instances), 0)
     }
 
     /// [`Self::lay`] of whole squares, each drawn [`PLAINLY`].

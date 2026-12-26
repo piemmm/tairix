@@ -786,16 +786,15 @@ impl Scene {
 
 /// What each scene leaves, of those whose colour's format the device states the
 /// uses of.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     let sloped = module(work.context, vertex(VIEWED, true))?;
     let stage = painting(work.context, (Component::Float, 1))?;
-    let mut left = Vec::new();
     for scene in scenes() {
         if scene.stated(work) {
             left.extend(scene.left(work, (&sloped, &stage))?);
         }
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -13,13 +13,14 @@
 //! point and line centred on a row of pixels, its depths far apart and its
 //! tags integers. An unsigned normalised target is given nought and one
 //! alone, the only values every device converts to it alike, and the samples
-//! averaged into a float, whose sums of these are exact. Before the last draw,
-//! the same is asked of pictures many tiles across (`wide`), of a target and a
-//! depth of every format the device states (`targets`), of every level of a
-//! chain drawn into (`levels`), of what else a fragment stage does (`stages`),
-//! of what a draw goes through beside its programs (`states`), of each shape
-//! its corners make (`shapes`), of what its programs are given and keep
-//! (`programs`), and of what they sample (`samples`).
+//! averaged into a float, whose sums of these are exact. The same is then
+//! asked, each part in a context of its own, of pictures many tiles across
+//! (`wide`), of a target and a depth of every format the device states
+//! (`targets`), of what else a fragment stage does (`stages`), of what a draw
+//! goes through beside its programs (`states`), of each shape its corners make
+//! (`shapes`), of what its programs are given and keep (`programs`), of every
+//! level of a chain drawn into (`levels`), of what fragments sample
+//! (`samples`), and of what they store (`stores`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -41,7 +42,9 @@ use tairix_spirv::enumerant::{
 use tairix_spirv::{Admitted, Arg, BuildError, Builder, Component, Function, Id, Op, Version};
 
 use super::images::{packed, placed, read_back, whole_view};
-use super::{buffer, bytes_of, family, family_where, states_uses, submit, Rendered};
+use super::{
+    buffer, bytes_of, family, family_where, states_uses, submit, Picture, Refusal, Rendered,
+};
 
 mod levels;
 pub(crate) mod picture;
@@ -53,6 +56,7 @@ mod shapes;
 mod small;
 mod stages;
 mod states;
+mod stores;
 mod targets;
 pub(crate) mod wide;
 
@@ -866,20 +870,25 @@ fn begun(
     Ok((memory, buffer))
 }
 
+/// The unit square's corners, in memory of type `near`.
+fn corners(context: &Context, near: u32) -> Result<Held, Error> {
+    let corners: Vec<u32> = CORNERS
+        .iter()
+        .flatten()
+        .map(|axis| axis.to_bits())
+        .collect();
+    filled(context, near, (&bytes_of(&corners), BufferUsage::VERTEX))
+}
+
 impl Sources {
     fn new(context: &Context, near: u32) -> Result<Self, Error> {
-        let corners: Vec<u32> = CORNERS
-            .iter()
-            .flatten()
-            .map(|axis| axis.to_bits())
-            .collect();
         let instances: Vec<u32> = INSTANCES.iter().flat_map(Instance::words).collect();
         let restarted: Vec<u8> = RESTARTED
             .iter()
             .flat_map(|index| index.to_le_bytes())
             .collect();
         Ok(Self {
-            corners: filled(context, near, (&bytes_of(&corners), BufferUsage::VERTEX))?,
+            corners: corners(context, near)?,
             instances: filled(context, near, (&bytes_of(&instances), BufferUsage::VERTEX))?,
             restarted: filled(context, near, (&restarted, BufferUsage::INDEX))?,
             records: filled(context, near, (&bytes_of(&RECORDS), BufferUsage::INDIRECT))?,
@@ -1032,6 +1041,51 @@ pub(crate) fn named() -> impl Iterator<Item = &'static str> {
         .chain(programs::PICTURES)
         .chain(levels::PICTURES)
         .chain(samples::PICTURES)
+        .chain(stores::PICTURES)
+}
+
+/// A part of the pictures: what it is called, and what draws it, adding each to
+/// those it is given as it is made.
+type Part = (
+    &'static str,
+    fn(&small::Work<'_>, &mut Vec<Picture>) -> Result<(), Error>,
+);
+
+/// Each part, in the order the work draws them.
+const PARTS: [Part; 9] = [
+    ("the wide pictures", wide::pictures),
+    ("the targets' pictures", targets::pictures),
+    ("the stages' pictures", stages::pictures),
+    ("the states' pictures", states::pictures),
+    ("the shapes' pictures", shapes::pictures),
+    ("the programs' pictures", programs::pictures),
+    ("the levels' pictures", levels::pictures),
+    ("the samples' pictures", samples::pictures),
+    ("the stores' pictures", stores::pictures),
+];
+
+/// The pictures `parts` leave on `device`, reached as `queues` says, and each
+/// part it refused: each drawn in a context of its own, so one lost to a part
+/// takes no other with it, nor what that part had left.
+fn drawn_apart(
+    device: &Device,
+    queues: (u32, u32, u32),
+    parts: &[Part],
+) -> (Vec<Picture>, Vec<Refusal>) {
+    let (mut left, mut refused) = (Vec::new(), Vec::new());
+    for &(step, draw) in parts {
+        let drawn = device
+            .create_context(&ContextDesc::default())
+            .and_then(|context| draw(&small::Work::new(device, &context, queues)?, &mut left));
+        if let Err(why) = drawn {
+            refused.push(Refusal {
+                step,
+                family: None,
+                why,
+            });
+        }
+    }
+    (left, refused)
 }
 
 /// What the render work leaves on `device`, through host-visible memory of
@@ -1058,21 +1112,14 @@ pub(crate) fn work(device: &Device, near: u32) -> Result<Option<Rendered>, Error
     } else {
         None
     };
-    let mut pictures = wide::work(device, &context, queues, &sources.corners.1)?;
-    let small = small::Work::new(device, &context, queues, &sources.corners.1)?;
-    pictures.extend(targets::pictures(&small)?);
-    pictures.extend(stages::pictures(&small)?);
-    pictures.extend(states::pictures(&small)?);
-    pictures.extend(shapes::pictures(&small)?);
-    pictures.extend(programs::pictures(&small)?);
-    pictures.extend(levels::pictures(&small)?);
-    pictures.extend(samples::pictures(&small)?);
-    // Last, since a device stating no first instances loses the context.
+    // Last in its context, which a device stating no first instances loses.
     let first_instance = first_instance(&context, queues, &programs, &sources)?;
+    let (pictures, refused) = drawn_apart(device, queues, &PARTS);
     Ok(Some(Rendered {
         passes,
         resolved,
         pictures,
+        refused,
         first_instance,
         states_first_instance: info
             .features
@@ -1479,3 +1526,7 @@ fn first_instance(
     )
     .map(Ok)
 }
+
+#[cfg(test)]
+#[path = "render_tests.rs"]
+mod tests;

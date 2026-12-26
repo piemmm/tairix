@@ -580,7 +580,7 @@ impl Stages<'_> {
 }
 
 /// What each stage leaves, as the device states it draws them.
-pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
+pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), Error> {
     let stages = Stages {
         work,
         instances: work.hold((0..INSTANCES).map(staged))?,
@@ -590,7 +590,6 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
         ],
     };
     let reading = work.reading(Component::Float)?;
-    let mut left = Vec::new();
     for samples in work.counts() {
         let depth = if samples > 1 {
             FormatFeatures::DEPTH_STENCIL.with(FormatFeatures::MULTISAMPLED)
@@ -618,7 +617,7 @@ pub(super) fn pictures(work: &Work<'_>) -> Result<Vec<Picture>, Error> {
         }
         left.extend(stages.measured(false)?);
     }
-    Ok(left)
+    Ok(())
 }
 
 #[cfg(test)]

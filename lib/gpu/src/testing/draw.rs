@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_abi::time::Duration64;
-use tairix_spirv::{Admitted, Stages};
+use tairix_spirv::enumerant::ExecutionMode;
+use tairix_spirv::{Admitted, Arg, EncodeError, Encoder, Module, Op, Stages, Value};
 
 use super::compute::{
     entry, filled, holding, submitted, words_bytes, Bindings, Given, Held, SoftwareGpu,
@@ -129,6 +130,33 @@ pub struct Pictures {
     pub stencil: Vec<u8>,
     /// What each draw's descriptors hold, draw by draw of every pass.
     pub held: Vec<Vec<Vec<Held>>>,
+}
+
+/// `module`, whose one entry point is a fragment stage's, asking besides that
+/// its fragments be tested before it runs, which no WGSL says.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for a module of no entry point, or too large once it
+/// asks.
+pub fn tested_first(module: &Module) -> Result<Vec<u8>, Error> {
+    let refused = |_: EncodeError| Error::Malformed;
+    let mut encoder = Encoder::rewriting(module).map_err(refused)?;
+    let mut asked = false;
+    for instruction in module.instructions() {
+        encoder.copy(module, instruction).map_err(refused)?;
+        if instruction.op() == Op::ENTRY_POINT {
+            let entry = module.operands(instruction).get(1);
+            let Some(Value::Id(entry)) = entry.map(|operand| module.value(operand)) else {
+                return Err(Error::Malformed);
+            };
+            let first = Arg::Word(ExecutionMode::EARLY_FRAGMENT_TESTS.0);
+            let asks = [Arg::Id(entry), first];
+            encoder.emit(Op::EXECUTION_MODE, &asks).map_err(refused)?;
+            asked = true;
+        }
+    }
+    asked.then(|| encoder.finish()).ok_or(Error::Malformed)
 }
 
 /// A plane read back: its buffer, held while the copy into it may run, its

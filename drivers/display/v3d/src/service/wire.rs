@@ -85,8 +85,9 @@ const READS_CENTRE_W: u8 = 1 << 1;
 const READS_QUADS: u8 = 1 << 2;
 
 /// Each time a fragment is tested, by its code in a form.
-const TESTS: [Tests; 3] = [
+const TESTS: [Tests; 4] = [
     Tests::Early,
+    Tests::First,
     Tests::Late { own: false },
     Tests::Late { own: true },
 ];
@@ -342,6 +343,7 @@ pub(super) fn put_setting(w: &mut Writer<Refusable>, setting: &Setting) {
         }
         Setting::Fragment(FragmentSetting {
             targets,
+            spare,
             multisample,
             points,
             alpha_to_coverage,
@@ -355,6 +357,7 @@ pub(super) fn put_setting(w: &mut Writer<Refusable>, setting: &Setting) {
             for pixel in targets {
                 put_pixel(w, *pixel);
             }
+            put_pixel(w, Some(*spare));
         }
     }
 }
@@ -454,8 +457,12 @@ pub(super) fn take_setting(r: &mut Reader<'_>) -> Result<Setting, Untaken> {
             for pixel in &mut targets {
                 *pixel = take_pixel(r)?;
             }
+            let spare = take_pixel(r)?
+                .filter(|pixel| !matches!(pixel, Pixel::Blended(_)))
+                .ok_or(WireError::Malformed)?;
             Setting::Fragment(FragmentSetting {
                 targets,
+                spare,
                 multisample: how & FRAGMENT_MULTISAMPLE != 0,
                 points: how & FRAGMENT_POINTS != 0,
                 alpha_to_coverage: how & FRAGMENT_ALPHA_TO_COVERAGE != 0,
