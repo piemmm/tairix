@@ -95,9 +95,11 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.8.6 | The Pi 4 run: `gpucheck`'s render work, small and wide, and fragment corpus on a Pi 4, and the model's reading of the drawing hardware the run confirms | done |
 | GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | done |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a word or the tile holds read by the operation wanting it, not unpacked first by one of its own | done |
-| GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | blocked: needs a run on a Pi 4 |
-| GP9.11 | Jobs side by side: a submission's next frame written and binned while the last one renders, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt, and the GPU model finding a wrong overlap whatever order it runs in; built only where a Pi 4's timings say it pays | planned |
-| GP9.13 | Vectors in one access: the words of a load or store that lie together, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within; built only where a Pi 4's timings say it pays | planned |
+| GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | done |
+| GP9.11 | Jobs side by side: the next frame written and binned while the one before it renders, within a submission and from its context's next, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt as a frame is written, and the GPU model finding a wrong overlap whatever order it runs in | planned |
+| GP9.13 | Vectors in one access: the words of a load or store that lie together in one 16-byte block, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within | planned |
+| GP9.14 | The clocks a working GPU needs: the core clock, which the display's driver keeps at what the screen takes, held up while the GPU has work and let go as it rests; built only where a Pi 4's timings say it pays | planned |
+| GP9.15 | Whole pictures copied by the units made for it: out to a buffer by the tile buffer, in to an image by the texture formatting unit, the dispatch that moves a texel a lane keeping every other region and format | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -2461,12 +2463,16 @@ settled decisions:
 
 **GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
 dispatcher are queues of their own, and the driver keeps one busy at a time
-(GP9.5 decision 8). This item writes and bins a submission's next frame while
-the frame before it renders. What it holds to:
+(GP9.5 decision 8). This item writes and bins a frame while the one before it
+renders: the next of its submission and, past a submission's last, the first of
+its context's next. What it holds to:
 
 1. **Only one context's work is on the GPU.** The MMU walks one table, so
    nothing of another context's starts until the GPU is idle and its caches
    are cleaned. A reset stops every queue and loses that one context alone.
+   `lib/gpu` hands over a second job only of the context running, and only
+   while no other context's is ready; the swapchain holds a second image, as
+   with one no frame is queued behind another.
 2. **Independence is proved, never assumed.** A command sees everything the
    commands before it wrote, and the seam has no barrier to say less. A frame
    is written and binned early only where its records, its indices, its
@@ -2482,60 +2488,53 @@ the frame before it renders. What it holds to:
    sets, each charged as GP9.8 decision 13 charges the one. Letting a carve of
    the current domain go stops a running GPU's traffic (GP9.6 decision 12), so
    what a set outgrows goes only once the GPU is idle.
-4. **Nothing starts beside a program that writes through the TMU.** Every
-   start invalidates the L2T, which may drop what that program stored or
-   spilled before it is cleaned. A frame whose draws store or spill renders
-   alone.
+4. **A start loses nothing a running program wrote.** It flushes the L2T, which
+   writes every dirty line back before it drops it; what the TMU's combiner
+   still holds reaches the L2T after. So a frame whose draws store or spill
+   overlaps like any other, barred by what it shares alone. What ends work lets
+   the combiner go before its clean, or the last words written stay behind.
 5. **Each queue is answered by its own interrupt**, two in one read among
    them, and an ask for memory is the binner's. The clock works while any
    queue does. A hang report names what each queue ran, its counters zeroed
    only on an idle GPU.
-6. **A submission still ends on an idle GPU**, its one deadline covering all
-   its frames, so memory let go, a switch and a context's end wait no longer
-   than they do without it. A frame that cannot be written while another
-   renders loses its context once that rendering has ended or been reset.
-7. **The GPU model finds a wrong overlap whatever order it runs in.** A test
+6. **The writer attends to the GPU.** One thread writes the lists and answers
+   the interrupt, and a frame of 1,800 draws takes it 12 ms, so it looks at the
+   GPU between draws: a queue that ends meanwhile is given its next work then,
+   not when the list is done.
+7. **A submission ends as its own last frame has rendered**, whatever of the
+   next is binned, and its deadline counts from when the frame before it left
+   the GPU. Memory let go, a switch and a context's end want an idle GPU, so
+   while one waits no submission starts beside the last. A frame that cannot be
+   written while another renders loses its context once that rendering has
+   ended or been reset.
+8. **The GPU model finds a wrong overlap whatever order it runs in.** A test
    picks which queue runs next. The model records the lines each piece of work
    reads and writes, and a breach is two alive together, or the CPU and one,
-   reaching a line either writes; the L2T invalidated under work that writes
-   through it; or a context switched under any. Each queue's threads have
-   indices of their own, so frames sharing a pipeline's scratch are no breach.
-   Passes drawn back to back leave the software device's pictures in every
-   order, and a count shows that frames did overlap.
+   reaching a line either writes, or a context switched under any. Each queue's
+   threads have indices of their own, so frames sharing a pipeline's scratch
+   are no breach. Passes drawn back to back leave the software device's
+   pictures in every order, and a count shows that frames did overlap.
 
-**Measured first**, on a Pi 4 whose drawing GP9.8.6 has confirmed: the engine
-times each frame's writing, its binning, its rendering and the GPU's idling
-between them, over WinterSun's 3D frame (GP7) and three stated scenes — many
-small triangles, few large ones, and the two in balance — each also with a depth
-pass before its colour, to say what one costs and spares. An overlap saves at
-most the lesser of a rendering and the binning after it, and the idling while
-a frame is written. Pairs within a submission and pairs across two are counted
-apart, as they say which step pays, and a step saving under a tenth of
-WinterSun's frame is not built. The run also starts a binning beside a
-rendering, to show that both run at once and what each costs the other, and
-reads a dispatch's writes back after an invalidation in place of their clean,
-which settles decision 4.
+**Why across submissions.** Timed on a Pi 4 over 1280×720 scenes, two
+submissions at a time, each way against the same work one queue at a time. The
+game's frame (GP7's: 1,809 draws, 163,000 triangles) takes 22 % less time with
+the next submission binned beside the last one's rendering, and no less with
+overlap kept inside a submission. Many small triangles take 19 to 25 % less, a
+few large ones nothing, being all rendering. Writing a frame ahead without
+binning it spares nothing. A binning and a rendering each run slower beside the
+other, sharing the QPUs, and still end sooner; the pictures were alike however
+they overlapped.
 
-**What may follow**, each step held to the same measure:
-
-- **The context's next submission**, binned while its last renders: what a
-  game drawing one heavy pass a frame needs. `lib/gpu` hands over a second job
-  only of the context running, and only while no other context's is ready, and
-  the swapchain holds a second image, as with one no frame is queued behind
-  another.
-- **A dispatch beside a frame**, once decision 4 is settled, each dispatch
-  writing a stream of its own as each draw does.
-
-The texture formatting unit is driven by nothing, so nothing of it overlaps.
+**What may follow**, held to the same measure: a dispatch beside a frame, each
+dispatch writing a stream of its own as each draw does.
 
 **The Pi run shows** `gpucheck` agreeing with the software device with frames
-overlapped, a submission of several heavy passes back to back among its work;
-no reset, and no fault in the kernel's record; and each scene timed with the
-overlap and without it, WinterSun's frame the faster and none the slower.
-
-That the queues run at once, that a thread's index is its own whichever queue
-started it, and that binning and rendering share the VPM in halves is read
-from the GPL-2.0+ `v3d` driver and Mesa's `v3dv` (MIT), and is unconfirmed
+overlapped, submissions of several heavy passes back to back among its work and
+stages that spill beside each other; no reset, and no fault in the kernel's
+record; and each scene timed with the overlap and without it, the game's frame
+the faster and none the slower. That a thread's index is its own whichever
+queue started it, and that binning and rendering share the VPM in halves, is
+read from the GPL-2.0+ `v3d` driver and Mesa's `v3dv` (MIT), and is unconfirmed
 until that run.
 
 **GP9.13 — vectors in one access.** The TMU moves up to four words of a lane in
@@ -2547,11 +2546,52 @@ four would do, and four halves are four where two would. Its settled decisions:
    together are one access where every lane's lie whole within its buffer. Where
    a lane's run past its end, which a branch tells, they are taken one by one,
    so each still reads or writes what lies within, as the software device does.
-2. **Two halves are a word** where the compiler knows their offset a multiple of
+2. **A run ends within one 16-byte block.** A vector access wraps at a 16-byte
+   boundary (Mesa's vectorizer states it), so words are joined only where the
+   compiler knows, from their pointer's steps, that they lie in one block. On a
+   Pi 4 words joined without that rule drew the game's vertices elsewhere. The
+   GPU model wraps as the hardware does.
+3. **Two halves are a word** where the compiler knows their offset a multiple of
    four, from its pointer's steps.
-3. **Measured first**, on a Pi 4: matrix products over a uniform buffer, a
-   kernel of 16-bit vectors, and WinterSun's vertex stages (GP7). A gain under a
-   tenth on all three is not built.
+
+On a Pi 4 matrix products over a uniform buffer take 37 % less time so, a kernel
+of 16-bit vectors 23 %, and frames of small triangles, whose vertices read their
+attributes so, 10 to 13 %. `gpucheck` gains work that joins words at every place
+in a block, and vertex and fragment stages that spill, which none of its
+programs do.
+
+**GP9.14 — the clocks a working GPU needs.** The V3D runs at 500 MHz while it
+works, and reaches memory over a bus nobody holds up for it. The display
+engine's driver keeps the core clock at what the screen takes, as little as
+200 MHz at 1080p where the part runs at 500, and once the governor had lowered
+the ARM cores from 1.5 GHz to 600 MHz the same rendering took 12 to 20 % longer.
+The clock service serves the core clock to several holders, the highest floor
+winning (`docs/src/drivers/clock.md`), so the V3D's node would link it and its
+driver hold a floor from an idle GPU's first work until it rests, an idle
+desktop's power untouched.
+
+**Measured first**, on a Pi 4: the scenes of GP9.11, a picture's copy and a
+matrix dispatch with the core clock at each of its two rates and the ARM cores
+at each of theirs. A floor that spares under a tenth of the game's frame is not
+held.
+
+**GP9.15 — whole pictures copied by the units made for it.** A copy between an
+image and a buffer is a dispatch moving a texel a lane (GP9.7.5): 23 ms for a
+1280×720 picture on a Pi 4, nearly a third of the game's own drawing, and a
+presented frame ends with one. Its settled decisions:
+
+1. **Out by the tile buffer.** A frame of no draws loads each tile from the
+   image in its tiling and stores it to the buffer in rows, where the format is
+   one the tile buffer keeps bit for bit and the region is the level's own from
+   its origin.
+2. **In by the texture formatting unit**, a queue of its own, which reads rows
+   and writes an optimal image's tiling. The 4.2 writes no rows, so it takes no
+   picture out.
+3. **The dispatch keeps the rest**, and answers for every region and format as
+   it does now; the three leave the same bytes, held to each other on the GPU
+   model, which gains the unit.
+
+Mesa's `v3dv` (MIT) tries its copies in that order.
 
 ## 4. GP6 — presentation
 

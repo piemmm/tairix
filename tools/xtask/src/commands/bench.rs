@@ -51,6 +51,8 @@ use tairix_reclaim::{PressureBand, ReclaimCache, ReclaimOwner, ReportedPressure}
 use tairix_theme::{TextRole, Theme};
 use tairix_wm::{chrome_cache, frost_cache, Compositor, Corners, Point, Rect, Region, WindowId};
 
+use crate::commands::filter::Filter;
+
 /// The default timed calls per round and rounds per case.
 ///
 /// Deliberately far below the harness's own boot-time defaults: a megapixel
@@ -81,8 +83,8 @@ pub struct Options {
     pub iters: u32,
     /// Independent rounds reduced by the median.
     pub rounds: u32,
-    /// Run only the families whose name contains this substring.
-    pub filter: Option<String>,
+    /// Run only the families whose name contains one of these.
+    pub filter: Filter,
     /// Measure the portable kernels rather than the host's vector ones.
     pub portable: bool,
 }
@@ -94,7 +96,7 @@ pub struct Options {
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut iters = DEFAULT_ITERS;
     let mut rounds = DEFAULT_ROUNDS;
-    let mut filter = None;
+    let mut filter = Filter::default();
     let mut portable = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -108,19 +110,11 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
             "--iters" => iters = number(&mut rest, flag)?,
             "--portable" => portable = true,
             "--rounds" => rounds = number(&mut rest, flag)?,
-            "--filter" => {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| "bench: `--filter` requires a substring".to_string())?;
-                let value = value.to_str().ok_or_else(|| {
-                    format!("bench: `--filter` is not valid UTF-8: {}", value.display())
-                })?;
-                filter = Some(value.to_string());
-            }
+            "--filter" => filter.take("bench", flag, &mut rest)?,
             _ => {
                 return Err(format!(
                     "bench: unknown argument `{flag}`\n\n\
-                     usage: cargo xtask bench [--iters N] [--rounds N] [--filter SUBSTRING] \
+                     usage: cargo xtask bench [--iters N] [--rounds N] [--filter SUBSTRING]... \
                      [--portable]\n\
                      families: {}",
                     family_names()
@@ -152,7 +146,7 @@ fn host_features() -> CpuFeatureSet {
 
 /// Measure every selected family and print the table.
 pub fn run(opts: &Options) -> Result<(), String> {
-    let families = select(opts.filter.as_deref())?;
+    let families = select(&opts.filter)?;
     let offered = if opts.portable {
         CpuFeatureSet::new()
     } else {
@@ -202,22 +196,17 @@ pub fn run(opts: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The families whose name contains `filter`, or all of them for `None`.
-fn select(filter: Option<&str>) -> Result<Vec<&'static Family>, String> {
-    let Some(filter) = filter else {
-        return Ok(FAMILIES.iter().collect());
-    };
-    let picked: Vec<&Family> = FAMILIES
-        .iter()
-        .filter(|family| family.name.contains(filter))
-        .collect();
-    if picked.is_empty() {
-        return Err(format!(
-            "bench: `--filter {filter}` matches no family (have: {})",
-            family_names()
-        ));
-    }
-    Ok(picked)
+/// The families whose name contains one of `filter`'s, or all of them where it
+/// has none.
+fn select(filter: &Filter) -> Result<Vec<&'static Family>, String> {
+    filter
+        .select(FAMILIES, |family, name| family.name.contains(name))
+        .map_err(|name| {
+            format!(
+                "bench: `--filter {name}` matches no family (have: {})",
+                family_names()
+            )
+        })
 }
 
 fn family_names() -> String {
@@ -1314,7 +1303,7 @@ mod tests {
     fn a_budget_is_parsed_and_defaults_apply() {
         let opts = parse(&[]).expect("no arguments is the default budget");
         assert_eq!((opts.iters, opts.rounds), (DEFAULT_ITERS, DEFAULT_ROUNDS));
-        assert!(opts.filter.is_none());
+        assert!(!opts.filter.given());
         assert!(!opts.portable, "the host's own kernels unless asked");
         let args = [
             OsString::from("--iters"),
@@ -1327,23 +1316,26 @@ mod tests {
         ];
         let opts = parse(&args).expect("an explicit budget parses");
         assert_eq!((opts.iters, opts.rounds), (3, 7));
-        assert_eq!(opts.filter.as_deref(), Some("blur"));
+        assert_eq!(opts.filter, Filter::of(&["blur"]));
         assert!(opts.portable);
     }
 
     #[test]
     fn filter_selects_the_expected_subset() {
-        let picked: Vec<&str> = select(Some("composite"))
+        let picked: Vec<&str> = select(&Filter::of(&["composite"]))
             .expect("a matching filter selects")
             .iter()
             .map(|family| family.name)
             .collect();
         assert_eq!(picked, ["composite"]);
         assert_eq!(
-            select(None).expect("no filter selects every family").len(),
+            select(&Filter::default())
+                .expect("no filter selects every family")
+                .len(),
             FAMILIES.len()
         );
-        let err = select(Some("no-such-family")).expect_err("an unmatched filter is refused");
+        let err =
+            select(&Filter::of(&["no-such-family"])).expect_err("an unmatched filter is refused");
         assert!(err.contains("no-such-family"), "{err}");
     }
 }

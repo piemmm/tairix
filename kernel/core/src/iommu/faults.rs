@@ -161,7 +161,7 @@ impl Translation {
         };
         let bound = env
             .table
-            .bind_kernel(line, FAULT_OWNER, alloc::vec::Vec::new())
+            .bind_kernel(line, trigger, FAULT_OWNER, alloc::vec::Vec::new())
             .map_err(|_| refuse(&held, false, "unbound"))?;
         held.handle = Some(bound.handle);
         // Only once the line is the kernel's alone, so no other owner's

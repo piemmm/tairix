@@ -58,9 +58,7 @@ use tairix_log::{Field, FieldValue, Level, Sink};
 use crate::audit::{emit, AuditEvent};
 use crate::dispatch_slot::RescheduleAction;
 use crate::kthread::reschedule_current;
-use crate::waitq::{
-    irq_line_key, nearest_timed_deadline, wait_arch, WakeKey, IRQ_WAITQ, LATE_WAKE_NS,
-};
+use crate::waitq::{irq_key, nearest_timed_deadline, wait_arch, IRQ_WAITQ, LATE_WAKE_NS};
 
 /// How long a device the kernel drives itself may take to answer — a
 /// completion interrupt, or a whole operation — before the kernel records it:
@@ -286,21 +284,22 @@ impl IrqWaiter for IrqParkWaiter {
     fn yield_now(&self, deadline_ns: u64) -> Result<(), IrqWaitAbort> {
         // Re-arm the line before any wait: the dispatch path's `fire` masked
         // it on the previous completion (mask-before-wake). A driver sharing
-        // it may hold it masked no longer than the sharing budget, which
-        // bounds this park; one past it is silenced, and its own waiter woken
-        // to be told.
-        let settled = self.table.settle_shared(
-            self.handle,
-            self.owner,
-            self.table.now_ns(),
-            self.controller,
-            &mut |action| crate::waitq::act_on_sharer(self.audit, action),
-        );
-        if settled.is_some_and(|settled| settled.silenced) {
+        // it may leave its own device raising it no longer than the sharing
+        // budget, which bounds this park; one past it is silenced, and its own
+        // waiter woken to be told.
+        let now = self.table.now_ns();
+        let settled = self
+            .table
+            .settle_shared(self.handle, self.owner, now, self.controller)
+            .unwrap_or_default();
+        if !settled.silences.is_empty() {
             crate::waitq::irq_wake();
         }
+        for &silence in &settled.silences {
+            crate::waitq::record_silence(self.audit, silence);
+        }
         let deadline_ns = settled
-            .and_then(|settled| settled.due_ns)
+            .due_ns
             .map_or(deadline_ns, |due| due.min(deadline_ns));
         let Some(hook) = wait_arch() else {
             return self.fall_back();
@@ -323,8 +322,8 @@ impl IrqWaiter for IrqParkWaiter {
         // consume the flag.
         // A wait the heap has no room to register could not be woken, so it
         // takes the bounded CPU park instead.
-        // Under the line's key, so another line's fire leaves this park alone.
-        let key = settled.map_or(WakeKey::NONE, |settled| irq_line_key(settled.line));
+        // Under the binding's key, so a fire not its own leaves this park alone.
+        let key = irq_key(self.handle);
         if IRQ_WAITQ.register_keyed(key, task, deadline_ns).is_err() {
             return self.fall_back();
         }
@@ -355,10 +354,12 @@ impl IrqWaiter for IrqParkWaiter {
 
 impl IrqParkWaiter {
     /// The device has stopped asserting the interrupt the last wait answered:
-    /// arm the binding, so a line it shares delivers another's interrupt
-    /// before this one waits again.
+    /// let the line go, so one it shares delivers another's interrupt before
+    /// this one waits again.
     pub fn serviced(&self) {
-        let _ = self.table.rearm(self.handle, self.owner, self.controller);
+        let _ = self
+            .table
+            .serviced(self.handle, self.owner, self.controller);
     }
 
     /// No request is outstanding and the device's interrupt sources are off,

@@ -124,7 +124,7 @@ internally distinct (`integrity::DataFault` — `Physical`/`Seal`/`Logical`),
 never a panic (`AGENTS.md` §5.4 / §2.9); a block the device could not read
 fails with the device's own error instead. A production read that finds a
 block corrupt is recorded on the mount's `IntegrityLog`
-(`ARXFS::with_integrity_log`, `DATA_FAULT`) with the block and the layer. Identical plaintext shares one logical
+(`ARXFS::set_integrity_log`, `DATA_FAULT`) with the block and the layer. Identical plaintext shares one logical
 hash — the seam Stage 7 dedupe keys on (`arxfs-spec.md` §9). The hash uses
 `lib/crypto`'s audited SHA-256 (`AGENTS.md` §2.12 — never hand-rolled; the
 spec names BLAKE3-256 but `lib/crypto` ships only the audited RustCrypto
@@ -563,7 +563,7 @@ else, so it can only be written out, never dropped. The set is therefore not
 admitted through the reclaim classification gate — that gate's contract is
 droppability — and nothing may shrink it behind the driver's back. What bounds
 it is a byte ceiling derived from the RAM the host discovered
-(`ARXFS::with_writeback_bound`). Reaching the ceiling publishes the
+(`ARXFS::bound_writeback`). Reaching the ceiling publishes the
 transaction, so a writer that outruns the device waits for real I/O instead of
 growing. The ceiling counts the transaction's run bookkeeping with its staged
 blocks, because a free holds almost all of its memory in the runs and dirties a
@@ -639,7 +639,7 @@ downward from the pool, stepping over the reserve (`reserve` module,
 `docs/src/filesystem/arxfs-spec.md` §6): free runs held back from ordinary
 allocation that the system's own writes, deletes and a commit's root may draw
 on, so a full volume still takes the system's writes and still frees space.
-`with_system_reserve` holds the larger system reserve on the volume backing the
+`hold_system_reserve` holds the larger system reserve on the volume backing the
 system's writable grafts. No `unwrap`/`expect`/`panic!` and no `unsafe`.
 
 > **Staged build.** A volume is a mountable copy-on-write

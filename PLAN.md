@@ -697,8 +697,10 @@ fault-window fix-up (`tairix_arch_api::uaccess`), proven by
 **Platform entropy.** `tairix_arch_api::entropy` seeds the kernel reserve at
 boot from `RDSEED`/`RDRAND` or `RNDR`, XOR-mixed with a timing-jitter source
 and the interrupt-arrival pool so no single source is trusted alone. The Pi 4's
-Cortex-A72 has no `FEAT_RNG`, so it boots unseeded and `random_get` answers
-`EntropyNotReady` — honest, never weakened — until ENT-RNG200 lands.
+Cortex-A72 has no `FEAT_RNG` and a debug kernel's timing there fails the jitter
+source's health tests, so until ENT-RNG200 lands its reserve rests on the
+firmware's boot seed, joined by jitter where that passes, and is refreshed by
+interrupt timing.
 
 ## Stage 8 — Installer and image builders
 
@@ -878,8 +880,8 @@ untrusted input stay fixed (§24.4), as does the §22 RNG reserve.
   and `CAP_RLIMIT_RAISE`.
 - **L2** — enforcement: a per-task `LimitSet` in the `AddressSpaceRegistry`,
   inherited by intersection and never widened.
-- **L3a** — the derived kthread stack size (32 KiB release, 64 KiB debug) and
-  a stack tier sized from discovered RAM inside the kernel remap window.
+- **L3a** — one measured kthread stack size (`plans/KSTACK.md`) and a stack
+  tier sized from discovered RAM inside the kernel remap window.
 - **L3b** — the fixed-capacity sweep: the userland heap's span table, the
   supplementary-group ceiling, spawn fan-out (page tables drawn from the live
   frame allocator), every port's per-CPU bookkeeping and secondary bring-up bound

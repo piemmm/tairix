@@ -27,6 +27,10 @@ _start_secondary:
     li      t0, {SLOT_TOP}
     add     sp, a1, t0
 
+    # The compiler may emit floating point in any Rust function, the first
+    # included. The routine clobbers only `t0`.
+    call    tairix_arch_riscv64_fp_enable
+
     mv      a0, a1
     call    tairix_arch_riscv64_secondary_main
 

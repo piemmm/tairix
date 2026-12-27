@@ -30,6 +30,7 @@
 //!   user-space driver is spawned into its own hardware-isolated process
 //!   granted exactly its matched node's resources (no ambient authority).
 
+use alloc::boxed::Box;
 use core::convert::Infallible;
 
 use tairix_abi::blkio::kernel_block_device;
@@ -67,7 +68,7 @@ use crate::root_mount::{
     LATE_IDENTITY, LATE_USERS_ADMIN, LATE_USERS_DB,
 };
 use crate::root_storage::RootBlockBinding;
-use crate::shared_block::{DriverStoreService, SharedBlock};
+use crate::shared_block::{BorrowedBlockWindow, DriverStoreService, SharedBlock};
 use crate::system_mount::{
     install_system_mount, register_writable_state, KernelFs, ROOT_VOLUME_HANDLE, SYSTEM_WRITE_SET,
 };
@@ -280,7 +281,7 @@ pub(crate) fn admit_service(
     ctx: &dyn InitSpawnCtx,
     body: impl FnMut(&mut dyn YieldHandle) + Send + 'static,
 ) -> Option<tairix_kernel_sched_api::TaskId> {
-    ctx.spawn_kernel_service(alloc::boxed::Box::try_new(body).ok()?)
+    ctx.spawn_kernel_service(Box::try_new(body).ok()?)
 }
 
 /// The unlock task's capability record, leaked because the brought-up
@@ -295,7 +296,7 @@ fn unlock_caller(
 ) -> Result<&'static TaskCapabilities, &'static str> {
     let record = TaskCapabilities::derive(UNLOCK_TASK, UserId(0), caps, caps, audit)
         .ok()
-        .and_then(|record| alloc::boxed::Box::try_new(record).ok())
+        .and_then(|record| Box::try_new(record).ok())
         .ok_or("root-unlock: no memory for the unlock task's capability record")?;
     Ok(tairix_kernel_core::forever(record))
 }
@@ -478,11 +479,17 @@ fn note_growth(audit: &dyn Sink, id: EventId, what: &'static str, blocks: u64) {
     );
 }
 
-impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
-    fn publish(
-        &self,
-        keying: Keying<'_>,
-    ) -> Option<alloc::sync::Arc<DriverLock<alloc::boxed::Box<dyn KernelFs>>>> {
+/// The driver of the root volume on the boot disk `B`.
+type RootVolumeDriver<B> = ARXFS<PartitionBlock<BorrowedBlockWindow<'static, B>>>;
+
+impl<B: Block + 'static> WritableStateSink<B> {
+    /// The root volume opened read-write under `keying`, grown into whatever
+    /// its medium has past it, or `None` with the reason recorded.
+    ///
+    /// Boxed as soon as it is open, and out of line, so [`Self::publish`] sets
+    /// it up in place with none of it on the stack.
+    #[inline(never)]
+    fn open_root(&self, keying: Keying<'_>) -> Option<Box<RootVolumeDriver<B>>> {
         // Locate the ARXFSRoot extent on a throwaway probe window, then open
         // the durable owned `'static` window onto it.
         let extent = {
@@ -521,7 +528,7 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
         // mount, exactly as the read mount does. Compressed clusters are
         // served through the SMART3 transform cache, charged to the root
         // volume's mount identity and governed by the shared pressure gauge.
-        let Ok(mut fs) = ARXFS::open(window, keying) else {
+        let Ok(fs) = ARXFS::open(window, keying) else {
             note(
                 self.audit,
                 Level::Error,
@@ -529,7 +536,25 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
             );
             return None;
         };
+        let Ok(mut fs) = Box::try_new(fs) else {
+            note(
+                self.audit,
+                Level::Error,
+                "root-unlock: writable-state no memory for the volume's driver",
+            );
+            return None;
+        };
         grow_volume(&mut fs, self.audit);
+        Some(fs)
+    }
+}
+
+impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
+    fn publish(
+        &self,
+        keying: Keying<'_>,
+    ) -> Option<alloc::sync::Arc<DriverLock<Box<dyn KernelFs>>>> {
+        let mut fs = self.open_root(keying)?;
         let cache = SharedClusterCache::for_volume(
             ROOT_VOLUME_HANDLE,
             &MEM_STATS,
@@ -537,7 +562,7 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
             self.audit,
         )
         .ok()
-        .and_then(|cache| alloc::boxed::Box::try_new(cache).ok());
+        .and_then(|cache| Box::try_new(cache).ok());
         let Some(cache) = cache else {
             note(
                 self.audit,
@@ -546,34 +571,38 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
             );
             return None;
         };
-        let fs = fs
-            .with_cluster_cache(cache)
-            .with_integrity_log(IntegrityLog::new(self.audit));
+        fs.set_cluster_cache(cache);
+        fs.set_integrity_log(IntegrityLog::new(self.audit));
         // The root backs the system's writable grafts, so it holds the whole
         // system reserve: the system keeps writing once users fill it.
-        let Ok(fs) = fs.with_system_reserve(&SYSTEM_WRITE_SET) else {
+        if fs.hold_system_reserve(&SYSTEM_WRITE_SET).is_err() {
             note(
                 self.audit,
                 Level::Error,
                 "root-unlock: writable-state reserve unavailable",
             );
             return None;
-        };
+        }
         // Bound the volume's pinned write-back set to this machine's RAM and
         // publish its unwritten bytes, so a writer that outruns the device is
         // throttled by forced commits rather than by growth. A refusal means
         // the machine cannot spare one device transfer per volume, and the
         // writable tree stays failing closed rather than mounting unbounded.
-        let Ok(fs) =
-            crate::writeback_bound::bound_volume(fs, ROOT_VOLUME_HANDLE, self.pressure, self.audit)
-        else {
+        if crate::writeback_bound::bound_volume(
+            &mut *fs,
+            ROOT_VOLUME_HANDLE,
+            self.pressure,
+            self.audit,
+        )
+        .is_err()
+        {
             note(
                 self.audit,
                 Level::Error,
                 "root-unlock: writable-state write-back cache unbounded",
             );
             return None;
-        };
+        }
         // The registered driver is the volume's single writer; the
         // `CAP_USER_ADMIN` account-administration engine shares this same
         // lock (`plans/CAPABILITY_USE.md` CU4) — `/System/Security` is
@@ -581,16 +610,8 @@ impl<B: Block + 'static> WritableRootSink for WritableStateSink<B> {
         // through this driver directly. Fail-soft: a registration refusal
         // leaves the writable tree and `users_admin` failing closed.
         let volume_uuid = fs.volume_uuid();
-        let Ok(driver) = alloc::boxed::Box::try_new(fs) else {
-            note(
-                self.audit,
-                Level::Error,
-                "root-unlock: writable-state no memory for the volume's driver",
-            );
-            return None;
-        };
         register_writable_state(
-            driver,
+            fs,
             volume_uuid,
             self.store.io_source(),
             self.audit,
@@ -679,6 +700,10 @@ pub fn finish_virtio_unlock<T: Transport + 'static>(
 /// The disk has no block-service endpoint to fold its counters at, so they are
 /// metered around the device itself, beneath the cache: a hit never reaches
 /// the medium. A geometry fault refuses the disk.
+///
+/// Out of line, so what it builds the store from is not held under the serve
+/// loop the caller ends in.
+#[inline(never)]
 fn boot_store<B: Block + 'static>(
     blk: B,
     pressure: &'static MemoryPressure,
@@ -696,8 +721,7 @@ fn boot_store<B: Block + 'static>(
         SharedBlock::new(blk).map_err(|_| "root-unlock: block device geometry")?,
         io,
     );
-    let store = alloc::boxed::Box::try_new(store)
-        .map_err(|_| "root-unlock: no memory for the driver store")?;
+    let store = Box::try_new(store).map_err(|_| "root-unlock: no memory for the driver store")?;
     Ok(tairix_kernel_core::forever(store))
 }
 
@@ -1200,8 +1224,7 @@ mod tests {
         let medium = (image.len() / BLOCK_SIZE) as u64 * 4;
         let mut disk = RamBlock::new(medium);
         disk.data[..image.len()].copy_from_slice(&image);
-        let audit: &'static TestSink =
-            tairix_kernel_core::forever(alloc::boxed::Box::new(TestSink::new()));
+        let audit: &'static TestSink = tairix_kernel_core::forever(Box::new(TestSink::new()));
         let device = MeteredBlock::new(disk, kernel_block_device(0), audit);
         let io = device.io_source();
         let store = DriverStoreService::new(SharedBlock::new(device).expect("geometry"), io);

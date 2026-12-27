@@ -270,16 +270,16 @@ fn every_corpus_entry_replays_cleanly() {
 
 #[test]
 fn loadimage_accepts_a_valid_image_with_needed_libraries() {
-    let image =
-        LoadImage::parse(&load_image(&[SYSTEM_RUNTIME_LIB]), &TAG).expect("valid image parses");
+    let bytes = load_image(&[SYSTEM_RUNTIME_LIB]);
+    let image = LoadImage::parse(&bytes, &TAG).expect("valid image parses");
     let needed: Vec<&str> = image.needed_libraries().collect();
     assert_eq!(needed, vec![SYSTEM_RUNTIME_LIB]);
 }
 
 #[test]
 fn loadimage_accepts_the_maximum_needed_table() {
-    let image = LoadImage::parse(&load_image(&[SYSTEM_RUNTIME_LIB; LOAD_MAX_NEEDED]), &TAG)
-        .expect("max needed table parses");
+    let bytes = load_image(&[SYSTEM_RUNTIME_LIB; LOAD_MAX_NEEDED]);
+    let image = LoadImage::parse(&bytes, &TAG).expect("max needed table parses");
     assert_eq!(image.needed_libraries().count(), LOAD_MAX_NEEDED);
 }
 

@@ -715,16 +715,19 @@ pub enum HwResourceKind {
     /// The kernel mints it at `dma_context_create`, and a carve naming it
     /// maps into that context's domain (`plans/GPU.md` GP9.4).
     DmaContext = 21,
-    /// The node's **interrupt quiesce**: writing `xlate`, a 32-bit value, at
-    /// the 4-aligned physical address `base`, inside one of the node's
-    /// register windows, stops its device asserting its interrupt; `len` is
-    /// `4`. Recovered through [`HwResource::quiesce`].
+    /// The node's **interrupt gate**: `base` is the physical address of the
+    /// register enabling what its device signals, `xlate` that of the
+    /// register stating what it has to signal, each `len` bytes — `4` — and
+    /// 4-aligned, inside one of the node's register windows. The device
+    /// asserts its interrupt while the two share a set bit, so zero written
+    /// to the first stops it. Recovered through [`HwResource::gate`].
     ///
     /// A fact only discovery states, and the kernel alone acts on: a node
-    /// stating one may share its line with a device the kernel drives, the
-    /// kernel silencing it whenever its driver holds that line too long,
-    /// storms it, or lets its binding go (`docs/src/security/irq.md`).
-    IrqQuiesce = 22,
+    /// stating one may share its line with a device the kernel drives, which
+    /// asks it whose interrupt each is, and silences the node's device
+    /// whenever its driver holds that line too long, storms it, or lets its
+    /// binding go (`docs/src/security/irq.md`).
+    IrqGate = 22,
 }
 
 /// What a [`HwResourceKind::Property`] states.
@@ -1019,7 +1022,7 @@ impl HwResourceKind {
         Self::Reset,
         Self::PowerDomain,
         Self::DmaContext,
-        Self::IrqQuiesce,
+        Self::IrqGate,
     ];
 
     /// Raw on-wire discriminant.
@@ -1054,7 +1057,7 @@ impl HwResourceKind {
             19 => Some(Self::Reset),
             20 => Some(Self::PowerDomain),
             21 => Some(Self::DmaContext),
-            22 => Some(Self::IrqQuiesce),
+            22 => Some(Self::IrqGate),
             _ => None,
         }
     }
@@ -1106,7 +1109,7 @@ impl HwResourceKind {
             | Self::MsiDoorbell
             | Self::Reset
             | Self::PowerDomain
-            | Self::IrqQuiesce => return None,
+            | Self::IrqGate => return None,
             // A bus-child or DMA-controller duty authorises binding a
             // reserved id, which is a privileged bind.
             Self::LinkDuty => CapabilityId::IPC_BIND_PRIVILEGED,
@@ -1130,18 +1133,21 @@ pub const SIMPLE_FRAMEBUFFER_COMPATIBLE: &[u8] = b"simple-framebuffer";
 /// An [`Irq`](HwResourceKind::Irq)'s flag: [`HwResource::message_irq`].
 pub const IRQ_MESSAGE: u32 = 1 << 0;
 
-/// Bytes an [`IrqQuiesce`] writes: one 32-bit register.
-const IRQ_QUIESCE_WIDTH: u64 = 4;
-
-/// The write that stops a device asserting its interrupt
-/// ([`HwResourceKind::IrqQuiesce`]): `value`, 32 bits wide, at `address`.
+/// The two registers a device's interrupt is raised by
+/// ([`HwResourceKind::IrqGate`]), each 32 bits wide and named by its physical
+/// address inside one of the node's register windows: the device asserts its
+/// line while they share a set bit.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct IrqQuiesce {
-    /// The register's physical address, inside one of the node's register
-    /// windows.
-    pub address: u64,
-    /// The value written.
-    pub value: u32,
+pub struct IrqGate {
+    /// What the device may signal. Zero written here stops it.
+    pub enables: u64,
+    /// What the device has to signal.
+    pub status: u64,
+}
+
+impl IrqGate {
+    /// Bytes of each register.
+    pub const REGISTER_LEN: u64 = 4;
 }
 
 /// An [`Irq`](HwResourceKind::Irq)'s flag: [`HwResource::edge_irq_at`].
@@ -1857,41 +1863,42 @@ impl HwResource {
         IommuStreams::new(unit, first, count).map_err(|_| Errno::BadMagic)
     }
 
-    /// The fact that writing `quiesce.value` at `quiesce.address` stops the
-    /// node's device asserting its interrupt ([`HwResourceKind::IrqQuiesce`]).
+    /// The fact that the node's device asserts its interrupt while `gate`'s
+    /// registers share a set bit ([`HwResourceKind::IrqGate`]).
     #[must_use]
-    pub fn irq_quiesce(quiesce: IrqQuiesce) -> Self {
+    pub fn irq_gate(gate: IrqGate) -> Self {
         Self::new_xlate(
-            HwResourceKind::IrqQuiesce,
-            quiesce.address,
-            IRQ_QUIESCE_WIDTH,
+            HwResourceKind::IrqGate,
+            gate.enables,
+            IrqGate::REGISTER_LEN,
             0,
-            u64::from(quiesce.value),
+            gate.status,
         )
     }
 
-    /// The write a [`HwResourceKind::IrqQuiesce`] resource states.
+    /// The registers a [`HwResourceKind::IrqGate`] resource states.
     ///
     /// # Errors
     ///
-    /// [`Errno::OutOfRange`] for another kind, and [`Errno::BadMagic`] for a
-    /// write that is not one aligned 32-bit store, or carries what its kind
-    /// defines no use for.
-    pub fn quiesce(&self) -> Result<IrqQuiesce, Errno> {
-        if self.kind() != Some(HwResourceKind::IrqQuiesce) {
+    /// [`Errno::OutOfRange`] for another kind, and [`Errno::BadMagic`] for
+    /// registers that are not two aligned 32-bit ones, or a resource carrying
+    /// what its kind defines no use for.
+    pub fn gate(&self) -> Result<IrqGate, Errno> {
+        if self.kind() != Some(HwResourceKind::IrqGate) {
             return Err(Errno::OutOfRange);
         }
         if self.capability != 0
             || self.flags != 0
-            || self.len != IRQ_QUIESCE_WIDTH
-            || !self.base.is_multiple_of(IRQ_QUIESCE_WIDTH)
+            || self.len != IrqGate::REGISTER_LEN
+            || self.base == self.xlate
+            || !self.base.is_multiple_of(IrqGate::REGISTER_LEN)
+            || !self.xlate.is_multiple_of(IrqGate::REGISTER_LEN)
         {
             return Err(Errno::BadMagic);
         }
-        let value = u32::try_from(self.xlate).map_err(|_| Errno::BadMagic)?;
-        Ok(IrqQuiesce {
-            address: self.base,
-            value,
+        Ok(IrqGate {
+            enables: self.base,
+            status: self.xlate,
         })
     }
 
@@ -4411,22 +4418,22 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_quiesce_round_trips_and_no_grant_can_state_one() {
-        let quiesce = IrqQuiesce {
-            address: 0xFE30_0038,
-            value: 0,
+    fn an_interrupt_gate_round_trips_and_no_grant_can_state_one() {
+        let gate = IrqGate {
+            enables: 0xFE30_0038,
+            status: 0xFE30_0030,
         };
-        let fact = HwResource::irq_quiesce(quiesce);
-        assert_eq!(fact.kind(), Some(HwResourceKind::IrqQuiesce));
+        let fact = HwResource::irq_gate(gate);
+        assert_eq!(fact.kind(), Some(HwResourceKind::IrqGate));
         assert_eq!(
             fact.required_capability(),
             Ok(None),
             "a fact authorises nothing"
         );
-        assert_eq!(fact.quiesce(), Ok(quiesce));
+        assert_eq!(fact.gate(), Ok(gate));
         assert_eq!(HwResource::from_bytes(&fact.to_le_bytes()), Ok(fact));
         assert_eq!(
-            HwResource::mmio(0xFE30_0000, 0x100).quiesce(),
+            HwResource::mmio(0xFE30_0000, 0x100).gate(),
             Err(Errno::OutOfRange)
         );
         assert!(
@@ -4438,11 +4445,12 @@ mod tests {
         let refused = |offset: usize, byte: u8| {
             let mut wire = fact.to_le_bytes();
             wire[offset] = byte;
-            HwResource::from_bytes(&wire).unwrap().quiesce()
+            HwResource::from_bytes(&wire).unwrap().gate()
         };
-        assert_eq!(refused(8, 0x3A), Err(Errno::BadMagic), "an unaligned store");
-        assert_eq!(refused(16, 2), Err(Errno::BadMagic), "not one 32-bit store");
-        assert_eq!(refused(28, 1), Err(Errno::BadMagic), "a value past 32 bits");
+        assert_eq!(refused(8, 0x3A), Err(Errno::BadMagic), "unaligned enables");
+        assert_eq!(refused(24, 0x32), Err(Errno::BadMagic), "unaligned status");
+        assert_eq!(refused(24, 0x38), Err(Errno::BadMagic), "one register");
+        assert_eq!(refused(16, 2), Err(Errno::BadMagic), "not 32-bit registers");
         assert_eq!(
             refused(4, 1),
             Err(Errno::BadMagic),

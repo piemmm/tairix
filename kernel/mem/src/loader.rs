@@ -95,7 +95,7 @@ pub fn map_flags_for(perm: RxePermission) -> MapFlags {
 ///   back the frame drawn for it.
 pub fn map_image<P, A>(
     space: &mut AddressSpace<P>,
-    image: &LoadImage,
+    image: &LoadImage<'_>,
     bias: u64,
     mut alloc_frame: A,
 ) -> Result<u64, LoadError>

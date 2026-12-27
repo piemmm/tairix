@@ -753,15 +753,7 @@ fn start_secondaries<A: KernelArch + 'static>(
         // A multi-CPU handover from a port with no bring-up surface is a
         // wiring defect: report it loudly rather than silently running
         // single-CPU with a scheduler sized for more.
-        emit(
-            audit_sink,
-            Level::Warn,
-            AuditEvent::SecondaryCpuStartFailed,
-            &[Field {
-                key: "cause",
-                value: tairix_log::FieldValue::Str("no_bringup_surface"),
-            }],
-        );
+        record_none_started(audit_sink, "no_bringup_surface");
         return;
     };
     // Allocate the per-CPU liveness table (which the dispatch handle and the
@@ -773,15 +765,7 @@ fn start_secondaries<A: KernelArch + 'static>(
     let online = match init_liveness_and_quiesce_tables(cpu_count, boot_cpu) {
         Ok(online) => online,
         Err(cause) => {
-            emit(
-                audit_sink,
-                Level::Error,
-                AuditEvent::SecondaryCpuStartFailed,
-                &[Field {
-                    key: "cause",
-                    value: tairix_log::FieldValue::Str(cause),
-                }],
-            );
+            record_none_started(audit_sink, cause);
             return;
         }
     };
@@ -796,15 +780,7 @@ fn start_secondaries<A: KernelArch + 'static>(
         // The hand-off slot is set-once per boot; a second publish means
         // this path ran twice — refuse to start anything against a stale
         // handle (fail closed) and say so.
-        emit(
-            audit_sink,
-            Level::Error,
-            AuditEvent::SecondaryCpuStartFailed,
-            &[Field {
-                key: "cause",
-                value: tairix_log::FieldValue::Str("dispatch_already_published"),
-            }],
-        );
+        record_none_started(audit_sink, "dispatch_already_published");
         return;
     }
     // Bring the secondaries up **one at a time**, waiting for each to
@@ -870,10 +846,8 @@ unsafe fn start_each_secondary<A: KernelArch + 'static>(
                 // bounded; a core that never checks in is audited and the
                 // boot proceeds on the cores that did (degraded, loud).
                 if !wait_secondary_online(arch, handle, boot_cpu, cpu) {
-                    emit(
+                    record_start_failed(
                         audit_sink,
-                        Level::Warn,
-                        AuditEvent::SecondaryCpuStartFailed,
                         &[
                             Field {
                                 key: "cpu",
@@ -887,14 +861,31 @@ unsafe fn start_each_secondary<A: KernelArch + 'static>(
                     );
                 }
             }
-            Err(err) => emit(
-                audit_sink,
-                Level::Warn,
-                AuditEvent::SecondaryCpuStartFailed,
-                &start_refusal(cpu_str, err),
-            ),
+            Err(err) => record_start_failed(audit_sink, &start_refusal(cpu_str, err)),
         }
     }
+}
+
+/// Record that the machine runs without a CPU it has: an error, though the
+/// boot goes on, for an image that shows only those to say so.
+fn record_start_failed(audit_sink: &(dyn Sink + Sync), fields: &[Field<'_>]) {
+    emit(
+        audit_sink,
+        Level::Error,
+        AuditEvent::SecondaryCpuStartFailed,
+        fields,
+    );
+}
+
+/// [`record_start_failed`] for all of them, none having been asked to start.
+fn record_none_started(audit_sink: &(dyn Sink + Sync), cause: &str) {
+    record_start_failed(
+        audit_sink,
+        &[Field {
+            key: "cause",
+            value: tairix_log::FieldValue::Str(cause),
+        }],
+    );
 }
 
 /// A refused start's record: the CPU, the cause, and the port's raw status
@@ -993,9 +984,11 @@ fn seed_entropy_reserve<A: KernelArch + 'static>(state: &'static KernelState<A>)
             // none (fail closed).
             install_ramzip_tier(state);
         }
+        // No process can be spawned without it, so a boot that stops here
+        // says why.
         Err(cause) => emit(
             state.audit_sink,
-            Level::Info,
+            Level::Error,
             AuditEvent::EntropyReserveUnseeded,
             &[Field {
                 key: "cause",
@@ -2360,13 +2353,8 @@ fn run_phases<A: KernelArch>(
         wall_clock: crate::wallclock::KernelWallClock::new(),
         ipc: RwLock::new(PortRegistry::new()),
         aspaces: RwLock::new(AddressSpaceRegistry::new()),
-        // The kernel random output reserve boots **unseeded** over the
-        // `NullEntropy` source: a reserve always
-        // exists, but `random_get` fails closed with `EntropyNotReady`
-        // until the platform-RNG entropy seam re-seeds it — the
-        // same seam the encrypted-swap key is drawn from, still
-        // pending. Boxed as a `dyn RandomReserve` so the boot reserve and
-        // a later seeded one share one field type.
+        // Unseeded, so `random_get` fails closed, until `seed_entropy_reserve`
+        // replaces it below; boxed so the two share one field type.
         rng: RwLock::new(Box::new(BootReserve::new()) as Box<dyn RandomReserve + Send + Sync>),
         arch,
         audit_sink,
@@ -2400,7 +2388,13 @@ fn run_phases<A: KernelArch>(
         .install_irq_dispatch(&state.irq)
         .map_err(InitError::InterruptController)?;
     // Before any line can fire: its fires name the waiters a wake reaches.
-    crate::waitq::install_irq_lines(&state.irq, state.irq_controller, audit_sink);
+    crate::waitq::install_irq_lines(
+        &state.irq,
+        state.irq_controller,
+        &state.aspaces,
+        &state.caps,
+        audit_sink,
+    );
     let routing = state.arch.route_interrupts(
         state.dma_translation,
         scheduler_config.cpus,
@@ -3594,6 +3588,26 @@ mod tests {
         );
     }
 
+    /// Regression: recorded as a warning, it left an image showing only errors
+    /// silent about a machine running on fewer CPUs than it has.
+    #[test]
+    fn a_cpu_that_does_not_come_up_is_recorded_as_an_error() {
+        let sink = TestSink::new();
+        record_start_failed(
+            &sink,
+            &start_refusal("1", tairix_arch_api::SmpError::StartRejected(-4)),
+        );
+        record_none_started(&sink, "no_bringup_surface");
+        let events = sink.snapshot();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.id, AuditEvent::SecondaryCpuStartFailed.id());
+            assert_eq!(event.level, Level::Error);
+        }
+        let cause = ("cause".into(), "no_bringup_surface".into());
+        assert_eq!(events[1].fields, [cause]);
+    }
+
     fn make_memory_map() -> BootMemoryMap {
         let mut map = BootMemoryMap::new();
         map.push(MemoryRegion {
@@ -3818,6 +3832,23 @@ mod tests {
         assert!(audit_sink.snapshot().iter().any(|event| {
             event.id == AuditEvent::ProcessSpawnFailed.id() && event.level == Level::Error
         }));
+    }
+
+    /// Regression: recorded as information, it left an image showing only
+    /// errors at a boot that could start no program and did not say why.
+    #[test]
+    fn a_reserve_no_source_could_seed_is_recorded_as_an_error() {
+        let log_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let audit_sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let boot = bootinfo_with(log_sink, audit_sink, make_memory_map());
+        run_phases(boot, log_sink, audit_sink).expect("phases succeed");
+        let events = audit_sink.snapshot();
+        let unseeded = events
+            .iter()
+            .find(|event| event.id == AuditEvent::EntropyReserveUnseeded.id())
+            .expect("the arch double has no entropy source");
+        assert_eq!(unseeded.level, Level::Error);
+        assert_eq!(unseeded.fields, [("cause".into(), "no_source".into())]);
     }
 
     #[test]

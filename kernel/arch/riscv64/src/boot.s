@@ -62,6 +62,10 @@ _start:
     # the secondary stub (`smp.s`) arranges for every other hart.
     li      tp, {BOOT_CPU}
 
+    # The compiler may emit floating point in any Rust function, the first
+    # included. The routine clobbers only `t0`.
+    call    tairix_arch_riscv64_fp_enable
+
     # Hand (hartid, dtb) to the Rust entry. `a0`/`a1` already hold the
     # SBI hand-off values, so they pass straight through. It does not
     # return.

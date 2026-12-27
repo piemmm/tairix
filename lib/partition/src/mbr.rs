@@ -18,7 +18,7 @@
 //! read. A table for a disk with a [`Geometry`] carries those addresses; one
 //! for any other disk carries the all-ones "use LBA" form instead.
 
-use crate::{Partition, PartitionTable, PartitionType};
+use crate::{Partition, PartitionError, PartitionTable, PartitionType};
 use tairix_fat::boot::Kind;
 
 /// MBR partition-type byte for a FAT32 partition addressed via LBA.
@@ -209,6 +209,18 @@ pub struct Entry {
     pub start_lba: u32,
     /// Its sectors.
     pub sectors: u32,
+}
+
+impl Entry {
+    /// The partition it records.
+    #[must_use]
+    pub fn partition(&self) -> Partition {
+        Partition {
+            ty: classify(self.type_byte),
+            start_lba: u64::from(self.start_lba),
+            block_count: u64::from(self.sectors),
+        }
+    }
 }
 
 /// An entry recording no partition.
@@ -433,13 +445,16 @@ pub fn grow_root(
     sector: &mut [u8; MBR_SECTOR_LEN],
     disk_blocks: u64,
 ) -> Result<Option<Partition>, MbrError> {
-    let table = parse(sector)?;
-    let Some(root) = table.first_of_type(PartitionType::ARXFSRoot) else {
+    let entries = entries(sector)?;
+    let partitions = entries.as_slice().iter().map(Entry::partition);
+    let Some(root) = partitions
+        .clone()
+        .find(|partition| partition.ty == PartitionType::ARXFSRoot)
+    else {
         return Ok(None);
     };
-    if table
-        .partitions()
-        .iter()
+    if partitions
+        .clone()
         .any(|other| other.start_lba > root.start_lba)
     {
         return Ok(None);
@@ -485,21 +500,14 @@ pub fn has_signature(sector: &[u8]) -> bool {
 ///
 /// # Errors
 ///
-/// An [`MbrError`]: [`MbrError::ShortSector`] for a short buffer,
+/// [`PartitionError::Mbr`]: [`MbrError::ShortSector`] for a short buffer,
 /// [`MbrError::BadSignature`] for a missing signature, or the first
-/// extent invariant `validate_extents` rejects.
-pub fn parse(sector: &[u8]) -> Result<PartitionTable, MbrError> {
-    let entries = entries(sector)?;
+/// extent invariant `validate_extents` rejects. [`PartitionError::OutOfMemory`]
+/// where the heap cannot hold the table.
+pub fn parse(sector: &[u8]) -> Result<PartitionTable, PartitionError> {
     let mut table = PartitionTable::empty();
-    for p in entries.as_slice() {
-        // Cannot exceed MAX_PRIMARY_PARTITIONS <= MAX_PARTITIONS.
-        table
-            .push(Partition {
-                ty: classify(p.type_byte),
-                start_lba: u64::from(p.start_lba),
-                block_count: u64::from(p.sectors),
-            })
-            .map_err(|_| MbrError::TooManyPartitions)?;
+    for entry in entries(sector)?.as_slice() {
+        table.push(entry.partition())?;
     }
     Ok(table)
 }

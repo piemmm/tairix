@@ -10,10 +10,11 @@
 //! to turn the operator passphrase into the root's volume key.
 
 use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemWrite, NodeKind, NodeSecurity};
+use tairix_abi::DriverError;
 use tairix_drv_fs_fat32::Fat32;
 
 use crate::device::MemBlock;
-use crate::firmware::FirmwareFile;
+use crate::firmware::{FirmwareFile, DEVICE_TREE_NAME};
 use crate::overlay::{
     display_overlay, gpu_overlay, pwm_audio_overlay, DISPLAY_OVERLAY, DISPLAY_OVERLAY_PATH,
     GPU_OVERLAY, GPU_OVERLAY_PATH, JACK_PINS, PWM_AUDIO_OVERLAY, PWM_AUDIO_OVERLAY_PATH,
@@ -137,6 +138,50 @@ pub fn build_boot_partition(
     Ok(fs.into_block().into_bytes())
 }
 
+/// What the firmware loads for the ARM cores.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootFiles {
+    /// The flat kernel image.
+    pub kernel: Vec<u8>,
+    /// The device tree, before the firmware adds to it.
+    pub tree: Vec<u8>,
+}
+
+/// What the firmware loads off the boot partition whose bytes `partition` are.
+///
+/// # Errors
+///
+/// [`MkimageError::BootPartition`] where it does not mount or lacks a file.
+pub fn boot_files(partition: Vec<u8>) -> Result<BootFiles, MkimageError> {
+    let mut fs = MemBlock::from_bytes(partition)
+        .and_then(Fat32::open)
+        .map_err(MkimageError::BootPartition)?;
+    Ok(BootFiles {
+        kernel: read(&mut fs, KERNEL_IMG_NAME)?,
+        tree: read(&mut fs, DEVICE_TREE_NAME)?,
+    })
+}
+
+/// The boot-partition file at the slash-separated path `name`, whole.
+fn read(fs: &mut Fat32<MemBlock>, name: &str) -> Result<Vec<u8>, MkimageError> {
+    let node = name
+        .split('/')
+        .try_fold(fs.root(), |dir, part| fs.lookup(dir, part.as_bytes()))
+        .map_err(MkimageError::BootPartition)?;
+    let size = fs
+        .node_info(node)
+        .map_err(MkimageError::BootPartition)?
+        .size;
+    let size = usize::try_from(size)
+        .map_err(|_| MkimageError::BootPartition(DriverError::LengthOutOfRange))?;
+    let mut bytes = vec![0; size];
+    match fs.read_at(node, 0, &mut bytes) {
+        Ok(read) if read == size => Ok(bytes),
+        Ok(_) => Err(MkimageError::BootPartition(DriverError::DeviceFault)),
+        Err(err) => Err(MkimageError::BootPartition(err)),
+    }
+}
+
 /// The record a boot-partition directory is created with, which FAT, keeping
 /// no owners, does not store.
 const BOOT_DIR: NodeSecurity = NodeSecurity::created(NodeKind::Directory, 0, 0);
@@ -167,9 +212,7 @@ fn plant(fs: &mut Fat32<MemBlock>, name: &str, bytes: &[u8]) -> Result<(), Mkima
                 .write_at(file, 0, bytes)
                 .map_err(MkimageError::BootPartition)?;
             if written != bytes.len() {
-                return Err(MkimageError::BootPartition(
-                    tairix_abi::DriverError::DeviceFault,
-                ));
+                return Err(MkimageError::BootPartition(DriverError::DeviceFault));
             }
         }
     }
@@ -194,7 +237,7 @@ mod tests {
                 bytes: vec![0x22; 64],
             },
             FirmwareFile {
-                name: "bcm2711-rpi-4-b.dtb".into(),
+                name: DEVICE_TREE_NAME.into(),
                 bytes: vec![0x33; 1024],
             },
             FirmwareFile {
@@ -205,16 +248,7 @@ mod tests {
     }
 
     fn read_back(fs: &mut Fat32<MemBlock>, name: &str) -> Vec<u8> {
-        let mut node = fs.root();
-        for part in name.split('/') {
-            node = fs
-                .lookup(node, part.as_bytes())
-                .expect("path component present");
-        }
-        let mut out = vec![0u8; 1 << 20];
-        let n = fs.read_at(node, 0, &mut out).expect("file reads");
-        out.truncate(n);
-        out
+        read(fs, name).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
     #[test]
@@ -238,7 +272,7 @@ mod tests {
         let mut fs = Fat32::open(dev).expect("the driver mounts its own product");
         assert_eq!(read_back(&mut fs, "start4.elf"), vec![0x11; 4096]);
         assert_eq!(read_back(&mut fs, "fixup4.dat"), vec![0x22; 64]);
-        assert_eq!(read_back(&mut fs, "bcm2711-rpi-4-b.dtb"), vec![0x33; 1024]);
+        assert_eq!(read_back(&mut fs, DEVICE_TREE_NAME), vec![0x33; 1024]);
         assert_eq!(
             read_back(&mut fs, "overlays/disable-bt.dtbo"),
             vec![0x55; 256]

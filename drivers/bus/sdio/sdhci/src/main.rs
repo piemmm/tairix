@@ -20,7 +20,7 @@ mod program {
     use tairix_abi::{
         DriverError, Errno, MmioMapError, RegisterBlock, RegisterWindow, PROC_ID_HEX_LEN,
     };
-    use tairix_drv_bus_sdio_sdhci::sdio::{BringUpFault, Card, Stage};
+    use tairix_drv_bus_sdio_sdhci::sdio::{BringUpFault, Card};
     use tairix_drv_bus_sdio_sdhci::server::{CardServer, Record};
     use tairix_drv_bus_sdio_sdhci::{card_node, REQUIRED_CAPABILITIES};
     use tairix_drvrt::exit::{end, error, step, DriverExit};
@@ -83,9 +83,9 @@ mod program {
         }
 
         fn serviced(&mut self) {
-            // Armed now rather than at the next wait, so the line it shares
-            // with the root disk is not held through the delays between its
-            // commands. A refusal leaves it as a wait would find it.
+            // Let go now rather than at the next wait, which a card answering
+            // at once never comes to. A refusal leaves the line as a wait
+            // would find it.
             let _ = tairix_rt::irq_rearm(self.line);
         }
 
@@ -198,20 +198,6 @@ mod program {
                     &[],
                 ),
             }
-        }
-    }
-
-    /// The step the bring-up failed at, as its exit states it.
-    const fn stage_step(stage: Stage) -> &'static str {
-        match stage {
-            Stage::Controller => "sdio: the controller did not come up",
-            Stage::OpCond => "sdio: the card did not power up",
-            Stage::Address => "sdio: the card published no address",
-            Stage::Select => "sdio: the card could not be selected",
-            Stage::Common => "sdio: the card's common registers could not be read",
-            Stage::Function => "sdio: a function's registers could not be read",
-            Stage::BusWidth => "sdio: the 4-bit bus could not be set",
-            Stage::Speed => "sdio: the bus clock could not be set",
         }
     }
 
@@ -328,10 +314,7 @@ mod program {
         let line = controller.line;
         let card = Card::open(controller, rate, tairix_sdhci::engine::DEFAULT_POLL_BUDGET)
             .map_err(|BringUpFault { stage, error: err }| {
-                end(
-                    DriverExit::BringupFailed,
-                    &[step(stage_step(stage)), error(err)],
-                )
+                end(DriverExit::BringupFailed, &[step(stage.step()), error(err)])
             })?;
         let facts = card.facts();
         let mut region = SharedRegion::create(SDIO_BUFFER_LEN).ok_or_else(|| {

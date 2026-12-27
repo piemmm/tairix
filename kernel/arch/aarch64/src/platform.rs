@@ -40,7 +40,7 @@ use tairix_abi::driver::encoder::ENCODER_ENDPOINTS;
 use tairix_abi::driver::gpio::HeaderLines;
 use tairix_abi::hwlink::{LinkDuty, LinkRequest};
 use tairix_abi::{
-    DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HwResourceKind, IrqQuiesce,
+    DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HwResourceKind, IrqGate,
     HW_NODE_MAX_RESOURCES,
 };
 use tairix_arch_api::fdtwalk::{emitted, physical_master_window, push_dma_windows, FdtPlatform};
@@ -390,7 +390,7 @@ impl FdtPlatform for Aarch64Fdt {
         // The SDIO host's line is the EMMC2 host's, which the kernel drives:
         // the write that silences it is what lets its driver share the line.
         if names_compatible(SDIO_HOST_COMPATIBLE) {
-            push_sdhci_quiesce(hw);
+            push_sdhci_gate(hw);
         }
         // The GPU masters DMA through the MMU inside it, and its node declares
         // no reach.
@@ -442,9 +442,9 @@ impl FdtPlatform for Aarch64Fdt {
     }
 }
 
-/// State the SDHCI host `hw`'s interrupt quiesce: zero written to the signal
-/// enables in its register window, which stops it asserting its line.
-fn push_sdhci_quiesce(hw: &mut HwNode) {
+/// State the SDHCI host `hw`'s interrupt gate: the signal enables and the
+/// interrupt status in its register window.
+fn push_sdhci_gate(hw: &mut HwNode) {
     let Some(window) = hw
         .resources()
         .iter()
@@ -453,14 +453,19 @@ fn push_sdhci_quiesce(hw: &mut HwNode) {
     else {
         return;
     };
-    let Some(address) = u64::try_from(tairix_sdhci::regs::REG_IRPT_EN)
-        .ok()
-        .and_then(|offset| window.base().checked_add(offset))
-        .filter(|&address| window.spans(address, 4))
-    else {
+    let register = |offset: usize| {
+        u64::try_from(offset)
+            .ok()
+            .and_then(|offset| window.base().checked_add(offset))
+            .filter(|&address| window.spans(address, IrqGate::REGISTER_LEN))
+    };
+    let (Some(enables), Some(status)) = (
+        register(tairix_sdhci::regs::REG_IRPT_EN),
+        register(tairix_sdhci::regs::REG_INTERRUPT),
+    ) else {
         return;
     };
-    let _ = hw.push_resource(HwResource::irq_quiesce(IrqQuiesce { address, value: 0 }));
+    let _ = hw.push_resource(HwResource::irq_gate(IrqGate { enables, status }));
 }
 
 /// State the rails the SD host `node`'s supplies name, both or neither.
@@ -1277,21 +1282,21 @@ mod tests {
     }
 
     #[test]
-    fn the_sdio_host_states_the_write_that_silences_it() {
+    fn the_sdio_host_states_the_registers_its_interrupt_is_raised_by() {
         let nodes = discover_all(&sdio_host_tree());
         let host = by_key(&nodes, b"brcm,bcm2835-sdhci");
-        let quiesce: Vec<_> = host
+        let gates: Vec<_> = host
             .resources()
             .iter()
-            .filter_map(|resource| resource.quiesce().ok())
+            .filter_map(|resource| resource.gate().ok())
             .collect();
         assert_eq!(
-            quiesce,
-            [tairix_abi::IrqQuiesce {
-                address: 0xfe30_0038,
-                value: 0
+            gates,
+            [tairix_abi::IrqGate {
+                enables: 0xfe30_0038,
+                status: 0xfe30_0030
             }],
-            "zero at its signal enables"
+            "its signal enables and its interrupt status"
         );
         let emmc2 = discover_all(&nested_soc_tree(true));
         let emmc2 = by_key(&emmc2, b"brcm,bcm2711-emmc2");
@@ -1299,7 +1304,7 @@ mod tests {
             emmc2
                 .resources()
                 .iter()
-                .all(|resource| resource.quiesce().is_err()),
+                .all(|resource| resource.gate().is_err()),
             "the host the kernel drives has no driver to silence"
         );
     }

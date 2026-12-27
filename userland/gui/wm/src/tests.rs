@@ -11565,12 +11565,12 @@ fn a_mode_change_keeps_a_reveal_in_flight() {
 /// bands a rectangle is split into and in what order they run. Running them on
 /// one thread is what makes the comparison below a proof about the *split*
 /// rather than about thread timing — bit-identity cannot be a matter of luck.
-type Banded = tairix_parallel::Reversed;
+pub(crate) type Banded = tairix_parallel::Reversed;
 
 /// A runner of this width, leaked so it can be installed as the
 /// `&'static dyn JobRunner` an embedder would hand over. One per test, so tests
 /// running concurrently cannot see each other's counts.
-fn install_banded(width: usize, into: &mut Compositor) -> &'static Banded {
+pub(crate) fn install_banded(width: usize, into: &mut Compositor) -> &'static Banded {
     let runner: &'static Banded =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(Banded::new(width)));
     into.set_job_runner(runner);

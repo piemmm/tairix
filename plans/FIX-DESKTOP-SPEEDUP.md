@@ -24,6 +24,9 @@
 | J.2 | Window frames carry premultiplied alpha: an application's present is a byte-order copy, the session's decode a copy and a coverage clamp | done |
 | K | Damage merged a region at a time: one walk per region folded into another, through the frosts and the layers alike | done |
 | L | The ribbon's light at packed speed: its widening onto pixels on the `raster-blend` kernels, and its gathering summed four columns to a vector | done |
+| M | A window's content is the frame its client last presented, read where it lies: no copy of its own and nothing compared | planned |
+| N | An application draws in the frame it presents next, in place of a surface of its own copied out | planned |
+| O | A free layer baked across the worker pool, each opaque run written once, with nothing taken from the heap | done |
 
 Binding under `AGENTS.md` (§3, §15.18). This plan closes the standing
 performance defect that the desktop repaints **orders of magnitude more pixels
@@ -1767,6 +1770,59 @@ pinned (`every_layout_paints_its_pinned_pixels`).
 column at a time. What remains is spread: the widening, about a tenth, and
 the strands' profile and the toning's table lookups, a load a lane.
 
+## Stage M — A window's content is its client's frame
+
+A changed pixel of a window on a layer of its own crosses memory seven times
+before the display reads it: out of the application's surface into the shared
+frame, from there into the session's content beside a read of what it held to
+compare, and from there into the layer. One of a window in the base crosses it
+eight times, the composite being written to the back buffer and the display's
+frame. This stage makes them four and five, and stage N two and three.
+
+1. **A window's content is one of two things**: pixels the embedder painted, or
+   the frame its client last presented, held until a later one is latched as
+   `FrameUse::Kept` already lets a promoted window's be. The promoted window's
+   owed content (`plans/GPU.md` GP6.4) goes, and with it every place that
+   settles it.
+2. **A pixel is fetched once and made sound as it is fetched**: a channel is
+   clamped to its alpha, and a pixel of an opaque run given full alpha. A
+   client rewriting a frame it handed over tears its own picture and nothing
+   else, since no arithmetic meets a value read twice or outside its invariant.
+3. **The client's damage is believed.** Every first-party application presents
+   what it changed (C.3), and one that declares more costs the pixels it
+   declares.
+4. **The session copies only what it must keep**: a frame its client has to be
+   handed back while no frame can reach the screen, and content a view is
+   enlarged into in software.
+5. **Opacity is read from the damage's alpha** where a cover or a promotion
+   asks it, and judged as it is laid where a promoted layer is.
+6. **Letting the frame go is the release** under memory pressure: the session
+   holds no pixels of an application's window but the mapping.
+
+## Stage N — An application draws in the frame it presents
+
+1. **Three frames a window**: the one shown, one presented and not yet latched,
+   and one to draw in, so a paint never waits for the session. The surface the
+   application drew in and the session's copy were two more.
+2. **`AppWindow`'s paint is handed the frame itself**, a surface lent over it
+   (`Surface::lent`) and clipped to the damage, once what the frame lacks
+   outside the damage is brought over from the one presented last. An
+   application holding panes of its own draws the same way.
+3. **Frames hold `Pixel`'s own order**, so nothing is reordered until the
+   display's frame or layer is written, which is where its order matters.
+
+## Stage O — Free layers baked across the pool
+
+A layer's rows are as independent as the base's (stage I), so a window's own
+pixels and the pointer's are baked in bands by the same runner, split where the
+base's would be. A row is blended on the stack a thousand columns at a time and
+is no back buffer, so an opaque run goes to the layer alone and a bake cannot be
+refused for want of memory. Held byte for byte to a bake in one band and to the
+software composite (`a_free_layer_baked_in_bands_holds_what_a_whole_bake_does`),
+and to a heap refusing everything (`a_bake_takes_nothing_from_the_heap`).
+
+---
+
 ## What this plan refuses
 
 Stated so a later change cannot quietly take a shortcut:
@@ -1802,6 +1858,9 @@ Stated so a later change cannot quietly take a shortcut:
 | H | publish a region's own pages instead of re-freezing the space | — | no | yes |
 | I | compose a dirty rectangle's rows in bands across a worker pool | A, B, D | no | no |
 | J | one window-frame codec, and the desktop's decode spread across it; J.2 premultiplied frames | A, I | J.2 the window frame's alpha | no |
+| M | the client's frame read where it lies | J, `plans/GPU.md` GP6 | no | no |
+| N | the frame drawn in place | M | the frames a window's region holds, and their channel order | no |
+| O | free layers baked across the pool | I | no | no |
 
 A–E are expected to dominate F entirely.
 

@@ -841,13 +841,13 @@ pub struct ARXFS<B: Block> {
     /// Host-injected retention of decompressed cluster plaintext
     /// ([`ClusterCache`], `plans/SMARTRAM.md` SMART3), or `None` for a
     /// volume that serves every read through the full transform
-    /// pipeline. Installed by [`ARXFS::with_cluster_cache`];
+    /// pipeline. Installed by [`ARXFS::set_cluster_cache`];
     /// invalidated by [`ARXFS::free_run`] and purged by
     /// [`ARXFS::rollback`], so it can never serve a stale cluster.
     cluster_cache: Option<Box<dyn ClusterCache>>,
     /// Where the data blocks reads find corrupt are recorded, or `None` for a
     /// handle the host gave no log. Installed by
-    /// [`ARXFS::with_integrity_log`].
+    /// [`ARXFS::set_integrity_log`].
     integrity: Option<IntegrityLog>,
     /// The mount's B-tree mutation scratch (`btree` module), lent to one
     /// insert or remove at a time. Held here so a steady-state mutation
@@ -881,7 +881,7 @@ pub struct ARXFS<B: Block> {
     /// module).
     draw: Draw,
     /// Blocks the system's bounded write set costs, on a volume holding the
-    /// system reserve ([`ARXFS::with_system_reserve`]); `None` holds only the
+    /// system reserve ([`ARXFS::hold_system_reserve`]); `None` holds only the
     /// release share.
     system_write_cost: Option<u64>,
     /// Whether the host was last told the volume has no space outside its
@@ -1144,19 +1144,19 @@ impl<B: Block> ARXFS<B> {
     /// [`DriverError::NoSpace`] when the ceiling derived from `backing_bytes`
     /// cannot hold one coalesced device transfer. The mount is refused here
     /// rather than accepted and left to wedge later.
-    pub fn with_writeback_bound(
-        mut self,
+    pub fn bound_writeback(
+        &mut self,
         backing_bytes: usize,
         gauge: &'static dyn PressureGauge,
         pinned: Arc<PinnedAccounting>,
-    ) -> Result<Self, DriverError> {
+    ) -> Result<(), DriverError> {
         self.bound = Some(WritebackBound::new(
             CacheBudget::from_backing(backing_bytes),
             gauge,
             pinned,
         )?);
         self.sample_pinned();
-        Ok(self)
+        Ok(())
     }
 
     /// Bytes the open transaction pins, published through the host's ledger
@@ -1232,19 +1232,15 @@ impl<B: Block> ARXFS<B> {
     /// in the injected implementation ([`ClusterCache`]). Without one,
     /// the volume behaves exactly as before. Install at mount time,
     /// before the volume serves reads.
-    #[must_use]
-    pub fn with_cluster_cache(mut self, cache: Box<dyn ClusterCache>) -> Self {
+    pub fn set_cluster_cache(&mut self, cache: Box<dyn ClusterCache>) {
         self.cluster_cache = Some(cache);
-        self
     }
 
     /// Record every data block a read finds corrupt on `log`, with the layer
     /// that rejected it. Install at mount time, before the volume serves
     /// reads.
-    #[must_use]
-    pub fn with_integrity_log(mut self, log: IntegrityLog) -> Self {
+    pub fn set_integrity_log(&mut self, log: IntegrityLog) {
         self.integrity = Some(log);
-        self
     }
 
     /// The error a read whose block at `phys` failed with `fault` reports,

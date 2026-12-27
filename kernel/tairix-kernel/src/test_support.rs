@@ -152,6 +152,11 @@ impl RegisterFile {
     pub(crate) fn word(&self, offset: usize) -> u32 {
         self.words[offset / 4].get()
     }
+
+    /// Make the word at byte `offset` read `value`.
+    pub(crate) fn set(&self, offset: usize, value: u32) {
+        self.words[offset / 4].set(value);
+    }
 }
 
 impl tairix_abi::driver::MmioMapper for RegisterFile {

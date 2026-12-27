@@ -27,7 +27,7 @@ use tairix_arch_api::backtrace::{
 };
 use tairix_arch_api::fatal::{
     self, format_hex_word, nested_fields, panic_fields, Cause, CauseWords, Entry, FatalRecord,
-    KernelFault, NestedWords, Processor, StackCorruption, KERNEL_FAULT, KERNEL_PANIC,
+    KernelFault, NestedWords, Processor, StackCorruption, HEX_WORD_LEN, KERNEL_FAULT, KERNEL_PANIC,
     KERNEL_STACK_CORRUPT, MAX_CAUSE_FIELDS,
 };
 use tairix_arch_api::fault::SlotError;
@@ -35,7 +35,7 @@ use tairix_arch_api::quiesce::StopOutcome;
 use tairix_arch_api::quiesce_stop_others_best_effort;
 use tairix_arch_api::{BootStackGuard, CpuId, KernelStackRegion};
 use tairix_log::{log, Event, Field, FieldValue, Level, Sink};
-use tairix_sync::FnCell;
+use tairix_sync::{FnCell, SpinLock};
 use tairix_util::fmt::format_u64;
 
 use crate::audit::AuditEvent;
@@ -251,29 +251,72 @@ const FRAME_CAP: usize = BACKTRACE_MAX_FRAMES;
 const FIELD_CAP: usize =
     1 + MAX_CAUSE_FIELDS + 3 + REGIME_FIELDS + MAX_TABLE_LEVELS + 2 + REG_CAP + FRAME_CAP;
 
-/// Stack storage the register and backtrace fields are formatted into.
-///
-/// Declared in [`dump`]'s frame, like the cause's [`CauseWords`], so the
-/// formatted strings outlive the assembled field list.
+/// A 64-bit word as a record spells it ([`format_hex_word`]).
+type HexWord = [u8; HEX_WORD_LEN];
+
+/// A formatted word's text.
+fn hex_text(word: &HexWord) -> &str {
+    core::str::from_utf8(word).unwrap_or("0x?")
+}
+
+/// The backtrace fields' keys, innermost frame first.
+const FRAME_KEYS: [&str; FRAME_CAP] = [
+    "frame_0", "frame_1", "frame_2", "frame_3", "frame_4", "frame_5", "frame_6", "frame_7",
+    "frame_8", "frame_9", "frame_10", "frame_11", "frame_12", "frame_13", "frame_14", "frame_15",
+    "frame_16", "frame_17", "frame_18", "frame_19", "frame_20", "frame_21", "frame_22", "frame_23",
+    "frame_24", "frame_25", "frame_26", "frame_27", "frame_28", "frame_29", "frame_30", "frame_31",
+    "frame_32", "frame_33", "frame_34", "frame_35", "frame_36", "frame_37", "frame_38", "frame_39",
+    "frame_40", "frame_41", "frame_42", "frame_43", "frame_44", "frame_45", "frame_46", "frame_47",
+    "frame_48", "frame_49", "frame_50", "frame_51", "frame_52", "frame_53", "frame_54", "frame_55",
+    "frame_56", "frame_57", "frame_58", "frame_59", "frame_60", "frame_61", "frame_62", "frame_63",
+];
+
+/// The translation-descriptor fields' keys, root downward.
+const DESC_KEYS: [&str; MAX_TABLE_LEVELS] = ["desc_0", "desc_1", "desc_2", "desc_3"];
+
+/// Storage the register and backtrace fields are formatted into.
 struct CaptureBufs {
-    regs: [[u8; 18]; REG_CAP],
-    reg_names: [&'static str; REG_CAP],
-    frames: [[u8; 18]; FRAME_CAP],
-    frame_keys: [[u8; 16]; FRAME_CAP],
-    frame_key_lens: [usize; FRAME_CAP],
+    regs: [(&'static str, HexWord); REG_CAP],
+    n_regs: usize,
+    frames: [HexWord; FRAME_CAP],
+    n_frames: usize,
 }
 
 impl CaptureBufs {
     const fn new() -> Self {
         Self {
-            regs: [[0; 18]; REG_CAP],
-            reg_names: [""; REG_CAP],
-            frames: [[0; 18]; FRAME_CAP],
-            frame_keys: [[0; 16]; FRAME_CAP],
-            frame_key_lens: [0; FRAME_CAP],
+            regs: [("", [0; HEX_WORD_LEN]); REG_CAP],
+            n_regs: 0,
+            frames: [[0; HEX_WORD_LEN]; FRAME_CAP],
+            n_frames: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.n_regs = 0;
+        self.n_frames = 0;
+    }
+
+    fn push_reg(&mut self, name: &'static str, value: u64) {
+        if let Some(slot) = self.regs.get_mut(self.n_regs) {
+            slot.0 = name;
+            let _ = format_hex_word(value, &mut slot.1);
+            self.n_regs += 1;
+        }
+    }
+
+    fn push_frame(&mut self, address: u64) {
+        if let Some(slot) = self.frames.get_mut(self.n_frames) {
+            let _ = format_hex_word(address, slot);
+            self.n_frames += 1;
         }
     }
 }
+
+/// The one full report's registers and backtrace: off the stack it is raised
+/// on, which may have little left, and off the heap, which may be what failed.
+/// The fatal latch lets one report be written, so it is claimed once a boot.
+static CAPTURE: SpinLock<CaptureBufs> = SpinLock::new(CaptureBufs::new());
 
 /// The kernel stack the faulting CPU is running on: the stack of the task
 /// currently switched in there, else the port's own boot stack.
@@ -289,62 +332,40 @@ fn walk_region(bt: &dyn CpuStateCapture, cpu: CpuId, sp: u64) -> Option<KernelSt
 }
 
 /// Capture the register snapshot and walk the backtrace into `bufs`,
-/// returning `(n_regs, n_frames, captured sp)`.
+/// returning the captured stack pointer.
 ///
 /// Allocation-free, and reads stack memory only through the rooted,
 /// bounds-checked [`RawStackReader`], so the walk never faults on a corrupt
-/// chain.
-fn capture_into(
-    bt: &dyn CpuStateCapture,
-    cpu: CpuId,
-    bufs: &mut CaptureBufs,
-) -> (usize, usize, u64) {
+/// chain. Out of line, so the snapshot is off the stack before the record is
+/// written.
+#[inline(never)]
+fn capture_into(bt: &dyn CpuStateCapture, cpu: CpuId, bufs: &mut CaptureBufs) -> u64 {
+    bufs.clear();
     let snap = bt.capture();
 
     // Explicit unwinder-critical registers first, then the named GP
     // registers the port captured.
-    let mut n_regs = 0usize;
-    let mut push_reg = |name: &'static str, value: u64| {
-        if n_regs < REG_CAP {
-            let _ = format_hex_word(value, &mut bufs.regs[n_regs]);
-            bufs.reg_names[n_regs] = name;
-            n_regs += 1;
-        }
-    };
-    push_reg("pc", snap.pc);
-    push_reg("sp", snap.sp);
-    push_reg("fp", snap.fp);
+    bufs.push_reg("pc", snap.pc);
+    bufs.push_reg("sp", snap.sp);
+    bufs.push_reg("fp", snap.fp);
     for reg in snap.named() {
-        push_reg(reg.name, reg.value);
+        bufs.push_reg(reg.name, reg.value);
     }
 
     // Frame 0 is the captured program counter (the fault site's frame);
     // the frame-pointer walk appends the caller return addresses. The walk
     // reads only within the region whoever vouched for the stack rooted, and
     // is depth-capped, so a corrupt chain terminates without faulting.
-    let mut frame_addrs = [0u64; FRAME_CAP];
-    let mut n_frames = 0usize;
     if snap.pc != 0 {
-        frame_addrs[0] = snap.pc;
-        n_frames = 1;
+        bufs.push_frame(snap.pc);
     }
     if let (Some(layout), Some(region)) = (bt.frame_layout(), walk_region(bt, cpu, snap.sp)) {
         let reader = RawStackReader { region };
         walk(&reader, snap.fp, layout, region.into(), |ra| {
-            if n_frames < FRAME_CAP {
-                frame_addrs[n_frames] = ra;
-                n_frames += 1;
-            }
+            bufs.push_frame(ra);
         });
     }
-
-    // Format each frame address as hex and its `frame_N` key.
-    for (i, addr) in frame_addrs.iter().take(n_frames).enumerate() {
-        let _ = format_hex_word(*addr, &mut bufs.frames[i]);
-        bufs.frame_key_lens[i] = format_frame_key(i, &mut bufs.frame_keys[i]);
-    }
-
-    (n_regs, n_frames, snap.sp)
+    snap.sp
 }
 
 /// The boot-stack guard's verdict for `sp`, a stack pointer the record shows,
@@ -465,29 +486,15 @@ pub(crate) fn report_stack_corruption(corruption: StackCorruption) -> ! {
     }
 }
 
-/// Format the cause-specific fields and say how many there are: a panic's
-/// source position, a kernel-mode fault's words, or a corrupt stack's check
-/// and words. Never two, and none is fabricated for another.
-fn cause_fields<'b>(
-    fatal: &Fatal<'b>,
-    words: &'b mut CauseWords,
-) -> ([Field<'b>; MAX_CAUSE_FIELDS], usize) {
+/// Add the cause-specific fields: a panic's source position, a kernel-mode
+/// fault's words, or a corrupt stack's check and words. Never two, and none is
+/// fabricated for another.
+fn cause_fields<'b>(fatal: &Fatal<'b>, words: &'b mut CauseWords, fields: &mut Fields<'_, 'b>) {
     match *fatal {
-        Fatal::Panic(location) => padded(panic_fields(location)),
-        Fatal::Fault(fault) => padded(fault.fields(words)),
-        Fatal::Stack(stack) => padded(stack.fields(words)),
+        Fatal::Panic(location) => fields.extend(&panic_fields(location)),
+        Fatal::Fault(fault) => fields.extend(&fault.fields(words)),
+        Fatal::Stack(stack) => fields.extend(&stack.fields(words)),
     }
-}
-
-/// `cause` at the front of a list as wide as the widest cause, and how many
-/// of its slots it fills.
-fn padded<const N: usize>(cause: [Field<'_>; N]) -> ([Field<'_>; MAX_CAUSE_FIELDS], usize) {
-    const { assert!(N <= MAX_CAUSE_FIELDS) };
-    let mut fields = [Field::UNSET; MAX_CAUSE_FIELDS];
-    for (slot, field) in fields.iter_mut().zip(cause) {
-        *slot = field;
-    }
-    (fields, N)
 }
 
 /// Take the display surface back from a graphical session that holds a seat.
@@ -523,17 +530,17 @@ const REGIME_FIELDS: usize = 6;
 
 /// Stack storage for the active-translation-regime fields.
 struct RegimeBufs {
-    root: [u8; 18],
-    detail: [u8; 18],
-    flushed: [u8; 18],
+    root: HexWord,
+    detail: HexWord,
+    flushed: HexWord,
 }
 
 impl RegimeBufs {
     const fn new() -> Self {
         Self {
-            root: [0; 18],
-            detail: [0; 18],
-            flushed: [0; 18],
+            root: [0; HEX_WORD_LEN],
+            detail: [0; HEX_WORD_LEN],
+            flushed: [0; HEX_WORD_LEN],
         }
     }
 }
@@ -568,6 +575,7 @@ fn hole_extent(bt: &dyn CpuStateCapture, addr: u64) -> &'static str {
 
 /// Describe the translation regime the report is running under: which root
 /// is active, and — for a fault — how its faulting address translates *now*.
+/// Answers whether that address does not translate.
 ///
 /// Whether an address translates is a property of the active root, not of the
 /// machine, so a fault report that names only the address cannot say which
@@ -576,83 +584,45 @@ fn hole_extent(bt: &dyn CpuStateCapture, addr: u64) -> &'static str {
 /// the report runs, which says the mapping changed under the faulting access.
 fn regime_fields<'b>(
     fatal: &Fatal<'_>,
-    bt: Option<&dyn CpuStateCapture>,
+    bt: &dyn CpuStateCapture,
     bufs: &'b mut RegimeBufs,
-    want_descs: &mut bool,
-) -> ([Field<'b>; REGIME_FIELDS], usize) {
-    let mut fields = [Field::UNSET; REGIME_FIELDS];
-    let Some(bt) = bt else {
-        return (fields, 0);
-    };
-    let mut n = 0usize;
+    fields: &mut Fields<'_, 'b>,
+) -> bool {
     if let Some(root) = bt.active_root() {
-        fields[n] = Field {
-            key: "root",
-            value: FieldValue::Str(format_hex_word(root, &mut bufs.root)),
-        };
-        n += 1;
+        fields.push("root", format_hex_word(root, &mut bufs.root));
     }
-    if let Some(address) = fault_address(fatal) {
-        // A data abort's syndrome says whether it was a write; re-probing the
-        // same access kind is what makes the answer comparable to the fault.
-        let (verdict, detail) = match bt.translation(address, true) {
-            Translation::Unsupported => ("unsupported", None),
-            Translation::Mapped(phys) => ("yes", Some(phys)),
-            Translation::Unmapped { status } => ("no", Some(status)),
-        };
-        fields[n] = Field {
-            key: "fault_maps",
-            value: FieldValue::Str(verdict),
-        };
-        n += 1;
-        if let Some(detail) = detail {
-            fields[n] = Field {
-                key: "fault_par",
-                value: FieldValue::Str(format_hex_word(detail, &mut bufs.detail)),
-            };
-            n += 1;
-        }
-        if verdict == "no" {
-            fields[n] = Field {
-                key: "fault_hole",
-                value: FieldValue::Str(hole_extent(bt, address)),
-            };
-            n += 1;
-            // An address the tables map but the TLB refuses is a maintenance
-            // defect, and it is indistinguishable from a clobbered table
-            // until the cached translations are discarded and the address
-            // re-probed. `yes` here means the tables were right all along.
-            match bt.translation_after_tlb_flush(address, true) {
-                Translation::Unsupported => {}
-                Translation::Mapped(phys) => {
-                    fields[n] = Field {
-                        key: "maps_after_tlbi",
-                        value: FieldValue::Str("yes"),
-                    };
-                    n += 1;
-                    fields[n] = Field {
-                        key: "par_after_tlbi",
-                        value: FieldValue::Str(format_hex_word(phys, &mut bufs.flushed)),
-                    };
-                    n += 1;
-                }
-                Translation::Unmapped { status } => {
-                    fields[n] = Field {
-                        key: "maps_after_tlbi",
-                        value: FieldValue::Str("no"),
-                    };
-                    n += 1;
-                    fields[n] = Field {
-                        key: "par_after_tlbi",
-                        value: FieldValue::Str(format_hex_word(status, &mut bufs.flushed)),
-                    };
-                    n += 1;
-                }
-            }
-        }
-        *want_descs = verdict == "no";
+    let Some(address) = fault_address(fatal) else {
+        return false;
+    };
+    // A data abort's syndrome says whether it was a write; re-probing the
+    // same access kind is what makes the answer comparable to the fault.
+    let (verdict, detail) = match bt.translation(address, true) {
+        Translation::Unsupported => ("unsupported", None),
+        Translation::Mapped(phys) => ("yes", Some(phys)),
+        Translation::Unmapped { status } => ("no", Some(status)),
+    };
+    fields.push("fault_maps", verdict);
+    if let Some(detail) = detail {
+        fields.push("fault_par", format_hex_word(detail, &mut bufs.detail));
     }
-    (fields, n)
+    if verdict != "no" {
+        return false;
+    }
+    fields.push("fault_hole", hole_extent(bt, address));
+    // An address the tables map but the TLB refuses is a maintenance defect,
+    // and it is indistinguishable from a clobbered table until the cached
+    // translations are discarded and the address re-probed. `yes` here means
+    // the tables were right all along.
+    let flushed = match bt.translation_after_tlb_flush(address, true) {
+        Translation::Unsupported => None,
+        Translation::Mapped(phys) => Some(("yes", phys)),
+        Translation::Unmapped { status } => Some(("no", status)),
+    };
+    if let Some((verdict, detail)) = flushed {
+        fields.push("maps_after_tlbi", verdict);
+        fields.push("par_after_tlbi", format_hex_word(detail, &mut bufs.flushed));
+    }
+    true
 }
 
 /// The address a fault could not reach, where the CPU named one: nothing is
@@ -665,23 +635,6 @@ fn fault_address(fatal: &Fatal<'_>) -> Option<u64> {
     }
 }
 
-/// Stack storage for the translation-descriptor fields.
-struct DescBufs {
-    values: [[u8; 18]; MAX_TABLE_LEVELS],
-    keys: [[u8; 16]; MAX_TABLE_LEVELS],
-    key_lens: [usize; MAX_TABLE_LEVELS],
-}
-
-impl DescBufs {
-    const fn new() -> Self {
-        Self {
-            values: [[0; 18]; MAX_TABLE_LEVELS],
-            keys: [[0; 16]; MAX_TABLE_LEVELS],
-            key_lens: [0; MAX_TABLE_LEVELS],
-        }
-    }
-}
-
 /// Format the active regime's raw translation descriptors for `addr`,
 /// root-downward, as `desc_0..`.
 ///
@@ -691,22 +644,14 @@ impl DescBufs {
 fn desc_fields<'b>(
     bt: &dyn CpuStateCapture,
     addr: u64,
-    bufs: &'b mut DescBufs,
-) -> ([Field<'b>; MAX_TABLE_LEVELS], usize) {
+    bufs: &'b mut [HexWord; MAX_TABLE_LEVELS],
+    fields: &mut Fields<'_, 'b>,
+) {
     let mut descs = [0u64; MAX_TABLE_LEVELS];
-    let read = bt.table_path(addr, &mut descs).min(MAX_TABLE_LEVELS);
-    for (i, desc) in descs.iter().enumerate().take(read) {
-        let _ = format_hex_word(*desc, &mut bufs.values[i]);
-        bufs.key_lens[i] = format_desc_key(i, &mut bufs.keys[i]);
+    let read = bt.table_path(addr, &mut descs);
+    for ((key, desc), text) in DESC_KEYS.into_iter().zip(descs).zip(bufs).take(read) {
+        fields.push(key, format_hex_word(desc, text));
     }
-    let mut fields = [Field::UNSET; MAX_TABLE_LEVELS];
-    for (i, field) in fields.iter_mut().enumerate().take(read) {
-        *field = Field {
-            key: core::str::from_utf8(&bufs.keys[i][..bufs.key_lens[i]]).unwrap_or("desc_?"),
-            value: FieldValue::Str(core::str::from_utf8(&bufs.values[i]).unwrap_or("0x?")),
-        };
-    }
-    (fields, read)
 }
 
 /// Emit the bare record for a report re-entered while one was already being
@@ -727,38 +672,33 @@ fn report_nested(fatal: &Fatal<'_>, first: Option<&Cause>, cpu: u32, sink: &(dyn
     );
 }
 
-/// The record's field list, accumulated in a stack array.
+/// The record's field list, accumulated in slots its writer lends it, so the
+/// list is built where it stands rather than copied there.
 ///
-/// Bounded by [`FIELD_CAP`] by construction: a `push` past the end is
-/// dropped rather than overflowing, so a port that grows its register set
-/// beyond the cap loses a field instead of corrupting the panic frame.
-struct Fields<'b> {
-    slots: [Field<'b>; FIELD_CAP],
+/// Bounded by the slots by construction: a field past the end is dropped, so
+/// a port that grows its register set beyond [`FIELD_CAP`] loses a field
+/// instead of corrupting the panic frame.
+struct Fields<'s, 'b> {
+    slots: &'s mut [Field<'b>],
     len: usize,
 }
 
-impl<'b> Fields<'b> {
-    fn new() -> Self {
-        Self {
-            slots: [Field::UNSET; FIELD_CAP],
-            len: 0,
-        }
+impl<'s, 'b> Fields<'s, 'b> {
+    fn over(slots: &'s mut [Field<'b>]) -> Self {
+        Self { slots, len: 0 }
     }
 
     fn push(&mut self, key: &'b str, value: &'b str) {
-        if self.len < FIELD_CAP {
-            self.slots[self.len] = Field {
-                key,
-                value: FieldValue::Str(value),
-            };
-            self.len += 1;
-        }
+        self.extend(&[Field {
+            key,
+            value: FieldValue::Str(value),
+        }]);
     }
 
     fn extend(&mut self, fields: &[Field<'b>]) {
         for field in fields {
-            if self.len < FIELD_CAP {
-                self.slots[self.len] = *field;
+            if let Some(slot) = self.slots.get_mut(self.len) {
+                *slot = *field;
                 self.len += 1;
             }
         }
@@ -776,6 +716,7 @@ impl<'b> Fields<'b> {
 /// is read: a report that fails inside itself — the sink, a register read, a
 /// repaint, a console drain — ends in one bare record and then silence, never
 /// a recursion that overruns the stack.
+#[inline(never)]
 fn enter_report<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> CpuId {
     let entry = fatal::enter(&fatal.cause());
     if entry == Entry::Silent {
@@ -792,27 +733,43 @@ fn enter_report<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> 
     cpu
 }
 
-/// The one fatal-report body: enter the fatal latch, reclaim the display,
-/// stop the world, emit a single audit record describing `fatal` with a
-/// register snapshot and a bounded backtrace, then halt.
+/// The one fatal-report body: enter the fatal latch, then write the full
+/// report.
 fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     let cpu = enter_report(fatal, ctx);
+    write_report(cpu, fatal, ctx)
+}
 
+/// Reclaim the display, stop the world, emit a single audit record describing
+/// `fatal` with a register snapshot and a bounded backtrace, then halt.
+///
+/// Takes no more than [`fatal::REPORT_STACK_BYTES`] of whatever stack it was
+/// raised on, its sink included. Out of line, so an entry the latch answers
+/// with a bare record needs none of this frame.
+#[inline(never)]
+fn write_report<A: KernelArch>(cpu: CpuId, fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     // A graphical session holding a seat owns the scan-out, and the text
     // console hands it over rather than drawing on the composited frame — but
     // a panic must never be invisible, so the report takes the screen back
     // whatever was on it.
     reclaim_surfaces(ctx.consoles);
 
-    // Stack-resident formatting buffers. No allocation on the panic path —
-    // it must not depend on the heap, which may itself be the source of
-    // the panic (the OOM case).
+    // No allocation on the panic path: the heap may itself be what failed.
     let mut cpu_buf = [0u8; 20];
     let mut cause_words = CauseWords::new();
     let mut regime_bufs = RegimeBufs::new();
+    let mut desc_bufs = [[0; HEX_WORD_LEN]; MAX_TABLE_LEVELS];
+    let mut asked_buf = [0u8; 20];
+    let mut stopped_buf = [0u8; 20];
+    let mut unresponsive_buf = [0u8; 20];
+    let mut overrun_buf = [0; HEX_WORD_LEN];
+    // Never waited for: held, it would cost the registers and not the record.
+    let mut capture = CAPTURE.try_lock();
+    let mut slots = [Field::UNSET; FIELD_CAP];
+    let mut fields = Fields::over(&mut slots);
 
-    let cpu_str = format_u64(u64::from(cpu), &mut cpu_buf);
-    let (cause, n_cause) = cause_fields(fatal, &mut cause_words);
+    fields.push("cpu", format_u64(u64::from(cpu), &mut cpu_buf));
+    cause_fields(fatal, &mut cause_words, &mut fields);
 
     // Stop the world *before* anything about the machine is read: a kernel
     // invariant is already broken and this core cannot resume, so peers left
@@ -832,79 +789,55 @@ fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     // The lead-up still queued goes out ahead of the record and leaves it the
     // whole ring; with the producers stopped, the drain can finish.
     ctx.arch.flush_console_blocking();
-    let mut asked_buf = [0u8; 20];
-    let mut stopped_buf = [0u8; 20];
-    let mut unresponsive_buf = [0u8; 20];
-    let asked_str = format_u64(u64::from(stop.asked), &mut asked_buf);
-    let stopped_str = format_u64(u64::from(stop.stopped), &mut stopped_buf);
-    let unresponsive_str = stop
-        .unresponsive
-        .map(|peer| format_u64(u64::from(peer), &mut unresponsive_buf));
-
-    let mut want_descs = false;
-    let (regime, n_regime) = regime_fields(fatal, ctx.backtrace, &mut regime_bufs, &mut want_descs);
-    // The raw descriptors only inform an address that failed to translate.
-    let mut desc_bufs = DescBufs::new();
-    let (descs, n_descs) = match (want_descs, ctx.backtrace, fault_address(fatal)) {
-        (true, Some(bt), Some(address)) => desc_fields(bt, address, &mut desc_bufs),
-        _ => ([Field::UNSET; MAX_TABLE_LEVELS], 0),
-    };
 
     // A port that published no post-mortem handle gets the base record
     // rather than a faked backtrace.
-    let mut capture = CaptureBufs::new();
-    let (n_regs, n_frames, guard) = match ctx.backtrace {
-        Some(bt) => {
-            let (n_regs, n_frames, captured_sp) = capture_into(bt, cpu, &mut capture);
-            (
-                n_regs,
-                n_frames,
-                guard_verdict(bt, cpu, fatal.guard_sp(captured_sp), fault_address(fatal)),
-            )
+    let guard = ctx.backtrace.and_then(|bt| {
+        let address = fault_address(fatal);
+        let absent = regime_fields(fatal, bt, &mut regime_bufs, &mut fields);
+        // The raw descriptors only inform an address that failed to translate.
+        if let Some(address) = address.filter(|_| absent) {
+            desc_fields(bt, address, &mut desc_bufs, &mut fields);
         }
-        None => (0, 0, None),
-    };
-    let mut overrun_buf = [0u8; 18];
-    let overrun_str = match guard {
-        Some(BootStackGuard::BelowStack { bytes, .. } | BootStackGuard::Faulted { bytes, .. }) => {
-            Some(format_hex_word(bytes, &mut overrun_buf))
-        }
-        _ => None,
-    };
-
-    // Assemble the one record. Every buffer the fields borrow is a local
-    // declared above, so all of them outlive the list.
-    let mut fields = Fields::new();
-    fields.push("cpu", cpu_str);
-    fields.extend(&cause[..n_cause]);
-    fields.extend(&regime[..n_regime]);
-    fields.extend(&descs[..n_descs]);
-    fields.push("peers_asked", asked_str);
-    fields.push("peers_stopped", stopped_str);
-    if let Some(peer) = unresponsive_str {
-        fields.push("peer_unresponsive", peer);
+        let captured_sp = capture_into(bt, cpu, capture.as_deref_mut()?);
+        guard_verdict(bt, cpu, fatal.guard_sp(captured_sp), address)
+    });
+    fields.push(
+        "peers_asked",
+        format_u64(u64::from(stop.asked), &mut asked_buf),
+    );
+    fields.push(
+        "peers_stopped",
+        format_u64(u64::from(stop.stopped), &mut stopped_buf),
+    );
+    if let Some(peer) = stop.unresponsive {
+        fields.push(
+            "peer_unresponsive",
+            format_u64(u64::from(peer), &mut unresponsive_buf),
+        );
     }
     // The boot stack's guard, where the port reserves one. Without it a
     // fault whose real cause was an overrun reads as an unexplained
     // corruption of whatever happened to sit below the stack.
     if let Some(verdict) = guard {
         fields.push("boot_stack_guard", verdict.label());
+        if let BootStackGuard::BelowStack { bytes, .. } | BootStackGuard::Faulted { bytes, .. } =
+            verdict
+        {
+            fields.push(
+                "boot_stack_overrun_bytes",
+                format_hex_word(bytes, &mut overrun_buf),
+            );
+        }
     }
-    if let Some(bytes) = overrun_str {
-        fields.push("boot_stack_overrun_bytes", bytes);
-    }
-    for i in 0..n_regs {
-        fields.push(
-            capture.reg_names[i],
-            core::str::from_utf8(&capture.regs[i]).unwrap_or("0x?"),
-        );
-    }
-    for i in 0..n_frames {
-        let key = &capture.frame_keys[i][..capture.frame_key_lens[i]];
-        fields.push(
-            core::str::from_utf8(key).unwrap_or("frame_?"),
-            core::str::from_utf8(&capture.frames[i]).unwrap_or("0x?"),
-        );
+    if let (Some(_), Some(capture)) = (ctx.backtrace, capture.as_deref()) {
+        for (name, value) in &capture.regs[..capture.n_regs] {
+            fields.push(name, hex_text(value));
+        }
+        let frames = &capture.frames[..capture.n_frames];
+        for (key, address) in FRAME_KEYS.into_iter().zip(frames) {
+            fields.push(key, hex_text(address));
+        }
     }
 
     let event = fatal.event();
@@ -925,37 +858,6 @@ fn dump<A: KernelArch>(fatal: &Fatal<'_>, ctx: &PanicContext<'_, A>) -> ! {
     ctx.arch.flush_console_blocking();
 
     ctx.arch.halt();
-}
-
-/// Format an indexed field key `<prefix><index>` into `buf` and return its
-/// byte length.
-///
-/// Allocation-free. `buf` must hold the prefix plus the decimal index; both
-/// callers' indices are capped well below three digits, and a prefix that
-/// would not fit is truncated rather than panicking (the report never
-/// panics).
-fn format_indexed_key(prefix: &[u8], index: usize, buf: &mut [u8; 16]) -> usize {
-    let head = prefix.len().min(buf.len());
-    buf[..head].copy_from_slice(&prefix[..head]);
-    let mut num_buf = [0u8; 20];
-    let num = format_u64(
-        u64::from(u32::try_from(index).unwrap_or(u32::MAX)),
-        &mut num_buf,
-    );
-    let num_bytes = num.as_bytes();
-    let end = (head + num_bytes.len()).min(buf.len());
-    buf[head..end].copy_from_slice(&num_bytes[..end - head]);
-    end
-}
-
-/// The backtrace field key `frame_<index>`.
-fn format_frame_key(index: usize, buf: &mut [u8; 16]) -> usize {
-    format_indexed_key(b"frame_", index, buf)
-}
-
-/// The translation-descriptor field key `desc_<index>`.
-fn format_desc_key(index: usize, buf: &mut [u8; 16]) -> usize {
-    format_indexed_key(b"desc_", index, buf)
 }
 
 #[cfg(test)]
@@ -1085,23 +987,13 @@ mod tests {
     }
 
     #[test]
-    fn format_frame_key_numbers_frames() {
-        let mut buf = [0u8; 16];
-        let n = format_frame_key(0, &mut buf);
-        assert_eq!(&buf[..n], b"frame_0");
-        let mut buf = [0u8; 16];
-        let n = format_frame_key(63, &mut buf);
-        assert_eq!(&buf[..n], b"frame_63");
-    }
-
-    #[test]
-    fn an_indexed_key_saturates_its_index_and_keeps_the_digits_that_fit() {
-        let mut buf = [0u8; 16];
-        let n = format_frame_key(usize::MAX, &mut buf);
-        assert_eq!(&buf[..n], b"frame_4294967295");
-        let mut buf = [0u8; 16];
-        let n = format_indexed_key(b"fifteen_bytes__", 42, &mut buf);
-        assert_eq!(&buf[..n], b"fifteen_bytes__4");
+    fn the_indexed_keys_number_their_fields_in_order() {
+        for (i, key) in FRAME_KEYS.into_iter().enumerate() {
+            assert_eq!(key, alloc::format!("frame_{i}"));
+        }
+        for (i, key) in DESC_KEYS.into_iter().enumerate() {
+            assert_eq!(key, alloc::format!("desc_{i}"));
+        }
     }
 
     /// A host [`CpuStateCapture`] that points the walker at a real stack
@@ -2556,12 +2448,50 @@ mod tests {
 
     /// A capture with every register named, a frame chain past the cap, and
     /// translation readings for every level: every capacity a record has.
-    struct AtEveryCap {
+    struct AtEveryCap<'a> {
         stack: KernelStackRegion,
         guard: BootStackGuardRegion,
+        /// How deep the report's stack goes, sampled as the registers are read.
+        stack_use: &'a StackUse,
     }
 
-    impl CpuStateCapture for AtEveryCap {
+    /// Where a report's stack stood: as it was raised, as the port read the
+    /// registers, and as the record reached its sink.
+    struct StackUse {
+        raised: AtomicU64,
+        captured: AtomicU64,
+        written: AtomicU64,
+    }
+
+    impl StackUse {
+        const fn new() -> Self {
+            Self {
+                raised: AtomicU64::new(0),
+                captured: AtomicU64::new(0),
+                written: AtomicU64::new(0),
+            }
+        }
+
+        /// The bytes between the raise and `point`.
+        fn down_to(&self, point: &AtomicU64) -> u64 {
+            self.raised.load(Ordering::Relaxed) - point.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Sink for StackUse {
+        fn write_event(&self, _event: &Event<'_>) {
+            self.written.store(frame_address(), Ordering::Relaxed);
+        }
+    }
+
+    /// The running frame's address.
+    #[inline(never)]
+    fn frame_address() -> u64 {
+        let here = 0u8;
+        core::ptr::from_ref(core::hint::black_box(&here)).addr() as u64
+    }
+
+    impl CpuStateCapture for AtEveryCap<'_> {
         fn profile(&self) -> BacktraceProfile {
             BacktraceProfile {
                 register_capture: Backtrace::Supported,
@@ -2569,6 +2499,9 @@ mod tests {
             }
         }
         fn capture(&self) -> RegisterSnapshot {
+            self.stack_use
+                .captured
+                .store(frame_address(), Ordering::Relaxed);
             let base = self.stack.base_addr();
             CAP_REG_NAMES.iter().zip(0u64..).fold(
                 RegisterSnapshot::new(0xffff_8000_0000_0000, base, base),
@@ -2602,12 +2535,10 @@ mod tests {
         }
     }
 
-    /// A fault report at every cap — the full register set, the full
-    /// backtrace, the regime and descriptor readings, and an overrun verdict
-    /// with its depth — carries every field. The capacity once left out the
-    /// guard's two, so a report at the caps lost its deepest frames.
-    #[test]
-    fn a_report_at_every_cap_drops_no_field() {
+    /// Write a fault report at every cap to `sink`: the full register set, the
+    /// full backtrace, the regime and descriptor readings, and an overrun
+    /// verdict with its depth.
+    fn report_at_every_cap(sink: &(dyn Sink + Sync), stack_use: &StackUse) {
         // A frame chain longer than the cap, each frame two words: the caller's
         // frame pointer, then the return address.
         let frames = BACKTRACE_MAX_FRAMES + 2;
@@ -2631,17 +2562,21 @@ mod tests {
         let guard =
             unsafe { BootStackGuardRegion::from_root(NonNull::from(&mut guard_bytes).cast(), len) };
         let overrun_sp = guard.stack_bottom_addr() - 8;
-        let capture = AtEveryCap { stack, guard };
+        let capture = AtEveryCap {
+            stack,
+            guard,
+            stack_use,
+        };
 
         let _serial = TEST_SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_panic_guard();
         let arch = TestArch::with_cpus(1);
-        let sink = &TestSink::new();
         let handle: &dyn CpuStateCapture = &capture;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let ctx = PanicContext::new(&arch, sink).with_backtrace(handle);
+            stack_use.raised.store(frame_address(), Ordering::Relaxed);
             fault_dump(
                 KernelFault {
                     syndrome: Some(0x9600_0046),
@@ -2653,7 +2588,31 @@ mod tests {
             );
         }));
         assert!(result.is_err());
+        reset_panic_guard();
+    }
 
+    /// The largest report keeps to [`fatal::REPORT_STACK_BYTES`], its sink
+    /// left a third of it. Regression: it took more than the whole of the
+    /// stacks a double fault and a boot-stack overrun are reported on.
+    #[test]
+    fn a_report_at_every_cap_keeps_to_its_share_of_the_stack() {
+        let stack_use = StackUse::new();
+        report_at_every_cap(&stack_use, &stack_use);
+        let bound = fatal::REPORT_STACK_BYTES as u64;
+        let captured = stack_use.down_to(&stack_use.captured);
+        let written = stack_use.down_to(&stack_use.written);
+        assert!(
+            captured <= bound && written <= bound * 2 / 3,
+            "{captured} bytes at the capture and {written} at the sink, of {bound}"
+        );
+    }
+
+    /// Every field a report can carry fits it. The capacity once left out the
+    /// guard's two, so a report at the caps lost its deepest frames.
+    #[test]
+    fn a_report_at_every_cap_drops_no_field() {
+        let sink = TestSink::new();
+        report_at_every_cap(&sink, &StackUse::new());
         let ev = &sink.snapshot()[0];
         let has = |key: &str| ev.fields.iter().any(|(k, _)| k == key);
         assert!(has("boot_stack_overrun_bytes"));
@@ -2670,7 +2629,6 @@ mod tests {
             ev.fields.len(),
             1 + 4 + 6 + MAX_TABLE_LEVELS + 2 + 2 + REG_CAP + FRAME_CAP
         );
-        reset_panic_guard();
     }
 
     /// A port with no probe reports no post-flush verdict, rather than one it

@@ -152,8 +152,8 @@
 //!   `resample`, the emulated screen's per-frame `SharpScaler`, the scan-out
 //!   channel encode, and the window manager's
 //!   whole-frame composite over a representative window stack. Reports ns/px
-//!   and ns/frame for a `--iters N` / `--rounds N` budget, one family at a
-//!   time with `--filter <substring>`. Wall-clock timings are load-dependent,
+//!   and ns/frame for a `--iters N` / `--rounds N` budget, for the families
+//!   each `--filter <substring>` names. Wall-clock timings are load-dependent,
 //!   so this is evidence for a completion report and is deliberately **not**
 //!   a `ci` gate; CI may run it only as a smoke check that every family still
 //!   produces a number
@@ -163,7 +163,8 @@
 //!   `crypto-constant-time`, the crypto tests under release optimisation;
 //!   `proptest --once`; `loom`, the interleaving oracle;
 //!   `fuzz --once`;
-//!   `docs-check`; `clippy`; `image`, every delivered image profile;
+//!   `docs-check`; `clippy`; `image`, every delivered image profile built and
+//!   its card booted on the emulated board;
 //!   `test --qemu --wasm`, each test once in a shuffled order; and `miri`,
 //!   the undefined-behaviour oracle
 //! - `ci-long`      — the same checks as `ci`, but for a dedicated long-lived
@@ -178,7 +179,8 @@
 //! - `image`        — build platform images via `tools/mkimage`
 //!   (`--target aarch64-rpi`: the Raspberry Pi 4 SD image; the pinned
 //!   firmware blobs are staged build inputs, see
-//!   `tools/mkimage/firmware.lock` and `docs/src/install/raspberry_pi.md`)
+//!   `tools/mkimage/firmware.lock` and `docs/src/install/raspberry_pi.md`;
+//!   `--boot` boots the finished card on QEMU's model of the board)
 //! - `run`          — build a platform image and boot it interactively in
 //!   QEMU, with a display, keyboard and mouse
 //!

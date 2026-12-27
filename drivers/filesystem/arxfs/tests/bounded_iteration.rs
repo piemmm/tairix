@@ -575,13 +575,13 @@ fn bounded_fragmented_volume(extents: u64) -> ARXFS<SparseBlock> {
     gauge.report(PressureBand::Normal);
     publish_boot_hash_key();
     let mut fs = ARXFS::format(device, 64, Keying::Key(&TEST_KEY), &mut TestEntropy(0xC3))
-        .expect("format the fixture volume")
-        .with_writeback_bound(
-            FLOOR_MACHINE_BYTES,
-            gauge,
-            std::sync::Arc::new(PinnedAccounting::new()),
-        )
-        .expect("the floor machine bounds the volume");
+        .expect("format the fixture volume");
+    fs.bound_writeback(
+        FLOOR_MACHINE_BYTES,
+        gauge,
+        std::sync::Arc::new(PinnedAccounting::new()),
+    )
+    .expect("the floor machine bounds the volume");
     let root = fs.root();
     let frag = fs
         .create(

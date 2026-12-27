@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 use tairix_abi::driver::mmio::RegisterBlock;
 use tairix_abi::driver::timing::{CompletionWait, Delay};
 use tairix_abi::driver::CompletionSignal;
-use tairix_abi::{HwNode, HwResourceKind, IrqHandle, IrqQuiesce, MmioMapper, RegisterWindow};
+use tairix_abi::{HwNode, HwResourceKind, IrqGate, IrqHandle, MmioMapper, RegisterWindow};
 use tairix_kernel_core::waitq::deadline_for;
 use tairix_kernel_core::{park_until, wait_now_ns, FallbackPark, IrqParkWaiter};
-use tairix_kernel_irq::{IrqController, IrqTable, LineWait, Quiesce, Sharer, Trigger};
+use tairix_kernel_irq::{Gate, IrqController, IrqTable, LineWait, Sharer, Trigger};
 use tairix_kernel_sec::captable::ProcessId;
 use tairix_log::Sink;
 use tairix_sync::SpinLock;
@@ -44,11 +44,11 @@ pub fn node_line(node: &HwNode) -> Result<(u32, Trigger), &'static str> {
 }
 
 /// A device another node wires to the line `node_line` gave, which may share
-/// it with the kernel: its node, and the interrupt quiesce it states inside a
+/// it with the kernel: its node, and the interrupt gate it states inside a
 /// register window of its own. `None` for a node not on the line, or one
-/// stating no quiesce inside its own windows, which may not.
+/// stating no gate inside one of its own windows, which may not.
 #[must_use]
-pub fn line_sharer(other: &HwNode, line: u32) -> Option<(u32, IrqQuiesce)> {
+pub fn line_sharer(other: &HwNode, line: u32) -> Option<(u32, IrqGate)> {
     let resources = other.resources();
     let wired = resources.iter().any(|resource| {
         resource.kind() == Some(HwResourceKind::Irq)
@@ -58,53 +58,71 @@ pub fn line_sharer(other: &HwNode, line: u32) -> Option<(u32, IrqQuiesce)> {
     if !wired {
         return None;
     }
-    let quiesce = resources
-        .iter()
-        .find_map(|resource| resource.quiesce().ok())?;
+    let gate = resources.iter().find_map(|resource| resource.gate().ok())?;
     resources
         .iter()
         .any(|resource| {
-            resource.kind() == Some(HwResourceKind::Mmio) && resource.spans(quiesce.address, 4)
+            resource.kind() == Some(HwResourceKind::Mmio)
+                && resource.spans(gate.enables, IrqGate::REGISTER_LEN)
+                && resource.spans(gate.status, IrqGate::REGISTER_LEN)
         })
-        .then_some((other.id(), quiesce))
+        .then_some((other.id(), gate))
 }
 
 /// Map each of `candidates` ([`line_sharer`]) through `map`, as the drivers
-/// the kernel lets share its line: the one register each quiesce writes,
-/// whatever the size of its device's window. One whose register cannot be
+/// the kernel lets share its line: what lies between the two registers of each
+/// gate, whatever the size of its device's window. One whose gate cannot be
 /// mapped cannot be silenced, and so does not share.
 #[must_use]
-pub fn map_sharers(candidates: &[(u32, IrqQuiesce)], map: &dyn MmioMapper) -> Vec<Sharer> {
+pub fn map_sharers(candidates: &[(u32, IrqGate)], map: &dyn MmioMapper) -> Vec<Sharer> {
     candidates
         .iter()
-        .filter_map(|&(node, quiesce)| {
-            let register = map.map_window(quiesce.address, 4).ok()?;
-            Some(Sharer {
-                node,
-                quiesce: Box::new(MappedQuiesce {
-                    register: SpinLock::new(register),
-                    value: quiesce.value,
-                }),
-            })
-        })
+        .filter_map(|&(node, gate)| Some(Sharer::new(node, Box::new(MappedGate::map(gate, map)?))))
         .collect()
 }
 
-/// A sharing driver's device, silenced through a kernel mapping of the
-/// register its node's quiesce names.
-struct MappedQuiesce {
-    register: SpinLock<RegisterWindow>,
-    value: u32,
+/// A sharing driver's device's interrupt gate, through a kernel mapping of it.
+struct MappedGate {
+    registers: SpinLock<RegisterWindow>,
+    /// The enables' offset in the mapping.
+    enables: usize,
+    /// The status's offset in the mapping.
+    status: usize,
 }
 
-impl Quiesce for MappedQuiesce {
-    fn apply(&self) {
-        let register = self.register.lock();
+impl MappedGate {
+    fn map(gate: IrqGate, map: &dyn MmioMapper) -> Option<Self> {
+        let base = gate.enables.min(gate.status);
+        let offset = |register: u64| usize::try_from(register - base).ok();
+        let (enables, status) = (offset(gate.enables)?, offset(gate.status)?);
+        let len = usize::try_from(IrqGate::REGISTER_LEN)
+            .ok()
+            .and_then(|register| enables.max(status).checked_add(register))?;
+        Some(Self {
+            registers: SpinLock::new(map.map_window(base, len).ok()?),
+            enables,
+            status,
+        })
+    }
+}
+
+impl Gate for MappedGate {
+    fn raised(&self) -> bool {
+        let registers = self.registers.lock();
+        // A device that will not say is asked through its driver.
+        registers
+            .read32(self.status)
+            .and_then(|status| Ok(status & registers.read32(self.enables)? != 0))
+            .unwrap_or(true)
+    }
+
+    fn shut(&self) {
+        let registers = self.registers.lock();
         // Read back, so the device has taken the write before the line is
         // unmasked; a register that refuses either is one the device left.
-        let _ = register
-            .write32(0, self.value)
-            .and_then(|()| register.read32(0));
+        let _ = registers
+            .write32(self.enables, 0)
+            .and_then(|()| registers.read32(self.enables));
     }
 }
 
@@ -187,7 +205,7 @@ impl LineHost {
     ) -> Result<ArmedLine, &'static str> {
         let handle = self
             .table
-            .bind_kernel(line, owner, sharers)
+            .bind_kernel(line, trigger, owner, sharers)
             .map_err(|_| "floor: bind the device line")?
             .handle;
         // The trigger is configured while the line is still masked.
@@ -255,7 +273,7 @@ mod tests {
 
     use super::{line_sharer, map_sharers, node_line, FloorCompletion, LineHost};
     use crate::test_support::{NoRegisters, NullSink, RegisterFile};
-    use tairix_abi::IrqQuiesce;
+    use tairix_abi::IrqGate;
 
     const OWNER: ProcessId = ProcessId(7);
     const LINE: u32 = 5;
@@ -330,7 +348,10 @@ mod tests {
         assert!(host
             .bind(LINE, Some(Trigger::Level), OWNER, Vec::new())
             .is_err());
-        assert!(host.table.bind_kernel(LINE, OWNER, Vec::new()).is_ok());
+        assert!(host
+            .table
+            .bind_kernel(LINE, None, OWNER, Vec::new())
+            .is_ok());
     }
 
     fn node_with(resources: &[HwResource]) -> HwNode {
@@ -380,14 +401,18 @@ mod tests {
 
     const SHARER: u32 = 4;
     const SHARER_WINDOW: u64 = 0xFE30_0000;
+    const GATE: IrqGate = IrqGate {
+        enables: SHARER_WINDOW + 0x38,
+        status: SHARER_WINDOW + 0x30,
+    };
 
-    /// The node of a device on `line` stating its quiesce at `address`.
-    fn sharer_on(line: u64, address: u64) -> HwNode {
+    /// The node of a device on `line` stating `gate`.
+    fn sharer_on(line: u64, gate: IrqGate) -> HwNode {
         let mut node = HwNode::new(SHARER, 0, HwDeviceClass::Bus);
         for resource in [
             HwResource::mmio(SHARER_WINDOW, 0x100),
             HwResource::irq_at(line, 0),
-            HwResource::irq_quiesce(IrqQuiesce { address, value: 0 }),
+            HwResource::irq_gate(gate),
         ] {
             node.push_resource(resource).expect("room");
         }
@@ -395,28 +420,32 @@ mod tests {
     }
 
     #[test]
-    fn a_device_on_the_line_stating_a_quiesce_in_its_own_window_may_share_it() {
-        let shares = line_sharer(&sharer_on(126, SHARER_WINDOW + 0x38), 126);
+    fn a_device_on_the_line_stating_a_gate_in_its_own_window_may_share_it() {
         assert_eq!(
-            shares,
-            Some((
-                SHARER,
-                IrqQuiesce {
-                    address: SHARER_WINDOW + 0x38,
-                    value: 0
-                }
-            ))
+            line_sharer(&sharer_on(126, GATE), 126),
+            Some((SHARER, GATE))
         );
         assert_eq!(
-            line_sharer(&sharer_on(127, SHARER_WINDOW + 0x38), 126),
+            line_sharer(&sharer_on(127, GATE), 126),
             None,
             "another line"
         );
-        assert_eq!(
-            line_sharer(&sharer_on(126, 0xFE40_0038), 126),
-            None,
-            "a quiesce outside its own windows is another device's register"
-        );
+        for gate in [
+            IrqGate {
+                enables: 0xFE40_0038,
+                ..GATE
+            },
+            IrqGate {
+                status: 0xFE40_0030,
+                ..GATE
+            },
+        ] {
+            assert_eq!(
+                line_sharer(&sharer_on(126, gate), 126),
+                None,
+                "a register outside its own windows is another device's"
+            );
+        }
         let mut silent = HwNode::new(SHARER, 0, HwDeviceClass::Bus);
         silent
             .push_resource(HwResource::irq_at(126, 0))
@@ -429,22 +458,39 @@ mod tests {
     }
 
     #[test]
-    fn a_mapped_sharer_is_silenced_by_writing_its_quiesce_in_its_window() {
-        let candidate = line_sharer(&sharer_on(126, SHARER_WINDOW + 0x38), 126).unwrap();
-        let registers = RegisterFile::new(SHARER_WINDOW, 0x100, 0xFFFF_FFFF);
-        let sharers = map_sharers(&[candidate], &registers);
+    fn a_mapped_sharer_raises_its_line_while_what_it_enables_is_signalled() {
+        let registers = RegisterFile::new(SHARER_WINDOW, 0x100, 0);
+        let sharers = map_sharers(&[(SHARER, GATE)], &registers);
+        let raised = |status, enables| {
+            registers.set(0x30, status);
+            registers.set(0x38, enables);
+            sharers[0].gate.raised()
+        };
+        assert!(raised(0b0110, 0b0010));
+        assert!(!raised(0b0100, 0b0010), "nothing it signals is enabled");
+        assert!(!raised(0, u32::MAX), "nothing to signal");
+        assert!(!raised(u32::MAX, 0), "nothing enabled");
+    }
+
+    #[test]
+    fn a_mapped_sharer_is_silenced_through_its_gate_alone() {
+        let registers = RegisterFile::new(SHARER_WINDOW, 0x100, u32::MAX);
+        let sharers = map_sharers(&[(SHARER, GATE)], &registers);
         assert_eq!(sharers.len(), 1);
         assert_eq!(sharers[0].node, SHARER);
         assert_eq!(
             registers.asked(),
-            [(SHARER_WINDOW + 0x38, 4)],
-            "its one register mapped, not its window"
+            [(GATE.status, 12)],
+            "its gate mapped, not its window"
         );
-        sharers[0].quiesce.apply();
+        sharers[0].gate.shut();
+        assert!(!sharers[0].gate.raised());
         assert_eq!(registers.word(0x38), 0, "the signal enables cleared");
-        assert_eq!(registers.word(0x34), 0xFFFF_FFFF, "and nothing beside them");
+        for beside in [0x30, 0x34, 0x3C] {
+            assert_eq!(registers.word(beside), u32::MAX, "and nothing beside them");
+        }
         assert!(
-            map_sharers(&[candidate], &NoRegisters).is_empty(),
+            map_sharers(&[(SHARER, GATE)], &NoRegisters).is_empty(),
             "a window that cannot be mapped cannot be silenced, so does not share"
         );
     }

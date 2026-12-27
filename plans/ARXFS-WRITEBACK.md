@@ -337,7 +337,7 @@ letting it wait out a window measured when memory was plentiful.
 
 ## 6. The bound — done
 
-`WritebackBound` (`lib/writeback`), installed by `ARXFS::with_writeback_bound` and
+`WritebackBound` (`lib/writeback`), installed by `ARXFS::bound_writeback` and
 assembled per mount by `kernel/tairix-kernel::writeback_bound`.
 
 - **Ceiling** derived from discovered RAM (`AGENTS.md` §24.1), not a constant:

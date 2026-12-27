@@ -17,9 +17,9 @@ validated fail-closed against an untrusted, possibly-hostile disk
 
 - A scheme-neutral model in *device logical blocks* (64-bit LBAs, large
   enough for GPT): `Partition`, `PartitionType` (`FatBoot`,
-  `ARXFSSystem`, `ARXFSRoot`, `Other`), and an inline `PartitionTable`.
+  `ARXFSSystem`, `ARXFSRoot`, `Other`), and a `PartitionTable` on the heap.
 - `parse_partition_table(dev)` — detect MBR vs GPT and parse, returning
-  the neutral table.
+  the neutral table, or refusing it where the heap cannot hold it.
 - `mbr` — the classic MBR scheme, writing and reading through one extent
   validator: `encode` (the image author, by role), `encode_entries` (a DOS
   disk's author: each entry's type byte and active flag, and the CHS

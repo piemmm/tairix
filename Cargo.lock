@@ -3907,6 +3907,7 @@ dependencies = [
  "tairix-collections",
  "tairix-fuzzseed",
  "tairix-hash",
+ "tairix-inline",
  "tairix-kernel-sec",
  "tairix-log",
  "tairix-sync",
@@ -4803,6 +4804,7 @@ dependencies = [
  "tairix-abi",
  "tairix-arch-api",
  "tairix-binfmt",
+ "tairix-fdt",
  "tairix-itest-witness",
  "tairix-test-audio-wire",
 ]

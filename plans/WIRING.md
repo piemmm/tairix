@@ -664,10 +664,10 @@ The single largest aarch64 gap, closed by mirroring the riscv64 port-side
     the firmware `cpu-release-addr` word and the kernel's own
     `SECONDARY_KERNEL_RELEASE` park word, and the argument-free
     trampoline recovers the dense id from the published affinity table
-    (EL2-capable via the shared `_el2_establish_and_drop`). No
-    `-M raspi4b` in the pinned QEMU, so the end-to-end release is an
-    on-metal acceptance item; discovery/alignment/fail-closed logic is
-    host-tested. See `docs/src/platform/aarch64.md`.
+    (EL2-capable via the shared `_el2_establish_and_drop`). Every Pi image
+    the gate builds releases its secondaries this way on `-M raspi4b`;
+    discovery/alignment/fail-closed logic is host-tested. See
+    `docs/src/platform/aarch64.md`.
   - *The QEMU vertical names the `virt` conduit (`hvc`) directly* rather
     than parsing the tree at runtime: QEMU's ELF `-kernel` boot hands no
     DTB pointer (`x0 = 0`, unlike the Linux Image protocol), and the

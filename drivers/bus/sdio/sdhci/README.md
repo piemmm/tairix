@@ -52,10 +52,11 @@ data lines, and a failed transfer aborts the function's on the card.
 ## The shared line
 
 The controller's line is the EMMC2 floor's, which the kernel drives. The
-port states the write that silences this controller (zero at its signal
-enables), so the kernel can bound how long this driver holds the line; when
-it does, the next wait is told, and the engine writes the signal enables
-back (`docs/src/security/irq.md`).
+port states this controller's interrupt gate, its signal enables and its
+interrupt status, so the kernel reads whose interrupt each is: the disk's
+neither wake this driver nor wait for it. The kernel bounds how long the
+driver leaves its own unserviced by clearing the signal enables; the next
+wait is told, and the engine writes them back (`docs/src/security/irq.md`).
 
 ## Capabilities
 

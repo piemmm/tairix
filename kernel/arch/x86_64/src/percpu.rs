@@ -48,11 +48,16 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+use tairix_arch_api::fatal::REPORT_STACK_BYTES;
+
 use crate::gdt::{self, PerCpuGdt};
 use crate::interrupts::Idt;
 
 /// Size of one IST stack in bytes: 16 KiB.
 pub const IST_STACK_BYTES: usize = 16 * 1024;
+
+// A double fault is reported from its own stack, with room for its handler.
+const _: () = assert!(REPORT_STACK_BYTES <= IST_STACK_BYTES * 3 / 4);
 
 /// IST index used for the `#DF` (Double Fault, vector 8) gate. SDM Vol
 /// 3A §6.14.5 specifies that `#DF` *must* use an IST in any production

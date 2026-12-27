@@ -170,10 +170,9 @@ sink is the console listed at index 0.
 
 Delivered by `plans/BOOTLOADER.md` B3. What this plan needs from it is
 recorded there: the GOP mode choice, the framebuffer tag, and the firmware
-entropy seed (the second source `plans/OPEN-DEFECTS.md` D166 needs). B3
-verifies the kernel's signature under B6's policy, so F3 also waits on B6.
-The kernel's multiboot2 entry has not run on a live boot since the harness
-moved to PVH; the multiboot2 parse `kernel/arch/x86_64/src/bootinfo.rs`
+entropy seed. B3 verifies the kernel's signature under B6's policy, so F3 also
+waits on B6. The kernel's multiboot2 entry has not run on a live boot since the
+harness moved to PVH; the multiboot2 parse `kernel/arch/x86_64/src/bootinfo.rs`
 dispatches to (`lib/multiboot2`) is host-tested and fuzzed only. B3's OVMF
 vertical is its first live boot on the current tree.
 

@@ -1490,20 +1490,15 @@ where
                 _ => {}
             }
         }
-        // The unkeyed row is the wait's timer; each member line waits under its
-        // own key, so another line's fire leaves this wait parked.
+        // The unkeyed row is the wait's timer; each member waits under its
+        // binding's own key, so another's fire leaves this wait parked.
         hear(file(&crate::waitq::IRQ_WAITQ, WakeKey::NONE, deadline_ns));
         for m in members.iter().filter(|m| m.kind == WaitSourceKind::Irq) {
-            if let Some(line) = self
-                .irq
-                .line_for(IrqHandle::from_raw(m.id), caller.process())
-            {
-                hear(file(
-                    &crate::waitq::IRQ_WAITQ,
-                    crate::waitq::irq_line_key(line),
-                    crate::waitq::NO_DEADLINE,
-                ));
-            }
+            hear(file(
+                &crate::waitq::IRQ_WAITQ,
+                crate::waitq::irq_key(IrqHandle::from_raw(m.id)),
+                crate::waitq::NO_DEADLINE,
+            ));
         }
         if let Some(key) = child_key {
             hear(file(
@@ -9367,9 +9362,7 @@ where
         // it, and only a line's first binder configures it: the others would
         // rewrite a line already in use.
         let bound = match origin {
-            Some(node) => self
-                .irq
-                .bind_wired(line, process, caller.caps.proc_id(), node),
+            Some(node) => self.irq.bind_wired(line, trigger, process, node),
             None => self.irq.bind(line, process),
         }
         .map_err(tairix_kernel_irq::IrqError::to_errno)?;
@@ -9406,10 +9399,11 @@ where
     }
 
     fn irq_rearm(&self, caller: &CallerContext<'_>, handle: IrqHandle) -> SyscallResult {
-        // Owner-checked by the table: a forged handle arms nothing. A refusal
-        // at the controller leaves the line as it was, as every re-arm does.
+        // Owner-checked by the table: a forged handle lets nothing go. A
+        // refusal at the controller leaves the line as it was, as every re-arm
+        // does.
         self.irq
-            .rearm(handle, caller.process(), self.irq_controller)
+            .serviced(handle, caller.process(), self.irq_controller)
             .map(|_| 0)
             .ok_or(Errno::NotFound)
     }
@@ -9455,12 +9449,9 @@ where
         // tiny value (fail closed). `block_until_ready`
         // recomputes the identical deadline from its own first reading.
         let deadline_ns = self.arch.monotonic_ns(cpu).saturating_add(timeout_ns);
-        // Under the line's key, so another line's fire leaves it parked; a
-        // handle naming no line of the caller's is refused by the wait itself.
-        let key = self
-            .irq
-            .line_for(handle, caller.process())
-            .map_or(crate::waitq::WakeKey::NONE, crate::waitq::irq_line_key);
+        // Under the binding's key, so a fire not its own leaves it parked; a
+        // handle that is not the caller's is refused by the wait itself.
+        let key = crate::waitq::irq_key(handle);
         crate::waitq::IRQ_WAITQ.register_keyed(key, task, deadline_ns)?;
         let outcome = block_until_ready(self.irq, handle, caller.process(), timeout_ns, &waiter);
         // Leave the wait set and re-point the one-shot at the nearest
@@ -22232,6 +22223,101 @@ mod tests {
             .unwrap();
     }
 
+    /// An interrupt line a kernel service shares with the driver of node
+    /// [`Self::NODE`], whose device raises it until the kernel silences it.
+    struct SharedLine {
+        service: tairix_kernel_irq::BindOutcome,
+        now: &'static core::sync::atomic::AtomicU64,
+        shuts: &'static core::sync::atomic::AtomicU32,
+    }
+
+    impl SharedLine {
+        const LINE: u32 = 5;
+        const NODE: u32 = 12;
+        const SERVICE: ProcessId = ProcessId(0x99);
+
+        fn bind(irq: &IrqTable) -> Self {
+            use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+            struct Stepped(&'static AtomicU64);
+            impl tairix_kernel_irq::MonotonicClock for Stepped {
+                fn now_ns(&self) -> u64 {
+                    self.0.load(Ordering::SeqCst)
+                }
+            }
+            struct Raising(&'static AtomicU32);
+            impl tairix_kernel_irq::Gate for Raising {
+                fn raised(&self) -> bool {
+                    self.0.load(Ordering::SeqCst) == 0
+                }
+                fn shut(&self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let now: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(1_000)));
+            irq.set_clock(crate::forever(Box::new(Stepped(now))))
+                .expect("clock installs once");
+            let shuts: &'static AtomicU32 = crate::forever(Box::new(AtomicU32::new(0)));
+            let sharer = tairix_kernel_irq::Sharer::new(Self::NODE, Box::new(Raising(shuts)));
+            let service = irq
+                .bind_kernel(
+                    Self::LINE,
+                    Some(tairix_kernel_irq::Trigger::Level),
+                    Self::SERVICE,
+                    alloc::vec![sharer],
+                )
+                .expect("the service binds");
+            Self {
+                service,
+                now,
+                shuts,
+            }
+        }
+
+        /// Grant `process` the line as its node's driver.
+        fn grant(aspaces: &RwLock<AddressSpaceRegistry>, process: ProcessId) {
+            aspaces
+                .write()
+                .mint_node_grant(
+                    process,
+                    HwResource::irq(u64::from(Self::LINE), 1),
+                    Self::NODE,
+                )
+                .unwrap();
+        }
+
+        /// The driver's device fires the line and goes unserviced past the
+        /// budget, for which the service has it silenced.
+        fn outstay(&self, irq: &IrqTable, driver: ProcessId) {
+            use core::sync::atomic::Ordering;
+            assert_eq!(
+                irq.fire(Self::LINE, &PermissiveController),
+                Ok(FireOutcome::Marked)
+            );
+            self.now
+                .fetch_add(tairix_kernel_irq::SHARE_HOLD_NS, Ordering::SeqCst);
+            let settled = irq
+                .settle_shared(
+                    self.service.handle,
+                    Self::SERVICE,
+                    irq.now_ns(),
+                    &PermissiveController,
+                )
+                .expect("the service's binding");
+            assert_eq!(
+                *settled.silences,
+                [tairix_kernel_irq::Silence {
+                    owner: Some(driver),
+                    node: Self::NODE,
+                    line: Self::LINE,
+                    cause: tairix_kernel_irq::SilenceCause::Hold,
+                }]
+            );
+            assert_eq!(self.shuts.load(Ordering::SeqCst), 1);
+        }
+    }
+
     /// Records each trigger it is asked for, and gives a line an edge only
     /// where `edge` says it can.
     struct TriggerController {
@@ -22624,12 +22710,13 @@ mod tests {
         assert_eq!(h.irq_wait(&ctx, IrqHandle::from_raw(raw), 0), Ok(0));
     }
 
-    /// A driver that has taken its fire and serviced its device arms its
-    /// binding without parking, which unmasks a line no binding holds; one
-    /// with a fire still to take leaves it masked, and a forged handle arms
-    /// nothing.
+    /// A driver that has serviced its device lets its line go without
+    /// parking, unmasking one no binding holds. A level is raised again while
+    /// its device asserts, so a fire not yet taken is answered with it; a
+    /// message is not, so that fire stays for the next wait. A forged handle
+    /// lets nothing go.
     #[test]
-    fn irq_rearm_arms_a_serviced_binding_and_leaves_an_untaken_fire() {
+    fn irq_rearm_lets_a_serviced_line_go() {
         use core::sync::atomic::{AtomicU64, Ordering};
 
         struct Rearms(AtomicU64);
@@ -22661,27 +22748,31 @@ mod tests {
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         );
-        grant_line(&aspaces, &ctx, 5);
-        let handle = IrqHandle::from_raw(h.irq_bind(&ctx, 5).expect("bind"));
+        let rearms = || ctl.0.swap(0, Ordering::SeqCst);
+        SharedLine::grant(&aspaces, ctx.process());
+        aspaces
+            .write()
+            .mint_grant(ctx.process(), HwResource::message_irq(6, 0))
+            .unwrap();
 
-        irq.fire(5, &ctl).expect("fire");
-        assert_eq!(h.irq_rearm(&ctx, handle), Ok(0));
+        let level = h.irq_bind(&ctx, SharedLine::LINE).map(IrqHandle::from_raw);
+        let level = level.expect("bind");
+        irq.fire(SharedLine::LINE, &ctl).expect("fire");
+        assert_eq!(h.irq_rearm(&ctx, level), Ok(0));
+        assert_eq!(rearms(), 1, "serviced, the line goes on");
+        assert_eq!(h.irq_wait(&ctx, level, 0), Err(Errno::TimedOut));
+
+        let message = h.irq_bind(&ctx, 6).map(IrqHandle::from_raw).expect("bind");
+        irq.fire(6, &ctl).expect("fire");
+        assert_eq!(h.irq_rearm(&ctx, message), Ok(0));
+        assert_eq!(rearms(), 0, "a fire to take holds the line");
         assert_eq!(
-            ctl.0.load(Ordering::SeqCst),
-            0,
-            "a fire to take holds the line"
-        );
-        assert_eq!(
-            h.irq_wait(&ctx, handle, 0),
+            h.irq_wait(&ctx, message, 0),
             Ok(0),
             "and is still there to take"
         );
-        assert_eq!(h.irq_rearm(&ctx, handle), Ok(0));
-        assert_eq!(
-            ctl.0.load(Ordering::SeqCst),
-            1,
-            "serviced, the line goes on"
-        );
+        assert_eq!(h.irq_rearm(&ctx, message), Ok(0));
+        assert_eq!(rearms(), 1);
 
         assert_eq!(
             h.irq_rearm(&ctx, IrqHandle::from_raw(0xDEAD)),
@@ -22759,30 +22850,12 @@ mod tests {
             .any(|(k, v)| k == "line" && v == "5"));
     }
 
-    /// A driver sharing a kernel service's line that holds it masked past the
-    /// hold budget has its device silenced by the kernel: its `irq_wait`
-    /// answers `Silenced`, recorded on the audit log, and its binding stands.
+    /// A driver sharing a kernel service's line that leaves its device
+    /// unserviced past the budget has it silenced by the kernel: its
+    /// `irq_wait` answers `Silenced`, recorded on the audit log, and its
+    /// binding stands.
     #[test]
     fn irq_wait_reports_a_silenced_sharer_and_audits_it() {
-        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-        use tairix_kernel_irq::{MonotonicClock, Quiesce, Sharer, SHARE_HOLD_NS};
-
-        struct SteppedClock(&'static AtomicU64);
-        impl MonotonicClock for SteppedClock {
-            fn now_ns(&self) -> u64 {
-                self.0.load(Ordering::SeqCst)
-            }
-        }
-        struct CountingQuiesce(&'static AtomicU32);
-        impl Quiesce for CountingQuiesce {
-            fn apply(&self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        const LINE: u32 = 5;
-        const NODE: u32 = 7;
-        const SERVICE: tairix_kernel_sec::ProcessId = tairix_kernel_sec::ProcessId(0x99);
-
         install_trace_filter();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
@@ -22793,23 +22866,7 @@ mod tests {
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let permissive = PermissiveController;
-
-        let now: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(1_000)));
-        irq.set_clock(crate::forever(Box::new(SteppedClock(now))))
-            .expect("clock installs once");
-        let applied: &'static AtomicU32 = crate::forever(Box::new(AtomicU32::new(0)));
-        let service = irq
-            .bind_kernel(
-                LINE,
-                SERVICE,
-                alloc::vec![Sharer {
-                    node: NODE,
-                    quiesce: Box::new(CountingQuiesce(applied)),
-                }],
-            )
-            .expect("the service binds");
-
+        let shared = SharedLine::bind(&irq);
         let caps = make_caps_record(8, &[CapabilityId::IRQ_BIND], sink);
         let ctx = CallerContext {
             task_id: SecTaskId(8),
@@ -22818,29 +22875,10 @@ mod tests {
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         );
-        aspaces
-            .write()
-            .mint_node_grant(ctx.process(), HwResource::irq(u64::from(LINE), 1), NODE)
-            .unwrap();
-        let handle =
-            IrqHandle::from_raw(h.irq_bind(&ctx, LINE).expect("the node's driver may share"));
-
-        assert_eq!(irq.fire(LINE, &permissive), Ok(FireOutcome::Marked));
-        now.fetch_add(SHARE_HOLD_NS, Ordering::SeqCst);
-        let mut acted = alloc::vec::Vec::new();
-        let settled = irq.settle_shared(
-            service.handle,
-            SERVICE,
-            irq.now_ns(),
-            &permissive,
-            &mut |action| acted.push(action),
-        );
-        assert!(settled.is_some_and(|settled| settled.silenced));
-        assert!(matches!(
-            acted[..],
-            [tairix_kernel_irq::SharerAction::Silenced { owner, .. }] if owner == ctx.process()
-        ));
-        assert_eq!(applied.load(Ordering::SeqCst), 1);
+        SharedLine::grant(&aspaces, ctx.process());
+        let bound = h.irq_bind(&ctx, SharedLine::LINE);
+        let handle = IrqHandle::from_raw(bound.expect("the node's driver may share"));
+        shared.outstay(&irq, ctx.process());
 
         sink.clear();
         assert_eq!(h.irq_wait(&ctx, handle, 0), Err(Errno::Silenced));
@@ -58932,22 +58970,6 @@ mod tests {
     /// to tell, once, before the set waits as before.
     #[test]
     fn waitset_wait_leaves_a_silenced_member_for_its_own_wait_to_tell() {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        use tairix_kernel_irq::{MonotonicClock, Quiesce, Sharer, SHARE_HOLD_NS};
-
-        struct SteppedClock(&'static AtomicU64);
-        impl MonotonicClock for SteppedClock {
-            fn now_ns(&self) -> u64 {
-                self.0.load(Ordering::SeqCst)
-            }
-        }
-        struct Quiet;
-        impl Quiesce for Quiet {
-            fn apply(&self) {}
-        }
-        const NODE: u32 = 12;
-        const SERVICE: tairix_kernel_sec::ProcessId = tairix_kernel_sec::ProcessId(0x99);
-
         install_trace_filter();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
@@ -58963,21 +58985,8 @@ mod tests {
             .register(ProcessId(owner), space, physmap)
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
-        let now: &'static AtomicU64 = crate::forever(Box::new(AtomicU64::new(1_000)));
-        irq.set_clock(crate::forever(Box::new(SteppedClock(now))))
-            .expect("clock installs once");
-        let service = irq
-            .bind_kernel(
-                5,
-                SERVICE,
-                alloc::vec![Sharer {
-                    node: NODE,
-                    quiesce: Box::new(Quiet),
-                }],
-            )
-            .expect("the service binds");
+        let shared = SharedLine::bind(&irq);
         let ctl = UnsupportedController;
-        let permissive = PermissiveController;
         let caps = make_caps_record(owner, &[CapabilityId::IRQ_BIND], sink);
         let ctx = CallerContext {
             task_id: SecTaskId(owner),
@@ -58987,29 +58996,11 @@ mod tests {
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         );
         let set = h.waitset_create(&ctx).expect("create");
-        aspaces
-            .write()
-            .mint_node_grant(ProcessId(owner), HwResource::irq(5, 1), NODE)
-            .unwrap();
-        let line = h.irq_bind(&ctx, 5).expect("bind");
+        SharedLine::grant(&aspaces, ctx.process());
+        let line = h.irq_bind(&ctx, SharedLine::LINE).expect("bind");
         h.waitset_ctl(&ctx, set, WS_OP_ADD, WS_KIND_IRQ, line, 0x1234)
             .expect("add irq member");
-
-        let _ = irq.fire(5, &permissive);
-        now.fetch_add(SHARE_HOLD_NS, Ordering::SeqCst);
-        let mut acted = alloc::vec::Vec::new();
-        let settled = irq.settle_shared(
-            service.handle,
-            SERVICE,
-            irq.now_ns(),
-            &permissive,
-            &mut |action| acted.push(action),
-        );
-        assert!(settled.is_some_and(|settled| settled.silenced));
-        assert!(matches!(
-            acted[..],
-            [tairix_kernel_irq::SharerAction::Silenced { owner, .. }] if owner == ctx.process()
-        ));
+        shared.outstay(&irq, ctx.process());
 
         sink.clear();
         assert_eq!(h.waitset_wait(&ctx, set, 0, 0x2000), Err(Errno::Silenced));

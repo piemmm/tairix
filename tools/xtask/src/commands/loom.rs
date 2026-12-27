@@ -25,6 +25,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
+use crate::commands::filter::Filter;
 use crate::commands::libtest::Account;
 use crate::commands::parallel::{self, Job};
 use crate::Context;
@@ -192,32 +193,27 @@ const DENY_WARNINGS: [&str; 2] = ["-D", "warnings"];
 
 /// Parsed `loom` arguments.
 pub struct Options {
-    /// Restrict the run to one package.
-    package: Option<String>,
+    /// The packages the run is restricted to.
+    packages: Filter,
     /// List the targets and exit.
     list: bool,
 }
 
-/// Parse `--package <name>` and `--list`.
+/// Parse `--package <name>`, once for each package, and `--list`.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut opts = Options {
-        package: None,
+        packages: Filter::default(),
         list: false,
     };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.to_str() {
             Some("--list") => opts.list = true,
-            Some("--package" | "-p") => {
-                let name = rest
-                    .next()
-                    .ok_or_else(|| "loom: --package needs a value".to_string())?;
-                opts.package = Some(name.to_string_lossy().into_owned());
-            }
+            Some("--package" | "-p") => opts.packages.take("loom", "--package", &mut rest)?,
             _ => {
                 return Err(format!(
                     "loom: unexpected argument {}; usage: cargo xtask loom \
-                     [--package <name>] [--list]",
+                     [--package <name>]... [--list]",
                     arg.display()
                 ))
             }
@@ -228,20 +224,8 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
 
 /// The targets a run covers, honouring `--package`.
 fn selected(opts: &Options) -> Result<Vec<&'static Target>, String> {
-    let Some(name) = opts.package.as_deref() else {
-        return Ok(TARGETS.iter().collect());
-    };
-    match TARGETS.iter().find(|t| t.package == name) {
-        Some(target) => Ok(vec![target]),
-        None => Err(format!(
-            "loom: unknown package `{name}`; known: {}",
-            TARGETS
-                .iter()
-                .map(|t| t.package)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+    opts.packages
+        .named("loom", "--package", TARGETS, |t| t.package)
 }
 
 /// Model-check every selected crate, failing closed.
@@ -366,10 +350,26 @@ mod tests {
         assert_eq!(picked[0].package, "tairix-sync");
     }
 
+    /// Regression: a second name replaced the first, so a run of both
+    /// model-checked one and passed.
+    #[test]
+    fn each_package_named_adds_to_the_run() {
+        let asked = ["--package", "tairix-kernel-mem", "-p", "tairix-sync"];
+        let opts = parse(&args(&asked)).expect("filter");
+        let picked = selected(&opts).expect("known packages");
+        let run: Vec<_> = picked.iter().map(|t| t.package).collect();
+        assert_eq!(run, ["tairix-sync", "tairix-kernel-mem"]);
+    }
+
     #[test]
     fn an_unknown_package_is_refused_rather_than_silently_running_nothing() {
-        let opts = parse(&args(&["--package", "nope"])).expect("filter");
-        assert!(selected(&opts).is_err());
+        for named in [
+            &["--package", "nope"][..],
+            &["-p", "tairix-sync", "-p", "nope"],
+        ] {
+            let opts = parse(&args(named)).expect("filter");
+            assert!(selected(&opts).is_err());
+        }
     }
 
     #[test]

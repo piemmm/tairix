@@ -110,7 +110,7 @@ pub struct UserLayout {
 /// overflows.
 #[must_use]
 pub fn derive_user_layout(
-    image: &LoadImage,
+    image: &LoadImage<'_>,
     bias: u64,
     stack_reserve_pages: u64,
     stack_commit_pages: u64,
@@ -157,7 +157,7 @@ pub fn derive_user_layout(
 /// carries at least one segment (the decoder refuses an image with none), so
 /// there is no "no segments" answer to give.
 #[must_use]
-pub fn image_load_base(image: &LoadImage, bias: u64) -> Option<u64> {
+pub fn image_load_base(image: &LoadImage<'_>, bias: u64) -> Option<u64> {
     let mut lowest = None;
     for segment in image.segments() {
         let seg_base = segment.relocated_vaddr(bias).ok()?;
@@ -353,7 +353,7 @@ where
 pub fn build_process_image<P, A>(
     space: &mut AddressSpace<P>,
     physmap: &dyn PhysMap,
-    image: &LoadImage,
+    image: &LoadImage<'_>,
     image_bytes: &[u8],
     bias: u64,
     stack: &UserStack,
@@ -929,9 +929,9 @@ mod tests {
             content: vec![0u8; 16],
         }];
         let (mut bytes, _) = image_bytes(0x1000, &specs);
-        let image = LoadImage::parse(&bytes, &TAG).unwrap();
         // Truncate the content so the declared file range no longer fits.
         bytes.truncate(bytes.len() - 4);
+        let image = LoadImage::parse(&bytes, &TAG).unwrap();
         let mut space = AddressSpace::new(HostPageTable::new());
         let sim = sim();
         let err = build_process_image(

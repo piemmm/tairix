@@ -43,8 +43,8 @@ use tairix_inline::ArrayVec;
 use tairix_parallel::JobRunner;
 
 use super::{
-    compose_row, encode_segment, resolve_chrome, Compositor, Planned, Presentation, RowLayers,
-    RowRound, RowTargets, Scanout, ShownBy, MIN_PARALLEL_BAND_PX,
+    compose_row, encode_segment, resolve_chrome, window_layers, Compositor, Planned, Presentation,
+    RowLayers, RowRound, RowTargets, Scanout, ShownBy, MIN_PARALLEL_BAND_PX,
 };
 use crate::chrome::WindowChrome;
 use crate::color::{Color, DitherRow, Pixel};
@@ -453,8 +453,6 @@ pub(super) struct Stack {
     hidden: Region,
     /// What of a frame's composed region the base shows, held for its buffer.
     shown: Region,
-    /// A row a free layer is composed through before it is encoded.
-    scratch: Vec<Pixel>,
     /// The layers' other vector, which each reconcile builds the next stack
     /// in, so a layered frame allocates none.
     spare: Vec<Layer>,
@@ -472,7 +470,6 @@ impl Stack {
             shape: Shape::Based,
             hidden: Region::new(),
             shown: Region::new(),
-            scratch: Vec::new(),
             spare: Vec::new(),
             presented_at: None,
         }
@@ -1930,17 +1927,10 @@ impl Compositor {
             chrome,
             shadow,
             order,
+            runner,
             ..
         } = self;
-        let Some(stack) = layers.as_mut() else {
-            return;
-        };
-        let Stack {
-            layers: held_layers,
-            scratch,
-            ..
-        } = stack;
-        for layer in held_layers.iter_mut() {
+        for layer in layers.iter_mut().flat_map(|stack| &mut stack.layers) {
             let (Some(id), Some(Role::Free), Some(target)) =
                 (layer.window(), layer.role(), layer.target())
             else {
@@ -1955,14 +1945,12 @@ impl Compositor {
             let at = layer.at;
             let source = (window, resolve_chrome(chrome, &epoch, id, &fallback));
             let held = &mut layer.held[target];
-            // A bake the scratch row could not be had for leaves the buffer
-            // stale and unstaged, for the next frame to finish.
-            if held.stale.rects().iter().all(|&local| {
-                bake_window(source, shadow, at, local, (bytes, stride), *order, scratch)
-            }) {
-                held.stale.clear();
-                layer.staged = Some(target);
+            for &local in held.stale.rects() {
+                let target = (&mut *bytes, stride);
+                bake_window(source, shadow, (at, local), target, *order, *runner);
             }
+            held.stale.clear();
+            layer.staged = Some(target);
         }
     }
 
@@ -1974,15 +1962,11 @@ impl Compositor {
             return;
         };
         let sprites = self.pointer.sprites();
-        let order = self.order;
-        let Some(stack) = self.layers.as_mut() else {
-            return;
-        };
-        let Stack {
-            layers, scratch, ..
-        } = stack;
-        let Some(layer) = layers
+        let (order, runner) = (self.order, self.runner);
+        let Some(layer) = self
+            .layers
             .iter_mut()
+            .flat_map(|stack| &mut stack.layers)
             .find(|layer| layer.source == Source::Pointer && layer.fits(bounds))
         else {
             return;
@@ -1998,10 +1982,9 @@ impl Compositor {
         let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
             return;
         };
-        if bake_sprites(&sprites, bounds, (bytes, stride), order, scratch) {
-            layer.held[target].stale.clear();
-            layer.staged = Some(target);
-        }
+        bake_sprites(&sprites, bounds, (bytes, stride), order, runner);
+        layer.held[target].stale.clear();
+        layer.staged = Some(target);
     }
 
     /// Give the pointer to the display's cursor plane where it can ride it,
@@ -2222,27 +2205,16 @@ fn bake_view(layer: &mut Layer, view: &View, engine: &mut dyn LayerPresenter, or
     layer.staged = Some(target);
 }
 
-/// Encode the `local` part of a layer at `at` into its `bytes`, read from
-/// `source`, whose top-left lies at `origin` on screen.
-fn encode_from(
-    (source, origin): (&Surface, Point),
-    at: Rect,
+/// Hand `visit` each row of the `local` part of a layer's `bytes`, `stride`
+/// bytes a row, in bands spread across `runner`: how far down `local` it is,
+/// and its bytes there.
+fn each_row(
     local: Rect,
     (bytes, stride): (&mut [u8], u32),
-    order: ChannelOrder,
     runner: &dyn JobRunner,
+    visit: &(dyn Fn(u32, &mut [u8]) + Sync),
 ) {
-    let read = Rect::new(
-        at.left()
-            .saturating_add(local.left())
-            .saturating_sub(origin.x),
-        at.top()
-            .saturating_add(local.top())
-            .saturating_sub(origin.y),
-        local.width,
-        local.height,
-    );
-    let (Some((lx, ly)), Some((sx, sy))) = (local.surface_origin(), read.surface_origin()) else {
+    let Some((left, top)) = local.surface_origin() else {
         return;
     };
     let (stride, rows, cols) = (stride as usize, local.height as usize, local.width as usize);
@@ -2252,12 +2224,12 @@ fn encode_from(
     )
     .max(1) as usize;
     let (Some(region), Some(band_bytes)) = (
-        bytes.get_mut(ly as usize * stride..),
+        bytes.get_mut(top as usize * stride..),
         per_band.checked_mul(stride),
     ) else {
         return;
     };
-    let (first_byte, row_bytes) = (lx as usize * 4, cols * 4);
+    let (first_byte, row_bytes) = (left as usize * 4, cols * 4);
     let pieces = region
         .chunks_mut(band_bytes.max(1))
         .take(rows.div_ceil(per_band))
@@ -2265,17 +2237,43 @@ fn encode_from(
     tairix_parallel::for_each_drawn(runner, pieces, &|(band, chunk): (usize, &mut [u8])| {
         for (step, row) in chunk.chunks_mut(stride.max(1)).enumerate() {
             let line = band * per_band + step;
-            let Ok(y) = u32::try_from(line) else { break };
             if line >= rows {
                 break;
             }
-            let (Some((_, pixels)), Some(dst)) = (
-                source.row_span(sy.saturating_add(y), sx, local.width),
+            if let (Ok(line), Some(row)) = (
+                u32::try_from(line),
                 row.get_mut(first_byte..first_byte + row_bytes),
-            ) else {
-                continue;
-            };
-            encode_segment(dst, pixels, order, u8::MAX);
+            ) {
+                visit(line, row);
+            }
+        }
+    });
+}
+
+/// Encode the `local` part of a layer at `at` into its `target` bytes, read
+/// from `source`, whose top-left lies at `origin` on screen.
+fn encode_from(
+    (source, origin): (&Surface, Point),
+    at: Rect,
+    local: Rect,
+    target: (&mut [u8], u32),
+    order: ChannelOrder,
+    runner: &dyn JobRunner,
+) {
+    let read = Point::new(
+        at.left()
+            .saturating_add(local.left())
+            .saturating_sub(origin.x),
+        at.top()
+            .saturating_add(local.top())
+            .saturating_sub(origin.y),
+    );
+    let (Ok(left), Ok(top)) = (u32::try_from(read.x), u32::try_from(read.y)) else {
+        return;
+    };
+    each_row(local, target, runner, &|line, row| {
+        if let Some((_, pixels)) = source.row_span(top.saturating_add(line), left, local.width) {
+            encode_segment(row, pixels, order, u8::MAX);
         }
     });
 }
@@ -2356,44 +2354,29 @@ fn bake_frost(
     layer.staged = Some(target);
 }
 
-/// Compose `window` alone over nothing for the `local` part of its layer at
-/// `at`, and encode it into the layer's `bytes`; `false` when no scratch row
-/// could be had.
+/// Columns a bake blends at a time, in a row of its own on the stack: enough
+/// that a wide row is not slowed by its pieces.
+const BAKE_COLS: usize = 1024;
+
+/// Compose `source`, a window with its furniture, alone over nothing for the
+/// `local` part of its layer at `at`, and encode it into the layer's `target`
+/// bytes.
 fn bake_window(
-    (window, chrome): (&Window, Option<&WindowChrome>),
+    source: (&Window, Option<&WindowChrome>),
     shadow: &ShadowKit,
-    at: Rect,
-    local: Rect,
-    (bytes, stride): (&mut [u8], u32),
+    (at, local): (Rect, Rect),
+    target: (&mut [u8], u32),
     order: ChannelOrder,
-    scratch: &mut Vec<Pixel>,
-) -> bool {
-    let Some((lx, ly)) = local.surface_origin() else {
-        return true;
-    };
-    let width = local.width as usize;
-    if !reserve_row(scratch, width) {
-        return false;
-    }
-    let stride = stride as usize;
-    let first_x = at.left().saturating_add_unsigned(lx);
-    for line in 0..local.height {
-        let row = ly.saturating_add(line);
-        let y = at.top().saturating_add_unsigned(row);
-        let start = row as usize * stride + lx as usize * 4;
-        let (Some(dst), Some(back)) = (
-            bytes.get_mut(start..start + width * 4),
-            scratch.get_mut(..width),
-        ) else {
-            continue;
-        };
+    runner: &dyn JobRunner,
+) {
+    let left = at.left().saturating_add(local.left());
+    let top = at.top().saturating_add(local.top());
+    each_row(local, target, runner, &|line, row| {
+        let y = top.saturating_add_unsigned(line);
         let mut laid: ArrayVec<RowLayer<'_>, 2> = ArrayVec::new();
-        if let Some(cast) = window.shadow_row(y, shadow) {
-            let _ = laid.try_push(RowLayer::Shadow(cast));
-        }
-        if let Some(body) = window.row(y, chrome) {
-            let _ = laid.try_push(RowLayer::Body(body));
-        }
+        window_layers(source, shadow, y, |layer| {
+            let _ = laid.try_push(layer);
+        });
         let front = match laid.last() {
             Some(RowLayer::Body(body)) => Some(body),
             _ => None,
@@ -2406,70 +2389,60 @@ fn bake_window(
             front,
             overlays: &[],
         };
-        let _work = compose_row(
-            &layers,
-            RowTargets {
+        let round = RowRound {
+            reveal: u8::MAX,
+            dither: DitherRow::at(y.cast_unsigned()),
+        };
+        each_piece(row, left, |back, frame, first_x| {
+            let targets = RowTargets {
                 back,
-                frame: Some(dst),
-            },
-            first_x,
-            order,
-            RowRound {
-                reveal: u8::MAX,
-                dither: DitherRow::at(y.cast_unsigned()),
-            },
-        );
-    }
-    true
+                kept: false,
+                frame: Some(frame),
+            };
+            let _work = compose_row(&layers, targets, first_x, order, round);
+        });
+    });
 }
 
-/// Lay the pointer overlay's `sprites` over nothing into its layer at `at`;
-/// `false` when no scratch row could be had.
+/// Lay the pointer overlay's `sprites` over nothing into its layer at `at`.
 fn bake_sprites(
     sprites: &[Sprite<'_>],
     at: Rect,
-    (bytes, stride): (&mut [u8], u32),
+    target: (&mut [u8], u32),
     order: ChannelOrder,
-    scratch: &mut Vec<Pixel>,
-) -> bool {
-    let width = at.width as usize;
-    if !reserve_row(scratch, width) {
-        return false;
-    }
-    let stride = stride as usize;
-    for line in 0..at.height {
+    runner: &dyn JobRunner,
+) {
+    let whole = Rect::new(0, 0, at.width, at.height);
+    each_row(whole, target, runner, &|line, row| {
         let y = at.top().saturating_add_unsigned(line);
-        let start = line as usize * stride;
-        let (Some(dst), Some(row)) = (
-            bytes.get_mut(start..start + width * 4),
-            scratch.get_mut(..width),
-        ) else {
-            continue;
-        };
-        row.fill(Pixel::TRANSPARENT);
         let dither = DitherRow::at(y.cast_unsigned());
         let mut runs: ArrayVec<SpriteRun<'_>, MAX_SPRITES> = ArrayVec::new();
         for run in sprites.iter().filter_map(|sprite| sprite.run(y)) {
             let _ = runs.try_push(run);
         }
-        for run in &runs {
-            let _blended = blend_run(row, at.left(), run.pixels, run.left, run.opacity, dither);
-        }
-        encode_segment(dst, row, order, u8::MAX);
-    }
-    true
+        each_piece(row, at.left(), |back, frame, first_x| {
+            back.fill(Pixel::TRANSPARENT);
+            for run in &runs {
+                let _blended = blend_run(back, first_x, run.pixels, run.left, run.opacity, dither);
+            }
+            encode_segment(frame, back, order, u8::MAX);
+        });
+    });
 }
 
-/// Grow `scratch` to hold a row of `width` pixels, answering whether it does.
-fn reserve_row(scratch: &mut Vec<Pixel>, width: usize) -> bool {
-    if scratch.len() >= width {
-        return true;
+/// Hand `bake` a layer's `row` from screen column `left`, [`BAKE_COLS`] at a
+/// time: pixels to blend in, whatever they last held, the row's bytes for
+/// them, and the column they begin at.
+fn each_piece(row: &mut [u8], left: i32, mut bake: impl FnMut(&mut [Pixel], &mut [u8], i32)) {
+    let mut back = [Pixel::TRANSPARENT; BAKE_COLS];
+    let mut first_x = left;
+    for frame in row.chunks_mut(BAKE_COLS * 4) {
+        let Some(back) = back.get_mut(..frame.len() / 4) else {
+            return;
+        };
+        bake(back, frame, first_x);
+        first_x = first_x.saturating_add_unsigned(u32::try_from(back.len()).unwrap_or(u32::MAX));
     }
-    if scratch.try_reserve(width - scratch.len()).is_err() {
-        return false;
-    }
-    scratch.resize(width, Pixel::TRANSPARENT);
-    true
 }
 
 #[cfg(test)]

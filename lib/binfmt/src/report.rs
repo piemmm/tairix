@@ -98,14 +98,14 @@ fn program(image: &[u8], base: usize, out: &mut Builder) {
         Err(error) => return out.stop(base + LoadHeader::WIRE_LEN, &error.to_string()),
     };
     let table = base + LoadHeader::WIRE_LEN;
-    let segments = view.segments();
+    let count = view.segments().count();
     out.record(
         table,
         "segments",
-        segments.len() * Segment::WIRE_LEN,
-        format_args!("{}", counted(segments.len(), "segment", "segments")),
+        count * Segment::WIRE_LEN,
+        format_args!("{}", counted(count, "segment", "segments")),
     );
-    for segment in segments {
+    for segment in view.segments() {
         out.fact(
             0,
             format_args!(
@@ -121,7 +121,7 @@ fn program(image: &[u8], base: usize, out: &mut Builder) {
     let needed = view.needed_libraries().count();
     if needed > 0 {
         out.record(
-            table + segments.len() * Segment::WIRE_LEN,
+            table + count * Segment::WIRE_LEN,
             "libraries",
             needed * NeededLibrary::WIRE_LEN,
             format_args!("{needed} needed"),
@@ -130,7 +130,7 @@ fn program(image: &[u8], base: usize, out: &mut Builder) {
             out.fact(0, format_args!("{}", clean(library.as_bytes())));
         }
     }
-    for (index, segment) in segments.iter().enumerate() {
+    for (index, segment) in view.segments().enumerate() {
         let at = usize::try_from(segment.file_offset).unwrap_or(usize::MAX);
         let len = usize::try_from(segment.file_size).unwrap_or(usize::MAX);
         out.record(

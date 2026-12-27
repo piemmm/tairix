@@ -1,18 +1,20 @@
 //! Writing a flattened device tree, for a build tool emitting one for firmware
-//! to read — a device-tree overlay among them.
+//! to read — a device-tree overlay among them — or handing one on as a board's
+//! firmware would.
 //!
 //! The blob is the Devicetree Specification v0.4 layout the reader takes: the
-//! header, an empty memory-reservation block (its terminating entry), the
-//! structure block and the strings block, each property name stored once.
+//! header, the memory-reservation block, in a new tree its terminating entry
+//! alone, the structure block and the strings block, each property name stored
+//! once.
 
 use alloc::vec::Vec;
 
-use crate::{FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_MAGIC, FDT_PROP};
+use crate::{be_u32, Fdt, Node, FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_MAGIC, FDT_PROP};
 
 /// Bytes of the header.
 const HEADER_LEN: usize = 40;
 
-/// Bytes of the memory-reservation block: its terminating entry alone.
+/// Bytes of one entry of the memory-reservation block, which one of zeros ends.
 const RESERVATION_LEN: usize = 16;
 
 /// The version written, and the oldest it stays readable as.
@@ -29,6 +31,8 @@ pub enum FdtWriteError {
     BadName,
     /// A block a 32-bit offset cannot reach.
     TooLarge,
+    /// A tree to add to whose blocks do not lie whole within it.
+    Malformed,
 }
 
 /// A tree being written, node by node.
@@ -178,7 +182,13 @@ impl FdtWriter {
     /// The blob as written, whether or not it is well formed.
     fn emit(mut self) -> Vec<u8> {
         self.token(FDT_END);
-        let structure_at = HEADER_LEN + RESERVATION_LEN;
+        self.assemble(&[0; RESERVATION_LEN], 0)
+    }
+
+    /// The blocks laid out behind their header, `reservations` first, for a
+    /// tree booted on the CPU numbered `boot_cpu`.
+    fn assemble(mut self, reservations: &[u8], boot_cpu: u32) -> Vec<u8> {
+        let structure_at = HEADER_LEN + reservations.len();
         let strings_at = structure_at + self.structure.len();
         let total = strings_at + self.strings.len();
         let header = [
@@ -189,7 +199,7 @@ impl FdtWriter {
             self.offset(HEADER_LEN),
             VERSION,
             LAST_COMPATIBLE_VERSION,
-            0,
+            boot_cpu,
             self.offset(self.strings.len()),
             self.offset(self.structure.len()),
         ];
@@ -197,7 +207,7 @@ impl FdtWriter {
         for field in header {
             blob.extend_from_slice(&field.to_be_bytes());
         }
-        blob.resize(structure_at, 0);
+        blob.extend_from_slice(reservations);
         blob.extend_from_slice(&self.structure);
         blob.extend_from_slice(&self.strings);
         blob
@@ -216,13 +226,7 @@ impl FdtWriter {
         if self.roots != 1 || self.depth != 0 {
             return Err(FdtWriteError::Unbalanced);
         }
-        let blob = self.emit();
-        // `emit` saturates an offset it cannot write, so a blob past a
-        // 32-bit reach is found only once it is laid out.
-        if u32::try_from(blob.len()).is_err() {
-            return Err(FdtWriteError::TooLarge);
-        }
-        Ok(blob)
+        within_reach(self.emit())
     }
 
     /// The blob a test laid out, malformed or not, for the reader to meet.
@@ -231,6 +235,61 @@ impl FdtWriter {
     pub fn build(self) -> Vec<u8> {
         self.emit()
     }
+}
+
+/// `blob`, refused past a 32-bit reach: an offset it could not write was
+/// saturated, which shows only once it is laid out.
+fn within_reach(blob: Vec<u8>) -> Result<Vec<u8>, FdtWriteError> {
+    if u32::try_from(blob.len()).is_err() {
+        return Err(FdtWriteError::TooLarge);
+    }
+    Ok(blob)
+}
+
+impl Node<'_> {
+    /// The tree this node is of with one more property on it, the first of its
+    /// own, and everything else byte for byte what it was: what firmware does
+    /// to the tree it hands a kernel.
+    ///
+    /// # Errors
+    ///
+    /// [`FdtWriteError::BadName`], [`FdtWriteError::TooLarge`], or
+    /// [`FdtWriteError::Malformed`] for a tree whose memory reservations have
+    /// no end.
+    pub fn with_property(&self, name: &str, value: &[u8]) -> Result<Vec<u8>, FdtWriteError> {
+        let tree = Fdt::new(self.blob).map_err(|_| FdtWriteError::Malformed)?;
+        let block =
+            |from: usize, to: usize| self.blob.get(from..to).ok_or(FdtWriteError::Malformed);
+        let mut writer = FdtWriter {
+            strings: block(self.strings_off, self.strings_off + self.strings_size)?.to_vec(),
+            structure: block(tree.struct_off, self.props_pos)?.to_vec(),
+            depth: 1,
+            roots: 1,
+            fault: None,
+        };
+        writer.prop(name, value);
+        writer
+            .structure
+            .extend_from_slice(block(self.props_pos, self.struct_end)?);
+        if let Some(fault) = writer.fault {
+            return Err(fault);
+        }
+        let boot_cpu = be_u32(self.blob, 28).ok_or(FdtWriteError::Malformed)?;
+        within_reach(writer.assemble(reservations(self.blob)?, boot_cpu))
+    }
+}
+
+/// `blob`'s memory reservations, the entry of zeros that ends them included.
+fn reservations(blob: &[u8]) -> Result<&[u8], FdtWriteError> {
+    let block = be_u32(blob, 16)
+        .and_then(|at| blob.get(at as usize..))
+        .ok_or(FdtWriteError::Malformed)?;
+    let (entries, _) = block.as_chunks::<RESERVATION_LEN>();
+    let last = entries
+        .iter()
+        .position(|entry| *entry == [0; RESERVATION_LEN])
+        .ok_or(FdtWriteError::Malformed)?;
+    Ok(entries[..=last].as_flattened())
 }
 
 #[cfg(test)]

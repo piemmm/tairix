@@ -35,7 +35,7 @@ pub const CNTHCTL_EL2_HANDOFF: u64 = 0b11;
 
 /// `CPTR_EL2` hand-off value: exactly the ARMv8.0 RES1 bits (`[13:12]`
 /// and `[9:0]`) — `TFP` (bit 10, FP/SIMD trap) and `TCPAC` (bit 31,
-/// `CPACR_EL1` trap) are clear, so EL1's `enable_fp_el1` and every NEON
+/// `CPACR_EL1` trap) are clear, so EL1's enabling of FP/SIMD and every NEON
 /// instruction the compiler emits run untrapped.
 pub const CPTR_EL2_HANDOFF: u64 = 0x33FF;
 

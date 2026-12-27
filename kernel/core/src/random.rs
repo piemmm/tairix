@@ -11,14 +11,10 @@
 //! # Why a trait object
 //!
 //! [`OutputReserve<E, N>`] is generic over its entropy source `E` and buffer
-//! size `N`, but the syscall handler must not be generic over them: it reads
-//! the reserve through one borrow held in `KernelState`, and the concrete
-//! entropy seam is supplied later (the platform-RNG `EntropySource`,
-//! is still pending — see [`NullEntropy`]). [`RandomReserve`] is the
-//! object-safe view the handler depends on; `KernelState` stores a
-//! `Box<dyn RandomReserve + Send + Sync>` and swaps in a seeded reserve when
-//! the entropy seam lands, without touching the `random_get` ABI signature
-//! (no interface creep — security by default).
+//! size `N`, but the syscall handler must not be: it reads the reserve through
+//! one borrow held in `KernelState`. [`RandomReserve`] is the object-safe view
+//! it depends on, over the unseeded reserve the kernel boots with
+//! ([`NullEntropy`]) and the seeded one that replaces it ([`seeded_reserve`]).
 //!
 //! # Fail closed
 //!
@@ -88,9 +84,8 @@ where
 /// source so a reserve always exists, but it is **never seeded from it**:
 /// every draw reports [`EntropyError::Unavailable`], so the reserve stays
 /// [`ReserveError::NotReady`] and `random_get` fails closed with
-/// [`Errno::EntropyNotReady`] until the platform-RNG `EntropySource` (
-/// the same seam the encrypted-swap key is drawn from) is installed and
-/// the reserve re-seeded. A genuinely dead source is exactly what says a blocking draw must fail closed on rather than park forever.
+/// [`Errno::EntropyNotReady`] until the boot path replaces it with a seeded one
+/// ([`seeded_reserve`]).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullEntropy;
 
@@ -134,12 +129,6 @@ impl ArchEntropy {
         Self {
             source: source.filter(|port| port.profile().provides_hardware_entropy()),
         }
-    }
-
-    /// Whether a usable hardware source backs this one.
-    #[must_use]
-    pub(crate) fn is_present(&self) -> bool {
-        self.source.is_some()
     }
 }
 
@@ -253,8 +242,11 @@ impl<A: SchedulerArch + Send + Sync> IrqDispatchObserver for IrqEntropyObserver<
 /// contribution consumed at the initial seed and wiped, so it is the source
 /// of last resort that lets the reserve seed on an emulated/virtualised
 /// machine whose CPU offers neither a hardware RNG nor usable timing jitter.
-pub type KernelEntropy<A> = MixedPair<
-    MixedPair<MixedPair<ArchEntropy, JitterSource<ArchTicks<A>>>, InterruptPoolSource<'static>>,
+pub type KernelEntropy<A> = EntropyMix<'static, ArchTicks<A>>;
+
+/// [`KernelEntropy`] over the timing clock `T` and an interrupt pool.
+type EntropyMix<'p, T> = MixedPair<
+    MixedPair<MixedPair<ArchEntropy, JitterSource<T>>, InterruptPoolSource<'p>>,
     BootSeedSource,
 >;
 
@@ -262,29 +254,61 @@ pub type KernelEntropy<A> = MixedPair<
 /// CSPRNG is seeded from it.
 ///
 /// The architecture boot path captures the seed it discovered — the device
-/// tree's `/chosen/rng-seed` on an FDT platform — into this latch through
-/// [`capture_boot_entropy_seed`], and [`take_boot_seed_source`] moves it into
-/// the one-shot [`BootSeedSource`] the reserve seeds from, wiping the latch.
-/// The latch keeps `lib/rng` and the seeding logic architecture-neutral: the
-/// only per-arch part is *reading* the seed from the platform's boot data.
-struct BootSeedLatch {
-    seed: [u8; MAX_BOOT_SEED_LEN],
-    /// Valid seed length in `seed`; `0` means no seed captured.
+/// tree's `/chosen/rng-seed` on an FDT platform — through
+/// [`capture_boot_entropy_seed`], and [`seeded_reserve`] takes it as the
+/// one-shot [`BootSeedSource`] the reserve seeds from, wiping the latch. Only
+/// *reading* the seed from the platform's boot data is per-architecture.
+struct BootSeedLatch(SpinLock<LatchedSeed>);
+
+/// What a [`BootSeedLatch`] holds.
+struct LatchedSeed {
+    bytes: [u8; MAX_BOOT_SEED_LEN],
+    /// Valid length of `bytes`; `0` means no seed is held.
     len: usize,
     /// Set once the seed has been moved into the reserve, so a late or
     /// duplicate capture cannot resurrect consumed material.
     taken: bool,
 }
 
-/// The one boot-seed latch, written once at boot and consumed once at seed
-/// time. Guarded by a spinlock because the capture (early boot, one CPU) and
-/// the take (the seeding step) are distinct call sites; the critical section
-/// is a short byte copy, never a steady-state spin.
-static BOOT_SEED: SpinLock<BootSeedLatch> = SpinLock::new(BootSeedLatch {
-    seed: [0u8; MAX_BOOT_SEED_LEN],
-    len: 0,
-    taken: false,
-});
+impl BootSeedLatch {
+    const fn new() -> Self {
+        Self(SpinLock::new(LatchedSeed {
+            bytes: [0; MAX_BOOT_SEED_LEN],
+            len: 0,
+            taken: false,
+        }))
+    }
+
+    /// Hold `bytes`, up to [`MAX_BOOT_SEED_LEN`] of them, unless a seed was
+    /// captured before.
+    fn capture(&self, bytes: &[u8]) {
+        let mut latched = self.0.lock();
+        if latched.taken || latched.len != 0 || bytes.is_empty() {
+            return;
+        }
+        let n = bytes.len().min(MAX_BOOT_SEED_LEN);
+        latched.bytes[..n].copy_from_slice(&bytes[..n]);
+        latched.len = n;
+    }
+
+    /// The seed as a one-shot source, wiped from the latch, or an empty
+    /// source, which contributes nothing, where none is held.
+    fn take(&self) -> BootSeedSource {
+        let mut latched = self.0.lock();
+        if latched.len == 0 {
+            return BootSeedSource::empty();
+        }
+        let source = BootSeedSource::new(&latched.bytes[..latched.len]);
+        latched.bytes.zeroize();
+        latched.len = 0;
+        latched.taken = true;
+        source
+    }
+}
+
+/// The boot's one seed latch, captured into early by the port and taken from
+/// when the reserve is seeded.
+static BOOT_SEED: BootSeedLatch = BootSeedLatch::new();
 
 /// Capture up to [`MAX_BOOT_SEED_LEN`] bytes of firmware-provided boot-seed
 /// material for the kernel CSPRNG seed.
@@ -297,29 +321,7 @@ static BOOT_SEED: SpinLock<BootSeedLatch> = SpinLock::new(BootSeedLatch {
 /// them with every other source and the DRBG conditions the result before any
 /// caller sees output; they are never trusted alone.
 pub fn capture_boot_entropy_seed(bytes: &[u8]) {
-    let mut latch = BOOT_SEED.lock();
-    if latch.taken || latch.len != 0 || bytes.is_empty() {
-        return;
-    }
-    let n = bytes.len().min(MAX_BOOT_SEED_LEN);
-    latch.seed[..n].copy_from_slice(&bytes[..n]);
-    latch.len = n;
-}
-
-/// Move the captured boot seed into a one-shot [`BootSeedSource`], wiping the
-/// latch. Returns [`BootSeedSource::empty`] when no seed was captured (the
-/// common case on a machine with a working hardware RNG), so the mix simply
-/// gains a source that contributes nothing.
-pub(crate) fn take_boot_seed_source() -> BootSeedSource {
-    let mut latch = BOOT_SEED.lock();
-    if latch.taken || latch.len == 0 {
-        return BootSeedSource::empty();
-    }
-    let source = BootSeedSource::new(&latch.seed[..latch.len]);
-    latch.seed.zeroize();
-    latch.len = 0;
-    latch.taken = true;
-    source
+    BOOT_SEED.capture(bytes);
 }
 
 /// The reserve type the kernel installs once seeded, over the mixed
@@ -340,29 +342,49 @@ pub type SeededReserve<A> = OutputReserve<KernelEntropy<A>>;
 pub fn seeded_reserve<A: crate::KernelArch + 'static>(
     arch: &Arc<A>,
 ) -> Result<(SeededReserve<A>, &'static str), &'static str> {
-    let hardware = ArchEntropy::new(arch.platform_entropy());
-    let mut jitter = JitterSource::new(ArchTicks::new(Arc::clone(arch)));
-    // Probed once so the record says whether jitter contributes: an emulated
-    // counter fails its health tests.
-    let jitter_healthy = {
-        let mut probe = [0u8; 8];
-        jitter.fill(&mut probe).is_ok()
-    };
+    seeded_from(
+        ArchEntropy::new(arch.platform_entropy()),
+        ArchTicks::new(Arc::clone(arch)),
+        &IRQ_ENTROPY_POOL,
+        BOOT_SEED.take(),
+    )
+}
+
+/// [`seeded_reserve`] over these sources, `clock`'s timing jitter among them.
+fn seeded_from<T: TimeSource>(
+    mut hardware: ArchEntropy,
+    clock: T,
+    interrupts: &InterruptEntropyPool,
+    boot_seed: BootSeedSource,
+) -> Result<(OutputReserve<EntropyMix<'_, T>>, &'static str), &'static str> {
+    let mut jitter = JitterSource::new(clock);
+    // Drawn from before it is named: a port may hold an instruction this CPU
+    // lacks, and an emulated counter fails the jitter's health tests.
+    let sources = seed_sources(
+        answers(&mut hardware),
+        answers(&mut jitter),
+        boot_seed.has_seed(),
+    );
     // The interrupt pool contributes nothing until interrupts have flowed,
     // but folds fresh timing into every reseed.
-    let interrupt = InterruptPoolSource::new(&IRQ_ENTROPY_POOL);
-    let boot_seed = take_boot_seed_source();
-    let sources = seed_sources(hardware.is_present(), jitter_healthy, boot_seed.has_seed());
     let mixed = MixedPair::new(
-        MixedPair::new(MixedPair::new(hardware, jitter), interrupt),
+        MixedPair::new(
+            MixedPair::new(hardware, jitter),
+            InterruptPoolSource::new(interrupts),
+        ),
         boot_seed,
     );
-    let mut reserve: SeededReserve<A> = SeededReserve::new();
+    let mut reserve = OutputReserve::new();
     match reserve.seed(mixed) {
         Ok(()) => Ok((reserve, sources.unwrap_or("unattributed"))),
         Err(_) if sources.is_some() => Err("draw_failed"),
         Err(_) => Err("no_source"),
     }
+}
+
+/// Whether `source` yields bytes on this machine.
+fn answers(source: &mut impl EntropySource) -> bool {
+    source.fill(&mut [0u8; 8]).is_ok()
 }
 
 /// An unseeded reserve for a host test that builds spawn services it never
@@ -529,52 +551,89 @@ mod tests {
 
     static PENDING_PORT: PendingPort = PendingPort;
 
+    /// A seed as a boot loader hands one over.
+    const LOADER_SEED: [u8; 32] = [0x5A; 32];
+
     #[test]
     fn a_port_with_no_usable_source_contributes_nothing_and_is_never_drawn() {
         use super::ArchEntropy;
         let mut out = [0u8; 8];
         let mut absent = ArchEntropy::new(None);
-        assert!(!absent.is_present());
         assert_eq!(absent.fill(&mut out), Err(EntropyError::Unavailable));
         let mut pending = ArchEntropy::new(Some(&PENDING_PORT));
-        assert!(!pending.is_present());
         assert_eq!(pending.fill(&mut out), Err(EntropyError::Unavailable));
-        assert!(ArchEntropy::new(Some(&DEAD_PORT)).is_present());
     }
 
+    /// The reserve is seeded wherever a source answers, whichever it is, and
+    /// the record names those that did, on a port that holds no generator,
+    /// may not use its own yet, or runs on a CPU without the instruction it
+    /// would use. Regression: the last was named as a source, so a seed from
+    /// the firmware alone read as one a generator had joined.
     #[test]
-    fn a_pending_hardware_source_still_leaves_the_boot_seed_to_seed_the_reserve() {
-        // riscv64 under QEMU: the `Zkr` source is pending, the cycle counter
-        // is deterministic, and no interrupt has arrived, so the firmware's
-        // boot seed is the one source there is, and a pending source must not
-        // keep it from seeding.
-        use super::ArchEntropy;
-        use tairix_rng::{
-            BootSeedSource, InterruptEntropyPool, InterruptPoolSource, JitterSource, MixedPair,
-            OutputReserve,
-        };
+    fn a_seed_is_recorded_as_from_the_sources_that_answered() {
+        use super::{seeded_from, ArchEntropy};
+        use tairix_rng::{BootSeedSource, InterruptEntropyPool};
+
+        type Port = Option<&'static dyn tairix_arch_api::PlatformEntropy>;
+        type Recorded = Result<&'static str, &'static str>;
+        // One machine alone has a clock that varies: its draws hash once a
+        // sample, over a minute interpreted.
+        let machines: [(Port, bool, &[u8], Recorded); 8] = [
+            (None, false, &[], Err("no_source")),
+            (Some(&PENDING_PORT), false, &[], Err("no_source")),
+            (Some(&DEAD_PORT), false, &[], Err("no_source")),
+            (Some(&FILLING_PORT), false, &[], Ok("hardware")),
+            (None, true, &[], Ok("jitter")),
+            (None, false, &LOADER_SEED, Ok("bootseed")),
+            (Some(&DEAD_PORT), false, &LOADER_SEED, Ok("bootseed")),
+            (
+                Some(&FILLING_PORT),
+                false,
+                &LOADER_SEED,
+                Ok("hardware+bootseed"),
+            ),
+        ];
+        let pool = InterruptEntropyPool::new();
+        for (port, varies, boot_seed, recorded) in machines {
+            let seeded = seeded_from(
+                ArchEntropy::new(port),
+                clock(varies),
+                &pool,
+                BootSeedSource::new(boot_seed),
+            );
+            let sources = seeded.map(|(mut reserve, sources)| {
+                let mut out = [0u8; 16];
+                reserve
+                    .draw(&mut out, true)
+                    .expect("a seeded reserve serves");
+                assert_ne!(out, [0u8; 16]);
+                sources
+            });
+            assert_eq!(sources, recorded);
+        }
+    }
+
+    /// A machine whose loader's one-shot seed is spent reseeds from interrupt
+    /// timing alone, and only once enough of it has arrived.
+    #[test]
+    fn interrupt_timing_alone_reseeds_a_machine_with_no_other_source() {
+        use super::{seeded_from, ArchEntropy};
+        use tairix_rng::{BootSeedSource, InterruptEntropyPool};
 
         let pool = InterruptEntropyPool::new();
-        let hardware = ArchEntropy::new(Some(&PENDING_PORT));
-        let boot_seed = BootSeedSource::new(&[0xA5u8; 32]);
-        assert_eq!(
-            super::seed_sources(hardware.is_present(), false, boot_seed.has_seed()),
-            Some("bootseed")
-        );
-        let mixed = MixedPair::new(
-            MixedPair::new(
-                MixedPair::new(hardware, JitterSource::new(lockstep_clock())),
-                InterruptPoolSource::new(&pool),
-            ),
-            boot_seed,
-        );
-        let mut reserve = OutputReserve::<_>::new();
-        reserve
-            .seed(mixed)
-            .expect("the boot seed seeds past a pending source");
-        let mut out = [0u8; 16];
-        RandomReserve::draw(&mut reserve, &mut out, true).expect("a seeded reserve serves");
-        assert_ne!(out, [0u8; 16]);
+        let (mut reserve, _) = seeded_from(
+            ArchEntropy::new(None),
+            clock(false),
+            &pool,
+            BootSeedSource::new(&LOADER_SEED),
+        )
+        .expect("the loader's seed seeds");
+        assert!(reserve.reseed().is_err());
+        let mut arrivals = Prng::new(0x1357_9BDF);
+        for _ in 0..128 {
+            pool.record(arrivals.next_u64());
+        }
+        assert_eq!(reserve.reseed(), Ok(()));
     }
 
     #[test]
@@ -610,208 +669,41 @@ mod tests {
         assert_eq!(dead.fill(&mut out), Err(EntropyError::Unavailable));
     }
 
-    /// A varying host clock standing in for a healthy high-resolution
-    /// counter, so the jitter half of the mix is usable in a host test.
-    fn varying_clock(seed: u64) -> impl FnMut() -> u64 {
-        let mut stream = Prng::new(seed);
+    /// A clock whose steps vary as a high-resolution counter's do, or are all
+    /// one, as an emulated counter's are, which fails the jitter's health
+    /// tests.
+    fn clock(varies: bool) -> impl FnMut() -> u64 {
+        let mut stream = Prng::new(0xC0FF_EE00);
         let mut now: u64 = 0;
         move || {
-            now = now.wrapping_add((stream.next_u64() >> 40) | 1);
+            let step = if varies { stream.next_u64() >> 40 } else { 0 };
+            now = now.wrapping_add(step | 1);
             now
         }
     }
 
-    /// A lockstep host clock (constant delta): its jitter fails the health
-    /// tests, modelling a platform with no usable timing jitter.
-    fn lockstep_clock() -> impl FnMut() -> u64 {
-        let mut now: u64 = 0;
-        move || {
-            now = now.wrapping_add(1);
-            now
+    /// The first seed captured is the one handed over, once, and leaves
+    /// nothing behind; no later capture replaces it, before or after.
+    #[test]
+    fn a_boot_seed_is_captured_once_taken_once_and_wiped() {
+        use super::BootSeedLatch;
+        use tairix_rng::{BootSeedSource, MAX_BOOT_SEED_LEN};
+
+        fn expanded(mut source: BootSeedSource) -> Result<[u8; 32], EntropyError> {
+            let mut out = [0u8; 32];
+            source.fill(&mut out).map(|()| out)
         }
-    }
 
-    #[test]
-    fn mixed_reserve_seeds_from_hardware_when_jitter_is_unavailable() {
-        use super::ArchEntropy;
-        use tairix_rng::{JitterSource, MixedPair, OutputReserve};
-
-        // Hardware works, jitter is dead (lockstep clock): the mix must still
-        // seed from the hardware source alone — the fail-fallback direction.
-        let jitter = JitterSource::new(lockstep_clock());
-        let mixed = MixedPair::new(ArchEntropy::new(Some(&FILLING_PORT)), jitter);
-        let mut reserve = OutputReserve::<_>::new();
-        reserve.seed(mixed).expect("hardware alone seeds the mix");
-        let mut out = [0u8; 16];
-        RandomReserve::draw(&mut reserve, &mut out, true).expect("a seeded reserve serves");
-        assert_ne!(out, [0u8; 16]);
-    }
-
-    #[test]
-    fn mixed_reserve_seeds_from_jitter_when_hardware_is_dead() {
-        use super::ArchEntropy;
-        use tairix_rng::{JitterSource, MixedPair, OutputReserve};
-
-        // Hardware is dead, jitter is healthy (varying clock): the mix must
-        // still seed from the independent jitter source alone — this is the
-        // defense-in-depth the "never trust one source" rule buys.
-        let jitter = JitterSource::new(varying_clock(0xC0FF_EE00));
-        let mixed = MixedPair::new(ArchEntropy::new(Some(&DEAD_PORT)), jitter);
-        let mut reserve = OutputReserve::<_>::new();
-        reserve.seed(mixed).expect("jitter alone seeds the mix");
-        let mut out = [0u8; 16];
-        RandomReserve::draw(&mut reserve, &mut out, true).expect("a seeded reserve serves");
-        assert_ne!(out, [0u8; 16]);
-    }
-
-    #[test]
-    fn mixed_reserve_fails_closed_when_both_sources_are_dead() {
-        use super::ArchEntropy;
-        use tairix_rng::{JitterSource, MixedPair, OutputReserve};
-
-        // Neither source can supply bytes: the seed fails closed and the
-        // reserve stays unseeded (never weakened to predictable bytes).
-        let jitter = JitterSource::new(lockstep_clock());
-        let mixed = MixedPair::new(ArchEntropy::new(Some(&DEAD_PORT)), jitter);
-        let mut unseeded = OutputReserve::<_>::new();
-        assert!(unseeded.seed(mixed).is_err());
-        assert!(!unseeded.is_ready());
-    }
-
-    #[test]
-    fn three_way_mix_seeds_from_the_interrupt_pool_alone() {
-        // The full `KernelEntropy` shape, `MixedPair<MixedPair<hw, jitter>,
-        // interrupt>`, with hardware dead and jitter dead: once enough fresh
-        // interrupt-timing samples have arrived, the interrupt pool alone
-        // seeds the reserve — the third independent source pulling its weight
-        // in the "never trust one source" mix.
-        use super::ArchEntropy;
-        use tairix_rng::{
-            InterruptEntropyPool, InterruptPoolSource, JitterSource, MixedPair, OutputReserve,
-        };
-
-        let pool = InterruptEntropyPool::new();
-        // Build the source first (captures a zero baseline), then feed a full
-        // fresh ring of varying samples so the freshness gate opens.
-        let interrupt = InterruptPoolSource::new(&pool);
-        let mut stream = Prng::new(0x1357_9BDF);
-        for _ in 0..128 {
-            pool.record(stream.next_u64());
-        }
-        let hw_jitter = MixedPair::new(
-            ArchEntropy::new(Some(&DEAD_PORT)),
-            JitterSource::new(lockstep_clock()),
-        );
-        let mixed = MixedPair::new(hw_jitter, interrupt);
-        let mut reserve = OutputReserve::<_>::new();
-        reserve
-            .seed(mixed)
-            .expect("interrupt pool alone seeds the three-way mix");
-        let mut out = [0u8; 16];
-        RandomReserve::draw(&mut reserve, &mut out, true).expect("a seeded reserve serves");
-        assert_ne!(out, [0u8; 16]);
-    }
-
-    #[test]
-    fn three_way_mix_fails_closed_when_all_three_sources_are_dead() {
-        // Hardware dead, jitter dead, and the interrupt pool empty (no fresh
-        // samples): the seed must fail closed and the reserve stay unseeded.
-        use super::ArchEntropy;
-        use tairix_rng::{
-            InterruptEntropyPool, InterruptPoolSource, JitterSource, MixedPair, OutputReserve,
-        };
-
-        let pool = InterruptEntropyPool::new();
-        let interrupt = InterruptPoolSource::new(&pool);
-        let hw_jitter = MixedPair::new(
-            ArchEntropy::new(Some(&DEAD_PORT)),
-            JitterSource::new(lockstep_clock()),
-        );
-        let mixed = MixedPair::new(hw_jitter, interrupt);
-        let mut unseeded = OutputReserve::<_>::new();
-        assert!(unseeded.seed(mixed).is_err());
-        assert!(!unseeded.is_ready());
-    }
-
-    #[test]
-    fn four_way_mix_seeds_from_the_boot_seed_alone() {
-        // The exact production `KernelEntropy` shape with the firmware boot
-        // seed as the fourth source: hardware dead (no `FEAT_RNG`), jitter
-        // dead (deterministic emulated counter), interrupt pool empty (no
-        // IRQs yet) — precisely the QEMU/emulated-machine boot. The boot seed
-        // alone must seed the reserve, so `random_get`, the per-boot machine
-        // id, and the ramzip sealing key all become available instead of the
-        // reserve staying forever unseeded.
-        use super::ArchEntropy;
-        use tairix_rng::{
-            BootSeedSource, InterruptEntropyPool, InterruptPoolSource, JitterSource, MixedPair,
-            OutputReserve,
-        };
-
-        let pool = InterruptEntropyPool::new();
-        let interrupt = InterruptPoolSource::new(&pool);
-        let hw_jitter = MixedPair::new(
-            ArchEntropy::new(Some(&DEAD_PORT)),
-            JitterSource::new(lockstep_clock()),
-        );
-        let boot_seed = BootSeedSource::new(&[0x5Au8; 32]);
-        let mixed = MixedPair::new(MixedPair::new(hw_jitter, interrupt), boot_seed);
-        let mut reserve = OutputReserve::<_>::new();
-        reserve
-            .seed(mixed)
-            .expect("the boot seed alone seeds the four-way mix");
-        let mut out = [0u8; 16];
-        RandomReserve::draw(&mut reserve, &mut out, true).expect("a seeded reserve serves");
-        assert_ne!(out, [0u8; 16]);
-    }
-
-    #[test]
-    fn four_way_mix_fails_closed_when_every_source_is_dead() {
-        // Hardware dead, jitter dead, interrupt pool empty, and *no* boot seed
-        // (an empty source): the seed must still fail closed and the reserve
-        // stay unseeded — the boot seed rescues only a machine that actually
-        // provided one, never weakens the fail-closed guarantee.
-        use super::ArchEntropy;
-        use tairix_rng::{
-            BootSeedSource, InterruptEntropyPool, InterruptPoolSource, JitterSource, MixedPair,
-            OutputReserve,
-        };
-
-        let pool = InterruptEntropyPool::new();
-        let interrupt = InterruptPoolSource::new(&pool);
-        let hw_jitter = MixedPair::new(
-            ArchEntropy::new(Some(&DEAD_PORT)),
-            JitterSource::new(lockstep_clock()),
-        );
-        let mixed = MixedPair::new(
-            MixedPair::new(hw_jitter, interrupt),
-            BootSeedSource::empty(),
-        );
-        let mut unseeded = OutputReserve::<_>::new();
-        assert!(unseeded.seed(mixed).is_err());
-        assert!(!unseeded.is_ready());
-    }
-
-    #[test]
-    fn boot_seed_latch_captures_once_then_yields_a_source_and_wipes() {
-        // The write-once latch: a capture makes `take` yield a seeded source,
-        // and a second `take` yields an empty one (the seed is consumed and
-        // wiped, never resurrected). This test is the sole toucher of the
-        // process-global `BOOT_SEED` latch.
-        use super::{capture_boot_entropy_seed, take_boot_seed_source};
-
-        capture_boot_entropy_seed(&[0x11u8; 32]);
-        // A second capture is ignored (write-once).
-        capture_boot_entropy_seed(&[0x22u8; 32]);
-        let first = take_boot_seed_source();
-        assert!(
-            first.has_seed(),
-            "the captured seed is handed to the source"
-        );
-        let second = take_boot_seed_source();
-        assert!(
-            !second.has_seed(),
-            "a consumed latch yields an empty source, never a replay"
-        );
+        let latch = BootSeedLatch::new();
+        assert!(!latch.take().has_seed());
+        latch.capture(&[]);
+        latch.capture(&LOADER_SEED);
+        latch.capture(&[0x22; 32]);
+        let taken = expanded(latch.take());
+        assert!(taken.is_ok());
+        assert_eq!(taken, expanded(BootSeedSource::new(&LOADER_SEED)));
+        assert_eq!(latch.0.lock().bytes, [0; MAX_BOOT_SEED_LEN]);
+        latch.capture(&[0x33; 32]);
+        assert!(!latch.take().has_seed());
     }
 }

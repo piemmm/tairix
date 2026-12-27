@@ -316,9 +316,7 @@ extern "C" {
 /// The boot entry arms the boot hart before `kernel_main`; a binary arms each
 /// secondary hart it brings up, and may re-arm one before it first enters
 /// U-mode — to re-establish the `sscratch == 0` invariant, say. Arming also
-/// gives the hart the kernel's floating-point environment, zeroing the file,
-/// so it is never done once this hart owes a task its registers, and clears
-/// `sstatus.SUM`, so no user page is within the hart's S-mode reach: the
+/// clears `sstatus.SUM`, so no user page is within the hart's S-mode reach: the
 /// kernel reaches user memory only through the direct map. It closes the
 /// counters to U-mode too, whatever reset left in `scounteren`.
 ///
@@ -337,8 +335,6 @@ pub unsafe fn install_trap_vector() {
     // the copy's fix-up), so no consumer can install the vector without
     // the recovery.
     crate::uaccess::install();
-    // SAFETY: this hart's floating-point state, before any task runs here.
-    unsafe { crate::fpstate::init_kernel_fp() };
     let base = tairix_riscv64_trap_vector as *const () as usize;
     // SAFETY: `base` is the 4-byte-aligned address of the asm trap
     // vector (direct mode encodes mode 0 in the low two bits, which are
@@ -910,7 +906,7 @@ unsafe fn fatal_exception(scause: u64, stval: u64, frame: *const TrapFrame) -> !
 /// entry both mask S-mode interrupts before they arm `sscratch`.
 #[cfg(test)]
 #[path = "sret_tests.rs"]
-mod sret_tests;
+pub(crate) mod sret_tests;
 
 /// The trap-frame / trap-anchor layout and the `tp` discipline, pinned
 /// against `trap.s` itself so the assembly and this module's view of it

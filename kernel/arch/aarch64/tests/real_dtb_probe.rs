@@ -21,7 +21,7 @@
 //! is asserted for *shape* (`Some`), not for a size.
 
 use tairix_abi::hwlink::{sole_link, LinkRole};
-use tairix_abi::{DmaCoherence, HwNode, HwResourceKind, IrqQuiesce};
+use tairix_abi::{DmaCoherence, HwNode, HwResourceKind, IrqGate};
 use tairix_arch_aarch64::{console, firmware, platform, uart_init};
 use tairix_arch_api::platform::{DiscoveryError, HwNodeSink, PlatformDiscovery};
 use tairix_fdt::Fdt;
@@ -226,16 +226,16 @@ fn real_pi4_radio_host() {
         line(emitted(&nodes, SD_HOST_COMPATIBLE)),
         "the EMMC2 host's"
     );
-    let quiesce: Vec<IrqQuiesce> = host
+    let gates: Vec<IrqGate> = host
         .resources()
         .iter()
-        .filter_map(|r| r.quiesce().ok())
+        .filter_map(|r| r.gate().ok())
         .collect();
     assert_eq!(
-        quiesce,
-        [IrqQuiesce {
-            address: 0xfe30_0038,
-            value: 0
+        gates,
+        [IrqGate {
+            enables: 0xfe30_0038,
+            status: 0xfe30_0030
         }]
     );
     // Through `/soc`, as the legacy DMA engines are: memory, and the

@@ -80,7 +80,9 @@ independent by construction, and bands of them can be composed at the same time 
 different cores. `Compositor::set_job_runner` is where an embedder hands over the
 worker pool that runs them (`lib/parallel`); the default runs every band on the
 calling thread, which is what a single-CPU machine, a headless build, and a process
-the kernel would grant no thread all keep.
+the kernel would grant no thread all keep. A window's own pixels are baked into the
+layer it rides in the same bands, each row blended on the stack, so a bake asks the
+heap for nothing.
 
 Splitting changes wall-clock cost and nothing else. The composed pixels are
 bit-for-bit what one thread produces whatever order the bands run in, which the
@@ -391,8 +393,8 @@ changes or another window's refusal is remembered in its place. A stack the
 engine can never take (`LengthOutOfRange`, `Unsupported`, or `OutOfRange` for
 the scaled desktop's one layer) keeps the output on the software path until its
 mode changes, and a desktop layer the display cannot give buffers is not asked
-for again at that size. A frame whose new layer could not be baked for want of
-memory is carried by the software path, and the layers are tried again on the
+for again at that size. A frame whose new layer has a buffer the display will
+not open is carried by the software path, and the layers are tried again on the
 next.
 
 **The pointer** takes one of three routes: composited into the frame; on the

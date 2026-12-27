@@ -379,6 +379,16 @@ mapped. The walker is fuzzed
 (`kernel/arch/api/tests/fuzz_backtrace.rs`): it must always terminate and
 never read outside the bounds it was given, for any adversarial input.
 
+### What the report needs of the stack it is raised on
+
+A crash often leaves little stack, and some reports are raised on a small one
+kept for them: an x86_64 double fault's, and the aarch64 reserve stack a
+boot-stack overrun is taken on. A full report takes at most
+`fatal::REPORT_STACK_BYTES`, its sink's frames included, which each such stack
+is checked at build time to hold with a quarter to spare. The registers and the
+backtrace are formatted into one static the report claims, since the fatal
+latch lets only one full report be written.
+
 ## The boot stack's guard
 
 The boot stack is in use before the MMU is on, so the guard beneath it is

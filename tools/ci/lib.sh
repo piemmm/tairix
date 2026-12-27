@@ -66,9 +66,10 @@ ci_stamp() {
 # ci_collect_qemu_artefacts <destination-dir>: gather the QEMU verticals'
 # post-mortems so a failure can still be diagnosed after the run.
 #
-# `cargo xtask test --qemu` writes each guest's full serial log and, when a
-# guest hangs or its kernel dies, a dump of every core's CPU state and stack,
-# and names both in its failure message. They land under `CARGO_TARGET_DIR`,
+# `cargo xtask test --qemu`, and `ci`'s boot of each image it builds, write
+# each guest's full serial log and, when a guest hangs or its kernel dies, a
+# dump of every core's CPU state and stack, and name both in the failure
+# message. They land under `CARGO_TARGET_DIR`,
 # which is a build cache the workflows do not upload and `cargo xtask clean`
 # wipes at the start of the next run — so the one artefact a hang is
 # diagnosable from is discarded before anyone reads the failure. Copying them

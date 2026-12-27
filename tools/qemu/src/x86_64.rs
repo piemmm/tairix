@@ -65,18 +65,11 @@ pub const ISA_DEBUG_EXIT_IOSIZE: u8 = 0x04;
 /// Name of the `qemu-system-*` binary for x86_64.
 pub const QEMU_BINARY: &str = "qemu-system-x86_64";
 
-/// The instructions the port's entropy source draws from, plus `enforce`.
-/// Without `RDRAND`/`RDSEED` the kernel's random reserve never seeds and every
-/// CSPRNG consumer fails closed; `enforce` refuses to boot rather than
-/// silently dropping a feature the accelerator cannot supply. Appended to
-/// every `-cpu` model so a capability override ([`Spec::with_cpu`]) still
-/// seeds.
-const ENTROPY_FEATURES: &str = "+rdrand,+rdseed,enforce";
-
 /// The default CPU model: QEMU's baseline `qemu64` plus the supervisor
 /// protections the kernel holds every CPU to where offered (SMEP, SMAP,
-/// UMIP), so a vertical runs under them, and the entropy features every model
-/// carries (`RDRAND`/`RDSEED`, `enforce`).
+/// UMIP), so a vertical runs under them, and the instructions the port's
+/// entropy source draws from, as current silicon has. `enforce` refuses to
+/// boot rather than silently drop a feature the accelerator cannot supply.
 pub const CPU: &str = "qemu64,+smep,+smap,+umip,+rdrand,+rdseed,enforce";
 
 /// How the board lays its CPUs out.
@@ -107,13 +100,11 @@ const AP_LACKING_SMP: &str = "1,maxcpus=2,sockets=1,cores=2,threads=1";
 /// Where [`Topology::ApLacking`] plugs its second CPU in.
 const AP_LACKING_SLOT: &str = "socket-id=0,core-id=1,thread-id=0";
 
-/// The `-cpu` model for `spec`: its capability override with the entropy
-/// features appended, or the default [`CPU`].
+/// The `-cpu` model for `spec`: its override, enforced as the default is, or
+/// the default [`CPU`].
 fn cpu_model(spec: &Spec) -> String {
-    match spec.cpu {
-        Some(model) => alloc_format(model),
-        None => CPU.into(),
-    }
+    spec.cpu
+        .map_or_else(|| CPU.into(), |model| format!("{model},enforce"))
 }
 
 /// `model` with its `+feature` in the property form: QEMU sets the `+` form
@@ -129,15 +120,6 @@ fn as_overridable(model: &str, feature: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Compose `{model},{ENTROPY_FEATURES}`.
-fn alloc_format(model: &str) -> String {
-    let mut out = String::with_capacity(model.len() + 1 + ENTROPY_FEATURES.len());
-    out.push_str(model);
-    out.push(',');
-    out.push_str(ENTROPY_FEATURES);
-    out
 }
 
 /// Push the x86_64 QEMU argv onto `cmd`.
@@ -373,44 +355,10 @@ const INPUT_BRIDGE: &str = "inputbridge";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arch, AttachedDevices, SessionKind};
     use std::path::PathBuf;
-    use std::time::Duration;
 
     fn fixture_spec(cpus: u32) -> Spec {
-        Spec {
-            arch: Arch::X86_64,
-            kernel: PathBuf::from("/tmp/k.elf"),
-            cpus,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: crate::x86_64::Topology::Dense,
-            block_devices: Vec::new(),
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: crate::DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: crate::InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
-        }
+        Spec::for_x86_64_kernel("/tmp/k.elf").with_cpus(cpus)
     }
 
     fn render(argv: &[OsString]) -> Vec<String> {
@@ -712,18 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_override_replaces_the_model_and_keeps_the_entropy_features() {
+    fn a_cpu_override_is_the_model_named_with_nothing_added_but_enforcement() {
         let spec = fixture_spec(1).with_cpu("max,-xsaveopt");
         let argv = render(&build_argv(&spec, Path::new("/tmp/k.elf")));
         let at = argv.iter().position(|a| a == "-cpu").expect("a CPU model");
-        let model = &argv[at + 1];
-        assert!(model.starts_with("max,-xsaveopt,"), "{model}");
-        for feature in ["+rdrand", "+rdseed", "enforce"] {
-            assert!(
-                model.split(',').any(|f| f == feature),
-                "{model} lacks {feature}"
-            );
-        }
+        assert_eq!(argv[at + 1], "max,-xsaveopt,enforce");
         // The default is unchanged when no override is set.
         let plain = render(&build_argv(&fixture_spec(1), Path::new("/tmp/k.elf")));
         let at = plain.iter().position(|a| a == "-cpu").unwrap();

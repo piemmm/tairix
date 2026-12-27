@@ -25,6 +25,7 @@
 
 use std::ffi::OsString;
 
+use crate::commands::filter::Filter;
 use crate::commands::parallel::{self, Job};
 use crate::commands::seed;
 use crate::commands::soak::{self, Budget, Flags, Mode};
@@ -97,8 +98,9 @@ pub const MODELS: &[Model] = &[
 pub struct Options {
     /// How long each model runs; `None` is one smoke iteration.
     pub budget: Option<Budget>,
-    /// Optional model filter (`--target <name>`); runs all when `None`.
-    pub only: Option<String>,
+    /// The models named (`--target <name>`, once for each); runs all where
+    /// none is.
+    pub only: Filter,
     /// `--list`: print the registry and exit without running anything.
     pub list: bool,
     /// Reproduce an earlier run by fixing its proptest RNG seed (`--seed <n>`).
@@ -117,7 +119,7 @@ pub struct Options {
 /// value, or two budget flags that contradict each other.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut budget = Flags::default();
-    let mut only: Option<String> = None;
+    let mut only = Filter::default();
     let mut list = false;
     let mut seed: Option<u64> = None;
 
@@ -135,20 +137,12 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
         match flag {
             "--once" => budget.set_mode("proptest", Mode::Once)?,
             "--list" => list = true,
-            "--target" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "proptest: `--target` requires a model name".to_string())?;
-                let name = value
-                    .to_str()
-                    .ok_or_else(|| "proptest: `--target` value is not valid UTF-8".to_string())?;
-                only = Some(name.to_string());
-            }
+            "--target" => only.take("proptest", flag, &mut iter)?,
             "--seed" => seed = Some(soak::parse_u64("proptest", "--seed", iter.next())?),
             other => {
                 return Err(format!(
                     "proptest: unexpected argument {other:?}; usage: \
-                     cargo xtask proptest [--once | --quick | --soak] [--target NAME] \
+                     cargo xtask proptest [--once | --quick | --soak] [--target NAME]... \
                      [--secs N | --until T (with --target)] [--seed N] [--list]"
                 ));
             }
@@ -168,19 +162,10 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
 /// # Errors
 /// Returns an error if `--target` names a model that is not registered, or a
 /// window would soak more than one ([`soak::one_target_per_window`]).
-pub fn selected(opts: &Options) -> Result<Vec<Model>, String> {
-    let models = match opts.only.as_deref() {
-        None => MODELS.to_vec(),
-        Some(name) => match MODELS.iter().find(|m| m.name == name) {
-            Some(m) => vec![*m],
-            None => {
-                return Err(format!(
-                    "proptest: unknown model `{name}`; known models: {}",
-                    MODELS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ")
-                ))
-            }
-        },
-    };
+pub fn selected(opts: &Options) -> Result<Vec<&'static Model>, String> {
+    let models = opts
+        .only
+        .named("proptest", "--target", MODELS, |m| m.name)?;
     soak::one_target_per_window("proptest", opts.budget, models.len())?;
     Ok(models)
 }
@@ -264,7 +249,7 @@ mod tests {
     fn defaults_to_quick_running_every_model() {
         let opts = parse(&argv(&[])).expect("empty args parse");
         assert_eq!(opts.budget, Some(Budget::For(QUICK)));
-        assert!(opts.only.is_none());
+        assert!(!opts.only.given());
         assert!(!opts.list);
         assert_eq!(selected(&opts).expect("all models").len(), MODELS.len());
     }

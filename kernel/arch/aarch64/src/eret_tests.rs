@@ -177,13 +177,32 @@ fn the_trap_handler_runs_under_the_kernel_fp_environment() {
     );
 }
 
+/// Any Rust function may use FP/SIMD, and one's very entry may save `d8`–`d15`:
+/// each trampoline enables it before the first it calls.
+#[test]
+fn each_trampoline_enables_fp_before_any_rust_runs() {
+    for (source, entry) in [
+        (include_str!("boot.s"), "bl tairix_arch_aarch64_main"),
+        (
+            include_str!("smp.s"),
+            "bl tairix_arch_aarch64_secondary_main",
+        ),
+    ] {
+        let lines = instruction_lines(source);
+        let enable = line_of(&lines, "bl tairix_arch_aarch64_fp_enable");
+        assert!(enable < line_of(&lines, entry), "{entry}");
+        let first = lines.iter().position(|line| line.starts_with("bl tairix_"));
+        assert_eq!(first, Some(enable), "{entry}: Rust runs before it");
+    }
+}
+
 /// Every CPU enters the kernel's FP environment when it enables FP: the trap
 /// control is written whole, so no firmware-left SVE or SME enable survives,
 /// and `FPCR` is reset only once FP no longer traps.
 #[test]
 fn enabling_fp_writes_the_trap_control_whole_and_resets_fpcr() {
     let lines = instruction_lines(include_str!("kernel_arch.rs"));
-    let cpacr = line_of(&lines, "\"msr CPACR_EL1, {cpacr}\",");
+    let cpacr = line_of(&lines, "\"msr CPACR_EL1, x0\",");
     let fpcr = line_of(&lines, "\"msr FPCR, xzr\",");
     assert!(cpacr < fpcr, "FPCR is written once FP no longer traps");
     assert!(

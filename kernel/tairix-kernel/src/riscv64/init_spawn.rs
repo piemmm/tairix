@@ -104,7 +104,7 @@ impl InitSpawn for RiscvInitSpawn {
             return;
         };
         let Some((request, stack_span)) =
-            spawn_layout::init_request(&image, INIT_RXE, INIT_USER_BIAS, canary, dynamic.heap)
+            spawn_layout::init_request(image, INIT_RXE, INIT_USER_BIAS, canary, dynamic.heap)
         else {
             return;
         };

@@ -31,11 +31,16 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-#[cfg(test)]
 extern crate alloc;
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
 
 pub mod gpt;
 pub mod mbr;
+
+use alloc::vec::Vec;
 
 use tairix_abi::blkio::{BlkDeviceName, BlkMedium, BlkReissue};
 use tairix_abi::driver::block::{
@@ -104,58 +109,45 @@ pub struct Partition {
 
 /// The partitions parsed from a disk's table, in entry order.
 ///
-/// Holds the extents inline (no allocation) so the boot path parses the
-/// table off the stack.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PartitionTable {
-    entries: [Partition; MAX_PARTITIONS],
-    len: usize,
-}
+/// On the heap: the kernel holds one while it mounts what it names, on a
+/// stack a full table would take three kilobytes of.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PartitionTable(Vec<Partition>);
 
 impl PartitionTable {
     /// An empty table.
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
-            entries: [Partition {
-                ty: PartitionType::Other,
-                start_lba: 0,
-                block_count: 0,
-            }; MAX_PARTITIONS],
-            len: 0,
-        }
+        Self(Vec::new())
     }
 
     /// Append a present partition, failing closed past [`MAX_PARTITIONS`].
     ///
     /// # Errors
     ///
-    /// [`MAX_PARTITIONS`] reached.
+    /// [`PartitionError::TooManyPartitions`] once [`MAX_PARTITIONS`] are held,
+    /// or [`PartitionError::OutOfMemory`].
     pub fn push(&mut self, part: Partition) -> Result<(), PartitionError> {
-        if self.len >= MAX_PARTITIONS {
+        if self.0.len() >= MAX_PARTITIONS {
             return Err(PartitionError::TooManyPartitions);
         }
-        self.entries[self.len] = part;
-        self.len += 1;
+        self.0
+            .try_reserve(1)
+            .map_err(|_| PartitionError::OutOfMemory)?;
+        self.0.push(part);
         Ok(())
     }
 
     /// The present partitions, in entry order.
     #[must_use]
     pub fn partitions(&self) -> &[Partition] {
-        &self.entries[..self.len]
+        &self.0
     }
 
     /// The first present partition playing the given role, or [`None`].
     #[must_use]
     pub fn first_of_type(&self, ty: PartitionType) -> Option<Partition> {
         self.partitions().iter().copied().find(|p| p.ty == ty)
-    }
-}
-
-impl Default for PartitionTable {
-    fn default() -> Self {
-        Self::empty()
     }
 }
 
@@ -171,6 +163,8 @@ pub enum PartitionError {
     Gpt(gpt::GptError),
     /// More than [`MAX_PARTITIONS`] present partitions were found.
     TooManyPartitions,
+    /// The heap could not hold the table or a block of it.
+    OutOfMemory,
     /// A block read against the device failed.
     Device(DriverError),
 }
@@ -189,10 +183,25 @@ impl PartitionError {
     }
 }
 
+impl From<mbr::MbrError> for PartitionError {
+    fn from(e: mbr::MbrError) -> Self {
+        PartitionError::Mbr(e)
+    }
+}
+
 impl From<DriverError> for PartitionError {
     fn from(e: DriverError) -> Self {
         PartitionError::Device(e)
     }
+}
+
+/// A zeroed buffer of `len` bytes for one of the device's logical blocks.
+fn block_buffer(len: usize) -> Result<Vec<u8>, PartitionError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| PartitionError::OutOfMemory)?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 /// Parse the partition table off `dev`, detecting the scheme.
@@ -218,7 +227,7 @@ pub fn parse_partition_table<B: Block>(dev: &mut B) -> Result<PartitionTable, Pa
     } else {
         let mut lba0 = [0u8; mbr::MBR_SECTOR_LEN];
         read_lba0(dev, &geo, &mut lba0)?;
-        mbr::parse(&lba0).map_err(PartitionError::Mbr)
+        mbr::parse(&lba0)
     }
 }
 
@@ -243,17 +252,15 @@ pub fn grow_root_to_medium<B: Block>(dev: &mut B) -> Result<Option<Partition>, P
     if !(mbr::MBR_SECTOR_LEN..=MAX_BLOCK_LEN).contains(&bs) {
         return Err(PartitionError::NoScheme);
     }
-    let mut block = [0u8; MAX_BLOCK_LEN];
-    let block = &mut block[..bs];
-    dev.read_blocks(0, block)?;
+    let mut block = block_buffer(bs)?;
+    dev.read_blocks(0, &mut block)?;
     let mut sector = [0u8; mbr::MBR_SECTOR_LEN];
     sector.copy_from_slice(&block[..mbr::MBR_SECTOR_LEN]);
-    let Some(grown) = mbr::grow_root(&mut sector, geo.block_count).map_err(PartitionError::Mbr)?
-    else {
+    let Some(grown) = mbr::grow_root(&mut sector, geo.block_count)? else {
         return Ok(None);
     };
     block[..mbr::MBR_SECTOR_LEN].copy_from_slice(&sector);
-    dev.write_blocks(0, block)?;
+    dev.write_blocks(0, &block)?;
     dev.flush()?;
     Ok(Some(grown))
 }
@@ -266,16 +273,15 @@ fn read_lba0<B: Block>(
     out: &mut [u8; mbr::MBR_SECTOR_LEN],
 ) -> Result<(), PartitionError> {
     let bs = geo.block_size as usize;
-    if bs == 0 || bs < mbr::MBR_SECTOR_LEN {
+    if !(mbr::MBR_SECTOR_LEN..=MAX_BLOCK_LEN).contains(&bs) {
         return Err(PartitionError::NoScheme);
     }
     if bs == mbr::MBR_SECTOR_LEN {
         dev.read_blocks(0, out)?;
     } else {
-        let mut block = [0u8; MAX_BLOCK_LEN];
-        let buf = block.get_mut(..bs).ok_or(PartitionError::NoScheme)?;
-        dev.read_blocks(0, buf)?;
-        out.copy_from_slice(&buf[..mbr::MBR_SECTOR_LEN]);
+        let mut block = block_buffer(bs)?;
+        dev.read_blocks(0, &mut block)?;
+        out.copy_from_slice(&block[..mbr::MBR_SECTOR_LEN]);
     }
     Ok(())
 }

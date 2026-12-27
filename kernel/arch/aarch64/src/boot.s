@@ -215,6 +215,8 @@ _start:
     adrp    x0, __boot_stack_top
     add     x0, x0, :lo12:__boot_stack_top
     mov     sp, x0
+    // The compiler may emit FP/SIMD in any Rust function, the first included.
+    bl      tairix_arch_aarch64_fp_enable
     mov     x0, x19
     mov     x1, x23
     bl      tairix_arch_aarch64_main

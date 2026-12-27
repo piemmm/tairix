@@ -21,10 +21,14 @@ respect.
 | 9               | `irq_wait` | `handle: IrqHandle, timeout_ns: u64` | `Result<(), Errno>` | `CAP_IRQ_BIND` |
 | 188             | `irq_rearm` | `handle: IrqHandle`              | `Result<(), Errno>` | `CAP_IRQ_BIND` |
 
-* `irq_rearm` arms a binding for its line's next fire without waiting: a
-  driver that has serviced its device says so, so a line it shares is not
-  held while it goes on working. A fire it has not taken stays for its next
-  wait, and a forged handle is `NotFound`.
+* `irq_rearm` lets a line go without waiting: a driver that has serviced its
+  device says so, so a line it shares is not held while it goes on working.
+  On a line signalling by level that answers every fire so far, taken by a
+  wait or not: a driver that finds its device's news by reading it never
+  waits for the fire that brought it, and a device still asserting raises
+  the line again as soon as it is unmasked. An edge or a message is raised
+  once, so one not yet taken stays for the next wait. A forged handle is
+  `NotFound`.
 
 * `line` is the architecture-defined IRQ identifier:
   * **x86_64** — Global System Interrupt (GSI) reported by ACPI MADT
@@ -106,11 +110,13 @@ sequence in this order:
    every binding of the line has a fire to take.
 3. **Wake the line's waiters.** A line one device raises has one; a
    shared line — a wired PCI INTx pin — wakes every sharer, each of
-   which checks its own device.
+   which checks its own device. On a line a kernel service shares, the
+   kernel asks the devices itself and wakes only the drivers of those
+   raising it.
 4. The woken task observes `Ok(())` returned from `irq_wait`. After
    draining its queues the driver re-issues `irq_wait`, and once every
-   binding of the line has taken the fire and come back the kernel
-   re-arms the line at the controller. On x86_64 a
+   binding of the line has let it go the kernel re-arms the line at the
+   controller. On x86_64 a
    level-triggered IO-APIC pin has its remote IRR cleared first,
    through the IO-APIC's EOI register (or, before version 0x20, by
    passing the pin through edge triggering): an interrupt an AMD-Vi
@@ -183,11 +189,11 @@ line; a line that does is re-asserting with no work being done.
 context) and, on exceeding `STORM_FIRE_BUDGET` (100 000) fires in a window,
 **quarantines** the line:
 
-* the line is kept masked (it stays contained) and **no further wake is
-  delivered** — `fire` stops setting `ready`;
-* the parked waiter observes `WaitStep::Quarantined` and its `irq_wait` /
-  `waitset_wait` syscall **fails closed** with `Errno::DeviceFault` (the
-  device is unhealthy), rather than re-arming into another storm;
+* the line is kept masked (it stays contained) and delivers no further fire;
+* the wake that follows tells each waiter, which observes
+  `WaitStep::Quarantined`, and its `irq_wait` / `waitset_wait` syscall
+  **fails closed** with `Errno::DeviceFault` (the device is unhealthy),
+  rather than re-arming into another storm;
 * the disable is recorded once on the audit log as `IRQ_LINE_QUARANTINED`
   (id 4090), emitted at the syscall boundary (task context, so `fire` stays
   lock-free), naming the `line` and owning `task`;
@@ -208,7 +214,8 @@ and delivered normally).
 Several owners may bind one line, at most once each. A level-triggered
 line one sharer's device still holds re-asserts as soon as it is
 unmasked, so the kernel leaves it masked from a fire until every sharer
-has taken that fire and come back to wait, and only then re-arms it.
+has let it go, by coming back to wait or by `irq_rearm`, and only then
+re-arms it.
 
 A sharer that ends with its device still raising the line would leave
 it storming once re-armed for the others, so the kernel controls the
@@ -223,15 +230,22 @@ sharer was holding masked.
 
 A line a kernel service binds (`IrqTable::bind_kernel`, a bootstrap-floor
 driver in the kernel) is shared only with the drivers of the nodes that
-service names, and only because the kernel can silence each of their
-devices itself: the port states on the node, as an `IrqQuiesce` fact, the
-register write that stops its device asserting, and the service maps it
-when it binds. `irq_bind` admits a driver whose grant of the line comes
-from such a node; any other binding of the line is refused with
-`OutOfRange`, as is a service's binding over a driver it cannot silence.
-Without the write, nothing would bound how long a driver held the
-service's line masked.
+service names, and only because the kernel can tell whose interrupt each
+is and stop it: the port states on the node, as an `IrqGate` fact, the two
+registers its device's interrupt is raised by — what it may signal, and what
+it has to signal — and the service maps them when it binds. The device
+raises the line while the two share a set bit, and zero written to the first
+stops it. `irq_bind` admits a driver whose grant of the line comes from such
+a node; any other binding of the line is refused with `OutOfRange`, as is a
+service's binding over a driver it cannot silence. Without the gate, nothing
+would bound how long a driver held the service's line masked.
 
+* **A fire is held for the device raising it alone.** The deferred wake asks
+  each driver's device before it wakes anyone (`IrqTable::deliver`). For one
+  that is not raising the line the fire is answered there and then, so a
+  driver is neither woken nor waited for on an interrupt of the service's
+  device, however long it is away: one asleep between two commands holds up
+  no disk.
 * **An idle service holds the line for no fire.** Between requests a
   kernel service turns its device's interrupt sources off and says so
   (`CompletionWait::idle`, `IrqTable::idle`): its device can then raise
@@ -239,27 +253,39 @@ service's line masked.
   fires are never held behind it, however long the service rests. It takes
   the line back before its next request turns the sources on
   (`CompletionWait::active`); fires from then on are its own.
-* **The hold budget.** A driver may hold the line masked after a fire for
-  `SHARE_HOLD_NS` (20 ms), long enough to take the fire and turn its
-  device's interrupt off. The service settles the line before each park
-  (`IrqTable::settle_shared`): a driver past the budget has its device
-  silenced, and the park is bounded by when the next would be due.
-* **The quiesce is written again until the driver is told.** It sits in the
-  driver's own register window, so the driver can undo it; while a sharer
-  is silenced and not yet told, every fire of the line has the deferred
-  wake write it again (`IrqTable::attend_shared`).
-* **Storms are the sharers'.** While drivers share the line, silenced or
-  not, a storm is charged to them rather than quarantining it, since the
-  service's own device is serviced in the kernel, where nothing re-arms a
-  line still asserting; the deferred wake silences every sharer's device
-  and charges each a strike. A sharer struck `STRIKES` (3) times within
-  `STRIKE_WINDOW_NS` (10 s) has a device its driver keeps turning back on:
-  its binding is dropped, its device silenced, and its driver ended by its
-  never-reused instance. A storm with no sharer left quarantines the line
-  as above.
+* **A driver lets go once it has serviced its device** (`irq_rearm`),
+  whether a wait took the fire or it found its device's news by reading it.
+* **The hold budget.** A driver may leave its own device raising the line,
+  masked meanwhile, for `SHARE_HOLD_NS` (20 ms) after a fire, long enough to
+  take the fire and turn its device's interrupt off. The service settles the
+  line before each park (`IrqTable::settle_shared`): a device still raising
+  it past the budget is silenced, and the park is bounded by when the next
+  would be due.
+* **The gate is shut again until the driver is told.** It sits in the
+  driver's own register window, so the driver can open it; while a sharer is
+  silenced and not yet told, the deferred wake of every fire shuts it again
+  where the device is raising the line.
+* **Storms are the other devices'.** While devices the kernel can silence may
+  share the line, a storm is charged to them rather than quarantining it,
+  since the service's own device is serviced in the kernel, where nothing
+  re-arms a line still asserting. The deferred wake takes the line's count
+  as one storm, so the fires that land while it is answered count towards
+  the next, and silences every device, whether or not a driver has bound the
+  line for it: the firmware may have left it raising, and its registers are
+  its driver's from admission, not from `irq_bind`. A device charged
+  `STRIKES` (3) storms within
+  `STRIKE_WINDOW_NS` (10 s) is one something keeps turning back on, so the
+  process driving its node is ended, by its never-reused instance. Its
+  binding stands until its death lands, whose release of it silences the
+  device with nobody left to undo that.
+* **The line is quarantined only when nothing else can be at fault:** when it
+  storms although every one of those devices was silenced at its last storm
+  with no process driving any, and none has been admitted to drive a device
+  since, so nobody can have turned one back on.
 * **Every silence is recorded as it happens**, as `IRQ_SHARER_QUIETED`
-  (4319) with the owner, the line and its cause (`hold` or `storm`), and an
-  ending as `IRQ_SHARER_ENDED` (4329).
+  (4319) with the driver — null for a device none has bound — the device's
+  node, the line and the cause (`hold` or `storm`), and an ending as
+  `IRQ_SHARER_ENDED` (4329).
 * **A silenced device holds the line for no fire.** Its binding counts as
   armed, so the line unmasks once the service re-arms it.
 * **The driver is told once.** Its next `irq_wait` answers `Silenced`,
@@ -270,8 +296,6 @@ service's line masked.
   again, services the device and waits; its binding stands.
 * **A release silences too.** A driver's binding released while its device
   may still assert is silenced first.
-* **A driver re-arms once it has serviced its device** (`irq_rearm`), so
-  the delays between its commands hold no other device's interrupt.
 * **Only a line's first binder configures it.** `irq_bind` admits a binder
   before it touches the controller, and a later binder never rewrites the
   trigger of a line already in use.
@@ -908,17 +932,21 @@ alongside the other freestanding integration crates.
   a node the service can silence joins, a driver past the hold budget is
   silenced and told once, an idle service holds the line for no fire of
   another, a silenced device turned back on is silenced again at the next
-  fire, a storm is charged to the sharers silenced or not, a driver whose
-  device keeps storming is ended while storms apart past the strike window
-  never end it, a release silences first, a silenced driver holds the line
-  for no later fire, and a wait set's take of a fire leaves the silence
-  standing.
+  fire, a storm is charged to the sharers silenced or not, and once however
+  many fires land as it is answered, a driver whose device keeps storming is
+  ended, bound or not, while storms apart past the strike window never end
+  it, the line is quarantined only with every device silenced and nobody to
+  have turned one back on, a release silences first, a silenced driver holds
+  the line for no later fire, and a wait set's take of a fire leaves the
+  silence standing.
 * `kernel/irq/tests/loom.rs` model-checks the sharing protocol under
-  `cargo xtask loom`: two sharers re-arming at once bring the line back, a
-  silence racing its driver's take is told once and keeps the silenced
-  count true, a fire landing as the service settles is judged by its own
-  instant, and a service going idle as its driver comes back brings the
-  line back.
+  `cargo xtask loom`: two sharers re-arming at once bring the line back, as
+  do a service going idle as its driver comes back, a fire another device
+  raised with the driver away, and a driver letting go as its device is
+  asked; a silence racing its driver's take is told once; a fire landing as
+  the service settles is judged by its own instant; a device raising the
+  line as it is let go of is never lost; and a storm two deferred wakes
+  answer at once is charged once.
 * `kernel/core::syscalls::tests` adds syscall-handler tests
   (mint / out-of-range / duplicate / forgery / timeout / pre-fired
   ready), an `exit_releases_every_irq_binding_owned_by_task` test

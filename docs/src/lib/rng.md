@@ -203,12 +203,18 @@ mix owns the reseeding sources, every automatic reseed re-draws from them (the
 one-shot boot seed excepted — it is consumed once and then contributes the XOR
 identity). The decision is audited (`EntropyReserveSeeded` records the
 seed-time contributors, `+`-joined from `hardware`, `jitter`, and `bootseed` —
-`bootseed` alone on a riscv64 QEMU guest — while `EntropyReserveUnseeded`
-records `no_source` or `draw_failed`). XOR is entropy-preserving for independent inputs, so a backdoored,
-stuck, or observable hardware RNG cannot lower the seed's quality below the
-other sources' contribution, and vice versa; only if *every* source is
-unavailable does the reserve stay unseeded and `random_get` keep failing
-closed — the kernel never weakens to predictable output.
+`bootseed` alone on a riscv64 QEMU guest, `jitter` alone on an x86_64 CPU
+without `RDSEED` or `RDRAND`, and on a Raspberry Pi 4 `bootseed`, joined by
+`jitter` where the kernel's timings pass the health tests, as a debug kernel's
+do not — the first two only once a trial draw answers, so an instruction the
+port supports and the CPU lacks is never named; while `EntropyReserveUnseeded`
+records `no_source` or `draw_failed`, as an error, since no process can be
+spawned without the reserve). XOR is
+entropy-preserving for independent inputs, so a backdoored, stuck, or observable
+hardware RNG cannot lower the seed's quality below the other sources'
+contribution, and vice versa; only if *every* source is unavailable does the
+reserve stay unseeded and `random_get` keep failing closed — the kernel never
+weakens to predictable output.
 
 ### Boot seed: the firmware `rng-seed`, source of last resort
 
@@ -220,10 +226,10 @@ into a write-once latch (`kernel/core`'s `capture_boot_entropy_seed`), and the
 seeding step moves it into a one-shot `BootSeedSource` (`lib/rng`) that expands
 it with SHA-256 in counter mode, then zeroises the retained copy.
 
-It is the source of **last resort**: on an emulated or virtualised machine the
-guest CPU exposes no on-die hardware RNG *and* its cycle counter advances
-deterministically, so both `ArchEntropy` and `JitterSource` fail their health
-tests and the interrupt pool is still empty at seed time — without the boot
+It is the source of **last resort**: on an emulated or virtualised machine
+whose CPU exposes no on-die hardware RNG *and* whose cycle counter advances
+deterministically, neither `ArchEntropy` nor `JitterSource` can answer and the
+interrupt pool is still empty at seed time — without the boot
 seed the reserve would never seed at all, leaving `random_get`, the per-boot
 machine id, encrypted swap, and the `ramzip` compressed-memory tier's sealing
 key all unavailable. Consumed once and wiped (matching the well-established

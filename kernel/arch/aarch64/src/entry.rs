@@ -20,9 +20,9 @@ extern "C" {
 
 /// The trampoline jumps here, exactly once, on the boot CPU.
 ///
-/// The EL1 vectors are armed first — with them FP/SIMD, which the code that
-/// builds the kernel root may be lowered to — so not even that takes an
-/// exception with `VBAR_EL1` still pointing wherever the firmware left it.
+/// The EL1 vectors are armed first, so not even the code that builds the
+/// kernel root takes an exception with `VBAR_EL1` still pointing wherever the
+/// firmware left it.
 /// Nothing else runs before the boot CPU is on the kernel root: the
 /// trampoline's early map is writable and executable throughout. Then the
 /// boot CPU settles and holds the kernel's protection ([`crate::protection`]).

@@ -57,6 +57,7 @@ use tairix_reclaim::{
 use tairix_sync::RwLock;
 
 use crate::reclaim::CacheCell;
+use crate::waitq::WaitQueue;
 
 /// Turns a published band change into a deferred wake of every task
 /// parked on a system-notice wait-set member, and of the reclaimer.
@@ -70,19 +71,29 @@ use crate::reclaim::CacheCell;
 /// direct-reclaim sweep — contexts that may already hold the very locks a
 /// wake would need. It therefore only flags the wait-queue; the real
 /// unpark happens at the next dispatcher-context drain.
-struct PressureBandWake;
+pub struct PressureBandWake {
+    reclaimer: &'static WaitQueue,
+}
+
+impl PressureBandWake {
+    /// One waking the reclaimer that parks on `reclaimer`.
+    #[must_use]
+    pub const fn of(reclaimer: &'static WaitQueue) -> Self {
+        Self { reclaimer }
+    }
+}
 
 impl BandObserver for PressureBandWake {
     fn band_changed(&self, band: PressureBand) {
         crate::waitq::notice_wake(tairix_abi::NoticeTopic::MemoryPressure);
         if band > PressureBand::Normal {
-            crate::waitq::RECLAIM_WAITQ.request_wake();
+            self.reclaimer.request_wake();
         }
     }
 }
 
 /// The one observer installed on the system gauge.
-static PRESSURE_BAND_WAKE: PressureBandWake = PressureBandWake;
+static PRESSURE_BAND_WAKE: PressureBandWake = PressureBandWake::of(&crate::waitq::RECLAIM_WAITQ);
 
 /// Discovered physical-RAM size, in bytes, published once at boot — the
 /// backing every reclaimable cache derives its byte budget from
@@ -165,6 +176,8 @@ pub struct MemStats {
     pinned: RwLock<Vec<Registered<PinnedLedger>>>,
     /// The live `ramzip` tier, once one registers.
     ramzip: RwLock<Option<&'static (dyn RamzipStatsSource + 'static)>>,
+    /// What the gauge tells of its band's moves.
+    band_wake: &'static PressureBandWake,
 }
 
 /// The production registry the boot path and the introspection export
@@ -259,15 +272,28 @@ fn register<T>(
 }
 
 impl MemStats {
-    /// An empty registry.
+    /// An empty registry, its band waking the system's reclaimer.
     #[must_use]
     pub const fn new() -> Self {
+        Self::waking(&PRESSURE_BAND_WAKE)
+    }
+
+    /// An empty registry whose band wakes what `band_wake` does.
+    #[must_use]
+    pub const fn waking(band_wake: &'static PressureBandWake) -> Self {
         Self {
             pressure: RwLock::new(None),
             pools: RwLock::new(Vec::new()),
             pinned: RwLock::new(Vec::new()),
             ramzip: RwLock::new(None),
+            band_wake,
         }
+    }
+
+    /// The queue its reclaimer parks on: flagged as its band deepens.
+    #[must_use]
+    pub const fn reclaim_waitq(&self) -> &'static WaitQueue {
+        self.band_wake.reclaimer
     }
 
     /// The one system pressure gauge over `backing`, created on first
@@ -289,7 +315,7 @@ impl MemStats {
         // One boot-lifetime leak, deliberate: the gauge is shared as
         // `&'static` by every cache for the life of the kernel.
         let gauge: &'static MemoryPressure = crate::forever(Box::new(
-            MemoryPressure::over(backing).observed_by(&PRESSURE_BAND_WAKE),
+            MemoryPressure::over(backing).observed_by(self.band_wake),
         ));
         *slot = Some(gauge);
         gauge

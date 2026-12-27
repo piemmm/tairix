@@ -72,6 +72,23 @@ pub enum Stage {
     Speed,
 }
 
+impl Stage {
+    /// What its failure is called, as the driver's exit states it.
+    #[must_use]
+    pub const fn step(self) -> &'static str {
+        match self {
+            Self::Controller => "sdio: the controller did not come up",
+            Self::OpCond => "sdio: the card did not power up",
+            Self::Address => "sdio: the card published no address",
+            Self::Select => "sdio: the card could not be selected",
+            Self::Common => "sdio: the card's common registers could not be read",
+            Self::Function => "sdio: a function's registers could not be read",
+            Self::BusWidth => "sdio: the 4-bit bus could not be set",
+            Self::Speed => "sdio: the bus clock could not be set",
+        }
+    }
+}
+
 /// A bring-up step's failure.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BringUpFault {

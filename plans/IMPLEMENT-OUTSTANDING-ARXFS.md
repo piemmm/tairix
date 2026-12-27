@@ -104,7 +104,7 @@ their reason recorded there, not here:
   no-deferral rule puts a found defect ahead of everything planned.** Both are
   closed. A1 was a reachable kernel-stack overflow on the write path: the
   mutation path is iterative like the read paths A0 converted, where it had
-  recursed at 8 KiB per tree level against a 32 KiB stack. A2 finished the
+  recursed at 8 KiB per tree level. A2 finished the
   boundedness A0 was taken for: the iteration under `scrub` and `check` was
   bounded, their own whole-volume accumulators were not, and M2 could not have
   claimed a bounded pass over them.
@@ -263,11 +263,11 @@ alongside a `v1`, and no migration path; the single living definition is the
 only definition.
 
 **Constraint A1 measured.** The driver stages metadata through *on-stack*
-block-sized buffers at some twenty sites (`write_file`, `store_cluster`,
-`map_write`, `commit`, …), and one `write_at` already spends ~11.6 KiB of the
-32 KiB kernel thread stack on them. Widening the filesystem block size
-multiplies every one of those, so decoupling it means moving that staging off
-the stack in the same change — not raising `MAX_BLOCK_SIZE` and hoping.
+block-sized buffers at some forty sites (`write_file`, `store_cluster`,
+`map_write`, `commit`, …), and one `write_at` already spends ~11.6 KiB of its
+kernel thread's stack on them. Widening the filesystem block size multiplies
+every one of those, so it waits on `plans/KSTACK.md` KS3, which moves that
+staging off the stack — not on raising `MAX_BLOCK_SIZE` and hoping.
 
 **Acceptance.** A 512-byte device formats and mounts with a wider filesystem
 block size and the same correctness suite green; the §5 constants in the spec
@@ -414,11 +414,10 @@ gone with the function. Every entry edit takes a checked region, and one place
 block cannot hold before a node reaches the media.
 
 *Measured (release, x86_64).* One `write_at` on a fragmented file: **48 097**
-stack bytes over a three-level extent tree and **34 633** over a single leaf —
-both past the 32 KiB thread stack the kernel hosts the driver on — become
-**11 633** and **11 609**, the difference no longer scaling with depth. What
-remains is the driver's own on-stack block staging down the write path, not the
-tree edit, whose frames measure 904 (insert) and 968 (remove) bytes.
+stack bytes over a three-level extent tree and **34 633** over a single leaf
+become **11 633** and **11 609**, the difference no longer scaling with depth.
+What remains is the driver's own on-stack block staging down the write path, not
+the tree edit, whose frames measure 904 (insert) and 968 (remove) bytes.
 Removing one extent from an 800-extent tree allocated **596** times and now
 allocates **118**. Device reads are unchanged (58 per insert) and one lower per
 remove, the root re-read the collapse no longer needs.

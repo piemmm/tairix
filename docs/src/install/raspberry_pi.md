@@ -8,9 +8,9 @@ the Raspberry Pi 4 (BCM2711). The builder is `tools/mkimage`
 §12), with every partition laid down by the real in-tree filesystem
 drivers.
 
-Both profiles are also assembled end-to-end by the `cargo xtask ci`
-image gate on every change, so an image-breaking change cannot land
-green.
+The `cargo xtask ci` image gate assembles both profiles end to end on every
+change and boots each one's card on QEMU's model of the board, so a change
+that breaks an image cannot land green.
 
 Two image profiles exist (`--profile`, default `debug`):
 
@@ -124,7 +124,11 @@ manifest, and writes `images/tairix-aarch64-rpi-debug.img`, the flashable
 image, for the default `debug` profile; pass `--profile installer` for the
 installer image. The image is replaced whole, written beside the old one and
 renamed over it: a build cut short leaves the previous image, and a
-`cargo xtask run` session still running keeps the disk it booted.
+`cargo xtask run` session still running keeps the disk it booted. Add `--boot`
+to boot the finished card on QEMU's model of the board, as the gate does with
+both profiles
+([a card booted on the board's own model](../platform/aarch64.md#a-card-booted-on-the-boards-own-model));
+an encrypted root's waits for its passphrase, so it cannot be.
 
 The root partition is **plaintext** in both profiles, so the image boots with
 no passphrase. A debug image can be asked for with an encrypted root instead,

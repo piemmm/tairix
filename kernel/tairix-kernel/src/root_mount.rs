@@ -415,6 +415,10 @@ impl core::fmt::Debug for UnlockedRoot {
 /// A [`RootMountError`] naming the first check that refused. Every error path
 /// yields no database and is audited; an encrypted root's key is wiped
 /// regardless of outcome.
+///
+/// Out of line, as [`image_system_config`] is, so neither volume's frame is
+/// under the other's reads.
+#[inline(never)]
 fn load_root<B: Block>(
     block: B,
     keying: RootKeying,
@@ -630,6 +634,7 @@ pub fn mount_root_disk_and_load_users<Disk: Block>(
 /// `/System` volume, read before the root is: it stands only where the root
 /// carries no administrator's layer. A disk with no `/System` volume carries
 /// no default.
+#[inline(never)]
 fn image_system_config<Disk: Block>(disk: &mut Disk, table: &PartitionTable) -> ImageConfig {
     let Some(extent) = table.first_of_type(PartitionType::ARXFSSystem) else {
         return Ok(None);
@@ -717,6 +722,21 @@ pub fn with_system_volume<Disk: Block, R>(
     integrity: Option<IntegrityLog>,
     f: impl FnOnce(&mut dyn RootVolume) -> R,
 ) -> Option<R> {
+    let mut system = open_system_volume(disk, audit, cache, integrity)?;
+    Some(f(&mut *system))
+}
+
+/// The volume [`with_system_volume`] runs its continuation against.
+///
+/// Boxed, and opened out of line, so nothing of it is on the stack the driver
+/// store's continuation serves from for the life of the system.
+#[inline(never)]
+fn open_system_volume<'d, Disk: Block>(
+    disk: &'d mut Disk,
+    audit: &dyn Sink,
+    cache: Option<SharedClusterCache>,
+    integrity: Option<IntegrityLog>,
+) -> Option<Box<ARXFS<PartitionBlock<&'d mut Disk>>>> {
     let Ok(table) = parse_partition_table(&mut *disk) else {
         system_volume_unavailable(audit, "partition_table_invalid");
         return None;
@@ -730,15 +750,20 @@ pub fn with_system_volume<Disk: Block, R>(
         system_volume_unavailable(audit, "system_window_out_of_range");
         return None;
     };
-    let Ok(mut system) = ARXFS::open_read_only(window, Keying::Plaintext) else {
+    let Ok(system) = ARXFS::open_read_only(window, Keying::Plaintext) else {
         system_volume_unavailable(audit, "system_mount_failed");
         return None;
     };
+    let (Ok(mut system), Ok(cache)) = (Box::try_new(system), cache.map(Box::try_new).transpose())
+    else {
+        system_volume_unavailable(audit, "out_of_memory");
+        return None;
+    };
     if let Some(cache) = cache {
-        system = system.with_cluster_cache(alloc::boxed::Box::new(cache));
+        system.set_cluster_cache(cache);
     }
     if let Some(integrity) = integrity {
-        system = system.with_integrity_log(integrity);
+        system.set_integrity_log(integrity);
     }
     // Confirm it is a real `/System` volume: its root carries the
     // `Drivers` store directory the continuation reads.
@@ -756,7 +781,7 @@ pub fn with_system_volume<Disk: Block, R>(
             fields: &[],
         },
     );
-    Some(f(&mut system))
+    Some(system)
 }
 
 /// Audit a declined `/System` mount with a stable, secret-free `cause`.

@@ -378,6 +378,10 @@ fn system_vfs() -> Result<Vfs, VfsError> {
 /// refusal leaves the `fs_*` syscalls failing closed (`NotImplemented`) and is
 /// audited, never panicked and never a silent device fallback. No secret is
 /// consumed or logged — the `/System` volume is plaintext.
+///
+/// Out of line: the unlock task calls it on its way into the serve loop it
+/// never leaves, and this frame is not to be held under that.
+#[inline(never)]
 pub fn install_system_mount<B: Block + 'static>(
     store: &'static DriverStoreService<B>,
     audit: &'static (dyn Sink + Sync),
@@ -435,9 +439,12 @@ pub fn install_system_mount<B: Block + 'static>(
         unavailable(audit, "transform_cache_unbuilt");
         return None;
     };
-    let fs = fs
-        .with_cluster_cache(installed)
-        .with_integrity_log(IntegrityLog::new(audit));
+    let Ok(mut fs) = Box::try_new(fs) else {
+        unavailable(audit, "out_of_memory");
+        return None;
+    };
+    fs.set_cluster_cache(installed);
+    fs.set_integrity_log(IntegrityLog::new(audit));
     let volume_uuid = fs.volume_uuid();
     let Ok(vfs) = system_vfs() else {
         unavailable(audit, "system_vfs_build_failed");
@@ -455,8 +462,9 @@ pub fn install_system_mount<B: Block + 'static>(
         unavailable(audit, "already_installed");
         return None;
     }
+    let driver: Box<dyn KernelFs> = fs;
     let Ok((driver, watch)) = cached(
-        fs,
+        driver,
         SYSTEM_MOUNT_HANDLE,
         volume_uuid,
         pressure,

@@ -2,7 +2,39 @@
 //! accessors and the two decisions a trap makes. The register moves are
 //! riscv64 assembly and are covered by the QEMU vertical.
 
-use super::{keeps_kernel_file, on_entry, on_return, FpArea, Fs, OnReturn, TrapAnchor, FS_MASK};
+use super::{
+    keeps_kernel_file, on_entry, on_return, FpArea, Fs, OnReturn, TrapAnchor, DIRTY_TO_CLEAN,
+    FS_MASK,
+};
+use crate::trap::sret_tests::only;
+
+/// Any Rust function may use the file, and one's very entry may save
+/// `fs0`–`fs11`: each trampoline enables it before the first it calls.
+#[test]
+fn each_trampoline_enables_fp_before_any_rust_runs() {
+    for (source, entry) in [
+        (include_str!("boot.s"), "call    tairix_arch_riscv64_main"),
+        (
+            include_str!("smp.s"),
+            "call    tairix_arch_riscv64_secondary_main",
+        ),
+    ] {
+        let enable = only(source, "call    tairix_arch_riscv64_fp_enable");
+        assert!(enable < only(source, entry), "{entry}");
+        let first = source.find("call    tairix_");
+        assert_eq!(first, Some(enable), "{entry}: Rust runs before it");
+    }
+}
+
+/// The kernel's file reads clean as a hart enters, and is never off on the way:
+/// clearing takes one bit of a dirty field.
+#[test]
+fn clearing_a_dirty_field_leaves_it_clean() {
+    let dirty = Fs::Dirty.written_into(0);
+    assert_eq!(dirty, FS_MASK);
+    assert_eq!(Fs::of(dirty & !DIRTY_TO_CLEAN), Fs::Clean);
+    assert_eq!(DIRTY_TO_CLEAN & !FS_MASK, 0);
+}
 
 #[test]
 fn the_field_round_trips_every_encoding() {

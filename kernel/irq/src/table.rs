@@ -8,9 +8,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use tairix_abi::sysinfo::{IrqRecord, IRQ_FLAG_QUARANTINED};
-use tairix_abi::{Errno, IrqHandle, ProcId, NANOS_PER_SEC_U64};
+use tairix_abi::{Errno, IrqHandle, NANOS_PER_SEC_U64};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
+use tairix_inline::ArrayVec;
 use tairix_kernel_sec::ProcessId;
 use tairix_sync::{OnceCell, RwLock};
 
@@ -148,26 +149,59 @@ pub enum Trigger {
     Edge,
 }
 
-/// The write that stops one device asserting its interrupt, which the kernel
-/// applies itself (`HwResourceKind::IrqQuiesce`).
+/// One device's hold on its interrupt line, which the kernel reads and closes
+/// itself (`HwResourceKind::IrqGate`).
 ///
-/// It is what lets a driver's device share a line a kernel service binds. The
-/// write sits in the driver's own register window, so the driver can undo it:
-/// the kernel writes it again on every fire until the driver is told, and ends
-/// a driver whose device storms the line again after it was silenced.
-pub trait Quiesce: Send + Sync {
+/// It is what lets a driver's device share a line a kernel service binds. It
+/// sits in the driver's own register window, so the driver can open it again:
+/// the kernel shuts it on every fire until the driver is told, and ends the
+/// driver of a device that goes on storming the line.
+pub trait Gate: Send + Sync {
+    /// Whether the device is asserting its line now.
+    fn raised(&self) -> bool;
+
     /// Stop the device asserting its line, the write having reached the
     /// device when this returns.
-    fn apply(&self);
+    fn shut(&self);
 }
 
-/// A node whose driver may join a line a kernel service binds, and the write
-/// that silences its device.
+/// A node whose driver may join a line a kernel service binds, its device's
+/// hold on that line, and the storms charged to it.
 pub struct Sharer {
     /// The node, as the hardware tree numbers it.
     pub node: u32,
-    /// The write that silences its device.
-    pub quiesce: Box<dyn Quiesce>,
+    /// Its device's hold on the line.
+    pub gate: Box<dyn Gate>,
+    /// Storms charged to it since [`Self::struck_ns`].
+    strikes: u32,
+    /// When its run of [`Self::strikes`] began.
+    struck_ns: u64,
+}
+
+impl Sharer {
+    /// `node`, whose device holds its line through `gate`.
+    #[must_use]
+    pub fn new(node: u32, gate: Box<dyn Gate>) -> Self {
+        Self {
+            node,
+            gate,
+            strikes: 0,
+            struck_ns: 0,
+        }
+    }
+
+    /// Charge it a storm at `now`, answering whether that is its [`STRIKES`]th,
+    /// from which its count begins again.
+    fn strike(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.struck_ns) >= STRIKE_WINDOW_NS {
+            self.strikes = 0;
+        }
+        if self.strikes == 0 {
+            self.struck_ns = now;
+        }
+        self.strikes = (self.strikes + 1) % STRIKES;
+        self.strikes == 0
+    }
 }
 
 impl core::fmt::Debug for Sharer {
@@ -178,64 +212,71 @@ impl core::fmt::Debug for Sharer {
     }
 }
 
-/// How long a driver sharing a kernel service's line may hold it masked after
-/// it fires before the kernel silences its device: long enough to take the
-/// fire and turn its device's interrupt off, which is all it must do before
-/// it waits again.
+/// How long a driver sharing a kernel service's line may leave its own
+/// device's interrupt unserviced, the line masked meanwhile, before the kernel
+/// silences the device: long enough to take the fire and turn the interrupt
+/// off, which is all it must do before it waits again.
 pub const SHARE_HOLD_NS: u64 = NANOS_PER_SEC_U64 / 50;
 
-/// Storms a driver sharing a kernel service's line may be charged within
-/// [`STRIKE_WINDOW_NS`] of the first before the kernel ends it: a device that
-/// storms again after the kernel silenced it was turned back on by a driver
-/// that never waited to be told.
+/// Storms a device sharing a kernel service's line may be charged within
+/// [`STRIKE_WINDOW_NS`] of the first before the kernel ends its driver: one
+/// that storms again after the kernel silenced it was turned back on.
 pub const STRIKES: u32 = 3;
 
 /// The span [`STRIKES`] are counted over.
 pub const STRIKE_WINDOW_NS: u64 = 10 * NANOS_PER_SEC_U64;
 
 /// What [`IrqTable::settle_shared`] did before a binding's park.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Settled {
-    /// The binding's line.
-    pub line: u32,
-    /// A sharer's device was silenced, so its waiter is owed a wake.
-    pub silenced: bool,
+    /// The sharers' devices silenced, for the caller to record, their waiters
+    /// owed a wake.
+    pub silences: ArrayVec<Silence, DELIVERY_BATCH>,
     /// When a sharer still holding the line will have held it for
     /// [`SHARE_HOLD_NS`], which bounds the service's park; `None` while none
     /// holds it.
     pub due_ns: Option<u64>,
 }
 
-/// What the kernel did to a driver sharing a kernel service's line, for the
-/// caller to audit and, for [`Self::Ended`], to carry out.
+/// A device the kernel silenced on a kernel service's line it shares, for the
+/// caller to record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum SharerAction {
-    /// Its device was silenced: it held the line masked past
-    /// [`SHARE_HOLD_NS`].
-    Silenced {
-        /// The driver.
-        owner: ProcessId,
-        /// The line.
-        line: u32,
-    },
-    /// Its device was silenced: the line stormed while it shared it.
-    Charged {
-        /// The driver.
-        owner: ProcessId,
-        /// The line.
-        line: u32,
-    },
-    /// The line stormed [`STRIKES`] times while it shared it: its binding is
-    /// gone, and the driver is to be ended.
-    Ended {
-        /// The driver.
-        owner: ProcessId,
-        /// The driver's instance, so a reused process id is never ended in
-        /// its place.
-        instance: ProcId,
-        /// The line.
-        line: u32,
-    },
+pub struct Silence {
+    /// Its driver, where one has bound the line.
+    pub owner: Option<ProcessId>,
+    /// Its node.
+    pub node: u32,
+    /// The line.
+    pub line: u32,
+    /// What it was silenced for.
+    pub cause: SilenceCause,
+}
+
+/// What a device sharing a kernel service's line was silenced for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SilenceCause {
+    /// Its driver left it raising the line unserviced past [`SHARE_HOLD_NS`].
+    Hold,
+    /// The line stormed while it shared it.
+    Storm,
+}
+
+/// What [`IrqTable::deliver`] asks of the kernel about the devices sharing its
+/// services' lines, with the table's lock free.
+pub trait SharerKeeper {
+    /// Record `silence`.
+    fn silenced(&self, silence: Silence);
+
+    /// Whether a process drives `node`'s device, and so could turn it back on,
+    /// whether or not it has bound the device's line.
+    fn driven(&self, node: u32) -> bool;
+
+    /// How many processes have been admitted to drive any device so far.
+    fn admissions(&self) -> u64;
+
+    /// End the process driving `node`'s device, if one is: the device was
+    /// charged [`STRIKES`] storms of `line`.
+    fn end_driver(&self, node: u32, line: u32);
 }
 
 /// Where a wait-set's IRQ member stands ([`IrqTable::member_state`]).
@@ -288,10 +329,10 @@ pub enum WaitStep {
     /// re-park, since re-arming would immediately re-storm. The binding is
     /// cleared for the line's next [`IrqTable::bind`].
     Quarantined,
-    /// The kernel silenced the binding's device with its node's quiesce: it
-    /// held a line a kernel service shares past [`SHARE_HOLD_NS`], or stormed
-    /// it. Its interrupt is off until its driver turns it on again, which it
-    /// does before it next waits; the binding stands.
+    /// The kernel silenced the binding's device: it left its interrupt
+    /// unserviced on a line a kernel service shares past [`SHARE_HOLD_NS`], or
+    /// stormed it. The interrupt is off until its driver turns it on again,
+    /// which it does before it next waits; the binding stands.
     Silenced,
 }
 
@@ -322,19 +363,15 @@ pub enum FireOutcome {
     /// stray edge does not re-fire; ready was not touched.
     Stray,
     /// The line fired past its rate budget within the accounting window and
-    /// has been **quarantined**: the mask write happened (so it stays
-    /// contained) but no waiter is told of the fire — a
-    /// quarantined line delivers no further wakes until it is rebound. This
-    /// is the runaway-interrupt safety net: a device (or user-space driver)
-    /// that re-asserts a line as fast as the kernel can mask/wake it would
-    /// otherwise peg a CPU, so the kernel disables the line and lets its
-    /// waiter fail closed rather than spin. The dispatch caller emits the
-    /// audit record; the parked waiter observes [`WaitStep::Quarantined`].
+    /// has been **quarantined**: a device re-asserting it as fast as the
+    /// kernel can mask and wake for it would otherwise peg a CPU. It stays
+    /// masked until it is rebound, and delivers no fire; the wake that follows
+    /// tells its waiters so ([`WaitStep::Quarantined`]).
     Quarantined,
-    /// The line fired past its rate budget while drivers share it with a
-    /// kernel service: the storm is charged to them rather than the
-    /// service's line quarantined, and the deferred wake silences their
-    /// devices ([`IrqTable::attend_shared`]) before it wakes them.
+    /// The line fired past its rate budget while devices the kernel can
+    /// silence share it with a kernel service: the storm is charged to them
+    /// rather than the service's line quarantined, and the deferred wake
+    /// silences each ([`IrqTable::deliver`]) before it wakes anyone.
     Charged,
 }
 
@@ -449,14 +486,15 @@ pub(crate) const STORM_WINDOW_NS: u64 = NANOS_PER_SEC_U64;
 /// re-asserting with no work being done (a wedged controller, a
 /// never-quiesced source, or a hostile device), i.e. exactly the storm that
 /// would otherwise peg a CPU. The budget is deliberately generous so a busy
-/// but healthy line never trips.
-pub(crate) const STORM_FIRE_BUDGET: u32 = 100_000;
+/// but healthy line never trips. A model checker, which explores every
+/// interleaving of each fire, is given a storm it can finish.
+pub(crate) const STORM_FIRE_BUDGET: u32 = if cfg!(loom) { 2 } else { 100_000 };
 
 /// Where one fire leaves a line's rate budget ([`IrqTable::note_fire`]).
 enum Budget {
     /// Within it.
     Within,
-    /// Past it, charged to the drivers sharing a kernel service's line.
+    /// Past it, charged to the devices sharing a kernel service's line.
     Charged,
     /// Past it, so the line is quarantined.
     Quarantined,
@@ -469,8 +507,8 @@ enum Budget {
 /// per-line atomic, so the interrupt path never takes the lock.
 ///
 /// A line may be shared — a wired PCI INTx pin raised by several functions —
-/// so each binding is woken by every fire of its line. The line stays masked
-/// from a fire until every sharer has taken it and come back to wait: a
+/// so each binding is woken by every fire of its line that may be its own. The
+/// line stays masked from a fire until every such binding has answered it: a
 /// level-triggered line one sharer's device still holds re-asserts as soon as
 /// it is unmasked, so unmasking early would wake the others for nothing until
 /// that sharer serviced its device.
@@ -486,8 +524,9 @@ pub struct IrqTable {
     /// Per-line start of the current fire-accounting window (arch monotonic
     /// ns), paired with [`Self::storm_fire_count`].
     storm_window_start_ns: Vec<AtomicU64>,
-    /// Per-line count of fires in the current window; past
-    /// [`STORM_FIRE_BUDGET`] the line is quarantined.
+    /// Per-line count of fires in the current window. Past
+    /// [`STORM_FIRE_BUDGET`] the line is quarantined, or, where it is
+    /// [`Self::gated`], [`IrqTable::deliver`] takes the count as one storm.
     storm_fire_count: Vec<AtomicU32>,
     /// Per-line sticky quarantine: [`IrqTable::fire`] stops delivering and
     /// nothing re-arms the line until its last binding goes.
@@ -504,27 +543,23 @@ pub struct IrqTable {
     /// Per-line "it has a binding" flags, written under the `Inner` write
     /// lock and read lock-free by [`IrqTable::fire`].
     bound: Vec<AtomicBool>,
-    /// One bit per line a fire has owed its waiters a wake since the last
-    /// [`IrqTable::take_owed`], so the wake reaches that line's waiters
-    /// alone rather than every task waiting on any line.
+    /// One bit per line that has fired, or whose driver is owed news, since
+    /// the last [`IrqTable::deliver`], so the wake reaches that line's
+    /// bindings alone rather than every task waiting on any line.
     owed: Vec<AtomicU64>,
-    /// Per-line count of the drivers sharing a kernel service's line, their
-    /// devices silenced or not: [`IrqTable::fire`] charges a storm to them
-    /// while there are any, rather than quarantining the service's line.
-    sharers: Vec<AtomicU32>,
-    /// Per-line count of those whose devices are silenced and whose drivers
-    /// have yet to be told: every fire then has the kernel write their
-    /// quiesce again, since a driver can undo it.
-    silenced: Vec<AtomicU32>,
-    /// One bit per line whose storm [`IrqTable::fire`] charged to its
-    /// sharers, for [`IrqTable::attend_shared`] to silence.
-    charged: Vec<AtomicU64>,
-    /// One bit per line that fired while a sharer's device was silenced, for
-    /// [`IrqTable::attend_shared`] to silence again.
-    requiesce: Vec<AtomicU64>,
-    /// Some line is charged or owed a requiesce, so
-    /// [`IrqTable::attend_shared`] has work: one load when it has none.
-    attend: AtomicBool,
+    /// Per-line "devices the kernel can silence may share it with the kernel
+    /// service binding it", bound by a driver or not: [`IrqTable::fire`]
+    /// charges a storm to them rather than quarantine the service's line.
+    gated: Vec<AtomicBool>,
+}
+
+/// Bindings one hold of the table's lock gathers to be acted on with it free:
+/// past any ordinary line's, a line with more taking the lock again.
+const DELIVERY_BATCH: usize = 8;
+
+/// The line whose per-line state is at `slot`.
+fn line_of(slot: usize) -> u32 {
+    u32::try_from(slot).unwrap_or(u32::MAX)
 }
 
 impl core::fmt::Debug for IrqTable {
@@ -554,13 +589,30 @@ struct Inner {
     by_handle: HashMap<u64, u32, BuildFastHash>,
 }
 
+/// What a binding is made for ([`IrqTable::bind_as`]).
+#[derive(Default)]
+struct Claim {
+    /// The line signals by level.
+    level: bool,
+    /// The node a driver's grant of the line came from.
+    origin: Option<u32>,
+    /// The devices sharing it with the kernel service taking it.
+    kernel: Option<Vec<Sharer>>,
+}
+
 /// One line's bindings, in bind order.
 #[derive(Debug, Default)]
 struct Line {
     sharers: Vec<Binding>,
     /// The nodes whose drivers may join it while a kernel service binds it,
-    /// each with the write that silences its device; empty while none does.
-    quiesced: Vec<Sharer>,
+    /// each with its device's gate; empty while none does.
+    gated: Vec<Sharer>,
+    /// It signals by level, as its first binding configured it: a device not
+    /// yet serviced raises it again as soon as it is unmasked.
+    level: bool,
+    /// The admissions there had been at the last storm charged to
+    /// [`Self::gated`]'s devices, where no process drove any of them.
+    undriven: Option<u64>,
 }
 
 impl Line {
@@ -569,14 +621,45 @@ impl Line {
         self.sharers.iter().any(|binding| binding.kernel)
     }
 
-    /// The write that silences the device of a driver granted the line by
-    /// `origin`, where its node may share it with a kernel service.
-    fn quiesce_of(&self, origin: Option<u32>) -> Option<&dyn Quiesce> {
+    /// The device of a driver granted the line by `origin`, where its node may
+    /// share it with a kernel service.
+    fn device_of(&self, origin: Option<u32>) -> Option<&Sharer> {
         let node = origin?;
-        self.quiesced
-            .iter()
-            .find(|sharer| sharer.node == node)
-            .map(|sharer| &*sharer.quiesce)
+        self.gated.iter().find(|sharer| sharer.node == node)
+    }
+
+    /// The bindings of the drivers sharing it with a kernel service.
+    fn drivers(&self) -> impl Iterator<Item = &Binding> {
+        self.sharers.iter().filter(|binding| !binding.kernel)
+    }
+
+    /// Whether `driver`'s device is raising the line now.
+    fn raised_by(&self, driver: &Binding) -> bool {
+        self.device_of(driver.origin)
+            .is_none_or(|device| device.gate.raised())
+    }
+
+    /// Whether `driver` still holds the line after the fire numbered `fires`,
+    /// having let it go where its device is not the one raising it.
+    fn held_by(&self, driver: &Binding, fires: u64) -> bool {
+        if !driver.holds(fires) {
+            return false;
+        }
+        let raised = self.raised_by(driver);
+        if !raised {
+            driver.answer(fires);
+        }
+        raised
+    }
+
+    /// Shut the gate of `driver`'s device and mark it silenced, so it holds
+    /// the line from no one until it is told; the device's node, or [`None`]
+    /// where it has no gate to shut.
+    fn silence(&self, driver: &Binding) -> Option<u32> {
+        let device = self.device_of(driver.origin)?;
+        device.gate.shut();
+        driver.silenced.store(true, Ordering::SeqCst);
+        Some(device.node)
     }
 }
 
@@ -607,9 +690,10 @@ impl Inner {
 #[derive(Debug)]
 struct Binding {
     entry: IrqEntry,
-    /// The line's fire count when this binding last took a fire.
+    /// The line's fire count when this binding last took a fire. It and
+    /// [`Self::armed`] only rise, so two answers racing leave the later one.
     taken: AtomicU64,
-    /// The line's fire count when this binding last came back to wait with
+    /// The line's fire count this binding last let the line go at, with
     /// nothing left to take.
     armed: AtomicU64,
     /// The node its owner's grant of the line came from, where it came from
@@ -623,42 +707,43 @@ struct Binding {
     /// its interrupt sources off, raises nothing, so it holds the line for no
     /// fire ([`IrqTable::idle`]).
     idle: AtomicBool,
-    /// Its owner's instance, where it may share a kernel service's line, so
-    /// the kernel can end that very process.
-    instance: Option<ProcId>,
-    /// Storms charged to it since [`Self::struck_ns`].
-    strikes: AtomicU32,
-    /// When its run of [`Self::strikes`] began.
-    struck_ns: AtomicU64,
 }
 
 impl Binding {
     /// Whether it keeps the line masked after the fire numbered `fires`: it
-    /// has not come back for it, and neither idles nor has its device
+    /// has not let the line go since, and neither idles nor has its device
     /// silenced.
     fn holds(&self, fires: u64) -> bool {
         !self.idle.load(Ordering::SeqCst)
             && !self.silenced.load(Ordering::SeqCst)
-            && self.armed.load(Ordering::SeqCst) != fires
+            && self.armed.load(Ordering::SeqCst) < fires
     }
 
-    /// Charge it a storm at `now`, answering whether that is its
-    /// [`STRIKES`]th within [`STRIKE_WINDOW_NS`].
-    fn strike(&self, now: Option<u64>) -> bool {
-        let now = now.unwrap_or(0);
-        let began = self.struck_ns.load(Ordering::SeqCst);
-        let strikes = if self.strikes.load(Ordering::SeqCst) == 0
-            || now.saturating_sub(began) >= STRIKE_WINDOW_NS
-        {
-            self.struck_ns.store(now, Ordering::SeqCst);
-            self.strikes.store(1, Ordering::SeqCst);
-            1
-        } else {
-            self.strikes
-                .fetch_add(1, Ordering::SeqCst)
-                .saturating_add(1)
-        };
-        strikes >= STRIKES
+    /// Take every fire up to the one numbered `fires`, answering whether any
+    /// was still to take.
+    fn take(&self, fires: u64) -> bool {
+        self.taken.fetch_max(fires, Ordering::SeqCst) < fires
+    }
+
+    /// Let the line go at the fire numbered `fires`, unless this binding has
+    /// yet to take it: it is about to wake.
+    fn arm(&self, fires: u64) {
+        if self.taken.load(Ordering::SeqCst) >= fires {
+            self.armed.fetch_max(fires, Ordering::SeqCst);
+        }
+    }
+
+    /// Take every fire up to the one numbered `fires` and let the line go.
+    fn answer(&self, fires: u64) {
+        self.taken.fetch_max(fires, Ordering::SeqCst);
+        self.armed.fetch_max(fires, Ordering::SeqCst);
+    }
+
+    /// Whether its waiter has something to be told after the fire numbered
+    /// `fires`.
+    fn has_news(&self, fires: u64) -> bool {
+        self.silenced.load(Ordering::SeqCst)
+            || (!self.idle.load(Ordering::SeqCst) && self.taken.load(Ordering::SeqCst) < fires)
     }
 }
 
@@ -693,30 +778,7 @@ impl IrqTable {
             last_fire_ns: (0..slots).map(|_| AtomicU64::new(0)).collect(),
             bound: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             owed: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            sharers: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-            silenced: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-            charged: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            requiesce: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            attend: AtomicBool::new(false),
-        }
-    }
-
-    /// Report, once each, every line a fire has owed a wake since the last
-    /// call, clearing what it reports. Wait-free, so the deferred wake that
-    /// consumes it never contends with [`Self::fire`].
-    pub fn take_owed(&self, mut owed: impl FnMut(u32)) {
-        for (index, word) in self.owed.iter().enumerate() {
-            if word.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let mut bits = word.swap(0, Ordering::AcqRel);
-            while bits != 0 {
-                let bit = bits.trailing_zeros();
-                bits &= bits - 1;
-                if let Ok(line) = u32::try_from(index * 64 + bit as usize) {
-                    owed(line);
-                }
-            }
+            gated: (0..slots).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
@@ -790,12 +852,12 @@ impl IrqTable {
     ///   kernel service holds it.
     /// * [`IrqError::Exhausted`] if the binding cannot be recorded.
     pub fn bind(&self, line: u32, owner: ProcessId) -> Result<BindOutcome, IrqError> {
-        self.bind_as(line, owner, None, None)
+        self.bind_as(line, owner, Claim::default())
     }
 
-    /// Bind the wired `line` to `owner`, the process instance `instance`,
-    /// whose grant of it comes from `node`. It may join a line a kernel
-    /// service holds only where the service let `node`'s drivers share it
+    /// Bind the wired `line`, which signals by `trigger`, to `owner`, whose
+    /// grant of it comes from `node`. It may join a line a kernel service holds
+    /// only where the service let `node`'s drivers share it
     /// ([`Self::bind_kernel`]).
     ///
     /// # Errors
@@ -805,18 +867,24 @@ impl IrqTable {
     pub fn bind_wired(
         &self,
         line: u32,
+        trigger: Trigger,
         owner: ProcessId,
-        instance: ProcId,
         node: u32,
     ) -> Result<BindOutcome, IrqError> {
-        self.bind_as(line, owner, Some((node, instance)), None)
+        let claim = Claim {
+            level: trigger == Trigger::Level,
+            origin: Some(node),
+            kernel: None,
+        };
+        self.bind_as(line, owner, claim)
     }
 
     /// Bind `line` to the kernel service `owner`, letting the drivers of
-    /// `sharers`' nodes join it. The kernel can silence each of their devices,
-    /// so none can hold the line masked under the service or storm it into
-    /// quarantine; no other binding may join, since nothing would bound how
-    /// long one held the line.
+    /// `sharers`' nodes join it; it signals by `trigger` where it is wired, a
+    /// message-signalled line having none. The kernel can silence each of
+    /// their devices, so none can hold the line masked under the service or
+    /// storm it into quarantine; no other binding may join, since nothing
+    /// would bound how long one held the line.
     ///
     /// # Errors
     ///
@@ -826,22 +894,24 @@ impl IrqTable {
     pub fn bind_kernel(
         &self,
         line: u32,
+        trigger: Option<Trigger>,
         owner: ProcessId,
         sharers: Vec<Sharer>,
     ) -> Result<BindOutcome, IrqError> {
-        self.bind_as(line, owner, None, Some(sharers))
+        let claim = Claim {
+            level: trigger == Some(Trigger::Level),
+            origin: None,
+            kernel: Some(sharers),
+        };
+        self.bind_as(line, owner, claim)
     }
 
-    /// `wired` is the node a driver's grant came from and its instance;
-    /// `kernel` holds a kernel service's sharers.
-    fn bind_as(
-        &self,
-        line: u32,
-        owner: ProcessId,
-        wired: Option<(u32, ProcId)>,
-        kernel: Option<Vec<Sharer>>,
-    ) -> Result<BindOutcome, IrqError> {
-        let origin = wired.map(|(node, _)| node);
+    fn bind_as(&self, line: u32, owner: ProcessId, claim: Claim) -> Result<BindOutcome, IrqError> {
+        let Claim {
+            level,
+            origin,
+            kernel,
+        } = claim;
         if line > self.max_line {
             return Err(IrqError::LineOutOfRange);
         }
@@ -869,7 +939,7 @@ impl IrqTable {
                             .is_some_and(|node| sharers.iter().any(|sharer| sharer.node == node))
                     })
             }
-            None => !held.kernel_held() || held.quiesce_of(origin).is_some(),
+            None => !held.kernel_held() || held.device_of(origin).is_some(),
         };
         if !admitted {
             return Err(IrqError::LineAlreadyBound);
@@ -888,19 +958,12 @@ impl IrqTable {
             self.storm_window_start_ns[slot].store(0, Ordering::SeqCst);
             self.storm_fire_count[slot].store(0, Ordering::SeqCst);
             self.quarantined[slot].store(false, Ordering::SeqCst);
+            held.level = level;
         }
         let is_kernel = kernel.is_some();
         if let Some(sharers) = kernel {
-            held.quiesced = sharers;
-            // Every binding there was admitted only as a node this service
-            // may silence, and none was silenced before a service held it.
-            self.sharers[slot].store(
-                u32::try_from(held.sharers.len()).unwrap_or(u32::MAX),
-                Ordering::SeqCst,
-            );
-            self.silenced[slot].store(0, Ordering::SeqCst);
-        } else if held.kernel_held() {
-            self.sharers[slot].fetch_add(1, Ordering::SeqCst);
+            self.gated[slot].store(!sharers.is_empty(), Ordering::SeqCst);
+            held.gated = sharers;
         }
         let handle = IrqHandle::from_raw(raw);
         // Fires before the bind are not this binding's to take.
@@ -917,9 +980,6 @@ impl IrqTable {
             kernel: is_kernel,
             silenced: AtomicBool::new(false),
             idle: AtomicBool::new(false),
-            instance: wired.map(|(_, instance)| instance),
-            strikes: AtomicU32::new(0),
-            struck_ns: AtomicU64::new(0),
         });
         // `next_handle` starts at 1 and is monotonic; saturating at
         // `u64::MAX` is a fail-closed limit, never a wrap onto a live handle.
@@ -970,22 +1030,19 @@ impl IrqTable {
         if self.quarantined[slot].load(Ordering::Acquire) {
             return WaitStep::Quarantined;
         }
-        if binding.silenced.load(Ordering::SeqCst) {
-            // The answer stands for every fire so far: its device was quiet
-            // through them, so it holds the line for none of them. Armed
-            // before the silence lifts, so no sharer reads it as neither.
-            let fires = self.fires[slot].load(Ordering::SeqCst);
-            binding.taken.store(fires, Ordering::SeqCst);
-            binding.armed.store(fires, Ordering::SeqCst);
-            if binding.silenced.swap(false, Ordering::SeqCst) {
-                self.silenced[slot].fetch_sub(1, Ordering::SeqCst);
-                return WaitStep::Silenced;
-            }
-        }
         // `fire` advances the count after the controller mask, so taking it
         // here observes the mask (mask-before-wake).
         let fires = self.fires[slot].load(Ordering::SeqCst);
-        if binding.taken.swap(fires, Ordering::SeqCst) != fires {
+        if binding.silenced.load(Ordering::SeqCst) {
+            // The answer stands for every fire so far: its device was quiet
+            // through them, so it holds the line for none of them. Let go
+            // before the silence lifts, so no sharer reads it as neither.
+            binding.answer(fires);
+            if binding.silenced.swap(false, Ordering::SeqCst) {
+                return WaitStep::Silenced;
+            }
+        }
+        if binding.take(fires) {
             return WaitStep::Ready;
         }
         if now_ns >= deadline_ns {
@@ -1012,17 +1069,37 @@ impl IrqTable {
         let g = self.inner.read();
         let binding = g.owned(handle, caller)?;
         let line = binding.entry.line;
-        Self::arm(binding, &self.fires[line as usize]);
+        binding.arm(self.fires[line as usize].load(Ordering::SeqCst));
         Some(self.unmask_if_armed(&g, line, controller))
     }
 
-    /// Arm `binding` at the line's fire count `fires`, unless it has a fire it
-    /// has not taken: it is about to wake.
-    fn arm(binding: &Binding, fires: &AtomicU64) {
-        let fires = fires.load(Ordering::SeqCst);
-        if binding.taken.load(Ordering::SeqCst) == fires {
-            binding.armed.store(fires, Ordering::SeqCst);
+    /// `caller` has serviced its device: let go of the line it binds through
+    /// `handle` without waiting, and unmask it through `controller` once every
+    /// sharer has. [`None`] if the handle is unknown or another task's.
+    ///
+    /// Every fire so far of a line signalling by level is answered, taken or
+    /// not: a driver that finds its device's news by reading it never takes
+    /// the fire that brought it, and a device not serviced after all raises
+    /// the line again as soon as it is unmasked. An edge is raised once, so
+    /// one not yet taken stays for the next wait and holds the line until
+    /// then.
+    pub fn serviced(
+        &self,
+        handle: IrqHandle,
+        caller: ProcessId,
+        controller: &dyn IrqController,
+    ) -> Option<Result<(), MaskError>> {
+        let g = self.inner.read();
+        let binding = g.owned(handle, caller)?;
+        let line = binding.entry.line;
+        let slot = line as usize;
+        let fires = self.fires[slot].load(Ordering::SeqCst);
+        if g.lines.get(slot).is_some_and(|held| held.level) {
+            binding.answer(fires);
+        } else {
+            binding.arm(fires);
         }
+        Some(self.unmask_if_armed(&g, line, controller))
     }
 
     /// The kernel service `caller` has no request outstanding on the line it
@@ -1040,9 +1117,7 @@ impl IrqTable {
         let g = self.inner.read();
         let binding = g.owned(handle, caller).filter(|binding| binding.kernel)?;
         let line = binding.entry.line;
-        let fires = self.fires[line as usize].load(Ordering::SeqCst);
-        binding.taken.store(fires, Ordering::SeqCst);
-        binding.armed.store(fires, Ordering::SeqCst);
+        binding.answer(self.fires[line as usize].load(Ordering::SeqCst));
         binding.idle.store(true, Ordering::SeqCst);
         Some(self.unmask_if_armed(&g, line, controller))
     }
@@ -1056,9 +1131,7 @@ impl IrqTable {
         let Some(binding) = g.owned(handle, caller).filter(|binding| binding.kernel) else {
             return;
         };
-        let fires = self.fires[binding.entry.line as usize].load(Ordering::SeqCst);
-        binding.taken.store(fires, Ordering::SeqCst);
-        binding.armed.store(fires, Ordering::SeqCst);
+        binding.answer(self.fires[binding.entry.line as usize].load(Ordering::SeqCst));
         binding.idle.store(false, Ordering::SeqCst);
     }
 
@@ -1088,12 +1161,13 @@ impl IrqTable {
     }
 
     /// Ready `caller`'s binding `handle` for a park: arm it, and where it is a
-    /// kernel service's, silence the device of each driver that has held the
-    /// line masked for [`SHARE_HOLD_NS`] since it last fired, at `now_ns`,
-    /// telling `acted` of each and owing its waiter a wake; then unmask the
-    /// line once no binding holds it. [`None`] for a handle not `caller`'s.
+    /// kernel service's, silence each driver's device that has raised the line
+    /// unserviced for [`SHARE_HOLD_NS`] since it last fired, at `now_ns`; then
+    /// unmask the line once no binding holds it. [`None`] for a handle not
+    /// `caller`'s.
     ///
-    /// The service bounds its park by what this answers. A driver's own hold
+    /// The service bounds its park by what this answers: at once where more
+    /// devices are past the budget than one call silences. A driver's own hold
     /// is no one's to settle.
     pub fn settle_shared(
         &self,
@@ -1101,37 +1175,34 @@ impl IrqTable {
         caller: ProcessId,
         now_ns: Option<u64>,
         controller: &dyn IrqController,
-        acted: &mut dyn FnMut(SharerAction),
     ) -> Option<Settled> {
         let g = self.inner.read();
         let binding = g.owned(handle, caller)?;
         let line = binding.entry.line;
         let slot = line as usize;
-        Self::arm(binding, &self.fires[slot]);
-        let mut settled = Settled {
-            line,
-            ..Settled::default()
-        };
+        let fires = self.fires[slot].load(Ordering::SeqCst);
+        binding.arm(fires);
+        let mut settled = Settled::default();
         if let (true, Some(held)) = (binding.kernel, g.lines.get(slot)) {
-            let fires = self.fires[slot].load(Ordering::SeqCst);
             let fired_at = self.last_fire_ns[slot].load(Ordering::Relaxed);
             let due = fired_at.saturating_add(SHARE_HOLD_NS);
             let overdue = now_ns.is_some_and(|now| fired_at != 0 && now >= due);
-            for sharer in held.sharers.iter().filter(|sharer| !sharer.kernel) {
-                if !sharer.holds(fires) {
+            for driver in held.drivers() {
+                if !held.held_by(driver, fires) {
                     continue;
                 }
-                if !overdue {
+                if !overdue || settled.silences.is_full() {
                     settled.due_ns = Some(due);
-                } else if self.silence(held, sharer) {
-                    settled.silenced = true;
-                    acted(SharerAction::Silenced {
-                        owner: sharer.entry.owner,
+                } else if let Some(node) = held.silence(driver) {
+                    let _ = settled.silences.try_push(Silence {
+                        owner: Some(driver.entry.owner),
+                        node,
                         line,
+                        cause: SilenceCause::Hold,
                     });
                 }
             }
-            if settled.silenced {
+            if !settled.silences.is_empty() {
                 self.owe_wake(slot);
             }
         }
@@ -1141,134 +1212,183 @@ impl IrqTable {
         Some(settled)
     }
 
-    /// Attend to the drivers sharing a kernel service's lines, telling
-    /// `acted` of each step and owing their waiters a wake. The deferred
-    /// wake calls this before it wakes, in task context: a device write and
-    /// the table's lock have no place in an interrupt handler.
+    /// Deliver what each line fired since the last call, or owing its waiters
+    /// news, has for its bindings, telling `wake` of each with something to
+    /// be told. The deferred wake calls this in task context: a device access
+    /// and the table's lock have no place in an interrupt handler.
     ///
-    /// - On a line whose storm [`Self::fire`] charged to them, each driver's
-    ///   device is silenced and charged a strike; one past its [`STRIKES`]
-    ///   loses its binding, and `acted` is to end it.
-    /// - On a line that fired while a driver's device was silenced and the
-    ///   driver not yet told, its quiesce is written again: the write sits in
-    ///   its own register window, where it can undo it.
+    /// On a kernel service's line each driver's device is asked first whether
+    /// it is raising the line. A fire another device raised is answered for
+    /// the driver here, so it neither wakes for it nor keeps the line masked,
+    /// however long it stays away. A device silenced already, its driver not
+    /// yet told, is silenced again where it is raising the line: its gate sits
+    /// in the driver's own register window.
     ///
-    /// One load while there is nothing to attend to.
-    pub fn attend_shared(
+    /// A storm [`Self::fire`] charged to the devices sharing such a line
+    /// silences every one, told to `keeper`, which ends the driver of one
+    /// charged its [`STRIKES`]. A second with no process driving any of them,
+    /// nor admitted to since the first, quarantines the line: nobody can have
+    /// turned one back on.
+    pub fn deliver(
         &self,
         controller: &dyn IrqController,
-        acted: &mut dyn FnMut(SharerAction),
+        keeper: &dyn SharerKeeper,
+        wake: &mut dyn FnMut(IrqHandle),
     ) {
-        if !self.attend.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let now = self.now_ns();
-        let mut ended = false;
-        {
-            let g = self.inner.read();
-            for (index, (charged, requiesce)) in
-                self.charged.iter().zip(&self.requiesce).enumerate()
-            {
-                let charged = charged.swap(0, Ordering::AcqRel);
-                let mut bits = charged | requiesce.swap(0, Ordering::AcqRel);
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let slot = index * 64 + bit;
-                    let Some(held) = g.lines.get(slot) else {
-                        continue;
-                    };
-                    let line = u32::try_from(slot).unwrap_or(u32::MAX);
-                    let storm = charged & (1 << bit) != 0;
-                    for sharer in held.sharers.iter().filter(|sharer| !sharer.kernel) {
-                        if !storm {
-                            if sharer.silenced.load(Ordering::SeqCst) {
-                                self.silence(held, sharer);
-                            }
-                            continue;
-                        }
-                        if !self.silence(held, sharer) {
-                            continue;
-                        }
-                        let owner = sharer.entry.owner;
-                        acted(SharerAction::Charged { owner, line });
-                        ended |= sharer.strike(now);
-                    }
-                    if storm {
-                        self.storm_window_start_ns[slot].store(0, Ordering::SeqCst);
-                        self.storm_fire_count[slot].store(0, Ordering::SeqCst);
-                    }
-                    self.owe_wake(slot);
-                }
+        for (index, word) in self.owed.iter().enumerate() {
+            if word.load(Ordering::Relaxed) == 0 {
+                continue;
             }
-        }
-        if ended {
-            self.end_struck(controller, now, acted);
+            let mut bits = word.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let slot = index * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.gated[slot].load(Ordering::SeqCst) {
+                    self.attend(slot, controller, keeper);
+                }
+                self.tell(slot, wake);
+            }
         }
     }
 
-    /// Drop every binding past its [`STRIKES`], its device silenced as it
-    /// goes, telling `acted` to end its driver.
-    ///
-    /// `acted` runs with the lock released: ending a driver releases its
-    /// interrupts, through this table.
-    fn end_struck(
-        &self,
-        controller: &dyn IrqController,
-        now: Option<u64>,
-        acted: &mut dyn FnMut(SharerAction),
-    ) {
-        // A search per binding rather than a list of them, as a process's
-        // release is: no allocation can fail the containment.
+    /// Settle what a fire of the kernel service's line at `slot` is to the
+    /// devices sharing it. One no binding holds then unmasks the line.
+    fn attend(&self, slot: usize, controller: &dyn IrqController, keeper: &dyn SharerKeeper) {
+        // Taken whole, so two deliveries at once charge one storm between them
+        // and a fire meanwhile counts towards the next.
+        let count = &self.storm_fire_count[slot];
+        if count.load(Ordering::Relaxed) > STORM_FIRE_BUDGET
+            && count.swap(0, Ordering::SeqCst) > STORM_FIRE_BUDGET
+        {
+            self.charge_storm(slot, keeper);
+        }
+        let g = self.inner.read();
+        let Some(held) = g.lines.get(slot) else {
+            return;
+        };
+        let fires = self.fires[slot].load(Ordering::SeqCst);
+        for driver in held.drivers() {
+            if !driver.silenced.load(Ordering::SeqCst) {
+                let _ = held.held_by(driver, fires);
+            } else if held.raised_by(driver) {
+                let _ = held.silence(driver);
+            }
+        }
+        // Best-effort like every re-arm: a refusal leaves the line as it was
+        // and each wait stays bounded by its deadline.
+        let _ = self.unmask_if_armed(&g, line_of(slot), controller);
+    }
+
+    /// Charge the storm on the kernel service's line at `slot` to every device
+    /// that may share it, whether or not its driver has bound the line, and
+    /// have the driver of one charged its [`STRIKES`] ended.
+    fn charge_storm(&self, slot: usize, keeper: &dyn SharerKeeper) {
+        let line = line_of(slot);
+        let now = self.now_ns().unwrap_or(0);
+        // Asked before any gate is shut, so one a process gone by then left
+        // open stays shut.
+        let undriven = self.undriven(slot, keeper);
+        let mut at = 0;
+        while let Some((silence, struck_out)) = self.silence_device(slot, at, now) {
+            keeper.silenced(silence);
+            if struck_out {
+                keeper.end_driver(silence.node, line);
+            }
+            at += 1;
+        }
+        let mut g = self.inner.write();
+        let Some(held) = g.lines.get_mut(slot) else {
+            return;
+        };
+        let last = core::mem::replace(&mut held.undriven, undriven);
+        // Every device was shut then and nobody has driven one since, so it is
+        // none of theirs.
+        if undriven.is_some() && undriven == last {
+            self.quarantined[slot].store(true, Ordering::Release);
+        }
+    }
+
+    /// The admissions so far, while no process drives a device that may share
+    /// the line at `slot`; [`None`] where one does.
+    fn undriven(&self, slot: usize, keeper: &dyn SharerKeeper) -> Option<u64> {
+        // Counted first, so a driver admitted meanwhile is one since.
+        let admissions = keeper.admissions();
+        let mut at = 0;
+        while let Some(node) = self.device_at(slot, at) {
+            if keeper.driven(node) {
+                return None;
+            }
+            at += 1;
+        }
+        Some(admissions)
+    }
+
+    /// The node of the device at `at` among those that may share the line at
+    /// `slot`.
+    fn device_at(&self, slot: usize, at: usize) -> Option<u32> {
+        let g = self.inner.read();
+        g.lines.get(slot)?.gated.get(at).map(|device| device.node)
+    }
+
+    /// Silence the device at `at` among those that may share the line at
+    /// `slot`, charging it a storm at `now`: the silence to record, and whether
+    /// its driver is to be ended.
+    fn silence_device(&self, slot: usize, at: usize, now: u64) -> Option<(Silence, bool)> {
+        let mut g = self.inner.write();
+        let held = g.lines.get_mut(slot)?;
+        let device = held.gated.get_mut(at)?;
+        device.gate.shut();
+        let struck_out = device.strike(now);
+        let node = device.node;
+        let mut owner = None;
+        for driver in held.drivers().filter(|b| b.origin == Some(node)) {
+            driver.silenced.store(true, Ordering::SeqCst);
+            owner = Some(driver.entry.owner);
+        }
+        let silence = Silence {
+            owner,
+            node,
+            line: line_of(slot),
+            cause: SilenceCause::Storm,
+        };
+        Some((silence, struck_out))
+    }
+
+    /// Tell `wake` of each binding of the line at `slot` with news.
+    fn tell(&self, slot: usize, wake: &mut dyn FnMut(IrqHandle)) {
+        // Handles rise in bind order, so the last one woken marks the place.
+        let mut after = 0;
         loop {
-            let ended = {
-                let mut g = self.inner.write();
-                let struck = g.bindings().find(|binding| {
-                    !binding.kernel
-                        && binding.strikes.load(Ordering::SeqCst) >= STRIKES
-                        && now
-                            .unwrap_or(0)
-                            .saturating_sub(binding.struck_ns.load(Ordering::SeqCst))
-                            < STRIKE_WINDOW_NS
-                });
-                let Some((handle, owner, instance, line)) = struck.map(|binding| {
-                    (
-                        binding.entry.handle,
-                        binding.entry.owner,
-                        binding.instance,
-                        binding.entry.line,
-                    )
-                }) else {
+            let mut batch = ArrayVec::<IrqHandle, DELIVERY_BATCH>::new();
+            {
+                let g = self.inner.read();
+                let Some(held) = g.lines.get(slot) else {
                     return;
                 };
-                self.drop_binding(&mut g, handle, controller);
-                instance.map(|instance| SharerAction::Ended {
-                    owner,
-                    instance,
-                    line,
-                })
-            };
-            if let Some(action) = ended {
-                acted(action);
+                let quarantined = self.quarantined[slot].load(Ordering::Acquire);
+                let fires = self.fires[slot].load(Ordering::SeqCst);
+                for binding in &held.sharers {
+                    let handle = binding.entry.handle;
+                    if handle.as_u64() > after
+                        && (quarantined || binding.has_news(fires))
+                        && batch.try_push(handle).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            // With the lock free: a wake takes the scheduler's.
+            for &handle in &batch {
+                wake(handle);
+            }
+            match batch.last() {
+                Some(last) if batch.len() == DELIVERY_BATCH => after = last.as_u64(),
+                _ => return,
             }
         }
     }
 
-    /// Write `binding`'s quiesce and mark it silenced, so it holds the line
-    /// from no one until its driver is told; answer whether it had a quiesce
-    /// to write.
-    fn silence(&self, held: &Line, binding: &Binding) -> bool {
-        let Some(quiesce) = held.quiesce_of(binding.origin) else {
-            return false;
-        };
-        quiesce.apply();
-        if !binding.silenced.swap(true, Ordering::SeqCst) {
-            self.silenced[binding.entry.line as usize].fetch_add(1, Ordering::SeqCst);
-        }
-        true
-    }
-
-    /// Owe `slot`'s waiters a wake, which [`Self::take_owed`] reports.
+    /// Owe `slot`'s bindings the news [`Self::deliver`] wakes them for.
     fn owe_wake(&self, slot: usize) {
         if let Some(word) = self.owed.get(slot / 64) {
             word.fetch_or(1 << (slot % 64), Ordering::Release);
@@ -1386,12 +1506,6 @@ impl IrqTable {
             Budget::Charged => FireOutcome::Charged,
             Budget::Quarantined => return Ok(FireOutcome::Quarantined),
         };
-        if self.silenced[slot].load(Ordering::SeqCst) > 0 {
-            if let Some(word) = self.requiesce.get(slot / 64) {
-                word.fetch_or(1 << (slot % 64), Ordering::Release);
-                self.attend.store(true, Ordering::Release);
-            }
-        }
         self.owe_wake(slot);
         Ok(outcome)
     }
@@ -1421,18 +1535,16 @@ impl IrqTable {
         if count <= STORM_FIRE_BUDGET {
             return Budget::Within;
         }
-        // While drivers share a kernel service's line, the storm is theirs,
-        // silenced or not, since a driver can undo its silence: the service's
-        // own device is serviced in the kernel, where nothing re-arms a line
-        // that still asserts.
-        if self.sharers[line].load(Ordering::SeqCst) > 0 {
-            if let Some(word) = self.charged.get(line / 64) {
-                word.fetch_or(1 << (line % 64), Ordering::Release);
-                self.attend.store(true, Ordering::Release);
-            }
+        // While other devices may raise a kernel service's line, the storm is
+        // theirs, silenced or not, since a driver can undo its silence: the
+        // service's own device is serviced in the kernel, where nothing
+        // re-arms a line that still asserts.
+        if self.gated[line].load(Ordering::SeqCst) {
             return Budget::Charged;
         }
         self.quarantined[line].store(true, Ordering::Release);
+        // Owed once: a waiter with no deadline would otherwise never hear.
+        self.owe_wake(line);
         Budget::Quarantined
     }
 
@@ -1553,19 +1665,15 @@ impl IrqTable {
         if !held.sharers[at].kernel && held.kernel_held() {
             // Silenced before it lets the line go: its device would otherwise
             // hold the kernel service's line up for as long as it asserts.
-            if let Some(quiesce) = held.quiesce_of(held.sharers[at].origin) {
-                quiesce.apply();
-            }
-            self.sharers[slot].fetch_sub(1, Ordering::SeqCst);
-            if held.sharers[at].silenced.load(Ordering::SeqCst) {
-                self.silenced[slot].fetch_sub(1, Ordering::SeqCst);
+            if let Some(device) = held.device_of(held.sharers[at].origin) {
+                device.gate.shut();
             }
         }
         let gone = held.sharers.remove(at);
         if gone.kernel {
-            held.quiesced.clear();
-            self.sharers[slot].store(0, Ordering::SeqCst);
-            self.silenced[slot].store(0, Ordering::SeqCst);
+            held.gated.clear();
+            held.undriven = None;
+            self.gated[slot].store(false, Ordering::SeqCst);
         }
         if held.sharers.is_empty() {
             self.bound[slot].store(false, Ordering::SeqCst);
@@ -1600,8 +1708,8 @@ impl IrqTable {
     pub fn ready_for(&self, handle: IrqHandle) -> bool {
         let g = self.inner.read();
         g.binding(handle).is_some_and(|binding| {
-            self.fires[binding.entry.line as usize].load(Ordering::SeqCst)
-                != binding.taken.load(Ordering::SeqCst)
+            let fires = self.fires[binding.entry.line as usize].load(Ordering::SeqCst);
+            binding.taken.load(Ordering::SeqCst) < fires
         })
     }
 
@@ -1611,8 +1719,7 @@ impl IrqTable {
     pub fn take_fire(&self, handle: IrqHandle, caller: ProcessId) -> bool {
         let g = self.inner.read();
         g.owned(handle, caller).is_some_and(|binding| {
-            let fires = self.fires[binding.entry.line as usize].load(Ordering::SeqCst);
-            binding.taken.swap(fires, Ordering::SeqCst) != fires
+            binding.take(self.fires[binding.entry.line as usize].load(Ordering::SeqCst))
         })
     }
 
@@ -1632,23 +1739,6 @@ impl IrqTable {
             MemberState::Live { line }
         })
     }
-
-    /// How many drivers share `line` with a kernel service, and how many of
-    /// their devices are silenced, for the interleaving models to check the
-    /// counts against what they saw.
-    #[cfg(loom)]
-    #[must_use]
-    pub fn sharer_counts(&self, line: u32) -> (u32, u32) {
-        let slot = line as usize;
-        (
-            self.sharers
-                .get(slot)
-                .map_or(0, |n| n.load(Ordering::SeqCst)),
-            self.silenced
-                .get(slot)
-                .map_or(0, |n| n.load(Ordering::SeqCst)),
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1659,9 +1749,8 @@ impl IrqTable {
 mod tests {
     use super::*;
 
-    use alloc::vec::Vec;
+    use alloc::sync::Arc;
     use core::cell::RefCell;
-    use tairix_abi::Errno;
 
     extern crate std;
 
@@ -1701,36 +1790,131 @@ mod tests {
         assert!(t.bind(9, ProcessId(1)).is_ok(), "and binds once it can");
     }
 
-    /// A fire owes a wake to its own line's waiters alone, and once: a stray
-    /// owes none, and a second take finds nothing.
-    #[test]
-    fn a_fire_owes_its_own_line_a_wake_once() {
-        let t = IrqTable::new(130);
-        let ctl = MockController::ok();
-        t.bind(7, ProcessId(1)).expect("binds");
-        t.bind(129, ProcessId(1)).expect("binds");
-        let _ = t.fire(7, &ctl);
-        let _ = t.fire(129, &ctl);
-        let _ = t.fire(64, &ctl);
-        let mut owed = Vec::new();
-        t.take_owed(|line| owed.push(line));
-        assert_eq!(owed, [7, 129]);
-        let mut again = Vec::new();
-        t.take_owed(|line| again.push(line));
-        assert!(again.is_empty(), "taken once");
+    /// What the deferred wake did: the bindings it told, the devices it
+    /// silenced, and the drivers it had ended.
+    type Told = (Vec<IrqHandle>, Vec<Silence>, Vec<(u32, u32)>);
+
+    /// A keeper noting each silence and each driver it is to end, a process
+    /// driving every node or none.
+    #[derive(Default)]
+    struct Recorder {
+        driven: bool,
+        admissions: u64,
+        silences: RefCell<Vec<Silence>>,
+        ended: RefCell<Vec<(u32, u32)>>,
     }
 
-    /// A quiesce that counts its writes, standing in for a device register.
-    struct CountingQuiesce(&'static AtomicU32);
+    impl Recorder {
+        fn driving() -> Self {
+            Self {
+                driven: true,
+                ..Self::default()
+            }
+        }
 
-    impl Quiesce for CountingQuiesce {
-        fn apply(&self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn deliver(&self, t: &IrqTable, ctl: &dyn IrqController) -> Told {
+            let mut woken = Vec::new();
+            t.deliver(ctl, self, &mut |handle| woken.push(handle));
+            (woken, self.silences.take(), self.ended.take())
         }
     }
 
-    fn writes() -> &'static AtomicU32 {
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(0)))
+    impl SharerKeeper for Recorder {
+        fn silenced(&self, silence: Silence) {
+            self.silences.borrow_mut().push(silence);
+        }
+
+        fn driven(&self, _node: u32) -> bool {
+            self.driven
+        }
+
+        fn admissions(&self) -> u64 {
+            self.admissions
+        }
+
+        fn end_driver(&self, node: u32, line: u32) {
+            self.ended.borrow_mut().push((node, line));
+        }
+    }
+
+    /// The deferred wake, ending no driver: the bindings it told, and the
+    /// devices it silenced.
+    fn deliver(t: &IrqTable, ctl: &dyn IrqController) -> (Vec<IrqHandle>, Vec<Silence>) {
+        let (woken, silences, ended) = Recorder::driving().deliver(t, ctl);
+        assert!(ended.is_empty(), "ended {ended:?}");
+        (woken, silences)
+    }
+
+    /// A fire is news to its own line's bindings alone, and once: a stray is
+    /// news to none, and a second delivery finds nothing.
+    #[test]
+    fn a_fire_is_told_to_its_own_line_s_bindings_once() {
+        let t = IrqTable::new(130);
+        let ctl = MockController::ok();
+        let low = t.bind(7, ProcessId(1)).expect("binds").handle;
+        let high = t.bind(129, ProcessId(1)).expect("binds").handle;
+        let quiet = t.bind(8, ProcessId(1)).expect("binds").handle;
+        for line in [7, 129, 64] {
+            let _ = t.fire(line, &ctl);
+        }
+        assert_eq!(deliver(&t, &ctl), (std::vec![low, high], Vec::new()));
+        assert!(deliver(&t, &ctl).0.is_empty(), "told once");
+
+        // One that took its fire before the wake reached it is told nothing.
+        let _ = t.fire(8, &ctl);
+        assert!(t.take_fire(quiet, ProcessId(1)));
+        assert!(deliver(&t, &ctl).0.is_empty());
+    }
+
+    /// However many bindings share a line, each is told once, in bind order,
+    /// and with the table free for what telling it does.
+    #[test]
+    fn a_line_with_more_bindings_than_a_batch_tells_every_one() {
+        let t = IrqTable::new(15);
+        let ctl = MockController::ok();
+        let bound: Vec<IrqHandle> = (0..2 * DELIVERY_BATCH as u64 + 3)
+            .map(|owner| t.bind(7, ProcessId(owner)).expect("binds").handle)
+            .collect();
+        let _ = t.fire(7, &ctl);
+        let mut told = Vec::new();
+        t.deliver(&ctl, &Recorder::default(), &mut |handle| {
+            assert!(t.inner.try_write().is_some(), "told with the lock held");
+            told.push(handle);
+        });
+        assert_eq!(told, bound);
+    }
+
+    /// A driver's device: whether it is raising its line, and how often the
+    /// kernel shut its gate, which stops it.
+    #[derive(Default)]
+    struct Device {
+        raised: AtomicBool,
+        shut: AtomicU32,
+    }
+
+    impl Device {
+        fn raise(&self, raised: bool) {
+            self.raised.store(raised, Ordering::SeqCst);
+        }
+
+        fn shuts(&self) -> u32 {
+            self.shut.load(Ordering::SeqCst)
+        }
+
+        fn sharer(self: &Arc<Self>, node: u32) -> Sharer {
+            Sharer::new(node, Box::new(self.clone()))
+        }
+    }
+
+    impl Gate for Arc<Device> {
+        fn raised(&self) -> bool {
+            self.raised.load(Ordering::SeqCst)
+        }
+
+        fn shut(&self) {
+            self.raise(false);
+            self.shut.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     const SERVICE: ProcessId = ProcessId(0x5b6);
@@ -1739,47 +1923,39 @@ mod tests {
     const LINE: u32 = 7;
 
     /// A kernel service binding `LINE`, letting `SHARING_NODE`'s driver join
-    /// it, and the count of that driver's quiesce writes.
-    fn shared_line() -> (IrqTable, BindOutcome, &'static AtomicU32) {
+    /// it, and that driver's device.
+    fn shared_line() -> (IrqTable, BindOutcome, Arc<Device>) {
         let t = IrqTable::new(15);
-        let count = writes();
-        let sharer = Sharer {
-            node: SHARING_NODE,
-            quiesce: alloc::boxed::Box::new(CountingQuiesce(count)),
-        };
+        let device = Arc::new(Device::default());
         let service = t
-            .bind_kernel(LINE, SERVICE, alloc::vec![sharer])
+            .bind_kernel(
+                LINE,
+                Some(Trigger::Level),
+                SERVICE,
+                std::vec![device.sharer(SHARING_NODE)],
+            )
             .expect("binds");
-        (t, service, count)
+        (t, service, device)
     }
 
-    fn instance() -> ProcId {
-        ProcId::from_raw([0x42; 16])
+    fn try_bind_driver(t: &IrqTable, node: u32) -> Result<BindOutcome, IrqError> {
+        t.bind_wired(LINE, Trigger::Level, DRIVER, node)
     }
 
     fn bind_driver(t: &IrqTable) -> BindOutcome {
-        t.bind_wired(LINE, DRIVER, instance(), SHARING_NODE)
-            .expect("joins")
+        try_bind_driver(t, SHARING_NODE).expect("joins")
     }
 
-    /// Ready `handle` for a park, and what the kernel did to sharers doing so.
-    fn settle(
-        t: &IrqTable,
-        handle: IrqHandle,
-        caller: ProcessId,
-        now: Option<u64>,
-        ctl: &dyn IrqController,
-    ) -> (Option<Settled>, Vec<SharerAction>) {
-        let mut acted = Vec::new();
-        let settled = t.settle_shared(handle, caller, now, ctl, &mut |action| acted.push(action));
-        (settled, acted)
+    /// The driver's device raises the line, which fires.
+    fn raise(t: &IrqTable, device: &Device, ctl: &dyn IrqController) {
+        device.raise(true);
+        assert_eq!(t.fire(LINE, ctl), Ok(FireOutcome::Marked));
     }
 
-    /// The deferred wake's attention to the sharers, and what it did.
-    fn attend(t: &IrqTable, ctl: &dyn IrqController) -> Vec<SharerAction> {
-        let mut acted = Vec::new();
-        t.attend_shared(ctl, &mut |action| acted.push(action));
-        acted
+    /// Ready the service's binding `handle` for a park now.
+    fn settle(t: &IrqTable, handle: IrqHandle, ctl: &dyn IrqController) -> Settled {
+        t.settle_shared(handle, SERVICE, t.now_ns(), ctl)
+            .expect("the service's binding")
     }
 
     fn storm(t: &IrqTable, ctl: &dyn IrqController) -> FireOutcome {
@@ -1790,6 +1966,21 @@ mod tests {
         outcome
     }
 
+    const HELD: Silence = Silence {
+        owner: Some(DRIVER),
+        node: SHARING_NODE,
+        line: LINE,
+        cause: SilenceCause::Hold,
+    };
+    const STORMED: Silence = Silence {
+        cause: SilenceCause::Storm,
+        ..HELD
+    };
+    const STORMED_UNBOUND: Silence = Silence {
+        owner: None,
+        ..STORMED
+    };
+
     #[test]
     fn a_kernel_service_s_line_takes_only_a_sharer_it_can_silence() {
         let (t, service, _) = shared_line();
@@ -1799,13 +1990,13 @@ mod tests {
             "a binding with no node could hold it masked for ever"
         );
         assert_eq!(
-            t.bind_wired(LINE, DRIVER, instance(), SHARING_NODE + 1),
+            try_bind_driver(&t, SHARING_NODE + 1),
             Err(IrqError::LineAlreadyBound),
             "nor a node the service cannot silence"
         );
-        assert!(t.bind_wired(LINE, DRIVER, instance(), SHARING_NODE).is_ok());
+        assert!(try_bind_driver(&t, SHARING_NODE).is_ok());
         assert_eq!(
-            t.bind_kernel(LINE, ProcessId(0x5b7), alloc::vec::Vec::new()),
+            t.bind_kernel(LINE, None, ProcessId(0x5b7), Vec::new()),
             Err(IrqError::LineAlreadyBound),
             "one kernel service a line"
         );
@@ -1821,68 +2012,178 @@ mod tests {
         let t = IrqTable::new(15);
         bind_driver(&t);
         assert_eq!(
-            t.bind_kernel(LINE, SERVICE, alloc::vec::Vec::new()),
+            t.bind_kernel(LINE, None, SERVICE, Vec::new()),
             Err(IrqError::LineAlreadyBound),
             "a driver already on it the service cannot silence"
         );
-        let sharer = Sharer {
-            node: SHARING_NODE,
-            quiesce: alloc::boxed::Box::new(CountingQuiesce(writes())),
-        };
-        assert!(t.bind_kernel(LINE, SERVICE, alloc::vec![sharer]).is_ok());
+        let sharer = Arc::new(Device::default()).sharer(SHARING_NODE);
+        assert!(t
+            .bind_kernel(LINE, None, SERVICE, std::vec![sharer])
+            .is_ok());
+        t.set_clock(leak_clock(1_000)).unwrap();
         assert_eq!(
-            t.sharers[LINE as usize].load(Ordering::SeqCst),
-            1,
-            "counted on"
+            storm(&t, &MockController::ok()),
+            FireOutcome::Charged,
+            "its storms the sharer's from then on"
         );
         t.bind(3, ProcessId(0x1_0001)).unwrap();
         assert_eq!(
-            t.bind_kernel(3, SERVICE, alloc::vec::Vec::new()),
+            t.bind_kernel(3, None, SERVICE, Vec::new()),
             Err(IrqError::LineAlreadyBound),
             "nor one bound for no node"
         );
     }
 
+    /// Regression: a driver had to come back for every fire of the line, so
+    /// one busy with something else held up the disk sharing it for fires its
+    /// own device had nothing to do with.
     #[test]
-    fn a_sharer_holding_the_line_past_its_budget_is_silenced_and_told() {
-        let (t, service, count) = shared_line();
+    fn a_fire_another_device_raised_neither_wakes_a_driver_nor_waits_for_it() {
+        let (t, service, _) = shared_line();
+        let ctl = MockController::ok();
+        let driver = bind_driver(&t);
+        for round in 1..=3 {
+            assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
+            assert_eq!(
+                deliver(&t, &ctl),
+                (std::vec![service.handle], Vec::new()),
+                "the service alone is told"
+            );
+            assert!(!t.ready_for(driver.handle));
+            assert_eq!(ctl.rearms().len(), round - 1, "masked until it has it");
+            assert_eq!(
+                t.try_wait_step(service.handle, SERVICE, 0, u64::MAX),
+                WaitStep::Ready
+            );
+            assert_eq!(
+                t.settle_shared(service.handle, SERVICE, Some(0), &ctl),
+                Some(Settled::default()),
+                "no driver holds it"
+            );
+            assert_eq!(ctl.rearms().len(), round);
+        }
+
+        // With the service idle too, nobody is left to hold it.
+        let _ = t.idle(service.handle, SERVICE, &ctl);
+        let before = ctl.rearms().len();
+        let _ = t.fire(LINE, &ctl);
+        assert!(deliver(&t, &ctl).0.is_empty());
+        assert_eq!(ctl.rearms().len(), before + 1);
+    }
+
+    /// Regression: a driver finding its device's news by reading it never took
+    /// the fire that brought it, and letting the line go then did nothing, so
+    /// it held the line for as long as it went on working.
+    #[test]
+    fn a_driver_that_read_its_device_lets_the_line_go_without_waiting() {
+        let (t, service, device) = shared_line();
+        let ctl = MockController::ok();
+        let driver = bind_driver(&t);
+        raise(&t, &device, &ctl);
+        assert_eq!(
+            deliver(&t, &ctl).0,
+            [service.handle, driver.handle],
+            "its own device's fire"
+        );
+        let _ = t.try_wait_step(service.handle, SERVICE, 0, u64::MAX);
+        let _ = t.rearm(service.handle, SERVICE, &ctl);
+        assert!(ctl.rearms().is_empty(), "held until it is serviced");
+        assert!(
+            t.serviced(driver.handle, SERVICE, &ctl).is_none(),
+            "owner-checked"
+        );
+
+        device.raise(false);
+        assert_eq!(t.serviced(driver.handle, DRIVER, &ctl), Some(Ok(())));
+        assert_eq!(ctl.rearms(), [LINE]);
+        assert!(!t.ready_for(driver.handle), "the fire is answered");
+    }
+
+    /// An edge is raised once, so letting such a line go leaves a fire not yet
+    /// taken where the next wait finds it.
+    #[test]
+    fn letting_an_edge_signalled_line_go_keeps_a_fire_not_yet_taken() {
+        for message in [true, false] {
+            let t = IrqTable::new(15);
+            let ctl = MockController::ok();
+            let bound = if message {
+                t.bind(LINE, DRIVER)
+            } else {
+                t.bind_wired(LINE, Trigger::Edge, DRIVER, SHARING_NODE)
+            }
+            .expect("binds");
+            let _ = t.fire(LINE, &ctl);
+            assert_eq!(t.serviced(bound.handle, DRIVER, &ctl), Some(Ok(())));
+            assert!(t.ready_for(bound.handle));
+            assert!(ctl.rearms().is_empty(), "it is about to wake");
+            assert!(t.take_fire(bound.handle, DRIVER));
+            let _ = t.serviced(bound.handle, DRIVER, &ctl);
+            assert_eq!(ctl.rearms(), [LINE]);
+        }
+    }
+
+    /// The first binding decides how a line signals, as it configured it.
+    #[test]
+    fn a_later_binder_does_not_change_how_a_line_signals() {
+        let t = IrqTable::new(15);
+        let ctl = MockController::ok();
+        bind_driver(&t);
+        let late = t.bind(LINE, ProcessId(5)).expect("shares").handle;
+        let _ = t.fire(LINE, &ctl);
+        let _ = t.serviced(late, ProcessId(5), &ctl);
+        assert!(!t.ready_for(late), "a level answered, as the line signals");
+    }
+
+    /// Regression: a driver away for longer than the budget was silenced for
+    /// the disk's fires, its own device having raised none of them.
+    #[test]
+    fn a_driver_whose_device_is_quiet_is_never_silenced_however_long_it_is_away() {
+        let (t, service, device) = shared_line();
+        let clock = leak_clock(1_000);
+        t.set_clock(clock).unwrap();
+        let ctl = MockController::ok();
+        bind_driver(&t);
+        let _ = t.fire(LINE, &ctl);
+        let _ = t.try_wait_step(service.handle, SERVICE, 1_000, u64::MAX);
+        // Before the deferred wake has asked the device whose fire it was.
+        clock.set(1_000 + 5 * SHARE_HOLD_NS);
+        assert_eq!(settle(&t, service.handle, &ctl), Settled::default());
+        assert_eq!(device.shuts(), 0);
+        assert_eq!(ctl.rearms(), [LINE], "and the line goes on");
+    }
+
+    #[test]
+    fn a_driver_leaving_its_device_unserviced_past_the_budget_is_silenced_and_told() {
+        let (t, service, device) = shared_line();
         let clock = leak_clock(1_000);
         t.set_clock(clock).unwrap();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
-        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
+        raise(&t, &device, &ctl);
         // The service takes the fire and comes back to wait; the driver does
         // not, so the line stays masked.
         assert_eq!(
             t.try_wait_step(service.handle, SERVICE, 1_000, u64::MAX),
             WaitStep::Ready
         );
-        let (held, acted) = settle(&t, service.handle, SERVICE, Some(1_000), &ctl);
-        let held = held.expect("the service's binding");
-        assert!(!held.silenced && acted.is_empty(), "within its budget");
-        assert_eq!(held.line, LINE);
+        let held = settle(&t, service.handle, &ctl);
+        assert!(held.silences.is_empty(), "within its budget");
         assert_eq!(held.due_ns, Some(1_000 + SHARE_HOLD_NS));
-        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(device.shuts(), 0);
         assert!(ctl.rearms().is_empty(), "masked while the driver holds it");
+        let _ = deliver(&t, &ctl);
 
         clock.set(1_000 + SHARE_HOLD_NS);
-        let (settled, acted) = settle(&t, service.handle, SERVICE, t.now_ns(), &ctl);
-        let settled = settled.expect("the service's binding");
-        assert!(settled.silenced);
-        assert_eq!(
-            acted,
-            [SharerAction::Silenced {
-                owner: DRIVER,
-                line: LINE
-            }],
-            "told at the moment it is silenced"
-        );
+        let settled = settle(&t, service.handle, &ctl);
+        assert_eq!(*settled.silences, [HELD], "told as it is silenced");
         assert_eq!(settled.due_ns, None);
-        assert_eq!(count.load(Ordering::SeqCst), 1, "its device written quiet");
+        assert_eq!(device.shuts(), 1, "its gate shut");
         assert_eq!(ctl.rearms(), [LINE], "and the line goes on for the service");
-        let mut owed = alloc::vec::Vec::new();
-        t.take_owed(|line| owed.push(line));
-        assert_eq!(owed, [LINE], "its waiter is owed the news");
+        assert_eq!(
+            deliver(&t, &ctl).0,
+            [driver.handle],
+            "its waiter is owed the news"
+        );
 
         assert_eq!(
             t.try_wait_step(driver.handle, DRIVER, 2_000, u64::MAX),
@@ -1893,27 +2194,65 @@ mod tests {
             WaitStep::TimedOut,
             "told once, the fire it held taken with it"
         );
-        let (by_driver, acted) = settle(&t, driver.handle, DRIVER, Some(9_999_999_999), &ctl);
-        assert!(
-            by_driver.is_some_and(|settled| !settled.silenced) && acted.is_empty(),
+        assert_eq!(
+            t.settle_shared(driver.handle, DRIVER, Some(9_999_999_999), &ctl),
+            Some(Settled::default()),
             "a driver settles no one"
         );
+    }
+
+    /// However many drivers hold a line past the budget, each device is
+    /// silenced and answered for once, those past a batch when the service
+    /// next settles, which it is to do at once.
+    #[test]
+    fn more_devices_held_past_the_budget_than_a_batch_are_all_silenced() {
+        let t = IrqTable::new(15);
+        let clock = leak_clock(1_000);
+        t.set_clock(clock).unwrap();
+        let ctl = MockController::ok();
+        let devices: Vec<Arc<Device>> = (0..DELIVERY_BATCH + 3).map(|_| Arc::default()).collect();
+        let nodes = || (0_u32..).zip(&devices);
+        let sharers = nodes().map(|(node, device)| device.sharer(node));
+        let service = t
+            .bind_kernel(LINE, Some(Trigger::Level), SERVICE, sharers.collect())
+            .expect("binds")
+            .handle;
+        for (node, device) in nodes() {
+            t.bind_wired(LINE, Trigger::Level, ProcessId(node.into()), node)
+                .expect("joins");
+            device.raise(true);
+        }
+        let _ = t.fire(LINE, &ctl);
+        assert!(t.take_fire(service, SERVICE));
+        clock.set(1_000 + SHARE_HOLD_NS);
+
+        let first = settle(&t, service, &ctl);
+        assert_eq!(first.due_ns, t.now_ns(), "the rest are due now");
+        assert!(ctl.rearms().is_empty(), "and hold the line until then");
+        let rest = settle(&t, service, &ctl);
+        assert_eq!(rest.due_ns, None);
+        assert_eq!(ctl.rearms(), [LINE]);
+        let settles = [first, rest];
+        let silenced = settles.iter().flat_map(|settled| &settled.silences);
+        assert!(silenced
+            .map(|silence| silence.node)
+            .eq(nodes().map(|(node, _)| node)));
+        assert!(devices.iter().all(|device| device.shuts() == 1));
     }
 
     /// A silenced driver's device is quiet, so a later fire is the service's
     /// alone to take: the line comes back on without the driver.
     #[test]
     fn a_silenced_sharer_holds_the_line_for_no_later_fire() {
-        let (t, service, _) = shared_line();
+        let (t, service, device) = shared_line();
         let clock = leak_clock(1_000);
         t.set_clock(clock).unwrap();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
-        let _ = t.fire(LINE, &ctl);
+        raise(&t, &device, &ctl);
         let _ = t.try_wait_step(service.handle, SERVICE, 1_000, u64::MAX);
         clock.set(1_000 + SHARE_HOLD_NS);
-        let (settled, _) = settle(&t, service.handle, SERVICE, t.now_ns(), &ctl);
-        assert!(settled.is_some_and(|settled| settled.silenced));
+        assert_eq!(*settle(&t, service.handle, &ctl).silences, [HELD]);
         assert_eq!(ctl.rearms(), [LINE]);
 
         assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
@@ -1935,9 +2274,7 @@ mod tests {
             t.try_wait_step(driver.handle, DRIVER, 3_000, u64::MAX),
             WaitStep::Silenced
         );
-        let (late, acted) = settle(&t, service.handle, SERVICE, t.now_ns(), &ctl);
-        assert!(late.is_some_and(|late| !late.silenced && late.due_ns.is_none()));
-        assert!(acted.is_empty());
+        assert_eq!(settle(&t, service.handle, &ctl), Settled::default());
         assert_eq!(
             t.try_wait_step(driver.handle, DRIVER, 3_000, 3_000),
             WaitStep::TimedOut,
@@ -1949,20 +2286,20 @@ mod tests {
     /// member's own wait to report.
     #[test]
     fn taking_a_fire_leaves_a_silence_to_be_told() {
-        let (t, service, _) = shared_line();
+        let (t, service, device) = shared_line();
         let clock = leak_clock(1_000);
         t.set_clock(clock).unwrap();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
         assert!(!t.take_fire(driver.handle, DRIVER), "nothing fired yet");
-        let _ = t.fire(LINE, &ctl);
+        raise(&t, &device, &ctl);
         assert!(t.ready_for(driver.handle));
         assert_eq!(
             t.member_state(driver.handle, DRIVER),
             Some(MemberState::Live { line: LINE })
         );
         clock.set(1_000 + SHARE_HOLD_NS);
-        let _ = settle(&t, service.handle, SERVICE, t.now_ns(), &ctl);
+        let _ = settle(&t, service.handle, &ctl);
         assert_eq!(
             t.member_state(driver.handle, DRIVER),
             Some(MemberState::Silenced)
@@ -1996,13 +2333,15 @@ mod tests {
     /// fires are its own to take.
     #[test]
     fn an_idle_service_holds_the_line_for_no_fire_of_another() {
-        let (t, service, _) = shared_line();
+        let (t, service, device) = shared_line();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
         assert!(t.idle(service.handle, SERVICE, &ctl).is_some());
         assert_eq!(ctl.rearms().len(), 1, "idle, it lets the line on");
         for round in 2..=3 {
-            assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
+            raise(&t, &device, &ctl);
+            assert_eq!(deliver(&t, &ctl).0, [driver.handle], "it is not told");
+            assert_eq!(ctl.rearms().len(), round - 1, "held by the driver");
             assert_eq!(
                 t.try_wait_step(driver.handle, DRIVER, 0, u64::MAX),
                 WaitStep::Ready
@@ -2012,7 +2351,7 @@ mod tests {
         }
 
         t.active(service.handle, SERVICE);
-        let _ = t.fire(LINE, &ctl);
+        raise(&t, &device, &ctl);
         let _ = t.try_wait_step(driver.handle, DRIVER, 0, u64::MAX);
         let _ = t.rearm(driver.handle, DRIVER, &ctl);
         assert_eq!(ctl.rearms().len(), 3, "held for the busy service");
@@ -2030,169 +2369,321 @@ mod tests {
         );
     }
 
-    /// The quiesce sits in the driver's own register window, so a driver can
+    /// The gate sits in the driver's own register window, so a driver can
     /// turn its device back on before it is told: every fire meanwhile has
-    /// the kernel write it again.
+    /// the kernel shut it again.
     #[test]
     fn a_silenced_device_turned_back_on_is_silenced_again_at_the_next_fire() {
-        let (t, service, count) = shared_line();
+        let (t, service, device) = shared_line();
         let clock = leak_clock(1_000);
         t.set_clock(clock).unwrap();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
-        let _ = t.fire(LINE, &ctl);
+        raise(&t, &device, &ctl);
         let _ = t.try_wait_step(service.handle, SERVICE, 1_000, u64::MAX);
         clock.set(1_000 + SHARE_HOLD_NS);
-        let _ = settle(&t, service.handle, SERVICE, t.now_ns(), &ctl);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert!(attend(&t, &ctl).is_empty(), "nothing to attend to yet");
+        let _ = settle(&t, service.handle, &ctl);
+        assert_eq!(device.shuts(), 1);
 
-        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
-        assert!(attend(&t, &ctl).is_empty(), "a requiesce is no storm");
-        assert_eq!(count.load(Ordering::SeqCst), 2, "written again");
+        let _ = t.fire(LINE, &ctl);
+        let _ = deliver(&t, &ctl);
+        assert_eq!(device.shuts(), 1, "still quiet, it is left alone");
+
+        raise(&t, &device, &ctl);
+        assert!(deliver(&t, &ctl).1.is_empty(), "shut again is no storm");
+        assert_eq!(device.shuts(), 2);
 
         assert_eq!(
             t.try_wait_step(driver.handle, DRIVER, 2_000, u64::MAX),
             WaitStep::Silenced
         );
-        let _ = t.fire(LINE, &ctl);
-        let _ = attend(&t, &ctl);
-        assert_eq!(count.load(Ordering::SeqCst), 2, "told, it is its own again");
+        raise(&t, &device, &ctl);
+        let _ = deliver(&t, &ctl);
+        assert_eq!(device.shuts(), 2, "told, it is its own again");
     }
 
     #[test]
     fn a_storm_on_a_shared_line_is_charged_to_its_sharers_silenced_or_not() {
-        let (t, service, count) = shared_line();
-        let clock = leak_clock(1_000);
-        t.set_clock(clock).unwrap();
+        let (t, service, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
         let ctl = MockController::ok();
         let driver = bind_driver(&t);
         assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
         assert!(!t.is_quarantined(service.handle, SERVICE));
-        let charged = SharerAction::Charged {
-            owner: DRIVER,
-            line: LINE,
-        };
-        assert_eq!(attend(&t, &ctl), [charged], "the deferred wake silences it");
-        assert!(attend(&t, &ctl).is_empty(), "once");
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            deliver(&t, &ctl),
+            (std::vec![service.handle, driver.handle], std::vec![STORMED]),
+            "the deferred wake silences it, and its waiter is told"
+        );
+        assert!(deliver(&t, &ctl).1.is_empty(), "once");
+        assert_eq!(device.shuts(), 1);
 
         // Silenced and untold, it is still the storm's: it may have undone
         // its silence, so the service's line is never the one quarantined.
         assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-        assert_eq!(attend(&t, &ctl), [charged]);
+        assert!(t.take_fire(driver.handle, DRIVER));
+        assert_eq!(
+            deliver(&t, &ctl),
+            (std::vec![service.handle, driver.handle], std::vec![STORMED]),
+            "a silence is news of its own, the fires taken or not"
+        );
         assert_eq!(
             t.try_wait_step(driver.handle, DRIVER, 1_000, u64::MAX),
             WaitStep::Silenced
         );
+    }
 
-        // With no sharer to charge, a storm is the service's own device's.
-        let (alone, service, _) = shared_line();
-        alone.set_clock(leak_clock(1_000)).unwrap();
-        assert_eq!(storm(&alone, &ctl), FireOutcome::Quarantined);
-        assert!(alone.is_quarantined(service.handle, SERVICE));
+    /// Regression: a device something before the kernel left raising the
+    /// line, with no driver yet bound to it, stormed the service's line into
+    /// quarantine and took the disk with it.
+    #[test]
+    fn a_device_nobody_drives_is_silenced_before_the_line_is_quarantined() {
+        let (t, service, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let ctl = MockController::ok();
+        let nobody = Recorder::default();
+        let told = (
+            std::vec![service.handle],
+            std::vec![STORMED_UNBOUND],
+            Vec::new(),
+        );
+        device.raise(true);
+        assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+        assert_eq!(nobody.deliver(&t, &ctl), told);
+        assert_eq!(device.shuts(), 1);
+        assert!(!t.is_quarantined(service.handle, SERVICE));
+
+        // Nobody could have turned it back on, so the next is not its doing.
+        assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+        assert!(t.take_fire(service.handle, SERVICE));
+        let rearmed = ctl.rearms().len();
+        assert_eq!(
+            nobody.deliver(&t, &ctl),
+            told,
+            "the service told, its fires taken or not"
+        );
+        assert!(t.is_quarantined(service.handle, SERVICE));
+        assert_eq!(ctl.rearms().len(), rearmed, "and the line left masked");
+        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Quarantined));
+    }
+
+    #[test]
+    fn a_kernel_service_s_line_nobody_may_share_is_quarantined_as_any_other() {
+        let t = IrqTable::new(15);
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let service = t.bind_kernel(LINE, None, SERVICE, Vec::new());
+        assert_eq!(storm(&t, &MockController::ok()), FireOutcome::Quarantined);
+        assert!(t.is_quarantined(service.expect("binds").handle, SERVICE));
+    }
+
+    /// Regression: a driver could turn its device on and end, storming the
+    /// service's line with nobody left to charge it to, and the line went for
+    /// it.
+    #[test]
+    fn a_driver_ending_with_its_device_turned_on_never_costs_the_line() {
+        let (t, service, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let ctl = MockController::ok();
+        for admissions in 1..=2 * STRIKES {
+            device.raise(true);
+            assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+            let gone = Recorder {
+                admissions: admissions.into(),
+                ..Recorder::default()
+            };
+            assert_eq!(gone.deliver(&t, &ctl).1, [STORMED_UNBOUND]);
+            assert_eq!(device.shuts(), admissions);
+            assert!(!t.is_quarantined(service.handle, SERVICE));
+        }
     }
 
     /// A device storming the line its third time in the strike window is one
-    /// its driver keeps turning back on: the binding goes, silenced, and the
-    /// driver is to be ended.
+    /// something keeps turning back on, so its driver is ended.
+    ///
+    /// Regression: only a driver that had bound the line was, so one that never
+    /// did could storm the service's line into quarantine.
     #[test]
-    fn a_driver_whose_device_keeps_storming_is_ended() {
-        let (t, service, count) = shared_line();
-        let clock = leak_clock(1_000);
-        t.set_clock(clock).unwrap();
-        let ctl = MockController::ok();
-        let driver = bind_driver(&t);
-        for _ in 1..STRIKES {
+    fn the_driver_of_a_device_that_keeps_storming_is_ended_bound_or_not() {
+        for (bound, silence) in [(true, STORMED), (false, STORMED_UNBOUND)] {
+            let (t, service, device) = shared_line();
+            t.set_clock(leak_clock(1_000)).unwrap();
+            let ctl = MockController::ok();
+            if bound {
+                bind_driver(&t);
+            }
+            for _ in 1..STRIKES {
+                assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+                assert_eq!(deliver(&t, &ctl).1, [silence]);
+            }
             assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-            let acted = attend(&t, &ctl);
-            assert!(matches!(acted[..], [SharerAction::Charged { .. }]));
+            let (_, silences, ended) = Recorder::driving().deliver(&t, &ctl);
+            assert_eq!(silences, [silence]);
+            assert_eq!(ended, [(SHARING_NODE, LINE)]);
+            assert_eq!(device.shuts(), STRIKES, "silenced at each storm");
+            assert!(!t.is_quarantined(service.handle, SERVICE));
+
+            // It runs on until its death lands, turning its device on again.
+            assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+            assert_eq!(deliver(&t, &ctl).1, [silence], "its count begun again");
         }
-        assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-        assert_eq!(
-            attend(&t, &ctl),
-            [
-                SharerAction::Charged {
-                    owner: DRIVER,
-                    line: LINE
-                },
-                SharerAction::Ended {
-                    owner: DRIVER,
-                    instance: instance(),
-                    line: LINE
-                }
-            ]
-        );
-        assert_eq!(
-            t.member_state(driver.handle, DRIVER),
-            None,
-            "its binding is gone"
-        );
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            STRIKES + 1,
-            "silenced at each storm, and as it goes"
-        );
-        assert_eq!(t.sharers[LINE as usize].load(Ordering::SeqCst), 0);
-        assert!(t.member_state(service.handle, SERVICE).is_some());
     }
 
-    /// Ending a driver releases its interrupts through the table, so the
-    /// driver is ended with the table's lock free.
+    /// Regression: a driver being ended lost its binding at once, so it could
+    /// turn its device back on before its death landed, with nothing left to
+    /// silence it.
     #[test]
-    fn a_struck_driver_is_ended_with_the_table_unlocked() {
+    fn an_ended_driver_s_device_is_silenced_as_its_death_lands() {
+        let (t, _, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let ctl = MockController::ok();
+        let driver = bind_driver(&t);
+        for _ in 0..STRIKES {
+            assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+            let _ = Recorder::driving().deliver(&t, &ctl);
+        }
+        assert_eq!(
+            t.member_state(driver.handle, DRIVER),
+            Some(MemberState::Silenced),
+            "its binding stands, holding the line for no fire"
+        );
+        device.raise(true);
+        assert_eq!(t.release_for(DRIVER, &ctl).released, 1);
+        assert!(!device.raised.load(Ordering::SeqCst));
+        assert_eq!(device.shuts(), STRIKES + 1);
+    }
+
+    /// A process's end releases its interrupts through the table, and the
+    /// kernel's records have locks of their own.
+    #[test]
+    fn the_keeper_is_asked_with_the_table_unlocked() {
+        struct Unlocked<'a>(&'a IrqTable, RefCell<Vec<&'static str>>);
+        impl Unlocked<'_> {
+            fn note(&self, asked: &'static str) {
+                assert!(self.0.inner.try_write().is_some(), "{asked} while locked");
+                self.1.borrow_mut().push(asked);
+            }
+        }
+        impl SharerKeeper for Unlocked<'_> {
+            fn silenced(&self, _silence: Silence) {
+                self.note("silenced");
+            }
+            fn driven(&self, _node: u32) -> bool {
+                self.note("driven");
+                true
+            }
+            fn admissions(&self) -> u64 {
+                self.note("admissions");
+                0
+            }
+            fn end_driver(&self, _node: u32, _line: u32) {
+                self.note("end_driver");
+            }
+        }
         let (t, _, _) = shared_line();
         t.set_clock(leak_clock(1_000)).unwrap();
         let ctl = MockController::ok();
-        let _driver = bind_driver(&t);
-        for _ in 1..STRIKES {
+        for storms in 1..=STRIKES {
+            let keeper = Unlocked(&t, RefCell::default());
             assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-            let _ = attend(&t, &ctl);
+            t.deliver(&ctl, &keeper, &mut |_| {});
+            let asked = keeper.1.take();
+            assert_eq!(asked[..3], ["admissions", "driven", "silenced"]);
+            assert_eq!(asked.get(3).is_some(), storms == STRIKES);
         }
-        assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-        let mut unlocked = Vec::new();
-        t.attend_shared(&ctl, &mut |action| {
-            if matches!(action, SharerAction::Ended { .. }) {
-                unlocked.push(t.inner.try_write().is_some());
+    }
+
+    /// Regression: the storm's count stood while it was answered, so each fire
+    /// meanwhile, the disk's own among them, was charged as another, and one
+    /// storm could end a driver.
+    #[test]
+    fn a_fire_as_a_storm_is_answered_is_not_charged_with_it() {
+        struct Meanwhile<'a>(&'a IrqTable, RefCell<Vec<FireOutcome>>);
+        impl SharerKeeper for Meanwhile<'_> {
+            fn silenced(&self, _silence: Silence) {
+                let outcome = self.0.fire(LINE, &MockController::ok());
+                self.1.borrow_mut().push(outcome.expect("fires"));
             }
-        });
-        assert_eq!(unlocked, [true]);
+            fn driven(&self, _node: u32) -> bool {
+                true
+            }
+            fn admissions(&self) -> u64 {
+                0
+            }
+            fn end_driver(&self, node: u32, _line: u32) {
+                panic!("ended the driver of node {node}");
+            }
+        }
+        let (t, _, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let ctl = MockController::ok();
+        let keeper = Meanwhile(&t, RefCell::default());
+        assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
+        for _ in 0..=STRIKES {
+            t.deliver(&ctl, &keeper, &mut |_| {});
+        }
+        assert_eq!(keeper.1.take(), [FireOutcome::Marked]);
+        assert_eq!(device.shuts(), 1, "one storm, charged once");
     }
 
     /// Storms further apart than the strike window are separate faults, not a
-    /// driver undoing its silence.
+    /// device turned back on.
     #[test]
     fn storms_apart_past_the_strike_window_never_end_the_driver() {
         let (t, _, _) = shared_line();
         let clock = leak_clock(1_000);
         t.set_clock(clock).unwrap();
         let ctl = MockController::ok();
-        let driver = bind_driver(&t);
+        bind_driver(&t);
         for round in 0..2 * u64::from(STRIKES) {
             clock.set(1_000 + round * STRIKE_WINDOW_NS);
             assert_eq!(storm(&t, &ctl), FireOutcome::Charged);
-            assert!(attend(&t, &ctl)
-                .iter()
-                .all(|action| matches!(action, SharerAction::Charged { .. })));
+            assert_eq!(deliver(&t, &ctl).1, [STORMED]);
         }
-        assert!(t.member_state(driver.handle, DRIVER).is_some());
     }
 
     #[test]
     fn a_sharer_letting_the_line_go_is_silenced_first() {
-        let (t, _, count) = shared_line();
+        let (t, _, device) = shared_line();
+        t.set_clock(leak_clock(1_000)).unwrap();
         let ctl = MockController::ok();
         bind_driver(&t);
-        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
+        raise(&t, &device, &ctl);
         assert_eq!(t.release_for(DRIVER, &ctl).released, 1);
-        assert_eq!(count.load(Ordering::SeqCst), 1, "silenced before it goes");
-        assert_eq!(t.sharers[LINE as usize].load(Ordering::SeqCst), 0);
+        assert_eq!(device.shuts(), 1, "silenced before it goes");
+        assert_eq!(
+            storm(&t, &ctl),
+            FireOutcome::Charged,
+            "and answerable for the line still"
+        );
         // A plain line's driver is its own to silence.
         let plain = IrqTable::new(15);
-        plain
-            .bind_wired(LINE, DRIVER, instance(), SHARING_NODE)
-            .unwrap();
+        bind_driver(&plain);
         assert_eq!(plain.release_for(DRIVER, &ctl).released, 1);
+    }
+
+    /// Regression: the fire that quarantined a line was told to nobody, so a
+    /// waiter with no deadline that had taken every one before it slept for
+    /// ever.
+    #[test]
+    fn a_quarantined_line_s_waiters_are_told_once() {
+        let t = IrqTable::new(15);
+        t.set_clock(leak_clock(1_000)).unwrap();
+        let ctl = MockController::ok();
+        let bound = t.bind(LINE, DRIVER).unwrap().handle;
+        for _ in 0..STORM_FIRE_BUDGET {
+            assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Marked));
+        }
+        assert_eq!(deliver(&t, &ctl).0, [bound]);
+        assert!(t.take_fire(bound, DRIVER));
+
+        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Quarantined));
+        assert_eq!(deliver(&t, &ctl).0, [bound]);
+        assert_eq!(
+            t.try_wait_step(bound, DRIVER, 1_000, u64::MAX),
+            WaitStep::Quarantined
+        );
+        assert_eq!(t.fire(LINE, &ctl), Ok(FireOutcome::Quarantined));
+        assert!(deliver(&t, &ctl).0.is_empty(), "told once");
     }
 
     #[test]

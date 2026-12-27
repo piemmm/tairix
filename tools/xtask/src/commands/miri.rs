@@ -30,6 +30,7 @@ use std::ffi::OsString;
 use std::process::Command;
 
 use crate::children::Children;
+use crate::commands::filter::Filter;
 use crate::commands::libtest::Account;
 use crate::commands::parallel::{self, Job};
 use crate::commands::seed;
@@ -688,6 +689,7 @@ pub const TARGETS: &[Target] = &[
                 "appspawn::tests::a_bundle_walk_the_heap_cannot_hold_is_refused",
                 "fs::mount::tests::a_volume_list_the_heap_cannot_hold_is_refused",
                 "waitq::tests::the_wake_after_a_charged_storm_silences_the_sharers_it_wakes",
+                "panic::tests::a_report_at_every_cap_keeps_to_its_share_of_the_stack",
             ],
             reason: "a login is each one's assertion, so each derives a password through PBKDF2 \
                      at the minimum accepted cost — a minute and a half a derivation \
@@ -701,6 +703,9 @@ pub const TARGETS: &[Target] = &[
                      A charged storm is a hundred thousand fires of a line through the \
                      interrupt table, nearly three minutes interpreted, before the safe wake \
                      path the other wake tests reach in a few. \
+                     A report's stack share is the distance between its frames' \
+                     locals, each of which the interpreter gives an allocation of \
+                     its own at an address it picks. \
                      The library holds all but one test, and naming it is what lets \
                      them be dealt across cores; the integration test is enrolled beside it",
         },
@@ -1290,18 +1295,18 @@ fn harness_args(target: &Target, arch: &str) -> Vec<&'static str> {
 
 /// Parsed `miri` arguments.
 pub struct Options {
-    /// Restrict the run to one package.
-    package: Option<String>,
+    /// The packages the run is restricted to.
+    packages: Filter,
     /// Base seed for the harnesses, so a reported failure replays.
     seed: Option<u64>,
     /// List the targets and exit.
     list: bool,
 }
 
-/// Parse `--package <name>`, `--seed <n>`, and `--list`.
+/// Parse `--package <name>`, once for each package, `--seed <n>`, and `--list`.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut opts = Options {
-        package: None,
+        packages: Filter::default(),
         seed: None,
         list: false,
     };
@@ -1309,13 +1314,7 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
     while let Some(arg) = rest.next() {
         match arg.to_str() {
             Some("--list") => opts.list = true,
-            Some("--package" | "-p") => {
-                let value = rest
-                    .next()
-                    .and_then(|v| v.to_str().map(str::to_string))
-                    .ok_or_else(|| "miri: --package needs a name".to_string())?;
-                opts.package = Some(value);
-            }
+            Some("--package" | "-p") => opts.packages.take("miri", "--package", &mut rest)?,
             Some("--seed") => {
                 let value = rest
                     .next()
@@ -1327,7 +1326,7 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
             _ => {
                 return Err(format!(
                     "miri: unexpected argument {}; usage: cargo xtask miri \
-                     [--package <name>] [--seed <n>] [--list]",
+                     [--package <name>]... [--seed <n>] [--list]",
                     arg.display()
                 ))
             }
@@ -1336,26 +1335,12 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
     Ok(opts)
 }
 
-/// The targets a run covers, honouring `--package`.
+/// The targets a run covers, honouring `--package`: every one of a package
+/// named, as a crate whose `unsafe` is split across features has one for each
+/// build.
 fn selected(opts: &Options) -> Result<Vec<&'static Target>, String> {
-    let Some(name) = opts.package.as_deref() else {
-        return Ok(TARGETS.iter().collect());
-    };
-    // Every matching entry, not the first: a crate whose `unsafe` is split
-    // across features has one target per build, and running only one of them
-    // would leave the rest uninterpreted while still reporting success.
-    let picked: Vec<&'static Target> = TARGETS.iter().filter(|t| t.package == name).collect();
-    if picked.is_empty() {
-        return Err(format!(
-            "miri: unknown package `{name}`; known: {}",
-            TARGETS
-                .iter()
-                .map(|t| t.package)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    Ok(picked)
+    opts.packages
+        .named("miri", "--package", TARGETS, |t| t.package)
 }
 
 /// Run the oracle over every selected crate, failing closed.
@@ -1836,6 +1821,23 @@ mod tests {
     fn no_arguments_selects_every_target() {
         let opts = parse(&[]).expect("no arguments");
         assert_eq!(selected(&opts).expect("all").len(), TARGETS.len());
+    }
+
+    /// Regression: a second name replaced the first, so a run of both
+    /// interpreted one and passed.
+    #[test]
+    fn each_package_named_adds_to_the_run() {
+        let asked = ["--package", "tairix-hash", "-p", "tairix-fdt"];
+        let opts = parse(&args(&asked)).expect("filter");
+        let mut run: Vec<_> = selected(&opts)
+            .expect("known packages")
+            .iter()
+            .map(|t| t.package)
+            .collect();
+        run.sort_unstable();
+        assert_eq!(run, ["tairix-fdt", "tairix-hash"]);
+        let one_unknown = parse(&args(&["-p", "tairix-hash", "-p", "nope"])).expect("filter");
+        assert!(selected(&one_unknown).is_err());
     }
 
     #[test]

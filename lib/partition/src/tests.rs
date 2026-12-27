@@ -236,13 +236,13 @@ fn mbr_encode_rejects_a_partition_too_large_for_32_bit_fields() {
 fn mbr_parse_rejects_a_missing_signature() {
     let mut sector = mbr::encode(&[root(2048, 4096)]).unwrap();
     sector[MBR_SECTOR_LEN - 1] = 0x00;
-    assert_eq!(mbr::parse(&sector), Err(MbrError::BadSignature));
+    assert_eq!(mbr::parse(&sector), Err(MbrError::BadSignature.into()));
 }
 
 #[test]
 fn mbr_parse_rejects_a_short_sector() {
     let short = [0u8; MBR_SECTOR_LEN - 1];
-    assert_eq!(mbr::parse(&short), Err(MbrError::ShortSector));
+    assert_eq!(mbr::parse(&short), Err(MbrError::ShortSector.into()));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn mbr_parse_rejects_overlapping_on_disk_entries() {
     }
     sector[MBR_SECTOR_LEN - 2] = mbr::MBR_SIGNATURE[0];
     sector[MBR_SECTOR_LEN - 1] = mbr::MBR_SIGNATURE[1];
-    assert_eq!(mbr::parse(&sector), Err(MbrError::Overlap));
+    assert_eq!(mbr::parse(&sector), Err(MbrError::Overlap.into()));
 }
 
 /// The Seagate ST-238R's geometry: 4 heads of 26 sectors a track.
@@ -666,6 +666,28 @@ fn dispatch_reads_an_mbr_disk() {
     );
 }
 
+/// A heap that refuses any one of a parse's requests gets the parse refused
+/// for that, never a shorter table or the other scheme's reading of the disk.
+#[test]
+fn a_table_the_heap_cannot_hold_is_refused_as_that() {
+    let gpt = [
+        (TYPE_GUID_EFI_SYSTEM, 256u64, 511u64),
+        (TYPE_GUID_ARXFS_ROOT, 512, 1023),
+    ];
+    let mut mbr_4k = VecBlock::new(4096, 16_384);
+    mbr_4k.put(
+        0,
+        &mbr::encode(&[boot(2048, 4096), root(6144, 4096)]).unwrap(),
+    );
+    for disk in [build_gpt(4096, 2048, 128, &gpt), mbr_4k] {
+        let disk = core::cell::RefCell::new(disk);
+        tairix_fuzzseed::meter::refused_at_each_or_whole(
+            || parse_partition_table(&mut *disk.borrow_mut()),
+            |refusal| *refusal == PartitionError::OutOfMemory,
+        );
+    }
+}
+
 #[test]
 fn dispatch_reports_no_scheme_on_a_blank_disk() {
     let mut dev = VecBlock::new(512, 64);
@@ -970,6 +992,7 @@ fn only_a_missing_signature_is_an_absent_scheme() {
         PartitionError::Mbr(MbrError::Overlap),
         PartitionError::Mbr(MbrError::CoversMbrSector),
         PartitionError::TooManyPartitions,
+        PartitionError::OutOfMemory,
         PartitionError::Device(DriverError::DeviceFault),
     ] {
         assert!(!present.is_absent(), "{present:?} describes something");

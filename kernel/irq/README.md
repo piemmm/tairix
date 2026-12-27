@@ -15,7 +15,7 @@ backs is frozen.
 | ---- | ---- |
 | `IrqTable` | The bindings, one per process and line: shared lines, the lock-free fire path, quarantine, and the lines a kernel service shares. |
 | `IrqController` | The port's controller seam: mask, re-arm, trigger, activation and read-back. |
-| `Quiesce`, `Sharer` | The write that silences a device sharing a kernel service's line, and the node it belongs to. |
+| `Gate`, `Sharer` | A device's hold on a kernel service's line, which the kernel reads and shuts, and the node it belongs to. |
 | `block_until_ready`, `IrqWaiter`, `LineWait` | The one poll-and-park loop every waiter runs. |
 | `IrqError`, `MaskError`, `ActivationError` | Failures, mapped to `Errno` at the syscall boundary. |
 
@@ -26,15 +26,20 @@ backs is frozen.
 2. **Forgery defence.** Every handle-keyed operation checks the handle was
    minted for the calling process.
 3. **Shared lines re-arm together.** A line is unmasked only once every sharer
-   has taken the fire and come back to wait; a device the kernel silenced, and
-   a kernel service with no request outstanding, hold it for none.
-4. **A kernel service's line is bounded.** Only a node whose device the
-   service can silence may join it, and a driver holding it past
-   `SHARE_HOLD_NS`, or storming it, is silenced and told once. The silence is
-   applied again on every fire until the driver is told, and a driver charged
-   `STRIKES` storms within `STRIKE_WINDOW_NS` loses its binding and is
-   ended.
-5. **Lock-free interrupt path.** `fire` touches only per-line atomics.
+   has let it go: by coming back to wait, or by saying its device is serviced.
+   A device the kernel silenced, and a kernel service with no request
+   outstanding, hold it for no fire.
+4. **A kernel service's line waits for the device raising it alone.** Only a
+   node whose device the kernel can read and silence may join it, and each fire
+   is put to the devices themselves before anyone is woken: a driver is neither
+   woken nor waited for on another's.
+5. **And is bounded.** A device left raising it past `SHARE_HOLD_NS`, or
+   storming it, is silenced and its driver told once. One raising it again
+   before its driver is told is silenced again, and one charged `STRIKES`
+   storms within `STRIKE_WINDOW_NS` has the process driving it ended, whether
+   or not that bound the line. The line is quarantined only when it storms with
+   every such device silenced and nobody who could have turned one back on.
+6. **Lock-free interrupt path.** `fire` touches only per-line atomics.
 
 ## Tests
 

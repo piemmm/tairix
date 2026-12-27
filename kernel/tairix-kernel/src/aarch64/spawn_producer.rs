@@ -230,7 +230,7 @@ impl ArchImageBuilder for Aarch64ProcessSpawn {
         // behind.
         let image = LoadImage::parse(rxe, &SYSCALL_TABLE_HASH).map_err(|_| Errno::BadMagic)?;
         let (request, stack_span, load_base) =
-            spawn_layout::child_request(ctx, &image, rxe, args, env, dynamic.heap)?;
+            spawn_layout::child_request(ctx, image, rxe, args, env, dynamic.heap)?;
         let tlb = ctx
             .space_tlb()
             .map_err(|_| refuse_build(ctx, "space_tlb_unallocated"))?;

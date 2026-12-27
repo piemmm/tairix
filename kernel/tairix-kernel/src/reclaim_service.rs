@@ -4,8 +4,8 @@
 //!
 //! What is shrunk, how far and in what order is arch-neutral and lives in
 //! [`tairix_kernel_core::reclaim`]. This admits one long-lived kthread that
-//! parks on [`RECLAIM_WAITQ`] between bands, so a machine with memory to spare
-//! never runs it.
+//! parks on [`MemStats::reclaim_waitq`] between bands, so a machine with memory
+//! to spare never runs it.
 //!
 //! Without it a cache still shrinks as it is next used, and still gives back
 //! what a draw for a process is short of; only what lies idle holds its memory
@@ -13,7 +13,7 @@
 
 use tairix_kernel_core::kthread::YieldHandle;
 use tairix_kernel_core::memstats::{MemStats, MEM_STATS};
-use tairix_kernel_core::waitq::{Parker, RECLAIM_WAITQ};
+use tairix_kernel_core::waitq::Parker;
 use tairix_kernel_core::InitSpawnCtx;
 use tairix_log::{Event, Field, FieldValue, Level, Sink};
 
@@ -35,8 +35,8 @@ pub fn start(ctx: &dyn InitSpawnCtx, audit: &'static (dyn Sink + Sync)) {
 /// Registered once, before the first look, so a band that moves between a
 /// look and the park is not slept through.
 fn reclaimer(yielder: &mut dyn YieldHandle, stats: &MemStats, audit: &dyn Sink) {
-    let filed =
-        Parker::current().is_some_and(|parker| parker.register(&RECLAIM_WAITQ, None).is_ok());
+    let queue = stats.reclaim_waitq();
+    let filed = Parker::current().is_some_and(|parker| parker.register(queue, None).is_ok());
     if !filed {
         unavailable(audit, "reclaimer_cannot_park");
         return;

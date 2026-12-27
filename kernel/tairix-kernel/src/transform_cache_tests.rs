@@ -569,14 +569,14 @@ fn cached_volume() -> (
         .expect("a cache"),
         counts: Arc::clone(&counts),
     };
-    let fs = ARXFS::format(
+    let mut fs = ARXFS::format(
         VecBlock::new(512, 256),
         32,
         Keying::Key(&TEST_KEY),
         &mut TestEntropy { next: 1 },
     )
-    .expect("format")
-    .with_cluster_cache(Box::new(observed));
+    .expect("format");
+    fs.set_cluster_cache(Box::new(observed));
     (source, pressure, counts, fs)
 }
 
@@ -824,12 +824,10 @@ fn mounts_sharing_a_cache_decompress_a_cluster_once() {
         }
         out
     };
-    let mut system = ARXFS::open_read_only(device, Keying::Plaintext)
-        .expect("mount")
-        .with_cluster_cache(Box::new(shared.clone()));
-    let mut window = ARXFS::open_read_only(twin, Keying::Plaintext)
-        .expect("mount")
-        .with_cluster_cache(Box::new(shared.clone()));
+    let mut system = ARXFS::open_read_only(device, Keying::Plaintext).expect("mount");
+    system.set_cluster_cache(Box::new(shared.clone()));
+    let mut window = ARXFS::open_read_only(twin, Keying::Plaintext).expect("mount");
+    window.set_cluster_cache(Box::new(shared.clone()));
 
     assert_eq!(read_all(&mut system), payload);
     let (hits, misses) = {

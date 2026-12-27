@@ -29,16 +29,18 @@ impl ServedFormat for Served {
     ) -> Result<Opened<ARXFS<B>>, DriverError> {
         // A removable volume is served plaintext: an encrypted one refuses
         // the open with a typed error, and the kernel never guesses a key.
-        let fs = if read_only {
+        let mut fs = if read_only {
             ARXFS::open_read_only(volume, Keying::Plaintext)?
         } else {
-            ARXFS::open(volume, Keying::Plaintext)?.with_writeback_bound(
+            let mut fs = ARXFS::open(volume, Keying::Plaintext)?;
+            fs.bound_writeback(
                 budget.backing,
                 budget.gauge,
                 Arc::new(PinnedAccounting::new()),
-            )?
+            )?;
+            fs
         };
-        let fs = fs.with_integrity_log(IntegrityLog::new(log));
+        fs.set_integrity_log(IntegrityLog::new(log));
         Ok(Opened {
             fs,
             format: FormatName::Arxfs,

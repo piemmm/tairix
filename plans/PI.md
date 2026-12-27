@@ -84,12 +84,14 @@ say — the standing task direction supersedes that language. Changing a
    (or that is deferred) is declared honestly, mirroring §0.4 of
    `plans/WIRING.md`.
 
-6. **Two proving grounds, both required.** Every stage that *can* be
-   proven in emulation lands a `qemu-system-aarch64 -M raspi4b` (or
-   `raspi3b` where the Pi-4 model is unavailable) vertical **in addition
-   to** the existing `-M virt` verticals — so the board-discovery path is
-   exercised in CI without hardware. Stages that can only be proven on
-   metal (real mailbox/HDMI, real SD/USB timing) land a documented
+6. **Two proving grounds, both required.** The gate boots each Pi image it
+   builds, as it is written to a card, on `qemu-system-aarch64 -M raspi4b`
+   (`cargo xtask image --boot`, `docs/src/platform/aarch64.md`), **in
+   addition to** the `-M virt` verticals: the kernel, the device tree, the
+   console, the GIC-400, the spin-table secondaries, the card's volumes, the
+   services and the drivers loaded off the card. What the model lacks (the
+   PCIe bridge and USB, Ethernet, the display engine, the GPU, the radio)
+   and what it cannot time (real mailbox/HDMI, real SD) land a documented
    **hardware bring-up checklist** and a UART-log capture as the
    acceptance artefact, since CI has no Pi attached.
 
@@ -286,9 +288,8 @@ fail-closed. `cargo build -p tairix-kernel --target aarch64-unknown-none`
 links a freestanding ELF entered at `0x20_0000`. The discovery-fed
 `kernel_core::kernel_main` hand-off (a real memory map / IRQ routing) is
 deliberately staged to P2/P3 — fabricating a hardware map would violate
-§18.5, and the `-M raspi4b` runtime vertical that proves it cannot pass
-until P2's console discovery lands. The `CPACR_EL1.FPEN` enable is the
-port entry's, on every CPU before any code beyond it runs.
+§18.5. The `CPACR_EL1.FPEN` enable is each
+trampoline's, before the first Rust a CPU runs.
 
 ### P2 — Board-discovered UART console (PL011 + mini-UART)
 
@@ -341,18 +342,11 @@ device tree and that writes reach that base (it prints two lines over the
 *discovered* console before the semihosting PASS finisher). All existing
 `virt` aarch64 verticals stay green.
 
-**Emulation gap (honest, not faked — §2.1):** the vertical runs on `-M
-virt`, **not** a Pi board, because QEMU's `raspi*` models do not model the
-Raspberry Pi GPU-firmware DTB hand-off — they enter an ELF `-kernel` with
-`x0 = 0` (verified by GDB on `raspi3b`), and QEMU 8.2.2 has no `raspi4b`
-at all. The `virt` board *does* pass its generated tree (which carries a
-real `arm,pl011` node), so the runtime discover→configure→print path is
-CI-proven there against a genuine firmware tree (the canonical `virt` DTB,
-dumped + embedded at build time since `-kernel <ELF>` passes no pointer).
-The Pi's *specific* console base + the mini-UART register layout are
-covered by the host unit tests against the `raspi_like_arm` fixture, and
-printing on real Pi PL011 silicon is an on-metal acceptance item for the
-Arc C peripheral stages (where the real firmware populates `x0`).
+The vertical runs on `-M virt`, whose generated tree carries a real
+`arm,pl011` node (dumped and embedded at build time, since `-kernel <ELF>`
+passes no pointer); each Pi image prints over the console its own tree names
+on `-M raspi4b`. The mini-UART register layout is covered by the host unit
+tests against the `raspi_like_arm` fixture.
 
 ### P3 — GIC-400 from the tree + Pi RAM map
 
@@ -397,8 +391,8 @@ before `gic::init`, and asserts it moved to the `virt` GICv2 base, so the
 delivered IPI exercises the *discovered* base (`irq_qemu_aarch64` likewise
 reads `gic::current()`); both PASS. `cargo xtask cfg-check` stays clean
 (no board constant leaked outside the arch crate). The Pi's specific
-GIC-400 bases are host-unit-tested + an on-metal item (no `raspi4b` in
-QEMU — the same gap as P2).
+GIC-400 bases are host-unit-tested, and each Pi image runs on the controller
+they name on `-M raspi4b`.
 
 ### P4 — Generic timer + live scheduler on the Pi
 
@@ -490,8 +484,8 @@ before `gic::init`, so the ≥ 20 timer ticks + ≥ 1 IPI that drive the live
 `Scheduler` run over the *discovered* GIC base and frequency. The `virt`
 tree omits `clock-frequency`, so the runtime path exercises the register
 fallback while the override branch is host-unit-tested; honouring the Pi's
-real 54 MHz crystal is an on-metal item (no `-M raspi4b` in QEMU — the
-same gap as P2/P3). `cargo xtask cfg-check` stays clean.
+real 54 MHz crystal is an on-metal item (QEMU's Pi 4 counts at 62.5 MHz).
+`cargo xtask cfg-check` stays clean.
 
 ### P5 — SMP bring-up on the Pi (PSCI vs spin-table)
 
@@ -543,10 +537,9 @@ end**: `aarch64::boot` sizes every per-CPU backing from the validated
 after `BootCompleted` (audited
 `SecondaryCpuStarted`/`StartFailed`/`Online`), and each core adopts the
 boot translation and joins the shared kernel dispatch loop — proven by
-the `-smp 4` `kernel-arch-boot-aarch64` vertical (see
-`docs/src/platform/aarch64.md`). No `-M raspi4b` in the pinned QEMU, so
-the end-to-end spin-table release is an on-metal acceptance item (the
-same gap as P2/P3/P4); `cargo xtask cfg-check` stays clean.
+the `-smp 4` `kernel-arch-boot-aarch64` vertical over PSCI, and by each Pi
+image's boot on `-M raspi4b` over the spin table (see
+`docs/src/platform/aarch64.md`); `cargo xtask cfg-check` stays clean.
 
 Secondaries are brought up **serialised behind a per-core online
 acknowledgement barrier** (`kernel_core::init::start_secondaries` +
@@ -587,10 +580,9 @@ live tables, and never the L2 it shares with the running cores, whose dirty
 lines an invalidate would discard. Without it the last-released core faulted
 intermittently with no vectors installed. The words a parked core polls
 before then (the release gate) are `.data`, holding their values from the
-loaded image, and are cleaned to the point of coherency when written. The
-end-to-end release remains on-metal-only (no `-M raspi4b` in the pinned
-QEMU); acceptance is all four `SecondaryCpuOnline` lines with core 3
-scheduling across repeated boots.
+loaded image, and are cleaned to the point of coherency when written. QEMU
+models no cache to get wrong, so acceptance is on metal: all three
+`SecondaryCpuOnline` lines with core 3 scheduling across repeated boots.
 
 ### P6 — Spawn `init` into EL0 on the Pi
 
@@ -1030,9 +1022,9 @@ aarch64 kernel reaches EL0, PID 1 `init` writes its banner over its
 inherited `stdout`, launches the `Shell` session through the `spawn`
 syscall, and now **supervises** it (`spawn`→`wait`/reap→relaunch). The EL0
 transition + banner are proven by `spawn_init_qemu_aarch64` and the
-supervision by `spawn_session_qemu_aarch64`, both on `-M virt` — QEMU 8.2.2
-has no `raspi4b` and `raspi*` performs no DTB hand-off (the standing P2
-gap), so the `-M raspi4b` form of this gate is an on-metal acceptance item.
+supervision by `spawn_session_qemu_aarch64`, both on `-M virt`, and the
+`-M raspi4b` form by each Pi image's boot, which starts every service off its
+card.
 
 **P6 follow-on — SP5 `mem_map`/`mem_unmap` (runtime anonymous memory).**
 A spawned process otherwise has only its fixed spawn-time image, so it
@@ -1933,8 +1925,8 @@ What the finished parts guarantee:
 
 **Done when:** on real hardware the desktop composites through the native
 display engine (`bcm2711_hvs`), the taskbar renders, and a USB keyboard/mouse drives the WM; a recorded
-demo (photo + UART log) is the acceptance artefact. Headless `-M raspi4b`
-CI stays green throughout.
+demo (photo + UART log) is the acceptance artefact. Each image's boot on
+`-M raspi4b` stays green throughout.
 
 ### P11 — Login on the consoles
 
@@ -2610,9 +2602,10 @@ two users — or the same user twice — can be logged in concurrently.
          (`floor_host::FloorDriverHost`) and feeds the opened `Block` to the
          shared `finish_unlock` tail virtio-blk also uses (§2.2). See design
          B's **B4** above.
-       - **Remaining (metal-gated, §0.4 — `raspi4b` cannot model EMMC2):**
-         (a) the §0.9 metal UART log of the EMMC2 `/System` + encrypted-root
-         mount; (b) the §0.9 metal UART-typed-login acceptance.
+       - The EMMC2 `/System` and plaintext-root mounts run on `-M raspi4b`
+         with every image the gate builds.
+       - **Remaining (metal-gated):** (a) the §0.9 metal UART log of the
+         encrypted-root mount; (b) the §0.9 metal UART-typed-login acceptance.
    - **Login parse.** The userland `login` parses the served text, which
      needs the production `mem_map` producer (`plans/SPAWN.md` SP5b).
    - The `-M virt` `tairix-test-root-unlock-login-qemu-aarch64` vertical
@@ -2717,8 +2710,8 @@ rest is metal.
 node, serves its `clock-v1` endpoint for the PCM and PWM clocks and ships as
 `/System/Drivers/clock/bcm2711_cprman/Run`. It is host-proven against a
 register-level model of the generators and PLL registers
-(`docs/src/drivers/clock.md`); there is no `raspi4b` vertical (no firmware
-tree hand-off), so the rest is metal.
+(`docs/src/drivers/clock.md`), and comes up on QEMU's model of the block with
+every image the gate boots; what its clocks really run at is metal.
 
 **Metal checklist**, run with SND8's first consumer:
 
@@ -2865,28 +2858,18 @@ cargo fmt --all && cargo fmt --all --check
 cargo xtask ci            # clippy -D warnings, deps-check, cfg-check, test matrix,
                           # docs-check, deny, c-header drift, proptest/fuzz --quick,
                           # model-check, spec-review, abi-check, and the image gate
-                          # (both aarch64-rpi profiles built end-to-end)
+                          # (both aarch64-rpi profiles built and booted)
 cargo xtask fuzz --secs 5
 tools/ci/soak.sh both --secs 20   # developer machine (that's us): max 20 s;
                                   # the unbounded 24 h soak is the CI host's job
 ```
 
-The QEMU verticals are **not** in the host-only `cargo xtask ci` gate; run
-the enrolled matrix separately — and add a `-M raspi4b` invocation path to
-`tools/qemu/src/aarch64.rs` so the new board verticals run:
+`cargo xtask ci` runs the QEMU matrix and boots both Pi images on
+`-M raspi4b`. Either is run alone with:
 
 ```
-cargo xtask test --qemu
-```
-
-A single Pi-board QEMU bin can be iterated directly once the `raspi4b`
-machine support lands in the runner:
-
-```
-cargo build -p <pkg> --target aarch64-unknown-none
-cargo run -q -p tairix-qemu --bin tairix-qemu-run -- \
-    --kernel target/aarch64-unknown-none/debug/<bin> --arch aarch64 \
-    --board raspi4b --timeout-secs 60
+cargo xtask test --qemu --only <package or binary>
+cargo xtask image --target aarch64-rpi --profile debug --boot
 ```
 
 Stages that can only be proven on metal (P7–P10) additionally record a

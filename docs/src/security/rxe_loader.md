@@ -20,7 +20,8 @@ virtual address, the file/memory sizes, and a permission flag word.
 
 `LoadImage::parse(bytes, expected_cfi_tag)` is the single,
 fail-closed entry point. Holding a `LoadImage` is proof that every
-invariant below holds.
+invariant below holds. It is a view of the bytes it was parsed from, which it
+borrows, so nothing can change them behind the proof.
 
 ## Needed shared libraries
 

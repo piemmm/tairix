@@ -26,6 +26,7 @@
 
 use std::ffi::OsString;
 
+use crate::commands::filter::Filter;
 use crate::commands::parallel::{self, Job};
 use crate::commands::seed;
 use crate::commands::soak::{self, Budget, Flags, Mode};
@@ -1200,8 +1201,9 @@ pub const TARGETS: &[Target] = &[
 pub struct Options {
     /// How long each harness runs; `None` is one smoke iteration.
     pub budget: Option<Budget>,
-    /// Optional harness filter (`--target <name>`); runs all when `None`.
-    pub only: Option<String>,
+    /// The harnesses named (`--target <name>`, once for each); runs all where
+    /// none is.
+    pub only: Filter,
     /// `--list`: print the registry and exit without running anything.
     pub list: bool,
     /// Reproduce an earlier run by fixing its PRNG seed (`--seed <n>`).
@@ -1221,7 +1223,7 @@ pub struct Options {
 /// value, or two budget flags that contradict each other.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut budget = Flags::default();
-    let mut only: Option<String> = None;
+    let mut only = Filter::default();
     let mut list = false;
     let mut seed: Option<u64> = None;
 
@@ -1239,20 +1241,12 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
         match flag {
             "--once" => budget.set_mode("fuzz", Mode::Once)?,
             "--list" => list = true,
-            "--target" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "fuzz: `--target` requires a harness name".to_string())?;
-                let name = value
-                    .to_str()
-                    .ok_or_else(|| "fuzz: `--target` value is not valid UTF-8".to_string())?;
-                only = Some(name.to_string());
-            }
+            "--target" => only.take("fuzz", flag, &mut iter)?,
             "--seed" => seed = Some(soak::parse_u64("fuzz", "--seed", iter.next())?),
             other => {
                 return Err(format!(
                     "fuzz: unexpected argument {other:?}; usage: \
-                     cargo xtask fuzz [--once | --quick | --soak] [--target NAME] \
+                     cargo xtask fuzz [--once | --quick | --soak] [--target NAME]... \
                      [--secs N | --until T (with --target)] [--seed N] [--list]"
                 ));
             }
@@ -1272,23 +1266,8 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
 /// # Errors
 /// Returns an error if `--target` names a harness that is not registered, or
 /// a window would soak more than one ([`soak::one_target_per_window`]).
-pub fn selected(opts: &Options) -> Result<Vec<Target>, String> {
-    let targets = match opts.only.as_deref() {
-        None => TARGETS.to_vec(),
-        Some(name) => match TARGETS.iter().find(|t| t.test == name) {
-            Some(t) => vec![*t],
-            None => {
-                return Err(format!(
-                    "fuzz: unknown target `{name}`; known targets: {}",
-                    TARGETS
-                        .iter()
-                        .map(|t| t.test)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            }
-        },
-    };
+pub fn selected(opts: &Options) -> Result<Vec<&'static Target>, String> {
+    let targets = opts.only.named("fuzz", "--target", TARGETS, |t| t.test)?;
     soak::one_target_per_window("fuzz", opts.budget, targets.len())?;
     Ok(targets)
 }
@@ -1371,7 +1350,7 @@ mod tests {
     fn defaults_to_quick_running_every_target() {
         let opts = parse(&argv(&[])).expect("empty args parse");
         assert_eq!(opts.budget, Some(Budget::For(QUICK)));
-        assert!(opts.only.is_none());
+        assert!(!opts.only.given());
         assert!(!opts.list);
         assert_eq!(selected(&opts).expect("all targets").len(), TARGETS.len());
     }

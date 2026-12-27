@@ -98,7 +98,7 @@
 #define TAIRIX_HW_RES_RESET ((uint16_t)19u)
 #define TAIRIX_HW_RES_POWER_DOMAIN ((uint16_t)20u)
 #define TAIRIX_HW_RES_DMA_CONTEXT ((uint16_t)21u)
-#define TAIRIX_HW_RES_IRQ_QUIESCE ((uint16_t)22u)
+#define TAIRIX_HW_RES_IRQ_GATE ((uint16_t)22u)
 
 /* mmio_map caching (uint32_t): AS_GRANTED for every grant but a memory
  * region, whose part takes the caching its device states. */

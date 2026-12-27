@@ -360,7 +360,7 @@ impl<'a> AppLoader<'a> {
     fn resolve_needed_libraries(
         &self,
         bundle: &str,
-        image: &LoadImage,
+        image: &LoadImage<'_>,
     ) -> Result<alloc::vec::Vec<ResolvedLibrary>, AppError> {
         let mut resolved = alloc::vec::Vec::new();
         for reference in image.needed_libraries() {

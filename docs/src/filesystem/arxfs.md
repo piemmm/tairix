@@ -240,7 +240,7 @@ a plaintext mismatch, the seam Stage 8 scrub and Stage 11 health will record
 against. A block the device could not read at all is not judged: the read
 fails with the device's own error. A production read that finds a block
 corrupt is recorded on the mount's `IntegrityLog`
-(`ARXFS::with_integrity_log`) as `arxfs: a read found a data block corrupt`
+(`ARXFS::set_integrity_log`) as `arxfs: a read found a data block corrupt`
 (`EventId(12050)`, `Warn`) with the `volume`, the `block` that failed (a
 compressed cluster's own stored block, not its extent's first), the `layer`,
 and `faults`, the running count — the first fault and then one each time the

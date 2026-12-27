@@ -709,10 +709,9 @@ fn the_room_a_published_transaction_kept_goes_back_once_memory_is_short() {
         (PressureBand::Moderate, false),
     ];
     for (gauge, (band, kept)) in GAUGES.iter().zip(bands) {
-        let (fs, _) = interleaved();
+        let (mut fs, _) = interleaved();
         gauge.report(band);
-        let mut fs = fs
-            .with_writeback_bound(1 << 30, gauge, Arc::new(PinnedAccounting::new()))
+        fs.bound_writeback(1 << 30, gauge, Arc::new(PinnedAccounting::new()))
             .expect("bounded");
         let root = fs.root();
         // Freeing a file of separate runs keeps room for a mark of each, which

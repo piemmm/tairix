@@ -153,7 +153,7 @@ impl InitSpawn for X86_64InitSpawn {
             return;
         };
         let Some((request, stack_span)) =
-            spawn_layout::init_request(&image, INIT_RXE, INIT_USER_BIAS, canary, dynamic.heap)
+            spawn_layout::init_request(image, INIT_RXE, INIT_USER_BIAS, canary, dynamic.heap)
         else {
             return;
         };

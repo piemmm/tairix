@@ -59,6 +59,8 @@ pub const TRAP_FRAME_BYTES: u64 = 816;
 /// runs there.
 pub const RESERVE_STACK_BYTES: u64 = 16 << 10;
 
+const _: () = assert!(REPORT_STACK_BYTES as u64 <= RESERVE_STACK_BYTES * 3 / 4);
+
 /// Index of the saved frame pointer (`x29`) in the register frame — a GP
 /// register, so at its own number.
 pub const FP_FRAME_INDEX: usize = 29;
@@ -166,6 +168,7 @@ pub const fn is_fiq(kind: u64) -> bool {
 // (no global mutable state; this is an immutable,
 // publish-once pointer).
 
+use tairix_arch_api::fatal::REPORT_STACK_BYTES;
 use tairix_sync::FnCell;
 
 /// Signature of the installed device-IRQ dispatcher, invoked from the
@@ -240,6 +243,10 @@ extern "C" {
 /// and a secondary before its entry callback; re-arming one is harmless:
 /// every step writes the value it already holds.
 ///
+/// The table saves the whole FP/SIMD file on every exception, which would
+/// recurse without end were FP/SIMD trapped: the trampolines enable it on each
+/// CPU before any Rust runs there.
+///
 /// # Safety
 ///
 /// Must be called on the CPU being armed, after a stack is established and
@@ -247,22 +254,6 @@ extern "C" {
 /// `vectors.s`, satisfying the `VBAR_EL1` alignment requirement.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub unsafe fn init_vectors() {
-    // The vector entry/exit path (`vectors.s`) unconditionally saves and
-    // restores the full FP/SIMD register file (q0..q31, FPCR, FPSR), so
-    // FP/SIMD must not trap at EL1 before the first exception is taken:
-    // otherwise the handler's first `stp q0, q1` would itself trap back
-    // into this same synchronous vector and recurse forever, hanging the
-    // core. Enabling it here — the one chokepoint that arms the FP-using
-    // table — makes installing the vectors and enabling the FP their
-    // handler needs one indivisible step, so no consumer can arm the
-    // table without it. Idempotent, so a caller that already enabled FP
-    // for its own early NEON code loses nothing.
-    // SAFETY: `enable_fp_el1` only clears this CPU's `CPACR_EL1` FP/SIMD
-    // trap; it confers no cross-privilege authority and this routine runs
-    // before the CPU takes any exception.
-    unsafe {
-        crate::kernel_arch::enable_fp_el1();
-    }
     // Arm the fault-windowed user copy alongside the vector table: the
     // two are one mechanism (the handler below redirects an in-window
     // same-EL data abort to the copy's fix-up), so no consumer can

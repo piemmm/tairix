@@ -410,7 +410,7 @@ const _: () = assert!(USER_STACK_COMMIT_PAGES <= USER_STACK_RESERVE_PAGES);
 /// layout cannot fit below the device window or an address computation
 /// overflows.
 #[must_use]
-pub fn user_layout(image: &LoadImage, bias: u64) -> Option<UserLayout> {
+pub fn user_layout(image: &LoadImage<'_>, bias: u64) -> Option<UserLayout> {
     let ceiling = bias.checked_add(MMIO_WINDOW_OFFSET)?;
     derive_user_layout(
         image,
@@ -453,13 +453,13 @@ pub fn stack_span(layout: &UserLayout) -> Option<StackSpan> {
 /// span arithmetic is malformed.
 #[must_use]
 pub fn init_request<'a>(
-    image: &'a LoadImage,
+    image: LoadImage<'a>,
     image_bytes: &'a [u8],
     bias: u64,
     canary: u64,
     heap: HeapRegion,
 ) -> Option<(SpawnRequest<'a>, StackSpan)> {
-    let layout = user_layout(image, bias)?;
+    let layout = user_layout(&image, bias)?;
     let span = stack_span(&layout)?;
     let request = SpawnRequest {
         image,
@@ -497,16 +497,16 @@ pub fn init_request<'a>(
 /// cannot draw the child's stack canary.
 pub fn child_request<'a>(
     ctx: &dyn ImageBuildCtx,
-    image: &'a LoadImage,
+    image: LoadImage<'a>,
     image_bytes: &'a [u8],
     args: &'a [&'a [u8]],
     env: &'a [&'a [u8]],
     heap: HeapRegion,
 ) -> Result<(SpawnRequest<'a>, StackSpan, u64), Errno> {
-    let layout = user_layout(image, CHILD_USER_BIAS)
+    let layout = user_layout(&image, CHILD_USER_BIAS)
         .ok_or_else(|| refuse_build(ctx, "user_layout_unfit"))?;
     let span = stack_span(&layout).ok_or_else(|| refuse_build(ctx, "stack_span_malformed"))?;
-    let load_base = tairix_kernel_mem::image_load_base(image, CHILD_USER_BIAS)
+    let load_base = tairix_kernel_mem::image_load_base(&image, CHILD_USER_BIAS)
         .ok_or_else(|| refuse_build(ctx, "load_base_unfit"))?;
     let canary = ctx
         .canary()

@@ -253,44 +253,10 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arch, AttachedDevices, SessionKind};
     use std::path::PathBuf;
-    use std::time::Duration;
 
     fn fixture_spec(cpus: u32) -> Spec {
-        Spec {
-            arch: Arch::Riscv64,
-            kernel: PathBuf::from("/tmp/k.elf"),
-            cpus,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: crate::x86_64::Topology::Dense,
-            block_devices: Vec::new(),
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: crate::DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: crate::InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
-        }
+        Spec::for_riscv64_kernel("/tmp/k.elf").with_cpus(cpus)
     }
 
     fn render(argv: &[OsString]) -> Vec<String> {

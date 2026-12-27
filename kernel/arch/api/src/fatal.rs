@@ -437,6 +437,11 @@ pub fn reset_for_tests() {
     FIRST.kind.store(KEPT_NONE, Ordering::Release);
 }
 
+/// The most a full crash report takes of the stack it is raised on, its sink's
+/// frames included: a stack a port keeps for one holds a third more, for the
+/// exception it is raised from.
+pub const REPORT_STACK_BYTES: usize = 12 << 10;
+
 /// Bytes [`format_hex_word`] writes: `0x` and sixteen nibbles.
 pub const HEX_WORD_LEN: usize = 18;
 

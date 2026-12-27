@@ -20,8 +20,8 @@ use crate::geometry::{Point, Rect, Region};
 use crate::pointer::{Ghost, Halo, HaloRing};
 use crate::surface::Surface;
 use crate::tests::{
-    captured, client_frame, decorated, fullscreenable, mode, new_compositor, opaque, solid_cursor,
-    unbudgeted_compositor, whole_tap, DrawnFrames, MockDisplay, SETTLED_NS,
+    captured, client_frame, decorated, fullscreenable, install_banded, mode, new_compositor,
+    opaque, solid_cursor, unbudgeted_compositor, whole_tap, DrawnFrames, MockDisplay, SETTLED_NS,
 };
 use crate::window::Window;
 use crate::{Compositor, Presentation, WindowFrame, WindowId, WindowSizeState};
@@ -2904,8 +2904,8 @@ fn a_stack_too_deep_to_composite_at_once_gives_its_lowest_window_to_the_base() {
 }
 
 /// A layer with nothing baked to show refuses the present it would be left
-/// out of, so its window is never missing from a frame: a bake that could not
-/// have its row is owed to the next frame instead.
+/// out of, so its window is never missing from a frame: one whose buffers the
+/// engine will not open is owed to the next frame instead.
 #[test]
 fn a_layer_with_nothing_baked_refuses_the_present_it_would_be_missing_from() {
     let output = mode(32, 24);
@@ -2916,7 +2916,6 @@ fn a_layer_with_nothing_baked_refuses_the_present_it_would_be_missing_from() {
     c.present(&mut engine).expect("presents");
     assert!(!c.has_damage());
     let stack = c.layers.as_mut().expect("layered");
-    stack.scratch = Vec::new();
     let layer = stack
         .layers
         .iter_mut()
@@ -2924,10 +2923,11 @@ fn a_layer_with_nothing_baked_refuses_the_present_it_would_be_missing_from() {
         .expect("the wide window's layer");
     (layer.staged, layer.shown) = (None, None);
     layer.dirty_all();
+    let held: Vec<BufferId> = layer.held.iter().map(|held| held.id).collect();
+    engine.buffers.retain(|buffer| !held.contains(&buffer.id));
     let plan = c.plan_layers(&engine.caps, false).expect("a plan");
-    let row = core::mem::size_of::<Pixel>();
     assert_eq!(
-        tairix_fuzzseed::meter::refusing_above(row, || c.present_plan(&mut engine, &plan)),
+        c.present_plan(&mut engine, &plan),
         Err(DriverError::OutOfMemory)
     );
     assert_eq!(engine.stacks.len(), 1, "nothing presented without it");
@@ -3088,39 +3088,91 @@ fn a_window_resized_on_its_layer_is_repainted_whole_in_the_base() {
     assert_close(c.frame(), &expected, 0);
 }
 
-/// A pointer bake that cannot have its scratch row leaves the buffer it was
-/// baking stale and unstaged, rather than showing what it did not draw.
+/// A window's layer and the pointer's are baked with the heap refusing
+/// everything, so a machine short of memory shows what it was given.
 #[test]
-fn a_pointer_bake_short_of_memory_stages_nothing() {
+fn a_bake_takes_nothing_from_the_heap() {
     let output = mode(64, 64);
     let mut c = new_compositor(output, BLUE).expect("compositor");
-    c.add_window(Point::new(4, 4), opaque(10, 10, GREEN));
+    let id = c.add_window(Point::new(4, 4), opaque(40, 10, GREEN));
     c.set_cursor(solid_cursor(4, RED), Point::new(32, 32));
     let mut engine = MockEngine::new(output);
     c.present(&mut engine).expect("presents");
 
     c.set_cursor(solid_cursor(32, RED), Point::new(32, 32));
-    let staged = |c: &Compositor| {
-        c.layers
-            .as_ref()
-            .and_then(|stack| {
-                stack
-                    .layers
-                    .iter()
-                    .find(|layer| layer.source == Source::Pointer)
-            })
-            .map(|layer| (layer.staged, layer.target()))
-    };
-    let row = core::mem::size_of::<Pixel>() * 32;
-    tairix_fuzzseed::meter::refusing_above(row - 1, || c.bake_pointer(&mut engine));
-    let (unstaged, owed) = staged(&c).expect("the pointer's layer");
-    assert_eq!(unstaged, None, "nothing it did not draw is staged");
-    assert!(owed.is_some(), "the bake is still owed");
+    let recoloured = Rect::new(0, 0, 40, 10);
+    assert!(
+        c.repaint_window(id, (40, 10), &Region::from(recoloured), |surface, _| {
+            surface.fill(RED);
+        })
+    );
+    tairix_fuzzseed::meter::refusing_above(0, || {
+        c.bake_free(&mut engine);
+        c.bake_pointer(&mut engine);
+    });
+    for source in [Source::Window(id, super::Role::Free), Source::Pointer] {
+        let layer = c
+            .layers
+            .iter()
+            .flat_map(|stack| &stack.layers)
+            .find(|layer| layer.source == source)
+            .expect("its layer");
+        assert!(layer.staged.is_some(), "{source:?} staged");
+        assert_eq!(layer.target(), None, "{source:?} owes nothing");
+    }
+}
 
-    c.bake_pointer(&mut engine);
-    let (finished, settled) = staged(&c).expect("the pointer's layer");
-    assert!(finished.is_some(), "staged once the row could be had");
-    assert_eq!(settled, None);
+/// A window's layer baked in bands, whatever order they run in, holds the
+/// very bytes one baked whole does, and shows what the software composite of
+/// it does: its frame, its shadow and every pixel of a content that is opaque
+/// here and translucent there.
+#[test]
+fn a_free_layer_baked_in_bands_holds_what_a_whole_bake_does() {
+    let output = mode(1300, 240);
+    let (width, height) = (1200, 160);
+    assert!(width as usize > super::BAKE_COLS, "a row of several pieces");
+    let content = || {
+        let mut surface = clear(width, height);
+        for y in 0..height {
+            let (_, row) = surface.row_span_mut(y, 0, width).expect("a row");
+            for (x, pixel) in (0u32..).zip(row) {
+                let shade = u8::try_from((x * 7 + y * 13) % 200).expect("a channel");
+                let alpha = if (x / 90 + y / 40) % 3 == 0 { 200 } else { 255 };
+                *pixel = Pixel {
+                    r: shade,
+                    g: alpha - shade / 2,
+                    b: shade / 3,
+                    a: alpha,
+                };
+            }
+        }
+        surface
+    };
+    let scene = |c: &mut Compositor| {
+        let id = c.add_window(Point::new(40, 30), content());
+        assert!(c.set_window_frame(id, WindowFrame::new(decorated())));
+    };
+    let baked = |across| {
+        let mut c = new_compositor(output, BLUE).expect("compositor");
+        let runner = install_banded(across, &mut c);
+        scene(&mut c);
+        let mut engine = MockEngine::new(output);
+        engine.caps.max_width_px = output.width_px;
+        c.present(&mut engine).expect("presents");
+        assert_eq!(engine.layers().len(), 1, "a free layer");
+        // One level for the engine's blend, which does not dither.
+        assert_close(&engine.screen, &software(output, BLUE, scene), 1);
+        let before = runner.dispatches();
+        for layer in c.layers.iter_mut().flat_map(|stack| &mut stack.layers) {
+            layer.dirty_all();
+        }
+        c.bake_free(&mut engine);
+        (snapshot(&engine), runner.dispatches() - before)
+    };
+    let (whole, _) = baked(1);
+    let (banded, split) = baked(8);
+    assert!(split > 0, "the bake was spread");
+    assert!(whole == banded, "a split bake differs from a whole one");
 }
 
 /// An opaque decorated window over grey: a free layer carrying its frame and

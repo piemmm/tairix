@@ -22,8 +22,8 @@
 ///
 /// Requiring exactly one occurrence is what makes an ordering assertion
 /// meaningful: a second copy of a pinned instruction would leave the order
-/// it is compared in ambiguous. The trap path's other source pins share it.
-pub(super) fn only(src: &str, needle: &str) -> usize {
+/// it is compared in ambiguous. The port's other source pins share it.
+pub(crate) fn only(src: &str, needle: &str) -> usize {
     let mut hits = src.match_indices(needle);
     let Some((at, _)) = hits.next() else {
         panic!("no `{needle}` in the inspected source");

@@ -256,14 +256,14 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4056 | Info  | `NTLM_SIGN_IN_VERIFIED`     | audit  |
 | 4057 | Warn  | `NTLM_SIGN_IN_REFUSED`      | audit  |
 | 4060 | Info  | `ENTROPY_RESERVE_SEEDED`    | audit  |
-| 4061 | Info  | `ENTROPY_RESERVE_UNSEEDED`  | audit  |
+| 4061 | Error | `ENTROPY_RESERVE_UNSEEDED`  | audit  |
 | 4062 | Info  | `BOOT_ID_MINTED`            | audit  |
 | 4063 | Info  | `BOOT_ID_UNAVAILABLE`       | audit  |
 | 4064 | Info  | `HASH_KEY_PUBLISHED`        | audit  |
 | 4065 | Info  | `HASH_KEY_UNAVAILABLE`      | audit  |
 | 4069 | Warn  | `LOCK_RELEASED_LATE`        | audit  |
 | 4070 | Info  | `SECONDARY_CPU_STARTED`     | audit  |
-| 4071 | Warn/Error | `SECONDARY_CPU_START_FAILED`| audit  |
+| 4071 | Error | `SECONDARY_CPU_START_FAILED`| audit  |
 | 4072 | Info  | `SECONDARY_CPU_ONLINE`      | audit  |
 | 4073 | Warn  | `IRQ_WAKE_LATE`             | audit  |
 | 4074 | Warn  | `IRQ_COMPLETION_OVERDUE`    | audit  |
@@ -328,11 +328,11 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4330 | Info  | `DRIVER_FIRMWARE_READ`      | audit  |
 | 4331 | Warn  | `DRIVER_FIRMWARE_REFUSED`   | audit  |
 
-`SECONDARY_CPU_START_FAILED` is at Warn for a CPU that did not come up — a
+`SECONDARY_CPU_START_FAILED` is recorded for a CPU that did not come up — a
 start the port refused (`cpu`, `cause`, and `status`, the port's raw
 PSCI/SBI status where its start mechanism gave one, else null) or a started
-CPU that never checked in (`no_online_ack`) — and at Error where the bring-up
-was never wired.
+CPU that never checked in (`no_online_ack`) — and once, with the `cause`
+alone, where the bring-up was never wired. The boot goes on without it.
 
 `PROCESS_SIGNAL_CROSS_PRINCIPAL` is the `signal` syscall's cross-principal
 authority decision (`plans/NEW-TASKBAR.md` T11). `signal` first tries the
@@ -1019,9 +1019,10 @@ the vertical's PASS witness on the audit channel. Driving the per-console
 `login` to authenticate `root`/`root` end to end additionally needs the
 userland heap to parse the served database (`plans/SPAWN.md` SP5b); the
 database *content* authenticating `root`/`root` is proven by
-`root_unlock_login`. The EMMC2 arm is wired into this same path; `raspi4b`
-cannot model EMMC2 (`plans/PI.md` §0.4 / P8 / B4), so it is host-tested at
-the driver level and its live bring-up is metal-gated.
+`root_unlock_login`. The EMMC2 arm is wired into this same path, which each
+Raspberry Pi image takes to its card's volumes on QEMU's model of the board
+(`docs/src/platform/aarch64.md`). That controller moves every word itself and
+stays at 3.3 V, so DMA and 1.8 V signalling are proven on metal.
 
 `DRIVER_STORE_SCANNED` reports the boot-time enumeration of the
 `/System/Drivers/` signed-driver store

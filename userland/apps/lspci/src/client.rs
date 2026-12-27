@@ -414,15 +414,15 @@ fn describe_resource(resource: &HwResource, line: &mut String) {
             }
             Err(_) => line.push_str("DMA context (malformed)"),
         },
-        Some(HwResourceKind::IrqQuiesce) => match resource.quiesce() {
-            Ok(quiesce) => {
+        Some(HwResourceKind::IrqGate) => match resource.gate() {
+            Ok(gate) => {
                 let _ = write!(
                     line,
-                    "Interrupt quiesce: 0x{:x} written at 0x{:x}",
-                    quiesce.value, quiesce.address
+                    "Interrupt gate: enables at 0x{:x}, status at 0x{:x}",
+                    gate.enables, gate.status
                 );
             }
-            Err(_) => line.push_str("interrupt quiesce (malformed)"),
+            Err(_) => line.push_str("interrupt gate (malformed)"),
         },
         None => line.push_str("resource (unknown kind)"),
     }
@@ -1041,19 +1041,19 @@ C 02  Network controller
     }
 
     #[test]
-    fn verbose_names_an_interrupt_quiesce_by_its_write() {
-        let quiesce = HwResource::irq_quiesce(tairix_abi::IrqQuiesce {
-            address: 0xFE30_0038,
-            value: 0,
+    fn verbose_names_an_interrupt_gate_by_its_registers() {
+        let gate = HwResource::irq_gate(tairix_abi::IrqGate {
+            enables: 0xFE30_0038,
+            status: 0xFE30_0030,
         });
         assert_eq!(
-            described(&quiesce),
-            "Interrupt quiesce: 0x0 written at 0xfe300038"
+            described(&gate),
+            "Interrupt gate: enables at 0xfe300038, status at 0xfe300030"
         );
-        let mut wire = quiesce.to_le_bytes();
+        let mut wire = gate.to_le_bytes();
         wire[8] = 0x3A;
         let malformed = HwResource::from_bytes(&wire).expect("the kind is known");
-        assert_eq!(described(&malformed), "interrupt quiesce (malformed)");
+        assert_eq!(described(&malformed), "interrupt gate (malformed)");
     }
 
     #[test]

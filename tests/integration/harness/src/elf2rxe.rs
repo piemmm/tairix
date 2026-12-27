@@ -622,10 +622,9 @@ mod tests {
 
     /// Read the file-backed bytes of the segment with `vaddr` out of an
     /// already-parsed `rxe` blob.
-    fn segment_bytes<'a>(rxe: &'a [u8], image: &LoadImage, vaddr: u64) -> &'a [u8] {
+    fn segment_bytes<'a>(rxe: &'a [u8], image: &LoadImage<'_>, vaddr: u64) -> &'a [u8] {
         let seg = image
             .segments()
-            .iter()
             .find(|s| s.vaddr == vaddr)
             .expect("segment present");
         let off = usize::try_from(seg.file_offset).unwrap();
@@ -639,7 +638,7 @@ mod tests {
         let image = LoadImage::parse(&rxe, &TAG).expect("valid rxe");
         assert_eq!(image.entry(), CODE_VADDR);
 
-        let segs = image.segments();
+        let segs: Vec<_> = image.segments().collect();
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].vaddr, CODE_VADDR);
         assert_eq!(segs[0].permission, RxePermission::ReadExecute);

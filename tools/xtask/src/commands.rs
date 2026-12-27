@@ -12,6 +12,7 @@ use tairix_fuzzseed::firmware::{PI_FIRMWARE_CACHE, PI_FIRMWARE_ENV};
 use tairix_itest_harness::pie::{PieArch, Profile};
 use tairix_procinfo::display::format_bytes;
 
+use self::filter::Filter;
 use crate::children::Children;
 use crate::{elapsed_line, output_or_reason, Context, Ended, LONG_BUILD_COMMAND_TIMEOUT};
 
@@ -29,15 +30,18 @@ mod driver_exits;
 mod driver_firmware;
 mod event_ids;
 mod feature_lane;
+mod filter;
 mod font_atlas;
 mod font_store;
 mod fssoak;
 mod fuzz;
+mod guest_run;
 mod help_lint;
 mod host_fonts;
 mod icons;
 mod ignore_check;
 mod image_apps;
+mod image_boot;
 mod image_drivers;
 mod json;
 mod keys;
@@ -676,12 +680,12 @@ struct TestOptions {
     /// ray-traced scenes and realms, compiled only under
     /// [`SCENE_TESTS_FEATURE`].
     run_scenes: bool,
-    /// Restrict the QEMU matrix to enrolments whose package name contains
-    /// this substring (`--only`, requires `--qemu`) — the debugging filter
-    /// for iterating on one vertical. The host `cargo test` stage is
-    /// skipped so a `--only` run exercises exactly the named guests; it is
-    /// never a substitute for the whole matrix.
-    only: Option<String>,
+    /// Restrict the QEMU matrix to enrolments whose package or binary name
+    /// contains one of these (`--only`, once for each, requires `--qemu`) —
+    /// the debugging filter for iterating on a few verticals. The host
+    /// `cargo test` stage is skipped so a `--only` run exercises exactly the
+    /// named guests; it is never a substitute for the whole matrix.
+    only: Filter,
     /// The order each host pass starts its tests in.
     order: PassOrder,
     /// Remaining arguments forwarded verbatim to `cargo test`.
@@ -744,7 +748,7 @@ fn parse_test_options(args: &[OsString]) -> Result<TestOptions, String> {
     let mut run_scenes = false;
     let mut count: Option<u32> = None;
     let mut soak_flags = soak::Flags::default();
-    let mut only: Option<String> = None;
+    let mut only = Filter::default();
     let mut order = PassOrder::Alphabetical;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
@@ -762,16 +766,7 @@ fn parse_test_options(args: &[OsString]) -> Result<TestOptions, String> {
         } else if a == "--soak" {
             soak_flags.set_mode("test", soak::Mode::Soak)?;
         } else if a == "--only" {
-            let value = iter
-                .next()
-                .ok_or_else(|| "test: `--only` requires a package substring".to_string())?;
-            let text = value
-                .to_str()
-                .ok_or_else(|| "test: `--only` value is not valid UTF-8".to_string())?;
-            if text.is_empty() {
-                return Err("test: `--only` requires a non-empty substring".to_string());
-            }
-            only = Some(text.to_string());
+            only.take("test", "--only", &mut iter)?;
         } else if a == "--count" || a == "--iterations" {
             let value = iter.next().ok_or_else(|| {
                 format!(
@@ -804,10 +799,10 @@ fn parse_test_options(args: &[OsString]) -> Result<TestOptions, String> {
     }
     // `--only` scopes the QEMU matrix, so it is meaningless without it —
     // refuse rather than silently ignore a filter the caller relied on.
-    if only.is_some() && !run_qemu {
+    if only.given() && !run_qemu {
         return Err("test: `--only` requires `--qemu`".to_string());
     }
-    if only.is_some() && run_scenes {
+    if only.given() && run_scenes {
         return Err(
             "test: `--scenes` cannot be combined with `--only`, which skips the host stage"
                 .to_string(),
@@ -880,9 +875,7 @@ fn run_test(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     // a `--only` run is never a substitute for the full matrix). The firmware
     // its tests read is staged first, so a run that cannot stage it fails
     // before building anything.
-    let firmware = opts
-        .only
-        .is_none()
+    let firmware = (!opts.only.given())
         .then(|| test_firmware(ctx))
         .transpose()?;
 
@@ -893,7 +886,7 @@ fn run_test(ctx: &Context, args: &[OsString]) -> Result<(), String> {
         build_host(ctx, &opts, firmware)?;
     }
     if opts.run_qemu {
-        qemu_tests::build_all(ctx, opts.only.as_deref())?;
+        qemu_tests::build_all(ctx, &opts.only)?;
     }
     // `--wasm` runs the wasm32 verticals, two of them in a headless browser;
     // `ci` passes it, and the harnesses need node and the puppeteer
@@ -915,7 +908,7 @@ fn run_test(ctx: &Context, args: &[OsString]) -> Result<(), String> {
             }
         }
         if opts.run_qemu {
-            qemu_tests::run_once(ctx, opts.only.as_deref())?;
+            qemu_tests::run_once(ctx, &opts.only)?;
         }
         if opts.run_wasm {
             wasm_tests::run_once(ctx)?;
@@ -1582,10 +1575,19 @@ fn stage(
     label: &str,
     run: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    timed(children, &format!("stage: {label}"), run)
+}
+
+/// Do `run`, and report how it ended and what it took as `label`'s.
+fn timed(
+    children: &Children,
+    label: &str,
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let started = Instant::now();
     let outcome = run();
     crate::note(&elapsed_line(
-        &format!("stage: {label}"),
+        label,
         Ended::of(outcome.is_ok(), children),
         started.elapsed(),
     ));
@@ -1843,7 +1845,7 @@ fn run_ci_long(ctx: &Context, args: &[OsString]) -> Result<(), String> {
                 // firmware the host tests read staged, once, so the repeated
                 // runs re-execute rather than rebuild.
                 let firmware = test_firmware(ctx)?;
-                qemu_tests::build_all(ctx, None)?;
+                qemu_tests::build_all(ctx, &Filter::default())?;
                 wasm_tests::prepare(ctx)?;
                 ci_long::flake_hunt(
                     ci_long::all_units(ctx, ci_long::REPS, &firmware)?,
@@ -1856,23 +1858,22 @@ fn run_ci_long(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-/// Build every delivered image profile as part of the `ci` gate. The image
-/// platform set follows PLAN.md Stage 8: `aarch64-rpi` is the only platform
-/// delivered so far; new platforms join this gate as they land.
+/// Build every delivered image profile as part of the `ci` gate, and boot each
+/// as it was written. The image platform set follows PLAN.md Stage 8:
+/// `aarch64-rpi` is the only platform delivered so far; new platforms join this
+/// gate as they land.
 fn run_image_gate(ctx: &Context) -> Result<(), String> {
-    for profile in ["debug", "installer"] {
-        noteln!("xtask: [ci] image aarch64-rpi profile {profile}");
-        run_image(
-            ctx,
-            &[
-                OsString::from("--target"),
-                OsString::from("aarch64-rpi"),
-                OsString::from("--profile"),
-                OsString::from(profile),
-            ],
-        )?;
+    for profile in tairix_mkimage::ImageProfile::ALL {
+        noteln!("xtask: [ci] image aarch64-rpi profile {}", profile.label());
+        run_image(ctx, &gate_image_args(profile))?;
     }
     Ok(())
+}
+
+/// The `image` arguments the gate builds and boots `profile` with.
+fn gate_image_args(profile: tairix_mkimage::ImageProfile) -> [OsString; 5] {
+    let label = profile.label();
+    ["--target", "aarch64-rpi", "--profile", label, "--boot"].map(OsString::from)
 }
 
 /// run `lib/crypto`'s unit tests under the release profile so the
@@ -2015,6 +2016,8 @@ struct ImageArgs {
     firmware_dir: Option<PathBuf>,
     kind: tairix_mkimage::ImageKind,
     out: Option<PathBuf>,
+    /// Boot what was built, on the emulated board (`--boot`).
+    boot: bool,
 }
 
 /// Parse `image` arguments: `--target <name>` (required; only
@@ -2024,13 +2027,16 @@ struct ImageArgs {
 /// (default `debug` — the development image seeds the test `root` account;
 /// the installer image seeds none), `--encrypt-root` (a debug image's only:
 /// its root encrypted under `tairix_mkimage::DEBUG_PASSPHRASE`, the root
-/// otherwise plaintext), `--out <path>`, and `--headless`.
+/// otherwise plaintext), `--out <path>`, `--boot` (boot the card on the
+/// emulated board once it is written; not an encrypted root's, whose boot
+/// waits for its passphrase), and `--headless`.
 fn parse_image_args(args: &[OsString]) -> Result<ImageArgs, String> {
     let mut target: Option<String> = None;
     let mut firmware_dir: Option<PathBuf> = None;
     let mut profile: Option<tairix_mkimage::ImageProfile> = None;
     let mut root = tairix_mkimage::VolumeProtection::Plaintext;
     let mut out: Option<PathBuf> = None;
+    let mut boot = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let Some(flag) = flag.to_str() else {
@@ -2064,6 +2070,7 @@ fn parse_image_args(args: &[OsString]) -> Result<ImageArgs, String> {
                 ));
             }
             "--encrypt-root" => root = tairix_mkimage::VolumeProtection::Encrypted,
+            "--boot" => boot = true,
             // The image carries the kernel and the root skeleton only; the
             // desktop ships as installable userland later, so the headless
             // image is byte-identical today. Accepted so the headless
@@ -2084,10 +2091,14 @@ fn parse_image_args(args: &[OsString]) -> Result<ImageArgs, String> {
     let profile = profile.unwrap_or(tairix_mkimage::ImageProfile::Debug);
     let kind = tairix_mkimage::ImageKind::new(profile, root)
         .map_err(|refused| format!("image: --encrypt-root: {refused}"))?;
+    if boot && root == tairix_mkimage::VolumeProtection::Encrypted {
+        return Err("image: --boot cannot type an encrypted root's passphrase".to_string());
+    }
     Ok(ImageArgs {
         firmware_dir,
         kind,
         out,
+        boot,
     })
 }
 
@@ -2181,6 +2192,14 @@ pub(crate) const fn cargo_profile(profile: tairix_mkimage::ImageProfile) -> Prof
     }
 }
 
+/// Where the kernel an image of `profile` carries is built.
+fn kernel_elf(ctx: &Context, profile: tairix_mkimage::ImageProfile) -> PathBuf {
+    ctx.target_dir()
+        .join("aarch64-unknown-none")
+        .join(cargo_profile(profile).dir())
+        .join(KERNEL_PACKAGE)
+}
+
 /// The kernel features that make up the debug image's diagnostics: the
 /// lockup-watchdog aids (`watchdog-diagnostics`, `plans/WATCHDOG.md`).
 pub(crate) const KERNEL_DIAGNOSTICS_FEATURES: &str = "watchdog-diagnostics";
@@ -2215,7 +2234,13 @@ fn kernel_diag_feature_args(profile: tairix_mkimage::ImageProfile) -> &'static [
 
 fn run_image(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     let parsed = parse_image_args(args)?;
-    build_platform_image(ctx, parsed).map(|_| ())
+    let elf = parsed.boot.then(|| kernel_elf(ctx, parsed.kind.profile()));
+    let image = build_platform_image(ctx, parsed)?;
+    let Some(elf) = elf else { return Ok(()) };
+    let label = format!("image: boot {}", image.display());
+    timed(&ctx.children, &label, || {
+        image_boot::boot(ctx, &image, elf, &label)
+    })
 }
 
 /// The files of the image's driver store, each at its path below the
@@ -2503,6 +2528,7 @@ fn build_platform_image(ctx: &Context, args: ImageArgs) -> Result<PathBuf, Strin
         firmware_dir,
         kind,
         out,
+        boot: _,
     } = args;
     let profile = kind.profile();
 
@@ -2537,11 +2563,7 @@ fn build_platform_image(ctx: &Context, args: ImageArgs) -> Result<PathBuf, Strin
     // 2. Resolve the pinned firmware inputs, then assemble the image.
     let (_, firmware) = staged_pi_firmware(ctx, firmware_dir, FirmwareFor::Image)?;
 
-    let kernel_path = ctx
-        .target_dir()
-        .join("aarch64-unknown-none")
-        .join(kernel_profile_dir)
-        .join("tairix-kernel");
+    let kernel_path = kernel_elf(ctx, profile);
     let kernel_elf = std::fs::read(&kernel_path).map_err(|e| {
         format!(
             "image: cannot read kernel ELF {}: {e}",
@@ -2702,10 +2724,7 @@ fn build_virt_run_kernel(
         cmd,
         LONG_BUILD_COMMAND_TIMEOUT,
     )?;
-    let elf_path = target_dir
-        .join("aarch64-unknown-none")
-        .join(kernel_profile_dir)
-        .join("tairix-kernel");
+    let elf_path = kernel_elf(ctx, profile);
     let elf = std::fs::read(&elf_path).map_err(|e| {
         format!(
             "run: cannot read virt kernel ELF {}: {e}",
@@ -2839,11 +2858,12 @@ fn relative(base: &Path, path: &Path) -> String {
 mod tests {
     use super::{
         cargo_profile, cargo_subcommand_available, ci_long_plan, dir_size, driver_firmware,
-        host_build_command, host_clippy, host_command, host_order_args, host_pass, image_drivers,
-        kernel_diag_feature_args, libtest, parse_image_args, parse_run_args, parse_test_options,
-        run_session_spec, CiStage, Command, HostLane, HostRun, HostStep, LongStep, PassOrder, Path,
-        RunBudget, RunMachine, CI_STAGES, CI_TEST_ARGS, DEFAULT_RUN_CPUS, DOCS_RUSTDOCFLAGS,
-        PI_FIRMWARE_ENV, PLATFORM_IMAGE_DRIVER_STORE, STATIC_GATES,
+        gate_image_args, host_build_command, host_clippy, host_command, host_order_args, host_pass,
+        image_drivers, kernel_diag_feature_args, libtest, parse_image_args, parse_run_args,
+        parse_test_options, run_session_spec, CiStage, Command, Filter, HostLane, HostRun,
+        HostStep, LongStep, PassOrder, Path, RunBudget, RunMachine, CI_STAGES, CI_TEST_ARGS,
+        DEFAULT_RUN_CPUS, DOCS_RUSTDOCFLAGS, PI_FIRMWARE_ENV, PLATFORM_IMAGE_DRIVER_STORE,
+        STATIC_GATES,
     };
     use crate::commands::soak::{Budget, NIGHTLY};
     use crate::Context;
@@ -2854,6 +2874,24 @@ mod tests {
     fn image_args(args: &[&str]) -> Result<tairix_mkimage::ImageKind, String> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         parse_image_args(&args).map(|parsed| parsed.kind)
+    }
+
+    /// The gate builds each profile and boots it, and nothing else boots one
+    /// unasked. Regression: every profile was built and none was run, so an
+    /// installer image that stopped on its first boot passed.
+    #[test]
+    fn the_gate_boots_each_image_it_builds() {
+        for profile in tairix_mkimage::ImageProfile::ALL {
+            let parsed = parse_image_args(&gate_image_args(profile)).expect("parses");
+            assert!(parsed.boot, "{profile:?}");
+            assert_eq!(parsed.kind.profile(), profile);
+            assert!(parsed.out.is_none(), "{profile:?} is the image shipped");
+        }
+        let plain = ["--target", "aarch64-rpi"].map(OsString::from);
+        assert!(!parse_image_args(&plain).expect("parses").boot);
+        let args = ["--boot", "--encrypt-root"].map(OsString::from);
+        let refused = parse_image_args(&[&plain[..], &args].concat()).err();
+        assert!(refused.is_some_and(|why| why.contains("passphrase")));
     }
 
     #[test]
@@ -3520,6 +3558,20 @@ mod tests {
         let err = parse_test_options(&argv(&["--qemu", "--only", "audio", "--scenes"]))
             .expect_err("conflict rejected");
         assert!(err.contains("`--scenes`"), "unexpected error: {err}");
+    }
+
+    /// Regression: a second `--only` replaced the first, so a run asked for
+    /// both ran one and passed.
+    #[test]
+    fn each_only_adds_to_the_guests_a_run_names() {
+        let opts = parse_test_options(&argv(&["--qemu", "--only", "sched", "--only", "heap"]))
+            .expect("parse");
+        assert_eq!(opts.only, Filter::of(&["sched", "heap"]));
+        assert!(!parse_test_options(&argv(&["--qemu"]))
+            .expect("parse")
+            .only
+            .given());
+        assert!(parse_test_options(&argv(&["--only", "sched"])).is_err());
     }
 
     /// `ci` runs every host lane but the scene tier, which `--scenes` adds.

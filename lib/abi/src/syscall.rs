@@ -3637,13 +3637,15 @@ impl SyscallNumber {
     /// Returns the records written, `0` where no break is pending, or
     /// [`Errno::BufferTooSmall`] where `out` holds no record.
     pub const FS_LEASE_BREAKS: Self = Self(187);
-    /// Arm an IRQ binding for its line's next fire, without waiting.
+    /// Let an IRQ binding's line go without waiting.
     ///
     /// Arguments: `handle: IrqHandle`. A driver that has serviced its device
     /// says so without parking, so a line it shares delivers another device's
-    /// interrupt while it goes on working; a fire it has not taken stays for
-    /// its next wait. Returns `0`, or [`crate::Errno::NotFound`] for a handle
-    /// not the caller's. Requires [`crate::CapabilityId::IRQ_BIND`].
+    /// interrupt while it goes on working. On a line signalling by level that
+    /// answers every fire so far, taken by a wait or not; an edge or a message
+    /// not yet taken stays for the next wait. Returns `0`, or
+    /// [`crate::Errno::NotFound`] for a handle not the caller's. Requires
+    /// [`crate::CapabilityId::IRQ_BIND`].
     pub const IRQ_REARM: Self = Self(188);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.

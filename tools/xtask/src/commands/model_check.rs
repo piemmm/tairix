@@ -36,6 +36,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 
+use super::filter::Filter;
+
 /// The result of exhaustively checking one model: how much of the abstract
 /// state space was proven invariant-respecting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -745,8 +747,9 @@ pub const MODELS: &[NamedModel] = &[
 /// Parsed `model-check` invocation.
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Options {
-    /// Optional model filter (`--target <name>`); checks all when `None`.
-    pub only: Option<String>,
+    /// The models named (`--target <name>`, once for each); checks all where
+    /// none is.
+    pub only: Filter,
     /// `--list`: print the registry and exit without checking anything.
     pub list: bool,
 }
@@ -761,19 +764,11 @@ pub fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--list") => opts.list = true,
-            Some("--target") => {
-                let name = iter
-                    .next()
-                    .ok_or_else(|| "model-check: `--target` requires a model name".to_string())?;
-                let name = name.to_str().ok_or_else(|| {
-                    "model-check: `--target` value is not valid UTF-8".to_string()
-                })?;
-                opts.only = Some(name.to_string());
-            }
+            Some(flag @ "--target") => opts.only.take("model-check", flag, &mut iter)?,
             _ => {
                 return Err(format!(
                     "model-check: unexpected argument {}; usage: \
-                     cargo xtask model-check [--target NAME] [--list]",
+                     cargo xtask model-check [--target NAME]... [--list]",
                     arg.display()
                 ));
             }
@@ -786,17 +781,9 @@ pub fn parse(args: &[std::ffi::OsString]) -> Result<Options, String> {
 ///
 /// # Errors
 /// Returns an error if `--target` names a model that is not registered.
-pub fn selected(opts: &Options) -> Result<Vec<NamedModel>, String> {
-    let Some(name) = opts.only.as_deref() else {
-        return Ok(MODELS.to_vec());
-    };
-    match MODELS.iter().find(|m| m.name == name) {
-        Some(m) => Ok(vec![*m]),
-        None => Err(format!(
-            "model-check: unknown model `{name}`; known models: {}",
-            MODELS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ")
-        )),
-    }
+pub fn selected(opts: &Options) -> Result<Vec<&'static NamedModel>, String> {
+    opts.only
+        .named("model-check", "--target", MODELS, |m| m.name)
 }
 
 /// Run the selected models, failing closed on the first counterexample.
@@ -812,7 +799,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
         return Ok(());
     }
 
-    for m in &selected(opts)? {
+    for m in selected(opts)? {
         match (m.run)() {
             Ok(report) => {
                 noteln!(
@@ -947,7 +934,7 @@ mod tests {
     #[test]
     fn parse_defaults_to_all_models() {
         let opts = parse(&argv(&[])).expect("empty args parse");
-        assert!(opts.only.is_none());
+        assert!(!opts.only.given());
         assert!(!opts.list);
         assert_eq!(selected(&opts).expect("all").len(), MODELS.len());
     }

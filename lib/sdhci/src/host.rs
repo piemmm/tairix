@@ -151,8 +151,8 @@ pub trait SdhciHost: RegisterBlock {
     /// No request is outstanding and the controller's interrupt sources are
     /// off, so the line it may share holds up no other device's interrupt
     /// until [`Self::active`]. A host whose binding is a driver's keeps this
-    /// no-op: the kernel re-arms a driver's binding as it parks, and bounds
-    /// how long it holds a line it shares.
+    /// no-op: the kernel holds a line a driver shares with it only while the
+    /// driver's own controller is raising it.
     fn idle(&mut self) {}
 
     /// A request is about to start, before the interrupt sources go back on:

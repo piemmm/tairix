@@ -25,10 +25,19 @@
 //!
 //! The kernel reports its result through ARM semihosting (`SYS_EXIT`), whose
 //! subcode is QEMU's exit status: see [`crate::Outcome::from_qemu_status`].
+//!
+//! # The Raspberry Pi 4
+//!
+//! A run may boot the Raspberry Pi 4's own model instead ([`RaspberryPi4`]),
+//! with the kernel and the card an image build wrote for it: those report
+//! nothing, so such a run ends on what the guest prints
+//! ([`Spec::success_witness`]).
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use tairix_fdt::Fdt;
 
 use crate::{
     net_device_arg, netdev_arg, rtc_base_args, Board, DmaTranslation, InterruptControllers,
@@ -96,6 +105,76 @@ pub const fn cpu(board: Board) -> &'static str {
     }
 }
 
+/// What a Raspberry Pi 4 boots from beside its kernel.
+///
+/// QEMU's model has the board's processors, interrupt controller, serial line,
+/// firmware mailbox and framebuffer, and the SD host it boots from; it lacks
+/// the PCIe bridge, and the USB behind it, the network interface, the display
+/// engine, the GPU and the radio.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RaspberryPi4 {
+    /// The device tree its firmware hands the kernel, as [`with_seed`] leaves
+    /// the pinned one.
+    pub tree: PathBuf,
+    /// The SD card, which the guest writes to: a power of two of bytes, and
+    /// [`SMALLEST_BLOCK_CARD`] at least for one addressed by the block, as every
+    /// card in use is.
+    pub card: PathBuf,
+    /// The ELF the kernel was flattened from, which a failed run's report names
+    /// its addresses from.
+    pub elf: PathBuf,
+}
+
+/// The model's CPU count, which it does not vary.
+pub const RASPBERRY_PI_4_CPUS: u32 = 4;
+
+/// The smallest card QEMU presents as addressed by the block.
+pub const SMALLEST_BLOCK_CARD: u64 = 4 << 30;
+
+/// The bus of the SD host the Pi 4 boots from. QEMU puts the board's own card
+/// on the bus its two older hosts share, and a device named by its type is the
+/// one made last: this host, of the two generic ones.
+const BOOT_SD_BUS: &str = "/generic-sdhci/sd-bus";
+
+/// `tree` as the Raspberry Pi firmware hands it over: with `seed` for the
+/// kernel's random reserve, without which a guest's boot rests on whether its
+/// timing happens to vary.
+///
+/// # Errors
+///
+/// Why the tree could not be read or written.
+pub fn with_seed(tree: &[u8], seed: &[u8]) -> Result<Vec<u8>, String> {
+    Fdt::new(tree)
+        .map_err(|e| format!("the device tree: {e:?}"))?
+        .nodes()
+        .filter_map(Result::ok)
+        .find(|node| node.depth() == 1 && node.name() == b"chosen")
+        .ok_or("the device tree has no /chosen")?
+        .with_property("rng-seed", seed)
+        .map_err(|e| format!("the device tree's seed: {e:?}"))
+}
+
+/// The argv that boots `kernel`, a flat image with the arm64 header, on the
+/// Raspberry Pi 4 `board`: QEMU enters it at EL2 with the tree in `x0`, and
+/// holds the other CPUs at the release addresses the tree names, as the
+/// firmware does.
+fn raspberry_pi_4_argv(kernel: &Path, board: &RaspberryPi4) -> Vec<OsString> {
+    let mut card = OsString::from("if=none,format=raw,id=card,file=");
+    card.push(&board.card);
+    let mut argv: Vec<OsString> = ["-M", "raspi4b", "-no-reboot", "-display", "none"]
+        .map(OsString::from)
+        .to_vec();
+    argv.extend(["-serial".into(), "stdio".into()]);
+    argv.extend(["-kernel".into(), kernel.into()]);
+    argv.extend(["-dtb".into(), board.tree.as_os_str().to_owned()]);
+    argv.extend(["-drive".into(), card]);
+    argv.extend([
+        "-device".into(),
+        format!("sd-card,drive=card,bus={BOOT_SD_BUS}").into(),
+    ]);
+    argv
+}
+
 /// Push the aarch64 QEMU argv onto `cmd`.
 ///
 /// Emits the canonical `virt`-board invocation: `-M virt`,
@@ -116,6 +195,9 @@ pub(crate) fn push_argv(cmd: &mut Command, spec: &Spec, kernel: &Path) {
 /// Splitting the pure builder out keeps the argv-assembly contract
 /// unit-testable without spawning QEMU.
 fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
+    if let Some(board) = &spec.raspberry_pi_4 {
+        return raspberry_pi_4_argv(kernel, board);
+    }
     let mut argv: Vec<OsString> = Vec::with_capacity(18 + spec.extra_args.len() * 2);
     argv.push("-M".into());
     argv.push(machine(spec.board()).into());
@@ -230,9 +312,7 @@ fn build_argv(spec: &Spec, kernel: &Path) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arch, AttachedDevices, SoundCard};
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use crate::SoundCard;
 
     /// A run and the tree it dumps resolve the model through one rule: the
     /// default offers PAN, and a board naming the baseline boots on it.
@@ -256,39 +336,67 @@ mod tests {
     }
 
     fn fixture_spec(cpus: u32) -> Spec {
-        Spec {
-            arch: Arch::Aarch64,
-            kernel: PathBuf::from("/tmp/k.elf"),
-            cpus,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: crate::x86_64::Topology::Dense,
-            block_devices: Vec::new(),
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: crate::DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: crate::InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
-        }
+        Spec::for_aarch64_kernel("/tmp/k.elf").with_cpus(cpus)
+    }
+
+    /// The Pi 4 boots the kernel and the tree it is given, the card in the
+    /// slot it boots from, on the model's own processors and with nothing of
+    /// the `virt` board's.
+    #[test]
+    fn a_raspberry_pi_4_boots_its_kernel_with_its_tree_and_card() {
+        let board = RaspberryPi4 {
+            tree: "/tmp/pi.dtb".into(),
+            card: "/tmp/card.img".into(),
+            elf: "/tmp/kernel.elf".into(),
+        };
+        let spec = Spec::for_raspberry_pi_4("/tmp/kernel8.img", board);
+        assert_eq!(spec.cpus, 4);
+        assert_eq!(spec.symbols(), Path::new("/tmp/kernel.elf"));
+        assert_eq!(
+            render(&build_argv(&spec, &spec.kernel)),
+            [
+                "-M",
+                "raspi4b",
+                "-no-reboot",
+                "-display",
+                "none",
+                "-serial",
+                "stdio",
+                "-kernel",
+                "/tmp/kernel8.img",
+                "-dtb",
+                "/tmp/pi.dtb",
+                "-drive",
+                "if=none,format=raw,id=card,file=/tmp/card.img",
+                "-device",
+                "sd-card,drive=card,bus=/generic-sdhci/sd-bus",
+            ]
+        );
+    }
+
+    /// The seed is where the kernel looks for one, in a tree that is otherwise
+    /// the board's, and a tree with nowhere to put it is refused.
+    #[test]
+    fn the_firmwares_seed_is_added_to_the_tree_it_hands_over() {
+        let mut tree = tairix_fdt::write::FdtWriter::new();
+        tree.begin_node("");
+        tree.prop_str("model", "a board");
+        tree.begin_node("chosen");
+        tree.prop_str("bootargs", "");
+        tree.end_node();
+        tree.end_node();
+        let given = tree.finish().expect("well formed");
+        let handed = with_seed(&given, &[7; 32]).expect("a place for it");
+        let handed = Fdt::new(&handed).expect("a tree");
+        assert_eq!(handed.chosen_rng_seed(), Some(&[7u8; 32][..]));
+        assert_eq!(handed.property(&[], b"model"), Some(&b"a board\0"[..]));
+        assert_eq!(handed.property(&[b"chosen"], b"bootargs"), Some(&b"\0"[..]));
+
+        let mut bare = tairix_fdt::write::FdtWriter::new();
+        bare.begin_node("");
+        bare.end_node();
+        assert!(with_seed(&bare.finish().expect("well formed"), &[7; 32]).is_err());
+        assert!(with_seed(b"no tree", &[7; 32]).is_err());
     }
 
     fn render(argv: &[OsString]) -> Vec<String> {

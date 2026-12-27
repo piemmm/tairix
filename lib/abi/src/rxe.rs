@@ -479,21 +479,13 @@ impl NeededLibrary {
         if bytes.len() < Self::WIRE_LEN {
             return Err(RxeError::BufferTooSmall);
         }
-        let len = bytes[0];
-        let n = usize::from(len);
-        if n == 0 || n > LIBREF_MAX {
-            return Err(RxeError::BadNeededLibrary);
-        }
+        reference_in(bytes)?;
         let mut data = [0u8; LIBREF_MAX];
         data.copy_from_slice(&bytes[1..=LIBREF_MAX]);
-        if data[n..].iter().any(|&b| b != 0) {
-            return Err(RxeError::BadNeededLibrary);
-        }
-        let name = &data[..n];
-        if name.contains(&0) || core::str::from_utf8(name).is_err() {
-            return Err(RxeError::BadNeededLibrary);
-        }
-        Ok(Self { len, bytes: data })
+        Ok(Self {
+            len: bytes[0],
+            bytes: data,
+        })
     }
 
     /// The shared-library reference path this record carries.
@@ -503,38 +495,35 @@ impl NeededLibrary {
     }
 }
 
+/// The reference a [`NeededLibrary`] record of [`NeededLibrary::WIRE_LEN`]
+/// bytes carries, validated as [`NeededLibrary::decode`] says.
+fn reference_in(record: &[u8]) -> Result<&str, RxeError> {
+    let n = usize::from(record[0]);
+    if n == 0 || n > LIBREF_MAX {
+        return Err(RxeError::BadNeededLibrary);
+    }
+    let (name, padding) = record[1..=LIBREF_MAX].split_at(n);
+    if padding.iter().any(|&b| b != 0) || name.contains(&0) {
+        return Err(RxeError::BadNeededLibrary);
+    }
+    core::str::from_utf8(name).map_err(|_| RxeError::BadNeededLibrary)
+}
+
 /// A fully validated `rxe` load image: entry point plus an ordered,
 /// non-overlapping, W^X-clean, page-aligned segment table.
 ///
 /// The only constructor is [`LoadImage::parse`]; holding a `LoadImage` is
-/// proof that the load-time invariants hold.
+/// proof that the load-time invariants hold. It is a view of the bytes it was
+/// parsed from, whose tables would be kilobytes in every frame that held a
+/// copy, on kernel stacks among them.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct LoadImage {
+pub struct LoadImage<'a> {
     entry: u64,
-    segment_count: usize,
-    segments: [Segment; LOAD_MAX_SEGMENTS],
-    needed_count: usize,
-    needed: [NeededLibrary; LOAD_MAX_NEEDED],
+    segments: &'a [[u8; Segment::WIRE_LEN]],
+    needed: &'a [[u8; NeededLibrary::WIRE_LEN]],
 }
 
-/// Zero-extent placeholder used to initialise the fixed-capacity segment
-/// array before [`LoadImage::parse`] overwrites the live entries.
-const SEGMENT_PLACEHOLDER: Segment = Segment {
-    vaddr: 0,
-    file_offset: 0,
-    file_size: 0,
-    mem_size: 0,
-    permission: RxePermission::ReadOnly,
-};
-
-/// Zero-length placeholder used to initialise the fixed-capacity needed-library
-/// array before [`LoadImage::parse`] overwrites the live entries.
-const NEEDED_PLACEHOLDER: NeededLibrary = NeededLibrary {
-    len: 0,
-    bytes: [0u8; LIBREF_MAX],
-};
-
-impl LoadImage {
+impl<'a> LoadImage<'a> {
     /// Parse and validate a load image, enforcing every invariant.
     ///
     /// `expected_cfi_tag` is the kernel's compiled-in syscall-interface
@@ -550,7 +539,7 @@ impl LoadImage {
     /// [`RxeError::BadEntryPoint`] if [`LoadHeader::entry`] is not inside an
     /// executable segment.
     pub fn parse(
-        bytes: &[u8],
+        bytes: &'a [u8],
         expected_cfi_tag: &[u8; SYSCALL_TABLE_HASH_LEN],
     ) -> Result<Self, RxeError> {
         let (header, image) = Self::parse_validated(bytes)?;
@@ -573,14 +562,14 @@ impl LoadImage {
     ///
     /// The same [`RxeError`] set as [`LoadImage::parse`], except
     /// [`RxeError::InterfaceHashMismatch`], which only `parse` can return.
-    pub fn parse_for_inspection(bytes: &[u8]) -> Result<Self, RxeError> {
+    pub fn parse_for_inspection(bytes: &'a [u8]) -> Result<Self, RxeError> {
         Self::parse_validated(bytes).map(|(_, image)| image)
     }
 
     /// Shared structural validator behind [`LoadImage::parse`] and
     /// [`LoadImage::parse_for_inspection`]: every load-time invariant except
     /// the CFI-tag comparison, which only the load path can perform.
-    fn parse_validated(bytes: &[u8]) -> Result<(LoadHeader, Self), RxeError> {
+    fn parse_validated(bytes: &'a [u8]) -> Result<(LoadHeader, Self), RxeError> {
         let header = LoadHeader::from_bytes(bytes)?;
         if header.magic != LOAD_MAGIC {
             return Err(RxeError::BadMagic);
@@ -602,54 +591,28 @@ impl LoadImage {
         if count > LOAD_MAX_SEGMENTS {
             return Err(RxeError::TooManySegments);
         }
-        let table = LoadHeader::WIRE_LEN
-            .checked_add(
-                count
-                    .checked_mul(Segment::WIRE_LEN)
-                    .ok_or(RxeError::TooManySegments)?,
-            )
-            .ok_or(RxeError::TooManySegments)?;
-        if bytes.len() < table {
-            return Err(RxeError::BufferTooSmall);
-        }
-
-        let mut segments = [SEGMENT_PLACEHOLDER; LOAD_MAX_SEGMENTS];
+        let (segments, rest) = records(&bytes[LoadHeader::WIRE_LEN..], count)?;
         let mut prev_end = 0u64;
-        for (i, slot) in segments[..count].iter_mut().enumerate() {
-            let offset = LoadHeader::WIRE_LEN + i * Segment::WIRE_LEN;
-            let segment = Segment::decode(&bytes[offset..offset + Segment::WIRE_LEN])?;
+        for record in segments {
+            let segment = Segment::decode(record)?;
             if segment.vaddr < prev_end {
                 return Err(RxeError::SegmentOverlap);
             }
             prev_end = segment.end()?;
-            *slot = segment;
         }
 
         let needed_count = usize::from(header.needed_count);
         if needed_count > LOAD_MAX_NEEDED {
             return Err(RxeError::TooManyNeeded);
         }
-        let needed_table_end = table
-            .checked_add(
-                needed_count
-                    .checked_mul(NeededLibrary::WIRE_LEN)
-                    .ok_or(RxeError::TooManyNeeded)?,
-            )
-            .ok_or(RxeError::TooManyNeeded)?;
-        if bytes.len() < needed_table_end {
-            return Err(RxeError::BufferTooSmall);
-        }
-        let mut needed = [NEEDED_PLACEHOLDER; LOAD_MAX_NEEDED];
-        for (i, slot) in needed[..needed_count].iter_mut().enumerate() {
-            let offset = table + i * NeededLibrary::WIRE_LEN;
-            *slot = NeededLibrary::decode(&bytes[offset..offset + NeededLibrary::WIRE_LEN])?;
+        let (needed, _) = records(rest, needed_count)?;
+        for record in needed {
+            reference_in(record)?;
         }
 
         let image = Self {
             entry: header.entry,
-            segment_count: count,
             segments,
-            needed_count,
             needed,
         };
         if !image.entry_is_executable() {
@@ -664,10 +627,12 @@ impl LoadImage {
         self.entry
     }
 
-    /// The validated segment table.
-    #[must_use]
-    pub fn segments(&self) -> &[Segment] {
-        &self.segments[..self.segment_count]
+    /// The validated segment table, in ascending address order.
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + Clone + 'a {
+        // Validated when these same bytes were parsed, so none is left out.
+        self.segments
+            .iter()
+            .map_while(|record| Segment::decode(record).ok())
     }
 
     /// The shared-library references this image declares it needs, in
@@ -677,10 +642,11 @@ impl LoadImage {
     /// policy (the requesting bundle's own `Libraries/` or
     /// [`crate::SYSTEM_LIBRARIES_DIR`]); the kernel only validates and carries
     /// them here.
-    pub fn needed_libraries(&self) -> impl Iterator<Item = &str> {
-        self.needed[..self.needed_count]
+    pub fn needed_libraries(&self) -> impl Iterator<Item = &'a str> + Clone + 'a {
+        // Validated when these same bytes were parsed, so none is left out.
+        self.needed
             .iter()
-            .map(NeededLibrary::reference)
+            .map_while(|record| reference_in(record).ok())
     }
 
     /// Entry point after applying a KASLR `bias`.
@@ -696,12 +662,21 @@ impl LoadImage {
     }
 
     fn entry_is_executable(&self) -> bool {
-        self.segments().iter().any(|s| {
+        self.segments().any(|s| {
             s.permission.is_executable()
                 && self.entry >= s.vaddr
                 && self.entry < s.vaddr.saturating_add(s.mem_size)
         })
     }
+}
+
+/// The first `count` records of `bytes`, each `N` bytes, and what follows them.
+fn records<const N: usize>(bytes: &[u8], count: usize) -> Result<(&[[u8; N]], &[u8]), RxeError> {
+    let end = count.checked_mul(N).ok_or(RxeError::BufferTooSmall)?;
+    let (table, rest) = bytes
+        .split_at_checked(end)
+        .ok_or(RxeError::BufferTooSmall)?;
+    Ok((table.as_chunks().0, rest))
 }
 
 /// Derive a page-aligned KASLR load bias from a per-boot entropy seed.
@@ -874,12 +849,14 @@ mod tests {
 
     #[test]
     fn parses_a_valid_image() {
-        let image = LoadImage::parse(&valid_image(), &TAG).expect("valid");
+        let bytes = valid_image();
+        let image = LoadImage::parse(&bytes, &TAG).expect("valid");
         assert_eq!(image.entry(), 0x1000);
-        let segs = image.segments();
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].permission, RxePermission::ReadExecute);
-        assert_eq!(segs[1].permission, RxePermission::ReadWrite);
+        let permissions: Vec<_> = image.segments().map(|s| s.permission).collect();
+        assert_eq!(
+            permissions,
+            [RxePermission::ReadExecute, RxePermission::ReadWrite]
+        );
     }
 
     #[test]
@@ -1101,7 +1078,8 @@ mod tests {
 
     #[test]
     fn parses_image_without_needed_libraries() {
-        let image = LoadImage::parse(&valid_image(), &TAG).expect("valid");
+        let bytes = valid_image();
+        let image = LoadImage::parse(&bytes, &TAG).expect("valid");
         assert_eq!(image.needed_libraries().count(), 0);
     }
 
@@ -1228,19 +1206,27 @@ mod tests {
 
     #[test]
     fn relocation_offsets_every_segment_and_entry() {
-        let image = LoadImage::parse(&valid_image(), &TAG).expect("valid");
+        let bytes = valid_image();
+        let image = LoadImage::parse(&bytes, &TAG).expect("valid");
         let bias = 0x10_0000;
         assert_eq!(image.relocated_entry(bias), Ok(0x1000 + bias));
-        assert_eq!(image.segments()[0].relocated_vaddr(bias), Ok(0x1000 + bias));
-        assert_eq!(image.segments()[1].relocated_vaddr(bias), Ok(0x2000 + bias));
+        let placed: Vec<_> = image
+            .segments()
+            .map(|segment| segment.relocated_vaddr(bias))
+            .collect();
+        assert_eq!(placed, [Ok(0x1000 + bias), Ok(0x2000 + bias)]);
     }
 
     #[test]
     fn relocation_detects_overflow() {
-        let image = LoadImage::parse(&valid_image(), &TAG).expect("valid");
+        let bytes = valid_image();
+        let image = LoadImage::parse(&bytes, &TAG).expect("valid");
         assert_eq!(
-            image.segments()[0].relocated_vaddr(u64::MAX),
-            Err(RxeError::AddressOverflow)
+            image
+                .segments()
+                .next()
+                .map(|segment| segment.relocated_vaddr(u64::MAX)),
+            Some(Err(RxeError::AddressOverflow))
         );
         assert_eq!(
             image.relocated_entry(u64::MAX),

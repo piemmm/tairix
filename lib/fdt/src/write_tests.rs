@@ -132,3 +132,77 @@ fn a_name_or_string_holding_a_nul_or_an_empty_property_name_is_refused() {
         assert_eq!(tree.finish(), Err(FdtWriteError::BadName));
     }
 }
+
+/// Each node's name and depth with its properties, in document order.
+type Contents = Vec<(Vec<u8>, u32, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+fn contents(blob: &[u8]) -> Contents {
+    let tree = Fdt::new(blob).expect("a valid blob");
+    tree.nodes()
+        .map(|node| {
+            let node = node.expect("a node");
+            let properties = node.properties().map(|property| {
+                let property = property.expect("a property");
+                (property.name().to_vec(), property.value().to_vec())
+            });
+            (node.name().to_vec(), node.depth(), properties.collect())
+        })
+        .collect()
+}
+
+/// What firmware adds to a node is the first of its properties, and nothing
+/// else of the tree changes: not its other nodes, the memory it reserves or
+/// the CPU it names as booted.
+#[test]
+fn a_property_added_to_a_node_leaves_the_rest_of_the_tree_as_it_was() {
+    const RESERVED: [u64; 4] = [0, 0x1000, 0, 0];
+    let reservations: Vec<u8> = RESERVED.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let mut tree = overlay_like();
+    tree.token(super::FDT_END);
+    let blob = tree.assemble(&reservations, 3);
+    let before = contents(&blob);
+
+    let fdt = Fdt::new(&blob).expect("a valid blob");
+    let at = before
+        .iter()
+        .position(|(name, ..)| name == b"fragment@0")
+        .expect("the fragment");
+    let node = fdt.nodes().nth(at).expect("it").expect("a node");
+    for (name, value) in [("rng-seed", &[7u8; 5][..]), ("compatible", b"known\0")] {
+        let added = node.with_property(name, value).expect("room for one more");
+        let mut expected = before.clone();
+        expected[at]
+            .2
+            .insert(0, (name.as_bytes().to_vec(), value.to_vec()));
+        assert_eq!(contents(&added), expected);
+        assert_eq!(super::reservations(&added), Ok(&reservations[..]));
+        assert_eq!(be(&added, 28), 3, "the booted CPU");
+        assert_eq!(be(&added, 4) as usize, added.len(), "the total size");
+        let new_name = if name == "compatible" {
+            0
+        } else {
+            name.len() + 1
+        };
+        assert_eq!(be(&added, 32) as usize, be(&blob, 32) as usize + new_name);
+    }
+}
+
+#[test]
+fn a_property_no_tree_can_hold_and_a_tree_with_no_end_to_its_reservations_are_refused() {
+    let blob = overlay_like().finish().expect("well formed");
+    let root = |blob: &[u8], name: &str| {
+        let tree = Fdt::new(blob).expect("a valid blob");
+        let root = tree.nodes().next().expect("a root").expect("a node");
+        root.with_property(name, b"").map(|_| ())
+    };
+    assert_eq!(root(&blob, "fine"), Ok(()));
+    for name in ["", "a\0b"] {
+        assert_eq!(root(&blob, name), Err(FdtWriteError::BadName));
+    }
+    let cut_short = u32::try_from(blob.len() - 8).expect("a small tree");
+    for at in [cut_short, u32::MAX] {
+        let mut endless = blob.clone();
+        endless[16..20].copy_from_slice(&at.to_be_bytes());
+        assert_eq!(root(&endless, "fine"), Err(FdtWriteError::Malformed));
+    }
+}

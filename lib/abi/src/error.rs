@@ -499,9 +499,9 @@ pub enum Errno {
     /// The kernel silenced the device the wait is for.
     ///
     /// `irq_wait` answers it, once, for a line the driver shares with a device
-    /// the kernel drives itself, after the driver held that line masked too
-    /// long or its device stormed it: the kernel wrote the node's interrupt
-    /// quiesce, so the device raises nothing until its driver turns its
+    /// the kernel drives itself, after the driver left its own device raising
+    /// that line too long or the device stormed it: the kernel shut the node's
+    /// interrupt gate, so the device raises nothing until its driver turns its
     /// interrupt on again, which it does, and reads its status, before it
     /// waits again. The binding stands. `waitset_wait` answers it while a
     /// member's device is silenced, leaving `irq_wait` on that member to tell

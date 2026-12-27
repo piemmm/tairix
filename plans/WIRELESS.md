@@ -31,7 +31,7 @@ change here is an ordinary in-place evolution, with the C header regenerated.
 | W12 | Icons: the Wi-Fi signal in four strengths, off, and joining; the secured-network mark | done |
 | W13 | The desktop: the network signal shows Wi-Fi strength, its readout names the network, a primary press opens the Wi-Fi panel (radio, current network, nearby networks, *Other Network…*, *Wi-Fi Settings…*), and the session draws the join window and its refusals | done |
 | W14 | The Settings *Wi-Fi* pane: radio, the connection and its details, known networks (auto-join, private address, forget), nearby networks and joining, a hidden network, and the administrator's policy rows | done |
-| W15 | Kernel line arbitration: a kernel service may share a level-triggered line with user drivers whose nodes declare an interrupt quiesce, written when a sharer holds the line past its budget, when a storm is charged to the sharers, and on release; the SD-card floor shares its line | done |
+| W15 | Kernel line arbitration: a kernel service may share a level-triggered line with user drivers whose nodes state their device's interrupt gate, which the kernel reads to hold each fire for the device raising it alone, and shuts when one is left raising the line past its budget, when a storm is charged to the devices sharing it, and on release; the SD-card floor shares its line | done |
 | W16 | `lib/sdhci`: the SD Host Controller standard layer hoisted out of the EMMC2 floor driver (registers, capabilities and clock, command issue and completion, PIO and ADMA2 staging, the signal enables and their restoration after a kernel silence, the 32-bit-access rule); the floor rebased on it unchanged | done |
 | W17 | The SDIO host: `drivers/bus/sdio/sdhci` binds the Pi 4's `brcm,bcm2835-sdhci`, brings up the card (CMD5/3/7, 4-bit, high speed), reads CCCR/FBR/CIS, publishes the card node with its `sdio-v1` channel; `sdio-v1` in `lib/abi`; the clock manager describes the EMMC clock; the SD1 pins set at boot | done |
 | W18 | Driver firmware: a driver bundle's `Firmware/` directory, the store treating only `Run` as an image, the kernel's firmware endpoint granted only to a driver loaded from such a bundle and answering from that bundle alone, firmware pinned by size and SHA-256 in the driver crate and verified at fetch and at load, fetched and planted by the image build with its licence | done |
@@ -523,21 +523,24 @@ the reason on standard error.
 
 - **The line**: the SDIO host (`mmcnr`, SPI 126) shares its level-triggered
   line with the EMMC2 floor. A kernel service's line admits only the drivers of
-  nodes whose port states an interrupt quiesce (`IrqQuiesce`: a register write
-  that stops the device asserting — for SDHCI, zero at the signal-enable word
-  `0x38`), which the service maps when it binds. The kernel writes it when a
-  sharer holds the line masked past `SHARE_HOLD_NS`, when a storm on the line is
-  charged to the sharers, and when a sharer's binding is released; the
-  driver's next `irq_wait` answers `Silenced`, audited, and the driver turns
-  its interrupt on again, its binding standing. Until it is told, the kernel
-  writes the quiesce again on every fire, since the driver could undo it; a
-  driver charged `STRIKES` storms within `STRIKE_WINDOW_NS` loses its binding
-  and is ended. The floor, with no request outstanding, turns its own signal
-  enables off and holds the line for no fire, so the card's interrupts reach
-  the SDIO host while the disk is idle; the host re-arms with `irq_rearm` once
-  it has serviced the card, taking no fire. A user driver can then never
-  starve, or take into quarantine, the root disk's interrupt
-  (`docs/src/security/irq.md`).
+  nodes whose port states an interrupt gate (`IrqGate`: the two registers the
+  device's interrupt is raised by — for SDHCI, the signal enables `0x38` and
+  the status `0x30`), which the service maps when it binds. The kernel asks
+  the host's gate at each fire, so the host is neither woken nor waited for on
+  the disk's: it goes on polling the card, or sleeps between two commands,
+  holding up no disk. The kernel shuts the gate when the host is left raising
+  the line past `SHARE_HOLD_NS`, when a storm on the line is charged to the
+  devices sharing it, and when a sharer's binding is released; the driver's
+  next `irq_wait` answers `Silenced`, audited, and the driver turns its
+  interrupt on again, its binding standing. Until it is told, the kernel shuts
+  the gate again whenever the host raises the line, since the driver could open
+  it; a driver charged `STRIKES` storms within `STRIKE_WINDOW_NS` loses its
+  binding and is ended. The floor, with no request outstanding, turns its own signal enables
+  off and holds the line for no fire, so the card's interrupts reach the SDIO
+  host while the disk is idle; the host lets the line go with `irq_rearm` once
+  it has serviced the card, whether it waited for the fire or read the card's
+  answer first. A user driver can then never starve, or take into quarantine,
+  the root disk's interrupt (`docs/src/security/irq.md`).
 - **`lib/sdhci`**: the standard layer both hosts share; the floor keeps its
   SD-memory ladder. Quirks are data: 32-bit-only access (the transfer-mode
   word written with the command), capabilities a driver states in place of
@@ -650,7 +653,7 @@ the reason on standard error.
 | Location disclosure | scan results, SSIDs and BSSIDs readable only by the same principals |
 | Tracking across networks | per-network private addresses; a fresh random address for each scan while disconnected; IP identification redrawn and TCP timestamps offset per connection, so the stack carries nothing from one network to the next |
 | Secrets at rest / in memory | owner-only store, as safe as the root volume; wiped buffers; never in logs, notices or replies |
-| Compromised firmware blob | pinned SHA-256 at fetch and at load; the radio sits behind the SDIO host; the line quiesce bounds a wedged device |
+| Compromised firmware blob | pinned SHA-256 at fetch and at load; the radio sits behind the SDIO host; the line's interrupt gate bounds a wedged device |
 
 Audit events (`wland`, 43 000–43 999): device bound, join requested/refused,
 connected, disconnected (reason), an RSNE the radio wrote for itself,

@@ -303,22 +303,37 @@ pub(crate) unsafe fn adopt_zeroed_file(anchor: *mut TrapAnchor) {
     }
 }
 
-/// Give this hart the kernel's floating-point environment: FP enabled, `fcsr`
-/// zero — round to nearest, no accrued flags — and `FS` `Clean`, so the
+/// What of `sstatus.FS` reading `Dirty` is cleared for it to read `Clean`.
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
+const DIRTY_TO_CLEAN: u64 = FS_MASK & !Fs::Clean.written_into(0);
+
+/// Give the calling hart the kernel's floating-point environment: FP enabled,
+/// `fcsr` zero — round to nearest, no accrued flags — and `FS` `Clean`, so the
 /// kernel's own first write is what dirties it. The registers need no
 /// zeroing: a task sees the file only once it adopts a zeroed one.
 ///
+/// Called by the boot hart's entry (`boot.s`) and each secondary's (`smp.s`)
+/// before their first Rust instruction: any Rust function may use the file,
+/// one's very entry may save `fs0`–`fs11`, and `FS` reads what the firmware
+/// left as a hart enters. Clobbers `t0`; touches no stack.
+///
 /// # Safety
 ///
-/// Changes only this hart's floating-point state; run before any task does.
+/// Only the entry assembly may call it, in S-mode.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
-pub(crate) unsafe fn init_kernel_fp() {
-    // SAFETY: FP is enabled for the `fcsr` write, which touches no register.
-    unsafe {
-        set_live_fs(Fs::Dirty);
-        core::arch::asm!("fscsr zero", options(nomem, nostack));
-        set_live_fs(Fs::Clean);
-    }
+#[unsafe(naked)]
+#[no_mangle]
+unsafe extern "C" fn tairix_arch_riscv64_fp_enable() {
+    core::arch::naked_asm!(
+        "li t0, {dirty}",
+        "csrs sstatus, t0",
+        "csrw fcsr, zero",
+        "li t0, {to_clean}",
+        "csrc sstatus, t0",
+        "ret",
+        dirty = const FS_MASK,
+        to_clean = const DIRTY_TO_CLEAN,
+    )
 }
 
 /// Make round-to-nearest the rounding mode, touching `fcsr` only when it is

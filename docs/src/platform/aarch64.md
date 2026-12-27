@@ -198,12 +198,12 @@ fork (`AGENTS.md` §1 boot-stub carve-out; `plans/PI.md` §0.2):
   reads the device tree's header, builds an early map of the image, turns
   translation on from the one page mapped at its physical address
   (`.text.idmap`), branches to the high half, zeroes `.bss` through the
-  cache and calls the port entry.
-- **The port entry** (`entry.rs`) arms the EL1 vectors and with them
-  FP/SIMD, builds the kernel root ([Kernel translation](#kernel-translation))
-  and loads it, then calls `kernel_main(tree)` with the device tree mapped
-  read only. A secondary's entry enables FP/SIMD as its first act, so no
-  code beyond either entry finds it trapped.
+  cache, turns FP/SIMD on and calls the port entry. A secondary's trampoline
+  (`smp.s`) turns it on too: any Rust function may save an FP register in its
+  prologue, the first a CPU runs among them.
+- **The port entry** (`entry.rs`) arms the EL1 vectors, builds the kernel root
+  ([Kernel translation](#kernel-translation)) and loads it, then calls
+  `kernel_main(tree)` with the device tree mapped read only.
 - **`kernel_main(tree)`** constructs `Aarch64Arch` (the single `AGENTS.md` §17.1/§17.2 concrete-arch
   selection point for the image), records a boot audit line over the
   console, and parks fail-closed.
@@ -446,16 +446,10 @@ A non-PL011 console (the mini-UART fallback) keeps the firmware's line
 state untouched. The same writes run harmlessly under QEMU, so metal
 and emulation share one path.
 
-**QEMU caveat (honest emulation gap, `AGENTS.md` §2.1).** QEMU's `raspi*`
-machine models do **not** emulate the Raspberry Pi GPU-firmware DTB
-hand-off: they enter an ELF `-kernel` with `x0 = 0` (GDB-verified on
-`raspi3b`), and QEMU 8.2.2 ships no `raspi4b`. The `virt` board *does*
-hand the kernel a generated tree (with a real `arm,pl011` node), so the
-runtime discover→configure→print path is CI-proven on `virt` against a
-genuine firmware tree; the Pi's specific console base and the mini-UART
-register layout are covered by host unit tests against the port's own
-`raspi_like_arm` fixture and are on-metal acceptance items for the Arc C
-peripheral stages.
+The discover→configure→print path runs under QEMU over the `virt` board's
+generated tree, whose `arm,pl011` node is real, and over the Pi's own tree on
+the Pi's PL011 ([A card booted on the board's own model](#a-card-booted-on-the-boards-own-model)). The mini-UART's register layout is covered by host tests
+against the port's `raspi_like_arm` fixture.
 
 ### Console input backing (the standard-input stream, fd 0)
 
@@ -679,6 +673,31 @@ geometry policy (including the fixed ramfb mode), and renderer are
 host-unit-tested; rendering on a real HDMI display is an on-metal
 acceptance item like the rest of the Pi peripherals.
 
+### A card booted on the board's own model
+
+`cargo xtask image --target aarch64-rpi --boot` boots the image it has just
+written on QEMU's Raspberry Pi 4 (`-M raspi4b`, QEMU 9.0 or later), and
+`cargo xtask ci` boots both profiles so: the one run of what a user writes to
+a card (`tools/xtask` `image_boot`). The kernel and the device tree are read
+off the card's boot partition, where the firmware loads them from, and the
+tree is given the `/chosen/rng-seed` the firmware adds. The card, larger than
+its image as a user's is, sits in the slot of the SD host the board boots from.
+QEMU enters the kernel at EL2 with the tree in `x0`, and holds the other CPUs
+at the spin-table release addresses the tree names.
+
+A shipped image has nothing to report to an emulator, and only errors reach
+its serial line, so the run waits for one the model always gives: it has no
+Wi-Fi radio, and the driver of the SD host the radio sits on ends saying the
+card did not power up. By then the kernel has mounted the card's volumes,
+the services are started and the drivers are being loaded off the card. Any
+error before that one fails the run, as does a fatal report or a guest that
+falls silent. The transcript is kept as `target/image-boot/<image>.serial.log`,
+and beside it a failed run's card and the state of its CPUs.
+
+What the model lacks is still the board's to show: the PCIe bridge and the USB
+behind it, Ethernet, the display engine, the GPU, the radio, DMA and 1.8 V
+signalling to the card, and the firmware's own loading.
+
 ### Interactive QEMU session (`cargo xtask run`)
 
 `cargo xtask run --target aarch64-rpi [--profile debug|installer]
@@ -824,8 +843,8 @@ it, so it is never a driver's load target and its windows are never granted.
 The `tairix-test-ipi-smp-qemu-aarch64` vertical poisons the base and
 rediscovers it from its embedded tree, on a GICv2 board and on a GICv3 one, so
 the IPI it delivers proves the discovered controller. The Pi 4's GIC-400 bases
-are covered by host tests against the port's `raspi_like_arm` fixture and are an
-on-metal acceptance item (QEMU has no `raspi4b`).
+are covered by host tests against the port's `raspi_like_arm` fixture, and every
+card booted on the board's model runs on the controller they name.
 
 ## Board-discovered timer frequency
 
@@ -966,8 +985,8 @@ controller or account for the pause.
 
 This is host-proven (the `pcie_brcm` tests assert the release-only
 `PERST#` sequence and the no-touch firmware path), but the live keyboard
-enumerating on metal is an on-metal acceptance item (no `raspi4b` in QEMU —
-QEMU models no Pi PCIe/USB). A healthy capture shows a live
+enumerating on metal is an on-metal acceptance item (QEMU models no Pi PCIe or
+USB). A healthy capture shows a live
 `CAPLENGTH`/`HCIVERSION` at the BAR (`4109 ready_hex=1`, `4107`) and the
 keyboard enumerating, whether or not config `0x50` ever read non-zero; a BAR
 that stays `dead_dead` (`4109 ready_hex=0`) means the controller never decoded
@@ -1096,8 +1115,8 @@ whole-tree `Fdt::property`/`walk` scan (which the compiler can widen into
 multi-byte loads that fault under a vertical's MMU-off boot). The `virt`
 tree omits `clock-frequency`, so the CI runtime path exercises the
 register fallback while the override branch is host-unit-tested; honouring
-the Pi's real crystal is an on-metal acceptance item (no `raspi4b` in
-QEMU — the same gap as the console / GIC).
+the Pi's real crystal is an on-metal acceptance item (QEMU's Pi 4 counts at
+62.5 MHz, not its 54).
 
 ## Result protocol
 
@@ -1565,13 +1584,13 @@ carve request) is what the service binds.
   argument), it never drives `cargo`. The store-planting routine is the single
   `tairix_drv_fs_arxfs::plant_nested_file`.
 
-Metal-only (`plans/PI.md` §0.4): QEMU `virt` models no `VideoCore` mailbox, so
+QEMU's `virt` board models no `VideoCore` mailbox, so
 the wire protocol, the client channel, and the server transform are host-tested
 (`lib/abi`, `lib/drvrt`, `lib/vcmailbox`), and the install is host-tested
 (`tools/mkimage` plants and reads the bundle back from the read-only `/System`
-store; the image builds end to end in the CI image gate). `devmgr` autoloading
-the bundle against the real discovered BCM2711 mailbox node, and the user-space
-USB-keyboard chain below, are verified on hardware (`plans/PI.md` §0.9).
+store). `devmgr` autoloads the bundle against the discovered mailbox node on
+every card booted on the board's own model; the user-space USB-keyboard chain
+below is verified on hardware (`plans/PI.md` §0.9).
 
 ## USB-keyboard chain (video-console keyboard backing, P10 D5d)
 
@@ -2690,7 +2709,7 @@ bring-up: it reads the conduit from the embedded `virt` tree (asserting
 it is the board's `hvc`) and starts the secondary over *that* value,
 fail-closed if the tree declares none. The Pi's `smc` conduit (via
 `armstub8.bin`) flows through the identical path and is an on-metal
-acceptance item (no `-M raspi4b` in QEMU).
+acceptance item: no image carries the stub.
 
 Non-PSCI **Devicetree spin-table** boot — the Raspberry Pi 4's stock
 firmware, whose `/cpus` nodes declare `enable-method = "spin-table"`
@@ -2729,9 +2748,9 @@ not in the table parks fail-closed. A release is refused
 published, so a woken core can never observe a half-published hand-off.
 Spin-table release has no firmware status: a core that never polls
 simply stays offline (audited by the arch-neutral start loop) and the
-system continues on the online cores. There is no `-M raspi4b` machine
-in the pinned QEMU, so the end-to-end spin-table release is an on-metal
-acceptance item like the rest of the Pi bring-up (P2–P5); the
+system continues on the online cores, the missing one recorded as an error.
+Every card booted on the board's model releases its three secondaries this
+way, and fails if one does not come up; the
 discovery, alignment, fail-closed refusals, and publication logic are
 host-tested (`lib/fdt`, `cpu_topology`, `kernel_arch`, `smp_tests`).
 

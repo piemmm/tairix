@@ -294,8 +294,8 @@ pub fn bring_up_host_floor<P: HostFloorPort>(
 }
 
 /// The drivers that may share `line` with `node`'s device: every other node
-/// the tree wires to it stating a quiesce the kernel can map, through `map`,
-/// and write.
+/// the tree wires to it stating an interrupt gate the kernel can map, through
+/// `map`.
 fn sharers_of(node: &HwNode, line: u32, map: &dyn MmioMapper) -> Vec<Sharer> {
     let mut candidates = Vec::new();
     crate::hwtree_store::HW_TREE.for_each_node(&mut |other| {

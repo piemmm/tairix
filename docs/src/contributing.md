@@ -163,9 +163,9 @@ Re-measure before reordering; that is what the `stage:` lines are for.
 
 The `image` gate's position is the one that looks like an exception and is
 not. It reads like terminal assembly — the thing you do once what it packages
-holds — but the gate only proves the image *builds*; it ships nothing, so
-there is no untested-artefact risk to weigh against making every
-image-breaking change pay 28 minutes of QEMU first.
+holds — but it ships nothing: it proves that each image builds and that its
+card boots, a few seconds each, so an image-breaking change need not pay 28
+minutes of QEMU first.
 
 The pipeline **cannot** be squeezed under ten minutes: the QEMU phase's
 theoretical floor alone is around five minutes, and the stages above it are
@@ -264,7 +264,7 @@ concurrently as the one `static gates` stage:
 | `fuzz --once` | Runs each fuzz harness once, fresh+logged seed ([§19.6][fz]) |
 | `docs-check`  | `cargo doc` (deny warnings) for the host and, for every freestanding Tier-1 target, each stratum the `clippy` passes select, the `lib/*` crates with their `program` features on and the kernel with the debug image's diagnostics on, and the browser target's backend, so docs only a freestanding build compiles are checked too + `mdbook build` (link checked) |
 | `clippy`      | `-D warnings` for the host **and once per Tier-1 target** (see below) |
-| `image`       | Builds every delivered image profile end-to-end (`debug` and `installer` for each image platform), so an image-breaking change cannot land green |
+| `image`       | Builds every delivered image profile end-to-end (`debug` and `installer` for each image platform) and boots each, as it is written to a card, on QEMU's model of its board ([a card booted on the board's own model](platform/aarch64.md#a-card-booted-on-the-boards-own-model)), so a change that breaks an image cannot land green |
 | `test --qemu --wasm` | the host test targets and the QEMU guests built first, under the two-hour build budget, so a run's own budget goes on running; then `cargo test --workspace --all-targets`, then the workspace's doctests, then the packages the debug image's kernel diagnostics turn a feature on in, with those features (read from the manifests), then the QEMU matrix and the wasm32 verticals, run once ([§7][test]); each host pass starts in a randomised order, seed logged (see below), and is held to having run every test, none ignored (`commands/libtest.rs`); the device-tree tests read the pinned Raspberry Pi firmware, which the stage verifies against `tools/mkimage/firmware.lock` once, fetching what the cache lacks unless `TAIRIX_PI_FIRMWARE` names a directory, and names to every host pass; the scene tier is left to `ci-long` (see below) |
 | `miri` | Interprets every crate `commands/miri.rs`'s `TARGETS` enrols under the undefined-behaviour oracle |
 
@@ -415,6 +415,14 @@ site its own code, checked distinct at compile time, and a description the run
 logs beside it. A wait for an interrupt is a masked check-then-halt
 (`tairix_sync::irq::wait_until`), never a flag test followed by a halt an
 interrupt in between would leave asleep.
+
+A guest's kernel is built in the dev profile. An installer image carries the
+release build, whose generated code a dev guest says nothing of, so each port's
+boot to its first process (`spawn_init_vertical`) and its start of a second CPU
+(`smp_vertical`'s shootdown) run over that build too, named `(as shipped)` in
+the log. So does a whole aarch64 system, the one an image ships for: the kernel,
+its drivers and its programs, from the root's unlock to the desktop. The
+`image` stage boots the installer image itself, and the debug one.
 
 A check one port runs belongs on every port that can run it: a property only
 one port was ever asked to show is one the others may silently lack.

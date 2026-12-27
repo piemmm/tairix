@@ -474,8 +474,8 @@ fn the_reserve_is_chosen_again_on_every_mount() {
 #[test]
 fn a_volume_holding_the_system_reserve_holds_it_over_its_write_set() {
     let write_set = [64 * 1024u64; 8];
-    let mut fs = fmt(512, blocks(64 * MIB), 64)
-        .with_system_reserve(&write_set)
+    let mut fs = fmt(512, blocks(64 * MIB), 64);
+    fs.hold_system_reserve(&write_set)
         .expect("hold the system reserve");
     let target = system_reserve_blocks(512, blocks(64 * MIB), &write_set);
     assert_eq!(fs.reserve_blocks(), target);

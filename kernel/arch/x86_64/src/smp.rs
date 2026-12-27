@@ -61,6 +61,8 @@ use crate::protection::Protections;
 use tairix_arch_api::SmpError;
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 use tairix_arch_api::StartAnswer;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use tairix_arch_api::SECONDARY_STACK_BYTES;
 use tairix_sync::FnCell;
 
 // --- Layout constants ------------------------------------------------
@@ -511,15 +513,10 @@ fn outcome(answer: Option<StartAnswer>) -> Result<(), StartCpuError> {
     }
 }
 
-/// Per-AP bootstrap stack, 16 KiB, aligned to 16 bytes per the System V
-/// AMD64 ABI.
+/// Per-AP bootstrap stack, aligned to 16 bytes per the System V AMD64 ABI.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[repr(C, align(16))]
-struct ApStack([u8; AP_STACK_BYTES]);
-
-/// One application processor's bootstrap stack, in bytes.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-const AP_STACK_BYTES: usize = 16 * 1024;
+struct ApStack([u8; SECONDARY_STACK_BYTES]);
 
 /// Published base of the registered [`ApStackPool::stacks`] array
 /// (`null` until a pool is registered, so [`start_secondary`] fails
@@ -564,7 +561,7 @@ pub enum ApStackPoolError {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[repr(C, align(16))]
 pub struct ApStackPool<const N: usize> {
-    /// One 16 KiB bootstrap stack per application processor. The
+    /// One bootstrap stack per application processor. The
     /// `UnsafeCell` keeps the `static` in writable memory (an AP pushes
     /// onto its stack the instant the trampoline pivots `rsp` onto it)
     /// rather than read-only `.rodata`; Rust never forms a reference to
@@ -582,10 +579,13 @@ unsafe impl<const N: usize> Sync for ApStackPool<N> {}
 impl<const N: usize> ApStackPool<N> {
     /// A zeroed pool of `N` AP bootstrap stacks. `const` so the
     /// allocator-free bins can place it in a `static`.
+    // Only ever const-evaluated into a `static`, never materialised on a
+    // running stack.
+    #[allow(clippy::large_stack_arrays)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            stacks: UnsafeCell::new([const { ApStack([0; AP_STACK_BYTES]) }; N]),
+            stacks: UnsafeCell::new([const { ApStack([0; SECONDARY_STACK_BYTES]) }; N]),
         }
     }
 

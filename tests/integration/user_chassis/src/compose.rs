@@ -535,9 +535,11 @@ fn state(board: Board, audit: &'static (dyn Sink + Sync)) -> Result<State, Step>
 
     let routing = arch.irq_routing();
     let irq: &'static IrqTable = forever(Box::new(IrqTable::new(routing.max_line)));
+    let aspaces = forever(Box::new(RwLock::new(registry_over(memory))));
+    let caps = forever(Box::new(RwLock::new(CapTable::new())));
     arch.install_irq_dispatch(irq)
         .map_err(|_| Step::IrqDispatch)?;
-    tairix_kernel_core::waitq::install_irq_lines(irq, routing.controller, audit);
+    tairix_kernel_core::waitq::install_irq_lines(irq, routing.controller, aspaces, caps, audit);
 
     let (reserve, _) = tairix_kernel_core::random::seeded_reserve(&arch).map_err(|_| Step::Seed)?;
     let rng: &'static RwLock<Box<dyn RandomReserve + Send + Sync>> = forever(Box::new(
@@ -553,10 +555,10 @@ fn state(board: Board, audit: &'static (dyn Sink + Sync)) -> Result<State, Step>
         irq,
         irq_controller: routing.controller,
         rng,
-        caps: forever(Box::new(RwLock::new(CapTable::new()))),
+        caps,
         peer_watch: forever(Box::new(PeerWatch::new())),
         ipc: forever(Box::new(RwLock::new(PortRegistry::new()))),
-        aspaces: forever(Box::new(RwLock::new(registry_over(memory)))),
+        aspaces,
     })
 }
 

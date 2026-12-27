@@ -132,12 +132,12 @@ Two further hand-offs, both `plans/FINISH-x86_64.md` prerequisites:
   masks in the multiboot2 framebuffer tag. With no GOP, or no acceptable mode,
   no tag is emitted and the kernel boots headless.
 - **Entropy.** Where `EFI_RNG_PROTOCOL` is present the loader draws a seed and
-  hands it over for the kernel to mix, never to use alone. This is the second
-  source `plans/OPEN-DEFECTS.md` D166 needs. Multiboot2 defines no seed tag,
-  so it travels in a TAIRiX tag defined once in `lib/multiboot2`: builder and
-  parser, with a round-trip test. The loader draws the seed straight into the
-  tag and keeps no other copy. The kernel zeroes the tag's bytes once it has
-  mixed them. The seed is never measured, never logged, and never goes on the
+  hands it over for the kernel to mix, never to use alone: a source that owes
+  the CPU nothing, beside its generator and its timing. Multiboot2 defines no
+  seed tag, so it travels in a TAIRiX tag defined once in `lib/multiboot2`:
+  builder and parser, with a round-trip test. The loader draws the seed straight
+  into the tag and keeps no other copy. The kernel zeroes the tag's bytes once it
+  has mixed them. The seed is never measured, never logged, and never goes on the
   command line, which is readable and logged.
 Vertical: an **OVMF** QEMU boot that loads the kernel from the ESP with no
 `-kernel` in the argv and reaches the same first-boot witness the PVH path

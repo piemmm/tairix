@@ -76,8 +76,9 @@ Read first: `plans/OPEN-DEFECTS.md` D1571 (the x86_64 shape and its tests),
   interrupted stack pointer as `SP_EL0` and moves to a reserve stack, so the
   overrun's report runs (`fatal-stack-overrun-qemu-aarch64`).
 - **What a kernel body is handed.** Every CPU reaches its `kernel_main` or
-  secondary entry with FP/SIMD on, the vectors armed and the kernel root
-  loaded, so `enable_fp_el1` is the port's own. A test kernel reaches RAM
+  secondary entry with FP/SIMD on, its trampoline having enabled it before the
+  first Rust, whose prologue may already save an FP register; the vectors
+  armed; and the kernel root loaded. A test kernel reaches RAM
   through the production direct map (`SPAWN_TABLE_PHYSMAP`) and registers
   through `DeviceWindows`, and hands a device an image static's physical
   address through `paging::image_phys`.

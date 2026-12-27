@@ -814,8 +814,9 @@ pub extern "C" fn sys_irq_wait(handle: u64, timeout_ns: u64) -> i32 {
     unsafe { ret_i32(raw_syscall(NUM_IRQ_WAIT, [handle, timeout_ns, 0, 0, 0, 0])) }
 }
 
-/// `irq_rearm`: arm the interrupt bound to `handle` for its next fire without
-/// waiting (`SyscallNumber::IRQ_REARM`). Returns a `TAIRIX_E_*` code.
+/// `irq_rearm`: let the line of the interrupt bound to `handle` go without
+/// waiting, its device serviced (`SyscallNumber::IRQ_REARM`). Returns a
+/// `TAIRIX_E_*` code.
 #[must_use]
 #[export_name = "tairix_sys_irq_rearm"]
 pub extern "C" fn sys_irq_rearm(handle: u64) -> i32 {

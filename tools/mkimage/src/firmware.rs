@@ -18,6 +18,9 @@ use tairix_crypto::{sha256, SHA256_OUTPUT_LEN};
 
 use crate::MkimageError;
 
+/// The device tree the firmware hands the kernel, once it has added to it.
+pub const DEVICE_TREE_NAME: &str = "bcm2711-rpi-4-b.dtb";
+
 /// The firmware files every bootable Pi 4 image must carry, exactly the
 /// set the GPU bootloader reads before the kernel runs. A name is the
 /// blob's path on the FAT boot partition, so the `disable-bt` overlay
@@ -26,7 +29,7 @@ use crate::MkimageError;
 pub const REQUIRED_FIRMWARE: [&str; 4] = [
     "start4.elf",
     "fixup4.dat",
-    "bcm2711-rpi-4-b.dtb",
+    DEVICE_TREE_NAME,
     "overlays/disable-bt.dtbo",
 ];
 

@@ -5673,11 +5673,14 @@ struct RowLayers<'a> {
     overlays: &'a [RowLayer<'a>],
 }
 
-/// Where a composed row is written: the back buffer's span for these columns
-/// and, when this segment finishes the rectangle, the scan-out bytes for the
-/// same ones.
+/// Where a composed row is written: a row of pixels for these columns and,
+/// when this segment finishes the rectangle, the scan-out bytes for the same
+/// ones.
 struct RowTargets<'a> {
     back: &'a mut [Pixel],
+    /// `back` is read again once the row is encoded, as the back buffer is and
+    /// the row a layer is blended in is not.
+    kept: bool,
     frame: Option<&'a mut [u8]>,
 }
 
@@ -6058,6 +6061,22 @@ fn frame_region(frame: &mut [u8], top: u32, bottom: u32, stride: usize) -> Optio
 /// usually reaches: four casters, each a shadow and a body.
 type RowStack<'a> = SmallVec<RowLayer<'a>, 8>;
 
+/// Hand `lay` what a window contributes to screen row `y`, bottom first: its
+/// shadow, then itself.
+fn window_layers<'a>(
+    (window, chrome): (&'a Window, Option<&'a WindowChrome>),
+    shadow: &'a ShadowKit,
+    y: i32,
+    mut lay: impl FnMut(RowLayer<'a>),
+) {
+    if let Some(cast) = window.shadow_row(y, shadow) {
+        lay(RowLayer::Shadow(cast));
+    }
+    if let Some(body) = window.row(y, chrome) {
+        lay(RowLayer::Body(body));
+    }
+}
+
 /// Compose one band's rows of a segment.
 ///
 /// This is the whole of a segment's per-row work, whichever way the rectangle was
@@ -6093,7 +6112,7 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
     };
     for py in rows {
         let Ok(y) = i32::try_from(py) else { continue };
-        let Some((_, back_row)) = band.back.row_span_mut(py, left, area.width) else {
+        let Some((_, back)) = band.back.row_span_mut(py, left, area.width) else {
             continue;
         };
         // Resolved even when this segment does not encode, so every segment over
@@ -6114,19 +6133,16 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
             };
             // The composed row is already what it should be; only its scan-out
             // bytes are owed.
-            encode_segment(frame_row, back_row, order, reveal);
+            encode_segment(frame_row, back, order, reveal);
             band.work.encoded = band.work.encoded.saturating_add(u64::from(area.width));
             continue;
         }
         window_rows.clear();
-        for (window, chrome) in sources {
+        for &source in sources {
             // Reserved for two layers per source, so neither push grows it.
-            if let Some(cast) = window.shadow_row(y, shadow) {
-                let _ = window_rows.try_push(RowLayer::Shadow(cast));
-            }
-            if let Some(body) = window.row(y, *chrome) {
-                let _ = window_rows.try_push(RowLayer::Body(body));
-            }
+            window_layers(source, shadow, y, |layer| {
+                let _ = window_rows.try_push(layer);
+            });
         }
         let dither = DitherRow::at(py);
         let mut pointer_runs: ArrayVec<SpriteRun<'_>, MAX_SPRITES> = ArrayVec::new();
@@ -6164,7 +6180,8 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
                 .unwrap_or(&[]),
         };
         let targets = RowTargets {
-            back: back_row,
+            back,
+            kept: true,
             frame,
         };
         let work = compose_row(
@@ -6227,7 +6244,11 @@ fn compose_row(
     order: ChannelOrder,
     round: RowRound,
 ) -> RowWork {
-    let RowTargets { back, mut frame } = targets;
+    let RowTargets {
+        back,
+        kept,
+        mut frame,
+    } = targets;
     let RowRound { reveal, dither } = round;
     let cols = back.len();
     let limit = first_col.saturating_add_unsigned(u32::try_from(cols).unwrap_or(u32::MAX));
@@ -6253,7 +6274,7 @@ fn compose_row(
                         .map_or(0, |bytes| encode_opaque(order, run, bytes)),
                     None => run.len(),
                 };
-                if let Some(dst) = back.get_mut(col..col + len) {
+                if let Some(dst) = back.get_mut(col..col + len).filter(|_| kept) {
                     lay_opaque(run.within(len), dst);
                 }
                 len

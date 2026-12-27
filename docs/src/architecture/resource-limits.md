@@ -329,18 +329,14 @@ closed on an unknown resource or a malformed reply, and read the same
 
 ## Discovered-hardware capacity policies
 
-The kthread kernel-stack capacity is the first capacity converted off a
-hand-picked constant onto a §24.2 *policy* (a function of discovered
-hardware), under two knobs:
+The kthread kernel-stack capacity is a §24.2 *policy* under two knobs:
 
 - **Per-task kernel-stack size** (`tairix_kernel_core::KTHREAD_STACK_BYTES`)
-  is **release-tuned**, not a single worst-case constant (§24.2): a release
-  image — the form that ships — reserves 32 KiB per kthread kernel stack,
-  while an unoptimised debug build keeps the proven-ample 64 KiB its deeper
-  frames need. Both are whole 4 KiB pages so the guard page below the usable
-  region lands on a clean boundary in either profile. Halving the release
-  reservation doubles how many guarded stacks a given arena block holds — the
-  server profile's win.
+  is 64 KiB in every build, sized from how deep a kernel was measured to go
+  (`plans/KSTACK.md`): an optimised build's frames are no smaller on the
+  deepest paths, and a size of its own would be one no test ran. It is whole
+  4 KiB pages, so the guard page below the usable region lands on a clean
+  boundary.
 - **Kthread stack address space** (`kernel/core::kstack`) is **derived from
   discovered RAM**, not a fixed reservation (§24.1). Kthread kernel stacks are
   runs of the shared kernel remap window, which the boot path splits between
@@ -598,7 +594,8 @@ first use, each failing closed (every index out of range → `CpuIndexOutOfRange
 - `smp::ApStackPool<N>` — the AP bootstrap-stack pool `start_secondary` computes
   each AP's stack top from (`base + (cpu - 1) * stride`, in-bounds-checked
   against the published length). Slot `idx` backs the AP with dense `CpuId`
-  `idx + 1`. The per-stack 16 KiB size stays a fixed §24.4 *bound*.
+  `idx + 1`. The per-stack size is `SECONDARY_STACK_BYTES`, as on the other
+  ports: a bound (§24.4).
 
 (Unlike aarch64/riscv64, the x86_64 AP trampoline reads its stack top from the
 per-AP boot slot the BSP stamps, so the *Rust* `start_secondary` computes it —
@@ -627,9 +624,9 @@ secondary-stack pool; its worker contexts are host-provided.)
   policy (never widened), the typed-`Result` denial-and-audit path, and the
   `CAP_RLIMIT_RAISE` gate on raising a hard bound. The `rlimit_get`/`rlimit_set`
   handlers are wired in `kernel/core`.
-- **L3a — discovered-hardware capacity policies (landed).** The release-tuned
-  per-task kernel-stack size (`KTHREAD_STACK_BYTES`, 32 KiB release / 64 KiB
-  debug) and the RAM-derived kthread stack address-space policy
+- **L3a — discovered-hardware capacity policies (landed).** The measured
+  per-task kernel-stack size (`KTHREAD_STACK_BYTES`, 64 KiB) and the
+  RAM-derived kthread stack address-space policy
   (`kernel/core::kstack`). See *Discovered-hardware capacity policies* above.
 - **L3b — growable arena + per-arch arrays (in progress).** The userland-heap
   free-span table is now a grow-on-demand capacity (see *Userland heap

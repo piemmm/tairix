@@ -477,7 +477,7 @@ impl SpawnCallerError {
 pub struct SpawnRequest<'a> {
     /// The validated `rxe` load image (holding one is proof the
     /// load-time invariants hold).
-    pub image: &'a LoadImage,
+    pub image: LoadImage<'a>,
     /// The whole `rxe` file the segments' `file_offset`s index into.
     pub image_bytes: &'a [u8],
     /// Relocation bias applied to the image's link addresses.
@@ -692,7 +692,7 @@ where
     let image = build_process_image(
         space,
         physmap,
-        request.image,
+        &request.image,
         request.image_bytes,
         request.bias,
         &request.stack,
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     /// A minimal valid single-segment PIE `rxe` blob plus the parsed image.
-    fn tiny_image() -> (std::vec::Vec<u8>, LoadImage) {
+    fn tiny_rxe() -> std::vec::Vec<u8> {
         let seg = Segment {
             vaddr: 0x1000,
             file_offset: (LoadHeader::WIRE_LEN + Segment::WIRE_LEN) as u64,
@@ -1443,8 +1443,7 @@ mod tests {
         rxe.extend_from_slice(&header.to_le_bytes());
         rxe.extend_from_slice(&seg.to_le_bytes());
         rxe.extend_from_slice(&[0x13, 0x00, 0x00, 0x00]); // 4 bytes of "code"
-        let image = LoadImage::parse(&rxe, &TAG).expect("valid tiny image");
-        (rxe, image)
+        rxe
     }
 
     fn host_space() -> AddressSpace<HostPageTable> {
@@ -1507,9 +1506,9 @@ mod tests {
         .expect("windows are valid")
     }
 
-    fn request<'a>(image: &'a LoadImage, bytes: &'a [u8], stack_pages: u64) -> SpawnRequest<'a> {
+    fn request(bytes: &[u8], stack_pages: u64) -> SpawnRequest<'_> {
         SpawnRequest {
-            image,
+            image: LoadImage::parse(bytes, &TAG).expect("valid tiny image"),
             image_bytes: bytes,
             bias: 0,
             stack: UserStack {
@@ -1534,7 +1533,7 @@ mod tests {
         // login/logout leak this closes).
         set_max_level(Level::Trace);
         let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
-        let (bytes, image) = tiny_image();
+        let bytes = tiny_rxe();
         let simmap: &'static SimPhysMap = crate::forever(Box::new(sim()));
         // An allocator over exactly the simulated RAM window, so every
         // frame the build draws is reachable for the zero-on-free scrub.
@@ -1551,7 +1550,7 @@ mod tests {
 
         for _ in 0..8 {
             let mut space = host_space();
-            let req = request(&image, &bytes, 2);
+            let req = request(&bytes, 2);
             // SAFETY: building the image is safe; the returned `UserEntry`
             // is dropped, never entered, on the host.
             unsafe {
@@ -1599,7 +1598,7 @@ mod tests {
         frames: &'static FrameAllocator,
         mut granted: usize,
     ) -> Result<UserEntry, SpawnCallerError> {
-        let (bytes, image) = tiny_image();
+        let bytes = tiny_rxe();
         // SAFETY: building the image is safe; the returned `UserEntry` is
         // dropped, never entered, on the host.
         unsafe {
@@ -1609,7 +1608,7 @@ mod tests {
                 audit,
                 space,
                 simmap,
-                &request(&image, &bytes, 2),
+                &request(&bytes, 2),
                 || {
                     granted = granted.checked_sub(1)?;
                     frames.alloc(MemoryClass::UserAnon).ok()
@@ -1865,11 +1864,11 @@ mod tests {
     fn denied_without_proc_spawn_capability_touches_no_state() {
         set_max_level(Level::Trace);
         let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
-        let (bytes, image) = tiny_image();
+        let bytes = tiny_rxe();
         let mut space = host_space();
         let physmap = sim();
         let caps = Granted(&[]); // no capabilities
-        let req = request(&image, &bytes, 1);
+        let req = request(&bytes, 1);
 
         // SAFETY: the deny path returns before `enter_user`, so the
         // never-entering port is never invoked and the (inactive) host
@@ -1944,11 +1943,11 @@ mod tests {
             Granted(&[CapabilityId::PROC_SPAWN]),
         ] {
             let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
-            let (bytes, image) = tiny_image();
+            let bytes = tiny_rxe();
             let simmap = sim();
             let frames = frames_over_sim();
             let mut space = host_space();
-            let req = request(&image, &bytes, 2);
+            let req = request(&bytes, 2);
 
             // SAFETY: building the image is safe; the returned `UserEntry`
             // is dropped, never entered, on the host.
@@ -1976,13 +1975,13 @@ mod tests {
         // isolated decode worker, never the authority to start a process.
         set_max_level(Level::Trace);
         let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
-        let (bytes, image) = tiny_image();
+        let bytes = tiny_rxe();
         let simmap = sim();
         let frames = frames_over_sim();
         let free_before = frames.free_frames();
         let mut space = host_space();
         let caps = Granted(&[CapabilityId::SANDBOX_SPAWN]);
-        let req = request(&image, &bytes, 2);
+        let req = request(&bytes, 2);
 
         // SAFETY: the deny path returns before `enter_user`, so the
         // never-entering port is never invoked and the (inactive) host
@@ -2015,13 +2014,13 @@ mod tests {
     fn build_failure_is_audited_and_reported() {
         set_max_level(Level::Trace);
         let sink: &'static TestSink = crate::forever(Box::new(TestSink::new()));
-        let (bytes, image) = tiny_image();
+        let bytes = tiny_rxe();
         let mut space = host_space();
         let physmap = sim();
         let caps = Granted(&[CapabilityId::PROC_SPAWN]);
         // A zero-page stack makes `build_process_image` fail closed with
         // `SpawnError::EmptyStack` before mapping anything.
-        let req = request(&image, &bytes, 0);
+        let req = request(&bytes, 0);
 
         // SAFETY: `build_process_image` fails before the function reaches
         // `enter_user`, so the never-entering port is never invoked.

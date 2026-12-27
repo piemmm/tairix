@@ -1138,12 +1138,11 @@ fn bounded_volume(
     Arc<PinnedAccounting>,
     Rc<RefCell<Ledger>>,
 ) {
-    let (fs, ledger) = volume(block_size, device_bytes, Publish::Batched);
+    let (mut fs, ledger) = volume(block_size, device_bytes, Publish::Batched);
     let pinned = Arc::new(PinnedAccounting::new());
     let gauge: &'static ReportedPressure = Box::leak(Box::new(ReportedPressure::unknown()));
     gauge.report(band);
-    let fs = fs
-        .with_writeback_bound(backing_bytes, gauge, Arc::clone(&pinned))
+    fs.bound_writeback(backing_bytes, gauge, Arc::clone(&pinned))
         .expect("the test machine bounds the volume");
     (fs, pinned, ledger)
 }
@@ -1422,9 +1421,9 @@ fn a_read_only_mount_pins_nothing() {
     let pinned = Arc::new(PinnedAccounting::new());
     let gauge: &'static ReportedPressure = Box::leak(Box::new(ReportedPressure::unknown()));
     gauge.report(PressureBand::Normal);
-    let mut fs = ARXFS::open_read_only(device, Keying::Key(&TEST_KEY))
-        .expect("the volume mounts read-only")
-        .with_writeback_bound(SMALL_MACHINE_BYTES, gauge, Arc::clone(&pinned))
+    let mut fs =
+        ARXFS::open_read_only(device, Keying::Key(&TEST_KEY)).expect("the volume mounts read-only");
+    fs.bound_writeback(SMALL_MACHINE_BYTES, gauge, Arc::clone(&pinned))
         .expect("a read-only mount is bounded like any other");
     assert_eq!(fs.write_at(file, 0, b"x"), Err(DriverError::ReadOnly));
     assert_eq!(fs.writeback_pinned_bytes(), 0);
@@ -1492,9 +1491,8 @@ fn several_hundred_tebibyte_volumes_share_one_machines_dirty_total() {
             .collect();
         let mut mounted = Vec::new();
         for slot in &slots {
-            let (fs, _) = volume(512, FLOOR_DEVICE_BYTES, Publish::Batched);
-            let mut fs = fs
-                .with_writeback_bound(machine_bytes, gauge, Arc::clone(slot))
+            let (mut fs, _) = volume(512, FLOOR_DEVICE_BYTES, Publish::Batched);
+            fs.bound_writeback(machine_bytes, gauge, Arc::clone(slot))
                 .expect("the machine bounds every volume it mounts");
             let root = fs.root();
             let file = fs

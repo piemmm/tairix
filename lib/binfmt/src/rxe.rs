@@ -19,19 +19,19 @@ pub use tairix_abi::RxeError;
 /// *reported* through [`RxeView::header`], never compared — admitting a
 /// binary to execution is the kernel loader's job, not this view's.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RxeView {
+pub struct RxeView<'a> {
     header: LoadHeader,
-    image: LoadImage,
+    image: LoadImage<'a>,
 }
 
-impl RxeView {
+impl<'a> RxeView<'a> {
     /// Decode `bytes` as an `rxe` load image for inspection.
     ///
     /// # Errors
     ///
     /// The [`RxeError`] the shared `lib/abi` validator reports for the
     /// first violated invariant; the input is rejected whole.
-    pub fn parse(bytes: &[u8]) -> Result<Self, RxeError> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, RxeError> {
         let image = LoadImage::parse_for_inspection(bytes)?;
         let header = LoadHeader::from_bytes(bytes)?;
         Ok(Self { header, image })
@@ -51,14 +51,13 @@ impl RxeView {
     }
 
     /// The validated segment table, sorted by ascending virtual address.
-    #[must_use]
-    pub fn segments(&self) -> &[Segment] {
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + Clone + 'a {
         self.image.segments()
     }
 
     /// The shared-library references the image declares, in declaration
     /// order.
-    pub fn needed_libraries(&self) -> impl Iterator<Item = &str> {
+    pub fn needed_libraries(&self) -> impl Iterator<Item = &'a str> + Clone + 'a {
         self.image.needed_libraries()
     }
 
@@ -146,9 +145,10 @@ pub(crate) mod tests {
         assert!(view.is_pie());
         assert_eq!(view.entry(), RXE_PAGE_SIZE + 16);
         assert_eq!(view.header().cfi_tag, [0xA5; 32]);
-        assert_eq!(view.segments().len(), 2);
-        assert!(view.segments()[0].permission.is_executable());
-        assert!(view.segments()[1].permission.is_writable());
+        let segments: Vec<Segment> = view.segments().collect();
+        assert_eq!(segments.len(), 2);
+        assert!(segments[0].permission.is_executable());
+        assert!(segments[1].permission.is_writable());
         let needed: Vec<&str> = view.needed_libraries().collect();
         assert_eq!(needed, ["/System/Libraries/libexample.so"]);
     }
@@ -199,7 +199,7 @@ pub(crate) mod tests {
             // Any outcome is fine; the decode must simply not panic and
             // a success must yield a self-consistent view.
             if let Ok(view) = RxeView::parse(&mutated) {
-                assert!(!view.segments().is_empty());
+                assert!(view.segments().next().is_some());
             }
         }
     }

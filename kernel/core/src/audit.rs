@@ -334,7 +334,7 @@ pub enum AuditEvent {
     /// Emitted once at boot by [`crate::init`] when no source could
     /// contribute (`cause` = `no_source`) or every bounded draw was
     /// exhausted (`draw_failed`). The kernel never weakens to predictable
-    /// output; it fails closed.
+    /// output; it fails closed, so no process can be spawned, PID 1 included.
     EntropyReserveUnseeded,
     /// The kernel minted the per-boot identifier ([`tairix_abi::BootId`])
     /// from the seeded CSPRNG output reserve.
@@ -557,20 +557,21 @@ pub enum AuditEvent {
     /// `Errno::Io`. A fresh `irq_bind` clears the quarantine.
     IrqLineQuarantined,
     /// The kernel silenced the device of `task`, a driver sharing `line`
-    /// with a device the kernel drives itself: it held the line masked past
-    /// the sharing budget, or its device stormed it. Emitted at the syscall
-    /// boundary as the driver's wait observes it, as
+    /// with a device the kernel drives itself: it left the device raising the
+    /// line past the sharing budget, or the device stormed it. Emitted at the
+    /// syscall boundary as the driver's wait observes it, as
     /// [`IrqLineQuarantined`](Self::IrqLineQuarantined) is; the wait fails
     /// with `Errno::Silenced` and the binding stands.
     IrqSharerSilenced,
-    /// The kernel wrote the quiesce of `owner`'s device, a driver sharing
-    /// `line` with a device the kernel drives itself: it held the line past
-    /// the sharing budget (`cause` `hold`), or the line stormed (`storm`).
+    /// The kernel shut the interrupt gate of `node`'s device, which shares
+    /// `line` with a device the kernel drives itself: its driver, `owner`, left
+    /// it raising the line past the sharing budget (`cause` `hold`), or the
+    /// line stormed (`storm`), `owner` null where no driver has bound it.
     /// Emitted as it happens, whether or not the driver waits again.
     IrqSharerQuieted,
-    /// The kernel took `line` from `owner` and is ending it: the line stormed
-    /// again and again while it shared it, its device turned back on each
-    /// time the kernel silenced it.
+    /// The kernel is ending `owner`, the driver of `node`: its device, sharing
+    /// `line` with one the kernel drives itself, went on storming it, turned
+    /// back on each time the kernel silenced it.
     IrqSharerEnded,
     /// The driver store began serving `process` the firmware file `name` of
     /// the bundle it was loaded from: its first read, at offset zero.

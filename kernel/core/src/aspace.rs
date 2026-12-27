@@ -2539,6 +2539,22 @@ impl AddressSpaceRegistry {
         }
     }
 
+    /// The process driving hardware-tree `node`, the one whose grants reach its
+    /// device's registers, or `None` while no process does.
+    #[must_use]
+    pub fn node_driver(&self, node: u32) -> Option<ProcessId> {
+        self.node_drivers
+            .get(&node)
+            .copied()
+            .filter(|&driver| driver != ProcessId::KERNEL)
+    }
+
+    /// How many drivers have been admitted so far, for any node.
+    #[must_use]
+    pub fn driver_admissions(&self) -> u64 {
+        self.next_driver_generation
+    }
+
     /// The discovered hardware-tree node `task` was loaded for, or `None`
     /// when `task` is not an autoloaded driver bound to a node.
     ///
@@ -5300,9 +5316,14 @@ mod tests {
             None,
             "a refusal records nothing"
         );
+        assert_eq!(reg.node_driver(9), Some(ProcessId(2)));
+        assert_eq!(reg.node_driver(10), None);
+        let admitted = reg.driver_admissions();
 
         assert!(reg.withdraw(ProcessId(2)).was_present());
         assert_eq!(reg.stale_task_entry(ProcessId(2)), None);
+        assert_eq!(reg.node_driver(9), None);
+        assert_eq!(reg.driver_admissions(), admitted);
         reg.admit_driver(ProcessId(3), 9, crate::iommu::DmaPath::Untranslated)
             .expect("the node is free once its driver is down");
         let first = reg.loaded_driver(ProcessId(3)).expect("recorded");
@@ -5368,6 +5389,7 @@ mod tests {
         reg.claim_for_kernel(9).expect("a free node");
         reg.claim_for_kernel(9)
             .expect("claiming again changes nothing");
+        assert_eq!(reg.node_driver(9), None, "driven by no process");
         assert_eq!(
             reg.admit_driver(ProcessId(2), 9, crate::iommu::DmaPath::Untranslated),
             Err(Errno::Busy)

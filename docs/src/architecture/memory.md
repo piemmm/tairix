@@ -1780,7 +1780,8 @@ normal, mild, moderate, severe, critical — is shared with
   Each cache registers its pools with `MemStats::register_cache`: the books,
   the budget the targets are cut from, and the `CacheCell` its entries lie
   behind. Two things take entries back through it:
-  - *A deeper band.* The gauge's observer flags `RECLAIM_WAITQ` whenever the
+  - *A deeper band.* The gauge's observer flags the reclaimer's queue
+    (`MemStats::reclaim_waitq`, the system's `RECLAIM_WAITQ`) whenever the
     band moves anywhere but to normal, and the reclaimer kthread
     (`tairix_kernel::reclaim_service`) brings every listed cache down to its
     target, in the reclaim order. It goes round again while the band it
@@ -1821,7 +1822,7 @@ with it, once per *cluster*.
   implementation is `tairix_kernel::transform_cache::TransformClusterCache`,
   installed by the boot path on both mounted volumes (`system_mount`
   for the read-only `/System` volume, the unlock path for the writable
-  root) via `ARXFS::with_cluster_cache`, behind the cell reclaim reaches it
+  root) via `ARXFS::set_cluster_cache`, behind the cell reclaim reaches it
   through (`SharedClusterCache`, §7h). The driver-store server's own
   read-only window on `/System` shares the `/System` mount's, so a bundle
   devmgr's scan or a driver load

@@ -128,9 +128,10 @@ alone, and no kernel code uses x87 or MMX. That splits the state in two
 
 ### aarch64
 
-Enabling FP on each CPU writes `CPACR_EL1` whole — FP/SIMD untrapped, SVE and
-SME trapped, since neither register file is switched — and resets `FPCR`, so
-kernel code that never came from EL0 runs under the IEEE default on every CPU.
+Each CPU's trampoline enables FP before the first Rust runs, writing
+`CPACR_EL1` whole — FP/SIMD untrapped, SVE and SME trapped, since neither
+register file is switched — and resets `FPCR`, so kernel code that never came
+from EL0 runs under the IEEE default on every CPU.
 The vector saves the whole `q0`–`q31` file plus `FPCR`/`FPSR` on every
 exception and resets `FPCR` to zero for the handler when it was not; the
 return restores both. First entry zeroes `x1`–`x30`, `v0`–`v31`, `FPCR` and
@@ -153,12 +154,13 @@ pays nothing (`kernel/arch/riscv64/src/fpstate.rs`):
   trap saves the file only when the task actually changed it, and the return
   path reloads an owned file.
 
-The kernel uses the file between those points. The trap vector enables `FS`
-before calling Rust, whose prologue may already save a floating-point
-register; a trap from U-mode leaves the file saved and `Clean`, resetting the
-rounding mode only when the task changed it; a trap that interrupts dirty
-kernel code keeps its file across the handler; and the context switch saves
-`fs0`–`fs11`. Only the epilogue turns `FS` off, just before `sret`. The save
+The kernel uses the file between those points. Each hart's trampoline and the
+trap vector enable `FS` before calling Rust, whose prologue may already save a
+floating-point register, the trampoline giving the hart the kernel's `fcsr`
+rather than the firmware's; a trap from U-mode leaves the file saved and
+`Clean`, resetting the rounding mode only when the task changed it; a trap that
+interrupts dirty kernel code keeps its file across the handler; and the context
+switch saves `fs0`–`fs11`. Only the epilogue turns `FS` off, just before `sret`. The save
 area rides the task's own trap anchor at the top of its kernel stack. The
 vector unit is not switched per task, so every task runs with `sstatus.VS`
 off and the port does not offer `V`.

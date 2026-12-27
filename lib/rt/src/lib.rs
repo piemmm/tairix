@@ -3276,10 +3276,12 @@ pub fn irq_wait(handle: u64, timeout_ns: u64) -> i64 {
     ret as i64
 }
 
-/// Arm the IRQ binding `handle` for its line's next fire without waiting
+/// Let the line of the IRQ binding `handle` go without waiting
 /// (`SyscallNumber::IRQ_REARM`): a driver that has serviced its device says so,
-/// so a line it shares delivers another device's interrupt meanwhile. A fire
-/// not yet taken stays for the next [`irq_wait`]. Returns `0`, or `-errno`.
+/// so a line it shares delivers another device's interrupt meanwhile. On a
+/// line signalling by level that answers every fire so far, taken by an
+/// [`irq_wait`] or not; an edge or a message not yet taken stays for the next.
+/// Returns `0`, or `-errno`.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 result encoding (0, else -errno).
 pub fn irq_rearm(handle: u64) -> i64 {

@@ -210,6 +210,18 @@ impl fmt::Display for CpuState {
     }
 }
 
+/// How a run that did not pass ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failure<'o> {
+    /// In a line.
+    pub how: String,
+    /// What the guest's CPUs were doing, where they were read, and when.
+    pub state: Option<(&'static str, &'o CpuState)>,
+}
+
+/// When a guest's CPUs are read as its run is given up on.
+const AT_THE_KILL: &str = "at the kill";
+
 impl Outcome {
     /// Decode the status QEMU exited with: a [`Outcome::Pass`] only for
     /// [`PASS_STATUS`](tairix_arch_api::qemu_exit::PASS_STATUS), which nothing
@@ -228,6 +240,46 @@ impl Outcome {
     #[must_use]
     pub fn is_pass(&self) -> bool {
         matches!(self, Outcome::Pass { .. })
+    }
+
+    /// How a run that did not pass ended, or `None` for one that did.
+    #[must_use]
+    pub fn failure(&self) -> Option<Failure<'_>> {
+        let (how, state) = match self {
+            Outcome::Pass { .. } => return None,
+            Outcome::Fail { status, .. } => (format!("FAILED: qemu status {status}"), None),
+            Outcome::Timeout {
+                budget, cpu_state, ..
+            } => (
+                format!(
+                    "HUNG: the guest fell silent for its whole {budget:?} inactivity budget; the \
+                     transcript's last line is the stall point"
+                ),
+                Some((AT_THE_KILL, cpu_state)),
+            ),
+            // The silence at the kill is the first thing a reader needs: near
+            // zero, the guest was alive and never finished; close to the
+            // ceiling, it stalled early and the transcript ends where.
+            Outcome::RuntimeCeilingExceeded {
+                ceiling,
+                silent_for,
+                cpu_state,
+                ..
+            } => (
+                format!(
+                    "UNFINISHED at the {ceiling:?} runtime ceiling: the guest was still alive and \
+                     never completed; silent for {silent_for:?} at the kill"
+                ),
+                Some((AT_THE_KILL, cpu_state)),
+            ),
+            Outcome::Fatal {
+                record, cpu_state, ..
+            } => (
+                format!("FATAL: the guest's kernel stopped: {record}"),
+                Some(("at the record", cpu_state)),
+            ),
+        };
+        Some(Failure { how, state })
     }
 
     /// The run's captured transcript, whichever outcome it reached.
@@ -1540,6 +1592,14 @@ pub struct Spec {
     /// loud: it never printed the marker. `None` (the default) leaves
     /// [`Outcome::from_qemu_status`] to judge the run.
     pub reset_success_marker: Option<String>,
+    /// When `Some`, the run ends as a pass once the guest prints this and every
+    /// script is done: how a kernel built to ship, which has no status to
+    /// report to an emulator, shows that it came up. Set through
+    /// [`Spec::with_success_witness`].
+    pub success_witness: Option<String>,
+    /// The Raspberry Pi 4 the run boots in place of the `virt` board. aarch64
+    /// only; set through [`Spec::for_raspberry_pi_4`].
+    pub raspberry_pi_4: Option<aarch64::RaspberryPi4>,
     /// When `Some`, the **harness-driven** completion signal: the run ends the
     /// moment the out-of-guest observer (the harness-side `netpeer` link peer)
     /// reaches a verdict, passing on [`Observation::Confirmed`] and failing
@@ -1633,14 +1693,12 @@ pub enum SessionKind {
 }
 
 impl Spec {
-    /// Minimal x86_64 UEFI-boot spec suitable for a Stage-2 QEMU integration
-    /// test. Defaults: single CPU, 60 s inactivity budget. The default guest
-    /// RAM and firmware come from the [`x86_64`] module.
-    #[must_use]
-    pub fn for_x86_64_kernel(kernel: impl Into<PathBuf>) -> Self {
+    /// `arch` booting `kernel` on its board alone: one CPU, nothing attached,
+    /// nothing scripted, a 60 s inactivity budget.
+    fn minimal(arch: Arch, kernel: PathBuf) -> Self {
         Self {
-            arch: Arch::X86_64,
-            kernel: kernel.into(),
+            arch,
+            kernel,
             cpus: 1,
             timeout: Duration::from_secs(60),
             declared_runtime_ceiling: None,
@@ -1669,8 +1727,18 @@ impl Spec {
             monitor_commands: Vec::new(),
             session: SessionKind::HeadlessTest,
             reset_success_marker: None,
+            success_witness: None,
+            raspberry_pi_4: None,
             completion_gate: None,
         }
+    }
+
+    /// Minimal x86_64 UEFI-boot spec suitable for a Stage-2 QEMU integration
+    /// test. Defaults: single CPU, 60 s inactivity budget. The default guest
+    /// RAM and firmware come from the [`x86_64`] module.
+    #[must_use]
+    pub fn for_x86_64_kernel(kernel: impl Into<PathBuf>) -> Self {
+        Self::minimal(Arch::X86_64, kernel.into())
     }
 
     /// Override the CPU count. Clamped at `>= 1` because `-smp 0` is
@@ -1697,9 +1765,8 @@ impl Spec {
 
     /// Override the `-cpu` model, for a vertical whose subject is a CPU
     /// capability the target's default model does not exercise: an FP-save
-    /// flavour, or a supervisor protection. On x86_64 the runner re-appends the
-    /// entropy features the port needs, so a bare `max` still seeds the
-    /// CSPRNG; elsewhere the model is used as given.
+    /// flavour, or a supervisor protection. On x86_64 the runner enforces it,
+    /// so an accelerator that cannot supply a feature it names refuses to boot.
     #[must_use]
     pub fn with_cpu(mut self, cpu: &'static str) -> Self {
         self.cpu = Some(cpu);
@@ -1712,6 +1779,13 @@ impl Spec {
     pub fn with_x86_64_topology(mut self, topology: x86_64::Topology) -> Self {
         self.x86_64_topology = topology;
         self
+    }
+
+    /// The kernel ELF a failed run's report names its addresses from.
+    fn symbols(&self) -> &Path {
+        self.raspberry_pi_4
+            .as_ref()
+            .map_or(&self.kernel, |board| &board.elf)
     }
 
     /// Guest RAM in mebibytes: this run's declared size, or the per-arch
@@ -1785,6 +1859,14 @@ impl Spec {
         self
     }
 
+    /// End the run as a pass once the guest prints `witness` and every script is
+    /// done. See [`Spec::success_witness`].
+    #[must_use]
+    pub fn with_success_witness(mut self, witness: impl Into<String>) -> Self {
+        self.success_witness = Some(witness.into());
+        self
+    }
+
     /// End the run as soon as `gate` reaches a verdict, killing QEMU at that
     /// instant: a pass on a confirmation, a failure carrying the observer's
     /// reason on an abandonment. See [`Spec::completion_gate`].
@@ -1799,39 +1881,7 @@ impl Spec {
     /// RAM and firmware come from the [`riscv64`] module.
     #[must_use]
     pub fn for_riscv64_kernel(kernel: impl Into<PathBuf>) -> Self {
-        Self {
-            arch: Arch::Riscv64,
-            kernel: kernel.into(),
-            cpus: 1,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: x86_64::Topology::Dense,
-            block_devices: Vec::new(),
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
-        }
+        Self::minimal(Arch::Riscv64, kernel.into())
     }
 
     /// Minimal aarch64 `virt`-board spec suitable for a QEMU integration
@@ -1839,38 +1889,17 @@ impl Spec {
     /// RAM, CPU model, and result protocol come from the [`aarch64`] module.
     #[must_use]
     pub fn for_aarch64_kernel(kernel: impl Into<PathBuf>) -> Self {
+        Self::minimal(Arch::Aarch64, kernel.into())
+    }
+
+    /// A Raspberry Pi 4 as its firmware leaves it to `kernel`, the flat image
+    /// it loads, with `board`'s tree and card.
+    #[must_use]
+    pub fn for_raspberry_pi_4(kernel: impl Into<PathBuf>, board: aarch64::RaspberryPi4) -> Self {
         Self {
-            arch: Arch::Aarch64,
-            kernel: kernel.into(),
-            cpus: 1,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: x86_64::Topology::Dense,
-            block_devices: Vec::new(),
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
+            cpus: aarch64::RASPBERRY_PI_4_CPUS,
+            raspberry_pi_4: Some(board),
+            ..Self::minimal(Arch::Aarch64, kernel.into())
         }
     }
 
@@ -2560,6 +2589,14 @@ fn validate_boot_inputs(spec: &Spec) -> io::Result<()> {
         (spec.devices.display.venus()
             && (spec.arch != Arch::X86_64 || spec.session != SessionKind::HeadlessTest))
             .then_some("a Venus GPU is a PCI function only the headless x86_64 board attaches")
+    })
+    .or_else(|| {
+        (spec.raspberry_pi_4.is_some()
+            && (spec.arch != Arch::Aarch64
+                || spec.devices != AttachedDevices::NONE
+                || !spec.block_devices.is_empty()
+                || !spec.net_devices.is_empty()))
+        .then_some("the Raspberry Pi 4 model is an aarch64 board with no virtio bus")
     });
     if let Some(refused) = refused {
         return Err(io::Error::new(io::ErrorKind::Unsupported, refused));
@@ -2570,14 +2607,19 @@ fn validate_boot_inputs(spec: &Spec) -> io::Result<()> {
             format!("kernel ELF not found: {}", spec.kernel.display()),
         ));
     }
-    for dev in &spec.block_devices {
-        if !dev.image.is_file() {
+    let disks = spec
+        .block_devices
+        .iter()
+        .map(|dev| ("virtio-blk backing image", &dev.image));
+    let board = spec
+        .raspberry_pi_4
+        .iter()
+        .flat_map(|board| [("device tree", &board.tree), ("SD card image", &board.card)]);
+    for (what, path) in disks.chain(board) {
+        if !path.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!(
-                    "virtio-blk backing image not found: {}",
-                    dev.image.display()
-                ),
+                format!("{what} not found: {}", path.display()),
             ));
         }
     }
@@ -2724,6 +2766,7 @@ fn supervise(
         serial_stdin: &mut serial_stdin,
         captured: &captured,
         markers: flags.markers(),
+        witness: &flags.witness,
         injections: &mut injections,
         serial_script: &mut serial_script,
         heartbeat: &mut heartbeat,
@@ -2782,6 +2825,8 @@ struct WaitLoop<'a> {
     captured: &'a Arc<Mutex<String>>,
     /// The per-injection readiness flags the injector consults each tick.
     markers: InjectionMarkers<'a>,
+    /// Whether the guest has printed its success witness.
+    witness: &'a AtomicBool,
     /// The ordered key/pointer/dump/monitor injection cursor.
     injections: &'a mut InjectionState,
     /// The serial-input script cursor.
@@ -2794,21 +2839,30 @@ struct WaitLoop<'a> {
     fatal: &'a FatalWatch,
 }
 
-/// How a gated run should end given its observer's current verdict and what
-/// its scripts still `owed`, or `None` while it should go on.
+/// How a run that ends on a signal other than its exit should end now, given
+/// whether its witness is `printed` and what its scripts still `owed`, or
+/// `None` while it should go on.
 ///
 /// Split out of the poll loop so the mapping is assertable without a guest:
 /// the loop's own coverage costs a QEMU boot, and the branch that matters most
 /// here is the one that only fires when something has already gone wrong.
-fn gate_decision(spec: &Spec, owed: impl FnOnce() -> Option<String>) -> Option<DoneReason> {
-    match spec.completion_gate.as_ref()?.observation() {
-        Observation::Watching => None,
-        // A run whose scripted exchange is still under way is not done,
-        // whatever the observer saw: it runs on until the script completes or
-        // the run times out naming the step it owes.
-        Observation::Confirmed => owed().is_none().then_some(DoneReason::CompletedByGate),
-        Observation::Abandoned(reason) => Some(DoneReason::ObserverAbandoned(reason)),
-    }
+fn completion(
+    spec: &Spec,
+    printed: bool,
+    owed: impl FnOnce() -> Option<String>,
+) -> Option<DoneReason> {
+    let signalled = match spec.completion_gate.as_ref().map(|gate| gate.observation()) {
+        Some(Observation::Abandoned(reason)) => {
+            return Some(DoneReason::ObserverAbandoned(reason));
+        }
+        Some(Observation::Confirmed) => true,
+        Some(Observation::Watching) => false,
+        None => printed,
+    };
+    // A run whose scripted exchange is still under way is not done, whatever
+    // was seen of it: it runs on until the script completes or the run times
+    // out naming the step it owes.
+    (signalled && owed().is_none()).then_some(DoneReason::Completed)
 }
 
 /// Poll a running QEMU guest to completion and report why it finished.
@@ -2818,7 +2872,17 @@ fn gate_decision(spec: &Spec, owed: impl FnOnce() -> Option<String>) -> Option<D
 /// [`supervise`] and [`ProgressClock`]: an inactivity heartbeat that catches a
 /// guest which stopped talking, plus an absolute runtime ceiling that catches
 /// one which never finishes.
-fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
+fn run_wait_loop(mut cx: WaitLoop<'_>) -> io::Result<DoneReason> {
+    let done = guest_end(&mut cx);
+    // One that exited on its own is reaped already.
+    let _ = cx.child.kill();
+    let _ = cx.child.wait();
+    done
+}
+
+/// Poll the guest until something says it is over: the reason, its CPUs read
+/// where the reason carries them, with the guest still running unless it exited.
+fn guest_end(cx: &mut WaitLoop<'_>) -> io::Result<DoneReason> {
     let WaitLoop {
         child,
         spec,
@@ -2828,6 +2892,7 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
         serial_stdin,
         captured,
         markers,
+        witness,
         injections,
         serial_script,
         heartbeat,
@@ -2845,19 +2910,16 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
         // verdict is in: nothing further the guest does can change it.
         if let Some(record) = fatal.record() {
             let record = record.to_owned();
-            let cpu_state = injections.cpu_report(monitor, &spec.kernel, fault_site(&record));
-            let _ = child.kill();
-            let _ = child.wait();
+            let cpu_state = injections.cpu_report(*monitor, spec.symbols(), fault_site(&record));
             return Ok(DoneReason::Fatal { record, cpu_state });
         }
-        // The out-of-guest observer has reached a verdict. Act on it before
-        // waiting on the guest: in this mode the guest never self-exits, so
-        // the gate is the only signal that can end the run on time.
-        if let Some(done) = gate_decision(spec, || {
+        // The out-of-guest observer has reached a verdict, or the guest has
+        // printed its witness. Act on it before waiting on the guest: in
+        // either mode the guest never self-exits, so nothing else can end the
+        // run on time.
+        if let Some(done) = completion(spec, witness.load(Ordering::Acquire), || {
             unfinished_scripts(spec, serial_script, injections, captured)
         }) {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(done);
         }
         if let Some(status) = child.try_wait()? {
@@ -2867,19 +2929,13 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
         if let Some(result) = completed_drain_result(reader, "serial output") {
             serial_closed = result.is_ok();
             if let Err(reason) = result {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Ok(DoneReason::DrainFailed(reason));
             }
         }
         if let Some(Err(reason)) = completed_drain_result(err_reader, "qemu stderr") {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(DoneReason::DrainFailed(reason));
         }
-        if let Err(e) = injections.drive(spec, monitor, &markers) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Err(e) = injections.drive(spec, *monitor, markers) {
             return Ok(DoneReason::InjectionFailed(e));
         }
         let advanced = advance_serial_script(
@@ -2890,8 +2946,6 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
             Instant::now(),
         );
         if let Err(e) = advanced {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(DoneReason::InjectionFailed(format!(
                 "serial input injection failed at step {}: {e}",
                 serial_script.step
@@ -2917,9 +2971,7 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
             // Interrogate the guest *before* killing it: once QEMU is gone
             // the only evidence left is the transcript, which is exactly the
             // evidence that has already run out.
-            let cpu_state = injections.cpu_report(monitor, &spec.kernel, None);
-            let _ = child.kill();
-            let _ = child.wait();
+            let cpu_state = injections.cpu_report(*monitor, spec.symbols(), None);
             return Ok(DoneReason::CeilingExceeded {
                 silent_for,
                 cpu_state,
@@ -2929,9 +2981,7 @@ fn run_wait_loop(cx: WaitLoop<'_>) -> io::Result<DoneReason> {
         if heartbeat.idle_for(Instant::now()) >= spec.timeout {
             // Strict, no-retry kill, with the guest's own CPU state read off
             // the monitor first so one occurrence is diagnosable.
-            let cpu_state = injections.cpu_report(monitor, &spec.kernel, None);
-            let _ = child.kill();
-            let _ = child.wait();
+            let cpu_state = injections.cpu_report(*monitor, spec.symbols(), None);
             return Ok(if serial_closed {
                 DoneReason::DrainFailed(String::from("serial output closed before QEMU exited"))
             } else {
@@ -3022,7 +3072,7 @@ fn outcome_from_done(done: DoneReason, spec: &Spec, mut serial: String) -> Outco
             }
             Outcome::from_qemu_status(code, serial)
         }
-        DoneReason::CompletedByGate => Outcome::Pass { serial },
+        DoneReason::Completed => Outcome::Pass { serial },
         DoneReason::TimedOut {
             cpu_state,
             script_pending,
@@ -3228,10 +3278,11 @@ enum DoneReason {
         /// The scripted exchange left unfinished at the kill, if any.
         script_pending: Option<String>,
     },
-    /// The [`Spec::completion_gate`] tripped: the out-of-guest observer
-    /// (the `netpeer` link peer) confirmed success with every script done,
-    /// so the child was killed and the run scored `Pass`.
-    CompletedByGate,
+    /// The out-of-guest observer (the `netpeer` link peer) confirmed success
+    /// ([`Spec::completion_gate`]) or the guest printed its witness
+    /// ([`Spec::success_witness`]), with every script done, so the child was
+    /// killed and the run scored `Pass`.
+    Completed,
     /// The [`Spec::completion_gate`]'s observer stopped watching without
     /// confirming; the child was killed. The message is the observer's own
     /// reason, which is the diagnosis — a run left to expire on its ceiling
@@ -3640,6 +3691,8 @@ struct ReadinessFlags {
     screendump: Vec<Arc<AtomicBool>>,
     /// [`Spec::monitor_commands`]'s.
     monitor: Vec<Arc<AtomicBool>>,
+    /// [`Spec::success_witness`]'s.
+    witness: Arc<AtomicBool>,
 }
 
 impl ReadinessFlags {
@@ -3655,6 +3708,7 @@ impl ReadinessFlags {
             pointer: lowered(spec.pointer_script.len()),
             screendump: lowered(spec.screendumps.len()),
             monitor: lowered(spec.monitor_commands.len()),
+            witness: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3685,6 +3739,11 @@ impl ReadinessFlags {
             .chain(typing.map(|(t, seen)| watch(&t.ready_marker, t.ready_occurrences, seen)))
             .chain(pointer.map(|(p, seen)| watch(&p.ready_marker, p.ready_occurrences, seen)))
             .chain(monitor.map(|(m, seen)| watch(&m.ready_marker, m.ready_occurrences, seen)))
+            .chain(
+                spec.success_witness
+                    .iter()
+                    .map(|witness| watch(witness, 1, &self.witness)),
+            )
             .collect()
     }
 
@@ -5296,7 +5355,7 @@ mod tests {
         gate.confirm();
         let spec = Spec::for_riscv64_kernel("/tmp/k").with_completion_gate(gate);
         assert!(matches!(
-            outcome_from_done(DoneReason::CompletedByGate, &spec, "campaign log".into()),
+            outcome_from_done(DoneReason::Completed, &spec, "campaign log".into()),
             Outcome::Pass { .. }
         ));
     }
@@ -5306,11 +5365,11 @@ mod tests {
         let spec = Spec::for_riscv64_kernel("/tmp/k")
             .with_completion_gate(Arc::new(ObserverGate::default()));
         assert!(
-            gate_decision(&spec, || None).is_none(),
+            completion(&spec, false, || None).is_none(),
             "an observer with no verdict yet must not end the run"
         );
         // An ungated run never consults an observer at all.
-        assert!(gate_decision(&Spec::for_riscv64_kernel("/tmp/k"), || None).is_none());
+        assert!(completion(&Spec::for_riscv64_kernel("/tmp/k"), false, || None).is_none());
     }
 
     #[test]
@@ -5319,13 +5378,48 @@ mod tests {
         gate.confirm();
         let spec = Spec::for_riscv64_kernel("/tmp/k").with_completion_gate(gate);
         assert!(
-            gate_decision(&spec, || Some(String::from("serial step 7 unsent"))).is_none(),
+            completion(&spec, false, || Some(String::from("serial step 7 unsent"))).is_none(),
             "a confirmation with the script under way must let the run go on"
         );
         assert!(matches!(
-            gate_decision(&spec, || None),
-            Some(DoneReason::CompletedByGate)
+            completion(&spec, false, || None),
+            Some(DoneReason::Completed)
         ));
+    }
+
+    /// A guest that reports no status passes once it has printed its witness,
+    /// and not while a script is under way; one that shuts down without it
+    /// has not come up.
+    #[test]
+    fn a_printed_witness_passes_a_run_whose_script_is_done() {
+        let spec = Spec::for_aarch64_kernel("/tmp/k").with_success_witness("up");
+        assert!(completion(&spec, false, || None).is_none());
+        assert!(completion(&spec, true, || Some(String::from("step 7 unsent"))).is_none());
+        let Some(done) = completion(&spec, true, || None) else {
+            panic!("a printed witness ends the run");
+        };
+        assert!(outcome_from_done(done, &spec, "up".into()).is_pass());
+        assert!(!outcome_from_done(DoneReason::Exited(0), &spec, "down".into()).is_pass());
+    }
+
+    /// The drain raises the witness once the guest prints it, wherever its
+    /// output is cut.
+    #[test]
+    fn the_serial_drain_raises_the_witness_the_spec_names() {
+        let spec = Spec::for_aarch64_kernel("/tmp/k").with_success_witness("came up");
+        let flags = ReadinessFlags::new(&spec);
+        let watched = flags.watch_list(&spec);
+        let drain = |text: &'static str| {
+            let captured = Mutex::new(String::new());
+            drain_stream(Some(text.as_bytes()), &captured, &watched, None).expect("drained");
+            flags.witness.load(Ordering::Acquire)
+        };
+        assert!(!drain("coming up\n"));
+        assert!(drain("it came up\n"));
+        let unwatched = Spec::for_aarch64_kernel("/tmp/k");
+        assert!(ReadinessFlags::new(&unwatched)
+            .watch_list(&unwatched)
+            .is_empty());
     }
 
     #[test]
@@ -5338,7 +5432,7 @@ mod tests {
         let gate = Arc::new(ObserverGate::default());
         gate.abandon("netstack peer: inbound v6 echo campaign incomplete");
         let spec = Spec::for_riscv64_kernel("/tmp/k").with_completion_gate(Arc::clone(&gate));
-        let Some(DoneReason::ObserverAbandoned(reason)) = gate_decision(&spec, || None) else {
+        let Some(DoneReason::ObserverAbandoned(reason)) = completion(&spec, false, || None) else {
             panic!("an abandoned gate must end the run at once");
         };
         assert_eq!(reason, "netstack peer: inbound v6 echo campaign incomplete");
@@ -5585,7 +5679,7 @@ mod tests {
         // nothing to diagnose from, which is why the pass carries it too.
         let spec = Spec::for_riscv64_kernel("/tmp/k");
         let Outcome::Pass { serial } =
-            outcome_from_done(DoneReason::CompletedByGate, &spec, "boot log".into())
+            outcome_from_done(DoneReason::Completed, &spec, "boot log".into())
         else {
             panic!("a gated completion is a pass");
         };
@@ -7085,43 +7179,42 @@ mod tests {
         let kernel =
             std::env::temp_dir().join(format!("tairix-qemu-kernel-{}.elf", std::process::id()));
         std::fs::write(&kernel, b"\x7fELF").expect("write placeholder kernel");
-        let s = Spec {
-            arch: Arch::X86_64,
-            kernel,
-            cpus: 1,
-            timeout: Duration::from_secs(60),
-            declared_runtime_ceiling: None,
-            declared_ram_mib: None,
-            cpu: None,
-            x86_64_topology: x86_64::Topology::Dense,
-            block_devices: vec![BlockDevice {
-                image: PathBuf::from("/definitely/not/a/real/disk.img"),
-            }],
-            net_devices: Vec::new(),
-            devices: AttachedDevices::NONE,
-            dma_translation: DmaTranslation::Absent,
-            pci_bypasses_unit: false,
-            interrupts: InterruptControllers::Default,
-            virtualization: false,
-            rtc_base_unix_secs: None,
-            audio_wav_path: None,
-            optical_disc: None,
-            usb_sticks: Vec::new(),
-            sound_card: crate::SoundCard::Virtio,
-            extra_args: Vec::new(),
-            input_keyboard: None,
-            input_typing: Vec::new(),
-            pointer_script: Vec::new(),
-            bounded_pointer_script: false,
-            serial_input: Vec::new(),
-            screendumps: Vec::new(),
-            monitor_commands: Vec::new(),
-            session: SessionKind::HeadlessTest,
-            reset_success_marker: None,
-            completion_gate: None,
-        };
+        let s = Spec::for_x86_64_kernel(kernel).with_virtio_blk("/definitely/not/a/real/disk.img");
         let err = Runner::run(&s, &Direct).expect_err("missing backing image should fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A Raspberry Pi 4 with no tree or no card, or asked for something its
+    /// model has nowhere to attach, is refused before QEMU starts.
+    #[test]
+    fn a_raspberry_pi_4_that_could_not_boot_as_asked_is_refused() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let nowhere = || PathBuf::from("/definitely/not/here");
+        let board = |tree: PathBuf, card: PathBuf| aarch64::RaspberryPi4 {
+            tree,
+            card,
+            elf: here.clone(),
+        };
+        let refusal = |spec: &Spec| validate_boot_inputs(spec).map_err(|e| e.kind());
+        let whole = || Spec::for_raspberry_pi_4(&here, board(here.clone(), here.clone()));
+        assert_eq!(refusal(&whole()), Ok(()));
+        for missing in [
+            board(nowhere(), here.clone()),
+            board(here.clone(), nowhere()),
+        ] {
+            let spec = Spec::for_raspberry_pi_4(&here, missing);
+            assert_eq!(refusal(&spec), Err(io::ErrorKind::NotFound));
+        }
+        for asked in [
+            whole().with_virtio_blk(&here),
+            whole().with_crypto_accelerator(),
+            Spec {
+                arch: Arch::Riscv64,
+                ..whole()
+            },
+        ] {
+            assert_eq!(refusal(&asked), Err(io::ErrorKind::Unsupported));
+        }
     }
 
     #[test]

@@ -120,6 +120,8 @@ _start_secondary_spintable_aarch64:
     add     x2, x19, #1
     madd    x0, x2, x1, x0
     mov     sp, x0
+    // The compiler may emit FP/SIMD in any Rust function, the first included.
+    bl      tairix_arch_aarch64_fp_enable
     mov     x0, x19
     bl      tairix_arch_aarch64_secondary_main
 .Lsecondary_park:

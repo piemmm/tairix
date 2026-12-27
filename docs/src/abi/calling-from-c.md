@@ -136,22 +136,19 @@ how the runtime library is resolved.
 The CC5 QEMU tests run the program above on **all three native Tier-1
 targets**: `tairix-test-c-program-qemu-riscv64` (riscv64 `virt`, U-mode),
 `tairix-test-c-program-qemu-aarch64` (aarch64 `virt`, EL0), and
-`tairix-test-c-program-qemu-x86_64` (x86_64, ring 3). Each build script builds
+`tairix-test-c-program-qemu-x86_64` (x86_64, ring 3), over the one judgement
+they share, `tests/integration/c_abi_vertical`. Its build script builds
 the crt0 + `tairix_sys_*` runtime shim (`tests/integration/cc5_program`) as a
 position-independent `staticlib`, compiles `main.c` with `tairix-cc`, links one
 PIE image (`CTarget::Riscv64` / `Aarch64` / `X86_64`), and converts it to an
 `rxe` blob carrying the kernel's compiled-in syscall CFI tag. On boot the test
-spawns the program through the production capability-checked, audited
-`tairix_kernel_core::spawn_and_enter` and installs a dispatch callback that
-services the program's `cap_query` / `clock_get` round-trips and asserts the
-`exit` code. A pass means the generated header, the syscall stub runtime, and
+spawns the program through the production spawn services, requires its
+`cap_query` to arrive once with exactly the one argument it passed, answers its
+`clock_get` with the reading the C source requires, and asserts the `exit`
+code. A pass means the generated header, the syscall stub runtime, and
 crt0 agree with the kernel — for genuinely C-compiled code.
 
-The aarch64 vertical first enables `CPACR_EL1.FPEN` (the NEON-vectorised
-decoder runs at EL1); the x86_64 vertical boots the production kernel pipeline
-(GDT user selectors / TSS / `IA32_LSTAR`) and enables `IA32_EFER.NXE` so the
-W^X No-Execute leaf bit is honoured. They run under `cargo xtask test --qemu`
-(not the host-only `cargo xtask ci` gate).
+They run under `cargo xtask test --qemu`, which `cargo xtask ci` runs too.
 
 ## Security posture
 

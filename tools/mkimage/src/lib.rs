@@ -48,7 +48,8 @@
 //! binary directly; see `docs/src/install/raspberry_pi.md`.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 
 use tairix_arch_aarch64::uart_init::CONSOLE_BAUD;
 
@@ -60,6 +61,7 @@ pub mod library;
 pub mod overlay;
 pub mod rootfs;
 
+pub use fatboot::BootFiles;
 pub use tairix_drv_fs_arxfs::{
     EntropySource, Keying, UnlockDescriptor, VolumeKey, VolumeProtection,
     UNLOCK_DEFAULT_ITERATIONS, UNLOCK_DESCRIPTOR_LEN, VOLUME_KEY_LEN,
@@ -67,7 +69,8 @@ pub use tairix_drv_fs_arxfs::{
 
 use firmware::FirmwareFile;
 use tairix_abi::{DriverError, MACHINE_ID_LEN};
-use tairix_syshelp::{DiskLayoutError, BOOT_PART_SECTORS};
+use tairix_partition::{mbr, PartitionType};
+use tairix_syshelp::{DiskLayoutError, BOOT_PART_SECTORS, SECTOR_BYTES};
 use tairix_users::{
     AccountState, Gid, GroupRecord, GroupsDb, Identity, Salt, Uid, UserRecord, UsersDb, STORAGE_GID,
 };
@@ -118,6 +121,8 @@ pub enum MkimageError {
     NetworkConfig,
     /// A first-party device-tree overlay could not be written.
     Overlay(&'static str),
+    /// An image to read back has no whole partition of the kind read.
+    NoPartition(PartitionType),
 }
 
 impl fmt::Display for MkimageError {
@@ -140,6 +145,7 @@ impl fmt::Display for MkimageError {
             Self::GroupsDb(msg) => write!(f, "group registry: {msg}"),
             Self::LibraryCatalog(msg) => write!(f, "program-library catalog: {msg}"),
             Self::Overlay(msg) => write!(f, "device-tree overlay: {msg}"),
+            Self::NoPartition(ty) => write!(f, "image: no whole {ty:?} partition in it"),
         }
     }
 }
@@ -174,18 +180,18 @@ impl ImageProfile {
     /// profile flag has one spelling (fail closed).
     #[must_use]
     pub fn from_label(name: &str) -> Option<Self> {
-        match name {
-            "debug" => Some(Self::Debug),
-            "installer" => Some(Self::Installer),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.label() == name)
     }
+
+    /// Every image profile, as [`Self::index`] numbers them.
+    pub const ALL: [Self; 2] = [Self::Debug, Self::Installer];
 
     /// The number of image profiles — the length a per-profile (or
     /// per-`(arch, profile)`) memo table indexed by [`Self::index`] must
-    /// have. Kept in lockstep with the variants by
-    /// `index_covers_every_profile`.
-    pub const COUNT: usize = 2;
+    /// have.
+    pub const COUNT: usize = Self::ALL.len();
 
     /// This profile's stable index, so a builder can memoise one composed
     /// artefact per `(arch, profile)` pair in a fixed-size array without a
@@ -581,6 +587,41 @@ pub fn build_rpi_image(
     Ok(RpiImage { image, unlock })
 }
 
+/// What the firmware loads off `card`, read off it as the firmware does.
+///
+/// # Errors
+///
+/// [`MkimageError::NoPartition`] for a card with no whole boot partition, or
+/// [`fatboot::boot_files`]'s.
+pub fn boot_files(card: &mut (impl Read + Seek)) -> Result<BootFiles, MkimageError> {
+    fatboot::boot_files(partition(card, PartitionType::FatBoot)?)
+}
+
+/// The bytes of `card`'s first partition of the kind `ty`.
+fn partition(card: &mut (impl Read + Seek), ty: PartitionType) -> Result<Vec<u8>, MkimageError> {
+    let mut whole = || {
+        let end = card.seek(SeekFrom::End(0)).ok()?;
+        card.rewind().ok()?;
+        let mut sector = [0; SECTOR_BYTES];
+        card.read_exact(&mut sector).ok()?;
+        let extent = extent(&sector, ty).filter(|extent| extent.end <= end)?;
+        let mut bytes = vec![0; usize::try_from(extent.end - extent.start).ok()?];
+        card.seek(SeekFrom::Start(extent.start)).ok()?;
+        card.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    whole().ok_or(MkimageError::NoPartition(ty))
+}
+
+/// The bytes of a card its first partition of the kind `ty` takes, as the
+/// table in its first sector gives them.
+fn extent(sector: &[u8; SECTOR_BYTES], ty: PartitionType) -> Option<Range<u64>> {
+    let part = mbr::parse(sector).ok()?.first_of_type(ty)?;
+    let bytes = |sectors: u64| sectors.checked_mul(SECTOR_BYTES as u64);
+    let start = bytes(part.start_lba)?;
+    Some(start..start.checked_add(bytes(part.block_count)?)?)
+}
+
 /// Cryptographic randomness from the host operating system
 /// (`/dev/urandom`), used for every volume's identity and, for an encrypted
 /// root, its descriptor salt and internal key hierarchy. Fails closed when the host source is
@@ -705,12 +746,12 @@ fn volume_key_to_hex(key: &VolumeKey) -> WipedBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use device::{MemBlock, SECTOR_BYTES};
+    use device::MemBlock;
+    use std::io::Cursor;
     use tairix_abi::driver::filesystem::{FilesystemRead, FilesystemWrite, NodeKind, NodeSecurity};
     use tairix_abi::CapabilityId;
     use tairix_drv_fs_arxfs::ARXFS;
     use tairix_drv_fs_fat32::Fat32;
-    use tairix_partition::{mbr, PartitionType};
     use tairix_users::STORAGE_GROUP;
 
     const TEST_KEY: VolumeKey = [0x42; VOLUME_KEY_LEN];
@@ -723,7 +764,7 @@ mod tests {
     #[test]
     fn index_covers_every_profile() {
         let mut seen = [false; ImageProfile::COUNT];
-        for profile in [ImageProfile::Debug, ImageProfile::Installer] {
+        for profile in ImageProfile::ALL {
             let idx = profile.index();
             assert!(idx < ImageProfile::COUNT, "{profile:?} index in range");
             assert!(!seen[idx], "{profile:?} index must be unique");
@@ -767,30 +808,34 @@ mod tests {
                 bytes: vec![0x22; 64],
             },
             FirmwareFile {
-                name: "bcm2711-rpi-4-b.dtb".into(),
+                name: firmware::DEVICE_TREE_NAME.into(),
                 bytes: vec![0x33; 512],
             },
         ]
     }
 
-    /// The byte range `ty`'s partition occupies in `image`, read from the
-    /// image's own partition table.
-    fn extent(image: &[u8], ty: PartitionType) -> core::ops::Range<usize> {
-        let table = mbr::parse(&image[..SECTOR_BYTES]).expect("the MBR parses");
-        let part = table.first_of_type(ty).expect("the partition is present");
-        let at = usize::try_from(part.start_lba).expect("fits usize") * SECTOR_BYTES;
-        at..at + usize::try_from(part.block_count).expect("fits usize") * SECTOR_BYTES
+    /// The bytes of `image`'s partition of the kind `ty`.
+    fn partition(image: &[u8], ty: PartitionType) -> Vec<u8> {
+        super::partition(&mut Cursor::new(image), ty).expect("the partition")
+    }
+
+    /// The bytes of `image` its partition of the kind `ty` takes.
+    fn taken(image: &[u8], ty: PartitionType) -> Range<usize> {
+        let sector = image.first_chunk().expect("a sector");
+        let extent = extent(sector, ty).expect("the partition");
+        let at = |byte| usize::try_from(byte).expect("fits usize");
+        at(extent.start)..at(extent.end)
     }
 
     /// The bytes of `image`'s data-root partition.
     fn root_partition(image: &[u8]) -> Vec<u8> {
-        image[extent(image, PartitionType::ARXFSRoot)].to_vec()
+        partition(image, PartitionType::ARXFSRoot)
     }
 
     /// Read the encoded unlock descriptor planted on a built image's FAT
     /// boot partition.
     fn read_unlock_descriptor(image: &[u8]) -> UnlockDescriptor {
-        let boot = image[extent(image, PartitionType::FatBoot)].to_vec();
+        let boot = partition(image, PartitionType::FatBoot);
         let mut fat = Fat32::open(MemBlock::from_bytes(boot).expect("whole sectors"))
             .expect("boot partition mounts");
         let root = fat.root();
@@ -816,7 +861,7 @@ mod tests {
         )
         .expect("image builds");
         assert_eq!(
-            extent(&built.image, PartitionType::ARXFSRoot).end,
+            taken(&built.image, PartitionType::ARXFSRoot).end,
             built.image.len(),
             "the image ends where its last partition does"
         );
@@ -830,13 +875,12 @@ mod tests {
         assert_eq!(built.image[446 + 32 + 4], mbr::PART_TYPE_ARXFS);
 
         // The boot partition mounts and carries the flat kernel.
-        let boot_extent = extent(&built.image, PartitionType::FatBoot);
         assert_eq!(
-            boot_extent.start,
+            taken(&built.image, PartitionType::FatBoot).start,
             1024 * 1024,
             "the boot partition is 1 MiB in"
         );
-        let boot = built.image[boot_extent].to_vec();
+        let boot = partition(&built.image, PartitionType::FatBoot);
         let mut fat = Fat32::open(MemBlock::from_bytes(boot).expect("whole sectors"))
             .expect("boot partition mounts");
         let root = fat.root();
@@ -884,9 +928,53 @@ mod tests {
         .expect("Groups registry exists");
     }
 
+    /// The kernel and the tree read off a card are the ones it was built with,
+    /// and bytes holding no whole card, or one with nothing to boot, answer
+    /// with why.
+    #[test]
+    fn what_the_firmware_loads_is_read_back_off_the_card() {
+        let built = build_rpi_image(
+            &test_kernel_elf(),
+            &test_firmware(),
+            &mut TestEntropy(9),
+            ImageKind::plaintext(ImageProfile::Installer),
+            &[],
+            &[],
+            &test_network_conf(),
+        )
+        .expect("image builds");
+        let read = |card: &[u8]| boot_files(&mut Cursor::new(card));
+        let files = read(&built.image).expect("a bootable card");
+        assert_eq!(
+            files.kernel,
+            elfflat::elf_to_flat(&test_kernel_elf(), elfflat::KERNEL_LOAD_ADDR).expect("flat")
+        );
+        assert_eq!(files.tree, vec![0x33; 512]);
+
+        let boot = taken(&built.image, PartitionType::FatBoot);
+        for cut in [&b""[..], &built.image[..boot.end - 1]] {
+            assert!(matches!(
+                read(cut),
+                Err(MkimageError::NoPartition(PartitionType::FatBoot))
+            ));
+        }
+        let mut blank = built.image;
+        blank[boot].fill(0);
+        assert!(matches!(read(&blank), Err(MkimageError::BootPartition(_))));
+    }
+
+    /// The pinned tree is the one the discovery tests read.
+    #[test]
+    fn the_shipped_device_tree_is_the_one_discovery_is_tested_on() {
+        assert_eq!(
+            firmware::DEVICE_TREE_NAME,
+            tairix_fuzzseed::firmware::PI4_DTB
+        );
+    }
+
     #[test]
     fn the_system_partition_mounts_read_only_and_carries_the_skeleton() {
-        use tairix_partition::{parse_partition_table, PartitionBlock, PartitionType};
+        use tairix_partition::{parse_partition_table, PartitionBlock};
 
         let built = build_rpi_image(
             &test_kernel_elf(),

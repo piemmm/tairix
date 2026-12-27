@@ -976,9 +976,13 @@ pub fn uptime_ms() -> u64 {
     read_cntpct()
 }
 
-/// Enable Advanced SIMD / floating-point at EL1 (`CPACR_EL1.FPEN = 0b11`,
-/// do-not-trap), followed by an `isb` so the change is in effect before
-/// the next instruction, and put this CPU under the IEEE default `FPCR`.
+/// `CPACR_EL1` with `FPEN` (bits `[21:20]`) letting EL0 and EL1 use FP/SIMD,
+/// and every other field zero, trapping SVE and SME.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+const CPACR_FP_ONLY: u64 = 0b11 << 20;
+
+/// Make FP/SIMD usable on the calling CPU and put it under the IEEE default
+/// `FPCR`.
 ///
 /// `CPACR_EL1` is written whole, so SVE and
 /// SME stay trapped whatever the firmware left: this port switches neither
@@ -987,35 +991,25 @@ pub fn uptime_ms() -> u64 {
 /// flush denormals or round differently from its siblings in any kernel
 /// computation that never came from EL0.
 ///
-/// The trampolines leave FP/SIMD trapping, and the compiler lowers ordinary
-/// Rust — a `memcpy`, the log formatter — to it, so the port's entry runs
-/// this on each CPU before anything else: the boot CPU through
-/// [`init_vectors`](crate::exceptions::init_vectors), a secondary as its
-/// first act. Nothing beyond the entry ever finds FP/SIMD trapped.
+/// Called by the boot CPU's entry (`boot.s`) and each secondary's (`smp.s`)
+/// before their first Rust instruction: any Rust function may use FP/SIMD, and
+/// one's very entry may save `d8`–`d15`. Clobbers `x0`; touches no stack.
 ///
 /// # Safety
 ///
-/// Runs on this CPU before any FP/SIMD instruction executes on it. It writes
-/// EL1 control registers alone, granting no cross-privilege authority, and
-/// is a no-op to repeat.
+/// Only the entry assembly may call it, at EL1.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub(crate) unsafe fn enable_fp_el1() {
-    // `CPACR_EL1.FPEN` is bits [21:20]; `0b11` means "do not trap FP/SIMD
-    // at EL0 or EL1". Every other field zero traps SVE, SME and nothing else.
-    const FP_ONLY: u64 = 0b11 << 20;
-    // SAFETY: writes `CPACR_EL1` (the EL1 FP/SIMD trap control), then `isb`
-    // so FP is enabled before the `FPCR` write it gates. Per this function's
-    // contract it runs before any FP instruction, so no live FP state depends
-    // on the `FPCR` it replaces; neither write confers authority.
-    unsafe {
-        core::arch::asm!(
-            "msr CPACR_EL1, {cpacr}",
-            "isb",
-            "msr FPCR, xzr",
-            cpacr = in(reg) FP_ONLY,
-            options(nostack, preserves_flags),
-        );
-    }
+#[unsafe(naked)]
+#[no_mangle]
+unsafe extern "C" fn tairix_arch_aarch64_fp_enable() {
+    core::arch::naked_asm!(
+        "mov x0, #{cpacr}",
+        "msr CPACR_EL1, x0",
+        "isb",
+        "msr FPCR, xzr",
+        "ret",
+        cpacr = const CPACR_FP_ONLY,
+    )
 }
 
 /// Park the calling CPU forever (the panic bridge and the downstream

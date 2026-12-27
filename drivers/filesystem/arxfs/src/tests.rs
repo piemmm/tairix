@@ -2136,9 +2136,8 @@ fn logged(
     bytes: alloc::vec::Vec<u8>,
     audit: &'static IntegrityRecorder,
 ) -> (ARXFS<MemBlock>, NodeId) {
-    let mut fs = ARXFS::open(MemBlock::from_bytes(bytes, 512, 256), TEST_KEYING)
-        .expect("remount")
-        .with_integrity_log(IntegrityLog::new(audit));
+    let mut fs = ARXFS::open(MemBlock::from_bytes(bytes, 512, 256), TEST_KEYING).expect("remount");
+    fs.set_integrity_log(IntegrityLog::new(audit));
     let node = fs.lookup(fs.root(), b"f").expect("lookup");
     (fs, node)
 }
@@ -2205,8 +2204,8 @@ fn a_block_the_device_could_not_read_is_its_error_and_no_data_fault() {
         MemBlock::from_bytes(bytes, 512, 256).fail_reads_of(phys),
         TEST_KEYING,
     )
-    .expect("remount")
-    .with_integrity_log(IntegrityLog::new(audit));
+    .expect("remount");
+    fs.set_integrity_log(IntegrityLog::new(audit));
     let node = fs.lookup(fs.root(), b"f").expect("lookup");
     let mut out = [0u8; 64];
     let refused = fs.read_at(node, 0, &mut out);
@@ -3038,7 +3037,8 @@ fn cached_fmt() -> (alloc::sync::Arc<CacheCounts>, ARXFS<MemBlock>) {
         counts: alloc::sync::Arc::clone(&counts),
         entries: alloc::collections::BTreeMap::new(),
     };
-    let fs = fmt(512, 256, 32).with_cluster_cache(alloc::boxed::Box::new(cache));
+    let mut fs = fmt(512, 256, 32);
+    fs.set_cluster_cache(alloc::boxed::Box::new(cache));
     (counts, fs)
 }
 
@@ -3241,7 +3241,8 @@ fn a_wrong_sized_cache_entry_fails_closed_instead_of_stalling() {
         fn purge(&mut self) {}
     }
 
-    let mut fs = fmt(512, 256, 32).with_cluster_cache(alloc::boxed::Box::new(LyingCache));
+    let mut fs = fmt(512, 256, 32);
+    fs.set_cluster_cache(alloc::boxed::Box::new(LyingCache));
     let root = fs.root();
     let c = fs
         .create(root, b"c", NodeKind::RegularFile, &FILE_RECORD)
@@ -10501,13 +10502,13 @@ fn a_stack_cost_leaves_the_measuring_callers_own_frame_out() {
 
 #[test]
 fn a_mutation_costs_the_same_stack_whatever_the_tree_depth() {
-    // Half the 32 KiB thread stack the kernel hosts this driver on. What the
+    // A quarter of the thread stack the kernel hosts this driver on. What the
     // whole chain spends is the driver's on-stack block staging, a chain of
     // block-sized buffers down the write path, not the tree edit: the
     // mutation's own frames are a few hundred bytes each.
     const STACK_BUDGET: usize = 16 * 1024;
 
-    // The kernel hosts this driver on a 32 KiB thread stack behind a guard
+    // The kernel hosts this driver on a fixed thread stack behind a guard
     // page, so a mutation whose stack grows per tree level faults on an
     // ordinary write to a fragmented file. Both trees below take the same
     // insert and the same remove; what must not differ is how deep the stack
@@ -11403,15 +11404,16 @@ const SPANNING_EXTENTS: u64 = 1200;
 
 /// Bound `fs` as a host bounds a mount on the smallest machine a volume may be
 /// mounted on, so the write-back ceiling is one transfer window.
-fn floor_bounded(fs: ARXFS<MemBlock>) -> ARXFS<MemBlock> {
+fn floor_bounded(mut fs: ARXFS<MemBlock>) -> ARXFS<MemBlock> {
     let gauge: &'static ReportedPressure = Box::leak(Box::new(ReportedPressure::unknown()));
     gauge.report(PressureBand::Normal);
-    fs.with_writeback_bound(
+    fs.bound_writeback(
         FLOOR_MACHINE_BYTES,
         gauge,
         Arc::new(PinnedAccounting::new()),
     )
-    .expect("the floor machine bounds the volume")
+    .expect("the floor machine bounds the volume");
+    fs
 }
 
 /// Every inode the pending-delete set names.

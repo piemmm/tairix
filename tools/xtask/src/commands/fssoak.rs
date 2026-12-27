@@ -33,6 +33,7 @@ use std::ffi::OsString;
 
 use tairix_fuzzseed::{FSSOAK_BUDGET_ENV, FSSOAK_BYTES_ENV};
 
+use crate::commands::filter::Filter;
 use crate::commands::parallel::{self, Job};
 use crate::commands::soak::{self, Budget, Flags, Mode};
 use crate::Context;
@@ -100,8 +101,9 @@ pub const TARGETS: &[Target] = &[
 pub struct Options {
     /// How long each filesystem soaks; `None` (a zero `--secs`) is one pass.
     pub budget: Option<Budget>,
-    /// Optional target filter (`--target <name>`); runs all when `None`.
-    pub only: Option<String>,
+    /// The filesystems named (`--target <name>`, once for each); runs all
+    /// where none is.
+    pub only: Filter,
     /// `--list`: print the registry and exit without running anything.
     pub list: bool,
 }
@@ -114,7 +116,7 @@ pub struct Options {
 /// value, or two budget flags that contradict each other.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut budget = Flags::default();
-    let mut only: Option<String> = None;
+    let mut only = Filter::default();
     let mut list = false;
 
     let mut iter = args.iter();
@@ -130,19 +132,11 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
         }
         match flag {
             "--list" => list = true,
-            "--target" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "fssoak: `--target` requires a filesystem name".to_string())?;
-                let name = value
-                    .to_str()
-                    .ok_or_else(|| "fssoak: `--target` value is not valid UTF-8".to_string())?;
-                only = Some(name.to_string());
-            }
+            "--target" => only.take("fssoak", flag, &mut iter)?,
             other => {
                 return Err(format!(
                     "fssoak: unexpected argument {other:?}; usage: \
-                     cargo xtask fssoak [--quick | --soak] [--target NAME] \
+                     cargo xtask fssoak [--quick | --soak] [--target NAME]... \
                      [--secs N | --until T (with --target)] [--list]"
                 ));
             }
@@ -161,23 +155,8 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
 /// # Errors
 /// Returns an error if `--target` names a filesystem that is not
 /// registered.
-pub fn selected(opts: &Options) -> Result<Vec<Target>, String> {
-    let targets = match opts.only.as_deref() {
-        None => TARGETS.to_vec(),
-        Some(name) => match TARGETS.iter().find(|t| t.name == name) {
-            Some(t) => vec![*t],
-            None => {
-                return Err(format!(
-                    "fssoak: unknown filesystem `{name}`; known: {}",
-                    TARGETS
-                        .iter()
-                        .map(|t| t.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            }
-        },
-    };
+pub fn selected(opts: &Options) -> Result<Vec<&'static Target>, String> {
+    let targets = opts.only.named("fssoak", "--target", TARGETS, |t| t.name)?;
     soak::one_target_per_window("fssoak", opts.budget, targets.len())?;
     Ok(targets)
 }
@@ -228,7 +207,7 @@ mod tests {
     fn defaults_to_quick_running_every_target() {
         let opts = parse(&argv(&[])).expect("empty args parse");
         assert_eq!(opts.budget, Some(Budget::For(QUICK)));
-        assert!(opts.only.is_none());
+        assert!(!opts.only.given());
         assert!(!opts.list);
         assert_eq!(selected(&opts).expect("all targets").len(), TARGETS.len());
     }

@@ -238,7 +238,10 @@ mod tests {
         assert!(claim_and_bind(&held, &node(), lines, OWNER, &|_| Vec::new()).is_err());
         assert_eq!(held.claims.get(), 1);
         assert!(
-            lines.table.bind_kernel(LINE, OWNER, Vec::new()).is_ok(),
+            lines
+                .table
+                .bind_kernel(LINE, None, OWNER, Vec::new())
+                .is_ok(),
             "the line was never bound"
         );
     }

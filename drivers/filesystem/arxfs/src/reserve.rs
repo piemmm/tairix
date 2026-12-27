@@ -244,14 +244,13 @@ impl<B: Block> ARXFS<B> {
     ///
     /// [`DriverError::ReadOnly`] on a read-only handle, or the device's
     /// error while the reserve's runs are chosen.
-    pub fn with_system_reserve(mut self, write_set: &[u64]) -> Result<Self, DriverError> {
+    pub fn hold_system_reserve(&mut self, write_set: &[u64]) -> Result<(), DriverError> {
         self.deny_if_read_only()?;
         let cost = write_set.iter().fold(0u64, |sum, &bytes| {
             sum.saturating_add(rewrite_cost(self.block_size, bytes))
         });
         self.system_write_cost = Some(cost);
-        self.retarget_reserve()?;
-        Ok(self)
+        self.retarget_reserve()
     }
 
     /// The blocks the reserve is held at.

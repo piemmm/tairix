@@ -842,7 +842,7 @@ fn resource_kind_name(kind: HwResourceKind) -> &'static str {
         HwResourceKind::Reset => "RESET",
         HwResourceKind::PowerDomain => "POWER_DOMAIN",
         HwResourceKind::DmaContext => "DMA_CONTEXT",
-        HwResourceKind::IrqQuiesce => "IRQ_QUIESCE",
+        HwResourceKind::IrqGate => "IRQ_GATE",
     }
 }
 

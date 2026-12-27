@@ -67,35 +67,32 @@ const WRITEBACK_BOUND_REFUSED: EventId = EventId(4146);
 /// [`DriverError::OutOfMemory`] when the volume's pinned ledger cannot be
 /// allocated or listed.
 pub fn bound_volume<B: Block>(
-    fs: ARXFS<B>,
+    fs: &mut ARXFS<B>,
     volume: u64,
     pressure: &'static MemoryPressure,
     sink: &'static (dyn Sink + Sync),
-) -> Result<ARXFS<B>, DriverError> {
+) -> Result<(), DriverError> {
     let pinned = Arc::try_new(PinnedAccounting::within(&WRITEBACK_SHARE))
         .map_err(|_| DriverError::OutOfMemory)?;
     // Budget from discovered physical RAM, exactly as the volume's clean
     // caches are (the growable kernel heap's bootstrap size is no longer the
     // memory to size anything against); falls back to the bootstrap size
     // before RAM is published.
-    let bounded = fs.with_writeback_bound(
+    let bounded = fs.bound_writeback(
         tairix_kernel_core::memstats::cache_backing_bytes(),
         pressure,
         Arc::clone(&pinned),
     );
     match bounded {
-        Ok(fs) => {
-            // A volume whose pinned row the registry cannot list would pin
-            // unwritten memory nothing shows, so its mount is refused.
-            tairix_kernel_core::memstats::MEM_STATS
-                .register_pinned_ledger(PinnedLedger::new(
-                    PINNED_LABEL,
-                    ReclaimOwner::FilesystemVolume { volume },
-                    pinned,
-                ))
-                .map_err(|_| DriverError::OutOfMemory)?;
-            Ok(fs)
-        }
+        // A volume whose pinned row the registry cannot list would pin
+        // unwritten memory nothing shows, so its mount is refused.
+        Ok(()) => tairix_kernel_core::memstats::MEM_STATS
+            .register_pinned_ledger(PinnedLedger::new(
+                PINNED_LABEL,
+                ReclaimOwner::FilesystemVolume { volume },
+                pinned,
+            ))
+            .map_err(|_| DriverError::OutOfMemory),
         Err(err) => {
             log(
                 sink,
@@ -156,7 +153,7 @@ mod tests {
         static AMPLE: Ample = Ample;
         let pressure: &'static MemoryPressure =
             tairix_kernel_core::forever(alloc::boxed::Box::new(MemoryPressure::over(&AMPLE)));
-        let fs = ARXFS::format(
+        let mut fs = ARXFS::format(
             RamBlock::new(1 << 14),
             64,
             Keying::Plaintext,
@@ -164,7 +161,7 @@ mod tests {
         )
         .expect("format");
         let refused = tairix_fuzzseed::meter::refusing_above(0, || {
-            bound_volume(fs, 1, pressure, &NullSink).err()
+            bound_volume(&mut fs, 1, pressure, &NullSink).err()
         });
         assert_eq!(refused, Some(DriverError::OutOfMemory));
     }

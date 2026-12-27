@@ -123,56 +123,25 @@ fn main() -> ExitCode {
 /// Translate a [`Runner::run`] result into a process exit code, printing
 /// the captured serial log on a non-pass outcome.
 fn report(result: std::io::Result<Outcome>) -> ExitCode {
-    match result {
-        Ok(Outcome::Pass { .. }) => ExitCode::SUCCESS,
-        Ok(Outcome::Fail { status, serial }) => {
-            eprintln!("tairix-qemu-run: FAIL (qemu status {status})");
-            eprint!("{serial}");
-            ExitCode::from(1)
-        }
-        Ok(Outcome::Timeout {
-            budget,
-            serial,
-            cpu_state,
-        }) => {
-            eprintln!(
-                "tairix-qemu-run: HUNG: the guest fell silent for its whole {budget:?} inactivity budget; the transcript's last line is the stall point"
-            );
-            eprint!("{serial}");
-            eprintln!("--- guest cpu state at the kill ---");
-            eprint!("{cpu_state}");
-            ExitCode::from(2)
-        }
-        Ok(Outcome::RuntimeCeilingExceeded {
-            ceiling,
-            silent_for,
-            serial,
-            cpu_state,
-        }) => {
-            eprintln!(
-                "tairix-qemu-run: UNFINISHED at the {ceiling:?} runtime ceiling \
-                 (guest still alive, silent for {silent_for:?})"
-            );
-            eprint!("{serial}");
-            eprintln!("--- guest cpu state at the kill ---");
-            eprint!("{cpu_state}");
-            ExitCode::from(2)
-        }
-        Ok(Outcome::Fatal {
-            record,
-            serial,
-            cpu_state,
-        }) => {
-            eprintln!("tairix-qemu-run: FATAL: the guest's kernel stopped: {record}");
-            eprint!("{serial}");
-            eprintln!("--- guest cpu state at the record ---");
-            eprint!("{cpu_state}");
-            ExitCode::from(1)
-        }
+    let outcome = match result {
+        Ok(outcome) => outcome,
         Err(e) => {
             eprintln!("tairix-qemu-run: could not spawn QEMU: {e}");
-            ExitCode::from(3)
+            return ExitCode::from(3);
         }
+    };
+    let Some(failure) = outcome.failure() else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("tairix-qemu-run: {}", failure.how);
+    eprint!("{}", outcome.serial());
+    if let Some((when, state)) = failure.state {
+        eprintln!("--- guest cpu state {when} ---");
+        eprint!("{state}");
+    }
+    match outcome {
+        Outcome::Timeout { .. } | Outcome::RuntimeCeilingExceeded { .. } => ExitCode::from(2),
+        Outcome::Pass { .. } | Outcome::Fail { .. } | Outcome::Fatal { .. } => ExitCode::from(1),
     }
 }
 

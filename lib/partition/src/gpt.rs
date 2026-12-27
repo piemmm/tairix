@@ -11,7 +11,7 @@
 //! CRC are all checked before any extent is trusted, and a malformed
 //! table is rejected whole.
 
-use crate::{Partition, PartitionError, PartitionTable, PartitionType};
+use crate::{block_buffer, Partition, PartitionError, PartitionTable, PartitionType};
 use tairix_abi::driver::block::{Block, BlockGeometry, MAX_BLOCK_LEN};
 
 /// GPT header signature: the ASCII bytes `"EFI PART"`.
@@ -66,8 +66,6 @@ pub enum GptError {
     /// A present entry's `first_lba`/`last_lba` is reversed or runs past
     /// the device.
     BadExtent,
-    /// More present partitions than the neutral table holds.
-    TooManyPartitions,
 }
 
 /// Classify a GPT type GUID into the scheme-neutral [`PartitionType`].
@@ -130,36 +128,33 @@ fn parse_header(block: &[u8]) -> Result<Header, GptError> {
 ///
 /// # Errors
 ///
-/// [`PartitionError::Device`] on a read fault.
+/// [`PartitionError::Device`] on a read fault, or
+/// [`PartitionError::OutOfMemory`].
 pub fn is_gpt_disk<B: Block>(dev: &mut B, geo: &BlockGeometry) -> Result<bool, PartitionError> {
     let bs = geo.block_size as usize;
     if bs == 0 || bs > MAX_BLOCK_LEN || geo.block_count < 2 {
         return Ok(false);
     }
-    let mut block = [0u8; MAX_BLOCK_LEN];
-    let buf = &mut block[..bs];
-    dev.read_blocks(1, buf)?;
-    Ok(parse_header(buf).is_ok())
+    let mut block = block_buffer(bs)?;
+    dev.read_blocks(1, &mut block)?;
+    Ok(parse_header(&block).is_ok())
 }
 
 /// Parse the GPT partition table off `dev`.
 ///
 /// # Errors
 ///
-/// [`PartitionError::Gpt`] for a malformed table or
-/// [`PartitionError::Device`] on a read fault.
+/// [`PartitionError::Gpt`] for a malformed table,
+/// [`PartitionError::Device`] on a read fault, or
+/// [`PartitionError::OutOfMemory`].
 pub fn parse<B: Block>(dev: &mut B, geo: &BlockGeometry) -> Result<PartitionTable, PartitionError> {
     let bs = geo.block_size as usize;
     if bs == 0 || bs > MAX_BLOCK_LEN {
         return Err(PartitionError::NoScheme);
     }
-    let mut block = [0u8; MAX_BLOCK_LEN];
-
-    let header = {
-        let buf = &mut block[..bs];
-        dev.read_blocks(1, buf)?;
-        parse_header(buf).map_err(PartitionError::Gpt)?
-    };
+    let mut block = block_buffer(bs)?;
+    dev.read_blocks(1, &mut block)?;
+    let header = parse_header(&block).map_err(PartitionError::Gpt)?;
 
     // Each logical block must hold at least one entry, or the scan below
     // could not make forward progress (no spin).
@@ -173,11 +168,10 @@ pub fn parse<B: Block>(dev: &mut B, geo: &BlockGeometry) -> Result<PartitionTabl
     let mut parsed = 0u32;
     let mut lba = header.entries_lba;
     while parsed < header.num_entries {
-        let buf = &mut block[..bs];
-        dev.read_blocks(lba, buf)?;
+        dev.read_blocks(lba, &mut block)?;
         let mut off = 0;
         while parsed < header.num_entries && off + ENTRY_LEN <= bs {
-            let entry = &buf[off..off + ENTRY_LEN];
+            let entry = &block[off..off + ENTRY_LEN];
             crc.update(entry);
             collect_entry(entry, geo, &mut table)?;
             off += entry_size;
@@ -211,13 +205,11 @@ fn collect_entry(
         return Err(PartitionError::Gpt(GptError::BadExtent));
     }
     let block_count = last_lba - first_lba + 1;
-    table
-        .push(Partition {
-            ty: classify(&type_guid),
-            start_lba: first_lba,
-            block_count,
-        })
-        .map_err(|_| PartitionError::Gpt(GptError::TooManyPartitions))
+    table.push(Partition {
+        ty: classify(&type_guid),
+        start_lba: first_lba,
+        block_count,
+    })
 }
 
 fn rd_u32(b: &[u8], off: usize) -> u32 {

@@ -37,11 +37,10 @@
 //! and enabled on every machine that arch runs on. Runtime feature detection
 //! (CPUID, an ID register, the QEMU CPU model) decides whether
 //! [`HardwareRng::try_fill`] actually produces bytes; when it cannot, the draw
-//! fails closed with [`EntropyError::Unavailable`] and the kernel reserve
-//! simply stays unseeded rather than weakening to predictable output. The
-//! charter forbids trusting any single source alone, so a port's hardware RNG
-//! is one mixed input — additional software sources (boot-time timing jitter,
-//! an interrupt-arrival pool) are a tracked follow-up, not built here.
+//! fails closed with [`EntropyError::Unavailable`]. No single source is
+//! trusted alone, so the kernel mixes the port's with timing jitter, interrupt
+//! arrivals and the firmware's boot seed, and its reserve stays unseeded, never
+//! weakened to predictable output, only where none of them answers.
 
 use tairix_rng::{EntropyError, HardwareRng};
 
