@@ -1,6 +1,5 @@
 //! Unit tests for [`View`]: a client's picture taken opaque, refused whole for
-//! damage it does not hold, and enlarged into its window's content only where
-//! the content lacks it.
+//! damage it does not hold, and enlarged only where its enlargement lacks it.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,7 +11,6 @@ use tairix_abi::Errno;
 use super::View;
 use crate::color::Pixel;
 use crate::geometry::Rect;
-use crate::surface::Surface;
 
 /// A 4 × 2 picture shown at twice its size from the content's (2, 1).
 fn spec() -> WindowView {
@@ -56,6 +54,12 @@ fn whole() -> DamageRect {
     }
 }
 
+/// What the view shows of content column `x` of row `y`, enlarged.
+fn enlarged(view: &View, x: usize, y: u32) -> Option<Pixel> {
+    let (from, row) = view.enlarged_row(y)?;
+    row.get(x.checked_sub(from)?).copied()
+}
+
 /// A view let go leaves nothing of its picture behind.
 #[test]
 fn a_view_let_go_overwrites_its_picture() {
@@ -78,7 +82,7 @@ fn a_taken_picture_is_opaque_and_in_red_green_blue_order() {
         .0
         .iter()
         .all(|dot| *dot == [30, 20, 10, 255]));
-    assert!(!view.overlaid(), "the content lacks it");
+    assert!(!view.current(), "not enlarged yet");
 }
 
 #[test]
@@ -112,27 +116,26 @@ fn damage_the_picture_does_not_hold_is_refused_whole() {
 }
 
 #[test]
-fn the_overlay_draws_what_the_content_lacks_and_then_nothing() {
+fn the_enlargement_is_drawn_where_it_lacks_the_picture_and_then_not_at_all() {
     let mut view = View::new(spec()).expect("a view");
     let (surface, bytes) = frame([0, 0, 200, 0]);
     view.take(&surface, &bytes, &[whole()]).expect("taken");
-    let mut content = Surface::new(12, 6).expect("content");
-    assert_eq!(view.overlay(&mut content), Some(Rect::new(2, 1, 8, 4)));
-    assert!(view.overlaid());
+    assert_eq!(view.enlarged_row(1), None, "nothing holds it yet");
+    assert_eq!(view.enlarge(), Some(Rect::new(2, 1, 8, 4)));
+    assert!(view.current());
     let red = Pixel {
         r: 200,
         g: 0,
         b: 0,
         a: 255,
     };
-    assert_eq!(content.get(2, 1), Some(red), "the placement's corner");
-    assert_eq!(content.get(9, 4), Some(red), "and the opposite one");
-    assert_eq!(
-        content.get(1, 1).map(|dot| dot.a),
-        Some(0),
-        "nothing outside it"
-    );
-    assert_eq!(view.overlay(&mut content), None, "nothing new to draw");
+    assert_eq!(enlarged(&view, 2, 1), Some(red), "the placement's corner");
+    assert_eq!(enlarged(&view, 9, 4), Some(red), "and the opposite one");
+    assert_eq!(enlarged(&view, 1, 1), None, "nothing outside it");
+    assert_eq!(enlarged(&view, 10, 1), None);
+    assert_eq!(view.enlarged_row(0), None);
+    assert_eq!(view.enlarged_row(5), None);
+    assert_eq!(view.enlarge(), None, "nothing new to draw");
     // A change to the picture's second row reaches the placement's lower half.
     let corner = DamageRect {
         x: 0,
@@ -141,13 +144,37 @@ fn the_overlay_draws_what_the_content_lacks_and_then_nothing() {
         height_px: 1,
     };
     view.take(&surface, &bytes, &[corner]).expect("taken");
-    assert_eq!(view.overlay(&mut content), Some(Rect::new(2, 3, 8, 2)));
-    view.invalidate();
+    assert!(!view.current());
+    assert_eq!(view.enlarge(), Some(Rect::new(2, 3, 8, 2)));
+    assert_eq!(view.enlarged_bytes(), 8 * 4 * size_of::<Pixel>());
+
+    view.let_enlarged_go();
+    assert_eq!((view.enlarged_row(1), view.enlarged_bytes()), (None, 0));
     assert_eq!(
-        view.overlay(&mut content),
+        view.enlarge(),
         Some(Rect::new(2, 1, 8, 4)),
-        "an overwritten placement is drawn whole"
+        "one given back is drawn whole"
     );
+}
+
+/// A view placed anew is enlarged anew, at the size it is placed at.
+#[test]
+fn a_view_placed_anew_is_enlarged_whole_at_its_new_size() {
+    let mut view = View::new(spec()).expect("a view");
+    assert_eq!(view.enlarge(), Some(Rect::new(2, 1, 8, 4)));
+    let wider = WindowView {
+        placement: DamageRect {
+            x: 0,
+            y: 3,
+            width_px: 12,
+            height_px: 2,
+        },
+        ..spec()
+    };
+    view.respec(wider).expect("respecified");
+    assert!(!view.current());
+    assert_eq!(view.enlarge(), Some(Rect::new(0, 3, 12, 2)));
+    assert_eq!(view.enlarged_row(3).map(|(_, row)| row.len()), Some(12));
 }
 
 #[test]

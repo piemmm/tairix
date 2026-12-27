@@ -8,19 +8,20 @@
 //! order dependence a real pool could expose is exercised with no thread
 //! involved.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::{DamageList, DamageRect, DisplayFormat, DisplayMode};
+use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode};
 use tairix_abi::Errno;
 use tairix_geometry::{Rect, Region};
 use tairix_parallel::{JobRunner, Reversed, SERIAL};
 use tairix_raster::{Color, Pixel, Surface};
 
 use super::{
-    decode, decode_list, decode_region, encode, holds, lay_judged_into, lay_opaque,
-    lay_opaque_into, lay_opaque_region,
+    decode, encode, lay_opaque, lay_opaque_into, lay_opaque_region, ClientFrame, FrameRow,
 };
+use crate::region::{FrameRegion, SharedFrame};
 use crate::scanout::ChannelOrder;
 
 const WIDTH: u32 = 40;
@@ -87,14 +88,33 @@ fn whole() -> DamageRect {
     }
 }
 
-/// Encode `source` and decode it straight back, answering the recovered surface
-/// and the rectangle the decode reported as changed.
-fn round_trip(source: &Surface, mode: &DisplayMode, runner: &dyn JobRunner) -> (Surface, Rect) {
+/// A client's memory holding `bytes`.
+struct Held(Vec<u8>);
+
+impl FrameRegion for Held {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// `bytes` as the frame a client presented laid out per `mode`.
+fn presented(bytes: Vec<u8>, mode: &DisplayMode) -> Result<ClientFrame, Errno> {
+    let len = bytes.len();
+    ClientFrame::new(SharedFrame::new(Arc::new(Held(bytes)), 0, len)?, mode)
+}
+
+/// `source` encoded and presented per `mode`.
+fn presenting(source: &Surface, mode: &DisplayMode) -> ClientFrame {
     let mut frame = frame_for(mode);
-    encode(source, &mut frame, mode, whole(), runner).expect("encode");
-    let mut target = blank();
-    let changed = decode(&frame, &mut target, mode, whole(), runner).expect("decode");
-    (target, changed)
+    encode(source, &mut frame, mode, DamageRect::full(mode), &SERIAL).expect("encode");
+    presented(frame, mode).expect("a whole frame")
+}
+
+/// Every pixel of `row`, read at once.
+fn read(row: FrameRow<'_>) -> Vec<Pixel> {
+    let mut pixels = vec![Pixel::TRANSPARENT; row.len()];
+    assert_eq!(row.read(&mut pixels), row.len());
+    pixels
 }
 
 #[test]
@@ -102,13 +122,78 @@ fn a_frame_round_trips_every_pixel_in_both_channel_orders() {
     let source = painted();
     for format in [DisplayFormat::Rgba8888, DisplayFormat::Bgra8888] {
         let mode = packed(format);
-        let (recovered, changed) = round_trip(&source, &mode, &SERIAL);
+        let mut frame = frame_for(&mode);
+        encode(&source, &mut frame, &mode, whole(), &SERIAL).expect("encode");
+        let mut recovered = blank();
+        decode(&frame, &mut recovered, &mode, whole(), &SERIAL).expect("decode");
         assert_eq!(
             recovered.pixels(),
             source.pixels(),
             "{format:?} lost or reordered a channel"
         );
-        assert_eq!(changed, Rect::new(0, 0, WIDTH, HEIGHT));
+        let read_in_place = presenting(&source, &mode);
+        assert_eq!(read_in_place.size(), (WIDTH, HEIGHT));
+        for y in 0..HEIGHT {
+            let (_, row) = source.row_span(y, 0, WIDTH).expect("a row");
+            assert_eq!(read(read_in_place.row(y)), row, "{format:?} row {y}");
+        }
+        assert!(read_in_place.row(HEIGHT).is_empty());
+    }
+}
+
+/// A row's pixels are the client's to write: whatever it wrote, each is read
+/// premultiplied, one at a time or in a run, and laid opaque with the colour it
+/// carried.
+#[test]
+fn a_row_a_client_wrote_out_of_range_is_read_clamped_and_laid_opaque() {
+    let mode = packed(DisplayFormat::Bgra8888);
+    let mut frame = frame_for(&mode);
+    // Brighter than its own coverage, and colour with no coverage at all.
+    frame[..8].copy_from_slice(&[255, 90, 200, 100, 7, 8, 9, 0]);
+    let held = presented(frame, &mode).expect("a whole frame");
+    let row = held.row(0).within(0..2);
+    let clamped = Pixel {
+        r: 100,
+        g: 90,
+        b: 100,
+        a: 100,
+    };
+    assert_eq!(read(row), [clamped, Pixel::TRANSPARENT]);
+    assert_eq!(row.pixel(0), Some(clamped));
+    assert_eq!(row.pixel(2), None);
+    let opaque = [
+        Color::rgb(200, 90, 255).premultiply(),
+        Color::rgb(9, 8, 7).premultiply(),
+    ];
+    let mut laid = [Pixel::TRANSPARENT; 2];
+    assert_eq!(row.read_opaque(&mut laid), 2);
+    assert_eq!(laid, opaque);
+    let mut bytes = [0u8; 8];
+    assert_eq!(row.relay_opaque(ChannelOrder::Rgba, &mut bytes), 2);
+    assert_eq!(bytes, [200, 90, 255, 255, 9, 8, 7, 255]);
+}
+
+/// A row's opacity is what its alphas say, in either order, and a part of it is
+/// that part alone.
+#[test]
+fn a_row_answers_where_it_is_opaque() {
+    for format in [DisplayFormat::Rgba8888, DisplayFormat::Bgra8888] {
+        let mut source = blank();
+        source.fill(Color::rgb(3, 200, 90));
+        for x in [20, 23, 31] {
+            source.set(x, 4, Color::rgba(1, 2, 3, 254).premultiply());
+        }
+        let held = presenting(&source, &packed(format));
+        let row = held.row(4);
+        assert_eq!(row.leading_opaque(), 20, "{format:?}");
+        assert_eq!(row.leading_translucent(), 0);
+        assert_eq!(row.within(20..WIDTH as usize).leading_translucent(), 1);
+        assert_eq!(row.translucent_ends(), Some((20, 31)));
+        assert_eq!(row.within(21..30).translucent_ends(), Some((2, 2)));
+        assert_eq!(row.within(0..20).translucent_ends(), None);
+        assert_eq!(held.row(3).translucent_ends(), None);
+        assert_eq!(row.within(35..99).len(), 5, "as many as it has");
+        assert!(row.within(99..120).is_empty());
     }
 }
 
@@ -312,6 +397,10 @@ fn a_region_laid_into_a_display_frame_matches_a_lay_then_an_encode() {
 /// opaque lay does, writing nothing.
 #[test]
 fn a_judged_lay_writes_what_an_opaque_one_does_and_says_whether_it_was_opaque() {
+    let judge = |frame: &[u8], mode: &DisplayMode, into: (&mut [u8], usize), region, runner| {
+        let held = presented(frame.to_vec(), mode).expect("a whole frame");
+        held.lay_judged_into((into.0, into.1, ChannelOrder::Bgra), region, runner)
+    };
     let (width, height) = (120u32, 80u32);
     let mode = DisplayMode {
         width_px: width,
@@ -340,57 +429,33 @@ fn a_judged_lay_writes_what_an_opaque_one_does_and_says_whether_it_was_opaque() 
         &SERIAL,
     )
     .expect("laid");
-    for runner in [&SERIAL as &dyn JobRunner, &Reversed::new(8)] {
+    let reversed = Reversed::new(8);
+    for runner in [&SERIAL as &dyn JobRunner, &reversed] {
         let mut target = vec![0x11u8; len];
-        let passed = lay_judged_into(
-            &frame,
-            &mode,
-            (&mut target, stride, ChannelOrder::Bgra),
-            &damage,
-            runner,
-        )
-        .expect("laid");
-        assert!(passed, "every pixel laid is opaque");
+        let passed = judge(&frame, &mode, (&mut target, stride), &damage, runner);
+        assert_eq!(passed, Ok(true), "every pixel laid is opaque");
         assert!(target == expected, "the display frame differs");
     }
     let outside = (79 * width + 119) as usize * 4 + 3;
     frame[outside] = 0x40;
     let mut target = vec![0x11u8; len];
     assert_eq!(
-        lay_judged_into(
-            &frame,
-            &mode,
-            (&mut target, stride, ChannelOrder::Bgra),
-            &damage,
-            &SERIAL
-        ),
+        judge(&frame, &mode, (&mut target, stride), &damage, &SERIAL),
         Ok(true),
         "a pixel no rectangle names is not judged"
     );
     let inside = (20 * width + 70) as usize * 4 + 3;
     frame[inside] = 0x80;
-    for runner in [&SERIAL as &dyn JobRunner, &Reversed::new(8)] {
+    for runner in [&SERIAL as &dyn JobRunner, &reversed] {
         assert_eq!(
-            lay_judged_into(
-                &frame,
-                &mode,
-                (&mut target, stride, ChannelOrder::Bgra),
-                &damage,
-                runner
-            ),
+            judge(&frame, &mode, (&mut target, stride), &damage, runner),
             Ok(false),
             "one pixel short of opaque fails the lay"
         );
     }
     let mut short = vec![0x11u8; stride * 40];
     assert_eq!(
-        lay_judged_into(
-            &frame,
-            &mode,
-            (&mut short, stride, ChannelOrder::Bgra),
-            &damage,
-            &SERIAL
-        ),
+        judge(&frame, &mode, (&mut short, stride), &damage, &SERIAL),
         Err(Errno::OutOfRange),
         "rows past the frame's end"
     );
@@ -465,15 +530,9 @@ fn splitting_the_conversion_changes_nothing_it_produces() {
     encode(&source, &mut split_frame, &mode, whole(), &splitting()).expect("encode");
     assert_eq!(serial_frame, split_frame, "a band wrote different bytes");
 
-    // A decode over an already-populated surface, so the change detection —
-    // which is what the bands have to agree on — is exercised rather than a
-    // first fill.
-    let mut serial_target = painted();
-    serial_target.set(3, 5, Color::rgba(1, 2, 3, 255).premultiply());
-    let mut split_target = serial_target.clone();
-    let serial_changed =
-        decode(&serial_frame, &mut serial_target, &mode, whole(), &SERIAL).expect("decode");
-    let split_changed = decode(
+    let (mut serial_target, mut split_target) = (blank(), blank());
+    decode(&serial_frame, &mut serial_target, &mode, whole(), &SERIAL).expect("decode");
+    decode(
         &split_frame,
         &mut split_target,
         &mode,
@@ -481,42 +540,7 @@ fn splitting_the_conversion_changes_nothing_it_produces() {
         &splitting(),
     )
     .expect("decode");
-    assert_eq!(serial_changed, split_changed, "the bands' union disagreed");
     assert_eq!(serial_target.pixels(), split_target.pixels());
-}
-
-#[test]
-fn an_unchanged_frame_reports_no_damage() {
-    let source = painted();
-    let mode = packed(DisplayFormat::Rgba8888);
-    let mut frame = frame_for(&mode);
-    encode(&source, &mut frame, &mode, whole(), &SERIAL).expect("encode");
-
-    let mut target = painted();
-    for runner in [&SERIAL as &dyn JobRunner, &splitting()] {
-        let changed = decode(&frame, &mut target, &mode, whole(), runner).expect("decode");
-        assert_eq!(changed, Rect::EMPTY, "an identical present reported damage");
-    }
-}
-
-#[test]
-fn the_reported_damage_is_the_box_of_the_pixels_that_really_changed() {
-    let mode = packed(DisplayFormat::Rgba8888);
-    let source = painted();
-    let mut frame = frame_for(&mode);
-    encode(&source, &mut frame, &mode, whole(), &SERIAL).expect("encode");
-
-    // Two far-apart differences: their bounding box is the answer, and it is
-    // deliberately much smaller than the whole-window damage declared.
-    let mut target = painted();
-    target.set(4, 6, Color::rgba(255, 255, 255, 255).premultiply());
-    target.set(9, 11, Color::rgba(255, 255, 255, 255).premultiply());
-    for runner in [&SERIAL as &dyn JobRunner, &splitting()] {
-        let mut probe = target.clone();
-        let changed = decode(&frame, &mut probe, &mode, whole(), runner).expect("decode");
-        assert_eq!(changed, Rect::new(4, 6, 6, 6));
-        assert_eq!(probe.pixels(), source.pixels(), "the frame did not land");
-    }
 }
 
 #[test]
@@ -533,8 +557,7 @@ fn a_sub_rectangle_touches_nothing_outside_itself() {
     let mut frame = frame_for(&mode);
     encode(&source, &mut frame, &mode, damage, &splitting()).expect("encode");
     let mut target = blank();
-    let changed = decode(&frame, &mut target, &mode, damage, &splitting()).expect("decode");
-    assert_eq!(changed, Rect::new(8, 4, 6, 3));
+    decode(&frame, &mut target, &mode, damage, &splitting()).expect("decode");
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let inside = (8..14).contains(&x) && (4..7).contains(&y);
@@ -548,138 +571,25 @@ fn a_sub_rectangle_touches_nothing_outside_itself() {
     }
 }
 
-/// A list converts each of its rectangles and reports what each changed; one
-/// refused anywhere in it writes none of the others, so a hostile present
-/// never half-converts a window.
 #[test]
-fn a_list_converts_each_part_and_refused_anywhere_writes_nothing() {
-    let mode = packed(DisplayFormat::Rgba8888);
-    let source = painted();
-    let mut frame = frame_for(&mode);
-    encode(&source, &mut frame, &mode, whole(), &splitting()).expect("encode");
-    let first = DamageRect {
-        x: 0,
-        y: 0,
-        width_px: 4,
-        height_px: 2,
-    };
-    let second = DamageRect {
-        x: 6,
-        y: 3,
-        width_px: 2,
-        height_px: 2,
-    };
-    let mut target = blank();
-    let mut reported = Vec::new();
-    let both = DamageList::new(&[first, second]).expect("a list");
-    decode_list(&frame, &mut target, &mode, &both, &splitting(), |rect| {
-        reported.push(rect);
-    })
-    .expect("decode");
-    assert_eq!(reported, [Rect::new(0, 0, 4, 2), Rect::new(6, 3, 2, 2)]);
-
-    let past = DamageRect {
-        x: 0,
-        y: HEIGHT - 1,
-        width_px: WIDTH,
-        height_px: 2,
-    };
-    let refused = DamageList::new(&[first, past]).expect("a list");
-    let mut untouched = blank();
-    reported.clear();
-    assert_eq!(
-        decode_list(
-            &frame,
-            &mut untouched,
-            &mode,
-            &refused,
-            &splitting(),
-            |rect| {
-                reported.push(rect);
-            }
-        ),
-        Err(Errno::OutOfRange)
-    );
-    assert_eq!(untouched.pixels(), blank().pixels(), "nothing was written");
-    assert!(reported.is_empty());
-}
-
-/// A region converts what of it lies inside the surface, rectangle by
-/// rectangle, as a list naming the same rectangles does; one the frame cannot
-/// hold refuses it all.
-#[test]
-fn a_region_converts_as_the_list_of_its_rectangles_and_refused_anywhere_writes_nothing() {
-    let mode = packed(DisplayFormat::Bgra8888);
-    let source = painted();
-    let mut frame = frame_for(&mode);
-    encode(&source, &mut frame, &mode, whole(), &splitting()).expect("encode");
-    let mut region = Region::from(Rect::new(0, 0, 4, 2));
-    region.add(Rect::new(6, 3, 2, 2));
-    region.add(Rect::new(
-        i32::try_from(WIDTH).expect("small") - 3,
-        10,
-        9,
-        4,
-    ));
-    let mut by_region = blank();
-    let mut reported = Vec::new();
-    decode_region(
-        &frame,
-        &mut by_region,
-        &mode,
-        &region,
-        &splitting(),
-        |rect| {
-            reported.push(rect);
-        },
-    )
-    .expect("decode");
-    let list = DamageList::new(&[
-        DamageRect {
-            x: 0,
-            y: 0,
-            width_px: 4,
-            height_px: 2,
-        },
-        DamageRect {
-            x: 6,
-            y: 3,
-            width_px: 2,
-            height_px: 2,
-        },
-        DamageRect {
-            x: WIDTH - 3,
-            y: 10,
-            width_px: 3,
-            height_px: 4,
-        },
-    ])
-    .expect("a list");
-    let mut by_list = blank();
-    decode_list(&frame, &mut by_list, &mode, &list, &splitting(), |_| {}).expect("decode");
-    assert_eq!(by_region.pixels(), by_list.pixels());
-    assert_eq!(reported.len(), 3, "{reported:?}");
-
-    let mut untouched = blank();
-    let short = &frame[..(mode.stride_bytes as usize) * 12];
-    assert_eq!(
-        decode_region(short, &mut untouched, &mode, &region, &splitting(), |_| {}),
-        Err(Errno::OutOfRange)
-    );
-    assert_eq!(untouched.pixels(), blank().pixels(), "nothing was written");
-}
-
-#[test]
-fn a_frame_holds_its_surface_only_with_every_row_whole() {
+fn a_frame_is_read_in_place_only_with_every_row_whole() {
     let good = packed(DisplayFormat::Rgba8888);
     let len = frame_for(&good).len();
-    assert_eq!(holds(&good, len), Ok(()));
-    assert_eq!(holds(&good, len - 1), Err(Errno::OutOfRange), "a row short");
+    let refusal = |len: usize, mode: &DisplayMode| presented(vec![0; len], mode).err();
+    assert_eq!(refusal(len, &good), None);
     assert_eq!(
-        holds(&mode(DisplayFormat::Rgba8888, WIDTH * 4 - 4), len),
-        Err(Errno::OutOfRange),
+        refusal(len - 1, &good),
+        Some(Errno::OutOfRange),
+        "a row short"
+    );
+    assert_eq!(
+        refusal(len, &mode(DisplayFormat::Rgba8888, WIDTH * 4 - 4)),
+        Some(Errno::OutOfRange),
         "a stride narrower than a row"
     );
+    let longer = presented(vec![0xff; 2 * len], &good).expect("every row, and more");
+    let held = |y| longer.row(y).pixels.len();
+    assert_eq!([held(HEIGHT - 1), held(HEIGHT)], [WIDTH as usize, 0]);
 }
 
 /// Every refusal shape, asserted to leave the target exactly as it was: a

@@ -1423,11 +1423,11 @@ impl LastPresent {
 /// Where a window's presents stand ([`WindowClient::present_state`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PresentState {
-    /// None is unanswered: the frame the session is not reading is the
+    /// None is unanswered: the frame after the one last presented is the
     /// application's to draw.
     Idle,
-    /// One is unanswered, so both frames are the session's: the next paint
-    /// waits for [`Answer::FrameReturned`] ([`WindowClient::owe_frame`]).
+    /// One is unanswered, so the frame after it may still be on show: the next
+    /// paint waits for [`Answer::FrameReturned`] ([`WindowClient::owe_frame`]).
     InFlight,
     /// One waits for room, naming this frame, which the session has not yet
     /// been sent: the frame may be drawn again and presented again, and the
@@ -1913,9 +1913,9 @@ impl<T: WindowTransport> WindowClient<T> {
     /// `damage` changed.
     ///
     /// Posted, so it never waits. The session shows the frame with its next
-    /// one, answering at once when the window held no frame it had yet to
-    /// show and otherwise once it shows that one; until then it reads both
-    /// of the window's frames, so a window has one present in flight and
+    /// one, and answers once the frame after it in the region may be drawn: at
+    /// once, unless it still shows that one or the window held a frame it had
+    /// yet to show. A window has one present in flight, and
     /// [`Self::present_state`] says when the next may be drawn. A present the
     /// endpoint has no room for waits for room, and one made while it waits
     /// is sent with it as one. A refusal arrives later as
@@ -1980,8 +1980,8 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Where window `window_id`'s presents stand, once every answer that has
-    /// landed is taken in: whether the frame the session is not reading may
-    /// be drawn, or a paint must wait for [`Answer::FrameReturned`].
+    /// landed is taken in: whether the next frame may be drawn, or a paint
+    /// must wait for [`Answer::FrameReturned`].
     pub fn present_state(&mut self, window_id: u64) -> PresentState {
         self.reap_posted();
         let present = self.posted.iter().find(|posting| {
@@ -2235,9 +2235,9 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Say what of its frame this client's own top-level window `window_id`
-    /// supports: a command it does not keeps its control's slot, disabled, and
-    /// a window with no title band is moved by nothing of its own. Only the
-    /// newest is sent while one is in flight.
+    /// supports: a command it does not is not in its title band, and a window
+    /// with no title band is moved by nothing of its own. Only the newest is
+    /// sent while one is in flight.
     ///
     /// # Errors
     ///

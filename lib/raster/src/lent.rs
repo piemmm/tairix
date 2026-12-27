@@ -162,6 +162,14 @@ fn pixels_of_mut(bytes: &mut [u8]) -> &mut [Pixel] {
     unsafe { core::slice::from_raw_parts_mut(quads.as_mut_ptr().cast::<Pixel>(), len) }
 }
 
+/// `quads` read as pixels as they stand, premultiplied or not.
+#[allow(unsafe_code)] // As `pixels_of_mut`.
+pub(crate) fn pixels_of(quads: &[[u8; 4]]) -> &[Pixel] {
+    // SAFETY: as for `pixels_of_mut`, the shared borrow of `quads` passing to
+    // the returned slice.
+    unsafe { core::slice::from_raw_parts(quads.as_ptr().cast::<Pixel>(), quads.len()) }
+}
+
 #[cfg(test)]
 #[path = "lent_tests.rs"]
 mod tests;

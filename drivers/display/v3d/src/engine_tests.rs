@@ -13,7 +13,7 @@ use tairix_gpu::{
 };
 
 use super::*;
-use crate::gpu_model::{Knobs, Model};
+use crate::gpu_model::{Knobs, Model, MOST_HZ};
 
 /// Every request this binary makes, metered per thread, so a test can have
 /// the heap refuse the engine's.
@@ -75,12 +75,17 @@ pub(super) fn rig() -> Rig {
 }
 
 impl Rig {
+    /// Step the engine until it has no more to do at once.
+    pub(crate) fn step(&mut self) {
+        while self.engine.step() {}
+    }
+
     /// Step the engine as long as something would wake it: a nudge, or the
     /// interrupt it waits on, which a late GPU raises in its own time.
     pub(crate) fn settle(&mut self) {
         for _ in 0..10_000 {
             let sent = self.model.counts().nudges;
-            self.engine.step();
+            self.step();
             let nudged = self.model.counts().nudges != sent;
             let raised = self.engine.serves_interrupt() && self.model.raised();
             if self.engine.busy() {
@@ -97,16 +102,34 @@ impl Rig {
         panic!("the engine never settled");
     }
 
+    /// Have the GPU idle until it rests.
+    pub(super) fn rest(&mut self) {
+        self.settle();
+        self.model.advance(REST_AFTER_NS);
+        self.step();
+        assert_eq!(self.engine.rests_at(), None, "at rest");
+    }
+
     pub(crate) fn context(&self) -> Context {
         self.device
             .create_context(&ContextDesc::default())
             .expect("a context")
     }
 
+    /// What the back end and the engine share.
+    pub(crate) fn shared(&self) -> &Shared<Model> {
+        &self.engine.shared
+    }
+
     /// A job of `context`'s, taken before the engine starts it.
     pub(crate) fn job(&self, context: &Context) -> Job<V3d<Model>> {
         let (_memory, buffer) = make_buffer(context, 4096);
         queue_fill(context, &buffer, 0);
+        self.queued()
+    }
+
+    /// The next job queued, taken before the engine starts it.
+    pub(crate) fn queued(&self) -> Job<V3d<Model>> {
         let job = self.engine.shared.work.lock().jobs.pop_front();
         job.expect("queued")
     }
@@ -300,11 +323,11 @@ fn memory_let_go_while_the_gpu_runs_is_given_back_once_its_job_is_answered() {
     let (memory, buffer) = make_buffer(&context, 4096);
     let (spare, spare_buffer) = make_buffer(&context, 4096);
     let fence = queue_fill(&context, &buffer, 7);
-    rig.engine.step();
+    rig.step();
     assert!(rig.engine.busy(), "the fill runs");
     let (carves, charged) = (rig.model.carves(), context.memory_used().allocations);
     drop((spare_buffer, spare));
-    rig.engine.step();
+    rig.step();
     assert_eq!(rig.model.carves(), carves, "kept while the GPU runs");
     assert_eq!(context.memory_used().allocations, charged, "and charged");
     rig.settle();
@@ -365,6 +388,7 @@ fn a_context_gone_has_its_domain_ended() {
     assert_eq!(rig.model.domains(), before + 1);
     drop((buffer, memory, context));
     rig.settle();
+    assert_eq!(rig.engine.shared.work.lock().contexts(), 0);
     assert_eq!(rig.model.domains(), before, "ended");
     assert_eq!(rig.model.carves(), 0, "its arena and memory gone");
     assert_eq!(rig.model.breaches(), [], "never ended while current");
@@ -447,7 +471,7 @@ fn a_limit_short_of_what_the_device_keeps_is_refused_before_it_is_made() {
     assert_eq!(rig.model.counts().domains, made + 1);
     assert_eq!(rig.model.domains(), live, "ended at once");
     assert_eq!(rig.model.carves(), 0, "neither carved");
-    assert!(rig.engine.shared.work.lock().retiring.is_empty());
+    assert_eq!(rig.engine.shared.work.lock().contexts(), 0);
 }
 
 /// A job whose binning asks for its overflow pool once is given it and
@@ -497,7 +521,7 @@ fn a_hung_job_is_answered_overran_at_its_deadline_and_the_gpu_reset() {
     });
     let fence = queue_fill(&context, &buffer, 1);
     for _ in 0..8 {
-        rig.engine.step();
+        rig.step();
     }
     assert!(rig.engine.busy(), "the job runs on");
     let resets = rig.model.counts().resets;
@@ -597,7 +621,7 @@ fn a_reset_stopping_work_records_what_the_gpu_read_of_it_first() {
         log[at..at + 3],
         [
             Record::Probed {
-                work: Phase::Binning,
+                work: Some(Phase::Binning),
                 probes,
             },
             Record::Counted {
@@ -688,15 +712,15 @@ fn a_job_lost_between_its_frames_goes_with_no_reset() {
     commands.fill_buffer(&buffer, 0, size, 1).expect("recorded");
     let fence = submit(&context, &commands);
     let counts = rig.model.counts();
-    rig.engine.step();
+    rig.step();
     assert!(rig.model.deliver(), "binned");
-    rig.engine.step();
+    rig.step();
     assert!(rig.model.deliver(), "rendered");
     assert_eq!(rig.model.counts().frames, counts.frames + 1);
     assert!(rig.engine.busy(), "a frame to come");
 
     rig.overrun();
-    rig.engine.step();
+    rig.step();
     assert!(!rig.engine.busy());
     assert_eq!(
         fence.wait(Duration64::ZERO),
@@ -863,7 +887,7 @@ fn a_doomed_job_s_memory_is_held_until_a_reset_answers() {
     assert_eq!(fence.wait(Duration64::ZERO), Err(Error::Lost(Loss::Fault)));
     let carves = rig.model.carves();
     drop((fence, buffer, memory, context));
-    rig.engine.step();
+    rig.step();
     assert_eq!(
         rig.model.carves(),
         carves,
@@ -907,7 +931,7 @@ fn a_reset_refused_before_the_hold_keeps_the_domain_current() {
     assert_eq!(rig.engine.current, current, "it may run on");
     let carves = rig.model.carves();
     drop((spare_buffer, spare));
-    rig.engine.step();
+    rig.step();
     assert_eq!(rig.model.carves(), carves, "kept while the GPU may run on");
 
     rig.model.set(Knobs::default());
@@ -971,7 +995,7 @@ fn windows_a_failed_settle_left_mapped_are_given_back_by_the_next_reset() {
         reason: DriverError::DeviceFault
     }));
     drop((buffer, memory, context));
-    rig.engine.step();
+    rig.step();
     assert_eq!(rig.model.carves(), 0, "nothing held of a GPU reset");
 
     rig.model.set(Knobs::default());
@@ -1014,13 +1038,13 @@ fn a_context_gone_while_its_domain_may_be_walked_waits_for_a_reset_to_end() {
     let before = rig.device.heap_taken();
     drop(first);
 
-    tairix_fuzzseed::meter::refusing_after(0, || rig.engine.step());
+    tairix_fuzzseed::meter::refusing_after(0, || rig.step());
     assert_eq!(
         rig.engine.shared.work.lock().retiring.len(),
         1,
         "kept until there is room"
     );
-    rig.engine.step();
+    rig.step();
     assert_eq!(
         rig.logged(|record| matches!(record, Record::EndDeferred { .. })),
         1
@@ -1179,15 +1203,51 @@ fn a_stray_interrupt_is_cleared_while_idle() {
     let mut rig = rig();
     rig.model.raise_stray(regs::INT_FRDONE | regs::INT_OUTOMEM);
     assert!(rig.model.raised());
-    rig.engine.step();
+    rig.step();
     assert!(!rig.model.raised(), "cleared");
     assert_eq!(rig.model.counts().resets, 1, "the open's alone");
-    assert_eq!(rig.engine.log.0, []);
+    assert_eq!(rig.engine.log.0, [clocked(MOST_HZ)], "the open's alone");
+}
+
+/// The record of the GPU's clocks both running at `hz`.
+fn clocked(hz: u64) -> Record {
+    Record::Clocked {
+        rates: Rates {
+            own_hz: hz,
+            memory_hz: Some(hz),
+        },
+    }
+}
+
+/// The rates a working GPU's clocks run at are recorded as it is woken, and
+/// again only once raising them answers others, as a board short of power or too
+/// hot does.
+#[test]
+fn the_rates_the_clocks_run_at_are_recorded_as_they_change() {
+    let mut rig = rig();
+    let context = rig.context();
+    let (_memory, buffer) = make_buffer(&context, 4096);
+    let raised = |rig: &mut Rig, most_hz| {
+        rig.model.set(Knobs {
+            most_hz,
+            ..Knobs::default()
+        });
+        rig.model.advance(REST_AFTER_NS);
+        rig.step();
+        fill(rig, &context, &buffer, 1).expect("done");
+        rig.engine.log.0.clone()
+    };
+    let (full, low) = (clocked(MOST_HZ), clocked(MOST_HZ / 2));
+    assert_eq!(raised(&mut rig, None), [full], "raised as before");
+    assert_eq!(raised(&mut rig, Some(MOST_HZ / 2)), [full, low]);
+    assert_eq!(raised(&mut rig, Some(MOST_HZ / 2)), [full, low]);
+    assert_eq!(raised(&mut rig, None), [full, low, full]);
 }
 
 /// The clock works from the open, whose reset needs it running, and from
 /// each job's start once it rested; it rests once the GPU has idled long
-/// enough, jobs closer together than that asking nothing of it.
+/// enough, jobs closer together than that asking nothing of it, and never under
+/// one, however long that takes.
 #[test]
 fn the_clock_works_from_a_job_and_rests_once_the_gpu_idles() {
     let mut rig = rig();
@@ -1202,15 +1262,28 @@ fn the_clock_works_from_a_job_and_rests_once_the_gpu_idles() {
     assert!(rig.engine.rests_at().is_some(), "idle, the clock working");
 
     rig.model.advance(REST_AFTER_NS / 2);
-    rig.engine.step();
+    rig.step();
     assert_eq!(paced(&rig), (1, 0), "not idle long enough");
     rig.model.advance(REST_AFTER_NS / 2);
-    rig.engine.step();
+    rig.step();
     assert_eq!(paced(&rig), (1, 1));
     assert_eq!(rig.engine.rests_at(), None);
 
     fill(&mut rig, &context, &buffer, 3).expect("done");
     assert_eq!(paced(&rig), (2, 1));
+
+    rig.model.set(Knobs {
+        late: true,
+        ..Knobs::default()
+    });
+    let fence = queue_fill(&context, &buffer, 4);
+    rig.step();
+    assert_eq!(rig.engine.rests_at(), None, "a job in hand");
+    rig.model.advance(REST_AFTER_NS);
+    rig.step();
+    assert_eq!(paced(&rig), (2, 1), "however long it takes");
+    rig.settle();
+    fence.wait(Duration64::ZERO).expect("done");
     assert_eq!(rig.model.breaches(), []);
 }
 
@@ -1232,7 +1305,7 @@ fn a_clock_that_will_not_change_leaves_the_gpu_running() {
     assert!(holds_only(&memory, 4096, 5));
     assert_eq!(refusals(&rig), 1);
     rig.model.advance(REST_AFTER_NS);
-    rig.engine.step();
+    rig.step();
     assert_eq!(refusals(&rig), 2, "and once for the rest");
 
     fill(&mut rig, &context, &buffer, 6).expect("done");

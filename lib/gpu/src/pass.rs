@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use tairix_collections::{Key, SlotKey};
+use tairix_inline::ArrayVec;
 use tairix_util::mathf;
 
 use crate::backend::Backend;
@@ -18,7 +19,8 @@ use crate::format::{Aspects, Format, FormatFeatures};
 use crate::host::owned;
 use crate::image::{ClearValue, ImageUsage, ViewDimension};
 use crate::info::{BufferUsage, DeviceInfo};
-use crate::model::{BindSetKey, BufferKey, ContextState, RenderPipelineKey, ViewKey};
+use crate::memory::overlaps;
+use crate::model::{BindSetKey, BufferKey, BufferState, ContextState, RenderPipelineKey, ViewKey};
 use crate::objects::ImageView;
 use crate::render::{RenderPipeline, RenderPipelineState};
 use crate::resource::ViewState;
@@ -891,6 +893,151 @@ impl<B: Backend> PassWork<B> {
     }
 }
 
+/// The most bind sets of a pass's storing draws what a later pass reads is
+/// judged against: with more, its vertices wait for the pass to be drawn.
+pub(crate) const MAX_STORING_SETS: usize = 16;
+
+/// How many parts of what a pass's draws read are looked for in what work before
+/// it writes, and how many more for each draw: with more, its vertices wait, so
+/// judging them costs little beside writing them, whatever their sets hold.
+pub(crate) const JUDGED_PARTS: usize = 4096;
+const JUDGED_PARTS_A_DRAW: usize = 16;
+
+impl<B: Backend> PassWork<B> {
+    /// What it renders to: each colour attachment, what its samples resolve
+    /// into, and its depth-stencil.
+    fn attachments(&self) -> impl Iterator<Item = Touched> + '_ {
+        let colour = self.colour.iter().flat_map(|target| {
+            core::iter::once(&target.view)
+                .chain(&target.resolve)
+                .map(|view| touched(view))
+        });
+        colour.chain(self.depth_stencil.iter().map(|depth| touched(&depth.view)))
+    }
+
+    /// What drawing its draws `drawn` writes: its attachments, and what their
+    /// stages may store. [`None`] where there is more than is judged.
+    pub(crate) fn written(&self, drawn: Range<usize>) -> Option<Written<'_, B>> {
+        let mut attachments = ArrayVec::new();
+        for attachment in self.attachments() {
+            attachments.try_push(attachment).ok()?;
+        }
+        Some(Written {
+            attachments,
+            stored: storing_sets(self.draws.get(drawn)?)?,
+            copied: None,
+        })
+    }
+
+    /// Whether the vertices of its draws `shaded` may be shaded, their indices
+    /// and records read among it, while work run before it is still writing
+    /// `written`. They may where shading them writes nothing, and nothing they
+    /// read is among that.
+    pub(crate) fn shades_beside(&self, shaded: Range<usize>, written: &Written<'_, B>) -> bool {
+        let Some(shaded) = self.draws.get(shaded) else {
+            return false;
+        };
+        let mut left = JUDGED_PARTS + JUDGED_PARTS_A_DRAW.saturating_mul(shaded.len());
+        let mut looks_for = |parts: usize| {
+            let within = parts <= left;
+            left = left.saturating_sub(parts);
+            within
+        };
+        let mut last: Option<&DrawWork<B>> = None;
+        shaded.iter().all(|draw| {
+            // What the draw before had in the same place is judged already.
+            let mut read = last.into_iter().flat_map(DrawWork::sources);
+            let mut bound = last.into_iter().flat_map(|last| &last.sets);
+            let apart = !draw.pipeline.stages.writes[0]
+                && draw.sources().all(|(memory, span)| {
+                    let same = |held: (&Arc<B::Memory>, Range<u64>)| {
+                        Arc::ptr_eq(held.0, memory) && held.1 == span
+                    };
+                    read.next().is_some_and(same)
+                        || (looks_for(written.places()) && !written.meets_span(memory, &span))
+                })
+                && draw.sets.iter().all(|set| {
+                    bound.next().is_some_and(|held| Arc::ptr_eq(held, set))
+                        || (looks_for(written.parts_met_by(set)) && !written.meets_seen(set))
+                });
+            last = Some(draw);
+            apart
+        })
+    }
+}
+
+/// What work writes while a pass after it may be shaded.
+pub(crate) struct Written<'w, B: Backend> {
+    attachments: ArrayVec<Touched, { 2 * MAX_PASS_ATTACHMENTS + 1 }>,
+    /// The bind sets of the draws whose stages may store.
+    stored: ArrayVec<&'w Arc<BindSetState<B>>, MAX_STORING_SETS>,
+    /// The memory and bytes of the buffer a copy lands in.
+    copied: Option<(usize, Range<u64>)>,
+}
+
+impl<B: Backend> Written<'_, B> {
+    /// Whether it writes a byte of `span` of `memory`.
+    fn meets_span(&self, memory: &Arc<B::Memory>, span: &Range<u64>) -> bool {
+        let memory = identity(memory);
+        let mut attachments = self.attachments.iter();
+        let mut stored = self.stored.iter();
+        let mut copied = self.copied.iter();
+        attachments.any(|held| held.meets_bytes(memory, span))
+            || stored.any(|held| held.reach.stores_meet(memory, span))
+            || copied.any(|(into, all)| *into == memory && overlaps(all, span))
+    }
+
+    /// Whether it writes anything `set`'s vertex stage sees.
+    fn meets_seen(&self, set: &BindSetState<B>) -> bool {
+        let mut attachments = self.attachments.iter();
+        let mut stored = self.stored.iter();
+        let mut copied = self.copied.iter();
+        attachments.any(|held| set.reach.vertex_meets(held))
+            || stored.any(|held| set.reach.vertex_meets_stores(&held.reach))
+            || copied.any(|(into, all)| set.reach.vertex_meets_span(*into, all))
+    }
+
+    /// How many places a span is looked for in it.
+    fn places(&self) -> usize {
+        self.attachments.len() + self.stored.len() + usize::from(self.copied.is_some())
+    }
+
+    /// How many parts are looked for to tell what `set`'s vertex stage sees from
+    /// it.
+    fn parts_met_by(&self, set: &BindSetState<B>) -> usize {
+        let stores = self.stored.iter();
+        let parts = stores.map(|held| set.reach.vertex_parts_in_stores(&held.reach));
+        parts.fold(self.places(), usize::saturating_add)
+    }
+
+    /// What a copy into `buffer` writes: any of it.
+    pub(crate) fn copy_into(buffer: &BufferState<B>) -> Self {
+        let all = buffer.offset..buffer.offset + buffer.size;
+        Self {
+            attachments: ArrayVec::new(),
+            stored: ArrayVec::new(),
+            copied: Some((identity(&buffer.memory), all)),
+        }
+    }
+}
+
+/// The bind sets of those of `draws` whose stages may store, or [`None`] where
+/// there are more than are judged.
+fn storing_sets<B: Backend>(
+    draws: &[DrawWork<B>],
+) -> Option<ArrayVec<&Arc<BindSetState<B>>, MAX_STORING_SETS>> {
+    let mut stored: ArrayVec<&Arc<BindSetState<B>>, MAX_STORING_SETS> = ArrayVec::new();
+    let storing = draws
+        .iter()
+        .filter(|draw| draw.pipeline.stages.writes != [false; 2]);
+    for set in storing.flat_map(|draw| &draw.sets) {
+        if !stored.iter().any(|held| Arc::ptr_eq(held, set)) {
+            stored.try_push(set).ok()?;
+        }
+    }
+    Some(stored)
+}
+
 /// An attachment's image and the one level and layer it renders to, of a
 /// two-dimensional view made for `usage`, in a format the device states the
 /// use and its sample count of.
@@ -1413,4 +1560,4 @@ fn check_viewport(info: &DeviceInfo, viewport: &Viewport) -> Result<(), Error> {
 
 #[cfg(test)]
 #[path = "pass_tests.rs"]
-mod tests;
+pub(crate) mod tests;

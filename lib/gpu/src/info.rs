@@ -451,6 +451,39 @@ pub struct DeviceInfo {
     pub formats: FormatTable,
 }
 
+/// How many jobs a queue family's engine is handed before the first of them is
+/// answered.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Depth {
+    /// How many: some.
+    pub jobs: usize,
+    /// Whether they are all one context's: an engine whose device reaches one
+    /// context's memory at a time, so runs nothing of another until it is done
+    /// with what it holds. It is handed a job behind others only while no other
+    /// context's comes before it, so none waits on more than are held.
+    pub one_context: bool,
+}
+
+impl Depth {
+    /// `jobs` at once, whichever contexts' they are.
+    #[must_use]
+    pub const fn of(jobs: usize) -> Self {
+        Self {
+            jobs,
+            one_context: false,
+        }
+    }
+
+    /// `jobs` at once, all one context's.
+    #[must_use]
+    pub const fn of_one_context(jobs: usize) -> Self {
+        Self {
+            jobs,
+            one_context: true,
+        }
+    }
+}
+
 impl DeviceInfo {
     /// Refuse a description no context could be served by.
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -508,10 +541,10 @@ impl DeviceInfo {
         }
     }
 
-    /// Its families' engines, each holding `depth` jobs at once: the depths a
-    /// backend running every family alike states.
+    /// Its families' engines, each as deep as `depth`: the depths a backend
+    /// running every family alike states.
     #[must_use]
-    pub fn engines(&self, depth: usize) -> ArrayVec<usize, MAX_QUEUE_FAMILIES> {
+    pub fn engines(&self, depth: Depth) -> ArrayVec<Depth, MAX_QUEUE_FAMILIES> {
         let mut engines = ArrayVec::new();
         for _ in &self.queue_families {
             // Within the bound the families are held to.

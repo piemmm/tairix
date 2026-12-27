@@ -572,7 +572,8 @@ pub const TARGETS: &[Target] = &[
                       rows of every length against the portable reference; the lent store's \
                       one borrow of a lender, held as a raw keeper the surface moves without \
                       retagging and reclaimed on drop, over memory that holds the surface, is \
-                      longer, or is refused short; and the column bands' row spans \
+                      longer, or is refused short; bytes another process wrote scanned as \
+                      pixels, over every length a vector takes; and the column bands' row spans \
                       cut from one exclusive borrow, written under a clip window and an origin \
                       from several threads at once",
         features: &[],

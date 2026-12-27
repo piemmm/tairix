@@ -24,6 +24,10 @@ tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The `clock-v1` endpoint the display's clocks are served through, and the
 # node bring-up around it.
 tairix-clock = { path = "../../../lib/clock", version = "=0.0.0" }
+# The lock the driver's two threads change the core clock under, and for the
+# `Run` binary `_start`, the mechanism's thread, and the `cpufreq_bind` /
+# `cpufreq_wait` wrappers.
+tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 # The property protocol: the clock-rate tags, their fail-closed decode, and
 # which clocks this node's driver drives.
 tairix-vcmailbox = { path = "../../../lib/vcmailbox", version = "=0.0.0" }
@@ -41,9 +45,6 @@ tairix-vcmailbox = { path = "../../../lib/vcmailbox", version = "=0.0.0", featur
 # The mechanism thread's own mailbox channel, and the records it writes.
 tairix-drvrt = { path = "../../../lib/drvrt", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }
-# `_start`, the mechanism's thread, and the `cpufreq_bind` / `cpufreq_wait`
-# wrappers.
-tairix-rt = { path = "../../../lib/rt", version = "=0.0.0" }
 
 [build-dependencies]
 tairix-buildcfg = { path = "../../../lib/buildcfg", version = "=0.0.0", features = ["std"] }

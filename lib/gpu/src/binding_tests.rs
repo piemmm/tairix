@@ -1500,6 +1500,74 @@ fn a_reach_merges_what_meets_and_keeps_what_stands_apart() {
     );
 }
 
+/// Two reaches meet where they share a byte of a buffer, a byte of a buffer and
+/// a placement, two images' placements, or a layer of one image, whichever is
+/// asked of the other; and nowhere else.
+#[test]
+fn two_reaches_meet_only_where_they_share_something() {
+    use super::{Reached, Run, Seen};
+    use alloc::vec::Vec;
+    let reached = a_reach();
+    let colour = crate::format::Aspects::COLOR.bits();
+    let bytes = |memory, span| {
+        Reached::folded(alloc::vec![(memory, span)], Vec::new(), Vec::new()).expect("merged")
+    };
+    let view = |(memory, span), image, level, layers| {
+        let run = Run {
+            memory,
+            span,
+            lone: Some(image),
+        };
+        let seen = Seen {
+            image,
+            aspect: colour,
+            level,
+            layers,
+        };
+        Reached::folded(Vec::new(), alloc::vec![run], alloc::vec![seen]).expect("merged")
+    };
+    for (other, meets, why) in [
+        (bytes(1, 31..40), true, "a byte of a span"),
+        (bytes(1, 32..64), false, "between two spans"),
+        (bytes(1, 40..40), false, "no byte"),
+        (bytes(3, 0..1024), false, "another memory"),
+        (bytes(1, 199..210), true, "a byte of a placement"),
+        (bytes(1, 200..300), false, "between two placements"),
+        (view((1, 20..40), 30, 0, 0..1), true, "an image over a span"),
+        (view((1, 100..200), 10, 0, 1..4), true, "a layer both see"),
+        (
+            view((1, 100..200), 10, 0, 2..4),
+            false,
+            "layers past those seen",
+        ),
+        (view((1, 100..200), 10, 1, 0..4), false, "a level not seen"),
+        (
+            view((1, 100..200), 10, 2, 0..1),
+            false,
+            "a layer before those seen",
+        ),
+        (
+            view((1, 150..160), 30, 0, 0..1),
+            true,
+            "an image placed over another",
+        ),
+        (
+            view((1, 360..370), 11, 0, 0..1),
+            true,
+            "an image of a run of two",
+        ),
+        (
+            view((1, 200..300), 30, 0, 0..1),
+            false,
+            "an image placed between",
+        ),
+    ] {
+        assert_eq!(reached.meets_reached(&other), meets, "{why}");
+        assert_eq!(other.meets_reached(&reached), meets, "{why}, asked of it");
+    }
+    assert!(!Reached::default().meets_reached(&reached));
+}
+
 #[test]
 fn a_reach_meets_only_what_it_takes() {
     use super::Touched;

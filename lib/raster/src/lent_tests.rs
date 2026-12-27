@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use tairix_reclaim::CachedBytes;
 
 use super::PixelMemory;
-use crate::color::{Color, Pixel};
+use crate::color::{leading_opaque_quads, leading_translucent_quads, Color, Pixel};
 use crate::surface::Surface;
 
 const RED: Color = Color::rgb(255, 0, 0);
@@ -219,4 +219,21 @@ fn a_lent_surfaces_copy_is_its_own() {
         Some(RED.premultiply()),
         "the lent pixels stand"
     );
+}
+
+/// Bytes another process wrote are scanned for opacity by each pixel's last
+/// byte alone, whatever its colours claim, over every length a vector takes.
+#[test]
+fn bytes_are_scanned_for_opacity_by_their_alpha_alone() {
+    for len in 0..40_usize {
+        for stop in 0..=len {
+            let alphas = |before: u8, at: u8| -> Vec<[u8; 4]> {
+                (0..len)
+                    .map(|index| [0xFF, 0xFF, 9, if index == stop { at } else { before }])
+                    .collect()
+            };
+            assert_eq!(leading_opaque_quads(&alphas(0xFF, 0xFE)), stop);
+            assert_eq!(leading_translucent_quads(&alphas(3, 0xFF)), stop);
+        }
+    }
 }

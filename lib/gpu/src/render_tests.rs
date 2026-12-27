@@ -852,7 +852,7 @@ const COUNTER: (&str, &str, &str) = (
 );
 
 /// A vertex shader passing as [`passing`] does, counting its invocations.
-fn counting_vertex() -> String {
+pub(crate) fn counting_vertex() -> String {
     let (decorations, types, add) = COUNTER;
     passing(("%v4", types), decorations)
         .replace(

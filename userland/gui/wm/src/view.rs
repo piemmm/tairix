@@ -3,9 +3,8 @@
 //!
 //! The picture is kept as the client presented it, opaque. Where the display
 //! engine shows it on a layer of its own the engine enlarges it; everywhere
-//! else it is enlarged into the window's content here, through the one frame
-//! scaler the emulators' own pictures go through, so every reader of the
-//! content sees it.
+//! else it is enlarged here, through the one frame scaler the emulators' own
+//! pictures go through, and composed in place of the content it covers.
 
 use core::ops::Range;
 
@@ -14,18 +13,33 @@ use tairix_abi::window_ipc::{ViewFilter, WindowView};
 use tairix_abi::Errno;
 use tairix_crt::screen::{Scaling, Screen};
 use tairix_raster::resample::Region as Target;
+use tairix_reclaim::CachedBytes;
 
+use crate::color::Pixel;
 use crate::geometry::Rect;
-use crate::surface::Surface;
+use crate::surface::{self, Surface};
 
-/// A window's view: what its client last presented of it, and whether the
-/// window's content holds that enlarged.
+/// A window's view: what its client last presented of it, and that enlarged
+/// where software composes it.
 #[derive(Debug)]
 pub(crate) struct View {
     spec: WindowView,
     picture: Screen,
-    /// The content's placement holds the picture as last presented.
-    overlaid: bool,
+    /// The picture at its placement's size: none while the display's engine
+    /// enlarges it.
+    enlarged: Option<Surface>,
+    holds: Holds,
+}
+
+/// What a view's enlargement holds of the picture last presented.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Holds {
+    /// Not all of it.
+    Less,
+    /// None, the heap having refused it.
+    Refused,
+    /// All of it.
+    All,
 }
 
 impl View {
@@ -43,7 +57,8 @@ impl View {
         Ok(Self {
             spec,
             picture,
-            overlaid: false,
+            enlarged: None,
+            holds: Holds::Less,
         })
     }
 
@@ -59,7 +74,7 @@ impl View {
         }
         self.picture.set_scaling(scaling(spec.filter));
         self.spec = spec;
-        self.invalidate();
+        self.let_enlarged_go();
         Ok(())
     }
 
@@ -90,9 +105,30 @@ impl View {
         self.picture.pixels()
     }
 
-    /// Whether the content's placement holds the picture as last presented.
-    pub(crate) const fn overlaid(&self) -> bool {
-        self.overlaid
+    /// Whether it is enlarged as last presented.
+    pub(crate) fn current(&self) -> bool {
+        self.holds == Holds::All
+    }
+
+    /// Whether the heap refused to hold it enlarged as last presented.
+    pub(crate) fn refused(&self) -> bool {
+        self.holds == Holds::Refused
+    }
+
+    /// Bytes its enlargement takes, none while it holds none.
+    pub(crate) fn enlarged_bytes(&self) -> usize {
+        self.enlarged.as_ref().map_or(0, CachedBytes::payload_bytes)
+    }
+
+    /// What it shows of content row `sy`, enlarged: the content column it begins
+    /// at and its pixels.
+    pub(crate) fn enlarged_row(&self, sy: u32) -> Option<(usize, &[Pixel])> {
+        let placement = self.spec.placement;
+        let row = sy
+            .checked_sub(placement.y)
+            .filter(|row| *row < placement.height_px)?;
+        let pixels = surface::row(self.enlarged.as_ref()?, row);
+        Some((usize::try_from(placement.x).ok()?, pixels))
     }
 
     /// Take `damage` of `frame`, the view's rows shaped as `surface`, into
@@ -161,38 +197,52 @@ impl View {
                 }
             }
         }
-        self.overlaid = false;
+        self.holds = Holds::Less;
         Ok(())
     }
 
-    /// Enlarge into `content` at the placement what it lacks of the picture,
-    /// answering the rectangle of the content drawn, or `None` for none.
-    pub(crate) fn overlay(&mut self, content: &mut Surface) -> Option<Rect> {
+    /// Bring the enlargement up to the picture last presented, answering the
+    /// rectangle of the content that changed, or `None` for none. Where the heap
+    /// cannot hold it, the content shows instead.
+    pub(crate) fn enlarge(&mut self) -> Option<Rect> {
         let placement = self.spec.placement;
-        let target = Target {
-            x: placement.x,
-            y: placement.y,
-            width: placement.width_px,
-            height: placement.height_px,
+        let (width, height) = (placement.width_px, placement.height_px);
+        let whole = Target {
+            x: 0,
+            y: 0,
+            width,
+            height,
         };
-        let rows = self.picture.draw(content, target).ok()?;
-        self.overlaid = true;
-        let top = self.placement().top().saturating_add_unsigned(rows.start);
+        let shown = self.enlarged.is_some();
+        if !shown {
+            self.enlarged = Surface::new(width, height);
+        }
+        let enlarged = self.enlarged.as_mut();
+        let drawn = enlarged.and_then(|enlarged| self.picture.draw(enlarged, whole).ok());
+        let Some(rows) = drawn else {
+            self.let_enlarged_go();
+            self.holds = Holds::Refused;
+            return shown.then(|| self.placement());
+        };
+        self.holds = Holds::All;
+        let at = self.placement();
         (!rows.is_empty()).then(|| {
             Rect::new(
-                self.placement().left(),
-                top,
-                placement.width_px,
+                at.left(),
+                at.top().saturating_add_unsigned(rows.start),
+                width,
                 rows.end - rows.start,
             )
         })
     }
 
-    /// Forget what the content holds of the picture, its placement having been
-    /// overwritten or lost: the next overlay draws it whole.
-    pub(crate) fn invalidate(&mut self) {
-        self.picture.invalidate();
-        self.overlaid = false;
+    /// Give the enlargement back, overwritten: the next is drawn whole.
+    pub(crate) fn let_enlarged_go(&mut self) {
+        if let Some(mut enlarged) = self.enlarged.take() {
+            enlarged.wipe();
+            self.picture.invalidate();
+        }
+        self.holds = Holds::Less;
     }
 
     /// The picture, overwritten, for the caller to drop: a client's screen
@@ -206,6 +256,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
+        self.let_enlarged_go();
         drop(self.take_picture_wiped());
     }
 }

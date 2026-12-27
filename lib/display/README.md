@@ -55,7 +55,8 @@ and the client can never drift apart.
   mode's format wants (`ChannelOrder::for_format`), the channel encode
   itself (`ChannelOrder::encode`, and `encode_run` for a whole row span
   at a time — the bulk form of that same encoder, not a second one; and
-  `decode_opaque_run`, the bulk decode with every alpha forced to 255), and
+  `decode_run` and `decode_opaque_run`, the bulk decodes of what a client wrote,
+  its colours clamped to their alpha or its alpha forced to 255), and
   whether a damage rectangle is a sub-region or the whole frame
   (`sub_screen_damage`), and a region of changes as a damage list of a given
   length, merged by the least growth past it (`fitted_damage`). Each refuses
@@ -70,31 +71,25 @@ and the client can never drift apart.
 - **Window-frame codec** (`winframe`): the same pixel/byte boundary for the
   frame a *window* channel carries, in both directions. A frame holds
   premultiplied pixels in the mode's channel order, so `encode` is a byte-order
-  copy of the app's surface, and `decode` copies a presented frame into the
-  compositor's own window surface — clamping each colour channel to its alpha,
-  since the frame is the client's — and reports the sub-rectangle whose pixels
-  genuinely changed. `lay_opaque`, `lay_opaque_region` and `lay_opaque_into` (a
-  display's own frame, at its stride and in its byte order) copy a frame whose
-  every pixel is to be shown opaque — a screensaver's — straight into the
-  window surface with each alpha forced to 255, no clamp or compare, about four
-  times the decode's speed. `lay_judged_into` lays a frame into a display's
-  own frame as it stands, answering whether every pixel it wrote is opaque —
-  what a window shown alone is laid by — and `decode_region` decodes a region
-  as `decode_list` does a list; `holds` says whether a frame holds every row of
-  its surface in a format this codec converts. It lives beside
-  the scan-out encode because the channel-order decision is the same one, and no
-  program may hold a second opinion about which byte is red. Both directions are
-  row-independent and are expressed over `lib/parallel`'s `JobRunner`: the
-  desktop hands the decode a real pool because it cannot bound a pass whose size
-  the app declares, and an app encodes on its own thread because it *can* — it
-  should present only what it changed. Every index is validated before the first
-  write, so a hostile geometry refuses the whole conversion rather than leaving a
-  window half-converted.
+  copy of the app's surface. The desktop reads a presented frame where it lies:
+  `ClientFrame` is one checked to hold every row of its surface, and `FrameRow`
+  part of a row of it, whose pixels are taken by value as they are used, since
+  the memory is the client's to rewrite — clamped to their alpha to be blended,
+  given full alpha where they are laid as opaque, and scanned for where they
+  are. `ClientFrame::lay_judged_into` lays a region of one into a display's own
+  frame, every pixel opaque, answering whether each was as it was read — what a
+  window shown alone is laid by. `decode` copies a picture handed over once, and
+  `lay_opaque`, `lay_opaque_region` and `lay_opaque_into` (a display's own
+  frame, at its stride and in its byte order) one whose every pixel is to be
+  shown opaque, a screensaver's. It lives beside the scan-out encode because the
+  channel-order decision is the same one, and no program may hold a second
+  opinion about which byte is red. Both directions are row-independent and are
+  expressed over `lib/parallel`'s `JobRunner`. Every index is validated before
+  the first write, so a hostile geometry refuses the whole conversion.
 - **Frame regions** (`region`): the map-once seam a window server reads an
   application's granted frames through (`ShmMapper`, `FrameRegion`), and
-  `SharedFrame`, one frame of a mapped region whose holders keep it mapped, so
-  a compositor that lays a promoted window straight from its frame reads a
-  region nothing has let go.
+  `SharedFrame`, one frame of a mapped region whose holders keep it mapped, so a
+  compositor reads a region nothing has let go, on any of its threads.
 - **Service loop** (`service`, feature `service`): the one bring-up and
   serve loop every display driver's `Run` binary hosts — the reserved
   endpoint bind, one wait-set holding it, the kernel's display-lease notice

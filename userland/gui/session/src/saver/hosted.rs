@@ -587,12 +587,11 @@ impl<T: SessionTransport, S: Sink> Hosted<T, S> {
             .get(..self.layout.frame_len())
             .unwrap_or(&[]);
         let (laying, runner) = (&self.laying, compositor.job_runner());
-        let laid = compositor.present_window_content(wm, size.0, size.1, |content, changed| {
-            winframe::lay_opaque_region(frame, content, &mode, laying, runner)?;
-            changed.add_region(laying);
-            Ok::<(), Errno>(())
+        let mut laid = Ok(());
+        let painted = compositor.repaint_window(wm, size, laying, |content, _| {
+            laid = winframe::lay_opaque_region(frame, content, &mode, laying, runner);
         });
-        if matches!(laid, Some(Ok(()))) {
+        if painted && laid.is_ok() {
             self.talk.laid();
             self.path = Path::Window;
         }

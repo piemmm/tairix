@@ -287,17 +287,14 @@ typed outcomes, entirely inside `userland/gui/wm`. What it now guarantees:
   following), reporting `Resized`/`ResizeEnded`; Escape cancels and restores
   the pre-drag geometry exactly.
 - **The frame is the window manager's; the pixels are the client's.** Neither
-  `Compositor::resize_window` nor `resize_window_client` touches the client's
-  content buffer: they move the geometry the compositor draws and lays
-  furniture out from. The buffer is sized by the frame the *client* presents
-  (`Compositor::present_window_content` establishes it when the one held
-  describes a different geometry), and the compositor draws the part of it
+  `Compositor::resize_window` nor `resize_window_client` touches the content:
+  they move the geometry the compositor draws and lays furniture out from. The
+  content is the frame the *client* last presented, at the size it presented it
+  (`Compositor::show_client_frame`), and the compositor draws the part of it
   that lands inside the client area. This is what makes the live drag correct:
   the frame moves on every motion while the app is told its new size once, at
   `ResizeEnded`, so in between the app is still presenting the geometry it
-  last knew — reshaping its buffer under it would refuse every one of those
-  presents, which an app cannot distinguish from a dead session (it exits).
-  It also costs no per-motion copy of the window's pixels.
+  last knew. It also costs no per-motion copy of the window's pixels.
 - A command-control press captures the frame (`control_grab`), feeds the click
   to `TitleBar::on_pointer`, and emits `InputResponse::WindowControl { window,
   control }` on the completed release. Keyboard control activation routes
@@ -397,7 +394,7 @@ complete. What it now guarantees:
 
 - **Served application windows are decorated; the picker is not.**
   `DesktopShell::decorate_window` attaches a movable, fixed-size `WindowFrame`
-  (no resize grabber; the size-toggle is disabled and inert) and labels its
+  (no resize grabber, and no size toggle in its band) and labels its
   title bar with the channel `WindowTitle`. `ShellWindowHost::window_opened`
   calls it for every served window, so Files, the terminal, and any future
   windowed app are decorated with **no per-app decoration code**. The session's

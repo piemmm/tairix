@@ -349,7 +349,7 @@ impl BusWait for Sim {
     }
 }
 
-/// A parent clock whose rate a test sets; `None` cannot be read.
+/// A parent clock whose most a test sets; `None` cannot be read.
 #[derive(Clone)]
 struct Parent(Rc<Cell<Option<u64>>>);
 
@@ -360,7 +360,7 @@ impl Parent {
 }
 
 impl ParentClock for Parent {
-    fn rate(&mut self) -> Result<u64, DriverError> {
+    fn most(&mut self) -> Result<u64, DriverError> {
         self.0.get().ok_or(DriverError::DeviceFault)
     }
 }
@@ -659,8 +659,10 @@ fn a_controller_that_ends_a_read_early_or_trips_its_own_timeout_faults_the_bus()
     );
 }
 
+/// The bus is divided from the most its parent may be raised to, so one raised
+/// within a transaction never runs it past its declared speed.
 #[test]
-fn the_divider_follows_the_parent_clock_into_every_transaction() {
+fn the_divider_is_of_the_most_the_parent_may_run_at_asked_every_transaction() {
     let sim = Sim::new(&[(RTC, Target::Present)]);
     let parent = Parent::at(VPU_HZ);
     let mut bsc = Bsc::new(&sim, &sim, parent.clone(), STANDARD).expect("brought up");

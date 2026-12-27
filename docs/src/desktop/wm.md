@@ -109,28 +109,39 @@ from what running elsewhere saves — leaves an opaque or translucent full-scree
 composite within 1% of undivided, and a full-screen backdrop blur 2.6% behind. That
 is the price the other seven participants are bought with.
 
-### The one whole-window pass above the compositor
+### A window's pixels are its client's frame
 
 An application's `Present` hands the session a frame of premultiplied pixels in
-the mode's channel order and declares which rectangle it changed; the session's
-decode is a copy that clamps each colour channel to its pixel's alpha, because a
-channel above its alpha would break the invariant every blend relies on and the
-frame is the client's to get wrong. Converting that rectangle into the window's
-own content surface is the third pass a repaint costs above the compositor, and
-it is the one the session **cannot** make smaller: the app declares the damage,
-so a client that repaints everything makes the desktop convert everything. It is
-therefore spread across the same participants a composite uses —
-`Compositor::job_runner` reads the installed runner back, so the conversion and
-the composite share one answer about how wide the machine is rather than two
-installations that could drift.
+the mode's channel order, in memory the application owns, and names the
+rectangles it changed. The compositor makes no copy of it: the frame a client
+last presented *is* the window's content (`Compositor::show_client_frame`), read
+a row at a time wherever the window is composed, baked or captured, until a
+later one is shown in its place. A changed pixel of a window on a layer of its
+own so crosses memory twice on the desktop's side, out of the client's frame and
+into the layer.
 
-Both directions of that conversion are one definition,
-`tairix_display::winframe`, beside the channel-order decision the scan-out path
-already owns: `encode` is what an app writes its surface out through and `decode`
-is what the session reads it back in through, reporting the sub-rectangle whose
-pixels genuinely changed. An app passes the calling-thread runner rather than a
-pool, and the asymmetry is deliberate: an app decides how much it presents and
-should present only what it changed.
+The client may rewrite that memory at any moment, so nothing is decided by a
+value other than the one used (`tairix_display::winframe::FrameRow`). A pixel to
+be blended is read once into memory of the compositor's own, each colour channel
+clamped to its alpha, since a channel above it would break the invariant every
+blend relies on; one in a run found opaque is copied with its alpha taken as
+full, whatever the copy reads. A client rewriting a frame it handed over tears
+its own picture and nothing else. A geometry the frame does not hold is refused
+as it is shown (`ClientFrame::new`), so no row is ever missing.
+
+The damage a client names is believed. One naming more than it changed costs the
+pixels it names, and one naming less shows the rest once something else has it
+composed.
+
+A window that catches the pointer by its own pixels (`PointerCatch::Shape`) is
+the exception: it takes a copy of what each frame changed, so what it catches is
+what it shows, whatever its client writes after. One read in place would let a
+client widen where a click lands without changing what is seen.
+
+Both directions are one definition, `tairix_display::winframe`, beside the
+channel-order decision the scan-out path already owns: `encode` is what an app
+writes its surface out through, on its own thread, since an app decides how much
+it presents and should present only what it changed.
 
 Within a row, the columns between two copied opaque runs are one **segment**,
 and a segment is composed a *layer* at a time across its whole width — the
@@ -356,22 +367,17 @@ desktop composed smaller than its output is presented as one desktop-sized
 layer the engine scales onto it.
 
 A display drawing its own frames promotes the same window too: the frame it
-draws in place is that window alone, unscaled, unfaded and uncaptured, with
-the pointer on the cursor plane or hidden. **A promoted window's presents are
-laid straight from its client's frame** into the buffer the display scans —
-its one layer, or the display's frame — with no copy into its content between
-(`plans/GPU.md` GP6.4). Where `presents_directly` says the window may still be
-shown alone, the session hands the compositor the frame
-(`owe_window_content`) rather than decoding it, and the compositor holds the
-frame, which keeps its region mapped. The content is owed what the frame
-changed and is brought up to date before anything composes, bakes, captures
-or pictures it; whatever reshapes or rewrites the content lets the frame go
-first, and so does the window server taking it back for its client
-(`end_direct`), which holds the client off a frame the compositor keeps. Each
-pixel is judged as it is laid: one short of opaque ends the
-promotion that frame, and the frame is composed from the content brought up
-to date. What a frame laid into the display's own frame showed is owed to the
-back buffer and recomposed once anything else can be seen.
+draws in place is that window alone, unscaled, unfaded and uncaptured, with the
+pointer on the cursor plane or hidden. **A promoted window's presents are laid
+straight from its client's frame** into the buffer the display scans — its one
+layer, or the display's frame — rather than composed (`plans/GPU.md` GP6.4).
+Each pixel is judged as it is laid, so a promoted window's presents are read for
+their opacity no sooner: one short of opaque ends the promotion that frame, and
+the frame is composed instead. Whatever is laid is opaque, and a frame that was
+never laid is searched as soon as its window is not the one promoted, so none is
+taken for opaque unread. A window whose view has no layer of its own is composed
+with it rather than laid. What a frame laid into the display's own frame showed
+is owed to the back buffer and recomposed once anything else can be seen.
 
 A **solid black window over the whole screen**, with nothing of the pointer
 drawn over it, is what the engine shows with **no layer at all**: its own
@@ -430,18 +436,20 @@ nothing composited reads the placement — no frost or flattened layer above it,
 no armed capture over it — it rides a **view layer** of its own directly above
 its window's, holding the picture at its own size and shown enlarged over the
 placement; the window's own pixels there are hidden and never enlarged into.
-Everywhere else it is enlarged into the window's content at the placement
-through the one frame scaler (`tairix_crt::screen::Screen`, sharp or smooth as
-the filter says), so the frame, captures, frosts, flattened layers and the
-taskbar's thumbnails (`Compositor::window_picture`) all read it as part of the
-window, and a present of the window's own pixels over the placement leaves the
-picture drawn over them. A view leaving its layer is drawn into the content
-before the frame composites. A stack whose line buffer the engine cannot fill
-gives up its view first; the view stays in software until the picture's size
-or its placement's changes. The HVS enlarges through its one
-Mitchell–Netravali kernel, so its `Sharp` and `Smooth` look alike. A view's
-picture, and every row enlarged from it, is overwritten before its memory is
-let go, as a window's content is.
+Everywhere else it is enlarged at the placement's size through the one frame
+scaler (`tairix_crt::screen::Screen`, sharp or smooth as the filter says) and
+composed in place of the window's own pixels there, so the frame, captures,
+frosts, flattened layers and the taskbar's thumbnails
+(`Compositor::window_thumbnail`) all read it as part of the window. The
+enlargement is held only while software shows it: a view leaving its layer is
+enlarged before the frame composites, one joining a layer gives it back, and one
+nothing shows — a hidden window's, or any while no frame is composed — is not
+enlarged until something does. A capture or a thumbnail enlarges what it reads.
+A stack whose line buffer the engine cannot fill gives up its view first; the
+view stays in software until the picture's size or its placement's changes. The
+HVS enlarges through its one Mitchell–Netravali kernel, so its `Sharp` and
+`Smooth` look alike. A view's picture, and every row enlarged from it, is
+overwritten before its memory is let go, as a window's content is.
 
 ## Screen capture
 
@@ -927,16 +935,11 @@ recompositing the window — which is why a surface that is repainted rather
 than replaced goes through `repaint_window` below and marks only what it
 painted.
 
-**A present reports its own damage.** `present_window_content` takes the
-presented frame's extent and a conversion returning `(value, Rect)`, where
-the rectangle is in content-local pixels; the compositor translates it by
-the window's content origin and intersects it with the client rectangle, so
-an empty rectangle marks nothing and an over-large one is clipped rather
-than ever reaching a neighbouring window. The conversion reports the
-rectangle rather than the caller declaring one up front because only the
-conversion — having compared each pixel it wrote against the one already
-there — knows what truly changed; a conservative rectangle handed down
-beforehand would repaint pixels that never moved.
+**A present marks what its client named.** `show_client_frame` takes the
+frame and what of it changed, in the client's own pixels; the compositor
+translates that by the window's content origin and clips it to the client
+rectangle, so nothing marks nothing and an over-large region never reaches a
+neighbouring window.
 
 **An embedder-painted window declares its own damage.**
 `Compositor::repaint_window(id, size, area, paint)` is the window-content
@@ -945,9 +948,7 @@ menu plate, and every surface of the desktop's icon bar (the strip, its
 program-library popup, its window picker, its notification popover, and the
 Switchboard readout). The window keeps the buffer it already has and
 `paint` receives it with the rectangles of `area` clipped to it, in the
-surface's own local pixels; only those are marked. The damage is declared
-rather than discovered because an embedder painting its own model knows what
-changed before it paints, where a client does not. A window whose content is
+surface's own local pixels; only those are marked. A window whose content is
 absent or is not `size` is given a fresh buffer and painted whole, and its
 geometry follows that size; an unknown window, or a heap that will not give a
 buffer back, changes and damages nothing.
@@ -1025,23 +1026,20 @@ particular size within its new range asks for it first and then restates, and
 so is already inside.
 
 **The frame is the window manager's; the pixels are the client's.** A
-window's content buffer is sized by the frame the *client* presents, never
-by the window manager's own resize: `resize_window` and
-`resize_window_client` move the geometry the compositor draws and lays the
-furniture out from (`Window::client_size`) and do not touch the buffer, and
-`present_window_content` establishes the buffer whenever the one held does
-not describe the presented frame. This is what makes a live resize correct.
+window's content is the size the *client* presented, never the window
+manager's own resize: `resize_window` and `resize_window_client` move the
+geometry the compositor draws and lays the furniture out from
+(`Window::client_size`) and do not touch the content. This is what makes a
+live resize correct.
 A resize-grab moves the frame on every pointer motion and tells the app its
 new size on every one too, so its content is resized with the frame rather
-than stretched until the button comes up. Reshaping its buffer under it would
-refuse each present it makes in the meantime, which an app cannot tell from a
-dead session; instead the compositor simply draws the part of the buffer that
-lands inside the client area (`Window::row`) and fills the rest of that area
-with the window's own plate (see [The client plate](#the-client-plate)), so
-an app a sample behind is a sample behind rather than a refused frame — and
-never a gap between its content and the decoration around it. A buffer
-established afresh carried nothing over, so the whole client area is marked
-dirty rather than the rectangle the conversion reported.
+than stretched until the button comes up. The compositor simply draws the part
+of the content that lands inside the client area (`Window::row`) and fills the
+rest of that area with the window's own plate (see [The client
+plate](#the-client-plate)), so an app a sample behind is a sample behind — and
+never a gap between its content and the decoration around it. A frame of
+another size carries nothing over, so the whole client area is marked dirty
+rather than what the client named.
 
 **The drag owns the geometry for its whole duration.** It recomputes the
 outer rectangle from the captured start and the live pointer on every sample,
@@ -1384,10 +1382,11 @@ its speed allows, so a frame count measures the host rather than the gesture.
 
 ## Server-side window decorations
 
-Window decorations — a title bar carrying the four command controls in two
-corner clusters (put-to-back and close at the leading edge, minimize and
-size-toggle at the trailing one) with the identity and title left-justified in
-the span between them, and the frame rim — are drawn by the **window manager**,
+Window decorations — a title bar carrying the command controls its window
+supports in two corner clusters (put-to-back and close at the leading edge,
+minimize and size-toggle at the trailing one) with the identity and title
+left-justified in the span between them, and the frame rim — are drawn by the
+**window manager**,
 never by an app (`AGENTS.md` §10, `plans/GUI-CONTROLS-DESIGN.md` §1,
 §11.17–§11.23; `plans/COMPOSITOR-WORK.md`). An app supplies only its content
 surface and typed window metadata; it can neither paint over nor receive input
@@ -1403,8 +1402,7 @@ put-to-back — so the pointer landing on one says which command it is about to
 fire before the glyph is read. The wash is authored at half opacity and resolved
 against the window body, so the title bar tints rather than being covered; a
 press deepens it, keyboard focus still states itself on the ring inside the
-plate, and a denied or disabled command reads as denied or disabled rather than
-as its colour. See [theming](./theming.md) for the four roles.
+plate. See [theming](./theming.md) for the four roles.
 
 - **A command cell is a square that carries no margin.** The cell *is* the
   button: it fills the band's height, it is as wide as it is tall, it touches
@@ -1808,15 +1806,15 @@ report did, and never sheds it.
 `WindowRequest::SetFurniture { window_id, furniture }` says what of its
 frame a top-level window's application supports (`WindowFurniture`), all of
 it until it says otherwise. A command it does not support — Close or
-Minimize — is disabled in its slot (`WindowFurnitureState::closes`,
-`minimizes`), so the band's layout never shifts and a press on it asks
-nothing; put-to-back and the size toggle stay the window manager's to
-derive. A window declared without a title band has a frame of its rim and
-inset alone on every side (`WindowFrame::set_titled`): nothing to drag it by
-and no commands to press. A restored window's client keeps its size as its
-frame changes around it, and a maximized one keeps the place it fills, its
-client resized and told with `Resized`; the declaration is held through
-fullscreen and applies again on its return.
+Minimize — is not in its title band, and neither is the size toggle of a
+window that cannot be resized (`WindowFurnitureState::supports`): those left
+close up into their corners and the title takes the room. Put-to-back is in
+every window's band. A window declared without a title band has a frame of
+its rim and inset alone on every side (`WindowFrame::set_titled`): nothing
+to drag it by and no commands to press. A restored window's client keeps its
+size as its frame changes around it, and a maximized one keeps the place it
+fills, its client resized and told with `Resized`; the declaration is held
+through fullscreen and applies again on its return.
 
 ## Root-viewport scroll bars
 
@@ -1856,12 +1854,12 @@ transient and a layer surface.
 
 ## Releasable window content
 
-A window's content surface is the compositor's single owned copy of the
-app's pixels, and on a full-screen window it is the largest single
-allocation the desktop holds. A minimised window that nobody can see
-would otherwise pin megabytes indefinitely, so content is **releasable**:
-under memory pressure the compositor gives a hidden window's buffer back and
-asks the owning app to present again when the window is next shown.
+A window's frames are its app's memory, and the desktop's mapping of them holds
+them as firmly as the app's own: on a full-screen window they are the largest
+single thing either has. A minimised window that nobody can see would otherwise
+pin megabytes indefinitely, so content is **releasable**: under memory pressure
+the compositor lets a hidden window's frame go and asks the owning app to
+present again when the window is next shown.
 
 This is deliberately **not** a keyed cache like the furniture, cursor,
 and icon caches. Evicting a visible window's pixels is a *visual defect*,
@@ -1871,13 +1869,11 @@ pressure-driven release **policy** over the same shared `PressureGauge`
 and the same `tairix_reclaim::shrink_target` ordering the caches use: one
 memory model, two mechanisms suited to two different kinds of memory.
 
-- **Both sides let go, or nothing is freed.** The compositor's copy is one
-  of *three*: the app's render target, the frame region it presents from, and
-  this. The pages behind the region go only when the app and the session have
-  both unmapped it, so a release the session keeps to itself frees a third of
-  a window and leaves two thirds pinned. It therefore unmaps its side
-  (`WindowServer::release_frames`) and tells the client
-  (`WindowEvent::ContentReleased`), which releases its own two and re-attaches
+- **Both sides let go, or nothing is freed.** The pages behind a window's
+  region go only when the app and the session have both unmapped it, so a
+  release the session keeps to itself frees nothing. It therefore unmaps its
+  side (`WindowServer::release_frames`) and tells the client
+  (`WindowEvent::ContentReleased`), which releases its own and re-attaches
   a fresh region on the present that follows the next redraw request
   (`WindowPane::present_list`), presenting nothing before it. A present
   against a released window is refused `NotAttached` rather than reading a
@@ -2025,22 +2021,22 @@ this way with **no per-app decoration code** — the one place a served window i
 dressed is the window manager.
 
 Whether the frame is **resizable** is the opening app's own choice, carried on
-its window `Create` as the `WindowSizing` it asks for
-(`WindowRequest::Create { sizing, .. }` → `WindowClient::create`'s `sizing`
-argument → `WindowHost::window_opened`). `WindowSizing::Resizable` gets a
-live maximize/restore size toggle and the invisible resize edges above; the app
+its window `Create` as the `WindowSizing` it asks for (`WindowRequest::Create {
+sizing, .. }` → `WindowClient::create`'s `sizing` argument →
+`WindowHost::window_opened`). `WindowSizing::Resizable` gets a live
+maximize/restore size toggle and the invisible resize edges above; the app
 re-lays-out to each new client size the window manager reports
-(`WindowEvent::Resized`), re-mapping its frame region with `WindowRequest::Resize`
-so the resize keeps the window identity. A fixed-size app asks for
-`WindowSizing::Fixed` — every client pixel reaches it and the size-toggle is
-inert — so an app that renders at one size is never handed a size it did not
-ask to handle. The two travel as one value, so "fixed" cannot arrive carrying
-a minimum it would never be measured against.
-The picture and document **viewer** (`userland/apps/view`) is a resizable app:
-it refits the page to the new client size, keeps the zoom and placement the
-user set across the resize, and fails closed (keeping the current surface and
-geometry) if a new frame region cannot be allocated or the session refuses the
-re-map. Files and the terminal open resizable too.
+(`WindowEvent::Resized`), re-mapping its frame region with
+`WindowRequest::Resize` so the resize keeps the window identity. A fixed-size
+app asks for `WindowSizing::Fixed` — every client pixel reaches it and its title
+bar has no size toggle — so an app that renders at one size is never handed a
+size it did not ask to handle. The two travel as one value, so "fixed" cannot
+arrive carrying a minimum it would never be measured against. The picture and
+document **viewer** (`userland/apps/view`) is a resizable app: it refits the
+page to the new client size, keeps the zoom and placement the user set across
+the resize, and fails closed (keeping the current surface and geometry) if a new
+frame region cannot be allocated or the session refuses the re-map. Files and
+the terminal open resizable too.
 
 `DesktopShell::follow_focus` brings every window's look in step with the window
 manager's focus on every focus change — a click-to-activate press, a taskbar
@@ -2434,14 +2430,11 @@ app `shm_create`s a region holding its window frames, `shm_grant`s it to
 the session once (`Create`), and thereafter presents by **frame index**
 plus a damage list — one to `MAX_DAMAGE_RECTS` pairwise-disjoint
 rectangles, the display protocol's own `DamageList` — (`Present`); pixels
-never cross the IPC, two far-apart edits are converted and recomposed as two
-rectangles rather than the box between them, and no pixel is converted twice:
-a list naming overlapping rectangles is refused at decode, and the session
-checks every rectangle's shape before it converts any
-(`tairix_display::winframe::decode_list`). A window holds two frames: the
-session answers a `Present` as it records it and converts the window's newest
-frame once a desktop frame, reading it until a later present replaces it, so
-the app draws its next present into the other, brought up to date from its
+never cross the IPC, two far-apart edits are recomposed as two rectangles
+rather than the box between them, and a list naming overlapping rectangles is
+refused at decode. A window holds three frames: the session shows its newest
+once a desktop frame and reads that one until it shows a later, so the app draws
+its next present into the one presented longest ago, brought up to date from its
 own picture first (`plans/FIX-DESKTOP.md` DESK-19). A
 `Create` also carries the frame geometry, a bounded, validated
 `WindowTitle` (UTF-8, no control characters — it crosses into the taskbar
@@ -2641,7 +2634,8 @@ forwards to `Compositor::set_backdrop_blur` for that window and no other
   bounds-checked frame — a `SharedFrame`, whose holders keep the region mapped —
   and a damage list, every rectangle validated
   inside the window's surface and none overlapping another. A per-client byte
-budget bounds the frame each client pins (`client_frame_budget_bytes`), and a
+budget bounds the frames each client pins (`client_frame_budget_bytes`), those a
+resize replaced among them for as long as the session shows one, and a
 per-client count bounds the windows of every kind it holds
 (`CLIENT_WINDOWS_MAX`, `LimitExceeded`), since every window is a record here,
 in the compositor and in the session however small its frame; a dead

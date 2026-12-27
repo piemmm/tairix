@@ -35,7 +35,10 @@ The *mechanism* is in user space, which is where TAIRiX differs: applying a
 rate is a device operation. On a Raspberry Pi it is a `VideoCore` firmware
 property exchange; elsewhere it might be a register write or a
 power-controller transaction. So the driver runs unprivileged, reaching its
-hardware through the same capability-gated paths any driver uses.
+hardware through the same capability-gated paths any driver uses. What else
+must keep pace with the CPUs is its to know too: the Raspberry Pi's raises
+the clock their way to memory runs at with them
+([clock controllers](../drivers/clock.md)).
 
 ## What the governor does
 

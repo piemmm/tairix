@@ -12,9 +12,9 @@ use core::convert::Infallible;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::DriverError;
 use tairix_gpu::{
-    BufferViewDesc, Commands, Device, Error, Format, Hardware, ImageDesc, ImageViewDesc, Job, Keep,
-    LayoutBinding, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource,
-    Upkeep,
+    BufferViewDesc, Commands, Depth, Device, Error, Format, Hardware, ImageDesc, ImageViewDesc,
+    Job, Keep, LayoutBinding, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc,
+    SetResource, Upkeep,
 };
 
 use super::info::{feature_chain, narrow, HostDevice};
@@ -972,7 +972,7 @@ fn check_statement(
         Device::hardware(
             Idle,
             statement.info.clone(),
-            &statement.info.engines(1),
+            &statement.info.engines(Depth::of(1)),
             Arc::new(Still)
         )
         .is_ok(),

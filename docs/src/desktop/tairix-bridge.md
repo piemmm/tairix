@@ -3530,8 +3530,8 @@ probed doing with one task and with two.
   stayed.
 - **Furniture.** A window's close icon is its TAIRiX window's Close, its
   title bar its title band (`frame::furniture`): a window without a close
-  icon keeps the Close control disabled in its slot, and one without a title
-  bar has a frame of its rim alone. Minimising is the desktop's, so a RISC OS
+  icon has no Close in its band, and one without a title bar has a frame of
+  its rim alone. Minimising is the desktop's, so a RISC OS
   window can always be minimised.
 - **Scroll bars.** A window's vertical and horizontal bars are the window
   manager's, beside its visible area, their content its work area and their

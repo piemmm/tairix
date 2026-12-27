@@ -486,8 +486,8 @@ frames**. `Screen::paint` compares the live `Grid` against that snapshot,
 redraws only the block of cells that differs, and returns it as the surface
 rectangle to present. `WindowPane::present` — the Settings window's path too —
 copies just that rectangle into the shared frame region, and that rectangle
-is the `DamageRect` the window channel carries, so the session converts and
-the compositor recomposites the same few cells.
+is the `DamageRect` the window channel carries, so the compositor recomposites
+the same few cells.
 
 Before this, every present allocated a window-sized surface, re-drew every
 cell in it, un-premultiplied every pixel into the frame, and declared

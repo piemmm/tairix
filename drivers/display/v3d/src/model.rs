@@ -62,6 +62,9 @@ pub const MAX_STEPS: u64 = 1 << 26;
 /// The QPUs of the model's core: two slices of four, as a Pi 4's has.
 pub const QPUS: u32 = 8;
 
+/// The threads they run at once, each in a slot of its own.
+pub const THREADS: u32 = QPUS * THREAD_SLOTS;
+
 /// Why a program stopped other than at its end.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Fault {
@@ -870,6 +873,8 @@ struct Machine<'a, M: Reach> {
     memory: &'a mut M,
     threads: Threads,
     single_segment: bool,
+    /// The slot a stage's threads run in, one after another.
+    slot: u32,
     /// The most instructions a thread runs.
     steps: u64,
     sfu_skew: u32,
@@ -891,6 +896,7 @@ impl<'m, M: Reach> Machine<'m, M> {
             memory,
             threads: program.threads,
             single_segment: program.single_segment,
+            slot: 0,
             steps: MAX_STEPS,
             sfu_skew: 0,
             leftover: UNGIVEN,
@@ -1577,6 +1583,7 @@ pub fn run(program: &Program, memory: &mut Memory, supply: &Supply) -> Result<()
             memory: &mut *memory,
             threads: program.threads,
             single_segment: program.single_segment,
+            slot: 0,
             steps: match supply.steps {
                 0 => MAX_STEPS,
                 steps => steps,

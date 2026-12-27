@@ -57,7 +57,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP6.1 | The flip's moment and each frame's fate: the display service's latch time on its replies and events, a serial on every window present, and the session finishing each with `FramePresented` | done |
 | GP6.2 | Transfers into a client's own memory: `Device::attach`, `read_into` and `write_from` with one copy, and the served `Read`/`Write` lending the client's region | done |
 | GP6.3 | The swapchain: `tairix_window::swapchain::Swapchain`, a window a device draws, its frames filled off the loop and paced `Fifo` or `Mailbox` | done |
-| GP6.4 | Promotion in one copy, on every engine: a promoted window laid straight from its client's frame into the buffer the display scans, its content brought up to that frame before anything reads it | done |
+| GP6.4 | Promotion in one copy, on every engine: a promoted window laid straight from its client's frame into the buffer the display scans | done |
 | GP6.5 | Shown end to end: `gpucheck --present` through the swapchain, promoted on virtio-gpu in a desktop vertical | done |
 | GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) — its terrain, entity, particle and light passes — as pinned SPIR-V, offloaded | blocked: `plans/WINTERSUN.md` builds WS19 in its row order, after its M2–M5 items |
 | GP8 | Untrusted-shader admission: `plans/SHADER.md`'s runtime path wired into pipeline creation | done |
@@ -96,10 +96,12 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.12 | Depth passes left to the hardware's tests: a draw writing no colour, where nothing it leaves tells when it was tested, gives the tile a pixel the hardware masks in place of its depth, so the early depth buffer takes its depths and hides from the draws after it what they would drop | done |
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a word or the tile holds read by the operation wanting it, not unpacked first by one of its own | done |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | done |
-| GP9.11 | Jobs side by side: the next frame written and binned while the one before it renders, within a submission and from its context's next, where nothing it reads is still being written; a second set of a context's pass memory, each queue answered by its own interrupt as a frame is written, and the GPU model finding a wrong overlap whatever order it runs in | planned |
+| GP9.11 | Jobs side by side: frames written and binned while those before them render, within a submission and into its context's next, wherever nothing their vertices read is still being written; a context's pass memory in blocks each frame has its own of, which writing ahead only ever takes where it can be spared, each queue answered by its own interrupt as a frame is written, and the GPU model finding a wrong overlap whatever order it runs in | in progress |
 | GP9.13 | Vectors in one access: the words of a load or store that lie together in one 16-byte block, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within | planned |
-| GP9.14 | The clocks a working GPU needs: the core clock, which the display's driver keeps at what the screen takes, held up while the GPU has work and let go as it rests; built only where a Pi 4's timings say it pays | planned |
-| GP9.15 | Whole pictures copied by the units made for it: out to a buffer by the tile buffer, in to an image by the texture formatting unit, the dispatch that moves a texel a lane keeping every other region and format | planned |
+| GP9.14 | The clocks a working GPU needs: the core clock, which the display's driver keeps at what the screen takes, held at its most with the GPU's own while the GPU has work and let go as it rests | done |
+| GP9.15 | Whole pictures copied out by the tile buffer: a frame of no draws, each tile loaded from the image in its tiling and stored to the buffer in rows, lying beside what comes after it; the dispatch that moves a texel a lane keeps every other region and format | in progress |
+| GP9.16 | Whole pictures copied in by the texture formatting unit, a queue of its own | planned |
+| GP9.17 | A presented picture written where the desktop reads it: a window's own frames mapped into its client's GPU context, so the frame's copy out lands in them and no CPU reads the GPU's memory | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -1869,15 +1871,23 @@ dispatches through `lib/gpu`, each dispatch run as compute shader dispatcher
     job starts, so a report counts the work it stopped alone. It states where
     work stalled on hardware no model reproduces. The GMP's own reads are not
     counted, as they load a protection table the driver never gives it.
-12. **What is let go waits for a quiet GPU.** A memory or pipeline let go is
-    given back by the engine only while the GPU runs nothing — no job
-    running, and none a refused reset may have left running — since the
-    kernel confirms a carve of the current domain gone only once the GPU
-    falls idle, and stops the traffic of one busy past its bound, which would
-    stop a job mid-flight (GP9.4 decision 8). Its charge
+12. **What is let go waits for a quiet GPU where the GPU may reach it.** A
+    memory or pipeline let go in the context whose domain is current is given
+    back by the engine only while the GPU runs nothing — nothing of a job on it,
+    nor any a refused reset may have left running — since the kernel confirms a
+    carve of the current domain gone only once the GPU falls idle, and stops the
+    traffic of one busy past its bound, which would stop a job mid-flight (GP9.4
+    decision 8). One in any other context goes whatever runs, as a domain not
+    current is in neither of the MMU's caches (GP9.4 decision 3). Its charge
     stays until then, and room for each is had as it is made, so letting go
-    never allocates. The GPU model records a carve of the current domain let
-    go while the GPU runs as a breach.
+    never allocates. The GPU model records a carve of the current domain let go
+    while the GPU runs as a breach. Giving a carve back takes the kernel as long
+    as a frame may take the GPU, so the engine gives back one thing of each kind
+    a step, each context's in turn, begins one job at most, and looks at the GPU
+    between: neither what a program lets go nor what it queues holds another's
+    work up, but that a job waits for what its own context had let go as it came
+    to be the next on an idle GPU, a frame of its refused memory for what any
+    had let go by then, and those behind it with it.
 
 On the Pi 4 `gpucheck` agrees with the software device: the transfers, the
 dispatches, the pinned set and the corpus, from TAIRiX's own ISA (MG4).
@@ -2184,9 +2194,9 @@ Its settled decisions:
    of it, then noughts. A primitive of two noughts has two corners alike and
    covers nothing, so one nought serves every topology but points, and a count
    however wild costs no more than the buffer it names. The list is copied as
-   the pass is written, into blocks each no smaller than those before it
-   together, charged as they are made and gone by the context's next pass, and
-   the watchdog ends the copy as it ends the pass's writing. A record within
+   the pass is written, into blocks its context keeps (GP9.11 decision 3), each
+   no smaller than those before it together and charged as it is made, and the
+   watchdog ends the copy as it ends the pass's writing. A record within
    its buffer, as an honest one is, costs a comparison. The model counts an
    index read past its buffer as a rule broken.
 5. **Three programs, compiled in turn by a pipeline's one worker.** The
@@ -2296,23 +2306,29 @@ Its settled decisions:
     GFXH-1461). A clear's colour in the tile buffer is `ClearValue::held`,
     what `lib/gpu`'s own texel of it reads as, so it stores that texel.
 13. **A pass's memory is its context's.** Its lists, each draw's streams, push
-    constants, state records and shader record lie in one carve the GPU only
-    reads; the binner's tile state and lists in one it writes. Both are kept
-    for the context's next pass, made again larger where one needs more, and
-    cut once 128 passes together have needed no more than a quarter of what is
-    kept, the binner's own report of what it left (`PTB_BPCS`) saying what a
-    pass took. `Hardware::run_bytes` is told the context and answers what a
-    job's passes need past what it keeps, so a submission past the limit is
-    refused with nothing changed; the engine takes the growth out of the job's
-    own charge (`Job::keep`), and cuts what is kept only while no other job of
-    the context is charged against it (`Job::alone`).
+    constants, state records and shader record lie in memory the GPU only reads;
+    the binner's tile state and lists in memory it writes. Both are kept for the
+    context's next pass, in blocks each frame has to itself until it is rendered
+    (GP9.11 decision 3). What the most one frame has taken is assured the
+    context: `Hardware::run_bytes` is told the context and answers what a job's
+    passes need past that, so a submission past the limit is refused with
+    nothing changed, and the engine takes what it makes out of the job's own
+    charge (`Job::keep`), which has back what is not made after all. What is
+    assured is cut once 128 frames together have needed no more than a quarter
+    of it, or a frame alone is refused memory, and only while no other job of
+    the context is charged against it (`Job::alone`), to no less than the job
+    that runs may need yet, nor, for a refusal, than a binner in hand has been
+    given: the program could take that room, and the binner then be refused
+    beside what it has.
 14. **The binner's memory grows as it asks.** A frame starts with every tile's
-    first block and what more its context keeps; each time it asks, the engine
-    gives it a block as large as all it has, charged as it is made. The next
-    pass finds all of it in one, as far as four times what passes have needed:
-    the binner asks before it is wholly out, so what it was given is no
-    measure of what it took. One the context's limit or the machine refuses
-    resets the GPU, which waits on it, and loses the context as out of memory.
+    first block; each time it asks, the engine gives it a block as large as all
+    it has, charged as it is made, or as near that as there is memory for. A
+    block stays for the next frame that asks: the binner asks before it is
+    wholly out, so what it was given is no measure of what it took. One the
+    context's limit or the machine refuses, its frame the oldest in hand, none
+    behind it to take from and nothing left that can make way (GP9.11 decision
+    3), resets the GPU, which waits on it, and loses the context as out of
+    memory.
 15. **A record is read before its pass runs.** An indirect draw's records are
     read by the CPU once the jobs before are cleaned; one whose draw the V3D
     does not make loses the context as a fault. Each record has vertex and
@@ -2462,17 +2478,19 @@ settled decisions:
    (`py-videocore6`, MIT; `qmkl6`, BSD-3-Clause) and a run.
 
 **GP9.11 — jobs side by side.** The V3D's binner, renderer and compute
-dispatcher are queues of their own, and the driver keeps one busy at a time
-(GP9.5 decision 8). This item writes and bins a frame while the one before it
-renders: the next of its submission and, past a submission's last, the first of
-its context's next. What it holds to:
+dispatcher are queues of their own. A frame is written and binned while those
+before it are drawn: the next of its submission and, past a submission's last,
+the first of its context's next (`engine::lane`). Up to eight frames of three
+jobs are in hand, since the frame an application shows ends with a copy of its
+picture, which would otherwise take the one place behind it. What it holds to:
 
 1. **Only one context's work is on the GPU.** The MMU walks one table, so
    nothing of another context's starts until the GPU is idle and its caches
    are cleaned. A reset stops every queue and loses that one context alone.
-   `lib/gpu` hands over a second job only of the context running, and only
-   while no other context's is ready; the swapchain holds a second image, as
-   with one no frame is queued behind another.
+   `lib/gpu` hands over a further job only of the context running, and only
+   while no other context's comes before it (`Depth::of_one_context`); the
+   swapchain hands its image out again once the frame drawn into it is queued to
+   be copied out, as with one frame under way none is queued behind another.
 2. **Independence is proved, never assumed.** A command sees everything the
    commands before it wrote, and the seam has no barrier to say less. A frame
    is written and binned early only where its records, its indices, its
@@ -2484,42 +2502,69 @@ its context's next. What it holds to:
    what its fragment stage does. A frame with other work before it — a copy, a
    dispatch, a clear made by the texel moves — waits.
 3. **Each frame keeps its memory until it has rendered**: its lists, its
-   streams, its index lists and all its binner was given. A context keeps two
-   sets, each charged as GP9.8 decision 13 charges the one. Letting a carve of
-   the current domain go stops a running GPU's traffic (GP9.6 decision 12), so
-   what a set outgrows goes only once the GPU is idle.
+   streams, its index lists and all its binner was given. What a context keeps
+   for its passes is pools of blocks (`kept::Kept`), each a frame's own from
+   when it is written and free once it has rendered. What the most one frame
+   takes is charged as GP9.8 decision 13 charges it, but that what no submission
+   was charged for, its index lists and what its binner asks, is of the
+   context's limit first (`Job::keep_beyond`), and the lists' is needed no
+   longer than it is in hand. Every block past that only lets frames lie beside
+   each other, so it is asked of the limit as something the context can do
+   without (`Job::spare`) and refuses the program nothing. It goes once the
+   limit needs its room, the GPU rests, the machine is short of memory, which
+   the pressure band says (`Platform::scarce`), or the kernel refuses the
+   context any; and one no frame of 128 has taken goes too. Letting a carve of
+   the current domain go stops a running GPU's traffic (GP9.6 decision 12), so a
+   context's blocks are given back only while none of its work runs.
+
+   **Writing ahead never costs a context its work.** A frame refused memory
+   beside others is written once the oldest of them is rendered, and one refused
+   it alone once what can go has made way: what its context keeps or is assured
+   past what the job needs, what programs have let go and contexts gone, and
+   then, each time the kernel refuses it again, what one more of the others can
+   do without. A binner refused it waits likewise; once its frame is the oldest
+   in hand, those written behind it are taken back, what they had serves it, and
+   they are written again after, and what lies in no domain the GPU reaches
+   makes way. A context short of memory so draws one frame at a time as before.
+   Only a binner the kernel itself has no more for is worse off for what lies
+   beside its frame, by the memory the GPU only reads of those behind it, which
+   cannot be let go under it.
 4. **A start loses nothing a running program wrote.** It flushes the L2T, which
    writes every dirty line back before it drops it; what the TMU's combiner
    still holds reaches the L2T after. So a frame whose draws store or spill
    overlaps like any other, barred by what it shares alone. What ends work lets
    the combiner go before its clean, or the last words written stay behind.
-5. **Each queue is answered by its own interrupt**, two in one read among
-   them, and an ask for memory is the binner's. The clock works while any
-   queue does. A hang report names what each queue ran, its counters zeroed
-   only on an idle GPU.
+5. **Each queue is answered by its own interrupt**, two in one read among them,
+   and an ask for memory is the binner's. The clocks work while any queue does.
+   A hang report names which queues ran, its counters zeroed only on an idle
+   GPU.
 6. **The writer attends to the GPU.** One thread writes the lists and answers
    the interrupt, and a frame of 1,800 draws takes it 12 ms, so it looks at the
-   GPU between draws: a queue that ends meanwhile is given its next work then,
-   not when the list is done.
+   GPU between draws and between the pieces of an index list it copies: a queue
+   that ends meanwhile is given its next work then, not when the list is done. A
+   client copying into or out of memory the engine also reaches lets it in
+   between pieces.
 7. **A submission ends as its own last frame has rendered**, whatever of the
-   next is binned, and its deadline counts from when the frame before it left
-   the GPU. Memory let go, a switch and a context's end want an idle GPU, so
-   while one waits no submission starts beside the last. A frame that cannot be
-   written while another renders loses its context once that rendering has
-   ended or been reset.
+   next is binned, and its deadline counts from when the one before it was
+   answered. What the running context lets go wants an idle GPU, so while any
+   waits none of its submissions starts beside the last, and what was let go by
+   the time that ends goes before the next; another's goes meanwhile. A frame
+   that cannot be written loses its context once those in hand have ended or
+   been reset, and nothing behind it starts.
 8. **The GPU model finds a wrong overlap whatever order it runs in.** A test
-   picks which queue runs next. The model records the lines each piece of work
-   reads and writes, and a breach is two alive together, or the CPU and one,
-   reaching a line either writes, or a context switched under any. Each queue's
-   threads have indices of their own, so frames sharing a pipeline's scratch
-   are no breach. Passes drawn back to back leave the software device's
-   pictures in every order, and a count shows that frames did overlap.
+   picks which queue runs next, or a seed does. The model records the lines each
+   piece of work reads and writes, and a breach is two alive together, or the
+   CPU and one, reaching a line either writes. Each queue's threads have indices
+   of their own, so frames sharing a pipeline's scratch are no breach. Passes
+   drawn back to back leave the software device's pictures in every order, and a
+   count shows that frames did overlap.
 
 **Why across submissions.** Timed on a Pi 4 over 1280×720 scenes, two
 submissions at a time, each way against the same work one queue at a time. The
-game's frame (GP7's: 1,809 draws, 163,000 triangles) takes 22 % less time with
-the next submission binned beside the last one's rendering, and no less with
-overlap kept inside a submission. Many small triangles take 19 to 25 % less, a
+game's frame (GP7's: 1,809 draws, 163,000 triangles) takes 13 % less time with
+the next submission binned beside the last one's rendering where every clock is
+at its most, 20 % less with the CPUs at 600 MHz, and no less with overlap kept
+inside a submission. Many small triangles take 19 to 25 % less, a
 few large ones nothing, being all rendering. Writing a frame ahead without
 binning it spares nothing. A binning and a rendering each run slower beside the
 other, sharing the QPUs, and still end sooner; the pictures were alike however
@@ -2561,37 +2606,81 @@ in a block, and vertex and fragment stages that spill, which none of its
 programs do.
 
 **GP9.14 — the clocks a working GPU needs.** The V3D runs at 500 MHz while it
-works, and reaches memory over a bus nobody holds up for it. The display
-engine's driver keeps the core clock at what the screen takes, as little as
-200 MHz at 1080p where the part runs at 500, and once the governor had lowered
-the ARM cores from 1.5 GHz to 600 MHz the same rendering took 12 to 20 % longer.
-The clock service serves the core clock to several holders, the highest floor
-winning (`docs/src/drivers/clock.md`), so the V3D's node would link it and its
-driver hold a floor from an idle GPU's first work until it rests, an idle
-desktop's power untouched.
+works, which its own cycle counter shows on a Pi 4. Its way to memory runs at
+the core clock, which the display engine's driver keeps at what the screen
+takes, as little as 200 MHz at 1080p where the part runs at 500. The image's
+`tairix-gpu` overlay links the V3D's node to that clock after its own, and the
+driver holds both at their most from an idle GPU's first work until it rests
+(`rt::RtClocks`), by the user's ruling that the GPU have the part's full speed:
+the clock's controller runs it at the highest any holder asks
+(`docs/src/drivers/clock.md`), so an idle desktop's power is untouched. A node
+linking no second clock is served as it is. What divides the core clock for a
+bus of its own divides it by the most it may be raised to, the I2C controllers
+among them.
 
-**Measured first**, on a Pi 4: the scenes of GP9.11, a picture's copy and a
-matrix dispatch with the core clock at each of its two rates and the ARM cores
-at each of theirs. A floor that spares under a tenth of the game's frame is not
-held.
+On a Pi 4 at 1080p, the core clock at 200 MHz against 500: the game's frame
+takes 89.5 ms against 78.4, many small triangles 65 against 54, a few large ones
+376 against 321, and a 1280×720 picture's copy 25.9 against 23.2. The CPUs' own
+way to memory runs at that clock too, so they hold it up themselves while they
+work (`plans/CPUFREQ.md`).
 
-**GP9.15 — whole pictures copied by the units made for it.** A copy between an
-image and a buffer is a dispatch moving a texel a lane (GP9.7.5): 23 ms for a
+**GP9.15 — whole pictures copied out by the tile buffer.** A copy between an
+image and a buffer was a dispatch moving a texel a lane (GP9.7.5): 23 ms for a
 1280×720 picture on a Pi 4, nearly a third of the game's own drawing, and a
-presented frame ends with one. Its settled decisions:
+presented frame ends with one. Its settled decisions (`copies`):
 
-1. **Out by the tile buffer.** A frame of no draws loads each tile from the
-   image in its tiling and stores it to the buffer in rows, where the format is
-   one the tile buffer keeps bit for bit and the region is the level's own from
-   its origin.
-2. **In by the texture formatting unit**, a queue of its own, which reads rows
-   and writes an optimal image's tiling. The 4.2 writes no rows, so it takes no
-   picture out.
-3. **The dispatch keeps the rest**, and answers for every region and format as
-   it does now; the three leave the same bytes, held to each other on the GPU
-   model, which gains the unit.
+1. **A frame of no draws a layer.** Each tile is loaded from the image in its
+   tiling and stored to the buffer in rows, its texels as the unsigned integers
+   of their size, which the tile buffer keeps bit for bit.
+2. **Only what tiles hold whole.** A tile is stored whole, so a region starts at
+   a supertile's corner; it may end anywhere, as the frame ends there too. Its
+   format is all its texel holds — a stencil beside a depth is not — and its
+   image has two dimensions. A copy's other regions are moves, in the order it
+   names them.
+3. **It is a frame like a pass's**: written into the memory its context keeps,
+   binned beside what draws its picture, and what comes after is begun beside
+   it. What reads the buffer it lands in to shade its vertices waits, by the
+   judgement that holds a pass's frames apart (`Commands::shades_beside`).
 
+**The Pi run shows** `gpucheck` agreeing with the software device, every picture
+it reads back copied out so, a region at a tile's corner among them; and the
+1280×720 copy timed.
+
+**GP9.16 — whole pictures copied in by the texture formatting unit.** The unit
+is a queue of its own, which reads rows and writes an optimal image's tiling;
+the 4.2 writes no rows, so it takes no picture out. A dispatch keeps what it
+cannot move and answers for every region and format as it does now; the two
+leave the same bytes, held to each other on the GPU model, which gains the unit.
 Mesa's `v3dv` (MIT) tries its copies in that order.
+
+**GP9.17 — a presented picture written where the desktop reads it.** A frame
+ends copied into the context's own memory, which the swapchain then has the
+driver's CPU read into the window's frame. That memory is uncached to the CPU,
+since the V3D does not snoop, and a Pi 4 core reads 34 MB/s of it: 110 ms for a
+1280×720 picture, more than the game takes to draw one. Its settled decisions:
+
+1. **The copy out lands in the window's frame.** The client grants its window's
+   region to its own context, whose domain the kernel maps the region's frames
+   into beside its memory; a buffer over it is what the swapchain copies its
+   image into. No other context's domain holds it, and the driver reads none of
+   it. A device whose back end maps no such region keeps the copy it has.
+2. **The kernel owns the mapping.** A shared region gains the domains it is
+   mapped into beside the one device it may have been carved for, each with the
+   custody a carve has: its frames return to the allocator only once every one
+   of them has confirmed the mapping gone.
+3. **It stays cached memory to the CPUs**, which the session composes from and
+   its client may read. What the CPUs hold of it is cleaned and dropped as it is
+   mapped, and dropped again as each copy into it ends, by a call that names the
+   range and is the kernel's to make: no process is given cache maintenance of
+   its own.
+4. **A promoted window's frame is scanned as it lies**, written by one device
+   and read by the other with no CPU between.
+
+The same mapping is what GD11 waits for: a display's scan-out memory in the
+context that draws into it.
+
+**The Pi run shows** the game's frame shown in little more than it takes to
+draw, and a present costing the driver's CPU no more than the lines it drops.
 
 ## 4. GP6 — presentation
 
@@ -2620,9 +2709,9 @@ What a frame costs between the renderer and the screen:
 | when the frame was shown | the flip's moment and the frame's fate, per present (GP6.1) |
 
 Apps keep their own frames (`plans/FIX-DISPLAY-ACCELERATION.md` decision 1):
-the session's decode is the one copy out of an application's memory, and where
-the window is promoted it is laid straight into display memory instead (User
-ruling, 2026-11-24). A device drawing straight into the buffer the display scans is
+the desktop reads them where they lie as it composes, and where the window is
+promoted they are laid straight into display memory instead (User ruling,
+2026-11-24). A device drawing straight into the buffer the display scans is
 not reached on any engine TAIRiX drives: virtio-gpu's host renderer reaches no
 guest memory without a host `udmabuf`, and scanning a host blob out
 (`SET_SCANOUT_BLOB`) needs a GL display no vertical can hold to a picture
@@ -2691,25 +2780,29 @@ guest memory without a host `udmabuf`, and scanning a host blob out
 
 ### 4.3 GP6.3 — the swapchain
 
-- **`tairix_window::swapchain::Swapchain`: a window whose frames a `lib/gpu` device
-  draws.** It owns the image the renderer draws — the window's size, in
+- **`tairix_window::swapchain::Swapchain`: a window whose frames a `lib/gpu`
+  device draws.** It owns the image the renderer draws — the window's size, in
   `Bgra8Unorm` or `Rgba8Unorm` after the window's format, a colour attachment,
-  sampled, a transfer source and destination, and storage where the format
-  takes it — a
-  host-visible staging buffer of one frame, and the window's frame region,
-  attached to the device. The objects belong to the renderer's context and are
-  charged to its limit.
+  sampled, a transfer source and destination, and storage where the format takes
+  it — a host-visible staging buffer of two frames' room, and the window's frame
+  region, attached to the device. The objects belong to the renderer's context
+  and are charged to its limit.
 - **Acquire, render, present.** `acquire` hands out the image when the present
-  mode allows, and never while a present waits for room at the window channel:
-  the client sends it with its next drain, so its frame is not filled again
-  behind it. `Fifo` is the vsync flip: the frame last presented has
-  finished, so one frame is on its way to the screen and every frame is shown.
-  `Mailbox` asks only that the session has a frame to give: a renderer faster
-  than the display has its intermediate frames shown to nobody, for the least
-  latency. `present(queue, damage)` copies the rows the frame lacks — the
-  damage, and what changed while the other frame was shown — from the image
-  into the staging buffer on the renderer's queue, after the work queued
-  before it.
+  mode allows and the session can read no longer the frame it would be filled
+  into. One image is enough for two frames: the next is drawn into it after the
+  copy of the last out of it, on the one queue. `Fifo` is the vsync flip: one
+  frame is on its way to the screen and one is drawn behind it, each presented
+  once the last has been shown, so every frame is shown and a device has work
+  while the last is filled and flipped. `Mailbox` has one under way and asks
+  only that the session has a frame to give: a renderer faster than the display
+  has its intermediate frames shown to nobody, for the least latency.
+  `present(queue, damage)` copies the rows the frame lacks — the damage, and
+  what changed since it was last filled — from the image into the staging buffer
+  on the renderer's queue, after the work queued before it.
+- **Which frame is free.** A present's answer hands over the frame after it. The
+  frame after that one is taken ahead of the next present only once the newest
+  presented is on screen (`FramePresented`, `shown`): the session then reads
+  that one alone. With one set aside unseen, the next frame waits.
 - **No wait on the device runs on the loop.** The app's worker
   (`tairix_rt::work::Worker`, the one deferral mechanism) owns the attached
   region: it waits on the copy's fence and reads the rows into the frame. The
@@ -2737,30 +2830,16 @@ guest memory without a host `udmabuf`, and scanning a host blob out
   uncaptured, the pointer on the cursor plane or hidden
   (`Presentation::Promoted`). Each buffer catches up from the frame on what it
   missed while the other was shown, as a baked layer does.
-- **The compositor holds the frame; the content is owed.** The latch hands the
-  session each frame as a `tairix_display::SharedFrame`, whose holders keep the
-  frame's region mapped. Where `Compositor::presents_directly` says the window
-  may still be shown alone, the session gives the compositor the frame
-  (`owe_window_content`) instead of decoding it. The window's content is owed
-  what the frame changed, and the compositor brings it up to the frame itself
-  before anything composes, bakes, captures or pictures it; whatever reshapes
-  or rewrites the content, removes the window or releases its pixels lets the
-  frame go first, so the region it holds is never one the window server has
-  let go. What a frame laid into the display's own frame showed is owed to the
-  back buffer and recomposed once anything else can be seen.
-- **The client is held off the frame kept.** A present's answer hands the
-  client back every frame but the one it names, so while the compositor keeps
-  a frame (`FrameUse::Kept`) the window server holds the answer to a present
-  naming another until the latch shows that one. An answer going with its
-  frame unshown — a refused latch, a screen no frame reaches — goes only once
-  the compositor has given the kept frame back (`FrameHost::frame_reclaimed`),
-  the content brought up to date from it. A promoted window draws one frame a
-  desktop frame, whatever its present mode.
+- **The frame is the window's content**, as every window's is
+  (`plans/FIX-DESKTOP-SPEEDUP.md` stage M): the compositor reads it where it
+  lies, so nothing is owed to a copy. What a frame laid into the display's own
+  frame showed is owed to the back buffer and recomposed once anything else can
+  be seen. The client is held off the frame on show, so a promoted window draws
+  one frame a desktop frame, whatever its present mode.
 - **Opaque by what was written.** Each pixel is judged as it is laid
-  (`winframe::lay_judged_into`): one short of opaque ends the promotion that
-  frame, the content brought up to the frame first, and the frame is composed
-  from it — on a layer engine the frame carries the scene this once and the
-  next is planned knowing the window is translucent.
+  (`ClientFrame::lay_judged_into`): one short of opaque ends the promotion that
+  frame, which is composed instead — on a layer engine the frame carries the
+  scene this once and the next is planned knowing the window is translucent.
 - The session's `WINDOW_SIZED` witness names the path, `promoted` on
   virtio-gpu included.
 
@@ -3600,26 +3679,26 @@ Each needs sign-off before the item that depends on it; none is assumed.
     own word answers as the software device's; a pipeline's program and stream
     lie in memory the GPU only reads, one its context's limit cannot hold is
     refused before anything is carved, and one the kernel refuses memory
-    gives its charge back at once; memory let go while a job runs, or
-    while a refused reset may leave one running, is given back only once the
-    GPU runs nothing, charged until then; no `Breach` is recorded, and each
-    of the model's compute rules records its own, a carve of the current
-    domain let go while the GPU runs, queued, waiting or hung, among them. A workgroup spanning QPUs
-    shares its memory across a barrier, and a memory barrier alone leaves a
-    later QPU's words unwritten, so a barrier the compiler left out is
-    caught. `gpucheck`'s whole work runs on the V3D over the GPU model
-    (`tests/integration/v3d_check`), the engine stepped on a thread of its
-    own as its `Run` steps it, and agrees with the software device: every
-    family whose capabilities, formats, features and limits the V3D states
-    is held, nothing breaches the model and the engine records nothing. On a
-    Pi 4 (GP9.6.4) `gpucheck` holds the V3D to its transfers, its dispatches
-    and the pinned set, and so confirms what the model reads of the 4.2: the
-    CSD's configuration by every dispatch; each workgroup's memory its own,
-    in the slot of its place in the job's slab, and a supergroup's batches
-    resident together across a barrier, by the corpus's barrier families (workgroups
-    of one to 256 invocations, about a thousand invocations a dispatch, each
-    invocation's word its own); and compare-exchange's comparand written
-    first by the atomics family's equal and unequal comparands.
+    gives its charge back at once; memory let go while a job of its context
+    runs, or while a refused reset may leave one running, is given back only
+    once the GPU runs nothing, charged until then; no `Breach` is recorded, and
+    each of the model's compute rules records its own, a carve of the current
+    domain let go while the GPU runs, queued, waiting or hung, among them. A
+    workgroup spanning QPUs shares its memory across a barrier, and a memory
+    barrier alone leaves a later QPU's words unwritten, so a barrier the
+    compiler left out is caught. `gpucheck`'s whole work runs on the V3D over
+    the GPU model (`tests/integration/v3d_check`), the engine stepped on a
+    thread of its own as its `Run` steps it, and agrees with the software
+    device: every family whose capabilities, formats, features and limits the
+    V3D states is held, nothing breaches the model and the engine records
+    nothing. On a Pi 4 (GP9.6.4) `gpucheck` holds the V3D to its transfers, its
+    dispatches and the pinned set, and so confirms what the model reads of the
+    4.2: the CSD's configuration by every dispatch; each workgroup's memory its
+    own, in the slot of its place in the job's slab, and a supergroup's batches
+    resident together across a barrier, by the corpus's barrier families
+    (workgroups of one to 256 invocations, about a thousand invocations a
+    dispatch, each invocation's word its own); and compare-exchange's comparand
+    written first by the atomics family's equal and unequal comparands.
   - **GP9.7.1**: 130 images of every texel size and tiling, mip chains,
     layers, 3D slices and four samples are laid out level for level as
     Mesa's own slice setup and tiling functions lay them out, compiled
@@ -3752,8 +3831,8 @@ Each needs sign-off before the item that depends on it; none is assumed.
     domain and carve given back. For every short list of every topology, what a
     record running past its indices is given lacks only primitives of two
     corners past the end, and its list holds its indices and then noughts,
-    charged, in few blocks however many lists, and gone by the next pass. Each
-    stage reads its buffers, push constants and textures; stages past their
+    charged, in few blocks however many lists, taken again by the next pass.
+    Each stage reads its buffers, push constants and textures; stages past their
     registers draw the same, what the coordinate stage wrote cleaned before its
     frame is rendered; a fragment's stores land once a covered pixel, and a
     stage asking for its tests first, with a colour to write or none, stores

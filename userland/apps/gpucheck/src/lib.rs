@@ -62,9 +62,9 @@ use tairix_abi::Duration64;
 use tairix_gpu::{
     Allocation, AllocationDesc, BindSetEntry, BindSetLayout, Buffer, BufferDesc, BufferUsage,
     CommandBuffer, ComputePipeline, ComputePipelineDesc, Context, ContextDesc, CopyRegion,
-    DescriptorType, Device, DeviceInfo, Error, Format, FormatFeatures, LayoutBinding, Limits, Loss,
-    MemoryProperties, NoThreads, PushConstants, QueueCapabilities, QueueFamily, Resource,
-    SoftwareDesc, Submission, SubmitError, DEFAULT_SUBGROUP_SIZE,
+    DescriptorType, Device, DeviceInfo, Error, Fence, Format, FormatFeatures, LayoutBinding,
+    Limits, Loss, MemoryProperties, NoThreads, PushConstants, QueueCapabilities, QueueFamily,
+    Resource, SoftwareDesc, Submission, SubmitError, DEFAULT_SUBGROUP_SIZE,
 };
 use tairix_shaders::compose::fill;
 use tairix_shaders::{Pinned, Refused, SET};
@@ -246,8 +246,8 @@ pub struct Answer {
 pub struct Images {
     /// What its copies, clears and dispatch left, read back.
     pub bytes: Vec<u8>,
-    /// Each of [`SHAPES`] read back whole once copied through: its levels in
-    /// turn, each level's layers in turn.
+    /// Each of [`SHAPES`] read back once copied through: its levels in turn,
+    /// each level's layers in turn, then parts of some.
     pub shapes: Vec<Vec<u8>>,
     /// Each format the device samples, with the texels a dispatch fetched of
     /// it: four words a texel, its channels' bits.
@@ -882,16 +882,19 @@ fn family_where(device: &Device, runs: impl Fn(&QueueFamily) -> bool) -> Result<
 /// Submit `commands` to `context`'s first queue of family `family`: refused,
 /// or answered.
 fn submit(context: &Context, family: u32, commands: &CommandBuffer) -> Result<(), Error> {
-    context
-        .queue(family, 0)?
-        .submit(&Submission {
-            command_buffers: &[commands],
-            waits: &[],
-            signals: &[],
-            deadline: DEADLINE,
-        })
-        .map_err(|refused| refused.error)?
-        .wait(WAIT)
+    queued(context, family, commands)?.wait(WAIT)
+}
+
+/// The same, not waited for: what it signals as it ends.
+fn queued(context: &Context, family: u32, commands: &CommandBuffer) -> Result<Fence, Error> {
+    let queue = context.queue(family, 0)?;
+    let fence = queue.submit(&Submission {
+        command_buffers: &[commands],
+        waits: &[],
+        signals: &[],
+        deadline: DEADLINE,
+    });
+    fence.map_err(|refused| refused.error)
 }
 
 /// A refusal, named for the work's step `step`.

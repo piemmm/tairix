@@ -126,7 +126,7 @@ an application's own documents folder, the reference harness);
 | RO33.2 | Moves: a relative move of one's own top-level window, clamped to the work area and answered with nothing of where it went; every move the user or the window manager makes reported as a delta | done |
 | RO33.3 | Stacking: one's own window put directly behind or in front of another of one's own, never above another application's; every window told its depth among its owner's whenever it changes, and whether it was itself moved | done |
 | RO33.4 | Root-viewport scroll bars: extent, offsets and line declared, beside or over the client, the window manager drawing them with the shared scroll bar and sending typed scroll requests | done |
-| RO33.5 | Furniture: close and minimise support declared per window, a disabled control keeping its slot; a frame with no title bar | done |
+| RO33.5 | Furniture: close and minimise support declared per window, a command it lacks left out of its title bar; a frame with no title bar | done |
 | RO33.6 | Attached windows: a window attached to its parent at an offset, borderless or framed, following its parent, re-placed by its owner, at any depth, stacked and hidden with its family, taking the keyboard only when pressed | done |
 | RO33.7 | Who may use what: attached and borderless windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
 | RO33.8 | Borderless top-level windows, and client-initiated move and resize during a press the window received, for the RISC OS look | planned |

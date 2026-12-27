@@ -2991,47 +2991,43 @@ asked for again, never resumed, and the buttons it held are the window's to let
 go of when it is told.
 ## What an application's presented frame costs
 
-An application repaints its whole composition and presents whole-window
-damage, because a toolkit generally cannot say which pixels its own paint
-touched. Taking that claim at face value would recomposite every pixel of the
-window for a hover highlight a few rows tall, so the session measures the
-truth instead: `FrameShow::window_presented` converts the presented pixels
-into the compositor's own content surface and returns the bounding rectangle
-of the pixels whose value actually differs, and only that rectangle is marked
-dirty. A repaint that changes nothing marks nothing.
+An application's frame is not converted: the compositor reads it where it lies
+([a window's pixels are its client's
+frame](./wm.md#a-windows-pixels-are-its-clients-frame)), so showing one costs
+the pixels its client says it changed, each read once as the desktop is
+composed.
 
-The conversion runs once a desktop frame, never once a present. The window
+A frame is shown once a desktop frame, never once a present. The window
 engine records a `Present` as the window's newest frame, with every change
-since the last one shown, and `WindowServer::latch` converts each window's
-newest frame through `FrameShow` immediately before the compositor composes,
+since the last one shown, and `WindowServer::latch` hands each window's newest
+frame to the compositor through `FrameShow` immediately before it composes,
 inside the frame pacer's own admission; a pending frame counts as damage there,
 so the pacer admits or holds a frame for it exactly as for the session's own
-changes. A present's answer hands the client back every frame but the one it
-named, so it is given at once only while the session reads no other: none
-unshown, and none the compositor kept (`FrameUse::Kept`). One replacing a frame
-not yet shown is held (`Served::Withheld`) until that frame is shown or
-refused, or a resize, a release or a close supersedes it; one behind a kept
-frame is held until the latch shows its own, so a window laid straight from its
-frame draws one frame a desktop frame. A window holds at most one such answer — a present replacing a held one answers
-the older at once — so an application drawing faster than the desktop shows
-frames draws at most two a desktop frame, the session converts one, and the
-desktop's frame work never waits on a present. Answers queue in an
-outbox the engine reserves at window create, so a latch never allocates, and
-the loop sends them (`WindowServer::send_answers`) after each latch, before
-the composite, after each served request and before every park. Each lands in
-the room its call was posted with, so none waits for kernel memory, and an
-exited client's are dropped unsent. A frame the compositor cannot show
-is recorded (`FRAME_REFUSED`, 20035) once until the window next shows one, its
-present finished unseen, and is tried again with the next frame the desktop
-composes, never with one of its own: the window keeps its pixels meanwhile,
-and a later present carries the refused frame's change with its own. A darkened session latches nothing until
-it draws again, and while no frame can reach the screen the presents held are
-answered at the screen's pace (see
-[one composite per frame deadline](#one-composite-per-frame-deadline)). An
-answer that goes with its frame unshown — a refused latch, a screen no frame
-reaches — goes only once the compositor has given back a frame it kept
-(`FrameHost::frame_reclaimed`), the window's content brought up to date from
-it, so no client draws into a frame still being read.
+changes. The frame reaches the bridge as a `SharedFrame`, a holder of which
+keeps the frame's region mapped, and the compositor holds it until it is shown
+a later one.
+
+A present's answer hands the client the frame after the one it named, so it is
+given at once unless the session still shows that one. A window holds three
+frames, so its first present of a desktop frame is answered as it is served and
+its application draws on; one replacing a frame not yet shown is held
+(`Served::Withheld`) until its own is shown or refused, or a resize, a release
+or a close supersedes it. A window so draws at most two frames a desktop frame,
+however fast its application, the newest is what is shown, and the desktop's
+frame work never waits on a present. A window holds at most one such answer — a
+present replacing a held one answers the older at once. Answers queue in an
+outbox the engine reserves at window create, so a latch never allocates, and the
+loop sends them (`WindowServer::send_answers`) after each latch, before the
+composite, after each served request and before every park. Each lands in the
+room its call was posted with, so none waits for kernel memory, and an exited
+client's are dropped unsent. A frame the compositor cannot show is recorded
+(`FRAME_REFUSED`, 20035) once until the window next shows one, its present
+finished unseen, and is tried again with the next frame the desktop composes,
+never with one of its own: the window keeps showing the frame before meanwhile,
+which its client may draw into, and a later present carries the refused frame's
+change with its own. While no frame can reach the screen, frames are shown at
+the screen's pace all the same, for what composes next to read (see [one
+composite per frame deadline](#one-composite-per-frame-deadline)).
 
 **Every present is finished with its frame's fate.** A present names a serial
 the client chose, above every one the window presented before; another is
@@ -3058,30 +3054,6 @@ unseen, the display they wait on having been replaced. A window closed first is
 told nothing. The serials live on the session's own window records, so
 tracking a frame's fate allocates nothing; each window is told its fates in
 serial order, and a later serial answers for every one before it.
-
-**A window promoted to the screen alone is not decoded at the latch.** Its
-frame reaches the bridge as a `SharedFrame`, a holder of which keeps the
-frame's region mapped, and where `Compositor::presents_directly` says the
-window is still the screen's opaque cover the bridge hands the frame over
-(`Compositor::owe_window_content`) instead of converting it: the compositor
-lays it straight into the buffer the display scans, and brings the window's
-content up to it only when something reads the content (`plans/GPU.md` GP6.4).
-
-The comparison is exact — a pixel reported unchanged carries the
-byte-identical value it already had — and it rides a loop that already reads
-the frame and writes the surface, so it adds one read per pixel and no
-allocation. It fails closed: every index the conversion will use is validated
-before the first write, so a malformed or hostile geometry refuses the whole
-present rather than leaving the window half-converted.
-
-Both directions of that conversion are one definition,
-`tairix_display::winframe`, beside the channel-order decision the scan-out path
-already owns: an app writes its surface out through `encode` and the session
-reads it back in through `decode`. And because it is the one whole-window pass
-the session *cannot* bound — the app declares the damage — its rows are spread
-across the same participants a composite uses, read back from the compositor
-(`Compositor::job_runner`) so the two share one answer about how wide the
-machine is.
 
 ## One composite per frame deadline
 
@@ -3130,15 +3102,15 @@ the loop composite and present once a deadline arrives.
   pixel, so the two cannot disagree about whether a frame is owed. A clock
   that jumped behind the last frame admits rather than freezing the screen for
   the length of the jump.
-- **A dark screen still paces the applications.** A present replacing a frame
-  not yet shown is answered once the latch shows it, so while no frame can
-  reach the screen — the saver dark or drawing on the display itself, the lock
-  not yet covering, no display held — no latch would answer it. The pacer's
-  dark half answers what is held once a period instead
-  (`FramePacer::answers_due`, `WindowServer::release_answers`), leaving the
-  frames for the screen's return; its one shot is armed only while something
-  is held, and folded past the background override, so an application is held
-  to the same pace with the screen off as on and never stalls behind it.
+- **A dark screen still paces the applications.** A present is answered once
+  the latch shows its frame, and a frame is latched as one is composed, so
+  while none can reach the screen — the saver dark or drawing on the display
+  itself, the lock not yet covering, no display held — none would be. The
+  pacer's dark half has the latch run once a period instead
+  (`FramePacer::answers_due`), which costs no composite; its one shot is armed
+  only while an answer is held, and folded past the background override, so an
+  application is held to the same pace with the screen off as on and never
+  stalls behind it.
 
 The fade out taken on the way to a log-out or a user switch is *not* paced: it
 runs on its own timed park with the seat still held, because it is the last
@@ -3705,7 +3677,11 @@ The window engine checks a layer caller's kernel-attested `CAP_DESKTOP_LAYER`,
 the geometry against the wire bound, and the per-client and per-seat counts.
 Everything only the session knows lives in `layer.rs`: the live UI scale the
 extent is re-checked against, the work area the surface is clamped onto, which
-stacking anchor each depth resolves to, and when both feeds must stop.
+stacking anchor each depth resolves to, and when both feeds must stop. The
+extent is held to its bound for as long as the surface lives
+(`fits_layer_bound`): a resize past it is refused as an open is, and a surface a
+smaller scale leaves past it is hidden and unfed until its holder resizes it
+within.
 
 **The gate is session-side, and that is not a weakening.** A restricted-sender
 bind unconditionally requires `CAP_IPC_BIND_PRIVILEGED`, and the seat lease

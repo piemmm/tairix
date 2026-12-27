@@ -43,7 +43,8 @@ use crate::lent::{PixelMemory, Store};
 use crate::mesh::Occlusion;
 use crate::paint::{Paint, Pattern};
 use crate::resample::{
-    resample_pixels, resample_pixels_window, Region, ResampleError, ResampleScratch,
+    resample_pixels, resample_pixels_window, resample_rows, whole, PixelRows, Region,
+    ResampleError, ResampleScratch,
 };
 use crate::round::{round_rect_coverage, round_rect_radius};
 use crate::scan::{FillRule, SampleSpace, ScanFill, ScanScratch, MAX_DRAWING_EXTENT};
@@ -550,6 +551,12 @@ impl Surface {
         true
     }
 
+    /// The whole surface as a source region.
+    #[must_use]
+    pub const fn whole(&self) -> Region {
+        whole(self.width, self.height)
+    }
+
     /// `region` of this surface resampled to `dest_width`×`dest_height`
     /// through the shared filter ([`resample`](crate::resample())), staying
     /// premultiplied throughout.
@@ -578,6 +585,23 @@ impl Surface {
             &mut out.pixels,
             &mut ResampleScratch::default(),
         )?;
+        Ok(out)
+    }
+
+    /// The whole of `source` resampled to `dest_width`×`dest_height`, as
+    /// [`resampled`](Self::resampled) resamples a surface: for a picture read
+    /// where it lies, a row at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`resampled`](Self::resampled).
+    pub fn resampled_from(
+        source: &dyn PixelRows,
+        dest_width: u32,
+        dest_height: u32,
+    ) -> Result<Self, ResampleError> {
+        let mut out = Self::new(dest_width, dest_height).ok_or(ResampleError::OutOfMemory)?;
+        resample_rows(source, (dest_width, dest_height), &mut out.pixels)?;
         Ok(out)
     }
 

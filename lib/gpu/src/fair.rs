@@ -16,8 +16,9 @@ use tairix_rt::sync::{Condvar, Mutex, MutexGuard};
 /// woken one at a time, and more share each place.
 const PLACES: usize = 8;
 
-/// A `T` its lockers have in turn.
-pub(crate) struct Fair<T> {
+/// A `T` its lockers have in turn: what a device's memory is locked by, where
+/// its clients copy it a piece at a time and its own thread waits on it.
+pub struct Fair<T> {
     value: Mutex<T>,
     turns: Mutex<Turns>,
     places: [Condvar; PLACES],
@@ -42,7 +43,7 @@ impl Turns {
 }
 
 /// A [`Fair`]'s value, held in its locker's turn.
-pub(crate) struct FairGuard<'a, T> {
+pub struct FairGuard<'a, T> {
     guard: MutexGuard<'a, T>,
     // After the guard, so the value is free before the next turn is served.
     turn: Turn<'a, T>,
@@ -88,7 +89,8 @@ impl<T> DerefMut for FairGuard<'_, T> {
 }
 
 impl<T> Fair<T> {
-    pub(crate) const fn new(value: T) -> Self {
+    /// `value`, locked by none.
+    pub const fn new(value: T) -> Self {
         Self {
             value: Mutex::new(value),
             turns: Mutex::new(Turns {
@@ -101,8 +103,15 @@ impl<T> Fair<T> {
     }
 
     /// The value, once every locker that asked before has had it.
-    pub(crate) fn lock(&self) -> FairGuard<'_, T> {
+    pub fn lock(&self) -> FairGuard<'_, T> {
         self.take_turn(self.turns.lock())
+    }
+
+    /// How many turns it has given: one each time it is locked.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn turns(&self) -> usize {
+        self.turns.lock().given
     }
 
     /// Wait on `wake` until notified or `timeout` passes, then have the value

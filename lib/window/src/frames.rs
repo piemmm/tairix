@@ -9,14 +9,13 @@
 //!
 //! # Releasing, and coming back
 //!
-//! A window's pixels exist three times over: the app's render target, this
-//! region, and the session's own converted copy. When nobody can see the
-//! window and the machine is short of memory the session gives its copy back
-//! and unmaps this region — but the pages only go when *both* sides let go,
-//! so it tells the app ([`tairix_abi::window_ipc::WindowEvent::ContentReleased`])
-//! and the app answers
-//! with [`WindowFrames::release`]. A hidden 4K window then costs nothing
-//! instead of sixty megabytes.
+//! The session keeps no pixels of a window but this region, which it reads
+//! where it lies. When nobody can see the window and the machine is short of
+//! memory the session unmaps it — but the pages only go when *both* sides let
+//! go, so it tells the app
+//! ([`tairix_abi::window_ipc::WindowEvent::ContentReleased`]) and the app
+//! answers with [`WindowFrames::release`]. A hidden 4K window's hundred
+//! megabytes of frames then go back to the machine.
 //!
 //! Coming back is the present that follows the session's next redraw request:
 //! it finds the region released, makes a fresh one, and re-attaches it with
@@ -144,9 +143,10 @@ pub fn region_bytes(mode: &DisplayMode, frame_count: u32) -> Option<usize> {
         .checked_mul(usize::try_from(frame_count).ok()?)
 }
 
-/// Frames in a window's shared region: the one the session may still be
-/// reading, and the one the app draws its next present into.
-pub const FRAME_COUNT: u32 = 2;
+/// Frames in a window's shared region: the one the session shows, the newest
+/// presented until it shows that, and one to draw meanwhile, so a second paint
+/// of a desktop frame waits for nothing.
+pub const FRAME_COUNT: u32 = 3;
 
 /// The shape of the frames of a window shaped as `mode` carrying `view`'s
 /// rows after its own: both sets of rows, at a stride holding a row of
@@ -207,7 +207,7 @@ impl FrameRing {
 
     /// Every frame of the region, shaped as `mode` carrying `view`, lacks all
     /// of it, and the one drawn next stays: the session may still hold the
-    /// other.
+    /// others.
     pub(crate) fn invalidate(&mut self, mode: &DisplayMode, view: Option<&WindowView>) {
         self.stale
             .reset(Rect::new(0, 0, mode.width_px, mode.height_px));
@@ -218,9 +218,9 @@ impl FrameRing {
     /// up to date given its index in the region and the ring's record,
     /// answering the present's serial, or `None` where nothing was drawn.
     ///
-    /// The session reads the frame a present names until a later present
-    /// replaces it, so while the window's last present is unanswered both
-    /// frames are the session's: nothing is drawn, and the window is owed an
+    /// A present's answer hands back the frame after the one it named, so while
+    /// the window's last present is unanswered the frame drawn next may still
+    /// be on show: nothing is drawn, and the window is owed an
     /// [`Answer::FrameReturned`](crate::client::Answer::FrameReturned) once
     /// that one is answered. A present still waiting for room names a frame
     /// the session has not been sent, which is drawn again and sent with it.
@@ -246,8 +246,8 @@ impl FrameRing {
     }
 
     /// The frame window `window`'s next present is drawn into, the ring's
-    /// `back` while nothing waits: `None` while both frames are the
-    /// session's, the window then owed an
+    /// `back` while nothing waits: `None` while its last is unanswered, the
+    /// window then owed an
     /// [`Answer::FrameReturned`](crate::client::Answer::FrameReturned).
     fn reserve<T: WindowTransport>(
         client: &mut WindowClient<T>,
@@ -266,10 +266,11 @@ impl FrameRing {
         }
     }
 
-    /// The frame a present is drawn into while nothing waits.
+    /// The frame a present is drawn into while nothing waits, `drawn` before it
+    /// still to be presented.
     #[cfg(feature = "gpu")]
-    pub(crate) const fn back(&self) -> usize {
-        self.back
+    pub(crate) const fn after(&self, drawn: usize) -> usize {
+        (self.back + drawn) % FRAME_COUNT as usize
     }
 
     /// Bring frame `index`, of a window `bounds` across, up to date for a
@@ -300,7 +301,7 @@ impl FrameRing {
         let frame = u32::try_from(index).map_err(|_| Errno::OutOfRange)?;
         let serial = client.present(window, frame, damage)?;
         if index == self.back {
-            self.back = (self.back + 1) % FRAME_COUNT as usize;
+            self.back = (index + 1) % FRAME_COUNT as usize;
         }
         Ok(serial)
     }

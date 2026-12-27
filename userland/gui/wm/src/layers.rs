@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, BufferId, DamageRect, MAX_ACCEL_LAYERS, MAX_DAMAGE_RECTS,
 };
-use tairix_abi::{DriverError, Errno};
+use tairix_abi::DriverError;
 use tairix_display::{damage_list, Base, BaseFrame, ChannelOrder, LayerPresenter, Presenter};
 use tairix_inline::ArrayVec;
 use tairix_parallel::JobRunner;
@@ -903,16 +903,52 @@ impl Compositor {
         }
     }
 
-    /// Enlarge into its window's content every view no layer of its own
-    /// shows that the content lacks, before anything composites them.
+    /// Whether `window` shows a view software is still to enlarge: none of a
+    /// hidden window's is.
+    pub(super) fn lacks_view(&self, window: &Window) -> bool {
+        window.is_visible()
+            && window.view().is_some_and(|view| !view.current())
+            && !self.view_layered(window.id())
+    }
+
+    /// Enlarge every view shown that no layer of its own shows, before anything
+    /// composites them, and give back the enlargement of one a layer does.
     pub(super) fn settle_views(&mut self) {
         for index in 0..self.windows.len() {
-            let lacking = self.windows.get(index).is_some_and(|window| {
-                window.view().is_some_and(|view| !view.overlaid())
-                    && !self.view_layered(window.id())
-            });
-            if lacking {
-                self.overlay_view_at(index);
+            let Some((id, lacks)) = self
+                .windows
+                .get(index)
+                .filter(|window| window.view().is_some())
+                .map(|window| (window.id(), self.lacks_view(window)))
+            else {
+                continue;
+            };
+            if lacks {
+                self.enlarge_view_at(index);
+            } else if self.view_layered(id) {
+                if let Some(view) = self.windows.get_mut(index).and_then(Window::view_mut) {
+                    view.let_enlarged_go();
+                }
+            }
+        }
+    }
+
+    /// Enlarge the view of each window `read` picks that is not, for a reader of
+    /// the windows' own pixels: one a layer shows changes nothing on the screen.
+    pub(super) fn enlarge_views(&mut self, read: impl Fn(&Window) -> bool) {
+        for index in 0..self.windows.len() {
+            let Some(id) = self
+                .windows
+                .get(index)
+                .filter(|window| read(window) && window.view().is_some_and(|view| !view.current()))
+                .map(Window::id)
+            else {
+                continue;
+            };
+            if !self.view_layered(id) {
+                self.enlarge_view_at(index);
+            } else if let Some(view) = self.windows.get_mut(index).and_then(Window::view_mut) {
+                let _ = view.enlarge();
             }
         }
     }
@@ -997,7 +1033,7 @@ impl Compositor {
     ) -> Result<(), DriverError> {
         let based = planned.filter(|_| plan.shape == Shape::Based);
         let layers = self.bake_composited(engine, changed).and_then(|()| {
-            self.lay_direct_layer(engine)?;
+            self.lay_promoted_layer(engine)?;
             self.bake_free(engine);
             self.bake_views(engine);
             self.bake_pointer(engine);
@@ -1841,68 +1877,112 @@ impl Compositor {
         }
     }
 
-    /// Lay the promoted window's layer straight from its client's frame where
-    /// the stack is that window alone over nothing: what the buffer lacks,
-    /// every pixel judged opaque as it is laid.
+    /// Lay the promoted window's layer straight from its client's frame: what the
+    /// buffer lacks, every pixel opaque and judged as it is laid. A window no
+    /// client draws, or whose layer is not its client's pixels alone, is left to
+    /// be baked, what of it was never judged searched first.
     ///
     /// # Errors
     ///
-    /// [`DriverError::OutOfMemory`] for a pixel short of opaque, which ends the
-    /// window's presenting straight, its content brought up to date: the frame
+    /// [`DriverError::OutOfMemory`] for a window short of opaque: the frame
     /// carries the scene this once, and the next is planned knowing it.
-    fn lay_direct_layer(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
-        let Some(id) = self.direct.as_ref().map(super::direct::Direct::id) else {
+    fn lay_promoted_layer(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
+        let promoted = self
+            .layers
+            .as_ref()
+            .filter(|stack| stack.shape == Shape::Promoted)
+            .and_then(|stack| {
+                stack.layers.iter().find_map(|layer| match layer.source {
+                    Source::Window(id, Role::Free) => Some((id, layer.at)),
+                    _ => None,
+                })
+            });
+        let Some((id, at)) = promoted else {
             return Ok(());
         };
-        let Some(client) = self.window(id).map(Window::client_rect) else {
+        let viewed = self.view_layered(id);
+        let Some(window) = self.window(id) else {
             return Ok(());
         };
-        let (order, runner) = (self.order, self.runner);
-        let Self { layers, direct, .. } = self;
-        let (Some(stack), Some(direct)) = (layers.as_mut(), direct.as_ref()) else {
-            return Ok(());
+        let covered = window.view().map(View::placement);
+        // A view with no layer of its own is part of what the window's shows.
+        let straight = window.client_frame().is_some()
+            && window.client_rect() == at
+            && (viewed || covered.is_none());
+        let opaque = if straight {
+            let mut regions = (
+                core::mem::take(&mut self.direct_changed),
+                core::mem::take(&mut self.present_changes),
+            );
+            let laid = self.lay_straight(engine, (id, covered), (&mut regions.0, &mut regions.1));
+            (self.direct_changed, self.present_changes) = regions;
+            match laid {
+                None => return Ok(()),
+                Some(true) => {
+                    self.found_opaque(id);
+                    true
+                }
+                Some(false) => {
+                    let _ = self.search_opacity(id);
+                    false
+                }
+            }
+        } else {
+            !window.is_unjudged() || self.search_opacity(id)
         };
-        if stack.shape != Shape::Promoted {
-            return Ok(());
+        if opaque {
+            Ok(())
+        } else {
+            Err(DriverError::OutOfMemory)
         }
-        let Some(layer) = stack
+    }
+
+    /// Lay what window `id`'s free layer lacks of its client's frame into it,
+    /// answering whether every pixel was opaque but those its view, on a layer
+    /// above, has `covered`: [`None`] where nothing was laid.
+    fn lay_straight(
+        &mut self,
+        engine: &mut dyn LayerPresenter,
+        (id, covered): (WindowId, Option<Rect>),
+        (seen, beneath): (&mut Region, &mut Region),
+    ) -> Option<bool> {
+        let Self {
+            layers,
+            windows,
+            order,
+            runner,
+            ..
+        } = self;
+        let frame = windows
+            .iter()
+            .find(|window| window.id() == id)?
+            .client_frame()?;
+        let layer = layers
+            .as_mut()?
             .layers
             .iter_mut()
-            .find(|layer| layer.source == Source::Window(id, Role::Free))
-        else {
-            return Ok(());
-        };
-        let Some(target) = layer.target() else {
-            return Ok(());
-        };
-        // Its pixels are the layer's only where the layer lies on the window.
-        let laid = if layer.at == client {
-            let held = &mut layer.held[target];
-            engine.pixels(held.id).map(|(bytes, stride)| {
-                usize::try_from(stride)
-                    .map_err(|_| Errno::OutOfRange)
-                    .and_then(|stride| direct.lay(&held.stale, (bytes, stride, order), runner))
-            })
-        } else {
-            Some(Err(Errno::OutOfRange))
-        };
-        match laid {
-            Some(Ok(true)) => {
-                layer.held[target].stale.clear();
-                layer.staged = Some(target);
-                Ok(())
-            }
-            None => Ok(()),
-            Some(Ok(false)) => {
-                self.end_direct(id);
-                Err(DriverError::OutOfMemory)
-            }
-            // Baked from the content instead.
-            Some(Err(_)) => {
-                self.end_direct(id);
-                Ok(())
-            }
+            .find(|layer| layer.source == Source::Window(id, Role::Free))?;
+        let target = layer.target()?;
+        let held = &mut layer.held[target];
+        let (bytes, stride) = engine.pixels(held.id)?;
+        seen.clone_from(&held.stale);
+        beneath.clear();
+        if let Some(covered) = covered {
+            beneath.clone_from(&held.stale);
+            beneath.clip(covered);
+            seen.subtract(covered);
         }
+        let mut lay = |region: &Region| {
+            let into = (&mut *bytes, stride as usize, *order);
+            frame.lay_judged_into(into, region, *runner).ok()
+        };
+        let _ = lay(beneath)?;
+        let opaque = lay(seen)?;
+        if opaque {
+            held.stale.clear();
+            layer.staged = Some(target);
+        }
+        Some(opaque)
     }
 
     /// Bake every free layer's changed pixels from its window alone.

@@ -20,8 +20,9 @@ use crate::geometry::{Point, Rect, Region};
 use crate::pointer::{Ghost, Halo, HaloRing};
 use crate::surface::Surface;
 use crate::tests::{
-    captured, client_frame, decorated, fullscreenable, install_banded, mode, new_compositor,
-    opaque, solid_cursor, unbudgeted_compositor, whole_tap, DrawnFrames, MockDisplay, SETTLED_NS,
+    add_client_window, captured, client_frame, decorated, fullscreenable, install_banded, mode,
+    new_compositor, opaque, present_sized, shown_pixel, solid_cursor, unbudgeted_compositor,
+    whole_tap, DrawnFrames, MockDisplay, SETTLED_NS,
 };
 use crate::window::Window;
 use crate::{Compositor, Presentation, WindowFrame, WindowId, WindowSizeState};
@@ -784,7 +785,7 @@ fn a_flattened_layer_is_encoded_by_the_pass_that_composes_it() {
     assert!(c.set_opacity(top, 160));
     let mut engine = MockEngine::new(output);
     let paint = |c: &mut Compositor, colour: Color| {
-        c.present_window_content(top, 10, 10, |surface, changed| {
+        present_sized(c, top, (10, 10), |surface, changed| {
             surface.set(1, 4, colour.premultiply());
             changed.add(Rect::new(1, 4, 1, 1));
         })
@@ -792,8 +793,10 @@ fn a_flattened_layer_is_encoded_by_the_pass_that_composes_it() {
     c.present(&mut engine).expect("the first frame");
     // Both buffers are brought level, each then lacking only what changed
     // while the other was shown.
-    assert_eq!(paint(&mut c, GREEN), Some(()));
-    c.present(&mut engine).expect("the other buffer baked");
+    for colour in [GREEN, RED] {
+        assert_eq!(paint(&mut c, colour), Some(()));
+        c.present(&mut engine).expect("a buffer baked");
+    }
     assert_eq!(paint(&mut c, BLUE), Some(()));
     let mut encoded = Region::new();
     let planned = c.plan_composite(&mut encoded);
@@ -2092,7 +2095,7 @@ fn a_fullscreen_window_is_promoted_and_what_lies_under_it_settles() {
 }
 
 /// A promoted window's presents are laid straight into its layer from its
-/// client's frame, its content owed them until something reads it.
+/// client's frame, as the scene composes them.
 #[test]
 fn a_promoted_windows_frame_is_laid_straight_into_its_layer() {
     let output = mode(80, 60);
@@ -2102,21 +2105,15 @@ fn a_promoted_windows_frame_is_laid_straight_into_its_layer() {
     let mut engine = MockEngine::new(output);
     c.present(&mut engine).expect("presents");
     assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
-    let whole = DamageList::new(&[DamageRect::full(&output)]).expect("one rectangle");
     let (frame, _) = client_frame(&opaque(80, 60, GREEN), &output);
-    assert!(c.owe_window_content(id, &frame, &output, &whole));
+    let whole = Region::from(c.screen_rect());
+    c.show_client_frame(id, frame, &output, &whole)
+        .expect("shown");
     c.present(&mut engine).expect("presents");
     assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
     let (based, stack) = engine.stacks.last().expect("a stack");
     assert!(!based && stack.len() == 1, "the window alone");
     assert_eq!(pixel(&engine.screen, output, 40, 30), [0, 255, 0, 255]);
-    assert_eq!(
-        c.window(id)
-            .and_then(Window::content)
-            .and_then(|content| content.get(40, 30)),
-        Some(RED.premultiply()),
-        "owed, not decoded"
-    );
     let tap = whole_tap(&c, false);
     let picture = captured(&mut c, tap);
     assert_eq!(picture.get(40, 30), Some(GREEN.premultiply()));
@@ -2133,8 +2130,7 @@ fn a_promoted_windows_frame_is_laid_straight_into_its_layer() {
 }
 
 /// A promoted window's frame found short of opaque as it is laid leaves the
-/// frame to carry the scene, composed from its content, and the next frame
-/// is planned knowing it.
+/// frame to carry the scene, composed, and the next is planned knowing it.
 #[test]
 fn a_promoted_windows_frame_short_of_opaque_is_composed_over_what_lies_beneath() {
     let output = mode(80, 60);
@@ -2143,21 +2139,21 @@ fn a_promoted_windows_frame_short_of_opaque_is_composed_over_what_lies_beneath()
         .expect("fullscreen");
     let mut engine = MockEngine::new(output);
     c.present(&mut engine).expect("presents");
-    let whole = DamageList::new(&[DamageRect::full(&output)]).expect("one rectangle");
     let mut picture = opaque(80, 60, GREEN);
     picture.fill_rect(40, 30, 4, 4, Color::rgba(0, 0, 0, 0));
     let (frame, _) = client_frame(&picture, &output);
-    assert!(c.owe_window_content(id, &frame, &output, &whole));
+    let whole = Region::from(c.screen_rect());
+    c.show_client_frame(id, frame, &output, &whole)
+        .expect("shown");
     c.present(&mut engine).expect("presents");
     assert_eq!(c.presentation(), Some(Presentation::Composited));
     assert_eq!(pixel(&engine.screen, output, 41, 31), [0, 0, 255, 255]);
     assert_eq!(pixel(&engine.screen, output, 10, 10), [0, 255, 0, 255]);
-    assert!(!c.presents_directly(id));
-    let decoded = c.present_window_content(id, 80, 60, |content, changed| {
+    let presented = present_sized(&mut c, id, (80, 60), |content, changed| {
         content.fill_rect(0, 0, 1, 1, RED);
         changed.add(Rect::new(0, 0, 1, 1));
     });
-    assert!(decoded.is_some(), "the next present decoded");
+    assert!(presented.is_some());
     c.present(&mut engine).expect("presents");
     assert_eq!(c.presentation(), Some(Presentation::Layered));
     assert_eq!(pixel(&engine.screen, output, 41, 31), [0, 0, 255, 255]);
@@ -2339,7 +2335,7 @@ fn a_fresh_fullscreen_frame_is_promoted_once_it_covers_every_pixel() {
         "the frame at the new size is a fresh buffer"
     );
     let paint = |c: &mut Compositor, area: Rect| {
-        c.present_window_content(id, 80, 60, |surface, changed| {
+        present_sized(c, id, (80, 60), |surface, changed| {
             surface.fill_rect(
                 area.left().cast_unsigned(),
                 area.top().cast_unsigned(),
@@ -3529,11 +3525,6 @@ fn whole_view() -> DamageList {
     .expect("the whole view")
 }
 
-/// What window `id`'s content holds at `(x, y)`.
-fn content_at(c: &Compositor, id: WindowId, x: u32, y: u32) -> Option<Pixel> {
-    c.window(id)?.content()?.get(x, y)
-}
-
 #[test]
 fn a_promoted_window_s_view_rides_a_layer_of_its_own_the_engine_enlarges() {
     let output = mode(80, 60);
@@ -3590,13 +3581,13 @@ fn a_promoted_window_s_view_rides_a_layer_of_its_own_the_engine_enlarges() {
         [0, 0, 255, 255]
     );
     assert_eq!(
-        content_at(&c, id, 1, 1).map(|dot| (dot.g, dot.b)),
-        Some((255, 0)),
-        "nothing enlarged it in software"
+        shown_pixel(&c, id, 1, 1).map(|dot| (dot.r, dot.g, dot.b)),
+        Some((255, 0, 0)),
+        "nothing of it is held enlarged in software"
     );
 
-    // An engine that does not scale leaves it to software, which brings the
-    // window's content up to the picture as it stands.
+    // An engine that does not scale leaves it to software, which enlarges the
+    // picture as it stands.
     engine.caps.hw_scaling = false;
     c.present_window_view(id, &surface, &bytes, &whole_view())
         .expect("shown");
@@ -3604,15 +3595,266 @@ fn a_promoted_window_s_view_rides_a_layer_of_its_own_the_engine_enlarges() {
     let (_, stack) = engine.stacks.last().expect("a stack");
     assert_eq!(stack.len(), 1, "the window alone");
     assert_eq!(
-        content_at(&c, id, 39, 29).map(|dot| (dot.r, dot.g)),
+        shown_pixel(&c, id, 39, 29).map(|dot| (dot.r, dot.g)),
         Some((0, 255)),
-        "the picture is in the window's content"
+        "the picture is over the window's own pixels"
     );
     assert_eq!(
-        content_at(&c, id, 40, 30).map(|dot| dot.r),
+        shown_pixel(&c, id, 40, 30).map(|dot| dot.r),
         Some(255),
         "and only within its placement"
     );
+}
+
+/// A client window covering the screen alone, green, whose blue view software
+/// shows in its top-left 40 × 30 while no layer of the engine's does.
+fn viewed(output: DisplayMode) -> (Compositor, WindowId) {
+    let (mut c, id) = fullscreenable(output);
+    c.set_window_size_state(id, WindowSizeState::Fullscreen, c.screen_rect())
+        .expect("fullscreen");
+    present_client(
+        &mut c,
+        id,
+        &opaque(output.width_px, output.height_px, GREEN),
+    );
+    c.set_window_view(id, Some(VIEW)).expect("a view");
+    let (surface, bytes) = view_rows([0, 0, 255, 255]);
+    c.present_window_view(id, &surface, &bytes, &whole_view())
+        .expect("shown");
+    (c, id)
+}
+
+/// Show `picture`, the screen's size, as all of window `id`'s client's newest
+/// frame.
+fn present_client(c: &mut Compositor, id: WindowId, picture: &Surface) {
+    let shape = mode(picture.width(), picture.height());
+    let (frame, _) = client_frame(picture, &shape);
+    let whole = Region::from(Rect::new(0, 0, shape.width_px, shape.height_px));
+    c.show_client_frame(id, frame, &shape, &whole)
+        .expect("shown");
+}
+
+/// A client's frame is not its window's picture where software shows its view:
+/// the layer it is promoted to shows both, in every frame after too, for as long
+/// as the client's own pixels are opaque.
+#[test]
+fn a_promoted_client_s_view_is_shown_where_no_layer_of_its_own_shows_it() {
+    let output = mode(80, 60);
+    let (mut c, id) = viewed(output);
+    let mut engine = MockEngine::new(output);
+    engine.caps.hw_scaling = true;
+    let seen =
+        |engine: &MockEngine| [(5, 5), (60, 40)].map(|(x, y)| pixel(&engine.screen, output, x, y));
+    let shown = [[0, 0, 255, 255], [0, 255, 0, 255]];
+    c.present(&mut engine).expect("presents");
+    assert_eq!(engine.stacks.last().expect("a stack").1.len(), 2);
+    assert_eq!(seen(&engine), shown, "on a layer of its own");
+    // A tap has the view read in software, as an engine that cannot scale does.
+    let tap = whole_tap(&c, false);
+    c.arm_capture(tap).expect("armed");
+    for (taken, scales) in [(true, true), (false, false)] {
+        if !taken {
+            assert!(c.disarm_capture());
+        }
+        engine.caps.hw_scaling = scales;
+        for _ in 0..3 {
+            present_client(&mut c, id, &opaque(80, 60, GREEN));
+            c.present(&mut engine).expect("presents");
+            assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+            assert_eq!(engine.stacks.last().expect("a stack").1.len(), 1);
+            assert_eq!(seen(&engine), shown, "over the client's pixels");
+        }
+    }
+    let mut holed = opaque(80, 60, GREEN);
+    holed.fill_rect(60, 40, 1, 1, Color::rgba(0, 0, 0, 0));
+    present_client(&mut c, id, &holed);
+    for _ in 0..2 {
+        c.present(&mut engine).expect("presents");
+    }
+    assert_ne!(c.presentation(), Some(Presentation::Promoted(id)));
+}
+
+/// What a view on a layer of its own covers may be anything: only what is seen
+/// of the window beneath it is judged.
+#[test]
+fn a_promoted_client_may_leave_what_its_view_covers_unpainted() {
+    let output = mode(80, 60);
+    let (mut c, id) = viewed(output);
+    let mut engine = MockEngine::new(output);
+    engine.caps.hw_scaling = true;
+    c.present(&mut engine).expect("presents");
+    let mut holed = opaque(80, 60, GREEN);
+    holed.fill_rect(0, 0, 40, 30, Color::rgba(0, 0, 0, 0));
+    for _ in 0..3 {
+        present_client(&mut c, id, &holed);
+        c.present(&mut engine).expect("presents");
+        assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+        assert_eq!(engine.stacks.last().expect("a stack").1.len(), 2);
+    }
+    // One pixel more is seen, and is not opaque.
+    holed.fill_rect(40, 0, 1, 1, Color::rgba(0, 0, 0, 0));
+    present_client(&mut c, id, &holed);
+    c.present(&mut engine).expect("presents");
+    c.present(&mut engine).expect("presents");
+    assert_ne!(c.presentation(), Some(Presentation::Promoted(id)));
+}
+
+/// A client's frame that carries nothing over from the last is read whole for its
+/// opacity, however little of it the client says it changed: one shown with its
+/// view composed in is not judged as it is laid.
+#[test]
+fn a_client_s_fresh_frame_is_read_whole_for_opacity_whatever_it_names() {
+    let output = mode(80, 60);
+    for clear in [false, true] {
+        let (mut c, id) = viewed(output);
+        // No engine enlarges the view, and another window keeps this one from
+        // being shown alone.
+        let mut engine = MockEngine::new(output);
+        let above = c.add_window(Point::new(2, 2), opaque(4, 4, RED));
+        c.present(&mut engine).expect("presents");
+        assert!(c.set_surface(id, opaque(80, 60, RED)));
+        c.present(&mut engine).expect("presents");
+        assert_ne!(c.presentation(), Some(Presentation::Promoted(id)));
+        let mut picture = opaque(80, 60, GREEN);
+        if clear {
+            picture.fill_rect(50, 40, 2, 2, Color::rgba(0, 0, 0, 0));
+        }
+        let (frame, _) = client_frame(&picture, &output);
+        let part = Region::from(Rect::new(0, 0, 4, 4));
+        c.show_client_frame(id, frame, &output, &part)
+            .expect("shown");
+        assert!(c.remove(above));
+        for _ in 0..2 {
+            c.present(&mut engine).expect("presents");
+        }
+        let promoted = c.presentation() == Some(Presentation::Promoted(id));
+        assert_eq!(promoted, !clear);
+        assert_eq!(pixel(&engine.screen, output, 60, 30), [0, 255, 0, 255]);
+    }
+}
+
+/// Pixels a promoted client presents as another window opens over it are never
+/// laid as opaque: once it covers the screen alone again it is promoted only if
+/// they are.
+#[test]
+fn a_client_s_pixels_no_frame_judged_are_searched_before_it_is_promoted_again() {
+    let output = mode(80, 60);
+    for straight in [false, true] {
+        let (mut c, id) = fullscreenable(output);
+        c.set_window_size_state(id, WindowSizeState::Fullscreen, c.screen_rect())
+            .expect("fullscreen");
+        present_client(&mut c, id, &opaque(80, 60, GREEN));
+        let mut engine = MockEngine::new(output);
+        let mut display = MockDisplay::drawn(output);
+        let mut present = |c: &mut Compositor| {
+            if straight {
+                c.present(&mut display)
+            } else {
+                c.present(&mut engine)
+            }
+            .expect("presents");
+        };
+        present(&mut c);
+        assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+        let mut holed = opaque(80, 60, GREEN);
+        holed.fill_rect(50, 40, 4, 4, Color::rgba(0, 0, 0, 0));
+        present_client(&mut c, id, &holed);
+        let above = c.add_window(Point::new(2, 2), opaque(4, 4, RED));
+        present(&mut c);
+        assert!(c.remove(above));
+        present(&mut c);
+        assert_ne!(
+            c.presentation(),
+            Some(Presentation::Promoted(id)),
+            "straight {straight}"
+        );
+        present_client(&mut c, id, &opaque(80, 60, GREEN));
+        present(&mut c);
+        assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+    }
+}
+
+/// A still reads every window's picture, its view with it, whether or not the
+/// screen has the view on a layer of its own.
+#[test]
+fn a_capture_shows_a_view_its_layer_alone_held() {
+    let output = mode(80, 60);
+    let (mut c, _) = viewed(output);
+    let mut engine = MockEngine::new(output);
+    engine.caps.hw_scaling = true;
+    c.present(&mut engine).expect("presents");
+    let tap = whole_tap(&c, false);
+    let picture = captured(&mut c, tap);
+    assert_eq!(picture.get(5, 5), Some(BLUE.premultiply()));
+    assert_eq!(picture.get(60, 40), Some(GREEN.premultiply()));
+}
+
+/// Nothing of a hidden window's view is enlarged, and it is once the window is
+/// shown.
+#[test]
+fn a_hidden_window_s_view_is_enlarged_only_once_it_shows() {
+    let output = mode(80, 60);
+    let mut c = new_compositor(output, BLUE).expect("compositor");
+    let id = add_client_window(&mut c, Point::new(10, 10), &opaque(60, 40, RED));
+    c.set_window_view(id, Some(VIEW)).expect("a view");
+    assert!(c.set_visible(id, false));
+    let (surface, bytes) = view_rows([0, 255, 0, 255]);
+    let mut display = MockDisplay::new(output);
+    let held = |c: &Compositor| {
+        let view = c.window(id).and_then(Window::view).expect("a view");
+        view.enlarged_bytes()
+    };
+    for _ in 0..2 {
+        c.present_window_view(id, &surface, &bytes, &whole_view())
+            .expect("shown");
+        c.present(&mut display).expect("presents");
+        assert_eq!(held(&c), 0);
+        assert!(!c.has_damage(), "nothing of it is on the screen");
+    }
+    assert!(c.set_visible(id, true));
+    c.present(&mut display).expect("presents");
+    assert!(held(&c) > 0);
+    assert_eq!(pixel(display.shown(), output, 15, 15), [0, 255, 0, 255]);
+}
+
+/// A view the heap cannot hold enlarged leaves the window's own pixels showing
+/// and asks for no frame of its own: it is tried again with its next picture, and
+/// with the next frame something else asks for.
+#[test]
+fn a_view_the_heap_refuses_waits_for_a_frame_something_else_asks_for() {
+    let output = mode(80, 60);
+    let mut c = new_compositor(output, BLUE).expect("compositor");
+    let id = add_client_window(&mut c, Point::new(0, 0), &opaque(200, 100, RED));
+    let placement = DamageRect {
+        x: 0,
+        y: 0,
+        width_px: 190,
+        height_px: 90,
+    };
+    c.set_window_view(id, Some(WindowView { placement, ..VIEW }))
+        .expect("a view");
+    let (surface, bytes) = view_rows([0, 255, 0, 255]);
+    let take = |c: &mut Compositor| {
+        c.present_window_view(id, &surface, &bytes, &whole_view())
+            .expect("shown");
+        assert!(c.has_damage(), "a new picture");
+    };
+    let mut display = MockDisplay::new(output);
+    let mut present = |c: &mut Compositor, short| {
+        // More than a frame of the display's, and less than the enlargement.
+        let most = if short { 30_000 } else { usize::MAX };
+        let present = || c.present(&mut display);
+        tairix_fuzzseed::meter::refusing_above(most, present).expect("presents");
+        assert!(!c.has_damage(), "nothing more to do");
+        pixel(display.shown(), output, 15, 15)
+    };
+    let own = [255, 0, 0, 255];
+    for _ in 0..2 {
+        take(&mut c);
+        assert_eq!(present(&mut c, true), own);
+    }
+    c.mark_layer(id, Rect::new(60, 40, 1, 1));
+    assert_eq!(present(&mut c, false), [0, 255, 0, 255]);
 }
 
 #[test]
@@ -3637,7 +3879,7 @@ fn a_view_is_the_first_given_up_where_the_engine_s_line_buffer_runs_out() {
     let (_, stack) = engine.stacks.last().expect("a stack");
     assert_eq!(stack.len(), 1);
     assert_eq!(
-        content_at(&c, id, 20, 20).map(|dot| dot.b),
+        shown_pixel(&c, id, 20, 20).map(|dot| dot.b),
         Some(255),
         "and its view is enlarged in software"
     );
@@ -3658,7 +3900,7 @@ fn every_view_no_layer_shows_is_enlarged_before_a_present_however_many() {
     c.present(&mut MockDisplay::new(output)).expect("presents");
     for &id in &windows {
         assert_eq!(
-            content_at(&c, id, 5, 5).map(|dot| (dot.r, dot.g, dot.b)),
+            shown_pixel(&c, id, 5, 5).map(|dot| (dot.r, dot.g, dot.b)),
             Some((0, 0, 0)),
             "the picture, black until presented, over the window's red"
         );
@@ -3666,28 +3908,38 @@ fn every_view_no_layer_shows_is_enlarged_before_a_present_however_many() {
 }
 
 #[test]
-fn without_layers_a_view_is_enlarged_into_its_window_and_over_what_the_window_presents() {
+fn without_layers_a_view_is_enlarged_over_whatever_the_window_presents() {
     let output = mode(80, 60);
     let mut c = new_compositor(output, BLUE).expect("compositor");
-    let id = c.add_window(Point::new(10, 10), opaque(60, 40, RED));
+    let id = add_client_window(&mut c, Point::new(10, 10), &opaque(60, 40, RED));
     c.set_window_view(id, Some(VIEW)).expect("a view");
     let (surface, bytes) = view_rows([0, 255, 0, 255]);
+    c.composite();
     c.present_window_view(id, &surface, &bytes, &whole_view())
         .expect("shown");
-    assert_eq!(content_at(&c, id, 5, 5).map(|dot| dot.g), Some(255));
+    let enlarged = |c: &Compositor| {
+        let view = c.window(id).and_then(Window::view).expect("a view");
+        view.current()
+    };
+    assert!(!enlarged(&c), "not before a frame is to show it");
+    assert!(c.has_damage(), "which one is");
+    let drawn = c.composite();
+    assert_eq!(drawn.bounds(), Rect::new(10, 10, 40, 30));
+    assert_eq!(shown_pixel(&c, id, 5, 5).map(|dot| dot.g), Some(255));
+    assert!(enlarged(&c) && !c.has_damage());
     // A present of the window's own pixels over the placement leaves the
     // picture over them.
-    let _ = c.present_window_content(id, 60, 40, |content, changed| {
+    let _ = present_sized(&mut c, id, (60, 40), |content, changed| {
         content.fill(Color::rgb(255, 255, 255));
         changed.add(Rect::new(0, 0, 60, 40));
     });
     assert_eq!(
-        content_at(&c, id, 5, 5).map(|dot| (dot.r, dot.g)),
+        shown_pixel(&c, id, 5, 5).map(|dot| (dot.r, dot.g)),
         Some((0, 255)),
         "the picture is drawn over what was presented beneath it"
     );
     assert_eq!(
-        content_at(&c, id, 50, 35).map(|dot| dot.r),
+        shown_pixel(&c, id, 50, 35).map(|dot| dot.r),
         Some(255),
         "the rest is the window's own"
     );

@@ -7,7 +7,7 @@
 //! hotspot where the artwork puts it.
 
 use tairix_geometry::Point;
-use tairix_raster::{cast_shadow, Color, Region, ResampleScratch, ShadowCast, Surface};
+use tairix_raster::{cast_shadow, Color, ResampleScratch, ShadowCast, Surface};
 use tairix_reclaim::CachedBytes;
 
 use crate::store::CURSOR_BASE_SIDE_PX;
@@ -152,14 +152,8 @@ impl CursorImage {
             Some(image) => image.surface.reshaped(width, height)?,
             None => Surface::new(width, height)?,
         };
-        let whole = Region {
-            x: 0,
-            y: 0,
-            width: self.width(),
-            height: self.height(),
-        };
         self.surface
-            .resample_into(whole, &mut surface, scratch)
+            .resample_into(self.surface.whole(), &mut surface, scratch)
             .ok()?;
         Some(Self {
             surface,

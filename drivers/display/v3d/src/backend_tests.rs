@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::*;
 use crate::gpu_model::Model;
 
@@ -130,4 +132,63 @@ fn memory_is_reached_only_within_its_carve() {
         backend.write(&memory, u64::MAX, &[1]),
         Err(Error::OutOfRange)
     );
+}
+
+impl<P: Platform> Work<P> {
+    /// How many things let go, and contexts gone, are yet to be given back.
+    pub(crate) fn waiting(&self) -> usize {
+        let let_go = self.let_go.values().map(|let_go| let_go.released.len());
+        let_go.sum::<usize>() + self.retiring.len()
+    }
+}
+
+/// Letting memory go, and its context after it, asks the heap for nothing however
+/// much goes before the engine steps: room for each is had as it is made. It comes
+/// back a thing at a time, each context's in turn but for one that may have none
+/// back yet or has let none go by the moment asked for, and a context is gone with
+/// the last of its own.
+#[test]
+fn what_is_let_go_asks_the_heap_for_nothing_and_comes_back_in_turn() {
+    let (backend, first) = backend(64 << 20);
+    let second = backend.create_context(64 << 20).expect("a context").0;
+    let second = Arc::new(second);
+    let ids = [first.id, second.id];
+    let made = |context: &Arc<V3dContext<Model>>, count: usize| {
+        let memory = || backend.allocate(context, 0, 4096).expect("memory").0;
+        core::iter::repeat_with(memory)
+            .take(count)
+            .collect::<Vec<_>>()
+    };
+    let held = (made(&first, 5), made(&second, 3));
+    tairix_fuzzseed::meter::refusing_after(0, || drop((held, first, second)));
+    let left = |work: &Work<Model>| {
+        let of = |id| work.let_go.get(id).map_or(0, |of| of.released.len());
+        ids.map(of)
+    };
+    let mut work = backend.shared.work.lock();
+    assert_eq!((left(&work), work.waiting()), ([5, 3], 8));
+    let last = work.last_let_go();
+    assert!(work.next_let_go(last, |_| false).is_none());
+    // The first's five were let go before the second's.
+    let past = [last - 3, last - 2, last - 2].map(|by| {
+        let other = |id| id != ids[0];
+        (work.waits(ids[1], by), work.next_let_go(by, other))
+    });
+    let went = past
+        .each_ref()
+        .map(|(waits, let_go)| (*waits, let_go.is_some()));
+    assert_eq!(went, [(false, false), (true, true), (false, false)]);
+    assert_eq!(left(&work), [5, 2]);
+    drop(work);
+    drop(past);
+    for next in [[4, 2], [4, 1], [3, 1], [3, 0], [2, 0], [1, 0], [0, 0]] {
+        let let_go = backend.shared.work.lock().next_let_go(last, |_| true);
+        assert_eq!(left(&backend.shared.work.lock()), next);
+        // Without the lock, which its context's end takes.
+        drop(let_go);
+    }
+    let work = backend.shared.work.lock();
+    let gone: Vec<_> = work.retiring.iter().map(|gone| gone.id).collect();
+    assert_eq!(gone, [ids[1], ids[0]]);
+    assert_eq!(work.waiting(), 2, "each to be ended");
 }

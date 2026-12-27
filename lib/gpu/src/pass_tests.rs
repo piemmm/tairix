@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// A pipeline of the plain stages under `layout`, its depth state `depth`.
-fn plain_pipeline(
+pub(crate) fn plain_pipeline(
     context: &Context,
     layout: &PipelineLayout,
     targets: &[ColourTarget],
@@ -42,7 +42,7 @@ fn plain_pipeline(
 }
 
 /// A colour attachment of `view`, cleared and kept.
-fn attachment(view: &crate::ImageView) -> ColourAttachment<'_> {
+pub(crate) fn attachment(view: &crate::ImageView) -> ColourAttachment<'_> {
     ColourAttachment {
         view,
         resolve: None,
@@ -58,7 +58,7 @@ fn refusal(context: &Context, commands: &CommandBuffer) -> Result<(), (Option<us
 }
 
 /// A buffer of three vertices of eight floats.
-fn three(context: &Context) -> (crate::Allocation, crate::Buffer) {
+pub(crate) fn three(context: &Context) -> (crate::Allocation, crate::Buffer) {
     floats(context, &corners(&[([0.0; 4], [0.0; 4]); 3]))
 }
 
@@ -658,15 +658,15 @@ fn a_depth_attachment_only_tested_may_be_sampled_and_one_written_may_not() {
 /// An image of `format` to render to, with room past it in its allocation,
 /// its view, and a buffer over all of its allocation and one over the room
 /// past it alone.
-struct Aliased {
+pub(crate) struct Aliased {
     memory: crate::Allocation,
     image: crate::Image,
-    view: crate::ImageView,
-    whole: crate::Buffer,
-    past: crate::Buffer,
+    pub(crate) view: crate::ImageView,
+    pub(crate) whole: crate::Buffer,
+    pub(crate) past: crate::Buffer,
 }
 
-fn aliased(context: &Context, format: Format) -> Aliased {
+pub(crate) fn aliased(context: &Context, format: Format) -> Aliased {
     let usage = if format.aspects() == crate::Aspects::COLOR {
         crate::ImageUsage::COLOR_ATTACHMENT
     } else {
@@ -823,7 +823,7 @@ fn a_draw_reading_as_vertices_indices_or_records_what_its_pass_renders_to_is_ref
 
 /// A set of one storage buffer, `buffer`, its layout seen by `stages`, and a
 /// pipeline layout of it.
-fn storage_set(
+pub(crate) fn storage_set(
     context: &Context,
     stages: Stages,
     buffer: &crate::Buffer,

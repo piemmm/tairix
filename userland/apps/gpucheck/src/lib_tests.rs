@@ -13,8 +13,8 @@ use std::sync::Mutex;
 
 use tairix_abi::time::MonotonicClock;
 use tairix_gpu::{
-    BufferViewDesc, Commands, Device, DeviceInfo, Error, Features, FormatFeatures, FormatTable,
-    Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding, Loss,
+    BufferViewDesc, Commands, Depth, Device, DeviceInfo, Error, Features, FormatFeatures,
+    FormatTable, Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding, Loss,
     MemoryProperties, MemoryRequirements, PipelineStage, QueueCapabilities, RenderStages,
     SamplerDesc, SetResource, Upkeep, DEFAULT_SUBGROUP_SIZE,
 };
@@ -233,7 +233,7 @@ fn transfers() -> Device {
     assert!(info.memory_types[0]
         .properties
         .contains(MemoryProperties::HOST_VISIBLE));
-    Device::hardware(Transfers::new(), info, &[1], Arc::new(Still)).expect("a device")
+    Device::hardware(Transfers::new(), info, &[Depth::of(1)], Arc::new(Still)).expect("a device")
 }
 
 /// A device whose first queue family runs transfers alone and whose second
@@ -255,7 +255,7 @@ fn transferring_first_on(hardware: Transfers) -> Device {
             .try_push(family)
             .expect("room for two families");
     }
-    Device::hardware(hardware, info, &[1, 1], Arc::new(Still)).expect("a device")
+    Device::hardware(hardware, info, &[Depth::of(1); 2], Arc::new(Still)).expect("a device")
 }
 
 #[test]
@@ -270,8 +270,8 @@ fn a_clear_is_never_given_a_family_that_transfers_nothing() {
             .try_push(family)
             .expect("room for two families");
     }
-    let device =
-        Device::hardware(Transfers::new(), info, &[1, 1], Arc::new(Still)).expect("a device");
+    let device = Device::hardware(Transfers::new(), info, &[Depth::of(1); 2], Arc::new(Still))
+        .expect("a device");
     assert_eq!(clearing(&device), Ok(1));
 }
 
@@ -563,7 +563,7 @@ fn copying_beside() -> Device {
     info.queue_families
         .try_push(engine)
         .expect("room for a copy engine");
-    Device::hardware(Transfers::new(), info, &[1, 1], Arc::new(Still)).expect("a device")
+    Device::hardware(Transfers::new(), info, &[Depth::of(1); 2], Arc::new(Still)).expect("a device")
 }
 
 #[test]

@@ -25,11 +25,15 @@ impl MonotonicClock for Still {
 }
 
 /// The window's client size.
-const SIZE: (u32, u32) = (8, 6);
+const SIZE: (u32, u32) = (8, 4);
 /// Bytes of one row of its frames.
 const STRIDE: usize = 8 * 4;
 /// Bytes of one frame.
-const FRAME: usize = STRIDE * 6;
+const FRAME: usize = STRIDE * 4;
+/// Bytes of a region of a window's frames.
+const REGION: usize = FRAME * FRAME_COUNT as usize;
+/// Bytes of one of a window resized to 4 by 3.
+const RESIZED: usize = 4 * 4 * 3 * FRAME_COUNT as usize;
 /// The handle the loopback grants the swapchain's first region, and the next.
 const FIRST_GRANT: u64 = 0x44;
 
@@ -163,6 +167,33 @@ fn opened(
     (client, chain)
 }
 
+/// Take a frame of `chain`'s as drawn and being filled, as one is from its copy
+/// to the worker's answer: no worker runs here to be in the midst of it.
+fn filling(chain: &mut Swapchain<Vec<u8>>) {
+    let drawn = Drawn {
+        index: chain.ring.after(chain.drawn.len()),
+        damage: whole(),
+        filled: false,
+    };
+    assert!(chain.drawn.try_push(drawn).is_ok(), "no more under way");
+}
+
+/// The fate of present `serial` of `chain`'s window, `shown` or set aside.
+fn fate(chain: &Swapchain<Vec<u8>>, serial: u64, shown: bool) -> WindowEvent {
+    WindowEvent::FramePresented {
+        window_id: chain.window(),
+        serial,
+        at_ns: 5,
+        shown,
+    }
+}
+
+/// The serials of the presents `loopback`'s session has shown.
+fn latched(loopback: &Rc<RefCell<Loopback>>) -> Vec<u64> {
+    let latched = &loopback.borrow().host.latched;
+    latched.iter().map(|&(_, serial)| serial).collect()
+}
+
 /// The whole of the window.
 fn whole() -> DamageList {
     DamageList::new(&[DamageRect {
@@ -249,26 +280,32 @@ fn a_fill_reads_the_rows_a_frame_lacks_straight_from_the_image_into_the_frame() 
     let (target, staging) = target(&device, &context, &mode).expect("a target");
     draw(&context, &queue, &target.image, &picture(9));
     let mut filler = Filler {
-        frames: Some(device.attach(vec![0u8; 2 * FRAME]).expect("attached")),
+        frames: Some(device.attach(vec![0u8; REGION]).expect("attached")),
         staging: Some(staging),
     };
-    let deadline = deadline();
-    let mut job = fill_job::<Vec<u8>>((&target, &mode, deadline), (1, (2, 5)), (&context, &queue))
-        .expect("the copy queued");
-    assert_eq!(work(&mut filler, &mut job), Some(Ok(())));
-    let frames = filler.frames.as_ref().expect("held").memory();
-    let mut want = vec![0u8; 2 * FRAME];
-    want[FRAME + 2 * STRIDE..FRAME + 5 * STRIDE]
-        .copy_from_slice(&picture(9)[2 * STRIDE..5 * STRIDE]);
+    let shape = (&target, &mode, deadline());
+    let queued = |frame, staging| {
+        fill_job::<Vec<u8>>(shape, (frame, staging), (&context, &queue)).expect("the copy queued")
+    };
+    let mut middle = queued((1, (1, 3)), 1);
+    // The next is drawn over the picture, and copied, before that is read.
+    draw(&context, &queue, &target.image, &picture(7));
+    let mut next = queued((2, (0, 4)), 0);
+    assert_eq!(work(&mut filler, &mut middle), Some(Ok(())));
+    let mut want = vec![0u8; REGION];
+    want[FRAME + STRIDE..FRAME + 3 * STRIDE].copy_from_slice(&picture(9)[STRIDE..3 * STRIDE]);
+    let frames = |filler: &Filler<Vec<u8>>| filler.frames.as_ref().expect("held").memory().clone();
     assert_eq!(
-        frames, &want,
-        "the second frame's rows 2 to 4, and nothing else"
+        frames(&filler),
+        want,
+        "the second frame's middle rows as they were copied, and nothing else"
     );
+    assert_eq!(work(&mut filler, &mut next), Some(Ok(())));
+    want[2 * FRAME..].copy_from_slice(&picture(7));
+    assert_eq!(frames(&filler), want, "and the whole of the third");
     let mut released = Job::Adopt(None);
     assert_eq!(work(&mut filler, &mut released), None);
-    let mut after =
-        fill_job::<Vec<u8>>((&target, &mode, deadline), (0, (0, 1)), (&context, &queue))
-            .expect("the copy queued");
+    let mut after = queued((0, (0, 1)), 1);
     assert_eq!(
         work(&mut filler, &mut after),
         Some(Err(Error::Stale)),
@@ -276,9 +313,11 @@ fn a_fill_reads_the_rows_a_frame_lacks_straight_from_the_image_into_the_frame() 
     );
 }
 
+/// The next frame is drawn while the last is on its way to the screen, and no
+/// third; it is presented once the last has been shown, so every one is.
 #[test]
-fn fifo_hands_the_image_out_again_only_once_the_last_present_finished() {
-    let loopback = Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME)]);
+fn fifo_draws_one_frame_behind_the_one_on_its_way_and_shows_each() {
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
     let (device, context, queue) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
     assert!(chain.idle(), "nothing presented");
@@ -293,32 +332,46 @@ fn fifo_hands_the_image_out_again_only_once_the_last_present_finished() {
     );
     assert_eq!(chain.service(&mut client, false), Ok(false));
     assert!(!chain.idle(), "its fate is awaited");
-    assert!(
-        chain.acquire(&mut client).is_none(),
-        "the last present has not finished"
+    let image = chain.acquire(&mut client).expect("one behind it");
+    draw(&context, &queue, image, &picture(2));
+    assert_eq!(
+        chain.present(&mut client, (&context, &queue), whole()),
+        Ok(false),
+        "filled here, and held until the first is shown"
+    );
+    assert!(chain.acquire(&mut client).is_none(), "two are under way");
+    assert_eq!(
+        chain.present(&mut client, (&context, &queue), whole()),
+        Err(Refused::Window(Errno::WouldBlock))
     );
     loopback.borrow_mut().latch();
-    let &(window, serial) = loopback
-        .borrow()
-        .host
-        .latched
-        .last()
-        .expect("the session latched it");
-    assert_eq!(window, chain.window());
+    assert_eq!(
+        chain.service(&mut client, false),
+        Ok(false),
+        "not shown yet"
+    );
+    let &[first] = &latched(&loopback)[..] else {
+        panic!("the session has only the first");
+    };
+    let window = chain.window();
     let foreign = WindowEvent::FramePresented {
         window_id: window + 1,
-        serial,
+        serial: first,
         at_ns: 5,
         shown: true,
     };
     assert!(!chain.event(&foreign), "another window's fate");
-    let fate = WindowEvent::FramePresented {
-        window_id: window,
-        serial,
-        at_ns: 5,
-        shown: true,
+    assert!(chain.event(&fate(&chain, first, true)));
+    assert_eq!(
+        chain.service(&mut client, false),
+        Ok(true),
+        "the second's turn"
+    );
+    loopback.borrow_mut().latch();
+    let &[_, serial] = &latched(&loopback)[..] else {
+        panic!("the session has both");
     };
-    assert!(chain.event(&fate));
+    assert!(chain.event(&fate(&chain, serial, true)));
     assert!(chain.idle(), "every present finished");
     assert_eq!(
         chain.fate(),
@@ -343,9 +396,53 @@ fn fifo_hands_the_image_out_again_only_once_the_last_present_finished() {
     assert!(chain.acquire(&mut client).is_some(), "on to the next frame");
 }
 
+/// While a frame is being filled the next is drawn behind it only once the
+/// session reads no frame but the one on screen, so none it reads is ever
+/// filled; and of two filled the first drawn goes first.
+#[test]
+fn a_second_frame_is_drawn_ahead_only_where_the_session_reads_neither() {
+    for shown in [true, false] {
+        let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
+        let (device, context, queue) = gpu();
+        let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
+        let image = chain.acquire(&mut client).expect("a frame to draw");
+        draw(&context, &queue, image, &picture(1));
+        assert_eq!(
+            chain.present(&mut client, (&context, &queue), whole()),
+            Ok(true)
+        );
+        let rows = (0, chain.mode.height_px);
+        let second = chain.ring.after(0);
+        let room = chain.staging;
+        assert_eq!(chain.fill((second, rows), (&context, &queue)), Ok(true));
+        assert_ne!(chain.staging, room, "the next is copied out beside it");
+        filling(&mut chain);
+        assert!(chain.acquire(&mut client).is_none(), "two are under way");
+        loopback.borrow_mut().latch();
+        let serial = latched(&loopback)[0];
+        assert!(chain.event(&fate(&chain, serial, shown)));
+        assert_eq!(
+            chain.acquire(&mut client).is_some(),
+            shown,
+            "shown: {shown}"
+        );
+        if shown {
+            assert_eq!(
+                chain.present(&mut client, (&context, &queue), whole()),
+                Ok(true),
+                "the second goes"
+            );
+            let [third] = &chain.drawn[..] else {
+                panic!("the third waits for the second to be shown");
+            };
+            assert!(third.filled && third.index != second);
+        }
+    }
+}
+
 #[test]
 fn mailbox_hands_the_image_out_whenever_the_session_has_a_frame_to_give() {
-    let loopback = Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME)]);
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
     let (device, context, queue) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
     for salt in 0..3 {
@@ -357,13 +454,12 @@ fn mailbox_hands_the_image_out_whenever_the_session_has_a_frame_to_give() {
         );
         loopback.borrow_mut().latch();
     }
-    let latched: Vec<u64> = loopback
-        .borrow()
-        .host
-        .latched
-        .iter()
-        .map(|&(_, serial)| serial)
-        .collect();
+    filling(&mut chain);
+    assert!(
+        chain.acquire(&mut client).is_none(),
+        "none is drawn behind one on its way"
+    );
+    let latched = latched(&loopback);
     assert_eq!(latched.len(), 3, "one present a desktop frame");
     assert!(
         latched.windows(2).all(|pair| pair[0] < pair[1]),
@@ -374,9 +470,9 @@ fn mailbox_hands_the_image_out_whenever_the_session_has_a_frame_to_give() {
 #[test]
 fn released_frames_draw_nothing_until_reattached_and_a_resize_drops_a_fill_in_flight() {
     let loopback = Loopback::with_regions(&[
-        (FIRST_GRANT, 2 * FRAME),
-        (FIRST_GRANT + 1, 2 * FRAME),
-        (FIRST_GRANT + 2, 2 * 4 * 4 * 3),
+        (FIRST_GRANT, REGION),
+        (FIRST_GRANT + 1, REGION),
+        (FIRST_GRANT + 2, RESIZED),
     ]);
     let (device, context, queue) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
@@ -394,14 +490,8 @@ fn released_frames_draw_nothing_until_reattached_and_a_resize_drops_a_fill_in_fl
     // No worker runs here, so a fill is in flight only as one is between its
     // answer landing and the loop collecting it.
     let rows = (0, chain.mode.height_px);
-    let job = fill_job(
-        (&chain.target, &chain.mode, chain.deadline),
-        (0, rows),
-        (&context, &queue),
-    )
-    .expect("the copy queued");
-    assert_eq!(chain.worker.submit(job).ok(), Some(true), "answered here");
-    chain.filling = Some((0, whole()));
+    assert_eq!(chain.fill((0, rows), (&context, &queue)), Ok(true));
+    filling(&mut chain);
     chain
         .resize(&mut client, (&device, &context), (4, 3))
         .expect("resized");
@@ -414,12 +504,48 @@ fn released_frames_draw_nothing_until_reattached_and_a_resize_drops_a_fill_in_fl
     assert!(chain.acquire(&mut client).is_some(), "the new frames await");
 }
 
+/// A frame drawn behind the one on its way goes with the frames the session let
+/// go: it is presented to nobody and nothing is awaited, whether or not the last
+/// present's fate ever comes.
+#[test]
+fn a_release_drops_the_frame_drawn_behind_and_awaits_nothing() {
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION), (FIRST_GRANT + 1, REGION)]);
+    let (device, context, queue) = gpu();
+    let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Fifo);
+    for (salt, presented) in [(1, true), (2, false)] {
+        let image = chain.acquire(&mut client).expect("two under way");
+        draw(&context, &queue, image, &picture(salt));
+        let went = chain.present(&mut client, (&context, &queue), whole());
+        assert_eq!(went, Ok(presented));
+    }
+    loopback.borrow_mut().latch();
+    assert_eq!(latched(&loopback).len(), 1);
+    chain.release().expect("released");
+    assert!(chain.idle(), "nothing is awaited");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
+    loopback.borrow_mut().latch();
+    assert_eq!(latched(&loopback).len(), 1, "the second went to nobody");
+    let first = chain.fate().map_or(1, |fate| fate.serial + 1);
+    assert!(chain.event(&fate(&chain, first, true)));
+    assert!(chain.idle());
+
+    chain
+        .reattach(&mut client, (&device, &context))
+        .expect("re-attached");
+    let image = chain.acquire(&mut client).expect("drawn again");
+    draw(&context, &queue, image, &picture(3));
+    assert_eq!(
+        chain.present(&mut client, (&context, &queue), whole()),
+        Ok(true)
+    );
+}
+
 /// A present waiting for room at the endpoint goes with the client's next
 /// drain, whenever that runs, so nothing is filled into the frame it names
 /// until it has gone: the image is not handed out and a present is put off.
 #[test]
 fn a_present_waiting_for_room_holds_the_next_frame_back() {
-    let loopback = Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME)]);
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
     let (device, context, queue) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
     {
@@ -465,7 +591,7 @@ fn a_present_waiting_for_room_holds_the_next_frame_back() {
 /// next where it was: the other is still the session's.
 #[test]
 fn a_failed_fill_keeps_the_next_frame_off_the_one_the_session_holds() {
-    let loopback = Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME)]);
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
     let (device, context, queue) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
     let image = chain.acquire(&mut client).expect("a frame to draw");
@@ -474,24 +600,27 @@ fn a_failed_fill_keeps_the_next_frame_off_the_one_the_session_holds() {
         chain.present(&mut client, (&context, &queue), whole()),
         Ok(true)
     );
-    let next = chain.ring.back();
+    let next = chain.ring.after(0);
     assert_eq!(next, 1, "frame 0 is the session's");
-    let job = fill_job(
-        (&chain.target, &chain.mode, chain.deadline),
-        (next, (0, chain.mode.height_px)),
-        (&context, &queue),
-    )
-    .expect("the copy queued");
-    // Its frames let go under it, the fill fills nothing.
-    assert_eq!(chain.worker.submit(Job::Adopt(None)).ok(), Some(true));
-    assert_eq!(chain.worker.submit(job).ok(), Some(true));
-    chain.filling = Some((next, whole()));
+    // The first names a frame the window has not, so fails, and the one behind it
+    // lands.
+    let rows = (0, chain.mode.height_px);
+    for index in [FRAME_COUNT as usize, chain.ring.after(1)] {
+        assert_eq!(chain.fill((index, rows), (&context, &queue)), Ok(true));
+        filling(&mut chain);
+    }
     assert!(
         chain.service(&mut client, false).is_err(),
-        "the fill failed"
+        "the first fill failed"
     );
+    assert!(
+        chain.drawn.is_empty(),
+        "and the frame behind it goes with it"
+    );
+    assert_eq!(chain.discarded, 0, "its fill answered in the same pass");
+    assert_eq!(chain.service(&mut client, false), Ok(false));
     assert_eq!(
-        chain.ring.back(),
+        chain.ring.after(0),
         next,
         "drawn again whole, into that frame"
     );
@@ -501,8 +630,7 @@ fn a_failed_fill_keeps_the_next_frame_off_the_one_the_session_holds() {
 /// so the window keeps the geometry it had.
 #[test]
 fn a_resize_with_no_room_for_its_frames_tells_the_session_nothing() {
-    let loopback =
-        Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME), (FIRST_GRANT + 1, 2 * 4 * 4 * 3)]);
+    let loopback = Loopback::with_regions(&[(FIRST_GRANT, REGION), (FIRST_GRANT + 1, RESIZED)]);
     let (device, context, _) = gpu();
     let (mut client, mut chain) = opened(&loopback, (&device, &context), PresentMode::Mailbox);
     while chain.worker.room() {
@@ -521,7 +649,7 @@ fn a_resize_with_no_room_for_its_frames_tells_the_session_nothing() {
 
 #[test]
 fn a_served_devices_frame_reaches_the_region_its_driver_maps_as_the_image_held_it() {
-    let window = Loopback::with_regions(&[(FIRST_GRANT, 2 * FRAME)]);
+    let window = Loopback::with_regions(&[(FIRST_GRANT, REGION)]);
     let gpu = ServedGpu::new(1 << 26, Arc::new(Serial), None).expect("served");
     let (device, context, queue) = on(gpu.connect(APP, 1 << 20).expect("connected"));
     let mut client = WindowClient::new(Served {
@@ -558,7 +686,7 @@ fn a_served_devices_frame_reaches_the_region_its_driver_maps_as_the_image_held_i
     );
     // The frames' grant is the last the application made.
     let grant = u64::try_from(gpu.grants().len()).expect("small");
-    let mut frames = vec![0u8; 2 * FRAME];
+    let mut frames = vec![0u8; REGION];
     gpu.read_region(grant, 0, &mut frames);
     let filled = frames
         .as_chunks::<FRAME>()

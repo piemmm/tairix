@@ -314,12 +314,6 @@ fn scale_smooth(canvas: &Canvas, width: u32, height: u32) -> Result<Canvas, Tran
         canvas.read_row(y, &mut pixels[at..at + row], &mut []);
     }
     let image = Rgba8Image::new(w, h, &pixels).map_err(|_| TransformError::BadSize)?;
-    let region = Region {
-        x: 0,
-        y: 0,
-        width: w,
-        height: h,
-    };
     // The result is made a tile's rows at a time, each band exactly as the
     // whole would have it, so it is never held twice.
     let mut out = CanvasBuilder::new(width, height, Kind::Rgba, Sample::Rgba([0; 4]))?;
@@ -336,7 +330,7 @@ fn scale_smooth(canvas: &Canvas, width: u32, height: u32) -> Result<Canvas, Tran
             height: rows,
         };
         let band = &mut band[..out_row * rows as usize];
-        resample_window(&image, region, width, height, window, band)
+        resample_window(&image, image.whole(), width, height, window, band)
             .map_err(|_| TransformError::OutOfMemory)?;
         for (y, row) in (top..).zip(band.chunks_exact(out_row)) {
             out.row(y, row, &[]);

@@ -18,7 +18,7 @@ use tairix_log::Sink;
 use tairix_sandbox::{Launcher, ParserSandbox, SandboxError, WorkerEnd};
 
 use crate::admit::Layout;
-use crate::backend::{error, Held, V3d, V3dContext};
+use crate::backend::{Held, V3d, V3dContext};
 use crate::compile::Refusal;
 use crate::csd::{count_config, Packing, Slab};
 use crate::image::ViewWords;
@@ -667,17 +667,9 @@ pub(crate) fn create<P: Platform>(
     let mut held = Held::new(context)?;
     held.pay(upkeep);
     let length = |bytes: u64| usize::try_from(bytes).map_err(|_| Error::TooLarge);
-    held.keep(
-        platform
-            .carve(&own.domain, length(read)?, DmaAccess::Read)
-            .map_err(error)?,
-    );
+    held.keep(own.carve(platform, length(read)?, DmaAccess::Read)?);
     if work != 0 {
-        held.keep_beside(
-            platform
-                .carve(&own.domain, length(work)?, DmaAccess::ReadWrite)
-                .map_err(error)?,
-        );
+        held.keep_beside(own.carve(platform, length(work)?, DmaAccess::ReadWrite)?);
     }
     let broken = Error::Lost(Loss::Fault);
     let code = held.carve().ok_or(broken)?;

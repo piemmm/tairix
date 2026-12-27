@@ -39,8 +39,8 @@
 //! slot for the life of its process; one that declared nothing but owns a
 //! window gets a slot with no menu, so no window is unreachable. Hovering a
 //! slot whose application owns more than one window opens the bar's window
-//! picker, whose cells are the session's own copies of each window's last
-//! presented frame scaled through [`thumbnail`].
+//! picker, whose cells are each window's picture scaled to them
+//! ([`Compositor::window_thumbnail`](tairix_wm::Compositor::window_thumbnail)).
 //!
 //! # Presenting the taskbar through the window manager
 //!
@@ -255,10 +255,10 @@ mod tests;
 
 pub use aids::{AidPolicy, PointerAids};
 pub use apps::{
-    picker_cells, prefetch_bar_icons, resolve_library_icons, thumbnail, AppBarBridge,
-    AppBarService, AppGroup, ArtworkFileReader, BundleIndex, Declaration, SlotKey, APP_BAR_RELAYED,
-    APP_BAR_SETTLED, APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE,
-    LIBRARY_SHOWN, LIBRARY_SHOWN_MESSAGE, MAX_BAR_APPS,
+    picker_cells, prefetch_bar_icons, resolve_library_icons, AppBarBridge, AppBarService, AppGroup,
+    ArtworkFileReader, BundleIndex, Declaration, SlotKey, APP_BAR_RELAYED, APP_BAR_SETTLED,
+    APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE, LIBRARY_SHOWN,
+    LIBRARY_SHOWN_MESSAGE, MAX_BAR_APPS,
 };
 pub use assets::{load_cursor_theme, load_icon_set, SessionFileReader};
 pub use cli::{parse, CliError, Command, USAGE};

@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 
 use tairix_util::fallible;
 
-use crate::resample::Region;
 use crate::surface::Surface;
 
 /// A picture and its halvings, largest first.
@@ -33,14 +32,8 @@ impl Pyramid {
         let (mut width, mut height) = (picture.width(), picture.height());
         while width > 1 || height > 1 {
             let above = below.last().unwrap_or(&picture);
-            let whole = Region {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            };
             (width, height) = (width.div_ceil(2), height.div_ceil(2));
-            let level = above.resampled(whole, width, height).ok()?;
+            let level = above.resampled(above.whole(), width, height).ok()?;
             fallible::push(&mut below, level).then_some(())?;
         }
         Some(Self {

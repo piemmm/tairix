@@ -15,7 +15,10 @@ use alloc::vec::Vec;
 use crate::color::Color;
 use crate::corner::Corners;
 use crate::geometry::{Point, Rect};
-use crate::tests::{decorated, mode, new_compositor, opaque, solid_cursor, MockDisplay};
+use crate::tests::{
+    add_client_window, decorated, mode, new_compositor, opaque, present_sized, solid_cursor,
+    MockDisplay,
+};
 use crate::{Compositor, FrameStats, WindowFrame, WindowId};
 use tairix_abi::sysinfo::DesktopFrameTotals;
 
@@ -188,15 +191,16 @@ fn a_fade_in_flight_takes_no_run_and_still_composes_identically() {
 #[test]
 fn a_one_pixel_repaint_composes_identically() {
     let repaint = |comp: &mut Compositor, id: WindowId| {
-        comp.present_window_content(id, 64, 48, |surface, changed| {
+        let _ = present_sized(comp, id, (64, 48), |surface, changed| {
             surface.set(31, 17, Color::rgb(1, 2, 3).premultiply());
             changed.add(Rect::new(31, 17, 1, 1));
         });
         comp.composite();
     };
 
+    let shown = opaque(64, 48, Color::rgb(77, 88, 99));
     let mut fast = compositor();
-    let id = add(&mut fast, 0, 0, 64, 48, Color::rgb(77, 88, 99));
+    let id = add_client_window(&mut fast, Point::ORIGIN, &shown);
     first_frame(&mut fast);
     repaint(&mut fast, id);
     let stats = fast.frame_stats();
@@ -205,7 +209,7 @@ fn a_one_pixel_repaint_composes_identically() {
 
     let mut slow = compositor();
     slow.set_opaque_runs(false);
-    let id = add(&mut slow, 0, 0, 64, 48, Color::rgb(77, 88, 99));
+    let id = add_client_window(&mut slow, Point::ORIGIN, &shown);
     first_frame(&mut slow);
     repaint(&mut slow, id);
 

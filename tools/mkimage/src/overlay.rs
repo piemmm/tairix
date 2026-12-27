@@ -7,6 +7,7 @@
 use tairix_drv_audio_bcm2711_pwm::PWM_AUDIO_COMPATIBLE;
 use tairix_drv_display_bcm2711_hvs::HVS_WINDOW;
 use tairix_fdt::write::FdtWriter;
+use tairix_vcmailbox::FirmwareClock;
 
 use crate::MkimageError;
 
@@ -41,6 +42,15 @@ pub const GPU_OVERLAY_PATH: &str = "overlays/tairix-gpu.dtbo";
 /// The base tree's label for the GPU, which it leaves disabled for the
 /// firmware's own display stack to enable.
 const GPU: &str = "v3d";
+
+/// The base tree's label for the firmware's clocks, each entry of a `clocks`
+/// naming one the firmware's number for it.
+const FIRMWARE_CLOCKS: &str = "firmware_clocks";
+
+/// The clocks the GPU's driver holds while it works, in the order it reads
+/// them: the GPU's own, and the core clock, which its way to memory runs at
+/// and the base tree says nothing of.
+const GPU_CLOCKS: [FirmwareClock; 2] = [FirmwareClock::V3d, FirmwareClock::Core];
 
 /// The base tree's labels for the nodes the native display engine binds,
 /// which it leaves disabled: the engine, both HDMI blocks, their DDC buses,
@@ -146,17 +156,35 @@ pub fn display_overlay() -> Result<Vec<u8>, MkimageError> {
     )
 }
 
-/// The overlay that enables the GPU.
+/// The overlay that enables the GPU and links it to its clocks.
 ///
 /// # Errors
 ///
 /// [`MkimageError::Overlay`] if the tree could not be written.
 pub fn gpu_overlay() -> Result<Vec<u8>, MkimageError> {
-    status_overlay(
-        [(GPU, "okay")].into_iter(),
-        |_, _| {},
-        "the GPU overlay is not a well-formed tree",
-    )
+    let clocks = GPU_CLOCKS.map(|clock| [UNRESOLVED, clock.as_u32()]);
+    let entry = size_of_val(&clocks[0]);
+    let named: Vec<String> = (0..clocks.len())
+        .map(|at| format!("/fragment@0/__overlay__:clocks:{}", at * entry))
+        .collect();
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    let mut tree = FdtWriter::new();
+    tree.begin_node("");
+    tree.prop_str("compatible", "brcm,bcm2711");
+    tree.begin_node("fragment@0");
+    tree.prop_u32("target", UNRESOLVED);
+    tree.begin_node("__overlay__");
+    tree.prop_cells("clocks", clocks.as_flattened());
+    tree.prop_str("status", "okay");
+    tree.end_node();
+    tree.end_node();
+    tree.begin_node("__fixups__");
+    tree.prop_str(GPU, "/fragment@0:target:0");
+    tree.prop_strs(FIRMWARE_CLOCKS, &named);
+    tree.end_node();
+    tree.end_node();
+    tree.finish()
+        .map_err(|_| MkimageError::Overlay("the GPU overlay is not a well-formed tree"))
 }
 
 /// An overlay of one fragment per `(label, status)` of `fragments`, each
@@ -194,7 +222,7 @@ mod tests {
 
     use super::{
         display_overlay, gpu_overlay, pwm_audio_overlay, DDC_BUSES, DISPLAY_NODES, DMA, ENGINE,
-        FIRMWARE_DISPLAYS, GPU, JACK_PWM, PWM1_DREQ, PWM_COMPATIBLE, UNRESOLVED,
+        FIRMWARE_CLOCKS, FIRMWARE_DISPLAYS, GPU, JACK_PWM, PWM1_DREQ, PWM_COMPATIBLE, UNRESOLVED,
     };
 
     fn cells(values: &[u32]) -> Vec<u8> {
@@ -297,8 +325,10 @@ mod tests {
         );
     }
 
+    /// Its clocks are the GPU's own and then the core clock, by the firmware's
+    /// numbers, each entry's phandle left for the loader to resolve.
     #[test]
-    fn the_gpu_overlay_enables_the_gpu_alone() {
+    fn the_gpu_overlay_enables_the_gpu_alone_and_links_its_clocks() {
         let blob = gpu_overlay().expect("the overlay");
         let fdt = Fdt::new(&blob).expect("a valid blob");
         let nodes: Vec<_> = fdt.nodes().filter_map(Result::ok).collect();
@@ -317,11 +347,19 @@ mod tests {
         let overlay = &nodes[fragment + 1];
         assert_eq!(overlay.name(), b"__overlay__");
         assert_eq!(value(overlay, "status"), Some(b"okay\0".to_vec()));
+        assert_eq!(
+            value(overlay, "clocks"),
+            Some(cells(&[UNRESOLVED, 5, UNRESOLVED, 4]))
+        );
         let fixups = nodes
             .iter()
             .find(|node| node.name() == b"__fixups__")
             .expect("the fixups");
         assert_eq!(value(fixups, GPU), Some(b"/fragment@0:target:0\0".to_vec()));
+        assert_eq!(
+            value(fixups, FIRMWARE_CLOCKS),
+            Some(b"/fragment@0/__overlay__:clocks:0\0/fragment@0/__overlay__:clocks:8\0".to_vec())
+        );
         assert_eq!(
             nodes
                 .iter()
@@ -388,16 +426,18 @@ mod tests {
         );
     }
 
-    /// The GPU's label is one the pinned base tree exports, on the node the
-    /// GPU's driver binds.
+    /// The labels the GPU's overlay names are ones the pinned base tree
+    /// exports, on the node the GPU's driver binds and the one serving its
+    /// clocks.
     #[test]
-    fn the_gpu_overlay_names_a_label_the_pinned_tree_exports() {
+    fn the_gpu_overlay_names_labels_the_pinned_tree_exports() {
         let v3d = core::str::from_utf8(V3D_COMPATIBLE).expect("an identity is text");
-        let Some(found) = pinned_labels(&[(GPU, v3d)]) else {
+        let wanted = [(GPU, v3d), (FIRMWARE_CLOCKS, "raspberrypi,firmware-clocks")];
+        let Some(found) = pinned_labels(&wanted) else {
             eprintln!("SKIP: no pinned Pi 4 firmware tree is staged");
             return;
         };
-        assert_eq!(found, [true], "v3d names the GPU");
+        assert_eq!(found, [true; 2], "the GPU, and the firmware's clocks");
     }
 
     /// Every label the overlay names is one the pinned base tree exports, on

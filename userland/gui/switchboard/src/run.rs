@@ -1568,18 +1568,7 @@ mod program {
         // so it is derived from this desktop's own window frame through the
         // one sizing the window itself is opened with.
         let (frame_w, frame_h) = desktop.window_size(WIN_WIDTH, WIN_HEIGHT);
-        // A frame region that cannot be sized is a window that can never open,
-        // so this is stated here rather than surfacing later as a refused
-        // create with no reason attached.
-        let Some(output_bytes) =
-            app::region_bytes(&app::mode_for(frame_w, frame_h), app::FRAME_COUNT)
-        else {
-            return app::fail(
-                APP_NAME,
-                app::EXIT_NO_FRAMES,
-                "window frame larger than the address width",
-            );
-        };
+        let output_bytes = app::region_bytes(&app::mode_for(frame_w, frame_h), 1).unwrap_or(0);
         let mut host = RtHost::new(
             set,
             events,

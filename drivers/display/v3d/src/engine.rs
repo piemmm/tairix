@@ -1,55 +1,75 @@
-//! The engine: the one thread that drives the GPU. It runs one job at a time,
-//! making the job's context's domain current first; each of a job's
-//! transfers and passes runs as frames, each a binning job then a rendering
-//! job, each started by its list's end address and answered by its interrupt,
-//! and each dispatch, and each move of an image's texels, as compute jobs, a
-//! slab of its workgroups apiece, each started by its configuration's first
-//! word and answered by its interrupt.
+//! The engine: the one thread that drives the GPU, one context at a time, its
+//! domain made current first. Each of a job's transfers and passes runs as
+//! frames, each a binning job then a rendering job, each started by its list's
+//! end address and answered by its interrupt; and each dispatch, and each move
+//! of an image's texels, as compute jobs, a slab of its workgroups apiece, each
+//! started by its configuration's first word and answered by its interrupt.
+//! What the GPU has in hand of them goes through its queues as `lane` says.
 //!
 //! The V3D's caches sit ahead of its MMU, indexed by device address: every
-//! job begins with them invalidated, so none reads what another job or
-//! context left, and a context is switched away from only once they are
-//! cleaned, so nothing it dirtied is written back through another's table.
-//! What a program's TMU writes is cleaned back once what ran it ends, before
-//! the CPU reads a count or writes a list, before a frame binned is rendered
-//! and before its job is answered.
+//! start invalidates them, so nothing reads what another job or context left,
+//! and a context is switched away from only once they are cleaned, so nothing
+//! it dirtied is written back through another's table.
+//!
+//! The thread that writes a frame's lists is the one that answers the GPU, so it
+//! looks at the GPU as it writes: a queue that ends meanwhile is given its next
+//! work then. A job is answered as its own last frame is rendered, whatever of
+//! the next is in hand.
+//!
+//! Writing a frame ahead is done without wherever it has a cost: one refused
+//! memory beside those in hand waits for the oldest of them, one written before
+//! its turn is taken back where the binner needs the memory it took, and none has
+//! any made for it while the machine is short of memory.
 //!
 //! A job the GPU may still be running when it fails is answered at once but
 //! held until a reset has stopped the GPU, so the memory it reaches outlives
-//! every access the GPU makes. Memory and pipelines let go are given back
-//! only while the GPU runs nothing: the kernel confirms a carve gone from the
-//! domain current only once the GPU falls idle, and stops the traffic of one
-//! still busy, which would stop a job mid-flight. A reset stopping work records
-//! first what the GPU's registers and counters read of it. A refused reset
-//! leaves the GPU untouched, its domain current: each later job asks for the
-//! reset again, losing its context while it is refused.
+//! every access the GPU makes. Memory and pipelines a program lets go in the
+//! context whose domain is current are given back only while the GPU runs
+//! nothing: the kernel confirms a carve gone from that domain only once the GPU
+//! falls idle, and stops the traffic of one still busy, which would stop a job
+//! mid-flight. So while any waits, no job begins beside another. Any other
+//! context's memory is in none of the GPU's caches, so it goes whatever runs. A
+//! reset stopping work records first what the GPU's registers and counters read
+//! of it. A refused reset leaves the GPU untouched, its domain current: each
+//! later job asks for the reset again, losing its context while it is refused.
 //!
-//! The GPU's clock is held at its most from a job's start and let rest once
-//! the GPU has idled [`REST_AFTER_NS`].
+//! No program keeps another waiting without end by how much it asks: a step begins
+//! one job at most and gives back one thing of each kind, each context's in turn,
+//! and the next looks at the GPU before it does the same again. A job waits only for
+//! what its own context had let go as it came to be the next on an idle GPU, and a
+//! frame of its refused memory for what any had let go by then.
+//!
+//! The GPU's clocks are held at their most from a job's start and let rest once
+//! the GPU has idled [`REST_AFTER_NS`], as is what its contexts keep only for
+//! frames to be written ahead in.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::ops::Range;
+use core::ptr;
 use core::sync::atomic::Ordering;
 
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::DriverError;
-use tairix_dma_barrier::{dma_rmb, dma_wmb};
+use tairix_collections::SlotKey;
+use tairix_dma_barrier::dma_wmb;
 use tairix_drvrt::Recorder;
 use tairix_gpu::{Counts, Job, JobCommand, Loss, Sets, Upkeep};
 use tairix_shaders::texels::Move;
 
 use crate::backend::{Core, Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
 use crate::cl::WRITER_BYTES;
+use crate::copies::{self, CopyOut};
 use crate::csd::{Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT};
-use crate::frame::{transfer_frame, TEXEL_BYTES};
+use crate::frame::{transfer_frame, Tiling, TEXEL_BYTES};
 use crate::hang;
-use crate::kept::TileMemory;
+use crate::kept::{Taker, TileMemory};
 use crate::lists::Span;
 use crate::moves::Moves;
 use crate::own::OwnPrograms;
-use crate::pass::{resolve_bytes, Pass, PassFrame, Room, Step, Written};
+use crate::pass::{resolve_bytes, DrawBytes, Pass, PassFrame, Room, Step, Written};
 use crate::pipeline::V3dCompute;
-use crate::platform::{Carve, Platform, Refused, Windows};
+use crate::platform::{Carve, Platform, Rates, Refused, Windows};
 use crate::regs;
 use crate::texels::Transfer;
 use crate::transfer::{
@@ -57,6 +77,16 @@ use crate::transfer::{
     OVERFLOW_OFFSET, STAGING_OFFSET, TILE_ALLOC_BYTES, TILE_ALLOC_OFFSET, TILE_STATE_OFFSET,
 };
 use crate::OpenRefused;
+use lane::{own_of, At, Drawn, Frame, Lane, Queues, Turn, MAX_FRAMES};
+
+mod lane;
+
+pub(crate) use lane::MAX_JOBS;
+
+/// How many of a frame's records, or what takes as long to write, is written
+/// between two looks at the GPU: a queue that ends meanwhile waits no longer than
+/// they take, some microseconds each, and looking costs little beside them.
+const ATTEND_EVERY: u32 = 8;
 
 /// The longest a cache's clean may take before the GPU is reset: far past
 /// the microseconds a healthy one takes.
@@ -69,7 +99,7 @@ const CLEAN_SPIN_NS: u64 = 10_000;
 /// How long each later wait for a clean sleeps.
 const CLEAN_POLL_NS: u64 = 100_000;
 
-/// How long the GPU idles before its clock rests: a second, past any
+/// How long the GPU idles before its clocks rest: a second, past any
 /// display's frame interval, so work arriving at a frame's cadence never waits
 /// on a raise.
 pub const REST_AFTER_NS: u64 = NANOS_PER_SEC_U64;
@@ -92,7 +122,13 @@ pub enum Record {
         /// The kernel's refusal.
         reason: DriverError,
     },
-    /// The GPU's clock would not change, so the GPU runs on at the rate it
+    /// The rates the GPU's clocks run at while it works: as it is first woken,
+    /// and whenever they are raised to others.
+    Clocked {
+        /// The rates.
+        rates: Rates,
+    },
+    /// A clock of the GPU's would not change, so the GPU runs on at the rate it
     /// has.
     ClockRefused {
         /// The clock's refusal.
@@ -101,8 +137,8 @@ pub enum Record {
     /// What the GPU's registers read as a reset stops the work it runs,
     /// recorded ahead of that reset's own record.
     Probed {
-        /// The work.
-        work: Phase,
+        /// The work: none where it stopped between two pieces.
+        work: Option<Phase>,
         /// Each of [`hang::PROBES`], `None` where its read was refused.
         probes: [Option<u32>; hang::PROBES.len()],
     },
@@ -147,7 +183,7 @@ impl ResetCause {
     }
 }
 
-/// How the GPU's clock has been asked to run.
+/// How the GPU's clocks have been asked to run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Pace {
     /// At rest.
@@ -158,13 +194,15 @@ enum Pace {
     Idle { since: u64 },
 }
 
-/// What the work in flight waits for.
+/// What the GPU runs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
     /// A frame's binning.
     Binning,
     /// A frame's rendering.
     Rendering,
+    /// A frame's binning beside another's rendering.
+    Drawing,
     /// A compute job.
     Computing,
 }
@@ -202,36 +240,75 @@ enum More {
     Kept,
 }
 
-/// A frame as it runs: its rendering list, where its binner is given more
-/// memory from, and whether binning it and rendering it leave the TMU's cache
-/// holding what it wrote.
-#[derive(Copy, Clone, Debug)]
-struct Frame {
-    render: Span,
-    more: More,
-    dirties: [bool; 2],
+/// What makes way for memory refused.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Way {
+    /// First, what its context keeps where the GPU runs nothing, what it is assured
+    /// past what its job needs, what programs have let go, and the contexts gone.
+    Own,
+    /// Then, each time it is asked again and the kernel refuses it, what another
+    /// context can do without.
+    Others,
 }
 
-/// The job the GPU runs.
-struct Running<P: Platform> {
-    job: Job<V3d<P>>,
-    cursor: Cursor,
-    /// Its frame, while it runs one.
-    frame: Option<Frame>,
-    phase: Phase,
-    /// Whether what ran since the caches were last cleaned wrote through the
-    /// TMU.
-    dirty: bool,
-}
-
-/// What the running job puts on the GPU next.
+/// What a job puts on the GPU next.
 enum Work<'a, P: Platform> {
     /// A transfer's frame.
     Frame(TransferFrame),
     /// A compute job: its configuration, the first word starting it.
     Dispatch([u32; 7]),
-    /// A pass's frame.
+    /// A frame in the memory its context keeps.
+    Laid(Laid<'a, P>),
+}
+
+/// A frame in the memory its context keeps, which others may lie beside.
+enum Laid<'a, P: Platform> {
+    /// A pass's.
     Pass(Pass<'a, P>, PassFrame<'a, P>),
+    /// What copies a picture out.
+    Copy(CopyOut),
+}
+
+impl<P: Platform> Laid<'_, P> {
+    /// The draws of its pass's it draws.
+    fn draws(&self) -> Range<usize> {
+        match self {
+            Self::Pass(_, PassFrame::Draw(part)) => part.draws.clone(),
+            Self::Pass(_, PassFrame::Resolve(_)) | Self::Copy(_) => 0..0,
+        }
+    }
+
+    const fn tiling(&self) -> &Tiling {
+        match self {
+            Self::Pass(pass, _) => pass.tiling(),
+            Self::Copy(copy) => copy.tiling(),
+        }
+    }
+
+    /// What its draws take of its memory, `programs` averaging its samples.
+    fn bytes(&self, programs: &OwnPrograms) -> DrawBytes {
+        match self {
+            Self::Pass(pass, PassFrame::Draw(part)) => pass.draw_bytes(part),
+            Self::Pass(_, PassFrame::Resolve(_)) => resolve_bytes(programs.resolve()),
+            Self::Copy(_) => DrawBytes::default(),
+        }
+    }
+
+    /// Write it into `room`, `programs`, which lie from `code` on, averaging its
+    /// samples.
+    fn write(
+        &self,
+        (programs, code): (&OwnPrograms, u32),
+        room: Room<'_, P::Carve>,
+    ) -> Result<Written, Loss> {
+        match self {
+            Self::Pass(pass, PassFrame::Draw(part)) => pass.write(part, room),
+            Self::Pass(pass, PassFrame::Resolve(target)) => {
+                pass.write_resolve(target, (programs.resolve(), code), room)
+            }
+            Self::Copy(copy) => copy.write(room),
+        }
+    }
 }
 
 /// How a job failed.
@@ -243,28 +320,29 @@ enum Failure {
     Reset(ResetCause),
 }
 
-/// What the GPU's answer leaves to do.
-enum After {
-    Wait,
-    Advance,
-    Fail(Failure),
+/// What kind of work a job does next.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Next {
+    /// A frame of a pass.
+    Frame,
+    /// Anything else, which runs with nothing beside it.
+    Alone,
+    /// Nothing.
+    Done,
 }
 
 /// The GPU as the engine holds it.
 enum Gpu<P: Platform> {
     /// Out of reset and settled, its windows mapped.
-    Up {
-        windows: P::Windows,
-        running: Option<Running<P>>,
-    },
+    Up { windows: P::Windows, lane: Lane<P> },
     /// Touched no more until a reset for `why` answers.
     Down {
         why: ResetCause,
         /// Windows still mapped, which that reset gives back first.
         kept: Option<P::Windows>,
-        /// A job the GPU may still be running, answered: it goes, and what
-        /// it reaches with it, once that reset has stopped the GPU.
-        doomed: Option<Job<V3d<P>>>,
+        /// Jobs the GPU may still be running, answered: they go, and what they
+        /// reach with them, once that reset has stopped the GPU.
+        doomed: Option<Lane<P>>,
     },
 }
 
@@ -274,21 +352,43 @@ pub struct Engine<P: Platform, L: Recorder<Record>> {
     gpu: Gpu<P>,
     log: L,
     /// The context whose domain is current, or may be after a refused reset.
-    current: Option<u64>,
+    current: Option<SlotKey>,
+    /// The contexts whose work has run since the clocks last rested: what they
+    /// keep for frames to be written ahead in goes as they do.
+    active: Vec<Weak<V3dContext<P>>>,
+    /// The number the last job or frame in hand took, however often the GPU has
+    /// been reset: what a context keeps is told free by them.
+    numbered: u64,
     /// Domains a switch may still walk, ended at the next reset, each with
     /// what pays for it.
     stalled: Vec<(P::Domain, Upkeep)>,
+    /// The context whose job is the next with none in hand, and the last thing let go
+    /// as that was first looked at: what the context let go by then goes before it.
+    let_go_by: Option<(SlotKey, u64)>,
     pace: Pace,
+    /// The rates its clocks were last recorded at.
+    clocked: Option<Rates>,
     /// What its frames are written through: their data, and their lists.
     buffers: [[u8; WRITER_BYTES]; 2],
     /// The most batches a compute job runs.
     job_batches: u64,
+    /// The most frames in hand at once.
+    most_frames: usize,
 }
 
-/// The GPU woken for its driver: its clock asked to work, as the bridges a
-/// reset cycles answer only with it running; reset from the hold the kernel
-/// keeps it in; checked a V3D 4.2 of one core; and settled. Its windows, and
-/// what its core holds.
+/// A GPU woken for its driver.
+pub(crate) struct Woken<W> {
+    /// Its windows.
+    pub(crate) windows: W,
+    /// What its core holds.
+    pub(crate) core: Core,
+    /// The rates its clocks run at, once they have said.
+    clocked: Option<Rates>,
+}
+
+/// The GPU woken for its driver: its clocks asked to work, as the bridges a
+/// reset cycles answer only with its own running; reset from the hold the kernel
+/// keeps it in; checked a V3D 4.2 of one core; and settled.
 ///
 /// # Errors
 ///
@@ -298,10 +398,17 @@ pub struct Engine<P: Platform, L: Recorder<Record>> {
 pub(crate) fn wake<P: Platform, L: Recorder<Record>>(
     platform: &P,
     log: &mut L,
-) -> Result<(P::Windows, Core), OpenRefused> {
-    if let Err(reason) = platform.pace(true) {
-        log.record(Record::ClockRefused { reason });
-    }
+) -> Result<Woken<P::Windows>, OpenRefused> {
+    let clocked = match platform.work() {
+        Ok(rates) => {
+            log.record(Record::Clocked { rates });
+            Some(rates)
+        }
+        Err(reason) => {
+            log.record(Record::ClockRefused { reason });
+            None
+        }
+    };
     let mut windows = platform.reset(None).map_err(|refused| OpenRefused {
         step: if refused.reset {
             "gpu: its windows would not map after its reset"
@@ -336,26 +443,35 @@ pub(crate) fn wake<P: Platform, L: Recorder<Record>>(
         });
     }
     settle(&mut windows).map_err(OpenRefused::at("gpu: its interrupts would not settle"))?;
-    Ok((windows, core))
+    Ok(Woken {
+        windows,
+        core,
+        clocked,
+    })
 }
 
 impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
     /// The engine for the backend sharing `shared`, over the GPU [`wake`]
-    /// answered `windows` of.
-    pub(crate) fn new(shared: Arc<Shared<P>>, log: L, windows: P::Windows) -> Self {
+    /// answered.
+    pub(crate) fn new(shared: Arc<Shared<P>>, log: L, woken: Woken<P::Windows>) -> Self {
         let since = shared.platform.now_ns();
         Self {
             shared,
             gpu: Gpu::Up {
-                windows,
-                running: None,
+                windows: woken.windows,
+                lane: Lane::default(),
             },
+            clocked: woken.clocked,
             log,
             current: None,
+            active: Vec::new(),
+            numbered: 0,
             stalled: Vec::new(),
+            let_go_by: None,
             pace: Pace::Idle { since },
             buffers: [[0; WRITER_BYTES]; 2],
             job_batches: MAX_JOB_BATCHES,
+            most_frames: MAX_FRAMES,
         }
     }
 
@@ -367,54 +483,40 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         self
     }
 
-    /// Do what can be done now: take the GPU's answer, let a lost context's
-    /// job go, give back what was let go while the GPU runs nothing, end the
-    /// domains of contexts gone, start the next job, and let the clock of a
-    /// GPU long idle rest.
-    pub fn step(&mut self) {
-        match self.answer() {
-            After::Wait => {}
-            After::Advance => self.advance(),
-            After::Fail(failure) => self.fail(failure),
-        }
-        self.drop_lost();
-        if self.quiet() {
-            self.release();
-        }
-        self.retire();
-        if !self.busy() {
-            self.start();
-        }
-        if !self.busy() {
-            self.idle();
-        }
+    /// The same engine, each frame run to its end before the next is written, for
+    /// what writing them ahead does to be held to.
+    #[cfg(test)]
+    pub(crate) const fn one_frame_at_a_time(mut self) -> Self {
+        self.most_frames = 1;
+        self
     }
 
-    /// Whether a job runs.
+    /// Do a little of each thing there is to do now: move what is in hand along, let
+    /// a lost context's jobs go, begin the next job, and give one thing of each kind
+    /// back; or, with none of it left, note the GPU idle, whose clocks rest once it
+    /// long has. Answers whether there may be more to do at once.
     #[must_use]
-    pub const fn busy(&self) -> bool {
-        matches!(
-            self.gpu,
-            Gpu::Up {
-                running: Some(_),
-                ..
-            }
-        )
+    pub fn step(&mut self) -> bool {
+        self.run();
+        self.drop_lost();
+        let began = self.start();
+        let gave = self.release(u64::MAX) | self.retire() | self.ease();
+        began || gave || self.idle()
     }
 
-    /// Whether the GPU runs nothing: no job, and none a refused reset left it
-    /// perhaps running.
-    const fn quiet(&self) -> bool {
-        !matches!(
-            self.gpu,
-            Gpu::Up {
-                running: Some(_),
-                ..
-            } | Gpu::Down {
-                doomed: Some(_),
-                ..
-            }
-        )
+    /// Whether any job is in hand.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        matches!(&self.gpu, Gpu::Up { lane, .. } if !lane.jobs.is_empty())
+    }
+
+    /// Whether the GPU runs nothing: nothing of what is in hand is on it, nor any a
+    /// refused reset left it perhaps running.
+    fn quiet(&self) -> bool {
+        match &self.gpu {
+            Gpu::Up { lane, .. } => lane.frames.is_empty() && !lane.computing,
+            Gpu::Down { doomed, .. } => doomed.is_none(),
+        }
     }
 
     /// Whether the GPU's interrupt is waited on: a settled GPU's alone, as
@@ -451,17 +553,18 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             kept: None,
             doomed: None,
         };
-        let (windows, mut doomed) = match core::mem::replace(&mut self.gpu, down) {
-            Gpu::Up { windows, running } => {
-                if let Some(running) = &running {
+        let (windows, doomed) = match core::mem::replace(&mut self.gpu, down) {
+            Gpu::Up { windows, lane } => {
+                let held = !lane.jobs.is_empty();
+                if held {
                     self.log.record(Record::Probed {
-                        work: running.phase,
+                        work: lane.phase(),
                         probes: hang::probe(&windows),
                     });
                     let (counts, wrapped) = hang::count(&windows);
                     self.log.record(Record::Counted { counts, wrapped });
                 }
-                (Some(windows), running.map(|running| running.job))
+                (Some(windows), held.then_some(lane))
             }
             Gpu::Down { kept, doomed, .. } => (kept, doomed),
         };
@@ -480,7 +583,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
                 self.log.record(Record::Reset { why });
                 self.gpu = Gpu::Up {
                     windows,
-                    running: None,
+                    lane: Lane::default(),
                 };
             }
             Err(Refused {
@@ -490,8 +593,8 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             }) => {
                 self.log.record(Record::ResetFailed { reason });
                 if !reset {
-                    if let Some(job) = doomed.as_mut() {
-                        job.answer(Err(why.loss()));
+                    for turn in doomed.iter().flat_map(|lane| &lane.jobs) {
+                        lane::lose(&turn.job, why.loss());
                     }
                     self.gpu = Gpu::Down { why, kept, doomed };
                     return false;
@@ -503,9 +606,10 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
                 };
             }
         }
-        if let Some(job) = doomed {
-            job.finish(Err(why.loss()));
+        for turn in doomed.iter().flat_map(|lane| &lane.jobs) {
+            lane::lose(&turn.job, why.loss());
         }
+        drop(doomed);
         self.current = None;
         let Self {
             shared,
@@ -517,81 +621,143 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         matches!(self.gpu, Gpu::Up { .. })
     }
 
-    /// Let the running job go losing its context, the GPU reset first where
-    /// it may still be running it.
-    fn fail(&mut self, failure: Failure) {
-        match failure {
-            Failure::Reset(why) => {
-                self.reset(why);
-            }
-            Failure::Lost(loss) => {
-                if let Gpu::Up { running, .. } = &mut self.gpu {
-                    if let Some(running) = running.take() {
-                        running.job.finish(Err(loss));
-                    }
+    /// Move what is in hand as far as it goes without waiting.
+    fn run(&mut self) {
+        loop {
+            match self.advance() {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(why) => {
+                    self.reset(why);
+                    return;
                 }
             }
         }
     }
 
-    /// Take the GPU's answer to the work in flight. One raised while none
-    /// is, which no job asks, is cleared so the line cannot storm.
-    fn answer(&mut self) -> After {
-        let platform = &self.shared.platform;
-        let Gpu::Up { windows, running } = &mut self.gpu else {
-            return After::Wait;
+    /// Take what the GPU answered, let the jobs done go and put the next of the
+    /// work on the GPU or behind what it runs, answering whether any of it moved.
+    ///
+    /// # Errors
+    ///
+    /// Why the GPU must be reset.
+    fn advance(&mut self) -> Result<bool, ResetCause> {
+        let shared = &*self.shared;
+        let Gpu::Up { windows, lane } = &mut self.gpu else {
+            return Ok(false);
         };
-        let fault = After::Fail(Failure::Reset(ResetCause::Fault));
-        let Ok(status) = windows.read(regs::CTL_INT_STS) else {
-            return fault;
-        };
-        let served = status & regs::INT_SERVED;
-        if served == 0 {
-            return After::Wait;
+        let mut queues = lane.queues(shared, windows);
+        let moved = queues.attend()?;
+        queues.answer_done()?;
+        while lane.jobs.front().is_some_and(|turn| turn.job.answered()) {
+            // What it reaches is let go here, once nothing of it is in hand.
+            drop(lane.jobs.pop_front());
         }
-        if windows.write(regs::CTL_INT_CLR, served).is_err() {
-            return fault;
+        if lane.starves() {
+            // What was written before its turn took what the binner needs.
+            lane.recall();
+            return self.give_starved().map(|()| true);
         }
-        let Some(running) = running.as_mut() else {
-            return After::Wait;
+        if lane.alone() || lane.holds() {
+            return Ok(moved);
+        }
+        let oldest = lane.oldest();
+        let Some(at) = lane.unbegun() else {
+            return Ok(moved);
         };
-        if served & regs::INT_OUTOMEM != 0 {
-            if let Err(why) = running.give_more(platform, windows) {
-                return After::Fail(Failure::Reset(why));
+        let mut put = self.put_next(at);
+        let mut way = Way::Own;
+        while put == Err(Failure::Lost(Loss::OutOfMemory)) && self.make_way(at, way) {
+            put = self.put_next(at);
+            way = Way::Others;
+        }
+        let Gpu::Up { lane, .. } = &mut self.gpu else {
+            return Ok(moved);
+        };
+        match put {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                // What it waited for may have ended as it was looked at.
+                let waits = lane.hold(oldest) && !lane.starves();
+                Ok(moved || !waits)
             }
-        }
-        match (
-            running.phase,
-            served & (regs::INT_FLDONE | regs::INT_FRDONE | regs::INT_CSDDONE),
-        ) {
-            (_, 0) => After::Wait,
-            (Phase::Binning, regs::INT_FLDONE) => match running.render(platform, windows) {
-                Ok(()) => After::Wait,
-                Err(why) => After::Fail(Failure::Reset(why)),
-            },
-            (Phase::Rendering, regs::INT_FRDONE) => {
-                let [_, dirties] = running
-                    .frame
-                    .take()
-                    .map_or([false; 2], |frame| frame.dirties);
-                running.dirty |= dirties;
-                // What the frame stored is read only after its answer.
-                dma_rmb();
-                After::Advance
+            Err(Failure::Reset(why)) => Err(why),
+            Err(Failure::Lost(loss)) => {
+                // What of it is in hand ends first.
+                if let Some(turn) = lane.jobs.get_mut(at) {
+                    turn.begun = true;
+                    turn.failed = Some(loss);
+                }
+                Ok(true)
             }
-            (Phase::Computing, regs::INT_CSDDONE) => After::Advance,
-            _ => fault,
         }
     }
 
-    /// Let the jobs of contexts the watchdog lost go: the running one once
-    /// the GPU is reset, which stops it.
+    /// A number later than every one before it.
+    const fn number(&mut self) -> u64 {
+        self.numbered += 1;
+        self.numbered
+    }
+
+    /// Give the binner that starves, its frame the oldest in hand and none behind it,
+    /// what it waits for.
+    ///
+    /// # Errors
+    ///
+    /// [`ResetCause::Starved`] where there is none once what can go has made way,
+    /// and why else the GPU must be reset.
+    fn give_starved(&mut self) -> Result<(), ResetCause> {
+        let mut way = Way::Own;
+        loop {
+            let Gpu::Up { windows, lane } = &mut self.gpu else {
+                return Ok(());
+            };
+            lane.queues(&self.shared, windows).give_more()?;
+            let Some(at) = lane.starving() else {
+                return Ok(());
+            };
+            if !self.make_way(at, way) {
+                return Err(ResetCause::Starved);
+            }
+            way = Way::Others;
+        }
+    }
+
+    /// Have what can go now make way for the job at `at`, refused memory with none
+    /// before what asks in hand, as `way` says. Answers whether to ask again.
+    fn make_way(&mut self, at: usize, way: Way) -> bool {
+        let Gpu::Up { lane, .. } = &self.gpu else {
+            return false;
+        };
+        let Some(turn) = lane.jobs.get(at) else {
+            return false;
+        };
+        let Some(own) = turn.job.context().own() else {
+            return false;
+        };
+        match way {
+            Way::Own => {
+                if lane.frames.is_empty() {
+                    own.kept.clear();
+                }
+                own.kept
+                    .cut(&turn.job, &self.shared.programs, lane.oldest());
+                self.give_back();
+                true
+            }
+            Way::Others => {
+                let other = |id| self.current != Some(id);
+                own.kept.refused_again() && self.ease_next(true, other)
+            }
+        }
+    }
+
+    /// Let the jobs of contexts the watchdog lost go: those in hand once the GPU
+    /// is reset, which stops them.
     fn drop_lost(&mut self) {
         let lost = |job: &Job<V3d<P>>| job.context().lost.load(Ordering::Acquire);
-        if matches!(&self.gpu, Gpu::Up {
-            running: Some(running),
-            ..
-        } if lost(&running.job))
+        if matches!(&self.gpu, Gpu::Up { lane, .. }
+            if lane.jobs.iter().any(|turn| lost(&turn.job)))
         {
             self.reset(ResetCause::Overran);
         }
@@ -609,41 +775,63 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
     }
 
-    /// Give back what memories and pipelines let go, a context among them
-    /// retiring as its last goes.
-    fn release(&self) {
-        loop {
-            let Some(released) = self.shared.work.lock().released.pop() else {
-                return;
-            };
-            drop(released);
+    /// Whether what lies in the domain of the context numbered `id` may be given back
+    /// now.
+    fn may_go(&self, id: SlotKey) -> bool {
+        self.current != Some(id) || self.quiet()
+    }
+
+    /// Give back the next of what memories and pipelines let go no later than what took
+    /// the number `by`, and that may go now, answering whether there was any.
+    fn release(&self, by: u64) -> bool {
+        let mut work = self.shared.work.lock();
+        let next = work.next_let_go(by, |id| self.may_go(id));
+        drop(work);
+        next.is_some()
+    }
+
+    /// Give back all that was let go by now and may go, and end the contexts gone, as
+    /// one is with the last of its own: what comes meanwhile waits its turn, so no
+    /// program keeps this going.
+    fn give_back(&mut self) {
+        let (by, contexts) = {
+            let work = self.shared.work.lock();
+            (work.last_let_go(), work.contexts())
+        };
+        while self.release(by) {}
+        for _ in 0..contexts {
+            if !self.retire() {
+                break;
+            }
         }
     }
 
-    /// End the domains of contexts gone. None runs a job, which holds its
-    /// context; one current is switched from first. Room to keep a domain
-    /// whose end is refused is had before its context is taken, so none is
-    /// let go unended.
-    fn retire(&mut self) {
-        while !self.shared.work.lock().retiring.is_empty() && self.stalled.try_reserve(1).is_ok() {
-            let Some(Retiring { id, own }) = self.shared.work.lock().retiring.pop() else {
-                return;
-            };
-            if self.current == Some(id) {
-                self.leave_current();
-            }
-            let Own {
-                domain,
-                arena,
-                programs,
-                kept,
-                upkeep,
-            } = own;
-            drop((arena, programs, kept));
-            if !end(&self.shared.platform, &mut self.log, &domain) {
-                self.stalled.push((domain, upkeep));
-            }
+    /// End the domain of the next context gone, answering whether there was one.
+    /// None runs a job, which holds its context; one current is switched from
+    /// first. Room to keep a domain whose end is refused is had before its context
+    /// is taken, so none is let go unended.
+    fn retire(&mut self) -> bool {
+        if self.shared.work.lock().retiring.is_empty() || self.stalled.try_reserve(1).is_err() {
+            return false;
         }
+        let Some(Retiring { id, own }) = self.shared.work.lock().retiring.pop_front() else {
+            return false;
+        };
+        if self.current == Some(id) {
+            self.leave_current();
+        }
+        let Own {
+            domain,
+            arena,
+            programs,
+            kept,
+            upkeep,
+        } = own;
+        drop((arena, programs, kept));
+        if !end(&self.shared.platform, &mut self.log, &domain) {
+            self.stalled.push((domain, upkeep));
+        }
+        true
     }
 
     /// Switch from the current domain to the grant's own, the caches cleaned
@@ -665,14 +853,44 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
     }
 
-    /// Start jobs until one runs or none is left.
-    fn start(&mut self) {
-        while !self.busy() {
-            let Some(job) = self.shared.work.lock().jobs.pop_front() else {
-                return;
+    /// Begin the next job, answering whether there was one that may: alone, or, once
+    /// nothing in hand is left to begin, beside that where it is the same context's.
+    /// None does while anything its context let go waits, which goes only while the
+    /// GPU runs nothing of its; but what is let go once it runs nothing waits for the
+    /// job in turn, or a program could hold it back for ever.
+    fn start(&mut self) -> bool {
+        if matches!(&self.gpu, Gpu::Up { lane, .. } if !lane.takes()) {
+            return false;
+        }
+        let beside = self.busy();
+        let job = {
+            let mut work = self.shared.work.lock();
+            let Some(next) = work.jobs.front().map(|job| job.context().id) else {
+                return false;
             };
+            let by = if beside {
+                u64::MAX
+            } else {
+                let noted = self.let_go_by.filter(|&(context, _)| context == next);
+                let (_, by) = noted.unwrap_or((next, work.last_let_go()));
+                self.let_go_by = Some((next, by));
+                by
+            };
+            if (beside && self.current != Some(next)) || work.waits(next, by) {
+                return false;
+            }
+            work.jobs.pop_front()
+        };
+        let Some(job) = job else {
+            return false;
+        };
+        self.let_go_by = None;
+        if beside {
+            self.take(job);
+        } else {
             self.begin(job);
         }
+        true
     }
 
     /// Run `job`, the clock working and its context's domain current, or
@@ -683,7 +901,7 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             return;
         }
         // Ahead of a reset, whose bridges answer only with the clock running.
-        self.work_clock();
+        self.work_clocks();
         if let Gpu::Down { why, .. } = self.gpu {
             if !self.reset(why) {
                 job.finish(Err(Loss::Fault));
@@ -695,48 +913,99 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
             job.finish(Err(loss));
             return;
         }
-        let Gpu::Up { running, .. } = &mut self.gpu else {
+        self.note(&context);
+        self.take(job);
+    }
+
+    /// Take `job`, its context's domain current, in hand, and put what may be of its
+    /// work on the GPU.
+    fn take(&mut self, job: Job<V3d<P>>) {
+        let number = self.number();
+        let Gpu::Up { lane, .. } = &mut self.gpu else {
             job.finish(Err(Loss::Fault));
             return;
         };
-        *running = Some(Running {
-            job,
-            cursor: Cursor::default(),
-            frame: None,
-            phase: Phase::Binning,
-            dirty: false,
-        });
-        self.advance();
+        lane.take(number, job);
+        self.run();
     }
 
-    /// Hold the clock at its most, unless it is already.
-    fn work_clock(&mut self) {
+    /// Note that `context`'s work runs. One there is no room to note only keeps
+    /// what it keeps until it next runs.
+    fn note(&mut self, context: &Arc<V3dContext<P>>) {
+        let noted = |active: &Weak<_>| ptr::eq(active.as_ptr(), Arc::as_ptr(context));
+        if self.active.iter().any(noted) {
+            return;
+        }
+        if self.active.len() == self.active.capacity() {
+            self.active.retain(|active| active.strong_count() > 0);
+        }
+        if self.active.try_reserve(1).is_ok() {
+            self.active.push(Arc::downgrade(context));
+        }
+    }
+
+    /// Have the next context give back what it can do without, where that is to go:
+    /// its limit needs the room, the kernel has refused it memory, the machine is short
+    /// of it or the clocks rest. Answers whether any did.
+    fn ease(&mut self) -> bool {
+        let rests = self.pace == Pace::Resting;
+        let short = rests || self.shared.platform.scarce();
+        let eased = self.ease_next(short, |id| self.may_go(id));
+        if rests && !eased && self.quiet() {
+            self.active.clear();
+        }
+        eased
+    }
+
+    /// [`Self::ease`] the first there is of the contexts whose work has run since the
+    /// clocks last rested and that `may` say have memory that may go, each to where
+    /// memory is `short`.
+    fn ease_next(&self, short: bool, may: impl Fn(SlotKey) -> bool) -> bool {
+        self.active.iter().filter_map(Weak::upgrade).any(|context| {
+            let own = context.own().filter(|_| may(context.id));
+            own.is_some_and(|own| own.kept.ease(short))
+        })
+    }
+
+    /// Hold the clocks at their most, unless they are already, recording what
+    /// that runs them at where it is not what it did. A refusal is recorded and
+    /// not asked again until the GPU next idles: it only leaves the GPU at the
+    /// rate it has.
+    fn work_clocks(&mut self) {
         if self.pace == Pace::Resting {
-            self.pace_clock(true);
+            match self.shared.platform.work() {
+                Ok(rates) if self.clocked == Some(rates) => {}
+                Ok(rates) => {
+                    self.log.record(Record::Clocked { rates });
+                    self.clocked = Some(rates);
+                }
+                Err(reason) => self.log.record(Record::ClockRefused { reason }),
+            }
         }
         self.pace = Pace::Working;
     }
 
-    /// Note the GPU idle, letting its clock rest once it has idled
-    /// [`REST_AFTER_NS`].
-    fn idle(&mut self) {
+    /// Note the GPU idle where no job is in hand, letting its clocks rest once it has
+    /// idled [`REST_AFTER_NS`]. A refusal is recorded as [`Self::work_clocks`]' is.
+    /// Answers whether they have just come to: what contexts can do without then goes.
+    fn idle(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
         let now = self.shared.platform.now_ns();
         match self.pace {
-            Pace::Working => self.pace = Pace::Idle { since: now },
-            Pace::Idle { since } if now.saturating_sub(since) >= REST_AFTER_NS => {
-                self.pace_clock(false);
-                self.pace = Pace::Resting;
+            Pace::Working => {
+                self.pace = Pace::Idle { since: now };
+                false
             }
-            Pace::Idle { .. } | Pace::Resting => {}
-        }
-    }
-
-    /// Ask the clock to work or rest. A refusal is recorded and not asked
-    /// again until the GPU next idles or works: it only leaves the GPU at
-    /// the rate it has.
-    fn pace_clock(&mut self, working: bool) {
-        if let Err(reason) = self.shared.platform.pace(working) {
-            self.log.record(Record::ClockRefused { reason });
+            Pace::Idle { since } if now.saturating_sub(since) >= REST_AFTER_NS => {
+                if let Err(reason) = self.shared.platform.rest() {
+                    self.log.record(Record::ClockRefused { reason });
+                }
+                self.pace = Pace::Resting;
+                true
+            }
+            Pace::Idle { .. } | Pace::Resting => false,
         }
     }
 
@@ -779,190 +1048,219 @@ impl<P: Platform, L: Recorder<Record>> Engine<P, L> {
         }
     }
 
-    /// Start the running job's next work, or answer the job once it has none
-    /// left.
-    fn advance(&mut self) {
-        match self.kick_next() {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Gpu::Up { running, .. } = &mut self.gpu {
-                    if let Some(running) = running.take() {
-                        running.job.finish(Ok(()));
+    /// Put the next work of the job at `at` in hand on the GPU, or a pass's frame
+    /// behind what it runs, answering whether it did: not where that work must
+    /// wait for what is in hand to end.
+    fn put_next(&mut self, at: usize) -> Result<bool, Failure> {
+        let number = self.number();
+        let Self {
+            shared,
+            gpu,
+            buffers,
+            job_batches,
+            most_frames,
+            ..
+        } = self;
+        let Gpu::Up { windows, lane } = gpu else {
+            return Ok(false);
+        };
+        let (fault, reset) = (Failure::Lost(Loss::Fault), Failure::Reset);
+        let mut queues = lane.queues(shared, windows);
+        let turn = queues.jobs.get(at).ok_or(fault)?;
+        let from = turn.cursor.clone();
+        let own = own_of(&turn.job).map_err(Failure::Lost)?;
+        if !queues.frames.is_empty() {
+            match next_kind(&turn.job, &from, own).map_err(Failure::Lost)? {
+                Next::Frame => {}
+                Next::Alone => return Ok(false),
+                Next::Done => {
+                    if let Some(turn) = lane.jobs.get_mut(at) {
+                        turn.begun = true;
                     }
+                    return Ok(true);
                 }
             }
-            Err(failure) => self.fail(failure),
         }
-    }
-
-    /// Start the running job's next work — a frame's binning, its lists
-    /// written, or a compute job — answering whether it had any. Between them
-    /// the GPU runs nothing, so a job the watchdog lost goes with no reset.
-    fn kick_next(&mut self) -> Result<bool, Failure> {
-        let Gpu::Up {
-            windows,
-            running: Some(running),
-        } = &mut self.gpu
-        else {
-            return Ok(false);
-        };
-        if running.dirty {
-            clean_caches(&self.shared.platform, windows).map_err(Failure::Reset)?;
-            running.dirty = false;
-            // What the TMU wrote is read only once it is cleaned.
-            dma_rmb();
-        }
-        if running.job.context().lost.load(Ordering::Acquire) {
+        // What ended wrote is read by the CPU, and by the GPU past its caches.
+        queues.clean().map_err(reset)?;
+        if turn.job.context().lost.load(Ordering::Acquire) {
             return Err(Failure::Lost(Loss::Overran));
         }
-        let lost = Failure::Lost(Loss::Fault);
-        let own = running.job.context().own().ok_or(lost)?;
-        let programs = &self.shared.programs;
-        let Some(work) = next(
-            &running.job,
-            &mut running.cursor,
-            (own, &programs.moves),
-            self.job_batches,
-        )
-        .map_err(Failure::Lost)?
-        else {
-            return Ok(false);
-        };
-        let kicked = match work {
-            Work::Frame(frame) => {
-                let [_, buffer] = &mut self.buffers;
-                let lists = write_lists(&frame, &own.arena, buffer).map_err(|_| lost)?;
-                running.phase = Phase::Binning;
-                running.frame = Some(Frame {
-                    render: lists.render,
+        let mut cursor = from.clone();
+        let moves = (own, &shared.programs.moves);
+        let work = next(&turn.job, &mut cursor, moves, *job_batches).map_err(Failure::Lost)?;
+        let begun = work.is_none();
+        match work {
+            None => {}
+            Some(Work::Frame(frame)) => {
+                let [_, buffer] = buffers;
+                let lists = write_lists(&frame, &own.arena, buffer).map_err(|_| fault)?;
+                queues.put(Frame {
+                    number,
+                    job: turn.number,
+                    from,
+                    drawn: None,
+                    lists,
+                    tiles: arena_tiles(own.arena.address()).ok_or(fault)?,
                     more: More::Pool,
+                    given: 0,
                     dirties: [false; 2],
-                });
-                // The lists, and what an update staged, reach memory before
-                // the GPU is told to read them.
-                dma_wmb();
-                let tiles = arena_tiles(own.arena.address()).ok_or(lost)?;
-                kick_binning(windows, tiles, lists.bin)
+                    at: At::Written,
+                })?;
             }
-            Work::Pass(pass, frame) => {
-                let (written, tiles) = framed(
-                    (&pass, &frame),
-                    (&self.shared.platform, own, programs),
-                    &running.job,
-                    &mut self.buffers,
-                )
-                .map_err(Failure::Lost)?;
-                running.phase = Phase::Binning;
-                running.frame = Some(Frame {
-                    render: written.lists.render,
+            Some(Work::Laid(laid)) => {
+                let drawn = Drawn {
+                    command: cursor.command,
+                    draws: laid.draws(),
+                };
+                let room = queues.frames.len() < *most_frames;
+                if !(room && queues.may_shade(turn, &drawn)) {
+                    return Ok(false);
+                }
+                let written = framed(&laid, own, (turn, number), &mut queues, buffers)?;
+                let Some((Written { lists, dirties }, tiles)) = written else {
+                    return Ok(false);
+                };
+                queues.put(Frame {
+                    number,
+                    job: turn.number,
+                    from,
+                    drawn: Some(drawn),
+                    lists,
+                    tiles,
                     more: More::Kept,
-                    dirties: written.dirties,
-                });
-                // The lists, streams and records reach memory before the GPU
-                // is told to read them.
-                dma_wmb();
-                kick_binning(windows, tiles, written.lists.bin)
+                    given: tiles.list_bytes,
+                    dirties,
+                    at: At::Written,
+                })?;
             }
-            Work::Dispatch(config) => {
-                running.phase = Phase::Computing;
-                running.dirty = true;
-                // The stream's values and the push constants' copy reach
-                // memory before the GPU is told to read them.
+            Some(Work::Dispatch(config)) => {
+                *queues.computing = true;
+                *queues.dirty = true;
+                // The stream's values and the push constants' copy reach memory
+                // before the GPU is told to read them.
                 dma_wmb();
-                kick_dispatch(windows, config)
+                hang::zero(queues.windows)
+                    .and_then(|()| kick_dispatch(queues.windows, config))
+                    .map_err(|_| reset(ResetCause::Fault))?;
             }
-        };
-        kicked.map_err(|_| Failure::Reset(ResetCause::Fault))?;
+        }
+        if let Some(turn) = lane.jobs.get_mut(at) {
+            turn.cursor = cursor;
+            turn.begun = begun;
+        }
         Ok(true)
     }
 }
 
-impl<P: Platform> Running<P> {
-    /// Give the binner more memory for the frame it bins, or answer why the GPU
-    /// must be reset instead.
-    fn give_more(&mut self, platform: &P, windows: &mut P::Windows) -> Result<(), ResetCause> {
-        let own = self.job.context().own().ok_or(ResetCause::Fault)?;
-        let frame = self
-            .frame
-            .as_mut()
-            .filter(|_| self.phase == Phase::Binning)
-            .ok_or(ResetCause::Fault)?;
-        let (pool, bytes) = match frame.more {
-            More::Pool => {
-                frame.more = More::Nowhere;
-                let pool = arena_address(own.arena.address(), OVERFLOW_OFFSET)
-                    .map_err(|_| ResetCause::Fault)?;
-                (pool, OVERFLOW_BYTES)
+/// What kind of work `job` does next from `cursor`, looked at alone: nothing is
+/// read or written for it.
+fn next_kind<P: Platform>(job: &Job<V3d<P>>, cursor: &Cursor, own: &Own<P>) -> Result<Next, Loss> {
+    let staged = arena_address(own.arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
+    let commands = job.commands();
+    let mut from = cursor.clone();
+    while let Some(command) = commands.get(from.command) {
+        if let Some(pass) = Pass::of(&command)? {
+            match pass.step(from.step, from.drawn, staged) {
+                Some(Step::Frame(_)) => return Ok(Next::Frame),
+                Some(Step::Clear(_)) => return Ok(Next::Alone),
+                None => {}
             }
-            More::Nowhere => return Err(ResetCause::Fault),
-            More::Kept => own
-                .kept
-                .more((platform, &own.domain), &self.job)
-                .map_err(|_| ResetCause::Starved)?,
+        } else if copied_out(&command, &mut from.clone())?.is_some() {
+            return Ok(Next::Frame);
+        } else if !copies::ended(&command, from.span) {
+            return Ok(Next::Alone);
+        }
+        from = Cursor {
+            command: from.command + 1,
+            ..Cursor::default()
         };
-        windows
-            .write(regs::PTB_BPOA, pool)
-            .and_then(|()| windows.write(regs::PTB_BPOS, bytes))
-            .map_err(|_| ResetCause::Fault)
     }
+    Ok(Next::Done)
+}
 
-    /// Render the frame binned, or answer why the GPU must be reset instead.
-    fn render(&mut self, platform: &P, windows: &mut P::Windows) -> Result<(), ResetCause> {
-        let frame = self.frame.as_ref().ok_or(ResetCause::Fault)?;
-        if frame.more == More::Kept {
-            let left = windows
-                .read(regs::PTB_BPCS)
-                .map_err(|_| ResetCause::Fault)?;
-            let own = self.job.context().own().ok_or(ResetCause::Fault)?;
-            own.kept.binned(left);
+/// Have `laid`, numbered `number` and of the job of `turn`, written into the
+/// memory its context keeps for its frames, answering its lists and where it is
+/// binned, or [`None`] where there is no memory for it until one in hand is
+/// rendered.
+fn framed<P: Platform>(
+    laid: &Laid<'_, P>,
+    own: &Own<P>,
+    (turn, number): (&Turn<P>, u64),
+    queues: &mut Queues<'_, P>,
+    buffers: &mut [[u8; WRITER_BYTES]; 2],
+) -> Result<Option<(Written, TileMemory)>, Failure> {
+    let to = Taker {
+        shared: queues.shared,
+        own,
+        job: &turn.job,
+        number,
+        oldest: queues.frames.front().map_or(number, |frame| frame.number),
+    };
+    match write_frame(laid, own, &to, queues, buffers) {
+        Ok(written) => {
+            own.kept.wrote(&to);
+            Ok(Some(written))
         }
-        if frame.dirties[0] {
-            clean_caches(platform, windows)?;
+        Err(failure) => {
+            own.kept.leave(number);
+            if failure == Failure::Lost(Loss::OutOfMemory) && !to.first() {
+                Ok(None)
+            } else {
+                Err(failure)
+            }
         }
-        let (start, end) = frame.render;
-        invalidate(windows)
-            .and_then(|()| windows.write(regs::CLE_CT1QBA, start))
-            .and_then(|()| windows.write(regs::CLE_CT1QEA, end))
-            .map_err(|_| ResetCause::Fault)?;
-        self.phase = Phase::Rendering;
-        Ok(())
     }
 }
 
-/// Write `frame` of `pass` into the memory `job`'s context keeps for its
-/// passes, fitted to it: the frame, and where its tiles are binned.
-fn framed<P: Platform>(
-    (pass, frame): (&Pass<'_, P>, &PassFrame<'_, P>),
-    (platform, own, programs): (&P, &Own<P>, &OwnPrograms),
-    job: &Job<V3d<P>>,
+/// Write `laid`, the frame `to`, the GPU attended to meanwhile: given up as
+/// memory it does not have where the binner waits for what it took.
+fn write_frame<P: Platform>(
+    laid: &Laid<'_, P>,
+    own: &Own<P>,
+    to: &Taker<'_, P>,
+    queues: &mut Queues<'_, P>,
     buffers: &mut [[u8; WRITER_BYTES]; 2],
-) -> Result<(Written, TileMemory), Loss> {
-    let resolve = programs.resolve();
-    let bytes = match frame {
-        PassFrame::Draw(part) => pass.draw_bytes(part),
-        PassFrame::Resolve(_) => resolve_bytes(resolve),
+) -> Result<(Written, TileMemory), Failure> {
+    let programs = &to.shared.programs;
+    let (bytes, tiling) = (laid.bytes(programs), laid.tiling());
+    let needs = (bytes.needs(tiling), tiling.tile_state_bytes());
+    let mut fitted = own.kept.place(to, needs).map_err(Failure::Lost)?;
+    let tiles = fitted.tiles();
+    let (read, part, mut lists) = fitted.read(to).map_err(Failure::Lost)?;
+    let (mut unseen, mut stopped) = (0, None);
+    let mut attend = |records| {
+        if to.job.context().lost.load(Ordering::Acquire) {
+            return Err(Loss::Overran);
+        }
+        unseen += records;
+        if unseen < ATTEND_EVERY || queues.frames.is_empty() {
+            return Ok(());
+        }
+        unseen = 0;
+        queues.attend().map_err(|why| {
+            stopped = Some(why);
+            why.loss()
+        })?;
+        if queues.starves() {
+            return Err(Loss::OutOfMemory);
+        }
+        Ok(())
     };
-    let tiling = pass.tiling();
-    let kept = (platform, &own.domain);
-    let mut fitted = own.kept.fit(kept, job, bytes.needs(tiling))?;
-    let tiles = fitted.tiles(tiling.tile_state_bytes())?;
-    let (read, mut lists) = fitted.read(kept, job)?;
     let room = Room {
         read,
+        part,
         bytes,
         tile_lists: tiles.lists,
-        discard: arena_address(own.arena.address(), DISCARD_OFFSET).map_err(|_| Loss::Fault)?,
+        discard: arena_address(own.arena.address(), DISCARD_OFFSET)
+            .map_err(|_| Failure::Lost(Loss::Fault))?,
         buffers,
-        make_list: &mut |list| lists.make(&list),
-        lost: &job.context().lost,
+        make_list: &mut |list, attend| lists.make(&list, attend),
+        attend: &mut attend,
     };
-    let written = match frame {
-        PassFrame::Draw(part) => pass.write(part, room)?,
-        PassFrame::Resolve(target) => {
-            pass.write_resolve(target, (resolve, own.programs.address()), room)?
-        }
-    };
-    Ok((written, tiles))
+    let written = laid.write((programs, own.programs.address()), room);
+    let failure = |loss| stopped.map_or(Failure::Lost(loss), Failure::Reset);
+    Ok((written.map_err(failure)?, tiles))
 }
 
 /// Where a transfer's frame is binned in the arena at `arena`.
@@ -1073,15 +1371,13 @@ pub(crate) fn invalidate<W: Windows>(windows: &mut W) -> Result<(), DriverError>
     windows.write(regs::CTL_SLCACTL, regs::SLCACTL_ALL)
 }
 
-/// Start binning the frame whose binning list is `bin` into `tiles`, the
-/// caches invalidated and the counters zeroed first.
+/// Start binning the frame whose binning list is `bin` into `tiles`, the caches
+/// invalidated since it was written.
 pub(crate) fn kick_binning<W: Windows>(
     windows: &mut W,
     tiles: TileMemory,
     bin: Span,
 ) -> Result<(), DriverError> {
-    invalidate(windows)?;
-    hang::zero(windows)?;
     // No overflow pool a previous frame was given.
     windows.write(regs::PTB_BPOS, 0)?;
     windows.write(regs::CLE_CT0QMA, tiles.lists)?;
@@ -1091,14 +1387,13 @@ pub(crate) fn kick_binning<W: Windows>(
     windows.write(regs::CLE_CT0QEA, bin.1)
 }
 
-/// Start the compute job `config` states, the caches invalidated and the
-/// counters zeroed first: its first word, written last, starts it.
+/// Start the compute job `config` states, the caches invalidated first: its
+/// first word, written last, starts it.
 pub(crate) fn kick_dispatch<W: Windows>(
     windows: &mut W,
     config: [u32; 7],
 ) -> Result<(), DriverError> {
     invalidate(windows)?;
-    hang::zero(windows)?;
     for (&reg, &word) in regs::CSD_QUEUED_CFG.iter().zip(&config).skip(1) {
         windows.write(reg, word)?;
     }
@@ -1182,8 +1477,13 @@ fn next<'j, P: Platform>(
             | JobCommand::CopyImage { .. }
             | JobCommand::ClearImage { .. } => {
                 let transfer = image_transfer(command, arena)?;
-                if let Some(work) = moved(&transfer, cursor, (own, moves), job_batches)? {
-                    return Ok(Some(work));
+                while transfer.has(cursor.span) {
+                    if let Some(copy) = copied_out(&command, cursor)? {
+                        return Ok(Some(Work::Laid(Laid::Copy(copy))));
+                    }
+                    if let Some(work) = moved(&transfer, cursor, (own, moves), job_batches)? {
+                        return Ok(Some(work));
+                    }
                 }
                 None
             }
@@ -1234,8 +1534,10 @@ fn passed<'a, P: Platform>(
     let staged = arena_address(own.arena.address(), STAGING_OFFSET).map_err(|_| Loss::Fault)?;
     while let Some(step) = pass.step(cursor.step, cursor.drawn, staged) {
         if let Step::Clear(transfer) = &step {
-            if let Some(work) = moved(transfer, cursor, (own, moves), job_batches)? {
-                return Ok(Some(work));
+            while transfer.has(cursor.span) {
+                if let Some(work) = moved(transfer, cursor, (own, moves), job_batches)? {
+                    return Ok(Some(work));
+                }
             }
         }
         let (next, drawn) = match &step {
@@ -1249,7 +1551,7 @@ fn passed<'a, P: Platform>(
             ..Cursor::default()
         };
         if let Step::Frame(frame) = step {
-            return Ok(Some(Work::Pass(pass, frame)));
+            return Ok(Some(Work::Laid(Laid::Pass(pass, frame))));
         }
     }
     Ok(None)
@@ -1320,10 +1622,29 @@ fn image_transfer<'a, P: Platform>(
     })
 }
 
-/// The next compute job of `transfer`'s texel moves from `cursor`, which it
-/// moves past the job: each piece's stream, push constants and records
+/// The next frame of `command` from `cursor`, which it moves past the frame: a
+/// layer of the region there, where the tile buffer copies it out.
+fn copied_out<P: Platform>(
+    command: &JobCommand<'_, V3d<P>>,
+    cursor: &mut Cursor,
+) -> Result<Option<CopyOut>, Loss> {
+    let layer = u32::try_from(cursor.done).map_err(|_| Loss::Fault)?;
+    let Some((copy, last)) = CopyOut::of(command, cursor.span, layer)? else {
+        return Ok(None);
+    };
+    (cursor.span, cursor.done) = if last {
+        (cursor.span + 1, 0)
+    } else {
+        (cursor.span, cursor.done + 1)
+    };
+    Ok(Some(copy))
+}
+
+/// The next compute job of the texel moves of `transfer`'s region at `cursor`,
+/// which it moves past the job: each piece's stream, push constants and records
 /// written into its context's carve of `moves` — and a clear's texel staged
-/// in its arena — as its first job is made. `None` once every piece has run.
+/// in its arena — as its first job is made. `None` once every piece of the
+/// region has run, `cursor` at the next.
 fn moved<P: Platform>(
     transfer: &Transfer<'_>,
     cursor: &mut Cursor,
@@ -1340,14 +1661,11 @@ fn moved<P: Platform>(
             cursor.moving = None;
             cursor.done += 1;
         }
-        if !transfer.has(cursor.span) {
-            return Ok(None);
-        }
         let piece = u32::try_from(cursor.done).map_err(|_| Loss::Fault)?;
         let Some(planned) = transfer.plan(cursor.span, piece)? else {
             cursor.span += 1;
             cursor.done = 0;
-            continue;
+            return Ok(None);
         };
         if let Some(texel) = planned.staged {
             let mut bytes = [0; 16];
@@ -1400,4 +1718,8 @@ mod image_tests;
 
 #[cfg(test)]
 #[path = "engine_pass_tests.rs"]
-mod pass_tests;
+pub(crate) mod pass_tests;
+
+#[cfg(test)]
+#[path = "engine_beside_tests.rs"]
+mod beside_tests;

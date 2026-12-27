@@ -113,6 +113,7 @@ pub(crate) fn covered<'a>(
         fragment: Some(fragment),
         push: &[],
         given,
+        shares: &[],
         buffers: &[],
         indices: None,
         count: SceneCount::Direct {
@@ -168,6 +169,7 @@ pub(crate) fn drawn_by_software(
                 area: whole(extent),
                 resolves: true,
                 draws,
+                copied: &[],
             }],
         })
         .expect("drawn")

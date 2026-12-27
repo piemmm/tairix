@@ -9083,7 +9083,7 @@ mod program {
     fn screen_bytes(desktop: &Desktop) -> usize {
         app::region_bytes(
             &app::mode_for(desktop.screen_width_px(), desktop.screen_height_px()),
-            app::FRAME_COUNT,
+            1,
         )
         .unwrap_or(0)
     }

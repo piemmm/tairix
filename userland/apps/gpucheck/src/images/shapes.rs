@@ -1,15 +1,17 @@
 //! Images of every texel size and of shapes a tiled device lays out each its
 //! own way — full chains in layers, tall and odd heights, a row and a column,
 //! slices and rows in layers — each level of each layer filled with texels of
-//! its own, cleared and copied in part between them, and read back whole. A
-//! device that sizes or strides any level apart from where its copies place
-//! it leaves a neighbour's texels where these differ.
+//! its own, cleared and copied in part between them, and read back whole, then
+//! parts of some, from a tile's corner and from none. A device that sizes or
+//! strides any level apart from where its copies place it leaves a neighbour's
+//! texels where these differ.
 
 use alloc::vec::Vec;
 
 use tairix_gpu::{
-    Aspects, BufferImageCopy, BufferUsage, ClearValue, Context, Error, Extent3d, Format, Image,
-    ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage, Origin3d,
+    Aspects, BufferImageCopy, BufferUsage, ClearValue, CommandBuffer, Context, Error, Extent3d,
+    Format, Image, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
+    Origin3d,
 };
 
 use super::{key_words, placed, read_back};
@@ -75,6 +77,27 @@ const COLUMN: usize = 8;
 const VOLUME: usize = 9;
 const LINE: usize = 10;
 
+/// Parts of the first level of some shapes, read back after the whole of each:
+/// the shape, the part's first texel and its texels across and down. A tiled
+/// device may copy one from the corner of a tile of 64 texels square, or half
+/// that either way for wider texels, tile by tile.
+const PARTS: [(usize, [u32; 2], [u32; 2]); 6] = [
+    (CHAIN + 1, [0, 32], [64, 20]),
+    (CHAIN + 2, [32, 32], [31, 32]),
+    (TALL, [0, 64], [37, 100]),
+    (TALL, [3, 70], [50, 60]),
+    (PADDED, [0, 128], [64, 136]),
+    (ROW, [64, 0], [6, 3]),
+];
+
+/// The first texels and extents of shape `index`'s parts.
+fn parts(index: usize) -> impl Iterator<Item = ([u32; 2], [u32; 2])> {
+    PARTS
+        .into_iter()
+        .filter(move |&(of, ..)| of == index)
+        .map(|(_, from, extent)| (from, extent))
+}
+
 /// The bytes a texel of `desc`'s colour takes.
 fn texel_bytes(desc: &ImageDesc) -> Result<u32, Error> {
     desc.format
@@ -122,9 +145,34 @@ fn level_bytes(desc: &ImageDesc, level: u32, texel: u32) -> u64 {
         * u64::from(texel)
 }
 
-/// Where byte `at` of shape `index` read back whole lies: its level, its
-/// layer and its byte within that layer of that level; `None` past the
-/// shape.
+/// What is read back of shape `index`, of `desc`: the whole of it, then each of
+/// its parts packed, and the bytes they take together.
+fn read_out(index: usize, desc: &ImageDesc) -> Result<(Vec<BufferImageCopy>, u64), Error> {
+    let texel = texel_bytes(desc)?;
+    let (mut regions, mut offset) = whole(desc)?;
+    regions
+        .try_reserve_exact(parts(index).count())
+        .map_err(|_| Error::OutOfMemory)?;
+    for ([x, y], [width, height]) in parts(index) {
+        regions.push(BufferImageCopy {
+            buffer_offset: offset,
+            bytes_per_row: width * texel,
+            rows_per_image: height,
+            image: at(0, 0),
+            origin: Origin3d { x, y, z: 0 },
+            extent: Extent3d {
+                width,
+                height,
+                depth: 1,
+            },
+        });
+        offset += u64::from(width) * u64::from(height) * u64::from(texel);
+    }
+    Ok((regions, offset))
+}
+
+/// Where byte `at` of what is read back of shape `index` lies: its level, its
+/// layer and its byte within that layer of that level; `None` past its parts.
 #[must_use]
 pub fn place(index: usize, mut at: u64) -> Option<(u32, u32, u64)> {
     let desc = SHAPES.get(index)?;
@@ -137,6 +185,16 @@ pub fn place(index: usize, mut at: u64) -> Option<(u32, u32, u64)> {
             return Some((level, layer, at % layer_bytes));
         }
         at -= bytes;
+    }
+    let texel = u64::from(texel);
+    for (from, extent) in parts(index) {
+        let [x, y, width, height] = [from[0], from[1], extent[0], extent[1]].map(u64::from);
+        let row = width * texel;
+        if at < row * height {
+            let above = (y + at / row) * u64::from(desc.extent.width);
+            return Some((0, 0, (above + x) * texel + at % row));
+        }
+        at -= row * height;
     }
     None
 }
@@ -197,9 +255,33 @@ const fn copy(
     }
 }
 
+/// Some levels of `chain`, shape `index`, cleared, and part of another copied
+/// into its first.
+fn clear_and_copy_within(
+    commands: &mut CommandBuffer,
+    chain: &Image,
+    index: usize,
+) -> Result<(), Error> {
+    let cleared = ImageRange {
+        aspects: Aspects::COLOR,
+        base_level: 2,
+        levels: 3,
+        base_layer: 1,
+        layers: 1,
+    };
+    let keys = [0, 1].map(|half| tairix_mix::numbered(SEED ^ 1, (index * 2 + half) as u64));
+    let [[a, b], [c, d]] = keys.map(key_words);
+    commands.clear_image(chain, ClearValue::Uint([a, b, c, d]), &[cleared])?;
+    commands.copy_image(
+        chain,
+        chain,
+        &[copy((at(1, 0), [3, 2, 0]), (at(0, 1), [40, 50]), [20, 11])],
+    )
+}
+
 /// Each of [`SHAPES`] made in `context`, filled with its texels, cleared and
-/// copied in part on a queue of family `transfer`, and read back whole
-/// through host-visible memory of type `near`.
+/// copied in part on a queue of family `transfer`, and read back whole and in
+/// part through host-visible memory of type `near`.
 pub(super) fn copied(
     context: &Context,
     (near, transfer): (u32, u32),
@@ -229,23 +311,7 @@ pub(super) fn copied(
             .ok_or(Error::Malformed)
     };
     for index in CHAINS {
-        let chain = image(index)?;
-        let cleared = ImageRange {
-            aspects: Aspects::COLOR,
-            base_level: 2,
-            levels: 3,
-            base_layer: 1,
-            layers: 1,
-        };
-        let keys = [0, 1].map(|half| tairix_mix::numbered(SEED ^ 1, (index * 2 + half) as u64));
-        let [[a, b], [c, d]] = keys.map(key_words);
-        let value = ClearValue::Uint([a, b, c, d]);
-        commands.clear_image(chain, value, &[cleared])?;
-        commands.copy_image(
-            chain,
-            chain,
-            &[copy((at(1, 0), [3, 2, 0]), (at(0, 1), [40, 50]), [20, 11])],
-        )?;
+        clear_and_copy_within(&mut commands, image(index)?, index)?;
     }
     let crossings: [(usize, usize, ImageCopy); 5] = [
         (
@@ -300,20 +366,12 @@ pub(super) fn copied(
     let mut read = Vec::new();
     read.try_reserve_exact(SHAPES.len())
         .map_err(|_| Error::OutOfMemory)?;
-    for (desc, (_, image)) in SHAPES.iter().zip(&images) {
-        read.push(read_whole(context, (near, transfer), (desc, image))?);
+    for (index, (desc, (_, image))) in SHAPES.iter().zip(&images).enumerate() {
+        let (regions, size) = read_out(index, desc)?;
+        let parts = [(image, &regions[..], size)];
+        read.push(read_back(context, (near, transfer), &parts)?);
     }
     Ok(read)
-}
-
-/// Every level and layer of `image`, of `desc`, read back packed.
-fn read_whole(
-    context: &Context,
-    (near, transfer): (u32, u32),
-    (desc, image): (&ImageDesc, &Image),
-) -> Result<Vec<u8>, Error> {
-    let (regions, size) = whole(desc)?;
-    read_back(context, (near, transfer), &[(image, &regions, size)])
 }
 
 #[cfg(test)]

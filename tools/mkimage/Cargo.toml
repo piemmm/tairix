@@ -40,6 +40,8 @@ tairix-drv-audio-bcm2711-pwm = { path = "../../drivers/audio/bcm2711_pwm", versi
 tairix-drv-display-bcm2711-hvs = { path = "../../drivers/display/bcm2711_hvs", version = "=0.0.0" }
 # The tree writer the image's device-tree overlays are written with.
 tairix-fdt = { path = "../../lib/fdt", version = "=0.0.0", features = ["writer"] }
+# The firmware's numbers for the clocks the GPU overlay links its node to.
+tairix-vcmailbox = { path = "../../lib/vcmailbox", version = "=0.0.0" }
 # The per-installation log-attestation key file is authored through the one
 # `tairix_log::LogAttestationKey` on-disk format, so the image author and the
 # journal principal that later reads it cannot drift.

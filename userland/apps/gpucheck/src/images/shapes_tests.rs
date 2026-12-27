@@ -1,6 +1,6 @@
 //! Where a byte of a shape read back lies.
 
-use super::{place, SHAPES};
+use super::{place, PARTS, SHAPES};
 
 #[test]
 fn a_byte_read_back_lies_in_its_level_and_layer() {
@@ -20,4 +20,32 @@ fn a_byte_read_back_lies_in_its_level_and_layer() {
     assert_eq!(place(2, whole - 1), Some((6, 1, 3)));
     assert_eq!(place(2, whole), None);
     assert_eq!(place(SHAPES.len(), 0), None);
+}
+
+#[test]
+fn a_byte_of_a_part_read_back_lies_where_its_texel_does_in_the_whole() {
+    // Shape 5: one level of one layer, 64 by 256 four-byte texels, then a part
+    // 37 by 100 from its 65th row and one 50 by 60 from its fourth texel of its
+    // 71st.
+    let row = 64 * 4;
+    let whole = 256 * row;
+    assert_eq!(place(5, whole - 1), Some((0, 0, whole - 1)));
+    assert_eq!(place(5, whole), Some((0, 0, 64 * row)));
+    assert_eq!(place(5, whole + 37 * 4 + 5), Some((0, 0, 65 * row + 5)));
+    let second = whole + 37 * 100 * 4;
+    assert_eq!(place(5, second - 1), Some((0, 0, 163 * row + 37 * 4 - 1)));
+    assert_eq!(place(5, second), Some((0, 0, 70 * row + 3 * 4)));
+    let past = second + 50 * 60 * 4;
+    assert_eq!(place(5, past - 1), Some((0, 0, 129 * row + 53 * 4 - 1)));
+    assert_eq!(place(5, past), None);
+}
+
+/// Every part lies within its shape's first level.
+#[test]
+fn every_part_lies_within_its_shape() {
+    for (index, [x, y], [width, height]) in PARTS {
+        let extent = SHAPES[index].extent;
+        assert!(x + width <= extent.width && y + height <= extent.height);
+        assert_eq!(extent.depth, 1);
+    }
 }

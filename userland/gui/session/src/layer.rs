@@ -112,6 +112,8 @@ struct Layer {
     /// The last pointer position delivered, so an unmoved pointer costs
     /// nothing.
     delivered_pointer: Option<Point>,
+    /// Whether it is on the screen, which is when its holder is fed.
+    shown: bool,
     /// The terrain last observed, so a change is detected by comparing the
     /// desktop's actual shape rather than by hooking every mutation that
     /// could alter it — one of which would eventually be missed.
@@ -119,14 +121,15 @@ struct Layer {
 }
 
 impl Layer {
-    /// A surface that has seen no terrain, so it is owed the current
+    /// A surface, `shown` or not, that has seen no terrain, so it is owed the current
     /// generation at once rather than nothing until the next window moves.
-    fn fresh(surface: LayerSurface) -> Self {
+    fn fresh(surface: LayerSurface, shown: bool) -> Self {
         Self {
             surface,
             generation: 0,
             generation_sent: false,
             delivered_pointer: None,
+            shown,
             seen: TerrainSnapshot::default(),
         }
     }
@@ -250,7 +253,7 @@ impl LayerState {
     /// as it admits.
     pub fn opened(&mut self, surface: LayerSurface) -> Result<(), Errno> {
         self.layers
-            .try_push(Layer::fresh(surface))
+            .try_push(Layer::fresh(surface, !self.suppressed))
             .map_err(|_| Errno::LimitExceeded)
     }
 
@@ -317,29 +320,35 @@ impl LayerState {
         self.pending_pointer = Some(at);
     }
 
-    /// Hide or show every surface and stop or restart all their feeds,
-    /// answering whether the state changed.
+    /// Hide or show every surface and stop or restart all their feeds as
+    /// `suppressed` says, answering whether that changed.
     ///
     /// Suppression is what keeps a holder from watching the pointer over a
     /// password field: while a trusted surface is up no surface is composited
     /// and nothing at all is delivered. Nothing is *queued* either — a
     /// suppressed sample is dropped, not held back to be replayed the moment
     /// the prompt goes away.
+    ///
+    /// A surface past the bound, as a smaller scale leaves one drawn for a
+    /// larger, is hidden and unfed too until its holder resizes it within it.
     pub fn set_suppressed(&mut self, suppressed: bool, compositor: &mut Compositor) -> bool {
-        if suppressed == self.suppressed {
-            return false;
-        }
-        self.suppressed = suppressed;
+        let changed = core::mem::replace(&mut self.suppressed, suppressed) != suppressed;
         if suppressed {
             self.pending_pointer = None;
         }
+        let scale = compositor.scale();
         for layer in &mut self.layers {
-            if suppressed {
-                layer.delivered_pointer = None;
+            let window = compositor.window(layer.surface.wm);
+            let fits = window.is_some_and(|window| fits_layer_bound(window.client_size(), scale));
+            let shown = fits && !suppressed;
+            if shown == layer.shown {
+                continue;
             }
-            compositor.set_visible(layer.surface.wm, !suppressed);
+            layer.shown = shown;
+            layer.delivered_pointer = None;
+            compositor.set_visible(layer.surface.wm, shown);
         }
-        true
+        changed
     }
 
     /// Whether a trusted surface is currently suppressing the feeds.
@@ -383,6 +392,9 @@ impl LayerState {
         let pointer = self.pending_pointer.take();
         if !self.suppressed {
             for (layer, owed) in self.layers.iter_mut().zip(&mut feeds) {
+                if !layer.shown {
+                    continue;
+                }
                 let ipc = layer.surface.ipc;
                 if !layer.generation_sent {
                     layer.generation_sent = true;

@@ -1,11 +1,12 @@
-//! Copies and clears of images, run on the GPU as texel moves, held to the
-//! software device: every format the V3D makes, every dimension, every tiling
-//! a level takes, regions at offsets in levels and layers through padded
-//! buffer rows from unaligned offsets, copies between formats of one size
+//! Copies and clears of images, run on the GPU as texel moves and as frames,
+//! held to the software device: every format the V3D makes, every dimension,
+//! every tiling a level takes, regions at offsets in levels and layers through
+//! padded buffer rows from unaligned offsets, copies between formats of one size
 //! and between 2D and 3D images, and depth and stencil a plane at a time.
-//! Every image is read back whole after its work, so a byte landing outside
-//! its region shows.
+//! Every image is read back whole after its work, and every byte of a buffer
+//! copied into is compared, so one landing outside its region shows.
 
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -122,22 +123,31 @@ impl Pair {
         }
     }
 
-    /// Every texel of each image of `images` read back on its device, as
-    /// [`whole`] lays them, alike on both.
-    fn agree(&mut self, images: &Images, desc: &ImageDesc, case: &str) {
-        let (regions, bytes) = whole(desc, read_plane(desc.format));
+    /// `regions` of each image of `images` copied out on its device into a
+    /// buffer of `bytes`, every byte of it then alike on both.
+    fn copied_out(
+        &mut self,
+        images: &Images,
+        (regions, bytes): (&[BufferImageCopy], usize),
+        case: &str,
+    ) {
         let buffers = self.buffers(&vec![0xee; bytes]);
-        self.run(|side, c| c.copy_image_to_buffer(&images[side].1, &buffers[side].1, &regions));
+        self.run(|side, c| c.copy_image_to_buffer(&images[side].1, &buffers[side].1, regions));
         let [v3d, software] = buffers.each_ref().map(|(memory, _)| {
             let mut out = vec![0; bytes];
             memory.read(0, &mut out).expect("read");
             out
         });
-        assert_eq!(self.rig.model.breaches(), [], "{case}: {desc:?}");
-        if v3d != software {
-            let at = v3d.iter().zip(&software).position(|(a, b)| a != b);
-            panic!("{case}: {desc:?} differs first at byte {at:?}");
-        }
+        assert_eq!(self.rig.model.breaches(), [], "{case}");
+        let differs = tairix_fuzzseed::first_difference(&v3d, &software);
+        assert_eq!(differs, None, "{case}: its first byte that differs");
+    }
+
+    /// Every texel of each image of `images` read back on its device, as
+    /// [`whole`] lays them, alike on both.
+    fn agree(&mut self, images: &Images, desc: &ImageDesc, case: &str) {
+        let (regions, bytes) = whole(desc, read_plane(desc.format));
+        self.copied_out(images, (&regions, bytes), &format!("{case}: {desc:?}"));
     }
 
     /// Each image of `images` filled with bytes drawn from `rng` through
@@ -380,7 +390,7 @@ fn full_chain(dimension: ImageDimension, [width, height, depth]: [u32; 3]) -> u3
 /// A region of plane `aspect` of an image of `desc` drawn from `rng`, at a
 /// buffer offset off a line through padded rows, and the bytes its buffer
 /// side spans.
-fn upload_region(rng: &mut Prng, desc: &ImageDesc, aspect: Aspects) -> (BufferImageCopy, usize) {
+fn random_region(rng: &mut Prng, desc: &ImageDesc, aspect: Aspects) -> (BufferImageCopy, usize) {
     let texel = desc.format.copy_bytes(aspect).expect("a plane");
     let level = between(rng, 0, desc.mip_levels - 1);
     let size = desc.level_extent(level);
@@ -489,7 +499,7 @@ fn copy_within(rng: &mut Prng, desc: &ImageDesc, aspect: Aspects) -> Option<Imag
 /// 2D layers, 1D layers and 3D slices, for a texel of each size: filled,
 /// random regions uploaded through padded rows from offsets off a line, a
 /// random range cleared and regions copied between levels and layers, each
-/// image read back whole.
+/// image read back whole, and random regions of it through such rows.
 #[test]
 fn every_layout_s_copies_and_clears_land_as_on_the_software_device() {
     use ImageDimension::{D1, D2, D3};
@@ -519,7 +529,7 @@ fn every_layout_s_copies_and_clears_land_as_on_the_software_device() {
             pair.fill(&image, &desc, &mut rng);
             let uploads: Vec<_> = (0..3)
                 .map(|_| {
-                    let (region, bytes) = upload_region(&mut rng, &desc, Aspects::COLOR);
+                    let (region, bytes) = random_region(&mut rng, &desc, Aspects::COLOR);
                     let mut contents = vec![0; bytes];
                     rng.fill(&mut contents);
                     (region, pair.buffers(&contents))
@@ -549,8 +559,152 @@ fn every_layout_s_copies_and_clears_land_as_on_the_software_device() {
                 Ok(())
             });
             pair.agree(&image, &desc, "uploaded, cleared and copied within");
+            for _ in 0..3 {
+                let (region, bytes) = random_region(&mut rng, &desc, Aspects::COLOR);
+                pair.copied_out(
+                    &image,
+                    (&[region], bytes),
+                    &format!("{region:?} of {desc:?}"),
+                );
+            }
         }
     }
+}
+
+/// A region of an image copied out: its level and layers, and where it starts
+/// and ends in each.
+type Part = (u32, [u32; 2], [u32; 3], [u32; 3]);
+
+/// `parts` of plane `aspect` of an image of `desc`, one after another in a
+/// buffer, the rows and layers of each spaced past what they hold, and the bytes
+/// they span.
+fn spaced(desc: &ImageDesc, aspect: Aspects, parts: &[Part]) -> (Vec<BufferImageCopy>, usize) {
+    let texel = desc.format.copy_bytes(aspect).expect("a plane");
+    let mut end = 0;
+    let regions = parts
+        .iter()
+        .map(
+            |&(level, [base_layer, layers], [x, y, z], [right, bottom, back])| {
+                let extent = Extent3d {
+                    width: right - x,
+                    height: bottom - y,
+                    depth: back - z,
+                };
+                let buffer_offset = end + u64::from(texel) * 4;
+                let bytes_per_row = texel * (extent.width + 3);
+                let rows_per_image = extent.height + 2;
+                let images = u64::from(layers * extent.depth);
+                end = buffer_offset + images * u64::from(rows_per_image) * u64::from(bytes_per_row);
+                BufferImageCopy {
+                    buffer_offset,
+                    bytes_per_row,
+                    rows_per_image,
+                    image: ImageSubresource {
+                        aspect,
+                        level,
+                        base_layer,
+                        layers,
+                    },
+                    origin: Origin3d { x, y, z },
+                    extent,
+                }
+            },
+        )
+        .collect();
+    (regions, usize::try_from(end).expect("small"))
+}
+
+/// A region tiles hold whole is copied out by a frame for each of its layers and
+/// any other by compute jobs, whichever one copy names first, and each lands its
+/// texels alone.
+#[test]
+fn a_region_is_copied_out_by_frames_where_tiles_hold_it_whole() {
+    use ImageDimension::{D1, D2, D3};
+    const COLOR: Aspects = Aspects::COLOR;
+    // A tile of words is 64 pixels across and down, of four of them half that,
+    // and of two of them half as many down alone.
+    const ALL: Part = (0, [0, 3], [0; 3], [200, 140, 1]);
+    const INNER: Part = (0, [1, 2], [64, 64, 0], [164, 100, 1]);
+    const CORNER: Part = (1, [2, 1], [0; 3], [33, 7, 1]);
+    const ACROSS: Part = (0, [0, 2], [1, 0, 0], [200, 140, 1]);
+    const DOWN: Part = (0, [0, 1], [0, 32, 0], [200, 140, 1]);
+    let mut pair = Pair::new();
+    let mut rng = rng("a_region_is_copied_out_by_frames");
+    let flat = |format| image_desc(format, D2, [200, 140, 1], (2, 3));
+    let volume = image_desc(Format::Rgba8Unorm, D3, [70, 40, 4], (1, 1));
+    let row = image_desc(Format::Rgba8Unorm, D1, [200, 1, 1], (1, 2));
+    let cases: [(ImageDesc, Aspects, &[Part], u32, bool); 14] = [
+        (flat(Format::Rgba8Unorm), COLOR, &[ALL], 3, false),
+        (flat(Format::Rgba8Unorm), COLOR, &[INNER, CORNER], 3, false),
+        (flat(Format::Rgba8Unorm), COLOR, &[ACROSS], 0, true),
+        (flat(Format::Rgba8Unorm), COLOR, &[DOWN], 0, true),
+        (
+            flat(Format::Rgba8Unorm),
+            COLOR,
+            &[CORNER, DOWN, INNER],
+            3,
+            true,
+        ),
+        (flat(Format::Rgba8Unorm), COLOR, &[ACROSS, CORNER], 1, true),
+        (flat(Format::R8Uint), COLOR, &[ALL, INNER], 5, false),
+        (flat(Format::Rg8Unorm), COLOR, &[ALL, DOWN], 3, true),
+        (flat(Format::Rgba16Float), COLOR, &[ALL, DOWN], 4, false),
+        (flat(Format::Rgba32Uint), COLOR, &[INNER, DOWN], 3, false),
+        (flat(Format::Depth32Float), Aspects::DEPTH, &[ALL], 3, false),
+        (
+            flat(Format::Depth24PlusStencil8),
+            Aspects::STENCIL,
+            &[ALL],
+            0,
+            true,
+        ),
+        (volume, COLOR, &[(0, [0, 1], [0; 3], [70, 40, 4])], 0, true),
+        (row, COLOR, &[(0, [0, 2], [0; 3], [200, 1, 1])], 0, true),
+    ];
+    for (desc, aspect, parts, frames, moves) in cases {
+        let case = format!("{:?} {:?}: {parts:?}", desc.dimension, desc.format);
+        let images = pair.images(&desc).expect("made");
+        pair.fill(&images, &desc, &mut rng);
+        let (regions, bytes) = spaced(&desc, aspect, parts);
+        let before = pair.rig.model.counts();
+        pair.copied_out(&images, (&regions, bytes), &case);
+        let after = pair.rig.model.counts();
+        assert_eq!(after.frames - before.frames, frames, "{case}");
+        assert_eq!(after.dispatches > before.dispatches, moves, "{case}");
+    }
+}
+
+/// What a frame copying a region out lies in is charged as the copy is submitted,
+/// so running it is charged no more.
+#[test]
+fn what_copies_a_region_out_is_charged_as_it_is_submitted() {
+    let mut pair = Pair::new();
+    let flat = image_desc(
+        Format::Rgba8Unorm,
+        ImageDimension::D2,
+        [200, 140, 1],
+        (1, 1),
+    );
+    let images = pair.images(&flat).expect("made");
+    let part = (0, [0, 1], [0; 3], [200, 140, 1]);
+    let (regions, bytes) = spaced(&flat, Aspects::COLOR, &[part]);
+    let buffers = pair.buffers(&vec![0; bytes]);
+    let context = &pair.contexts[V3D];
+    let mut commands = context.command_buffer();
+    commands
+        .copy_image_to_buffer(&images[V3D].1, &buffers[V3D].1, &regions)
+        .expect("recorded");
+    let before = context.memory_used().total();
+    let fence = submit(context, &commands);
+    let queued = context.memory_used().total();
+    pair.rig.settle();
+    fence.wait(Duration64::ZERO).expect("copied");
+    assert_eq!(pair.rig.model.counts().frames, 1);
+    let kept = context.memory_used().total();
+    assert!(
+        before < kept && kept <= queued,
+        "{before}, {queued}, {kept}"
+    );
 }
 
 /// The V3D's own texel of `desc`'s first level at `[x, y]` of `layer`, read
@@ -788,7 +942,7 @@ fn a_move_that_never_ends_loses_its_own_context_alone() {
         matches!(
             record,
             Record::Probed {
-                work: Phase::Computing,
+                work: Some(Phase::Computing),
                 ..
             }
         )

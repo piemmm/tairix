@@ -691,9 +691,9 @@ impl SizeAction {
 ///
 /// Activation and size are typed states; movability and resizability are
 /// per-window capabilities the window manager derives from the client's
-/// declared support and from session/stacking/work-area policy. A control
-/// whose capability is absent renders disabled with a reason rather than
-/// vanishing (spec §11.17–§11.23).
+/// declared support and from session/stacking/work-area policy. A command the
+/// window does not support ([`supports`](Self::supports)) is not in its title
+/// band, whose title takes the room (spec §11.18).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -706,7 +706,7 @@ pub struct WindowFurnitureState {
     pub size: WindowSizeState,
     /// Whether the window may be moved by its title bar.
     pub movable: bool,
-    /// Whether the window may be resized (grabber/size-toggle enabled).
+    /// Whether the window may be resized, by its edges and its size toggle.
     pub resizable: bool,
     /// Whether its application supports closing it from its Close control.
     pub closes: bool,
@@ -747,6 +747,18 @@ impl WindowFurnitureState {
     #[must_use]
     pub const fn size_action(self) -> SizeAction {
         SizeAction::for_state(self.size)
+    }
+
+    /// Whether the window supports `kind`, so its title band may seat it. Any
+    /// window can be put to the back.
+    #[must_use]
+    pub const fn supports(self, kind: WindowControlKind) -> bool {
+        match kind {
+            WindowControlKind::PutToBack => true,
+            WindowControlKind::Close => self.closes,
+            WindowControlKind::Minimize => self.minimizes,
+            WindowControlKind::SizeToggle => self.resizable,
+        }
     }
 }
 

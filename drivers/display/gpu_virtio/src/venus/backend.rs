@@ -30,7 +30,7 @@ use tairix_abi::time::MonotonicClock;
 use tairix_abi::{DriverError, PAGE_SIZE};
 use tairix_collections::RangeMap;
 use tairix_gpu::{
-    BufferViewDesc, Commands, Counts, DescriptorType, Device, Direction, DrawCount, Error,
+    BufferViewDesc, Commands, Counts, Depth, DescriptorType, Device, Direction, DrawCount, Error,
     Features, Format, Hardware, ImageDesc, ImageViewDesc, Job, JobCommand, Keep, LayoutBinding,
     Loss, MemoryProperties, MemoryRequirements, PipelineStage, RenderStages, SampleType,
     SamplerDesc, SamplerType, SetResource, Spawn, Upkeep, INDEXED_DRAW_RECORD_BYTES,
@@ -1029,7 +1029,7 @@ pub(crate) fn device(
 ) -> Result<Device, DriverError> {
     let core = bring_up(desk, shared, threads)?;
     let info = core.statement.info.clone();
-    let engines = info.engines(ENGINE_DEPTH);
+    let engines = info.engines(Depth::of(ENGINE_DEPTH));
     Device::hardware(VenusDevice(core), info, &engines, clock)
 }
 

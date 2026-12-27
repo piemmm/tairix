@@ -55,42 +55,30 @@ fn a_transcode_is_an_opaque_decode_then_an_encode() {
             let mut through = [0u8; 64];
             assert_eq!(to.encode_run(&pixels, &mut through), 16);
             let mut straight = [0u8; 64];
-            assert_eq!(to.transcode_opaque_run(from, &bytes, &mut straight), 16);
+            assert_eq!(to.transcode_opaque_run(from, &bytes, &mut straight).0, 16);
             assert_eq!(straight, through, "{from:?} to {to:?}");
-            assert_eq!(to.transcode_opaque_run(from, &bytes[..9], &mut straight), 2);
+            let short = to.transcode_opaque_run(from, &bytes[..9], &mut straight);
+            assert_eq!(short.0, 2);
         }
     }
 }
 
-/// A judged transcode lays every pixel as it is — its alpha kept — in the
-/// order asked, and is passed only where every pixel it laid was opaque.
+/// A transcode says whether every pixel it read was opaque, wherever one that
+/// was not lies among them, and lays them all opaque either way.
 #[test]
-fn a_judged_transcode_lays_each_pixel_as_it_is_and_judges_its_alpha() {
-    let mut bytes: alloc::vec::Vec<u8> = (0..64u8)
-        .map(|at| at.wrapping_mul(37).wrapping_add(11))
-        .collect();
-    for pixel in bytes.as_chunks_mut::<4>().0 {
-        pixel[3] = 0xFF;
-    }
-    for from in [ChannelOrder::Rgba, ChannelOrder::Bgra] {
-        for to in [ChannelOrder::Rgba, ChannelOrder::Bgra] {
-            let mut opaque = [0u8; 64];
-            assert_eq!(to.transcode_opaque_run(from, &bytes, &mut opaque), 16);
-            let mut judged = [0u8; 64];
-            assert_eq!(
-                to.transcode_judged_run(from, &bytes, &mut judged),
-                (16, true)
-            );
-            assert_eq!(judged, opaque, "{from:?} to {to:?}");
-            let mut seen = bytes.clone();
-            seen[4 * 5 + 3] = 0xFE;
-            let (laid, passed) = to.transcode_judged_run(from, &seen, &mut judged);
-            assert_eq!((laid, passed), (16, false), "one pixel short of opaque");
-            assert_eq!(judged[4 * 5 + 3], 0xFE, "laid as it is");
-            assert_eq!(
-                to.transcode_judged_run(from, &bytes[..9], &mut judged),
-                (2, true)
-            );
+fn a_transcode_says_whether_what_it_read_was_opaque() {
+    for order in [ChannelOrder::Rgba, ChannelOrder::Bgra] {
+        for len in 0..20_usize {
+            for short in (0..len).map(Some).chain([None]) {
+                let bytes: alloc::vec::Vec<u8> = (0..len)
+                    .flat_map(|at| [1, 2, 3, if Some(at) == short { 0xFE } else { 0xFF }])
+                    .collect();
+                let mut laid = [0u8; 80];
+                let answer = order.transcode_opaque_run(ChannelOrder::Bgra, &bytes, &mut laid);
+                assert_eq!(answer, (len, short.is_none()), "{short:?} of {len}");
+                let alphas = laid[..4 * len].iter().skip(3).step_by(4);
+                assert!(alphas.eq(core::iter::repeat_n(&0xFF, len)));
+            }
         }
     }
 }

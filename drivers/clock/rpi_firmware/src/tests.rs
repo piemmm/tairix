@@ -6,8 +6,9 @@
 //! here; the live property channel is the on-metal acceptance item
 //! (`plans/CPUFREQ.md`, `plans/PI.md`).
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
+use tairix_abi::cpufreq::CpuFreqLimits;
 use tairix_abi::driver::clock::CLOCK_CONTROLLER_ENDPOINTS;
 use tairix_abi::driver::mailbox::{MailboxChannel, MAILBOX_PROPERTY_WORDS};
 use tairix_abi::hwlink::LinkRequest;
@@ -19,26 +20,39 @@ use tairix_clock::{ClockHardware, Policy, Record};
 use tairix_vcmailbox::mock::MockFirmware;
 use tairix_vcmailbox::{FirmwareClock, MailboxTransport};
 
-use super::{register, ArmClock, LinkedClocks, BIND_KEYS, RATE_INTERVAL_HZ};
+use super::{register, ArmClock, CoreClock, LinkedClocks, BIND_KEYS, RATE_INTERVAL_HZ};
 
 /// A channel backed by the mock firmware, adapting its `&mut self` transport
 /// onto the `&self` channel the driver uses — the same `RefCell` shape the
 /// production `vcmailbox` service uses for the same reason.
-struct MockChannel(RefCell<MockFirmware>);
+struct MockChannel {
+    firmware: RefCell<MockFirmware>,
+    /// The exchanges it has carried.
+    exchanges: Cell<usize>,
+}
 
 impl MockChannel {
     fn new(firmware: MockFirmware) -> Self {
-        Self(RefCell::new(firmware))
+        Self {
+            firmware: RefCell::new(firmware),
+            exchanges: Cell::new(0),
+        }
     }
 
     fn firmware(&self) -> MockFirmware {
-        *self.0.borrow()
+        *self.firmware.borrow()
+    }
+
+    /// The core clock behind it, held by nothing yet.
+    fn core(&self) -> CoreClock {
+        CoreClock::new(self).expect("the firmware reports its range")
     }
 }
 
 impl MailboxChannel for MockChannel {
     fn exchange(&self, message: &mut [u32; MAILBOX_PROPERTY_WORDS]) -> Result<(), DriverError> {
-        self.0
+        self.exchanges.set(self.exchanges.get() + 1);
+        self.firmware
             .borrow_mut()
             .exchange(message)
             .map_err(tairix_vcmailbox::MailboxError::as_driver_error)
@@ -277,9 +291,9 @@ fn link(clock: FirmwareClock, index: u8) -> LinkRequest {
 /// The endpoint over the linked clocks behind `channel`, the HDMI blocks
 /// holding their links to the two HDMI clocks and the display engine its
 /// link to the core clock.
-fn rig(channel: &MockChannel) -> Rig<LinkedClocks<'_, MockChannel>> {
+fn rig<'c>(channel: &'c MockChannel, core: &'c CoreClock) -> Rig<LinkedClocks<'c, MockChannel>> {
     Rig::new(
-        LinkedClocks::new(channel).expect("the firmware reports the ranges"),
+        LinkedClocks::new(channel, core).expect("the firmware reports the ranges"),
         endpoint(),
         &[
             (HDMI0, link(FirmwareClock::M2mc, 0)),
@@ -295,7 +309,8 @@ fn rig(channel: &MockChannel) -> Rig<LinkedClocks<'_, MockChannel>> {
 #[test]
 fn the_linked_clocks_are_floored_and_each_link_reaches_only_its_own() {
     let channel = MockChannel::new(MockFirmware::healthy());
-    let clocks = LinkedClocks::new(&channel).expect("ranges");
+    let core = channel.core();
+    let clocks = LinkedClocks::new(&channel, &core).expect("ranges");
     assert_eq!(clocks.served(&[FirmwareClock::Core.as_u32()]), Some(0));
     assert_eq!(clocks.served(&[FirmwareClock::M2mc.as_u32()]), Some(1));
     assert_eq!(clocks.served(&[FirmwareClock::PixelBvb.as_u32()]), Some(2));
@@ -310,7 +325,7 @@ fn the_linked_clocks_are_floored_and_each_link_reaches_only_its_own() {
     }
     assert!((0..clocks.count()).all(|at| clocks.policy(at) == Policy::Floor));
 
-    let mut rig = rig(&channel);
+    let mut rig = rig(&channel, &core);
     assert_eq!(
         rig.floor(HVS, link(FirmwareClock::Arm, 1), 0),
         Err(Errno::NotSupported),
@@ -324,8 +339,9 @@ fn the_linked_clocks_are_floored_and_each_link_reaches_only_its_own() {
 #[test]
 fn the_gpu_clock_is_held_at_its_floor_and_rests_where_it_was() {
     let channel = MockChannel::new(MockFirmware::healthy());
+    let core = channel.core();
     let mut rig = Rig::new(
-        LinkedClocks::new(&channel).expect("the firmware reports the ranges"),
+        LinkedClocks::new(&channel, &core).expect("the firmware reports the ranges"),
         endpoint(),
         &[(GPU, link(FirmwareClock::V3d, 0))],
     );
@@ -340,7 +356,8 @@ fn the_gpu_clock_is_held_at_its_floor_and_rests_where_it_was() {
 fn the_hdmi_state_machine_clock_runs_at_the_highest_floor_and_rests_at_its_least() {
     // A board booted with no monitor leaves the clock unset.
     let channel = MockChannel::new(MockFirmware::healthy());
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     let m2mc = link(FirmwareClock::M2mc, 0);
     assert_eq!(rig.floor(HDMI0, m2mc, 150_000_000), Ok(150_000_000));
     assert_eq!(rig.floor(HDMI1, m2mc, 120_000_000), Ok(150_000_000));
@@ -367,7 +384,8 @@ fn the_state_machine_clock_never_falls_below_what_its_blocks_need() {
     let mut firmware = MockFirmware::healthy();
     firmware.m2mc = tairix_vcmailbox::mock::MockClock::new(0, 0, 600_000_000, 1_000_000);
     let channel = MockChannel::new(firmware);
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     let m2mc = link(FirmwareClock::M2mc, 0);
     assert_eq!(rig.floor(HDMI0, m2mc, 25_000_000), Ok(120_000_000));
     assert_eq!(rig.release(HDMI0, m2mc), Ok(()));
@@ -385,7 +403,8 @@ fn a_clock_with_no_rate_to_return_to_is_left_running() {
     let mut firmware = MockFirmware::healthy();
     firmware.pixel_bvb = tairix_vcmailbox::mock::MockClock::new(0, 0, 300_000_000, 1_000_000);
     let channel = MockChannel::new(firmware);
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     let bvb = link(FirmwareClock::PixelBvb, 1);
     assert_eq!(rig.floor(HDMI0, bvb, 75_000_000), Ok(75_000_000));
     assert_eq!(rig.release(HDMI0, bvb), Ok(()));
@@ -402,7 +421,8 @@ fn a_clock_with_no_rate_to_return_to_is_left_running() {
 #[test]
 fn a_linked_clock_is_described_with_the_ceiling_the_firmware_reports() {
     let channel = MockChannel::new(MockFirmware::healthy());
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     let state = rig
         .describe(HVS, link(FirmwareClock::Core, 0))
         .expect("described");
@@ -412,7 +432,8 @@ fn a_linked_clock_is_described_with_the_ceiling_the_firmware_reports() {
 #[test]
 fn the_core_clock_returns_to_the_firmware_s_rate_with_its_last_holder() {
     let channel = MockChannel::new(MockFirmware::healthy());
-    let mut rig = rig(&channel);
+    let clock = channel.core();
+    let mut rig = rig(&channel, &clock);
     let core = link(FirmwareClock::Core, 0);
     assert_eq!(
         rig.floor(HVS, core, 100_000_000),
@@ -433,7 +454,8 @@ fn a_floor_the_firmware_cannot_make_is_refused_and_a_rounded_rate_reported() {
     let mut firmware = MockFirmware::healthy();
     firmware.pixel_bvb.grain_hz = 75_000_000;
     let channel = MockChannel::new(firmware);
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     let bvb = link(FirmwareClock::PixelBvb, 1);
     assert_eq!(rig.floor(HDMI0, bvb, 300_000_001), Err(Errno::OutOfRange));
     assert_eq!(
@@ -448,7 +470,8 @@ fn a_clock_the_firmware_does_not_know_is_not_served() {
     let mut firmware = MockFirmware::healthy();
     firmware.pixel_bvb = tairix_vcmailbox::mock::MockClock::new(0, 0, 0, 1);
     let channel = MockChannel::new(firmware);
-    let mut rig = rig(&channel);
+    let core = channel.core();
+    let mut rig = rig(&channel, &core);
     assert_eq!(
         rig.floor(HDMI0, link(FirmwareClock::PixelBvb, 1), 75_000_000),
         Err(Errno::NotSupported)
@@ -462,6 +485,110 @@ fn a_clock_the_firmware_does_not_know_is_not_served() {
 
 #[test]
 fn a_firmware_that_cannot_be_asked_serves_no_linked_clock() {
-    assert!(LinkedClocks::new(&DeadChannel).is_err());
-    assert!(LinkedClocks::new(&SilentChannel).is_err());
+    let core = MockChannel::new(MockFirmware::healthy()).core();
+    assert!(LinkedClocks::new(&DeadChannel, &core).is_err());
+    assert!(LinkedClocks::new(&SilentChannel, &core).is_err());
+    assert!(CoreClock::new(&DeadChannel).is_err());
+    assert!(CoreClock::new(&SilentChannel).is_err());
+}
+
+/// The rates the CPUs run at in these tests, and the core clock's own.
+const ARM_LEAST: u64 = 600_000_000;
+const ARM_MOST: u64 = 1_500_000_000;
+const CORE_LEAST: u32 = 250_000_000;
+const CORE_MOST: u32 = 550_000_000;
+
+fn arm_limits() -> CpuFreqLimits {
+    CpuFreqLimits::new(ARM_LEAST, ARM_MOST, RATE_INTERVAL_HZ).expect("a range")
+}
+
+/// The CPUs' way to memory runs at the core clock, so it is at its most at any
+/// rate of theirs above their least, and at its least with them; and only a
+/// change between the two asks anything of the firmware.
+#[test]
+fn the_core_clock_follows_the_cpus() {
+    let channel = MockChannel::new(MockFirmware::healthy());
+    let core = channel.core();
+    let limits = arm_limits();
+    for (target_hz, expected_hz, exchanges) in [
+        // The rate it ran at is asked before it is first changed.
+        (ARM_LEAST, CORE_LEAST, 2),
+        (ARM_LEAST + RATE_INTERVAL_HZ, CORE_MOST, 1),
+        (ARM_MOST, CORE_MOST, 0),
+        (ARM_LEAST + 2 * RATE_INTERVAL_HZ, CORE_MOST, 0),
+        (ARM_LEAST, CORE_LEAST, 1),
+        (ARM_LEAST, CORE_LEAST, 0),
+    ] {
+        let before = channel.exchanges.get();
+        assert_eq!(core.follow(&channel, &limits, target_hz), Ok(()));
+        assert_eq!(channel.firmware().core.hz, expected_hz, "at {target_hz}");
+        assert_eq!(
+            channel.exchanges.get() - before,
+            exchanges,
+            "at {target_hz}"
+        );
+    }
+    let one_rate = CpuFreqLimits::new(ARM_LEAST, ARM_LEAST, 1).expect("a range");
+    assert_eq!(core.follow(&channel, &one_rate, ARM_LEAST), Ok(()));
+    assert_eq!(channel.firmware().core.hz, CORE_MOST, "their most, too");
+}
+
+/// The core clock runs at the higher of its links' floor and what the CPUs hold
+/// it at, whichever comes or goes first.
+#[test]
+fn the_core_clock_runs_at_the_higher_of_its_links_floor_and_the_cpus() {
+    let channel = MockChannel::new(MockFirmware::healthy());
+    let clock = channel.core();
+    let limits = arm_limits();
+    let mut rig = rig(&channel, &clock);
+    let core = link(FirmwareClock::Core, 0);
+    let hz = || u64::from(channel.firmware().core.hz);
+    let cpus = |target_hz| {
+        clock
+            .follow(&channel, &limits, target_hz)
+            .expect("followed");
+    };
+    assert_eq!(rig.floor(HVS, core, 300_000_000), Ok(300_000_000));
+    cpus(ARM_LEAST);
+    assert_eq!(hz(), 300_000_000, "what the screen takes");
+    cpus(ARM_MOST);
+    assert_eq!(hz(), CORE_MOST.into());
+    assert_eq!(
+        rig.floor(HVS, core, 400_000_000),
+        Ok(CORE_MOST.into()),
+        "a floor beneath it leaves it where the CPUs hold it"
+    );
+    cpus(ARM_LEAST);
+    assert_eq!(hz(), 400_000_000, "no lower than the screen's");
+    assert_eq!(rig.release(HVS, core), Ok(()));
+    assert_eq!(hz(), CORE_LEAST.into(), "nothing needs more");
+    assert_eq!(rig.floor(HVS, core, 300_000_000), Ok(300_000_000));
+    cpus(ARM_MOST);
+    assert_eq!(rig.release(HVS, core), Ok(()));
+    assert_eq!(hz(), CORE_MOST.into(), "the CPUs still hold it");
+}
+
+/// A core clock the firmware will not change stays as it was held, and is asked
+/// again with the next target; one it does not know is asked nothing.
+#[test]
+fn a_core_clock_that_does_not_follow_is_asked_again() {
+    let channel = MockChannel::new(MockFirmware::healthy());
+    let core = channel.core();
+    let limits = arm_limits();
+    assert_eq!(core.follow(&channel, &limits, ARM_LEAST), Ok(()));
+    assert_eq!(
+        core.follow(&DeadChannel, &limits, ARM_MOST),
+        Err(DriverError::DeviceFault)
+    );
+    assert_eq!(channel.firmware().core.hz, CORE_LEAST);
+    assert_eq!(core.follow(&channel, &limits, ARM_MOST), Ok(()));
+    assert_eq!(channel.firmware().core.hz, CORE_MOST);
+
+    let mut firmware = MockFirmware::healthy();
+    firmware.core = tairix_vcmailbox::mock::MockClock::new(0, 0, 0, 1);
+    let channel = MockChannel::new(firmware);
+    let core = channel.core();
+    let before = channel.exchanges.get();
+    assert_eq!(core.follow(&channel, &limits, ARM_MOST), Ok(()));
+    assert_eq!(channel.exchanges.get(), before);
 }

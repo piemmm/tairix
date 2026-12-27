@@ -3,7 +3,8 @@
 
 use alloc::sync::{Arc, Weak};
 use core::fmt;
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::DriverError;
@@ -20,11 +21,12 @@ use crate::format::Format;
 use crate::image::{
     BufferImageCopy, BufferViewDesc, ClearValue, ImageCopy, ImageDesc, ImageRange, ImageViewDesc,
 };
-use crate::info::DeviceInfo;
-use crate::memory::{Charge, Upkeep};
+use crate::info::{Depth, DeviceInfo};
+use crate::memory::{Charge, Held, Upkeep};
 use crate::model::{Dispatch, Model};
 use crate::pass::{
     Counted, DepthTarget, DrawCounts, DrawWork, IndexFormat, Load, Rect, Source, Target, Viewport,
+    Written,
 };
 use crate::pipeline::StagePlan;
 use crate::render::{
@@ -225,7 +227,9 @@ pub trait Hardware: Send + Sync + Sized + 'static {
 
     /// Start `job`, answering it with [`Job::finish`] once the device has
     /// run it. Called without the model's lock, from whatever made the job
-    /// ready — another job's [`Job::finish`] among them — and never waits.
+    /// ready — another job's [`Job::finish`] among them — and never waits. A
+    /// queue's jobs are started in the order they were submitted, each once this
+    /// has returned for the one before it or that one has been answered.
     fn run(&self, job: Job<Self>);
 
     /// The bytes running `commands` in `context` makes beyond what they hold
@@ -243,8 +247,8 @@ pub trait Hardware: Send + Sync + Sized + 'static {
 
 impl Device {
     /// A device a driver serves through `hardware`, as `info` describes it,
-    /// family `i` running `depths[i]` jobs at once, its deadlines read from
-    /// `clock`.
+    /// family `i` handed as many jobs at once as `depths[i]` says, its deadlines
+    /// read from `clock`.
     ///
     /// # Errors
     ///
@@ -254,7 +258,7 @@ impl Device {
     pub fn hardware<H: Hardware>(
         hardware: H,
         info: DeviceInfo,
-        depths: &[usize],
+        depths: &[Depth],
         clock: Arc<dyn MonotonicClock + Send + Sync>,
     ) -> Result<Self, DriverError> {
         let held = |refused| match refused {
@@ -430,19 +434,23 @@ impl<H: Hardware> Backend for Driven<H> {
         H::run_bytes(context, Commands { ops })
     }
 
-    /// Each ready job is taken under the lock and started without it.
+    /// Each ready job is taken under the lock and started without it, the next
+    /// of its queue once it has been.
     fn drive(shared: &Shared<Self>, mut model: FairGuard<'_, Model<Self>>) {
         let device = shared.backend.device.lock().clone();
         let now = || shared.clock.now_ns();
         let (mut next, ()) = model.dispatch(&now);
         drop(model);
         while let Some(dispatch) = next {
+            let (job, queue) = (dispatch.job, dispatch.queue);
             shared.backend.hardware.run(Job {
                 device: device.clone(),
                 dispatch,
-                answered: false,
+                answered: AtomicBool::new(false),
             });
-            (next, ()) = shared.model.lock().dispatch(&now);
+            let mut model = shared.model.lock();
+            model.started(job, queue);
+            (next, ()) = model.dispatch(&now);
         }
     }
 }
@@ -453,7 +461,7 @@ impl<H: Hardware> Backend for Driven<H> {
 pub struct Job<H: Hardware> {
     device: Weak<Shared<Driven<H>>>,
     dispatch: Dispatch<Driven<H>>,
-    answered: bool,
+    answered: AtomicBool,
 }
 
 impl<H: Hardware> Job<H> {
@@ -478,26 +486,77 @@ impl<H: Hardware> Job<H> {
         }
     }
 
-    /// The charge for `bytes` of memory the device keeps for its context past
+    /// The charge for `bytes` of memory the device is to keep for its context past
     /// it: taken out of what running it was charged, as far as that goes, then
     /// of the context's limit and the device's working heap.
     ///
     /// # Errors
     ///
     /// [`Error::OverLimit`] or [`Error::HeapFull`] where the limit or the heap
-    /// would be passed, and [`Error::Destroyed`] once the device is gone.
-    pub fn keep(&self, bytes: u64) -> Result<Upkeep, Error> {
-        let mut kept = self.dispatch.ops.run.lock().split(bytes);
-        let rest = bytes - kept.bytes();
-        if rest > 0 {
-            let shared = self.device.upgrade().ok_or(Error::Destroyed)?;
-            let more = {
-                let _device = shared.model.lock();
-                kept.alike(rest)?
-            };
-            kept.absorb(more)?;
+    /// would be passed, and [`Error::Destroyed`] once the device is gone: what
+    /// running it was charged is then left whole.
+    pub fn keep(&self, bytes: u64) -> Result<Reserved<'_>, Error> {
+        self.reserve(bytes, false)
+    }
+
+    /// [`Self::keep`] for memory that running it was not charged for: taken of the
+    /// limit and the heap as far as they have room, then of what running it was
+    /// charged, so that is left for what it was charged for.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::keep`].
+    pub fn keep_beyond(&self, bytes: u64) -> Result<Reserved<'_>, Error> {
+        self.reserve(bytes, true)
+    }
+
+    /// `bytes` of what running it was charged, and of its limit and the heap past
+    /// that: as few of theirs as will do, or as many where they go `first`.
+    fn reserve(&self, bytes: u64, first: bool) -> Result<Reserved<'_>, Error> {
+        let mut run = self.dispatch.ops.run.lock();
+        let least = bytes.saturating_sub(run.bytes());
+        let most = if first { bytes } else { least };
+        let past = if most > 0 {
+            Some(self.limited(&run, (least..=most, Held::Host))?)
+        } else {
+            None
+        };
+        let rest = bytes - past.as_ref().map_or(0, Charge::bytes);
+        Ok(Reserved {
+            own: run.split(rest),
+            run: &self.dispatch.ops.run,
+            past,
+        })
+    }
+
+    /// The charge for `bytes` of memory the device keeps for its context that its
+    /// work can do without: of the context's limit and the device's working heap
+    /// as they stand, what running it was charged left for what it cannot do
+    /// without. Nothing is refused later for want of its room, so once it is
+    /// [`Upkeep::over`] the device lets that memory go.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::keep`].
+    pub fn spare(&self, bytes: u64) -> Result<Upkeep, Error> {
+        if bytes == 0 {
+            return Ok(Upkeep::default());
         }
+        let none = self.dispatch.ops.run.lock().split(0);
+        let kept = self.limited(&none, (bytes..=bytes, Held::Spare))?;
         Ok(Upkeep::of([Some(kept), None]))
+    }
+
+    /// As much of `bytes` more as there is room for, for `held` of what `charge` is
+    /// of.
+    fn limited(
+        &self,
+        charge: &Charge,
+        (bytes, held): (RangeInclusive<u64>, Held),
+    ) -> Result<Charge, Error> {
+        let shared = self.device.upgrade().ok_or(Error::Destroyed)?;
+        let _device = shared.model.lock();
+        charge.more(bytes, held)
     }
 
     /// Run `settle` where its context has no other work queued or running,
@@ -519,15 +578,21 @@ impl<H: Hardware> Job<H> {
 
     /// Answer it: run to its end, or ended losing its context for a loss.
     /// The work it readies may start from within this call.
-    pub fn finish(mut self, outcome: Result<(), Loss>) {
+    pub fn finish(self, outcome: Result<(), Loss>) {
         self.answer(outcome);
     }
 
-    /// Answer it as [`Self::finish`] does, before the device has stopped it:
-    /// what its commands reach is held until it is dropped. Only its first
-    /// answer counts.
-    pub fn answer(&mut self, outcome: Result<(), Loss>) {
-        if core::mem::replace(&mut self.answered, true) {
+    /// Whether it has been answered.
+    #[must_use]
+    pub fn answered(&self) -> bool {
+        self.answered.load(Ordering::Acquire)
+    }
+
+    /// Answer it as [`Self::finish`] does, before the device has stopped it or
+    /// its engine let it go: what its commands reach is held until it is
+    /// dropped. Only its first answer counts.
+    pub fn answer(&self, outcome: Result<(), Loss>) {
+        if self.answered.swap(true, Ordering::AcqRel) {
             return;
         }
         let Some(shared) = self.device.upgrade() else {
@@ -565,6 +630,40 @@ impl<H: Hardware> fmt::Debug for Job<H> {
     }
 }
 
+/// What [`Job::keep`] charged for memory still to be made. Let go unpaid, as where
+/// it is not made after all, each part goes back where it was taken from.
+#[must_use]
+pub struct Reserved<'j> {
+    /// What running the job was charged, and what of it this is.
+    run: &'j Mutex<Charge>,
+    own: Charge,
+    /// What the context's limit was charged past that.
+    past: Option<Charge>,
+}
+
+impl Reserved<'_> {
+    /// The bytes it is for.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let past = self.past.as_ref().map_or(0, Charge::bytes);
+        self.own.bytes().saturating_add(past)
+    }
+
+    /// What pays for the memory, now it is made.
+    #[must_use]
+    pub fn pay(mut self) -> Upkeep {
+        Upkeep::of([Some(self.own.split(u64::MAX)), self.past.take()])
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let own = self.own.split(u64::MAX);
+        // Its own again, of the budgets and the use it was split from.
+        let _ = self.run.lock().absorb(own);
+    }
+}
+
 /// The commands of a job, in order.
 pub struct Commands<'a, H: Hardware> {
     ops: &'a [Op<Driven<H>>],
@@ -589,6 +688,41 @@ impl<'a, H: Hardware> Commands<'a, H> {
     #[must_use]
     pub fn get(&self, index: usize) -> Option<JobCommand<'a, H>> {
         self.ops.get(index).map(command)
+    }
+
+    /// Whether the vertices of the draws `shaded` of the pass at `index` may be
+    /// shaded, their indices and records read among it, while the draws `drawn`
+    /// of the pass at `before` of `earlier` — commands run before these, or
+    /// these themselves — are still being drawn, or while the copy out of an image
+    /// there still runs. They may where shading them writes nothing and nothing
+    /// they read is anything that writes; and a copy out of an image at `index`,
+    /// which shades nothing, always may. Commands between the two are the
+    /// backend's to have ended; an index that names neither may not.
+    #[must_use]
+    pub fn shades_beside(
+        &self,
+        (index, shaded): (usize, Range<usize>),
+        (earlier, before, drawn): (Commands<'_, H>, usize, Range<usize>),
+    ) -> bool {
+        let written = match earlier.ops.get(before) {
+            Some(Op::Pass(before)) => before.written(drawn),
+            Some(Op::BufferImage {
+                buffer,
+                direction: Direction::ToBuffer,
+                ..
+            }) => Some(Written::copy_into(buffer)),
+            _ => return false,
+        };
+        match self.ops.get(index) {
+            Some(Op::Pass(later)) => {
+                written.is_some_and(|written| later.shades_beside(shaded, &written))
+            }
+            Some(Op::BufferImage {
+                direction: Direction::ToBuffer,
+                ..
+            }) => true,
+            _ => false,
+        }
     }
 }
 

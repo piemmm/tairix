@@ -369,6 +369,8 @@ impl FixedFunction {
 #[derive(Debug)]
 pub(crate) struct Rendered<B: Backend> {
     pub(crate) fixed: FixedFunction,
+    /// Whether its vertex stage may write memory, and its fragment stage.
+    pub(crate) writes: [bool; 2],
     pub(crate) form: B::Render,
 }
 
@@ -698,6 +700,10 @@ impl<B: Backend> Shared<B> {
         let prepared = self.backend.render(&device, info, &plan, |bytes| {
             self.model.lock().host_charge(context, bytes)
         })?;
+        let writes = [
+            writes_memory(plan.vertex.entry),
+            (plan.fragment.as_ref()).is_some_and(|stage| writes_memory(stage.entry)),
+        ];
         drop(plan);
         let fixed = FixedFunction::of(&request.state)?;
         let held = [
@@ -709,6 +715,7 @@ impl<B: Backend> Shared<B> {
         .fold(0, u64::saturating_add);
         let stages = Rendered {
             fixed,
+            writes,
             form: prepared.form,
         };
         self.file_pipeline(context, renders, (stages, layout), (prepared.need, held))

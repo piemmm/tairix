@@ -538,7 +538,7 @@ impl Round {
     /// steps.
     fn settle(&mut self, fences: &[&Fence]) {
         for _ in 0..STEPS {
-            self.engine.step();
+            while self.engine.step() {}
             let raised = self.engine.serves_interrupt() && self.model.raised();
             let answered = fences.iter().all(|fence| fence.is_signalled() != Ok(false));
             if answered && !self.engine.busy() && !raised {
@@ -628,7 +628,7 @@ impl Round {
     fn batch(&mut self, rng: &mut Prng, seen: &mut Seen) {
         if rng.below(4) == 0 {
             self.model.advance(REST_AFTER_NS);
-            self.engine.step();
+            while self.engine.step() {}
         }
         if rng.below(10) == 0 {
             self.forced(rng.below(FORCED_PATHS), rng, seen);
@@ -747,7 +747,7 @@ impl Round {
         let fence = self
             .exchange(at, &Self::poke(rng), seen)
             .expect("a fill within its buffer is admitted");
-        self.engine.step();
+        while self.engine.step() {}
         assert!(self.engine.busy(), "the job runs on");
         let past = DEADLINE.saturating_total_nanos() + 1;
         let now = self.clock.0.fetch_add(past, Ordering::SeqCst) + past;

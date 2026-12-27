@@ -14,7 +14,7 @@ use tairix_display::{stale_frames, winframe, SERIAL};
 use tairix_geometry::{Rect, Region, StaleFrames};
 use tairix_raster::{Color, Surface};
 
-use super::{draw_frame, draw_view, frame_shape, region_bytes};
+use super::{draw_frame, draw_view, frame_shape, region_bytes, FRAME_COUNT};
 
 const MODE: DisplayMode = DisplayMode {
     width_px: 12,
@@ -23,7 +23,7 @@ const MODE: DisplayMode = DisplayMode {
     format: DisplayFormat::Bgra8888,
 };
 
-const FRAMES: usize = 2;
+const FRAMES: usize = FRAME_COUNT as usize;
 
 /// The bytes one frame holds when it shows all of `surface`.
 fn whole(surface: &Surface) -> Vec<u8> {
@@ -49,8 +49,8 @@ fn frame(pixels: &[u8], index: usize) -> &[u8] {
 }
 
 #[test]
-fn alternate_frames_each_hold_the_whole_picture_once_drawn() {
-    let mut pixels = vec![0xEEu8; region_bytes(&MODE, 2).expect("a region")];
+fn frames_drawn_in_turn_each_hold_the_whole_picture_once_drawn() {
+    let mut pixels = vec![0xEEu8; region_bytes(&MODE, FRAME_COUNT).expect("a region")];
     let mut surface = Surface::new(MODE.width_px, MODE.height_px).expect("a surface");
     let mut stale = stale_frames(FRAMES, &MODE);
     let mut changed = Region::new();
@@ -93,7 +93,7 @@ fn alternate_frames_each_hold_the_whole_picture_once_drawn() {
 
 #[test]
 fn a_frame_past_the_region_is_refused_and_nothing_is_written() {
-    let mut pixels = vec![0u8; region_bytes(&MODE, 2).expect("a region")];
+    let mut pixels = vec![0u8; region_bytes(&MODE, FRAME_COUNT).expect("a region")];
     let surface = Surface::new(MODE.width_px, MODE.height_px).expect("a surface");
     let mut stale = stale_frames(FRAMES, &MODE);
     let mut changed = Region::new();
@@ -113,7 +113,7 @@ fn a_frame_past_the_region_is_refused_and_nothing_is_written() {
 
 #[test]
 fn a_refused_draw_leaves_the_frame_owing_everything_it_lacked() {
-    let mut pixels = vec![0u8; region_bytes(&MODE, 2).expect("a region")];
+    let mut pixels = vec![0u8; region_bytes(&MODE, FRAME_COUNT).expect("a region")];
     let mut stale = stale_frames(FRAMES, &MODE);
     let mut changed = Region::new();
     let small = Surface::new(MODE.width_px - 1, MODE.height_px).expect("a smaller surface");

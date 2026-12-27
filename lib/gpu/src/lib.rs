@@ -123,10 +123,12 @@ pub use device::{
     ContextDesc, Device, Export, Fence, Queue, Submission, Timeline,
 };
 pub use error::{Error, Loss, SubmitError};
+pub use fair::{Fair, FairGuard};
 pub use format::{Aspects, Format, FormatFeatures};
 pub use hardware::{
     BufferRange, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job, JobCommand, Keep,
-    PassDepthStencil, PassTarget, PipelineStage, RenderStages, SetResource, Sets, Sources, Targets,
+    PassDepthStencil, PassTarget, PipelineStage, RenderStages, Reserved, SetResource, Sets,
+    Sources, Targets,
 };
 pub use image::{
     level_extent, BufferImageCopy, BufferViewDesc, ClearValue, Extent3d, ImageCopy, ImageDesc,
@@ -134,7 +136,7 @@ pub use image::{
     ViewDimension, MAX_BYTES_PER_ROW,
 };
 pub use info::{
-    BufferUsage, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap,
+    BufferUsage, Depth, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap,
     MemoryProperties, MemoryType, QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER,
     MAX_CAPABILITIES, MAX_FILTER_PRECISION_BITS, MAX_GRANULARITY_LOG2, MAX_MEMORY_HEAPS,
     MAX_MEMORY_TYPES, MAX_QUEUES_PER_FAMILY, MAX_QUEUE_FAMILIES, MAX_SUBGROUP_SIZE,

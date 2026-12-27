@@ -59,13 +59,17 @@ pub(crate) fn placed_view(side: u32) -> V3dView {
     view_of(&cube_array(side))
 }
 
-/// A view of the first level and layer of an image of `desc`, placed in memory
-/// gone since.
-pub(crate) fn view_of(desc: &ImageDesc) -> V3dView {
+/// An image of `desc`, placed in memory gone since.
+pub(crate) fn placed(desc: &ImageDesc) -> Arc<V3dImage> {
     let (backend, context) = backend();
     let (image, requirements) = backend.image(&context, desc).expect("an image");
     let memory = filled(&backend, &context, requirements.size, 0);
     backend.place(&image, &memory, 0).expect("placed");
+    image
+}
+
+/// A view of the first level and layer of an image of `desc`, [`placed`].
+pub(crate) fn view_of(desc: &ImageDesc) -> V3dView {
     let view = ImageViewDesc {
         format: desc.format,
         dimension: ViewDimension::D2,
@@ -77,7 +81,7 @@ pub(crate) fn view_of(desc: &ImageDesc) -> V3dView {
             layers: 1,
         },
     };
-    backend.view(&image, desc, &view).expect("a view")
+    V3dView::new(&placed(desc), desc, &view).expect("a view")
 }
 
 /// An image is laid out as the TMU derives it, and placing it zeroes the

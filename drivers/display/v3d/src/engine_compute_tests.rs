@@ -334,7 +334,7 @@ fn a_reset_stopping_a_compute_job_reports_it_computing_from_its_start() {
         matches!(
             record,
             Record::Probed {
-                work: Phase::Computing,
+                work: Some(Phase::Computing),
                 ..
             }
         )
@@ -427,7 +427,7 @@ fn a_pipeline_refused_its_memory_gives_its_charge_back_at_once() {
     let mut commands = context.command_buffer();
     commands.fill_buffer(&buffer, 0, 4096, 7).expect("recorded");
     let fence = submit(&context, &commands);
-    rig.engine.step();
+    rig.step();
     assert!(rig.engine.busy(), "the fill runs");
     let before = context.memory_used().total();
     rig.model.set(Knobs {

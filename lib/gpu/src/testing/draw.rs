@@ -51,6 +51,20 @@ pub struct ScenePass<'a> {
     pub resolves: bool,
     /// Its draws.
     pub draws: Vec<SceneDraw<'a>>,
+    /// What is copied out of the colour targets once they are drawn.
+    pub copied: &'a [Copied],
+}
+
+/// A colour target of a [`Scene`]'s copied out, its texels tightly packed from
+/// its top row, into the buffer a draw no later was given.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Copied {
+    /// The target.
+    pub target: usize,
+    /// The draw, by its place among all its scene's.
+    pub draw: usize,
+    /// The binding of that draw given the buffer.
+    pub given: usize,
 }
 
 /// A draw of a [`ScenePass`]: its stages' modules, whose first entry points
@@ -65,6 +79,9 @@ pub struct SceneDraw<'a> {
     pub push: &'a [u32],
     /// The descriptors each binding of both stages' set 0 holds.
     pub given: &'a [Vec<Given>],
+    /// The bindings of those that hold a buffer an earlier draw was given in
+    /// place of any of their own.
+    pub shares: &'a [Shares],
     /// Each vertex buffer, and the bytes it holds and no more.
     pub buffers: &'a [(VertexBuffer<'a>, &'a [u8])],
     /// The indices' format, and the bytes they hold.
@@ -91,6 +108,17 @@ pub struct SceneDraw<'a> {
     pub stencil_reference: u8,
     /// What its blend factors read.
     pub blend_constant: [f32; 4],
+}
+
+/// A binding of a [`SceneDraw`]'s holding the buffer an earlier one was given.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Shares {
+    /// The binding.
+    pub binding: usize,
+    /// The earlier draw, by its place among all its scene's.
+    pub draw: usize,
+    /// The binding of that draw given the buffer.
+    pub given: usize,
 }
 
 /// The vertices and instances a [`SceneDraw`] makes.
@@ -232,6 +260,25 @@ impl Target {
         })
     }
 
+    /// All of its plane `aspect`, tightly packed from a buffer's start, its texels
+    /// `texel` bytes each.
+    fn packed(&self, (aspect, texel): (Aspects, u32)) -> BufferImageCopy {
+        let extent = self.image.desc().extent;
+        BufferImageCopy {
+            buffer_offset: 0,
+            bytes_per_row: extent.width * texel,
+            rows_per_image: extent.height,
+            image: ImageSubresource {
+                aspect,
+                level: 0,
+                base_layer: 0,
+                layers: 1,
+            },
+            origin: Origin3d::default(),
+            extent,
+        }
+    }
+
     /// A copy of its plane `aspect` out recorded in `commands`: where its
     /// texels land, or none for a plane no buffer holds.
     fn read_back(
@@ -247,27 +294,11 @@ impl Target {
         let Some(texel) = desc.format.copy_bytes(aspect) else {
             return Ok(None);
         };
-        let row = desc.extent.width * texel;
-        let size = usize::try_from(u64::from(row) * u64::from(desc.extent.height))
+        let packed = self.packed((aspect, texel));
+        let size = usize::try_from(u64::from(packed.bytes_per_row) * u64::from(desc.extent.height))
             .map_err(|_| Error::TooLarge)?;
         let (memory, buffer) = filled(context, &vec![0; size.next_multiple_of(4)])?;
-        commands.copy_image_to_buffer(
-            &self.image,
-            &buffer,
-            &[BufferImageCopy {
-                buffer_offset: 0,
-                bytes_per_row: row,
-                rows_per_image: desc.extent.height,
-                image: ImageSubresource {
-                    aspect,
-                    level: 0,
-                    base_layer: 0,
-                    layers: 1,
-                },
-                origin: Origin3d::default(),
-                extent: desc.extent,
-            }],
-        )?;
+        commands.copy_image_to_buffer(&self.image, &buffer, &[packed])?;
         Ok(Some(Landed {
             memory,
             _buffer: buffer,
@@ -292,7 +323,8 @@ struct MadeDraw<'a> {
 }
 
 impl<'a> MadeDraw<'a> {
-    fn new(context: &Context, draw: SceneDraw<'a>) -> Result<Self, Error> {
+    /// `draw` made in `context`, those made `before` it holding what it shares.
+    fn new(context: &Context, draw: SceneDraw<'a>, before: &[Self]) -> Result<Self, Error> {
         let push = words_bytes(draw.push);
         let vertex = entry(&draw.vertex)?;
         let vertex_name = String::from(vertex.name());
@@ -305,7 +337,13 @@ impl<'a> MadeDraw<'a> {
             }
             None => String::new(),
         };
-        let bindings = Bindings::new(context, &uses, draw.given, push.len())?;
+        let shared = |shares: &Shares| {
+            let given = before.get(shares.draw)?.bindings.shared(shares.given)?;
+            Some((shares.binding, given))
+        };
+        let shared: Option<Vec<_>> = draw.shares.iter().map(shared).collect();
+        let shared = shared.ok_or(Error::Malformed)?;
+        let bindings = Bindings::new(context, &uses, (draw.given, &shared), push.len())?;
         let vertex = context.create_shader_module(draw.vertex)?;
         let fragment = draw
             .fragment
@@ -417,13 +455,15 @@ impl<'a> MadeDraw<'a> {
     }
 }
 
-/// A scene [`Scene::draw`] submitted: the fence it signals, and where what it
-/// leaves lands.
+/// A scene [`Scene::draw`] submitted: the fence it signals, where what it leaves
+/// lands, and the images it is drawn into, held as an application holds its own,
+/// so none of its memory goes as its work ends.
 pub struct Drawn<'a> {
     fence: Fence,
     colour: Vec<Option<Landed>>,
     planes: [Option<Landed>; 2],
     draws: Vec<MadeDraw<'a>>,
+    _targets: Vec<Target>,
 }
 
 impl Drawn<'_> {
@@ -431,6 +471,18 @@ impl Drawn<'_> {
     #[must_use]
     pub const fn fence(&self) -> &Fence {
         &self.fence
+    }
+
+    /// Write `records` over those draw `at` counts its vertices by, as its program
+    /// may whatever has been done with them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] for a draw of none, and the write's refusal.
+    pub fn rewrite(&self, at: usize, records: &[u32]) -> Result<(), Error> {
+        let draw = self.draws.get(at).ok_or(Error::Malformed)?;
+        let (memory, _) = draw.records.as_ref().ok_or(Error::Malformed)?;
+        memory.write(0, &words_bytes(records))
     }
 
     /// What it left.
@@ -494,7 +546,7 @@ impl<'a> Scene<'a> {
                 .collect();
             let first = draws.len();
             for draw in pass.draws {
-                let draw = MadeDraw::new(context, draw)?;
+                let draw = MadeDraw::new(context, draw, &draws)?;
                 draw.bindings.upload(&mut commands)?;
                 draws.push(draw);
             }
@@ -514,6 +566,16 @@ impl<'a> Scene<'a> {
             for draw in made {
                 draw.bindings.download(&mut commands)?;
             }
+            for copied in pass.copied {
+                let (target, _) = colour.get(copied.target).ok_or(Error::Malformed)?;
+                let into = draws
+                    .get(copied.draw)
+                    .and_then(|draw| draw.bindings.buffer(copied.given));
+                let texel = target.image.desc().format.copy_bytes(Aspects::COLOR);
+                let packed = target.packed((Aspects::COLOR, texel.ok_or(Error::Malformed)?));
+                let into = into.ok_or(Error::Malformed)?;
+                commands.copy_image_to_buffer(&target.image, into, &[packed])?;
+            }
         }
         let landed = colour
             .iter()
@@ -528,11 +590,15 @@ impl<'a> Scene<'a> {
         };
         let planes = [plane(Aspects::DEPTH)?, plane(Aspects::STENCIL)?];
         let fence = submitted(context, &commands, deadline)?;
+        let colours = colour
+            .into_iter()
+            .flat_map(|(target, twin)| [Some(target), twin]);
         Ok(Drawn {
             fence,
             colour: landed,
             planes,
             draws,
+            _targets: colours.flatten().chain(depth_stencil).collect(),
         })
     }
 }

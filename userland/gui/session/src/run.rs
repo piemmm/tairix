@@ -1531,8 +1531,7 @@ mod program {
     }
 
     /// Show every window's newest presented frame, as the frame about to be
-    /// composed: an application presenting faster than the desktop draws
-    /// costs the session one conversion a frame.
+    /// composed.
     fn latch_frames(
         server: &mut WindowServer<RtShmMapper>,
         shell: &mut DesktopShell,
@@ -4736,9 +4735,9 @@ mod program {
             let timeout_ns = {
                 let now_ns = tairix_rt::clock_get();
                 let refresh = compositor.refresh_rate();
-                // With no frame reaching the screen no latch answers the
-                // presents held behind one, so the pacer does, at the pace
-                // the screen would have set.
+                // With no frame reaching the screen none is shown before it is
+                // composed, so the pacer has them shown, and the presents held
+                // behind them answered, at the pace the screen would have set.
                 let dark = display.is_none() || !presentable(&saver, &lock, &compositor);
                 if dark && server.holds_answers() && pacer.answers_due(now_ns, refresh) {
                     let seat_held = seat_held(
@@ -4746,12 +4745,13 @@ mod program {
                         (&picker, shell.router().focused()),
                         (&confirm, &elevate, &resolution),
                     );
-                    server.release_answers(&mut FrameShow {
-                        shell: &mut shell,
-                        compositor: &mut compositor,
-                        windows: &mut windows,
+                    latch_frames(
+                        &mut server,
+                        &mut shell,
+                        &mut compositor,
+                        &mut windows,
                         seat_held,
-                    });
+                    );
                 }
                 answer_presents(&mut server);
                 let dark_held = dark && server.holds_answers();
@@ -18090,10 +18090,9 @@ mod program {
     /// see it that the session has let go of its frames, unmapping this side
     /// first.
     ///
-    /// Both sides have to let go for the pages to be freed: the compositor's
-    /// copy of a window's pixels is one of three, and the other two — the
-    /// app's render target and the frame region it presents from — are the
-    /// client's. Unmapping here before the event goes out means any present
+    /// Both sides have to let go for the pages to be freed: a window's pixels are
+    /// its client's frames, which the session maps and the client draws in.
+    /// Unmapping here before the event goes out means any present
     /// that crosses it is refused typed rather than writing into a mapping
     /// that is about to vanish; the client library re-attaches on the paint
     /// that follows the redraw request the window's next showing sends.

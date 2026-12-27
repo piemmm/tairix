@@ -46,7 +46,7 @@ use tairix_theme::CursorKind;
 use tairix_wallpaper::DesktopSettings;
 use tairix_window::{
     Activation, AlertOpen, AttachedSpec, AuthoriseFor, ClientRegion, CursorSetName, DialogSpec,
-    FrameUse, HandOverDesk, HostedAsk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
+    HandOverDesk, HostedAsk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
     WindowHost,
 };
 
@@ -59,8 +59,8 @@ use tairix_taskbar::menu::{about_sheet, app_menu, hosted_about_sheet};
 use tairix_taskbar::MenuSubject;
 use tairix_window::WindowSizing;
 use tairix_wm::{
-    Color, Compositor, CursorHint, InputResponse, Pixel, Placement, Point, Rect, Reframed, Surface,
-    Window, WindowControlKind, WindowFrame, WindowId,
+    Color, Compositor, CursorHint, InputResponse, Pixel, Placement, Point, Rect, Reframed, Region,
+    Surface, Window, WindowControlKind, WindowFrame, WindowId,
 };
 
 use crate::alert::{alert_title, app_speaker, dialog_title, Alerts, Speaker, ALERT_ARM_NS};
@@ -397,11 +397,8 @@ enum FirstFrame {
 
 /// One served window's session-side state.
 struct WindowRecord {
-    /// The compositor window presenting this served window. The window's
-    /// content surface lives there and nowhere else: a present converts
-    /// its damaged pixels straight into that one owned buffer
-    /// (`Compositor::present_window_content`), so the session keeps no
-    /// second copy to convert into and clone from.
+    /// The compositor window presenting this served window, which reads the
+    /// client's frames where they lie (`Compositor::show_client_frame`).
     wm: WindowId,
     /// What the window is to the window it may hang from. It is what tells
     /// a close which teardown the surface takes and a move whom to report
@@ -1841,7 +1838,10 @@ impl ShellWindowHost<'_> {
         surface: &DisplayMode,
         frame: &[u8],
         damage: &DamageList,
-    ) -> Result<FrameUse, Errno> {
+    ) -> Result<(), Errno> {
+        let whole = Rect::new(0, 0, surface.width_px, surface.height_px);
+        let mut changed = Region::new();
+        tairix_display::add_damage(&mut changed, damage.rects(), whole);
         tairix_window::FrameHost::window_presented(
             &mut FrameShow {
                 shell: &mut *self.shell,
@@ -1852,7 +1852,7 @@ impl ShellWindowHost<'_> {
             window_id,
             surface,
             &tests::shared_frame(frame),
-            damage,
+            &changed,
         )
     }
 }
@@ -1863,43 +1863,14 @@ impl tairix_window::FrameHost for FrameShow<'_> {
         window_id: u64,
         surface: &DisplayMode,
         frame: &SharedFrame,
-        damage: &DamageList,
-    ) -> Result<FrameUse, Errno> {
+        damage: &Region,
+    ) -> Result<(), Errno> {
         let Some(record) = self.windows.records.get(&window_id) else {
             return Err(Errno::NotFound);
         };
         let wm = record.wm;
-        // A window promoted to the screen alone is laid straight from its
-        // frame into the buffer the display scans: its content is owed the
-        // frame, not given it.
-        let used = if self
-            .compositor
-            .owe_window_content(wm, frame, surface, damage)
-        {
-            FrameUse::Kept
-        } else {
-            // Only the damaged pixels are converted, into the compositor's
-            // one copy, and only those the conversion changed are marked
-            // dirty. The frame's own mode sizes that copy, so a frame drawn at
-            // a geometry the window manager has since left still lands. The
-            // rows go across the machine's cores: the app declares the damage,
-            // so this is the one pass the session cannot bound.
-            let runner = self.compositor.job_runner();
-            let Some(result) = self.compositor.present_window_content(
-                wm,
-                surface.width_px,
-                surface.height_px,
-                |content, changed| {
-                    winframe::decode_list(frame.bytes(), content, surface, damage, runner, |rect| {
-                        changed.add(rect);
-                    })
-                },
-            ) else {
-                return Err(Errno::NotFound);
-            };
-            result?;
-            FrameUse::Read
-        };
+        self.compositor
+            .show_client_frame(wm, frame.clone(), surface, damage)?;
         // A shown frame is what the frame-report gate classifies.
         if !self.windows.presented.contains(&window_id) {
             self.windows.presented.push(window_id);
@@ -1931,7 +1902,7 @@ impl tairix_window::FrameHost for FrameShow<'_> {
                 self.shell.map_window(self.compositor, wm);
             }
         }
-        Ok(used)
+        Ok(())
     }
 
     fn view_presented(
@@ -1978,12 +1949,6 @@ impl tairix_window::FrameHost for FrameShow<'_> {
 
     fn frame_latched(&mut self, window_id: u64, serial: u64) {
         self.windows.frame_latched(window_id, serial);
-    }
-
-    fn frame_reclaimed(&mut self, window_id: u64) {
-        if let Some(record) = self.windows.records.get(&window_id) {
-            self.compositor.end_direct(record.wm);
-        }
     }
 }
 
@@ -3179,6 +3144,14 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             return self.compositor.set_window_view(wm, view.copied());
         }
         let asked = (surface.width_px, surface.height_px);
+        // No larger than it could have been opened.
+        if matches!(standing, Standing::Layer) && !fits_layer_bound(asked, self.compositor.scale())
+        {
+            self.windows
+                .layers
+                .note(LayerDecision::Refused(Errno::LengthOutOfRange));
+            return Err(Errno::LengthOutOfRange);
+        }
         // A dialog grown past the screen is fitted to it as it was on opening,
         // told so, and kept within the work area.
         let (width, height) = match standing {
@@ -6385,21 +6358,13 @@ mod tests {
                 )
                 .expect("presents");
             }
-            // The window's one surface lives in the compositor; the
-            // present converted the damaged pixel straight into it.
             let wm = windows.records.get(&1).expect("live").wm;
-            let content = compositor
-                .window(wm)
-                .expect("composited")
-                .content()
-                .expect("content is retained");
-            assert_eq!(content.get(2, 1), Some(want.premultiply()));
-            // The first present is what established the buffer, and an
-            // established buffer starts transparent, so an undamaged pixel is
-            // simply one the client has yet to paint. That is why the whole
-            // client area is marked on an established present.
+            let window = compositor.window(wm).expect("composited");
+            assert_eq!(window.content_pixel(2, 1), Some(want.premultiply()));
+            // An undamaged pixel of a first frame is simply one the client has
+            // yet to paint, which is why the whole client area is marked.
             assert_eq!(
-                content.get(0, 0),
+                window.content_pixel(0, 0),
                 Some(Color::rgba(0, 0, 0, 0).premultiply())
             );
         }
@@ -6468,8 +6433,7 @@ mod tests {
 
     /// A frame holding `bytes`, as the latch shares one.
     pub(super) fn shared_frame(bytes: &[u8]) -> SharedFrame {
-        let region: alloc::rc::Rc<dyn tairix_display::FrameRegion> =
-            alloc::rc::Rc::new(MappedRegion(bytes.to_vec()));
+        let region = alloc::sync::Arc::new(MappedRegion(bytes.to_vec()));
         SharedFrame::new(region, 0, bytes.len()).expect("the whole region")
     }
 
@@ -6520,7 +6484,7 @@ mod tests {
         let mut reply = [0u8; tairix_window::WINDOW_REPLY_MAX];
         let answered = server.serve(host, &mut Sink, caller, 1, &wire[..len], &mut reply);
         let tairix_window::Served::Reply(n) = answered else {
-            panic!("only a present replacing an unshown frame is withheld");
+            panic!("only a present whose next frame is on show is withheld");
         };
         reply[..n].to_vec()
     }
@@ -6697,6 +6661,8 @@ mod tests {
         picker: RecordingSlot,
         server: tairix_window::WindowServer<Mapper>,
         mode: DisplayMode,
+        /// The frame each window presents next.
+        next: BTreeMap<u64, u32>,
     }
 
     impl FateRig {
@@ -6710,6 +6676,7 @@ mod tests {
                 picker: RecordingSlot::default(),
                 server: tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX),
                 mode: mode(4, 4, DisplayFormat::Rgba8888),
+                next: BTreeMap::new(),
             };
             let connected = rig.serve(&tairix_abi::window_ipc::WindowRequest::Connect);
             let mut ids = tairix_abi::window_ipc::decode_connect_reply(&connected)
@@ -6721,7 +6688,7 @@ mod tests {
                     window_id,
                     shm_handle: 7,
                     event_endpoint: tairix_abi::window_ipc::event_endpoint_for(1),
-                    frame_count: 2,
+                    frame_count: tairix_window::frames::FRAME_COUNT,
                     width_px: rig.mode.width_px,
                     height_px: rig.mode.height_px,
                     stride_bytes: rig.mode.stride_bytes,
@@ -6750,9 +6717,12 @@ mod tests {
         /// Window `window_id` presents `serial`, and the desktop's next frame
         /// latches it.
         fn present(&mut self, window_id: u64, serial: u64) {
+            let next = self.next.entry(window_id).or_default();
+            let frame_index = *next;
+            *next = (*next + 1) % tairix_window::frames::FRAME_COUNT;
             let request = tairix_abi::window_ipc::WindowRequest::Present {
                 window_id,
-                frame_index: u32::try_from(serial % 2).expect("one bit"),
+                frame_index,
                 serial,
                 damage: whole(&self.mode),
             };
@@ -7872,11 +7842,10 @@ mod tests {
         }
     }
 
-    /// The latch owes a present of a window promoted to the screen alone
-    /// rather than decoding it: the frame is laid straight onto the display,
-    /// and the window's content is brought up to it only when read.
+    /// A window promoted to the screen alone has each frame laid straight onto
+    /// the display, and reads as it wherever else it is drawn.
     #[test]
-    fn a_promoted_windows_present_is_owed_and_laid_straight_onto_the_display() {
+    fn a_promoted_windows_present_is_laid_straight_onto_the_display() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let screen = hosted(&mut shell, &mut compositor, &mut windows, |host| {
@@ -7887,68 +7856,31 @@ mod tests {
         });
         let m = mode(screen.width, screen.height, DisplayFormat::Rgba8888);
         let painted = |pixel: [u8; 4]| pixel.repeat((screen.width * screen.height) as usize);
-        let first = hosted(&mut shell, &mut compositor, &mut windows, |host| {
-            host.window_presented(3, &m, &painted([10, 20, 30, 255]), &whole(&m))
-        });
-        assert_eq!(first, Ok(FrameUse::Read), "decoded before it is promoted");
         let mut display = DrawnDisplay {
             mode: m,
             frame: vec![0; (m.stride_bytes * m.height_px) as usize],
         };
-        compositor.present(&mut display).expect("presents");
-        let wm = windows.records.get(&3).expect("live").wm;
-        assert_eq!(
-            compositor.presentation(),
-            Some(tairix_wm::Presentation::Promoted(wm))
-        );
-
-        let owed = hosted(&mut shell, &mut compositor, &mut windows, |host| {
-            host.window_presented(3, &m, &painted([200, 100, 50, 255]), &whole(&m))
-        });
-        assert_eq!(owed, Ok(FrameUse::Kept), "the frame is read again later");
-        let held = |compositor: &Compositor| {
-            compositor
+        for pixel in [[10, 20, 30, 255], [200, 100, 50, 255]] {
+            hosted(&mut shell, &mut compositor, &mut windows, |host| {
+                host.window_presented(3, &m, &painted(pixel), &whole(&m))
+            })
+            .expect("shown");
+            compositor.present(&mut display).expect("presents");
+            let wm = windows.records.get(&3).expect("live").wm;
+            assert_eq!(
+                compositor.presentation(),
+                Some(tairix_wm::Presentation::Promoted(wm))
+            );
+            assert_eq!(display.frame[..4], pixel);
+            let [r, g, b, _] = pixel;
+            let held = compositor
                 .window(wm)
-                .and_then(Window::content)
-                .and_then(|content| content.get(7, 5))
-        };
-        assert_eq!(
-            held(&compositor),
-            Some(tairix_wm::Color::rgb(10, 20, 30).premultiply()),
-            "owed, not decoded"
-        );
-        compositor.present(&mut display).expect("presents");
-        assert_eq!(display.frame[..4], [200, 100, 50, 255]);
-        assert_eq!(
-            compositor.presentation(),
-            Some(tairix_wm::Presentation::Promoted(wm))
-        );
-        assert_eq!(
-            compositor
-                .window_picture(wm)
-                .and_then(|picture| picture.get(7, 5)),
-            Some(tairix_wm::Color::rgb(200, 100, 50).premultiply()),
-            "brought up to date to be read"
-        );
-
-        let kept = hosted(&mut shell, &mut compositor, &mut windows, |host| {
-            host.window_presented(3, &m, &painted([1, 2, 3, 255]), &whole(&m))
-        });
-        assert_eq!(kept, Ok(FrameUse::Kept));
-        tairix_window::FrameHost::frame_reclaimed(
-            &mut FrameShow {
-                shell: &mut shell,
-                compositor: &mut compositor,
-                windows: &mut windows,
-                seat_held: false,
-            },
-            3,
-        );
-        assert_eq!(
-            held(&compositor),
-            Some(tairix_wm::Color::rgb(1, 2, 3).premultiply()),
-            "given back, the frame is read into the content first"
-        );
+                .and_then(|window| window.content_pixel(7, 5));
+            let colour = tairix_wm::Color::rgb(r, g, b).premultiply();
+            assert_eq!(held, Some(colour));
+            let thumbnail = compositor.window_thumbnail(wm, 4, 3).expect("scaled");
+            assert_eq!(thumbnail.get(2, 1), Some(colour));
+        }
     }
 
     /// A frame with nothing to announce asks nothing of the compositor:
@@ -8023,11 +7955,11 @@ mod tests {
         );
     }
 
-    /// A present whose damage or frame disagrees with the recorded
-    /// surface refuses fail-closed instead of indexing out of bounds,
-    /// and an unknown window is `NotFound`.
+    /// A present whose frame does not hold the rows its surface claims refuses
+    /// fail-closed instead of indexing out of bounds, and an unknown window is
+    /// `NotFound`.
     #[test]
-    fn present_refuses_bad_damage_short_frames_and_unknown_windows() {
+    fn a_present_of_a_short_frame_or_to_an_unknown_window_is_refused() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
@@ -8038,27 +7970,10 @@ mod tests {
             .expect("opens");
         let frame = [0u8; 4 * 4 * 4];
         let full = whole(&m);
-        // Damage outside the surface.
-        assert_eq!(
-            host.window_presented(
-                1,
-                &m,
-                &frame,
-                &one(DamageRect {
-                    x: 3,
-                    y: 3,
-                    width_px: 2,
-                    height_px: 2
-                })
-            ),
-            Err(Errno::OutOfRange)
-        );
-        // A frame shorter than the damage needs.
         assert_eq!(
             host.window_presented(1, &m, &frame[..8], &full),
             Err(Errno::OutOfRange)
         );
-        // An unknown window.
         assert_eq!(
             host.window_presented(99, &m, &frame, &full),
             Err(Errno::NotFound)
@@ -8115,100 +8030,62 @@ mod tests {
         next[0..4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
         host.window_presented(1, &m, &next, &full)
             .expect("a present at the app's own geometry still lands");
-        let content = compositor
-            .window(wm)
-            .expect("composited")
-            .content()
-            .expect("content is retained");
+        let window = compositor.window(wm).expect("composited");
         assert_eq!(
-            (content.width(), content.height()),
-            (8, 8),
-            "the buffer is the geometry the client presented"
-        );
-        assert_eq!(
-            content.get(0, 0),
+            window.content_pixel(0, 0),
             Some(Color::rgba(0xFF, 0x00, 0x00, 0xFF).premultiply())
         );
-    }
-
-    /// Re-presenting pixels the window already carries marks no damage at
-    /// all: an app that repaints its whole composition and claims
-    /// whole-window damage must not cost a whole-window recomposite when
-    /// nothing it drew actually differs.
-    #[test]
-    fn present_of_identical_pixels_marks_no_damage() {
-        let (mut shell, mut compositor) = desktop();
-        let mut windows = SessionWindows::new();
-        let mut picker = RecordingSlot::default();
-        let m = mode(8, 8, DisplayFormat::Rgba8888);
-        let frame = [0x40u8; 8 * 8 * 4];
-        let full = whole(&m);
-        {
-            let mut absent = Absent::new();
-            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
-            host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
-                .expect("opens");
-            host.window_presented(1, &m, &frame, &full)
-                .expect("first present lands");
-        }
-        // Drain the damage the open and the first present produced.
-        compositor.composite();
-        assert!(!compositor.has_damage());
-        {
-            let mut absent = Absent::new();
-            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
-            host.window_presented(1, &m, &frame, &full)
-                .expect("the repeat present is accepted");
-        }
         assert!(
-            !compositor.has_damage(),
-            "an identical present must not dirty a single pixel"
+            window.content_pixel(7, 7).is_some() && window.content_pixel(8, 7).is_none(),
+            "the content is the geometry the client presented"
         );
     }
 
-    /// A whole-window present that changes one pixel marks exactly that
-    /// pixel — placed at the window's content origin, so a decorated
-    /// window's frame is never dragged into the damage.
+    /// What a present marks is what its client named of the window, placed at
+    /// the window's content origin, so a decorated window's frame is never
+    /// dragged into the damage: all of it for the first, since nothing was
+    /// there, and a client naming less than it changed is believed.
     #[test]
-    fn present_marks_only_the_pixels_that_changed() {
+    fn a_present_marks_what_its_client_named() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
-        let mut picker = RecordingSlot::default();
         let m = mode(8, 8, DisplayFormat::Rgba8888);
-        let mut frame = [0x40u8; 8 * 8 * 4];
-        let full = whole(&m);
-        {
-            let mut absent = Absent::new();
-            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
-            host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
-                .expect("opens");
-            host.window_presented(1, &m, &frame, &full)
-                .expect("first present lands");
-        }
-        compositor.composite();
-        let wm = windows.records.get(&1).expect("live").wm;
+        let named = one(DamageRect {
+            x: 5,
+            y: 3,
+            width_px: 1,
+            height_px: 1,
+        });
+        let mut present = |shell: &mut _, compositor: &mut _, level: u8, damage: &_| {
+            hosted(shell, compositor, &mut windows, |host| {
+                if level == 0x40 {
+                    host.window_opened(window_owner(1), 1, &m, "w", WindowSizing::default())
+                        .expect("opens");
+                }
+                host.window_presented(1, &m, &[level; 8 * 8 * 4], damage)
+                    .expect("shown");
+                host.windows.records.get(&1).expect("live").wm
+            })
+        };
+        let wm = present(&mut shell, &mut compositor, 0x40, &named);
         let client = compositor.window(wm).expect("composited").client_rect();
-        // Change the single content pixel at (5, 3).
-        let offset = (3 * 8 + 5) * 4;
-        frame[offset..offset + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
-        {
-            let mut absent = Absent::new();
-            let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
-            host.window_presented(1, &m, &frame, &full)
-                .expect("the second present lands");
-        }
+        assert_eq!(
+            compositor.composite().bounds().intersection(&client),
+            client,
+            "nothing of the window was there before its first frame"
+        );
+        present(&mut shell, &mut compositor, 0x80, &named);
         assert_eq!(
             compositor.composite().bounds(),
             Rect::new(client.left() + 5, client.top() + 3, 1, 1),
-            "only the one changed pixel is recomposited"
+            "only what it named is recomposed"
         );
     }
 
-    /// A frame too short for the requested damage is refused *before* any
-    /// pixel is written, so a rejected present can never leave the window
-    /// half-converted.
+    /// A frame not holding every row it claims is refused whole, the window
+    /// showing the one before it.
     #[test]
-    fn a_refused_present_writes_nothing() {
+    fn a_refused_present_leaves_the_window_its_pixels() {
         let (mut shell, mut compositor) = desktop();
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
@@ -8231,15 +8108,11 @@ mod tests {
             );
         }
         let wm = windows.records.get(&1).expect("live").wm;
-        let content = compositor
-            .window(wm)
-            .expect("composited")
-            .content()
-            .expect("content is retained");
+        let window = compositor.window(wm).expect("composited");
         assert_eq!(
-            content.get(0, 0),
+            window.content_pixel(0, 0),
             Some(Color::rgba(0x11, 0x22, 0x33, 0xFF).premultiply()),
-            "the refused present overwrote the frame that had landed"
+            "the frame that had landed"
         );
     }
 
@@ -9277,20 +9150,10 @@ mod tests {
             None
         );
 
-        // SizeToggle: on a fixed-size window the control is disabled (rendered
-        // with a reason, never vanished), so pressing it activates nothing —
-        // the frame consumes the press but raises no command. Even routed
-        // directly, the mapping is a no-op for a non-resizable window.
-        let at = control_point(&compositor, WindowControlKind::SizeToggle);
-        let outcome = click(&mut shell, &mut compositor, at);
-        assert!(
-            matches!(
-                outcome,
-                crate::ShellOutcome::WindowManager(InputResponse::FurniturePressed { window })
-                    if window == wm
-            ),
-            "the disabled size-toggle raises no command: {outcome:?}"
-        );
+        // SizeToggle: a fixed-size window's band has none, and even routed
+        // directly the mapping is a no-op for it.
+        let band = compositor.window_frame(wm).expect("decorated").title_bar();
+        assert!(band.control(WindowControlKind::SizeToggle).is_none());
         assert_eq!(
             window_control_event(
                 WindowControlKind::SizeToggle,

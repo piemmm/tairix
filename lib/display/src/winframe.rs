@@ -10,24 +10,17 @@
 //!
 //! * [`encode`] — the app's side: a [`Surface`] out into the frame it granted
 //!   the session, a byte-order copy.
-//! * [`decode`] — the desktop's side: a presented frame in to the compositor's
-//!   own window surface, every colour channel clamped to its alpha because the
-//!   bytes are the client's, reporting the sub-rectangle whose pixels the
-//!   conversion actually *changed*.
+//! * [`ClientFrame`] — the desktop's side: a presented frame read where it lies,
+//!   a row at a time as the desktop is composed, every colour channel clamped to
+//!   its alpha because the bytes are the client's.
+//! * [`decode`] — a picture handed over once, copied in on the same terms.
 //! * [`lay_opaque`] — the desktop's side for a picture that may not show what
-//!   it covers, a screensaver's: every pixel laid opaque, at copy speed, and
-//!   nothing compared, because the frame's own damage already bounds it.
-//!
-//! # Why only one side is given a real [`JobRunner`]
+//!   it covers, a screensaver's: every pixel laid opaque, at copy speed.
 //!
 //! Both directions are row-independent by construction — a row reads and writes
-//! only its own pixels — so both are expressed over a runner. In practice the
-//! desktop passes a real pool and an app passes [`tairix_parallel::SERIAL`], and
-//! the asymmetry is principled rather than an oversight: an app decides how much
-//! it presents and should present only what it changed, while the session must
-//! accept whatever damage the app declares and cannot make it smaller.
-//! Spreading the pass it cannot bound is what keeps one app's whole-window
-//! repaint off the desktop's critical path.
+//! only its own pixels — so both are expressed over a [`JobRunner`]. An app
+//! passes [`tairix_parallel::SERIAL`], deciding how much it presents; the
+//! desktop, which must take whatever it is given, a real pool.
 //!
 //! # Fail closed
 //!
@@ -42,12 +35,13 @@
 
 use core::ops::Range;
 
-use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
+use tairix_abi::driver::display::{DamageRect, DisplayMode};
 use tairix_abi::Errno;
 use tairix_geometry::{Rect, Region};
 use tairix_parallel::JobRunner;
-use tairix_raster::{RowBand, Surface};
+use tairix_raster::{Pixel, RowBand, Surface};
 
+use crate::region::SharedFrame;
 use crate::scanout::ChannelOrder;
 
 /// Bytes one pixel occupies in a window frame. The two orders this crate knows
@@ -287,17 +281,7 @@ fn encode_band(shape: &Shape, surface: &Surface, band: &mut EncodeBand<'_>) {
 }
 
 /// Convert `damage`'s pixels of `frame` (laid out per `mode`) into `surface`,
-/// returning the sub-rectangle of `damage` whose pixels the conversion actually
-/// *changed* — [`Rect::EMPTY`] when the presented pixels were identical to the
-/// ones already there.
-///
-/// The returned rectangle is the window's real damage, and it is what keeps a
-/// repaint proportional to the change. An app generally cannot say which pixels
-/// its own toolkit touched, so it presents whole-window damage; taking that
-/// claim at face value would recomposite every pixel of the window for a hover
-/// highlight a few rows tall. The comparison is exact — a pixel reported
-/// unchanged carries the byte-identical value it already had — and costs one
-/// extra read on a loop that already reads the frame and writes the surface.
+/// each colour channel clamped to its alpha.
 ///
 /// # Errors
 ///
@@ -308,115 +292,42 @@ pub fn decode(
     mode: &DisplayMode,
     damage: DamageRect,
     runner: &dyn JobRunner,
-) -> Result<Rect, Errno> {
-    let shape = Shape::resolve(
-        mode,
-        (surface.width(), surface.height()),
-        damage,
-        frame.len(),
-    )?;
-    if shape.rows() == 0 || shape.columns == 0 {
-        return Ok(Rect::EMPTY);
-    }
-    let per_band = shape.rows_per_band(runner);
-    let bands = surface
-        .row_bands_mut(shape.top..shape.bottom, per_band)
-        .map(|rows| DecodeBand {
-            rows,
-            changed: Bounds::default(),
-        });
-    // The union of the bands' boxes: a merge that cannot depend on the order the
-    // bands ran in, which is what makes the split invisible in the result.
-    let changed = tairix_parallel::fold_drawn(
+) -> Result<(), Errno> {
+    convert(
+        frame,
+        surface,
+        (mode, damage),
         runner,
-        bands,
-        Bounds::default(),
-        &|mut band| {
-            decode_band(&shape, frame, &mut band);
-            band.changed
+        &|order, from, into| {
+            let _ = order.decode_run(from.as_chunks().0, into);
         },
-        &|mut joined, band| {
-            joined.merge(&band);
-            joined
-        },
-    );
-    Ok(changed.rect())
+    )
 }
 
-/// [`decode`] for every rectangle of `damage`, handing each changed
-/// sub-rectangle to `changed`. Every rectangle's shape is checked before a
-/// pixel is written, so a refusal writes nothing, and the list's rectangles are
-/// disjoint, so no pixel is converted twice.
-///
-/// # Errors
-///
-/// Any [`Errno`] the shape validation reports for any of the rectangles.
-pub fn decode_list(
-    frame: &[u8],
-    surface: &mut Surface,
-    mode: &DisplayMode,
-    damage: &DamageList,
-    runner: &dyn JobRunner,
-    changed: impl FnMut(Rect),
-) -> Result<(), Errno> {
-    let rects = damage.rects().iter().copied();
-    decode_rects(frame, surface, mode, rects, runner, changed)
-}
+/// How one row of a frame is converted into a surface's.
+type ConvertRow<'a> = dyn Fn(ChannelOrder, &[u8], &mut [Pixel]) + Sync + 'a;
 
-/// [`decode_list`] for every pixel of `damage` inside `mode`'s surface.
-///
-/// # Errors
-///
-/// As [`decode_list`].
-pub fn decode_region(
+/// Convert the pixels `damage` names of `frame`, laid out per `mode`, into
+/// `surface` through `convert_row`, in bands across `runner`.
+fn convert(
     frame: &[u8],
     surface: &mut Surface,
-    mode: &DisplayMode,
-    damage: &Region,
+    (mode, damage): (&DisplayMode, DamageRect),
     runner: &dyn JobRunner,
-    changed: impl FnMut(Rect),
-) -> Result<(), Errno> {
-    let rects = damage
-        .rects()
-        .iter()
-        .filter_map(|rect| damage_in(mode, *rect));
-    decode_rects(frame, surface, mode, rects, runner, changed)
-}
-
-/// Decode every one of `rects`, all checked before a pixel is written.
-fn decode_rects(
-    frame: &[u8],
-    surface: &mut Surface,
-    mode: &DisplayMode,
-    rects: impl Iterator<Item = DamageRect> + Clone,
-    runner: &dyn JobRunner,
-    mut changed: impl FnMut(Rect),
+    convert_row: &ConvertRow<'_>,
 ) -> Result<(), Errno> {
     let size = (surface.width(), surface.height());
-    for rect in rects.clone() {
-        Shape::resolve(mode, size, rect, frame.len())?;
+    let shape = Shape::resolve(mode, size, damage, frame.len())?;
+    if shape.rows() == 0 || shape.columns == 0 {
+        return Ok(());
     }
-    for rect in rects {
-        changed(decode(frame, surface, mode, rect, runner)?);
-    }
+    let per_band = shape.rows_per_band(runner);
+    tairix_parallel::for_each_drawn(
+        runner,
+        surface.row_bands_mut(shape.top..shape.bottom, per_band),
+        &|mut band| convert_band(&shape, frame, &mut band, convert_row),
+    );
     Ok(())
-}
-
-/// Whether a frame of `frame_len` bytes holds every row of `mode`'s surface in
-/// a format this module converts, so no conversion of a part of it is refused
-/// for its shape.
-///
-/// # Errors
-///
-/// What [`decode`] refuses the whole surface for.
-pub fn holds(mode: &DisplayMode, frame_len: usize) -> Result<(), Errno> {
-    let whole = DamageRect {
-        x: 0,
-        y: 0,
-        width_px: mode.width_px,
-        height_px: mode.height_px,
-    };
-    Shape::resolve(mode, (mode.width_px, mode.height_px), whole, frame_len).map(|_| ())
 }
 
 /// Lay `damage`'s pixels of `frame` (laid out per `mode`) into `surface`, every
@@ -436,22 +347,12 @@ pub fn lay_opaque(
     damage: DamageRect,
     runner: &dyn JobRunner,
 ) -> Result<(), Errno> {
-    let shape = Shape::resolve(
-        mode,
-        (surface.width(), surface.height()),
-        damage,
-        frame.len(),
-    )?;
-    if shape.rows() == 0 || shape.columns == 0 {
-        return Ok(());
-    }
-    let per_band = shape.rows_per_band(runner);
-    tairix_parallel::for_each_drawn(
-        runner,
-        surface.row_bands_mut(shape.top..shape.bottom, per_band),
-        &|mut band| lay_band(&shape, frame, &mut band),
-    );
-    Ok(())
+    convert(frame, surface, (mode, damage), runner, &lay_row_opaque)
+}
+
+/// Convert one row, every pixel opaque.
+fn lay_row_opaque(order: ChannelOrder, from: &[u8], into: &mut [Pixel]) {
+    let _ = order.decode_opaque_run(from, into);
 }
 
 /// [`lay_opaque`] for every pixel of `damage` inside `mode`'s surface, each
@@ -478,7 +379,7 @@ pub fn lay_opaque_region(
         surface.row_bands_mut(lay.rows.clone(), lay.per_band),
         &|mut band| {
             for shape in lay.reaching(&band.rows()) {
-                lay_band(&shape, frame, &mut band);
+                convert_band(&shape, frame, &mut band, &lay_row_opaque);
             }
         },
     );
@@ -503,60 +404,19 @@ pub fn lay_opaque_into(
     damage: &Region,
     runner: &dyn JobRunner,
 ) -> Result<(), Errno> {
-    lay_rows_into(
-        frame,
-        mode,
-        (target, stride),
-        damage,
-        runner,
-        &|from, source, row| {
-            let _ = order.transcode_opaque_run(from, source, row);
-            true
-        },
-    )
-    .map(|_| ())
+    lay_rows_into(frame, mode, (target, stride, order), damage, runner).map(|_| ())
 }
 
-/// [`lay_opaque_into`] with every pixel laid as it is, answering whether every
-/// one laid is opaque: for a picture the display shows alone, which may not be
-/// shown at all where it is not. Each pixel's value is judged as it is
-/// written, so a frame its client changes meanwhile cannot pass a pixel that
-/// was not laid.
-///
-/// # Errors
-///
-/// As [`lay_opaque_into`].
-pub fn lay_judged_into(
+/// Lay `damage`'s rows of `frame` into `target`, `stride` bytes a row in
+/// `order`, every pixel opaque, in bands across `runner`, every rectangle
+/// checked before a pixel is written: answering whether each was opaque as it
+/// was read.
+fn lay_rows_into(
     frame: &[u8],
     mode: &DisplayMode,
     (target, stride, order): (&mut [u8], usize, ChannelOrder),
     damage: &Region,
     runner: &dyn JobRunner,
-) -> Result<bool, Errno> {
-    lay_rows_into(
-        frame,
-        mode,
-        (target, stride),
-        damage,
-        runner,
-        &|from, source, row| order.transcode_judged_run(from, source, row).1,
-    )
-}
-
-/// How one row of a frame is laid into a target row, answering whether it
-/// passed.
-type LayRow<'a> = dyn Fn(ChannelOrder, &[u8], &mut [u8]) -> bool + Sync + 'a;
-
-/// Lay `damage`'s rows of `frame` into `target`, `stride` bytes a row, through
-/// `lay_row`, in bands across `runner`, every rectangle checked before a pixel
-/// is written: answering whether `lay_row` passed every row.
-fn lay_rows_into(
-    frame: &[u8],
-    mode: &DisplayMode,
-    (target, stride): (&mut [u8], usize),
-    damage: &Region,
-    runner: &dyn JobRunner,
-    lay_row: &LayRow<'_>,
 ) -> Result<bool, Errno> {
     let size = (mode.width_px, mode.height_px);
     let held = target.len();
@@ -608,7 +468,7 @@ fn lay_rows_into(
                     ) else {
                         continue;
                     };
-                    passed &= lay_row(shape.order, source, row);
+                    passed &= order.transcode_opaque_run(shape.order, source, row).1;
                 }
             }
             passed
@@ -684,8 +544,8 @@ impl<'a> RegionLay<'a> {
     }
 }
 
-/// Lay every row of one band opaque.
-fn lay_band(shape: &Shape, frame: &[u8], band: &mut RowBand<'_>) {
+/// Convert every row of one band through `convert_row`.
+fn convert_band(shape: &Shape, frame: &[u8], band: &mut RowBand<'_>, convert_row: &ConvertRow<'_>) {
     let rows = band.rows();
     for y in rows.start.max(shape.top)..rows.end.min(shape.bottom) {
         let (Some(span), Some((_, target))) = (
@@ -695,90 +555,172 @@ fn lay_band(shape: &Shape, frame: &[u8], band: &mut RowBand<'_>) {
             continue;
         };
         if let Some(source) = frame.get(span) {
-            let _ = shape.order.decode_opaque_run(source, target);
+            convert_row(shape.order, source, target);
         }
     }
 }
 
-/// One band of a [`decode`]: the surface rows it owns, and the box of pixels it
-/// changed within them.
-struct DecodeBand<'a> {
-    rows: RowBand<'a>,
-    changed: Bounds,
+/// The frame a client last presented, read where it lies by the process that
+/// shows it.
+///
+/// The memory is the client's, which may rewrite it at any moment, so its
+/// pixels are only ever taken by value, through [`FrameRow`]: a client changing
+/// a frame it handed over tears its own picture and nothing else.
+#[derive(Clone, Debug)]
+pub struct ClientFrame {
+    frame: SharedFrame,
+    mode: DisplayMode,
+    order: ChannelOrder,
 }
 
-/// Decode every row of one band, accumulating the pixels it changed.
-fn decode_band(shape: &Shape, frame: &[u8], band: &mut DecodeBand<'_>) {
-    let rows = band.rows.rows();
-    for y in rows.start.max(shape.top)..rows.end.min(shape.bottom) {
-        // Addressed from the frame's own first row: the frame is shared
-        // read-only, so a band indexes it absolutely rather than through a
-        // slice of its own.
-        let (Some(span), Some((_, target))) = (
-            shape.frame_span(0, y),
-            band.rows.row_span_mut(y, shape.left, shape.width()),
-        ) else {
-            continue;
-        };
-        let Some(source) = frame.get(span) else {
-            continue;
-        };
-        // One row address and one bounds check per row, not per pixel: this
-        // loop runs over every damaged pixel of every application repaint.
-        let (groups, _tail) = source.as_chunks::<PIXEL_BYTES>();
-        for (index, (bytes, slot)) in groups.iter().zip(target).enumerate() {
-            let pixel = shape.order.decode(*bytes);
-            if *slot == pixel {
-                continue;
-            }
-            *slot = pixel;
-            if let Ok(step) = u32::try_from(index) {
-                band.changed.include(shape.left.saturating_add(step), y);
-            }
+impl ClientFrame {
+    /// `frame`, laid out per `mode`.
+    ///
+    /// # Errors
+    ///
+    /// What [`decode`] refuses the whole of `mode`'s surface for, so no row is
+    /// ever missing.
+    pub fn new(frame: SharedFrame, mode: &DisplayMode) -> Result<Self, Errno> {
+        let size = (mode.width_px, mode.height_px);
+        let shape = Shape::resolve(mode, size, DamageRect::full(mode), frame.bytes().len())?;
+        Ok(Self {
+            frame,
+            mode: *mode,
+            order: shape.order,
+        })
+    }
+
+    /// The width and height of the surface it holds.
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.mode.width_px, self.mode.height_px)
+    }
+
+    /// Bytes of the client's memory it is.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frame.bytes().len()
+    }
+
+    /// Whether it holds no pixel.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.mode.width_px == 0 || self.mode.height_px == 0
+    }
+
+    /// Row `y`, empty where the surface has none.
+    #[must_use]
+    pub fn row(&self, y: u32) -> FrameRow<'_> {
+        let span = usize::try_from(y)
+            .ok()
+            .filter(|_| y < self.mode.height_px)
+            .and_then(|y| {
+                let start = y.checked_mul(self.mode.stride_bytes as usize)?;
+                let len = (self.mode.width_px as usize).checked_mul(PIXEL_BYTES)?;
+                Some(start..start.checked_add(len)?)
+            });
+        let bytes = span
+            .and_then(|span| self.frame.bytes().get(span))
+            .unwrap_or_default();
+        FrameRow {
+            pixels: bytes.as_chunks().0,
+            order: self.order,
         }
     }
+
+    /// Lay `region` into `target`, a display's own frame of `stride` bytes a row
+    /// in `order`, every pixel opaque, answering whether each was opaque as it
+    /// was read: for a picture the display shows alone, which is composed over
+    /// what lies beneath instead where it is not.
+    ///
+    /// # Errors
+    ///
+    /// As [`lay_opaque_into`].
+    pub fn lay_judged_into(
+        &self,
+        target: (&mut [u8], usize, ChannelOrder),
+        region: &Region,
+        runner: &dyn JobRunner,
+    ) -> Result<bool, Errno> {
+        lay_rows_into(self.frame.bytes(), &self.mode, target, region, runner)
+    }
 }
 
-/// The bounding box of the pixels a conversion changed, accumulated as
-/// inclusive edges so an untouched conversion stays distinguishable from one
-/// that changed the single pixel at the origin.
-#[derive(Copy, Clone, Default)]
-struct Bounds {
-    edges: Option<(u32, u32, u32, u32)>,
+/// Part of a row of a [`ClientFrame`], whose pixels may change as they are read:
+/// each is read where it is used, and used as it was read, its colour clamped to
+/// its alpha or its alpha taken as full.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FrameRow<'a> {
+    pixels: &'a [[u8; PIXEL_BYTES]],
+    order: ChannelOrder,
 }
 
-impl Bounds {
-    /// Grow the box to cover the changed pixel `(x, y)`.
-    fn include(&mut self, x: u32, y: u32) {
-        self.edges = Some(match self.edges {
-            None => (x, y, x, y),
-            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-        });
+impl FrameRow<'_> {
+    /// How many pixels it is.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.pixels.len()
     }
 
-    /// Grow the box to cover everything `other` covers.
-    fn merge(&mut self, other: &Self) {
-        let Some((x0, y0, x1, y1)) = other.edges else {
-            return;
-        };
-        self.include(x0, y0);
-        self.include(x1, y1);
+    /// Whether it is none.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pixels.is_empty()
     }
 
-    /// The box as a rectangle, or [`Rect::EMPTY`] when nothing was changed.
-    fn rect(&self) -> Rect {
-        let Some((x0, y0, x1, y1)) = self.edges else {
-            return Rect::EMPTY;
-        };
-        let (Ok(left), Ok(top)) = (i32::try_from(x0), i32::try_from(y0)) else {
-            return Rect::EMPTY;
-        };
-        Rect::new(
-            left,
-            top,
-            x1.saturating_sub(x0).saturating_add(1),
-            y1.saturating_sub(y0).saturating_add(1),
-        )
+    /// The pixels `range` names of it, as many as it has.
+    #[must_use]
+    pub fn within(self, range: Range<usize>) -> Self {
+        let end = range.end.min(self.pixels.len());
+        Self {
+            pixels: self.pixels.get(range.start..end).unwrap_or_default(),
+            ..self
+        }
+    }
+
+    /// Pixel `at`.
+    #[must_use]
+    pub fn pixel(&self, at: usize) -> Option<Pixel> {
+        self.pixels.get(at).map(|&bytes| self.order.decode(bytes))
+    }
+
+    /// Read its leading pixels into `out`, answering how many.
+    pub fn read(&self, out: &mut [Pixel]) -> usize {
+        self.order.decode_run(self.pixels, out)
+    }
+
+    /// [`read`](Self::read) with every pixel opaque.
+    pub fn read_opaque(&self, out: &mut [Pixel]) -> usize {
+        self.order
+            .decode_opaque_run(self.pixels.as_flattened(), out)
+    }
+
+    /// Lay its leading pixels, every one opaque, into the bytes `out` in
+    /// `order`, answering how many.
+    pub fn relay_opaque(&self, order: ChannelOrder, out: &mut [u8]) -> usize {
+        let bytes = self.pixels.as_flattened();
+        order.transcode_opaque_run(self.order, bytes, out).0
+    }
+
+    /// How many pixels lead it whose alpha is full.
+    #[must_use]
+    pub fn leading_opaque(&self) -> usize {
+        tairix_raster::leading_opaque_quads(self.pixels)
+    }
+
+    /// How many pixels lead it whose alpha is not full.
+    #[must_use]
+    pub fn leading_translucent(&self) -> usize {
+        tairix_raster::leading_translucent_quads(self.pixels)
+    }
+
+    /// The first and last pixel short of opaque, where one is.
+    #[must_use]
+    pub fn translucent_ends(&self) -> Option<(usize, usize)> {
+        let first = self.leading_opaque();
+        let short = |&[_, _, _, alpha]: &[u8; PIXEL_BYTES]| alpha != u8::MAX;
+        let last = self.pixels.get(first..)?.iter().rposition(short)?;
+        Some((first, first + last))
     }
 }
 

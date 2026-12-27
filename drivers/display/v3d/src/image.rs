@@ -104,6 +104,49 @@ impl V3dImage {
     pub(crate) const fn layout(&self) -> &ImageLayout {
         &self.layout
     }
+
+    fn level(&self, level: u32) -> Option<&Level> {
+        self.layout.levels().get(level as usize)
+    }
+
+    /// The padded height of `level` in UIF blocks, and the rows of texels of
+    /// each; `None` for one tiled otherwise.
+    fn uif_blocks(&self, level: u32) -> Option<(u32, u32)> {
+        let level = self.level(level)?;
+        let (_, rows) = self.layout.shape().texel.block();
+        matches!(level.tiling, MemoryFormat::Uif | MemoryFormat::UifXor)
+            .then_some((level.padded_height / rows, rows))
+    }
+
+    /// Level `level` of layer `layer` moved to or from `buffer`, its texels held
+    /// as `format`, blue first where so said, its samples as `decimate` has
+    /// them. `None` past the GPU's addresses.
+    pub(crate) fn moved(
+        &self,
+        (level, layer): (u32, u32),
+        buffer: TileBuffer,
+        (format, blue_first): (ImageFormat, bool),
+        decimate: Decimate,
+    ) -> Option<Transfer> {
+        let laid = self.level(level)?;
+        let layers = u64::from(layer) * self.layout.layer_stride();
+        let address = u64::from(self.address()?) + layers + laid.offset;
+        let pitch = match laid.tiling {
+            MemoryFormat::Raster => laid.stride,
+            _ => self
+                .uif_blocks(level)
+                .map_or(0, |(blocks, _)| blocks.into()),
+        };
+        Some(Transfer {
+            buffer,
+            memory: laid.tiling,
+            format,
+            blue_first,
+            decimate,
+            pitch: u32::try_from(pitch).ok()?,
+            address: u32::try_from(address).ok()?,
+        })
+    }
 }
 
 /// What a view or texel buffer gives a program's stream beside its states
@@ -287,11 +330,6 @@ impl V3dView {
         self.first
     }
 
-    /// Its first level.
-    fn level(&self) -> Option<&Level> {
-        self.image.layout.levels().get(self.first.0 as usize)
-    }
-
     /// Its first level's pixels across and down.
     pub(crate) const fn extent(&self) -> (u32, u32) {
         (self.words.width, self.words.height)
@@ -300,10 +338,7 @@ impl V3dView {
     /// The padded height of its first level in UIF blocks, and the rows of
     /// texels of each; `None` for one tiled otherwise.
     pub(crate) fn uif_blocks(&self) -> Option<(u32, u32)> {
-        let level = self.level()?;
-        let (_, rows) = self.image.layout.shape().texel.block();
-        matches!(level.tiling, MemoryFormat::Uif | MemoryFormat::UifXor)
-            .then_some((level.padded_height / rows, rows))
+        self.image.uif_blocks(self.first.0)
     }
 
     /// The samples a texel of its image holds.
@@ -311,36 +346,21 @@ impl V3dView {
         self.image.desc.samples
     }
 
-    /// Its first level and layer moved to or from `buffer`, its texels held as
-    /// `format`, blue first where so said: every sample where it holds four,
-    /// or those of a tile of four averaged where `averaged`. `None` past the
-    /// GPU's addresses.
+    /// Its first level and layer moved to or from `buffer`, held as `texels`
+    /// says: every sample where it holds four, or those of a tile of four
+    /// averaged where `averaged`. `None` past the GPU's addresses.
     pub(crate) fn moved(
         &self,
         buffer: TileBuffer,
-        (format, blue_first): (ImageFormat, bool),
+        texels: (ImageFormat, bool),
         averaged: bool,
     ) -> Option<Transfer> {
-        let level = self.level()?;
-        let layers = u64::from(self.first.1) * self.image.layout.layer_stride();
-        let address = u64::from(self.image.address()?) + layers + level.offset;
-        let pitch = match level.tiling {
-            MemoryFormat::Raster => level.stride,
-            _ => self.uif_blocks().map_or(0, |(blocks, _)| blocks.into()),
+        let decimate = match (self.samples(), averaged) {
+            (1, false) => Decimate::SampleZero,
+            (1, true) => Decimate::Four,
+            _ => Decimate::All,
         };
-        Some(Transfer {
-            buffer,
-            memory: level.tiling,
-            format,
-            blue_first,
-            decimate: match (self.samples(), averaged) {
-                (1, false) => Decimate::SampleZero,
-                (1, true) => Decimate::Four,
-                _ => Decimate::All,
-            },
-            pitch: u32::try_from(pitch).ok()?,
-            address: u32::try_from(address).ok()?,
-        })
+        self.image.moved(self.first, buffer, texels, decimate)
     }
 }
 

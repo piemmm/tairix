@@ -107,6 +107,7 @@
 //! a typed refusal rather than panicking or writing a partial result.
 
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ops::Range;
 
 use tairix_parallel::JobRunner;
@@ -276,12 +277,7 @@ impl<'a> Rgba8Image<'a> {
     /// The whole image as a source region.
     #[must_use]
     pub const fn whole(&self) -> Region {
-        Region {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }
+        whole(self.width, self.height)
     }
 
     /// Row `y` as whole pixels, or `None` past the last row.
@@ -345,9 +341,13 @@ trait Rows {
     /// The image height in rows.
     fn height(&self) -> u32;
 
-    /// Row `y` as whole samples, or `None` when the row does not lie in the
-    /// image.
-    fn row(&self, y: u32) -> Option<&[<Self::Space as Space>::Sample]>;
+    /// What `read` makes of row `y` as whole samples, or `None` when the row
+    /// does not lie in the image.
+    fn with_row<T>(
+        &self,
+        y: u32,
+        read: impl FnOnce(&[<Self::Space as Space>::Sample]) -> T,
+    ) -> Option<T>;
 }
 
 /// Straight-alpha RGBA8, where a sample's colour still has to be weighted by
@@ -471,8 +471,8 @@ impl Rows for Rgba8Image<'_> {
         self.height
     }
 
-    fn row(&self, y: u32) -> Option<&[[u8; CHANNELS]]> {
-        Rgba8Image::row(self, y)
+    fn with_row<T>(&self, y: u32, read: impl FnOnce(&[[u8; CHANNELS]]) -> T) -> Option<T> {
+        self.row(y).map(read)
     }
 }
 
@@ -494,10 +494,48 @@ impl Rows for PixelImage<'_> {
         self.height
     }
 
-    fn row(&self, y: u32) -> Option<&[Pixel]> {
+    fn with_row<T>(&self, y: u32, read: impl FnOnce(&[Pixel]) -> T) -> Option<T> {
         let start = sample_offset(y, self.width)?;
         let len = sample_count(self.width, 1)?;
-        self.pixels.get(start..start.checked_add(len)?)
+        self.pixels.get(start..start.checked_add(len)?).map(read)
+    }
+}
+
+/// A premultiplied picture read a row at a time, where it is not held as
+/// [`Pixel`]s to lend.
+pub trait PixelRows {
+    /// The picture's width and height.
+    fn size(&self) -> (u32, u32);
+
+    /// Read row `y` into `row`, as wide as the picture.
+    fn read_row(&self, y: u32, row: &mut [Pixel]);
+}
+
+/// A [`PixelRows`] as an image, each row read into the one it holds.
+struct ReadRows<'a> {
+    source: &'a dyn PixelRows,
+    size: (u32, u32),
+    row: RefCell<Vec<Pixel>>,
+}
+
+impl Rows for ReadRows<'_> {
+    type Space = Premultiplied;
+
+    fn width(&self) -> u32 {
+        self.size.0
+    }
+
+    fn height(&self) -> u32 {
+        self.size.1
+    }
+
+    fn with_row<T>(&self, y: u32, read: impl FnOnce(&[Pixel]) -> T) -> Option<T> {
+        if y >= self.size.1 {
+            return None;
+        }
+        let mut row = self.row.borrow_mut();
+        self.source.read_row(y, &mut row);
+        Some(read(&row))
     }
 }
 
@@ -623,19 +661,53 @@ pub(crate) fn resample_pixels(
     out: &mut [Pixel],
     scratch: &mut ResampleScratch,
 ) -> Result<(), ResampleError> {
-    let image = pixel_image(src)?;
-    let (dest_width, dest_height) = dest;
+    resample_image(&pixel_image(src)?, region, dest, out, scratch)
+}
+
+/// Resample the whole of `source`, read a row at a time, into the whole
+/// `dest_width`×`dest_height` premultiplied image `out`.
+///
+/// # Errors
+///
+/// As [`resample_pixels`], with [`ResampleError::OutOfMemory`] when a row of
+/// `source` cannot be held.
+pub(crate) fn resample_rows(
+    source: &dyn PixelRows,
+    dest: (u32, u32),
+    out: &mut [Pixel],
+) -> Result<(), ResampleError> {
+    let size = source.size();
+    let row = sample_count(size.0, 1)
+        .and_then(|samples| fallible::filled(samples, Pixel::TRANSPARENT))
+        .ok_or(ResampleError::OutOfMemory)?;
+    let image = ReadRows {
+        source,
+        size,
+        row: RefCell::new(row),
+    };
+    let region = whole(size.0, size.1);
+    resample_image(&image, region, dest, out, &mut ResampleScratch::new())
+}
+
+/// Resample `region` of `image` into the whole `dest_width`×`dest_height`
+/// image `out`, working in `scratch`.
+fn resample_image<R: Rows<Space = Premultiplied>>(
+    image: &R,
+    region: Region,
+    (dest_width, dest_height): (u32, u32),
+    out: &mut [Pixel],
+    scratch: &mut ResampleScratch,
+) -> Result<(), ResampleError> {
     let band = Band {
         window: whole(dest_width, dest_height),
         dest_width,
         dest_height,
     };
-    let samples = validate(&image, region, band)?;
-    if out.len() != samples {
+    if out.len() != validate(image, region, band)? {
         return Err(ResampleError::OutputSizeMismatch);
     }
     let rows = out.chunks_exact_mut((dest_width as usize).max(1));
-    filter_band(&image, region, band, rows, scratch)
+    filter_band(image, region, band, rows, scratch)
 }
 
 /// The `width`×`height` image `src` names, refused unless it has an area and
@@ -784,7 +856,7 @@ fn partition_point(range: Range<u32>, before: impl Fn(u32) -> bool) -> u32 {
 }
 
 /// The rectangle covering the whole of a `width`×`height` image.
-const fn whole(width: u32, height: u32) -> Region {
+pub(crate) const fn whole(width: u32, height: u32) -> Region {
     Region {
         x: 0,
         y: 0,
@@ -958,9 +1030,11 @@ fn copy_rows<'o, R: Rows>(
     let top = rows_plan.first_source();
     for (row, chunk) in (0..window.height).zip(out) {
         let source_y = top.saturating_add(row);
-        match src.row(source_y).and_then(|row| row.get(left..right)) {
-            Some(span) => chunk.copy_from_slice(span),
-            None => chunk.fill(blank),
+        let copied = src.with_row(source_y, |row| {
+            row.get(left..right).map(|span| chunk.copy_from_slice(span))
+        });
+        if copied.flatten().is_none() {
+            chunk.fill(blank);
         }
     }
 }
@@ -1499,24 +1573,25 @@ impl RowCache {
 /// A row outside the image — unreachable for a row a validated plan names —
 /// contributes nothing.
 fn filter_row<R: Rows>(src: &R, columns: &Axis, source_row: u32, out: &mut [i32]) {
-    let Some(pixels) = src.row(source_row) else {
+    let filtered = src.with_row(source_row, |pixels| {
+        // A filtered row is a whole number of samples by construction, so the
+        // ragged tail this splits off is always empty.
+        let (samples, _tail) = out.as_chunks_mut::<CHANNELS>();
+        for (slot, taps) in samples.iter_mut().zip(columns.rows()) {
+            let mut sums = [0i64; CHANNELS];
+            for tap in taps {
+                let Some(&pixel) = pixels.get(tap.source as usize) else {
+                    continue;
+                };
+                <R::Space as Space>::weigh(pixel, i64::from(tap.weight), &mut sums);
+            }
+            for (channel, sum) in slot.iter_mut().zip(sums) {
+                *channel = i32::try_from(descale(sum)).unwrap_or(i32::MAX);
+            }
+        }
+    });
+    if filtered.is_none() {
         out.fill(0);
-        return;
-    };
-    // A filtered row is a whole number of samples by construction, so the
-    // ragged tail this splits off is always empty.
-    let (samples, _tail) = out.as_chunks_mut::<CHANNELS>();
-    for (slot, taps) in samples.iter_mut().zip(columns.rows()) {
-        let mut sums = [0i64; CHANNELS];
-        for tap in taps {
-            let Some(&pixel) = pixels.get(tap.source as usize) else {
-                continue;
-            };
-            <R::Space as Space>::weigh(pixel, i64::from(tap.weight), &mut sums);
-        }
-        for (channel, sum) in slot.iter_mut().zip(sums) {
-            *channel = i32::try_from(descale(sum)).unwrap_or(i32::MAX);
-        }
     }
 }
 
@@ -1888,8 +1963,8 @@ impl Rows for SingleRow<'_> {
         self.y + 1
     }
 
-    fn row(&self, y: u32) -> Option<&[[u8; CHANNELS]]> {
-        (y == self.y).then_some(self.pixels.as_chunks::<CHANNELS>().0)
+    fn with_row<T>(&self, y: u32, read: impl FnOnce(&[[u8; CHANNELS]]) -> T) -> Option<T> {
+        (y == self.y).then(|| read(self.pixels.as_chunks().0))
     }
 }
 

@@ -7,6 +7,7 @@
 //! type without duplication. This module re-exports it so the
 //! rest of the compositor keeps referring to `crate::surface::Surface`.
 
+use tairix_display::FrameRow;
 use tairix_raster::{blend_solid_span, blend_span, DitherRow};
 
 use crate::color::Pixel;
@@ -44,6 +45,47 @@ pub(crate) fn blend_run(
         return 0;
     };
     blend_span(dst, src, factor, dither, column);
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// Pixels of a client's frame read at a time to be blended: enough that the
+/// blend, not the reading, is what a row costs.
+const FRAME_RUN_PIECE: usize = 256;
+
+/// [`blend_run`] for a run of a client's frame, read into pixels of the
+/// compositor's own, since the client's may change as they are blended.
+pub(crate) fn blend_frame_run(
+    dst: &mut [Pixel],
+    dst_x: i32,
+    src: FrameRow<'_>,
+    src_x: i32,
+    factor: u8,
+    dither: DitherRow,
+) -> u64 {
+    let Some(Overlap {
+        dst,
+        taken,
+        column,
+        len,
+    }) = overlap(dst, dst_x, src_x, src.len())
+    else {
+        return 0;
+    };
+    let mut held = [Pixel::TRANSPARENT; FRAME_RUN_PIECE];
+    let mut at = taken;
+    let mut column = column;
+    for dst in dst.chunks_mut(FRAME_RUN_PIECE) {
+        let read = src.within(at..at.saturating_add(dst.len())).read(&mut held);
+        blend_span(
+            dst,
+            held.get(..read).unwrap_or_default(),
+            factor,
+            dither,
+            column,
+        );
+        at = at.saturating_add(read);
+        column = column.wrapping_add(u32::try_from(read).unwrap_or(0));
+    }
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 

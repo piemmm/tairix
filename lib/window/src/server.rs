@@ -36,8 +36,8 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use tairix_abi::desktop::DesktopInfo;
@@ -255,24 +255,24 @@ const _: () = assert!(WINDOW_CLIPBOARD_REPLY_LEN <= WINDOW_REPLY_MAX);
 const _: () = assert!(WINDOW_AUTHORISED_OUTPUT_REPLY_MAX <= WINDOW_REPLY_MAX);
 
 /// The share of the machine's RAM one attested client may hold mapped in the
-/// session as window frames: half of it.
+/// session as window frames, in quarters: three of them.
 ///
 /// The *physical* memory behind those frames is the client's own allocation,
 /// already bounded by its address-space limit and by the machine; what this
 /// bound protects is the session, which must not let one client's windows
 /// crowd out every other client's ability to map and draw. Each window holds
-/// two frames, so half is what fits fifty terminal windows on a 256 MiB board
-/// and thirty full-screen ones on a 4 GiB machine driving a 4K display. A
-/// share admitting fewer, as an eighth of single frames did when it refused
-/// the twenty-seventh terminal window on that board, is a bound tighter than
-/// the machine rather than a defence.
-const CLIENT_FRAME_RAM_DIVISOR: u64 = 2;
+/// three frames, so three quarters is what fits fifty terminal windows on a
+/// 256 MiB board and thirty full-screen ones on a 4 GiB machine driving a 4K
+/// display. A share admitting fewer is a bound tighter than the machine rather
+/// than a defence.
+const CLIENT_FRAME_RAM_QUARTERS: u64 = 3;
 
 /// Frames of the session's own output one client may hold when the machine's
 /// RAM total is unknown.
 ///
 /// A window is clamped to the screen, so what a client can *show* is one
-/// frame; the rest is stacked-under, minimised, and double-buffered windows.
+/// frame; the rest is stacked-under and minimised windows, and the frames each
+/// draws ahead.
 /// Enough of those that no ordinary desktop meets the bound, and still a bound.
 const CLIENT_FRAME_SCREENFULS: u64 = 32;
 
@@ -304,7 +304,7 @@ const FOLDER_PICK_OPEN: &str = "the application has a folder pick open";
 /// desktop working under a bound instead of refusing every window.
 #[must_use]
 pub fn client_frame_budget_bytes(total_ram_bytes: u64, output_frame_bytes: usize) -> u64 {
-    let from_ram = total_ram_bytes / CLIENT_FRAME_RAM_DIVISOR;
+    let from_ram = total_ram_bytes / 4 * CLIENT_FRAME_RAM_QUARTERS;
     if from_ram > 0 {
         return from_ram;
     }
@@ -1688,38 +1688,30 @@ struct SlotAuthorisation {
     output: Option<Vec<u8>>,
 }
 
-/// What a [`FrameHost`] did with a frame it was shown.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FrameUse {
-    /// Read while it was shown, and never after.
-    Read,
-    /// Kept, to be read after: until the host is shown a later frame of the
-    /// window, it is asked for the frame back ([`FrameHost::frame_reclaimed`]),
-    /// or the window's region goes. No present's answer hands it back to the
-    /// client meanwhile.
-    Kept,
-}
-
 /// Where [`WindowServer::latch`] shows each window's newest presented frame:
 /// the compositor's side of a present, reached once a desktop frame rather
 /// than once a request.
 pub trait FrameHost {
-    /// Show `damage` of `frame`, window `window_id`'s newest presented frame,
-    /// exactly one frame of its region shaped as `surface`, answering whether
-    /// the frame was only read or is kept. A holder of the frame keeps the
-    /// region mapped.
+    /// Show `frame`, window `window_id`'s newest presented frame, exactly one
+    /// frame of its region shaped as `surface`, from now on: `damage` of it
+    /// changed, in the window's own pixels, nothing where only its view did. The
+    /// host reads it where it lies, whenever it composes, until it is shown a
+    /// later frame of the window or the window's region goes: no present's
+    /// answer hands it back to the client meanwhile. A holder of the frame keeps
+    /// the region mapped.
     ///
     /// # Errors
     ///
     /// Any [`Errno`] compositing fails with; the engine hands it to
-    /// [`Self::frame_refused`]. A refusal keeps what the host kept before.
+    /// [`Self::frame_refused`]. A refusal keeps showing the frame before, which
+    /// its client may then draw into.
     fn window_presented(
         &mut self,
         window_id: u64,
         surface: &DisplayMode,
         frame: &SharedFrame,
-        damage: &DamageList,
-    ) -> Result<FrameUse, Errno>;
+        damage: &Region,
+    ) -> Result<(), Errno>;
 
     /// Show `damage` of `view`, window `window_id`'s view, from `frame`: the
     /// view's rows of the newest presented frame, shaped as `surface`.
@@ -1745,13 +1737,8 @@ pub trait FrameHost {
     fn frame_refused(&mut self, window_id: u64, serial: u64, errno: Errno, first: bool);
 
     /// Window `window_id`'s present `serial`, and every one before it, is
-    /// what the desktop frame about to be composed shows of the window.
+    /// what the next desktop frame composed shows of the window.
     fn frame_latched(&mut self, window_id: u64, serial: u64);
-
-    /// Give back the frame of window `window_id` the host keeps, bringing up
-    /// to date from it what is still owed and reading it no more: a present's
-    /// answer is about to hand it to the client to draw into.
-    fn frame_reclaimed(&mut self, window_id: u64);
 }
 
 /// What [`WindowServer::release_frames`] let go of.
@@ -2488,14 +2475,16 @@ struct WindowRecord<R> {
     /// unmaps a hidden window's frames under memory pressure so the physical
     /// pages can actually go, which needs both sides to let go. The geometry
     /// stays, so the window still lays out, hit-tests, and re-attaches.
-    region: Option<Rc<R>>,
+    region: Option<Arc<R>>,
+    /// The region a resize replaced while the host showed a frame of it, and its
+    /// bytes: mapped for as long as the host holds that frame.
+    replaced: Option<(Weak<R>, u64)>,
     /// The frame presented since the last the session showed, and the
     /// present held behind it.
     pending: Pending,
-    /// The frame the host kept when it was shown ([`FrameUse::Kept`]), until
-    /// it is shown a later one, gives it back, or a resize or a release takes
-    /// the region it lies in.
-    kept: Option<u32>,
+    /// The frame the host shows, until it is shown a later one, or a resize or
+    /// a release takes the region it lies in.
+    shown: Option<u32>,
     /// A `PickFile` was accepted for this purpose and its conclusion
     /// (`FilePicked`, `FolderPicked`, `PathPicked` or `PickCancelled`) has not been
     /// delivered yet. At most one pick is pending per window; the engine sets
@@ -2581,9 +2570,10 @@ impl<R> WindowRecord<R> {
             view: None,
             frame_count: opened.frame_count,
             frame_len: opened.frame_len,
-            region: Some(Rc::new(region)),
+            region: Some(Arc::new(region)),
+            replaced: None,
             pending: Pending::new(),
-            kept: None,
+            shown: None,
             pick_pending: None,
             picked_name: None,
             picked_path: None,
@@ -2801,10 +2791,36 @@ impl<R> WindowRecord<R> {
         (self.frame_len as u64).saturating_mul(u64::from(self.frame_count))
     }
 
-    /// Whether the host keeps a frame of the window other than `named`, so an
-    /// answer handing back every frame but `named` would hand back that one.
-    fn keeps_other_than(&self, named: Option<u32>) -> bool {
-        self.kept.is_some() && self.kept != named
+    /// Bytes of a region a resize replaced that the host still shows a frame of.
+    fn replaced_bytes(&self) -> u64 {
+        let replaced = self.replaced.as_ref();
+        replaced.map_or(
+            0,
+            |(region, bytes)| {
+                if region.strong_count() > 0 {
+                    *bytes
+                } else {
+                    0
+                }
+            },
+        )
+    }
+
+    /// Bytes that stay mapped past a resize of the window, until the host is shown
+    /// a frame of the new region.
+    fn kept_by_a_resize(&self) -> u64 {
+        if self.shown.is_some() {
+            self.mapped_bytes()
+        } else {
+            self.replaced_bytes()
+        }
+    }
+
+    /// Whether the host shows the frame after `named`, the one a present of
+    /// `named` has its client draw into next.
+    fn shows_after(&self, named: u32) -> bool {
+        let next = named.saturating_add(1);
+        self.shown == Some(if next < self.frame_count { next } else { 0 })
     }
 }
 
@@ -2911,7 +2927,8 @@ impl<M: ShmMapper> WindowServer<M> {
     }
 
     /// How many windows `owner` holds here and the bytes of frame they hold
-    /// mapped, ignoring window `except` (the one a resize is replacing).
+    /// mapped, a replaced region the host still shows among them, ignoring window
+    /// `except` (the one a resize is replacing).
     ///
     /// One pass over the live windows rather than a running per-client tally:
     /// it runs once for each mapping operation — a create, a resize — whose
@@ -2923,7 +2940,10 @@ impl<M: ShmMapper> WindowServer<M> {
             .iter()
             .filter(|(id, record)| record.owner == owner && Some(**id) != except)
             .fold((0, 0u64), |(windows, bytes), (_, record)| {
-                (windows + 1, bytes.saturating_add(record.mapped_bytes()))
+                let held = record
+                    .mapped_bytes()
+                    .saturating_add(record.replaced_bytes());
+                (windows + 1, bytes.saturating_add(held))
             })
     }
 
@@ -4389,17 +4409,6 @@ impl<M: ShmMapper> WindowServer<M> {
         }
     }
 
-    /// Hang an attached window from a panel row of `caller`'s live chain,
-    /// returning the minted window id.
-    ///
-    /// The chain is the scope: the named window must be the caller's own and
-    /// must hold `open_id` unanswered, so a surface for a chain that has
-    /// already closed is unrepresentable rather than merely refused. One
-    /// panel hangs per chain — a chain's deepest child is a plate or a
-    /// panel, never both — and a second while one is live is refused. The
-    /// host decides whether the pointer is still on the row and must accept
-    /// before anything is recorded, so a late or refused panel leaves no
-    /// window, no mapping, and no id spent.
     /// Re-map `caller`'s window `window_id` onto a fresh frame region of
     /// the new geometry, keeping its id, owner, event route, and pending
     /// pick state.
@@ -4407,8 +4416,8 @@ impl<M: ShmMapper> WindowServer<M> {
     /// The new region is mapped and validated to hold every frame before
     /// anything is committed; the host is told before the swap, so a
     /// refused resize leaves the old mapping intact (fail closed). On
-    /// success the old region is dropped (the mapper's cue to unmap) as
-    /// the record adopts the new one.
+    /// success the old region is dropped as the record adopts the new one, and
+    /// unmapped once the host shows no frame of it.
     fn resize(
         &mut self,
         host: &mut dyn WindowHost,
@@ -4417,16 +4426,17 @@ impl<M: ShmMapper> WindowServer<M> {
     ) -> Result<(), Errno> {
         // Ownership first: a window the caller does not own answers
         // exactly like one that never existed, leaking nothing.
-        owned_window(&self.windows, caller, spec.window_id)?;
+        let kept = owned_window(&self.windows, caller, spec.window_id)?.kept_by_a_resize();
         let frame_len = frame_bytes(&spec.surface, spec.view.as_ref())?;
         let total = frame_len
             .checked_mul(spec.frame_count as usize)
             .ok_or(Errno::LengthOutOfRange)?;
-        // The new geometry replaces this window's own frames, so it is the
-        // one excluded from what the client already holds. A resize is how a
-        // client grows its mapped bytes without opening a window, which is
-        // exactly what a per-client *count* could never bound.
-        if !self.client_frames_fit(caller, total as u64, Some(spec.window_id)) {
+        // The new geometry replaces this window's own frames, but for those the
+        // host still shows one of. A resize is how a client grows its mapped
+        // bytes without opening a window, which is exactly what a per-client
+        // *count* could never bound.
+        let held = (total as u64).saturating_add(kept);
+        if !self.client_frames_fit(caller, held, Some(spec.window_id)) {
             return Err(Errno::NoSpace);
         }
         let region = self.mapper.map(caller, spec.shm_handle, total)?;
@@ -4437,11 +4447,14 @@ impl<M: ShmMapper> WindowServer<M> {
         // released, so this re-lookup cannot miss.
         if let Some(record) = self.windows.get_mut(&spec.window_id) {
             record.surface = spec.surface;
+            if let (Some(region), Some(_)) = (&record.region, record.shown) {
+                record.replaced = Some((Arc::downgrade(region), kept));
+            }
             record.view = spec.view;
             record.frame_count = spec.frame_count;
             record.frame_len = frame_len;
-            record.region = Some(Rc::new(region));
-            record.kept = None;
+            record.region = Some(Arc::new(region));
+            record.shown = None;
             // What was pending named a frame of the region just dropped, and
             // the present held behind it was recorded, so it is answered.
             self.unshown.count_out(&record.pending);
@@ -4458,14 +4471,11 @@ impl<M: ShmMapper> WindowServer<M> {
     /// as `ticket`, answering whether that answer is withheld.
     ///
     /// Recorded, not shown: [`Self::latch`] shows it with the desktop's next
-    /// frame. Its answer hands the client back every frame but the one named,
-    /// so it is given at once only while the session reads no other: none is
-    /// unshown and the host keeps none. One replacing an unshown frame is held
-    /// until the frame it names is shown or refused, or something supersedes
-    /// it, so a client drawing faster than the desktop shows frames draws at
-    /// most two a desktop frame rather than frames nobody sees. One behind a
-    /// kept frame is held until the host lets that frame go, which paces a
-    /// window the host reads straight from to one frame a desktop frame.
+    /// frame. Its answer hands the client the frame after the one named, so it
+    /// is held while the host shows that one, until the frame named is shown or
+    /// refused, or something supersedes it. One replacing an unshown frame is
+    /// held as long, so a client drawing faster than the desktop shows frames
+    /// draws at most two a desktop frame rather than frames nobody sees.
     fn present(
         &mut self,
         (caller, ticket): (ProcId, u64),
@@ -4492,7 +4502,7 @@ impl<M: ShmMapper> WindowServer<M> {
         if record.region.is_none() {
             return Err(Errno::NotAttached);
         }
-        let held = record.pending.frame.is_some() || record.keeps_other_than(Some(frame_index));
+        let held = record.pending.frame.is_some() || record.shows_after(frame_index);
         self.unshown.count_out(&record.pending);
         record.pending.record(
             (frame_index, serial),
@@ -4504,11 +4514,12 @@ impl<M: ShmMapper> WindowServer<M> {
         Ok(held && self.answers.hold(&mut record.pending, caller, ticket))
     }
 
-    /// Show every window's newest presented frame through `host`, once a
-    /// desktop frame: a client presenting faster than the desktop draws costs
-    /// one conversion a frame, never one a present. A refused frame is tried
-    /// again with each, until it shows or a later present replaces it. Either
-    /// way the present held behind the frame falls due: it was recorded.
+    /// Show every window's newest presented frame through `host`: once a desktop
+    /// frame, or once an output period while no frame can reach the screen, so a
+    /// client is held to the same pace with it dark as lit and never stalls
+    /// behind it. A refused frame is tried again with each, until it shows or a
+    /// later present replaces it. Either way the present held behind the frame
+    /// falls due: it was recorded.
     pub fn latch(&mut self, host: &mut dyn FrameHost) {
         if self.unshown.is_empty() {
             return;
@@ -4529,54 +4540,24 @@ impl<M: ShmMapper> WindowServer<M> {
                         }
                     }
                 }
-                Self::answer(
-                    &mut self.answers,
-                    host,
-                    window_id,
-                    record,
-                    Some(frame_index),
-                );
+                self.answers.release(&mut record.pending, record.owner);
             }
             unshown.count_in(&record.pending);
         }
         self.unshown = unshown;
     }
 
-    /// Let the answer `record`, window `window_id`'s, holds fall due, the host
-    /// first giving back any frame it keeps but `named`, the one that present
-    /// named: the answer hands the client every other.
-    fn answer(
-        answers: &mut Outbox,
-        host: &mut dyn FrameHost,
-        window_id: u64,
-        record: &mut WindowRecord<M::Region>,
-        named: Option<u32>,
-    ) {
-        if record.pending.withheld.is_none() {
-            return;
-        }
-        if record.keeps_other_than(named) {
-            host.frame_reclaimed(window_id);
-            record.kept = None;
-        }
-        answers.release(&mut record.pending, record.owner);
-    }
-
     /// Show what changed of `record`'s window `window_id` in `frame`, frame
-    /// `index` of its region: its own rows, recording whether the host kept
-    /// them, then its view's.
+    /// `index` of its region: its own rows, then its view's.
     fn show(
         host: &mut dyn FrameHost,
         window_id: u64,
         record: &mut WindowRecord<M::Region>,
         (frame, index): (&SharedFrame, u32),
     ) -> Result<(), Errno> {
-        if !record.pending.damage.is_empty() {
-            let damage = damage_of(&record.pending.damage, &record.surface)?;
-            let used = host.window_presented(window_id, &record.surface, frame, &damage)?;
-            record.kept = (used == FrameUse::Kept).then_some(index);
-        }
         let pending = &record.pending;
+        host.window_presented(window_id, &record.surface, frame, &pending.damage)?;
+        record.shown = Some(index);
         if let Some(view) = record
             .view
             .as_ref()
@@ -4606,21 +4587,6 @@ impl<M: ShmMapper> WindowServer<M> {
         self.answers.held > 0
     }
 
-    /// Answer every held present without showing its frame, which stays
-    /// pending for the desktop's next: the session's turn while no frame can
-    /// reach the screen, taken once an output period, so a client is held to
-    /// the same pace with the screen dark as lit and never stalls behind it.
-    /// `host` first gives back a frame it keeps that the answer hands back.
-    pub fn release_answers(&mut self, host: &mut dyn FrameHost) {
-        if self.answers.held == 0 {
-            return;
-        }
-        for (&window_id, record) in &mut self.windows {
-            let named = record.pending.frame;
-            Self::answer(&mut self.answers, host, window_id, record, named);
-        }
-    }
-
     /// Send every answer due through `reply`, which carries a ticket's reply
     /// frame to its caller, oldest first. Each is a withheld present's, so
     /// `Ok`: the present was recorded and its client may draw its other
@@ -4647,7 +4613,7 @@ impl<M: ShmMapper> WindowServer<M> {
         record: &WindowRecord<M::Region>,
         frame_index: u32,
     ) -> Result<SharedFrame, Errno> {
-        let region: Rc<dyn FrameRegion> = record.region.clone().ok_or(Errno::NotAttached)?;
+        let region: Arc<dyn FrameRegion> = record.region.clone().ok_or(Errno::NotAttached)?;
         let base = (frame_index as usize)
             .checked_mul(record.frame_len)
             .ok_or(Errno::DeviceFault)?;
@@ -5767,7 +5733,7 @@ impl<M: ShmMapper> WindowServer<M> {
         let bytes = record.mapped_bytes();
         // Dropping the region is the unmap: the mapper owns that side.
         record.region = None;
-        record.kept = None;
+        record.shown = None;
         self.unshown.count_out(&record.pending);
         let dropped = record.pending.dropped();
         record.pending.clear();

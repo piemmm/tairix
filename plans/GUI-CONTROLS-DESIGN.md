@@ -1252,6 +1252,7 @@ A `WindowFrame` is the window-manager-owned boundary around one client viewport.
 The title bar combines application identity, title text, a stable drag region, and the window commands.
 
 - The four commands sit in **two corner clusters**, not one group: `PutToBack` then `Close` inset into the leading corner, `Minimize` then `SizeToggle` inset into the trailing one. That left-to-right order is also the keyboard traversal order, so an arrow key moves the focus ring the way the eye reads. Placement and order are fixed, never a theme value (§6).
+- **A command its window does not support is not in the band** (`WindowFurnitureState::supports`): `Close` or `Minimize` where the application does not take it, `SizeToggle` where the window cannot be resized. Those left close up into their corners, and the title takes the room; nothing greyed is drawn. `PutToBack` is in every window's band. The narrowest band stays the one that seats all four, so a command a window comes to support finds its room.
 - The identity icon and title text are one group, **left-justified in the span the clusters leave between them**: the icon one gap past the leading cluster, the text after it. The group therefore starts in the same place whatever the title says and however wide the window is, so the eye finds it without hunting.
 - The title text uses a single line. A group too wide for the span keeps its leading edge and truncates the tail with an ellipsis on the right; it never overlaps a control.
 - The identity icon is drawn **desaturated by activation**: it keeps nearly all its colour on the active frame and none of it on an inactive one, so an unfocused window's icon reads as quiet as its muted title. One shared saturation reduction does it as the artwork lands, so the owner still caches one full-colour icon per (bundle, pixel side).
@@ -1276,7 +1277,6 @@ A window command is **bar-seated** (§6): no perimeter of its own in any state, 
 | Hover | The plate lifts to the shared hover wash — lighter on a dark theme, darker on a light one, by the amount every other control moves — without changing title-bar geometry. |
 | Pressed | Firm compression and captured press state until release or cancel. |
 | Keyboard focus | Visible focus ring distinct from hover and window activation. |
-| Disabled | Muted plate and glyph, no command dispatch, and an inspectable reason. |
 
 Pressing a window control on an inactive frame activates that frame and arms the same control in one interaction. Releasing over the armed control invokes it; moving away or cancelling does not. The press is never forwarded into the client surface.
 
@@ -1288,7 +1288,7 @@ The close button represents `WindowControlKind::Close` and is not a force-termin
 - The application may close immediately, reject the request with a user-facing reason, or present an unsaved-work decision surface while keeping the window open.
 - A non-responsive application remains a recovery case. `Force Action` or process termination uses the separate destructive recovery path and its capability checks.
 - The close glyph and accessible label identify `Close <window title>`. A theme may use danger emphasis on hover or press, but the idle button need not appear permanently destructive.
-- A non-closable surface retains the control slot and renders it disabled with an explanation. Close availability must not shift neighboring title-bar controls.
+- A window whose application does not support closing has no close button (§11.18).
 
 ### 11.20 MinimizeButton
 
@@ -1299,6 +1299,7 @@ The minimize button represents `WindowControlKind::Minimize`.
 - The restored rectangle is preserved independently of the maximized rectangle.
 - A minimize transition may route visually toward the taskbar when motion is enabled. Reduced-motion mode changes state immediately without a travel animation.
 - Minimize is distinct from `PutToBack`: minimized windows are hidden from the workspace; put-to-back windows remain visible when not covered.
+- A window whose application does not support minimizing has no minimize button (§11.18).
 
 ### 11.21 PutToBackButton
 
@@ -1307,7 +1308,6 @@ The put-to-back button represents `WindowControlKind::PutToBack`.
 - Activation moves the window to the bottom of the normal stacking order for its current workspace and activates the next eligible window.
 - The window remains mapped, visible where not occluded, and represented by the same taskbar item. Its process and jobs are unaffected.
 - The glyph uses stacked plates with a backward or downward cue, and the accessible label is `Put window to back`.
-- Modal ownership, pinned system surfaces, or session policy may disable the action. The disabled state explains the constraint.
 - Repeated activation is idempotent once the window is already at the back of its allowed stack.
 
 ### 11.22 SizeToggleButton
@@ -1318,7 +1318,7 @@ The size-toggle button represents `WindowControlKind::SizeToggle`.
 - In `WindowSizeState::Maximized`, the glyph and accessible label describe the next action: `Restore`.
 - Maximize fills the current session work area, not the physical display bounds, and is not fullscreen. Fullscreen is `WindowSizeState::Fullscreen`, reached only by the owning application asking over the window channel; the toggle offers Maximize and Restore and nothing else, and is not rendered at all while the window is fullscreen (`plans/COMPOSITOR-WORK.md` Stage J).
 - Restore returns to the saved logical rectangle. If the work area, scale, or display arrangement changed, the window manager revalidates and clamps that rectangle so a usable title bar remains reachable.
-- Fixed-size or otherwise non-resizable windows render the control disabled with a concise reason.
+- A fixed-size or otherwise non-resizable window has no size toggle (§11.18).
 - The transition preserves client content and scroll position. Reduced-motion mode uses an immediate geometry change.
 
 ### 11.23 ResizeGrabber
@@ -2946,7 +2946,7 @@ A control or control family is ready when the following are true:
 - Progress and pressure state come from typed models.
 - Tests cover measurement, state transitions, theme switching, reduced motion, and denied actions.
 - Documentation explains the control's public behavior and the meaning of each state.
-- Window-frame tests cover active, inactive, attention, maximize, restore, minimize, put-to-back, cooperative close, and disabled command states.
+- Window-frame tests cover active, inactive, attention, maximize, restore, minimize, put-to-back and cooperative close, and a band without each command a window does not support.
 - Move, resize, and scrollbar-thumb tests cover pointer capture, cancellation, exact pointer tracking, and constraint clamping.
 - Scrollbar tests cover zero overflow, proportional thumb math, minimum thumb size, line and page steps, range changes during drag, both orientations, and keyboard access.
 - Restore-rectangle tests cover work-area, display, and logical-scale changes while keeping the title bar reachable.

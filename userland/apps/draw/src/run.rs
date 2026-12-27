@@ -614,7 +614,7 @@ mod program {
         // The reclaim bookkeeping's audit sink, borrowed for the program's life.
         static LOG_SINK: tairix_rt::LogSink = tairix_rt::LogSink;
         let (width, height) = desktop.window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
-        let frame = app::region_bytes(&app::mode_for(width, height), app::FRAME_COUNT).unwrap_or(0);
+        let frame = app::region_bytes(&app::mode_for(width, height), 1).unwrap_or(0);
         let cache = artwork_cache(
             "draw.icon-artwork",
             SEAT_PRIMARY,

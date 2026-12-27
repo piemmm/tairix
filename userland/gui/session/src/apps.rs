@@ -63,7 +63,7 @@ use tairix_icon::{
     IconPicture, IconRequest, MAX_ARTWORK_BYTES,
 };
 use tairix_proglib::{Catalog, EntryId, IconAsset};
-use tairix_raster::{Region, Surface};
+use tairix_raster::Surface;
 use tairix_taskbar::{
     slot_has_picker, AppIdentity, AppSlot, LibraryIconRequest, PickerEntry, TaskId, Taskbar,
 };
@@ -430,13 +430,7 @@ fn fitted(picture: &Surface, side: u32) -> Option<Surface> {
         None
     } else {
         let (across, down) = tairix_geometry::fit_within(width, height, side)?;
-        let whole = Region {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        Some(picture.resampled(whole, across, down).ok()?)
+        Some(picture.resampled(picture.whole(), across, down).ok()?)
     };
     let shown = shown.as_ref().unwrap_or(picture);
     let at = |room: u32, extent: u32| i32::try_from((room - extent) / 2).unwrap_or(0);
@@ -1026,29 +1020,6 @@ fn entry_icon_path(catalog: &Catalog, id: &EntryId) -> Option<String> {
         entry.bundle().as_str(),
         asset.as_str()
     ))
-}
-
-/// Scale `frame` down to a `width`×`height` picker thumbnail through the
-/// shared rasteriser.
-///
-/// A window's content surface is the session's own copy of the application's
-/// last presented frame — pixels it already holds, so no new authority is
-/// involved — and the scaling is `lib/raster`'s one resampler, never a
-/// second one here. It stays in the premultiplied space both surfaces are
-/// already stored in, so a thumbnail costs one allocation and one filter pass
-/// rather than a straight-alpha round trip and two copies of the whole frame.
-/// `None` for a frame or a cell that cannot be resampled (either is empty, or
-/// the destination cannot be allocated), which leaves the cell drawing its
-/// application's glyph rather than a hole.
-#[must_use]
-pub fn thumbnail(frame: &Surface, width: u32, height: u32) -> Option<Surface> {
-    let region = Region {
-        x: 0,
-        y: 0,
-        width: frame.width(),
-        height: frame.height(),
-    };
-    frame.resampled(region, width, height).ok()
 }
 
 /// The cells a hover picker shows for the application at strip index `app`:

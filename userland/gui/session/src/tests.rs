@@ -71,7 +71,7 @@ use crate::shell::{SettleWork, Timed};
 use crate::{
     deliver_pending_open, desktop_info, drop_is_noteworthy, load_icon_set, load_library,
     load_programs, maybe_send_seat_report, open_tray, picker_cells, resolve_launch,
-    resolve_library_icons, resolve_window_identities, serve_switchboard_request, thumbnail,
+    resolve_library_icons, resolve_window_identities, serve_switchboard_request,
     tool_move_abandoned_event, tool_move_event, AppBarService, AppGroup, ArtworkFileReader,
     BundleIndex, DesktopSession, DesktopShell, DocumentRelay, FrameContent, FramePacer,
     FrameReportGate, Handover, InputSource, Launch, LaunchHost, LaunchTable, LaunchTarget,
@@ -83,7 +83,7 @@ use crate::{
     MIN_FRAME_REPORT_INTERVAL_NS, SWITCHBOARD_RUN_PATH,
 };
 use tairix_svg::font::NoFonts;
-use tairix_window::{FrameUse, WindowSizing};
+use tairix_window::WindowSizing;
 
 /// A valid SVG asset (a single filled triangle on a square grid) that decodes
 /// to a non-empty vector form, so loading it is observably different from the
@@ -9488,28 +9488,6 @@ fn only_the_manifest_takes_a_bundle_off_the_bar_not_an_unreadable_one() {
 }
 
 #[test]
-fn a_thumbnail_scales_a_windows_frame_to_the_cell() {
-    let magenta = Color {
-        r: 255,
-        g: 0,
-        b: 255,
-        a: 255,
-    };
-    let frame = Surface::filled(200, 120, magenta.premultiply()).expect("a frame");
-    let scaled = thumbnail(&frame, 40, 24).expect("scaled");
-    assert_eq!((scaled.width(), scaled.height()), (40, 24));
-    assert_eq!(
-        scaled.get(20, 12),
-        Some(magenta.premultiply()),
-        "the window's own pixels, resampled rather than re-drawn"
-    );
-    // A degenerate frame or cell is refused rather than guessed at, so the
-    // cell falls back to the application's glyph.
-    assert!(thumbnail(&frame, 0, 24).is_none());
-    assert!(thumbnail(&Surface::new(0, 0).expect("empty"), 8, 8).is_none());
-}
-
-#[test]
 fn picker_cells_caption_each_window_and_refuse_below_a_choice() {
     let mut bar = tairix_taskbar::Taskbar::new(
         TaskbarConfig::bottom_bar(1000, 800),
@@ -17856,7 +17834,7 @@ fn open_parent_and_popup(
                 &vec![0u8; 320 * 240 * 4],
                 &whole(&served_mode(320, 240)),
             ),
-            Ok(FrameUse::Read)
+            Ok(())
         );
         assert_eq!(
             host.popup_opened(2, 1, offset.0, offset.1, &served_mode(popup.0, popup.1)),
@@ -17896,7 +17874,7 @@ fn open_parent_and_tool(
                 &vec![0u8; 320 * 240 * 4],
                 &whole(&served_mode(320, 240)),
             ),
-            Ok(FrameUse::Read)
+            Ok(())
         );
         let spec = tairix_window::ToolSpec {
             transient: tairix_window::TransientSpec {
@@ -18070,7 +18048,7 @@ fn open_mapped(host: &mut ShellWindowHost<'_>, owner: u8, id: u64) {
     );
     assert_eq!(
         host.window_presented(id, &mode, &vec![0u8; 64 * 48 * 4], &whole(&mode)),
-        Ok(FrameUse::Read)
+        Ok(())
     );
 }
 
@@ -18366,7 +18344,7 @@ fn a_maximized_window_whose_bars_moved_under_a_press_is_told_its_client_when_it_
 }
 
 #[test]
-fn a_close_its_application_does_not_support_is_pressed_to_no_end() {
+fn a_close_its_application_does_not_support_leaves_the_title_band() {
     let mut shell = shell();
     let mut comp = compositor();
     let mut windows = SessionWindows::new();
@@ -18374,6 +18352,18 @@ fn a_close_its_application_does_not_support_is_pressed_to_no_end() {
         open_mapped(host, 1, 1);
     });
     let wm = windows.wm_id(1).expect("live");
+    let close = |comp: &Compositor| {
+        let bounds = comp.window(wm).expect("live").bounds();
+        let scale = comp.scale();
+        let frame = comp.window_frame(wm).expect("decorated");
+        let band = frame.layout(bounds, scale, comp.theme()).title_bar;
+        let layout = frame.title_bar().layout(band, scale, comp.theme());
+        let seated = layout.controls().iter();
+        seated
+            .copied()
+            .find_map(|(kind, cell)| (kind == WindowControlKind::Close).then(|| cell.center()))
+    };
+    let was = close(&comp).expect("every command until it says otherwise");
     let declared = with_window_host(&mut shell, &mut comp, &mut windows, |host| {
         host.furniture_declared(
             1,
@@ -18384,26 +18374,18 @@ fn a_close_its_application_does_not_support_is_pressed_to_no_end() {
         )
     });
     assert_eq!(declared, Ok(()));
-    let bounds = comp.window(wm).expect("live").bounds();
-    let scale = comp.scale();
-    let frame = comp.window_frame(wm).expect("decorated");
-    let band = frame.layout(bounds, scale, comp.theme()).title_bar;
-    let close = frame
-        .title_bar()
-        .layout(band, scale, comp.theme())
-        .controls()
-        .iter()
-        .find(|(kind, _)| *kind == WindowControlKind::Close)
-        .expect("its slot kept")
-        .1
-        .center();
-    let _ = shell.handle(moved(close.x, close.y), &mut comp, 0);
+    assert!(comp.has_damage(), "the band is drawn without it");
+    assert_eq!(close(&comp), None);
+    let _ = shell.handle(moved(was.x, was.y), &mut comp, 0);
     let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
     let released = shell.handle(PRIMARY_RELEASE, &mut comp, 0);
     assert!(
         !matches!(
             released,
-            crate::ShellOutcome::WindowManager(InputResponse::WindowControl { .. })
+            crate::ShellOutcome::WindowManager(InputResponse::WindowControl {
+                control: WindowControlKind::Close,
+                ..
+            })
         ),
         "{released:?}"
     );
@@ -18457,6 +18439,38 @@ fn a_window_with_no_frame_has_nowhere_to_hold_bars() {
         host.scroll_bars_declared(2, &tall_bars(ScrollBarPlace::Over))
     });
     assert_eq!(refused, Err(Errno::NotSupported));
+}
+
+/// A layer surface grows no larger by a resize than it may be opened: a refusal
+/// leaves it the size it was.
+#[test]
+fn a_layer_surface_is_resized_only_within_the_bound_it_opens_in() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let max = tairix_abi::window_ipc::DESKTOP_LAYER_MAX_SIDE_LOGICAL;
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        let opened = host.layer_opened(
+            window_owner(1),
+            2,
+            &served_mode(32, 32),
+            40,
+            40,
+            LayerDepth::Above,
+        );
+        assert_eq!(opened, Ok(()));
+        for (size, resized) in [
+            ((max, 48), Ok(())),
+            ((max + 1, 48), Err(Errno::LengthOutOfRange)),
+            ((48, max + 1), Err(Errno::LengthOutOfRange)),
+        ] {
+            let resize = host.window_resized(2, &served_mode(size.0, size.1), None);
+            assert_eq!(resize, resized, "{size:?}");
+        }
+    });
+    let wm = windows.wm_id(2).expect("live");
+    let size = comp.window(wm).map(tairix_wm::Window::client_size);
+    assert_eq!(size, Some((max, 48)));
 }
 
 #[test]
@@ -19269,7 +19283,7 @@ fn hovering_an_open_popup_repaints_only_the_popup() {
                 &vec![0x40; (popup_bounds.width * popup_bounds.height * 4) as usize],
                 &whole(&served_mode(popup_bounds.width, popup_bounds.height)),
             ),
-            Ok(FrameUse::Read)
+            Ok(())
         );
     });
 
@@ -20588,7 +20602,7 @@ fn a_popup_over_a_frosted_window_never_reblurs_it() {
                 &frame,
                 &whole(&served_mode(220, 180))
             ),
-            Ok(FrameUse::Read)
+            Ok(())
         );
     });
     comp.composite();
@@ -21797,7 +21811,7 @@ fn chain_wanting_a_window(
             &vec![0u8; 64 * 48 * 4],
             &whole(&served_mode(64, 48)),
         ),
-        Ok(FrameUse::Read)
+        Ok(())
     );
     let item = AppMenuItemId::new(1).expect("non-zero");
     let mut rows = AppMenu::EMPTY;

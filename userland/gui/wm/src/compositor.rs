@@ -30,7 +30,9 @@ use tairix_abi::window_ipc::{
     ScrollAxis, ScrollBars, ScrollRequest, StackPlace, WindowFurniture, WindowView,
 };
 use tairix_abi::{DriverError, Errno};
-use tairix_display::{damage_list, scanout_len, ChannelOrder, LayerPresenter, Presenter};
+use tairix_display::{
+    damage_list, scanout_len, ChannelOrder, ClientFrame, LayerPresenter, Presenter, SharedFrame,
+};
 
 use tairix_collections::SmallVec;
 use tairix_controls::{
@@ -66,7 +68,7 @@ use crate::surface::{blend_run, Surface};
 use crate::view::View;
 use crate::window::{
     Attachment, CursorHint, OpaqueRun, Placement, PointerCatch, ResizeBounds, RowLayer, Window,
-    WindowId, WindowRow,
+    WindowId, WindowPicture, WindowRow,
 };
 use tairix_controls::{FurnitureHit, RootViewport};
 
@@ -355,8 +357,8 @@ pub struct Compositor {
     /// What of a frame a display's back frame lacks beyond what its composite
     /// encodes, held for reuse.
     missed: Region,
-    /// What a client's present changed in its window's content, held here and
-    /// cleared per present so presenting allocates nothing.
+    /// What a client's present changed of its window, held here and cleared per
+    /// present so presenting allocates nothing.
     present_changes: Region,
     /// A region routed to a layer, clipped and made the layer's own, kept for
     /// its buffer.
@@ -376,9 +378,6 @@ pub struct Compositor {
     zone_rest: Region,
     /// The screen capture the session has armed, while it has one.
     capture: Option<capture::Armed>,
-    /// The promoted window presented straight from its client's frame, while
-    /// one is.
-    direct: Option<direct::Direct>,
     /// What frames laid straight into a display's own memory showed that the
     /// back buffer has not composed.
     direct_hidden: Region,
@@ -606,7 +605,6 @@ impl Compositor {
             plane_bytes: Vec::new(),
             zone_rest: Region::new(),
             capture: None,
-            direct: None,
             direct_hidden: Region::new(),
             direct_changed: Region::new(),
             #[cfg(test)]
@@ -838,6 +836,18 @@ impl Compositor {
     /// it nothing.
     fn mark_overlay(&mut self, rect: Rect) {
         self.damage.add(rect);
+    }
+
+    /// Mark what the pointer overlay's own pixels changed since it was last
+    /// drawn, where it was among them.
+    pub(super) fn mark_pointer(&mut self) {
+        let mut owed: ArrayVec<Rect, MAX_OWED> = ArrayVec::new();
+        self.pointer.settle(|rect| {
+            let _ = owed.try_push(rect);
+        });
+        for rect in owed {
+            self.mark_overlay(rect);
+        }
     }
 
     /// Mark `rect` for re-encoding: the composed pixels there are current, and
@@ -1406,11 +1416,11 @@ impl Compositor {
     /// # Why this is a policy and not a cache
     ///
     /// Window furniture is a keyed LRU cache ([`crate::chrome`]) because
-    /// losing a strip costs only a re-render. Content is different: the
-    /// compositor holds the *only* copy of a window's pixels, so evicting
-    /// a visible window's content is a visible defect, not a slowdown, and
-    /// no recency ordering can make it safe. Content is therefore released
-    /// by an explicit ladder over the *same* [`PressureGauge`] and the same
+    /// losing a strip costs only a re-render. Content is different: nothing
+    /// but a window's client can draw it again, so evicting a visible
+    /// window's is a visible defect, not a slowdown, and no recency ordering
+    /// can make it safe. Content is therefore released by an explicit ladder
+    /// over the *same* [`PressureGauge`] and the same
     /// [`tairix_reclaim::shrink_target`] ordering the caches obey — one
     /// memory model, two mechanisms suited to two different kinds of
     /// memory. Do not turn this into a cache.
@@ -1434,8 +1444,8 @@ impl Compositor {
     ///
     /// A **visible** window is never released, at any band. The screen is
     /// composited from its pixels, so a release would have to ask its app to
-    /// present at once, and the present establishes the same buffer again:
-    /// the memory comes straight back, and the repaint is spent for nothing.
+    /// present at once: the memory comes straight back, and the repaint is
+    /// spent for nothing.
     ///
     /// A released window is not asked to present either, for the same
     /// reason: the pixels would be nobody's to see. It is asked by
@@ -1482,7 +1492,6 @@ impl Compositor {
         }
         let bytes = window.release_content();
         let id = window.id();
-        self.forget_direct(id);
         if bytes > 0 && !self.released_notices.contains(&id) {
             self.released_notices.push(id);
         }
@@ -1492,11 +1501,10 @@ impl Compositor {
     /// Take every window whose content was released while hidden, leaving the
     /// queue empty.
     ///
-    /// The embedder tells each one's client that the session let go of its
-    /// frames ([`tairix_abi::window_ipc::WindowEvent::ContentReleased`]) and
-    /// unmaps its side, which is what turns a release into pages the machine
-    /// gets back: the compositor's own copy is one of three, and the other two
-    /// are the client's.
+    /// The embedder unmaps each one's frames and tells its client so
+    /// ([`tairix_abi::window_ipc::WindowEvent::ContentReleased`]), which is what
+    /// turns a release into pages the machine gets back: they are the client's,
+    /// and go only once both sides have let go.
     pub fn take_released_notices(&mut self) -> Vec<WindowId> {
         core::mem::take(&mut self.released_notices)
     }
@@ -1509,8 +1517,8 @@ impl Compositor {
         core::mem::take(&mut self.rebanded)
     }
 
-    /// Heap bytes every window's retained content pixels currently
-    /// occupy — what [`release_content_under_pressure`] has to give back.
+    /// Bytes every window's content pixels currently occupy, its client's where
+    /// they are its — what [`release_content_under_pressure`] has to give back.
     ///
     /// [`release_content_under_pressure`]: Self::release_content_under_pressure
     #[must_use]
@@ -1825,9 +1833,9 @@ impl Compositor {
     /// that arrives before the first present asks its client to redraw
     /// instead of showing the desktop through it.
     ///
-    /// No allocation, so no refusal: the buffer is established by the first
-    /// present ([`present_window_content`](Self::present_window_content)),
-    /// which is also what marks the whole client area.
+    /// Its pixels are the frame its client first presents
+    /// ([`show_client_frame`](Self::show_client_frame)), which is also what
+    /// marks the whole client area.
     pub fn add_unpresented_window(&mut self, origin: Point, width: u32, height: u32) -> WindowId {
         self.push(|id| Window::unpresented(id, origin, (width, height)))
     }
@@ -2337,74 +2345,68 @@ impl Compositor {
         })
     }
 
-    /// Convert a client's presented frame of `width` × `height` pixels
-    /// **into** a window's own content buffer, marking dirty only the
-    /// content-local rectangle the conversion reports it changed, and
-    /// return the conversion's own value — or `None` for an unknown `id`,
-    /// or a buffer of that size that cannot be allocated.
+    /// Show `frame`, which window `id`'s client presented laid out per `mode`,
+    /// as the window's pixels from now on, `damage` of it, in those pixels,
+    /// marked dirty.
     ///
-    /// Unlike [`set_surface`](Self::set_surface), the caller writes into
-    /// the window's existing buffer rather than handing over a fresh one,
-    /// so a presenter applying a per-frame damage region into the
-    /// window's persistent content needs no second copy of the surface to
-    /// convert into and clone from. The conversion reports its own damage
-    /// rather than the caller declaring one up front, because only the
-    /// conversion itself — by comparing each converted pixel against the
-    /// one already there — learns which pixels genuinely changed; a
-    /// rectangle handed down before it runs would have to be conservative
-    /// and repaint pixels that never moved.
+    /// The frame is read where it lies whenever the window is composed, until
+    /// another is shown, the window goes, or its pixels are released, and
+    /// holding it keeps its region mapped; a window that catches the pointer by
+    /// its pixels is copied instead. The client's damage is believed: a
+    /// client naming less than it changed shows the rest once something else
+    /// has it composed, and one naming more costs the pixels it names.
     ///
-    /// **The presented extent is the buffer's.** The pixels are the
-    /// client's, so the client's frame is what its buffer is sized from — a
-    /// window-manager resize of the frame *around* the client
-    /// ([`resize_window`](Self::resize_window),
-    /// [`resize_window_client`](Self::resize_window_client)) never reshapes
-    /// them, and a client that has re-rendered at a new size, or whose
-    /// pixels were released under memory pressure, gets a buffer to present
-    /// into rather than a refusal. Where the buffer was established afresh,
-    /// the whole client area is marked dirty, because every pixel of it now
-    /// comes from a buffer that carried nothing over.
+    /// **The presented extent is the content's.** A window-manager resize of the
+    /// frame *around* the client ([`resize_window`](Self::resize_window),
+    /// [`resize_window_client`](Self::resize_window_client)) never reshapes its
+    /// pixels, and a client that has re-rendered at a new size, or whose pixels
+    /// were released under memory pressure, has its whole client area marked:
+    /// nothing of what was there carries over.
     ///
-    /// The conversion adds what it changed to the region it is handed, in
-    /// content-surface-local pixels (origin at the content's top-left): one
-    /// rectangle per changed part, so two far-apart edits recompose as two
-    /// rather than as the box between them. Each is translated by the window's
-    /// content origin and intersected with its client rectangle
-    /// ([`Window::client_rect`]), so an empty rectangle marks nothing and an
-    /// over-large one is clipped rather than ever reaching into a neighbouring
-    /// window. What it reports is marked even when it then refuses, because
-    /// those pixels are in the content now.
-    pub fn present_window_content<T>(
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for a window not in the stack, [`Errno::OutOfRange`]
+    /// for a `mode` the compositor cannot read or `frame` does not hold, and
+    /// [`Errno::OutOfMemory`] where a copy cannot be held: the window keeps the
+    /// pixels it had.
+    pub fn show_client_frame(
         &mut self,
         id: WindowId,
-        width: u32,
-        height: u32,
-        convert: impl FnOnce(&mut Surface, &mut Region) -> T,
-    ) -> Option<T> {
-        self.end_direct(id);
-        let index = self.index_of(id)?;
-        let window = self.windows.get_mut(index)?;
-        let (content, established) = window.content_for_present(width, height)?;
+        frame: SharedFrame,
+        mode: &DisplayMode,
+        damage: &Region,
+    ) -> Result<(), Errno> {
+        let frame = ClientFrame::new(frame, mode)?;
+        let judged = self.judged_as_laid(id);
+        let index = self.index_of(id).ok_or(Errno::NotFound)?;
+        let window = self.windows.get_mut(index).ok_or(Errno::NotFound)?;
+        let whole = Rect::new(0, 0, mode.width_px, mode.height_px);
         let mut changed = core::mem::take(&mut self.present_changes);
         changed.clear();
-        let out = convert(content, &mut changed);
-        for local in changed.rects() {
-            window.content_changed(*local);
+        changed.add_region(damage);
+        changed.clip(whole);
+        let fresh = match window.show_frame(frame, &changed) {
+            Ok(fresh) => fresh,
+            Err(errno) => {
+                self.present_changes = changed;
+                return Err(errno);
+            }
+        };
+        if fresh {
+            changed.clear();
+            changed.add(whole);
         }
-        // A present over the view's placement leaves the view to draw there
-        // again.
-        if let Some(view) = window.view_mut() {
-            let placement = view.placement();
-            if changed
-                .rects()
-                .iter()
-                .any(|rect| !rect.intersection(&placement).is_empty())
-            {
-                view.invalidate();
+        if judged {
+            window.leave_unjudged();
+        } else {
+            for local in changed.rects() {
+                window.content_changed(*local);
             }
         }
+        // Its pixels are back, so its client is not to be told they went.
+        self.released_notices.retain(|&queued| queued != id);
         let client = window.client_rect();
-        if established {
+        if fresh {
             self.mark_layer(id, client);
         } else {
             changed.translate(client.left(), client.top());
@@ -2412,10 +2414,7 @@ impl Compositor {
             self.mark_layer_region(id, &changed);
         }
         self.present_changes = changed;
-        if !self.view_layered(id) {
-            self.overlay_view(id);
-        }
-        Some(out)
+        Ok(())
     }
 
     /// Window `id`'s frames carry `view` from now on, or none.
@@ -2426,7 +2425,6 @@ impl Compositor {
     /// [`Errno::OutOfMemory`] where its picture cannot be held: the window
     /// keeps the view it had.
     pub fn set_window_view(&mut self, id: WindowId, view: Option<WindowView>) -> Result<(), Errno> {
-        self.end_direct(id);
         let index = self.index_of(id).ok_or(Errno::NotFound)?;
         let window = self.windows.get_mut(index).ok_or(Errno::NotFound)?;
         if window.view().map(View::spec) == view.as_ref() {
@@ -2440,7 +2438,7 @@ impl Compositor {
 
     /// Show `damage` of window `id`'s view from `frame`, the view's rows
     /// shaped as `surface`: on the view's own layer where it rides one, and
-    /// enlarged into the window's content otherwise.
+    /// enlarged in software otherwise, once a frame is to show it.
     ///
     /// # Errors
     ///
@@ -2465,35 +2463,29 @@ impl Compositor {
         view.take(surface, frame, damage.rects())?;
         if layered {
             self.mark_view_layer(id, damage.rects());
-        } else {
-            self.overlay_view(id);
         }
         Ok(())
     }
 
-    /// Window `id`'s content as the window shows it, its view enlarged in:
-    /// for a reader of the picture itself, as a thumbnail is.
-    pub fn window_picture(&mut self, id: WindowId) -> Option<&Surface> {
-        self.settle_window(id);
-        self.overlay_view(id);
-        self.window(id)?.content()
+    /// Window `id`'s picture as the window shows it, its view over its client's
+    /// pixels, scaled to `width`×`height` through the shared resampler, which
+    /// reads it a row at a time where it lies: what a hover picker shows of the
+    /// window, whose pixels the session was already given. [`None`] for a window
+    /// holding no pixels, or a scaled one that cannot be made.
+    #[must_use]
+    pub fn window_thumbnail(&mut self, id: WindowId, width: u32, height: u32) -> Option<Surface> {
+        self.enlarge_views(|window| window.id() == id);
+        let window = self.window(id)?;
+        Surface::resampled_from(&WindowPicture(window), width, height).ok()
     }
 
-    /// Enlarge window `id`'s view into its content where the content lacks
-    /// it, marking what that changed.
-    fn overlay_view(&mut self, id: WindowId) {
-        if let Some(index) = self.index_of(id) {
-            self.overlay_view_at(index);
-        }
-    }
-
-    /// [`overlay_view`](Self::overlay_view) for the window at `index` of the
-    /// stack.
-    fn overlay_view_at(&mut self, index: usize) {
+    /// Enlarge the view of the window at `index` of the stack, marking what that
+    /// changed.
+    pub(super) fn enlarge_view_at(&mut self, index: usize) {
         let Some(window) = self.windows.get_mut(index) else {
             return;
         };
-        let Some(local) = window.overlay_view() else {
+        let Some(local) = window.view_mut().and_then(View::enlarge) else {
             return;
         };
         let (id, client) = (window.id(), window.client_rect());
@@ -2550,11 +2542,6 @@ impl Compositor {
     /// row instead of the plate — which on a frosted surface is the
     /// difference between re-blending two rows and re-blending, then
     /// re-blurring behind, all of it.
-    ///
-    /// The embedder declares the damage here where a client
-    /// ([`present_window_content`](Self::present_window_content)) has it
-    /// discovered by the conversion: an embedder painting its own model knows
-    /// what changed before it paints, and a client does not.
     ///
     /// `paint` receives the content surface and the rectangles to paint,
     /// already clipped to it and disjoint, in the surface's own local
@@ -3287,9 +3274,9 @@ impl Compositor {
             .rev()
             .find(|window| window.is_visible())?;
         let bounds = window.bounds();
-        let covered = window.content().is_some_and(|content| {
-            content.width() >= bounds.width && content.height() >= bounds.height
-        });
+        let covered = window
+            .content_size()
+            .is_some_and(|(width, height)| width >= bounds.width && height >= bounds.height);
         (window.size_state().is_fullscreen()
             && bounds == self.screen_rect()
             && window.opacity() == u8::MAX
@@ -3310,7 +3297,6 @@ impl Compositor {
         };
         let mut window = self.windows.remove(index);
         self.stack_changed();
-        self.forget_direct(id);
         self.chrome.invalidate(&id);
         self.frost.invalidate(&id);
         self.pending_redraws.retain(|pending| *pending != id);
@@ -3437,9 +3423,8 @@ impl Compositor {
     }
 
     /// Tell decorated window `id`'s frame what its application supports:
-    /// a command it does not is disabled in its slot, and a frame with no
-    /// title band is its rim alone. `None` for an unknown or undecorated
-    /// window.
+    /// a command it does not leaves the title band, and a frame with no title
+    /// band is its rim alone. `None` for an unknown or undecorated window.
     pub fn declare_furniture(
         &mut self,
         id: WindowId,
@@ -3999,7 +3984,6 @@ impl Compositor {
     /// tracks the pointer as one solid window rather than opening a hole
     /// inside its own frame.
     pub fn resize_window(&mut self, id: WindowId, new_outer: Rect) -> bool {
-        self.end_direct(id);
         let reach = self.shadow.reach();
         self.mutate_frame(id, |window, scale, theme, damage| {
             let before = window.footprint(reach);
@@ -4028,7 +4012,6 @@ impl Compositor {
     /// (unlike [`resize_window`](Self::resize_window), which sizes from an
     /// outer rectangle and moves the origin for an interactive edge drag).
     pub fn resize_window_client(&mut self, id: WindowId, client_w: u32, client_h: u32) -> bool {
-        self.end_direct(id);
         let reach = self.shadow.reach();
         self.mutate_frame(id, |window, scale, theme, damage| {
             let before = window.footprint(reach);
@@ -4151,7 +4134,9 @@ impl Compositor {
     /// This answers exactly the question the next [`present`](Self::present)
     /// does: it is `true` if and only if that present would send at least one
     /// pixel — one its composite changes, by recomposing it or by encoding it
-    /// afresh, or one a refused frame still owes the display. A caller driving
+    /// afresh, or one a refused frame still owes the display — or enlarge a
+    /// view's new picture, which may prove the one shown: one the heap refused
+    /// waits for a frame something else asks for. A caller driving
     /// a wake loop can therefore skip the frame entirely when it is `false`,
     /// and never miss one when it is `true`. Damage marked wholly off screen
     /// is no pending work: composite clips every rectangle to the screen, so
@@ -4169,6 +4154,10 @@ impl Compositor {
                 .as_ref()
                 .is_some_and(|scaled| !scaled.owed.is_empty())
             || self.layers_owe()
+            || self
+                .windows
+                .iter()
+                .any(|window| self.lacks_view(window) && !window.view().is_some_and(View::refused))
     }
 
     /// Whether `point` lies within a currently-dirty rectangle. Test-only: it
@@ -4206,6 +4195,7 @@ impl Compositor {
     /// rectangles, not one per sample.
     pub fn composite(&mut self) -> Region {
         self.stats.begin_frame(self.screen_px());
+        self.settle_views();
         let _ = self.ration_frost();
         let mut composited = Region::new();
         self.recompose_damage(&mut composited);
@@ -4223,28 +4213,20 @@ impl Compositor {
     }
 
     /// Plan the frame a composite draws, leaving `encoded` naming every output
-    /// pixel it encodes: a promoted window's owed content settled and what was
-    /// laid straight past the back buffer owed to it, the pointer's own damage
-    /// marked, the damage clipped and taken as the plan, the frosts' fields
-    /// fitted to it, the furniture it reaches made resident, and the whole
-    /// screen set aside to encode again wherever the strength its frames hold
-    /// changed.
+    /// pixel it encodes: what was laid straight past the back buffer owed to
+    /// it, the pointer's own damage marked, the damage clipped and taken as the
+    /// plan, the frosts' fields fitted to it, the furniture it reaches made
+    /// resident, and the whole screen set aside to encode again wherever the
+    /// strength its frames hold changed.
     fn plan_composite(&mut self, encoded: &mut Region) -> Planned {
         let scale = self.scale;
         for window in &mut self.windows {
             window.draw_bars(scale, &self.theme);
         }
         self.replay_direct_hidden();
-        self.settle_content();
         encoded.clear();
         let screen = self.screen_rect();
-        let mut owed: ArrayVec<Rect, MAX_OWED> = ArrayVec::new();
-        self.pointer.settle(|rect| {
-            let _ = owed.try_push(rect);
-        });
-        for rect in owed {
-            self.mark_overlay(rect);
-        }
+        self.mark_pointer();
         let mut damage = core::mem::take(&mut self.damage);
         // Clipping once here is what lets the passes trust every rectangle
         // they are handed: damage marked wholly off screen composites nothing,
@@ -4843,13 +4825,18 @@ impl Compositor {
         if !presenter.ready() {
             return Ok(());
         }
-        // Only a promoted window, which is fullscreen, must be known opaque.
+        // Only a promoted window, which is fullscreen, must be known opaque: one
+        // no longer shown so has what was never judged searched.
+        let shown = self.presented;
         for window in &mut self.windows {
-            if window.size_state().is_fullscreen() {
-                window.track_transparency();
-            } else {
+            if !window.size_state().is_fullscreen() {
                 window.forget_transparency();
+                continue;
             }
+            if window.is_unjudged() && shown != Some(Presentation::Promoted(window.id())) {
+                window.retrack_transparency();
+            }
+            window.track_transparency();
         }
         self.drop_layers_of_another(presenter);
         let wanted = self.layers_wanted(presenter);
@@ -4871,9 +4858,7 @@ impl Compositor {
         // Before the layers are planned, which lay a frost only where its blur
         // is retained, and before any pass, so none can evict a field it uses.
         let _ = self.ration_frost();
-        let shown = self.present_shown(presenter, layered);
-        self.retire_direct();
-        shown
+        self.present_shown(presenter, layered)
     }
 
     /// Present the frame [`present`](Self::present) found damaged: through
@@ -4998,12 +4983,7 @@ impl Compositor {
     /// it actually changed the window — an unknown `id` still returns
     /// `false`. A no-op update (a move to the same origin, corners set to
     /// what they already were, a visibility flip to the current value)
-    /// therefore repaints nothing: the caller learns the true outcome
-    /// only by attempting the change, exactly as
-    /// [`present_window_content`] learns a present's true damage only by
-    /// converting it.
-    ///
-    /// [`present_window_content`]: Self::present_window_content
+    /// therefore repaints nothing.
     fn mutate(&mut self, id: WindowId, change: impl FnOnce(&mut Window) -> bool) -> bool {
         self.mutate_as(id, Change::Whole, change)
     }
@@ -6202,11 +6182,7 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
 /// Lay `run` into `dst`, which holds exactly its columns.
 fn lay_opaque(run: OpaqueRun<'_>, dst: &mut [Pixel]) {
     match run {
-        OpaqueRun::Pixels(src) => {
-            if let Some(src) = src.get(..dst.len()) {
-                dst.copy_from_slice(src);
-            }
-        }
+        OpaqueRun::Pixels(src) => src.lay_opaque(dst),
         OpaqueRun::Fill(colour, _) => dst.fill(colour),
     }
 }
@@ -6215,7 +6191,7 @@ fn lay_opaque(run: OpaqueRun<'_>, dst: &mut [Pixel]) {
 /// pixels written.
 fn encode_opaque(order: ChannelOrder, run: OpaqueRun<'_>, out: &mut [u8]) -> usize {
     match run {
-        OpaqueRun::Pixels(pixels) => order.encode_run(pixels, out),
+        OpaqueRun::Pixels(pixels) => pixels.encode_opaque(order, out),
         OpaqueRun::Fill(colour, len) => order.encode_fill(colour, len, out),
     }
 }

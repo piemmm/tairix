@@ -1,14 +1,17 @@
 //! Windows: a placed surface with compositing attributes.
 
+use core::ops::Range;
+
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::window_ipc::{WindowFurniture, WindowView};
 use tairix_abi::Errno;
 use tairix_controls::{
     FrameInsets, FrameRim, TitleBarEvent, WindowActivationState, WindowFrame, WindowSizeState,
 };
+use tairix_display::{ChannelOrder, ClientFrame, FrameRow};
 use tairix_icon::IconKind;
 use tairix_input::{InputEvent, Key};
-use tairix_raster::{Body, RoundRect, ShadowRow};
+use tairix_raster::{Body, PixelRows, RoundRect, ShadowRow};
 use tairix_reclaim::CachedBytes;
 use tairix_theme::{CursorKind, Theme};
 
@@ -17,7 +20,7 @@ use crate::color::{Color, DitherRow, Pixel};
 use crate::corner::Corners;
 use crate::geometry::{Point, Rect, Region, Scale};
 use crate::shadow::{spread, Elevation, Lift, ShadowKit};
-use crate::surface::{self, blend_run, fill_run, Surface};
+use crate::surface::{self, blend_frame_run, blend_run, fill_run, Surface};
 use crate::view::View;
 use tairix_controls::{DrawnBars, RootViewport};
 use tairix_geometry::to_i32;
@@ -136,8 +139,18 @@ pub enum CursorHint {
     Hidden,
 }
 
-/// A window: a [`Surface`] placed at a screen [`Point`] with a
-/// per-window opacity, corner style, and pointer-cursor hint.
+/// Where a window's content is short of opaque.
+#[derive(Debug, Default)]
+struct Transparent {
+    /// Boxes, in the content's own pixels, holding every such pixel searched for.
+    boxes: Region,
+    /// Pixels its client presented since were not searched: they are judged as
+    /// they are laid.
+    unjudged: bool,
+}
+
+/// A window: pixels placed at a screen [`Point`] with a per-window opacity,
+/// corner style, and pointer-cursor hint.
 ///
 /// The content pixels of a hidden *app-presented* window
 /// ([`is_app_presented`](Self::is_app_presented)) are **releasable**: the
@@ -156,15 +169,15 @@ pub struct Window {
     /// The client content pixels, or `None` while released. Only the
     /// pixels are optional: `client_size` below keeps the geometry the
     /// rest of the window is laid out from, so nothing else about the
-    /// window depends on whether the buffer is currently held.
+    /// window depends on whether they are currently held.
     ///
-    /// The buffer's own extent is the geometry the *client* last presented,
+    /// Their own extent is the geometry the *client* last presented,
     /// which is not always `client_size`: the window manager resizes the
     /// frame it draws as a resize-grab moves, while the client learns its
     /// new size and re-renders afterwards. Whichever is larger, only the
     /// pixels inside both are drawn ([`Self::client_row`]), so the two
     /// disagreeing is an ordinary transient, never a fault.
-    content: Option<Surface>,
+    content: Option<Content>,
     /// The client content extent in physical pixels the window is laid out
     /// from: what the frame reserves for the client and what the client is
     /// told to render at. Retained across a release, so a window with no
@@ -260,9 +273,8 @@ pub struct Window {
     /// How high a decorated window's shadow stands, easing as the family in
     /// front changes.
     lift: Lift,
-    /// Boxes, in the content's own pixels, holding every pixel short of
-    /// opaque, while the compositor keeps track.
-    transparent: Option<Region>,
+    /// Where the content is short of opaque, while the compositor keeps track.
+    transparent: Option<Transparent>,
     /// The picture the client's frames carry after the window's own rows,
     /// shown enlarged over a rectangle of the content.
     view: Option<View>,
@@ -280,52 +292,215 @@ struct Bars {
     stale: bool,
 }
 
-/// The whole of `content`, in its own pixels.
-fn content_rect(content: &Surface) -> Rect {
-    Rect::new(0, 0, content.width(), content.height())
+/// Where a window's client pixels are.
+#[derive(Debug)]
+enum Content {
+    /// The compositor's own, painted by its embedder.
+    Own(Surface),
+    /// The frame its client last presented, where the client left it.
+    Client(ClientFrame),
 }
 
-const fn is_transparent(pixel: Pixel) -> bool {
-    pixel.a != u8::MAX
-}
-
-/// Add to `transparent` the box around every pixel of `content` within
-/// `area` short of opaque.
-///
-/// Each row is searched from both ends, so only an opaque one is read
-/// through.
-fn note_transparent(content: &Surface, area: Rect, transparent: &mut Region) {
-    let Some((left, top)) = area.surface_origin() else {
-        return;
-    };
-    let mut found: Option<Rect> = None;
-    for y in top..top.saturating_add(area.height) {
-        let (Some((x, pixels)), Ok(row)) =
-            (content.row_span(y, left, area.width), i32::try_from(y))
-        else {
-            continue;
-        };
-        let Some(first) = pixels.iter().copied().position(is_transparent) else {
-            continue;
-        };
-        let last = pixels
-            .iter()
-            .copied()
-            .rposition(is_transparent)
-            .unwrap_or(first);
-        let (Ok(from), Ok(to)) = (u32::try_from(first), u32::try_from(last)) else {
-            continue;
-        };
-        let run = Rect::new(
-            to_i32(x.saturating_add(from)),
-            row,
-            to.saturating_sub(from).saturating_add(1),
-            1,
-        );
-        found = Some(found.map_or(run, |box_| box_.union(&run)));
+impl Content {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Own(surface) => (surface.width(), surface.height()),
+            Self::Client(frame) => frame.size(),
+        }
     }
-    if let Some(found) = found {
-        transparent.add(found);
+
+    /// The whole of it, in its own pixels.
+    fn rect(&self) -> Rect {
+        let (width, height) = self.size();
+        Rect::new(0, 0, width, height)
+    }
+
+    /// Row `y`, empty where it has none.
+    fn row(&self, y: u32) -> ClientRow<'_> {
+        match self {
+            Self::Own(surface) => ClientRow::Own(surface::row(surface, y)),
+            Self::Client(frame) => ClientRow::Frame(frame.row(y)),
+        }
+    }
+
+    /// Bytes its pixels take, the client's where they are its.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Own(surface) => surface.payload_bytes(),
+            Self::Client(frame) => frame.len(),
+        }
+    }
+
+    /// Add to `transparent` the box around every pixel within `area` short of
+    /// opaque.
+    fn note_transparent(&self, area: Rect, transparent: &mut Region) {
+        let area = area.intersection(&self.rect());
+        let Some((left, top)) = area.surface_origin() else {
+            return;
+        };
+        let (from, cols) = (left as usize, area.width as usize);
+        let mut found: Option<Rect> = None;
+        for y in top..top.saturating_add(area.height) {
+            let row = self.row(y).within(from..from.saturating_add(cols));
+            let Some((first, last)) = row.translucent_ends() else {
+                continue;
+            };
+            let (Ok(first), Ok(last)) = (u32::try_from(first), u32::try_from(last)) else {
+                continue;
+            };
+            let run = Rect::new(
+                to_i32(left.saturating_add(first)),
+                to_i32(y),
+                last.saturating_sub(first).saturating_add(1),
+                1,
+            );
+            found = Some(found.map_or(run, |box_| box_.union(&run)));
+        }
+        if let Some(found) = found {
+            transparent.add(found);
+        }
+    }
+}
+
+/// Part of a row of a window's client pixels, wherever they are.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClientRow<'a> {
+    /// The compositor's own.
+    Own(&'a [Pixel]),
+    /// Its client's, which may change as they are read.
+    Frame(FrameRow<'a>),
+}
+
+impl ClientRow<'_> {
+    const EMPTY: Self = Self::Own(&[]);
+
+    pub(crate) const fn len(&self) -> usize {
+        match self {
+            Self::Own(pixels) => pixels.len(),
+            Self::Frame(row) => row.len(),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The pixels `range` names of it, as many as it has.
+    pub(crate) fn within(self, range: Range<usize>) -> Self {
+        match self {
+            Self::Own(pixels) => {
+                let end = range.end.min(pixels.len());
+                Self::Own(pixels.get(range.start..end).unwrap_or_default())
+            }
+            Self::Frame(row) => Self::Frame(row.within(range)),
+        }
+    }
+
+    fn pixel(&self, at: usize) -> Option<Pixel> {
+        match self {
+            Self::Own(pixels) => pixels.get(at).copied(),
+            Self::Frame(row) => row.pixel(at),
+        }
+    }
+
+    fn leading_opaque(&self) -> usize {
+        match self {
+            Self::Own(pixels) => tairix_raster::leading_opaque(pixels),
+            Self::Frame(row) => row.leading_opaque(),
+        }
+    }
+
+    fn leading_translucent(&self) -> usize {
+        match self {
+            Self::Own(pixels) => tairix_raster::leading_translucent(pixels),
+            Self::Frame(row) => row.leading_translucent(),
+        }
+    }
+
+    /// The first and last pixel short of opaque, where one is.
+    fn translucent_ends(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Own(pixels) => {
+                let first = tairix_raster::leading_opaque(pixels);
+                let short = |pixel: &Pixel| pixel.a != u8::MAX;
+                let last = pixels.get(first..)?.iter().rposition(short)?;
+                Some((first, first.saturating_add(last)))
+            }
+            Self::Frame(row) => row.translucent_ends(),
+        }
+    }
+
+    /// Read its leading pixels into `out`, answering how many.
+    fn read(&self, out: &mut [Pixel]) -> usize {
+        match self {
+            Self::Own(pixels) => {
+                let count = pixels.len().min(out.len());
+                if let (Some(out), Some(pixels)) = (out.get_mut(..count), pixels.get(..count)) {
+                    out.copy_from_slice(pixels);
+                }
+                count
+            }
+            Self::Frame(row) => row.read(out),
+        }
+    }
+
+    /// Lay its leading pixels, all of them opaque, into `dst`.
+    pub(crate) fn lay_opaque(&self, dst: &mut [Pixel]) {
+        let _ = match self {
+            Self::Own(_) => self.read(dst),
+            Self::Frame(row) => row.read_opaque(dst),
+        };
+    }
+
+    /// Encode its leading pixels, all of them opaque, into `out` in `order`,
+    /// answering how many.
+    pub(crate) fn encode_opaque(&self, order: ChannelOrder, out: &mut [u8]) -> usize {
+        match self {
+            Self::Own(pixels) => order.encode_run(pixels, out),
+            Self::Frame(row) => row.relay_opaque(order, out),
+        }
+    }
+
+    /// Blend it, its first pixel screen column `at`, over what of `dst` it
+    /// reaches, whose first pixel is column `first_x`, answering how many
+    /// columns that is.
+    fn blend_into(
+        &self,
+        dst: &mut [Pixel],
+        first_x: i32,
+        at: i32,
+        opacity: u8,
+        dither: DitherRow,
+    ) -> u64 {
+        match *self {
+            Self::Own(pixels) => blend_run(dst, first_x, pixels, at, opacity, dither),
+            Self::Frame(row) => blend_frame_run(dst, first_x, row, at, opacity, dither),
+        }
+    }
+}
+
+/// A window's picture as it shows it, its view over its client's own pixels.
+pub(crate) struct WindowPicture<'a>(pub(crate) &'a Window);
+
+impl PixelRows for WindowPicture<'_> {
+    fn size(&self) -> (u32, u32) {
+        self.0.content_size().unwrap_or_default()
+    }
+
+    fn read_row(&self, y: u32, row: &mut [Pixel]) {
+        let read = self
+            .0
+            .content
+            .as_ref()
+            .map_or(0, |content| content.row(y).read(row));
+        if let Some(rest) = row.get_mut(read..) {
+            rest.fill(Pixel::TRANSPARENT);
+        }
+        if let Some((from, pixels)) = self.0.view_row(y) {
+            for (slot, pixel) in row.iter_mut().skip(from).zip(pixels) {
+                *slot = *pixel;
+            }
+        }
     }
 }
 
@@ -404,7 +579,7 @@ impl Window {
     pub(crate) fn new(id: WindowId, origin: Point, surface: Surface) -> Self {
         Self {
             client_size: (surface.width(), surface.height()),
-            content: Some(surface),
+            content: Some(Content::Own(surface)),
             participation: Participation::DRAWN,
             ..Self::placed(id, origin)
         }
@@ -892,25 +1067,46 @@ impl Window {
         self.viewport.as_ref().filter(|_| self.is_decorated())
     }
 
-    /// Borrow the window's content pixels, or `None` while they are
-    /// released. A released window still has a size
-    /// ([`client_size`](Self::client_size)) and everything else that makes
-    /// it a window; only the buffer is gone.
+    /// Borrow the content pixels the embedder painted, or `None` for a window
+    /// holding none: one released, or whose client's frame is its content.
     #[must_use]
     pub const fn content(&self) -> Option<&Surface> {
-        self.content.as_ref()
+        match &self.content {
+            Some(Content::Own(surface)) => Some(surface),
+            _ => None,
+        }
     }
 
-    /// Borrow the window's content pixels to repaint part of them in place,
-    /// or `None` while they are released.
-    ///
-    /// Unlike [`content_for_present`](Self::content_for_present) this never
-    /// establishes a buffer: a caller repainting a rectangle of what is
-    /// already there has nothing to say about a buffer that carried nothing
-    /// over, and the geometry a fresh one implies is the compositor's to
-    /// apply.
+    /// Borrow the content pixels the embedder painted, to repaint part of
+    /// them in place.
     pub(crate) const fn content_mut(&mut self) -> Option<&mut Surface> {
-        self.content.as_mut()
+        match &mut self.content {
+            Some(Content::Own(surface)) => Some(surface),
+            _ => None,
+        }
+    }
+
+    /// The frame its client last presented, where that is its content.
+    pub(crate) const fn client_frame(&self) -> Option<&ClientFrame> {
+        match &self.content {
+            Some(Content::Client(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// The content pixel at `(x, y)`, or `None` past them or while they are
+    /// released.
+    #[must_use]
+    pub fn content_pixel(&self, x: u32, y: u32) -> Option<Pixel> {
+        self.content
+            .as_ref()?
+            .row(y)
+            .pixel(usize::try_from(x).ok()?)
+    }
+
+    /// The extent of the content pixels, or `None` while they are released.
+    pub(crate) fn content_size(&self) -> Option<(u32, u32)> {
+        self.content.as_ref().map(Content::size)
     }
 
     /// The client content extent in physical pixels.
@@ -954,10 +1150,12 @@ impl Window {
         changed
     }
 
-    /// Heap bytes this window's retained content pixels occupy; zero while
-    /// released.
+    /// Bytes this window's pixels occupy, its client's where they are its and
+    /// its view's enlargement among them; zero while released.
     pub(crate) fn content_bytes(&self) -> usize {
-        self.content.as_ref().map_or(0, CachedBytes::payload_bytes)
+        let view = self.view.as_ref().map_or(0, View::enlarged_bytes);
+        let content = self.content.as_ref().map_or(0, Content::bytes);
+        content.saturating_add(view)
     }
 
     /// Show `colour` across the client area in place of the pixels held, which
@@ -975,7 +1173,8 @@ impl Window {
     }
 
     /// Take the content pixels out of the window, overwritten, and hand
-    /// the spent buffer to the caller to drop.
+    /// the spent buffer to the caller to drop; a client's frame is let go, its
+    /// memory the client's to clear.
     ///
     /// The overwrite happens here, before ownership leaves the window: a
     /// window's content is whatever the user was looking at, so its heap
@@ -983,15 +1182,18 @@ impl Window {
     /// rather than dropping it in place is what lets the wipe be observed
     /// — otherwise the only witness to it is freed memory.
     pub(crate) fn take_content_wiped(&mut self) -> Option<Surface> {
-        let mut surface = self.content.take()?;
-        surface.wipe();
+        let content = self.content.take();
         if let Some(transparent) = &mut self.transparent {
-            transparent.clear();
+            transparent.boxes.clear();
+            transparent.unjudged = false;
         }
-        if let Some(view) = &mut self.view {
-            view.invalidate();
+        match content {
+            Some(Content::Own(mut surface)) => {
+                surface.wipe();
+                Some(surface)
+            }
+            _ => None,
         }
-        Some(surface)
     }
 
     /// Keep track of where the content is not opaque.
@@ -999,14 +1201,42 @@ impl Window {
         if self.transparent.is_some() {
             return;
         }
-        let mut transparent = Region::new();
-        if let Some(content) = &self.content {
-            note_transparent(content, content_rect(content), &mut transparent);
+        self.transparent = Some(Transparent::default());
+        if let Some(whole) = self.content.as_ref().map(Content::rect) {
+            self.content_changed(whole);
         }
-        if let Some(view) = &self.view {
-            transparent.subtract(view.placement());
+    }
+
+    /// Search the whole content again for where it is not opaque, while that is
+    /// tracked: what a frame laid as opaque and found short of it owes, and one
+    /// never laid so.
+    pub(crate) fn retrack_transparency(&mut self) {
+        if self.transparent.take().is_some() {
+            self.track_transparency();
         }
-        self.transparent = Some(transparent);
+    }
+
+    /// Its client's newest pixels are not searched, as they are judged as they are
+    /// laid.
+    pub(crate) fn leave_unjudged(&mut self) {
+        self.judge(false);
+    }
+
+    /// Every pixel left unjudged was laid and found opaque.
+    pub(crate) fn found_opaque(&mut self) {
+        self.judge(true);
+    }
+
+    fn judge(&mut self, judged: bool) {
+        if let Some(transparent) = &mut self.transparent {
+            transparent.unjudged = !judged;
+        }
+    }
+
+    /// Whether pixels its client presented were neither searched nor laid since.
+    pub(crate) fn is_unjudged(&self) -> bool {
+        let transparent = self.transparent.as_ref();
+        transparent.is_some_and(|transparent| transparent.unjudged)
     }
 
     /// Stop keeping track of where the content is not opaque.
@@ -1019,7 +1249,7 @@ impl Window {
     pub(crate) fn is_opaque(&self) -> Option<bool> {
         self.transparent
             .as_ref()
-            .map(|transparent| self.content.is_some() && transparent.is_empty())
+            .map(|transparent| self.content.is_some() && transparent.boxes.is_empty())
     }
 
     /// The content pixels within `local`, in the content's own pixels, were
@@ -1028,11 +1258,11 @@ impl Window {
         let (Some(transparent), Some(content)) = (&mut self.transparent, &self.content) else {
             return;
         };
-        transparent.subtract(local);
-        note_transparent(content, local, transparent);
+        transparent.boxes.subtract(local);
+        content.note_transparent(local, &mut transparent.boxes);
         // A view covers its placement opaque, whatever lies beneath it there.
         if let Some(view) = &self.view {
-            transparent.subtract(view.placement());
+            transparent.boxes.subtract(view.placement());
         }
     }
 
@@ -1059,21 +1289,14 @@ impl Window {
             (Some(spec), None) => self.view = Some(View::new(spec)?),
         }
         // Where the content is opaque depends on where a view covers it.
-        if self.transparent.take().is_some() {
-            self.track_transparency();
-        }
+        self.retrack_transparency();
         Ok(())
     }
 
-    /// Enlarge the view into the content where the content lacks it,
-    /// answering the rectangle of the content drawn.
-    pub(crate) fn overlay_view(&mut self) -> Option<Rect> {
-        let (Some(view), Some(content)) = (self.view.as_mut(), self.content.as_mut()) else {
-            return None;
-        };
-        let drawn = view.overlay(content)?;
-        self.content_changed(drawn);
-        Some(drawn)
+    /// What the view shows of content row `sy`, enlarged: the content column it
+    /// begins at and its pixels.
+    fn view_row(&self, sy: u32) -> Option<(usize, &[Pixel])> {
+        self.view.as_ref()?.enlarged_row(sy)
     }
 
     /// Whether the window's shape cuts any pixel of `local`, a rectangle of
@@ -1090,59 +1313,79 @@ impl Window {
     }
 
     /// Give the content pixels back to the machine, returning the bytes
-    /// released (zero when there were none). The buffer is overwritten
-    /// before it is dropped.
+    /// released (zero when there were none). The embedder's are overwritten
+    /// before they are dropped.
     pub(crate) fn release_content(&mut self) -> usize {
-        self.take_content_wiped()
-            .map_or(0, |surface| surface.payload_bytes())
+        let bytes = self.content_bytes();
+        self.take_content_wiped();
+        if let Some(view) = &mut self.view {
+            view.let_enlarged_go();
+        }
+        bytes
     }
 
-    /// Borrow the window's content buffer to convert a client present of a
-    /// `width` × `height` frame into it, establishing the buffer whenever
-    /// the one held does not describe that frame, and reporting whether it
-    /// had to be.
+    /// Show `frame`, what its client last presented and `damage` of which
+    /// changed, from now on: whether nothing of what it showed before carries
+    /// over, the frame's extent being another or the pixels before it none of
+    /// the client's.
     ///
-    /// **The presented frame is what sizes the buffer.** The pixels are the
-    /// client's, so their extent is the client's to state, and the window
-    /// manager's own resize of the frame it draws never reshapes them. A
-    /// buffer therefore has to be established here in two cases: it was
-    /// released under memory pressure, or the client has re-rendered at a
-    /// new size. An established buffer starts fully transparent and carries
-    /// nothing over, so the window is correct once the client's present has
-    /// been converted into it — which is why a whole-window present is what
-    /// both a redraw request and a resize ask the client for. The caller
-    /// ([`Compositor::present_window_content`]) repaints the whole client
-    /// area when the answer is `true`, and only the rectangle the
-    /// conversion reported otherwise.
+    /// A window that catches the pointer by its pixels takes a copy, so what it
+    /// shows and what it catches are one picture, whatever its client writes
+    /// after.
     ///
-    /// Returns `None` only when a buffer of that size cannot be allocated,
-    /// leaving the retained pixels exactly as they were: a present under
-    /// memory exhaustion is refused whole rather than half-applied, and
-    /// never at the cost of blanking a window that still has content.
+    /// # Errors
     ///
-    /// [`Compositor::present_window_content`]: crate::Compositor::present_window_content
-    pub(crate) fn content_for_present(
+    /// [`Errno::OutOfMemory`] where that copy cannot be held: the window keeps
+    /// the pixels it had.
+    pub(crate) fn show_frame(
         &mut self,
-        width: u32,
-        height: u32,
-    ) -> Option<(&mut Surface, bool)> {
-        let held = self
-            .content
-            .as_ref()
-            .is_some_and(|content| content.width() == width && content.height() == height);
-        if held {
-            return self.content.as_mut().map(|content| (content, false));
+        frame: ClientFrame,
+        damage: &Region,
+    ) -> Result<bool, Errno> {
+        let size = Some(frame.size());
+        if self.participation.catch == PointerCatch::Shape {
+            let carried = self.content().map(|held| (held.width(), held.height())) == size;
+            return self
+                .copy_frame(&frame, (!carried, damage))
+                .map(|()| !carried);
         }
-        // Allocated before the held buffer is given up, so a refusal leaves
-        // the window showing what it was showing. A fresh buffer is wholly
-        // transparent until it is painted.
-        let fresh = Surface::new(width, height)?;
-        self.take_content_wiped();
-        if let Some(transparent) = &mut self.transparent {
-            transparent.add(content_rect(&fresh));
+        let carried = self.client_frame().map(ClientFrame::size) == size;
+        if !carried {
+            self.take_content_wiped();
         }
-        self.content = Some(fresh);
-        self.content.as_mut().map(|content| (content, true))
+        self.content = Some(Content::Client(frame));
+        Ok(!carried)
+    }
+
+    /// Copy `damage` of `frame` into the content, or all of it into one made
+    /// `afresh`.
+    fn copy_frame(
+        &mut self,
+        frame: &ClientFrame,
+        (afresh, damage): (bool, &Region),
+    ) -> Result<(), Errno> {
+        let (width, height) = frame.size();
+        let whole = Region::from(Rect::new(0, 0, width, height));
+        if afresh {
+            let made = Surface::new(width, height).ok_or(Errno::OutOfMemory)?;
+            self.take_content_wiped();
+            self.content = Some(Content::Own(made));
+        }
+        let Some(content) = self.content_mut() else {
+            return Ok(());
+        };
+        for rect in if afresh { &whole } else { damage }.rects() {
+            let Some((left, top)) = rect.surface_origin() else {
+                continue;
+            };
+            for y in top..top.saturating_add(rect.height) {
+                if let Some((x, row)) = content.row_span_mut(y, left, rect.width) {
+                    let from = x as usize;
+                    let _ = frame.row(y).within(from..from + row.len()).read(row);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The window's screen rectangle.
@@ -1256,8 +1499,12 @@ impl Window {
             .filter(|sy| *sy < self.client_size.1);
         let (content, client_cols) = match content_row {
             Some(sy) => (self.client_row(sy), self.client_size.0),
-            None => (&[][..], 0),
+            None => (ClientRow::EMPTY, 0),
         };
+        let client_x = self.origin.x.saturating_add_unsigned(inset_x);
+        let view = content_row
+            .and_then(|sy| self.view_span(sy, client_x))
+            .unwrap_or(DecorationSpan::EMPTY);
         let decoration = self.decoration_spans(ly, chrome);
         let bars = self.bar_spans(ly);
         let backdrop = content_row
@@ -1265,8 +1512,9 @@ impl Window {
             .filter(|_| client_cols > 0);
         if content.is_empty()
             && backdrop.is_none()
-            && decoration
-                .iter()
+            && [&view]
+                .into_iter()
+                .chain(&decoration)
                 .chain(&bars)
                 .all(|span| span.pixels.is_empty())
         {
@@ -1274,10 +1522,11 @@ impl Window {
         }
         Some(WindowRow {
             content,
+            view,
             backdrop,
             decoration,
             bars,
-            client_x: self.origin.x.saturating_add_unsigned(inset_x),
+            client_x,
             client_cols,
             opacity: self.opacity,
             cut: content_row.and_then(|sy| self.row_cut(sy)),
@@ -1375,22 +1624,29 @@ impl Window {
         spans
     }
 
-    /// The drawable client pixels of content row `sy`: the content surface
-    /// row cut to the client's extent, and empty when the client has yet to
-    /// present a surface that tall or when the content has been released.
+    /// The drawable client pixels of content row `sy`: the content's row cut
+    /// to the client's extent, and empty when the client has yet to present a
+    /// frame that tall or when the content has been released.
     /// A decorated window draws its own plate wherever this stops short; an
     /// undecorated one draws nothing there.
-    fn client_row(&self, sy: u32) -> &[Pixel] {
+    fn client_row(&self, sy: u32) -> ClientRow<'_> {
         let (cols, rows) = self.client_size;
-        if sy >= rows {
-            return &[];
+        match &self.content {
+            Some(content) if sy < rows => content
+                .row(sy)
+                .within(0..usize::try_from(cols).unwrap_or(usize::MAX)),
+            _ => ClientRow::EMPTY,
         }
-        let Some(surface) = self.content.as_ref() else {
-            return &[];
-        };
-        let row = surface::row(surface, sy);
-        let cols = usize::try_from(cols).unwrap_or(row.len());
-        row.get(..cols.min(row.len())).unwrap_or(&[])
+    }
+
+    /// What the view shows of content row `sy`, cut to the client's extent, the
+    /// client's leftmost column being screen column `client_x`.
+    fn view_span(&self, sy: u32, client_x: i32) -> Option<DecorationSpan<'_>> {
+        let (from, pixels) = self.view_row(sy)?;
+        let cols = usize::try_from(self.client_size.0).unwrap_or(usize::MAX);
+        let shown = cols.checked_sub(from)?.min(pixels.len());
+        let at = client_x.checked_add_unsigned(u32::try_from(from).ok()?)?;
+        Some(DecorationSpan::new(pixels.get(..shown)?, at))
     }
 
     /// The rounded shape this window's outer rectangle is cut to, or `None`
@@ -1581,9 +1837,7 @@ impl Window {
                 let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
                     return false;
                 };
-                self.content
-                    .as_ref()
-                    .and_then(|content| content.get(x, y))
+                self.content_pixel(x, y)
                     .is_some_and(|pixel| pixel.a >= SHAPE_ALPHA_THRESHOLD)
             }
         }
@@ -1604,10 +1858,8 @@ impl Window {
         let replaced = self.take_content_wiped();
         self.client_size = (surface.width(), surface.height());
         self.client_resized();
-        self.content = Some(surface);
-        if self.transparent.take().is_some() {
-            self.track_transparency();
-        }
+        self.content = Some(Content::Own(surface));
+        self.retrack_transparency();
         replaced
     }
 
@@ -2434,7 +2686,9 @@ pub(crate) struct WindowRow<'a> {
     /// Drawable client pixels, the first at screen column `client_x`.
     /// Shorter than `client_cols` where the client has yet to present at the
     /// window's size, and empty where nothing of it is drawable.
-    content: &'a [Pixel],
+    content: ClientRow<'a>,
+    /// The view's pixels, opaque, shown in place of the client's.
+    view: DecorationSpan<'a>,
     /// The colour the client columns `content` does not reach take — the
     /// frame's plate, or a solid window's fill — or `None` for a row with no
     /// client columns or a window with neither.
@@ -2496,7 +2750,8 @@ impl<'a> WindowRow<'a> {
             .filter(|&lx| lx < self.client_cols)
             .map(|lx| {
                 let coverage = self.cut.map_or(u8::MAX, |cut| cut.coverage(lx));
-                (self.client_pixel(lx), coverage)
+                let pixel = self.view.sample(x).or_else(|| self.client_pixel(lx));
+                (pixel, coverage)
             });
         Body {
             client,
@@ -2508,8 +2763,7 @@ impl<'a> WindowRow<'a> {
     /// it has presented one, else the window's backdrop plate.
     fn client_pixel(&self, lx: u32) -> Option<Pixel> {
         self.content
-            .get(usize::try_from(lx).ok()?)
-            .copied()
+            .pixel(usize::try_from(lx).ok()?)
             .or(self.backdrop)
     }
 
@@ -2526,10 +2780,12 @@ impl<'a> WindowRow<'a> {
         })
     }
 
-    /// The first screen column after `x` a bar begins at, if one does.
-    fn next_bar(&self, x: i32) -> Option<i32> {
+    /// The first screen column after `x` at which the view or a bar covers the
+    /// client's pixels, if one does.
+    fn next_cover(&self, x: i32) -> Option<i32> {
         self.bars
             .iter()
+            .chain([&self.view])
             .filter(|span| !span.pixels.is_empty() && span.x > x)
             .map(|span| span.x)
             .min()
@@ -2569,10 +2825,14 @@ impl<'a> WindowRow<'a> {
     /// pixels.
     pub(crate) fn blend_into(&self, dst: &mut [Pixel], first_x: i32, dither: DitherRow) -> u64 {
         // Laid one over another, runs at less than full opacity would let
-        // what is under a bar show through it.
-        let barred = self.bars.iter().any(|span| !span.pixels.is_empty());
+        // what is under a bar or the view show through it.
+        let covered = self
+            .bars
+            .iter()
+            .chain([&self.view])
+            .any(|span| !span.pixels.is_empty());
         if self.cut.is_some()
-            || (barred && self.opacity != u8::MAX)
+            || (covered && self.opacity != u8::MAX)
             || self.decoration.iter().any(|s| self.overlaps_client(s))
         {
             let mut blended = 0;
@@ -2584,15 +2844,41 @@ impl<'a> WindowRow<'a> {
             }
             return blended;
         }
-        let drawn = self.drawable();
-        let mut blended = blend_run(dst, first_x, drawn, self.client_x, self.opacity, dither);
-        if let Some((backdrop, from, cols)) = self.backdrop_run(drawn.len()) {
+        let mut blended = 0;
+        for (run, at) in self.client_runs() {
+            blended += run.blend_into(dst, first_x, at, self.opacity, dither);
+        }
+        if let Some((backdrop, from, cols)) = self.backdrop_run(self.drawable().len()) {
             blended += fill_run(dst, first_x, backdrop, from, cols, self.opacity, dither);
         }
-        for span in self.decoration.iter().chain(&self.bars) {
+        let spans = [&self.view].into_iter().chain(&self.decoration);
+        for span in spans.chain(&self.bars) {
             blended += blend_run(dst, first_x, span.pixels, span.x, self.opacity, dither);
         }
         blended
+    }
+
+    /// The client pixels this row draws, either side of the view over them, each
+    /// with the screen column it begins at.
+    fn client_runs(&self) -> [(ClientRow<'a>, i32); 2] {
+        let content = self.drawable();
+        let (from, to) = self.view_columns().unwrap_or((usize::MAX, usize::MAX));
+        let at = |column: usize| {
+            u32::try_from(column).map_or(i32::MAX, |c| self.client_x.saturating_add_unsigned(c))
+        };
+        [
+            (content.within(0..from), self.client_x),
+            (content.within(to..usize::MAX), at(to)),
+        ]
+    }
+
+    /// The client columns the view covers, where it covers any.
+    fn view_columns(&self) -> Option<(usize, usize)> {
+        if self.view.pixels.is_empty() {
+            return None;
+        }
+        let from = usize::try_from(self.view.x.checked_sub(self.client_x)?).ok()?;
+        Some((from, from.saturating_add(self.view.pixels.len())))
     }
 
     /// The backdrop plate this row lays after `drawn` client pixels, as
@@ -2614,11 +2900,9 @@ impl<'a> WindowRow<'a> {
     /// The client pixels this row actually draws: the content row, never
     /// longer than the columns the client owns, so content wider than the
     /// window draws nothing past its client.
-    fn drawable(&self) -> &[Pixel] {
-        let cols = usize::try_from(self.client_cols).unwrap_or(usize::MAX);
+    fn drawable(&self) -> ClientRow<'a> {
         self.content
-            .get(..cols.min(self.content.len()))
-            .unwrap_or(&[])
+            .within(0..usize::try_from(self.client_cols).unwrap_or(usize::MAX))
     }
 
     /// Whether `span` reaches any column the client owns, where
@@ -2656,12 +2940,20 @@ impl<'a> WindowRow<'a> {
                 .unwrap_or(all)
                 .clamp(1, all.max(1));
         };
+        // What covers the client's pixels further along can begin one.
+        let covered = self
+            .next_cover(x)
+            .and_then(|cover| usize::try_from(i64::from(cover) - i64::from(x)).ok())
+            .map_or(all, |cover| cover.min(all));
         // Past the client's own pixels only the plate or fill can begin one,
         // and where it does not, nothing further along the row can.
-        let Some(span) = self.drawable().get(lx..).filter(|s| !s.is_empty()) else {
-            return all;
+        let span = self.drawable().within(lx..usize::MAX);
+        let short = if span.is_empty() {
+            all
+        } else {
+            span.leading_translucent()
         };
-        tairix_raster::leading_translucent(span).clamp(1, all.max(1))
+        short.min(covered).clamp(1, all.max(1))
     }
 
     /// The longest run this row lays from screen column `x` towards `limit`
@@ -2673,27 +2965,34 @@ impl<'a> WindowRow<'a> {
     /// source is the source. Three things must hold, and they are the only
     /// three: full window opacity and no clip on the row (either would scale
     /// or drop the pixel), and a source alpha of 255. The client's own pixels
-    /// qualify, and past them the plate or fill the rest of its columns take,
-    /// where none of the window's furniture reaches into them — furniture is
-    /// left to the general blend, which keeps this a loop specialisation
-    /// rather than a second blend.
+    /// and the view's qualify, and past them the plate or fill the rest of its
+    /// columns take, where none of the window's furniture reaches into them —
+    /// furniture is left to the general blend, which keeps this a loop
+    /// specialisation rather than a second blend.
     #[must_use]
     pub(crate) fn opaque_run(&self, x: i32, limit: i32) -> Option<OpaqueRun<'a>> {
         if self.opacity != u8::MAX || self.cut.is_some() || self.bar_rest(x).is_some() {
             return None;
         }
-        // A run of the client's stops where a bar over it begins.
-        let limit = self.next_bar(x).map_or(limit, |bar| bar.min(limit));
+        // A run stops where a bar or the view over it begins.
+        let limit = self.next_cover(x).map_or(limit, |cover| cover.min(limit));
         let start = usize::try_from(x.checked_sub(self.client_x)?).ok()?;
         let end = usize::try_from(limit.checked_sub(self.client_x)?).ok()?;
+        let opaque = |span: ClientRow<'a>| {
+            let run = span.within(0..span.leading_opaque());
+            (!run.is_empty()).then_some(OpaqueRun::Pixels(run))
+        };
+        if let Some((from, to)) = self
+            .view_columns()
+            .filter(|(from, to)| (*from..*to).contains(&start))
+        {
+            let shown = ClientRow::Own(self.view.pixels);
+            return opaque(shown.within(start - from..end.min(to).saturating_sub(from)));
+        }
         let cols = usize::try_from(self.client_cols).unwrap_or(usize::MAX);
         let drawable = cols.min(self.content.len());
         if start < drawable {
-            let span = self.content.get(start..end.min(drawable))?;
-            return span
-                .get(..tairix_raster::leading_opaque(span))
-                .filter(|run| !run.is_empty())
-                .map(OpaqueRun::Pixels);
+            return opaque(self.content.within(start..end.min(drawable)));
         }
         let colour = self.backdrop.filter(|colour| colour.a == u8::MAX)?;
         if self
@@ -2712,8 +3011,8 @@ impl<'a> WindowRow<'a> {
 /// ([`WindowRow::opaque_run`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OpaqueRun<'a> {
-    /// The client's own opaque pixels, copied.
-    Pixels(&'a [Pixel]),
+    /// The client's own opaque pixels, or its view's, copied.
+    Pixels(ClientRow<'a>),
     /// Columns of one opaque colour: the plate or fill the client's pixels
     /// stop short of, laid as a fill.
     Fill(Pixel, usize),
@@ -2733,7 +3032,7 @@ impl OpaqueRun<'_> {
     #[must_use]
     pub(crate) fn within(self, cols: usize) -> Self {
         match self {
-            Self::Pixels(run) => Self::Pixels(run.get(..cols).unwrap_or(run)),
+            Self::Pixels(run) => Self::Pixels(run.within(0..cols)),
             Self::Fill(colour, len) => Self::Fill(colour, len.min(cols)),
         }
     }

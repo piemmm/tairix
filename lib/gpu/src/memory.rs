@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_inline::ArrayVec;
@@ -11,12 +11,16 @@ use crate::Error;
 
 /// How much of a pool is taken, against what it may give: by allocations,
 /// and by the host memory objects and queued work keep on the device, held
-/// to one limit together. Past it, a charge is refused with `refusal`.
+/// to one limit together. Past it, a charge is refused with `refusal`. What the
+/// device keeps and can do without is held to the limit only as it is taken: no
+/// other charge is refused for it, and it goes once they need its room.
 ///
 /// Only the device's lock holder takes from a budget, while a charge is given
-/// back wherever its memory is finally released. A give-back only lowers what
-/// is taken, so a check made under the lock can never admit past the limit,
-/// and the counters carry no ordering of their own.
+/// back wherever its memory is finally released, and is made spare wherever that
+/// comes to be done without. Either only lowers what is taken for what cannot be,
+/// so a check made under the lock can never admit past the limit, and the counters
+/// carry no ordering of their own. A charge for more that is spare may miss what
+/// is made so as it is taken: it is then over, and goes.
 #[derive(Debug)]
 pub(crate) struct Budget {
     limit: u64,
@@ -30,11 +34,12 @@ pub(crate) struct Budget {
     owed: Vec<Owed>,
 }
 
-/// What allocations and host memory take.
+/// What is taken for each use.
 #[derive(Debug, Default)]
 struct Taken {
     allocations: AtomicU64,
     host: AtomicU64,
+    spare: AtomicU64,
 }
 
 impl Taken {
@@ -42,6 +47,7 @@ impl Taken {
         match held {
             Held::Allocation => &self.allocations,
             Held::Host => &self.host,
+            Held::Spare => &self.spare,
         }
     }
 
@@ -49,6 +55,7 @@ impl Taken {
         match held {
             Held::Allocation => self.allocations.get_mut(),
             Held::Host => self.host.get_mut(),
+            Held::Spare => self.spare.get_mut(),
         }
     }
 }
@@ -67,6 +74,12 @@ pub(crate) enum Held {
     Allocation,
     /// The host memory an object or queued work keeps on the device.
     Host,
+    /// Memory the device keeps for the context's work and can do without.
+    Spare,
+}
+
+impl Held {
+    const ALL: [Self; 3] = [Self::Allocation, Self::Host, Self::Spare];
 }
 
 impl Budget {
@@ -77,6 +90,7 @@ impl Budget {
             taken: Taken {
                 allocations: AtomicU64::new(0),
                 host: AtomicU64::new(0),
+                spare: AtomicU64::new(0),
             },
             itself: None,
             owed: Vec::new(),
@@ -120,12 +134,24 @@ impl Budget {
         self.counter(held).load(Ordering::Relaxed)
     }
 
+    /// What is taken of it for what cannot be done without.
     pub(crate) fn taken(&self) -> u64 {
         self.taken_by(Held::Allocation)
             .saturating_add(self.taken_by(Held::Host))
     }
 
-    /// Refused with its refusal where `bytes` more would pass its limit.
+    /// Whether what is spare of it takes it past its limit, so must go.
+    fn over(&self) -> bool {
+        self.taken().saturating_add(self.taken_by(Held::Spare)) > self.limit
+    }
+
+    /// What its limit has room for, what is spare of it aside.
+    fn room(&self) -> u64 {
+        self.limit.saturating_sub(self.taken())
+    }
+
+    /// Refused with its refusal where `bytes` more would pass its limit, what is
+    /// spare of it aside.
     pub(crate) fn admit(&self, bytes: u64) -> Result<(), Error> {
         let total = self.taken().checked_add(bytes);
         if total.is_some_and(|total| total <= self.limit) {
@@ -139,7 +165,7 @@ impl Budget {
 impl Drop for Budget {
     fn drop(&mut self) {
         for owed in &mut self.owed {
-            for held in [Held::Allocation, Held::Host] {
+            for held in Held::ALL {
                 let bytes = *owed.taken.counter_mut(held);
                 owed.heap.counter(held).fetch_sub(bytes, Ordering::Relaxed);
             }
@@ -147,7 +173,8 @@ impl Drop for Budget {
     }
 }
 
-/// What a context's memory limit is spent on.
+/// What a context's memory limit is spent on, but what its device keeps for it
+/// and can do without.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct MemoryUse {
     /// The bytes of its allocations, for as long as anything holds them.
@@ -181,7 +208,11 @@ impl Charge {
     pub(crate) fn take(budgets: &[&Arc<Budget>], bytes: u64, held: Held) -> Result<Self, Error> {
         let mut kept = ArrayVec::new();
         for &budget in budgets {
-            budget.admit(bytes)?;
+            let beside = match held {
+                Held::Allocation | Held::Host => 0,
+                Held::Spare => budget.taken_by(held),
+            };
+            budget.admit(bytes.saturating_add(beside))?;
             kept.try_push(Arc::clone(budget))
                 .map_err(|_| Error::Malformed)?;
         }
@@ -199,14 +230,17 @@ impl Charge {
         self.bytes
     }
 
-    /// `bytes` more taken from what it is of, refused as [`Self::take`]
-    /// refuses. The caller holds the device's lock.
-    pub(crate) fn alike(&self, bytes: u64) -> Result<Self, Error> {
+    /// As much of `bytes` more as there is room for, taken for `held` from what it
+    /// is of: refused as [`Self::take`] refuses where that is less than its least.
+    /// The caller holds the device's lock.
+    pub(crate) fn more(&self, bytes: RangeInclusive<u64>, held: Held) -> Result<Self, Error> {
         let mut budgets = ArrayVec::<&Arc<Budget>, 2>::new();
         for budget in &self.budgets {
             budgets.try_push(budget).map_err(|_| Error::Malformed)?;
         }
-        Self::take(&budgets, bytes, self.held)
+        let room = budgets.iter().map(|budget| budget.room()).min();
+        let (&least, &most) = (bytes.start(), bytes.end());
+        Self::take(&budgets, most.min(room.unwrap_or(0)).max(least), held)
     }
 
     /// `bytes` of this charge, at most all of it, moved into one of their
@@ -219,6 +253,22 @@ impl Charge {
             bytes: moved,
             held: self.held,
         }
+    }
+
+    /// [`Self::split`], what is moved held from now on for what can be done
+    /// without.
+    fn spare(&mut self, bytes: u64) -> Self {
+        let mut moved = self.split(bytes);
+        for budget in &moved.budgets {
+            budget
+                .counter(Held::Spare)
+                .fetch_add(moved.bytes, Ordering::Relaxed);
+            budget
+                .counter(moved.held)
+                .fetch_sub(moved.bytes, Ordering::Relaxed);
+        }
+        moved.held = Held::Spare;
+        moved
     }
 
     /// Whether `other` is of the same budgets and use.
@@ -335,6 +385,37 @@ impl Upkeep {
             *free.ok_or(Error::Malformed)? = Some(charge);
         }
         Ok(())
+    }
+
+    /// The bytes it pays for.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let charges = self.charges.iter().flatten();
+        charges.map(Charge::bytes).fold(0, u64::saturating_add)
+    }
+
+    /// Whether what it pays for as spare must be let go: its context's limit or
+    /// its device's working heap has come to need the room.
+    #[must_use]
+    pub fn over(&self) -> bool {
+        self.charges.iter().flatten().any(|charge| {
+            let spare = charge.held == Held::Spare && charge.bytes > 0;
+            spare && charge.budgets.iter().any(|budget| budget.over())
+        })
+    }
+
+    /// `bytes` of what it pays for, at most all, paid for from now on as what the
+    /// context's work can do without: nothing is refused for want of its room.
+    #[must_use]
+    pub fn spare(&mut self, bytes: u64) -> Self {
+        let mut left = bytes;
+        Self {
+            charges: self.charges.each_mut().map(|charge| {
+                let moved = charge.as_mut()?.spare(left);
+                left -= moved.bytes();
+                Some(moved)
+            }),
+        }
     }
 
     /// Give back `bytes` of it, at most all, for memory the device has let go:

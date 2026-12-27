@@ -60,7 +60,7 @@ fn drive(engine: &mut Engine<Model, Kept>, model: &Model, clock: &Moved, stop: &
     let _passing = Passing(clock);
     let (mut nudges, mut stalled) = (0, 0);
     while !stop.load(Ordering::Acquire) {
-        engine.step();
+        while engine.step() {}
         let landed = model.deliver();
         if landed || engine.serves_interrupt() && model.raised() {
             stalled = 0;
@@ -99,7 +99,13 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     });
     // First: a rule broken says why a picture differs.
     assert_eq!(model.breaches(), []);
-    assert_eq!(*kept.0.lock().expect("the records"), []);
+    {
+        let records = kept.0.lock().expect("the records");
+        assert!(
+            matches!(records[..], [Record::Clocked { .. }]),
+            "{records:?}"
+        );
+    }
     let answered = answered.unwrap_or_else(|refused| panic!("the V3D refused {refused}"));
     let differences = tairix_gpucheck::compare(&answered, &expected);
     let differences: Vec<String> = differences.iter().map(ToString::to_string).collect();

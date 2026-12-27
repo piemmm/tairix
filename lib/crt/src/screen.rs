@@ -352,14 +352,15 @@ fn smooth(
         .and_then(|height| row_bytes.checked_mul(height))
         .ok_or(DrawError::Smooth(ResampleError::DestinationTooLarge))?;
     let scratch = grown(scratch, len).ok_or(DrawError::Smooth(ResampleError::OutOfMemory))?;
-    let whole = Target {
-        x: 0,
-        y: 0,
-        width: frame.width(),
-        height: frame.height(),
-    };
-    resample_window(frame, whole, target.width, target.height, window, scratch)
-        .map_err(DrawError::Smooth)?;
+    resample_window(
+        frame,
+        frame.whole(),
+        target.width,
+        target.height,
+        window,
+        scratch,
+    )
+    .map_err(DrawError::Smooth)?;
     for (line, y) in scratch.chunks_exact(row_bytes).zip(rows) {
         let Some(at) = target.y.checked_add(y) else {
             break;

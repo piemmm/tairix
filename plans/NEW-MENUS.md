@@ -851,10 +851,7 @@ be re-blended against what it stands over, everywhere it covers.
   `Compositor::repaint_window(id, size, area, paint)` hands back the window's
   retained content buffer with the rectangles of `area` clipped to it and marks
   only those; a window whose content is absent or is not `size` is given a
-  fresh buffer, painted whole, and its geometry follows. The embedder *declares*
-  its damage where a client's `present_window_content` has it *discovered* by
-  the conversion, and that is the honest split: an embedder painting its own
-  model knows what changed before it paints.
+  fresh buffer, painted whole, and its geometry follows.
 - **One paint, run under a clip.** The session clips the surface to each
   rectangle and calls `MenuChain::render_surface`, so there is no second
   "paint just this row" recipe to disagree with the first — only the writes are

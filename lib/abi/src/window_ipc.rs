@@ -121,11 +121,11 @@ pub const WINDOW_EVENT_MAGIC: u32 = u32::from_le_bytes(*b"WEV1");
 pub const WINDOW_VERSION_V1: u16 = 1;
 
 /// Most frames one `Create` may lay out in its shared region. A validation
-/// bound, not a capacity: two frames are the double-buffer steady state,
-/// and anything beyond four buys no latency while letting a hostile app
-/// reserve unbounded pinned memory. Deliberately its own constant — the
-/// display protocol's bound merely coincides today and the two may
-/// diverge.
+/// bound, not a capacity: three frames keep a client drawing while one is on
+/// show and one waits to be, and anything beyond four buys no latency while
+/// letting a hostile app reserve unbounded pinned memory. Deliberately its own
+/// constant — the display protocol's bound merely coincides today and the two
+/// may diverge.
 pub const WINDOW_MAX_FRAMES: u32 = 4;
 
 /// Maximum request, in bytes, the [`WINDOW_ENDPOINT`] accepts: the longest
@@ -2678,8 +2678,8 @@ pub struct ScrollBars {
 }
 
 /// What of its frame a top-level window's application supports
-/// ([`WindowRequest::SetFurniture`]): a command it does not support keeps its
-/// control's slot, disabled.
+/// ([`WindowRequest::SetFurniture`]): a command it does not support is not in
+/// its title band.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct WindowFurniture {
     /// Closing it from its Close control.
@@ -3314,6 +3314,11 @@ pub enum WindowRequest {
     /// Show frame `frame_index` of window `window_id`, of which only
     /// `damage` changed since the previously presented frame.
     ///
+    /// The session reads the frame where it lies for as long as it shows it.
+    /// The answer hands the client the frame after it, the first after the
+    /// last: frames are drawn in turn, each once the present before it is
+    /// answered.
+    ///
     /// The session finishes the present with a [`WindowEvent::FramePresented`]
     /// naming `serial` or a later serial of the window, unless the window
     /// closes first.
@@ -3326,8 +3331,7 @@ pub enum WindowRequest {
         /// serial the window presented before, or the present is refused.
         serial: u64,
         /// The changed rectangles, each non-empty: the edits themselves, so
-        /// the session converts and recomposes what moved rather than the box
-        /// spanning it.
+        /// the session recomposes what moved rather than the box spanning it.
         damage: DamageList,
     },
     /// Close window `window_id`, tearing down its region mapping and its
@@ -11799,7 +11803,8 @@ pub enum WindowEvent {
         /// When, on the monotonic clock: the flip that showed the frame, or
         /// the moment it was set aside.
         at_ns: u64,
-        /// Whether the window's pixels are in the frame on screen.
+        /// Whether the window's pixels are in the frame on screen: the session
+        /// then reads no frame presented before it.
         shown: bool,
     },
     /// The window manager changed the window's client content size — one
@@ -11838,10 +11843,11 @@ pub enum WindowEvent {
     /// The session released this window's retained content pixels to
     /// reclaim memory, and needs the window presented again.
     ///
-    /// The app has lost nothing: its own frame regions, size, title,
-    /// furniture, focus and place in the stack are all untouched — only
-    /// the session's copy of the pixels went away. Presenting any frame
-    /// with full-window damage restores the window exactly as it was.
+    /// The app has lost nothing: its size, title, furniture, focus and place
+    /// in the stack are all untouched — only the session's mapping of its
+    /// frames went away. Presenting any frame with full-window damage, its
+    /// region attached again first where the session let that go, restores
+    /// the window exactly as it was.
     ///
     /// A client that ignores the event is not broken: its window simply
     /// shows through to the desktop until it next presents for a reason
@@ -11861,10 +11867,10 @@ pub enum WindowEvent {
     /// very memory the release recovered. It is permission to let go: the app
     /// may release its own frame region and whatever it renders from, and will
     /// be sent a `RedrawRequested` before the window is seen again. That is
-    /// what makes a hidden window cost nothing rather than two copies of its
-    /// pixels — on a 4K display, sixty megabytes each.
+    /// what makes a hidden window cost nothing rather than its frames — on a
+    /// 4K display, a hundred megabytes.
     ///
-    /// A client that ignores it keeps its own copies and its window keeps
+    /// A client that ignores it keeps its own region and its window keeps
     /// working: the next present re-attaches a region as any resize does. What
     /// it must not do is assume the region it holds is still mapped by the
     /// session — a present against a released window is refused, typed, and the

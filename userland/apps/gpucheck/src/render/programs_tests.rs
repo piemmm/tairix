@@ -7,7 +7,7 @@ use alloc::string::String;
 use super::*;
 use crate::bytes_of;
 use crate::render::rules::{
-    covered, float_of, floor, ground, held, hold, index, number, CENTRE, UNKEPT,
+    covered, crowd_into, float_of, floor, ground, held, hold, index, number, CENTRE, UNKEPT,
 };
 use crate::tests::expected;
 
@@ -125,44 +125,9 @@ fn between(how: impl Fn(u32) -> Read) -> Vec<[u32; 4]> {
     left
 }
 
-/// What a crowd of `count` made of `given` comes to.
-fn come_to(given: [u32; 3], count: u32) -> u32 {
-    let held: Vec<u32> = (0..count)
-        .map(|at| {
-            let [a, b, c] = salts(at);
-            let product = given[0]
-                .wrapping_add(a)
-                .wrapping_mul(given[1].wrapping_add(b));
-            product ^ given[2].wrapping_add(c)
-        })
-        .collect();
-    let mut all = given[0];
-    for &value in held.iter().rev() {
-        all = all.wrapping_mul(MIXES[0]).wrapping_add(value);
-    }
-    for &value in &held {
-        all = (all ^ value).wrapping_mul(MIXES[1]);
-    }
-    let mut array: Vec<u32> = held[..REACHED as usize].to_vec();
-    for _ in 0..REACHES {
-        let word = &mut array[(all % REACHED) as usize];
-        all = all.wrapping_mul(MIXES[0]).wrapping_add(*word);
-        *word = all;
-    }
-    all
-}
-
-fn crowds() -> Vec<[u32; 4]> {
+fn two_crowds() -> Vec<[u32; 4]> {
     let mut left = ground();
-    for (at, count) in (0..).zip(HELD_BY_FRAGMENTS) {
-        let Instance { rect, colour, .. } = crowded(at);
-        let given = [colour[0], colour[1], colour[2]].map(number);
-        let vertices = come_to(given, HELD_BY_VERTICES);
-        for (x, y) in covered(SIDE, rect, CENTRE) {
-            let of = [u32::from(x), u32::from(y), vertices];
-            left[index(SIDE, (x, y))] = [come_to(of, count), vertices, given[0], 1];
-        }
-    }
+    crowd_into(&mut left, (0..2).map(crowded));
     left
 }
 
@@ -182,7 +147,7 @@ fn each_program_leaves_what_it_computes() {
                 bytes_of(words.as_flattened())
             }
             Subject::Named(PASSED | HALVED) => bytes_of(between(reads).as_flattened()),
-            Subject::Named(CROWDED) => bytes_of(crowds().as_flattened()),
+            Subject::Named(CROWDED) => bytes_of(two_crowds().as_flattened()),
             _ => continue,
         };
         hold(picture, rules);

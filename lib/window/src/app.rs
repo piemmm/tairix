@@ -734,9 +734,9 @@ pub struct WindowPane {
     /// The view each frame carries after the window's rows, if one.
     view: Option<PaneView>,
     ring: FrameRing,
-    /// What was drawn while both frames were the session's, presented once
-    /// one comes back ([`Self::present_deferred`]): in a frame's rows, the
-    /// view's after the window's.
+    /// What was drawn while no frame was free, presented once one comes back
+    /// ([`Self::present_deferred`]): in a frame's rows, the view's after the
+    /// window's.
     deferred: Option<DamageList>,
     /// The serial of the present carrying everything drawn so far, `None`
     /// while a drawing waits for a frame or was dropped unseen.
@@ -1097,8 +1097,8 @@ impl WindowPane {
         &self.mode
     }
 
-    /// Whether the session has released its copy of the window's pixels and
-    /// this side has given the region back.
+    /// Whether the session has let the window's frames go and this side has
+    /// given the region back.
     ///
     /// The next present sends the whole window from the surface it is handed,
     /// so a caller whose surface does not already hold the whole picture paints
@@ -1111,14 +1111,13 @@ impl WindowPane {
     /// Copy `damage` of `surface` into the shared frame and present exactly
     /// that rectangle.
     ///
-    /// The frame drawn into is the one the session is not reading, brought up
-    /// to date from `surface` with whatever the other frame's presents changed
-    /// since it was last drawn; `surface` is therefore the whole window's
-    /// picture. While the window's last present is unanswered both frames are
-    /// the session's, so nothing is drawn: the rectangle is kept and presented
-    /// from the picture once [`Answer::FrameReturned`] says one is back
-    /// ([`Self::present_deferred`]), and the window paints at most once per
-    /// present the desktop serves. A region the session released is
+    /// The frame drawn into is the one presented longest ago, brought up to
+    /// date from `surface` with whatever the others' presents changed since it
+    /// was last drawn; `surface` is therefore the whole window's picture. While
+    /// the window's last present is unanswered that frame may still be on show,
+    /// so nothing is drawn: the rectangle is kept and presented from the
+    /// picture once [`Answer::FrameReturned`] says it is free
+    /// ([`Self::present_deferred`]). A region the session released is
     /// re-attached first and sent whole, since the fresh region holds none of
     /// the pixels a partial present would leave standing — but not while the
     /// window is hidden ([`WindowClient::is_hidden`]): nothing is presented
@@ -1311,8 +1310,8 @@ impl WindowPane {
         Ok(true)
     }
 
-    /// Present from `surface` what was drawn while both frames were the
-    /// session's: the answer to [`Answer::FrameReturned`] for this window.
+    /// Present from `surface` what was drawn while no frame was free: the
+    /// answer to [`Answer::FrameReturned`] for this window.
     ///
     /// # Errors
     ///
@@ -1561,7 +1560,7 @@ impl AppWindow {
         }
     }
 
-    /// Whether the session has released its copy of the window's pixels.
+    /// Whether the session has let the window's frames go.
     ///
     /// [`Self::present`] performs the whole-window promotion itself for the
     /// rectangle it is handed; this is for the callers that must decide

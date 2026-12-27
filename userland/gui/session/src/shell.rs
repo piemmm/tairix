@@ -77,7 +77,7 @@ use tairix_wm::{
 };
 
 use crate::aids::{AidPolicy, PointerAids};
-use crate::apps::{picker_cells, prefetch_bar_icons, resolve_library_icons, thumbnail};
+use crate::apps::{picker_cells, prefetch_bar_icons, resolve_library_icons};
 use crate::clipboard::TextClipboard;
 use crate::clock::{CivilAdoption, HeldZones, SessionClock};
 use crate::desktop::Desktop;
@@ -2536,8 +2536,7 @@ impl DesktopShell {
         let Some(scaled) = self
             .tasks
             .window_for(window)
-            .and_then(|wm| compositor.window_picture(wm))
-            .and_then(|frame| thumbnail(frame, width, height))
+            .and_then(|wm| compositor.window_thumbnail(wm, width, height))
         else {
             return false;
         };

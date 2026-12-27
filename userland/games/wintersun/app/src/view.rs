@@ -17,7 +17,7 @@
 
 use tairix_parallel::{bands, JobRunner};
 use tairix_raster::surface::Surface;
-use tairix_raster::{Region, ResampleScratch};
+use tairix_raster::ResampleScratch;
 
 use crate::error::ClientError;
 use crate::quality::{RenderScale, CAPS};
@@ -148,16 +148,7 @@ impl Viewport {
         let small = target.as_mut().ok_or(ClientError::OutOfMemory)?;
         let drawn = render(small)?;
         small
-            .resample_into(
-                Region {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                window,
-                resample,
-            )
+            .resample_into(small.whole(), window, resample)
             .map_err(|_| ClientError::Viewport)?;
         Ok(drawn)
     }

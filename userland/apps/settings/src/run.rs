@@ -4188,15 +4188,7 @@ mod program {
         };
         let (initial_w, initial_h) = desktop.window_size(WIN_WIDTH, WIN_HEIGHT);
         let mode = app::mode_for(initial_w, initial_h);
-        // A frame region that cannot be sized is a window that can never open,
-        // so it is stated here rather than as a refused create later.
-        let Some(frame_bytes) = app::region_bytes(&mode, app::FRAME_COUNT) else {
-            return app::fail(
-                APP_NAME,
-                app::EXIT_NO_FRAMES,
-                "window frame larger than the address width",
-            );
-        };
+        let frame_bytes = app::region_bytes(&mode, 1).unwrap_or(0);
         let mut surface = SettingsWindow {
             window,
             mode,

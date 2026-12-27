@@ -1,7 +1,7 @@
 //! The hang report: what the GPU's status registers and activity counters
 //! read as a reset stops the work it runs, so work stalled on the hardware
-//! states where it stalled. The counters run from each reset, zeroed as each
-//! frame or compute job starts, so what they count is that work's alone.
+//! states where it stalled. The counters run from each reset, zeroed as a GPU at
+//! rest is given work, so what they count is what it has run since.
 //! Sources are the 4.2's, read from the MIT counter table of the Mesa
 //! `broadcom` driver.
 
@@ -132,8 +132,7 @@ pub(crate) fn count<W: Windows>(windows: &W) -> ([Option<u32>; COUNTERS.len()], 
     (counts, windows.read(regs::PCTR_OVERFLOW).ok())
 }
 
-/// Point the counters at their sources and start them: each start of work
-/// zeroes them.
+/// Point the counters at their sources and start them.
 pub(crate) fn arm<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     for (&reg, &word) in regs::PCTR_SRC.iter().zip(&SOURCES) {
         windows.write(reg, word)?;
@@ -141,7 +140,7 @@ pub(crate) fn arm<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     windows.write(regs::PCTR_EN, COUNTING)
 }
 
-/// Zero the counters and what they wrapped, ahead of starting work.
+/// Zero the counters and what they wrapped, ahead of giving a GPU at rest work.
 pub(crate) fn zero<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     windows.write(regs::PCTR_CLR, COUNTING)?;
     windows.write(regs::PCTR_OVERFLOW, COUNTING)

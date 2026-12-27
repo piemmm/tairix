@@ -54,9 +54,9 @@ use crate::desktop::Desktop;
 use crate::server::{
     client_frame_budget_bytes, Activation, AlertOpen, AttachedSpec, AuthoriseFor, CallerIdentity,
     ClientRegion, CursorSetName, DialogSpec, DragConclusion, DragReport, EventSink, FrameHost,
-    FrameUse, HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec,
-    PreviewSize, ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost,
-    WindowServer, WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
+    HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec, PreviewSize,
+    ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost, WindowServer,
+    WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
 };
 
 /// 4×3 BGRA test surface, stride == one scanline.
@@ -535,12 +535,7 @@ pub(crate) struct RecordingHost {
     refuse_terrain: Option<Errno>,
     pub(crate) presented: Vec<(u64, Vec<u8>, DamageList)>,
     /// The frame last shown, as the latch shared it.
-    shared: Option<SharedFrame>,
-    /// Whether a frame shown is kept rather than read, as a window presented
-    /// straight from its frame is.
-    keeps_frames: bool,
-    /// Every window whose kept frame the engine took back.
-    reclaimed: Vec<u64>,
+    shown: BTreeMap<u64, SharedFrame>,
     /// Every view shown: the window, the view, its rows and what changed.
     views_presented: Vec<(u64, WindowView, Vec<u8>, DamageList)>,
     /// The view each resize carried.
@@ -708,9 +703,7 @@ impl Default for RecordingHost {
             terrain: Vec::new(),
             refuse_terrain: None,
             presented: Vec::new(),
-            shared: None,
-            keeps_frames: false,
-            reclaimed: Vec::new(),
+            shown: BTreeMap::new(),
             views_presented: Vec::new(),
             resized_views: Vec::new(),
             refuse_frames: None,
@@ -815,19 +808,18 @@ impl FrameHost for RecordingHost {
         window_id: u64,
         _surface: &DisplayMode,
         frame: &SharedFrame,
-        damage: &DamageList,
-    ) -> Result<FrameUse, Errno> {
+        damage: &Region,
+    ) -> Result<(), Errno> {
         if let Some(errno) = self.refuse_frames {
             return Err(errno);
         }
-        self.presented
-            .push((window_id, frame.bytes().to_vec(), *damage));
-        self.shared = Some(frame.clone());
-        Ok(if self.keeps_frames {
-            FrameUse::Kept
-        } else {
-            FrameUse::Read
-        })
+        let changed = damage.rects().iter().filter_map(tairix_display::as_damage);
+        if let Some(changed) = DamageList::fitted(changed) {
+            self.presented
+                .push((window_id, frame.bytes().to_vec(), changed));
+        }
+        self.shown.insert(window_id, frame.clone());
+        Ok(())
     }
 
     fn view_presented(
@@ -852,11 +844,6 @@ impl FrameHost for RecordingHost {
 
     fn frame_latched(&mut self, window_id: u64, serial: u64) {
         self.latched.push((window_id, serial));
-    }
-
-    fn frame_reclaimed(&mut self, window_id: u64) {
-        self.reclaimed.push(window_id);
-        self.shared = None;
     }
 }
 
@@ -1077,6 +1064,7 @@ impl WindowHost for RecordingHost {
     }
 
     fn window_closed(&mut self, window_id: u64) {
+        self.shown.remove(&window_id);
         self.closed.push(window_id);
     }
 
@@ -3362,6 +3350,45 @@ fn a_resize_past_the_budget_is_refused_and_keeps_the_old_geometry() {
         .expect("a resize inside the budget");
 }
 
+/// A resize leaves the region it replaces mapped while the desktop shows a frame
+/// of it, so it counts against its client until one of the new region is shown.
+#[test]
+fn a_frame_a_resize_leaves_on_show_counts_against_its_client() {
+    const TWICE: DisplayMode = DisplayMode {
+        height_px: 2 * SURFACE.height_px,
+        ..SURFACE
+    };
+    let loopback = Loopback::with_regions(&[
+        (7, FRAME_LEN * 4),
+        (8, FRAME_LEN),
+        (9, FRAME_LEN * 4),
+        (10, FRAME_LEN * 6),
+    ]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 4, "w").expect("within the budget");
+    let show = |client: &mut Client| {
+        client.present(window, 0, full_damage()).expect("posted");
+        loopback.borrow_mut().latch();
+    };
+    show(&mut client);
+    client.resize(window, 8, 1, &SURFACE, None).expect("posted");
+    assert_eq!(refusal(&mut client), None);
+    assert_eq!(
+        create_id(&mut client, 9, EVENTS_A, 4, "beside"),
+        Err(Errno::NoSpace),
+        "the frame on show keeps the region it lies in"
+    );
+    client.resize(window, 10, 3, &TWICE, None).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(window, PostedRequest::Resize, Errno::NoSpace)),
+        "nor is it made room for by another resize"
+    );
+    while client.take_owed().is_some() {}
+    show(&mut client);
+    create_id(&mut client, 9, EVENTS_A, 4, "beside").expect("the region went with its frame");
+}
+
 #[test]
 fn a_refused_host_open_commits_nothing() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
@@ -5091,12 +5118,13 @@ fn called_tickets(loopback: &Loopback) -> Vec<u64> {
 }
 
 /// A present replacing a frame the desktop has yet to show is answered once
-/// that frame is shown; one after a shown frame is answered at once.
+/// that frame is shown; the one after, whose client draws a frame nothing
+/// shows next, is answered at once.
 #[test]
 fn a_present_replacing_an_unshown_frame_is_answered_once_it_is_shown() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
+    let loopback = Loopback::with_regions(&[(7, 3 * FRAME_LEN)]);
     let mut client = connected(&loopback);
-    let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
+    let window = create_id(&mut client, 7, EVENTS_A, 3, "a").expect("a");
     loopback.borrow_mut().holds_frames = true;
 
     client.present(window, 0, full_damage()).expect("posted");
@@ -5111,7 +5139,7 @@ fn a_present_replacing_an_unshown_frame_is_answered_once_it_is_shown() {
     );
     loopback.borrow_mut().latch();
     assert!(!presenting(&mut client, window), "shown, it is answered");
-    client.present(window, 0, full_damage()).expect("posted");
+    client.present(window, 2, full_damage()).expect("posted");
     assert!(
         !presenting(&mut client, window),
         "after a shown frame it is answered at once"
@@ -5119,14 +5147,14 @@ fn a_present_replacing_an_unshown_frame_is_answered_once_it_is_shown() {
 }
 
 /// A client presenting as fast as it can draw is held to the desktop's frames:
-/// for each one it draws at most two, and the desktop converts one. Answered as
+/// for each one it draws at most two, and the desktop shows one. Answered as
 /// each was recorded, a loop of sixty-four presents drew all sixty-four for the
 /// one frame the desktop showed.
 #[test]
 fn a_streaming_client_is_held_to_the_desktops_frames() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
+    let loopback = Loopback::with_regions(&[(7, 3 * FRAME_LEN)]);
     let mut client = connected(&loopback);
-    let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
+    let window = create_id(&mut client, 7, EVENTS_A, 3, "a").expect("a");
     let latched = {
         let inner = &mut *loopback.borrow_mut();
         inner.holds_frames = true;
@@ -5134,10 +5162,9 @@ fn a_streaming_client_is_held_to_the_desktops_frames() {
     };
     let mut presented = 0u32;
     while presented < 64 {
-        match client.present(window, presented % 2, full_damage()) {
+        match client.present(window, presented % 3, full_damage()) {
             Ok(_) => presented += 1,
-            // Both frames are the session's: the desktop's next frame answers
-            // the present in flight and hands one back.
+            // The desktop's next frame answers the present in flight.
             Err(Errno::WouldBlock) => {
                 loopback.borrow_mut().latch();
                 assert!(matches!(
@@ -5154,7 +5181,7 @@ fn a_streaming_client_is_held_to_the_desktops_frames() {
         frames, 31,
         "every second present waited for a desktop frame"
     );
-    assert_eq!(inner.host.presented.len(), frames, "one conversion a frame");
+    assert_eq!(inner.host.presented.len(), frames, "one shown a frame");
 }
 
 /// A resize, a release and a close each answer the present held behind the
@@ -5277,7 +5304,7 @@ fn a_shown_frame_is_shared_and_outlives_the_region_a_resize_took() {
     let inner = &mut *loopback.borrow_mut();
     let _ = inner.serve_request(&present_frame(window, 1, 1));
     inner.latch();
-    let frame = inner.host.shared.clone().expect("shared");
+    let frame = inner.host.shown.get(&window).cloned().expect("shared");
     let want: Vec<u8> = (FRAME_LEN..2 * FRAME_LEN)
         .map(|at| region_byte(7, at))
         .collect();
@@ -5297,18 +5324,17 @@ fn a_shown_frame_is_shared_and_outlives_the_region_a_resize_took() {
     assert_eq!(frame.bytes(), &want[..], "still mapped for its holder");
 }
 
-/// The frame a host keeps once shown is its own until it is shown a later
-/// one, so a present naming the other is held until then however long ago the
-/// kept one was latched: the client never draws into a frame still read.
+/// The frame on show is the host's until it is shown a later one, so a present
+/// naming the other is held until then however long ago the one on show was
+/// latched: the client never draws into a frame still read.
 #[test]
-fn a_present_behind_a_kept_frame_is_held_until_a_later_one_is_shown() {
+fn a_present_behind_the_frame_on_show_is_held_until_its_own_is_shown() {
     let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
     let inner = &mut *loopback.borrow_mut();
-    inner.host.keeps_frames = true;
     let (_, first) = inner.serve_request(&present_frame(window, 0, 1));
-    assert!(first.is_some(), "nothing was kept yet");
+    assert!(first.is_some(), "nothing was on show yet");
     inner.latch();
     let (second, held) = inner.serve_request(&present_frame(window, 1, 2));
     assert!(held.is_none(), "the host still reads frame 0");
@@ -5320,86 +5346,110 @@ fn a_present_behind_a_kept_frame_is_held_until_a_later_one_is_shown() {
         [second],
         "frame 1 shown, frame 0 let go"
     );
-    assert!(
-        inner.host.reclaimed.is_empty(),
-        "nothing had to be taken back"
-    );
     let (_, third) = inner.serve_request(&present_frame(window, 0, 3));
-    assert!(third.is_none(), "the host keeps frame 1 now");
+    assert!(third.is_none(), "frame 1 is on show now");
 }
 
-/// A window of one frame has no other to hand back, so the frame its host
-/// keeps holds none of its presents.
+/// A window of three frames always has one the session does not read, so its
+/// first present of a desktop frame is answered at once: the one replacing it is
+/// held, the frame after that being the one on show, and it is what is shown.
 #[test]
-fn a_kept_frame_holds_no_present_naming_it() {
+fn a_window_of_three_frames_draws_twice_a_desktop_frame() {
+    let loopback = Loopback::with_regions(&[(7, 3 * FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 3, "a").expect("a");
+    let inner = &mut *loopback.borrow_mut();
+    let mut serial = 0;
+    let mut present = |inner: &mut Loopback, frame: u32| {
+        serial += 1;
+        inner.serve_request(&present_frame(window, frame, serial))
+    };
+    let (_, first) = present(inner, 0);
+    assert!(first.is_some(), "nothing is on show yet");
+    inner.latch();
+    for (soon, last) in [(1, 2), (0, 1), (2, 0)] {
+        inner.called.clear();
+        let shown = inner.host.presented.len();
+        let (_, answered) = present(inner, soon);
+        assert!(answered.is_some(), "frame {last} is read by nothing");
+        let (held, answered) = present(inner, last);
+        assert!(answered.is_none(), "the frame after {last} is on show");
+        inner.latch();
+        assert_eq!(called_tickets(inner), [held], "answered as it is shown");
+        assert_eq!(inner.host.presented.len(), shown + 1, "one frame shown");
+        let frame = inner.host.shown.get(&window).cloned().expect("shown");
+        let at = usize::try_from(last).expect("small") * FRAME_LEN;
+        assert_eq!(
+            frame.bytes()[0],
+            region_byte(7, at),
+            "frame {last}, the newest"
+        );
+    }
+}
+
+/// The frame after the only one is itself, so a window of one draws it once a
+/// desktop frame.
+#[test]
+fn a_window_of_one_frame_draws_it_once_a_desktop_frame() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a");
     let inner = &mut *loopback.borrow_mut();
-    inner.host.keeps_frames = true;
-    let _ = inner.serve_request(&present_frame(window, 0, 1));
+    let (_, first) = inner.serve_request(&present_frame(window, 0, 1));
+    assert!(first.is_some(), "nothing is on show yet");
     inner.latch();
-    let (_, again) = inner.serve_request(&present_frame(window, 0, 2));
-    assert!(again.is_some(), "it names the frame kept");
+    let (second, held) = inner.serve_request(&present_frame(window, 0, 2));
+    assert!(held.is_none(), "it is on show");
+    inner.latch();
+    assert_eq!(called_tickets(inner), [second]);
 }
 
-/// A frame refused at the latch leaves the host holding the one it kept, so
-/// the answer held behind it waits for the host to give that one back.
+/// A present that changed the view alone puts its frame on show all the same,
+/// whose window rows its client brought up to date: the frame before is the
+/// client's again.
 #[test]
-fn a_refused_frame_has_the_kept_one_given_back_before_its_present_is_answered() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
+fn a_present_of_the_view_alone_puts_its_frame_on_show() {
+    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN), (8, 2 * VIEW_FRAME_LEN)]);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
+    client
+        .resize(window, 8, 2, &SURFACE, Some(&VIEW))
+        .expect("resized");
     let inner = &mut *loopback.borrow_mut();
-    inner.host.keeps_frames = true;
     let _ = inner.serve_request(&present_frame(window, 0, 1));
     inner.latch();
-    let (second, held) = inner.serve_request(&present_frame(window, 1, 2));
-    assert!(held.is_none());
-    inner.host.refuse_frames = Some(Errno::OutOfMemory);
+    let of_view = |frame_index, serial| {
+        request_frame(&WindowRequest::Present {
+            window_id: window,
+            frame_index,
+            serial,
+            damage: DamageList::new(&[DamageRect {
+                x: 0,
+                y: SURFACE.height_px,
+                width_px: 1,
+                height_px: 1,
+            }])
+            .expect("a rectangle of the view"),
+        })
+    };
+    let shown = inner.host.presented.len();
+    let (second, held) = inner.serve_request(&of_view(1, 2));
+    assert!(held.is_none(), "frame 0 is on show");
     inner.latch();
-    assert_eq!(inner.host.reclaimed, [window], "frame 0 taken back first");
-    assert!(inner.host.shared.is_none(), "and no longer read");
-    assert_eq!(called_tickets(inner), [second], "then answered");
+    assert_eq!(called_tickets(inner), [second]);
+    assert_eq!(inner.host.presented.len(), shown, "nothing of it changed");
+    let frame = inner.host.shown.get(&window).cloned().expect("shown");
+    assert_eq!(frame.bytes()[0], region_byte(8, VIEW_FRAME_LEN), "frame 1");
 }
 
-/// While no frame reaches the screen a held present is answered only once
-/// the host gives back the frame it kept, and the frame still waiting is
-/// kept in its place once a screen shows it.
-#[test]
-fn answers_released_in_the_dark_have_the_kept_frame_given_back_first() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
-    let mut client = connected(&loopback);
-    let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
-    let inner = &mut *loopback.borrow_mut();
-    inner.host.keeps_frames = true;
-    let _ = inner.serve_request(&present_frame(window, 0, 1));
-    inner.latch();
-    let (second, held) = inner.serve_request(&present_frame(window, 1, 2));
-    assert!(held.is_none());
-    inner.server.release_answers(&mut inner.host);
-    inner.collect_answers();
-    assert_eq!(inner.host.reclaimed, [window], "frame 0 taken back first");
-    assert_eq!(called_tickets(inner), [second], "then answered");
-    inner.latch();
-    assert_eq!(
-        inner.host.reclaimed,
-        [window],
-        "frame 1 is shown, not taken"
-    );
-    let (_, third) = inner.serve_request(&present_frame(window, 0, 3));
-    assert!(third.is_none(), "held behind frame 1, kept");
-}
-
-/// A resize takes the region the kept frame lies in, so the client may draw
+/// A resize takes the region the frame on show lies in, so the client may draw
 /// either frame of the new one.
 #[test]
-fn a_resize_lets_the_kept_frame_go() {
+fn a_resize_leaves_no_frame_of_the_new_region_on_show() {
     let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN), (8, 2 * FRAME_LEN)]);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
     let inner = &mut *loopback.borrow_mut();
-    inner.host.keeps_frames = true;
     let _ = inner.serve_request(&present_frame(window, 1, 1));
     inner.latch();
     let resize = request_frame(&WindowRequest::Resize {
@@ -5414,7 +5464,7 @@ fn a_resize_lets_the_kept_frame_go() {
     });
     let _ = inner.serve_request(&resize);
     let (_, first) = inner.serve_request(&present_frame(window, 0, 2));
-    assert!(first.is_some(), "nothing of the new region is kept");
+    assert!(first.is_some(), "nothing of the new region is on show");
 }
 
 /// A resize or a release takes the frames a pending present named, and the
@@ -5536,44 +5586,6 @@ fn every_call_is_answered_exactly_once() {
     assert_eq!(answered, served, "each call answered, and only once");
 }
 
-/// While no frame reaches the screen the session answers what is held without
-/// showing it, so no client stalls behind a dark screen or an uncovered lock;
-/// the newest frame waits for a screen that can show it.
-#[test]
-fn held_answers_are_released_with_their_frames_left_to_show() {
-    let loopback = Loopback::with_regions(&[(7, 2 * FRAME_LEN)]);
-    let mut client = connected(&loopback);
-    let window = create_id(&mut client, 7, EVENTS_A, 2, "a").expect("a");
-    loopback.borrow_mut().holds_frames = true;
-    hold_a_present(&mut client, window);
-    {
-        let inner = &mut *loopback.borrow_mut();
-        assert!(inner.server.holds_answers());
-        inner.server.release_answers(&mut inner.host);
-        inner.collect_answers();
-        assert!(!inner.server.holds_answers());
-        assert!(
-            inner.server.has_pending_frames(),
-            "the frame waits for a screen"
-        );
-    }
-    assert!(
-        !presenting(&mut client, window),
-        "answered with nothing shown"
-    );
-    client.present(window, 0, full_damage()).expect("posted");
-    assert!(
-        presenting(&mut client, window),
-        "the next is held to the desktop's pace"
-    );
-    loopback.borrow_mut().latch();
-    assert_eq!(
-        loopback.borrow().host.presented.len(),
-        1,
-        "one frame shown, the newest"
-    );
-}
-
 /// A resize drops the presents not yet sent for the region it replaces: the
 /// redraw held behind a present in flight names a frame of the old region, so
 /// sent after the resize it would show the new region unpainted, or be refused
@@ -5692,7 +5704,7 @@ fn a_frame_is_drawn_only_once_the_previous_present_is_answered() {
     assert_eq!(
         present(&mut client, &mut ring),
         None,
-        "nothing is drawn while both frames are the session's"
+        "nothing is drawn while the last present is unanswered"
     );
     loopback.borrow_mut().serve_posted();
     assert!(
@@ -5712,7 +5724,7 @@ fn a_frame_is_drawn_only_once_the_previous_present_is_answered() {
     );
 }
 
-/// While a window's present is in flight both its frames are the session's,
+/// While a window's present is in flight its next frame may still be on show,
 /// so another is refused at once, sending nothing, and the window is owed its
 /// frame back once the first is answered: a loop is never held to the
 /// desktop's pace, and never draws into a frame the session reads.

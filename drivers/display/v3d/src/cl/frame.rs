@@ -92,6 +92,9 @@ const MOVE_BLUE_FIRST: Field<1> = Field::new(20);
 const MOVE_PITCH: Field<20> = Field::new(28);
 const MOVE_ADDRESS: Field<32> = Field::new(64);
 
+/// The longest [`Transfer::pitch`].
+pub const MAX_PITCH: u32 = (1 << 20) - 1;
+
 /// The tile buffer a store of nothing names.
 const BUFFER_NONE: u32 = 8;
 

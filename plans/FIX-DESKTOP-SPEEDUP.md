@@ -24,7 +24,7 @@
 | J.2 | Window frames carry premultiplied alpha: an application's present is a byte-order copy, the session's decode a copy and a coverage clamp | done |
 | K | Damage merged a region at a time: one walk per region folded into another, through the frosts and the layers alike | done |
 | L | The ribbon's light at packed speed: its widening onto pixels on the `raster-blend` kernels, and its gathering summed four columns to a vector | done |
-| M | A window's content is the frame its client last presented, read where it lies: no copy of its own and nothing compared | planned |
+| M | A window's content is the frame its client last presented, read where it lies: no copy of its own and nothing compared | done |
 | N | An application draws in the frame it presents next, in place of a surface of its own copied out | planned |
 | O | A free layer baked across the worker pool, each opaque run written once, with nothing taken from the heap | done |
 
@@ -510,12 +510,10 @@ which is correct and needs no report.
   rows plus the rail it re-states); everything else calls `Panel::repaint_whole`.
   `Switchboard::view_mut` is **deleted**: input routes through the panel.
 
-**Receiver side is already fail-closed and needs no change:** the session's
-`window_presented` refuses a `DamageRect` outside the client's surface, or a
-frame shorter than the damage needs, with `Errno::OutOfRange`, and the
-compositor's `present_window_content` intersects the translated rectangle with
-the window's own client rectangle, so an over-large or negative one is clipped
-and can never reach a neighbouring window.
+**The receiver fails closed:** the window server refuses a `DamageRect` outside
+the client's surface, the compositor a frame that does not hold every row of it
+(`ClientFrame::new`), and what a present marks is clipped to the window's own
+client rectangle, so none can reach a neighbouring window.
 
 ### C.4 Draw and measure text once
 
@@ -1772,42 +1770,53 @@ the strands' profile and the toning's table lookups, a load a lane.
 
 ## Stage M — A window's content is its client's frame
 
-A changed pixel of a window on a layer of its own crosses memory seven times
-before the display reads it: out of the application's surface into the shared
-frame, from there into the session's content beside a read of what it held to
-compare, and from there into the layer. One of a window in the base crosses it
-eight times, the composite being written to the back buffer and the display's
-frame. This stage makes them four and five, and stage N two and three.
+A changed pixel of a window on a layer of its own crosses memory four times
+before the display reads it — out of the application's surface into the shared
+frame, and from there into the layer — and one of a window in the base five, the
+composite being written to the back buffer and the display's frame. Stage N makes
+them two and three.
 
-1. **A window's content is one of two things**: pixels the embedder painted, or
-   the frame its client last presented, held until a later one is latched as
-   `FrameUse::Kept` already lets a promoted window's be. The promoted window's
-   owed content (`plans/GPU.md` GP6.4) goes, and with it every place that
-   settles it.
-2. **A pixel is fetched once and made sound as it is fetched**: a channel is
-   clamped to its alpha, and a pixel of an opaque run given full alpha. A
-   client rewriting a frame it handed over tears its own picture and nothing
-   else, since no arithmetic meets a value read twice or outside its invariant.
+1. **A window's content is one of two things** (`wm::window::Content`): pixels
+   the embedder painted, or the frame its client last presented, a
+   `SharedFrame` held until a later one is latched. A window has three frames —
+   the one shown, the newest presented and one to draw — so its application
+   draws on while the session reads: a present's answer hands it the frame after
+   the one it named, and is held only while that one is shown or where the
+   present replaced a frame nobody had seen. The session's copy is gone, so a
+   window takes the memory it did. Frames a resize replaced count against their
+   client for as long as one is shown, so no run of resizes pins more. The one
+   window copied is one that catches the pointer by its own pixels, which must
+   catch what it shows whatever its client writes after.
+2. **A pixel is taken by value and made sound as it is taken**
+   (`winframe::FrameRow`): each colour clamped to its alpha where it is blended,
+   its alpha taken as full where it is laid as opaque. A client rewriting a frame
+   it handed over tears its own picture and nothing else.
 3. **The client's damage is believed.** Every first-party application presents
    what it changed (C.3), and one that declares more costs the pixels it
    declares.
-4. **The session copies only what it must keep**: a frame its client has to be
-   handed back while no frame can reach the screen, and content a view is
-   enlarged into in software.
-5. **Opacity is read from the damage's alpha** where a cover or a promotion
-   asks it, and judged as it is laid where a promoted layer is.
+4. **The session copies nothing.** With the screen dark the newest frames are
+   latched all the same, once an output period, which costs no composite, so no
+   frame on show is ever handed back. A view software enlarges is composed over
+   the content from an enlargement of its own (`wm::view::View::enlarge`), and a
+   thumbnail is resampled from the frame a row at a time
+   (`Surface::resampled_from`).
+5. **Opacity is read from the damage's alpha** while a fullscreen window waits to
+   be promoted, and judged as it is laid once it is. What was presented and never
+   laid is searched before anything takes it for opaque.
 6. **Letting the frame go is the release** under memory pressure: the session
-   holds no pixels of an application's window but the mapping.
+   holds no pixels of an application's window but the mapping, so a hidden
+   window's pages go once its client lets go of them too.
 
 ## Stage N — An application draws in the frame it presents
 
-1. **Three frames a window**: the one shown, one presented and not yet latched,
-   and one to draw in, so a paint never waits for the session. The surface the
-   application drew in and the session's copy were two more.
-2. **`AppWindow`'s paint is handed the frame itself**, a surface lent over it
+1. **`AppWindow`'s paint is handed the frame itself**, a surface lent over it
    (`Surface::lent`) and clipped to the damage, once what the frame lacks
    outside the damage is brought over from the one presented last. An
-   application holding panes of its own draws the same way.
+   application holding panes of its own draws the same way, and the
+   window-sized surface each window was drawn in beforehand goes.
+2. **A paint with no frame free waits for one**: the damage is kept and the
+   paint asked for once the session answers, so what a burst of input leaves is
+   drawn once.
 3. **Frames hold `Pixel`'s own order**, so nothing is reordered until the
    display's frame or layer is written, which is where its order matters.
 
@@ -1858,8 +1867,8 @@ Stated so a later change cannot quietly take a shortcut:
 | H | publish a region's own pages instead of re-freezing the space | — | no | yes |
 | I | compose a dirty rectangle's rows in bands across a worker pool | A, B, D | no | no |
 | J | one window-frame codec, and the desktop's decode spread across it; J.2 premultiplied frames | A, I | J.2 the window frame's alpha | no |
-| M | the client's frame read where it lies | J, `plans/GPU.md` GP6 | no | no |
-| N | the frame drawn in place | M | the frames a window's region holds, and their channel order | no |
+| M | the client's frame read where it lies | J, `plans/GPU.md` GP6 | the frames a window's region holds, and which one a present's answer hands back | no |
+| N | the frame drawn in place | M | the frames' channel order | no |
 | O | free layers baked across the pool | I | no | no |
 
 A–E are expected to dominate F entirely.

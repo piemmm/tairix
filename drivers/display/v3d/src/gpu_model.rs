@@ -8,11 +8,16 @@
 //! interrupts each raises, and the compile workers, the driver's own service
 //! in process.
 //!
+//! Its queues run what they are given in any order a test picks or draws, and
+//! one piece of work beside another only where neither writes a line the other
+//! reaches: what the GPU was given and the driver has not taken the answer of
+//! may be running, whether or not the model has run it.
+//!
 //! It holds the driver to the rules the hardware and the kernel set: caches
-//! invalidated before every job and cleaned before a context is switched away
+//! invalidated before every start and cleaned before a context is switched away
 //! from, what the TMU wrote cleaned before the CPU, the control list executor
-//! or the tile buffer reaches it and never invalidated away, no store to
-//! memory the GPU only reads, a compute job configured consistently, a
+//! or the tile buffer reaches it and never cleared away, no store to memory the
+//! GPU only reads, a compute job configured consistently, a
 //! rendering list only over the frame its binning wrote, everything a draw
 //! reads stated for it, no tile stored or tested against holding what another
 //! left there, no early depth hiding what the tests would pass, no binning
@@ -27,7 +32,7 @@
 //! is read from Mesa and the GPL-2.0+ `v3d` driver, so the Pi, not the model,
 //! is the oracle.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,23 +42,27 @@ use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_abi::DriverError;
 use tairix_log::DiscardSink;
+use tairix_mix::SplitMix64;
 use tairix_rt::sync::{Condvar, Mutex};
 use tairix_sandbox::loopback::{LoopbackLauncher, ServiceFactory};
 use tairix_sandbox::ParserSandbox;
 
 use crate::backend::DEVICE_ADDRESSES;
-use crate::cl::{self, Address, Packet};
+use crate::cl::{self, Address, Packet, TileListBase};
 use crate::csd::Packing;
 use crate::info::LINE_BYTES;
 use crate::model::{self, Fault, Job, Reach};
 use crate::pass::LIST_PREFETCH_BYTES;
-use crate::platform::{Carve, Platform, Refused, Windows};
+use crate::platform::{Carve, Platform, Rates, Refused, Windows};
 use crate::program::ProgramWord;
 use crate::regs::{self, Reg, Window};
 use crate::service::CompileService;
+use crate::transfer::{ARENA_BYTES, DISCARD_OFFSET};
+use beside::Beside;
 use bin::{Binned, Waiting};
 use tile::Tile;
 
+mod beside;
 mod bin;
 mod draw;
 mod frame;
@@ -65,7 +74,8 @@ pub enum Breach {
     /// A register touched while the GPU is held or through windows given
     /// back.
     Unmapped,
-    /// A job started with the caches not invalidated since the last.
+    /// A job started with the caches not invalidated since memory was last
+    /// written, by the CPU or by work whose answer was taken.
     StaleCaches,
     /// A context switched away from with the caches not cleaned since its
     /// last job.
@@ -106,8 +116,11 @@ pub enum Breach {
     /// A store by the TMU or the tile buffer to memory the GPU only reads,
     /// which the MMU drops.
     ReadOnly,
-    /// The L2T dropped while it held lines the TMU wrote, which are lost.
+    /// The L2T cleared while it held lines the TMU wrote, which are lost.
     Discarded,
+    /// A line one piece of work writes reached by another, or by the CPU, while
+    /// both were in hand: which of them comes first is the hardware's to say.
+    Beside,
     /// Memory the TMU wrote reached by the CPU, the control list executor or
     /// the tile buffer before the caches were cleaned.
     Uncleaned,
@@ -134,8 +147,8 @@ pub enum Breach {
     /// The early depth buffer used in a frame it is off for, or where it loads
     /// wrong, or hiding a sample the tests would pass or write the stencil of.
     EarlyDepth,
-    /// A job queued before the one before it on its queue had run, which a
-    /// driver running one job at a time never does.
+    /// A job queued before the one before it on its queue had run, which the
+    /// driver never does.
     Requeued,
 }
 
@@ -150,6 +163,8 @@ pub struct Knobs {
     pub hang: bool,
     /// Each binning asks for its overflow pool this many times at least.
     pub out_of_memory: u8,
+    /// Each binning's lists take this many bytes at least.
+    pub lists_bytes: u32,
     /// The kernel stopped the GPU's traffic: every switch is refused and
     /// whatever the GPU is given hangs, until a reset.
     pub stop_switches: bool,
@@ -172,8 +187,11 @@ pub struct Knobs {
     pub keep_windows: u8,
     /// The L2T never finishes a clean.
     pub stuck_cache: bool,
-    /// This many changes to the clock are refused.
+    /// This many changes to the clocks are refused.
     pub refuse_paces: u8,
+    /// The clocks run at this at most, as a board short of power or too hot
+    /// holds them.
+    pub most_hz: Option<u64>,
     /// This many ends are refused as the kernel refuses one whose domain its
     /// unit could not let go, the domain kept for a later end.
     pub fault_ends: u8,
@@ -181,6 +199,12 @@ pub struct Knobs {
     /// [`Model::deliver`] lets it, reading memory as it then stands, as one
     /// running in its own time does.
     pub late: bool,
+    /// The GPU is late and runs one queue at a time, which and when drawn from
+    /// this: as it is delivered, and now and then as the driver looks at it.
+    pub order: Option<u64>,
+    /// A late GPU runs what it was given as the driver looks at it for the time
+    /// this many from now, where it is any.
+    pub runs_at_look: u8,
     /// The core states slices holding no QPUs.
     pub qpuless: bool,
     /// This many carves are refused, as the kernel refuses one it has no
@@ -188,6 +212,11 @@ pub struct Knobs {
     pub refuse_carves: u8,
     /// This many are made before any is refused.
     pub carves_first: u8,
+    /// The machine has memory for this many bytes of carves at once, and refuses
+    /// one past them.
+    pub most_carved: Option<usize>,
+    /// The machine says it is short of memory, though it refuses none.
+    pub scarce: bool,
 }
 
 /// What the model has seen.
@@ -207,6 +236,8 @@ pub struct Counts {
     pub overflows: u32,
     /// Nudges.
     pub nudges: u32,
+    /// Those of them made while the renderer had nothing.
+    pub idle_nudges: u32,
     /// Times the clock was raised to work.
     pub raises: u32,
     /// Times it was let rest.
@@ -226,6 +257,15 @@ pub struct Counts {
     pub untested: u32,
     /// Quads their draw's tests dropped before its program ran.
     pub spared: u32,
+    /// Frames binned while another's rendering was in hand.
+    pub beside: u32,
+    /// Writes the CPU made to carves.
+    pub writes: u32,
+    /// Times the driver looked at what the GPU raised.
+    pub looks: u32,
+    /// The most of them in a row while an answer waited for the driver to take
+    /// it, or the binner for memory.
+    pub unanswered: u32,
 }
 
 /// Which domain the GPU reaches memory through.
@@ -258,6 +298,13 @@ impl Reached {
     fn read_only(&self) -> bool {
         self.access == DmaAccess::Read
     }
+
+    /// Whether they lie in the line of its context's arena that lanes send the
+    /// accesses they must not make to.
+    fn is_discarded(&self) -> bool {
+        let discard = DISCARD_OFFSET as usize..(DISCARD_OFFSET + LINE_BYTES) as usize;
+        discard.contains(&self.at) && self.bytes.lock().len() == ARENA_BYTES as usize
+    }
 }
 
 struct DomainState {
@@ -289,9 +336,39 @@ impl DomainState {
     }
 }
 
-/// The queues a job waits in: the binner's, the renderer's and the
-/// dispatcher's.
-const QUEUES: usize = 3;
+/// A queue of the GPU's, each running what it is given in its own time.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Queue {
+    /// The binner's.
+    Binner,
+    /// The renderer's.
+    Renderer,
+    /// The dispatcher's.
+    Dispatcher,
+}
+
+/// Every queue, in the order a late GPU runs them unasked.
+pub const QUEUES: [Queue; 3] = [Queue::Binner, Queue::Renderer, Queue::Dispatcher];
+
+impl Queue {
+    /// The interrupt its work ending raises.
+    const fn ends_with(self) -> u32 {
+        match self {
+            Self::Binner => regs::INT_FLDONE,
+            Self::Renderer => regs::INT_FRDONE,
+            Self::Dispatcher => regs::INT_CSDDONE,
+        }
+    }
+
+    /// The slot its threads run in, apart from the others' as the hardware's
+    /// running at once are.
+    const fn thread(self) -> u32 {
+        match self {
+            Self::Binner => model::THREADS - 1,
+            Self::Renderer | Self::Dispatcher => 0,
+        }
+    }
+}
 
 /// What the driver started the GPU on, with the registers it started it with:
 /// a job, or a binning resumed with its overflow pool.
@@ -300,11 +377,8 @@ enum Kicked {
     Bin { list: (u32, u32), tile: TileMemory },
     /// A binning waiting for its overflow pool, given `bytes` of it at `pool`.
     Resume { pool: u32, bytes: u32 },
-    /// A rendering: its list's bounds and what the binning before it wrote.
-    Render {
-        list: (u32, u32),
-        binned: Option<Binned>,
-    },
+    /// A rendering: its list's bounds.
+    Render { list: (u32, u32) },
     /// A compute job: the dispatcher's queued configuration.
     Compute([u32; 7]),
 }
@@ -332,12 +406,10 @@ impl Kicked {
         }
     }
 
-    /// The rendering the renderer's registers state, over what the binning
-    /// before it wrote.
+    /// The rendering the renderer's registers state.
     fn render(state: &mut State) -> Self {
         Self::Render {
             list: (state.reg(regs::CLE_CT1QBA), state.reg(regs::CLE_CT1QEA)),
-            binned: state.binned.take(),
         }
     }
 
@@ -346,13 +418,12 @@ impl Kicked {
         Self::Compute(regs::CSD_QUEUED_CFG.map(|reg| state.reg(reg)))
     }
 
-    /// Which of the [`QUEUES`] the job waits in, in the order a late GPU
-    /// runs them.
-    const fn queue(&self) -> usize {
+    /// Which queue the job waits in.
+    const fn queue(&self) -> Queue {
         match self {
-            Self::Bin { .. } | Self::Resume { .. } => 0,
-            Self::Render { .. } => 1,
-            Self::Compute(_) => 2,
+            Self::Bin { .. } | Self::Resume { .. } => Queue::Binner,
+            Self::Render { .. } => Queue::Renderer,
+            Self::Compute(_) => Queue::Dispatcher,
         }
     }
 }
@@ -367,13 +438,22 @@ struct TileMemory {
     held_pool: u32,
 }
 
-/// What the GPU's caches have been told since its last job: which of the
-/// L2T and the slice caches were invalidated, and how far a clean has got.
+/// What the GPU's caches have been told: which of the L2T and the slice caches
+/// were invalidated since memory was last written, and how far a clean of what
+/// its last job wrote has got.
 #[derive(Copy, Clone, Default)]
 struct Caches {
     invalidated: u8,
     clean: Clean,
 }
+
+/// The lines the TMU's write combiner holds: the last 256 bytes written were
+/// what a Pi 4's flush of the L2T left out of memory.
+const COMBINED_LINES: usize = 256 / LINE_BYTES as usize;
+
+/// [`regs::CTL_L2TCACTL`]'s flush mode dropping every line, written or not,
+/// which the driver never asks for.
+const L2TCACTL_CLEAR: u32 = 1 << 1;
 
 /// The L2T, invalidated.
 const L2T: u8 = 1;
@@ -414,14 +494,28 @@ struct State {
     /// Interrupts raised late, still to land.
     pending: u32,
     /// What a late GPU was given on each queue and has not run.
-    queued: [Option<Kicked>; QUEUES],
+    queued: [Option<Kicked>; QUEUES.len()],
+    /// What is in hand, and what each piece of it reaches.
+    beside: Beside,
+    /// The queue what runs now is of.
+    runs: Queue,
+    /// What the order of a GPU of its own is drawn from.
+    order: Option<SplitMix64>,
+    /// The writes the CPU has made since an answer it has not taken was given, or
+    /// the binner has waited for memory.
+    unanswered: u32,
     /// A job was given while it hangs, and runs until a reset.
     hung: bool,
     caches: Caches,
     /// The lines, by domain and number, the TMU wrote that no clean has written
     /// back.
     tmu_dirty: BTreeSet<(u64, u64)>,
-    binned: Option<Binned>,
+    /// The lines last written by the TMU, which its combiner holds until it is
+    /// emptied.
+    combining: VecDeque<(u64, u64)>,
+    /// What each binning wrote, by where its tiles' lists start, until it is
+    /// rendered.
+    binned: BTreeMap<Address, Binned>,
     waiting: Option<Waiting>,
     /// What the clock was last asked, granted or not.
     clock: Asked,
@@ -458,6 +552,9 @@ pub const IDENT1: u32 = 0x0000_0124;
 /// states, as a Pi 4's does.
 pub const CORE_IDENT1: u32 = 0x8000_0420;
 
+/// The most the model's clocks run at, as a Pi 4's GPU's and its core clock do.
+pub const MOST_HZ: u64 = 500_000_000;
+
 /// The core identity of two slices holding no QPUs.
 const QPULESS_IDENT1: u32 = 0x8000_0020;
 
@@ -487,10 +584,15 @@ impl Model {
                 hub: BTreeMap::new(),
                 pending: 0,
                 queued: Default::default(),
+                beside: Beside::default(),
+                runs: Queue::Renderer,
+                order: None,
+                unanswered: 0,
                 hung: false,
                 caches: Caches::default(),
                 tmu_dirty: BTreeSet::new(),
-                binned: None,
+                combining: VecDeque::new(),
+                binned: BTreeMap::new(),
                 waiting: None,
                 clock: Asked::Never,
                 now: 0,
@@ -501,7 +603,9 @@ impl Model {
 
     /// Misbehave as `knobs` say.
     pub fn set(&self, knobs: Knobs) {
-        self.state.lock().knobs = knobs;
+        let mut state = self.state.lock();
+        state.knobs = knobs;
+        state.order = knobs.order.map(SplitMix64::new);
     }
 
     /// How it misbehaves now: what [`Self::set`] gave less what each count
@@ -561,13 +665,7 @@ impl Model {
     /// The bytes of the carves alive, every domain's together.
     #[must_use]
     pub fn carved_bytes(&self) -> usize {
-        self.state
-            .lock()
-            .domains
-            .values()
-            .flat_map(|domain| domain.carves.values())
-            .map(|carved| carved.bytes.lock().len())
-            .sum()
+        self.state.lock().carved_bytes()
     }
 
     /// The carves alive the GPU only reads, every domain's together.
@@ -602,20 +700,42 @@ impl Model {
         !state.held && state.reg(regs::CTL_INT_STS) & !state.reg(regs::CTL_INT_MSK_SET) != 0
     }
 
-    /// Run what a late GPU was given and land the interrupts it raised,
-    /// answering whether any did.
+    /// Run what a late GPU was given, one queue of it where it has an order of
+    /// its own, and land the interrupts it raised, answering whether any did.
     #[allow(
         clippy::must_use_candidate,
         reason = "called to land them; whether any landed is the caller's to ask"
     )]
     pub fn deliver(&self) -> bool {
-        let mut state = self.state.lock();
-        for job in core::mem::take(&mut state.queued).into_iter().flatten() {
-            state.execute(job);
+        let drawn = {
+            let mut state = self.state.lock();
+            state.order.is_some().then(|| state.next_run())
+        };
+        match drawn {
+            Some(queue) => self.deliver_from(queue.as_slice()),
+            None => self.deliver_from(&QUEUES),
         }
-        let pending = core::mem::take(&mut state.pending);
-        state.land(pending);
-        pending != 0
+    }
+
+    /// [`Self::deliver`] of what `queues` alone were given, in that order.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "called to land them; whether any landed is the caller's to ask"
+    )]
+    pub fn deliver_from(&self, queues: &[Queue]) -> bool {
+        self.state.lock().deliver(queues)
+    }
+
+    /// The frames binned and not yet rendered.
+    #[must_use]
+    pub fn unrendered(&self) -> usize {
+        self.state.lock().binned.len()
+    }
+
+    /// The queues a late GPU was given work on and has not run.
+    #[must_use]
+    pub fn waiting_queues(&self) -> Vec<Queue> {
+        self.state.lock().waiting_queues().collect()
     }
 
     /// Raise `bits`, as a GPU answering what it was never given does.
@@ -652,6 +772,11 @@ impl Model {
 impl State {
     fn breach(&mut self, breach: Breach) {
         self.breaches.push(breach);
+    }
+
+    fn carved_bytes(&self) -> usize {
+        let carves = self.domains.values().flat_map(|held| held.carves.values());
+        carves.map(|carved| carved.bytes.lock().len()).sum()
     }
 
     fn reg(&self, reg: Reg) -> u32 {
@@ -697,30 +822,39 @@ impl State {
                 .is_some()
     }
 
-    /// Record that `len` bytes `reached` past the L2T — by the control list
-    /// executor or the tile buffer — hold lines the TMU wrote that no clean
-    /// has written back.
-    fn uncleaned(&mut self, reached: &Reached, len: u64) {
+    /// Note that what runs reaches `len` bytes from byte `at` of what is
+    /// `reached`, `written` or read.
+    fn note(&mut self, reached: &Reached, (at, len): (usize, usize), written: bool) {
+        let lines = lines(reached.domain, reached.base, at, len);
+        self.beside
+            .note(self.runs, (*lines.start(), *lines.end()), written);
+    }
+
+    /// Note `len` bytes `reached` past the L2T — by the control list executor,
+    /// the binner or the tile buffer — `written` or read, and record where they
+    /// hold lines the TMU wrote that no clean has written back.
+    fn past_l2t(&mut self, reached: &Reached, len: u64, written: bool) {
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if self.dirtied(reached, reached.at, len) {
             self.breach(Breach::Uncleaned);
         }
+        self.note(reached, (reached.at, len), written);
     }
 
     /// Whether the current domain holds `len` bytes at `address`, which the
-    /// binner reaches past the L2T.
-    fn holds_past_l2t(&mut self, address: u32, len: u64) -> bool {
+    /// binner writes past the L2T.
+    fn bins_into(&mut self, address: u32, len: u64) -> bool {
         let Some(reached) = self.reach(address, len) else {
             return false;
         };
-        self.uncleaned(&reached, len);
+        self.past_l2t(&reached, len, true);
         true
     }
 
     /// The `len` bytes at `address` the control list executor reads.
     fn bytes_at(&mut self, address: Address, len: u64) -> Result<Vec<u8>, Breach> {
         let reached = self.reach(address, len).ok_or(Breach::Unreached)?;
-        self.uncleaned(&reached, len);
+        self.past_l2t(&reached, len, false);
         let bytes = reached.bytes.lock();
         let len = usize::try_from(len).map_err(|_| Breach::Unreached)?;
         Ok(bytes[reached.at..reached.at + len].to_vec())
@@ -754,15 +888,99 @@ impl State {
         if self.clock != Asked::Work {
             self.breach(Breach::Unpaced);
         }
-        self.caches = Caches {
-            invalidated: 0,
-            clean: Clean::Dirty,
-        };
+        self.caches.clean = Clean::Dirty;
+    }
+
+    /// The TMU's combiner takes `line`, letting the oldest it holds past its room
+    /// go on to the L2T.
+    fn combined(&mut self, line: (u64, u64)) {
+        if self.combining.back() != Some(&line) {
+            self.combining.retain(|held| *held != line);
+            self.combining.push_back(line);
+            if self.combining.len() > COMBINED_LINES {
+                self.combining.pop_front();
+            }
+        }
+    }
+
+    /// Refuse a change to the clocks, where one is to be.
+    fn paced(&mut self) -> Result<(), DriverError> {
+        if self.knobs.refuse_paces > 0 {
+            self.knobs.refuse_paces -= 1;
+            return Err(DriverError::DeviceFault);
+        }
+        Ok(())
+    }
+
+    /// Whether what the GPU is given waits to be run.
+    const fn late(&self) -> bool {
+        self.knobs.late || self.order.is_some()
+    }
+
+    /// The queues a late GPU was given work on and has not run.
+    fn waiting_queues(&self) -> impl Iterator<Item = Queue> + '_ {
+        QUEUES
+            .into_iter()
+            .filter(|&queue| self.queued[queue as usize].is_some())
+    }
+
+    /// Run what a late GPU was given on `queues`, in that order, and land the
+    /// interrupts it raised, answering whether any did.
+    fn deliver(&mut self, queues: &[Queue]) -> bool {
+        for &queue in queues {
+            if let Some(job) = self.queued[queue as usize].take() {
+                self.execute(&job);
+            }
+        }
+        let pending = core::mem::take(&mut self.pending);
+        self.land(pending);
+        pending != 0
+    }
+
+    /// The queue a GPU of an order of its own runs next, where it was given
+    /// work on any.
+    fn next_run(&mut self) -> Option<Queue> {
+        let waiting = self.waiting_queues().count();
+        let word = self.order.as_mut()?.next_u64();
+        let at = word.checked_rem(waiting as u64)?;
+        self.waiting_queues().nth(usize::try_from(at).ok()?)
+    }
+
+    /// The driver looks at what the GPU raised, which one of an order of its own
+    /// has every other time run a queue more by.
+    fn looked_at(&mut self) {
+        self.counts.looks += 1;
+        let looks = core::mem::take(&mut self.knobs.runs_at_look);
+        self.knobs.runs_at_look = looks.saturating_sub(1);
+        if looks == 1 {
+            self.deliver(&QUEUES);
+        }
+        let runs = self
+            .order
+            .as_mut()
+            .is_some_and(|order| order.next_u64() & 1 != 0);
+        if runs {
+            if let Some(queue) = self.next_run() {
+                self.deliver(&[queue]);
+            }
+        }
+    }
+
+    /// The CPU wrote to memory, past whatever answer waits for the driver.
+    fn written(&mut self) {
+        self.counts.writes += 1;
+        self.caches.invalidated = 0;
+        if self.reg(regs::CTL_INT_STS) & regs::INT_SERVED == 0 && self.waiting.is_none() {
+            self.unanswered = 0;
+        } else {
+            self.unanswered += 1;
+            self.counts.unanswered = self.counts.unanswered.max(self.unanswered);
+        }
     }
 
     /// Raise `bits` as a job's answer, late where the GPU is.
     fn raise(&mut self, bits: u32) {
-        if self.knobs.late {
+        if self.late() {
             self.pending |= bits;
         } else {
             self.land(bits);
@@ -774,9 +992,46 @@ impl State {
         self.core.insert(regs::CTL_INT_STS.offset, status);
     }
 
-    /// A job is kicked, then given to the GPU.
-    fn start(&mut self, kicked: fn(&mut Self) -> Kicked) {
+    /// The driver flushes, drops or cleans the L2T cache as `value` says.
+    fn tidy_l2t(&mut self, value: u32) {
+        if value & regs::L2TCACTL_TMUWCF != 0 {
+            self.combining.clear();
+            if self.caches.clean == Clean::Dirty {
+                self.caches.clean = Clean::Combined;
+            }
+        }
+        if value & regs::L2TCACTL_L2TFLS == 0 {
+            return;
+        }
+        match value & !regs::L2TCACTL_L2TFLS & !regs::L2TCACTL_TMUWCF {
+            // Its dirty lines are written back before it drops them, all but
+            // what has yet to reach it.
+            regs::L2TCACTL_FLUSH => {
+                self.tmu_dirty.retain(|line| self.combining.contains(line));
+                self.caches.invalidated |= L2T;
+            }
+            L2TCACTL_CLEAR => {
+                if !self.tmu_dirty.is_empty() {
+                    self.breach(Breach::Discarded);
+                    self.tmu_dirty.clear();
+                }
+                self.caches.invalidated |= L2T;
+            }
+            regs::L2TCACTL_CLEAN if self.caches.clean == Clean::Combined => {
+                self.caches.clean = Clean::Done;
+                self.tmu_dirty.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// A job is kicked, then given to `queue`.
+    fn start(&mut self, queue: Queue, kicked: fn(&mut Self) -> Kicked) {
         self.kick();
+        if queue == Queue::Binner && self.beside.holds(Queue::Renderer) {
+            self.counts.beside += 1;
+        }
+        self.beside.give(queue);
         self.give(kicked);
     }
 
@@ -788,9 +1043,9 @@ impl State {
         }
         self.hung |= self.knobs.hang;
         let job = kicked(self);
-        if !self.knobs.late {
-            self.execute(job);
-        } else if self.queued[job.queue()].replace(job).is_some() {
+        if !self.late() {
+            self.execute(&job);
+        } else if self.queued[job.queue() as usize].replace(job).is_some() {
             self.breach(Breach::Requeued);
         }
     }
@@ -801,25 +1056,45 @@ impl State {
         self.queued.iter().any(Option::is_some) || self.waiting.is_some() || self.hung
     }
 
-    /// Run `job`, reading memory as it now stands.
-    fn execute(&mut self, job: Kicked) {
-        match job {
+    /// Run `job`, reading memory as it now stands, and hold what it reached to
+    /// what is in hand beside it.
+    fn execute(&mut self, job: &Kicked) {
+        let queue = job.queue();
+        self.runs = queue;
+        // A clean since it was given wrote back nothing of what it writes.
+        self.caches.clean = Clean::Dirty;
+        match *job {
             Kicked::Bin { list, tile } => self.bin_list(list, tile),
             Kicked::Resume { pool, bytes } => self.overflow(pool, bytes),
-            Kicked::Render { list, binned } => self.render_list(list, binned.as_ref()),
+            Kicked::Render { list } => self.render_list(list),
             Kicked::Compute(config) => self.compute(config),
+        }
+        let waits = queue == Queue::Binner && self.waiting.is_some();
+        if self.beside.run(queue, !waits) {
+            self.breach(Breach::Beside);
         }
     }
 
-    /// Render the list between `start` and `end` over what `binned` holds.
-    fn render_list(&mut self, (start, end): (Address, Address), binned: Option<&Binned>) {
+    /// Render the list between `start` and `end` over what the binning it names
+    /// the tiles' lists of wrote.
+    fn render_list(&mut self, (start, end): (Address, Address)) {
         let frame = self.packets(start, end).and_then(|packets| {
+            let lists = packets.iter().find_map(|packet| match *packet {
+                Packet::TileListBase(TileListBase(lists)) => Some(lists),
+                _ => None,
+            });
+            let binned = lists.and_then(|lists| self.binned.remove(&lists));
             let binned = binned.ok_or(Breach::Unbinned)?;
-            Ok((self.frame(&packets, binned)?, binned))
+            for &(at, len) in &binned.lists {
+                if let Some(reached) = self.reach(at, len.into()) {
+                    self.past_l2t(&reached, len.into(), false);
+                }
+            }
+            Ok((self.frame(&packets, &binned)?, binned))
         });
         match frame {
             Ok((frame, binned)) => {
-                self.run(&frame, binned);
+                self.run(&frame, &binned);
                 self.counts.frames += 1;
             }
             Err(breach) => self.breach(breach),
@@ -891,22 +1166,25 @@ struct Qpus<'a> {
 }
 
 impl Qpus<'_> {
-    /// Where `len` bytes at `address` lie, recorded where no carve holds
-    /// them all.
-    fn reached(&mut self, address: u32, len: u64) -> Option<Reached> {
-        let reached = self.state.reach(address, len);
-        if reached.is_none() {
-            self.state.breach(Breach::Unreached);
+    /// Where `len` bytes at `address`, to be `written` or read, lie, recorded
+    /// where no carve holds them all.
+    fn reached(&mut self, address: u32, len: usize, written: bool) -> Option<Reached> {
+        let reached = self.state.reach(address, len as u64);
+        match &reached {
+            // Nothing read there is used, so any work may reach it beside any.
+            Some(reached) if reached.is_discarded() => {}
+            Some(reached) => self.state.note(reached, (reached.at, len), written),
+            None => self.state.breach(Breach::Unreached),
         }
         reached
     }
 
-    /// Where the word at `address` lies, recorded where no carve holds it.
+    /// Where the word read at `address` lies, recorded where no carve holds it.
     fn word(&mut self, address: u32) -> Option<Reached> {
         if !address.is_multiple_of(4) {
             return None;
         }
-        self.reached(address, 4)
+        self.reached(address, 4, false)
     }
 }
 
@@ -930,14 +1208,14 @@ impl Reach for Qpus<'_> {
     }
 
     fn load_bytes(&mut self, address: u32, out: &mut [u8]) -> Option<()> {
-        let reached = self.reached(address, out.len() as u64)?;
+        let reached = self.reached(address, out.len(), false)?;
         let bytes = reached.bytes.lock();
         out.copy_from_slice(bytes.get(reached.at..reached.at + out.len())?);
         Some(())
     }
 
     fn store_bytes(&mut self, address: u32, written: &[u8]) -> Option<()> {
-        let reached = self.reached(address, written.len() as u64)?;
+        let reached = self.reached(address, written.len(), true)?;
         if reached.read_only() {
             // The MMU aborts the write, and the job runs on.
             self.state.breach(Breach::ReadOnly);
@@ -951,6 +1229,7 @@ impl Reach for Qpus<'_> {
         let lines = lines(reached.domain, reached.base, reached.at, written.len());
         for line in lines.start().1..=lines.end().1 {
             self.state.tmu_dirty.insert((reached.domain, line));
+            self.state.combined((reached.domain, line));
         }
         Some(())
     }
@@ -969,14 +1248,27 @@ pub struct ModelCarve {
 }
 
 impl ModelCarve {
-    /// Record a CPU access of `len` bytes at `offset` holding lines the TMU
-    /// wrote that no clean has written back, the model's state looked at before
-    /// the carve's bytes are held.
-    fn touched(&self, offset: usize, len: usize) {
+    /// Record a CPU access of the `len` bytes at `offset`, `written` or read,
+    /// where they lie in the carve: holding lines the TMU wrote that no clean has
+    /// written back, or that work in hand reaches with either writing. The
+    /// model's state is looked at before the carve's bytes are held.
+    fn touched(&self, offset: usize, len: usize, written: bool) {
+        let end = offset.checked_add(len);
+        if len == 0 || end.is_none_or(|end| end > self.len()) {
+            return;
+        }
         if let Some(state) = self.state.upgrade() {
             let mut state = state.lock();
-            if state.dirty((self.domain, self.address.into()), offset, len) {
+            let base = u64::from(self.address);
+            if state.dirty((self.domain, base), offset, len) {
                 state.breach(Breach::Uncleaned);
+            }
+            let lines = lines(self.domain, base, offset, len);
+            if state.beside.cpu((*lines.start(), *lines.end()), written) {
+                state.breach(Breach::Beside);
+            }
+            if written {
+                state.written();
             }
         }
     }
@@ -992,7 +1284,7 @@ impl Carve for ModelCarve {
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), DriverError> {
-        self.touched(offset, bytes.len());
+        self.touched(offset, bytes.len(), true);
         let mut held = self.bytes.lock();
         let end = offset
             .checked_add(bytes.len())
@@ -1004,7 +1296,7 @@ impl Carve for ModelCarve {
     }
 
     fn zero(&self, offset: usize, len: usize) -> Result<(), DriverError> {
-        self.touched(offset, len);
+        self.touched(offset, len, true);
         let mut held = self.bytes.lock();
         let end = offset.checked_add(len).ok_or(DriverError::OutOfRange)?;
         held.get_mut(offset..end)
@@ -1019,7 +1311,7 @@ impl Carve for ModelCarve {
     ) -> Result<(), DriverError> {
         let words: Vec<(usize, u32)> = words.into_iter().collect();
         for &(offset, _) in &words {
-            self.touched(offset, 4);
+            self.touched(offset, 4, true);
         }
         let mut held = self.bytes.lock();
         for (offset, word) in words {
@@ -1032,7 +1324,7 @@ impl Carve for ModelCarve {
     }
 
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError> {
-        self.touched(offset, out.len());
+        self.touched(offset, out.len(), false);
         let held = self.bytes.lock();
         let end = offset
             .checked_add(out.len())
@@ -1085,6 +1377,9 @@ impl Windows for ModelWindows {
     fn read(&self, reg: Reg) -> Result<u32, DriverError> {
         let mut state = self.state.lock();
         self.live(&mut state)?;
+        if reg == regs::CTL_INT_STS {
+            state.looked_at();
+        }
         Ok(match (reg.window, reg) {
             (Window::Hub, regs::HUB_IDENT1) => IDENT1,
             (Window::Core, regs::CTL_IDENT1) if state.knobs.qpuless => QPULESS_IDENT1,
@@ -1109,8 +1404,14 @@ impl Windows for ModelWindows {
         }
         match reg {
             regs::CTL_INT_CLR => {
-                let status = state.reg(regs::CTL_INT_STS) & !value;
-                state.core.insert(regs::CTL_INT_STS.offset, status);
+                let raised = state.reg(regs::CTL_INT_STS);
+                for queue in QUEUES {
+                    if raised & value & queue.ends_with() != 0 {
+                        state.beside.take(queue);
+                        state.caches.invalidated = 0;
+                    }
+                }
+                state.core.insert(regs::CTL_INT_STS.offset, raised & !value);
             }
             regs::CTL_INT_MSK_SET => {
                 let masked = state.reg(regs::CTL_INT_MSK_SET) | value;
@@ -1120,27 +1421,7 @@ impl Windows for ModelWindows {
                 let masked = state.reg(regs::CTL_INT_MSK_SET) & !value;
                 state.core.insert(regs::CTL_INT_MSK_SET.offset, masked);
             }
-            regs::CTL_L2TCACTL => {
-                if value & regs::L2TCACTL_TMUWCF != 0 && state.caches.clean == Clean::Dirty {
-                    state.caches.clean = Clean::Combined;
-                }
-                if value & regs::L2TCACTL_L2TFLS != 0 {
-                    match value & !regs::L2TCACTL_L2TFLS & !regs::L2TCACTL_TMUWCF {
-                        regs::L2TCACTL_FLUSH => {
-                            if !state.tmu_dirty.is_empty() {
-                                state.breach(Breach::Discarded);
-                                state.tmu_dirty.clear();
-                            }
-                            state.caches.invalidated |= L2T;
-                        }
-                        regs::L2TCACTL_CLEAN if state.caches.clean == Clean::Combined => {
-                            state.caches.clean = Clean::Done;
-                            state.tmu_dirty.clear();
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            regs::CTL_L2TCACTL => state.tidy_l2t(value),
             regs::CTL_SLCACTL => {
                 if value == regs::SLCACTL_ALL {
                     state.caches.invalidated |= SLICES;
@@ -1159,22 +1440,25 @@ impl Windows for ModelWindows {
             }
             regs::CLE_CT0QEA => {
                 state.core.insert(reg.offset, value);
-                state.start(Kicked::bin);
+                state.start(Queue::Binner, Kicked::bin);
             }
             regs::CLE_CT1QEA => {
                 state.core.insert(reg.offset, value);
-                state.start(Kicked::render);
+                state.start(Queue::Renderer, Kicked::render);
             }
             regs::PTB_BPOS => {
                 state.core.insert(reg.offset, value);
                 // A pool of none only takes back the one a binning before had.
                 if value != 0 && state.waiting.is_some() {
+                    if state.beside.resume(Queue::Binner) {
+                        state.breach(Breach::Beside);
+                    }
                     state.give(Kicked::resume);
                 }
             }
             first if first == regs::CSD_QUEUED_CFG[0] => {
                 state.core.insert(reg.offset, value);
-                state.start(Kicked::compute);
+                state.start(Queue::Dispatcher, Kicked::compute);
             }
             _ => {
                 state.core.insert(reg.offset, value);
@@ -1258,6 +1542,10 @@ impl Platform for Model {
         Ok(())
     }
 
+    fn scarce(&self) -> bool {
+        self.state.lock().knobs.scarce
+    }
+
     fn carve(
         &self,
         domain: &ModelDomain,
@@ -1271,6 +1559,10 @@ impl Platform for Model {
                 return Err(DriverError::OutOfMemory);
             }
             state.knobs.carves_first -= 1;
+        }
+        let most = state.knobs.most_carved;
+        if most.is_some_and(|most| state.carved_bytes().saturating_add(len) > most) {
+            return Err(DriverError::OutOfMemory);
         }
         let held = state
             .domains
@@ -1364,6 +1656,7 @@ impl Platform for Model {
         state.held = true;
         state.current = Current::None;
         state.queued = Default::default();
+        state.beside.clear();
         state.hung = false;
         state.knobs.stop_switches = false;
         if state.knobs.refuse_resets > 0 {
@@ -1380,10 +1673,11 @@ impl Platform for Model {
         state.core.clear();
         state.hub.clear();
         state.pending = 0;
-        state.binned = None;
+        state.binned.clear();
         state.waiting = None;
         state.caches = Caches::default();
         state.tmu_dirty.clear();
+        state.combining.clear();
         state.knobs.hang = false;
         state.counts.resets += 1;
         Ok(ModelWindows {
@@ -1392,22 +1686,25 @@ impl Platform for Model {
         })
     }
 
-    fn pace(&self, working: bool) -> Result<(), DriverError> {
+    fn work(&self) -> Result<Rates, DriverError> {
         let mut state = self.state.lock();
-        state.clock = match (working, state.clock) {
-            (true, _) => Asked::Work,
-            (false, Asked::Never) => Asked::Never,
-            (false, Asked::Work | Asked::Rest) => Asked::Rest,
-        };
-        if state.knobs.refuse_paces > 0 {
-            state.knobs.refuse_paces -= 1;
-            return Err(DriverError::DeviceFault);
+        state.clock = Asked::Work;
+        state.paced()?;
+        state.counts.raises += 1;
+        let hz = state.knobs.most_hz.unwrap_or(MOST_HZ);
+        Ok(Rates {
+            own_hz: hz,
+            memory_hz: Some(hz),
+        })
+    }
+
+    fn rest(&self) -> Result<(), DriverError> {
+        let mut state = self.state.lock();
+        if state.clock == Asked::Work {
+            state.clock = Asked::Rest;
         }
-        if working {
-            state.counts.raises += 1;
-        } else {
-            state.counts.rests += 1;
-        }
+        state.paced()?;
+        state.counts.rests += 1;
         Ok(())
     }
 
@@ -1418,7 +1715,10 @@ impl Platform for Model {
     }
 
     fn nudge(&self) {
-        self.state.lock().counts.nudges += 1;
+        let mut state = self.state.lock();
+        state.counts.nudges += 1;
+        state.counts.idle_nudges += u32::from(!state.beside.holds(Queue::Renderer));
+        drop(state);
         self.nudged.notify_all();
     }
 

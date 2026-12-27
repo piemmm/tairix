@@ -45,17 +45,22 @@ rendered to, held to Mesa's own tables.
 
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
-buffer copies, fills and updates run as frames through the tile buffer, copies
-and clears of images as texel moves — `lib/shaders`' pinned `texels` programs,
-compiled as the driver opens and carved into each context (`moves`, `own`), each
-region planned by `texels` — compute dispatches, direct and indirect, as jobs of
+buffer copies, fills and updates run as frames through the tile buffer, and so
+does a picture copied out to a buffer where tiles hold it whole (`copies`); other
+copies of images and their clears as texel moves — `lib/shaders`' pinned `texels`
+programs, compiled as the driver opens and carved into each context (`moves`,
+`own`), each region planned by `texels` — compute dispatches, direct and
+indirect, as jobs of
 the compute shader dispatcher; and render passes as frames binned and rendered
 from the lists their draws are written as (`pass`, `render`, `cl`), in memory
 each context keeps from one to the next (`kept`), one to a pass but where what a
 fragment stores must wait for depths another program writes. An engine thread
-alone drives the GPU, woken by its interrupt, its caches kept between jobs and
-contexts, a hung or faulting GPU reset, what is let go given back only while it
-runs nothing, and its clock held at its most only while it works. `gpu_model`
+alone drives the GPU, woken by its interrupt: a frame is written and binned while
+those before it of its context are rendered, wherever its vertices are read from
+nothing they write (`engine::lane`). Its caches are kept between jobs and
+contexts, a hung or faulting GPU reset, what a context lets go given back only
+while none of its work runs, and its clock and the core clock its way to memory runs at held at
+their most only while it works. `gpu_model`
 (feature `test-support`) stands in for the GPU and the kernel in the driver's
 tests, binning, covering and blending as the hardware does and running programs
 on the QPU model; `tests/fuzz_transfer.rs` and `tests/fuzz_pass.rs` hold random
@@ -71,8 +76,8 @@ one core.
 ## Limitations
 
 The GPU serves transfers, compute and drawing: copies, fills and updates of
-memory; copies between buffers and images and between images, and clears, as
-texel moves; compute pipelines over buffers, images, texel buffers, samplers
+memory; copies between buffers and images and between images, and clears;
+compute pipelines over buffers, images, texel buffers, samplers
 and push constants; and render passes of one sample a pixel or four, up to
 four colour targets with a depth and stencil. It draws no lines wider than 32
 pixels and no depth clamped, takes no second colour or logic operation, runs
@@ -88,7 +93,7 @@ so the driver runs only on the Pi; its tests run it against the model.
 - `CAP_SHM` — the carves, each a region mapped into the driver.
 - `CAP_IRQ_BIND` — the GPU's interrupt, which answers each binning and
   rendering job.
-- `CAP_IPC_ENDPOINT` — the calls to its clock.
+- `CAP_IPC_ENDPOINT` — the calls to its clocks.
 - `CAP_IPC_BIND_PRIVILEGED` — the GPU channel's endpoint.
 - `CAP_HW_EMIT` — publishing the GPU's channel as a child of its node.
 - `CAP_SANDBOX_SPAWN` — its compile workers, each its own binary holding no
@@ -105,9 +110,10 @@ It runs in user space and never requests `CAP_DRV_KERNEL`.
 | A reset failed: the GPU is touched no more until one answers | 24951 |
 | A context's end waits for the next reset | 24952 |
 | The GPU is served | 24953 |
-| The GPU's clock would not say its rate or change | 24954 |
+| A clock of the GPU's would not say its rate or change | 24954 |
 | What the GPU's registers read as a reset stops its work | 24955 |
 | What its counters counted of that work | 24956 |
+| The rates the GPU's clocks run at as it works, first and whenever they change | 24957 |
 
 A compile worker that crashes or cannot be started is recorded under
 `lib/sandbox`'s events.

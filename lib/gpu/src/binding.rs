@@ -505,13 +505,14 @@ impl Touched {
 }
 
 /// What a bind set's descriptors that a vertex or fragment stage sees reach:
-/// those all such descriptors reach, and those reached by descriptors those
-/// stages may write. A pass refuses a draw whose sets reach what it renders
-/// to, at a cost of the reach's logarithm.
+/// those all such descriptors reach, those reached by descriptors those stages
+/// may write, and those the vertex stage sees. A pass refuses a draw whose sets
+/// reach what it renders to, at a cost of the reach's logarithm.
 #[derive(Debug, Default)]
 pub(crate) struct Reach {
     any: Reached,
     written: Reached,
+    vertex: Reached,
 }
 
 /// What some descriptors reach, independent of any backend's texel layout:
@@ -550,7 +551,7 @@ impl Reach {
         resources: &'r [Bound<B>],
     ) -> Result<Self, Error> {
         let seen = Stages::VERTEX.with(Stages::FRAGMENT);
-        let walk = |each: &mut dyn FnMut(bool, Lies<'r, B>)| -> Result<(), Error> {
+        let walk = |each: &mut dyn FnMut(&LayoutBinding, Lies<'r, B>)| -> Result<(), Error> {
             for (binding, &first) in layout.bindings.iter().zip(&layout.firsts) {
                 if !binding.stages.intersects(seen) {
                     continue;
@@ -558,30 +559,32 @@ impl Reach {
                 let first = usize::try_from(first).map_err(exhausted)?;
                 let held = first..first.saturating_add(binding.count as usize);
                 let bound = resources.get(held).ok_or(Error::Malformed)?;
-                let writes = binding.access.contains(Access::WRITE);
                 for lies in bound.iter().filter_map(Bound::lies) {
-                    each(writes, lies);
+                    each(binding, lies);
                 }
             }
             Ok(())
         };
         let mut count = 0usize;
         walk(&mut |_, _| count += 1)?;
-        let mut lies: Vec<(bool, Lies<'r, B>)> = Vec::new();
+        let mut lies: Vec<(bool, bool, Lies<'r, B>)> = Vec::new();
         lies.try_reserve_exact(count).map_err(exhausted)?;
-        walk(&mut |writes, lie| {
+        walk(&mut |binding, lie| {
             // Counted above, so within what is reserved.
             if lies.len() < lies.capacity() {
-                lies.push((writes, lie));
+                let writes = binding.access.contains(Access::WRITE);
+                lies.push((writes, binding.stages.contains(Stages::VERTEX), lie));
             }
         })?;
+        let some = |wanted: fn(bool, bool) -> bool| {
+            lies.iter()
+                .filter(move |&&(writes, vertex, _)| wanted(writes, vertex))
+                .map(|(_, _, lie)| lie)
+        };
         Ok(Self {
-            any: Reached::of(lies.iter().map(|(_, lie)| lie))?,
-            written: Reached::of(
-                lies.iter()
-                    .filter(|(writes, _)| *writes)
-                    .map(|(_, lie)| lie),
-            )?,
+            any: Reached::of(some(|_, _| true))?,
+            written: Reached::of(some(|writes, _| writes))?,
+            vertex: Reached::of(some(|_, vertex| vertex))?,
         })
     }
 
@@ -595,11 +598,40 @@ impl Reach {
         }
     }
 
+    /// Whether a descriptor its vertex stage sees reaches `touched`.
+    pub(crate) fn vertex_meets(&self, touched: &Touched) -> bool {
+        self.vertex.meets(touched)
+    }
+
+    /// Whether a descriptor its vertex stage sees reaches a byte of `span` of the
+    /// memory `memory`.
+    pub(crate) fn vertex_meets_span(&self, memory: usize, span: &Range<u64>) -> bool {
+        self.vertex.meets_span(memory, span)
+    }
+
+    /// Whether a descriptor its vertex stage sees reaches what one the stages of
+    /// a draw binding `stored` may write does.
+    pub(crate) fn vertex_meets_stores(&self, stored: &Self) -> bool {
+        self.vertex.meets_reached(&stored.written)
+    }
+
+    /// How many parts [`Self::vertex_meets_stores`] looks for.
+    pub(crate) fn vertex_parts_in_stores(&self, stored: &Self) -> usize {
+        self.vertex.parts().min(stored.written.parts())
+    }
+
+    /// Whether a descriptor its stages may write reaches a byte of `span` of
+    /// the memory `memory`.
+    pub(crate) fn stores_meet(&self, memory: usize, span: &Range<u64>) -> bool {
+        self.written.meets_span(memory, span)
+    }
+
     /// The host bytes it keeps.
     fn held_bytes(&self) -> u64 {
-        self.any
-            .held_bytes()
-            .saturating_add(self.written.held_bytes())
+        [&self.any, &self.written, &self.vertex]
+            .into_iter()
+            .map(Reached::held_bytes)
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -695,35 +727,16 @@ impl Reached {
     }
 
     fn meets(&self, touched: &Touched) -> bool {
-        self.meets_bytes(touched) || self.meets_other_image(touched) || self.sees(touched)
-    }
-
-    /// Whether a buffer's bytes meet the attachment's image's placement.
-    fn meets_bytes(&self, touched: &Touched) -> bool {
-        let key = (touched.memory, touched.placement.start);
-        let after = self
-            .bytes
-            .partition_point(|(memory, span)| (*memory, span.end) <= key);
-        self.bytes
-            .get(after)
-            .is_some_and(|(memory, span)| touched.meets_bytes(*memory, span))
+        self.bytes_meet(touched.memory, &touched.placement)
+            || self.meets_other_image(touched)
+            || self.sees(touched)
     }
 
     /// Whether an image other than the attachment's has a placement meeting
     /// its image's: a run meeting it of another image, or of more than one,
     /// which then holds one that meets it.
     fn meets_other_image(&self, touched: &Touched) -> bool {
-        let key = (touched.memory, touched.placement.start);
-        let after = self
-            .runs
-            .partition_point(|run| (run.memory, run.span.end) <= key);
-        self.runs
-            .get(after..)
-            .unwrap_or(&[])
-            .iter()
-            .take_while(|run| {
-                run.memory == touched.memory && run.span.start < touched.placement.end
-            })
+        self.placed_at(touched.memory, &touched.placement)
             .any(|run| run.lone != Some(touched.image))
     }
 
@@ -739,6 +752,80 @@ impl Reached {
             self.seen.get(after).is_some_and(|seen| {
                 (seen.image, seen.aspect, seen.level) == key && seen.layers.start <= touched.layer
             })
+        })
+    }
+
+    /// Whether a buffer's bytes among it, or an image's placement, whose texels
+    /// may lie anywhere in it, share one with `span` of the memory `memory`.
+    fn meets_span(&self, memory: usize, span: &Range<u64>) -> bool {
+        self.bytes_meet(memory, span) || self.placed_at(memory, span).next().is_some()
+    }
+
+    /// Whether a buffer's bytes among it share one with `span` of the memory
+    /// `memory`.
+    fn bytes_meet(&self, memory: usize, span: &Range<u64>) -> bool {
+        let key = (memory, span.start);
+        let after = self
+            .bytes
+            .partition_point(|(held, reached)| (*held, reached.end) <= key);
+        self.bytes
+            .get(after)
+            .is_some_and(|(held, reached)| *held == memory && overlaps(reached, span))
+    }
+
+    /// Its runs of placements sharing a byte with `span` of the memory `memory`.
+    fn placed_at<'s>(
+        &'s self,
+        memory: usize,
+        span: &'s Range<u64>,
+    ) -> impl Iterator<Item = &'s Run> + 's {
+        let key = (memory, span.start);
+        let after = self
+            .runs
+            .partition_point(|run| (run.memory, run.span.end) <= key);
+        self.runs
+            .get(after..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(move |run| run.memory == memory && overlaps(&run.span, span))
+    }
+
+    /// How many parts it is in.
+    fn parts(&self) -> usize {
+        self.bytes.len() + self.runs.len() + self.seen.len()
+    }
+
+    /// Whether it and `other` reach a byte, or a subresource of one image, in
+    /// common: images of two placements that meet count as sharing one, since
+    /// no backend says where in its placement an image's texels lie. Each part
+    /// of the one in fewer is looked for in the other.
+    fn meets_reached(&self, other: &Self) -> bool {
+        let (few, many) = if self.parts() <= other.parts() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        few.bytes
+            .iter()
+            .any(|(memory, span)| many.meets_span(*memory, span))
+            || few.runs.iter().any(|run| {
+                many.bytes_meet(run.memory, &run.span)
+                    || many
+                        .placed_at(run.memory, &run.span)
+                        .any(|held| run.lone.is_none() || run.lone != held.lone)
+            })
+            || few.seen.iter().any(|seen| many.sees_layers(seen))
+    }
+
+    /// Whether it sees a layer of the plane and level of the image `wanted` does.
+    fn sees_layers(&self, wanted: &Seen) -> bool {
+        let key = (wanted.image, wanted.aspect, wanted.level);
+        let after = self.seen.partition_point(|seen| {
+            let held = (seen.image, seen.aspect, seen.level);
+            held < key || (held == key && seen.layers.end <= wanted.layers.start)
+        });
+        self.seen.get(after).is_some_and(|seen| {
+            (seen.image, seen.aspect, seen.level) == key && seen.layers.start < wanted.layers.end
         })
     }
 

@@ -32,6 +32,8 @@ const STATE_BYTES: u32 = 64;
 /// What a binning wrote.
 pub(super) struct Binned {
     pub(super) tile_alloc: Address,
+    /// Every span of memory its lists and its tiles' state may lie in.
+    pub(super) lists: Vec<(Address, u32)>,
     pub(super) tiling: Tiling,
     pub(super) contents: TileContents,
     pub(super) draws: Vec<Drawn>,
@@ -69,7 +71,7 @@ impl State {
             Ok((binned, takes)) => self.fill(Waiting {
                 binned,
                 asks: 0,
-                takes,
+                takes: takes.max(self.knobs.lists_bytes.into()),
                 given: tile.alloc_bytes.into(),
             }),
             Err(breach) => {
@@ -81,12 +83,13 @@ impl State {
 
     /// The waiting binning resumes with `bytes` of overflow pool at `pool`.
     pub(super) fn overflow(&mut self, pool: Address, bytes: u32) {
-        let Some(waiting) = self.waiting.take() else {
+        let Some(mut waiting) = self.waiting.take() else {
             return;
         };
         if bytes < CHUNK_BYTES || !self.holds_lists(pool, bytes) {
             self.breach(Breach::TileMemory);
         }
+        waiting.binned.lists.push((pool, bytes));
         self.counts.overflows += 1;
         self.fill(Waiting {
             given: waiting.given + u64::from(bytes / CHUNK_BYTES * CHUNK_BYTES),
@@ -97,7 +100,7 @@ impl State {
     /// Whether the current domain holds the `bytes` at `at` that tiles' lists
     /// are written into, and what the list executor fetches past the last.
     fn holds_lists(&mut self, at: Address, bytes: u32) -> bool {
-        self.holds_past_l2t(at, bytes.into())
+        self.bins_into(at, bytes.into())
             && at
                 .checked_add(bytes)
                 .is_some_and(|end| self.holds_prefetch(end))
@@ -120,7 +123,8 @@ impl State {
         };
         let left = u32::try_from(left).unwrap_or(u32::MAX);
         self.core.insert(regs::PTB_BPCS.offset, left);
-        self.binned = Some(waiting.binned);
+        let lists = waiting.binned.tile_alloc;
+        self.binned.insert(lists, waiting.binned);
         self.raise(regs::INT_FLDONE);
     }
 
@@ -146,7 +150,7 @@ impl State {
         let given = tile.alloc_bytes >= tiling.tile_alloc_bytes()
             && self.holds_lists(tile.alloc, tile.alloc_bytes)
             && tile.state & regs::QTS_ENABLE != 0
-            && self.holds_past_l2t(
+            && self.bins_into(
                 tile.state & !regs::QTS_ENABLE,
                 u64::from(tiling.tile_state_bytes()),
             );
@@ -193,6 +197,10 @@ impl State {
         Ok((
             Binned {
                 tile_alloc: tile.alloc,
+                lists: vec![
+                    (tile.alloc, tile.alloc_bytes),
+                    (tile.state & !regs::QTS_ENABLE, tiling.tile_state_bytes()),
+                ],
                 tiling,
                 contents,
                 draws,

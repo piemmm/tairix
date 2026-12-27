@@ -1,22 +1,23 @@
 //! The V3D served through `lib/gpu`: a context is a DMA context of its own,
-//! its memory and pipelines carved into it, and its jobs run one at a time by
-//! the [`Engine`](crate::engine::Engine), which alone drives the GPU.
+//! its memory and pipelines carved into it, and its jobs run by the
+//! [`Engine`](crate::engine::Engine), which alone drives the GPU.
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_abi::DriverError;
+use tairix_collections::{SlotKey, SlotMap};
 use tairix_gpu::{
     BufferViewDesc, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job, Keep, LayoutBinding,
     Loss, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource, Upkeep,
 };
 use tairix_rt::sync::Mutex;
 
+use crate::copies;
 use crate::image::{V3dBufferView, V3dImage, V3dSampler, V3dView};
 use crate::info::MAX_ALLOCATION_BYTES;
 use crate::kept::{Kept, Needs};
@@ -49,36 +50,122 @@ pub(crate) struct Shared<P: Platform> {
     pub(crate) work: Mutex<Work<P>>,
     /// The driver's own programs, which each context carves.
     pub(crate) programs: OwnPrograms,
-    next_context: AtomicU64,
 }
 
-/// The engine's work: jobs to run in order, what memories and pipelines let
-/// go, and contexts gone whose domains it ends.
+/// The engine's work: jobs to run in order, what each context's memories and
+/// pipelines let go, and contexts gone whose domains it ends.
 pub(crate) struct Work<P: Platform> {
     pub(crate) jobs: VecDeque<Job<V3d<P>>>,
-    /// Never grows as a memory or pipeline is let go: room for every one held
-    /// is had as it is made.
-    pub(crate) released: Vec<Released<P>>,
+    /// Every live context's, by the number it goes by, and the number the last thing
+    /// any let go took.
+    let_go: SlotMap<SlotKey, LetGo<P>>,
+    last: u64,
+    /// Those of them with any, in the turn each has something given back in, and
+    /// the contexts gone. Neither grows as one comes to it: room for every live
+    /// one is had as it is made.
+    turns: VecDeque<SlotKey>,
+    pub(crate) retiring: VecDeque<Retiring<P>>,
+}
+
+/// What a context's memories and pipelines let go, oldest first, and how many still
+/// hold anything. It never grows as one lets go: room for each is had as it is made.
+struct LetGo<P: Platform> {
+    released: VecDeque<Released<P>>,
     held: usize,
-    /// Never grows as a context retires: room for every live one is had as
-    /// it is made.
-    pub(crate) retiring: Vec<Retiring<P>>,
-    live: usize,
+}
+
+impl<P: Platform> LetGo<P> {
+    /// Whether any of it was let go no later than what took the number `by`.
+    fn any(&self, by: u64) -> bool {
+        self.released
+            .front()
+            .is_some_and(|let_go| let_go.number <= by)
+    }
 }
 
 /// A context gone, by its number, and what it held.
 pub(crate) struct Retiring<P: Platform> {
-    pub(crate) id: u64,
+    pub(crate) id: SlotKey,
     pub(crate) own: Own<P>,
+}
+
+impl<P: Platform> Work<P> {
+    /// Room for a context more, by the number it is to go by.
+    fn admit(&mut self) -> Result<SlotKey, Error> {
+        // Beyond those already gone, as none may have been stepped.
+        let live = self.let_go.len() + 1;
+        let refused = |_| Error::OutOfMemory;
+        self.turns.try_reserve(live).map_err(refused)?;
+        self.retiring.try_reserve(live).map_err(refused)?;
+        let none = LetGo {
+            released: VecDeque::new(),
+            held: 0,
+        };
+        self.let_go.try_insert(none).map_err(|_| Error::OutOfMemory)
+    }
+
+    /// The next of what the contexts `may` says may have it given back let go no later
+    /// than what took the number `by`, each of them in turn.
+    pub(crate) fn next_let_go(
+        &mut self,
+        by: u64,
+        may: impl Fn(SlotKey) -> bool,
+    ) -> Option<Released<P>> {
+        let next = |&context: &SlotKey| may(context) && self.waits(context, by);
+        let next = self.turns.iter().position(next)?;
+        let context = self.turns.remove(next)?;
+        let LetGo { released, .. } = self.let_go.get_mut(context)?;
+        let next = released.pop_front();
+        if !released.is_empty() {
+            self.turns.push_back(context);
+        }
+        next
+    }
+
+    /// Whether anything `context` let go no later than what took the number `by` is
+    /// yet to be given back.
+    pub(crate) fn waits(&self, context: SlotKey, by: u64) -> bool {
+        self.let_go
+            .get(context)
+            .is_some_and(|let_go| let_go.any(by))
+    }
+
+    /// The number the last thing let go took.
+    pub(crate) const fn last_let_go(&self) -> u64 {
+        self.last
+    }
+
+    /// How many contexts there are, those gone and not yet ended among them.
+    pub(crate) fn contexts(&self) -> usize {
+        self.let_go.len() + self.retiring.len()
+    }
 }
 
 /// A context: a DMA context of its own, the arena in it its transfers' frames
 /// lie in, and the driver's own programs.
 pub struct V3dContext<P: Platform> {
-    pub(crate) id: u64,
+    pub(crate) id: SlotKey,
     own: Option<Own<P>>,
     pub(crate) lost: AtomicBool,
     shared: Weak<Shared<P>>,
+}
+
+impl<P: Platform> Own<P> {
+    /// `len` zeroed bytes carved into its domain, as [`Platform::carve`] does. Where
+    /// the kernel has none for them, what it keeps and can do without goes.
+    pub(crate) fn carve(
+        &self,
+        platform: &P,
+        len: usize,
+        access: DmaAccess,
+    ) -> Result<P::Carve, Error> {
+        let carved = platform.carve(&self.domain, len, access).map_err(error);
+        if matches!(carved, Err(Error::OutOfMemory)) {
+            self.kept.refuse();
+            platform.nudge();
+        }
+        carved
+    }
 }
 
 /// What a live context holds, and what pays for it: every carve goes before
@@ -108,9 +195,10 @@ impl<P: Platform> Drop for V3dContext<P> {
             return;
         };
         let mut work = shared.work.lock();
-        work.live = work.live.saturating_sub(1);
+        // Empty, as what is let go holds the context.
+        drop(work.let_go.remove(self.id));
         // Room had as the context was made.
-        work.retiring.push(Retiring { id: self.id, own });
+        work.retiring.push_back(Retiring { id: self.id, own });
         drop(work);
         shared.platform.nudge();
     }
@@ -119,9 +207,9 @@ impl<P: Platform> Drop for V3dContext<P> {
 /// What a memory or pipeline holds of the GPU: the carve it is reached
 /// through and any beside it, the context they lie in, and what pays for
 /// them. Let go holding a carve, it goes to the engine, which gives it back
-/// while the GPU runs nothing: the kernel confirms a carve gone from the
-/// domain current only once the GPU falls idle, stopping the traffic of one
-/// still busy.
+/// while its context's domain is not current or the GPU runs nothing: the
+/// kernel confirms a carve gone from the domain current only once the GPU falls
+/// idle, stopping the traffic of one still busy.
 pub(crate) struct Held<P: Platform> {
     carve: Option<P::Carve>,
     beside: Option<P::Carve>,
@@ -132,6 +220,8 @@ pub(crate) struct Held<P: Platform> {
 /// What a memory or pipeline held, let go: its carves, which go first, then
 /// the context they lie in, then what paid for them.
 pub(crate) struct Released<P: Platform> {
+    /// What is let go later has a greater one.
+    number: u64,
     _carve: Option<P::Carve>,
     _beside: Option<P::Carve>,
     _context: Arc<V3dContext<P>>,
@@ -144,12 +234,15 @@ impl<P: Platform> Held<P> {
     pub(crate) fn new(context: &Arc<V3dContext<P>>) -> Result<Self, Error> {
         let shared = context.shared.upgrade().ok_or(Error::Lost(Loss::Fault))?;
         let mut work = shared.work.lock();
+        let let_go = work.let_go.get_mut(context.id);
+        let let_go = let_go.ok_or(Error::Lost(Loss::Fault))?;
         // Beyond those already let go, as none may have been stepped.
-        let room = work.held + 1;
-        work.released
+        let room = let_go.held + 1;
+        let_go
+            .released
             .try_reserve(room)
             .map_err(|_| Error::OutOfMemory)?;
-        work.held += 1;
+        let_go.held += 1;
         drop(work);
         Ok(Self {
             carve: None,
@@ -189,10 +282,26 @@ impl<P: Platform> Drop for Held<P> {
         };
         let carved = self.carve.is_some() || self.beside.is_some();
         let mut work = shared.work.lock();
-        work.held = work.held.saturating_sub(1);
+        let Work {
+            let_go,
+            last,
+            turns,
+            ..
+        } = &mut *work;
+        // The context lives while this holds it.
+        let Some(let_go) = let_go.get_mut(self.context.id) else {
+            return;
+        };
+        let_go.held = let_go.held.saturating_sub(1);
         if carved {
+            if let_go.released.is_empty() {
+                // Room had as the context was made.
+                turns.push_back(self.context.id);
+            }
+            *last += 1;
             // Room had as it was made.
-            work.released.push(Released {
+            let_go.released.push_back(Released {
+                number: *last,
                 _carve: self.carve.take(),
                 _beside: self.beside.take(),
                 _context: Arc::clone(&self.context),
@@ -244,13 +353,12 @@ impl<P: Platform> V3d<P> {
             platform,
             work: Mutex::new(Work {
                 jobs: VecDeque::new(),
-                released: Vec::new(),
-                held: 0,
-                retiring: Vec::new(),
-                live: 0,
+                let_go: SlotMap::new(),
+                last: 0,
+                turns: VecDeque::new(),
+                retiring: VecDeque::new(),
             }),
             programs,
-            next_context: AtomicU64::new(1),
         });
         (
             Self {
@@ -319,6 +427,20 @@ fn carve_kept<P: Platform>(
     Ok((arena, laid))
 }
 
+/// The most any frame of `commands` needs of the memory its context keeps for
+/// them, `programs` averaging its samples.
+pub(crate) fn needs_of<P: Platform>(
+    commands: Commands<'_, V3d<P>>,
+    programs: &OwnPrograms,
+) -> Needs {
+    let resolve = programs.resolve();
+    let needs = commands.iter().map(|command| {
+        let pass = Pass::of(&command).ok().flatten();
+        pass.map_or_else(|| copies::needs(&command), |pass| pass.needs(resolve))
+    });
+    needs.fold(Needs::default(), Needs::most)
+}
+
 /// The seam's error for the platform's refusal to make a domain or a carve.
 pub(crate) fn error(refused: DriverError) -> Error {
     match refused {
@@ -356,15 +478,7 @@ impl<P: Platform> Hardware for V3d<P> {
             return Err(Error::OverLimit);
         }
         let platform = &self.shared.platform;
-        {
-            let mut work = self.shared.work.lock();
-            // Beyond those already retiring, as none may have been stepped.
-            let room = work.live + 1;
-            work.retiring
-                .try_reserve(room)
-                .map_err(|_| Error::OutOfMemory)?;
-            work.live += 1;
-        }
+        let id = self.shared.work.lock().admit()?;
         let made = platform
             .domain(reach(limit, (fixed, kept_bytes(programs.bytes()))))
             .map_err(error)
@@ -388,14 +502,13 @@ impl<P: Platform> Hardware for V3d<P> {
         let (domain, arena, laid, table) = match made {
             Ok(made) => made,
             Err(refused) => {
-                let mut work = self.shared.work.lock();
-                work.live = work.live.saturating_sub(1);
+                drop(self.shared.work.lock().let_go.remove(id));
                 return Err(refused);
             }
         };
         let held = table.saturating_add((arena.len() + laid.len()) as u64);
         let context = V3dContext {
-            id: self.shared.next_context.fetch_add(1, Ordering::Relaxed),
+            id,
             own: Some(Own {
                 domain,
                 arena,
@@ -429,12 +542,7 @@ impl<P: Platform> Hardware for V3d<P> {
             .ok_or(Error::TooLarge)?
             - size;
         let mut held = Held::new(context)?;
-        held.keep(
-            self.shared
-                .platform
-                .carve(&own.domain, len, DmaAccess::ReadWrite)
-                .map_err(error)?,
-        );
+        held.keep(own.carve(&self.shared.platform, len, DmaAccess::ReadWrite)?);
         Ok((V3dMemory { held }, past))
     }
 
@@ -544,21 +652,14 @@ impl<P: Platform> Hardware for V3d<P> {
         self.shared.platform.nudge();
     }
 
-    /// What its passes need of the memory its context keeps for them past what
+    /// What its frames need of the memory its context keeps for them past what
     /// it keeps: its other commands run in what the context and their
     /// pipelines hold.
     fn run_bytes(context: &Arc<V3dContext<P>>, commands: Commands<'_, Self>) -> u64 {
         let (Some(own), Some(shared)) = (context.own(), context.shared.upgrade()) else {
             return 0;
         };
-        let resolve = shared.programs.resolve();
-        let needs = commands
-            .iter()
-            .filter_map(|command| Pass::of(&command).ok().flatten())
-            .fold(Needs::default(), |most, pass| {
-                most.most(pass.needs(resolve))
-            });
-        own.kept.growth(needs)
+        own.kept.growth(needs_of(commands, &shared.programs))
     }
 
     fn lost(&self, context: &Arc<V3dContext<P>>) {

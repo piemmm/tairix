@@ -75,6 +75,7 @@ pub use server::{
 };
 pub use sleep::{DisplaySleep, SwitchedOff};
 pub use tairix_parallel::{JobRunner, SERIAL};
+pub use winframe::{ClientFrame, FrameRow};
 
 use tairix_abi::{DriverError, Errno};
 

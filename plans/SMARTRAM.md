@@ -426,14 +426,13 @@ what the user can currently see and asked back through the window protocol's
 redraw handshake (SMART5). Recently-closed-window snapshots are not retained
 at all.
 
-**A window's pixels exist three times, and a release must reach all three.**
-The app's render target, the frame region it presents from, and the
-compositor's converted copy. The pages behind the region are freed only when
-the app and the session have both unmapped it, so the session unmaps its side
-and tells the client (`WindowEvent::ContentReleased`), which releases its own
-two and re-attaches on the paint that follows the next redraw request. A
-release the session keeps to itself frees a third of a window — on a 4K
-display, 32 MiB of 96 — and leaves the rest pinned.
+**A window's frames are held from both sides, and a release must reach both.**
+The compositor reads an app's frames where they lie, and the pages behind them
+are freed only when the app and the session have both unmapped the region, so
+the session unmaps its side and tells the client
+(`WindowEvent::ContentReleased`), which releases its own and re-attaches on the
+paint that follows the next redraw request. A release the session keeps to
+itself frees nothing.
 
 **And a window nobody can see is not asked to present.** The redraw request is
 made when the window is next *shown*, not when its pixels are released: asking
@@ -1119,6 +1118,12 @@ weaker policy:
   `pressure::report` drives ignores the granule and releases everything
   above the retention in one call, so the granule residue an allocation
   path may leave is never held past the next band change.
+- **What a GPU's frames lie beside each other in.** The V3D driver keeps
+  memory past what one frame needs only so that the next is written while
+  one is drawn. It goes from the band `ReclaimClass::RuntimeCache` keeps
+  nothing at, as soon as the GPU runs nothing, and none is made while the
+  machine is there: frames are then drawn one after another
+  (`docs/src/drivers/v3d.md`).
 - **The desktop caches.** Every rasterised desktop asset is a
   `ReclaimCache`: the window manager's cursor rasters, the taskbar's
   notification glyphs, the session's pinned-application artwork, the

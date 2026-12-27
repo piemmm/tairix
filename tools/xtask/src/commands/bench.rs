@@ -1086,10 +1086,8 @@ fn composite(harness: &BenchHarness<'_>) -> Result<Vec<Measurement>, String> {
                 compositor.set_background(Color::rgb(shade, 20, 26));
             }
             Damage::SmallRect => {
-                let (width, height) = warm.client;
-                compositor.present_window_content(warm.top, width, height, |_, changed| {
-                    changed.add(SMALL_DAMAGE);
-                });
+                let small = Region::from(SMALL_DAMAGE);
+                let _ = compositor.repaint_window(warm.top, warm.client, &small, |_, _| {});
             }
             Damage::Drag => {
                 // Two origins a sample apart, alternated, so a long run of

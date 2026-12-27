@@ -1092,14 +1092,15 @@ Each stage is independently reviewable and must leave the whole-project
   later present carries its change too. Whether a frame is due is a running
   count that every latch recounts, so neither the pacer's question nor a latch
   with nothing pending walks the windows.
-- **Two frames, each brought up to date.** `FRAME_COUNT` is 2.
-  `WindowPane::present_list` draws into the frame the session is not reading,
-  first catching it up from the app's surface with what the other frame was
+- **Three frames, each brought up to date.** `FRAME_COUNT` is 3: the one on
+  show, which the session reads where it lies, the newest presented, and one to
+  draw. `WindowPane::present_list` draws into the one presented longest ago,
+  first catching it up from the app's surface with what the others were
   presented with (`tairix_geometry::StaleFrames`, hoisted from `lib/display`,
   which keeps its own frames through it; `tairix_display::stale_frames` builds
   both rings). The newest frame may replace one pending because every frame is
   whole when it is presented. The pane draws through `FrameRing`, which draws
-  the other frame only once the window's previous present is answered.
+  the next frame only once the window's previous present is answered.
 - **Posted, one in flight.** `WindowClient::present` posts once the window's
   previous present is answered; a paint asked meanwhile is deferred and owed
   back as `Answer::FrameReturned` (DESK-29), so a client never waits on that
@@ -1119,8 +1120,9 @@ Each stage is independently reviewable and must leave the whole-project
   application's own. A re-attach the session has no room for presents nothing
   and keeps no region; once room is made the window is owed its reported size
   or, never sized, a `RedrawRequested`.
-- **The per-client bound.** `CLIENT_FRAME_RAM_DIVISOR` is 2: each window holds
-  two frames, so half of RAM keeps the measured capacity.
+- **The per-client bound** is three quarters of RAM
+  (`client_frame_budget_bytes`): each window holds three frames, so that share
+  keeps the measured capacity.
 - **What it does not fix.** The session's own composite cost; holding a client
   that presents faster than the desktop shows frames to its pace is DESK-25.
 - **Proven by** `a_present_is_posted_and_the_next_waits_only_for_its_answer`,
@@ -1273,11 +1275,12 @@ Each stage is independently reviewable and must leave the whole-project
   shows frames: the terminal presented after every shell read, and streaming
   output encoded hundreds of whole frames a second that nobody saw.
 - **Held, not refused.** A valid present whose window holds a frame not yet
-  shown — due or refused — is recorded and its ticket held (`Pending.withheld`,
-  `Served::Withheld`); one to a window with nothing pending is answered at once.
-  A window holds at most one: a present replacing a held one answers the older
-  at once. Every ticket is answered exactly once, `Ok` meaning "recorded; the
-  other frame is yours". Answers fall due at the latch, shown or refused, at an
+  shown — due or refused — or still shows the frame after the one it names is
+  recorded and its ticket held (`Pending.withheld`, `Served::Withheld`); any
+  other is answered at once. A window holds at most one: a present replacing a
+  held one answers the older at once. Every ticket is answered exactly once,
+  `Ok` meaning "recorded; the frame after it is yours". Answers fall due at the
+  latch, shown or refused, at an
   accepted resize, at `release_frames`, and at a close or a transient's
   teardown; a refused resize keeps the hold, and `client_exited` drops an
   exited client's answers unsent.
@@ -1290,11 +1293,10 @@ Each stage is independently reviewable and must leave the whole-project
   the hold-back's timed flush, which a background session wakes for too.
 - **The screen dark.** While no frame can reach the screen — the saver dark or
   on the display, the lock not covering, no display held — the pacer's dark
-  half (`FramePacer::answers_due`) has the engine answer what is held once an
-  output period (`release_answers`), the frames left pending for the screen's
-  return; its one shot is armed only while something is held and is folded past
-  the background override, so clients are paced alike with the screen on or
-  off.
+  half (`FramePacer::answers_due`) has the engine latch the newest frames once an
+  output period, which answers what is held and costs no composite; its one shot
+  is armed only while something is held and is folded past the background
+  override, so clients are paced alike with the screen on or off.
 - **Clients.** `WindowClient::present_state` says whether a window's last
   present is unanswered. No application waits: the terminal parses a pty wake,
   a window whose last frame is unanswered — its Settings window too — is owed

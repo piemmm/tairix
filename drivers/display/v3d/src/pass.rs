@@ -10,15 +10,14 @@
 //! tests must come first shares no frame with one whose program writes its
 //! depths.
 //!
-//! A frame is written into the memory its context keeps for its passes: the
-//! zeros it was made of, which attributes past their buffers read; then each
-//! draw's state records, push constants, streams and shader records; then its
-//! two lists. What the QPU fetches past a stream's end is the next part's.
+//! A frame is written into its part of the memory its context keeps for its
+//! passes: each draw's state records, push constants, streams and shader
+//! records; then its two lists. What the QPU fetches past a stream's end is the
+//! lists'. An attribute past its buffer reads the zeros that memory starts with.
 
 use core::iter;
 use core::ops::Range;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use tairix_gpu::{
     Aspects, ClearValue, DrawCommand, DrawCount, DrawCounts, Draws, Format, IndexFormat,
@@ -31,14 +30,14 @@ use tairix_util::mathf::{clamp, fabs, fmax, fmin, round_i32, single};
 use crate::backend::{V3d, V3dMemory};
 use crate::cl::shader::{
     unread_attribute, Asked, ShaderRecord, StageRecord, VertexRecord, ATTRIBUTE_RECORD_WORDS,
-    DEFAULT_ATTRIBUTE_BYTES, SHADER_RECORD_WORDS,
+    SHADER_RECORD_WORDS,
 };
 use crate::cl::{
     Address, BlendConstant, Bpp, ClipWindow, ClipperXy, ClipperZ, Configuration, DepthDirection,
     DepthRange, DepthType, Faces, IndexBuffer, IndexedDraw, InstancedIndexedDraw,
     InstancedVertexDraw, ListWriter, ShaderState, Stages, StencilConfig, TargetFormat, TileBuffer,
-    TileContents, Unencodable, VertexDraw, ViewportCentre, MAX_PACKET_BYTES, MAX_TARGETS,
-    PADDING_STATED, WRITER_BYTES,
+    TileContents, Unencodable, VertexDraw, ViewportCentre, MAX_PACKET_BYTES, PADDING_STATED,
+    WRITER_BYTES,
 };
 use crate::frame::Tiling;
 use crate::image::V3dView;
@@ -53,10 +52,6 @@ use crate::render::{DepthUse, DrawProgram, Drawing};
 use crate::target::{ColourForm, DepthForm};
 use crate::texels::Transfer;
 use crate::texture::{texture_word, STATE_WORDS};
-
-/// The zeros every frame's memory starts with: what an attribute past its
-/// buffer reads, and what one lacks of its channels.
-const ZEROS_BYTES: usize = DEFAULT_ATTRIBUTE_BYTES as usize;
 
 /// What the list executor fetches past the end of a list, which must lie in
 /// memory it reaches.
@@ -164,19 +159,19 @@ impl DrawBytes {
 
     /// What a frame of them tiled as `tiling` needs.
     pub(crate) fn needs(self, tiling: &Tiling) -> Needs {
-        let beside = ZEROS_BYTES + BINNING_BYTES + RENDERING_BYTES + LIST_PREFETCH_BYTES;
+        let beside = BINNING_BYTES + RENDERING_BYTES + LIST_PREFETCH_BYTES;
         Needs {
             read: beside as u64 + self.data + self.list,
             tile: u64::from(tiling.tile_alloc_bytes()) + u64::from(tiling.tile_state_bytes()),
         }
     }
 
-    /// Where its data and then its lists lie in memory of `len` bytes, or
+    /// Where its data and then its lists lie in `part` of a frame's memory, or
     /// `None` where they do not fit.
-    fn parts(self, len: usize) -> Option<[Range<usize>; 2]> {
-        let data = ZEROS_BYTES.checked_add(usize::try_from(self.data).ok()?)?;
-        let end = len.checked_sub(LIST_PREFETCH_BYTES)?;
-        (data <= end).then_some([ZEROS_BYTES..data, data..end])
+    fn parts(self, part: Range<usize>) -> Option<[Range<usize>; 2]> {
+        let data = part.start.checked_add(usize::try_from(self.data).ok()?)?;
+        let end = part.end.checked_sub(LIST_PREFETCH_BYTES)?;
+        (data <= end).then_some([part.start..data, data..end])
     }
 }
 
@@ -204,7 +199,7 @@ struct Attached<'a> {
 }
 
 /// Why a pass is not run, where its attachments are none the V3D states.
-fn fault<E>(_: E) -> Loss {
+pub(crate) fn fault<E>(_: E) -> Loss {
     Loss::Fault
 }
 
@@ -562,6 +557,14 @@ impl<'a, P: Platform> Pass<'a, P> {
     }
 }
 
+/// Write the frame of `lists`, which draws nothing, into `room`.
+pub(crate) fn write_undrawn<C: Carve>(
+    mut lists: FrameLists,
+    room: Room<'_, C>,
+) -> Result<Written, Loss> {
+    Writer::open(room, &lists, Early::default())?.close(&mut lists)
+}
+
 /// What the frame averaging a target's samples by `resolve` takes of its
 /// memory.
 pub(crate) fn resolve_bytes(resolve: &Drawing) -> DrawBytes {
@@ -586,20 +589,7 @@ fn frame_lists<'a>(
     area: Rect,
     attached: impl Iterator<Item = Attached<'a>>,
 ) -> Result<FrameLists, Loss> {
-    let mut lists = FrameLists {
-        tiling,
-        contents,
-        targets: [TargetFormat::UNUSED; MAX_TARGETS],
-        clears: [None; MAX_TARGETS],
-        depth: DepthType::F32,
-        depth_clear: FARTHEST,
-        cleared: false,
-        early: None,
-        area,
-        loads: ArrayVec::new(),
-        stores: ArrayVec::new(),
-        draws: false,
-    };
+    let mut lists = FrameLists::new(tiling, contents, area);
     for (at, attached) in (0u8..).zip(attached) {
         let form = ColourForm::of(attached.format).ok_or(Loss::Fault)?;
         let moved = |view: &V3dView, averaged| {
@@ -793,20 +783,26 @@ impl Early {
 /// Memory a frame is written into, and what it is written with: what the GPU
 /// only reads of it, what its draws take of that, where its tiles' lists are
 /// binned into, its context's discard line, a buffer each for its data and its
-/// lists, what makes it an index list, answering where that lies, and whether
-/// its context has been lost, which ends the writing.
+/// lists, what makes it an index list, answering where that lies, and what is
+/// attended to meanwhile, whose refusal ends the writing.
 pub(crate) struct Room<'m, C> {
     pub(crate) read: &'m C,
+    pub(crate) part: Range<usize>,
     pub(crate) bytes: DrawBytes,
     pub(crate) tile_lists: Address,
     pub(crate) discard: Address,
     pub(crate) buffers: &'m mut [[u8; WRITER_BYTES]; 2],
     pub(crate) make_list: &'m mut MakeList<'m, C>,
-    pub(crate) lost: &'m AtomicBool,
+    pub(crate) attend: &'m mut Attend<'m>,
 }
 
-/// What makes a frame an index list.
-pub(crate) type MakeList<'m, C> = dyn FnMut(IndexList<'_, C>) -> Result<Address, Loss> + 'm;
+/// What is attended to while a frame is written, before each piece of it that
+/// takes as long as this many of its records.
+pub(crate) type Attend<'m> = dyn FnMut(u32) -> Result<(), Loss> + 'm;
+
+/// What makes a frame an index list, attending meanwhile to what it does.
+pub(crate) type MakeList<'m, C> =
+    dyn FnMut(IndexList<'_, C>, &mut Attend<'_>) -> Result<Address, Loss> + 'm;
 
 /// A frame written.
 #[derive(Copy, Clone, Debug)]
@@ -904,7 +900,7 @@ struct Writer<'m, 'd, C: Carve> {
     draws: bool,
     dirties: [bool; 2],
     make_list: &'m mut MakeList<'m, C>,
-    lost: &'m AtomicBool,
+    attend: &'m mut Attend<'m>,
 }
 
 impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
@@ -912,17 +908,18 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
     fn open(
         Room {
             read,
+            part,
             bytes,
             tile_lists,
             discard,
             buffers: [data_buffer, list_buffer],
             make_list,
-            lost,
+            attend,
         }: Room<'m, C>,
         lists: &FrameLists,
         early: Early,
     ) -> Result<Self, Loss> {
-        let [data, list] = bytes.parts(read.len()).ok_or(Loss::Fault)?;
+        let [data, list] = bytes.parts(part).ok_or(Loss::Fault)?;
         let mut list = ListWriter::new(read, list, list_buffer);
         let start = lists.open_binning(&mut list).map_err(fault)?;
         Ok(Self {
@@ -937,7 +934,7 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
             draws: false,
             dirties: [false; 2],
             make_list,
-            lost,
+            attend,
         })
     }
 
@@ -975,13 +972,12 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
         let drawing = call.drawing;
         let state = &drawing.state;
         if state.nothing || call.window.width == 0 || call.window.height == 0 {
-            return Ok(());
+            // A pass may have any number of these alone.
+            return (self.attend)(1);
         }
         let mut written = None;
         for counts in counts {
-            if self.lost.load(Ordering::Acquire) {
-                return Err(Loss::Overran);
-            }
+            (self.attend)(1)?;
             let counts = counts?;
             let (held, noughts) = index.map_or((counts.positions, 0), |index| {
                 index.reach(&counts, state.topology)
@@ -1156,11 +1152,12 @@ impl<'m, 'd, C: Carve> Writer<'m, 'd, C> {
     ) -> Result<IndexBuffer, Loss> {
         let size = u32::try_from(index.bytes(counts.positions)).map_err(|_| Loss::OutOfMemory)?;
         let start = index.offset + index.bytes(counts.first.min(index.held));
-        let address = (self.make_list)(IndexList {
+        let list = IndexList {
             memory: index.memory,
             held: start..start + index.bytes(held),
             size,
-        })?;
+        };
+        let address = (self.make_list)(list, self.attend)?;
         Ok(IndexBuffer { address, size })
     }
 

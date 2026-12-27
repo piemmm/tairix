@@ -296,6 +296,49 @@ fn a_trusted_surface_stops_both_feeds_and_hides_the_surface() {
     );
 }
 
+/// A surface a smaller scale leaves past the bound is hidden and unfed until its
+/// holder resizes it within it.
+#[test]
+fn a_surface_past_the_bound_is_hidden_until_it_is_within_it() {
+    let mut c = compositor(1200, 900);
+    let scale = |percent| Scale::from_percent(percent).expect("a scale");
+    c.set_scale(scale(200));
+    let max = DESKTOP_LAYER_MAX_SIDE_LOGICAL;
+    let wm = c.add_window(Point::new(10, 10), opaque(2 * max, max));
+    let mut state = LayerState::default();
+    opened(&mut state, surface_at(wm));
+    let visible = |c: &Compositor| c.window(wm).expect("tracked").is_visible();
+    assert!(!state.set_suppressed(false, &mut c));
+    assert!(visible(&c), "within it at the scale it was opened at");
+
+    c.set_scale(scale(100));
+    assert!(!state.set_suppressed(false, &mut c), "no prompt is up");
+    assert!(!visible(&c));
+    state.pointer_moved(Point::new(100, 100));
+    assert_eq!(state.take_feeds().count(), 0);
+
+    assert!(c.resize_window_client(wm, max, max));
+    assert!(!state.set_suppressed(false, &mut c));
+    assert!(visible(&c));
+    state.pointer_moved(Point::new(100, 100));
+    assert_eq!(state.take_feeds().count(), 2, "terrain and pointer");
+}
+
+/// A surface opened while a trusted surface is up shows once that goes.
+#[test]
+fn a_surface_opened_under_suppression_shows_once_it_ends() {
+    let mut c = compositor(200, 200);
+    let mut state = LayerState::default();
+    assert!(state.set_suppressed(true, &mut c));
+    let wm = c.add_window(Point::new(10, 10), opaque(20, 20));
+    assert!(c.set_visible(wm, false));
+    opened(&mut state, surface_at(wm));
+    assert!(!state.set_suppressed(true, &mut c));
+    assert!(!c.window(wm).expect("tracked").is_visible());
+    assert!(state.set_suppressed(false, &mut c));
+    assert!(c.window(wm).expect("tracked").is_visible());
+}
+
 #[test]
 fn suppression_is_idempotent_and_survives_a_close() {
     let mut c = compositor(200, 200);

@@ -92,6 +92,13 @@ impl ChannelOrder {
         }
     }
 
+    /// [`decode`](Self::decode) a run of pixels a client wrote into `out`,
+    /// answering how many: as many as both hold.
+    #[must_use]
+    pub fn decode_run(self, pixels: &[[u8; 4]], out: &mut [Pixel]) -> usize {
+        convert_run(pixels, out, |bytes| self.decode(bytes))
+    }
+
     /// Decode a run of four-byte pixels a client wrote into `out`, every one
     /// opaque whatever alpha it carries: the bulk form of
     /// [`decode`](Self::decode) for a picture that may not show what it
@@ -102,21 +109,8 @@ impl ChannelOrder {
     /// count; a trailing group of fewer than four bytes is left alone.
     #[must_use]
     pub fn decode_opaque_run(self, bytes: &[u8], out: &mut [Pixel]) -> usize {
-        let (groups, _trailing) = bytes.as_chunks::<4>();
-        let count = groups.len().min(out.len());
-        let (groups, out) = (&groups[..count], &mut out[..count]);
-        // Whole lanes of eight, so the optimiser sees a fixed-width body.
-        let (lanes, tail) = groups.as_chunks::<8>();
-        let (lanes_out, tail_out) = out.as_chunks_mut::<8>();
-        for (lane, slots) in lanes.iter().zip(lanes_out) {
-            for (bytes, slot) in lane.iter().zip(slots) {
-                *slot = self.decode_opaque(*bytes);
-            }
-        }
-        for (bytes, slot) in tail.iter().zip(tail_out) {
-            *slot = self.decode_opaque(*bytes);
-        }
-        count
+        let (pixels, _trailing) = bytes.as_chunks();
+        convert_run(pixels, out, |bytes| self.decode_opaque(bytes))
     }
 
     /// Lay a run of four-byte pixels written in `from`'s order into `out` in
@@ -124,9 +118,13 @@ impl ChannelOrder {
     /// [`decode_opaque_run`](Self::decode_opaque_run) then
     /// [`encode_run`](Self::encode_run) make of it, with no pixel between.
     ///
-    /// Writes and reports `min(bytes.len(), out.len()) / 4` pixels.
+    /// Writes `min(bytes.len(), out.len()) / 4` pixels, answering how many and
+    /// whether each was opaque as it was read. A client may change them as they
+    /// are read, so the answer is of its picture and never of what was laid,
+    /// which is opaque.
     #[must_use]
-    pub fn transcode_opaque_run(self, from: Self, bytes: &[u8], out: &mut [u8]) -> usize {
+    pub fn transcode_opaque_run(self, from: Self, bytes: &[u8], out: &mut [u8]) -> (usize, bool) {
+        const OPAQUE: u32 = 0xFF00_0000;
         let (groups, _trailing) = bytes.as_chunks::<4>();
         let (slots, _) = out.as_chunks_mut::<4>();
         let count = groups.len().min(slots.len());
@@ -134,51 +132,28 @@ impl ChannelOrder {
         // Each pixel a word, in whole lanes of eight, so the optimiser sees a
         // fixed-width body of shifts and masks.
         let swap = from != self;
-        let relay = |&bytes: &[u8; 4]| {
+        let relay = |&bytes: &[u8; 4], slot: &mut [u8; 4]| {
             let word = u32::from_le_bytes(bytes);
-            let word = if swap {
+            let laid = if swap {
                 (word & 0xFF00) | (word << 16 & 0xFF_0000) | (word >> 16 & 0xFF)
             } else {
                 word
             };
-            (word | 0xFF00_0000).to_le_bytes()
+            *slot = (laid | OPAQUE).to_le_bytes();
+            word
         };
         let (lanes, tail) = groups.as_chunks::<8>();
         let (lanes_out, tail_out) = slots.as_chunks_mut::<8>();
+        let mut read = OPAQUE;
         for (lane, out) in lanes.iter().zip(lanes_out) {
             for (bytes, slot) in lane.iter().zip(out) {
-                *slot = relay(bytes);
+                read &= relay(bytes, slot);
             }
         }
         for (bytes, slot) in tail.iter().zip(tail_out) {
-            *slot = relay(bytes);
+            read &= relay(bytes, slot);
         }
-        count
-    }
-
-    /// Lay a run of four-byte pixels written in `from`'s order into `out` in
-    /// this order as they are, answering how many it wrote and whether every
-    /// one is opaque: each pixel is read once, and that one value is both
-    /// written and judged, so a source changed meanwhile cannot have a pixel
-    /// judged it did not write.
-    #[must_use]
-    pub fn transcode_judged_run(self, from: Self, bytes: &[u8], out: &mut [u8]) -> (usize, bool) {
-        let (groups, _trailing) = bytes.as_chunks::<4>();
-        let (slots, _) = out.as_chunks_mut::<4>();
-        let count = groups.len().min(slots.len());
-        let swap = from != self;
-        let mut alpha = 0xFF;
-        for (&bytes, slot) in groups[..count].iter().zip(&mut slots[..count]) {
-            let word = u32::from_le_bytes(bytes);
-            let word = if swap {
-                (word & 0xFF00_FF00) | (word << 16 & 0xFF_0000) | (word >> 16 & 0xFF)
-            } else {
-                word
-            };
-            alpha &= word >> 24;
-            *slot = word.to_le_bytes();
-        }
-        (count, alpha == 0xFF)
+        (count, read == OPAQUE)
     }
 
     /// [`decode`](Self::decode) with alpha taken as full.
@@ -228,6 +203,24 @@ impl ChannelOrder {
         }
         filled
     }
+}
+
+/// Convert as many of `pixels` as `out` holds through `one`, answering how many:
+/// in whole lanes of eight, so the optimiser sees a fixed-width body.
+#[inline]
+fn convert_run(pixels: &[[u8; 4]], out: &mut [Pixel], one: impl Fn([u8; 4]) -> Pixel) -> usize {
+    let count = pixels.len().min(out.len());
+    let (lanes, tail) = pixels[..count].as_chunks::<8>();
+    let (lanes_out, tail_out) = out[..count].as_chunks_mut::<8>();
+    for (lane, slots) in lanes.iter().zip(lanes_out) {
+        for (&bytes, slot) in lane.iter().zip(slots) {
+            *slot = one(bytes);
+        }
+    }
+    for (&bytes, slot) in tail.iter().zip(tail_out) {
+        *slot = one(bytes);
+    }
+    count
 }
 
 /// The length in bytes of one scan-out frame for `mode`.

@@ -1,12 +1,12 @@
 //! The map-once seam over the kernel's `shm_map` of a region another task
 //! granted: how a window server reads the frames an application owns.
 
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 
 use tairix_abi::{Errno, ProcId};
 
-/// A mapped shared region the holder reads frames from.
-pub trait FrameRegion {
+/// A mapped shared region the holder reads frames from, on any of its threads.
+pub trait FrameRegion: Send + Sync {
     /// The mapped bytes. The length is fixed at map time.
     fn bytes(&self) -> &[u8];
 }
@@ -34,7 +34,7 @@ pub trait ShmMapper {
 /// the region stays mapped until its last holder lets go.
 #[derive(Clone)]
 pub struct SharedFrame {
-    region: Rc<dyn FrameRegion>,
+    region: Arc<dyn FrameRegion>,
     start: usize,
     len: usize,
 }
@@ -45,7 +45,7 @@ impl SharedFrame {
     /// # Errors
     ///
     /// [`Errno::DeviceFault`] for a span the region does not hold.
-    pub fn new(region: Rc<dyn FrameRegion>, start: usize, len: usize) -> Result<Self, Errno> {
+    pub fn new(region: Arc<dyn FrameRegion>, start: usize, len: usize) -> Result<Self, Errno> {
         let end = start.checked_add(len).ok_or(Errno::DeviceFault)?;
         if end > region.bytes().len() {
             return Err(Errno::DeviceFault);
@@ -76,7 +76,7 @@ impl core::fmt::Debug for SharedFrame {
 
 #[cfg(test)]
 mod tests {
-    use alloc::rc::Rc;
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
     use super::{FrameRegion, SharedFrame};
@@ -90,14 +90,14 @@ mod tests {
         }
     }
 
-    fn region() -> Rc<dyn FrameRegion> {
-        Rc::new(Bytes((0..16).collect()))
+    fn region() -> Arc<dyn FrameRegion> {
+        Arc::new(Bytes((0..16).collect()))
     }
 
     #[test]
     fn a_frame_is_its_span_of_the_region_and_keeps_the_region_alive() {
         let region = region();
-        let frame = SharedFrame::new(Rc::clone(&region), 4, 8).expect("inside");
+        let frame = SharedFrame::new(Arc::clone(&region), 4, 8).expect("inside");
         assert_eq!(frame.bytes(), &[4, 5, 6, 7, 8, 9, 10, 11]);
         drop(region);
         assert_eq!(

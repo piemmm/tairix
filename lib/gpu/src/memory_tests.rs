@@ -118,3 +118,70 @@ fn an_upkeep_takes_in_its_context_s_charges_and_no_other_s() {
     kept.release(u64::MAX);
     assert_eq!((heap.taken(), context.taken()), (64, 0));
 }
+
+/// What can be done without is held to the limit as it is taken, refuses nothing
+/// else after, and is said to be over once anything it is taken from needs its
+/// room.
+#[test]
+fn what_is_spare_is_refused_past_the_limit_and_refuses_nothing_else() {
+    let (heap, context) = context_on(1 << 12, 64);
+    let take = |bytes, held| Charge::take(&[&context, &heap], bytes, held);
+    let own = take(1024, Held::Allocation).expect("room");
+    let spare = take(2048, Held::Spare).expect("room");
+    assert_eq!(
+        take(2048, Held::Spare).err(),
+        Some(Error::OverLimit),
+        "beside what is spare already"
+    );
+    assert_eq!((context.taken(), heap.taken()), (1024, 1024 + 64));
+    let mut kept = Upkeep::of([Some(spare), None]);
+    assert_eq!((kept.bytes(), kept.over()), (2048, false));
+
+    let more = take(960, Held::Host).expect("beside what is spare");
+    assert!(!kept.over(), "to the heap's last byte");
+    let last = take(1, Held::Host).expect("in the spare's room");
+    assert!(kept.over());
+    kept.release(1);
+    assert!(!kept.over());
+    drop(last);
+    let filled = take(4096 - 64 - 1024 - 960, Held::Allocation).expect("to the last");
+    assert!(kept.over());
+    assert_eq!(take(1, Held::Host).err(), Some(Error::HeapFull));
+    kept.release(u64::MAX);
+    assert!(!kept.over(), "none is left to go");
+    drop(filled);
+    let spare = Upkeep::of([Some(take(64, Held::Spare).expect("room")), None]);
+    let filled = take(4096 - 64 - 1024 - 960, Held::Allocation).expect("to the last");
+    let over = (spare.over(), kept.over());
+    assert_eq!(
+        over,
+        (true, false),
+        "what is spare elsewhere is not its own"
+    );
+    drop((kept, spare));
+    drop((own, more, filled));
+    assert_eq!((context.taken(), heap.taken()), (0, 64));
+    assert_eq!(context.taken_by(Held::Spare), 0);
+}
+
+/// What is made spare stays taken from every budget it was, each kind of it in turn
+/// as far as it goes.
+#[test]
+fn what_is_made_spare_stays_taken_from_every_budget() {
+    let (heap, context) = context_on(1 << 12, 64);
+    let take = |bytes, held| Charge::take(&[&context, &heap], bytes, held).expect("room");
+    let mut kept = Upkeep::of([
+        Some(take(100, Held::Host)),
+        Some(take(50, Held::Allocation)),
+    ]);
+    let first = kept.spare(40);
+    let taken = || Held::ALL.map(|held| (context.taken_by(held), heap.taken_by(held)));
+    assert_eq!((kept.bytes(), first.bytes()), (110, 40));
+    assert_eq!(taken(), [(50, 50), (60, 60 + 64), (40, 40)]);
+    let rest = kept.spare(90);
+    assert_eq!((kept.bytes(), rest.bytes()), (20, 90));
+    assert_eq!(taken(), [(20, 20), (0, 64), (130, 130)]);
+    assert_eq!(kept.spare(0).bytes(), 0);
+    drop((first, rest));
+    assert_eq!(taken(), [(20, 20), (0, 64), (0, 0)]);
+}

@@ -10,18 +10,16 @@
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_gpu::MAX_UPDATE_BYTES;
 
-use tairix_inline::ArrayVec;
-
 use crate::cl::{
-    Address, Clamp, Decimate, DepthType, ImageFormat, InternalType, ListWriter, MemoryFormat,
-    TargetFormat, TileBuffer, Transfer, Unencodable, MAX_TARGETS, WRITER_BYTES,
+    Address, Clamp, Decimate, ImageFormat, InternalType, ListWriter, MemoryFormat, TargetFormat,
+    TileBuffer, Transfer, Unencodable, WRITER_BYTES,
 };
 use crate::frame::{
     tile_alloc_bytes, Tiling, CHUNK_BYTES, MAX_TRANSFER_TILES, TEXEL_BYTES, TILE_STATE_BYTES,
     TRANSFER_CONTENTS,
 };
 use crate::info::LINE_BYTES;
-use crate::lists::{Clear, FrameLists, Lists, FARTHEST};
+use crate::lists::{Clear, FrameLists, Lists};
 use crate::platform::Carve;
 use crate::program::DISCARD_BYTES;
 
@@ -126,40 +124,29 @@ pub fn write_lists<C: Carve>(
         pitch: frame.tiling.width * TEXEL_BYTES,
         address,
     };
-    let mut targets = [TargetFormat::UNUSED; MAX_TARGETS];
-    targets[0] = TargetFormat {
+    let mut lists = FrameLists::new(frame.tiling, TRANSFER_CONTENTS, frame.tiling.whole());
+    lists.targets[0] = TargetFormat {
         bpp: TRANSFER_CONTENTS.bpp,
         kind: InternalType::U8,
         clamp: Clamp::None,
     };
-    let mut clears = [None; MAX_TARGETS];
-    let (mut loads, mut stores) = (ArrayVec::new(), ArrayVec::new());
-    stores
+    lists
+        .stores
         .try_push(texels(frame.dst))
         .map_err(|_| Unencodable::Full)?;
     match frame.source {
         Source::Word(word) => {
-            clears[0] = Some(Clear {
+            lists.cleared = true;
+            lists.clears[0] = Some(Clear {
                 pixel: word.into(),
                 padded_blocks: 0,
             });
         }
-        Source::Texels(src) => loads.try_push(texels(src)).map_err(|_| Unencodable::Full)?,
+        Source::Texels(src) => lists
+            .loads
+            .try_push(texels(src))
+            .map_err(|_| Unencodable::Full)?,
     }
-    let lists = FrameLists {
-        tiling: frame.tiling,
-        contents: TRANSFER_CONTENTS,
-        targets,
-        clears,
-        depth: DepthType::F32,
-        depth_clear: FARTHEST,
-        cleared: clears[0].is_some(),
-        early: None,
-        area: frame.tiling.whole(),
-        loads,
-        stores,
-        draws: false,
-    };
     let part = LISTS_OFFSET as usize..(LISTS_OFFSET + LISTS_BYTES) as usize;
     let mut list = ListWriter::new(arena, part, buffer);
     let bin = (

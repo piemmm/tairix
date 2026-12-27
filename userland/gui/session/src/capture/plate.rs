@@ -119,7 +119,7 @@ impl Thumbnail {
             picture.height(),
             scale.scale_length(THUMBNAIL_SIDE),
         )?;
-        let pixels = crate::apps::thumbnail(picture, width, height)?;
+        let pixels = picture.resampled(picture.whole(), width, height).ok()?;
         let area = shell.work_area(compositor);
         let margin = at(scale.scale_length(PLATE_MARGIN));
         let origin = Point::new(

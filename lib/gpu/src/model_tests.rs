@@ -10,7 +10,7 @@ use crate::backend::tests::Test;
 use crate::backend::{Backend, NoPool};
 use crate::command::Command;
 use crate::info::{
-    BufferUsage, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap,
+    BufferUsage, Depth, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap,
     MemoryProperties, MemoryType, QueueCapabilities, QueueFamily,
 };
 use crate::memory::Upkeep;
@@ -64,13 +64,13 @@ fn info(queues: u32) -> DeviceInfo {
 
 /// [`info`]'s device over the test backend.
 fn model(queues: u32, depth: usize) -> Model {
-    Model::new(info(queues), &[depth], NoPool).expect("a well-formed device")
+    Model::new(info(queues), &[Depth::of(depth)], NoPool).expect("a well-formed device")
 }
 
 /// [`info`]'s device over the software backend's pool.
 fn software(queues: u32, depth: usize) -> super::Model<crate::software::Software> {
     let pool = crate::software::dispatch::Workspaces::new().expect("a pool");
-    super::Model::new(info(queues), &[depth], pool).expect("a well-formed device")
+    super::Model::new(info(queues), &[Depth::of(depth)], pool).expect("a well-formed device")
 }
 
 /// `size` bytes of `memory_type` made and filed, as a context allocates.
@@ -150,8 +150,11 @@ fn reached(
         .map(|point| matches!(point, Point::Reached))
 }
 
+/// The next job ready, taken and started.
 fn take(model: &mut Model, now: u64) -> Dispatch {
-    model.dispatch(&|| now).0.expect("a job ready to run")
+    let taken = model.dispatch(&|| now).0.expect("a job ready to run");
+    model.started(taken.job, taken.queue);
+    taken
 }
 
 #[test]
@@ -350,7 +353,12 @@ fn a_queue_s_next_job_waits_its_turn_however_much_room_its_engine_has() {
         "the first job is not ready"
     );
     let _ = model.signal(context, gate, 1).expect("advances");
-    let first = take(&mut model, 0);
+    let first = model.dispatch(&|| 0).0.expect("ready");
+    assert!(
+        model.dispatch(&|| 0).0.is_none(),
+        "the first is still being started"
+    );
+    model.started(first.job, first.queue);
     let second = take(&mut model, 0);
     assert_ne!(first.job, second.job);
     assert!(model.dispatch(&|| 0).0.is_none());
@@ -578,7 +586,10 @@ fn a_description_no_context_could_be_served_by_is_refused() {
         let mut info = valid();
         change(&mut info);
         assert!(
-            matches!(Model::new(info, &[1], NoPool), Err(Error::Malformed)),
+            matches!(
+                Model::new(info, &[Depth::of(1)], NoPool),
+                Err(Error::Malformed)
+            ),
             "{what}"
         );
     }
@@ -587,7 +598,7 @@ fn a_description_no_context_could_be_served_by_is_refused() {
         Err(Error::Malformed)
     ));
     assert!(matches!(
-        Model::new(valid(), &[0], NoPool),
+        Model::new(valid(), &[Depth::of(0)], NoPool),
         Err(Error::Malformed)
     ));
 }
@@ -633,7 +644,7 @@ fn work_a_queue_s_family_does_not_run_is_refused() {
         queue_families: families,
         ..model.info().clone()
     };
-    model = Model::new(info, &[1], NoPool).expect("a well-formed device");
+    model = Model::new(info, &[Depth::of(1)], NoPool).expect("a well-formed device");
     let context = model
         .create_context(None, Upkeep::default(), 0)
         .expect("a context");

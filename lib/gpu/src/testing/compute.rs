@@ -367,6 +367,9 @@ impl Made {
     }
 }
 
+/// A buffer one run's binding was given, which another's may be.
+pub(super) struct SharedBuffer(Arc<Made>);
+
 /// The layout binding `binding` of an entry point of `stages` takes, given
 /// `given`'s sample and sampler types.
 fn layout_binding(
@@ -409,18 +412,19 @@ fn layout_binding(
 /// and the one set they are bound through.
 pub(super) struct Bindings<'a> {
     given: &'a [Vec<Given>],
-    made: Vec<Vec<Made>>,
+    made: Vec<Vec<Arc<Made>>>,
     layout: PipelineLayout,
     set: BindSet,
 }
 
 impl<'a> Bindings<'a> {
     /// `given` made in `context` for the entry points `uses` names with the
-    /// stage of each, which take `push_bytes` of push constants.
+    /// stage of each, which take `push_bytes` of push constants: each binding
+    /// `shared` names is a buffer given to others in place of its own.
     pub(super) fn new(
         context: &Context,
         uses: &[(&EntryPoint, Stages)],
-        given: &'a [Vec<Given>],
+        (given, shared): (&'a [Vec<Given>], &[(usize, SharedBuffer)]),
         push_bytes: usize,
     ) -> Result<Self, Error> {
         let mut bindings: Vec<LayoutBinding> = Vec::new();
@@ -454,13 +458,19 @@ impl<'a> Bindings<'a> {
             }
         };
         let layout = context.create_pipeline_layout(&[&set_layout], push_constants)?;
-        let made: Vec<Vec<Made>> = given
+        let mut made: Vec<Vec<Arc<Made>>> = given
             .iter()
-            .map(|descriptors| descriptors.iter().map(|g| Made::of(context, g)).collect())
+            .map(|descriptors| {
+                let made = |given| Made::of(context, given).map(Arc::new);
+                descriptors.iter().map(made).collect()
+            })
             .collect::<Result<_, _>>()?;
+        for (binding, SharedBuffer(buffer)) in shared {
+            *made.get_mut(*binding).ok_or(Error::Malformed)? = vec![Arc::clone(buffer)];
+        }
         let resources: Vec<Vec<Resource<'_>>> = made
             .iter()
-            .map(|descriptors| descriptors.iter().map(Made::resource).collect())
+            .map(|descriptors| descriptors.iter().map(|made| made.resource()).collect())
             .collect::<Result<_, _>>()?;
         let mut entries = Vec::new();
         for binding in &bindings {
@@ -491,13 +501,28 @@ impl<'a> Bindings<'a> {
         &self.set
     }
 
+    /// The buffer binding `binding` was given first.
+    pub(super) fn buffer(&self, binding: usize) -> Option<&Buffer> {
+        match &**self.made.get(binding)?.first()? {
+            Made::Buffer(_, buffer, _) => Some(buffer),
+            _ => None,
+        }
+    }
+
+    /// The buffer binding `binding` was given first, for others to share.
+    pub(super) fn shared(&self, binding: usize) -> Option<SharedBuffer> {
+        let first = self.made.get(binding)?.first()?;
+        matches!(**first, Made::Buffer(..)).then(|| SharedBuffer(Arc::clone(first)))
+    }
+
     /// Each image given texels, with the buffer staging them and where each
     /// level lies in it.
     fn staged(
         &self,
         mut copy: impl FnMut(&Image, &Buffer, &[BufferImageCopy]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for (made, given) in self.made.iter().flatten().zip(self.given.iter().flatten()) {
+        let each = self.made.iter().zip(self.given);
+        for (made, given) in each.flat_map(|(made, given)| made.iter().zip(given)) {
             if let (
                 Made::Image {
                     image,
@@ -505,7 +530,7 @@ impl<'a> Bindings<'a> {
                     ..
                 },
                 Given::Image(given),
-            ) = (made, given)
+            ) = (&**made, given)
             {
                 copy(image, staging, &level_regions(&given.desc)?)?;
             }
@@ -531,7 +556,7 @@ impl<'a> Bindings<'a> {
     pub(super) fn held(&self) -> Result<Vec<Vec<Held>>, Error> {
         self.made
             .iter()
-            .map(|descriptors| descriptors.iter().map(held).collect())
+            .map(|descriptors| descriptors.iter().map(|made| held(made)).collect())
             .collect()
     }
 }
@@ -576,7 +601,8 @@ fn run_given(
     let entry = entry(&module)?;
     let name = String::from(entry.name());
     let push = words_bytes(push);
-    let bindings = Bindings::new(context, &[(entry, Stages::COMPUTE)], given, push.len())?;
+    let uses = [(entry, Stages::COMPUTE)];
+    let bindings = Bindings::new(context, &uses, (given, &[]), push.len())?;
     let module = context.create_shader_module(module)?;
     let pipeline = context.create_compute_pipeline(&ComputePipelineDesc {
         module: &module,

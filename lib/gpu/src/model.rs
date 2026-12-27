@@ -20,7 +20,7 @@ use crate::binding::{BindSetLayoutState, BindSetState, PipelineLayoutState};
 use crate::command::{resolve, Command, Op};
 use crate::device::AllocationDesc;
 use crate::info::{
-    BufferUsage, DeviceInfo, Features, MemoryProperties, QueueFamily, MAX_MEMORY_HEAPS,
+    BufferUsage, Depth, DeviceInfo, Features, MemoryProperties, QueueFamily, MAX_MEMORY_HEAPS,
     MAX_QUEUE_FAMILIES,
 };
 use crate::memory::{Budget, Charge, Held, MemoryUse, Upkeep};
@@ -261,6 +261,9 @@ pub(crate) struct QueueState {
     /// In submission order; the first `dispatched` are on its engine.
     jobs: Charged<VecDeque<JobKey>>,
     dispatched: usize,
+    /// The last of those, while whoever took it has yet to start it: none
+    /// behind it is taken till then, or another thread might start it first.
+    starting: Option<JobKey>,
     /// Whether it is in its engine's runnable list.
     listed: bool,
 }
@@ -431,12 +434,24 @@ struct Running<B: Backend> {
 /// live contexts it serves, so its list of them always has room for all, that
 /// room charged to the heap.
 struct Engine<B: Backend> {
-    depth: usize,
+    depth: Depth,
     in_flight: VecDeque<Running<B>>,
     /// The first's alone, as those behind it may not have started.
     due: Option<u64>,
     runnable: Charged<VecDeque<(ContextKey, usize)>>,
     queues: usize,
+}
+
+impl<B: Backend> Engine<B> {
+    /// Whether it has work ready it may be handed now.
+    fn takes_next(&self) -> bool {
+        let Some(&(next, _)) = self.runnable.front() else {
+            return false;
+        };
+        let held = self.in_flight.front().map(|held| held.job.context);
+        self.in_flight.len() < self.depth.jobs
+            && (!self.depth.one_context || held.is_none_or(|held| held == next))
+    }
 }
 
 /// A job handed to an engine to run.
@@ -493,10 +508,10 @@ enum Joins {
 
 impl<B: Backend> Model<B> {
     /// A model of the device `info` describes, whose family `i` runs on an
-    /// engine holding `depths[i]` jobs at once, its work kept in `pool`.
-    pub(crate) fn new(info: DeviceInfo, depths: &[usize], pool: B::Pool) -> Result<Self, Error> {
+    /// engine as deep as `depths[i]`, its work kept in `pool`.
+    pub(crate) fn new(info: DeviceInfo, depths: &[Depth], pool: B::Pool) -> Result<Self, Error> {
         info.check()?;
-        if depths.len() != info.queue_families.len() || depths.contains(&0) {
+        if depths.len() != info.queue_families.len() || depths.iter().any(|depth| depth.jobs == 0) {
             return Err(Error::Malformed);
         }
         let mut heaps = ArrayVec::new();
@@ -510,7 +525,7 @@ impl<B: Backend> Model<B> {
         let mut engines = ArrayVec::new();
         for &depth in depths {
             let mut in_flight = VecDeque::new();
-            in_flight.try_reserve_exact(depth).map_err(exhausted)?;
+            in_flight.try_reserve_exact(depth.jobs).map_err(exhausted)?;
             engines
                 .try_push(Engine {
                     depth,
@@ -554,9 +569,7 @@ impl<B: Backend> Model<B> {
     /// Whether an engine with room has work ready for it: what
     /// [`Self::dispatch`] would hand out.
     pub(crate) fn has_ready(&self) -> bool {
-        self.engines
-            .iter()
-            .any(|engine| engine.in_flight.len() < engine.depth && !engine.runnable.is_empty())
+        self.engines.iter().any(Engine::takes_next)
     }
 
     pub(crate) const fn info(&self) -> &DeviceInfo {
@@ -917,6 +930,7 @@ impl<B: Backend> Model<B> {
                     next_fence: 1,
                     jobs: Charged::new(VecDeque::new(), none()?)?,
                     dispatched: 0,
+                    starting: None,
                     listed: false,
                 });
             }
@@ -1328,20 +1342,22 @@ impl<B: Backend> Model<B> {
         Ok(context.timelines.get(timeline).ok_or(Error::Stale)?.value)
     }
 
-    /// Where a wait for the timeline to reach `value` stands.
+    /// Where a wait for the timeline to reach `value` stands: what it reached
+    /// before its context was lost, it reached.
     pub(crate) fn point(
         &self,
         key: ContextKey,
         timeline: TimelineKey,
         value: u64,
     ) -> Result<Point, Error> {
-        let context = self.live(key)?;
-        let held = context.timelines.get(timeline).ok_or(Error::Stale)?;
-        if held.value >= value {
-            Ok(Point::Reached)
-        } else {
-            Ok(Point::Pending(Arc::clone(&held.wake)))
+        let context = self.existing(key)?;
+        let held = context.timelines.get(timeline);
+        if held.is_some_and(|held| held.value >= value) {
+            return Ok(Point::Reached);
         }
+        context.live()?;
+        let held = held.ok_or(Error::Stale)?;
+        Ok(Point::Pending(Arc::clone(&held.wake)))
     }
 
     /// Set the timeline to `value` from the CPU: past where it stands, and
@@ -1531,8 +1547,8 @@ impl<B: Backend> Model<B> {
         Ok(())
     }
 
-    /// File, with its engine, every queue of the context whose next job is
-    /// not yet running and has every wait met.
+    /// File, with its engine, every queue of the context whose next job may
+    /// run.
     fn list_ready(&mut self, key: ContextKey) {
         list_ready(&mut self.contexts, &mut self.engines, key);
     }
@@ -1559,7 +1575,7 @@ impl<B: Backend> Model<B> {
                 ..
             } = self;
             let engine = engines.get_mut(engine_index)?;
-            if engine.in_flight.len() >= engine.depth {
+            if !engine.takes_next() {
                 return None;
             }
             let (key, queue_index) = engine.runnable.pop_front()?;
@@ -1587,6 +1603,7 @@ impl<B: Backend> Model<B> {
                 continue;
             }
             queue.dispatched += 1;
+            queue.starting = Some(job_key);
             let lease = pool.take(job.need);
             let id = JobId {
                 context: key,
@@ -1706,6 +1723,16 @@ impl<B: Backend> Model<B> {
         woken
     }
 
+    /// Job `id` of its context's queue `queue` has been started, so the one
+    /// behind it may be.
+    pub(crate) fn started(&mut self, id: JobId, queue: usize) {
+        let context = self.contexts.get_mut(id.context);
+        if let Some(queue) = context.and_then(|context| context.queues.get_mut(queue)) {
+            queue.starting = queue.starting.filter(|&job| job != id.job);
+        }
+        self.list_ready(id.context);
+    }
+
     /// Whether job `id`'s context has no other queued or running.
     pub(crate) fn alone(&self, id: JobId) -> bool {
         self.contexts
@@ -1745,8 +1772,9 @@ fn reached(timelines: &SlotMap<TimelineKey, TimelineState>, waits: &[(TimelineKe
 }
 
 /// File, with its engine, every queue of the context whose next job is not
-/// yet running and has every wait met. An engine has room for every queue
-/// it serves, and a queue is filed once, so filing allocates nothing.
+/// yet running, has every wait met and follows none still to be started. An
+/// engine has room for every queue it serves, and a queue is filed once, so
+/// filing allocates nothing.
 fn list_ready<B: Backend>(
     contexts: &mut Table<ContextKey, Box<ContextState<B>>>,
     engines: &mut ArrayVec<Engine<B>, MAX_QUEUE_FAMILIES>,
@@ -1765,7 +1793,7 @@ fn list_ready<B: Backend>(
         ..
     } = context;
     for (index, queue) in queues.iter_mut().enumerate() {
-        if queue.listed {
+        if queue.listed || queue.starting.is_some() {
             continue;
         }
         let Some(job) = queue
@@ -1837,6 +1865,7 @@ fn leave_queue<B: Backend>(context: &mut ContextState<B>, job: &Job<B>, key: Job
         let _ = queue.jobs.remove(at);
         queue.jobs.settle();
         queue.dispatched -= 1;
+        queue.starting = queue.starting.filter(|&job| job != key);
     }
 }
 

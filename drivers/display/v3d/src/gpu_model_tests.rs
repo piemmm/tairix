@@ -19,6 +19,7 @@ use crate::csd::count_config;
 use crate::engine::tests::{rig_with, Rig, DEADLINE};
 use crate::engine::{arena_tiles, clean_caches, invalidate, kick_binning, kick_dispatch};
 use crate::frame::{CHUNK_BYTES, TEXEL_BYTES};
+use crate::kept::TileMemory;
 use crate::lists::{Lists, Span};
 use crate::program::{Threads, PROPAGATES_NANS};
 use crate::scene_tests::{covered, replacing, whole};
@@ -57,7 +58,7 @@ struct Bench {
 
 fn bench() -> Bench {
     let model = Model::new();
-    model.pace(true).expect("the clock works");
+    model.work().expect("the clock works");
     let windows = model.reset(None).expect("out of reset");
     let (domain, _) = model.domain(64 << 20).expect("a domain");
     let arena = model
@@ -99,15 +100,32 @@ impl Bench {
     /// Start binning `lists`' frame into the arena's tile memory.
     fn bin(&mut self, lists: Lists) {
         let tiles = arena_tiles(self.arena.address()).expect("within reach");
-        kick_binning(&mut self.windows, tiles, lists.bin).expect("binning");
+        self.bin_into(tiles, lists.bin);
     }
 
-    /// Bin and render a fill of `word` over the target back to back, as the
-    /// engine does on a GPU answering each job at once.
+    /// Start binning the list `bin` into `tiles`, the caches invalidated first.
+    fn bin_into(&mut self, tiles: TileMemory, bin: Span) {
+        invalidate(&mut self.windows).expect("invalidated");
+        kick_binning(&mut self.windows, tiles, bin).expect("binning");
+    }
+
+    /// Bin and render a fill of `word` over the target, each answer taken as it
+    /// is given, as the engine does on a GPU answering each job at once.
     fn fill(&mut self, word: u32) {
         let lists = self.lists(self.target.address(), word);
         self.bin(lists);
+        self.taken();
         self.render(lists);
+        self.taken();
+    }
+
+    /// The answers given, taken.
+    fn taken(&mut self) -> u32 {
+        let served = self.status() & regs::INT_SERVED;
+        self.windows
+            .write(regs::CTL_INT_CLR, served)
+            .expect("cleared");
+        served
     }
 
     /// Start binning `lists` with `tile_alloc` bytes of tile memory, the
@@ -171,12 +189,12 @@ impl Bench {
 #[test]
 fn the_bench_s_fill_lands_breaking_nothing() {
     let mut bench = bench();
-    bench.fill(7);
+    let lists = bench.lists(bench.target.address(), 7);
+    bench.bin(lists);
+    assert_eq!(bench.taken(), regs::INT_FLDONE);
+    bench.render(lists);
+    assert_eq!(bench.taken(), regs::INT_FRDONE);
     assert!(bench.target_holds(7));
-    assert_eq!(
-        bench.status() & regs::INT_SERVED,
-        regs::INT_FLDONE | regs::INT_FRDONE
-    );
     assert_eq!(bench.model.counts().frames, 1);
     assert_eq!(bench.model.breaches(), []);
 }
@@ -204,12 +222,22 @@ fn a_register_touched_while_held_or_through_windows_given_back_is_a_breach() {
     assert_eq!(model.breaches(), [Breach::Unmapped]);
 }
 
+/// Work starts on caches invalidated since the CPU last wrote and since what
+/// ended last did: once serves everything started until either writes again.
 #[test]
 fn a_job_started_on_caches_not_invalidated_is_a_breach() {
-    let mut bench = bench();
-    let lists = bench.lists(bench.target.address(), 1);
-    bench.bin_raw(lists, TILE_ALLOC_BYTES);
-    assert_eq!(bench.model.breaches(), [Breach::StaleCaches]);
+    let stale = |then: fn(&mut Bench)| {
+        let mut bench = bench();
+        let lists = bench.lists(bench.target.address(), 1);
+        kick_dispatch(&mut bench.windows, one_workgroup_from_nowhere()).expect("kicked");
+        then(&mut bench);
+        bench.bin_raw(lists, TILE_ALLOC_BYTES);
+        bench.model.breaches().contains(&Breach::StaleCaches)
+    };
+    assert!(!stale(|_| ()), "what one start was invalidated for");
+    assert!(stale(|bench| bench.target.write(0, &[1]).expect("written")));
+    let ended = |bench: &mut Bench| assert_eq!(bench.taken(), regs::INT_CSDDONE);
+    assert!(stale(ended));
 }
 
 #[test]
@@ -290,18 +318,11 @@ fn a_binning_started_holding_an_earlier_binning_s_pool_is_a_breach() {
         let lists = bench.lists(bench.target.address(), 2);
         bench.bin(lists);
         bench.model.deliver();
-        bench
-            .windows
-            .write(regs::CTL_INT_CLR, regs::INT_SERVED)
-            .expect("cleared");
+        assert_eq!(bench.taken(), regs::INT_OUTOMEM, "late: {late}");
         let pool = bench.arena.address() + crate::transfer::OVERFLOW_OFFSET;
         bench.give_pool(pool);
         bench.model.deliver();
-        assert_eq!(
-            bench.status() & regs::INT_SERVED,
-            regs::INT_FLDONE,
-            "late: {late}"
-        );
+        assert_eq!(bench.taken(), regs::INT_FLDONE, "late: {late}");
         bench.model.set(Knobs {
             late,
             ..Knobs::default()
@@ -314,6 +335,7 @@ fn a_binning_started_holding_an_earlier_binning_s_pool_is_a_breach() {
             .expect("taken back too late");
         bench.model.deliver();
         assert_eq!(bench.model.breaches(), [Breach::StalePool], "late: {late}");
+        assert_eq!(bench.taken(), regs::INT_FLDONE, "late: {late}");
 
         bench.bin(lists);
         bench.model.deliver();
@@ -365,7 +387,7 @@ fn a_job_started_with_no_context_s_domain_current_is_a_breach() {
 #[test]
 fn a_job_started_with_the_clock_resting_is_a_breach() {
     let mut bench = bench();
-    bench.model.pace(false).expect("rested");
+    bench.model.rest().expect("rested");
     bench.fill(1);
     assert_eq!(bench.model.breaches(), [Breach::Unpaced, Breach::Unpaced]);
 }
@@ -470,7 +492,8 @@ fn a_settle_refused_refuses_the_first_write_after_the_reset() {
 }
 
 /// A late GPU runs each job only once delivered: it reads a list as the list
-/// then stands, writes nothing before and answers only then.
+/// then stands, writes nothing before and answers only then. The CPU reaching
+/// what a job in hand does is a breach.
 #[test]
 fn a_late_gpu_runs_each_job_only_once_delivered() {
     let mut bench = bench();
@@ -484,7 +507,7 @@ fn a_late_gpu_runs_each_job_only_once_delivered() {
     assert!(!bench.model.raised());
     assert!(bench.model.deliver());
     assert!(bench.model.raised());
-    assert_eq!(bench.status() & regs::INT_SERVED, regs::INT_FLDONE);
+    assert_eq!(bench.taken(), regs::INT_FLDONE);
     bench.render(lists);
     assert!(!bench.target_holds(3), "nothing rendered yet");
     assert_eq!(
@@ -492,18 +515,16 @@ fn a_late_gpu_runs_each_job_only_once_delivered() {
         lists.render,
         "a fill of another word, its list where the first lay"
     );
+    assert_eq!(bench.model.breaches(), [], "nothing run yet");
     assert!(bench.model.deliver());
-    assert_eq!(
-        bench.status() & regs::INT_SERVED,
-        regs::INT_FLDONE | regs::INT_FRDONE
-    );
+    assert_eq!(bench.model.breaches(), [Breach::Beside]);
+    assert_eq!(bench.taken(), regs::INT_FRDONE);
     assert!(!bench.model.deliver(), "nothing more");
     assert!(bench.target_holds(9), "the list as it stood once delivered");
-    assert_eq!(bench.model.breaches(), []);
+    assert_eq!(bench.model.breaches(), [Breach::Beside]);
 }
 
-/// A rendering kicked before its binning has run renders over nothing that
-/// binning wrote.
+/// A rendering run before its binning renders over nothing that binning wrote.
 #[test]
 fn a_late_rendering_kicked_before_its_binning_ran_is_unbinned() {
     let mut bench = bench();
@@ -512,7 +533,7 @@ fn a_late_rendering_kicked_before_its_binning_ran_is_unbinned() {
         ..Knobs::default()
     });
     bench.fill(3);
-    assert!(bench.model.deliver());
+    assert!(bench.model.deliver_from(&[Queue::Renderer]));
     assert_eq!(bench.model.breaches(), [Breach::Unbinned]);
     assert!(!bench.target_holds(3));
 }
@@ -755,8 +776,8 @@ fn a_clock_refusal_is_answered_as_many_times_as_told() {
         refuse_paces: 1,
         ..Knobs::default()
     });
-    assert_eq!(model.pace(true), Err(DriverError::DeviceFault));
-    assert_eq!(model.pace(true), Ok(()));
+    assert_eq!(model.work(), Err(DriverError::DeviceFault));
+    assert_eq!(model.work().map(|rates| rates.own_hz), Ok(MOST_HZ));
     assert_eq!((model.counts().raises, model.counts().rests), (1, 0));
     let _windows = model.reset(None).expect("reset");
     assert_eq!(model.breaches(), [], "a refused ask still asked");
@@ -1001,21 +1022,174 @@ fn a_tmu_store_to_memory_the_gpu_only_reads_is_dropped_as_a_breach() {
     assert!(dirty(&bench.target) && !dirty(&code));
 }
 
-/// The L2T dropped while it holds what the TMU wrote loses it, a breach;
-/// cleaned first, it loses nothing.
+/// A flush of the L2T writes back what the TMU wrote but for what its combiner
+/// still holds, which only a clean does; a clear loses all it holds, a breach.
 #[test]
-fn the_l2t_dropped_holding_what_the_tmu_wrote_is_a_breach() {
+fn a_flush_leaves_what_the_combiner_holds_and_a_clear_loses_it() {
     let mut bench = bench();
-    bench.tmu_store(bench.target.address(), 9);
+    let lines = COMBINED_LINES + 1;
+    for line in (0..).take(lines) {
+        bench.tmu_store(bench.target.address() + line * LINE_BYTES, 9);
+    }
     invalidate(&mut bench.windows).expect("invalidated");
-    assert_eq!(bench.model.breaches(), [Breach::Discarded]);
-    assert!(bench.model.state.lock().tmu_dirty.is_empty(), "lost");
-
-    let mut bench = self::bench();
-    bench.tmu_store(bench.target.address(), 9);
+    let dirty = |bench: &Bench| -> Vec<bool> {
+        let state = bench.model.state.lock();
+        let carve = (bench.target.domain, bench.target.address.into());
+        let line = LINE_BYTES as usize;
+        (0..lines)
+            .map(|at| state.dirty(carve, at * line, line))
+            .collect()
+    };
+    let held: Vec<bool> = (0..lines).map(|at| at > 0).collect();
+    assert_eq!(dirty(&bench), held, "all but the first");
     clean_caches(&bench.model, &mut bench.windows).expect("cleaned");
-    invalidate(&mut bench.windows).expect("invalidated");
+    assert_eq!(dirty(&bench), vec![false; lines]);
     assert_eq!(bench.model.breaches(), []);
+
+    bench.tmu_store(bench.target.address(), 9);
+    let clear = regs::L2TCACTL_L2TFLS | L2TCACTL_CLEAR;
+    bench
+        .windows
+        .write(regs::CTL_L2TCACTL, clear)
+        .expect("written");
+    assert_eq!(bench.model.breaches(), [Breach::Discarded]);
+    assert_eq!(dirty(&bench), vec![false; lines], "lost");
+}
+
+/// Tile memory in a carve of its own.
+fn tiles_in(carve: &ModelCarve) -> TileMemory {
+    TileMemory {
+        lists: carve.address(),
+        list_bytes: TILE_ALLOC_BYTES,
+        state: carve.address() + TILE_ALLOC_BYTES,
+    }
+}
+
+/// A binning reading what a rendering beside it writes is a breach whichever
+/// runs first, as the CPU reading it is before or after it runs; once its answer
+/// is taken neither is.
+#[test]
+fn work_reaching_what_other_work_in_hand_writes_is_a_breach_in_either_order() {
+    use Queue::{Binner, Renderer};
+    enum Then {
+        Binned([Queue; 2]),
+        ReadBefore,
+        ReadAfter,
+        Taken,
+    }
+    for (what, then, beside) in [
+        ("binned first", Then::Binned([Binner, Renderer]), true),
+        ("rendered first", Then::Binned([Renderer, Binner]), true),
+        ("read before", Then::ReadBefore, true),
+        ("read after", Then::ReadAfter, true),
+        ("taken", Then::Taken, false),
+    ] {
+        let mut bench = bench();
+        bench.model.set(Knobs {
+            late: true,
+            ..Knobs::default()
+        });
+        let apart = bench
+            .model
+            .carve(&bench.domain, ARENA_BYTES as usize, DmaAccess::ReadWrite)
+            .expect("tile memory");
+        let lists = bench.lists(bench.target.address(), 7);
+        bench.bin(lists);
+        bench.model.deliver();
+        bench.taken();
+        // The same binning list, where the fill lands.
+        let (start, end) = lists.bin;
+        let mut list = vec![0; (end - start) as usize];
+        let from = (start - bench.arena.address()) as usize;
+        bench.arena.read(from, &mut list).expect("read");
+        bench.target.write(0, &list).expect("written");
+        let at = bench.target.address();
+        let there = (at, at + (end - start));
+        bench.render(lists);
+        let mut word = [0; 4];
+        match then {
+            Then::Binned(queues) => {
+                bench.bin_into(tiles_in(&apart), there);
+                bench.model.deliver_from(&queues);
+            }
+            Then::ReadBefore => {
+                bench.target.read(0, &mut word).expect("read");
+                bench.model.deliver();
+            }
+            Then::ReadAfter => {
+                bench.model.deliver();
+                bench.target.read(0, &mut word).expect("read");
+            }
+            Then::Taken => {
+                bench.model.deliver();
+                bench.taken();
+                bench.target.read(0, &mut word).expect("read");
+                bench.target.write(0, &list).expect("written");
+                bench.bin_into(tiles_in(&apart), there);
+                bench.model.deliver();
+            }
+        }
+        let breaches = bench.model.breaches();
+        assert_eq!(breaches.contains(&Breach::Beside), beside, "{what}");
+        if !beside {
+            assert_eq!(breaches, [], "{what}");
+        }
+    }
+}
+
+/// Only its context's discard line is any work's to reach beside any other.
+#[test]
+fn the_discard_line_alone_is_any_work_s_to_reach() {
+    let bench = bench();
+    let state = bench.model.state.lock();
+    let discards = |carve: &ModelCarve, at: u32| {
+        let reached = state.reach(carve.address + at, 4).expect("held");
+        reached.is_discarded()
+    };
+    for (at, discarded) in [
+        (DISCARD_OFFSET, true),
+        (DISCARD_OFFSET + LINE_BYTES - 4, true),
+        (DISCARD_OFFSET - 4, false),
+        (DISCARD_OFFSET + LINE_BYTES, false),
+    ] {
+        assert_eq!(discards(&bench.arena, at), discarded, "{at:#x}");
+    }
+    assert!(!discards(&bench.target, 0));
+}
+
+/// A GPU of an order of its own runs one queue as it is delivered, and now and
+/// then one as it is looked at, each order drawn from its seed alone.
+#[test]
+fn a_gpu_of_its_own_order_runs_one_queue_at_a_time_as_its_seed_says() {
+    let order = |seed| {
+        let mut bench = bench();
+        bench.model.set(Knobs {
+            order: Some(seed),
+            ..Knobs::default()
+        });
+        let mut ran = Vec::new();
+        for _ in 0..16 {
+            let lists = bench.lists(bench.target.address(), 7);
+            bench.bin(lists);
+            kick_dispatch(&mut bench.windows, one_workgroup_from_nowhere()).expect("kicked");
+            while !bench.model.waiting_queues().is_empty() {
+                let looked = bench.taken();
+                bench.model.deliver();
+                ran.push((looked, bench.taken()));
+            }
+        }
+        ran
+    };
+    let first = order(1);
+    assert_eq!(first, order(1), "the seed's own");
+    assert_ne!(first, order(2));
+    for (at, both) in first.iter().enumerate() {
+        let (looked, delivered) = *both;
+        assert!(looked.count_ones() <= 1, "{at}");
+        assert!(delivered.count_ones() <= 2, "{at}");
+    }
+    let looked = first.iter().filter(|(looked, _)| *looked != 0).count();
+    assert!(looked > 0 && looked < first.len(), "{looked} as looked at");
 }
 
 /// An engine given a nudge it has not seen answers at once; one parked on the
@@ -1134,12 +1308,12 @@ fn a_list_with_nothing_past_it_to_fetch_is_a_breach() {
             DmaAccess::ReadWrite,
         )
         .expect("memory");
-    let tiles = crate::kept::TileMemory {
+    let tiles = TileMemory {
         lists: short.address(),
         ..arena_tiles(bench.arena.address()).expect("within reach")
     };
     let lists = bench.lists(bench.target.address(), 1);
-    kick_binning(&mut bench.windows, tiles, lists.bin).expect("binning");
+    bench.bin_into(tiles, lists.bin);
     assert_eq!(bench.model.breaches(), [Breach::TileMemory]);
 }
 
@@ -1220,10 +1394,11 @@ impl Written {
                     }),
                     ..covered(admitted_text(PAINTED), &[], extent, &TARGETS)
                 }],
+                copied: &[],
             }],
         };
         let drawn = scene.draw(&context, DEADLINE).expect("submitted");
-        rig.engine.step();
+        rig.step();
         assert_eq!(rig.model.breaches(), []);
         Self { rig, _drawn: drawn }
     }
@@ -1290,7 +1465,7 @@ impl Written {
     /// Bin it, answering once it waits to be rendered.
     fn bin(&mut self) {
         assert!(self.rig.model.deliver());
-        self.rig.engine.step();
+        self.rig.step();
     }
 
     /// The rules running the rest of it breaks.

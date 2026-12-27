@@ -27,9 +27,10 @@
 //! a target may hold it for. While the controller waits on this process it
 //! holds the clock, so a late wake finds work, never a timeout.
 //!
-//! Its divider is set from the parent clock before every transaction, so the
-//! bus runs at no more than its declared speed whatever the firmware has done
-//! to that clock.
+//! Its divider is set from the most its parent clock may run at, asked before
+//! every transaction: that clock is raised for others at any moment, one within
+//! a transaction among them, and the bus is never to run past its declared
+//! speed.
 //!
 //! Reference: BCM2835 ARM Peripherals §3 (BSC); NXP UM10204 Rev. 7.0 (timing).
 
@@ -141,14 +142,15 @@ pub trait BusWait {
     fn wait(&self, timeout_ns: u64);
 }
 
-/// The clock the controller divides its bus clock from.
+/// The clock the controller divides its bus clock from, which others may raise
+/// at any moment.
 pub trait ParentClock {
-    /// The rate it runs at now.
+    /// The most it may run at.
     ///
     /// # Errors
     ///
-    /// A clock whose rate cannot be read.
-    fn rate(&mut self) -> Result<u64, DriverError>;
+    /// A clock whose rates cannot be read.
+    fn most(&mut self) -> Result<u64, DriverError>;
 }
 
 /// The divider that runs the bus at no more than `speed_hz` from a parent at
@@ -268,12 +270,12 @@ impl<'a, P: ParentClock> Bsc<'a, P> {
         self.regs.write32(C, C_I2CEN | C_CLEAR)
     }
 
-    /// Set the divider for the parent's rate now, answering the bus clock it
-    /// makes. A target the controller times out on its own would be reset
-    /// without telling which message stalled, so its stretch timeout stays
-    /// off and the step budget bounds every stall.
+    /// Set the divider for the most the parent may run at, answering the bus
+    /// clock it then makes. A target the controller times out on its own would
+    /// be reset without telling which message stalled, so its stretch timeout
+    /// stays off and the step budget bounds every stall.
     fn clock(&mut self) -> Result<u64, DriverError> {
-        let parent_hz = self.parent.rate()?;
+        let parent_hz = self.parent.most()?;
         let divider = divider(parent_hz, self.speed_hz)?;
         self.regs.write32(DIV, divider)?;
         self.regs.write32(DEL, edge_delays(divider))?;

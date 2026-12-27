@@ -96,6 +96,27 @@ pub struct FrameLists {
 pub const FARTHEST: (f32, u8) = (1.0, 0);
 
 impl FrameLists {
+    /// The lists of a frame tiled as `tiling` holding `contents`, its supertiles
+    /// those `area` meets, which has no depth and clears, moves and draws nothing
+    /// until told to.
+    #[must_use]
+    pub const fn new(tiling: Tiling, contents: TileContents, area: Rect) -> Self {
+        Self {
+            tiling,
+            contents,
+            targets: [TargetFormat::UNUSED; MAX_TARGETS],
+            clears: [None; MAX_TARGETS],
+            depth: DepthType::F32,
+            depth_clear: FARTHEST,
+            cleared: false,
+            early: None,
+            area,
+            loads: ArrayVec::new(),
+            stores: ArrayVec::new(),
+            draws: false,
+        }
+    }
+
     /// Begin its binning list, answering its first byte: what it draws comes
     /// next.
     ///

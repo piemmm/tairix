@@ -1,16 +1,17 @@
-//! A promoted window's presents laid straight into the display's own frame,
-//! its content owed what they showed and brought up to date before anything
-//! composes, captures or pictures it.
+//! A promoted window's presents laid straight into the display's own frame, and
+//! the frame its client presented read wherever else the window is composed.
 
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
+use tairix_abi::driver::display::{DamageRect, DisplayMode};
+use tairix_abi::window_ipc::{ViewFilter, WindowView};
+use tairix_abi::Errno;
 use tairix_display::{winframe, SharedFrame};
 
-use crate::color::Color;
-use crate::geometry::{Point, Rect};
+use crate::color::{Color, Pixel};
+use crate::geometry::{Point, Rect, Region};
 use crate::surface::Surface;
 use crate::tests::{
     captured, client_frame, fullscreenable, mode, opaque, whole_tap, FrameBytes, MockDisplay,
@@ -27,13 +28,17 @@ fn output() -> DisplayMode {
 }
 
 /// A screen-shaped client frame holding `picture`, and the region it lies in.
-fn frame_of(picture: &Surface) -> (SharedFrame, Rc<FrameBytes>) {
+fn frame_of(picture: &Surface) -> (SharedFrame, Arc<FrameBytes>) {
     client_frame(picture, &output())
 }
 
-/// The whole of a frame.
-fn whole() -> DamageList {
-    DamageList::new(&[DamageRect::full(&output())]).expect("one rectangle")
+/// Show `picture` as window `id`'s client's newest frame, `changed` of it
+/// changed, answering the region it lies in.
+fn show(c: &mut Compositor, id: WindowId, picture: &Surface, changed: Rect) -> Arc<FrameBytes> {
+    let (frame, region) = frame_of(picture);
+    c.show_client_frame(id, frame, &output(), &Region::from(changed))
+        .expect("shown");
+    region
 }
 
 /// A compositor drawing into a display's own frames, its red window covering
@@ -60,45 +65,20 @@ fn shown_at(display: &MockDisplay, x: u32, y: u32) -> [u8; 4] {
     pixel
 }
 
-/// Window `id`'s content pixel at `(x, y)`.
-fn content_at(c: &Compositor, id: WindowId, x: u32, y: u32) -> Option<crate::color::Pixel> {
-    c.window(id)?.content()?.get(x, y)
+/// Window `id`'s own pixel at `(x, y)`.
+fn content_at(c: &Compositor, id: WindowId, x: u32, y: u32) -> Option<Pixel> {
+    c.window(id)?.content_pixel(x, y)
 }
 
-#[test]
-fn a_promoted_windows_frame_is_laid_straight_onto_the_screen_and_owed_to_its_content() {
-    let (mut c, mut display, id) = promoted();
-    let (frame, _) = frame_of(&opaque(24, 16, CYAN));
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
-    c.present(&mut display).expect("presents");
-    assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
-    assert_eq!(shown_at(&display, 0, 0), [0, 200, 200, 255]);
-    assert_eq!(shown_at(&display, 23, 15), [0, 200, 200, 255]);
-    assert_eq!(
-        content_at(&c, id, 5, 5),
-        Some(RED.premultiply()),
-        "decoded nowhere but the screen"
-    );
-    let tap = whole_tap(&c, false);
-    let picture = captured(&mut c, tap);
-    assert_eq!(
-        content_at(&c, id, 5, 5),
-        Some(CYAN.premultiply()),
-        "settled first"
-    );
-    assert_eq!(
-        display.shown(),
-        software(&picture),
-        "the scene's software composite"
-    );
-}
-
-/// `picture`, a composite of the whole screen, as the display's bytes.
-fn software(picture: &Surface) -> Vec<u8> {
+/// The scene's software composite, as the display's bytes.
+fn software(c: &mut Compositor) -> Vec<u8> {
+    let tap = whole_tap(c, false);
+    let picture = captured(c, tap);
+    assert!(c.disarm_capture());
     let shape = output();
     let mut bytes = vec![0; (shape.stride_bytes * shape.height_px) as usize];
     winframe::encode(
-        picture,
+        &picture,
         &mut bytes,
         &shape,
         DamageRect::full(&shape),
@@ -109,10 +89,28 @@ fn software(picture: &Surface) -> Vec<u8> {
 }
 
 #[test]
-fn what_was_laid_straight_is_composed_from_the_settled_content_once_another_window_shows() {
+fn a_promoted_windows_frame_is_laid_straight_onto_the_screen() {
     let (mut c, mut display, id) = promoted();
-    let (frame, _) = frame_of(&opaque(24, 16, CYAN));
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
+    let whole = c.screen_rect();
+    show(&mut c, id, &opaque(24, 16, CYAN), whole);
+    c.present(&mut display).expect("presents");
+    assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+    assert_eq!(shown_at(&display, 0, 0), [0, 200, 200, 255]);
+    assert_eq!(shown_at(&display, 23, 15), [0, 200, 200, 255]);
+    assert_ne!(
+        c.back_buffer().get(5, 5),
+        Some(CYAN.premultiply()),
+        "composed nowhere"
+    );
+    let composed = software(&mut c);
+    assert_eq!(display.shown(), composed, "the scene's software composite");
+}
+
+#[test]
+fn what_was_laid_straight_is_composed_once_another_window_shows() {
+    let (mut c, mut display, id) = promoted();
+    let whole = c.screen_rect();
+    show(&mut c, id, &opaque(24, 16, CYAN), whole);
     c.present(&mut display).expect("presents");
     let above = c.add_window(Point::new(2, 2), opaque(4, 4, GREEN));
     c.present(&mut display).expect("presents");
@@ -125,96 +123,148 @@ fn what_was_laid_straight_is_composed_from_the_settled_content_once_another_wind
         Some(CYAN.premultiply()),
         "the back buffer composed what the screen showed"
     );
-    assert!(!c.presents_directly(id), "covered in part");
-    let tap = whole_tap(&c, false);
-    let picture = captured(&mut c, tap);
-    assert_eq!(display.shown(), software(&picture));
+    let composed = software(&mut c);
+    assert_eq!(display.shown(), composed);
 }
 
 #[test]
-fn a_frame_short_of_opaque_ends_the_promotion_and_is_composed_from_the_content() {
+fn a_frame_short_of_opaque_ends_the_promotion_and_is_composed() {
     let (mut c, mut display, id) = promoted();
+    let whole = c.screen_rect();
     let mut picture = opaque(24, 16, CYAN);
     picture.fill_rect(10, 6, 2, 2, Color::rgba(0, 0, 0, 0));
-    let (frame, _) = frame_of(&picture);
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
+    show(&mut c, id, &picture, whole);
     c.present(&mut display).expect("presents");
     assert_eq!(c.presentation(), Some(Presentation::Composited));
-    assert_eq!(
-        content_at(&c, id, 10, 6),
-        Some(Color::rgba(0, 0, 0, 0).premultiply())
-    );
     assert_eq!(shown_at(&display, 0, 0), [0, 200, 200, 255]);
     assert_eq!(
         shown_at(&display, 10, 6),
         [0, 0, 255, 255],
         "the desktop beneath shows through"
     );
-    assert!(!c.presents_directly(id));
-    let tap = whole_tap(&c, false);
-    let picture = captured(&mut c, tap);
-    assert_eq!(display.shown(), software(&picture));
+    let composed = software(&mut c);
+    assert_eq!(display.shown(), composed);
+
+    // The next frame is planned knowing it, and promoted again once it is
+    // opaque throughout.
+    show(&mut c, id, &picture, Rect::new(0, 0, 1, 1));
+    c.present(&mut display).expect("presents");
+    assert_eq!(c.presentation(), Some(Presentation::Composited));
+    show(&mut c, id, &opaque(24, 16, CYAN), Rect::new(10, 6, 2, 2));
+    c.present(&mut display).expect("presents");
+    assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+    assert_eq!(shown_at(&display, 10, 6), [0, 200, 200, 255]);
+}
+
+/// A frame is the client's until it is let go: held while it is the window's,
+/// and by nothing once another is shown, the window goes, or its pixels are
+/// released.
+#[test]
+fn a_frame_is_held_until_another_is_shown_or_the_window_lets_it_go() {
+    let (mut c, _display, id) = promoted();
+    let whole = c.screen_rect();
+    let first = show(&mut c, id, &opaque(24, 16, CYAN), whole);
+    assert_eq!(Arc::strong_count(&first), 2, "the window holds it");
+    assert!(c.resize_window_client(id, 20, 16));
+    assert_eq!(
+        content_at(&c, id, 5, 5),
+        Some(CYAN.premultiply()),
+        "a window resized around its client keeps the client's pixels"
+    );
+    let second = show(&mut c, id, &opaque(24, 16, GREEN), Rect::new(3, 3, 1, 1));
+    assert_eq!(Arc::strong_count(&first), 1, "let go for the next");
+    assert_eq!(content_at(&c, id, 5, 5), Some(GREEN.premultiply()));
+    assert!(c.remove(id));
+    assert_eq!(Arc::strong_count(&second), 1, "let go with the window");
+
+    let (mut c, _display, id) = promoted();
+    let held = show(&mut c, id, &opaque(24, 16, CYAN), whole);
+    c.teardown_content();
+    assert_eq!(Arc::strong_count(&held), 1, "let go with its pixels");
+    assert_eq!(content_at(&c, id, 5, 5), None);
 }
 
 #[test]
-fn a_present_is_owed_only_while_its_window_is_shown_alone_at_its_frames_size() {
-    let (mut c, id) = fullscreenable(output());
-    let (frame, _) = frame_of(&opaque(24, 16, CYAN));
-    assert!(
-        !c.owe_window_content(id, &frame, &output(), &whole()),
-        "not yet promoted"
-    );
-    let (mut c, _display, id) = promoted();
-    let short = DisplayMode {
+fn a_frame_not_holding_its_rows_is_refused_and_the_window_keeps_its_pixels() {
+    let (mut c, mut display, id) = promoted();
+    let (frame, region) = frame_of(&opaque(24, 16, CYAN));
+    let taller = DisplayMode {
         height_px: 17,
         ..output()
     };
-    assert!(
-        !c.owe_window_content(id, &frame, &short, &whole()),
-        "a frame shaped past the bytes it holds"
-    );
-    c.arm_capture(whole_tap(&c, false)).expect("armed");
-    assert!(!c.owe_window_content(id, &frame, &output(), &whole()));
-    assert!(c.disarm_capture());
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
-}
-
-#[test]
-fn reshaping_or_closing_the_window_settles_its_content_and_lets_its_frame_go() {
-    let (mut c, _display, id) = promoted();
-    let (frame, region) = frame_of(&opaque(24, 16, CYAN));
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
-    drop(frame);
-    assert_eq!(Rc::strong_count(&region), 2, "the compositor holds it");
-    assert!(c.resize_window_client(id, 20, 16));
-    assert_eq!(Rc::strong_count(&region), 1, "let go with the reshape");
-    assert_eq!(content_at(&c, id, 5, 5), Some(CYAN.premultiply()));
-
-    let (mut c, _display, id) = promoted();
-    let (frame, region) = frame_of(&opaque(24, 16, CYAN));
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
-    drop(frame);
+    let whole = Region::from(c.screen_rect());
     assert_eq!(
-        c.window_picture(id).and_then(|picture| picture.get(5, 5)),
-        Some(CYAN.premultiply()),
-        "a picture is of the settled content"
+        c.show_client_frame(id, frame.clone(), &taller, &whole),
+        Err(Errno::OutOfRange)
     );
-    assert!(c.remove(id));
-    assert_eq!(Rc::strong_count(&region), 1, "let go with the window");
+    assert_eq!(
+        c.show_client_frame(WindowId(999), frame, &output(), &whole),
+        Err(Errno::NotFound)
+    );
+    assert_eq!(Arc::strong_count(&region), 1, "held by nothing");
+    assert_eq!(content_at(&c, id, 5, 5), Some(RED.premultiply()));
+    c.present(&mut display).expect("presents");
+    assert_eq!(shown_at(&display, 5, 5), [255, 0, 0, 255]);
 }
 
+/// A pointer drawn into a frame is gone from the next shown alone without it,
+/// however little of the window its client changed.
 #[test]
-fn a_decoded_present_settles_what_was_owed_before_its_own_damage() {
-    let (mut c, _display, id) = promoted();
-    let (frame, region) = frame_of(&opaque(24, 16, CYAN));
-    assert!(c.owe_window_content(id, &frame, &output(), &whole()));
-    drop(frame);
-    let decoded = c.present_window_content(id, 24, 16, |content, changed| {
-        content.fill_rect(0, 0, 2, 2, GREEN);
-        changed.add(Rect::new(0, 0, 2, 2));
-    });
-    assert!(decoded.is_some());
-    assert_eq!(content_at(&c, id, 0, 0), Some(GREEN.premultiply()));
-    assert_eq!(content_at(&c, id, 5, 5), Some(CYAN.premultiply()));
-    assert_eq!(Rc::strong_count(&region), 1, "nothing is owed of it now");
+fn a_pointer_hidden_as_a_window_is_shown_alone_leaves_nothing_behind() {
+    let (mut c, mut display, id) = promoted();
+    let whole = c.screen_rect();
+    show(&mut c, id, &opaque(24, 16, CYAN), whole);
+    c.set_cursor(crate::tests::solid_cursor(4, GREEN), Point::new(8, 8));
+    c.present(&mut display).expect("presents");
+    assert_eq!(shown_at(&display, 9, 9), [0, 255, 0, 255], "drawn over it");
+    assert_eq!(c.presentation(), Some(Presentation::Composited));
+    c.set_cursor_blank(true);
+    for x in 0..3 {
+        show(&mut c, id, &opaque(24, 16, CYAN), Rect::new(x, 0, 1, 1));
+        c.present(&mut display).expect("presents");
+        assert_eq!(c.presentation(), Some(Presentation::Promoted(id)));
+        assert_eq!(shown_at(&display, 9, 9), [0, 200, 200, 255], "frame {x}");
+    }
+}
+
+/// A thumbnail is of the window as it is shown, whichever way its pixels are
+/// held: resampled from them, its view over them.
+#[test]
+fn a_thumbnail_is_of_the_window_as_it_is_shown() {
+    let magenta = Color::rgb(255, 0, 255);
+    let mut c = crate::tests::new_compositor(output(), RED).expect("compositor");
+    let painted = c.add_window(Point::new(2, 2), opaque(200, 120, magenta));
+    let served = c.add_unpresented_window(Point::new(2, 2), 200, 120);
+    assert!(
+        c.window_thumbnail(served, 40, 24).is_none(),
+        "no pixels yet"
+    );
+    let (frame, _) = client_frame(&opaque(200, 120, magenta), &mode(200, 120));
+    let whole = Region::from(Rect::new(0, 0, 200, 120));
+    c.show_client_frame(served, frame, &mode(200, 120), &whole)
+        .expect("shown");
+    for id in [painted, served] {
+        let scaled = c.window_thumbnail(id, 40, 24).expect("scaled");
+        assert_eq!((scaled.width(), scaled.height()), (40, 24));
+        assert_eq!(scaled.get(20, 12), Some(magenta.premultiply()));
+        let view = WindowView {
+            width_px: 1,
+            height_px: 1,
+            placement: DamageRect {
+                x: 100,
+                y: 0,
+                width_px: 100,
+                height_px: 60,
+            },
+            filter: ViewFilter::Sharp,
+        };
+        c.set_window_view(id, Some(view)).expect("a view");
+        let scaled = c.window_thumbnail(id, 40, 24).expect("scaled");
+        assert_eq!(scaled.get(35, 5), Some(Color::BLACK.premultiply()));
+        for (x, y) in [(5, 5), (35, 20)] {
+            assert_eq!(scaled.get(x, y), Some(magenta.premultiply()));
+        }
+        // A cell with no extent is refused rather than guessed at.
+        assert!(c.window_thumbnail(id, 0, 24).is_none());
+    }
 }

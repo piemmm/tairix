@@ -447,6 +447,7 @@ impl State {
         let job = StageJob {
             program: stage.stage.program,
             uniforms: stage.stage.uniforms,
+            thread: self.runs.thread(),
         };
         let mut given = Vec::with_capacity(numbers.len() * rows);
         for vertices in numbers.chunks(N) {
@@ -969,6 +970,7 @@ impl Shaded<'_> {
         let job = StageJob {
             program: record.fragment.program,
             uniforms: record.fragment.uniforms,
+            thread: state.runs.thread(),
         };
         let mut qpus = Qpus {
             state,

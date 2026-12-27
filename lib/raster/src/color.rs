@@ -632,6 +632,22 @@ pub fn leading_translucent(span: &[Pixel]) -> usize {
     (crate::accel::scan().translucent)(span)
 }
 
+/// [`leading_opaque`] of pixels in memory another process writes, four bytes
+/// each with alpha the last.
+#[must_use]
+#[inline]
+pub fn leading_opaque_quads(quads: &[[u8; 4]]) -> usize {
+    leading_opaque(crate::lent::pixels_of(quads))
+}
+
+/// [`leading_translucent`] of pixels in memory another process writes, as
+/// [`leading_opaque_quads`] reads them.
+#[must_use]
+#[inline]
+pub fn leading_translucent_quads(quads: &[[u8; 4]]) -> usize {
+    leading_translucent(crate::lent::pixels_of(quads))
+}
+
 /// The portable [`leading_opaque`]: the reference every vector candidate is
 /// verified against.
 pub(crate) fn leading_opaque_portable(span: &[Pixel]) -> usize {

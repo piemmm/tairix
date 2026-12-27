@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use tairix_abi::DriverError;
 use tairix_gpu::{
-    Aspects, Device, Features, Format, FormatFeatures, Granularity, MemoryProperties,
+    Aspects, Depth, Device, Features, Format, FormatFeatures, Granularity, MemoryProperties,
     QueueCapabilities, QueueFamily, MAX_BINDING_NUMBER, MAX_FILTER_PRECISION_BITS, MAX_LOD_BIAS,
     MAX_SUBGROUP_SIZE,
 };
@@ -1256,7 +1256,7 @@ fn a_sampler_feature_is_stated_where_the_host_offers_it_and_enabled() {
 #[test]
 fn the_statement_is_a_device_the_seam_takes() {
     let statement = Host::every().narrowed().expect("stated");
-    assert!(Device::hardware(Idle, statement.info, &[1], Arc::new(Still)).is_ok());
+    assert!(Device::hardware(Idle, statement.info, &[Depth::of(1)], Arc::new(Still)).is_ok());
 }
 
 /// Whether `statement` draws: a family that draws, the uses a pass makes,

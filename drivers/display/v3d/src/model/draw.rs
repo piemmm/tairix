@@ -31,6 +31,8 @@ pub struct StageJob {
     pub program: ProgramWord,
     /// The address of its uniform stream.
     pub uniforms: u32,
+    /// The slot its threads run in, which no thread running beside them has.
+    pub thread: u32,
 }
 
 /// A batch of vertices of one instance.
@@ -470,7 +472,7 @@ fn run_one<M: Reach>(
     payload: &[(u8, Lanes)],
     given: Given,
 ) -> Result<Thread, Fault> {
-    let mut thread = machine.thread(coverage, 0, payload);
+    let mut thread = machine.thread(coverage, machine.slot, payload);
     thread.given = given;
     while !thread.done {
         super::run_to_switch(machine, &mut thread)?;
@@ -525,6 +527,7 @@ fn with_program<M: Reach, T>(
         memory,
         threads: program.threads,
         single_segment: program.single_segment,
+        slot: 0,
         steps: match supply.steps {
             0 => MAX_STEPS,
             steps => steps,
@@ -560,6 +563,7 @@ pub fn run_vertex_job<M: Reach>(
     batch: &VertexBatch,
 ) -> Result<Vec<Option<Lanes>>, Fault> {
     let mut machine = Machine::from_memory(memory, job.program, job.uniforms)?;
+    machine.slot = job.thread;
     vertices(&mut machine, batch)
 }
 
@@ -589,6 +593,7 @@ pub fn run_fragment_job<M: Reach>(
     batch: &FragmentBatch,
 ) -> Result<Shaded, Fault> {
     let mut machine = Machine::from_memory(memory, job.program, job.uniforms)?;
+    machine.slot = job.thread;
     fragments(&mut machine, batch)
 }
 

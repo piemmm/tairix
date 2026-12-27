@@ -102,6 +102,7 @@ fn drawing<'a>(
         fragment: Some(admitted(fragment)),
         push: &[],
         given,
+        shares: &[],
         buffers: &[],
         indices: None,
         count: SceneCount::Direct {
@@ -170,6 +171,7 @@ fn the_covering_triangle_paints_its_viewport_by_what_its_fragments_write() {
                 area: draw.scissor,
                 resolves: false,
                 draws: vec![draw],
+                copied: &[],
             }],
         });
         pictures.expect("drawn").colour.swap_remove(0)

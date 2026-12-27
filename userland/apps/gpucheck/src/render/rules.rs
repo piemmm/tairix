@@ -10,7 +10,9 @@ use tairix_gpu::{Blend, BlendFactor, BlendOp, ColourMask, CompareOp, Format, Rec
 use tairix_spirv::Component;
 
 use super::picture::{Picture, Subject};
+use super::programs::{salts, HELD_BY_FRAGMENTS, HELD_BY_VERTICES, MIXES, REACHED, REACHES};
 use super::small::{SIDE, UNMEASURED};
+use super::Instance;
 
 /// The one of `pictures` that is `of` something.
 pub(super) fn found(pictures: &[Picture], of: Subject) -> &Picture {
@@ -359,5 +361,46 @@ pub(super) fn blended(
         left
     } else {
         kept(format, left)
+    }
+}
+
+/// What a crowd of `count` made of `given` comes to.
+fn come_to(given: [u32; 3], count: u32) -> u32 {
+    let held: Vec<u32> = (0..count)
+        .map(|at| {
+            let [a, b, c] = salts(at);
+            let product = given[0]
+                .wrapping_add(a)
+                .wrapping_mul(given[1].wrapping_add(b));
+            product ^ given[2].wrapping_add(c)
+        })
+        .collect();
+    let mut all = given[0];
+    for &value in held.iter().rev() {
+        all = all.wrapping_mul(MIXES[0]).wrapping_add(value);
+    }
+    for &value in &held {
+        all = (all ^ value).wrapping_mul(MIXES[1]);
+    }
+    let mut array: Vec<u32> = held[..REACHED as usize].to_vec();
+    for _ in 0..REACHES {
+        let word = &mut array[(all % REACHED) as usize];
+        all = all.wrapping_mul(MIXES[0]).wrapping_add(*word);
+        *word = all;
+    }
+    all
+}
+
+/// Draw `instances` into `left` by the crowded programs, each by the next of
+/// their fragment stages in turn.
+pub(super) fn crowd_into(left: &mut [[u32; 4]], instances: impl Iterator<Item = Instance>) {
+    for (instance, count) in instances.zip(HELD_BY_FRAGMENTS.into_iter().cycle()) {
+        let Instance { rect, colour, .. } = instance;
+        let given = [colour[0], colour[1], colour[2]].map(number);
+        let vertices = come_to(given, HELD_BY_VERTICES);
+        for (x, y) in covered(SIDE, rect, CENTRE) {
+            let of = [u32::from(x), u32::from(y), vertices];
+            left[index(SIDE, (x, y))] = [come_to(of, count), vertices, given[0], 1];
+        }
     }
 }

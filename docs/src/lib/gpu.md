@@ -552,23 +552,26 @@ swapchain (`tairix_window::swapchain`, `plans/GPU.md` GP6.3) is a window whose
 frames a device draws. It owns the image the renderer draws — the window's
 size, `Bgra8Unorm` or `Rgba8Unorm` after the frames' encoding, a colour
 attachment, sampled, a transfer source and destination, and storage where the
-format takes it — a host-visible staging buffer of one frame, and the window's
-frame region, attached to the device. Its objects are made in the renderer's
-context and charged to its limit.
+format takes it — a host-visible staging buffer with a frame's room for each of
+two, and the window's frame region, attached to the device. Its objects are made
+in the renderer's context and charged to its limit.
 
-- `acquire` hands the image out when a frame may be drawn now: not while one
-  is being filled or waits to be presented, while the window is hidden or its
-  frames released, while the session holds both frames, or while a present
-  waits for room at the window channel — the client sends it with its next
-  drain, so its frame is not filled again behind it. `PresentMode::Fifo`
-  waits too for the last present to finish — the session's
-  `WindowEvent::FramePresented` — so one frame is on its way to the screen and
-  every one is shown; `PresentMode::Mailbox` does not, and the newest frame
-  wins. A window the desktop lays straight from its frame draws one frame a
-  desktop frame either way, the frame on screen being read until the next is
-  shown.
+- `acquire` hands the image out when a frame may be drawn now, and again as
+  soon as that frame's copy is queued, the next being drawn after it on the same
+  queue: so a device has the next to draw while the last is copied, filled and
+  shown. `PresentMode::Fifo` keeps two under way so — one on its way to the
+  screen and one drawn behind it — and presents each once the last has been
+  shown, the session's `WindowEvent::FramePresented`: every one is shown.
+  `PresentMode::Mailbox` keeps one, for the least latency, and the newest frame
+  wins. None is handed out while the window is hidden or its frames released, or
+  while the session may read the frame it would be filled into: the answer to
+  the last present hands over the first, and a second is taken ahead of it only
+  once the newest presented is on screen, when the session reads no other. A
+  present waiting for room at the window channel is not yet answered — the
+  client sends it with its next drain — so its frame is not filled again behind
+  it.
 - `present` copies the rows the frame lacks — the damage, and what changed
-  while the other frame was shown — from the image into the staging buffer, on
+  while other frames were shown — from the image into the staging buffer, on
   the renderer's queue after the work queued before it, within the device's
   longest job time.
 - The application's worker (`tairix_rt::work::Worker`), which owns the
@@ -579,12 +582,13 @@ context and charged to its limit.
   on the loop, and a machine that grants no worker makes each fill where it is
   asked: `present` then presents the frame itself and answers that it did,
   nothing being left to wake the loop.
-- A fill that fails leaves every frame to be drawn whole, the next into the
-  frame it was filling, since the session may still hold the other; `release`
-  lets the frames go when the session released its side, `reattach` and
-  `resize` make them anew — refused before the session is told while the
-  worker holds as many jobs as it has room for — and a fill of frames since
-  replaced is presented by nobody.
+- A fill that fails takes the frame drawn behind it with it and leaves every
+  frame to be drawn whole, the next into the frame it was filling, since the
+  session may still read another; `release` lets the frames go when the session
+  released its side, awaiting nothing more of any, `reattach` and `resize` make
+  them anew — refused before the session is told while the worker holds as many
+  jobs as it has room for — and a fill of frames since replaced is presented by
+  nobody.
 - `idle` says every present made has been finished: none is being filled,
   waits to go, or awaits its fate.
 
@@ -619,41 +623,65 @@ hardware backend is its driver's own.
 ## A driver's device
 
 A driver implements `Hardware` for its own device and makes a `Device` of it
-with `Device::hardware`, stating its `DeviceInfo`, each queue family's engine
-depth and the clock its deadlines are read from, and is refused in its own
-terms: `DriverError::Unsupported` for a description no context could be served
-by, `OutOfMemory` where the model cannot be held. The model checks, charges,
-files and orders everything; the backend makes a context's form on the device
-— told the bytes the context may hold, and answering the bytes of memory the
-device keeps for it besides, which are charged to the context as its own state
-is — and memory in a context, answering the bytes of the device's memory it
-took past those asked for, which are charged as those are; it reads and writes
-host-visible memory, and runs each ready job. The charges for what the device
-keeps are handed to the backend as an `Upkeep`, a context's through `keep` and
-a memory's through `pay`, and the backend holds each until its device has let
-that memory go, or `owe`s it where the device lets it go only as the context
-ends. A pipeline is made with a `Keep`, whose `charge` charges its context and
-the device's working heap for the device memory it keeps before that memory is
-made, the pipeline holding the `Upkeep` it answers. `run` is handed a `Job` —
-its context, its queue and its commands, every range proved
-within the memories they name, reached in order or by index (`Commands::get`)
-by a backend running a job a piece at a time — and answers it with
-`Job::finish`, run to its end or lost. `Job::answer` answers it the same way
-before the device has stopped it, the memory its commands reach held until the
-job is dropped; only the first answer counts. A job dropped unanswered loses
-its context as a fault, so none goes unaccounted. `run` is called without the
-model's lock and never waits; what the backend makes it may wait on its device
-for.
+with `Device::hardware`, stating its `DeviceInfo`, how many jobs each queue
+family's engine is handed at once (`Depth`: whichever contexts' they are, or all
+one context's, on a device that reaches one context's memory at a time, and then
+only while no other's comes first), and the clock its deadlines are read from,
+and is refused in its own terms: `DriverError::Unsupported` for a description no
+context could be served by, `OutOfMemory` where the model cannot be held. The
+model checks, charges, files and orders everything; the backend makes a
+context's form on the device — told the bytes the context may hold, and
+answering the bytes of memory the device keeps for it besides, which are charged
+to the context as its own state is — and memory in a context, answering the
+bytes of the device's memory it took past those asked for, which are charged as
+those are; it reads and writes host-visible memory, and runs each ready job. The
+charges for what the device keeps are handed to the backend as an `Upkeep`, a
+context's through `keep` and a memory's through `pay`, and the backend holds
+each until its device has let that memory go, or `owe`s it where the device lets
+it go only as the context ends. A pipeline is made with a `Keep`, whose `charge`
+charges its context and the device's working heap for the device memory it keeps
+before that memory is made, the pipeline holding the `Upkeep` it answers. `run`
+is handed a `Job` — its context, its queue and its commands, every range proved
+within the memories they name, reached in order or by index (`Commands::get`) by
+a backend running a job a piece at a time — and answers it with `Job::finish`,
+run to its end or lost. `Job::answer` answers it the same way before the device
+has stopped it, the memory its commands reach held until the job is dropped;
+only the first answer counts. A job dropped unanswered loses its context as a
+fault, so none goes unaccounted. `run` is called without the model's lock and
+never waits; what the backend makes it may wait on its device for. A queue's
+next job is handed over only once `run` has returned for the one before it, or
+that one is answered, whichever threads carry them, so a backend is given each
+queue's work in the order it was submitted.
+
+A command sees all that those before it wrote, so a backend running two at once
+must know that neither would show. For a pass's vertices, shaded while an
+earlier pass is still being drawn, `Commands::shades_beside` answers it for the
+draws of each: whether shading them writes nothing, and nothing they are shaded
+from — their records, indices, vertex buffers and what the vertex stage's
+bindings reach — is anything drawing the others writes, to an attachment, a
+resolve or a binding a stage stores in. It looks at no more than a bound the
+draws it is asked of set, and answers no past it, so asking costs less than
+waiting would. Commands between the two are the backend's to have ended.
 
 What running a job makes beyond its commands and what the device keeps for the
 context already, `run_bytes` states, charged as the job is submitted. Memory a
-device goes on keeping for the context past the job — a tile renderer's, say —
-it pays for with `Job::keep`: out of that charge as far as it goes, then of
-the context's limit and the working heap, the `Upkeep` answered joined to what
-it holds already (`Upkeep::absorb`) and given back in part as it lets some go
-(`Upkeep::release`). It cuts what it keeps only within `Job::alone`, which
-runs where the context has no other work queued or running, since such work
-was charged against what was kept as it was submitted.
+device is to go on keeping for the context past the job — a tile renderer's, say
+— it asks for with `Job::keep` before it makes it: out of that charge as far as
+it goes, then of the context's limit and the working heap; or, where that charge
+was not for it, with `Job::keep_beyond`, of the limit and the heap first. The
+`Reserved` it is answered pays for the memory once that is made
+(`Reserved::pay`), to be joined to what the device holds already
+(`Upkeep::absorb`) and given back in part as it lets some go
+(`Upkeep::release`). Let go unpaid, as where the memory was not to be had, each
+part of it goes back where it was taken from. What it can do without it asks
+with `Job::spare`, of the limit and the heap alone. That refuses the context's
+program nothing afterwards: where the program comes to need the room,
+`Upkeep::over` says so and the device lets the memory go. What a submission is
+charged past, it cuts only within `Job::alone`, which runs where the context has
+no other work queued or running, since such work was charged against what was
+kept as it was submitted. What is cut is paid for from then on as what can be
+done without (`Upkeep::spare`), so its room is the program's at once and it goes
+as any of that does.
 
 No hardware device times its own work, so the model watches each engine's
 first job: one past its deadline is answered as overran, its context lost,

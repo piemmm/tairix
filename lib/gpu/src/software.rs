@@ -22,7 +22,7 @@ use crate::fair::{Fair, FairGuard};
 use crate::format::Format;
 use crate::image::{BufferViewDesc, ImageDesc, ImageViewDesc};
 use crate::info::{
-    DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap, MemoryProperties,
+    Depth, DeviceInfo, Features, FormatTable, Granularity, Limits, MemoryHeap, MemoryProperties,
     MemoryType, QueueCapabilities, QueueFamily,
 };
 use crate::memory::{Charge, Upkeep};
@@ -203,7 +203,7 @@ pub(crate) fn software_shared(
     let mut pool = dispatch::Workspaces::new()?;
     pool.set_width(runner.width());
     // The one worker runs a job of any engine at a time.
-    let engines = info.engines(1);
+    let engines = info.engines(Depth::of(1));
     let model = Model::new(info, &engines, pool)?;
     let wake = crate::shared(Wake::new())?;
     let shared = crate::shared(Shared {

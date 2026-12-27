@@ -23,13 +23,13 @@ answered by the interrupts that end it.
 
 ## Binding
 
-The pinned firmware tree leaves the V3D's node disabled; the image's
-`tairix-gpu` overlay enables it ([boot
-configuration](../platform/aarch64.md)). `devmgr` loads the driver's signed
-bundle, `/System/Drivers/display_gpu/v3d/Run`, against the node's `compatible`
-(`tairix_partids::bcm2711::V3D_COMPATIBLE`, the identity the platform's
-discovery and the kernel's unit name too) once the firmware's clocks serve,
-with the capabilities `REQUIRED_CAPABILITIES` names — `CAP_SANDBOX_SPAWN`
+The pinned firmware tree leaves the V3D's node disabled and links it to its own
+clock alone; the image's `tairix-gpu` overlay enables it and links it to the
+core clock too ([boot configuration](../platform/aarch64.md)). `devmgr` loads
+the driver's signed bundle, `/System/Drivers/display_gpu/v3d/Run`, against the
+node's `compatible` (`tairix_partids::bcm2711::V3D_COMPATIBLE`, the identity the
+platform's discovery and the kernel's unit name too) once the firmware's clocks
+serve, with the capabilities `REQUIRED_CAPABILITIES` names — `CAP_SANDBOX_SPAWN`
 among them, for its [compile workers](#the-compile-sandbox). Of the node's
 grants it takes:
 
@@ -39,7 +39,8 @@ grants it takes:
 - its `Dma` grant, whose domain holds no memory and from which every context
   is made — the port grants it only where the V3D's bus passes the MMU's
   physical addresses through unchanged;
-- the `Clock` link to the firmware's V3D clock.
+- its `Clock` links: the first to the firmware's V3D clock, and a second, where
+  the node has one, to the core clock its way to memory runs at.
 
 A node lacking one ends the driver (`NoResources`), and an interrupt that
 cannot be bound ends it at bring-up, each with its reason. The GPU then comes
@@ -98,31 +99,40 @@ A context is a DMA context of its own (`dma_context_create`), so no context's
 job reaches another's memory: the GPU reaches only what the context current
 maps. It asks to reach three blocks of the largest carve within what its limit
 leaves past its arena and programs, or of their two blocks together where that
-is larger (`backend::kept_bytes`): each carve takes a naturally aligned power
-of two above the block holding address 0, so two of the three are whole and
-the largest allocation the limit allows always has one beside them. The
-kernel's domain reaches all the table that reach needs holds, which is at
-least as far, so the driver states only what it needs. The table is not taken
-from the limit first, as the reach shapes it: near a power of two the block
-may be one too large. It never passes the GPU's 32-bit addresses. The table
-the kernel holds for it, the arena carved into it (`transfer::ARENA_BYTES`,
-176 KiB) and the driver's own programs — the [texel
-moves](#copies-and-clears-of-images) and the draw that averages samples
-(`own::OwnPrograms`, about 41 KiB) — are answered as the bytes the device
-keeps for the context, which `lib/gpu` charges to the context's limit: a limit
-short of the arena and the programs is refused before the kernel makes
-anything, and one short of all three before either is carved. What its passes
-need is made as they first need it and kept with it
+is larger (`backend::kept_bytes`): each carve takes a naturally aligned power of
+two above the block holding address 0, so two of the three are whole and the
+largest allocation the limit allows always has one beside them. The kernel's
+domain reaches all the table that reach needs holds, which is at least as far,
+so the driver states only what it needs. The table is not taken from the limit
+first, as the reach shapes it: near a power of two the block may be one too
+large. It never passes the GPU's 32-bit addresses. The table the kernel holds
+for it, the arena carved into it (`transfer::ARENA_BYTES`, 176 KiB) and the
+driver's own programs — the [texel moves](#copies-and-clears-of-images) and the
+draw that averages samples (`own::OwnPrograms`, about 41 KiB) — are answered as
+the bytes the device keeps for the context, which `lib/gpu` charges to the
+context's limit: a limit short of the arena and the programs is refused before
+the kernel makes anything, and one short of all three before either is carved.
+What its passes need is made as they first need it and kept with it
 ([below](#the-memory-of-a-pass)). Memory is carved into the context's domain
 (`shm_create_dma`), each carve's CPU view a region of the driver's process; a
 carve takes whole pages, and the rest of its last page is charged with it.
-Memory or a pipeline let go is given back by the engine only while the GPU
-runs nothing — no job, and none a refused reset may have left running: the
-kernel confirms a carve gone from the domain current only once the GPU falls
-idle, and stops the traffic of one still busy, which would stop a job
-mid-flight ([DMA translation](../security/iommu.md#a-unit-inside-its-master)).
-Its charge stays until then, and room for each is had as it is made, so
+Memory or a pipeline let go in the context whose domain is current is given back
+by the engine only while the GPU runs nothing — nothing of a job on it, nor any
+a refused reset may have left running: the kernel confirms a carve gone from
+that domain only once the GPU falls idle, and stops the traffic of one still
+busy, which would stop a job mid-flight ([DMA
+translation](../security/iommu.md#a-unit-inside-its-master)). Any other domain
+is in none of the GPU's caches, so what is let go there is given back whatever
+runs. Its charge stays until then, and room for each is had as it is made, so
 letting go never allocates.
+
+No program holds another up without end by how much it asks. A step of the
+engine (`Engine::step`) begins one job at most and gives back one thing of each
+kind — what was let go, a context gone, what one can do without — each context's
+in turn, and the next looks at the GPU before it does the same again. A job
+waits for what its own context had let go as it came to be the next on an idle
+GPU, and a frame of its refused memory for what any had let go by then; those
+behind it wait with it, and what comes meanwhile waits its turn.
 
 A context gone is retired by the engine: if its domain is current the caches
 are cleaned and the `Dma` grant's domain made current in its place, then its
@@ -227,6 +237,18 @@ four-sample image moves as the one of twice its sides it is laid out as, each
 pixel's samples a square of two texels. A pass's clear of part of a target is
 a move of that part.
 
+A region copied out of a 2D image into a buffer is a frame for each of its
+layers instead where tiles hold it whole (`copies`, `plans/GPU.md` GP9.15): a
+frame of no draws, each of its tiles loaded from the image as it is tiled and
+stored to the buffer in rows, its texels as the unsigned integers of their size,
+which the tile buffer keeps bit for bit. Tiles hold a region whole where it
+starts at a supertile's corner — it may end anywhere, as the frame ends there
+too — and its format is all its texel holds, so not a stencil beside a depth;
+its rows must lie as near as a store states, below 2<sup>20</sup> bytes, and its
+frame's first row at an address. The frame lies in the memory the context keeps
+for its passes, so it runs [beside](#the-engine) what comes after it. Every
+other region is a move, in the order the copy names them.
+
 The 45 moves are compiled as the driver starts, through one sandbox worker,
 with the draw that averages a pass's samples (`own::OwnPrograms`), and
 admitted as any program is; a driver whose own programs do not compile does
@@ -287,9 +309,9 @@ through a kilobyte of the writer's own at a time, since the GPU's memory is
 mapped uncached. A draw states only what differs from the one before it. Each
 stream is written for its draw, so a pipeline drawn by many passes at once holds
 nothing of any. An indirect draw's records are read by the CPU as the pass is
-written, once every job before it is cleaned, each its own vertex and coordinate
-streams; one of more vertices than the V3D draws at once loses its context
-(`Loss::Fault`).
+written, once whatever wrote them has ended and been cleaned, each its own
+vertex and coordinate streams; one of more vertices than the V3D draws at once
+loses its context (`Loss::Fault`).
 
 A program fetches its own attributes, through the TMU as a buffer's words are,
 from the element its lane names, held to the last its buffer holds whole: one
@@ -314,26 +336,72 @@ the colour drawn over them is dropped by it too.
 
 ### The memory of a pass
 
-A context keeps two carves for its passes (`kept::Kept`): one the GPU only
-reads, for a frame's data and lists, and one the binner writes every tile's
-list and state in. A submission is charged what its passes need past what is
-kept (`Hardware::run_bytes`), so one past the context's limit is refused
-before anything runs, and the engine takes what it makes out of that charge
-(`Job::keep`). Each grows to its need rounded up to a quarter of the largest
-power of two within it, so a need growing a little at a time is met few times,
-and is cut once 128 passes together have needed at most a quarter of it, and
-then only while no other job of the context is charged against it
-(`Job::alone`). What a binner was given past its room is its pass's own until
-the next, which finds it in one with the rest as far as four times what passes
-have needed: the binner asks before it is wholly out, so its own report of
-what it left (`PTB_BPCS`), not what it was given, says what it took.
+A context keeps its passes' memory in pools of blocks (`kept::Kept`), each block
+a carve: what frames are written in and what their index lists are, both of
+which the GPU only reads, and what the binner writes every tile's list and state
+in. A frame takes a block of the first and of the last as it is written
+(`Kept::place`), more of the last each time its binner runs out of room
+(`Kept::more`), and one for index lists where records run past their buffers
+(`kept::Lists`). Each is its own until it is rendered and free after: a block is
+taken again once every frame in hand is a later one than the last to have it,
+the free one nearest what is wanted first. Where none will do one is made, its
+need rounded up to a quarter of the largest power of two within it, so a need
+growing a little at a time is met few times. A block more than four times what
+is wanted will not do while one nearer can be made, so it is there for the next
+frame as large.
 
-The index lists made for records running past their buffers (`kept::Lists`)
-are their pass's own until the next. They lie in blocks no smaller than those
-before them together, so a pass of many has few, each charged as it is made;
-one the context's limit or the machine refuses loses the context for memory.
-Once the watchdog loses a job, its pass is written and its lists are copied no
-further.
+What the most one frame has taken comes to is *assured*: it is charged to the
+context as memory its work needs. A submission is charged what its largest
+frame's own blocks need past that (`Hardware::run_bytes`), so one past the
+context's limit is refused before anything runs, and the engine takes what it
+makes of them out of that charge (`Job::keep`), which has back what is not made
+after all. What a frame's index lists and its binner ask past its own blocks no
+submission was charged for, so it is of the limit first (`Job::keep_beyond`),
+and lists are assured only the frames in hand that have them
+(`Pool::unpromise`). Everything held beyond what is assured only lets frames lie
+beside each other. It is charged as memory the context can do without
+(`Job::spare`), which refuses its program nothing.
+
+A frame refused memory waits while any before it is in hand, and is written once
+the oldest of them is rendered; a refused block that a frame could wait for or
+do without is not asked for again until the next look back. With none before it,
+what can go makes way for it and it is tried again (`Engine::make_way`): first
+what its context keeps, what that is assured past what the job needs and a
+binner in hand has been given, where no other job waits on it, what programs
+have let go and the contexts gone; then, each time the kernel refuses it again,
+what one more of the other contexts can do without. Only then does its context
+lose its work for memory. A binner refused it waits in the same way. Once its
+frame is the oldest in hand, those written behind it are taken out of hand
+(`Lane::recall`), so what they had serves it, and are written again after; and
+then the same makes way for it, but for what lies in its own context's domain,
+which the GPU reaches. So what a context draws one frame at a time it draws with
+others beside, whatever its limit or the machine's memory, but for the few pages
+that blocks of other sizes waste, and but that a binner the kernel has no more
+for cannot have what the frames behind it took that the GPU only reads.
+
+A context's blocks are given back only while the GPU runs nothing of its. Those
+past what is assured go then once the context's limit has come to need the room,
+the GPU to rest or memory to be short. The machine is short of it from the
+pressure band a runtime's caches all go at (`Platform::scarce`), of which the
+engine is woken, and none is made for as long. A context the kernel has refused
+memory, for a frame or for its program (`Own::carve`), gives back its own, and
+makes none again until its frames are next looked back over; what others can do
+without goes only for a frame or a binner that would lose its context else. A
+frame that finds any of its context's to go waits for those in hand first.
+
+Each 128 frames are looked back over as the last of them is written
+(`Kept::wrote`), all it takes among what is seen. A block none of them took
+goes, which that frame waits for those in hand for. What is assured is cut to
+what they needed where that is a quarter of it or less, but only while no other
+job of the context is charged against it (`Job::alone`), and to no less than the
+frames of the job that runs may need yet. What is cut is held from then on as
+what the context can do without.
+
+A binner is given as much again as all it has been given, or as near that as
+there is memory for, so it asks few times. An index list lies in the last block
+taken for its frame's, or in one as large as all those before it, so a pass of
+many has few. Once the watchdog loses a job, its pass is written and its lists
+are copied no further.
 
 ## Image layouts
 
@@ -405,98 +473,135 @@ whether a store moves every sample or averages them.
 
 ## The engine
 
-One thread alone drives the GPU (`engine::Engine`, run by `rt::drive`). It
-parks on a wait set (`rt::Watch`), made before the device is served, holding a
-nudge that `run`, a context's loss and a context's drop send, and the GPU's
-interrupt while its windows are mapped — the kernel unmasks a watched line
-before each wait, and a GPU whose windows went back for a reset that failed
-clears nothing it raises — and steps on each wake. An engine that can wait no
-more ends the driver (`ServeFailed`), since without it every job would only
-wait out its deadline. It runs one job at a time — `lib/gpu` hands one at a
-time, so a job's deadline starts about when the GPU does — first making its
-context's domain current, then each frame's binning job and rendering job,
-each started by writing its list's end address, and each compute job, started
-by writing its configuration's first word last; each is answered by its
-interrupt.
+One thread alone drives the GPU (`engine::Engine`, run by `rt::drive`). It parks
+on a wait set (`rt::Watch`), made before the device is served, holding a nudge
+that `run`, a context's loss or drop, memory or a pipeline let go and a refusal
+of memory send, the machine's memory-pressure notice, and the GPU's interrupt
+while its windows are mapped — the kernel unmasks a watched line before each
+wait, and a GPU whose windows went back for a reset that failed clears nothing
+it raises — and steps on each wake. An engine that can wait no more ends the
+driver (`ServeFailed`), since without it every job would only wait out its
+deadline. It makes a context's domain current, then puts each frame on the
+binner and then the renderer, each started by writing its list's end address,
+and each compute job on the dispatcher, started by writing its configuration's
+first word last; each is answered by its interrupt.
 
-- **Caches.** The V3D's caches sit ahead of its MMU, indexed by device
-  address. Every job begins with the L2T and every slice cache invalidated, so
-  none reads what another job or context left. What a compute job or a draw's
-  programs wrote through the TMU is written back — the TMU's write combiner,
-  then the L2T's dirty lines — before anything runs after it, the rendering of
-  the frame a coordinate stage was binned for included, or its job is
-  answered, so the next invalidation drops none of it; and a context is
-  switched away from only once the same is done, so nothing it dirtied lands
-  through another's table. Each clean is bounded by 100 ms
-  (`engine::CLEAN_BUDGET_NS`).
+- **Side by side** (`engine::lane`, `plans/GPU.md` GP9.11). The binner and the
+  renderer are queues of their own, so a frame is written and binned while
+  those before it are drawn, and the renderer has its next as it ends one. Up
+  to three jobs of the one context current are in hand at once
+  (`engine::MAX_JOBS`, which `lib/gpu` hands over: `Depth::of_one_context`)
+  and up to eight frames of theirs, their memory bounding them first. A frame
+  is begun early only where nothing its vertices are shaded from — its
+  records, indices, attributes and what its vertex stages' bindings reach — is
+  written by any frame in hand: `lib/gpu` judges it (`Commands::shades_beside`).
+  What its fragments read is no bar, as frames are rendered in turn. The frame
+  of a [picture copied out](#copies-and-clears-of-images) is one of these: it
+  shades nothing itself, and what is read from the buffer it lands in waits for
+  it. Everything else — a transfer's frame, which lies in the context's one
+  arena, and a compute job, which may read anything — runs with nothing beside
+  it. A job is answered as its own last frame is rendered, whatever is in hand
+  behind it.
+- **While it writes.** The one thread writes the lists and answers the GPU, and
+  a frame of 1,800 draws takes it milliseconds, so it looks at the GPU every
+  eight records (`engine::ATTEND_EVERY`), and at each kibibyte of an index list
+  it copies, which takes as long: a queue that ends meanwhile is given its next
+  work then, not once the frame is written. A client copying into or out of the
+  same memory holds it a piece at a time, each caller in turn
+  (`carved::Carved`), so the engine never waits for a client's whole copy.
+- **Caches.** The V3D's caches sit ahead of its MMU, indexed by device address.
+  The L2T is flushed and every slice cache dropped before every start, once for
+  what starts together, so nothing reads what another job or context left. A
+  flush writes every dirty line back before it
+  drops it, but for what the TMU's write combiner still holds, so one queue
+  starts while another's programs write and nothing of theirs is lost. What a
+  compute job or a draw's programs wrote through the TMU is cleaned back — the
+  combiner first, then the L2T's dirty lines — once the work that wrote it has
+  ended, before a frame is rendered, before the CPU reads or writes for the
+  next, and before its job is answered; and a context is switched away from only
+  once the same is done, so nothing it dirtied lands through another's table.
+  Each clean is bounded by 100 ms (`engine::CLEAN_BUDGET_NS`).
 - **Ordering.** The lists, an update's staged bytes and a dispatch's or draw's
   streams reach memory before the doorbell (`dma_wmb`), and what a frame
   stored or a compute job wrote is read only after its answer and its clean
   (`dma_rmb`).
 - **The binner's memory.** A pass's binning starts with every tile's first
-  block and whatever more its context keeps; each time it asks for more it is
-  given a block as large as all it has, charged to its job as it is made
-  ([above](#the-memory-of-a-pass)). A transfer's frame bins nothing, so never
+  block; each time it asks for more it is given a block of what its context
+  keeps, or one made, or waits for one
+  ([above](#the-memory-of-a-pass)): it asks once, and stands still until it is
+  given some. A transfer's frame bins nothing, so never
   asks: it is given the arena's overflow pool once, and a second ask is a
   fault. What a binner was given is taken back before every binning starts, so
   none writes into another frame's.
 - **Loss and reset.** A job past its deadline is answered by `lib/gpu`'s
   watchdog; the engine then resets the GPU, which stops it, before the job and
-  the memory it holds go, and answers the context's queued jobs lost. A job
-  lost between its frames goes with no reset, as the GPU then runs nothing. An
-  interrupt the running job does not ask for, a register that cannot be
-  reached, a switch the kernel refuses twice, or a list that cannot be written
-  loses the job's context as a fault, the GPU reset wherever it may still be
-  running it; one raised while no job runs is cleared, so the line cannot
-  storm. A switch the kernel refuses with the GPU's traffic stopped, or
-  overtaken, resets the GPU and is made once more; one it cannot record loses
-  the job's context as out of memory, the GPU untouched, and one to a domain
-  it has let go with the GPU's grant loses it as a fault, nothing reset. A
-  switch away from a context gone that the kernel will not make resets the
-  GPU, which leaves no domain current. A cache that will not clean resets the
-  GPU before the switch. A binner asking for memory its context's limit or the
-  machine refuses waits on it, so the GPU is reset and the context lost as out
-  of memory (`ResetCause::Starved`). A job the GPU may still be running when
-  it fails is answered at once, so the jobs behind it are not held to its
-  deadline, but it and the memory it reaches are kept until a reset has
-  stopped the GPU. A reset the kernel refuses leaves the GPU as it was, its
-  domain current: each later job asks for the reset again and is answered lost
-  while it is refused — never answered done unrun.
-- **The hang report.** Before a reset stops work the GPU runs, the engine
-  records what its status registers read (`hang::PROBES`) and then what its
-  activity counters counted of that work (`hang::COUNTERS`), each field null
-  where its read was refused, ahead of the reset's own record. The registers
-  are the hub's AXI configuration and interrupts, the core's interrupts and
-  L2T control, each control list executor thread's state and next address, the
-  binner's pool, the memory protection unit's state, configuration and refused
-  address, the CSD's state, its running job's configuration and the workgroup
-  it hands out next, and the front end's debug and error state. The counters
-  are pointed at their sources at each settle and zeroed as each frame or
-  compute job starts, so they count that work alone: the cycles, the CSD's
-  active cycles, the QPUs' idle, shading, valid-instruction and TMU-wait
-  cycles, the instruction and uniform caches, the TMU, the L2T's TMU traffic
-  and memory traffic, the core's memory reads and writes, and the executor's
-  binning and rendering cycles. `wrapped` holds a bit for each count, in that
-  order, that passed 32 bits, as a cycle count does within a deadline. On the
-  4.2 `l2t_tmu_write_misses` advances by cycles, not misses: thousands for one
+  the memory it holds go, and answers the context's other jobs lost, in hand and
+  queued. A frame that cannot be written loses its context only once what is in
+  hand has ended, with no reset. What the running context lets go wants an idle
+  GPU, so while any waits nothing begins beside what runs, and what was let go
+  by the time that ends goes before its next job; any other's goes, and a
+  context gone ends, whatever runs. An interrupt nothing in hand asks for, a
+  register that cannot be reached, a switch the kernel refuses twice, or a list
+  that cannot be written loses the job's context as a fault, the GPU reset
+  wherever it may still be running it; one raised while no job runs is cleared,
+  so the line cannot storm. A switch the kernel refuses with the GPU's traffic
+  stopped, or overtaken, resets the GPU and is made once more; one it cannot
+  record loses the job's context as out of memory, the GPU untouched, and one to
+  a domain it has let go with the GPU's grant loses it as a fault, nothing
+  reset. A switch away from a context gone that the kernel will not make resets
+  the GPU, which leaves no domain current. A cache that will not clean resets
+  the GPU before the switch. A binner refused memory once its frame is the
+  oldest in hand and nothing is left to make way would stand still for good, so
+  the GPU is reset and the context lost as out of memory
+  (`ResetCause::Starved`). Any job the GPU may still be running when it fails is
+  answered at once, so the jobs behind it are not held to its deadline, but it
+  and the memory it reaches are kept until a reset has stopped the GPU. A reset
+  the kernel refuses leaves the GPU as it was, its domain current: each later
+  job asks for the reset again and is answered lost while it is refused — never
+  answered done unrun.
+- **The hang report.** Before a reset stops work the GPU has in hand, the engine
+  records which queues ran (`engine::Phase`, null between two pieces) and what
+  the GPU's status registers read (`hang::PROBES`), and then what its activity
+  counters counted of that work (`hang::COUNTERS`), each field null where its
+  read was refused, ahead of the reset's own record. The registers are the hub's
+  AXI configuration and interrupts, the core's interrupts and L2T control, each
+  control list executor thread's state and next address, the binner's pool, the
+  memory protection unit's state, configuration and refused address, the CSD's
+  state, its running job's configuration and the workgroup it hands out next,
+  and the front end's debug and error state. The counters are pointed at their
+  sources at each settle and zeroed as work starts on a GPU that rests, so they
+  count what has run without a pause since: the cycles, the CSD's active cycles,
+  the QPUs' idle, shading, valid-instruction and TMU-wait cycles, the
+  instruction and uniform caches, the TMU, the L2T's TMU traffic and memory
+  traffic, the core's memory reads and writes, and the executor's binning and
+  rendering cycles. `wrapped` holds a bit for each count, in that order, that
+  passed 32 bits, as a cycle count does within a deadline. On the 4.2
+  `l2t_tmu_write_misses` advances by cycles, not misses: thousands for one
   write, and every cycle of a write that never lands.
 
 Each reset, failed reset, deferred end, clock refusal and hang report is
-recorded through `lib/log`, as is the GPU being served (events 24950–24956,
+recorded through `lib/log`, as are the GPU being served and the rates its clocks
+run at while it works, first and whenever they change (events 24950–24957,
 listed in the crate's README). A domain the kernel refuses to end until a
 reset is kept and asked again after the next one; one it has let go with the
 GPU's grant is asked no more.
 
-## The clock
+## The clocks
 
-The GPU's clock is held at its most (`ClockClient::floor` at the rate the link
-describes as its most, asked at the first raise and at each one after until
-the clock says) when a job starts with the clock at rest, and released once
-the GPU has idled 1 s (`engine::REST_AFTER_NS`), longer than any display's
-frame interval, so work arriving at a frame's cadence never waits on a raise.
-The engine's wait is bounded by that moment. A clock that will not say its
-rate or change is recorded and leaves the GPU running at the rate it has; the
-GPU runs at any rate, so neither the jobs nor the reset wait on it.
+The GPU's own clock and the core clock are each held at their most
+(`ClockClient::floor` at the rate the link describes as its most, asked at the
+first raise and at each one after until the clock says) when a job starts with
+the clocks at rest, and released once the GPU has idled 1 s
+(`engine::REST_AFTER_NS`), longer than any display's frame interval, so work
+arriving at a frame's cadence never waits on a raise. Both run at 500 MHz on a
+Pi 4 as it ships. The display engine's driver keeps the core clock at what the
+screen takes, 200 MHz at 1080p, and the clock's controller runs it at the
+highest any holder asks, so an idle desktop's power is as it was. What contexts
+keep only for frames to lie beside each other goes from that moment on, one
+context's a step, so a job that comes meanwhile begins before the rest has gone,
+which then stays. A clock that will not say its rate or change is recorded and
+leaves the GPU running at the rate it has; the GPU runs at any rate, so neither
+the jobs nor the reset wait on it.
 
 ## The QPU instruction set
 
@@ -937,8 +1042,9 @@ are, and a test sets what a register reads as the GPU's own state
 (`Model::await_nudge`) while the GPU has neither work nor an answer for it.
 
 It holds the driver to the rules the hardware and the kernel set, recording a
-`Breach` rather than hanging: the caches invalidated before every job and
-cleaned before a switch away; every packet in its place, everything a draw reads
+`Breach` rather than hanging: the caches flushed before a start since memory was
+last written, by the CPU or by work whose answer was taken, and cleaned before a
+switch away; every packet in its place, everything a draw reads
 stated for it, no index read past its buffer, and what the executor fetches past
 a list reached; a rendering list only over the frame its binning wrote; the
 binner given the tile memory its frame needs and holding no overflow pool an
@@ -949,12 +1055,21 @@ or blended against while it holds what a tile before left there, and none left
 past its clamp's range by a blend of its own; no early depth hiding what the
 tests would pass; a compute job configured as the driver configures one; no job
 queued over one its queue has not yet run; no access outside the current
-domain's carves; no store to memory the GPU only reads; no L2T dropped while it
+domain's carves; no store to memory the GPU only reads; no L2T cleared while it
 holds what the TMU wrote and no such memory reached before it is cleaned; no
 register touched while the GPU is held; no domain ended while current or holding
 memory; no carve of the current domain let go while the GPU runs; and no job
 started without a domain current or the clock asked to work. A program the QPU
 model faults on is a breach too.
+
+Work may be beside other work only where neither writes a line the other
+reaches (`gpu_model::beside`). The model records the lines every piece of work
+reads and writes, and those the CPU does while any is in hand: given to the GPU
+and its answer not yet taken by the driver, so perhaps running, whether or not
+the model has run it. Two that meet are a breach whichever ran first, so one
+order finds what another would have got wrong. A flush leaves dirty the last
+256 bytes the TMU wrote, as a Pi 4's combiner does. The lanes sent to their
+context's discard region use nothing they read there, so it alone is anyone's.
 
 Where a Pi 4 may run fragments before the tests their draw asks for first, it
 always does: once a program of a frame has written depths itself, whatever the
@@ -962,12 +1077,15 @@ frame draws after it, in that tile and every later one, is tested only when its
 program has run.
 
 Its `Knobs` make it misbehave as a healthy GPU never does: a job that never
-ends, a binner asking for memory it does not take, carves, switches and resets
-refused, a cache that never cleans, a clock that will not change and a core
+ends, a binner asking for memory it does not take or its lists taking more than
+they need, a machine short of memory, carves, switches and resets refused, a
+cache that never cleans, a clock that will not change and a core
 stating no QPUs; one, `late`, runs a healthy GPU's jobs in their own time, a
 binning's resumption with its pool among them, each reading memory and raising
-its interrupt only once delivered. Its reading of the 4.2 is Mesa's and the
-GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
+its interrupt only once delivered, of whichever queues a test picks; and one,
+`order`, runs one queue at a time in an order drawn from a seed, as it is
+delivered and now and then as the driver looks at it. Its reading of the 4.2 is
+Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
 
 ## Verification
 
@@ -1153,22 +1271,25 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   images and samplers, to the fetches they read; and faults on each lookup
   Mesa's reading does not describe, a state misplacing its levels, and a
   program overfilling the TMU's queues or leaving a lookup unissued.
-- Copies and clears of images run as texel moves on the GPU model and land as
-  on the software device, each image read back whole: every format the V3D
-  makes filled, uploaded at offsets off a line through padded rows, cleared
-  and copied into another of its size; every tiling, in full chains of 2D
-  layers, 1D layers and 3D slices of a texel of each size, taking random
-  uploads, clears and copies within it over twenty seeds; 2D layers and 3D
-  slices copied between them, and 1D rows between two formats; depth and
-  stencil moved a plane at a time, the V3D's own texels holding the other
-  plane as it was; and an 8-bit image filled and read back through buffers
-  ending mid-word, reached to its last byte alone. A region whose rows lie
-  past a texel buffer's state moves in pieces that find each texel once, each
-  state within a texel buffer's texels from an aligned base, and an area a
-  pass clears is one move over every sample of its pixels. Every move compiles
-  through one worker onto lines of its own, and a context's reach keeps a
-  block of its largest allocation whole beside its arena and the driver's own
-  programs. The device's statement is held format by format.
+- Copies and clears of images run as texel moves and as frames on the GPU model
+  and land as on the software device, each image read back whole and every byte
+  of a buffer copied into compared: every format the V3D makes filled, uploaded
+  at offsets off a line through padded rows, cleared and copied into another of
+  its size; every tiling, in full chains of 2D layers, 1D layers and 3D slices
+  of a texel of each size, taking random uploads, clears, copies within it and
+  copies out over twenty seeds; 2D layers and 3D slices copied between them, and
+  1D rows between two formats; depth and stencil moved a plane at a time, the
+  V3D's own texels holding the other plane as it was; and an 8-bit image filled
+  and read back through buffers ending mid-word, reached to its last byte alone.
+  A region whose rows lie past a texel buffer's state moves in pieces that find
+  each texel once, each state within a texel buffer's texels from an aligned
+  base, and an area a pass clears is one move over every sample of its pixels. A
+  copy out is a frame for each layer of the regions tiles hold whole and compute
+  jobs for the rest, whichever it names first, each loaded from where the image
+  holds it and stored where the buffer lays it. Every move compiles through one
+  worker onto lines of its own, and a context's reach keeps a block of its
+  largest allocation whole beside its arena and the driver's own programs. The
+  device's statement is held format by format.
 
 ### Jobs
 
@@ -1184,22 +1305,24 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   cleared, loaded, averaged and stored, the room its lists are given; a copy's
   frame bins nothing and loads and stores each tile, and a fill's stores tiles
   its first tile cleared to its word.
-- Against the model, an update, a fill and copies of sizes a frame, a row and
-  a run of frames cut land every byte where the software device's would and
+- Against the model, an update, a fill and copies of sizes a frame, a row and a
+  run of frames cut land every byte where the software device's would and
   nowhere else; contexts take turns, cleaned between; a context gone has its
   domain ended, never while current; the binner's pool is given once and a
-  second ask is a fault; a hung job's lost context resets the GPU before the
-  job goes and the next runs; a switch refused with the GPU stopped resets it
-  and is made again, one the kernel cannot record or one to a domain let go
-  resets nothing, and one away from a context gone that the kernel will not
-  make resets the GPU; a stuck cache resets it before a switch; a refused
-  reset fails jobs until one answers, and a job the held GPU never ran is
-  never answered done; memory let go while a job runs, or while a refused
-  reset may leave one running, is given back once the GPU runs nothing, and
-  charged until then; the clock works from a job and rests once the GPU idles,
-  and one that will not change leaves the GPU running. Each runs with no
-  `Breach` recorded, and the model records a carve of the current domain let
-  go while the GPU runs.
+  second ask is a fault; a hung job's lost context resets the GPU before the job
+  goes and the next runs; a switch refused with the GPU stopped resets it and is
+  made again, one the kernel cannot record or one to a domain let go resets
+  nothing, and one away from a context gone that the kernel will not make resets
+  the GPU; a stuck cache resets it before a switch; a refused reset fails jobs
+  until one answers, and a job the held GPU never ran is never answered done;
+  memory let go while a job runs, or while a refused reset may leave one
+  running, is given back once the GPU runs nothing, and charged until then;
+  however much one program lets go or queues, another's work begins and what
+  another lets go goes meanwhile, and a job waits for no more than its context
+  had let go before it was the next; the clock works from a job and rests once
+  the GPU idles, and one that will not change leaves the GPU running. Each runs
+  with no `Breach` recorded, and the model records a carve of the current domain
+  let go while the GPU runs.
 - `tests/fuzz_transfer.rs` runs the model beside the software device, giving
   both the same contexts, memory and work: copies, fills and updates sized
   about where frames are cut, fitting their buffers or drawn within, at and
@@ -1234,8 +1357,9 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   context's limit cannot hold is refused before anything is carved. Each runs
   with no `Breach` recorded, and the model's rules each record theirs: a
   compute job configured otherwise or queued over one not yet run, a store to
-  read-only memory, an L2T dropped holding the TMU's writes, and those writes
-  reached before a clean.
+  read-only memory, an L2T cleared holding the TMU's writes, those writes
+  reached before a clean, and work reaching what other work in hand, or the CPU
+  beside it, writes.
 
 ### Drawing
 
@@ -1271,15 +1395,39 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   past the end.
 - A pass's memory is charged as it is submitted, made larger where one needs
   more, cut once enough have needed far less but never under work charged
-  against it, and given back with its context. A binner past its first memory
-  is given more, which the next pass starts with, and one asking for what it
-  does not take leaves its context a few times what its passes need and no
-  more. A pass's index lists, however many, take a few blocks charged with it
-  and gone by the next, and one refused loses its context with no reset. A
-  pass its context's limit does not leave room for is refused as it is
-  submitted; one the kernel refuses its memory, or a record making more than
-  the V3D draws at once, loses its own context with no reset; and a binner
-  starved as it runs loses its own with one.
+  against it, and given back with its context; a context the machine has room
+  for one frame of draws in that. A binner past its first memory is given more,
+  which the next to ask takes again, and one asking for what it does not take
+  leaves its context a few times what its passes need and no more. A pass's
+  index lists, however many, take a few blocks, taken again by the next and
+  given back once none has been made for long, and one refused loses its context
+  with no reset. However frames are placed, binned, rendered and taken back,
+  their program taking memory of its own and the machine short of it now and
+  then, no block is of two in hand nor let go under one, everything held is paid
+  for and nothing else is, no more is assured than one frame has had, and a
+  frame alone is refused only what there is no memory for with everything else
+  gone. What a context draws one frame at a time it draws with others beside, at
+  any limit and any memory of the machine's; a job's largest frame has what it
+  was charged for it whatever those before it take; what a binner has been given
+  stays assured it as memory makes way; others give up what they can do without
+  one at a time, as much as it takes, and only where the kernel refuses what is
+  asked; and what one context lets go or can do without goes while another's
+  jobs run beside each other. A pass its context's limit does not leave room for
+  is refused as it is submitted; one the kernel refuses its memory, or a record
+  making more than the V3D draws at once, loses its own context with no reset;
+  and a binner starved as it runs loses its own with one.
+- Scenes queued together, their passes placing vertices by what earlier ones
+  stored, by buffers of their own, or painting from either, leave the software
+  device's pictures in whatever order the GPU's queues run, frames binned beside
+  others' rendering among them. A frame waits for the one before it only where
+  its vertices are read from what that stores, a picture's copy out among them;
+  a compute job runs alone; a job is answered as its own last frame ends; no
+  more jobs or frames are in hand than the engine and their memory hold; none
+  begins beside another while memory of its context waits to be given back,
+  beside another context's, or behind one that is to lose its context; a frame
+  that cannot be written lets those before it end, and a reset loses every job
+  in hand; and what ends while a frame is written waits for a few of its
+  records, however many it has.
 - A pass's draws share a frame but where one tested first and one whose program
   writes its depth would, in either order; only the first of its frames clears,
   and only the last averages. A program of any setting writes the tile, and one
@@ -1300,17 +1448,20 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   topology, counted, indexed and restarted, based, instanced or read from
   records, attributes and indices reaching past their buffers; fragments counted
   in a buffer, tested first or not; depths laid by no fragment stage, beside
-  targets or none; through any viewport, scissor, cull, depth,
-  stencil, blend, mask and coverage state. Scenes of whole colours, from below
-  nought to past one, blend targets of every format past their range and over
-  again, an eleven-bit float's given none below nought. Both leave the same
-  bytes, but for a channel a code apart where a colour is interpolated and
-  another where it is averaged, and for the sign of a nought in halves; the
-  engine records nothing and the model no `Breach`; and a sweep reaches every
-  topology, a record running past its indices, the early depth buffer, a frame
-  resolved past its tiles, a blend the fragment stage makes, the binner's asking
-  for memory, depths laid alone beside a colour and over depths a program wrote,
-  a stage tested first over either, and fragments run before they are tested.
+  targets or none; through any viewport, scissor, cull, depth, stencil, blend,
+  mask and coverage state. Scenes of whole colours, from below nought to past
+  one, blend targets of every format past their range and over again, an
+  eleven-bit float's given none below nought. Both leave the same bytes, but for
+  a channel a code apart where a colour is interpolated and another where it is
+  averaged, and for the sign of a nought in halves. Scenes are queued one after
+  another or several at once, draws moved by what earlier passes counted among
+  them, on a GPU answering at once, late, or in an order of its own; the engine
+  records nothing and the model no `Breach`; and a sweep reaches every topology,
+  a record running past its indices, the early depth buffer, a frame resolved
+  past its tiles, a blend the fragment stage makes, the binner's asking for
+  memory, depths laid alone beside a colour and over depths a program wrote, a
+  stage tested first over either, fragments run before they are tested, a frame
+  binned beside another's rendering and a draw moved by an earlier's counts.
 - `tests/fuzz_qpu_admit.rs` splices into compiled programs of every stage what
   one showing another context's would do with what a register holds — take it
   from the lane beside, rotate, spread or elect it across the batch, store it
@@ -1356,14 +1507,16 @@ GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   stages and into every wide target (GP9.9); and what a batch's lanes compute
   together: which of them have multisample flags in each stage, how far and
   which way a rotation moves them and what an operation beside it reads, what
-  `r5rep` spreads, and the first lane of a flag (GP9.10). QEMU has no V3D, so
-  the Pi run is the driver's acceptance (`plans/GPU.md` MG4).
+  `r5rep` spreads, and the first lane of a flag (GP9.10); and passes queued back
+  to back, vertices placed by what the pass before stored and stages that spill
+  beside each other among them (GP9.11). QEMU has no V3D, so the Pi run is the
+  driver's acceptance (`plans/GPU.md` MG4).
 
 The crate carries no `unsafe`. Its engine and backend share their work under
-`lib/rt`'s lock, and a context's loss is a flag the engine reads on the wake
-the nudge after its store sends through the kernel's wait set: no ordering of
-the driver's own for the loom oracle to check. The `unsafe` its dependencies
-hold — `lib/abi`, `lib/inline`, `lib/collections`, `lib/sync`, `lib/util`,
-`lib/drvrt` and `lib/rt` — is interpreted by each one's own miri enrolment,
-and `lib/dma-barrier`'s barriers are the silicon's instructions, compiled out
-on the host.
+`lib/rt`'s lock, and a context's loss, as a refusal of memory, is a flag the
+engine reads on the wake the nudge after its store sends through the kernel's
+wait set: no ordering of the driver's own for the loom oracle to check. The
+`unsafe` its dependencies hold — `lib/abi`, `lib/inline`, `lib/collections`,
+`lib/sync`, `lib/util`, `lib/drvrt` and `lib/rt` — is interpreted by each one's
+own miri enrolment, and `lib/dma-barrier`'s barriers are the silicon's
+instructions, compiled out on the host.

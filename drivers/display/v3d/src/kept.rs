@@ -1,43 +1,59 @@
-//! The memory a context keeps for its passes (`plans/GPU.md` GP9.8 decisions
-//! 4, 13 and 14): what a frame's lists and its draws' streams and records are
-//! written in, which the GPU only reads, and what the binner writes every
-//! tile's list and state in. Both are kept from one pass to the next, made
-//! again larger where one needs more, and smaller once many passes have
-//! needed far less. A binner asks for more before it is wholly out of what it
-//! was given, so what it is then given is kept only as far as passes have
-//! needed it. The index lists made for a pass go with it.
+//! The memory a context keeps for its passes (`plans/GPU.md` GP9.8 decision 13,
+//! GP9.11 decision 3): what a frame's lists and its draws' streams and records are
+//! written in, which the GPU only reads, and what the binner writes every tile's
+//! list and state in. A frame takes a block of each, and more as index lists are
+//! made for it and as its binner runs out of room, all its own until it is
+//! rendered ([`pool`]).
 //!
-//! A submission is charged what its passes need past what is kept, under the
-//! device's lock, and the engine takes what it makes out of that charge. What
-//! is kept is only ever cut where no other job of the context's is charged
-//! against it.
+//! A submission is charged what the largest frame of its passes needs of the first
+//! two past what is assured to one, under the device's lock, and the engine takes
+//! what it makes of them out of that charge. What is assured is only ever cut where
+//! no other job of the context's is charged against it, and to no less than its own
+//! frames need. Nothing is let go while the GPU runs the context's work: what its
+//! limit or the machine needs back, and what frames enough have not needed, goes
+//! once those in hand are rendered.
 
-use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
-use tairix_gpu::{Job, Loss, Upkeep};
+use tairix_gpu::{Job, Loss};
 use tairix_rt::sync::{Mutex, MutexGuard};
 
-use crate::backend::V3d;
+use crate::backend::{needs_of, V3d};
+use crate::cl::shader::DEFAULT_ATTRIBUTE_BYTES;
 use crate::cl::WRITER_BYTES;
 use crate::frame::CHUNK_BYTES;
+use crate::info::LINE_BYTES;
+use crate::own::OwnPrograms;
+use crate::pass::Attend;
 use crate::platform::{Carve, Platform};
+use pool::{pages, rounded, Ask, Pool, PAGE};
 
-const PAGE: u64 = PAGE_SIZE as u64;
+pub(crate) use pool::Taker;
 
-/// The passes a context runs between two looks at whether it keeps too much.
-pub(crate) const PASSES_LOOKED_BACK: u32 = 128;
+mod pool;
 
-/// How many times what the passes looked back at needed a context may keep.
-const KEPT_TIMES_NEEDED: u64 = 4;
+/// The frames a context runs between two looks at whether it keeps too much.
+pub(crate) const FRAMES_LOOKED_BACK: u32 = 128;
 
 /// The boundary each index list starts on: the widest index's.
 const LIST_ALIGNMENT: usize = 4;
 
-/// The bytes of each kind of memory a pass needs, or a context keeps.
+/// The zeros each block the GPU only reads starts with, which no frame writes:
+/// what an attribute past its buffer reads, and what one lacks of its channels.
+const ZEROS_BYTES: usize = (DEFAULT_ATTRIBUTE_BYTES as usize).next_multiple_of(LINE_BYTES as usize);
+
+/// The noughts an index list is given at a time, which take no longer than what
+/// it holds takes to read, [`WRITER_BYTES`] at a time.
+const NOUGHTS_BYTES: usize = 64 << 10;
+
+/// How many of a frame's records either takes as long as: a Pi 4 reads memory
+/// the GPU shares at some tens of megabytes a second.
+const RECORDS_A_PIECE: u32 = 8;
+
+/// The bytes of each kind of memory a frame needs, or is assured.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Needs {
     /// What the GPU only reads.
@@ -60,60 +76,79 @@ impl Needs {
         self.each(other, u64::max)
     }
 
+    /// Each kind [`rounded`].
+    fn rounded(self) -> Self {
+        Self {
+            read: rounded(self.read),
+            tile: rounded(self.tile),
+        }
+    }
+
     /// Both kinds together.
     const fn total(self) -> u64 {
         self.read.saturating_add(self.tile)
     }
+
+    /// What the blocks a frame of these needs takes hold: its own, past the zeros
+    /// what is read starts with.
+    fn in_blocks(self) -> Self {
+        if self == Self::default() {
+            return self;
+        }
+        Self {
+            read: self.read.saturating_add(ZEROS_BYTES as u64),
+            ..self
+        }
+    }
 }
 
-/// `bytes` rounded up to a quarter of the largest power of two within them,
-/// and to whole pages: a need growing a little at a time is met few times.
-fn rounded(bytes: u64) -> u64 {
-    let quarter = (1u64 << bytes.max(1).ilog2()) / 4;
-    bytes
-        .checked_next_multiple_of(quarter.max(PAGE))
-        .unwrap_or(u64::MAX)
+/// The bytes of each kind assured to a context's frame, as its submissions are
+/// charged past them. They carry no ordering: they are raised at any time, which
+/// a submission reading them late is only charged more for, and cut under the
+/// device's lock, which every submission reads them under.
+#[derive(Default)]
+struct Assured {
+    read: AtomicU64,
+    tile: AtomicU64,
 }
 
-/// What is kept of a kind of memory once `need` of it is met beside `kept`.
-fn met(kept: u64, need: u64) -> u64 {
-    if need <= kept {
-        kept
-    } else {
-        rounded(need)
+impl Assured {
+    fn get(&self) -> Needs {
+        Needs {
+            read: self.read.load(Ordering::Relaxed),
+            tile: self.tile.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set(&self, assured: Needs) {
+        self.read.store(assured.read, Ordering::Relaxed);
+        self.tile.store(assured.tile, Ordering::Relaxed);
     }
 }
 
 /// What a context keeps for its passes.
 pub(crate) struct Kept<P: Platform> {
-    /// The bytes of each kind, as submissions are charged past them. They
-    /// carry no ordering: they are raised at any time, which a submission
-    /// reading them late is only charged more for, and cut under the device's
-    /// lock, which every submission reads them under.
-    read: AtomicU64,
-    tile: AtomicU64,
-    held: Mutex<Carved<P>>,
+    assured: Assured,
+    /// Whether the kernel has refused the context memory since what it can do
+    /// without last went for it, and since anything last made way for it.
+    refused: AtomicBool,
+    refused_again: AtomicBool,
+    read: Mutex<ReadOnly<P>>,
+    /// What the binner writes: apart, as it asks for more while a frame is
+    /// written.
+    tiles: Mutex<Pool<P>>,
 }
 
-/// The memory itself, which the engine alone looks at.
-struct Carved<P: Platform> {
-    read: Option<P::Carve>,
-    tile: Option<P::Carve>,
-    /// What the pass last binned asked for past `tile`: its own, until the
-    /// next is fitted.
-    more: Vec<P::Carve>,
-    /// The blocks its index lists lie in, as long its own, and the bytes of
-    /// the last of them taken.
-    lists: Vec<P::Carve>,
-    listed: usize,
-    /// The bytes of lists the binner has been given room for by the pass it
-    /// bins.
-    given: u64,
-    upkeep: Upkeep,
-    /// The passes run since the last look back, and the most one of them
-    /// needed.
-    passes: u32,
-    needed: Needs,
+/// What the GPU only reads.
+struct ReadOnly<P: Platform> {
+    /// What frames are written in.
+    parts: Pool<P>,
+    /// What their index lists are.
+    lists: Pool<P>,
+    /// The frames written since the last look back, and the number of the first:
+    /// the last that one looked at.
+    written: u32,
+    looked: u64,
 }
 
 /// Where a frame's tiles are binned into, by device address.
@@ -126,9 +161,30 @@ pub(crate) struct TileMemory {
     pub(crate) state: u32,
 }
 
-/// The memory kept for its context's passes, fitted to one of them, which
-/// nothing else reaches until this is let go.
-pub(crate) struct Fitted<'k, P: Platform>(MutexGuard<'k, Carved<P>>);
+impl TileMemory {
+    /// All of `block`, whose tiles' state takes `state_bytes`: past their lists,
+    /// which the list executor fetches past.
+    fn of<C: Carve>(block: &C, state_bytes: u32) -> Option<Self> {
+        let bytes = u32::try_from(block.len()).ok()?.checked_sub(state_bytes)?;
+        let list_bytes = bytes / CHUNK_BYTES * CHUNK_BYTES;
+        let lists = block.address();
+        Some(Self {
+            lists,
+            list_bytes,
+            state: lists.checked_add(list_bytes)?,
+        })
+    }
+}
+
+/// The memory a frame is written in, which nothing else reaches until this is
+/// let go.
+pub(crate) struct Fitted<'k, P: Platform> {
+    read: MutexGuard<'k, ReadOnly<P>>,
+    /// The block the frame's part of what is read lies in.
+    at: usize,
+    part: Range<usize>,
+    tiles: TileMemory,
+}
 
 /// A list of indices to be made: the bytes `held` of `memory`, then zeros, of
 /// `size` bytes in all.
@@ -138,331 +194,345 @@ pub(crate) struct IndexList<'c, C> {
     pub(crate) size: u32,
 }
 
-/// Where the pass being written has its index lists made.
+/// The memory the GPU only reads, a frame's part of it, and what makes the
+/// frame's index lists.
+pub(crate) type ReadPart<'f, P> = (&'f <P as Platform>::Carve, Range<usize>, Lists<'f, P>);
+
+/// What makes the index lists of the frame being written.
 pub(crate) struct Lists<'f, P: Platform> {
-    platform: &'f P,
-    domain: &'f P::Domain,
-    job: &'f Job<V3d<P>>,
-    blocks: &'f mut Vec<P::Carve>,
-    taken: &'f mut usize,
-    upkeep: &'f mut Upkeep,
-}
-
-/// The bytes of `carves` together.
-fn bytes_of<C: Carve>(carves: &[C]) -> u64 {
-    let bytes = carves.iter().map(|carve| carve.len() as u64);
-    bytes.fold(0, u64::saturating_add)
-}
-
-/// Make `len` bytes of `domain`'s among `held`, `upkeep` paying for them out of
-/// `job`'s charge or its context's limit.
-///
-/// # Errors
-///
-/// [`Loss::OutOfMemory`] where they cannot be charged or made.
-fn add<P: Platform>(
-    (platform, domain): (&P, &P::Domain),
-    job: &Job<V3d<P>>,
-    (held, upkeep): (&mut Vec<P::Carve>, &mut Upkeep),
-    (len, access): (usize, DmaAccess),
-) -> Result<(), Loss> {
-    let starved = Loss::OutOfMemory;
-    held.try_reserve(1).map_err(|_| starved)?;
-    let charged = job.keep(len as u64).map_err(|_| starved)?;
-    let carve = platform.carve(domain, len, access).map_err(|_| starved)?;
-    upkeep.absorb(charged).map_err(|_| starved)?;
-    held.push(carve);
-    Ok(())
-}
-
-impl<P: Platform> Carved<P> {
-    /// The bytes of `kept` and of what the pass last run had made past it.
-    fn with_more(&self, kept: Needs) -> Needs {
-        Needs {
-            read: kept.read.saturating_add(bytes_of(&self.lists)),
-            tile: kept.tile.saturating_add(bytes_of(&self.more)),
-        }
-    }
-
-    /// What to keep of `all` the pass last binned was given, `kept` of it kept
-    /// already: every byte of it, so that a pass like that one asks for no
-    /// more, but as far as passes have needed it alone.
-    fn worth(&self, kept: Needs, all: Needs) -> Needs {
-        let most = rounded(self.needed.tile).saturating_mul(KEPT_TIMES_NEEDED);
-        Needs {
-            tile: all.tile.min(most).max(kept.tile),
-            ..kept
-        }
-    }
+    to: &'f Taker<'f, P>,
+    blocks: &'f mut Pool<P>,
+    /// The block the last lies in, and the bytes of it taken.
+    open: Option<(usize, usize)>,
+    /// The bytes of every block taken for them.
+    taken: u64,
 }
 
 impl<P: Platform> Default for Kept<P> {
     fn default() -> Self {
         Self {
-            read: AtomicU64::new(0),
-            tile: AtomicU64::new(0),
-            held: Mutex::new(Carved {
-                read: None,
-                tile: None,
-                more: Vec::new(),
-                lists: Vec::new(),
-                listed: 0,
-                given: 0,
-                upkeep: Upkeep::default(),
-                passes: 0,
-                needed: Needs::default(),
+            assured: Assured::default(),
+            refused: AtomicBool::new(false),
+            refused_again: AtomicBool::new(false),
+            read: Mutex::new(ReadOnly {
+                parts: Pool::new(DmaAccess::Read, true),
+                lists: Pool::new(DmaAccess::Read, false),
+                written: 0,
+                looked: 0,
             }),
+            tiles: Mutex::new(Pool::new(DmaAccess::ReadWrite, true)),
         }
+    }
+}
+
+impl<P: Platform> ReadOnly<P> {
+    /// Whether the next frame written is looked back from.
+    const fn late(&self) -> bool {
+        self.written >= FRAMES_LOOKED_BACK
+    }
+
+    /// Whether anything of it or `tiles` goes for the next frame written, once none
+    /// is in hand: what the context's limit needs the room of, or all it can do
+    /// without where memory is `short`, and what frames enough have not needed.
+    fn yields(&self, tiles: &Pool<P>, short: bool) -> bool {
+        let goes = |pool: &Pool<P>| {
+            let unused = self.late() && pool.unused(self.looked);
+            unused || pool.yields(short)
+        };
+        goes(&self.parts) || goes(&self.lists) || goes(tiles)
     }
 }
 
 impl<P: Platform> Kept<P> {
-    fn kept(&self) -> Needs {
-        Needs {
-            read: self.read.load(Ordering::Relaxed),
-            tile: self.tile.load(Ordering::Relaxed),
-        }
-    }
-
-    fn keep(&self, kept: Needs) {
-        self.read.store(kept.read, Ordering::Relaxed);
-        self.tile.store(kept.tile, Ordering::Relaxed);
-    }
-
-    /// The bytes meeting `needs` makes past what is kept.
+    /// The bytes meeting a frame of `needs` makes past what is assured.
     pub(crate) fn growth(&self, needs: Needs) -> u64 {
-        let kept = self.kept();
-        kept.each(needs, |kept, need| met(kept, need) - kept)
-            .total()
+        let past = |need, assured| {
+            if need <= assured {
+                0
+            } else {
+                rounded(need) - assured
+            }
+        };
+        needs.in_blocks().each(self.assured.get(), past).total()
     }
 
-    /// The memory fitted to a pass of `job` needing `needs`, made in `domain`
-    /// where it is not kept, while the GPU runs nothing. The last pass's index
-    /// lists go, and what more its binner asked for, made one with what is kept
-    /// as far as that is worth keeping.
+    /// Memory for the frame `to` of `needs`, its tiles' state taking `state_bytes`
+    /// of it. Where it is refused, [`Self::leave`] has what was taken for it free.
     ///
     /// # Errors
     ///
-    /// [`Loss::OutOfMemory`] where it cannot be charged or made.
-    pub(crate) fn fit(
+    /// [`Loss::OutOfMemory`] where there is none for it: with others in hand,
+    /// until the oldest of them is rendered.
+    pub(crate) fn place(
         &self,
-        (platform, domain): (&P, &P::Domain),
-        job: &Job<V3d<P>>,
-        needs: Needs,
+        to: &Taker<'_, P>,
+        (needs, state_bytes): (Needs, u32),
     ) -> Result<Fitted<'_, P>, Loss> {
-        let mut held = self.held.lock();
-        let kept = self.kept();
-        let paid = held.with_more(kept);
-        let mut wanted = held.worth(kept, paid).each(needs, met);
-        held.passes += 1;
-        held.needed = held.needed.most(needs);
-        if held.passes >= PASSES_LOOKED_BACK {
-            let cut = wanted.each(held.needed, |kept, needed| {
-                let enough = rounded(needed);
-                if enough <= kept / KEPT_TIMES_NEEDED {
-                    enough
-                } else {
-                    kept
-                }
-            });
-            held.passes = 0;
-            held.needed = Needs::default();
-            // What grows is kept only once it is made.
-            if cut != wanted && job.alone(|| self.keep(kept.each(cut, u64::min))) {
-                wanted = cut;
+        let refused = Loss::OutOfMemory;
+        if to.first() {
+            self.ease(to.shared.platform.scarce());
+        }
+        let mut read = self.read.lock();
+        let mut tiles = self.tiles.lock();
+        read.lists.unpromise(to.oldest);
+        if !to.first() {
+            let short = self.refused.load(Ordering::Relaxed) || to.shared.platform.scarce();
+            if read.yields(&tiles, short) {
+                return Err(refused);
             }
         }
-        let growth = paid.each(wanted, |paid, wanted| wanted.saturating_sub(paid));
-        if growth.total() > 0 {
-            let charged = job
-                .keep(growth.total())
-                .and_then(|charged| held.upkeep.absorb(charged));
-            charged.map_err(|_| Loss::OutOfMemory)?;
-        }
-        let carve = |bytes: u64, access| {
-            usize::try_from(bytes)
-                .ok()
-                .and_then(|bytes| platform.carve(domain, bytes, access).ok())
-        };
-        let differs = |carve: &Option<P::Carve>, wanted: u64| {
-            carve.as_ref().map_or(0, |carve| carve.len() as u64) != wanted
-        };
-        // What was kept goes before what replaces it is made, so the machine
-        // never holds both.
-        held.more.clear();
-        held.lists.clear();
-        if differs(&held.read, wanted.read) {
-            held.read = None;
-            held.read = carve(wanted.read, DmaAccess::Read);
-        }
-        if differs(&held.tile, wanted.tile) {
-            held.tile = None;
-            held.tile = carve(wanted.tile, DmaAccess::ReadWrite);
-        }
-        let made = Needs {
-            read: held.read.as_ref().map_or(0, |_| wanted.read),
-            tile: held.tile.as_ref().map_or(0, |_| wanted.tile),
-        };
-        self.keep(made);
-        let paid = paid.each(growth, |paid, grown| paid + grown);
-        held.upkeep.release(paid.total() - made.total());
-        if made != wanted {
-            return Err(Loss::OutOfMemory);
-        }
-        Ok(Fitted(held))
+        let blocks = needs.in_blocks();
+        let tile = tiles.take(to, Ask::charged(blocks.tile));
+        let part = tile.and_then(|_| read.parts.take(to, Ask::charged(blocks.read)));
+        self.assured.set(Needs {
+            read: read.parts.assured(),
+            tile: tiles.assured(),
+        });
+        let (tile, at) = tile.zip(part).ok_or(refused)?;
+        let end = usize::try_from(blocks.read).map_err(|_| refused)?;
+        let tile = tiles.carve(tile);
+        let tiles = tile.and_then(|block| TileMemory::of(block, state_bytes));
+        Ok(Fitted {
+            read,
+            at,
+            part: ZEROS_BYTES..end,
+            tiles: tiles.ok_or(Loss::Fault)?,
+        })
     }
 
-    /// Room for more of the lists of the pass of `job` being binned: a block
-    /// of `domain`'s as large as all it has been given, by its device address
-    /// and bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`Loss::OutOfMemory`] where it cannot be charged or made.
-    pub(crate) fn more(
+    /// Note the frame `to` written, everything it takes but what its binner may ask
+    /// for taken. Once enough have been since this last looked back over them it
+    /// does: the blocks none took go, and what is assured past what they needed, and
+    /// what `to`'s job may need yet, is from then on what the context can do without.
+    pub(crate) fn wrote(&self, to: &Taker<'_, P>) {
+        let mut read = self.read.lock();
+        if !read.late() {
+            read.written += 1;
+            return;
+        }
+        let mut tiles = self.tiles.lock();
+        let ReadOnly {
+            parts,
+            lists,
+            written,
+            looked,
+        } = &mut *read;
+        if to.first() {
+            for pool in [&mut *parts, &mut *lists, &mut *tiles] {
+                pool.drop_unused(*looked);
+            }
+        }
+        let wasteful = |pool: &Pool<P>| pool.worth(0) < pool.assured();
+        if wasteful(parts) || wasteful(&tiles) {
+            let needs = assured_of(to.job, &to.shared.programs);
+            let worth = Needs {
+                read: parts.worth(needs.read),
+                tile: tiles.worth(needs.tile),
+            };
+            self.assure_only(to.job, (parts, &mut tiles), worth);
+        }
+        for pool in [parts, lists, &mut *tiles] {
+            pool.look_from(to.number);
+        }
+        (*written, *looked) = (1, to.number);
+    }
+
+    /// Have what is assured past `needs` of each kind be what the context can do
+    /// without, where no job of its but `job` is charged against it.
+    fn assure_only(
         &self,
-        (platform, domain): (&P, &P::Domain),
         job: &Job<V3d<P>>,
-    ) -> Result<(u32, u32), Loss> {
-        let starved = Loss::OutOfMemory;
-        let mut held = self.held.lock();
-        let Carved {
-            more,
-            given,
-            upkeep,
-            ..
-        } = &mut *held;
-        let bytes = (*given).max(CHUNK_BYTES.into());
-        // The list executor fetches past the last list it runs.
-        let whole = bytes.checked_add(PAGE).ok_or(starved)?;
-        let len = usize::try_from(whole).map_err(|_| starved)?;
-        let room = u32::try_from(bytes).map_err(|_| starved)?;
-        let access = DmaAccess::ReadWrite;
-        add((platform, domain), job, (more, upkeep), (len, access))?;
-        *given += bytes;
-        let at = more.last().ok_or(starved)?.address();
-        Ok((at, room))
+        (parts, tiles): (&mut Pool<P>, &mut Pool<P>),
+        needs: Needs,
+    ) {
+        job.alone(|| {
+            parts.cut(needs.read);
+            tiles.cut(needs.tile);
+            self.assured.set(Needs {
+                read: parts.assured(),
+                tile: tiles.assured(),
+            });
+        });
     }
 
-    /// The pass being binned left the binner `left` bytes of the room it was
-    /// given.
-    pub(crate) fn binned(&self, left: u32) {
-        let mut held = self.held.lock();
-        let given = held.with_more(self.kept());
-        let taken = given.tile.saturating_sub(left.into());
-        held.needed.tile = held.needed.tile.max(taken);
+    /// Have what is assured make way for memory refused a frame of `job`, but for what
+    /// its frames need, `programs` averaging their samples, and what the binner of any
+    /// one in hand, from `oldest` on, has been given: the program could else take that
+    /// room, and the binner be refused beside what it has.
+    pub(crate) fn cut(&self, job: &Job<V3d<P>>, programs: &OwnPrograms, oldest: Option<u64>) {
+        self.refused_again.store(false, Ordering::Relaxed);
+        let mut read = self.read.lock();
+        let mut tiles = self.tiles.lock();
+        let oldest = oldest.unwrap_or(u64::MAX);
+        read.lists.unpromise(oldest);
+        let mut needs = assured_of(job, programs);
+        needs.tile = needs.tile.max(tiles.most_held(oldest));
+        self.assure_only(job, (&mut read.parts, &mut tiles), needs);
+    }
+
+    /// Room for more of the lists of the frame `to`, given `given` bytes already:
+    /// a block, by its device address and the bytes of it to be binned into, or
+    /// [`None`] where there is no memory for one.
+    pub(crate) fn more(&self, to: &Taker<'_, P>, given: u32) -> Option<(u32, u32)> {
+        // As much again as all it has been given, so it asks few times; the list
+        // executor fetches past the last list it runs.
+        let whole = |bytes: u32| pages(bytes.into()) + PAGE;
+        let ask = Ask::beyond(whole(CHUNK_BYTES), whole(given.max(CHUNK_BYTES)));
+        let mut tiles = self.tiles.lock();
+        let at = tiles.take(to, ask);
+        self.assured.tile.store(tiles.assured(), Ordering::Relaxed);
+        let block = tiles.carve(at?)?;
+        let room = u32::try_from(block.len() - PAGE_SIZE).ok()?;
+        Some((block.address(), room))
+    }
+
+    /// Have `of` each kind of what is kept.
+    fn each(&self, mut of: impl FnMut(&mut Pool<P>)) {
+        let mut read = self.read.lock();
+        of(&mut read.parts);
+        of(&mut read.lists);
+        of(&mut self.tiles.lock());
+    }
+
+    /// Have all that frame `number` took free.
+    pub(crate) fn leave(&self, number: u64) {
+        self.each(|pool| pool.leave(number));
+    }
+
+    /// Give everything back, with none of its frames in hand.
+    pub(crate) fn clear(&self) {
+        self.each(Pool::clear);
+    }
+
+    /// Note that the kernel has refused the context memory.
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+        self.refused_again.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether it has since [`Self::cut`], or since this was last asked: more is then
+    /// to make way for it.
+    pub(crate) fn refused_again(&self) -> bool {
+        self.refused_again.swap(false, Ordering::Relaxed)
+    }
+
+    /// Give back what the context can do without where its limit needs the room, the
+    /// kernel has refused it memory or the machine is `short` of it, with none of its
+    /// frames in hand. Answers whether any went.
+    pub(crate) fn ease(&self, short: bool) -> bool {
+        let refused = self.refused.swap(false, Ordering::Relaxed);
+        let mut gave = false;
+        self.each(|pool| {
+            pool.unpromise(u64::MAX);
+            gave |= pool.ease(short || refused);
+            if refused {
+                pool.refuse();
+            }
+        });
+        gave
     }
 }
 
+/// What the largest frames of `job` are to be assured, `programs` averaging their
+/// samples.
+fn assured_of<P: Platform>(job: &Job<V3d<P>>, programs: &OwnPrograms) -> Needs {
+    needs_of(job.commands(), programs).in_blocks().rounded()
+}
+
 impl<P: Platform> Fitted<'_, P> {
-    /// The memory the GPU only reads, whose first bytes are the zeros it was
-    /// made of, where nothing is written; and what makes the pass of `job` its
-    /// index lists in `domain`.
-    pub(crate) fn read<'f>(
-        &'f mut self,
-        (platform, domain): (&'f P, &'f P::Domain),
-        job: &'f Job<V3d<P>>,
-    ) -> Result<(&'f P::Carve, Lists<'f, P>), Loss> {
-        let Carved {
-            read,
-            lists,
-            listed,
-            upkeep,
-            ..
-        } = &mut *self.0;
-        let lists = Lists {
-            platform,
-            domain,
-            job,
-            blocks: lists,
-            taken: listed,
-            upkeep,
-        };
-        Ok((read.as_ref().ok_or(Loss::Fault)?, lists))
+    /// Where the frame is binned.
+    pub(crate) const fn tiles(&self) -> TileMemory {
+        self.tiles
     }
 
-    /// Where a frame whose tiles' state takes `state_bytes` is binned: its
-    /// state past its lists, which the list executor fetches past.
-    pub(crate) fn tiles(&mut self, state_bytes: u32) -> Result<TileMemory, Loss> {
-        let tile = self.0.tile.as_ref().ok_or(Loss::Fault)?;
-        let list_bytes = u32::try_from(tile.len())
-            .ok()
-            .and_then(|bytes| bytes.checked_sub(state_bytes))
-            .map(|bytes| bytes / CHUNK_BYTES * CHUNK_BYTES)
-            .ok_or(Loss::Fault)?;
-        let lists = tile.address();
-        let state = lists.checked_add(list_bytes).ok_or(Loss::Fault)?;
-        self.0.given = list_bytes.into();
-        Ok(TileMemory {
-            lists,
-            list_bytes,
-            state,
-        })
+    /// The memory the GPU only reads, whose first bytes are the zeros it was
+    /// made of, the part of it of the frame `to`, and what makes that its index
+    /// lists.
+    pub(crate) fn read<'f>(&'f mut self, to: &'f Taker<'f, P>) -> Result<ReadPart<'f, P>, Loss> {
+        let ReadOnly { parts, lists, .. } = &mut *self.read;
+        let lists = Lists {
+            to,
+            blocks: lists,
+            open: None,
+            taken: 0,
+        };
+        let carve = parts.carve(self.at).ok_or(Loss::Fault)?;
+        Ok((carve, self.part.clone(), lists))
     }
 }
 
 impl<P: Platform> Lists<'_, P> {
     /// Make `list`, answering its device address, in a block no smaller than
     /// those before it together where the last has no room: however many lists
-    /// a pass has, it has few blocks.
+    /// a pass has, it has few blocks. `attend` is attended to as it is copied.
     ///
     /// # Errors
     ///
-    /// [`Loss::OutOfMemory`] where its memory cannot be charged or made,
-    /// [`Loss::Overran`] once its context is lost, and [`Loss::Fault`] for
-    /// bytes its memory has not.
-    pub(crate) fn make(&mut self, list: &IndexList<'_, P::Carve>) -> Result<u32, Loss> {
-        let starved = Loss::OutOfMemory;
+    /// [`Loss::OutOfMemory`] where there is no memory for it, [`Loss::Fault`] for
+    /// bytes its memory has not, and whatever `attend` refuses with.
+    pub(crate) fn make(
+        &mut self,
+        list: &IndexList<'_, P::Carve>,
+        attend: &mut Attend<'_>,
+    ) -> Result<u32, Loss> {
+        let refused = Loss::OutOfMemory;
         let size = usize::try_from(list.size)
             .ok()
             .and_then(|size| size.checked_next_multiple_of(LIST_ALIGNMENT))
-            .ok_or(starved)?;
-        let left = |block: &P::Carve| block.len() - *self.taken;
-        if self.blocks.last().map_or(0, left) < size {
-            let before = usize::try_from(bytes_of(self.blocks)).map_err(|_| starved)?;
-            let len = size.max(before);
-            let len = len.checked_next_multiple_of(PAGE_SIZE).ok_or(starved)?;
-            add(
-                (self.platform, self.domain),
-                self.job,
-                (self.blocks, self.upkeep),
-                (len, DmaAccess::Read),
-            )?;
-            *self.taken = 0;
-        }
-        let block = self.blocks.last().ok_or(starved)?;
-        let at = *self.taken;
-        *self.taken += size;
-        self.copy(list, (block, at))?;
+            .ok_or(refused)?;
+        let holds = |&(at, taken): &(usize, usize)| {
+            let block = self.blocks.carve(at);
+            block.is_some_and(|block| block.len() - taken >= size)
+        };
+        let (block, at) = if let Some(open) = self.open.filter(holds) {
+            open
+        } else {
+            let least = pages(size as u64);
+            let ask = Ask::beyond(least, least.max(self.taken));
+            let block = self.blocks.take(self.to, ask).ok_or(refused)?;
+            let bytes = self.blocks.carve(block).map_or(0, Carve::len);
+            self.taken = self.taken.saturating_add(bytes as u64);
+            (block, 0)
+        };
+        self.open = Some((block, at + size));
+        let block = self.blocks.carve(block).ok_or(refused)?;
+        copy(list, (block, at, size), attend)?;
         u32::try_from(at)
             .ok()
             .and_then(|at| block.address().checked_add(at))
             .ok_or(Loss::Fault)
     }
+}
 
-    /// Copy what `list` holds to `at` in `block`, whose zeros the rest of it
-    /// is. The watchdog ends it, as the engine does nothing else meanwhile.
-    fn copy(
-        &self,
-        list: &IndexList<'_, P::Carve>,
-        (block, at): (&P::Carve, usize),
-    ) -> Result<(), Loss> {
-        let within = |at: u64| usize::try_from(at).map_err(|_| Loss::Fault);
-        let held = within(list.held.start)?..within(list.held.end)?;
-        let mut buffer = [0; WRITER_BYTES];
-        for (to, from) in (at..)
-            .step_by(WRITER_BYTES)
-            .zip(held.clone().step_by(WRITER_BYTES))
-        {
-            if self.job.context().lost.load(Ordering::Acquire) {
-                return Err(Loss::Overran);
-            }
-            let bytes = &mut buffer[..WRITER_BYTES.min(held.end - from)];
-            list.memory.read(from, bytes).map_err(|_| Loss::Fault)?;
-            block.write(to, bytes).map_err(|_| Loss::Fault)?;
-        }
-        Ok(())
+/// Copy what `list` holds to `at` in `block`, the rest of its `size` bytes
+/// zeros, attending to `attend` before each piece.
+fn copy<C: Carve>(
+    list: &IndexList<'_, C>,
+    (block, at, size): (&C, usize, usize),
+    attend: &mut Attend<'_>,
+) -> Result<(), Loss> {
+    let within = |at: u64| usize::try_from(at).map_err(|_| Loss::Fault);
+    let held = within(list.held.start)?..within(list.held.end)?;
+    let copied = at.saturating_add(held.len());
+    let end = at.saturating_add(size);
+    let mut buffer = [0; WRITER_BYTES];
+    for (to, from) in (at..)
+        .step_by(WRITER_BYTES)
+        .zip(held.clone().step_by(WRITER_BYTES))
+    {
+        attend(RECORDS_A_PIECE)?;
+        let bytes = &mut buffer[..WRITER_BYTES.min(held.end - from)];
+        list.memory.read(from, bytes).map_err(|_| Loss::Fault)?;
+        block.write(to, bytes).map_err(|_| Loss::Fault)?;
     }
+    // The block may hold what another frame's lists left there.
+    for to in (copied..end).step_by(NOUGHTS_BYTES) {
+        attend(RECORDS_A_PIECE)?;
+        block
+            .zero(to, NOUGHTS_BYTES.min(end - to))
+            .map_err(|_| Loss::Fault)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

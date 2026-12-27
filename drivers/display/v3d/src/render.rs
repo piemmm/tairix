@@ -24,7 +24,7 @@ use tairix_spirv::Interpolation;
 use tairix_util::fallible::{collected, held};
 use tairix_util::mathf::{clamp, single};
 
-use crate::backend::{error, Core, Held, V3d, V3dContext};
+use crate::backend::{Core, Held, V3d, V3dContext};
 use crate::cl::shader::Asked;
 use crate::cl::{
     BlendConfig, BlendEnables, CentroidFlags, ColourMasks, DepthDirection, DepthOffset, FlatFlags,
@@ -844,9 +844,9 @@ pub(crate) fn create<P: Platform>(
     keep: &Keep<'_>,
 ) -> Result<V3dRender<P>, Error> {
     let own = context.own().ok_or(Error::Lost(Loss::Fault))?;
-    let platform = &backend.shared.platform;
+    let shared = &backend.shared;
     let (vertex, fragment) = (stages.vertex(), stages.fragment());
-    let mut sandbox = platform.compile_sandbox();
+    let mut sandbox = shared.platform.compile_sandbox();
     let compile = |setting: &Setting| {
         let stage = if matches!(setting, Setting::Fragment(_)) {
             fragment
@@ -859,7 +859,7 @@ pub(crate) fn create<P: Platform>(
                 let slots = slots(&program, stage)?;
                 Ok((program, slots))
             }
-            None => backend.shared.programs.nothing(&mut sandbox, setting),
+            None => shared.programs.nothing(&mut sandbox, setting),
         }
     };
     let given = (vertex.push_constants().bytes, backend.core);
@@ -879,7 +879,7 @@ pub(crate) fn create<P: Platform>(
     held.pay(upkeep);
     let carve = |bytes: u64, access| {
         let bytes = usize::try_from(bytes).map_err(|_| Error::TooLarge)?;
-        platform.carve(&own.domain, bytes, access).map_err(error)
+        own.carve(&shared.platform, bytes, access)
     };
     held.keep(carve(laid.end, DmaAccess::Read)?);
     if scratch != 0 {

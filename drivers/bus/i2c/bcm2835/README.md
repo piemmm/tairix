@@ -59,12 +59,13 @@ reported against the message it stalled.
 
 ## Bus speed
 
-The divider is set from the VPU clock before every transaction, the rate
-described through the node's clock link: the firmware may move that clock, and
-the bus must not follow it past its declared speed. It rounds up, then up to
-even as the register reads it, so the bus never runs faster than declared; a
-speed the divider cannot reach from the clock's rate refuses the transaction
-before the bus is touched.
+The divider is set from the most the VPU clock may run at, asked through the
+node's clock link before every transaction: the display and the GPU raise that
+clock as they work, within a transaction among others, and the bus must not
+follow it past its declared speed. While the clock is lower the bus is slower
+than declared, never faster. The divider rounds up, then up to even as the
+register reads it; a speed it cannot reach from the clock's rate refuses the
+transaction before the bus is touched.
 
 ## What a fault names
 

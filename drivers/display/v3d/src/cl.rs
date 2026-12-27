@@ -27,13 +27,13 @@ pub use draw::{
     PointSize, SampleMask, ShaderState, Stages, StencilConfig, VaryingFlags, VertexCache,
     VertexDraw, ViewportCentre, FLAGGED_VARYINGS, VARYING_RUNS,
 };
-pub(crate) use frame::PADDING_STATED;
 pub use frame::{
     Binning, BlockSize, Bpp, Clamp, ClearPart, Decimate, DepthDirection, DepthType,
     GenericTileList, ImageFormat, InitialBlockSize, InternalType, Load, MemoryFormat, RenderConfig,
     Rendering, Store, SupertileCoordinates, Supertiles, TargetFormat, TileBuffer, TileContents,
     TileListBase, Transfer,
 };
+pub(crate) use frame::{MAX_PITCH, PADDING_STATED};
 
 /// A device address: what the V3D's MMU translates.
 pub type Address = u32;

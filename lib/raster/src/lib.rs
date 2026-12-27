@@ -89,8 +89,8 @@ pub use blur::{
 pub use body::Body;
 pub use color::{
     blend_solid_span, blend_span, cover_span, div255, div255_biased, leading_opaque,
-    leading_translucent, mix_span, unpremultiply_span, Color, Pixel, Pixel16, LUMA_SHIFT,
-    LUMA_WEIGHTS, ROUND_NEAREST,
+    leading_opaque_quads, leading_translucent, leading_translucent_quads, mix_span,
+    unpremultiply_span, Color, Pixel, Pixel16, LUMA_SHIFT, LUMA_WEIGHTS, ROUND_NEAREST,
 };
 pub use depth::{CompareOp, DepthBias, DepthFormat};
 pub use dither::DitherRow;
@@ -112,8 +112,8 @@ pub use primitive::{Interpolation, Primitive};
 pub use pyramid::Pyramid;
 pub use reorient::Reorient;
 pub use resample::{
-    resample, resample_reach, resample_window, resample_window_in, AxisTaps, Region, ResampleError,
-    ResamplePlan, ResampleScratch, Rgba8Image, RowOrder, RowReducer, RESAMPLE_SHIFT,
+    resample, resample_reach, resample_window, resample_window_in, AxisTaps, PixelRows, Region,
+    ResampleError, ResamplePlan, ResampleScratch, Rgba8Image, RowOrder, RowReducer, RESAMPLE_SHIFT,
 };
 pub use ring::{Ring, RingInk};
 pub use round::{

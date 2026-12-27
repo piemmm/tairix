@@ -58,6 +58,10 @@ pub trait Platform: Send + Sync + 'static {
         access: DmaAccess,
     ) -> Result<Self::Carve, DriverError>;
 
+    /// Whether the machine is short enough of memory for what can be done without
+    /// to go.
+    fn scarce(&self) -> bool;
+
     /// Make `domain` the one the GPU reaches memory through, or with none the
     /// node's own grant's, which no context holds memory in.
     ///
@@ -84,13 +88,21 @@ pub trait Platform: Send + Sync + 'static {
         windows: Option<Self::Windows>,
     ) -> Result<Self::Windows, Refused<Self::Windows>>;
 
-    /// Hold the GPU's clock at its most while it works, or let it rest at
-    /// the rate it had. A rested clock still runs, which a reset needs.
+    /// Hold the GPU's clocks at their most, for work, answering the rates they
+    /// then run at.
     ///
     /// # Errors
     ///
-    /// The clock's refusal, which leaves the GPU running at the rate it has.
-    fn pace(&self, working: bool) -> Result<(), DriverError>;
+    /// A clock's refusal, which leaves the GPU running at the rate it has.
+    fn work(&self) -> Result<Rates, DriverError>;
+
+    /// Let its clocks rest at the rates they had. A rested clock still runs,
+    /// which a reset needs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::work`].
+    fn rest(&self) -> Result<(), DriverError>;
 
     /// Sleep `ns` between a bounded hardware wait's polls.
     fn pause(&self, ns: u64);
@@ -105,6 +117,16 @@ pub trait Platform: Send + Sync + 'static {
     /// compiled another's. Its worker starts with its request and ends as it
     /// is dropped.
     fn compile_sandbox(&self) -> ParserSandbox<Self::Launcher, Self::Sink>;
+}
+
+/// The rates a working GPU's clocks run at, in Hz: the most they may, unless
+/// their controller holds them lower, as one short of power or too hot does.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Rates {
+    /// The GPU's own.
+    pub own_hz: u64,
+    /// That its way to memory runs at, where its node links one.
+    pub memory_hz: Option<u64>,
 }
 
 /// A reset that left the GPU without its windows.

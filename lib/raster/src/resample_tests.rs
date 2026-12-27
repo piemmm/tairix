@@ -14,10 +14,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    resample, resample_window, Region, ResampleError, ResamplePlan, ResampleScratch, Rgba8Image,
-    RowOrder, RowReducer, RESAMPLE_SHIFT,
+    resample, resample_window, PixelRows, Region, ResampleError, ResamplePlan, ResampleScratch,
+    Rgba8Image, RowOrder, RowReducer, RESAMPLE_SHIFT,
 };
-use crate::Surface;
+use crate::{Pixel, Surface};
 
 /// The full-width window covering destination rows `[first, first + rows)`
 /// of a `width`-wide destination: the row band the wallpaper path asks for.
@@ -1179,4 +1179,48 @@ fn the_reach_of_one_sample_is_its_filter_width_and_nothing_is_reached_by_nothing
     assert!(super::resample_reach(16, 40, 4..4).is_empty());
     assert!(super::resample_reach(0, 40, 0..1).is_empty());
     assert!(super::resample_reach(16, 0, 0..1).is_empty());
+}
+
+/// A surface handed over a row at a time.
+struct RowByRow<'a>(&'a Surface);
+
+impl PixelRows for RowByRow<'_> {
+    fn size(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+
+    fn read_row(&self, y: u32, row: &mut [Pixel]) {
+        let (_, pixels) = self.0.row_span(y, 0, self.0.width()).expect("a row");
+        row.copy_from_slice(pixels);
+    }
+}
+
+/// A picture read a row at a time resamples as the same one held whole, copied,
+/// reduced or enlarged, and refuses what that refuses.
+#[test]
+fn a_picture_read_a_row_at_a_time_resamples_as_one_held_whole() {
+    let mut source = Surface::from_rgba8(37, 23, &gradient(37, 23)).expect("a surface");
+    source.fill_rect(5, 7, 9, 4, crate::Color::rgba(200, 40, 9, 90));
+    let whole = Region {
+        x: 0,
+        y: 0,
+        width: 37,
+        height: 23,
+    };
+    for (width, height) in [(37, 23), (9, 5), (60, 11), (11, 60), (80, 50), (1, 1)] {
+        assert_eq!(
+            Surface::resampled_from(&RowByRow(&source), width, height),
+            source.resampled(whole, width, height),
+            "{width}x{height}"
+        );
+    }
+    assert_eq!(
+        Surface::resampled_from(&RowByRow(&source), 0, 4).err(),
+        Some(ResampleError::EmptyDestination)
+    );
+    let empty = Surface::new(0, 0).expect("an empty surface");
+    assert_eq!(
+        Surface::resampled_from(&RowByRow(&empty), 4, 4).err(),
+        Some(ResampleError::SourceRegionOutOfBounds)
+    );
 }

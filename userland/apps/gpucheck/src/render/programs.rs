@@ -611,14 +611,23 @@ pub(super) fn pictures(work: &Work<'_>, left: &mut Vec<Picture>) -> Result<(), E
             left.extend(drawn(work, name, (0..count).map(crossed), &all)?);
         }
     }
-    let vertex = module(context, crowded_vertices())?;
-    let crowds: Vec<RenderPipeline> = HELD_BY_FRAGMENTS
-        .iter()
-        .map(|&count| drawing(&vertex, &module(context, crowded_fragments(count))?))
-        .collect::<Result<_, _>>()?;
+    let crowds = crowds(work)?;
     let halves: Vec<Layer<'_>> = crowds.iter().zip([0..1, 1..2]).collect();
     left.extend(drawn(work, CROWDED, (0..2).map(crowded), &halves)?);
     Ok(())
+}
+
+/// The pipelines of crowded programs: one vertex stage, by each fragment stage.
+pub(super) fn crowds(work: &Work<'_>) -> Result<Vec<RenderPipeline>, Error> {
+    let vertex = module(work.context, crowded_vertices())?;
+    let crowd = |&count| {
+        let fragment = module(work.context, crowded_fragments(count))?;
+        work.varied(&Fixed {
+            shades: Shades::Both(&vertex, &fragment),
+            ..Fixed::plain(Topology::TriangleStrip, &[whole(MEASURED)])
+        })
+    };
+    HELD_BY_FRAGMENTS.iter().map(crowd).collect()
 }
 
 #[cfg(test)]

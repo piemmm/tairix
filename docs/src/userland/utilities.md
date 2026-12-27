@@ -1298,7 +1298,8 @@ colour clear:
   device lays out each its own way (`tairix_gpucheck::SHAPES`: full chains in
   layers, tall and odd heights, a row, a column, slices and rows in layers),
   each level of each layer filled with texels of its own, cleared and copied in
-  part between them and read back whole.
+  part between them and read back whole, then parts of some, from the corners of
+  a tiled device's tiles and from elsewhere.
 - **Texels.** A square of texels of each format the device samples, fetched by
   a dispatch and held to the software device's decode, a channel of fixed point
   read as its own code (`Format::read_bounds`: within the half steps either
@@ -1385,6 +1386,14 @@ colour clear:
   first, that every one is its own draw's, and that a lane beside a primitive
   answers nought. And the fragment each subgroup elects adds what it makes to
   its draw's totals, which are then of every pixel covered, however they fell.
+- **Turns.** Passes queued a submission each, none waited for until all are, so a
+  device running work side by side has some of several in hand. By turns
+  fragments store a word for each pixel, each turn's another, and the next pass
+  draws points by them: read by its vertices, fed them as an attribute, naming
+  them as indices, and counted by a record among them. Every point has a pixel
+  of its own, so any placed before its turn's words are stored, or by the next
+  turn's, is missed. And programs holding more words than their registers follow
+  one another, each turn's over some of the last's.
 - **Limits.** A record naming its first instance, which a device stating no
   first instances must answer by losing that context, and a fill dispatched
   indirectly with counts one past the device's own, which must lose its

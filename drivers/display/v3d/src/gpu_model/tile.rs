@@ -96,6 +96,8 @@ struct Target {
 pub(super) struct Tile {
     size: (u32, u32),
     frame: (u32, u32),
+    /// How wide what the frame's supertiles span is.
+    across: u32,
     /// The tile's first pixel.
     origin: (u32, u32),
     samples: u32,
@@ -192,6 +194,7 @@ impl Tile {
         Ok(Self {
             size: (tiling.tile_width, tiling.tile_height),
             frame: (tiling.width, tiling.height),
+            across: frame.across(),
             origin: (0, 0),
             samples,
             targets,
@@ -274,7 +277,7 @@ impl Tile {
             state.breach(Breach::Tile);
             return;
         };
-        let Some(placed) = self.placed(state, load, moved.texel) else {
+        let Some(placed) = self.placed(state, (load, false), moved.texel) else {
             return;
         };
         let bytes = placed.reached.bytes.lock();
@@ -344,7 +347,7 @@ impl Tile {
             state.breach(Breach::Tile);
             return;
         };
-        let Some(placed) = self.placed(state, store, moved.texel) else {
+        let Some(placed) = self.placed(state, (store, true), moved.texel) else {
             return;
         };
         if placed.reached.read_only() {
@@ -428,11 +431,16 @@ impl Tile {
         }
     }
 
-    /// Where each texel `transfer` moves lies, by its place in the tile: all in
-    /// one carve, or recorded.
-    fn placed(&self, state: &mut State, transfer: &Transfer, texel: TexelBytes) -> Option<Placed> {
+    /// Where each texel `transfer` moves lies, by its place in the tile, to be
+    /// `written` or read: all in one carve, or recorded.
+    fn placed(
+        &self,
+        state: &mut State,
+        (transfer, written): (&Transfer, bool),
+        texel: TexelBytes,
+    ) -> Option<Placed> {
         let sided = transfer.decimate == Decimate::All;
-        let Some(level) = level(transfer, texel, self.frame, sided) else {
+        let Some(level) = level(transfer, texel, (self.frame, self.across), sided) else {
             state.breach(Breach::List);
             return None;
         };
@@ -471,11 +479,15 @@ impl Tile {
                 (at, reached.at + within)
             })
             .collect();
+        let len = texel.get() as usize;
         if placed
             .iter()
-            .any(|&(_, offset)| state.dirtied(&reached, offset, texel.get() as usize))
+            .any(|&(_, offset)| state.dirtied(&reached, offset, len))
         {
             state.breach(Breach::Uncleaned);
+        }
+        for &(_, offset) in &placed {
+            state.note(&reached, (offset, len), written);
         }
         Some(Placed {
             reached,
@@ -715,16 +727,17 @@ pub(super) fn block_height(store: &Transfer) -> Option<u32> {
 }
 
 /// The level `transfer` states its image to be laid out as, of texels of
-/// `texel` over a frame of `frame` pixels, each four texels where `sided`;
-/// `None` for a stride or height its texels would overlap in, or an address
-/// off its utiles.
+/// `texel` over a frame of `width` by `height` pixels, each four texels where
+/// `sided`; `None` for a stride or height the texels of the `across` it moves of
+/// each row would overlap in, or an address off its utiles.
 fn level(
     transfer: &Transfer,
     texel: TexelBytes,
-    (width, height): (u32, u32),
+    ((width, height), across): ((u32, u32), u32),
     sided: bool,
 ) -> Option<Level> {
     let side = 1 + u32::from(sided);
+    let across = across * side;
     let (width, height) = (width * side, height * side);
     let (_, block_height) = texel.block();
     let (stride, padded_height) = match transfer.memory {
@@ -736,7 +749,7 @@ fn level(
     };
     let apart = match transfer.memory {
         MemoryFormat::Raster => {
-            u64::from(stride) >= u64::from(width) * u64::from(texel.get())
+            u64::from(stride) >= u64::from(across) * u64::from(texel.get())
                 && transfer.address.is_multiple_of(texel.get())
         }
         _ => padded_height >= height && transfer.address.is_multiple_of(UTILE_BYTES),

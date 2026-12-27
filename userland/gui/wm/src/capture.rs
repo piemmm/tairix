@@ -254,7 +254,6 @@ impl Compositor {
         let Some(armed) = self.capture.take() else {
             return Err(CaptureError::Disarmed);
         };
-        self.settle_content();
         let composed = self.compose_tapped(&armed.tap, into, region);
         self.capture = Some(armed);
         composed
@@ -292,6 +291,7 @@ impl Compositor {
         let Some((x, y)) = area.surface_origin() else {
             return Err(CaptureError::Area);
         };
+        self.enlarge_views(|window| window.is_visible() && tap.draws(window));
         self.ensure_shadow_tiles();
         let reach = self.frost_reach(|window| window.is_visible() && window.blur_radius() > 0);
         let drawn = |window: &Window| {

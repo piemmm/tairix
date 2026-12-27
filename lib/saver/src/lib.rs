@@ -396,7 +396,6 @@ impl FeedPicture<'_> {
             DamageRect::full(&self.mode),
             &tairix_parallel::Serial,
         )
-        .map(|_| ())
     }
 }
 

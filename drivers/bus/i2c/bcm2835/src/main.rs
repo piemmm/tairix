@@ -40,10 +40,10 @@ mod program {
     struct Vpu(ClockClient<RtLinkCall>);
 
     impl ParentClock for Vpu {
-        fn rate(&mut self) -> Result<u64, DriverError> {
+        fn most(&mut self) -> Result<u64, DriverError> {
             self.0
                 .describe()
-                .map(|state| state.hz)
+                .map(|state| state.max_hz)
                 .map_err(DriverError::from_errno)
         }
     }

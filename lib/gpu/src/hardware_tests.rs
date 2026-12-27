@@ -18,9 +18,9 @@ use crate::device_tests::{Clock, RAM, SECOND};
 use crate::{
     Allocation, AllocationDesc, Aspects, BindSetEntry, BindSetLayout, Buffer, BufferDesc,
     BufferImageCopy, BufferUsage, BufferViewDesc, ClearValue, ComputePipelineDesc, Context,
-    ContextDesc, CopyRegion, Device, Direction, Error, Extent3d, Features, Format, FormatFeatures,
-    Image, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource, ImageUsage,
-    ImageViewDesc, LayoutBinding, Loss, MemoryRequirements, Origin3d, PipelineLayout,
+    ContextDesc, CopyRegion, Depth, Device, Direction, Error, Extent3d, Features, Format,
+    FormatFeatures, Image, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource,
+    ImageUsage, ImageViewDesc, LayoutBinding, Loss, MemoryRequirements, Origin3d, PipelineLayout,
     PushConstants, QueueCapabilities, Resource, SamplerDesc, ShaderModule, Submission, Upkeep,
     ViewDimension,
 };
@@ -196,6 +196,9 @@ pub(crate) struct Log {
     /// The limit each context was made for, in turn.
     limits: Mutex<Vec<u64>>,
     started: Mutex<Vec<Job<Probe>>>,
+    /// What the next job started waits at twice, met as it arrives and again
+    /// before it starts.
+    gate: Mutex<Option<Arc<std::sync::Barrier>>>,
     lost: Mutex<Vec<u32>>,
     dispatched: Mutex<Vec<Dispatched>>,
     rendered: Mutex<Vec<ProbeRender>>,
@@ -403,6 +406,11 @@ impl Hardware for Probe {
     }
 
     fn run(&self, job: Job<Self>) {
+        let gate = self.0.gate.lock().take();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
         self.0.started.lock().push(job);
     }
 
@@ -580,8 +588,14 @@ pub(crate) fn device(clock: &Arc<Clock>) -> (Device, Arc<Log>) {
     device_of_depth(clock, 1)
 }
 
-/// [`device`], its engine running up to `depth` jobs at once.
+/// [`device`], its engine handed up to `depth` jobs at once, whichever
+/// contexts' they are.
 pub(crate) fn device_of_depth(clock: &Arc<Clock>, depth: usize) -> (Device, Arc<Log>) {
+    device_as_deep_as(clock, Depth::of(depth))
+}
+
+/// [`device`], its engine as deep as `depth`.
+fn device_as_deep_as(clock: &Arc<Clock>, depth: Depth) -> (Device, Arc<Log>) {
     let log = Arc::new(Log::default());
     let device = Device::hardware(
         Probe(Arc::clone(&log)),
@@ -600,7 +614,8 @@ fn a_device_no_context_could_be_served_by_is_unsupported() {
     let clock = Arc::new(Clock::default()) as Arc<dyn MonotonicClock + Send + Sync>;
     let log = Arc::new(Log::default());
     let info = crate::software::info(RAM).expect("a description");
-    for depths in [&[][..], &[0], &[1, 1]] {
+    let [none, one] = [0, 1].map(Depth::of);
+    for depths in [&[][..], &[none], &[one, one]] {
         assert_eq!(
             Device::hardware(
                 Probe(Arc::clone(&log)),
@@ -618,7 +633,7 @@ fn a_device_no_context_could_be_served_by_is_unsupported() {
         heap.size = 0;
     }
     assert_eq!(
-        Device::hardware(Probe(log), unsized_heap, &[1], clock).err(),
+        Device::hardware(Probe(log), unsized_heap, &[one], clock).err(),
         Some(DriverError::Unsupported)
     );
 }
@@ -885,6 +900,82 @@ fn an_engine_starts_no_more_jobs_than_its_depth() {
     assert_eq!(second.wait(Duration64::ZERO), Ok(()));
 }
 
+/// A queue's jobs start in the order they were submitted, though one thread is
+/// still starting the first as another submits the second; another context's
+/// waits for neither.
+#[test]
+fn a_queue_s_jobs_start_in_order_whichever_threads_start_them() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device_of_depth(&clock, 3);
+    let [held, other] = [(); 2].map(|()| context(&device));
+    let target = buffer(&held, 16);
+    let filled = |times: usize| {
+        let mut commands = held.command_buffer();
+        for _ in 0..times {
+            commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+        }
+        commands
+    };
+    let others = buffer(&other, 16);
+    let mut apart = other.command_buffer();
+    apart.fill_buffer(&others, 0, 16, 1).expect("recorded");
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    *log.gate.lock() = Some(Arc::clone(&gate));
+    let _fences = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit(&held, &filled(1)));
+        gate.wait();
+        let behind = submit(&held, &filled(2));
+        let apart = submit(&other, &apart);
+        gate.wait();
+        [first.join().expect("submitted"), behind, apart]
+    });
+    let started: Vec<(u32, usize)> = (log.take().iter())
+        .map(|job| (job.context().number, job.commands().iter().count()))
+        .collect();
+    assert_eq!(started, [(1, 1), (0, 1), (0, 2)]);
+}
+
+/// An engine reaching one context's memory at a time is handed as many jobs of
+/// one context as it holds while no other has any ready; one that comes to is
+/// next, once the engine is done with what it holds.
+#[test]
+fn an_engine_of_one_context_at_a_time_is_handed_no_other_s_beside_it() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device_as_deep_as(&clock, Depth::of_one_context(3));
+    let [first, second] = [(); 2].map(|()| context(&device));
+    let filled = |context: &Context| {
+        let target = buffer(context, 16);
+        let mut commands = context.command_buffer();
+        commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+        submit(context, &commands)
+    };
+    let whose =
+        |jobs: &[Job<Probe>]| -> Vec<u32> { jobs.iter().map(|job| job.context().number).collect() };
+    let _firsts: Vec<_> = (0..4).map(|_| filled(&first)).collect();
+    let mut held = log.take();
+    assert_eq!(whose(&held), [0; 3], "three at once");
+    let _seconds: Vec<_> = (0..2).map(|_| filled(&second)).collect();
+    held.remove(0).finish(Ok(()));
+    held.extend(log.take());
+    assert_eq!(
+        whose(&held),
+        [0; 3],
+        "its fourth was ready before the other's"
+    );
+    let _fifth = filled(&first);
+    while held.len() > 1 {
+        held.remove(0).finish(Ok(()));
+        assert_eq!(log.started(), 0, "the other's is next, and waits");
+    }
+    held.remove(0).finish(Ok(()));
+    let held = log.take();
+    assert_eq!(whose(&held), [1], "alone, the first's fifth being next");
+    for job in held {
+        job.finish(Ok(()));
+    }
+    assert_eq!(whose(&log.take()), [0], "and so on in turn");
+}
+
 #[test]
 fn a_job_answered_with_a_loss_or_dropped_unanswered_loses_its_context() {
     for answered in [true, false] {
@@ -894,6 +985,9 @@ fn a_job_answered_with_a_loss_or_dropped_unanswered_loses_its_context() {
         let target = buffer(&context, 16);
         let mut commands = context.command_buffer();
         commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+        let before = submit(&context, &commands);
+        let job = log.take().pop().expect("the job");
+        job.finish(Ok(()));
         let fence = submit(&context, &commands);
         let job = log.take().pop().expect("the job");
         if answered {
@@ -901,8 +995,12 @@ fn a_job_answered_with_a_loss_or_dropped_unanswered_loses_its_context() {
         } else {
             drop(job);
         }
-        assert_eq!(fence.wait(Duration64::ZERO), Err(Error::Lost(Loss::Fault)));
-        assert_eq!(context.status(), Err(Error::Lost(Loss::Fault)));
+        let lost = Err(Error::Lost(Loss::Fault));
+        assert_eq!(fence.wait(Duration64::ZERO), lost);
+        assert_eq!(fence.is_signalled(), Err(Error::Lost(Loss::Fault)));
+        assert_eq!(context.status(), lost);
+        assert_eq!(before.wait(Duration64::ZERO), Ok(()), "done before it");
+        assert_eq!(before.is_signalled(), Ok(true));
     }
 }
 
@@ -918,7 +1016,7 @@ fn a_job_answered_early_holds_what_it_reaches_until_it_goes() {
     let mut commands = doomed.command_buffer();
     commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
     let fence = submit(&doomed, &commands);
-    let mut job = log.take().pop().expect("the job");
+    let job = log.take().pop().expect("the job");
 
     let next = context(&device);
     let next_target = buffer(&next, 16);
@@ -1817,8 +1915,8 @@ fn what_a_device_keeps_of_what_running_work_makes_outlives_the_work() {
     log.runs.bytes.store(MADE, Ordering::SeqCst);
     let (fence, queued, job) = run();
     assert_eq!(queued, plain + MADE, "as it is submitted");
-    let mut kept = job.keep(MADE / 4).expect("of what running it makes");
-    let rest = job.keep(MADE).expect("and of the limit past that");
+    let mut kept = job.keep(MADE / 4).expect("of what running it makes").pay();
+    let rest = job.keep(MADE).expect("and of the limit past that").pay();
     assert_eq!(used(), queued + MADE / 4);
     job.finish(Ok(()));
     assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
@@ -1832,8 +1930,8 @@ fn what_a_device_keeps_of_what_running_work_makes_outlives_the_work() {
 }
 
 /// Work whose running makes more than its context's limit leaves is refused as
-/// it is submitted, and what a device would keep past it as it asks, keeping
-/// nothing.
+/// it is submitted, and what a device would keep past it as it asks, what
+/// running it was charged left for what it asks next.
 #[test]
 fn what_running_work_makes_past_its_context_s_limit_is_refused() {
     const LIMIT: u64 = 1 << 20;
@@ -1858,8 +1956,147 @@ fn what_running_work_makes_past_its_context_s_limit_is_refused() {
     let fence = submit(&context, &commands);
     let job = log.take().pop().expect("the job");
     let queued = context.memory_used().total();
-    assert_eq!(job.keep(LIMIT).err(), Some(Error::OverLimit));
-    assert!(context.memory_used().total() <= queued, "keeping nothing");
+    let rest = memory(&context, LIMIT - queued - 4096);
+    let used = || context.memory_used().total();
+    let (before, left) = (used(), LIMIT - used());
+    assert_eq!(job.keep(64 + left + 1).err(), Some(Error::OverLimit));
+    assert_eq!(used(), before, "nothing of it given back");
+    let unmade = job.keep(64 + left).expect("to the limit's last byte");
+    assert_eq!((unmade.bytes(), used()), (64 + left, LIMIT));
+    assert_eq!(job.keep(1).err(), Some(Error::OverLimit), "all of it taken");
+    drop(unmade);
+    assert_eq!(used(), before, "what was not made goes back");
+    let kept = job.keep(64).expect("what running it was charged").pay();
+    assert_eq!((kept.bytes(), used()), (64, before), "whole again");
+    drop((kept, rest));
+    job.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+}
+
+/// Memory running a job was not charged for is paid for of its context's limit as
+/// far as that has room, then out of what running it was charged, which is left for
+/// what it was charged for: whatever its program takes meanwhile, that is there.
+#[test]
+fn memory_a_job_was_not_charged_for_is_paid_for_of_the_limit_first() {
+    const LIMIT: u64 = 1 << 20;
+    const MADE: u64 = 1 << 18;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(LIMIT),
+        })
+        .expect("a context");
+    let target = buffer(&context, 16);
+    log.runs.bytes.store(MADE, Ordering::SeqCst);
+    let fence = submit(&context, &filling(&context, &target));
+    let used = || context.memory_used().total();
+    let queued = used();
+    let job = log.take().pop().expect("the job");
+    let beyond = job.keep_beyond(MADE / 2).expect("room").pay();
+    assert_eq!(
+        used(),
+        queued + MADE / 2,
+        "none of it of what it was charged"
+    );
+    let rest = memory(&context, LIMIT - used() - 4096);
+    let left = LIMIT - used();
+    assert!(left < 4096);
+    let own = job.keep(MADE).expect("what it was charged");
+    assert_eq!(used(), LIMIT - left, "whole");
+    drop(own);
+    let short = job.keep_beyond(left + 100).expect("a little of its own");
+    assert_eq!((short.bytes(), used()), (left + 100, LIMIT));
+    let own = job.keep(MADE - 100).expect("what is left of it");
+    assert_eq!(
+        job.keep_beyond(1).err(),
+        Some(Error::OverLimit),
+        "none left"
+    );
+    drop((short, own));
+    assert_eq!(used(), LIMIT - left, "each part where it was");
+    drop((beyond, rest));
+    job.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+}
+
+/// What a device may do without takes nothing of what running the work was
+/// charged, refuses its program nothing, and is over once the program needs its
+/// room.
+#[test]
+fn what_a_device_may_do_without_takes_no_room_from_its_work_or_its_program() {
+    const LIMIT: u64 = 1 << 20;
+    const MADE: u64 = 1 << 18;
+    const SPARE: u64 = 1 << 16;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(LIMIT),
+        })
+        .expect("a context");
+    let target = buffer(&context, 16);
+    let commands = filling(&context, &target);
+    log.runs.bytes.store(MADE, Ordering::SeqCst);
+    let fence = submit(&context, &commands);
+    let used = || context.memory_used().total();
+    let queued = used();
+    let job = log.take().pop().expect("the job");
+    let spare = job.spare(SPARE).expect("within the limit");
+    assert_eq!(used(), queued, "nothing of what it was charged");
+    let kept = job.keep(MADE).expect("what running it was charged").pay();
+    assert_eq!(used(), queued, "all of it was left");
+    assert_eq!(job.spare(LIMIT).err(), Some(Error::OverLimit));
+    assert!(!spare.over());
+    let rest = memory(&context, LIMIT - used() - SPARE / 2);
+    assert!(spare.over(), "the program took its room");
+    drop(rest);
+    assert!(!spare.over());
+    drop(spare);
+    assert_eq!(used(), queued);
+    job.finish(Ok(()));
+    assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
+    drop(kept);
+}
+
+/// What a device keeps for its work comes to be what it can do without in one step
+/// and with nothing given back: the room is its program's at once, and it goes as
+/// anything else spare does.
+#[test]
+fn what_a_device_keeps_comes_to_be_what_it_can_do_without() {
+    const LIMIT: u64 = 1 << 20;
+    const KEPT: u64 = 1 << 18;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let context = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(LIMIT),
+        })
+        .expect("a context");
+    let target = buffer(&context, 16);
+    let fence = submit(&context, &filling(&context, &target));
+    let used = || context.memory_used().total();
+    let job = log.take().pop().expect("the job");
+    let mut kept = job.keep(KEPT).expect("within the limit").pay();
+    let whole = used();
+    let mut spare = Upkeep::default();
+    let quarter = kept.spare(KEPT / 4);
+    spare.absorb(quarter).expect("one context's");
+    assert_eq!((kept.bytes(), spare.bytes()), (KEPT - KEPT / 4, KEPT / 4));
+    assert_eq!(used(), whole - KEPT / 4, "its program's at once");
+    let rest = kept.spare(u64::MAX);
+    spare.absorb(rest).expect("all there is of it");
+    assert_eq!((kept.bytes(), spare.bytes()), (0, KEPT));
+    assert_eq!(used(), whole - KEPT);
+    assert!(!spare.over());
+    let rest = memory(&context, LIMIT - used() - KEPT / 2);
+    let past = used() + KEPT - LIMIT;
+    spare.release(past - 1);
+    assert!(spare.over(), "the program took its room");
+    spare.release(1);
+    assert!(!spare.over());
+    drop((rest, spare, kept));
+    assert_eq!(used(), whole - KEPT);
     job.finish(Ok(()));
     assert_eq!(fence.wait(Duration64::ZERO), Ok(()));
 }
@@ -2131,3 +2368,6 @@ fn described(command: JobCommand<'_, Probe>) -> alloc::string::String {
         _ => "other".into(),
     }
 }
+
+#[path = "beside_tests.rs"]
+mod beside_tests;

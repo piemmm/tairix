@@ -2347,7 +2347,9 @@ dependencies = [
  "tairix-mix",
  "tairix-parallel",
  "tairix-partids",
+ "tairix-procinfo",
  "tairix-raster",
+ "tairix-reclaim",
  "tairix-rt",
  "tairix-sandbox",
  "tairix-shaderir",
@@ -4287,6 +4289,7 @@ dependencies = [
  "tairix-syshelp",
  "tairix-users",
  "tairix-util",
+ "tairix-vcmailbox",
 ]
 
 [[package]]
@@ -10533,6 +10536,7 @@ dependencies = [
  "tairix-geometry",
  "tairix-gpu",
  "tairix-icon",
+ "tairix-inline",
  "tairix-input",
  "tairix-parallel",
  "tairix-path",

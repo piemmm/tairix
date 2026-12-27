@@ -343,14 +343,18 @@ mod present {
         /// Draw the scene into the swapchain's picture where it does not hold
         /// it, and present the whole of it, where a frame may go, answering
         /// whether the frame was presented here rather than once filled.
-        fn present(&mut self, client: &mut Client, chain: &mut Chain) -> Result<bool, String> {
+        fn present(
+            &mut self,
+            client: &mut Client,
+            chain: &mut Chain,
+        ) -> Result<Option<bool>, String> {
             if !self.begun {
-                return Ok(false);
+                return Ok(None);
             }
             let mode = chain.mode();
             let extent = (mode.width_px, mode.height_px);
             let Some(image) = chain.acquire(client) else {
-                return Ok(false);
+                return Ok(None);
             };
             if self.scene.is_none() {
                 let laid = Scene::new(&self.device, &self.context, extent, image.desc().format)
@@ -358,7 +362,7 @@ mod present {
                 self.scene = Some(laid);
             }
             let Some(scene) = &self.scene else {
-                return Ok(false);
+                return Ok(None);
             };
             if !self.drawn {
                 let mut commands = self.context.command_buffer();
@@ -386,8 +390,8 @@ mod present {
             }])
             .map_err(|why| format!("the frame could not be named: {why}"))?;
             match chain.present(client, (&self.context, &self.queue), whole) {
-                Ok(presented) => Ok(presented),
-                Err(Refused::Window(Errno::WouldBlock)) => Ok(false),
+                Ok(presented) => Ok(Some(presented)),
+                Err(Refused::Window(Errno::WouldBlock)) => Ok(None),
                 Err(refused) => Err(format!("a frame could not be presented: {refused}")),
             }
         }
@@ -564,6 +568,8 @@ mod present {
                 }
                 waited = events.try_wait(client);
             }
+            // Each is a frame given back, which the swapchain now hands out.
+            while client.take_answer().is_some() {}
             let presented = chain
                 .service(client, filled.replace(false))
                 .map_err(|refused| format!("a frame could not be filled: {refused}"))?;
@@ -573,7 +579,9 @@ mod present {
                     return Ok(tally);
                 }
             } else {
-                tally.presented += u64::from(drawing.present(client, chain)?);
+                while let Some(presented) = drawing.present(client, chain)? {
+                    tally.presented += u64::from(presented);
+                }
             }
         }
     }

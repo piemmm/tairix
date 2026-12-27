@@ -27,7 +27,7 @@ mod program {
     use tairix_abi::{CapabilityId, DriverError, Errno};
     use tairix_drv_display_v3d::engine::{Engine, Phase, Record, ResetCause};
     use tairix_drv_display_v3d::hang;
-    use tairix_drv_display_v3d::rt::{drive, RtClock, RtPlatform, Watch};
+    use tairix_drv_display_v3d::rt::{drive, RtClocks, RtPlatform, Watch};
     use tairix_drv_display_v3d::service::{CompileService, SERVICE};
     use tairix_drv_display_v3d::{open, CORE_WINDOW, HUB_WINDOW, REQUIRED_CAPABILITIES};
     use tairix_drvrt::exit::{end, error, step, DriverExit};
@@ -48,6 +48,7 @@ mod program {
     const CLOCK_REFUSED: EventId = EventId(24_954);
     const PROBED: EventId = EventId(24_955);
     const COUNTED: EventId = EventId(24_956);
+    const CLOCKED: EventId = EventId(24_957);
 
     /// Calls one GPU client may hold at once: its threads each waiting on
     /// one.
@@ -93,6 +94,23 @@ mod program {
                     "gpu: a context's end waits for the next reset",
                     &[reason(why)],
                 ),
+                Record::Clocked { rates } => log_event(
+                    Level::Info,
+                    CLOCKED,
+                    "gpu: the rates its clocks run at as it works",
+                    &[
+                        Field {
+                            key: "own_hz",
+                            value: FieldValue::UnsignedInt(rates.own_hz),
+                        },
+                        Field {
+                            key: "memory_hz",
+                            value: rates
+                                .memory_hz
+                                .map_or(FieldValue::Null, FieldValue::UnsignedInt),
+                        },
+                    ],
+                ),
                 Record::ClockRefused { reason: why } => log_event(
                     Level::Warn,
                     CLOCK_REFUSED,
@@ -104,10 +122,13 @@ mod program {
                     "gpu: its registers as a reset stops its work",
                     core::iter::once(Field {
                         key: "work",
-                        value: FieldValue::Str(match work {
-                            Phase::Binning => "binning",
-                            Phase::Rendering => "rendering",
-                            Phase::Computing => "computing",
+                        value: work.map_or(FieldValue::Null, |phase| {
+                            FieldValue::Str(match phase {
+                                Phase::Binning => "binning",
+                                Phase::Rendering => "rendering",
+                                Phase::Drawing => "binning and rendering",
+                                Phase::Computing => "computing",
+                            })
                         }),
                     })
                     .chain(readings(hang::PROBES.iter().map(|&(key, _)| key), probes)),
@@ -159,7 +180,7 @@ mod program {
         hub: WindowGrant<RtGrantSyscalls>,
         core: WindowGrant<RtGrantSyscalls>,
         dma: u64,
-        clock: RtClock,
+        clocks: RtClocks,
         irq: u64,
     }
 
@@ -182,17 +203,17 @@ mod program {
                 &[step("gpu: the node names no DMA grant to make contexts of")],
             ));
         };
-        let Some(link) = host
+        let links = host
             .resources()
             .filter_map(|resource| resource.link_request().ok())
-            .find(|link| link.role() == LinkRole::Clock)
-        else {
+            .filter(|link| link.role() == LinkRole::Clock)
+            .map(|link| ClockClient::new(RtLinkCall::new(link.endpoint()), link));
+        let Some(clocks) = RtClocks::new(links) else {
             return Err(end(
                 DriverExit::NoResources,
                 &[step("gpu: the node names no clock")],
             ));
         };
-        let clock = RtClock::new(ClockClient::new(RtLinkCall::new(link.endpoint()), link));
         if let Err(refused) = host.bind_irq() {
             return Err(end(
                 DriverExit::BringupFailed,
@@ -212,7 +233,7 @@ mod program {
             hub,
             core,
             dma,
-            clock,
+            clocks,
             irq,
         })
     }
@@ -318,7 +339,7 @@ mod program {
             hub,
             core,
             dma,
-            clock,
+            clocks,
             irq,
         } = match granted(&host) {
             Ok(granted) => granted,
@@ -337,7 +358,7 @@ mod program {
                 &[step("gpu: the engine's wake could not be made")],
             );
         }
-        let platform = RtPlatform::new(dma, hub, core, clock, wake);
+        let platform = RtPlatform::new(dma, hub, core, clocks, wake);
         match open(
             platform,
             Log,

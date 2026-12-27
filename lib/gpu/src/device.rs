@@ -802,7 +802,7 @@ impl Fence {
     ///
     /// # Errors
     ///
-    /// [`Error::Lost`] once the context is lost.
+    /// [`Error::Lost`] when the context is lost before it does.
     pub fn is_signalled(&self) -> Result<bool, Error> {
         self.host.reached(self.context, self.timeline, self.value)
     }

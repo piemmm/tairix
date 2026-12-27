@@ -12,7 +12,7 @@
 //! coverage state; and by no fragment stage, or by one writing flat or
 //! interpolated colours, discarding, writing or reading its coverage, writing
 //! its depth, or counting its fragments in a buffer, its tests asked for first
-//! or not.
+//! or not. A draw may be moved by what one before it counted.
 //! What a scene draws is exact in every number either device holds — places on
 //! 64ths of a pixel, colours 256ths, W a power of two — so both leave the same
 //! bytes, but where a colour is interpolated or averaged, which may leave a
@@ -21,21 +21,25 @@
 //! one, which it holds alike: there every blend a target's range cuts short is
 //! drawn over again.
 //!
-//! Scenes run a few to a context, on a GPU now and then answering late or
-//! asking for more of the binner's memory than its lists take. The invariants
-//! are:
+//! Scenes run a few to a context, queued one after another or all at once, on a
+//! GPU answering as it is given work, or late, or running its queues in an
+//! order of its own and as the driver looks at it, now and then asking for more
+//! of the binner's memory than its lists take. The invariants are:
 //!
 //! 1. Nothing panics, and the engine settles every scene, answered done.
 //! 2. Every target, depth, stencil and buffer is as the software device leaves
 //!    it.
-//! 3. The model records no breach of a rule the GPU or the kernel sets, and
-//!    the engine nothing at all.
+//! 3. The model records no breach of a rule the GPU or the kernel sets, work
+//!    beside other work it shares what either writes with among them, and the
+//!    engine nothing at all.
 //! 4. Once a round's context is gone, every domain and carve is given back.
 //! 5. A sweep reaches every topology, every kind of fragment stage, the early
 //!    depth buffer, a frame resolved past its tiles, a blend made by the
 //!    fragment stage, the binner's asking for memory, depths laid beside a
 //!    colour left as it is and over depths a program wrote, tests asked for
-//!    first over either, and fragments the GPU runs before it tests them.
+//!    first over either, fragments the GPU runs before it tests them, a frame
+//!    binned while another is rendered, and a draw moved by what one before it
+//!    counted.
 //!
 //! Under plain `cargo test` it draws a few rounds, and more until each of those
 //! paths is reached, so none is missed by chance; under `cargo xtask fuzz` it
@@ -55,7 +59,9 @@ use tairix_drv_display_v3d::target::{ColourForm, DepthForm};
 use tairix_drvrt::Recorder;
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::compute::{Given, SoftwareGpu};
-use tairix_gpu::testing::draw::{tested_first, Pictures, Scene, SceneCount, SceneDraw, ScenePass};
+use tairix_gpu::testing::draw::{
+    tested_first, Drawn, Pictures, Scene, SceneCount, SceneDraw, ScenePass, Shares,
+};
 use tairix_gpu::{
     Aspects, Blend, BlendFactor, BlendOp, ClearValue, ColourMask, ColourTarget, CompareOp,
     ContextDesc, CullMode, DepthBias, DepthStencilState, Device, Format, FrontFace, IndexFormat,
@@ -202,24 +208,42 @@ enum Tones {
 }
 
 /// A vertex stage placing each vertex where its attributes say, moved by its
-/// instance's, and giving its colour flat and smooth.
-const PLACES: &str = "
-struct Placed {
+/// instance's and, where `counted`, by what a buffer holds at its number, and
+/// giving its colour flat and smooth.
+fn placer(counted: bool) -> String {
+    let (declared, moved) = if counted {
+        (
+            format!("@group(0) @binding(1) var<storage, read> seen: array<u32, {COUNTS}>;"),
+            format!(
+                "let count = seen[(i * 41u) % {COUNTS}u];
+    let moved = vec2f(vec2u(count, count >> 8u) & vec2u(63u)) / 256.0;"
+            ),
+        )
+    } else {
+        (String::new(), String::from("let moved = vec2f(0.0);"))
+    };
+    format!(
+        "{declared}
+struct Placed {{
     @builtin(position) at: vec4f,
     @location(0) @interpolate(flat) tint: vec4u,
     @location(1) smooth_tint: vec4f,
-}
+}}
 @vertex fn places(
+    @builtin(vertex_index) i: u32,
     @location(0) at: vec4f,
     @location(1) tint: vec4u,
     @location(2) shift: vec2f,
-) -> Placed {
+) -> Placed {{
+    {moved}
     var placed: Placed;
-    placed.at = vec4f(at.xy + shift * at.w, at.zw);
+    placed.at = vec4f(at.xy + (shift + moved) * at.w, at.zw);
     placed.tint = tint;
     placed.smooth_tint = vec4f(tint) / 256.0;
     return placed;
-}";
+}}"
+    )
+}
 
 /// A fragment stage painting `targets` as `paints` says, in `tones`.
 fn painter(paints: Paints, targets: &[Format], samples: u32, tones: Tones) -> String {
@@ -331,6 +355,8 @@ struct OwnedDraw {
     vertex: Vec<u8>,
     fragment: Option<Vec<u8>>,
     given: Vec<Vec<Given>>,
+    /// The counts moving its vertices: those of an earlier draw of its scene's.
+    shares: Vec<Shares>,
     /// Whether its tests are asked for first, where it stores.
     stores: Option<bool>,
     layout: Vec<Fed>,
@@ -399,7 +425,7 @@ struct OwnedScene {
 
 /// The paths the harness exists to reach beside each topology and each kind of
 /// fragment stage.
-const PATHS: [&str; 14] = [
+const PATHS: [&str; 17] = [
     "depth alone",
     "indexed",
     "read from records",
@@ -414,6 +440,9 @@ const PATHS: [&str; 14] = [
     "depth alone beside a colour",
     "depth alone over depths a program wrote",
     "tested first over depths laid alone",
+    "binned beside another's rendering",
+    "moved by what an earlier draw counted",
+    "several scenes queued at once",
 ];
 
 /// Each path a sweep has reached, by name.
@@ -563,7 +592,7 @@ fn floats(values: &[f32]) -> impl Iterator<Item = u8> + '_ {
     values.iter().flat_map(|value| value.to_le_bytes())
 }
 
-/// The buffers feeding [`PLACES`]: `places` and a colour each, beside each
+/// The buffers feeding [`placer`]'s: `places` and a colour each, beside each
 /// other or apart, and `instances`' shifts, now and then cut short.
 fn fed(rng: &mut Prng, places: &[[f32; 4]], instances: usize) -> Vec<Fed> {
     let attribute = |location, format, offset| VertexAttribute {
@@ -867,21 +896,55 @@ impl Attached<'_> {
             .collect()
     }
 
-    /// A draw over them.
-    fn draw(&self, rng: &mut Prng, seen: &mut Seen) -> OwnedDraw {
-        let formats = self.formats();
-        let paints = if self.tones == Tones::Smooth && rng.below(2) == 0 {
-            Paints::Smooth
-        } else if rng.below(4) == 0 {
-            Paints::Stores
-        } else {
-            loop {
-                let paints = *rng.pick(&PAINTS);
-                if paints != Paints::Smooth {
-                    break paints;
-                }
+    /// What a draw over them may paint.
+    fn paints(&self, rng: &mut Prng) -> Paints {
+        if self.tones == Tones::Smooth && rng.below(2) == 0 {
+            return Paints::Smooth;
+        }
+        if rng.below(4) == 0 {
+            return Paints::Stores;
+        }
+        loop {
+            let paints = *rng.pick(&PAINTS);
+            if paints != Paints::Smooth {
+                return paints;
             }
-        };
+        }
+    }
+
+    /// The fragment stage painting `paints` over them, tested before it runs
+    /// where `first`.
+    fn painter(&self, paints: Paints, first: bool) -> Vec<u8> {
+        let module = compiled(&painter(paints, &self.formats(), self.samples, self.tones));
+        if first {
+            let module = Module::decode(&module).expect("decoded");
+            tested_first(&module).expect("a fragment stage's")
+        } else {
+            module
+        }
+    }
+
+    /// How a draw over them tests and writes depth and stencil, where they have
+    /// either, its corners at one depth where `level`.
+    fn depth_state(&self, rng: &mut Prng, level: bool) -> Option<DepthStencilState> {
+        let mut state = depth_stencil(rng, self.depth_stencil?);
+        if !level {
+            // Depths a rounding apart are not compared for being alike.
+            state.depth_compare = *rng.pick(&[
+                CompareOp::Less,
+                CompareOp::Greater,
+                CompareOp::Always,
+                CompareOp::Never,
+            ]);
+        }
+        Some(state)
+    }
+
+    /// A draw over them, `counted` the scene's draws before it that count their
+    /// fragments.
+    fn draw(&self, rng: &mut Prng, counted: &[usize], seen: &mut Seen) -> OwnedDraw {
+        let formats = self.formats();
+        let paints = self.paints(rng);
         let painted = rng.below(if formats.is_empty() { 2 } else { 5 }) != 0;
         // Whether samples its tests dropped are among those a stage tested
         // first reads itself covering is a device's own.
@@ -918,34 +981,34 @@ impl Attached<'_> {
         let floats = formats
             .first()
             .is_some_and(|format| format.component() == Component::Float);
-        let mut state = self.depth_stencil.map(|format| depth_stencil(rng, format));
-        if !level {
-            // Depths a rounding apart are not compared for being alike.
-            if let Some(state) = &mut state {
-                state.depth_compare = *rng.pick(&[
-                    CompareOp::Less,
-                    CompareOp::Greater,
-                    CompareOp::Always,
-                    CompareOp::Never,
-                ]);
-            }
-        }
+        let depth_stencil = self.depth_state(rng, level);
         let stores = painted && paints == Paints::Stores;
+        let moved = !counted.is_empty() && rng.below(2) == 0;
+        let shares = moved.then(|| {
+            seen.note(PATHS[15]);
+            Shares {
+                binding: 1,
+                draw: *rng.pick(counted),
+                given: 0,
+            }
+        });
+        // What it counts in, and an empty place for what moves it.
+        let counts = if stores {
+            vec![Given::Buffer(vec![0; COUNTS])]
+        } else {
+            Vec::new()
+        };
         OwnedDraw {
-            vertex: compiled(PLACES),
-            fragment: painted.then(|| {
-                let module = compiled(&painter(paints, &formats, self.samples, self.tones));
-                if first {
-                    let module = Module::decode(&module).expect("decoded");
-                    tested_first(&module).expect("a fragment stage's")
-                } else {
-                    module
-                }
-            }),
-            given: stores
-                .then(|| vec![Given::Buffer(vec![0; COUNTS])])
-                .into_iter()
-                .collect(),
+            vertex: compiled(&placer(moved)),
+            fragment: painted.then(|| self.painter(paints, first)),
+            given: if moved {
+                vec![counts, Vec::new()]
+            } else if stores {
+                vec![counts]
+            } else {
+                Vec::new()
+            },
+            shares: shares.into_iter().collect(),
             stores: stores.then_some(first),
             layout,
             indices,
@@ -953,7 +1016,7 @@ impl Attached<'_> {
             topology,
             restart: restarts,
             rasterization: rasterization(rng, (self.depth_stencil, level)),
-            depth_stencil: state,
+            depth_stencil,
             multisample: Multisample {
                 samples: self.samples,
                 mask: match (rng.below(4), self.samples) {
@@ -970,7 +1033,15 @@ impl Attached<'_> {
         }
     }
 
-    fn pass(&self, rng: &mut Prng, first: bool, seen: &mut Seen) -> OwnedPass {
+    /// A pass over them, their first where `first`: `counted` the scene's draws
+    /// before it, where each counts its fragments.
+    fn pass(
+        &self,
+        rng: &mut Prng,
+        first: bool,
+        counted: &mut Vec<bool>,
+        seen: &mut Seen,
+    ) -> OwnedPass {
         let load = |rng: &mut Prng, value: ClearValue| {
             if first || rng.below(2) == 0 {
                 Load::Clear(value)
@@ -1012,7 +1083,11 @@ impl Attached<'_> {
         // Now and then enough of them that their lists outgrow what the
         // binner starts with.
         let draws = if rng.below(6) == 0 { 12 } else { rng.below(5) };
-        let draws: Vec<OwnedDraw> = (0..draws).map(|_| self.draw(rng, seen)).collect();
+        // Only what a pass before counted: a pass's own draws come in no order
+        // a vertex stage may lean on.
+        let before: Vec<usize> = (0..counted.len()).filter(|&at| counted[at]).collect();
+        let draws: Vec<OwnedDraw> = (0..draws).map(|_| self.draw(rng, &before, seen)).collect();
+        counted.extend(draws.iter().map(|draw| draw.stores.is_some()));
         // One storing whatever its tests say writes its own depth.
         let writes = |draw: &OwnedDraw| draw.stores == Some(false);
         let lays = |draw: &OwnedDraw| {
@@ -1078,8 +1153,9 @@ fn scene(rng: &mut Prng, seen: &mut Seen) -> OwnedScene {
             Tones::Wholes,
         ]),
     };
+    let mut counted = Vec::new();
     let passes = (0..=rng.below(3))
-        .map(|at| attached.pass(rng, at == 0, seen))
+        .map(|at| attached.pass(rng, at == 0, &mut counted, seen))
         .collect();
     let tones = attached.tones;
     OwnedScene {
@@ -1156,6 +1232,7 @@ impl OwnedDraw {
             fragment: self.fragment.as_deref().map(admitted),
             push: &[],
             given: &self.given,
+            shares: &self.shares,
             buffers: &borrowed.buffers,
             indices: self
                 .indices
@@ -1177,17 +1254,20 @@ impl OwnedDraw {
 }
 
 impl OwnedScene {
-    /// Hand `draw` it as a device draws it.
-    fn with<T>(&self, draw: impl FnOnce(Scene<'_>) -> T) -> T {
-        let borrowed: Vec<Vec<Borrowed<'_>>> = self
-            .passes
-            .iter()
+    /// What it borrows of each pass's draws.
+    fn borrowed(&self) -> Vec<Vec<Borrowed<'_>>> {
+        let passes = self.passes.iter();
+        passes
             .map(|pass| pass.draws.iter().map(OwnedDraw::borrowed).collect())
-            .collect();
+            .collect()
+    }
+
+    /// It as a device draws it.
+    fn drawn<'a>(&'a self, borrowed: &'a [Vec<Borrowed<'a>>]) -> Scene<'a> {
         let passes = self
             .passes
             .iter()
-            .zip(&borrowed)
+            .zip(borrowed)
             .map(|(pass, borrowed)| ScenePass {
                 loads: &pass.loads,
                 depth_load: pass.depth_load,
@@ -1200,15 +1280,16 @@ impl OwnedScene {
                     .zip(borrowed)
                     .map(|(draw, borrowed)| draw.drawn(borrowed))
                     .collect(),
+                copied: &[],
             })
             .collect();
-        draw(Scene {
+        Scene {
             extent: self.extent,
             samples: self.samples,
             colour: &self.colour,
             depth_stencil: self.depth_stencil,
             passes,
-        })
+        }
     }
 
     /// How each draw writes target `at`, with its blend's constant.
@@ -1336,7 +1417,7 @@ impl Rig {
     fn settle(&mut self) {
         for _ in 0..STEPS {
             let sent = self.model.counts().nudges;
-            self.engine.step();
+            while self.engine.step() {}
             let landed = self.model.deliver();
             let raised = self.model.raised();
             let nudged = self.model.counts().nudges != sent;
@@ -1347,35 +1428,55 @@ impl Rig {
         panic!("the engine never settled");
     }
 
-    /// A few scenes drawn in one context, each held to `software`'s.
+    /// A few scenes drawn in one context, each held to `software`'s: queued one
+    /// after another's end, or all before any is run.
     fn round(&mut self, rng: &mut Prng, software: &SoftwareGpu, seen: &mut Seen) {
         let context = self
             .device
             .create_context(&ContextDesc::default())
             .expect("a context");
-        for _ in 0..=rng.below(SCENES) {
+        let mut left = 1 + rng.below(SCENES);
+        while left > 0 {
+            let at_once = if rng.below(2) == 0 { left } else { 1 };
+            left -= at_once;
+            if at_once > 1 {
+                seen.note(PATHS[16]);
+            }
+            let (late, order) = match rng.below(3) {
+                0 => (false, None),
+                1 => (true, None),
+                _ => (true, Some(rng.next_u64())),
+            };
             self.model.set(Knobs {
-                late: rng.below(2) == 0,
+                late,
+                order,
                 // A transfer's frame may ask once, and a pass's own lists may
                 // ask for more.
                 out_of_memory: u8::from(rng.below(4) == 0),
                 ..Knobs::default()
             });
-            let scene = scene(rng, seen);
-            let drawn = scene.with(|scene| {
-                let drawn = scene.draw(&context, DEADLINE).expect("submitted");
-                self.settle();
-                assert_eq!(self.model.breaches(), [], "no rule the GPU sets broken");
-                assert_eq!(
-                    *self.records.0.lock().expect("unpoisoned"),
-                    [],
-                    "nothing amiss"
-                );
+            let scenes: Vec<OwnedScene> = (0..at_once).map(|_| scene(rng, seen)).collect();
+            let borrowed: Vec<_> = scenes.iter().map(OwnedScene::borrowed).collect();
+            let given = || scenes.iter().zip(&borrowed);
+            let drawn: Vec<Drawn<'_>> = given()
+                .map(|(scene, borrowed)| {
+                    let scene = scene.drawn(borrowed);
+                    scene.draw(&context, DEADLINE).expect("submitted")
+                })
+                .collect();
+            self.settle();
+            assert_eq!(self.model.breaches(), [], "no rule the GPU sets broken");
+            {
+                let records = self.records.0.lock().expect("unpoisoned");
+                let amiss = !matches!(records[..], [Record::Clocked { .. }]);
+                assert!(!amiss, "{records:?}");
+            }
+            for ((scene, borrowed), drawn) in given().zip(&drawn) {
                 drawn.fence().wait(Duration64::ZERO).expect("done");
-                drawn.pictures().expect("read back")
-            });
-            let expected = scene.with(|scene| software.draw(scene).expect("drawn by software"));
-            scene.agree(&drawn, &expected);
+                let expected = software.draw(scene.drawn(borrowed));
+                let drawn = drawn.pictures().expect("read back");
+                scene.agree(&drawn, &expected.expect("drawn by software"));
+            }
         }
         drop(context);
         self.settle();
@@ -1394,6 +1495,9 @@ impl Rig {
         }
         if counts.untested > 0 {
             seen.note(PATHS[10]);
+        }
+        if counts.beside > 0 {
+            seen.note(PATHS[14]);
         }
     }
 }

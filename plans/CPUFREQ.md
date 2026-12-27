@@ -156,22 +156,22 @@ holds exactly, is that a lazy read equals a commit at the same instant.
 
 A user-space driver `devmgr` autoloads on a discovered
 `raspberrypi,firmware-clocks` node. It is that node's one driver, so it also
-serves the display's firmware clocks over `clock-v1` (`plans/SOUND.md`
-SND19g); the mechanism runs on a thread of its own and touches only the ARM
-clock. **`CAP_CPUFREQ` must be in the autoload
-gate's delegatable set** (`unlock_service::autoload_caps`) or the matched
-driver is refused for capability escalation and never loads — the board then
-runs at whatever rate the boot floor left, with the refusal visible only as
-`id=7006` in the boot log. That grant was missing when the subsystem first
-shipped: the capability was defined and enforced with no principal able to
-hand it over, which is the failure the charter's capability-minimalism rule
-names. The general drift check is `plans/CAPABILITY_USE.md` CU8; the driver's
-own set is one definition (`REQUIRED_CAPABILITIES`) that both its signed
-manifest and the program read. It maps no MMIO and takes no interrupt:
-its only path to the clock is the `vcmailbox` service. It reports the range
-the firmware declares — never a board constant, so an overclocked board is
-driven over its own range — takes the mechanism role, and parks in the kernel
-applying targets.
+serves the display's and the GPU's firmware clocks over `clock-v1`
+(`plans/SOUND.md` SND19g, `plans/GPU.md` GP9.14); the mechanism runs on a thread
+of its own and touches the ARM clock, and the core clock beside its links ("The
+core clock follows the CPUs" below). **`CAP_CPUFREQ` must be in the autoload
+gate's delegatable set** (`unlock_service::autoload_caps`) or the matched driver
+is refused for capability escalation and never loads — the board then runs at
+whatever rate the boot floor left, with the refusal visible only as `id=7006` in
+the boot log. That grant was missing when the subsystem first shipped: the
+capability was defined and enforced with no principal able to hand it over,
+which is the failure the charter's capability-minimalism rule names. The general
+drift check is `plans/CAPABILITY_USE.md` CU8; the driver's own set is one
+definition (`REQUIRED_CAPABILITIES`) that both its signed manifest and the
+program read. It maps no MMIO and takes no interrupt: its only path to the clock
+is the `vcmailbox` service. It reports the range the firmware declares — never a
+board constant, so an overclocked board is driven over its own range — takes the
+mechanism role, and parks in the kernel applying targets.
 
 It does **not** report the applied rate back. The firmware clamps and rounds,
 so the request is not the truth, and the kernel has a better witness: the
@@ -202,6 +202,19 @@ covered now: the encoder's wire layout
 (`a_set_without_the_turbo_word_cannot_lower_the_clock`, the mock models the
 word), and the driver end to end
 (`the_governor_can_lower_the_clock_as_well_as_raise_it`).
+
+**The core clock follows the CPUs.** On this SoC the core clock is the CPUs'
+way to memory as well as the display engine's and the GPU's, and because every
+request skips the firmware's turbo transition nothing raises it with the ARM
+clock: once the firmware's own boot turbo ends, a minute in, it sits at what
+the screen takes. Measured on a Pi 4B at 1080p, ARM at 1.5 GHz, 200 MHz against
+500: a core copies 4 MiB in 3.4 ms against 1.65, reads as much out of the GPU's
+uncached memory in 173 ms against 124, and the GPU draws a 1280×720 game frame
+in 89.5 ms against 78.4. So the driver holds it at its most while the
+governor's target is above the ARM clock's least (`CoreClock::follow`), as the
+firmware's transition would, and lets it down with the CPUs, never below its
+links' floor. It is the driver's own: another mechanism's part has clocks of
+its own to raise, and the governor asks for a CPU rate alone.
 
 ## The seam
 

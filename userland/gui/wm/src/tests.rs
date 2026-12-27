@@ -102,7 +102,7 @@ impl FrameRegion for FrameBytes {
 pub(crate) fn client_frame(
     picture: &Surface,
     shape: &DisplayMode,
-) -> (SharedFrame, alloc::rc::Rc<FrameBytes>) {
+) -> (SharedFrame, alloc::sync::Arc<FrameBytes>) {
     let mut bytes = alloc::vec![0; (shape.stride_bytes * shape.height_px) as usize];
     winframe::encode(
         picture,
@@ -113,9 +113,21 @@ pub(crate) fn client_frame(
     )
     .expect("encoded");
     let len = bytes.len();
-    let region = alloc::rc::Rc::new(FrameBytes(bytes));
-    let held: alloc::rc::Rc<dyn FrameRegion> = region.clone();
+    let region = alloc::sync::Arc::new(FrameBytes(bytes));
+    let held: alloc::sync::Arc<dyn FrameRegion> = region.clone();
     (SharedFrame::new(held, 0, len).expect("one frame"), region)
+}
+
+/// A window at `origin` its client has presented `picture` to, as every window
+/// an application draws is.
+pub(crate) fn add_client_window(c: &mut Compositor, origin: Point, picture: &Surface) -> WindowId {
+    let shape = mode(picture.width(), picture.height());
+    let id = c.add_unpresented_window(origin, shape.width_px, shape.height_px);
+    assert!(c.set_visible(id, true));
+    let (frame, _) = client_frame(picture, &shape);
+    c.show_client_frame(id, frame, &shape, &Region::new())
+        .expect("shown");
+    id
 }
 
 /// A capture tap over the whole of `c`'s desktop, showing the pointer where
@@ -128,7 +140,8 @@ pub(crate) fn whole_tap(c: &Compositor, pointer: bool) -> CaptureTap {
     }
 }
 
-/// `tap` armed on `c`, and its whole area composed into a picture of its own.
+/// `tap` left armed on `c`, and its whole area composed into a picture of its
+/// own.
 pub(crate) fn captured(c: &mut Compositor, tap: CaptureTap) -> Surface {
     let area = tap.area;
     c.arm_capture(tap).expect("the tap lies on the desktop");
@@ -138,23 +151,60 @@ pub(crate) fn captured(c: &mut Compositor, tap: CaptureTap) -> Surface {
     picture
 }
 
-/// Convert a client present at the window's *current* client size, as the
-/// session's present bridge does, and return the conversion's own value.
+/// Present window `id`'s picture at its *current* client size as its client
+/// would, painted by `paint`, which answers what it changed.
 ///
 /// A test that presents at a size the window is not laid out for asks for
-/// that size explicitly instead, so a stale-geometry present is always
-/// visible at the call site rather than hidden in a helper.
+/// that size explicitly instead ([`present_sized`]), so a stale-geometry
+/// present is always visible at the call site rather than hidden in a helper.
 fn present_content<T>(
     comp: &mut Compositor,
     id: WindowId,
-    convert: impl FnOnce(&mut Surface) -> (T, Rect),
+    paint: impl FnOnce(&mut Surface) -> (T, Rect),
 ) -> Option<T> {
-    let (w, h) = comp.window(id)?.client_size();
-    comp.present_window_content(id, w, h, |surface, changed| {
-        let (out, rect) = convert(surface);
+    let size = comp.window(id)?.client_size();
+    present_sized(comp, id, size, |surface, changed| {
+        let (out, rect) = paint(surface);
         changed.add(rect);
         out
     })
+}
+
+/// Present window `id`'s picture at `size` as its client would: a frame of what
+/// the window shows where it is that size already, and of nothing otherwise,
+/// painted by `paint`, which adds what it changed to the region it is handed.
+pub(crate) fn present_sized<T>(
+    comp: &mut Compositor,
+    id: WindowId,
+    size: (u32, u32),
+    paint: impl FnOnce(&mut Surface, &mut Region) -> T,
+) -> Option<T> {
+    let window = comp.window(id)?;
+    let mut picture = Surface::new(size.0, size.1)?;
+    if window.content_size() == Some(size) {
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                picture.set(x, y, window.content_pixel(x, y)?);
+            }
+        }
+    }
+    let mut changed = Region::new();
+    let out = paint(&mut picture, &mut changed);
+    let shape = mode(size.0, size.1);
+    let (frame, _) = client_frame(&picture, &shape);
+    comp.show_client_frame(id, frame, &shape, &changed).ok()?;
+    Some(out)
+}
+
+/// Window `id`'s pixel at `(x, y)` of its client area as software shows it, its
+/// view over its content.
+pub(crate) fn shown_pixel(comp: &Compositor, id: WindowId, x: u32, y: u32) -> Option<Pixel> {
+    let window = comp.window(id)?;
+    let (width, height) = window.content_size()?;
+    let mut row = alloc::vec![Pixel::TRANSPARENT; usize::try_from(width).ok()?];
+    let picture = crate::window::WindowPicture(window);
+    (y < height).then(|| tairix_raster::PixelRows::read_row(&picture, y, &mut row))?;
+    row.get(usize::try_from(x).ok()?).copied()
 }
 
 /// Fill `colour` over exactly the rectangles a layer or window repaint handed
@@ -1692,7 +1742,7 @@ fn replacing_a_surface_always_marks_damage() {
 #[test]
 fn a_content_edit_marks_only_the_rectangle_it_reports() {
     let mut c = new_compositor(mode(32, 32), BLUE).expect("compositor");
-    let id = c.add_window(Point::new(4, 4), opaque(16, 16, RED));
+    let id = add_client_window(&mut c, Point::new(4, 4), &opaque(16, 16, RED));
     c.composite();
 
     let green = Color::rgb(0, 255, 0);
@@ -1731,7 +1781,7 @@ fn content_damage_is_offset_by_a_decorated_window_frame() {
 #[test]
 fn content_damage_larger_than_the_window_is_clipped_to_its_client() {
     let mut c = new_compositor(mode(32, 32), BLUE).expect("compositor");
-    let id = c.add_window(Point::new(20, 20), opaque(8, 8, RED));
+    let id = add_client_window(&mut c, Point::new(20, 20), &opaque(8, 8, RED));
     c.add_window(Point::new(0, 0), opaque(8, 8, BLUE));
     c.composite();
     let client = c.window_client_rect(id).expect("client");
@@ -1745,7 +1795,7 @@ fn content_damage_larger_than_the_window_is_clipped_to_its_client() {
 #[test]
 fn an_empty_content_damage_marks_nothing_although_the_edit_ran() {
     let mut c = new_compositor(mode(16, 16), BLUE).expect("compositor");
-    let id = c.add_window(Point::new(2, 2), opaque(4, 4, RED));
+    let id = add_client_window(&mut c, Point::new(2, 2), &opaque(4, 4, RED));
     c.composite();
 
     let mut ran = false;
@@ -1766,7 +1816,7 @@ fn an_empty_content_damage_marks_nothing_although_the_edit_ran() {
 fn editing_an_unknown_window_never_runs_the_edit() {
     let mut c = new_compositor(mode(16, 16), BLUE).expect("compositor");
     let mut ran = false;
-    let edited = c.present_window_content(WindowId(9_999), 4, 4, |_surface, changed| {
+    let edited = present_sized(&mut c, WindowId(9_999), (4, 4), |_surface, changed| {
         ran = true;
         changed.add(Rect::new(0, 0, 4, 4));
     });
@@ -3609,7 +3659,7 @@ fn paint_dot(content: &mut Surface) -> (bool, Rect) {
 /// against a from-scratch one of the very same scene.
 fn frosted_block(x: i32, dot: bool, radius: u16) -> (Compositor, WindowId) {
     let mut c = new_compositor(mode(16, 8), BLUE).expect("compositor");
-    let block = c.add_window(Point::new(x, 0), opaque(3, 8, RED));
+    let block = add_client_window(&mut c, Point::new(x, 0), &opaque(3, 8, RED));
     let glass = c.add_window(Point::new(4, 0), clear(8, 8));
     assert!(c.set_backdrop_blur(glass, radius));
     if dot {
@@ -3692,7 +3742,7 @@ fn a_change_beneath_overlapping_frosts_recomposes_its_reach_in_each() {
     // though none were frosted — so a change beneath both recomposes the
     // frost's reach of it in each and no more, and the overlap cannot seam.
     let mut both = BothWays::new(mode(20, 10));
-    let block = both.both(|c| c.add_window(Point::new(5, 0), opaque(4, 10, RED)));
+    let block = both.both(|c| add_client_window(c, Point::new(5, 0), &opaque(4, 10, RED)));
     let left = both.both(|c| c.add_window(Point::ORIGIN, clear(8, 10)));
     let right = both.both(|c| c.add_window(Point::new(6, 0), clear(8, 10)));
     both.both(|c| c.set_backdrop_blur(left, 1));
@@ -4741,7 +4791,7 @@ fn with_reduced_motion(base: &Theme) -> Theme {
 /// resize grabber, so the furniture renders as it would on a real desktop.
 fn decorated_compositor() -> (Compositor, WindowId) {
     let mut c = new_compositor(mode(320, 240), BLUE).expect("compositor");
-    let id = c.add_window(Point::new(20, 20), opaque(240, 150, RED));
+    let id = add_client_window(&mut c, Point::new(20, 20), &opaque(240, 150, RED));
     assert!(c.set_window_frame(id, WindowFrame::new(decorated())));
     (c, id)
 }
@@ -4825,7 +4875,7 @@ fn a_scattered_present_marks_exactly_its_rectangles_on_screen() {
         scattered.add(Rect::new(left, top, 3, 2));
     }
     scattered.add(Rect::new(i32::try_from(width).expect("small") - 2, 0, 9, 1));
-    c.present_window_content(id, width, height, |_surface, changed| {
+    present_sized(&mut c, id, (width, height), |_surface, changed| {
         changed.add_region(&scattered);
     })
     .expect("presented");
@@ -6554,14 +6604,15 @@ fn a_resize_grab_leaves_the_clients_own_pixels_alone() {
             client,
             "the frame tracks the pointer, or this proves nothing"
         );
-        let content = window.content().expect("the client keeps its pixels");
         assert_eq!(
-            (content.width(), content.height()),
-            client,
-            "the frame resized; the client's buffer did not"
+            window.content_size(),
+            Some(client),
+            "the frame resized; the client's pixels did not"
         );
         assert!(
-            content.pixels().iter().all(|p| *p == GREEN.premultiply()),
+            (0..client.1)
+                .all(|y| (0..client.0)
+                    .all(|x| window.content_pixel(x, y) == Some(GREEN.premultiply()))),
             "not one client pixel is disturbed by a frame resize"
         );
     }
@@ -6631,17 +6682,11 @@ fn a_client_presenting_short_of_its_frame_leaves_no_gap_at_the_decoration() {
     let (mut c, id) = decorated_compositor();
     let (client_w, client_h) = c.window(id).expect("window").client_size();
     let (short_w, short_h) = (client_w - 5, client_h - 3);
-    assert!(c
-        .present_window_content(id, short_w, short_h, |surface, changed| {
-            let (w, h) = (surface.width(), surface.height());
-            for y in 0..h {
-                for x in 0..w {
-                    surface.set(x, y, GREEN.premultiply());
-                }
-            }
-            changed.add(Rect::new(0, 0, w, h));
-        })
-        .is_some());
+    let presented = present_sized(&mut c, id, (short_w, short_h), |surface, changed| {
+        surface.fill(GREEN);
+        changed.add(Rect::new(0, 0, short_w, short_h));
+    });
+    assert!(presented.is_some());
     c.composite();
 
     let client = c.window_client_rect(id).expect("client rect");
@@ -6691,7 +6736,7 @@ fn an_undecorated_window_has_no_plate_and_draws_only_what_it_presented() {
 #[test]
 fn a_present_at_a_new_size_re_establishes_the_buffer_and_repaints_the_client() {
     let mut c = new_compositor(mode(64, 64), BLUE).expect("compositor");
-    let id = c.add_window(Point::new(4, 4), opaque(8, 8, RED));
+    let id = add_client_window(&mut c, Point::new(4, 4), &opaque(8, 8, RED));
     c.composite();
     // The resize has settled: the frame reserves the new client size and the
     // client re-renders at it.
@@ -6700,7 +6745,7 @@ fn a_present_at_a_new_size_re_establishes_the_buffer_and_repaints_the_client() {
     let client = c.window_client_rect(id).expect("client");
     assert_eq!(client, Rect::new(4, 4, 12, 12));
 
-    let blank = c.present_window_content(id, 12, 12, |surface, _changed| {
+    let blank = present_sized(&mut c, id, (12, 12), |surface, _changed| {
         surface.pixels().iter().all(|p| *p == Pixel::TRANSPARENT)
     });
     assert_eq!(
@@ -9025,8 +9070,8 @@ pub(crate) fn unbudgeted_compositor(mode: DisplayMode) -> Compositor {
 #[test]
 fn every_change_around_a_frosted_window_composes_the_frame_a_fresh_blur_would() {
     let mut both = BothWays::new(mode(40, 24));
-    let under = both.both(|c| c.add_window(Point::ORIGIN, opaque(40, 24, GREEN)));
-    let glass = both.both(|c| c.add_window(Point::new(6, 4), clear(20, 14)));
+    let under = both.both(|c| add_client_window(c, Point::ORIGIN, &opaque(40, 24, GREEN)));
+    let glass = both.both(|c| add_client_window(c, Point::new(6, 4), &clear(20, 14)));
     let over = both.both(|c| c.add_window(Point::new(30, 2), opaque(8, 8, RED)));
     both.both(|c| c.set_backdrop_blur(glass, 3));
     both.settle("the first frost");
@@ -9113,7 +9158,7 @@ fn every_change_around_a_frosted_window_composes_the_frame_a_fresh_blur_would() 
     both.settle("the window above raised");
 
     // A second frost overlapping the first, so each reads what the other wrote.
-    let second = both.both(|c| c.add_window(Point::new(18, 8), clear(16, 12)));
+    let second = both.both(|c| add_client_window(c, Point::new(18, 8), &clear(16, 12)));
     both.both(|c| c.set_backdrop_blur(second, 4));
     both.settle("a second overlapping frost");
     both.both(|c| present_content(c, second, paint_dot));
@@ -9309,8 +9354,8 @@ fn every_change_around_a_translucent_window_composes_the_frame_a_fresh_one_would
     // kept one it should not have differs from a frame that composed the stack
     // afresh.
     let mut both = BothWays::new(mode(40, 24));
-    let under = both.both(|c| c.add_window(Point::ORIGIN, opaque(40, 24, GREEN)));
-    let glass = both.both(|c| c.add_window(Point::new(6, 4), opaque(20, 14, RED)));
+    let under = both.both(|c| add_client_window(c, Point::ORIGIN, &opaque(40, 24, GREEN)));
+    let glass = both.both(|c| add_client_window(c, Point::new(6, 4), &opaque(20, 14, RED)));
     let over = both.both(|c| c.add_window(Point::new(30, 2), opaque(8, 8, BLUE)));
     both.both(|c| c.set_opacity(glass, 160));
     both.settle("the first translucent backdrop");
@@ -9438,8 +9483,8 @@ fn a_reused_frost_spares_composing_the_layers_it_covers() {
     // first is work the copy throws away. The window's own pixels still blend
     // over the frost — one contribution per pixel — and nothing else does.
     let mut c = new_compositor(mode(40, 24), BLUE).expect("compositor");
-    let under = c.add_window(Point::ORIGIN, opaque(40, 24, GREEN));
-    let glass = c.add_window(Point::new(6, 4), clear(20, 14));
+    let under = add_client_window(&mut c, Point::ORIGIN, &opaque(40, 24, GREEN));
+    let glass = add_client_window(&mut c, Point::new(6, 4), &clear(20, 14));
     assert!(c.set_backdrop_blur(glass, 3));
     // Translucent as well as frosted, which is the window this is about: an
     // opaque one would have its pixels copied rather than blended.
@@ -9475,9 +9520,9 @@ fn a_reused_frost_spares_composing_the_layers_it_covers() {
 #[test]
 fn each_frame_asks_about_a_frost_once_and_records_what_it_got() {
     let mut c = new_compositor(mode(40, 24), BLUE).expect("compositor");
-    let under = c.add_window(Point::ORIGIN, opaque(40, 24, GREEN));
-    let glass = c.add_window(Point::ORIGIN, clear(20, 14));
-    let away = c.add_window(Point::new(30, 18), opaque(8, 5, RED));
+    let under = add_client_window(&mut c, Point::ORIGIN, &opaque(40, 24, GREEN));
+    let glass = add_client_window(&mut c, Point::ORIGIN, &clear(20, 14));
+    let away = add_client_window(&mut c, Point::new(30, 18), &opaque(8, 5, RED));
     assert!(c.set_backdrop_blur(glass, 3));
     composite_checked(&mut c);
     let counts = |c: &Compositor| (c.frost_cache_stats().hits(), c.frost_cache_stats().misses());
@@ -9512,7 +9557,7 @@ fn each_frame_asks_about_a_frost_once_and_records_what_it_got() {
 fn a_frosted_window_s_own_repaint_costs_no_blur_and_no_widening() {
     let mut c = new_compositor(mode(40, 24), BLUE).expect("compositor");
     c.add_window(Point::ORIGIN, opaque(40, 24, GREEN));
-    let glass = c.add_window(Point::new(6, 4), clear(20, 14));
+    let glass = add_client_window(&mut c, Point::new(6, 4), &clear(20, 14));
     assert!(c.set_backdrop_blur(glass, 3));
     composite_checked(&mut c);
     assert!(c.frame_stats().blur_px > 0, "the first frame must frost");
@@ -9629,7 +9674,7 @@ fn a_frost_is_the_blur_of_the_unfrosted_backdrop_sampled_past_its_edges() {
 #[test]
 fn a_change_beneath_a_frosted_window_re_frosts_only_its_reach() {
     let mut both = BothWays::new(mode(40, 24));
-    let under = both.both(|c| c.add_window(Point::ORIGIN, opaque(40, 24, GREEN)));
+    let under = both.both(|c| add_client_window(c, Point::ORIGIN, &opaque(40, 24, GREEN)));
     let glass = both.both(|c| c.add_window(Point::ORIGIN, clear(20, 14)));
     both.both(|c| c.set_backdrop_blur(glass, 3));
     both.settle("the first frost");
@@ -9660,7 +9705,7 @@ fn a_present_above_a_frosted_window_leaves_its_frost_alone() {
     let mut c = new_compositor(mode(40, 24), BLUE).expect("compositor");
     c.add_window(Point::ORIGIN, opaque(40, 24, GREEN));
     let glass = c.add_window(Point::new(6, 4), clear(20, 14));
-    let over = c.add_window(Point::new(10, 6), opaque(8, 8, RED));
+    let over = add_client_window(&mut c, Point::new(10, 6), &opaque(8, 8, RED));
     assert!(c.set_backdrop_blur(glass, 3));
     composite_checked(&mut c);
     assert!(c.frost_resident(glass));
@@ -9722,7 +9767,7 @@ fn re_frosting_one_window_leaves_the_frost_above_it_alone() {
     // A frost reads the windows beneath it as though none were frosted, so the
     // lower frost blurred again changes nothing the upper one reads.
     let mut both = BothWays::new(mode(40, 24));
-    let under = both.both(|c| c.add_window(Point::ORIGIN, opaque(40, 24, GREEN)));
+    let under = both.both(|c| add_client_window(c, Point::ORIGIN, &opaque(40, 24, GREEN)));
     let lower = both.both(|c| c.add_window(Point::new(0, 2), clear(24, 20)));
     let upper = both.both(|c| c.add_window(Point::new(20, 2), clear(18, 20)));
     both.both(|c| c.set_backdrop_blur(lower, 3));
@@ -9823,7 +9868,7 @@ fn a_frame_drawn_in_place_shows_what_a_sent_one_does() {
     let mut both = DrawnAndSent::new(mode(40, 28));
     let [under, glass] = both.step(
         |c| {
-            let under = c.add_window(Point::new(2, 3), opaque(18, 14, RED));
+            let under = add_client_window(c, Point::new(2, 3), &opaque(18, 14, RED));
             let glass = c.add_window(Point::new(12, 8), clear(20, 14));
             assert!(c.set_corners(glass, Corners::Rounded { radius: 5 }));
             assert!(c.set_backdrop_blur(glass, 3));
@@ -10204,23 +10249,28 @@ fn a_view_taken_away_gives_back_the_transparency_it_covered() {
     assert_eq!(window.is_opaque(), Some(false));
 }
 
-/// Content that replaces the content a view was enlarged into lacks the view,
-/// so it is drawn in whole again; content given back holds none of it.
+/// A view's enlargement is its own: content shown in place of what lay beneath
+/// it leaves it as it is, and a window giving its pixels back gives it back.
 #[test]
-fn replaced_content_has_the_view_drawn_into_it_again() {
+fn a_view_is_shown_over_whatever_content_lies_beneath_it() {
     let mut window = crate::Window::new(WindowId(1), Point::new(0, 0), opaque(8, 4, RED));
     window
         .set_view(Some(whole_window_view()))
         .expect("a picture held");
-    assert_eq!(window.overlay_view(), Some(Rect::new(0, 0, 8, 4)));
+    let enlarge = |window: &mut crate::Window| window.view_mut().expect("a view").enlarge();
+    assert_eq!(enlarge(&mut window), Some(Rect::new(0, 0, 8, 4)));
     let _wiped = window.replace_surface(opaque(8, 4, GREEN));
-    assert_eq!(window.overlay_view(), Some(Rect::new(0, 0, 8, 4)));
-    let black = Color::BLACK.premultiply();
-    let content = window.content().expect("content");
-    assert!(content.pixels().iter().all(|p| *p == black));
-    assert!(window.view().expect("a view").overlaid());
-    let _ = window.release_content();
-    assert!(!window.view().expect("a view").overlaid());
+    assert_eq!(
+        enlarge(&mut window),
+        None,
+        "it lacks nothing of the picture"
+    );
+    let mut row = [Pixel::TRANSPARENT; 8];
+    tairix_raster::PixelRows::read_row(&crate::window::WindowPicture(&window), 3, &mut row);
+    assert_eq!(row, [Color::BLACK.premultiply(); 8]);
+    assert_eq!(window.release_content(), 2 * 8 * 4 * size_of::<Pixel>());
+    assert!(!window.view().expect("a view").current());
+    assert_eq!(window.content_bytes(), 0);
 }
 
 /// A window the embedder paints itself gives its pixels back only while it is
@@ -10480,6 +10530,150 @@ fn critical_pressure_releases_no_visible_window() {
     c.composite();
     assert_eq!(shown, c.frame());
     PRESSURE.report(PressureBand::Normal);
+}
+
+/// A window whose client presents again before it is told its pixels went has
+/// them: nothing is told, so its client goes on presenting.
+#[test]
+fn a_window_whose_pixels_came_back_is_not_told_they_went() {
+    static PRESSURE: ReportedPressure = ReportedPressure::unknown();
+    let mut c = releasable_compositor(&PRESSURE, mode(320, 240), BLUE);
+    let window = app_window(&mut c, 10, 10, 40, "w");
+    PRESSURE.report(PressureBand::Critical);
+    assert!(c.set_visible(window, false));
+    assert!(!content(&c, window), "released as it was hidden");
+    present_full(&mut c, window, RED);
+    assert!(content(&c, window));
+    assert!(c.take_released_notices().is_empty());
+    PRESSURE.report(PressureBand::Normal);
+}
+
+/// Nothing of what a window showed before carries over to its client's first
+/// frame, or to one of another size: all of either is drawn, whatever its client
+/// names of it, and of one that follows just that.
+#[test]
+fn a_client_s_first_frame_and_one_of_another_size_are_drawn_whole() {
+    let mut c = new_compositor(mode(80, 60), BLUE).expect("compositor");
+    let id = c.add_unpresented_window(Point::new(10, 10), 30, 20);
+    assert!(c.set_visible(id, true));
+    c.composite();
+    let one = Rect::new(4, 3, 1, 1);
+    for (size, drawn) in [
+        ((30, 20), Rect::new(10, 10, 30, 20)),
+        ((30, 20), Rect::new(14, 13, 1, 1)),
+        ((20, 10), Rect::new(10, 10, 30, 20)),
+        ((20, 10), Rect::new(14, 13, 1, 1)),
+    ] {
+        let shape = mode(size.0, size.1);
+        let (frame, _) = client_frame(&opaque(size.0, size.1, RED), &shape);
+        c.show_client_frame(id, frame, &shape, &Region::from(one))
+            .expect("shown");
+        assert_eq!(c.composite().bounds(), drawn, "{size:?}");
+    }
+}
+
+/// A window its client draws is composed as the same pixels painted by the
+/// embedder are, its view as if painted among them, at any opacity and through
+/// any run of its rows.
+#[test]
+fn a_client_s_window_and_its_view_compose_as_the_same_pixels_painted() {
+    use tairix_abi::driver::display::DamageList;
+    use tairix_abi::window_ipc::{ViewFilter, WindowView};
+    let (width, height) = (700, 24);
+    let mut picture = Surface::new(width, height).expect("a picture");
+    for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+        let level = |by: u32| u8::try_from((x * by + y * 31) % 256).expect("a byte");
+        let alpha = if x % 97 < 40 { 255 } else { level(3) };
+        picture.set(
+            x,
+            y,
+            Color::rgba(level(5), level(7), level(11), alpha).premultiply(),
+        );
+    }
+    let placement = DamageRect {
+        x: 90,
+        y: 5,
+        width_px: 300,
+        height_px: 9,
+    };
+    let view = WindowView {
+        width_px: 3,
+        height_px: 1,
+        placement,
+        filter: ViewFilter::Sharp,
+    };
+    let shape = mode(3, 1);
+    let dots = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+    let shown = DamageList::new(&[DamageRect::full(&shape)]).expect("a rectangle");
+    let mut painted = picture.clone();
+    for (at, colour) in (0..).zip([RED, Color::rgb(0, 255, 0), BLUE]) {
+        painted.fill_rect(90 + 100 * at, 5, 100, 9, colour);
+    }
+    // With another window over the view that lets it through, and without.
+    for (opacity, veiled) in [(255, false), (255, true), (170, false), (170, true)] {
+        for corners in [Corners::Square, Corners::from_radius(6)] {
+            let ground = Color::rgb(90, 140, 200);
+            let mut client = new_compositor(mode(720, 40), ground).expect("compositor");
+            let mut embedder = new_compositor(mode(720, 40), ground).expect("compositor");
+            let at = Point::new(7, 5);
+            let served = add_client_window(&mut client, at, &picture);
+            client.set_window_view(served, Some(view)).expect("a view");
+            client
+                .present_window_view(served, &shape, &dots, &shown)
+                .expect("shown");
+            let own = embedder.add_window(at, painted.clone());
+            for (c, id) in [(&mut client, served), (&mut embedder, own)] {
+                assert!(c.set_opacity(id, opacity));
+                let _ = c.set_corners(id, corners);
+                if veiled {
+                    let mut veil = Surface::new(200, 8).expect("a veil");
+                    veil.fill(Color::rgba(40, 90, 10, 120));
+                    c.add_window(Point::new(150, 12), veil);
+                }
+                c.composite();
+            }
+            assert!(
+                client.back_buffer().pixels() == embedder.back_buffer().pixels(),
+                "at {opacity}, {corners:?}"
+            );
+        }
+    }
+}
+
+/// A window that catches the pointer by its pixels keeps its own of them, as it
+/// was presented: its client's memory is held by nothing, so what is written
+/// there after neither shows nor catches.
+#[test]
+fn a_window_caught_by_its_pixels_keeps_a_copy_of_what_was_presented() {
+    let mut c = new_compositor(mode(80, 60), BLUE).expect("compositor");
+    let id = c.add_unpresented_window(Point::new(10, 10), 30, 20);
+    assert!(c.set_visible(id, true));
+    assert!(c.set_pointer_catch(id, PointerCatch::Shape));
+    let shape = mode(30, 20);
+    let mut picture = opaque(30, 20, RED);
+    picture.fill_rect(0, 0, 10, 20, Color::rgba(0, 0, 0, 0));
+    let show = |c: &mut Compositor, picture: &Surface, damage: Rect| {
+        let (frame, region) = client_frame(picture, &shape);
+        c.show_client_frame(id, frame, &shape, &Region::from(damage))
+            .expect("shown");
+        assert_eq!(alloc::sync::Arc::strong_count(&region), 1, "not held");
+    };
+    let claims = |c: &Compositor| {
+        [(12, 12), (25, 12), (39, 29)].map(|(x, y)| {
+            let window = c.window(id).expect("the window");
+            window.claims_pointer(Point::new(x, y))
+        })
+    };
+    show(&mut c, &picture, Rect::new(0, 0, 1, 1));
+    assert_eq!(claims(&c), [false, true, true], "all of its first");
+    c.composite();
+    assert_eq!(c.back_buffer().get(25, 12), Some(RED.premultiply()));
+    assert_eq!(c.back_buffer().get(12, 12), Some(BLUE.premultiply()));
+    // Of the next, what its client named: the rest is as it was presented.
+    show(&mut c, &opaque(30, 20, RED), Rect::new(0, 0, 5, 20));
+    assert_eq!(claims(&c), [true, true, true]);
+    let corner = c.window(id).and_then(|window| window.content_pixel(7, 5));
+    assert_eq!(corner, Some(Pixel::TRANSPARENT));
 }
 
 #[test]
@@ -11652,7 +11846,7 @@ fn splitting_a_composite_into_bands_changes_nothing_it_draws() {
     });
     both.settle("a desktop layer");
 
-    let under = both.both(|c| c.add_window(Point::new(8, 6), opaque(180, 120, RED)));
+    let under = both.both(|c| add_client_window(c, Point::new(8, 6), &opaque(180, 120, RED)));
     both.settle("an opaque window");
 
     let glass = both.both(|c| c.add_window(Point::new(40, 30), opaque(150, 110, BLUE)));
@@ -12079,17 +12273,16 @@ fn dragging_a_window_over_glass_pressure_could_not_retain_draws_the_same_frames(
 /// — 80% opacity, a half-strength blur — every one of which contributes a
 /// visible strip, so ordinary occlusion culls none of them. Front-most last.
 ///
-/// Declared app-presented, as the session declares every served window, so the
-/// cascade is weighed in the application tier of the frost ration rather than
-/// among the desktop's own chrome.
+/// Each its client's, so the cascade is weighed in the application tier of the
+/// frost ration rather than among the desktop's own chrome.
 fn frosted_cascade(c: &mut Compositor, windows: i32) -> alloc::vec::Vec<WindowId> {
     (0..windows)
         .map(|n| {
             let step = (n % 8) * 32;
-            let id = c.add_window(Point::new(48 + step, 48 + step), veiled(560, 350, 204));
+            let at = Point::new(48 + step, 48 + step);
+            let id = add_client_window(c, at, &veiled(560, 350, 204));
             assert!(c.set_window_frame(id, WindowFrame::new(decorated())));
             assert!(c.set_backdrop_blur(id, 12));
-            assert!(c.set_app_presented(id, true));
             id
         })
         .collect()
@@ -13093,7 +13286,7 @@ fn a_shadow_changing_beneath_a_frosted_window_stales_its_frost_there() {
 #[test]
 fn damage_a_frosted_caster_reaches_only_by_its_shadow_blurs_nothing() {
     let mut c = shadow_compositor();
-    let under = c.add_window(Point::new(20, 62), opaque(80, 20, GREEN));
+    let under = add_client_window(&mut c, Point::new(20, 62), &opaque(80, 20, GREEN));
     let glass = c.add_window(Point::new(20, 20), opaque(80, 40, WHITE));
     assert!(c.set_opacity(glass, 128));
     assert!(c.set_backdrop_blur(glass, 3));
@@ -13163,14 +13356,14 @@ fn a_painted_plate_keeps_its_one_edge_and_a_cut_one_is_weakened_again() {
 fn a_present_marks_each_changed_rectangle_rather_than_their_box() {
     let (mut c, id) = decorated_compositor();
     let (w, h) = c.window(id).expect("window").client_size();
-    let _ = c.present_window_content(id, w, h, |_surface, changed| {
+    let _ = present_sized(&mut c, id, (w, h), |_surface, changed| {
         changed.add(Rect::new(0, 0, w, h));
     });
     c.composite();
     assert!(!c.has_damage(), "the first frame drained the damage");
 
     let client = c.window_client_rect(id).expect("client");
-    let _ = c.present_window_content(id, w, h, |_surface, changed| {
+    let _ = present_sized(&mut c, id, (w, h), |_surface, changed| {
         changed.add(Rect::new(0, 0, 1, 1));
         changed.add(Rect::new(10, 10, 1, 1));
     });

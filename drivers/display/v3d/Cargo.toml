@@ -69,6 +69,9 @@ tairix-raster = { path = "../../../lib/raster", version = "=0.0.0", optional = t
 [target.'cfg(target_os = "none")'.dependencies]
 # The GPU's clock, held at its most while it works.
 tairix-linkclient = { path = "../../../lib/linkclient", version = "=0.0.0" }
+# How short of memory the machine is, and what that leaves room to keep.
+tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = ["program"] }
+tairix-reclaim = { path = "../../../lib/reclaim", version = "=0.0.0" }
 # The launcher that starts the driver's own binary as a compile worker, and
 # the worker role's serve loop.
 tairix-sandbox = { path = "../../../lib/sandbox", version = "=0.0.0", features = ["program"] }

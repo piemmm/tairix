@@ -17,7 +17,7 @@ use crate::device::Shared;
 use crate::fair::FairGuard;
 use crate::host::Host;
 use crate::image::ImageDesc;
-use crate::info::DeviceInfo;
+use crate::info::{Depth, DeviceInfo};
 use crate::memory::{Charge, Upkeep};
 use crate::model::Model;
 use crate::pipeline::StagePlan;
@@ -228,7 +228,9 @@ fn software(info: &DeviceInfo) -> crate::Device {
 
 fn test(info: &DeviceInfo) -> Shared<Test> {
     Shared {
-        model: crate::fair::Fair::new(Model::new(info.clone(), &[1], NoPool).expect("a model")),
+        model: crate::fair::Fair::new(
+            Model::new(info.clone(), &[Depth::of(1)], NoPool).expect("a model"),
+        ),
         info: info.clone(),
         clock: Arc::new(crate::device_tests::Clock::default()),
         backend: Test,

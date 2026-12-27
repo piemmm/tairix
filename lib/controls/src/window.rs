@@ -29,6 +29,7 @@ use tairix_colour::Rgba;
 use tairix_font::ELLIPSIS;
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_icon::{IconKind, IconPicture};
+use tairix_inline::ArrayVec;
 use tairix_input::{past_drag_slop, InputEvent, Key, NamedKey, PointerButton};
 use tairix_raster::{
     div255, pointwise, round_rect_coverage, Color, Ring, RingInk, Surface, SUBPIXEL,
@@ -674,13 +675,13 @@ pub(crate) const CONTROL_ORDER: [WindowControlKind; 4] = [
     WindowControlKind::SizeToggle,
 ];
 
-/// Which commands a title band seats.
+/// The commands a title band may seat: each that its window supports
+/// ([`WindowFurnitureState::supports`]).
 ///
 /// A window's band seats the four window commands; a menu plate's seats
-/// none. Two
-/// properties of a plate's band follow from that emptiness rather than from
-/// knobs of their own: with no clusters the drag span is the whole band, and
-/// with no leading cluster to justify against the title centres.
+/// none. Two properties of a plate's band follow from that emptiness rather
+/// than from knobs of their own: with no clusters the drag span is the whole
+/// band, and with no leading cluster to justify against the title centres.
 ///
 /// The two mini sets sit on the shallower `tool_title_bar_height` band and set
 /// their title in the caption face: a tool window's, which closes, and a
@@ -699,13 +700,13 @@ pub enum TitleBarCommands {
     Pane,
     /// An alert's band: put-to-back alone, the title centred across the band.
     /// An alert is answered by its own buttons, so the band seats no close,
-    /// minimise or size toggle — not even a disabled one.
+    /// minimise or size toggle.
     Dialog,
 }
 
 impl TitleBarCommands {
-    /// The commands this set seats, in seating order: the leading cluster's,
-    /// then the trailing cluster's.
+    /// The commands of this set, in seating order: the leading cluster's, then
+    /// the trailing cluster's.
     const fn kinds(self) -> &'static [WindowControlKind] {
         match self {
             Self::Window => &CONTROL_ORDER,
@@ -716,7 +717,7 @@ impl TitleBarCommands {
         }
     }
 
-    /// How many of [`kinds`](Self::kinds) the leading cluster seats; the rest
+    /// How many of [`kinds`](Self::kinds) are the leading cluster's; the rest
     /// are the trailing cluster's.
     const fn leading(self) -> usize {
         match self {
@@ -726,18 +727,13 @@ impl TitleBarCommands {
         }
     }
 
-    /// How many controls this set seats.
-    const fn seated(self) -> usize {
-        self.kinds().len()
-    }
-
     /// Whether this set sits on the mini band.
     const fn mini(self) -> bool {
         matches!(self, Self::Tool | Self::Pane)
     }
 
-    /// Whether this set seats `kind`.
-    fn seats(self, kind: WindowControlKind) -> bool {
+    /// Whether `kind` is of this set.
+    fn has(self, kind: WindowControlKind) -> bool {
         self.kinds().contains(&kind)
     }
 
@@ -775,11 +771,12 @@ struct ClusterMetrics {
 }
 
 impl ClusterMetrics {
-    /// The cluster lengths for a band `side` pixels tall seating `commands`.
+    /// The cluster lengths for a band `side` pixels tall seating `leading`
+    /// commands in its leading corner and `trailing` in its trailing one.
     ///
     /// A band that seats none has no cluster width at all, which is what
     /// leaves its whole span draggable.
-    fn of(scale: Scale, theme: &Theme, side: u32, commands: TitleBarCommands) -> Self {
+    fn of(scale: Scale, theme: &Theme, side: u32, (leading, trailing): (usize, usize)) -> Self {
         let metrics = theme.metrics();
         let extent = side.max(1);
         let cells = |count: usize| extent.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX));
@@ -787,8 +784,8 @@ impl ClusterMetrics {
             extent,
             span_gap: scale.scale_length(metrics.control_gap),
             identity_gap: scale.scale_length(metrics.control_inset),
-            leading_w: cells(commands.leading()),
-            trailing_w: cells(commands.seated() - commands.leading()),
+            leading_w: cells(leading),
+            trailing_w: cells(trailing),
         }
     }
 
@@ -813,15 +810,14 @@ const fn band_text_role(commands: TitleBarCommands) -> TextRole {
     }
 }
 
-/// The corner the command in layout `slot` of a band seating `commands`
-/// rounds: a leading cluster's first cell is hard against the band's leading
-/// end and a trailing cluster's last against its trailing one, both following
-/// the window's own `radius`; every cell between is square.
-fn band_corner(slot: usize, commands: TitleBarCommands, radius: u32) -> BandCorner {
-    let (seated, leading) = (commands.seated(), commands.leading());
+/// The corner the command in layout `slot` of a band seating `leading` and
+/// `trailing` commands rounds: a leading cluster's first cell is hard against
+/// the band's leading end and a trailing cluster's last against its trailing
+/// one, both following the window's own `radius`; every cell between is square.
+fn band_corner(slot: usize, (leading, trailing): (usize, usize), radius: u32) -> BandCorner {
     if slot == 0 && leading > 0 {
         BandCorner::Leading(radius)
-    } else if slot + 1 == seated && seated > leading {
+    } else if trailing > 0 && slot + 1 == leading + trailing {
         BandCorner::Trailing(radius)
     } else {
         BandCorner::Square
@@ -899,11 +895,8 @@ pub(crate) const HUE_SATURATION_INACTIVE: u8 = 150;
 /// testing over one shared geometry (so they cannot diverge).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TitleBarLayout {
-    /// Storage for the control rects, in seating order; only the first
-    /// [`seated`](Self::seated) of them are laid out.
-    slots: [(WindowControlKind, Rect); CONTROL_ORDER.len()],
-    /// How many of `slots` this band seats.
-    seated: usize,
+    /// The commands the band seats, each with its cell, in seating order.
+    slots: ArrayVec<(WindowControlKind, Rect), { CONTROL_ORDER.len() }>,
     /// The identity icon's square slot, leading the identity group.
     /// [`Rect::EMPTY`] when the bar carries no identity, or when the span
     /// between the clusters leaves no room for the slot.
@@ -933,7 +926,7 @@ impl TitleBarLayout {
     /// Empty for a band that seats no commands.
     #[must_use]
     pub fn controls(&self) -> &[(WindowControlKind, Rect)] {
-        &self.slots[..self.seated]
+        &self.slots
     }
 }
 
@@ -956,7 +949,7 @@ fn sanitize_label(text: &str) -> String {
 /// The window-manager-owned title bar: application identity, a title, a stable
 /// drag region, and the window commands (spec §11.18).
 ///
-/// It owns the four [`WindowControl`]s and seats them in two corner clusters —
+/// It seats the [`WindowControl`]s its window supports in two corner clusters —
 /// put-to-back and close at the leading edge, minimize and size-toggle at the
 /// trailing one — leaving the span between them for the identity group, which
 /// is left-justified in it, hard against the leading commands. Pressing
@@ -1001,8 +994,8 @@ pub struct TitleBar {
 }
 
 impl TitleBar {
-    /// A title bar for a window in the given furniture state, with its four
-    /// commands seated in the two corner clusters.
+    /// A title bar for a window in the given furniture state, with the commands
+    /// it supports seated in the two corner clusters.
     #[must_use]
     pub fn new(furniture: WindowFurnitureState) -> Self {
         Self::seating(furniture, TitleBarCommands::Window)
@@ -1073,29 +1066,19 @@ impl TitleBar {
     }
 
     /// Propagate the furniture state to the controls: the size toggle shows
-    /// the next action and is enabled only on a resizable window, Close and
-    /// Minimize only where the application supports them, each keeping its
-    /// slot; the frame activation lowers idle contrast on an inactive frame.
-    ///
-    /// Each enablement is set both ways, so a window that regains a command
-    /// gets its control back; only the enabled flag moves, leaving the
-    /// control's hover and focus alone.
+    /// the next action, an inactive frame's lower their idle contrast, and one
+    /// its window does not support is put back at rest, so a window that comes
+    /// to support it gets it unlit.
     fn apply_furniture(&mut self) {
         let active = self.furniture.activation != WindowActivationState::Inactive;
         let next = self.furniture.size_action();
         for &kind in self.commands.kinds() {
             let control = &mut self.controls[control_index(kind)];
+            if !self.furniture.supports(kind) {
+                *control = WindowControl::new(kind);
+            }
             control.set_active_frame(active);
-            let enabled = match kind {
-                WindowControlKind::SizeToggle => {
-                    control.set_size_action(next);
-                    self.furniture.resizable
-                }
-                WindowControlKind::Close => self.furniture.closes,
-                WindowControlKind::Minimize => self.furniture.minimizes,
-                WindowControlKind::PutToBack => continue,
-            };
-            control.set_state(control.state().with_enabled(enabled));
+            control.set_size_action(next);
         }
     }
 
@@ -1213,8 +1196,10 @@ impl TitleBar {
         }
     }
 
-    /// The narrowest band that seats both command clusters and still leaves a
-    /// drag surface between them, in physical pixels.
+    /// The narrowest band that seats every command of `commands` and still
+    /// leaves a drag surface between the clusters, in physical pixels: one
+    /// answer whatever of them a window supports, so a command it comes to
+    /// support finds its room.
     ///
     /// Below it [`layout`](Self::layout) abuts the clusters and the window
     /// has nothing left to be dragged by, so a window manager sizes a
@@ -1229,7 +1214,9 @@ impl TitleBar {
     #[must_use]
     pub fn min_band_width(commands: TitleBarCommands, scale: Scale, theme: &Theme) -> u32 {
         let band_h = Self::height_of(commands, scale, theme);
-        let m = ClusterMetrics::of(scale, theme, band_h, commands);
+        let leading = commands.leading();
+        let clusters = (leading, commands.kinds().len() - leading);
+        let m = ClusterMetrics::of(scale, theme, band_h, clusters);
         m.clusters_w()
             .saturating_add(m.span_gap.saturating_mul(2))
             .saturating_add(m.extent)
@@ -1249,7 +1236,7 @@ impl TitleBar {
     #[must_use]
     pub fn preferred_band_width(&self, scale: Scale, theme: &Theme) -> u32 {
         let band_h = Self::height_of(self.commands, scale, theme);
-        let m = ClusterMetrics::of(scale, theme, band_h, self.commands);
+        let m = ClusterMetrics::of(scale, theme, band_h, self.clusters());
         let font = role_font(theme, scale, self.text_role());
         let side = icon_slot_side(font, band_h);
         let reserved = if self.identity.is_some() && side > 0 {
@@ -1268,10 +1255,16 @@ impl TitleBar {
         band_text_role(self.commands)
     }
 
-    /// Which commands this band seats.
+    /// Which commands this band may seat.
     #[must_use]
     pub const fn commands(&self) -> TitleBarCommands {
         self.commands
+    }
+
+    /// Whether this band seats `kind`: it is of its set, and its window
+    /// supports it.
+    fn seats(&self, kind: WindowControlKind) -> bool {
+        self.commands.has(kind) && self.furniture.supports(kind)
     }
 
     /// A shared reference to the control for `kind`, or `None` on a band that
@@ -1279,26 +1272,29 @@ impl TitleBar {
     /// for, and answering with an unseated one would be a lie.
     #[must_use]
     pub fn control(&self, kind: WindowControlKind) -> Option<&WindowControl> {
-        self.commands
-            .seats(kind)
+        self.seats(kind)
             .then(|| &self.controls[control_index(kind)])
     }
 
-    /// A mutable reference to the control for `kind`, so the window manager can
-    /// set its authority/enabled/recovery state. `None` on a band that does
-    /// not seat it.
-    pub fn control_mut(&mut self, kind: WindowControlKind) -> Option<&mut WindowControl> {
-        self.commands
-            .seats(kind)
-            .then(|| &mut self.controls[control_index(kind)])
-    }
-
-    /// The controls this band actually seats, in seating order.
-    fn seated(&self) -> impl Iterator<Item = &WindowControl> {
+    /// The commands this band seats, in seating order.
+    fn seated(&self) -> impl Iterator<Item = WindowControlKind> + '_ {
         self.commands
             .kinds()
             .iter()
-            .map(|&kind| &self.controls[control_index(kind)])
+            .copied()
+            .filter(|&kind| self.furniture.supports(kind))
+    }
+
+    /// How many commands its leading and its trailing cluster seat.
+    fn clusters(&self) -> (usize, usize) {
+        let (leading, trailing) = self.commands.kinds().split_at(self.commands.leading());
+        let seated = |cluster: &[WindowControlKind]| {
+            cluster
+                .iter()
+                .filter(|&&kind| self.furniture.supports(kind))
+                .count()
+        };
+        (seated(leading), seated(trailing))
     }
 
     /// The stored control for `kind`, seated or not.
@@ -1319,7 +1315,7 @@ impl TitleBar {
             identity_gap,
             leading_w,
             trailing_w,
-        } = ClusterMetrics::of(scale, theme, bounds.height, self.commands);
+        } = ClusterMetrics::of(scale, theme, bounds.height, self.clusters());
 
         let leading_left = bounds.left();
         // A band too narrow for both clusters abuts them instead of stacking
@@ -1328,15 +1324,9 @@ impl TitleBar {
         let trailing_left =
             (bounds.right() - to_i32(trailing_w)).max(leading_left + to_i32(leading_w));
 
-        let cell = Rect::new(0, 0, e, bounds.height);
-        let mut slots = [
-            (CONTROL_ORDER[0], cell),
-            (CONTROL_ORDER[1], cell),
-            (CONTROL_ORDER[2], cell),
-            (CONTROL_ORDER[3], cell),
-        ];
-        let leading = self.commands.leading();
-        for (i, (slot, &kind)) in slots.iter_mut().zip(self.commands.kinds()).enumerate() {
+        let (leading, _) = self.clusters();
+        let mut slots = ArrayVec::new();
+        for (i, kind) in self.seated().enumerate() {
             let (cluster_left, within) = if i < leading {
                 (leading_left, i)
             } else {
@@ -1344,12 +1334,13 @@ impl TitleBar {
             };
             let within = u32::try_from(within).unwrap_or(0);
             let x = cluster_left + to_i32(within.saturating_mul(e));
-            *slot = (kind, Rect::new(x, bounds.top(), e, bounds.height));
+            let cell = Rect::new(x, bounds.top(), e, bounds.height);
+            let _ = slots.try_push((kind, cell));
         }
 
-        // With no clusters there is nothing to hold the span off, so it is the
+        // A band of no commands has nothing to hold the span off, so it is the
         // whole band and the identity group centres in it.
-        let bare = leading_w == 0 && trailing_w == 0;
+        let bare = self.commands.kinds().is_empty();
         let inset = if bare { 0 } else { to_i32(g) };
         let span_left = leading_left + to_i32(leading_w) + inset;
         let span = Rect::new(
@@ -1377,7 +1368,6 @@ impl TitleBar {
 
         TitleBarLayout {
             slots,
-            seated: self.commands.seated(),
             icon,
             title,
             drag: span,
@@ -1524,13 +1514,14 @@ impl TitleBar {
         }
 
         let plate_radius = FrameRim::of(scale, theme).plate().1;
+        let clusters = self.clusters();
         for (slot, (kind, rect)) in layout.controls().iter().copied().enumerate() {
             self.controls[control_index(kind)].render(
                 surface,
                 rect,
                 scale,
                 theme,
-                band_corner(slot, self.commands, plate_radius),
+                band_corner(slot, clusters, plate_radius),
             );
         }
     }
@@ -1696,7 +1687,7 @@ impl TitleBar {
             .controls()
             .iter()
             .any(|(_, r)| r.contains(*self.pointer));
-        let any_armed = self.seated().any(WindowControl::armed);
+        let any_armed = self.controls.iter().any(WindowControl::armed);
 
         match event {
             InputEvent::PointerPressed {
@@ -1756,8 +1747,8 @@ impl TitleBar {
 
     /// Feed a key event within the title bar `bounds`. A focused control is
     /// activated with Space/Enter; the left/right arrows move focus between the
-    /// enabled controls so the group is fully keyboard-navigable without a
-    /// pointer (spec §11.18 furniture keyboard focus).
+    /// controls so the group is fully keyboard-navigable without a pointer
+    /// (spec §11.18 furniture keyboard focus).
     ///
     /// The bar lays itself out here for the same reason
     /// [`on_pointer`](Self::on_pointer) does: a control's own rect is what it
@@ -1793,46 +1784,27 @@ impl TitleBar {
     }
 
     /// Move keyboard focus among the controls one slot `forward` (or backward),
-    /// skipping disabled controls and wrapping. If no control is focused, the
-    /// first step lands on the first (forward) or last (backward) control.
+    /// wrapping. If no control is focused, the first step lands on the first
+    /// (forward) or last (backward) control.
     ///
-    /// The ring is then written to every control through the guarded write, so
+    /// The ring is written to every control through the guarded write, so
     /// exactly the controls whose ring changed are reported — the one it left
     /// and the one it reached, never the strip between them, and nothing at all
-    /// when it stays put. Writing all four rather than the two this bar's own
-    /// invariant predicts costs a comparison each and cannot under-report if a
-    /// caller had lit two of them.
+    /// when it stays put.
     fn move_focus(&mut self, forward: bool, layout: &TitleBarLayout, damage: &mut Region) {
-        let kinds = self.commands.kinds();
-        let count = kinds.len();
-        if count == 0 {
-            return;
-        }
-        let current = self.seated().position(|c| c.state().focus.focused);
-        let mut idx = match current {
-            Some(i) => i,
-            None if forward => count - 1,
+        let count = layout.controls().len();
+        let current = (layout.controls().iter())
+            .position(|&(kind, _)| self.controls[control_index(kind)].state.focus.focused);
+        let landed = match current {
+            Some(at) if forward => (at + 1) % count,
+            Some(0) | None if !forward => count.saturating_sub(1),
+            Some(at) => at - 1,
             None => 0,
         };
-        let mut landed = None;
-        for _ in 0..count {
-            idx = if forward {
-                (idx + 1) % count
-            } else {
-                (idx + count - 1) % count
-            };
-            if self.controls[control_index(kinds[idx])]
-                .state()
-                .is_actionable()
-            {
-                landed = Some(idx);
-                break;
-            }
-        }
         for (slot, &(kind, rect)) in layout.controls().iter().enumerate() {
             damage::set(
                 &mut self.controls[control_index(kind)].state.focus.focused,
-                landed == Some(slot),
+                landed == slot,
                 rect,
                 damage,
             );
@@ -2194,11 +2166,7 @@ impl WindowFrame {
     /// seats the size toggle. A tool window is resized by its edges alone.
     #[must_use]
     pub fn maximizes(&self) -> bool {
-        self.furniture.resizable
-            && self
-                .title_bar
-                .commands()
-                .seats(WindowControlKind::SizeToggle)
+        self.title_bar.seats(WindowControlKind::SizeToggle)
     }
 
     /// Replace the furniture state, updating the title bar and its controls.

@@ -154,32 +154,32 @@ fn a_target_s_padding_is_stated_only_where_its_frame_does_not_imply_it() {
     assert_eq!(stated_padding(&view, short_of(PADDING_STATED)), blocks);
 }
 
-/// The frames of a pass's memory: what its draws write, then its lists, what
-/// the executor fetches past them left over.
+/// A frame's part of its memory: what its draws write, then its lists, what the
+/// executor fetches past them left over.
 #[test]
-fn a_frame_s_memory_holds_its_draws_then_its_lists_and_what_is_fetched_past() {
+fn a_frame_s_part_holds_its_draws_then_its_lists_and_what_is_fetched_past() {
     let bytes = DrawBytes {
         data: 100,
         list: 20,
     };
-    let lists = ZEROS_BYTES + 100..1000 - LIST_PREFETCH_BYTES;
-    assert_eq!(
-        bytes.parts(1000),
-        Some([ZEROS_BYTES..ZEROS_BYTES + 100, lists])
-    );
-    let least = ZEROS_BYTES + 100 + LIST_PREFETCH_BYTES;
-    assert!(bytes.parts(least).is_some());
-    assert_eq!(bytes.parts(least - 1), None);
+    let lists = 612..1000 - LIST_PREFETCH_BYTES;
+    assert_eq!(bytes.parts(512..1000), Some([512..612, lists]));
+    let least = 612 + LIST_PREFETCH_BYTES;
+    assert_eq!(bytes.parts(512..least), Some([512..612, 612..612]));
+    assert_eq!(bytes.parts(512..least - 1), None);
+    assert_eq!(bytes.parts(512..600), None);
 }
 
 /// What a frame of 64 pixels a side writes of draws of the triangles of the
 /// driver's own resolve, each through a viewport and window over `counts`, of
-/// the indices `index` where it is given, its lists made by `make_list`: the
-/// packets of its binning list, or why it is written no further.
+/// the indices `index` where it is given, its lists made by `make_list` and
+/// `attend` attended to as each record is written: the packets of its binning
+/// list, or why it is written no further.
 fn written(
     draws: &[(Viewport, Rect, &[DrawCounts])],
     index: Option<&Indices<'_, ModelCarve>>,
-    (make_list, lost): (&mut MakeList<'_, ModelCarve>, bool),
+    make_list: &mut MakeList<'_, ModelCarve>,
+    attend: &mut Attend<'_>,
 ) -> Result<Vec<Packet>, Loss> {
     let (backend, context) = backend(16 << 20);
     let own = context.own().expect("held");
@@ -206,12 +206,13 @@ fn written(
     let mut buffers = [[0; WRITER_BYTES]; 2];
     let room = Room {
         read: &read,
+        part: 0..len,
         bytes,
         tile_lists: 0x1000,
         discard: 0,
         buffers: &mut buffers,
         make_list,
-        lost: &AtomicBool::new(lost),
+        attend,
     };
     let mut frame = Writer::open(room, &lists, Early::default())?;
     let view = placed_view(64);
@@ -272,7 +273,8 @@ fn a_draw_states_only_what_the_one_before_it_did_not() {
             (whole, EVERY, line),
         ],
         None,
-        (&mut |_| Err(Loss::Fault), false),
+        &mut |_, _| Err(Loss::Fault),
+        &mut |_| Ok(()),
     )
     .unwrap_or_else(|loss| panic!("{loss:?}"));
     let stated = |of: fn(&Packet) -> bool| packets.iter().filter(|packet| of(packet)).count();
@@ -284,12 +286,31 @@ fn a_draw_states_only_what_the_one_before_it_did_not() {
     assert_eq!(stated(|p| matches!(p, Packet::ClipWindow(_))), 2);
 }
 
-/// A pass whose context the watchdog has lost is written no further.
+/// What is attended to while a frame is written is as each record is, one that
+/// draws nothing among them, and ends the writing with its refusal.
 #[test]
-fn a_lost_context_s_pass_is_written_no_further() {
-    let draw = (filling([64, 64]), EVERY, &[record(0, 3)][..]);
-    let ended = written(&[draw], None, (&mut |_| Err(Loss::Fault), true));
-    assert_eq!(ended.err(), Some(Loss::Overran));
+fn a_frame_s_writing_attends_as_each_record_is_written_and_ends_as_that_refuses() {
+    let records = [record(0, 3), record(0, 0), record(3, 3), record(6, 3)];
+    let draw = (filling([64, 64]), EVERY, &records[..]);
+    for refused in 0..=records.len() {
+        let mut attended = 0;
+        let ended = written(
+            &[draw],
+            None,
+            &mut |_, _| Err(Loss::Fault),
+            &mut |records| {
+                attended += usize::try_from(records).expect("few");
+                (attended <= refused).then_some(()).ok_or(Loss::Overran)
+            },
+        );
+        if refused == records.len() {
+            assert_eq!(attended, records.len());
+            assert!(ended.is_ok());
+        } else {
+            assert_eq!(attended, refused + 1);
+            assert_eq!(ended.err(), Some(Loss::Overran));
+        }
+    }
 }
 
 /// Of any list running past its buffer the GPU is given every index held, and
@@ -358,11 +379,14 @@ fn a_record_running_past_its_buffer_is_drawn_from_a_list_of_its_own() {
         offset: 8,
     };
     let mut made = Vec::new();
-    let mut asked = |list: IndexList<'_, ModelCarve>| {
+    // What a list is made of is as long as 100 records.
+    let mut asked = |list: IndexList<'_, ModelCarve>, attend: &mut Attend<'_>| {
         assert!(ptr::eq(list.memory, &raw const memory));
+        attend(100)?;
         made.push((list.held, list.size));
         Ok(0x4000 * u32::try_from(made.len()).expect("few"))
     };
+    let mut attended = 0;
     let records = [
         record(2, 3),
         record(3, 9),
@@ -376,10 +400,19 @@ fn a_record_running_past_its_buffer_is_drawn_from_a_list_of_its_own() {
     let packets = written(
         &[(filling([64, 64]), EVERY, &records)],
         Some(&index),
-        (&mut asked, false),
+        &mut asked,
+        &mut |records| {
+            attended += records;
+            Ok(())
+        },
     )
     .unwrap_or_else(|loss| panic!("{loss:?}"));
     assert_eq!(made, [(20..28, 12), (12..28, 20)]);
+    assert_eq!(
+        attended,
+        8 + 2 * 100,
+        "each record, and the lists as they are made"
+    );
     let list = |at, size| IndexBuffer { address: at, size };
     let from = |offset, count| {
         Packet::IndexedDraw(IndexedDraw {

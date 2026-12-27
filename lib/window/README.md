@@ -23,23 +23,19 @@ server and every app's client can never drift apart.
   bounds-checked frame slice plus its damage — the window's rows through
   `window_presented` and, for a window whose `Resize` carried a
   `WindowView`, the picture's rows after them through `view_presented`, a
-  rectangle lying in neither refused — so a client presenting faster
-  than the desktop draws costs one conversion a frame, and the desktop's frame
-  work never waits on a present. A present's answer hands the client back
-  every frame but the one it named, so it is answered as it is served only
-  while the session reads no other — none unshown, none the host kept
-  (`FrameUse::Kept`). One replacing a frame not yet shown is
-  `Served::Withheld` until that frame is shown or refused, or a resize, a
-  release or a close supersedes it, so a client is held to the desktop's
-  frames; one behind a kept frame waits for the latch to show its own, and an
-  answer going with its frame unshown first has the host give a kept frame
-  back (`FrameHost::frame_reclaimed`). A window holds at most one such answer,
+  rectangle lying in neither refused. The host reads the window's rows where
+  they lie until it is shown a later frame, so nothing is converted, and the
+  desktop's frame work never waits on a present. A present's answer hands the
+  client the frame after the one it named, so it is answered as it is served
+  unless the session still shows that one, or the present replaced an unshown
+  frame: then it is `Served::Withheld` until its frame is shown or refused, or
+  a resize, a release or a close supersedes it, so a client is held to two
+  frames a desktop frame. A window holds at most one such answer,
   every call is answered once,
   and the answers queue in an outbox reserved at window create — a latch never
   allocates — which the session drains with `send_answers`, each reply landing
-  in the room its call was posted with, so none waits for kernel memory;
-  `release_answers` answers them with no frame while none can reach the
-  screen. A resize or a
+  in the room its call was posted with, so none waits for kernel memory. A
+  resize or a
   release drops what it supersedes, and a present the host cannot show is
   reported to it once — the first since the window showed a frame marked —
   and its frame tried again with the next frame the desktop composes, never
@@ -48,8 +44,9 @@ server and every app's client can never drift apart.
   bridge (`WindowHost::backdrop_blur_set`), so an app frosts the backdrop
   of its own window and of no other. A `Present`, `SetBackdropBlur`, or
   `Close` naming a window the caller does not own is refused `NotFound`
-  (no existence oracle); a per-client window cap bounds how much pinned
-  memory one app can reserve; a dead client's windows are torn down
+  (no existence oracle); a per-client window cap and byte budget bound how much
+  pinned memory one app can reserve, a region a resize replaced counting for as
+  long as the session shows a frame of it; a dead client's windows are torn down
   fail-closed via `client_exited`. Routed input is pushed the other way
   with `deliver_event`, which validates the event against the addressed
   window (owner's endpoint, window-local pointer bounds) before handing it
@@ -260,13 +257,14 @@ server and every app's client can never drift apart.
   as. `open` and `open_popup` are the create dance — size the region, create
   it, grant it, ask the session — with every refusal unmapping what it had,
   and a refusal the session answers later ending the pane
-  (`app::refused_create`). The region holds `FRAME_COUNT` frames, two: `present`
-  draws into the one the session is not reading, first bringing it up to date
-  from the caller's surface with what the other frame was presented with since
+  (`app::refused_create`). The region holds `FRAME_COUNT` frames, three: the one
+  on show, the newest presented, and one to draw. `present` draws into the one
+  presented longest ago, first bringing it up to date from the caller's surface
+  with what the others were presented with since
   (`tairix_geometry::StaleFrames`, the record the display client keeps for its
   own frames), converts the named rectangles through the one window-frame
   codec, and presents exactly those, drawing only once the window's previous
-  present is answered (`FrameRing`), since the session reads that frame until
+  present is answered (`FrameRing`), since that frame may be on show until
   then. It re-attaches a released region and sends it whole, and presents
   nothing while the window is hidden or while the re-attach waits for room.
   `resize`'s ordering is the load-bearing part: the

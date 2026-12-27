@@ -394,6 +394,7 @@ fn given_by_software(
         fragment: Some(admitted_text(&writing(kinds, width))),
         push: &[],
         given: &[],
+        shares: &[],
         buffers: &buffers,
         indices: Some((tairix_gpu::IndexFormat::U32, &indices)),
         count: SceneCount::Direct {

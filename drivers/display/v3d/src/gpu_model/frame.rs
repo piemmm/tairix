@@ -337,6 +337,15 @@ fn tile_list(packets: &[Packet]) -> Result<EachTile, Breach> {
 }
 
 impl Frame {
+    /// How many columns of pixels its supertiles span: what it moves of a row.
+    pub(super) fn across(&self) -> u32 {
+        let supertile = self.tiling.supertile_width * self.tiling.tile_width;
+        let columns = self.supertiles.iter().map(|&(column, _)| column);
+        let first = columns.clone().min().unwrap_or(0) * supertile;
+        let end = columns.max().map_or(0, |last| (last + 1) * supertile);
+        end.min(self.tiling.width).saturating_sub(first)
+    }
+
     /// Refuse it where its targets are not what its tiles are sized for, it
     /// moves one buffer twice, states a clear's padding otherwise than its
     /// stores' or, where it `draws`, leaves what the binner assumes unstated;

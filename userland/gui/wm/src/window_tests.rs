@@ -19,6 +19,14 @@ fn alphas(rows: &[&[u8]]) -> Surface {
     surface
 }
 
+/// A client's frame holding the given alphas.
+fn presented(rows: &[&[u8]]) -> ClientFrame {
+    let picture = alphas(rows);
+    let shape = crate::tests::mode(picture.width(), picture.height());
+    let (frame, _) = crate::tests::client_frame(&picture, &shape);
+    ClientFrame::new(frame, &shape).expect("a whole frame")
+}
+
 fn region(rect: Option<Rect>) -> Region {
     let mut region = Region::new();
     if let Some(rect) = rect {
@@ -37,7 +45,7 @@ fn each_row_is_boxed_where_it_is_not_opaque() {
         &[255, 255, 255, 255, 255, 0],
         &[0, 255, 255, 255, 255, 9],
     ];
-    let content = alphas(&rows);
+    let content = Content::Own(alphas(&rows));
     let expected: [Option<Rect>; 6] = [
         None,
         Some(Rect::new(0, 1, 6, 1)),
@@ -48,7 +56,7 @@ fn each_row_is_boxed_where_it_is_not_opaque() {
     ];
     for (y, transparent) in (0..6).zip(expected) {
         let mut seen = Region::new();
-        note_transparent(&content, Rect::new(0, y, 6, 1), &mut seen);
+        content.note_transparent(Rect::new(0, y, 6, 1), &mut seen);
         assert_eq!(seen, region(transparent), "row {y}");
     }
 }
@@ -68,23 +76,23 @@ fn a_window_is_opaque_only_while_tracked_and_wholly_painted() {
     window.track_transparency();
     assert_eq!(window.is_opaque(), Some(true));
 
-    let (fresh, established) = window.content_for_present(3, 2).expect("a fresh frame");
-    assert!(established);
-    fresh.fill_rect(0, 0, 2, 2, Color::rgb(9, 9, 9));
-    window.content_changed(Rect::new(0, 0, 2, 2));
+    let show = |window: &mut Window, alphas: &[&[u8]]| {
+        window
+            .show_frame(presented(alphas), &Region::new())
+            .expect("held where it lies")
+    };
+    assert!(show(&mut window, &[&[255, 255, 0], &[255, 255, 0]]));
+    window.content_changed(Rect::new(0, 0, 3, 2));
     assert_eq!(
         window.is_opaque(),
         Some(false),
         "the column the client left unpainted is clear"
     );
-    let (held, established) = window.content_for_present(3, 2).expect("the same frame");
-    assert!(!established);
-    held.fill_rect(2, 0, 1, 2, Color::rgb(9, 9, 9));
+    assert!(!show(&mut window, &[&[255, 255, 255], &[255, 255, 255]]));
     window.content_changed(Rect::new(2, 0, 1, 2));
     assert_eq!(window.is_opaque(), Some(true));
 
-    let (held, _) = window.content_for_present(3, 2).expect("the same frame");
-    held.fill_rect(1, 1, 1, 1, Color::rgba(9, 9, 9, 128));
+    assert!(!show(&mut window, &[&[255, 255, 255], &[255, 128, 255]]));
     window.content_changed(Rect::new(1, 1, 1, 1));
     assert_eq!(
         window.is_opaque(),
@@ -92,6 +100,55 @@ fn a_window_is_opaque_only_while_tracked_and_wholly_painted() {
         "a rewrite is read again where it landed"
     );
 
+    // Believed opaque until it is laid, a frame is searched whole where it was
+    // found not to be.
+    assert!(!show(&mut window, &[&[255, 255, 255], &[255, 255, 255]]));
+    window.content_changed(Rect::new(0, 0, 3, 2));
+    assert!(!show(&mut window, &[&[255, 255, 255], &[255, 255, 7]]));
+    assert_eq!(window.is_opaque(), Some(true));
+    window.retrack_transparency();
+    assert_eq!(window.is_opaque(), Some(false));
+
     window.forget_transparency();
     assert_eq!(window.is_opaque(), None);
+}
+
+/// Every way a row's client pixels are read answers a client's frame as it does
+/// the same pixels painted by the embedder, whole and in part.
+#[test]
+fn a_client_s_row_reads_as_the_same_pixels_painted() {
+    let rows: [&[u8]; 1] = [&[255, 255, 9, 0, 255, 255, 255, 128]];
+    let painted = Content::Own(alphas(&rows));
+    let client = Content::Client(presented(&rows));
+    let order = ChannelOrder::Bgra;
+    for (from, to) in [(0, 8), (0, 2), (2, 4), (4, 7), (5, 99), (9, 12)] {
+        let (own, frame) = (
+            painted.row(0).within(from..to),
+            client.row(0).within(from..to),
+        );
+        assert_eq!((own.len(), own.is_empty()), (frame.len(), frame.is_empty()));
+        assert_eq!(own.leading_opaque(), frame.leading_opaque());
+        assert_eq!(own.leading_translucent(), frame.leading_translucent());
+        assert_eq!(own.translucent_ends(), frame.translucent_ends());
+        assert_eq!(own.pixel(1), frame.pixel(1));
+        let read = |row: ClientRow<'_>| {
+            let mut out = [Pixel::TRANSPARENT; 6];
+            (row.read(&mut out), out)
+        };
+        assert_eq!(read(own), read(frame));
+        let blended = |row: ClientRow<'_>| {
+            let mut dst = [Color::rgb(40, 80, 120).premultiply(); 5];
+            let dither = DitherRow::at(3);
+            (row.blend_into(&mut dst, 2, 1, 200, dither), dst)
+        };
+        assert_eq!(blended(own), blended(frame), "{from}..{to}");
+        let opaque = |row: ClientRow<'_>| {
+            let run = row.within(0..row.leading_opaque());
+            let mut laid = [Pixel::TRANSPARENT; 8];
+            run.lay_opaque(&mut laid);
+            let mut bytes = [0u8; 32];
+            (laid, run.encode_opaque(order, &mut bytes), bytes)
+        };
+        assert_eq!(opaque(own), opaque(frame));
+    }
 }

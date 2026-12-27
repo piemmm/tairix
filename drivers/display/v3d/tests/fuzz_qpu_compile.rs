@@ -574,6 +574,7 @@ fn draw(
                 fragment: Some(fragment),
                 push,
                 given,
+                shares: &[],
                 buffers: if vertices { &buffers } else { &[] },
                 indices: None,
                 count: SceneCount::Direct {
@@ -613,6 +614,7 @@ fn draw(
                 stencil_reference: 0,
                 blend_constant: [0.0; 4],
             }],
+            copied: &[],
         }],
     })
 }

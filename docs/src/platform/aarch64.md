@@ -105,7 +105,7 @@ a-time regardless.
 | `gpio` | `34=a3,pn` and `35-39=a3,pu` | route the Wi-Fi radio's SDIO bus to the SDHCI host, their third alternate function: the clock unpulled, the command and data lines pulled up; the firmware leaves them inputs |
 | `dtoverlay` | `tairix-pwm-audio` | the first-party overlay below: the jack's PWM block enabled for its driver |
 | `dtoverlay` | `tairix-display` | the first-party overlay below: the nodes the native display engine binds enabled, the firmware's own display devices disabled |
-| `dtoverlay` | `tairix-gpu` | the first-party overlay below: the GPU's node enabled for its driver |
+| `dtoverlay` | `tairix-gpu` | the first-party overlay below: the GPU's node enabled for its driver, linked to its clocks |
 | `armstub` | `armstub8.bin` | optional PSCI-providing secondary-core stub (enables the `smc`-conduit PSCI `CPU_ON` path of P5) |
 
 The image builder writes three overlays of its own with the tree writer of
@@ -128,7 +128,8 @@ resolve under `__fixups__`, as `dtc` writes an overlay:
   only then does the firmware hand the display
   to the ARM and stop driving it when the engine says so.
 - `overlays/tairix-gpu.dtbo` enables the base tree's `v3d` label, the V3D
-  GPU's node, for its [driver](../drivers/v3d.md).
+  GPU's node, for its [driver](../drivers/v3d.md), and links it to the core
+  clock beside its own.
 
 A test checks every label against the pinned base tree's `__symbols__`.
 

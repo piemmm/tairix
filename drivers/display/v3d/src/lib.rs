@@ -16,12 +16,13 @@
 //! [`image`] the images, views, texel buffers and samplers `lib/gpu` makes,
 //! [`csd`] the compute jobs a dispatch runs as, [`pipeline`] a compute
 //! pipeline's program and memory, [`render`] a render pipeline's programs and
-//! state, `pass` the steps a render pass runs as and `kept` the memory its
-//! frames lie in, `own` the programs the driver runs itself, [`engine`] the
-//! thread that runs jobs on the GPU one at a time, and [`hang`] what it reads
-//! of the GPU as a reset stops work. The GPU is served through `lib/gpu`
-//! ([`backend`], [`info`]) over a [`platform`]: the kernel's DMA contexts and
-//! reset, the GPU's register windows, and the compile sandbox.
+//! state, `pass` the steps a render pass runs as, `copies` the frame a picture
+//! is copied out as and `kept` the memory both lie in, `own` the programs the
+//! driver runs itself, [`engine`] the thread that puts work on the GPU's
+//! queues, and [`hang`] what it reads of the GPU as a reset stops work. The GPU
+//! is served through `lib/gpu` ([`backend`], [`info`]) over a [`platform`]: the
+//! kernel's DMA contexts and reset, the GPU's register windows, and the compile
+//! sandbox. Its memory is copied as [`carved`] says.
 
 #![no_std]
 // Each table of every variant is sized by the compiler's own count of them,
@@ -35,8 +36,10 @@ extern crate alloc;
 
 pub mod admit;
 pub mod backend;
+pub mod carved;
 pub mod cl;
 pub mod compile;
+mod copies;
 pub mod csd;
 pub mod engine;
 mod field;
@@ -75,7 +78,7 @@ use tairix_abi::{
     compatible_key, CapabilityId, DriverBindKey, DriverError, DriverHandle, DriverHost,
 };
 use tairix_drvrt::Recorder;
-use tairix_gpu::Device;
+use tairix_gpu::{Depth, Device};
 use tairix_partids::bcm2711::V3D_COMPATIBLE;
 
 use crate::backend::V3d;
@@ -170,10 +173,11 @@ pub fn open<P: Platform, L: Recorder<Record>>(
     total_ram_bytes: u64,
     clock: Arc<dyn MonotonicClock + Send + Sync>,
 ) -> Result<(Device, Engine<P, L>), OpenRefused> {
-    let (windows, core) = engine::wake(&platform, &mut log)?;
+    let woken = engine::wake(&platform, &mut log)?;
+    let core = woken.core;
     let info = info::info(total_ram_bytes, core.qpus)
         .map_err(OpenRefused::at("gpu: its statement could not be made"))?;
-    let depths = info.engines(1);
+    let depths = info.engines(Depth::of_one_context(engine::MAX_JOBS));
     let programs = OwnPrograms::compile(&platform, core)
         .map_err(own::unmade)
         .map_err(OpenRefused::at("gpu: its own programs would not compile"))?;
@@ -184,7 +188,7 @@ pub fn open<P: Platform, L: Recorder<Record>>(
         });
     }
     let (backend, shared) = V3d::new(platform, core, programs);
-    let engine = Engine::new(shared, log, windows);
+    let engine = Engine::new(shared, log, woken);
     let device = Device::hardware(backend, info, &depths, clock)
         .map_err(OpenRefused::at("gpu: its device could not be made"))?;
     Ok((device, engine))

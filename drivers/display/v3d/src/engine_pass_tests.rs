@@ -25,11 +25,12 @@ use crate::compile::image_tests::{image, sampled};
 use crate::compile::tests::try_compiled_for;
 use crate::gpu_model::Knobs;
 use crate::info::{MAX_DRAW_INDEX, MAX_DRAW_INDICES};
+use crate::kept::FRAMES_LOOKED_BACK;
 use crate::program::{FragmentSetting, Gives, Pixel, Setting, VertexSetting, LANES};
 use crate::scene_tests::{filling, replacing, whole, FILLED, ONE_SAMPLE};
 
 /// `source`'s module.
-fn wgsl(source: &str) -> Admitted {
+pub(super) fn wgsl(source: &str) -> Admitted {
     let compiled = tairix_wgsl::compile(source, &tairix_wgsl::Options::default());
     let compiled = compiled.unwrap_or_else(|refused| panic!("{refused:?} in {source}"));
     Admitted::new(Module::decode(&compiled.module).expect("decoded")).expect("admitted")
@@ -49,7 +50,11 @@ impl Rig {
     }
 
     /// The same, drawn in `context`.
-    fn draw_in(&mut self, context: &Context, scene: Scene<'_>) -> Result<Pictures, Error> {
+    pub(super) fn draw_in(
+        &mut self,
+        context: &Context,
+        scene: Scene<'_>,
+    ) -> Result<Pictures, Error> {
         let drawn = scene.draw(context, DEADLINE)?;
         self.settle();
         drawn.fence().wait(Duration64::ZERO)?;
@@ -58,7 +63,7 @@ impl Rig {
 }
 
 /// `drawn` is what the software device leaves of `scene`.
-fn matches(what: &str, drawn: &Pictures, scene: Scene<'_>) {
+pub(super) fn matches(what: &str, drawn: &Pictures, scene: Scene<'_>) {
     let expected = SoftwareGpu::new(LANES)
         .expect("a software device")
         .draw(scene)
@@ -83,19 +88,24 @@ fn agrees<'a>(what: &str, scene: impl Fn() -> Scene<'a>) -> (Rig, Pictures) {
     (rig, drawn)
 }
 
-const COVERING: &str = "
+pub(super) const COVERING: &str = "
 @vertex fn covering(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     let x = select(-1.0, 3.0, i == 1u);
     let y = select(-1.0, 3.0, i == 2u);
     return vec4f(x, y, 0.25, 1.0);
 }";
 
-fn draw_of<'a>(vertex: Admitted, fragment: Option<Admitted>, extent: [u32; 2]) -> SceneDraw<'a> {
+pub(super) fn draw_of<'a>(
+    vertex: Admitted,
+    fragment: Option<Admitted>,
+    extent: [u32; 2],
+) -> SceneDraw<'a> {
     SceneDraw {
         vertex,
         fragment,
         push: &[],
         given: &[],
+        shares: &[],
         buffers: &[],
         indices: None,
         count: SceneCount::Direct {
@@ -118,7 +128,11 @@ fn draw_of<'a>(vertex: Admitted, fragment: Option<Admitted>, extent: [u32; 2]) -
 
 /// A pass over all of a target of `extent` cleared to zeros, and to a depth of
 /// one and a stencil of none, `draws` drawn.
-fn cleared<'a>(extent: [u32; 2], loads: &'a [Load], draws: Vec<SceneDraw<'a>>) -> ScenePass<'a> {
+pub(super) fn cleared<'a>(
+    extent: [u32; 2],
+    loads: &'a [Load],
+    draws: Vec<SceneDraw<'a>>,
+) -> ScenePass<'a> {
     let farthest = Load::Clear(ClearValue::DepthStencil {
         depth: 1.0,
         stencil: 0,
@@ -130,19 +144,20 @@ fn cleared<'a>(extent: [u32; 2], loads: &'a [Load], draws: Vec<SceneDraw<'a>>) -
         area: whole(extent),
         resolves: true,
         draws,
+        copied: &[],
     }
 }
 
 /// A target of whole words, and what clears it to zeros.
-const WORDS: [(Format, bool); 1] = [(Format::Rgba32Uint, false)];
-const NO_WORDS: [Load; 1] = [Load::Clear(ClearValue::Uint([0; 4]))];
+pub(super) const WORDS: [(Format, bool); 1] = [(Format::Rgba32Uint, false)];
+pub(super) const NO_WORDS: [Load; 1] = [Load::Clear(ClearValue::Uint([0; 4]))];
 
 /// A target of bytes, and what clears it to zeros.
 const BYTES: [(Format, bool); 1] = [(Format::Rgba8Unorm, false)];
 const NO_BYTES: [Load; 1] = [Load::Clear(ClearValue::Float([0.0; 4]))];
 
 /// `draws` over a target `colour` of `extent`, cleared by `loads`.
-fn one_pass<'a>(
+pub(super) fn one_pass<'a>(
     extent: [u32; 2],
     (colour, loads): (&'a [(Format, bool)], &'a [Load]),
     draws: Vec<SceneDraw<'a>>,
@@ -186,6 +201,7 @@ fn a_covering_triangle_paints_the_pass_s_area() {
                 targets: &targets,
                 ..draw_of(wgsl(COVERING), Some(wgsl(fragment)), extent)
             }],
+            copied: &[],
         }],
     });
 }
@@ -471,11 +487,13 @@ fn a_pass_clears_and_resolves_its_area_alone() {
                     multisample: four,
                     ..draw_of(wgsl(HALF), Some(wgsl(fragment)), extent)
                 }],
+                copied: &[],
             })
             .collect(),
     });
-    // One each for the two over all of it, and the third's own and average.
-    assert_eq!(rig.model.counts().frames, 4);
+    // One each for the two over all of it, the third's own and average, and the
+    // picture's copy out.
+    assert_eq!(rig.model.counts().frames, 5);
 }
 
 /// A pass clearing one aspect of a pair keeps the other, tested against and
@@ -535,6 +553,7 @@ var<immediate> deep: f32;
             area,
             resolves: true,
             draws: vec![draw(push)],
+            copied: &[],
         })
         .collect(),
     });
@@ -633,6 +652,7 @@ fn a_pass_is_the_steps_its_area_needs() {
                 area,
                 resolves: true,
                 draws: Vec::new(),
+                copied: &[],
             })
             .collect()
     };
@@ -1126,7 +1146,7 @@ fn a_render_pipeline_is_one_worker_s_and_charged_for_all_it_keeps() {
 }
 
 /// `count` passes, each clearing a target of `extent` and drawing nothing.
-fn clearing<'a>(extent: [u32; 2], count: usize) -> Scene<'a> {
+pub(crate) fn clearing<'a>(extent: [u32; 2], count: usize) -> Scene<'a> {
     Scene {
         extent,
         samples: 1,
@@ -1140,21 +1160,34 @@ fn clearing<'a>(extent: [u32; 2], count: usize) -> Scene<'a> {
 
 /// A frame of one tile, and one of as many as a square of a thousand pixels
 /// holds.
-const SMALL: [u32; 2] = [16, 16];
-const LARGE: [u32; 2] = [1024, 1024];
+pub(crate) const SMALL: [u32; 2] = [16, 16];
+pub(crate) const LARGE: [u32; 2] = [1024, 1024];
 
 /// A context's memory while a scene of its is queued, and what it and the GPU
 /// hold once everything of the scene has gone.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct Passed {
+pub(super) struct Passed {
     queued: u64,
     charged: u64,
-    carves: usize,
-    carved: usize,
+    pub(super) carves: usize,
+    pub(super) carved: usize,
+}
+
+impl Passed {
+    /// All but what was charged as it was submitted.
+    const fn held(self) -> (u64, usize, usize) {
+        (self.charged, self.carves, self.carved)
+    }
+
+    /// What its context is charged beside its memory's bytes.
+    const fn besides(self) -> u64 {
+        self.charged - self.carved as u64
+    }
 }
 
 impl Rig {
-    fn pass(&mut self, context: &Context, scene: Scene<'_>) -> Passed {
+    /// `scene` drawn in `context` and its picture copied out, a frame more.
+    pub(super) fn pass(&mut self, context: &Context, scene: Scene<'_>) -> Passed {
         let drawn = scene.draw(context, DEADLINE).expect("submitted");
         let queued = context.memory_used().total();
         self.settle();
@@ -1168,33 +1201,50 @@ impl Rig {
             carved: self.model.carved_bytes(),
         }
     }
+
+    /// The same, the GPU then resting, so its context keeps what is assured alone.
+    pub(super) fn rested(&mut self, context: &Context, scene: Scene<'_>) -> Passed {
+        let Passed { queued, .. } = self.pass(context, scene);
+        self.rest();
+        Passed {
+            queued,
+            charged: context.memory_used().total(),
+            carves: self.model.carves(),
+            carved: self.model.carved_bytes(),
+        }
+    }
 }
 
 /// What a pass's frame lies in is charged as it is submitted and kept for the
-/// next, made larger where one needs more, cut once passes enough have needed
-/// far less, and given back with its context.
+/// next, while the GPU rests too, made larger where one needs more, cut once
+/// passes enough have needed far less, and given back with its context.
 #[test]
 fn a_context_keeps_what_its_passes_need_and_cuts_what_they_long_have_not() {
-    let looked_back = crate::kept::PASSES_LOOKED_BACK as usize;
+    let looked_back = FRAMES_LOOKED_BACK as usize;
     let mut rig = rig();
     let domains = rig.model.domains();
     let context = rig.context();
     let bare = (rig.model.carves(), rig.model.carved_bytes());
-    let first = rig.pass(&context, clearing(SMALL, 1));
+    let first = rig.rested(&context, clearing(SMALL, 1));
     assert_eq!(first.carves, bare.0 + 2, "what is read, and what is binned");
-    let again = rig.pass(&context, clearing(SMALL, 1));
-    assert_eq!(again, first, "charged what it keeps, and makes no more");
+    let again = rig.rested(&context, clearing(SMALL, 1));
+    assert_eq!(again.held(), first.held(), "makes no more");
+    let after = rig.rested(&context, clearing(SMALL, 1));
+    assert_eq!(after, again, "charged what it keeps, and no more");
 
-    let grown = rig.pass(&context, clearing(LARGE, 1));
+    let grown = rig.rested(&context, clearing(LARGE, 1));
     assert_eq!(grown.carves, first.carves, "made again, not beside");
     let more = grown.carved - first.carved;
     assert!(more > 0);
     assert_eq!(grown.charged - first.charged, more as u64, "charged whole");
-    let seen = rig.pass(&context, clearing(SMALL, looked_back - 3));
-    assert_eq!(seen.carved, grown.carved, "one of those passes needed it");
-    let still = rig.pass(&context, clearing(SMALL, looked_back - 1));
+    // As many frames as are looked back at, two of each submission so far, the
+    // next beginning with the look.
+    rig.rested(&context, clearing(SMALL, looked_back - 4 * 2 - 1));
+    let seen = rig.rested(&context, clearing(SMALL, 1));
+    assert_eq!(seen.carved, grown.carved, "one of those frames needed it");
+    let still = rig.rested(&context, clearing(SMALL, looked_back - 2 - 1));
     assert_eq!(still.carved, grown.carved, "not yet looked back at again");
-    let cut = rig.pass(&context, clearing(SMALL, 1));
+    let cut = rig.rested(&context, clearing(SMALL, 1));
     assert_eq!((cut.carves, cut.carved), (first.carves, first.carved));
     assert_eq!(grown.charged - cut.charged, more as u64, "given back whole");
 
@@ -1204,32 +1254,47 @@ fn a_context_keeps_what_its_passes_need_and_cuts_what_they_long_have_not() {
     assert_eq!(rig.model.breaches(), []);
 }
 
-/// What is kept is not cut while work submitted against it waits, which then
+/// What is assured is not cut while work submitted against it waits, which then
 /// needs no more than it was charged.
 #[test]
-fn what_is_kept_is_not_cut_while_work_charged_against_it_waits() {
-    let looked_back = crate::kept::PASSES_LOOKED_BACK as usize;
+fn what_is_assured_is_not_cut_while_work_charged_against_it_waits() {
+    let looked_back = FRAMES_LOOKED_BACK as usize;
     let mut rig = rig();
     let context = rig.context();
-    let grown = rig.pass(&context, clearing(LARGE, 1));
-    let small = clearing(SMALL, 2 * looked_back).draw(&context, DEADLINE);
+    // Each submission a frame more than its passes, and the look back once as
+    // many have run as are looked back at.
+    let grown = rig.rested(&context, clearing(LARGE, 1));
+    rig.pass(&context, clearing(SMALL, looked_back - 2 - 1));
+    rig.pass(&context, clearing(SMALL, looked_back - 1));
+    let small = clearing(SMALL, 1).draw(&context, DEADLINE);
     let small = small.expect("submitted");
     let large = clearing(LARGE, 1).draw(&context, DEADLINE);
     let large = large.expect("submitted");
-    let carves = rig.model.counts().carves;
     rig.settle();
     for drawn in [&small, &large] {
         drawn.fence().wait(Duration64::ZERO).expect("drawn");
     }
-    assert_eq!(rig.model.counts().carves, carves, "none made again");
     drop((small, large));
-    rig.settle();
-    assert_eq!(rig.model.carved_bytes(), grown.carved);
+    rig.rest();
+    let charged = context.memory_used().total();
+    assert_eq!(
+        charged, grown.charged,
+        "looked back at as the large one waited"
+    );
+    rig.pass(&context, clearing(SMALL, looked_back - 4 - 1));
+    let alone = rig.rested(&context, clearing(SMALL, looked_back - 1));
+    assert_eq!(
+        alone.charged, grown.charged,
+        "one of those frames needed it"
+    );
+    let cut = rig.rested(&context, clearing(SMALL, 1));
+    assert!(cut.charged < grown.charged, "cut once none waits");
+    assert_eq!(cut.besides(), grown.besides(), "given back whole");
     assert_eq!(rig.model.breaches(), []);
 }
 
 impl Rig {
-    fn limited(&self, limit: u64) -> Context {
+    pub(crate) fn limited(&self, limit: u64) -> Context {
         self.device
             .create_context(&ContextDesc {
                 memory_limit: Some(limit),
@@ -1238,10 +1303,15 @@ impl Rig {
     }
 
     /// The limit a context is left nothing of once `scene` is submitted in it.
-    /// Its domain's table shrinks with its limit, so it is found in steps.
-    fn exactly<'a>(&mut self, scene: impl Fn() -> Scene<'a>) -> u64 {
+    pub(super) fn exactly<'a>(&mut self, scene: impl Fn() -> Scene<'a>) -> u64 {
+        self.exactly_for(|context| scene().draw(context, DEADLINE).expect("submitted"))
+    }
+
+    /// The same of all `submitted` submits. Its domain's table shrinks with its
+    /// limit, so it is found in steps.
+    pub(super) fn exactly_for<T>(&mut self, submitted: impl Fn(&Context) -> T) -> u64 {
         let queued = |context: &Context| {
-            let _drawn = scene().draw(context, DEADLINE).expect("submitted");
+            let _drawn = submitted(context);
             context.memory_used().total()
         };
         let mut limit = queued(&self.context());
@@ -1272,7 +1342,8 @@ fn a_pass_past_the_context_s_limit_is_refused_as_it_is_submitted() {
 }
 
 /// A pass the kernel refuses either kind of its memory loses its own context,
-/// nothing of it run and the GPU not reset.
+/// nothing of it run and the GPU not reset: every carve refused, as room for a
+/// frame beside it is done without where it alone is.
 #[test]
 fn a_pass_refused_its_memory_loses_its_context_alone() {
     let mut rig = rig();
@@ -1281,13 +1352,14 @@ fn a_pass_refused_its_memory_loses_its_context_alone() {
         let drawn = clearing(SMALL, 1).draw(&context, DEADLINE);
         let drawn = drawn.expect("submitted");
         rig.model.set(Knobs {
-            refuse_carves: 1,
+            refuse_carves: u8::MAX,
             carves_first,
             ..Knobs::default()
         });
         rig.settle();
         let lost = drawn.fence().wait(Duration64::ZERO);
         assert_eq!(lost, Err(Error::Lost(Loss::OutOfMemory)), "{carves_first}");
+        rig.model.set(Knobs::default());
     }
     assert_eq!(rig.model.counts().frames, 0);
     assert_eq!(
@@ -1296,6 +1368,94 @@ fn a_pass_refused_its_memory_loses_its_context_alone() {
     );
     let next = rig.context();
     rig.pass(&next, clearing(SMALL, 1));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// Passes the machine has memory for one frame of and no more are drawn one
+/// after another in that, their context charged for no more.
+#[test]
+fn passes_the_machine_has_room_for_one_of_are_drawn_in_that() {
+    let drawn = |refuse_carves| {
+        let mut rig = rig();
+        let context = rig.context();
+        let bare = rig.model.carves();
+        let drawn = clearing(LARGE, 4).draw(&context, DEADLINE);
+        let drawn = drawn.expect("submitted");
+        rig.model.set(Knobs {
+            refuse_carves,
+            carves_first: 2,
+            ..Knobs::default()
+        });
+        rig.settle();
+        let done = drawn.fence().wait(Duration64::ZERO);
+        assert_eq!(done, Ok(()), "{refuse_carves} refused");
+        drop(drawn);
+        rig.settle();
+        assert_eq!(rig.model.breaches(), [], "{refuse_carves} refused");
+        let beside = rig.model.counts().beside > 0;
+        let charged = context.memory_used().total();
+        (rig.model.carves() - bare, beside, charged)
+    };
+    let (roomy, tight) = (drawn(0), drawn(u8::MAX));
+    assert!(roomy.0 > 2 && roomy.1, "{roomy:?}");
+    assert_eq!(tight, (2, false, roomy.2));
+}
+
+/// What a context keeps for other frames makes way for one the machine has no room
+/// for beside it, before that is refused.
+#[test]
+fn what_a_context_keeps_makes_way_for_a_frame_the_machine_has_no_other_room_for() {
+    // As many frames lie beside each other as may.
+    let late = Knobs {
+        late: true,
+        ..Knobs::default()
+    };
+    let mut rig = rig_with(late);
+    let context = rig.context();
+    let resting = rig.rested(&context, clearing(SMALL, 1));
+    let kept = rig.pass(&context, clearing(SMALL, 20));
+    let spare = kept.carved - resting.carved;
+    let drawn = clearing(LARGE, 1).draw(&context, DEADLINE);
+    let drawn = drawn.expect("submitted");
+    let carved = rig.model.carved_bytes();
+    let grown = {
+        let mut rig = super::tests::rig();
+        let context = rig.context();
+        let bare = rig.model.carved_bytes();
+        rig.rested(&context, clearing(LARGE, 1)).carved - bare
+    };
+    assert!(grown > 4096 && grown < spare, "{grown} of {spare}");
+    rig.model.set(Knobs {
+        most_carved: Some(carved + 4096),
+        ..late
+    });
+    rig.settle();
+    assert_eq!(drawn.fence().wait(Duration64::ZERO), Ok(()));
+    assert_eq!(rig.model.breaches(), []);
+}
+
+/// So does what it keeps for smaller ones, though that is no more than is assured.
+#[test]
+fn what_a_context_keeps_for_smaller_frames_makes_way_for_a_larger() {
+    let kept = |extent| {
+        let mut rig = rig();
+        let context = rig.context();
+        let bare = rig.model.carved_bytes();
+        rig.rested(&context, clearing(extent, 1)).carved - bare
+    };
+    let (small, large) = (kept(SMALL), kept(LARGE));
+    let mut rig = rig();
+    let context = rig.context();
+    rig.rested(&context, clearing(SMALL, 1));
+    let drawn = clearing(LARGE, 1).draw(&context, DEADLINE);
+    let drawn = drawn.expect("submitted");
+    let carved = rig.model.carved_bytes();
+    rig.model.set(Knobs {
+        most_carved: Some(carved - small + large),
+        ..Knobs::default()
+    });
+    rig.settle();
+    assert_eq!(drawn.fence().wait(Duration64::ZERO), Ok(()));
     assert_eq!(rig.model.breaches(), []);
 }
 
@@ -1332,10 +1492,9 @@ struct Placed {
 }
 
 /// A frame whose lists outgrow what its tiles start with is given more as its
-/// binner asks, kept with the rest and made one with it for the next, which
-/// then asks for none.
+/// binner asks, which the next that asks takes again.
 #[test]
-fn a_binner_out_of_memory_is_given_more_which_the_next_pass_starts_with() {
+fn a_binner_out_of_memory_is_given_more_which_the_next_to_ask_takes() {
     let targets = [replacing(Format::Rgba32Uint)];
     let mut rig = rig();
     let context = rig.context();
@@ -1345,8 +1504,9 @@ fn a_binner_out_of_memory_is_given_more_which_the_next_pass_starts_with() {
     rig.settle();
     let given = rig.model.counts().overflows;
     assert!(given > 0, "asked for more");
-    assert_eq!(rig.model.carves(), bare + 2 + given as usize, "kept apart");
-    let grown = rig.model.carved_bytes();
+    let grown = rig.model.carves();
+    // Its picture is copied out by a frame beside it.
+    assert_eq!(grown, bare + 2 * 2 + given as usize, "a block each time");
     let drawn = rig.draw_in(&context, many_points(&targets));
     matches(
         "many points again",
@@ -1354,9 +1514,9 @@ fn a_binner_out_of_memory_is_given_more_which_the_next_pass_starts_with() {
         many_points(&targets),
     );
     rig.settle();
-    assert_eq!(rig.model.counts().overflows, given, "asked for none");
-    assert_eq!(rig.model.carves(), bare + 2, "one carve");
-    assert_eq!(rig.model.carved_bytes(), grown, "of all that was given");
+    let asked = rig.model.counts().overflows - given;
+    assert!((1..=given).contains(&asked), "{asked}");
+    assert_eq!(rig.model.carves(), grown, "none made");
     assert_eq!(rig.model.breaches(), []);
 }
 
@@ -1373,22 +1533,24 @@ fn a_binner_asking_for_what_it_does_not_take_is_not_kept_ever_more() {
     let bare = rig.model.carved_bytes();
     let first = rig.pass(&context, clearing(SMALL, 1));
     let after = |rig: &mut Rig, passes| rig.pass(&context, clearing(SMALL, passes)).carved;
-    let settled = after(&mut rig, 10);
-    assert_eq!(rig.model.counts().overflows, 11, "asked of every pass");
-    assert_eq!(after(&mut rig, 30), settled, "and kept no more for asking");
+    let settled = after(&mut rig, 40);
+    // Each submission's picture is copied out by one more.
+    assert_eq!(rig.model.counts().overflows, 41 + 2, "asked of every frame");
+    assert_eq!(after(&mut rig, 100), settled, "and kept no more for asking");
     assert!(settled - bare <= 8 * (first.carved - bare), "{settled}");
     assert_eq!(rig.model.breaches(), []);
 }
 
-/// A binner asking for memory the kernel or the context's limit refuses has
-/// the GPU reset under it, its context alone lost for memory.
+/// A binner asking for memory the kernel or the context's limit refuses, more
+/// often than the frame written after its own can make way, has the GPU reset
+/// under it, its context alone lost for memory.
 #[test]
 fn a_binner_starved_of_memory_loses_its_context_and_resets_the_gpu() {
     let targets = [replacing(Format::Rgba32Uint)];
     let starved = |rig: &mut Rig, context: &Context, knobs: Knobs| {
         let drawn = many_points(&targets).draw(context, DEADLINE);
         let drawn = drawn.expect("submitted");
-        rig.engine.step();
+        rig.step();
         assert!(rig.engine.busy(), "its memory made and its binning begun");
         rig.model.set(knobs);
         rig.settle();
@@ -1404,6 +1566,7 @@ fn a_binner_starved_of_memory_loses_its_context_and_resets_the_gpu() {
     };
     let late = Knobs {
         late: true,
+        out_of_memory: 4,
         ..Knobs::default()
     };
     let mut refused = rig_with(late);
@@ -1412,7 +1575,7 @@ fn a_binner_starved_of_memory_loses_its_context_and_resets_the_gpu() {
         &mut refused,
         &context,
         Knobs {
-            refuse_carves: 1,
+            refuse_carves: u8::MAX,
             ..late
         },
     );
@@ -1427,7 +1590,7 @@ fn a_binner_starved_of_memory_loses_its_context_and_resets_the_gpu() {
 /// A draw of eight indices of `format`, over part of their numbers, once for
 /// each of `records`, adding each fragment's shade to what is there, so every
 /// primitive drawn shows, and how often.
-fn listed<'a>(
+pub(super) fn listed<'a>(
     (topology, restart): (Topology, bool),
     (format, indices): (IndexFormat, &'a [u8]),
     records: &'a [[u32; 5]],
@@ -1466,7 +1629,7 @@ struct Placed {
 const HALVES: [(Format, bool); 1] = [(Format::Rgba16Float, false)];
 
 /// [`HALVES`] added into.
-const ADDING: [ColourTarget; 1] = [ColourTarget {
+pub(super) const ADDING: [ColourTarget; 1] = [ColourTarget {
     blend: Some(Blend {
         source_color: BlendFactor::One,
         destination_color: BlendFactor::One,
@@ -1522,10 +1685,11 @@ fn a_record_past_its_buffer_s_indices_draws_as_noughts_there_would() {
     }
 }
 
-/// A pass's index lists are charged as they are made, a few blocks for however
-/// many, and go with their charge once the next pass is fitted.
+/// A pass's index lists take a few blocks for however many, charged as they are
+/// made and needed no longer than the pass is drawn: the next pass's take them
+/// again, and they go once passes enough have made none.
 #[test]
-fn a_pass_s_index_lists_are_charged_in_a_few_blocks_and_gone_by_the_next() {
+fn a_pass_s_index_lists_lie_in_a_few_blocks_kept_while_passes_make_any() {
     const LISTS: usize = 300;
     const HELD: u16 = 999;
     // Lines of no length, but the last, from the last index to nought.
@@ -1538,17 +1702,45 @@ fn a_pass_s_index_lists_are_charged_in_a_few_blocks_and_gone_by_the_next() {
     };
     let mut rig = rig();
     let context = rig.context();
-    // Its binner asks for no more once this has run.
-    rig.pass(&context, scene(&past));
-    let made = rig.pass(&context, scene(&past));
-    assert_eq!(rig.pass(&context, scene(&past)), made, "none kept beside");
+    rig.rested(&context, scene(&within));
+    let resting = rig.model.read_only_carves();
     let bare = rig.pass(&context, scene(&within));
+    let made = rig.pass(&context, scene(&past));
+    let again = rig.pass(&context, scene(&past));
+    assert_eq!(again.held(), made.held(), "taken again");
     let blocks = made.carves - bare.carves;
     assert!((2..12).contains(&blocks), "{blocks} blocks");
     let lists = made.carved - bare.carved;
     let least = LISTS * 2 * usize::from(HELD + 1);
     assert!((least..=2 * least).contains(&lists), "{lists} bytes");
-    assert_eq!(made.charged - bare.charged, lists as u64);
+    let charged = made.charged - bare.charged;
+    assert!(charged < least as u64 / 8, "still needed: {charged}");
+    rig.model.set(Knobs {
+        late: true,
+        ..Knobs::default()
+    });
+    let drawn = scene(&past).draw(&context, DEADLINE).expect("submitted");
+    let queued = context.memory_used().total();
+    rig.step();
+    let charged = context.memory_used().total() - queued;
+    assert!(
+        charged >= least as u64,
+        "needed as they are made: {charged}"
+    );
+    rig.settle();
+    drop(drawn);
+    rig.model.set(Knobs::default());
+    let looked_back = FRAMES_LOOKED_BACK as usize;
+    for _ in 0..2 {
+        rig.pass(&context, clearing(SMALL, looked_back));
+    }
+    let gone = rig.pass(&context, clearing(SMALL, 1));
+    assert!(
+        gone.carved < made.carved - least,
+        "though the GPU never rests"
+    );
+    rig.rest();
+    assert_eq!(rig.model.read_only_carves(), resting);
     assert_eq!(rig.model.breaches(), []);
 }
 
@@ -1564,7 +1756,7 @@ fn an_index_list_refused_its_memory_loses_its_context_alone() {
     // More noughts than a context may hold, and one list the kernel refuses.
     let vast = [[1 << 30, 1, 0, 0, 0]];
     let past = [[9, 1, 0, 0, 0]];
-    for (records, refuse_carves) in [(&vast, 0), (&past, 1)] {
+    for (records, refuse_carves) in [(&vast, 0), (&past, u8::MAX)] {
         let context = rig.context();
         let drawn = scene(records).draw(&context, DEADLINE).expect("submitted");
         rig.model.set(Knobs {

@@ -58,7 +58,7 @@ trusting its holder, and each control closes a distinct attack:
 
 | Attack | Control |
 |---|---|
-| Reproduce a trusted prompt | `DESKTOP_LAYER_MAX_SIDE_LOGICAL` (256) is below the narrowest surface the session draws for a trusted decision (the elevation and confirmation prompts, both 460 logical px wide). `layer::LAYER_FITS_UNDER_TRUSTED_SURFACES` asserts that at compile time against each, so shrinking a prompt below the bound fails the build. |
+| Reproduce a trusted prompt | `DESKTOP_LAYER_MAX_SIDE_LOGICAL` (256) is below the narrowest surface the session draws for a trusted decision (the elevation and confirmation prompts, both 460 logical px wide). `layer::LAYER_FITS_UNDER_TRUSTED_SURFACES` asserts that at compile time against each, so shrinking a prompt below the bound fails the build. A resize is held to it as an open is, and a surface a smaller UI scale leaves past it is hidden until it is resized within. |
 | Capture a keystroke | A layer surface is never in the focus rotation. `Compositor::set_focusable(false)` makes a press neither focus nor raise it, and `InputRouter::focus` refuses it, so there is no second route in. A pixel-perfect lookalike is typed past. |
 | Clickjack | `PointerCatch::Shape` hit-tests against the window's **own content alpha**, so only drawn pixels catch the pointer. A released window catches nothing — it draws nothing, so it fails closed. |
 | Cover what the user acts through | The highest depth is `stack_below(companion, taskbar)`, never the front. A menu or tooltip raises over it. |

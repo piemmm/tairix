@@ -12,6 +12,8 @@
 //! and Escape-cancel, non-overlap with scrollbars), and the neutral scroll
 //! corner, across dark/light/high-contrast and scale.
 
+use alloc::vec::Vec;
+
 use tairix_colour::Rgba;
 use tairix_font::BitmapFont;
 use tairix_geometry::{Point, Rect, Region, Scale};
@@ -67,10 +69,9 @@ const SECONDARY_RELEASE: InputEvent = InputEvent::PointerReleased {
     button: PointerButton::Secondary,
 };
 
-/// The control a window band seats for `kind`.
+/// The control the band seats for `kind`.
 fn seated(bar: &TitleBar, kind: WindowControlKind) -> &WindowControl {
-    bar.control(kind)
-        .expect("a window band seats every command")
+    bar.control(kind).expect("the band seats it")
 }
 
 fn furniture() -> WindowFurnitureState {
@@ -1779,80 +1780,153 @@ fn hit_distinguishes_control_from_drag() {
     );
 }
 
-#[test]
-fn size_toggle_disabled_when_not_resizable() {
-    let theme = Theme::dark();
-    let mut furn = furniture();
-    furn.resizable = false;
-    let mut bar = TitleBar::new(furn);
-    assert!(!bar
-        .control(WindowControlKind::SizeToggle)
-        .expect("a window band seats every command")
-        .state()
-        .is_actionable());
-    let rect = bar
-        .layout(title_bounds(), Scale::ONE, &theme)
-        .controls()
-        .iter()
-        .find(|(k, _)| *k == WindowControlKind::SizeToggle)
-        .expect("size toggle")
-        .1;
-    let cx = rect.left() + half(rect.width);
-    let cy = rect.top() + half(rect.height);
-    let bounds = title_bounds();
-    let _ = bar.on_pointer(&moved(cx, cy), bounds, Scale::ONE, &theme, &mut sink());
-    let _ = bar.on_pointer(&PRESS, bounds, Scale::ONE, &theme, &mut sink());
-    assert_eq!(
-        bar.on_pointer(&RELEASE, bounds, Scale::ONE, &theme, &mut sink()),
-        None
-    );
+/// A window supporting `kinds` alone of the commands it may do without.
+fn supporting(kinds: &[WindowControlKind]) -> WindowFurnitureState {
+    WindowFurnitureState {
+        closes: kinds.contains(&WindowControlKind::Close),
+        minimizes: kinds.contains(&WindowControlKind::Minimize),
+        resizable: kinds.contains(&WindowControlKind::SizeToggle),
+        ..furniture()
+    }
 }
 
+/// A command its window does not support is not in the band: those left close
+/// up into their corners, its room goes to the title, and a press there drags
+/// the window. The narrowest band stays the one that seats every command.
 #[test]
-fn close_and_minimise_an_application_does_not_support_are_disabled_in_their_slots() {
+fn a_command_a_window_does_not_support_leaves_the_band_to_its_title() {
+    use WindowControlKind::{Close, Minimize, PutToBack, SizeToggle};
     let theme = Theme::dark();
-    let full = TitleBar::new(furniture());
-    let mut withheld = furniture();
-    withheld.closes = false;
-    withheld.minimizes = false;
-    let mut bar = TitleBar::new(withheld);
-    for kind in [WindowControlKind::Close, WindowControlKind::Minimize] {
-        assert!(
-            !bar.control(kind).expect("seated").state().is_actionable(),
-            "{kind:?}"
-        );
-    }
-    assert_eq!(
-        bar.layout(title_bounds(), Scale::ONE, &theme).controls(),
-        full.layout(title_bounds(), Scale::ONE, &theme).controls(),
-        "each keeps its slot"
-    );
-    let close = bar
-        .layout(title_bounds(), Scale::ONE, &theme)
-        .controls()
-        .iter()
-        .find(|(kind, _)| *kind == WindowControlKind::Close)
-        .expect("close")
-        .1;
     let bounds = title_bounds();
-    let at = moved(
+    let long = "w".repeat(200);
+    let laid_out = |furniture| {
+        let mut bar = TitleBar::new(furniture);
+        bar.set_title(&long);
+        let layout = bar.layout(bounds, Scale::ONE, &theme);
+        (bar, layout)
+    };
+    let (_, full) = laid_out(furniture());
+    let cells: Vec<Rect> = full.controls().iter().map(|&(_, cell)| cell).collect();
+    let floor = WindowFrame::new(furniture()).min_outer_size(Scale::ONE, &theme);
+    for (supported, seated, freed) in [
+        (
+            [Minimize, SizeToggle].as_slice(),
+            [(PutToBack, 0), (Minimize, 2), (SizeToggle, 3)].as_slice(),
+            [1].as_slice(),
+        ),
+        (
+            &[Close, SizeToggle],
+            &[(PutToBack, 0), (Close, 1), (SizeToggle, 3)],
+            &[2],
+        ),
+        (
+            &[Close, Minimize],
+            &[(PutToBack, 0), (Close, 1), (Minimize, 3)],
+            &[2],
+        ),
+        (&[], &[(PutToBack, 0)], &[1, 2, 3]),
+    ] {
+        let (mut bar, layout) = laid_out(supporting(supported));
+        let expected: Vec<_> = seated.iter().map(|&(kind, at)| (kind, cells[at])).collect();
+        assert_eq!(layout.controls(), expected, "supporting {supported:?}");
+        let room = u32::try_from(freed.len()).expect("small") * cells[0].width;
+        assert_eq!(layout.title.width, full.title.width + room, "{supported:?}");
+        assert_eq!(layout.drag.width, full.drag.width + room, "{supported:?}");
+        for &at in freed {
+            let (x, y) = (
+                cells[at].left() + half(cells[at].width),
+                cells[at].top() + half(cells[at].height),
+            );
+            assert_eq!(
+                bar.hit(bounds, Scale::ONE, &theme, Point::new(x, y)),
+                TitleHit::Drag
+            );
+            let mut feed =
+                |event: &InputEvent| bar.on_pointer(event, bounds, Scale::ONE, &theme, &mut sink());
+            assert_eq!(feed(&moved(x, y)), None);
+            assert_eq!(feed(&PRESS), Some(TitleBarEvent::Activate));
+            assert_eq!(feed(&RELEASE), None, "no command is asked for");
+        }
+        for kind in [PutToBack, Close, Minimize, SizeToggle] {
+            let is_seated = seated.iter().any(|&(seated, _)| seated == kind);
+            assert_eq!(bar.control(kind).is_some(), is_seated, "{kind:?}");
+        }
+        let frame = WindowFrame::new(supporting(supported));
+        assert_eq!(frame.min_outer_size(Scale::ONE, &theme), floor);
+        assert_eq!(frame.maximizes(), supported.contains(&SizeToggle));
+    }
+}
+
+/// A band with a command taken out draws nothing where it was, and curves the
+/// one left in the corner as it did the one before it.
+#[test]
+fn a_band_draws_only_the_commands_its_window_supports() {
+    for theme in [Theme::dark(), Theme::light()] {
+        let drawn = |bar: &TitleBar| {
+            let mut surface =
+                Surface::new(TITLE_BOUNDS.width, TITLE_BOUNDS.height).expect("surface");
+            surface.fill(Color::from(theme.palette().surface_raised));
+            bar.render(&mut surface, TITLE_BOUNDS, Scale::ONE, &theme, None);
+            surface
+        };
+        let bare = drawn(&TitleBar::plate());
+        let back_alone = drawn(&TitleBar::new(supporting(&[])));
+        let cell = TITLE_BOUNDS.height;
+        let alike = |left: &Surface, right: &Surface, columns: core::ops::Range<u32>| {
+            columns
+                .clone()
+                .all(|x| (0..cell).all(|y| left.get(x, y) == right.get(x, y)))
+        };
+        assert!(alike(&back_alone, &bare, cell..TITLE_BOUNDS.width));
+        assert!(!alike(&back_alone, &bare, 0..cell), "put-to-back is drawn");
+
+        let corner = TITLE_BOUNDS.width - cell..TITLE_BOUNDS.width;
+        let lit = |furniture| {
+            let mut bar = TitleBar::new(furniture);
+            let at = moved(half(2 * corner.start + cell), half(cell));
+            let _ = bar.on_pointer(&at, TITLE_BOUNDS, Scale::ONE, &theme, &mut sink());
+            drawn(&bar)
+        };
+        let (minimize, toggle) = (
+            lit(supporting(&[WindowControlKind::Minimize])),
+            lit(furniture()),
+        );
+        let last = TITLE_BOUNDS.width - 1;
+        let ground = bare.get(last, 0);
+        assert_eq!(minimize.get(last, 0), ground, "its corner follows the rim");
+        assert_eq!(toggle.get(last, 0), ground);
+        assert_ne!(minimize.get(last, cell - 1), ground, "and is lit below it");
+    }
+}
+
+/// A command its window comes to support again is seated unlit, whatever was
+/// over it as it went.
+#[test]
+fn a_command_a_window_supports_again_comes_back_at_rest() {
+    let theme = Theme::dark();
+    let bounds = title_bounds();
+    let mut bar = TitleBar::new(furniture());
+    let close = bar.layout(bounds, Scale::ONE, &theme).controls()[1].1;
+    let over = moved(
         close.left() + half(close.width),
         close.top() + half(close.height),
     );
-    let _ = bar.on_pointer(&at, bounds, Scale::ONE, &theme, &mut sink());
+    let _ = bar.on_pointer(&over, bounds, Scale::ONE, &theme, &mut sink());
     let _ = bar.on_pointer(&PRESS, bounds, Scale::ONE, &theme, &mut sink());
+    let pressed = seated(&bar, WindowControlKind::Close).state().pointer;
+    assert_eq!(pressed, PointerState::Pressed);
+
+    bar.set_furniture(WindowFurnitureState {
+        closes: false,
+        ..furniture()
+    });
     assert_eq!(
         bar.on_pointer(&RELEASE, bounds, Scale::ONE, &theme, &mut sink()),
         None,
-        "a disabled close asks nothing"
+        "a command gone as it is pressed asks nothing"
     );
-    withheld.closes = true;
-    bar.set_furniture(withheld);
-    assert!(bar
-        .control(WindowControlKind::Close)
-        .expect("seated")
-        .state()
-        .is_actionable());
+    bar.set_furniture(furniture());
+    assert_eq!(bar, TitleBar::new(furniture()));
 }
 
 #[test]
@@ -1951,29 +2025,6 @@ fn a_frame_at_the_edge_of_the_coordinate_space_lays_out_without_overflowing() {
 }
 
 #[test]
-fn size_toggle_returns_when_the_window_becomes_resizable_again() {
-    let mut furn = furniture();
-    furn.resizable = false;
-    let mut bar = TitleBar::new(furn);
-    assert!(!bar
-        .control(WindowControlKind::SizeToggle)
-        .expect("a window band seats every command")
-        .state()
-        .is_actionable());
-
-    furn.resizable = true;
-    bar.set_furniture(furn);
-
-    assert!(
-        bar.control(WindowControlKind::SizeToggle)
-            .expect("a window band seats every command")
-            .state()
-            .is_actionable(),
-        "a resizable window must get its size toggle back"
-    );
-}
-
-#[test]
 fn size_toggle_shows_restore_when_maximized() {
     let mut furn = furniture();
     furn.size = WindowSizeState::Maximized;
@@ -2015,6 +2066,33 @@ fn keyboard_focus_navigates_and_activates() {
         ),
         Some(TitleBarEvent::Control(WindowControlKind::PutToBack))
     );
+}
+
+/// The arrows step through the commands seated and round again, from the first
+/// going right and the last going left.
+#[test]
+fn keyboard_focus_moves_among_the_commands_seated() {
+    use WindowControlKind::{PutToBack, SizeToggle};
+    let theme = Theme::dark();
+    for (arrow, reached) in [
+        (NamedKey::Right, [PutToBack, SizeToggle, PutToBack]),
+        (NamedKey::Left, [SizeToggle, PutToBack, SizeToggle]),
+    ] {
+        let mut bar = TitleBar::new(supporting(&[SizeToggle]));
+        for kind in reached {
+            let key = Key::Named(arrow);
+            assert_eq!(
+                bar.on_key(key, TITLE_BOUNDS, Scale::ONE, &theme, &mut sink()),
+                None
+            );
+            let focused = |kind| seated(&bar, kind).state().focus.focused;
+            assert!(focused(kind), "{arrow:?} reaches {kind:?}");
+            assert_eq!(
+                u8::from(focused(PutToBack)) + u8::from(focused(SizeToggle)),
+                1
+            );
+        }
+    }
 }
 
 #[test]
@@ -2069,59 +2147,6 @@ fn a_focus_move_reports_the_two_controls_it_touches() {
     assert!(
         damage.bounds().width < TITLE_BOUNDS.width,
         "a focus move must not report the whole bar"
-    );
-}
-
-#[test]
-fn a_focus_move_reports_every_ring_it_clears() {
-    // The bar's own invariant is one focused control, but a caller reaches the
-    // controls directly. A move must report each ring it actually clears, not
-    // the two the invariant predicts.
-    let theme = Theme::dark();
-    let mut bar = TitleBar::new(furniture());
-    for kind in [WindowControlKind::Close, WindowControlKind::SizeToggle] {
-        bar.control_mut(kind)
-            .expect("a window band seats every command")
-            .set_focused(true);
-    }
-    let layout = bar.layout(TITLE_BOUNDS, Scale::ONE, &theme);
-    let rect_of = |kind: WindowControlKind| {
-        layout
-            .controls()
-            .iter()
-            .find(|(k, _)| *k == kind)
-            .map(|(_, r)| *r)
-            .expect("every command is laid out")
-    };
-
-    let mut damage = sink();
-    assert_eq!(
-        bar.on_key(
-            Key::Named(NamedKey::Right),
-            TITLE_BOUNDS,
-            Scale::ONE,
-            &theme,
-            &mut damage
-        ),
-        None
-    );
-    let covers = |kind: WindowControlKind| {
-        damage
-            .rects()
-            .iter()
-            .any(|reported| reported.contains(rect_of(kind).origin))
-    };
-    // The ring left both lit controls and arrived at the one past the first.
-    for kind in [
-        WindowControlKind::Close,
-        WindowControlKind::SizeToggle,
-        WindowControlKind::Minimize,
-    ] {
-        assert!(covers(kind), "the ring changed on {kind:?} and must report");
-    }
-    assert!(
-        !covers(WindowControlKind::PutToBack),
-        "a control whose ring did not change costs nothing"
     );
 }
 
