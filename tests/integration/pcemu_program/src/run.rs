@@ -64,10 +64,6 @@ mod program {
     /// The drive the diskette goes in: A:.
     const DRIVE: u8 = 0;
 
-    /// The frames of sound the worker steers the owner's buffer to: what
-    /// `PCEmulator.app` asks for, though nothing here plays them.
-    const AUDIO_TARGET: u32 = 2_048;
-
     /// How long the machine has, by the host's clock, to boot and print the
     /// program's sum: many times what that takes on the slowest emulated host.
     const BUDGET_NS: u64 = 400_000_000_000;
@@ -295,7 +291,6 @@ mod program {
                     }),
                     None,
                 ],
-                audio_target: AUDIO_TARGET,
                 room: worker_ceiling(WorkerMemory::Documents),
                 seed,
                 band: tairix_rt::pressure::gauge().band(),

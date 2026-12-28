@@ -655,6 +655,8 @@ fn a_fade_begun_part_way_starts_from_the_strength_it_was_given() {
 
 #[test]
 fn a_reduced_motion_fade_is_at_its_end_from_the_first_read() {
+    assert_eq!(Fade::at(90), Fade::start(0, 0, 90, 90));
+    assert_eq!(Fade::at(90).strength(7), 90);
     let instant = Fade::start(0, 0, 0, u8::MAX);
     assert_eq!(instant.strength(0), u8::MAX);
     assert!(!instant.running());
@@ -1750,7 +1752,7 @@ fn sample_theme(id: ThemeId) -> Theme {
         },
         MotionTheme::new([
             90, 80, 60, 90, 180, 120, 120, 120, 180, 90, 160, 70, 90, 200, 380, 900, 500, 140, 320,
-            1400, 200,
+            1400, 200, 300,
         ]),
         Density::Normal,
         Contrast::Normal,

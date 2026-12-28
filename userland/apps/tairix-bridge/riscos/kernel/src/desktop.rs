@@ -8,12 +8,18 @@ use alloc::vec::Vec;
 use tairix_abi::font_ipc::FamilyKey;
 
 use crate::context::ContextId;
-use crate::os::{Fail, Os};
+use crate::os::{BootError, Fail, Os};
+use devices::Devices;
+pub use devices::{Given, Place};
 
+mod devices;
 pub mod error_box;
 pub mod menu;
 mod screen;
 pub mod wimp;
+
+pub(crate) use screen::ScreenUse;
+pub use screen::Shows;
 
 /// A Wimp message's bounds, which a module making messages for the Wimp
 /// builds to: its header — size, sender, references and action — and the
@@ -45,10 +51,40 @@ impl DesktopFont {
     };
 }
 
+/// The bits a pixel of the desktop takes as a context's programs see it
+/// (`plans/RISCOS-EMULATOR.md` decision 13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    /// The Wimp's sixteen colours: the desktop most software from before
+    /// RISC OS 3.5 was made on.
+    Bits4,
+    /// 256 colours, the most RISC OS showed before 3.5.
+    Bits8,
+    /// Every colour TAIRiX shows, which a window's surface always holds.
+    #[default]
+    Bits32,
+}
+
+impl Depth {
+    /// Each there is.
+    pub const ALL: [Self; 3] = [Self::Bits4, Self::Bits8, Self::Bits32];
+
+    /// Its bits, as a power of two.
+    #[must_use]
+    pub const fn log2_bpp(self) -> u32 {
+        match self {
+            Self::Bits4 => 2,
+            Self::Bits8 => 3,
+            Self::Bits32 => 5,
+        }
+    }
+}
+
 /// The desktop a session's Wimp sees (`plans/RISCOS-EMULATOR.md` decision
-/// 13): the TAIRiX work area in pixels, at [`Self::LOG2_BPP`]; the eigen factor
-/// that brings an OS unit nearest its nominal size at the desktop's scale;
-/// and what the furniture of the look in use takes around a window.
+/// 13): the TAIRiX work area in pixels, each context's programs shown it at
+/// a [`Depth`]; the eigen factor that brings an OS unit nearest its nominal
+/// size at the desktop's scale; and what the furniture of the look in use
+/// takes around a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesktopScreen {
     /// Pixels across.
@@ -85,12 +121,6 @@ impl DesktopScreen {
     /// each way.
     pub const EIG_MOST: u32 = 2;
 
-    /// Its depth: 32 bits a pixel.
-    pub const LOG2_BPP: u32 = 5;
-
-    /// The bytes of one of its pixels.
-    pub const PIXEL_BYTES: u32 = 1 << (Self::LOG2_BPP - 3);
-
     /// The desktop of a session whose host gives none: a 1920 by 1080 work
     /// area at the reference scale, with RISC OS 5.30's own furniture.
     pub const REFERENCE: Self = Self {
@@ -107,30 +137,38 @@ impl DesktopScreen {
 }
 
 /// What a session holds of the desktop: its interface text, the screen its
-/// Wimp sees, the Window Manager's windows while it is live, the desktop's
-/// screen memory while no context holding it runs, and whether the current
-/// context holds it.
+/// Wimp sees, the Wimp's colours, the Window Manager's windows while it is
+/// live, the desktop's screen memory while no context holding it runs,
+/// whether the current context holds it, and the desktop's mouse and
+/// keyboard.
 pub(crate) struct Desktop {
     pub(crate) font: DesktopFont,
     pub(crate) screen: DesktopScreen,
+    pub(crate) colours: Option<[u32; WIMP_COLOURS]>,
     pub(crate) wimp: Option<WimpDesktop>,
     pub(crate) parked_screen: Option<crate::memory::ParkedArea>,
     pub(crate) screen_held: bool,
+    pub(crate) devices: Devices,
 }
 
 impl Desktop {
     /// A session's, its text set in `font` and its Wimp seeing `screen`,
     /// before any Wimp is live.
-    pub(crate) const fn new(font: DesktopFont, screen: DesktopScreen) -> Self {
-        Self {
+    pub(crate) fn new(font: DesktopFont, screen: DesktopScreen) -> Result<Self, BootError> {
+        Ok(Self {
             font,
             screen,
+            colours: None,
             wimp: None,
             parked_screen: None,
             screen_held: false,
-        }
+            devices: Devices::new()?,
+        })
     }
 }
+
+/// How many colours the Wimp has.
+pub const WIMP_COLOURS: usize = 16;
 
 /// The most Wimp windows a session's desktop shows open at once: a
 /// containment bound on what one session may put on the screen.

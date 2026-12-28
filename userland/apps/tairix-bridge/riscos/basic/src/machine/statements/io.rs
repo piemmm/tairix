@@ -190,6 +190,23 @@ const ENVELOPE: u32 = 8;
 /// capacity.
 const VDU_MOST: usize = 1024;
 
+/// Which of its numbers `TAB` or `SPC` waits for: `TAB`'s column, `SPC`'s
+/// spaces, or `TAB`'s row after its column.
+mod place {
+    pub(super) const COLUMN: u32 = 1;
+    pub(super) const SPACES: u32 = 2;
+    pub(super) const ROW: u32 = 3;
+
+    /// The one `keyword` begins with.
+    pub(super) const fn first(keyword: u8) -> u32 {
+        if keyword == crate::token::TAB {
+            COLUMN
+        } else {
+            SPACES
+        }
+    }
+}
+
 impl Machine<'_, '_> {
     // PRINT.
 
@@ -235,8 +252,7 @@ impl Machine<'_, '_> {
                 }
                 token::TAB | token::SPC => {
                     self.ptr += 1;
-                    let which = if b == token::TAB { 1 } else { 2 };
-                    let payload = Payload::of(&[flags & !print::HELD, which]);
+                    let payload = Payload::of(&[flags & !print::HELD, place::first(b)]);
                     return self.evaluate(cont::PRINT, payload);
                 }
                 _ => {
@@ -247,13 +263,33 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// `TAB(x)`: to column `x`, on a new line where the line is past it.
-    fn tab_to(&mut self, x: i32) -> Step {
-        if self.count()?.cast_signed() > x {
-            self.newline()?;
+    /// A number of `TAB`'s or `SPC`'s, `which` of them, read, as `PRINT` and
+    /// `INPUT` alike write them: `SPC(n)`'s spaces; `TAB(x)`'s, to column `x`,
+    /// on a new line where the line is past it; `TAB(x,y)`'s move, or its
+    /// column where its row is still to come. As recorded, a negative number
+    /// does nothing and any other counts modulo 256.
+    fn placed(&mut self, which: u32, column: u32, value: &Value) -> Step<Option<u32>> {
+        let n = self.int_value(value)?;
+        let number = u32::try_from(n).ok().map(|n| n & 0xFF);
+        match which {
+            place::COLUMN if self.take(b',')? => return Ok(Some(n.cast_unsigned())),
+            place::COLUMN => {
+                self.expect(b')', Error::MissingBracket)?;
+                if let Some(x) = number {
+                    if self.count()? > x {
+                        self.newline()?;
+                    }
+                    let count = self.count()?;
+                    self.output_spaces(x.saturating_sub(count) as usize)?;
+                }
+            }
+            place::ROW => {
+                self.expect(b')', Error::MissingBracket)?;
+                self.vdu_codes(&[31, column.to_le_bytes()[0], n.to_le_bytes()[0]])?;
+            }
+            _ => self.output_spaces(number.unwrap_or(0) as usize)?,
         }
-        let count = self.count()?.cast_signed();
-        self.output_spaces(usize::try_from(x.saturating_sub(count)).unwrap_or(0))
+        Ok(None)
     }
 
     /// A comma between items: to the next field of `@%`'s width.
@@ -271,39 +307,20 @@ impl Machine<'_, '_> {
     /// A `PRINT` item's value written, then the items after it.
     pub(crate) fn print_item(&mut self, payload: Payload, value: &Value) -> Step<Next> {
         let flags = payload.word(0);
-        match payload.word(1) {
-            1 => {
-                let x = self.int_value(value)?;
-                if self.take(b',')? {
-                    return self
-                        .evaluate(cont::PRINT, payload.with(1, 3).with(2, x.cast_unsigned()));
-                }
-                self.expect(b')', Error::MissingBracket)?;
-                self.tab_to(x)?;
+        let which = payload.word(1);
+        if which != 0 {
+            if let Some(column) = self.placed(which, payload.word(2), value)? {
+                return self.evaluate(cont::PRINT, payload.with(1, place::ROW).with(2, column));
             }
-            2 => {
-                let n = self.int_value(value)?;
-                self.output_spaces(usize::try_from(n & 0xFF).unwrap_or(0))?;
-            }
-            3 => {
-                let [x, ..] = payload.word(2).to_le_bytes();
-                let y = self.int_value(value)?;
-                self.expect(b')', Error::MissingBracket)?;
-                self.vdu_codes(&[31, x, y.to_le_bytes()[0]])?;
-            }
-            _ => match value {
-                Value::Str(text) => self.print_text(text)?,
-                number => {
-                    self.print_number(number, flags & print::PADDED != 0, flags & print::HEX != 0)?;
-                }
-            },
+            return self.print_items(Payload::of(&[flags]));
         }
-        let flags = if payload.word(1) == 0 {
-            flags & !print::HEX
-        } else {
-            flags
-        };
-        self.print_items(Payload::of(&[flags]))
+        match value {
+            Value::Str(text) => self.print_text(text)?,
+            number => {
+                self.print_number(number, flags & print::PADDED != 0, flags & print::HEX != 0)?;
+            }
+        }
+        self.print_items(Payload::of(&[flags & !print::HEX]))
     }
 
     // INPUT.
@@ -321,8 +338,11 @@ impl Machine<'_, '_> {
     /// `INPUT`'s items: a string prompt, a separator, a newline, `TAB` or
     /// `SPC`, or a variable read. The payload carries `INPUT LINE`, whether
     /// a `?` is due, and the line a comma left fields of: one past where its
-    /// next field starts, nought for none, then its length.
+    /// next field starts, nought for none, then its length. As recorded,
+    /// whatever else is written asks in the `?`'s place, for a line of its
+    /// own.
     fn input_items(&mut self, payload: Payload) -> Step<Next> {
+        let asked = Payload::of(&[payload.word(0), 0, 0, 0]);
         let mut payload = payload;
         loop {
             let b = self.skip_spaces()?;
@@ -332,7 +352,7 @@ impl Machine<'_, '_> {
                     self.ptr += 1;
                     let text = self.read_string_literal()?;
                     self.print_text(&text)?;
-                    payload = payload.with(1, 0);
+                    payload = asked;
                 }
                 b',' | b';' => {
                     self.ptr += 1;
@@ -341,17 +361,11 @@ impl Machine<'_, '_> {
                 b'\'' => {
                     self.ptr += 1;
                     self.newline()?;
+                    payload = asked;
                 }
                 token::TAB | token::SPC => {
                     self.ptr += 1;
-                    let which = u32::from(b == token::TAB);
-                    let words = [
-                        which,
-                        payload.word(0),
-                        payload.word(1),
-                        payload.word(2),
-                        payload.word(3),
-                    ];
+                    let words = [place::first(b), 0, payload.word(0)];
                     return self.evaluate(cont::INPUT_PLACE, Payload::of(&words));
                 }
                 _ => return self.lvalue(cont::INPUT, payload),
@@ -359,22 +373,13 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// `INPUT`'s `TAB(x)` or `SPC(n)`, as `PRINT` writes them; then its
-    /// next item.
+    /// A number of `INPUT`'s `TAB` or `SPC`; then its next item.
     pub(crate) fn input_place(&mut self, payload: Payload, value: &Value) -> Step<Next> {
-        let n = self.int_value(value)?;
-        self.expect(b')', Error::MissingBracket)?;
-        if payload.word(0) == 0 {
-            self.output_spaces(usize::from(byte(n)))?;
-        } else {
-            self.tab_to(n)?;
+        if let Some(column) = self.placed(payload.word(0), payload.word(1), value)? {
+            let payload = payload.with(0, place::ROW).with(1, column);
+            return self.evaluate(cont::INPUT_PLACE, payload);
         }
-        self.input_items(Payload::of(&[
-            payload.word(1),
-            payload.word(2),
-            payload.word(3),
-            payload.word(4),
-        ]))
+        self.input_items(Payload::of(&[payload.word(2), 0, 0, 0]))
     }
 
     /// The string literal after its opening quote.
@@ -1341,6 +1346,7 @@ impl Machine<'_, '_> {
 
     /// A pseudo-variable's new value.
     pub(crate) fn pseudo_value(&mut self, payload: Payload, value: &Value) -> Step<Next> {
+        self.statement_done()?;
         match payload.byte(0) {
             token::TIME_LHS if payload.word(1) != 0 => {
                 let text = string_of(value)?;
@@ -1426,6 +1432,7 @@ impl Machine<'_, '_> {
                 self.evaluate(cont::SLICE, payload.with(1, 4).with(5, n))
             }
             (4, Delivered::Value(value)) => {
+                self.statement_done()?;
                 let new = string_of(value)?;
                 let place = Place::of_call_type(payload.word(3), self.dialect())
                     .ok_or(Error::StackCorrupt)?;

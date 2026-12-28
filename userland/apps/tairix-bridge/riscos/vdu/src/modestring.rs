@@ -38,6 +38,11 @@ pub(crate) fn is_colour_format(log2_bpp: u32, ncolour: u32) -> bool {
         .any(|&(_, depth, colours, _)| (depth, colours) == (log2_bpp, ncolour))
 }
 
+/// Whether `ncolour` is a highest colour some colours attribute gives.
+pub(crate) fn is_colour_count(ncolour: u32) -> bool {
+    COLOURS.iter().any(|&(_, _, colours, _)| colours == ncolour)
+}
+
 /// And each greys attribute.
 const GREYS: [(&[u8], u32, u32, u32); 4] = [
     (b"2", 0, 1, Flags::GREYSCALE.bits()),

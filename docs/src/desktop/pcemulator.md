@@ -909,7 +909,7 @@ the worker.
   knows the picture its card displayed inside the border, which the host's
   pointer is placed against.
 - **Sound** crosses as 16-bit stereo, and the application reports how much
-  its own buffer holds, which the mix is steered by.
+  its own buffer holds and is to hold, which the mix is steered by.
 - **Sectors** cross on request: a run of up to 64 from the block the guest
   read, or one sector written. At most one request is outstanding, and the
   machine stops while it waits, so the guest never sees how slow the host's
@@ -1166,7 +1166,9 @@ still being copied.
   so. The middle button reaches nothing: the mouse has two.
 - **Sound** plays through a stream of each machine's own, opened at 44.1 kHz,
   16-bit stereo, the machine mixed to the rate the stream was granted and
-  kept the latency granted ahead of it. Streams are opened and closed on an
+  kept its target ahead of it: 43 ms while its sound comes in time, deeper
+  where it does not, a queue run dry filled with silence once
+  ([audio](../lib/audio.md)). Streams are opened and closed on an
   audio worker of the program's own, so neither the window loop nor the
   store's worker keeping the machines' states waits on the audio service. A
   machine is built at its stream's rate, so a starting machine asks for its

@@ -834,7 +834,8 @@ fn column_bounds(column: PaneColumn, viewport: Rect) -> (i32, u32) {
     }
 }
 
-/// Paint the items the viewport shows any part of, through the viewport.
+/// Paint the items the viewport shows any part of and the surface would keep
+/// any pixel of, through the viewport.
 ///
 /// Nothing is laid out here and nothing is allocated: every item already
 /// knows its row, its span and its column, so the walk is the visible window
@@ -854,7 +855,8 @@ pub(super) fn render(
             let Some(rect) = item_rect(item, window.viewport, pitch, pad) else {
                 continue;
             };
-            if rect.bottom() <= shown.start || rect.top() >= shown.end {
+            let outside = rect.bottom() <= shown.start || rect.top() >= shown.end;
+            if outside || tairix_controls::withheld(flow, rect) {
                 continue;
             }
             render_item(flow, &item.body, rect, window, artwork);

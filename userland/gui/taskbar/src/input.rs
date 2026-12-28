@@ -247,8 +247,8 @@ pub enum TaskbarResponse {
         id: TaskId,
     },
     /// A raised notification's card was clicked to dismiss it. The embedder
-    /// clears the notification identified by `(producer, key)` from the
-    /// model — and from the session, which owns the live feed.
+    /// has the notification identified by `(producer, key)` leave
+    /// ([`Taskbar::dismiss_notification`]).
     DismissNotification {
         /// The dismissed notification's attested producer.
         producer: ProcId,
@@ -770,7 +770,7 @@ impl TaskbarInput {
     /// is unambiguous.
     fn press_notification(&self, taskbar: &Taskbar, scale: Scale) -> Option<TaskbarResponse> {
         let layout = taskbar.notifications_layout(scale)?;
-        if !layout.contains(self.pointer) {
+        if taskbar.notifications().is_departing() || !layout.contains(self.pointer) {
             return None;
         }
         if let Some(index) = layout.card_at(self.pointer) {

@@ -187,6 +187,7 @@ fn a_radio_icon_on_the_bar_is_chosen_by_its_click_and_drawn_again() {
     drained_with(&mut s, NULLS_MASKED);
     let before = generation(&mut s);
     click(&mut s, radio, SELECT);
+    assert_eq!(clicks(&mut s), [[1228, 58, SELECT, LEFT, radio]]);
     s.kernel
         .os()
         .write_words(BLOCK, &[RIGHT, radio])
@@ -194,7 +195,6 @@ fn a_radio_icon_on_the_bar_is_chosen_by_its_click_and_drawn_again() {
     swi(&mut s, wimp::GET_ICON_STATE, &[0, BLOCK]).expect("read");
     let flags = s.kernel.os().read_word(BLOCK + 24).expect("its flags");
     assert_eq!(flags & 1 << 21, 1 << 21, "selected");
-    assert_eq!(clicks(&mut s), [[1228, 58, SELECT, LEFT, radio]]);
     assert_ne!(generation(&mut s), before, "drawn again at its poll");
 }
 

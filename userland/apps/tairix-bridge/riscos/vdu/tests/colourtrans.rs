@@ -5,18 +5,21 @@
 mod common;
 
 use common::{call, command, error_number};
+use tairix_riscos_filing::session::Session;
+use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::swi::chunk::FONT;
 use tairix_riscos_kernel::swi::colour_trans as ct;
 use tairix_riscos_kernel::swi::font::{
     SET_COLOUR_TABLE, SET_FONT_COLOURS, SET_PALETTE, TRUE_COLOURS,
 };
-use tairix_riscos_kernel::swi::os::{READ_VDU_VARIABLES, SET_COLOUR};
+use tairix_riscos_kernel::swi::os::{READ_VDU_VARIABLES, SCREEN_MODE, SET_COLOUR};
+use tairix_riscos_kernel::Choices;
 
 /// Where the tests write in the application slot.
 const BLOCK: u32 = 0x9000;
 
 /// The loadings as they stand, `MiscOp` 0 setting them back.
-fn loadings(session: &mut tairix_riscos_filing::session::Session) -> u32 {
+fn loadings(session: &mut Session) -> u32 {
     let old = call(session, ct::MISC_OP, &[0, 0x0104_0200])
         .expect("set")
         .r[2];
@@ -24,7 +27,7 @@ fn loadings(session: &mut tairix_riscos_filing::session::Session) -> u32 {
     old
 }
 
-fn vdu_variable(session: &mut tairix_riscos_filing::session::Session, number: u32) -> u32 {
+fn vdu_variable(session: &mut Session, number: u32) -> u32 {
     let os = &mut session.kernel.os();
     os.write_word(BLOCK, number).expect("written");
     os.write_word(BLOCK + 4, u32::MAX).expect("written");
@@ -148,21 +151,20 @@ fn os_set_colour_draws_with_its_colour_but_leaves_the_gcol_variables() {
     assert_eq!(text, 0xFFFF_FFFF, "COLOUR's colour replicated");
 }
 
+/// `OS_SetColour` takes a pixel's value as it is stored; `ColourTrans_SetColour`
+/// a GCOL, which a grouped 256-colour mode stores in another order.
 #[test]
-fn a_grouped_256_colour_mode_takes_os_set_colour_s_colour_as_a_gcol() {
+fn a_grouped_256_colour_mode_stores_a_gcol_in_another_order() {
     let mut session = common::drivers(b"");
+    let text = |session: &mut Session| call(session, SET_COLOUR, &[0xC0]).expect("read").r[1];
     common::vdu(&mut session, &[22, 15]).expect("mode 15");
     call(&mut session, SET_COLOUR, &[0x40, 0xC8]).expect("text set");
-    assert_eq!(
-        call(&mut session, SET_COLOUR, &[0xC0]).expect("read").r[1],
-        0x98
-    );
+    assert_eq!(text(&mut session), 0xC8);
+    call(&mut session, ct::SET_COLOUR, &[0xC8, 0, 0, 0x200]).expect("text set");
+    assert_eq!(text(&mut session), 0x98);
     common::select_full_palette(&mut session).expect("a full palette");
-    call(&mut session, SET_COLOUR, &[0x40, 0xC8]).expect("text set");
-    assert_eq!(
-        call(&mut session, SET_COLOUR, &[0xC0]).expect("read").r[1],
-        0xC8
-    );
+    call(&mut session, ct::SET_COLOUR, &[0xC8, 0, 0, 0x200]).expect("text set");
+    assert_eq!(text(&mut session), 0xC8, "each its own");
     let red = 0x0000_FF00;
     let set = call(&mut session, ct::SET_GCOL, &[red, 0, 0, 0, 0])
         .expect("set")
@@ -229,7 +231,7 @@ fn a_reinitialised_colourtrans_gives_back_its_32k_tables() {
     let mut session = common::drivers(b"");
     common::vdu(&mut session, &[22, 15]).expect("mode 15");
     deep_selector(&mut session, 4);
-    let cycle = |session: &mut tairix_riscos_filing::session::Session| {
+    let cycle = |session: &mut Session| {
         call(
             session,
             ct::SELECT_TABLE,
@@ -279,7 +281,7 @@ fn a_text_colour_set_draws_with_the_colour_number_its_match_gives() {
     const READ: u32 = 1 << 7;
     let mut session = common::drivers(b"");
     common::vdu(&mut session, &[22, 12]).expect("mode 12");
-    let drawn_with = |session: &mut tairix_riscos_filing::session::Session, number| {
+    let drawn_with = |session: &mut Session, number| {
         call(session, SET_COLOUR, &[TEXT, number]).expect("set");
         let read = call(session, SET_COLOUR, &[TEXT | READ, 0])
             .expect("read")
@@ -365,11 +367,7 @@ const TABLE_RECORD: u32 = FONT_RECORD + 32;
 
 /// What the stand-in Font Manager at `base` was last handed in the record
 /// at `record`.
-fn font_call(
-    session: &mut tairix_riscos_filing::session::Session,
-    base: u32,
-    record: u32,
-) -> [u32; 8] {
+fn font_call(session: &mut Session, base: u32, record: u32) -> [u32; 8] {
     let os = &mut session.kernel.os();
     core::array::from_fn(|i| {
         os.read_word(base + record + 4 * u32::try_from(i).expect("small"))
@@ -587,7 +585,7 @@ fn a_table_is_matched_by_the_loadings_its_transfer_function_left() {
     ];
     common::write_words(&mut session, routine, &code);
     let table = BLOCK + 0x100;
-    let built = |session: &mut tairix_riscos_filing::session::Session, flags| {
+    let built = |session: &mut Session, flags| {
         call(
             session,
             ct::GENERATE_TABLE,
@@ -615,7 +613,7 @@ fn a_table_is_matched_by_the_loadings_its_transfer_function_left() {
 }
 
 /// A selector for a deep mode at [`BLOCK`].
-fn deep_selector(session: &mut tairix_riscos_filing::session::Session, log2_bpp: u32) {
+fn deep_selector(session: &mut Session, log2_bpp: u32) {
     common::write_words(session, BLOCK, &[1, 640, 480, log2_bpp, u32::MAX, u32::MAX]);
 }
 
@@ -664,7 +662,7 @@ fn a_colour_is_matched_by_the_loadings_a_palette_reading_left() {
     let mut session = common::drivers(b"");
     common::vdu(&mut session, &[22, 12]).expect("mode 12");
     let red = 0x0000_FF00;
-    let number = |session: &mut tairix_riscos_filing::session::Session| {
+    let number = |session: &mut Session| {
         call(session, ct::RETURN_COLOUR_NUMBER, &[red])
             .expect("matched")
             .r[0]
@@ -692,5 +690,44 @@ fn a_colour_is_matched_by_the_loadings_a_palette_reading_left() {
         session.kernel.os().read_word(base + slot).expect("read"),
         0,
         "the loadings set while the palette was read"
+    );
+}
+
+/// Software given a desktop of few colours by its age that builds a table
+/// to show more of them there wants a desktop that has them; one that builds
+/// it for anywhere else, or whose user chose its colours, does not.
+#[test]
+fn a_table_from_more_colours_than_the_desktop_s_wants_a_desktop_of_as_many() {
+    let mut session = common::drivers(b"");
+    let os = &mut session.kernel.os();
+    os.set_desktop_depth(Depth::Bits4).expect("few");
+    os.show_desktop().expect("the desktop");
+    let current = call(&mut session, SCREEN_MODE, &[1]).expect("read").r[1];
+    let wanted = |session: &mut Session, from: u32, to: u32| {
+        let size_asked = [from, 0, to, u32::MAX, 0, 0];
+        call(session, ct::GENERATE_TABLE, &size_asked).expect("sized");
+        session.kernel.os().take_wanted_depth()
+    };
+    for mode in [0, 8, 12] {
+        assert_eq!(wanted(&mut session, mode, u32::MAX), None, "mode {mode}");
+    }
+    assert_eq!(wanted(&mut session, 15, u32::MAX), Some(Depth::Bits8));
+    assert_eq!(wanted(&mut session, 15, current), Some(Depth::Bits8));
+    assert_eq!(wanted(&mut session, 15, 12), None, "for a mode of its own");
+    deep_selector(&mut session, 5);
+    assert_eq!(wanted(&mut session, BLOCK, u32::MAX), Some(Depth::Bits32));
+    assert_eq!(session.kernel.os().take_wanted_depth(), None, "once");
+    let os = &mut session.kernel.os();
+    os.set_desktop_depth(Depth::Bits8).expect("more");
+    assert_eq!(wanted(&mut session, 15, u32::MAX), None, "it has them");
+    let choices = Choices {
+        depth: Some(Depth::Bits4),
+        ..Choices::NONE
+    };
+    session.kernel.os().choose(choices);
+    assert_eq!(
+        wanted(&mut session, 15, u32::MAX),
+        None,
+        "the user's choice"
     );
 }

@@ -127,6 +127,12 @@ fn its_first_output_opens_it_black_on_white_the_variables_keeping_the_mode_s_col
         (view.width, view.height, view.x_eig, view.y_eig),
         (width, height, 1, 1)
     );
+    let screen = session.kernel.os().desktop_screen();
+    assert_eq!(
+        tairix_riscos_vdu::desktop::command_window(screen),
+        Some((width, height)),
+        "as big as its desktop has it"
+    );
     assert_eq!(
         variables(&mut session, &TEXT_COLOURS),
         colours,

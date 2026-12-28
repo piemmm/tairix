@@ -88,6 +88,29 @@ fn error_of(statement: &str) -> u32 {
     s.kernel.os().read_word(report).expect("read")
 }
 
+/// `TINT` as a function reads a 256-colour point's tint as `TINT` the
+/// statement sets it, and nought where the mode has none or the point is off
+/// the screen, where `POINT(` answers -1.
+#[test]
+fn tint_reads_back_the_tint_a_point_was_plotted_in() {
+    let read = |mode: u8, x: i32| {
+        let (mut s, report) = after(&format!(
+            "10 MODE {mode}:FOR T%=0 TO 3:GCOL 0,37 TINT T%*64:RECTANGLE FILL T%*100,0,99,99:NEXT\n\
+             20 {{value}}=TINT({x},10)+1000*POINT({x},10)\n"
+        ));
+        assert_eq!(s.kernel.os().read_word(report), Ok(0), "MODE {mode}, {x}");
+        s.kernel
+            .os()
+            .read_word(report + 4)
+            .expect("read")
+            .cast_signed()
+    };
+    let tints = [10, 110, 210, 310, 410].map(|x| read(13, x));
+    assert_eq!(tints, [37_000, 37_064, 37_128, 37_192, 0]);
+    assert_eq!(read(13, -10), -1000);
+    assert_eq!(read(12, 210), 5000, "colour 37's in 16 colours, untinted");
+}
+
 #[test]
 fn mouse_on_and_off_select_the_pointer_as_os_byte_106_does() {
     for (statements, setting) in [

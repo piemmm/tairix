@@ -11,8 +11,9 @@ use tairix_riscos_arm::cpu::State;
 use tairix_riscos_arm::psr::{self, Mode};
 use tairix_riscos_arm::reg::Reg;
 
+use crate::desktop::Depth;
 use crate::error::{exception, Error};
-use crate::memory::Bits;
+use crate::memory::{Bits, MemoryError};
 use crate::os::{Ended, Entry, Fail, Os, Regs, Transfer, Unwind};
 use crate::swi::os::fs_control::START_APPLICATION;
 use crate::vectors;
@@ -228,12 +229,40 @@ pub(crate) struct Environment {
     pub(crate) return_code: u32,
     /// `Sys$RCLimit`.
     pub(crate) rc_limit: u32,
-    /// The profile the user chose for what the context runs, whatever its
-    /// programs declare; none for each its own.
-    pub(crate) profile: Option<Bits>,
+    /// What the user chose for what the context runs.
+    pub(crate) chosen: Choices,
+    /// The depth its programs see the desktop at, once the user's choice or
+    /// the first of them settled it.
+    pub(crate) depth: Option<Depth>,
+    /// The depth of the colours one of them has had to show since last asked,
+    /// where that is more than it sees.
+    depth_wanted: Option<Depth>,
+    /// The bytes of screen memory its program asked to have while it showed
+    /// the desktop.
+    pub(crate) screen_asked: Option<u32>,
+    /// How its program has the desktop's screen.
+    pub(crate) screen_use: crate::desktop::ScreenUse,
     /// What runs as the program's last act, and how it ended while that runs.
     epilogue: Option<Epilogue>,
     concluding: Option<Ended>,
+}
+
+/// What the user chose for what a context runs, in place of what its
+/// programs say of themselves; none for what they say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    /// The profile they run on.
+    pub profile: Option<Bits>,
+    /// The depth they see the desktop at.
+    pub depth: Option<Depth>,
+}
+
+impl Choices {
+    /// Nothing chosen.
+    pub const NONE: Self = Self {
+        profile: None,
+        depth: None,
+    };
 }
 
 /// A SWI a module has performed as a context's program's last act, once the
@@ -282,7 +311,11 @@ impl Environment {
             buffers,
             return_code: 0,
             rc_limit: RC_LIMIT,
-            profile: None,
+            chosen: Choices::NONE,
+            depth: None,
+            depth_wanted: None,
+            screen_asked: None,
+            screen_use: crate::desktop::ScreenUse::Free,
             epilogue: None,
             concluding: None,
         }
@@ -659,47 +692,98 @@ impl Os<'_> {
         self.perform(crate::swi::X | crate::swi::os::FS_CONTROL, &mut start)
     }
 
-    /// The current context's programs run on `profile` whatever they
-    /// declare, or each on its own where none: what the user chose for the
-    /// application the context runs.
-    pub fn choose_profile(&mut self, profile: Option<Bits>) {
-        self.world.env.profile = profile;
+    /// What the user `chose` for what the current context runs, before it
+    /// runs any of it.
+    pub fn choose(&mut self, chosen: Choices) {
+        self.world.env.chosen = chosen;
+        self.world.env.depth = chosen.depth;
     }
 
-    /// The profile a program the current context starts runs on, its AIF
-    /// header at `header` where it has one: machine mode's machine's; the
-    /// profile the user chose for the context; what the header declares;
-    /// and 32-bit where the session admits no 26-bit code at all.
+    /// The depth the current context's programs see the desktop at.
+    #[must_use]
+    pub fn desktop_depth(&self) -> Depth {
+        self.world.env.depth.unwrap_or_default()
+    }
+
+    /// Whether neither the user nor a program the current context has run
+    /// has settled the depth its programs see the desktop at.
+    #[must_use]
+    pub const fn desktop_depth_unsettled(&self) -> bool {
+        self.world.env.depth.is_none()
+    }
+
+    /// A program the current context runs has colours of `depth` to show on
+    /// the desktop: kept for [`Self::take_wanted_depth`] where that is more
+    /// than it sees, and the user has not chosen what it does.
+    pub fn want_desktop_depth(&mut self, depth: Depth) {
+        let sees = self.desktop_depth();
+        let env = &mut self.world.env;
+        if env.chosen.depth.is_none() && depth > sees {
+            env.depth_wanted = env.depth_wanted.max(Some(depth));
+        }
+    }
+
+    /// The deepest colours the current context's programs have had to show,
+    /// past what they see, since this was last asked.
+    pub fn take_wanted_depth(&mut self) -> Option<Depth> {
+        self.world.env.depth_wanted.take()
+    }
+
+    /// The current context's programs shown the desktop at `depth` from now
+    /// on, at once where they are shown it already.
+    ///
+    /// # Errors
+    ///
+    /// What the mode change gives; the depth is as it was.
+    pub fn set_desktop_depth(&mut self, depth: Depth) -> Result<(), Fail> {
+        let was = self.world.env.depth.replace(depth);
+        if was.unwrap_or_default() == depth || !self.holds_desktop_screen() {
+            return Ok(());
+        }
+        let shown = self.show_desktop();
+        if shown.is_err() {
+            self.world.env.depth = was;
+        }
+        shown
+    }
+
+    /// What the AIF header at `at` declares its program runs on.
     ///
     /// # Errors
     ///
     /// An access the header fails.
-    pub fn program_bits(&mut self, header: Option<u32>) -> Result<Bits, Fail> {
-        let layout = self.memory.layout();
-        if self.world.machine.is_some() || !layout.admits_26bit {
-            return Ok(layout.kernel_bits());
-        }
-        if let Some(chosen) = self.world.env.profile {
-            return Ok(chosen);
-        }
-        let Some(at) = header else {
-            return Ok(Bits::Bit26);
-        };
+    pub fn declared_bits(&mut self, at: u32) -> Result<Bits, Fail> {
         let exit = self.read_word(at.wrapping_add(crate::aif::EXIT_AT))?;
         let mode = self.read_word(at.wrapping_add(crate::aif::ADDRESS_MODE_AT))?;
         Ok(crate::aif::declared(exit, mode))
     }
 
-    /// The current context's slot made one for a program of `bits`, the
-    /// program it starts.
+    /// The profile a program the current context starts runs on, its slot
+    /// made one for it: machine mode's machine's, or 32-bit where the session
+    /// admits no 26-bit code at all; the profile the user chose for the
+    /// context; what the program `declares`; and 26-bit for one that declares
+    /// nothing, unless its slot is one no 26-bit program could have asked for.
     ///
     /// # Errors
     ///
     /// As [`crate::memory::Memory::set_slot_bits`].
-    pub fn hold_program(&mut self, bits: Bits) -> Result<(), crate::memory::MemoryError> {
-        match self.memory.current_slot() {
-            Some(slot) => self.memory.set_slot_bits(slot, bits),
-            None => Ok(()),
+    pub fn hold_program(&mut self, declares: Option<Bits>) -> Result<Bits, MemoryError> {
+        let layout = self.memory.layout();
+        let settled = if self.world.machine.is_some() || !layout.admits_26bit {
+            Some(layout.kernel_bits())
+        } else {
+            self.world.env.chosen.profile.or(declares)
+        };
+        let bits = settled.unwrap_or(Bits::Bit26);
+        let Some(slot) = self.memory.current_slot() else {
+            return Ok(bits);
+        };
+        match self.memory.set_slot_bits(slot, bits) {
+            Err(MemoryError::Not26Bit) if settled.is_none() => {
+                self.memory.set_slot_bits(slot, Bits::Bit32)?;
+                Ok(Bits::Bit32)
+            }
+            held => held.map(|()| bits),
         }
     }
 
@@ -1473,7 +1557,12 @@ const ADDRESS_EXCEPTION_ERROR: Error = Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex, hex8};
+    use super::{hex, hex8, Choices};
+    use crate::desktop::Depth;
+    use crate::machine::Machine;
+    use crate::memory::layout::{APPLICATION, RISC_OS_5, SHARED};
+    use crate::memory::{Bits, MemoryError};
+    use crate::testkit::{boot, boot_machine, Session, SLOT_BYTES};
 
     #[test]
     fn a_number_in_hex_drops_its_leading_noughts_but_one() {
@@ -1487,5 +1576,95 @@ mod tests {
     fn eight_hex_digits_keep_their_noughts() {
         assert_eq!(&hex8(0x3E8), b"000003E8");
         assert_eq!(&hex8(0xFFFF_FD45), b"FFFFFD45");
+    }
+
+    /// What a program that `declares` a profile is held to in `s`'s current
+    /// slot, `chosen` chosen for its context, and what that slot then is.
+    fn held(
+        s: &mut Session,
+        chosen: Option<Bits>,
+        declares: Option<Bits>,
+    ) -> (Result<Bits, MemoryError>, Option<Bits>) {
+        s.kernel.os().choose(Choices {
+            profile: chosen,
+            ..Choices::NONE
+        });
+        let bits = s.kernel.os().hold_program(declares);
+        let memory = s.kernel.memory();
+        let slot = memory.current_slot().expect("its slot");
+        (bits, memory.slot_bits(slot))
+    }
+
+    const BIT26: Option<Bits> = Some(Bits::Bit26);
+    const BIT32: Option<Bits> = Some(Bits::Bit32);
+
+    #[test]
+    fn a_program_runs_on_what_was_chosen_else_what_it_declares_else_26_bit() {
+        let mut s = boot(&SHARED);
+        s.application(Bits::Bit32, SLOT_BYTES);
+        for (chosen, declares, bits) in [
+            (None, None, Bits::Bit26),
+            (None, BIT32, Bits::Bit32),
+            (None, BIT26, Bits::Bit26),
+            (BIT32, None, Bits::Bit32),
+            (BIT32, BIT26, Bits::Bit32),
+            (BIT26, BIT32, Bits::Bit26),
+        ] {
+            assert_eq!(
+                held(&mut s, chosen, declares),
+                (Ok(bits), Some(bits)),
+                "chosen {chosen:?}, declaring {declares:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_s_desktop_is_deep_until_the_user_or_a_program_settles_another() {
+        let mut s = boot(&SHARED);
+        let mut os = s.kernel.os();
+        assert_eq!(os.desktop_depth(), Depth::Bits32);
+        assert!(os.desktop_depth_unsettled());
+        os.set_desktop_depth(Depth::Bits4).expect("settled");
+        assert_eq!(os.desktop_depth(), Depth::Bits4);
+        assert!(!os.desktop_depth_unsettled());
+        os.choose(Choices {
+            depth: Some(Depth::Bits8),
+            ..Choices::NONE
+        });
+        assert_eq!(os.desktop_depth(), Depth::Bits8);
+        assert!(!os.desktop_depth_unsettled(), "the user's choice");
+        os.choose(Choices::NONE);
+        assert_eq!(os.desktop_depth(), Depth::Bits32);
+        assert!(os.desktop_depth_unsettled(), "none chosen");
+    }
+
+    /// Only a program that says nothing, and was given what no 26-bit
+    /// program could have asked for, is taken to be the other kind.
+    #[test]
+    fn a_program_in_a_slot_past_26_bit_space_is_32_bit_unless_it_is_said_not_to_be() {
+        let mut s = boot(&SHARED);
+        s.application(Bits::Bit32, SHARED.top_26bit - APPLICATION + 0x1000);
+        for (chosen, declares) in [(None, BIT26), (BIT26, None)] {
+            assert_eq!(
+                held(&mut s, chosen, declares),
+                (Err(MemoryError::Not26Bit), BIT32),
+                "chosen {chosen:?}, declaring {declares:?}"
+            );
+        }
+        assert_eq!(held(&mut s, None, None), (Ok(Bits::Bit32), BIT32));
+    }
+
+    #[test]
+    fn a_layout_of_one_profile_and_a_machine_run_every_program_on_theirs() {
+        let mut s = boot(&RISC_OS_5);
+        s.application(Bits::Bit32, SLOT_BYTES);
+        for chosen in [None, BIT26, BIT32] {
+            assert_eq!(held(&mut s, chosen, BIT26), (Ok(Bits::Bit32), BIT32));
+        }
+        let mut s = boot_machine(Machine::Archimedes);
+        s.application(Bits::Bit26, SLOT_BYTES);
+        for chosen in [None, BIT26, BIT32] {
+            assert_eq!(held(&mut s, chosen, BIT32), (Ok(Bits::Bit26), BIT26));
+        }
     }
 }

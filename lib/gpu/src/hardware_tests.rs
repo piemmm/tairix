@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{DriverError, Duration64};
 use tairix_rt::sync::Mutex;
@@ -17,7 +18,7 @@ use super::{
 use crate::device_tests::{Clock, RAM, SECOND};
 use crate::{
     Allocation, AllocationDesc, Aspects, BindSetEntry, BindSetLayout, Buffer, BufferDesc,
-    BufferImageCopy, BufferUsage, BufferViewDesc, ClearValue, ComputePipelineDesc, Context,
+    BufferImageCopy, BufferUsage, BufferViewDesc, ClearValue, Clocks, ComputePipelineDesc, Context,
     ContextDesc, CopyRegion, Depth, Device, Direction, Error, Extent3d, Features, Format,
     FormatFeatures, Image, ImageCopy, ImageDesc, ImageDimension, ImageRange, ImageSubresource,
     ImageUsage, ImageViewDesc, LayoutBinding, Loss, MemoryRequirements, Origin3d, PipelineLayout,
@@ -224,6 +225,8 @@ pub(crate) struct Log {
     /// set's descriptors, then the answers for a binding and a set its layout
     /// lacks.
     firsts: Mutex<Vec<Option<usize>>>,
+    /// The clocks the device tells it runs at.
+    clocks: Mutex<Clocks>,
 }
 
 /// The backend a device holds: a handle on the log the test reads.
@@ -240,6 +243,10 @@ impl Hardware for Probe {
     type Compute = ProbePipeline;
     /// What was asked for, and what pays for what it keeps.
     type Render = (ProbeRender, Upkeep);
+
+    fn clocks(&self) -> Clocks {
+        *self.0.clocks.lock()
+    }
 
     fn create_context(&self, limit: u64) -> Result<(Tag, u64), Error> {
         self.0.alive.fetch_add(1, Ordering::SeqCst);
@@ -950,6 +957,84 @@ fn an_engine_starts_no_more_jobs_than_its_depth() {
     );
     started.pop().expect("the second").finish(Ok(()));
     assert_eq!(second.wait(Duration64::ZERO), Ok(()));
+}
+
+/// A device is busy while any job is on it, two at once counted once, and
+/// idle the rest of the time since it was made.
+#[test]
+fn a_device_is_busy_while_any_job_is_on_it() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device_of_depth(&clock, 2);
+    let context = context(&device);
+    let target = buffer(&context, 16);
+    let mut commands = context.command_buffer();
+    commands.fill_buffer(&target, 0, 16, 1).expect("recorded");
+    let at = |now| {
+        clock.now.store(now, Ordering::SeqCst);
+        let usage = device.usage().expect("a device of this process");
+        (usage.busy_ns, usage.idle_ns)
+    };
+    assert_eq!(at(10), (0, 10));
+    let first = submit(&context, &commands);
+    assert_eq!(at(20), (10, 10), "on it from when it starts");
+    let second = submit(&context, &commands);
+    assert_eq!(at(30), (20, 10), "a second beside it adds nothing");
+    let mut started = log.take();
+    let second_job = started.pop().expect("the second");
+    started.pop().expect("the first").finish(Ok(()));
+    assert_eq!(first.wait(Duration64::ZERO), Ok(()));
+    assert_eq!(at(50), (40, 10), "one is on it yet");
+    second_job.finish(Ok(()));
+    assert_eq!(second.wait(Duration64::ZERO), Ok(()));
+    assert_eq!(at(90), (40, 50));
+}
+
+/// A device tells the memory its clients hold, the contexts they hold it in
+/// and the clocks its driver tells, as each stands when it is asked.
+#[test]
+fn a_device_tells_its_memory_its_contexts_and_its_clocks() {
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    let usage = || device.usage().expect("a device of this process");
+    let idle = usage();
+    assert_eq!(
+        (idle.contexts, idle.clock, idle.memory_clock),
+        (0, None, None)
+    );
+    assert_eq!(
+        idle.mem_total_bytes,
+        device
+            .info()
+            .heaps
+            .iter()
+            .map(|heap| heap.size)
+            .sum::<u64>()
+    );
+
+    let rate = |hz| {
+        Some(ClockRate {
+            hz,
+            max_hz: 500_000_000,
+        })
+    };
+    *log.clocks.lock() = Clocks {
+        own: rate(500_000_000),
+        memory: rate(200_000_000),
+    };
+    let context = context(&device);
+    let empty = usage();
+    assert_eq!(empty.contexts, 1);
+    assert_eq!(
+        (empty.clock, empty.memory_clock),
+        (rate(500_000_000), rate(200_000_000))
+    );
+    let held = buffer(&context, 1 << 16);
+    assert!(usage().mem_used_bytes >= empty.mem_used_bytes + (1 << 16));
+    drop(held);
+    drop(context);
+    let let_go = usage();
+    assert_eq!(let_go.contexts, 0);
+    assert!(let_go.mem_used_bytes < empty.mem_used_bytes + (1 << 16));
 }
 
 /// A queue's jobs start in the order they were submitted, though one thread is

@@ -23,6 +23,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use tairix_sandbox::wire::Writer;
 
+const FILL: Fill = Fill {
+    frames: 4_000_000,
+    target: 1_881,
+};
+
 pub(super) fn command_bytes(command: &Command<'_>) -> Vec<u8> {
     let mut w = Writer::new();
     command.encode(&mut w);
@@ -61,7 +66,6 @@ fn setup(config: BoardConfig) -> Setup {
             }),
             None,
         ],
-        audio_target: 2048,
         room: 96 << 20,
         seed: [0x5A; 16],
         band: PressureBand::Moderate,
@@ -152,7 +156,7 @@ fn every_command_reads_back_as_written() {
             answer: Err(MediaError::WriteProtected),
         },
         Command::Released { slot: 3 },
-        Command::Fill { frames: 4_000_000 },
+        Command::Fill(FILL),
         Command::Pressure(PressureBand::Critical),
         Command::Suspend,
         Command::Recalled {
@@ -761,7 +765,7 @@ fn only_input_and_control_count_against_the_window() {
         bytes: &[0]
     }
     .credited());
-    assert!(!Command::Fill { frames: 0 }.credited());
+    assert!(!Command::Fill(FILL).credited());
     assert!(!Command::Pressure(PressureBand::Normal).credited());
     assert!(Command::ReadText.credited() && Command::StopTyping.credited());
     assert!(

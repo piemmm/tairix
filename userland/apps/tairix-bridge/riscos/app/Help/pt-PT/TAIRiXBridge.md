@@ -37,6 +37,12 @@ ou se juntou ao ambiente de trabalho do RISC OS, pergunta primeiro. A escolha
 é memorizada. Para a mudar, abra o menu da pasta do jogo e escolha Automático,
 Ligado ou Desligado em Modo máquina.
 
+Os programas anteriores ao RISC OS 3.5, lançado em abril de 1994, veem o
+ambiente de trabalho do RISC OS em 16 cores, como na altura, e os posteriores
+em todas as cores; um programa com mais cores para mostrar recebe-as. Para
+escolher por si, abra o menu da pasta do programa e escolha Automático, 16, 256
+ou Milhões em Cores.
+
 A janela de uma sessão lista as suas tarefas, cada uma com a sua memória e se
 está em pausa ou ocupada, e o que ocupam as áreas partilhadas da sessão. Executar escolhe
 um ficheiro para executar; um ficheiro largado na janela, ou aberto com o
@@ -45,11 +51,12 @@ suspende-a ou termina-a.
 
 O ecrã de cada programa é uma janela própria, com a imagem ajustada à janela
 nas proporções do seu modo. O botão Ecrã abre o menu da janela: Ecrã inteiro,
-escala nítida ou suave, Pausa e Repor, que termina o programa e volta a
-executá-lo na mesma janela. O ecrã fica com o teclado inteiro, cada tecla com
-o número que o RISC OS lhe dá. Select, Menu e Adjust são os botões principal,
-secundário e do meio. Assim que um programa move o rato por si, um clique
-captura o rato para ele, e um único toque na tecla Meta liberta-o.
+escala nítida ou suave, Pausa, Repor, que termina o programa e volta a
+executá-lo na mesma janela, e Depurador, que abre um depurador para a máquina
+dele. O ecrã fica com o teclado inteiro, cada tecla com o número que o RISC OS
+lhe dá. Select, Menu e Adjust são os botões principal, secundário e do meio.
+Assim que um programa move o rato por si, um clique captura o rato para ele, e
+um único toque na tecla Meta liberta-o.
 
 Fechar todas as janelas deixa o TAIRiX Bridge na barra de ícones: um clique
 nele volta a abrir a janela de uma máquina, e Sair no seu menu termina

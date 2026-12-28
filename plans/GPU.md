@@ -836,7 +836,11 @@ a hardware backend is its driver's own (§2.22).
   channel refuses a caller without `CAP_GPU`. `sysinfod` reads it from the
   hardware tree: a node publishing `tairix,gpu` whose endpoint is the GPU
   channel block's for the node it sits under, as the kernel's bind rule
-  guarantees.
+  guarantees. **`GPU_DEVICE_STATS`** lists what each one's driver tells of it on
+  a statistics endpoint of its own, gated on `CAP_SYSINFO_HW`: its busy time,
+  its clocks, and the memory and contexts its clients hold
+  (`docs/src/abi/gpu.md`). A worker answers it, since the clocks are another
+  driver's to tell and the loop waits on no one.
 - **`CAP_GPU`** (§9 decision 2): the driver binds its device channel
   restricted-sender on it, so the kernel refuses a caller without it at
   dispatch. Every session holds it, as `CAP_DISPLAY`: a context reaches only

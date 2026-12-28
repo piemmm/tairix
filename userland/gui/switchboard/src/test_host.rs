@@ -5,10 +5,11 @@
 //! They live here rather than in either test file so the two suites drive
 //! exactly the same stand-ins and cannot drift apart.
 
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode};
+use tairix_abi::driver::display::{DamageList, DamageRect, DisplayFormat, DisplayMode};
 use tairix_abi::driver::filesystem::{MountFlags, VolumeStats};
 use tairix_abi::net_ipc::{
     NetIfKind, NetInterfaceFactsRecord, NetInterfaceStateRecord, IF_NAME_LEN,
@@ -26,8 +27,9 @@ use tairix_font::BitmapFont;
 use tairix_geometry::{Rect, Region, Scale};
 use tairix_procinfo::Transport;
 use tairix_theme::Theme;
-use tairix_window::{present_damage, Repaint};
+use tairix_window::{present_damage_list, Repaint};
 
+use crate::errand::{Report, Told};
 use crate::sample::{DegradedField, ProcessSummary, Sample};
 use crate::service::{PanelLayout, ServiceHost};
 use crate::view::Switchboard;
@@ -320,9 +322,10 @@ fn page_of<T>(
 /// answers with whichever refusals the test configured.
 ///
 /// It mirrors the production host's own bookkeeping where it matters: the
-/// window's event mailbox joins the multiplexed wait when the window opens
-/// and leaves it when the window closes, so [`Self::armed`] is the real
-/// wait-set membership and not a restatement of the expected answer.
+/// command mailbox joins the multiplexed wait when the service hears the
+/// session's commands, and the window's event mailbox when the window opens,
+/// leaving it when the window closes, so [`Self::armed`] is the real wait-set
+/// membership and not a restatement of the expected answer.
 pub(crate) struct RecordingHost {
     armed: Vec<WaitToken>,
     /// Windows created.
@@ -331,9 +334,9 @@ pub(crate) struct RecordingHost {
     pub(crate) closed: usize,
     /// Frames presented.
     pub(crate) presents: usize,
-    /// The rectangle each present covered, in order — `None` for a present
+    /// The rectangles each present carried, in order — `None` for a present
     /// that named nothing at all.
-    pub(crate) presented_rects: Vec<Option<DamageRect>>,
+    pub(crate) presented: Vec<Option<DamageList>>,
     /// Every menu the desktop was asked to open, with its anchor, in order.
     pub(crate) menus: Vec<(WindowRegion, AppMenu)>,
     /// Every restate asked for: the open, and the rows.
@@ -348,6 +351,9 @@ pub(crate) struct RecordingHost {
     pub(crate) reports: Vec<MachineReport>,
     /// Every network report published, in order.
     pub(crate) networks: Vec<NetworkReport>,
+    /// The session's answers to the reports it was handed, not yet given to
+    /// the service.
+    pub(crate) answers: VecDeque<(Told, Result<(), Errno>)>,
     /// Refusal to answer a machine report with.
     pub(crate) report_refusal: Option<Errno>,
     /// Every signal attempted, in order.
@@ -374,6 +380,8 @@ pub(crate) struct RecordingHost {
     pub(crate) request_refusal: Option<Errno>,
     /// Refusal to answer a publish with.
     pub(crate) publish_refusal: Option<Errno>,
+    /// Refusal to answer a wait on the session's commands with.
+    pub(crate) hear_refusal: Option<Errno>,
     /// Refusal to answer a network report with.
     pub(crate) network_refusal: Option<Errno>,
     /// Refusal to answer a signal with.
@@ -401,11 +409,11 @@ impl RecordingHost {
     /// A host that accepts everything, with no window open.
     pub(crate) fn new() -> Self {
         Self {
-            armed: required_members(false),
+            armed: required_members(false, false),
             opened: 0,
             closed: 0,
             presents: 0,
-            presented_rects: Vec::new(),
+            presented: Vec::new(),
             menus: Vec::new(),
             restated: Vec::new(),
             menu_refusal: None,
@@ -413,6 +421,7 @@ impl RecordingHost {
             published: Vec::new(),
             reports: Vec::new(),
             networks: Vec::new(),
+            answers: VecDeque::new(),
             report_refusal: None,
             signals: Vec::new(),
             priorities: Vec::new(),
@@ -426,6 +435,7 @@ impl RecordingHost {
             present_refusal: None,
             request_refusal: None,
             publish_refusal: None,
+            hear_refusal: None,
             network_refusal: None,
             signal_refusal: None,
             priority_refusal: None,
@@ -454,10 +464,15 @@ impl RecordingHost {
         }
     }
 
-    /// The rectangle the last present covered, or `None` when it named
+    /// The rectangles the last present carried, or `None` when it named
     /// nothing or nothing has been presented.
+    pub(crate) fn last_presented(&self) -> Option<DamageList> {
+        self.presented.last().copied().flatten()
+    }
+
+    /// The box around [`Self::last_presented`].
     pub(crate) fn last_presented_rect(&self) -> Option<DamageRect> {
-        self.presented_rects.last().copied().flatten()
+        self.last_presented().map(|parts| parts.bounds())
     }
 
     /// The actions whose refusals were stated, in order.
@@ -475,13 +490,13 @@ impl ServiceHost for RecordingHost {
             return Err(refusal);
         }
         self.opened += 1;
-        self.armed = required_members(true);
+        self.armed.push(WaitToken::WindowEvent);
         Ok(())
     }
 
     fn close_window(&mut self) -> Result<(), Errno> {
         self.closed += 1;
-        self.armed = required_members(false);
+        self.armed.retain(|token| *token != WaitToken::WindowEvent);
         Ok(())
     }
 
@@ -495,8 +510,8 @@ impl ServiceHost for RecordingHost {
             return Err(refusal);
         }
         self.presents += 1;
-        self.presented_rects
-            .push(present_damage(&self.mode(), repaint, damage));
+        self.presented
+            .push(present_damage_list(&self.mode(), repaint, damage));
         Ok(())
     }
 
@@ -515,24 +530,36 @@ impl ServiceHost for RecordingHost {
         Ok(())
     }
 
-    fn request(&mut self, request: SwitchboardRequest) -> Result<(), Errno> {
-        self.requests.push(request);
-        self.request_refusal.map_or(Ok(()), Err)
+    fn tell(&mut self, report: Report) -> bool {
+        let refusal = match &report {
+            Report::Summary(summary) => {
+                self.published.push(*summary);
+                self.publish_refusal
+            }
+            Report::Machine(report) => {
+                self.reports.push(MachineReport::clone(report));
+                self.report_refusal
+            }
+            Report::Network(report) => {
+                self.networks.push(**report);
+                self.network_refusal
+            }
+            Report::Request(request, _) => {
+                self.requests.push(*request);
+                self.request_refusal
+            }
+        };
+        self.answers
+            .push_back((report.told(), refusal.map_or(Ok(()), Err)));
+        true
     }
 
-    fn publish(&mut self, summary: TraySummary) -> Result<(), Errno> {
-        self.published.push(summary);
-        self.publish_refusal.map_or(Ok(()), Err)
-    }
-
-    fn publish_machine(&mut self, report: &MachineReport) -> Result<(), Errno> {
-        self.reports.push(report.clone());
-        self.report_refusal.map_or(Ok(()), Err)
-    }
-
-    fn publish_network(&mut self, report: &NetworkReport) -> Result<(), Errno> {
-        self.networks.push(*report);
-        self.network_refusal.map_or(Ok(()), Err)
+    fn hear_commands(&mut self) -> Result<(), Errno> {
+        if let Some(refusal) = self.hear_refusal {
+            return Err(refusal);
+        }
+        self.armed.push(WaitToken::Command);
+        Ok(())
     }
 
     fn signal(&mut self, pid: i64, signal: Signal) -> Result<(), Errno> {

@@ -39,6 +39,7 @@ use tairix_abi::display_ipc::{
     ConfiguredFrames, DisplayEvent, DisplayRequest, DisplayStats, GrantedBuffer, LayerList, Planes,
     PresentReply,
 };
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageList, DamageRect, DisplayDeviceReport,
     DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate,
@@ -1191,7 +1192,7 @@ fn exercise_display_ipc(bytes: &[u8]) {
         );
     }
     let _ = decode_stats_reply(bytes);
-    // The statistics record is also a packed `GPU_DEVICE_STATS` record a
+    // The statistics record is also a packed `DISPLAY_DEVICE_STATS` record a
     // monitor decodes straight out of a paged reply, so it is driven as a
     // record in its own right and must round-trip once accepted.
     if let Ok(stats) = DisplayStats::from_bytes(bytes) {
@@ -3745,6 +3746,10 @@ fn display_reply_seeds() -> Vec<Vec<u8>> {
             cursor: Some(cursor),
         },
         mode: Some(mode),
+        clock: Some(ClockRate {
+            hz: 200_000_000,
+            max_hz: 500_000_000,
+        }),
     };
     std::vec![
         encode_mode_reply(Ok(Some(OutputMode {
@@ -4420,6 +4425,7 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
             change: RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Bits32),
                 machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+                colours: None,
             },
         },
         WindowRequest::RememberRiscOsChoices {
@@ -4427,6 +4433,7 @@ fn window_request_riscos_seeds() -> std::vec::Vec<WindowRequest> {
             change: RiscOsChoicesChange {
                 profile: None,
                 machine_mode: Some(RiscOsMachineMode::Off),
+                colours: None,
             },
         },
     ]

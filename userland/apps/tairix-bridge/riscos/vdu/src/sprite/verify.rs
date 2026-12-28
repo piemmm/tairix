@@ -1,10 +1,11 @@
 //! `OS_SpriteOp` 17, SpriteExtend's verification of an area, making the
-//! checks RISC OS 5.30 was recorded making and no others: the free space
-//! within the area; as many sprites as counted, each on a word from the first,
-//! each ending by the free space; each sprite's wastage within a word, none at
-//! the left of a new-format sprite; a RISC OS 5 mode word's fixed pattern;
-//! its image within it, and its mask too where it has one. A numbered mode's
-//! validity, resolutions, palette length and names are not checked.
+//! checks RISC OS 5.30 was recorded making and no others: the free space on
+//! a word and, by address, within the area; as many sprites as counted, each
+//! on a word from the first, each ending by the free space; each sprite's
+//! wastage within a word, none at the left of a new-format sprite; a RISC OS 5
+//! mode word's fixed pattern; its image within it, and its mask too where it
+//! has one. A numbered mode's validity, resolutions, palette length and names
+//! are not checked.
 
 use tairix_image::{sprite_area as block, SPRITE_HEADER_LEN};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
@@ -14,8 +15,11 @@ use super::format::{self, Pixels};
 use super::header::Sprite;
 use super::UNRECOGNISED;
 
-/// `OS_SpriteOp` 17: the area verified.
+/// `OS_SpriteOp` 17: the area verified, a user area at nought no area to it.
 pub(crate) fn verify(os: &mut Os<'_>, naming: Naming, regs: &Regs) -> Result<(), Fail> {
+    if naming != Naming::System && regs.r[1] == 0 {
+        return Err(os.error(UNRECOGNISED));
+    }
     let area = Area::named(os, naming, regs.r[1])?;
     if sound(os, area)? {
         Ok(())
@@ -27,7 +31,11 @@ pub(crate) fn verify(os: &mut Os<'_>, naming: Naming, regs: &Regs) -> Result<(),
 /// Whether the area passes.
 fn sound(os: &mut Os<'_>, area: Area) -> Result<bool, Fail> {
     let block = area.block(os)?;
-    if block.free > block.size || block.first < block::LEN || !block.first.is_multiple_of(4) {
+    let framed = area.address(block.free) <= area.address(block.size)
+        && block.free.is_multiple_of(4)
+        && block.first >= block::LEN
+        && block.first.is_multiple_of(4);
+    if !framed {
         return Ok(false);
     }
     let mut offset = block.first;

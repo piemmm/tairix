@@ -113,6 +113,7 @@ pub mod testing;
 mod transfer;
 mod wire;
 
+pub use backend::Clocks;
 pub use binding::{
     BindSet, BindSetEntry, BindSetLayout, DescriptorType, LayoutBinding, PipelineLayout,
     PushConstants, Resource, SampleType, SamplerType, ShaderModule,

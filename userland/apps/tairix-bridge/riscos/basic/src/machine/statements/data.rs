@@ -25,7 +25,8 @@ impl Machine<'_, '_> {
     }
 
     /// A `READ` variable given its item: a string as it is, a number by
-    /// evaluating the item as an expression, as BASIC V reads one.
+    /// evaluating the item as an expression as it lies in the program,
+    /// `DATA`'s text untokenised, so a keyword in it names a variable.
     pub(crate) fn read_into(&mut self, _payload: Payload, lvalue: Lvalue) -> Step<Next> {
         let (item, quoted) = self.next_data()?;
         if lvalue.place.is_string() {
@@ -37,7 +38,7 @@ impl Machine<'_, '_> {
         }
         let place = lvalue.place.call_type(self.dialect());
         self.evaluate_text(
-            &item,
+            item.as_bytes(),
             cont::READ_VALUE,
             Payload::of(&[lvalue.address, place]),
         )
@@ -90,7 +91,8 @@ impl Machine<'_, '_> {
                 at += 1;
                 match c {
                     b'"' if self.byte_at(at)? == b'"' => at += 1,
-                    b'"' | b'\r' => break,
+                    b'"' => break,
+                    b'\r' => return Err(Error::MissingQuote.into()),
                     _ => {}
                 }
                 text.push_bytes(&[c]).ok_or(Error::StringTooLong)?;
@@ -426,6 +428,7 @@ impl Machine<'_, '_> {
             let place = lvalue.place.call_type(self.dialect());
             return self.lvalue(cont::SWAP, Payload::of(&[lvalue.address, place]));
         }
+        self.statement_done()?;
         let place =
             Place::of_call_type(payload.word(1), self.dialect()).ok_or(Error::StackCorrupt)?;
         let first = Lvalue {

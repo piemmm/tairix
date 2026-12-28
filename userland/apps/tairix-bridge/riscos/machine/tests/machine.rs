@@ -12,14 +12,16 @@ use common::{
 };
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
-use tairix_riscos_filing::session::Session;
+use tairix_riscos_filing::session::{application_slot_of, Session};
 use tairix_riscos_kernel::error::exception::DATA_ABORT;
 use tairix_riscos_kernel::machine::Machine;
-use tairix_riscos_kernel::memory::layout::{MEMC_SCREEN_MOST, SHARED};
+use tairix_riscos_kernel::memory::layout::{APPLICATION, MEMC_SCREEN_MOST, SHARED};
+use tairix_riscos_kernel::memory::{Bits, FREE_POOL};
 use tairix_riscos_kernel::os::{Ended, Outcome};
 use tairix_riscos_kernel::swi::chunk::HOURGLASS;
 use tairix_riscos_kernel::swi::os::{
-    BYTE, CHANGE_DYNAMIC_AREA, READ_PALETTE, READ_VDU_VARIABLES, WORD,
+    BYTE, CHANGE_DYNAMIC_AREA, MEMORY, READ_DYNAMIC_AREA, READ_PALETTE, READ_VDU_VARIABLES,
+    SCREEN_MODE, WORD,
 };
 use tairix_riscos_kernel::swi::WRITE_I;
 use tairix_riscos_machine::boundary::{place, Kind, Refusal, Why};
@@ -346,6 +348,48 @@ fn irq_a_s_status_shows_the_interrupts_a_program_holds_and_none_it_has_taken() {
     assert_eq!(result(&mut session, 2), 0xC0, "both taken");
 }
 
+/// Timer 1 counts the session's time, two thousand to the millisecond, for a
+/// program that times itself by it, in machine mode and out of it.
+#[test]
+fn timer_1_measures_the_time_a_program_takes() {
+    for (what, session) in [("machine mode", archimedes()), ("outside it", shared())] {
+        let mut session = session;
+        let code = [
+            ENTER_OS,
+            0xE3A0_10EA, // MOV R1, #&EA
+            0xE5C0_1054, // STRB R1, [R0, #&54]: the latch's high byte
+            0xE3A0_1060, // MOV R1, #&60
+            0xE5C0_1050, // STRB R1, [R0, #&50]: and its low
+            0xE5C0_1058, // STRB R1, [R0, #&58]: go
+            0xE592_3000, // LDR R3, [R2]: until the test says
+            0xE333_0000, // TEQ R3, #0
+            0x0AFF_FFFC, // BEQ back to the LDR
+            0xE5C0_105C, // STRB R1, [R0, #&5C]: latch
+            0xE5D0_1050, // LDRB R1, [R0, #&50]
+            0xE48C_1004, // STR R1, [R12], #4
+            0xE5D0_1054, // LDRB R1, [R0, #&54]
+            0xE48C_1004, // STR R1, [R12], #4
+            EXIT,
+        ];
+        let told = RESULTS + 0x100;
+        store(&mut session, told, &[0; 4]);
+        assert_eq!(
+            run(&mut session, &code, &[IOC, 0, told]),
+            Outcome::Budget,
+            "{what}: waiting to be told"
+        );
+        session.pass_time(2);
+        session.kernel.os().write_words(told, &[1]).expect("told");
+        assert_eq!(
+            session.run(1 << 20),
+            Outcome::Ended(Ended::Exit { code: 0 }),
+            "{what}"
+        );
+        let count = result(&mut session, 0) | result(&mut session, 1) << 8;
+        assert_eq!(count, 60_000 - 2 * 20_000, "{what}: two centiseconds gone");
+    }
+}
+
 /// A program that waits on IOC's flyback pin alone, as one that knows
 /// nothing of the vertical sync event does: held until a frame comes, once
 /// for each.
@@ -539,6 +583,26 @@ fn a_store_into_the_frame_damages_the_lines_it_shows_on() {
         damaged(&mut session),
         [page_lines(line_20 - base, start - base)]
     );
+}
+
+/// A real monitor shows a frame as its video DMA reads it: what a program
+/// stores after that is the next one's, however long it draws for.
+#[test]
+fn the_picture_moves_as_a_frame_is_latched_and_not_as_it_is_drawn_into() {
+    let mut session = archimedes();
+    let moved =
+        |session: &mut Session| tairix_riscos_machine::display::moved(&mut session.kernel.os());
+    assert!(moved(&mut session), "the first frame");
+    assert!(!moved(&mut session), "once");
+    let start = display_start(&mut session);
+    store(&mut session, start, &[0x11; 8]);
+    assert!(!moved(&mut session), "drawn into");
+    assert_eq!(
+        run(&mut session, &a_frame(), &[]),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert!(moved(&mut session), "latched");
+    assert_ne!(damaged(&mut session), [], "with what was drawn");
 }
 
 #[test]
@@ -1056,4 +1120,84 @@ fn outside_machine_mode_a_guard_page_and_a_read_only_page_abort_as_memory_does()
             "{what}: {outcome:?}"
         );
     }
+}
+
+/// `OS_Memory`'s count of the machine's pages of `kind`.
+fn pages(session: &mut Session, kind: u32) -> u32 {
+    call(session, MEMORY, &[8 | kind << 8]).r[1]
+}
+
+/// How many pages `OS_Memory` 7 tables as `kind`, and what it tables the
+/// screen's first page as.
+fn tabled(session: &mut Session, kind: u8) -> (usize, u8) {
+    let table = CODE + 0x8000;
+    let bytes = call(session, MEMORY, &[6]).r[1];
+    call(session, MEMORY, &[7, table]);
+    let mut kinds = vec![0; bytes as usize];
+    session
+        .kernel
+        .os()
+        .read_bytes(table, &mut kinds)
+        .expect("the table");
+    let nibble = |page: usize| kinds[page / 2] >> (4 * (page % 2)) & 0xF;
+    let base = screen_base(session);
+    let frame = (call(session, MEMORY, &[65, base]).r[0] / PAGE_SIZE) as usize;
+    let count = (0..2 * kinds.len())
+        .filter(|&page| nibble(page) == kind)
+        .count();
+    (count, nibble(frame))
+}
+
+/// The software of RISC OS 3.5 to 4 has a machine's video memory for its
+/// screen, all of it, unasked, and is told how much there is.
+#[test]
+fn a_26bit_program_s_own_screen_has_all_the_video_memory() {
+    const VIDEO: u32 = 2 * 1024 * 1024;
+    /// Video memory, not available for allocation.
+    const KIND: u8 = 0xA;
+    let mut session = shared();
+    vdu(&mut session, &[22, 13]);
+    assert_eq!(screen_size(&mut session), VIDEO);
+    assert_eq!(pages(&mut session, 2) * PAGE_SIZE, VIDEO);
+    assert_eq!(
+        tabled(&mut session, KIND),
+        ((VIDEO / PAGE_SIZE) as usize, KIND)
+    );
+    // The last byte of it, as a program counting on it writes it.
+    let last = screen_base(&mut session) + VIDEO - 4;
+    let code = [0xE580_1000, 0xE590_2000, 0xE58C_2000, EXIT]; // STR, LDR, STR
+    assert_eq!(
+        run(&mut session, &code, &[last, 0x1234_5678]),
+        Outcome::Ended(Ended::Exit { code: 0 })
+    );
+    assert_eq!(result(&mut session, 0), 0x1234_5678);
+    let mut session = archimedes();
+    assert_eq!(pages(&mut session, 2), 0, "MEMC's screen is in its RAM");
+    assert!(screen_size(&mut session) < VIDEO);
+}
+
+/// Where the memory is short of it, a mode's own is enough.
+#[test]
+fn a_26bit_program_s_screen_has_what_its_mode_needs_where_there_is_no_more() {
+    const LEFT: u32 = 0x5_0000;
+    let mut session = shared();
+    let free = |session: &mut Session| call(session, READ_DYNAMIC_AREA, &[FREE_POOL]).r[1];
+    while free(&mut session) > 2 * LEFT {
+        session.kernel.os().launch_context().expect("launched");
+        let slot = (free(&mut session) - LEFT).min(SHARED.top_26bit - APPLICATION);
+        application_slot_of(&mut session.kernel, slot, Bits::Bit26);
+    }
+    // 800 by 600 in 256 colours: more than the screen it was made with, less
+    // than that and all that is left.
+    let selector = [1, 800, 600, 3, u32::MAX, u32::MAX];
+    session
+        .kernel
+        .os()
+        .write_words(QUESTIONS, &selector)
+        .expect("the selector");
+    let before = screen_size(&mut session);
+    call(&mut session, SCREEN_MODE, &[0, QUESTIONS]);
+    let held = screen_size(&mut session);
+    assert!(before < 480_000, "{before}");
+    assert!((480_000..before + 2 * LEFT).contains(&held), "{held}");
 }

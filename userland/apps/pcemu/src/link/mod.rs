@@ -182,8 +182,6 @@ pub struct Setup {
     pub config: crate::board::BoardConfig,
     /// Its fixed disks, which its firmware is built for.
     pub fixed: [Option<FixedDisk>; 2],
-    /// Frames of sound the front-end's own buffer is steered to hold.
-    pub audio_target: u32,
     /// The most bytes the worker may map: what it sizes its cache within.
     pub room: u64,
     /// The key its cache's keys are hashed with, drawn by the front-end, so
@@ -195,6 +193,16 @@ pub struct Setup {
     pub clock: Option<CivilTime>,
     /// The snapshot to resume, if the machine was suspended.
     pub resume: Option<Resume>,
+}
+
+/// How the front-end's own sound buffer stands, which the machine's sound is
+/// steered by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// Frames held.
+    pub frames: u32,
+    /// Frames it is to be kept at.
+    pub target: u32,
 }
 
 /// A suspended machine's snapshot, which the worker recalls before it is
@@ -347,11 +355,8 @@ pub enum Command<'a> {
         /// The slot.
         slot: u8,
     },
-    /// The front-end's sound buffer holds this many frames.
-    Fill {
-        /// Frames held.
-        frames: u32,
-    },
+    /// The front-end's sound buffer stands so now.
+    Fill(Fill),
     /// The machine's memory pressure is this band now.
     Pressure(PressureBand),
     /// Stop the machine and keep it whole: its snapshot comes back in
@@ -433,7 +438,7 @@ impl Command<'_> {
                 | Self::Recalled { .. }
                 | Self::Foldered { .. }
                 | Self::Released { .. }
-                | Self::Fill { .. }
+                | Self::Fill(_)
                 | Self::Pressure(_)
                 | Self::Type(_)
                 | Self::Compiled { .. }
@@ -860,6 +865,11 @@ fn civil(r: &mut Reader<'_>) -> Result<CivilTime, WireError> {
         .ok_or(WireError::Malformed)
 }
 
+fn fill(r: &mut Reader<'_>) -> Result<Fill, WireError> {
+    let (frames, target) = (r.u32()?, r.u32()?);
+    Ok(Fill { frames, target })
+}
+
 fn band(r: &mut Reader<'_>) -> Result<PressureBand, WireError> {
     PressureBand::from_known_depth(r.u8()?).ok_or(WireError::Malformed)
 }
@@ -978,7 +988,6 @@ impl Setup {
                 }
             }
         }
-        w.u32(self.audio_target);
         w.u64(self.room);
         w.raw(&self.seed);
         w.u8(self.band.depth());
@@ -1015,7 +1024,6 @@ impl Setup {
                 });
             }
         }
-        let audio_target = r.u32()?;
         let room = r.u64()?;
         let mut seed = [0; HashSeed::LEN];
         seed.copy_from_slice(r.take(HashSeed::LEN)?);
@@ -1033,7 +1041,6 @@ impl Setup {
         Ok(Self {
             config,
             fixed,
-            audio_target,
             room,
             seed,
             band,
@@ -1118,9 +1125,10 @@ impl Command<'_> {
                 put_media_result(w, *answer);
             }
             Self::Released { slot } => w.raw(&[tag::RELEASED, *slot]),
-            Self::Fill { frames } => {
+            Self::Fill(Fill { frames, target }) => {
                 w.u8(tag::FILL);
                 w.u32(*frames);
+                w.u32(*target);
             }
             Self::Pressure(band) => w.raw(&[tag::PRESSURE, band.depth()]),
             Self::Suspend => w.u8(tag::SUSPEND),
@@ -1264,7 +1272,7 @@ impl<'a> Command<'a> {
                     answer: media_result(r)?,
                 },
                 tag::RELEASED => Self::Released { slot: r.u8()? },
-                tag::FILL => Self::Fill { frames: r.u32()? },
+                tag::FILL => Self::Fill(fill(r)?),
                 tag::PRESSURE => Self::Pressure(band(r)?),
                 tag::SUSPEND => Self::Suspend,
                 tag::RECALLED => Self::Recalled {

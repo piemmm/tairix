@@ -842,12 +842,47 @@ impl Taskbar {
 
     /// Clear the transient notification identified by `(producer, key)`,
     /// latching a repaint when one was removed — how the session relays a
-    /// producer's clear and resolves a user dismiss. Returns whether one was
-    /// removed.
+    /// producer's clear. Returns whether one was removed.
     pub fn clear_notification(&mut self, producer: ProcId, key: u32) -> bool {
         let changed = self.notifications.clear(producer, key);
         self.note_notifications_changed(changed);
         changed
+    }
+
+    /// Have the transient notification identified by `(producer, key)` leave,
+    /// as a press on its card asks. Returns whether one was showing that was
+    /// not leaving already.
+    pub fn dismiss_notification(&mut self, producer: ProcId, key: u32) -> bool {
+        self.notifications.dismiss(producer, key)
+    }
+
+    /// Whether the desktop is on screen, so its notifications can be read.
+    pub fn set_notifications_seen(&mut self, seen: bool) {
+        self.notifications.set_seen(seen);
+    }
+
+    /// Step the notifications to `now_ns` at `scale` — those read long enough
+    /// leaving, the popover and its cards moving — latching what the frame
+    /// redraws and answering whether it changed anything to present.
+    pub fn advance_notifications(&mut self, now_ns: u64, scale: Scale) -> bool {
+        if !self.notifications.step_due(now_ns) {
+            return false;
+        }
+        let Some(layout) = self.notifications_layout(scale) else {
+            return false;
+        };
+        let motion = self.theme.motion();
+        let stepped = self.notifications.step(now_ns, &layout, motion, scale);
+        self.note_notifications_changed(stepped.cards);
+        stepped.placement || stepped.cards
+    }
+
+    /// Nanoseconds until the notifications' next step is due on a display
+    /// refreshing at `refresh`, or `None` while nothing moves and nothing is
+    /// being read.
+    #[must_use]
+    pub fn notifications_next_step_in(&self, now_ns: u64, refresh: RefreshRate) -> Option<u64> {
+        self.notifications.next_step_in(now_ns, refresh)
     }
 
     /// Clear every transient notification raised as `pid`, latching a repaint
@@ -1298,13 +1333,14 @@ impl Taskbar {
             &self.theme,
             self.notifications.notification_count(),
             |index, width| {
-                self.notifications.notification(index).map_or(0, |note| {
+                let height = self.notifications.notification(index).map_or(0, |note| {
                     crate::render::notification_card(note).measured_height(
                         width,
                         scale,
                         &self.theme,
                     )
-                })
+                });
+                (height, self.notifications.presence(index))
             },
         ))
     }
@@ -1795,6 +1831,7 @@ impl Taskbar {
         let app_hover = point.and_then(|at| layout.apps.iter().position(|slot| slot.contains(at)));
         self.apps.set_hover(app_hover, &layout.apps, &mut reported);
         owe(&mut self.repaint.bar, &reported, layout.bar);
+        self.notifications.set_pointer(point);
 
         self.track_readouts(point, &layout, scale);
 

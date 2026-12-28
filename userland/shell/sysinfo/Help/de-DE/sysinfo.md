@@ -19,7 +19,8 @@ Die Abfragen:
 - `processes`, `ps` — Prozesse auflisten, eine Zeile pro Prozess.
 - `memory`, `mem` — Kernel-Speicherstatistiken (benötigt
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — der erkannte Hardwarebaum (benötigt
+- `hardware`, `hw` — der erkannte Hardwarebaum und eine Zeile je
+  Grafikgerät und je GPU: Auslastung, Takt und Speicher (benötigt
   `CAP_SYSINFO_HW`).
 - `identity`, `id` — Maschinenidentität und OS-Version.
 - `uptime` — Zeit seit dem Start und die Startzeit als Wanduhrzeit.

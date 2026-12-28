@@ -26,6 +26,7 @@ use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Fail, Regs, Unwind};
 use tairix_riscos_kernel::swi::os::{fs_control, FS_CONTROL};
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_kernel::Choices;
 
 /// Runs a plain `cargo test` makes of the sweep.
 const SMOKE_RUNS: u64 = 48;
@@ -105,7 +106,10 @@ fn any_absolute_runs_on_the_profile_its_header_and_its_context_say() {
         let mut kernel = common::kernel_shared();
         session_of(&mut kernel, bytes, made);
         let mut os = kernel.os();
-        os.choose_profile(chosen);
+        os.choose(Choices {
+            profile: chosen,
+            ..Choices::NONE
+        });
         save(&mut os, b"RAM:$.App", 0xFF8, &image).expect("saved");
         let name = text(&mut os, b"RAM:$.App");
         let mut regs = Regs::default();

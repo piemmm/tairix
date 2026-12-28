@@ -1,12 +1,14 @@
-//! What a screen's window gives its context (`plans/RISCOS-EMULATOR.md`
-//! §15.3): each key's edges by RISC OS low-level key number, the buttons in
+//! What a window gives its session (`plans/RISCOS-EMULATOR.md` §15.3): a
+//! screen's, each key's edges by RISC OS low-level key number, the buttons in
 //! the order the setting chooses, and the pointer as a place in OS units, or
-//! as motion once the guest has set the pointer itself.
+//! as motion once the guest has set the pointer itself; and the desktop's
+//! windows', what is typed, clicked and held.
 
 use tairix_abi::input::{
-    KeyInput, KeyValue, NamedKeyCode, PhysicalKey, PointerButtonCode, MOD_CTRL, MOD_SHIFT,
+    KeyInput, KeyValue, Modifiers, NamedKeyCode, PhysicalKey, PointerButtonCode, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT,
 };
-use tairix_abi::window_ipc::PointerAction;
+use tairix_abi::window_ipc::{PointerAction, WindowEvent};
 use tairix_crt::screen::frame_point;
 use tairix_geometry::to_i32;
 use tairix_raster::resample::Region;
@@ -111,7 +113,18 @@ const fn function_number(named: NamedKeyCode) -> Option<u32> {
     })
 }
 
-/// The keys and buttons a screen's window holds down.
+/// Each modifier with the keys that are it, the first the one it reads as
+/// where only the modifier is told.
+const MODIFIERS: [(u16, [PhysicalKey; 2]); 3] = [
+    (
+        MOD_SHIFT,
+        [PhysicalKey::LEFT_SHIFT, PhysicalKey::RIGHT_SHIFT],
+    ),
+    (MOD_CTRL, [PhysicalKey::LEFT_CTRL, PhysicalKey::RIGHT_CTRL]),
+    (MOD_ALT, [PhysicalKey::LEFT_ALT, PhysicalKey::RIGHT_ALT]),
+];
+
+/// The keys and buttons a window holds down.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Held {
     /// By low-level key number.
@@ -130,6 +143,45 @@ impl Held {
         }
         self.keys ^= bit;
         Some(InputEvent::Transition { key: number, down })
+    }
+
+    fn holds(&self, key: PhysicalKey) -> bool {
+        low_level(key)
+            .and_then(|number| self.keys.checked_shr(number))
+            .is_some_and(|keys| keys & 1 != 0)
+    }
+
+    /// What of the keys held `event` of a window of the desktop's says, each
+    /// change handed to `send`: a key's edge; the modifiers a key or the
+    /// pointer came with, which tells them of a window without the keyboard;
+    /// and, as the keyboard leaves, every key let go.
+    pub fn follow(&mut self, event: &WindowEvent, send: &mut impl FnMut(InputEvent)) {
+        match *event {
+            WindowEvent::Key { key, .. } => {
+                self.key(key.physical(), key.is_press())
+                    .into_iter()
+                    .for_each(&mut *send);
+                self.modifiers(key.modifiers(), send);
+            }
+            WindowEvent::Pointer { modifiers, .. } => self.modifiers(modifiers, send),
+            WindowEvent::Focus { focused: false, .. } => self.release_keys().for_each(send),
+            _ => {}
+        }
+    }
+
+    /// The modifiers now `held`: a key of each that changed pressed, or let
+    /// go.
+    fn modifiers(&mut self, held: Modifiers, send: &mut impl FnMut(InputEvent)) {
+        for (modifier, keys) in MODIFIERS {
+            let down = held.to_bits() & modifier != 0;
+            if keys.into_iter().any(|key| self.holds(key)) == down {
+                continue;
+            }
+            let told = if down { &keys[..1] } else { &keys[..] };
+            for &key in told {
+                self.key(key, down).into_iter().for_each(&mut *send);
+            }
+        }
     }
 
     /// A button's edge, `order` naming which it is: the buttons held after.
@@ -185,13 +237,16 @@ impl Held {
     /// Everything held let go, as when the window loses the keyboard: each
     /// key's release, and whether any button was held.
     pub fn release(&mut self) -> (impl Iterator<Item = InputEvent>, bool) {
-        let keys = core::mem::take(&mut self.keys);
         let buttons = self.let_go_buttons();
-        let released = (0..u128::BITS).filter(move |&key| keys & (1 << key) != 0);
-        (
-            released.map(|key| InputEvent::Transition { key, down: false }),
-            buttons,
-        )
+        (self.release_keys(), buttons)
+    }
+
+    /// Every key held let go: each one's release.
+    fn release_keys(&mut self) -> impl Iterator<Item = InputEvent> + use<> {
+        let keys = core::mem::take(&mut self.keys);
+        (0..u128::BITS)
+            .filter(move |&key| keys & (1 << key) != 0)
+            .map(|key| InputEvent::Transition { key, down: false })
     }
 }
 

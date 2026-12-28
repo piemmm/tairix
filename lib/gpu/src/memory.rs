@@ -134,6 +134,11 @@ impl Budget {
         self.counter(held).load(Ordering::Relaxed)
     }
 
+    /// The most that may be taken of it.
+    pub(crate) const fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// What is taken of it for what cannot be done without.
     pub(crate) fn taken(&self) -> u64 {
         self.taken_by(Held::Allocation)

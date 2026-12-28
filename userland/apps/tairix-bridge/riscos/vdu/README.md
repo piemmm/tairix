@@ -20,6 +20,9 @@ memory the kernel gives them.
 - **The display**: what a front end shows, the lines written since it last
   asked, the cursor and the pointer to draw over them, and whether the
   hourglass shows.
+- **The desktop's screen** (`desktop`): of sixteen colours, the Wimp's its
+  palette; of 256 or fewer, its pixels exchanged with a window's surface, each
+  going back as the number it was.
 - **The hourglass**: each context's own, held with its screen, so it goes
   with the program that turned it on; its SWIs and frames as RISC OS 5's,
   drawn for TAIRiX.

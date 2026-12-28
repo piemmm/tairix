@@ -725,6 +725,13 @@ impl Memory {
         Ok(())
     }
 
+    /// Whether anything the display watches has been stored into since
+    /// [`Self::take_display_damage`] last asked.
+    #[must_use]
+    pub fn display_damaged(&self) -> bool {
+        DISPLAY.is_some_and(|watcher| self.mmu.written(watcher))
+    }
+
     /// Hands `each` the offset into area `number` of every granule of it
     /// stored into since this last asked, the lowest first, and watches them
     /// again. Where there is no room to sort the stores by page, every
@@ -1010,6 +1017,13 @@ impl Memory {
             Shape::Pmp(pool) => area.base + pool.window_of(index)? * PAGE_SIZE,
         };
         Some((logical, flags))
+    }
+
+    /// Whether area `id` is a screen's.
+    pub(super) fn area_is_screen(&self, id: Id) -> bool {
+        self.areas
+            .area(id)
+            .is_some_and(|area| area.number == SCREEN)
     }
 
     /// Where the run of pages an area maps alike from `address` ends: the

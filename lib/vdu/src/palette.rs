@@ -10,6 +10,32 @@ pub const DEFAULT_2: [u8; 2] = [0, 7];
 /// red, yellow and white.
 pub const DEFAULT_4: [u8; 4] = [0, 1, 3, 7];
 
+/// The desktop's sixteen colours as RISC OS starts them, in Wimp colour
+/// order: the palette of a desktop of sixteen colours.
+pub const WIMP: [[u8; 3]; 16] = [
+    [0xFF, 0xFF, 0xFF],
+    [0xDD, 0xDD, 0xDD],
+    [0xBB, 0xBB, 0xBB],
+    [0x99, 0x99, 0x99],
+    [0x77, 0x77, 0x77],
+    [0x55, 0x55, 0x55],
+    [0x33, 0x33, 0x33],
+    [0x00, 0x00, 0x00],
+    [0x00, 0x44, 0x99],
+    [0xEE, 0xEE, 0x00],
+    [0x00, 0xCC, 0x00],
+    [0xDD, 0x00, 0x00],
+    [0xEE, 0xEE, 0xBB],
+    [0x55, 0x88, 0x00],
+    [0xFF, 0xBB, 0x00],
+    [0x00, 0xBB, 0xFF],
+];
+/// The Wimp colours a two-colour sprite with no palette is shown in.
+pub const WIMP_2: [u8; 2] = [0, 7];
+/// The Wimp colours a four-colour sprite with no palette is shown in, as RISC
+/// OS 5.30's Wimp was probed showing one.
+pub const WIMP_4: [u8; 4] = [0, 2, 5, 7];
+
 /// The colour 256-colour pixel `pixel` shows when the entry its low four bits
 /// select is `base`: the pixel's bits 4 to 7 give red's bit 3, green's bits 2
 /// and 3 and blue's bit 3, in both nibbles of each channel, and every other

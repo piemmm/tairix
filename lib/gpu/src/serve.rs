@@ -22,8 +22,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use tairix_abi::gpu::{
-    encode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_ATTACHED_MAX, GPU_MAX_REPLY,
-    GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS, MAX_CLIENT_CONTEXTS,
+    encode_reply, GpuOp, GpuRequest, GpuStatus, GpuUsage, RegionSpan, GPU_ATTACHED_MAX,
+    GPU_MAX_REPLY, GPU_REGION_MAX, GPU_REGION_MIN, MAX_CLIENT_ATTACHMENTS, MAX_CLIENT_CONTEXTS,
     MAX_CLIENT_EXPORTS,
 };
 use tairix_abi::reply::encode_status_reply;
@@ -58,6 +58,9 @@ use crate::{
 pub(crate) trait Channel: Send + Sync {
     /// Answer the call `ticket`; a caller gone meanwhile is no one to answer.
     fn reply(&self, ticket: u64, frame: &[u8]);
+    /// Answer the question `ticket` of what the device has done, asked beside
+    /// the channel; one who asked and is gone is no one to answer.
+    fn tell(&self, ticket: u64, usage: Result<GpuUsage, Errno>);
     /// Map the region `client` granted as `grant`, refused unmapped where it
     /// is shorter than `least` or spans more pages than `most` does.
     fn map(
@@ -252,6 +255,8 @@ enum Task {
         contexts: Vec<ContextKey>,
         closed: Option<u64>,
     },
+    /// The question asked as this ticket, of what the device has done.
+    Usage(u64),
 }
 
 #[derive(Default)]
@@ -391,6 +396,9 @@ impl Server {
         match task {
             Task::Request(job) => self.execute(&job),
             Task::Teardown { contexts, closed } => self.tear_down(contexts, closed),
+            Task::Usage(ticket) => self
+                .channel
+                .tell(ticket, self.host.usage().ok_or(Errno::NotSupported)),
         }
     }
 
@@ -454,6 +462,17 @@ impl Server {
         if self.queue(Task::Request(job)).is_err() {
             self.refuse(ticket, request.op, Errno::OutOfMemory);
             self.finished(caller);
+        }
+    }
+
+    /// Answer the question `ticket` of what the device has done: by a worker,
+    /// with `workers` started, as its clocks may be another process's to tell.
+    pub(crate) fn tell(&self, ticket: u64, workers: usize) {
+        if workers == 0 {
+            return self.run_task(Task::Usage(ticket));
+        }
+        if self.queue(Task::Usage(ticket)).is_err() {
+            self.channel.tell(ticket, Err(Errno::OutOfMemory));
         }
     }
 

@@ -202,7 +202,7 @@ impl Machine<'_, '_> {
     /// A variable's value as an operand, an element's subscripts read first
     /// and a binary indirection's offset after it.
     fn variable_operand(&mut self) -> Step<Next> {
-        let name = self.read_name()?.ok_or(Error::Mistake)?;
+        let name = self.read_name()?.ok_or(Error::NoSuchVariable)?;
         if name.is_array() {
             let lvalue = self.variable(&name, false)?.ok_or(Error::UnknownArray)?;
             let pointer = self.os.as_caller().read_word(lvalue.address)?;

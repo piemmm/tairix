@@ -197,6 +197,7 @@ impl Device {
         let shared = crate::shared(Shared {
             info: model.info().clone(),
             model: Fair::new(model),
+            opened_ns: clock.now_ns(),
             clock,
             backend: Software {
                 runner,

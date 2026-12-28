@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_abi::window_ipc::{WindowFurniture, WindowView};
+use tairix_abi::window_ipc::{KeyboardMode, WindowFurniture, WindowView};
 use tairix_abi::Errno;
 use tairix_controls::{
     FrameInsets, FrameRim, TitleBarEvent, WindowActivationState, WindowFrame, WindowSizeState,
@@ -194,9 +194,7 @@ pub struct Window {
     corners: Corners,
     participation: Participation,
     cursor: CursorHint,
-    /// Whether the window reads the keyboard raw: every key edge, a modifier
-    /// and a lock among them, and no repeat.
-    raw_keys: bool,
+    keyboard: KeyboardMode,
     viewport: Option<RootViewport>,
     bars: Bars,
     frame: Option<WindowFrame>,
@@ -628,7 +626,7 @@ impl Window {
             corners: Corners::Square,
             participation: Participation::HIDDEN,
             cursor: CursorHint::Shape(CursorKind::Arrow),
-            raw_keys: false,
+            keyboard: KeyboardMode::Text,
             viewport: None,
             bars: Bars::default(),
             frame: None,
@@ -852,12 +850,10 @@ impl Window {
         self.cursor
     }
 
-    /// Whether the window reads the keyboard raw: every key going down and
-    /// coming up reaches it, one that types nothing among them, and the
-    /// desktop repeats none.
+    /// How the window reads the keyboard while it holds it.
     #[must_use]
-    pub const fn takes_raw_keys(&self) -> bool {
-        self.raw_keys
+    pub const fn keyboard(&self) -> KeyboardMode {
+        self.keyboard
     }
 
     /// `true` if the window participates in composition.
@@ -1847,8 +1843,8 @@ impl Window {
         self.cursor = cursor;
     }
 
-    pub(crate) fn set_raw_keys(&mut self, raw: bool) {
-        self.raw_keys = raw;
+    pub(crate) fn set_keyboard(&mut self, mode: KeyboardMode) {
+        self.keyboard = mode;
     }
 
     /// Replace the content pixels with `surface`, adopting its extent as

@@ -2,19 +2,20 @@
 //! table from a direct-colour source, `InverseTable` and `BlendTable` all take:
 //! each fifteen-bit colour's palette entry nearest by the sum of its
 //! channels' differences in five-bit steps, the first of equally near, then
-//! each entry's own colour taking the last entry that holds it. The default
-//! 256-colour palette, whose table RISC OS 5 keeps prebuilt, takes its
-//! nearest by the default loadings instead, the closest rule to that table.
+//! each entry's own colour taking the last entry that holds it. RISC OS 5
+//! keeps the tables of its standard palettes — the default of 256 colours and
+//! the desktop's sixteen — ready made, each cell its nearest by the default
+//! loadings, the first of equally near.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use tairix_colour::Rgb;
 use tairix_riscos_kernel::os::len32;
-use tairix_vdu::palette::default_256;
+use tairix_vdu::palette::{default_256, WIMP};
 
-use crate::colour::{replicated, Direct};
-use crate::colourtrans::matching::Loadings;
+use crate::colour::Direct;
+use crate::colourtrans::matching::{search, Loadings, Look};
 use crate::palette::is_default_256;
 
 /// The colours a table covers.
@@ -49,6 +50,9 @@ pub(crate) fn cell(five: [u8; 3]) -> usize {
 pub(crate) fn table(colours: &[Rgb]) -> Option<Vec<u8>> {
     if is_default_256(colours, u8::MAX) {
         return default_table();
+    }
+    if colours.iter().map(|colour| colour.to_array()).eq(WIMP) {
+        return desktop_table(colours);
     }
     let mut keys = Vec::new();
     keys.try_reserve_exact(CELLS).ok()?;
@@ -122,11 +126,37 @@ fn sweep(keys: &mut [u16], stride: usize) {
     }
 }
 
-/// The default 256-colour palette's table: each cell, its channels widened
-/// to eight bits, matched by the default loadings, the first of equally
-/// near. A colour of the palette is a tint its channels share and a level of
-/// each, and at one tint each channel's nearest level is its own alone, so
-/// the match is the nearest of the four tints' nearest colours.
+/// A five-bit channel as the ready-made tables' cells are matched: its share
+/// of eight bits' range, cut to a whole level.
+const fn widened(five: usize) -> u8 {
+    (five * u8::MAX as usize / (LEVELS - 1)).to_le_bytes()[0]
+}
+
+/// The five-bit red, green and blue of cell `cell`.
+const fn fives(cell: usize) -> [usize; 3] {
+    [
+        cell % LEVELS,
+        (cell / LEVELS) % LEVELS,
+        cell / (LEVELS * LEVELS),
+    ]
+}
+
+/// The ready-made table of `colours`, the desktop's sixteen.
+fn desktop_table(colours: &[Rgb]) -> Option<Vec<u8>> {
+    let mut table = Vec::new();
+    table.try_reserve_exact(CELLS).ok()?;
+    table.extend((0..CELLS).map(|cell| {
+        let [r, g, b] = fives(cell).map(widened);
+        let wanted = Rgb::new(r, g, b);
+        search(colours, wanted, Loadings::DEFAULT, Look::Nearest).to_le_bytes()[0]
+    }));
+    Some(table)
+}
+
+/// The ready-made table of the default 256-colour palette. A colour of the
+/// palette is a tint its channels share and a level of each, and at one tint
+/// each channel's nearest level is its own alone, so the match is the nearest
+/// of the four tints' nearest colours.
 fn default_table() -> Option<Vec<u8>> {
     let mut colour_of = [[[[0u8; TINT_LEVELS]; TINT_LEVELS]; TINT_LEVELS]; TINTS];
     for pixel in 0..=u8::MAX {
@@ -134,16 +164,15 @@ fn default_table() -> Option<Vec<u8>> {
         colour_of[r % TINTS][r / TINTS][g / TINTS][b / TINTS] = pixel;
     }
     let nearest: [[(usize, u32); LEVELS]; TINTS] = core::array::from_fn(|tint| {
-        core::array::from_fn(|five| nearest_level(replicated(len32(five), 5), tint))
+        core::array::from_fn(|five| nearest_level(u32::from(widened(five)), tint))
     });
     let [red, green, blue] = Loadings::DEFAULT.channels().map(u32::from);
     let mut table = Vec::new();
     table.try_reserve_exact(CELLS).ok()?;
     for cell in 0..CELLS {
-        let fives = [0, 5, 10].map(|shift| (cell >> shift) % LEVELS);
         let mut best: Option<(u32, u8)> = None;
         for (tint, nearest) in nearest.iter().enumerate() {
-            let [r, g, b] = fives.map(|five| nearest[five]);
+            let [r, g, b] = fives(cell).map(|five| nearest[five]);
             let error = red * r.1 + green * g.1 + blue * b.1;
             let pixel = colour_of[tint][r.0][g.0][b.0];
             if best.is_none_or(|nearer| (error, pixel) < nearer) {

@@ -83,6 +83,17 @@ mod key {
     pub(super) const ADJUST: u32 = 0x72;
 }
 
+/// The low-level keys that are Shift, and those that are Ctrl.
+pub(crate) const SHIFT_KEYS: [u32; 2] = [key::LEFT_SHIFT, key::RIGHT_SHIFT];
+pub(crate) const CTRL_KEYS: [u32; 2] = [key::LEFT_CTRL, key::RIGHT_CTRL];
+
+/// Each of the mouse's buttons with the low-level key it is.
+pub(crate) const BUTTONS: [(u32, u32); 3] = [
+    (buttons::SELECT, key::SELECT),
+    (buttons::MENU, key::MENU),
+    (buttons::ADJUST, key::ADJUST),
+];
+
 /// The keys the kernel calls going down and up.
 const SHIFTING: [u32; 11] = [
     key::LEFT_SHIFT,
@@ -500,9 +511,6 @@ impl Class {
             key::LEFT_ALT if layout.left_alt_switches => Self::LayerAlt,
             key::LEFT_ALT | key::RIGHT_ALT => Self::Alt,
             key::FN => Self::Fn,
-            key::SELECT => Self::Button(buttons::SELECT),
-            key::MENU => Self::Button(buttons::MENU),
-            key::ADJUST => Self::Button(buttons::ADJUST),
             key::BREAK => Self::Break,
             key::CAPS_LOCK => Self::CapsLock,
             key::NUM_LOCK => Self::NumLock,
@@ -511,7 +519,9 @@ impl Class {
             key::TAB => Self::Tab,
             key::SPACE => Self::Character,
             _ => {
-                if let Some(&(_, codes)) = FIXED.iter().find(|(k, _)| *k == key) {
+                if let Some(&(button, _)) = BUTTONS.iter().find(|(_, k)| *k == key) {
+                    Self::Button(button)
+                } else if let Some(&(_, codes)) = FIXED.iter().find(|(k, _)| *k == key) {
                     Self::Simple(codes)
                 } else if let Some(pad) = KEYPAD.iter().find(|p| p.key == key) {
                     Self::Keypad(pad)

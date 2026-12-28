@@ -95,7 +95,8 @@ so the driver runs only on the Pi; its tests run it against the model.
 - `CAP_IRQ_BIND` — the GPU's interrupt, which answers each binning and
   rendering job.
 - `CAP_IPC_ENDPOINT` — the calls to its clocks.
-- `CAP_IPC_BIND_PRIVILEGED` — the GPU channel's endpoint.
+- `CAP_IPC_BIND_PRIVILEGED` — the GPU channel's endpoint, and the one its
+  statistics are told on.
 - `CAP_HW_EMIT` — publishing the GPU's channel as a child of its node.
 - `CAP_SANDBOX_SPAWN` — its compile workers, each its own binary holding no
   capability.

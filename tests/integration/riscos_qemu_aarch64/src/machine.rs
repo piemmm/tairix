@@ -2,9 +2,9 @@
 //! that drives an Archimedes's chips at a terminal, and run it through
 //! `TAIRiXBridge.app` as the desktop hands a document over. It stops in the
 //! shared session having done nothing, so the bridge moves it to machine mode
-//! unasked: its screen there on the desktop, and the desktop's having taken
-//! the notice of it, pass. A machine's window opening, a refused screen, or a
-//! session ending fails it.
+//! unasked: its screen there on the desktop, and the desktop's notice of it
+//! taken, read and gone from the screen by itself, pass. A machine's window
+//! opening, a refused screen, or a session ending fails it.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
@@ -19,7 +19,7 @@ mod kernel {
 
     use tairix_appload::events::APP_LOADED;
     use tairix_itest_boot_chassis::{Level, Stream, Verdict, Witness};
-    use tairix_itest_desktop_witness::{window_shown, ShownWindows};
+    use tairix_itest_desktop_witness::{notices_left, window_shown, ShownWindows};
     use tairix_log::{Event, EventId};
     use tairix_test_riscos_qemu_aarch64::{
         MACHINE_BOUNDARY, MACHINE_MODE_TOLD, SCREEN_REFUSED, SESSION_ENDED, STATUS_OPENED,
@@ -50,6 +50,8 @@ mod kernel {
         stopped: AtomicBool,
         /// The desktop took the notice.
         told: AtomicBool,
+        /// It has been read, and has left the screen.
+        read: AtomicBool,
     }
 
     impl MovedWitness {
@@ -59,6 +61,7 @@ mod kernel {
                 windows: ShownWindows::new(),
                 stopped: AtomicBool::new(false),
                 told: AtomicBool::new(false),
+                read: AtomicBool::new(false),
             }
         }
 
@@ -72,14 +75,19 @@ mod kernel {
                 EventId(MACHINE_MODE_TOLD) => self.told.store(true, Ordering::Release),
                 _ => {}
             }
+            if notices_left(event) && self.told.load(Ordering::Acquire) {
+                self.read.store(true, Ordering::Release);
+            }
             if let Some(window) = window_shown(event) {
                 if !self.stopped.load(Ordering::Acquire) {
                     return Verdict::Fail(Step::ShownEarly);
                 }
                 self.windows.note(window);
             }
-            if self.windows.count() > 0 && self.told.load(Ordering::Acquire) {
-                return Verdict::Pass("the program is on the desktop in machine mode, told of");
+            if self.windows.count() > 0 && self.read.load(Ordering::Acquire) {
+                return Verdict::Pass(
+                    "the program is on the desktop in machine mode, its notice read and gone",
+                );
             }
             Verdict::Pending
         }

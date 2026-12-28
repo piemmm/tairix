@@ -1243,8 +1243,10 @@ the grants the file manager may have pending to the session are sightings,
 so what it hands over keeps the rest. The context menu of a RISC OS
 application's own folder asks the registry what it keeps for the application
 as the menu opens, the same way, and once it answers holds what the user
-chose for it: *Machine Mode* ▸ *Automatic*, *On* or *Off*, and *Processor* ▸
-*As the Program Declares*, *26-bit* or *32-bit*. Each change asked of the registry
+chose for it: *Machine Mode* ▸ *Automatic*, *On* or *Off*, *Processor* ▸
+*As the Program Declares*, *26-bit* or *32-bit*, and *Colours* ▸ *Automatic*,
+*16*, *256* or *Millions*, the colours it sees RISC OS's desktop in. Each
+change asked of the registry
 (`RememberRiscOsChoices`) names only the choices made in the menu since the
 registry last answered, so one made elsewhere meanwhile — machine mode
 remembered by the emulator — stands, and the rows are restated from the answer.

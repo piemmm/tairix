@@ -1,19 +1,30 @@
 //! The desktop's screen mode (`plans/RISCOS-EMULATOR.md` decision 13): the
-//! TAIRiX desktop's work area at 32 bits a pixel, which TAIRiX sets and no
-//! task changes. `Wimp_SetMode` takes only that mode, and then tells every
-//! task as genuine RISC OS 5.30 was probed telling them of a mode change:
-//! the palette, the desktop font, then the mode.
+//! TAIRiX desktop's work area, which TAIRiX sets and no task changes, at
+//! any depth the desktop is shown at. `Wimp_SetMode` takes only that
+//! mode, the depth it names being the one its caller sees the desktop at
+//! from then on, and then tells every task as genuine RISC OS 5.30 was
+//! probed telling them of a mode change: the palette, the desktop font, then
+//! the mode.
 
 use alloc::vec::Vec;
 
 use tairix_riscos_arm::psr;
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::READ_MODE_VARIABLE;
 use tairix_riscos_kernel::swi::X;
+use tairix_vdu::code::Control;
 use tairix_vdu::mode::var::{LOG2_BPP, X_EIG, X_WIND_LIMIT, Y_EIG, Y_WIND_LIMIT};
 
 use crate::message::{FONT_CHANGED, MODE_CHANGE, PALETTE_CHANGE};
+
+/// Text put at the graphics cursor, as RISC OS 5.30's Wimp was probed leaving
+/// a task's drivers once it first polls, sets the desktop's mode or closes its
+/// command window, and in each rectangle it draws and after the last.
+pub(crate) const TEXT_AT_GRAPHICS: &[u8] = &[Control::TextAtGraphics as u8];
+/// That, with both windows the whole screen.
+pub(crate) const WHOLE_SCREEN: &[u8] =
+    &[Control::DefaultWindows as u8, Control::TextAtGraphics as u8];
 
 /// The mode variables that make a mode the desktop's: its eigen factors,
 /// its depth, and its last column and row.
@@ -30,47 +41,78 @@ pub(crate) fn set_mode(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         let task = tasks.handle_of(context)?;
         tasks.task(task)?.screen
     })?;
-    let suits = shape(os, regs.r[0])? == Some(desktop_shape(&os.desktop_screen()))
-        || match seen {
-            Some(screen) => selects(os, regs.r[0], &screen)?,
-            None => false,
-        };
-    if !suits {
+    let named = shape(os, regs.r[0])?;
+    let now = os.desktop_screen();
+    let depth = depth_where(|depth| named == Some(desktop_shape(&now, depth)));
+    let depth = match (depth, seen) {
+        (None, Some(screen)) => selected(os, regs.r[0], &screen)?,
+        (depth, _) => depth,
+    };
+    let Some(depth) = depth else {
         return Err(os.own_error(crate::own, crate::messages::UNSUITABLE_MODE, &[]));
-    }
-    os.show_desktop()?;
+    };
+    set_depth(os, depth)
+}
+
+/// The caller shown the desktop at `depth`, and every task told as of a mode
+/// change.
+fn set_depth(os: &mut Os<'_>, depth: Depth) -> Result<(), Fail> {
+    os.set_desktop_depth(depth)?;
+    show(os)?;
+    os.write_text(TEXT_AT_GRAPHICS)?;
     changed(os)
 }
 
-/// Whether `mode` is a selector of the desktop `screen`'s pixels: read from
-/// its words, the drivers having no mode for a desktop since changed.
-fn selects(os: &mut Os<'_>, mode: u32, screen: &DesktopScreen) -> Result<bool, Fail> {
+/// The caller, a task beginning to poll, shown the desktop in as many colours
+/// as it has had to show since it last did, as its user would have changed
+/// the mode for it: software given sixteen by its age may be made to paint in
+/// 256. It goes on in what it sees where there is no memory for more.
+pub(crate) fn deepen(os: &mut Os<'_>) -> Result<(), Fail> {
+    let Some(depth) = os.take_wanted_depth() else {
+        return Ok(());
+    };
+    match set_depth(os, depth) {
+        Err(Fail::Error(_)) => Ok(()),
+        set => set,
+    }
+}
+
+/// The depth of the desktop's that `suits`, if any does.
+fn depth_where(suits: impl Fn(Depth) -> bool) -> Option<Depth> {
+    Depth::ALL.into_iter().find(|&depth| suits(depth))
+}
+
+/// The depth `mode` shows the desktop `screen` at, where it is a selector of
+/// its pixels: read from its words, the drivers having no mode for a desktop
+/// since changed.
+fn selected(os: &mut Os<'_>, mode: u32, screen: &DesktopScreen) -> Result<Option<Depth>, Fail> {
     /// A selector's first word, its flags' format bits those of the one
     /// format there is.
     const SELECTOR: u32 = 1;
     if mode < 0x100 || !mode.is_multiple_of(4) {
-        return Ok(false);
+        return Ok(None);
     }
     let mut words = [0; 4];
     os.read_words(mode, &mut words)?;
-    Ok(words
-        == [
-            SELECTOR,
-            screen.width,
-            screen.height,
-            DesktopScreen::LOG2_BPP,
-        ])
+    let selector = |depth: Depth| [SELECTOR, screen.width, screen.height, depth.log2_bpp()];
+    Ok(depth_where(|depth| words == selector(depth)))
 }
 
-/// [`SHAPE`] of the desktop's mode.
-const fn desktop_shape(screen: &DesktopScreen) -> [u32; 5] {
+/// [`SHAPE`] of the desktop's mode at `depth`.
+const fn desktop_shape(screen: &DesktopScreen, depth: Depth) -> [u32; 5] {
     [
         screen.eig,
         screen.eig,
-        DesktopScreen::LOG2_BPP,
+        depth.log2_bpp(),
         screen.width.saturating_sub(1),
         screen.height.saturating_sub(1),
     ]
+}
+
+/// The current context's screen made the desktop's, the pointer on it.
+pub(crate) fn show(os: &mut Os<'_>) -> Result<(), Fail> {
+    os.show_desktop()?;
+    crate::pointer::on_desktop(os)
 }
 
 /// What of mode `mode` the desktop's must match; a mode with no such
@@ -119,7 +161,8 @@ pub(crate) fn follow_desktop_screen(os: &mut Os<'_>, task: u32) -> Result<(), Fa
         Some(was)
     })?;
     if shown.is_some_and(|was| was != now) {
-        os.show_desktop()?;
+        show(os)?;
+        os.write_text(TEXT_AT_GRAPHICS)?;
     }
     Ok(())
 }
@@ -133,7 +176,14 @@ pub(crate) fn changed(os: &mut Os<'_>) -> Result<(), Fail> {
         (FONT_CHANGED, &font[..]),
         (MODE_CHANGE, &[][..]),
     ];
-    if !crate::with_tasks(os, |tasks| tasks.notify(&notices, 0))? {
+    let told = crate::with_tasks(os, |tasks| {
+        let told = tasks.notify(&notices, 0);
+        if told {
+            tasks.poll_afresh();
+        }
+        told
+    })?;
+    if !told {
         return Err(os.no_memory());
     }
     crate::redraw::all(os)

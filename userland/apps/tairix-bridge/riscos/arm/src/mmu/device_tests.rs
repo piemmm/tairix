@@ -221,6 +221,65 @@ fn a_guard_refuses_the_accesses_it_concerns_and_no_others() {
     assert_eq!(mmu.read(0x18, Width::Word, true), Ok(9), "the guard gone");
 }
 
+/// What is held back is refused from then on, though the TLB had granted it,
+/// and nothing else is made to be looked up again; given back, it is as it
+/// was.
+#[test]
+fn a_range_held_back_is_refused_until_it_is_let_go() {
+    const HELD: u32 = 0x4000_0000;
+    const BESIDE: u32 = HELD + PAGE_SIZE;
+    let mut mmu = Mmu::new(4).unwrap();
+    for address in [HELD, BESIDE] {
+        let frame = mmu.allocate(FrameKind::Memory).unwrap();
+        mmu.map(Table::Global, address, frame, RW).unwrap();
+        mmu.write(address + 8, Width::Word, address, true).unwrap();
+    }
+    let cached = |mmu: &Mmu, address: u32| {
+        let page = address >> PAGE_BITS;
+        mmu.tlb[page as usize % TLB_ENTRIES].page == page
+    };
+    mmu.hold_back(Some(Watch {
+        start: HELD,
+        length: PAGE_SIZE,
+        watching: Watching::Accesses,
+    }));
+    assert!(!cached(&mmu, HELD) && cached(&mmu, BESIDE));
+    for privileged in [true, false] {
+        for _ in 0..2 {
+            let refused = Err(Abort::Unmodelled);
+            assert_eq!(mmu.read(HELD + 8, Width::Word, privileged), refused);
+            let written = mmu.write(BESIDE - 1, Width::Byte, 1, privileged);
+            assert_eq!(written, Err(Abort::Unmodelled));
+        }
+        assert_eq!(mmu.read(BESIDE + 8, Width::Word, privileged), Ok(BESIDE));
+    }
+    assert!(mmu.fetch(HELD, true).is_ok(), "fetches pass");
+    assert_eq!(
+        mmu.read(HELD + 8, Width::Word, true),
+        Err(Abort::Unmodelled),
+        "though a fetch had the page looked up"
+    );
+    // A guard elsewhere is another's, each to come and go by itself.
+    mmu.set_guards(vec![Watch {
+        start: BESIDE,
+        length: 4,
+        watching: Watching::Writes,
+    }]);
+    assert_eq!(
+        mmu.read(HELD + 8, Width::Word, true),
+        Err(Abort::Unmodelled)
+    );
+    mmu.hold_back(None);
+    assert_eq!(mmu.read(HELD + 8, Width::Word, true), Ok(HELD));
+    mmu.write(HELD + 8, Width::Word, 7, false).unwrap();
+    assert_eq!(mmu.read(HELD + 8, Width::Word, false), Ok(7));
+    assert_eq!(
+        mmu.write(BESIDE, Width::Word, 1, true),
+        Err(Abort::Unmodelled),
+        "the guard still"
+    );
+}
+
 #[test]
 fn the_physical_window_reaches_frames_in_use_by_number_and_privilege() {
     let mut mmu = Mmu::new(16).unwrap();

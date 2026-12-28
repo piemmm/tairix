@@ -381,7 +381,7 @@ module's own rustdoc:
   those against whatever palette the display holds, so a file decoded away
   from a display has none to resolve against; the decoder shows the desktop's
   own colours (`desktop_palette`), never a PC palette: two colours are Wimp
-  colours 0 and 7, four are 0, 2, 4 and 7, and sixteen are the sixteen Wimp
+  colours 0 and 7, four are 0, 2, 5 and 7, and sixteen are the sixteen Wimp
   colours. At eight bits that is not a table at all but the arrangement the
   Programmer's Reference Manual gives for a screen-memory byte — four bits per
   channel with the low two shared as the tint — so an 8bpp sprite needs no

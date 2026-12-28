@@ -1,12 +1,13 @@
 //! IOC as tier 1 reads it: IRQ A's status and the control register's pins,
 //! by the interrupts the session's guest has yet to take and by the frame
-//! clock, with no printer, keyboard or drive at its lines; and what a
-//! program finds where the machine fits nothing on IOC's banks.
+//! clock, with no printer, keyboard or drive at its lines; timer 1; and what
+//! a program finds where the machine fits nothing on IOC's banks.
 //!
 //! Vertical flyback has no cycle to be timed in, so it lasts a stated span
 //! of the program's own work after each frame, [`FLYBACK`].
 
 use crate::boundary::{Kind, Register, Tier};
+use crate::timer::Timer;
 
 /// A read nothing answers: every line of the bus high, as the PRM has bit 1
 /// pulled for software looking for an expansion card.
@@ -42,9 +43,23 @@ const FLYBACK: u64 = 1 << 14;
 /// branch.
 const POLL: u64 = 3;
 
+/// `byte` on the lines IOC drives, the rest as nothing drives them.
+const fn driven(byte: u32) -> u32 {
+    UNDRIVEN & !DRIVEN | byte
+}
+
+/// The bus as a read of `register`, one of `timer`'s, finds it.
+pub(crate) fn timer_read(timer: &Timer, register: Register) -> u32 {
+    timer
+        .read(register)
+        .map_or(UNDRIVEN, |byte| driven(byte.into()))
+}
+
 /// IOC, and the banks nothing is fitted to.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Ioc {
+    /// Timer 1.
+    pub(crate) timer: Timer,
     /// The clock's interrupt waits for the guest to take it.
     tick: bool,
     /// And the vertical sync's.
@@ -56,6 +71,16 @@ pub(crate) struct Ioc {
 }
 
 impl Ioc {
+    pub(crate) const fn new() -> Self {
+        Self {
+            timer: Timer::new(),
+            tick: false,
+            sync: false,
+            work: 0,
+            flyback_ends: 0,
+        }
+    }
+
     /// A vertical sync, the session having done `work`: the flyback begins.
     pub(crate) const fn frame(&mut self, work: u64) {
         self.flyback_ends = work.saturating_add(FLYBACK);
@@ -75,12 +100,14 @@ impl Ioc {
         if register.tier(false) != Some(Tier::One) {
             return None;
         }
-        let driven = match register.kind() {
-            Kind::IocControl => self.pins(),
-            Kind::IocStatus => self.status(),
-            _ => return Some(UNDRIVEN),
-        };
-        Some(UNDRIVEN & !DRIVEN | driven)
+        if Timer::owns(register) {
+            return Some(timer_read(&self.timer, register));
+        }
+        Some(match register.kind() {
+            Kind::IocControl => driven(self.pins()),
+            Kind::IocStatus => driven(self.status()),
+            _ => UNDRIVEN,
+        })
     }
 
     const fn status(&self) -> u32 {
@@ -123,7 +150,7 @@ mod tests {
 
     #[test]
     fn irq_a_s_status_is_what_the_guest_has_yet_to_take() {
-        let mut ioc = Ioc::default();
+        let mut ioc = Ioc::new();
         for (tick, sync, expected) in [
             (false, false, 0xFFFF_FFC0),
             (true, false, 0xFFFF_FFE0),
@@ -137,7 +164,7 @@ mod tests {
 
     #[test]
     fn the_flyback_pin_is_high_for_a_while_after_a_frame() {
-        let mut ioc = Ioc::default();
+        let mut ioc = Ioc::new();
         ioc.follow(1000, false, false);
         assert_eq!(control(&mut ioc), 0xFFFF_FF5F, "low, every line at rest");
         ioc.frame(1000);
@@ -150,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_program_polling_for_the_end_of_the_flyback_meets_it_within_its_run() {
-        let mut ioc = Ioc::default();
+        let mut ioc = Ioc::new();
         ioc.frame(0);
         let polls = (0..FLYBACK)
             .take_while(|_| control(&mut ioc) & pin::FLYBACK != 0)
@@ -160,7 +187,7 @@ mod tests {
 
     #[test]
     fn a_register_tier_1_models_no_read_of_is_not_answered() {
-        let mut ioc = Ioc::default();
+        let mut ioc = Ioc::new();
         for (kind, number) in [
             (Kind::IocStatus, 1),
             (Kind::IocRequest, 0),

@@ -799,16 +799,12 @@ fn wimp_palette_sets_the_colours_of_a_file_of_twenty_vdu_19s() {
         assert_eq!(palette(&mut s), before, "{file} changed nothing");
     }
     cli(&mut s, "WimpPalette HostFS:$.Pal").expect("set");
-    let colour = |n: u32| (255 - n * 9) << 24 | (n * 7 + 1) << 16 | (n * 12) << 8;
+    let kept = |n: u32| ((255 - n * 9) << 24 | (n * 7 + 1) << 16 | (n * 12) << 8) & 0xF0F0_F000;
     let after = palette(&mut s);
-    assert_eq!(
-        after[2],
-        colour(2) & 0xF0F0_F000,
-        "the Wimp's colours kept to four bits a gun"
-    );
+    assert_eq!(after[2], kept(2), "kept to four bits a gun");
     assert_eq!(
         after[16..],
-        [colour(16), colour(17), colour(18), colour(19)],
+        [16, 17, 18, 19].map(kept),
         "the border's and the pointer's too"
     );
     cli(&mut s, "WimpPalette HostFS:$.Plain").expect("taken as RISC OS 5.30 takes it");

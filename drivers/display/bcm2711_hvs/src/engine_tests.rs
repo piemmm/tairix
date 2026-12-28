@@ -5,6 +5,7 @@
 use std::vec;
 use std::vec::Vec;
 
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{
     AccelLayer, AcceleratedDisplay, AllocatedBuffer, BufferId, DamageRect, Display, DisplayFormat,
     DisplayMode, DisplayPower, HardwareCursor, Presented, RefreshRate, Scan, Timing,
@@ -672,6 +673,23 @@ fn the_engines_busy_time_is_its_planes_share_of_the_core_held_over_time() {
         "two whole layers take twice the one's share"
     );
     assert!(stacked > console && stacked < 1_000_000_000);
+}
+
+/// The clock its load is a share of is told as it runs, whatever holds it.
+#[test]
+fn the_engine_tells_the_core_clock_it_composites_from() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    for hz in [500_000_000, 200_000_000] {
+        rig.core.runs_at(hz);
+        assert_eq!(
+            engine.engine_clock(),
+            Some(ClockRate {
+                hz,
+                max_hz: CORE_4KP60
+            })
+        );
+    }
 }
 
 #[test]

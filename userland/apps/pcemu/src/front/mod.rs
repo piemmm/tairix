@@ -40,8 +40,8 @@ use crate::folder;
 use crate::link::debug::{Debug, Seen};
 use crate::link::layout::{Layout, MAX_ADAPTERS, PIXEL};
 use crate::link::{
-    most_kept, typeable, Command, Event, Form, InsertRefusal, Installed, Refusal, Resume, Setup,
-    Text, Unkept, COMPILE_WINDOW, FRONT_INBOUND, FRONT_OUTBOUND, INPUT_WINDOW, KEPT_PIECE,
+    most_kept, typeable, Command, Event, Fill, Form, InsertRefusal, Installed, Refusal, Resume,
+    Setup, Text, Unkept, COMPILE_WINDOW, FRONT_INBOUND, FRONT_OUTBOUND, INPUT_WINDOW, KEPT_PIECE,
     MAX_MEDIA, MAX_RUN, TYPE_WINDOW,
 };
 use crate::ports::game::Sticks;
@@ -434,7 +434,7 @@ pub struct Host<T: SessionTransport, S: Sink> {
     answer: Vec<u8>,
     /// Slots copied out and not yet handed back.
     releases: u32,
-    fill: Option<u32>,
+    fill: Option<Fill>,
     band: Option<PressureBand>,
     /// Credited commands sent, and the count the worker last acknowledged.
     sent: u32,
@@ -725,8 +725,8 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
                 Err(_) => return self.lose("the front-end could not frame a command"),
             }
         }
-        if let Some(frames) = self.fill {
-            match self.send_now(&Command::Fill { frames }) {
+        if let Some(fill) = self.fill {
+            match self.send_now(&Command::Fill(fill)) {
                 Ok(()) => self.fill = None,
                 Err(SessionError::OutboundFull) => return,
                 Err(_) => return self.lose("the front-end could not frame a command"),
@@ -976,9 +976,9 @@ impl<T: SessionTransport, S: Sink> Host<T, S> {
         self.hold_run(Held::Sticks(sticks));
     }
 
-    /// The front-end's sound buffer holds `frames`.
-    pub fn fill(&mut self, frames: u32) {
-        self.fill = Some(frames);
+    /// The front-end's sound buffer stands as `fill` now.
+    pub fn fill(&mut self, fill: Fill) {
+        self.fill = Some(fill);
         self.flush();
     }
 

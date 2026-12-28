@@ -6,6 +6,9 @@
 //!
 //! - [`DRIVERS`]: the drivers, as the kernel reaches them.
 //! - [`MODULES`]: the built-in modules this crate provides.
+//! - [`desktop`]: what the Wimp reaches of a desktop of 256 colours or fewer:
+//!   its pixels exchanged with a window's, and the Wimp's colours its palette
+//!   where it has sixteen.
 //! - [`display`]: what a front end shows of a screen.
 //! - [`render`]: what a module drawing its own shapes and glyphs reaches:
 //!   where output goes, pixels plotted and painted, logical colours set.
@@ -29,6 +32,7 @@ mod colour;
 mod colourtrans;
 mod command;
 pub mod corpus;
+pub mod desktop;
 pub mod display;
 mod font;
 mod frames;

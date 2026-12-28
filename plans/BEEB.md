@@ -1057,9 +1057,11 @@ to the windows, the sessions, the audio streams and the store.
   least two keyboard scans; every key is let go when the window loses the
   focus; two host keys on one machine key let it go with the last. Paste
   types the clipboard's text a key at a time.
-- **Pacing.** While the sound plays the audio ring is kept at the latency the
-  stream was granted: whenever it falls below, the slice that refills it is
-  asked for, so the machine and the device cannot drift; what a slice brings
+- **Pacing.** While the sound plays the audio ring is kept at the stream's
+  target, 43 ms until the machine's slices come late and then as deep as that
+  needs (`plans/SOUND.md` SND27): whenever it falls below, the slice that
+  refills it is asked for, so the machine and the device cannot drift; what a
+  slice brings
   that the ring has no room for waits, counted as queued, and goes first next
   time. Without a stream, or at double speed, a slice is due each 20 ms of
   the clock, a long stall given up rather than raced; at the fastest speed,

@@ -23,6 +23,7 @@ use tairix_riscos_arm::psr::Mode;
 
 use crate::buffers::MouseBuffer;
 use crate::byte::{self, var};
+use crate::clock::Moment;
 use crate::env::{Buffers, Environment};
 use crate::extension::Values;
 use crate::input::{Continuation, Typing};
@@ -267,6 +268,13 @@ impl Contexts {
             })
     }
 
+    /// Whether context `id`, set aside, holds the desktop's screen area.
+    pub(crate) fn holds_desktop_screen(&self, id: ContextId) -> bool {
+        self.parked_at(id).is_ok_and(|index| {
+            matches!(&self.entries[index].place, Place::Parked(kept) if kept.holds_desktop_screen)
+        })
+    }
+
     /// Whether a context set aside holds the desktop's screen area.
     pub(crate) fn desktop_screen_held_parked(&self) -> bool {
         self.entries.iter().any(|entry| match &entry.place {
@@ -489,7 +497,7 @@ impl Os<'_> {
     /// wakes the current context or the clock reaches `until`: the unwind
     /// that leaves it, none where it cannot be performed again. Only another
     /// context's turn ends such a wait, so it is never waited for in place.
-    pub fn wait_for_wake(&mut self, until: Option<u64>) -> Option<Fail> {
+    pub fn wait_for_wake(&mut self, until: Option<Moment>) -> Option<Fail> {
         let current = self.context();
         // A wake given before the wait began was for what the caller has
         // already found.
@@ -500,7 +508,7 @@ impl Os<'_> {
     /// As [`Self::wait_for_wake`], for a SWI whose handler, performed again,
     /// redoes none of the work it has done: the guest code that work called
     /// and the requests it relayed do not bar its waiting.
-    pub fn wait_for_wake_having_done(&mut self, until: Option<u64>) -> Option<Fail> {
+    pub fn wait_for_wake_having_done(&mut self, until: Option<Moment>) -> Option<Fail> {
         self.world.guest_called = false;
         self.world.relays.forget();
         self.wait_for_wake(until)
@@ -546,21 +554,24 @@ impl Os<'_> {
             return Err(ContextError::Busy);
         }
         if let Some(vdu) = self.world.vdu {
-            (vdu.set_aside)(self).map_err(|_| ContextError::Fault)?;
+            (vdu.set_aside)(self);
         }
         let Some(mut kept) = self.world.contexts.take(index) else {
             return Err(ContextError::Unknown);
         };
+        self.set_aside_screen_use();
         match self.exchange(&mut kept) {
             Ok(()) => {
                 let contexts = &mut self.world.contexts;
                 let left = contexts.current;
                 contexts.put(left, Place::Parked(kept));
                 contexts.current = index;
-                self.resumed()
+                self.resumed();
+                Ok(())
             }
             Err(error) => {
                 self.world.contexts.put(index, Place::Parked(kept));
+                self.resume_screen_use();
                 Err(error)
             }
         }
@@ -631,7 +642,8 @@ impl Os<'_> {
                 contexts.current = index;
                 crate::probe::session::forget(self, gone);
                 self.starts_context_ended(gone);
-                self.resumed()
+                self.resumed();
+                Ok(())
             }
             Err(error) => {
                 self.world.contexts.put(index, Place::Parked(kept));
@@ -641,17 +653,19 @@ impl Os<'_> {
     }
 
     /// The context just made current told it is resumed.
-    fn resumed(&mut self) -> Result<(), ContextError> {
-        match self.world.vdu {
-            Some(vdu) => (vdu.resumed)(self).map_err(|_| ContextError::Fault),
-            None => Ok(()),
+    fn resumed(&mut self) {
+        self.resume_screen_use();
+        if let Some(vdu) = self.world.vdu {
+            (vdu.resumed)(self);
         }
     }
 
     /// What the current context has of its own given back, each taken from
     /// it as it goes so that asking again gives back only the rest: the
     /// files its streams hold, its unit, the values other crates hold for
-    /// it, its screen area, its buffers and its slot.
+    /// it, its screen area, its buffers and its slot. Its screen goes
+    /// unannounced: a machine has one screen, which never goes, and a guest
+    /// told of this one's going could stop the context ending.
     fn give_back_own(&mut self) -> Result<(), ContextError> {
         self.close_streams();
         crate::vfpsupport::release_unit(self);
@@ -659,11 +673,10 @@ impl Os<'_> {
         self.world.extensions.exchange_context(&mut values);
         values.end(self);
         if self.world.desktop.screen_held {
-            self.let_go_desktop_screen()
-                .map_err(|_| ContextError::Fault)?;
-        } else if self.memory.area_info(SCREEN).is_ok() {
-            self.remove_kernel_area(SCREEN)
-                .map_err(|_| ContextError::Fault)?;
+            self.let_go_desktop_screen();
+        } else {
+            let own = self.memory.park_area(SCREEN).ok();
+            self.let_go_set_aside(own);
         }
         let buffers = core::mem::replace(&mut self.world.env.buffers, Buffers::NONE);
         buffers.release(self);
@@ -830,7 +843,8 @@ impl Os<'_> {
     }
 
     /// The context's bytes in the guest exchanged for `kept`'s: its zero
-    /// page, the key handler's workspace and the mouse buffer.
+    /// page, and the key handler's workspace and the mouse buffer, which are
+    /// in memory a guest can give up, taking what was there with it.
     fn exchange_guest_bytes(&mut self, kept: &mut Kept) -> Result<(), Fail> {
         let mut at = 0;
         for (offset, length) in ZERO_PAGE {
@@ -842,9 +856,10 @@ impl Os<'_> {
         }
         let key_workspace = self.world.keyboard.workspace;
         if key_workspace != 0 {
-            exchange_bytes(self, key_workspace, &mut kept.key_workspace)?;
+            let _ = exchange_bytes(self, key_workspace, &mut kept.key_workspace);
         }
-        self.exchange_mouse_buffer(&mut kept.mouse_buffer)
+        let _ = self.exchange_mouse_buffer(&mut kept.mouse_buffer);
+        Ok(())
     }
 }
 

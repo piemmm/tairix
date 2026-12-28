@@ -13,11 +13,12 @@ use core::cell::RefCell;
 use tairix_collections::OrderedMap;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_kernel::audio;
+use tairix_riscos_kernel::clock::{Moment, CENTISECOND_NS};
 use tairix_riscos_kernel::desktop::{Asked, DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::memory::Bits;
-use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse, CENTISECOND_NS};
+use tairix_riscos_kernel::os::{BootError, Ending, Host, Pulse};
 use tairix_riscos_kernel::relay::{Relayed, Side};
+use tairix_riscos_kernel::Choices;
 use tairix_sandbox::wire::Writer;
 use tairix_sandbox::worker::WorkerExit;
 use tairix_sandbox::{ProtoError, Waited, WorkerPort};
@@ -29,6 +30,13 @@ use crate::protocol::{
     self, Command, Context, Encoded, Event, MenuAnswered, Said, Stopped, ASKED_MOST, BOOT,
     CONTEXTS_MOST, DEBUG_MOST, DESKTOP, RELAY_MOST, SOUND_FRAME, SOUND_MOST, WAITING_MOST,
 };
+
+/// How long a busy guest runs between words with the front end and looks at
+/// the clock: a tenth of the guest's own tick, so its interrupts, its sound's
+/// buffers among them, are taken when they fall due.
+const WORD_NS: u64 = CENTISECOND_NS / 10;
+/// How long a context's turn lasts before another may have one.
+const TURN_NS: u64 = CENTISECOND_NS;
 
 /// Why the worker stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +83,7 @@ pub(super) enum Kept {
     Launch {
         serial: u32,
         line: Vec<u8>,
-        profile: Option<Bits>,
+        chosen: Choices,
         boots: bool,
     },
     Boot {
@@ -179,6 +187,11 @@ pub(super) struct Port<P> {
     pub(super) speaker_moved: bool,
     sent: u64,
     sounding: bool,
+    /// When the running guest's next word with the front end falls due, and
+    /// when the current context's turn is over, on the port's clock: neither
+    /// before the first turn is begun.
+    word_due: u64,
+    turn_ends: u64,
     pub(super) end: Option<End>,
 }
 
@@ -240,8 +253,24 @@ impl<P: WorkerPort> Port<P> {
             speaker_moved: false,
             sent: 0,
             sounding: false,
+            word_due: u64::MAX,
+            turn_ends: u64::MAX,
             end: None,
         })
+    }
+
+    /// A context's turn begun, the port just heard.
+    pub(super) fn begin_turn(&mut self) {
+        let now = self.link.now();
+        self.word_due = now.saturating_add(WORD_NS);
+        self.turn_ends = now.saturating_add(TURN_NS);
+    }
+
+    /// The word a running guest was due had: whether its turn is over.
+    fn had_word(&mut self) -> bool {
+        let now = self.link.now();
+        self.word_due = now.saturating_add(WORD_NS);
+        now >= self.turn_ends
     }
 
     /// The speaker, and the frames it still wants: its latency less what it
@@ -337,15 +366,14 @@ impl<P: WorkerPort> Port<P> {
         }
     }
 
-    /// The guest's monotonic clock: centiseconds since the session began.
-    pub(super) fn monotonic(&self) -> u64 {
-        self.link.now().saturating_sub(self.origin) / CENTISECOND_NS
+    /// The session's clock, which began as the session did.
+    pub(super) fn monotonic(&self) -> Moment {
+        Moment::from_nanos(self.link.now().saturating_sub(self.origin))
     }
 
-    /// The port's clock at monotonic centisecond `at`.
-    pub(super) const fn instant(&self, at: u64) -> u64 {
-        self.origin
-            .saturating_add(at.saturating_mul(CENTISECOND_NS))
+    /// The port's clock at `at` of the session's.
+    pub(super) const fn instant(&self, at: Moment) -> u64 {
+        self.origin.saturating_add(at.nanos())
     }
 
     /// The session ends, for `why`, unless it has already.
@@ -758,13 +786,13 @@ impl Taken {
             Command::Launch {
                 serial,
                 line,
-                profile,
+                chosen,
                 boots,
             } => match owned(line) {
                 Some(line) => Self::Kept(Kept::Launch {
                     serial,
                     line,
-                    profile,
+                    chosen,
                     boots,
                 }),
                 None => Self::Unheld { serial },
@@ -783,13 +811,13 @@ impl Taken {
 pub(super) struct WorkerHost<P>(pub(super) Rc<RefCell<Port<P>>>);
 
 impl<P: WorkerPort> Host for WorkerHost<P> {
-    fn monotonic(&mut self) -> u64 {
+    fn monotonic(&mut self) -> Moment {
         self.0.borrow().monotonic()
     }
 
     fn real_time(&mut self) -> u64 {
         let port = self.0.borrow();
-        port.real_time.saturating_add(port.monotonic())
+        port.real_time.saturating_add(port.monotonic().tick())
     }
 
     fn pulse(&mut self) -> Pulse {
@@ -799,12 +827,19 @@ impl<P: WorkerPort> Host for WorkerHost<P> {
         port.hold_while_held();
         if port.end.is_some() {
             Pulse::Stop
+        } else if port.had_word() {
+            Pulse::Turn
         } else {
             Pulse::Continue
         }
     }
 
-    fn wait(&mut self, until: Option<u64>, _: Ending) -> Pulse {
+    fn wants_word(&mut self) -> bool {
+        let port = self.0.borrow();
+        port.link.now() >= port.word_due
+    }
+
+    fn wait(&mut self, until: Option<Moment>, _: Ending) -> Pulse {
         let mut port = self.0.borrow_mut();
         port.flush();
         let deadline = until.map(|at| port.instant(at));

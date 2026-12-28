@@ -22,7 +22,7 @@ use tairix_riscos_app::guestbar::{self, GuestBar};
 use tairix_riscos_app::guestmenu::{
     Anchoring, Clicked, Desk, GuestMenu, Refused as MenuRefused, Unfollowed,
 };
-use tairix_riscos_app::input::{wimp_code, ButtonOrder, ESCAPE};
+use tairix_riscos_app::input::{self, wimp_code, ButtonOrder, ESCAPE};
 use tairix_riscos_app::kept::SessionId;
 use tairix_riscos_app::launches::{task_line, Again, Asks, Launches, BOOT_LINE};
 use tairix_riscos_app::memory::Plan;
@@ -87,7 +87,7 @@ struct Following<'a> {
 impl Asks for Following<'_> {
     fn launch(&mut self, line: &Line) -> Option<u32> {
         self.host
-            .launch(&line.text, line.profile, line.boots.is_some())
+            .launch(&line.text, line.chosen, line.boots.is_some())
     }
 
     fn note(&mut self, note: String) {
@@ -573,6 +573,8 @@ pub struct Session {
     screens: OrderedMap<Context, ScreenWindow>,
     /// The Wimp's windows shown, by their handles.
     windows: OrderedMap<u32, WimpWindow>,
+    /// The keys held at them, as its desktop was told.
+    desktop_keys: input::Held,
     /// Its panes as they are settled.
     panes: Panes,
     /// When a held step of a nested window's bars repeats next.
@@ -741,6 +743,7 @@ impl Session {
             members,
             screens: OrderedMap::new(),
             windows: OrderedMap::new(),
+            desktop_keys: input::Held::default(),
             panes: Panes {
                 unplaced: OrderedMap::new(),
                 owed: false,
@@ -1215,6 +1218,9 @@ impl Session {
                         }
                         Event::Silent => {
                             self.pacing.fell_silent();
+                            if let Some(playback) = self.speaker.as_mut() {
+                                playback.rest();
+                            }
                             self.tell_speaker();
                             continue;
                         }
@@ -2096,6 +2102,11 @@ impl Session {
             .find(|(_, window)| window.id() == window_id);
         if let Some((&handle, window)) = found {
             let mut host = running(&mut self.stage);
+            self.desktop_keys.follow(event, &mut |input| {
+                if let Some(host) = host.as_mut() {
+                    host.input(DESKTOP, input);
+                }
+            });
             let left = match *event {
                 WindowEvent::Focus { focused, .. } => !focused,
                 WindowEvent::Key { ref key, .. } => wimp_code(key) == Some(ESCAPE),

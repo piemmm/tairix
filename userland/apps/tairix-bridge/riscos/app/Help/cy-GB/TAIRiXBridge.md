@@ -37,6 +37,12 @@ dangos rhywbeth, wedi newid ffeil neu wedi ymuno â bwrdd gwaith RISC OS, mae'n
 gofyn yn gyntaf. Cofir y dewis. I'w newid, agorwch ddewislen ffolder y gêm a
 dewiswch Awtomatig, Ymlaen neu I ffwrdd o dan Modd Peiriant.
 
+Mae rhaglenni o'r cyfnod cyn RISC OS 3.5, a ddaeth allan yn Ebrill 1994, yn
+gweld bwrdd gwaith RISC OS mewn 16 lliw, fel yr oeddent bryd hynny, a rhai
+diweddarach ym mhob lliw; mae un sydd â rhagor o liwiau i'w dangos yn eu cael.
+I ddewis drosoch eich hun, agorwch ddewislen ffolder y rhaglen a dewiswch
+Awtomatig, 16, 256 neu Miliynau o dan Lliwiau.
+
 Mae ffenestr sesiwn yn rhestru ei thasgau, pob un gyda'i chof ac a yw wedi'i
 seibio neu'n brysur, a'r hyn y mae ardaloedd a rennir y sesiwn yn ei ddal. Mae Rhedeg yn
 dewis ffeil i'w rhedeg; mae ffeil a ollyngir ar y ffenestr, neu a agorir gyda
@@ -45,12 +51,12 @@ dal neu'n ei gorffen.
 
 Mae sgrin pob rhaglen yn ffenestr ei hun, a'i llun wedi'i raddio i'r ffenestr
 yng nghyfrannau ei modd. Mae'r botwm Sgrin yn agor dewislen y ffenestr: Sgrin
-Lawn, graddio Miniog neu Llyfn, Seibio, ac Ailosod, sy'n gorffen y rhaglen ac
-yn ei rhedeg eto yn yr un ffenestr. Mae'r sgrin yn cymryd y bysellfwrdd cyfan,
-pob bysell gyda'r rhif y mae RISC OS yn ei roi iddi. Select, Menu ac Adjust yw'r
-botymau cynradd, eilaidd a chanol. Unwaith y bydd rhaglen yn symud y llygoden
-ei hun, mae clic yn dal y llygoden iddi, ac mae un tap ar y fysell Meta yn ei
-rhyddhau.
+Lawn, graddio Miniog neu Llyfn, Seibio, Ailosod, sy'n gorffen y rhaglen ac yn
+ei rhedeg eto yn yr un ffenestr, a Dadfygiwr, sy'n agor dadfygiwr ar gyfer ei
+pheiriant. Mae'r sgrin yn cymryd y bysellfwrdd cyfan, pob bysell gyda'r rhif y
+mae RISC OS yn ei roi iddi. Select, Menu ac Adjust yw'r botymau cynradd,
+eilaidd a chanol. Unwaith y bydd rhaglen yn symud y llygoden ei hun, mae clic
+yn dal y llygoden iddi, ac mae un tap ar y fysell Meta yn ei rhyddhau.
 
 Mae cau pob ffenestr yn gadael TAIRiX Bridge ar y bar eiconau: mae clic arno
 yn ailagor ffenestr peiriant, ac mae Gadael yn ei ddewislen yn dod

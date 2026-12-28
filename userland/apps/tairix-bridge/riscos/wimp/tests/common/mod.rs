@@ -8,7 +8,9 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
-use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup, SLOT_BYTES};
+use tairix_riscos_filing::session::{
+    application_slot, command, modules_with, session, Session, Setup, SLOT_BYTES,
+};
 use tairix_riscos_kernel::desktop::error_box::ErrorBox;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Os, Outcome, Regs, Unwind};
@@ -253,6 +255,13 @@ pub fn poll(s: &mut Session, mask: u32) -> Result<(u32, [u32; 8]), u32> {
     Ok((regs.r[0], block(s)))
 }
 
+/// Another program's context made current and shown the desktop.
+pub fn launched(s: &mut Session) {
+    s.kernel.os().launch_context().expect("another context");
+    application_slot(&mut s.kernel, SLOT_BYTES);
+    s.kernel.os().show_desktop().expect("shown");
+}
+
 /// The reasons and first words of everything a poll with `mask` gives before
 /// it would have to wait.
 pub fn drained_with(s: &mut Session, mask: u32) -> Vec<(u32, [u32; 8])> {
@@ -299,10 +308,13 @@ pub fn surface(s: &mut Session) -> (u32, u32, u32) {
 /// The pixel at `x` across and `y` down the only window's surface, &BBGGRR.
 pub fn pixel(s: &mut Session, x: u32, y: u32) -> u32 {
     let (base, width, _) = surface(s);
-    s.kernel
+    let pixel = s
+        .kernel
         .os()
         .read_word(base + 16 + 44 + 4 * (y * width + x))
-        .expect("a pixel")
+        .expect("a pixel");
+    // Above its colour lies the number a paletted desktop knows it by.
+    pixel & 0xFF_FFFF
 }
 
 /// A user sprite area of sprites with no palette, the Wimp plotting them.

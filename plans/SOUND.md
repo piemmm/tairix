@@ -69,13 +69,14 @@ seek slider.
 | SND24 | The user-layer QEMU vertical: a desktop session at the seat with a sound card, its user's choice of a file planted in its store, a layered cue provoked, and the host's capture held to that file's own samples | planned |
 | SND25 | The volume's feedback: `SoundEvent::VolumeFeedback` and its synthesised `volume` asset, heard at the default output's own level under a switch of its own, cued by Settings and the icon bar's panel once a settled change is listed applied | done |
 | SND26 | `lib/sound`: the Opus encoder — CELT-only packets of one fullband 20 ms frame at a constant bitrate, coded by the decoder's own model — and `encode` split into `encode-flac` and `encode-opus` | done |
+| SND27 | `lib/audio::live::Playback`: the queue of a program making its sound as it goes kept as short as the program has shown it can, deepened when it writes late and given back when it no longer needs it | done |
 
 The ledger is worked in dependency order: an item is complete before anything
 that depends on it begins, and each carries its own tests and documentation.
 Every item through SND19 depends on the one before it. SND20–SND23 depend on
 SND9's sandboxed decode seam and on SND12's FLAC codec, which is the shipped
 sound set's format, and on nothing later. SND24 depends on SND23, SND25 on
-SND15 and SND22, and SND26 on SND18.
+SND15 and SND22, SND26 on SND18, and SND27 on SND4.
 
 **What SND4 guarantees.** The vertical passes on all three Tier-1 QEMU
 targets: boot, discovery, signed-bundle autoload of the driver into its own
@@ -404,6 +405,17 @@ plays in time with its input; every bound is refused without changing the
 encoder; and a frame refused as an overrun, which only an encoder defect
 makes, is undone, the packets after it a fresh encoder's. The FLAC encoder's
 feature is `encode-flac`.
+
+**What SND27 guarantees.** The three emulators' streams start at 43 ms of
+latency and stay there while their programs keep up. A program held up is
+heard to be once: the queue then holds as much as that lateness drained of it
+and 21 ms over, up to 171 ms at 48 kHz, and gives an eighth of what ten
+seconds did not need back at a time. The measure is the client's own, what
+its queue was drained of before it was refilled, so the device's period stays
+the service's business (invariant 3). `cushion`'s tests hold it against a
+simulated device: no gap and no added latency for a prompt program at any
+period, one gap for a lateness that recurs, no growth for a program that
+cannot keep up, and a dry clock-paced queue filled with silence once.
 
 **Why the two capabilities sit in SND4 rather than beside the ABI.** A
 capability is added with the subsystem that enforces it, never ahead of it: it

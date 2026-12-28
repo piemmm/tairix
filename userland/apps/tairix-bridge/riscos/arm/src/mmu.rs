@@ -30,7 +30,8 @@
 //!   not model, whatever the tables say: such an access is
 //!   [`Abort::Unmodelled`]. Their pages' TLB entries withhold those rights,
 //!   so every such access to a guarded page takes the slow path, inside the
-//!   guard or not.
+//!   guard or not. One more range is **held back** as a guard's is, by whoever
+//!   runs the guest, to be asked before it is reached.
 //! - **The physical window** reaches the frames by number at one place in the
 //!   global space, repeating through its span, as a machine's physically
 //!   mapped RAM does. A frame not in use there is not modelled, and a host
@@ -944,6 +945,7 @@ pub struct Mmu {
     debug: Option<DebugWatches>,
     hardware: Option<Hardware>,
     guards: Vec<bus::Watch>,
+    held_back: Option<bus::Watch>,
     physical: Option<Physical>,
 }
 
@@ -994,6 +996,7 @@ impl Mmu {
             debug: None,
             hardware: None,
             guards: Vec::new(),
+            held_back: None,
             physical: None,
         })
     }
@@ -1022,6 +1025,29 @@ impl Mmu {
             self.guards = guards;
             self.tlb.fill(VACANT);
         }
+    }
+
+    /// Holds back `range`, of the addresses past every space's, or nothing:
+    /// an access it concerns is not modelled, as a guard's is not.
+    pub fn hold_back(&mut self, range: Option<bus::Watch>) {
+        if range == self.held_back {
+            return;
+        }
+        self.held_back = range;
+        // An entry made while it was withheld is made again as it is missed,
+        // so only what the new range takes away has to go.
+        if let Some(range) = range {
+            for entry in self.tlb.iter_mut() {
+                if entry.tag == 0 && range.overlaps(entry.page << PAGE_BITS, PAGE_SIZE) {
+                    *entry = VACANT;
+                }
+            }
+        }
+    }
+
+    /// Every range whose accesses are not modelled.
+    fn refused(&self) -> impl Iterator<Item = &bus::Watch> {
+        self.guards.iter().chain(&self.held_back)
     }
 
     /// Shows the frames through `physical`, or none: refused where the
@@ -1609,6 +1635,12 @@ impl Mmu {
         settle(&mut store.frames, &mut store.watches, frame);
     }
 
+    /// Whether `watcher` has a report pending.
+    #[must_use]
+    pub fn written(&self, watcher: Watcher) -> bool {
+        self.store.pending[watcher.0].next_one(0).is_some()
+    }
+
     /// Hands `watcher` each frame it has a report pending for, with the
     /// granules stored into, and watches them again.
     pub fn take_written(&mut self, watcher: Watcher, mut each: impl FnMut(Frame, u16)) {
@@ -1678,7 +1710,7 @@ impl Mmu {
             write,
         });
         if let Some(access) = access {
-            if self.guards.iter().any(|guard| guard.trips(access)) {
+            if self.refused().any(|guard| guard.trips(access)) {
                 return Err(Miss::Abort(Abort::Unmodelled));
             }
         }
@@ -1717,8 +1749,7 @@ impl Mmu {
     /// on it could see used, and those a guard on it concerns.
     fn withheld(&self, page: u32) -> u8 {
         let watched = self.debug.as_ref().map_or(0, |debug| debug.withheld(page));
-        self.guards
-            .iter()
+        self.refused()
             .filter(|guard| guard.overlaps(page << PAGE_BITS, PAGE_SIZE))
             .fold(watched, |withheld, guard| {
                 withheld

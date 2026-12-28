@@ -123,7 +123,7 @@ const fn most(bits: u32) -> u32 {
 /// A value of `bits` bits, four to eight, widened to eight by repeating its
 /// top bits below it.
 #[inline(always)]
-pub(crate) const fn replicated(value: u32, bits: u32) -> u32 {
+const fn replicated(value: u32, bits: u32) -> u32 {
     (value << (8 - bits)) | (value >> (2 * bits - 8))
 }
 

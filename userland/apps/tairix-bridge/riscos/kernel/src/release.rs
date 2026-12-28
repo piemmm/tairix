@@ -104,6 +104,9 @@ pub const ROM_STAMP: u64 = 0x5B_56B1_7646;
 pub const BUILD_DATE: &[u8] = b"Wed,24 Apr 2024.16:29:06";
 /// That time's day as a message gives it: `24 Apr 2024`.
 pub const BUILT_ON: &[u8] = BUILD_DATE.split_at(4).1.split_at(11).0;
+/// The five-byte time RISC OS 3.5 came out, with the Risc PC on 15 April
+/// 1994: the first RISC OS to show more than 256 colours at once.
+pub const DEEP_COLOUR: u64 = 0x45_4682_2E00;
 
 #[cfg(test)]
 mod tests {
@@ -129,11 +132,13 @@ mod tests {
 
     #[test]
     fn the_dates_are_the_rom_stamp_s() {
-        let days = tairix_abi::time::days_from_civil(2024, 4, 24)
-            .and_then(|days| u64::try_from(days).ok())
-            .expect("a day after 1970");
-        let midnight = crate::os::UNIX_EPOCH + days * crate::clock::CENTISECONDS_PER_DAY;
-        let into_day = ROM_STAMP - midnight;
+        let midnight = |year, month, day| {
+            let days = tairix_abi::time::days_from_civil(year, month, day)
+                .and_then(|days| u64::try_from(days).ok())
+                .expect("a day after 1970");
+            crate::os::UNIX_EPOCH + days * crate::clock::CENTISECONDS_PER_DAY
+        };
+        let into_day = ROM_STAMP - midnight(2024, 4, 24);
         assert!(
             into_day < crate::clock::CENTISECONDS_PER_DAY,
             "the stamp's own day"
@@ -142,6 +147,7 @@ mod tests {
         let time = [seconds / 3600, seconds / 60 % 60, seconds % 60];
         assert_eq!(time, [16, 29, 6]);
         assert_eq!(BUILT_ON, b"24 Apr 2024", "the day the build date names");
+        assert_eq!(DEEP_COLOUR, midnight(1994, 4, 15));
         assert_eq!(&BUILD_DATE[16..], b"16:29:06");
     }
 }

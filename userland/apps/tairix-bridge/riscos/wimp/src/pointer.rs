@@ -134,6 +134,15 @@ fn on(os: &mut Os<'_>) -> Result<(), Fail> {
     shaped(os, ARROW.as_bytes(), (0, 0))
 }
 
+/// The pointer on, in the arrow and its colours, on a desktop just shown, as
+/// RISC OS's has it: as it was where the pools hold no arrow.
+pub(crate) fn on_desktop(os: &mut Os<'_>) -> Result<(), Fail> {
+    match on(os) {
+        Ok(()) | Err(Fail::Error(_)) => Ok(()),
+        Err(unwind) => Err(unwind),
+    }
+}
+
 /// The pools' sprite `name` set into shape 1 with its pixel `active` the
 /// active point, as `*Pointer` sets the arrow, and selected.
 fn shaped(os: &mut Os<'_>, name: &[u8], (x, y): (u32, u32)) -> Result<(), Fail> {
@@ -160,14 +169,13 @@ pub(crate) fn follow(os: &mut Os<'_>, over: Option<(u32, u32)>) -> Result<(), Fa
         None => None,
     };
     let was_shaped = crate::with(os, |wimp| wimp.input.set_shaped(asked.is_some()))?;
-    let set = match asked {
-        Some(shape) => shaped(os, &shape.sprite, shape.active),
-        None if was_shaped => on(os),
+    match asked {
+        Some(shape) => match shaped(os, &shape.sprite, shape.active) {
+            Ok(()) | Err(Fail::Error(_)) => Ok(()),
+            Err(unwind) => Err(unwind),
+        },
+        None if was_shaped => on_desktop(os),
         None => Ok(()),
-    };
-    match set {
-        Ok(()) | Err(Fail::Error(_)) => Ok(()),
-        Err(unwind) => Err(unwind),
     }
 }
 

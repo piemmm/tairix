@@ -117,8 +117,7 @@ fn replaceable(
     length: u32,
 ) -> Result<(), Fail> {
     let block = area.block(os)?;
-    let room =
-        u64::from(block.size) - u64::from(block.free) + u64::from(one.next) + u64::from(two.next);
+    let room = u64::from(block.room()) + u64::from(one.next) + u64::from(two.next);
     if u64::from(length) > room {
         return Err(os.error(NO_MEMORY));
     }

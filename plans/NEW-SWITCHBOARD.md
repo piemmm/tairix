@@ -30,8 +30,9 @@ lie about.
 | **D1** | `drivers/accelerator/` class with its trait in `lib/abi/src/driver/accelerator.rs`, bound through the ordinary discovery-match path | — | S8 | done |
 | **Q1** | `VOLUME_IO_STATS` — ungated, per volume: bytes, ops, `busy_ns`, read/write `wait_ns` | `plans/FIX-IO.md` per-device counters | S8 | done |
 | **Q2** | `VOLUME_IO_QUEUE` — `CAP_SYSINFO_KERNEL`, audited: `in_flight`, queue depth sum + samples, the class budget in force | `plans/FIX-IO.md` per-device counters | S8 | done |
-| **Q3** | `GPU_DEVICE_STATS` — `CAP_SYSINFO_HW`: the device's `busy_ns`/`idle_ns`, its memory, its `AccelCaps` and its scan-out mode | `plans/FIX-DISPLAY-ACCELERATION.md` accel path | S8 | done |
+| **Q3** | `DISPLAY_DEVICE_STATS` — `CAP_SYSINFO_HW`: the device's `busy_ns`/`idle_ns`, its memory, its `AccelCaps`, its scan-out mode and the clock its compositor runs at | `plans/FIX-DISPLAY-ACCELERATION.md` accel path | S8 | done |
 | **Q4** | `ACCEL_DEVICE_STATS` — `CAP_SYSINFO_HW`: `busy_ns`/`idle_ns`, device memory, `in_flight` | D1 | S8 | planned |
+| **Q5** | `GPU_DEVICE_STATS` — `CAP_SYSINFO_HW`: per served GPU, `busy_ns`/`idle_ns`, its clock and its memory path's, the memory its clients hold, and its contexts, told by its driver on an endpoint apart from its channel | `plans/GPU.md` GP11.2 | S8 | done |
 | **M1** | `CPU_INFO` moves `Cadence::Static` → `EverySample`, so the live clock is a live reading | — | S5 | done |
 | **M2** | Q1–Q4 enter the cadence table on `EverySample`, each degrading only the field it backs | Q1, Q2, Q3, Q4 | S5 | in progress — Q1–Q3 landed with their queries; Q4 remains |
 | **M3** | The machine report: `WatchMachine` and the `MachineReport` frame on `SWITCHBOARD_ENDPOINT`, projected from each sample while a screensaver given the machine feed is shown | — | S14 | done |
@@ -58,6 +59,8 @@ lie about.
 | **V14** | The window is cut from the icon bar's glass, frosted deeper: its bare ground at `chrome_alpha` over `window_backdrop_blur`, everything on it solid, the blur asked for before the first frame and on every desktop change | — | S1 | done |
 | **V15** | One row per program: every record the kernel marks sandboxed is folded into the row of the owner its parent link names — CPU, memory and disk summed — and the task count, the tray's top task, the stopped count and the top consumers are taken from the folded rows | — | S4 | done |
 | **V16** | Audio pane — each sink and source with its level, mute, default, measured rate and lost frames, and the streams with their owners, devices, positions and underruns; its own `Sound` rail group | V1 | S4 | done |
+| **V17** | The Compositor pane headed by its device's utilisation and clock; its frames graphed in a block of their own, a still desktop reading noughts and keeping its graph | V6, Q3 | S4 | done |
+| **V18** | A pane for each GPU served: busy share, clocks, contexts and the memory its clients hold | V17, Q5 | S4 | done |
 | — | Where the composition lives, and the `testkit` contrast fixture | — | S1 | done |
 | — | The location band: breadcrumb, band summary slot, section list, one `select_section_index` transition, no permanent resource band | — | S2 | done |
 | — | The section frame resolver, the fixed drop order and `PRIMARY_FLOOR` | — | S3 | done |
@@ -65,6 +68,7 @@ lie about.
 | — | Recovery's interior: fault cards, detail tabs, impact stack, action rail, resolved tally | — | S4 | done |
 | — | The eight controls this surface already contributed to `lib/controls` | — | S7 | done |
 | **Z2** | A window nobody can see costs nothing: no model is built for a window closed, minimised, given back or under a covered desktop, nothing is presented for it, and the sample and the tray go on | — | S12 | done |
+| **Z3** | The loop waits on no service: a worker takes each sample and each report to the session, one reading out at a time. A present carries the rectangles that changed, never the box around them, and a pane draws only the instruments one touches | — | S12 | done |
 
 **A1 through X4 are one change, and it is a large one.** A1 deletes four
 sections, so every pane that absorbs their readings has to exist in the same
@@ -762,38 +766,37 @@ thermal hue), storage is `Duplex(DiskRead, DiskWrite)` and an interface is
 network while its directions separate. `RailTrace` is gone: it carried the
 same points-plus-ceiling a `Trace::Single` does, so the two were one type.
 
-**Both `06-graphics.png` mismatches are closed, and the trace's reference is
-the frame's own screen.** The rail entry reads `damaged_px` — what changed on
-screen — where the hero reads `blended_px`, the contributions blended to
-resolve it; the two are orders of magnitude apart, so they are different
-readings rather than one stated twice.
-
-The trace plots the frame's damage as a permille of *that frame's*
-`screen_px`. It is the only full scale a per-frame pixel count has, and it is
-the one the hero's own context line already states the reading against
-("3,200 of 2.07 M on screen"), so the instrument and the words cannot
-disagree. The alternatives were rejected: the shared byte reference every
+**A frame's trace is drawn against the frame's own screen.** It plots the
+damage as a permille of *that frame's* `screen_px`: the only full scale a
+per-frame pixel count has, and the one its caption states the reading against,
+so the instrument and the words cannot disagree. For a device nobody answers
+for, the rail entry reads that damage where the hero reads `blended_px`, the
+contributions blended to resolve it; the two are orders of magnitude apart, so
+they are different readings rather than one stated twice. The alternatives were rejected: the shared byte reference every
 device trace plots against is the wrong dimension, and a rolling maximum over
 the chart window would make an idle desktop's few-pixel jitter fill the box.
 That a cursor-only frame plots near the bottom is the truth about a frame that
-recomposed 0.15% of the screen — the hero carries the absolute counts, and the
-trace exists to show *screen-scale* work: a window drag reads a few hundred
+recomposed 0.15% of the screen — the block's caption carries the absolute
+count, and the trace exists to show *screen-scale* work: a window drag reads a few hundred
 permille, a wallpaper change fills the box, and a desktop repainting the whole
 screen every frame pins there, which is the pathology this pane exists to
-expose. A sample carrying no report contributes no point rather than a nought
-that would read as an idle frame.
+expose. A frame that recomposed nothing is plotted as the nought it is; a
+sample carrying no report contributes no point.
 
-**The Graphics pane is named for the display path, not for a GPU.** A
+**The Compositor pane is named for the display path, not for a GPU.** A
 framebuffer-only or headless machine has no GPU and would read an empty *GPU*
-pane — but it still composites, and that work is what a reader needs. So the
-pane leads with the compositor's measured frame cost and treats the device as
-one of its facts. The line that earns the block is **damaged px against
-blended px against screen px** — "we blended 4.2 M pixels to change 3 200" —
-with `Opaque copies`, `Rectangles`, `Present calls` and `Window furniture`
-behind it. An idle frame reads *idle*, not a row of zeros pretending to be a
-frame; a frame nobody has reported yet reads unavailable. **Counts of work
-only:** no wall-clock figure rides this path, because a duration is neither
-reproducible nor assertable.
+pane — but it still composites, and that work is what a reader needs. What a
+reader asks first is how busy the device is and how fast it runs, so where the
+display service answers, its utilisation heads the pane with its clock and its
+memory; where none does, the compositor's frame cost does: **damaged px against
+blended px against screen px** — "we blended 4.2 M pixels to change 3 200". The
+frames keep a graph of their own beneath either, with `Opaque copies`,
+`Rectangles`, `Present calls` and `Window furniture` behind it. A frame that
+recomposed nothing reads as noughts and the graph runs on, because what the
+desktop did before it went still is what the reader came to see; a frame nobody
+has reported yet reads unavailable. **Counts of work only:** no wall-clock
+figure rides the frames' path, because a duration is neither reproducible nor
+assertable. A GPU a driver serves has a pane of its own beside it.
 
 That reading is the one this service does not sample. The session owns the
 compositor, so it reports what its last frame cost
@@ -891,7 +894,8 @@ source whose delta is the reading:
 |---|---|---|
 | `VOLUME_IO_STATS` | `EverySample` | a volume's throughput, IOPS, utilisation and await |
 | `VOLUME_IO_QUEUE` | `EverySample` | a volume's in-flight count and mean queue depth |
-| `GPU_DEVICE_STATS` | `EverySample` | the graphics device's busy share, memory, `AccelCaps` and scan-out mode |
+| `DISPLAY_DEVICE_STATS` | `EverySample` | the graphics device's busy share, clock, memory, `AccelCaps` and scan-out mode |
+| `GPU_DEVICE_STATS` | `EverySample` | a served GPU's busy share, clocks, contexts and memory |
 | `ACCEL_DEVICE_STATS` | `EverySample` | an accelerator's busy share, memory and queue |
 
 **The panes need ten readings the sampler does not take yet, all of them
@@ -1108,7 +1112,7 @@ defers field choice to it. A monotonic high-water mark is also a poor reading
 — after a day of uptime it pins at the ceiling and stays — and a windowed peak
 is state no counter carries. The row reads `N.NN mean`.
 
-**`GPU_DEVICE_STATS` — `CAP_SYSINFO_HW`. Landed.** Gated with
+**`DISPLAY_DEVICE_STATS` — `CAP_SYSINFO_HW`. Landed.** Gated with
 `HARDWARE_TREE`, whose device inventory it details, and audited with it. One
 record per graphics device a display service drives:
 
@@ -1132,6 +1136,8 @@ record per graphics device a display service drives:
   compositing-path facts stop being unmeasured.
 - the `DisplayMode` being scanned out, which fills the board's `Scan-out` row
   from the one component that knows it.
+- the clock its compositor runs at and the most it runs at, where its driver
+  knows one: what the busy share is a share of.
 
 **The record is the display service's own `DisplayStats`, not a second
 spelling of it** — the same shape `RAID_ARRAYS` serves the composer's own
@@ -1153,6 +1159,14 @@ ahead of one. The device-level busy/idle is a real measurement with a live
 producer; the Graphics pane's `Decode / encode engines` row states the
 per-engine absence honestly instead. A device that genuinely reports its
 engines separately brings the per-engine read with it.
+
+**`GPU_DEVICE_STATS` — `CAP_SYSINFO_HW`.** What each served GPU's driver tells
+of it on a statistics endpoint of its own (`docs/src/abi/gpu.md`): the same
+busy/idle counters, counted from when a job starts on an idle device until none
+is on it nor ready to be; the clocks it and its way to memory run at; the
+memory its clients hold; and their contexts. The endpoint is apart from the
+GPU's channel, so nobody's rights widen: the monitor needs no `CAP_GPU` and a
+client of the GPU no `CAP_SYSINFO_HW`.
 
 **`ACCEL_DEVICE_STATS` — `CAP_SYSINFO_HW`.** The same shape for a
 general-purpose accelerator: `busy_ns`/`idle_ns`, `mem_resident_bytes`/

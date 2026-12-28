@@ -26,6 +26,7 @@
 
 use core::ops::RangeInclusive;
 
+use crate::driver::clock::ClockRate;
 use crate::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageList, DamageRect, DisplayDeviceReport,
     DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, MAX_ACCEL_LAYERS,
@@ -1203,6 +1204,9 @@ pub struct DisplayStats {
     pub device: DisplayDeviceReport,
     /// The mode being scanned out, or [`None`] while there is no output.
     pub mode: Option<DisplayMode>,
+    /// The clock its own compositor runs at, or [`None`] where it has none its
+    /// driver knows.
+    pub clock: Option<ClockRate>,
 }
 
 /// Set in a statistics record when the device has a layer compositor.
@@ -1235,14 +1239,15 @@ const STATS_FLAGS_ACCEL_ONLY: u16 =
 
 impl DisplayStats {
     /// Encoded size on the wire, and the size of one packed
-    /// `GPU_DEVICE_STATS` record.
+    /// `DISPLAY_DEVICE_STATS` record.
     ///
     /// Layout: `busy_ns` (8), `idle_ns` (8), `mem_resident_bytes` (8),
     /// `mem_total_bytes` (8), `seat_id` (8), `max_layers` (4),
     /// `max_width_px` (4), `max_height_px` (4), mode width (4), height (4),
     /// stride (4), format (1), reserved (1), flags (2), reserved (4), cursor
-    /// width (4) and height (4). Every reserved byte must be zero.
-    pub const WIRE_LEN: usize = 80;
+    /// width (4) and height (4), clock ([`ClockRate::WIRE_LEN`]). Every
+    /// reserved byte must be zero.
+    pub const WIRE_LEN: usize = Self::CLOCK_AT + ClockRate::WIRE_LEN;
 
     /// Byte offset of the accelerated-capability block.
     const ACCEL_AT: usize = 40;
@@ -1252,6 +1257,8 @@ impl DisplayStats {
     const FLAGS_AT: usize = 66;
     /// Byte offset of the cursor block.
     const CURSOR_AT: usize = 72;
+    /// Byte offset of the clock.
+    const CLOCK_AT: usize = 80;
 
     /// Encode `self` little-endian.
     #[must_use]
@@ -1294,6 +1301,7 @@ impl DisplayStats {
         put_u64(&mut out, 16, self.device.mem_resident_bytes);
         put_u64(&mut out, 24, self.device.mem_total_bytes);
         put_u64(&mut out, 32, self.seat_id);
+        ClockRate::put(self.clock, &mut out, Self::CLOCK_AT);
         out
     }
 
@@ -1397,6 +1405,7 @@ impl DisplayStats {
                 cursor,
             },
             mode,
+            clock: ClockRate::read(bytes, Self::CLOCK_AT)?,
         })
     }
 }

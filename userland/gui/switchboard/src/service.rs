@@ -1,12 +1,13 @@
 //! The service's outside world in one seam ([`ServiceHost`]) and the body
 //! of its run loop ([`Service`]).
 //!
-//! One cycle is: sample the live system, derive the tray summary, record
-//! the meter readings, rebuild the overview model, and publish the summary
-//! when it is worth publishing. The panel is refreshed on every cycle and the
-//! summary is published on every cycle — **whether or not a window is
-//! open**. The window is an optional view onto a monitor that never stops
-//! monitoring; closing it removes a view, never a duty.
+//! One cycle is: ask for a sample of the live system once one is due and,
+//! as it lands, derive the tray summary, record the meter readings, rebuild
+//! the overview model, and publish the summary when it is worth publishing.
+//! The panel is refreshed on every cycle and the summary is published on every
+//! cycle — **whether or not a window is open**. The window is an optional view
+//! onto a monitor that never stops monitoring; closing it removes a view,
+//! never a duty.
 //!
 //! While the desktop's System Monitor screensaver watches, each cycle also
 //! publishes the machine report it draws, and the first goes out the moment
@@ -14,36 +15,38 @@
 //!
 //! The loop *body* lives here rather than in the `Run` binary so it is
 //! exercised on the host against the same fake `sysinfo` transport the
-//! sampler already uses plus a recording [`ServiceHost`]. What is left in
-//! the binary is wiring: learning its own identity, binding its mailboxes,
-//! arming the one multiplexed wait, translating window events, and
-//! painting.
+//! sampler already uses plus a recording [`ServiceHost`]. What waits on
+//! another service — the sample itself, each report — is an
+//! [`errand`](crate::errand) the loop hands off, so nothing here holds the
+//! window from its next frame. What is left in the binary is wiring: learning
+//! its own identity, binding its mailboxes, carrying the errands out, arming
+//! the one multiplexed wait, translating window events, and painting.
 
-use tairix_abi::switchboard_ipc::{
-    MachineReport, NetworkReport, SwitchboardCommand, SwitchboardRequest, TraySummary,
-};
+use alloc::boxed::Box;
+
+use tairix_abi::switchboard_ipc::{NetworkReport, SwitchboardCommand, TraySummary};
 use tairix_abi::window_ipc::{AppMenu, WindowRegion};
 use tairix_abi::{CapabilityId, CapabilityQuery, Errno, PowerAction, SchedPriority, Signal};
 use tairix_font::BitmapFont;
 use tairix_geometry::{Rect, Region, Scale};
 use tairix_log::EventId;
-use tairix_procinfo::Transport;
 use tairix_theme::Theme;
 use tairix_window::Repaint;
 
 use crate::derive::{derive_summary, Hysteresis};
+use crate::errand::{Ask, Reading, Report, Taken, Told};
 use crate::machine::machine_report;
 use crate::model::{build_model, OwnerBundles, RollingMeters, SessionReport};
 use crate::panel::{Panel, PANEL_TITLE};
 use crate::publish::Publisher;
-use crate::sample::{DegradedField, Sample, Sampler, ScopeVerdicts};
+use crate::sample::{DegradedField, Sample};
 use crate::view::Switchboard;
 
 /// Consecutive faulty publish attempts after which the service gives up
 /// rather than retrying forever.
 ///
 /// A session that has simply not drained its queue yet is not counted: see
-/// [`Service::cycle`].
+/// [`Service::told`].
 pub const MAX_CONSECUTIVE_PUBLISH_FAILURES: u32 = 5;
 
 /// The layout inputs a paint would use right now: the window's client
@@ -72,7 +75,7 @@ pub struct PanelLayout<'a> {
 /// The production implementation lives in the service's `Run` binary; the
 /// host tests drive a recording fake. Every method reports its own typed
 /// refusal rather than ending the program: a refused optional action is an
-/// answer, not a fatal error, and only [`Service::cycle`] decides that a
+/// answer, not a fatal error, and only [`Service::told`] decides that a
 /// refusal is terminal.
 pub trait ServiceHost {
     /// Create the overview window and arm its event mailbox in the
@@ -136,44 +139,19 @@ pub trait ServiceHost {
     /// As [`Self::open_menu`].
     fn restate_menu(&mut self, open_id: u64, menu: &AppMenu) -> Result<(), Errno>;
 
-    /// Send one owner-directed request to the desktop session's Switchboard
-    /// endpoint.
-    ///
-    /// # Errors
-    ///
-    /// The session's typed refusal (it validates the named owner against
-    /// its own live window registry) or a transport failure.
-    fn request(&mut self, request: SwitchboardRequest) -> Result<(), Errno>;
+    /// Hand `report` off to the desktop session's Switchboard endpoint,
+    /// answering whether it was taken: the session's own answer lands later,
+    /// and comes back through [`Service::told`].
+    fn tell(&mut self, report: Report) -> bool;
 
-    /// Publish `summary` to the desktop session's Switchboard endpoint.
+    /// Wait on the session's commands from now on: it has answered, so its
+    /// commands can be told from anyone else's. Until then they stay in the
+    /// mailbox, since one taken sooner would have to be dropped.
     ///
     /// # Errors
     ///
-    /// The session's typed refusal or a transport failure.
-    /// [`Errno::NotFound`] (nothing bound the endpoint) and
-    /// [`Errno::PermissionDenied`] (the session refused this instance) are
-    /// the two the service stops cleanly on;
-    /// [`Errno::WouldBlock`] (the session's queue is full) is back-pressure
-    /// the next sample retries.
-    fn publish(&mut self, summary: TraySummary) -> Result<(), Errno>;
-
-    /// Publish `report` to the desktop session's Switchboard endpoint.
-    ///
-    /// # Errors
-    ///
-    /// The session's typed refusal or a transport failure:
-    /// [`Errno::BrokenPipe`] is the session answering that no screensaver
-    /// watches any more, and [`Errno::WouldBlock`] back-pressure the next
-    /// sample answers.
-    fn publish_machine(&mut self, report: &MachineReport) -> Result<(), Errno>;
-
-    /// Publish `report` to the desktop session's Switchboard endpoint.
-    ///
-    /// # Errors
-    ///
-    /// The session's typed refusal or a transport failure;
-    /// [`Errno::WouldBlock`] is back-pressure the next sample answers.
-    fn publish_network(&mut self, report: &NetworkReport) -> Result<(), Errno>;
+    /// The kernel's refusal of the wait.
+    fn hear_commands(&mut self) -> Result<(), Errno>;
 
     /// Deliver `signal` to the process `pid`.
     ///
@@ -227,7 +205,7 @@ pub trait ServiceHost {
     fn note_degradation(&mut self, field: DegradedField);
 }
 
-/// What the run loop must do after one [`Service::cycle`].
+/// What the run loop must do after the session answered a report.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CycleOutcome {
     /// Keep running: park until the next thing that must happen.
@@ -248,6 +226,36 @@ pub enum CycleOutcome {
     /// failed for a reason that is neither of the clean ones above nor mere
     /// back-pressure.
     PublishFailed,
+    /// Stop: the session's commands cannot be waited on, and nothing else
+    /// opens the panel.
+    Deaf,
+}
+
+/// The reports the session was handed and has not answered. It is handed no
+/// other of the same kind meanwhile: the next sample offers what still differs.
+#[derive(Clone, Debug, Default)]
+struct Telling {
+    summary: Option<TraySummary>,
+    machine: Option<Watch>,
+    network: Option<NetworkReport>,
+}
+
+/// Which watch a machine report was for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Watch {
+    /// The last one asked for.
+    Latest,
+    /// One another has followed: the session's answer says nothing of that.
+    Earlier,
+}
+
+/// What of the system is still to be read.
+#[derive(Copy, Clone, Debug, Default)]
+struct Unread {
+    /// A reading asked for has still to land.
+    out: bool,
+    /// The interfaces moved since a reading was last asked for.
+    network: bool,
 }
 
 /// Where the network report stands with the session.
@@ -273,20 +281,18 @@ impl NetworkOffer {
     }
 }
 
-/// Log event for [`CycleOutcome::SessionRefused`], from this service's own
-/// reserved `21000..22000` range.
+/// Log event for [`CycleOutcome::SessionRefused`].
 ///
 /// A desktop-launched service writes `stderr` to nowhere a user will look,
 /// so the one place the reason for stopping can still be found is the log.
 pub const SESSION_REFUSED: EventId = EventId(31_000);
 
-/// The Switchboard service: the sampler, the derived tray summary's
-/// hysteresis, the publish gate, the rolling meter readings, and the
-/// optional overview panel.
+/// The Switchboard service: the derived tray summary's hysteresis, the publish
+/// gate, the rolling meter readings, and the optional overview panel.
 pub struct Service {
-    sampler: Sampler,
     hysteresis: Hysteresis,
     publisher: Publisher,
+    telling: Telling,
     meters: RollingMeters,
     last_sample: Sample,
     /// Whether `last_sample` is a sample this service took, rather than the
@@ -295,9 +301,12 @@ pub struct Service {
     sampled: bool,
     /// Whether a System Monitor screensaver is watching.
     watching: bool,
-    /// The network report the session last took, so an unchanged one is not
-    /// sent again.
-    network: Option<NetworkReport>,
+    /// Whether the session's commands are waited on.
+    hears: bool,
+    /// The network report the interfaces last read make.
+    network: NetworkReport,
+    /// The one the session last took, so an unchanged one is not sent again.
+    network_taken: Option<NetworkReport>,
     /// Where the network report stands with the session. Pending at start, so
     /// an instance that may not read the interfaces still says so once.
     network_offer: NetworkOffer,
@@ -315,17 +324,16 @@ pub struct Service {
     uid: Option<u32>,
     panel: Panel,
     next_sample_ns: u64,
+    unread: Unread,
 }
 
 impl Service {
-    /// A fresh service owned by the process `self_pid` running as `uid`,
-    /// sampling within `scopes`, with a closed panel whose model already
-    /// reflects what `authority` allows.
+    /// A fresh service owned by the process `self_pid` running as `uid`, with
+    /// a closed panel whose model already reflects what `authority` allows.
     #[must_use]
     pub fn new(
         self_pid: u64,
         (home, uid): (Option<alloc::string::String>, Option<u32>),
-        scopes: ScopeVerdicts,
         authority: &dyn CapabilityQuery,
     ) -> Self {
         let last_sample = Sample::default();
@@ -342,20 +350,23 @@ impl Service {
         );
         Self {
             panel: Panel::new(self_pid, model),
-            sampler: Sampler::new(scopes),
             hysteresis: Hysteresis::new(),
             publisher: Publisher::new(),
+            telling: Telling::default(),
             meters,
             last_sample,
             sampled: false,
             watching: false,
-            network: None,
+            hears: false,
+            network: NetworkReport::UNMEASURED,
+            network_taken: None,
             network_offer: NetworkOffer::Pending,
             pending_power: None,
             bundles,
             home,
             uid,
             next_sample_ns: 0,
+            unread: Unread::default(),
         }
     }
 
@@ -370,32 +381,90 @@ impl Service {
         &self.panel
     }
 
-    /// Run one cycle: sample, derive, record, rebuild the panel, and publish
-    /// when the gate says so.
+    /// The reading to ask for at `now_ns`, if any: a sample once one is due, or
+    /// the interfaces alone where they moved before then. None while the last
+    /// is still being taken, so a slow service is asked once however long it
+    /// takes, and an input or command wake never re-queries the system.
     ///
-    /// A cycle before the next sample is due (less than
-    /// [`SAMPLE_PERIOD_NS`](crate::SAMPLE_PERIOD_NS) since the last one) is
-    /// a no-op that returns immediately, so an input or command wake never
-    /// re-queries the system.
+    /// [`Self::asked`] once it is handed off.
+    #[must_use]
+    pub fn wanted(&self, now_ns: u64) -> Option<Ask> {
+        let sample = now_ns >= self.next_sample_ns;
+        let Unread { out, network } = self.unread;
+        (!out && (sample || network)).then_some(Ask {
+            now_ns,
+            sample,
+            network_moved: network,
+        })
+    }
+
+    /// The reading `ask` was handed off.
+    pub fn asked(&mut self, ask: Ask) {
+        self.unread.out = true;
+        if ask.network_moved {
+            self.unread.network = false;
+        }
+        if ask.sample {
+            self.next_sample_ns =
+                crate::schedule::advance_deadline(self.next_sample_ns, ask.now_ns);
+        }
+    }
+
+    /// The network notice moved: the interfaces are read again now, rather
+    /// than at the next sample.
+    pub fn network_moved(&mut self) {
+        self.unread.network = true;
+    }
+
+    /// Adopt `reading`, landed at `now_ns`: derive, record, rebuild the panel,
+    /// and publish what the gates let through.
     ///
-    /// The sample is taken and published whether or not a window is open or
+    /// A sample is adopted and published whether or not a window is open or
     /// shown, so neither stops the tray summary from being published; the
     /// panel's model is built only for a window the desktop shows.
-    pub fn cycle(
+    pub fn read(
         &mut self,
         host: &mut dyn ServiceHost,
-        transport: &dyn Transport,
+        reading: Reading,
         now_ns: u64,
         authority: &dyn CapabilityQuery,
-    ) -> CycleOutcome {
-        if now_ns < self.next_sample_ns {
-            return CycleOutcome::Continue;
-        }
-
-        let sample = self.sampler.sample(transport, now_ns);
-        if self.sampler.take_network_read() {
+    ) {
+        self.unread.out = false;
+        if let Some(report) = reading.network {
+            self.network = *report;
             self.network_offer.readings_moved();
         }
+        match reading.taken {
+            Taken::Sample(sample) => {
+                self.adopt_sample(host, *sample, now_ns, authority);
+                self.publish_network(host);
+                if self.watching {
+                    self.publish_machine(host);
+                }
+            }
+            Taken::Network {
+                facts,
+                state,
+                degradations,
+            } => {
+                for field in &degradations {
+                    host.note_degradation(*field);
+                }
+                self.last_sample.net_facts = facts;
+                self.last_sample.net_state = state;
+                self.rebuild_if_shown(host, authority);
+                self.publish_network(host);
+            }
+        }
+    }
+
+    fn adopt_sample(
+        &mut self,
+        host: &mut dyn ServiceHost,
+        sample: Sample,
+        now_ns: u64,
+        authority: &dyn CapabilityQuery,
+    ) {
         for field in &sample.degradations {
             host.note_degradation(*field);
         }
@@ -419,96 +488,81 @@ impl Service {
         // Nobody would see a model built for a window closed or hidden; the
         // one it shows next is built when it is.
         self.rebuild_if_shown(host, authority);
-
-        self.next_sample_ns = crate::schedule::advance_deadline(self.next_sample_ns, now_ns);
-
-        let outcome = self.publish_summary(host, summary, now_ns);
-        if outcome == CycleOutcome::Continue {
-            self.publish_network(host);
-            if self.watching {
-                self.publish_machine(host);
-            }
-        }
-        outcome
-    }
-
-    /// The network notice moved: read the interfaces again now, rather than
-    /// at the next sample, and publish what changed.
-    pub fn network_moved(
-        &mut self,
-        host: &mut dyn ServiceHost,
-        transport: &dyn Transport,
-        authority: &dyn CapabilityQuery,
-    ) {
-        self.sampler.network_moved();
-        let mut degradations = alloc::vec::Vec::new();
-        self.sampler.refresh_network(transport, &mut degradations);
-        if self.sampler.take_network_read() {
-            self.network_offer.readings_moved();
-        }
-        for field in &degradations {
-            host.note_degradation(*field);
-        }
-        self.last_sample.net_facts = self.sampler.net_facts().map(<[_]>::to_vec);
-        self.last_sample.net_state = self.sampler.net_state().map(<[_]>::to_vec);
-        self.rebuild_if_shown(host, authority);
-        self.publish_network(host);
+        self.publish_summary(host, summary, now_ns);
     }
 
     /// Publish the network report the interfaces in hand make, when they
-    /// moved and it is not the one the session already holds. A report the
-    /// session did not take stays pending, so the next sample offers it
-    /// again; a refusal is stated once until one is taken.
+    /// moved and it is not the one the session already holds.
     fn publish_network(&mut self, host: &mut dyn ServiceHost) {
-        if self.network_offer == NetworkOffer::Settled {
+        if self.network_offer == NetworkOffer::Settled || self.telling.network.is_some() {
             return;
         }
-        let report = self.sampler.network_report();
-        if self.network == Some(report) {
+        if self.network_taken == Some(self.network) {
             self.network_offer = NetworkOffer::Settled;
             return;
         }
-        match host.publish_network(&report) {
-            Ok(()) => {
-                self.network = Some(report);
-                self.network_offer = NetworkOffer::Settled;
-            }
-            Err(Errno::WouldBlock) => {}
-            Err(refusal) => {
-                if self.network_offer != NetworkOffer::Refused {
-                    host.report_refusal("publish the network report", refusal);
-                }
-                self.network_offer = NetworkOffer::Refused;
-            }
+        if host.tell(Report::Network(Box::new(self.network))) {
+            self.telling.network = Some(self.network);
         }
     }
 
-    /// Publish `summary` when the gate says it is worth publishing, and read
-    /// the session's answer into what the run loop does next.
-    fn publish_summary(
+    /// Publish `summary` when the gate says it is worth publishing.
+    fn publish_summary(&mut self, host: &mut dyn ServiceHost, summary: TraySummary, now_ns: u64) {
+        if self.telling.summary.is_some() {
+            return;
+        }
+        if let Some(offered) = self.publisher.offer(summary, now_ns) {
+            self.telling.summary = host.tell(Report::Summary(offered)).then_some(offered);
+        }
+    }
+
+    /// The session answered the report `told`, or could not be asked: read
+    /// what the run loop does next from it.
+    ///
+    /// A full queue ([`Errno::WouldBlock`]) is the session not having drained
+    /// it yet, not a fault of this instance and not evidence there is no
+    /// session: the report still differs from the last one taken, so the next
+    /// sample offers it again. Counting that towards the give-up budget let a
+    /// desktop that was merely busy for a few seconds kill the monitor
+    /// watching it, and nothing restarts one.
+    pub fn told(
         &mut self,
         host: &mut dyn ServiceHost,
-        summary: TraySummary,
-        now_ns: u64,
+        told: Told,
+        answer: Result<(), Errno>,
     ) -> CycleOutcome {
-        let Some(offered) = self.publisher.offer(summary, now_ns) else {
-            return CycleOutcome::Continue;
-        };
-        match host.publish(offered) {
+        match told {
+            Told::Summary => return self.summary_told(host, answer),
+            Told::Machine => self.machine_told(host, answer),
+            Told::Network => self.network_told(host, answer),
+            Told::Request(action) => {
+                if let Err(refusal) = answer {
+                    host.report_refusal(action, refusal);
+                }
+            }
+        }
+        CycleOutcome::Continue
+    }
+
+    fn summary_told(
+        &mut self,
+        host: &mut dyn ServiceHost,
+        answer: Result<(), Errno>,
+    ) -> CycleOutcome {
+        let told = self.telling.summary.take();
+        match answer {
             Ok(()) => {
-                self.publisher.record_ack(offered);
+                if let Some(summary) = told {
+                    self.publisher.record_ack(summary);
+                }
+                if !self.hears && host.hear_commands().is_err() {
+                    return CycleOutcome::Deaf;
+                }
+                self.hears = true;
                 CycleOutcome::Continue
             }
             Err(Errno::NotFound) => CycleOutcome::SessionUnbound,
             Err(Errno::PermissionDenied) => CycleOutcome::SessionRefused,
-            // A full queue is the session not having drained it yet, not a
-            // fault of this instance and not evidence there is no session:
-            // the endpoint refuses a post at capacity so the caller can
-            // come back, which is what the next sample does — the summary
-            // still differs from the last one acknowledged, so the change
-            // gate re-offers it. Counting this towards the give-up budget
-            // let a desktop that was merely busy for a few seconds kill the
-            // monitor watching it, and nothing restarts one.
             Err(Errno::WouldBlock) => CycleOutcome::Continue,
             Err(_) => {
                 if self.publisher.record_failure() >= MAX_CONSECUTIVE_PUBLISH_FAILURES {
@@ -520,14 +574,60 @@ impl Service {
         }
     }
 
+    /// A report the session took settles it, unless the interfaces moved
+    /// meanwhile: the one they make now then follows at once. One it did not
+    /// take stays pending for the next sample, a refusal stated once until one
+    /// is taken.
+    fn network_told(&mut self, host: &mut dyn ServiceHost, answer: Result<(), Errno>) {
+        let told = self.telling.network.take();
+        match answer {
+            Ok(()) => {
+                self.network_taken = told;
+                self.network_offer = NetworkOffer::Pending;
+                self.publish_network(host);
+            }
+            Err(Errno::WouldBlock) => {}
+            Err(refusal) => {
+                if self.network_offer != NetworkOffer::Refused {
+                    host.report_refusal("publish the network report", refusal);
+                }
+                self.network_offer = NetworkOffer::Refused;
+            }
+        }
+    }
+
+    /// Stop watching once the session answers that no screensaver watches any
+    /// more. The report is an optional view, so any other refusal stops it too
+    /// — stated, never retried — while the tray summary keeps its own publish
+    /// and its own failure budget untouched.
+    ///
+    /// An answer to an earlier watch ends no later one, which is sent its own
+    /// first report now.
+    fn machine_told(&mut self, host: &mut dyn ServiceHost, answer: Result<(), Errno>) {
+        if self.telling.machine.take() == Some(Watch::Earlier) {
+            if self.watching {
+                self.publish_machine(host);
+            }
+            return;
+        }
+        match answer {
+            Ok(()) | Err(Errno::WouldBlock) => {}
+            Err(Errno::BrokenPipe) => self.watching = false,
+            Err(refusal) => {
+                self.watching = false;
+                host.report_refusal("publish the machine report", refusal);
+            }
+        }
+    }
+
     /// The relative timeout, in nanoseconds, to park the service until its
     /// next sample is due, adopting the deadline that wait is taken against.
     ///
-    /// The deadline [`cycle`](Self::cycle) set was anchored to the clock as it
-    /// stood *before* that cycle's work, so a cycle whose own cost reached the
-    /// sample period leaves it already spent. Re-anchoring here — against the
+    /// The deadline [`asked`](Self::asked) set was anchored to the clock as it
+    /// stood *before* that sample's work, so a sample whose own cost reached
+    /// the period leaves it already spent. Re-anchoring here — against the
     /// reading the loop is actually about to park on — is what stops an
-    /// expensive cycle from re-firing immediately and indefinitely.
+    /// expensive sample from re-firing immediately and indefinitely.
     #[must_use]
     pub fn wait_timeout_ns(&mut self, now_ns: u64) -> u64 {
         let (deadline, timeout) = crate::schedule::park_until(self.next_sample_ns, now_ns);
@@ -576,35 +676,30 @@ impl Service {
             // first is the sample already in hand rather than one a period on.
             SwitchboardCommand::WatchMachine { watch } => {
                 self.watching = watch;
-                if watch && self.sampled {
-                    self.publish_machine(host);
+                if watch {
+                    self.telling.machine = self.telling.machine.map(|_| Watch::Earlier);
+                    if self.sampled {
+                        self.publish_machine(host);
+                    }
                 }
             }
         }
     }
 
-    /// Publish the machine report the sample in hand makes, and stop watching
-    /// once the session answers that no screensaver watches any more.
-    ///
-    /// The report is an optional view, so any other refusal stops it too —
-    /// stated, never retried — while the tray summary keeps its own publish
-    /// and its own failure budget untouched. Back-pressure is not a refusal:
-    /// the next sample publishes again.
+    /// Publish the machine report the sample in hand makes.
     fn publish_machine(&mut self, host: &mut dyn ServiceHost) {
+        if self.telling.machine.is_some() {
+            return;
+        }
         let report = machine_report(
             &self.last_sample,
             &self.meters,
             &self.panel.session_report().seat,
             self.uid,
         );
-        match host.publish_machine(&report) {
-            Ok(()) | Err(Errno::WouldBlock) => {}
-            Err(Errno::BrokenPipe) => self.watching = false,
-            Err(refusal) => {
-                self.watching = false;
-                host.report_refusal("publish the machine report", refusal);
-            }
-        }
+        self.telling.machine = host
+            .tell(Report::Machine(Box::new(report)))
+            .then_some(Watch::Latest);
     }
 
     /// Whether a System Monitor screensaver is watching.
@@ -670,7 +765,7 @@ impl Service {
     /// walks every sampled process and allocates a row, a name and a history
     /// for each — and with the panel closed it buys nothing: the model it
     /// stores is read only on paths that require an open window, and
-    /// [`Service::cycle`] rebuilds it from a fresh sample within one sample
+    /// [`Service::read`] rebuilds it from a fresh sample within one sample
     /// period regardless.
     ///
     /// Nothing is lost by waiting: the panel cannot open without going

@@ -615,6 +615,217 @@ fn verification_passes_what_risc_os_5_passes_and_refuses_the_rest() {
     );
 }
 
+/// The two sprites the area rules were recorded over, 16 by 16 in mode 28.
+fn with_two_sprites(session: &mut Session) {
+    session
+        .kernel
+        .os()
+        .write_words(AREA, &[AREA_BYTES, 0, 16, 16])
+        .expect("an empty area");
+    make(session, b"one", 16, 16, 28, false);
+    make(session, b"two", 16, 16, 28, false);
+}
+
+/// `OS_SpriteOp` 17's error, if it refuses the area.
+fn verified(session: &mut Session) -> Result<(), u32> {
+    op(session, [USER + 17, AREA, 0, 0, 0, 0, 0, 0]).map(drop)
+}
+
+/// The size word as RISC OS 5.30 reads it: an address the free space may not lie
+/// past, so one that comes round below it is refused and any other passes,
+/// however large.
+#[test]
+fn verification_reads_the_size_word_by_address() {
+    let mut session = with_area();
+    let used = 616;
+    for (size, sound) in [
+        (8191, true),
+        (8193, true),
+        (8194, true),
+        (0x4000_0000, true),
+        (0x7FFF_FFFC, true),
+        (0x8000_0000, true),
+        (used, true),
+        (used - 1, false),
+        (0, false),
+        (u32::MAX, false),
+        (u32::MAX - 3, false),
+    ] {
+        with_two_sprites(&mut session);
+        assert_eq!(block(&mut session)[3], used);
+        session.kernel.os().write_word(AREA, size).expect("written");
+        let expected = if sound { Ok(()) } else { Err(0x71E) };
+        assert_eq!(verified(&mut session), expected, "a size of {size:#X}");
+    }
+    for ([count, first, free], sound) in [
+        ([1, 16, used], true),
+        ([0, 16, used], true),
+        ([3, 16, used], false),
+        ([2, 12, used], false),
+        ([2, 18, used], false),
+        ([2, 16, used + 4], true),
+        ([2, 16, used - 4], false),
+        ([2, 16, used + 2], false),
+    ] {
+        with_two_sprites(&mut session);
+        session
+            .kernel
+            .os()
+            .write_words(AREA + 4, &[count, first, free])
+            .expect("written");
+        let expected = if sound { Ok(()) } else { Err(0x71E) };
+        assert_eq!(
+            verified(&mut session),
+            expected,
+            "{count} sprites from {first}, free from {free}"
+        );
+    }
+}
+
+/// Nothing but its verifying looks at an area's size word otherwise than for
+/// the room left past its free space, and one nought, below what the area
+/// holds or past all memory has all the room there is: each program's area as
+/// it left it, as genuine RISC OS 5.30 used it.
+#[test]
+fn an_area_whose_size_was_never_set_is_used_as_genuine_uses_it() {
+    let mut session = with_files(&[("Two", &[])]);
+    let changing = [
+        (15, (3, 916), 0x82),
+        (27, (3, 916), 0x701),
+        (29, (2, 872), 0x85),
+    ];
+    let others = [
+        (40, (2, 616)),
+        (24, (2, 616)),
+        (25, (1, 316)),
+        (26, (2, 616)),
+        (8, (2, 616)),
+        (9, (0, 16)),
+        (13, (2, 616)),
+    ];
+    let mut done = |size: u32, reason: u32| {
+        with_two_sprites(&mut session);
+        session.kernel.os().write_word(AREA, size).expect("written");
+        put_name(&mut session, NAME, b"one");
+        put_name(&mut session, OTHER_NAME, b"new");
+        let [r2, r3, r4, r5, r6] = match reason {
+            15 => {
+                put_name(&mut session, NAME, b"thr");
+                [NAME, 0, 16, 16, 28]
+            }
+            26 | 27 => [NAME, OTHER_NAME, 0, 0, 0],
+            13 => [OTHER_NAME, 20, 1, 0, 0],
+            _ => [NAME, 0, 0, 0, 0],
+        };
+        let answer = op(&mut session, [USER + reason, AREA, r2, r3, r4, r5, r6, 0]);
+        let [left, count, _, free] = block(&mut session);
+        assert_eq!(left, size, "{reason}: the size word is the program's");
+        answer.map(|_| (count, free))
+    };
+    for size in [0x2000, 0, u32::MAX, 1, 4, 0x8000_0000] {
+        for (reason, left, _) in changing {
+            assert_eq!(done(size, reason), Ok(left), "{reason} at {size:#X}");
+        }
+        for (reason, left) in others {
+            assert_eq!(done(size, reason), Ok(left), "{reason} at {size:#X}");
+        }
+    }
+    for (reason, _, full) in changing {
+        assert_eq!(done(700, reason), Err(full), "{reason} with 84 bytes left");
+    }
+    for (reason, left) in others {
+        assert_eq!(done(700, reason), Ok(left), "{reason} at 700");
+    }
+}
+
+/// A file loads into an area whose size word leaves it room after itself, and
+/// merges into one with room past its free space, each a bare difference: an
+/// area whose size was never set takes any.
+#[test]
+fn a_sprite_file_is_loaded_or_merged_where_the_size_word_leaves_it_room() {
+    let mut maker = with_area();
+    make(&mut maker, b"one", 16, 16, 28, false);
+    let [_, _, _, used] = block(&mut maker);
+    let length = used - 4;
+    let mut file = vec![0; usize::try_from(length).expect("short")];
+    maker
+        .kernel
+        .os()
+        .read_bytes(AREA + 4, &mut file)
+        .expect("the area past its size word");
+    assert_eq!((length, used), (312, 316));
+
+    let mut session = with_files(&[("One", &file)]);
+    put_name(&mut session, NAME, b"HostFS:$.One");
+    let mut taken = |reason: u32, size: u32, first: u32| {
+        session
+            .kernel
+            .os()
+            .write_words(AREA, &[size, 0, first, 16])
+            .expect("an empty area");
+        let answer = op(&mut session, [USER + reason, AREA, NAME, 0, 0, 0, 0, 0]);
+        let [left, count, _, free] = block(&mut session);
+        assert_eq!(left, size);
+        match answer {
+            Ok(_) => assert_eq!((count, free), (1, used), "{reason} at {size:#X}"),
+            Err(error) => assert_eq!((error, count, free), (0x85, 0, 16), "{reason}"),
+        }
+        answer.is_ok()
+    };
+    let load = 10;
+    for (size, fits) in [
+        (length - 8, false),
+        (length, false),
+        (length + 3, false),
+        (length + 4, true),
+        (length + 24, true),
+        (4, false),
+        (0, true),
+        (1, true),
+        (u32::MAX, true),
+        (0x8000_0000, true),
+    ] {
+        assert_eq!(taken(load, size, 16), fits, "a load at {size:#X}");
+    }
+    for first in [0, 99] {
+        assert!(
+            taken(load, length + 4, first),
+            "the file's own word is kept"
+        );
+    }
+    for (size, fits) in [
+        (length + 12, false),
+        (length + 16, true),
+        (length + 24, true),
+    ] {
+        assert_eq!(taken(11, size, 16), fits, "a merge at {size:#X}");
+    }
+}
+
+/// A user area at nought is no area: "No system sprite area" to every call but
+/// its verifying, whichever way the sprite is named.
+#[test]
+fn a_user_area_at_nought_is_no_area() {
+    let mut session = with_area();
+    make(&mut session, b"one", 16, 16, 28, false);
+    let pointer = address(&mut session, b"one");
+    for (naming, named) in [(USER, NAME), (BY_POINTER, pointer)] {
+        for reason in [
+            8, 9, 10, 11, 12, 13, 15, 16, 24, 25, 26, 27, 28, 29, 30, 31, 33, 34, 40, 41, 44,
+        ] {
+            assert_eq!(
+                op(&mut session, [naming + reason, 0, named, 0, 8, 8, 28, 0]).err(),
+                Some(0x80),
+                "reason {reason}"
+            );
+        }
+        assert_eq!(
+            op(&mut session, [naming + 17, 0, named, 0, 0, 0, 0, 0]).err(),
+            Some(0x71E)
+        );
+    }
+}
+
 #[test]
 fn a_chain_leaving_its_area_is_refused_where_risc_os_5_would_wander() {
     let mut session = with_area();

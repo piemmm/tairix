@@ -19,8 +19,9 @@ Las consultas:
 - `processes`, `ps` — listar procesos, una fila por proceso.
 - `memory`, `mem` — estadísticas de memoria del núcleo (necesita
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — el árbol de hardware detectado (necesita
-  `CAP_SYSINFO_HW`).
+- `hardware`, `hw` — el árbol de hardware detectado, y una fila por
+  dispositivo gráfico y por GPU: su ocupación, su frecuencia de reloj y su
+  memoria (necesita `CAP_SYSINFO_HW`).
 - `identity`, `id` — identidad de la máquina y versión del SO.
 - `uptime` — tiempo desde el arranque y la hora de arranque.
 - `limits`, `rlimits` — sus límites de recursos efectivos y su uso en

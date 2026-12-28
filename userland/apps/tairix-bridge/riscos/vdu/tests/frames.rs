@@ -4,6 +4,7 @@
 mod common;
 
 use common::{call, command, drivers, vdu, wait};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::swi::os::BYTE;
 
 #[test]
@@ -19,7 +20,7 @@ fn a_mode_at_another_rate_counts_its_frames_on_from_where_the_count_stood() {
     let now = os.now();
     assert_eq!(
         os.deadlines().own,
-        Some(now + 2),
+        Some(Moment::of_tick(now + 2)),
         "a fiftieth on, not the two minutes a count kept at 60 Hz holds it back"
     );
 }

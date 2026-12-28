@@ -26,7 +26,7 @@ use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
 use tairix_riscos_kernel::desktop::{
-    is_coord, Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, NESTED_MOST,
+    is_coord, Asked, Caret, Depth, DesktopFont, DesktopScreen, Furniture, NestedView, NESTED_MOST,
     RING_MOST,
 };
 use tairix_riscos_kernel::desktop::{
@@ -40,6 +40,7 @@ use tairix_riscos_kernel::memory::policy::{Ceiling, MOST_PAGES};
 use tairix_riscos_kernel::memory::{Bits, Shared};
 use tairix_riscos_kernel::os::{Ended, Model};
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_machine::boundary::{Kind, Refusal, Register, Why};
 pub use tairix_riscos_vdu::display::Flash;
 use tairix_riscos_vdu::display::{
@@ -347,17 +348,16 @@ pub enum Command<'a> {
         /// The launch, as its answer names it.
         serial: u32,
     },
-    /// A new context, its screen made, running `line`, its programs on
-    /// `profile` where the user chose one: one of the [`WAITING_MOST`]
-    /// launches and quits unanswered at most.
+    /// A new context, its screen made, running `line`, its programs run as
+    /// the user chose: one of the [`WAITING_MOST`] launches and quits
+    /// unanswered at most.
     Launch {
         /// The launch, as its answer names it.
         serial: u32,
         /// The command line, no control character in it.
         line: &'a [u8],
-        /// The profile its programs run on whatever they declare, none for
-        /// each its own.
-        profile: Option<Bits>,
+        /// What the user chose for its programs.
+        chosen: Choices,
         /// It runs an application's `!Boot`, which is given [`SLOT_LEAST`]
         /// rather than the session's slot.
         boots: bool,
@@ -1183,6 +1183,11 @@ mod tag {
     pub(super) const BITS_26: u8 = 1;
     pub(super) const BITS_32: u8 = 2;
 
+    pub(super) const BY_AGE: u8 = 0;
+    pub(super) const COLOURS_16: u8 = 1;
+    pub(super) const COLOURS_256: u8 = 2;
+    pub(super) const ALL_COLOURS: u8 = 3;
+
     pub(super) const NOT_MODELLED: u8 = 0;
     pub(super) const RASTER_EFFECT: u8 = 1;
     pub(super) const NOT_MACHINE_MODE: u8 = 2;
@@ -1196,21 +1201,35 @@ fn flag(r: &mut Reader<'_>) -> Result<bool, WireError> {
     }
 }
 
-/// A launch's chosen profile, none for what each program declares.
-fn profile(r: &mut Reader<'_>) -> Result<Option<Bits>, WireError> {
-    match r.u8()? {
-        tag::DECLARED => Ok(None),
-        tag::BITS_26 => Ok(Some(Bits::Bit26)),
-        tag::BITS_32 => Ok(Some(Bits::Bit32)),
-        _ => Err(WireError::Malformed),
-    }
+/// What the user chose for a launch's programs.
+fn choices(r: &mut Reader<'_>) -> Result<Choices, WireError> {
+    let profile = match r.u8()? {
+        tag::DECLARED => None,
+        tag::BITS_26 => Some(Bits::Bit26),
+        tag::BITS_32 => Some(Bits::Bit32),
+        _ => return Err(WireError::Malformed),
+    };
+    let depth = match r.u8()? {
+        tag::BY_AGE => None,
+        tag::COLOURS_16 => Some(Depth::Bits4),
+        tag::COLOURS_256 => Some(Depth::Bits8),
+        tag::ALL_COLOURS => Some(Depth::Bits32),
+        _ => return Err(WireError::Malformed),
+    };
+    Ok(Choices { profile, depth })
 }
 
-fn put_profile<R: Room>(w: &mut Writer<R>, profile: Option<Bits>) {
-    w.u8(match profile {
+fn put_choices<R: Room>(w: &mut Writer<R>, chosen: Choices) {
+    w.u8(match chosen.profile {
         None => tag::DECLARED,
         Some(Bits::Bit26) => tag::BITS_26,
         Some(Bits::Bit32) => tag::BITS_32,
+    });
+    w.u8(match chosen.depth {
+        None => tag::BY_AGE,
+        Some(Depth::Bits4) => tag::COLOURS_16,
+        Some(Depth::Bits8) => tag::COLOURS_256,
+        Some(Depth::Bits32) => tag::ALL_COLOURS,
     });
 }
 
@@ -1590,13 +1609,13 @@ impl Command<'_> {
             Self::Launch {
                 serial,
                 line,
-                profile,
+                chosen,
                 boots,
             } => {
                 w.u8(tag::LAUNCH);
                 w.u32(serial);
                 put_flag(w, boots);
-                put_profile(w, profile);
+                put_choices(w, chosen);
                 w.bytes(line);
             }
             Self::Quit { context } => {
@@ -1717,7 +1736,7 @@ impl<'a> Command<'a> {
                 tag::LAUNCH => Self::Launch {
                     serial: r.u32()?,
                     boots: flag(r)?,
-                    profile: profile(r)?,
+                    chosen: choices(r)?,
                     line: line(r)?,
                 },
                 tag::QUIT => Self::Quit { context: r.u32()? },

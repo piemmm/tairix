@@ -42,7 +42,7 @@ const VDU: VduDrivers = VduDrivers {
     byte: None,
     word: None,
     frames: |_| Ok(()),
-    latch: |_, _| {},
+    latch: |_, _| false,
     deadline: |_| None,
     next_frame: tairix_riscos_kernel::output::next_tick,
     desktop: tairix_riscos_kernel::output::no_desktop,
@@ -101,22 +101,24 @@ impl Run {
     }
 }
 
-/// `program`'s text run by `*BASIC -quit` (or `*BASIC64`), `keys` typed.
-pub fn run_program(basic: &str, program: &str, keys: &[u8]) -> Run {
+/// `program`, its text or tokenised, run by `*BASIC -quit` (or `*BASIC64`),
+/// `keys` typed.
+pub fn run_program(basic: &str, program: impl AsRef<[u8]>, keys: &[u8]) -> Run {
     run_within(basic, program, keys, 1 << 32)
 }
 
 /// As [`run_program`], the run spending at most `budget` instructions.
-pub fn run_within(basic: &str, program: &str, keys: &[u8], budget: u64) -> Run {
+pub fn run_within(basic: &str, program: impl AsRef<[u8]>, keys: &[u8], budget: u64) -> Run {
     run_in(kernel(SLOT_BYTES, keys), basic, program, budget)
 }
 
 /// As [`run_within`], in `kernel`.
-pub fn run_in(mut kernel: Kernel, basic: &str, program: &str, budget: u64) -> Run {
+pub fn run_in(mut kernel: Kernel, basic: &str, program: impl AsRef<[u8]>, budget: u64) -> Run {
+    let program = program.as_ref();
     let mut os = kernel.os();
     let length = u32::try_from(program.len()).expect("short");
     let at = os.rma_claim(length.max(4)).expect("room");
-    os.write_bytes(at, program.as_bytes()).expect("written");
+    os.write_bytes(at, program).expect("written");
     let line = format!("{basic} -quit @{at:08X},{:08X}", at + length);
     let entered = command(&mut os, &line);
     assert!(

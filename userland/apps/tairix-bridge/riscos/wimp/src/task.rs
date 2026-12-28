@@ -11,6 +11,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::context::ContextId;
 use tairix_riscos_kernel::desktop::message::{HEADER, MOST};
 use tairix_riscos_kernel::desktop::DesktopScreen;
@@ -79,7 +80,8 @@ pub(crate) struct Task {
     /// The window and the desktop's number of the open it was last asked,
     /// answered once it polls again.
     pub(crate) answering: Option<(u32, u32)>,
-    /// It has polled.
+    /// It has polled, since the last mode change: its next poll otherwise
+    /// leaves its drivers as the Wimp's drawing does.
     pub(crate) polled: bool,
 }
 
@@ -152,7 +154,7 @@ pub(crate) struct Tasks {
     pub(crate) last: usize,
     /// The task waiting on the clock for the next null event any task is due,
     /// and when it is due.
-    pub(crate) timed: Option<(u32, u64)>,
+    pub(crate) timed: Option<(u32, Moment)>,
 }
 
 /// What a context holds of the Wimp's, which its end gives back.
@@ -210,6 +212,13 @@ impl Tasks {
     /// The tasks in the order of the table.
     pub(crate) fn tasks(&self) -> impl Iterator<Item = &Task> {
         self.slots.iter().filter_map(|slot| slot.task.as_ref())
+    }
+
+    /// Every task's next poll its first again.
+    pub(crate) fn poll_afresh(&mut self) {
+        for task in self.slots.iter_mut().filter_map(|slot| slot.task.as_mut()) {
+            task.polled = false;
+        }
     }
 
     /// The first task after slot `after`, or from the first slot for none,
@@ -473,9 +482,13 @@ fn admitted(
         os.rma_free(name_at)?;
         return Err(os.no_memory());
     };
+    os.forget_asked_screen();
+    // The depth it starts at stays its own, whatever it goes on to run.
+    let depth = os.desktop_depth();
     if let Err(fail) = crate::commandwindow::forget(os)
         .and_then(|()| os.hold_context_extension(TaskOf::Task(handle), ended))
-        .and_then(|()| os.show_desktop())
+        .and_then(|()| os.set_desktop_depth(depth))
+        .and_then(|()| crate::mode::show(os))
     {
         close(os, handle)?;
         return Err(fail);
@@ -493,7 +506,7 @@ fn admitted(
 
 /// The current SWI left to be performed again once the context is woken or
 /// the clock reaches `until`.
-pub(crate) fn wait(os: &mut Os<'_>, until: Option<u64>) -> Fail {
+pub(crate) fn wait(os: &mut Os<'_>, until: Option<Moment>) -> Fail {
     os.wait_for_wake(until)
         .unwrap_or_else(|| crate::not_here(os))
 }

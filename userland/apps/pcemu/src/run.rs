@@ -48,8 +48,7 @@ mod program {
     use tairix_abi::window_ipc::{
         AlertOutcome, AlertSeverity, AlertSpec, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel,
         AppMenuRow, AppMenuSymbol, ClipboardKind, CursorShape, DocumentName, KeyboardMode,
-        MenuOutcome, PickPurpose, PointerAction, SaveFormats, WindowEvent, WindowRegion,
-        WindowSizeState,
+        PickPurpose, PointerAction, SaveFormats, WindowEvent, WindowRegion, WindowSizeState,
     };
     use tairix_abi::{Errno, SPAWN_SELF};
     use tairix_appdata::open_blob;
@@ -66,7 +65,7 @@ mod program {
     use tairix_machines::assistant::{self as assistance, Assistant};
     use tairix_machines::debugger::{self as machine_debugger, Ask};
     use tairix_machines::keeping::{Ended, Suspends};
-    use tairix_machines::menu::{card_command, card_menu, CardCommand, Followed};
+    use tairix_machines::menu::{card_command, card_menu, Answered, CardCommand, Followed};
     use tairix_machines::paint::{owe_painted, repaint_once};
     use tairix_machines::record::Kept;
     use tairix_machines::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
@@ -102,7 +101,7 @@ mod program {
     use tairix_pcemu::front::{Ending, Host, HostEvent, Refused, StartError};
     use tairix_pcemu::link::layout::Layout;
     use tairix_pcemu::link::{
-        FixedDisk, Form, InsertRefusal, Installed, Setup, Text, Unkept, COMPILE_WINDOW,
+        Fill, FixedDisk, Form, InsertRefusal, Installed, Setup, Text, Unkept, COMPILE_WINDOW,
     };
     use tairix_pcemu::machine::Template;
     use tairix_pcemu::roles::{self, HeldCompiler, Interpret};
@@ -179,14 +178,9 @@ mod program {
     /// silently: many times what an open takes.
     const SOUND_GRACE_NS: u64 = 5_000_000_000;
 
-    /// Sound the front-end keeps beyond the stream's ring, and the latency it
-    /// asks the stream for, in frames at its rate: a few frames' worth of
-    /// the machine at sixty a second.
+    /// Sound the front-end keeps beyond the stream's ring, in frames at its
+    /// rate: a few frames' worth of the machine at sixty a second.
     const SOUND_WAITING_FRAMES: u32 = 16_384;
-    const LATENCY_FRAMES: u32 = 2_048;
-    /// The machine's frames a second: the least it is asked to keep queued
-    /// is one of them, at the rate granted.
-    const MACHINE_FRAMES_PER_SECOND: u32 = 60;
 
     /// What a stream is opened at when the service offers nothing better.
     const SOUND_RATE: u32 = 44_100;
@@ -601,7 +595,6 @@ mod program {
             rate: SOUND_RATE,
             exact_rate: false,
             channels: ChannelMap::STEREO,
-            latency_frames: LATENCY_FRAMES,
             backlog_frames: SOUND_WAITING_FRAMES,
             wakes,
             pace: Pace::Clock,
@@ -1685,15 +1678,10 @@ mod program {
         }
     }
 
-    /// The setup machine `machine` starts with at a stream of `rate`, which
-    /// it keeps `target` frames queued in, its disks `sectors` long; none
-    /// without secure bytes to key its cache with, so no guest can choose
-    /// which of its sectors collide.
-    fn setup(
-        machine: &Machine,
-        sectors: [Option<u64>; 2],
-        (rate, target): (u32, u32),
-    ) -> Option<Setup> {
+    /// The setup machine `machine` starts with at a stream of `rate`, its
+    /// disks `sectors` long; none without secure bytes to key its cache with,
+    /// so no guest can choose which of its sectors collide.
+    fn setup(machine: &Machine, sectors: [Option<u64>; 2], rate: u32) -> Option<Setup> {
         let mut config = machine.config;
         config.sound.stream_rate = rate;
         let mut seed = [0u8; tairix_hash::HashSeed::LEN];
@@ -1715,7 +1703,6 @@ mod program {
         Some(Setup {
             config,
             fixed,
-            audio_target: target,
             room: worker_ceiling(WorkerMemory::Documents),
             seed,
             band: tairix_rt::pressure::gauge().band(),
@@ -2608,11 +2595,7 @@ mod program {
             match win.event(&mut self.client, event, (looks, interval)) {
                 LibraryEvent::Nothing => {}
                 LibraryEvent::Closed => self.close_shelf(),
-                LibraryEvent::Menu {
-                    open_id,
-                    item,
-                    kept,
-                } => self.card_answered(open_id, item, kept),
+                LibraryEvent::Menu(answer) => self.card_answered(answer),
                 LibraryEvent::Request(request) => self.request(request),
             }
         }
@@ -2690,27 +2673,18 @@ mod program {
             }
         }
 
-        /// Row `item` of the card menu `open_id` was chosen, with the menu
-        /// `kept` up or ending with it; with no row it ended without one.
-        fn card_answered(&mut self, open_id: u64, item: Option<AppMenuItemId>, kept: bool) {
-            let Some(id) = self
-                .card_menu
-                .as_ref()
-                .filter(|card| card.open() == open_id)
-                .map(Followed::kind)
-            else {
+        /// A card's menu answered `answer`.
+        fn card_answered(&mut self, answer: Answered) {
+            let chosen = library_window::answered(APP_NAME, answer, &mut self.card_menu);
+            let Some((id, item)) = chosen else {
                 return;
             };
-            if !kept {
-                self.card_menu = None;
-            }
-            match item.map(card_command) {
-                None => {}
-                Some(CardCommand::Start) => self.request(Request::Start(id)),
-                Some(CardCommand::Settings) => self.request(Request::Settings(id)),
-                Some(CardCommand::Duplicate) => self.request(Request::Duplicate(id)),
-                Some(CardCommand::Delete) => self.request(Request::Delete(id)),
-                Some(CardCommand::Machine(item)) => {
+            match card_command(item) {
+                CardCommand::Start => self.request(Request::Start(id)),
+                CardCommand::Settings => self.request(Request::Settings(id)),
+                CardCommand::Duplicate => self.request(Request::Duplicate(id)),
+                CardCommand::Delete => self.request(Request::Delete(id)),
+                CardCommand::Machine(item) => {
                     let command = machine_menu::command(item);
                     if let (Some(n), Some(command)) = (self.machine_index(id), command) {
                         self.machine_command(n, command);
@@ -2732,15 +2706,8 @@ mod program {
                 let (Some(up), Some(rows)) = (machine.menu.as_mut(), rows) else {
                     continue;
                 };
-                let open = up.open();
-                if let Some(rows) = up.follow(rows) {
-                    library_window::restate(
-                        &mut self.client,
-                        (APP_NAME, machine.window.pane.id()),
-                        open,
-                        rows,
-                    );
-                }
+                let window_id = machine.window.pane.id();
+                library_window::follow(&mut self.client, (APP_NAME, window_id), up, rows);
             }
             let Some(window_id) = self.shelf.as_ref().map(LibraryWindow::id) else {
                 self.card_menu = None;
@@ -2751,10 +2718,7 @@ mod program {
                 .as_ref()
                 .and_then(|card| self.card_rows(card.kind()));
             if let (Some(card), Some(rows)) = (self.card_menu.as_mut(), rows) {
-                let open = card.open();
-                if let Some(rows) = card.follow(rows) {
-                    library_window::restate(&mut self.client, (APP_NAME, window_id), open, rows);
-                }
+                library_window::follow(&mut self.client, (APP_NAME, window_id), card, rows);
             }
         }
 
@@ -3179,16 +3143,10 @@ mod program {
             } = *launched;
             let sectors = [machine.disk_sectors(0), machine.disk_sectors(1)];
             let [read, write, _] = machine_tokens(self.machines[n].slot);
-            // The latency granted, which the stream's clock paces the machine
-            // by: what its sound keeps queued to play on without a gap.
-            let stream =
-                self.machines[n]
-                    .sound
-                    .as_ref()
-                    .map_or((SOUND_RATE, LATENCY_FRAMES), |playback| {
-                        let rate = playback.grant().rate.hz();
-                        (rate, playback.target(MACHINE_FRAMES_PER_SECOND))
-                    });
+            let rate = self.machines[n]
+                .sound
+                .as_ref()
+                .map_or(SOUND_RATE, |playback| playback.grant().rate.hz());
             for (drive, file) in disks.into_iter().enumerate() {
                 let Some(file) = file else { continue };
                 let job = DiskJob::Attach {
@@ -3201,7 +3159,7 @@ mod program {
                     return;
                 }
             }
-            let Some(setup) = setup(&machine, sectors, stream) else {
+            let Some(setup) = setup(&machine, sectors, rate) else {
                 self.stop(
                     n,
                     Some(String::from(
@@ -3601,21 +3559,15 @@ mod program {
         }
 
         fn machine_event(&mut self, n: usize, event: &WindowEvent) {
+            if let Some(answer) = Answered::of(event) {
+                let up = &mut self.machines[n].menu;
+                if let Some((menu, item)) = library_window::answered(APP_NAME, answer, up) {
+                    self.bar_menu_command(n, menu, item);
+                }
+                return;
+            }
             match *event {
                 WindowEvent::CloseRequested { .. } => self.close(n),
-                WindowEvent::MenuClosed {
-                    open_id, outcome, ..
-                } => self.menu_closed(n, open_id, outcome),
-                WindowEvent::MenuChosen { open_id, item, .. } => {
-                    let chosen = self.machines[n]
-                        .menu
-                        .as_ref()
-                        .filter(|up| up.open() == open_id)
-                        .map(Followed::kind);
-                    if let Some(menu) = chosen {
-                        self.bar_menu_command(n, menu, item);
-                    }
-                }
                 WindowEvent::FilePicked {
                     window_id,
                     handle,
@@ -3705,21 +3657,6 @@ mod program {
                     window.ask(client, Asks::default(), name);
                 }
                 _ => {}
-            }
-        }
-
-        /// Machine `n`'s menu closed with `outcome`.
-        fn menu_closed(&mut self, n: usize, open_id: u64, outcome: MenuOutcome) {
-            let machine = &mut self.machines[n];
-            let Some(menu) = machine
-                .menu
-                .take_if(|up| up.open() == open_id)
-                .map(|up| up.kind())
-            else {
-                return;
-            };
-            if let MenuOutcome::Chosen(item) = outcome {
-                self.bar_menu_command(n, menu, item);
             }
         }
 
@@ -4879,18 +4816,21 @@ mod program {
         }
     }
 
-    /// Play `pcm` on a machine's sound: the frames the machine should render
-    /// ahead next, if it has sound. A stream that fails is let go into
+    /// Play `pcm` on a machine's sound: how its queue then stands, if it has
+    /// sound, for the machine to steer by. A stream that fails is let go into
     /// `closings`, the machine playing on silently, and `notes` says why.
     fn play(
         sound: &mut Option<Playback>,
         pcm: &[u8],
         closings: &mut Closings,
         notes: &mut Vec<(String, String)>,
-    ) -> Option<u32> {
+    ) -> Option<Fill> {
         let playback = sound.as_mut()?;
         match playback.play(pcm) {
-            Ok(()) => Some(playback.queued().unwrap_or(0)),
+            Ok(()) => Some(Fill {
+                frames: playback.queued().unwrap_or(0),
+                target: playback.target(),
+            }),
             Err(why) => {
                 silenced(sound, closings, notes, why);
                 None

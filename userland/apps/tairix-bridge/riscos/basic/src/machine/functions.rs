@@ -131,10 +131,11 @@ pub(crate) enum Bracketed {
     Right,
     String,
     Point,
+    Tint,
 }
 
 impl Bracketed {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Subscript,
         Self::Instr,
         Self::Left,
@@ -142,6 +143,7 @@ impl Bracketed {
         Self::Right,
         Self::String,
         Self::Point,
+        Self::Tint,
     ];
 
     pub(crate) fn of(byte: u8) -> Option<Self> {
@@ -152,7 +154,7 @@ impl Bracketed {
     pub(crate) const fn least(self) -> u32 {
         match self {
             Self::Subscript | Self::Left | Self::Right => 1,
-            Self::Instr | Self::Mid | Self::String | Self::Point => 2,
+            Self::Instr | Self::Mid | Self::String | Self::Point | Self::Tint => 2,
         }
     }
 
@@ -160,7 +162,7 @@ impl Bracketed {
     pub(crate) const fn most(self) -> u32 {
         match self {
             Self::Subscript => u32::MAX,
-            Self::Left | Self::Right | Self::String | Self::Point => 2,
+            Self::Left | Self::Right | Self::String | Self::Point | Self::Tint => 2,
             Self::Instr | Self::Mid => 3,
         }
     }
@@ -324,8 +326,13 @@ impl Machine<'_, '_> {
                 let quitting = self.flags & flag::QUIT_AT_END != 0;
                 self.operand_is(&truth_value(quitting))
             }
+            token::STATEMENT if self.peek()? == token::statement::TINT => {
+                self.ptr += 1;
+                self.expect(b'(', Error::MissingBracket)?;
+                bracketed(self, Bracketed::Tint)
+            }
             token::FUNCTION => self.prefixed_function(),
-            _ => Err(Error::Mistake.into()),
+            _ => Err(Error::NoSuchVariable.into()),
         }
     }
 
@@ -339,7 +346,7 @@ impl Machine<'_, '_> {
                 self.os.perform(X | sound::Q_BEAT, &mut regs)?;
                 self.operand_is(&Value::Int(regs.r[0].cast_signed()))
             }
-            _ => Err(Error::Mistake.into()),
+            _ => Err(Error::NoSuchVariable.into()),
         }
     }
 
@@ -569,10 +576,15 @@ impl Machine<'_, '_> {
                 }
                 Value::Str(out)
             }
-            Bracketed::Point => {
+            Bracketed::Point | Bracketed::Tint => {
                 let x = self.int_value(&args[0])?;
                 let y = self.int_value(&args[1])?;
-                Value::Int(self.point(x, y)?)
+                let (colour, tint) = self.point(x, y)?.unwrap_or((-1, 0));
+                Value::Int(if function == Bracketed::Point {
+                    colour
+                } else {
+                    tint
+                })
             }
             Bracketed::Subscript => return Err(Error::StackCorrupt.into()),
         };
@@ -771,16 +783,14 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// `POINT(x, y)`: the colour at a graphics point, -1 off the screen.
-    fn point(&mut self, x: i32, y: i32) -> Step<i32> {
+    /// The colour and tint at a graphics point, none off the screen: what
+    /// `POINT(x, y)` and `TINT(x, y)` read.
+    fn point(&mut self, x: i32, y: i32) -> Step<Option<(i32, i32)>> {
         let mut regs = Regs::default();
         regs.r[..2].copy_from_slice(&[x.cast_unsigned(), y.cast_unsigned()]);
         self.os.perform(X | swi::READ_POINT, &mut regs)?;
-        Ok(if regs.r[4] == 0 {
-            regs.r[2].cast_signed()
-        } else {
-            -1
-        })
+        let read = (regs.r[2].cast_signed(), regs.r[3].cast_signed());
+        Ok((regs.r[4] == 0).then_some(read))
     }
 
     /// `GET` and `GET$`: a key read from User mode, the machine resumed with

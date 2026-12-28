@@ -162,8 +162,8 @@ const REPLY_MAX: usize = widest(&[
     WINDOW_RISCOS_SEEN_REPLY_LEN,
 ]);
 
-/// Why a round of input repaints, which is what decides the rectangle it
-/// presents (see [`present_damage`]).
+/// Why a round of input repaints, which is what decides the rectangles it
+/// presents (see [`present_damage_list`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Repaint {
     /// Nothing changed, so nothing is presented.
@@ -200,41 +200,22 @@ impl Repaint {
     }
 }
 
-/// The rectangle a round presents, or `None` when it presents nothing.
+/// The rectangles a round presents, each clipped to the window, or `None` when
+/// it presents nothing: an app paints each under a clip of its own, and
+/// presents them as they are rather than as the box spanning them.
 ///
-/// A [`Repaint::Reported`] round presents what its controls and host reported,
-/// clipped to the window — the whole point of reporting. A round that reported
-/// *nothing* presents the whole window instead of nothing at all: over-covering
-/// costs pixels, while under-covering would leave a stale frame on screen,
-/// because the session copies only what a present declares.
-///
-/// One definition, because every app that presents what it changed faces the
-/// same three cases.
+/// A [`Repaint::Reported`] round presents what its controls and host reported.
+/// One that reported *nothing* presents the whole window instead of nothing at
+/// all: over-covering costs pixels, while under-covering would leave a stale
+/// frame on screen, because the session shows only what a present declares.
+/// More rectangles than a present carries are merged the least they can be
+/// ([`DamageList::fitted`]), so a band's moving edges stay its edges rather
+/// than becoming its area.
 ///
 /// Presenting less than the whole window is sound because the frame a present
 /// is drawn into is first brought up to date with what the window's other
-/// frame was presented with since (`WindowPane::present_list`), so it holds the
-/// rest of the window's current pixels.
-///
-/// This is the box spanning everything reported, for an app that repaints one
-/// box; an app that paints each reported rectangle alone presents them as
-/// they are ([`present_damage_list`]).
-#[must_use]
-pub fn present_damage(mode: &DisplayMode, repaint: Repaint, damage: &Region) -> Option<DamageRect> {
-    match repaint {
-        Repaint::Nothing => None,
-        Repaint::Whole => Some(DamageRect::full(mode)),
-        Repaint::Reported => {
-            Some(damage_in(mode, damage.bounds()).unwrap_or_else(|| DamageRect::full(mode)))
-        }
-    }
-}
-
-/// The rectangles a round presents, each clipped to the window, or `None` when
-/// it presents nothing: [`present_damage`]'s three cases, for an app that
-/// paints each reported rectangle under its own clip. More rectangles than a
-/// present carries are merged the least they can be ([`DamageList::fitted`]),
-/// so a band's moving edges stay its edges rather than becoming its area.
+/// frames were presented with since (`WindowPane::present_list`), so it holds
+/// the rest of the window's current pixels.
 #[must_use]
 pub fn present_damage_list(
     mode: &DisplayMode,
@@ -337,7 +318,7 @@ impl Owed {
         match repaint {
             Repaint::Nothing => None,
             Repaint::Reported => parts,
-            Repaint::Whole => DamageList::fitted([DamageRect::full(mode)]),
+            Repaint::Whole => DamageList::whole(mode),
         }
     }
 }
@@ -391,37 +372,37 @@ impl DeclaredTip {
     }
 }
 
-/// The rectangle a retained window's present must repaint and send, or `None`
-/// when nothing of it lies inside the window.
+/// The rectangles a retained window's present must repaint and send, or `None`
+/// when nothing of them lies inside the window.
 ///
 /// The whole window when the session has `released` its copy, which holds
 /// none of the pixels a partial present would leave standing; otherwise
-/// `damage` grown over whatever an earlier present left `torn`. Either is
-/// clipped to the window, so a rectangle named past the surface is sent as
-/// the part inside it: recorded as torn when its present fails, it can never
-/// widen every later present into a rectangle the frame codec refuses.
+/// `damage` with whatever an earlier present left `torn`. Each is clipped to
+/// the window, so a rectangle named past the surface is sent as the part
+/// inside it: recorded as torn when its present fails, it can never make every
+/// later present one the frame codec refuses.
 #[must_use]
 pub fn retained_damage(
     mode: &DisplayMode,
     released: bool,
-    torn: Option<DamageRect>,
-    damage: DamageRect,
-) -> Option<DamageRect> {
+    torn: Option<DamageList>,
+    damage: &DamageList,
+) -> Option<DamageList> {
     if released {
-        return Some(DamageRect::full(mode));
+        return DamageList::whole(mode);
     }
-    let wanted = torn.map_or(damage, |torn| damage.union(torn));
-    let right = wanted.x.saturating_add(wanted.width_px).min(mode.width_px);
-    let bottom = wanted
-        .y
-        .saturating_add(wanted.height_px)
-        .min(mode.height_px);
-    (wanted.x < right && wanted.y < bottom).then(|| DamageRect {
-        x: wanted.x,
-        y: wanted.y,
-        width_px: right - wanted.x,
-        height_px: bottom - wanted.y,
-    })
+    let within = |rect: &DamageRect| {
+        let right = rect.x.saturating_add(rect.width_px).min(mode.width_px);
+        let bottom = rect.y.saturating_add(rect.height_px).min(mode.height_px);
+        (rect.x < right && rect.y < bottom).then(|| DamageRect {
+            x: rect.x,
+            y: rect.y,
+            width_px: right - rect.x,
+            height_px: bottom - rect.y,
+        })
+    };
+    let owed = torn.iter().flat_map(DamageList::rects);
+    DamageList::fitted(owed.chain(damage.rects()).filter_map(within))
 }
 
 /// The rectangles a present into a window shaped as `mode` sends: `damage`, or

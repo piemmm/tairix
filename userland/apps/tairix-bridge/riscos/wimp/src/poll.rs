@@ -18,6 +18,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::context::ContextId;
 use tairix_riscos_kernel::desktop::wimp::reason::{
     MOUSE_CLICK, NULL, POLL_WORD_NON_ZERO, REDRAW_WINDOW_REQUEST,
@@ -50,7 +51,7 @@ pub(crate) struct Polling {
     /// Where its poll word is, where it reads one.
     word: Option<u32>,
     /// When its next null event falls due, where not at once.
-    null_from: Option<u64>,
+    null_from: Option<Moment>,
 }
 
 impl Polling {
@@ -64,8 +65,8 @@ impl Polling {
     }
 
     /// When it is next due a null event, none where it takes none.
-    fn null_due(&self) -> Option<u64> {
-        (!self.masks(NULL)).then_some(self.null_from.unwrap_or(0))
+    fn null_due(&self) -> Option<Moment> {
+        (!self.masks(NULL)).then_some(self.null_from.unwrap_or_default())
     }
 }
 
@@ -134,14 +135,15 @@ enum Step {
     /// It waits for a wake, or the clock reaching `until`, having woken
     /// `wake` to run.
     Wait {
-        until: Option<u64>,
+        until: Option<Moment>,
         wake: Option<ContextId>,
     },
     /// It cannot wait, and the Wimp's order does not pick it.
     Refuse,
 }
 
-/// Task `handle`'s windows the whole screen at its first poll, as RISC OS
+/// Task `handle`'s windows the whole screen and its text at the graphics
+/// cursor at its first poll, and its first after a mode change, as RISC OS
 /// 5.30 leaves a task's then.
 fn first_poll(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     let first = crate::with_tasks(os, |tasks| {
@@ -184,6 +186,7 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
         return os.perform(X | EXIT, &mut Regs::default());
     };
     crate::mode::follow_desktop_screen(os, handle)?;
+    crate::mode::deepen(os)?;
     if let Some(lender) = crate::with_tasks(os, |tasks| tasks.hand_back(handle))? {
         os.wake(lender);
     }
@@ -191,8 +194,6 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
     crate::redraw::end(os)?;
     crate::shown::refresh_titles(os, handle)?;
     crate::bar::draw_changed(os, handle)?;
-    let started = os.now();
-    let pressed = crate::input::tick(os, started)?;
     let began = crate::with_tasks(os, |tasks| tasks.task(handle).and_then(|task| task.polling))?;
     let polling = if let Some(polling) = began {
         polling
@@ -204,7 +205,7 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
         fresh_polling(os, handle, pre.unwrap_or(mask), poll_word, earliest)?
     };
     crate::with_tasks(os, |tasks| tasks.begin_poll(handle, polling))?;
-    match serve(os, regs, (block, handle), (pressed, can_wait)) {
+    match serve(os, regs, (block, handle), can_wait) {
         Ok(Served::Given(given)) => given,
         Ok(Served::Waits(waited)) => Err(waited),
         // A poll waiting is performed again, as it stands.
@@ -232,13 +233,21 @@ fn serve(
     os: &mut Os<'_>,
     regs: &mut Regs,
     (block, handle): (u32, u32),
-    (pressed, can_wait): (Option<u64>, bool),
+    can_wait: bool,
 ) -> Result<Served, Fail> {
     loop {
         // Filters may claim what each turn gives for ever.
         os.yield_point().map_err(Fail::Unwind)?;
-        let weighed = weigh(os, pressed)?;
-        let now = os.now();
+        // What the user did while another task runs is that one's to read.
+        if crate::with_tasks(os, |tasks| {
+            tasks
+                .holder
+                .is_none_or(|holder| holder == Holder::Task(handle))
+        })? {
+            crate::input::take_up(os)?;
+        }
+        let weighed = weigh(os)?;
+        let now = os.moment();
         match ordered(os, &weighed, |tasks, due| {
             tasks.step(handle, now, due, can_wait)
         })? {
@@ -355,7 +364,7 @@ fn fresh_polling(
     let mut polling = Polling {
         mask,
         word,
-        null_from: earliest.map(|time| deadline(os, time)),
+        null_from: earliest.map(|time| Moment::of_tick(deadline(os, time))),
     };
     if os.work_done().saturating_sub(returned_at) < IDLE_WORK {
         let frame = os.next_frame();
@@ -375,8 +384,8 @@ fn word_at(os: &mut Os<'_>, at: u32) -> Result<u32, Fail> {
     Ok(at)
 }
 
-/// The monotonic time a 32-bit reading `time` names: the nearest after or at
-/// now, as the clock that wraps reads it, now itself for one past.
+/// The time on RISC OS's clock a 32-bit reading `time` names: the nearest
+/// after or at now, as the clock that wraps reads it, now itself for one past.
 fn deadline(os: &mut Os<'_>, time: u32) -> u64 {
     let now = os.now();
     let wrapped = u32::try_from(now % (1 << 32)).unwrap_or_default();
@@ -384,9 +393,9 @@ fn deadline(os: &mut Os<'_>, time: u32) -> u64 {
     now.saturating_add_signed(i64::from(ahead.max(0)))
 }
 
-/// What the poll's order weighs now, `pressed` when the press in progress
-/// next falls due.
-fn weigh(os: &mut Os<'_>, pressed: Option<u64>) -> Result<Weighed, Fail> {
+/// What the poll's order weighs now.
+fn weigh(os: &mut Os<'_>) -> Result<Weighed, Fail> {
+    let pressed = crate::input::tick(os)?;
     Ok(Weighed {
         words: poll_words(os)?,
         redraws: pending_redraws(os)?,
@@ -543,11 +552,11 @@ fn pending_redraws(os: &mut Os<'_>) -> Result<Vec<(u32, u32)>, Fail> {
     pending.ok_or_else(|| os.no_memory())
 }
 
-/// The processor given to the task due it, where no task holds it: what a
-/// task closing, a program giving up its wait to become one, or code storing
-/// to a waiting task's poll word leaves due. With nothing due, a desktop
-/// whose text or screen moved has a waiting task poll again, as a poll is
-/// where the change is followed.
+/// The processor given to the task due it, where no task holds it: what the
+/// user did, a task closing, a program giving up its wait to become one, or
+/// code storing to a waiting task's poll word leaves due. With nothing due,
+/// a desktop whose text or screen moved has a waiting task poll again, as a
+/// poll is where the change is followed.
 pub(crate) fn reschedule(os: &mut Os<'_>) {
     let free = crate::with_tasks(os, |tasks| {
         tasks.holder.is_none() && (tasks.tasks().next().is_some() || !tasks.starting.is_empty())
@@ -555,25 +564,36 @@ pub(crate) fn reschedule(os: &mut Os<'_>) {
     if !matches!(free, Ok(true)) {
         return;
     }
-    let now = os.now();
-    let Ok(weighed) = crate::input::tick(os, now).and_then(|pressed| weigh(os, pressed)) else {
-        return;
-    };
-    let due = ordered(os, &weighed, |tasks, due| tasks.choose(now, due, None));
-    let woken = match due {
-        Ok(Some(context)) => Some(context),
-        _ if desktop_moved(os) => crate::with_tasks(os, |tasks| {
+    let mut woken = due_now(os).ok().flatten();
+    if woken.is_none() && desktop_moved(os) {
+        woken = crate::with_tasks(os, |tasks| {
             tasks
                 .in_turn()
                 .find(|task| task.polling.is_some())
                 .map(|task| task.context)
         })
         .ok()
-        .flatten(),
-        _ => None,
-    };
+        .flatten();
+    }
     if let Some(context) = woken {
         os.wake(context);
+    }
+}
+
+/// The context of the task given the processor, where any is due anything:
+/// the desktop's input taken up first, and again where a click no task takes
+/// let go of the changes of the buttons behind it.
+fn due_now(os: &mut Os<'_>) -> Result<Option<ContextId>, Fail> {
+    loop {
+        crate::input::take_up(os)?;
+        let queued = crate::with_tasks(os, |tasks| tasks.queue.len())?;
+        let weighed = weigh(os)?;
+        let now = os.moment();
+        let due = ordered(os, &weighed, |tasks, due| tasks.choose(now, due, None))?;
+        let lost = crate::with_tasks(os, |tasks| tasks.queue.len())? < queued;
+        if due.is_some() || !lost || !os.desktop_input_waits() {
+            return Ok(due);
+        }
     }
 }
 
@@ -594,7 +614,7 @@ pub(crate) fn check_wakes(os: &mut Os<'_>) {
 
 impl Tasks {
     /// The null events `handle`'s poll is given due no sooner than `frame`.
-    fn pace_nulls(&mut self, handle: u32, frame: u64) {
+    fn pace_nulls(&mut self, handle: u32, frame: Moment) {
         if let Some(polling) = self.task_mut(handle).and_then(|task| task.polling.as_mut()) {
             polling.null_from = Some(polling.null_from.map_or(frame, |from| from.max(frame)));
         }
@@ -636,7 +656,7 @@ impl Tasks {
     /// poll words holding `words`. A poll that `can_wait` lets the processor
     /// go to the task the Wimp's order picks; one that cannot keeps it, and
     /// is given what is next only where that is its own.
-    fn step(&mut self, handle: u32, now: u64, due: Due<'_>, can_wait: bool) -> Step {
+    fn step(&mut self, handle: u32, now: Moment, due: Due<'_>, can_wait: bool) -> Step {
         let holds = self.holder == Some(Holder::Task(handle));
         if holds {
             if let Some(step) = self.take_granted(handle) {
@@ -691,7 +711,9 @@ impl Tasks {
     /// null event, or the press in progress, `pressed`, waits on the clock
     /// for it, woken to where another task should.
     fn wait_for_null(&mut self, handle: u32, pressed: Option<(u32, u64)>) -> Step {
-        let press = pressed.and_then(|(owner, due)| Some((due, owner, self.task(owner)?.context)));
+        let press = pressed.and_then(|(owner, due)| {
+            Some((Moment::of_tick(due), owner, self.task(owner)?.context))
+        });
         let earliest = self
             .tasks()
             .filter_map(|task| Some((task.polling?.null_due()?, task.handle, task.context)))
@@ -721,7 +743,7 @@ impl Tasks {
     /// another.
     pub(crate) fn choose(
         &mut self,
-        now: u64,
+        now: Moment,
         due: Due<'_>,
         only: Option<u32>,
     ) -> Option<ContextId> {
@@ -797,7 +819,7 @@ impl Tasks {
             self.task(owner)
                 .and_then(|task| task.polling)
                 .is_some_and(|polling| {
-                    !polling.masks(MOUSE_CLICK) && polling.null_from.unwrap_or(0) <= now
+                    !polling.masks(MOUSE_CLICK) && polling.null_from.unwrap_or_default() <= now
                 })
         });
         if let Some((owner, block)) = always {

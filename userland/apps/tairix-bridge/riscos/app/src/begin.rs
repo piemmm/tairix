@@ -12,8 +12,9 @@ use tairix_abi::Errno;
 use tairix_controls::{WindowFrame, WindowFurnitureState};
 use tairix_geometry::{Scale, REFERENCE_DPI};
 use tairix_image::OS_UNITS_PER_INCH;
+use tairix_riscos_kernel::clock::CENTISECOND_NS;
 use tairix_riscos_kernel::desktop::{DesktopScreen, Furniture};
-use tairix_riscos_kernel::os::{CENTISECOND_NS, UNIX_EPOCH};
+use tairix_riscos_kernel::os::UNIX_EPOCH;
 use tairix_riscos_session::protocol::{Zoned, SCREEN_MOST, ZONE_STORE_MOST};
 use tairix_theme::Theme;
 

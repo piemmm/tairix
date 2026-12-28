@@ -8,6 +8,7 @@ use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_riscos_filing::hostfs::protocol::Request;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::os::{Ending, Host, Kernel, Pulse};
 use tairix_riscos_kernel::relay::{Relayed, Side};
@@ -22,8 +23,8 @@ pub struct Relay<F> {
 }
 
 impl<F: FnMut(&[u8], &mut Vec<u8>) -> bool> Host for Relay<F> {
-    fn monotonic(&mut self) -> u64 {
-        0
+    fn monotonic(&mut self) -> Moment {
+        Moment::START
     }
 
     fn real_time(&mut self) -> u64 {
@@ -34,7 +35,7 @@ impl<F: FnMut(&[u8], &mut Vec<u8>) -> bool> Host for Relay<F> {
         Pulse::Continue
     }
 
-    fn wait(&mut self, _: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, _: Option<Moment>, _: Ending) -> Pulse {
         Pulse::Stop
     }
 

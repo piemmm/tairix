@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use tairix_colour::Rgb;
+use tairix_riscos_kernel::desktop::{Depth, WIMP_COLOURS};
 use tairix_riscos_kernel::os::{len32, Entry, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::colour_trans::{CURRENT, SPRITE_POINTER, TRANSFER_FUNCTION};
 
@@ -53,6 +54,11 @@ pub(super) fn select_table(os: &mut Os<'_>, regs: &mut Regs, generate: bool) -> 
         other => other,
     };
     let destination = destination(os, regs.r[2], regs.r[3])?;
+    if crate::vars::is_desktop(os, regs.r[2]) {
+        if let Some(depth) = depth_of(source.as_deref()) {
+            os.want_desktop_depth(depth);
+        }
+    }
     let Some(loadings) = loadings(os) else {
         return Ok(());
     };
@@ -84,11 +90,15 @@ pub(super) fn select_table(os: &mut Os<'_>, regs: &mut Regs, generate: bool) -> 
             .map(|&c| gcol_of_number(default_256_match(c, loadings, Look::Nearest)))
             .collect(),
         (None, Some(_)) => {
-            // A size asked is the descriptor's: no table built for it.
-            let at = if regs.r[4] == 0 {
-                0
-            } else {
-                thirty_two_k(os, &destination)?
+            // A size asked is the descriptor's: no table built for it. One of
+            // the current palette is its as it is, not as last read.
+            let at = match (regs.r[2], regs.r[3]) {
+                _ if regs.r[4] == 0 => 0,
+                (CURRENT, CURRENT) => {
+                    let now = palettes::current(os)?;
+                    thirty_two_k(os, &now)?
+                }
+                _ => thirty_two_k(os, &destination)?,
             };
             [GUARD, at, GUARD]
                 .iter()
@@ -116,6 +126,17 @@ pub(super) fn select_gcol_table(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), 
         .map(|&c| destination.gcol(c, loadings, Look::Nearest).to_le_bytes()[0])
         .collect();
     os.write_bytes(regs.r[4], &table)
+}
+
+/// The desktop that shows every one of a source's `colours`, none of them for
+/// one in direct colour: none for a source of no more than sixteen, which any
+/// desktop has.
+fn depth_of(colours: Option<&[Rgb]>) -> Option<Depth> {
+    match colours.map(<[Rgb]>::len) {
+        None => Some(Depth::Bits32),
+        Some(..=WIMP_COLOURS) => None,
+        Some(_) => Some(Depth::Bits8),
+    }
 }
 
 /// The table written at R4, or its size given in R4 where R4 is nought.

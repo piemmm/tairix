@@ -18,8 +18,9 @@ The queries:
 - `processes`, `ps` — list processes, one row per process.
 - `memory`, `mem` — kernel memory statistics (needs
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — the detected hardware tree (needs
-  `CAP_SYSINFO_HW`).
+- `hardware`, `hw` — the detected hardware tree, and one row for each
+  graphics device and each GPU: how busy it has been, the clock it runs at,
+  and its memory (needs `CAP_SYSINFO_HW`).
 - `identity`, `id` — machine identity and OS version.
 - `uptime` — time since boot and the boot wall-clock time.
 - `limits`, `rlimits` — your effective resource limits and live usage.

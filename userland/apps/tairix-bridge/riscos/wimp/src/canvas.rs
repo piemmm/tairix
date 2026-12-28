@@ -1,25 +1,27 @@
 //! The virtual screen a redraw draws on (`plans/RISCOS-EMULATOR.md` §9.3):
 //! the desktop's screen memory, as RISC OS draws every window on its one
-//! screen. Before a task is given a rectangle, what its window's surface
-//! shows there is put on the screen, so whatever the task reads back of the
-//! screen — through the VDU drivers or straight from its memory — is its
-//! window's; once the rectangle is drawn, it goes back into the surface,
-//! which is what the desktop shows.
+//! screen, at the depth its task sees the desktop at. Before a task is given
+//! a rectangle, what its window's surface shows there is put on the screen,
+//! so whatever the task reads back of the screen — through the VDU drivers or
+//! straight from its memory — is its window's; once the rectangle is drawn,
+//! it goes back into the surface, which is what the desktop shows.
 
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::memory::SCREEN;
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::READ_VDU_VARIABLES;
 use tairix_riscos_kernel::swi::X;
 
+use tairix_riscos_vdu::desktop::{line_bytes, Exchange};
+
 use crate::rect::Rect;
-use crate::surface::Surface;
+use crate::surface::{Surface, PIXEL};
 
 /// The VDU variables the screen is read through: `ScreenStart`,
 /// `LineLength`, `Log2BPP`, `XWindLimit` and `YWindLimit`.
 const VARIABLES: [u32; 6] = [148, 6, 9, 11, 12, u32::MAX];
-/// The bytes of a pixel.
-const PIXEL: u32 = DesktopScreen::PIXEL_BYTES;
+/// The pixels of a row exchanged at once with a screen of another depth.
+const EXCHANGED: usize = 256;
 
 /// The screen a redraw draws on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub(crate) struct Screen {
     line: u32,
     width: u32,
     height: u32,
+    depth: Depth,
 }
 
 impl Screen {
@@ -43,8 +46,27 @@ impl Screen {
         if let Some(screen) = output.desktop(os) {
             return Ok(Some(screen));
         }
-        os.show_desktop()?;
+        crate::mode::show(os)?;
         Ok(Output::read(os)?.desktop(os))
+    }
+
+    /// The desktop's, where its memory lies: the current context's while it
+    /// shows the desktop, whatever its task has output switched to.
+    pub(crate) fn desktop(os: &mut Os<'_>) -> Result<Self, Fail> {
+        let (desktop, depth) = (os.desktop_screen(), os.desktop_depth());
+        let (start, _) = os.area_extent(SCREEN)?;
+        Ok(Self {
+            start,
+            line: line_bytes(desktop, depth),
+            width: desktop.width,
+            height: desktop.height,
+            depth,
+        })
+    }
+
+    /// The bytes from a line of it to the next, and its lines.
+    pub(crate) const fn lines(self) -> (u32, u32) {
+        (self.line, self.height)
     }
 
     /// The whole of it, in OS units.
@@ -52,8 +74,12 @@ impl Screen {
         whole(self.width, self.height, eig)
     }
 
-    const fn at(self, column: u32, row: u32) -> u32 {
-        self.start + row * self.line + column * PIXEL
+    /// Where the pixel at `column` and `row` lies: its byte, and how many
+    /// pixels of that byte come before it.
+    const fn at(self, column: u32, row: u32) -> (u32, u32) {
+        let bit = column << self.depth.log2_bpp();
+        let byte = self.start + row * self.line + bit / 8;
+        (byte, (bit % 8) >> self.depth.log2_bpp())
     }
 }
 
@@ -99,16 +125,17 @@ impl Output {
 
     /// The screen it is, where it shows the desktop's mode.
     fn desktop(self, os: &Os<'_>) -> Option<Screen> {
-        let desktop = os.desktop_screen();
-        let shows = self.log2_bpp == DesktopScreen::LOG2_BPP
+        let (desktop, depth) = (os.desktop_screen(), os.desktop_depth());
+        let shows = self.log2_bpp == depth.log2_bpp()
             && self.right.wrapping_add(1) == desktop.width
             && self.top.wrapping_add(1) == desktop.height
-            && self.line >= desktop.width * PIXEL;
+            && self.line == line_bytes(desktop, depth);
         shows.then_some(Screen {
             start: self.start,
             line: self.line,
             width: desktop.width,
             height: desktop.height,
+            depth,
         })
     }
 }
@@ -163,58 +190,130 @@ pub(crate) fn bounds(os: &Os<'_>) -> Rect {
     whole(desktop.width, desktop.height, desktop.eig)
 }
 
-/// What `surface`, showing `visible`, shows of `rect` put on `screen`.
-pub(crate) fn show(
-    os: &mut Os<'_>,
+/// A window's surface, and the visible area it shows.
+pub(crate) type Shown = (Surface, Rect);
+
+/// A screen's pixels exchanged with those of the windows shown on it.
+pub(crate) struct Exchanged {
     screen: Screen,
-    surface: Surface,
-    visible: Rect,
-    rect: Rect,
-) -> Result<(), Fail> {
-    copy(os, screen, surface, visible, rect, true)
+    /// How, where the screen's are numbers of colours.
+    colours: Option<Exchange>,
 }
 
-/// What `screen` holds of `rect` taken back into `surface`, showing
-/// `visible`.
-pub(crate) fn keep(
-    os: &mut Os<'_>,
-    screen: Screen,
-    surface: Surface,
-    visible: Rect,
-    rect: Rect,
-) -> Result<(), Fail> {
-    copy(os, screen, surface, visible, rect, false)
-}
+impl Exchanged {
+    /// `screen`'s, the current context's, in the colours it shows now.
+    pub(crate) fn with(os: &mut Os<'_>, screen: Screen) -> Self {
+        Self {
+            screen,
+            colours: Exchange::with_screen(os),
+        }
+    }
 
-fn copy(
-    os: &mut Os<'_>,
-    screen: Screen,
-    surface: Surface,
-    visible: Rect,
-    rect: Rect,
-    onto_screen: bool,
-) -> Result<(), Fail> {
-    let eig = os.desktop_screen().eig;
-    let Some(span) = span(screen, surface, visible, rect, eig) else {
-        return Ok(());
-    };
-    for row in 0..span.down {
-        let on_screen = screen.at(span.screen.0, span.screen.1 + row);
-        let in_surface =
-            surface.pixels() + (span.surface.1 + row) * surface.stride() + span.surface.0 * PIXEL;
-        let (from, to) = if onto_screen {
-            (in_surface, on_screen)
-        } else {
-            (on_screen, in_surface)
+    pub(crate) const fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// What `surface`, showing `visible`, shows of `rect` put on the screen.
+    pub(crate) fn show(
+        &mut self,
+        os: &mut Os<'_>,
+        (surface, visible): Shown,
+        rect: Rect,
+    ) -> Result<(), Fail> {
+        self.copy(os, (surface, visible), rect, Way::OntoScreen)
+    }
+
+    /// What the screen holds of `rect` taken back into `surface`, showing
+    /// `visible`.
+    pub(crate) fn keep(
+        &mut self,
+        os: &mut Os<'_>,
+        (surface, visible): Shown,
+        rect: Rect,
+    ) -> Result<(), Fail> {
+        self.copy(os, (surface, visible), rect, Way::IntoSurface)
+    }
+
+    fn copy(
+        &mut self,
+        os: &mut Os<'_>,
+        (surface, visible): Shown,
+        rect: Rect,
+        way: Way,
+    ) -> Result<(), Fail> {
+        let screen = self.screen;
+        let eig = os.desktop_screen().eig;
+        let Some(span) = span(screen, surface, visible, rect, eig) else {
+            return Ok(());
         };
-        os.copy_bytes(from, to, span.across * PIXEL)?;
+        for row in 0..span.down {
+            let (on_screen, before) = screen.at(span.screen.0, span.screen.1 + row);
+            let in_surface = surface.pixels()
+                + (span.surface.1 + row) * surface.stride()
+                + span.surface.0 * PIXEL;
+            match (&mut self.colours, way) {
+                (Some(colours), way) => {
+                    let on_screen = (on_screen, before, screen.depth);
+                    exchange_row(os, colours, on_screen, in_surface, span.across, way)?;
+                }
+                (None, Way::OntoScreen) => {
+                    os.copy_bytes(in_surface, on_screen, span.across * PIXEL)?;
+                }
+                (None, Way::IntoSurface) => {
+                    os.copy_bytes(on_screen, in_surface, span.across * PIXEL)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which way a rectangle is copied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    OntoScreen,
+    IntoSurface,
+}
+
+/// `across` pixels of a row, from the one `before` others in the byte at
+/// `on_screen` on a paletted screen, and from `in_surface` in a surface,
+/// copied `way`.
+fn exchange_row(
+    os: &mut Os<'_>,
+    exchange: &mut Exchange,
+    (on_screen, before, depth): (u32, u32, Depth),
+    in_surface: u32,
+    across: u32,
+    way: Way,
+) -> Result<(), Fail> {
+    let mut bytes = [0; EXCHANGED + 1];
+    let mut copies = [0; EXCHANGED];
+    for done in (0..across).step_by(EXCHANGED) {
+        let count = (across - done).min(len32(EXCHANGED));
+        // A run is whole bytes, so each begins at the same place in its own.
+        let on_screen = on_screen + (done << depth.log2_bpp()) / 8;
+        let in_surface = in_surface + done * PIXEL;
+        let held = ((before + count) << depth.log2_bpp()).div_ceil(8);
+        let (bytes, copies) = (&mut bytes[..held as usize], &mut copies[..count as usize]);
+        os.read_bytes(on_screen, bytes)?;
+        match way {
+            Way::OntoScreen => {
+                os.read_words(in_surface, copies)?;
+                exchange.put(copies, bytes, before);
+                os.write_bytes(on_screen, bytes)?;
+            }
+            Way::IntoSurface => {
+                exchange.take(bytes, before, copies);
+                os.write_words(in_surface, copies)?;
+            }
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{span, Screen, Span};
+    use super::{span, Depth, Screen, Span};
     use crate::rect::Rect;
     use crate::surface::Surface;
 
@@ -223,6 +322,7 @@ mod tests {
         line: 640 * 4,
         width: 640,
         height: 480,
+        depth: Depth::Bits32,
     };
 
     fn surface(width: u32, height: u32) -> Surface {

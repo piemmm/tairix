@@ -6,8 +6,9 @@
 //!   [`Begin`](crate::protocol::Begin); the kernel is made from it through
 //!   the [`Session`] the worker's process gives, and the keyboard it names
 //!   selected.
-//! - **Scheduling.** Each context that can run has a turn of [`TURN`]
-//!   instructions in turn, the guest's measure of its time. One waiting on
+//! - **Scheduling.** Each context that can run has a turn in turn, a
+//!   centisecond by the port's clock and [`TURN`] instructions at most,
+//!   whatever work its instructions ask of the kernel. One waiting on
 //!   input or the clock runs again once that comes or its own timed work falls
 //!   due, one parked on a relay once its reply comes; the session's timed work
 //!   wakes one waiting context to take the clock's interrupt, not every one.
@@ -16,16 +17,21 @@
 //!   the worker waits on its port until the soonest deadline of a context
 //!   that may, so an idle session costs nothing. While the front end holds
 //!   the session nothing runs, not even a context waiting in place.
-//! - **Time.** The guest's clock is the port's since the session began; the
-//!   kernel makes up a second of a late clock's work at most and gives up the
-//!   rest, never racing it.
+//! - **Time.** The guest's clock is the port's since the session began, and
+//!   the port is heard every millisecond of a busy guest's running, by that
+//!   clock and not by the work done, so its interrupts and the front end's
+//!   commands come on time however slow the machine; the kernel makes up a
+//!   second of a late clock's work at most and gives up the rest, never
+//!   racing it.
 //! - **Input** for a context waits in its mailbox until the kernel reads it.
 //! - **Screens.** After each turn, and before the kernel waits in place for
 //!   input or the clock, the current context's screen is set beside what the
 //!   front end was told, and the lines drawn since go into the ring as its
-//!   room allows, then the text cursor and the pointer drawn over it. Lines it
-//!   had no room for go once the front end gives room back, each context with
-//!   lines waiting visited in turn while others run.
+//!   room allows, then the text cursor and the pointer drawn over it. A
+//!   machine's is shown as its chips latch a frame and at no other time, so
+//!   nothing its program has yet to finish is. Lines the ring had no room for
+//!   go once the front end gives room back, each context with lines waiting
+//!   visited in turn while others run.
 //! - **Memory.** After each turn what the context holds of its own, and what
 //!   the shared areas hold, are told where they changed.
 //! - **Relays** go out as events: one the kernel lets park waits for its
@@ -63,6 +69,7 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_filing::boot::{self, Report};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::context::{ContextError, ContextId};
 use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::error;
@@ -74,6 +81,7 @@ use tairix_riscos_kernel::os::{
 use tairix_riscos_kernel::start::StartId;
 use tairix_riscos_kernel::swi::os::{environment, CHANGE_ENVIRONMENT, CLI};
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_vdu::display;
 use tairix_sandbox::session::ShareWrite;
 use tairix_sandbox::{ProtoError, Waited, WorkerPort};
@@ -88,7 +96,7 @@ pub use port::End;
 use port::{Kept, Port, Reply};
 use tairix_riscos_kernel::desktop::{COMMAND_TITLE_MOST, TASK_NAME_MOST};
 
-/// The instructions a context runs in a turn before another may.
+/// The most instructions a context runs in a turn before another may.
 pub const TURN: u64 = 1 << 20;
 
 /// What the front end started a session with, as the worker keeps it for the
@@ -146,17 +154,17 @@ enum Standing {
     Ready,
     /// Its SWI waits for input, or the clock reaching `until`.
     Input {
-        until: Option<u64>,
+        until: Option<Moment>,
     },
     /// Its SWI waits for the clock to reach `until`.
     Clock {
-        until: u64,
+        until: Moment,
     },
     /// Its SWI waits for a relay's reply.
     Relay,
     /// Its SWI waits for a wake, or the clock reaching `until`.
     Wake {
-        until: Option<u64>,
+        until: Option<Moment>,
     },
 }
 
@@ -165,7 +173,7 @@ struct Live {
     kernel: ContextId,
     standing: Standing,
     /// When its own timed work falls due, as it stood after its last turn.
-    due: Option<u64>,
+    due: Option<Moment>,
     /// What the front end was last told it holds of its own.
     own: Option<Own>,
     /// It runs the boot sequence, whose failures are owed at its end.
@@ -187,7 +195,7 @@ impl Live {
 
     /// When the clock alone lets it run: its wait's end or its own timed
     /// work, for one waiting on the clock.
-    fn falls_due(&self) -> Option<u64> {
+    fn falls_due(&self) -> Option<Moment> {
         let until = match self.standing {
             Standing::Input { until } | Standing::Wake { until } => until,
             Standing::Clock { until } => Some(until),
@@ -251,6 +259,9 @@ struct Pointer {
 /// mode through the chips, which show the frame MEMC and VIDC1 latched.
 #[derive(Clone, Copy)]
 struct Screens {
+    /// Whether the picture may have changed since last asked: one that has
+    /// not is not to be read, the guest perhaps drawing the next.
+    moved: fn(&mut Os<'_>) -> bool,
     view: fn(&mut Os<'_>) -> Option<display::View>,
     line: fn(&mut Os<'_>, u32, &mut Vec<u32>) -> Result<(), Fail>,
     damage: fn(&mut Os<'_>, &mut dyn FnMut(u32, u32)),
@@ -259,6 +270,7 @@ struct Screens {
 
 impl Screens {
     const DRIVERS: Self = Self {
+        moved: |_| true,
         view: display::view,
         line: display::line,
         damage: |os, each| display::damage(os, each),
@@ -266,6 +278,7 @@ impl Screens {
     };
 
     const CHIPS: Self = Self {
+        moved: tairix_riscos_machine::display::moved,
         view: tairix_riscos_machine::display::view,
         line: tairix_riscos_machine::display::line,
         damage: tairix_riscos_machine::display::damage,
@@ -277,6 +290,8 @@ impl Screens {
 /// the lines cross in: the session's, held for the kernel's waits to reach.
 struct Display<P, S> {
     port: Rc<RefCell<Port<P>>>,
+    /// The contexts the front end was told of, each as the kernel names it.
+    contexts: Vec<(ContextId, Context)>,
     ring: Ring,
     seen: OrderedMap<Context, Seen>,
     /// The context whose waiting lines were last visited.
@@ -305,10 +320,13 @@ struct Display<P, S> {
     told: OrderedMap<Context, Told>,
 }
 
-/// The current context's screen shown, as after a turn and before the
-/// kernel waits in place for input or the clock.
+/// The current context's screen and the Wimp's windows shown, as after a
+/// turn and before the kernel waits in place for input or the clock.
 fn show<P: WorkerPort + 'static, S: ShareWrite + 'static>(os: &mut Os<'_>) {
-    os.with_extension::<Display<P, S>, _>(|display, os| display.show(os));
+    os.with_extension::<Display<P, S>, _>(|display, os| {
+        display.show(os);
+        display.show_desktop(os);
+    });
 }
 
 /// The text of the error block at `block`: none where it cannot be read.
@@ -383,6 +401,14 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
             }
             return;
         };
+        let moved = (self.screens.moved)(os);
+        let laid_out = self
+            .seen
+            .get(&context)
+            .is_some_and(|seen| laid_out_alike(&seen.screen, &screen));
+        if !moved && !laid_out {
+            return;
+        }
         let shown = display::shown(os);
         let Some(told) = self.noted(context, screen, shown.as_ref()) else {
             return;
@@ -396,14 +422,16 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
                 .borrow_mut()
                 .send(&Event::Screen { context, screen });
         }
-        if seen.shown != shown {
-            seen.shown = shown;
-            seen.pending.fill(true);
+        if moved {
+            if seen.shown != shown {
+                seen.shown = shown;
+                seen.pending.fill(true);
+            }
+            (self.screens.damage)(os, &mut |first, last| {
+                seen.pending
+                    .set_range(first as usize..last as usize + 1, true);
+            });
         }
-        (self.screens.damage)(os, &mut |first, last| {
-            seen.pending
-                .set_range(first as usize..last as usize + 1, true);
-        });
         let line_bytes = screen.width * 4;
         let per_record = (RECORD_MOST / line_bytes).max(1);
         let mut from = 0;
@@ -638,24 +666,24 @@ fn write_lines<S: ShareWrite>(
 /// What a launch runs once its context is made, and whom it is made for:
 /// the front end's launches by their serials, or the guest's start.
 enum Launching<'a> {
-    /// A command line, its programs on the profile the user chose where one
-    /// was, given the least slot where it runs an application's `!Boot`.
+    /// A command line, its programs run as the user `chose`, given the least
+    /// slot where it runs an application's `!Boot`.
     Line {
         serial: u32,
         line: &'a [u8],
-        profile: Option<Bits>,
+        chosen: Choices,
         boots: bool,
     },
     Boot {
         serial: u32,
     },
-    /// A start the guest asked for: its command line, on the slot and
-    /// profile it was asked with.
+    /// A start the guest asked for: its command line, its slot, and what the
+    /// user chose for its asker.
     Start {
         id: StartId,
         line: &'a [u8],
         slot: u32,
-        profile: Option<Bits>,
+        chosen: Choices,
     },
 }
 
@@ -674,7 +702,7 @@ struct Worker<P: WorkerPort, S> {
     last: Context,
     /// When the session's timed work falls due, as it stood after the last
     /// turn or launch.
-    session_due: Option<u64>,
+    session_due: Option<Moment>,
     slot_bytes: u32,
     /// The session is in machine mode, single-tasking.
     machine: bool,
@@ -784,6 +812,7 @@ where
     };
     let display = Display {
         port: Rc::clone(&port),
+        contexts: Vec::new(),
         ring: Ring::new(),
         seen: OrderedMap::new(),
         visited: BOOT,
@@ -931,13 +960,13 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
                 Kept::Launch {
                     serial,
                     ref line,
-                    profile,
+                    chosen,
                     boots,
                 } => {
                     let line = Launching::Line {
                         serial,
                         line,
-                        profile,
+                        chosen,
                         boots,
                     };
                     running && self.launch(&line)
@@ -962,7 +991,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
                 id: start.id,
                 line: &start.line,
                 slot: start.slot,
-                profile: start.profile,
+                chosen: start.chosen,
             };
             if !self.launch(&launching) {
                 self.kernel.os().return_start(start);
@@ -973,7 +1002,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
 
     /// Whether `live` can run now, the clock at `now`, for what it waits on
     /// itself.
-    fn can_run(&self, context: Context, live: &Live, now: u64) -> bool {
+    fn can_run(&self, context: Context, live: &Live, now: Moment) -> bool {
         let port = self.port.borrow();
         match live.standing {
             Standing::Ready => true,
@@ -1073,6 +1102,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             return;
         }
         self.last = context;
+        self.port.borrow_mut().begin_turn();
         let outcome = self.kernel.run(TURN);
         let parked = self.port.borrow_mut().parked.take();
         if let Some(serial) = parked.filter(|_| !matches!(outcome, Outcome::Waiting(Wait::Relay))) {
@@ -1103,35 +1133,27 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             live.due = deadlines.own;
         }
         show::<P, S>(&mut self.kernel.os());
-        self.show_desktop();
         self.tell_tasks();
         self.tell_memory(context);
     }
 
     /// The Wimp's windows shown where they changed.
     fn show_desktop(&mut self) {
-        let contexts = &self.contexts;
-        let context_of = |task: ContextId| {
-            contexts
-                .iter()
-                .find(|(_, live)| live.kernel == task)
-                .map(|(&context, _)| context)
-        };
         self.kernel
             .os()
-            .with_extension::<Display<P, S>, _>(|display, os| {
-                display.show_desktop(os, &context_of);
-            });
+            .with_extension::<Display<P, S>, _>(Display::show_desktop);
     }
 
     /// The desktop's input given the Window Manager, the user's answers to
     /// its menu in their place among the rest, or let go where there is none
-    /// to take it.
+    /// to take it; a program on the desktop waiting to read a key looks again.
     fn apply_desktop_input(&mut self) {
+        let mut came = false;
         loop {
             let Some(input) = self.port.borrow_mut().take_desktop_input() else {
-                return;
+                break;
             };
+            came = true;
             let mut os = self.kernel.os();
             if let Some(desktop) = os.wimp_desktop() {
                 // Input the Wimp has no room for is lost, as RISC OS loses
@@ -1142,6 +1164,15 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
                         (desktop.answer_menu)(&mut os, answered.answer())
                     }
                 };
+            }
+        }
+        if came {
+            let os = self.kernel.os();
+            for live in self.contexts.values_mut() {
+                if matches!(live.standing, Standing::Input { .. }) && os.shows_desktop(live.kernel)
+                {
+                    live.standing = Standing::Ready;
+                }
             }
         }
     }
@@ -1247,7 +1278,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
     /// shown a last time and its error's text read while they are there,
     /// then ended.
     fn program_ended(&mut self, context: Context, ended: Ended) {
-        show::<P, S>(&mut self.kernel.os());
+        self.show_left();
         let text = match ended {
             Ended::Error { block, number } => {
                 let mut os = self.kernel.os();
@@ -1267,8 +1298,8 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
     fn unmodelled(&mut self, context: Context, unmodelled: Unmodelled) {
         // Whether it had joined the desktop is told before that it stopped.
         self.tell_tasks();
+        self.show_left();
         let mut os = self.kernel.os();
-        show::<P, S>(&mut os);
         let ending = match unmodelled {
             Unmodelled::Access { address, write } => {
                 let bits26 = os.caller_bits() == Bits::Bit26;
@@ -1280,6 +1311,14 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             Unmodelled::System { .. } => Ending::Unmodelled(unmodelled),
         };
         self.ended(context, ending);
+    }
+
+    /// The current context's screen shown as its program leaves it: nothing
+    /// draws on, so it is what a machine's every later frame would be.
+    fn show_left(&mut self) {
+        let mut os = self.kernel.os();
+        os.vertical_sync();
+        show::<P, S>(&mut os);
     }
 
     /// The failures `report` kept, and the count it did not keep, told as
@@ -1329,6 +1368,17 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         self.forget(context);
     }
 
+    /// The display told that `kernel` is `context`: false where it has no
+    /// room to know it.
+    fn name_in_display(&mut self, kernel: ContextId, context: Context) -> bool {
+        self.kernel
+            .os()
+            .with_extension::<Display<P, S>, _>(|display, _| {
+                tairix_util::fallible::push(&mut display.contexts, (kernel, context))
+            })
+            .unwrap_or(false)
+    }
+
     /// `context`'s mailbox, screen and standing let go.
     fn forget(&mut self, context: Context) {
         let mut port = self.port.borrow_mut();
@@ -1340,6 +1390,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         self.kernel
             .os()
             .with_extension::<Display<P, S>, _>(|display, _| {
+                display.contexts.retain(|&(_, known)| known != context);
                 display.seen.remove(&context);
                 display.told.remove(&context);
             });
@@ -1408,13 +1459,17 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             task: None,
         };
         // A machine's programs run on its own profile, whatever was chosen.
-        let profile = match *launching {
-            Launching::Line { profile, .. } | Launching::Start { profile, .. } if !self.machine => {
-                profile
+        let chosen = match *launching {
+            Launching::Line { chosen, .. } | Launching::Start { chosen, .. } if !self.machine => {
+                chosen
             }
-            Launching::Line { .. } | Launching::Start { .. } | Launching::Boot { .. } => None,
+            Launching::Line { .. } | Launching::Start { .. } | Launching::Boot { .. } => {
+                Choices::NONE
+            }
         };
-        let bits = profile.unwrap_or_else(|| self.kernel.memory().layout().kernel_bits());
+        let bits = chosen
+            .profile
+            .unwrap_or_else(|| self.kernel.memory().layout().kernel_bits());
         let slot = match *launching {
             Launching::Line { boots: true, .. } => SLOT_LEAST.min(self.slot_bytes),
             Launching::Start { slot, .. } => slot,
@@ -1424,6 +1479,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         // none, so nothing of it is shown.
         let made = self.contexts.try_insert(context, ready).is_ok()
             && self.give_slot(bits, slot)
+            && self.name_in_display(kernel, context)
             && self.port.borrow_mut().open(context);
         if !made {
             refused(self, None);
@@ -1436,7 +1492,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
             return true;
         }
         self.port.borrow_mut().current = context;
-        self.kernel.os().choose_profile(profile);
+        self.kernel.os().choose(chosen);
         self.made(context, kernel, launching);
         true
     }
@@ -1462,7 +1518,7 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         let ran = match *launching {
             Launching::Line { line, .. } | Launching::Start { line, .. } => {
                 self.command_window(true);
-                self.command(line)
+                self.unbooted().and_then(|()| self.command(line))
             }
             // Every launch waits for the boot, so no prompt holds its end.
             Launching::Boot { .. } => {
@@ -1504,6 +1560,16 @@ impl<P: WorkerPort + 'static, S: ShareWrite + 'static> Worker<P, S> {
         let mut os = self.kernel.os();
         if let Some(desktop) = os.wimp_desktop().filter(|_| !self.machine) {
             let _ = (desktop.command_window)(&mut os, held);
+        }
+    }
+
+    /// A machine's program given what the boot gives any other session's: a
+    /// machine boots nothing.
+    fn unbooted(&mut self) -> Result<(), Fail> {
+        if self.machine {
+            boot::set_system(&mut self.kernel.os())
+        } else {
+            Ok(())
         }
     }
 

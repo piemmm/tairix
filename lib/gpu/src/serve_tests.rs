@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 
 use tairix_abi::gpu::{
-    decode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GPU_REGION_MAX, GPU_REGION_MIN,
+    decode_reply, GpuError, GpuOp, GpuRequest, GpuStatus, GpuUsage, GPU_REGION_MAX, GPU_REGION_MIN,
     MAX_CLIENT_CONTEXTS,
 };
 use tairix_abi::time::MonotonicClock;
@@ -46,6 +46,7 @@ impl MonotonicClock for HostClock {
 #[derive(Default)]
 struct TestChannel {
     replies: Mutex<HashMap<u64, Vec<u8>>>,
+    told: Mutex<Vec<(u64, Result<GpuUsage, Errno>)>>,
     answered: Condvar,
     grants: Mutex<HashMap<u64, (ProcId, Arc<Bytes>)>>,
     watched: Mutex<Vec<ProcId>>,
@@ -79,6 +80,10 @@ impl Channel for TestChannel {
             .expect("unpoisoned")
             .insert(ticket, frame.to_vec());
         self.answered.notify_all();
+    }
+
+    fn tell(&self, ticket: u64, usage: Result<GpuUsage, Errno>) {
+        self.told.lock().expect("unpoisoned").push((ticket, usage));
     }
 
     fn map(
@@ -1173,6 +1178,24 @@ fn a_closing_client_s_contexts_are_destroyed_by_a_worker_before_its_answer() {
     drop(held);
     drop(context);
     drop(client);
+}
+
+/// What the device has done is told by a worker: its clocks may be another
+/// process's to tell, and the loop waits on no one but its callers.
+#[test]
+fn a_question_of_what_the_device_has_done_is_a_worker_s_to_answer() {
+    let clock = Arc::new(crate::device_tests::Clock::default());
+    let (device, _) = crate::hardware::tests::device(&clock);
+    let served = Served::serving(device, 1, false);
+    served.hold();
+    served.server.tell(7, served.workers);
+    let told = || served.channel.told.lock().expect("unpoisoned").clone();
+    assert_eq!(told(), [], "no worker has run it yet");
+    clock.now.store(40, Ordering::SeqCst);
+    served.drain();
+    let usage = served.device.usage().expect("a device of this process");
+    assert_eq!((usage.busy_ns, usage.idle_ns), (0, 40));
+    assert_eq!(told(), [(7, Ok(usage))]);
 }
 
 /// A request in service as its client closes is served, and the `Close` is

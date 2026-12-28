@@ -10,8 +10,10 @@ The Acorn VDU vocabulary the BBC Micro's MOS and RISC OS share:
 - **Numbered modes** (`mode`): RISC OS 5's modes 0–53, each with the mode
   variables `OS_ReadModeVariable` reads for it; the variables' numbers, the
   `ModeFlags` bits and RISC OS 5's default mode.
-- **Palettes** (`palette`): the two- and four-colour modes' default colours,
-  and the 256-colour modes' default palette and the arrangement in which a
+- **Palettes** (`palette`): the two- and four-colour modes' default colours;
+  the desktop's sixteen, and which of them a sprite of two or four colours with
+  no palette is shown in; the 256-colour modes' default palette and the
+  arrangement in which a
   pixel's top four bits override the entry its low four select, as RISC OS 5
   programs it; a 256-colour pixel's colour number and tint and its GCOL, each
   from the other; a channel as VIDC1 held it, its top four bits; and the

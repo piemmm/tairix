@@ -45,7 +45,7 @@ mod program {
     use alloc::vec::Vec;
     use core::cell::Cell;
 
-    use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::driver::display::{DamageList, DisplayMode};
     use tairix_abi::fs::OpenFlags;
     use tairix_abi::input::KeyInput;
     use tairix_abi::window_ipc::{WindowEvent, WindowSizing};
@@ -830,14 +830,15 @@ mod program {
             &mut session.scaled,
         );
         let mut times = FrameTimes::new();
-        session
-            .window
-            .try_present(DamageRect::full(mode), |surface| {
-                view.draw_into(surface, scaled, |target| {
-                    renderer.render(target, &view, &scene, cache, runner, &Monotonic)
-                })
-                .map(|measured| times = measured)
-            })??;
+        let Some(whole) = DamageList::whole(mode) else {
+            return Ok(());
+        };
+        session.window.try_present(&whole, |surface| {
+            view.draw_into(surface, scaled, |target| {
+                renderer.render(target, &view, &scene, cache, runner, &Monotonic)
+            })
+            .map(|measured| times = measured)
+        })??;
         session.times = times;
         Ok(())
     }
@@ -1895,17 +1896,18 @@ mod program {
         if (mode.width_px, mode.height_px) != (frame.width(), frame.height()) {
             return Ok(());
         }
-        let presented = session
-            .window
-            .try_present(DamageRect::full(&mode), |surface| {
-                if (surface.width(), surface.height()) != (frame.width(), frame.height()) {
-                    return Err(ClientError::Viewport);
-                }
-                for (to, from) in surface.pixels_mut().iter_mut().zip(frame.pixels()) {
-                    *to = *from;
-                }
-                Ok(())
-            });
+        let Some(whole) = DamageList::whole(&mode) else {
+            return Ok(());
+        };
+        let presented = session.window.try_present(&whole, |surface| {
+            if (surface.width(), surface.height()) != (frame.width(), frame.height()) {
+                return Err(ClientError::Viewport);
+            }
+            for (to, from) in surface.pixels_mut().iter_mut().zip(frame.pixels()) {
+                *to = *from;
+            }
+            Ok(())
+        });
         // A window whose surface is not the extent its mode reports keeps its
         // last frame, and the next resize asks for another.
         match presented {

@@ -12,6 +12,7 @@ use super::{
     check_observation, format_observations, parse_observations, parse_scenarios, At, Flag, Item,
     Kind, Scenario, Step, Value, UNWRITTEN,
 };
+use crate::clock::Moment;
 use crate::memory::layout::APPLICATION;
 use crate::memory::Bits;
 use crate::os::{len32, Ending, Fail, Host, Kernel, Os, Pulse, Regs};
@@ -25,8 +26,8 @@ pub const SPACE: u32 = 0x10_0000;
 pub struct StillHost;
 
 impl Host for StillHost {
-    fn monotonic(&mut self) -> u64 {
-        0
+    fn monotonic(&mut self) -> Moment {
+        Moment::START
     }
 
     fn real_time(&mut self) -> u64 {
@@ -51,7 +52,7 @@ impl Host for StillHost {
         crate::relay::Relayed::Failed
     }
 
-    fn wait(&mut self, _: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, _: Option<Moment>, _: Ending) -> Pulse {
         Pulse::Stop
     }
 }

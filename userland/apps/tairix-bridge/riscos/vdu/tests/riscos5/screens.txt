@@ -506,7 +506,7 @@ case check_mode_valid
 10 FOR m%=0 TO 60 STEP 3:SYS "XOS_CheckModeValid",m% TO r0%,r1%;f%:PROCr("m"+STR$m%,r0%):PROCr(" c",f% AND 2)
 20 IF (f% AND 2)<>0 AND r1%<256 THEN PROCr(" alt",r1%)
 25 IF (f% AND 2)<>0 AND r1%>255 THEN PROCs(r1%)
-30 NEXT:DIM s% 64:s%!0=1:s%!4=800:s%!8=600:s%!12=3:s%!16=-1:s%!20=-1
+30 NEXT:DIM s% 64:s%!0=1:s%!4=20000:s%!8=600:s%!12=3:s%!16=-1:s%!20=-1
 40 SYS "XOS_CheckModeValid",s% TO r0%,r1%;f%:PROCr("sel",r0%):PROCr("selc",f% AND 2):PROCr("selalt",r1%)
 50 GOTO 9000
 60 DEFPROCs(a%):LOCAL k%:FOR k%=0 TO 9:PROCr(" alt"+STR$k%,a%!(k%*4)):NEXT:ENDPROC

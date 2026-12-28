@@ -8,6 +8,7 @@
 
 use tairix_riscos_arm::psr;
 
+use crate::clock::Moment;
 use crate::error::{Error, BAD_COMMAND};
 use crate::input::{Continuation, KEYBOARD, MOUSE};
 use crate::memory::layout::HIGH_ZERO_PAGE;
@@ -564,6 +565,10 @@ impl Os<'_> {
     /// `OS_Byte` &A8 to &FF: the variable becomes (old AND R2) EOR R1, R1
     /// its old value and R2 the next.
     fn variable_rule(&mut self, number: u8, regs: &mut Regs) {
+        if number == var::KEYBOARD_STATUS && self.on_desktop() {
+            let state = self.byte_var(number);
+            self.set_byte_var(number, self.desktop_shifts(state));
+        }
         let old = self.byte_var(number);
         let new = (old & regs.byte(2)) ^ regs.byte(1);
         self.set_byte_var(number, new);
@@ -756,7 +761,7 @@ impl Os<'_> {
     fn timed_read(&mut self, regs: &mut Regs, limit: u32) -> Result<(), Fail> {
         let deadline = match self.world.continuation.take() {
             Some(Continuation::Inkey { deadline }) => deadline,
-            _ => self.now() + u64::from(limit),
+            _ => Moment::of_tick(self.now() + u64::from(limit)),
         };
         loop {
             if let Some(c) = self.next_char()? {
@@ -765,7 +770,7 @@ impl Os<'_> {
                 regs.set_flag(psr::C, false);
                 return Ok(());
             }
-            if self.escape_set() || self.now() >= deadline {
+            if self.escape_set() || self.moment() >= deadline {
                 let value = if self.escape_set() { 0x1B } else { 0xFF };
                 regs.r[1] = value;
                 regs.r[2] = value;

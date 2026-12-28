@@ -114,11 +114,49 @@ impl Keyboard {
     }
 }
 
+/// Which low-level keys of a keyboard are down.
+pub(crate) struct Down([u64; KEYS / 64]);
+
+impl Down {
+    /// None of them.
+    pub(crate) const NONE: Self = Self([0; KEYS / 64]);
+
+    pub(crate) fn holds(&self, key: u32) -> bool {
+        self.0
+            .get(key as usize / 64)
+            .is_some_and(|word| word >> (key % 64) & 1 != 0)
+    }
+
+    /// Notes `key` down or up: whether it changed.
+    pub(crate) fn note(&mut self, key: u32, down: bool) -> bool {
+        let Some(word) = self.0.get_mut(key as usize / 64) else {
+            return true;
+        };
+        let bit = 1 << (key % 64);
+        let was = *word & bit != 0;
+        if down {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+        was != down
+    }
+
+    /// The highest down but `ignored`, the shifting keys passed over by
+    /// `shifting`; only the low and the extension ranges, where keys are,
+    /// are scanned.
+    fn highest(&self, ignored: Option<u32>, shifting: impl Fn(u32) -> bool) -> Option<u32> {
+        (0x220..0x300)
+            .rev()
+            .chain((0..0xA0).rev())
+            .find(|&key| Some(key) != ignored && self.holds(key) && !shifting(key))
+    }
+}
+
 /// One context's keys: which are down, the one repeating and the one
 /// before it, and the shifts, lights and pending Alt the handler last left.
 pub(crate) struct Raw {
-    /// Which low-level keys are down.
-    down: [u64; KEYS / 64],
+    down: Down,
     current: Option<u32>,
     old: Option<u32>,
     /// When the current key's next code falls due.
@@ -135,7 +173,7 @@ impl Raw {
     /// Every key up.
     pub(crate) const fn new() -> Self {
         Self {
-            down: [0; KEYS / 64],
+            down: Down::NONE,
             current: None,
             old: None,
             due: None,
@@ -145,44 +183,30 @@ impl Raw {
         }
     }
 
-    fn is_down(&self, key: u32) -> bool {
-        self.down
-            .get(key as usize / 64)
-            .is_some_and(|word| word >> (key % 64) & 1 != 0)
-    }
-
-    /// Notes `key` down or up: whether it changed.
-    fn note(&mut self, key: u32, down: bool) -> bool {
-        let Some(word) = self.down.get_mut(key as usize / 64) else {
-            return true;
-        };
-        let bit = 1 << (key % 64);
-        let was = *word & bit != 0;
-        if down {
-            *word |= bit;
-        } else {
-            *word &= !bit;
-        }
-        was != down
-    }
-
     /// The next code's deadline, for the clock.
     pub(crate) const fn due(&self) -> Option<u64> {
         self.due
     }
-
-    /// The highest key down but `ignored`, the shifting keys passed over by
-    /// `shifting`; only the low and the extension ranges, where keys are,
-    /// are scanned.
-    fn rescan(&self, ignored: Option<u32>, shifting: impl Fn(u32) -> bool) -> Option<u32> {
-        (0x220..0x300)
-            .rev()
-            .chain((0..0xA0).rev())
-            .find(|&key| Some(key) != ignored && self.is_down(key) && !shifting(key))
-    }
 }
 
 impl Os<'_> {
+    /// The keys of the keyboard the current context reads: the desktop's
+    /// where it shows the desktop, else its own.
+    pub(crate) fn keys_down(&mut self) -> &mut Down {
+        if self.on_desktop() {
+            &mut self.world.desktop.devices.keys
+        } else {
+            &mut self.world.keyboard.raw.down
+        }
+    }
+
+    /// Key `key` given `KeyV` going down or up, as its driver gives one.
+    pub(crate) fn key_driven(&mut self, key: u32, down: bool) -> Result<(), Unwind> {
+        let mut regs = Regs::default();
+        regs.r[..2].copy_from_slice(&[if down { DOWN } else { UP }, key]);
+        self.call_vector(vectors::KEY, &mut regs, Entry::SupervisorNoIrq)
+    }
+
     /// The installed handler's header.
     fn handler(&mut self) -> Result<Option<Handler>, Fail> {
         let Some((base, _)) = self.world.keyboard.handler else {
@@ -402,8 +426,9 @@ impl Os<'_> {
         self.call_handler(handler, code, &mut regs)
     }
 
-    /// The handler started afresh: every key up, its initialisation called,
-    /// then the keyboard's drivers asked to go on.
+    /// The handler started afresh: every key up, the mouse's buttons among
+    /// them, its initialisation called, then the keyboard's drivers asked to
+    /// go on.
     pub(crate) fn enable_keyboard(&mut self) -> Result<(), Fail> {
         let keyboard = &mut self.world.keyboard;
         let raw = &mut keyboard.raw;
@@ -411,8 +436,10 @@ impl Os<'_> {
         raw.old = None;
         raw.due = None;
         raw.leds = None;
-        raw.down = [0; KEYS / 64];
+        raw.down = Down::NONE;
         keyboard.enabled = false;
+        self.world.input.typing.mouse.let_go();
+        let keyboard = &mut self.world.keyboard;
         let Some(id) = keyboard.id else {
             return Ok(());
         };
@@ -475,7 +502,7 @@ impl Os<'_> {
 
     /// Key `key` down or up.
     fn key_transition(&mut self, key: u32, down: bool) -> Result<(), Fail> {
-        if (key as usize) < KEYS && !self.world.keyboard.raw.note(key, down) {
+        if (key as usize) < KEYS && !self.keys_down().note(key, down) {
             return Ok(());
         }
         let id = u32::from(self.world.keyboard.id.unwrap_or(NO_KEYBOARD));
@@ -539,11 +566,11 @@ impl Os<'_> {
     ) -> Result<Option<u32>, Fail> {
         let mut shifting = [0u64; KEYS / 64];
         for key in (0..0xA0).chain(0x220..0x300) {
-            if self.world.keyboard.raw.is_down(key) && self.shifting(handler, key)? {
+            if self.keys_down().holds(key) && self.shifting(handler, key)? {
                 shifting[key as usize / 64] |= 1 << (key % 64);
             }
         }
-        Ok(self.world.keyboard.raw.rescan(ignored, |key| {
+        Ok(self.keys_down().highest(ignored, |key| {
             shifting[key as usize / 64] >> (key % 64) & 1 != 0
         }))
     }
@@ -594,8 +621,8 @@ impl Os<'_> {
     /// extension keys by `index` in their ranges. No handler, no key down.
     pub(crate) fn internal_key_down(&mut self, key: u32, index: u32) -> Result<bool, Fail> {
         match key {
-            EXTENSION_1 => return Ok(self.world.keyboard.raw.is_down(0x100 + (index & 0x7F))),
-            EXTENSION_2 => return Ok(self.world.keyboard.raw.is_down(0x200 + (index & 0x7F))),
+            EXTENSION_1 => return Ok(self.keys_down().holds(0x100 + (index & 0x7F))),
+            EXTENSION_2 => return Ok(self.keys_down().holds(0x200 + (index & 0x7F))),
             _ => {}
         }
         let Some(handler) = self.handler()? else {
@@ -607,9 +634,8 @@ impl Os<'_> {
         } else {
             word.to_le_bytes().map(u32::from)
         };
-        Ok(keys
-            .iter()
-            .any(|&low| low != 0xFF && self.world.keyboard.raw.is_down(low)))
+        let down = self.keys_down();
+        Ok(keys.iter().any(|&low| low != 0xFF && down.holds(low)))
     }
 
     /// `OS_Byte` 121 and the scans: R1 at or above &80 tests that key, below
@@ -632,7 +658,7 @@ impl Os<'_> {
             };
             if let Some((start, pseudo)) = range {
                 for low in start + index..0x300 {
-                    if self.world.keyboard.raw.is_down(low) {
+                    if self.keys_down().holds(low) {
                         let pseudo = if low < 0x200 { pseudo } else { EXTENSION_2 };
                         regs.r[1] = pseudo | ((low & 0xFF) << 8);
                         regs.r[2] = 0;
@@ -718,9 +744,7 @@ impl Os<'_> {
             .cpu()
             .reg(tairix_riscos_arm::reg::Reg::field(0))
             & 7;
-        let mouse = &self.world.input.typing.mouse;
-        let (x, y, held) = (mouse.x, mouse.y, mouse.buttons);
-        self.pointer_moved(x, y, (held & !7) | buttons)?;
+        self.hold_mouse_buttons(buttons)?;
         self.return_to_lr();
         Ok(())
     }

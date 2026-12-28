@@ -35,7 +35,7 @@
 mod program {
     use core::cell::Cell;
 
-    use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::driver::display::{DamageList, DisplayMode};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::window_ipc::{AppBarClick, WindowEvent, WindowSizing};
@@ -48,9 +48,9 @@ mod program {
     use tairix_widgets::Gallery;
     use tairix_window::app::{self, AppWindow, Wake, EXIT_CHANNEL_LOST};
     use tairix_window::{
-        key_input_event, pointer_input_events, pointer_point, present_damage, scroll_input_events,
-        Desktop, EventDrain, EventError, EventMailbox, EventSource, Parked, Repaint, WindowClient,
-        WindowEvents,
+        key_input_event, pointer_input_events, pointer_point, present_damage_list,
+        scroll_input_events, Desktop, EventDrain, EventError, EventMailbox, EventSource, Parked,
+        Repaint, WindowClient, WindowEvents,
     };
 
     /// The gallery window's logical width in physical pixels.
@@ -174,9 +174,8 @@ mod program {
             self.window
                 .open(event_endpoint, mode, "widgets", WindowSizing::default())
                 .map_err(|err| app::fail(APP_NAME, err.code(), err))?;
-            if self
-                .present(gallery, theme, scale, mode, DamageRect::full(mode))
-                .is_err()
+            if DamageList::whole(mode)
+                .is_some_and(|whole| self.present(gallery, theme, scale, mode, &whole).is_err())
             {
                 self.close();
                 return Err(app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused"));
@@ -191,24 +190,20 @@ mod program {
             let _ = self.window.close();
         }
 
-        /// Draw the gallery, convert `damage` into the shared window region
-        /// (shaped as `mode`) and present that rectangle. With no window
-        /// open there is nothing to draw and nothing to report.
-        ///
-        /// The draw is clipped to `damage` too: everything outside it is
-        /// already in the surface from the last frame, and neither the
-        /// conversion nor the present would carry it.
+        /// Draw `damage` of the gallery, shaped as `mode`, and present it.
+        /// With no window open there is nothing to draw and nothing to
+        /// report.
         fn present(
             &mut self,
             gallery: &Gallery,
             theme: &Theme,
             scale: Scale,
             mode: &DisplayMode,
-            damage: DamageRect,
+            damage: &DamageList,
         ) -> Result<(), Errno> {
             let viewport = Rect::new(0, 0, mode.width_px, mode.height_px);
             let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
-            self.window.present(damage, |surface| {
+            self.window.present_list(damage, |surface| {
                 gallery.render(surface, viewport, scale, theme, font);
             })
         }
@@ -543,12 +538,15 @@ mod program {
             } else {
                 Repaint::Reported
             };
-            let presented = present_damage(mode, repaint, &damage);
+            let presented = present_damage_list(mode, repaint, &damage);
             damage.clear();
-            let Some(rect) = presented else {
+            let Some(parts) = presented else {
                 continue;
             };
-            if surface.present(gallery, theme, scale, mode, rect).is_err() {
+            if surface
+                .present(gallery, theme, scale, mode, &parts)
+                .is_err()
+            {
                 return app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused");
             }
         }

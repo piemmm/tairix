@@ -2669,6 +2669,37 @@ impl DesktopShell {
         Ok(sound)
     }
 
+    /// Step the notifications to `now_ns`, presenting what the frame changed:
+    /// a card read long enough leaving, or the popover arriving or gone.
+    /// Answers whether the last of them left the screen in it.
+    pub fn advance_notifications(&mut self, compositor: &mut Compositor, now_ns: u64) -> bool {
+        let taskbar = self.session.taskbar_mut();
+        if !taskbar.advance_notifications(now_ns, compositor.scale()) {
+            return false;
+        }
+        let left = !taskbar.notifications().has_notifications();
+        self.present(compositor);
+        left
+    }
+
+    /// `park_ns` shortened to the notifications' next step on a display
+    /// refreshing at `refresh`, or left as it is while nothing moves and
+    /// nothing is being read.
+    #[must_use]
+    pub fn notifications_park_deadline_ns(
+        &self,
+        now_ns: u64,
+        park_ns: u64,
+        refresh: RefreshRate,
+    ) -> u64 {
+        park_within(
+            park_ns,
+            self.session
+                .taskbar()
+                .notifications_next_step_in(now_ns, refresh),
+        )
+    }
+
     /// Show the screen-recording indicator while the desktop records the
     /// screen and take it down after, re-presenting the bar only when that
     /// moved its pixels.
@@ -3290,11 +3321,12 @@ impl DesktopShell {
             TaskbarResponse::WindowChosen { id } => {
                 self.tasks.raise(compositor, &mut self.router, id);
             }
-            // A user dismiss clears the notification from the model the
-            // session owns; the repaint latch it sets drives the settling
-            // present, closing the popover when the last one goes.
+            // A dismissed notification leaves as one read long enough does:
+            // the session's next step sets it going.
             TaskbarResponse::DismissNotification { producer, key } => {
-                self.session.taskbar_mut().clear_notification(producer, key);
+                self.session
+                    .taskbar_mut()
+                    .dismiss_notification(producer, key);
             }
             // The pointer finished its dwell on a slot that has a picker: the
             // shell holds the thumbnails it scaled while that dwell ran, so
@@ -3504,7 +3536,7 @@ impl DesktopShell {
             | InputResponse::ClientPointerMoved { .. }
             | InputResponse::ClientPointerPressed { .. }
             | InputResponse::ClientPointerReleased { .. }
-            | InputResponse::RawKey { .. }
+            | InputResponse::UntypedKey { .. }
             | InputResponse::LockedMotion { .. }
             | InputResponse::LockedButton { .. }
             | InputResponse::Ignored => return,

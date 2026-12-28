@@ -497,7 +497,7 @@ fn invalidate_cache(os: &mut Os<'_>) -> Result<(), Fail> {
 
 /// The current mode's colours made stale, to be read again when next
 /// wanted.
-fn make_stale(os: &mut Os<'_>) {
+pub(crate) fn make_stale(os: &mut Os<'_>) {
     if let Some(state) = os.extension::<State>() {
         state.current = None;
     }

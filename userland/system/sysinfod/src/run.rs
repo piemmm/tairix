@@ -49,12 +49,16 @@ mod program {
     extern crate alloc;
 
     use alloc::vec::Vec;
+    use core::num::NonZeroUsize;
 
     use tairix_abi::audio::{AudioDeviceDescriptor, StreamDescriptor};
     use tairix_abi::display_ipc::{
         decode_stats_reply, DisplayRequest, DisplayStats, DISPLAY_ENDPOINT, DISPLAY_STATS_REPLY_LEN,
     };
     use tairix_abi::driver::audio::StreamDirection;
+    use tairix_abi::gpu::{
+        self, GpuUsage, GPU_STATS_ENDPOINTS, GPU_STATS_REPLY_LEN, GPU_STATS_REQUEST,
+    };
     use tairix_abi::hwtree::HW_TREE_READ_START;
     use tairix_abi::net_ipc::{
         NetBondMemberRecord, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
@@ -503,8 +507,24 @@ mod program {
             page_raid(&RaidMembersPage, self.most_bytes)
         }
 
-        fn gpu_device_stats(&self, _caller: &Caller) -> Result<Vec<DisplayStats>, Errno> {
+        fn display_device_stats(&self, _caller: &Caller) -> Result<Vec<DisplayStats>, Errno> {
             read_graphics_devices()
+        }
+
+        fn gpu_usage(
+            &self,
+            _caller: &Caller,
+            node: u32,
+            asked: NonZeroUsize,
+        ) -> Result<GpuUsage, Errno> {
+            let mut reply = [0u8; GPU_STATS_REPLY_LEN];
+            let told = tairix_rt::call_within(
+                GPU_STATS_ENDPOINTS.endpoint(node),
+                &GPU_STATS_REQUEST,
+                &mut reply,
+                FORWARD_WITHIN_NS / asked.get() as u64,
+            )?;
+            gpu::decode_stats_reply(reply.get(..told).unwrap_or(&[]))
         }
 
         fn audio_devices(&self, _caller: &Caller) -> Result<Vec<AudioDeviceDescriptor>, Errno> {

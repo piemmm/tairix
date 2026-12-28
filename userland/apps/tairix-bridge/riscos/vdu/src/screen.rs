@@ -13,13 +13,11 @@
 //! 13).
 
 use tairix_riscos_arm::mmu::PAGE_SIZE;
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::memory::handler_reason as reason;
 use tairix_riscos_kernel::memory::layout::ScreenPlace;
 use tairix_riscos_kernel::memory::{AreaFlags, Bits, Create};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_riscos_kernel::swi::os::CHANGE_DYNAMIC_AREA;
-use tairix_riscos_kernel::swi::X;
 use tairix_vdu::mode::Flags;
 
 use crate::canvas::Canvas;
@@ -73,9 +71,10 @@ pub(crate) struct Screen {
     /// And where the screen's memory lies, as a mode change or the area
     /// moved does.
     pub(crate) laid_out: u32,
-    /// The desktop whose mode it shows, on the desktop's screen memory, as a
-    /// Wimp task's context and a program the desktop starts see it.
-    pub(crate) desktop: Option<DesktopScreen>,
+    /// The desktop whose mode it shows, and the depth it shows it at, on the
+    /// desktop's screen memory, as a Wimp task's context and a program the
+    /// desktop starts see it.
+    pub(crate) desktop: Option<(DesktopScreen, Depth)>,
 }
 
 impl Screen {
@@ -271,7 +270,7 @@ pub(crate) fn fit_desktop(os: &mut Os<'_>) -> Result<(), Fail> {
     let needed = needed(os).unwrap_or(0);
     let (_, size) = os.area_extent(AREA)?;
     if size > needed {
-        resize(os, needed.wrapping_sub(size))?;
+        os.change_desktop_screen(needed.wrapping_sub(size).cast_signed())?;
     }
     Ok(())
 }
@@ -306,13 +305,6 @@ fn make_desktop_area(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
         caller: Bits::Bit32,
     })
     .map(|_| ())
-}
-
-/// The screen area grown, or shrunk for a negative `bytes`.
-fn resize(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
-    let mut regs = Regs::default();
-    regs.r[..2].copy_from_slice(&[AREA, bytes]);
-    os.perform(X | CHANGE_DYNAMIC_AREA, &mut regs)
 }
 
 /// The drivers told where the current context's screen area now lies, and,

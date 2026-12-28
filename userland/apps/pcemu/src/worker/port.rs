@@ -10,7 +10,7 @@
 use super::cache::{SectorCache, BLOCK_SECTORS};
 use crate::folder::{Op, Refusal, Reply};
 use crate::link::{
-    Command, Event, Form, CREDITED_MOST, INPUT_WINDOW, MAX_MEDIA, MAX_RUN, TYPE_OVERHEAD,
+    Command, Event, Fill, Form, CREDITED_MOST, INPUT_WINDOW, MAX_MEDIA, MAX_RUN, TYPE_OVERHEAD,
     TYPE_WINDOW,
 };
 use crate::storage::{BlockDevice, MediaError, SECTOR};
@@ -132,7 +132,7 @@ pub struct Port<L> {
     /// Slots the front-end released while a disk waited.
     released: u32,
     /// The latest fill and band reported while a disk waited.
-    fill: Option<u32>,
+    fill: Option<Fill>,
     band: Option<PressureBand>,
     /// Host time spent waiting on answers since the run loop last asked.
     waited: Nanos,
@@ -293,7 +293,7 @@ impl<L: WorkerPort> Port<L> {
 
     /// The slots released, the latest fill and the latest band reported while
     /// a disk waited, each taken.
-    pub fn take_waiting_readings(&mut self) -> (u32, Option<u32>, Option<PressureBand>) {
+    pub fn take_waiting_readings(&mut self) -> (u32, Option<Fill>, Option<PressureBand>) {
         (
             core::mem::take(&mut self.released),
             self.fill.take(),
@@ -530,8 +530,8 @@ impl<L: WorkerPort> Port<L> {
                             .ok_or("a slot past any layout")?;
                         Ok(None)
                     }
-                    Command::Fill { frames } => {
-                        *fill = Some(frames);
+                    Command::Fill(reported) => {
+                        *fill = Some(reported);
                         Ok(None)
                     }
                     Command::Pressure(reported) => {

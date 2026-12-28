@@ -4,8 +4,9 @@
 //! trust, and a client decodes every reply from a driver it did not write.
 //! The invariants driven here:
 //!
-//! * decoding any byte image as a request, a reply to any op, a region span
-//!   or a served-GPU record never panics and never reads out of bounds;
+//! * decoding any byte image as a request, a reply to any op, a region span,
+//!   a served-GPU record or its statistics never panics and never reads out of
+//!   bounds;
 //! * anything accepted re-encodes to exactly the bytes it came from, so no
 //!   two frames mean one request and no reply reads as another op's;
 //! * an accepted span lies within the region it was checked against.
@@ -13,10 +14,12 @@
 //! A plain `cargo test` runs the fixed smoke sweep; `cargo xtask fuzz`
 //! extends the loop to a wall-clock budget.
 
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::gpu::{
-    decode_reply, encode_reply, GpuDeviceDescriptor, GpuError, GpuOp, GpuRequest, GpuStatus,
-    RegionSpan, GPU_CHANNEL_ENDPOINTS, GPU_MAX_BODY, GPU_MAX_REPLY, GPU_MAX_REQUEST,
-    GPU_REGION_MAX, GPU_REGION_MIN,
+    decode_reply, decode_stats_reply, encode_reply, encode_stats_reply, GpuDeviceDescriptor,
+    GpuDeviceStats, GpuError, GpuOp, GpuRequest, GpuStatus, GpuUsage, RegionSpan,
+    GPU_CHANNEL_ENDPOINTS, GPU_MAX_BODY, GPU_MAX_REPLY, GPU_MAX_REQUEST, GPU_REGION_MAX,
+    GPU_REGION_MIN,
 };
 use tairix_abi::Errno;
 use tairix_fuzzseed::Prng;
@@ -131,6 +134,51 @@ fn exercise_descriptor(bytes: &[u8]) {
     );
 }
 
+/// A usage any driver might tell.
+fn usage(rng: &mut Prng) -> GpuUsage {
+    let clock = |rng: &mut Prng| {
+        let max_hz = u64::from(rng.next_u32());
+        (max_hz > 0).then(|| ClockRate {
+            hz: rng.next_u64() % (max_hz + 1),
+            max_hz,
+        })
+    };
+    let mem_total_bytes = rng.next_u64() >> 8;
+    GpuUsage {
+        busy_ns: rng.next_u64(),
+        idle_ns: rng.next_u64(),
+        clock: clock(rng),
+        memory_clock: clock(rng),
+        mem_used_bytes: rng.next_u64() % (mem_total_bytes + 1),
+        mem_total_bytes,
+        contexts: rng.next_u32(),
+    }
+}
+
+/// `told` read back whole from its reply and its record, and either of them
+/// scrambled or cut short refused or read as exactly what it says.
+fn exercise_usage(told: GpuUsage, rng: &mut Prng) {
+    let mut reply = encode_stats_reply(Ok(told));
+    assert_eq!(decode_stats_reply(&reply), Ok(told));
+    scramble(&mut reply, 3, rng);
+    if let Ok(read) = decode_stats_reply(&reply[..rng.at_most(reply.len())]) {
+        assert_eq!(encode_stats_reply(Ok(read)), reply);
+    }
+    let mut record = GpuDeviceStats {
+        node: rng.next_u32(),
+        usage: told,
+    }
+    .to_le_bytes();
+    assert_eq!(
+        GpuDeviceStats::from_le_bytes(&record).map(|stats| stats.usage),
+        Ok(told)
+    );
+    scramble(&mut record, 3, rng);
+    if let Ok(read) = GpuDeviceStats::from_le_bytes(&record[..rng.at_most(record.len())]) {
+        assert_eq!(read.to_le_bytes(), record);
+    }
+}
+
 #[test]
 fn decoding_any_gpu_frame_never_panics() {
     let requests = request_seeds();
@@ -177,6 +225,8 @@ fn decoding_any_gpu_frame_never_panics() {
         .to_vec();
         scramble(&mut record, 2, &mut rng);
         exercise_descriptor(&record[..rng.at_most(record.len())]);
+
+        exercise_usage(usage(&mut rng), &mut rng);
 
         iteration += 1;
         if !tairix_fuzzseed::within_budget(deadline) && iteration >= SMOKE_ITERATIONS {

@@ -11,13 +11,13 @@ use tairix_abi::reply::encode_status_reply;
 use tairix_abi::{Errno, ProcId};
 use tairix_rt::ServedCall;
 
-use super::{run, Kernel, ENDPOINT_TOKEN, PEER_EXIT_TOKEN, WAKE_TOKEN};
+use super::{run, Kernel, ENDPOINT_TOKEN, PEER_EXIT_TOKEN, STATS_TOKEN, WAKE_TOKEN};
 use crate::serve::tests::{frame, MEMORY};
 use crate::testing::{process, Loopback};
 use crate::wire::ops;
 
 /// The sources in the order the loop joins them to its wait set.
-const SOURCES: [u64; 3] = [ENDPOINT_TOKEN, PEER_EXIT_TOKEN, WAKE_TOKEN];
+const SOURCES: [u64; 4] = [ENDPOINT_TOKEN, STATS_TOKEN, PEER_EXIT_TOKEN, WAKE_TOKEN];
 
 /// What the loop asked of the kernel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,14 +26,17 @@ enum Asked {
     Receive,
     Exit,
     Wake,
+    Question,
 }
 
-/// A kernel scripted for one loop: the calls queued, the exits noticed and
-/// the wake rung, handed out in turn as the kernel's wait set hands its ready
-/// sources, and the channel lost once the turns the test allows are spent.
+/// A kernel scripted for one loop: the calls queued, the questions asked of
+/// the device's statistics, the exits noticed and the wake rung, handed out in
+/// turn as the kernel's wait set hands its ready sources, and the channel lost
+/// once the turns the test allows are spent.
 struct Scripted {
     calls: VecDeque<(Result<ProcId, Errno>, Vec<u8>)>,
     exits: VecDeque<ProcId>,
+    questions: VecDeque<u64>,
     rung: bool,
     last: Option<u64>,
     in_service: Option<(u64, Result<ProcId, Errno>)>,
@@ -47,6 +50,7 @@ impl Scripted {
         Self {
             calls: VecDeque::new(),
             exits: VecDeque::new(),
+            questions: VecDeque::new(),
             rung: false,
             last: None,
             in_service: None,
@@ -60,6 +64,7 @@ impl Scripted {
         match token {
             ENDPOINT_TOKEN => !self.calls.is_empty(),
             PEER_EXIT_TOKEN => !self.exits.is_empty(),
+            STATS_TOKEN => !self.questions.is_empty(),
             _ => self.rung,
         }
     }
@@ -111,6 +116,11 @@ impl Kernel for Scripted {
         self.rung = false;
         self.asked.push(Asked::Wake);
     }
+
+    fn asked(&mut self) -> Result<Option<u64>, Errno> {
+        self.asked.push(Asked::Question);
+        Ok(self.questions.pop_front())
+    }
 }
 
 fn served() -> Arc<Loopback> {
@@ -120,12 +130,14 @@ fn served() -> Arc<Loopback> {
 #[test]
 fn a_stream_of_calls_leaves_every_other_source_its_turn() {
     const CALLS: usize = 8;
+    const QUESTION: u64 = 90;
     let loopback = served();
     let mut kernel = Scripted::new(4 * CALLS);
     kernel
         .calls
         .extend((0..CALLS).map(|_| (Ok(process(1)), Vec::new())));
     kernel.exits.push_back(process(2));
+    kernel.questions.push_back(QUESTION);
     kernel.rung = true;
 
     assert_eq!(run(loopback.server(), &mut kernel, 0), Errno::NotFound);
@@ -140,7 +152,7 @@ fn a_stream_of_calls_leaves_every_other_source_its_turn() {
             .all(|pair| kernel.asked[pair[0]..pair[1]].contains(&Asked::Wait)),
         "the loop waits between one call and the next"
     );
-    for other in [Asked::Exit, Asked::Wake] {
+    for other in [Asked::Exit, Asked::Wake, Asked::Question] {
         assert!(
             kernel.asked[..received[1]].contains(&other),
             "{other:?} has its turn before a second call is taken"
@@ -150,6 +162,11 @@ fn a_stream_of_calls_leaves_every_other_source_its_turn() {
         loopback.take_replies().len(),
         CALLS,
         "every call is answered"
+    );
+    assert_eq!(
+        loopback.take_told(),
+        [(QUESTION, Err(Errno::NotSupported))],
+        "and the question, of a device that is this process's own CPU"
     );
 }
 

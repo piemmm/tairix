@@ -78,15 +78,16 @@ impl Rect {
         )
     }
 
-    /// The parts of it outside `cut`, at most four, onto `out`: false where
+    /// The parts of it outside `cut`, at most four, onto `out`, in the order
+    /// RISC OS 5.30 gives them: below it, above, left and right. False where
     /// there is no room for them.
     pub(crate) fn minus(self, cut: Self, out: &mut Vec<Self>) -> bool {
         let Some(cut) = self.intersection(cut) else {
             return tairix_util::fallible::push(out, self);
         };
         let pieces = [
-            Self::new(self.x0, cut.y1, self.x1, self.y1),
             Self::new(self.x0, self.y0, self.x1, cut.y0),
+            Self::new(self.x0, cut.y1, self.x1, self.y1),
             Self::new(self.x0, cut.y0, cut.x0, cut.y1),
             Self::new(cut.x1, cut.y0, self.x1, cut.y1),
         ];

@@ -40,9 +40,11 @@ Stability: `experimental`.
   counts, finds and sets what it is handed, a step between polls, in a
   window showing how far it has got.
 
-What FileSwitch hands a filing system — a path, a special field, a block to be
-filled — is built below the supervisor stack, so a filing system calling
-FileSwitch again finds its own untouched.
+The names FileSwitch hands a filing system — a path, a special field — and the
+room after them a call fills are in a buffer of the system heap, one for each
+of its calls in progress, so a filing system calling FileSwitch again finds
+its own untouched. Any other block it hands over is built below the supervisor
+stack for the call's length.
 
 It holds no `unsafe` code. `resources/` holds FileSwitch's message file, in the
 emulator's own words; the errors it shares with the filing vectors' defaults

@@ -1,9 +1,10 @@
 //! `plans/RISCOS-EMULATOR.md` RO55: boot the aarch64 desktop, write an Obey
 //! file at a terminal, and run it through `TAIRiXBridge.app` as the desktop
-//! hands a document over; its screen comes up and no window of the bridge's
-//! own does until its machine is chosen from the icon-bar menu, whose window
-//! being on the desktop passes. A refused screen, the session ending first, or
-//! the machine's window opening unasked fails it.
+//! hands a document over; its screen comes up, its debugger opens from the
+//! screen's own menu, and its machine's window does not until it is chosen
+//! from the icon-bar menu, whose being on the desktop passes. A refused
+//! screen, the session ending first, or the machine's window opening unasked
+//! fails it.
 
 #![cfg_attr(itest_aarch64, no_std)]
 #![cfg_attr(itest_aarch64, no_main)]
@@ -39,16 +40,16 @@ mod kernel {
         }
     }
 
-    /// The bridge's windows once the program's screen and then its machine's
-    /// status window are shown.
-    const WINDOWS: usize = 2;
+    /// The bridge's windows once the program's screen, its debugger's and its
+    /// machine's status window are shown.
+    const WINDOWS: usize = 3;
 
     /// The bridge launched, its windows shown, and its status window asked
     /// for.
     struct ScreenWitness {
         /// Armed by the launch: the bridge's windows.
-        windows: ShownWindows<3>,
-        /// The status window opened for the user, its screen already shown.
+        windows: ShownWindows<WINDOWS>,
+        /// The status window opened for the user, the other two already shown.
         asked: AtomicBool,
     }
 
@@ -70,7 +71,7 @@ mod kernel {
                 return Verdict::Fail(Step::EndedUnshown);
             }
             if event.id == EventId(STATUS_OPENED) {
-                if event.message != STATUS_ASKED || self.windows.count() == 0 {
+                if event.message != STATUS_ASKED || self.windows.count() + 1 < WINDOWS {
                     return Verdict::Fail(Step::StatusUnasked);
                 }
                 self.asked.store(true, Ordering::Release);
@@ -78,7 +79,9 @@ mod kernel {
             if let Some(window) = window_shown(event) {
                 let shown = self.windows.note(window);
                 if shown >= WINDOWS && self.asked.load(Ordering::Acquire) {
-                    return Verdict::Pass("the program's machine is on the desktop, asked for");
+                    return Verdict::Pass(
+                        "the program's debugger and machine are on the desktop, asked for",
+                    );
                 }
             }
             Verdict::Pending

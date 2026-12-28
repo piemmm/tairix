@@ -181,13 +181,25 @@ fn memory_map_info_and_validation_describe_the_application() {
     assert!(regs.flag(psr::C), "nothing is mapped there");
 }
 
+/// The pages there are of each kind, `OS_ReadMemMapInfo`'s count of them
+/// all: a machine of MEMC's has no video memory.
 #[test]
-fn os_memory_8_counts_the_ram_pages() {
-    let mut s = session();
-    let regs = call(&mut s, MEMORY, &[8 | (1 << 8)]);
-    assert!(!regs.flag(psr::V));
-    assert!(regs.r[1] > 0, "some pages of RAM");
-    assert_eq!(regs.r[2], 0x1000, "of a page each");
+fn os_memory_8_counts_the_pages_of_ram_and_of_video_memory() {
+    for (mut s, video) in [(session(), 2048), (archimedes(), 0)] {
+        let count = |s: &mut Session, kind: u32| {
+            let regs = call(s, MEMORY, &[8 | kind << 8]);
+            assert!(!regs.flag(psr::V));
+            assert_eq!(regs.r[2], 0x1000, "of a page each");
+            regs.r[1]
+        };
+        let (ram, vram) = (count(&mut s, 1), count(&mut s, 2));
+        assert!(ram > 0, "some pages of RAM");
+        assert_eq!(vram, video);
+        assert_eq!(ram + vram, call(&mut s, READ_MEM_MAP_INFO, &[]).r[1]);
+        for none in 3..=5 {
+            assert_eq!(count(&mut s, none), 0, "kind {none}");
+        }
+    }
 }
 
 #[test]

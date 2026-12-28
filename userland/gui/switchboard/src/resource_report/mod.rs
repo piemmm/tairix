@@ -34,6 +34,7 @@ use crate::view::resources::{DeviceId, ResourceReport};
 mod audio;
 mod consumers;
 mod cpu;
+mod gpu;
 mod graphics;
 mod interface;
 mod machine;
@@ -74,20 +75,31 @@ pub fn build_resource_report(
         devices.push(interface::device(sample, meters, iface));
     }
 
-    let gpu = sample
-        .gpu_stats
+    let utilisation = |id| graphics::Utilisation {
+        share: meters.devices.graphics_busy(id),
+        history: meters.devices.graphics_busy_history(id),
+    };
+    let display = sample
+        .display_stats
         .as_ref()
         .and_then(|records| records.first());
     devices.push(graphics::device(
         sample,
         session.frame,
-        gpu,
-        graphics::Utilisation {
-            share: meters.devices.graphics_busy(DeviceId::Graphics),
-            history: meters.devices.graphics_busy_history(DeviceId::Graphics),
-        },
+        display,
+        utilisation(DeviceId::Graphics),
         meters.devices.damage_history(DeviceId::Graphics),
     ));
+    let gpus = sample.gpu_stats.as_deref().unwrap_or(&[]);
+    for (at, stats) in gpus.iter().enumerate() {
+        let id = DeviceId::Gpu(stats.node);
+        devices.push(gpu::device(
+            sample,
+            stats,
+            utilisation(id),
+            (at, gpus.len()),
+        ));
+    }
     devices.push(audio::device(sample));
     devices.push(machine::identity(sample));
     devices.push(machine::sessions(sample));

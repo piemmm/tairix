@@ -5,7 +5,9 @@
 //!
 //! A producer (a system service — battery, network, an application's
 //! background agent) raises a short notification the desktop shows in its
-//! notification area, and clears it when it no longer applies. The session
+//! notification area, and clears it when it no longer applies. One that is not
+//! [`NotifySeverity::Critical`] leaves the screen by itself once its user has
+//! had time to read it, which its producer is not told. The session
 //! keys every notification to the kernel-attested identity of the producer
 //! that posted it ([`crate::origin`] / `call_peer_origin`), never to
 //! anything claimed on the wire, so one producer can neither replace nor

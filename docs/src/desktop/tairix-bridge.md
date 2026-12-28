@@ -521,9 +521,12 @@ is mapped. A task's slot is made for its launch's chosen profile, or the
 layout's own, and made again for each program that starts in it
 (`Memory::set_slot_bits`): the low pages that program's profile sees, counted
 as 26-bit code while it is. A 26-bit program in a slot past a 26-bit slot's
-top is refused, `&400`. A 32-bit slot that the 26-bit window rule refuses says so, for the
-session window to explain; `OS_DynamicArea` 26's application limit caps every
-slot.
+top is refused, `&400`. A built-in module entered as the application, BASIC
+among them, declares no profile, its Rust running on either: where the user
+chose none it runs 26-bit, so the machine code an old BASIC program holds runs,
+or 32-bit where the session or the slot admits no 26-bit code. A 32-bit slot
+that the 26-bit window rule refuses says so, for the session window to explain;
+`OS_DynamicArea` 26's application limit caps every slot.
 
 ### Dynamic areas
 
@@ -546,9 +549,10 @@ needs the place, and the one set aside is then taken off it — its pages
 unmapped, its frames kept, a page claimed from it moving nothing that now
 lies there — and put back as its context runs again. No other area is ever
 placed there, however the host refuses memory: the place's record names
-whichever area holds it and is never given up. Every Wimp task's context
-holds the desktop's screen memory as its area 2 instead: one area for the
-session, its work area at 32 bits a pixel, which windows are drawn on
+whichever area holds it and is never given up. The context of a Wimp task, or
+of a program the desktop starts, holds the desktop's screen memory as its area
+2 instead: one area for the session, holding its work area at the deepest any
+context sharing it sees, which windows are drawn on
 ([The Window Manager](#the-window-manager)). A desktop outgrows the 26-bit window, so it lies
 where a 32-bit caller's areas go; the first context to show the desktop makes
 it, and the last to leave it removes it. A desktop grown past it is held on a
@@ -559,6 +563,19 @@ one it had is set aside until the one it takes is in place, and put back
 where that cannot be, so a mode or a desktop there is no memory for leaves
 it drawing where it did. An area set aside is no number's, so
 `OS_DynamicArea` 20 finds none at its addresses.
+
+A program that takes the screen for its own asks for the memory it wants
+first, while it still shows the desktop, whose memory is the session's.
+`OS_ChangeDynamicArea` then answers as if area 2 had moved and moves nothing:
+what is asked, from 80 KiB to what the layout's screen place holds, is kept;
+`OS_ReadDynamicArea`, `OS_DynamicArea` 2 and the VDU variable
+`TotalScreenSize` give it as the size; and the screen of its own its next mode
+makes has that much. A 26-bit program's own screen has all the video memory,
+which the software of RISC OS 3.5 to 4 uses unasked. Where memory is short of
+either, the screen has at least what its mode needs. The Window Manager can
+have the desktop's screen held back from a program until it reads or writes it
+(`Os::hold_back_screen`), to put there first what the program is to find and
+to learn what it then writes.
 
 `OS_Memory` 23 reserves physical pages, `&1CA` refusing a page reserved
 already. A reserved page stays free until something that knows takes it: an
@@ -606,16 +623,18 @@ kernel uses the same texts compiled in.
 
 A `Kernel` owns the address space and a `World` of the rest; `Os` is the view
 every SWI and built-in module works through. The `Host` trait is all the
-kernel asks of its session: a monotonic clock in centiseconds, the real time,
-input events, a word between slices of work, a wait until input or a
-deadline, and a relay carrying a request to the side that holds the session's
+kernel asks of its session: its clock in nanoseconds, the real time, input
+events, a word between slices of work and whether it wants one sooner, a wait
+until input or a deadline, its speaker, its debugger's requests, and a relay
+carrying a request to the side that holds the session's
 files, HostFS's. Given the same host answers the kernel runs the same. A
 session is also made with the machine's memory pressure and a log, which the
 caches its modules keep give way to and record their decisions in.
 
-- **Running.** `Kernel::run` runs the guest for an instruction budget, from
-  the transfer of control a call into the kernel left pending where there is
-  one — a program a command started. A SWI stops the processor and is
+- **Running.** `Kernel::run` runs the guest for an instruction budget, or until
+  the host says its turn is over, once code the kernel called has returned. It
+  starts at the transfer of control a call into the kernel left pending where
+  there is one — a program a command started. A SWI stops the processor and is
   performed in place; the kernel's routines on
   the host pages — vector defaults, handlers, the exception entries — are
   each one `UDF` it recognises.
@@ -628,12 +647,17 @@ caches its modules keep give way to and record their decisions in.
 - **Unwinding.** A transfer of control (an exit, an error handler entered, an
   exception), a wait, the host's stop and the program's end unwind to the
   outermost run as values; nothing is lost on the way.
-- **Interrupts.** The clock asserts the interrupt line when it moves on,
-  checked at the start of each run and between slices; the processor takes it
-  where its mask allows, and the kernel's handler does what RISC OS's does:
-  the keyboard's input, `MetroGnome`, the interval timer, `TickerV`, the timed
-  calls, `UnthreadV`. A key therefore reaches the kernel, Escape included,
-  while a program reads nothing.
+- **Interrupts.** RISC OS's clock is the whole centiseconds of the session's
+  (`clock::Moment`); a screen's frames and the sound's buffers fall between
+  them, each at its own time. A centisecond passed, a frame begun or a buffer
+  due asserts the interrupt line, checked at the start of each run and between
+  slices. A slice is 2²⁰ instructions at most, and ends sooner where the host,
+  asked every 4,096 or so, wants its word by the clock, so an interrupt is on
+  time however slowly the guest runs. The processor takes it where its mask
+  allows, and the kernel's handler does what RISC OS's does: the keyboard's
+  input, `MetroGnome`, the interval timer, `TickerV`, the screen's frames, the
+  timed calls, the sound's buffers, `UnthreadV`. A key therefore reaches the
+  kernel, Escape included, while a program reads nothing.
   Work is never polled: an idle guest's `WFI` waits on the host until the next
   deadline or input, and a wait's waking asserts the line, so input the host
   gives before the clock moves is taken at once.
@@ -687,7 +711,9 @@ runs, and `end_context` ends the current one for another.
 - **A context's own.** Its processors' registers, FPA, VFP registers and CP15
   thread registers; its application slot; its environment, with buffers of
   its own; its keyboard buffer, function-key expansion, keys held and mouse,
-  and the mouse's buffer; its screen — the VDU drivers' state and a screen
+  and the mouse's buffer, for which a context showing the desktop has the
+  desktop's one mouse and keyboard ([The keyboard](#the-keyboard)); its
+  screen — the VDU drivers' state and a screen
   area of its own; the zero page RISC OS keeps for a task and a screen — the
   escape condition, the redirection handles, the VDU drivers' colour blocks
   and changed box, the library words and the domain; the `OS_Byte` variables
@@ -717,9 +743,10 @@ runs, and `end_context` ends the current one for another.
 - **Ending.** A context's end gives back what it had: the files its spool,
   exec and redirection handles hold, which nothing could reach after it; the
   values other crates held for it (its screen's mode selector copies, its
-  scripts' files); its screen area, its buffers and its slot. A context's name
-  is never given to another, so a stale one names nothing. Like a switch, an
-  end takes nothing from the host's heap.
+  scripts' files); its screen area, its buffers and its slot. No module is told
+  its screen goes, a machine's one screen never going, so none can keep a
+  context from ending. A context's name is never given to another, so a stale
+  one names nothing. Like a switch, an end takes nothing from the host's heap.
 - **Output redirection.** Each context's is its own, but `WrchV` is the
   session's: the redirection's claim is held while any context's output is
   redirected and given up when none is, and a character written in a context
@@ -800,7 +827,11 @@ power of two no smaller than the block or the alignment, and any claim
 refused leaves R2 zero, as RISC OS 5's does. The system heap and the RMA are
 dynamic areas the kernel grows when a claim does not fit. `OS_Memory`,
 `OS_ReadMemMapInfo`, `OS_FindMemMapEntries` and `OS_ValidateAddress` answer
-from the address space. `OS_Memory` 12 recommends free contiguous pages at an
+from the address space. `OS_Memory` 7 and 8 tell the machine's video memory
+from its RAM: what the layout's screen place holds, 2 MiB in the shared
+session and 8 MiB in RISC OS 5's layout, each page a screen holds marked as
+video memory not to be claimed; an Archimedes has none, its screen being in
+RAM. `OS_Memory` 12 recommends free contiguous pages at an
 alignment and, where the flags give one, within a physical range; 19 hands a
 DMA transfer's regions to the caller's input and output functions, joining
 what runs on and marking for a bounce buffer the partial cache lines a write
@@ -982,6 +1013,21 @@ it is zero, which brings in R2's string.
   scans through the handler's internal-key table. The session's keyboard
   arrives as a PC's, `Service_KeyHandler` telling the modules, as it does
   again after `OS_InstallKeyHandler`.
+- **The mouse's buttons** are keys: `INKEY` −10, −11 and −12 read Select, Menu
+  and Adjust held. A program's own screen's go through `KeyV` as RISC OS 5's
+  mouse drivers give them, the handler's exit buffering each change with where
+  the mouse was. A position set within the mouse's box drops the changes not
+  yet read, and a mode of the program's own has the mouse at its screen's
+  middle with none.
+- **The desktop's mouse and keyboard** are one of each for the session
+  (`desktop::devices`), which every context showing the desktop reads as its
+  own: `OS_Mouse`, `INKEY` and the scans, `OS_ReadC`, `OS_Byte` 202's Shift and
+  Ctrl, and both buffers' counts and flushes. What they give waits in the order
+  it came, 512 at most, for the Window Manager to take as its tasks poll, and
+  what a program reads first is its alone, but that a button still held shows.
+  Where a program puts the pointer is where programs read it until the user
+  moves it; the desktop's own stays. A key there passes no `KeyV` and raises
+  no event 11.
 - **InternationalKeyboard** installs a handler whose tables are in its
   workspace for programs to read, its special keys' code Rust. Its layouts are
   TAIRiX's own, one for each keyboard RISC OS's has — the UK's, Europe's,
@@ -1623,12 +1669,20 @@ RISC OS 5 runs it:
   at `&8000`. Each runs as the application: FileSwitch starts one, then leaves
   the call for it. One that application space cannot hold, below `&8000` or
   past the memory limit, is refused before anything is started.
-- **The profile** a program is entered on is machine mode's machine's; else
-  the profile the user chose for its task; else what an Absolute's AIF header
-  declares (`kernel::aif`) — `SWI OS_Exit` at `+&10` marks a header, and its
-  address-mode word's low byte 32 declares 32-bit — 26-bit for everything
-  that declares nothing. A session that admits no 26-bit code runs every
-  program 32-bit. `fuzz_aif` runs hostile images under every choice.
+- **The profile** a program is entered on (`Os::hold_program`) is machine
+  mode's machine's; else the profile the user chose for its task; else what
+  the program declares: an Absolute by its AIF header (`kernel::aif`) —
+  `SWI OS_Exit` at `+&10` marks a header, and its address-mode word's low
+  byte 32 declares 32-bit — and a module started as the application by its
+  flags. Everything that declares nothing runs 26-bit, a built-in module such
+  as BASIC among it, but that a built-in in a slot past a 26-bit slot's top,
+  which no 26-bit program could have asked for, runs 32-bit. A session that
+  admits no 26-bit code runs every program 32-bit. `fuzz_aif` runs hostile
+  images under every choice.
+- **The desktop's colours.** The first file a context runs settles, by when it
+  was made, how many colours its programs see the desktop in, where the user
+  has not chosen ([The Window Manager](#the-window-manager)). What the context
+  goes on to run changes nothing.
 - **A Utility**, type `&FFC`, is loaded into the RMA with 1K of workspace
   after it and called in User mode: R0 the name as given, R1 its parameters,
   R3 its code, R12 the workspace and R13 its end. Its block goes once it
@@ -1752,8 +1806,19 @@ after a program it ran exits, kept at that line. A program a line starts
 becomes the application and the boot resumes when it exits, its later
 failures read by `boot::reported`; a program that fails, `*Repeat` among
 them, ends the boot. A session with no disc of its own
-keeps `Choices:` on its memory disc and runs no boot. The desktop half,
-`Resources` booted and `Tasks` started, is the Wimp's (RO39).
+keeps `Choices:` on its memory disc and runs no boot.
+
+The desktop half follows, `Boot$State` then `desktop`: each application in
+`Resources` booted by `*Filer_Boot`, then each object in `Tasks` run by
+`*Filer_Run` as a task of its own, each directory in its own order.
+
+`System:` is set in every session before anything is booted, and in machine
+mode, which boots nothing, before its program runs: `System$Dir`
+names `Resources:$.Resources.System`, among the ROM's resources, which no
+program can write, and `System$Path` reads from there. Programs are written to
+stop where `System$Path` is not set, though what they want of it is in the
+ROM. The user's own `!System`, booted with the rest of `Resources`, sets
+`System:` to itself.
 
 ### FileCore
 
@@ -2022,7 +2087,9 @@ Known differences from RISC OS 5, each deliberate:
 
 BBC BASIC V and VI are the `userland/apps/tairix-bridge/riscos/basic` crate:
 the BASIC and BASIC64 modules, each started as the application by `*BASIC`
-or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
+or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`. Neither declares a
+processor profile, so the machine code a program calls runs 26-bit unless the
+user chose otherwise ([Running files](#running-files)).
 
 - **A resumable machine.** The program, the variables, the heap and the
   BASIC stack lie in guest memory as BASIC V lays them out, the workspace at
@@ -2050,6 +2117,9 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
   box by its width and height from its corner; `MOUSE COLOUR` sets a pointer
   colour through `VDU 19`; and `MODE` reads the screen mode as `OS_Byte` 135
   gives it.
+- **`TINT(x,y)`** reads through `OS_ReadPoint` a point's tint, as the `TINT`
+  statement sets one: nought in a mode that has none and off the screen,
+  where `POINT(` answers −1.
 - **A pseudo-variable after a bare condition.** An `IF` with no `THEN`
   leaves the statement after its condition tokenised as an expression, so
   `IF X TIME=0` holds `TIME`'s read token; BASIC V assigns it all the same.
@@ -2059,6 +2129,33 @@ or `*BASIC64` with `-help`, `-chain`, `-load` or `-quit`.
 - **Calls.** A routine's arguments may follow its name after spaces
   (`PROCa (1)`), and anything after an argument but a comma or the closing
   bracket is error 31, as recorded.
+- **A statement's end** is looked for before the statement acts: an
+  assignment with anything after its value but a colon, the line's end or
+  `ELSE` is error 16 and stores nothing, whatever kind of value it was given,
+  and so are a pseudo-variable's, a slice's and a whole array's, `SWAP`,
+  `UNTIL`, `ENDWHILE` and `ERROR`. An array's list alone stores each value as
+  it meets the comma after it, one value too many being error 15. A `WHILE`'s
+  body needs no colon before it (`WHILE A%<3 A%+=1:ENDWHILE`), as a
+  `REPEAT`'s needs none.
+- **Blocks.** `THEN` begins a block, and `OF` a `CASE`'s, only as its line's
+  last byte. A space after `THEN` makes it an `IF` of one line with nothing
+  to run, so the lines after it run whatever its condition, and one after
+  `OF` is error 48. A line typed or loaded as text is stored without the
+  spaces at its end, so only a program saved tokenised holds either.
+- **`NEXT`** naming a variable no loop steps ends the `FOR` loops it passes,
+  then is error 33.
+- **`TAB` and `SPC`** do in `INPUT` what they do in `PRINT`, `SPC5` without
+  brackets and `TAB(x,y)` among their forms. `TAB(x)` to a negative column,
+  and a negative `SPC`, do nothing; any other number counts modulo 256.
+- **`INPUT`** gives a variable the next field of the line it read, after a
+  comma, or asks with a `?` for another line. A string, a newline, `TAB` or
+  `SPC` asks in the `?`'s place, for a line of the variable's own, whatever
+  the last still held.
+- **`READ` and `EVAL`** take the expression a text begins with and let what
+  follows it be, so `DATA 1 2` is read as 1. A numeric `READ` evaluates its
+  item as it lies in the program, where `DATA`'s text is not tokenised, so a
+  keyword in it names a variable; a quoted item is no number, error 6, and
+  one its line ends before the closing quote is error 9.
 - **Memory.** `END=` changes the program's slot through `Wimp_SlotSize`,
   which rounds it up to whole pages, and `HIMEM` is then the slot's top. The
   stack is moved below the new end before a shrink takes the memory above it,
@@ -2129,7 +2226,8 @@ Its unary minus is zero less the value, so it gives no negative zero.
   in BASIC V or three in BASIC VI. BASIC V reads every digit, rounded
   correctly; BASIC V's own reading keeps a little less than every bit, and a
   value at or just above a tie it reads a place low. BASIC VI reads the
-  first 19 through the FPA's packed decimal load, rounded to a double.
+  first 19 through the FPA's packed decimal load, rounded to a double. A
+  point with no digit about it is nought, in a program's text too.
 - **Writing.** BASIC V's digits are its exact value rounded half up; BASIC
   VI's are the FPA's packed decimal store's 17, rounded half up again to
   fewer. `@%`'s byte 2 chooses the layout — 1 exponent, 2 fixed, anything
@@ -2237,8 +2335,9 @@ alignment.
 The VDU drivers are the `userland/apps/tairix-bridge/riscos/vdu` crate, which
 the kernel reaches through its `VduDrivers` seam: they start at reset, before
 any module, take the VDU stream, perform the VDU SWIs, answer their `OS_Byte`
-and `OS_Word` reasons, count the screen's frames on the clock's interrupt and
-are `PaletteV`'s default. Their state is the session's screen; what software
+and `OS_Word` reasons, count the screen's frames on the interrupt, each due
+where it falls between RISC OS's centiseconds at the mode's rate, and are
+`PaletteV`'s default. Their state is the session's screen; what software
 reads in zero page — the colour blocks at `&1480`, `&14C0` and `&1500`, the
 ECF offsets at `&11F8` and `&11FC`, the changed box at `&165C` — is kept
 there.
@@ -2247,15 +2346,21 @@ there.
   from `OS_ScreenMode`. The current monitor type starts as the configured one;
   on a VGA monitor a numbered mode it lacks is shown as the 640 by 480 mode of
   its depth where that keeps its eigen factors and flags, else as a 640 by 480
-  selector keeping them. A selector is shown where the monitor has timings for
-  its size, or a module gives them; ScreenModes, after `*LoadModeFile`, gives
-  them for its file's modes and makes the monitor type 7, which has no
+  selector keeping them. A selector is shown at any size its screen memory
+  holds, at the monitor's rate or one it names from 40 to 160 Hz, whatever
+  timings the monitor has, since the display is a window. One at another rate,
+  of 256 greys, or of 32 bits with red and blue swapped is shown only where a
+  module gives it timings, as ScreenModes does for its file's modes.
+  ScreenModes, after `*LoadModeFile`, makes the monitor type 7, which has no
   numbered mode of its own: one is shown as the file's mode nearest its size,
   at its depth, `Service_ModeTranslation`'s answer. A change issues
   `Service_PreModeChange`, `Service_ModeChanging` and `Service_ModeChange`.
-  A selector's text not set by its variables is as many whole cells as fit
-  the screen. One whose variables make no screen the drivers can draw — eigen
-  factors past 3, colours its depth lacks, a pixel wider than a word or
+  Where a selector's variables do not set them, its lines are whole words and
+  its text as many whole cells as fit the screen. Colours that are another
+  depth's, as a program leaves them that makes one selector of another, are
+  taken for its own depth's. One whose variables make no screen the drivers
+  can draw — eigen factors past 3, colours no depth has, a pixel wider than a
+  word or
   narrower than its colours, lines too short for their pixels, text past the
   screen, or Teletext in other than sixteen colours or past a page of 255 by
   255 cells — is refused as a bad mode. An eight-bit mode holds 256 palette
@@ -2277,13 +2382,16 @@ there.
   end; it grows for a mode that needs more and shrinks no further than the
   current screen's banks. `OS_Byte` 112 and 113 choose the banks, `OS_Word`
   22 their starts; every page is watched, and the display takes the lines
-  written since it last asked. A Wimp task's screen is the desktop's screen
+  written since it last asked, or every line where its palette has changed or
+  the screen shown starts elsewhere, as a bank shown or a hardware scroll has
+  it. A Wimp task's screen is the desktop's screen
   memory, which entering the desktop's mode leaves as every task's windows
   drew it, and which a mode change of the task's own leaves for a screen of
   its own, made holding the mode before the desktop's is let go; so
   `OS_CheckModeValid` asks whether the most the place holds a mode.
-  `Wimp_SetMode` of the desktop's mode, as it is or as the task last saw it,
-  gives the context the desktop's screen back; no other mode is taken.
+  `Wimp_SetMode` of the desktop's mode at any of its three depths, as it is or
+  as the task last saw it, gives the context the desktop's screen back at that
+  depth; no other mode is taken.
 - **Text.** The text window and cursor run the directions `VDU 23,16` sets;
   VDU 5 prints at the graphics cursor in the graphics colour, wrapping where
   the cursor leaves the window. A full-screen window scrolls by moving the
@@ -2299,10 +2407,11 @@ there.
   the screen's height less `y`, modulo 8. A graphics colour `OS_SetColour`
   sets reads back with an action of &60 beside its own, as RISC OS 5's does.
   What `OS_SetColour` sets is drawn with, but the VDU variables go on
-  reporting the colours and tints `GCOL`, `COLOUR` and `TINT` gave. In a
-  256-colour mode whose palette is grouped it takes a GCOL, its tint in the
-  low two bits. A text colour it set reads back as given, one `COLOUR` set as
-  its pixel repeated across the word.
+  reporting the colours and tints `GCOL`, `COLOUR` and `TINT` gave. It takes a
+  pixel's value as it is stored; ColourTrans, which works in GCOLs, gives it
+  the pixel a GCOL is, its bits in another order in a 256-colour mode whose
+  palette is grouped. A text colour it set reads back as given, one `COLOUR`
+  set as its pixel repeated across the word.
 - **`OS_Plot`.** Lines walk from their leftmost or lowest end; polygons fill
   between their edges' lines; circles soften their squared radius by its
   root. Ellipses are worked in RISC OS's fixed point — the width's ratio to
@@ -2363,10 +2472,14 @@ module that describes the mode.
   held to what it uses; `OS_Byte` 163,242,65 and 66 read it, and `PLOT`
   &E8–&EF and `VDU 23,27` use the sprite it has selected. Names match
   case-blind in ASCII, twelve bytes at most, ended by any byte at or below a
-  space. Every walk is held to the area's block before anything is trusted: a
-  chain leaving it or a word is "Unrecognised sprite data" (&71E), where
-  RISC OS 5 reads on or aborts, and a sprite claiming no length ends a
-  lookup. A sprite is held whole before it is plotted or its shape changed —
+  space. A walk takes no more sprites than the area counts, and a chain leaving
+  a word is "Unrecognised sprite data" (&71E), where RISC OS 5 reads on or
+  aborts; a sprite claiming no length ends a lookup. The area's size word is
+  looked at only as the area is verified and for the room it leaves past what
+  is held, the bare difference, as RISC OS 5.30 reckons it, so an area whose
+  size its program never set, nought or less than it holds, has all the room
+  there is. A user area at nought is "No system sprite area" (&80), or &71E to
+  verify. A sprite is held whole before it is plotted or its shape changed —
   its rows' bits within a word and its words holding its width, its image
   and mask within it, and memory behind all of it — else &71E; reasons 41 to
   44 take its control block as it stands, adding its offsets in a word, as
@@ -2548,7 +2661,12 @@ ColourTrans (`vdu/src/colourtrans.rs`) answers each of its 36 SWIs through
   - A deep source gives a palettised destination a 32K table. Each
     fifteen-bit colour maps to the entry nearest by the sum of its channels'
     differences in five-bit steps, the first of equally near. Each palette
-    entry's own colour then takes the last entry holding it.
+    entry's own colour then takes the last entry holding it. The standard
+    palettes, the default of 256 colours and the desktop's sixteen, have the
+    tables RISC OS 5 keeps ready made: each colour, its channels spread over
+    eight bits and cut to a whole level, matched by the default loadings, the
+    first of equally near. The current palette's table is of the palette as it
+    is, though a match keeps to the one last read.
   - InverseTable builds its table by the same rule. BlendTable, and the
     sprite plots, JPEGs and colour mappings onto palettised destinations,
     find colours through it.
@@ -2604,11 +2722,6 @@ Known differences from RISC OS 5, each deliberate:
 - a GCOL or colour number past 255 takes its low byte, where RISC OS 5 reads
   past its table;
 - the C flag on return is not modelled;
-- the default 256-colour palette's 32K tables are built by ColourTrans's own
-  match by the default loadings. RISC OS 5 hands back prebuilt tables:
-  - InverseTable's differs in about three cells in a hundred, and blends onto
-    that palette follow it;
-  - ColourTrans's disagrees with ColourTrans's own match;
 - `InverseTable_SpriteTable` given a mode selector builds the selector's
   mode's tables, where RISC OS 5 aborts;
 - a 32K table for a palette given as nought takes the mode's default, where
@@ -3343,9 +3456,12 @@ probed doing with one task and with two.
   screen memory, and it is put back unseen as the context runs again. A
   task's start opens none, and `Wimp_Initialise` closes it unseen: one
   written to leaves its windows the whole screen at once, any other at the
-  task's first poll, as RISC OS 5.30 leaves them. `Wimp_CloseDown` gives the
-  program one again, untitled, and what a program writes with none open
-  goes onto the desktop's screen, shown nowhere.
+  task's first poll, as RISC OS 5.30 leaves them. The task's text then goes at
+  the graphics cursor, as after `VDU 5`, and so it does once a command window
+  closes, after `Wimp_SetMode`, and from a task's first poll after a mode
+  change. `Wimp_CloseDown` gives the program one again, untitled, and what a
+  program that is no task writes with none open goes onto the desktop's screen,
+  shown nowhere.
   `Wimp_CommandWindow` opens one with a title of the program's own, which
   its window takes, marks one used with 1, and closes one with its
   prompt with 0, or without it with -1. A program that ends with its window
@@ -3499,10 +3615,33 @@ probed doing with one task and with two.
   double click's distance and delay; 13 and 21 RISC OS 5.30's answers. The
   reasons RISC OS 5.30 answers with addresses in its own workspace, 10 to 12
   and 14, are refused, as are those it refuses.
-- **`Wimp_SetPalette`** sets the border's and the pointer's colours from its
-  block's last four words, as RISC OS 5.30 does.
-- **The desktop's screen.** A task's screen is the TAIRiX work area at 32
-  bits a pixel. Its eigen factor brings an OS unit nearest its nominal 1/180
+- **`Wimp_SetPalette`** sets the Wimp's sixteen colours, and the border's and
+  the pointer's from its block's last four words, each kept to four bits a gun,
+  as RISC OS 5.30 does. Every desktop of sixteen colours has the Wimp's for its
+  palette, whichever program sets them. `Wimp_ReadPalette` gives them back, a
+  Wimp colour's low byte its number on a desktop of sixteen colours, the GCOL
+  nearest it on one of 256, and on a deep one the GCOL of the colour it starts
+  as. `Wimp_SetColourMapping` leaves the screen's palette as it is, so on a
+  desktop of sixteen colours a Wimp colour is then drawn in the nearest there.
+- **The desktop's screen.** A task's screen is the TAIRiX work area, which each
+  program sees in sixteen colours, in 256 or at 32 bits a pixel.
+  - What the user chose for the application under *Colours* ▸ decides which;
+    else the first file its context runs, as it starts. One dated before
+    15 April 1994, when RISC OS 3.5 came out, sees sixteen colours, and any
+    other, or one with no date, 32 bits a pixel. An application is as new as
+    the newer of its `!Run` and `!RunImage`.
+  - A program that has ColourTrans make a table onto the desktop from more
+    colours than it sees, as the Wimp does to draw such a sprite in its icons,
+    sees 256 from its next poll, or 32 bits a pixel where the source is in
+    direct colour, unless its user chose. `Wimp_SetMode` naming the desktop's
+    pixels at another of the three depths changes its caller's alone. Every
+    task is told of either as of a mode change.
+  - A window's surface holds 32 bits a pixel whatever its task sees. A pixel
+    drawn on a desktop of 256 colours or fewer is kept with its number beside
+    its colour, and goes back to the screen as that number while it still
+    shows that colour, else as the nearest.
+
+  The desktop's eigen factor brings an OS unit nearest its nominal 1/180
   inch at the desktop's scale, judged as a ratio, a pixel at most four
   units: 1 at the reference scale, 0 from 133%. A window's furniture is the
   window manager's frame — its title band above, its rim on the other sides
@@ -3575,14 +3714,16 @@ probed doing with one task and with two.
   area of its own reserving no more than it holds, so the address space areas
   are placed in holds every window the desktop shows; one a window outgrows is
   made again at its new size, what it showed carried across. A redraw loop
-  draws on the virtual screen, the desktop's screen memory, as RISC OS 5.30
-  draws on its own screen: `Wimp_RedrawWindow` its invalid parts,
-  `Wimp_UpdateWindow` a box, each rectangle in turn as `Wimp_GetRectangle`
+  draws on the virtual screen, the desktop's screen memory at the depth its
+  task sees, as RISC OS 5.30 draws on its own screen: `Wimp_RedrawWindow` its
+  invalid parts, `Wimp_UpdateWindow` a box but for what of it already waits to
+  be drawn again, each rectangle in turn as `Wimp_GetRectangle`
   goes on. Before its task is given a rectangle, what the window's surface
   shows there is put on the screen; once it is drawn, it goes back into the
   surface (`canvas`). As RISC OS 5.30 draws each: the rectangle filter told
-  of it, the graphics window set to it, a redraw's rectangle cleared to the
-  work area's colour, the post-rectangle filter told, the task given it;
+  of it, the graphics window set to it, text put at the graphics cursor, the
+  graphics colours made the work area's own, a redraw's rectangle cleared to
+  its background, the post-rectangle filter told, the task given it;
   then, at its next `Wimp_GetRectangle`, the window's icons drawn over what
   the task drew and the post-icon filter told. A task therefore draws at the
   screen's own coordinates whatever it draws with — a plot, a paint, a
@@ -3590,16 +3731,28 @@ probed doing with one task and with two.
   `ScreenStart` and `LineLength`, as games written for the desktop draw —
   and what it reads back, through the drivers or from the memory, is its
   window's. Each rectangle's graphics window counts from the task's origin,
-  as `VDU 24` does; a loop's end leaves both windows the whole screen and the
-  origin its corner, as `VDU 26` does and RISC OS 5.30 was probed leaving
-  them. A task that switched output to a sprite of its own draws each
+  as `VDU 24` does; a loop's end leaves both windows the whole screen, the
+  origin its corner and text at the graphics cursor, as RISC OS 5.30 was probed
+  leaving them. A task that switched output to a sprite of its own draws each
   rectangle there, and its window keeps what it showed; the loop leaves its
   output there, and a mode of the task's own as it is. What of a window
   lies off the screen is not drawn, as on RISC OS, and the window is drawn
   whole again once it is placed anew. A window that redraws itself is drawn
-  so by the Wimp alone. A window closed, deleted or resized within its own
-  redraw ends the loop.
-- **Icons** are drawn as RISC OS 5.30 draws them on a deep desktop.
+  so by the Wimp alone. The desktop is told of a rectangle's rows once what was
+  drawn in it is kept, so one drawn over several turns shows whole. A window
+  closed, deleted or resized within its own redraw ends the loop, and so do its
+  task's next poll and its task's end.
+- **Drawing between redraws.** A task may draw straight onto the screen between
+  its redraws, as RISC OS lets it: a line pulled out under the pointer, a
+  sprite moved (`outside`). The screen is held back from it until it next reads
+  or writes it, through the drivers or its memory, and its windows are put
+  there first, so what it reads and inverts is theirs. What it writes is taken
+  into those of its windows whose content shows there as it next calls the Wimp
+  and at the end of each of its turns, so what it pulls out is seen as it
+  moves. A call that only reads, or draws on the screen as the task does,
+  leaves it the screen. What it draws past its own windows shows nowhere.
+- **Icons** are drawn as RISC OS 5.30 draws them on a deep desktop, each colour
+  the nearest there is on one of 256 colours or fewer.
   - Colours. Each Wimp colour is drawn with its guns' four bits repeated
     into eight.
   - Borders. The plain border, an `R0` and an `R` of no shape are a pixel's
@@ -3620,7 +3773,15 @@ probed doing with one task and with two.
     for none; lines past the icon are drawn there too.
   - Sprites. A sprite lies against the box's edges, under the border, taken
     from the window's sprite area or the Wimp's pools at the eigen factors'
-    scale.
+    scale. On a deep desktop one whose palette gives every pixel value its
+    colour is shown in exactly those. Any other is shown in the nearest of the
+    256 colours a GCOL names: at eight bits a pixel to those the first sixteen
+    entries of its palette make, or to its pixels' own where it has not so
+    many; below that to the Wimp's, 0 and 7 at one bit, 0, 2, 5 and 7 at two.
+    On a lesser desktop each is shown in the nearest that has. An indirected
+    sprite's name is read to its end, twelve characters at most, whatever
+    length its icon gives; a length of nought says the icon points at the
+    sprite itself.
   - Selected. A filled icon's colours are exchanged. Text beside a sprite
     stands on a box of the background's colour, of the foreground's once
     selected, in the text's reach — the system font's character cells, an
@@ -3653,7 +3814,17 @@ probed doing with one task and with two.
   arrow is set back once it is over anything asking for none, or has left
   the session's windows. A sprite the pools do not hold leaves the pointer
   as it was. The icon's validation is in its task's memory, so the shape is
-  set in that task's poll.
+  set in that task's poll. A desktop newly shown a task, as it starts or after
+  a mode change, has the pointer on, in the arrow and its colours.
+- **One mouse, one keyboard.** What the user does waits in the order it came
+  for whoever takes it first. A program on the desktop that reads the mouse or
+  the keyboard itself has it before the Wimp, as RISC OS 5.30 shares its mouse:
+  the Wimp gives no key so read, and no click for a change of the buttons so
+  read unless the button is still held as it next looks. It takes the rest once
+  every task waits in its poll, a change of the buttons only once the click the
+  one before it made has been given, so the task given a click reads what came
+  after it. `Wimp_GetPointerInfo` gives the pointer as the Wimp last took it. A
+  press let go before its task polls is a click, neither a drag nor repeated.
 - **Clicks.** A press, release, double click and drag are reported as
   `Mouse_Click`s as the button type of the icon under the pointer, else of
   its window's work area, asks, as RISC OS 5.30 reports them; Menu is
@@ -3700,8 +3871,9 @@ probed doing with one task and with two.
   among them, whose flags the mask matches; `Wimp_ResizeIcon` gives one a
   new box; `Wimp_PlotIcon` draws
   an icon block in the window being redrawn; `Wimp_ReadPixTrans` gives a
-  sprite's scale factors and, for 256 colours or fewer, its table of the
-  nearest GCOLs, as RISC OS 5.30 gave them on a 32bpp desktop;
+  sprite's scale factors and, for one of 256 colours or fewer, the translation
+  of its first sixteen: on a deep desktop the GCOLs nearest its colours,
+  whatever its palette, and on a lesser one ColourTrans's match of them;
   `Wimp_SetColourMapping` sets the Wimp's colours and those a sprite of no
   palette is shown in; `Wimp_TextOp` measures, paints, splits and cuts
   short the desktop font's text.
@@ -4325,8 +4497,8 @@ beyond it. Tier 1 is built.
   write to the page the slow way. Tier 1 models VIDC1's palette, border and
   cursor colour registers and MEMC's `Vinit`, `Vstart`, `Vend` and `Cinit`,
   each address in sixteen-byte units within the half mebibyte video DMA
-  reaches, written from the privileged modes; and IOC's IRQ A status and
-  control register read.
+  reaches, written from the privileged modes; IOC's IRQ A status and control
+  register read; and its timer 1.
   - *IRQ A's status* has timer 0's bit set while the clock's interrupt waits
     for the program to take it, the vertical sync's while a frame's does,
     timer 1's always, since RISC OS never clears it, and the bit IOC holds
@@ -4334,6 +4506,11 @@ beyond it. Tier 1 is built.
   - *The control register* reads its I²C, drive and printer lines high at
     rest, the speaker's mute low, and the flyback pin high for the first
     16,384 instructions after each frame, or their like in polls of it.
+  - *Timer 1*, the one RISC OS leaves to programs, counts down at 2 MHz on the
+    session's clock from what its latch holds, going round in a tick more than
+    that, and reads as its latch command last copied it out. A write to it
+    stops the processor, which makes it again once the chips are told the
+    moment. It raises no interrupt.
   - *What the machine does not fit* is found missing: Econet's bank and the
     I/O extension block's identity read all ones, and Econet and the
     printer's data latch, written, reach nothing. Software looks for each as
@@ -4354,10 +4531,12 @@ beyond it. Tier 1 is built.
   video DMA reads it — sixteen bytes at `Vend` and then round from `Vstart` —
   in VIDC1's four bits a channel, the border in its border colour, and the
   pointer in its cursor colours: 32 pixels across a line from where a program
-  last pointed `Cinit`, the drivers' own shape otherwise. A frame whose buffer
-  MEMC latched anew damages every line; otherwise the lines whose memory was
-  stored to, and every line showing memory past screen memory, whose stores
-  the display is not told of.
+  last pointed `Cinit`, the drivers' own shape otherwise. It is shown as each
+  frame is latched and at no other time, so one the program is still drawing
+  is never seen part done, and a last time as the program leaves it. A frame
+  whose buffer MEMC latched anew damages every line; otherwise the lines whose
+  memory was stored to, and every line showing memory past screen memory, whose
+  stores the display is not told of.
 - **The boundary.** Every register of the I/O space is named, with the tier
   that models it, or none: the rest of IOC is tier 2 but its control
   register's I²C lines tier 3, the floppy controller tier 3, the podules no
@@ -4365,14 +4544,17 @@ beyond it. Tier 1 is built.
   above, any other read of the chips, a write to the processor vectors,
   physically mapped RAM no part of RISC OS holds — stops the program at its instruction, its
   registers as they were before it, and the session names it: `it wrote timer
-  1's go command of IOC at &3200058, which tier 2 of machine mode models`. A
+  0's go command of IOC at &3200048, which tier 2 of machine mode models`. A
   block or FPA store stopped part way has stored the words before the refused
   one, and a swap whose store is refused has made its read. A stop is recorded
   (`MACHINE_BOUNDARY`, 39 005).
-- **Outside machine mode** the chips' absence stops a privileged access to any
-  of their addresses the layout maps nothing at, named the same way,
-  `which only machine mode models`, in every session but a 32-bit one: RISC
-  OS 5's layout admits no 26-bit code, so its programs' accesses abort as on
+- **Outside machine mode**, in every session but a 32-bit one, the chips are
+  absent but for timer 1, which IOMD keeps at the same addresses: it answers
+  the privileged modes as in machine mode, so a program that waits on it runs
+  where it is. A privileged access to any other of their addresses the layout
+  maps nothing at stops the program, named the same way,
+  `which only machine mode models`. A 32-bit session's layout, RISC OS 5's,
+  admits no 26-bit code, so its programs' accesses abort as on
   RISC OS 5's own machines. A page the layout maps keeps its own
   answer, a permission abort included, and so does a stack's guard page, whose
   overrun faults as it always has. Where the program ran 26-bit and was
@@ -4430,7 +4612,8 @@ ends the session.
   bytes given back; a relay's reply, or its failure; the boot, once; a launch,
   a new context running a command line of at most 1,023 characters, none a
   control character, on the profile the user chose or else on what its
-  programs declare, given the least slot, 640 KiB, where it runs an
+  programs declare, its desktop in the colours the user chose or else in what
+  their age suggests, given the least slot, 640 KiB, where it runs an
   application's `!Boot`, which waits while the session is held; a quit, which
   ends a context; a context paused or let go on; the pressure band, the
   desktop font and the desktop's screen as they change; and the speaker as it
@@ -4459,8 +4642,8 @@ ends the session.
   its falling silent. The front end believes sound only once it has told the
   worker of a speaker.
 - **The speaker's pace.** The worker counts every frame it sends; from a
-  standing it reckons the frames the speaker still wants as its latency less
-  what it holds and what is on its way to it, so a standing that crosses sound
+  standing it reckons the frames the speaker still wants as those it is to
+  keep queued less what it holds and what is on its way to it, so a standing that crosses sound
   in flight neither starves nor overfills it. While the speaker wants frames
   the next buffer falls due at once; while it wants none, no buffer falls due
   until a standing says otherwise, so the stream's clock paces the guest's
@@ -4492,12 +4675,14 @@ nothing but its port to the front end and the ring in its share.
   worker as a violation.
 - **The boot** is the session's first launch: `filing::boot::start` as a
   context of its own, on the user's own disc where the session has one and
-  setting `Choices:` alone elsewhere. Every failure it kept is told before its
-  end.
-- **Turns.** Each context that can run has a turn of `TURN` (2²⁰)
-  instructions in turn. One waiting on input or the clock runs again once
-  that comes or its own timed work — its key repeating, its screen's next
-  frame — falls due; one parked on a relay, only once its reply comes. The
+  setting `Choices:` and `System:` alone elsewhere. Every failure it kept is
+  told before its end.
+- **Turns.** Each context that can run has a turn in turn, a centisecond of
+  the port's clock and `TURN` (2²⁰) instructions at most. One waiting on input
+  or the clock runs again once that comes or its own timed work — its key
+  repeating, its screen's next frame — falls due, and one on the desktop
+  waiting for a key once any of the desktop's input comes; one parked on a
+  relay, only once its reply comes. The
   session's timed work wakes one waiting context to take the clock's
   interrupt, the current one where it can, never every one. While the
   current context cannot be set aside — its program in a privileged mode — it
@@ -4512,15 +4697,20 @@ nothing but its port to the front end and the ring in its share.
   caches, which give back what it no longer allows; a later desktop font is
   the one the Font Manager names from then on. Each is taken once a turn, the
   latest of several.
-- **Time.** The guest's monotonic clock is the port's since the session
-  began, and its real time the host's when the worker started, moved on by
-  it. The kernel makes up a second of a late clock's ticks at most and gives
+- **Time.** The guest's clock is the port's since the session began, to the
+  nanosecond, and its real time the host's when the worker started, moved on
+  by it. The port has its word of a busy guest every millisecond of that
+  clock, however little the guest did in it, so its interrupts, its frames,
+  its sound and the front end's commands are met on time on a slow machine
+  too. The kernel makes up a second of a late clock's ticks at most and gives
   up the rest rather than racing them.
 - **Screens.** After each turn, and before the kernel waits in place for
   input or the clock, the current context's screen is set beside what the
   front end was told: a new or changed one described first, then the lines
   drawn since put in the ring as its room allows, then the cursor and the
-  pointer where they changed. Lines it had no room for go once room comes
+  pointer where they changed, and then the Wimp's windows in the same way. A
+  machine's is told only as its chips latch a frame
+  ([Machine mode](#machine-mode)). Lines it had no room for go once room comes
   back, each context with lines waiting visited in turn while others run, so a
   busy context never keeps another's screen stale. What the context holds of
   its own, and what the shared areas hold, are told after each turn where
@@ -4666,7 +4856,10 @@ font; the settings writer commits the settings.
   claimant, travels with the launch: machine mode starts a machine mode
   session for it, where a document runs by its claimant's `!Run`, and a
   processor profile holds for every program its task runs — chosen 32-bit in
-  an isolated session, that session is made in RISC OS 5's own layout.
+  an isolated session, that session is made in RISC OS 5's own layout. The
+  colours chosen are how many its task sees the desktop in, 16, 256 or all; left
+  *Automatic*, its program's age settles them
+  ([The Window Manager](#the-window-manager)).
   A program run again in machine mode has that remembered for the application
   whose code ran — a document's claimant for a document — where the desktop's
   registry keeps it, so that application and the documents it claims run there
@@ -4738,14 +4931,23 @@ font; the settings writer commits the settings.
   at a sixteenth or a thirty-second of a 50 Hz field rate, and the pointer are
   drawn over the guest's lines, never into them, and the desktop's own pointer
   is hidden over a screen whose guest shows one. The window's bar holds its
-  menu — Full Screen, Sharp or Smooth, Pause, and Reset, which ends the
-  program and runs it again in the same window — since the secondary button
-  is the guest's Menu. A screen whose window the desktop refuses is said in
+  *Screen* menu — Full Screen, Sharp or Smooth, Pause, Reset, which ends the
+  program and runs it again in the same window, and Debugger, which opens the
+  session's debugger — since the secondary button is the guest's Menu. A click
+  chooses a row and closes the menu; a secondary click on one that acts in
+  place, any but Reset and Debugger, leaves it up. Its rows follow the screen
+  while it is up, and a menu the desktop will not show is said on standard
+  error. A screen whose window the desktop refuses is said in
   the session's window with the desktop's reason, and recorded
   (`SCREEN_REFUSED`, 39 006).
 - **Input.** A screen takes the raw keyboard: each key's edge goes as its PC
   keyboard's low-level key number, a key with none going nowhere, and every
-  key and button held is let go when the window loses the keyboard. Select,
+  key and button held is let go when the window loses the keyboard. A Wimp
+  window takes what is typed and is told the keys held beside it
+  (`KeyboardMode::TextAndHeld`); while it has not the keyboard, the pointer
+  over it tells which of Shift, Ctrl and Alt are down. The session's desktop is
+  given each change, so a program on it reads the keys held
+  (`input::Held::follow`). Select,
   Menu and Adjust are the primary, secondary and middle buttons, or in a RISC
   OS mouse's order the primary, middle and secondary, as the setting chooses.
   The pointer goes as a place in OS units until the guest sets the pointer or
@@ -4770,10 +4972,13 @@ font; the settings writer commits the settings.
 - **Sound.** Each running session has a speaker of its own: a 16-bit stereo
   `audio-v1` stream an audio worker of the program's own opens and closes, so
   neither the window loop nor the file worker waits on the audio service, at
-  whatever rate the service grants, its notices watched on the window loop. The worker's sound is played into it as
-  it comes, what its ring has no room for waiting in a backlog of half a
-  second played first; each notice offers that backlog again and tells the
-  worker how the speaker stands. Until the worker's sound comes, while it is
+  whatever rate the service grants, its notices watched on the window loop.
+  The worker's sound is played into it as it comes, what its ring has no room
+  for waiting in a backlog of half a second played first; each notice offers
+  that backlog again and tells the worker how the speaker stands. It keeps
+  43 ms queued while the window loop keeps up, and more where a loop held up
+  — by a large window scrolling, say — wrote late, so the next is not heard
+  ([audio](../lib/audio.md)). Until the worker's sound comes, while it is
   silent and the worker was last told the stream holds nothing, and while the
   session stands stopped in its debugger, its notices go unwatched, so an
   idle session wakes neither process (`tairix_riscos_app::pacing`). The frames the worker is told were taken
@@ -4790,13 +4995,16 @@ font; the settings writer commits the settings.
 - **The `riscos_qemu_aarch64` vertical** writes an Obey file at a terminal
   that echoes and then waits at the supervisor prompt, and runs it through the
   bridge as the desktop hands a document over. Once the program's screen is on
-  the desktop it chooses the program's machine from the slot's *Machines* menu,
-  and passes with that window on the desktop too; a status window nobody asked
-  for, a refused screen or the session ending first fails it. Its sibling in
-  the same crate runs a program that writes VIDC1 the same way, and passes once
-  the program, stopped and moved to machine mode unasked, has its screen on the
-  desktop and the desktop has taken the notice of it; a status window opening
-  or a session ending fails it.
+  the desktop it opens the debugger from the window's *Screen* menu, puts that
+  window behind the icon bar it covers, and chooses the program's machine from
+  the slot's *Machines* menu, passing with all three windows on the desktop; a
+  status window opening before it is asked for, a refused screen or the session
+  ending first fails it. Its sibling in the same crate runs a program that
+  writes VIDC1 the same way, and passes once the program, stopped and moved to
+  machine mode unasked, has its screen on the desktop and the desktop's notice
+  of it has been read and has left by itself; a window shown before the program
+  stopped, a status window opening, a refused screen or a session ending fails
+  it.
 
 ## The reference harness
 

@@ -11,6 +11,7 @@
 
 use tairix_riscos_arm::psr;
 use tairix_riscos_kernel::buffers::{flag as buffer_flag, reason as serve};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::filing::fs::file_info;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{quietly, Entry, Fail, Os, Regs};
@@ -279,7 +280,7 @@ fn block<T>(
                 .monitored
                 .then(|| os.now().saturating_add(MONITOR_PERIOD));
             match [timeout, monitoring].into_iter().flatten().min() {
-                Some(deadline) => os.await_input_until(deadline)?,
+                Some(deadline) => os.await_input_until(Moment::of_tick(deadline))?,
                 None => os.await_input()?,
             }
         }

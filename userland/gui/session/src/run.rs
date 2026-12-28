@@ -218,11 +218,11 @@ mod program {
         LAYER_FEEDS_STOPPED_MESSAGE, LAYER_OPENED, LAYER_OPENED_MESSAGE, LAYER_REFUSED,
         LAYER_REFUSED_MESSAGE, LAYER_RETIRED, LAYER_RETIRED_MESSAGE, LIBRARY_SHOWN,
         LIBRARY_SHOWN_MESSAGE, MENU_SHOWN, MENU_SHOWN_MESSAGE, MIN_FRAME_PUBLISH_INTERVAL_NS,
-        PICKER_SHOWN, PICKER_SHOWN_MESSAGE, PINBOARD_SETTLED, PINBOARD_SETTLED_MESSAGE,
-        SETTINGS_LABEL, SET_TIME_PURPOSE, SWITCHBOARD_CALL_REFUSED, SWITCHBOARD_LABEL,
-        SWITCHBOARD_RUN_PATH, TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE, TRIAL_SHOWN,
-        TRIAL_SHOWN_MESSAGE, USAGE, WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE, WINDOW_SHOWN,
-        WINDOW_SHOWN_MESSAGE, WINDOW_SIZED, WINDOW_SIZED_MESSAGE,
+        NOTICES_LEFT, NOTICES_LEFT_MESSAGE, PICKER_SHOWN, PICKER_SHOWN_MESSAGE, PINBOARD_SETTLED,
+        PINBOARD_SETTLED_MESSAGE, SETTINGS_LABEL, SET_TIME_PURPOSE, SWITCHBOARD_CALL_REFUSED,
+        SWITCHBOARD_LABEL, SWITCHBOARD_RUN_PATH, TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE,
+        TRIAL_SHOWN, TRIAL_SHOWN_MESSAGE, USAGE, WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE,
+        WINDOW_SHOWN, WINDOW_SHOWN_MESSAGE, WINDOW_SIZED, WINDOW_SIZED_MESSAGE,
     };
     use tairix_desktop_session::{
         fade_to_black, preview_source, resolution_ask, slide_positions, slide_source,
@@ -1460,14 +1460,14 @@ mod program {
     /// Step everything the session animates to `now_ns` when `pacer` has a
     /// frame due, so the frame presented next carries it: the desktop's
     /// screen fade, the windows' shadows rising and resting as the focus
-    /// moves, the program library rising, arriving and leaving, the pointer
-    /// aids, what a drag carries gathering under the pointer, the locked
-    /// screen's own surface, a credential
-    /// prompt's password marker, the bar's clock, and the backdrop dissolving
-    /// into another. Between frames only the pointer aids take in
-    /// where the pointer is. All of them are idle once nothing is in flight,
-    /// which is what leaves an idle desktop's park indefinite; what each owes
-    /// next is folded through [`FramePacer::step_deadline_ns`].
+    /// moves, the program library and the notifications arriving and leaving,
+    /// the pointer aids, what a drag carries gathering under the pointer, the
+    /// locked screen's own surface, a credential prompt's password marker, the
+    /// bar's clock, and the backdrop dissolving into another. Between frames
+    /// only the pointer aids take in where the pointer is. All of them are
+    /// idle once nothing is in flight, which is what leaves an idle desktop's
+    /// park indefinite; what each owes next is folded through
+    /// [`FramePacer::step_deadline_ns`].
     fn animate<S: DirectorySource>(
         fade: &mut ScreenFade,
         (lock, elevate): (&mut ScreenLock, &mut AuthorisePrompt),
@@ -1483,6 +1483,9 @@ mod program {
         fade.advance(now_ns, compositor);
         compositor.step_elevations(now_ns);
         shell.advance_library(compositor, now_ns);
+        if shell.advance_notifications(compositor, now_ns) {
+            log_info(NOTICES_LEFT, NOTICES_LEFT_MESSAGE, &[]);
+        }
         shell.advance_pointer_aids(now_ns, compositor);
         shell.advance_drag(now_ns, compositor);
         lock.advance(now_ns, shell, compositor);
@@ -4651,6 +4654,10 @@ mod program {
                 && !saver.is_shown()
                 && !lock.is_locked()
                 && !switch.is_background();
+            shell
+                .session_mut()
+                .taskbar_mut()
+                .set_notifications_seen(on_show);
             follow_desktop_shown(
                 on_show,
                 &mut server,
@@ -4805,6 +4812,7 @@ mod program {
                 let mut step = NO_TIMEOUT_NS;
                 step = shell.backdrop_park_deadline_ns(now_ns, step, refresh);
                 step = shell.library_park_deadline_ns(now_ns, step, refresh);
+                step = shell.notifications_park_deadline_ns(now_ns, step, refresh);
                 step = shell.pointer_aids_park_deadline_ns(now_ns, step, refresh);
                 step = shell.drag_park_deadline_ns(now_ns, step, refresh);
                 step = fade.park_deadline_ns(now_ns, step, refresh);
@@ -13596,9 +13604,9 @@ mod program {
                         );
                     }
                 }
-                // A key that typed nothing, which a window reading the
-                // keyboard raw is owed as a key like any other.
-                InputResponse::RawKey { window } => {
+                // A key that typed nothing, which the window asked to be told
+                // as a key like any other.
+                InputResponse::UntypedKey { window } => {
                     if let (Some(id), Some(record)) = (windows.ipc_id(window), key) {
                         deliver(
                             server,

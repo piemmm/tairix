@@ -7,6 +7,8 @@ use tairix_riscos_arm::psr;
 use tairix_riscos_arm::reg::Reg;
 
 use crate::byte::var;
+use crate::clock::Moment;
+use crate::desktop::{Depth, DesktopScreen};
 use crate::os::{len32, BootError, Entry, Fail, Os, Regs, Unwind};
 use crate::vectors::{self, Carry};
 
@@ -62,18 +64,19 @@ pub struct VduDrivers {
     /// The work of the vertical syncs since the last, taken on the clock's
     /// interrupt.
     pub frames: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Unwind>,
-    /// The vertical syncs the clock has passed by the monotonic time given
-    /// since the chips last latched, latched whether or not the guest takes
-    /// the interrupt.
-    pub latch: for<'a, 'b> fn(&'a mut Os<'b>, u64),
-    /// When their next timed work falls due on the monotonic clock: a frame
-    /// someone waits for, a flash to show.
-    pub deadline: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<u64>,
-    /// When the screen's next frame begins on the monotonic clock.
-    pub next_frame: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
-    /// The current context's screen made the desktop's mode, on the
-    /// desktop's screen memory every context showing it shares.
-    pub desktop: for<'a, 'b> fn(&'a mut Os<'b>, crate::desktop::DesktopScreen) -> Result<(), Fail>,
+    /// The vertical syncs the clock has passed by the moment given since the
+    /// chips last latched, latched whether or not the guest takes the
+    /// interrupt; whether the interrupt has any to work through.
+    pub latch: for<'a, 'b> fn(&'a mut Os<'b>, Moment) -> bool,
+    /// When their next timed work falls due: a frame someone waits for, a
+    /// flash to show.
+    pub deadline: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<Moment>,
+    /// When the screen's next frame begins.
+    pub next_frame: for<'a, 'b> fn(&'a mut Os<'b>) -> Moment,
+    /// The current context's screen made the desktop's mode at the depth
+    /// given, on the desktop's screen memory every context showing it
+    /// shares.
+    pub desktop: for<'a, 'b> fn(&'a mut Os<'b>, DesktopScreen, Depth) -> Result<(), Fail>,
     /// The current context given a command window over the desktop's
     /// screen, out of sight until its program's first output opens it in
     /// the colours given; given none, its window closed and its text window
@@ -83,11 +86,12 @@ pub struct VduDrivers {
     /// command window its program has written to.
     pub shown: for<'a, 'b> fn(&'a mut Os<'b>) -> bool,
     /// The current context about to be set aside: what its command window
-    /// shows kept, since the contexts showing the desktop draw on one screen.
-    pub set_aside: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Fail>,
+    /// shows kept, since the contexts showing the desktop draw on one screen,
+    /// black where the guest has left none of its screen's memory.
+    pub set_aside: for<'a, 'b> fn(&'a mut Os<'b>),
     /// The current context just resumed: what its command window showed put
-    /// back.
-    pub resumed: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Fail>,
+    /// back, where there is still a screen to put it on.
+    pub resumed: for<'a, 'b> fn(&'a mut Os<'b>),
     /// Where what the current context's screen shows lies on it, in OS units
     /// from its bottom left: what a place the host gives on what it shows is
     /// moved by.
@@ -121,7 +125,7 @@ pub struct CommandColours {
 
 /// [`VduDrivers::desktop`] for drivers that keep no desktop: the screen
 /// stays as it is.
-pub fn no_desktop(_os: &mut Os<'_>, _desktop: crate::desktop::DesktopScreen) -> Result<(), Fail> {
+pub fn no_desktop(_os: &mut Os<'_>, _desktop: DesktopScreen, _depth: Depth) -> Result<(), Fail> {
     Ok(())
 }
 
@@ -138,19 +142,17 @@ pub const fn always_shown(_os: &mut Os<'_>) -> bool {
 
 /// [`VduDrivers::set_aside`] and [`VduDrivers::resumed`] for drivers whose
 /// screen each context holds alone.
-pub fn nothing_kept(_os: &mut Os<'_>) -> Result<(), Fail> {
-    Ok(())
-}
+pub const fn nothing_kept(_os: &mut Os<'_>) {}
 
 /// [`VduDrivers::view_origin`] for drivers that show the whole screen.
 pub const fn whole_screen(_os: &mut Os<'_>) -> (i32, i32) {
     (0, 0)
 }
 
-/// The clock's next tick: [`VduDrivers::next_frame`] for drivers that keep
-/// no frames.
-pub fn next_tick(os: &mut Os<'_>) -> u64 {
-    os.now().saturating_add(1)
+/// RISC OS's clock's next tick: [`VduDrivers::next_frame`] for drivers that
+/// keep no frames.
+pub fn next_tick(os: &mut Os<'_>) -> Moment {
+    Moment::of_tick(os.now().saturating_add(1))
 }
 
 /// The most routines [`VduDrivers::routines`] may hold.

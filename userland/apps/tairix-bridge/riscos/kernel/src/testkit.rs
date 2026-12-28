@@ -11,6 +11,7 @@ use core::cell::{Cell, RefCell};
 use tairix_riscos_arm::cpu::State;
 use tairix_riscos_arm::psr::{self, Mode};
 
+use crate::clock::Moment;
 use crate::filing::filetype;
 use crate::filing::fs::{kind, stamp};
 use crate::input::InputEvent;
@@ -55,11 +56,24 @@ pub(crate) struct Relays {
     pub(crate) pend: VecDeque<bool>,
 }
 
+/// How the test host has been heard: how often it was asked whether it
+/// wants its word, how often it was given one, the asking from which each
+/// finds a centisecond more gone by and wants one, and whether a word then
+/// ends the turn.
+#[derive(Default)]
+pub(crate) struct Words {
+    pub(crate) asked: u32,
+    pub(crate) given: u32,
+    pub(crate) due_from: Option<u32>,
+    pub(crate) ends_turn: bool,
+}
+
 /// A host whose clock the test sets, whose input arrives when the test
 /// says, and which stops a run once told to.
 struct TestHost {
     clock: Rc<Cell<u64>>,
     stop_after: Rc<Cell<Option<u32>>>,
+    words: Rc<RefCell<Words>>,
     /// A wait with no input left to come stops the run, whatever timers are
     /// armed: a test that types a script ends when the script does.
     stop_without_input: Rc<Cell<bool>>,
@@ -71,8 +85,8 @@ struct TestHost {
 }
 
 impl Host for TestHost {
-    fn monotonic(&mut self) -> u64 {
-        self.clock.get()
+    fn monotonic(&mut self) -> Moment {
+        Moment::of_tick(self.clock.get())
     }
 
     fn real_time(&mut self) -> u64 {
@@ -80,14 +94,31 @@ impl Host for TestHost {
     }
 
     fn pulse(&mut self) -> Pulse {
+        let mut words = self.words.borrow_mut();
+        words.given += 1;
+        let carry_on = if words.ends_turn {
+            Pulse::Turn
+        } else {
+            Pulse::Continue
+        };
         match self.stop_after.get() {
             Some(0) => Pulse::Stop,
             Some(n) => {
                 self.stop_after.set(Some(n - 1));
-                Pulse::Continue
+                carry_on
             }
-            None => Pulse::Continue,
+            None => carry_on,
         }
+    }
+
+    fn wants_word(&mut self) -> bool {
+        let mut words = self.words.borrow_mut();
+        words.asked += 1;
+        let due = words.due_from.is_some_and(|from| words.asked >= from);
+        if due {
+            self.clock.set(self.clock.get() + 1);
+        }
+        due
     }
 
     fn input(&mut self) -> Option<InputEvent> {
@@ -115,12 +146,12 @@ impl Host for TestHost {
         crate::relay::Relayed::Answered
     }
 
-    fn wait(&mut self, until: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, until: Option<Moment>, _: Ending) -> Pulse {
         let arrival = self.input.borrow().front().map(|&(at, _)| at);
         if arrival.is_none() && self.stop_without_input.get() {
             return Pulse::Stop;
         }
-        let next = match (until, arrival) {
+        let next = match (until.map(Moment::tick_from), arrival) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) | (None, Some(a)) => a,
             (None, None) => return Pulse::Stop,
@@ -153,6 +184,7 @@ pub(crate) struct Session {
     pub(crate) kernel: Kernel,
     pub(crate) clock: Rc<Cell<u64>>,
     pub(crate) stop_after: Rc<Cell<Option<u32>>>,
+    pub(crate) words: Rc<RefCell<Words>>,
     pub(crate) stop_without_input: Rc<Cell<bool>>,
     pub(crate) relays: Rc<RefCell<Relays>>,
     pub(crate) debugging: Rc<RefCell<Debugging>>,
@@ -237,6 +269,7 @@ fn boot_made(
 ) -> Session {
     let clock = Rc::new(Cell::new(0));
     let stop_after = Rc::new(Cell::new(None));
+    let words = Rc::new(RefCell::new(Words::default()));
     let stop_without_input = Rc::new(Cell::new(false));
     let input = Rc::new(RefCell::new(VecDeque::new()));
     let relays = Rc::new(RefCell::new(Relays::default()));
@@ -244,6 +277,7 @@ fn boot_made(
     let host = TestHost {
         clock: Rc::clone(&clock),
         stop_after: Rc::clone(&stop_after),
+        words: Rc::clone(&words),
         stop_without_input: Rc::clone(&stop_without_input),
         input: Rc::clone(&input),
         relays: Rc::clone(&relays),
@@ -273,6 +307,7 @@ fn boot_made(
         kernel,
         clock,
         stop_after,
+        words,
         stop_without_input,
         relays,
         debugging,
@@ -295,9 +330,9 @@ impl Session {
     /// What `work` counts toward the host's word.
     pub(crate) fn charged(&mut self, work: impl FnOnce(&mut Os<'_>)) -> u64 {
         let mut os = self.kernel.os();
-        os.world.since_word = 0;
+        os.world.pace.since_word = 0;
         work(&mut os);
-        os.world.since_word
+        os.world.pace.since_word
     }
 
     /// `work` run with the host's word asked, and answered by stopping the
@@ -309,7 +344,7 @@ impl Session {
     ) -> T {
         self.stop_after.set(Some(0));
         let mut os = self.kernel.os();
-        os.world.since_word = SLICE - units;
+        os.world.pace.since_word = SLICE - units;
         work(&mut os)
     }
 

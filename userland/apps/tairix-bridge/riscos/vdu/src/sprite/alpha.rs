@@ -378,7 +378,7 @@ impl Conversion {
         };
         let grows = new_stride.saturating_sub(old_stride).saturating_mul(rows);
         let block = target.area.block(os)?;
-        let room = u64::from(block.size.saturating_sub(block.free));
+        let room = u64::from(block.room());
         if grows > room {
             regs.r[3] = u32::try_from(grows - room).unwrap_or(u32::MAX);
             return Err(os.error(NO_MEMORY));

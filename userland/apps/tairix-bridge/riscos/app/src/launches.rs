@@ -16,6 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_collections::{OrderedMap, OrderedSet};
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_session::protocol::Context;
 
 use crate::launch::Line;
@@ -74,7 +75,7 @@ impl<K> Queued<K> {
             line: Line {
                 text: Vec::new(),
                 boots: None,
-                profile: None,
+                chosen: Choices::NONE,
             },
             kept: None,
         }
@@ -247,7 +248,7 @@ impl<K: Rerun> Launches<K> {
             line: Line {
                 text,
                 boots: None,
-                profile: None,
+                chosen: Choices::NONE,
             },
             kept: None,
         });
@@ -614,7 +615,7 @@ mod tests {
         Line {
             text: text.as_bytes().to_vec(),
             boots: None,
-            profile: None,
+            chosen: Choices::NONE,
         }
     }
 
@@ -622,7 +623,7 @@ mod tests {
         Line {
             text: format!("Run HostFS::{disc}.$.{disc}.!Boot").into_bytes(),
             boots: Some(disc.as_bytes().to_vec()),
-            profile: None,
+            chosen: Choices::NONE,
         }
     }
 

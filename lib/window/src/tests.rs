@@ -40,16 +40,16 @@ use tairix_geometry::{Point, Rect, Region, Scale};
 
 use tairix_abi::window_ipc::{
     DocumentsRefusal, IconPath, LandingName, LandingOutcome, LandingStep, RegisteredApplication,
-    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
-    RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsColours, RiscOsMachine, RiscOsMachineMode,
+    RiscOsProfile, RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
 use tairix_abi::window_ipc::{HostedSlot, SlotPicture, SlotPress};
 
 use crate::client::{
-    pointer_point, present_damage, present_damage_list, presented_damage, retained_damage, Answer,
-    DeclaredTip, EventDrain, EventError, EventSource, OfferedMedia, Owed, Parked, PayloadRegion,
-    PostedRequest, PresentState, Refused, RegionSource, Repaint, Target, WindowClient,
-    WindowEvents, WindowTransport,
+    pointer_point, present_damage_list, presented_damage, retained_damage, Answer, DeclaredTip,
+    EventDrain, EventError, EventSource, OfferedMedia, Owed, Parked, PayloadRegion, PostedRequest,
+    PresentState, Refused, RegionSource, Repaint, Target, WindowClient, WindowEvents,
+    WindowTransport,
 };
 use crate::damage_in;
 use crate::desktop::Desktop;
@@ -6632,6 +6632,7 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
     let change = RiscOsChoicesChange {
         profile: Some(RiscOsProfile::Bits32),
         machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+        colours: Some(RiscOsColours::TwoHundredAndFiftySix),
     };
     let kept = client
         .remember_riscos_choices(edit.key, change)
@@ -6639,6 +6640,7 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
     let choices = RiscOsChoices {
         profile: RiscOsProfile::Bits32,
         machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+        colours: RiscOsColours::TwoHundredAndFiftySix,
     };
     let answers = drained(&loopback, &mut client);
     assert!(
@@ -6670,6 +6672,7 @@ fn the_risc_os_registry_s_requests_reach_the_host_attested_and_land_whole() {
 const LAUNCH_CHOICES: RiscOsChoices = RiscOsChoices {
     profile: RiscOsProfile::Bits26,
     machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+    colours: RiscOsColours::Sixteen,
 };
 
 /// What a launch's folder is to it: the application it runs where `run`, else
@@ -10714,31 +10717,14 @@ fn a_round_s_conclusions_merge_to_the_strongest() {
 #[test]
 fn a_round_that_changed_nothing_presents_nothing() {
     let damage = Region::new();
-    assert_eq!(present_damage(&SURFACE, Repaint::Nothing, &damage), None);
-}
-
-#[test]
-fn a_round_presents_what_it_reported() {
-    let mut damage = Region::new();
-    damage.add(Rect::new(1, 0, 1, 1));
-    damage.add(Rect::new(3, 2, 1, 1));
-    let presented = present_damage(&SURFACE, Repaint::Reported, &damage).expect("a rectangle");
-    // One present per frame carries one rectangle, so two reports present the
-    // box around them — still far short of the window where they are close.
     assert_eq!(
-        (
-            presented.x,
-            presented.y,
-            presented.width_px,
-            presented.height_px
-        ),
-        (1, 0, 3, 3)
+        present_damage_list(&SURFACE, Repaint::Nothing, &damage),
+        None
     );
 }
 
-/// A painter that paints each reported rectangle alone presents them as they
-/// are, clipped to the window, so two far-apart edits are two rectangles
-/// rather than the box between them.
+/// Each reported rectangle is presented as it is, clipped to the window, so two
+/// far-apart edits are two rectangles rather than the box between them.
 #[test]
 fn a_round_presents_each_rectangle_it_reported() {
     let mut damage = Region::new();
@@ -10863,27 +10849,6 @@ fn an_owed_round_reporting_nothing_in_the_window_owes_it_whole() {
     assert!(owed.is_whole());
 }
 
-#[test]
-fn a_round_that_changed_the_view_but_reported_nothing_presents_the_window() {
-    // Under-covering would leave a stale frame on screen, so the fallback is
-    // the whole window rather than nothing.
-    let damage = Region::new();
-    assert_eq!(
-        present_damage(&SURFACE, Repaint::Reported, &damage),
-        Some(DamageRect::full(&SURFACE))
-    );
-}
-
-#[test]
-fn a_whole_round_presents_the_window_whatever_was_reported() {
-    let mut damage = Region::new();
-    damage.add(Rect::new(1, 1, 1, 1));
-    assert_eq!(
-        present_damage(&SURFACE, Repaint::Whole, &damage),
-        Some(DamageRect::full(&SURFACE))
-    );
-}
-
 fn rect(x: u32, y: u32, width_px: u32, height_px: u32) -> DamageRect {
     DamageRect {
         x,
@@ -10908,24 +10873,37 @@ fn a_present_after_a_release_sends_the_whole_window() {
     );
 }
 
+/// The rectangles a retained window repaints and sends, `released` or not, with
+/// `torn` left by an earlier present.
+fn resent(
+    released: bool,
+    torn: Option<&[DamageRect]>,
+    damage: DamageRect,
+) -> Option<Vec<DamageRect>> {
+    let list = |rects: &[DamageRect]| DamageList::new(rects).expect("a list");
+    retained_damage(&SURFACE, released, torn.map(list), &list(&[damage]))
+        .map(|sent| sent.rects().to_vec())
+}
+
 #[test]
 fn a_retained_present_resends_what_an_earlier_one_left_torn() {
-    let torn = Some(rect(0, 0, 1, 1));
+    let torn = [rect(0, 0, 1, 1)];
     assert_eq!(
-        retained_damage(&SURFACE, false, torn, rect(2, 1, 1, 1)),
-        Some(rect(0, 0, 3, 2))
+        resent(false, Some(&torn), rect(2, 1, 1, 1)),
+        Some(alloc::vec![rect(0, 0, 1, 1), rect(2, 1, 1, 1)]),
+        "both, and not the box around them"
     );
     assert_eq!(
-        retained_damage(&SURFACE, false, None, rect(2, 1, 1, 1)),
-        Some(rect(2, 1, 1, 1))
+        resent(false, None, rect(2, 1, 1, 1)),
+        Some(alloc::vec![rect(2, 1, 1, 1)])
     );
 }
 
 #[test]
 fn a_released_window_is_repainted_whole() {
     assert_eq!(
-        retained_damage(&SURFACE, true, Some(rect(0, 0, 1, 1)), rect(2, 1, 1, 1)),
-        Some(DamageRect::full(&SURFACE))
+        resent(true, Some(&[rect(0, 0, 1, 1)]), rect(2, 1, 1, 1)),
+        Some(alloc::vec![DamageRect::full(&SURFACE)])
     );
 }
 
@@ -10934,47 +10912,33 @@ fn a_released_window_is_repainted_whole() {
 /// too until a resize: a window that ignored present errors froze silently.
 #[test]
 fn a_rectangle_past_the_surface_is_sent_clipped_so_it_cannot_poison_later_presents() {
-    let first = retained_damage(&SURFACE, false, None, rect(2, 1, 50, 50));
-    assert_eq!(first, Some(rect(2, 1, 2, 2)));
-    let next = retained_damage(&SURFACE, false, first, rect(0, 0, 1, 1));
-    assert_eq!(next, Some(rect(0, 0, 4, 3)));
+    let first = resent(false, None, rect(2, 1, 50, 50)).expect("the part inside");
+    assert_eq!(first, [rect(2, 1, 2, 2)]);
+    assert_eq!(
+        resent(false, Some(&first), rect(0, 0, 1, 1)),
+        Some(alloc::vec![rect(2, 1, 2, 2), rect(0, 0, 1, 1)])
+    );
     let edges = [0, 1, 3, 4, 5, u32::MAX - 1, u32::MAX];
-    let mut named = Vec::new();
     for x in edges {
         for y in edges {
-            for width in edges {
-                named.extend(edges.map(|height| rect(x, y, width, height)));
+            for width in edges.into_iter().filter(|&width| width > 0) {
+                for height in edges.into_iter().filter(|&height| height > 0) {
+                    let damage = rect(x, y, width, height);
+                    let torn = resent(false, None, damage);
+                    let after = resent(false, torn.as_deref(), rect(1, 1, 1, 1));
+                    for sent in torn.into_iter().chain(after).flatten() {
+                        assert_eq!(sent.validate_in(&SURFACE), Ok(()), "{damage:?}");
+                    }
+                }
             }
-        }
-    }
-    for damage in named {
-        let torn = retained_damage(&SURFACE, false, None, damage);
-        for sent in [
-            torn,
-            retained_damage(&SURFACE, false, torn, rect(1, 1, 1, 1)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            assert_eq!(sent.validate_in(&SURFACE), Ok(()), "{damage:?}");
         }
     }
 }
 
 #[test]
 fn a_rectangle_wholly_outside_the_window_repaints_nothing() {
-    assert_eq!(
-        retained_damage(&SURFACE, false, None, rect(4, 0, 2, 2)),
-        None
-    );
-    assert_eq!(
-        retained_damage(&SURFACE, false, None, rect(0, 0, 0, 3)),
-        None
-    );
-    assert_eq!(
-        retained_damage(&SURFACE, false, None, rect(u32::MAX, 0, 8, 1)),
-        None
-    );
+    assert_eq!(resent(false, None, rect(4, 0, 2, 2)), None);
+    assert_eq!(resent(false, None, rect(u32::MAX, 0, 8, 1)), None);
 }
 
 // ---- the open-target channel and the tooltip declaration ---------------

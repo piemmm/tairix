@@ -18,13 +18,16 @@ use tairix_riscos_kernel::swi::font::{
 };
 use tairix_riscos_kernel::swi::os::{READ_DYNAMIC_AREA, READ_VAR_VAL, SPRITE_OP};
 use tairix_riscos_kernel::swi::sprite_op::{
-    BY_NAME, BY_POINTER, COLOUR_MAPPING, PUT_SCALED, SELECT, THROUGH_MASK,
+    BY_NAME, BY_PALETTE, BY_POINTER, COLOUR_MAPPING, PUT_SCALED, SELECT, THROUGH_MASK,
 };
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_vdu::render::text_at_graphics;
+use tairix_vdu::code::Control;
 
 use crate::colour::{drawn, shaded as shade, FONT_OFFSET, WHITE};
 use crate::highlight::Highlight;
 use crate::icon::{flag, Icon};
+use crate::mode::TEXT_AT_GRAPHICS;
 use crate::rect::Rect;
 use crate::validation::{Border, Validation};
 
@@ -231,7 +234,8 @@ impl Content {
             });
         }
         // An indirected sprite icon: its name or the sprite itself, and its
-        // own area.
+        // own area. The name ends where it ends, whatever length the icon
+        // gives it: RISC OS 5.30 looks only at whether that is nought.
         let sprite = if length == 0 {
             SpriteName::At {
                 sprite: first,
@@ -239,7 +243,7 @@ impl Content {
             }
         } else {
             SpriteName::Named {
-                name: control_terminated(os, first, (length as usize).min(TEXT_MOST))?,
+                name: control_terminated(os, first, NAME_MOST)?,
                 area: second,
             }
         };
@@ -315,6 +319,7 @@ fn work_area_shown(os: &mut Os<'_>, colour: Option<u8>) -> Result<Option<u32>, F
 /// its work-area place.
 pub(crate) fn plot_icon(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let icon = crate::icon::read(os, regs.r[1])?;
+    os.write_text(TEXT_AT_GRAPHICS)?;
     let drawing = crate::with(os, |wimp| {
         wimp.redrawing
             .as_ref()
@@ -868,23 +873,24 @@ impl Readied {
         })?;
         os.write_words(scale, &self.scale)?;
         let routine = os.routine_of(&crate::WINDOW_MANAGER, crate::routine::HIGHLIGHT);
+        let paletted = crate::pixtrans::paletted(os);
         let (flags, given) = match highlight.zip(routine) {
             Some((highlight, routine)) if self.plotted.deep() => {
                 os.write_words(mapping, &[highlight.word(true), routine])?;
                 (THROUGH_MASK | COLOUR_MAPPING, mapping)
             }
-            Some(highlighting) => {
+            None if self.plotted.deep() && !paletted => (THROUGH_MASK, 0),
+            None if !paletted => {
+                if let Some(plain) = self.plotted.plain(os, &colours)? {
+                    os.write_bytes(table, plain.bytes())?;
+                }
+                (THROUGH_MASK | BY_PALETTE, table)
+            }
+            highlighting => {
                 self.plotted
-                    .highlighted(os, &colours, highlighting, [table, palette])?;
+                    .matched(os, &colours, highlighting, [table, palette])?;
                 (THROUGH_MASK, table)
             }
-            None => match self.plotted.table(os, &colours)? {
-                Some(plain) => {
-                    os.write_bytes(table, plain.bytes())?;
-                    (THROUGH_MASK, table)
-                }
-                None => (THROUGH_MASK, 0),
-            },
         };
         Ok(Coloured {
             readied: self,
@@ -1419,7 +1425,8 @@ fn system_text(os: &mut Os<'_>, text: &[u8], set: Set, foreground: u32) -> Resul
         23, 17, 7, 6, size[0][0], size[0][1], size[1][0], size[1][1], 0, 0,
     ])?;
     crate::colour::set_rgb(os, foreground)?;
-    os.write_text(&[5])?;
+    let at_graphics = text_at_graphics(os);
+    os.write_text(TEXT_AT_GRAPHICS)?;
     let top = bottom + SYSTEM_HEIGHT - 1;
     // Each character placed for itself, as VDU 5 would take one leaving the
     // graphics window, which clips the text, to its next line.
@@ -1427,7 +1434,10 @@ fn system_text(os: &mut Os<'_>, text: &[u8], set: Set, foreground: u32) -> Resul
         plot_point(os, 4, x.saturating_add(n * SYSTEM_WIDTH), top)?;
         os.write_text(&[c])?;
     }
-    os.write_text(&[4])
+    if !at_graphics {
+        os.write_text(&[Control::TextAtText as u8])?;
+    }
+    Ok(())
 }
 
 /// Whether the system font shows `c`, which takes a character's room.

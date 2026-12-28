@@ -53,6 +53,13 @@ fn read_physical(os: &mut Os<'_>, base: u32, address: u32, out: &mut [u8]) {
     }
 }
 
+/// Whether a frame has been latched since last asked: the picture changes
+/// only as one is, whatever the program stores meanwhile.
+pub fn moved(os: &mut Os<'_>) -> bool {
+    os.chips::<Archimedes>()
+        .is_some_and(|chips| core::mem::take(&mut chips.latched))
+}
+
 /// The screen on display, its border as VIDC1 shows it.
 pub fn view(os: &mut Os<'_>) -> Option<View> {
     display::view(os).map(|view| View {

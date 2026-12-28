@@ -7,7 +7,7 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
 use tairix_abi::time::NANOS_PER_SEC_U64;
-use tairix_abi::window_ipc::StackPlace;
+use tairix_abi::window_ipc::{KeyboardMode, StackPlace};
 use tairix_abi::DriverError;
 use tairix_display::{winframe, DrawInPlace, FrameRegion, Presenter, SharedFrame};
 
@@ -13624,20 +13624,30 @@ fn focused_under_pointer() -> (Compositor, WindowId, InputRouter) {
     (c, win, router)
 }
 
-/// A key that typed nothing reaches no window that reads text, and every
-/// window that reads the keyboard raw while it holds it.
+/// A key that typed nothing reaches no window that reads only text, and every
+/// other while it holds the keyboard.
 #[test]
-fn a_raw_window_is_handed_the_keys_that_type_nothing() {
+fn a_window_that_asks_is_handed_the_keys_that_type_nothing() {
     let (mut c, win, mut router) = focused_under_pointer();
     assert_eq!(
         router.handle(modifiers_changed(), &mut c, T0),
         InputResponse::Ignored
     );
-    assert!(c.set_window_raw_keys(win, true));
-    assert_eq!(
-        router.handle(modifiers_changed(), &mut c, T0),
-        InputResponse::RawKey { window: win }
-    );
+    for (mode, raw) in [
+        (KeyboardMode::TextAndHeld, None),
+        (KeyboardMode::Raw, Some(win)),
+    ] {
+        assert!(c.set_window_keyboard(win, mode));
+        assert_eq!(
+            router.handle(modifiers_changed(), &mut c, T0),
+            InputResponse::UntypedKey { window: win }
+        );
+        assert_eq!(
+            router.raw_key_window(&c),
+            raw,
+            "{mode:?}: only a raw window's keys never repeat"
+        );
+    }
     assert!(router.modifiers().shift, "the seat's copy still follows");
     router.unfocus();
     assert_eq!(
@@ -13645,7 +13655,7 @@ fn a_raw_window_is_handed_the_keys_that_type_nothing() {
         InputResponse::Ignored,
         "a raw window without the keyboard is handed nothing"
     );
-    assert!(!c.set_window_raw_keys(WindowId(999), true));
+    assert!(!c.set_window_keyboard(WindowId(999), KeyboardMode::Raw));
 }
 
 /// The pointer locks only to the window holding the keyboard, while it is

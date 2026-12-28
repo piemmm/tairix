@@ -716,7 +716,7 @@ clients, and their exit-code sets are their own.
   own text does not settle are stated in the module rustdoc and the crate
   docs: a sprite with no palette shows the desktop's own colours
   (`tairix_image::desktop_palette`), never a PC palette — at sixteen colours
-  colour *n* is Wimp colour *n*, at two Wimp colours 0 and 7, at four 0, 2, 4
+  colour *n* is Wimp colour *n*, at two Wimp colours 0 and 7, at four 0, 2, 5
   and 7, and at 256 the screen-memory byte's own tint arrangement, so that one
   is exact; a palette shorter than the
   depth needs is the VIDC1 arrangement, its last sixteen entries being the

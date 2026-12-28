@@ -1,16 +1,19 @@
-//! Icons drawn as genuine RISC OS 5.30 was probed drawing them on a 32bpp
-//! desktop at eigen factor 1: its colours' guns repeated into eight bits,
-//! each border kind's rings and mitred corners, selection and shading,
-//! the text's margins, place and clipping, sprites against the box with the
-//! border over them, and `tile_1` across a colour 1 work area.
+//! Icons drawn as genuine RISC OS 5.30 was probed drawing them at eigen factor
+//! 1, on a 32bpp desktop but where another depth is said: its colours' guns
+//! repeated into eight bits, each border kind's rings and mitred corners,
+//! selection and shading, the text's margins, place and clipping, sprites
+//! against the box with the border over them, and `tile_1` across a colour 1
+//! work area.
 
 mod common;
 
 use common::{drained_with, initialise, session_of, swi, wimp_session, BLOCK, MODULES};
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{command, Session};
+use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::swi::os::{DYNAMIC_AREA, SPRITE_OP};
 use tairix_riscos_kernel::swi::wimp;
+use tairix_vdu::palette::{default_256, internal, WIMP};
 
 const DEFINITION: u32 = 0xA000;
 const ICON: u32 = 0xA400;
@@ -154,10 +157,13 @@ impl Shown {
 
     /// The pixel `x` across and `y` down, &BBGGRR.
     fn at(&self, s: &mut Session, x: u32, y: u32) -> u32 {
-        s.kernel
+        let pixel = s
+            .kernel
             .os()
             .read_word(self.base + 16 + 44 + 4 * (y * self.width + x))
-            .expect("a pixel")
+            .expect("a pixel");
+        // Above its colour lies the number a paletted desktop knows it by.
+        pixel & 0xFF_FFFF
     }
 
     /// The pixels down from icon `c, r`'s top edge, six in from its left.
@@ -715,7 +721,7 @@ fn sprite_area(s: &mut Session) {
 fn sprite(s: &mut Session, name: &[u8], mode: u32, (width, height): (u32, u32), image: &[u32]) {
     s.kernel
         .os()
-        .write_terminated(NAME, name, 0, 12)
+        .write_terminated(NAME, name, 0, 13)
         .expect("its name");
     swi(s, SPRITE_OP, &[0x10F, AREA, NAME, 0, width, height, mode]).expect("made");
     let at = swi(s, SPRITE_OP, &[0x118, AREA, NAME]).expect("found").r[2];
@@ -794,6 +800,238 @@ fn a_sprite_lies_against_its_icon_s_box_and_a_shaped_border_is_drawn_over_it() {
         sprite,
         "with no border, the sprite there"
     );
+}
+
+/// An indirected sprite icon says whether it names its sprite or points at
+/// it; how long it says the name is counts for nothing, and programs were
+/// written that say it wrongly and were never seen to.
+#[test]
+fn an_indirected_sprite_s_name_is_read_to_its_end_whatever_length_the_icon_gives() {
+    let mut s = wimp_session();
+    let _ = initialise(&mut s, "Icons", Some(&[]));
+    sprite_area(&mut s);
+    sprite(&mut s, b"abcdefghijkl", 28, (20, 12), &[0x3030_3030; 60]);
+    let at = swi(&mut s, SPRITE_OP, &[0x118, AREA, NAME])
+        .expect("found")
+        .r[2];
+    let handle = window(&mut s, 7, AREA);
+    let cases = [
+        ("abcdefghijkl", 12, true),
+        ("abcdefghijkl", 13, true),
+        ("abcdefghijkl", 1, true),
+        ("abcdefghijkl", u32::MAX, true),
+        ("abcdefghijklmnop", 16, true),
+        ("abcdefghijk", 12, false),
+    ];
+    for (n, &(name, length, _)) in (0..).zip(&cases) {
+        let name_at = TEXTS + 32 * n;
+        s.kernel
+            .os()
+            .write_terminated(name_at, name.as_bytes(), 13, 32)
+            .expect("its name");
+        sprite_icon(&mut s, handle, n.cast_signed(), [name_at, AREA, length]);
+    }
+    let pointed = i32::try_from(cases.len()).expect("few");
+    sprite_icon(&mut s, handle, pointed, [at, AREA, 0]);
+    open(&mut s, handle, (0, 0));
+    let _ = drained_with(&mut s, 0);
+    let shown = Shown::of(&mut s, (540, 400));
+    let mut sprite_at = |row: u32| shown.at(&mut s, 10 + 60, 10 + 50 * row + 20) == 0x00_4488;
+    for (row, &(name, length, drawn)) in (0..).zip(&cases) {
+        assert_eq!(sprite_at(row), drawn, "{name} said to be {length} long");
+    }
+    assert!(sprite_at(pointed.cast_unsigned()), "pointed at");
+}
+
+/// The tests' area's one sprite given a palette of `entries` colours, each
+/// [`entry`]'s, its image moved up for it.
+fn give_palette(s: &mut Session, entries: u32) {
+    let at = swi(s, SPRITE_OP, &[0x118, AREA, NAME]).expect("found").r[2];
+    let mut os = s.kernel.os();
+    let mut header = [0; 10];
+    os.read_words(at, &mut header).expect("its header");
+    let (image, grown) = (at + header[8], 8 * entries);
+    let pixels = os
+        .read_vec(image, (header[0] - header[8]) as usize)
+        .expect("its image");
+    os.write_bytes(image + grown, &pixels).expect("moved");
+    let palette: Vec<u32> = (0..entries).flat_map(|n| [entry(n) << 8 | 16; 2]).collect();
+    os.write_words(at + 44, &palette).expect("its palette");
+    for part in [0, 8, 9] {
+        header[part] += grown;
+    }
+    os.write_words(at, &header).expect("its header");
+    let used = os.read_word(AREA + 12).expect("the area's");
+    os.write_word(AREA + 12, used + grown).expect("its end");
+}
+
+/// Entry `n` of the palette [`give_palette`] gives, `&BBGGRR`.
+const fn entry(n: u32) -> u32 {
+    ((n * 37 + 11) & 0xFF) | ((n * 91 + 60) & 0xFF) << 8 | ((n * 53 + 99) & 0xFF) << 16
+}
+
+/// Wimp colour `number` as a desktop of sixteen colours shows it, `&BBGGRR`.
+fn of_16(number: u8) -> u32 {
+    let [red, green, blue] = WIMP[usize::from(number)];
+    u32::from_le_bytes([red, green, blue, 0])
+}
+
+/// The colour and tint `OS_ReadPoint` gave of a pixel on a desktop of 256
+/// colours, as it shows, `&BBGGRR`.
+fn of_256((colour, tint): (u32, u32)) -> u32 {
+    let [red, green, blue] = default_256(internal(colour, tint << 6));
+    u32::from_le_bytes([red, green, blue, 0])
+}
+
+/// The first four pixels an icon shows of `made`, a sprite put in the tests'
+/// area, on a desktop at `depth`.
+fn first_four(depth: Depth, made: impl FnOnce(&mut Session)) -> [u32; 4] {
+    let mut s = wimp_session();
+    s.kernel.os().set_desktop_depth(depth).expect("its depth");
+    let _ = initialise(&mut s, "Icons", Some(&[]));
+    sprite_area(&mut s);
+    made(&mut s);
+    let at = swi(&mut s, SPRITE_OP, &[0x118, AREA, NAME])
+        .expect("found")
+        .r[2];
+    let handle = window(&mut s, 7, AREA);
+    sprite_icon(&mut s, handle, 0, [at, AREA, 0]);
+    open(&mut s, handle, (0, 0));
+    let _ = drained_with(&mut s, 0);
+    let shown = Shown::of(&mut s, (540, 400));
+    let left = 10 + (120 - 16) / 2;
+    [0, 1, 2, 3].map(|x| shown.at(&mut s, left + x, 10 + 20))
+}
+
+/// A sprite's mode and its image's row, the entries of its palette, and what
+/// its first four pixels show on a desktop of all colours, of sixteen and of
+/// 256.
+type Case<'a> = (u32, &'a [u32], u32, [u32; 4], [u8; 4], [(u32, u32); 4]);
+
+/// As genuine RISC OS 5.30 drew them on a desktop of each depth. On a 32bpp
+/// one a palette giving every pixel value its colour is shown in exactly
+/// those, and any other in the nearest of the 256; on a lesser one every
+/// sprite is in the nearest the desktop has.
+#[test]
+fn a_sprite_is_shown_in_the_colours_genuine_risc_os_gives_it_at_every_depth() {
+    let columns: Vec<u8> = (0..16).map(|n| n * 17).collect();
+    let by_17s: Vec<u32> = columns
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| u32::from_le_bytes(bytes))
+        .collect();
+    let by_ones = [0x7654_3210, 0xFEDC_BA98];
+    let exact = [0, 1, 2, 3].map(entry);
+    let wimp = |numbers: [u8; 4]| numbers.map(of_16);
+    let cases: [Case<'_>; 7] = [
+        (
+            26,
+            &[0xE4E4_E4E4],
+            4,
+            exact,
+            [8, 4, 15, 5],
+            [(0x14, 0), (0x28, 1), (0x3D, 2), (0x06, 0)],
+        ),
+        (
+            27,
+            &by_ones,
+            16,
+            exact,
+            [8, 4, 15, 5],
+            [(0x14, 0), (0x28, 1), (0x3D, 2), (0x06, 0)],
+        ),
+        (
+            28,
+            &by_17s,
+            256,
+            [0, 17, 34, 51].map(entry),
+            [8, 4, 4, 4],
+            [(0x14, 0), (0x36, 0), (0x17, 2), (0x35, 2)],
+        ),
+        (
+            28,
+            &by_17s,
+            64,
+            [0x88_4400, 0x22_22AA, 0x44_8844, 0x33_33FF],
+            [8, 11, 4, 11],
+            [(0x24, 0), (0x02, 2), (0x19, 0), (0x03, 3)],
+        ),
+        (
+            26,
+            &[0xE4E4_E4E4],
+            0,
+            wimp([0, 2, 5, 7]),
+            [0, 2, 5, 7],
+            [(0x3F, 3), (0x2A, 3), (0x15, 1), (0x00, 0)],
+        ),
+        (
+            27,
+            &by_ones,
+            0,
+            wimp([0, 1, 2, 3]),
+            [0, 1, 2, 3],
+            [(0x3F, 3), (0x3F, 1), (0x2A, 3), (0x2A, 1)],
+        ),
+        (
+            28,
+            &by_17s,
+            0,
+            [(0x00, 0), (0x02, 1), (0x04, 2), (0x06, 3)].map(of_256),
+            [7, 11, 5, 4],
+            [(0x00, 0), (0x02, 1), (0x04, 2), (0x06, 3)],
+        ),
+    ];
+    for (mode, row, entries, deep, sixteen, most) in cases {
+        for (depth, drawn) in [
+            (Depth::Bits32, deep),
+            (Depth::Bits4, wimp(sixteen)),
+            (Depth::Bits8, most.map(of_256)),
+        ] {
+            let shown = first_four(depth, |s| {
+                sprite(s, b"own", mode, (16, 8), &row.repeat(8));
+                if entries != 0 {
+                    give_palette(s, entries);
+                }
+            });
+            assert_eq!(
+                shown, drawn,
+                "mode {mode}, a palette of {entries}, {depth:?}"
+            );
+        }
+    }
+}
+
+/// A sprite of 32 bits a pixel, as genuine RISC OS 5.30 drew it.
+#[test]
+fn a_deep_sprite_is_shown_in_the_nearest_a_lesser_desktop_has() {
+    /// A mode of 32 bits a pixel at the standard resolution.
+    const DEEP: u32 = 6 << 27 | 90 << 14 | 90 << 1 | 1;
+    let row: Vec<u32> = (0..16).map(entry).collect();
+    for (depth, drawn) in [
+        (Depth::Bits32, [0, 1, 2, 3].map(entry)),
+        (Depth::Bits4, [8, 4, 15, 5].map(of_16)),
+        (
+            Depth::Bits8,
+            [(0x14, 0), (0x29, 0), (0x3D, 2), (0x06, 0)].map(of_256),
+        ),
+    ] {
+        let shown = first_four(depth, |s| {
+            sprite(s, b"own", DEEP, (16, 8), &row.repeat(8));
+        });
+        assert_eq!(shown, drawn, "{depth:?}");
+    }
+}
+
+/// An indirected icon of the sprite `data` gives alone, centred both ways, in
+/// row `row` of window `handle`.
+fn sprite_icon(s: &mut Session, handle: u32, row: i32, data: [u32; 3]) {
+    let mut block = vec![handle];
+    block.extend(cell(0, row).map(i32::cast_unsigned));
+    block.push(0x0000_011A);
+    block.extend(data);
+    s.kernel.os().write_words(ICON, &block).expect("the icon");
+    swi(s, wimp::CREATE_ICON, &[0, ICON]).expect("made");
 }
 
 #[test]

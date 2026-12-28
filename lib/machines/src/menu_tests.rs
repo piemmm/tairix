@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::*;
-use tairix_abi::window_ipc::AppMenuRowView;
+use tairix_abi::window_ipc::{AppMenuRowView, MenuOwner, MENU_OPEN_REVISION};
 
 const PAUSE: u16 = 1;
 const RESET: u16 = 2;
@@ -107,6 +107,80 @@ fn a_menu_up_is_restated_once_for_each_change_to_what_it_shows() {
     let without = card_menu(Standing::Running, Some(machine_rows(false))).unwrap();
     assert_eq!(card.follow(without), Some(&without), "a row went");
     assert!(card.follow(without).is_none(), "and is restated once");
+}
+
+const OWNER: MenuOwner = MenuOwner::Window(5);
+
+fn closed(open_id: u64, outcome: MenuOutcome) -> WindowEvent {
+    WindowEvent::MenuClosed {
+        owner: OWNER,
+        open_id,
+        revision: MENU_OPEN_REVISION,
+        outcome,
+    }
+}
+
+fn a_menu(open: u64) -> Followed<char> {
+    let rows = card_menu(Standing::Running, Some(machine_rows(true))).unwrap();
+    Followed::new(open, 'm', rows)
+}
+
+#[test]
+fn an_ordinary_click_chooses_its_row_and_takes_the_menu_down() {
+    let row = AppMenuItemId::new(RESET).unwrap();
+    let answer = Answered::of(&closed(8, MenuOutcome::Chosen(row))).expect("an answer");
+    let mut up = Some(a_menu(8));
+    assert_eq!(answer.chosen(&mut up), Some(('m', row)));
+    assert!(up.is_none());
+    assert_eq!(answer.chosen(&mut up), None, "answered once");
+}
+
+#[test]
+fn a_secondary_click_chooses_its_row_and_keeps_the_menu_up() {
+    let row = AppMenuItemId::new(PAUSE).unwrap();
+    let event = WindowEvent::MenuChosen {
+        owner: OWNER,
+        open_id: 8,
+        revision: MENU_OPEN_REVISION,
+        item: row,
+    };
+    let answer = Answered::of(&event).expect("an answer");
+    let mut up = Some(a_menu(8));
+    for _ in 0..2 {
+        assert_eq!(answer.chosen(&mut up), Some(('m', row)));
+        assert!(up.is_some());
+    }
+}
+
+#[test]
+fn a_menu_answered_without_a_choice_comes_down_choosing_nothing() {
+    let ends = [
+        (MenuOutcome::Dismissed, None),
+        (
+            MenuOutcome::Refused(MenuRefusal::SeatBusy),
+            Some(MenuRefusal::SeatBusy),
+        ),
+    ];
+    for (outcome, refusal) in ends {
+        let answer = Answered::of(&closed(8, outcome)).expect("an answer");
+        assert_eq!(answer.refusal(), refusal);
+        let mut up = Some(a_menu(8));
+        assert_eq!(answer.chosen(&mut up), None);
+        assert!(up.is_none(), "{outcome:?}");
+    }
+}
+
+#[test]
+fn another_menus_answer_and_another_event_leave_the_one_up_alone() {
+    let row = AppMenuItemId::new(RESET).unwrap();
+    let answer = Answered::of(&closed(7, MenuOutcome::Chosen(row))).expect("an answer");
+    let mut up = Some(a_menu(8));
+    assert_eq!(answer.chosen(&mut up), None, "an earlier menu's");
+    assert!(up.is_some());
+    assert_eq!(
+        Answered::of(&WindowEvent::CloseRequested { window_id: 5 }),
+        None
+    );
 }
 
 #[test]

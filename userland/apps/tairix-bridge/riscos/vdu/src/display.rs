@@ -101,11 +101,13 @@ pub struct PointerView {
     pub active: (u32, u32),
 }
 
-/// What turns the screen's pixels into colours: the palette in both flash
-/// states, and which is showing. Where it changes, every line looks
-/// different though none was written.
+/// What turns the screen's memory into what it shows: where in it the display
+/// starts, which a bank shown or a scroll moves, the palette in both flash
+/// states, and which is showing. Where it changes, every line looks different
+/// though none was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
+    start: u32,
     entries: [[u32; 2]; EIGHT_BIT_COLOURS],
     second: bool,
 }
@@ -113,6 +115,7 @@ pub struct Shown {
 /// The screen's [`Shown`] as it stands.
 pub fn shown(os: &mut Os<'_>) -> Option<Shown> {
     read(os, |vdu, _| Shown {
+        start: vdu.screen.display_start,
         entries: vdu.palette.entries,
         second: vdu.palette.second,
     })

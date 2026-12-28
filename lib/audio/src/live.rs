@@ -27,9 +27,10 @@ use tairix_rt::work::Worker;
 use tairix_util::defer::{Admit, JobQueue};
 
 use crate::backlog::Backlog;
+use crate::cushion::{self, Cushion};
 use crate::mailbox::{Bound, Mailboxes, Watch, Watched};
 pub use crate::mailbox::{Pace, Wakes};
-use crate::stream::{target_frames, AudioTransport, OpenFailure, StreamClient, Written};
+use crate::stream::{AudioTransport, OpenFailure, StreamClient, Written};
 
 /// Notifications a stream's mailbox holds from the service, its one sender,
 /// before the service holds its next until this client drains: well past the
@@ -296,6 +297,21 @@ impl LiveStream {
         Ok(frames.saturating_mul(self.geometry.frame_bytes()))
     }
 
+    /// `frames` of silence published after what the ring already holds, as
+    /// many as it has room for.
+    ///
+    /// # Errors
+    ///
+    /// What the ring refuses when the service has corrupted its header.
+    fn append_silence(&mut self, frames: u32) -> Result<(), Errno> {
+        self.ring()?.write_silence(frames).map(drop)
+    }
+
+    /// The whole frames `samples` holds.
+    fn frames(&self, samples: &[u8]) -> u32 {
+        u32::try_from(samples.len() / self.geometry.frame_bytes()).unwrap_or(u32::MAX)
+    }
+
     /// The frames the ring holds that have not yet played.
     ///
     /// # Errors
@@ -341,8 +357,6 @@ pub struct PlaybackRequest {
     pub exact_rate: bool,
     /// The channels, signed 16-bit each.
     pub channels: ChannelMap,
-    /// The latency asked for, in frames.
-    pub latency_frames: u32,
     /// The most frames the stream's ring had no room for kept waiting.
     pub backlog_frames: u32,
     /// What its notices wake while they are watched.
@@ -381,11 +395,13 @@ impl core::fmt::Display for PlaybackRefusal {
 
 /// A playback stream a program writes as it goes: what its ring has no room
 /// for waits and is played first, and how much both hold is the program's to
-/// pace by. Its notices wake the program's wait-set while it listens.
+/// pace by, kept to a target as deep as the program has been late. Its
+/// notices wake the program's wait-set while it listens.
 pub struct Playback {
     audio: RtAudio,
     stream: LiveStream,
     backlog: Backlog,
+    cushion: Cushion,
     watched: Watched,
 }
 
@@ -410,7 +426,7 @@ impl Playback {
             rate,
             channel_map: request.channels,
             role: StreamRole::Media,
-            latency_target_frames: request.latency_frames,
+            latency_target_frames: cushion::asked(request.rate),
             tenancy: Tenancy::Caller,
         };
         let mut stream = LiveStream::open(&mut audio, &params).map_err(PlaybackRefusal::Open)?;
@@ -435,6 +451,7 @@ impl Playback {
             audio,
             stream,
             backlog,
+            cushion: Cushion::new(grant.rate.hz(), grant.ring_frames, request.pace),
             watched: Watched::new(port, request.wakes, request.pace),
         })
     }
@@ -445,11 +462,12 @@ impl Playback {
         self.stream.client().grant()
     }
 
-    /// The frames to keep queued so the stream plays on without a gap
-    /// ([`target_frames`]).
+    /// The frames to keep queued so the stream plays on without a gap: as few
+    /// as the program has shown it can do with, so more once it has written
+    /// late.
     #[must_use]
-    pub fn target(&self, per_second: u32) -> u32 {
-        target_frames(&self.grant(), per_second)
+    pub const fn target(&self) -> u32 {
+        self.cushion.target()
     }
 
     /// Its notices watched on the wait-set it was opened for, those come
@@ -457,8 +475,9 @@ impl Playback {
     /// it so whatever it was, asking the kernel nothing where they are as
     /// asked already: the service tells a live stream its ring moved every
     /// period, holding sound or none, so notices watched for nothing cost a
-    /// wake a period. A refusal that leaves the stream playing is said
-    /// through `say`, once until the kernel makes a change.
+    /// wake a period. A program not listening rests ([`Self::rest`]). A
+    /// refusal that leaves the stream playing is said through `say`, once
+    /// until the kernel makes a change.
     ///
     /// # Errors
     ///
@@ -468,6 +487,9 @@ impl Playback {
         listening: bool,
         say: impl FnOnce(&dyn core::fmt::Display),
     ) -> Result<(), Unheard> {
+        if !listening {
+            self.rest();
+        }
         match self.watched.set_listening(&mut Kernel, listening) {
             Watch::Done(true) => self.drain_notices().map_err(Unheard::Ended),
             Watch::Done(false) | Watch::StillUnchanged => Ok(()),
@@ -497,26 +519,49 @@ impl Playback {
     /// The frames queued and not yet played, the backlog's counted; none
     /// where the ring cannot be read.
     pub fn queued(&mut self) -> Option<u32> {
-        let ring = self.stream.queued().ok()?;
-        Some(ring.saturating_add(self.backlog.frames()))
+        self.held().ok()
     }
 
-    /// `samples` played after what is queued.
+    /// The frames the ring and the backlog hold.
+    fn held(&mut self) -> Result<u32, Errno> {
+        Ok(self.stream.queued()?.saturating_add(self.backlog.frames()))
+    }
+
+    /// `samples` played after what is queued, the target deepened where they
+    /// came late, and silence ahead of them where a program keeping its own
+    /// clock let its queue run dry.
     ///
     /// # Errors
     ///
     /// [`Unheard::Ended`]: the stream refused them, and what waited is let go
     /// with them.
     pub fn play(&mut self, samples: &[u8]) -> Result<(), Unheard> {
+        self.refill(samples).map_err(Unheard::Ended)
+    }
+
+    fn refill(&mut self, samples: &[u8]) -> Result<(), Errno> {
+        let (found, written) = (self.held()?, self.stream.frames(samples));
+        let silence = self.cushion.refilling(found, written);
         let stream = &mut self.stream;
-        self.backlog
-            .play(samples, |bytes| stream.append(bytes))
-            .map_err(Unheard::Ended)
+        if silence > 0 {
+            stream.append_silence(silence)?;
+        }
+        self.backlog.play(samples, |bytes| stream.append(bytes))?;
+        let holds = self.held()?;
+        self.cushion.refilled(written, holds);
+        Ok(())
+    }
+
+    /// The program has nothing to play for now: what its queue drains of
+    /// until it next plays is no lateness of its.
+    pub const fn rest(&mut self) {
+        self.cushion.rest();
     }
 
     /// What waits let go: the sound it belongs to has stopped.
     pub fn forget(&mut self) {
         self.backlog.forget();
+        self.rest();
     }
 
     /// Every notice taken, so the mailbox's readiness is spent.

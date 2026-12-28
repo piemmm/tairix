@@ -17,17 +17,18 @@ use tairix_proglib::{
     BundlePath, Catalog, DisplayName, Edit, EntryId, LibraryCategory, LibraryEntry, Shelf,
 };
 use tairix_raster::Surface;
-use tairix_theme::{Accessibility, Contrast, Motion, Theme};
+use tairix_theme::{Contrast, Theme};
 
-use super::motion::{CASCADE_RISE, CASCADE_STAGGER_MS, RISE, SINK, SLIDE};
+use super::motion::{CASCADE_RISE, CASCADE_STAGGER_MS, SLIDE};
 use super::{ItemAt, LibraryFocus, LibraryPage, LibraryPopup, SectionKind, HINT};
 use crate::input::{TaskbarInput, TaskbarResponse};
 use crate::menu::{EntryRow, MenuSubject};
 use crate::render::TaskbarRenderer;
+use crate::surfacing::{RISE, SINK};
 use crate::taskbar::{Taskbar, TaskbarConfig};
 use crate::tests::{
     bottom_bar, catalog, centre_of, dark_with_contrast, identity, office_and_games, open_library,
-    owes, painted_library, press_at, press_key, test_icon_cache, NOW_NS, SETTLED_NS,
+    owes, painted_library, press_at, press_key, still, test_icon_cache, NOW_NS, SETTLED_NS,
 };
 use tairix_abi::time::NANOS_PER_MILLI as MS;
 
@@ -77,18 +78,6 @@ fn bar_over(catalog: Catalog) -> Taskbar {
     bar.set_library_catalog(catalog);
     let _ = bar.take_repaint();
     bar
-}
-
-/// The bar's theme with every movement reduced to an immediate change, as
-/// the desktop's accessibility setting asks.
-fn still() -> Theme {
-    let base = Theme::dark().floating();
-    let axes = Accessibility {
-        contrast: base.contrast(),
-        density: base.density(),
-        motion: Motion::Reduced,
-    };
-    base.with_axes(axes)
 }
 
 /// What the details strip says over the bar's own layout.

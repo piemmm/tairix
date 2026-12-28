@@ -17,7 +17,8 @@ TAIRiX에는 `/proc`도 `/sys`도 없습니다. 이 명령은 모든 프로그�
 
 - `processes`, `ps` — 프로세스를 나열합니다. 프로세스마다 한 줄.
 - `memory`, `mem` — 커널 메모리 통계(`CAP_SYSINFO_KERNEL` 필요).
-- `hardware`, `hw` — 감지된 하드웨어 트리(`CAP_SYSINFO_HW` 필요).
+- `hardware`, `hw` — 감지된 하드웨어 트리와, 그래픽 장치 및 GPU마다 한 줄 —
+  사용률, 클럭, 메모리(`CAP_SYSINFO_HW` 필요).
 - `identity`, `id` — 기계 신원과 OS 버전.
 - `uptime` — 부팅 이후 시간과 부팅 벽시계 시각.
 - `limits`, `rlimits` — 유효한 자원 제한과 실시간 사용량.

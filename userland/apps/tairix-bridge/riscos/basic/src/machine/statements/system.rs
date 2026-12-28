@@ -116,6 +116,7 @@ impl Machine<'_, '_> {
             self.expect(b',', Error::MissingComma)?;
             return self.evaluate(cont::ERROR, payload.with(1, 1).with(2, number));
         }
+        self.statement_done()?;
         let text = string_of(value)?;
         let block = ws::STRACC.at();
         self.os.as_caller().write_word(block, payload.word(2))?;
@@ -759,14 +760,8 @@ impl Machine<'_, '_> {
 
     // EVAL and RND.
 
-    /// `EVAL`'s string evaluated, the value then an operand.
+    /// `EVAL`'s string tokenised and evaluated, the value then an operand.
     pub(crate) fn eval_string(&mut self, text: &Text) -> Step<Next> {
-        self.evaluate_text(text, cont::EVAL, Payload::default())
-    }
-
-    /// `text` tokenised on the stack and evaluated there as an expression,
-    /// then `cont` resumed with its value, the pointer put back first.
-    pub(crate) fn evaluate_text(&mut self, text: &Text, cont: u8, payload: Payload) -> Step<Next> {
         let mut tokens = alloc::vec::Vec::new();
         tairix_openbasic::tokenise::tokenise(
             tairix_openbasic::Dialect::BasicV,
@@ -775,17 +770,23 @@ impl Machine<'_, '_> {
             &mut tokens,
         )
         .map_err(|_| Error::NoRoom)?;
+        self.evaluate_text(&tokens, cont::EVAL, Payload::default())
+    }
+
+    /// `text` put on the stack and evaluated there as an expression, then
+    /// `cont` resumed with its value, the pointer put back first.
+    pub(crate) fn evaluate_text(&mut self, text: &[u8], cont: u8, payload: Payload) -> Step<Next> {
         self.push(Kind::Continuation, cont, payload.words())?;
         self.push(
             Kind::Continuation,
             cont::TEXT_RESTORE,
             &[self.ptr, self.line],
         )?;
-        let at = self.stack_block((tokens.len() + 1).div_ceil(4))?;
-        self.os.as_caller().write_bytes(at, &tokens)?;
+        let at = self.stack_block((text.len() + 1).div_ceil(4))?;
+        self.os.as_caller().write_bytes(at, text)?;
         self.os
             .as_caller()
-            .write_byte(at + len32(tokens.len()), b'\r')?;
+            .write_byte(at + len32(text.len()), b'\r')?;
         self.push(Kind::Continuation, cont::TEXT_END, &[])?;
         self.push(Kind::Expression, 0, &[])?;
         self.ptr = at;
@@ -793,12 +794,10 @@ impl Machine<'_, '_> {
         Ok(Next::Moved)
     }
 
-    /// A text's expression evaluated whole: the text dropped, the pointer
-    /// put back, the value delivered.
+    /// The expression a text begins with evaluated: the text dropped, with
+    /// whatever follows it there, as recorded; the pointer put back, the
+    /// value delivered.
     pub(crate) fn text_done(&mut self, value: &Value) -> Step<Next> {
-        if self.skip_spaces()? != b'\r' {
-            return Err(Error::Mistake.into());
-        }
         self.drop_top()?;
         let mut words = [0; 2];
         self.pop_record(Kind::Continuation, &mut words)?;

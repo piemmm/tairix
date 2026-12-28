@@ -110,14 +110,11 @@ pub(crate) fn load_file(
     name: u32,
     length: u32,
 ) -> Result<(), Fail> {
-    let size = area.block(os)?.size;
-    let fits = u64::from(length) + u64::from(block::COUNT) <= u64::from(size);
-    if !fits
-        || !os.writable(
-            area.address(block::COUNT),
-            u64::from(area.base) + u64::from(size),
-        )
-    {
+    let end = u64::from(length) + u64::from(block::COUNT);
+    // What its size word leaves after itself, as RISC OS 5.30 reckons any
+    // area's room: the bare difference.
+    let room = area.block(os)?.size.wrapping_sub(block::COUNT);
+    if length > room || !os.writable(area.address(block::COUNT), u64::from(area.base) + end) {
         return Err(os.error(NO_MEMORY));
     }
     if area.system {
@@ -125,12 +122,7 @@ pub(crate) fn load_file(
     }
     load_at(os, name, area.address(block::COUNT))?;
     let loaded = area.block(os)?;
-    if !saved_area(
-        os,
-        area,
-        loaded,
-        u64::from(length) + u64::from(block::COUNT),
-    )? {
+    if !saved_area(os, area, loaded, end)? {
         area.set(os, block::COUNT, 0)?;
         area.set(os, block::FIRST, first)?;
         area.set(os, block::FREE, first)?;
@@ -143,7 +135,7 @@ pub(crate) fn load_file(
 /// area within `end` bytes of the area's start: at least one sprite, as
 /// RISC OS 5 refuses a file of none, the first after the block on a word,
 /// each at least a control block long on a word, and the last ending by the
-/// free space, which ends by the area's.
+/// free space.
 fn saved_area(
     os: &mut Os<'_>,
     area: Area,
@@ -154,8 +146,7 @@ fn saved_area(
         && loaded.first >= block::LEN
         && loaded.first.is_multiple_of(4)
         && loaded.first <= loaded.free
-        && u64::from(loaded.free) <= end
-        && loaded.free <= loaded.size;
+        && u64::from(loaded.free) <= end;
     if !framed {
         return Ok(false);
     }
@@ -179,13 +170,11 @@ fn saved_area(
 /// sprites a file sprite names removed.
 fn merge_file(os: &mut Os<'_>, area: Area, name: u32, length: u32) -> Result<(), Fail> {
     let block = area.block(os)?;
-    if block.free > block.size || block.first < block::LEN || block.free < block.first {
+    if block.first < block::LEN || block.free < block.first {
         return Err(os.error(UNRECOGNISED));
     }
-    let end = u64::from(block.free) + u64::from(length);
-    if end > u64::from(block.size)
-        || !os.writable(area.address(block.free), u64::from(area.base) + end)
-    {
+    let end = u64::from(area.base) + u64::from(block.free) + u64::from(length);
+    if length > block.room() || !os.writable(area.address(block.free), end) {
         return Err(os.error(NO_MEMORY));
     }
     let staged = Area {

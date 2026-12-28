@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use tairix_riscos_arm::psr;
 
 use crate::byte::SELECT_POINTER;
+use crate::clock::Moment;
 use crate::dictionary::ESCAPE;
 use crate::input::buttons::SELECT;
 use crate::input::Continuation;
@@ -61,7 +62,7 @@ const POINTER_SHAPE: u32 = 15;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Confirm {
     pointer: u32,
-    held_until: Option<u64>,
+    held_until: Option<Moment>,
 }
 
 impl Os<'_> {
@@ -475,7 +476,7 @@ impl Os<'_> {
         };
         let (c, escape) = loop {
             if let Some(until) = state.held_until {
-                if self.mouse_buttons()? != 0 && self.now() < until {
+                if self.mouse_buttons()? != 0 && self.moment() < until {
                     self.wait_for_input(Some(until), Some(Continuation::Confirm(state)))?;
                     continue;
                 }
@@ -551,7 +552,7 @@ impl Os<'_> {
         self.perform_quietly(crate::swi::X | crate::swi::os::BYTE, &mut delay)?;
         Ok(Confirm {
             pointer,
-            held_until: Some(self.now() + u64::from(delay.r[1])),
+            held_until: Some(Moment::of_tick(self.now() + u64::from(delay.r[1]))),
         })
     }
 

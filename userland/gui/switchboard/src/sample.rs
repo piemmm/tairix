@@ -42,17 +42,18 @@
 //! [`WalkStep::Stop`], which is the
 //! shared walker's honest early end rather than an error to be caught back.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tairix_abi::audio::{AudioDeviceDescriptor, StreamDescriptor};
 use tairix_abi::display_ipc::DisplayStats;
+use tairix_abi::gpu::GpuDeviceStats;
 use tairix_abi::hwtree::HwNode;
 use tairix_abi::net_ipc::{
     NetInterfaceCountersRecord, NetInterfaceFactsRecord, NetInterfaceRatesRecord,
     NetInterfaceStateRecord, NetServerAddr, NetSockState, NetStackDefenceCounters,
 };
-use tairix_abi::switchboard_ipc::NetworkReport;
 use tairix_abi::sysinfo::{
     CacheLedgerRecord, CpuInfoRecord, CpuLoadRecord, CpuTimeRecord, CrashRecord, KernelMemoryStats,
     LoadAverage, MemoryPressureBand, MemoryTotal, MountRecord, NetInterfaceRatesRequest,
@@ -68,6 +69,7 @@ use tairix_procinfo::{
     Transport, WalkStep,
 };
 
+use crate::errand::{Ask, Reading, Taken};
 use crate::schedule::{Cadence, SAMPLE_PERIOD_NS};
 
 /// The busiest task observed over the last sample interval, before its
@@ -213,6 +215,8 @@ pub enum DegradedField {
     /// Per-volume queue occupancy could not be read.
     VolumeIoQueue,
     /// Per-graphics-device statistics could not be read.
+    DisplayDeviceStats,
+    /// The served GPUs' statistics could not be read.
     GpuDeviceStats,
     /// The network interface inventory could not be read.
     NetInterfaceFacts,
@@ -250,6 +254,50 @@ pub enum DegradedField {
     AudioDevices,
     /// The sound streams could not be read.
     AudioStreams,
+}
+
+impl DegradedField {
+    /// What cannot be read, and what the monitor shows for want of it, in the
+    /// words its one notice states them.
+    #[must_use]
+    pub const fn notice(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ProcessList => ("process list", "the task and recovery rows are degraded"),
+            Self::CpuTime => ("CPU-time totals", "overall CPU load is degraded"),
+            Self::MemoryPressure => ("memory-pressure gauge", "memory pressure is degraded"),
+            Self::Identity => ("system identity", "the host name and version are degraded"),
+            Self::Uptime => ("uptime", "it is not shown"),
+            Self::LoadAverage => ("load average", "it is not shown"),
+            Self::CpuInfo => ("CPU inventory", "core models and frequencies are degraded"),
+            Self::CpuLoad => ("per-CPU load", "only the overall CPU figure is shown"),
+            Self::KernelMemory => ("kernel memory accounting", "it is not shown"),
+            Self::MemoryTotal => ("installed-memory total", "memory figures are degraded"),
+            Self::Mounts => ("mount table", "volume capacities are not shown"),
+            Self::VolumeHealth => ("volume I/O health", "a failing disk cannot be reported"),
+            Self::VolumeIoStats => ("volume I/O counters", "volume rates are not shown"),
+            Self::VolumeIoQueue => ("volume queue occupancy", "queue depth is not shown"),
+            Self::DisplayDeviceStats => ("display device statistics", "its load is not shown"),
+            Self::GpuDeviceStats => ("GPU statistics", "the GPUs are not shown"),
+            Self::NetInterfaceFacts => ("interface inventory", "interfaces are not named"),
+            Self::NetInterfaceState => ("interface state", "links and addresses are not shown"),
+            Self::NetInterfaceRates => ("network throughput", "rates are not shown"),
+            Self::Seats => ("seat list", "seats are not shown"),
+            Self::ResourceLimits => ("resource limits", "they are not shown"),
+            Self::CrashRecords => ("crash records", "recent faults are not shown"),
+            Self::MemoryPressureBand => ("memory-pressure band", "its banner is degraded"),
+            Self::ReclaimStats => ("reclaim ledger", "the reclaimable share is not shown"),
+            Self::RamzipStats => ("compressed-memory statistics", "that tier is not shown"),
+            Self::CacheLedgers => ("bounded-cache ledger", "the caches are not shown"),
+            Self::NetInterfaceCounters => ("interface counters", "they are not shown"),
+            Self::NetSockets => ("socket table", "the socket census is not shown"),
+            Self::NetResolverServers => ("configured resolvers", "they are not shown"),
+            Self::NetTimeServers => ("configured time servers", "they are not shown"),
+            Self::NetStackDefence => ("connection-defence counters", "they are not shown"),
+            Self::HardwareTree => ("hardware tree", "the graphics device is not named"),
+            Self::AudioDevices => ("sound devices", "they are not shown"),
+            Self::AudioStreams => ("sound streams", "they are not shown"),
+        }
+    }
 }
 
 /// Why a reading is absent from a [`Sample`].
@@ -574,7 +622,9 @@ pub struct Sample {
     /// present path, the memory the driver reports the device owns, what its
     /// compositor can do, and the mode it scans out. Cumulative, so the
     /// pane's utilisation is a delta over its own interval.
-    pub gpu_stats: Option<Vec<DisplayStats>>,
+    pub display_stats: Option<Vec<DisplayStats>>,
+    /// Every served GPU's statistics, cumulative as the display devices' are.
+    pub gpu_stats: Option<Vec<GpuDeviceStats>>,
     /// The network interface inventory — the interfaces that exist and
     /// their fixed properties ([`Cadence::OnNotice`], hardware scope).
     pub net_facts: Option<Vec<NetInterfaceFactsRecord>>,
@@ -743,6 +793,7 @@ impl ScopeVerdicts {
             | DegradedField::NetStackDefence => self.global_process_scope,
             DegradedField::NetInterfaceFacts
             | DegradedField::HardwareTree
+            | DegradedField::DisplayDeviceStats
             | DegradedField::GpuDeviceStats
             | DegradedField::Seats => self.hardware_scope,
         }
@@ -847,15 +898,15 @@ pub struct Sampler {
     net_facts: Option<Vec<NetInterfaceFactsRecord>>,
     net_state: Option<Vec<NetInterfaceStateRecord>>,
     /// Whether either interface reading was taken since the last
-    /// [`Self::take_network_read`], so a report is rebuilt only from new
-    /// readings.
+    /// [`Self::read`] was answered, so a report is made only of new readings.
     network_read: bool,
     kernel_memory: Option<KernelMemoryStats>,
     mounts: Option<Vec<MountRecord>>,
     volume_health: Option<Vec<VolumeIoHealthRecord>>,
     volume_io_stats: Option<Vec<VolumeIoStatsRecord>>,
     volume_io_queue: Option<Vec<VolumeIoQueueRecord>>,
-    gpu_stats: Option<Vec<DisplayStats>>,
+    display_stats: Option<Vec<DisplayStats>>,
+    gpu_stats: Option<Vec<GpuDeviceStats>>,
     seats: Option<Vec<SeatRecord>>,
     resource_limits: Option<Vec<ResourceLimitRecord>>,
     crashes: Option<Vec<CrashRecord>>,
@@ -891,6 +942,7 @@ impl Sampler {
             volume_health: None,
             volume_io_stats: None,
             volume_io_queue: None,
+            display_stats: None,
             gpu_stats: None,
             seats: None,
             resource_limits: None,
@@ -902,6 +954,28 @@ impl Sampler {
             time_servers: None,
             hardware: None,
         }
+    }
+
+    /// Take the reading `ask` asks for through `transport`.
+    pub fn read(&mut self, transport: &dyn Transport, ask: Ask) -> Reading {
+        if ask.network_moved {
+            self.net_facts = None;
+            self.net_state = None;
+        }
+        let taken = if ask.sample {
+            Taken::Sample(Box::new(self.sample(transport, ask.now_ns)))
+        } else {
+            let mut degradations = Vec::new();
+            self.refresh_network(transport, &mut degradations);
+            Taken::Network {
+                facts: self.net_facts.clone(),
+                state: self.net_state.clone(),
+                degradations,
+            }
+        };
+        let network = core::mem::take(&mut self.network_read)
+            .then(|| Box::new(crate::network::report(self.net_state.as_deref())));
+        Reading { taken, network }
     }
 
     /// Gather one [`Sample`] of the live system through `transport`.
@@ -959,6 +1033,7 @@ impl Sampler {
             volume_health: self.volume_health.clone(),
             volume_io_stats: self.volume_io_stats.clone(),
             volume_io_queue: self.volume_io_queue.clone(),
+            display_stats: self.display_stats.clone(),
             gpu_stats: self.gpu_stats.clone(),
             net_facts: self.net_facts.clone(),
             net_state: self.net_state.clone(),
@@ -1605,9 +1680,9 @@ impl Sampler {
     }
 
     /// Read the network interfaces and their link and addresses, where
-    /// nothing is held for them: at start, and after
-    /// [`Self::network_moved`] dropped what was.
-    pub fn refresh_network(
+    /// nothing is held for them: at start, and after an [`Ask`] said they
+    /// moved.
+    fn refresh_network(
         &mut self,
         transport: &dyn Transport,
         degradations: &mut Vec<DegradedField>,
@@ -1642,37 +1717,6 @@ impl Sampler {
                 NetInterfaceStateRecord::from_bytes,
             );
         }
-    }
-
-    /// The interfaces' fixed properties as last read.
-    #[must_use]
-    pub fn net_facts(&self) -> Option<&[NetInterfaceFactsRecord]> {
-        self.net_facts.as_deref()
-    }
-
-    /// The interfaces' link and addresses as last read.
-    #[must_use]
-    pub fn net_state(&self) -> Option<&[NetInterfaceStateRecord]> {
-        self.net_state.as_deref()
-    }
-
-    /// Drop the held interfaces, because the network notice announced that
-    /// they moved: the next [`Self::refresh_network`] reads them again.
-    pub fn network_moved(&mut self) {
-        self.net_facts = None;
-        self.net_state = None;
-    }
-
-    /// Whether an interface reading was taken since this was last asked.
-    pub fn take_network_read(&mut self) -> bool {
-        core::mem::take(&mut self.network_read)
-    }
-
-    /// The interfaces as last read, for the network report, or unmeasured
-    /// where the state reading is missing.
-    #[must_use]
-    pub fn network_report(&self) -> NetworkReport {
-        crate::network::report(self.net_state())
     }
 
     /// Refresh the slow-moving inventory: what is mounted and how healthy it
@@ -1838,18 +1882,37 @@ impl Sampler {
         // footing: cumulative busy and idle nanoseconds whose delta is the
         // reading, so a sparse cadence would leave the pane with a total it
         // cannot divide.
-        if self.due(DegradedField::GpuDeviceStats, self.gpu_stats.is_some()) {
+        if self.due(
+            DegradedField::DisplayDeviceStats,
+            self.display_stats.is_some(),
+        ) {
             if let Some(records) = self.read_paged(
                 transport,
                 PagedRead {
-                    query: SysinfoQueryId::GPU_DEVICE_STATS,
-                    field: DegradedField::GpuDeviceStats,
+                    query: SysinfoQueryId::DISPLAY_DEVICE_STATS,
+                    field: DegradedField::DisplayDeviceStats,
                     record_len: DisplayStats::WIRE_LEN,
                     cap: GPU_RECORD_CAP,
                 },
                 degradations,
                 PageRequest::to_le_bytes,
                 DisplayStats::from_bytes,
+            ) {
+                self.display_stats = Some(records);
+            }
+        }
+        if self.due(DegradedField::GpuDeviceStats, self.gpu_stats.is_some()) {
+            if let Some(records) = self.read_paged(
+                transport,
+                PagedRead {
+                    query: SysinfoQueryId::GPU_DEVICE_STATS,
+                    field: DegradedField::GpuDeviceStats,
+                    record_len: GpuDeviceStats::WIRE_LEN,
+                    cap: GPU_RECORD_CAP,
+                },
+                degradations,
+                PageRequest::to_le_bytes,
+                GpuDeviceStats::from_le_bytes,
             ) {
                 self.gpu_stats = Some(records);
             }
@@ -1978,6 +2041,7 @@ const fn cadence_of(field: DegradedField) -> Cadence {
         | DegradedField::NetStackDefence
         | DegradedField::VolumeIoStats
         | DegradedField::VolumeIoQueue
+        | DegradedField::DisplayDeviceStats
         | DegradedField::GpuDeviceStats
         | DegradedField::AudioDevices
         | DegradedField::AudioStreams => Cadence::EverySample,

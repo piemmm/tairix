@@ -2,11 +2,12 @@
 //! carves, switch and reset through its system calls, its clocks through their
 //! links, and the register windows it maps and gives back around each reset.
 
+use tairix_abi::driver::clock::ClockState;
 use tairix_abi::driver::{DmaAccess, DmaReach};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{DriverError, Errno, RegisterWindow};
 use tairix_drvrt::{Recorder, RtGrantSyscalls, WindowGrant};
-use tairix_gpu::ClientRegion;
+use tairix_gpu::{ClientRegion, Clocks};
 use tairix_linkclient::{ClockClient, RtLinkCall};
 use tairix_procinfo::pressure;
 use tairix_reclaim::{CacheBudget, PressureGauge, ReclaimClass};
@@ -130,6 +131,15 @@ impl RtClocks {
             own: clocks.next()?,
             memory: clocks.next(),
         })
+    }
+
+    /// The rates they run at now, whichever of them say.
+    fn rates(&mut self) -> Clocks {
+        let rate = |clock: &mut RtClock| clock.link.describe().ok().map(ClockState::rate);
+        Clocks {
+            own: rate(&mut self.own),
+            memory: self.memory.as_mut().and_then(rate),
+        }
     }
 
     /// Hold each at its most, whatever the other answers.
@@ -459,6 +469,10 @@ impl Platform for RtPlatform {
                 ))
             }
         }
+    }
+
+    fn clocks(&self) -> Clocks {
+        self.clocks.lock().rates()
     }
 
     fn work(&self) -> Result<Rates, DriverError> {

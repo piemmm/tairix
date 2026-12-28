@@ -198,11 +198,12 @@ impl Machine<'_, '_> {
     // IF.
 
     /// `IF`'s condition: the statements after `THEN`, a line jumped to, or
-    /// a block begun; when false, what follows `ELSE`.
+    /// a block begun, which `THEN` begins only as the line's last byte, no
+    /// space after it; when false, what follows `ELSE`.
     pub(crate) fn if_condition(&mut self, value: &Value) -> Step<Next> {
         let truth = self.int_value(value)? != 0;
         let then = self.take(token::THEN)?;
-        if then && self.skip_spaces()? == b'\r' {
+        if then && self.peek()? == b'\r' {
             if truth {
                 return Ok(Next::Done);
             }
@@ -301,8 +302,13 @@ impl Machine<'_, '_> {
     }
 
     /// Whether the line from the pointer on opens a structure of `seek`'s
-    /// kind that its own end closes: a block `IF`, or a `CASE`.
+    /// kind that its own end closes: a block `IF`'s `THEN` or a `CASE`'s `OF`
+    /// is the line's last byte.
     fn line_opens(&mut self, seek: Seek) -> Step<bool> {
+        let opener = match seek {
+            Seek::ElseOrEndif | Seek::Endif => token::THEN,
+            Seek::When | Seek::Endcase => token::OF,
+        };
         let start = self.ptr;
         let mut opens = false;
         loop {
@@ -314,23 +320,8 @@ impl Machine<'_, '_> {
                     while !matches!(self.next()?, b'"' | b'\r') {}
                     continue;
                 }
-                token::THEN if matches!(seek, Seek::ElseOrEndif | Seek::Endif) => {
-                    self.ptr += 1;
-                    if self.skip_spaces()? == b'\r' {
-                        opens = true;
-                    }
-                    continue;
-                }
-                token::STATEMENT | token::COMMAND | token::FUNCTION => {
-                    let second = self.byte_at(self.ptr + 1)?;
-                    if b == token::STATEMENT
-                        && matches!(seek, Seek::When | Seek::Endcase)
-                        && second == token::statement::CASE
-                    {
-                        opens = true;
-                    }
-                    self.ptr += 1;
-                }
+                b if b == opener => opens = self.byte_at(self.ptr + 1)? == b'\r',
+                token::STATEMENT | token::COMMAND | token::FUNCTION => self.ptr += 1,
                 _ => {}
             }
             self.ptr += 1;
@@ -446,19 +437,21 @@ impl Machine<'_, '_> {
     /// again, or ended and what follows a comma stepped as `NEXT`'s own
     /// operands are, a comma with no variable the loop outside it.
     fn next_loop(&mut self, lvalue: Option<Lvalue>) -> Step<Next> {
+        let mut unmatched = Error::NotInFor;
         loop {
             self.release_local_arrays()?;
-            let header = self.top_header()?.ok_or(Error::NotInFor)?;
+            let header = self.top_header()?.ok_or(unmatched)?;
             if header.kind != Kind::For {
                 return Err(match header.kind {
                     Kind::Repeat | Kind::While | Kind::Gosub => Error::CannotMatchFor,
-                    _ => Error::NotInFor,
+                    _ => unmatched,
                 }
                 .into());
             }
             let variable = self.record_word(self.sp, 0)?;
             match lvalue {
                 Some(lvalue) if lvalue.address != variable => {
+                    unmatched = Error::CannotMatchFor;
                     self.drop_top()?;
                 }
                 _ => break,
@@ -520,6 +513,7 @@ impl Machine<'_, '_> {
 
     /// `UNTIL`'s condition: round again while it is false.
     pub(crate) fn until_condition(&mut self, value: &Value) -> Step<Next> {
+        self.statement_done()?;
         self.release_local_arrays()?;
         let header = self.top_header()?.ok_or(Error::NotInRepeat)?;
         if header.kind != Kind::Repeat {
@@ -544,11 +538,12 @@ impl Machine<'_, '_> {
     }
 
     /// `WHILE`'s condition: the body run with its frame, or passed to its
-    /// `ENDWHILE`.
+    /// `ENDWHILE`. The body may follow the condition with nothing between, as
+    /// `REPEAT`'s follows it.
     pub(crate) fn while_condition(&mut self, payload: Payload, value: &Value) -> Step<Next> {
         if self.int_value(value)? != 0 {
             self.push(Kind::While, 0, &[payload.word(0), payload.word(1)])?;
-            return Ok(Next::Done);
+            return Ok(Next::Moved);
         }
         self.seek_endwhile()?;
         Ok(Next::Moved)
@@ -588,6 +583,7 @@ impl Machine<'_, '_> {
 
     /// `ENDWHILE`: back to the `WHILE` to test again.
     pub(crate) fn endwhile_statement(&mut self) -> Step<Next> {
+        self.statement_done()?;
         self.release_local_arrays()?;
         let header = self.top_header()?.ok_or(Error::NotInWhile)?;
         if header.kind != Kind::While {
@@ -606,7 +602,7 @@ impl Machine<'_, '_> {
     /// value matches is run, else `OTHERWISE`'s statements.
     pub(crate) fn case_value(&mut self, value: &Value) -> Step<Next> {
         self.expect(token::OF, Error::MissingOf)?;
-        if self.skip_spaces()? != b'\r' {
+        if self.peek()? != b'\r' {
             return Err(Error::CaseNotLast.into());
         }
         if self.line == 0 {

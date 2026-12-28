@@ -47,7 +47,7 @@ mod program {
     use core::cell::Cell;
 
     use tairix_abi::driver::audio::StreamDirection;
-    use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::driver::display::{DamageList, DisplayMode};
     use tairix_abi::elevate::{ElevateReply, ElevateRequest, ELEVATE_MAX_REPLY};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
@@ -110,9 +110,9 @@ mod program {
     };
     use tairix_window::app::{self, AppWindow, Fitted, Wake, WindowPane, EXIT_CHANNEL_LOST};
     use tairix_window::{
-        key_input_event, pointer_input_events, pointer_point, present_damage, scroll_input_events,
-        Answer as Landed, Desktop, EventDrain, EventError, EventMailbox, EventSource, Owed, Parked,
-        Refused, Repaint, Target, WindowEvents, EVENT_MAILBOX_CAPACITY,
+        key_input_event, pointer_input_events, pointer_point, present_damage_list,
+        scroll_input_events, Answer as Landed, Desktop, EventDrain, EventError, EventMailbox,
+        EventSource, Owed, Parked, Refused, Repaint, Target, WindowEvents, EVENT_MAILBOX_CAPACITY,
     };
     use tairix_wlanclient::trip::{self as wlan_trip, Answer as WlanAnswer, Job as WlanJob};
     use tairix_wlanclient::{Client as WlanClient, RtTransport as WlanTransport};
@@ -1720,9 +1720,8 @@ mod program {
                 .map_err(|err| app::fail(APP_NAME, err.code(), err))?;
             // Before the first present, so no frame is shown unfrosted.
             self.apply_backdrop(themes);
-            if self
-                .present(shell, themes, scale, DamageRect::full(&self.mode))
-                .is_err()
+            if DamageList::whole(&self.mode)
+                .is_some_and(|whole| self.present(shell, themes, scale, &whole).is_err())
             {
                 self.close();
                 return Err(app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused"));
@@ -1760,7 +1759,7 @@ mod program {
             shell: &Shell,
             themes: &ThemeRegistry,
             scale: Scale,
-            damage: DamageRect,
+            damage: &DamageList,
         ) -> Result<(), Errno> {
             let viewport = self.viewport();
             let artwork = &mut self.artwork;
@@ -1768,7 +1767,7 @@ mod program {
             // compiled in, so the resolver refuses every asset tier and the
             // cache answers from its built-in one.
             let mut resolver = InlineArtwork::new(NoArtworkSeam, NoArtworkSeam);
-            self.window.present(damage, |surface| {
+            self.window.present_list(damage, |surface| {
                 shell.render(
                     surface,
                     viewport,
@@ -3796,10 +3795,10 @@ mod program {
     ) -> Result<(), Errno> {
         let pane = shell.pane_region(surface.viewport(), desktop.scale(), themes.active());
         let repaint = round.repaint(damage, pane);
-        let Some(area) = present_damage(&surface.mode, repaint, damage) else {
+        let Some(parts) = present_damage_list(&surface.mode, repaint, damage) else {
             return Ok(());
         };
-        surface.present(shell, themes, desktop.scale(), area)
+        surface.present(shell, themes, desktop.scale(), &parts)
     }
 
     /// Take what the window's first frame needs from the desktop session,

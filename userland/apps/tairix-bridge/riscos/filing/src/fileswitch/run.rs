@@ -3,18 +3,22 @@
 //! `!Run`, an Absolute or untyped file as the application on the profile it
 //! runs on, a Utility from the RMA, and any other through its type's
 //! `@RunType` alias, handed the file's canonical name and the parameters
-//! after it.
+//! after it. The first file a context runs settles how many colours its
+//! programs see the desktop in (`plans/RISCOS-EMULATOR.md` decision 13).
 
 use alloc::vec::Vec;
 
 use tairix_obey::command::MOST_LINE;
 use tairix_riscos_kernel::aif;
+use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::filetype::{ABSOLUTE, UTILITY};
 use tairix_riscos_kernel::filing::fs::stamp;
 use tairix_riscos_kernel::filing::NOT_FOUND;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Entry, Fail, Os, Regs};
+use tairix_riscos_kernel::release::DEEP_COLOUR;
 use tairix_riscos_kernel::swi::os::{self as swi, fs_control as reason};
 use tairix_riscos_kernel::swi::X;
 
@@ -24,6 +28,9 @@ use super::{args, error};
 
 /// The path a name to run is looked for along.
 const RUN_PATH: &[u8] = b"Run$Path";
+/// What an application directory is run by, and the program most run from it.
+const RUN_FILE: &[u8] = b"!Run";
+const RUN_IMAGE: &[u8] = b"!RunImage";
 /// The workspace a Utility is given after its code, its stack's.
 const UTILITY_WORKSPACE: u32 = 1024;
 
@@ -50,17 +57,67 @@ pub(crate) fn run(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let (resolved, found) = name::find_named(os, &given, Search::Variable(RUN_PATH), Need::Length)?;
     let canonical = args::canonical(os, resolved.calls.number, resolved.whole())?;
     match found.kind {
-        FILE | IMAGE => run_file(os, &found, &canonical, start, tail),
+        FILE | IMAGE => {
+            settle_depth(os, &canonical, &found)?;
+            run_file(os, &found, &canonical, start, tail)
+        }
         DIRECTORY if name::leaf(&resolved.path).starts_with(b"!") => {
-            let mut line = canonical;
-            if line.try_reserve(6).is_err() {
-                return Err(os.no_memory());
-            }
-            line.extend_from_slice(b".!Run");
+            let line = beneath(os, &canonical, RUN_FILE)?;
             run_line(os, Through::Run, &line, tail)
         }
         _ => Err(name::named_error(os, NOT_FOUND, &given)),
     }
+}
+
+/// The object `leaf` of the directory `canonical` names.
+fn beneath(os: &mut Os<'_>, canonical: &[u8], leaf: &[u8]) -> Result<Vec<u8>, Fail> {
+    let mut whole = Vec::new();
+    if whole
+        .try_reserve_exact(canonical.len() + 1 + leaf.len())
+        .is_err()
+    {
+        return Err(os.no_memory());
+    }
+    whole.extend_from_slice(canonical);
+    whole.push(b'.');
+    whole.extend_from_slice(leaf);
+    Ok(whole)
+}
+
+/// The depth the current context's programs see the desktop at settled by
+/// `found`, named `canonical`, the first it runs: the Wimp's sixteen colours
+/// for software from before RISC OS 3.5, which was made on a desktop of
+/// those, and all there are for any other or one with no date. An application
+/// is as new as its `!Run` or its `!RunImage`, whichever is the newer.
+fn settle_depth(os: &mut Os<'_>, canonical: &[u8], found: &Info) -> Result<(), Fail> {
+    if !os.desktop_depth_unsettled() {
+        return Ok(());
+    }
+    let mut made = made(found);
+    let leaf = name::leaf(canonical);
+    if leaf.eq_ignore_ascii_case(RUN_FILE) {
+        let directory = &canonical[..canonical.len().saturating_sub(leaf.len() + 1)];
+        let image = beneath(os, directory, RUN_IMAGE)?;
+        match name::find_named(os, &image, Search::Plain, Need::Length) {
+            Ok((_, image)) => made = made.max(self::made(&image)),
+            // One that cannot be looked at says nothing of its age.
+            Err(Fail::Error(_)) => {}
+            Err(unwind) => return Err(unwind),
+        }
+    }
+    let depth = match made {
+        Some(made) if made < DEEP_COLOUR => Depth::Bits4,
+        _ => Depth::Bits32,
+    };
+    os.set_desktop_depth(depth)
+}
+
+/// When the file `found` was made, none for one with no date.
+fn made(found: &Info) -> Option<u64> {
+    let dated = matches!(found.kind, FILE | IMAGE) && stamp::type_of(found.load).is_some();
+    dated
+        .then(|| stamp::of(found.load, found.exec))
+        .filter(|&made| made != 0)
 }
 
 /// The file `found`, named `canonical`, run by its type: the name as given at
@@ -155,10 +212,14 @@ fn application(
     }
     os.start_application(tail, load, start)?;
     load_at(os, canonical, load)?;
-    let bits = os.program_bits(has_header.then_some(load))?;
-    if os.hold_program(bits).is_err() {
+    let declared = if has_header {
+        os.declared_bits(load)?
+    } else {
+        Bits::Bit26
+    };
+    let Ok(bits) = os.hold_program(Some(declared)) else {
         return Err(error::fail(os, NO_ROOM, &[canonical]));
-    }
+    };
     Err(os.enter_application(bits, exec, |_| {}))
 }
 

@@ -1009,11 +1009,31 @@ fn paint_notifications_panel(
     );
 
     let notifications = taskbar.notifications();
-    for placed in &layout.cards {
+    for placed in layout.cards.iter().filter(|placed| placed.strength > 0) {
         let Some(note) = notifications.notification(placed.index) else {
             continue;
         };
-        notification_card(note).render(surface, local_rect(placed.card, origin), scale, theme);
+        let (card, at) = (notification_card(note), local_rect(placed.card, origin));
+        let moving = (placed.strength < u8::MAX)
+            .then(|| Surface::new(at.width, at.height))
+            .flatten();
+        // Without the memory to fade it, a moving card is drawn whole.
+        let Some(mut drawn) = moving else {
+            card.render(surface, at, scale, theme);
+            continue;
+        };
+        card.render(
+            &mut drawn,
+            Rect::new(0, 0, at.width, at.height),
+            scale,
+            theme,
+        );
+        surface.blit_faded(
+            at.left().saturating_add(placed.slide),
+            at.top(),
+            &drawn,
+            placed.strength,
+        );
     }
 }
 

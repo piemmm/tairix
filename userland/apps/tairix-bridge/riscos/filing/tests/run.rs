@@ -5,11 +5,15 @@
 mod common;
 
 use common::{call, command, read, run_out, save, session, text, variable, EXITS, FAILS};
+use tairix_riscos_kernel::desktop::Depth;
+use tairix_riscos_kernel::filing::fs::stamp;
 use tairix_riscos_kernel::memory::layout::{APPLICATION, SHARED};
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Os, Outcome, Regs, Unwind};
+use tairix_riscos_kernel::release::DEEP_COLOUR;
 use tairix_riscos_kernel::swi::os::{fs_control, CHANGE_REDIRECTION, FILE, FIND, FS_CONTROL};
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_kernel::Choices;
 
 /// `OS_FSControl` 4 on `name`, as it comes back.
 fn run(os: &mut Os<'_>, name: &[u8]) -> Result<(), Fail> {
@@ -80,7 +84,10 @@ fn ran_on(image: &[u8], chosen: Option<Bits>) -> (Bits, Option<Bits>) {
     let mut kernel = common::kernel_shared();
     common::session_of(&mut kernel, 0x1_0000, Bits::Bit26);
     let mut os = kernel.os();
-    os.choose_profile(chosen);
+    os.choose(Choices {
+        profile: chosen,
+        ..Choices::NONE
+    });
     save(&mut os, b"RAM:$.App", 0xFF8, image).expect("saved");
     let outcome = run(&mut os, b"RAM:$.App");
     assert!(
@@ -132,6 +139,94 @@ fn the_profile_chosen_for_a_context_is_what_its_programs_run_on() {
         (Bits::Bit26, Some(Bits::Bit26)),
         "one that declares 32-bit, run 26-bit"
     );
+}
+
+/// An Absolute saved as `name`, made at five-byte time `made`; nought leaves
+/// it undated.
+fn made_at(os: &mut Os<'_>, name: &[u8], made: u64) {
+    save(os, name, 0xFF8, &0xEF00_0011_u32.to_le_bytes()).expect("saved");
+    let [a, b, c, d, high, ..] = made.to_le_bytes();
+    let load = stamp::typed(0xFF8, high.into());
+    let name = text(os, name);
+    let exec = u32::from_le_bytes([a, b, c, d]);
+    call(os, FILE, &[1, name, load, exec, 0, 0x03]).expect("dated");
+}
+
+/// The depth a context sees the desktop at once it has run each of `runs`,
+/// among `files` each made when it says, after `chosen` was chosen for it.
+fn desktop_after(files: &[(&[u8], u64)], runs: &[&[u8]], chosen: Option<Depth>) -> Depth {
+    let mut kernel = common::kernel_shared();
+    common::session_of(&mut kernel, 0x1_0000, Bits::Bit26);
+    let mut os = kernel.os();
+    os.choose(Choices {
+        depth: chosen,
+        ..Choices::NONE
+    });
+    let directory = text(&mut os, b"RAM:$.!App");
+    call(&mut os, FILE, &[8, directory, 0, 0, 0]).expect("made");
+    for &(name, made) in files {
+        made_at(&mut os, name, made);
+    }
+    for name in runs {
+        let outcome = run(&mut os, name);
+        assert!(
+            matches!(outcome, Err(Fail::Unwind(Unwind::Transfer))),
+            "{outcome:?}"
+        );
+    }
+    os.desktop_depth()
+}
+
+const RUN_FILE: &[u8] = b"RAM:$.!App.!Run";
+const RUN_IMAGE: &[u8] = b"RAM:$.!App.!RunImage";
+const OLD: u64 = DEEP_COLOUR - 1;
+
+#[test]
+fn a_program_from_before_risc_os_3_5_sees_a_desktop_of_sixteen_colours() {
+    const FILE: &[u8] = b"RAM:$.Prog";
+    for (made, depth) in [
+        (OLD, Depth::Bits4),
+        (DEEP_COLOUR, Depth::Bits32),
+        (0, Depth::Bits32),
+    ] {
+        let seen = desktop_after(&[(FILE, made)], &[FILE], None);
+        assert_eq!(seen, depth, "made at {made:#X}");
+    }
+}
+
+#[test]
+fn an_application_is_as_new_as_the_newer_of_its_run_file_and_its_image() {
+    for (run, image, depth) in [
+        (OLD, Some(OLD), Depth::Bits4),
+        (OLD, None, Depth::Bits4),
+        (OLD, Some(DEEP_COLOUR), Depth::Bits32),
+        (DEEP_COLOUR, Some(OLD), Depth::Bits32),
+        (0, Some(OLD), Depth::Bits4),
+    ] {
+        let mut files = vec![(RUN_FILE, run)];
+        files.extend(image.map(|made| (RUN_IMAGE, made)));
+        // Named as the desktop runs one, and as a program does.
+        for name in [RUN_FILE, b"RAM:$.!App"] {
+            let seen = desktop_after(&files, &[name], None);
+            assert_eq!(seen, depth, "{run:#X} and {image:X?}");
+        }
+    }
+}
+
+#[test]
+fn the_first_program_a_context_runs_settles_its_desktop_unless_the_user_chose() {
+    const NEW: &[u8] = b"RAM:$.New";
+    let files = [(RUN_FILE, OLD), (NEW, DEEP_COLOUR)];
+    assert_eq!(
+        desktop_after(&files, &[RUN_FILE, NEW], None),
+        Depth::Bits4,
+        "what it goes on to run changes nothing"
+    );
+    for chosen in Depth::ALL {
+        for name in [RUN_FILE, NEW] {
+            assert_eq!(desktop_after(&files, &[name], Some(chosen)), chosen);
+        }
+    }
 }
 
 #[test]

@@ -15,8 +15,10 @@ mod map;
 pub mod policy;
 mod slots;
 
+use core::ops::Range;
+
 use tairix_collections::TryReserveError;
-use tairix_riscos_arm::bus::Bus;
+use tairix_riscos_arm::bus::{Bus, Watch, Watching};
 use tairix_riscos_arm::mmu::{
     Access, Frame, FrameKind, Mmu, MmuError, Physical, Rights, Space, Table, Zones, FRAME_WORDS,
     PAGE_SIZE,
@@ -248,7 +250,8 @@ pub struct Memory {
     mmu: Mmu,
     layout: &'static Layout,
     ceiling: Ceiling,
-    /// Zero page, mapped at &FFFF0000 and at zero for each 26-bit task.
+    /// Zero page, mapped at &FFFF0000 and at zero for each 26-bit task, and
+    /// while no task's slot is current where the kernel's own code is 26-bit.
     zero_page: [Frame; LOW_PAGES],
     scratch: [Frame; LOW_PAGES],
     compatibility: Frame,
@@ -263,8 +266,9 @@ pub struct Memory {
     quiet: bool,
     pages: Pages,
     slots: slots::Slots,
-    /// The space no slot's: application space mapping nothing, current
-    /// while no task's slot is.
+    /// The space no slot's: the low pages the kernel's own code sees, its
+    /// processor's vectors among them, and application space mapping nothing;
+    /// current while no task's slot is.
     no_slot: Space,
     areas: areas::Areas,
     /// 26-bit modules resident, which keep 32-bit slots out of the window
@@ -330,6 +334,8 @@ impl Memory {
             modules_26bit: 0,
         };
         memory.reserve_layout().map_err(|_| MemoryError::NoMemory)?;
+        memory.mmu.set_extent(no_slot, layout::APPLICATION)?;
+        memory.map_low(Table::Space(no_slot), layout.kernel_bits())?;
         Ok(memory)
     }
 
@@ -354,6 +360,16 @@ impl Memory {
             .map_err(|_| MemoryError::EmptyRange)?;
         self.mmu.set_guards(guards);
         Ok(())
+    }
+
+    /// The guest's accesses to the `length` bytes from `start`, above every
+    /// slot, held back to be asked about; or none.
+    pub(crate) fn hold_back(&mut self, range: Option<Range<u32>>) {
+        self.mmu.hold_back(range.map(|range| Watch {
+            start: range.start,
+            length: range.end - range.start,
+            watching: Watching::Accesses,
+        }));
     }
 
     /// The chips' device, as the type its maker gave it.
@@ -489,13 +505,18 @@ impl Memory {
         self.compatibility_on
     }
 
-    /// Shows or hides the compatibility page in every 32-bit task's space:
-    /// all of them change, or none does.
+    /// Shows or hides the compatibility page in every 32-bit task's space,
+    /// and in none's where the kernel's own code is 32-bit: all of them
+    /// change, or none does.
     pub fn set_compatibility_page(&mut self, on: bool) -> Result<(), MemoryError> {
         if on == self.compatibility_on {
             return Ok(());
         }
-        let spaces = self.slots.spaces(Bits::Bit32)?;
+        let mut spaces = self.slots.spaces(Bits::Bit32)?;
+        if self.layout.kernel_bits() == Bits::Bit32 {
+            spaces.try_reserve(1)?;
+            spaces.push(self.no_slot);
+        }
         for (done, &space) in spaces.iter().enumerate() {
             if let Err(error) = self.show_compatibility(space, on) {
                 for &changed in &spaces[..done] {

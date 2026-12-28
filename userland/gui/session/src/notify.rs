@@ -10,7 +10,15 @@ use alloc::vec::Vec;
 
 use tairix_abi::notify_ipc::NOTIFY_SOURCES_MAX;
 use tairix_abi::{AppIdentity, BundleId, Errno, Origin};
+use tairix_log::EventId;
 use tairix_taskbar::Producer;
+
+/// The last of the notifications on screen has left it, each read or
+/// dismissed: only the session, which owns the reading of them, can say so.
+pub const NOTICES_LEFT: EventId = EventId(20_057);
+
+/// The message of [`NOTICES_LEFT`].
+pub const NOTICES_LEFT_MESSAGE: &str = "notifications read and gone from the screen";
 
 /// The producer the kernel attests in `origin`.
 ///

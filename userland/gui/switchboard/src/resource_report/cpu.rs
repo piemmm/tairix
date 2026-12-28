@@ -16,6 +16,7 @@ use tairix_procinfo::human::format_count;
 use tairix_theme::SignalRole;
 
 use super::{consumers, reading as reading_of};
+use crate::format::format_clock;
 use crate::model::{OwnerBundles, RollingMeters};
 use crate::sample::{DegradedField, Sample};
 use crate::view::reading::{Reading, ReadingFact, Unmeasured};
@@ -330,7 +331,7 @@ fn peak_clock(sample: &Sample) -> Reading {
         .max()
         .filter(|hz| *hz > 0)
     {
-        Some(hz) => Reading::measured(format!("{} peak · measured", megahertz(hz))),
+        Some(hz) => Reading::measured(format!("{} peak · measured", format_clock(hz))),
         None => Reading::Absent(Unmeasured::Unavailable),
     }
 }
@@ -339,19 +340,10 @@ fn peak_clock(sample: &Sample) -> Reading {
 /// measure one — never an assumed nominal figure.
 fn clock_of(cpu: &CpuInfoRecord) -> Reading {
     if cpu.freq_measured() && cpu.current_freq_hz > 0 {
-        Reading::measured(megahertz(cpu.current_freq_hz))
+        Reading::measured(format_clock(cpu.current_freq_hz))
     } else {
         Reading::Absent(Unmeasured::Unavailable)
     }
-}
-
-/// A frequency in the unit a reader reads clocks in.
-fn megahertz(hz: u64) -> String {
-    let mhz = hz / 1_000_000;
-    if mhz >= 1_000 {
-        return format!("{}.{} GHz", mhz / 1_000, (mhz % 1_000) / 100);
-    }
-    format!("{mhz} MHz")
 }
 
 /// A load-average figure, which the wire carries in fixed point.

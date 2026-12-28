@@ -7,6 +7,7 @@
 //! [`AcceleratedDisplay`] and [`HardwareCursor`]. Compositing policy lives
 //! above this trait, in `userland/gui/wm`.
 
+use super::clock::ClockRate;
 use super::DriverError;
 use crate::le::{put_u16, put_u32, read_u16, read_u32};
 use crate::seat::ReleaseSurface;
@@ -260,6 +261,12 @@ impl<const N: usize> DamageRects<N> {
         }
         merge_overlapping(&mut slots, &mut count);
         Self::new(&slots[..count]).ok()
+    }
+
+    /// Every pixel of a surface shaped as `mode`; `None` for one with none.
+    #[must_use]
+    pub fn whole(mode: &DisplayMode) -> Option<Self> {
+        Self::new(&[DamageRect::full(mode)]).ok()
     }
 
     /// The rectangles the present names.
@@ -1019,6 +1026,13 @@ pub trait Display {
     /// take, integrated over time. The default is [`None`], for a device
     /// whose only work is what its present calls do.
     fn engine_busy_ns(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// The clock the device's own compositor runs at, where the driver knows
+    /// it: what its load ([`Self::engine_busy_ns`]) is a share of. The default
+    /// is [`None`], for a device with no such clock to tell.
+    fn engine_clock(&mut self) -> Option<ClockRate> {
         None
     }
 

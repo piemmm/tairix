@@ -352,6 +352,12 @@ impl Register {
             Kind::PrinterData if write => Some(Tier::One),
             Kind::IocControl | Kind::ExtensionId if !write => Some(Tier::One),
             Kind::IocStatus if !write && self.number == 0 => Some(Tier::One),
+            // The one RISC OS leaves to programs.
+            Kind::TimerLow | Kind::TimerHigh | Kind::TimerGo | Kind::TimerLatch
+                if self.number == 1 =>
+            {
+                Some(Tier::One)
+            }
             Kind::Bank if self.number == ECONET => Some(Tier::One),
             Kind::IocControl
             | Kind::IocSerial

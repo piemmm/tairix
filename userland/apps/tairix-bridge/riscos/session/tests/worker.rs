@@ -18,7 +18,8 @@ use tairix_fscopy::tree::Roots;
 use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
-use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
+use tairix_riscos_kernel::clock::{CENTISECOND_NS, SECOND_NS};
+use tairix_riscos_kernel::desktop::{Depth, DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::policy::Ceiling;
@@ -27,6 +28,7 @@ use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Config, Host};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Go, Look, Reason, Request};
 use tairix_riscos_kernel::relay::Side;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
     Begin, Command, Context, Ending, Event, MenuAnswered, MenuPath, Platform, Said, Screen,
@@ -50,8 +52,8 @@ static MODULES: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
     .concat()
 });
 
-/// Nanoseconds in a centisecond, the guest clock's unit.
-const CENTISECOND: u64 = 10_000_000;
+/// How long a frame of the modes a VGA monitor shows lasts.
+const FRAME: u64 = SECOND_NS / 60;
 /// The most reads of its port a test's worker makes. A worker reads once or
 /// twice a turn, and a turn is a million instructions, so one that reads
 /// more is spinning: the port closes the session on it.
@@ -104,9 +106,9 @@ enum Seen {
     BarIcon(Context, u32, String),
     BarIconGone(u32),
     BarOrder(Vec<u32>),
-    /// The menu tree told: its task's context, its opening, and each plate's
-    /// title and rows' texts; and its going.
-    Menu(Context, u32, Vec<Vec<String>>),
+    /// The menu tree told: its task's context, its opening, each plate's
+    /// title and rows' texts, and whether it is closing; and its going.
+    Menu(Context, u32, Vec<Vec<String>>, bool),
     MenuGone,
     /// The front end's own: the ring's bytes it gave back at last.
     Withheld(u32),
@@ -198,8 +200,9 @@ impl std::fmt::Debug for Seen {
             }
             Self::BarIconGone(icon) => write!(f, "BarIconGone({icon})"),
             Self::BarOrder(icons) => write!(f, "BarOrder({icons:?})"),
-            Self::Menu(context, serial, plates) => {
-                write!(f, "Menu({context}, {serial}, {plates:?})")
+            Self::Menu(context, serial, plates, closing) => {
+                let closing = if *closing { ", closing" } else { "" };
+                write!(f, "Menu({context}, {serial}, {plates:?}{closing})")
             }
             Self::MenuGone => write!(f, "MenuGone"),
         }
@@ -239,7 +242,7 @@ fn menu_seen(event: &Event<'_>) -> Seen {
             ShownPlate::Window(handle) => vec![format!("{handle:X}")],
         })
         .collect();
-    Seen::Menu(context, shown.serial(), plates)
+    Seen::Menu(context, shown.serial(), plates, shown.closing())
 }
 
 fn ending(ending: &Ending<'_>) -> String {
@@ -270,6 +273,9 @@ enum Act {
     Send(Command<'static>),
     /// A command sent whatever the front end was told.
     Breach(Command<'static>),
+    /// One needing no leave but its context's credit, spent now, sent so
+    /// long after, in time order.
+    After(u64, Command<'static>),
 }
 
 /// How a front end gives the ring's space back.
@@ -308,8 +314,13 @@ struct Driver {
     /// The worker's reads of its port, and whether there were too many.
     recvs: u64,
     spun: bool,
-    /// The clock when the last damage came.
-    damaged_at: u64,
+    /// How much more of the clock each reading of it finds gone by: a slow
+    /// machine's, whose guest gets little done between one and the next.
+    passing: u64,
+    /// How long each command of `later`'s taken had waited past its time.
+    waited: Vec<u64>,
+    /// The clock as each of `seen` came.
+    told_at: Vec<u64>,
     model: Front,
     giving: Giving,
     share: HeapShare,
@@ -329,7 +340,7 @@ impl Driver {
             // One the model will not have asked is not sent.
             Act::Send(Command::Launch {
                 line,
-                profile,
+                chosen,
                 boots,
                 ..
             }) => {
@@ -337,7 +348,7 @@ impl Driver {
                     self.queue(&Command::Launch {
                         serial,
                         line,
-                        profile,
+                        chosen,
                         boots,
                     });
                 }
@@ -380,6 +391,12 @@ impl Driver {
                 self.queue(&command);
             }
             Act::Send(command) | Act::Breach(command) => self.queue(&command),
+            Act::After(wait, command) => {
+                if let Command::Input { context, .. } = command {
+                    assert!(self.model.input(context), "within its credit");
+                }
+                self.later.push_back((self.clock + wait, encoded(&command)));
+            }
         }
     }
 
@@ -504,7 +521,12 @@ impl Driver {
         for act in (self.react)(&seen) {
             self.act(&act);
         }
+        self.see(seen);
+    }
+
+    fn see(&mut self, seen: Seen) {
         self.seen.push(seen);
+        self.told_at.push(self.clock);
     }
 
     /// The record `placed` copied out of the ring, its space given back as
@@ -512,7 +534,6 @@ impl Driver {
     fn copied(&mut self, placed: Placed) -> Vec<u32> {
         let mut out = vec![0; placed.bytes as usize];
         assert!(self.share.copy_out(placed.offset as usize, &mut out));
-        self.damaged_at = self.clock;
         match self.giving {
             Giving::Withholding {
                 kept,
@@ -578,7 +599,7 @@ impl Driver {
             } else {
                 Giving::AtOnce
             };
-            self.seen.push(Seen::Withheld(kept));
+            self.see(Seen::Withheld(kept));
         }
     }
 }
@@ -607,6 +628,7 @@ impl WorkerPort for TestPort {
             .is_some_and(|&(at, _)| wait_ns.is_none_or(|wait| clock.saturating_add(wait) >= at));
         if due {
             if let Some((at, command)) = front.later.pop_front() {
+                front.waited.push(clock.saturating_sub(at));
                 front.clock = clock.max(at);
                 return Ok(Waited::Frame(take(&command)));
             }
@@ -634,7 +656,9 @@ impl WorkerPort for TestPort {
     }
 
     fn now(&self) -> u64 {
-        self.0.borrow().clock
+        let mut front = self.0.borrow_mut();
+        front.clock += front.passing;
+        front.clock
     }
 }
 
@@ -701,16 +725,29 @@ const fn nothing(_: &Seen) -> Vec<Act> {
     Vec::new()
 }
 
-/// What a session came to: how it ended, what the front end saw, and when
-/// the last damage came.
+/// What a session came to: how it ended, what the front end saw and when,
+/// and how long each of its later commands waited past its time.
 struct Served {
     end: End,
     seen: Vec<Seen>,
-    damaged_at: u64,
+    told_at: Vec<u64>,
+    waited: Vec<u64>,
     /// The pressure bands the worker handed its session.
     bands: Vec<PressureBand>,
     /// The key the session was configured with, once it was.
     keyed: Option<HashSeed>,
+}
+
+impl Served {
+    /// When each event `like` accepts came.
+    fn when(&self, like: impl Fn(&Seen) -> bool) -> Vec<u64> {
+        self.seen
+            .iter()
+            .zip(&self.told_at)
+            .filter(|&(seen, _)| like(seen))
+            .map(|(_, &at)| at)
+            .collect()
+    }
 }
 
 /// How a test's front end is set up beside its script.
@@ -724,6 +761,8 @@ struct Fronting<'t> {
     giving: Giving,
     close_at: Option<u64>,
     parked_answer_after: Option<u64>,
+    /// How much more of the clock each reading of it finds gone by.
+    passing: u64,
     /// Commands sent before the script whatever the front end was told.
     breaches: &'t [Command<'static>],
     /// The slot each launch is given.
@@ -744,6 +783,7 @@ impl Default for Fronting<'_> {
             giving: Giving::AtOnce,
             close_at: None,
             parked_answer_after: None,
+            passing: 0,
             breaches: &[],
             slot_bytes: 0x8_0000,
             started: true,
@@ -778,7 +818,9 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
         close_at: fronting.close_at,
         recvs: 0,
         spun: false,
-        damaged_at: 0,
+        passing: fronting.passing,
+        waited: Vec::new(),
+        told_at: Vec::new(),
         model: Front::new().expect("room"),
         giving: fronting.giving,
         share: share.clone(),
@@ -815,7 +857,8 @@ fn served(script: &[Command<'static>], fronting: Fronting<'_>) -> Served {
         keyed: keyed.get(),
         end,
         seen: std::mem::take(&mut front.seen),
-        damaged_at: front.damaged_at,
+        told_at: std::mem::take(&mut front.told_at),
+        waited: std::mem::take(&mut front.waited),
     }
 }
 
@@ -845,7 +888,7 @@ const fn launch(line: &'static [u8]) -> [Command<'static>; 2] {
         Command::Launch {
             serial: 0,
             line,
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
     ]
@@ -1029,7 +1072,7 @@ fn a_launch_waits_until_the_session_runs() {
     let launch = Command::Launch {
         serial: 0,
         line: b"Echo Hello",
-        profile: None,
+        chosen: Choices::NONE,
         boots: false,
     };
     let (end, seen) = session(&[launch], b"", None, nothing);
@@ -1044,6 +1087,14 @@ fn a_launch_waits_until_the_session_runs() {
     assert_eq!(seen.last(), Some(&Seen::Ended(1, "exit 0".into())));
 }
 
+/// What the user chose for a launch run on `profile`.
+fn on(profile: Option<Bits>) -> Choices {
+    Choices {
+        profile,
+        ..Choices::NONE
+    }
+}
+
 /// A launch's chosen profile is its slot's: one the session's layout admits
 /// no program of is refused before it runs, and the next launch goes on.
 #[test]
@@ -1051,7 +1102,7 @@ fn a_launch_runs_on_its_chosen_profile_and_one_the_session_admits_none_of_is_ref
     let launch = |serial, profile| Command::Launch {
         serial,
         line: b"Echo Hello",
-        profile,
+        chosen: on(profile),
         boots: false,
     };
     let script = [
@@ -1244,7 +1295,7 @@ fn a_program_runs_on_its_launch_s_chosen_profile_as_its_stop_at_the_boundary_say
             Command::Launch {
                 serial: 0,
                 line: b"Run HostFS::Disc.$.prog",
-                profile,
+                chosen: on(profile),
                 boots: false,
             },
         ];
@@ -1281,6 +1332,61 @@ fn a_raster_effect_in_machine_mode_ends_at_the_boundary_naming_its_register() {
     );
 }
 
+/// A program that draws and then waits for a key leaves its picture for the
+/// next frame, which nothing but the picture itself makes due.
+#[test]
+fn a_machine_s_picture_is_told_though_its_program_waits_for_ever_after_it() {
+    let draws_and_waits = [
+        0xEF00_0116, // SWI OS_WriteI+22
+        0xEF00_010C, // SWI OS_WriteI+12
+        0xEF00_0004, // SWI OS_ReadC
+        0xE28F_001C, // ADR R0, the variables asked for
+        0xE28F_1020, // ADR R1, where they go
+        0xEF00_0031, // SWI OS_ReadVduVariables
+        0xE59F_4018, // LDR R4, the screen's start
+        0xE59F_6018, // LDR R6, eight pixels of colour 1
+        0xE584_6000, // STR R6, [R4]
+        0xEF00_0004, // SWI OS_ReadC
+        0xEF00_0011, // SWI OS_Exit
+        0,
+        149,
+        0xFFFF_FFFF,
+        0,
+        0x1111_1111,
+    ];
+    let tree = disc_with(&draws_and_waits);
+    // The first key once the cleared screen is told, so that the one line
+    // drawn is all there is to tell.
+    let key_once_shown = |seen: &Seen| match *seen {
+        Seen::Damage(1, 0, ..) => vec![Act::Send(Command::Input {
+            context: 1,
+            event: InputEvent::Key(b' '),
+        })],
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        disc: Some(&tree),
+        platform: Platform::Machine(Machine::Archimedes),
+        react: key_once_shown,
+        close_at: Some(500 * MILLISECOND),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"Run HostFS::Disc.$.prog"), fronting);
+    assert_eq!(served.end, End::Closed);
+    let top = |lit: bool| {
+        served.when(|s| matches!(s, Seen::Damage(1, 0, _, pixels) if (pixels[0] != 0) == lit))
+    };
+    let (cleared, drawn) = (top(false), top(true));
+    let (Some(&cleared), Some(&drawn)) = (cleared.first(), drawn.first()) else {
+        panic!("cleared, then drawn on: {:?}", served.seen);
+    };
+    assert!(
+        (cleared..=cleared + 4 * CENTISECOND_NS).contains(&drawn),
+        "{} us after, not at the next change of the flashing colours",
+        drawn.saturating_sub(cleared) / 1000
+    );
+}
+
 #[test]
 fn machine_mode_runs_one_program_and_boots_nothing() {
     let machine = Fronting {
@@ -1293,13 +1399,13 @@ fn machine_mode_runs_one_program_and_boots_nothing() {
         Command::Launch {
             serial: 1,
             line: b"Echo one",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
         Command::Launch {
             serial: 2,
             line: b"Echo two",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
     ];
@@ -1326,6 +1432,182 @@ fn machine_mode_runs_one_program_and_boots_nothing() {
         [(0, 480)],
         "the machine's first frame, latched from the drivers, shown whole once"
     );
+}
+
+/// Programs stop where `System:` is not set, and a machine boots nothing that
+/// would set it.
+#[test]
+fn a_machine_s_program_finds_system_s_place_set() {
+    let machine = Fronting {
+        platform: Platform::Machine(Machine::Archimedes),
+        ..Fronting::default()
+    };
+    let line = b"If \"<System$Path>\" = \"Resources:$.Resources.System.\" \
+        Then Error 2 set Else Error 1 not";
+    let served = served(&launch(line), machine);
+    let ended = of(&served.seen, |s| match s {
+        Seen::Ended(1, ending) => Some(ending.clone()),
+        _ => None,
+    });
+    assert_eq!(ended, ["error 2"], "set, and to the ROM's");
+}
+
+/// An absolute program for the Archimedes that draws twelve frames of mode
+/// 12, each in one of two colours by turns: the screen's first line as the
+/// flyback pin tells it the frame has begun, then, half a frame of a slow
+/// machine's time later, its last. It never waits in the kernel, so its turns
+/// end wherever in a frame they fall.
+const SLOW_DRAWING_PROGRAM: [u32; 36] = [
+    0xEF00_0116, // SWI OS_WriteI+22
+    0xEF00_010C, // SWI OS_WriteI+12
+    0xE28F_006C, // ADR R0, the variables asked for
+    0xE28F_1070, // ADR R1, where they go
+    0xEF00_0031, // SWI OS_ReadVduVariables
+    0xE59F_4068, // LDR R4, the screen's start
+    0xE3A0_7B4F, // MOV R7, #&13C00
+    0xE287_7D0B, // ADD R7, R7, #&2C0: the last line's offset
+    0xE59F_6060, // LDR R6, eight pixels of colour 1
+    0xE59F_8060, // LDR R8, what changes them to colour 2
+    0xE3A0_500C, // MOV R5, #12
+    0xE3A0_0632, // MOV R0, #&3200000: IOC's control register
+    0xEF00_0016, // SWI OS_EnterOS
+    0xE5D0_1000, // LDRB R1, [R0]
+    0xE311_0080, // TST R1, #&80
+    0x1AFF_FFFC, // BNE back to the LDRB: until the flyback's end
+    0xE5D0_1000, // LDRB R1, [R0]
+    0xE311_0080, // TST R1, #&80
+    0x0AFF_FFFC, // BEQ back to the LDRB: until the next begins
+    0xE584_6000, // STR R6, [R4]
+    0xE3A0_3906, // MOV R3, #&18000
+    0xE253_3001, // SUBS R3, R3, #1
+    0x1AFF_FFFD, // BNE the SUBS
+    0xE784_6007, // STR R6, [R4, R7]
+    0xE026_6008, // EOR R6, R6, R8
+    0xE255_5001, // SUBS R5, R5, #1
+    0x1AFF_FFF1, // BNE the first LDRB
+    0xE3A0_0000, // MOV R0, #0
+    0xE3A0_1000, // MOV R1, #0
+    0xE3A0_2000, // MOV R2, #0
+    0xEF00_0011, // SWI OS_Exit
+    149,
+    0xFFFF_FFFF,
+    0,
+    0x1111_1111,
+    0x3333_3333,
+];
+
+/// A machine's picture is what its video DMA read as the frame began: every
+/// one the front end is told of is one the program finished, and none is
+/// missed, though the program is drawing the next before its turn is over.
+#[test]
+fn a_machine_s_every_frame_is_told_whole_however_long_its_program_draws() {
+    let tree = disc_with(&SLOW_DRAWING_PROGRAM);
+    let slow = Fronting {
+        disc: Some(&tree),
+        platform: Platform::Machine(Machine::Archimedes),
+        passing: SLOW,
+        close_at: Some(2000 * MILLISECOND),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"Run HostFS::Disc.$.prog"), slow);
+    assert_eq!(served.end, End::Closed);
+    // The first and last lines' first pixels as each telling leaves them.
+    let mut ends = [0; 2];
+    let mut pictures: Vec<(u64, [u32; 2])> = Vec::new();
+    for (seen, &at) in served.seen.iter().zip(&served.told_at) {
+        let Seen::Damage(1, first, lines, pixels) = seen else {
+            continue;
+        };
+        let width = pixels.len() / *lines as usize;
+        for (row, end) in [0, 255].into_iter().zip(&mut ends) {
+            if (*first..first + lines).contains(&row) {
+                *end = pixels[(row - first) as usize * width];
+            }
+        }
+        match pictures.last_mut() {
+            Some((told, picture)) if *told == at => *picture = ends,
+            _ => pictures.push((at, ends)),
+        }
+    }
+    let torn = pictures.iter().find(|(_, [first, last])| first != last);
+    assert_eq!(torn, None, "one told half drawn");
+    let first = pictures.first().map(|&(at, _)| at);
+    assert!(
+        first.is_some_and(|at| at >= FRAME),
+        "the mode's first frame begins a sixtieth of a second in: told at {first:?} ns"
+    );
+    let mut colours: Vec<u32> = pictures.iter().map(|&(_, [first, _])| first).collect();
+    colours.dedup();
+    colours.retain(|&colour| colour != 0);
+    assert_eq!(colours.len(), 12, "every frame drawn told: {colours:X?}");
+}
+
+/// A program that waits for each of forty frames and draws in it.
+const FRAME_BY_FRAME: &[u8] = b"10MODE 13:FOR N%=1 TO 40:WAIT:GCOL N%:PLOT 69,N%*8,512:NEXT\r\
+RUN\r";
+
+/// What a program draws as each frame begins is told a frame's time apart,
+/// wherever between two centiseconds that falls: motion a frame at a time is
+/// even, not two centiseconds, two and one.
+#[test]
+fn what_is_drawn_each_frame_is_told_a_frame_s_time_apart() {
+    let fronting = Fronting {
+        keys: FRAME_BY_FRAME,
+        platform: Platform::Shared,
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"BASIC"), fronting);
+    let points: Vec<u64> = served
+        .seen
+        .iter()
+        .zip(&served.told_at)
+        .filter_map(|(seen, &at)| match seen {
+            Seen::Damage(1, first, lines, _) if *lines < 256 => {
+                (*first..first + lines).contains(&127).then_some(at)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(points.len(), 40, "each frame's point told");
+    let apart: Vec<u64> = points.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        apart.iter().all(|&ns| ns.abs_diff(FRAME) < MILLISECOND),
+        "{apart:?} ns apart"
+    );
+}
+
+/// A program that asks for two screens' memory, then draws each frame on the
+/// bank out of sight, for longer than one look at the screen, before it shows
+/// it, as most games do.
+const DOUBLE_BUFFERED: &[u8] = b"10SYS \"OS_ReadDynamicArea\",2 TO ,S%:\
+SYS \"OS_ChangeDynamicArea\",2,160*1024-S%:MODE 13:K%=1\r\
+20FOR N%=1 TO 6:K%=3-K%:SYS \"OS_Byte\",112,K%\r\
+30GCOL N%*8:RECTANGLE FILL 0,512,1279,511:WAIT:RECTANGLE FILL 0,0,1279,511\r\
+40SYS \"OS_Byte\",113,K%:WAIT:WAIT:WAIT:NEXT\r\
+RUN\r";
+
+#[test]
+fn a_frame_drawn_out_of_sight_is_told_whole_once_its_bank_is_shown() {
+    let fronting = Fronting {
+        keys: DOUBLE_BUFFERED,
+        platform: Platform::Shared,
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"BASIC"), fronting);
+    assert_eq!(served.end, End::Closed);
+    // The top line's first pixel as each telling of the whole screen has it.
+    let mut colours: Vec<u32> = served
+        .seen
+        .iter()
+        .skip_while(|seen| !matches!(seen, Seen::Screen(1, screen) if screen.width == 320))
+        .filter_map(|seen| match seen {
+            Seen::Damage(1, 0, 256.., pixels) => Some(pixels[0]),
+            _ => None,
+        })
+        .collect();
+    colours.dedup();
+    colours.retain(|&colour| colour != 0);
+    assert_eq!(colours.len(), 6, "every frame told: {colours:X?}");
 }
 
 /// An absolute program that clears the screen eight times over, each in a
@@ -1457,7 +1739,7 @@ fn a_waiting_context_s_lines_are_shown_while_another_runs() {
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"Run HostFS::Disc.$.busy",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         })],
         _ => Vec::new(),
@@ -1532,13 +1814,14 @@ fn the_session_s_timed_work_is_done_while_every_context_waits() {
 C%!12=&E3A02041:C%!16=&EF020006:C%!20=&E8BD8007:SYS &3B,50,C%\r";
     let fronting = Fronting {
         keys,
-        close_at: Some(1000 * CENTISECOND),
+        close_at: Some(1000 * CENTISECOND_NS),
         ..Fronting::default()
     };
     let served = served(&launch(b"BASIC"), fronting);
     assert_eq!(served.end, End::Closed);
+    let drawn = served.when(|s| matches!(s, Seen::Damage(..)));
     assert!(
-        served.damaged_at >= 50 * CENTISECOND,
+        drawn.last().is_some_and(|&at| at >= 50 * CENTISECOND_NS),
         "the A it typed echoed once the call fell due: {:?}",
         served.seen
     );
@@ -1575,7 +1858,7 @@ fn two_contexts_run_side_by_side_each_with_its_own_input() {
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"BASIC",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         })],
         Seen::Launched(_, context) => vec![
@@ -1652,7 +1935,7 @@ fn input_beyond_a_context_s_credit_ends_the_session() {
 
 /// How long the front end takes to answer a relay its context is parked on
 /// in the tests that delay them.
-const SLOW_ANSWER: u64 = 100 * CENTISECOND;
+const SLOW_ANSWER: u64 = 100 * CENTISECOND_NS;
 
 /// An absolute program that enables the vertical sync event, so that its
 /// screen's next frame is always its own timed work, then reads the
@@ -1728,7 +2011,7 @@ fn a_context_that_cannot_be_set_aside_waits_without_another_s_deadline_spinning_
         Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
             serial: 0,
             line: b"Run HostFS::Disc.$.held",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         })],
         _ => Vec::new(),
@@ -1797,7 +2080,7 @@ fn an_honest_front_end_never_has_more_waiting_than_the_worker_keeps() {
         Command::Launch {
             serial: 0,
             line: b"Set Probe$Seen x",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         };
         WAITING_MOST + 6
@@ -1835,7 +2118,7 @@ fn what_a_launch_s_making_relays_is_the_session_s_own() {
             vec![Act::Send(Command::Launch {
                 serial: 0,
                 line: b"Set Probe$Seen x",
-                profile: None,
+                chosen: Choices::NONE,
                 boots: false,
             })]
         }
@@ -1873,7 +2156,7 @@ fn a_launch_the_machine_has_no_room_for_is_refused_and_the_session_goes_on() {
     script.push(Command::Launch {
         serial: 0,
         line: b"Echo y",
-        profile: None,
+        chosen: Choices::NONE,
         boots: false,
     });
     let Served { end, seen, .. } = served(&script, beyond_the_machine);
@@ -2024,6 +2307,86 @@ fn pause_the_first(seen: &Seen) -> Vec<Act> {
         })],
         _ => Vec::new(),
     }
+}
+
+/// The clock a machine of some forty million of the guest's instructions a
+/// second is found to have gone on by each time it is read.
+const SLOW: u64 = 100_000;
+const MILLISECOND: u64 = 1_000_000;
+
+/// A guest that never waits is heard by the clock, not by how much it has
+/// done, which on a slow machine takes long enough for its sound to run dry.
+#[test]
+fn a_busy_guest_s_front_end_is_heard_within_two_milliseconds_on_a_slow_machine() {
+    const COMMANDS: u64 = 40;
+    let tree = Tree::new().dir("/disc").file("/disc/spin,ff8", &spinning());
+    let while_it_spins = |seen: &Seen| match seen {
+        Seen::Launched(_, 1) => (1..=COMMANDS)
+            .map(|n| {
+                let band = if n % 2 == 0 {
+                    PressureBand::Severe
+                } else {
+                    PressureBand::Mild
+                };
+                Act::After(n * 7 * MILLISECOND, Command::Pressure(band))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let slow = Fronting {
+        disc: Some(&tree),
+        react: while_it_spins,
+        passing: SLOW,
+        close_at: Some(1000 * MILLISECOND),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"Run HostFS::Disc.$.spin"), slow);
+    assert_eq!(served.end, End::Closed);
+    assert_eq!(served.waited.len() as u64, COMMANDS, "every one taken");
+    let longest = served.waited.iter().max();
+    assert!(
+        longest.is_some_and(|&waited| waited <= 2 * MILLISECOND),
+        "one waited {longest:?} ns"
+    );
+}
+
+/// Turns are the clock's too, so a busy context keeps another from its own
+/// for no longer than one lasts, however little it gets done in it: here a
+/// twentieth of what a turn may at most.
+#[test]
+fn a_busy_context_holds_another_s_turn_up_a_centisecond_at_most_on_a_slow_machine() {
+    let tree = Tree::new()
+        .dir("/disc")
+        .file("/disc/spin,ff8", &spinning())
+        .file("/disc/mouse,ff8", &mouse_setting_program());
+    let then_another = |seen: &Seen| match seen {
+        Seen::Launched(_, 1) => vec![Act::Send(Command::Launch {
+            serial: 0,
+            line: b"Run HostFS::Disc.$.mouse",
+            chosen: Choices::NONE,
+            boots: false,
+        })],
+        other => answer_prompt_once_shown(other),
+    };
+    let slow = Fronting {
+        disc: Some(&tree),
+        react: then_another,
+        passing: 10 * SLOW,
+        close_at: Some(5000 * MILLISECOND),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"Run HostFS::Disc.$.spin"), slow);
+    assert_eq!(served.end, End::Closed);
+    let made = served.when(|s| matches!(s, Seen::Launched(_, 2)));
+    let ended = served.when(|s| matches!(s, Seen::Ended(2, _)));
+    let (&[made], &[ended]) = (&made[..], &ended[..]) else {
+        panic!("made and ended once: {:?}", served.seen);
+    };
+    assert!(
+        ended - made <= 100 * MILLISECOND,
+        "{} us from its making to its end",
+        (ended - made) / 1000
+    );
 }
 
 #[test]
@@ -2215,7 +2578,7 @@ fn a_line_running_a_boot_is_given_the_least_slot() {
             Command::Launch {
                 serial: 0,
                 line: b"Run HostFS::Disc.$.read",
-                profile: None,
+                chosen: Choices::NONE,
                 boots,
             },
         ];
@@ -2378,22 +2741,24 @@ fn drain_on_sound(seen: &Seen) -> Vec<Act> {
     }
 }
 
-/// BASIC's beep at its prompt, the session closed a second on.
-fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>) -> Served {
+/// BASIC's beep at its prompt, the clock going on by `passing` each time it
+/// is read, the session closed a second on.
+fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>, passing: u64) -> Served {
     let script = [
         Command::Speaker(speaker),
         Command::Run,
         Command::Launch {
             serial: 0,
             line: b"BASIC",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
     ];
     let fronting = Fronting {
         keys: b"SOUND 1,-15,53,10\r",
-        close_at: Some(100 * CENTISECOND),
+        close_at: Some(100 * CENTISECOND_NS),
         react,
+        passing,
         ..Fronting::default()
     };
     served(&script, fronting)
@@ -2401,24 +2766,26 @@ fn beeping(speaker: Option<Speaker>, react: fn(&Seen) -> Vec<Act>) -> Served {
 
 #[test]
 fn sound_reaches_the_speaker_as_it_asks_and_falls_silent_after() {
-    let served = beeping(Some(DRAINED), drain_on_sound);
-    assert_eq!(served.end, End::Closed);
-    let frames: usize = of(&served.seen, |s| match *s {
-        Seen::Sound(frames) => Some(frames),
-        _ => None,
-    })
-    .iter()
-    .sum();
-    assert!(
-        frames > 20_000,
-        "half a second of the beep at 48 kHz: {frames}"
-    );
-    let last_sound = served
-        .seen
+    for passing in [0, SLOW] {
+        let served = beeping(Some(DRAINED), drain_on_sound, passing);
+        assert_eq!(served.end, End::Closed);
+        let frames: usize = of(&served.seen, |s| match *s {
+            Seen::Sound(frames) => Some(frames),
+            _ => None,
+        })
         .iter()
-        .rposition(|s| matches!(s, Seen::Sound(_)));
-    let silent = served.seen.iter().rposition(|s| matches!(s, Seen::Silent));
-    assert!(last_sound < silent, "silent after its last sound");
+        .sum();
+        assert!(
+            frames > 20_000,
+            "half a second of the beep at 48 kHz: {frames}, {passing} ns a reading"
+        );
+        let last_sound = served
+            .seen
+            .iter()
+            .rposition(|s| matches!(s, Seen::Sound(_)));
+        let silent = served.seen.iter().rposition(|s| matches!(s, Seen::Silent));
+        assert!(last_sound < silent, "silent after its last sound");
+    }
 }
 
 #[test]
@@ -2427,7 +2794,7 @@ fn a_speaker_holds_the_sound_to_its_latency() {
         received: 0,
         ..DRAINED
     };
-    let served = beeping(Some(unheard), nothing);
+    let served = beeping(Some(unheard), nothing, 0);
     let frames: usize = of(&served.seen, |s| match *s {
         Seen::Sound(frames) => Some(frames),
         _ => None,
@@ -2447,7 +2814,7 @@ fn a_speaker_that_wants_nothing_yet_hears_no_silence() {
         received: 0,
         ..DRAINED
     };
-    let served = beeping(Some(unheard), nothing);
+    let served = beeping(Some(unheard), nothing, 0);
     assert!(
         served.seen.iter().any(|s| matches!(s, Seen::Sound(_))),
         "{:?}",
@@ -2462,7 +2829,7 @@ fn a_speaker_that_wants_nothing_yet_hears_no_silence() {
 
 #[test]
 fn without_a_speaker_no_sound_is_sent() {
-    let served = beeping(None, nothing);
+    let served = beeping(None, nothing, 0);
     assert_eq!(served.end, End::Closed);
     assert!(
         !served
@@ -2501,7 +2868,7 @@ fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes
         Command::Launch {
             serial: 0,
             line: b"NoSuchCommandAnywhere",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
     ];
@@ -2681,7 +3048,7 @@ fn a_menu_opened_from_the_bar_is_told_answered_through_the_desktop_and_gone_befo
                 button: tairix_riscos_kernel::input::buttons::MENU,
             },
         })],
-        Seen::Menu(_, serial, _) => vec![Act::Send(Command::Menu(MenuAnswered::Chosen {
+        Seen::Menu(_, serial, _, false) => vec![Act::Send(Command::Menu(MenuAnswered::Chosen {
             serial: *serial,
             path: MenuPath::of(&[1]).expect("a path"),
             adjust: false,
@@ -2700,9 +3067,14 @@ fn a_menu_opened_from_the_bar_is_told_answered_through_the_desktop_and_gone_befo
         Seen::Menu(..) | Seen::MenuGone => Some(seen.clone()),
         _ => None,
     });
-    let [Seen::Menu(context, _, plates), Seen::MenuGone] = menus.as_slice() else {
+    let [Seen::Menu(context, serial, plates, false), closing @ .., Seen::MenuGone] =
+        menus.as_slice()
+    else {
         panic!("one tree told, then gone: {seen:?}");
     };
+    // Told closing once its row is chosen, where its task's turn lasts.
+    let closes = Seen::Menu(*context, *serial, plates.clone(), true);
+    assert!(closing.iter().all(|told| *told == closes), "{seen:?}");
     assert_eq!(*context, 1);
     assert_eq!(plates, &[vec!["Calc", "Info", "Quit"]]);
     let at = |wanted: &Seen| seen.iter().position(|seen| seen == wanted);
@@ -2785,6 +3157,61 @@ fn windows_more_than_the_ring_holds_are_all_sent_while_their_task_waits() {
     }
 }
 
+/// [`WINDOWED`]'s window, its task then moving a point across it without a
+/// poll: inverted onto the screen, waited beside for two frames, and off.
+static POINT_MOVED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let windowed = WINDOWED.split(|&b| b == b'\r').take(6);
+    let moving = [
+        &b"70REPEAT:SYS \"Wimp_Poll\",1,B% TO R%:UNTIL R%=1"[..],
+        b"80SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE",
+        b"90GCOL 3,63:FOR X%=140 TO 200 STEP 20:PLOT 69,X%,150:WAIT:WAIT:PLOT 69,X%,150:NEXT",
+        b"100REPEAT:SYS \"Wimp_Poll\",1,B%:UNTIL FALSE",
+        b"RUN",
+        b"",
+    ];
+    windowed.chain(moving).collect::<Vec<_>>().join(&b'\r')
+});
+
+/// What a task draws straight on the screen is seen in its window as it draws
+/// it, though it calls nothing of the Wimp's meanwhile: a line pulled out
+/// under the pointer is.
+#[test]
+fn what_a_task_draws_without_polling_is_seen_as_it_moves() {
+    const GREY: u32 = 0x00DD_DDDD;
+    const ROW: u32 = 24;
+    let fronting = Fronting {
+        keys: &POINT_MOVED,
+        close_at: Some(100 * CENTISECOND_NS),
+        ..Fronting::default()
+    };
+    let served = served(&launch(b"BASIC"), fronting);
+    let mut places: Vec<Vec<usize>> = Vec::new();
+    for seen in &served.seen {
+        let Seen::WindowDamage(_, first, lines, pixels) = seen else {
+            continue;
+        };
+        if !(*first..first + lines).contains(&ROW) {
+            continue;
+        }
+        let width = pixels.len() / *lines as usize;
+        let row = &pixels[(ROW - first) as usize * width..][..width];
+        let inverted = row
+            .iter()
+            .enumerate()
+            .filter(|(_, &pixel)| pixel != GREY)
+            .map(|(x, _)| x)
+            .collect();
+        if places.last() != Some(&inverted) {
+            places.push(inverted);
+        }
+    }
+    assert_eq!(
+        places,
+        [vec![20], vec![30], vec![40], vec![50], vec![]],
+        "each place in turn, and the window as it was after"
+    );
+}
+
 /// A Wimp task, typed into BASIC and run, that starts a command which is no
 /// task and ends with the handle it was given plus the length of what the
 /// command set.
@@ -2830,6 +3257,45 @@ fn waits_for_message(name: &str, action: u32) -> Vec<u8> {
 RUN\r"
     )
     .into_bytes()
+}
+
+/// The colours the user chose for a launch are those its program finds the
+/// desktop in: here as `Log2BPP`, a Wimp task's screen's own.
+#[test]
+fn a_launch_s_chosen_colours_are_the_desktop_s_to_its_program() {
+    const READS: &[u8] = b"10SYS \"Wimp_Initialise\",310,&4B534154,\"Depth\",0\r\
+20SYS \"OS_ReadModeVariable\",-1,9 TO ,,X%:SYS \"OS_Exit\",0,&58454241,10+X%\r\
+RUN\r";
+    for (depth, log2_bpp) in [
+        (None, 5),
+        (Some(Depth::Bits4), 2),
+        (Some(Depth::Bits8), 3),
+        (Some(Depth::Bits32), 5),
+    ] {
+        let script = [
+            Command::Run,
+            Command::Launch {
+                serial: 0,
+                line: b"BASIC",
+                chosen: Choices {
+                    depth,
+                    ..Choices::NONE
+                },
+                boots: false,
+            },
+        ];
+        let fronting = Fronting {
+            keys: READS,
+            ..Fronting::default()
+        };
+        let Served { end, seen, .. } = served(&script, fronting);
+        assert_eq!(end, End::Closed);
+        assert!(
+            seen.contains(&Seen::Ended(1, format!("exit {}", 10 + log2_bpp))),
+            "{depth:?}: {:?}",
+            unrelayed(&seen)
+        );
+    }
 }
 
 /// `Message_ModeChange` and `Message_FontChanged`.
@@ -2991,4 +3457,168 @@ fn a_click_and_keys_reach_a_wimp_task_through_the_desktop_s_input() {
         seen.contains(&Seen::Ended(1, "exit 84".into())),
         "Select on the first icon, then abcXY: {events:?}"
     );
+}
+
+/// A desktop task's lines opening its window at the front: 200 by 100 pixels
+/// of work area a click is reported on.
+macro_rules! opens_a_window {
+    () => {
+        "20DIM B% 100,W% 100:W%!0=100:W%!4=100:W%!8=500:W%!12=300:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-200:W%!48=400:W%!52=0\r\
+40W%!56=&19:W%!60=3<<12:W%!64=1:W%!68=0:$(W%+72)=\"Input\":W%!84=0\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=100:B%!8=100:B%!12=500:B%!16=300:B%!20=0:B%!24=0:B%!28=-1:SYS \"Wimp_OpenWindow\",,B%\r"
+    };
+}
+
+/// A Wimp task that, given a click, reads the mouse, the keys held and then
+/// a key itself, as a program drawing with the mouse does, never polling:
+/// its exit code each it read right, a bit apiece.
+const READS_FOR_ITSELF: &str = concat!(
+    "10SYS \"Wimp_Initialise\",310,&4B534154,\"Reads\",0\r",
+    opens_a_window!(),
+    "60REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+70IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+80UNTIL R%=6\r\
+90REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=0:G%=-(X%=150 AND Y%=219)\r\
+100REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=1:G%=G%-2*(X%=160 AND Y%=219)-4*INKEY(-12)-8*INKEY(-1)\r\
+110REPEAT:MOUSE X%,Y%,Z%:UNTIL X%=170:G%=G%-16*(Z%=1)\r\
+120K%=GET:G%=G%-32*(K%=ASC\"q\")\r\
+130SYS \"OS_Exit\",0,&58454241,G%\r\
+RUN\r"
+);
+
+/// The desktop's input: the pointer `x` and 40 pixels into `window`'s
+/// visible area with `buttons` held.
+const fn pointed_at(window: u32, x: i32, buttons: u32) -> Command<'static> {
+    Command::Input {
+        context: DESKTOP,
+        event: InputEvent::Over {
+            window,
+            x,
+            y: 40,
+            buttons,
+        },
+    }
+}
+
+const fn typed_at_the_desktop(code: u32) -> Command<'static> {
+    Command::Input {
+        context: DESKTOP,
+        event: InputEvent::Typed { code },
+    }
+}
+
+/// What the user does while a desktop program runs its own loop is the
+/// program's to read, and a key wakes the one waiting for it, long after.
+#[test]
+fn a_desktop_program_reads_the_mouse_and_keyboard_itself() {
+    let use_it = |seen: &Seen| match *seen {
+        Seen::Window(_, window, ref title, _) if title == "Input" => vec![
+            Act::Send(pointed_at(window, 20, 0)),
+            Act::Send(pointed_at(window, 20, 4)),
+            Act::Send(pointed_at(window, 25, 0)),
+            Act::Send(Command::Input {
+                context: DESKTOP,
+                event: InputEvent::Transition {
+                    key: 0x4C,
+                    down: true,
+                },
+            }),
+            Act::Send(pointed_at(window, 30, 1)),
+            Act::After(100 * MILLISECOND, pointed_at(window, 35, 1)),
+            Act::After(300 * MILLISECOND, typed_at_the_desktop(u32::from(b'q'))),
+        ],
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: READS_FOR_ITSELF.as_bytes(),
+        react: use_it,
+        passing: SLOW,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 63".into())),
+        "the release, the press, its key, Shift, the move and the key: {events:?}"
+    );
+}
+
+/// A Wimp task that ends while it draws its window, long after the window
+/// was shown.
+const ENDS_DRAWING: &str = concat!(
+    "10SYS \"Wimp_Initialise\",310,&4B534154,\"Ends\",0:ON ERROR SYS \"OS_Exit\",0,&58454241,9\r",
+    opens_a_window!(),
+    "60REPEAT:SYS \"Wimp_Poll\",1,B% TO R%:UNTIL R%=1\r\
+70SYS \"Wimp_RedrawWindow\",,B% TO M%:K%=GET:SYS \"OS_Exit\",0,&58454241,K%\r\
+RUN\r"
+);
+
+/// A program that ends in its redraw loop, as one given an error there does,
+/// takes its window with it: an end told before its windows went is no
+/// session's.
+#[test]
+fn a_task_that_ends_while_it_draws_its_window_takes_the_window_with_it() {
+    let end_it = |seen: &Seen| match *seen {
+        Seen::Window(_, _, ref title, _) if title == "Input" => {
+            vec![Act::Send(typed_at_the_desktop(7))]
+        }
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: ENDS_DRAWING.as_bytes(),
+        react: end_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+    assert!(
+        seen.contains(&Seen::Ended(1, "exit 7".into())),
+        "{events:?}"
+    );
+}
+
+/// A BASIC program that asks the processor which profile it runs on, as
+/// Acorn's documented test does, and exits with its bits: a task, whose
+/// command window waits for no key.
+const PROFILED: &[u8] =
+    b"10SYS \"Wimp_Initialise\",310,&4B534154,\"Bits\",0:DIM C% 32:P%=C%:[OPT 2\r\
+20TEQ R0,R0:TEQ PC,PC:MOVEQ R0,#32:MOVNE R0,#26:MOV PC,R14\r\
+30]:SYS \"OS_Exit\",0,&58454241,USR(C%)\r\
+RUN\r";
+
+/// BASIC's programs were written for either, and say neither: 26-bit code
+/// is what the old ones call, unless the user asks for 32-bit.
+#[test]
+fn basic_runs_its_programs_26_bit_in_the_shared_session_unless_told_not_to() {
+    for (platform, profile, exits) in [
+        (Platform::Shared, None, "exit 26"),
+        (Platform::Shared, Some(Bits::Bit32), "exit 32"),
+        (Platform::Shared, Some(Bits::Bit26), "exit 26"),
+        (Platform::Bits32, None, "exit 32"),
+    ] {
+        let script = [
+            Command::Run,
+            Command::Launch {
+                serial: 0,
+                line: b"BASIC",
+                chosen: on(profile),
+                boots: false,
+            },
+        ];
+        let fronting = Fronting {
+            keys: PROFILED,
+            platform,
+            ..Fronting::default()
+        };
+        let Served { end, seen, .. } = served(&script, fronting);
+        assert_eq!(end, End::Closed);
+        let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+        assert!(
+            seen.contains(&Seen::Ended(1, exits.into())),
+            "{platform:?}, {profile:?}: {events:?}"
+        );
+    }
 }

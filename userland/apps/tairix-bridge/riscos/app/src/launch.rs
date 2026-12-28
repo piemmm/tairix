@@ -3,10 +3,10 @@
 //! runs — an application after its own `!Boot`, by its `!Run`, or a document
 //! after its claimant's `!Boot`, by what that set. Each `!Boot` is waited
 //! for, so what it sets is set before the next line reads it, runs once per
-//! session ([`crate::launches`]), and runs on what its programs declare;
-//! what the launch runs, on the profile the user chose. A machine boots
-//! nothing: it runs its one program on its own profile, a document by its
-//! claimant's `!Run`. An isolated session is handed the documents folder's
+//! session ([`crate::launches`]), and runs as its programs have it; what the
+//! launch runs, as the user chose. A machine boots nothing: it runs its one
+//! program as the machine does, a document by its claimant's `!Run`. An
+//! isolated session is handed the documents folder's
 //! boot resources besides, in the order HostFS lists them.
 
 use alloc::format;
@@ -14,11 +14,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::fs::{RISCOS_BOOT_FILE, RISCOS_RUN_FILE};
-use tairix_abi::window_ipc::RiscOsProfile;
+use tairix_abi::window_ipc::{RiscOsChoices, RiscOsColours, RiscOsProfile};
 use tairix_fsmeta::preset::acorn;
 use tairix_riscos_filing::boot::RUN;
+use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::Bits;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_session::protocol::Platform;
 
 /// An application folder as its session holds it.
@@ -47,28 +49,27 @@ pub enum Runs<'a> {
 }
 
 /// One line a launch runs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Line {
     /// The command line.
     pub text: Vec<u8>,
     /// The disc whose `!Boot` it runs, which the lines after it wait for;
     /// none for what the launch runs.
     pub boots: Option<Vec<u8>>,
-    /// The profile its programs run on whatever they declare, none for each
-    /// its own.
-    pub profile: Option<Bits>,
+    /// What the user chose for its programs.
+    pub chosen: Choices,
 }
 
 /// The lines a launch runs: the `!Boot` of each of `booted`, then what
-/// `runs` on `profile`, after its own `!Boot` or its claimant's. A `machine`
-/// runs only that last line, a document by its claimant's `!Run`. `None`
-/// where there was no memory for them.
+/// `runs` as was `chosen` for it, after its own `!Boot` or its claimant's. A
+/// `machine` runs only that last line, a document by its claimant's `!Run`.
+/// `None` where there was no memory for them.
 #[must_use]
 pub fn lines(
     booted: &[Rooted],
     runs: Runs<'_>,
     machine: bool,
-    profile: Option<Bits>,
+    chosen: Choices,
 ) -> Option<Vec<Line>> {
     let mut lines = Vec::new();
     if !tairix_util::fallible::reserve(&mut lines, booted.len() + 2) {
@@ -79,7 +80,7 @@ pub fn lines(
             lines.push(Line {
                 text: run_in(rooted, RISCOS_BOOT_FILE, b"")?,
                 boots: Some(tairix_util::fallible::copied(&rooted.disc)?),
-                profile: None,
+                chosen: Choices::NONE,
             });
         }
         Some(())
@@ -106,7 +107,7 @@ pub fn lines(
     lines.push(Line {
         text: last,
         boots: None,
-        profile: profile.filter(|_| !machine),
+        chosen: if machine { Choices::NONE } else { chosen },
     });
     Some(lines)
 }
@@ -129,14 +130,22 @@ fn run_in(rooted: &Rooted, file: &str, parameters: &[u8]) -> Option<Vec<u8>> {
     ])
 }
 
-/// The profile the user's choice `profile` runs a program on: none for what
-/// each program declares.
+/// What the user's `choices` come to for the programs of a session outside
+/// machine mode: none of what each has of its own.
 #[must_use]
-pub const fn profile_of(profile: RiscOsProfile) -> Option<Bits> {
-    match profile {
-        RiscOsProfile::Declared => None,
-        RiscOsProfile::Bits26 => Some(Bits::Bit26),
-        RiscOsProfile::Bits32 => Some(Bits::Bit32),
+pub const fn chosen(choices: RiscOsChoices) -> Choices {
+    Choices {
+        profile: match choices.profile {
+            RiscOsProfile::Declared => None,
+            RiscOsProfile::Bits26 => Some(Bits::Bit26),
+            RiscOsProfile::Bits32 => Some(Bits::Bit32),
+        },
+        depth: match choices.colours {
+            RiscOsColours::Automatic => None,
+            RiscOsColours::Sixteen => Some(Depth::Bits4),
+            RiscOsColours::TwoHundredAndFiftySix => Some(Depth::Bits8),
+            RiscOsColours::Millions => Some(Depth::Bits32),
+        },
     }
 }
 
@@ -222,12 +231,16 @@ mod tests {
         lines.iter().map(|line| line.text.as_slice()).collect()
     }
 
+    const CHOSEN: Choices = Choices {
+        profile: Some(Bits::Bit32),
+        depth: Some(Depth::Bits8),
+    };
+
     #[test]
-    fn each_boot_is_waited_for_before_the_application_runs_on_its_chosen_profile() {
+    fn each_boot_is_waited_for_before_the_application_runs_as_was_chosen() {
         let fonts = rooted(b"!Fonts", true);
         let edit = rooted(b"!Edit", true);
-        let lines =
-            lines(&[fonts], Runs::Application(&edit), false, Some(Bits::Bit32)).expect("room");
+        let lines = lines(&[fonts], Runs::Application(&edit), false, CHOSEN).expect("room");
         assert_eq!(
             texts(&lines),
             [
@@ -239,21 +252,22 @@ mod tests {
         assert_eq!(
             lines
                 .iter()
-                .map(|line| (line.boots.as_deref(), line.profile))
+                .map(|line| (line.boots.as_deref(), line.chosen))
                 .collect::<Vec<_>>(),
             [
-                (Some(&b"!Fonts"[..]), None),
-                (Some(&b"!Edit"[..]), None),
-                (None, Some(Bits::Bit32))
+                (Some(&b"!Fonts"[..]), Choices::NONE),
+                (Some(&b"!Edit"[..]), Choices::NONE),
+                (None, CHOSEN)
             ],
-            "each !Boot names its disc, and runs on what its programs declare"
+            "each !Boot names its disc, and runs as its programs have it"
         );
     }
 
     #[test]
     fn a_folder_with_no_boot_runs_its_run_alone() {
         let silent = rooted(b"!Zarch", false);
-        let lines = lines(&[], Runs::Application(&silent), false, None).expect("room");
+        let silent = Runs::Application(&silent);
+        let lines = lines(&[], silent, false, Choices::NONE).expect("room");
         assert_eq!(texts(&lines), [&b"Run HostFS::!Zarch.$.!Zarch.!Run"[..]]);
     }
 
@@ -269,13 +283,7 @@ mod tests {
             name: letter,
             claimant: Some(&edit),
         };
-        let booted = lines(
-            core::slice::from_ref(&fonts),
-            claimed,
-            false,
-            Some(Bits::Bit26),
-        )
-        .expect("room");
+        let booted = lines(core::slice::from_ref(&fonts), claimed, false, CHOSEN).expect("room");
         assert_eq!(
             texts(&booted),
             [
@@ -284,26 +292,22 @@ mod tests {
                 b"Run HostFS::Transfer.$.1.Letter",
             ]
         );
+        assert_eq!(booted[2].chosen, CHOSEN, "for its claimant");
         assert_eq!(
-            booted[2].profile,
-            Some(Bits::Bit26),
-            "its claimant's profile"
-        );
-        assert_eq!(
-            lines(&[fonts], claimed, true, Some(Bits::Bit26)).expect("room"),
+            lines(&[fonts], claimed, true, CHOSEN).expect("room"),
             [Line {
                 text: b"Run HostFS::!Edit.$.!Edit.!Run HostFS::Transfer.$.1.Letter".to_vec(),
                 boots: None,
-                profile: None,
+                chosen: Choices::NONE,
             }],
-            "a machine boots nothing, and runs on its own profile"
+            "a machine boots nothing, and runs its program as it does any"
         );
         let unclaimed = Runs::File {
             name: letter,
             claimant: None,
         };
         assert_eq!(
-            texts(&lines(&[], unclaimed, true, None).expect("room")),
+            texts(&lines(&[], unclaimed, true, Choices::NONE).expect("room")),
             [&b"Run HostFS::Transfer.$.1.Letter"[..]]
         );
     }
@@ -326,15 +330,32 @@ mod tests {
                 "{isolated} {profile:?}"
             );
         }
-        assert_eq!(
-            [
-                RiscOsProfile::Declared,
-                RiscOsProfile::Bits26,
-                RiscOsProfile::Bits32
-            ]
-            .map(profile_of),
-            [None, Some(Bits::Bit26), Some(Bits::Bit32)]
-        );
+    }
+
+    #[test]
+    fn what_the_user_chose_is_what_the_programs_are_told() {
+        assert_eq!(chosen(RiscOsChoices::default()), Choices::NONE);
+        for (profile, bits) in [
+            (RiscOsProfile::Bits26, Bits::Bit26),
+            (RiscOsProfile::Bits32, Bits::Bit32),
+        ] {
+            for (colours, depth) in [
+                (RiscOsColours::Sixteen, Depth::Bits4),
+                (RiscOsColours::TwoHundredAndFiftySix, Depth::Bits8),
+                (RiscOsColours::Millions, Depth::Bits32),
+            ] {
+                let choices = RiscOsChoices {
+                    profile,
+                    colours,
+                    ..RiscOsChoices::default()
+                };
+                let told = Choices {
+                    profile: Some(bits),
+                    depth: Some(depth),
+                };
+                assert_eq!(chosen(choices), told);
+            }
+        }
     }
 
     /// `_` falls after the letters through `FileCore`'s upper case, where a

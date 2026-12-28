@@ -30,7 +30,8 @@ The library is host-tested:
   the documents folder, given to one shared session at a time.
 - `screen` — a context's screen as its window shows it, the cursor and the
   pointer drawn over the guest's lines.
-- `input` — the keys, the buttons and the pointer a screen gives its guest.
+- `input` — the keys, the buttons and the pointer a screen gives its guest, and
+  the keys held at the desktop's windows.
 - `bar` — a screen window's bar and its menu.
 - `debugger` — a session's debugger window.
 - `tasks` — a session's status window, the Task Manager's view of it, and how a

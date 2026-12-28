@@ -56,7 +56,7 @@ impl Lift {
         Self {
             drawn: level,
             target: level,
-            fade: Fade::start(0, 0, level, level),
+            fade: Fade::at(level),
         }
     }
 

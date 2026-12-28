@@ -686,6 +686,55 @@ fn leaving_every_slot_maps_no_application_space_until_one_is_switched_to() {
     memory.destroy_slot(slot).unwrap();
 }
 
+/// The kernel's own code runs with no slot current as a session starts and
+/// between contexts, and takes exceptions then: a 26-bit kernel's processor
+/// reads its vectors at zero, which are the zero page's.
+#[test]
+fn the_low_pages_are_the_kernel_s_own_while_no_slot_is_current() {
+    let mut memory = shared();
+    let in_none = |memory: &mut Memory| {
+        memory
+            .bus()
+            .write(HIGH_ZERO_PAGE + 0x18, Width::Word, 0xE59F_F3F8, true)
+            .unwrap();
+        assert_eq!(read(memory, 0x18, true), Ok(0xE59F_F3F8), "the vectors");
+        assert!(memory.bus().fetch(0x18, true).is_ok(), "to be run");
+        memory
+            .bus()
+            .write(0x4000, Width::Word, 0x1234, true)
+            .unwrap();
+        assert_eq!(read(memory, 0x4000, true), Ok(0x1234), "ScratchSpace");
+        assert_eq!(read(memory, APPLICATION, true), Err(Abort::Translation));
+    };
+    in_none(&mut memory);
+    let slot = memory.create_slot(Bits::Bit32).unwrap();
+    memory.switch_slot(slot).unwrap();
+    memory.leave_slot().unwrap();
+    in_none(&mut memory);
+}
+
+#[test]
+fn a_32bit_kernel_s_code_sees_the_compatibility_page_as_its_tasks_do_with_no_slot_current() {
+    let mut memory = Memory::new(&RISC_OS_5, Ceiling::derive(256 * MIB)).unwrap();
+    memory.mirror_vectors(&[0xE59F_F3F8; 8]);
+    assert_eq!(read(&mut memory, 0, false), Ok(0xE59F_F3F8));
+    assert_eq!(
+        memory.bus().write(0, Width::Word, 0, true),
+        Err(Abort::Permission)
+    );
+    memory.set_compatibility_page(false).unwrap();
+    assert_eq!(read(&mut memory, 0, false), Err(Abort::Translation));
+    memory.set_compatibility_page(true).unwrap();
+    assert_eq!(read(&mut memory, 0, false), Ok(0xE59F_F3F8));
+
+    let mut shared = shared();
+    shared.set_compatibility_page(false).unwrap();
+    assert!(
+        read(&mut shared, 0, true).is_ok(),
+        "a 26-bit kernel's zero page is none of it"
+    );
+}
+
 /// A device that answers nothing it is asked.
 struct Inert;
 

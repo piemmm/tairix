@@ -178,7 +178,12 @@ the match.
 `sysinfo hardware` pages the tree in whole through the shared
 `tairix_procinfo::hwtree::fetch_tree` walk (the same fetch `lspci` and
 `lsusb` render from, `AGENTS.md` §2.2) and summarises it as a node
-count; the per-device inventory renderings are those tools' job.
+count; the per-device inventory renderings are those tools' job. Beneath it,
+one row per graphics device states its mode, how busy it has been, its clock
+against the most it runs at, its memory and its compositor's layers, and one
+row per GPU served how busy it has been, its clock and its memory path's, the
+memory its clients hold, and their contexts. A figure a driver does not know is
+a dash, never a nought.
 
 ### Advisory output (`stdinfo`, fd 3)
 

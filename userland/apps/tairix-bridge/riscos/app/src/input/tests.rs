@@ -348,3 +348,124 @@ fn the_pointer_over_a_wimp_window_carries_its_buttons_and_its_going_lets_them_go
     );
     assert_eq!(held.buttons(), 0, "let go, not released over it");
 }
+
+/// What `held` says of `event` of a window of the desktop's: each key it
+/// has pressed or let go.
+fn followed(held: &mut Held, event: WindowEvent) -> Vec<(u32, bool)> {
+    let mut told = Vec::new();
+    held.follow(&event, &mut |event| match event {
+        InputEvent::Transition { key, down } => told.push((key, down)),
+        other => panic!("no key of its: {other:?}"),
+    });
+    told
+}
+
+fn key_event(physical: PhysicalKey, press: bool, held: u16) -> WindowEvent {
+    let modifiers = Modifiers::from_bits(held).unwrap();
+    let key = if press {
+        KeyInput::Pressed {
+            key: None,
+            modifiers,
+            physical,
+        }
+    } else {
+        KeyInput::Released {
+            key: None,
+            modifiers,
+            physical,
+        }
+    };
+    WindowEvent::Key { window_id: 1, key }
+}
+
+fn pointer_event(held: u16) -> WindowEvent {
+    WindowEvent::Pointer {
+        window_id: 1,
+        x: 0,
+        y: 0,
+        action: PointerAction::Moved,
+        modifiers: Modifiers::from_bits(held).unwrap(),
+        at_ns: 0,
+    }
+}
+
+#[test]
+fn the_desktop_s_keys_held_are_told_as_each_goes_down_and_comes_up() {
+    let mut held = Held::default();
+    let number = |key| low_level(key).unwrap();
+    let (right, a) = (PhysicalKey::RIGHT_SHIFT, PhysicalKey::A);
+    assert_eq!(
+        followed(&mut held, key_event(right, true, MOD_SHIFT)),
+        [(number(right), true)],
+        "the Shift it is, and no other"
+    );
+    assert_eq!(
+        followed(&mut held, key_event(a, true, MOD_SHIFT)),
+        [(number(a), true)]
+    );
+    assert_eq!(
+        followed(&mut held, key_event(a, true, MOD_SHIFT)),
+        [],
+        "a repeat"
+    );
+    assert_eq!(
+        followed(&mut held, key_event(right, false, 0)),
+        [(number(right), false)]
+    );
+    assert_eq!(
+        followed(&mut held, key_event(a, false, 0)),
+        [(number(a), false)]
+    );
+}
+
+/// A window without the keyboard is told no key, only the modifiers the
+/// pointer came with.
+#[test]
+fn the_pointer_tells_the_modifiers_it_came_with() {
+    let mut held = Held::default();
+    let number = |key| low_level(key).unwrap();
+    let [shift, ctrl, alt] = [
+        PhysicalKey::LEFT_SHIFT,
+        PhysicalKey::LEFT_CTRL,
+        PhysicalKey::LEFT_ALT,
+    ]
+    .map(number);
+    assert_eq!(followed(&mut held, pointer_event(0)), []);
+    assert_eq!(
+        followed(&mut held, pointer_event(MOD_SHIFT | MOD_ALT)),
+        [(shift, true), (alt, true)]
+    );
+    assert_eq!(followed(&mut held, pointer_event(MOD_SHIFT | MOD_ALT)), []);
+    assert_eq!(
+        followed(&mut held, pointer_event(MOD_CTRL)),
+        [(shift, false), (ctrl, true), (alt, false)]
+    );
+}
+
+#[test]
+fn a_modifier_let_go_unseen_lets_go_of_every_key_that_is_it() {
+    let mut held = Held::default();
+    for key in [PhysicalKey::LEFT_CTRL, PhysicalKey::RIGHT_CTRL] {
+        followed(&mut held, key_event(key, true, MOD_CTRL));
+    }
+    let released = followed(&mut held, pointer_event(0));
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert!(released.iter().all(|&(_, down)| !down));
+}
+
+#[test]
+fn the_keyboard_leaving_lets_go_of_the_desktop_s_keys() {
+    let mut held = Held::default();
+    let focus = |focused| WindowEvent::Focus {
+        window_id: 1,
+        focused,
+    };
+    followed(&mut held, key_event(PhysicalKey::A, true, 0));
+    held.button(ButtonOrder::Roles, PointerButtonCode::Primary, true);
+    assert_eq!(followed(&mut held, focus(true)), []);
+    assert_eq!(
+        followed(&mut held, focus(false)),
+        [(low_level(PhysicalKey::A).unwrap(), false)]
+    );
+    assert_ne!(held.buttons(), 0, "a button is the pointer's");
+}

@@ -13,14 +13,22 @@ use tairix_riscos_arm::psr::{self, Mode};
 use tairix_riscos_arm::reg::Reg;
 
 use super::{Ending, Os, Outcome, Pulse, Regs};
+use crate::clock::Moment;
 use crate::host::Routine;
 use crate::memory::Bits;
 
-/// The work, in instructions, between words with the host.
+/// The most work, in instructions, between words with the host.
 pub(crate) const SLICE: u64 = 1 << 20;
+/// The work between askings whether the host wants a word sooner: long
+/// enough that the asking costs nothing to speak of, short enough that a slow
+/// machine is heard within a millisecond or so.
+pub(super) const ASKED: u64 = 1 << 12;
 /// What a step of a SWI's own loop weighs toward the host's word: a slice
 /// is some sixty-five thousand steps.
 const STEP: u64 = 16;
+/// What performing a SWI weighs toward asking the host: its work is not the
+/// processor's, so nothing else counts it.
+pub(super) const SWI_WORK: u64 = 256;
 
 /// The most calls in progress at once: guest code's, and built-in routines'
 /// the host's own Rust called. A call past it is refused as the supervisor
@@ -133,14 +141,14 @@ pub enum Wait {
     /// `OS_ReadLine` or a timed `INKEY`. The SWI is performed again when one
     /// comes.
     Input {
-        /// When it stops waiting regardless, in monotonic centiseconds.
-        until: Option<u64>,
+        /// When it stops waiting regardless.
+        until: Option<Moment>,
     },
     /// The clock reaching `until` and nothing else: it waits in a SWI such
     /// as `OS_Byte` 19, which is performed again then.
     Clock {
-        /// When, in monotonic centiseconds.
-        until: u64,
+        /// When.
+        until: Moment,
     },
     /// The reply to a relay it left pending, which
     /// [`Os::relay_answered`](crate::os::Os::relay_answered) gives it: the
@@ -150,8 +158,8 @@ pub enum Wait {
     /// reaching `until`: it waits in a SWI such as `Wimp_Poll`, which is
     /// performed again then.
     Wake {
-        /// When it stops waiting regardless, in monotonic centiseconds.
-        until: Option<u64>,
+        /// When it stops waiting regardless.
+        until: Option<Moment>,
     },
 }
 
@@ -251,6 +259,18 @@ impl Os<'_> {
         self.world.desktop.screen = screen;
     }
 
+    /// The Wimp's colours as the screen shows them, each `&BBGGRR00`: the
+    /// palette of a desktop of sixteen colours. None while no Wimp is live.
+    #[must_use]
+    pub const fn desktop_colours(&self) -> Option<[u32; crate::desktop::WIMP_COLOURS]> {
+        self.world.desktop.colours
+    }
+
+    /// The Wimp's colours made `colours`, for the desktops shown from now on.
+    pub fn set_desktop_colours(&mut self, colours: Option<[u32; crate::desktop::WIMP_COLOURS]>) {
+        self.world.desktop.colours = colours;
+    }
+
     /// The current context's screen made the desktop's:
     /// [`crate::output::VduDrivers::desktop`].
     ///
@@ -258,9 +278,9 @@ impl Os<'_> {
     ///
     /// What the mode change gives.
     pub fn show_desktop(&mut self) -> Result<(), super::Fail> {
-        let screen = self.world.desktop.screen;
+        let (screen, depth) = (self.world.desktop.screen, self.desktop_depth());
         match self.world.vdu {
-            Some(vdu) => (vdu.desktop)(self, screen),
+            Some(vdu) => (vdu.desktop)(self, screen, depth),
             None => Ok(()),
         }
     }
@@ -558,11 +578,11 @@ impl Os<'_> {
             if let Some(left) = budget.as_deref_mut() {
                 *left = left.saturating_sub(core::mem::take(&mut self.world.charged));
             }
-            let slice = budget.as_deref().map_or(SLICE, |&left| left.min(SLICE));
-            if slice == 0 {
+            let slice = budget.as_deref().map_or(ASKED, |&left| left.min(ASKED));
+            if slice == 0 || (budget.is_some() && core::mem::take(&mut self.world.pace.turn_over)) {
                 return Ok(None);
             }
-            let room = SLICE - self.world.since_word;
+            let room = SLICE - self.world.pace.since_word;
             self.sync_chips();
             let run = self
                 .world
@@ -575,11 +595,7 @@ impl Os<'_> {
             }
             // Counted across every call, so neither a run of SWIs nor a
             // loop of short calls keeps the host from its word.
-            self.world.since_word += run.executed.max(1);
-            if self.world.since_word >= SLICE {
-                self.world.since_word = 0;
-                self.between_slices()?;
-            }
+            self.worked(run.executed.max(1))?;
             match run.stop {
                 Stop::Budget => {}
                 Stop::Swi { number } => self.swi(number)?,
@@ -589,6 +605,9 @@ impl Os<'_> {
                     }
                 }
                 Stop::WaitForInterrupt | Stop::WaitForEvent => self.idle()?,
+                Stop::Unmodelled(_) if self.chips_ask() => {}
+                Stop::Unmodelled(Unmodelled::Access { address, .. })
+                    if self.reach_screen(address) => {}
                 Stop::Unmodelled(unmodelled) => return Err(Unwind::Unmodelled(unmodelled)),
                 Stop::FloatingPoint { exception } => self.floating_point(exception)?,
                 Stop::Halted(halt) => self.halted(halt)?,
@@ -607,22 +626,40 @@ impl Os<'_> {
     pub fn yield_point(&mut self) -> Result<(), Unwind> {
         self.world.charged = self.world.charged.saturating_add(STEP);
         self.world.contexts.charge(STEP);
-        self.world.since_word += STEP;
-        if self.world.since_word < SLICE {
+        self.worked(STEP)
+    }
+
+    /// `work` more done, the host given its word where that ends the slice,
+    /// or where it is asked and wants one.
+    fn worked(&mut self, work: u64) -> Result<(), Unwind> {
+        self.world.pace.since_word += work;
+        self.world.pace.since_asked += work;
+        let asking = self.world.pace.since_asked >= ASKED;
+        if asking {
+            self.world.pace.since_asked = 0;
+        }
+        if self.world.pace.since_word < SLICE && !(asking && self.world.host.wants_word()) {
             return Ok(());
         }
-        self.world.since_word = 0;
+        self.world.pace.since_word = 0;
         self.between_slices()
     }
 
-    /// Between slices: the clock's due work, and the host's word on
-    /// carrying on.
+    /// A SWI performed: its work counted toward asking the host.
+    pub(crate) const fn performed_swi(&mut self) {
+        self.world.pace.since_asked += SWI_WORK;
+    }
+
+    /// Between slices: the host's word on carrying on, then the clock's due
+    /// work, what the host has just taken in counted in it.
     fn between_slices(&mut self) -> Result<(), Unwind> {
-        self.tick();
         match self.world.host.pulse() {
-            Pulse::Continue => Ok(()),
-            Pulse::Stop => Err(Unwind::Stopped),
+            Pulse::Continue => {}
+            Pulse::Turn => self.world.pace.turn_over = true,
+            Pulse::Stop => return Err(Unwind::Stopped),
         }
+        self.tick();
+        Ok(())
     }
 
     /// The processor waits for an interrupt with none pending: the host
@@ -632,7 +669,7 @@ impl Os<'_> {
         let until = self.next_deadline();
         self.show();
         match self.world.host.wait(until, Ending::Clock) {
-            Pulse::Continue => {
+            Pulse::Continue | Pulse::Turn => {
                 self.world.processor.set_irq(true);
                 Ok(())
             }
@@ -688,8 +725,10 @@ impl Os<'_> {
     }
 
     fn run_program(&mut self, budget: u64) -> Outcome {
-        // Host work done between runs is not this run's.
+        // Host work done between runs is not this run's, nor is a turn the
+        // host ended since.
         self.world.charged = 0;
+        self.world.pace.turn_over = false;
         self.tick_entering();
         if self.world.transfer.is_some() {
             if let Err(outcome) = self.load_transfer() {

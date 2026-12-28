@@ -907,6 +907,7 @@ impl NodeEndpointBlock {
         crate::driver::thermal::THERMAL_SENSOR_ENDPOINTS,
         crate::driver::gpio::GPIO_HEADER_ENDPOINTS,
         crate::gpu::GPU_CHANNEL_ENDPOINTS,
+        crate::gpu::GPU_STATS_ENDPOINTS,
         crate::driver::wlan_channel::WLAN_CHANNEL_ENDPOINTS,
         crate::driver::sdio::SDIO_CARD_ENDPOINTS,
     ];
@@ -919,6 +920,7 @@ impl NodeEndpointBlock {
         crate::driver::thermal::THERMAL_SENSOR_ENDPOINTS,
         crate::driver::gpio::GPIO_HEADER_ENDPOINTS,
         crate::gpu::GPU_CHANNEL_ENDPOINTS,
+        crate::gpu::GPU_STATS_ENDPOINTS,
         crate::driver::wlan_channel::WLAN_CHANNEL_ENDPOINTS,
         crate::driver::sdio::SDIO_CARD_ENDPOINTS,
     ];

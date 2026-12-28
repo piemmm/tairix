@@ -29,6 +29,7 @@ pub(crate) use call::SLICE;
 pub use call::{Ended, Entry, Returned, Target, Transfer, Unwind, Wait};
 pub(crate) use processor::{Parked, Processor, PROFILES};
 
+use crate::clock::Moment;
 use crate::memory::layout::Layout;
 use crate::memory::policy::Ceiling;
 use crate::memory::{Bits, Memory, MemoryError};
@@ -95,6 +96,9 @@ pub const fn len32(len: usize) -> u32 {
 pub enum Pulse {
     /// Carry on.
     Continue,
+    /// Carry on to where the run can end, and end it there: another context
+    /// is to have its turn.
+    Turn,
     /// Stop the run: the context is to be stopped.
     Stop,
 }
@@ -115,15 +119,13 @@ pub const MILLENNIUM: u64 = 36_524 * crate::clock::CENTISECONDS_PER_DAY;
 /// 00:00:00 UTC on 1 January 1970, Unix time's start, as
 /// [`Host::real_time`] reads it.
 pub const UNIX_EPOCH: u64 = RISC_OS_EPOCH_TO_UNIX_SECS.unsigned_abs() * 100;
-/// Nanoseconds in a centisecond, the unit RISC OS keeps time in.
-pub const CENTISECOND_NS: u64 = 10_000_000;
 
 /// What the kernel asks of the session hosting it. The kernel is a pure
 /// function of the bytes it is given, its input and these readings, so a
 /// session replays exactly.
 pub trait Host {
-    /// The guest's monotonic clock: centiseconds since the session began.
-    fn monotonic(&mut self) -> u64;
+    /// The session's clock, which only moves on.
+    fn monotonic(&mut self) -> Moment;
 
     /// The host's real time: centiseconds since 00:00:00 on 1 January 1900,
     /// UTC, the base of RISC OS's five-byte time.
@@ -132,11 +134,19 @@ pub trait Host {
     /// Said between slices of a run that goes on; [`Pulse::Stop`] ends it.
     fn pulse(&mut self) -> Pulse;
 
-    /// The guest has nothing to do before the monotonic clock reaches
+    /// Whether the slice is to end now rather than once its work is done:
+    /// asked often, so a host whose clock tells how long the work took is
+    /// heard on time however slow it is. One that does not say is heard once
+    /// a slice.
+    fn wants_word(&mut self) -> bool {
+        false
+    }
+
+    /// The guest has nothing to do before the session's clock reaches
     /// `until`, or ever if none: the host waits until then or until it has
     /// something for the guest. `ending` says whether time alone can end
     /// the guest's wait. [`Pulse::Stop`] ends the run.
-    fn wait(&mut self, until: Option<u64>, ending: Ending) -> Pulse;
+    fn wait(&mut self, until: Option<Moment>, ending: Ending) -> Pulse;
 
     /// The next input event the host holds for the guest, if any.
     fn input(&mut self) -> Option<crate::input::InputEvent>;
@@ -386,6 +396,19 @@ pub(crate) const SCRATCH: usize = 256;
 const KERNEL_MESSAGES: crate::msgtrans::OwnFile =
     crate::msgtrans::OwnFile::named(b"Resources:$.Resources.Kernel.Messages\0");
 
+/// How the run stands with the host: when it is due its word, and whether it
+/// has ended the turn.
+#[derive(Default)]
+pub(crate) struct Pace {
+    /// The processor's work since the host last had its word.
+    pub(crate) since_word: u64,
+    /// The work, a SWI's own counted, since it was last asked whether it
+    /// wants one.
+    pub(crate) since_asked: u64,
+    /// The host has said the context's turn is over.
+    pub(crate) turn_over: bool,
+}
+
 /// Everything the kernel holds but the address space: the processors and
 /// the kernel's own state. Kept apart from [`Memory`] so the address space
 /// can hand itself to the code a change of it calls.
@@ -460,8 +483,7 @@ pub struct World {
     /// Whether guest code has run during the outermost SWI, which may then
     /// not be performed again from its start.
     pub(crate) guest_called: bool,
-    /// The processor's work since the host last had its word.
-    pub(crate) since_word: u64,
+    pub(crate) pace: Pace,
     /// Host work not yet taken from the outermost run's instructions.
     pub(crate) charged: u64,
     pub(crate) vdu: Option<crate::output::VduDrivers>,
@@ -621,7 +643,7 @@ impl Kernel {
             continuation: None,
             resume: None,
             guest_called: false,
-            since_word: 0,
+            pace: Pace::default(),
             charged: 0,
             vdu: config.vdu,
             serial_out: 0,
@@ -642,7 +664,7 @@ impl Kernel {
             keyboard: crate::keyboard::Keyboard::new(),
             uk: crate::territory::uk::State::new(),
             zone: config.zone,
-            desktop: crate::desktop::Desktop::new(config.desktop_font, config.desktop_screen),
+            desktop: crate::desktop::Desktop::new(config.desktop_font, config.desktop_screen)?,
             pressure: config.pressure,
             log: config.log,
             cache_key: config.cache_key,

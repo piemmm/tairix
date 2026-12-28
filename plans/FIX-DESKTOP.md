@@ -37,6 +37,7 @@
 | DESK-31 | Draw repaints what an input changes: a drag's marks, what follows an edit, where a tile lands | done |
 | DESK-32 | A window nobody can see draws nothing: the session tells each served window when the desktop is covered and uncovered, and the Switchboard, Widgets, Files and Patience pause | done |
 | DESK-33 | The applications that still draw on a timer while not on show — PCEmulator, Terminal's animated effects, View's animations, Network Map's animation, Music and Sapper's clock — present nothing until shown | planned |
+| DESK-34 | The Switchboard samples the system and reports to the session on a worker, never on the loop that draws its window | done |
 
 Binding under `AGENTS.md`. This plan removes the desktop freeze that
 occurs while an application is loaded and started, fixes it as a
@@ -1460,6 +1461,25 @@ Each stage is independently reviewable and must leave the whole-project
 - Tests: the covering rules over on-screen, unpresented, minimised and
   opened-while-covered windows; the event's wire form; the hold-back fold;
   the Switchboard's panel and service gates.
+
+### DESK-34 — The Switchboard's loop waits on no service
+
+- **What stalled.** Every sample made its queries of the System Information
+  service — which asks the network stack, the sound service and the display and
+  GPU drivers in turn — on the loop that draws the window, and then waited for
+  the desktop to take the tray's summary. A click or a scroll that came
+  meanwhile waited for all of it.
+- **The errands** (`userland/gui/switchboard/src/errand.rs`): one reading, and
+  one report of each kind, handed to one `tairix_rt::work::Worker` over a
+  `JobQueue` holding that many. The worker keeps the `Sampler`; the loop keeps
+  what is drawn. `Service::wanted` names the reading now due and nothing while
+  one is out, so a slow service is asked once; `Service::read` adopts it and
+  `Service::told` the session's answers.
+- **No worker is slower, never wrong**: an errand handed off with none runs on
+  the loop, and its answer is adopted the same way.
+- **Tests:** the reading asked for once however late it lands, a network change
+  noticed meanwhile read as it lands, a report not sent twice before it is
+  answered, each beside `service.rs`.
 
 ### DESK-33 — The rest stop drawing while not on show
 - Each of these draws on a one-shot deadline whether or not it can be seen:

@@ -237,6 +237,11 @@ impl Window {
         }
     }
 
+    /// The Wimp colour its task draws in its work area with.
+    pub(crate) const fn work_area_ink(&self) -> u8 {
+        self.colours[2]
+    }
+
     /// The Wimp colour its work area is drawn in; none where it is left
     /// undrawn.
     pub(crate) const fn work_area_colour(&self) -> Option<u8> {
@@ -1290,12 +1295,17 @@ pub(crate) fn delete(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 }
 
 /// Window `handle` closed and gone, its surface given back, the pointer
-/// and the caret over it nowhere.
+/// and the caret over it nowhere. It goes whatever of that fails: a task
+/// that ends while drawing it has no screen left to end its drawing on.
 pub(crate) fn remove(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
-    crate::caret::forget(os, handle)?;
-    crate::input::window_gone(os, handle)?;
-    crate::menu::window_gone(os, handle)?;
-    crate::redraw::end_for(os, handle)?;
+    let left: Result<(), Fail> = [
+        crate::caret::forget(os, handle),
+        crate::input::window_gone(os, handle),
+        crate::menu::window_gone(os, handle),
+        crate::redraw::end_for(os, handle),
+    ]
+    .into_iter()
+    .collect();
     // Each window nested in it is closed and made top-level, as RISC OS
     // 5.30 leaves it, its linkage kept.
     let (held, orphans) = retree(os, handle, None, |windows, _| {
@@ -1326,19 +1336,21 @@ pub(crate) fn remove(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     }
     let (surface, workspace) = held;
     workspace.free(os);
-    surface.map_or(Ok(()), |held| surface::release(os, held))
+    left.and(surface.map_or(Ok(()), |held| surface::release(os, held)))
 }
 
-/// Every window of task `owner` gone, as its closing takes them.
+/// Every window of task `owner` gone, as its closing takes them, whatever
+/// any of them cannot give back.
 pub(crate) fn remove_owned(os: &mut Os<'_>, owner: u32) -> Result<(), Fail> {
     let mut handles = Vec::new();
     if !crate::with(os, |wimp| wimp.windows.owned_by(owner, &mut handles))? {
         return Err(os.no_memory());
     }
+    let mut gone = Ok(());
     for handle in handles {
-        remove(os, handle)?;
+        gone = gone.and(remove(os, handle));
     }
-    Ok(())
+    gone
 }
 
 /// `Wimp_GetWindowState`: R1's block's window's state after its handle: its

@@ -827,14 +827,6 @@ pub struct FrameReport {
 }
 
 impl FrameReport {
-    /// `true` when the frame recomposed nothing, so the panel says the
-    /// desktop is idle rather than showing a row of zeros as if a frame had
-    /// been drawn.
-    #[must_use]
-    pub const fn is_idle(&self) -> bool {
-        self.damaged_px == 0 && self.dirty_rects == 0
-    }
-
     /// Refuse a set of counts no compositor pass could have produced.
     ///
     /// The receiver's fail-closed gate, applied where the untrusted frame is

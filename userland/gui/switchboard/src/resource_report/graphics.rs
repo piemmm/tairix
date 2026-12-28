@@ -1,23 +1,25 @@
-//! The Graphics pane: what the last composited frame cost, the compositing
-//! path, and the device behind it (`plans/switchboard/06-graphics.png`).
+//! The Compositor pane: how busy the display device is and how fast it runs,
+//! what the last composited frame cost, the compositing path, and the device
+//! itself (`plans/switchboard/06-graphics.png`).
 //!
 //! Named for the display path, not for a GPU: a framebuffer-only or headless
 //! machine has no GPU and would read an empty *GPU* pane — but it still
-//! composites, and that work is what a reader needs. Counts of work only; no
-//! wall-clock figure rides this path, because a duration is neither
-//! reproducible nor assertable.
+//! composites, and that work is what a reader needs. A GPU a driver serves
+//! has a pane of its own. A frame is told in counts of work alone, because a
+//! duration is neither reproducible nor assertable.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use tairix_abi::display_ipc::DisplayStats;
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::hwtree::{HwDeviceClass, HwNode};
 use tairix_abi::switchboard_ipc::FrameReport;
 use tairix_controls::PressureKind;
-use tairix_procinfo::display::{format_bytes, percent};
+use tairix_procinfo::display::{format_bytes, percent, whole_percent};
 
-use crate::format::{format_pixels, pixel_parts};
+use crate::format::{format_clock, format_pixels, pixel_parts};
 use crate::sample::{DegradedField, Sample};
 use crate::view::reading::{absence_statement, Reading, ReadingFact, Unmeasured};
 use crate::view::resources::{
@@ -41,31 +43,80 @@ pub(super) fn device(
     utilisation: Utilisation<'_>,
     history: &[u16],
 ) -> ResourceDevice {
-    // The rail states the frame's *damage* — what changed on screen — where
-    // the hero states the contributions blended to resolve it. The two are
-    // orders of magnitude apart, so showing the hero's figure here would say
-    // one reading twice at two magnitudes.
-    let damaged = frame.map(|frame| frame.damaged_px);
+    // A device whose driver answers is read for its own load; without one,
+    // what the desktop counts of its frames is all there is to read.
+    let (reading, trend, hero) = match stats {
+        Some(stats) => (
+            busy_reading(utilisation.share),
+            utilisation.history,
+            busy_hero(utilisation, "% utilised", measure(stats)).with_context(device_lines(stats)),
+        ),
+        None => (
+            frame.map_or(Reading::Absent(Unmeasured::Unavailable), |frame| {
+                Reading::measured(format_pixels(frame.damaged_px))
+            }),
+            history,
+            frame_hero(frame, history),
+        ),
+    };
     ResourceDevice {
         id: DeviceId::Graphics,
         group: RailGroup::Graphics,
         name: String::from("Compositor"),
         kind: PressureKind::Gpu,
-        reading: damaged.map_or_else(
-            || Reading::Absent(Unmeasured::Unavailable),
-            |px| Reading::measured(format_pixels(px)),
-        ),
-        trend: Trace::single(PressureKind::Gpu.signal_role(), history.to_vec()),
-        hero: hero(frame, history),
-        blocks: blocks(sample, frame, stats, utilisation),
+        reading,
+        trend: Trace::single(PressureKind::Gpu.signal_role(), trend.to_vec()),
+        hero,
+        blocks: blocks(sample, frame, stats, utilisation.share, history),
         banner: None,
         actions: actions(),
     }
 }
 
-/// The reading that earns the pane: what a frame blended to change what it
-/// changed.
-fn hero(frame: Option<FrameReport>, history: &[u16]) -> PaneHero {
+/// A busy share as a rail reads it: absent until an interval is measured.
+pub(super) fn busy_reading(share: Option<u16>) -> Reading {
+    share.map_or(Reading::Absent(Unmeasured::Unavailable), |permille| {
+        Reading::measured(percent(permille))
+    })
+}
+
+/// A device's busy share at the head of its pane, over the shares before it:
+/// `unit` beside the figure, and `counts` what the share is of.
+pub(super) fn busy_hero(utilisation: Utilisation<'_>, unit: &str, counts: &str) -> PaneHero {
+    let hero = match utilisation.share {
+        Some(permille) => PaneHero::facts(Reading::measured(whole_percent(permille)), unit),
+        None => PaneHero::facts(Reading::Absent(Unmeasured::Unavailable), ""),
+    };
+    let role = PressureKind::Gpu.signal_role();
+    hero.with_instrument(
+        HeroInstrument::trend(Trace::single(role, utilisation.history.to_vec())),
+        &format!("100% full scale · {counts}"),
+    )
+}
+
+/// A clock's rate against the most it runs at.
+pub(super) fn clock_line(clock: ClockRate) -> String {
+    let most = format_clock(clock.max_hz);
+    if clock.hz == 0 {
+        return format!("stopped · up to {most}");
+    }
+    format!("{} of {most}", format_clock(clock.hz))
+}
+
+/// The lines under the device's utilisation: how fast its own compositor
+/// runs, and the memory it owns.
+fn device_lines(stats: &DisplayStats) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(clock) = stats.clock {
+        lines.push(format!("Running at {}", clock_line(clock)));
+    }
+    lines.push(format!("Video memory: {}", memory_line(stats)));
+    lines
+}
+
+/// What a frame blended to change what it changed, at the head of the pane of
+/// a device whose own load nobody answers for.
+fn frame_hero(frame: Option<FrameReport>, history: &[u16]) -> PaneHero {
     let Some(frame) = frame else {
         // Only the desktop can count this, and it has not spoken yet: an
         // absent reading, never a zero that would read as an idle frame.
@@ -74,10 +125,6 @@ fn hero(frame: Option<FrameReport>, history: &[u16]) -> PaneHero {
                 "No frame has been reported yet. Only the session that owns the compositor can count one.",
             )]);
     };
-    if frame.is_idle() {
-        return PaneHero::facts(Reading::measured("idle"), "")
-            .with_context(alloc::vec![String::from("Nothing was recomposed.")]);
-    }
     let (blended, unit) = pixel_parts(frame.blended_px);
     PaneHero {
         value: Reading::measured(blended),
@@ -109,18 +156,21 @@ fn overdraw_line(frame: &FrameReport) -> String {
         .checked_div(frame.damaged_px)
     {
         Some(tenths) => format!("{}.{}x overdraw", tenths / 10, tenths % 10),
-        None => String::from("nothing damaged to divide by"),
+        None => String::from("nothing damaged"),
     }
 }
 
-/// The frame-work breakdown, the compositing path, and the device.
+/// The compositor's trace, the frame-work breakdown, the compositing path,
+/// and the device.
 fn blocks(
     sample: &Sample,
     frame: Option<FrameReport>,
     stats: Option<&DisplayStats>,
-    utilisation: Utilisation<'_>,
+    busy_permille: Option<u16>,
+    history: &[u16],
 ) -> Vec<PaneBlock> {
-    let mut blocks = alloc::vec![
+    alloc::vec![
+        PaneBlock::full("COMPOSITOR", compositor_block(frame, history)),
         PaneBlock::half("FRAME WORK — COUNTS ONLY", frame_block(frame)),
         PaneBlock::half(
             "COMPOSITING PATH",
@@ -128,16 +178,28 @@ fn blocks(
         ),
         PaneBlock::full(
             "GRAPHICS DEVICE",
-            device_block(sample, stats, utilisation.share)
+            device_block(sample, stats, busy_permille)
         ),
-    ];
-    if let Some(stats) = stats {
-        blocks.push(PaneBlock::full(
-            "DEVICE UTILISATION",
-            utilisation_body(stats, utilisation.history),
+    ]
+}
+
+/// What each of the last frames damaged, against the screen: nought for one
+/// that recomposed nothing, so the trace runs on while the desktop is still.
+fn compositor_block(frame: Option<FrameReport>, history: &[u16]) -> BlockBody {
+    let Some(frame) = frame else {
+        return BlockBody::Absence(absence_statement(
+            "the desktop's frames",
+            Unmeasured::Unavailable,
         ));
+    };
+    BlockBody::Trend {
+        caption: format!(
+            "{} damaged by the last frame · {} full scale",
+            format_pixels(frame.damaged_px),
+            format_pixels(frame.screen_px)
+        ),
+        trace: Trace::single(PressureKind::Gpu.signal_role(), history.to_vec()),
     }
-    blocks
 }
 
 /// What the device's busy time counts: its compositor's load, where its
@@ -150,21 +212,6 @@ const fn measure(stats: &DisplayStats) -> &'static str {
     }
 }
 
-/// The device's measured interval shares drawn across the block.
-fn utilisation_body(stats: &DisplayStats, history: &[u16]) -> BlockBody {
-    if history.is_empty() {
-        // A share needs two samples, so the first draws nothing yet.
-        return BlockBody::Absence(absence_statement(
-            "the device's utilisation",
-            Unmeasured::Unavailable,
-        ));
-    }
-    BlockBody::Trend {
-        caption: format!("100% full scale · {}", measure(stats)),
-        trace: Trace::single(PressureKind::Gpu.signal_role(), history.to_vec()),
-    }
-}
-
 /// What the last frame actually did.
 fn frame_block(frame: Option<FrameReport>) -> BlockBody {
     let Some(frame) = frame else {
@@ -173,14 +220,10 @@ fn frame_block(frame: Option<FrameReport>) -> BlockBody {
             Unmeasured::Unavailable,
         ));
     };
-    if frame.is_idle() {
-        return BlockBody::Absence(String::from(
-            "The last frame was idle: nothing was recomposed.",
-        ));
-    }
     BlockBody::Facts(alloc::vec![
         ReadingFact::text("Damaged", format_pixels(frame.damaged_px)),
         ReadingFact::text("Blended contributions", format_pixels(frame.blended_px)),
+        ReadingFact::text("Overdraw", overdraw_line(&frame)),
         ReadingFact::text("Opaque copies", format_pixels(frame.opaque_px)),
         ReadingFact::text("Screen", format_pixels(frame.screen_px)),
         ReadingFact::text("Dirty rectangles", frame.dirty_rects.to_string()),
@@ -247,7 +290,8 @@ fn path_facts(
             "none · the device has no hardware compositor",
         )),
         None => {
-            let absence = Unmeasured::from_absence(sample.absence(DegradedField::GpuDeviceStats));
+            let absence =
+                Unmeasured::from_absence(sample.absence(DegradedField::DisplayDeviceStats));
             facts.push(ReadingFact::absent("Accelerated layers", absence));
         }
     }
@@ -258,7 +302,8 @@ fn path_facts(
         )),
         Some(None) => facts.push(ReadingFact::text("Cursor plane", "none")),
         None => {
-            let absence = Unmeasured::from_absence(sample.absence(DegradedField::GpuDeviceStats));
+            let absence =
+                Unmeasured::from_absence(sample.absence(DegradedField::DisplayDeviceStats));
             facts.push(ReadingFact::absent("Cursor plane", absence));
         }
     }
@@ -305,7 +350,7 @@ fn device_block(
     // no query publishes it, so the pane states that rather than naming a
     // driver it inferred from the class.
     facts.push(ReadingFact::absent("Bound driver", Unmeasured::NoInterface));
-    let absence = Unmeasured::from_absence(sample.absence(DegradedField::GpuDeviceStats));
+    let absence = Unmeasured::from_absence(sample.absence(DegradedField::DisplayDeviceStats));
     if let Some(stats) = stats {
         facts.push(ReadingFact::text(
             "Scan-out",
@@ -330,10 +375,15 @@ fn device_block(
             None => ReadingFact::absent("Device utilisation", Unmeasured::Unavailable),
         });
         facts.push(ReadingFact::text("Measured as", measure(stats)));
+        facts.push(match stats.clock {
+            Some(clock) => ReadingFact::text("Clock", clock_line(clock)),
+            None => ReadingFact::absent("Clock", Unmeasured::NoInterface),
+        });
         facts.push(ReadingFact::text("Video memory", memory_line(stats)));
     } else {
         facts.push(ReadingFact::absent("Scan-out", absence));
         facts.push(ReadingFact::absent("Device utilisation", absence));
+        facts.push(ReadingFact::absent("Clock", absence));
         facts.push(ReadingFact::absent("Video memory", absence));
     }
     // A per-engine split needs a device that reports its engines separately;
@@ -363,7 +413,7 @@ fn memory_line(stats: &DisplayStats) -> String {
 }
 
 /// The keys the device manager binds this node against.
-fn match_keys(node: &HwNode) -> String {
+pub(super) fn match_keys(node: &HwNode) -> String {
     let keys = node.match_keys();
     if keys.is_empty() {
         return String::from("none declared");

@@ -47,7 +47,7 @@ A sprite file holds any number of sprites, each with its name, screen mode,
 palette and mask. Every depth is edited as it is stored: 2, 4, 16 and 256
 colours and millions of colours. A sprite with no palette of its own shows
 the RISC OS desktop's colours — for 16 colours, colour n is Wimp colour n;
-for 2 colours, Wimp colours 0 and 7; for 4 colours, Wimp colours 0, 2, 4 and
+for 2 colours, Wimp colours 0 and 7; for 4 colours, Wimp colours 0, 2, 5 and
 7; for 256 colours, the RISC OS tint arrangement — never a PC palette. A
 sprite whose pixels are taller than wide, as in mode 12, is shown so. A
 sprite this editor cannot read, such as a CMYK one, is kept exactly as it

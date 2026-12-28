@@ -217,6 +217,10 @@ fn tier_1_models_the_colours_the_addresses_and_what_a_program_looking_for_hardwa
                         | Kind::Cinit,
                     _
                 ) | (Kind::Bank, 2)
+                    | (
+                        Kind::TimerLow | Kind::TimerHigh | Kind::TimerGo | Kind::TimerLatch,
+                        1
+                    )
             );
             let read = matches!(
                 (kind, number),
@@ -255,8 +259,8 @@ fn a_refusal_says_what_was_reached_and_which_tier_models_it() {
         .to_string()
     };
     assert_eq!(
-        refusal(Register::numbered(Kind::TimerGo, 1), true, Why::NotModelled),
-        "it wrote timer 1's go command of IOC at &3200000, which tier 2 of machine mode models"
+        refusal(Register::numbered(Kind::TimerGo, 0), true, Why::NotModelled),
+        "it wrote timer 0's go command of IOC at &3200000, which tier 2 of machine mode models"
     );
     assert_eq!(
         refusal(Register::of(Kind::IocControl), true, Why::NotModelled),

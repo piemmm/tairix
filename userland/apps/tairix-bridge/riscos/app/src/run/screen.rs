@@ -17,15 +17,16 @@ use tairix_abi::window_ipc::{
 use tairix_crt::screen::Scaling;
 use tairix_display::fitted_damage;
 use tairix_geometry::{to_i32, Rect, Region, Scale};
-use tairix_machines::menu::Followed;
+use tairix_machines::menu::{Answered, Followed};
 use tairix_machines::title::{fitted, held_title};
 use tairix_machines::view::ViewRefusal;
+use tairix_machines::window::{answered, follow};
 use tairix_raster::Surface;
 use tairix_riscos_app::bar::{self, Bar, Command, Shown};
 use tairix_riscos_app::input::{os_units, ButtonOrder, Held, Pointing};
-use tairix_riscos_app::screen::{border, colour, unshown, Picture};
+use tairix_riscos_app::screen::{border, colour, unshown, window_size, Picture};
+use tairix_riscos_kernel::clock::CENTISECOND_NS;
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::os::CENTISECOND_NS;
 use tairix_riscos_session::protocol::{Cursor, Screen, Shape};
 use tairix_theme::Theme;
 use tairix_window::app::{self, Fitted, WindowPane};
@@ -72,16 +73,6 @@ pub struct ScreenWindow {
     title: String,
 }
 
-/// The window's size in logical pixels for `screen`: its OS units, the
-/// finer axis a pixel to a desktop pixel.
-fn logical_size(screen: &Screen) -> (u32, u32) {
-    let finest = screen.x_eig.min(screen.y_eig);
-    (
-        (screen.width << screen.x_eig) >> finest,
-        (screen.height << screen.y_eig) >> finest,
-    )
-}
-
 /// All of a `width` by `height` window.
 fn whole(width: u32, height: u32) -> Region {
     let mut region = Region::with_budget(MAX_DAMAGE_RECTS);
@@ -105,9 +96,8 @@ impl ScreenWindow {
     ) -> Result<Self, String> {
         let picture = Picture::new(screen).ok_or("no memory for its screen")?;
         let scale = desktop.scale();
-        let (width, height) = logical_size(&screen);
-        let (width, height) = desktop.window_size(width, height);
-        let height = height.saturating_add(Bar::height(scale, theme));
+        let pixels = (screen.width, screen.height);
+        let (width, height) = window_size(pixels, (screen.x_eig, screen.y_eig), desktop, theme);
         let (least_width, least_height) = desktop.window_size(LEAST.0, LEAST.1);
         let sizing = WindowSizing::Resizable {
             min_width_px: least_width,
@@ -139,10 +129,8 @@ impl ScreenWindow {
             pointing: Pointing::default(),
             place: (0, 0),
             shown: Shown {
-                fullscreen: false,
                 scaling,
-                paused: false,
-                debugging: false,
+                ..Shown::default()
             },
             frame_damage: whole(width, height),
             border_owed: false,
@@ -376,6 +364,15 @@ impl ScreenWindow {
         }
     }
 
+    /// Its menu, while it is up, shown as the screen now stands: a row chosen
+    /// with it kept up, or the screen changing under it.
+    fn follow_menu(&mut self, client: &mut Client) {
+        let window = (APP_NAME, self.id());
+        if let (Some(up), Ok(rows)) = (self.menu.as_mut(), bar::menu(&self.shown)) {
+            follow(client, window, up, rows);
+        }
+    }
+
     /// What changed painted and presented. What to tell the user, where they
     /// are yet to be told the screen is not shown.
     pub fn paint(
@@ -383,6 +380,7 @@ impl ScreenWindow {
         client: &mut Client,
         (scale, theme): (Scale, &Theme),
     ) -> Option<String> {
+        self.follow_menu(client);
         let settled = self.picture.settle();
         let mut why = (!settled).then_some("there was no memory for its new mode");
         let bar = Bar::height(scale, theme);
@@ -523,6 +521,10 @@ impl ScreenWindow {
         (looks, order): ((Scale, &Theme), ButtonOrder),
         send: &mut impl FnMut(InputEvent),
     ) -> Option<Asked> {
+        if let Some(answer) = Answered::of(event) {
+            let ((), item) = answered(APP_NAME, answer, &mut self.menu)?;
+            return bar::command(item).map(Asked::Command);
+        }
         match *event {
             WindowEvent::CloseRequested { .. } => return Some(Asked::Close),
             WindowEvent::Resized {
@@ -557,23 +559,6 @@ impl ScreenWindow {
             }
             WindowEvent::Pointer { x, y, action, .. } => {
                 return self.pointer_event(client, (x, y), action, (looks, order), send);
-            }
-            WindowEvent::MenuChosen { open_id, item, .. } => {
-                if self
-                    .menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.open() == open_id)
-                {
-                    return bar::command(item).map(Asked::Command);
-                }
-            }
-            WindowEvent::MenuClosed { open_id, .. }
-                if self
-                    .menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.open() == open_id) =>
-            {
-                self.menu = None;
             }
             _ => {}
         }

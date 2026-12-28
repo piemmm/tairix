@@ -3390,10 +3390,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
 
     fn keyboard_mode_set(&mut self, window_id: u64, mode: KeyboardMode) -> Result<(), Errno> {
         let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
-        if !self
-            .compositor
-            .set_window_raw_keys(wm, mode == KeyboardMode::Raw)
-        {
+        if !self.compositor.set_window_keyboard(wm, mode) {
             return Err(Errno::NotFound);
         }
         Ok(())
@@ -6151,10 +6148,12 @@ mod tests {
         let bits26 = tairix_abi::window_ipc::RiscOsChoicesChange {
             profile: Some(tairix_abi::window_ipc::RiscOsProfile::Bits26),
             machine_mode: None,
+            colours: None,
         };
         let chosen = tairix_abi::window_ipc::RiscOsChoices {
             profile: tairix_abi::window_ipc::RiscOsProfile::Bits26,
             machine_mode: tairix_abi::window_ipc::RiscOsMachineMode::Automatic(None),
+            colours: tairix_abi::window_ipc::RiscOsColours::Automatic,
         };
         assert_eq!(
             host.remember_riscos_choices(Some(&files), key, bits26),
@@ -6173,6 +6172,7 @@ mod tests {
             machine_mode: Some(tairix_abi::window_ipc::RiscOsMachineMode::On(
                 tairix_abi::window_ipc::RiscOsMachine::Archimedes,
             )),
+            colours: None,
         };
         bench.riscos.file_surface = false;
         assert_eq!(

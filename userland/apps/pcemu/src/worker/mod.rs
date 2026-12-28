@@ -32,9 +32,9 @@ use crate::cpu::jit::dispatch::{Execute, Jit};
 use crate::dos::MouseFollower;
 use crate::link::layout::{Layout, MAX_ADAPTERS, MAX_SLOTS};
 use crate::link::{
-    config, takes_key, Command, Dropped, Event, FixedDisk, Form, InsertRefusal, Installed, Refusal,
-    Setup, Text, Unkept, AUDIO_FRAME, COMPILE_WINDOW, KEPT_PIECE, MAX_AUDIO_FRAMES, MAX_RUN,
-    MAX_SNAPSHOT, QUEUE_MOST,
+    config, takes_key, Command, Dropped, Event, Fill, FixedDisk, Form, InsertRefusal, Installed,
+    Refusal, Setup, Text, Unkept, AUDIO_FRAME, COMPILE_WINDOW, KEPT_PIECE, MAX_AUDIO_FRAMES,
+    MAX_RUN, MAX_SNAPSHOT, QUEUE_MOST,
 };
 use crate::machine::{Exit, Machine};
 use crate::ports::mouse::HostPointer;
@@ -191,7 +191,6 @@ struct Run {
     running: bool,
     /// The host time and emulated time the pacing counts from.
     origin: (Nanos, Nanos),
-    audio_target: u32,
     audio: Vec<f32>,
     pcm: Vec<u8>,
     room: u64,
@@ -481,7 +480,6 @@ impl<L: WorkerPort + 'static, S: ShareWrite, M: Memory> Worker<L, S, M> {
             speed: None,
             running: false,
             origin: (0, 0),
-            audio_target: setup.audio_target,
             audio,
             pcm,
             room: setup.room,
@@ -637,11 +635,8 @@ impl<L: WorkerPort + 'static, S: ShareWrite, M: Memory> Worker<L, S, M> {
         for slot in (0u8..32).filter(|n| released & (1 << n) != 0) {
             self.release(slot);
         }
-        if let Some(frames) = fill {
-            self.run
-                .machine
-                .board_mut()
-                .steer_audio(frames, self.run.audio_target);
+        if let Some(fill) = fill {
+            self.steer_audio(fill);
         }
         if let Some(band) = band {
             self.pressure(band);
@@ -925,11 +920,7 @@ impl<L: WorkerPort + 'static, S: ShareWrite, M: Memory> Worker<L, S, M> {
                 self.run.machine.board_mut().set_clock(&time);
             }
             Command::Released { slot } => self.release(slot),
-            Command::Fill { frames } => self
-                .run
-                .machine
-                .board_mut()
-                .steer_audio(frames, self.run.audio_target),
+            Command::Fill(fill) => self.steer_audio(fill),
             Command::Pressure(band) => self.pressure(band),
             Command::ReadText => {
                 let shown = self.run.machine.board().shown_text(0);
@@ -950,6 +941,11 @@ impl<L: WorkerPort + 'static, S: ShareWrite, M: Memory> Worker<L, S, M> {
             Command::Interpret => self.interpret(),
             Command::Debug(ref debug) => self.debug(debug),
         }
+    }
+
+    fn steer_audio(&mut self, fill: Fill) {
+        let board = self.run.machine.board_mut();
+        board.steer_audio(fill.frames, fill.target);
     }
 
     fn pressure(&mut self, band: PressureBand) {

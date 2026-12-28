@@ -86,6 +86,10 @@ pub type Waiting = for<'a, 'b> fn(&'a mut Os<'b>) -> bool;
 /// drivers have told the video hardware since.
 pub type Sync = for<'a, 'b> fn(&'a mut Os<'b>);
 
+/// Whether the chips stopped the processor at an access to learn something
+/// of the session first: it is made again once [`Sync`] has told them.
+pub type Asks = for<'a, 'b> fn(&'a mut Os<'b>) -> bool;
+
 /// The chips a session's address space answers through where its layout
 /// maps nothing.
 pub struct Chips {
@@ -101,6 +105,8 @@ pub struct Chips {
     pub waiting: Option<Waiting>,
     /// What they learn before guest code runs.
     pub sync: Option<Sync>,
+    /// Whether an access they stopped is to be made again.
+    pub asks: Option<Asks>,
 }
 
 /// What the chips do at the session's turns.
@@ -109,6 +115,7 @@ pub(crate) struct Hooks {
     frame: Option<Frame>,
     waiting: Option<Waiting>,
     sync: Option<Sync>,
+    asks: Option<Asks>,
 }
 
 /// `chips`, if any, attached to `memory`: the hooks they leave the session.
@@ -124,6 +131,7 @@ pub(crate) fn attach(
         frame: chips.frame,
         waiting: chips.waiting,
         sync: chips.sync,
+        asks: chips.asks,
     })
 }
 
@@ -155,6 +163,14 @@ impl Os<'_> {
         }
     }
 
+    /// The frames passed latched: a machine's picture is shown as it stands
+    /// then, as its video DMA begins to read it, before its program draws on.
+    pub fn frame_latched(&mut self) {
+        if self.world.chips.frame.is_some() {
+            self.show();
+        }
+    }
+
     /// Whether the chips hold a change for the next frame, which a deadline
     /// is then given for.
     pub fn chips_waiting(&mut self) -> bool {
@@ -162,6 +178,12 @@ impl Os<'_> {
             .chips
             .waiting
             .is_some_and(|waiting| waiting(self))
+    }
+
+    /// Whether the access the chips stopped the processor at is to be made
+    /// again, for what [`Self::sync_chips`] tells them first.
+    pub(crate) fn chips_ask(&mut self) -> bool {
+        self.world.chips.asks.is_some_and(|asks| asks(self))
     }
 
     /// The chips told what they learn before guest code runs.

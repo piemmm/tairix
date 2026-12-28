@@ -8,6 +8,8 @@
 use core::iter;
 
 use tairix_fuzzseed::meter::{refusing_above, refusing_after};
+use tairix_riscos_kernel::desktop::Depth;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_sandbox::wire::Writer;
 
 use super::*;
@@ -19,6 +21,7 @@ use crate::credit::INPUT_WINDOW;
 struct Scripted {
     commands: VecDeque<Vec<u8>>,
     sent: Vec<Vec<u8>>,
+    clock: u64,
 }
 
 impl WorkerPort for Scripted {
@@ -44,7 +47,7 @@ impl WorkerPort for Scripted {
     }
 
     fn now(&self) -> u64 {
-        0
+        self.clock
     }
 }
 
@@ -149,12 +152,16 @@ fn a_second_mailbox_is_not_made_over_the_first() {
 
 #[test]
 fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
+    const CHOSEN: Choices = Choices {
+        profile: Some(Bits::Bit32),
+        depth: Some(Depth::Bits8),
+    };
     let mut port = port();
     assert!(port.open(3));
     let launch = encoded(&Command::Launch {
         serial: 7,
         line: b"Go",
-        profile: Some(Bits::Bit32),
+        chosen: CHOSEN,
         boots: true,
     });
     port.link.commands.extend([
@@ -169,7 +176,7 @@ fn run_and_hold_apply_at_once_and_launches_and_quits_are_kept_in_order() {
         [
             Kept::Launch {
                 serial: 7,
-                profile: Some(Bits::Bit32),
+                chosen: CHOSEN,
                 boots: true,
                 ..
             },
@@ -248,7 +255,7 @@ fn a_held_session_s_waits_hold_until_it_runs_again() {
     let port = Rc::new(RefCell::new(port()));
     let mut host = WorkerHost(Rc::clone(&port));
     assert_eq!(
-        host.wait(Some(5), Ending::Clock),
+        host.wait(Some(Moment::of_tick(5)), Ending::Clock),
         Pulse::Stop,
         "held past its deadline, until the session closed"
     );
@@ -387,7 +394,7 @@ fn a_launch_whose_line_there_is_no_room_to_keep_is_refused() {
     port.link.commands.push_back(encoded(&Command::Launch {
         serial: 9,
         line: &LONG,
-        profile: None,
+        chosen: Choices::NONE,
         boots: false,
     }));
     refusing_above(LONG.len() - 1, || port.take_commands(Some(0)));
@@ -432,4 +439,44 @@ fn a_window_s_newer_scroll_takes_the_place_of_one_still_waiting() {
             },
         ]
     );
+}
+
+/// A busy guest is heard by the clock, not by the work it has done, so its
+/// interrupts and the front end's commands come on time however slow the
+/// machine is.
+#[test]
+fn a_busy_guest_s_words_and_its_turn_s_end_fall_due_by_the_clock() {
+    let port = current();
+    port.borrow_mut()
+        .link
+        .commands
+        .push_back(encoded(&Command::Run));
+    port.borrow_mut().take_commands(Some(0));
+    let mut host = WorkerHost(Rc::clone(&port));
+    let at = |clock: u64| port.borrow_mut().link.clock = clock;
+    at(u64::MAX - 1);
+    assert!(
+        !host.wants_word(),
+        "none due before a turn: the session starts"
+    );
+
+    let began = 5 * TURN_NS + 3;
+    at(began);
+    port.borrow_mut().begin_turn();
+    assert!(!host.wants_word());
+    at(began + WORD_NS - 1);
+    assert!(!host.wants_word());
+    at(began + WORD_NS);
+    assert!(host.wants_word());
+    assert_eq!(host.pulse(), Pulse::Continue, "the turn is not over");
+    assert!(!host.wants_word(), "had");
+    at(began + 2 * WORD_NS);
+    assert!(host.wants_word(), "the next");
+
+    at(began + TURN_NS - 1);
+    assert_eq!(host.pulse(), Pulse::Continue);
+    at(began + TURN_NS);
+    assert_eq!(host.pulse(), Pulse::Turn);
+    port.borrow_mut().begin_turn();
+    assert_eq!(host.pulse(), Pulse::Continue, "another's turn");
 }

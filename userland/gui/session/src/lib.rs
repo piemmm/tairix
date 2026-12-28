@@ -315,7 +315,9 @@ pub use layer::{
 };
 pub use library::{catalogued, load_library, load_programs, LoadedLibrary, LoadedPrograms};
 pub use lock::{LockOutcome, ScreenLock, UnlockAnswer, UnlockAsk};
-pub use notify::{is_own_component, producer_of, NotifySources};
+pub use notify::{
+    is_own_component, producer_of, NotifySources, NOTICES_LEFT, NOTICES_LEFT_MESSAGE,
+};
 pub use pace::FramePacer;
 pub use picker::{
     picker_origin, OwnPick, PickAccess, PickAsk, PickEnd, PickId, PickSources, PickStep,

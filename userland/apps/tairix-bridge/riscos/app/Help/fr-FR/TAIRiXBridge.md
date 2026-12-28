@@ -39,6 +39,12 @@ chose, modifié un fichier ou rejoint le bureau de RISC OS, il demande d'abord.
 Le choix est mémorisé. Pour le changer, ouvrez le menu du dossier du jeu et
 choisissez Automatique, Activé ou Désactivé sous Mode machine.
 
+Les programmes d'avant RISC OS 3.5, sorti en avril 1994, voient le bureau de
+RISC OS en 16 couleurs, comme à l'époque, et les plus récents dans toutes ses
+couleurs ; un programme qui a plus de couleurs à montrer les reçoit. Pour
+choisir vous-même, ouvrez le menu du dossier du programme et choisissez
+Automatique, 16, 256 ou Millions sous Couleurs.
+
 La fenêtre d'une session liste ses tâches, chacune avec sa mémoire et si elle
 est en pause ou occupée, et ce qu'occupent les zones partagées de la session. Exécuter
 choisit un fichier à exécuter ; un fichier déposé sur la fenêtre, ou ouvert
@@ -47,12 +53,13 @@ la suspend ou la termine.
 
 L'écran de chaque programme est une fenêtre à lui, son image mise à l'échelle
 de la fenêtre dans les proportions de son mode. Le bouton Écran ouvre le menu
-de la fenêtre : Plein écran, mise à l'échelle nette ou lissée, Pause, et
-Réinitialiser, qui termine le programme et le relance dans la même fenêtre.
-L'écran prend tout le clavier, chaque touche avec le numéro que RISC OS lui
-donne. Select, Menu et Adjust sont les boutons principal, secondaire et du
-milieu. Dès qu'un programme déplace lui-même la souris, un clic la capture
-pour lui, et une seule pression de la touche Méta la libère.
+de la fenêtre : Plein écran, mise à l'échelle nette ou lissée, Pause,
+Réinitialiser, qui termine le programme et le relance dans la même fenêtre, et
+Débogueur, qui ouvre un débogueur pour sa machine. L'écran prend tout le
+clavier, chaque touche avec le numéro que RISC OS lui donne. Select, Menu et
+Adjust sont les boutons principal, secondaire et du milieu. Dès qu'un programme
+déplace lui-même la souris, un clic la capture pour lui, et une seule pression
+de la touche Méta la libère.
 
 Fermer toutes les fenêtres laisse TAIRiX Bridge dans la barre d'icônes : un
 clic dessus rouvre la fenêtre d'une machine, et Quitter dans son menu

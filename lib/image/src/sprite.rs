@@ -16,7 +16,7 @@
 //! **A sprite with no palette is shown in the desktop's colours.** RISC OS
 //! resolves such a sprite against the palette the display holds, and the
 //! desktop holds its own: the Wimp plots a two-colour sprite's pixels as its
-//! colours 0 and 7, a four-colour one's as 0, 2, 4 and 7, and a sixteen-colour
+//! colours 0 and 7, a four-colour one's as 0, 2, 5 and 7, and a sixteen-colour
 //! one's as its sixteen standard colours — white, six greys, black, dark blue,
 //! yellow, green, red, cream, dark green, orange and light blue. None of these
 //! is a PC palette. At eight bits there is no table but the arrangement the
@@ -51,6 +51,7 @@ use tairix_raster::{RowOrder, RowReducer};
 use tairix_util::bitfield::field_at;
 use tairix_util::fallible;
 use tairix_vdu as vdu;
+use tairix_vdu::palette::{default_256, WIMP, WIMP_2, WIMP_4};
 
 use crate::channel::{Channel, Sampler};
 use crate::pages::{PageSource, Pages};
@@ -183,37 +184,20 @@ const RO5_PATTERN: u32 = 1;
 /// units across.
 pub const MAX_EIG: u8 = 4;
 
-/// The sixteen colours of the desktop's standard palette, in Wimp colour
-/// order.
-const WIMP_COLOURS: [[u8; 3]; 16] = [
-    [0xFF, 0xFF, 0xFF],
-    [0xDD, 0xDD, 0xDD],
-    [0xBB, 0xBB, 0xBB],
-    [0x99, 0x99, 0x99],
-    [0x77, 0x77, 0x77],
-    [0x55, 0x55, 0x55],
-    [0x33, 0x33, 0x33],
-    [0x00, 0x00, 0x00],
-    [0x00, 0x44, 0x99],
-    [0xEE, 0xEE, 0x00],
-    [0x00, 0xCC, 0x00],
-    [0xDD, 0x00, 0x00],
-    [0xEE, 0xEE, 0xBB],
-    [0x55, 0x88, 0x00],
-    [0xFF, 0xBB, 0x00],
-    [0x00, 0xBB, 0xFF],
-];
+/// The colours the pixels of a two-colour sprite and of a four-colour one
+/// are plotted as.
+const DESKTOP_2: [[u8; 3]; 2] = wimp_colours(WIMP_2);
+const DESKTOP_4: [[u8; 3]; 4] = wimp_colours(WIMP_4);
 
-/// The Wimp colours a two-colour sprite's pixels are plotted as.
-const DESKTOP_2: [[u8; 3]; 2] = [WIMP_COLOURS[0], WIMP_COLOURS[7]];
-
-/// The Wimp colours a four-colour sprite's pixels are plotted as.
-const DESKTOP_4: [[u8; 3]; 4] = [
-    WIMP_COLOURS[0],
-    WIMP_COLOURS[2],
-    WIMP_COLOURS[4],
-    WIMP_COLOURS[7],
-];
+const fn wimp_colours<const N: usize>(numbers: [u8; N]) -> [[u8; 3]; N] {
+    let mut colours = [[0; 3]; N];
+    let mut n = 0;
+    while n < N {
+        colours[n] = WIMP[numbers[n] as usize];
+        n += 1;
+    }
+    colours
+}
 
 /// The screen-memory byte's own arrangement at eight bits: bit 0 and 1 the
 /// tint every channel shares, then red bit 2, blue bit 2, red bit 3, green
@@ -224,7 +208,7 @@ const fn tint_palette() -> [[u8; 3]; 256] {
     let mut table = [[0u8; 3]; 256];
     let mut pixel = 0;
     while pixel < 256 {
-        table[pixel] = tairix_vdu::palette::default_256(pixel.to_le_bytes()[0]);
+        table[pixel] = default_256(pixel.to_le_bytes()[0]);
         pixel += 1;
     }
     table
@@ -237,7 +221,7 @@ pub fn desktop_palette(depth: IndexDepth) -> &'static [[u8; 3]] {
     match depth {
         IndexDepth::One => &DESKTOP_2,
         IndexDepth::Two => &DESKTOP_4,
-        IndexDepth::Four => &WIMP_COLOURS,
+        IndexDepth::Four => &WIMP,
         IndexDepth::Eight => &DESKTOP_256,
     }
 }

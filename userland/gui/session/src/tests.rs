@@ -10221,6 +10221,20 @@ fn notification_count(shell: &DesktopShell) -> usize {
         .notification_count()
 }
 
+/// Step `shell`'s notifications to `until_ns` as its loop does, whenever a
+/// step is due.
+fn step_notifications(shell: &mut DesktopShell, comp: &mut Compositor, until_ns: u64) {
+    let mut now_ns = 0;
+    loop {
+        let wait = shell.notifications_park_deadline_ns(now_ns, u64::MAX, RefreshRate::ASSUMED);
+        now_ns = now_ns.saturating_add(wait.max(1));
+        if now_ns > until_ns {
+            break;
+        }
+        shell.advance_notifications(comp, now_ns);
+    }
+}
+
 #[test]
 fn notifications_relay_raise_dismiss_and_isolate_producers() {
     const W: u32 = 1024;
@@ -10284,8 +10298,8 @@ fn notifications_relay_raise_dismiss_and_isolate_producers() {
     );
     assert_eq!(notification_count(&shell), 1);
 
-    // Clicking the card routes through the session router to the bar and
-    // clears the model — proving the router forwards a press on the popover
+    // Clicking the card routes through the session router to the bar, which
+    // has it leave — proving the router forwards a press on the popover
     // (which sits above the bar, not on it) to the taskbar.
     let card = {
         let layout = shell
@@ -10304,6 +10318,7 @@ fn notifications_relay_raise_dismiss_and_isolate_producers() {
             key: 1,
         })
     );
+    step_notifications(&mut shell, &mut comp, NANOS_PER_SEC_U64);
     assert_eq!(notification_count(&shell), 0);
 
     // The producer clearing its own now-gone notification is a harmless no-op.
@@ -10317,6 +10332,63 @@ fn notifications_relay_raise_dismiss_and_isolate_producers() {
         Ok(None)
     );
     assert_eq!(notification_count(&shell), 0);
+}
+
+/// A notification's popover rises, is read undisturbed, and sinks away by
+/// itself: a window placed where its motion stands, catching the pointer only
+/// while it stays, and gone once it has left.
+#[test]
+fn a_notification_leaves_the_screen_by_itself() {
+    let (mut shell, mut comp) = headless_desktop();
+    assert!(shell
+        .serve_notify(
+            &mut comp,
+            &producer_origin(42, 42, "os.tairix.battery"),
+            raise(1, NotifySeverity::Warning),
+            &tairix_wallpaper::NotifyPolicy::default(),
+        )
+        .is_ok());
+    let id = shell
+        .presenter()
+        .notifications_window()
+        .expect("the popover is up");
+    let catch = |comp: &Compositor| comp.window(id).map(tairix_wm::Window::pointer_catch);
+    let opacity = |comp: &Compositor| comp.window(id).map(tairix_wm::Window::opacity);
+    assert_eq!(opacity(&comp), Some(0), "unseen until it rises");
+
+    step_notifications(&mut shell, &mut comp, NANOS_PER_SEC_U64);
+    let panel = shell
+        .session()
+        .taskbar()
+        .notifications_layout(Scale::ONE)
+        .expect("a popover")
+        .panel;
+    assert_eq!(comp.window(id).expect("up").origin(), panel.origin);
+    assert_eq!(opacity(&comp), Some(u8::MAX));
+    assert_eq!(catch(&comp), Some(PointerCatch::Bounds));
+
+    let read_ns =
+        shell.notifications_park_deadline_ns(NANOS_PER_SEC_U64, u64::MAX, RefreshRate::ASSUMED);
+    assert!(
+        read_ns > 3 * NANOS_PER_SEC_U64,
+        "{read_ns} ns to read it in"
+    );
+    let leaves_ns = NANOS_PER_SEC_U64 + read_ns;
+    assert!(!shell.advance_notifications(&mut comp, leaves_ns));
+    assert!(!shell.advance_notifications(&mut comp, leaves_ns + 100_000_000));
+    let faded = opacity(&comp).expect("still leaving");
+    assert!(0 < faded && faded < u8::MAX);
+    assert_ne!(comp.window(id).expect("leaving").origin(), panel.origin);
+    assert_eq!(catch(&comp), Some(PointerCatch::None));
+
+    assert!(shell.advance_notifications(&mut comp, leaves_ns + NANOS_PER_SEC_U64));
+    assert_eq!(shell.presenter().notifications_window(), None);
+    assert!(comp.window(id).is_none());
+    assert_eq!(
+        shell.notifications_park_deadline_ns(leaves_ns, u64::MAX, RefreshRate::ASSUMED),
+        u64::MAX,
+        "nothing is left to wake for"
+    );
 }
 
 /// A notice the policy refuses is never shown, is answered as accepted, and
@@ -12730,8 +12802,8 @@ fn every_reported_frame_survives_the_receivers_validation() {
             .sent
             .iter()
             .filter_map(|(_, command)| frame_of(*command))
-            .any(|report| report.is_idle()),
-        "a desktop that recomposed nothing reports an idle frame"
+            .any(|report| report.damaged_px == 0),
+        "a desktop that recomposed nothing reports a frame of noughts"
     );
 }
 
@@ -21505,8 +21577,8 @@ fn an_idle_prompt_ignores_every_event() {
     );
 }
 
-/// A keyboard-mode request marks the window it names raw, and a window the
-/// session does not know is refused.
+/// A keyboard-mode request sets how the window it names reads the keyboard,
+/// and a window the session does not know is refused.
 #[test]
 fn a_keyboard_mode_request_reaches_the_window_it_names() {
     use tairix_abi::window_ipc::KeyboardMode;
@@ -21515,19 +21587,19 @@ fn a_keyboard_mode_request_reaches_the_window_it_names() {
     let mut windows = SessionWindows::new();
     let (parent, _) =
         open_parent_and_popup(&mut shell, &mut comp, &mut windows, (10, 20), (100, 80));
-    let raw = |comp: &Compositor| comp.window(parent).is_some_and(Window::takes_raw_keys);
-    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
-        assert_eq!(host.keyboard_mode_set(1, KeyboardMode::Raw), Ok(()));
-        assert_eq!(
-            host.keyboard_mode_set(99, KeyboardMode::Raw),
-            Err(Errno::NotFound)
-        );
-    });
-    assert!(raw(&comp));
-    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
-        assert_eq!(host.keyboard_mode_set(1, KeyboardMode::Text), Ok(()));
-    });
-    assert!(!raw(&comp));
+    let reads = |comp: &Compositor| comp.window(parent).map(Window::keyboard);
+    assert_eq!(reads(&comp), Some(KeyboardMode::Text));
+    for mode in [
+        KeyboardMode::Raw,
+        KeyboardMode::TextAndHeld,
+        KeyboardMode::Text,
+    ] {
+        with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+            assert_eq!(host.keyboard_mode_set(1, mode), Ok(()));
+            assert_eq!(host.keyboard_mode_set(99, mode), Err(Errno::NotFound));
+        });
+        assert_eq!(reads(&comp), Some(mode));
+    }
 }
 
 /// A served window locks the pointer only while it holds the keyboard with

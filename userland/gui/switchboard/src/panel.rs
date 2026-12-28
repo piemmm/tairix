@@ -27,6 +27,7 @@ use tairix_input::{InputEvent, Key};
 use tairix_theme::{SurfaceGround, Theme};
 use tairix_window::Repaint;
 
+use crate::errand::Report;
 use crate::model::{
     apply_action, map_section, signal_pid, Effect, PanelModel, SessionReport, LOWERED,
 };
@@ -229,10 +230,14 @@ impl Panel {
             self.view = Some(Switchboard::new(&self.model.model));
             // A window just made is on show until the desktop says otherwise.
             self.shown = true;
-        } else if let Err(refusal) = host.request(SwitchboardRequest::ActivateOwner {
-            owner: self.own_pid,
-        }) {
-            host.report_refusal("raise the overview window", refusal);
+        } else {
+            Self::attempt(
+                host,
+                "raise the overview window",
+                SwitchboardRequest::ActivateOwner {
+                    owner: self.own_pid,
+                },
+            );
         }
 
         if let Some(view) = self.view.as_mut() {
@@ -434,11 +439,12 @@ impl Panel {
         }
     }
 
-    /// Send one owner-directed request, stating a refusal rather than
-    /// ending the session over it.
-    fn attempt(host: &mut dyn ServiceHost, action: &str, request: SwitchboardRequest) {
-        if let Err(refusal) = host.request(request) {
-            host.report_refusal(action, refusal);
+    /// Hand off one owner-directed request, a refusal of which is stated as
+    /// `action` when it lands ([`Service::told`](crate::service::Service::told)),
+    /// and at once where the session has as many still to answer as it may.
+    fn attempt(host: &mut dyn ServiceHost, action: &'static str, request: SwitchboardRequest) {
+        if !host.tell(Report::Request(request, action)) {
+            host.report_refusal(action, Errno::WouldBlock);
         }
     }
 

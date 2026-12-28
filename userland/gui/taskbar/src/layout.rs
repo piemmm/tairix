@@ -35,10 +35,11 @@ use alloc::vec::Vec;
 
 use tairix_controls::{plate_border, ControlRole, Panel};
 use tairix_geometry::{to_i32, Point, Rect, Scale};
+use tairix_theme::motion::smoothstep;
 use tairix_theme::Theme;
 
 use crate::edge::{Edge, Orientation};
-use crate::popover::{panel_origin, probe_chrome, room_beside, to_u32};
+use crate::popover::{outward, panel_origin, placed_at, probe_chrome, room_beside, to_u32};
 use crate::taskbar::TaskbarConfig;
 
 /// The element of the taskbar under a pointer, returned by
@@ -344,6 +345,28 @@ pub struct NotificationCard {
     pub index: usize,
     /// The card's screen rectangle.
     pub card: Rect,
+    /// How strongly it is drawn: whole, but for one arriving or leaving.
+    pub strength: u8,
+    /// How far across it stands from [`Self::card`] as it slides in or out.
+    pub slide: i32,
+}
+
+/// How far a card slides as it arrives and leaves, in logical pixels.
+const NOTIF_SLIDE: u32 = 24;
+
+/// How a card takes up its place as its presence grows from nothing: the
+/// share of its room it holds, which the others make for it first, and then
+/// how strongly it is drawn. It leaves the same way back.
+fn card_frame(presence: u8) -> (u8, u8) {
+    let room = smoothstep(presence.saturating_mul(2));
+    let strength = presence.saturating_sub(u8::MAX / 2).saturating_mul(2);
+    (room, strength)
+}
+
+/// `whole` scaled by `share` of [`u8::MAX`].
+fn share_of(whole: u32, share: u8) -> u32 {
+    let part = u64::from(whole) * u64::from(share) / u64::from(u8::MAX);
+    u32::try_from(part).unwrap_or(whole)
 }
 
 /// The computed geometry of the notification popover: the whole panel, the
@@ -365,6 +388,8 @@ pub struct NotificationsLayout {
     /// The screen point the panel's anchor notch points back at (the centre
     /// of the notification/clock region).
     pub anchor: Point,
+    /// The unit step it rises in, away from the bar.
+    pub outward: (i32, i32),
     /// One placed card per shown notification, in display order.
     pub cards: Vec<NotificationCard>,
 }
@@ -372,7 +397,8 @@ pub struct NotificationsLayout {
 impl NotificationsLayout {
     /// Compute the popover for `count` raised notifications, opened outward
     /// from the notification/clock region of `bar` (pinned to `edge`) at the
-    /// desktop `scale` under `theme`.
+    /// desktop `scale` under `theme`. `card` answers how tall the one at an
+    /// index is at a width, and how much of its place it takes.
     ///
     /// The panel opens on the popover's side of the bar (above a bottom bar,
     /// below a top bar, to the inner side of a side bar), aligned to the
@@ -388,7 +414,7 @@ impl NotificationsLayout {
         scale: Scale,
         theme: &Theme,
         count: usize,
-        card_height: impl Fn(usize, u32) -> u32,
+        card: impl Fn(usize, u32) -> (u32, u8),
     ) -> Self {
         let metrics = theme.metrics();
         let corner_radius = scale.scale_length(metrics.window_corner_radius);
@@ -408,25 +434,27 @@ impl NotificationsLayout {
         // its own wrapped message needs, so a notice with two lines to say
         // says them instead of having the second cut off — and a long one
         // takes its room from the notices below it rather than from its own
-        // message.
+        // message. One arriving or leaving holds a share of its room.
         let mut room = available.saturating_sub(chrome.overhead.saturating_add(pad));
-        let mut heights = Vec::with_capacity(count.min(NOTIF_MAX_CARDS));
+        let mut slots = Vec::with_capacity(count.min(NOTIF_MAX_CARDS));
         for index in 0..count.min(NOTIF_MAX_CARDS) {
-            let height = card_height(index, inner_width).max(1);
-            let Some(left) = room.checked_sub(height.saturating_add(pad)) else {
+            let (height, presence) = card(index, inner_width);
+            let height = height.max(1);
+            let (share, strength) = card_frame(presence);
+            let slot = share_of(height.saturating_add(pad), share);
+            let Some(left) = room.checked_sub(slot) else {
                 break;
             };
             room = left;
-            heights.push(height);
+            slots.push((height, slot, strength));
         }
-        let shown = heights.len();
 
-        let content_height = if shown == 0 {
+        let content_height = if slots.is_empty() {
             0
         } else {
-            heights.iter().fold(pad, |total, height| {
-                total.saturating_add(height.saturating_add(pad))
-            })
+            slots
+                .iter()
+                .fold(pad, |total, (_, slot, _)| total.saturating_add(*slot))
         };
         let panel_height = chrome.overhead.saturating_add(content_height);
 
@@ -446,25 +474,40 @@ impl NotificationsLayout {
             .left()
             .saturating_add(chrome.content_left)
             .saturating_add(to_i32(pad));
-        let mut cards = Vec::with_capacity(shown);
+        // Toward the side of the screen the popover is nearer, so a card
+        // leaves by the shorter way.
+        let nearer_right = panel.center().x >= to_i32(screen.0 / 2);
+        let slide = scale.scale_length(NOTIF_SLIDE);
+        let mut cards = Vec::with_capacity(slots.len());
         let mut y = panel
             .top()
             .saturating_add(chrome.content_top)
             .saturating_add(to_i32(pad));
-        for (index, height) in heights.into_iter().enumerate() {
+        for (index, (height, slot, strength)) in slots.into_iter().enumerate() {
+            let away = to_i32(share_of(slide, u8::MAX - strength));
             cards.push(NotificationCard {
                 index,
                 card: Rect::new(inner_x, y, inner_width, height),
+                strength,
+                slide: if nearer_right { away } else { -away },
             });
-            y = y.saturating_add(to_i32(height)).saturating_add(to_i32(pad));
+            y = y.saturating_add(to_i32(slot));
         }
 
         Self {
             panel,
             corner_radius,
             anchor,
+            outward: outward(edge),
             cards,
         }
+    }
+
+    /// Where the popover's window stands `rise` pixels from rest toward the
+    /// bar.
+    #[must_use]
+    pub fn placed_at(&self, rise: i32) -> Point {
+        placed_at(self.panel, self.outward, rise)
     }
 
     /// Whether `point` lies within the popover panel.

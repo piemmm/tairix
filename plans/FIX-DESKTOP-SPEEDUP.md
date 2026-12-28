@@ -412,11 +412,11 @@ over-grabbing only routes further events to a child that ignores them. A
 `#[cfg(test)] fan_pointer` oracle keeps the old delivery as the differential
 reference.
 
-### C.3 Apps present the rect they changed
+### C.3 Apps present the rects they changed
 
-No ABI change is required: `lib/window`'s `WindowClient::present` already carries
-a per-present `DamageRect`. The decision is shared, not per-app —
-`tairix_window::present_damage` over `Repaint::{Nothing, Reported, Whole}`, with
+A present carries a list of rectangles (`DamageList`), so an app presents what
+moved and never the box around it. The decision is shared, not per-app —
+`tairix_window::present_damage_list` over `Repaint::{Nothing, Reported, Whole}`, with
 `damage_in` clipping a reported client-space rectangle onto the window (the app's
 own fail-closed step, since the session refuses one outside the surface).
 
@@ -429,8 +429,9 @@ own fail-closed step, since the session refuses one outside the surface).
    retained: every pixel outside the clip is the one already on screen.
    `Surface::with_clip` confines writes centrally (every primitive reaches
    pixels through `row_span_mut`), so no control needs changing.
-3. **Convert and present only that rectangle.** The conversion itself is not the
-   app's to write — it is `tairix_display::winframe::encode` (Stage J).
+3. **Convert and present only those rectangles**, each painted under a clip of
+   its own. The conversion itself is not the app's to write — it is
+   `tairix_display::winframe::encode` (Stage J).
 
 A round that changed the view but reported nothing presents the **whole window**,
 not nothing: over-covering costs pixels, under-covering leaves a stale frame,

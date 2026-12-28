@@ -1516,8 +1516,8 @@ struct Retained {
     pane: WindowPane,
     surface: Surface,
     /// Where the retained picture no longer matches the screen: a paint
-    /// refused, or a present failed, part-way through this rectangle.
-    torn: Option<DamageRect>,
+    /// refused, or a present failed, part-way through these rectangles.
+    torn: Option<DamageList>,
 }
 
 /// The live window channel an app owns, and the one window it may or may not
@@ -1671,23 +1671,39 @@ impl AppWindow {
         ended
     }
 
-    /// Draw `damage` of the window through `paint` and present that rectangle,
+    /// Draw `damage` of the window through `paint` and present that rectangle:
+    /// [`present_list`](Self::present_list) for one.
+    ///
+    /// # Errors
+    ///
+    /// [`present_list`](Self::present_list)'s, and [`DamageList::new`]'s for a
+    /// rectangle with no pixels.
+    pub fn present(
+        &mut self,
+        damage: DamageRect,
+        paint: impl FnMut(&mut Surface),
+    ) -> Result<(), Errno> {
+        self.present_list(&DamageList::new(&[damage])?, paint)
+    }
+
+    /// Draw each of `damage`'s rectangles of the window through `paint`, called
+    /// for one after another with the surface clipped to it, and present them,
     /// clipped to the window, with whatever an earlier present left torn.
     ///
     /// A region the session released while the window was hidden is re-attached
     /// and presented whole, because it holds none of the pixels a partial
     /// present would leave standing. With no window open, nothing of the
-    /// rectangle inside it, or the window still hidden, this is a no-op, so a
+    /// rectangles inside it, or the window still hidden, this is a no-op, so a
     /// loop need not sort its repaints by whether one is showing.
     ///
     /// # Errors
     ///
     /// [`Errno::NotAttached`] when the region could not be re-attached, and
     /// otherwise the session's refusal of the present.
-    pub fn present(
+    pub fn present_list(
         &mut self,
-        damage: DamageRect,
-        paint: impl FnOnce(&mut Surface),
+        damage: &DamageList,
+        mut paint: impl FnMut(&mut Surface),
     ) -> Result<(), Errno> {
         match self.try_present(damage, |surface| {
             paint(surface);
@@ -1698,20 +1714,20 @@ impl AppWindow {
         }
     }
 
-    /// [`present`](Self::present) for a paint that can refuse.
+    /// [`present_list`](Self::present_list) for a paint that can refuse.
     ///
     /// A refused paint presents nothing, so the window keeps showing its last
     /// frame; the pixels the paint may have left half-drawn are repainted by
-    /// the next present, whose paint is handed a clip covering them.
+    /// the next present, whose paint is handed clips covering them.
     ///
     /// # Errors
     ///
     /// `Ok(Err(_))` carries the paint's own refusal, with nothing presented;
-    /// the outer error is [`present`](Self::present)'s.
+    /// the outer error is [`present_list`](Self::present_list)'s.
     pub fn try_present<E>(
         &mut self,
-        damage: DamageRect,
-        paint: impl FnOnce(&mut Surface) -> Result<(), E>,
+        damage: &DamageList,
+        mut paint: impl FnMut(&mut Surface) -> Result<(), E>,
     ) -> Result<Result<(), E>, Errno> {
         let Some(held) = self.retained.as_mut() else {
             return Ok(Ok(()));
@@ -1729,20 +1745,22 @@ impl AppWindow {
         else {
             return Ok(Ok(()));
         };
-        let mut painted = Ok(());
-        held.surface.with_clip(
-            damage.x,
-            damage.y,
-            damage.width_px,
-            damage.height_px,
-            |surface| painted = paint(surface),
-        );
-        if painted.is_err() {
-            held.torn = Some(damage);
-            held.pane.covering = None;
-            return Ok(painted);
+        for part in damage.rects() {
+            let mut painted = Ok(());
+            held.surface
+                .with_clip(part.x, part.y, part.width_px, part.height_px, |surface| {
+                    painted = paint(surface);
+                });
+            if painted.is_err() {
+                held.torn = Some(damage);
+                held.pane.covering = None;
+                return Ok(painted);
+            }
         }
-        if let Err(err) = held.pane.present(&mut self.client, &held.surface, damage) {
+        if let Err(err) = held
+            .pane
+            .present_list(&mut self.client, &held.surface, &damage)
+        {
             held.torn = Some(damage);
             return Err(err);
         }

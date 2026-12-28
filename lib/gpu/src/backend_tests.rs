@@ -232,6 +232,7 @@ fn test(info: &DeviceInfo) -> Shared<Test> {
             Model::new(info.clone(), &[Depth::of(1)], NoPool).expect("a model"),
         ),
         info: info.clone(),
+        opened_ns: 0,
         clock: Arc::new(crate::device_tests::Clock::default()),
         backend: Test,
     }

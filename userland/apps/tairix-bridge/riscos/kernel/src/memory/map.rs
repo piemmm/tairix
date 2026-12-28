@@ -75,6 +75,28 @@ impl Memory {
         self.ceiling.pages()
     }
 
+    /// Those of them that are video memory: as many as the layout's screen
+    /// may hold, of those there are.
+    #[must_use]
+    pub const fn video_pages(&self) -> u32 {
+        let video = self.layout.screen.video() / PAGE_SIZE;
+        if video < self.ceiling.pages() {
+            video
+        } else {
+            self.ceiling.pages()
+        }
+    }
+
+    /// Whether page `page` is a screen's, and so video memory where the
+    /// machine has any.
+    #[must_use]
+    pub fn page_shows(&self, page: u32) -> bool {
+        matches!(
+            self.pages.get(page).holder,
+            Some(Holder::Area { area, .. }) if self.area_is_screen(area)
+        )
+    }
+
     /// Where page `page` is mapped and its RISC OS page flags; none for a
     /// page out of range. A free page, or one the kernel keeps, is mapped
     /// nowhere: -1.

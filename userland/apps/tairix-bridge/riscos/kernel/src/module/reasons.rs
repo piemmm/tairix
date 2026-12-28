@@ -271,7 +271,9 @@ impl Os<'_> {
     /// Enters `key`'s preferred incarnation as the application, its start
     /// entry in User mode with interrupts enabled, R0 the command line —
     /// its title and the parameters at `env` — and R12 its private word;
-    /// nothing for a module without one.
+    /// nothing for a module without one. A built-in's Rust runs on either
+    /// profile, so it declares neither: BASIC's programs are what they were
+    /// written for.
     fn enter_it(&mut self, key: ModuleKey, env: u32) -> Result<(), Fail> {
         let Some(module) = self.world.modules.get(key) else {
             return Ok(());
@@ -288,9 +290,13 @@ impl Os<'_> {
         }
         let title = shape.code.wrapping_add(shape.header.get(Field::Title));
         self.start_application(env, shape.code, title)?;
+        let declares = shape.origin.builtin().is_none().then_some(shape.bits);
+        let Ok(bits) = self.hold_program(declares) else {
+            return Err(self.no_memory());
+        };
         let entry = start_entry(shape.code, start);
         let command = self.world.env.buffers.command;
-        Err(self.enter_application(shape.bits, entry, |user| {
+        Err(self.enter_application(bits, entry, |user| {
             user[0] = command;
             user[12] = private;
         }))

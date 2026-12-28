@@ -15,14 +15,16 @@ use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{command, modules_with, Session, DISC};
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Outcome, Wait};
 use tairix_riscos_kernel::swi::os::{
-    PLOT, READ_MODE_VARIABLE, READ_POINT, READ_VDU_VARIABLES, SPRITE_OP, WRITE_C,
+    BYTE, PLOT, READ_MODE_VARIABLE, READ_POINT, READ_VDU_VARIABLES, SCREEN_MODE, SPRITE_OP, WRITE_C,
 };
 use tairix_riscos_kernel::swi::{font, wimp};
 
+/// Where a test writes what it asks of the drivers, the answers after it.
+const ASKED: u32 = 0xA300;
 /// Where a test writes a window's block.
 const DEFINITION: u32 = 0xA000;
 /// A window block's words before its icons.
@@ -914,6 +916,154 @@ fn an_update_and_a_forced_redraw_draw_the_box_where_it_shows() {
     assert_eq!(redrawn(&mut s, handle), [[300, 300, 600, 450]]);
 }
 
+/// `Wimp_UpdateWindow` of a box a task draws over where part of it already
+/// waits to be drawn again: RISC OS 5.30 gives the rest of it alone, below
+/// what waits, then above, left and right, and nothing where all of it does.
+#[test]
+fn an_update_leaves_out_what_already_waits_to_be_drawn_again() {
+    const BOXED: [i32; 4] = [0, -300, 300, 0];
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let in_window = |rects: Vec<[i32; 4]>| -> Vec<[i32; 4]> {
+        rects
+            .into_iter()
+            .map(|[x0, y0, x1, y1]| [x0 - 200, y0 - 500, x1 - 200, y1 - 500])
+            .collect()
+    };
+    let named = |rect: [i32; 4]| {
+        let mut words = vec![handle];
+        words.extend(words_of(rect));
+        words
+    };
+    for (waiting, given) in [
+        (
+            [100, -200, 200, -100],
+            &[
+                [0, -300, 300, -200],
+                [0, -100, 300, 0],
+                [0, -200, 100, -100],
+                [200, -200, 300, -100],
+            ][..],
+        ),
+        ([0, -300, 300, -150], &[[0, -150, 300, 0]]),
+        (BOXED, &[]),
+    ] {
+        swi(&mut s, wimp::FORCE_REDRAW, &named(waiting)).expect("forced");
+        let updated = rectangles(&mut s, wimp::UPDATE_WINDOW, &named(BOXED));
+        assert_eq!(in_window(updated), given, "{waiting:?} waiting");
+        let drawn = redrawn(&mut s, handle);
+        assert_eq!(in_window(drawn), [waiting], "still to be drawn");
+    }
+}
+
+/// The rows of the open windows' surfaces the desktop is told were drawn on
+/// since it last asked, each run's first and last.
+fn told(s: &mut Session) -> Vec<(u32, u32)> {
+    let mut os = s.kernel.os();
+    let desktop = os.wimp_desktop().expect("the Wimp's desktop");
+    let mut runs = Vec::new();
+    (desktop.damage)(&mut os, &mut |_, first, last| runs.push((first, last)));
+    runs
+}
+
+/// The desktop takes the rows it is told of at the end of each turn, and a
+/// task may draw for many: rows told of before what it drew is kept in them
+/// would be taken as they were before it drew, and not again.
+#[test]
+fn rows_are_told_drawn_once_what_was_drawn_is_kept_in_them() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    told(&mut s);
+    // A redraw begun and its rectangle cleared to Wimp colour `colour`.
+    let begin = |s: &mut Session, colour: u32| {
+        s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+        let begun = swi(s, wimp::REDRAW_WINDOW, &[0, BLOCK]);
+        assert_eq!(begun.map(|r| r.r[0]), Ok(MORE));
+        swi(s, wimp::SET_COLOUR, &[behind(colour)]).expect("set");
+        swi(s, WRITE_C, &[16]).expect("cleared");
+        assert_eq!(told(s), [], "none while its task draws");
+    };
+    begin(&mut s, 11);
+    assert_eq!(
+        swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]),
+        Ok(0)
+    );
+    assert_eq!(told(&mut s), [(0, 149)]);
+    assert_eq!(at(&mut s, (0, 0)), RED);
+    assert_eq!(told(&mut s), [], "once");
+
+    let whole = {
+        let mut words = vec![handle];
+        words.extend(words_of(EXTENT));
+        words
+    };
+    swi(&mut s, wimp::FORCE_REDRAW, &whole).expect("forced");
+    begin(&mut s, 0);
+    // A task that polls in the middle of its loop has left it.
+    drained_with(&mut s, NULLS_MASKED);
+    assert_eq!(told(&mut s), [(0, 149)], "a loop left kept too");
+    assert_eq!(at(&mut s, (0, 0)), WHITE);
+}
+
+/// The graphics colours a task finds as it is given each rectangle, by either
+/// loop, are its window's work area's own, whatever they were before: RISC OS
+/// 5.30 was probed setting both, and a task that draws with neither set
+/// relies on it.
+#[test]
+fn each_rectangle_is_given_with_the_work_area_s_own_colours() {
+    const BLACK: u32 = 0;
+    /// Two boxes that do not touch, and a pixel within each.
+    const APART: [([i32; 4], (u32, u32)); 2] = [
+        ([0, -40, 40, 0], (5, 5)),
+        ([200, -140, 240, -100], (105, 55)),
+    ];
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    redrawn(&mut s, handle);
+    let named = |rect: [i32; 4]| {
+        let mut words = vec![handle];
+        words.extend(words_of(rect));
+        words
+    };
+    let redden = |s: &mut Session| {
+        swi(s, wimp::SET_COLOUR, &[11]).expect("red");
+        swi(s, wimp::SET_COLOUR, &[behind(11)]).expect("red behind");
+    };
+    // What a point plotted in each colour leaves at `(x, y)`.
+    let plotted = |s: &mut Session, (x, y): (u32, u32)| {
+        let across = VISIBLE[0].cast_unsigned() + 2 * x;
+        let up = VISIBLE[3].cast_unsigned() - 2 * (y + 1);
+        [69, 71].map(|how| {
+            swi(s, PLOT, &[how, across, up]).expect("plotted");
+            seen(s, (x, y))
+        })
+    };
+    for (boxed, _) in APART {
+        swi(&mut s, wimp::FORCE_REDRAW, &named(boxed)).expect("forced");
+    }
+    redden(&mut s);
+    let mut more = with_block(&mut s, wimp::REDRAW_WINDOW, &[handle]).map(drop);
+    for (_, within) in APART {
+        assert_eq!(more, Ok(()));
+        assert_eq!(plotted(&mut s, within), [BLACK, GREY], "a redraw's");
+        redden(&mut s);
+        more = swi_number(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(drop);
+    }
+    let (boxed, within) = APART[0];
+    with_block(&mut s, wimp::UPDATE_WINDOW, &named(boxed)).expect("begun");
+    assert_eq!(plotted(&mut s, within), [BLACK, GREY], "an update's");
+}
+
 #[test]
 fn setting_an_icon_s_state_draws_it_again_though_nothing_changed() {
     let mut s = wimp_session();
@@ -984,7 +1134,6 @@ fn a_redraw_clears_to_the_work_area_s_colour_and_holds_what_the_task_draws() {
 #[test]
 fn a_redraw_is_drawn_at_the_screen_s_coordinates_whatever_draws_it() {
     const TEXT: u32 = 0xA200;
-    const ASKED: u32 = 0xA300;
     const BLACK: u32 = 0;
     let mut s = font_session(None);
     initialise(&mut s, "Probe", Some(&[]));
@@ -1073,7 +1222,6 @@ fn a_redraw_is_drawn_at_the_screen_s_coordinates_whatever_draws_it() {
 /// OS 5.30, which draws a redraw on the screen itself.
 #[test]
 fn a_task_writing_the_screen_s_memory_in_its_rectangle_draws_in_its_window() {
-    const ASKED: u32 = 0xA300;
     let mut s = wimp_session();
     initialise(&mut s, "Probe", Some(&[]));
     let handle = create(&mut s, FURNISHED, &[]);
@@ -1101,6 +1249,7 @@ fn a_task_writing_the_screen_s_memory_in_its_rectangle_draws_in_its_window() {
     let pixels = |units: i32| u32::try_from(units >> desktop.eig).unwrap();
     let at =
         start + (desktop.height - pixels(VISIBLE[3]) + y) * line + (pixels(VISIBLE[0]) + x) * 4;
+    s.kernel.os().free_screen();
     s.kernel
         .os()
         .write_word(at, WHITE)
@@ -1130,9 +1279,151 @@ fn a_task_writing_the_screen_s_memory_in_its_rectangle_draws_in_its_window() {
     assert_eq!(pixel(&mut s, x + 1, y), GREY, "and nothing beside it");
 }
 
+/// Whether what the task writes goes at the graphics cursor, as `OS_Byte` 117
+/// tells of the drivers.
+fn text_at_graphics(s: &mut Session) -> bool {
+    swi(s, BYTE, &[117]).expect("read").r[1] & 1 << 5 != 0
+}
+
+/// Text put at the text cursor again, as a task may at any time.
+fn text_at_text(s: &mut Session) {
+    swi(s, WRITE_C, &[4]).expect("VDU 4");
+    assert!(!text_at_graphics(s));
+}
+
+/// Where genuine RISC OS 5.30's Wimp was probed putting a task's text at the
+/// graphics cursor, and where it leaves it as the task had it.
+#[test]
+fn a_task_s_text_is_put_at_the_graphics_cursor_where_genuine_risc_os_puts_it() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    assert!(!text_at_graphics(&mut s), "not until it polls");
+    let _ = poll(&mut s, 0);
+    assert!(text_at_graphics(&mut s), "its first poll");
+    text_at_text(&mut s);
+    let _ = poll(&mut s, 0);
+    assert!(!text_at_graphics(&mut s), "its next leaves it");
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert!(!text_at_graphics(&mut s), "an opening leaves it");
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[handle])
+        .expect("the block");
+    swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).expect("begun");
+    assert!(text_at_graphics(&mut s), "a rectangle");
+    text_at_text(&mut s);
+    swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("its last");
+    assert!(text_at_graphics(&mut s), "after the last");
+    text_at_text(&mut s);
+    let mode = swi(&mut s, SCREEN_MODE, &[1]).expect("read").r[1];
+    swi(&mut s, wimp::SET_MODE, &[mode]).expect("the desktop's own");
+    assert!(text_at_graphics(&mut s), "a mode set");
+    text_at_text(&mut s);
+    let _ = poll(&mut s, 0);
+    assert!(text_at_graphics(&mut s), "and its first poll after");
+    swi(&mut s, wimp::COMMAND_WINDOW, &[ASKED]).expect("opened");
+    assert!(!text_at_graphics(&mut s), "a command window is text's own");
+    swi(&mut s, wimp::COMMAND_WINDOW, &[u32::MAX]).expect("closed");
+    assert!(text_at_graphics(&mut s), "closed again");
+}
+
+/// A program that prints where it moved the graphics cursor to, as much old
+/// software does, prints in its window.
+#[test]
+fn what_a_task_prints_in_its_rectangle_shows_in_its_window() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let handle = create(&mut s, FURNISHED, &[]);
+    drained_with(&mut s, NULLS_MASKED);
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    s.kernel
+        .os()
+        .write_words(BLOCK, &[handle])
+        .expect("the block");
+    swi(&mut s, wimp::REDRAW_WINDOW, &[0, BLOCK]).expect("begun");
+    let [left, _, _, top] = words_of(VISIBLE);
+    swi(&mut s, PLOT, &[4, left + 20, top - 20]).expect("moved to");
+    swi(&mut s, WRITE_C, &[b'I'.into()]).expect("printed");
+    swi(&mut s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("its last");
+    let inked = (0..8 * 8)
+        .filter(|n| pixel(&mut s, 10 + n % 8, 10 + n / 8) == 0)
+        .count();
+    assert!((8..40).contains(&inked), "{inked} pixels of a letter");
+}
+
+/// On a desktop of fewer colours a task plots by their numbers, and finds the
+/// same numbers in its window whatever was drawn over the screen since: its
+/// window keeps them beside the colours the desktop shows.
+#[test]
+fn a_task_reads_back_the_colour_numbers_it_plotted_on_a_desktop_of_fewer_colours() {
+    // Colour 10 is green among the Wimp's sixteen; 9 of the 256 has two of
+    // green and one of red.
+    for (depth, number) in [(Depth::Bits4, 10), (Depth::Bits8, 9)] {
+        let mut s = wimp_session();
+        s.kernel.os().set_desktop_depth(depth).expect("its depth");
+        initialise(&mut s, "Probe", Some(&[]));
+        let handle = create(&mut s, FURNISHED, &[]);
+        drained_with(&mut s, NULLS_MASKED);
+        open(&mut s, handle, VISIBLE, [0, 0], TOP);
+        redrawn(&mut s, handle);
+        let mut update = vec![handle];
+        update.extend([0, -300, 400, 0].map(i32::cast_unsigned));
+        let begun = |s: &mut Session| {
+            s.kernel
+                .os()
+                .write_words(BLOCK, &update)
+                .expect("the block");
+            let more = swi(s, wimp::UPDATE_WINDOW, &[0, BLOCK]).map(|r| r.r[0]);
+            assert_eq!(more, Ok(MORE), "{depth:?}");
+        };
+        let ended = |s: &mut Session| {
+            let more = swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).map(|r| r.r[0]);
+            assert_eq!(more, Ok(0), "{depth:?}");
+        };
+        begun(&mut s);
+        for byte in [18, 0, number] {
+            swi(&mut s, WRITE_C, &[byte]).expect("the colour");
+        }
+        // Two pixels together, an odd one and an even one, across and down.
+        let at = [(33, 40), (34, 40), (33, 41)];
+        let point = |(x, y): (u32, u32)| [200 + 2 * x, 500 - 2 * (y + 1)];
+        for pixel in at {
+            let [x, y] = point(pixel);
+            swi(&mut s, PLOT, &[69, x, y]).expect("a point");
+        }
+        ended(&mut s);
+        let list = [148, 6, u32::MAX];
+        s.kernel.os().write_words(ASKED, &list).expect("the list");
+        swi(&mut s, READ_VDU_VARIABLES, &[ASKED, ASKED + 64]).expect("read");
+        let start = s.kernel.os().read_word(ASKED + 64).expect("the screen");
+        let line = s.kernel.os().read_word(ASKED + 68).expect("its lines");
+        let height = s.kernel.os().desktop_screen().height;
+        let over = vec![0x55; (line * height) as usize];
+        s.kernel.os().free_screen();
+        s.kernel
+            .os()
+            .write_bytes(start, &over)
+            .expect("other windows drawn");
+        begun(&mut s);
+        for pixel in at {
+            let read = swi(&mut s, READ_POINT, &point(pixel)).expect("read");
+            assert_eq!(read.r[2], number, "{pixel:?} at {depth:?}");
+        }
+        let beside = seen(&mut s, (35, 40));
+        assert_ne!(beside, number, "{depth:?}");
+        ended(&mut s);
+        let shown = at.map(|(x, y)| pixel(&mut s, x, y));
+        let [red, green, blue, _] = shown[0].to_le_bytes();
+        assert!(green > red && green > blue, "{shown:X?} at {depth:?}");
+        assert_eq!(shown, [shown[0]; 3]);
+        assert_eq!(pixel(&mut s, 32, 40), GREY, "{depth:?}");
+    }
+}
+
 /// The graphics window and origin, in the screen's pixels and OS units.
 fn windowed(s: &mut Session) -> [i32; 6] {
-    const ASKED: u32 = 0xA300;
     s.kernel
         .os()
         .write_words(ASKED, &[128, 129, 130, 131, 136, 137, u32::MAX])
@@ -1240,7 +1531,6 @@ fn a_loop_with_output_switched_to_a_sprite_draws_there() {
 /// drawing on the screen, is no business of output going elsewhere.
 #[test]
 fn a_task_in_its_own_mode_drawing_into_a_sprite_keeps_its_output_there() {
-    const ASKED: u32 = 0xA300;
     // `ScreenStart` and `Log2BPP`: where output goes and its depth.
     let output = |s: &mut Session| {
         s.kernel

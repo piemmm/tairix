@@ -8,14 +8,14 @@
 //! window gives its surface back.
 
 use tairix_image::{sprite_area, SpriteMode, SPRITE_HEADER_LEN as SPRITE_HEADER};
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
 use tairix_riscos_kernel::swi::X;
 
 const AREA_HEADER: u32 = sprite_area::LEN;
 /// The bytes of a pixel.
-const PIXEL: u32 = DesktopScreen::PIXEL_BYTES;
+pub(crate) const PIXEL: u32 = (1 << Depth::Bits32.log2_bpp()) / 8;
 /// The area's access: none for User mode, as the screen's own is kept.
 const PRIVILEGED_ONLY: u32 = 2;
 /// The area flags: its access, and not to be dragged in the Task Manager.

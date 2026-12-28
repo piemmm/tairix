@@ -864,6 +864,12 @@ notices are dropped by its pid. The area holds at most
 source, so no program can grow the session without limit or crowd every other
 source out; a raise past either is refused `LimitExceeded`.
 
+A notice leaves by itself once it has been read
+([taskbar](taskbar.md#how-a-notification-leaves)); the producer is not told,
+and its clear of one already gone does nothing. The loop steps the notices with
+its other animations and parks until the next of them has been read, and
+records when the last on screen has gone (`NOTICES_LEFT`, event 20057).
+
 A notice newly shown makes its severity's sound
 (`tairix_taskbar::arrival_sound`, through [`soundd`](../userland/soundd.md)):
 `Notification` for information and success, `Warning`, and `Error` for a
@@ -1791,11 +1797,12 @@ panel, and presents each as a compositor window:
   the pixels it has, catching no pointer, until its departure ends — or a
   window taking the screen ends it — and is then removed. A present that owes it
   nothing while its motion stands where it was last placed lays nothing out;
-- the hover window picker, the notification popover, the Switchboard
-  capsule's instrument readout, the volume panel and the network readout are
-  presented the same way while each is open (`PickerLayout` /
-  `NotificationsLayout` / `ReadoutLayout` / `SoundPanelLayout`), and each
-  window is removed the moment its surface closes.
+- the notification popover (`NotificationsLayout`) is presented exactly so,
+  rising with its first card and sinking away with its last;
+- the hover window picker, the Switchboard capsule's instrument readout, the
+  volume panel and the network readout are placed at rest while each is open
+  (`PickerLayout` / `ReadoutLayout` / `SoundPanelLayout`), and each window is
+  removed the moment its surface closes.
 
 Every one of them is placed asking for the theme's `chrome_backdrop_blur`,
 because each is drawn on the session's floating ground — as is every surface of

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-riscos-qemu-aarch64"
-description = "plans/RISCOS-EMULATOR.md RO55 QEMU integration test: boot the graphical desktop on the aarch64 virt board, write an Obey file at a terminal, run it through TAIRiX Bridge as the desktop hands a document over, and pass once the screen it writes to is on the desktop; and the same of a program that stops at an Archimedes's chips and is moved to machine mode"
+description = "plans/RISCOS-EMULATOR.md RO55 QEMU integration test: boot the graphical desktop on the aarch64 virt board, write an Obey file at a terminal, run it through TAIRiX Bridge as the desktop hands a document over, and pass once the screen it writes to, its debugger and its machine's window are on the desktop; and the same of a program that stops at an Archimedes's chips and is moved to machine mode, once the notice of it has been read and has left the screen by itself"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -4,10 +4,12 @@
 
 use tairix_riscos_arm::psr;
 
+use crate::clock::Moment;
 use crate::input::InputEvent;
-use crate::memory::layout::{APPLICATION, RISC_OS_5};
+use crate::memory::layout::{APPLICATION, RISC_OS_5, SHARED};
 use crate::memory::Bits;
-use crate::os::{Ended, Fail, Outcome, Regs, Wait, SLICE};
+use crate::os::call::{ASKED, SWI_WORK};
+use crate::os::{Ended, Entry, Fail, Outcome, Regs, Returned, Target, Wait, SLICE};
 use crate::swi::os::exit::ABEX;
 use crate::swi::os::{ADD_CALLBACK, SET_CALLBACK};
 use crate::swi::os::{
@@ -15,7 +17,7 @@ use crate::swi::os::{
     INT_OFF, INT_ON, READ_C, READ_LINE32, REMOVE_TICKER_EVENT, UPCALL,
 };
 use crate::swi::X;
-use crate::testkit::{asm, with_application, Session, CODE, DATA, SWI_AT};
+use crate::testkit::{asm, with_application, Session, Words, CODE, DATA, SWI_AT};
 use crate::vectors;
 
 fn session() -> Session {
@@ -308,7 +310,10 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
         note(os, |work| work.interrupted += 1);
         Ok(())
     },
-    latch: |os, now| note(os, |work| work.latched_to = now),
+    latch: |os, now| {
+        note(os, |work| work.latched_to = now.tick());
+        false
+    },
     deadline: |_| None,
     next_frame: crate::output::next_tick,
     desktop: crate::output::no_desktop,
@@ -326,7 +331,8 @@ const NOTING: crate::output::VduDrivers = crate::output::VduDrivers {
 };
 
 /// A place the host gives on what the screen shows is moved by where that
-/// lies on the screen, as a command window's box lies on the desktop's.
+/// lies on the screen, as a command window's box lies on the desktop's; a
+/// button or a movement, which names no place, is not.
 #[test]
 fn a_pointer_on_part_of_the_screen_is_placed_from_that_part_s_corner() {
     let mut s = crate::testkit::boot_vdu(
@@ -342,11 +348,21 @@ fn a_pointer_on_part_of_the_screen_is_placed_from_that_part_s_corner() {
         InputEvent::Pointer {
             x: 10,
             y: 20,
-            buttons: 0,
+            buttons: 4,
         },
     );
     s.kernel.os().take_input().expect("taken");
     assert_eq!(s.kernel.os().mouse_position(), (490, 628));
+    s.arrive(
+        0,
+        InputEvent::Motion {
+            dx: 1,
+            dy: 1,
+            buttons: 0,
+        },
+    );
+    s.kernel.os().take_input().expect("taken");
+    assert_eq!(s.kernel.os().mouse_position(), (492, 630));
 }
 
 #[test]
@@ -366,7 +382,7 @@ fn the_frames_passed_are_latched_for_the_chips_whatever_the_guest_masks() {
     s.enter(Bits::Bit32, at, [0; 13]);
     s.arrive(10, InputEvent::Key(b'k'));
     // The run's slice ends a hundred instructions in, after the wait.
-    s.kernel.os().world.since_word = SLICE - 100;
+    s.kernel.os().world.pace.since_word = SLICE - 100;
     assert_eq!(s.run(1000), Outcome::Budget, "spinning, interrupts masked");
     assert_eq!(s.clock.get(), 10, "the clock moved on mid-run");
     let work = frame_work(&mut s);
@@ -411,11 +427,12 @@ fn read_c_waits_for_a_key_and_is_performed_again_when_one_comes() {
 fn a_timed_read_keeps_its_deadline_across_waits_and_times_out() {
     let mut s = session();
     let outcome = s.start_swi(X | BYTE, registers(&[129, 100, 0]));
-    assert_eq!(outcome, Outcome::Waiting(Wait::Input { until: Some(100) }));
+    let until = Some(Moment::of_tick(100));
+    assert_eq!(outcome, Outcome::Waiting(Wait::Input { until }));
     s.clock.set(60);
     assert_eq!(
         s.resume(),
-        Outcome::Waiting(Wait::Input { until: Some(100) }),
+        Outcome::Waiting(Wait::Input { until }),
         "the same deadline, not a new one"
     );
     s.clock.set(100);
@@ -776,6 +793,190 @@ fn tickerv_is_called_once_a_centisecond_and_a_late_interrupt_makes_up_a_second_a
     s.clock.set(1005);
     s.run(100);
     assert_eq!(s.peek(DATA), 105, "a second made up, the rest dropped");
+}
+
+/// The host as it stands, asked and given nothing yet: how it is to be
+/// heard from here.
+fn heard(s: &Session, due_from: Option<u32>, ends_turn: bool) {
+    *s.words.borrow_mut() = Words {
+        due_from,
+        ends_turn,
+        ..Words::default()
+    };
+}
+
+/// User code at `at` counting in R0 for ever, two instructions a count.
+fn count_for_ever(s: &mut Session, at: u32) {
+    s.poke(at, &[asm::add(0, 0, 1), asm::b(at + 4, at)]);
+    s.enter(Bits::Bit32, at, [0; 13]);
+}
+
+#[test]
+fn a_busy_guest_s_host_is_asked_often_and_given_a_word_once_a_slice_where_it_wants_none() {
+    // At ten million instructions a second, twice in every millisecond.
+    const { assert!(ASKED <= 10_000_000 / 2_000) };
+    let mut s = session();
+    spin(&mut s);
+    heard(&s, None, false);
+    s.run(2 * SLICE);
+    let words = s.words.borrow();
+    assert_eq!(words.given, 2);
+    // The word a slice ends with needs no asking.
+    let a_slice = u32::try_from(SLICE / ASKED).unwrap() - 1;
+    assert_eq!(words.asked, 2 * a_slice);
+}
+
+/// What a SWI does is not the processor's work, so nothing else would tell
+/// that a guest running one after another has been at it a while.
+#[test]
+fn a_guest_of_nothing_but_swis_is_asked_after_as_many_as_make_the_work() {
+    const PASSES: u64 = 1600;
+    let mut s = session();
+    s.poke(CODE, &[asm::swi(X | INT_ON), asm::b(CODE + 4, CODE)]);
+    s.enter(Bits::Bit32, CODE, [0; 13]);
+    heard(&s, None, false);
+    s.run(2 * PASSES);
+    let least = u32::try_from(PASSES * SWI_WORK / ASKED).unwrap();
+    let asked = s.words.borrow().asked;
+    assert!((least..=least + 1).contains(&asked), "{asked}, not {least}");
+}
+
+/// A machine too slow to do a slice's work in a centisecond still takes each
+/// clock interrupt as it falls due, not a slice's worth at once.
+#[test]
+fn a_word_the_host_wants_is_given_at_once_and_the_clock_s_due_work_with_it() {
+    let mut s = session();
+    counter(&mut s, CODE);
+    s.user_swi(X | CLAIM, registers(&[vectors::TICKER.0, CODE, DATA]));
+    spin(&mut s);
+    heard(&s, Some(1), false);
+    // The claimant's own instructions come out of the run's.
+    s.run(10 * ASKED);
+    let words = s.words.borrow();
+    assert!((9..=10).contains(&words.asked), "asked {}", words.asked);
+    assert_eq!(words.given, words.asked, "each wanted and given");
+    drop(words);
+    let taken = u64::from(s.peek(DATA));
+    let passed = s.clock.get();
+    assert!(
+        (passed - 1..=passed).contains(&taken),
+        "{taken} interrupts in {passed} centiseconds, the last perhaps still to come"
+    );
+}
+
+#[test]
+fn a_turn_the_host_ends_ends_the_run_there_and_not_the_next() {
+    let mut s = session();
+    count_for_ever(&mut s, CODE);
+    heard(&s, Some(3), true);
+    assert_eq!(s.run(SLICE), Outcome::Budget);
+    assert_eq!(s.words.borrow().given, 1);
+    let counted = u64::from(s.regs().r[0]) * 2;
+    let least = 3 * ASKED;
+    assert!(
+        (least..=least + 2).contains(&counted),
+        "ended where the word was given: {counted}, not {least}"
+    );
+    // The kernel's own work between runs may be given such a word too.
+    heard(&s, Some(1), true);
+    s.charged(|os| {
+        for _ in 0..ASKED {
+            os.yield_point().expect("carried on");
+        }
+    });
+    assert!(s.words.borrow().given > 0);
+    heard(&s, None, false);
+    s.run(SLICE);
+    let more = u64::from(s.regs().r[0]) * 2 - counted;
+    assert!(more >= SLICE - 2, "the next has all of its own: {more}");
+}
+
+/// Code the kernel called is never left half done for another context's turn:
+/// it runs on to its return, and the run ends there.
+#[test]
+fn a_turn_ended_inside_a_call_ends_once_the_call_has_returned() {
+    // The claimant's counts, a turn's end falling due many times within.
+    let counts = u32::try_from(8 * ASKED).unwrap();
+    let mut s = session();
+    // A ByteV claimant counting to R4's number, then telling it returned.
+    s.poke(
+        CODE,
+        &[
+            asm::mov(3, 0),
+            asm::add(3, 3, 1),
+            asm::cmp(3, 4),
+            asm::when(asm::Condition::Ne, asm::b(CODE + 12, CODE + 4)),
+            asm::str(3, 12, 0),
+            asm::claim(),
+        ],
+    );
+    s.user_swi(X | CLAIM, registers(&[vectors::BYTE.0, CODE, DATA]));
+    let after = SWI_AT + 4;
+    s.poke(
+        SWI_AT,
+        &[
+            asm::swi(X | BYTE),
+            asm::add(5, 5, 1),
+            asm::b(SWI_AT + 8, after),
+        ],
+    );
+    s.enter(Bits::Bit32, SWI_AT, registers(&[0x80, 0, 0, 0, counts]));
+    heard(&s, Some(2), true);
+    assert_eq!(s.run(SLICE), Outcome::Budget);
+    assert_eq!(s.peek(DATA), counts, "the call ran to its return");
+    assert_eq!(s.regs().r[5], 0, "and the program no further");
+}
+
+/// The kernel's own code runs while no task's slot is current, as it starts,
+/// and takes the clock's interrupts then as at any time: a 26-bit kernel's
+/// through the vectors in the zero page at nought.
+#[test]
+fn an_interrupt_with_no_slot_current_is_taken_and_returned_from() {
+    for layout in [&RISC_OS_5, &SHARED] {
+        let bits = layout.kernel_bits();
+        let mut s = crate::testkit::boot(layout);
+        assert_eq!(s.kernel.memory().current_slot(), None);
+        let mut os = s.kernel.os();
+        let at = os.rma_claim(0x100).expect("room");
+        let count = at + 0x80;
+        os.write_words(count, &[0]).expect("written");
+        // A TickerV claimant, and a routine counting 16 askings' worth.
+        let routine = at + 0x20;
+        os.write_words(
+            at,
+            &[
+                asm::ldr(11, 12, 0),
+                asm::add(11, 11, 1),
+                asm::str(11, 12, 0),
+                asm::mov_pc_lr(),
+            ],
+        )
+        .expect("written");
+        os.write_words(
+            routine,
+            &[
+                asm::add(0, 0, 1),
+                asm::cmp(0, 1),
+                asm::when(asm::Condition::Ne, asm::b(routine + 8, routine)),
+                asm::mov_pc_lr(),
+            ],
+        )
+        .expect("written");
+        let mut claim = Regs::new(registers(&[vectors::TICKER.0, at, count]));
+        os.perform(X | CLAIM, &mut claim).expect("claimed");
+        heard(&s, Some(1), false);
+        // Interrupts that never return would hold the call for ever.
+        s.stop_after.set(Some(100));
+        let passes = u32::try_from(16 * ASKED / 3).unwrap();
+        let mut regs = Regs::new(registers(&[0, passes]));
+        let target = Target {
+            address: routine,
+            bits,
+        };
+        let called = s.kernel.os().call(target, &mut regs, Entry::SupervisorIrq);
+        assert_eq!(called, Ok(Returned::Plain), "{bits:?}");
+        assert!(s.peek(count) >= 15, "{bits:?}: {} taken", s.peek(count));
+    }
 }
 
 #[test]

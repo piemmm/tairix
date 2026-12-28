@@ -108,6 +108,15 @@ pub(crate) const fn outward(edge: Edge) -> (i32, i32) {
     }
 }
 
+/// Where `panel`'s window stands `rise` pixels from rest toward the bar, the
+/// popover opening `outward` from it.
+pub(crate) const fn placed_at(panel: Rect, (x, y): (i32, i32), rise: i32) -> Point {
+    Point::new(
+        panel.left().saturating_sub(x.saturating_mul(rise)),
+        panel.top().saturating_sub(y.saturating_mul(rise)),
+    )
+}
+
 /// Saturating `usize` → `u32`.
 pub(crate) fn to_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)

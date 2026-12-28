@@ -7354,7 +7354,9 @@ fn context_commands_list_covers_every_variant_once() {
 fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
     use crate::chrome::{context_choice_from_item, ContextChoice, CONTEXT_COMMANDS};
     use crate::open_with::OPEN_WITH_QUICK_MAX;
-    use tairix_abi::window_ipc::{AppMenuItemId, RiscOsMachineMode};
+    use tairix_abi::window_ipc::{
+        AppMenuItemId, RiscOsColours, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+    };
 
     // The numbering runs: the commands in CONTEXT_COMMANDS order, the Rename
     // row's quick-entry field, a block as long as a plate offers candidates,
@@ -7389,35 +7391,23 @@ fn the_context_menu_row_ids_are_the_inverse_of_the_command_list() {
             Some(ContextChoice::OpenWithRiscOs(application))
         );
     }
-    let machine_modes = first_riscos + riscos_max;
-    for (offset, mode) in [
-        RiscOsMachineMode::Automatic(None),
-        RiscOsMachineMode::On(tairix_abi::window_ipc::RiscOsMachine::Archimedes),
-        RiscOsMachineMode::Off,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(
-            context_choice_from_item(id(machine_modes + offset)),
-            Some(ContextChoice::RiscOsMachineMode(mode))
-        );
+    let mut next = first_riscos + riscos_max;
+    for choice in [
+        ContextChoice::RiscOsMachineMode(RiscOsMachineMode::Automatic(None)),
+        ContextChoice::RiscOsMachineMode(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+        ContextChoice::RiscOsMachineMode(RiscOsMachineMode::Off),
+        ContextChoice::RiscOsProfile(RiscOsProfile::Declared),
+        ContextChoice::RiscOsProfile(RiscOsProfile::Bits26),
+        ContextChoice::RiscOsProfile(RiscOsProfile::Bits32),
+        ContextChoice::RiscOsColours(RiscOsColours::Automatic),
+        ContextChoice::RiscOsColours(RiscOsColours::Sixteen),
+        ContextChoice::RiscOsColours(RiscOsColours::TwoHundredAndFiftySix),
+        ContextChoice::RiscOsColours(RiscOsColours::Millions),
+    ] {
+        assert_eq!(context_choice_from_item(id(next)), Some(choice));
+        next += 1;
     }
-    let profiles = machine_modes + 3;
-    for (offset, profile) in [
-        tairix_abi::window_ipc::RiscOsProfile::Declared,
-        tairix_abi::window_ipc::RiscOsProfile::Bits26,
-        tairix_abi::window_ipc::RiscOsProfile::Bits32,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(
-            context_choice_from_item(id(profiles + offset)),
-            Some(ContextChoice::RiscOsProfile(profile))
-        );
-    }
-    let new_folder = profiles + 3;
+    let new_folder = next;
     assert_eq!(
         context_choice_from_item(id(new_folder)),
         Some(ContextChoice::NewFolder)
@@ -8040,15 +8030,16 @@ fn the_rule_before_the_risc_os_applications_stands_before_the_first_shown() {
 }
 
 /// A RISC OS application the registry keeps shows its choices on the
-/// selection's plate: Machine Mode ▸ and Processor ▸, the one chosen of each
-/// marked and each kept up as it is chosen.
+/// selection's plate: Machine Mode ▸, Processor ▸ and Colours ▸, the one
+/// chosen of each marked and each kept up as it is chosen.
 #[test]
 fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
     use crate::chrome::{
         context_choice_from_item, context_menu, ContextChoice, ContextMenuModel, ContextQuick,
     };
     use tairix_abi::window_ipc::{
-        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsColours, RiscOsMachine,
+        RiscOsMachineMode, RiscOsProfile,
     };
 
     let mut browser = Browser::open_root(activation_source()).expect("root");
@@ -8057,6 +8048,7 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
     let choices = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
         machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+        colours: RiscOsColours::Sixteen,
     };
     let quick = ContextQuick {
         chosen: Some(&app),
@@ -8085,36 +8077,32 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
             _ => None,
         })
         .collect();
-    for label in ["Machine Mode", "Processor"] {
+    for label in ["Machine Mode", "Processor", "Colours"] {
         assert!(submenus.contains(&label), "{label}: {submenus:?}");
     }
-    for (label, mode, mark) in [
-        (
-            "Automatic",
-            RiscOsMachineMode::Automatic(None),
-            AppMenuMark::None,
-        ),
-        ("On", choices.machine_mode, AppMenuMark::Radio),
-        ("Off", RiscOsMachineMode::Off, AppMenuMark::None),
+    let mode = ContextChoice::RiscOsMachineMode;
+    let profile = ContextChoice::RiscOsProfile;
+    let colours = ContextChoice::RiscOsColours;
+    for (label, choice, chosen) in [
+        ("Automatic", mode(RiscOsMachineMode::Automatic(None)), false),
+        ("On", mode(choices.machine_mode), true),
+        ("Off", mode(RiscOsMachineMode::Off), false),
+        ("26-bit", profile(RiscOsProfile::Bits26), true),
+        ("32-bit", profile(RiscOsProfile::Bits32), false),
+        ("16", colours(RiscOsColours::Sixteen), true),
+        ("256", colours(RiscOsColours::TwoHundredAndFiftySix), false),
+        ("Millions", colours(RiscOsColours::Millions), false),
     ] {
-        let row = item(label).expect("a machine mode row");
+        let row = item(label).expect("a choice's row");
+        let mark = if chosen {
+            AppMenuMark::Radio
+        } else {
+            AppMenuMark::None
+        };
         assert_eq!(row.mark, mark, "{label}");
         assert!(row.repeatable, "{label}");
-        assert_eq!(
-            context_choice_from_item(row.id),
-            Some(ContextChoice::RiscOsMachineMode(mode))
-        );
+        assert_eq!(context_choice_from_item(row.id), Some(choice));
     }
-    let bits26 = item("26-bit").expect("a profile row");
-    assert_eq!(bits26.mark, AppMenuMark::Radio, "the profile chosen");
-    assert_eq!(
-        item("32-bit").expect("a profile row").mark,
-        AppMenuMark::None
-    );
-    assert_eq!(
-        context_choice_from_item(bits26.id),
-        Some(ContextChoice::RiscOsProfile(RiscOsProfile::Bits26))
-    );
 
     let unkept = ContextQuick {
         riscos_choices: None,
@@ -8141,7 +8129,8 @@ fn a_risc_os_application_s_choices_are_shown_and_answer_their_own_ids() {
 fn what_a_risc_os_application_was_found_to_need_shows_as_automatic() {
     use crate::chrome::{context_menu, ContextMenuModel, ContextQuick};
     use tairix_abi::window_ipc::{
-        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+        AppMenuMark, AppMenuRowView, RiscOsChoices, RiscOsColours, RiscOsMachine,
+        RiscOsMachineMode, RiscOsProfile,
     };
 
     let mut browser = Browser::open_root(activation_source()).expect("root");
@@ -8153,6 +8142,7 @@ fn what_a_risc_os_application_was_found_to_need_shows_as_automatic() {
         riscos_choices: Some(RiscOsChoices {
             profile: RiscOsProfile::Declared,
             machine_mode: RiscOsMachineMode::Automatic(Some(RiscOsMachine::Archimedes)),
+            colours: RiscOsColours::Automatic,
         }),
         documents: &[],
     };

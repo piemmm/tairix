@@ -1,6 +1,8 @@
 //! Unit tests for the overview panel's window lifecycle and effect
 //! application, driven entirely through the recording host.
 
+use alloc::string::String;
+
 use tairix_abi::driver::display::DamageRect;
 use tairix_abi::driver::input::SCROLL_UNITS_PER_DETENT;
 use tairix_abi::switchboard_ipc::{CommandSection, FrameReport, SeatReport, SwitchboardRequest};
@@ -220,7 +222,7 @@ fn a_second_open_raises_the_one_window_rather_than_stacking_another() {
         alloc::vec![SwitchboardRequest::ActivateOwner { owner: OWN_PID }]
     );
     assert_eq!(panel.section(), Some(Section::Recovery));
-    assert_eq!(host.armed(), required_members(true));
+    assert_eq!(host.armed(), required_members(false, true));
 }
 
 #[test]
@@ -234,7 +236,7 @@ fn a_refused_window_create_leaves_the_panel_closed_and_states_why() {
     assert!(!panel.is_open());
     assert_eq!(host.opened, 0);
     assert_eq!(host.presents, 0);
-    assert_eq!(host.armed(), required_members(false));
+    assert_eq!(host.armed(), required_members(false, false));
     assert_eq!(
         host.refusals,
         alloc::vec![(
@@ -256,7 +258,7 @@ fn closing_returns_to_headless_sampling() {
     assert!(!panel.is_open());
     assert_eq!(panel.section(), None);
     assert_eq!(host.closed, 1);
-    assert_eq!(host.armed(), required_members(false));
+    assert_eq!(host.armed(), required_members(false, false));
 
     // A later model change draws nothing: there is no window to draw into,
     // and the panel never re-opens one on its own.
@@ -508,23 +510,6 @@ fn a_force_action_on_an_id_beyond_the_syscall_width_is_refused_not_truncated() {
 }
 
 #[test]
-fn a_refused_action_is_stated_and_the_panel_stays_open() {
-    let mut host = RecordingHost::new();
-    let mut panel = Panel::new(OWN_PID, task_model(10));
-    open(&mut panel, &mut host, CommandSection::Tasks);
-    host.request_refusal = Some(Errno::NotFound);
-
-    let action = first_task(&panel, TaskControl::Switch);
-    panel.act(&mut host, action, &NO_AUTHORITY);
-
-    assert_eq!(
-        host.refused_actions(),
-        alloc::vec!["switch to that task's window"]
-    );
-    assert!(panel.is_open());
-}
-
-#[test]
 fn a_refused_present_is_stated_and_the_panel_stays_open() {
     let mut host = RecordingHost::new();
     host.present_refusal = Some(Errno::NoSpace);
@@ -763,6 +748,39 @@ fn a_fresh_reading_presents_what_moved_and_not_the_client() {
         rect,
         whole_client(&host),
         "a fresh reading costs the readings that moved, never the client"
+    );
+}
+
+/// Readings far apart on the window are presented as themselves: the box
+/// around the rail's and the pane's is most of the window, and nothing between
+/// them moved.
+#[test]
+fn readings_far_apart_are_presented_apart() {
+    let mut host = RecordingHost::new();
+    host.bounds = (0, 0, 1_200, 800);
+    let mut panel = Panel::new(OWN_PID, frame_model(3_200));
+    open(&mut panel, &mut host, CommandSection::Resources);
+    panel.flush(&mut host);
+    let presents = host.presents;
+
+    let mut moved = frame_model(3_200);
+    let devices = &mut moved.model.resources.devices;
+    for device in [0, devices.len() - 1] {
+        devices[device].reading = crate::view::Reading::measured("99%");
+    }
+    devices[0].hero.caption = String::from("moved");
+    panel.refresh(&mut host, moved);
+    panel.flush(&mut host);
+
+    assert_eq!(host.presents, presents + 1);
+    let parts = host.last_presented().expect("a present");
+    let area = |rect: &DamageRect| u64::from(rect.width_px) * u64::from(rect.height_px);
+    let sent: u64 = parts.rects().iter().map(area).sum();
+    assert!(parts.len() > 1, "{parts:?}");
+    assert!(
+        sent * 3 < area(&parts.bounds()),
+        "{sent} pixels of the {} the box around them holds: {parts:?}",
+        area(&parts.bounds())
     );
 }
 

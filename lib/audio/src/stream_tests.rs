@@ -1015,28 +1015,3 @@ fn a_change_nobody_hears_leaves_a_heard_one_confirmed() {
         );
     }
 }
-
-#[test]
-fn a_stream_keeps_queued_its_latency_or_a_share_of_a_second_within_its_ring() {
-    let grant = StreamGrant {
-        ring_frames: 4_800,
-        granted_latency_frames: 480,
-        ..grant()
-    };
-    assert_eq!(
-        super::target_frames(&grant, 50),
-        960,
-        "a fiftieth of 48 kHz"
-    );
-    assert_eq!(
-        super::target_frames(&grant, 200),
-        480,
-        "the latency granted"
-    );
-    assert_eq!(
-        super::target_frames(&grant, 5),
-        4_800,
-        "no more than the ring"
-    );
-    assert_eq!(super::target_frames(&grant, 0), 480, "no share asked");
-}

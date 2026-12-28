@@ -27,6 +27,7 @@ use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::hostfs::protocol::{Refusal, Reply, Request};
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_filing::session::{application_slot, SLOT_BYTES};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::corpus::StillHost;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
@@ -290,7 +291,7 @@ struct Damaging {
 }
 
 impl Host for Damaging {
-    fn monotonic(&mut self) -> u64 {
+    fn monotonic(&mut self) -> Moment {
         self.still.monotonic()
     }
 
@@ -302,7 +303,7 @@ impl Host for Damaging {
         self.still.pulse()
     }
 
-    fn wait(&mut self, until: Option<u64>, ending: Ending) -> Pulse {
+    fn wait(&mut self, until: Option<Moment>, ending: Ending) -> Pulse {
         self.still.wait(until, ending)
     }
 

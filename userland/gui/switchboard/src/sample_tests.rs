@@ -8,6 +8,7 @@ use tairix_abi::blkio::BlkHealthCounters;
 use tairix_abi::display_ipc::DisplayStats;
 use tairix_abi::driver::display::{AccelCaps, DisplayDeviceReport, DisplayFormat, DisplayMode};
 use tairix_abi::driver::filesystem::{MountFlags, VolumeStats};
+use tairix_abi::gpu::{GpuDeviceStats, GpuUsage};
 use tairix_abi::hwtree::{HwDeviceClass, HwNode, HwTreeHeader, HW_NODE_ROOT};
 use tairix_abi::net_ipc::{
     NetAddrFamily, NetCounters, NetIfKind, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
@@ -27,6 +28,7 @@ use tairix_abi::{Duration64, Errno, ProcId, SchedPriority, Time64, NANOS_PER_SEC
 use tairix_procinfo::Transport;
 
 use super::{probe_scopes, Absence, DegradedField, Sampler, ScopeVerdicts};
+use crate::errand::{Ask, Taken};
 use crate::test_host::if_name;
 
 /// How the fixture answers one query family.
@@ -118,6 +120,7 @@ impl Fixture {
             SysinfoQueryId::VOLUME_IO_HEALTH,
             SysinfoQueryId::VOLUME_IO_STATS,
             SysinfoQueryId::VOLUME_IO_QUEUE,
+            SysinfoQueryId::DISPLAY_DEVICE_STATS,
             SysinfoQueryId::GPU_DEVICE_STATS,
             SysinfoQueryId::NET_INTERFACE_FACTS,
             SysinfoQueryId::NET_INTERFACE_STATE,
@@ -576,11 +579,28 @@ fn graphics_device() -> DisplayStats {
             stride_bytes: 7680,
             format: DisplayFormat::Bgra8888,
         }),
+        clock: None,
+    }
+}
+
+/// One GPU served, at work.
+const fn gpu() -> GpuDeviceStats {
+    GpuDeviceStats {
+        node: 71,
+        usage: GpuUsage {
+            busy_ns: 600,
+            idle_ns: 400,
+            clock: None,
+            memory_clock: None,
+            mem_used_bytes: 0,
+            mem_total_bytes: 0,
+            contexts: 1,
+        },
     }
 }
 
 /// The readings the cadence policy issues on every sample.
-const EVERY_SAMPLE: [SysinfoQueryId; 10] = [
+const EVERY_SAMPLE: [SysinfoQueryId; 11] = [
     SysinfoQueryId::GLOBAL_PROCESS_LIST,
     SysinfoQueryId::CPU_TIME_STATS,
     SysinfoQueryId::UPTIME,
@@ -590,6 +610,7 @@ const EVERY_SAMPLE: [SysinfoQueryId; 10] = [
     SysinfoQueryId::NET_INTERFACE_RATES,
     SysinfoQueryId::VOLUME_IO_STATS,
     SysinfoQueryId::VOLUME_IO_QUEUE,
+    SysinfoQueryId::DISPLAY_DEVICE_STATS,
     SysinfoQueryId::GPU_DEVICE_STATS,
 ];
 
@@ -1188,12 +1209,17 @@ fn the_resource_pane_readings_are_present_and_decoded() {
         )])],
     );
     fixture.serve(
-        SysinfoQueryId::GPU_DEVICE_STATS,
+        SysinfoQueryId::DISPLAY_DEVICE_STATS,
         blobs(&[graphics_device()], |r| r.to_le_bytes().to_vec()),
+    );
+    fixture.serve(
+        SysinfoQueryId::GPU_DEVICE_STATS,
+        blobs(&[gpu()], |r| r.to_le_bytes().to_vec()),
     );
 
     let mut sampler = Sampler::new(granted());
     let sample = sampler.sample(&fixture, 0);
+    assert_eq!(sample.gpu_stats.as_deref(), Some(&[gpu()][..]));
 
     assert_eq!(
         sample.net_counters.expect("counters read")[0]
@@ -1220,7 +1246,7 @@ fn the_resource_pane_readings_are_present_and_decoded() {
     assert_eq!(ledgers[0].label_bytes(), b"glyph atlas");
     let nodes = sample.hardware.expect("hardware tree read");
     assert_eq!(nodes[0].class(), Some(HwDeviceClass::Display));
-    let gpu = sample.gpu_stats.expect("graphics statistics read");
+    let gpu = sample.display_stats.expect("graphics statistics read");
     assert_eq!(gpu[0].busy_ns, 250_000_000);
     assert_eq!(gpu[0].device.accel.expect("accelerated").max_layers, 4);
     assert!(sample.degradations.is_empty());
@@ -1617,24 +1643,39 @@ fn the_cadence_issues_only_the_fast_readings_on_the_second_sample() {
 }
 
 /// The interfaces are read again only when the network notice says they
-/// moved: once for each edge, never on the sample timer.
+/// moved: once for each edge, never on the sample timer. A reading of them
+/// alone asks nothing else.
 #[test]
 fn the_interfaces_are_read_again_once_per_network_edge() {
     let fixture = Fixture::new();
     let mut sampler = Sampler::new(granted());
-    let _ = sampler.sample(&fixture, 0);
-    assert!(sampler.take_network_read(), "the start reads them");
-    let _ = sampler.sample(&fixture, NANOS_PER_SEC_U64);
+    let mut read = |now_ns, sample, network_moved| {
+        sampler.read(
+            &fixture,
+            Ask {
+                now_ns,
+                sample,
+                network_moved,
+            },
+        )
+    };
+    let start = read(0, true, false);
     assert!(
-        !sampler.take_network_read(),
-        "a quiet sample reads nothing new"
+        start.network.is_some_and(|report| report.is_measured()),
+        "the start reads them"
     );
-    sampler.network_moved();
-    let mut degradations = Vec::new();
-    sampler.refresh_network(&fixture, &mut degradations);
-    assert!(sampler.take_network_read(), "the edge reads them again");
-    let _ = sampler.sample(&fixture, 2 * NANOS_PER_SEC_U64);
-    assert!(!sampler.take_network_read());
+    let quiet = read(NANOS_PER_SEC_U64, true, false);
+    assert_eq!(quiet.network, None, "a quiet sample reads nothing new");
+    let asked = fixture.count_of(SysinfoQueryId::UPTIME);
+    let edge = read(NANOS_PER_SEC_U64, false, true);
+    assert!(edge.network.is_some(), "the edge reads them again");
+    assert!(
+        matches!(edge.taken, Taken::Network { state: Some(_), .. }),
+        "and they are what it answers: {:?}",
+        edge.taken
+    );
+    assert_eq!(fixture.count_of(SysinfoQueryId::UPTIME), asked);
+    assert_eq!(read(2 * NANOS_PER_SEC_U64, true, false).network, None);
     for query in ON_NOTICE {
         assert_eq!(
             fixture.count_of(query),
@@ -1642,7 +1683,6 @@ fn the_interfaces_are_read_again_once_per_network_edge() {
             "{query:?} once at start, once at the edge"
         );
     }
-    assert!(sampler.network_report().is_measured());
 }
 
 #[test]

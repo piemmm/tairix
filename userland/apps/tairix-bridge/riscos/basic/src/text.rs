@@ -103,8 +103,8 @@ impl<'a> Written<'a> {
 
     /// The number a program's text holds at its start: digits with a point
     /// among them perhaps, then perhaps an exponent of at most
-    /// `exponent_digits` digits; `None` where no digit stands before the
-    /// point or after it.
+    /// `exponent_digits` digits; `None` where it starts with neither. As
+    /// recorded, a point with no digit about it is nought.
     #[must_use]
     pub fn literal(text: &'a [u8], exponent_digits: usize) -> Option<Self> {
         let whole = leading_digits(text);
@@ -115,7 +115,7 @@ impl<'a> Written<'a> {
             }
             _ => (0, whole),
         };
-        if whole == 0 && fraction == 0 {
+        if end == 0 {
             return None;
         }
         let (power, length, marked) = match text.get(end) {

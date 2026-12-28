@@ -10,7 +10,7 @@ use tairix_abi::window_ipc::WindowEvent;
 use tairix_geometry::Scale;
 use tairix_machines::debugger::{self, Ask};
 use tairix_machines::window::{DebugEvent, DebugWindow as Hosted};
-use tairix_riscos_app::debugger::{Riscos, LOWER, SHAPE};
+use tairix_riscos_app::debugger::{Riscos, LOWER, SHAPE, SIZES};
 use tairix_riscos_kernel::probe::session::{Go, Request};
 use tairix_riscos_session::front::Asked;
 use tairix_riscos_session::protocol::Said;
@@ -19,10 +19,6 @@ use tairix_window::Desktop;
 
 use crate::front::Client;
 use crate::session::SessionHost;
-
-/// The window's first size and the least it may be made, in logical
-/// pixels.
-const SIZES: ((u32, u32), (u32, u32)) = ((1000, 720), (640, 440));
 
 /// A session's debugger window.
 pub type DebugWindow = Hosted<Riscos, LOWER>;

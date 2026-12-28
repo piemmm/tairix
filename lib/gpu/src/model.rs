@@ -10,6 +10,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use tairix_abi::gpu::GpuUsage;
 use tairix_collections::{Key, SlotKey, SlotMap};
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::{Condvar, Mutex};
@@ -484,6 +485,34 @@ pub(crate) enum Point {
     Pending(Arc<Condvar>),
 }
 
+/// How long work has been on a device whose jobs' time is counted, on any
+/// engine of it.
+#[derive(Copy, Clone, Debug, Default)]
+struct Occupancy {
+    /// When work came on it, idle till then and busy since.
+    since: Option<u64>,
+    /// The time it was busy before then.
+    busy_ns: u64,
+}
+
+impl Occupancy {
+    /// A job's time is counted from `now`.
+    fn begins(&mut self, now: u64) {
+        self.since.get_or_insert(now);
+    }
+
+    /// Nothing is on it any more, nor ready to be.
+    fn ends(&mut self, now: u64) {
+        self.busy_ns = self.busy_by(now);
+        self.since = None;
+    }
+
+    /// The time it has been busy by `now`.
+    fn busy_by(&self, now: u64) -> u64 {
+        self.busy_ns + self.since.map_or(0, |since| now.saturating_sub(since))
+    }
+}
+
 pub(crate) struct Model<B: Backend> {
     info: DeviceInfo,
     heaps: ArrayVec<Arc<Budget>, MAX_MEMORY_HEAPS>,
@@ -496,6 +525,7 @@ pub(crate) struct Model<B: Backend> {
     /// device's lock is: a job may hold the last of a memory.
     discarded: Vec<Job<B>>,
     watch: Option<Arc<dyn Watch>>,
+    occupancy: Occupancy,
 }
 
 /// A table or queue a job joins, as the room it needs is made.
@@ -544,7 +574,27 @@ impl<B: Backend> Model<B> {
             pool,
             discarded: Vec::new(),
             watch: None,
+            occupancy: Occupancy::default(),
         })
+    }
+
+    /// How long work has been on the device by `now`, the bytes its clients
+    /// hold of its memory and may, and the contexts live on it: a usage with
+    /// no clock told.
+    pub(crate) fn usage(&self, now: u64) -> GpuUsage {
+        let (used, total) = self.heaps.iter().fold((0, 0), |(used, total), heap| {
+            (
+                u64::saturating_add(used, heap.taken()),
+                u64::saturating_add(total, heap.limit()),
+            )
+        });
+        GpuUsage {
+            busy_ns: self.occupancy.busy_by(now),
+            mem_used_bytes: used.min(total),
+            mem_total_bytes: total,
+            contexts: u32::try_from(self.contexts.len()).unwrap_or(u32::MAX),
+            ..GpuUsage::default()
+        }
     }
 
     /// Tell `watch` of every timeline that advances or goes, every context
@@ -1576,6 +1626,18 @@ impl<B: Backend> Model<B> {
         (next, pruned)
     }
 
+    /// Nothing is ready to go on the device: with nothing on it either, it is
+    /// idle from `clock`.
+    pub(crate) fn rest(&mut self, clock: &dyn Fn() -> u64) {
+        let idle = self
+            .engines
+            .iter()
+            .all(|engine| engine.in_flight.is_empty());
+        if idle && self.occupancy.since.is_some() {
+            self.occupancy.ends(clock());
+        }
+    }
+
     fn dispatch_on(&mut self, engine_index: usize, clock: &dyn Fn() -> u64) -> Option<Dispatch<B>> {
         let soonest = self.earliest_deadline();
         loop {
@@ -1654,7 +1716,9 @@ impl<B: Backend> Model<B> {
         let Some(first) = engine.in_flight.front() else {
             return;
         };
-        let due = clock().saturating_add(first.span);
+        let now = clock();
+        self.occupancy.begins(now);
+        let due = now.saturating_add(first.span);
         engine.due = Some(due);
         if soonest.is_none_or(|at| due < at) {
             if let Some(watch) = &self.watch {

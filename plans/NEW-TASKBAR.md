@@ -1006,10 +1006,18 @@ reserved Switchboard slot. What now stands:
   at its new level once applied (`plans/SOUND.md` SND25) — drawn under an
   Authority Mark when another session's room holds the sink. A card is
   click-to-dismiss → `TaskbarResponse::DismissNotification`.
+- **A notification leaves by itself** once it has been read: 4 s to be
+  noticed and 60 ms a character, a critical one never. Only a card in view on
+  a desktop on screen is read, and the pointer on the popover holds them all.
+  It slides out over `MotionInteraction::NoticePass` and the others close up;
+  the popover rises and sinks as the launcher does, through the one
+  `surfacing::Surfacing` and, in the session, the one `Rising` presenter. The
+  model asks for one step when the next card has been read, and one a frame
+  only while something moves.
 - **The session (`userland/gui/session`)** — binds and serves `NOTIFY_ENDPOINT`
   in the desktop run loop, attests each producer via kernel `call_peer_origin`
   (never the wire), relays raise/clear through `DesktopShell::apply_notify`,
-  presents/removes the popover window like the other bar popovers, resolves a
+  presents the popover window where its motion stands, resolves a
   user dismiss, routes a press over the non-modal popover to the taskbar, and
   drops a dead producer's notifications on child-reap.
 

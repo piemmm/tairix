@@ -8,14 +8,18 @@ mod common;
 
 use common::sprites::{named, pix_trans, with_sprites, AREA, CLEARED, NAME_AT, SCALE_AT, TABLE_AT};
 use common::{
-    drained_with, font_session, found, initialise, swi, swi_number, wimp_session, BLOCK,
+    drained_with, font_session, found, initialise, launched, swi, swi_number, wimp_session, BLOCK,
     NULLS_MASKED, SENDS_MOST,
 };
 use tairix_riscos_filing::session::Session;
-use tairix_riscos_kernel::desktop::DesktopScreen;
-use tairix_riscos_kernel::swi::os::{READ_MODE_VARIABLE, SCREEN_MODE, WRITE_C};
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
+use tairix_riscos_kernel::swi::colour_trans::{GENERATE_TABLE, RETURN_COLOUR_NUMBER};
+use tairix_riscos_kernel::swi::os::{
+    PLOT, READ_MODE_VARIABLE, READ_PALETTE, READ_POINT, SCREEN_MODE, WRITE_C,
+};
 use tairix_riscos_kernel::swi::{font, wimp};
-use tairix_vdu::mode::var::X_WIND_LIMIT;
+use tairix_riscos_kernel::Choices;
+use tairix_vdu::mode::var::{LOG2_BPP, X_WIND_LIMIT};
 
 const TEXT: u32 = 0xA000;
 const BUFFER: u32 = 0xA100;
@@ -213,6 +217,140 @@ fn the_palette_read_gives_each_colour_its_number_on_the_desktop_as_genuine_risc_
     assert_eq!(words[0] & !0xFF, 0xF0F0_F000, "the colour as it was");
 }
 
+/// What `Wimp_ReadPalette` gives of a palette set, as genuine RISC OS 5.30 was
+/// probed giving it on a desktop of each depth: a Wimp colour's low byte its
+/// number of sixteen, the GCOL nearest it of 256, and on a deep one the GCOL
+/// it started as.
+#[test]
+fn a_palette_set_is_read_back_as_genuine_risc_os_gives_it_at_every_depth() {
+    let set: Vec<u32> = (0..20u32)
+        .map(|n| {
+            let gun = |step: u32, first: u32| (n * step + first) & 0xFF;
+            gun(37, 11) << 8 | gun(91, 60) << 16 | gun(53, 99) << 24
+        })
+        .collect();
+    let of_256 = [
+        0x50, 0xA4, 0xB6, 0x18, 0x29, 0x4C, 0x9D, 0xE1, 0x04, 0x55, 0x67, 0x8A, 0xEC, 0x3D, 0x50,
+        0xA4,
+    ];
+    for (depth, known_by) in [
+        (Depth::Bits4, core::array::from_fn(|n| n.to_le_bytes()[0])),
+        (Depth::Bits8, of_256),
+        (Depth::Bits32, WIMP_GCOLS),
+    ] {
+        let mut s = wimp_session();
+        s.kernel.os().set_desktop_depth(depth).expect("its depth");
+        initialise(&mut s, "Probe", Some(&[]));
+        s.kernel.os().write_words(BUFFER, &set).expect("given");
+        swi(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).expect("set");
+        swi(&mut s, wimp::READ_PALETTE, &[0, BLOCK]).expect("read");
+        let mut words = [0; 20];
+        s.kernel.os().read_words(BLOCK, &mut words).expect("read");
+        for (n, (&word, &given)) in words.iter().zip(&set).enumerate() {
+            let low = known_by.get(n).copied().unwrap_or(0);
+            let kept = given & 0xF0F0_F000 | u32::from(low);
+            assert_eq!(word, kept, "{n} at {depth:?}");
+        }
+    }
+}
+
+/// A desktop of sixteen colours has the Wimp's for its palette, in every
+/// context that shows one, whichever program sets them.
+#[test]
+fn a_desktop_of_sixteen_colours_shows_the_wimp_s_whichever_program_sets_them() {
+    let mut s = wimp_session();
+    s.kernel
+        .os()
+        .set_desktop_depth(Depth::Bits4)
+        .expect("its depth");
+    initialise(&mut s, "Old", Some(&[]));
+    let shown = |s: &mut Session, colour: u32| {
+        swi(s, READ_PALETTE, &[colour, 16]).expect("read").r[2] & !0xFF
+    };
+    let old = s.kernel.os().context();
+    assert_eq!(shown(&mut s, 9), 0x00EE_EE00, "yellow");
+    assert_eq!(shown(&mut s, 12), 0xBBEE_EE00, "cream");
+    launched(&mut s);
+    let mut colours = [0; 20];
+    colours[9] = 0x1234_5600;
+    s.kernel.os().write_words(BUFFER, &colours).expect("given");
+    swi(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).expect("set");
+    s.kernel.os().switch_context(old).expect("switched");
+    assert_eq!(shown(&mut s, 9), 0x1133_5500, "each gun its top four bits");
+    assert_eq!(shown(&mut s, 12), 0);
+}
+
+/// As genuine RISC OS 5.30 was probed on a desktop of sixteen colours:
+/// ColourTrans matches those `Wimp_SetPalette` gives it at once, where a
+/// mapping changes which of them a Wimp colour is drawn in and none of them.
+#[test]
+fn a_palette_set_is_matched_at_once_and_a_mapping_leaves_the_screen_s() {
+    const RED: u32 = 0x0000_F000;
+    let mut s = wimp_session();
+    s.kernel
+        .os()
+        .set_desktop_depth(Depth::Bits4)
+        .expect("its depth");
+    initialise(&mut s, "Probe", Some(&[]));
+    // What red is matched to, and what Wimp colour 5 is drawn in.
+    let red_and_five = |s: &mut Session| {
+        let red = swi(s, RETURN_COLOUR_NUMBER, &[RED]).expect("matched").r[0];
+        swi(s, wimp::SET_COLOUR, &[5]).expect("set");
+        swi(s, PLOT, &[69, 8, 8]).expect("a point");
+        (red, swi(s, READ_POINT, &[8, 8]).expect("read").r[2])
+    };
+    let start = palette(&mut s);
+    let mut with_red = start;
+    with_red[5] = RED;
+    let given = |s: &mut Session, colours: &[u32; 16]| {
+        s.kernel.os().write_words(BUFFER, colours).expect("given");
+    };
+    assert_eq!(red_and_five(&mut s), (11, 5), "the Wimp's red is nearest");
+    for (colours, nearest) in [(&with_red, 5), (&start, 11)] {
+        given(&mut s, colours);
+        swi(&mut s, wimp::SET_PALETTE, &[0, BUFFER]).expect("set");
+        assert_eq!(red_and_five(&mut s), (nearest, 5));
+    }
+    given(&mut s, &with_red);
+    mapped(&mut s, [BUFFER, 0, 0, 0]);
+    assert_eq!(red_and_five(&mut s), (11, 11), "drawn in the red there is");
+    mapped(&mut s, [DEFAULT; 4]);
+    assert_eq!(red_and_five(&mut s), (11, 5));
+}
+
+/// `Wimp_SetMode` naming the desktop's pixels at another depth shows its
+/// caller the desktop at that depth, and every other program the one it had.
+#[test]
+fn set_mode_at_another_depth_is_the_caller_s_desktop_alone() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    let depth = |s: &mut Session| {
+        let regs = swi(s, READ_MODE_VARIABLE, &[u32::MAX, LOG2_BPP]).expect("read");
+        regs.r[2]
+    };
+    let selector = |s: &mut Session, log2_bpp: u32| {
+        let DesktopScreen { width, height, .. } = s.kernel.os().desktop_screen();
+        let words = [1, width, height, log2_bpp, u32::MAX, u32::MAX];
+        s.kernel.os().write_words(BUFFER, &words).expect("written");
+        swi_number(s, wimp::SET_MODE, &[BUFFER]).map(drop)
+    };
+    assert_eq!(depth(&mut s), 5);
+    for log2_bpp in [2, 3, 5, 2] {
+        assert_eq!(selector(&mut s, log2_bpp), Ok(()));
+        assert_eq!(depth(&mut s), log2_bpp);
+    }
+    for log2_bpp in [0, 1, 4] {
+        assert_eq!(
+            selector(&mut s, log2_bpp),
+            Err(0x29C),
+            "no depth of the desktop's"
+        );
+        assert_eq!(depth(&mut s), 2, "its own kept");
+    }
+    launched(&mut s);
+    assert_eq!(depth(&mut s), 5);
+}
+
 #[test]
 fn a_palette_set_tells_every_task_and_is_refused_whole_where_it_cannot() {
     let mut s = wimp_session();
@@ -265,7 +403,6 @@ fn a_sprite_s_scale_and_colours_are_read_as_genuine_risc_os_gives_them_on_a_deep
     let mut s = wimp_session();
     initialise(&mut s, "Probe", Some(&[]));
     with_sprites(&mut s);
-    // Probe 58's tables: each ends where the sprite's colours do.
     let (scale, one) = pix_trans(&mut s, b"one", 2);
     assert_eq!(
         (scale, one),
@@ -278,16 +415,12 @@ fn a_sprite_s_scale_and_colours_are_read_as_genuine_risc_os_gives_them_on_a_deep
         "0, 2, 5 and 7"
     );
     assert_eq!(pix_trans(&mut s, b"four", 16).1[..16], WIMP_GCOLS);
-    let (scale, eight) = pix_trans(&mut s, b"eight", 256);
+    let (scale, eight) = pix_trans(&mut s, b"eight", 16);
     assert_eq!(scale, [1, 2, 1, 1], "mode 15's pixels twice as tall");
     assert_eq!(
-        eight[..16],
-        [0, 1, 2, 3, 4, 5, 6, 7, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
-    );
-    assert_eq!(
-        (eight[255], eight[256]),
-        (0xFF, CLEARED),
-        "each pixel its own"
+        eight,
+        [0, 1, 2, 3, 4, 5, 6, 7, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, CLEARED],
+        "each pixel its own, sixteen and no more"
     );
     named(&mut s, b"none");
     assert!(swi(
@@ -446,4 +579,51 @@ fn named_words(name: &[u8]) -> [u32; 3] {
     bytes[..name.len()].copy_from_slice(name);
     let word = |n: usize| u32::from_le_bytes([bytes[n], bytes[n + 1], bytes[n + 2], bytes[n + 3]]);
     [word(0), word(4), word(8)]
+}
+
+/// A task given sixteen colours by its age that asks how to show a sprite of
+/// 256 is given a desktop of as many at its next poll, told as a mode change
+/// is; one whose user chose sixteen keeps them.
+#[test]
+fn a_task_with_more_colours_to_show_is_given_a_desktop_of_as_many() {
+    let of_256 = [15, 0, u32::MAX, u32::MAX, 0, 0];
+    let mut s = wimp_session();
+    s.kernel
+        .os()
+        .set_desktop_depth(Depth::Bits4)
+        .expect("its age's");
+    initialise(&mut s, "Paints", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    swi(&mut s, GENERATE_TABLE, &of_256).expect("sized");
+    assert_eq!(
+        s.kernel.os().desktop_depth(),
+        Depth::Bits4,
+        "until it polls"
+    );
+    let told: Vec<u32> = drained_with(&mut s, NULLS_MASKED)
+        .into_iter()
+        .map(|(reason, words)| if reason == 9 { 9 } else { words[4] })
+        .collect();
+    assert_eq!(s.kernel.os().desktop_depth(), Depth::Bits8);
+    assert_eq!(told, [9, 0x400CF, 0x400C1], "as genuine RISC OS tells them");
+    assert_eq!(depth_shown(&mut s), Depth::Bits8.log2_bpp());
+    swi(&mut s, GENERATE_TABLE, &of_256).expect("sized");
+    assert_eq!(drained_with(&mut s, NULLS_MASKED), [], "it has them now");
+    let mut s = wimp_session();
+    s.kernel.os().choose(Choices {
+        depth: Some(Depth::Bits4),
+        ..Choices::NONE
+    });
+    initialise(&mut s, "Paints", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    swi(&mut s, GENERATE_TABLE, &of_256).expect("sized");
+    assert_eq!(drained_with(&mut s, NULLS_MASKED), []);
+    assert_eq!(depth_shown(&mut s), Depth::Bits4.log2_bpp(), "the user's");
+}
+
+/// `Log2BPP` of the current mode.
+fn depth_shown(s: &mut Session) -> u32 {
+    swi(s, READ_MODE_VARIABLE, &[u32::MAX, LOG2_BPP])
+        .expect("read")
+        .r[2]
 }

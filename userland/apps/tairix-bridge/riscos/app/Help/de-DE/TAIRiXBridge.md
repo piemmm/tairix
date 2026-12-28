@@ -39,6 +39,12 @@ gezeigt, eine Datei geändert oder sich am RISC-OS-Desktop angemeldet, fragt es
 vorher. Die Wahl wird gemerkt. Um sie zu ändern, öffnen Sie das Menü des
 Ordners des Spiels und wählen unter Maschinenmodus Automatisch, Ein oder Aus.
 
+Programme aus der Zeit vor RISC OS 3.5, das im April 1994 erschien, sehen den
+RISC-OS-Desktop wie damals in 16 Farben, neuere in allen Farben; ein Programm,
+das mehr Farben zu zeigen hat, bekommt sie. Um selbst zu wählen, öffnen Sie das
+Menü des Ordners des Programms und wählen unter Farben Automatisch, 16, 256
+oder Millionen.
+
 Das Fenster einer Sitzung listet ihre Aufgaben, jede mit ihrem Speicher und
 ob sie angehalten oder beschäftigt ist, und was die gemeinsamen Bereiche der Sitzung belegen.
 Ausführen wählt eine Datei zum Ausführen; eine auf das Fenster gezogene oder
@@ -46,14 +52,14 @@ mit TAIRiX Bridge geöffnete Datei läuft ebenfalls. Eine Aufgabe wählen und
 dann Anhalten oder Beenden hält sie an oder beendet sie.
 
 Der Bildschirm jedes Programms ist ein eigenes Fenster, sein Bild in den
-Proportionen seines Modus auf das Fenster skaliert. Die Schaltfläche
-Bildschirm öffnet das Menü des Fensters: Vollbild, scharfe oder weiche
-Skalierung, Anhalten und Zurücksetzen, das das Programm beendet und es im
-selben Fenster erneut ausführt. Der Bildschirm nimmt die ganze Tastatur, jede
-Taste mit der Nummer, die RISC OS ihr gibt. Select, Menu und Adjust sind die
-primäre, die sekundäre und die mittlere Taste. Sobald ein Programm die Maus
-selbst bewegt, fängt ein Klick die Maus für es ein, und ein einzelnes Antippen
-der Meta-Taste gibt sie frei.
+Proportionen seines Modus auf das Fenster skaliert. Die Schaltfläche Bildschirm
+öffnet das Menü des Fensters: Vollbild, scharfe oder weiche Skalierung,
+Anhalten, Zurücksetzen, das das Programm beendet und es im selben Fenster
+erneut ausführt, und Debugger, das einen Debugger für seine Maschine öffnet.
+Der Bildschirm nimmt die ganze Tastatur, jede Taste mit der Nummer, die RISC OS
+ihr gibt. Select, Menu und Adjust sind die primäre, die sekundäre und die
+mittlere Taste. Sobald ein Programm die Maus selbst bewegt, fängt ein Klick die
+Maus für es ein, und ein einzelnes Antippen der Meta-Taste gibt sie frei.
 
 Das Schließen aller Fenster lässt TAIRiX Bridge in der Symbolleiste: Ein Klick
 darauf öffnet wieder das Fenster eines Rechners, und Beenden in

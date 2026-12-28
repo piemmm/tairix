@@ -189,12 +189,14 @@ impl Machine<'_, '_> {
             self.ptr += 1;
             self.skip_spaces()?;
             let (right, right_element) = self.array_name()?.ok_or(Error::NeedArray)?;
+            self.statement_done()?;
             let right = self.shape(right, right_element)?;
             self.matrix_multiply(&into, &left, &right)?;
             return Ok(Next::Done);
         }
         let op = if negated { None } else { array_op(b) };
         let Some(op) = op else {
+            self.statement_done()?;
             if !left.same_as(&into) {
                 return Err(left.mismatch(&into).into());
             }
@@ -214,6 +216,7 @@ impl Machine<'_, '_> {
         self.ptr += 1;
         self.skip_spaces()?;
         if let Some((right, right_element)) = self.array_name()? {
+            self.statement_done()?;
             let right = self.shape(right, right_element)?;
             if !left.same_as(&into) || !right.same_as(&into) {
                 return Err(left.mismatch(&into).into());
@@ -255,6 +258,7 @@ impl Machine<'_, '_> {
         let element = element_of(payload.word(2));
         match payload.word(0) {
             stage::STEP_ALL => {
+                self.statement_done()?;
                 let into = self.shape(target, element)?;
                 let op = if payload.word(3) == Assign::Add as u32 {
                     Op::Add
@@ -274,15 +278,20 @@ impl Machine<'_, '_> {
                 let into = self.shape(target, element)?;
                 let index = payload.word(3);
                 if index >= into.total {
-                    return Err(Error::ArraySize.into());
+                    return Err(Error::SubscriptRange.into());
+                }
+                let more = self.take(b',')?;
+                if !more {
+                    self.statement_done()?;
                 }
                 self.write(self.element_at(&into, index), value)?;
-                if self.take(b',')? {
+                if more {
                     return self.evaluate(cont::ARRAY, payload.with(3, index + 1));
                 }
                 Ok(Next::Done)
             }
             stage::RIGHT_FACTOR => {
+                self.statement_done()?;
                 let into = self.shape(target, element)?;
                 let source = self.shape(payload.word(4), element_of(payload.word(5)))?;
                 if !source.same_as(&into) {
@@ -324,6 +333,7 @@ impl Machine<'_, '_> {
             self.ptr += 1;
             self.skip_spaces()?;
             if let Some((source, source_element)) = self.array_name()? {
+                self.statement_done()?;
                 let source = self.shape(source, source_element)?;
                 if !source.same_as(&into) {
                     return Err(source.mismatch(&into).into());
@@ -346,6 +356,7 @@ impl Machine<'_, '_> {
             let payload = Payload::of(&[stage::LIST, target, element as u32, 1]);
             return self.evaluate(cont::ARRAY, payload);
         }
+        self.statement_done()?;
         for i in 0..into.total {
             self.write(self.element_at(&into, i), value)?;
             self.os.yield_point()?;

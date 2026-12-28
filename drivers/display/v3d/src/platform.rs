@@ -6,7 +6,7 @@
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::DriverError;
-use tairix_gpu::ClientRegion;
+use tairix_gpu::{ClientRegion, Clocks};
 use tairix_log::Sink;
 use tairix_sandbox::{Launcher, ParserSandbox};
 
@@ -77,6 +77,9 @@ pub trait Platform: Send + Sync + 'static {
         region: ClientRegion,
         len: usize,
     ) -> Result<Self::Client, DriverError>;
+
+    /// The rates the GPU's clocks run at now, whichever of them say.
+    fn clocks(&self) -> Clocks;
 
     /// Whether the machine is short enough of memory for what can be done without
     /// to go.

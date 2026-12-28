@@ -5206,6 +5206,7 @@ version = "0.0.0"
 dependencies = [
  "tairix-collections",
  "tairix-colour",
+ "tairix-crc32",
  "tairix-digits",
  "tairix-drawing",
  "tairix-fscopy",
@@ -5929,6 +5930,7 @@ dependencies = [
  "tairix-sandbox",
  "tairix-soundtheme",
  "tairix-theme",
+ "tairix-util",
  "tairix-visible",
  "tairix-window",
 ]

@@ -506,14 +506,14 @@ fn a_declared_count_the_chain_cannot_satisfy_is_refused() {
 
 #[test]
 fn a_two_and_a_four_colour_sprite_are_shown_as_the_wimp_plots_them() {
-    // Two colours are Wimp colours 0 and 7; four are 0, 2, 4 and 7.
+    // Two colours are Wimp colours 0 and 7; four are 0, 2, 5 and 7.
     assert_eq!(
         rgba(&one(Sprite::new(COLOURS_2, 1, 2, 1).pixels(&[0, 1]))),
         [WIMP[0], WIMP[7]]
     );
     assert_eq!(
         rgba(&one(Sprite::new(COLOURS_4, 2, 4, 1).pixels(&[0, 1, 2, 3]))),
-        [WIMP[0], WIMP[2], WIMP[4], WIMP[7]]
+        [WIMP[0], WIMP[2], WIMP[5], WIMP[7]]
     );
 }
 

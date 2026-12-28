@@ -8,6 +8,7 @@ use super::{
     DISPLAY_PLANES_REPLY_LEN, DISPLAY_PRESENT_REPLY_LEN, DISPLAY_REQUEST_MAGIC,
     DISPLAY_STATS_REPLY_LEN, LAYERS_AT, LAYER_LEN, NO_RECT, PRESENT_RECTS_AT, QUERY_REFRESH_AT,
 };
+use crate::driver::clock::ClockRate;
 use crate::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageRect, DisplayDeviceReport, DisplayFormat,
     DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, MAX_ACCEL_LAYERS,
@@ -787,6 +788,10 @@ fn accelerated_stats() -> DisplayStats {
             cursor: Some(CURSOR),
         },
         mode: Some(stats_mode()),
+        clock: Some(ClockRate {
+            hz: 200_000_000,
+            max_hz: 500_000_000,
+        }),
     }
 }
 
@@ -799,12 +804,18 @@ fn stats_reply_round_trips_every_device_shape() {
         engine_load: false,
         device: DisplayDeviceReport::SOFTWARE,
         mode: Some(stats_mode()),
+        clock: None,
     };
     for stats in [
         accelerated_stats(),
         software,
         DisplayStats {
             mode: None,
+            // Known, and stopped.
+            clock: Some(ClockRate {
+                hz: 0,
+                max_hz: 500_000_000,
+            }),
             ..accelerated_stats()
         },
     ] {
@@ -843,6 +854,9 @@ fn stats_reply_decode_fails_closed() {
         decode_stats_reply(&over_resident),
         Err(Errno::LengthOutOfRange)
     );
+    let mut over_clocked = good;
+    over_clocked[STATS_BODY_AT + 80..STATS_BODY_AT + 88].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(decode_stats_reply(&over_clocked), Err(Errno::BadMagic));
     let mut unflagged_caps = good;
     unflagged_caps[flags] &= !1;
     assert_eq!(

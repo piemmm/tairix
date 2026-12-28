@@ -4,7 +4,8 @@ use core::num::NonZeroU32;
 
 use tairix_abi::fs::Filetype;
 use tairix_abi::window_ipc::{
-    RiscOsChoices, RiscOsChoicesChange, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
+    RiscOsChoices, RiscOsChoicesChange, RiscOsColours, RiscOsMachine, RiscOsMachineMode,
+    RiscOsProfile,
 };
 use tairix_abi::{Errno, ProcId, FD_GRANT_PENDING_MAX, PROC_ID_LEN};
 use tairix_browse::{AppAssociation, MediaType};
@@ -41,6 +42,7 @@ const KEPT: Result<(NonZeroU32, RiscOsChoices), Errno> = Ok((
     RiscOsChoices {
         profile: RiscOsProfile::Declared,
         machine_mode: RiscOsMachineMode::Automatic(None),
+        colours: RiscOsColours::Automatic,
     },
 ));
 
@@ -52,6 +54,7 @@ const fn machine_mode(mode: RiscOsMachineMode) -> RiscOsChoicesChange {
     RiscOsChoicesChange {
         profile: None,
         machine_mode: Some(mode),
+        colours: None,
     }
 }
 
@@ -310,6 +313,7 @@ fn a_menu_shows_what_the_registry_answered_it_and_nothing_before() {
     let held = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
         machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+        colours: RiscOsColours::Automatic,
     };
     assert!(menu.seen(Ok((NonZeroU32::MIN, held))));
     assert_eq!(menu.shown(), Some(held));
@@ -369,6 +373,7 @@ fn a_change_names_only_the_choices_the_menu_made() {
         RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::Automatic(None),
+            colours: RiscOsColours::Automatic,
         },
     )));
     let (_, on) = menu.change(machine_mode(ON)).expect("kept");
@@ -377,6 +382,7 @@ fn a_change_names_only_the_choices_the_menu_made() {
     let declared = RiscOsChoicesChange {
         profile: Some(RiscOsProfile::Declared),
         machine_mode: None,
+        colours: None,
     };
     let both = RiscOsChoicesChange {
         machine_mode: Some(ON),

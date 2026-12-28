@@ -19,8 +19,9 @@ Yr ymholiadau:
 - `processes`, `ps` — rhestru prosesau, un rhes fesul proses.
 - `memory`, `mem` — ystadegau cof y cnewyllyn (angen
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — y goeden galedwedd a ganfuwyd (angen
-  `CAP_SYSINFO_HW`).
+- `hardware`, `hw` — y goeden galedwedd a ganfuwyd, ac un rhes i bob
+  dyfais graffeg ac i bob GPU: pa mor brysur y bu, cyflymder ei chloc a'i
+  chof (angen `CAP_SYSINFO_HW`).
 - `identity`, `id` — hunaniaeth y peiriant a fersiwn yr OS.
 - `uptime` — yr amser ers cychwyn ac amser cloc wal y cychwyn.
 - `limits`, `rlimits` — eich terfynau adnoddau effeithiol a'r defnydd

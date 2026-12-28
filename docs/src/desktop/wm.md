@@ -1653,13 +1653,13 @@ plate. See [theming](./theming.md) for the four roles.
   set from it (`InputRouter::modifiers`). The session stamps it onto every
   `WindowEvent::Pointer` it delivers, which is what lets an app qualify a click
   by a modifier (a shift-click) without shadowing state it could never see.
-- **A window can read the keyboard raw.** A window marked so
-  (`Compositor::set_window_raw_keys`, from the application's
-  `SetKeyboardMode`) is handed a key that typed nothing as well, as
-  `InputResponse::RawKey { window }`, while it holds the keyboard and its own
-  content rather than its frame's controls takes the keys
-  (`InputRouter::raw_key_window`). The keys that type reach it as for any
-  window.
+- **A window can be told the keys that type nothing.** A window whose
+  `KeyboardMode` asks for them (`Compositor::set_window_keyboard`, from the
+  application's `SetKeyboardMode`) is handed a key that typed nothing as well,
+  as `InputResponse::UntypedKey { window }`, while it holds the keyboard and
+  its own content rather than its frame's controls takes the keys. The keys
+  that type reach it as for any window, repeated while held unless it reads
+  the keyboard raw (`InputRouter::raw_key_window`).
 - **A press on a client holds every button of its gesture.** The client grab a
   primary or a secondary press on content takes holds the set of buttons down
   in it: another button pressed meanwhile joins it
@@ -2457,11 +2457,13 @@ released this window's retained content to reclaim memory and needs it
 presented again) — delivered to that endpoint, where the app **parks**
 until one arrives; it never polls.
 
-Two requests change how a window reads the seat. `SetKeyboardMode` makes it
-read the keyboard raw while it holds it (`KeyboardMode::Raw`): every key going
-down and coming up, one that typed nothing among them, and no repeat, the
-secure attention key, the capture chords and a lone tap of Meta staying the
-desktop's. `LockPointer` asks for the pointer to be locked to it, its motion
+Two requests change how a window reads the seat. `SetKeyboardMode` has it
+told, while it holds the keyboard, each key that types nothing as it goes down
+and comes up, Shift, Ctrl and Alt among them, beside the text it is typed
+(`KeyboardMode::TextAndHeld`); or read the keyboard raw
+(`KeyboardMode::Raw`): every key going down and coming up and no repeat. The
+secure attention key, the capture chords and a lone tap of Meta stay the
+desktop's either way. `LockPointer` asks for the pointer to be locked to it, its motion
 then arriving as `WindowEvent::PointerMotion` in the device's own counts and
 every start and end of the lock as `WindowEvent::PointerLock`
 ([locking the pointer](./session.md)).

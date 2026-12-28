@@ -32,7 +32,7 @@ seams in place (`AGENTS.md` §2.13), never bolting a second model beside them.
 | **D10** | A user-settable UI scale | done |
 | **D11** | A user-settable desktop resolution, resampled onto the unchanged output | done |
 | **D12** | The display follows its output: no output, an output arriving and leaving, a new mode announced, and every client converging onto it | done |
-| **D13** | The seat reads its keyboards: key edges from every driver, one keyboard state per seat, a release that types what its press did, channels that never lose a release, and a window that reads the keyboard raw | done |
+| **D13** | The seat reads its keyboards: key edges from every driver, one keyboard state per seat, a release that types what its press did, channels that never lose a release, and a window that chooses how it reads the keyboard: its text, its text and the keys held, or raw | done |
 
 ## 0. Scope and decisions (binding for this plan)
 
@@ -402,10 +402,11 @@ under a running session.
   keyboard and pointer channels keep a slot for the release of every press
   they queued and refuse a press they could not also take the release of;
   the session's hold-back never sheds a release.
-- **A window can read the keyboard raw.** `SetKeyboardMode` hands a window
-  every key edge while it holds the keyboard and repeats it nothing; the
-  secure attention key, the capture chords and a lone tap of Meta stay the
-  desktop's.
+- **A window chooses how it reads the keyboard.** `SetKeyboardMode` tells a
+  window, while it holds the keyboard, the keys that type nothing beside its
+  text (`TextAndHeld`), for a program that reads which keys are held; or hands
+  it every key edge and repeats it nothing (`Raw`). The secure attention key,
+  the capture chords and a lone tap of Meta stay the desktop's either way.
 
 ### Stage D1 — `lib/seat`: the arch-neutral seat model
 

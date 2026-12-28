@@ -9,7 +9,7 @@ use alloc::string::String;
 
 use tairix_abi::window_ipc::{
     AlertButton, AlertButtonRole, AlertSeverity, AlertSpec, AppMenu, AppMenuItemId, DialogModality,
-    MenuOutcome, WindowEvent, WindowRegion, MENU_OPEN_REVISION,
+    WindowEvent, WindowRegion, MENU_OPEN_REVISION,
 };
 use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
 use tairix_abi::Errno;
@@ -26,7 +26,7 @@ use tairix_window::{
 use crate::assistant::{Answer, Assistant};
 use crate::debugger::adding::{Adding, Asked, Kind, TITLE as ADDING};
 use crate::debugger::{Ask, Debugger, Machine, Reply, Shape};
-use crate::menu::{bar_rows, BAR_CLICK, LIBRARY_ROW};
+use crate::menu::{bar_rows, Answered, Followed, BAR_CLICK, LIBRARY_ROW};
 use crate::paint::{owe_painted, repaint, repaint_once};
 use crate::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
 
@@ -83,14 +83,39 @@ pub fn event_time(event: &WindowEvent) -> u64 {
     }
 }
 
-/// Show `rows` in the menu `open` up over window `window_id`, a refusal
-/// reported under the program's `name`.
-pub fn restate(client: &mut Client, (name, window_id): (&str, u64), open: u64, rows: &AppMenu) {
+/// The menu `up` over window `window_id` shown as `now`, its rows as what it
+/// is for now stands, where that differs; a refusal reported under the
+/// program's `name`.
+pub fn follow<K: Copy>(
+    client: &mut Client,
+    (name, window_id): (&str, u64),
+    up: &mut Followed<K>,
+    now: AppMenu,
+) {
+    let open = up.open();
+    let Some(rows) = up.follow(now) else {
+        return;
+    };
     if let Err(err) =
         client.restate_menu(MenuOwner::Window(window_id), open, MENU_OPEN_REVISION, rows)
     {
         app::report(name, format_args!("the menu could not be updated ({err})"));
     }
+}
+
+/// The row `answer` chose of the menu `up`, and which menu that is
+/// ([`Answered::chosen`]); a menu the desktop did not show reported under the
+/// program's `name`.
+pub fn answered<K: Copy>(
+    name: &str,
+    answer: Answered,
+    up: &mut Option<Followed<K>>,
+) -> Option<(K, AppMenuItemId)> {
+    if let Some(refusal) = answer.refusal() {
+        let why = refusal.describe();
+        app::report(name, format_args!("no menu was shown: {why}"));
+    }
+    answer.chosen(up)
 }
 
 /// Declare the application's icon-bar presence: a press raises the window it
@@ -150,16 +175,8 @@ pub enum LibraryEvent {
     Nothing,
     /// The window was closed.
     Closed,
-    /// Row `item` of the menu `open_id` was chosen, or none, the menu `kept`
-    /// up or ending with it.
-    Menu {
-        /// The menu.
-        open_id: u64,
-        /// The row, if one was chosen.
-        item: Option<AppMenuItemId>,
-        /// Whether the menu stays up.
-        kept: bool,
-    },
+    /// A card's menu answered.
+    Menu(Answered),
     /// What the window asks for.
     Request(Request),
 }
@@ -243,28 +260,11 @@ impl LibraryWindow {
         event: &WindowEvent,
         (looks, interval): ((Scale, &Theme), tairix_abi::time::Duration64),
     ) -> LibraryEvent {
+        if let Some(answer) = Answered::of(event) {
+            return LibraryEvent::Menu(answer);
+        }
         match *event {
             WindowEvent::CloseRequested { .. } => return LibraryEvent::Closed,
-            WindowEvent::MenuClosed {
-                open_id, outcome, ..
-            } => {
-                let item = match outcome {
-                    MenuOutcome::Chosen(item) => Some(item),
-                    _ => None,
-                };
-                return LibraryEvent::Menu {
-                    open_id,
-                    item,
-                    kept: false,
-                };
-            }
-            WindowEvent::MenuChosen { open_id, item, .. } => {
-                return LibraryEvent::Menu {
-                    open_id,
-                    item: Some(item),
-                    kept: true,
-                };
-            }
             WindowEvent::Resized {
                 width_px,
                 height_px,

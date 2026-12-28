@@ -19,8 +19,10 @@ use common::{
 };
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{application_slot_of, command, Session, DISC, SLOT_BYTES};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::context::{ContextError, ContextId};
 use tairix_riscos_kernel::desktop::error_box::Category;
+use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Outcome, Regs, Unwind, Wait};
@@ -738,58 +740,72 @@ impl Desk {
     /// At most `most` turns run: whether the tasks finished first.
     fn turns(&mut self, most: usize) -> bool {
         for _ in 0..most {
-            self.make_starts();
-            let now = self.s.kernel.os().now();
-            let mut os = self.s.kernel.os();
-            os.check_wakes();
-            for live in &mut self.lives {
-                if let Standing::Wake(until) = live.standing {
-                    if os.take_wake(live.context) || until.is_some_and(|until| until <= now) {
-                        live.standing = Standing::Ready;
-                    }
-                }
-            }
-            let count = self.lives.len();
-            let Some(index) = (0..count)
-                .map(|n| (self.next + n) % count)
-                .find(|&index| self.lives[index].standing == Standing::Ready)
-            else {
-                let soonest = self
-                    .lives
-                    .iter()
-                    .filter_map(|live| match live.standing {
-                        Standing::Wake(until) => until,
-                        _ => None,
-                    })
-                    .min();
-                match soonest {
-                    Some(due) => self.s.pass_time(due - now),
-                    None => return true,
-                }
+            if self.turn() {
                 continue;
+            }
+            let soonest = self
+                .lives
+                .iter()
+                .filter_map(|live| match live.standing {
+                    Standing::Wake(until) => until,
+                    _ => None,
+                })
+                .min();
+            let Some(due) = soonest else {
+                return true;
             };
-            let index = match self.s.kernel.os().switch_context(self.lives[index].context) {
-                Ok(()) | Err(ContextError::Current) => index,
-                // The current context cannot be set aside yet: it runs on.
-                Err(ContextError::Busy) => {
-                    let current = self.s.kernel.os().context();
-                    self.lives
-                        .iter()
-                        .position(|live| live.context == current)
-                        .expect("a task's context")
-                }
-                Err(other) => panic!("switching: {other:?}"),
-            };
-            let outcome = self.s.run(TURN);
-            self.lives[index].standing = if self.lives[index].started {
-                let context = self.lives[index].context;
-                self.started_turn(context, outcome)
-            } else {
-                standing(outcome)
-            };
-            self.next = index + 1;
+            let now = self.s.kernel.os().now();
+            self.s.pass_time(due - now);
         }
         false
+    }
+
+    /// The tasks run until every one waits, the clock left where it is.
+    fn until_all_wait(&mut self) {
+        while self.turn() {}
+    }
+
+    /// The next task that can run given a turn: false where none can.
+    fn turn(&mut self) -> bool {
+        self.make_starts();
+        let now = self.s.kernel.os().now();
+        let mut os = self.s.kernel.os();
+        os.check_wakes();
+        for live in &mut self.lives {
+            if let Standing::Wake(until) = live.standing {
+                if os.take_wake(live.context) || until.is_some_and(|until| until <= now) {
+                    live.standing = Standing::Ready;
+                }
+            }
+        }
+        let count = self.lives.len();
+        let Some(index) = (0..count)
+            .map(|n| (self.next + n) % count)
+            .find(|&index| self.lives[index].standing == Standing::Ready)
+        else {
+            return false;
+        };
+        let index = match self.s.kernel.os().switch_context(self.lives[index].context) {
+            Ok(()) | Err(ContextError::Current) => index,
+            // The current context cannot be set aside yet: it runs on.
+            Err(ContextError::Busy) => {
+                let current = self.s.kernel.os().context();
+                self.lives
+                    .iter()
+                    .position(|live| live.context == current)
+                    .expect("a task's context")
+            }
+            Err(other) => panic!("switching: {other:?}"),
+        };
+        let outcome = self.s.run(TURN);
+        self.lives[index].standing = if self.lives[index].started {
+            let context = self.lives[index].context;
+            self.started_turn(context, outcome)
+        } else {
+            standing(outcome)
+        };
+        self.next = index + 1;
+        true
     }
 
     /// Task `index`'s context ended, as the session ends one it quits, the
@@ -829,7 +845,7 @@ impl Desk {
 fn standing(outcome: Outcome) -> Standing {
     match outcome {
         Outcome::Budget => Standing::Ready,
-        Outcome::Waiting(Wait::Wake { until }) => Standing::Wake(until),
+        Outcome::Waiting(Wait::Wake { until }) => Standing::Wake(until.map(Moment::tick_from)),
         Outcome::Ended(Ended::Exit { code: 0 }) => Standing::Over,
         other => panic!("a task's turn: {other:?}"),
     }
@@ -1146,6 +1162,79 @@ fn a_task_that_works_between_its_polls_is_given_its_null_events_at_once() {
     assert!(
         times.windows(2).all(|pair| pair[0] == pair[1]),
         "no frame waited for: {times:?}"
+    );
+}
+
+/// A task that waits in its poll, ten centiseconds at a time, until another
+/// closes down.
+const WAITER: &str = "\
+DIM B% 256,M% 16:M%!0=0
+SYS\"Wimp_Initialise\",310,&4B534154,\"Waiter\",M% TO ,H%
+REPEAT
+SYS\"OS_ReadMonotonicTime\" TO C%:SYS\"Wimp_PollIdle\",0,B%,C%+10 TO E%
+UNTIL (E%=17 OR E%=18) AND B%!16=&400C3
+SYS\"Wimp_CloseDown\",H%,&4B534154
+END
+";
+
+/// A task that notes its window, then the click it is given there, then
+/// reads the mouse itself until Adjust is pressed.
+const WATCHER: &str = "\
+DIM B% 256,M% 16,V% 100:M%!0=0
+SYS\"Wimp_Initialise\",310,&4B534154,\"Watcher\",M% TO ,H%
+V%!0=100:V%!4=100:V%!8=500:V%!12=300:V%!16=0:V%!20=0:V%!24=-1:V%!28=&FF000002
+V%!32=&01070207:V%!36=&000C0103:V%!40=0:V%!44=-200:V%!48=400:V%!52=0
+V%!56=&19:V%!60=3<<12:V%!64=1:V%!68=0:V%!72=0:V%!84=0
+SYS\"Wimp_CreateWindow\",,V% TO A%:!B%=A%:SYS\"Wimp_GetWindowState\",,B%:B%!28=-1:SYS\"Wimp_OpenWindow\",,B%
+PROClog(2,1,A%,0)
+REPEAT
+SYS\"Wimp_Poll\",1,B% TO E%
+IF E%=1 THEN SYS\"Wimp_RedrawWindow\",,B% TO F%:WHILE F%:SYS\"Wimp_GetRectangle\",,B% TO F%:ENDWHILE
+UNTIL E%=6
+PROClog(2,2,B%!8,0)
+REPEAT:SYS\"OS_Mouse\" TO X%,Y%,Z%:UNTIL Z%=1
+PROClog(2,3,X%,Y%)
+SYS\"Wimp_CloseDown\",H%,&4B534154
+END
+";
+
+/// What the user does while a task runs is that task's to read, though
+/// another's wait for a null event ends meanwhile and its poll looks for one.
+#[test]
+fn another_task_s_poll_takes_nothing_the_running_one_may_read() {
+    let mut desk = Desk::new();
+    desk.start(WAITER);
+    desk.start(WATCHER);
+    desk.turns(40);
+    desk.until_all_wait();
+    let noted = desk.log();
+    let [(2, 1, window, 0)] = noted[..] else {
+        panic!("its window alone: {noted:x?}");
+    };
+    let point = |desk: &mut Desk, buttons| {
+        let mut os = desk.s.kernel.os();
+        let desktop = os.wimp_desktop().expect("the Window Manager");
+        let over = InputEvent::Over {
+            window,
+            x: 20,
+            y: 20,
+            buttons,
+        };
+        (desktop.input)(&mut os, over).expect("taken");
+    };
+    point(&mut desk, 4);
+    desk.turns(10);
+    assert_eq!(desk.log().last(), Some(&(2, 2, 4, 0)), "given the click");
+    desk.s.pass_time(20);
+    for buttons in [0, 1, 0] {
+        point(&mut desk, buttons);
+    }
+    desk.run();
+    assert!(desk.all_over());
+    assert_eq!(
+        desk.log().last(),
+        Some(&(2, 3, 140, 259)),
+        "Adjust, pressed and let go between two of its turns"
     );
 }
 
@@ -3224,4 +3313,59 @@ fn a_scroll_asked_is_the_task_s_scroll_request_naming_where_its_window_stands() 
         "scrolled as it stands, and behind itself to stay where it is"
     );
     assert_eq!(noted(12), Some((window, 100)));
+}
+
+/// A task with a white window at one place on the screen, which draws a
+/// point in it by `GCOL ink` at each of its first `count` null events,
+/// straight onto the screen, then waits for ever.
+fn drawing_between_redraws(ink: &str, count: u32) -> String {
+    format!(
+        "\
+DIM B% 256,W% 256:FOR I%=0 TO 84 STEP 4:W%!I%=0:NEXT:N%=0:K%=0
+SYS \"Wimp_Initialise\",310,&4B534154,\"Draws\",0
+W%!0=200:W%!4=200:W%!8=600:W%!12=500:W%!24=-1:W%!28=&FF000002:W%!32=&00070207:W%!36=&000C0103
+W%!44=-1000:W%!48=1000:SYS \"Wimp_CreateWindow\",,W% TO H%
+!B%=H%:B%!4=200:B%!8=200:B%!12=600:B%!16=500:B%!20=0:B%!24=0:B%!28=-1:SYS \"Wimp_OpenWindow\",,B%
+REPEAT:SYS \"Wimp_Poll\",K%,B% TO E%
+IF E%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE
+IF E%=0 THEN N%=N%+1:GCOL {ink}:PLOT 69,300,398:IF N%={count} THEN K%=1
+UNTIL FALSE
+"
+    )
+}
+
+/// Each task that draws straight onto the screen finds its own window there,
+/// whatever another drew at the same place since its last turn, and draws in
+/// no other's.
+#[test]
+fn tasks_drawing_at_one_place_on_the_screen_each_draw_in_their_own_window() {
+    const WHITE: u32 = 0xFF_FFFF;
+    for count in [5, 6] {
+        let mut desk = Desk::new();
+        desk.start(&drawing_between_redraws("3,63", count));
+        desk.start(&drawing_between_redraws("0,0", count));
+        desk.run();
+        let mut os = desk.s.kernel.os();
+        let desktop = os.wimp_desktop().expect("the Wimp's");
+        let mut windows = Vec::new();
+        (desktop.windows)(&mut os, &mut |window| {
+            windows.push((window.task, window.handle));
+        });
+        let mut shown = |task: usize| {
+            let context = desk.lives[task].context;
+            let &(_, handle) = windows
+                .iter()
+                .find(|(owner, _)| *owner == context)
+                .expect("its window");
+            let mut line = Vec::new();
+            (desktop.line)(&mut os, handle, 50, &mut line).expect("the row");
+            [line[50], line[51]]
+        };
+        let [inverted, beside] = shown(0);
+        assert_eq!(beside, WHITE);
+        assert_eq!(inverted == WHITE, count % 2 == 0, "{count}: {inverted:06X}");
+        let [stored, beside] = shown(1);
+        assert_eq!(beside, WHITE);
+        assert_ne!(stored, WHITE);
+    }
 }

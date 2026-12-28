@@ -568,7 +568,8 @@ impl<C: MonotonicClock> DisplayServer<C> {
 
     /// The device's own statistics: its occupancy — its compositor's load
     /// where the driver accounts one, else the time this engine measured in
-    /// its present calls — what the device is, and the mode it scans out.
+    /// its present calls — what the device is, the mode it scans out, and the
+    /// clock its compositor runs at.
     fn device_stats(&self, display: &mut dyn Display) -> DisplayStats {
         let window_ns = self
             .window_start_ns
@@ -584,6 +585,7 @@ impl<C: MonotonicClock> DisplayServer<C> {
             engine_load: engine.is_some(),
             device: DisplayDeviceReport::of(display),
             mode: display.output(),
+            clock: display.engine_clock(),
         }
     }
 

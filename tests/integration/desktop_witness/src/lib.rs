@@ -38,6 +38,13 @@ pub fn menu_shown(event: &Event<'_>) -> bool {
     event.id.0 == ids::MENU_SHOWN
 }
 
+/// Whether `event` is the session's record that the last notification on
+/// screen has been read and has left it.
+#[must_use]
+pub fn notices_left(event: &Event<'_>) -> bool {
+    event.id.0 == ids::NOTICES_LEFT
+}
+
 /// A floor no window is above: the tally is not armed.
 const UNARMED: u64 = u64::MAX;
 
@@ -118,7 +125,7 @@ impl<const N: usize> Default for ShownWindows<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ids, menu_shown, window_shown, ShownWindows};
+    use super::{ids, menu_shown, notices_left, window_shown, ShownWindows};
     use tairix_log::{Event, EventId, Field, FieldValue, Level};
 
     /// A record `id` naming `window`, under the kernel's stamp of its task.
@@ -159,7 +166,10 @@ mod tests {
     fn another_record_or_one_naming_no_window_names_none() {
         record(ids::MENU_SHOWN, Some(0x3_0000_0001), |event| {
             assert_eq!(window_shown(event), None);
-            assert!(menu_shown(event));
+            assert!(menu_shown(event) && !notices_left(event));
+        });
+        record(ids::NOTICES_LEFT, None, |event| {
+            assert!(notices_left(event) && !menu_shown(event));
         });
         record(ids::WINDOW_SHOWN, None, |event| {
             assert_eq!(window_shown(event), None);

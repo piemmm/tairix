@@ -24,8 +24,12 @@ beside it.
 - **Windows.** Every window flag, opening, closing and deleting, the stack,
   extents and scroll offsets, nested windows and the window tree, each
   window's work area held in a surface the redraw loops draw into, and the
-  filters they tell.
-- **Icons**, drawn as genuine RISC OS 5.30 draws them on a deep desktop:
+  filters they tell; what a task draws straight onto the screen between its
+  redraws, taken into its windows.
+- **The desktop's depth.** Each program sees the desktop in sixteen colours, in
+  256 or at 32 bits a pixel, and one with more colours to show is shown more.
+- **Icons**, drawn as genuine RISC OS 5.30 draws them on a deep desktop, each
+  colour the nearest there is on a lesser one:
   every kind and border, the `S`, `R`, `F`, `D`, `A`, `K`, `L` and `P`
   validation commands, selected, shaded and their sprites highlighted
   through the Wimp's transfer function, the caret and the editing of

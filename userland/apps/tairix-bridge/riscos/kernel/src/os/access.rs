@@ -20,6 +20,7 @@ fn page_of(
     write: bool,
     privileged: bool,
 ) -> Option<(Frame, usize)> {
+    os.reach_screen(address);
     let found = os.memory.page_with(address, write, privileged)?;
     let length = len32(length).min(to_page_end(address));
     os.memory.tell_watches(address, length, write);

@@ -839,9 +839,6 @@ fn round_trips_frame_reports_at_the_bounds() {
         chrome_misses: 0,
         layers: 0,
     };
-    assert!(idle.is_idle());
-    assert!(!sound_frame().is_idle());
-
     // The whole screen recomposed in one rectangle, published once: the
     // widest frame there is.
     let whole_screen = FrameReport {

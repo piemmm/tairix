@@ -33,7 +33,7 @@ mod program {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::driver::display::{DamageList, DisplayMode};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::window_ipc::{
@@ -61,9 +61,9 @@ mod program {
     use tairix_theme::{TextRole, ThemeRegistry};
     use tairix_window::app::{self, AppWindow, Wake, EXIT_CHANNEL_LOST};
     use tairix_window::{
-        key_input_event, pointer_input_events, pointer_point, present_damage, Answer as Landed,
-        Desktop, EventDrain, EventError, EventMailbox, EventSource, Parked, PostedRequest, Refused,
-        Repaint, WindowEvents,
+        key_input_event, pointer_input_events, pointer_point, present_damage_list,
+        Answer as Landed, Desktop, EventDrain, EventError, EventMailbox, EventSource, Parked,
+        PostedRequest, Refused, Repaint, WindowEvents,
     };
 
     /// The wait-set tokens the workers' answer wakes arrive under.
@@ -213,7 +213,9 @@ mod program {
                 .map_err(|err| app::fail(APP_NAME, err.code(), err))?;
             self.adopt(game, &mut tairix_controls::damage::sink());
             game.set_visible(true, now_ns);
-            if self.present(game, DamageRect::full(&mode), now_ns).is_err() {
+            if DamageList::whole(&mode)
+                .is_some_and(|whole| self.present(game, &whole, now_ns).is_err())
+            {
                 self.close(game, now_ns);
                 return Err(app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused"));
             }
@@ -290,13 +292,13 @@ mod program {
         fn present(
             &mut self,
             game: &mut Game,
-            damage: DamageRect,
+            damage: &DamageList,
             now_ns: u64,
         ) -> Result<(), Errno> {
             let theme = self.themes.active();
             let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, self.desktop.scale());
             self.window
-                .present(damage, |surface| game.render(surface, theme, font, now_ns))
+                .present_list(damage, |surface| game.render(surface, theme, font, now_ns))
         }
 
         /// Declare the icon bar's menu as the game now stands, unless it says
@@ -766,10 +768,10 @@ mod program {
             } else {
                 Repaint::Reported
             };
-            let Some(owed) = present_damage(&mode, repaint, &damage) else {
+            let Some(owed) = present_damage_list(&mode, repaint, &damage) else {
                 continue;
             };
-            if shell.present(game, owed, now).is_err() {
+            if shell.present(game, &owed, now).is_err() {
                 return app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused");
             }
         }

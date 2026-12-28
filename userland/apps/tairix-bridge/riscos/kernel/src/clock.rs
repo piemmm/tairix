@@ -1,12 +1,13 @@
-//! Time (`plans/RISCOS-EMULATOR.md` §4.2, decision 12): the centisecond
-//! clock the host hands in, the interrupt that takes it, and what each
-//! interrupt does — the monotonic count software reads in zero page, the
-//! interval timer, `TickerV` and the timed calls of `OS_CallAfter` and
-//! `OS_CallEvery`.
+//! Time (`plans/RISCOS-EMULATOR.md` §4.2, decision 12): the clock the host
+//! hands in, the interrupt that takes it, and what each interrupt does — the
+//! monotonic count software reads in zero page, the interval timer, `TickerV`
+//! and the timed calls of `OS_CallAfter` and `OS_CallEvery`.
 //!
-//! The clock is the host's monotonic reading, so a guest that masks
-//! interrupts for a while sees the count jump when it unmasks them; due
-//! timed calls then run once each, never a burst.
+//! The clock is the host's monotonic reading, a [`Moment`]: RISC OS counts
+//! its centiseconds, and a screen's frames and the hardware's timers fall
+//! between them. A guest that masks interrupts for a while sees the count
+//! jump when it unmasks them; due timed calls then run once each, never a
+//! burst.
 
 use tairix_collections::OrderedMap;
 use tairix_fsmeta::preset::acorn::CENTIS_LIMIT;
@@ -22,6 +23,10 @@ use crate::os::{Entry, Fail, Os, Regs, Target, Unwind, Wait};
 use crate::vectors;
 use crate::zeropage;
 
+/// Nanoseconds in a second.
+pub const SECOND_NS: u64 = tairix_abi::time::NANOS_PER_SEC_U64;
+/// Nanoseconds in a centisecond, the unit RISC OS keeps time in.
+pub const CENTISECOND_NS: u64 = SECOND_NS / 100;
 /// The interval timer's width: five bytes, as every RISC OS time's.
 pub(crate) const FIVE_BYTES: u64 = CENTIS_LIMIT;
 /// Centiseconds in a day.
@@ -42,20 +47,62 @@ const BAD_TIME: Error = Error {
     token: "BadTimeInterval",
 };
 
-/// When timed work next falls due on the monotonic clock.
+/// A moment on the session's clock, which runs from the session's start.
+/// RISC OS's own clock is its tick, a centisecond's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Moment(u64);
+
+impl Moment {
+    /// The session's start.
+    pub const START: Self = Self(0);
+
+    /// `nanos` nanoseconds into the session.
+    #[must_use]
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    /// As RISC OS's clock reaches `tick`, the latest moment there is where
+    /// it has none so late.
+    #[must_use]
+    pub const fn of_tick(tick: u64) -> Self {
+        Self(tick.saturating_mul(CENTISECOND_NS))
+    }
+
+    /// The nanoseconds of the session before it.
+    #[must_use]
+    pub const fn nanos(self) -> u64 {
+        self.0
+    }
+
+    /// What RISC OS's clock reads then: the whole centiseconds before it.
+    #[must_use]
+    pub const fn tick(self) -> u64 {
+        self.0 / CENTISECOND_NS
+    }
+
+    /// The first tick of RISC OS's clock it is not after: when a host that
+    /// keeps no finer clock has waited until it.
+    #[must_use]
+    pub const fn tick_from(self) -> u64 {
+        self.0.div_ceil(CENTISECOND_NS)
+    }
+}
+
+/// When timed work next falls due.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Deadlines {
     /// The session's — the timed calls, the interval timer, the zone's next
     /// change, the sound device's next buffers — which whichever context
     /// next takes the clock's interrupt does.
-    pub session: Option<u64>,
+    pub session: Option<Moment>,
     /// The current context's own: the key held repeating, its screen's next
     /// frame.
-    pub own: Option<u64>,
+    pub own: Option<Moment>,
 }
 
 /// The soonest of `deadlines`.
-fn soonest<const N: usize>(deadlines: [Option<u64>; N]) -> Option<u64> {
+fn soonest<const N: usize>(deadlines: [Option<Moment>; N]) -> Option<Moment> {
     deadlines.into_iter().flatten().min()
 }
 
@@ -109,9 +156,14 @@ impl Clock {
 }
 
 impl Os<'_> {
-    /// The monotonic clock, in centiseconds since the session began.
-    pub fn now(&mut self) -> u64 {
+    /// The moment it is.
+    pub fn moment(&mut self) -> Moment {
         self.world.host.monotonic()
+    }
+
+    /// RISC OS's monotonic clock: centiseconds since the session began.
+    pub fn now(&mut self) -> u64 {
+        self.moment().tick()
     }
 
     /// Waits for the clock to reach `deadline`. A program's own `SWI` leaves
@@ -123,7 +175,7 @@ impl Os<'_> {
     ///
     /// The unwind that leaves the context waiting, or what the interrupts'
     /// work gives.
-    pub fn wait_until(&mut self, deadline: u64) -> Result<(), Fail> {
+    pub fn wait_until(&mut self, deadline: Moment) -> Result<(), Fail> {
         let deadline = match self.world.continuation {
             Some(Continuation::Until { deadline }) => {
                 self.world.continuation = None;
@@ -131,7 +183,7 @@ impl Os<'_> {
             }
             _ => deadline,
         };
-        while self.now() < deadline {
+        while self.moment() < deadline {
             let wait = Wait::Clock { until: deadline };
             if let Some(unwind) = self.suspended(wait, Some(Continuation::Until { deadline })) {
                 return Err(unwind);
@@ -143,24 +195,28 @@ impl Os<'_> {
 
     /// The monotonic time as the guest reads it, wrapping every 497 days.
     pub(crate) fn now32(&mut self) -> u32 {
-        (self.now() & 0xFFFF_FFFF) as u32
+        low32(self.now())
     }
 
-    /// Between slices: if the clock has moved on, the interrupt is
-    /// asserted, to be taken when the guest's mask allows, and the frames
-    /// passed are latched for the chips whatever it allows.
+    /// Between slices: if RISC OS's clock has moved on, or a frame of the
+    /// screen has begun, the interrupt is asserted, to be taken when the
+    /// guest's mask allows, and the frames passed are latched for the chips
+    /// whatever it allows.
     pub(crate) fn tick(&mut self) {
-        let now = self.now();
-        if now > self.world.clock.taken || self.sound_due().is_some_and(|due| due <= now) {
+        let now = self.moment();
+        let framed = self.latch_frames(now);
+        if framed
+            || now.tick() > self.world.clock.taken
+            || self.sound_due().is_some_and(|due| due <= now)
+        {
             self.world.processor.set_irq(true);
         }
-        self.latch_frames(now);
     }
 
-    /// Whether the clock's interrupt waits for the guest to take it.
-    #[must_use]
-    pub const fn interrupt_waiting(&self) -> bool {
-        self.world.processor.irq()
+    /// Whether RISC OS's clock has a tick the guest has yet to take the
+    /// interrupt for.
+    pub fn tick_waiting(&mut self) -> bool {
+        self.now() > self.world.clock.taken
     }
 
     /// As the current context is entered for a run: the interrupt asserted
@@ -168,44 +224,44 @@ impl Os<'_> {
     /// has fallen due since another context took this centisecond's, and
     /// the frames passed latched.
     pub(crate) fn tick_entering(&mut self) {
-        let now = self.now();
-        if now > self.world.clock.taken
+        let now = self.moment();
+        let framed = self.latch_frames(now);
+        if framed
+            || now.tick() > self.world.clock.taken
             || self.own_deadline().is_some_and(|due| due <= now)
             || self.sound_due().is_some_and(|due| due <= now)
         {
             self.world.processor.set_irq(true);
         }
-        self.latch_frames(now);
     }
 
     /// The frames the clock has passed by `now` latched for the chips, as
-    /// MEMC and VIDC latch them whatever the processor's interrupt mask.
-    fn latch_frames(&mut self, now: u64) {
-        if let Some(vdu) = self.world.vdu {
-            (vdu.latch)(self, now);
-        }
+    /// MEMC and VIDC latch them whatever the processor's interrupt mask;
+    /// whether the interrupt has any to work through.
+    fn latch_frames(&mut self, now: Moment) -> bool {
+        self.world.vdu.is_some_and(|vdu| (vdu.latch)(self, now))
     }
 
-    /// When the screen's next frame begins on the monotonic clock: the
-    /// clock's next tick for a session without VDU drivers.
-    pub fn next_frame(&mut self) -> u64 {
+    /// When the screen's next frame begins: RISC OS's clock's next tick for
+    /// a session without VDU drivers.
+    pub fn next_frame(&mut self) -> Moment {
         match self.world.vdu {
             Some(vdu) => (vdu.next_frame)(self),
             None => crate::output::next_tick(self),
         }
     }
 
-    /// When timed work next falls due on the monotonic clock, for a guest
-    /// with nothing to do until then.
+    /// When timed work next falls due, for a guest with nothing to do until
+    /// then.
     pub fn deadlines(&mut self) -> Deadlines {
         let ticker = self
             .world
             .clock
             .tickers
             .first_key_value()
-            .map(|(&(due, _), _)| due);
-        let interval = self.world.clock.interval_due;
-        let zone = self.world.clock.zone_due;
+            .map(|(&(due, _), _)| Moment::of_tick(due));
+        let interval = self.world.clock.interval_due.map(Moment::of_tick);
+        let zone = self.world.clock.zone_due.map(Moment::of_tick);
         let sound = self.sound_due();
         Deadlines {
             session: soonest([ticker, interval, zone, sound]),
@@ -214,14 +270,14 @@ impl Os<'_> {
     }
 
     /// [`Deadlines::own`].
-    fn own_deadline(&mut self) -> Option<u64> {
-        let key = self.world.keyboard.raw.due();
+    fn own_deadline(&mut self) -> Option<Moment> {
+        let key = self.world.keyboard.raw.due().map(Moment::of_tick);
         let frame = self.world.vdu.and_then(|vdu| (vdu.deadline)(self));
         soonest([key, frame])
     }
 
     /// The soonest of [`Self::deadlines`].
-    pub(crate) fn next_deadline(&mut self) -> Option<u64> {
+    pub(crate) fn next_deadline(&mut self) -> Option<Moment> {
         let deadlines = self.deadlines();
         soonest([deadlines.session, deadlines.own])
     }
@@ -245,7 +301,8 @@ impl Os<'_> {
     /// buffers due, and `UnthreadV`.
     fn interrupt_work(&mut self) -> Result<(), Unwind> {
         self.take_input()?;
-        let now = self.now();
+        let moment = self.moment();
+        let now = moment.tick();
         let elapsed = now.saturating_sub(self.world.clock.taken);
         self.world.clock.taken = now;
         let _ = self.poke_word(
@@ -283,7 +340,7 @@ impl Os<'_> {
             (vdu.frames)(self)?;
         }
         self.run_tickers(now)?;
-        self.sound_interrupt(now)?;
+        self.sound_interrupt(moment)?;
         let mut regs = Regs::default();
         self.call_vector(vectors::UNTHREAD, &mut regs, Entry::Irq)
     }
@@ -473,4 +530,9 @@ impl Os<'_> {
         self.service(&mut regs)?;
         Ok(())
     }
+}
+
+/// The low 32 bits of monotonic time `time`, as the guest reads it.
+pub(crate) const fn low32(time: u64) -> u32 {
+    (time & 0xFFFF_FFFF) as u32
 }

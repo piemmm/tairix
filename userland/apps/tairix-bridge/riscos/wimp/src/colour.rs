@@ -6,34 +6,31 @@
 //! `Wimp_SetColourMapping` changes them and the Wimp colours a sprite of no
 //! palette is shown in, as genuine RISC OS 5.30 was probed changing them.
 
+use tairix_riscos_kernel::desktop::{Depth, WIMP_COLOURS};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::colour_trans::{SET_FONT_COLOURS, SET_GCOL, SET_TEXT_COLOUR};
 use tairix_riscos_kernel::swi::os::{READ_PALETTE, WORD};
 use tairix_riscos_kernel::swi::X;
+use tairix_vdu::palette::{WIMP, WIMP_2, WIMP_4};
 
-/// The Wimp's sixteen colours as RISC OS 5.30 starts them, each &BBGGRR00.
-pub(crate) const PALETTE: [u32; 16] = [
-    0xF0F0_F000,
-    0xD0D0_D000,
-    0xB0B0_B000,
-    0x9090_9000,
-    0x7070_7000,
-    0x5050_5000,
-    0x3030_3000,
-    0x0000_0000,
-    0x9040_0000,
-    0x00E0_E000,
-    0x00C0_0000,
-    0x0000_D000,
-    0xB0E0_E000,
-    0x0080_5000,
-    0x00B0_F000,
-    0xF0B0_0000,
-];
+use crate::pixtrans::gcol_of_rgb;
+
+/// The Wimp's sixteen colours as RISC OS 5.30 starts them, each &BBGGRR00 of
+/// four-bit guns.
+pub(crate) const PALETTE: [u32; WIMP_COLOURS] = {
+    let mut palette = [0; WIMP_COLOURS];
+    let mut n = 0;
+    while n < WIMP_COLOURS {
+        let [red, green, blue] = WIMP[n];
+        palette[n] = u32::from_le_bytes([0, red, green, blue]) & MAPPED_CHANNELS;
+        n += 1;
+    }
+    palette
+};
 /// White as the screen shows it, `&BBGGRR00`.
 pub(crate) const WHITE: u32 = 0xFFFF_FF00;
 /// `Wimp_SetColour`'s bit for the background colour.
-const BACKGROUND: u32 = 1 << 7;
+pub(crate) const BACKGROUND: u32 = 1 << 7;
 /// `Wimp_SetColourMapping`'s word for one put back as it starts, and for
 /// one left as it is.
 const DEFAULT: u32 = u32::MAX;
@@ -56,22 +53,34 @@ const ENTRIES: u32 = 20;
 /// a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Colours {
-    pub(crate) palette: [u32; 16],
+    pub(crate) palette: [u32; WIMP_COLOURS],
     pub(crate) one_bit: [u8; 2],
     pub(crate) two_bits: [u8; 4],
     pub(crate) four_bits: [u8; 16],
 }
 
 impl Colours {
+    /// Its sixteen as the screen shows them.
+    fn shown(&self) -> [u32; WIMP_COLOURS] {
+        self.palette.map(drawn)
+    }
+
     /// As RISC OS 5.30 starts them.
     pub(crate) fn new() -> Self {
         Self {
             palette: PALETTE,
-            one_bit: [0, 7],
-            two_bits: [0, 2, 5, 7],
+            one_bit: WIMP_2,
+            two_bits: WIMP_4,
             four_bits: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         }
     }
+}
+
+/// The desktops of sixteen colours given the Wimp's as their palette.
+pub(crate) fn publish(os: &mut Os<'_>) -> Result<(), Fail> {
+    let shown = crate::with(os, |wimp| wimp.colours.shown())?;
+    tairix_riscos_vdu::desktop::set_colours(os, &shown);
+    Ok(())
 }
 
 /// The palette entry, &BBGGRR00, of Wimp colour `colour`.
@@ -153,24 +162,39 @@ pub(crate) fn text_colour(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> 
 }
 
 /// `Wimp_ReadPalette`: R1's block the sixteen colours, the border and the
-/// pointer's three, each &BBGGRR, a Wimp colour with in the low byte the
-/// GCOL of the colour it starts as, which genuine RISC OS 5.30 gives on a
-/// deep desktop whatever the colour has been set to since.
+/// pointer's three, each &BBGGRR of four-bit guns, a Wimp colour with in the
+/// low byte what genuine RISC OS 5.30 gives there: on a desktop of sixteen
+/// colours its number, on one of 256 the GCOL nearest it, and on a deep one
+/// the GCOL of the colour it starts as, whatever it has been set to since.
 pub(crate) fn read_palette(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let at = regs.r[1];
-    let colours = crate::with(os, |wimp| wimp.colours)?;
-    for n in 0..ENTRIES {
-        let word = match n {
-            0..16 => {
-                let n = n as usize;
-                colours.palette[n] | u32::from(crate::pixtrans::gcol_of_rgb(PALETTE[n]))
-            }
-            16 => read_os_palette(os, 0, BORDER)?,
-            _ => read_os_palette(os, n - 16, POINTER)?,
+    let depth = os.desktop_depth();
+    let palette = crate::with(os, |wimp| wimp.colours.palette)?;
+    let mut block = [0; ENTRIES as usize];
+    let (colours, others) = block.split_at_mut(WIMP_COLOURS);
+    for ((n, word), (&colour, &start)) in (0..).zip(colours).zip(palette.iter().zip(&PALETTE)) {
+        let known_by = match depth {
+            Depth::Bits4 => n,
+            Depth::Bits8 => gcol_of_rgb(colour),
+            Depth::Bits32 => gcol_of_rgb(drawn(start)),
         };
-        os.write_word(at + 4 * n, word)?;
+        *word = colour | u32::from(known_by);
     }
-    Ok(())
+    for (n, word) in (0..).zip(others) {
+        let (colour, kind) = other(n);
+        *word = read_os_palette(os, colour, kind)? & MAPPED_CHANNELS;
+    }
+    os.write_words(at, &block)
+}
+
+/// `OS_ReadPalette`'s colour and kind for the `n`th that `Wimp_ReadPalette`
+/// gives after the sixteen: the border, then the pointer's three.
+const fn other(n: u32) -> (u32, u32) {
+    if n == 0 {
+        (0, BORDER)
+    } else {
+        (n, POINTER)
+    }
 }
 
 /// The first flash colour of `kind` `colour` as `OS_ReadPalette` gives it.
@@ -178,7 +202,7 @@ fn read_os_palette(os: &mut Os<'_>, colour: u32, kind: u32) -> Result<u32, Fail>
     let mut regs = Regs::default();
     regs.r[..2].copy_from_slice(&[colour, kind]);
     os.perform(X | READ_PALETTE, &mut regs)?;
-    Ok(regs.r[2] & !0xFF)
+    Ok(regs.r[2])
 }
 
 /// `Wimp_SetPalette`: the sixteen colours of R1's block made the Wimp's,
@@ -187,7 +211,7 @@ fn read_os_palette(os: &mut Os<'_>, colour: u32, kind: u32) -> Result<u32, Fail>
 pub(crate) fn set_palette(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let mut words = [0; 16];
     os.read_words(regs.r[1], &mut words)?;
-    let mut others = [0; ENTRIES as usize - 16];
+    let mut others = [0; ENTRIES as usize - WIMP_COLOURS];
     os.read_words(regs.r[1] + 64, &mut others)?;
     let told = crate::with(os, |wimp| {
         if !wimp
@@ -202,9 +226,10 @@ pub(crate) fn set_palette(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> 
     if !told {
         return Err(os.no_memory());
     }
+    publish(os)?;
     for (n, word) in (0..).zip(others) {
-        let (colour, kind) = if n == 0 { (0, BORDER) } else { (n, POINTER) };
-        write_os_palette(os, colour, kind, word)?;
+        let (colour, kind) = other(n);
+        write_os_palette(os, colour, kind, drawn(word))?;
     }
     crate::redraw::all(os)
 }
@@ -227,10 +252,11 @@ fn write_os_palette(os: &mut Os<'_>, colour: u32, kind: u32, word: u32) -> Resul
 }
 
 /// `Wimp_SetColourMapping`: R1's block the Wimp's sixteen colours, kept to
-/// four bits a channel, their GCOLs left as they were; R2's, R3's and R4's
-/// the Wimp colours a sprite of no palette is shown in at one, two and four
-/// bits a pixel, a byte each. Each -1 puts its part back as it starts, and
-/// 0 leaves it as it is.
+/// four bits a channel; R2's, R3's and R4's the Wimp colours a sprite of no
+/// palette is shown in at one, two and four bits a pixel, a byte each. Each -1
+/// puts its part back as it starts, and 0 leaves it as it is. The screen's
+/// palette stays: on a desktop of sixteen colours a Wimp colour is drawn in the
+/// nearest of them from then on.
 pub(crate) fn set_colour_mapping(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let start = Colours::new();
     let mut colours = crate::with(os, |wimp| wimp.colours)?;

@@ -48,7 +48,7 @@ Mae ffeil corluniau'n dal unrhyw nifer o gorluniau, pob un â'i enw, ei fodd
 sgrin, ei balet a'i fasg. Golygir pob dyfnder fel y'i storiwyd: 2, 4, 16 a
 256 o liwiau a miliynau o liwiau. Mae corlun heb balet ei hun yn dangos
 lliwiau bwrdd gwaith RISC OS — am 16 lliw, lliw n yw lliw Wimp n; am 2
-liw, lliwiau Wimp 0 a 7; am 4 lliw, lliwiau Wimp 0, 2, 4 a 7; am 256 o
+liw, lliwiau Wimp 0 a 7; am 4 lliw, lliwiau Wimp 0, 2, 5 a 7; am 256 o
 liwiau, trefniant arlliwiau RISC OS — byth palet PC. Dangosir corlun y mae
 ei bicseli'n dalach na'u lled, fel ym modd 12, felly. Cedwir corlun na all y
 golygydd hwn ei ddarllen, fel un CMYK, yn union fel yr oedd a'i ysgrifennu'n

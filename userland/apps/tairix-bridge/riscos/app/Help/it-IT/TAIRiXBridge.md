@@ -39,6 +39,11 @@ modificato un file o si è unito alla scrivania di RISC OS, prima lo chiede. La
 scelta viene ricordata. Per cambiarla, apri il menu della cartella del gioco e
 scegli Automatica, Attiva o Disattiva in Modalità macchina.
 
+I programmi precedenti a RISC OS 3.5, uscito nell'aprile 1994, vedono la
+scrivania di RISC OS in 16 colori, come allora, e quelli successivi in tutti i
+colori; chi ha più colori da mostrare li riceve. Per scegliere tu, apri il menu
+della cartella del programma e scegli Automatico, 16, 256 o Milioni in Colori.
+
 La finestra di una sessione elenca i suoi compiti, ciascuno con la propria
 memoria e se è in pausa o occupato, e ciò che occupano le aree condivise della sessione.
 Esegui sceglie un file da eseguire; anche un file trascinato sulla finestra, o
@@ -47,12 +52,13 @@ Esci lo sospende o lo termina.
 
 Lo schermo di ogni programma è una finestra tutta sua, con l'immagine scalata
 alla finestra nelle proporzioni del suo modo. Il pulsante Schermo apre il menu
-della finestra: Schermo intero, ridimensionamento nitido o morbido, Pausa e
-Reimposta, che termina il programma e lo riesegue nella stessa finestra. Lo
-schermo prende tutta la tastiera, ogni tasto con il numero che gli dà RISC OS.
-Select, Menu e Adjust sono i pulsanti primario, secondario e centrale. Appena
-un programma muove da sé il mouse, un clic cattura il mouse per lui, e un
-singolo tocco del tasto Meta lo rilascia.
+della finestra: Schermo intero, ridimensionamento nitido o morbido, Pausa,
+Reimposta, che termina il programma e lo riesegue nella stessa finestra, e
+Debugger, che apre un debugger per la sua macchina. Lo schermo prende tutta la
+tastiera, ogni tasto con il numero che gli dà RISC OS. Select, Menu e Adjust
+sono i pulsanti primario, secondario e centrale. Appena un programma muove da
+sé il mouse, un clic cattura il mouse per lui, e un singolo tocco del tasto
+Meta lo rilascia.
 
 Chiudere tutte le finestre lascia TAIRiX Bridge nella barra delle icone: un
 clic su di esso riapre la finestra di una macchina, ed Esci nel suo

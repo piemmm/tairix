@@ -8,6 +8,7 @@ use tairix_abi::driver::thermal::{
     self, ThermalSensor, THERMAL_SENSOR_ENDPOINTS, THERMAL_SENSOR_NODE_COMPATIBLE,
 };
 use tairix_abi::driver::{named_register_window, sole_register_window, DeviceWake};
+use tairix_abi::gpu::{GPU_STATS_ENDPOINTS, GPU_STATS_REPLY_LEN, GPU_STATS_REQUEST};
 use tairix_abi::hwlink::{LinkDuty, LinkRole};
 use tairix_abi::hwtree::{HwResource, NodeEndpointBlock};
 use tairix_abi::ipc::{MemoryPause, IPC_SENDER_DEPTH_MAX};
@@ -382,6 +383,16 @@ pub struct DeviceChannel {
 }
 
 impl DeviceChannel {
+    /// The endpoint a GPU's driver tells of its device on: one question at a
+    /// time, from a holder of `CAP_SYSINFO_HW`.
+    pub const GPU_STATS: Self = Self {
+        block: GPU_STATS_ENDPOINTS,
+        gate: CapabilityId::SYSINFO_HW,
+        max_request: GPU_STATS_REQUEST.len(),
+        max_reply: GPU_STATS_REPLY_LEN,
+        per_sender: 1,
+    };
+
     /// Bind the channel of the node this driver was loaded for.
     ///
     /// # Errors

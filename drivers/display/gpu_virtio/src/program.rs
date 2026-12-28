@@ -360,6 +360,13 @@ fn serve_on(made: Result<Device, DriverError>, channel: BoundChannel) {
             return;
         }
     };
+    let stats = match DeviceChannel::GPU_STATS.bind() {
+        Ok(stats) => stats,
+        Err(errno) => {
+            unserved("statistics unbound", DriverError::from_errno(errno));
+            return;
+        }
+    };
     if let Err(errno) = publish_channel(
         HwDeviceClass::Accelerator,
         GPU_NODE_COMPATIBLE,
@@ -372,9 +379,10 @@ fn serve_on(made: Result<Device, DriverError>, channel: BoundChannel) {
     log_event(Level::Info, GPU_SERVED, "display: the GPU is served", &[]);
     // Every worker spends a request waiting on the host, so the most the
     // runtime allows serve at once.
-    let why = tairix_gpu::serve(&device, endpoint, &RuntimeThreads, MAX_SERVE_WORKERS);
-    // Nothing serves it any more, so nobody may wait on it.
-    drop(channel);
+    let served = (endpoint, stats.endpoint());
+    let why = tairix_gpu::serve(&device, served, &RuntimeThreads, MAX_SERVE_WORKERS);
+    // Nothing serves them any more, so nobody may wait on them.
+    drop((channel, stats));
     log_event(
         Level::Error,
         GPU_ENDED,

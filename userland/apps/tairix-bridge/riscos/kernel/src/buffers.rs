@@ -17,7 +17,8 @@ use crate::events::number;
 use crate::input::{BLOCK, MOUSE, PRINTER, SERIAL_IN, SERIAL_OUT};
 use crate::memory::Bits;
 use crate::module::{Builtin, Swis, VectorDefault, SWI_OUT_OF_RANGE};
-use crate::os::{quietly, Entry, Fail, Os, Regs, Unwind};
+use crate::mouse::Packet;
+use crate::os::{len32, quietly, Entry, Fail, Os, Regs, Unwind};
 use crate::swi::chunk::BUFFER as CHUNK;
 use crate::swi::os::upcall;
 use crate::vectors;
@@ -909,14 +910,22 @@ fn count_purge_vector(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     };
     let purging = regs.flag(psr::V);
     regs.set_flag(psr::V, false);
+    let shared = handle == MOUSE && os.on_desktop();
     if purging {
+        if shared {
+            os.drop_desktop_presses();
+        }
         return purge(os, at);
     }
+    // The desktop's own changes of the mouse's buttons are read before the
+    // buffer's, so they count as in it.
+    let presses = if shared { os.desktop_presses() } else { 0 };
+    let used = len32(presses * Packet::BYTES);
     let buffer = buffer_at(os, at);
     let count = if regs.flag(psr::C) {
-        buffer.free()
+        buffer.free().saturating_sub(used)
     } else {
-        buffer.used()
+        buffer.used().saturating_add(used)
     };
     regs.r[1] = count & 0xFF;
     regs.r[2] = count >> 8;

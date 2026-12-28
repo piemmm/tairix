@@ -19,8 +19,9 @@ Le interrogazioni:
 - `processes`, `ps` — elencare i processi, una riga per processo.
 - `memory`, `mem` — statistiche di memoria del kernel (richiede
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — l'albero hardware rilevato (richiede
-  `CAP_SYSINFO_HW`).
+- `hardware`, `hw` — l'albero hardware rilevato, e una riga per
+  dispositivo grafico e per GPU: il suo utilizzo, la sua frequenza di clock
+  e la sua memoria (richiede `CAP_SYSINFO_HW`).
 - `identity`, `id` — identità della macchina e versione del SO.
 - `uptime` — tempo dall'avvio e l'ora di avvio.
 - `limits`, `rlimits` — i propri limiti di risorse effettivi e il loro

@@ -17,6 +17,8 @@
 //!
 //! # Module map
 //!
+//! * [`errand`] — what waits on another service, handed off the loop that
+//!   owes the window a frame: a reading, and a report to the session.
 //! * [`sample`] — [`sample::Sampler`], which reads the live system facts
 //!   the System Information API exposes — the process list, CPU time and
 //!   per-CPU load, memory pressure and totals, identity and uptime, load
@@ -61,8 +63,9 @@
 //!   [`view::SwitchboardAction`].
 //! * [`service`] — [`service::ServiceHost`], the single seam through which
 //!   everything outside this process is reached, and [`service::Service`],
-//!   the run loop's body: sample, derive, record, refresh the panel, and
-//!   publish — every cycle, whether or not a window is open.
+//!   the run loop's body: ask for a sample and, as it lands, derive, record,
+//!   refresh the panel, and publish — every cycle, whether or not a window is
+//!   open.
 //! * [`wait`] — the wait-set token vocabulary the run loop's single
 //!   multiplexed park covers: its own termination signal, the session's
 //!   command mailbox, and — only while a window is open — that window's
@@ -96,6 +99,7 @@ extern crate alloc;
 
 pub mod command;
 pub mod derive;
+pub mod errand;
 pub mod format;
 pub mod machine;
 pub mod model;

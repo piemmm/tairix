@@ -231,7 +231,7 @@ ever crosses the IPC.
 
 `QueryStats` is the one operation that acts for no seat: it describes the
 *device* this service drives, for the monitor that draws graphics
-utilisation (`GPU_DEVICE_STATS`, served by `sysinfod` over this endpoint).
+utilisation (`DISPLAY_DEVICE_STATS`, served by `sysinfod` over this endpoint).
 A lease is the wrong question about a device read — a monitor holds none
 and never will — so it is gated instead on the caller's kernel-attested
 `CAP_SYSINFO_HW` through `call_peer_origin`, the authority the hardware
@@ -243,9 +243,10 @@ partition opening at that present, so a refused present adds nothing and no
 request an unauthorised caller can send moves the epoch;
 what the device is (`DisplayDeviceReport`: its own memory, from
 `Display::memory`, and the caps of its layer compositor and cursor plane),
-and the mode being scanned out, or none while there is no output. A firmware
-framebuffer honestly reports no memory of its own, no compositor and no
-plane.
+the mode being scanned out, or none while there is no output, and the clock
+that compositor runs at (`Display::engine_clock`), or none where the driver
+knows none. A firmware framebuffer honestly reports no memory of its own, no
+compositor, no plane and no clock.
 
 #### The display follows its output
 
@@ -698,7 +699,10 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
   against the clock's ceiling, held for as long as the stack is shown — the
   same model that floors the core clock. The display service reports it in
   place of the time its present calls took, which for a scan-out compositor
-  is next to nothing whatever it composites.
+  is next to nothing whatever it composites. The core clock is told beside it
+  (`Display::engine_clock`), as its clock link answers when asked: the CPUs
+  and the GPU hold it up too, so what the engine last asked for says nothing
+  of the rate it runs at.
 - **Its blend is band-free.** The HVS blends wider than 8 bits a channel, and
   each channel is dithered to the outputs' 24 bits — the rounding error
   carried along the line, with a ±½ LSB noise restarted every frame — set

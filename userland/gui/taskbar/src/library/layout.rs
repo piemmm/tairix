@@ -16,7 +16,7 @@ use super::chrome_panel;
 use super::view::{Section, SectionKind};
 use crate::edge::Edge;
 use crate::layout::BarLayout;
-use crate::popover::{outward, panel_origin, probe_chrome, room_beside};
+use crate::popover::{outward, panel_origin, placed_at, probe_chrome, room_beside};
 
 /// The panel's size in logical pixels at the reference density: room for the
 /// sidebar beside six tiles a row, and short enough to open above a bar on a
@@ -401,11 +401,7 @@ impl LibraryLayout {
     /// Where the panel's window stands `rise` pixels from rest toward the bar.
     #[must_use]
     pub fn placed_at(&self, rise: i32) -> Point {
-        let (x, y) = self.outward;
-        Point::new(
-            self.panel.left().saturating_sub(x.saturating_mul(rise)),
-            self.panel.top().saturating_sub(y.saturating_mul(rise)),
-        )
+        placed_at(self.panel, self.outward, rise)
     }
 }
 

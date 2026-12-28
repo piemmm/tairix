@@ -31,7 +31,7 @@ mod program {
 
     use alloc::sync::Arc;
 
-    use tairix_abi::driver::display::{DamageRect, DisplayMode};
+    use tairix_abi::driver::display::{DamageList, DisplayMode};
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::window_ipc::{
@@ -53,8 +53,9 @@ mod program {
     use tairix_theme::{TextRole, Theme, ThemeRegistry};
     use tairix_window::app::{self, AppWindow, Wake, EXIT_CHANNEL_LOST};
     use tairix_window::{
-        key_input_event, pointer_input_events, pointer_point, present_damage, Desktop, EventDrain,
-        EventError, EventMailbox, EventSource, Parked, Repaint, WindowClient, WindowEvents,
+        key_input_event, pointer_input_events, pointer_point, present_damage_list, Desktop,
+        EventDrain, EventError, EventMailbox, EventSource, Parked, Repaint, WindowClient,
+        WindowEvents,
     };
 
     /// The wait-set token the best-times worker's answer wake arrives under.
@@ -269,10 +270,10 @@ mod program {
             // The first frame is the whole window, so the rectangles the
             // relayout reports are already covered by it.
             self.adopt(game, desktop.scale(), &mut tairix_controls::damage::sink());
-            if self
-                .present(game, theme, desktop.scale(), DamageRect::full(&mode), 0)
-                .is_err()
-            {
+            if DamageList::whole(&mode).is_some_and(|whole| {
+                self.present(game, theme, desktop.scale(), &whole, 0)
+                    .is_err()
+            }) {
                 self.close();
                 return Err(app::fail(APP_NAME, EXIT_CHANNEL_LOST, "present refused"));
             }
@@ -382,11 +383,11 @@ mod program {
             game: &Game,
             theme: &Theme,
             scale: Scale,
-            damage: DamageRect,
+            damage: &DamageList,
             now_ns: u64,
         ) -> Result<(), Errno> {
             let font = BitmapFont::for_role(theme.fonts(), TextRole::Body, scale);
-            self.window.present(damage, |surface| {
+            self.window.present_list(damage, |surface| {
                 game.render(surface, theme, font, now_ns);
             })
         }
@@ -743,7 +744,7 @@ mod program {
             let Some(mode) = surface.mode() else {
                 continue;
             };
-            let Some(damage) = present_damage(&mode, repaint, &damage) else {
+            let Some(parts) = present_damage_list(&mode, repaint, &damage) else {
                 continue;
             };
             if surface
@@ -751,7 +752,7 @@ mod program {
                     round.game,
                     round.themes.active(),
                     round.desktop.scale(),
-                    damage,
+                    &parts,
                     now,
                 )
                 .is_err()

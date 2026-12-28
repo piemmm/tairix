@@ -558,6 +558,11 @@ impl Core {
         self.state.borrow().2.clone()
     }
 
+    /// Have the firmware run it at `hz`, whatever its links ask.
+    pub fn runs_at(&self, hz: u64) {
+        self.state.borrow_mut().0 = hz;
+    }
+
     /// Refuse every floor asked from now, or stop refusing.
     pub fn refuse(&self, refusing: bool) {
         self.refusing.set(refusing);

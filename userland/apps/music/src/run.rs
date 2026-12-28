@@ -56,7 +56,7 @@ mod program {
     use tairix_audio::stream::devices;
     use tairix_controls::damage;
     use tairix_font::BitmapFont;
-    use tairix_geometry::{Point, Region, Scale};
+    use tairix_geometry::{Point, Rect, Region, Scale};
     use tairix_hash::BuildFastHash;
     use tairix_input::InputEvent;
     use tairix_music::view::{Command, ContextMenu, Device, Outcome, Player, Request, Saved};
@@ -86,7 +86,7 @@ mod program {
     use tairix_window::app::{self, ShellError, Wake, WindowPane};
     use tairix_window::notices::{Notices, Raised};
     use tairix_window::{
-        held_modifiers, key_input_event, pointer_input_events, pointer_point, present_damage,
+        held_modifiers, key_input_event, pointer_input_events, pointer_point, present_damage_list,
         scroll_input_events, Answer, Desktop, EventDrain, EventError, EventMailbox, EventSource,
         Parked, PostedRequest, Refused, Repaint, Target, WindowClient, WindowEvents, WindowSizing,
     };
@@ -1307,15 +1307,9 @@ mod program {
             } else {
                 repaint
             };
-            let Some(area) = present_damage(&mode, repaint, reported) else {
+            let Some(parts) = present_damage_list(&mode, repaint, reported) else {
                 return Ok(());
             };
-            let clip = tairix_geometry::Rect::new(
-                i32::try_from(area.x).unwrap_or(i32::MAX),
-                i32::try_from(area.y).unwrap_or(i32::MAX),
-                area.width_px,
-                area.height_px,
-            );
             let art_side = self.layout.art().width;
             let art = self
                 .player
@@ -1324,10 +1318,20 @@ mod program {
                 .map(|cover| &cover.0);
             let (player, layout) = (&self.player, &self.layout);
             let surface = &mut window.surface;
-            surface.with_clip(area.x, area.y, area.width_px, area.height_px, |clipped| {
-                tairix_music::paint::paint(clipped, player, layout, art, scale, theme, clip);
-            });
-            let landed = window.pane.present(&mut self.client, &window.surface, area);
+            for part in parts.rects() {
+                let clip = Rect::new(
+                    i32::try_from(part.x).unwrap_or(i32::MAX),
+                    i32::try_from(part.y).unwrap_or(i32::MAX),
+                    part.width_px,
+                    part.height_px,
+                );
+                surface.with_clip(part.x, part.y, part.width_px, part.height_px, |clipped| {
+                    tairix_music::paint::paint(clipped, player, layout, art, scale, theme, clip);
+                });
+            }
+            let landed = window
+                .pane
+                .present_list(&mut self.client, &window.surface, &parts);
             if landed.is_ok() {
                 self.presented = true;
             }

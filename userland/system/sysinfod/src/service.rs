@@ -2,11 +2,14 @@
 //! capability-checked, audited, and answered.
 
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 
 use tairix_abi::audio::{AudioDeviceDescriptor, ControlAccess, StreamDescriptor};
 use tairix_abi::display_ipc::DisplayStats;
 use tairix_abi::fs::STORAGE_CATALOG;
-use tairix_abi::gpu::{GpuDeviceDescriptor, GPU_CHANNEL_ENDPOINTS, GPU_NODE_COMPATIBLE};
+use tairix_abi::gpu::{
+    GpuDeviceDescriptor, GpuDeviceStats, GPU_CHANNEL_ENDPOINTS, GPU_NODE_COMPATIBLE,
+};
 use tairix_abi::hwtree::{snapshot_nodes, HwNode, HwTreeHeader};
 use tairix_abi::net_ipc::{
     NetBondMemberRecord, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
@@ -458,9 +461,13 @@ fn measurement_list(
             || source.volume_io_queue(caller),
             VolumeIoQueueRecord::to_le_bytes,
         ),
-        SysinfoQueryId::GPU_DEVICE_STATS => page.of(
-            || source.gpu_device_stats(caller),
+        SysinfoQueryId::DISPLAY_DEVICE_STATS => page.of(
+            || source.display_device_stats(caller),
             DisplayStats::to_le_bytes,
+        ),
+        SysinfoQueryId::GPU_DEVICE_STATS => page.of(
+            || gpu_device_stats(source, caller),
+            GpuDeviceStats::to_le_bytes,
         ),
         SysinfoQueryId::RECLAIM_STATS => page.of(
             || {
@@ -579,6 +586,27 @@ pub fn served_gpus(tree: &[u8]) -> Result<Vec<GpuDeviceDescriptor>, Errno> {
         });
     }
     Ok(gpus)
+}
+
+/// What the driver of each GPU served tells of it, in the tree's order. One
+/// that does not answer is left out: it hides none of the others.
+fn gpu_device_stats(
+    source: &dyn SysinfoSource,
+    caller: &Caller,
+) -> Result<Vec<GpuDeviceStats>, Errno> {
+    let gpus = served_gpus(&source.hardware_tree(caller)?)?;
+    let mut told = Vec::new();
+    let Some(asked) = NonZeroUsize::new(gpus.len()) else {
+        return Ok(told);
+    };
+    told.try_reserve_exact(gpus.len())
+        .map_err(|_| Errno::OutOfMemory)?;
+    for GpuDeviceDescriptor { node, .. } in gpus {
+        if let Ok(usage) = source.gpu_usage(caller, node, asked) {
+            told.push(GpuDeviceStats { node, usage });
+        }
+    }
+    Ok(told)
 }
 
 /// The board's `compatible` strings in `tree`, a `hw_tree_read` snapshot: its
@@ -955,6 +983,7 @@ mod tests {
     use crate::source::{Caller, LiveInstances, ProcessScope, SysinfoSource};
     use crate::testing::{kernel_caller, user_caller};
     use core::cell::RefCell;
+    use core::num::NonZeroUsize;
     use tairix_abi::audio::{
         AudioDeviceDescriptor, ControlAccess, DefaultChoice, StreamDescriptor,
     };
@@ -962,9 +991,15 @@ mod tests {
         BlkDeviceClass, BlkHealthCounters, BlkIoCounters, BlkMedium, BlkQueueCounters, BlkTransport,
     };
     use tairix_abi::display_ipc::DisplayStats;
+    use tairix_abi::driver::clock::ClockRate;
     use tairix_abi::driver::display::{AccelCaps, DisplayDeviceReport, DisplayFormat, DisplayMode};
     use tairix_abi::driver::filesystem::{MountFlags, VolumeStats};
-    use tairix_abi::hwtree::{HwDeviceClass, HwNode, HwTreeHeader, HW_NODE_ROOT};
+    use tairix_abi::gpu::{
+        GpuDeviceDescriptor, GpuDeviceStats, GpuUsage, GPU_CHANNEL_ENDPOINTS, GPU_NODE_COMPATIBLE,
+    };
+    use tairix_abi::hwtree::{
+        HwDeviceClass, HwMatchKey, HwNode, HwResource, HwTreeHeader, HW_NODE_ROOT,
+    };
     use tairix_abi::net_ipc::{
         NetBondMemberRecord, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
         NetInterfaceRatesRecord, NetInterfaceStateRecord, NetNeighborRecord, NetRouteRecord,
@@ -1246,7 +1281,18 @@ mod tests {
         /// How many DMA-translation and server lists have been read, so a
         /// test can assert a refused request walked none.
         list_reads: RefCell<usize>,
+        /// What the driver of the GPU on each node tells; one on another node
+        /// does not answer.
+        gpus: alloc::vec::Vec<GpuDeviceStats>,
+        /// Each GPU asked, and among how many.
+        gpus_asked: RefCell<alloc::vec::Vec<(u32, usize)>>,
     }
+    /// The clock the fixtures' devices run at.
+    const CORE_CLOCK: ClockRate = ClockRate {
+        hz: 200_000_000,
+        max_hz: 500_000_000,
+    };
+
     impl FixtureSource {
         /// Declare which process instances `live_process_instances` should
         /// report as live, for tests that exercise reporter expiry.
@@ -1332,6 +1378,8 @@ mod tests {
                 live: RefCell::new(alloc::vec::Vec::new()),
                 live_calls: RefCell::new(0),
                 list_reads: RefCell::new(0),
+                gpus: alloc::vec::Vec::new(),
+                gpus_asked: RefCell::new(alloc::vec::Vec::new()),
             }
         }
     }
@@ -1795,7 +1843,7 @@ mod tests {
                 stream(2, crate::testing::FIXTURE_UID + 1, StreamDirection::Capture),
             ])
         }
-        fn gpu_device_stats(
+        fn display_device_stats(
             &self,
             _caller: &Caller,
         ) -> Result<alloc::vec::Vec<DisplayStats>, Errno> {
@@ -1824,6 +1872,7 @@ mod tests {
                         stride_bytes: 7680,
                         format: DisplayFormat::Bgra8888,
                     }),
+                    clock: Some(CORE_CLOCK),
                 },
                 DisplayStats {
                     seat_id: 0,
@@ -1837,8 +1886,22 @@ mod tests {
                         stride_bytes: 3200,
                         format: DisplayFormat::Bgra8888,
                     }),
+                    clock: None,
                 },
             ])
+        }
+        fn gpu_usage(
+            &self,
+            _caller: &Caller,
+            node: u32,
+            asked: NonZeroUsize,
+        ) -> Result<GpuUsage, Errno> {
+            self.gpus_asked.borrow_mut().push((node, asked.get()));
+            self.gpus
+                .iter()
+                .find(|stats| stats.node == node)
+                .map(|stats| stats.usage)
+                .ok_or(Errno::TimedOut)
         }
         fn raid_arrays(&self, _caller: &Caller) -> Result<alloc::vec::Vec<RaidArrayRecord>, Errno> {
             Ok(fixture_raid_arrays())
@@ -2393,18 +2456,18 @@ mod tests {
         );
     }
 
+    /// The node `id` under `parent` that publishes a channel of the kind
+    /// `compatible` names on `endpoint`.
+    fn channel(id: u32, parent: u32, compatible: &[u8], endpoint: u64) -> HwNode {
+        let mut node = HwNode::new(id, parent, HwDeviceClass::Other);
+        node.push_match_key(HwMatchKey::compatible(compatible).unwrap())
+            .unwrap();
+        node.push_resource(HwResource::endpoint(endpoint)).unwrap();
+        node
+    }
+
     #[test]
     fn the_served_gpus_are_the_channels_their_nodes_drivers_could_bind() {
-        use tairix_abi::gpu::{GpuDeviceDescriptor, GPU_CHANNEL_ENDPOINTS, GPU_NODE_COMPATIBLE};
-        use tairix_abi::hwtree::{HwMatchKey, HwResource};
-
-        let channel = |id, parent, compatible: &[u8], endpoint| {
-            let mut node = HwNode::new(id, parent, HwDeviceClass::Other);
-            node.push_match_key(HwMatchKey::compatible(compatible).unwrap())
-                .unwrap();
-            node.push_resource(HwResource::endpoint(endpoint)).unwrap();
-            node
-        };
         let mut nodes = tree_nodes();
         nodes.push(channel(
             3,
@@ -4219,7 +4282,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_device_stats_is_gated_on_hw_audited_and_pages() {
+    fn display_device_stats_is_gated_on_hw_audited_and_pages() {
         // The served record is `Debug` (below the default `Info` filter),
         // so widen the global filter to observe it.
         tairix_log::set_max_level(Level::Trace);
@@ -4231,7 +4294,7 @@ mod tests {
             flags: 0,
             walk: PageRequest::FRESH,
         };
-        let req = request_bytes(SysinfoQueryId::GPU_DEVICE_STATS, &request.to_le_bytes());
+        let req = request_bytes(SysinfoQueryId::DISPLAY_DEVICE_STATS, &request.to_le_bytes());
         let mut resp = [0u8; 512];
 
         // Denied without `CAP_SYSINFO_HW`: a graphics device's occupancy and
@@ -4266,6 +4329,7 @@ mod tests {
             "the driver's own capability report reaches the reader"
         );
         assert_eq!(first.mode.map(|mode| mode.width_px), Some(1920));
+        assert_eq!(first.clock, Some(CORE_CLOCK));
         assert!(second.device.accel.is_none());
         assert_eq!(second.device.mem_total_bytes, 0, "no memory of its own");
         assert_eq!(
@@ -4280,10 +4344,78 @@ mod tests {
             flags: 0,
             walk: PageRequest::FRESH,
         };
-        let req_end = request_bytes(SysinfoQueryId::GPU_DEVICE_STATS, &end.to_le_bytes());
+        let req_end = request_bytes(SysinfoQueryId::DISPLAY_DEVICE_STATS, &end.to_le_bytes());
         assert_eq!(
             serve_once(&source, &caller(&granted), &sink, &req_end, &mut resp),
             Ok(0)
+        );
+    }
+
+    #[test]
+    fn gpu_device_stats_is_gated_on_hw_audited_and_lists_the_drivers_that_answer() {
+        tairix_log::set_max_level(Level::Trace);
+        let mut nodes = tree_nodes();
+        for (id, device) in [(3, 1), (4, 2)] {
+            nodes.push(channel(
+                id,
+                device,
+                GPU_NODE_COMPATIBLE,
+                GPU_CHANNEL_ENDPOINTS.endpoint(device),
+            ));
+        }
+        let told = GpuDeviceStats {
+            node: 2,
+            usage: GpuUsage {
+                busy_ns: 600,
+                idle_ns: 400,
+                clock: Some(CORE_CLOCK),
+                ..GpuUsage::default()
+            },
+        };
+        let mut source = FixtureSource::new();
+        source.hwtree = tree_blob(2, &nodes);
+        source.gpus = alloc::vec![told];
+        let page = PageRequest {
+            offset: 0,
+            limit: 8,
+            flags: 0,
+            walk: PageRequest::FRESH,
+        };
+        let req = request_bytes(SysinfoQueryId::GPU_DEVICE_STATS, &page.to_le_bytes());
+        let mut resp = [0u8; 512];
+
+        let sink = RecordingSink::new();
+        let denied = Caps(&[CapabilityId::SYSINFO_KERNEL]);
+        assert_eq!(
+            serve_once(&source, &caller(&denied), &sink, &req, &mut resp),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            sink.events.borrow().as_slice(),
+            &[(Level::Warn, events::QUERY_DENIED)]
+        );
+        assert_eq!(source.gpus_asked.borrow().as_slice(), []);
+
+        let granted = Caps(&[CapabilityId::SYSINFO_HW]);
+        let sink = RecordingSink::new();
+        let n = serve_once(&source, &caller(&granted), &sink, &req, &mut resp).unwrap();
+        assert_eq!(n, GpuDeviceStats::WIRE_LEN);
+        assert_eq!(GpuDeviceStats::from_le_bytes(&resp[..n]), Ok(told));
+        assert_eq!(
+            source.gpus_asked.borrow().as_slice(),
+            [(1, 2), (2, 2)],
+            "each asked once, its wait shared with the other's"
+        );
+        assert_eq!(
+            sink.events.borrow().as_slice(),
+            &[(Level::Debug, events::QUERY_SERVED)]
+        );
+
+        source.hwtree = tree_blob(2, &tree_nodes());
+        assert_eq!(
+            serve_once(&source, &caller(&granted), &sink, &req, &mut resp),
+            Ok(0),
+            "a machine with no GPU served lists none"
         );
     }
 

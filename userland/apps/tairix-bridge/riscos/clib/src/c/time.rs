@@ -5,8 +5,9 @@
 //! whatever the date; and `strftime` English in the C locale, the territory's
 //! words and forms in another.
 
+use tairix_riscos_kernel::clock::CENTISECOND_NS;
 use tairix_riscos_kernel::cmos;
-use tairix_riscos_kernel::os::{Fail, Os, Regs, CENTISECOND_NS, UNIX_EPOCH};
+use tairix_riscos_kernel::os::{Fail, Os, Regs, UNIX_EPOCH};
 use tairix_riscos_kernel::swi::{os as kos, territory as territory_swi, X};
 use tairix_riscos_kernel::word;
 

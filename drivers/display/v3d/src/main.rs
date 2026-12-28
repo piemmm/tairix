@@ -272,6 +272,18 @@ mod program {
                 )
             }
         };
+        let stats = match DeviceChannel::GPU_STATS.bind() {
+            Ok(stats) => stats,
+            Err(refused) => {
+                return end(
+                    DriverExit::NoService,
+                    &[
+                        step("gpu: its statistics endpoint could not be bound"),
+                        error(DriverError::from_errno(refused)),
+                    ],
+                )
+            }
+        };
         let endpoint = channel.endpoint();
         let started = tairix_rt::thread::Thread::spawn(move || {
             let why = drive(engine, watch);
@@ -305,8 +317,9 @@ mod program {
             );
         }
         log_event(Level::Info, SERVED, "gpu: served", &[]);
-        let why: Errno = tairix_gpu::serve(device, endpoint, &RuntimeThreads, MAX_SERVE_WORKERS);
-        drop(channel);
+        let served = (endpoint, stats.endpoint());
+        let why: Errno = tairix_gpu::serve(device, served, &RuntimeThreads, MAX_SERVE_WORKERS);
+        drop((channel, stats));
         end(
             DriverExit::ServeFailed,
             &[

@@ -1,6 +1,7 @@
 //! A machine card's menu in the library window, the rows every machine
-//! window's menu builds from — its tube's effects among them — and a menu kept
-//! up that is restated only when what it shows changes.
+//! window's menu builds from — its tube's effects among them — and a menu up:
+//! what its answers choose, and its rows restated only when what it shows
+//! changes.
 //!
 //! A row acting on the machine in place may be chosen with a secondary click
 //! and the menu kept up; one opening a window or a picker, or ending the
@@ -10,7 +11,7 @@ use alloc::string::String;
 
 use tairix_abi::window_ipc::{
     AppBarClick, AppMenu, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark, AppMenuReason,
-    AppMenuRow, AppMenuSymbol,
+    AppMenuRow, AppMenuSymbol, MenuOutcome, MenuRefusal, WindowEvent,
 };
 use tairix_abi::Errno;
 use tairix_crt::Tube;
@@ -349,6 +350,61 @@ impl<K: Copy> Followed<K> {
         }
         self.rows = now;
         Some(&self.rows)
+    }
+}
+
+/// A menu's answer: an ordinary click's, which takes the menu down whatever
+/// it chose, or a secondary click's on a row acting in place, which leaves it
+/// up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answered {
+    open: u64,
+    outcome: MenuOutcome,
+    kept: bool,
+}
+
+impl Answered {
+    /// The answer `event` is, where it is one.
+    #[must_use]
+    pub const fn of(event: &WindowEvent) -> Option<Self> {
+        match *event {
+            WindowEvent::MenuClosed {
+                open_id, outcome, ..
+            } => Some(Self {
+                open: open_id,
+                outcome,
+                kept: false,
+            }),
+            WindowEvent::MenuChosen { open_id, item, .. } => Some(Self {
+                open: open_id,
+                outcome: MenuOutcome::Chosen(item),
+                kept: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Why the desktop did not show the menu, where it did not.
+    #[must_use]
+    pub const fn refusal(self) -> Option<MenuRefusal> {
+        match self.outcome {
+            MenuOutcome::Refused(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// The row this chose of the menu `up`, and which menu that is; none
+    /// where it answers another, or chose nothing. `up` is let go where the
+    /// menu came down.
+    pub fn chosen<K: Copy>(self, up: &mut Option<Followed<K>>) -> Option<(K, AppMenuItemId)> {
+        let kind = up.as_ref().filter(|up| up.open == self.open)?.kind;
+        if !self.kept {
+            *up = None;
+        }
+        match self.outcome {
+            MenuOutcome::Chosen(item) => Some((kind, item)),
+            _ => None,
+        }
     }
 }
 

@@ -16,7 +16,8 @@ sysinfo — 查询系统信息
 
 - `processes`、`ps` — 列出进程，每个进程一行。
 - `memory`、`mem` — 内核内存统计（需要 `CAP_SYSINFO_KERNEL`）。
-- `hardware`、`hw` — 检测到的硬件树（需要 `CAP_SYSINFO_HW`）。
+- `hardware`、`hw` — 检测到的硬件树，以及每个图形设备和每个 GPU 一行 — 其
+  利用率、时钟频率和内存（需要 `CAP_SYSINFO_HW`）。
 - `identity`、`id` — 机器身份和操作系统版本。
 - `uptime` — 自启动以来的时间和启动的挂钟时间。
 - `limits`、`rlimits` — 你的有效资源限制和实时使用量。

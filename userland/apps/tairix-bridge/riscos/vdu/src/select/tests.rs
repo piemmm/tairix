@@ -45,16 +45,13 @@ fn a_mode_the_monitor_lacks_becomes_its_recorded_substitute() {
 }
 
 #[test]
-fn a_selector_s_text_follows_its_flags_and_its_timings_the_monitor() {
+fn a_selector_s_text_follows_its_flags_and_a_copy_holds_its_words() {
     let double = Selector::new(640, 480, 0, u32::MAX)
         .with([(var::MODE_FLAGS, Flags::DOUBLE_VERTICAL.bits())])
         .expect("held");
     let format = double.format().expect("described");
     assert_eq!(format.rows(), 30);
-    assert!(timed(&double, &format, 3));
     let big = Selector::new(800, 600, 3, u32::MAX);
-    let format = big.format().expect("described");
-    assert!(!timed(&big, &format, 3), "no VGA timings for 800 by 600");
     let mut buffer = [0; SELECTOR_BYTES as usize];
     let words: alloc::vec::Vec<u32> = big
         .bytes(&mut buffer)
@@ -66,6 +63,45 @@ fn a_selector_s_text_follows_its_flags_and_its_timings_the_monitor() {
         [1, 800, 600, 3, u32::MAX, u32::MAX],
         "its words, then the end"
     );
+}
+
+/// The display is a window: any size is shown, at any rate a monitor takes,
+/// in the formats the hardware has.
+#[test]
+fn a_selector_is_shown_at_any_size_and_at_any_monitor_s_rate() {
+    let shows = |width, height, log2_bpp, rate, pairs: &[(u32, u32)]| {
+        let selector = Selector::new(width, height, log2_bpp, rate)
+            .with(pairs.iter().copied())
+            .expect("held");
+        shown(&selector, &selector.format().expect("described"))
+    };
+    for (width, height, log2_bpp, rate) in [
+        (320, 480, 3, 60),
+        (240, 352, 5, 70),
+        (800, 600, 3, u32::MAX),
+        (1600, 1200, 0, 40),
+        (320, 200, 4, 160),
+    ] {
+        assert!(shows(width, height, log2_bpp, rate, &[]), "{width} {rate}");
+    }
+    for rate in [0, 39, 161, u32::MAX - 1] {
+        assert!(!shows(640, 480, 3, rate, &[]), "{rate} Hz");
+    }
+    let grey = [
+        (
+            var::MODE_FLAGS,
+            Flags::GREYSCALE.bits() | Flags::FULL_PALETTE.bits(),
+        ),
+        (var::N_COLOUR, 255),
+    ];
+    assert!(!shows(640, 480, 3, 60, &grey));
+    assert!(!shows(
+        640,
+        480,
+        5,
+        60,
+        &[(var::MODE_FLAGS, Flags::RGB.bits())]
+    ));
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{modules_with, session, Session, Setup, DISC, SLOT_BYTES};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::memory::layout::ZERO_PAGE_SIZE;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Regs};
@@ -394,7 +395,7 @@ pub fn launched(session: &mut Session) -> tairix_riscos_kernel::context::Context
 /// The clock moved on `centiseconds`, its interrupts taken as it goes.
 pub fn wait(session: &mut Session, centiseconds: u64) {
     let mut os = session.kernel.os();
-    let until = os.now() + centiseconds;
+    let until = Moment::of_tick(os.now() + centiseconds);
     os.wait_until(until).expect("waited");
 }
 

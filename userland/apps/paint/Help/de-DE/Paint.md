@@ -53,7 +53,7 @@ Bildschirmmodus, Palette und Maske. Jede Farbtiefe wird so bearbeitet, wie
 sie gespeichert ist: 2, 4, 16 und 256 Farben sowie Millionen Farben. Ein
 Sprite ohne eigene Palette zeigt die Farben des RISC-OS-Desktops — bei 16
 Farben ist Farbe n die Wimp-Farbe n; bei 2 Farben die Wimp-Farben 0 und 7;
-bei 4 Farben die Wimp-Farben 0, 2, 4 und 7; bei 256 Farben die
+bei 4 Farben die Wimp-Farben 0, 2, 5 und 7; bei 256 Farben die
 RISC-OS-Tönungsanordnung — niemals eine PC-Palette. Ein Sprite, dessen Pixel
 höher als breit sind, wie im Modus 12, wird so dargestellt. Ein Sprite, das
 dieser Editor nicht lesen kann, etwa ein CMYK-Sprite, bleibt genau so

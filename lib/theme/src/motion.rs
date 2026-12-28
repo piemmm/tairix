@@ -77,13 +77,17 @@ pub enum MotionInteraction {
     ProgressSweep,
     /// What a drag carries gathering under the pointer from where it stood.
     DragGather,
+    /// A notice taking its place among those shown, or giving it up: slower
+    /// than a panel answering a press, because nobody asked for it to move
+    /// and the eye has to follow.
+    NoticePass,
 }
 
 impl MotionInteraction {
     /// Every interaction, in the order a [`MotionTheme`]'s duration table
     /// holds them: the table is indexed by the variant, so this order is the
     /// meaning of [`MotionTheme::new`]'s argument.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::HoverEnter,
         Self::HoverExit,
         Self::PressCompress,
@@ -105,6 +109,7 @@ impl MotionInteraction {
         Self::PointerRestore,
         Self::ProgressSweep,
         Self::DragGather,
+        Self::NoticePass,
     ];
 
     /// How many durations a [`MotionTheme`] carries.
@@ -350,6 +355,16 @@ pub struct Fade {
 }
 
 impl Fade {
+    /// Standing at `strength`: no span to run, and no frame owed.
+    #[must_use]
+    pub const fn at(strength: u8) -> Self {
+        Self {
+            timeline: Timeline::SETTLED,
+            from: strength,
+            to: strength,
+        }
+    }
+
     /// A fade from `from` to `to` over `duration_ms`, beginning at `now_ns`.
     ///
     /// A zero duration — a reduced-motion theme's answer for every

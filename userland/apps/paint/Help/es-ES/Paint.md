@@ -51,7 +51,7 @@ nombre, modo de pantalla, paleta y máscara. Cada profundidad se edita tal
 como se guarda: 2, 4, 16 y 256 colores y millones de colores. Un sprite sin
 paleta propia muestra los colores del escritorio de RISC OS — con 16
 colores, el color n es el color Wimp n; con 2 colores, los colores Wimp 0 y
-7; con 4 colores, los colores Wimp 0, 2, 4 y 7; con 256 colores, la
+7; con 4 colores, los colores Wimp 0, 2, 5 y 7; con 256 colores, la
 disposición de tintes de RISC OS — nunca una paleta de PC. Un sprite cuyos
 píxeles son más altos que anchos, como en el modo 12, se muestra así. Un
 sprite que este editor no puede leer, como uno CMYK, se conserva tal cual y

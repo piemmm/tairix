@@ -9,15 +9,19 @@
 //! depth where that keeps the mode's eigen factors and flags, and otherwise a
 //! 640 by 480 selector keeping its depth, colours, flags and eigen factors.
 //! A file's monitor, type 7, has no numbered mode of its own: one is traded
-//! for the mode a module offers by `Service_ModeTranslation`.
+//! for the mode a module offers by `Service_ModeTranslation`. A selector is
+//! shown at any size and rate its screen memory holds, whatever the monitor:
+//! the display is a window, which no timings limit.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::ops::RangeInclusive;
 
 use tairix_riscos_arm::psr;
-use tairix_riscos_kernel::desktop::DesktopScreen;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::error::Error;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::mouse::Bounds;
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::service;
@@ -27,6 +31,7 @@ use tairix_riscos_kernel::swi::X;
 use tairix_vdu::mode::{Flags, DEFAULT_MODE};
 
 use crate::colour::Colours;
+use crate::command::Command;
 use crate::frames::Frames;
 use crate::mode::{var, Format};
 use crate::palette::Palette;
@@ -260,19 +265,17 @@ fn substitute(mode: u32, monitor: u32) -> Option<Spec> {
         .map(Spec::Selector)
 }
 
-/// Whether `monitor` has timings for a selector of this size and format
-/// without a module's help: the sizes of the numbered modes it shows, at its
-/// own rate, in a format the hardware has.
-fn timed(selector: &Selector, format: &Format, monitor: u32) -> bool {
-    let rate_ok = selector.frame_rate == u32::MAX || selector.frame_rate == frame_rate(monitor);
-    let size_ok = tairix_vdu::mode::MODES.iter().enumerate().any(|(n, m)| {
-        shown_on(u32::try_from(n).unwrap_or(u32::MAX), monitor)
-            && u32::from(m.width) << (m.log2_bpc - m.log2_bpp) == selector.width
-            && u32::from(m.height) == selector.height
-    });
+/// The frame rates a selector may name: those of the monitors RISC OS's
+/// software was written for, and past them either way.
+const RATES: RangeInclusive<u32> = 40..=160;
+
+/// Whether the display shows a selector of this format without a module's
+/// help: at a rate a monitor takes, in a format the hardware has.
+fn shown(selector: &Selector, format: &Format) -> bool {
+    let rate = selector.frame_rate == u32::MAX || RATES.contains(&selector.frame_rate);
     let unsupported = (format.log2_bpp() == 5 && format.has(Flags::RGB))
         || (format.log2_bpp() == 3 && format.has(Flags::GREYSCALE));
-    rate_ok && size_ok && !unsupported
+    rate && !unsupported
 }
 
 /// A monitor's frame rate.
@@ -332,9 +335,7 @@ pub(crate) fn resolve(os: &mut Os<'_>, spec: &Spec, monitor: u32) -> Result<Outc
                 },
                 shadow: false,
             });
-            if timed(selector, &format, monitor)
-                || *selector == desktop_selector(os.desktop_screen())
-            {
+            if shown(selector, &format) {
                 return Ok(valid);
             }
             let address = os.scratch_text(selector.bytes(&mut [0; SELECTOR_BYTES as usize]))?;
@@ -512,13 +513,42 @@ pub(crate) fn select(os: &mut Os<'_>, spec: &Spec) -> Result<(), Fail> {
         .checked_mul(banks)
         .and_then(|bytes| bytes.checked_next_multiple_of(tairix_riscos_arm::mmu::PAGE_SIZE))
         .ok_or_else(|| os.error(BAD_MODE))?;
-    screen::leave_desktop(os, needed)?;
-    let size = with(os, |vdu, _| Ok(vdu.screen.size))?;
-    if needed > size {
-        let mut grow = Regs::new([screen::AREA, needed - size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        os.perform(X | CHANGE_DYNAMIC_AREA, &mut grow)?;
-    }
+    own_screen(os, needed)?;
     change(os, &resolved, shadow, monitor, None)
+}
+
+/// The current context's screen memory its own, holding at least `needed`:
+/// what its program asked for while it showed the desktop, and for a 26-bit
+/// program all the video memory, as RISC OS 3.5 to 4 gave the last machines
+/// that ran one, whose software uses it unasked. What is past `needed` is
+/// given only where there is the memory.
+fn own_screen(os: &mut Os<'_>, needed: u32) -> Result<(), Fail> {
+    let place = &os.layout().screen;
+    let asked = os.asked_screen().unwrap_or(0).min(place.most());
+    let video = match os.caller_bits() {
+        Bits::Bit26 => place.video(),
+        Bits::Bit32 => 0,
+    };
+    let wanted = needed.max(asked).max(video);
+    match screen::leave_desktop(os, wanted) {
+        Err(Fail::Error(_)) if wanted > needed => screen::leave_desktop(os, needed)?,
+        left => left?,
+    }
+    match grow_to(os, wanted) {
+        // As much as there is was given: it may be enough.
+        Err(Fail::Error(_)) => grow_to(os, needed),
+        grown => grown,
+    }
+}
+
+/// The current context's screen memory grown to `bytes` where it is less.
+fn grow_to(os: &mut Os<'_>, bytes: u32) -> Result<(), Fail> {
+    let size = with(os, |vdu, _| Ok(vdu.screen.size))?;
+    if bytes <= size {
+        return Ok(());
+    }
+    let mut grow = Regs::new([screen::AREA, bytes - size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    os.perform(X | CHANGE_DYNAMIC_AREA, &mut grow)
 }
 
 /// The mode `resolved` made the screen's on `monitor`, the services telling
@@ -529,7 +559,7 @@ fn change(
     resolved: &Resolved,
     shadow: bool,
     monitor: u32,
-    desktop: Option<DesktopScreen>,
+    desktop: Option<(DesktopScreen, Depth)>,
 ) -> Result<(), Fail> {
     let word = spec_word(os, &resolved.spec)?;
     let mut changing = Regs::new([
@@ -552,7 +582,12 @@ fn change(
     with(os, |vdu, os| {
         apply(vdu, os, resolved, named, shadow, desktop)
     })?;
-    bound_mouse(os, &resolved.format);
+    let mouse_bounds = mouse_bounds(&resolved.format);
+    if desktop.is_some() {
+        os.set_mouse_bounds(mouse_bounds);
+    } else {
+        os.mouse_on_new_screen(mouse_bounds)?;
+    }
     crate::output::announce(os, crate::output::Context::SCREEN.0)?;
     let mut changed = Regs::new([
         0,
@@ -574,14 +609,19 @@ fn change(
 }
 
 /// The screen of a Wimp task's context or of a program the desktop starts
-/// (`plans/RISCOS-EMULATOR.md` decision 13): `screen`'s mode, its work area
-/// at its depth, on the desktop's screen memory, which every such context
-/// shares, its own given back.
-pub(crate) fn desktop(os: &mut Os<'_>, screen: DesktopScreen) -> Result<(), Fail> {
-    if with(os, |vdu, _| Ok(vdu.screen.desktop))? == Some(screen) {
+/// (`plans/RISCOS-EMULATOR.md` decision 13): `screen`'s mode at `depth`, on
+/// the desktop's screen memory, which every such context shares, its own
+/// given back. A command window its program has not written to yet is given
+/// again on it.
+pub(crate) fn desktop(os: &mut Os<'_>, screen: DesktopScreen, depth: Depth) -> Result<(), Fail> {
+    let (shown, unopened) = with(os, |vdu, _| {
+        let unopened = vdu.command.as_ref().and_then(Command::unopened);
+        Ok((vdu.screen.desktop, unopened))
+    })?;
+    if shown == Some((screen, depth)) {
         return Ok(());
     }
-    let selector = desktop_selector(screen);
+    let selector = desktop_selector(screen, depth);
     let format = selector.format().ok_or_else(|| os.error(BAD_MODE))?;
     let monitor = with(os, |vdu, _| Ok(vdu.monitor))?;
     let resolved = Resolved {
@@ -591,19 +631,18 @@ pub(crate) fn desktop(os: &mut Os<'_>, screen: DesktopScreen) -> Result<(), Fail
         shadow: false,
     };
     screen::hold_desktop(os, format.screen_bytes())?;
-    change(os, &resolved, false, monitor, Some(screen))?;
-    screen::fit_desktop(os)
+    change(os, &resolved, false, monitor, Some((screen, depth)))?;
+    screen::fit_desktop(os)?;
+    match unopened {
+        Some(colours) => crate::command::place(os, colours),
+        None => Ok(()),
+    }
 }
 
-/// The selector of `screen`'s mode, which the host shows as the monitor
-/// shows its own.
-fn desktop_selector(screen: DesktopScreen) -> Selector {
-    let mut selector = Selector::new(
-        screen.width,
-        screen.height,
-        DesktopScreen::LOG2_BPP,
-        u32::MAX,
-    );
+/// The selector of `screen`'s mode at `depth`, which the host shows as the
+/// monitor shows its own.
+pub(crate) fn desktop_selector(screen: DesktopScreen, depth: Depth) -> Selector {
+    let mut selector = Selector::new(screen.width, screen.height, depth.log2_bpp(), u32::MAX);
     selector.pairs[..2].copy_from_slice(&[(var::X_EIG, screen.eig), (var::Y_EIG, screen.eig)]);
     selector.count = 2;
     selector
@@ -633,14 +672,14 @@ fn name(os: &mut Os<'_>, spec: &Spec) -> Result<Named, Fail> {
     }
 }
 
-/// The mouse bounded by the new screen.
-fn bound_mouse(os: &mut Os<'_>, format: &Format) {
-    os.set_mouse_bounds(Bounds {
+/// The bounds of the mouse on a screen of `format`: all of it.
+fn mouse_bounds(format: &Format) -> Bounds {
+    Bounds {
         left: 0,
         bottom: 0,
         right: ((format.width() << format.x_eig()) - 1).cast_signed(),
         top: ((format.height() << format.y_eig()) - 1).cast_signed(),
-    });
+    }
 }
 
 /// The drivers' state for `resolved`: every window, cursor, colour and
@@ -652,7 +691,7 @@ fn apply(
     resolved: &Resolved,
     named: Named,
     shadow: bool,
-    desktop: Option<DesktopScreen>,
+    desktop: Option<(DesktopScreen, Depth)>,
 ) -> Result<(), Fail> {
     let format = resolved.format;
     let bank: u32 = if shadow { 2 } else { 1 };
@@ -661,7 +700,7 @@ fn apply(
     vdu.screen.desktop = desktop;
     vdu.command = None;
     if vdu.screen.frame_rate != resolved.frame_rate {
-        vdu.frames.rate_changed(os.now(), vdu.screen.frame_rate);
+        vdu.frames.rate_changed(os.moment(), vdu.screen.frame_rate);
     }
     vdu.screen.frame_rate = resolved.frame_rate;
     vdu.screen.own_bank = bank;
@@ -674,6 +713,9 @@ fn apply(
     os.set_byte_var(tairix_riscos_kernel::byte::var::DISPLAY_BANK, 0);
     (vdu.text, vdu.graphics, vdu.colours) = fresh_state(&format, vdu.text.flags);
     vdu.palette = vdu.palette.changed_to(&format);
+    if let (Some((_, Depth::Bits4)), Some(colours)) = (desktop, os.desktop_colours()) {
+        vdu.palette.set_colours(&format, &colours);
+    }
     vdu.teletext = Teletext::new();
     vdu.cursors_removed = 0;
     vdu.pointer.reset();
@@ -998,7 +1040,7 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
         font: crate::font::Font::new(),
         stream: Stream::new(),
         pointer: Pointer::new(),
-        frames: Frames::new(os.now()),
+        frames: Frames::new(os.moment()),
         teletext: Teletext::new(),
         sprites: crate::sprite::Sprites::new(),
         output: crate::output::Output::Screen,
@@ -1017,8 +1059,7 @@ pub(crate) fn start_screen(os: &mut Os<'_>) -> Result<(), Fail> {
     }
     let named = name(os, &resolved.spec)?;
     with(os, |vdu, os| apply(vdu, os, &resolved, named, false, None))?;
-    bound_mouse(os, &resolved.format);
-    Ok(())
+    os.mouse_on_new_screen(mouse_bounds(&resolved.format))
 }
 
 /// The mode a configuration naming no mode the monitor can show starts in:

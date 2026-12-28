@@ -332,6 +332,17 @@ fn show_time(bar: &mut Taskbar, time: &str) {
     );
 }
 
+/// The desktop's theme with every motion reduced.
+pub(crate) fn still() -> Theme {
+    let base = Theme::dark().floating();
+    let axes = tairix_theme::Accessibility {
+        contrast: base.contrast(),
+        density: base.density(),
+        motion: tairix_theme::Motion::Reduced,
+    };
+    base.with_axes(axes)
+}
+
 /// A bottom-bar taskbar over the standard fixture with its popup closed,
 /// handed back settled: seeding the catalog latches the popup and the bar,
 /// and that is the fixture's own doing, never what a test measures.
@@ -555,7 +566,7 @@ fn show_network(bar: &mut Taskbar) {
 }
 
 /// A producer instance `n` of a source named after it.
-fn producer(n: u8) -> Producer {
+pub(crate) fn producer(n: u8) -> Producer {
     Producer {
         instance: ProcId::from_raw([n; 16]),
         pid: u64::from(n),

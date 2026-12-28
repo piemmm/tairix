@@ -24,7 +24,7 @@ mod transformed;
 use core::ops::Range;
 
 use tairix_riscos_kernel::os::{Fail, Os};
-use tairix_riscos_kernel::swi::sprite_op::{COLOUR_MAPPING, THROUGH_MASK};
+use tairix_riscos_kernel::swi::sprite_op::{BY_PALETTE, COLOUR_MAPPING, THROUGH_MASK};
 
 use crate::canvas::Canvas;
 use crate::changed::Rect;
@@ -56,7 +56,7 @@ impl PlotFlags {
     }
 
     pub(crate) const fn table_ignorable(self) -> bool {
-        self.0 & 0x10 != 0
+        self.0 & BY_PALETTE != 0
     }
 
     pub(crate) const fn wide_table(self) -> bool {

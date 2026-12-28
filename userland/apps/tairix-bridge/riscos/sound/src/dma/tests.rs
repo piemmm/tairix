@@ -32,21 +32,18 @@ fn a_buffer_the_speaker_did_not_hear_is_paced_by_the_clock() {
         ..wanting
     };
     let clock = Clock {
-        anchor: 100,
+        anchor: Moment::of_tick(100),
         filled: 3,
     };
     let config = Config::default();
     let by_clock = clock.next(config);
-    assert!(by_clock > 100, "{by_clock}");
+    assert!(by_clock > clock.anchor, "{by_clock:?}");
+    assert_eq!(falls_due(Some(wanting), true, clock, config), Some(AT_ONCE));
+    assert_eq!(falls_due(Some(full), true, clock, config), None);
     assert_eq!(
-        falls_due(Some(wanting), true, 500, clock, config),
-        Some(500)
-    );
-    assert_eq!(falls_due(Some(full), true, 500, clock, config), None);
-    assert_eq!(
-        falls_due(Some(wanting), false, 500, clock, config),
+        falls_due(Some(wanting), false, clock, config),
         Some(by_clock),
         "not at once, filling for ever"
     );
-    assert_eq!(falls_due(None, true, 500, clock, config), Some(by_clock));
+    assert_eq!(falls_due(None, true, clock, config), Some(by_clock));
 }

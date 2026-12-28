@@ -29,7 +29,8 @@
 //! - [`placing`]: where a Wimp window stands as the desktop places it.
 //! - [`provenance`]: which session a launch runs in.
 //! - [`screen`]: a context's screen as its window shows it.
-//! - [`input`]: what a screen's window gives its context.
+//! - [`input`]: what a screen's window gives its context, and the desktop's
+//!   windows its session.
 //! - [`settings`]: the application's settings and the form editing them.
 //! - [`slot`]: the application's icon-bar slot, which outlives its windows.
 //! - [`stacking`]: a session's Wimp windows kept in one stacking order with

@@ -7,6 +7,8 @@
 use alloc::sync::Arc;
 use core::fmt::Debug;
 
+use tairix_abi::driver::clock::ClockRate;
+
 use crate::binding::{BindSetLayoutState, Bound};
 use crate::command::Op;
 use crate::device::Shared;
@@ -21,6 +23,15 @@ use crate::render::RenderPlan;
 use crate::resource::MemoryRequirements;
 use crate::sampler::SamplerDesc;
 use crate::Error;
+
+/// The clocks a device's work runs at, each where its driver knows it.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Clocks {
+    /// The device's own.
+    pub own: Option<ClockRate>,
+    /// The one its way to memory runs at, where that is another.
+    pub memory: Option<ClockRate>,
+}
 
 /// What a device's work runs on.
 pub(crate) trait Backend: Sized + Send + Sync + 'static {
@@ -54,6 +65,12 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
 
     /// The host bytes a memory of `size` keeps beside the bytes asked for.
     fn overhead(size: u64) -> u64;
+
+    /// The clocks the device's work runs at: its own, and the one its way to
+    /// memory runs at where that is another. The default knows neither.
+    fn clocks(&self) -> Clocks {
+        Clocks::default()
+    }
 
     /// A context's form on the device, for a context that may allocate
     /// `limit` bytes, and the bytes of memory the device keeps for it, which

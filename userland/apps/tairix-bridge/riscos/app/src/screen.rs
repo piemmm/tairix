@@ -14,7 +14,11 @@ use tairix_raster::resample::Region as Placement;
 use tairix_raster::{Color, Pixel, Surface};
 use tairix_riscos_kernel::os::len32;
 use tairix_riscos_session::protocol::{Cursor, Flash, Screen, Shape};
+use tairix_theme::Theme;
 use tairix_window::frames::FRAME_COUNT;
+use tairix_window::Desktop;
+
+use crate::bar::Bar;
 
 /// Opaque black: a blanked screen, and lines not yet sent.
 const BLACK: Pixel = opaque(0);
@@ -56,6 +60,23 @@ pub struct Picture {
     at: Option<(i32, i32)>,
     /// What changed since the picture was last painted.
     changed: Region,
+}
+
+/// The client size of the window a screen of `pixels` opens in, a pixel of
+/// each axis `1 << eig` OS units: a pixel of the finer axis to a desktop
+/// pixel, and the bar above.
+#[must_use]
+pub fn window_size(
+    pixels: (u32, u32),
+    (x_eig, y_eig): (u32, u32),
+    desktop: &Desktop,
+    theme: &Theme,
+) -> (u32, u32) {
+    let finest = x_eig.min(y_eig);
+    let (width, height) =
+        desktop.window_size((pixels.0 << x_eig) >> finest, (pixels.1 << y_eig) >> finest);
+    let bar = Bar::height(desktop.scale(), theme);
+    (width, height.saturating_add(bar))
 }
 
 /// What the user is told of the screen titled `title` that is not shown,

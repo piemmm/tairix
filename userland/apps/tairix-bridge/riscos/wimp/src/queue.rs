@@ -120,6 +120,13 @@ impl Queue {
         Some((queued, Room(())))
     }
 
+    /// Whether an event of `reason` waits.
+    pub(crate) fn holds(&self, reason: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|queued| matches!(queued, Queued::Sent(entry) if entry.message.reason == reason))
+    }
+
     /// What waits last.
     pub(crate) fn back_mut(&mut self) -> Option<&mut Queued> {
         self.entries.back_mut()

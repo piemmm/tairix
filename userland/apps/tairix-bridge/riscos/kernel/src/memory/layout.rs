@@ -84,6 +84,17 @@ impl ScreenPlace {
             Self::Machine(range) => range.end - range.start,
         }
     }
+
+    /// The machine's video memory, which nothing but its screen uses: all
+    /// a screen may hold, as on a Risc PC; none on a machine of MEMC's,
+    /// whose screen is in its RAM.
+    #[must_use]
+    pub const fn video(&self) -> u32 {
+        match self {
+            Self::Doubled(_) => self.most(),
+            Self::Machine(_) => 0,
+        }
+    }
 }
 
 /// A place a machine's RISC OS keeps one of its own areas at.

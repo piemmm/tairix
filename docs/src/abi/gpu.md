@@ -158,11 +158,35 @@ whichever client presents it; `DropExport` lets it go unspent. The token is
 the authority, so a client shares memory only by handing the token to whom it
 chooses, and it cannot be guessed.
 
+## Statistics
+
+A GPU's driver tells what the device does on a second endpoint, in the
+per-node block `GPU_STATS_ENDPOINTS`, restricted-sender on `CAP_SYSINFO_HW`:
+reading a GPU's statistics takes no authority to do work on it, and doing work
+on it none to read them. It takes one request, the eight bytes
+`GPU_STATS_REQUEST`, and answers a status word and a `GpuUsage`:
+
+| Field | What it is |
+|---|---|
+| `busy_ns`, `idle_ns` | the time since the device was served that work was on it and that none was: any engine's work, two jobs at once counted once |
+| `clock` | the rate the device runs at and the most it runs at, in Hz, or none its driver knows |
+| `memory_clock` | the same of its way to memory, where that is another clock |
+| `mem_used_bytes`, `mem_total_bytes` | what its clients hold, and the most they may between them |
+| `contexts` | the contexts live on it |
+
+Both times are cumulative and never reset, so a reader takes a two-sample delta
+over an interval of its own. The device is busy from when a job starts on it
+idle until none is on it nor ready to be; that costs one reading of the clock
+as it goes idle, the start's being the one its deadline is counted from. The
+System Information query [`GPU_DEVICE_STATS`](sysinfo.md) lists every served
+GPU's.
+
 ## The serve loop
 
 Requests run on up to `MAX_SERVE_WORKERS` (8) workers, so a slow request — a
-context made, memory made, a pipeline lowered — holds back no other client.
-Waits, completions and the watchdog stay on the loop, and so does noting a
+context made, memory made, a pipeline lowered — holds back no other client. A
+question of the statistics is a worker's too, since the clocks may be another
+driver's to tell. Waits, completions and the watchdog stay on the loop, and so does noting a
 client's exit or `Close`, whose contexts a worker destroys. The loop takes
 one call a turn, so no stream of calls holds back an exit, a completion or
 the watchdog, and refuses a call whose caller the kernel cannot attest in the

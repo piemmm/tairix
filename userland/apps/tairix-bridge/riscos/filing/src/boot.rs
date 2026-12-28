@@ -13,6 +13,10 @@
 //! and each object in `Tasks` run as a task of its own. A session with no
 //! disc of its own keeps `Choices:` on its memory disc and runs no boot
 //! sequence.
+//!
+//! `System:` is set in every session: programs were told to stop where it
+//! is not, though what they want of it is in the ROM. The user's own
+//! `!System`, booted with the rest of `Resources`, sets it to itself.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -61,6 +65,9 @@ const COMMANDS: &[u8] = b"commands";
 const DESKTOP: &[u8] = b"desktop";
 /// The directory of the applications the desktop half boots.
 const TO_BE_BOOTED: &[u8] = b"Boot:Resources";
+/// Where `System:` is before any `!System` is booted: among the ROM's
+/// resources, which no program can write.
+const SYSTEM: &[u8] = b"Resources:$.Resources.System";
 /// `Boot$Unique` for a boot application on the machine's own disc.
 const LOCAL: &[u8] = b"Local";
 
@@ -75,6 +82,7 @@ const LOCAL: &[u8] = b"Local";
 /// failures then for [`reported`] — or HostFS not being active.
 pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
     let (root, own) = hostfs::home(os)?;
+    set_system(os)?;
     if !own {
         set_choices(os, &root)?;
         return Ok(Report::default());
@@ -113,6 +121,19 @@ pub fn start(os: &mut Os<'_>) -> Result<Report, Fail> {
             desktop: None,
         }),
     )
+}
+
+/// `System:` set to its place among the ROM's resources: by the boot before
+/// anything of the user's, and by a session that boots nothing before its
+/// program runs.
+///
+/// # Errors
+///
+/// The refusal where there is no memory for the variables.
+pub fn set_system(os: &mut Os<'_>) -> Result<(), Fail> {
+    os.set_string_variable(b"System$Dir", SYSTEM)?;
+    let path = joined(os, &[SYSTEM, b"."])?;
+    os.set_string_variable(b"System$Path", &path)
 }
 
 /// What a boot that went on once a program it started exited met.

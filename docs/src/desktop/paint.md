@@ -464,7 +464,7 @@ touched, so a refusal leaves it whole.
 
 A sprite with no palette of its own shows the desktop's colours, never a PC
 palette: a 16-colour sprite's colour *n* is Wimp colour *n*, a 2-colour one's
-are Wimp colours 0 and 7, a 4-colour one's 0, 2, 4 and 7, and a 256-colour
+are Wimp colours 0 and 7, a 4-colour one's 0, 2, 5 and 7, and a 256-colour
 one's the RISC OS tint arrangement (`tairix_image::desktop_palette`). It is
 written back without one when its colours are still those, and with its own
 palette when they are not. A sprite the editor cannot read — a CMYK sprite, say

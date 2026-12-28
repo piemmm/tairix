@@ -35,7 +35,7 @@ pub enum RailGroup {
     Storage,
     /// One entry per managed interface.
     Network,
-    /// The display path.
+    /// The display path, and the GPUs served.
     Graphics,
     /// The sound devices and their streams.
     Sound,
@@ -99,6 +99,8 @@ pub enum DeviceId {
     Interface([u8; IF_NAME_LEN]),
     /// The display path.
     Graphics,
+    /// One GPU a driver serves, by its device's node.
+    Gpu(u32),
     /// The sound devices.
     Audio,
     /// The machine's identity and uptime.

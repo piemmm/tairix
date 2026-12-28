@@ -128,7 +128,7 @@ server and every app's client can never drift apart.
   than a queue — without it, the samples that piled up during a drag are
   each re-laid-out and re-mapped when the button comes up, and the window
   visibly walks back through the drag before settling.
-  `present_damage` decides *what* a round presents from the three cases
+  `present_damage_list` decides *what* a round presents from the three cases
   every such app faces (`Repaint::Nothing` / `Reported` / `Whole`), and
   `damage_in` clips a reported client-space rectangle onto the window —
   the app's own fail-closed step, since the session refuses a rectangle
@@ -137,12 +137,13 @@ server and every app's client can never drift apart.
   wrapping, so a coordinate past the range hits nothing. A round that changed the view but reported no
   rectangle presents the whole window: over-covering costs pixels, while
   under-covering would leave a stale frame on screen, because the session
-  copies only what a present declares. `present_damage_list` is the same
-  three cases for an app that paints each reported rectangle under its own
-  clip, and `Owed` is the account such an app folds every round of a drained
-  burst into — the strongest conclusion and the rectangles reported, clipped
-  to the window and merged by least growth to what one present carries — so
-  a burst costs one frame and the account stays bounded. The
+  shows only what a present declares. An app paints each rectangle under a
+  clip of its own and presents them as they are, never as the box around
+  them: two far-apart figures have most of a window between them. `Owed` is
+  the account an app folds every round of a drained burst into — the
+  strongest conclusion and the rectangles reported, clipped to the window and
+  merged by least growth to what one present carries — so a burst costs one
+  frame and the account stays bounded. The
   endpoint's *depth* (`EVENT_MAILBOX_CAPACITY`) is defined here, and its
   *name* beside the other pid-derived endpoints
   (`tairix_abi::window_ipc::event_endpoint_for`), once each, because both
@@ -285,16 +286,17 @@ server and every app's client can never drift apart.
   literally one.
 
   `AppWindow` is the **single-window** pairing: the channel, one pane, and the
-  surface every frame is drawn into. `present` takes the paint as a closure —
+  surface every frame is drawn into. `present_list` (`present` for one
+  rectangle) takes the paint as a closure, called for each rectangle in turn —
   the shell owns the frame-region and damage bookkeeping without owning a pixel
   of anyone's window — and promotes the damage to the whole window when the
   session has released its copy, since a released region holds none of the
   pixels a partial present would leave standing (`content_released` exposes the
   same fact to a caller that must resolve a reported damage set before
   presenting). `try_present` is the same for a paint that can refuse: a refused
-  paint presents nothing and the window keeps its last frame. Either way, a
-  rectangle a refused paint or a failed present left torn is re-sent with the
-  next present, whose paint is clipped to cover it. `retained_damage` is that
+  paint presents nothing and the window keeps its last frame. Either way, the
+  rectangles a refused paint or a failed present left torn are drawn and sent
+  again with the next present. `retained_damage` is that
   decision, host-tested: every rectangle is clipped to the window before it is
   painted or recorded, so one named past the surface is sent as the part inside
   it and can never widen later presents into rectangles the frame codec

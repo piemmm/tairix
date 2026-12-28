@@ -13,7 +13,7 @@ use tairix_abi::time::Duration64;
 use tairix_abi::window_ipc::MenuOwner;
 use tairix_abi::window_ipc::{
     AppBarClick, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuRow, AppMenuSymbol,
-    BundleRunPath, DocumentName, DragItems, DropTarget,
+    BundleRunPath, DocumentName, DragItems, DropTarget, KeyboardMode,
 };
 use tairix_abi::Errno;
 use tairix_greeter::{Asking, Courier, Ticket, Verdict};
@@ -1685,7 +1685,7 @@ fn a_raw_window_is_routed_every_key() {
         &mut program,
     )
     .expect("served");
-    assert!(desk.comp.set_window_raw_keys(window, true));
+    assert!(desk.comp.set_window_keyboard(window, KeyboardMode::Raw));
     program.routed.clear();
     let mut keys = keyboard(&[shift_held(true), char_key('a'), shift_held(false)]);
     desk.wake(&mut MemoryInput::new(&[]), &mut keys, &mut program)
@@ -1699,7 +1699,7 @@ fn a_raw_window_is_routed_every_key() {
     assert_eq!(
         routed[0],
         (
-            &ShellOutcome::WindowManager(InputResponse::RawKey { window }),
+            &ShellOutcome::WindowManager(InputResponse::UntypedKey { window }),
             Some(shift_held(true))
         )
     );
@@ -1710,7 +1710,7 @@ fn a_raw_window_is_routed_every_key() {
     assert_eq!(
         routed[2],
         (
-            &ShellOutcome::WindowManager(InputResponse::RawKey { window }),
+            &ShellOutcome::WindowManager(InputResponse::UntypedKey { window }),
             Some(shift_held(false))
         )
     );

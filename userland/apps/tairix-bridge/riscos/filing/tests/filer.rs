@@ -13,6 +13,7 @@ use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
 use tairix_riscos_filing::hostfs::protocol::{Reply, Request};
 use tairix_riscos_filing::hostfs::server::{Given, Server};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::desktop::error_box::ErrorBox;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::os::{Ending, Fail, Host, Kernel, Os, Pulse};
@@ -37,8 +38,8 @@ struct Serving {
 }
 
 impl Host for Serving {
-    fn monotonic(&mut self) -> u64 {
-        0
+    fn monotonic(&mut self) -> Moment {
+        Moment::START
     }
 
     fn real_time(&mut self) -> u64 {
@@ -49,7 +50,7 @@ impl Host for Serving {
         Pulse::Continue
     }
 
-    fn wait(&mut self, _: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, _: Option<Moment>, _: Ending) -> Pulse {
         Pulse::Stop
     }
 

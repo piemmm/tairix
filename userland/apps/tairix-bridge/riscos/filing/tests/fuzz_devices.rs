@@ -27,6 +27,7 @@ use std::rc::Rc;
 
 use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::session::{application_slot, SLOT_BYTES};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Ending, Fail, Host, Kernel, Os, Pulse, Regs, Unwind};
@@ -106,8 +107,8 @@ struct Budgeted {
 }
 
 impl Host for Budgeted {
-    fn monotonic(&mut self) -> u64 {
-        0
+    fn monotonic(&mut self) -> Moment {
+        Moment::START
     }
 
     fn real_time(&mut self) -> u64 {
@@ -132,7 +133,7 @@ impl Host for Budgeted {
         Relayed::Failed
     }
 
-    fn wait(&mut self, _: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, _: Option<Moment>, _: Ending) -> Pulse {
         Pulse::Stop
     }
 }

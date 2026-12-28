@@ -10,7 +10,7 @@ use alloc::string::String;
 
 use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{
-    ScrollAxis, ScrollBars, ScrollRequest, WindowEvent, WindowFurniture, WindowSizing,
+    KeyboardMode, ScrollAxis, ScrollBars, ScrollRequest, WindowEvent, WindowFurniture, WindowSizing,
 };
 use tairix_display::fitted_damage;
 use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
@@ -428,6 +428,12 @@ impl WimpWindow {
             } => WindowPane::open_attached(client, attached, endpoint, &mode, (offset, framed)),
         }
         .map_err(|err| format!("its window could not be opened ({err})"))?;
+        if let Err(err) = client.set_keyboard_mode(pane.id(), KeyboardMode::TextAndHeld) {
+            app::report(
+                APP_NAME,
+                format_args!("a window is told no keys held ({err})"),
+            );
+        }
         let bars = told.scrolling().bars();
         if opened.scrolls() && bars.vertical.or(bars.horizontal).is_some() {
             let _ = client.set_scroll_bars(pane.id(), bars);

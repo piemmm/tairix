@@ -1,7 +1,7 @@
 use super::*;
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
-use tairix_abi::window_ipc::{RiscOsMachine, RiscOsMachineMode, RiscOsProfile};
+use tairix_abi::window_ipc::{RiscOsColours, RiscOsMachine, RiscOsMachineMode, RiscOsProfile};
 use tairix_abi::PROC_ID_LEN;
 use tairix_fscopy::fixture::{Tree, TreeDir};
 use tairix_fscopy::tree::Roots;
@@ -28,6 +28,7 @@ const fn whole(choices: RiscOsChoices) -> RiscOsChoicesChange {
     RiscOsChoicesChange {
         profile: Some(choices.profile),
         machine_mode: Some(choices.machine_mode),
+        colours: Some(choices.colours),
     }
 }
 
@@ -90,6 +91,7 @@ fn a_kept_application_reads_back_as_it_was_spelled_and_nothing_else_reads() {
         choices: RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         },
     };
     assert_eq!(KeptApplication::read(&kept.spelled()), Some(kept));
@@ -229,6 +231,7 @@ fn an_application_elsewhere_is_registered_only_once_launched_and_kept_only_with_
     let machine = RiscOsChoices {
         profile: RiscOsProfile::Declared,
         machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+        colours: RiscOsColours::Automatic,
     };
     registry
         .choose(launched.key, whole(machine))
@@ -249,6 +252,7 @@ fn an_application_elsewhere_is_registered_only_once_launched_and_kept_only_with_
         let choices = RiscOsChoices {
             profile: RiscOsProfile::Declared,
             machine_mode: kept_so,
+            colours: RiscOsColours::Automatic,
         };
         registry
             .choose(launched.key, whole(choices))
@@ -280,11 +284,13 @@ fn a_change_keeps_each_choice_it_leaves_unnamed() {
     let bits32 = RiscOsChoicesChange {
         profile: Some(RiscOsProfile::Bits32),
         machine_mode: None,
+        colours: None,
     };
     registry.choose(key, bits32).expect("chosen");
     let machine = |machine_mode| RiscOsChoicesChange {
         profile: None,
         machine_mode: Some(machine_mode),
+        colours: None,
     };
     registry
         .choose(
@@ -297,6 +303,7 @@ fn a_change_keeps_each_choice_it_leaves_unnamed() {
         RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         },
         "machine mode chosen after the profile keeps it"
     );
@@ -308,6 +315,7 @@ fn a_change_keeps_each_choice_it_leaves_unnamed() {
         RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::Off,
+            colours: RiscOsColours::Automatic,
         }
     );
 }
@@ -344,6 +352,7 @@ fn an_application_away_is_kept_and_read_again_once_the_volumes_move() {
     let chosen = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
         machine_mode: RiscOsMachineMode::Automatic(None),
+        colours: RiscOsColours::Automatic,
     };
     registry.choose(key, whole(chosen)).expect("chosen");
     settle(&mut registry);
@@ -445,6 +454,7 @@ fn a_full_registry_forgets_the_least_recently_seen_holding_no_choice() {
     let chosen = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
         machine_mode: RiscOsMachineMode::Automatic(None),
+        colours: RiscOsColours::Automatic,
     };
     held.choose(first, whole(chosen)).expect("chosen");
     settle(&mut held);
@@ -452,6 +462,7 @@ fn a_full_registry_forgets_the_least_recently_seen_holding_no_choice() {
     let found = RiscOsChoices {
         profile: RiscOsProfile::Declared,
         machine_mode: RiscOsMachineMode::Automatic(Some(RiscOsMachine::Archimedes)),
+        colours: RiscOsColours::Automatic,
     };
     held.choose(second, whole(found)).expect("found");
     settle(&mut held);
@@ -667,6 +678,7 @@ fn a_sighting_before_the_record_is_read_keeps_the_choices_it_holds() {
         choices: RiscOsChoices {
             profile: RiscOsProfile::Bits26,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         },
     };
     let mut registry = Registry::new();
@@ -702,6 +714,7 @@ fn a_choice_made_before_the_record_is_read_keeps_what_the_record_holds() {
         choices: RiscOsChoices {
             profile: RiscOsProfile::Bits26,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         },
     };
     let mut registry = Registry::new();
@@ -710,6 +723,7 @@ fn a_choice_made_before_the_record_is_read_keeps_what_the_record_holds() {
     let off = RiscOsChoicesChange {
         profile: None,
         machine_mode: Some(RiscOsMachineMode::Off),
+        colours: None,
     };
     for key in [zarch, elite] {
         registry.choose(key, off).expect("chosen");
@@ -730,6 +744,7 @@ fn a_choice_made_before_the_record_is_read_keeps_what_the_record_holds() {
     let held = RiscOsChoices {
         profile: RiscOsProfile::Bits26,
         machine_mode: RiscOsMachineMode::Off,
+        colours: RiscOsColours::Automatic,
     };
     let ask = registry.memory.next_store().expect("a write owed");
     for path in [own, away] {
@@ -763,6 +778,7 @@ fn a_launch_before_the_record_is_read_waits_for_what_the_user_chose() {
         choices: RiscOsChoices {
             profile: RiscOsProfile::Bits26,
             machine_mode: RiscOsMachineMode::Automatic(None),
+            colours: RiscOsColours::Automatic,
         },
     };
     let launched = || Launched::Application {
@@ -827,6 +843,7 @@ fn a_launch_that_may_not_register_leaves_the_registry_as_it_was() {
     let chosen = RiscOsChoices {
         profile: RiscOsProfile::Bits32,
         machine_mode: RiscOsMachineMode::Automatic(None),
+        colours: RiscOsColours::Automatic,
     };
     registry.choose(edit, whole(chosen)).expect("chosen");
     settle(&mut registry);
@@ -905,6 +922,7 @@ fn a_full_registry_before_the_record_is_read_forgets_nothing_the_record_keeps() 
         choices: RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::Automatic(None),
+            colours: RiscOsColours::Automatic,
         },
     };
     assert!(registry.memory.next_load(0));
@@ -961,6 +979,7 @@ fn an_application_too_long_to_keep_is_held_for_the_session_and_spoils_no_write()
     let chosen = RiscOsChoices {
         profile: RiscOsProfile::Bits32,
         machine_mode: RiscOsMachineMode::Automatic(None),
+        colours: RiscOsColours::Automatic,
     };
     registry.choose(key, whole(chosen)).expect("chosen");
     assert_eq!(registry.choices_of(&long), chosen, "for this session");

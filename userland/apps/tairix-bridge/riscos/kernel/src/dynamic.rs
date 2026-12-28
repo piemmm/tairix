@@ -19,7 +19,7 @@ use crate::kheap::KernelHeap;
 use crate::memory::handler_reason as reason;
 use crate::memory::{
     Allowed, AreaError, Clamps, Create, Failure, Guest, GuestError, Handler, Located, LogicalOp,
-    Memory, PageEntry, PageQuery, PhysicalOp, Service, FREE_POOL,
+    Memory, PageEntry, PageQuery, PhysicalOp, Service, FREE_POOL, SCREEN,
 };
 use crate::os::{len32, Entry, Fail, Os, Regs, Target, Unwind, World};
 
@@ -159,6 +159,13 @@ impl Os<'_> {
         }
     }
 
+    /// Whether anything the display watches has been stored into since
+    /// [`Self::take_display_damage`] last asked.
+    #[must_use]
+    pub fn display_damaged(&self) -> bool {
+        self.memory.display_damaged()
+    }
+
     /// Hands `each` the offset of every granule of area `number` stored
     /// into since last asked.
     pub fn take_display_damage(&mut self, number: u32, each: impl FnMut(u32)) {
@@ -176,7 +183,7 @@ impl Os<'_> {
 
     /// An unwind a handler started while the manager was changing: the
     /// manager has backed out, and control goes where the handler sent it.
-    fn unwinding(&mut self) -> Result<(), Fail> {
+    pub(crate) fn unwinding(&mut self) -> Result<(), Fail> {
         match self.world.unwinding.take() {
             Some(unwind) => Err(Fail::Unwind(unwind)),
             None => Ok(()),
@@ -231,10 +238,13 @@ impl Os<'_> {
     /// `OS_ChangeDynamicArea`'s SWI: R0 the area, R1 the change; R1 the bytes
     /// moved, also on failure.
     pub(crate) fn change_dynamic_area(&mut self, regs: &mut Regs) -> Result<(), Fail> {
-        let number = regs.r[0].cast_signed();
-        let changed = self
-            .memory
-            .change_area(number, regs.r[1].cast_signed(), self.world);
+        let (number, change) = (regs.r[0], regs.r[1].cast_signed());
+        let changed = if number == SCREEN && self.holds_desktop_screen() {
+            self.ask_for_screen(change)
+        } else {
+            self.memory
+                .change_area(number.cast_signed(), change, self.world)
+        };
         self.unwinding()?;
         if regs.r[0] == FREE_POOL {
             let top = self.application_top();
@@ -271,7 +281,10 @@ impl Os<'_> {
             .read_area(number.cast_signed())
             .map_err(|error| self.fail_area(error))?;
         regs.r[0] = read.start;
-        regs.r[1] = clamped(read.size);
+        regs.r[1] = match self.asked_screen() {
+            Some(asked) if number == SCREEN => asked,
+            _ => clamped(read.size),
+        };
         if with_max {
             regs.r[2] = clamped(read.max);
         }
@@ -452,7 +465,10 @@ impl Os<'_> {
             ),
             None => (size, max),
         };
-        regs.r[2] = size;
+        regs.r[2] = match self.asked_screen() {
+            Some(asked) if number == SCREEN => asked,
+            _ => size,
+        };
         regs.r[3] = base;
         regs.r[4] = flags;
         regs.r[5] = max;

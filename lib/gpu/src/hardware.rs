@@ -12,7 +12,7 @@ use tairix_rt::sync::Mutex;
 
 use tairix_spirv::{Admitted, SpecValue, Specialized};
 
-use crate::backend::{Backend, NoPool, Prepared};
+use crate::backend::{Backend, Clocks, NoPool, Prepared};
 use crate::binding::{BindSetLayoutState, BindSetState, Bound, LayoutBinding, PushConstants};
 use crate::command::{CopySpan, Groups, Op};
 use crate::device::{notify, Device, Shared};
@@ -72,6 +72,12 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     type Compute: fmt::Debug + Send + Sync + 'static;
     /// A render pipeline as the device runs it, let go as a compute one is.
     type Render: fmt::Debug + Send + Sync + 'static;
+
+    /// The clocks the device's work runs at now, asked for only as its
+    /// statistics are: the default is of a device whose driver knows neither.
+    fn clocks(&self) -> Clocks {
+        Clocks::default()
+    }
 
     /// A context, as the model makes one, that may allocate `limit` bytes,
     /// and the bytes of memory the device keeps for it besides, which are
@@ -300,6 +306,7 @@ impl Device {
         let shared = crate::shared(Shared {
             model: Fair::new(model),
             info,
+            opened_ns: clock.now_ns(),
             clock,
             backend: Driven {
                 hardware,
@@ -351,6 +358,10 @@ impl<H: Hardware> Backend for Driven<H> {
 
     fn overhead(_: u64) -> u64 {
         crate::model::shared_bytes::<H::Memory>()
+    }
+
+    fn clocks(&self) -> Clocks {
+        self.hardware.clocks()
     }
 
     fn create_context(&self, limit: u64) -> Result<(H::Context, u64), Error> {

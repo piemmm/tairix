@@ -52,7 +52,7 @@ modo dello schermo, tavolozza e maschera. Ogni profondità viene modificata
 come è memorizzata: 2, 4, 16 e 256 colori e milioni di colori. Uno sprite
 senza tavolozza propria mostra i colori del desktop di RISC OS — con 16
 colori il colore n è il colore Wimp n; con 2 colori i colori Wimp 0 e 7;
-con 4 colori i colori Wimp 0, 2, 4 e 7; con 256 colori la disposizione delle
+con 4 colori i colori Wimp 0, 2, 5 e 7; con 256 colori la disposizione delle
 tinte di RISC OS — mai una tavolozza da PC. Uno sprite i cui pixel sono più
 alti che larghi, come nel modo 12, è mostrato così. Uno sprite che questo
 editor non sa leggere, come uno CMYK, è conservato esattamente com'era e

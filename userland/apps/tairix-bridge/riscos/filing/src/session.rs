@@ -16,6 +16,7 @@ use core::cell::{Cell, RefCell};
 
 use tairix_fscopy::fixture::{Handle, Tree};
 use tairix_fscopy::tree::Roots;
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::{Chips, Machine};
 use tairix_riscos_kernel::memory::layout::{APPLICATION, RISC_OS_5, SHARED};
@@ -77,8 +78,8 @@ type Served = Rc<RefCell<Option<Service>>>;
 pub type Service = Box<dyn FnMut(&[u8], &mut Vec<u8>) -> bool>;
 
 impl Host for ScriptHost {
-    fn monotonic(&mut self) -> u64 {
-        self.clock.get()
+    fn monotonic(&mut self) -> Moment {
+        Moment::of_tick(self.clock.get())
     }
 
     fn real_time(&mut self) -> u64 {
@@ -96,11 +97,11 @@ impl Host for ScriptHost {
         }
     }
 
-    fn wait(&mut self, until: Option<u64>, ending: Ending) -> Pulse {
+    fn wait(&mut self, until: Option<Moment>, ending: Ending) -> Pulse {
         if !self.keys.borrow().is_empty() {
             return Pulse::Continue;
         }
-        match (until, ending) {
+        match (until.map(Moment::tick_from), ending) {
             (Some(at), Ending::Clock) => {
                 self.clock.set(self.clock.get().max(at));
                 Pulse::Continue
@@ -262,10 +263,10 @@ impl Session {
         loop {
             match self.kernel.run(budget) {
                 Outcome::Waiting(Wait::Clock { until }) => {
-                    self.clock.set(self.clock.get().max(until));
+                    self.clock.set(self.clock.get().max(until.tick_from()));
                 }
                 Outcome::Waiting(Wait::Input { until: Some(until) }) if self.timed.get() => {
-                    self.clock.set(self.clock.get().max(until));
+                    self.clock.set(self.clock.get().max(until.tick_from()));
                 }
                 Outcome::Waiting(Wait::Relay) => {
                     let (side, request) = self.parked.borrow_mut().take().expect("a parked relay");

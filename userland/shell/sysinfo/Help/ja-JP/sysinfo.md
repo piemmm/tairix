@@ -18,7 +18,8 @@ TAIRiX には `/proc` も `/sys` もありません。このコマンドは、�
 - `processes`、`ps` — プロセスを一覧する。プロセスごとに一行。
 - `memory`、`mem` — カーネルのメモリ統計（`CAP_SYSINFO_KERNEL` が必
   要）。
-- `hardware`、`hw` — 検出されたハードウェアツリー（`CAP_SYSINFO_HW` が
+- `hardware`、`hw` — 検出されたハードウェアツリーと、グラフィックスデバイス
+  および GPU ごとに 1 行 — 使用率、クロック、メモリ（`CAP_SYSINFO_HW` が
   必要）。
 - `identity`、`id` — 機体の身元と OS のバージョン。
 - `uptime` — 起動からの時間と起動時の壁時計時刻。

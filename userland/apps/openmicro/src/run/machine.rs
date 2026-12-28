@@ -49,7 +49,7 @@ use tairix_window::{
     pointer_input_events, pointer_point, Desktop, Owed, PresentState, WindowSizing,
 };
 
-use crate::program::{Client, APP_NAME, LATENCY_FRAMES, LEAST_RING_PER_SECOND};
+use crate::program::{Client, APP_NAME};
 use tairix_abi::driver::audio::ChannelMap;
 use tairix_audio::live::{Closings, Pace, Playback, PlaybackRequest, Unheard, Wakes};
 use tairix_openmicro::front::images::Images;
@@ -314,7 +314,6 @@ impl Speaker {
             rate: SAMPLE_RATE,
             exact_rate: true,
             channels: ChannelMap::MONO,
-            latency_frames: LATENCY_FRAMES,
             backlog_frames: BACKLOG_FRAMES,
             wakes,
             pace: Pace::Notices,
@@ -334,7 +333,7 @@ impl Speaker {
     pub fn ring(&mut self) -> Option<Ring> {
         Some(Ring {
             queued: self.playback.queued()?,
-            target: self.playback.target(LEAST_RING_PER_SECOND),
+            target: self.playback.target(),
         })
     }
 

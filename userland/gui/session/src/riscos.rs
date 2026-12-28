@@ -78,8 +78,9 @@ const RECORD_PREFIX: &str = "riscos";
 /// The hex digits a record key spells its hash in.
 const KEY_DIGITS: usize = 2 * core::mem::size_of::<u64>();
 
-/// The bytes a kept application's value spells before its path.
-const SPELLED_HEAD: usize = 4;
+/// The bytes a kept application's value spells before its path: whose it is,
+/// a digit for each choice, and a colon.
+const SPELLED_HEAD: usize = RiscOsChoices::WIRE_LEN + 2;
 
 /// Event id of a RISC OS launch handed to the bundle claiming RISC OS
 /// applications: the bundle, what it runs, and how many applications were
@@ -190,11 +191,13 @@ impl KeptApplication {
     /// The value the store keeps it as: whether it is the user's own, the
     /// choices, then the path, which may hold any character a value may.
     fn spelled(&self) -> String {
-        let [profile, machine] = self.choices.to_wire();
         let mut value = String::with_capacity(SPELLED_HEAD + self.path.len());
         value.push(if self.own { '1' } else { '0' });
-        value.push(char::from(b'0' + profile));
-        value.push(char::from(b'0' + machine));
+        value.extend(
+            self.choices
+                .to_wire()
+                .map(|choice| char::from(b'0' + choice)),
+        );
         value.push(':');
         value.push_str(&self.path);
         value
@@ -209,9 +212,11 @@ impl KeptApplication {
             b'1' => true,
             _ => return None,
         };
-        let digit = |byte: u8| byte.checked_sub(b'0').filter(|digit| *digit < 10);
-        let choices = RiscOsChoices::from_wire([digit(head[1])?, digit(head[2])?]).ok()?;
-        (head[3] == b':' && path.starts_with('/')).then(|| Self {
+        let (spelled, end) = head[1..].split_first_chunk::<{ RiscOsChoices::WIRE_LEN }>()?;
+        // A byte below the digits is past every choice's closed set too.
+        let choices = spelled.map(|digit| digit.wrapping_sub(b'0'));
+        let choices = RiscOsChoices::from_wire(choices).ok()?;
+        (end == b":" && path.starts_with('/')).then(|| Self {
             path: String::from(path),
             own,
             choices,

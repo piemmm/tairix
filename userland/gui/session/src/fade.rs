@@ -295,7 +295,7 @@ impl Default for BackdropFade {
         Self {
             // Settled on nothing: a desktop that has not changed its
             // backdrop yet paints the plain ground and arms no timer.
-            fade: Fade::start(0, 0, u8::MAX, u8::MAX),
+            fade: Fade::at(u8::MAX),
             strength: u8::MAX,
             leaving: None,
         }

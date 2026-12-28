@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use tairix_desktop_session::{MENU_SHOWN, WINDOW_SHOWN};
+use tairix_desktop_session::{MENU_SHOWN, NOTICES_LEFT, WINDOW_SHOWN};
 
 fn main() {
     let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR set by cargo");
@@ -14,9 +14,12 @@ fn main() {
          /// The desktop's record of a served window's first frame on screen.\n\
          pub const WINDOW_SHOWN: u32 = {shown};\n\
          /// The desktop's record of a menu chain's plates on screen.\n\
-         pub const MENU_SHOWN: u32 = {menu};\n",
+         pub const MENU_SHOWN: u32 = {menu};\n\
+         /// The desktop's record of the last notification gone from the screen.\n\
+         pub const NOTICES_LEFT: u32 = {left};\n",
         shown = WINDOW_SHOWN.0,
         menu = MENU_SHOWN.0,
+        left = NOTICES_LEFT.0,
     );
     fs::write(PathBuf::from(out_dir).join("announcements.rs"), ids)
         .expect("write announcements.rs");

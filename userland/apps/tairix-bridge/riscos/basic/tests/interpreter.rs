@@ -41,6 +41,60 @@ fn if_takes_its_then_and_else_parts_and_blocks() {
     assert_eq!(out, "a\nd\ne\nh\n");
 }
 
+/// What BASIC V prints of `lines` as a program saved tokenised, which keeps
+/// the spaces a line's end loses as text.
+fn saved(lines: &[&str]) -> String {
+    use tairix_openbasic::{program, tokenise, Dialect};
+    let tokenised: Vec<Vec<u8>> = lines
+        .iter()
+        .map(|line| {
+            let mut out = Vec::new();
+            let start = tokenise::Start::Statement;
+            tokenise::tokenise(Dialect::BasicV, line.as_bytes(), start, &mut out)
+                .expect("tokenised");
+            out
+        })
+        .collect();
+    let numbered = (1..).zip(&tokenised).map(|(number, text)| program::Line {
+        number: 10 * number,
+        text,
+    });
+    let image = program::image(numbered).expect("a program");
+    run_program("BASIC", image, &[]).text()
+}
+
+/// `THEN` and `OF` open a block only as a line's last byte: RISC OS 5's BASIC
+/// was probed taking the lines after a `THEN` with a space after it whatever
+/// the condition, and refusing an `OF` with one.
+#[test]
+fn a_space_after_then_or_of_opens_no_block() {
+    let block = |truth: &str| {
+        saved(&[
+            truth,
+            "IF T% THEN ",
+            "PRINT \"in\"",
+            "ENDIF",
+            "IF T% THEN",
+            "IF T% THEN ",
+            "PRINT \"deep\"",
+            "ENDIF",
+            "PRINT \"out\"",
+            "ENDIF",
+        ])
+    };
+    assert_eq!(block("T%=TRUE"), "in\ndeep\nout\n");
+    assert_eq!(block("T%=FALSE"), "in\nout\n");
+    assert_eq!(
+        saved(&[
+            "ON ERROR PRINT ERR:END",
+            "CASE 1 OF ",
+            "WHEN 1:PRINT \"one\"",
+            "ENDCASE",
+        ]),
+        "        48\n"
+    );
+}
+
 #[test]
 fn procedures_and_functions_take_parameters_and_restore_locals() {
     let out = basic(

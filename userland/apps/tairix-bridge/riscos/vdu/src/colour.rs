@@ -250,13 +250,13 @@ impl Colours {
             .unwrap_or_else(|| replicate(format, pixel(format, colour.colour, colour.tint)))
     }
 
-    /// The pixel value `OS_SetColour` takes `value` for: in a 256-colour mode
-    /// whose palette is grouped, a GCOL with its tint below; else itself.
-    pub(crate) fn set_colour_pixel(format: &Format, value: u32) -> u32 {
+    /// The pixel value of `gcol`: in a 256-colour mode whose palette is
+    /// grouped its tint is its low bits, elsewhere it is the value itself.
+    pub(crate) fn pixel_of_gcol(format: &Format, gcol: u32) -> u32 {
         if format.grouped() {
-            u32::from(number_of_gcol(value.to_le_bytes()[0]))
+            u32::from(number_of_gcol(gcol.to_le_bytes()[0]))
         } else {
-            value
+            gcol
         }
     }
 
@@ -652,8 +652,6 @@ fn alike(format: &Format, a: u32, b: u32) -> u32 {
 }
 
 mod fields;
-
-pub(crate) use fields::replicated;
 
 #[cfg(test)]
 mod tests;

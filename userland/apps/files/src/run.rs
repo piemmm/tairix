@@ -13185,8 +13185,8 @@ mod program {
                     gesture,
                     acts.menu.client,
                     RiscOsChoicesChange {
-                        profile: None,
                         machine_mode: Some(mode),
+                        ..RiscOsChoicesChange::default()
                     },
                 ),
                 Some(ContextChoice::RiscOsProfile(profile)) => choose_riscos(
@@ -13194,7 +13194,15 @@ mod program {
                     acts.menu.client,
                     RiscOsChoicesChange {
                         profile: Some(profile),
-                        machine_mode: None,
+                        ..RiscOsChoicesChange::default()
+                    },
+                ),
+                Some(ContextChoice::RiscOsColours(colours)) => choose_riscos(
+                    gesture,
+                    acts.menu.client,
+                    RiscOsChoicesChange {
+                        colours: Some(colours),
+                        ..RiscOsChoicesChange::default()
                     },
                 ),
                 Some(ContextChoice::NewFolder) => {

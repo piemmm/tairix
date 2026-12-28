@@ -11,6 +11,7 @@ use tairix_riscos_arm::psr;
 use super::*;
 use crate::cli::tests::{cli, plain};
 use crate::events::number::{INPUT_FULL as EVENT_INPUT_FULL, OUTPUT_EMPTY as EVENT_OUTPUT_EMPTY};
+use crate::memory::Bits;
 use crate::msgtrans::tests::swi;
 use crate::os::Outcome;
 use crate::swi::buffer::{
@@ -20,7 +21,7 @@ use crate::swi::buffer::{
 use crate::swi::os::{BYTE, CALL_A_VECTOR, CLAIM};
 use crate::swi::X;
 use crate::testkit::asm;
-use crate::testkit::{Session, CODE, DATA};
+use crate::testkit::{Session, CODE, DATA, SLOT_BYTES};
 use crate::vectors::Vector;
 
 /// Where `OS_CallAVector` is called from, so its flags can be set first.
@@ -807,4 +808,21 @@ fn a_killed_manager_asks_its_owners_and_a_refusal_keeps_it_running() {
         "made afresh"
     );
     assert_eq!(create(&mut s, 0, 8), FIRST_HANDLE);
+}
+
+/// The mouse buffer lies in the RMA, whose pages a guest that frees it can
+/// give back.
+#[test]
+fn a_mouse_buffer_given_up_keeps_no_context_from_running() {
+    let mut s = plain();
+    let first = s.kernel.os().context();
+    let second = s.kernel.os().launch_context().expect("launched");
+    s.application(Bits::Bit32, SLOT_BYTES);
+    let mouse = &mut s.kernel.os().world.buffers;
+    let at = mouse.find(MOUSE).expect("the kernel's own");
+    mouse.buffers[at].start = 0xE000_0000;
+    for next in [first, second] {
+        assert_eq!(s.kernel.os().switch_context(next), Ok(()));
+    }
+    assert_eq!(s.kernel.os().end_context(first), Ok(()));
 }

@@ -27,7 +27,7 @@ use tairix_abi::driver::display::{
 use tairix_abi::sysinfo::DesktopFrameTotals;
 use tairix_abi::time::Duration64;
 use tairix_abi::window_ipc::{
-    ScrollAxis, ScrollBars, ScrollRequest, StackPlace, WindowFurniture, WindowView,
+    KeyboardMode, ScrollAxis, ScrollBars, ScrollRequest, StackPlace, WindowFurniture, WindowView,
 };
 use tairix_abi::{DriverError, Errno};
 use tairix_display::{
@@ -3350,13 +3350,13 @@ impl Compositor {
         self.window(id).map(Window::cursor_hint)
     }
 
-    /// Have the window named by `id` read the keyboard raw (`raw`) or as
-    /// text. Returns `false` for an unknown id.
-    pub fn set_window_raw_keys(&mut self, id: WindowId, raw: bool) -> bool {
+    /// Have the window named by `id` read the keyboard as `mode`. Returns
+    /// `false` for an unknown id.
+    pub fn set_window_keyboard(&mut self, id: WindowId, mode: KeyboardMode) -> bool {
         let Some(window) = self.windows.iter_mut().find(|w| w.id() == id) else {
             return false;
         };
-        window.set_raw_keys(raw);
+        window.set_keyboard(mode);
         true
     }
 

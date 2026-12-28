@@ -1659,8 +1659,8 @@ impl App {
     fn remember_machine_mode(&mut self, running: &Running, machine_mode: RiscOsMachineMode) {
         if let Some(key) = running.program().and_then(|app| app.key) {
             let change = RiscOsChoicesChange {
-                profile: None,
                 machine_mode: Some(machine_mode),
+                ..RiscOsChoicesChange::default()
             };
             if let Err(err) = self.client.remember_riscos_choices(key, change) {
                 app::report(

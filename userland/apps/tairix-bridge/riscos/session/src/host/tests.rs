@@ -15,6 +15,8 @@ use core::cell::RefCell;
 use tairix_abi::Errno;
 use tairix_log::DiscardSink as NullSink;
 use tairix_machines::input::{QUEUE_MOST, RELEASES_KEPT};
+use tairix_riscos_kernel::desktop::Depth;
+use tairix_riscos_kernel::memory::Bits;
 use tairix_sandbox::loopback::HeapShare;
 use tairix_sandbox::proto::FRAME_HEADER_LEN;
 use tairix_sandbox::session::SessionDescriptors;
@@ -178,7 +180,7 @@ fn drained(host: &mut Host<Scripted, NullSink>) -> Result<Vec<&'static str>, Why
 /// A host with context 1 launched and its screen told.
 fn launched() -> (Host<Scripted, NullSink>, Rc<RefCell<Script>>, HeapShare) {
     let (mut host, script, ring) = started();
-    let serial = host.launch(b"BASIC", None, false).expect("asked");
+    let serial = host.launch(b"BASIC", Choices::NONE, false).expect("asked");
     tell(&script, &Event::Launched { serial, context: 1 });
     tell(
         &script,
@@ -513,12 +515,16 @@ fn a_worker_s_stop_is_told_by_its_status_whichever_side_finds_it_gone() {
 /// A launch goes to the worker with the profile it was asked on and whether
 /// it runs an application's `!Boot`, which sizes its slot.
 #[test]
-fn a_launch_goes_with_its_profile_and_whether_it_runs_a_boot() {
+fn a_launch_goes_with_what_was_chosen_and_whether_it_runs_a_boot() {
     let (mut host, script, _) = started();
     let boot = b"Run HostFS::!Edit.$.!Boot";
     let run = b"Run HostFS::!Edit.$.!Run";
-    let booting = host.launch(boot, None, true).expect("asked");
-    let running = host.launch(run, Some(Bits::Bit26), false).expect("asked");
+    let chosen = Choices {
+        profile: Some(Bits::Bit26),
+        depth: Some(Depth::Bits4),
+    };
+    let booting = host.launch(boot, Choices::NONE, true).expect("asked");
+    let running = host.launch(run, chosen, false).expect("asked");
     let commands = written(&mut host, &script);
     assert_eq!(
         decoded(&commands)[1..],
@@ -526,13 +532,13 @@ fn a_launch_goes_with_its_profile_and_whether_it_runs_a_boot() {
             Command::Launch {
                 serial: booting,
                 line: boot,
-                profile: None,
+                chosen: Choices::NONE,
                 boots: true,
             },
             Command::Launch {
                 serial: running,
                 line: run,
-                profile: Some(Bits::Bit26),
+                chosen,
                 boots: false,
             },
         ]

@@ -301,11 +301,24 @@ ahead must be steered back by the fill it reads. That storage is committed
 before the stream opens and kept in one contiguous run, so holding sound
 neither allocates nor rotates bytes, and a program with no memory for it opens
 no stream. How much both hold is what the program paces by, `target` the fill
-to keep — the latency granted, at least the share of a second the program
-names, within the ring; the
-pacing itself — running a machine just ahead of the stream, steering a
-resampler, reporting a speaker's standing to a worker — stays the program's
-own.
+to keep; the pacing itself — running a machine just ahead of the stream,
+steering a resampler, reporting a speaker's standing to a worker — stays the
+program's own.
+
+All that is queued is latency, so the target starts at the least, 43 ms: two
+of the longest periods the service runs a device at, and a little. It deepens
+once the program writes late. What was taken of the queue between the time it
+was full and the write that refills it is how late the program can be, so the
+target becomes that and 21 ms over, before a gap where the queue only came
+close to one, and half as deep again where it was found dry; at most the ring,
+four times the least. A program held up as long again is then not heard to be.
+Each ten seconds of sound that needed less give an eighth of the difference
+back. A program too slow to fill its queue is given one step more and no
+other, since a longer queue would not make it faster. What drains while the
+program has nothing to play is no lateness: `rest` says so, and a program not
+listening rests. A clock-paced program makes no more sound than time passes,
+so a queue it lets run dry is filled to the target with silence ahead of its
+next sound: one gap, where a shallow queue would run dry again and again.
 
 A `Playback` is opened for the program's own wait-set and the token its
 notices wake it under (`PlaybackRequest::wakes`, a `Wakes`), and for what
@@ -345,9 +358,9 @@ notices aside and the service's to close it are said
 ends. Its mailbox is let go before the close, since the service may hand it
 to the next stream opened. A program about to end waits on none of its audio
 worker's jobs: the service retires the streams of a program gone. What the
-backlog
-keeps, how a mailbox is bound and admitted and when it is watched (`mailbox`),
-are pure, so their rules are host-tested.
+backlog keeps, how deep the queue is (`cushion`), how a mailbox is bound and
+admitted and when it is watched (`mailbox`), are pure, so their rules are
+host-tested.
 
 The service drops no notification for want of room in the mailbox: it holds
 the rest until the client drains, folded so the client learns where its stream

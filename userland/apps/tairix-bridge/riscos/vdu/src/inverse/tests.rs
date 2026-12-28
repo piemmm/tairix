@@ -1,5 +1,4 @@
 use super::*;
-use crate::colourtrans::matching::{search, Look};
 
 /// The table by its definition: every cell against every colour.
 fn by_definition(colours: &[Rgb]) -> Vec<u8> {
@@ -85,21 +84,50 @@ fn equally_near_colours_take_the_first_but_a_colour_s_own_cell_its_last() {
     assert_eq!(table(&[beside, below]).expect("room")[cell], 0);
 }
 
+fn desktop() -> Vec<Rgb> {
+    WIMP.map(|[r, g, b]| Rgb::new(r, g, b)).to_vec()
+}
+
 #[test]
-fn the_default_256_colour_palette_s_cells_are_its_nearest_by_the_default_loadings() {
+fn the_standard_palettes_tables_are_the_ones_risc_os_5_keeps() {
+    // The checksum of each whole table as ColourTrans gave it on a desktop of
+    // that many colours.
+    for (palette, checksum) in [
+        (crate::palette::default_colours(3, 256), 0xAA89_A7C9),
+        (desktop(), 0xFACF_1005),
+    ] {
+        let built = table(&palette).expect("room");
+        assert_eq!(
+            tairix_crc32::checksum(&built),
+            checksum,
+            "{} colours",
+            palette.len()
+        );
+    }
+}
+
+#[test]
+fn a_standard_palette_s_cells_are_its_nearest_by_the_default_loadings() {
     let default = crate::palette::default_colours(3, 256);
     let built = table(&default).expect("room");
     for (cell, &number) in built.iter().enumerate() {
-        let [r, g, b] =
-            [0, 5, 10].map(|shift| replicated(len32((cell >> shift) & 31), 5).to_le_bytes()[0]);
-        let nearest = search(
-            &default,
-            Rgb::new(r, g, b),
-            Loadings::DEFAULT,
-            Look::Nearest,
-        );
+        let [r, g, b] = fives(cell).map(widened);
+        let wanted = Rgb::new(r, g, b);
+        let nearest = search(&default, wanted, Loadings::DEFAULT, Look::Nearest);
         assert_eq!(usize::from(number), nearest, "{cell}");
     }
+}
+
+/// Any other palette's is built, as RISC OS 5 built one of sixteen colours
+/// that was not the desktop's.
+#[test]
+fn a_palette_one_colour_from_the_desktop_s_is_built_by_five_bit_steps() {
+    let mut palette = desktop();
+    palette[7] = Rgb::new(8, 0, 0);
+    assert!(
+        table(&palette) == Some(by_definition(&palette)),
+        "the desktop's but for its black"
+    );
 }
 
 #[test]

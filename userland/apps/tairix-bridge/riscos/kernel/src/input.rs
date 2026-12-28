@@ -16,6 +16,7 @@ use tairix_riscos_arm::psr;
 use tairix_riscos_arm::reg::Reg;
 
 use crate::byte::var;
+use crate::clock::Moment;
 use crate::events::number::{CHAR_INPUT, ESCAPE as ESCAPE_EVENT, INPUT_FULL, OUTPUT_EMPTY};
 use crate::memory::layout::HIGH_ZERO_PAGE;
 use crate::mouse::Packet;
@@ -39,7 +40,7 @@ const SOUND_AND_SPEECH: core::ops::RangeInclusive<u32> = 4..=8;
 pub(crate) const MOUSE: u32 = 9;
 /// The sizes of the kernel's own buffers, the keyboard's and each sound and
 /// speech buffer's; each holds a byte fewer.
-const KEYBOARD_SIZE: usize = 0x100;
+pub(crate) const KEYBOARD_SIZE: usize = 0x100;
 const SOUND_SIZE: usize = 4;
 /// The escape character's effect: the escape condition, in `ESC_Status`'s
 /// bit 6.
@@ -58,19 +59,22 @@ const ESCAPE_ERROR: crate::error::Error = crate::error::Error {
 };
 
 /// One buffer: a ring of bytes.
-struct Ring {
+pub(crate) struct Ring {
     data: Vec<u8>,
     head: usize,
     len: usize,
+    /// The bytes ever taken out.
+    removed: u64,
 }
 
 impl Ring {
     /// An empty ring of `size` bytes, if there is room for one.
-    fn empty(size: usize) -> Option<Self> {
+    pub(crate) fn empty(size: usize) -> Option<Self> {
         Some(Self {
             data: tairix_util::fallible::zeroed(size)?,
             head: 0,
             len: 0,
+            removed: 0,
         })
     }
 
@@ -78,7 +82,26 @@ impl Ring {
         self.data.len().saturating_sub(1)
     }
 
-    fn push(&mut self, byte: u8) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The room left.
+    pub(crate) fn free(&self) -> usize {
+        self.capacity() - self.len
+    }
+
+    /// The bytes ever taken out of it.
+    pub(crate) const fn removed(&self) -> u64 {
+        self.removed
+    }
+
+    /// The bytes ever put in it.
+    pub(crate) const fn given(&self) -> u64 {
+        self.removed + self.len as u64
+    }
+
+    pub(crate) fn push(&mut self, byte: u8) -> bool {
         if self.len >= self.capacity() {
             return false;
         }
@@ -93,11 +116,18 @@ impl Ring {
         (index < self.len).then(|| self.data[(self.head + index) % self.data.len()])
     }
 
-    fn pop(&mut self) -> Option<u8> {
+    pub(crate) fn pop(&mut self) -> Option<u8> {
         let byte = self.peek_at(0)?;
         self.head = (self.head + 1) % self.data.len();
         self.len -= 1;
+        self.removed += 1;
         Some(byte)
+    }
+
+    /// Every byte let go.
+    fn clear(&mut self) {
+        self.removed += self.len as u64;
+        self.len = 0;
     }
 }
 
@@ -234,18 +264,6 @@ impl Input {
         Ok(Self { typing, rings })
     }
 
-    /// Buffer `buffer`, where it is one of the kernel's own.
-    fn ring(&mut self, buffer: u32) -> Option<&mut Ring> {
-        if buffer == KEYBOARD {
-            return Some(&mut self.typing.keyboard);
-        }
-        if !SOUND_AND_SPEECH.contains(&buffer) {
-            return None;
-        }
-        self.rings
-            .get_mut((buffer - SOUND_AND_SPEECH.start()) as usize)
-    }
-
     /// Ends a function key's expansion part way.
     pub(crate) fn end_soft_key(&mut self) {
         self.typing.soft.clear();
@@ -257,9 +275,9 @@ impl Input {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Continuation {
     /// `OS_Byte` 129's timed read: when it times out.
-    Inkey { deadline: u64 },
+    Inkey { deadline: Moment },
     /// A wait for the clock alone: when it ends.
-    Until { deadline: u64 },
+    Until { deadline: Moment },
     /// `OS_ReadLine`: its buffer and the characters stored in it.
     Line { buffer: u32, length: u32 },
     /// `OS_Confirm`.
@@ -267,6 +285,25 @@ pub(crate) enum Continuation {
 }
 
 impl Os<'_> {
+    /// Buffer `buffer`, where it is one of the kernel's own: the keyboard's
+    /// is the desktop's for a context that shows it, else the context's.
+    fn ring(&mut self, buffer: u32) -> Option<&mut Ring> {
+        if buffer == KEYBOARD {
+            return Some(if self.on_desktop() {
+                &mut self.world.desktop.devices.typed
+            } else {
+                &mut self.world.input.typing.keyboard
+            });
+        }
+        if !SOUND_AND_SPEECH.contains(&buffer) {
+            return None;
+        }
+        self.world
+            .input
+            .rings
+            .get_mut((buffer - SOUND_AND_SPEECH.start()) as usize)
+    }
+
     /// `InsV`'s default: R0's byte into the kernel's buffer R1, or with R1's
     /// bit 31 set, R3 bytes from R2 as far as they fit, R2 and R3 left at
     /// the rest; C set if not everything went in, as for a buffer that is
@@ -275,7 +312,7 @@ impl Os<'_> {
         let buffer = regs.r[1] & !BLOCK;
         let block = regs.r[1] & BLOCK != 0;
         regs.set_flag(psr::V, false);
-        if self.world.input.ring(buffer).is_none() {
+        if self.ring(buffer).is_none() {
             regs.set_flag(psr::C, true);
             return Ok(());
         }
@@ -291,7 +328,7 @@ impl Os<'_> {
             } else {
                 regs.byte(0)
             };
-            let Some(ring) = self.world.input.ring(buffer) else {
+            let Some(ring) = self.ring(buffer) else {
                 break;
             };
             if !ring.push(byte) {
@@ -336,27 +373,21 @@ impl Os<'_> {
         let buffer = regs.r[1] & !BLOCK;
         let examine = regs.flag(psr::V);
         regs.set_flag(psr::V, false);
-        let Some(empty) = self.world.input.ring(buffer).map(|ring| ring.len == 0) else {
+        let Some(empty) = self.ring(buffer).map(|ring| ring.is_empty()) else {
             regs.set_flag(psr::C, false);
             return Ok(());
         };
         regs.set_flag(psr::C, empty);
         if regs.r[1] & BLOCK != 0 {
             self.remove_block(buffer, examine, regs)?;
-        } else if let Some(ring) = self.world.input.ring(buffer) {
+        } else if let Some(ring) = self.ring(buffer) {
             let byte = if examine { ring.peek_at(0) } else { ring.pop() };
             if let Some(byte) = byte {
                 regs.r[0] = u32::from(byte);
                 regs.r[2] = u32::from(byte);
             }
         }
-        let emptied = !examine
-            && !empty
-            && self
-                .world
-                .input
-                .ring(buffer)
-                .is_some_and(|ring| ring.len == 0);
+        let emptied = !examine && !empty && self.ring(buffer).is_some_and(|ring| ring.is_empty());
         if emptied && SOUND_AND_SPEECH.contains(&buffer) {
             let mut event = Regs::new([OUTPUT_EMPTY, buffer, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             self.raise_event(&mut event)?;
@@ -370,18 +401,13 @@ impl Os<'_> {
         let (mut at, mut left) = (regs.r[2], regs.r[3]);
         let mut index = 0;
         while left > 0 {
-            let Some(byte) = self
-                .world
-                .input
-                .ring(buffer)
-                .and_then(|ring| ring.peek_at(index))
-            else {
+            let Some(byte) = self.ring(buffer).and_then(|ring| ring.peek_at(index)) else {
                 break;
             };
             self.write_byte(at, byte)?;
             if examine {
                 index += 1;
-            } else if let Some(ring) = self.world.input.ring(buffer) {
+            } else if let Some(ring) = self.ring(buffer) {
                 ring.pop();
             }
             at = at.wrapping_add(1);
@@ -401,19 +427,14 @@ impl Os<'_> {
         let purge = regs.flag(psr::V);
         let spaces = regs.flag(psr::C);
         regs.set_flag(psr::V, false);
-        let Some(ring) = self.world.input.ring(buffer) else {
+        let Some(ring) = self.ring(buffer) else {
             return Ok(());
         };
         if purge {
-            ring.len = 0;
-            ring.head = 0;
+            ring.clear();
             return Ok(());
         }
-        let count = len32(if spaces {
-            ring.capacity() - ring.len
-        } else {
-            ring.len
-        });
+        let count = len32(if spaces { ring.free() } else { ring.len });
         regs.r[1] = count & 0xFF;
         regs.r[2] = count >> 8;
         Ok(())
@@ -541,26 +562,9 @@ impl Os<'_> {
         while let Some(event) = self.world.host.input() {
             match event {
                 InputEvent::Key(byte) => self.keyboard_insert(byte)?,
-                InputEvent::Transition { key, down } => {
-                    let mut regs = Regs::new([
-                        if down { 2 } else { 1 },
-                        key,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]);
-                    self.call_vector(vectors::KEY, &mut regs, Entry::SupervisorNoIrq)?;
-                }
-                InputEvent::Pointer { x, y, buttons } => self.pointer_moved(x, y, buttons)?,
-                InputEvent::Motion { dx, dy, buttons } => self.mouse_moved_by(dx, dy, buttons)?,
+                InputEvent::Transition { key, down } => self.key_driven(key, down)?,
+                InputEvent::Pointer { x, y, buttons } => self.mouse_pointed(x, y, buttons)?,
+                InputEvent::Motion { dx, dy, buttons } => self.mouse_moved(dx, dy, buttons)?,
                 // The desktop's, which no screen's program takes.
                 InputEvent::Over { .. }
                 | InputEvent::Typed { .. }
@@ -786,7 +790,7 @@ impl Os<'_> {
     /// clock's interrupts taken as it ticks.
     pub(crate) fn wait_for_input(
         &mut self,
-        deadline: Option<u64>,
+        deadline: Option<Moment>,
         continuation: Option<Continuation>,
     ) -> Result<(), Fail> {
         if self.callbacks_while_idle()? {
@@ -847,7 +851,7 @@ impl Os<'_> {
         if self.remove(KEYBOARD, false)?.is_some() {
             return Ok(true);
         }
-        while let Some(packet) = self.take_mouse_packet()? {
+        while let Some(packet) = self.take_press()? {
             if packet.buttons != 0 {
                 return Ok(true);
             }
@@ -883,7 +887,7 @@ impl Os<'_> {
     /// # Errors
     ///
     /// The unwind the host's stop or an interrupt's work starts.
-    pub fn await_input_until(&mut self, deadline: u64) -> Result<(), Fail> {
+    pub fn await_input_until(&mut self, deadline: Moment) -> Result<(), Fail> {
         self.host_wait(Some(deadline))
     }
 
@@ -891,7 +895,7 @@ impl Os<'_> {
     /// interrupt its waking is — the clock's or the keyboard's — is taken, so
     /// input that comes before the clock moves is delivered rather than
     /// waited on again.
-    pub(crate) fn host_wait(&mut self, deadline: Option<u64>) -> Result<(), Fail> {
+    pub(crate) fn host_wait(&mut self, deadline: Option<Moment>) -> Result<(), Fail> {
         let until = match (deadline, self.next_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

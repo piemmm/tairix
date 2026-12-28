@@ -16,8 +16,7 @@ use tairix_abi::origin::ProcId;
 use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::window_ipc::{
-    RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile, RiscOsRole,
-    WINDOW_MAX_OPEN_TARGETS,
+    RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsRole, WINDOW_MAX_OPEN_TARGETS,
 };
 use tairix_abi::zone::ZoneName;
 use tairix_abi::{Errno, FileId, LimitKind, RLIMIT_INFINITY, SPAWN_SELF};
@@ -34,7 +33,7 @@ use tairix_riscos_filing::boot::RESOURCES;
 use tairix_riscos_filing::hostfs::protocol::{Refusal, ROOTS_MOST};
 use tairix_riscos_filing::hostfs::server::{find, Adding, Given, Server, Unrooted, ENTRIES_BOUND};
 use tairix_riscos_kernel::machine::Machine;
-use tairix_riscos_kernel::memory::Bits;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_session::protocol::{Platform, ZONE_STORE_MOST};
 use tairix_riscos_session::ring::RING_BYTES;
 use tairix_rt::work::Worker;
@@ -260,14 +259,12 @@ impl Launch {
             .and_then(|app| app.choices.machine_mode.machine())
     }
 
-    /// The profile the user chose for what it runs, its application's or its
-    /// document's claimant's: none for what each program declares.
-    fn profile(&self) -> Option<Bits> {
-        launch::profile_of(
-            self.runs
-                .program()
-                .map_or_else(RiscOsProfile::default, |app| app.choices.profile),
-        )
+    /// What the user chose for what it runs: for its application, or its
+    /// document's claimant.
+    fn chosen(&self) -> Choices {
+        self.runs
+            .program()
+            .map_or(Choices::NONE, |app| launch::chosen(app.choices))
     }
 }
 
@@ -561,7 +558,7 @@ pub fn deliver(
     machine: bool,
 ) -> Result<Delivered, String> {
     let kept = keep.then(|| launch.runs.again()).flatten();
-    let profile = launch.profile();
+    let chosen = launch.chosen();
     let mut adding = server.adding();
     let mut booted = Vec::new();
     if !tairix_util::fallible::reserve(&mut booted, launch.booted.len()) {
@@ -573,7 +570,7 @@ pub fn deliver(
     let lines = match launch.runs {
         Running::Application(app) => {
             let rooted = root(&mut adding, app)?;
-            launch::lines(&booted, Runs::Application(&rooted), machine, profile)
+            launch::lines(&booted, Runs::Application(&rooted), machine, chosen)
         }
         Running::File { file, claimant } => {
             let claimant = claimant.map(|app| root(&mut adding, app)).transpose()?;
@@ -585,7 +582,7 @@ pub fn deliver(
                 name: &name,
                 claimant: claimant.as_ref(),
             };
-            launch::lines(&booted, runs, machine, profile)
+            launch::lines(&booted, runs, machine, chosen)
         }
     };
     let lines = lines.ok_or_else(|| String::from(NO_MEMORY))?;
@@ -802,7 +799,7 @@ fn started(held: &mut Held, start: &mut Start) -> Result<Started, String> {
     let platform = launch::platform(
         start.machine,
         start.isolated,
-        launch.as_ref().and_then(Launch::profile),
+        launch.as_ref().and_then(|launch| launch.chosen().profile),
     );
     let (usable, limit) = bounds();
     let plan = match platform.machine() {

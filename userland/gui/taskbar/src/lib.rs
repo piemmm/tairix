@@ -90,6 +90,7 @@ mod popover;
 pub mod render;
 pub mod repaint;
 pub mod sound;
+mod surfacing;
 pub mod system;
 pub mod taskbar;
 pub mod tasks;

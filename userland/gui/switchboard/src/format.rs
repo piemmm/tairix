@@ -84,6 +84,17 @@ pub fn format_latency(nanos: u64) -> String {
     format!("{whole}.{tenths} {name}")
 }
 
+/// A clock's rate in the unit a reader reads clocks in: `"500 MHz"`,
+/// `"1.5 GHz"`.
+#[must_use]
+pub fn format_clock(hz: u64) -> String {
+    let mhz = hz / 1_000_000;
+    if mhz >= 1_000 {
+        return format!("{}.{} GHz", mhz / 1_000, (mhz % 1_000) / 100);
+    }
+    format!("{mhz} MHz")
+}
+
 #[cfg(test)]
 #[path = "format_tests.rs"]
 mod tests;

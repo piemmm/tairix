@@ -1,7 +1,7 @@
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::memory::layout::SHARED;
 
 use super::*;
-use crate::boundary::Register;
 
 const REFUSED: Abort = Abort::Translation;
 
@@ -23,7 +23,7 @@ fn kept(chips: &mut Archimedes) -> Option<(Kind, u8, Why)> {
 const fn absent(layout: &'static Layout) -> Absent {
     Absent {
         layout: Some(layout),
-        refused: None,
+        ..Absent::new()
     }
 }
 
@@ -81,7 +81,14 @@ fn the_io_space_answers_where_the_table_says_tier_1_does() {
     for address in (place::IO.start..place::IO.end).step_by(4) {
         for write in [false, true] {
             let done = if write {
-                chips.write(address, Width::Byte, 0xFF, true, REFUSED)
+                let stored = chips.write(address, Width::Byte, 0xFF, true, REFUSED);
+                if chips.ioc.timer.asks() {
+                    assert_eq!(stored, Err(Abort::Unmodelled), "stopped for the moment");
+                    chips.ioc.timer.learn(Some(Moment::START));
+                    chips.write(address, Width::Byte, 0xFF, true, REFUSED)
+                } else {
+                    stored
+                }
             } else {
                 chips.read(address, Width::Byte, true, REFUSED).map(drop)
             };
@@ -200,6 +207,56 @@ fn absent_chips_stop_a_privileged_access_where_nothing_is_mapped() {
     assert!(absent.refused.is_none(), "User mode's are the tables'");
 }
 
+/// Timer 1 answers where the chips are absent, and as they do: to a
+/// privileged mode, where the tables map nothing.
+#[test]
+fn absent_chips_have_timer_1_and_no_other() {
+    let mut absent = absent(&SHARED);
+    let (high, go) = (0x0320_0054, 0x0320_0058);
+    assert_eq!(
+        absent.write(high, Width::Byte, 0x32, true, REFUSED),
+        Err(Abort::Unmodelled)
+    );
+    assert!(absent.timer.asks() && absent.refused.is_none());
+    absent.timer.learn(Some(Moment::START));
+    assert_eq!(
+        absent.write(high, Width::Byte, 0x32, true, REFUSED),
+        Ok(()),
+        "made again"
+    );
+    assert_eq!(
+        absent.read(high, Width::Word, true, REFUSED),
+        Ok(0xFFFF_FFFF),
+        "as last copied out, never yet"
+    );
+    assert_eq!(
+        absent.read(go, Width::Byte, true, REFUSED),
+        Ok(0xFF),
+        "a command reads as nothing"
+    );
+    for (privileged, refused) in [(false, REFUSED), (true, Abort::Permission)] {
+        assert_eq!(
+            absent.read(high, Width::Byte, privileged, refused),
+            Err(refused)
+        );
+        assert_eq!(
+            absent.write(high, Width::Byte, 0, privileged, refused),
+            Err(refused)
+        );
+    }
+    assert!(!absent.timer.asks(), "neither reached it");
+    let timer_0_go = 0x0320_0048;
+    assert_eq!(
+        absent.write(timer_0_go, Width::Byte, 0, true, REFUSED),
+        Err(Abort::Unmodelled)
+    );
+    let refusal = absent.refused.take().expect("refused by name");
+    assert_eq!(
+        (refusal.register.kind(), refusal.why),
+        (Kind::TimerGo, Why::NotModelled)
+    );
+}
+
 #[test]
 fn absent_chips_leave_a_mapped_page_and_a_guard_page_to_the_tables() {
     let mut absent = absent(&SHARED);
@@ -238,7 +295,7 @@ fn absent_chips_leave_a_mapped_page_and_a_guard_page_to_the_tables() {
         );
         assert!(absent.refused.take().is_some());
     }
-    let mut unlearnt = Absent::default();
+    let mut unlearnt = Absent::new();
     assert_eq!(
         unlearnt.write(SHARED.stacks.undefined.end, Width::Word, 0, true, REFUSED),
         Err(REFUSED),

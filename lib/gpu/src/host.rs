@@ -4,10 +4,11 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use tairix_abi::gpu::GpuUsage;
 use tairix_abi::Duration64;
 use tairix_spirv::{Admitted, SpecValue};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Clocks};
 use crate::binding::{LayoutBinding, LayoutTables, PushConstants, SetRequest};
 use crate::command::Recorded;
 use crate::device::{AllocationDesc, BufferDesc, Shared};
@@ -203,6 +204,10 @@ pub(crate) trait Host: Send + Sync {
 pub(crate) trait Served: Host {
     /// The device's clock, which every deadline is read from.
     fn now(&self) -> u64;
+    /// What the device has done, and the clocks it does it at; none for one
+    /// that is this process's own CPU. Waits on whoever serves those clocks,
+    /// so never asked on a serve loop.
+    fn usage(&self) -> Option<GpuUsage>;
     /// When the soonest running job's deadline falls, where its device needs
     /// that watched.
     fn earliest_deadline(&self) -> Option<u64>;
@@ -570,6 +575,27 @@ impl<B: Backend> Host for Shared<B> {
 impl<B: Backend> Served for Shared<B> {
     fn now(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    fn usage(&self) -> Option<GpuUsage> {
+        if !B::WATCHED {
+            return None;
+        }
+        // Asked of its clocks before the device is locked: another process
+        // may be the one to answer.
+        let Clocks { own, memory } = self.backend.clocks();
+        let (now, usage) = {
+            let model = self.model.lock();
+            let now = self.clock.now_ns();
+            (now, model.usage(now))
+        };
+        let open_ns = now.saturating_sub(self.opened_ns);
+        Some(GpuUsage {
+            idle_ns: open_ns.saturating_sub(usage.busy_ns),
+            clock: own,
+            memory_clock: memory,
+            ..usage
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]

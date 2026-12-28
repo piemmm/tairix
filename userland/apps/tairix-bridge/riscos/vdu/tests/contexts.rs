@@ -10,7 +10,8 @@ use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::memory::{FREE_POOL, SCREEN};
 use tairix_riscos_kernel::swi::colour_trans as ct;
 use tairix_riscos_kernel::swi::os::{
-    BYTE, CHECK_MODE_VALID, DYNAMIC_AREA, READ_DYNAMIC_AREA, READ_VDU_VARIABLES,
+    BYTE, CHANGE_DYNAMIC_AREA, CHECK_MODE_VALID, DYNAMIC_AREA, READ_DYNAMIC_AREA,
+    READ_VDU_VARIABLES,
 };
 
 /// The screen mode, as `OS_Byte` 135 reads it.
@@ -61,6 +62,76 @@ fn a_wimp_task_s_screen_is_the_desktop_s_and_a_mode_its_own_could_hold_is_valid(
     let checked = call(&mut session, CHECK_MODE_VALID, &[13]).expect("checked");
     assert_eq!(checked.r[0], 13, "valid as it is");
     assert!(!checked.flag(psr::C));
+}
+
+/// The bytes of screen memory the current context's program is told it has.
+fn told(session: &mut Session) -> [u32; 3] {
+    const LIST: u32 = 0x9000;
+    /// `TotalScreenSize`.
+    const TOTAL: u32 = 150;
+    let read = screen_area(session).1;
+    let info = call(session, DYNAMIC_AREA, &[2, SCREEN]).expect("read").r[2];
+    common::write_words(session, LIST, &[TOTAL, u32::MAX]);
+    call(session, READ_VDU_VARIABLES, &[LIST, LIST + 16]).expect("read");
+    [read, info, common::read_words(session, LIST + 16, 1)[0]]
+}
+
+/// A program that takes the screen for its own asks for the memory it wants
+/// while it still shows the desktop, whose memory is not its to change: it is
+/// told it has it, and has it once its screen is its own.
+#[test]
+fn screen_memory_asked_for_on_the_desktop_is_the_program_s_own_screen_s() {
+    const WANTED: u32 = 160 * 1024;
+    let mut session = drivers(b"");
+    session.kernel.os().show_desktop().expect("shown");
+    let (desktop, bytes) = screen_area(&mut session);
+    let moved = call(
+        &mut session,
+        CHANGE_DYNAMIC_AREA,
+        &[SCREEN, WANTED.wrapping_sub(bytes)],
+    )
+    .expect("moved");
+    assert_eq!(moved.r[1], bytes - WANTED, "all it asked");
+    assert_eq!(told(&mut session), [WANTED; 3]);
+    let (base, held) = session.kernel.os().area_extent(SCREEN).expect("held");
+    assert_eq!((base, held), (desktop, bytes), "the desktop's as it was");
+    // Mode 13's eighty kibibytes twice over.
+    vdu(&mut session, &[22, 13]).expect("its own");
+    assert_eq!(told(&mut session), [WANTED; 3]);
+    assert_eq!(
+        session.kernel.os().area_extent(SCREEN).expect("held").1,
+        WANTED
+    );
+    for bank in [2, 1] {
+        let shown = call(&mut session, BYTE, &[113, bank]).expect("asked");
+        assert!(!shown.flag(psr::C), "bank {bank}");
+    }
+    session.kernel.os().show_desktop().expect("shown again");
+    assert_eq!(screen_area(&mut session).1, bytes, "nothing asked since");
+}
+
+#[test]
+fn a_request_past_what_a_screen_may_have_moves_what_it_can_and_says_so() {
+    let mut session = drivers(b"");
+    session.kernel.os().show_desktop().expect("shown");
+    let ask = |session: &mut Session, change: i32| {
+        let refused = call(
+            session,
+            CHANGE_DYNAMIC_AREA,
+            &[SCREEN, change.cast_unsigned()],
+        )
+        .expect_err("not all of it");
+        assert_eq!(common::error_number(session, refused), 0x1C1);
+        screen_area(session).1
+    };
+    let least = 80 * 1024;
+    assert_eq!(ask(&mut session, i32::MIN), least, "mode 12's screen");
+    let most = session.kernel.os().layout().screen.most();
+    assert_eq!(ask(&mut session, i32::MAX), most, "a screen's place");
+    // A page at a time, as an area moves.
+    let moved = call(&mut session, CHANGE_DYNAMIC_AREA, &[SCREEN, u32::MAX]);
+    assert_eq!(moved.expect("moved").r[1], 4096);
+    assert_eq!(screen_area(&mut session).1, most - 4096);
 }
 
 /// A desktop larger than the guest's memory holds is refused, and the

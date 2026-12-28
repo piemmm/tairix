@@ -58,7 +58,9 @@ Teletext as RISC OS 5.30 answers for it: sixteen colours at 640 by 500. Mode
 ## Palettes
 
 `palette::DEFAULT_2` and `palette::DEFAULT_4` are the physical colours the two-
-and four-colour modes' logical colours start as. `palette::default_256` is a
+and four-colour modes' logical colours start as. `palette::WIMP` is the RISC OS
+desktop's sixteen colours, and `palette::WIMP_2` and `palette::WIMP_4` which of
+them a sprite of two or four colours with no palette is shown in. `palette::default_256` is a
 256-colour mode's default palette: four bits of each channel, widened to
 eight, the low two shared. `palette::grouped` is the colour a 256-colour pixel
 shows when the entry its low four bits select is a given base: the pixel's

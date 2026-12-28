@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use tairix_abi::display_ipc::DisplayStats;
+use tairix_abi::driver::clock::ClockRate;
+use tairix_abi::gpu::GpuDeviceStats;
 use tairix_abi::raid::{ArrayHealth, RaidLevel};
 use tairix_abi::raid_admin::{
     RaidArrayRecord, RaidMemberDisposition, RaidMemberRecord, RAID_SLOT_NONE,
@@ -405,13 +407,14 @@ fn run_memory(transport: &dyn Transport, out: &dyn Output) -> Result<(), Sysinfo
 fn run_hardware(transport: &dyn Transport, out: &dyn Output) -> Result<(), SysinfoError> {
     let nodes = fetch_tree(transport).map_err(SysinfoError::from)?;
     emit(out, &format!("hardware tree: {} nodes", nodes.len()))?;
-    run_graphics_devices(transport, out)
+    run_graphics_devices(transport, out)?;
+    run_gpu_stats(transport, out)
 }
 
 /// Fetch and render the per-graphics-device statistics the display service
 /// measured, one aligned row per device: the mode it scans out, the share of
-/// its window it was busy, the memory it owns, and what its compositor can
-/// composite.
+/// its window it was busy, the clock its compositor runs at, the memory it
+/// owns, and what that compositor can composite.
 ///
 /// Rendered under `hardware` because it details a node that inventory already
 /// names, and is read under the same `CAP_SYSINFO_HW` authority. A device with
@@ -424,6 +427,7 @@ fn run_graphics_devices(transport: &dyn Transport, out: &dyn Output) -> Result<(
             "graphics device",
             "scan-out",
             "busy%",
+            "clock",
             "vram-used",
             "vram",
             "layers",
@@ -431,7 +435,7 @@ fn run_graphics_devices(transport: &dyn Transport, out: &dyn Output) -> Result<(
     )?;
     walk_records(
         transport,
-        SysinfoQueryId::GPU_DEVICE_STATS,
+        SysinfoQueryId::DISPLAY_DEVICE_STATS,
         DisplayStats::WIRE_LEN,
         DEVICE_PAGE,
         DisplayStats::from_bytes,
@@ -443,18 +447,27 @@ fn run_graphics_devices(transport: &dyn Transport, out: &dyn Output) -> Result<(
     .map_err(SysinfoError::from)
 }
 
-/// One graphics device's row.
-///
-/// The busy share is a whole percent of the window the two counters
-/// partition; a device whose window has not advanced has no share to state
-/// rather than a nought that would read as an idle device.
-fn graphics_row(stats: &DisplayStats) -> String {
-    let window = stats.busy_ns.saturating_add(stats.idle_ns);
-    let busy = stats
-        .busy_ns
+/// The share of the time `busy_ns` and `idle_ns` partition that was busy, in
+/// whole percent: none to state where none has passed, rather than a nought
+/// that would read as an idle device.
+fn busy_cell(busy_ns: u64, idle_ns: u64) -> String {
+    busy_ns
         .saturating_mul(100)
-        .checked_div(window)
-        .map_or_else(|| String::from("-"), |share| format!("{share}%"));
+        .checked_div(busy_ns.saturating_add(idle_ns))
+        .map_or_else(|| String::from("-"), |share| format!("{share}%"))
+}
+
+/// A clock's rate against the most it runs at, in MHz.
+fn clock_cell(clock: Option<ClockRate>) -> String {
+    const MHZ: u64 = 1_000_000;
+    clock.map_or_else(
+        || String::from("-"),
+        |clock| format!("{}/{}MHz", clock.hz / MHZ, clock.max_hz / MHZ),
+    )
+}
+
+/// One graphics device's row.
+fn graphics_row(stats: &DisplayStats) -> String {
     let (used, total) = if stats.device.mem_total_bytes == 0 {
         (String::from("-"), String::from("none"))
     } else {
@@ -481,7 +494,8 @@ fn graphics_row(stats: &DisplayStats) -> String {
     graphics_line(
         &format!("seat {}", stats.seat_id),
         &scanout,
-        &busy,
+        &busy_cell(stats.busy_ns, stats.idle_ns),
+        &clock_cell(stats.clock),
         &used,
         &total,
         &layers,
@@ -494,11 +508,74 @@ fn graphics_line(
     device: &str,
     scanout: &str,
     busy: &str,
+    clock: &str,
     used: &str,
     total: &str,
     layers: &str,
 ) -> String {
-    format!("{device:<16}  {scanout:<20}  {busy:>5}  {used:>10}  {total:>9}  {layers:>6}")
+    format!(
+        "{device:<16}  {scanout:<20}  {busy:>5}  {clock:>10}  {used:>10}  {total:>9}  {layers:>6}"
+    )
+}
+
+/// Fetch and render what each served GPU's driver tells of it, one aligned
+/// row per GPU: the share of its time work was on it, the clocks it and its
+/// way to memory run at, the memory its clients hold, and the contexts they
+/// hold it in. A machine with none prints no heading.
+fn run_gpu_stats(transport: &dyn Transport, out: &dyn Output) -> Result<(), SysinfoError> {
+    let mut headed = false;
+    walk_records(
+        transport,
+        SysinfoQueryId::GPU_DEVICE_STATS,
+        GpuDeviceStats::WIRE_LEN,
+        DEVICE_PAGE,
+        GpuDeviceStats::from_le_bytes,
+        |stats| {
+            if !headed {
+                headed = true;
+                out.write_line(&gpu_line(
+                    "gpu",
+                    "busy%",
+                    "clock",
+                    "mem-clock",
+                    "mem-used",
+                    "mem",
+                    "contexts",
+                ))?;
+            }
+            out.write_line(&gpu_row(stats)).map(|()| WalkStep::Continue)
+        },
+    )
+    .map_err(SysinfoError::from)
+}
+
+/// One GPU's row.
+fn gpu_row(stats: &GpuDeviceStats) -> String {
+    let usage = &stats.usage;
+    gpu_line(
+        &format!("node {}", stats.node),
+        &busy_cell(usage.busy_ns, usage.idle_ns),
+        &clock_cell(usage.clock),
+        &clock_cell(usage.memory_clock),
+        &format!("{}", usage.mem_used_bytes),
+        &format!("{}", usage.mem_total_bytes),
+        &format!("{}", usage.contexts),
+    )
+}
+
+/// One line of the GPU table, its heading included.
+fn gpu_line(
+    device: &str,
+    busy: &str,
+    clock: &str,
+    memory_clock: &str,
+    used: &str,
+    total: &str,
+    contexts: &str,
+) -> String {
+    format!(
+        "{device:<16}  {busy:>5}  {clock:>10}  {memory_clock:>10}  {used:>10}  {total:>10}  {contexts:>8}"
+    )
 }
 
 /// Fetch and render the machine identity.
@@ -1311,7 +1388,9 @@ mod tests {
     use tairix_abi::blkio::{BlkDeviceClass, BlkHealthCounters, BlkIoCounters, BlkQueueCounters};
     use tairix_abi::cpufeatures::{CpuFeature, CpuFeatureSet};
     use tairix_abi::display_ipc::DisplayStats;
+    use tairix_abi::driver::clock::ClockRate;
     use tairix_abi::driver::display::{AccelCaps, DisplayDeviceReport, DisplayFormat, DisplayMode};
+    use tairix_abi::gpu::{GpuDeviceStats, GpuUsage};
     use tairix_abi::hwtree::{HwDeviceClass, HwNode, HwTreeHeader, HW_NODE_ROOT};
     use tairix_abi::raid::{ArrayHealth, RaidLevel};
     use tairix_abi::raid_admin::{
@@ -1462,6 +1541,10 @@ mod tests {
                     stride_bytes: 7680,
                     format: DisplayFormat::Bgra8888,
                 }),
+                clock: Some(ClockRate {
+                    hz: 200_000_000,
+                    max_hz: 500_000_000,
+                }),
             },
             DisplayStats {
                 seat_id: 0,
@@ -1475,6 +1558,7 @@ mod tests {
                     stride_bytes: 3200,
                     format: DisplayFormat::Rgba8888,
                 }),
+                clock: None,
             },
         ]
     }
@@ -1583,6 +1667,7 @@ mod tests {
         ramzip: RamzipStats,
         cpu_loads: Vec<CpuLoadRecord>,
         frames: Vec<DesktopFrameRecord>,
+        gpus: Vec<GpuDeviceStats>,
         deny: Option<SysinfoQueryId>,
         malformed_process_list: bool,
         short_scalar: bool,
@@ -1679,6 +1764,7 @@ mod tests {
                         peak_blended_px: 500_000,
                     },
                 }],
+                gpus: Vec::new(),
                 deny: None,
                 malformed_process_list: false,
                 short_scalar: false,
@@ -1862,10 +1948,12 @@ mod tests {
                     )],
                     |record| record.to_le_bytes().to_vec(),
                 )
-            } else if header.query == SysinfoQueryId::GPU_DEVICE_STATS {
+            } else if header.query == SysinfoQueryId::DISPLAY_DEVICE_STATS {
                 page(payload, &fixture_graphics_devices(), |record| {
                     record.to_le_bytes().to_vec()
                 })
+            } else if header.query == SysinfoQueryId::GPU_DEVICE_STATS {
+                page(payload, &self.gpus, |record| record.to_le_bytes().to_vec())
             } else if header.query == SysinfoQueryId::GPU_DEVICES {
                 page(payload, &[fixture_gpu()], |record| {
                     record.to_le_bytes().to_vec()
@@ -2576,18 +2664,79 @@ mod tests {
         let lines = out.lines();
         assert_eq!(lines[0], "hardware tree: 2 nodes");
         assert!(lines[1].starts_with("graphics device"));
-        // The accelerated device: a quarter of its window busy, its own
-        // memory, and the layers its compositor can source.
+        // The accelerated device: a quarter of its window busy, its clock
+        // below its most, its own memory, and the layers its compositor can
+        // source.
         assert!(lines[2].contains("1920x1080"));
         assert!(lines[2].contains("BGRA8888"));
-        assert!(lines[2].contains("25%"));
+        assert!(lines[2].contains("  25%  200/500MHz  "), "{}", lines[2]);
         assert!(lines[2].contains("268435456"));
         assert!(lines[2].ends_with('4'));
-        // The framebuffer: no window measured yet, no memory of its own, and
-        // no hardware compositor — each stated rather than shown as a nought.
+        // The framebuffer: no window measured yet, no clock or memory of its
+        // own, and no hardware compositor — each stated rather than shown as
+        // a nought.
         assert!(lines[3].contains("none"));
         assert!(lines[3].ends_with("software"));
-        assert_eq!(lines.len(), 4);
+        assert!(!lines[3].contains("MHz"), "{}", lines[3]);
+        assert_eq!(lines.len(), 4, "and no GPU, so no heading for one");
+    }
+
+    #[test]
+    fn hardware_tells_what_each_gpu_does_under_the_graphics_devices() {
+        let mut fixture = Fixture::new(Vec::new());
+        fixture
+            .hardware
+            .extend_from_slice(&HwTreeHeader::new(3, 0).to_le_bytes());
+        let at = |hz| {
+            Some(ClockRate {
+                hz,
+                max_hz: 500_000_000,
+            })
+        };
+        fixture.gpus = alloc::vec![
+            GpuDeviceStats {
+                node: 71,
+                usage: GpuUsage {
+                    busy_ns: 600_000_000,
+                    idle_ns: 400_000_000,
+                    clock: at(500_000_000),
+                    memory_clock: at(200_000_000),
+                    mem_used_bytes: 33_554_432,
+                    mem_total_bytes: 1_073_741_824,
+                    contexts: 2,
+                },
+            },
+            GpuDeviceStats {
+                node: 72,
+                usage: GpuUsage::default(),
+            },
+        ];
+        let out = Recorder::new();
+        assert_eq!(run(Command::Hardware, &fixture, &out), Ok(()));
+        let lines = out.lines();
+        let [.., heading, busy, unread] = &lines[..] else {
+            panic!("a heading and two rows: {lines:?}");
+        };
+        assert!(heading.starts_with("gpu ") && heading.ends_with("contexts"));
+        assert_eq!(
+            busy.split_whitespace().collect::<Vec<_>>(),
+            [
+                "node",
+                "71",
+                "60%",
+                "500/500MHz",
+                "200/500MHz",
+                "33554432",
+                "1073741824",
+                "2"
+            ]
+        );
+        assert_eq!(
+            unread.split_whitespace().collect::<Vec<_>>(),
+            ["node", "72", "-", "-", "-", "0", "0", "0"],
+            "what it does not know is not a nought"
+        );
+        assert_eq!([busy, unread].map(String::len), [heading.len(); 2]);
     }
 
     #[test]

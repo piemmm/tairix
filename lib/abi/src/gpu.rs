@@ -22,12 +22,21 @@
 //! restricted-sender on [`CapabilityId::GPU`](crate::CapabilityId::GPU), and
 //! published as a child node carrying [`GPU_NODE_COMPATIBLE`].
 
+use crate::driver::clock::ClockRate;
 use crate::hwtree::NodeEndpointBlock;
 use crate::le::{put_i32, put_u16, put_u32, put_u64, read_i32, read_u16, read_u32, read_u64};
+use crate::reply::STATUS_REPLY_LEN;
 use crate::Errno;
 
 /// The per-node endpoint block a GPU's driver binds its device channel in.
 pub const GPU_CHANNEL_ENDPOINTS: NodeEndpointBlock = NodeEndpointBlock::tagged(*b"GP");
+
+/// Reserved base of the statistics endpoints: an id for each hardware-tree
+/// node, bound by the driver loaded for it to tell a holder of
+/// [`CAP_SYSINFO_HW`](crate::CapabilityId::SYSINFO_HW) of its GPU
+/// ([`GpuUsage`]). Apart from the channel, so that reading a GPU's statistics
+/// takes no authority to do work on it.
+pub const GPU_STATS_ENDPOINTS: NodeEndpointBlock = NodeEndpointBlock::tagged(*b"GS");
 
 /// The match key of the node a GPU's driver publishes its channel under.
 pub const GPU_NODE_COMPATIBLE: &[u8] = b"tairix,gpu";
@@ -599,6 +608,158 @@ impl GpuDeviceDescriptor {
         Ok(Self {
             endpoint: read_u64(bytes, 0),
             node: read_u32(bytes, 8),
+        })
+    }
+}
+
+/// What a GPU has done and what it is doing it at, as its driver tells it on
+/// [`GPU_STATS_ENDPOINTS`].
+///
+/// `busy_ns` and `idle_ns` partition the time since the GPU was first served,
+/// the busy/idle vocabulary every other device's reading uses: cumulative and
+/// never reset, so a reader takes a two-sample delta over its own interval.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct GpuUsage {
+    /// Cumulative nanoseconds work was on it.
+    pub busy_ns: u64,
+    /// Cumulative nanoseconds none was.
+    pub idle_ns: u64,
+    /// The clock it runs at, where its driver knows it.
+    pub clock: Option<ClockRate>,
+    /// The clock its way to memory runs at, where that is another its driver
+    /// knows.
+    pub memory_clock: Option<ClockRate>,
+    /// Bytes of its memory its clients hold.
+    pub mem_used_bytes: u64,
+    /// The most they may hold between them.
+    pub mem_total_bytes: u64,
+    /// Contexts live on it.
+    pub contexts: u32,
+}
+
+impl GpuUsage {
+    /// Its bytes on the wire: busy (8), idle (8), clock and memory clock
+    /// ([`ClockRate::WIRE_LEN`] each), memory used (8) and in all (8), contexts
+    /// (4), reserved (4).
+    pub const WIRE_LEN: usize = 72;
+
+    const CLOCK_AT: usize = 16;
+    const MEMORY_CLOCK_AT: usize = Self::CLOCK_AT + ClockRate::WIRE_LEN;
+    const MEM_USED_AT: usize = Self::MEMORY_CLOCK_AT + ClockRate::WIRE_LEN;
+
+    /// Its wire bytes.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0; Self::WIRE_LEN];
+        put_u64(&mut out, 0, self.busy_ns);
+        put_u64(&mut out, 8, self.idle_ns);
+        ClockRate::put(self.clock, &mut out, Self::CLOCK_AT);
+        ClockRate::put(self.memory_clock, &mut out, Self::MEMORY_CLOCK_AT);
+        put_u64(&mut out, Self::MEM_USED_AT, self.mem_used_bytes);
+        put_u64(&mut out, Self::MEM_USED_AT + 8, self.mem_total_bytes);
+        put_u32(&mut out, Self::MEM_USED_AT + 16, self.contexts);
+        out
+    }
+
+    /// One read from its wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BufferTooSmall`] for bytes short of a record,
+    /// [`Errno::BadMagic`] for a reserved field set or a clock above the most
+    /// it runs at, and [`Errno::LengthOutOfRange`] for more memory held than
+    /// there is.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, Errno> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(Errno::BufferTooSmall);
+        }
+        if read_u32(bytes, Self::MEM_USED_AT + 20) != 0 {
+            return Err(Errno::BadMagic);
+        }
+        let mem_used_bytes = read_u64(bytes, Self::MEM_USED_AT);
+        let mem_total_bytes = read_u64(bytes, Self::MEM_USED_AT + 8);
+        if mem_used_bytes > mem_total_bytes {
+            return Err(Errno::LengthOutOfRange);
+        }
+        Ok(Self {
+            busy_ns: read_u64(bytes, 0),
+            idle_ns: read_u64(bytes, 8),
+            clock: ClockRate::read(bytes, Self::CLOCK_AT)?,
+            memory_clock: ClockRate::read(bytes, Self::MEMORY_CLOCK_AT)?,
+            mem_used_bytes,
+            mem_total_bytes,
+            contexts: read_u32(bytes, Self::MEM_USED_AT + 16),
+        })
+    }
+}
+
+/// The one request [`GPU_STATS_ENDPOINTS`] takes: the GPU's [`GpuUsage`].
+pub const GPU_STATS_REQUEST: [u8; 8] = *b"GPSTAT1\0";
+
+/// The reply's bytes: the status word, then the [`GpuUsage`].
+pub const GPU_STATS_REPLY_LEN: usize = STATUS_REPLY_LEN + GpuUsage::WIRE_LEN;
+
+/// The reply to [`GPU_STATS_REQUEST`]: the GPU's usage, or why none is told.
+#[must_use]
+pub fn encode_stats_reply(usage: Result<GpuUsage, Errno>) -> [u8; GPU_STATS_REPLY_LEN] {
+    let mut out = [0; GPU_STATS_REPLY_LEN];
+    match usage {
+        Ok(usage) => out[STATUS_REPLY_LEN..].copy_from_slice(&usage.to_le_bytes()),
+        Err(errno) => crate::reply::put_refusal(&mut out, errno),
+    }
+    out
+}
+
+/// Read a reply to [`GPU_STATS_REQUEST`].
+///
+/// # Errors
+///
+/// The refusal it carries, [`Errno::BufferTooSmall`] for a short one, or
+/// whatever [`GpuUsage::from_le_bytes`] refuses.
+pub fn decode_stats_reply(bytes: &[u8]) -> Result<GpuUsage, Errno> {
+    GpuUsage::from_le_bytes(crate::reply::take_payload(bytes, GPU_STATS_REPLY_LEN)?)
+}
+
+/// One served GPU's statistics, as the System Information API lists them: the
+/// device [`GpuDeviceDescriptor`] names, and what its driver tells of it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GpuDeviceStats {
+    /// The node of the device.
+    pub node: u32,
+    /// What its driver tells.
+    pub usage: GpuUsage,
+}
+
+impl GpuDeviceStats {
+    /// Its bytes on the wire: the node (4), reserved (4), the usage.
+    pub const WIRE_LEN: usize = 8 + GpuUsage::WIRE_LEN;
+
+    /// Its wire bytes.
+    #[must_use]
+    pub fn to_le_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0; Self::WIRE_LEN];
+        put_u32(&mut out, 0, self.node);
+        out[8..].copy_from_slice(&self.usage.to_le_bytes());
+        out
+    }
+
+    /// One read from its wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BufferTooSmall`] for bytes short of a record,
+    /// [`Errno::BadMagic`] for a reserved field set, or whatever
+    /// [`GpuUsage::from_le_bytes`] refuses.
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, Errno> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(Errno::BufferTooSmall);
+        }
+        if read_u32(bytes, 4) != 0 {
+            return Err(Errno::BadMagic);
+        }
+        Ok(Self {
+            node: read_u32(bytes, 0),
+            usage: GpuUsage::from_le_bytes(&bytes[8..])?,
         })
     }
 }

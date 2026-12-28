@@ -73,9 +73,11 @@ fn each_dialect_reads_its_own_integers_as_recorded() {
 
 #[test]
 fn text_with_no_number_reads_as_zero() {
-    for text in ["", "-", "- 5", "+-5", "&FF", "%101", "E5", "."] {
+    for text in ["", "-", "- 5", "+-5", "&FF", "%101", "E5"] {
         assert_eq!(read(text), (false, alloc::vec![], 0, 0), "{text:?}");
     }
+    assert_eq!(read(".5").1, [5]);
+    assert_eq!(read("..5"), (false, alloc::vec![], 0, 1), "a lone point");
 }
 
 #[test]

@@ -82,7 +82,7 @@ pub use appbar::{
     DESKTOP_ROLE_SWITCH, QUIT_LABEL, QUIT_ROW,
 };
 pub use client::{
-    pinch_input_events, pointer_input_events, pointer_point, present_damage, present_damage_list,
+    pinch_input_events, pointer_input_events, pointer_point, present_damage_list,
     scroll_input_events, Answer, DeclaredTip, Dropped, EventDrain, EventError, EventSource,
     OfferedMedia, OfferedPath, Owed, Parked, PayloadRegion, Picked, PostedRequest, PresentState,
     Refused, Repaint, Target, WindowClient, WindowEvents, WindowTransport, EVENT_MAILBOX_CAPACITY,

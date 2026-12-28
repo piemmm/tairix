@@ -41,6 +41,11 @@ const NO_CHUNK: Error = Error {
     number: 0x1D2,
     token: "NoFreeChunk",
 };
+/// `OS_Memory` 7 and 8's kinds of memory, and the bit of one a page not
+/// available for allocation has.
+const DRAM: u32 = 1;
+const VRAM: u32 = 2;
+const NOT_AVAILABLE: u32 = 8;
 /// `OS_Memory` 12's flag: R4 to R7 bound the physical addresses.
 const RANGE_GIVEN: u32 = 1 << 1;
 /// "No access privilege matches".
@@ -849,9 +854,11 @@ impl Os<'_> {
             }
             7 => self.memory_arrangement(regs),
             8 => {
+                let video = self.memory.video_pages();
                 let pages = match flags & 0xF {
-                    1 => self.memory.ceiling_pages(),
-                    2..=5 => 0,
+                    DRAM => self.memory.ceiling_pages() - video,
+                    VRAM => video,
+                    3..=5 => 0,
                     _ => return Err(self.error(BAD_PARAMETERS)),
                 };
                 if flags >> 4 != 0 {
@@ -1046,20 +1053,24 @@ impl Os<'_> {
     }
 
     /// `OS_Memory` 7: a nibble per physical page — DRAM, or DRAM not
-    /// available where a page is claimed exclusively.
+    /// available where a page is claimed exclusively, or the screen's video
+    /// memory, which never is.
     fn memory_arrangement(&mut self, regs: &mut Regs) -> Result<(), Fail> {
         let pages = self.memory.ceiling_pages();
+        let video = self.memory.video_pages() > 0;
         for pair in 0..pages.div_ceil(2) {
             let mut byte = 0;
             for half in 0..2 {
                 let page = pair * 2 + half;
                 if page < pages {
-                    let nibble = if self.memory.page_unavailable(page) {
-                        9
+                    let nibble = if video && self.memory.page_shows(page) {
+                        VRAM | NOT_AVAILABLE
+                    } else if self.memory.page_unavailable(page) {
+                        DRAM | NOT_AVAILABLE
                     } else {
-                        1
+                        DRAM
                     };
-                    byte |= nibble << (4 * half);
+                    byte |= nibble.to_le_bytes()[0] << (4 * half);
                 }
             }
             self.write_byte(regs.r[1].wrapping_add(pair), byte)?;

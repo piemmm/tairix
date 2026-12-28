@@ -10,7 +10,7 @@
 //! frame start. A mode set goes up and comes down in the order the encoder
 //! holds its phases to, interleaved with the valve's and the channel's steps.
 
-use tairix_abi::driver::clock;
+use tairix_abi::driver::clock::{self, ClockRate, ClockState};
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, AcceleratedDisplay, AllocatedBuffer, BufferId, CursorCaps, DamageRect,
     Display, DisplayFormat, DisplayMode, DisplayPower, HardwareCursor, Presented, RefreshRate,
@@ -1440,6 +1440,10 @@ where
     fn engine_busy_ns(&mut self) -> Option<u64> {
         self.account_load();
         Some(self.occupancy.busy_ns)
+    }
+
+    fn engine_clock(&mut self) -> Option<ClockRate> {
+        self.clock.describe().ok().map(ClockState::rate)
     }
 
     fn abandon_queued(&mut self) {

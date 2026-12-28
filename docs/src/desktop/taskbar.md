@@ -89,7 +89,8 @@ From the leading end to the trailing end:
   the producer's attested process instance and bounded — at most
   `NOTIFICATIONS_MAX` in all and `SOURCE_NOTIFICATIONS_MAX` from one source,
   a raise past either refused — and the session holds them to the user's
-  notification policy ([session](session.md#the-notification-intake)).
+  notification policy ([session](session.md#the-notification-intake)). They
+  leave by themselves (see *How a notification leaves*).
 - **Clock** — immediately before the account capsule. A `Clock` model holds
   two lines the caller has already written, the time and the date
   (`ClockLines`), and the heading its menu states; reading an instant in a
@@ -326,8 +327,9 @@ and a change touching several surfaces latches each:
 - a highlight moving inside the open hover window picker → `picker`;
 - opening or closing the launcher → `library`, and the Library button's own
   rectangle on `bar` (it reads as held open while the launcher shows);
-- raising or dismissing a notification → `notifications`; the bar draws no
-  notification, only the status signals;
+- a notification raised or withdrawn, and each frame of a card moving into its
+  place or out of it → `notifications`; the bar draws no notification, only
+  the status signals;
 - a status signal changing → its own slot on `bar`, and the whole `bar` when a
   signal appears or goes, since the bar lays a slot for each;
 - the clock turning → its own rectangle on `bar`: it keeps room for its widest
@@ -524,6 +526,34 @@ answers nothing — `tairix_icon::NoArtwork`, a machine with no
 still renders every element, so a headless-graphics or freshly-installed
 system stays fully usable rather than showing blank slots (`AGENTS.md` §10,
 §2.9).
+
+## How a notification leaves
+
+A notification is there to be read, so it stays as long as reading it takes:
+four seconds to be noticed, and 60 ms for each character it shows. A critical
+one stays until it is dismissed. An update under its key is read from the
+start again.
+
+Only what can be read is counted. A card is read while it is one of the four
+in the popover; the ones behind wait their turn. Nothing is read while the
+desktop is not on screen — locked, under a screensaver, or behind another
+user's session (`Taskbar::set_notifications_seen`) — and the pointer resting
+on the popover holds every card until it leaves.
+
+One read long enough, or dismissed by a press, slides out toward the nearer
+side of the screen as it fades, and the others then close up; one raised
+beside others has them make room and slides in the same way back. Each takes
+`NoticePass`. The popover itself rises with the first and sinks away with the
+last, as the launcher does (`surfacing`), and catches no pointer on its way
+out. A producer's clear, a policy that no longer admits it and a producer
+reaped withdraw a notification at once: what it said no longer holds.
+
+The bar reads no clock. The session steps it (`Taskbar::advance_notifications`)
+and asks when the next step is due (`notifications_next_step_in`): the next
+frame while something moves, the moment the first of the cards has been read
+while nothing does, and never while nothing is being read, so a notification
+costs one wake to have it leave. `notifications_tests` drives the bar exactly
+so.
 
 ## Notification icons
 
@@ -1325,7 +1355,7 @@ pin the per-surface attribution itself: a hover that changes only a bar button
 latches `bar` alone, a highlight moving inside the open menu latches `menu`
 alone, a pointer move that changes no hover state latches nothing at all,
 opening and closing the popup latches `library` and `bar`, raising and
-dismissing a notification latches `notifications` and `bar`, typing in the
+withdrawing a notification latches `notifications` alone, typing in the
 popup's filter latches `library` and not `menu`, a theme swap and a
 `set_config` edge move each latch every surface, and draining clears the
 latch. Further tests pin the borrow rule: each `&mut` sub-model accessor

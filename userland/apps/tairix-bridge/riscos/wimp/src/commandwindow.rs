@@ -16,6 +16,8 @@ use tairix_riscos_kernel::output::CommandColours;
 use tairix_riscos_kernel::swi::{wimp, X};
 use tairix_riscos_kernel::Epilogue;
 
+use crate::mode::{TEXT_AT_GRAPHICS, WHOLE_SCREEN};
+
 /// `Wimp_CommandWindow`'s R0: a close without the prompt, a close, a mark,
 /// and past those a title's address.
 const QUIETLY: u32 = u32::MAX;
@@ -28,9 +30,6 @@ const NEW_LINE: &[u8] = b"\n\r";
 /// The Wimp colours a command window's text is written in, on a background
 /// of the second: black on white.
 const COLOURS: [u32; 2] = [7, 0];
-/// `VDU 26`: both windows the whole screen.
-const WHOLE_SCREEN: &[u8] = &[26];
-
 /// A context's command window, held for the context once it first has one.
 struct CommandWindow {
     open: bool,
@@ -106,8 +105,8 @@ pub(crate) fn forget(os: &mut Os<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The current context's windows the whole screen, as a task's first poll
-/// leaves them.
+/// The current context's windows the whole screen and its text at the
+/// graphics cursor, as a task's first poll leaves them.
 pub(crate) fn whole_screen(os: &mut Os<'_>) -> Result<(), Fail> {
     os.write_text(WHOLE_SCREEN)
 }
@@ -173,7 +172,8 @@ fn close(os: &mut Os<'_>) -> Result<(), Fail> {
     if !shut(os)? {
         return Ok(());
     }
-    os.give_command_window(None)
+    os.give_command_window(None)?;
+    os.write_text(TEXT_AT_GRAPHICS)
 }
 
 /// A used window's prompt printed once, then any key or click waited for,

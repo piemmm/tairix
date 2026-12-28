@@ -30,7 +30,7 @@ pub enum Command {
 }
 
 /// What a screen's menu shows of it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Shown {
     /// The window is full screen.
     pub fullscreen: bool,
@@ -48,6 +48,9 @@ const SMOOTH: u16 = 3;
 const PAUSE: u16 = 4;
 const RESET: u16 = 5;
 const DEBUGGER: u16 = 6;
+
+/// The row that opens the session's debugger.
+pub const DEBUGGER_LABEL: &str = "Debugger";
 
 /// The menu of a screen shown as `shown` says.
 ///
@@ -94,7 +97,7 @@ pub fn menu(shown: &Shown) -> Result<AppMenu, Errno> {
     menu.push(AppMenuRow::Separator)?;
     menu.push(item(
         DEBUGGER,
-        "Debugger",
+        DEBUGGER_LABEL,
         AppMenuSymbol::ViewCode,
         (marked(shown.debugging, AppMenuMark::Check), Acts::Elsewhere),
     )?)?;
@@ -170,7 +173,9 @@ impl Bar {
         at.1 < Self::height(scale, theme)
     }
 
-    fn button_rect(&self, width: u32, scale: Scale, theme: &Theme) -> Rect {
+    /// Where its button is on a bar `width` across.
+    #[must_use]
+    pub fn button_rect(&self, width: u32, scale: Scale, theme: &Theme) -> Rect {
         let gap = scale.scale_length(theme.metrics().control_gap);
         let wide = self.button.measured_width(scale, theme);
         let x = width.saturating_sub(wide + gap);

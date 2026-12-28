@@ -8729,11 +8729,12 @@ static TESTS: &[QemuTest] = &[
     },
     // `plans/RISCOS-EMULATOR.md` RO55: an Obey file written at a terminal and
     // run through TAIRiX Bridge as the desktop hands a document over, then its
-    // machine chosen from the bridge's icon-bar menu. PASS needs an
-    // `APP_LOADED` naming the bundle, the desktop's record of the program's
-    // screen on screen, and then of the machine's status window, asked for; a
-    // status window nobody asked for, a refused screen or a session ending
-    // first fails it.
+    // debugger opened from its screen's menu and its machine chosen from the
+    // bridge's icon-bar menu. PASS needs an `APP_LOADED` naming the bundle, the
+    // desktop's record of the program's screen on screen, of the debugger's
+    // window, and then of the machine's status window, asked for; a status
+    // window nobody asked for, a refused screen or a session ending first
+    // fails it.
     QemuTest {
         package: "tairix-test-riscos-qemu-aarch64",
         binary: "tairix-test-riscos-qemu-aarch64",
@@ -8768,8 +8769,9 @@ static TESTS: &[QemuTest] = &[
     // `plans/RISCOS-EMULATOR.md` RO55: a program that drives an Archimedes's
     // chips, written and run as the Obey file above. It stops outside machine
     // mode and is moved there unasked: PASS needs its stop, its screen on the
-    // desktop after it, and the desktop's having taken the notice of it; a
-    // machine's window opening or a session ending fails it.
+    // desktop after it, and the desktop's notice of it taken, read and gone
+    // from the screen by itself; a machine's window opening or a session
+    // ending fails it.
     QemuTest {
         package: "tairix-test-riscos-qemu-aarch64",
         binary: "tairix-test-riscos-machine-qemu-aarch64",
@@ -17670,14 +17672,14 @@ fn openmicro_card_row(
     Ok((press, rect_centre(row, "card menu row")?))
 }
 
-/// The desktop the Open Micro vertical's windows are sized on.
-fn openmicro_desktop() -> Result<tairix_window::Desktop, String> {
+/// The desktop the emulators' verticals size their windows on.
+fn emulator_desktop() -> Result<tairix_window::Desktop, String> {
     use tairix_abi::desktop::{Appearance, DesktopInfo};
 
     let (width, height) = ramfb_screen();
     DesktopInfo::new(width, height, 100, Appearance::default())
         .and_then(tairix_window::Desktop::new)
-        .map_err(|err| format!("OpenMicro script: desktop: {err:?}"))
+        .map_err(|err| format!("emulator script: desktop: {err:?}"))
 }
 
 /// The window of the machine the Open Micro vertical starts, as the session
@@ -17687,7 +17689,7 @@ fn openmicro_machine_window(
     theme: &tairix_theme::Theme,
 ) -> Result<tairix_controls::FrameLayout, String> {
     let (width, picture) = tairix_openmicro::front::OPEN_PICTURE;
-    let (width, picture) = openmicro_desktop()?.window_size(width, picture);
+    let (width, picture) = emulator_desktop()?.window_size(width, picture);
     let strip = tairix_controls::StatusBand::new(theme, tairix_geometry::Scale::ONE).height();
     Ok(served_window_layout(
         OPENMICRO_MACHINE_SLOT,
@@ -17704,7 +17706,7 @@ fn openmicro_library_window(
     theme: &tairix_theme::Theme,
 ) -> Result<(tairix_controls::FrameLayout, (u32, u32)), String> {
     let look = tairix_machines::shelf::LibraryLook::titled("");
-    let client = openmicro_desktop()?.window_size(look.size.0, look.size.1);
+    let client = emulator_desktop()?.window_size(look.size.0, look.size.1);
     let window = served_window_layout(OPENMICRO_LIBRARY_SLOT, client.0, client.1, true, theme);
     Ok((window, client))
 }
@@ -17731,15 +17733,77 @@ fn riscos_machine_row() -> String {
     tasks.listed_as(tairix_abi::window_ipc::APP_MENU_LABEL_MAX)
 }
 
+/// The cascade slots of the RISC OS vertical's program's screen and of its
+/// debugger: the terminal has the first.
+const RISCOS_SCREEN_SLOT: u64 = 1;
+const RISCOS_DEBUGGER_SLOT: u64 = RISCOS_SCREEN_SLOT + 1;
+
+/// The *Screen* button of the window the RISC OS vertical's program shows its
+/// command window in, and the *Debugger* row of the menu it opens: both placed
+/// by the bridge's own code.
+fn riscos_debugger_row(
+    what: &str,
+) -> Result<(tairix_geometry::Point, tairix_geometry::Point), String> {
+    use tairix_riscos_app::bar::{menu, Bar, Shown, DEBUGGER_LABEL};
+    use tairix_riscos_app::begin::desktop_screen;
+    use tairix_riscos_app::screen::window_size;
+    use tairix_riscos_vdu::desktop::command_window;
+
+    let theme = booted_theme();
+    let work = served_work_area(&theme);
+    let screen = desktop_screen((work.width, work.height), RECONSTRUCTION_SCALE, &theme);
+    let shown = command_window(screen)
+        .ok_or_else(|| format!("{what}: the desktop is too small for a command window"))?;
+    let eigs = (screen.eig, screen.eig);
+    let (width, height) = window_size(shown, eigs, &emulator_desktop()?, &theme);
+    let client = served_window_layout(RISCOS_SCREEN_SLOT, width, height, true, &theme).client;
+    let button = Bar::default().button_rect(width, RECONSTRUCTION_SCALE, &theme);
+    let button = tairix_geometry::Rect::new(
+        client.left() + button.left(),
+        client.top() + button.top(),
+        button.width,
+        button.height,
+    );
+    let rows = menu(&Shown::default())
+        .map_err(|err| format!("{what}: the screen's menu is invalid: {err:?}"))?;
+    let below = tairix_geometry::Rect::new(button.left(), button.bottom(), 0, 0);
+    let (_, row) = chain_plate_and_row(
+        tairix_controls::ChainModel::from_app_menu(rows.title(), &rows, None),
+        tairix_desktop_session::windows::window_menu_placement(below),
+        DEBUGGER_LABEL,
+        what,
+    )?;
+    Ok((
+        rect_centre(button, "Screen button")?,
+        rect_centre(row, "Debugger row")?,
+    ))
+}
+
+/// The title-bar button that puts the RISC OS vertical's debugger window
+/// behind every other: larger than its screen, it opens over the icon bar.
+fn riscos_debugger_back() -> Result<tairix_geometry::Point, String> {
+    let theme = booted_theme();
+    let ((width, height), _) = tairix_riscos_app::debugger::SIZES;
+    let (width, height) = emulator_desktop()?.window_size(width, height);
+    title_bar_control(
+        &window_frame(true),
+        &served_window_layout(RISCOS_DEBUGGER_SLOT, width, height, true, &theme),
+        tairix_controls::WindowControlKind::PutToBack,
+        &theme,
+    )
+}
+
 /// Open a terminal from the program library, where the typed line runs a
-/// program through TAIRiX Bridge; once its screen is on the desktop, choose
-/// its machine from the bridge's icon-bar menu, under *Machines*. The guest's
-/// witness judges both windows.
+/// program through TAIRiX Bridge; once its screen is on the desktop, open its
+/// session's debugger from the screen's own menu, put that behind the icon
+/// bar it covers, and open its machine's window from the bridge's icon-bar
+/// menu, under *Machines*. The guest's witness judges the three windows.
 fn riscos_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     use tairix_qemu::MouseButton;
     use tairix_riscos_app::slot::{declaration, MACHINES_LABEL};
 
     let what = "RISC OS script";
+    let (screen_button, debugger) = riscos_debugger_row(what)?;
     let BarLaunch {
         mut shell,
         mut router,
@@ -17775,12 +17839,21 @@ fn riscos_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
     pen.open_library_beside_manager(library_button)?;
     entry.click(&mut pen, LIBRARY_SHOWN_MARKER, 1);
     pen.aim(LIBRARY_SHOWN_MARKER, 1, corner_rest());
-    // The terminal's window is the first; the program's screen the second.
-    pen.click(WINDOW_SHOWN_MARKER, 2, MouseButton::Secondary, slot);
-    pen.aim(MENU_SHOWN_MARKER, 1, rect_centre(machines, "Machines row")?);
+    // The terminal's window is the first, the program's screen the second and
+    // its debugger the third.
+    pen.click(WINDOW_SHOWN_MARKER, 2, MouseButton::Primary, screen_button);
+    pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, debugger);
+    pen.click(
+        WINDOW_SHOWN_MARKER,
+        3,
+        MouseButton::Primary,
+        riscos_debugger_back()?,
+    );
+    pen.click(WINDOW_SHOWN_MARKER, 3, MouseButton::Secondary, slot);
+    pen.aim(MENU_SHOWN_MARKER, 2, rect_centre(machines, "Machines row")?);
     pen.click(
         MENU_SHOWN_MARKER,
-        1,
+        2,
         MouseButton::Primary,
         rect_centre(machine, "machine's row")?,
     );

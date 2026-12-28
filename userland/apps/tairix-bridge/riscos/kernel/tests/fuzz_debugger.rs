@@ -32,6 +32,7 @@ use std::rc::Rc;
 
 use tairix_fuzzseed::Prng;
 use tairix_riscos_arm::bus::{Watch, Watching};
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Ending, Entry, Host, Kernel, Pulse, Regs, Target};
@@ -211,8 +212,8 @@ struct Scripted {
 }
 
 impl Host for Scripted {
-    fn monotonic(&mut self) -> u64 {
-        self.clock.get()
+    fn monotonic(&mut self) -> Moment {
+        Moment::of_tick(self.clock.get())
     }
 
     fn real_time(&mut self) -> u64 {
@@ -236,9 +237,9 @@ impl Host for Scripted {
         Relayed::Failed
     }
 
-    fn wait(&mut self, until: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, until: Option<Moment>, _: Ending) -> Pulse {
         if let Some(until) = until {
-            self.clock.set(self.clock.get().max(until));
+            self.clock.set(self.clock.get().max(until.tick_from()));
         }
         Pulse::Stop
     }

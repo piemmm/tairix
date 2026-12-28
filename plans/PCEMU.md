@@ -373,7 +373,8 @@ of items is finished.
   rate by `lib/audio`'s
   resampler, whose ratio is steered by at most ±0.5 % to hold the
   front-end's ring at its target (`Resampler::retune` keeps the filter's
-  history across a step). The board renders every 10 ms with every source
+  history across a step), which each `Fill` tells with what the ring holds:
+  deeper once the front end has written late (`plans/SOUND.md` SND27). The board renders every 10 ms with every source
   caught up; a change past a second ahead of the last render is refused and
   counted, and the stream holds at most a second nothing drained.
 - The speaker is timer 2 through port `61h`'s data bit; a tone above the

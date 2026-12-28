@@ -436,6 +436,7 @@ fn common_motion() -> MotionTheme {
         360,  // pointer restore
         1500, // progress sweep
         220,  // drag gather
+        320,  // notice pass
     ])
 }
 

@@ -590,8 +590,31 @@ impl DeviceMeters {
             let share = frame.damaged_px.saturating_mul(1_000) / frame.screen_px.max(1);
             push_bounded(&mut track.damage_history, clamp_permille(share));
         }
-        let busy_ns = stats.map(|stats| stats.busy_ns);
-        track.gpu_busy_permille = match (busy_ns, earlier.gpu_busy_ns, elapsed_ns) {
+        Self::fold_busy(
+            &mut track,
+            earlier.gpu_busy_ns,
+            stats.map(|stats| stats.busy_ns),
+            elapsed_ns,
+        );
+        self.devices.insert(id, track);
+    }
+
+    /// Fold this sample's cumulative busy time of the GPU `id` in.
+    pub fn record_gpu(&mut self, id: DeviceId, busy_ns: u64, elapsed_ns: Option<u64>) {
+        let (earlier, mut track) = self.take(id);
+        Self::fold_busy(&mut track, earlier.gpu_busy_ns, Some(busy_ns), elapsed_ns);
+        self.devices.insert(id, track);
+    }
+
+    /// The share of the last interval `busy_ns` says the device was busy, by
+    /// the `earlier` sample's, and the history it extends.
+    fn fold_busy(
+        track: &mut DeviceTrack,
+        earlier: Option<u64>,
+        busy_ns: Option<u64>,
+        elapsed_ns: Option<u64>,
+    ) {
+        track.gpu_busy_permille = match (busy_ns, earlier, elapsed_ns) {
             (Some(now), Some(earlier), Some(interval)) => {
                 permille_of(now.saturating_sub(earlier), interval)
             }
@@ -604,7 +627,6 @@ impl DeviceMeters {
             push_bounded(&mut track.gpu_busy_history, permille);
         }
         track.gpu_busy_ns = busy_ns;
-        self.devices.insert(id, track);
     }
 
     /// The share of the last interval this graphics device was busy, absent
@@ -1256,12 +1278,18 @@ impl RollingMeters {
             DeviceId::Graphics,
             session.frame,
             sample
-                .gpu_stats
+                .display_stats
                 .as_ref()
                 .and_then(|records| records.first()),
             sample.elapsed_ns,
         );
         recorded.push(DeviceId::Graphics);
+        for stats in sample.gpu_stats.iter().flatten() {
+            let id = DeviceId::Gpu(stats.node);
+            self.devices
+                .record_gpu(id, stats.usage.busy_ns, sample.elapsed_ns);
+            recorded.push(id);
+        }
         self.devices.retain_recorded(&recorded);
     }
 }

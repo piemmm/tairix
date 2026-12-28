@@ -18,7 +18,7 @@ use crate::swi::os::exit::ABEX;
 use crate::swi::os::{EXIT_AND_DIE, MODULE, READ_DYNAMIC_AREA};
 use crate::swi::X;
 use crate::testkit::asm::{self, Condition};
-use crate::testkit::{with_application, Session, CODE, DATA};
+use crate::testkit::{with_application, Session, CODE, DATA, SLOT_BYTES};
 
 /// Where a test writes a module image before it is copied into the RMA.
 const IMAGE: u32 = APPLICATION + 0xA000;
@@ -1025,6 +1025,46 @@ fn an_unwind_while_a_kernel_area_grows_ends_its_creation() {
         caller,
     });
     assert!(matches!(created, Err(Fail::Unwind(_))));
+}
+
+/// A context's screen goes with it unannounced, so a module that would
+/// leave rather than hear of memory moving cannot keep the context from
+/// ending.
+#[test]
+fn no_module_can_keep_a_context_from_ending() {
+    for on_desktop in [false, true] {
+        let mut s = session();
+        let first = s.kernel.os().context();
+        s.kernel.os().launch_context().expect("launched");
+        s.application(Bits::Bit32, SLOT_BYTES);
+        let screen = crate::memory::Create {
+            number: Some(crate::memory::SCREEN),
+            size: 0x1_0000,
+            base: None,
+            flags: 0,
+            max: Some(0x2_0000),
+            handler: None,
+            workspace: None,
+            title: None,
+            pool: 0,
+            caller: Bits::Bit32,
+        };
+        let mut os = s.kernel.os();
+        if on_desktop {
+            os.hold_desktop_screen(0x1_0000, |os| os.create_kernel_area(&screen).map(drop))
+                .expect("held");
+        } else {
+            os.create_kernel_area(&screen).expect("made");
+        }
+        copy_in(&mut s, &exiter(0x4E)).expect("linked");
+        let mut os = s.kernel.os();
+        assert_eq!(os.end_context(first), Ok(()), "desktop: {on_desktop}");
+        assert_eq!(os.context(), first);
+        assert!(
+            os.memory.area_info(crate::memory::SCREEN).is_err(),
+            "its screen gone"
+        );
+    }
 }
 
 #[test]

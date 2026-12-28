@@ -369,6 +369,9 @@ bundles, under a stable `ThemeId`:
     under the pointer: each item's picture flying from where it stood into the
     stack; each card behind the front then follows the pointer's path a sixth
     of it after the one in front.
+  - `NoticePass` (`320` ms) is a notification taking its place among those
+    shown, or giving it up. Slower than a panel answering a press, because
+    nobody asked for it to move and the eye has to follow.
   - A theme in reduced motion reports **every** duration as `0`, which a
     consumer reads as "change it now". That is the whole reduced-motion path:
     the state still changes visibly, through contrast and shape, and no

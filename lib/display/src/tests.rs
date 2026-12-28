@@ -14,6 +14,7 @@ use tairix_abi::display_ipc::{
     decode_present_reply, decode_stats_reply, ConfiguredFrames, DisplayEvent, DisplayRequest,
     GrantedBuffer, LayerList, Planes, PresentReply, DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES,
 };
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, AcceleratedDisplay, AllocatedBuffer, BufferId, CursorCaps, DamageList,
     DamageRect, Display, DisplayFormat, DisplayMemory, DisplayMode, DisplayPower, HardwareCursor,
@@ -213,6 +214,8 @@ struct MockDisplay {
     abandoned: usize,
     /// The busy time the device's own compositor accounts, where it does.
     engine_busy_ns: Option<u64>,
+    /// The clock that compositor runs at, where the driver knows it.
+    engine_clock: Option<ClockRate>,
     /// Serving a request can take its event sources' wakes.
     takes_wakes: bool,
     /// What had been shown, lit and abandoned at each service of its event
@@ -249,6 +252,7 @@ impl MockDisplay {
             memory: DisplayMemory::NONE,
             abandoned: 0,
             engine_busy_ns: None,
+            engine_clock: None,
             takes_wakes: false,
             serviced: Vec::new(),
         }
@@ -296,6 +300,10 @@ impl Display for MockDisplay {
 
     fn engine_busy_ns(&mut self) -> Option<u64> {
         self.engine_busy_ns
+    }
+
+    fn engine_clock(&mut self) -> Option<ClockRate> {
+        self.engine_clock
     }
 
     fn frame_count(&self) -> u32 {
@@ -619,6 +627,7 @@ fn device_busy_time_counts_only_the_drivers_own_present() {
     let read = decode_stats_reply(&rig.serve(&DisplayRequest::QueryStats)).expect("read");
     assert_eq!(read.busy_ns, CLOCK_STEP_NS, "one bracketed present");
     assert!(!read.engine_load);
+    assert_eq!(read.clock, None, "none its driver knows");
     assert_eq!(read.seat_id, SEAT);
     assert!(
         read.idle_ns >= 50_000,
@@ -640,8 +649,14 @@ fn a_device_accounting_its_compositors_load_reports_that_as_its_busy_time() {
     );
     rig.clock.advance(50_000);
     rig.display.engine_busy_ns = Some(25_000);
+    let clock = ClockRate {
+        hz: 200_000_000,
+        max_hz: 500_000_000,
+    };
+    rig.display.engine_clock = Some(clock);
     let read = decode_stats_reply(&rig.serve(&DisplayRequest::QueryStats)).expect("read");
     assert!(read.engine_load);
+    assert_eq!(read.clock, Some(clock), "the clock that load is a share of");
     assert_eq!(
         read.busy_ns, 20_000,
         "the compositor's load, not the present's time"

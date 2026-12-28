@@ -16,7 +16,9 @@ use alloc::vec::Vec;
 pub enum WaitToken {
     /// The process's own termination-request signal.
     Signal,
-    /// The session's per-instance command mailbox.
+    /// The session's per-instance command mailbox (armed once the session has
+    /// answered a summary: a command taken sooner could be told from no one
+    /// else's).
     Command,
     /// The open window's event mailbox (armed only while a window is open).
     WindowEvent,
@@ -53,6 +55,10 @@ pub enum WaitToken {
     /// and a window's paint deferred behind its present in flight waits on
     /// this answer to go.
     WindowReply,
+    /// The errand worker reporting that a reading or an answer has landed.
+    ///
+    /// Permanent: the monitor samples and publishes with no window open.
+    Errand,
 }
 
 impl WaitToken {
@@ -70,6 +76,7 @@ impl WaitToken {
             Self::Network => 7,
             Self::Cue => 8,
             Self::WindowReply => 9,
+            Self::Errand => 10,
         }
     }
 
@@ -91,28 +98,32 @@ impl WaitToken {
             7 => Some(Self::Network),
             8 => Some(Self::Cue),
             9 => Some(Self::WindowReply),
+            10 => Some(Self::Errand),
             _ => None,
         }
     }
 }
 
-/// The wait-set members the run loop must have armed for the given window
-/// state: [`WaitToken::Signal`], [`WaitToken::Command`],
+/// The wait-set members the run loop must have armed: [`WaitToken::Signal`],
 /// [`WaitToken::MemoryPressure`], [`WaitToken::Artwork`],
-/// [`WaitToken::Desktop`], [`WaitToken::Network`] and
-/// [`WaitToken::WindowReply`] are permanent; [`WaitToken::WindowEvent`] is
-/// present only while `window_open`.
+/// [`WaitToken::Desktop`], [`WaitToken::Network`], [`WaitToken::WindowReply`]
+/// and [`WaitToken::Errand`] for the life of the process,
+/// [`WaitToken::Command`] once the session has `answered`, and
+/// [`WaitToken::WindowEvent`] only while `window_open`.
 #[must_use]
-pub fn required_members(window_open: bool) -> Vec<WaitToken> {
+pub fn required_members(answered: bool, window_open: bool) -> Vec<WaitToken> {
     let mut members = alloc::vec![
         WaitToken::Signal,
-        WaitToken::Command,
         WaitToken::MemoryPressure,
         WaitToken::Artwork,
         WaitToken::Desktop,
         WaitToken::Network,
-        WaitToken::WindowReply
+        WaitToken::WindowReply,
+        WaitToken::Errand
     ];
+    if answered {
+        members.push(WaitToken::Command);
+    }
     if window_open {
         members.push(WaitToken::WindowEvent);
     }
@@ -135,6 +146,7 @@ mod tests {
             WaitToken::Network,
             WaitToken::Cue,
             WaitToken::WindowReply,
+            WaitToken::Errand,
         ] {
             assert_eq!(WaitToken::from_u64(token.as_u64()), Some(token));
         }
@@ -143,7 +155,7 @@ mod tests {
     #[test]
     fn an_unknown_token_value_decodes_to_none() {
         assert_eq!(WaitToken::from_u64(0), None);
-        assert_eq!(WaitToken::from_u64(10), None);
+        assert_eq!(WaitToken::from_u64(11), None);
         assert_eq!(WaitToken::from_u64(u64::MAX), None);
     }
 
@@ -152,7 +164,7 @@ mod tests {
     #[test]
     fn the_session_s_replies_are_watched_with_or_without_a_window() {
         for open in [false, true] {
-            assert!(required_members(open).contains(&WaitToken::WindowReply));
+            assert!(required_members(true, open).contains(&WaitToken::WindowReply));
         }
     }
 
@@ -163,33 +175,31 @@ mod tests {
         // land on; and the desktop's appearance must be current when the icon
         // bar next opens the window.
         assert_eq!(
-            required_members(false),
+            required_members(false, false),
             alloc::vec![
                 WaitToken::Signal,
-                WaitToken::Command,
-                WaitToken::MemoryPressure,
-                WaitToken::Artwork,
-                WaitToken::Desktop,
-                WaitToken::Network,
-                WaitToken::WindowReply
-            ]
-        );
-    }
-
-    #[test]
-    fn windowed_membership_adds_the_window_event_source() {
-        assert_eq!(
-            required_members(true),
-            alloc::vec![
-                WaitToken::Signal,
-                WaitToken::Command,
                 WaitToken::MemoryPressure,
                 WaitToken::Artwork,
                 WaitToken::Desktop,
                 WaitToken::Network,
                 WaitToken::WindowReply,
-                WaitToken::WindowEvent
+                WaitToken::Errand
             ]
         );
+    }
+
+    #[test]
+    fn the_session_s_answer_and_an_open_window_each_add_their_source() {
+        let least = required_members(false, false);
+        for (answered, open, added) in [
+            (true, false, &[WaitToken::Command][..]),
+            (false, true, &[WaitToken::WindowEvent]),
+            (true, true, &[WaitToken::Command, WaitToken::WindowEvent]),
+        ] {
+            assert_eq!(
+                required_members(answered, open),
+                [&least[..], added].concat()
+            );
+        }
     }
 }

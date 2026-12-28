@@ -68,7 +68,7 @@ A sprite keeps its name, mode, palette and mask. Depths are edited as stored:
 pixel's aspect, so a mode 12 sprite shows its tall pixels.
 
 - **No palette of its own** shows the desktop's colours, never a PC palette:
-  sixteen colours are Wimp colours 0–15, two are Wimp 0 and 7, four are 0, 2, 4
+  sixteen colours are Wimp colours 0–15, two are Wimp 0 and 7, four are 0, 2, 5
   and 7, and 256 are the RISC OS tint arrangement
   (`tairix_image::desktop_palette`). It is written back without a palette
   while its colours are still those (`save::restated`), and with its own full

@@ -41,8 +41,8 @@ use alloc::string::String;
 use tairix_abi::window_ipc::{
     AppMenu, AppMenuEntry, AppMenuEntryText, AppMenuItem, AppMenuItemId, AppMenuLabel, AppMenuMark,
     AppMenuReason, AppMenuRole, AppMenuRow, AppMenuShortcut, AppMenuSymbol, IconPath,
-    RegisteredApplication, RiscOsChoices, RiscOsMachine, RiscOsMachineMode, RiscOsProfile,
-    APP_MENU_LABEL_MAX, RISCOS_APPLICATIONS_MAX,
+    RegisteredApplication, RiscOsChoices, RiscOsColours, RiscOsMachine, RiscOsMachineMode,
+    RiscOsProfile, APP_MENU_LABEL_MAX, RISCOS_APPLICATIONS_MAX,
 };
 use tairix_abi::Errno;
 use tairix_icon::IconKind;
@@ -636,6 +636,9 @@ pub enum ContextChoice {
     /// The chosen RISC OS application is to run on this profile, chosen from
     /// Processor ▸.
     RiscOsProfile(RiscOsProfile),
+    /// The chosen RISC OS application is to see the desktop in these colours,
+    /// chosen from Colours ▸.
+    RiscOsColours(RiscOsColours),
     /// New ▸ Folder was chosen.
     NewFolder,
     /// The document at this index of the list the menu was built from was
@@ -671,6 +674,14 @@ const RISCOS_PROFILES: [RiscOsProfile; 3] = [
     RiscOsProfile::Bits32,
 ];
 
+/// The colours Colours ▸ offers, in the order its rows are numbered.
+const RISCOS_COLOURS: [RiscOsColours; 4] = [
+    RiscOsColours::Automatic,
+    RiscOsColours::Sixteen,
+    RiscOsColours::TwoHundredAndFiftySix,
+    RiscOsColours::Millions,
+];
+
 /// The first RISC OS application's id, its block as long as a registry
 /// answer is.
 const FIRST_RISCOS: usize = FIRST_CANDIDATE + OPEN_WITH_QUICK_MAX;
@@ -683,8 +694,12 @@ const FIRST_RISCOS_MACHINE_MODE: usize = FIRST_RISCOS + RISCOS_APPLICATIONS_MAX;
 /// [`RISCOS_PROFILES`] order.
 const FIRST_RISCOS_PROFILE: usize = FIRST_RISCOS_MACHINE_MODE + RISCOS_MACHINE_MODES.len();
 
+/// The id Colours ▸'s first colours answer with, the rest following in
+/// [`RISCOS_COLOURS`] order.
+const FIRST_RISCOS_COLOURS: usize = FIRST_RISCOS_PROFILE + RISCOS_PROFILES.len();
+
 /// The id New ▸ Folder answers with.
-const NEW_FOLDER: usize = FIRST_RISCOS_PROFILE + RISCOS_PROFILES.len();
+const NEW_FOLDER: usize = FIRST_RISCOS_COLOURS + RISCOS_COLOURS.len();
 
 /// The id the first of Display ▸'s displays answers with, the rest following
 /// in [`ViewMode::ALL`] order. They come before the documents, whose count is
@@ -832,10 +847,10 @@ const NEW_FOLDER_SHORTCUT: &str = "Ctrl+Shift+N";
 /// The exact inverse of the numbering [`context_menu`] assigns: the commands
 /// in [`CONTEXT_COMMANDS`] order, the Rename row's field, the quick
 /// candidates, the registry's RISC OS applications, the chosen RISC OS
-/// application's Machine Mode ▸ choices and Processor ▸'s profiles, New ▸
-/// Folder, the displays, every sort key, both sort directions, then the New ▸
-/// documents. A candidate's or a document's index
-/// is its position in the list the menu was *given*, not among the rows that
+/// application's Machine Mode ▸ choices, Processor ▸'s profiles and Colours
+/// ▸'s colours, New ▸ Folder, the displays, every sort key, both sort
+/// directions, then the New ▸ documents. A candidate's or a document's index is
+/// its position in the list the menu was *given*, not among the rows that
 /// fitted, and a key's is its place in [`SortKey::ALL`], not among the keys a
 /// listing offers, so neither a row the plate could not seat nor a listing of
 /// drives shifts another row's meaning.
@@ -855,8 +870,11 @@ pub fn context_choice_from_item(item: AppMenuItemId) -> Option<ContextChoice> {
         _ if index < FIRST_RISCOS_PROFILE => ContextChoice::RiscOsMachineMode(
             *RISCOS_MACHINE_MODES.get(index - FIRST_RISCOS_MACHINE_MODE)?,
         ),
-        _ if index < NEW_FOLDER => {
+        _ if index < FIRST_RISCOS_COLOURS => {
             ContextChoice::RiscOsProfile(*RISCOS_PROFILES.get(index - FIRST_RISCOS_PROFILE)?)
+        }
+        _ if index < NEW_FOLDER => {
+            ContextChoice::RiscOsColours(*RISCOS_COLOURS.get(index - FIRST_RISCOS_COLOURS)?)
         }
         _ if index < FIRST_SORT_KEY => {
             ContextChoice::Display(*ViewMode::ALL.get(index - FIRST_DISPLAY)?)
@@ -1401,9 +1419,12 @@ const PROCESSOR_LABEL: &str = "Processor";
 /// The label of Machine Mode ▸, which also titles its plate.
 const MACHINE_MODE_LABEL: &str = "Machine Mode";
 
+/// The label of Colours ▸, which also titles its plate.
+const COLOURS_LABEL: &str = "Colours";
+
 /// Push a RISC OS application's choices under the selection's plate
-/// `parent`, after a rule: Machine Mode ▸ and Processor ▸, the one chosen of
-/// each marked.
+/// `parent`, after a rule: Machine Mode ▸, Processor ▸ and Colours ▸, the one
+/// chosen of each marked.
 fn push_riscos_choices(
     menu: &mut AppMenu,
     parent: usize,
@@ -1426,6 +1447,12 @@ fn push_riscos_choices(
         parent,
         (PROCESSOR_LABEL, FIRST_RISCOS_PROFILE),
         RISCOS_PROFILES.map(|profile| (profile_label(profile), profile == choices.profile)),
+    )?;
+    push_riscos_group(
+        menu,
+        parent,
+        (COLOURS_LABEL, FIRST_RISCOS_COLOURS),
+        RISCOS_COLOURS.map(|colours| (colours_label(colours), colours == choices.colours)),
     )
 }
 
@@ -1478,6 +1505,16 @@ const fn profile_label(profile: RiscOsProfile) -> &'static str {
         RiscOsProfile::Declared => "As the Program Declares",
         RiscOsProfile::Bits26 => "26-bit",
         RiscOsProfile::Bits32 => "32-bit",
+    }
+}
+
+/// The label Colours ▸ offers `colours` under.
+const fn colours_label(colours: RiscOsColours) -> &'static str {
+    match colours {
+        RiscOsColours::Automatic => "Automatic",
+        RiscOsColours::Sixteen => "16",
+        RiscOsColours::TwoHundredAndFiftySix => "256",
+        RiscOsColours::Millions => "Millions",
     }
 }
 

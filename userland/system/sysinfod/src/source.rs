@@ -11,9 +11,11 @@
 //! plumbing.
 
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 
 use tairix_abi::audio::{AudioDeviceDescriptor, StreamDescriptor};
 use tairix_abi::display_ipc::DisplayStats;
+use tairix_abi::gpu::GpuUsage;
 use tairix_abi::net_ipc::{
     NetBondMemberRecord, NetInterfaceCountersRecord, NetInterfaceFactsRecord,
     NetInterfaceRatesRecord, NetInterfaceStateRecord, NetNeighborRecord, NetRouteRecord,
@@ -621,7 +623,18 @@ pub trait SysinfoSource {
     /// [`hardware_tree`](Self::hardware_tree) is what answers that. The owned
     /// list is returned whole and [`crate::serve`] applies the
     /// `offset`/`limit` paging; ordering must be stable across paged calls.
-    fn gpu_device_stats(&self, caller: &Caller) -> Result<Vec<DisplayStats>, Errno>;
+    fn display_device_stats(&self, caller: &Caller) -> Result<Vec<DisplayStats>, Errno>;
+
+    /// Return what the driver of the GPU on hardware-tree node `node` tells of
+    /// it, one of the `asked` this answer reads, between which the time the
+    /// source may wait is shared.
+    ///
+    /// Reached only after the `CAP_SYSINFO_HW` gate has passed. On a running
+    /// system the source asks the statistics endpoint only that node's driver
+    /// may bind; one that does not answer fails closed with the transport's
+    /// typed error, and [`crate::serve`] lists the others without it.
+    fn gpu_usage(&self, caller: &Caller, node: u32, asked: NonZeroUsize)
+        -> Result<GpuUsage, Errno>;
 
     /// Return every sound device the audio service holds, sinks first, in
     /// the order it enumerates them.

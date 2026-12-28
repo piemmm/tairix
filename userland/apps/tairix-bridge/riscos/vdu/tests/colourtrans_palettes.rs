@@ -250,6 +250,30 @@ fn a_palette_written_is_held_as_given_without_making_the_match_stale() {
     );
 }
 
+/// A 32K table is of the palette as it is, where a match keeps to what was
+/// last read.
+#[test]
+fn a_32k_table_is_of_the_palette_written_though_the_match_is_stale() {
+    /// A mode of 32 bits a pixel at the standard resolution.
+    const DEEP: u32 = 6 << 27 | 90 << 14 | 90 << 1 | 1;
+    const PURE_RED: u32 = 31;
+    let mut session = common::drivers(b"");
+    mode(&mut session, 12);
+    let red_of_the_table = |session: &mut Session| {
+        let given = [DEEP, 0, u32::MAX, u32::MAX, READ, 0];
+        call(session, ct::GENERATE_TABLE, &given).expect("built");
+        let at = read_words(session, READ, 3)[1];
+        session.kernel.os().read_byte(at + PURE_RED).expect("read")
+    };
+    assert_eq!(red_of_the_table(&mut session), 9, "mode 12's flashing red");
+    let mut words = [0; 16];
+    words[5] = 0x0000_FF00;
+    write_words(&mut session, WORDS, &words);
+    let all = [u32::MAX, u32::MAX, WORDS, 0, 0];
+    call(&mut session, ct::WRITE_PALETTE, &all).expect("written");
+    assert_eq!(red_of_the_table(&mut session), 5);
+}
+
 /// A sprite area holding `s4`, mode 12 with a palette, `n4` without one,
 /// and `s8`, mode 15 with the palette a mode 12 screen gives it.
 fn sprites(session: &mut Session) {

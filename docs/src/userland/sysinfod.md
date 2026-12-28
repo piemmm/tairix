@@ -82,7 +82,7 @@ ledger registry. See [Reported cache ledgers](#reported-cache-ledgers).
 | `NET_TIME_SERVERS`       | none                 | no      | packed `NetServerAddr`s             |
 | `VOLUME_IO_STATS`        | none                 | no      | packed `VolumeIoStatsRecord`s       |
 | `VOLUME_IO_QUEUE`        | `CAP_SYSINFO_KERNEL` | yes     | packed `VolumeIoQueueRecord`s       |
-| `GPU_DEVICE_STATS`       | `CAP_SYSINFO_HW`     | yes     | packed `DisplayStats` records       |
+| `DISPLAY_DEVICE_STATS`   | `CAP_SYSINFO_HW`     | yes     | packed `DisplayStats` records       |
 | `DMA_UNITS`              | `CAP_SYSINFO_HW`     | yes     | packed `DmaUnitRecord`s             |
 | `DMA_GROUPS`             | `CAP_SYSINFO_HW`     | yes     | packed `DmaGroupRecord`s            |
 | `DMA_NODES`              | `CAP_SYSINFO_HW`     | yes     | packed `DmaNodeRecord`s             |
@@ -94,6 +94,7 @@ ledger registry. See [Reported cache ledgers](#reported-cache-ledgers).
 | `PLATFORM_COMPATIBLE`    | none                 | no      | `PlatformCompatible`                |
 | `VOLUME_REMOVALS`        | none                 | no      | packed `VolumeRemovalRecord`s       |
 | `GPU_DEVICES`            | none                 | no      | packed `GpuDeviceDescriptor`s       |
+| `GPU_DEVICE_STATS`       | `CAP_SYSINFO_HW`     | yes     | packed `GpuDeviceStats` records     |
 | `SERVICE_STATE`          | none                 | no      | `ServiceStanding`                   |
 | `SERVICE_CLASS`          | none                 | no      | `ServiceClass`                      |
 | `NET_WIRELESS_STATE`     | `CAP_SYSINFO_GLOBAL` | yes     | packed `WlanStatus` records         |
@@ -130,7 +131,7 @@ cursors, generation — and `RAID_MEMBERS` one `RaidMemberRecord` per
 device the composer holds, including the unaffiliated candidates a new
 array can be built from.
 
-`GPU_DEVICE_STATS` is gated the same way and for the same reason: it
+`DISPLAY_DEVICE_STATS` is gated the same way and for the same reason: it
 details a graphics node `HARDWARE_TREE` already names. The broker forwards
 to the display service over the reserved `DISPLAY_ENDPOINT`, whose
 `QueryStats` operation acts for no seat and is itself gated on the
@@ -141,8 +142,8 @@ transport's typed error rather than reporting an empty list: "none" would
 be a claim about the hardware, and the hardware tree is what answers that.
 The reply carries the occupancy the service measured around its own
 present calls, the memory its driver reports the device owns, the
-compositor capabilities that driver publishes, and the mode being scanned
-out.
+compositor capabilities that driver publishes, the mode being scanned
+out, and the clock its compositor runs at.
 
 The sound queries forward to the audio service over the reserved
 `AUDIO_ENDPOINT`, walked by id through `lib/audio`'s client. The broker clears
@@ -158,6 +159,12 @@ channel, kept only where its endpoint is the GPU block's for the node it sits
 under — the one channel the kernel lets that node's driver bind — so no node
 lists another's endpoint. It is ungated because the channel is gated on
 `CAP_GPU` itself.
+
+`GPU_DEVICE_STATS` asks each of those GPUs' drivers in turn, at the statistics
+endpoint only that node's driver may bind, on the broker's own
+`CAP_SYSINFO_HW`. The time a forwarded answer may take is shared between them,
+so however many there are the broker waits no longer than for one service, and
+a driver that does not answer is left out of the list.
 
 `SERVICE_STATE` and `SERVICE_CLASS` forward to PID 1's introspection
 endpoint (`SERVICE_INTROSPECT_ENDPOINT`) as a `ServiceIntrospectRequest` —

@@ -32,7 +32,7 @@ use tairix_riscos_kernel::desktop::menu::{
     MENU_TEXT_MOST,
 };
 use tairix_riscos_kernel::desktop::{
-    Asked, Caret, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST,
+    Asked, Caret, Depth, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST,
     BAR_PICTURE_MOST, COORD_MOST, OPEN_MOST,
 };
 use tairix_riscos_kernel::input::InputEvent;
@@ -45,6 +45,7 @@ use tairix_riscos_kernel::probe::session::{
 };
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_kernel::Choices;
 use tairix_riscos_machine::boundary::{Refusal, Register, Why, KINDS};
 use tairix_riscos_session::credit::{Credit, Inbox, INPUT_WINDOW};
 use tairix_riscos_session::front::Front;
@@ -268,6 +269,15 @@ fn zone_name(rng: &mut Prng) -> String {
     (0..parts).map(|_| part(rng)).collect::<Vec<_>>().join("/")
 }
 
+/// What a user may have chosen for a launch.
+fn chosen(rng: &mut Prng) -> Choices {
+    let depths = Depth::ALL.map(Some);
+    Choices {
+        profile: *rng.pick(&[None, Some(Bits::Bit26), Some(Bits::Bit32)]),
+        depth: *rng.pick(&[&depths[..], &[None]].concat()),
+    }
+}
+
 /// A sound command's bytes.
 fn command(rng: &mut Prng) -> Vec<u8> {
     let bytes = noise(rng, 64);
@@ -356,7 +366,7 @@ fn command(rng: &mut Prng) -> Vec<u8> {
         6 => Command::Launch {
             serial: rng.next_u32(),
             line: &line,
-            profile: *rng.pick(&[None, Some(Bits::Bit26), Some(Bits::Bit32)]),
+            chosen: chosen(rng),
             boots: rng.below(2) == 0,
         },
         _ => Command::Quit {

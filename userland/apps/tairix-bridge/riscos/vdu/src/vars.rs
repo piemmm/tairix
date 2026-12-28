@@ -11,8 +11,9 @@ use tairix_vdu::mode::vdu_var;
 
 use crate::mode::{var, Format};
 use crate::output::Output;
+use crate::screen::Named;
 use crate::select::{self, Outcome, Spec};
-use crate::state::{with, Vdu};
+use crate::state::{read, with, Vdu};
 
 /// The highest numbered mode the drivers know.
 const MAX_MODE: u32 = 53;
@@ -79,7 +80,7 @@ impl Vdu {
             147 => unsigned(new_point.1),
             148 => self.canvas().start,
             149 => self.screen.display_start_address(),
-            150 => self.screen.size,
+            150 => os.asked_screen().unwrap_or(self.screen.size),
             151 => self.colours.fore.action,
             152 => self.colours.back.action,
             153 => self.colours.fore.colour,
@@ -162,6 +163,18 @@ pub(crate) fn mode_variables<const N: usize>(
         Outcome::Valid(resolved) => numbers.map(|number| resolved.format.var(number)),
         Outcome::Substitute(_) | Outcome::Unknown => [None; N],
     })
+}
+
+/// Whether `mode`, named as [`mode_variables`] takes it, is the desktop, which
+/// output goes to.
+pub(crate) fn is_desktop(os: &mut Os<'_>, mode: u32) -> bool {
+    read(os, |vdu, _| {
+        let (Named::Number(named) | Named::Selector(named)) = vdu.screen.named;
+        vdu.screen.desktop.is_some()
+            && vdu.output == Output::Screen
+            && (mode == CURRENT_MODE || mode == named)
+    })
+    .unwrap_or(false)
 }
 
 /// `OS_Byte` 160: byte `index` of the BBC's VDU variables — the graphics

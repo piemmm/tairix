@@ -195,8 +195,9 @@ Commodore 64's character set, its upper-case set typing a small letter as its
 capital.
 
 While its sound plays, a machine is kept just ahead of the audio device: a
-slice is asked for whenever the stream's ring falls below the latency it was
-granted, so the two cannot drift. Only then does the stream's clock pace it,
+slice is asked for whenever the stream's ring falls below its target, so the
+two cannot drift. The target is 43 ms while the slices come in time, and
+deepens where they do not ([audio](../lib/audio.md)). Only then does the stream's clock pace it,
 so the stream of a machine starting, paused, being put away, running at
 double or the fastest speed, or loading fast wakes nobody. A machine with no
 stream to be had, whose stream fails, or whose stream's notices the kernel

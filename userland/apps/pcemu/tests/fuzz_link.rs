@@ -45,7 +45,9 @@ use tairix_pcemu::folder::{
 use tairix_pcemu::front::{Host, HostEvent};
 use tairix_pcemu::link::debug::{Debug, Listing, Look, Said, Seen};
 use tairix_pcemu::link::layout::Layout;
-use tairix_pcemu::link::{config, Command, Event, Form, Installed, Resume, Setup, Text, Unkept};
+use tairix_pcemu::link::{
+    config, Command, Event, Fill, Form, Installed, Resume, Setup, Text, Unkept,
+};
 use tairix_pcemu::machine::Template;
 use tairix_pcemu::storage::SECTOR;
 use tairix_pcemu::time::Nanos;
@@ -94,7 +96,6 @@ fn setup(rng: &mut Prng) -> Setup {
     Setup {
         config: template.config(),
         fixed: [None, None],
-        audio_target: 1 + rng.next_u32() % 8192,
         room: 64 << 20,
         seed: [rng.next_u8(); 16],
         band: PressureBand::from_depth(rng.next_u8() % 5),
@@ -282,9 +283,10 @@ fn benign(rng: &mut Prng) -> Command<'static> {
             dy: rng.next_u32().cast_signed() % 300,
             buttons: rng.next_u8() & 3,
         },
-        14..=16 => Command::Fill {
+        14..=16 => Command::Fill(Fill {
             frames: rng.next_u32() % 8192,
-        },
+            target: rng.next_u32() % 8192,
+        }),
         17 => Command::Pressure(PressureBand::from_depth(rng.next_u8() % 5)),
         19 => Command::Suspend,
         20 => Command::ReadText,

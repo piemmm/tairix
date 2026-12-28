@@ -1,7 +1,8 @@
 //! What the user is told of a program moved to machine mode unasked
 //! (`plans/RISCOS-EMULATOR.md` §12): a notice of the desktop's, up from its
-//! machine's start to its end, saying how to change it where it is
-//! remembered, and a note in the machine's own window saying why.
+//! machine's start until it has been read or the machine ends, saying how to
+//! change it where it is remembered, and a note in the machine's own window
+//! saying why.
 
 use alloc::format;
 use alloc::string::String;

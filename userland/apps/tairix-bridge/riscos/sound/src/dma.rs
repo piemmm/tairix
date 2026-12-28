@@ -14,6 +14,7 @@
 use alloc::vec::Vec;
 
 use tairix_riscos_kernel::audio::{SoundDevice, Speaker, FRAME_BYTES};
+use tairix_riscos_kernel::clock::{Moment, CENTISECOND_NS};
 use tairix_riscos_kernel::error::BAD_PARAMETERS;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::module::{Asked, Builtin, Command, Refused, Swis};
@@ -74,9 +75,9 @@ mod state {
 /// The most buffers one interrupt fills: a tenth of a second at the
 /// shortest buffers' fastest rate.
 const MOST_FILLS: u64 = 160;
-/// The most centiseconds a late clock makes up, past which the fills start
-/// afresh.
-const MOST_BEHIND: u64 = 10;
+/// The most a late clock makes up, in nanoseconds, past which the fills
+/// start afresh: a tenth of a second.
+const MOST_BEHIND_NS: u64 = 10 * CENTISECOND_NS;
 
 /// `SoundDMA`.
 pub(crate) static SOUND_DMA: Builtin = Builtin {
@@ -170,17 +171,19 @@ impl Scratch {
 /// When the buffers fall due by the clock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Clock {
-    /// The centisecond the count began at.
-    anchor: u64,
+    /// When the count began.
+    anchor: Moment,
     /// The buffers filled since.
     filled: u64,
 }
 
 impl Clock {
     /// When the next buffer of `config`'s falls due by it.
-    fn next(self, config: Config) -> u64 {
+    fn next(self, config: Config) -> Moment {
         let (num, den) = config.centiseconds();
-        self.anchor + ((self.filled + 1) * num).div_ceil(den)
+        let length = (self.filled + 1) * num;
+        let part = (length % den * CENTISECOND_NS).div_ceil(den);
+        Moment::from_nanos(self.anchor.nanos() + length / den * CENTISECOND_NS + part)
     }
 }
 
@@ -196,6 +199,9 @@ enum Playing {
     Unheard,
 }
 
+/// Due already, whenever now is.
+const AT_ONCE: Moment = Moment::START;
+
 /// When the next buffer falls due while sound plays: at once while the
 /// speaker wants sound and heard the last; by the `clock` while there is no
 /// speaker, or the last buffer could not reach it; not while the speaker
@@ -203,12 +209,11 @@ enum Playing {
 fn falls_due(
     speaker: Option<Speaker>,
     heard: bool,
-    now: u64,
     clock: Clock,
     config: Config,
-) -> Option<u64> {
+) -> Option<Moment> {
     match speaker {
-        Some(speaker) if heard => (speaker.wanted > 0).then_some(now),
+        Some(speaker) if heard => (speaker.wanted > 0).then_some(AT_ONCE),
         _ => Some(clock.next(config)),
     }
 }
@@ -625,7 +630,7 @@ fn audible(os: &mut Os<'_>) -> bool {
 fn sounding(os: &mut Os<'_>) -> Option<bool> {
     let enabled = os.extension::<Dma>()?.enabled;
     let sounding = enabled && audible(os);
-    let now = os.now();
+    let now = os.moment();
     let dma = os.extension::<Dma>()?;
     match (sounding, dma.playing) {
         (true, Playing::Silent) => {
@@ -641,17 +646,16 @@ fn sounding(os: &mut Os<'_>) -> Option<bool> {
     Some(sounding)
 }
 
-/// When the next buffer falls due on the monotonic clock, as
-/// [`falls_due`] has it; never while nothing sounds.
-fn due(os: &mut Os<'_>) -> Option<u64> {
+/// When the next buffer falls due, as [`falls_due`] has it; never while
+/// nothing sounds.
+fn due(os: &mut Os<'_>) -> Option<Moment> {
     if !sounding(os)? {
         return None;
     }
-    let now = os.now();
     let speaker = os.speaker();
     let dma = os.extension::<Dma>()?;
     let heard = dma.playing == Playing::Heard;
-    falls_due(speaker, heard, now, dma.clock, dma.config)
+    falls_due(speaker, heard, dma.clock, dma.config)
 }
 
 /// The buffers due filled. None is begun while one is being filled, as the
@@ -665,12 +669,13 @@ fn interrupt(os: &mut Os<'_>) -> Result<(), Unwind> {
     {
         return Ok(());
     }
-    let now = os.now();
+    let now = os.moment();
     for _ in 0..MOST_FILLS {
         let Some(dma) = os.extension::<Dma>() else {
             break;
         };
-        if now.saturating_sub(dma.clock.next(dma.config)) > MOST_BEHIND {
+        let next = dma.clock.next(dma.config);
+        if now.nanos().saturating_sub(next.nanos()) > MOST_BEHIND_NS {
             dma.clock = Clock {
                 anchor: now,
                 filled: 0,

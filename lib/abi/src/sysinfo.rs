@@ -577,7 +577,7 @@ impl SysinfoQueryId {
     /// so utilisation is a two-sample delta the reader takes over its own
     /// interval — the same vocabulary [`Self::CPU_TIME_STATS`] uses, so no
     /// second averaging convention appears.
-    pub const GPU_DEVICE_STATS: Self = Self(40);
+    pub const DISPLAY_DEVICE_STATS: Self = Self(40);
 
     /// List the group directory: every group's gid and name, one
     /// [`GroupDirectoryRecord`] per group.
@@ -640,7 +640,7 @@ impl SysinfoQueryId {
     /// mute, measured clock and lost frames — paged by a [`PageRequest`].
     ///
     /// The record is the audio service's own type, as
-    /// [`Self::GPU_DEVICE_STATS`] serves the display service's: the service
+    /// [`Self::DISPLAY_DEVICE_STATS`] serves the display service's: the service
     /// that holds a reading defines it once. Ungated and unaudited, as the
     /// audio service's own device listing is: which sound devices a machine
     /// has, and how loud each is, is no principal's secret. A listing names
@@ -751,6 +751,16 @@ impl SysinfoQueryId {
     /// [`Self::NET_INTERFACE_STATE`] is: the network a machine is joined to
     /// and its access point's address locate it.
     pub const NET_WIRELESS_STATE: Self = Self(57);
+
+    /// List every served GPU's statistics: one
+    /// [`GpuDeviceStats`](crate::gpu::GpuDeviceStats) per device
+    /// [`Self::GPU_DEVICES`] lists whose driver answers — the time work has
+    /// been on it, the clocks it runs at, and the memory its clients hold —
+    /// paged by a [`PageRequest`].
+    ///
+    /// Requires `CAP_SYSINFO_HW` and is audited, exactly as
+    /// [`Self::DISPLAY_DEVICE_STATS`] is and for the same reason.
+    pub const GPU_DEVICE_STATS: Self = Self(58);
 
     /// Inclusive upper bound on the query identifier space in `sysinfo-v1`.
     ///
@@ -1259,8 +1269,8 @@ pub const SYSINFO_QUERIES: &[SysinfoQuerySpec] = &[
         audit: true,
     },
     SysinfoQuerySpec {
-        id: SysinfoQueryId::GPU_DEVICE_STATS,
-        name: "gpu_device_stats",
+        id: SysinfoQueryId::DISPLAY_DEVICE_STATS,
+        name: "display_device_stats",
         required_capability: Some(CapabilityId::SYSINFO_HW),
         audit: true,
     },
@@ -1364,6 +1374,12 @@ pub const SYSINFO_QUERIES: &[SysinfoQuerySpec] = &[
         id: SysinfoQueryId::NET_WIRELESS_STATE,
         name: "net_wireless_state",
         required_capability: Some(CapabilityId::SYSINFO_GLOBAL),
+        audit: true,
+    },
+    SysinfoQuerySpec {
+        id: SysinfoQueryId::GPU_DEVICE_STATS,
+        name: "gpu_device_stats",
+        required_capability: Some(CapabilityId::SYSINFO_HW),
         audit: true,
     },
 ];
@@ -7968,20 +7984,13 @@ mod tests {
             Some(CapabilityId::SYSINFO_GLOBAL)
         );
         assert!(spec_for(SysinfoQueryId::NET_STACK_DEFENCE).unwrap().audit);
-        assert_eq!(SysinfoQueryId::GPU_DEVICE_STATS.as_u16(), 40);
-        // A graphics device's occupancy, memory and compositor capability
-        // detail a node the hardware tree already names, so they are read
-        // under the same authority and audited with it.
-        assert_eq!(
-            spec_for(SysinfoQueryId::GPU_DEVICE_STATS)
-                .unwrap()
-                .required_capability,
-            Some(CapabilityId::SYSINFO_HW)
-        );
-        assert!(spec_for(SysinfoQueryId::GPU_DEVICE_STATS).unwrap().audit);
-        // What a translation unit confines and how often it faults is
-        // hardware topology, read under the tree's authority.
+        // What a display device and a GPU do and how fast, and what a
+        // translation unit confines and how often it faults, detail nodes the
+        // hardware tree already names, so they are read under its authority
+        // and audited with it.
         for (query, id) in [
+            (SysinfoQueryId::DISPLAY_DEVICE_STATS, 40),
+            (SysinfoQueryId::GPU_DEVICE_STATS, 58),
             (SysinfoQueryId::DMA_UNITS, 43),
             (SysinfoQueryId::DMA_GROUPS, 44),
             (SysinfoQueryId::DMA_NODES, 45),

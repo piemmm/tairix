@@ -40,6 +40,10 @@ const _: () = assert!(VFP_ROWS as usize * VFP_ACROSS == 32);
 /// eight registers take fewer.
 const REGISTER_LINES: u32 = CORE_ROWS + 1 + VFP_ROWS;
 
+/// The window's first size and the least it may be made, in logical
+/// pixels.
+pub const SIZES: ((u32, u32), (u32, u32)) = ((1000, 720), (640, 440));
+
 /// How a session's debugger window is laid out.
 pub const SHAPE: Shape<LOWER> = Shape {
     register_lines: REGISTER_LINES,

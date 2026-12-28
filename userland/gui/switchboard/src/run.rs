@@ -27,10 +27,12 @@
 //!   first publish, and authenticates every later command against that
 //!   attested identity rather than any claim on the wire;
 //! * it parks in **one** `waitset_wait` per iteration covering its
-//!   termination signal, that command mailbox, and — only while a window is
-//!   open — the window's event mailbox, with a timeout equal to the time
-//!   remaining until the next sample is due. It never polls and never
-//!   sleeps in a loop;
+//!   termination signal, that command mailbox, its workers' wakes, and — only
+//!   while a window is open — the window's event mailbox, with a timeout equal
+//!   to the time remaining until the next sample is due. It never polls and
+//!   never sleeps in a loop;
+//! * it reads the system and reports to the session on a worker of its own, so
+//!   no service it waits on holds the window from its next frame;
 //! * it creates, paints, resizes, and destroys the overview window, and
 //!   translates the window channel's wire input into the shared desktop
 //!   input vocabulary the composition consumes.
@@ -67,15 +69,15 @@ extern crate alloc;
 #[cfg(all(freestanding, feature = "program"))]
 mod program {
     use alloc::boxed::Box;
+    use alloc::sync::Arc;
 
     use tairix_abi::input::KeyInput;
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
     use tairix_abi::reply::decode_status_reply;
     use tairix_abi::seat::SEAT_PRIMARY;
     use tairix_abi::switchboard_ipc::{
-        command_endpoint_for, decode_publish_reply, MachineReport, NetworkReport,
-        SwitchboardCommand, SwitchboardRequest, TraySummary, SWITCHBOARD_ENDPOINT,
-        SWITCHBOARD_PUBLISH_REPLY_LEN,
+        command_endpoint_for, decode_publish_reply, SwitchboardCommand, SwitchboardRequest,
+        TraySummary, SWITCHBOARD_ENDPOINT, SWITCHBOARD_PUBLISH_REPLY_LEN,
     };
     use tairix_abi::window_ipc::{
         AppMenu, WindowEvent, WindowRegion, MENU_OPEN_REVISION, WINDOW_ENDPOINT,
@@ -97,21 +99,26 @@ mod program {
         log, Event as LogEvent, Field as LogField, FieldValue as LogFieldValue, Level as LogLevel,
     };
     use tairix_procinfo::IpcTransport;
+    use tairix_rt::sync::WorkerWake;
+    use tairix_rt::work::{Worker, WorkerGuard};
     use tairix_sandbox::imagerender::{rasterise_icon, ImageRenderService};
     use tairix_sandbox::rt::{serve_stdio, worker_role, RtLauncher};
     use tairix_sandbox::ParserSandbox;
     use tairix_soundtheme::cue::RtCuePost;
     use tairix_soundtheme::{Answer, PostedCues, SoundEvent, PLAYED_OUT_WAIT_NS};
+    use tairix_switchboard::errand::{Done, Errand, Report, ERRANDS_MOST};
+    use tairix_switchboard::sample::Sampler;
     use tairix_switchboard::{
         authenticate_command, probe_scopes, refusal_notice, win_sizing, CycleOutcome,
         DegradedField, PanelLayout, Service, ServiceHost, Switchboard, SwitchboardAction,
         WaitToken, PANEL_TITLE, SESSION_REFUSED, WINDOW_GROUND, WIN_HEIGHT, WIN_WIDTH,
     };
     use tairix_theme::{TextRole, Theme, ThemeRegistry};
+    use tairix_util::defer::JobQueue;
     use tairix_window::app::{self, AppWindow};
     use tairix_window::{
-        key_input_event, pointer_input_events, pointer_point, present_damage, scroll_input_events,
-        Desktop, EventError, EventMailbox, Repaint, WindowEvents,
+        key_input_event, pointer_input_events, pointer_point, present_damage_list,
+        scroll_input_events, Desktop, EventError, EventMailbox, Repaint, WindowEvents,
     };
 
     /// Commands the session, the one sender the command mailbox admits, may
@@ -133,8 +140,8 @@ mod program {
     const EXIT_WAIT_FAILED: i32 = 3;
 
     /// Exit code when the session's per-instance command mailbox cannot be
-    /// bound: without it the panel could never be opened, and a silently
-    /// deaf monitor is worse than one that says why it stopped.
+    /// bound or waited on: without it the panel could never be opened, and a
+    /// silently deaf monitor is worse than one that says why it stopped.
     const EXIT_NO_COMMANDS: i32 = 4;
 
     /// Exit code when the desktop session refuses this instance's identity.
@@ -162,7 +169,7 @@ mod program {
         0
     }
 
-    /// The code one cycle outcome ends the service with, or `None` to keep
+    /// The code an answered report ends the service with, or `None` to keep
     /// running.
     ///
     /// A session that is not there at all leaves the monitor with nothing to
@@ -198,6 +205,11 @@ mod program {
                 APP_NAME,
                 EXIT_PUBLISH_FAILURES,
                 "too many consecutive publish failures",
+            )),
+            CycleOutcome::Deaf => Some(app::fail(
+                APP_NAME,
+                EXIT_NO_COMMANDS,
+                "cannot wait on the session's commands",
             )),
         }
     }
@@ -240,7 +252,11 @@ mod program {
         /// mailbox is the process's and outlives any one window, so a stream
         /// keyed to a window that has gone must not read for the next one.
         events: Option<WindowEvents<EventMailbox>>,
+        /// The desktop session's kernel-attested identity, once it has
+        /// answered a summary: the one sender whose commands are taken.
         session: Option<ProcId>,
+        /// What carries out the readings and the reports.
+        errands: Arc<Errands>,
         /// Every icon the panel draws, decoded once per (picture, pixel side)
         /// and retained under the shared memory-pressure model.
         ///
@@ -250,20 +266,8 @@ mod program {
         /// per paint. The cache is this process's own memory, so this process
         /// is what a cache monitor charges for it.
         artwork: ArtworkCache,
-        /// What a cache miss is produced through — and this service's answer
-        /// is *refusal*.
-        ///
-        /// Reading a shipped asset or a bundle's own icon needs filesystem
-        /// authority, and decoding untrusted image bytes needs a sandbox
-        /// child, so a monitor that draws each application's real artwork
-        /// would need `CAP_FS_ACCESS` and `CAP_PROC_SPAWN`. This service's
-        /// manifest deliberately requests neither: it already holds the
-        /// system-wide process scope, task control, and the machine's power
-        /// authority, and it is the last process on the desktop that should
-        /// also be able to read a user's files or start a child. So every
-        /// request refuses and each icon draws its built-in glyph — which is
-        /// what the cache above retains, and resolving that glyph's coverage
-        /// is the cost this cache exists to pay once.
+        /// What a cache miss is produced through: what the icon reader has
+        /// decoded, or the built-in glyph while the decode is asked for.
         artwork_resolver: Box<dyn ArtworkResolver>,
         /// The machine's end sound, asked for and not yet answered.
         cues: PostedCues,
@@ -284,7 +288,7 @@ mod program {
             command_endpoint: u64,
             (desktop, themes): (Desktop, ThemeRegistry),
             (output_bytes, memory_bytes): (usize, usize),
-            reads: alloc::sync::Arc<Reads>,
+            (reads, errands): (Arc<Reads>, Arc<Errands>),
             window: AppWindow,
         ) -> Self {
             // The reclaim bookkeeping's audit sink. The shared constructor
@@ -309,6 +313,7 @@ mod program {
                 window,
                 events: None,
                 session: None,
+                errands,
                 artwork,
                 artwork_resolver: Box::new(DeferredArtwork(reads)),
                 cues: PostedCues::new(),
@@ -332,14 +337,6 @@ mod program {
         /// Whether the retained artwork would keep one picture of `bytes`.
         fn holds_artwork(&self, bytes: usize) -> bool {
             self.artwork.holds(bytes)
-        }
-
-        /// The desktop session's kernel-attested identity, learned from the
-        /// reply to this instance's first accepted publish. `None` until
-        /// then, and every command is dropped while it is `None`: an
-        /// unauthenticated command is never applied.
-        fn session(&self) -> Option<ProcId> {
-            self.session
         }
 
         /// The open window's id, or `None` while none is open.
@@ -486,11 +483,11 @@ mod program {
                 repaint
             };
             let mode = *window.mode().ok_or(Errno::NotFound)?;
-            let Some(rect) = present_damage(&mode, repaint, damage) else {
+            let Some(parts) = present_damage_list(&mode, repaint, damage) else {
                 return Ok(());
             };
             let theme = themes.active_on(WINDOW_GROUND);
-            window.present(rect, |surface| {
+            window.present_list(&parts, |surface| {
                 let mut icons = IconArtworkSource::new(artwork, artwork_resolver.as_mut());
                 panel.render(
                     surface,
@@ -542,30 +539,21 @@ mod program {
             )
         }
 
-        fn request(&mut self, request: SwitchboardRequest) -> Result<(), Errno> {
-            call_session(&request.to_le_bytes())
+        fn tell(&mut self, report: Report) -> bool {
+            self.errands.submit(Errand::Tell(report)).is_ok()
         }
 
-        fn publish(&mut self, summary: TraySummary) -> Result<(), Errno> {
-            let request = SwitchboardRequest::PublishSummary { summary }.to_le_bytes();
-            let mut reply = [0u8; SWITCHBOARD_PUBLISH_REPLY_LEN];
-            let session = match tairix_rt::ipc_call(SWITCHBOARD_ENDPOINT, &request, &mut reply) {
-                Ok(len) => decode_publish_reply(&reply[..len])?,
-                Err(ret) => return Err(Errno::from_syscall(ret)),
-            };
-            // The only process the kernel lets bind the seat-scoped
-            // rendezvous is the one that answered this call, so the identity
-            // it attested here is the one every later command must match.
-            self.session = Some(session);
-            Ok(())
-        }
-
-        fn publish_machine(&mut self, report: &MachineReport) -> Result<(), Errno> {
-            call_session(&report.to_le_bytes())
-        }
-
-        fn publish_network(&mut self, report: &NetworkReport) -> Result<(), Errno> {
-            call_session(&report.to_le_bytes())
+        fn hear_commands(&mut self) -> Result<(), Errno> {
+            match tairix_rt::waitset_ctl(
+                self.set,
+                WaitSetOp::Add,
+                WaitSourceKind::Port,
+                self.command_endpoint,
+                WaitToken::Command.as_u64(),
+            ) {
+                0 => Ok(()),
+                refused => Err(Errno::from_syscall(refused)),
+            }
         }
 
         fn signal(&mut self, pid: i64, signal: Signal) -> Result<(), Errno> {
@@ -622,106 +610,129 @@ mod program {
         }
 
         fn note_degradation(&mut self, field: DegradedField) {
-            let reason = match field {
-                DegradedField::ProcessList => {
-                    "notice: the process list is unavailable; the task list and recovery rows are degraded"
+            let (what, without) = field.notice();
+            app::report(
+                APP_NAME,
+                format_args!("notice: {what} unavailable; {without}"),
+            );
+        }
+    }
+
+    /// What carries out the monitor's errands, over the sampler every reading
+    /// is taken with.
+    type Errands = Worker<Sampler, Errand, Answered, JobQueue<Errand, Answered>>;
+
+    /// What an errand came to.
+    struct Answered {
+        done: Done,
+        /// The session's identity, where its answer attests it.
+        session: Option<ProcId>,
+    }
+
+    /// Carry `errand` out: the wait on another service it is.
+    fn carry_out(sampler: &mut Sampler, errand: &mut Errand) -> Answered {
+        let report = match errand {
+            Errand::Read(ask) => {
+                return Answered {
+                    done: Done::Read(sampler.read(&IpcTransport, *ask)),
+                    session: None,
                 }
-                DegradedField::CpuTime => {
-                    "notice: CPU-time totals are unavailable; overall CPU load is degraded"
+            }
+            Errand::Tell(report) => report,
+        };
+        let (answer, session) = match report {
+            Report::Summary(summary) => match publish(*summary) {
+                Ok(session) => (Ok(()), Some(session)),
+                Err(refusal) => (Err(refusal), None),
+            },
+            Report::Machine(report) => (call_session(&report.to_le_bytes()), None),
+            Report::Network(report) => (call_session(&report.to_le_bytes()), None),
+            Report::Request(request, _) => (call_session(&request.to_le_bytes()), None),
+        };
+        Answered {
+            done: Done::Told(report.told(), answer),
+            session,
+        }
+    }
+
+    /// Publish `summary` to the session, answering who took it: the only
+    /// process the kernel lets bind the seat-scoped rendezvous is the one that
+    /// answered, so it is the one every later command must come from.
+    fn publish(summary: TraySummary) -> Result<ProcId, Errno> {
+        let request = SwitchboardRequest::PublishSummary { summary }.to_le_bytes();
+        let mut reply = [0u8; SWITCHBOARD_PUBLISH_REPLY_LEN];
+        match tairix_rt::ipc_call(SWITCHBOARD_ENDPOINT, &request, &mut reply) {
+            Ok(len) => decode_publish_reply(&reply[..len]),
+            Err(ret) => Err(Errno::from_syscall(ret)),
+        }
+    }
+
+    /// Start the errand worker over `sampler` and arm its wake as a member of
+    /// `set`.
+    ///
+    /// A kernel that grants no worker leaves the errands to this loop, which
+    /// then waits as each is carried out. Only a refused wake arm, or no memory
+    /// for the few errands there are, is fatal: an answer would never be
+    /// adopted.
+    fn open_errands(set: u64, sampler: Sampler) -> Result<Arc<Errands>, i32> {
+        let errands = Errands::queued(carry_out, sampler, WorkerWake::create(), ERRANDS_MOST)
+            .map(Arc::new)
+            .map_err(|_| app::fail(APP_NAME, EXIT_NO_WAIT_SOURCE, "no memory for its errands"))?;
+        if let Err(why) = Errands::start(&errands) {
+            app::report(
+                APP_NAME,
+                format_args!("no worker ({why:?}); its window waits while the system is read"),
+            );
+        }
+        if let Some(read) = errands.wake().read_end() {
+            if tairix_rt::waitset_ctl(
+                set,
+                WaitSetOp::Add,
+                WaitSourceKind::Stream,
+                u64::from(read),
+                WaitToken::Errand.as_u64(),
+            ) != 0
+            {
+                return Err(app::fail(
+                    APP_NAME,
+                    EXIT_NO_WAIT_SOURCE,
+                    "errand wake wait refused",
+                ));
+            }
+        }
+        Ok(errands)
+    }
+
+    /// Adopt every errand done, and hand off the reading now wanted, answering
+    /// the exit status when the session's answer ends the monitor.
+    fn serve_errands(
+        service: &mut Service,
+        host: &mut RtHost,
+        authority: &dyn CapabilityQuery,
+        pid: u64,
+    ) -> Option<i32> {
+        loop {
+            while let Some(Answered { done, session }) = host.errands.collect() {
+                match done {
+                    Done::Read(reading) => {
+                        service.read(host, reading, tairix_rt::clock_get(), authority);
+                    }
+                    Done::Told(told, answer) => {
+                        host.session = session.or(host.session);
+                        let outcome = service.told(host, told, answer);
+                        if let Some(code) = stop_code(outcome, pid) {
+                            return Some(code);
+                        }
+                    }
                 }
-                DegradedField::MemoryPressure => {
-                    "notice: the memory-pressure gauge is unavailable; memory pressure is degraded"
-                }
-                DegradedField::Identity => {
-                    "notice: the system identity is unavailable; the host name and version are degraded"
-                }
-                DegradedField::Uptime => "notice: uptime is unavailable; it is not shown",
-                DegradedField::LoadAverage => {
-                    "notice: the load average is unavailable; it is not shown"
-                }
-                DegradedField::CpuInfo => {
-                    "notice: the CPU inventory is unavailable; core models and frequencies are degraded"
-                }
-                DegradedField::CpuLoad => {
-                    "notice: per-CPU load is unavailable; only the overall CPU figure is shown"
-                }
-                DegradedField::KernelMemory => {
-                    "notice: kernel memory accounting is unavailable; it is not shown"
-                }
-                DegradedField::MemoryTotal => {
-                    "notice: the installed-memory total is unavailable; memory figures are degraded"
-                }
-                DegradedField::Mounts => {
-                    "notice: the mount table is unavailable; volume capacities are not shown"
-                }
-                DegradedField::MemoryPressureBand => {
-                    "notice: the memory-pressure band is unavailable; the pressure banner is degraded"
-                }
-                DegradedField::ReclaimStats => {
-                    "notice: the reclaim ledger is unavailable; the reclaimable share is not shown"
-                }
-                DegradedField::RamzipStats => {
-                    "notice: compressed-memory statistics are unavailable; the compressed tier is not shown"
-                }
-                DegradedField::CacheLedgers => {
-                    "notice: the bounded-cache ledger is unavailable; the reclaim ledger is not shown"
-                }
-                DegradedField::NetInterfaceCounters => {
-                    "notice: per-interface counters are unavailable; the counters block is not shown"
-                }
-                DegradedField::NetSockets => {
-                    "notice: the socket table is unavailable; the socket census is not shown"
-                }
-                DegradedField::NetResolverServers => {
-                    "notice: the configured resolvers are unavailable; they are not shown"
-                }
-                DegradedField::NetTimeServers => {
-                    "notice: the configured time servers are unavailable; they are not shown"
-                }
-                DegradedField::NetStackDefence => {
-                    "notice: connection-defence counters are unavailable; they are not shown"
-                }
-                DegradedField::HardwareTree => {
-                    "notice: the hardware tree is unavailable; the graphics device is not named"
-                }
-                DegradedField::AudioDevices => {
-                    "notice: the sound devices are unavailable; they are not shown"
-                }
-                DegradedField::AudioStreams => {
-                    "notice: the sound streams are unavailable; they are not shown"
-                }
-                DegradedField::VolumeHealth => {
-                    "notice: volume I/O health is unavailable; a failing disk cannot be reported"
-                }
-                DegradedField::VolumeIoStats => {
-                    "notice: volume I/O counters are unavailable; throughput, utilisation and await are not shown"
-                }
-                DegradedField::VolumeIoQueue => {
-                    "notice: volume queue occupancy is unavailable; depth and in-flight requests are not shown"
-                }
-                DegradedField::GpuDeviceStats => {
-                    "notice: graphics device statistics are unavailable; utilisation, memory and hardware layers are not shown"
-                }
-                DegradedField::NetInterfaceFacts => {
-                    "notice: the network interface inventory is unavailable; interfaces are not named"
-                }
-                DegradedField::NetInterfaceState => {
-                    "notice: network interface state is unavailable; link and address state are not shown"
-                }
-                DegradedField::NetInterfaceRates => {
-                    "notice: network throughput is unavailable; rates are not shown"
-                }
-                DegradedField::Seats => {
-                    "notice: the seat list is unavailable; seats are not shown"
-                }
-                DegradedField::ResourceLimits => {
-                    "notice: resource limits are unavailable; they are not shown"
-                }
-                DegradedField::CrashRecords => {
-                    "notice: crash records are unavailable; recent faults are not shown"
-                }
-            };
-            app::report(APP_NAME, reason);
+            }
+            let ask = service.wanted(tairix_rt::clock_get())?;
+            // Carried out here, for want of a worker, its answer is in hand.
+            let landed = host.errands.submit(Errand::Read(ask)).ok()?;
+            service.asked(ask);
+            if !landed {
+                return None;
+            }
         }
     }
 
@@ -987,6 +998,9 @@ mod program {
     /// answered this instance's publish is dropped before it is even
     /// decoded, and so is a frame that does not decode.
     fn drain_commands(service: &mut Service, host: &mut RtHost, authority: &dyn CapabilityQuery) {
+        let Some(session) = host.session else {
+            return;
+        };
         let mut frame = [0u8; SwitchboardCommand::WIRE_LEN];
         let mut sender = [0u8; ORIGIN_WIRE_LEN];
         loop {
@@ -997,13 +1011,6 @@ mod program {
                 "read the command mailbox",
             ) else {
                 return;
-            };
-            let Some(session) = host.session() else {
-                app::report(
-                    APP_NAME,
-                    "dropped a command received before any session was attested",
-                );
-                continue;
             };
             match authenticate_command(&frame[..len], &sender, session) {
                 Ok(command) => service.command(host, command, authority),
@@ -1058,11 +1065,11 @@ mod program {
         }
     }
 
-    /// Build and arm the wait-set this loop parks on: the process's own
-    /// termination signal and the session's per-instance command mailbox.
-    /// The open window's event mailbox joins and leaves the same set as the
-    /// window itself opens and closes.
-    fn arm_wait_set(command_endpoint: u64) -> Result<u64, i32> {
+    /// Build the wait-set this loop parks on, over what it waits on for as
+    /// long as it runs. The session's command mailbox joins once the session
+    /// has answered, and the open window's event mailbox joins and leaves as
+    /// the window opens and closes.
+    fn arm_wait_set() -> Result<u64, i32> {
         let set = tairix_rt::waitset_create();
         if set < 0 {
             return Err(app::fail(
@@ -1085,20 +1092,6 @@ mod program {
                 APP_NAME,
                 EXIT_NO_WAIT_SOURCE,
                 "cannot arm the termination signal wait-set member",
-            ));
-        }
-        if tairix_rt::waitset_ctl(
-            set,
-            WaitSetOp::Add,
-            WaitSourceKind::Port,
-            command_endpoint,
-            WaitToken::Command.as_u64(),
-        ) != 0
-        {
-            return Err(app::fail(
-                APP_NAME,
-                EXIT_NO_COMMANDS,
-                "cannot arm the command mailbox wait-set member",
             ));
         }
         // Arms the band wake and reads the band in force now, so the glyph
@@ -1332,7 +1325,7 @@ mod program {
 
     /// The paint's artwork seam: whatever the worker has already decoded, and
     /// otherwise a recorded decode and the built-in glyph for this frame.
-    struct DeferredArtwork(alloc::sync::Arc<Reads>);
+    struct DeferredArtwork(Arc<Reads>);
 
     impl ArtworkResolver for DeferredArtwork {
         fn resolve(&mut self, key: &ArtworkKey, side: u32) -> Resolved {
@@ -1354,7 +1347,7 @@ mod program {
     /// The thread is *detached* rather than joined: a worker mid-read of a slow
     /// disk would otherwise hold the teardown for as long as that disk takes,
     /// and it leaves at its next turn round its loop anyway.
-    struct ReadsGuard(alloc::sync::Arc<Reads>);
+    struct ReadsGuard(Arc<Reads>);
 
     impl Drop for ReadsGuard {
         fn drop(&mut self) {
@@ -1370,8 +1363,8 @@ mod program {
     /// is a glyph, never a read on the loop — the alternative would stall the
     /// overview once per row on a surface that lists every task on the
     /// machine.
-    fn spawn_reader(reads: &alloc::sync::Arc<Reads>) -> Option<tairix_rt::thread::JoinHandle<()>> {
-        let served = alloc::sync::Arc::clone(reads);
+    fn spawn_reader(reads: &Arc<Reads>) -> Option<tairix_rt::thread::JoinHandle<()>> {
+        let served = Arc::clone(reads);
         match tairix_rt::thread::Thread::spawn(move || served.serve()) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -1464,9 +1457,9 @@ mod program {
     /// The worker's handle is dropped, which detaches it: a reader mid-read of
     /// a slow disk must not hold the teardown for as long as that disk takes,
     /// and it leaves at its next turn round its loop anyway.
-    fn open_reads(set: u64) -> Result<alloc::sync::Arc<Reads>, i32> {
+    fn open_reads(set: u64) -> Result<Arc<Reads>, i32> {
         let keys = tairix_rt::hash_seed().map(tairix_hash::BuildSipHash13::with_seed);
-        let reads = alloc::sync::Arc::new(Reads::new(
+        let reads = Arc::new(Reads::new(
             tairix_rt::sync::WorkerWake::create(),
             keys.unwrap_or(tairix_hash::BuildSipHash13::UNKEYED),
         ));
@@ -1540,7 +1533,7 @@ mod program {
             Ok(pair) => pair,
             Err(code) => return code,
         };
-        let set = match arm_wait_set(commands) {
+        let set = match arm_wait_set() {
             Ok(set) => set,
             Err(code) => return code,
         };
@@ -1549,7 +1542,7 @@ mod program {
             Ok(reads) => reads,
             Err(code) => return code,
         };
-        let _reads_guard = ReadsGuard(alloc::sync::Arc::clone(&reads));
+        let _reads_guard = ReadsGuard(Arc::clone(&reads));
 
         // The desktop this window will be shown on: the screen, the density,
         // and the appearance, before anything is sized or painted, so the
@@ -1562,8 +1555,12 @@ mod program {
             Err(err) => return app::fail(APP_NAME, EXIT_NO_WAIT_SOURCE, err),
         };
 
-        let transport = IpcTransport;
         let authority = RtAuthority;
+        let errands = match open_errands(set, Sampler::new(probe_scopes(&IpcTransport))) {
+            Ok(errands) => errands,
+            Err(code) => return code,
+        };
+        let _errands_guard = WorkerGuard::new(&errands);
         // The artwork budget follows the surface the panel actually draws on,
         // so it is derived from this desktop's own window frame through the
         // one sizing the window itself is opened with.
@@ -1576,9 +1573,9 @@ mod program {
             (desktop, themes),
             (
                 output_bytes,
-                tairix_procinfo::memory_total_for_budget(&transport),
+                tairix_procinfo::memory_total_for_budget(&IpcTransport),
             ),
-            alloc::sync::Arc::clone(&reads),
+            (Arc::clone(&reads), errands),
             shell,
         );
         // The account this session runs as, read once: a task loaded from this
@@ -1588,17 +1585,16 @@ mod program {
             .and_then(|home| core::str::from_utf8(home).ok())
             .map(alloc::string::String::from);
         let uid = tairix_rt::self_origin().ok().map(|origin| origin.uid());
-        let mut service = Service::new(pid, (home, uid), probe_scopes(&transport), &authority);
+        let mut service = Service::new(pid, (home, uid), &authority);
 
         loop {
-            let cycled = service.cycle(&mut host, &transport, tairix_rt::clock_get(), &authority);
-            if let Some(code) = stop_code(cycled, pid) {
+            if let Some(code) = serve_errands(&mut service, &mut host, &authority, pid) {
                 return code;
             }
             step_held(&mut service, &host, tairix_rt::clock_get());
 
             // One present per wake, immediately before parking: whatever the
-            // cycle above and the previous wake's drained events marked is
+            // errands above and the previous wake's drained events marked is
             // shown in a single composition. Placing it here rather than
             // after the drain also covers the deadline-only path, which
             // continues straight back to the top of the loop.
@@ -1624,10 +1620,6 @@ mod program {
                     );
                 }
             };
-            if WaitToken::from_u64(token) == Some(WaitToken::Network) {
-                service.network_moved(&mut host, &transport, &authority);
-                continue;
-            }
             if let Some(code) = on_wake(token, &mut service, &mut host, &reads, &authority) {
                 return code;
             }
@@ -1679,10 +1671,12 @@ mod program {
                 }
             }
             Some(WaitToken::Cue) => service.end_sound_answered(host),
-            // A band that did not move needs no trim, a network edge is served
-            // by the loop before it gets here, and a token the loop never arms
-            // is a spurious wake: re-sample on the next pass.
-            Some(WaitToken::MemoryPressure | WaitToken::Network) | None => {}
+            Some(WaitToken::Network) => service.network_moved(),
+            // What landed is adopted at the top of the loop.
+            Some(WaitToken::Errand) => host.errands.wake().drain(),
+            // A band that did not move needs no trim, and a token the loop
+            // never arms is a spurious wake.
+            Some(WaitToken::MemoryPressure) | None => {}
         }
         None
     }

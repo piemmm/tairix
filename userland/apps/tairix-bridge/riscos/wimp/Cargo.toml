@@ -27,6 +27,9 @@ tairix-collections = { path = "../../../../../lib/collections", version = "=0.0.
 # The 256-colour palette's arithmetic, which a sprite's translation table is
 # given in.
 tairix-vdu = { path = "../../../../../lib/vdu", version = "=0.0.0" }
+# The desktop's screen where it has 256 colours or fewer: its pixels exchanged
+# with a window's surface, and the Wimp's colours its palette.
+tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
 # A post-filter's mask in hexadecimal, as `*Filters` lists it.
 tairix-digits = { path = "../../../../../lib/digits", version = "=0.0.0" }
 
@@ -36,8 +39,6 @@ tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
 # The test session and FileSwitch's modules, which a session the corpus
 # replays on holds.
 tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
-# The VDU drivers, which set the pointer's shape and colours.
-tairix-riscos-vdu = { path = "../vdu", version = "=0.0.0" }
 # The in-memory tree sprite files are served from to a test's session.
 tairix-fscopy = { path = "../../../../../lib/fscopy", version = "=0.0.0", features = ["test-support"] }
 # The chips' absence and the Archimedes's, which the 26-bit sessions a test

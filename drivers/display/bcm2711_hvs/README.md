@@ -92,7 +92,7 @@ its scan-out reads memory through, and the `ConsoleHost` fact.
   so no present call times its work. The engine accounts it instead: every
   layer's pixels at each output's refresh, as the core clock composites them,
   against the clock's ceiling, held for as long as the stack is shown. That is
-  the busy time `GPU_DEVICE_STATS` reports and the Switchboard graphs.
+  the busy time `DISPLAY_DEVICE_STATS` reports and the Switchboard graphs.
 
 ## Limitations
 

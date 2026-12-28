@@ -403,19 +403,6 @@ impl Written {
     }
 }
 
-/// The frames a stream granted `grant` keeps queued to play on without a
-/// gap: the latency granted, at least a `per_second`th of a second's, never
-/// more than its ring holds.
-#[cfg(any(feature = "rt", test))]
-#[must_use]
-pub(crate) fn target_frames(grant: &StreamGrant, per_second: u32) -> u32 {
-    let least = grant.rate.hz().checked_div(per_second).unwrap_or(0);
-    grant
-        .granted_latency_frames
-        .max(least)
-        .min(grant.ring_frames)
-}
-
 /// One open stream.
 ///
 /// Holds the grant and the last state the service reported, and nothing else:

@@ -75,7 +75,7 @@ discipline as adding a syscall (`AGENTS.md` §9, §16.6):
 | `NET_TIME_SERVERS`      | none                   | no      |
 | `VOLUME_IO_STATS`       | none                   | no      |
 | `VOLUME_IO_QUEUE`       | `CAP_SYSINFO_KERNEL`   | yes     |
-| `GPU_DEVICE_STATS`      | `CAP_SYSINFO_HW`       | yes     |
+| `DISPLAY_DEVICE_STATS`  | `CAP_SYSINFO_HW`       | yes     |
 | `GPU_DEVICES`           | none                   | no      |
 | `DMA_UNITS`             | `CAP_SYSINFO_HW`       | yes     |
 | `DMA_GROUPS`            | `CAP_SYSINFO_HW`       | yes     |
@@ -88,6 +88,7 @@ discipline as adding a syscall (`AGENTS.md` §9, §16.6):
 | `SERVICE_STATE`         | none                   | no      |
 | `SERVICE_CLASS`         | none                   | no      |
 | `NET_WIRELESS_STATE`    | `CAP_SYSINFO_GLOBAL`   | yes     |
+| `GPU_DEVICE_STATS`      | `CAP_SYSINFO_HW`       | yes     |
 
 `CAP_SYSINFO_GLOBAL`, `CAP_SYSINFO_KERNEL`, and `CAP_SYSINFO_HW` are
 [`CapabilityId`] values 13, 14, and 15. Self-scoped observers ("list my
@@ -365,7 +366,7 @@ kernel-wide operational state:
   depth because a depth alone does not say whether a device is saturated —
   the reading is `in_flight` against the ceiling its discovered
   `BlkDeviceClass` permits, never a global constant.
-- `GPU_DEVICE_STATS` — one packed `display_ipc::DisplayStats` per graphics
+- `DISPLAY_DEVICE_STATS` — one packed `display_ipc::DisplayStats` per graphics
   device a display service drives: the cumulative `busy_ns` / `idle_ns` —
   the device's own compositor's load where its driver accounts one
   (`engine_load`: a scan-out compositor's share of its throughput the planes
@@ -373,7 +374,9 @@ kernel-wide operational state:
   its present calls — the
   `mem_resident_bytes` / `mem_total_bytes` the driver reports the device
   owns, the `AccelCaps` of its hardware compositor (or their absence,
-  where it has none), and the `DisplayMode` it scans out. The record is
+  where it has none), the `DisplayMode` it scans out, and the clock its
+  compositor runs at with the most it runs at (or that its driver knows
+  none). The record is
   the display service's own reply type rather than a second spelling of
   it, exactly as `RAID_ARRAYS` serves the composer's own
   `RaidArrayRecord`: the service that measures a reading defines it once.
@@ -497,6 +500,13 @@ node's driver bind, the GPU block's endpoint for the node, so a channel
 published under a foreign endpoint is never listed. Like `AUDIO_DEVICES` it is
 ungated: which GPUs a machine has is no principal's secret, and the channel
 itself refuses a caller without `CAP_GPU` ([gpu-v1](gpu.md)).
+
+`GPU_DEVICE_STATS` answers one `GpuDeviceStats` per GPU `GPU_DEVICES` lists: its
+node, and what its driver tells of it — how long work has been on it, the
+clocks it and its way to memory run at, the memory its clients hold, and their
+contexts ([gpu-v1](gpu.md#statistics)). It is gated and audited as
+`DISPLAY_DEVICE_STATS` is, for the same reason. A GPU whose driver does not
+answer in time is left out, so it hides none of the others.
 
 `IRQ_LIST` is gated like `SEAT_LIST` and `HARDWARE_TREE` — on
 `CAP_SYSINFO_HW`, and audited — because each `IrqRecord` names which

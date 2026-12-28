@@ -39,7 +39,7 @@
 /* Canonical query-registry encoding constants (the hashable registry image). */
 #define TAIRIX_SYSINFO_QUERY_NAME_MAX 20u
 #define TAIRIX_SYSINFO_QUERY_RECORD_LEN 26u
-#define TAIRIX_SYSINFO_ENCODED_QUERY_TABLE_LEN 1508u
+#define TAIRIX_SYSINFO_ENCODED_QUERY_TABLE_LEN 1534u
 #define TAIRIX_SYSINFO_LOAD_FIXED_SHIFT 11u
 
 /* Well-known sysinfo-v1 query identifiers (uint16_t). Do not renumber. */
@@ -83,7 +83,7 @@
 #define TAIRIX_SYSINFO_QUERY_NET_TIME_SERVERS ((uint16_t)37u)
 #define TAIRIX_SYSINFO_QUERY_VOLUME_IO_STATS ((uint16_t)38u)
 #define TAIRIX_SYSINFO_QUERY_VOLUME_IO_QUEUE ((uint16_t)39u)
-#define TAIRIX_SYSINFO_QUERY_GPU_DEVICE_STATS ((uint16_t)40u)
+#define TAIRIX_SYSINFO_QUERY_DISPLAY_DEVICE_STATS ((uint16_t)40u)
 #define TAIRIX_SYSINFO_QUERY_GROUP_DIRECTORY ((uint16_t)41u)
 #define TAIRIX_SYSINFO_QUERY_SELF_ACCOUNT ((uint16_t)42u)
 #define TAIRIX_SYSINFO_QUERY_DMA_UNITS ((uint16_t)43u)
@@ -101,6 +101,7 @@
 #define TAIRIX_SYSINFO_QUERY_SERVICE_STATE ((uint16_t)55u)
 #define TAIRIX_SYSINFO_QUERY_SERVICE_CLASS ((uint16_t)56u)
 #define TAIRIX_SYSINFO_QUERY_NET_WIRELESS_STATE ((uint16_t)57u)
+#define TAIRIX_SYSINFO_QUERY_GPU_DEVICE_STATS ((uint16_t)58u)
 
 /* Process lifecycle state carried in a process record (uint8_t). */
 #define TAIRIX_PROCESS_STATE_RUNNABLE ((uint8_t)0u)

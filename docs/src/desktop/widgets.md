@@ -55,16 +55,16 @@ and the bar rather than cut at the panel's edge.
 
 ## Presenting what changed
 
-The gallery is the worked example of an app that presents the rectangle it
+The gallery is the worked example of an app that presents the rectangles it
 repainted instead of its window. The `Run` binary holds one surface for the life
 of the window, and each
 round of input carries a damage region (`tairix_controls::damage::sink()`) that
-the controls and the gallery report into. `tairix_window::present_damage` turns
-that into the rectangle to present: what was reported, clipped to the window;
-the whole window for a first frame or an adopted desktop change, which re-themes
-and re-densifies every pixel; and nothing at all when nothing changed. The draw
-is clipped to that same rectangle, which is sound precisely because the surface
-is retained — every pixel outside it is the one already on screen.
+the controls and the gallery report into. `tairix_window::present_damage_list`
+turns that into the rectangles to present: what was reported, clipped to the
+window; the whole window for a first frame or an adopted desktop change, which
+re-themes and re-densifies every pixel; and nothing at all when nothing
+changed. Each is drawn under a clip of its own, which is sound precisely because
+the surface is retained — every pixel outside it is the one already on screen.
 
 The gallery asks for a present whenever a round reported anything, so a hover
 that changes no value is still shown. A round that changed the view but

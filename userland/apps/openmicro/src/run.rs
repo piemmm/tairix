@@ -39,8 +39,8 @@ mod program {
     use tairix_abi::process::{DOCUMENT_ROLE_ARG, DOCUMENT_WRITABLE_ROLE_ARG, STDIN};
     use tairix_abi::window_ipc::MenuAnchor;
     use tairix_abi::window_ipc::{
-        AlertOutcome, AppMenu, AppMenuItemId, ClipboardKind, DocumentName, MenuOutcome,
-        PickPurpose, PointerAction, WindowEvent, WindowRegion,
+        AlertOutcome, AppMenu, ClipboardKind, DocumentName, PickPurpose, PointerAction,
+        WindowEvent, WindowRegion,
     };
     use tairix_abi::{Errno, ProcId};
     use tairix_browse::MediaType;
@@ -49,7 +49,7 @@ mod program {
     use tairix_input::InputEvent;
     use tairix_machines::assistant::{self as assistance, Assistant};
     use tairix_machines::keeping::Suspends;
-    use tairix_machines::menu::{card_command, card_menu, CardCommand, Effect, Followed};
+    use tairix_machines::menu::{card_command, card_menu, Answered, CardCommand, Effect, Followed};
     use tairix_machines::record::Kept;
     use tairix_machines::shelf::{Entry, LibraryLook, Pictures, Request, Shelf};
     use tairix_machines::state::Suspended;
@@ -90,11 +90,6 @@ mod program {
     pub(crate) const APP_NAME: &str = "OpenMicro";
     /// The library window's title.
     const APP_TITLE: &str = "Open Micro Emulator";
-
-    /// The sound asked to be queued ahead of the device, in frames.
-    pub(crate) const LATENCY_FRAMES: u32 = 2_400;
-    /// The least kept queued: a twenty-fifth of a second.
-    pub(crate) const LEAST_RING_PER_SECOND: u32 = 25;
 
     /// The window channel the windows are served over.
     pub(crate) type Client = WindowClient<app::RtWindowTransport>;
@@ -695,11 +690,7 @@ mod program {
             match win.event(&mut self.client, event, (looks, interval)) {
                 LibraryEvent::Nothing => {}
                 LibraryEvent::Closed => self.close_shelf(),
-                LibraryEvent::Menu {
-                    open_id,
-                    item,
-                    kept,
-                } => self.card_answered(open_id, item, kept),
+                LibraryEvent::Menu(answer) => self.card_answered(answer),
                 LibraryEvent::Request(request) => self.request(request),
             }
         }
@@ -823,25 +814,17 @@ mod program {
             }
         }
 
-        fn card_answered(&mut self, open_id: u64, item: Option<AppMenuItemId>, kept: bool) {
-            let Some(id) = self
-                .card_menu
-                .as_ref()
-                .filter(|card| card.open() == open_id)
-                .map(Followed::kind)
-            else {
+        fn card_answered(&mut self, answer: Answered) {
+            let chosen = library_window::answered(APP_NAME, answer, &mut self.card_menu);
+            let Some((id, item)) = chosen else {
                 return;
             };
-            if !kept {
-                self.card_menu = None;
-            }
-            match item.map(card_command) {
-                None => {}
-                Some(CardCommand::Start) => self.request(Request::Start(id)),
-                Some(CardCommand::Settings) => self.request(Request::Settings(id)),
-                Some(CardCommand::Duplicate) => self.request(Request::Duplicate(id)),
-                Some(CardCommand::Delete) => self.request(Request::Delete(id)),
-                Some(CardCommand::Machine(item)) => match (menu::command(item), self.index(id)) {
+            match card_command(item) {
+                CardCommand::Start => self.request(Request::Start(id)),
+                CardCommand::Settings => self.request(Request::Settings(id)),
+                CardCommand::Duplicate => self.request(Request::Duplicate(id)),
+                CardCommand::Delete => self.request(Request::Delete(id)),
+                CardCommand::Machine(item) => match (menu::command(item), self.index(id)) {
                     (Some(Command::ShowFolder), _) => {
                         if let Some(window) = self.shelf.as_ref().map(LibraryWindow::id) {
                             self.show_folder(id, window);
@@ -868,15 +851,7 @@ mod program {
                 );
                 let window_id = machine.window_id();
                 if let (Some(up), Ok(())) = (machine.menu.as_mut(), built) {
-                    let open = up.open();
-                    if let Some(rows) = up.follow(rows) {
-                        library_window::restate(
-                            &mut self.client,
-                            (APP_NAME, window_id),
-                            open,
-                            rows,
-                        );
-                    }
+                    library_window::follow(&mut self.client, (APP_NAME, window_id), up, rows);
                 }
             }
             let Some(window_id) = self.owner() else {
@@ -888,10 +863,7 @@ mod program {
                 .as_ref()
                 .and_then(|card| self.card_rows(card.kind()));
             if let (Some(card), Some(rows)) = (self.card_menu.as_mut(), rows) {
-                let open = card.open();
-                if let Some(rows) = card.follow(rows) {
-                    library_window::restate(&mut self.client, (APP_NAME, window_id), open, rows);
-                }
+                library_window::follow(&mut self.client, (APP_NAME, window_id), card, rows);
             }
         }
 
@@ -2710,6 +2682,14 @@ mod program {
 
         /// One event for machine window `n`.
         fn machine_event(&mut self, n: usize, event: &WindowEvent) {
+            if let Some(answer) = Answered::of(event) {
+                let up = &mut self.machines[n].menu;
+                let chosen = library_window::answered(APP_NAME, answer, up);
+                if let Some(command) = chosen.and_then(|((), item)| menu::command(item)) {
+                    self.command(n, command);
+                }
+                return;
+            }
             match *event {
                 WindowEvent::CloseRequested { .. } => self.close(n),
                 WindowEvent::Key { key, .. } => self.machines[n].key(&key),
@@ -2729,18 +2709,6 @@ mod program {
                 WindowEvent::Pointer { x, y, action, .. } => {
                     let looks = (self.desktop.scale(), self.themes.active());
                     self.machines[n].pointer((x, y, action), looks);
-                }
-                WindowEvent::MenuChosen { open_id, item, .. } => {
-                    self.machine_menu(n, open_id, Some(item), true);
-                }
-                WindowEvent::MenuClosed {
-                    open_id, outcome, ..
-                } => {
-                    let item = match outcome {
-                        MenuOutcome::Chosen(item) => Some(item),
-                        _ => None,
-                    };
-                    self.machine_menu(n, open_id, item, false);
                 }
                 WindowEvent::Resized {
                     width_px,
@@ -2796,28 +2764,6 @@ mod program {
                     APP_NAME,
                     format_args!("the menu could not be opened ({err})"),
                 ),
-            }
-        }
-
-        fn machine_menu(
-            &mut self,
-            n: usize,
-            open_id: u64,
-            item: Option<AppMenuItemId>,
-            kept: bool,
-        ) {
-            if self.machines[n]
-                .menu
-                .as_ref()
-                .is_none_or(|up| up.open() != open_id)
-            {
-                return;
-            }
-            if !kept {
-                self.machines[n].menu = None;
-            }
-            if let Some(command) = item.and_then(menu::command) {
-                self.command(n, command);
             }
         }
 

@@ -2937,6 +2937,10 @@ pub enum KeyboardMode {
     /// policy, beside the desktop's shortcuts.
     #[default]
     Text,
+    /// As [`Self::Text`], and each key that types nothing — Shift, Ctrl and
+    /// Alt among them — as it goes down and comes up: for an application that
+    /// reads which keys are held beside what they type.
+    TextAndHeld,
     /// Every key going down and coming up — a modifier, a lock and a key that
     /// types nothing among them — and no repeat: a guest machine or a game
     /// repeats what it holds itself. The secure attention key, the capture
@@ -2950,6 +2954,7 @@ impl KeyboardMode {
         match self {
             Self::Text => 0,
             Self::Raw => 1,
+            Self::TextAndHeld => 2,
         }
     }
 
@@ -2958,6 +2963,7 @@ impl KeyboardMode {
         match byte {
             0 => Ok(Self::Text),
             1 => Ok(Self::Raw),
+            2 => Ok(Self::TextAndHeld),
             _ => Err(Errno::OutOfRange),
         }
     }
@@ -8767,6 +8773,22 @@ impl Default for RiscOsMachineMode {
     }
 }
 
+/// How many colours a RISC OS application sees the desktop in, as the user
+/// chose it ([`RiscOsChoices`]).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RiscOsColours {
+    /// As its age suggests: the sixteen of most desktops before RISC OS 3.5
+    /// for software from before it, all of them for any other.
+    #[default]
+    Automatic,
+    /// The desktop's sixteen.
+    Sixteen,
+    /// 256.
+    TwoHundredAndFiftySix,
+    /// Every colour there is.
+    Millions,
+}
+
 /// What the user chose for a RISC OS application: kept with it in the
 /// desktop's registry and carried to the bundle that runs it.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -8776,6 +8798,8 @@ pub struct RiscOsChoices {
     pub profile: RiscOsProfile,
     /// Whether it runs in machine mode.
     pub machine_mode: RiscOsMachineMode,
+    /// The colours it sees the desktop in, where it is not in machine mode.
+    pub colours: RiscOsColours,
 }
 
 impl RiscOsProfile {
@@ -8832,9 +8856,32 @@ impl RiscOsMachineMode {
     }
 }
 
+impl RiscOsColours {
+    /// Its wire byte.
+    const fn wire(self) -> u8 {
+        match self {
+            Self::Automatic => 0,
+            Self::Sixteen => 1,
+            Self::TwoHundredAndFiftySix => 2,
+            Self::Millions => 3,
+        }
+    }
+
+    /// The choice `byte` encodes.
+    const fn of_wire(byte: u8) -> Result<Self, Errno> {
+        match byte {
+            0 => Ok(Self::Automatic),
+            1 => Ok(Self::Sixteen),
+            2 => Ok(Self::TwoHundredAndFiftySix),
+            3 => Ok(Self::Millions),
+            _ => Err(Errno::OutOfRange),
+        }
+    }
+}
+
 impl RiscOsChoices {
     /// Encoded length.
-    pub const WIRE_LEN: usize = 2;
+    pub const WIRE_LEN: usize = 3;
 
     /// Whether the user made any of them: what an application was found to
     /// need is found again, so it is none.
@@ -8845,29 +8892,36 @@ impl RiscOsChoices {
             Self {
                 profile: RiscOsProfile::Declared,
                 machine_mode: RiscOsMachineMode::Automatic(_),
+                colours: RiscOsColours::Automatic,
             }
         )
     }
 
-    /// Its wire form: the profile, then machine mode.
+    /// Its wire form: the profile, machine mode, then the colours.
     #[must_use]
     pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
-        [self.profile.wire(), self.machine_mode.wire()]
+        [
+            self.profile.wire(),
+            self.machine_mode.wire(),
+            self.colours.wire(),
+        ]
     }
 
     /// The choices `wire` encodes.
     ///
     /// # Errors
     ///
-    /// [`Errno::OutOfRange`] for a byte outside either closed set.
+    /// [`Errno::OutOfRange`] for a byte outside its closed set.
     pub const fn from_wire(wire: [u8; Self::WIRE_LEN]) -> Result<Self, Errno> {
         match (
             RiscOsProfile::of_wire(wire[0]),
             RiscOsMachineMode::of_wire(wire[1]),
+            RiscOsColours::of_wire(wire[2]),
         ) {
-            (Ok(profile), Ok(machine_mode)) => Ok(Self {
+            (Ok(profile), Ok(machine_mode), Ok(colours)) => Ok(Self {
                 profile,
                 machine_mode,
+                colours,
             }),
             _ => Err(Errno::OutOfRange),
         }
@@ -8883,13 +8937,15 @@ pub struct RiscOsChoicesChange {
     pub profile: Option<RiscOsProfile>,
     /// Machine mode as chosen, none to keep what is held.
     pub machine_mode: Option<RiscOsMachineMode>,
+    /// The colours chosen, none to keep those held.
+    pub colours: Option<RiscOsColours>,
 }
 
 impl RiscOsChoicesChange {
     /// Encoded length.
-    pub const WIRE_LEN: usize = 2;
+    pub const WIRE_LEN: usize = RiscOsChoices::WIRE_LEN;
 
-    /// The wire byte of a choice the change keeps: outside both closed sets.
+    /// The wire byte of a choice the change keeps: outside every closed set.
     const KEEP: u8 = 0xFF;
 
     /// `held` with the change made to it.
@@ -8898,6 +8954,7 @@ impl RiscOsChoicesChange {
         RiscOsChoices {
             profile: self.profile.unwrap_or(held.profile),
             machine_mode: self.machine_mode.unwrap_or(held.machine_mode),
+            colours: self.colours.unwrap_or(held.colours),
         }
     }
 
@@ -8908,6 +8965,7 @@ impl RiscOsChoicesChange {
         Self {
             profile: later.profile.or(self.profile),
             machine_mode: later.machine_mode.or(self.machine_mode),
+            colours: later.colours.or(self.colours),
         }
     }
 
@@ -8922,7 +8980,11 @@ impl RiscOsChoicesChange {
             Some(machine_mode) => machine_mode.wire(),
             None => Self::KEEP,
         };
-        [profile, machine_mode]
+        let colours = match self.colours {
+            Some(colours) => colours.wire(),
+            None => Self::KEEP,
+        };
+        [profile, machine_mode, colours]
     }
 
     /// The change `wire` encodes.
@@ -8945,9 +9007,17 @@ impl RiscOsChoicesChange {
                 Err(err) => return Err(err),
             },
         };
+        let colours = match wire[2] {
+            Self::KEEP => None,
+            byte => match RiscOsColours::of_wire(byte) {
+                Ok(colours) => Some(colours),
+                Err(err) => return Err(err),
+            },
+        };
         Ok(Self {
             profile,
             machine_mode,
+            colours,
         })
     }
 }
@@ -11308,7 +11378,8 @@ pub fn decode_riscos_seen_reply(
         return Err(Errno::LengthOutOfRange);
     }
     let key = core::num::NonZeroU32::new(read_u32(bytes, 4)).ok_or(Errno::OutOfRange)?;
-    Ok((key, RiscOsChoices::from_wire([bytes[8], bytes[9]])?))
+    let choices = bytes.last_chunk().ok_or(Errno::BufferTooSmall)?;
+    Ok((key, RiscOsChoices::from_wire(*choices)?))
 }
 
 /// Byte offset of the serving session's [`ProcId`] in a connect reply.
@@ -13697,7 +13768,7 @@ mod tests {
 
     use super::{
         decode_offered_file_reply, encode_offered_file_reply, RiscOsChoices, RiscOsChoicesChange,
-        RiscOsMachine, RiscOsMachineMode, RiscOsProfile, RiscOsRole,
+        RiscOsColours, RiscOsMachine, RiscOsMachineMode, RiscOsProfile, RiscOsRole,
         OFFERED_FILE_REPLY_TEXT_OFFSET, OPEN_TARGET_CLAIMANT, OPEN_TARGET_KIND_DOCUMENT,
         OPEN_TARGET_REPLY_CHOICES_END, OPEN_TARGET_REPLY_CHOICES_OFFSET,
         OPEN_TARGET_REPLY_FLAGS_OFFSET, OPEN_TARGET_REPLY_GRANT_OFFSET,
@@ -14621,6 +14692,7 @@ mod tests {
                 machine_mode: Some(super::RiscOsMachineMode::On(
                     super::RiscOsMachine::Archimedes,
                 )),
+                colours: None,
             },
         });
         let words = |args: &[&str]| ElevateWords::new(args).expect("within bounds");
@@ -14666,7 +14738,11 @@ mod tests {
             window_id: 9,
             shape: CursorShape::Text,
         });
-        for mode in [KeyboardMode::Text, KeyboardMode::Raw] {
+        for mode in [
+            KeyboardMode::Text,
+            KeyboardMode::TextAndHeld,
+            KeyboardMode::Raw,
+        ] {
             visit(WindowRequest::SetKeyboardMode { window_id: 9, mode });
         }
         for locked in [true, false] {
@@ -16769,21 +16845,22 @@ mod tests {
 
     #[test]
     fn the_keyboard_mode_and_pointer_lock_round_trip_and_refuse_what_they_must() {
-        let mode = WindowRequest::SetKeyboardMode {
-            window_id: 9,
-            mode: KeyboardMode::Raw,
-        };
+        let mode = |mode| WindowRequest::SetKeyboardMode { window_id: 9, mode };
         let lock = WindowRequest::LockPointer {
             window_id: 9,
             locked: true,
         };
-        for request in [mode, lock] {
+        for (request, first_unknown) in [
+            (mode(KeyboardMode::Raw), 3),
+            (mode(KeyboardMode::TextAndHeld), 3),
+            (lock, 2),
+        ] {
             assert_eq!(WindowRequest::from_bytes(&request.frame()), Ok(request));
             let mut zero_id = request.frame();
             zero_id[8..16].copy_from_slice(&0u64.to_le_bytes());
             assert_eq!(WindowRequest::from_bytes(&zero_id), Err(Errno::OutOfRange));
             let mut unknown = request.frame();
-            unknown[SEAT_SETTING_OFFSET] = 2;
+            unknown[SEAT_SETTING_OFFSET] = first_unknown;
             assert_eq!(WindowRequest::from_bytes(&unknown), Err(Errno::OutOfRange));
             assert_eq!(
                 WindowRequest::from_bytes(&request.frame().over_long(1)),
@@ -19890,14 +19967,17 @@ mod tests {
             RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Declared),
                 machine_mode: Some(RiscOsMachineMode::Off),
+                colours: None,
             },
             RiscOsChoicesChange {
                 profile: None,
                 machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+                colours: None,
             },
             RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Bits26),
                 machine_mode: None,
+                colours: None,
             },
         ] {
             let remember = WindowRequest::RememberRiscOsChoices {
@@ -19915,6 +19995,7 @@ mod tests {
             (REQUEST_HEADER_LEN, 0, "a zero key"),
             (REQUEST_HEADER_LEN + 4, 3, "an unknown profile"),
             (REQUEST_HEADER_LEN + 5, 4, "an unknown machine mode"),
+            (REQUEST_HEADER_LEN + 6, 4, "unknown colours"),
             (
                 REQUEST_HEADER_LEN + 5,
                 0xFE,
@@ -19960,9 +20041,22 @@ mod tests {
                 let choices = RiscOsChoices {
                     profile,
                     machine_mode,
+                    colours: RiscOsColours::Automatic,
                 };
                 assert_eq!(choices.made(), chosen, "{choices:?}");
             }
+        }
+        for colours in [
+            RiscOsColours::Sixteen,
+            RiscOsColours::TwoHundredAndFiftySix,
+            RiscOsColours::Millions,
+        ] {
+            let choices = RiscOsChoices {
+                colours,
+                ..RiscOsChoices::default()
+            };
+            assert!(choices.made(), "{colours:?}");
+            assert_eq!(RiscOsChoices::from_wire(choices.to_wire()), Ok(choices));
         }
     }
 
@@ -19971,48 +20065,68 @@ mod tests {
         let held = RiscOsChoices {
             profile: RiscOsProfile::Bits32,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         };
         assert_eq!(RiscOsChoicesChange::default().applied_to(held), held);
         let machine_off = RiscOsChoicesChange {
             profile: None,
             machine_mode: Some(RiscOsMachineMode::Off),
+            colours: None,
         };
         assert_eq!(
             machine_off.applied_to(held),
             RiscOsChoices {
                 profile: RiscOsProfile::Bits32,
                 machine_mode: RiscOsMachineMode::Off,
+                colours: RiscOsColours::Automatic,
             },
             "the profile chosen since is kept"
         );
         let profile = RiscOsChoicesChange {
             profile: Some(RiscOsProfile::Declared),
             machine_mode: None,
+            colours: None,
         };
         assert_eq!(
             profile.applied_to(held),
             RiscOsChoices {
                 profile: RiscOsProfile::Declared,
                 machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+                colours: RiscOsColours::Automatic,
             }
         );
-        assert_eq!(profile.to_wire(), [0, 0xFF]);
-        assert_eq!(machine_off.to_wire(), [0xFF, 2]);
+        assert_eq!(profile.to_wire(), [0, 0xFF, 0xFF]);
+        assert_eq!(machine_off.to_wire(), [0xFF, 2, 0xFF]);
         assert_eq!(
             machine_off.then(profile),
             RiscOsChoicesChange {
                 profile: Some(RiscOsProfile::Declared),
                 machine_mode: Some(RiscOsMachineMode::Off),
+                colours: None,
             },
             "a later change keeps what it does not name of the one before"
         );
         let machine_on = RiscOsChoicesChange {
             profile: None,
             machine_mode: Some(RiscOsMachineMode::On(RiscOsMachine::Archimedes)),
+            colours: None,
         };
         assert_eq!(machine_off.then(machine_on), machine_on, "and wins");
+        let coloured = RiscOsChoicesChange {
+            colours: Some(RiscOsColours::Sixteen),
+            ..RiscOsChoicesChange::default()
+        };
+        assert_eq!(coloured.to_wire(), [0xFF, 0xFF, 1]);
         assert_eq!(
-            RiscOsChoicesChange::from_wire([0xFF, 0xFF]),
+            machine_off.then(coloured).applied_to(held),
+            RiscOsChoices {
+                profile: RiscOsProfile::Bits32,
+                machine_mode: RiscOsMachineMode::Off,
+                colours: RiscOsColours::Sixteen,
+            }
+        );
+        assert_eq!(
+            RiscOsChoicesChange::from_wire([0xFF; RiscOsChoicesChange::WIRE_LEN]),
             Ok(RiscOsChoicesChange::default())
         );
     }
@@ -20087,6 +20201,7 @@ mod tests {
         let choices = RiscOsChoices {
             profile: RiscOsProfile::Bits26,
             machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+            colours: RiscOsColours::Automatic,
         };
         let seen = encode_riscos_seen_reply(Ok((key, choices)));
         assert_eq!(decode_riscos_seen_reply(&seen), Ok((key, choices)));
@@ -20197,19 +20312,21 @@ mod tests {
             RiscOsChoices::default(),
             RiscOsChoices {
                 profile: RiscOsProfile::Bits32,
-                machine_mode: RiscOsMachineMode::Automatic(None),
+                ..RiscOsChoices::default()
             },
             RiscOsChoices {
                 profile: RiscOsProfile::Bits26,
                 machine_mode: RiscOsMachineMode::On(RiscOsMachine::Archimedes),
+                colours: RiscOsColours::Millions,
             },
             RiscOsChoices {
-                profile: RiscOsProfile::Declared,
                 machine_mode: RiscOsMachineMode::Off,
+                colours: RiscOsColours::Sixteen,
+                ..RiscOsChoices::default()
             },
             RiscOsChoices {
-                profile: RiscOsProfile::Declared,
                 machine_mode: RiscOsMachineMode::Automatic(Some(RiscOsMachine::Archimedes)),
+                ..RiscOsChoices::default()
             },
         ];
         for (writable, role, key, choices) in [
@@ -20268,16 +20385,13 @@ mod tests {
                 OPEN_TARGET_RUN | OPEN_TARGET_CLAIMANT,
                 "run and a claimant at once",
             ),
-            (
-                OPEN_TARGET_REPLY_CHOICES_OFFSET,
-                3,
-                "a profile outside the set",
-            ),
+            (OPEN_TARGET_REPLY_CHOICES_OFFSET, 3, "an unknown profile"),
             (
                 OPEN_TARGET_REPLY_CHOICES_OFFSET + 1,
                 4,
                 "an unknown machine mode",
             ),
+            (OPEN_TARGET_REPLY_CHOICES_OFFSET + 2, 4, "unknown colours"),
             (OPEN_TARGET_REPLY_CHOICES_END, 1, "a byte past the choices"),
             (OPEN_TARGET_REPLY_GRANT_OFFSET, 0, "no delegation"),
         ] {

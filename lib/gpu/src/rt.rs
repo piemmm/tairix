@@ -4,7 +4,10 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use tairix_abi::gpu::{GPU_MAX_REQUEST, GPU_REGION_MAX, GPU_REGION_MIN};
+use tairix_abi::gpu::{
+    encode_stats_reply, GpuUsage, GPU_MAX_REQUEST, GPU_REGION_MAX, GPU_REGION_MIN,
+    GPU_STATS_REQUEST,
+};
 use tairix_abi::time::NO_TIMEOUT_NS;
 use tairix_abi::{Errno, ProcId, WaitSetOp, WaitSourceKind};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
@@ -28,10 +31,12 @@ const _: () = assert!(GPU_REGION_MAX >= tairix_spirv::MAX_MODULE_BYTES);
 const ENDPOINT_TOKEN: u64 = 1;
 const PEER_EXIT_TOKEN: u64 = 2;
 const WAKE_TOKEN: u64 = 3;
+const STATS_TOKEN: u64 = 4;
 
 /// The kernel's channel, as the runtime serves it.
 struct RtChannel {
     endpoint: u64,
+    stats: u64,
     wake: WorkerWake,
 }
 
@@ -95,6 +100,10 @@ impl Channel for RtChannel {
         let _ = tairix_rt::call_reply(self.endpoint, ticket, frame);
     }
 
+    fn tell(&self, ticket: u64, usage: Result<GpuUsage, Errno>) {
+        let _ = tairix_rt::call_reply(self.stats, ticket, &encode_stats_reply(usage));
+    }
+
     fn map(
         &self,
         client: ProcId,
@@ -130,15 +139,21 @@ impl Channel for RtChannel {
     }
 }
 
-/// Serve `device` on `endpoint`, a GPU's device channel its driver bound, for
-/// the life of the process: its requests run on as many as `workers` threads
-/// `threads` starts, at most [`MAX_SERVE_WORKERS`].
+/// Serve `device` on `endpoint`, a GPU's device channel its driver bound, and
+/// what it does on `stats`, its statistics endpoint, for the life of the
+/// process: requests run on as many as `workers` threads `threads` starts, at
+/// most [`MAX_SERVE_WORKERS`].
 ///
 /// # Errors
 ///
 /// Why the loop could not go on: a device not in this process, a wake or
 /// wait set the kernel refused, or a channel lost.
-pub fn serve(device: &Device, endpoint: u64, threads: &dyn Spawn, workers: usize) -> Errno {
+pub fn serve(
+    device: &Device,
+    (endpoint, stats): (u64, u64),
+    threads: &dyn Spawn,
+    workers: usize,
+) -> Errno {
     let Some(local) = device.served.clone() else {
         return Errno::NotSupported;
     };
@@ -152,6 +167,7 @@ pub fn serve(device: &Device, endpoint: u64, threads: &dyn Spawn, workers: usize
     };
     for (kind, id, token) in [
         (WaitSourceKind::Endpoint, endpoint, ENDPOINT_TOKEN),
+        (WaitSourceKind::Endpoint, stats, STATS_TOKEN),
         (WaitSourceKind::PeerExit, 0, PEER_EXIT_TOKEN),
         (WaitSourceKind::Stream, u64::from(read), WAKE_TOKEN),
     ] {
@@ -160,18 +176,14 @@ pub fn serve(device: &Device, endpoint: u64, threads: &dyn Spawn, workers: usize
             return Errno::from_syscall(joined);
         }
     }
-    let channel = Arc::new(RtChannel { endpoint, wake });
-    let server = Server::new(Arc::clone(&local), Arc::clone(&channel) as Arc<dyn Channel>);
+    let channel = Arc::new(RtChannel {
+        endpoint,
+        stats,
+        wake,
+    });
+    let server = Server::new(local, Arc::clone(&channel) as Arc<dyn Channel>);
     let workers = server.start_workers(threads, workers.min(MAX_SERVE_WORKERS));
-    run(
-        &server,
-        &mut RtKernel {
-            set,
-            endpoint,
-            channel,
-        },
-        workers,
-    )
+    run(&server, &mut RtKernel { set, channel }, workers)
 }
 
 /// What the serve loop takes from the kernel.
@@ -187,12 +199,14 @@ trait Kernel {
     fn exited(&mut self) -> Option<ProcId>;
     /// Take the runtime's wake.
     fn woken(&mut self);
+    /// One question queued on the statistics endpoint, one that asks for
+    /// anything else refused here.
+    fn asked(&mut self) -> Result<Option<u64>, Errno>;
 }
 
 /// The kernel's own wait set and channel.
 struct RtKernel {
     set: u64,
-    endpoint: u64,
     channel: Arc<RtChannel>,
 }
 
@@ -202,11 +216,11 @@ impl Kernel for RtKernel {
     }
 
     fn receive(&mut self, request: &mut [u8]) -> Result<Option<ServedCall>, Errno> {
-        tairix_rt::call_recv_ready(self.endpoint, request)
+        tairix_rt::call_recv_ready(self.channel.endpoint, request)
     }
 
     fn caller(&mut self, ticket: u64) -> Result<ProcId, Errno> {
-        tairix_rt::peer_origin(self.endpoint, ticket).map(|origin| origin.proc_id())
+        tairix_rt::peer_origin(self.channel.endpoint, ticket).map(|origin| origin.proc_id())
     }
 
     fn exited(&mut self) -> Option<ProcId> {
@@ -216,12 +230,24 @@ impl Kernel for RtKernel {
     fn woken(&mut self) {
         self.channel.wake.drain();
     }
+
+    fn asked(&mut self) -> Result<Option<u64>, Errno> {
+        let mut request = [0u8; GPU_STATS_REQUEST.len()];
+        let Some(call) = tairix_rt::call_recv_ready(self.channel.stats, &mut request)? else {
+            return Ok(None);
+        };
+        if request.get(..call.len) == Some(&GPU_STATS_REQUEST[..]) {
+            return Ok(Some(call.ticket));
+        }
+        self.channel.tell(call.ticket, Err(Errno::BadMagic));
+        Ok(None)
+    }
 }
 
 /// Serve on `kernel` until its channel is lost, one source a turn: the wait
 /// hands its ready sources out in turn, and the soonest deadline is looked at
-/// before each wait, so no stream of calls holds back an exit, a wake or the
-/// watchdog.
+/// before each wait, so no stream of calls holds back an exit, a wake, a
+/// question of the device's statistics or the watchdog.
 fn run(server: &Server, kernel: &mut impl Kernel, workers: usize) -> Errno {
     let mut request = [0u8; GPU_MAX_REQUEST];
     loop {
@@ -250,6 +276,11 @@ fn run(server: &Server, kernel: &mut impl Kernel, workers: usize) -> Errno {
                     server.client_exited(peer, None, workers);
                 }
             }
+            STATS_TOKEN => match kernel.asked() {
+                Ok(Some(ticket)) => server.tell(ticket, workers),
+                Ok(None) => {}
+                Err(errno) => return errno,
+            },
             _ => {
                 kernel.woken();
                 server.moved();

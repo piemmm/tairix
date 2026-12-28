@@ -38,11 +38,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
 use tairix_abi::{DriverError, ProcId};
 use tairix_gpu::testing::Cached;
-use tairix_gpu::{Attachable, ClientRegion};
+use tairix_gpu::{Attachable, ClientRegion, Clocks};
 use tairix_log::DiscardSink;
 use tairix_mix::SplitMix64;
 use tairix_rt::sync::{Condvar, Mutex};
@@ -1901,6 +1902,20 @@ impl Platform for Model {
             generation: state.generation,
             state: Arc::clone(&self.state),
         })
+    }
+
+    fn clocks(&self) -> Clocks {
+        let state = self.state.lock();
+        let max_hz = state.knobs.most_hz.unwrap_or(MOST_HZ);
+        let hz = match state.clock {
+            Asked::Work => max_hz,
+            _ => max_hz / 2,
+        };
+        let rate = Some(ClockRate { hz, max_hz });
+        Clocks {
+            own: rate,
+            memory: rate,
+        }
     }
 
     fn work(&self) -> Result<Rates, DriverError> {

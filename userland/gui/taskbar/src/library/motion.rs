@@ -9,18 +9,13 @@
 
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::time::NANOS_PER_MILLI;
-use tairix_geometry::Scale;
+use tairix_geometry::{to_i32, Scale};
 use tairix_proglib::EntryId;
 use tairix_theme::motion::ease_out;
-use tairix_theme::{Fade, Glide, MotionInteraction, MotionTheme, Timeline};
+use tairix_theme::{MotionInteraction, MotionTheme, Timeline};
 
 use super::view::SectionKind;
-
-/// How far the window rises as it opens, in logical pixels.
-pub(crate) const RISE: u32 = 16;
-
-/// How far the window sinks as it closes, in logical pixels.
-pub(crate) const SINK: u32 = 8;
+use crate::surfacing::Surfacing;
 
 /// How far each program rises as the first page cascades in, in logical
 /// pixels.
@@ -135,9 +130,7 @@ pub(crate) struct Stepped {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Motion {
     at_ns: u64,
-    window: Glide,
-    opacity: Fade,
-    departing: bool,
+    window: Surfacing,
     entrance: Option<Entrance>,
     marks: Option<Marks>,
 }
@@ -146,9 +139,7 @@ impl Default for Motion {
     fn default() -> Self {
         Self {
             at_ns: 0,
-            window: Glide::at(0),
-            opacity: Fade::start(0, 0, u8::MAX, u8::MAX),
-            departing: false,
+            window: Surfacing::RESTING,
             entrance: None,
             marks: None,
         }
@@ -161,15 +152,8 @@ impl Motion {
     /// the first page cascades in.
     pub(crate) fn open(&mut self, now_ns: u64, motion: MotionTheme, scale: Scale) {
         let span = motion.duration(MotionInteraction::PanelOpen);
-        let (from, strength) = if self.departing {
-            (self.window.value(now_ns), self.opacity.strength(now_ns))
-        } else {
-            (to_i32(scale.scale_length(RISE)), 0)
-        };
         self.at_ns = now_ns;
-        self.window = Glide::start(now_ns, span, from, 0);
-        self.opacity = Fade::start(now_ns, span, strength, u8::MAX);
-        self.departing = false;
+        self.window.open(now_ns, span, scale);
         self.marks = None;
         self.entrance = Entrance::new(
             now_ns,
@@ -183,11 +167,8 @@ impl Motion {
     /// once.
     pub(crate) fn close(&mut self, now_ns: u64, motion: MotionTheme, scale: Scale) {
         let span = motion.duration(MotionInteraction::PanelClose);
-        let (from, strength) = (self.window.value(now_ns), self.opacity.strength(now_ns));
         self.at_ns = now_ns;
-        self.window = Glide::start(now_ns, span, from, to_i32(scale.scale_length(SINK)));
-        self.opacity = Fade::start(now_ns, span, strength, 0);
-        self.departing = span != 0;
+        self.window.close(now_ns, span, scale);
         self.entrance = None;
         self.marks = None;
     }
@@ -240,23 +221,17 @@ impl Motion {
     /// Land a departure at its end at once, answering whether one was
     /// leaving.
     pub(crate) fn finish_departure(&mut self) -> bool {
-        if !self.departing {
-            return false;
-        }
-        self.window.settle();
-        self.opacity.settle();
-        self.departing = false;
-        true
+        self.window.finish()
     }
 
     /// Whether the closed window is still leaving the screen.
     pub(crate) const fn departing(&self) -> bool {
-        self.departing
+        self.window.departing()
     }
 
     /// Whether the window is still moving or fading.
     pub(crate) const fn placing(&self) -> bool {
-        self.window.running() || self.opacity.running()
+        self.window.moving()
     }
 
     /// Whether the keyboard's mark is moving.
@@ -277,10 +252,7 @@ impl Motion {
     /// How far toward the bar the window stands, and how strongly it is
     /// drawn, at the current frame.
     pub(crate) fn placement(&self) -> (i32, u8) {
-        (
-            self.window.value(self.at_ns),
-            self.opacity.strength(self.at_ns),
-        )
+        self.window.placement(self.at_ns)
     }
 
     /// The strength the mark of `(kind, id)` is drawn at in the current frame,
@@ -305,16 +277,7 @@ impl Motion {
     /// is drawn at its end in this frame and owes nothing after it.
     pub(crate) fn advance(&mut self, now_ns: u64) -> Stepped {
         self.at_ns = now_ns;
-        let placement = self.placing();
-        if self.window.finished(now_ns) {
-            self.window.settle();
-        }
-        if self.opacity.finished(now_ns) {
-            self.opacity.settle();
-        }
-        if self.departing && !self.placing() {
-            self.departing = false;
-        }
+        let placement = self.window.advance(now_ns);
         let content = self.entrance.is_some();
         if self
             .entrance
@@ -342,7 +305,6 @@ impl Motion {
     pub(crate) fn next_frame_in(&self, now_ns: u64, refresh: RefreshRate) -> Option<u64> {
         [
             self.window.next_frame_in(now_ns, refresh),
-            self.opacity.next_frame_in(now_ns, refresh),
             self.entrance
                 .and_then(|entrance| entrance.span.next_frame_in(now_ns, refresh)),
             self.marks
@@ -353,10 +315,6 @@ impl Motion {
         .flatten()
         .min()
     }
-}
-
-fn to_i32(value: u32) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
 }
 
 /// The strength `progress` of the way from `from` to `to`.

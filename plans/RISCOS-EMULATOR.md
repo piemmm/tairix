@@ -103,7 +103,7 @@ an application's own documents folder, the reference harness);
 | RO27.1 | Contexts: one world for the session, and each context's processor, slot, environment, input, screen and suspended SWI its own, switched only where RISC OS could take a callback | done |
 | RO27.2 | Relays that park: a pending relay suspends the program's SWI that made it, performed again with the reply; one inside a nested call waits in place | done |
 | RO27.3 | The protocol: one total codec both ways over `lib/sandbox`, credited input, the screens' damage ring, the relays, launches and quits | done |
-| RO27.4 | The worker: contexts scheduled in turns of emulated instructions, the deadline wait, pacing to the host's clock | done |
+| RO27.4 | The worker: contexts scheduled in turns of the host's clock, the deadline wait, the guest's interrupts and the front end's commands taken by that clock however slowly the guest runs | done |
 | RO27.5 | Containment: a frame that fails validation, a crash or a memory overrun ends the session, reported with the contexts that were running | done |
 | RO28.1 | The bundle: the `app` crate, which the bundle walk finds below up to four grouping folders; `Run` as the front end and as the session worker; `AppInfo` with the capabilities this item uses; the icon, Help in every required locale, the `RISCOS` event range | done |
 | RO28.2 | A session's start carried to its worker whole — the guest's RAM, the next slot, the real time, the zone, the keyboard, the desktop font, the pressure band, the caches' key the front end draws — with the memory policy dividing one ceiling between the guest and the worker; the zone store delegated to any application and the desktop's own zone published | done |
@@ -118,8 +118,8 @@ an application's own documents folder, the reference harness);
 | RO30.2 | The Debugger module's commands: memory shown, altered and listed, `*InitStore`, `*Where`, the register dumps, breakpoints and the `Debug*` prompt | done |
 | RO30.3 | The probe: breakpoints and watches, SWI and service breakpoints, the trace, stepping, stops at boundaries and in nested calls, the look, the protocol's debugger commands and events | done |
 | RO30.4 | The debugger window, on `lib/machines`' `Debugger` over the session's `Machine`, which PCEmulator's window shares | done |
-| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its ARM3, layout, starting mode and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, what software looking for hardware reads of IOC and of the banks nothing is fitted to, the boundary table, the refusal, and the running again in machine mode, unasked where nothing is done twice and offered otherwise | done |
-| RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance, the user's choices of profile and machine mode are kept and honoured | done |
+| RO31 | Machine mode, tier 1: the Archimedes running RISC OS 3.1 (its ARM3, layout, starting mode and version answers), VIDC1's colour registers and MEMC's video and cursor addresses on the frame clock, IOC's timer 1, which every session that runs 26-bit code has, what software looking for hardware reads of IOC and of the banks nothing is fitted to, the boundary table, the refusal, and the running again in machine mode, unasked where nothing is done twice and offered otherwise | done |
+| RO32 | `!App` activation and the RISC OS application registry: double-click runs an application, directories are handed over as subtrees, declared types appear in Open With, resources are handed over at launch, isolation follows provenance, the user's choices of profile, machine mode and colours are kept and honoured | done |
 | RO65 | An Absolute's AIF header held to RISC OS 5's own checks, each recorded first: its workspace and size fields, and what RISC OS 5 does with an image that declares 26-bit in a layout that admits none | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | in progress |
 | RO33.1 | The work area's size in `DesktopInfo`, kept current | done |
@@ -156,13 +156,14 @@ an application's own documents folder, the reference harness);
 | RO62 | DDEUtils, whole: the prefix, long command lines, and throwback over the Wimp's messages | planned |
 | RO40 | The Wimp: windows, redraw, nested windows and panes, icons, the caret, templates, error boxes | done |
 | RO40.1 | The window model: `Wimp_CreateWindow` with every flag, opening, closing and deleting, the session's stack, extents and scroll offsets, `Wimp_GetWindowState`, `GetWindowInfo`, `GetWindowOutline` and `SetExtent`, the virtual screen | done |
-| RO40.2 | Redraw: each window's work area held in a surface, each rectangle drawn on the virtual screen — the desktop's screen memory, which a task may also write straight into — and kept in the surface; `Wimp_RedrawWindow`, `GetRectangle`, `UpdateWindow`, `ForceRedraw` and `BlockCopy`; the rectangle, copy, post-rectangle and post-icon filters; the rectangles drawn crossing to the front end | done |
+| RO40.2 | Redraw: each window's work area held in a surface, each rectangle drawn on the virtual screen — the desktop's screen memory, which a task may also write straight into, in a redraw or between two — and kept in the surface; `Wimp_RedrawWindow`, `GetRectangle`, `UpdateWindow`, `ForceRedraw` and `BlockCopy`; the rectangle, copy, post-rectangle and post-icon filters; the rectangles drawn crossing to the front end | done |
 | RO40.3 | Icons: every kind, validation command, button type and ESG, the borders; `Wimp_CreateIcon`, `DeleteIcon`, `SetIconState`, `GetIconState`, `WhichIcon`, `PlotIcon` and `ResizeIcon`; drawn, selected, shaded and highlighted as genuine RISC OS 5.30 draws them | done |
 | RO40.4 | Templates: `Wimp_OpenTemplate`, `LoadTemplate` and `CloseTemplate`, decoded in the worker and fuzzed | done |
 | RO40.5 | The pointer, the caret and keys: `Mouse_Click` by button type, pointer entering and leaving, `Wimp_GetPointerInfo`, the caret's SWIs, `Key_Pressed`, `Wimp_ProcessKey`, and the Wimp's editing of writable icons | done |
 | RO40.6 | The front end in the TAIRiX look: a TAIRiX window for each open Wimp window, its furniture, scroll bars and stacking as its flags and task give them, the desktop's work area as the virtual screen; the user's moves, resizes, scrolls and closes reaching its task as RISC OS sends them | done |
 | RO40.7 | Error boxes: `Wimp_ReportError` as a desktop alert, holding its task until answered | done |
 | RO40.8 | Nested windows and panes: `Wimp_OpenWindow` and `GetWindowState`'s nested forms, `Wimp_Extend`'s window tree, children drawn within their parent, panes as attached windows | done |
+| RO40.9 | The desktop at each program's own depth, sixteen colours, 256 or 32 bits a pixel, by the user's choice, else its software's age, and deepened for one with more colours to show (decision 13) | done |
 | RO63 | Free, whole: `Free_Register`, `Free_DeRegister` and `*ShowFree`'s desktop window | planned |
 | RO41 | The Wimp: menus in the TAIRiX look | in progress |
 | RO41.1 | The tree between the Wimp and the desktop's chain as RISC OS 5.30 gives it its task: told whole once a turn where it changed, rows stating no function, a child given as its row is reached and `Message_MenuWarning`, a dialogue box as a window child or a tree's root, a writable row as a field, Adjust as the repeatable choice, answers credited in order with the desktop's input, `Message_MenusDeleted` and `Wimp_GetMenuState` | done |
@@ -181,8 +182,8 @@ an application's own documents folder, the reference harness);
 | RO47 | Printing to PDF: PDriver over `lib/drawing` | planned |
 | RO48 | TaskWindows, the command line in a window, and RISC OS programs run from the TAIRiX terminal | planned |
 | RO49 | TextEdit opens and saves tokenised BASIC through `lib/openbasic` | planned |
-| RO50 | Machine mode, tier 2, the timed machine: ARM2 and ARM3 cycles with MEMC's timing and DMA, IOC whole with the keyboard, the rest of VIDC1 and MEMC, raster effects, a modelled machine's speed for any 26-bit program | planned |
-| RO51 | Machine mode, tier 3: the floppy controllers with raw disc images, I²C's CMOS RAM and clock, the RiscPC's IOMD and VIDC20 | planned |
+| RO50 | Machine mode, tier 2, the timed machine: ARM2 and ARM3 cycles with MEMC's timing and DMA, the rest of IOC with the keyboard, the rest of VIDC1 and MEMC, raster effects, a modelled machine's speed for any 26-bit program | planned |
+| RO51 | Machine mode, tier 3: the floppy controllers with raw disc images, I²C's CMOS RAM and clock, the RiscPC's VIDC20 and IOMD past its timer 1 | planned |
 | RO52 | The guest-translation runtime hoisted from PCEmulator into `lib/*`, with PCEmulator moved onto it | planned |
 | RO53 | The ARM translator: A32 and T32 blocks lowered to `lib/codegen`, a code cache keyed by physical page, the compiler sandbox, differential fuzzing | planned |
 | RO54 | Native floating point: binary32 and binary64 in `lib/codegen`'s IR and backends, with FPA, VFP and NEON lowered through them | planned |
@@ -378,9 +379,21 @@ run of items is finished.
       and a background worker keeps its throughput. The threshold is 20,000
       units of work, some hundred times a BASIC idle poll loop's measured 215.
 13. **Presentation and scale.**
-    - The desktop mode a session's Wimp sees is the TAIRiX work area at 32
-      bits per pixel.
-    - Its eigen factor is the one that brings an OS unit nearest its nominal
+    - The desktop mode a session's Wimp sees is the TAIRiX work area. Its
+      depth is each context's, sixteen colours, 256 or 32 bits per pixel,
+      rather than one for everyone, since software from before RISC OS 3.5 was
+      made on a desktop of sixteen. The user's choice for the application
+      decides it; else the first file the context runs does, sixteen colours
+      for one dated before 15 April 1994, when RISC OS 3.5 came out, and 32
+      bits for any other or one with no date. An application is as new as the
+      newer of its `!Run` and `!RunImage`.
+    - A program the user chose no colours for that has ColourTrans make a table
+      onto the desktop from more colours than it sees is shown as many from its
+      next poll, and `Wimp_SetMode` changes its caller's depth alone; every
+      task is told of either as of a mode change. A window's surface holds 32
+      bits per pixel whatever its task sees (§9.3).
+    - The desktop's eigen factor is the one that brings an OS unit nearest its
+      nominal
       1/180 inch at the desktop's scale, judged as a ratio, a pixel at most
       four units: 1 at the reference scale, 0 from 133%. Eigen 0 is RISC OS's
       high-resolution form, in which the Wimp takes `!Sprites11`.
@@ -500,7 +513,9 @@ A profile is chosen for each program a task runs:
 - An AIF image's address-mode word or a module's flags declare it (§4.3).
 - A program that declares nothing — an image without an AIF header, BASIC, an
   Obey file — runs on the 26-bit profile. The classic software that declares
-  nothing predates the declaration.
+  nothing predates the declaration. A built-in module's program in a slot past
+  a 26-bit slot's top, which no 26-bit program could have asked for, runs on
+  the 32-bit one.
 - The user may choose the other profile for an application, as one chooses
   Rosetta for an application. The choice is kept with the application's
   registry entry (RO32), carried with the launch of the line that runs it,
@@ -703,17 +718,26 @@ is fuzzed.
     back as its context runs again. The place's record names its holder and
     is handed on, never given up, so no host refusal leaves the place to
     another area.
-  - **The desktop's screen memory** is one area for the session, its work
-    area at 32 bits a pixel: the virtual screen (§9.3), which every Wimp
-    task's context holds as its area 2. A desktop outgrows the 26-bit window,
-    so it lies where a 32-bit caller's areas go; the first context to show the
-    desktop makes it and the last to leave it removes it. A larger desktop is
-    held on a larger area made before the smaller goes; every context sharing
-    it is told where it lies after any change, and it is shrunk no further
-    than any of them needs.
+  - **The desktop's screen memory** is one area for the session, holding its
+    work area at the deepest any context sharing it sees (decision 13): the
+    virtual screen (§9.3), which every Wimp task's context, and that of a
+    program the desktop starts, holds as its area 2. A desktop outgrows the
+    26-bit window, so it lies where a 32-bit caller's areas go; the first
+    context to show the desktop makes it and the last to leave it removes it.
+    A larger desktop is held on a larger area made before the smaller goes;
+    every context sharing it is told where it lies after any change, and it is
+    shrunk no further than any of them needs.
   - **A context's area 2 changes whole or not at all**: the one it had is set
     aside until the one it takes is in place, and put back where that cannot
     be.
+  - **Screen memory asked for.** A program asks for its own screen's memory
+    while it still shows the desktop, whose memory is the session's: the
+    request moves nothing, is answered as done, and is what its own screen is
+    made with.
+  - **Video memory** is what the layout's screen place holds, as on a Risc PC,
+    told apart from RAM by `OS_Memory` 7 and 8; an Archimedes has none. A
+    26-bit program's own screen is made with all of it where there is the
+    memory, since the software of RISC OS 3.5 to 4 uses it unasked.
 - **Write tracking.** A store into a watched 256-byte granule reports it to
   each watcher, once until taken; the display and the translator watch
   independently.
@@ -777,8 +801,14 @@ is fuzzed.
 - **Events.** `OS_Byte` 13 and 14, delivered through EventV.
 - **Callbacks.** Transient and permanent callbacks run only at callback-safe
   points.
-- **Timed calls.** `OS_CallAfter`, `OS_CallEvery` and TickerV run on the
-  emulated centisecond clock.
+- **The session's clock** (`clock::Moment`) is the host's, in nanoseconds since
+  the session began. RISC OS's count is its whole centiseconds; a screen's
+  frames, the sound's buffers and timer 1 (§12) fall between them, each at its
+  own time. The host is asked every few thousand instructions whether it wants
+  its word, and the worker wants one every millisecond, so an interrupt falls
+  due by the clock and never by the work done.
+- **Timed calls.** `OS_CallAfter`, `OS_CallEvery` and TickerV run on RISC OS's
+  centiseconds.
 - **Masked interrupts.** The kernel's interrupt-driven work — tickers, events,
   keyboard input, vertical sync — is held while the guest masks IRQs, and taken
   when it unmasks them, as hardware holds an interrupt.
@@ -970,6 +1000,8 @@ is fuzzed.
   the RMA itself, and every other type through the `@RunType` alias RISC OS 5
   starts with — Module (`RMRun`), BASIC, Obey, Command (`Exec`), Text,
   Sprite, Desktop, TaskObey and TaskExec — handed the file's canonical name.
+  The first file a context runs settles, by when it was made, how many colours
+  its programs see the desktop in (decision 13).
 - **Obey** (RO19). `*Obey` reads its file through FileSwitch a line at a time,
   or whole with `-c`, puts the parameters in with `lib/obey`'s substitution
   and runs each line through `OS_CLI`; `Obey$Dir` is the name as given up to
@@ -1087,7 +1119,11 @@ is fuzzed.
     starts (decision 16).
 
   The emulator makes `!Boot`'s skeleton where the disc has no `!Boot`, and
-  never writes over the user's files. The boot sets the boot and choices
+  never writes over the user's files. `System$Path` is set in every session
+  before anything is booted, or before a machine's program, which nothing is
+  booted for, to the ROM's resources, since programs are
+  written to stop where it is not; the user's `!System`, booted with the rest
+  of `Resources`, sets it to itself. The boot sets the boot and choices
   variables as the boot application does, obeys `PreDesktop`, then runs each
   object in `PreDesk` — files by their type, then directories by their
   `!Run` — keeping each failure and going on, a program it starts becoming
@@ -1266,7 +1302,10 @@ is fuzzed.
 
 - **Modes.**
   - Numbered modes come from `lib/vdu`'s one table, with their geometry.
-    Mode strings and selectors are `OS_ScreenMode`'s.
+    Mode strings and selectors are `OS_ScreenMode`'s. A selector is shown at
+    any size its screen memory holds and any rate from 40 to 160 Hz, whatever
+    timings the monitor has, since the display is a window. Its lines are whole
+    words, and colours that are another depth's are taken for its own depth's.
   - Depths: 1, 2, 4 and 8 bits per pixel palettised, and every direct-colour
     format RISC OS 5 defines.
   - Screen banks: `OS_Byte` 112 and 113.
@@ -1329,7 +1368,10 @@ is fuzzed.
   - `OS_SpriteOp`, every reason, on system and user areas by name or pointer.
     Areas', headers' and mode words' layouts and forms are `lib/image`'s sprite
     structures; the pixels a mode word gives are read by RISC OS 5.30's recorded
-    rules. An area is held to its block before it is walked, and a sprite held
+    rules. A walk takes no more sprites than the area counts, each on a word.
+    The area's size word gives only the room past what is held, the bare
+    difference, as RISC OS 5.30 reckons it, so one never set gives all there
+    is. A sprite is held
     whole — its bits, its blocks within it, memory behind it — before it is
     plotted or reshaped, reasons 41 to 44 taking its control block as it stands
     as RISC OS 5's do; one that does not hold together is refused where RISC OS
@@ -1362,8 +1404,12 @@ is fuzzed.
     16.16 and summed before it is cut. While output goes to a sprite with no
     palette, the screen's mode and palette are matched.
   - **The 32K rule.** It is the nearest entry by five-bit differences, with
-    each colour's own cell taking its last entry. ColourTrans,
-    InverseTable and BlendTable share it through `vdu/src/inverse.rs`.
+    each colour's own cell taking its last entry. The standard palettes, the
+    default of 256 colours and the desktop's sixteen, have the tables RISC OS 5
+    keeps ready made, each cell matched by the default loadings, held to their
+    recorded checksums. ColourTrans,
+    InverseTable and BlendTable share it through `vdu/src/inverse.rs`. The
+    current palette's table is of the palette as it is, not as last matched.
   - **Palettes as held.** Words keep the low byte they were given, and
     `OS_ReadPalette` reports how each entry shows. A sprite's palette is read
     no further than its pixels' colours.
@@ -1620,9 +1666,24 @@ is fuzzed.
     coordinates, a store straight into the screen's memory included, and
     what a task reads back of the screen, through the drivers or from its
     memory, is its window's. Each rectangle's graphics window counts from
-    the task's origin; a loop's end leaves both windows the whole screen and
-    the origin its corner, as `VDU 26` does. Output a task switched to a
+    the task's origin, its graphics colours are the work area's own and its
+    text goes at the graphics cursor, as after `VDU 5`; a loop's end leaves
+    both windows the whole screen, the origin its corner and text at the
+    graphics cursor. Output a task switched to a
     sprite stays there, and a mode of the task's own is left as it is.
+  - The screen is at the depth the task sees (decision 13), the surface at 32
+    bits per pixel. A pixel of a desktop of 256 colours or fewer is kept with
+    its number beside its colour, and goes back as that number while it still
+    shows that colour, else as the nearest (`vdu/src/desktop.rs`).
+  - An update leaves out what already waits to be drawn again. The rows a
+    rectangle covers cross to the front end once what was drawn is kept in
+    them.
+  - **Between its redraws** a task may draw straight onto the screen, as RISC
+    OS lets it (`wimp/src/outside.rs`). The screen is held back from it until
+    it uses it, and its windows are put there then, so only a task that draws
+    so has them put there. What it writes is taken into its windows as it next
+    calls the Wimp and at the end of each of its turns, and what it draws past
+    them shows nowhere.
   - What of a window lies off the screen is not drawn, as on RISC OS; a
     window part of which was left so is drawn whole again once it is placed
     anew.
@@ -1687,6 +1748,16 @@ is fuzzed.
     `K`-key navigation.
   - `Wimp_PlotIcon`; and the ROM pool's icons (`file_xxx` and their kin),
     which hold only the arrow until they come.
+- **Colours.** The Wimp's sixteen are `lib/vdu`'s until a program sets them,
+  four bits a gun, and are the palette of every desktop of sixteen colours. On
+  a deep desktop a sprite whose palette gives every pixel value its colour is
+  shown in exactly those, and any other in the nearest of the 256 GCOLs; on a
+  lesser one each is shown through ColourTrans's match (`wimp/src/pixtrans.rs`).
+- **One mouse and one keyboard** serve the session's desktop, and every program
+  showing it reads them as its own. What they give waits in the order it came:
+  a program that reads it itself has it first, and the Wimp takes the rest once
+  every task waits in its poll, a change of the buttons only once the click the
+  one before it made has been given.
 - **The caret.** `Wimp_SetCaretPosition` and `Wimp_GetCaretPosition`. The
   input focus follows the TAIRiX window with the keyboard.
 - **Templates.** `Wimp_OpenTemplate`, `Wimp_LoadTemplate` and
@@ -1960,7 +2031,8 @@ is fuzzed.
   of its own and tells the worker how the speaker stands, the frames taken
   counted for the run whatever speaker had them (`tairix_riscos_app::pacing`,
   which also leaves a silent, drained speaker's notices unwatched). The
-  frames the speaker still wants set the sound device's deadline on the
+  speaker's queue deepens where the front end writes late (`plans/SOUND.md`
+  SND27). The frames the speaker still wants set the sound device's deadline on the
   worker's clock, so the stream paces the guest's sound handlers
   (`plans/BEEB.md` decision 8); a session with no speaker fills its buffers
   by the guest's clock.
@@ -2047,9 +2119,11 @@ the host. The boundary is about fidelity, not safety.
   - **Modelled:** VIDC1's palette, border and cursor colour registers, and
     MEMC's video and cursor address generators (`Vinit`, `Vstart`, `Vend`,
     `Cinit`); IRQ A's status and IOC's control register, read, from the
-    interrupts the program has yet to take and the frame clock; and what
-    software looking for hardware reaches where none is fitted — Econet's
-    bank, the I/O extension block's identity and the printer's data latch —
+    interrupts the program has yet to take and the frame clock; IOC's timer 1,
+    the one RISC OS leaves to programs, on the session's clock and raising no
+    interrupt; and what software looking for hardware reaches where none is
+    fitted — Econet's bank, the I/O extension block's identity and the
+    printer's data latch —
     whose reads find the bus's lines high and whose writes reach nothing.
   - **Refused:** the rest of IOC, VIDC1 and MEMC, every other read of the
     chips and the ROMs, writes to the processor vectors, and physically mapped
@@ -2067,19 +2141,21 @@ the host. The boundary is about fidelity, not safety.
     program.
   - **Single-tasking.** A session in machine mode runs one program, with no
     boot, in the kernel's own context, whose screen is the machine's.
-  - **Running again in machine mode.** Outside machine mode the chips' absence stops a privileged
+  - **Running again in machine mode.** Outside machine mode timer 1 answers,
+    since RISC OS leaves it to programs on every machine, and the other chips'
+    absence stops a privileged
     access to their addresses where the layout maps nothing: a translation
     fault anywhere but a stack's guard page, a mapped page's own answer and a
-    guard page's overrun standing as they are. A 32-bit session has no
-    absence: no 26-bit code runs in RISC OS 5's layout, so its programs abort
-    as on RISC OS 5's machines. A 26-bit program
+    guard page's overrun standing as they are. A 32-bit session has neither
+    timer nor absence: no 26-bit code runs in RISC OS 5's layout, so its
+    programs abort as on RISC OS 5's machines. A 26-bit program
     handed over is then run again in machine mode: the front end keeps a
     second descriptor on each handed program or application folder (`fd_dup`),
     a document's with its claimant's, until its task ends.
     - It is moved there unasked only while nothing is done twice by it and
       machine mode may suit it: its launch has shown the user nothing, asked
       for no file to be changed, joined the desktop in no task, and has no
-      other task running. A desktop notice says so while its machine runs.
+      other task running. A desktop notice says so, and leaves once it is read.
     - Anything else is asked about, and so is every program the user turned
       machine mode off for.
     - Either way machine mode is remembered for the application whose code
@@ -2102,9 +2178,10 @@ the host. The boundary is about fidelity, not safety.
     at the modelled machine's clock. MEMC's N- and S-cycle timing and the
     cycles video, cursor and sound DMA take are included. The context is paced
     to the host at that speed, and the translator counts the same cycles (§16).
-  - **IOC, whole:** the interrupt and fast-interrupt controllers, the four
-    timers, the keyboard's serial link with the Archimedes keyboard's own
-    protocol, and the control register's lines except I²C.
+  - **IOC, whole:** the interrupt and fast-interrupt controllers, timer 1's
+    interrupt and the other three timers, the keyboard's serial link with the
+    Archimedes keyboard's own protocol, and the control register's lines
+    except I²C.
     - Interrupts reach the processor vectors the program installs, with the
       kernel's handler as the default claimant.
     - The kernel's timed services then run from IOC's timer and vertical sync
@@ -2261,8 +2338,9 @@ with tests that fail before and pass after (`AGENTS.md` §2.2, §2.18). A new
     `OS_ReadModeVariable` reads, the variables' numbers, the `ModeFlags`
     bits and the default mode. Mode 7 is RISC OS 5's sixteen-colour
     Teletext, 640 by 500.
-  - The default palettes, and the 256-colour modes' arrangement of a pixel's
-    top four bits over the entry its low four select, as RISC OS 5.30 reads
+  - The default palettes, the desktop's sixteen colours with those a sprite of
+    two or four and no palette is shown in, and the 256-colour modes'
+    arrangement of a pixel's top four bits over the entry its low four select, as RISC OS 5.30 reads
     its palette back; `lib/image`'s sixteen-entry sprite palettes take it.
     Modes 3, 6 and 7 are text modes, in which no sprite may be.
   - The 8×8 system character set in TAIRiX's own designs: OpenMicro's for
@@ -2369,8 +2447,9 @@ management stays the window manager's; identity stays manifest-attested.
     the one caller the registry's keys are told, since the claimant's folder
     goes on with the session's own authority.
   - **The user's choices**, made in advance from the context menu of an
-    application's folder — *Machine Mode* ▸ *Automatic*, *On* or *Off*, and
-    *Processor* ▸ *As the Program Declares*, *26-bit* or *32-bit* — or by a
+    application's folder — *Machine Mode* ▸ *Automatic*, *On* or *Off*,
+    *Processor* ▸ *As the Program Declares*, *26-bit* or *32-bit*, and
+    *Colours* ▸ *Automatic*, *16*, *256* or *Millions* — or by a
     program's being run again in machine mode (RO31), which remembers it for
     the application whose code ran, a document's claimant for a document, and
     says so
@@ -2486,7 +2565,8 @@ management stays the window manager's; identity stays manifest-attested.
     CP15's thread registers, its profile), its application slot, its program
     environment with buffers of its own, its input (the keyboard buffer, soft
     keys, the raw keyboard and the key handler's workspace, the mouse and the
-    mouse buffer), its VDU state and a dynamic area 2 of its own, the zero
+    mouse buffer; one showing the desktop reads the desktop's one mouse and
+    keyboard instead), its VDU state and a dynamic area 2 of its own, the zero
     page RISC OS keeps per task and screen (escape, redirection, the VDU's
     colour blocks and changed box, the library words, the domain), the
     `OS_Byte` variables of its screen, keyboard and streams, its GSTrans
@@ -2519,7 +2599,8 @@ management stays the window manager's; identity stays manifest-attested.
   requests (made part way through a paint) wait in place. A SWI's replay is
   bounded; past the bound its relays wait in place.
 - **Scheduling (RO27.4).** The worker (`session/src/worker.rs`) gives each
-  context that can run a turn of `TURN` instructions in turn, and waits on its
+  context that can run a turn in turn, a centisecond of its port's clock and
+  `TURN` instructions at most, and waits on its
   port with the soonest deadline when none can (decision 12). A waiting
   context is woken by what it waits for or its own timed work
   (`Os::deadlines`' `own`: its key repeating, its screen's next frame), one
@@ -2651,7 +2732,8 @@ it (`front::Front`, §15.1).
     on a worker of its own; the font service's reply goes back as it came.
   - **The boot.** A session's first launch is its boot (`Command::Boot`):
     `filing::boot::start` run as a context of its own, on the user's own disc
-    in the shared session and setting `Choices:` alone elsewhere. Every
+    in the shared session and setting `Choices:` and `System:` alone elsewhere.
+    Every
     failure it kept is told before its end, and no other launch is made until
     it has ended. Its screen is a command window's (§9.1), out of sight until
     the boot writes to it, and no prompt holds its end.
@@ -2668,8 +2750,12 @@ it (`front::Front`, §15.1).
   sixteenth or a thirty-second of a 50 Hz field rate, as `VDU 23,0,10` chose.
   Each window's bar, above the picture since the secondary button is the
   guest's Menu, opens its menu: Full Screen, sharp or smooth scaling, pause
-  (`Command::Pause`) and Reset, which ends the context and launches its
-  command line again in the same window.
+  (`Command::Pause`), Reset, which ends the context and launches its
+  command line again in the same window, and the session's debugger (§15.4).
+  It is followed as every machine window's is (`lib/machines`): a click
+  chooses and closes it, a secondary click on a row that acts in place chooses
+  and keeps it up, and its rows are restated as the screen's state changes
+  them.
 - **Input (RO28.5).** A screen takes the raw keyboard: each edge goes to the
   guest as its PC keyboard's low-level key number (`intkey::low_level`), and
   every key and button held is released when the window loses the keyboard.
@@ -2967,12 +3053,15 @@ session from outside it as an in-circuit emulator would.
   boot the production image. `riscos_qemu_aarch64` writes an Obey file at a
   terminal that echoes and then waits at the supervisor prompt, runs it
   through the bridge as the desktop hands a document over, and, once the
-  program's screen is on the desktop, chooses its machine from the slot's
-  *Machines* menu, passing with that window on the desktop too; a status window
-  nobody asked for (`STATUS_OPENED`), a refused screen (`SCREEN_REFUSED`) or the
+  program's screen is on the desktop, opens the session's debugger from the
+  screen's menu, puts it behind the icon bar it covers and chooses the
+  program's machine from the slot's *Machines* menu, passing with all three
+  windows on the desktop; a status window opening before it is asked for
+  (`STATUS_OPENED`), a refused screen (`SCREEN_REFUSED`) or the
   session ending first fails it. A second vertical in the same crate runs a
   program that writes VIDC1, and passes once it has been moved to machine mode
-  unasked, its screen on the desktop and the notice of it taken. Each is to go
+  unasked, its screen on the desktop and the notice of it read and gone by
+  itself. Each is to go
   on to the following:
   1. A first-party `!App` test application, a BASIC Wimp task built by the
      fixture, launches from a test volume.

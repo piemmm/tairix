@@ -239,7 +239,7 @@ fn the_key_handler_s_workspace_and_the_mouse_buffer_are_each_context_s() {
     s.write(workspace, &[0x5A; HANDLER_WORKSPACE as usize]);
     s.kernel
         .os()
-        .pointer_moved(100, 100, 4)
+        .mouse_pointed(100, 100, 4)
         .expect("a button pressed");
     let packets = |s: &mut Session| ok(s, BYTE, &[128, 0xFF ^ crate::input::MOUSE]).r[1];
     let held = packets(&mut s);
@@ -255,6 +255,19 @@ fn the_key_handler_s_workspace_and_the_mouse_buffer_are_each_context_s() {
     switch(&mut s, first);
     assert_eq!(packets(&mut s), held);
     assert_eq!(s.read(workspace, 1), [0x5A]);
+}
+
+/// The key handler's workspace and the mouse buffer lie in the RMA, whose
+/// pages a guest that frees them can give back.
+#[test]
+fn a_guest_giving_up_what_is_kept_for_its_context_keeps_no_context_from_running() {
+    let mut s = session();
+    let first = s.kernel.os().context();
+    let second = launched(&mut s, Bits::Bit32, SLOT_BYTES);
+    s.kernel.os().world.keyboard.workspace = 0xE000_0000;
+    switch(&mut s, first);
+    switch(&mut s, second);
+    assert_eq!(s.kernel.os().end_context(first), Ok(()));
 }
 
 #[test]

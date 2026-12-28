@@ -49,6 +49,8 @@ fn a_disc_with_no_boot_application_is_given_one_and_the_boot_variables() {
         (b"Choices$Dir", "HostFS::Home.$.!Boot.Choices"),
         (b"Choices$Write", "HostFS::Home.$.!Boot.Choices"),
         (b"Choices$Path", "HostFS::Home.$.!Boot.Choices."),
+        (b"System$Dir", "Resources:$.Resources.System"),
+        (b"System$Path", "Resources:$.Resources.System."),
     ] {
         assert_eq!(
             value(&mut os, name).as_deref(),
@@ -261,6 +263,11 @@ fn a_session_with_no_disc_of_its_own_boots_nothing_and_keeps_choices_in_memory()
         Some("HostFS::Choices.$.")
     );
     assert_eq!(value(&mut os, b"Boot$Dir"), None);
+    assert_eq!(
+        value(&mut os, b"System$Path").as_deref(),
+        Some("Resources:$.Resources.System."),
+        "set, as programs insist"
+    );
     assert_eq!(tree.names("/apps"), Vec::<String>::new());
 }
 

@@ -10,6 +10,8 @@ use tairix_riscos_kernel::swi::os::{set_colour, SET_COLOUR};
 use tairix_riscos_kernel::swi::X;
 use tairix_vdu::mode::var;
 
+use crate::colour::Colours;
+
 use super::matching::Look;
 use super::{current, ecf};
 use tairix_riscos_kernel::swi::os::CURRENT_MODE;
@@ -82,10 +84,16 @@ const fn background(r3: u32) -> u32 {
     }
 }
 
-/// `colour` set through `OS_SetColour` with `flags`, a GCOL in a mode whose
-/// GCOLs and colour numbers differ.
-fn set(os: &mut Os<'_>, flags: u32, colour: u32) -> Result<(), Fail> {
-    let mut regs = Regs::new([flags, colour, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+/// `gcol` set through `OS_SetColour` with `flags`, as the pixel value it is.
+fn set(os: &mut Os<'_>, flags: u32, gcol: u32) -> Result<(), Fail> {
+    let pixel = crate::state::with(os, |vdu, _| Ok(Colours::pixel_of_gcol(vdu.format(), gcol)))?;
+    set_as(os, flags, pixel)
+}
+
+/// `OS_SetColour` with `flags` and `value`, what they make of it.
+fn set_as(os: &mut Os<'_>, flags: u32, value: u32) -> Result<(), Fail> {
+    let mut regs = Regs::default();
+    regs.r[..2].copy_from_slice(&[flags, value]);
     os.perform(X | SET_COLOUR, &mut regs)
 }
 
@@ -97,6 +105,6 @@ fn set_pattern(os: &mut Os<'_>, flags: u32, rows: &[u32; 8]) -> Result<(), Fail>
     }
     os.below_supervisor_stack(32, |os, at| {
         os.write_bytes(at, &bytes)?;
-        set(os, flags | set_colour::PATTERN, at)
+        set_as(os, flags | set_colour::PATTERN, at)
     })
 }

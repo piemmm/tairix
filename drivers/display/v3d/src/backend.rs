@@ -12,9 +12,9 @@ use tairix_abi::memory::PAGE_SIZE;
 use tairix_abi::DriverError;
 use tairix_collections::{SlotKey, SlotMap};
 use tairix_gpu::{
-    BufferViewDesc, ClientRegion, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job, Keep,
-    LayoutBinding, Loss, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource,
-    Upkeep,
+    BufferViewDesc, ClientRegion, Clocks, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job,
+    Keep, LayoutBinding, Loss, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc,
+    SetResource, Upkeep,
 };
 use tairix_rt::sync::Mutex;
 
@@ -505,6 +505,10 @@ impl<P: Platform> Hardware for V3d<P> {
     type Set = ();
     type Compute = V3dCompute<P>;
     type Render = V3dRender<P>;
+
+    fn clocks(&self) -> Clocks {
+        self.shared.platform.clocks()
+    }
 
     /// Its domain's table, its arena and the driver's own programs are what
     /// the device keeps for it: a limit short of the last two is refused

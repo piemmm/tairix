@@ -47,7 +47,11 @@ Stability: `experimental`.
   and InternationalKeyboard with its layouts.
 - The rest are subsystems of `Os`: events, callbacks, the clock,
   the kernel heaps, system variables, the environment, `OS_Byte`, `OS_Word`,
-  CMOS, the information and memory SWIs, conversions, text and exceptions.
+  CMOS, the information and memory SWIs, conversions, text and exceptions,
+  and what the session holds of the desktop (`desktop`): its screen memory and
+  the depth each context sees it at, its one mouse and keyboard
+  (`desktop::devices`), and the Wimp's windows, menus and error boxes as they
+  cross to it.
 
 It holds no `unsafe` code. `resources/` holds each module's message file, in
 the emulator's own words, and `resources/Wimp/Sprites22`, the

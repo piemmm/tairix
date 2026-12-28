@@ -49,11 +49,9 @@ use tairix_wm::{Compositor, Corners, Point, PointerCatch, Rect, Scale, Surface, 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TaskbarPresenter {
     bar: Option<WindowId>,
-    popup: Option<WindowId>,
-    /// The rise and strength the popup's window was last placed at.
-    popup_placement: Option<(i32, u8)>,
+    popup: Rising,
     picker: Option<WindowId>,
-    notifications: Option<WindowId>,
+    notifications: Rising,
     readout: Option<WindowId>,
     sound: Option<WindowId>,
     network: Option<WindowId>,
@@ -74,10 +72,9 @@ impl TaskbarPresenter {
     pub const fn new() -> Self {
         Self {
             bar: None,
-            popup: None,
-            popup_placement: None,
+            popup: Rising::DOWN,
             picker: None,
-            notifications: None,
+            notifications: Rising::DOWN,
             readout: None,
             sound: None,
             network: None,
@@ -98,7 +95,7 @@ impl TaskbarPresenter {
     /// popup, or `None` when it is closed (or before its first presentation).
     #[must_use]
     pub const fn popup_window(&self) -> Option<WindowId> {
-        self.popup
+        self.popup.window
     }
 
     /// The compositor window currently showing the open hover window
@@ -114,7 +111,7 @@ impl TaskbarPresenter {
     /// presentation).
     #[must_use]
     pub const fn notifications_window(&self) -> Option<WindowId> {
-        self.notifications
+        self.notifications.window
     }
 
     /// The compositor window currently showing the Switchboard capsule's
@@ -147,9 +144,9 @@ impl TaskbarPresenter {
     pub fn owns_window(&self, window: WindowId) -> bool {
         [
             self.bar,
-            self.popup,
+            self.popup.window,
             self.picker,
-            self.notifications,
+            self.notifications.window,
             self.readout,
             self.sound,
             self.network,
@@ -237,15 +234,7 @@ impl TaskbarPresenter {
         {
             self.owed.picker.merge(owed.picker);
         }
-        if due(&owed.notifications, self.notifications)
-            && !self.present_notifications(
-                compositor,
-                renderer,
-                taskbar,
-                scale,
-                &owed.notifications,
-            )
-        {
+        if !self.present_notifications(compositor, renderer, taskbar, scale, &owed.notifications) {
             self.owed.notifications.merge(owed.notifications);
         }
         if due(&owed.readout, self.readout)
@@ -288,16 +277,11 @@ impl TaskbarPresenter {
         if let Some(id) = self.readout.take() {
             compositor.remove(id);
         }
-        if let Some(id) = self.notifications.take() {
-            compositor.remove(id);
-        }
+        self.notifications.take_down(compositor);
         if let Some(id) = self.picker.take() {
             compositor.remove(id);
         }
-        if let Some(id) = self.popup.take() {
-            compositor.remove(id);
-        }
-        self.popup_placement = None;
+        self.popup.take_down(compositor);
         if let Some(id) = self.bar.take() {
             compositor.remove(id);
         }
@@ -330,16 +314,8 @@ impl TaskbarPresenter {
         placed.is_some()
     }
 
-    /// Present the program-library popup where its motion stands: placed and
-    /// painted while open, moved and faded with the pixels it has while it
-    /// leaves — catching no pointer, since nothing on it acts any more — and
-    /// removed once it has gone.
-    ///
-    /// Placement runs whenever the window owes pixels or its motion stands
-    /// somewhere it was not last placed, because a frame of its rise or fade
-    /// changes where and how strongly it is composited and nothing it draws.
-    /// A present that owes nothing to a window already placed where its
-    /// motion stands lays nothing out.
+    /// Present the program-library popup where its motion stands
+    /// ([`Rising::present`]), taken down once it is closed and gone.
     fn present_popup(
         &mut self,
         compositor: &mut Compositor,
@@ -349,57 +325,15 @@ impl TaskbarPresenter {
         owed: &Repaint,
     ) -> bool {
         let library = taskbar.library();
-        if !library.is_open() && !library.is_departing() {
-            if let Some(id) = self.popup.take() {
-                compositor.remove(id);
-            }
-            self.popup_placement = None;
-            return true;
-        }
-        let placement = library.placement();
-        let standing = self.popup.filter(|&id| compositor.window(id).is_some());
-        if library.is_open()
-            && !due(owed, self.popup)
-            && standing.is_some()
-            && self.popup_placement == Some(placement)
-        {
-            // Owing nothing, and placed where its motion stands: nothing moved.
-            return true;
-        }
-        let layout = taskbar.library_layout(scale);
-        let (rise, opacity) = placement;
-        let origin = layout.placed_at(rise);
-        if !library.is_open() {
-            if let Some(id) = standing {
-                compositor.move_window(id, origin);
-                compositor.set_opacity(id, opacity);
-                compositor.set_pointer_catch(id, PointerCatch::None);
-                self.popup_placement = Some(placement);
-            }
-            return true;
-        }
-        if let Some(id) = standing.filter(|_| !due(owed, self.popup)) {
-            compositor.move_window(id, origin);
-            compositor.set_opacity(id, opacity);
-            compositor.set_pointer_catch(id, PointerCatch::Bounds);
-            self.popup_placement = Some(placement);
-            return true;
-        }
-        let placed = place(
-            compositor,
-            self.popup,
-            (origin, (layout.panel.width, layout.panel.height)),
+        let up = library.is_open() || library.is_departing();
+        self.popup.present(
+            (compositor, taskbar.theme().backdrop_blur()),
+            up.then(|| (library.placement(), library.is_departing())),
             owed,
-            Look::popover(layout.corner_radius, taskbar.theme().backdrop_blur()),
-            |surface, rects| renderer.paint_library(taskbar, &layout, scale, surface, rects),
-        );
-        if let Some(id) = placed {
-            compositor.set_opacity(id, opacity);
-            compositor.set_pointer_catch(id, PointerCatch::Bounds);
-            self.popup = Some(id);
-            self.popup_placement = Some(placement);
-        }
-        placed.is_some()
+            || Some(taskbar.library_layout(scale)),
+            |layout, rise| (layout.placed_at(rise), layout.panel, layout.corner_radius),
+            |layout, surface, rects| renderer.paint_library(taskbar, layout, scale, surface, rects),
+        )
     }
 
     /// Present the hover window picker while it is open, or remove it once
@@ -432,17 +366,8 @@ impl TaskbarPresenter {
         )
     }
 
-    /// Present the notification popover while any notification is raised, or
-    /// remove it once none remain.
-    ///
-    /// The popover opens outward from the notification/clock region at
-    /// [`NotificationsLayout::panel`]'s origin, rounded with
-    /// [`NotificationsLayout::corner_radius`]; when no notification is raised
-    /// the popover window is removed. Fails closed like the others: a render
-    /// whose surface cannot be allocated leaves the existing window untouched.
-    ///
-    /// [`NotificationsLayout::panel`]: tairix_taskbar::NotificationsLayout::panel
-    /// [`NotificationsLayout::corner_radius`]: tairix_taskbar::NotificationsLayout::corner_radius
+    /// Present the notification popover where its motion stands
+    /// ([`Rising::present`]), taken down once no notification is left in it.
     fn present_notifications(
         &mut self,
         compositor: &mut Compositor,
@@ -451,13 +376,14 @@ impl TaskbarPresenter {
         scale: Scale,
         owed: &Repaint,
     ) -> bool {
-        present_popover(
-            &mut self.notifications,
-            compositor,
-            taskbar,
-            taskbar.notifications_layout(scale),
-            |layout| (layout.panel, layout.corner_radius),
+        let notifications = taskbar.notifications();
+        let up = notifications.has_notifications();
+        self.notifications.present(
+            (compositor, taskbar.theme().backdrop_blur()),
+            up.then(|| (notifications.placement(), notifications.is_departing())),
             owed,
+            || taskbar.notifications_layout(scale),
+            |layout, rise| (layout.placed_at(rise), layout.panel, layout.corner_radius),
             |layout, surface, rects| {
                 renderer.paint_notifications(taskbar, layout, scale, surface, rects);
             },
@@ -562,6 +488,97 @@ impl TaskbarPresenter {
                 renderer.paint_network_readout(taskbar, layout, scale, surface, rects);
             },
         )
+    }
+}
+
+/// Where a popover's motion stands: its rise and strength, and whether it is
+/// departing.
+type Standing = ((i32, u8), bool);
+
+/// A popover that rises into place and sinks away: its window, and how its
+/// motion stood when it was last placed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Rising {
+    window: Option<WindowId>,
+    placed: Option<Standing>,
+}
+
+impl Rising {
+    /// No window yet.
+    const DOWN: Self = Self {
+        window: None,
+        placed: None,
+    };
+
+    /// Present the popover while it is `up`, where its motion stands: placed
+    /// and painted while open, moved and faded with the pixels it has while it
+    /// is departing — catching no pointer, since nothing on it acts any more —
+    /// and its window removed once it is neither.
+    ///
+    /// A frame of its motion changes where and how strongly it is composited
+    /// and nothing it draws, so it costs a placement and no paint; one that
+    /// owes nothing to a window already placed there lays nothing out.
+    /// `frame` answers a layout's origin at a rise, its panel and its corner
+    /// radius. A render whose surface cannot be allocated leaves the window
+    /// untouched, and answers so.
+    fn present<L>(
+        &mut self,
+        (compositor, blur_px): (&mut Compositor, u16),
+        up: Option<Standing>,
+        owed: &Repaint,
+        layout: impl FnOnce() -> Option<L>,
+        frame: impl FnOnce(&L, i32) -> (Point, Rect, u32),
+        paint: impl FnOnce(&L, &mut Surface, &[Rect]),
+    ) -> bool {
+        let Some(((rise, opacity), departing)) = up else {
+            self.take_down(compositor);
+            return true;
+        };
+        let existing = self.window.filter(|&id| compositor.window(id).is_some());
+        let paints = !departing && (!owed.is_clean() || existing.is_none());
+        if !paints && (existing.is_none() || self.placed == up) {
+            return true;
+        }
+        let Some(layout) = layout() else {
+            self.take_down(compositor);
+            return true;
+        };
+        let (origin, panel, radius) = frame(&layout, rise);
+        let placed = if paints {
+            place(
+                compositor,
+                existing,
+                (origin, (panel.width, panel.height)),
+                owed,
+                Look::popover(radius, blur_px),
+                |surface, rects| paint(&layout, surface, rects),
+            )
+        } else {
+            existing.inspect(|&id| {
+                compositor.move_window(id, origin);
+            })
+        };
+        let Some(id) = placed else {
+            return false;
+        };
+        compositor.set_opacity(id, opacity);
+        let catch = if departing {
+            PointerCatch::None
+        } else {
+            PointerCatch::Bounds
+        };
+        compositor.set_pointer_catch(id, catch);
+        self.window = Some(id);
+        self.placed = up;
+        true
+    }
+
+    /// Its window removed.
+    fn take_down(&mut self, compositor: &mut Compositor) {
+        if let Some(id) = self.window.take() {
+            compositor.remove(id);
+        }
+        self.placed = None;
     }
 }
 

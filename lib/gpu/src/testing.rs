@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use tairix_abi::gpu::GPU_MAX_REPLY;
+use tairix_abi::gpu::{GpuUsage, GPU_MAX_REPLY};
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Errno, ProcId, PROC_ID_LEN};
 use tairix_inline::ArrayVec;
@@ -427,6 +427,7 @@ type Reply = ArrayVec<u8, GPU_MAX_REPLY>;
 #[derive(Default)]
 struct Line {
     replies: Mutex<Vec<(u64, Reply)>>,
+    told: Mutex<Vec<(u64, Result<GpuUsage, Errno>)>>,
     /// Grant `n` is entry `n - 1`.
     regions: Mutex<Vec<(ProcId, Arc<Bytes>)>>,
     tokens: AtomicU64,
@@ -463,6 +464,10 @@ impl Channel for Line {
         if reply.try_extend_from_slice(frame).is_ok() {
             self.replies.lock().push((ticket, reply));
         }
+    }
+
+    fn tell(&self, ticket: u64, usage: Result<GpuUsage, Errno>) {
+        self.told.lock().push((ticket, usage));
     }
 
     fn map(
@@ -737,6 +742,12 @@ impl Loopback {
             .drain(..)
             .map(|(ticket, reply)| (ticket, reply.to_vec()))
             .collect()
+    }
+
+    /// Every answer given to a question of what the device has done, and not
+    /// yet taken, taken.
+    pub fn take_told(&self) -> Vec<(u64, Result<GpuUsage, Errno>)> {
+        core::mem::take(&mut *self.line.told.lock())
     }
 
     /// Keep room for `count` more replies than are waiting to be taken.

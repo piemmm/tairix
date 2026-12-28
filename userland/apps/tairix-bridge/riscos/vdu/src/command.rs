@@ -4,9 +4,9 @@
 //! an eighth to seven eighths of the screen across and from nine to
 //! twenty-three thirty-seconds of it up, the graphics window left whole.
 //! It is out of sight until its program's first output, which clears it and
-//! homes the cursor in the colours the Wimp asked for, drawn with as
-//! `OS_SetColour` sets them so the VDU variables still report the mode's,
-//! on the desktop's screen, whose colours are direct.
+//! homes the cursor in the colours the Wimp asked for, or the nearest the
+//! screen has, drawn with as `OS_SetColour` sets them so the VDU variables
+//! still report the mode's.
 //! What it shows is what the display gives for its context, the whole
 //! screen once its program's text window reaches past the box, as a program
 //! taking the screen with `VDU 26` does; while the context is set aside it
@@ -20,7 +20,7 @@ use tairix_colour::Rgb;
 use tairix_riscos_kernel::os::{Fail, Os};
 use tairix_riscos_kernel::output::CommandColours;
 
-use crate::colour::Direct;
+use crate::colourtrans::matching::{Loadings, Look};
 use crate::mode::Format;
 use crate::screen::AREA;
 use crate::state::{read, with, Vdu};
@@ -53,6 +53,11 @@ impl Command {
     /// What it shows, where its program has written to it.
     pub(crate) fn shown(&self) -> Option<Area> {
         self.opening.is_none().then_some(self.area)
+    }
+
+    /// The colours it is to open in, where its program has not written to it.
+    pub(crate) const fn unopened(&self) -> Option<CommandColours> {
+        self.opening
     }
 }
 
@@ -87,8 +92,13 @@ pub(crate) fn command_window(os: &mut Os<'_>, colours: Option<CommandColours>) -
     let Some(colours) = colours else {
         return Ok(());
     };
-    let desktop = os.desktop_screen();
-    crate::select::desktop(os, desktop)?;
+    os.show_desktop()?;
+    place(os, colours)
+}
+
+/// A command window opening in `colours` placed on the desktop's screen, its
+/// text window and cursor in it: none on a screen too small for one.
+pub(crate) fn place(os: &mut Os<'_>, colours: CommandColours) -> Result<(), Fail> {
     with(os, |vdu, _| {
         let format = vdu.screen.format;
         let Some(cells) = cells(&format) else {
@@ -96,6 +106,7 @@ pub(crate) fn command_window(os: &mut Os<'_>, colours: Option<CommandColours>) -
         };
         vdu.text.window = cells;
         vdu.text.windowed = true;
+        vdu.text.vdu5 = false;
         vdu.text.editing = None;
         vdu.home();
         vdu.command = Some(Command {
@@ -110,7 +121,7 @@ pub(crate) fn command_window(os: &mut Os<'_>, colours: Option<CommandColours>) -
 }
 
 /// The pixels of `format`'s cells `cells`.
-fn area_of(format: &Format, cells: Window) -> Area {
+pub(crate) fn area_of(format: &Format, cells: Window) -> Area {
     let cell = format.cell();
     Area {
         x: cells.left * cell.size_x,
@@ -187,8 +198,13 @@ pub(crate) fn open(os: &mut Os<'_>) -> Result<(), Fail> {
     {
         return Ok(());
     }
+    let shown = crate::colourtrans::palettes::current(os)?;
+    let pixel = |word| {
+        let wanted = Rgb::from_riscos_word(word);
+        shown.colour_number(wanted, Loadings::DEFAULT, Look::Nearest)
+    };
     with(os, |vdu, os| {
-        let (format, row_bytes) = (vdu.screen.format, row_bytes(vdu));
+        let row_bytes = row_bytes(vdu);
         let Some(command) = vdu.command.as_mut() else {
             return Ok(());
         };
@@ -200,12 +216,8 @@ pub(crate) fn open(os: &mut Os<'_>) -> Result<(), Fail> {
             command.opening = Some(colours);
             return Err(os.no_memory());
         }
-        if format.direct() {
-            let direct = Direct::of(&format);
-            let pixel = |rgb| direct.pack(Rgb::from_riscos_word(rgb).to_array());
-            vdu.colours.text_fore.set = Some(pixel(colours.text));
-            vdu.colours.text_back.set = Some(pixel(colours.background));
-        }
+        vdu.colours.text_fore.set = Some(pixel(colours.text));
+        vdu.colours.text_back.set = Some(pixel(colours.background));
         vdu.clear_text_window(os)
     })?;
     watch(os)
@@ -232,8 +244,8 @@ pub(crate) fn shown(os: &mut Os<'_>) -> bool {
 
 /// What the current context's open command window shows kept, row by row,
 /// as [`tairix_riscos_kernel::output::VduDrivers::set_aside`] asks.
-pub(crate) fn set_aside(os: &mut Os<'_>) -> Result<(), Fail> {
-    with(os, |vdu, os| {
+pub(crate) fn set_aside(os: &mut Os<'_>) {
+    let _ = with(os, |vdu, os| {
         let (line, row_bytes) = (line_bytes(vdu), row_bytes(vdu));
         let base = vdu.screen.base;
         let Some(span) = open_span(vdu).filter(|_| row_bytes > 0) else {
@@ -248,17 +260,19 @@ pub(crate) fn set_aside(os: &mut Os<'_>) -> Result<(), Fail> {
             .kept
             .resize(row_bytes as usize * area.height as usize, 0);
         for (row, kept) in (0..).zip(command.kept.chunks_exact_mut(row_bytes as usize)) {
-            os.read_bytes(first + row * line, kept)?;
+            if os.read_bytes(first + row * line, kept).is_err() {
+                kept.fill(0);
+            }
         }
         command.holding = true;
         Ok(())
-    })
+    });
 }
 
 /// What the current context's command window showed put back, unseen by
 /// the display since the front end has it already, as
 /// [`tairix_riscos_kernel::output::VduDrivers::resumed`] asks.
-pub(crate) fn resumed(os: &mut Os<'_>) -> Result<(), Fail> {
+pub(crate) fn resumed(os: &mut Os<'_>) {
     let Some(span) = read(os, |vdu, _| {
         let held = vdu
             .command
@@ -267,22 +281,22 @@ pub(crate) fn resumed(os: &mut Os<'_>) -> Result<(), Fail> {
         held.and_then(|c| span(vdu, c))
     })
     .flatten() else {
-        return Ok(());
+        return;
     };
-    os.unwatch_area_for_display(AREA, span.clone())?;
-    with(os, |vdu, os| {
+    let _ = os.unwatch_area_for_display(AREA, span.clone());
+    let _ = with(os, |vdu, os| {
         let (line, row_bytes) = (line_bytes(vdu), row_bytes(vdu));
         let first = vdu.screen.base + span.start;
         let Some(command) = vdu.command.as_mut() else {
             return Ok(());
         };
         for (row, kept) in (0..).zip(command.kept.chunks_exact(row_bytes as usize)) {
-            os.write_bytes(first + row * line, kept)?;
+            let _ = os.write_bytes(first + row * line, kept);
         }
         command.holding = false;
         Ok(())
-    })?;
-    os.watch_area_for_display(AREA, span)
+    });
+    let _ = os.watch_area_for_display(AREA, span);
 }
 
 /// The bottom left of what the current context's command window shows, in

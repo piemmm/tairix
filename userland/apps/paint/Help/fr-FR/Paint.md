@@ -52,7 +52,7 @@ modifiée telle qu'elle est stockée : 2, 4, 16 et 256 couleurs et des
 millions de couleurs. Un sprite sans palette propre montre les couleurs du
 bureau RISC OS — pour 16 couleurs, la couleur n est la couleur Wimp n ; pour
 2 couleurs, les couleurs Wimp 0 et 7 ; pour 4 couleurs, les couleurs Wimp 0,
-2, 4 et 7 ; pour 256 couleurs, la disposition de teintes de RISC OS —
+2, 5 et 7 ; pour 256 couleurs, la disposition de teintes de RISC OS —
 jamais une palette de PC. Un sprite dont les pixels sont plus hauts que
 larges, comme en mode 12, est montré ainsi. Un sprite que cet éditeur ne
 peut pas lire, comme un sprite CMJN, est gardé exactement tel quel et

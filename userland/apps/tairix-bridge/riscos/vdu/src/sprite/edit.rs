@@ -88,11 +88,11 @@ impl Target {
     /// checks first, so that a refusal leaves everything as it was.
     pub(crate) fn can_grow(&self, os: &mut Os<'_>, bytes: u64, no_room: Error) -> Result<(), Fail> {
         let block = self.area.block(os)?;
-        let free = u64::from(block.free).saturating_add(bytes);
-        if free > u64::from(block.size) {
+        if bytes > u64::from(block.room()) {
             return Err(os.error(no_room));
         }
-        if !os.writable(self.sprite.at, u64::from(self.area.address(0)) + free) {
+        let end = u64::from(self.area.address(0)) + u64::from(block.free) + bytes;
+        if !os.writable(self.sprite.at, end) {
             return Err(os.error(UNRECOGNISED));
         }
         Ok(())

@@ -35,6 +35,7 @@ mod message;
 mod messages;
 mod mode;
 mod nest;
+mod outside;
 mod pixtrans;
 mod pointer;
 mod poll;
@@ -343,6 +344,8 @@ struct WindowManager {
     text_ink: (u32, u32),
     /// The redraw or update loop in progress.
     redrawing: Option<redraw::Loop>,
+    /// The screen as a task draws on it between its loops.
+    outside: Option<alloc::boxed::Box<canvas::Exchanged>>,
     /// The desktop's face, once looked for.
     font: Option<render::Face>,
     tasks: task::Tasks,
@@ -475,6 +478,7 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             colours: colour::Colours::new(),
             text_ink: (TEXT_BACKGROUND, TEXT_FOREGROUND),
             redrawing: None,
+            outside: None,
             font: None,
             tasks: task::Tasks::new(),
             filters: filter::Filters::new(),
@@ -501,7 +505,7 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     }
     os.set_wake_check(Some(poll::check_wakes));
     os.set_wimp_desktop(Some(shown::DESKTOP));
-    Ok(())
+    colour::publish(os)
 }
 
 /// Its state given up only once the RAM pool is freed, and the hooks it
@@ -516,11 +520,54 @@ fn finalise(os: &mut Os<'_>, _regs: &mut Regs) -> Result<(), Fail> {
     os.rma_free(ram)?;
     os.set_wake_check(None);
     os.set_wimp_desktop(None);
+    os.set_desktop_colours(None);
     os.release_extension::<WindowManager>();
     Ok(())
 }
 
+/// Whether SWI `offset` leaves the caller's windows and what the screen shows
+/// of them as they are, or draws on the screen as the caller itself does.
+const fn leaves_windows(offset: u32) -> bool {
+    matches!(
+        offset,
+        GET_WINDOW_STATE
+            | GET_WINDOW_INFO
+            | GET_WINDOW_OUTLINE
+            | GET_ICON_STATE
+            | WHICH_ICON
+            | GET_POINTER_INFO
+            | GET_CARET_POSITION
+            | DECODE_MENU
+            | GET_MENU_STATE
+            | READ_PALETTE
+            | SET_COLOUR
+            | TEXT_COLOUR
+            | SET_FONT_COLOURS
+            | SET_COLOUR_MAPPING
+            | READ_PIX_TRANS
+            | PLOT_ICON
+            | TEXT_OP
+            | SPRITE_OP
+            | BASE_OF_SPRITES
+            | READ_SYS_INFO
+    )
+}
+
+/// SWI `offset` performed, what the caller drew on the screen since its last
+/// taken into its windows first, and the screen held back from it after.
 fn perform(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
+    if leaves_windows(offset) {
+        return answer(os, offset, regs);
+    }
+    outside::settle(os);
+    let answered = answer(os, offset, regs);
+    if !matches!(answered, Err(Fail::Unwind(_))) {
+        outside::hold_back(os);
+    }
+    answered
+}
+
+fn answer(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
     match offset {
         INITIALISE => task::initialise(os, regs),
         CREATE_WINDOW => window::create(os, regs),

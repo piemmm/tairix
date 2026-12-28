@@ -13,8 +13,8 @@ use crate::dos::setup::default_disk;
 use crate::link::debug::Said;
 use crate::link::layout::Layout;
 use crate::link::{
-    Command, Event, FixedDisk, Form, InsertRefusal, Refusal, Resume, Setup, Unkept, INPUT_WINDOW,
-    TYPE_WINDOW,
+    Command, Event, Fill, FixedDisk, Form, InsertRefusal, Refusal, Resume, Setup, Unkept,
+    INPUT_WINDOW, TYPE_WINDOW,
 };
 use crate::machine::Template;
 use crate::storage::hdc::{LowLevel, Recording};
@@ -342,7 +342,6 @@ fn setup(config: crate::board::BoardConfig, fixed: Option<FixedDisk>) -> Setup {
     Setup {
         config,
         fixed: [fixed, None],
-        audio_target: 2048,
         room: 96 << 20,
         seed: [7; 16],
         band: PressureBand::Normal,
@@ -528,7 +527,10 @@ fn commands_that_arrive_while_a_disk_waits_are_kept_and_applied_after_in_order()
     };
     let ahead = vec![
         encoded(&key),
-        encoded(&Command::Fill { frames: 1 }),
+        encoded(&Command::Fill(Fill {
+            frames: 1,
+            target: 1_881,
+        })),
         encoded(&Command::Hold),
     ];
     front.borrow_mut().ahead = ahead;

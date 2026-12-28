@@ -130,7 +130,7 @@ validates the bytes, so naming the wrong one is refused rather than
 misread. The sprite decoder also takes three readings the format's own
 text does not settle, all stated in its module rustdoc: a sprite with no
 palette shows the desktop's colours (`desktop_palette`), never a PC palette —
-two colours are Wimp colours 0 and 7, four are 0, 2, 4 and 7, sixteen are the
+two colours are Wimp colours 0 and 7, four are 0, 2, 5 and 7, sixteen are the
 sixteen Wimp colours, and 256 are the screen-memory byte's own tint
 arrangement; a palette shorter than the depth needs is the VIDC1 arrangement,
 its last sixteen entries being the hardware registers and a pixel's top four

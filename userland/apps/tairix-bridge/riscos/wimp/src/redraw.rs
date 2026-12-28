@@ -7,19 +7,21 @@
 //! on the screen first, the graphics window set to it, and what was drawn
 //! kept in the surface after. What of a window lies off the screen is not
 //! drawn until it is placed anew. Each rectangle is drawn as RISC OS 5.30
-//! draws it: the rectangle filter told of it, a redraw's cleared to the work
-//! area's colour, the post-rectangle filter told; the task given it; then,
-//! at its next `Wimp_GetRectangle`, the icons drawn over what it drew and the
-//! post-icon filter told. Each rectangle's graphics window counts from the
-//! task's origin, as `VDU 24` does; a loop's end leaves both windows the
-//! whole screen and the origin its corner, as RISC OS 5.30 was probed leaving
-//! them.
+//! draws it: the rectangle filter told of it, the graphics colours made the
+//! work area's own, a redraw's cleared to its background, the post-rectangle
+//! filter told; the task given it; then, at its next `Wimp_GetRectangle`, the
+//! icons drawn over what it drew and the post-icon filter told. Each
+//! rectangle's graphics window counts from the task's origin, as `VDU 24`
+//! does, with text at the graphics cursor; a loop's end leaves both windows
+//! the whole screen and the origin its corner, as RISC OS 5.30 was probed
+//! leaving them.
 
 use tairix_riscos_kernel::desktop::coord;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
-use crate::canvas::{self, Screen};
+use crate::canvas::{self, Exchanged, Screen};
 use crate::filter::Stage;
+use crate::mode::{TEXT_AT_GRAPHICS, WHOLE_SCREEN};
 use crate::rect::{Rect, Region};
 use crate::surface::Surface;
 use crate::window::{self, flag};
@@ -88,7 +90,8 @@ fn on_screen(window: &window::Window, mut rects: Region) -> Region {
 }
 
 /// `Wimp_UpdateWindow`: R1's block's window and work-area box, what of the
-/// box shows drawn over, each rectangle in turn.
+/// box shows drawn over, each rectangle in turn, but for what already waits
+/// to be drawn again.
 pub(crate) fn update_window(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let at = regs.r[1];
     let mut block = [0; 5];
@@ -97,12 +100,11 @@ pub(crate) fn update_window(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail
     let asked = Rect::from_words([x0, y0, x1, y1]);
     let rects = window::with_window(os, handle, |window| {
         let mut rects = Region::new();
-        if let Some(shown) = window.visible_work().intersection(asked) {
-            let (dx, dy) = window.work_to_screen();
-            rects.add(shown.moved(dx, dy), window.visible);
-        }
-        rects
+        let room =
+            rects.add(asked, window.visible_work()) && rects.subtract_region(&window.invalid);
+        room.then(|| on_screen(window, rects))
     })?;
+    let rects = rects.ok_or_else(|| os.no_memory())?;
     begin(os, regs, handle, rects, false)
 }
 
@@ -246,6 +248,7 @@ fn begin(
     clears: bool,
 ) -> Result<(), Fail> {
     end(os)?;
+    os.free_screen();
     let furniture = os.desktop_screen().furniture;
     let region = crate::with(os, |wimp| {
         crate::nest::region_of(&wimp.windows, handle, furniture)
@@ -325,8 +328,9 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
         crate::render::icons(os, handle, given)?;
         crate::filter::rectangle(os, Stage::Icons, handle, owner, given)?;
         if let Some(screen) = screen {
-            canvas::keep(os, screen, surface, visible, given)?;
+            Exchanged::with(os, screen).keep(os, (surface, visible), given)?;
         }
+        damaged(os, handle, given)?;
         crate::nest::composite_rect(os, handle, given)?;
     }
     let Some(rect) = rect else {
@@ -335,14 +339,12 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
         return Ok(());
     };
     if let Some(screen) = screen {
-        canvas::show(os, screen, surface, visible, rect)?;
+        Exchanged::with(os, screen).show(os, (surface, visible), rect)?;
     }
     crate::filter::rectangle(os, Stage::Begun, handle, owner, rect)?;
     crate::render::graphics_window(os, rect)?;
-    damaged(os, handle, rect)?;
-    if clears {
-        draw_background(os, handle, rect)?;
-    }
+    os.write_text(TEXT_AT_GRAPHICS)?;
+    draw_ground(os, handle, rect, clears)?;
     crate::filter::rectangle(os, Stage::Background, handle, owner, rect)?;
     crate::with(os, |wimp| {
         if let Some(running) = wimp
@@ -359,8 +361,10 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
 }
 
 /// The rows of window `handle`'s surface that `rect`, in screen units,
-/// covers marked drawn on for the desktop.
-fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
+/// covers marked drawn on for the desktop: once what was drawn is kept in
+/// them, so a task that draws for longer than its turn shows none of it
+/// half done, and all of it at the end.
+pub(crate) fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
     let eig = os.desktop_screen().eig;
     window::with_window(os, handle, |window| {
         let top = window.visible.y1;
@@ -373,20 +377,28 @@ fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
     })
 }
 
-/// Window `handle`'s background drawn in `rect`, the graphics window: tiled
-/// where its colour is 1 and the pools hold `tile_1`.
-fn draw_background(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
-    let (background, origin) = window::with_window(os, handle, |window| {
-        (window.work_area_colour(), window.work_to_screen())
+/// The graphics colours made window `handle`'s work area's own for its task
+/// to draw `rect`, the graphics window, with; and, where it is to be
+/// `cleared`, its background drawn there: tiled where its colour is 1 and the
+/// pools hold `tile_1`.
+fn draw_ground(os: &mut Os<'_>, handle: u32, rect: Rect, cleared: bool) -> Result<(), Fail> {
+    let (ink, background, origin) = window::with_window(os, handle, |window| {
+        (
+            window.work_area_ink(),
+            window.work_area_colour(),
+            window.work_to_screen(),
+        )
     })?;
+    let tiled = cleared && background == Some(TILED) && crate::render::tile(os, rect, origin)?;
+    crate::colour::set(os, u32::from(ink))?;
     let Some(background) = background else {
         return Ok(());
     };
-    if background == TILED && crate::render::tile(os, rect, origin)? {
-        return Ok(());
+    crate::colour::set(os, crate::colour::BACKGROUND | u32::from(background))?;
+    if cleared && !tiled {
+        os.write_text(&[16])?;
     }
-    crate::colour::set(os, 0x80 | u32::from(background))?;
-    os.write_text(&[16])
+    Ok(())
 }
 
 /// The loop in progress ended where it draws window `handle`, whose surface
@@ -415,12 +427,14 @@ pub(crate) fn end(os: &mut Os<'_>) -> Result<(), Fail> {
     if let Some(given) = running.given {
         if crate::with(os, |wimp| wimp.windows.get(running.window).is_some())? {
             if let Some(screen) = running.screen {
-                canvas::keep(os, screen, running.surface, running.visible, given)?;
+                let shown = (running.surface, running.visible);
+                Exchanged::with(os, screen).keep(os, shown, given)?;
             }
+            damaged(os, running.window, given)?;
             crate::nest::composite_rect(os, running.window, given)?;
         }
     }
-    os.write_text(&[26])
+    os.write_text(WHOLE_SCREEN)
 }
 
 /// `Wimp_ForceRedraw`: R1 to R4's box of window R0, in work-area units, or

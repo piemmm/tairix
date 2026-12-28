@@ -1,9 +1,10 @@
 //! The Archimedes's chips as the built tiers model them, answering in the
 //! guest MMU's device range, and their absence from a session not in machine
-//! mode, which stops a privileged access to their addresses where the tables
-//! map nothing, a stack's guard page aside. An access no built tier models
-//! stops the processor at its instruction, the refusal kept for the session
-//! to say why.
+//! mode, which has timer 1 alone and stops any other privileged access to
+//! their addresses where the tables map nothing, a stack's guard page aside.
+//! An access no built tier models stops the processor at its instruction, the
+//! refusal kept for the session to say why; one timer 1 needs the moment for
+//! stops it to be made again.
 
 use core::ops::Range;
 
@@ -15,9 +16,10 @@ use tairix_riscos_kernel::memory::layout::Layout;
 use tairix_riscos_kernel::os::Os;
 use tairix_riscos_vdu::hardware::{self, Colour, Counts, COLOUR_REGISTERS};
 
-use crate::boundary::{dma_address, place, register_at, Kind, Refusal, Tier, Why};
-use crate::ioc::Ioc;
+use crate::boundary::{dma_address, place, register_at, Kind, Refusal, Register, Tier, Why};
+use crate::ioc::{timer_read, Ioc};
 use crate::memc::{self, Buffer, Memc};
+use crate::timer::{AsksMoment, Timer};
 use crate::vidc::{palette_word, Vidc1};
 
 /// Where the session answers for absent chips: physically mapped RAM and
@@ -49,6 +51,8 @@ pub struct Archimedes {
     drivers: Counts,
     /// The last access refused.
     refused: Option<Refusal>,
+    /// A frame has been latched since the display was last asked for.
+    pub(crate) latched: bool,
     /// The buffer the display was last told it shows, for a new one to
     /// damage every line.
     pub(crate) reported: Option<Buffer>,
@@ -64,9 +68,10 @@ impl Archimedes {
         Self {
             vidc: Vidc1::new(),
             memc: Memc::new(),
-            ioc: Ioc::default(),
+            ioc: Ioc::new(),
             drivers: NO_COUNTS,
             refused: None,
+            latched: false,
             reported: None,
             hourglass_took: None,
             lines: BitVec::new(),
@@ -115,6 +120,14 @@ impl Archimedes {
                 self.memc
                     .write(generator, dma_address(address), &self.drivers)
             }
+            _ if Timer::owns(register) => {
+                let [byte, ..] = word.to_le_bytes();
+                return self
+                    .ioc
+                    .timer
+                    .write(register, byte)
+                    .map_err(|AsksMoment| self.refuse(None));
+            }
             // Nothing the machine fits hears it.
             Kind::PrinterData | Kind::Bank if register.tier(true) == Some(Tier::One) => true,
             _ => return Err(self.refuse(refusal(Why::NotModelled))),
@@ -144,6 +157,11 @@ const fn on_the_bus(value: u32, width: Width) -> u32 {
     }
 }
 
+/// The lanes of `bus` a load of `width` at `address` takes.
+const fn lanes(bus: u32, address: u32, width: Width) -> u32 {
+    bus >> (8 * (address & 3)) & width.mask()
+}
+
 impl Device for Archimedes {
     fn read(
         &mut self,
@@ -157,7 +175,7 @@ impl Device for Archimedes {
         }
         let bus = register_at(address, false, 0).and_then(|register| self.ioc.read(register));
         if let Some(bus) = bus {
-            return Ok(bus >> (8 * (address & 3)) & width.mask());
+            return Ok(lanes(bus, address, width));
         }
         Err(self.refuse(Refusal::at(address, false, 0, Why::NotModelled)))
     }
@@ -184,19 +202,47 @@ impl Device for Archimedes {
     }
 }
 
-/// The chips' absence, from a session not in machine mode: a privileged
-/// access the tables find nothing mapped at stops the program, as one written
-/// for the machine would reach the chips there. A mapped page is memory, and a
-/// stack's guard page is there to abort an overflow, so both abort as the
-/// tables say.
-#[derive(Default)]
+/// The chips' absence, from a session not in machine mode: timer 1, which
+/// RISC OS leaves to programs on every machine, and nothing more. Another
+/// privileged access the tables find nothing mapped at stops the program, as
+/// one written for the machine would reach the chips there. A mapped page is
+/// memory, and a stack's guard page is there to abort an overflow, so both
+/// abort as the tables say.
 pub struct Absent {
     /// The session's layout, learnt before guest code runs.
     layout: Option<&'static Layout>,
+    timer: Timer,
     refused: Option<Refusal>,
 }
 
 impl Absent {
+    const fn new() -> Self {
+        Self {
+            layout: None,
+            timer: Timer::new(),
+            refused: None,
+        }
+    }
+
+    /// The register of timer 1 a privileged access to `address` reaches,
+    /// `refused` what the tables say of it.
+    fn timer_at(&self, address: u32, privileged: bool, refused: Abort) -> Option<Register> {
+        if !self.reaches(address, privileged, refused) {
+            return None;
+        }
+        register_at(address, false, 0).filter(|&register| Timer::owns(register))
+    }
+
+    /// Whether an access to `address`, `refused` by the tables, is one that
+    /// would reach the machine's chips.
+    fn reaches(&self, address: u32, privileged: bool, refused: Abort) -> bool {
+        privileged
+            && refused == Abort::Translation
+            && self
+                .layout
+                .is_some_and(|layout| reaches_chips(layout, address))
+    }
+
     fn refuse(
         &mut self,
         address: u32,
@@ -205,10 +251,7 @@ impl Absent {
         privileged: bool,
         refused: Abort,
     ) -> Abort {
-        let chips = self
-            .layout
-            .is_some_and(|layout| reaches_chips(layout, address));
-        if !privileged || refused != Abort::Translation || !chips {
+        if !self.reaches(address, privileged, refused) {
             return refused;
         }
         let Some(refusal) = Refusal::outside_machine_mode(address, write, value) else {
@@ -223,10 +266,13 @@ impl Device for Absent {
     fn read(
         &mut self,
         address: u32,
-        _width: Width,
+        width: Width,
         privileged: bool,
         refused: Abort,
     ) -> Result<u32, Abort> {
+        if let Some(register) = self.timer_at(address, privileged, refused) {
+            return Ok(lanes(timer_read(&self.timer, register), address, width));
+        }
         Err(self.refuse(address, false, 0, privileged, refused))
     }
 
@@ -238,7 +284,15 @@ impl Device for Absent {
         privileged: bool,
         refused: Abort,
     ) -> Result<(), Abort> {
-        Err(self.refuse(address, true, on_the_bus(value, width), privileged, refused))
+        let word = on_the_bus(value, width);
+        if let Some(register) = self.timer_at(address, privileged, refused) {
+            let [byte, ..] = word.to_le_bytes();
+            return self.timer.write(register, byte).map_err(|AsksMoment| {
+                self.refused = None;
+                Abort::Unmodelled
+            });
+        }
+        Err(self.refuse(address, true, word, privileged, refused))
     }
 
     fn fetch(&mut self, address: u32, privileged: bool, refused: Abort) -> Abort {
@@ -258,13 +312,28 @@ fn reaches_chips(layout: &Layout, address: u32) -> bool {
         .any(|stack| guard(stack).contains(&address))
 }
 
-/// The session's layout learnt by the chips' absence before guest code
-/// runs.
-fn learn_layout(os: &mut Os<'_>) {
+/// The chips' absence told the session's layout before guest code runs, and
+/// its timer the moment where an access asked it.
+fn sync_absent(os: &mut Os<'_>) {
     let layout = os.layout();
+    let asks = asks_absent(os);
+    let now = if asks { Some(os.moment()) } else { None };
     if let Some(absent) = os.chips::<Absent>() {
         absent.layout = Some(layout);
+        absent.timer.learn(now);
     }
+}
+
+/// Whether the chips' absence stopped the processor for the moment it is.
+fn asks_absent(os: &mut Os<'_>) -> bool {
+    os.chips::<Absent>()
+        .is_some_and(|absent| absent.timer.asks())
+}
+
+/// Whether the Archimedes's chips did.
+fn asks(os: &mut Os<'_>) -> bool {
+    os.chips::<Archimedes>()
+        .is_some_and(|chips| chips.ioc.timer.asks())
 }
 
 /// The chips a session modelling `machine` in machine mode answers through,
@@ -282,26 +351,37 @@ pub fn chips(machine: Option<Machine>) -> Option<Chips> {
                 frame: Some(frame),
                 waiting: Some(waiting),
                 sync: Some(sync),
+                asks: Some(asks),
             })
         }
         None => {
-            let device = tairix_collections::try_box(Absent::default()).ok()?;
+            let device = tairix_collections::try_box(Absent::new()).ok()?;
             Some(Chips {
                 device,
                 range: ABSENT,
                 guards: &[],
                 frame: None,
                 waiting: None,
-                sync: Some(learn_layout),
+                sync: Some(sync_absent),
+                asks: Some(asks_absent),
             })
         }
     }
 }
 
-/// A vertical sync: MEMC's pointers latched for the frame, and each colour
-/// register VIDC1 was written with since the last taking effect, unless the
-/// drivers have set it since, as their later write to it would.
+/// A vertical sync: what the chips hold latched, and the picture theirs to
+/// show from here.
 fn frame(os: &mut Os<'_>) {
+    latch(os);
+    if let Some(chips) = os.chips::<Archimedes>() {
+        chips.latched = true;
+    }
+}
+
+/// MEMC's pointers latched for a frame, and each colour register VIDC1 was
+/// written with since the last taking effect, unless the drivers have set it
+/// since, as their later write to it would.
+fn latch(os: &mut Os<'_>) {
     let (Some(counts), Some(placed)) = (hardware::counts(os), hardware::placed(os)) else {
         return;
     };
@@ -332,9 +412,12 @@ fn frame(os: &mut Os<'_>) {
     }
 }
 
-/// Whether the next vertical sync changes what is shown: a colour register
-/// written, or MEMC's pointers to latch anew.
+/// Whether the next vertical sync changes what is shown: the screen stored
+/// into, a colour register written, or MEMC's pointers to latch anew.
 fn waiting(os: &mut Os<'_>) -> bool {
+    if os.display_damaged() {
+        return true;
+    }
     let (Some(counts), Some(placed)) = (hardware::counts(os), hardware::placed(os)) else {
         return false;
     };
@@ -343,17 +426,17 @@ fn waiting(os: &mut Os<'_>) -> bool {
     })
 }
 
-/// The drivers' counts, and the interrupts waiting, taken before guest code
-/// runs, the drivers' state latched first where nothing yet is, so the
-/// first frame begins from it; a colour, `Vstart` or `Vend` they have set
-/// since, which the program has not written this frame, changes from what
-/// they set.
+/// The drivers' counts, the interrupts waiting, and the moment where timer 1
+/// asked it, taken before guest code runs, the drivers' state latched first
+/// where nothing yet is, so the first frame begins from it; a colour, `Vstart`
+/// or `Vend` they have set since, which the program has not written this frame,
+/// changes from what they set.
 fn sync(os: &mut Os<'_>) {
     if os
         .chips::<Archimedes>()
         .is_some_and(|chips| chips.memc.shown().is_none())
     {
-        frame(os);
+        latch(os);
     }
     let Some(counts) = hardware::counts(os) else {
         return;
@@ -370,10 +453,12 @@ fn sync(os: &mut Os<'_>) {
         None
     };
     let placed = if laid_out { hardware::placed(os) } else { None };
-    let (work, tick) = (os.work_done(), os.interrupt_waiting());
+    let (work, tick) = (os.work_done(), os.tick_waiting());
     let synced = hardware::sync_waiting(os);
+    let now = if asks(os) { Some(os.moment()) } else { None };
     if let Some(chips) = os.chips::<Archimedes>() {
         chips.ioc.follow(work, tick, synced);
+        chips.ioc.timer.learn(now);
         if let Some(shown) = shown {
             chips
                 .vidc

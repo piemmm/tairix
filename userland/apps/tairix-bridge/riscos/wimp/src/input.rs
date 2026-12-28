@@ -6,15 +6,21 @@
 //! the Wimp's CMOS settings, and a press held still past the drag delay is a
 //! drag.
 //!
-//! The desktop's input reaches the Window Manager in any context, and while
-//! a task may be running, so what it has the Wimp do to what a task sees —
-//! the caret, a writable icon's text in the task's memory, a radio group's
-//! selection — is an [`Act`] queued in the order the input came and done in
-//! a task's poll, as RISC OS acts on its mouse and keyboard buffers.
+//! What the user does waits while a task runs, in the order it came, for a
+//! program that reads the mouse and keyboard itself, and is taken up once
+//! every task waits in its poll, as RISC OS's Wimp takes its mouse and
+//! keyboard buffers: a change of the buttons only once the click the one
+//! before it made has been given, so the program given the click can read
+//! what came after it.
+//!
+//! It is taken up in any context, so what it has the Wimp do to what a task
+//! sees — the caret, a writable icon's text in the task's memory, a radio
+//! group's selection — is an [`Act`] queued in its turn and done in a
+//! task's poll.
 
-use tairix_riscos_kernel::desktop::held;
 use tairix_riscos_kernel::desktop::wimp::reason::{MOUSE_CLICK, POINTER_ENTERING, POINTER_LEAVING};
-use tairix_riscos_kernel::input::buttons::{ADJUST, MENU, SELECT};
+use tairix_riscos_kernel::desktop::{held, Given, Place};
+use tairix_riscos_kernel::input::buttons::{ADJUST, ALL, MENU, SELECT};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::BYTE;
@@ -297,7 +303,8 @@ const fn apart(a: (i32, i32), b: (i32, i32)) -> u32 {
     }
 }
 
-/// The desktop's input taken: the pointer, keys and the input focus.
+/// The desktop's input: kept for whoever takes it first, the program
+/// running or the Wimp, which takes it up at once where no task runs.
 pub(crate) fn input(os: &mut Os<'_>, event: InputEvent) -> Result<(), Fail> {
     match event {
         InputEvent::Over {
@@ -305,36 +312,74 @@ pub(crate) fn input(os: &mut Os<'_>, event: InputEvent) -> Result<(), Fail> {
             x,
             y,
             buttons,
-        } => over(os, window, (x, y), buttons & (ADJUST | MENU | SELECT))?,
-        InputEvent::Typed { code } => queue(os, Act::Key { code })?,
-        InputEvent::Focus { window } => queue(os, Act::Focus { window })?,
-        InputEvent::Left { window } => left(os, window)?,
-        InputEvent::BarClick { icon, button } => crate::bar::clicked(os, icon, button)?,
-        InputEvent::Key(_)
-        | InputEvent::Transition { .. }
-        | InputEvent::Pointer { .. }
-        | InputEvent::Motion { .. } => {}
+        } => {
+            if let Some(at) = place_in(os, window, (x, y))? {
+                os.move_desktop_pointer(Place {
+                    window: Some(window),
+                    at,
+                    buttons: buttons & ALL,
+                });
+            }
+        }
+        InputEvent::Left { window } => os.desktop_pointer_left(window),
+        InputEvent::Transition { key, down } => os.move_desktop_key(key, down),
+        InputEvent::Typed { code } => os.type_at_desktop(code),
+        InputEvent::Focus { .. } | InputEvent::BarClick { .. } => os.keep_for_desktop(event),
+        InputEvent::Key(_) | InputEvent::Pointer { .. } | InputEvent::Motion { .. } => {}
     }
     crate::poll::reschedule(os);
     Ok(())
 }
 
-/// The pointer gone from top-level window `top` to the desktop: the task
-/// of the window of its tree it was over told it left, and a press in the
-/// tree given up with nothing reported, as the desktop has it that whatever
-/// the press began completes nothing.
-fn left(os: &mut Os<'_>, top: u32) -> Result<(), Fail> {
-    let gone = crate::with(os, |wimp| {
-        let windows = &wimp.windows;
-        let in_tree = |window: u32| windows.top_of(window) == Some(top);
-        let pointer = &mut wimp.input;
-        let gone = pointer.over.filter(|&over| in_tree(over));
-        if gone.is_some() {
-            pointer.over = None;
-            pointer.buttons = 0;
+/// Where on the virtual screen `(x, y)` lies, in pixels from the top left of
+/// top-level window `top`'s visible area.
+fn place_in(os: &mut Os<'_>, top: u32, (x, y): (i32, i32)) -> Result<Option<(i32, i32)>, Fail> {
+    let unit = 1 << os.desktop_screen().eig;
+    crate::with(os, |wimp| {
+        let shown = wimp.windows.get(top)?.visible;
+        Some((
+            held(shown.x0.saturating_add(x.saturating_mul(unit))),
+            held(
+                shown
+                    .y1
+                    .saturating_sub(1)
+                    .saturating_sub(y.saturating_mul(unit)),
+            ),
+        ))
+    })
+}
+
+/// What waits of the desktop's input taken up, in the order it came, up to
+/// a change of the pointer's buttons that must wait for a click before it to
+/// be given.
+pub(crate) fn take_up(os: &mut Os<'_>) -> Result<(), Fail> {
+    loop {
+        let clicks_given = crate::with_tasks(os, |tasks| !tasks.queue.holds(MOUSE_CLICK))?;
+        let Some(given) = os.take_desktop_input(clicks_given) else {
+            return Ok(());
+        };
+        match given {
+            Given::Pointer { place, when } => pointed(os, place, when)?,
+            Given::Typed { code } => queue(os, Act::Key { code })?,
+            Given::Other(InputEvent::Focus { window }) => queue(os, Act::Focus { window })?,
+            Given::Other(InputEvent::BarClick { icon, button }) => {
+                crate::bar::clicked(os, icon, button)?;
+            }
+            Given::Other(_) => {}
         }
-        pointer.press.take_if(|press| in_tree(press.window));
-        gone
+    }
+}
+
+/// The pointer gone from the session's windows to the desktop: the task of
+/// the one it was over told it left, and the press in progress given up with
+/// nothing reported, as the desktop has it that whatever it began completes
+/// nothing.
+fn left(os: &mut Os<'_>) -> Result<(), Fail> {
+    let gone = crate::with(os, |wimp| {
+        let pointer = &mut wimp.input;
+        pointer.buttons = 0;
+        pointer.press = None;
+        pointer.over.take()
     })?;
     if let Some(window) = gone {
         light(os, None)?;
@@ -366,6 +411,7 @@ fn shape_under(os: &mut Os<'_>, under: Option<(u32, u32)>) -> Result<(), Fail> {
 /// Window `handle` gone: what the pointer held of it let go, and the arrow
 /// given back where an icon of it shaped the pointer.
 pub(crate) fn window_gone(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    os.desktop_pointer_left(handle);
     if crate::with(os, |wimp| wimp.input.forget(handle))? {
         crate::pointer::follow(os, None)?;
     }
@@ -429,31 +475,18 @@ fn hit(os: &mut Os<'_>, window: u32, at: (i32, i32)) -> Result<Option<(u32, u32)
     })
 }
 
-/// The pointer over top-level window `top`, `at` pixels from its visible
-/// area's top left, `buttons` held: over the window of its tree it shows
-/// in there.
-fn over(os: &mut Os<'_>, top: u32, (x, y): (i32, i32), buttons: u32) -> Result<(), Fail> {
-    let screen = os.desktop_screen();
-    let unit = 1 << screen.eig;
-    let Some((at, window)) = crate::with(os, |wimp| {
-        let windows = &wimp.windows;
-        let shown = windows.get(top)?.visible;
-        let at = (
-            held(shown.x0.saturating_add(x.saturating_mul(unit))),
-            held(
-                shown
-                    .y1
-                    .saturating_sub(1)
-                    .saturating_sub(y.saturating_mul(unit)),
-            ),
-        );
-        Some((
-            at,
-            crate::nest::window_at(windows, top, at, screen.furniture),
-        ))
-    })?
-    else {
-        return Ok(());
+/// The pointer at `place` when the clock read `when`: over the window of the
+/// tree it is over that shows there.
+fn pointed(os: &mut Os<'_>, place: Place, when: u64) -> Result<(), Fail> {
+    let Place { at, buttons, .. } = place;
+    let furniture = os.desktop_screen().furniture;
+    let over = crate::with(os, |wimp| {
+        let top = place.window?;
+        wimp.windows.get(top)?;
+        Some(crate::nest::window_at(&wimp.windows, top, at, furniture))
+    })?;
+    let Some(window) = over else {
+        return left(os);
     };
     let was = crate::with(os, |wimp| {
         let pointer = &mut wimp.input;
@@ -480,12 +513,11 @@ fn over(os: &mut Os<'_>, top: u32, (x, y): (i32, i32), buttons: u32) -> Result<(
         .and_then(|(icon, kind)| (kind == kind::MENU_ICON).then_some((window, icon)));
     light(os, lit)?;
     shape_under(os, spot.hit.map(|(icon, _)| (window, icon)))?;
-    let now = os.now();
     let settings = crate::configure::measures(os)?;
     moved(os, spot, &settings)?;
     for button in [SELECT, MENU, ADJUST] {
         if buttons & button != 0 && was.1 & button == 0 {
-            pressed(os, spot, button, now, &settings)?;
+            pressed(os, spot, button, when, &settings)?;
         } else if buttons & button == 0 && was.1 & button != 0 {
             released(os, spot, button)?;
         }
@@ -667,13 +699,16 @@ fn byte_var(os: &mut Os<'_>, reason: u32) -> Result<u32, Fail> {
     Ok(regs.r[1] & 0xFF)
 }
 
-/// What is due of the press in progress at `now`, the clock's: a press held
-/// still past the drag delay made a drag, and an auto-repeat icon reported
-/// again while the pointer is over it. When it next falls due, if it does.
-pub(crate) fn tick(os: &mut Os<'_>, now: u64) -> Result<Option<u64>, Fail> {
+/// What is due of the press in progress: a press held still past the drag
+/// delay made a drag, and an auto-repeat icon reported again while the
+/// pointer is over it. When it next falls due, if it does.
+pub(crate) fn tick(os: &mut Os<'_>) -> Result<Option<u64>, Fail> {
     let Some(press) = crate::with(os, |wimp| wimp.input.press)? else {
         return Ok(None);
     };
+    // It is held no longer than to a change of the buttons that waits.
+    let now = os.now();
+    let now = os.desktop_press_due().map_or(now, |change| change.min(now));
     let mut due = None;
     if drags(press.kind) && !press.dragged {
         let settings = crate::configure::measures(os)?;

@@ -65,7 +65,7 @@
 //! [`DesktopSecondaryPressed`]: InputResponse::DesktopSecondaryPressed
 //! [`DesktopPointerMoved`]: InputResponse::DesktopPointerMoved
 
-use tairix_abi::window_ipc::{ScrollAxis, ScrollRequest};
+use tairix_abi::window_ipc::{KeyboardMode, ScrollAxis, ScrollRequest};
 use tairix_controls::{
     damage, FurniturePart, ResizeEdge, ResizeEvent, ResizeGrabber, TitleBarEvent,
     WindowControlKind, WindowSizeState,
@@ -314,8 +314,8 @@ pub enum InputResponse {
         button: PointerButton,
     },
     /// A key that typed nothing — a modifier, a lock — went down or came up
-    /// while `window`, which reads the keyboard raw, holds it.
-    RawKey {
+    /// while `window`, which is told those keys too, holds the keyboard.
+    UntypedKey {
         /// The window holding the keyboard.
         window: WindowId,
     },
@@ -568,12 +568,19 @@ impl InputRouter {
     /// rather than its frame's controls taking the keys.
     #[must_use]
     pub fn raw_key_window(&self, compositor: &Compositor) -> Option<WindowId> {
-        self.focused.filter(|&window| {
-            !self.furniture_key_focus
-                && compositor
-                    .window(window)
-                    .is_some_and(Window::takes_raw_keys)
-        })
+        self.key_window(compositor, |mode| mode == KeyboardMode::Raw)
+    }
+
+    /// The window holding the keyboard, its own content rather than its
+    /// frame's controls taking the keys, where `reads` accepts how it reads
+    /// it.
+    fn key_window(
+        &self,
+        compositor: &Compositor,
+        reads: impl FnOnce(KeyboardMode) -> bool,
+    ) -> Option<WindowId> {
+        let window = self.focused.filter(|_| !self.furniture_key_focus)?;
+        reads(compositor.window(window)?.keyboard()).then_some(window)
     }
 
     /// The window the pointer is locked to, if any.
@@ -900,13 +907,13 @@ impl InputRouter {
                 self.modifiers = modifiers;
                 self.deliver_key(key, modifiers, false, compositor)
             }
-            // A key that typed nothing changes no window and reaches no
-            // surface as a key but one reading the keyboard raw; it updates
-            // the state the desktop stamps onto what it routes.
+            // A key that typed nothing reaches only a window that asked for
+            // such keys; it updates the state the desktop stamps onto what it
+            // routes.
             InputEvent::ModifiersChanged { modifiers } => {
                 self.modifiers = modifiers;
-                self.raw_key_window(compositor)
-                    .map_or(InputResponse::Ignored, |window| InputResponse::RawKey {
+                self.key_window(compositor, |mode| mode != KeyboardMode::Text)
+                    .map_or(InputResponse::Ignored, |window| InputResponse::UntypedKey {
                         window,
                     })
             }

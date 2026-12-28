@@ -122,8 +122,8 @@ F1–F12, …) — the [`Modifiers`] (shift / ctrl / alt / meta) held once it ha
 gone down or come up, and its physical key. Every key reaches the seat's
 holder as a record: a modifier, a lock and a key the layout names no value
 for (Print Screen, keypad 5 with Num Lock off) type nothing, so a window that
-reads the keyboard raw sees every key, and one that reads text sees only the
-keys that type. A release types what its press did, whatever was let go or
+asks to be told them (`SetKeyboardMode`) sees every key, and one that reads
+text alone sees only the keys that type. A release types what its press did, whatever was let go or
 toggled meanwhile, so a reader pairs the two by value as surely as by
 position.
 
@@ -212,8 +212,8 @@ application receives the record whole.
 
 A record whose key typed nothing decodes to `InputEvent::ModifiersChanged`
 and always reaches the window-manager router, whatever the pointer is over:
-it is seat state, and reaches no window as a key but one reading the keyboard
-raw (`SetKeyboardMode`), which is handed every record. The router keeps the
+it is seat state, and reaches no window as a key but one that asked for every
+record (`SetKeyboardMode`'s `TextAndHeld` and `Raw`). The router keeps the
 current set and the session stamps it onto every `WindowEvent::Pointer` it
 delivers, so an application can qualify a click by a modifier (a shift-click)
 without shadowing state it could never see. The event also carries `at_ns`,

@@ -1,8 +1,9 @@
+use crate::input::buttons::{ADJUST, MENU, SELECT};
 use crate::input::InputEvent;
 use crate::memory::layout::RISC_OS_5;
 use crate::memory::Bits;
 use crate::msgtrans::tests::swi;
-use crate::swi::os::{MOUSE, WORD};
+use crate::swi::os::{BYTE, MOUSE, WORD};
 use crate::testkit::{with_application, Session, DATA};
 
 /// `OS_Word` 21's reason `reason` with `rest` after it in the block.
@@ -112,4 +113,97 @@ fn movement_is_multiplied_by_the_configured_step_until_set() {
         },
     );
     assert_eq!(mouse(&mut s), (50, -15, 1));
+}
+
+fn pointed(s: &mut Session, x: i32, y: i32, buttons: u32) {
+    deliver(s, InputEvent::Pointer { x, y, buttons });
+}
+
+/// Whether `INKEY` reads the key of negative number `key` as held.
+fn held(s: &mut Session, key: i32) -> bool {
+    let key = key.cast_unsigned() & 0xFF;
+    let regs = swi(s, BYTE, [129, key, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).expect("OS_Byte 129");
+    regs.r[1] == 0xFF
+}
+
+/// As genuine RISC OS 5.30 has it: the clicks waiting when a program puts
+/// the mouse somewhere are never read, and a place outside the box is no
+/// such call.
+#[test]
+fn a_position_set_drops_the_clicks_waiting_unless_it_is_outside_the_box() {
+    let mut s = with_application(&RISC_OS_5, Bits::Bit32);
+    word_21(&mut s, 1, &halves(&[300, 300, 600, 600]));
+    pointed(&mut s, 400, 400, SELECT);
+    pointed(&mut s, 400, 400, 0);
+    word_21(&mut s, 3, &halves(&[900, 900]));
+    assert_eq!(mouse(&mut s), (400, 400, SELECT), "kept");
+    assert_eq!(mouse(&mut s), (400, 400, 0));
+    pointed(&mut s, 400, 400, SELECT);
+    pointed(&mut s, 400, 400, 0);
+    word_21(&mut s, 3, &halves(&[500, 410]));
+    assert_eq!(mouse(&mut s), (500, 410, 0), "dropped");
+    pointed(&mut s, 500, 410, SELECT);
+    word_21(&mut s, 3, &halves(&[510, 420]));
+    assert_eq!(
+        mouse(&mut s),
+        (510, 420, SELECT),
+        "the button is still held"
+    );
+}
+
+#[test]
+fn a_new_screen_has_the_mouse_at_its_middle_with_no_click_waiting() {
+    let mut s = with_application(&RISC_OS_5, Bits::Bit32);
+    word_21(&mut s, 1, &halves(&[100, 100, 200, 200]));
+    pointed(&mut s, 150, 150, SELECT);
+    let screen = |right, top| super::Bounds {
+        left: 0,
+        bottom: 0,
+        right,
+        top,
+    };
+    let mut os = s.kernel.os();
+    os.mouse_on_new_screen(screen(1279, 959)).expect("moved");
+    assert_eq!(mouse(&mut s), (640, 480, SELECT), "held, not clicked");
+    pointed(&mut s, 1279, 0, 0);
+    assert_eq!(mouse(&mut s), (1279, 0, 0), "free of the box it had");
+    let mut os = s.kernel.os();
+    os.mouse_on_new_screen(screen(1279, 1023)).expect("moved");
+    assert_eq!(mouse(&mut s), (640, 512, 0));
+}
+
+/// RISC OS 5's mouse drivers give the buttons as keys, so what reads keys
+/// reads them too.
+#[test]
+fn a_button_the_host_holds_is_a_key_down() {
+    let mut s = with_application(&RISC_OS_5, Bits::Bit32);
+    let keys = |s: &mut Session| [-10, -11, -12].map(|key| held(s, key));
+    assert_eq!(keys(&mut s), [false; 3]);
+    pointed(&mut s, 0, 0, SELECT | ADJUST);
+    assert_eq!(keys(&mut s), [true, false, true]);
+    assert_eq!(mouse(&mut s).2, SELECT, "each its own change");
+    assert_eq!(mouse(&mut s).2, SELECT | ADJUST);
+    pointed(&mut s, 0, 0, MENU);
+    assert_eq!(keys(&mut s), [false, true, false]);
+    pointed(&mut s, 9, 9, MENU);
+    assert_eq!(
+        [mouse(&mut s).2, mouse(&mut s).2, mouse(&mut s).2],
+        [ADJUST, ADJUST | MENU, MENU],
+        "let go and pressed in the buttons' order"
+    );
+    assert_eq!(mouse(&mut s), (9, 9, MENU), "none for a move");
+}
+
+#[test]
+fn a_key_handler_started_afresh_leaves_no_button_held() {
+    let mut s = with_application(&RISC_OS_5, Bits::Bit32);
+    pointed(&mut s, 5, 5, SELECT);
+    s.kernel.os().enable_keyboard().expect("started");
+    assert_eq!(mouse(&mut s), (5, 5, SELECT), "the click before it");
+    assert_eq!(mouse(&mut s), (5, 5, 0));
+    pointed(&mut s, 5, 5, SELECT);
+    assert_eq!(mouse(&mut s), (5, 5, SELECT), "still down, a press again");
+    pointed(&mut s, 5, 5, 0);
+    assert_eq!(mouse(&mut s), (5, 5, 0));
+    assert!(!held(&mut s, -10));
 }

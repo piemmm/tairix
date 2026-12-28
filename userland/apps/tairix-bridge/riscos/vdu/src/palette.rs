@@ -345,6 +345,14 @@ impl Palette {
         self.write(format, logical, how, [word; 2]);
     }
 
+    /// The first of `format`'s logical colours made `colours`, each
+    /// `&BBGGRR00` and steady.
+    pub(crate) fn set_colours(&mut self, format: &Format, colours: &[u32]) {
+        for (logical, &word) in (0..=self::colours(format)).zip(colours) {
+            self.write(format, logical, kind::NORMAL, [word; 2]);
+        }
+    }
+
     /// Whether any entry flashes.
     pub(crate) fn flashing(&self, format: &Format) -> bool {
         let count = (colours(format) + 1) as usize;

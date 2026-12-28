@@ -115,7 +115,7 @@ fn every_command_decodes_to_itself() {
         Command::Launch {
             serial: 5,
             line: &line,
-            profile: None,
+            chosen: Choices::NONE,
             boots: true,
         },
         Command::Quit { context: 4 },
@@ -190,7 +190,7 @@ fn a_launch_says_whether_it_runs_a_boot_and_nothing_else() {
         let launch = Command::Launch {
             serial: 6,
             line: b"Run HostFS::!Edit.$.!Edit.!Boot",
-            profile: None,
+            chosen: Choices::NONE,
             boots,
         };
         assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
@@ -198,7 +198,7 @@ fn a_launch_says_whether_it_runs_a_boot_and_nothing_else() {
     let mut bytes = command_bytes(&Command::Launch {
         serial: 5,
         line: b"Go",
-        profile: None,
+        chosen: Choices::NONE,
         boots: false,
     });
     // After its tag and serial.
@@ -240,30 +240,36 @@ fn a_key_typed_into_the_desktop_names_no_code_past_the_wimp_s() {
 }
 
 #[test]
-fn a_launch_carries_its_profile_and_names_none_outside_the_set() {
-    for profile in [Some(Bits::Bit26), Some(Bits::Bit32)] {
-        let launch = Command::Launch {
-            serial: 6,
-            line: b"Run HostFS::!Edit.$.!Edit.!Run",
-            profile,
-            boots: false,
-        };
-        assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
+fn a_launch_carries_what_the_user_chose_and_names_nothing_outside_the_sets() {
+    let profiles = [None, Some(Bits::Bit26), Some(Bits::Bit32)];
+    for profile in profiles {
+        for depth in Depth::ALL.map(Some).into_iter().chain([None]) {
+            let launch = Command::Launch {
+                serial: 6,
+                line: b"Run HostFS::!Edit.$.!Edit.!Run",
+                chosen: Choices { profile, depth },
+                boots: false,
+            };
+            assert_eq!(Command::decode(&command_bytes(&launch)), Ok(launch));
+        }
     }
-    let mut bytes = command_bytes(&Command::Launch {
+    let launch = command_bytes(&Command::Launch {
         serial: 5,
         line: b"Go",
-        profile: None,
+        chosen: Choices::NONE,
         boots: false,
     });
-    let at = bytes.len() - b"Go".len() - BYTES_PREFIX - 1;
-    for unknown in [3, 26, 32, 0xFF] {
-        bytes[at] = unknown;
-        assert_eq!(
-            Command::decode(&bytes),
-            Err(WireError::Malformed),
-            "{unknown}"
-        );
+    let line = launch.len() - b"Go".len() - BYTES_PREFIX;
+    for (at, first_unknown, choice) in [(line - 2, 3, "profile"), (line - 1, 4, "depth")] {
+        for unknown in [first_unknown, 26, 32, 0xFF] {
+            let mut bytes = launch.clone();
+            bytes[at] = unknown;
+            assert_eq!(
+                Command::decode(&bytes),
+                Err(WireError::Malformed),
+                "{choice} {unknown}"
+            );
+        }
     }
 }
 
@@ -1160,13 +1166,13 @@ fn fields_outside_their_bounds_are_refused() {
         Command::Launch {
             serial: 1,
             line: &long_line,
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
         Command::Launch {
             serial: 1,
             line: b"Run\rx",
-            profile: None,
+            chosen: Choices::NONE,
             boots: false,
         },
         Command::Input {
@@ -1275,7 +1281,10 @@ fn the_largest_start_is_the_largest_payload_and_a_relay_fits_it() {
     let launch = Command::Launch {
         serial: u32::MAX,
         line: &line,
-        profile: Some(Bits::Bit32),
+        chosen: Choices {
+            profile: Some(Bits::Bit32),
+            depth: Some(Depth::Bits8),
+        },
         boots: false,
     };
     assert!(command_bytes(&launch).len() <= PAYLOAD_MOST);

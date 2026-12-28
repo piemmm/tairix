@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use crate::context::ContextId;
-use crate::memory::Bits;
+use crate::env::Choices;
 use crate::os::{Fail, Os};
 
 /// The most starts the session's contexts hold at once: no more than it can
@@ -46,9 +46,8 @@ pub struct ToStart {
     pub line: Vec<u8>,
     /// The bytes of the slot its program is given.
     pub slot: u32,
-    /// The profile its programs run on, its asker's choice, none for each
-    /// its own.
-    pub profile: Option<Bits>,
+    /// What the user chose for its asker, and so for it.
+    pub chosen: Choices,
 }
 
 struct Start {
@@ -58,7 +57,7 @@ struct Start {
     /// Until the worker takes it.
     line: Option<Vec<u8>>,
     slot: u32,
-    profile: Option<Bits>,
+    chosen: Choices,
     now: Started,
     /// The number of the error its program ended with, and its text, in
     /// room kept from its asking so that no error goes unkept.
@@ -115,14 +114,14 @@ impl Os<'_> {
         let id = StartId(starts.next);
         starts.next = starts.next.wrapping_add(1);
         let by = self.context();
-        let profile = self.world.env.profile;
+        let chosen = self.world.env.chosen;
         self.world.contexts.starts.held.push(Start {
             id,
             by,
             followed,
             line: Some(held),
             slot,
-            profile,
+            chosen,
             now: Started::Asked,
             error: None,
             error_text,
@@ -194,7 +193,7 @@ impl Os<'_> {
             id: start.id,
             line,
             slot: start.slot,
-            profile: start.profile,
+            chosen: start.chosen,
         })
     }
 

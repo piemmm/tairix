@@ -4,6 +4,7 @@ use core::cell::RefCell;
 
 use tairix_hash::HashSeed;
 use tairix_reclaim::pressure::Unpressured;
+use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
@@ -35,8 +36,8 @@ impl Memory for Reported {
 struct Idle;
 
 impl Host for Idle {
-    fn monotonic(&mut self) -> u64 {
-        0
+    fn monotonic(&mut self) -> Moment {
+        Moment::START
     }
 
     fn real_time(&mut self) -> u64 {
@@ -47,7 +48,7 @@ impl Host for Idle {
         Pulse::Continue
     }
 
-    fn wait(&mut self, _: Option<u64>, _: Ending) -> Pulse {
+    fn wait(&mut self, _: Option<Moment>, _: Ending) -> Pulse {
         Pulse::Stop
     }
 

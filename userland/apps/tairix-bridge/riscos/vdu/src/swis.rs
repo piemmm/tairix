@@ -156,8 +156,7 @@ fn set_colour(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         None
     };
     with(os, |vdu, os| {
-        let format = *vdu.format();
-        let pixel = crate::colour::Colours::set_colour_pixel(&format, regs.r[1]);
+        let (format, pixel) = (*vdu.format(), regs.r[1]);
         if text {
             let target = if background {
                 &mut vdu.colours.text_back

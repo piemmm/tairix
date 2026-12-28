@@ -191,9 +191,11 @@ fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
     });
 }
 
-/// The rows of each top-level window's surface drawn on; a nested window's
-/// reach the desktop copied into its top-level window's.
+/// The rows of each top-level window's surface drawn on, what the current
+/// context's task has just drawn straight onto the screen among them; a
+/// nested window's reach the desktop copied into its top-level window's.
 fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32, u32)) {
+    crate::outside::settle(os);
     let _ = crate::with(os, |wimp| {
         for window in wimp.windows.all_mut() {
             if window.parent.is_some() {

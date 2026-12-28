@@ -320,7 +320,6 @@ fn turbo_xt() -> (Setup, Box<dyn BlockDevice>) {
     let setup = Setup {
         config: Template::TurboXt.config(),
         fixed: [Some(fixed), None],
-        audio_target: 2048,
         room: 96 << 20,
         seed: [3; 16],
         band: PressureBand::Normal,
@@ -559,7 +558,6 @@ fn plain_setup() -> Setup {
     Setup {
         config: Template::IbmXt.config(),
         fixed: [None, None],
-        audio_target: 2048,
         room: 96 << 20,
         seed: [0; 16],
         band: PressureBand::Normal,

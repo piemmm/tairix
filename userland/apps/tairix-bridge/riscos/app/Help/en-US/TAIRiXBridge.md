@@ -36,19 +36,25 @@ file or joined the RISC OS desktop, it asks first. The choice is remembered.
 To change it, open the menu of the game's folder and choose Automatic, On or
 Off under Machine Mode.
 
+Programs made before RISC OS 3.5, which came out in April 1994, see the RISC OS
+desktop in 16 colours, as they did then, and later ones in every colour; one
+with more colours to show is given them. To choose for yourself, open the menu
+of the program's folder and choose Automatic, 16, 256 or Millions under
+Colours.
+
 A session's window lists its tasks, each with its memory and whether it is
 paused or busy, and what the session's shared areas hold. Run picks a file to run; a
 file dropped on the window, or opened with TAIRiX Bridge, runs too. Choosing
 a task and then Pause or Quit holds or ends it.
 
-Each program's screen is a window of its own, its picture scaled to the
-window in its mode's own proportions. The Screen button opens the window's
-menu: Full Screen, Sharp or Smooth scaling, Pause, and Reset, which ends the
-program and runs it again in the same window. The screen takes the whole
-keyboard, each key as RISC OS numbers it. Select, Menu and Adjust are the
-primary, secondary and middle buttons. Once a program moves the mouse
-itself, a click captures the mouse for it, and a lone tap of the Meta key
-releases it.
+Each program's screen is a window of its own, its picture scaled to the window
+in its mode's own proportions. The Screen button opens the window's menu: Full
+Screen, Sharp or Smooth scaling, Pause, Reset, which ends the program and runs
+it again in the same window, and Debugger, which opens a debugger for its
+machine. The screen takes the whole keyboard, each key as RISC OS numbers it.
+Select, Menu and Adjust are the primary, secondary and middle buttons. Once a
+program moves the mouse itself, a click captures the mouse for it, and a lone
+tap of the Meta key releases it.
 
 Closing every window leaves TAIRiX Bridge on the icon bar: a click on it
 opens a machine's window again, and Quit on its menu ends every

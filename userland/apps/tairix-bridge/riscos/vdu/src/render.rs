@@ -58,6 +58,11 @@ pub fn surface(os: &mut Os<'_>) -> Option<Surface> {
     .flatten()
 }
 
+/// Whether characters written go at the graphics cursor, as `VDU 5` has them.
+pub fn text_at_graphics(os: &mut Os<'_>) -> bool {
+    read(os, |vdu, _| vdu.text.vdu5).unwrap_or(false)
+}
+
 /// Plots `spans`, each a row and its first and last column in pixels, in
 /// the graphics foreground, within the graphics window.
 ///

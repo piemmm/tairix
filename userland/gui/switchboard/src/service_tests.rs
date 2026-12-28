@@ -7,19 +7,21 @@ use alloc::vec::Vec;
 use tairix_abi::net_ipc::{NetInterfaceStateRecord, NET_IF_MAX_ADDRS};
 use tairix_abi::switchboard_ipc::{
     CommandSection, FrameReport, NetworkReport, OwnerBundleDir, SeatReport, SwitchboardCommand,
+    SwitchboardRequest,
 };
 use tairix_abi::sysinfo::{ProcessRecord, ProcessState};
-use tairix_abi::{Errno, PowerAction, ProcId};
+use tairix_abi::{CapabilityQuery, Errno, PowerAction, ProcId};
+use tairix_procinfo::Transport;
 
 use super::{CycleOutcome, Service, MAX_CONSECUTIVE_PUBLISH_FAILURES};
 use crate::model::TASK_HISTORY_LEN;
 use crate::publish::KEEPALIVE_NS;
-use crate::sample::{DegradedField, ScopeVerdicts};
+use crate::sample::{DegradedField, Sampler, ScopeVerdicts};
 use crate::test_host::{
     if_name, process_record, DeadTransport, NetStateTransport, ProcessListTransport, RecordingHost,
     DEFAULT_UID, NO_AUTHORITY, PROC_CONTROL_AUTHORITY, SYSTEM_POWER_AUTHORITY,
 };
-use crate::view::Section;
+use crate::view::{Section, SwitchboardAction, TaskControl};
 use crate::wait::required_members;
 
 /// This service's own scheduler task id in these tests.
@@ -40,8 +42,96 @@ const GRANTED_SCOPES: ScopeVerdicts = ScopeVerdicts {
     hardware_scope: false,
 };
 
-fn service() -> Service {
-    Service::new(OWN_PID, (None, None), NO_SCOPES, &NO_AUTHORITY)
+/// The service with the sampler its worker keeps, each errand carried out as
+/// it is handed off.
+struct Monitor {
+    service: Service,
+    sampler: Sampler,
+}
+
+impl core::ops::Deref for Monitor {
+    type Target = Service;
+
+    fn deref(&self) -> &Service {
+        &self.service
+    }
+}
+
+impl core::ops::DerefMut for Monitor {
+    fn deref_mut(&mut self) -> &mut Service {
+        &mut self.service
+    }
+}
+
+impl Monitor {
+    fn new(scopes: ScopeVerdicts) -> Self {
+        Self {
+            service: Service::new(OWN_PID, (None, None), &NO_AUTHORITY),
+            sampler: Sampler::new(scopes),
+        }
+    }
+
+    /// Take the reading wanted at `now_ns`, if one is, adopt it, and give the
+    /// session's answers to what that published.
+    fn cycle(
+        &mut self,
+        host: &mut RecordingHost,
+        transport: &dyn Transport,
+        now_ns: u64,
+        authority: &dyn CapabilityQuery,
+    ) -> CycleOutcome {
+        let Some(ask) = self.service.wanted(now_ns) else {
+            return CycleOutcome::Continue;
+        };
+        self.service.asked(ask);
+        let reading = self.sampler.read(transport, ask);
+        self.service.read(host, reading, now_ns, authority);
+        self.answered(host)
+    }
+
+    /// Take the reading due at `now_ns` and adopt it, what it published still
+    /// unanswered.
+    fn sample(&mut self, host: &mut RecordingHost, now_ns: u64) {
+        let ask = self.service.wanted(now_ns).expect("a sample is due");
+        self.service.asked(ask);
+        let reading = self.sampler.read(&DeadTransport, ask);
+        self.service.read(host, reading, now_ns, &NO_AUTHORITY);
+    }
+
+    /// Give the service every answer the session has made.
+    fn answered(&mut self, host: &mut RecordingHost) -> CycleOutcome {
+        while let Some((told, answer)) = host.answers.pop_front() {
+            let outcome = self.service.told(host, told, answer);
+            if outcome != CycleOutcome::Continue {
+                return outcome;
+            }
+        }
+        CycleOutcome::Continue
+    }
+
+    fn network_moved(
+        &mut self,
+        host: &mut RecordingHost,
+        transport: &dyn Transport,
+        authority: &dyn CapabilityQuery,
+    ) {
+        self.service.network_moved();
+        self.cycle(host, transport, 0, authority);
+    }
+
+    fn command(
+        &mut self,
+        host: &mut RecordingHost,
+        command: SwitchboardCommand,
+        authority: &dyn CapabilityQuery,
+    ) {
+        self.service.command(host, command, authority);
+        self.answered(host);
+    }
+}
+
+fn service() -> Monitor {
+    Monitor::new(NO_SCOPES)
 }
 
 fn test_proc_id(pid: u64) -> ProcId {
@@ -50,7 +140,7 @@ fn test_proc_id(pid: u64) -> ProcId {
     ProcId::from_raw(raw)
 }
 
-fn cycle(service: &mut Service, host: &mut RecordingHost, now_ns: u64) -> CycleOutcome {
+fn cycle(service: &mut Monitor, host: &mut RecordingHost, now_ns: u64) -> CycleOutcome {
     let outcome = service.cycle(host, &DeadTransport, now_ns, &NO_AUTHORITY);
     service.panel_mut().flush(host);
     outcome
@@ -106,6 +196,133 @@ fn an_unchanged_summary_is_only_re_published_on_the_keepalive() {
 
     cycle(&mut service, &mut host, KEEPALIVE_NS);
     assert_eq!(host.published.len(), 2);
+}
+
+/// A reading is asked for once however long it takes: nothing more is asked
+/// while it is out, whatever falls due, and what did is asked for as it lands.
+#[test]
+fn a_reading_still_out_is_not_asked_for_again() {
+    let mut host = RecordingHost::new();
+    let mut monitor = service();
+    let ask = monitor.wanted(0).expect("the first sample");
+    assert_eq!((ask.sample, ask.network_moved), (true, false));
+    monitor.asked(ask);
+    monitor.service.network_moved();
+    assert_eq!(monitor.wanted(period(3)), None, "one is out");
+
+    let reading = monitor.sampler.read(&DeadTransport, ask);
+    monitor.read(&mut host, reading, period(3), &NO_AUTHORITY);
+    let next = monitor.wanted(period(3)).expect("the next, at once");
+    assert_eq!((next.sample, next.network_moved), (true, true));
+    monitor.asked(next);
+    let reading = monitor.sampler.read(&DeadTransport, next);
+    monitor.read(&mut host, reading, period(3), &NO_AUTHORITY);
+    assert_eq!(monitor.wanted(period(3)), None, "nothing more is due");
+}
+
+/// An interface that moves is read alone, before the next sample is due, and
+/// leaves that sample where it was.
+#[test]
+fn a_network_edge_is_read_before_the_next_sample_and_leaves_it_due() {
+    let mut host = RecordingHost::new();
+    let mut monitor = service();
+    cycle(&mut monitor, &mut host, 0);
+    assert_eq!(monitor.wanted(1), None);
+    monitor.service.network_moved();
+    let ask = monitor.wanted(1).expect("the interfaces");
+    assert_eq!((ask.sample, ask.network_moved), (false, true));
+    monitor.asked(ask);
+    let reading = monitor.sampler.read(&DeadTransport, ask);
+    monitor.read(&mut host, reading, 1, &NO_AUTHORITY);
+    assert_eq!(monitor.wanted(period(1) - 1), None);
+    assert!(monitor.wanted(period(1)).is_some_and(|ask| ask.sample));
+}
+
+/// A report the session has not answered is not sent it twice; the next
+/// sample after its answer offers what still differs.
+#[test]
+fn a_report_not_yet_answered_is_not_sent_again() {
+    let mut host = RecordingHost::new();
+    let mut monitor = service();
+    watch(&mut monitor, &mut host, true);
+    monitor.sample(&mut host, 0);
+    monitor.sample(&mut host, KEEPALIVE_NS);
+    assert_eq!(
+        (
+            host.published.len(),
+            host.reports.len(),
+            host.networks.len()
+        ),
+        (1, 1, 1),
+        "the first of each is unanswered"
+    );
+    assert_eq!(monitor.answered(&mut host), CycleOutcome::Continue);
+    monitor.sample(&mut host, 2 * KEEPALIVE_NS);
+    assert_eq!(
+        (
+            host.published.len(),
+            host.reports.len(),
+            host.networks.len()
+        ),
+        (2, 2, 1),
+        "the network report the session took is still the one to give"
+    );
+}
+
+/// The session sends a command as soon as it has answered a summary, so one
+/// may be waiting before that answer is read. Taken then, it could be told from
+/// no one else's and would be dropped: the click that opens the window lost.
+#[test]
+fn the_session_s_commands_are_waited_on_once_it_has_answered_and_not_before() {
+    let mut host = RecordingHost::new();
+    let mut monitor = service();
+    monitor.sample(&mut host, 0);
+    assert_eq!(host.armed(), required_members(false, false), "unanswered");
+    assert_eq!(monitor.answered(&mut host), CycleOutcome::Continue);
+    assert_eq!(host.armed(), required_members(true, false));
+    cycle(&mut monitor, &mut host, KEEPALIVE_NS);
+    assert_eq!(host.published.len(), 2);
+    assert_eq!(
+        host.armed(),
+        required_members(true, false),
+        "waited on once"
+    );
+
+    let mut host = RecordingHost::new();
+    host.publish_refusal = Some(Errno::WouldBlock);
+    let mut monitor = service();
+    cycle(&mut monitor, &mut host, 0);
+    assert_eq!(host.armed(), required_members(false, false), "not taken");
+
+    let mut host = RecordingHost::new();
+    host.hear_refusal = Some(Errno::OutOfMemory);
+    assert_eq!(cycle(&mut service(), &mut host, 0), CycleOutcome::Deaf);
+}
+
+/// What the user asks of a task's window is the session's to do, and its
+/// refusal is stated as it lands, with the window as it was.
+#[test]
+fn a_refused_request_is_stated_once_the_session_answers() {
+    let transport = ProcessListTransport::new(two_row_records(OWN_PID, 50));
+    let mut host = RecordingHost::new();
+    let mut monitor = Monitor::new(GRANTED_SCOPES);
+    open(&mut monitor, &mut host, CommandSection::Tasks);
+    monitor.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
+    host.request_refusal = Some(Errno::NotFound);
+    let action = SwitchboardAction::Task {
+        // The target row's own identity, as the fixture mints it.
+        proc_id: ProcId::from_raw([2; 16]),
+        control: TaskControl::Switch,
+    };
+    monitor.panel_mut().act(&mut host, action, &NO_AUTHORITY);
+    assert_eq!(
+        host.requests,
+        [SwitchboardRequest::ActivateOwner { owner: 50 }]
+    );
+    assert!(host.refusals.is_empty(), "not answered yet");
+    assert_eq!(monitor.answered(&mut host), CycleOutcome::Continue);
+    assert_eq!(host.refused_actions(), ["switch to that task's window"]);
+    assert!(monitor.panel().is_open());
 }
 
 /// The network report goes to the session once and again only when it
@@ -174,7 +391,7 @@ fn a_refused_network_report_is_stated_once_and_offered_until_taken() {
 #[test]
 fn a_changed_network_report_is_published_again() {
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     cycle(&mut service, &mut host, 0);
     assert_eq!(host.networks, [NetworkReport::UNMEASURED]);
     let one = NetStateTransport(alloc::vec![NetInterfaceStateRecord {
@@ -209,14 +426,14 @@ fn publishing_continues_while_a_window_is_open_and_after_it_closes() {
         &NO_AUTHORITY,
     );
     assert!(service.panel().is_open());
-    assert_eq!(host.armed(), required_members(true));
+    assert_eq!(host.armed(), required_members(true, true));
 
     cycle(&mut service, &mut host, KEEPALIVE_NS);
     assert_eq!(host.published.len(), 2);
 
     service.panel_mut().close(&mut host);
     assert!(!service.panel().is_open());
-    assert_eq!(host.armed(), required_members(false));
+    assert_eq!(host.armed(), required_members(true, false));
 
     cycle(&mut service, &mut host, KEEPALIVE_NS * 2);
     assert_eq!(host.published.len(), 3);
@@ -314,7 +531,7 @@ fn back_pressure_does_not_clear_the_give_up_budget() {
     let mut host = RecordingHost::new();
     let mut service = service();
     let mut period = 0;
-    let mut next = |host: &mut RecordingHost, service: &mut Service, refusal| {
+    let mut next = |host: &mut RecordingHost, service: &mut Monitor, refusal| {
         host.publish_refusal = refusal;
         period += 1;
         cycle(service, host, period * crate::SAMPLE_PERIOD_NS)
@@ -337,7 +554,7 @@ fn back_pressure_does_not_clear_the_give_up_budget() {
 }
 
 /// Watch (or stop watching) as the session's command would.
-fn watch(service: &mut Service, host: &mut RecordingHost, watch: bool) {
+fn watch(service: &mut Monitor, host: &mut RecordingHost, watch: bool) {
     service.command(
         host,
         SwitchboardCommand::WatchMachine { watch },
@@ -432,6 +649,37 @@ fn the_session_answering_that_nobody_watches_stops_the_reports_quietly() {
     );
 }
 
+/// One screensaver gives way to another while a report is out: the session's
+/// answer that nobody watched is to the first, and does not end the second,
+/// which has a report of its own at once.
+#[test]
+fn an_answer_to_an_earlier_watch_does_not_end_the_one_after_it() {
+    let mut host = RecordingHost::new();
+    let mut monitor = service();
+    let _ = cycle(&mut monitor, &mut host, 0);
+    let command = |monitor: &mut Monitor, host: &mut RecordingHost, watch| {
+        let command = SwitchboardCommand::WatchMachine { watch };
+        monitor.service.command(host, command, &NO_AUTHORITY);
+    };
+    host.report_refusal = Some(Errno::BrokenPipe);
+    command(&mut monitor, &mut host, true);
+    command(&mut monitor, &mut host, false);
+    command(&mut monitor, &mut host, true);
+    assert_eq!(host.reports.len(), 1, "one is out");
+
+    host.report_refusal = None;
+    monitor.answered(&mut host);
+    assert!(monitor.is_watched());
+    assert_eq!(host.reports.len(), 2);
+
+    command(&mut monitor, &mut host, true);
+    command(&mut monitor, &mut host, false);
+    assert_eq!(host.reports.len(), 3);
+    monitor.answered(&mut host);
+    assert!(!monitor.is_watched());
+    assert_eq!(host.reports.len(), 3, "nobody watches");
+}
+
 #[test]
 fn an_unexpected_refusal_stops_the_reports_states_why_and_spares_the_tray() {
     let mut host = RecordingHost::new();
@@ -473,15 +721,16 @@ fn a_session_gone_mid_watch_stops_the_service_as_a_summary_would() {
     let _ = cycle(&mut service, &mut host, 0);
     watch(&mut service, &mut host, true);
     host.publish_refusal = Some(Errno::NotFound);
+    host.report_refusal = Some(Errno::NotFound);
     // A keepalive is what reaches the endpoint on an unchanged summary.
     assert_eq!(
         cycle(&mut service, &mut host, KEEPALIVE_NS),
         CycleOutcome::SessionUnbound
     );
-    assert_eq!(
-        host.reports.len(),
-        1,
-        "nothing is published past the session"
+    assert!(
+        host.refusals.is_empty(),
+        "the summary's answer ends it, with nothing to say of the report: {:?}",
+        host.refusals
     );
 }
 
@@ -523,7 +772,7 @@ fn an_owner_bundle_report_reaches_the_task_rows_it_names() {
     let target_pid = 50;
     let transport = ProcessListTransport::new(two_row_records(OWN_PID, target_pid));
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     // A cycle first, so the service holds a real process list to key against.
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
     // The target row's own attested identity, as the fixture mints it.
@@ -575,7 +824,7 @@ fn an_owner_bundle_report_reaches_the_task_rows_it_names() {
 fn an_owner_bundle_for_a_process_that_is_not_running_names_no_row() {
     let transport = ProcessListTransport::new(two_row_records(OWN_PID, 50));
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
 
     // A stranger's identity: reported, then pruned against the live process
@@ -624,7 +873,7 @@ fn frame_report() -> FrameReport {
 
 /// Open the panel on a named section, as the session's own `OpenPanel`
 /// command does.
-fn open(service: &mut Service, host: &mut RecordingHost, section: CommandSection) {
+fn open(service: &mut Monitor, host: &mut RecordingHost, section: CommandSection) {
     service.command(
         host,
         SwitchboardCommand::OpenPanel { section },
@@ -664,7 +913,7 @@ fn a_seat_report_does_not_rebuild_the_model_while_the_panel_is_closed() {
     let target_pid = 50;
     let transport = ProcessListTransport::new(two_row_records(OWN_PID, target_pid));
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
     let report = SeatReport::new(1, &[target_pid]).expect("valid report");
     let before = service.panel().model().clone();
@@ -726,7 +975,7 @@ fn a_cycle_before_the_deadline_is_a_no_op() {
         b"alpha"
     )]);
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
 
     // First cycle samples immediately (deadline is 0).
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
@@ -754,7 +1003,7 @@ fn a_cycle_at_the_deadline_samples_exactly_once_and_advances_the_deadline() {
         b"alpha"
     )]);
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
 
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
     let requests_after_one = transport.request_count();
@@ -793,7 +1042,7 @@ fn many_sub_deadline_cycles_produce_exactly_one_sample_once_the_deadline_passes(
         b"alpha"
     )]);
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
 
     service.cycle(&mut host, &transport, 0, &NO_AUTHORITY);
     let requests_after_one = transport.request_count();
@@ -838,7 +1087,7 @@ fn an_unchanged_sample_one_period_later_presents_nothing_new() {
         b"alpha"
     )]);
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     service.command(
         &mut host,
         SwitchboardCommand::OpenPanel {
@@ -1065,7 +1314,7 @@ fn a_derived_summary_never_claims_power_authority_on_its_own() {
 
 #[test]
 fn wait_timeout_ns_shrinks_as_the_deadline_approaches() {
-    let mut service = Service::new(OWN_PID, (None, None), NO_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(NO_SCOPES);
     let mut host = RecordingHost::new();
 
     // Deadline is 0, so it's already overdue.
@@ -1081,7 +1330,7 @@ fn wait_timeout_ns_shrinks_as_the_deadline_approaches() {
 
 #[test]
 fn a_cycle_that_costs_a_whole_period_still_parks_for_one() {
-    let mut service = Service::new(OWN_PID, (None, None), NO_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(NO_SCOPES);
     let mut host = RecordingHost::new();
 
     let entered = 0;
@@ -1135,7 +1384,7 @@ fn a_window_closed_or_not_on_show_costs_no_model_until_it_is_shown() {
             .collect()
     };
     let mut host = RecordingHost::new();
-    let mut service = Service::new(OWN_PID, (None, None), GRANTED_SCOPES, &NO_AUTHORITY);
+    let mut service = Monitor::new(GRANTED_SCOPES);
     service.cycle(&mut host, &first, 0, &NO_AUTHORITY);
     assert!(pids(&service).is_empty(), "no window, no model");
     assert_eq!(host.published.len(), 1, "the tray is told all the same");

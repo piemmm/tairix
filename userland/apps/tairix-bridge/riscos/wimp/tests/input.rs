@@ -1,8 +1,8 @@
 //! The Window Manager's pointer, caret and keys, held to what genuine RISC
 //! OS 5.30 was probed giving them: each button type's reports of a click, a
 //! double click, a drag and a release; the pointer's coming and going; and a
-//! writable icon's editing. What the desktop's input has the Wimp do waits
-//! for a poll, in the order the input came.
+//! writable icon's editing. What the user does waits for a poll, in the order
+//! it came, or for a program that reads the mouse and keyboard itself.
 
 mod common;
 
@@ -10,7 +10,7 @@ use common::{initialise, pixel, poll, swi, wimp_session, BLOCK, NOT_HERE, NULLS_
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{command, Session, DISC};
 use tairix_riscos_kernel::input::InputEvent;
-use tairix_riscos_kernel::swi::wimp;
+use tairix_riscos_kernel::swi::{os, wimp};
 
 const DEFINITION: u32 = 0xA000;
 /// The writable icons' texts, each in a buffer of [`ROOM`] bytes.
@@ -277,12 +277,13 @@ fn a_press_moved_or_held_becomes_a_drag_and_a_release_counts_only_where_it_staye
     let (mut s, handle) = windowed();
     over(&mut s, handle, 6, SELECT);
     at(&mut s, handle, (middle(6), ROW + 60), SELECT);
-    over(&mut s, handle, 6, 0);
     assert_eq!(
         clicks(&drain(&mut s)),
         [(SELECT, 6), (SELECT * 16, 6)],
         "moved past the drag distance"
     );
+    over(&mut s, handle, 6, 0);
+    assert_eq!(clicks(&drain(&mut s)), []);
     s.pass_time(200);
     over(&mut s, handle, 7, SELECT);
     assert_eq!(clicks(&drain(&mut s)), [], "a release type's press");
@@ -300,7 +301,9 @@ fn a_press_moved_or_held_becomes_a_drag_and_a_release_counts_only_where_it_staye
     );
     s.pass_time(200);
     over(&mut s, handle, 4, SELECT);
+    drain(&mut s);
     over(&mut s, handle, 5, SELECT);
+    drain(&mut s);
     over(&mut s, handle, 4, 0);
     assert_eq!(clicks(&drain(&mut s)), [], "a release type left while held");
 }
@@ -363,6 +366,156 @@ fn the_pointer_s_coming_and_going_is_told_and_read_back() {
             .collect::<Vec<_>>(),
         [(POINTER_LEAVING, handle), (POINTER_ENTERING, other)]
     );
+}
+
+/// `OS_Mouse`: where it is, and its buttons.
+fn mouse(s: &mut Session) -> (i32, i32, u32) {
+    let regs = swi(s, os::MOUSE, &[]).expect("read");
+    (regs.r[0].cast_signed(), regs.r[1].cast_signed(), regs.r[2])
+}
+
+/// `Wimp_GetPointerInfo`'s buttons and icon.
+fn info(s: &mut Session) -> (u32, u32) {
+    swi(s, wimp::GET_POINTER_INFO, &[0, BLOCK]).expect("read");
+    let mut words = [0; 5];
+    s.kernel.os().read_words(BLOCK, &mut words).expect("read");
+    (words[2], words[4])
+}
+
+/// Where the middle of icon `n` lies on the virtual screen.
+const fn on_screen(n: i32) -> (i32, i32) {
+    (VISIBLE[0] + middle(n), VISIBLE[3] - 1 - ROW)
+}
+
+/// As genuine RISC OS 5.30 shares its mouse: a program that reads it itself
+/// takes each change of the buttons, which the Wimp then reports no click
+/// for, unless the button is still held as it next polls.
+#[test]
+fn a_program_reading_the_mouse_itself_takes_the_clicks_it_reads() {
+    let (mut s, handle) = windowed();
+    click(&mut s, handle, 3, SELECT);
+    click(&mut s, handle, 6, ADJUST);
+    let ((x3, y), (x6, _)) = (on_screen(3), on_screen(6));
+    assert_eq!(
+        [0; 5].map(|_| mouse(&mut s)),
+        [
+            (x3, y, SELECT),
+            (x3, y, 0),
+            (x6, y, ADJUST),
+            (x6, y, 0),
+            (x6, y, 0)
+        ]
+    );
+    assert_eq!(clicks(&drain(&mut s)), []);
+    click(&mut s, handle, 3, SELECT);
+    over(&mut s, handle, 6, SELECT);
+    assert_eq!([0; 3].map(|_| mouse(&mut s).2), [SELECT, 0, SELECT]);
+    assert_eq!(clicks(&drain(&mut s)), [(SELECT, 6)], "held as it polls");
+}
+
+/// The Wimp takes one change of the buttons and gives the click it makes
+/// before it takes the next, so the program given the click reads the rest.
+#[test]
+fn a_click_is_given_before_what_came_after_it_is_taken() {
+    let (mut s, handle) = windowed();
+    over(&mut s, handle, 3, 0);
+    drain(&mut s);
+    click(&mut s, handle, 3, SELECT);
+    s.pass_time(200);
+    click(&mut s, handle, 9, ADJUST);
+    let next = |s: &mut Session| poll(s, NULLS_MASKED).expect("a click");
+    assert_eq!(clicks(&[next(&mut s)]), [(SELECT, 3)]);
+    assert_eq!(info(&mut s), (SELECT, 3), "as it was pressed");
+    assert_eq!(mouse(&mut s).2, 0, "let go since");
+    assert_eq!(clicks(&[next(&mut s)]), [(ADJUST, 9)]);
+    assert_eq!(clicks(&drain(&mut s)), []);
+    assert_eq!(info(&mut s), (0, 9));
+}
+
+/// The Wimp knows the buttons by how they last stood when it took them, so
+/// a press behind a release a program read is none to it.
+#[test]
+fn a_press_behind_a_release_a_program_read_is_no_click() {
+    let (mut s, handle) = windowed();
+    over(&mut s, handle, 3, SELECT);
+    assert_eq!(clicks(&drain(&mut s)), [(SELECT, 3)]);
+    over(&mut s, handle, 3, 0);
+    assert_eq!(mouse(&mut s).2, 0);
+    click(&mut s, handle, 3, SELECT);
+    assert_eq!(clicks(&drain(&mut s)), []);
+    s.pass_time(200);
+    click(&mut s, handle, 3, SELECT);
+    assert_eq!(clicks(&drain(&mut s)), [(SELECT, 3)], "the next one is");
+}
+
+#[test]
+fn the_pointer_s_info_is_as_the_last_poll_left_it() {
+    let (mut s, handle) = windowed();
+    over(&mut s, handle, 3, 0);
+    drain(&mut s);
+    over(&mut s, handle, 9, SELECT);
+    assert_eq!(info(&mut s), (0, 3));
+    assert_eq!(mouse(&mut s), (on_screen(9).0, on_screen(9).1, SELECT));
+    drain(&mut s);
+    assert_eq!(info(&mut s), (SELECT, 9));
+}
+
+/// A task busy past the drag and repeat delays polls to find a click made
+/// and let go meanwhile: it was a click.
+#[test]
+fn a_press_let_go_before_its_task_polls_is_neither_a_drag_nor_repeated() {
+    for n in [2, 6] {
+        let (mut s, handle) = windowed();
+        over(&mut s, handle, n, SELECT);
+        s.pass_time(8);
+        over(&mut s, handle, n, 0);
+        s.pass_time(300);
+        assert_eq!(
+            clicks(&drain(&mut s)),
+            [(SELECT, n.cast_unsigned())],
+            "button type {n}"
+        );
+    }
+}
+
+/// A window closed with a button held in it takes the button with it: its
+/// release will never be told.
+#[test]
+fn a_window_closed_under_the_pointer_leaves_no_button_held() {
+    let (mut s, handle) = windowed();
+    over(&mut s, handle, 3, SELECT);
+    drain(&mut s);
+    assert_eq!(mouse(&mut s).2, SELECT);
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    swi(&mut s, wimp::CLOSE_WINDOW, &[0, BLOCK]).expect("closed");
+    assert_eq!(mouse(&mut s).2, 0);
+    drain(&mut s);
+    assert_eq!(info(&mut s), (0, u32::MAX));
+}
+
+#[test]
+fn a_task_reads_the_keys_held_at_the_desktop() {
+    let (mut s, _) = windowed();
+    let shift = |s: &mut Session| swi(s, os::BYTE, &[129, 0xFF, 0xFF]).expect("read").r[1];
+    assert_eq!(shift(&mut s), 0);
+    for (down, reads) in [(true, 0xFF), (false, 0)] {
+        input(&mut s, InputEvent::Transition { key: 0x4C, down });
+        assert_eq!(shift(&mut s), reads);
+    }
+    assert_eq!(drain(&mut s), [], "and is given nothing");
+}
+
+/// A key a task reads itself is no `Key_Pressed` of any window's.
+#[test]
+fn a_task_reads_a_key_typed_before_the_window_manager_gives_it() {
+    let (mut s, handle) = windowed();
+    click_after_text(&mut s, handle, 15);
+    drain(&mut s);
+    typed(&mut s, &[u32::from(b'7'), u32::from(b'8')]);
+    let read = swi(&mut s, os::BYTE, &[129, 0, 0]).expect("read").r[1];
+    assert_eq!(read, u32::from(b'7'));
+    drain(&mut s);
+    assert_eq!(text(&mut s, 15), b"abc8");
 }
 
 #[test]

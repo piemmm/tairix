@@ -1,7 +1,7 @@
 //! Sprite areas in guest memory: the one an operation's area value names,
 //! its control block, and the walk through its sprites. A walk takes at most
-//! as many sprites as the block counts, each on a word inside the area, so a
-//! chain RISC OS 5 would wander off is refused rather than followed.
+//! as many sprites as the block counts, each on a word, so a chain RISC OS 5
+//! would follow for ever ends.
 
 use tairix_image::{sprite_area as block, SpriteName, SPRITE_HEADER_LEN};
 use tairix_riscos_kernel::os::{Fail, Os};
@@ -58,15 +58,27 @@ pub(crate) struct Block {
     pub(crate) free: u32,
 }
 
+impl Block {
+    /// The room past its free space, as RISC OS 5.30 reckons it: the bare
+    /// difference, so an area whose size its program never set, nought or
+    /// less than it holds, has all the room there is. Nothing else but its
+    /// verifying looks at the size.
+    pub(crate) const fn room(&self) -> u32 {
+        self.size.wrapping_sub(self.free)
+    }
+}
+
 impl Area {
     /// The area R0's naming and R1 name.
     ///
     /// # Errors
     ///
-    /// "No system sprite area" while dynamic area 3 holds nothing.
+    /// "No system sprite area" while dynamic area 3 holds nothing, and, as
+    /// RISC OS 5.30 has it, for a user area at nought.
     pub(crate) fn named(os: &mut Os<'_>, naming: Naming, r1: u32) -> Result<Self, Fail> {
         match naming {
             Naming::System => Self::system(os),
+            Naming::Named | Naming::Pointer if r1 == 0 => Err(os.error(NO_SYSTEM_AREA)),
             Naming::Named | Naming::Pointer => Ok(Self {
                 base: r1,
                 system: false,
@@ -113,7 +125,6 @@ impl Area {
             area: self,
             offset: block.first,
             left: block.count,
-            size: block.size,
         })
     }
 
@@ -180,8 +191,7 @@ impl Area {
     pub(crate) fn holds(self, os: &mut Os<'_>, sprite: &Sprite) -> Result<Block, Fail> {
         let block = self.block(os)?;
         let start = sprite.at.wrapping_sub(self.base);
-        let held = block.free <= block.size
-            && block.first >= block::LEN
+        let held = block.first >= block::LEN
             && start >= block.first
             && start.is_multiple_of(4)
             && sprite.next.is_multiple_of(4)
@@ -203,9 +213,8 @@ impl Area {
     /// # Errors
     ///
     /// `no_room` where its size does not hold the room; "Unrecognised sprite
-    /// data" for a block whose free space lies outside the area or before
-    /// `offset`; a fault, nothing yet changed, where memory would refuse the
-    /// move.
+    /// data" for a block whose free space lies before `offset`, or where
+    /// memory would refuse the move, nothing yet changed.
     pub(crate) fn open(
         self,
         os: &mut Os<'_>,
@@ -214,14 +223,13 @@ impl Area {
         no_room: tairix_riscos_kernel::error::Error,
     ) -> Result<(), Fail> {
         let block = self.block(os)?;
-        if block.free > block.size || offset > block.free {
+        if offset > block.free {
             return Err(os.error(UNRECOGNISED));
         }
-        let free = u64::from(block.free) + u64::from(bytes);
-        if free > u64::from(block.size) {
+        if bytes > block.room() {
             return Err(os.error(no_room));
         }
-        let end = u64::from(self.base) + free;
+        let end = u64::from(self.base) + u64::from(block.free) + u64::from(bytes);
         if !os.writable(self.address(offset), end) {
             return Err(os.error(UNRECOGNISED));
         }
@@ -241,12 +249,12 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// "Unrecognised sprite data" for bytes or a free space lying outside the
-    /// area; a fault, nothing yet changed, where memory would refuse the move.
+    /// "Unrecognised sprite data" for bytes lying past its free space, or
+    /// where memory would refuse the move, nothing yet changed.
     pub(crate) fn close(self, os: &mut Os<'_>, offset: u32, bytes: u32) -> Result<(), Fail> {
         let block = self.block(os)?;
         let end = u64::from(offset) + u64::from(bytes);
-        if block.free > block.size || end > u64::from(block.free) {
+        if end > u64::from(block.free) {
             return Err(os.error(UNRECOGNISED));
         }
         if !os.writable(
@@ -311,7 +319,6 @@ pub(crate) struct Walk {
     area: Area,
     offset: u32,
     left: u32,
-    size: u32,
 }
 
 /// The sprites a walk takes between letting the host have its word.
@@ -322,15 +329,13 @@ impl Walk {
     ///
     /// # Errors
     ///
-    /// "Unrecognised sprite data" where the chain leaves the area or a word,
-    /// a fault reading a control block, or the host stopping a long walk.
+    /// "Unrecognised sprite data" where the chain leaves a word, a fault
+    /// reading a control block, or the host stopping a long walk.
     pub(crate) fn next(&mut self, os: &mut Os<'_>) -> Result<Option<Sprite>, Fail> {
         if self.left == 0 {
             return Ok(None);
         }
-        let inside = self.offset.is_multiple_of(4)
-            && u64::from(self.offset) + u64::from(SPRITE_HEADER_LEN) <= u64::from(self.size);
-        if !inside {
+        if !self.offset.is_multiple_of(4) {
             return Err(os.error(UNRECOGNISED));
         }
         let sprite = Sprite::read(os, self.area.address(self.offset))?;

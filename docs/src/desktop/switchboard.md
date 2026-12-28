@@ -152,6 +152,19 @@ window is open, because the window is a view onto a monitor that never stops
 monitoring. The system is re-sampled strictly on its 2 s deadline: an input
 or command wake never re-queries the system.
 
+**Nothing the window is drawn on waits for another service.** A sample asks
+the System Information service for everything the window and the tray show, and
+it asks the network stack, the sound, display and GPU drivers for their parts;
+a report, or a press that asks the desktop to bring a task forward or start its
+program again, waits for the desktop to take it. A worker of this process's own
+does each (`errand`), one at a time, and the loop adopts each answer as it
+lands, so a busy or stalled service makes the figures late and never the
+window. One reading is out at a time: a slow service is asked once however long
+it takes, and a network change noticed meanwhile is read as soon as that one
+lands. A press past the eight errands that may wait is refused as busy, and one
+the desktop refuses is stated as its answer lands. A kernel that grants no
+worker leaves the loop to do the errands itself.
+
 The model is rebuilt on the same sample cadence, but only for a window the
 desktop shows: one closed costs no model, and opening it builds one first.
 A window minimised, given its pixels back, or behind a covered desktop — a
@@ -166,9 +179,13 @@ pointer move that crosses no control, and a sample whose readings all read the
 same, each cost no render and no present.
 
 A present that does happen covers what the wake reported and no more. The
-window holds one surface for its whole life, so the render is clipped to that
-rectangle and only those pixels are copied into the shared frame: every pixel
-outside it is the one already on screen. Every control the input path reaches
+window holds one surface for its whole life, so each rectangle reported is
+drawn under a clip of its own and only those pixels are copied into the shared
+frame: every pixel outside them is the one already on screen. They are
+presented as they are and never as the box around them
+(`tairix_window::present_damage_list`), since a figure in the rail and one at
+the far edge of the pane have most of the window between them; a pane draws
+only the instruments a rectangle touches. Every control the input path reaches
 reports the rectangle it redraws into one sink the panel owns, so hovering a
 row costs the row it left and the row it entered; a composition-wide transition
 reports what it re-lays instead (a scroll marks its list and its bar, and a
@@ -600,44 +617,53 @@ traffic belongs to no process. The interface pane has no such block — per-task
 network has no interface at all — and states that in words rather than showing
 an empty list, because an empty list reads as *none*.
 
-**The Graphics pane is named for the display path, not for a GPU.** A
+**The Compositor pane is named for the display path, not for a GPU.** A
 framebuffer-only or headless machine has no GPU and would read an empty *GPU*
-pane — but it still composites, and that work is what a reader needs. So the
-pane leads with the compositor's measured frame cost and treats the device as
-one of its facts. The reading that earns the block is damaged pixels against
-blended pixels against screen pixels; every figure is a count of work, and no
-duration rides this path, because a duration is neither reproducible nor
-assertable. A frame that recomposed nothing reads *idle* rather than a row of
-zeros pretending a frame was drawn, and a frame nobody has reported yet reads
-unavailable — only the session that owns the compositor can count one.
+pane — but it still composites, and that work is what a reader needs. Where a
+display service answers for its device (`DISPLAY_DEVICE_STATS`, gated with the
+hardware tree it details), the pane is headed by how busy that device is, over
+its shares of the intervals before, with the clock it runs at against the most
+it runs at and the memory it owns. Where none does, the compositor's own frame
+cost heads it: damaged pixels against blended pixels against screen pixels.
 
-**The rail entry states the damage, and its trace plots the damage per
-frame.** The rail's figure is what changed on screen; the hero's is the layer
-contributions blended to resolve it, two magnitudes apart, so the two are
-different readings rather than one stated twice. The trace's full scale is the
-frame's own screen: the only reference a per-frame pixel count has, and the
-one the hero's context line already spells the reading against, so a
-full-screen repaint fills the box and a cursor-sized frame sits near the
-bottom because that is what it cost. A byte reference would be the wrong
-dimension, and the sample that carries no report contributes no point rather
-than a nought that would read as an idle frame.
+**The compositor's graph never stops.** The *COMPOSITOR* block plots what each
+frame damaged against its own screen — the only full scale a per-frame pixel
+count has — and the frame-work block states its counts. Every figure is a count
+of work, and no duration rides this path, because a duration is neither
+reproducible nor assertable. A frame that recomposed nothing reads as the
+noughts it is and is plotted as one, so what the desktop did before it went
+still stays in view. A frame nobody has reported yet reads unavailable — only
+the session that owns the compositor can count one — and a sample that carries
+no report contributes no point.
 
-**The device's own readings come from the display service that drives it**
-(`GPU_DEVICE_STATS`, gated with the hardware tree it details). Its
+**The rail entry reads what heads the pane**: the device's utilisation over
+the intervals before, or, for a device nobody answers for, the last frame's
+damage over the frames before.
+
+**The device's own readings come from the display service that drives it.** Its
 compositor's layer limits, per-layer opacity, scaling and whether it blends
-translucency band-free fill the compositing-path block; its scan-out mode, its interval utilisation, and the memory it owns
-fill the device block, and the utilisation block graphs each interval's share
-against a full scale of the whole interval. Utilisation is a delta over the
-sample's own interval, never the service lifetime's average, so a first sample
-states no share, and an interval the service did not answer adds no point. The
-pane names what the share counts: the device's own compositing load where its
-driver accounts one — the HVS's planes against its core clock's ceiling, which
-rises with every layer the desktop hands it — else the time its present calls
-spent. A device with no memory of its own says so in words, because that is a
-different statement from none being free. A **per-engine** breakdown still has no
-producer — no display driver reports its engines separately — so that row
-carries the honest unmeasured mark rather than one device's occupancy dressed
-as an engine's.
+translucency band-free fill the compositing-path block; its scan-out mode, its
+utilisation, its clock and the memory it owns fill the device block.
+Utilisation is a delta over the sample's own interval, never the service
+lifetime's average, so a first sample states no share, and an interval the
+service did not answer adds no point. The pane names what the share counts: the
+device's own compositing load where its driver accounts one — the HVS's planes
+against its core clock's ceiling, which rises with every layer the desktop
+hands it — else the time its present calls spent. The clock is the rate that
+load is composited at, asked of its driver as the sample is taken; a device
+whose driver knows none carries the unmeasured mark. A device with no memory of
+its own says so in words, because that is a different statement from none being
+free. A **per-engine** breakdown still has no producer — no display driver
+reports its engines separately — so that row carries the honest unmeasured mark
+rather than one device's occupancy dressed as an engine's.
+
+**Each GPU a driver serves has a pane of its own** under the same heading, from
+`GPU_DEVICE_STATS`: the share of the interval work was on it, the clocks it and
+its way to memory run at, the contexts live on it, and the memory its clients
+hold of what they may. The GPU's own driver tells them, apart from the channel
+it takes work on ([`gpu-v1`](../abi/gpu.md)), so reading them takes no
+authority to use the GPU. A GPU whose driver does not answer is left out, and a
+machine with none grows no pane.
 
 **The Audio pane** reads `AUDIO_DEVICES` and the streams through the System
 Information API every sample: the session's own (`SELF_AUDIO_STREAMS`), or
@@ -736,10 +762,11 @@ the pointer.
   `Type` column on Tasks the day a registry lands, not as a section.
 - **Services** — the System Information API (`lib/abi/src/sysinfo.rs`) has
   no service-enumeration query, so nothing claims to list them.
-- **A graphics device's per-engine split** — the device's busy share and its
-  memory are published, but no display driver reports its engines separately,
-  so that row is marked. The pane leads with the compositor's measured frame
-  cost precisely so a machine with no GPU still reads usefully.
+- **A graphics device's per-engine split** — the device's busy share, clock
+  and memory are published, but no display driver reports its engines
+  separately, so that row is marked. A machine whose display device nobody
+  answers for still reads usefully: the pane then leads with the compositor's
+  measured frame cost.
 - **Per-task network bytes** — no per-process socket accounting exists
   anywhere in the system; attribution belongs to the network service, which
   owns the sockets. The interface pane states that in words.
@@ -828,10 +855,12 @@ leaves them denied: fail closed, never optimistic.
 ## Waiting
 
 The loop is tickless and event-driven: **one** `waitset_wait` per iteration
-covers the termination signal, the command mailbox, the machine's
-memory-pressure band, the `Network` notice, the cue authority's answer while
+covers the termination signal, the machine's memory-pressure band, the
+`Network` notice, the errand worker's wake, the cue authority's answer while
 the end sound is awaited, the session's replies to what the window client
-posted, and — only while a window is open — that window's event mailbox, with
+posted, the command mailbox once the session has answered the first report —
+whose answer names the session a command is taken from — and, only while a
+window is open, that window's event mailbox, with
 a timeout equal to the time until the next real sample is
 due. Sampling is strict: a cycle triggered by an input or command wake before
 the deadline is a no-op that never re-queries the system. There is no poll

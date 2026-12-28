@@ -4,9 +4,10 @@
 //!
 //! The sound modules attach the device while `SoundDMA` is live. Its interrupt
 //! falls due by the speaker's demand while the session has a speaker, so the
-//! stream's clock paces the guest's sound handlers, and by the monotonic
+//! stream's clock paces the guest's sound handlers, and by the session's
 //! clock while it has none; while nothing sounds it never falls due.
 
+use crate::clock::Moment;
 use crate::os::{Os, Unwind};
 
 /// The channels a frame the speaker plays holds: left, then right.
@@ -27,9 +28,9 @@ pub struct Speaker {
 
 /// The sound device the sound modules attach.
 pub struct SoundDevice {
-    /// When its interrupt next falls due on the monotonic clock, a time
-    /// already passed meaning now, or never while nothing sounds.
-    pub due: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<u64>,
+    /// When its interrupt next falls due, a moment already passed meaning
+    /// now, or never while nothing sounds.
+    pub due: for<'a, 'b> fn(&'a mut Os<'b>) -> Option<Moment>,
     /// Its interrupt's work.
     pub interrupt: for<'a, 'b> fn(&'a mut Os<'b>) -> Result<(), Unwind>,
 }
@@ -63,13 +64,13 @@ impl Os<'_> {
     }
 
     /// When the sound device's interrupt next falls due.
-    pub(crate) fn sound_due(&mut self) -> Option<u64> {
+    pub(crate) fn sound_due(&mut self) -> Option<Moment> {
         let device = self.world.sound?;
         (device.due)(self)
     }
 
     /// The sound device's interrupt, where it has fallen due by `now`.
-    pub(crate) fn sound_interrupt(&mut self, now: u64) -> Result<(), Unwind> {
+    pub(crate) fn sound_interrupt(&mut self, now: Moment) -> Result<(), Unwind> {
         let Some(device) = self.world.sound else {
             return Ok(());
         };

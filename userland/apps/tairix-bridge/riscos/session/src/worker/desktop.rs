@@ -118,9 +118,19 @@ fn shown(
 
 impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
     /// The Wimp's windows shown where they changed, and the rows drawn on
-    /// sent while the ring has room; `context_of` names the context a task
-    /// runs in, none for one the front end has not been told of.
-    pub(super) fn show_desktop(
+    /// sent while the ring has room.
+    pub(super) fn show_desktop(&mut self, os: &mut Os<'_>) {
+        let contexts = core::mem::take(&mut self.contexts);
+        // The context a task runs in, none for one the front end has not
+        // been told of.
+        self.show_tasks_desktop(os, &|task| {
+            let (_, context) = contexts.iter().find(|&&(kernel, _)| kernel == task)?;
+            Some(*context)
+        });
+        self.contexts = contexts;
+    }
+
+    fn show_tasks_desktop(
         &mut self,
         os: &mut Os<'_>,
         context_of: &dyn Fn(ContextId) -> Option<Context>,

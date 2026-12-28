@@ -12,8 +12,10 @@ use tairix_abi::blkio::{
 };
 use tairix_abi::cpufeatures::{CpuFeature, CpuFeatureSet};
 use tairix_abi::display_ipc::DisplayStats;
+use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{AccelCaps, DisplayDeviceReport, DisplayFormat, DisplayMode};
 use tairix_abi::driver::filesystem::{MountFlags, VolumeStats};
+use tairix_abi::gpu::{GpuDeviceStats, GpuUsage};
 use tairix_abi::hwtree::{HwDeviceClass, HwNode, HW_NODE_ROOT};
 use tairix_abi::net_ipc::{
     NetAddrFamily, NetAddrState, NetCounters, NetIfAddr, NetInterfaceCountersRecord,
@@ -232,8 +234,15 @@ fn graphics_device() -> DisplayStats {
             stride_bytes: 7_680,
             format: DisplayFormat::Bgra8888,
         }),
+        clock: Some(CLOCK),
     }
 }
+
+/// A clock held below the most it runs at.
+const CLOCK: ClockRate = ClockRate {
+    hz: 200_000_000,
+    max_hz: 500_000_000,
+};
 
 /// One CPU of `class`, whose clock the port does not measure.
 fn cpu(index: u32) -> CpuInfoRecord {
@@ -984,7 +993,7 @@ fn the_graphics_utilisation_is_an_interval_share_and_breaks_on_a_gap() {
             HW_NODE_ROOT,
             HwDeviceClass::Display
         )]),
-        gpu_stats: present.then(|| {
+        display_stats: present.then(|| {
             alloc::vec![DisplayStats {
                 busy_ns,
                 ..graphics_device()
@@ -1037,12 +1046,23 @@ fn the_graphics_utilisation_is_an_interval_share_and_breaks_on_a_gap() {
     );
 }
 
-/// The Graphics pane's utilisation trend: its samples and its caption.
+/// The device's utilisation as the head of the Compositor pane graphs it: its
+/// samples and its caption.
 fn utilisation_trend(report: &ResourceReport) -> (Vec<u16>, String) {
+    let hero = &device(report, DeviceId::Graphics).hero;
+    let Trace::Single { samples, .. } = &hero.instrument.trace else {
+        panic!("one trace: {:?}", hero.instrument);
+    };
+    (samples.clone(), hero.caption.clone())
+}
+
+/// The Compositor pane's graph of its frames' damage: its samples and its
+/// caption.
+fn damage_trend(report: &ResourceReport) -> (Vec<u16>, String) {
     device(report, DeviceId::Graphics)
         .blocks
         .iter()
-        .find(|block| block.title == "DEVICE UTILISATION")
+        .find(|block| block.title == "COMPOSITOR")
         .and_then(|block| match &block.body {
             BlockBody::Trend {
                 trace: Trace::Single { samples, .. },
@@ -1050,7 +1070,192 @@ fn utilisation_trend(report: &ResourceReport) -> (Vec<u16>, String) {
             } => Some((samples.clone(), caption.clone())),
             _ => None,
         })
-        .expect("the pane graphs the device's utilisation")
+        .expect("the pane graphs its frames")
+}
+
+/// The device's load is what the pane is read for, so it stands at its head
+/// with the clock it runs at, and the rail reads the same.
+#[test]
+fn the_display_device_s_load_and_clock_head_the_compositor_pane() {
+    let mut meters = RollingMeters::new();
+    let sample = |busy_ns| Sample {
+        hardware: Some(alloc::vec![HwNode::new(
+            1,
+            HW_NODE_ROOT,
+            HwDeviceClass::Display
+        )]),
+        display_stats: Some(alloc::vec![DisplayStats {
+            busy_ns,
+            ..graphics_device()
+        }]),
+        elapsed_ns: Some(NANOS_PER_SEC_U64),
+        ..permitted()
+    };
+    let first = folded_report(&sample(0), &mut meters, &SessionReport::HEALTHY);
+    let pane = device(&first, DeviceId::Graphics);
+    assert_eq!(pane.hero.value, Reading::Absent(Unmeasured::Unavailable));
+    assert_eq!(pane.reading, Reading::Absent(Unmeasured::Unavailable));
+
+    let report = folded_report(&sample(250_000_000), &mut meters, &SessionReport::HEALTHY);
+    let pane = device(&report, DeviceId::Graphics);
+    assert_eq!(pane.hero.value, Reading::measured("25"));
+    assert_eq!(pane.hero.unit, "% utilised");
+    assert_eq!(
+        pane.hero.context,
+        [
+            "Running at 200 MHz of 500 MHz",
+            "Video memory: 8.0 MiB of 256.0 MiB"
+        ]
+    );
+    assert_eq!(pane.reading, Reading::measured("25%"));
+    assert_eq!(pane.trend, Trace::single(SignalRole::Gpu, alloc::vec![250]));
+    assert_eq!(
+        fact(pane, "Clock"),
+        &Reading::measured("200 MHz of 500 MHz")
+    );
+}
+
+/// A desktop that recomposes nothing reads noughts, and every graph of it
+/// runs on: what it did before is what a reader came to see.
+#[test]
+fn a_still_desktop_reads_nought_and_keeps_its_graph() {
+    let still = FrameReport {
+        screen_px: 1_920 * 1_080,
+        damaged_px: 0,
+        blended_px: 0,
+        opaque_px: 0,
+        dirty_rects: 0,
+        present_calls: 0,
+        chrome_hits: 0,
+        chrome_misses: 0,
+        layers: 0,
+    };
+    let whole = FrameReport {
+        damaged_px: still.screen_px,
+        dirty_rects: 1,
+        ..still
+    };
+    for display_stats in [None, Some(alloc::vec![graphics_device()])] {
+        let sample = Sample {
+            display_stats,
+            ..permitted()
+        };
+        let mut meters = RollingMeters::new();
+        let mut last = None;
+        for frame in [whole, still, still] {
+            let session = SessionReport {
+                frame: Some(frame),
+                ..SessionReport::HEALTHY
+            };
+            last = Some(folded_report(&sample, &mut meters, &session));
+        }
+        let report = last.expect("three samples were folded");
+        assert_eq!(
+            damage_trend(&report),
+            (
+                alloc::vec![1_000, 0, 0],
+                String::from("0 px damaged by the last frame · 2.0M px full scale")
+            )
+        );
+        let pane = device(&report, DeviceId::Graphics);
+        for (label, reading) in [
+            ("Damaged", "0 px"),
+            ("Blended contributions", "0 px"),
+            ("Overdraw", "nothing damaged"),
+            ("Dirty rectangles", "0"),
+        ] {
+            assert_eq!(fact(pane, label), &Reading::measured(reading), "{label}");
+        }
+        if sample.display_stats.is_none() {
+            assert_eq!(pane.hero.value, Reading::measured("0"));
+            assert_eq!(pane.hero.unit, "px blended");
+            assert_eq!(pane.reading, Reading::measured("0 px"));
+            assert_eq!(
+                pane.hero.instrument.trace,
+                Trace::single(SignalRole::Gpu, alloc::vec![1_000, 0, 0])
+            );
+        }
+    }
+}
+
+/// Each GPU a driver serves has a pane of its own under the display path,
+/// headed by its load and its clock.
+#[test]
+fn every_gpu_served_has_a_pane_of_its_load_its_clocks_and_its_memory() {
+    let gpu = |node, busy_ns| GpuDeviceStats {
+        node,
+        usage: GpuUsage {
+            busy_ns,
+            idle_ns: 0,
+            clock: Some(ClockRate {
+                hz: 500_000_000,
+                max_hz: 500_000_000,
+            }),
+            memory_clock: (node == 71).then_some(CLOCK),
+            mem_used_bytes: 32 << 20,
+            mem_total_bytes: 1 << 30,
+            contexts: 2,
+        },
+    };
+    let mut meters = RollingMeters::new();
+    let mut read = |gpus: Vec<GpuDeviceStats>| {
+        let sample = Sample {
+            gpu_stats: Some(gpus),
+            elapsed_ns: Some(NANOS_PER_SEC_U64),
+            ..permitted()
+        };
+        folded_report(&sample, &mut meters, &SessionReport::HEALTHY)
+    };
+    let _ = read(alloc::vec![gpu(71, 0), gpu(72, 0)]);
+    let report = read(alloc::vec![gpu(71, 600_000_000), gpu(72, 0)]);
+    let named: Vec<(&str, DeviceId)> = report
+        .devices
+        .iter()
+        .filter(|device| device.group == RailGroup::Graphics)
+        .map(|device| (device.name.as_str(), device.id))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("Compositor", DeviceId::Graphics),
+            ("GPU 1", DeviceId::Gpu(71)),
+            ("GPU 2", DeviceId::Gpu(72)),
+        ]
+    );
+    let first = device(&report, DeviceId::Gpu(71));
+    assert_eq!(first.reading, Reading::measured("60%"));
+    assert_eq!(first.hero.value, Reading::measured("60"));
+    assert_eq!(first.hero.unit, "% busy");
+    assert_eq!(first.hero.caption, "100% full scale · time work was on it");
+    assert_eq!(
+        first.hero.context,
+        [
+            "Running at 500 MHz of 500 MHz",
+            "32.0 MiB of 1.0 GiB held by its clients"
+        ]
+    );
+    assert_eq!(
+        fact(first, "Memory path clock"),
+        &Reading::measured("200 MHz of 500 MHz")
+    );
+    assert_eq!(fact(first, "Contexts"), &Reading::measured("2"));
+    let second = device(&report, DeviceId::Gpu(72));
+    assert_eq!(second.reading, Reading::measured("0%"));
+    assert_eq!(
+        fact(second, "Memory path clock"),
+        &Reading::Absent(Unmeasured::NoInterface)
+    );
+
+    let report = read(alloc::vec![gpu(71, 600_000_000)]);
+    assert_eq!(
+        device(&report, DeviceId::Gpu(71)).name,
+        "GPU",
+        "the only one needs no number"
+    );
+    assert!(report
+        .devices
+        .iter()
+        .all(|device| device.id != DeviceId::Gpu(72)));
 }
 
 #[test]
@@ -1062,7 +1267,7 @@ fn the_graphics_utilisation_names_what_it_counts() {
             HW_NODE_ROOT,
             HwDeviceClass::Display
         )]),
-        gpu_stats: Some(alloc::vec![DisplayStats {
+        display_stats: Some(alloc::vec![DisplayStats {
             busy_ns,
             engine_load,
             ..graphics_device()
@@ -1407,7 +1612,7 @@ fn rebuilding_a_report_never_advances_a_trace() {
         }),
         cpu_busy_permille: Some(180),
         net_facts: Some(alloc::vec![iface("eth0")]),
-        gpu_stats: Some(alloc::vec![graphics_device()]),
+        display_stats: Some(alloc::vec![graphics_device()]),
         cpu_load: Some(alloc::vec![load(0, 1_000, 10)]),
         elapsed_ns: Some(NANOS_PER_SEC_U64),
         ..permitted()
@@ -1723,7 +1928,7 @@ fn the_graphics_pane_publishes_the_devices_own_capability_and_memory() {
             HW_NODE_ROOT,
             HwDeviceClass::Display
         )]),
-        gpu_stats: Some(alloc::vec![graphics_device()]),
+        display_stats: Some(alloc::vec![graphics_device()]),
         ..permitted()
     };
     let report = report_of(&sample);
@@ -1770,7 +1975,7 @@ fn a_device_with_no_output_connected_says_so_in_its_scan_out() {
             HW_NODE_ROOT,
             HwDeviceClass::Display
         )]),
-        gpu_stats: Some(alloc::vec![DisplayStats {
+        display_stats: Some(alloc::vec![DisplayStats {
             mode: None,
             ..graphics_device()
         }]),
@@ -1791,7 +1996,7 @@ fn a_device_with_no_memory_of_its_own_says_so_rather_than_reading_zero() {
             HW_NODE_ROOT,
             HwDeviceClass::Display
         )]),
-        gpu_stats: Some(alloc::vec![DisplayStats {
+        display_stats: Some(alloc::vec![DisplayStats {
             seat_id: 0,
             busy_ns: 0,
             idle_ns: 0,
@@ -1803,6 +2008,7 @@ fn a_device_with_no_memory_of_its_own_says_so_rather_than_reading_zero() {
                 stride_bytes: 3_200,
                 format: DisplayFormat::Bgra8888,
             }),
+            clock: None,
         }]),
         ..permitted()
     };

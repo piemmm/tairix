@@ -67,6 +67,9 @@ pub mod sprite_op {
     pub const SWITCH_TO_MASK: u32 = 61;
     /// R5's bit plotting a scaled or transformed sprite through its mask.
     pub const THROUGH_MASK: u32 = 8;
+    /// R5's bit letting a palette that gives every pixel value its colour
+    /// stand for the translation table on a deep screen.
+    pub const BY_PALETTE: u32 = 1 << 4;
     /// R5's bit making R7 a colour mapping descriptor for a deep sprite: its
     /// transfer function's R12, then its address.
     pub const COLOUR_MAPPING: u32 = 1 << 7;
@@ -1430,6 +1433,7 @@ impl Os<'_> {
     /// RISC OS it was written for returned what the SWI left in R0, which a
     /// module's own SWIs answer their program with.
     fn perform_resolved(&mut self, number: u32, regs: &mut Regs, sound: bool) -> Result<(), Fail> {
+        self.performed_swi();
         let user_outer = core::mem::replace(&mut self.world.user_caller, false);
         let result = match self.run_handler(number, regs) {
             Err(Fail::Error(block)) if sound && number != X | os::GENERATE_ERROR => {

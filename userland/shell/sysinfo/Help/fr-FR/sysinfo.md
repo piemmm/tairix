@@ -19,8 +19,9 @@ Les requêtes :
 - `processes`, `ps` — lister les processus, une ligne par processus.
 - `memory`, `mem` — statistiques mémoire du noyau (nécessite
   `CAP_SYSINFO_KERNEL`).
-- `hardware`, `hw` — l'arbre matériel détecté (nécessite
-  `CAP_SYSINFO_HW`).
+- `hardware`, `hw` — l'arbre matériel détecté, et une ligne par
+  périphérique graphique et par GPU : son occupation, sa fréquence
+  d'horloge et sa mémoire (nécessite `CAP_SYSINFO_HW`).
 - `identity`, `id` — identité de la machine et version de l'OS.
 - `uptime` — temps écoulé depuis le démarrage et heure du démarrage.
 - `limits`, `rlimits` — vos limites de ressources effectives et leur

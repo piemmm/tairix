@@ -5,6 +5,7 @@
 //! to the graphics origin of the moment, as the PRM's pointer chapter has it.
 
 use crate::events::number::MOUSE as MOUSE_EVENT;
+use crate::input::MOUSE as BUFFER;
 use crate::os::{Fail, Os, Regs, Unwind};
 use crate::word::pointer;
 
@@ -76,6 +77,14 @@ impl Bounds {
         )
     }
 
+    /// The point at its middle.
+    const fn middle(self) -> (i32, i32) {
+        (
+            i32::midpoint(self.left, self.right + 1),
+            i32::midpoint(self.bottom, self.top + 1),
+        )
+    }
+
     /// Whether `(x, y)` lies within it.
     #[must_use]
     pub const fn holds(self, x: i32, y: i32) -> bool {
@@ -106,6 +115,8 @@ pub(crate) struct Mouse {
     /// How often the guest has set the mouse or the pointer itself, counted
     /// from the context's making, modulo 2³².
     sets: u32,
+    /// The buttons the host last had held.
+    driven: u32,
 }
 
 impl Mouse {
@@ -117,7 +128,19 @@ impl Mouse {
             bounds: UNBOUNDED,
             multipliers: (1, 1),
             sets: 0,
+            driven: 0,
         }
+    }
+
+    /// No button held.
+    pub(crate) const fn let_go(&mut self) {
+        self.buttons = 0;
+        self.driven = 0;
+    }
+
+    /// At `x`, `y`, kept within its box.
+    const fn place(&mut self, x: i32, y: i32) {
+        (self.x, self.y) = self.bounds.clamp(x, y);
     }
 }
 
@@ -134,87 +157,140 @@ impl Os<'_> {
         self.world.vdu.map_or((0, 0), |vdu| (vdu.origin)(self))
     }
 
-    /// The mouse at `x`, `y` on what the screen shows with `buttons`, kept
-    /// within its box: a change of buttons buffered as a packet, with the
-    /// mouse event.
-    pub(crate) fn pointer_moved(&mut self, x: i32, y: i32, buttons: u32) -> Result<(), Unwind> {
+    /// The host's mouse at `x`, `y` on what the screen shows, `buttons` held.
+    pub(crate) fn mouse_pointed(&mut self, x: i32, y: i32, buttons: u32) -> Result<(), Unwind> {
         let (across, up) = self.world.vdu.map_or((0, 0), |vdu| (vdu.view_origin)(self));
+        self.world
+            .input
+            .typing
+            .mouse
+            .place(x.saturating_add(across), y.saturating_add(up));
+        self.mouse_driven(buttons)
+    }
+
+    /// The mouse moved by `dx`, `dy` as the host measured it, which the
+    /// multipliers scale, `buttons` held.
+    pub(crate) fn mouse_moved(&mut self, dx: i32, dy: i32, buttons: u32) -> Result<(), Unwind> {
         let mouse = &mut self.world.input.typing.mouse;
-        let (x, y) = mouse
-            .bounds
-            .clamp(x.saturating_add(across), y.saturating_add(up));
-        let changed = mouse.buttons != buttons;
-        (mouse.x, mouse.y, mouse.buttons) = (x, y, buttons);
-        if !changed {
-            return Ok(());
+        let (across, up) = mouse.multipliers;
+        mouse.place(
+            mouse.x.saturating_add(dx.saturating_mul(across)),
+            mouse.y.saturating_add(dy.saturating_mul(up)),
+        );
+        self.mouse_driven(buttons)
+    }
+
+    /// Each button pressed or let go as the host now has `buttons` held,
+    /// given `KeyV` as the key RISC OS 5's mouse drivers give it.
+    fn mouse_driven(&mut self, buttons: u32) -> Result<(), Unwind> {
+        let mouse = &mut self.world.input.typing.mouse;
+        let changed = core::mem::replace(&mut mouse.driven, buttons) ^ buttons;
+        for (button, key) in crate::intkey::BUTTONS {
+            if changed & button != 0 {
+                self.key_driven(key, buttons & button != 0)?;
+            }
         }
+        Ok(())
+    }
+
+    /// `buttons` held now, as the key handler has their keys: a change of
+    /// them buffered with where the mouse is, and the mouse event raised.
+    pub(crate) fn hold_mouse_buttons(&mut self, buttons: u32) -> Result<(), Unwind> {
+        let (x, y) = self.mouse_position();
         let time = self.now32();
-        let packet = Packet {
-            x,
-            y,
-            buttons,
-            time,
-        };
-        // A packet a claimant of InsV refuses is lost, as a full buffer
-        // loses one.
-        if let Err(Fail::Unwind(unwind)) = self.buffer_mouse_packet(packet.to_bytes()) {
-            return Err(unwind);
+        if self.on_desktop() {
+            if !self.desktop_pressed(buttons) {
+                return Ok(());
+            }
+        } else {
+            let mouse = &mut self.world.input.typing.mouse;
+            if core::mem::replace(&mut mouse.buttons, buttons) == buttons {
+                return Ok(());
+            }
+            let packet = Packet {
+                x,
+                y,
+                buttons,
+                time,
+            };
+            // A packet a claimant of InsV refuses is lost, as a full buffer
+            // loses one.
+            if let Err(Fail::Unwind(unwind)) = self.buffer_mouse_packet(packet.to_bytes()) {
+                return Err(unwind);
+            }
         }
         let (ox, oy) = self.mouse_origin();
-        let mut event = Regs::new([
+        let mut event = Regs::default();
+        event.r[..5].copy_from_slice(&[
             MOUSE_EVENT,
             x.wrapping_sub(ox).cast_unsigned(),
             y.wrapping_sub(oy).cast_unsigned(),
             buttons,
             time,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
         ]);
         self.raise_event(&mut event)?;
         Ok(())
     }
 
-    /// The mouse moved by `dx`, `dy` as the host measured it, which the
-    /// multipliers scale, with `buttons`.
-    pub(crate) fn mouse_moved_by(&mut self, dx: i32, dy: i32, buttons: u32) -> Result<(), Unwind> {
-        let mouse = &self.world.input.typing.mouse;
-        let (mx, my) = mouse.multipliers;
-        let x = mouse.x.saturating_add(dx.saturating_mul(mx));
-        let y = mouse.y.saturating_add(dy.saturating_mul(my));
-        self.pointer_moved(x, y, buttons)
+    /// The next change of the mouse's buttons not yet read: the desktop's for
+    /// a context that shows it, before any a program buffered itself.
+    pub(crate) fn take_press(&mut self) -> Result<Option<Packet>, Fail> {
+        if self.on_desktop() {
+            if let Some(packet) = self.take_desktop_press() {
+                return Ok(Some(packet));
+            }
+        }
+        self.take_mouse_packet()
     }
 
-    /// `MouseV`'s default: the next buffered button change, or where the
-    /// mouse is now, either kept within the box as it is now: R0 and R1 its
-    /// position from the graphics origin, R2 the buttons, R3 the time.
+    /// `MouseV`'s default: the next change of the buttons not yet read, or
+    /// where the mouse is now, either kept within the box as it is now: R0
+    /// and R1 its position from the graphics origin, R2 the buttons, R3 the
+    /// time.
     pub(crate) fn default_mouse(&mut self, regs: &mut Regs) -> Result<(), Fail> {
-        let (x, y, buttons, time) = if let Some(packet) = self.take_mouse_packet()? {
-            (packet.x, packet.y, packet.buttons, packet.time)
-        } else {
-            let mouse = &self.world.input.typing.mouse;
-            (mouse.x, mouse.y, mouse.buttons, self.now32())
-        };
+        let Packet {
+            x,
+            y,
+            buttons,
+            time,
+        } = self.take_press()?.unwrap_or_else(|| {
+            let (x, y) = self.mouse_position();
+            Packet {
+                x,
+                y,
+                buttons: self.buttons_held(),
+                time: self.now32(),
+            }
+        });
         let (x, y) = self.world.input.typing.mouse.bounds.clamp(x, y);
         let (ox, oy) = self.mouse_origin();
-        regs.r[0] = x.wrapping_sub(ox).cast_unsigned();
-        regs.r[1] = y.wrapping_sub(oy).cast_unsigned();
-        regs.r[2] = buttons;
-        regs.r[3] = time;
+        regs.r[..4].copy_from_slice(&[
+            x.wrapping_sub(ox).cast_unsigned(),
+            y.wrapping_sub(oy).cast_unsigned(),
+            buttons,
+            time,
+        ]);
         Ok(())
     }
 
-    /// Where the mouse is on the screen, in OS units from its bottom left:
-    /// what a pointer linked to it follows.
+    /// Where the mouse the current context reads is on the screen, in OS
+    /// units from its bottom left: what a pointer linked to it follows.
     #[must_use]
     pub fn mouse_position(&self) -> (i32, i32) {
+        if self.on_desktop() {
+            return self.desktop_pointer();
+        }
         let mouse = &self.world.input.typing.mouse;
         (mouse.x, mouse.y)
+    }
+
+    /// The buttons held of the mouse the current context reads.
+    pub(crate) fn buttons_held(&self) -> u32 {
+        if self.on_desktop() {
+            self.desktop_buttons()
+        } else {
+            self.world.input.typing.mouse.buttons
+        }
     }
 
     /// The guest set the mouse or the pointer itself, so a host's pointer no
@@ -232,12 +308,35 @@ impl Os<'_> {
         self.world.input.typing.mouse.sets
     }
 
-    /// Bounds the mouse to `bounds`, homing it to the nearest point within:
-    /// what a mode change does with the whole screen.
+    /// Bounds the mouse to `bounds`, homing it to the nearest point within.
     pub fn set_mouse_bounds(&mut self, bounds: Bounds) {
         let mouse = &mut self.world.input.typing.mouse;
         mouse.bounds = bounds;
-        (mouse.x, mouse.y) = bounds.clamp(mouse.x, mouse.y);
+        mouse.place(mouse.x, mouse.y);
+    }
+
+    /// The mouse on a new screen `bounds` across: free of all of it, at its
+    /// middle, no change of the buttons left to read.
+    ///
+    /// # Errors
+    ///
+    /// The unwind emptying its buffer gives.
+    pub fn mouse_on_new_screen(&mut self, bounds: Bounds) -> Result<(), Fail> {
+        let mouse = &mut self.world.input.typing.mouse;
+        mouse.bounds = bounds;
+        (mouse.x, mouse.y) = bounds.middle();
+        self.purge(BUFFER)?;
+        Ok(())
+    }
+
+    /// The mouse the current context reads put at `x`, `y`.
+    fn set_mouse_position(&mut self, x: i32, y: i32) {
+        if self.on_desktop() {
+            self.set_desktop_pointer((x, y));
+        } else {
+            let mouse = &mut self.world.input.typing.mouse;
+            (mouse.x, mouse.y) = (x, y);
+        }
     }
 
     /// `OS_Word` 21's mouse reasons, 1 to 4, at `block`: whether `reason`
@@ -267,9 +366,9 @@ impl Os<'_> {
                 let (ox, oy) = self.mouse_origin();
                 let (x, y) = self.read_coordinates(block.wrapping_add(1))?;
                 let (x, y) = (x + ox, y + oy);
-                let mouse = &mut self.world.input.typing.mouse;
-                if mouse.bounds.holds(x, y) {
-                    (mouse.x, mouse.y) = (x, y);
+                if self.world.input.typing.mouse.bounds.holds(x, y) {
+                    self.set_mouse_position(x, y);
+                    self.purge(BUFFER)?;
                 }
                 self.pointer_set();
             }

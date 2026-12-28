@@ -4,12 +4,19 @@
 
 use tairix_vdu::mode::{Flags, Mode};
 
+use crate::modestring::{is_colour_count, is_colour_format};
 use crate::teletext::{MOST_COLUMNS, MOST_ROWS};
 
 /// The most pixels across or down a screen named by a selector.
 const MOST_PIXELS: u32 = 0x4000;
 
 pub(crate) use tairix_vdu::mode::{var, VARIABLES};
+
+/// The bytes a line of `width` pixels takes in a mode of its own: whole
+/// words.
+pub(crate) const fn line_bytes(width: u32, log2_bpp: u32) -> u32 {
+    (width << log2_bpp).div_ceil(32) * 4
+}
 
 /// What a sprite output is switched to is drawn as: its mode's flags,
 /// colours, eigen factors and Y shift, its pixels and its rows.
@@ -61,9 +68,12 @@ impl Format {
     }
 
     /// A selector's: `width` by `height` at `log2_bpp`, each variable as a
-    /// standard mode of the size takes it, its text as many cells as fit,
-    /// then `pairs` setting any. `None` for a variable past those there are,
-    /// or variables that make no screen the drivers can draw.
+    /// standard mode of the size takes it, its lines whole words and its text
+    /// as many cells as fit, then `pairs` setting any. Colours that are
+    /// another depth's are taken for this one's own, as RISC OS 3.5 to 4,
+    /// which never held one to the other, show such a mode. `None` for a
+    /// variable past those there are, or variables that make no screen the
+    /// drivers can draw.
     pub(crate) fn selector(
         width: u32,
         height: u32,
@@ -76,7 +86,7 @@ impl Format {
         }
         let ncolour = default_ncolour(log2_bpp);
         let y_eig = if height >= width / 2 { 1 } else { 2 };
-        let line_length = (width << log2_bpp).div_ceil(8);
+        let line_length = line_bytes(width, log2_bpp);
         let mut format = Self {
             vars: [
                 0,
@@ -102,6 +112,11 @@ impl Format {
             *format.vars.get_mut(index as usize)? = value;
             columns_given |= index == var::SCR_R_COL;
             rows_given |= index == var::SCR_B_ROW;
+        }
+        let given = format.ncolour();
+        if is_colour_count(given) && !is_colour_format(log2_bpp, given) {
+            format.vars[var::N_COLOUR as usize] = ncolour;
+            format.vars[var::MODE_FLAGS as usize] &= !Flags::FULL_PALETTE.bits();
         }
         let cell = format.cell();
         let fitted = |pixels: u32, per_cell: u32| (pixels / per_cell).saturating_sub(1);
@@ -170,7 +185,7 @@ impl Format {
         let lines_fit = pixels_fit
             && self.line_length() >= (width << bpc).div_ceil(8)
             && self.line_length() <= (MOST_PIXELS << 5) / 8;
-        let colours = crate::modestring::is_colour_format(bpp, self.ncolour());
+        let colours = is_colour_format(bpp, self.ncolour());
         let cell = self.cell();
         let (columns, rows) = (
             self.vars[var::SCR_R_COL as usize],

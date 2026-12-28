@@ -210,8 +210,9 @@ impl Machine<'_, '_> {
     }
 
     /// A statement's end: a colon, the line's end or `ELSE`, else a syntax
-    /// error.
-    fn statement_done(&mut self) -> Step {
+    /// error. An assignment meets it before it stores anything, or looks at
+    /// what kind of value it has, as RISC OS 5's was probed doing.
+    pub(crate) fn statement_done(&mut self) -> Step {
         self.mode = Mode::Statement;
         if self.at_statement_end()? {
             return Ok(());
@@ -581,6 +582,7 @@ impl Machine<'_, '_> {
 
     /// An assignment's value kept.
     fn assign(&mut self, payload: Payload, value: &Value) -> Step<Next> {
+        self.statement_done()?;
         let place =
             Place::of_call_type(payload.word(1), self.dialect()).ok_or(Error::StackCorrupt)?;
         let lvalue = Lvalue {

@@ -72,7 +72,7 @@ tairix-raster = { path = "../../../lib/raster", version = "=0.0.0" }
 tairix-input = { path = "../../../lib/input", version = "=0.0.0" }
 tairix-font = { path = "../../../lib/font", version = "=0.0.0", features = ["svg"] }
 # The window channel's client half. The program links its `WindowClient`, but
-# the panel's own repaint decision is the shared `Repaint`/`present_damage`
+# the panel's own repaint decision is the shared `Repaint`/`present_damage_list`
 # rule every windowed app presents through, so the crate is an ordinary
 # dependency and that decision is host-tested here rather than restated.
 tairix-window = { path = "../../../lib/window", version = "=0.0.0" }
@@ -87,6 +87,8 @@ tairix-window = { path = "../../../lib/window", version = "=0.0.0" }
 # crate falls back to its host transport.
 [target.'cfg(target_os = "none")'.dependencies]
 tairix-rt = { path = "../../../lib/rt", version = "=0.0.0", optional = true }
+# The queue the errand worker takes the monitor's waits from.
+tairix-util = { path = "../../../lib/util", version = "=0.0.0" }
 # The key the icon desk is built over.
 tairix-hash = { path = "../../../lib/hash", version = "=0.0.0" }
 tairix-procinfo = { path = "../../../lib/procinfo", version = "=0.0.0", features = [

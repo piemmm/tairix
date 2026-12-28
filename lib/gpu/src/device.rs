@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use tairix_abi::gpu::GpuUsage;
 use tairix_abi::time::MonotonicClock;
 use tairix_abi::{Duration64, Errno};
 use tairix_collections::Key;
@@ -31,6 +32,8 @@ pub(crate) struct Shared<B: Backend> {
     /// out.
     pub(crate) model: Fair<Model<B>>,
     pub(crate) info: DeviceInfo,
+    /// When it was made, from which its idle time is counted.
+    pub(crate) opened_ns: u64,
     pub(crate) clock: Arc<dyn MonotonicClock + Send + Sync>,
     pub(crate) backend: B,
 }
@@ -50,9 +53,11 @@ impl<B: Backend> Shared<B> {
     }
 
     /// Have the work a change just made ready run, as the backend runs it.
-    pub(crate) fn drive<'a>(&'a self, model: FairGuard<'a, Model<B>>) {
+    pub(crate) fn drive<'a>(&'a self, mut model: FairGuard<'a, Model<B>>) {
         if model.has_ready() {
             B::drive(self, model);
+        } else {
+            model.rest(&|| self.clock.now_ns());
         }
     }
 }
@@ -88,6 +93,14 @@ impl Device {
     #[must_use]
     pub fn info(&self) -> &DeviceInfo {
         self.host.info()
+    }
+
+    /// What the device has done and the clocks it does it at; none for one
+    /// another process serves, whose driver alone tells of it, and for the
+    /// software device, whose time is this process's own.
+    #[must_use]
+    pub fn usage(&self) -> Option<GpuUsage> {
+        self.served.as_ref()?.usage()
     }
 
     /// A context: its own memory, objects and queues, which no other context

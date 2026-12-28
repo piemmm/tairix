@@ -149,14 +149,98 @@ fn a_device_descriptor_round_trips_and_refuses_reserved_bits() {
     );
 }
 
+/// A GPU doing its most at a clock held below its most, its way to memory at
+/// a clock of its own.
+fn usage() -> GpuUsage {
+    GpuUsage {
+        busy_ns: 600_000_000,
+        idle_ns: 400_000_000,
+        clock: Some(ClockRate {
+            hz: 200_000_000,
+            max_hz: 500_000_000,
+        }),
+        memory_clock: Some(ClockRate {
+            hz: 0,
+            max_hz: 550_000_000,
+        }),
+        mem_used_bytes: 5 << 20,
+        mem_total_bytes: 1 << 30,
+        contexts: 3,
+    }
+}
+
 #[test]
-fn the_channel_block_is_a_reserved_device_channel() {
-    assert!(NodeEndpointBlock::ALL.contains(&GPU_CHANNEL_ENDPOINTS));
-    assert!(NodeEndpointBlock::DEVICE_CHANNELS.contains(&GPU_CHANNEL_ENDPOINTS));
+fn a_usage_round_trips_told_whole_or_not_at_all() {
+    for told in [usage(), GpuUsage::default()] {
+        assert_eq!(GpuUsage::from_le_bytes(&told.to_le_bytes()), Ok(told));
+        assert_eq!(decode_stats_reply(&encode_stats_reply(Ok(told))), Ok(told));
+        let stats = GpuDeviceStats {
+            node: 71,
+            usage: told,
+        };
+        assert_eq!(
+            GpuDeviceStats::from_le_bytes(&stats.to_le_bytes()),
+            Ok(stats)
+        );
+    }
     assert_eq!(
-        NodeEndpointBlock::device_channel_node(GPU_CHANNEL_ENDPOINTS.endpoint(3)),
-        Some(3)
+        decode_stats_reply(&encode_stats_reply(Err(Errno::BadMagic))),
+        Err(Errno::BadMagic)
     );
+}
+
+#[test]
+fn a_usage_no_gpu_could_have_is_refused() {
+    let good = usage().to_le_bytes();
+    let mut reserved = good;
+    reserved[GpuUsage::WIRE_LEN - 1] = 1;
+    let mut over_clocked = good;
+    over_clocked[16..24].copy_from_slice(&500_000_001_u64.to_le_bytes());
+    let mut no_most = good;
+    no_most[24..32].fill(0);
+    let mut memory_over_clocked = good;
+    memory_over_clocked[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    for refused in [reserved, over_clocked, no_most, memory_over_clocked] {
+        assert_eq!(GpuUsage::from_le_bytes(&refused), Err(Errno::BadMagic));
+    }
+    let mut over_held = good;
+    over_held[48..56].copy_from_slice(&(1_u64 << 31).to_le_bytes());
+    assert_eq!(
+        GpuUsage::from_le_bytes(&over_held),
+        Err(Errno::LengthOutOfRange)
+    );
+    assert_eq!(
+        GpuUsage::from_le_bytes(&good[..GpuUsage::WIRE_LEN - 1]),
+        Err(Errno::BufferTooSmall)
+    );
+
+    let stats = GpuDeviceStats {
+        node: 71,
+        usage: usage(),
+    }
+    .to_le_bytes();
+    let mut reserved = stats;
+    reserved[4] = 1;
+    assert_eq!(
+        GpuDeviceStats::from_le_bytes(&reserved),
+        Err(Errno::BadMagic)
+    );
+    assert_eq!(
+        GpuDeviceStats::from_le_bytes(&stats[..stats.len() - 1]),
+        Err(Errno::BufferTooSmall)
+    );
+}
+
+#[test]
+fn the_gpu_s_blocks_are_reserved_device_channels() {
+    for block in [GPU_CHANNEL_ENDPOINTS, GPU_STATS_ENDPOINTS] {
+        assert!(NodeEndpointBlock::ALL.contains(&block));
+        assert!(NodeEndpointBlock::DEVICE_CHANNELS.contains(&block));
+        assert_eq!(
+            NodeEndpointBlock::device_channel_node(block.endpoint(3)),
+            Some(3)
+        );
+    }
 }
 
 #[test]

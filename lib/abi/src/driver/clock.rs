@@ -120,6 +120,54 @@ pub struct ClockState {
     pub held_elsewhere: bool,
 }
 
+impl ClockState {
+    /// How fast it runs, and the most it runs at.
+    #[must_use]
+    pub const fn rate(self) -> ClockRate {
+        ClockRate {
+            hz: self.hz,
+            max_hz: self.max_hz,
+        }
+    }
+}
+
+/// How fast a clock runs, and the most it runs at, in Hz: what a device's
+/// statistics tell of the clocks its work runs at.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClockRate {
+    /// Its rate; `0` while it is stopped.
+    pub hz: u64,
+    /// The highest it runs at, above `0`.
+    pub max_hz: u64,
+}
+
+impl ClockRate {
+    /// The bytes a rate takes in a record, all zero for none told.
+    pub const WIRE_LEN: usize = 16;
+
+    /// Write `rate` at `at` of `out`.
+    pub(crate) fn put(rate: Option<Self>, out: &mut [u8], at: usize) {
+        if let Some(rate) = rate {
+            put_u64(out, at, rate.hz);
+            put_u64(out, at + 8, rate.max_hz);
+        }
+    }
+
+    /// The rate at `at` of `bytes`, or none told.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::BadMagic`] for a clock above the most it runs at, one with no
+    /// most among them.
+    pub(crate) fn read(bytes: &[u8], at: usize) -> Result<Option<Self>, Errno> {
+        let (hz, max_hz) = (read_u64(bytes, at), read_u64(bytes, at + 8));
+        if hz > max_hz {
+            return Err(Errno::BadMagic);
+        }
+        Ok((max_hz > 0).then_some(Self { hz, max_hz }))
+    }
+}
+
 /// [`ClockState`]'s one flag.
 const HELD_ELSEWHERE: u32 = 1;
 
