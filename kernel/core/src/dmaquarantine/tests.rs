@@ -171,6 +171,12 @@ fn a_dead_drivers_blocks_stay_held_until_a_later_instance_resets_the_device() {
     assert_eq!(f.quarantine.release(NODE, 5), Ok(2 * PAGE_SIZE as u64));
     assert_eq!(f.frames.free_frames(), before, "the reset freed it");
     assert!(is_zero(f.sim, block), "freed only once scrubbed");
+    let next = f
+        .frames
+        .alloc_order_under_user(MemoryClass::Dma, 1, None)
+        .expect("the block just freed");
+    assert_eq!(*next, block);
+    assert!(!next.is_zeroed(), "no unit took it from its device");
     assert_eq!(f.quarantine.held_bytes(NODE), 0);
 }
 
@@ -485,28 +491,6 @@ fn a_surrender_never_allocates() {
     assert_eq!(f.quarantine.release(NODE, 2), Ok(8 * PAGE_SIZE as u64));
 }
 
-/// A `PhysMap` view over the fixture's shared sim map, so the space and the
-/// quarantine scrub the same simulated RAM.
-struct SharedSim(&'static SimPhysMap);
-
-impl PhysMap for SharedSim {
-    fn translate(&self, phys: PhysAddr, len: usize) -> Option<core::ptr::NonNull<u8>> {
-        self.0.translate(phys, len)
-    }
-
-    fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
-        self.0.clean_invalidate(phys, len);
-    }
-
-    fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
-        self.0.sync_instruction_cache(phys, len);
-    }
-
-    fn fence_instruction_fetch(&self) -> bool {
-        self.0.fence_instruction_fetch()
-    }
-}
-
 #[test]
 fn a_dead_space_surrenders_to_the_quarantine_and_its_successor_frees_it() {
     use tairix_kernel_mem::{
@@ -521,7 +505,7 @@ fn a_dead_space_surrenders_to_the_quarantine_and_its_successor_frees_it() {
         let mut live = LiveSpace::new(
             AddressSpace::new(HostPageTable::new()),
             crate::procspace::new_space_tlb(None).expect("the set allocates"),
-            SharedSim(f.sim),
+            f.sim,
             f.frames,
             VirtAddr::new(0x4000_0000),
             8,

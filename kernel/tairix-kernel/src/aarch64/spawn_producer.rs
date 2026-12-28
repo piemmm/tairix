@@ -115,6 +115,10 @@ impl PhysMap for ConfiguredPhysMap {
         );
     }
 
+    fn cleans_caches(&self) -> bool {
+        true
+    }
+
     fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
         // The loader fills a program's code pages through this direct map
         // (cacheable). The Cortex-A72's instruction cache is not
@@ -257,8 +261,8 @@ impl ArchImageBuilder for Aarch64ProcessSpawn {
         // `clean_invalidate` are no-ops for I/O-coherent targets — otherwise a
         // freshly-loaded driver fetches stale bytes and dies on a wild fault.
         // It also backs the stored `BuiltImage.physmap` below, whose
-        // `clean_invalidate` the shared-memory zero-on-free scrub relies on
-        // being real here too.
+        // `clean_invalidate` the memory made for a device relies on being real
+        // here too.
         let physmap = ConfiguredPhysMap;
 
         let frames = ctx.frames();
@@ -267,8 +271,8 @@ impl ArchImageBuilder for Aarch64ProcessSpawn {
         // the build answered, so their `mem_map` / `mmio_map` mutate exactly
         // the mappings the snapshot describes and a refusal returns the frames
         // rather than dropping the space bare. The live space's `PhysMap` must
-        // be [`ConfiguredPhysMap`] so the child's `dma_alloc` post-zero
-        // `clean_invalidate` is the real dcache clean+invalidate.
+        // be [`ConfiguredPhysMap`] so the child's `dma_alloc` cleans its zeros
+        // to memory with the real dcache clean+invalidate.
         let retained = build_retained(
             ctx.audit(),
             frames,

@@ -1,22 +1,24 @@
-//! Map a validated `rxe` load image into an [`AddressSpace`].
+//! Mapping the pages of a validated `rxe` load image into an [`AddressSpace`].
 //!
 //! The load-time policy — W^X segments, mandatory PIE, the CFI
 //! type-tag, and the KASLR bias — is enforced by `tairix_abi::rxe` when a
-//! [`LoadImage`] is parsed. This module is the kernel-side step that
-//! consumes a *already-validated* image and materialises it: every segment
-//! page is mapped at its KASLR-relocated address with the page permissions
-//! its [`RxePermission`] dictates.
+//! [`LoadImage`](tairix_abi::rxe::LoadImage) is parsed. This module holds the
+//! page permissions a segment's [`RxePermission`] dictates and the one loop that
+//! maps a region's pages; [`crate::spawn`] drives it over a whole image, filling
+//! each page.
 //!
-//! W^X holds twice over: the loader never constructs a writable-and-
-//! executable [`MapFlags`] (a [`RxePermission`] cannot be both), and the
-//! underlying [`PageTable`] backend independently rejects any such combination. Frame allocation is injected as a closure so
+//! W^X holds twice over: a writable-and-executable [`MapFlags`] is never
+//! constructed (a [`RxePermission`] cannot be both), and the
+//! underlying [`PageTable`] backend independently rejects any such
+//! combination. Frame allocation is injected as a closure so
 //! this module stays free of any particular allocator and is fully
 //! host-testable.
 
-use tairix_abi::rxe::{LoadImage, RxeError, RxePermission, RXE_PAGE_SIZE};
+use tairix_abi::rxe::{RxeError, RxePermission, RXE_PAGE_SIZE};
 
 use crate::frame::{Frame, PAGE_SIZE};
 use crate::vmm::{AddressSpace, MapFlags, Page, PageTable, PageTableError, VirtAddr};
+use crate::zeroed::Pooled;
 
 /// The `rxe` page size must match the kernel frame size; the per-page
 /// mapping loop below relies on the two being identical.
@@ -80,53 +82,13 @@ pub fn map_flags_for(perm: RxePermission) -> MapFlags {
     }
 }
 
-/// Map every page of every segment of `image` into `space`, relocated by
-/// the KASLR `bias`, and return the relocated entry point.
-///
-/// `alloc_frame` is called once per mapped page; returning `None` aborts
-/// the load with [`LoadError::OutOfFrames`]. Each segment is mapped with
-/// the [`MapFlags`] from [`map_flags_for`].
-///
-/// # Errors
-///
-/// * [`LoadError::Layout`] if a relocated address overflows.
-/// * [`LoadError::OutOfFrames`] if `alloc_frame` is exhausted.
-/// * [`LoadError::Refused`] if the underlying table refuses a mapping, handing
-///   back the frame drawn for it.
-pub fn map_image<P, A>(
-    space: &mut AddressSpace<P>,
-    image: &LoadImage<'_>,
-    bias: u64,
-    mut alloc_frame: A,
-) -> Result<u64, LoadError>
-where
-    P: PageTable,
-    A: FnMut() -> Option<Frame>,
-{
-    for segment in image.segments() {
-        let base = segment.relocated_vaddr(bias)?;
-        let flags = map_flags_for(segment.permission);
-        map_region(
-            space,
-            base,
-            segment.page_count(),
-            flags,
-            &mut alloc_frame,
-            |_page_index, _frame| Ok::<(), LoadError>(()),
-        )?;
-    }
-    Ok(image.relocated_entry(bias)?)
-}
-
 /// Map `page_count` consecutive pages starting at `base_va`, allocating one
 /// frame per page through `alloc_frame` and mapping it with `flags`, invoking
 /// `per_page(page_index, frame)` immediately after each page is mapped.
 ///
-/// This is the single page-mapping loop shared by [`map_image`] and the
-/// process-image builder ([`crate::spawn`]); the per-page hook lets the
-/// builder fill each freshly mapped frame with segment content, a zeroed
-/// stack, or the startup-vector block without duplicating the mapping
-/// arithmetic.
+/// The frame may hold what its last holder left, so `per_page` writes it whole
+/// — segment content, a zeroed stack, or the startup-vector block — before the
+/// process it is mapped for ever runs.
 ///
 /// The error type `E` is generic so callers can thread their own richer
 /// error (e.g. [`crate::spawn::SpawnError`]) through the `per_page` hook while
@@ -150,8 +112,8 @@ pub(crate) fn map_region<P, A, F, E>(
 ) -> Result<(), E>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
-    F: FnMut(u64, Frame) -> Result<(), E>,
+    A: FnMut() -> Option<Pooled<Frame>>,
+    F: FnMut(u64, Pooled<Frame>) -> Result<(), E>,
     E: From<LoadError>,
 {
     for page_index in 0..page_count {
@@ -169,7 +131,8 @@ where
         let frame = alloc_frame()
             .ok_or(LoadError::OutOfFrames)
             .map_err(E::from)?;
-        if let Err(cause) = space.map(page, frame, flags) {
+        if let Err(cause) = space.map(page, *frame, flags) {
+            let frame = frame.into_inner();
             return Err(E::from(LoadError::Refused { frame, cause }));
         }
         per_page(page_index, frame)?;
@@ -179,98 +142,59 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{map_flags_for, map_image, LoadError};
+    use super::{map_flags_for, map_region, LoadError};
     use crate::frame::Frame;
     use crate::vmm::PageTableError;
     use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, VirtAddr};
-    use tairix_abi::rxe::{LoadHeader, RxePermission, Segment, LOAD_FLAG_PIE};
-    use tairix_abi::{LoadImage, ABI_VERSION_CURRENT, LOAD_MAGIC, SYSCALL_TABLE_HASH_LEN};
+    use crate::zeroed::Pooled;
+    use tairix_abi::rxe::RxePermission;
 
-    const TAG: [u8; SYSCALL_TABLE_HASH_LEN] = [0x33; SYSCALL_TABLE_HASH_LEN];
+    const CODE: MapFlags = MapFlags::READ.union(MapFlags::EXEC).union(MapFlags::USER);
 
-    fn segment(vaddr: u64, pages: u64, perm: RxePermission) -> Segment {
-        Segment {
-            vaddr,
-            file_offset: 0,
-            file_size: pages * 0x1000,
-            mem_size: pages * 0x1000,
-            permission: perm,
-        }
-    }
-
-    fn image_bytes(entry: u64, segments: &[Segment]) -> alloc::vec::Vec<u8> {
-        let header = LoadHeader {
-            magic: LOAD_MAGIC,
-            abi_version: ABI_VERSION_CURRENT,
-            flags: LOAD_FLAG_PIE,
-            segment_count: u16::try_from(segments.len()).unwrap(),
-            needed_count: 0,
-            entry,
-            cfi_tag: TAG,
-        };
-        let mut bytes = alloc::vec::Vec::new();
-        bytes.extend_from_slice(&header.to_le_bytes());
-        for s in segments {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        bytes
-    }
-
-    fn frame_source() -> impl FnMut() -> Option<Frame> {
+    fn frame_source() -> impl FnMut() -> Option<Pooled<Frame>> {
         let mut next = 0usize;
         move || {
             next += 1;
-            Some(Frame(next))
+            Some(Frame(next).into())
         }
     }
 
-    #[test]
-    fn maps_segments_with_relocated_addresses_and_permissions() {
-        let segs = [
-            segment(0x1000, 1, RxePermission::ReadExecute),
-            segment(0x2000, 1, RxePermission::ReadWrite),
-        ];
-        let bytes = image_bytes(0x1000, &segs);
-        let image = LoadImage::parse(&bytes, &TAG).expect("valid image");
-
-        let mut space = AddressSpace::new(HostPageTable::new());
-        let bias = 0x10_0000;
-        let entry = map_image(&mut space, &image, bias, frame_source()).expect("mapped");
-
-        assert_eq!(entry, 0x1000 + bias);
-        assert_eq!(space.mapped_pages(), 2);
-
-        let code = Page::from_addr(VirtAddr::new(0x1000 + bias)).unwrap();
-        let (_, code_flags) = space.translate(code).expect("code mapped");
-        assert_eq!(code_flags, MapFlags::READ | MapFlags::EXEC | MapFlags::USER);
-
-        let data = Page::from_addr(VirtAddr::new(0x2000 + bias)).unwrap();
-        let (_, data_flags) = space.translate(data).expect("data mapped");
-        assert_eq!(
-            data_flags,
-            MapFlags::READ | MapFlags::WRITE | MapFlags::USER
-        );
+    fn page(addr: u64) -> Page {
+        Page::from_addr(VirtAddr::new(addr)).expect("aligned")
     }
 
+    /// Each page is mapped as asked, in order, and handed over with its frame.
     #[test]
-    fn maps_every_page_of_a_multi_page_segment() {
-        let segs = [segment(0x1000, 3, RxePermission::ReadExecute)];
-        let bytes = image_bytes(0x1000, &segs);
-        let image = LoadImage::parse(&bytes, &TAG).expect("valid image");
-
+    fn every_page_of_a_region_is_mapped_and_handed_over() {
         let mut space = AddressSpace::new(HostPageTable::new());
-        map_image(&mut space, &image, 0, frame_source()).expect("mapped");
+        let mut handed = alloc::vec::Vec::new();
+        map_region(
+            &mut space,
+            0x1000,
+            3,
+            CODE,
+            &mut frame_source(),
+            |index, frame| {
+                handed.push((index, frame.into_inner()));
+                Ok::<(), LoadError>(())
+            },
+        )
+        .expect("mapped");
+        assert_eq!(handed, [(0, Frame(1)), (1, Frame(2)), (2, Frame(3))]);
         assert_eq!(space.mapped_pages(), 3);
+        for (index, frame) in handed {
+            let mapped = space.translate(page(0x1000 + index * 0x1000));
+            assert_eq!(mapped, Some((frame, CODE)));
+        }
     }
 
     #[test]
     fn reports_out_of_frames() {
-        let segs = [segment(0x1000, 1, RxePermission::ReadExecute)];
-        let bytes = image_bytes(0x1000, &segs);
-        let image = LoadImage::parse(&bytes, &TAG).expect("valid image");
-
         let mut space = AddressSpace::new(HostPageTable::new());
-        let err = map_image(&mut space, &image, 0, || None).unwrap_err();
+        let err = map_region(&mut space, 0x1000, 1, CODE, &mut || None, |_, _| {
+            Ok::<(), LoadError>(())
+        })
+        .unwrap_err();
         assert_eq!(err, LoadError::OutOfFrames);
     }
 
@@ -278,15 +202,14 @@ mod tests {
     /// in no space to be returned from.
     #[test]
     fn a_refused_mapping_hands_back_its_frame() {
-        let segs = [segment(0x1000, 2, RxePermission::ReadExecute)];
-        let bytes = image_bytes(0x1000, &segs);
-        let image = LoadImage::parse(&bytes, &TAG).expect("valid image");
         let mut space = AddressSpace::new(HostPageTable::new());
-        let second = Page::from_addr(VirtAddr::new(0x2000)).unwrap();
         space
-            .map(second, Frame(99), MapFlags::READ | MapFlags::USER)
+            .map(page(0x2000), Frame(99), MapFlags::READ | MapFlags::USER)
             .unwrap();
-        let err = map_image(&mut space, &image, 0, frame_source()).unwrap_err();
+        let err = map_region(&mut space, 0x1000, 2, CODE, &mut frame_source(), |_, _| {
+            Ok::<(), LoadError>(())
+        })
+        .unwrap_err();
         assert_eq!(
             err,
             LoadError::Refused {

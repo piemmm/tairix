@@ -13,7 +13,7 @@
 use core::ops::{Deref, DerefMut};
 
 use tairix_abi::driver::display::DisplayMode;
-use tairix_kernel_mem::{DmaCustodian, SharedMemory};
+use tairix_kernel_mem::DmaCustodian;
 use tairix_sync::SpinLock;
 
 use crate::devres::{SharedChunk, SharedMemFacility};
@@ -120,7 +120,7 @@ pub(crate) fn discard(
     custodian: &DmaCustodian,
     block: SharedChunk,
 ) {
-    facility.free_region(&[block], SharedMemory::dma(custodian.coherence()));
+    facility.free_region(&[block], Some(custodian));
     custodian.custody().unreserve(custodian.node);
 }
 
@@ -131,15 +131,8 @@ pub(crate) fn discard(
 /// the block's reservation and frees it only once the device is proven quiet
 /// or gone.
 pub(crate) fn release(facility: &dyn SharedMemFacility, hosted: &Hosted, vouched: bool) {
-    let lost = match hosted.custodian.translation() {
-        Some(translation) => translation
-            .unmap(
-                hosted.custodian.node,
-                hosted.custodian.generation,
-                hosted.custodian.context,
-                hosted.device_base,
-            )
-            .is_ok(),
+    let lost = match hosted.custodian.translator() {
+        Some(translator) => translator.unmap(hosted.device_base).is_ok(),
         None => vouched,
     };
     if lost {

@@ -131,7 +131,8 @@ firmware left in the controls that open them: `CR4.TSD` set and `CR4.PCE`
 clear on x86_64; `CNTKCTL_EL1`, `PMUSERENR_EL0` and `AMUSERENR_EL0` zero on
 aarch64, which also keeps EL0 off the timer the kernel preempts by;
 `scounteren` zero on riscv64. The `user-counters` verticals open each control themselves and
-check that the port's hold closes it.
+check that the port's hold closes it, and with riscv64's the one over the
+instruction that drops a cached line unwritten (`senvcfg`).
 
 ## TSC as a validated clocksource (x86_64)
 

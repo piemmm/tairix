@@ -21,7 +21,11 @@ Il lavoro scrive uno schema noto in una memoria che il comando può
 leggere, riempie la memoria accanto, copia entrambi attraverso una
 memoria che la GPU tiene per sé e poi indietro, e in seguito chiede un
 riempimento oltre la fine di un buffer, che ogni dispositivo deve
-rifiutare. Se la GPU esegue programmi, esegue poi ciascuno dei
+rifiutare.
+Se la GPU può scrivere direttamente nella memoria propria di un
+programma, il lavoro le fa depositare lì delle immagini e rilegge ciò
+che è arrivato.
+Se la GPU esegue programmi, esegue poi ciascuno dei
 programmi grafici propri del sistema su un'immagine nota. Se la GPU
 può contenere ogni tipo di immagine che il passo successivo usa,
 copia immagini da e verso la memoria e da un'immagine all'altra,

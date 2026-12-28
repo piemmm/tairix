@@ -1771,14 +1771,15 @@ buffer and the HVS framebuffer already perform explicit cache
 maintenance). The PCIe host's node states no `dma-coherent`, so the
 functions behind it are unsnooped and the user-space driver's
 device-shared DMA slab is mapped Normal-Non-Cacheable, but the kernel
-zeroes each allocated/freeing carve
-through the cacheable direct-map alias; those dirty zero cache lines must
-be cleaned and invalidated before the controller or a later owner uses the
-same frames. The production `PhysMap` therefore **requires** a
+clears memory through the cacheable direct-map alias; those dirty zero
+cache lines must be cleaned and invalidated before the controller uses the
+same frames, whether they were cleared for it or as their last holder gave
+them back. The production `PhysMap` therefore **requires** a
 `clean_invalidate(phys, len)` implementation (there is deliberately no
 default — a silently inherited no-op is exactly how the regression below
-shipped); `DmaPool` calls it after zeroing on allocation and free, and the
-aarch64 `ConfiguredPhysMap` routes it to
+shipped); `DmaPool` calls it on every allocation for a device that does not
+snoop, and as it frees what such a device may still fetch by its physical
+address, and the aarch64 `ConfiguredPhysMap` routes it to
 `clean_invalidate_dcache_range` (`dc civac` + `dsb`). Coherent ports and
 host tests carry explicit, documented no-ops (`DirectPhysMap`,
 `SimPhysMap`). The per-task `LiveSpace` behind the user-space `dma_alloc`
@@ -1790,8 +1791,7 @@ second USB device's larger carve triggered exactly that eviction and the
 command ring went silent at its Configure Endpoint (`enum_stage=6`,
 `completion=0`, `reject=4`, keyboard dead only while a storage stick was
 also attached). Host-proven by
-`alloc_cleans_direct_map_alias_after_zeroing` and
-`free_cleans_direct_map_alias_after_zeroing` in `kernel/mem`, plus the
+`a_block_is_cleaned_only_for_a_device_that_does_not_snoop` in `kernel/mem`, plus the
 existing `DmaSlab` coherency tests for user-space slab read/write
 bracketing. Necessary, but on its own **not sufficient**: a rebuilt image
 carrying the earlier user-slab maintenance still captured `4126

@@ -251,6 +251,12 @@ below — publishes it beside the `IrqTable`, installs its dispatcher and sets
 - **No counter within U-mode's reach.** Installing the vector zeroes
   `scounteren`, UNSPECIFIED out of reset, so U-mode reads none of the cycle,
   time, retired-instruction or hardware-performance counters.
+- **No cached line U-mode can drop.** Installing the vector zeroes `senvcfg`
+  too, UNSPECIFIED out of reset: with `CBIE` left set, `cbo.inval` in U-mode
+  would drop a line unwritten and show what memory held before the kernel
+  cleared it. A hart with none of the cache-block instructions has no such
+  register, and goes on from the write's trap: the memory-isolation vertical
+  boots on one, `sifive-u54`, as well as on the default CPU.
 - **No user page within S-mode's reach.** Installing the vector
   (`trap::install_trap_vector`, which `init_traps` runs) clears
   `sstatus.SUM` on the hart, and nothing sets it again: `sum_tests` reads
@@ -810,8 +816,9 @@ convention holds and it does (`Riscv64Fdt::DEFAULT_DMA_COHERENCE`). Sv39
 states no memory type, so memory a device that does not snoop shares cannot
 be kept out of the caches: the port refuses `PageFlags::DMA_COHERENT`
 (`MapError::Unsupported`), the device's driver is refused DMA
-(`NotSupported`), the virtio floor refuses such a device, and a translation
-unit stating it is never taken over.
+(`NotSupported`) and any region of its clients' (`dma_region_map`, which the
+direct map could not clean for it), the virtio floor refuses such a device, and a
+translation unit stating it is never taken over.
 
 ## Per-CPU storage (`tp`)
 

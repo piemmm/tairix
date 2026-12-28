@@ -79,15 +79,12 @@ to the manifest (§9).
 
 ## Mapping
 
-`kernel/mem::map_image` consumes a validated `LoadImage`, relocates it
-by a KASLR bias, and maps every segment page into an `AddressSpace`
-with the permissions from `map_flags_for`, returning the relocated
-entry point. Frame allocation is injected as a closure, so the loader is
+Every segment page is mapped into an `AddressSpace` at its address relocated by
+the KASLR bias, with the permissions `kernel/mem::map_flags_for` gives its
+segment, by one page-mapping loop (`map_region`) that also maps the stack and
+the startup block. Frame allocation is injected as a closure, so the loader is
 allocator-agnostic and host-testable; out-of-frames surfaces as
-`LoadError::OutOfFrames` rather than a panic (§4). Both `map_image` and
-the spawn builder below share one page-mapping loop (`map_region`), so
-the relocation/allocation arithmetic exists in exactly one place
-(`AGENTS.md` §2.2).
+`LoadError::OutOfFrames` rather than a panic (§4).
 
 ## Instruction-cache coherency
 
@@ -122,7 +119,7 @@ runnable user address space — the kernel-side step a spawn must perform
 before it can drop to U-mode/EL0. It:
 
 1. maps every segment page (R/RX/RW + USER) **and** fills it with the
-   segment's file content, zeroing the BSS tail past `file_size`;
+   segment's file content, zeros past `file_size` (the BSS);
 2. maps a zeroed user stack (U|R|W); and
 3. serialises the `tairix_abi::process` startup-vector block (the
    arguments, environment, and §19.2 stack-canary seed) and writes it

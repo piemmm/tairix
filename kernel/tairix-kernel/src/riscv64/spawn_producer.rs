@@ -121,6 +121,10 @@ impl PhysMap for ConfiguredPhysMap {
         }
     }
 
+    fn cleans_caches(&self) -> bool {
+        Self::window().is_some_and(|window| window.cleans_caches())
+    }
+
     fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
         if let Some(window) = Self::window() {
             window.sync_instruction_cache(phys, len);

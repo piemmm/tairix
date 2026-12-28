@@ -102,6 +102,10 @@ mod tests {
             self.0.clean_invalidate(phys, len);
         }
 
+        fn cleans_caches(&self) -> bool {
+            self.0.cleans_caches()
+        }
+
         fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
             self.0.sync_instruction_cache(phys, len);
         }

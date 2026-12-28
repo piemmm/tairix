@@ -1595,11 +1595,11 @@ largest address space on the machine, inside non-preemptible syscalls. It is
 invisible at QEMU screen sizes because the session's resident set is a fraction
 of a 1080p one.
 
-Every path that knows *which* pages it changed now publishes exactly those,
-through one pair in `kernel/core/src/syscalls.rs`: `publish_region_mapping`
-(reads each page's resolved mapping from the live space) and
-`publish_region_teardown` (removes them unconditionally — a re-freeze is a no-op
-on a CPU with no published live space, which would leave freed pages
+Every path that knows *which* pages it changed now publishes exactly those: a
+mapping through `publish_region_mapping` (reads each page's resolved mapping from
+the live space), and an unmap through the `Retire` view it is handed (removes
+them unconditionally — a re-freeze is a no-op on a CPU with no published live
+space, which would leave freed pages
 translating). Both fall back to the wholesale re-freeze only when a snapshot
 cannot absorb a delta, so the delta is a cost reduction and never a correctness
 dependency. `sharedreg::unmap`, `DmaPool::free_at`, `LiveUserSpace::free_dma` and

@@ -40,27 +40,34 @@ pub fn agreed<S: Sink + ?Sized>(sink: &S, node: u32, said: &str) {
     record(
         sink,
         (Level::Info, AGREED, AGREED_MESSAGE),
-        Some(node),
+        Some(of_node(node)),
         said,
     );
+}
+
+/// The field naming the GPU of hardware node `node`.
+const fn of_node(node: u32) -> (&'static str, FieldValue<'static>) {
+    ("node", FieldValue::UnsignedInt(node as u64))
 }
 
 /// Record what the GPU of hardware node `node`, or the recorder's own where it
 /// names none, differed in, as `said` says.
 pub fn differed<S: Sink + ?Sized>(sink: &S, node: Option<u32>, said: &str) {
     let what = (Level::Error, DIFFERED, DIFFERED_MESSAGE);
-    record(sink, what, node, said);
+    record(sink, what, node.map(of_node), said);
 }
 
 /// Record what became of the frames presented, as `said` says: whether the
-/// screen showed `every` one.
-pub fn presented<S: Sink + ?Sized>(sink: &S, every: bool, said: &str) {
+/// screen showed `every` one, and whether the device wrote every one `in_place`,
+/// in the window's own memory, rather than any being copied there.
+pub fn presented<S: Sink + ?Sized>(sink: &S, (every, in_place): (bool, bool), said: &str) {
     let what = if every {
         (Level::Info, SHOWN, SHOWN_MESSAGE)
     } else {
         (Level::Error, UNSEEN, UNSEEN_MESSAGE)
     };
-    record(sink, what, None, said);
+    let written = ("in_place", FieldValue::Bool(in_place));
+    record(sink, what, Some(written), said);
 }
 
 /// Record that the check stopped short, as `said` says.
@@ -68,12 +75,12 @@ pub fn stopped<S: Sink + ?Sized>(sink: &S, said: &str) {
     record(sink, (Level::Error, STOPPED, STOPPED_MESSAGE), None, said);
 }
 
-/// Record `text` whole, of the GPU of `node` where it is of one: in as many
+/// Record `text` whole, after the field `first` where there is one: in as many
 /// fields as it takes, and as many records where one holds no more.
 fn record<S: Sink + ?Sized>(
     sink: &S,
     (level, id, message): (Level, EventId, &str),
-    node: Option<u32>,
+    first: Option<(&'static str, FieldValue<'_>)>,
     text: &str,
 ) {
     let mut rest = text;
@@ -84,8 +91,8 @@ fn record<S: Sink + ?Sized>(
             fields[taken] = Field { key, value };
             taken += 1;
         };
-        if let Some(node) = node {
-            push("node", FieldValue::UnsignedInt(node.into()));
+        if let Some((key, value)) = first {
+            push(key, value);
         }
         for key in TEXT_KEYS {
             let (part, after) = cut(rest);

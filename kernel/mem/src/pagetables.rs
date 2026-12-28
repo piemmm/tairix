@@ -35,9 +35,10 @@ use crate::phys::PhysMap;
 /// A [`PageTableFrames`] source backed by the kernel [`FrameAllocator`].
 ///
 /// Each [`PageTableFrames::alloc_table`] draws one physical frame from
-/// the allocator, maps it through the direct [`PhysMap`], zeroes it, and
+/// the allocator, reading as zeros, and
 /// hands the port both the physical address (for the parent PTE / root
-/// register) and a `'static` mutable view of its entries. A placed draw,
+/// register) and a `'static` mutable view of its entries through the direct
+/// [`PhysMap`]. A placed draw,
 /// [`PageTableFrames::alloc_table_under`] or a block, comes from below its
 /// ceiling.
 ///
@@ -74,47 +75,22 @@ impl PageTableFrames for FrameTableSource {
     }
 
     fn alloc_table_under(&self, ceiling: u64) -> Option<TableFrame> {
-        // Deterministic OOM: a full allocator returns `None`, never a
-        // panic.
-        let frame = self
-            .frames
-            .alloc_order_under(MemoryClass::PageTable, 0, Some(PhysAddr::new(ceiling)))
-            .ok()?;
-        let phys = frame.start().as_u64();
-
-        let Some(ptr) = self.phys.translate(PhysAddr::new(phys), PAGE_SIZE) else {
-            // The frame is outside the direct map: hand it back and fail
-            // closed rather than fabricating a pointer.
-            // A best-effort free is correct here — the frame was just
-            // allocated, so the matching free cannot legitimately fail.
-            let _ = self.frames.free(frame);
+        let phys = self.alloc_block(0, ceiling)?;
+        let Some(table) = self.table_at(phys) else {
+            self.free_table(phys);
             return None;
         };
-
-        let raw = ptr.as_ptr();
         // A page-aligned physical address maps to a page-aligned (hence
         // `u64`-aligned) direct-map pointer; a misaligned one is a broken
         // `PhysMap` and must never be reinterpreted as a table.
-        debug_assert_eq!(
-            raw.align_offset(core::mem::align_of::<[u64; PAGE_TABLE_ENTRIES]>()),
-            0,
+        debug_assert!(
+            table.is_aligned(),
             "direct-map pointer for a page-aligned frame must be table-aligned"
         );
-        // SAFETY: `frame` was just handed out by the allocator, so no
-        // other live reference names it; `translate` proved the whole
-        // 4 KiB frame lies in the direct map, and the page-aligned
-        // physical address maps to a pointer aligned for `[u64; 512]`
-        // (asserted above). We mint a single `&'static mut` to it (the
-        // direct map is permanent in production) and immediately zero it
-        // so the port receives a clean table (the allocator does not
-        // guarantee zeroed frames). The `cast_ptr_alignment` lint flags
-        // the `u8`→`[u64; 512]` widening, which the page alignment makes
-        // sound.
-        #[allow(clippy::cast_ptr_alignment)]
-        let entries: &'static mut [u64; PAGE_TABLE_ENTRIES] =
-            unsafe { &mut *raw.cast::<[u64; PAGE_TABLE_ENTRIES]>() };
-        entries.fill(0);
-
+        // SAFETY: the frame was just drawn, so no other live reference names
+        // it; `table_at` reached the whole of it through the direct map, which
+        // production keeps for good, at a pointer aligned for a table.
+        let entries: &'static mut [u64; PAGE_TABLE_ENTRIES] = unsafe { &mut *table };
         Some(TableFrame { phys, entries })
     }
 
@@ -140,8 +116,8 @@ impl PageTableFrames for FrameTableSource {
         // The teardown half: a dead process's table frame returns to the
         // kernel allocator for reuse, so its page tables stop leaking RAM.
         // The frame held translation descriptors, never user data or
-        // secrets, and every frame is zeroed on the next `alloc_table`
-        // before a port sees it, so no scrub is needed here. Per the
+        // secrets, so it goes back uncleared, for its next drawer to have
+        // cleared. Per the
         // trait contract `phys` came from this source's `alloc_table`
         // (the teardown walk yields only frames the hierarchy drew); the
         // allocator refuses a double free of an already-free frame, and
@@ -151,21 +127,21 @@ impl PageTableFrames for FrameTableSource {
     }
 
     fn alloc_block(&self, order: u32, ceiling: u64) -> Option<u64> {
-        let frame = self
+        // Deterministic OOM: a full allocator returns `None`, never a panic.
+        let drawn = self
             .frames
             .alloc_order_under(MemoryClass::PageTable, order, Some(PhysAddr::new(ceiling)))
             .ok()?;
-        let phys = frame.start().as_u64();
-        let Some(base) = self.block_at(phys, order) else {
-            let _ = self.frames.free_order(frame, order);
-            return None;
-        };
-        let len = block_len(order)?;
-        // SAFETY: `frame` was just handed out by the allocator, so nothing
-        // else names it, and `block_at` proved all `len` bytes lie in the
-        // direct map; a hardware reader must see zeroes before it is linked.
-        unsafe { core::ptr::write_bytes(base.cast::<u8>(), 0, len) };
-        Some(phys)
+        // A hardware reader must see zeroes before the block is linked.
+        match self.frames.zeroed(self.phys, drawn, |_, _| {}) {
+            Ok(block) => Some(block.frame.start().as_u64()),
+            Err(unreached) => {
+                // Outside the direct map: handed back rather than a pointer
+                // fabricated. Just drawn, so the free cannot fail.
+                let _ = self.frames.free(unreached);
+                None
+            }
+        }
     }
 
     fn block_at(&self, phys: u64, order: u32) -> Option<*mut u64> {
@@ -181,9 +157,9 @@ impl PageTableFrames for FrameTableSource {
     }
 
     fn free_block(&self, phys: u64, order: u32) {
-        // Like a table frame, a block held descriptors, never user data, and
-        // is zeroed by the next `alloc_block`; the allocator refuses a double
-        // free, and there is no recovery beyond declining.
+        // Like a table frame, a block held descriptors, never user data; the
+        // allocator refuses a double free, and there is no recovery beyond
+        // declining.
         let _ = self
             .frames
             .free_order(Frame::containing(PhysAddr::new(phys)), order);

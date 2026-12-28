@@ -151,8 +151,8 @@ impl InitSpawn for Aarch64InitSpawn {
         //
         // The live space's `PhysMap` must be [`ConfiguredPhysMap`]: a
         // `dma_alloc` carve is mapped Normal-Non-Cacheable for the caller
-        // while the kernel zeroes it through the cacheable direct-map alias,
-        // so the post-zero `clean_invalidate` must be the real dcache
+        // while the kernel clears memory through the cacheable direct-map
+        // alias, so its `clean_invalidate` must be the real dcache
         // clean+invalidate — a no-op physmap leaves dirty zero lines the
         // cache later writes back over device-visible rings.
         let Ok(retained) = build_retained(
@@ -171,7 +171,7 @@ impl InitSpawn for Aarch64InitSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc(SPAWN_IMAGE_CLASS).ok(),
+                        move || frames.alloc_user(SPAWN_IMAGE_CLASS).ok(),
                     )
                 }
             },

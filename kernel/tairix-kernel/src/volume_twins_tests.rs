@@ -162,7 +162,7 @@ impl Device {
             Window(window_ptr),
             StdArc::new(Mutex::new(ServedDevice::new(block))),
         );
-        let (_va, region) = sharedreg::create(facility, ProcessId(region_task), 8).expect("region");
+        let (_va, region) = data_region(facility, region_task, 8);
         Self {
             endpoint,
             region,

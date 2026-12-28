@@ -2319,6 +2319,15 @@ static TESTS: &[QemuTest] = &[
         "tairix-test-memory-isolation-qemu-riscv64",
         "riscv64gc-unknown-none-elf",
     ),
+    // And on a hart with no `senvcfg`: arming its vector takes the trap that
+    // writing the register is there, and goes on to the faults the run takes.
+    QemuTest {
+        cpu: Some(tairix_qemu::riscv64::OLDER_CPU),
+        ..QemuTest::plain(
+            "tairix-test-memory-isolation-qemu-riscv64",
+            "riscv64gc-unknown-none-elf",
+        )
+    },
     QemuTest::plain(
         "tairix-test-memory-isolation-qemu-aarch64",
         "aarch64-unknown-none",

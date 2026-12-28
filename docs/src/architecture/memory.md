@@ -119,6 +119,25 @@ reads the charge back from the frames it is returning, so no caller can
 mis-attribute one, and an untagged or mixed-class range is refused as an
 invariant violation with nothing mutated.
 
+**Memory is cleared once on its way from one program to the next**
+(`kernel/mem::zeroed`). No CPU TAIRiX runs on can map a page its holder may
+write but not read, so what one program left in memory must be gone before
+another is given it. It is cleared as it is given back, so no secret outlives
+its holder, and the allocator keeps one bit a frame saying so: a frame given
+back `Zeroed`, which only clearing it makes, reads as zeros; one given back
+plain — by the kernel's heap, or as a page table — holds anything, as all RAM
+does at boot. A draw for a program, a device or a page table is `Pooled`: the
+frames with what is known of them. Its drawer makes them `Zeroed`, which clears only those
+that may hold something (`FrameAllocator::zeroed`, a run at a time outside the
+allocator's lock, its caller told every 2 MiB so a long draw can give the CPU
+up), or writes them whole (`Pooled::filled`): a program's image and its mapped
+files are copied straight in, with zeros only past where they end. A draw for
+the kernel's own use is a plain frame, cleared for no one. What an untranslated
+device could reach is cleared too but goes back plain, because only its
+driver's word says that the device will not write it again (§5). Host tests
+hold the allocator to what it says: their RAM starts out dirty, and memory said
+to read as zeros is read.
+
 **Bootloader handoff.** The arch crates synthesise a
 [`BootMemoryMap`] from whatever protocol the platform uses (multiboot2,
 PVH, UEFI, DTB, WASM) and hand it to `FrameAllocator::new`. Reserved
@@ -157,10 +176,8 @@ page tables and the device tree all sit in reserved regions), so the test may
 write to them freely. It is a **boot sanity check, not an exhaustive march
 test** — it must finish in a couple of seconds on many gigabytes — so it does
 not touch every byte and does not scrub whole regions. The few cells it does
-write are restored to zero, and the allocator's consumers zero their own
-frames before use anyway (the page-table frame source hands back
-zero-initialised frames, anonymous and DMA memory is zeroed on map, the user
-stack is zeroed on spawn), so a clean frame is each consumer's own guarantee.
+write are restored to zero, and the allocator takes nothing about RAM it has
+never handed out for granted: a frame's first drawer clears it (§1).
 
 For that invariant to hold, everything the kernel keeps reading *after* the
 hand-off must be reserved out of the usable window — the flattened device
@@ -320,7 +337,9 @@ either still names it can be written after it has gone to its next owner.
 Every path that gives a user frame up — anonymous and file unmaps, a DMA
 free, a thread stack's release, compress-out, a map undone part-way, and the
 space's teardown — therefore clears the entries (flushing this CPU), shuts
-both views, and only then zeroes and frees the frame:
+both views, and only then clears the frame and frees it as one that reads as
+zeros (§1). What another owner frees, a shared region's pages or a run of them
+the page table refused part-way, leaves both views first likewise:
 
 - **The CPUs.** A space's `TlbContext` names the CPUs it is the active root
   of, the generation its translations are at, and an id no other space of
@@ -403,9 +422,9 @@ page-table frames it draws through the Arch HAL `PageTableFrames` seam
 (`tairix_arch_api::frames`). The boot/bootstrap source is the static
 `PageTablePool` each port ships; the production source is
 [`FrameTableSource`], which draws a physical frame from the
-`FrameAllocator`, maps it to a CPU view through the direct
-[`PhysMap`] (§3b), zeroes it, and hands the port a `TableFrame`
-(physical address + `'static` entry view). Hardware that walks memory
+`FrameAllocator`, reading as zeros (§1), and hands the port a `TableFrame`
+(physical address + `'static` entry view through the direct [`PhysMap`],
+§3b). Hardware that walks memory
 itself — a DMA translation unit, the GIC's redistributors and ITS — names
 less than the CPU, so its tables and blocks are placed draws
 (`PageTableFrames::alloc_table_under`, and the ceiling every
@@ -683,12 +702,19 @@ composing the layers above:
   region, sized from the discovered RAM, on all three (`aarch64`'s lies in
   its `TTBR1_EL1` regime); host
   tests wire a `SimPhysMap` standing in for physical RAM.
-- **Zero-on-free** — every byte of the data region is wiped with
-  [`zeroize`](https://crates.io/crates/zeroize) before the frames return to
-  the buddy allocator. A later allocation that lands on the same slot sees
-  zeros; a forensic read of free physical memory cannot recover the
-  credentials, keys, or capability tokens the buffer once held
-  (`AGENTS.md` §4).
+- **Zero-on-free** — every byte of the data region is cleared before the
+  frames return to the buddy allocator, so a forensic read of free physical
+  memory cannot recover the credentials, keys, or capability tokens the buffer
+  once held (`AGENTS.md` §4). What a translation unit confirmed its device lost
+  goes back known to read as zeros (§1). What an untranslated device may yet
+  reach goes back as holding anything, so what it writes late is cleared before
+  anyone is given it, and is cleaned to memory for a device that does not snoop,
+  so the device fetches zeros.
+- **Cleaned as it is drawn** — a carve's zeros may lie in a CPU's cache, where
+  a device that does not snoop never sees them and whence they would be written
+  back over what it wrote since, so a carve for such a device is cleaned to
+  memory before it is mapped, whether or not it had to be cleared for it. One
+  for a device that snoops is not: it sees the zeros where they lie.
 - **Bounded failure** — `alloc` / `free` return `Result<_, DmaError>`. No
   panic on resource exhaustion, no `expect` on hot paths, no `unsafe` leaks
   across the crate boundary. Allocation requests larger than `MAX_ORDER`
@@ -758,7 +784,9 @@ the same `alloc_order_under_user`, the region holding only the request's pages
 of it, so a consumer bounding its map by what it asked for maps the region and
 the rest of the block is mapped nowhere — or, translated, the region's pages through
 the same `alloc_chunks_user`, mapped end to end — once the creator's window is
-seen to have room for it, zeroes it and cleans it to memory, and records
+seen to have room for it, clears what of it is not known to read as zeros (§1),
+cleans it to memory for a device that does not snoop — drawing none for one where
+the port cannot — and records
 it in the shared-region registry (`kernel/core::sharedreg`) like any other
 region — except that every mapping of it, the creator's and each grantee's,
 is as its device snoops (`SharedMemory::dma`): ordinary memory for one that
@@ -774,6 +802,24 @@ to that quarantine rather than to the allocator, because the device the
 driver programmed may still be mastering them. The syscall contract is in
 [the syscall reference](syscalls.md); the design is `plans/SOUND.md` SND5b.
 
+**A region a process made can be lent to a driver's device.** The other way
+about, `dma_region_map` maps a region the driver was delegated into its
+translated device, beside every mapping the region has and into none of the
+driver's own (`sharedreg::map_device`). The registry counts the device as it
+counts a process: the frames are freed when the last of both has let go, a
+device having let go once its unit confirms it. The region's mappings stay as
+they were made, cached, so one lent to a device that snoops no cache is cleaned
+through the direct map before the device is given it — refused where the port's
+map can clean nothing (`PhysMap::cleans_caches`) — and each side sees what the
+other wrote once `shm_sync` has cleaned and dropped those lines, then or after
+the device is gone. A region made for DMA already, mapped `DMA_COHERENT`, needs
+neither.
+
+One lock guards the registry, and what each process has there, a driver by its
+clients' asking, is found by where it lies and by which region it is, never by a
+walk past the rest. A region's block list is shared, so a call reads as much of
+it as it needs once the lock is free.
+
 **A dead driver's DMA memory is quarantined, not freed.** A driver can end
 with its device still mastering a carve — a crash, a kill, an exit that
 skipped the reset — and a frame returned to the allocator then could be
@@ -782,9 +828,9 @@ written by that device after another process owns it. So each carve names a
 admission generation, and the custody (`kernel/core::dmaquarantine`) the
 kernel keeps per node — and the space keeps its first carve's custodian for
 its life. Every carve reserves room in that custody for its own surrender, so
-when the space drops, [`DmaWindowMap::surrender_into`][DmaWindowMap] zeroes
-each block, cleans it to the point of coherency, unmaps it, and hands the
-frames over without allocating; a `dma_free` returns the reservation, even one
+when the space drops, [`DmaWindowMap::surrender_into`][DmaWindowMap] unmaps
+each block, zeroes it, in memory too for a device that does not snoop, and hands
+the frames over without allocating; a `dma_free` returns the reservation, even one
 that fails part-way, since its block can no longer be surrendered. The custody
 holds the frames until a later driver for the node declares its device reset
 (`dma_quiesced`): only blocks of an earlier generation than the declaring
@@ -1081,17 +1127,19 @@ appears frozen (observed as a ten-second in-kernel stall inside `mem_unmap`
 while the desktop was live).
 
 Every path that knows *which* pages changed therefore publishes exactly those:
-a mapping through `publish_region_mapping`, a release through the `Retire`
-view it frees its frames under (*Releasing what an unmap cleared*), and a
-shared region, whose frames outlive the call, through
-`publish_region_teardown`:
+a mapping through `publish_region_mapping`, and an unmap through the `Retire`
+view it is handed (*Releasing what an unmap cleared*), while the space is still
+its own: taken out once it had let the space go, they would take with them
+whatever a sibling had since mapped at the same base. A mapping its call undoes
+before it returns leaves by that view as well: a sibling's re-freeze may have
+put it in the snapshot meanwhile:
 
 | Path | What it publishes |
 |---|---|
 | `mem_map` | nothing — a reservation commits no frame and writes no page-table entry, so the snapshot is already correct |
 | `mem_unmap`, `file_unmap`, `dma_free`, a thread stack's release | the resident pages of the region it released, retired before any of their frames is freed |
 | `shm_create`, `shm_create_dma`, `shm_map`, `mmio_map`, `dma_alloc` | the pages of the region it mapped |
-| `shm_unmap` | the pages of the region it released, before the reference holding their frames is dropped |
+| `shm_unmap`, `mmio_unmap` | the pages of what it unmapped, a region's before the reference holding their frames is dropped |
 | anonymous / file / compressed-page fault | the one page it backed |
 | stack growth | the pages the walk backed |
 | a direct-reclaim sweep | each page it compresses out, retired before the page is read |
@@ -1196,9 +1244,9 @@ This is staged (`plans/SPAWN.md` SP5):
   producer (`map_anonymous` / `unmap_anonymous` in the `anon` module) that
   mutates a *live* user address space: it maps fresh frames into the
   caller's own [`AddressSpace<P: PageTable>`] as `RW|USER` (the single
-  `ANON_FLAGS` set, never executable), zeroes each frame through the kernel
-  direct map *before* the mapping is visible, and on unmap **sparsely**
-  tears the region down — zeroing-on-free and releasing every frame that is
+  `ANON_FLAGS` set, never executable), each reading as zeros *before* the
+  mapping is visible (§1), and on unmap **sparsely**
+  tears the region down — clearing and releasing every frame that is
   resident and skipping the pages the demand-paging fault path never backed
   (the caller validates the reservation before it reaches here). A frame
   exhaustion part-way through a map unwinds every page it already added, so
@@ -1209,10 +1257,11 @@ This is staged (`plans/SPAWN.md` SP5):
 - **SP5b-2 (landed).** The memory vertical (`tests/integration/mem_vertical`)
   drives a process's `mem_map` / `mem_unmap` through the production
   live-space producer on every port: its program
-  (`tests/integration/mem_map_program`) maps a placed region and a `FIXED`
-  one in the gap below the device window, writes and reads back a pattern in
-  each (proving the pages are real `RW` memory), releases them, and must be
-  killed by its read of the released range, audited as a read fault. wasm32's
+  (`tests/integration/mem_map_program`) maps a placed region, gives it back
+  with a pattern in it, and maps a `FIXED` one in the gap below the device
+  window; each must read as zeros as it is mapped and give back a pattern
+  written to it (proving the pages are real `RW` memory), and the program must
+  be killed by its read of the released range, audited as a read fault. wasm32's
   linear-memory model is an honest n/a.
 
 The binding invariants the producer must honour (settled here as the SP5
@@ -1228,11 +1277,11 @@ design note, `AGENTS.md` §15.2):
   global user heap and no cross-process mapping; shared memory stays the
   capability-checked IPC object. Because it only ever grows the caller's
   own space, the pair is unprivileged (no capability, `AGENTS.md` §16.6).
-- **Zero on map and on free (`AGENTS.md` §4 — secret hygiene).** Pages are
-  zeroed before the mapping is visible — no stale kernel or other-process
-  bytes — and the frames `mem_unmap` reclaims are zeroed on free, the same
-  guarantee [§4](#4-sensitive-region-api) and [§5](#5-dma-buffers) give
-  the rest of the crate.
+- **No stale bytes (`AGENTS.md` §4 — secret hygiene).** A page reads as zeros
+  before the mapping is visible — no stale kernel or other-process
+  bytes — and the frames `mem_unmap` reclaims are cleared as they are freed, the
+  same guarantee [§4](#4-sensitive-region-api) and [§5](#5-dma-buffers) give
+  the rest of the crate, each frame cleared once between two holders (§1).
 - **Deterministic, no-overcommit OOM (`AGENTS.md` §4 / §2.9 / §26.3).** A
   reservation the machine cannot back surfaces as `Errno::OutOfMemory` at
   `mem_map`/commit time, never as a fault-time kill and never a panic — the
@@ -1346,8 +1395,9 @@ is the consumer the `mem_map` ABI exists for (§7c).
 - **Deterministic OOM (`AGENTS.md` §4 / §2.9).** A failed `mem_map` or an
   overflowed span table returns a null pointer per the `GlobalAlloc` contract,
   never a panic.
-- **No re-zero on free (`AGENTS.md` §2.16).** The kernel already zeroes pages
-  on map and on free (§7c), so memory entering or leaving the process is clean;
+- **No re-zero on free (`AGENTS.md` §2.16).** A page the kernel maps reads as
+  zeros and one it takes back is cleared (§7c), so memory entering or leaving
+  the process is clean;
   a process reusing its own freed bytes within its own heap is not a security
   boundary, so the heap does not re-zero on the hot path.
 - **A zeroed allocation writes only what was handed out before.** The heap

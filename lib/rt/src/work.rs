@@ -287,6 +287,19 @@ impl<S, Req, Ans, D: Desk<Req, Ans>> Worker<S, Req, Ans, D> {
         }
     }
 
+    /// Carry out the oldest waiting job on this thread, as the worker's own
+    /// would, answering whether there was one: for the test of a loop whose
+    /// worker answers when the test says.
+    #[cfg(feature = "test-support")]
+    pub fn serve_one(&self) -> bool {
+        let taken = self.held.lock().desk.take();
+        let Some((mut job, ticket)) = taken else {
+            return false;
+        };
+        self.carry_out(&mut job, ticket, || ());
+        true
+    }
+
     /// Carry out one job taken from the desk, leave its answer, and `nudge`
     /// the loop if it is owed a wake.
     ///

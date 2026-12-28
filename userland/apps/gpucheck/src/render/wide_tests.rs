@@ -9,7 +9,7 @@ use crate::render::rules::{
     self, every_pixel, hold, index, inside, unsigned_float, CENTRE, STANDARD,
 };
 use crate::tests::expected;
-use crate::{agreement, compare, unheld, Answer, Difference};
+use crate::{agreement, compare, unheld, Answer, Difference, InPlace};
 
 const PIXELS: usize = SIDE as usize * SIDE as usize;
 
@@ -304,5 +304,5 @@ fn a_device_is_held_to_the_wide_pictures_it_states() {
     });
     assert_eq!(compare(&fewer, &expected), []);
     assert_eq!(unheld(&fewer), PICTURES[3..]);
-    assert!(agreement(&fewer).contains("not held to the wide averaged picture"));
+    assert!(agreement(&fewer, InPlace::Right).contains("not held to the wide averaged picture"));
 }

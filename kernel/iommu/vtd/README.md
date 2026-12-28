@@ -19,9 +19,11 @@ design is `plans/IOMMU.md` IOM3.
 
 ## Hardware
 
-Intel VT-d rev. 4.1 units with queued invalidation (`ECAP.QI`); a unit without
-it, or one needing write-back the port cannot provide, is refused. Scalable
-mode is not used.
+Intel VT-d rev. 4.1 units with queued invalidation (`ECAP.QI`) that waits for
+the requests translated before it (`CAP.DRD`, `CAP.DWD`): a unit without
+either, whose confirmation that a device lost its memory could not be believed,
+or one needing write-back the port cannot provide, is refused. Scalable mode is
+not used.
 
 ## Tests
 

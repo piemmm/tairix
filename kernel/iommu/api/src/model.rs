@@ -116,6 +116,9 @@ pub enum Behaviour {
     /// confirm and keeping the domain, as a scrub it could not write back
     /// leaves one.
     InsideUnconfirmedDestroy,
+    /// [`Self::Inside`], and [`Self::UnconfirmedSync`]: what its master began
+    /// may never have ended.
+    InsideUnconfirmedSync,
 }
 
 impl Behaviour {
@@ -126,6 +129,7 @@ impl Behaviour {
                 | Self::InsideStalled
                 | Self::InsideSilencedAsMoved
                 | Self::InsideUnconfirmedDestroy
+                | Self::InsideUnconfirmedSync
         )
     }
 }
@@ -141,6 +145,8 @@ struct State<'f> {
     faults: Vec<Fault>,
     enabled: bool,
     behaviour: Behaviour,
+    /// Bits of physical address it says it names.
+    output_bits: u32,
     routed: Option<FaultRoute>,
     remap: Option<Remap>,
     /// Each confined stream's doorbell, file and notice.
@@ -191,6 +197,7 @@ impl<'f> ModelUnit<'f> {
                 faults: Vec::new(),
                 enabled: false,
                 behaviour,
+                output_bits: REACH.output_bits,
                 routed: None,
                 remap: None,
                 confined: BTreeMap::new(),
@@ -205,6 +212,12 @@ impl<'f> ModelUnit<'f> {
     /// Behave as `behaviour` says from now on.
     pub fn behave(&self, behaviour: Behaviour) {
         self.state.lock().behaviour = behaviour;
+    }
+
+    /// Say from now on that it names `bits` bits of physical address, whatever
+    /// its tables would take.
+    pub fn name(&self, bits: u32) {
+        self.state.lock().output_bits = bits;
     }
 
     /// How the unit's fault interrupt was routed, if it was.
@@ -282,11 +295,15 @@ impl<'f> ModelUnit<'f> {
 
 impl IommuUnit for ModelUnit<'_> {
     fn profile(&self) -> UnitProfile {
+        let state = self.state.lock();
         UnitProfile {
             tables: crate::Tables::Walked(crate::Stage::Second),
-            reach: REACH,
+            reach: Reach {
+                output_bits: state.output_bits,
+                ..REACH
+            },
             reserved: core::slice::from_ref(&crate::MESSAGE_WINDOW),
-            write_only: self.state.lock().behaviour != Behaviour::NoWriteOnly,
+            write_only: state.behaviour != Behaviour::NoWriteOnly,
         }
     }
 
@@ -403,7 +420,9 @@ impl IommuUnit for ModelUnit<'_> {
         let mut state = self.state.lock();
         state.syncs += 1;
         match state.behaviour {
-            Behaviour::UnconfirmedSync => return Err(IommuError::Unconfirmed),
+            Behaviour::UnconfirmedSync | Behaviour::InsideUnconfirmedSync => {
+                return Err(IommuError::Unconfirmed);
+            }
             Behaviour::StaleSync => {}
             _ => state.cache.retain(|&(d, _), _| d != domain.0),
         }

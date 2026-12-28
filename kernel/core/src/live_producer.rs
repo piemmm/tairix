@@ -26,14 +26,15 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::{Errno, MapFlags};
+use tairix_abi::{DmaCoherence, Errno, MapFlags};
 use tairix_kernel_mem::{
-    page_count_for, AllocError, AnonError, DmaCustodian, DmaError, Frame, FrameAllocator,
+    page_count_for, scrub, AllocError, AnonError, Chunks, DmaCustodian, DmaError, FrameAllocator,
     FrameBlock, LiveSpaceError, LiveUserSpace, MemoryClass, MmioError, PageTableError, PhysAddr,
-    PhysMap, Retire, SharedMemory, MAX_ORDER, PAGE_SIZE,
+    PhysMap, Pooled, Retire, SharedMemory, MAX_ORDER, PAGE_SIZE,
 };
 use tairix_kernel_sched_api::SchedulerArch;
 
+use crate::aspace::{pages_spanning, window_pages};
 use crate::devres::{
     DmaAllocFacility, DmaBacking, DmaCarve, MmioMapFacility, MmioMemoryKind, SharedChunk,
     SharedMemFacility,
@@ -101,7 +102,7 @@ pub(crate) fn dma_errno(err: DmaError) -> Errno {
     match err {
         DmaError::Alloc(alloc) => alloc.as_errno(),
         DmaError::ZeroSize => Errno::LengthOutOfRange,
-        DmaError::SizeUnsupported => Errno::OutOfRange,
+        DmaError::SizeUnsupported | DmaError::OutOfReach => Errno::OutOfRange,
         // No custody behind the carve is an inert quarantine, not a caller
         // error.
         DmaError::NoCustody => Errno::NotImplemented,
@@ -337,8 +338,13 @@ where
         })
     }
 
-    fn unmap_window(&self, base: u64) -> Result<u64, Errno> {
-        in_live_space(self.arch, |space| space.unmap_device_window(base))
+    fn unmap_window(&self, base: u64, retire: &mut dyn Retire) -> Result<u64, Errno> {
+        in_live_space(self.arch, |space| {
+            let pages = space.unmap_device_window(base)?;
+            let (first, _) = window_pages(base, 0);
+            retire.retire(first, pages);
+            Ok(pages)
+        })
     }
 
     fn begin_reset(&self) -> Result<(), Errno> {
@@ -416,11 +422,12 @@ where
 /// space the *mapping* lands in is published on, exactly like
 /// [`LiveMmioMap`]); `frames` is the kernel allocator the region's
 /// physically-contiguous backing is drawn from and returned to; `physmap` is
-/// the kernel direct map the region's frames are scrubbed through on
-/// allocation and on free. Scrubbing through the direct map (not a user
-/// mapping) is what makes the last-reference free's zero-on-free hold even
-/// when the task whose teardown drops it is a kernel thread with no live
-/// address space (a hot-removed driver torn down by the device manager).
+/// the kernel direct map the region's frames are cleared through on free, and
+/// on allocation where they are not known to read as zeros. Clearing through
+/// the direct map (not a user mapping) is what makes the last-reference free's
+/// zero-on-free hold even when the task whose teardown drops it is a kernel
+/// thread with no live address space (a hot-removed driver torn down by the
+/// device manager).
 pub struct LiveSharedMem<A>
 where
     A: SchedulerArch + Send + Sync + 'static,
@@ -440,9 +447,8 @@ where
     /// allocator, the kernel direct physical map, and the caches `stats`
     /// lists.
     ///
-    /// `physmap` is the kernel-privileged view of all RAM (identity on
-    /// aarch64 / riscv64, higher-half on x86_64); the facility scrubs a
-    /// region's frames through it on allocation and on free, independent of
+    /// `physmap` is the kernel-privileged view of all RAM; the facility clears
+    /// a region's frames through it, independent of
     /// any user mapping, so the zero-on-free guarantee holds even when the
     /// task whose teardown frees the region's last reference is a kernel
     /// thread with no live address space (a driver-store unload).
@@ -468,33 +474,33 @@ where
         Some((self.physmap.translate(PhysAddr::new(phys_base), len)?, len))
     }
 
-    /// Scrub `pages` frames beginning at `phys_base` through the kernel
-    /// direct map, cleaning a coherent region's zeros to memory so neither the
-    /// device nor a coherent mapping reads past them and no dirty line is
-    /// written back over the frames later. Whether they were: frames the map
-    /// cannot reach keep what they held, so no one may be let read them.
-    #[must_use]
-    fn scrub(&self, phys_base: u64, pages: u64, memory: SharedMemory) -> bool {
-        let Some((ptr, len)) = self.reach(phys_base, pages) else {
-            return false;
+    /// `drawn` reading as zeros, before any mapping can show what its frames
+    /// held; [`Errno::BadAddress`], and `drawn` given back, where the direct map
+    /// cannot reach it.
+    ///
+    /// A region is as long as its caller asked, so the CPU is given up between
+    /// pieces of it to a task it is owed to. For a device that does not snoop
+    /// each piece is cleaned to memory too, known clear or not: its zeros may
+    /// lie in a cache, to be written back over what the device writes later.
+    fn cleared(&self, drawn: Pooled<Chunks>, memory: SharedMemory) -> Result<Chunks, Errno> {
+        let settle = |base, len| {
+            if memory == SharedMemory::DmaCoherent {
+                self.physmap.clean_invalidate(base, len);
+            }
+            let _ = crate::preempt::yield_if_owed();
         };
-        // SAFETY: `translate` returned a pointer valid for `len` bytes of the
-        // kernel direct map. The frames are the region's own backing, owned by
-        // the registry and not mapped writable anywhere else at scrub time
-        // (allocation has not yet handed them out / free has dropped the last
-        // mapping), so no concurrent access aliases them.
-        unsafe {
-            core::ptr::write_bytes(ptr.as_ptr(), 0, len);
+        match self.frames.zeroed(self.physmap, drawn, settle) {
+            Ok(blocks) => Ok(blocks.into_inner()),
+            Err(unreached) => {
+                let _ = self.frames.free(unreached);
+                Err(Errno::BadAddress)
+            }
         }
-        if memory == SharedMemory::DmaCoherent {
-            self.physmap.clean_invalidate(PhysAddr::new(phys_base), len);
-        }
-        true
     }
 
-    /// A scrubbed backing of `pages` frames as blocks largest first, each
+    /// A cleared backing of `pages` frames as blocks largest first, each
     /// drawn as large as the free frames allow; [`Errno::BadAddress`] where
-    /// the direct map cannot reach one to scrub it.
+    /// the direct map cannot reach one to clear it.
     fn chunks(
         &self,
         class: MemoryClass,
@@ -505,33 +511,28 @@ where
         if pages == 0 {
             return Err(Errno::LengthOutOfRange);
         }
-        let blocks = self.stats.relieved(page_bytes(pages), || {
+        let drawn = self.stats.relieved(page_bytes(pages), || {
             self.frames
                 .alloc_chunks_user(class, pages, ceiling)
                 .map_err(AllocError::as_errno)
         })?;
         let mut chunks: Vec<SharedChunk> = Vec::new();
-        if chunks.try_reserve_exact(blocks.len()).is_err() {
-            self.frames.free_chunks(&blocks);
+        if chunks.try_reserve_exact(drawn.len()).is_err() {
+            let _ = self.frames.free(drawn);
             return Err(Errno::OutOfMemory);
         }
-        chunks.extend(
-            blocks
-                .iter()
-                .map(|&FrameBlock { frame, order }| SharedChunk {
-                    phys_base: frame.start().as_u64(),
-                    order,
-                    pages: 1u64 << order,
-                }),
-        );
-        // Before any mapping can show the frames' previous contents.
-        if !chunks
-            .iter()
-            .all(|chunk| self.scrub(chunk.phys_base, chunk.block_pages(), memory))
-        {
-            self.frames.free_chunks(&blocks);
-            return Err(Errno::BadAddress);
-        }
+        let blocks = self.cleared(drawn, memory)?;
+        let mut start = 0;
+        chunks.extend(blocks.iter().map(|&FrameBlock { frame, order }| {
+            let chunk = SharedChunk {
+                phys_base: frame.start().as_u64(),
+                order,
+                pages: 1u64 << order,
+                start,
+            };
+            start += chunk.pages;
+            chunk
+        }));
         Ok(chunks)
     }
 }
@@ -553,11 +554,22 @@ where
         self.chunks(MemoryClass::UserAnon, pages, SharedMemory::Cacheable, None)
     }
 
-    fn alloc_dma_region(&self, pages: u64, backing: DmaBacking) -> Result<Vec<SharedChunk>, Errno> {
+    fn alloc_dma_region(
+        &self,
+        pages: u64,
+        backing: DmaBacking,
+        coherence: DmaCoherence,
+    ) -> Result<Vec<SharedChunk>, Errno> {
+        let memory = SharedMemory::dma(coherence);
+        // The device would read what the frames held before, their zeros still
+        // in a cache.
+        if memory == SharedMemory::DmaCoherent && !self.physmap.cleans_caches() {
+            return Err(Errno::NotSupported);
+        }
         let limit = match backing {
             DmaBacking::Scattered { output_limit } => {
                 let ceiling = (output_limit != u64::MAX).then_some(PhysAddr::new(output_limit));
-                return self.chunks(MemoryClass::Dma, pages, SharedMemory::DmaCoherent, ceiling);
+                return self.chunks(MemoryClass::Dma, pages, memory, ceiling);
             }
             DmaBacking::Contiguous { limit } => limit,
         };
@@ -572,24 +584,18 @@ where
             .try_reserve_exact(1)
             .map_err(|_| Errno::OutOfMemory)?;
         let ceiling = (limit != 0).then_some(PhysAddr::new(limit));
-        let frame = self.stats.relieved(page_bytes(1 << order), || {
+        let block = self.stats.relieved(page_bytes(1 << order), || {
             self.frames
                 .alloc_order_under_user(MemoryClass::Dma, order, ceiling)
                 .map_err(AllocError::as_errno)
         })?;
         let chunk = SharedChunk {
-            phys_base: frame.start().as_u64(),
+            phys_base: block.frame.start().as_u64(),
             order,
             pages,
+            start: 0,
         };
-        if !self.scrub(
-            chunk.phys_base,
-            chunk.block_pages(),
-            SharedMemory::DmaCoherent,
-        ) {
-            let _ = self.frames.free_order(frame, order);
-            return Err(Errno::BadAddress);
-        }
+        self.cleared(block.into_chunks(), memory)?;
         chunks.push(chunk);
         Ok(chunks)
     }
@@ -607,35 +613,48 @@ where
         in_live_space(self.arch, |space| space.map_shared_chunks(&list, memory))
     }
 
-    fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
-        in_live_space(self.arch, |space| space.unmap_shared(base, len))
+    fn unmap_region(&self, base: u64, len: usize, retire: &mut dyn Retire) -> Result<(), Errno> {
+        in_live_space(self.arch, |space| {
+            space.unmap_shared(base, len)?;
+            retire.retire(base, pages_spanning(len as u64));
+            Ok(())
+        })
     }
 
-    fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
-        // Zeroed through the direct map, so even a kernel-thread teardown with
+    fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>) {
+        // Cleared through the direct map, so even a kernel-thread teardown with
         // no live address space frees nothing that still holds the region's
         // bytes: a block the map cannot reach stays allocated.
-        for c in chunks {
-            if self.scrub(c.phys_base, c.block_pages(), memory) {
-                let frame = Frame::containing(PhysAddr::new(c.phys_base));
-                let _ = self.frames.free_order(frame, c.order);
-            }
+        let by_its_word = device.filter(|device| device.translation().is_none());
+        for block in chunks.iter().map(SharedChunk::block) {
+            let _ = match by_its_word {
+                Some(device) => scrub(self.physmap, device.coherence(), block)
+                    .is_ok_and(|block| self.frames.free(block).is_ok()),
+                None => self.frames.free_cleared(self.physmap, block),
+            };
         }
     }
 
     fn surrender_region(&self, chunks: &[SharedChunk], custodian: &DmaCustodian) {
-        for c in chunks {
+        for block in chunks.iter().map(SharedChunk::block) {
             // Custody keeps the block allocated and scrubs it again before any
             // free, so what this zeroing buys is a device fetching zeros.
-            let _ = self.scrub(c.phys_base, c.block_pages(), SharedMemory::DmaCoherent);
-            let block = FrameBlock {
-                frame: Frame::containing(PhysAddr::new(c.phys_base)),
-                order: c.order,
-            };
+            let _ = scrub(self.physmap, custodian.coherence(), block);
             custodian
                 .custody()
                 .hold(custodian.node, custodian.generation, block);
         }
+    }
+
+    fn clean_region(&self, phys: u64, len: usize) -> Result<(), Errno> {
+        if !self.physmap.cleans_caches() {
+            return Err(Errno::NotSupported);
+        }
+        let base = PhysAddr::new(phys);
+        // The direct map drops a range it does not cover in silence.
+        self.physmap.translate(base, len).ok_or(Errno::BadAddress)?;
+        self.physmap.clean_invalidate(base, len);
+        Ok(())
     }
 
     fn kernel_window(&self, chunk: &SharedChunk) -> Option<core::ptr::NonNull<u8>> {
@@ -717,6 +736,14 @@ mod tests {
             dma_errno(DmaError::PageTable(PageTableError::AlreadyMapped)),
             Errno::BadAddress
         );
+    }
+
+    /// Frames a device's unit cannot name are out of range, where a unit that
+    /// refuses to map what it can is a fault.
+    #[test]
+    fn frames_out_of_a_device_s_reach_are_not_its_fault() {
+        assert_eq!(dma_errno(DmaError::OutOfReach), Errno::OutOfRange);
+        assert_eq!(dma_errno(DmaError::Translation), Errno::DeviceFault);
     }
 
     /// A `TestArch` reporting `cpu`, leaked to the `'static` shape the
@@ -888,11 +915,11 @@ mod tests {
     /// headroom back, in the space a process really runs in.
     #[test]
     fn growth_over_a_page_already_there_leaves_no_headroom_promised() {
-        static POOL: tairix_sync::OnceCell<FrameAllocator> = tairix_sync::OnceCell::new();
+        static RAM: crate::procspace::TestRam = crate::procspace::TestRam::new();
         let space = Arc::new(ProcessSpace::for_test(
-            crate::procspace::host_test_space_over(&POOL, None),
+            crate::procspace::host_test_space_over(&RAM, None),
         ));
-        let frames = POOL.get().ok().flatten().expect("the space draws on it");
+        let frames = RAM.frames();
         let cpu = crate::test_boot::claim_cpu();
         let published = publish_live_space_for_test(cpu, Arc::clone(&space));
         let base = space
@@ -1030,12 +1057,67 @@ mod tests {
         let producer = LiveMmioMap::new(arch_at(cpu));
         let va = producer.map_window(0x1_0000_0000, 0x2000, MmioMemoryKind::WriteBack);
         assert_eq!(va, Ok(0x9000_3000));
-        assert_eq!(producer.unmap_window(0x9000_3000), Ok(1));
+        assert_eq!(producer.unmap_window(0x9000_3000, &mut Unpublished), Ok(1));
         // SAFETY: the producer's `&mut` has ended; single-threaded read.
         let recorded = unsafe { &*ptr };
         assert_eq!(recorded.writeback_maps, std::vec![(0x1_0000_0000, 0x2000)]);
         assert_eq!(recorded.window_unmaps, std::vec![0x9000_3000]);
         assert!(recorded.device_maps.is_empty());
+    }
+
+    /// What is unmapped leaves the copy path's view while the space is still
+    /// held, before a sibling can have mapped anything there; what is refused
+    /// leaves nothing.
+    #[test]
+    fn what_is_unmapped_leaves_the_snapshot_before_the_space_is_let_go() {
+        /// The runs retired, each while `space` was held.
+        struct Retired<'a> {
+            space: &'a ProcessSpace,
+            runs: Vec<(u64, u64)>,
+        }
+        impl Retire for Retired<'_> {
+            fn retire(&mut self, base: u64, pages: u64) {
+                assert!(self.space.is_held());
+                self.runs.push((base, pages));
+            }
+            fn restore(
+                &mut self,
+                _: tairix_kernel_mem::Page,
+                _: tairix_kernel_mem::Frame,
+                _: tairix_kernel_mem::MapFlags,
+            ) {
+                unreachable!("an unmap undoes nothing");
+            }
+        }
+
+        type Unmap<'a> = &'a dyn Fn(&mut dyn Retire) -> Result<(), Errno>;
+
+        const BASE: u64 = 0x9000_1000;
+        let cpu = crate::test_boot::claim_cpu();
+        let (frames, physmap) = simulated_ram(16);
+        let shared = LiveSharedMem::new(arch_at(cpu), frames, physmap, no_caches());
+        let windows = LiveMmioMap::new(arch_at(cpu));
+        // A window's base keeps its registers' offset into their first page.
+        let region = |retire: &mut dyn Retire| shared.unmap_region(BASE, 3 * PAGE + 1, retire);
+        let window = |retire: &mut dyn Retire| windows.unmap_window(BASE + 0x200, retire).map(drop);
+        let unmaps: [(Unmap<'_>, u64); 2] = [(&region, 4), (&window, 1)];
+        for (unmap, pages) in unmaps {
+            for refused in [false, true] {
+                let next = refused.then_some(LiveSpaceError::Mmio(MmioError::UnknownRegion));
+                let (space, _) = shared_fake_with(FakeLive {
+                    next,
+                    ..FakeLive::default()
+                });
+                let _guard = publish_live_space_for_test(cpu, Arc::clone(&space));
+                let mut retired = Retired {
+                    space: &space,
+                    runs: Vec::new(),
+                };
+                assert_eq!(unmap(&mut retired).is_err(), refused);
+                let left: &[(u64, u64)] = if refused { &[] } else { &[(BASE, pages)] };
+                assert_eq!(retired.runs, left);
+            }
+        }
     }
 
     #[test]
@@ -1047,7 +1129,10 @@ mod tests {
         });
         let _guard = publish_live_space_for_test(cpu, fake);
         let producer = LiveMmioMap::new(arch_at(cpu));
-        assert_eq!(producer.unmap_window(0x9000_3000), Err(Errno::NotFound));
+        assert_eq!(
+            producer.unmap_window(0x9000_3000, &mut Unpublished),
+            Err(Errno::NotFound)
+        );
     }
 
     #[test]
@@ -1161,25 +1246,30 @@ mod tests {
                 3,
                 DmaBacking::Scattered {
                     output_limit: u64::MAX
-                }
+                },
+                DmaCoherence::Snooped
             ),
             Err(Errno::BadAddress)
         );
         assert_eq!(
-            blind.alloc_dma_region(2, DmaBacking::Contiguous { limit: 0 }),
+            blind.alloc_dma_region(
+                2,
+                DmaBacking::Contiguous { limit: 0 },
+                DmaCoherence::Snooped
+            ),
             Err(Errno::BadAddress)
         );
         assert_eq!(frames.free_frames(), free, "nothing drawn stays out");
 
         let seeing = LiveSharedMem::new(arch_at(cpu), frames, reachable, no_caches());
         let chunks = seeing.alloc_region(2).expect("reachable frames");
-        blind.free_region(&chunks, SharedMemory::Cacheable);
+        blind.free_region(&chunks, None);
         assert_eq!(
             frames.free_frames(),
             free - 2,
             "a block it could not scrub stays allocated"
         );
-        seeing.free_region(&chunks, SharedMemory::Cacheable);
+        seeing.free_region(&chunks, None);
         assert_eq!(frames.free_frames(), free);
     }
 
@@ -1278,11 +1368,11 @@ mod tests {
             ("shared", shared.alloc_region(100)),
             ("scattered", {
                 promise_all_but(frames, 0);
-                shared.alloc_dma_region(100, scattered)
+                shared.alloc_dma_region(100, scattered, DmaCoherence::Snooped)
             }),
             ("contiguous", {
                 promise_all_but(frames, 0);
-                shared.alloc_dma_region(64, contiguous)
+                shared.alloc_dma_region(64, contiguous, DmaCoherence::Snooped)
             }),
         ] {
             let pages: u64 = region.expect(what).iter().map(|chunk| chunk.pages).sum();
@@ -1320,8 +1410,13 @@ mod tests {
                 DmaBacking::Scattered {
                     output_limit: u64::MAX,
                 },
+                DmaCoherence::Snooped,
             ),
-            shared.alloc_dma_region(RAM_PAGES as u64, DmaBacking::Contiguous { limit: 0 }),
+            shared.alloc_dma_region(
+                RAM_PAGES as u64,
+                DmaBacking::Contiguous { limit: 0 },
+                DmaCoherence::Snooped,
+            ),
         ] {
             assert_eq!(draw, Err(Errno::OutOfMemory));
         }
@@ -1332,7 +1427,7 @@ mod tests {
             .expect("what the machine can spare");
         assert_eq!(frames.free_frames(), reserve);
         assert_eq!(frames.committed_frames(), 0, "the draw spent its admission");
-        shared.free_region(&chunks, SharedMemory::Cacheable);
+        shared.free_region(&chunks, None);
         assert_eq!(frames.free_frames(), free);
     }
 
@@ -1360,6 +1455,7 @@ mod tests {
                 DmaBacking::Scattered {
                     output_limit: reach,
                 },
+                DmaCoherence::Snooped,
             )
             .expect("scattered");
         assert_eq!(scattered.iter().map(|chunk| chunk.pages).sum::<u64>(), 3);
@@ -1369,7 +1465,7 @@ mod tests {
         assert_eq!(dma(), 3);
         let limit = base.as_u64() + (64 * PAGE) as u64;
         let contiguous = shared
-            .alloc_dma_region(3, DmaBacking::Contiguous { limit })
+            .alloc_dma_region(3, DmaBacking::Contiguous { limit }, DmaCoherence::Snooped)
             .expect("contiguous");
         assert_eq!(contiguous.len(), 1, "one block");
         assert_eq!(
@@ -1379,8 +1475,8 @@ mod tests {
         );
         assert!(contiguous[0].phys_base + 4 * PAGE as u64 <= limit);
         assert_eq!(dma(), 7, "the whole block is charged");
-        shared.free_region(&scattered, SharedMemory::DmaCoherent);
-        shared.free_region(&contiguous, SharedMemory::DmaCoherent);
+        shared.free_region(&scattered, None);
+        shared.free_region(&contiguous, Some(&test_custodian()));
         assert_eq!(dma(), 0);
         assert_eq!(frames.free_frames(), free);
     }
@@ -1417,7 +1513,11 @@ mod tests {
         };
         let carve = || {
             shared
-                .alloc_dma_region(3, DmaBacking::Contiguous { limit: 0 })
+                .alloc_dma_region(
+                    3,
+                    DmaBacking::Contiguous { limit: 0 },
+                    DmaCoherence::Snooped,
+                )
                 .expect("carves")
         };
         let (freed, surrendered) = (carve(), carve());
@@ -1427,12 +1527,153 @@ mod tests {
             let drawn = unsafe { past_region(chunks).replace(0x5A) };
             assert_eq!(drawn, 0, "zeroed when drawn, though no region holds it");
         }
-        shared.free_region(&freed, SharedMemory::DmaCoherent);
+        shared.free_region(&freed, Some(&test_custodian()));
         shared.surrender_region(&surrendered, &test_custodian());
         for chunks in [freed.as_slice(), surrendered.as_slice()] {
             // SAFETY: as above; neither call left a reference to the page.
             let left = unsafe { past_region(chunks).read() };
             assert_eq!(left, 0, "zeroed before the block went");
+        }
+    }
+
+    /// A region goes back known clear, for no one to clear again, but where an
+    /// untranslated device may yet write it: only its driver says it will not,
+    /// so what it writes late is cleared for the next holder.
+    #[test]
+    fn a_freed_region_is_cleared_again_only_after_an_untranslated_device() {
+        let (frames, physmap) = simulated_ram(16);
+        let cpu = crate::test_boot::claim_cpu();
+        let shared = LiveSharedMem::new(arch_at(cpu), frames, physmap, no_caches());
+        let confined = crate::sharedreg::tests::device::Machine::new()
+            .device(0, tairix_abi::DmaCoherence::Unsnooped);
+        for (device, known) in [
+            (None, true),
+            (Some(&confined), true),
+            (Some(&test_custodian()), false),
+        ] {
+            let chunks = shared.alloc_region(2).expect("drawn");
+            let [chunk] = chunks.as_slice() else {
+                panic!("two pages are one block");
+            };
+            shared.free_region(&chunks, device);
+            let next = frames
+                .alloc_order_under_user(MemoryClass::UserAnon, 1, None)
+                .expect("the block just freed");
+            assert_eq!((*next, next.is_zeroed()), (chunk.block(), known));
+            frames.free(next).expect("just drawn");
+        }
+    }
+
+    /// Memory for a device that does not snoop is cleaned to it as it is drawn,
+    /// known clear or not, and as it goes back only where an untranslated device
+    /// may yet fetch it; memory for the CPUs, or for a device that snoops them,
+    /// is never cleaned.
+    #[test]
+    fn only_memory_a_device_may_fetch_uncached_is_cleaned() {
+        const PAGES: u64 = 4;
+        let (frames, ram) = simulated_ram(64);
+        let cpu = crate::test_boot::claim_cpu();
+        let map: &'static Cleaned = crate::forever(Box::new(Cleaned {
+            ram,
+            ranges: std::sync::Mutex::default(),
+            cleans: true,
+        }));
+        let shared = LiveSharedMem::new(arch_at(cpu), frames, map, no_caches());
+        let cleaned = || core::mem::take(&mut *map.ranges.lock().unwrap());
+        let chunks = shared.alloc_region(PAGES).expect("drawn");
+        shared.free_region(&chunks, None);
+        assert_eq!(cleaned(), []);
+
+        let scattered = DmaBacking::Scattered {
+            output_limit: u64::MAX,
+        };
+        let contiguous = DmaBacking::Contiguous { limit: 0 };
+        let machine = crate::sharedreg::tests::device::Machine::new();
+        for (coherence, cleans) in [(DmaCoherence::Snooped, 0), (DmaCoherence::Unsnooped, 1)] {
+            let confined = machine.device(0, coherence);
+            let untranslated = untranslated(coherence);
+            for (backing, device, late) in [
+                (scattered, &confined, 0),
+                // Known clear by now, and cleaned all the same.
+                (scattered, &confined, 0),
+                (contiguous, &untranslated, cleans),
+            ] {
+                let chunks = shared.alloc_dma_region(PAGES, backing, coherence);
+                let chunks = chunks.expect("drawn");
+                let all = |times: usize| -> Vec<(u64, usize)> {
+                    let blocks = chunks.iter().map(SharedChunk::block);
+                    let whole = blocks.map(|block| (block.frame.start().as_u64(), block.len()));
+                    whole.cycle().take(times * chunks.len()).collect()
+                };
+                assert_eq!(cleaned(), all(cleans), "{coherence:?} drawn");
+                shared.free_region(&chunks, Some(device));
+                assert_eq!(cleaned(), all(late), "{coherence:?} given back");
+            }
+            let chunks = shared.alloc_dma_region(PAGES, contiguous, coherence);
+            let chunks = chunks.expect("drawn");
+            let _ = cleaned();
+            shared.surrender_region(&chunks, &untranslated);
+            assert_eq!(cleaned().len(), cleans, "{coherence:?} surrendered");
+        }
+    }
+
+    /// A machine that cannot clean its caches draws no memory for a device that
+    /// snoops none, which would read what the frames held before they were
+    /// cleared. Regression: such a device was given them, and had them until the
+    /// port refused to map them uncached.
+    #[test]
+    fn memory_a_device_could_read_uncleared_is_not_drawn_for_it() {
+        let (frames, ram) = simulated_ram(16);
+        let cpu = crate::test_boot::claim_cpu();
+        let map: &'static Cleaned = crate::forever(Box::new(Cleaned {
+            ram,
+            ranges: std::sync::Mutex::default(),
+            cleans: false,
+        }));
+        let shared = LiveSharedMem::new(arch_at(cpu), frames, map, no_caches());
+        let free = frames.free_frames();
+        for backing in [
+            DmaBacking::Contiguous { limit: 0 },
+            DmaBacking::Scattered {
+                output_limit: u64::MAX,
+            },
+        ] {
+            let draw = |coherence| shared.alloc_dma_region(2, backing, coherence);
+            assert_eq!(draw(DmaCoherence::Unsnooped), Err(Errno::NotSupported));
+            assert_eq!(frames.free_frames(), free, "nothing was drawn");
+            let chunks = draw(DmaCoherence::Snooped).expect("it sees the caches");
+            shared.free_region(&chunks, None);
+        }
+    }
+
+    /// Each block of a region says which of the region's bytes it holds, by
+    /// which a range of them is found.
+    #[test]
+    fn a_region_s_blocks_lie_end_to_end() {
+        const PAGES: u64 = 7;
+        let (frames, physmap) = simulated_ram(64);
+        let shared = LiveSharedMem::new(
+            arch_at(crate::test_boot::claim_cpu()),
+            frames,
+            physmap,
+            no_caches(),
+        );
+        let backing = DmaBacking::Scattered {
+            output_limit: u64::MAX,
+        };
+        for drawn in [
+            shared.alloc_region(PAGES),
+            shared.alloc_dma_region(PAGES, backing, DmaCoherence::Snooped),
+        ] {
+            let chunks = drawn.expect("drawn");
+            assert!(chunks.len() > 1, "in several");
+            let mut end = 0;
+            for chunk in &chunks {
+                assert_eq!(chunk.span().start, end, "{chunks:?}");
+                end = chunk.span().end;
+            }
+            assert_eq!(end, PAGES * PAGE as u64);
+            shared.free_region(&chunks, None);
         }
     }
 
@@ -1464,10 +1705,116 @@ mod tests {
             phys_base: SIM_BASE + ((RAM_PAGES - 1) * PAGE) as u64,
             order: 1,
             pages: 2,
+            start: 0,
         };
         assert_eq!(straddling.phys_base % (2 * PAGE as u64), 0, "a whole block");
         assert_eq!(shared.kernel_window(&straddling), None);
-        shared.free_region(&chunks, SharedMemory::Cacheable);
+        shared.free_region(&chunks, None);
+    }
+
+    /// A direct map through which reaching a block owes the CPU to another
+    /// task.
+    struct Owing {
+        ram: &'static tairix_kernel_mem::SimPhysMap,
+        cpu: tairix_kernel_sched_api::CpuId,
+    }
+
+    impl PhysMap for Owing {
+        fn translate(&self, phys: PhysAddr, len: usize) -> Option<core::ptr::NonNull<u8>> {
+            crate::traps::on_reschedule_ipi(self.cpu);
+            self.ram.translate(phys, len)
+        }
+        fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
+            self.ram.clean_invalidate(phys, len);
+        }
+        fn cleans_caches(&self) -> bool {
+            self.ram.cleans_caches()
+        }
+        fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
+            self.ram.sync_instruction_cache(phys, len);
+        }
+        fn fence_instruction_fetch(&self) -> bool {
+            self.ram.fence_instruction_fetch()
+        }
+    }
+
+    /// A region is as long as its caller asked, so clearing one gives the CPU
+    /// up between its blocks, and within a long one, to whoever is owed it.
+    /// Regressions: a call zeroed a whole region on a CPU no other task could
+    /// have, and then each whole block of up to 32 MiB.
+    #[test]
+    fn a_long_region_is_scrubbed_in_turns() {
+        // The longer region is one block, cleared 2 MiB at a time.
+        const LONG: usize = 1024;
+        let (frames, ram) = simulated_ram(2 * LONG);
+        crate::test_boot::claim_scheduler();
+        let cpu = crate::test_boot::claim_cpu();
+        crate::test_boot::run_claim_on(cpu);
+        let map: &'static Owing = crate::forever(Box::new(Owing { ram, cpu }));
+        let shared = LiveSharedMem::new(arch_at(cpu), frames, map, no_caches());
+        for (pages, blocks, turns) in [(7, 3, 3), (LONG as u64, 1, 2)] {
+            crate::test_boot::with_park_probe(
+                cpu,
+                |_| {},
+                |probe| {
+                    let chunks = shared.alloc_region(pages).expect("drawn");
+                    assert_eq!((chunks.len(), probe.parks()), (blocks, turns));
+                    shared.free_region(&chunks, None);
+                },
+            );
+        }
+    }
+
+    /// A direct map noting what is cleaned through it, of a machine that can
+    /// clean its caches or one that cannot.
+    struct Cleaned {
+        ram: &'static tairix_kernel_mem::SimPhysMap,
+        ranges: std::sync::Mutex<Vec<(u64, usize)>>,
+        cleans: bool,
+    }
+
+    impl PhysMap for Cleaned {
+        fn translate(&self, phys: PhysAddr, len: usize) -> Option<core::ptr::NonNull<u8>> {
+            self.ram.translate(phys, len)
+        }
+        fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
+            self.ranges.lock().unwrap().push((phys.as_u64(), len));
+        }
+        fn cleans_caches(&self) -> bool {
+            self.cleans
+        }
+        fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
+            self.ram.sync_instruction_cache(phys, len);
+        }
+        fn fence_instruction_fetch(&self) -> bool {
+            self.ram.fence_instruction_fetch()
+        }
+    }
+
+    /// Bytes the direct map has not, or a machine that cannot clean its caches,
+    /// are refused rather than taken as clean where nothing was: a device would
+    /// be let read what they held before. Regression: a port whose clean does
+    /// nothing answered that it had.
+    #[test]
+    fn a_region_s_bytes_are_cleaned_only_where_the_kernel_can() {
+        const RAM_PAGES: usize = 16;
+        let (frames, ram) = simulated_ram(RAM_PAGES);
+        let cpu = crate::test_boot::claim_cpu();
+        for (cleans, answer, cleaned) in [
+            (true, Ok(()), std::vec![(SIM_BASE + 100, PAGE)]),
+            (false, Err(Errno::NotSupported), std::vec![]),
+        ] {
+            let map: &'static Cleaned = crate::forever(Box::new(Cleaned {
+                ram,
+                ranges: std::sync::Mutex::default(),
+                cleans,
+            }));
+            let shared = LiveSharedMem::new(arch_at(cpu), frames, map, no_caches());
+            assert_eq!(shared.clean_region(SIM_BASE + 100, PAGE), answer);
+            let past = SIM_BASE + ((RAM_PAGES - 1) * PAGE) as u64;
+            assert!(shared.clean_region(past, 2 * PAGE).is_err());
+            assert_eq!(*map.ranges.lock().unwrap(), cleaned);
+        }
     }
 
     #[test]
@@ -1506,11 +1853,16 @@ mod tests {
     const TEST_GENERATION: u64 = 2;
 
     fn test_custodian() -> DmaCustodian {
+        untranslated(DmaCoherence::Snooped)
+    }
+
+    /// The custodian of an untranslated device of `coherence`.
+    fn untranslated(coherence: DmaCoherence) -> DmaCustodian {
         DmaCustodian::untranslated(
             TEST_NODE,
             TEST_GENERATION,
             &crate::devres::NULL_DMA_QUARANTINE,
-            tairix_abi::DmaCoherence::Snooped,
+            coherence,
         )
     }
 }

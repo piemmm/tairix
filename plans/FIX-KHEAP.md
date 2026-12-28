@@ -44,7 +44,7 @@ The architecture-level description is `docs/src/architecture/memory.md`
    deadlock. A counting-allocator host test pins it.
 4. **The page tables are the record** of an assembled run: its release recovers
    each frame by walking them; no side table remembers what was drawn.
-5. **Kernel commit.** Growth draws as the kernel (never `alloc_order_user`), so
+5. **Kernel commit.** Growth draws as the kernel (never `alloc_user`), so
    it may draw the `RESERVE_DIVISOR` kernel reserve and keeps making
    progress under user memory pressure.
 6. **W^X.** Window leaves are `RW`, kernel-only, never executable.

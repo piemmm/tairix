@@ -89,6 +89,7 @@ use tairix_kernel_core::test_boot::{serve_next, HostBoot, StoppableTask};
 use tairix_kernel_core::waitq::park_calling_task;
 use tairix_kernel_core::{sharedreg, Path, Vfs};
 use tairix_kernel_ipc::{CallEndpoint, CallEndpointLimits, EndpointId, ReceivedCall};
+use tairix_kernel_mem::{DmaCustodian, Retire, SharedMemory, Unpublished};
 use tairix_kernel_sec::captable::TaskCapabilities;
 use tairix_kernel_sec::{
     GroupId, GroupRecord, IdentityTableBuilder, ProcessId, UserId, UserRecord,
@@ -571,6 +572,7 @@ impl SharedMemFacility for TestFacility {
                 phys_base: first + 2 * offset * PAGE_SIZE as u64,
                 order: pages.trailing_zeros(),
                 pages,
+                start: offset,
             };
             // Every block region is the one window, already known after the
             // first.
@@ -583,17 +585,13 @@ impl SharedMemFacility for TestFacility {
         }
         Ok(chunks)
     }
-    fn map_region(
-        &self,
-        chunks: &[SharedChunk],
-        _memory: tairix_kernel_mem::SharedMemory,
-    ) -> Result<u64, Errno> {
+    fn map_region(&self, chunks: &[SharedChunk], _memory: SharedMemory) -> Result<u64, Errno> {
         Ok(MAPPING_BASE + chunks[0].phys_base)
     }
-    fn unmap_region(&self, _base: u64, _len: usize) -> Result<(), Errno> {
+    fn unmap_region(&self, _base: u64, _len: usize, _retire: &mut dyn Retire) -> Result<(), Errno> {
         Ok(())
     }
-    fn free_region(&self, _chunks: &[SharedChunk], _memory: tairix_kernel_mem::SharedMemory) {}
+    fn free_region(&self, _chunks: &[SharedChunk], _device: Option<&DmaCustodian>) {}
     fn kernel_window(&self, chunk: &SharedChunk) -> Option<core::ptr::NonNull<u8>> {
         // Only a chunk handed out, whole, is one the kernel reaches.
         self.chunks
@@ -603,6 +601,12 @@ impl SharedMemFacility for TestFacility {
             .find(|(held, _)| held == chunk)
             .and_then(|&(_, at)| core::ptr::NonNull::new(at.ptr()))
     }
+}
+
+/// A region of `pages` pages process `owner` made and maps, as a driver makes
+/// the window its blocks pass through: its base and its id.
+fn data_region(facility: &dyn SharedMemFacility, owner: u64, pages: u64) -> (u64, u64) {
+    sharedreg::create(facility, ProcessId(owner), pages, &mut Unpublished).expect("region")
 }
 
 /// The served device: image bytes, the storage medium its geometry reply
@@ -1176,9 +1180,7 @@ impl Driver {
         );
         tairix_kernel_core::callreg::register(StdArc::clone(&endpoint), &SINK)
             .expect("register the served endpoint");
-        let (va, region) =
-            sharedreg::create(self.facility, ProcessId(self.owner), SERVED_WINDOW_PAGES)
-                .expect("a data window");
+        let (va, region) = data_region(self.facility, self.owner, SERVED_WINDOW_PAGES);
         let window = sharedreg::kernel_hold(self.facility, region).expect("held");
         (
             ServeChannel { endpoint, window },
@@ -1750,7 +1752,7 @@ fn attach_read_detach_lifecycle_over_a_served_fat32_volume() {
 
     // The shared region the request names: created through the recorded
     // facility so the kernel hold resolves it.
-    let (_va, region_id) = sharedreg::create(facility, ProcessId(0x70_0002), 8).expect("region");
+    let (_va, region_id) = data_region(facility, 0x70_0002, 8);
 
     // --- Attach. ---
     let attach = VolumeAttachRequest {
@@ -2370,7 +2372,7 @@ fn a_changed_medium_retracts_its_volume_and_serves_the_next_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, first_region) = sharedreg::create(facility, ProcessId(0x70_0050), 8).expect("region");
+    let (_va, first_region) = data_region(facility, 0x70_0050, 8);
     let attach = |window: u64, name: &[u8]| {
         attach_served(
             facility,
@@ -2405,8 +2407,7 @@ fn a_changed_medium_retracts_its_volume_and_serves_the_next_scenario(
         "the first disc's mount is gone, not left refusing"
     );
 
-    let (_va, second_region) =
-        sharedreg::create(facility, ProcessId(0x70_0051), 8).expect("region");
+    let (_va, second_region) = data_region(facility, 0x70_0051, 8);
     attach(second_region, b"disc2").expect("the next disc attaches over the same endpoint");
     assert_volume_reads("/Storage/disc2/hello.txt", b"second disc payload");
     assert!(VOLUME_FOREST.resolve(&second_identity).is_some());
@@ -2451,7 +2452,7 @@ fn a_medium_that_leaves_while_its_volume_attaches_retracts_it_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0060), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0060, 8);
     let attaching = HostBoot::current().spawn(move || {
         attach_served(
             facility,
@@ -2526,7 +2527,7 @@ fn a_medium_that_leaves_while_its_volume_recovers_retracts_it_scenario(
             },
         )
     };
-    let (_va, first) = sharedreg::create(facility, ProcessId(0x70_0061), 8).expect("region");
+    let (_va, first) = data_region(facility, 0x70_0061, 8);
     attach(first).expect("attach the card");
     write_as(0, "/Storage/card1/hello.txt", 0, b"D").expect("write dirties the journal");
     {
@@ -2548,7 +2549,7 @@ fn a_medium_that_leaves_while_its_volume_recovers_retracts_it_scenario(
         reader.binding = 3;
         reader.hold_first = Some((received, gate));
     }
-    let (_va, second) = sharedreg::create(facility, ProcessId(0x70_0062), 8).expect("region");
+    let (_va, second) = data_region(facility, 0x70_0062, 8);
     let recovering = HostBoot::current().spawn(move || attach(second));
     let held = has_request.recv_timeout(Duration::from_secs(60));
     if held.is_ok() {
@@ -2622,7 +2623,7 @@ fn a_volume_built_short_of_memory_leaves_nothing_in_service_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(region_task), 8).expect("region");
+    let (_va, region) = data_region(facility, region_task, 8);
     let request = VolumeAttachRequest {
         endpoint: endpoint_id,
         window: region,
@@ -2761,8 +2762,7 @@ fn attach_then_yank(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) =
-        sharedreg::create(facility, ProcessId(scenario.region_task), 8).expect("region");
+    let (_va, region) = data_region(facility, scenario.region_task, 8);
     attach_served(
         facility,
         &VolumeAttachRequest {
@@ -3045,7 +3045,7 @@ fn pulling_a_partitioned_stick_retracts_every_volume_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0030), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0030, 8);
     for (name, first_lba) in [(&b"pull1"[..], 0), (b"pull2", extent_blocks)] {
         attach_served(
             facility,
@@ -3235,8 +3235,7 @@ fn dirty_yank_round_stating(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) =
-        sharedreg::create(facility, ProcessId(scenario.region_task), 8).expect("region");
+    let (_va, region) = data_region(facility, scenario.region_task, 8);
     attach_served(
         facility,
         &VolumeAttachRequest {
@@ -3333,8 +3332,7 @@ fn insert_unserved_on(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) =
-        sharedreg::create(facility, ProcessId(insertion.region_task), 8).expect("region");
+    let (_va, region) = data_region(facility, insertion.region_task, 8);
     let outcome = VOLUME_SERVICE.attach(
         &VolumeAttachRequest {
             endpoint: insertion.endpoint_id,
@@ -3543,7 +3541,7 @@ fn forced_unmount_of_a_healthy_volume_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0006), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0006, 8);
     attach_served(
         facility,
         &VolumeAttachRequest {
@@ -3604,7 +3602,7 @@ fn the_user_at_the_seat_ejects_a_removable_volume_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0087), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0087, 8);
     VOLUME_SERVICE
         .attach(
             &VolumeAttachRequest {
@@ -3695,7 +3693,7 @@ fn a_recovered_volume_lists_as_the_port_it_returned_on_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0089), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0089, 8);
     VOLUME_SERVICE
         .attach(
             &VolumeAttachRequest {
@@ -3785,7 +3783,7 @@ fn sibling_volumes_share_one_client_scenario(window_ptr: *mut u8, facility: &'st
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0008), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0008, 8);
 
     let attach_extent = |name: &'static [u8], first_lba: u64| VolumeAttachRequest {
         endpoint: endpoint_id,
@@ -3885,7 +3883,7 @@ fn unrecognised_medium_mounts_as_unknown_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0009), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0009, 8);
 
     attach_served(
         facility,
@@ -3944,8 +3942,7 @@ fn a_device_that_stops_answering_holds_up_no_other_scenario(
         Window(window_ptr),
         StdArc::clone(&stalled),
     );
-    let (_va, stalled_region) =
-        sharedreg::create(facility, ProcessId(0x70_0040), 8).expect("region");
+    let (_va, stalled_region) = data_region(facility, 0x70_0040, 8);
     let stalled_attach = HostBoot::current().spawn(move || {
         attach_served(
             facility,
@@ -3971,7 +3968,7 @@ fn a_device_that_stops_answering_holds_up_no_other_scenario(
         Window(window_ptr),
         StdArc::new(Mutex::new(ServedDevice::new(image))),
     );
-    let (_va, region) = sharedreg::create(facility, ProcessId(0x70_0041), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0041, 8);
     let (attached, outcome) = mpsc::channel();
     let healthy_attach = HostBoot::current().spawn(move || {
         let result = attach_served(
@@ -4098,7 +4095,7 @@ fn link_round_trip_through_the_real_service_scenario(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region_id) = sharedreg::create(facility, ProcessId(0x70_200A), 8).expect("region");
+    let (_va, region_id) = data_region(facility, 0x70_200A, 8);
 
     attach_served(
         facility,
@@ -5272,8 +5269,7 @@ impl NetServer {
         );
         tairix_kernel_core::callreg::register(StdArc::clone(&endpoint), &SINK)
             .expect("register the served endpoint");
-        let (va, region) = sharedreg::create(facility, ProcessId(owner), SERVED_WINDOW_PAGES)
-            .expect("a data window");
+        let (va, region) = data_region(facility, owner, SERVED_WINDOW_PAGES);
         let window = sharedreg::kernel_hold(facility, region).expect("held");
         let bytes = facility.mapped(va);
         let id = tairix_kernel_core::fs::served::mint_offer().expect("an offer id");

@@ -1414,6 +1414,59 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// Map the shared region the caller's grant `region` names, which the
+    /// process whose attested `ProcId` is at `grantor` delegated and which
+    /// spans `len` bytes, into the caller's device's context `context`, for the
+    /// device driving `reach` address bits to use as `access` says: the device
+    /// address it lies at.
+    ///
+    /// The dispatcher has already checked [`CapabilityId::MEM_DMA`] and that
+    /// `grantor` is non-null; the implementation also demands
+    /// [`CapabilityId::SHM`] and resolves both handles owner-checked.
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    #[allow(clippy::too_many_arguments)] // The six ABI arguments, decoded.
+    fn dma_region_map(
+        &self,
+        _caller: &CallerContext<'_>,
+        _context: u64,
+        _region: u64,
+        _grantor: u64,
+        _len: usize,
+        _reach: DmaReach,
+        _access: DmaAccess,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Take the region mapped at `device_addr` in the caller's device's context
+    /// `context` away from the device.
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    fn dma_region_unmap(
+        &self,
+        _caller: &CallerContext<'_>,
+        _context: u64,
+        _device_addr: u64,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
+    /// Settle the `len` bytes from `offset` of the shared region the caller
+    /// maps at `base` between the CPUs' caches and the devices that snoop none,
+    /// answering how many it did.
+    ///
+    /// The default implementation fails closed with [`Errno::NotImplemented`].
+    fn shm_sync(
+        &self,
+        _caller: &CallerContext<'_>,
+        _base: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// Grant the task that posted the in-service call `ticket` on `endpoint`
     /// the right to map shared region `region`, returning the minted handle.
     ///
@@ -4532,6 +4585,27 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 self.handlers
                     .shm_create_dma(caller, args.0[0], len, reach, access, args.0[4], args.0[5])
             }
+            SyscallNumber::DMA_REGION_MAP => {
+                // args[0] and args[1] are opaque `Handle`s resolved against the
+                // caller's grants; args[2] the non-null grantor identity;
+                // args[3] the bytes the region spans; args[4] the device's
+                // address bits; args[5] its access.
+                let len = decode_len(args.0[3])?;
+                let reach = decode_reach(args.0[4])?;
+                let access = decode_access(args.0[5])?;
+                self.handlers
+                    .dma_region_map(caller, args.0[0], args.0[1], args.0[2], len, reach, access)
+            }
+            SyscallNumber::DMA_REGION_UNMAP => {
+                // args[1] is a lookup key in the context, dereferenced by no
+                // one.
+                self.handlers.dma_region_unmap(caller, args.0[0], args.0[1])
+            }
+            SyscallNumber::SHM_SYNC => {
+                // args[0] is a lookup key among the caller's own mappings.
+                let len = decode_len(args.0[2])?;
+                self.handlers.shm_sync(caller, args.0[0], args.0[1], len)
+            }
             SyscallNumber::SHM_GRANT_PEER => {
                 // The region id, the endpoint id and the in-service ticket,
                 // all resolved and owner-checked by the handler.
@@ -6412,6 +6486,41 @@ mod tests {
         ) -> SyscallResult {
             self.record("shm_create_dma");
             Ok(0)
+        }
+
+        fn dma_region_map(
+            &self,
+            _c: &CallerContext<'_>,
+            context: u64,
+            region: u64,
+            grantor: u64,
+            len: usize,
+            _reach: DmaReach,
+            _access: DmaAccess,
+        ) -> SyscallResult {
+            self.record("dma_region_map");
+            Ok(context + region + grantor + len as u64)
+        }
+
+        fn dma_region_unmap(
+            &self,
+            _c: &CallerContext<'_>,
+            context: u64,
+            device_addr: u64,
+        ) -> SyscallResult {
+            self.record("dma_region_unmap");
+            Ok(context + device_addr)
+        }
+
+        fn shm_sync(
+            &self,
+            _c: &CallerContext<'_>,
+            base: u64,
+            offset: u64,
+            len: usize,
+        ) -> SyscallResult {
+            self.record("shm_sync");
+            Ok(base + offset + len as u64)
         }
 
         fn shm_grant_peer(
@@ -8892,6 +9001,80 @@ mod tests {
         for access in [DmaAccess::Read, DmaAccess::ReadWrite] {
             assert_eq!(call(u64::from(access.as_u32())), Ok(0));
             assert_eq!(h.last(), Some("shm_create_dma"));
+        }
+    }
+
+    /// A region is mapped into a device under the terms a carve's are: its
+    /// reach and its access are refused malformed, and the rest reaches the
+    /// handler as it came.
+    #[test]
+    fn dma_region_map_decodes_its_terms_and_passes_the_rest_on() {
+        let sink = RecordingSink::new();
+        let caps = build_caps(&[CapabilityId::MEM_DMA], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(7),
+            caps: &caps,
+        };
+        let h = MockHandlers::default();
+        let d = Dispatcher::new(&h, &sink);
+        let read_write = u64::from(DmaAccess::ReadWrite.as_u32());
+        let call = |grantor: u64, reach: u64, access: u64| {
+            let args = RawArgs([1, 2, grantor, 0x3000, reach, access]);
+            d.dispatch(
+                &ctx,
+                u64::from(SyscallNumber::DMA_REGION_MAP.as_u16()),
+                args,
+            )
+        };
+        for (reach, access) in [(0, read_write), (65, read_write), (32, 0), (32, 2)] {
+            assert_eq!(call(0x1000, reach, access), Err(Errno::OutOfRange));
+        }
+        assert!(call(0, 32, read_write).is_err(), "no grantor named");
+        assert_eq!(h.last(), None, "no handler ran");
+        assert_eq!(call(0x1000, 32, read_write), Ok(1 + 2 + 0x1000 + 0x3000));
+        assert_eq!(h.last(), Some("dma_region_map"));
+        assert_eq!(
+            d.dispatch(
+                &ctx,
+                u64::from(SyscallNumber::DMA_REGION_UNMAP.as_u16()),
+                RawArgs([5, 0x10_0000, 0, 0, 0, 0]),
+            ),
+            Ok(0x10_0005)
+        );
+    }
+
+    /// Settling its own mapping needs no capability, and a frame's worth of
+    /// calls leaves no record.
+    #[test]
+    fn shm_sync_needs_no_capability_and_leaves_no_record() {
+        let sink = RecordingSink::new();
+        let caps = build_caps(&[], &sink);
+        let ctx = CallerContext {
+            task_id: TaskId(7),
+            caps: &caps,
+        };
+        let h = MockHandlers::default();
+        let d = Dispatcher::new(&h, &sink);
+        assert_eq!(
+            d.dispatch(
+                &ctx,
+                u64::from(SyscallNumber::SHM_SYNC.as_u16()),
+                RawArgs([0x7000, 0x40, 0x2000, 0, 0, 0]),
+            ),
+            Ok(0x9040)
+        );
+        assert_eq!(h.last(), Some("shm_sync"));
+        assert!(sink.ids().is_empty());
+        for number in [
+            SyscallNumber::DMA_REGION_MAP,
+            SyscallNumber::DMA_REGION_UNMAP,
+        ] {
+            let args = RawArgs([1, 2, 0, 0, 0, 0]);
+            assert_eq!(
+                d.dispatch(&ctx, u64::from(number.as_u16()), args),
+                Err(Errno::PermissionDenied),
+                "{number:?}"
+            );
         }
     }
 

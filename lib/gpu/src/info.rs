@@ -22,6 +22,11 @@ tairix_util::flags! {
         const HOST_COHERENT = 1 << 2;
         /// The CPU's reads of it are cached.
         const HOST_CACHED = 1 << 3;
+        /// A client's own, which the device reads and writes where it lies
+        /// ([`Context::map_client`](crate::Context::map_client)): none is
+        /// allocated, buffers over it only transfer, and it is nothing else
+        /// here states.
+        const CLIENT = 1 << 4;
     }
 }
 
@@ -60,6 +65,9 @@ impl BufferUsage {
         .with(Self::INDIRECT)
         .with(Self::VERTEX)
         .with(Self::INDEX);
+
+    /// What a buffer over a client's own memory may declare.
+    pub const CLIENT: Self = Self::TRANSFER_SRC.with(Self::TRANSFER_DST);
 }
 
 tairix_util::flags! {
@@ -435,7 +443,8 @@ pub const MAX_BINDING_NUMBER: u32 = 1024;
 pub struct DeviceInfo {
     /// Its memory heaps.
     pub heaps: ArrayVec<MemoryHeap, MAX_MEMORY_HEAPS>,
-    /// The kinds of memory it allocates, each over one of [`Self::heaps`].
+    /// The kinds of memory its contexts have, those it allocates and its
+    /// clients' own, each over one of [`Self::heaps`].
     pub memory_types: ArrayVec<MemoryType, MAX_MEMORY_TYPES>,
     /// Its queue families.
     pub queue_families: ArrayVec<QueueFamily, MAX_QUEUE_FAMILIES>,
@@ -493,6 +502,10 @@ impl DeviceInfo {
             .iter()
             .all(|kind| usize::try_from(kind.heap).is_ok_and(|heap| heap < heaps));
         let sized = self.heaps.iter().all(|heap| heap.size > 0);
+        let owned = self.memory_types.iter().all(|kind| {
+            !kind.properties.contains(MemoryProperties::CLIENT)
+                || kind.properties == MemoryProperties::CLIENT
+        });
         let served = !self.queue_families.is_empty()
             && self.queue_families.iter().all(|family| {
                 (1..=MAX_QUEUES_PER_FAMILY).contains(&family.queues)
@@ -527,6 +540,7 @@ impl DeviceInfo {
         let ordered = self.capabilities.windows(2).all(|w| w[0] < w[1]);
         let versioned = (Version::OLDEST..=Version::NEWEST).contains(&self.spirv_version);
         if typed
+            && owned
             && sized
             && served
             && bounded
@@ -568,6 +582,30 @@ impl DeviceInfo {
                 .capabilities()
                 .iter()
                 .all(|&capability| self.runs(capability))
+    }
+
+    /// The first memory type whose properties `wanted` takes.
+    #[must_use]
+    pub fn memory_where(&self, wanted: impl Fn(MemoryProperties) -> bool) -> Option<u32> {
+        let at = self
+            .memory_types
+            .iter()
+            .position(|kind| wanted(kind.properties))?;
+        u32::try_from(at).ok()
+    }
+
+    /// The first memory type the CPU reads and writes coherently.
+    #[must_use]
+    pub fn host_memory(&self) -> Option<u32> {
+        let coherent = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::HOST_COHERENT);
+        self.memory_where(|kind| kind.contains(coherent))
+    }
+
+    /// The memory type a client's own memory is of, where the device reads
+    /// and writes it where it lies.
+    #[must_use]
+    pub fn client_memory(&self) -> Option<u32> {
+        self.memory_where(|kind| kind.contains(MemoryProperties::CLIENT))
     }
 
     /// The memory type `index` names.

@@ -12,8 +12,8 @@ use tairix_gpu::{
     BufferViewDesc, ClearValue, CompareOp, ComputePipelineDesc, ContextDesc, DescriptorType,
     Device, Error, Extent3d, Features, Format, FormatFeatures, ImageCopy, ImageDesc,
     ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageViewDesc, LayoutBinding, Loss,
-    MemoryProperties, NoThreads, Origin3d, PushConstants, Resource, SampleType, SamplerDesc,
-    SamplerType, SoftwareDesc, Submission, ViewDimension, DEFAULT_SUBGROUP_SIZE,
+    NoThreads, Origin3d, PushConstants, Resource, SampleType, SamplerDesc, SamplerType,
+    SoftwareDesc, Submission, ViewDimension, DEFAULT_SUBGROUP_SIZE,
 };
 use tairix_spirv::assemble::admit;
 use tairix_spirv::{Admitted, BindingKind, Stage, Stages};
@@ -68,11 +68,8 @@ fn on(device: &Device) -> (tairix_gpu::Context, u32) {
     let context = device
         .create_context(&ContextDesc::default())
         .expect("a context");
-    let visible = (0u32..)
-        .zip(&device.info().memory_types)
-        .find(|(_, kind)| kind.properties.contains(MemoryProperties::HOST_VISIBLE))
-        .map(|(index, _)| index)
-        .expect("a host-visible memory type");
+    let memory = device.info().host_memory();
+    let visible = memory.expect("a host-visible memory type");
     (context, visible)
 }
 

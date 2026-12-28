@@ -46,9 +46,9 @@ pub trait PhysMap {
     /// non-coherent DMA master — or a non-cacheable user mapping of the
     /// same frames — will also access.
     ///
-    /// The DMA carve path zeroes freshly allocated (and freed) buffers
-    /// through the *cacheable* direct-map alias while the driver reaches
-    /// the same frames through a Normal-Non-Cacheable user mapping. On a
+    /// A buffer is cleared through the *cacheable* direct-map alias, as it is
+    /// drawn or by its frames' last holder, while the driver reaches the same
+    /// frames through a Normal-Non-Cacheable user mapping. On a
     /// non-I/O-coherent platform the dirty zero lines that zeroing leaves
     /// behind are written back at an arbitrary later time, silently
     /// overwriting rings and descriptors the driver has since published
@@ -59,6 +59,13 @@ pub trait PhysMap {
     /// incoherent alias can exist. There is deliberately no default — a
     /// silently inherited no-op is how the defect above shipped.
     fn clean_invalidate(&self, phys: PhysAddr, len: usize);
+
+    /// Whether [`Self::clean_invalidate`] takes the bytes out of the caches at
+    /// all, so a device that snoops none may be given memory the CPUs cache.
+    /// One that answers `false` serves only devices that snoop them, whose
+    /// memory needs no cleaning. Deliberately no default, for the reason the
+    /// clean has none.
+    fn cleans_caches(&self) -> bool;
 
     /// [`clean_invalidate`](Self::clean_invalidate) the `len` bytes at each of
     /// `starts`, every range complete on return. A port whose maintenance
@@ -283,6 +290,10 @@ impl PhysMap for DirectPhysMap {
         // through the direct map.
     }
 
+    fn cleans_caches(&self) -> bool {
+        false
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
         // Deliberate no-op: `DirectPhysMap` serves only targets whose
         // instruction cache is coherent with kernel data writes (x86_64) or
@@ -308,7 +319,9 @@ impl PhysMap for DirectPhysMap {
 /// returns a pointer into that allocation, so a unit test can write
 /// bytes "as the device" at a physical address and observe them
 /// through the same pool accessor a driver would use — the property
-/// that makes the DMA/MMIO model hardware-faithful on the host.
+/// that makes the DMA/MMIO model hardware-faithful on the host. As RAM does,
+/// it starts out holding anything but zeros, so what a test reads as zeros
+/// was cleared.
 #[cfg(any(test, feature = "host-tests"))]
 pub struct SimPhysMap {
     base: u64,
@@ -319,6 +332,18 @@ pub struct SimPhysMap {
 
 #[cfg(any(test, feature = "host-tests"))]
 impl SimPhysMap {
+    /// What every byte holds until something writes it.
+    pub const STALE: u8 = 0xA5;
+
+    /// [`Self::new`] reading as zeros, as the pages the kernel hands a
+    /// program do: for a test standing in for the program.
+    #[must_use]
+    pub fn zeroed(base: PhysAddr, len: usize) -> Self {
+        let mut ram = Self::new(base, len);
+        ram.storage.fill(0);
+        ram
+    }
+
     /// Allocate `len` bytes of simulated physical RAM mapped at
     /// physical `base`. The logical window is page-aligned so a
     /// [`crate::mmio::MmioMap`] register window minted over it meets
@@ -332,7 +357,7 @@ impl SimPhysMap {
     pub fn new(base: PhysAddr, len: usize) -> Self {
         assert!(len != 0, "SimPhysMap needs a non-empty window");
         let raw = len + crate::frame::PAGE_SIZE;
-        let storage = alloc::vec![0u8; raw];
+        let storage = alloc::vec![Self::STALE; raw];
         let align_pad = storage.as_ptr().align_offset(crate::frame::PAGE_SIZE);
         assert!(
             align_pad <= crate::frame::PAGE_SIZE,
@@ -387,6 +412,11 @@ impl PhysMap for SimPhysMap {
         // host memory with no hardware cache alias to maintain.
     }
 
+    fn cleans_caches(&self) -> bool {
+        // No cache holds anything the memory does not.
+        true
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
         // Deliberate no-op: the simulator's "physical RAM" is ordinary host
         // memory that is never fetched as instructions, so there is no
@@ -396,6 +426,35 @@ impl PhysMap for SimPhysMap {
     fn fence_instruction_fetch(&self) -> bool {
         // Never fetched as instructions, as above.
         true
+    }
+}
+
+/// One simulated RAM as several holders reach it: a frame pool's spaces, and
+/// the test looking at what they wrote.
+#[cfg(any(test, feature = "host-tests"))]
+impl PhysMap for &SimPhysMap {
+    fn translate(&self, phys: PhysAddr, len: usize) -> Option<NonNull<u8>> {
+        (**self).translate(phys, len)
+    }
+
+    fn reverse(&self, virt: usize) -> Option<PhysAddr> {
+        (**self).reverse(virt)
+    }
+
+    fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
+        (**self).clean_invalidate(phys, len);
+    }
+
+    fn cleans_caches(&self) -> bool {
+        (**self).cleans_caches()
+    }
+
+    fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
+        (**self).sync_instruction_cache(phys, len);
+    }
+
+    fn fence_instruction_fetch(&self) -> bool {
+        (**self).fence_instruction_fetch()
     }
 }
 

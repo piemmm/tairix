@@ -14,9 +14,9 @@ use super::*;
 use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 use crate::frame::{FrameAllocator, PAGE_SIZE};
 use crate::phys::SimPhysMap;
-use crate::retire::{RecordedRemote, SpaceTlb, TlbContext};
+use crate::test_fixture::{running_elsewhere, shot_down};
 use crate::vmm::{AddressSpace, HostPageTable, VirtAddr};
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use std::vec::Vec;
 use tairix_arch_api::mmu::{AccessTracking, AddressSpace as HalAddressSpace, MapError, PageFlags};
 use tairix_arch_api::tlb::TlbShootdown;
@@ -70,15 +70,20 @@ fn pool_over<'a>(
     phys: &'a dyn PhysMap,
     capacity_pages: usize,
 ) -> DmaPool<'a, HostPageTable> {
-    DmaPool::new(
-        space,
-        VirtAddr::new(0x1000_0000),
-        capacity_pages,
-        frames,
-        phys,
-        tairix_abi::DmaCoherence::Snooped,
-    )
-    .expect("pool constructs")
+    let snooped = tairix_abi::DmaCoherence::Snooped;
+    pool_for(snooped, space, frames, phys, capacity_pages)
+}
+
+/// [`pool_over`], for a device of `coherence`.
+fn pool_for<'a>(
+    coherence: tairix_abi::DmaCoherence,
+    space: AddressSpace<HostPageTable>,
+    frames: &'a FrameAllocator,
+    phys: &'a dyn PhysMap,
+    capacity_pages: usize,
+) -> DmaPool<'a, HostPageTable> {
+    let base = VirtAddr::new(0x1000_0000);
+    DmaPool::new(space, base, capacity_pages, frames, phys, coherence).expect("pool constructs")
 }
 
 struct RecordingPhysMap<'a> {
@@ -127,6 +132,10 @@ impl PhysMap for RecordingPhysMap<'_> {
         self.calls.set(self.calls.get() + 1);
         self.last_phys.set(phys.as_u64());
         self.last_len.set(len);
+    }
+
+    fn cleans_caches(&self) -> bool {
+        true
     }
 
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
@@ -304,26 +313,23 @@ fn alloc_returns_zero_initialised_bytes() {
     assert!(pool.bytes(buf).unwrap().iter().all(|&b| b == 0));
 }
 
-/// A page table counting every entry made over a frame that still holds a
-/// previous owner's bytes.
-struct ScrubWitness<'a> {
+/// A page table each page of which another thread of its process touches, as
+/// `touch` says, the moment it is mapped.
+struct Touched<'a> {
     table: HostPageTable,
     ram: &'a SimPhysMap,
-    dirty_maps: &'a Cell<usize>,
+    touch: &'a dyn Fn(&mut [u8]),
 }
 
-impl HalAddressSpace for ScrubWitness<'_> {
+impl HalAddressSpace for Touched<'_> {
     fn map_page(&mut self, vaddr: u64, paddr: u64, flags: PageFlags) -> Result<(), MapError> {
         let frame = self
             .ram
             .translate(PhysAddr::new(paddr), PAGE_SIZE)
             .expect("a mapped frame lies in RAM");
         // SAFETY: the frame lies inside the simulator, which outlives the
-        // pool, and nothing writes it while the pool is mapping it.
-        let bytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), PAGE_SIZE) };
-        if bytes.iter().any(|&b| b != 0) {
-            self.dirty_maps.set(self.dirty_maps.get() + 1);
-        }
+        // pool, and nothing else reaches it while the pool is mapping it.
+        (self.touch)(unsafe { core::slice::from_raw_parts_mut(frame.as_ptr(), PAGE_SIZE) });
         self.table.map_page(vaddr, paddr, flags)
     }
 
@@ -346,7 +352,7 @@ impl HalAddressSpace for ScrubWitness<'_> {
     unsafe fn activate(&self) {}
 }
 
-impl TlbShootdown for ScrubWitness<'_> {
+impl TlbShootdown for Touched<'_> {
     fn flush_page(&mut self, vaddr: u64) {
         self.table.flush_page(vaddr);
     }
@@ -363,10 +369,14 @@ fn a_carve_is_scrubbed_before_any_page_of_it_is_mapped() {
     // SAFETY: the simulator owns these bytes and no pool holds any of them yet.
     unsafe { core::ptr::write_bytes(ram.as_ptr(), 0xA5, RAM_PAGES * PAGE_SIZE) };
     let dirty_maps = Cell::new(0);
-    let witness = ScrubWitness {
+    let witness = Touched {
         table: HostPageTable::new(),
         ram: &sim,
-        dirty_maps: &dirty_maps,
+        touch: &|page| {
+            if page.iter().any(|&b| b != 0) {
+                dirty_maps.set(dirty_maps.get() + 1);
+            }
+        },
     };
     let mut pool = DmaPool::new(
         AddressSpace::new(witness),
@@ -463,46 +473,82 @@ fn free_zeroes_the_physical_frame() {
     assert!(view.iter().all(|&b| b == 0), "free must zero the frame");
 }
 
-#[test]
-fn alloc_cleans_direct_map_alias_after_zeroing() {
-    let frames = fresh_frames(16);
-    let sim = fresh_sim(16);
-    let rec = RecordingPhysMap::new(&sim);
-    let mut pool = DmaPool::new(
-        AddressSpace::new(HostPageTable::new()),
-        VirtAddr::new(0x1000_0000),
-        8,
-        &frames,
-        &rec,
-        tairix_abi::DmaCoherence::Snooped,
-    )
-    .expect("pool constructs");
-    let buf = pool.alloc(PAGE_SIZE, 0).expect("alloc");
-    assert_eq!(rec.calls(), 1);
-    assert_eq!(rec.last_phys(), buf.phys().as_u64());
-    assert_eq!(rec.last_len(), PAGE_SIZE);
+/// Set the page at `phys` to `byte`, as a device writing it does.
+fn device_writes(sim: &SimPhysMap, phys: PhysAddr, byte: u8) {
+    let page = sim.translate(phys, PAGE_SIZE).expect("device view");
+    // SAFETY: the simulator outlives the test, which alone touches it.
+    unsafe { page.as_ptr().write_bytes(byte, PAGE_SIZE) };
 }
 
+/// An untranslated device has its driver's word alone that it is done with a
+/// block, so what it writes there late reaches no one: the block is cleared
+/// again for whoever is given it next.
 #[test]
-fn free_cleans_direct_map_alias_after_zeroing() {
+fn what_an_untranslated_device_writes_late_its_next_holder_never_sees() {
     let frames = fresh_frames(16);
     let sim = fresh_sim(16);
-    let rec = RecordingPhysMap::new(&sim);
-    let mut pool = DmaPool::new(
-        AddressSpace::new(HostPageTable::new()),
-        VirtAddr::new(0x1000_0000),
-        8,
-        &frames,
-        &rec,
-        tairix_abi::DmaCoherence::Snooped,
-    )
-    .expect("pool constructs");
+    let mut pool = pool_with_capacity(&frames, &sim, 8);
     let buf = pool.alloc(PAGE_SIZE, 0).expect("alloc");
-    rec.calls.set(0);
     pool.free(buf).expect("free");
-    assert_eq!(rec.calls(), 1);
-    assert_eq!(rec.last_phys(), buf.phys().as_u64());
-    assert_eq!(rec.last_len(), PAGE_SIZE);
+    device_writes(&sim, buf.phys(), 0xDE);
+    let next = frames.alloc_user(MemoryClass::UserAnon).expect("a frame");
+    assert_eq!(next.start(), buf.phys(), "the block just given back");
+    assert!(!next.is_zeroed());
+    frames.free(next).expect("free");
+    device_writes(&sim, buf.phys(), 0xAD);
+    let next = pool.alloc(PAGE_SIZE, 0).expect("alloc");
+    assert_eq!(next.phys(), buf.phys());
+    assert!(pool.bytes(next).expect("live").iter().all(|&b| b == 0));
+}
+
+/// A block its unit confirmed the device lost goes back known clear, for no
+/// one to clear again, and uncleaned: whoever next gives it to a device cleans
+/// it then, clear or not.
+#[test]
+fn a_block_its_unit_took_back_is_cleared_once_and_cleaned_as_it_is_drawn() {
+    let frames = fresh_frames(16);
+    let sim = fresh_sim(16);
+    let phys = RecordingPhysMap::new(&sim);
+    let domains = crate::test_fixture::translation!();
+    let unsnooped = tairix_abi::DmaCoherence::Unsnooped;
+    let space = AddressSpace::new(HostPageTable::new());
+    let mut pool = pool_for(unsnooped, space, &frames, &phys, 8).translated(translator(domains));
+    let buf = pool.alloc(PAGE_SIZE, 0).expect("alloc");
+    device_writes(&sim, buf.phys(), 0xDE);
+    phys.calls.set(0);
+    pool.free(buf).expect("free");
+    assert_eq!(phys.calls(), 0);
+    let next = frames.alloc_user(MemoryClass::UserAnon).expect("a frame");
+    assert_eq!((next.start(), next.is_zeroed()), (buf.phys(), true));
+    frames.free(next).expect("free");
+    let again = pool.alloc(PAGE_SIZE, 0).expect("alloc");
+    assert_eq!((again.phys(), phys.calls()), (buf.phys(), 1));
+}
+
+/// What a driver and its device share is cleared through the CPUs' caches. A
+/// device that does not snoop them has it cleaned to memory as it is drawn, and
+/// as it goes back, for the device may fetch it by its physical address yet; one
+/// that does snoop them sees it there, and has nothing cleaned.
+#[test]
+fn a_block_is_cleaned_only_for_a_device_that_does_not_snoop() {
+    for (coherence, cleans) in [
+        (tairix_abi::DmaCoherence::Snooped, 0),
+        (tairix_abi::DmaCoherence::Unsnooped, 1),
+    ] {
+        let frames = fresh_frames(16);
+        let sim = fresh_sim(16);
+        let rec = RecordingPhysMap::new(&sim);
+        let space = AddressSpace::new(HostPageTable::new());
+        let mut pool = pool_for(coherence, space, &frames, &rec, 8);
+        let buf = pool.alloc(PAGE_SIZE, 0).expect("alloc");
+        assert_eq!(rec.calls.take(), cleans, "{coherence:?} drawn");
+        pool.free(buf).expect("free");
+        assert_eq!(rec.calls.take(), cleans, "{coherence:?} given back");
+        if cleans != 0 {
+            let cleaned = (rec.last_phys(), rec.last_len());
+            assert_eq!(cleaned, (buf.phys().as_u64(), PAGE_SIZE));
+        }
+    }
 }
 
 #[test]
@@ -810,27 +856,10 @@ fn a_block_spans_its_order_in_pages() {
     assert!(!block.is_empty());
 }
 
-std::thread_local! {
-    static REMOTE_RUNS: RefCell<Vec<(u64, usize)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn record_remote(base: u64, pages: usize) {
-    REMOTE_RUNS.with(|runs| runs.borrow_mut().push((base, pages)));
-}
-
-fn remote_runs() -> Vec<(u64, usize)> {
-    REMOTE_RUNS.with(|runs| core::mem::take(&mut *runs.borrow_mut()))
-}
-
-/// The other CPUs' reach.
-static REMOTE: RecordedRemote = RecordedRemote(record_remote);
-
 /// A space live on another CPU too, so a release must reach it.
 fn shared_space() -> AddressSpace<HostPageTable> {
-    let cpus = TlbContext::new(2).expect("one word allocates");
-    cpus.enter(1);
     let mut space = AddressSpace::new(HostPageTable::new());
-    space.attach_tlb(SpaceTlb::new(cpus, Some(&REMOTE)));
+    space.attach_tlb(running_elsewhere());
     space
 }
 
@@ -863,7 +892,7 @@ fn a_free_that_finds_a_page_already_cleared_still_returns_the_block() {
     pool.address_space
         .unmap(second)
         .expect("the page was mapped");
-    remote_runs();
+    shot_down();
 
     let mut retired = Retired::default();
     let freed = pool.window.free_at(
@@ -875,7 +904,7 @@ fn a_free_that_finds_a_page_already_cleared_still_returns_the_block() {
     );
 
     assert_eq!(freed, Ok(4 * PAGE_SIZE));
-    assert_eq!(remote_runs(), [(base, 4)], "every other CPU was reached");
+    assert_eq!(shot_down(), [(base, 4)], "every other CPU was reached");
     assert_eq!(retired.0, [(base, 4)], "every snapshot was retired");
     assert_eq!(pool.live(), 0);
     assert_eq!(pool.address_space.mapped_pages(), 0);
@@ -987,7 +1016,7 @@ fn a_block_that_cannot_be_scrubbed_stays_live_for_teardown() {
     let base = buf.virt().as_u64();
     let held = frames.free_frames();
     phys.refusing.set(true);
-    remote_runs();
+    shot_down();
 
     let mut retired = Retired::default();
     let freed = pool.window.free_at(
@@ -999,7 +1028,7 @@ fn a_block_that_cannot_be_scrubbed_stays_live_for_teardown() {
     );
 
     assert_eq!(freed, Err(DmaError::DirectMap));
-    assert_eq!(remote_runs(), [(base, 2)]);
+    assert_eq!(shot_down(), [(base, 2)]);
     assert_eq!(retired.0, [(base, 2)]);
     assert_eq!(pool.address_space.mapped_pages(), 0, "its pages are gone");
     assert_eq!(pool.live(), 1, "the block is still the pool's");
@@ -1172,6 +1201,29 @@ fn a_refused_map_undoes_the_carve_and_returns_its_frames() {
     assert_eq!(pool.live(), 0);
     assert_eq!(pool.address_space.mapped_pages(), 0);
     assert_eq!(frames.free_frames(), before);
+}
+
+/// A carve undone once its pages were mapped may have been written by another
+/// thread of the process: it goes back cleared of that too.
+#[test]
+fn a_carve_undone_keeps_nothing_another_thread_wrote_to_it() {
+    let frames = fresh_frames(16);
+    let sim = fresh_sim(16);
+    let domains = crate::test_fixture::translation!(refusing DmaError::Translation);
+    let space = AddressSpace::new(Touched {
+        table: HostPageTable::new(),
+        ram: &sim,
+        touch: &|page| page.fill(0x5A),
+    });
+    let window = VirtAddr::new(0x1000_0000);
+    let snooped = tairix_abi::DmaCoherence::Snooped;
+    let mut pool = DmaPool::new(space, window, 8, &frames, &sim, snooped)
+        .expect("pool constructs")
+        .translated(translator(domains));
+    assert_eq!(pool.alloc(PAGE_SIZE, 0), Err(DmaError::Translation));
+    let next = frames.alloc_user(MemoryClass::UserAnon).expect("a frame");
+    assert!(next.is_zeroed());
+    assert!(next.zeroed(&sim).is_ok(), "and it is");
 }
 
 #[test]
@@ -1500,6 +1552,10 @@ impl PhysMap for MissingBlock<'_> {
         self.inner.clean_invalidate(phys, len);
     }
 
+    fn cleans_caches(&self) -> bool {
+        self.inner.cleans_caches()
+    }
+
     fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
         self.inner.sync_instruction_cache(phys, len);
     }
@@ -1558,6 +1614,12 @@ fn surrender_holds_only_the_block_it_could_not_scrub() {
         before - stuck.len() / PAGE_SIZE,
         "every other block went back"
     );
+    let next = frames.alloc_user(MemoryClass::UserAnon).expect("a frame");
+    assert!(
+        next.is_zeroed(),
+        "known clear, their device having lost them"
+    );
+    frames.free(next).expect("free");
     domains.with(|record| assert_eq!(record.held, [(5, 2, stuck)]));
     frames
         .free_order(stuck.frame, stuck.order)

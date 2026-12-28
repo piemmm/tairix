@@ -360,9 +360,10 @@ scheduler drops its `Box<dyn KernelStack>`, whose `Drop` scrubs the run, tears
 it down through `KernelVirtMap::unmap_run`, and returns the slots. So capacity
 rises *and* falls on demand (§24.1 — never a one-way ratchet).
 
-- **Secure.** A freed stack is fully zeroed before its frames leave the
+- **Secure.** A freed stack is fully cleared before its frames leave the
   mapping (§4 zero-on-free — a kthread kernel stack can hold spilled
-  capability tokens or credentials). The teardown synchronises every CPU's
+  capability tokens or credentials), and they go back to the pool as frames
+  that read as zeros, for no one to clear again. The teardown synchronises every CPU's
   TLB before a recovered frame is handed back, so no stale translation can
   alias reallocated memory.
 - **Fails closed on physical exhaustion.** A run the frame pool cannot back

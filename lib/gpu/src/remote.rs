@@ -142,6 +142,16 @@ impl Remote {
 }
 
 impl Channel {
+    /// Grant the device the shared region `region` names, of the caller's own:
+    /// memory only this process reaches cannot be mapped by the device's.
+    fn grant(&self, region: Option<u64>) -> Result<u64, Error> {
+        let region = region.ok_or(Error::Unsupported)?;
+        self.link.grant(region).map_err(|errno| match errno {
+            Errno::OutOfMemory => Error::OutOfMemory,
+            _ => Error::Stale,
+        })
+    }
+
     fn whole_region(&self) -> Result<RegionSpan, Fault> {
         let len =
             u32::try_from(self.link.region_len()).map_err(|_| Fault::Channel(Errno::BadMagic))?;
@@ -481,16 +491,7 @@ impl Host for Remote {
     }
 
     fn attach(&self, region: Option<u64>, len: usize) -> Result<Option<u32>, Error> {
-        // Memory only this process reaches cannot be mapped by the device's.
-        let region = region.ok_or(Error::Unsupported)?;
-        let grant = self
-            .channel
-            .link
-            .grant(region)
-            .map_err(|errno| match errno {
-                Errno::OutOfMemory => Error::OutOfMemory,
-                _ => Error::Stale,
-            })?;
+        let grant = self.channel.grant(region)?;
         let ops::Attached { attachment } = self.channel.call(
             GpuOp::Attach,
             &ops::Attach {
@@ -506,6 +507,25 @@ impl Host for Remote {
         let _ = self
             .channel
             .call::<Empty>(GpuOp::Detach, &ops::Attached { attachment });
+    }
+
+    fn map_client(
+        &self,
+        context: ContextKey,
+        region: Option<u64>,
+        len: usize,
+    ) -> Result<AllocationKey, Error> {
+        let grant = self.channel.grant(region)?;
+        self.channel
+            .call::<ops::Made>(
+                GpuOp::MapClient,
+                &ops::MapClient {
+                    context: id(context),
+                    grant,
+                    len: len as u64,
+                },
+            )?
+            .key()
     }
 
     fn transfer(

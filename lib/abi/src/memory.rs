@@ -42,9 +42,9 @@
 //!   address space with anonymous `RW` memory requires no capability, exactly
 //!   as "list my own processes" does. The kernel still validates every
 //!   argument and fails closed.
-//! * **Zero on map and on free (secret hygiene).** Pages are
-//!   zeroed before the mapping is visible (no stale kernel / other-process
-//!   bytes), and the frames `mem_unmap` reclaims are zeroed on free.
+//! * **No stale bytes (secret hygiene).** Pages read as zeros before the
+//!   mapping is visible (no stale kernel / other-process bytes), and the frames
+//!   `mem_unmap` reclaims are cleared as they are freed.
 //! * **Deterministic OOM.** A frame- or
 //!   page-table-allocation failure returns [`Errno::OutOfMemory`], never a
 //!   panic. There is no per-process quota; a process is bounded only by the

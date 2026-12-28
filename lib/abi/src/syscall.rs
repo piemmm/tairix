@@ -896,10 +896,10 @@ impl SyscallNumber {
     /// Returns the base **user virtual address** the region is mapped at
     /// (`RW`, non-executable, cacheable, guard-bracketed), or `-errno`.
     ///
-    /// The kernel allocates a physically-contiguous block of RAM it owns,
-    /// zeroes it (no cross-process leak), maps it into the caller's own
-    /// address space, records the region against the caller as its owner,
-    /// and **grants the calling task a device resource for the region** (a
+    /// The kernel draws RAM of its own, in as many blocks as it finds free,
+    /// maps it reading as zeros (no cross-process leak) and end to end into the
+    /// caller's own address space, records the region against the caller as its
+    /// owner, and **grants the calling task a device resource for the region** (a
     /// [`crate::hwtree::HwResource::shared`]), so the owner may both map it
     /// and forward it onto a child node it publishes through
     /// [`SyscallNumber::HW_EMIT_NODE`] — never ambient authority. The region
@@ -2713,8 +2713,8 @@ impl SyscallNumber {
     /// address-space limit that cannot hold the first domain of a unit inside
     /// the device,
     /// [`Errno::NotSupported`] for a context of a device no unit translates,
-    /// or a read-only region for one, since nothing would hold it to that,
-    /// and
+    /// or a read-only region for one, since nothing would hold it to that, and
+    /// for a device that snoops no cache on a machine that cannot clean its own,
     /// [`Errno::PermissionDenied`] for a caller not loaded for a node or
     /// lacking `CAP_SHM`, and [`Errno::DeviceOffline`] for a node that left the
     /// tree while its grant was still being revoked. The region reserves room in the caller's node quarantine
@@ -3647,6 +3647,74 @@ impl SyscallNumber {
     /// [`crate::Errno::NotFound`] for a handle not the caller's. Requires
     /// [`crate::CapabilityId::IRQ_BIND`].
     pub const IRQ_REARM: Self = Self(188);
+    /// Map a shared region another process delegated into a context of the
+    /// calling driver's device, beside every mapping it has and into none of
+    /// the driver's own memory: the device then reads and writes it where its
+    /// owner does, with no copy between (`plans/GPU.md` GP9.17).
+    ///
+    /// Arguments: `context: u64`, a [`SyscallNumber::DMA_CONTEXT_CREATE`]
+    /// handle or the `Dma` grant's for the first context; `region: u64`, the
+    /// region's grant handle; `grantor`, a pointer to the
+    /// [`crate::PROC_ID_LEN`]-byte attested identity of the process that
+    /// delegated it, as [`SyscallNumber::SHM_MAP_FROM`] takes it; `len: Len`,
+    /// the bytes the region is to span, to the page; `reach: u32`, the address
+    /// bits the device drives; and `access: u32`, a
+    /// [`crate::driver::DmaAccess`]. Returns the device address of its first
+    /// byte, the rest following contiguously, or `-errno`. Needs
+    /// `CAP_MEM_DMA` and `CAP_SHM`.
+    ///
+    /// The region outlives its owner's end for as long as the device is mapped
+    /// it, until [`SyscallNumber::DMA_REGION_UNMAP`] or the driver's end. Its
+    /// CPU mappings stay cached: where the device snoops no cache, what either
+    /// side wrote the other sees once [`SyscallNumber::SHM_SYNC`] has settled
+    /// it.
+    ///
+    /// [`crate::Errno::PermissionDenied`] without `CAP_SHM`, for a caller
+    /// loaded for no device, or for a region whose own device is gone;
+    /// [`crate::Errno::NotFound`] for a handle `grantor` did not delegate the
+    /// caller, no such context, or a region gone;
+    /// [`crate::Errno::BadAddress`] for a `grantor` it cannot read;
+    /// [`crate::Errno::LengthOutOfRange`] where the region spans other than
+    /// `len`; [`crate::Errno::NotSupported`] for a device no unit translates,
+    /// or one that snoops no cache on a machine that cannot clean its own;
+    /// [`crate::Errno::OutOfRange`] for a grant of anything but a region,
+    /// frames the device's unit cannot name, or an address-space limit its
+    /// first domain would pass; [`crate::Errno::OutOfMemory`] where the context
+    /// or the kernel has no room for it; [`crate::Errno::Busy`] while the
+    /// kernel uses the region through the caches such a device bypasses, or
+    /// another owner holds the device's isolation group;
+    /// [`crate::Errno::DeviceOffline`] for a device gone; and
+    /// [`crate::Errno::DeviceFault`] where its unit fails.
+    pub const DMA_REGION_MAP: Self = Self(189);
+    /// Take a region [`SyscallNumber::DMA_REGION_MAP`] mapped away from the
+    /// calling driver's device.
+    ///
+    /// Arguments: `context: u64` and `device_addr: u64`, the address the map
+    /// answered. Returns `0`, or `-errno`. Needs `CAP_MEM_DMA`.
+    /// [`crate::Errno::NotFound`] where nothing is mapped there or there is no
+    /// such context; [`crate::Errno::NotSupported`] for a device no unit
+    /// translates; [`crate::Errno::Busy`] while another call takes it away; and
+    /// [`crate::Errno::DeviceFault`] where the unit cannot confirm the device
+    /// lost it: the region stays mapped, and is taken away by a later call, or
+    /// by the kernel once [`SyscallNumber::DEVICE_RESET`] has reset the device,
+    /// the context ends or the driver does.
+    pub const DMA_REGION_UNMAP: Self = Self(190);
+    /// Settle bytes of a shared region the caller maps between the CPUs'
+    /// caches and the devices it is mapped into that snoop none: what the CPUs
+    /// wrote is then what such a device reads, and what one wrote, whether or
+    /// not it has the region still, is what they read. Whole cache lines are:
+    /// where a CPU wrote in one, the line is left as that CPU has it, and what a
+    /// device wrote beside it there is lost.
+    ///
+    /// Arguments: `base: u64`, the mapping's base; `offset: u64` and
+    /// `len: Len`, the bytes. Returns how many from `offset` it settled — a
+    /// bounded part of a long range, at least one of any, and all of them at
+    /// once where no such device was ever given the region — or `-errno`. Needs
+    /// **no capability**: it touches only the caller's own mapping.
+    /// [`crate::Errno::NotFound`] where the caller maps nothing at `base`,
+    /// [`crate::Errno::LengthOutOfRange`] past the region's end, and
+    /// [`crate::Errno::BadAddress`] for bytes the kernel cannot reach.
+    pub const SHM_SYNC: Self = Self(191);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -3981,6 +4049,10 @@ mod tests {
         assert_eq!(SyscallNumber::DMA_CONTEXT_END.as_u16(), 180);
         assert_eq!(SyscallNumber::DEVICE_RESET.as_u16(), 181);
         assert_eq!(SyscallNumber::SYSTEM_CONFIG_READ.as_u16(), 182);
+        assert_eq!(SyscallNumber::IRQ_REARM.as_u16(), 188);
+        assert_eq!(SyscallNumber::DMA_REGION_MAP.as_u16(), 189);
+        assert_eq!(SyscallNumber::DMA_REGION_UNMAP.as_u16(), 190);
+        assert_eq!(SyscallNumber::SHM_SYNC.as_u16(), 191);
     }
 
     #[test]

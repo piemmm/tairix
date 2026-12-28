@@ -716,6 +716,15 @@ pub trait WindowHost {
         view: Option<&WindowView>,
     ) -> Result<(), Errno>;
 
+    /// A validated `Resize` re-mapped live `window_id` onto frames that are only
+    /// interim: of a size it has since been told to leave. The host shows them in
+    /// the window as it stands, its size its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::window_resized`].
+    fn window_reframed(&mut self, window_id: u64, view: Option<&WindowView>) -> Result<(), Errno>;
+
     /// A validated `SetTitle`: the attested owner of live `window_id`
     /// retitled it to `title`, already bounded and control-character-free
     /// by the engine's ABI decode. The host applies it to the window's
@@ -2046,6 +2055,7 @@ struct ResizeSpec {
     frame_count: u32,
     surface: DisplayMode,
     view: Option<WindowView>,
+    interim: bool,
 }
 
 /// Everything a transient — a popup, a tool window or a dialog — opens with,
@@ -4442,7 +4452,11 @@ impl<M: ShmMapper> WindowServer<M> {
         let region = self.mapper.map(caller, spec.shm_handle, total)?;
         // Tell the host before committing: a refused resize drops the
         // freshly mapped region and leaves the record's old geometry.
-        host.window_resized(spec.window_id, &spec.surface, spec.view.as_ref())?;
+        if spec.interim {
+            host.window_reframed(spec.window_id, spec.view.as_ref())?;
+        } else {
+            host.window_resized(spec.window_id, &spec.surface, spec.view.as_ref())?;
+        }
         // `owned_window` proved the record exists and the borrow above is
         // released, so this re-lookup cannot miss.
         if let Some(record) = self.windows.get_mut(&spec.window_id) {
@@ -6418,6 +6432,7 @@ fn resize_request(request: &WindowRequest) -> Option<ResizeSpec> {
         stride_bytes,
         format,
         view,
+        interim,
     } = *request
     else {
         return None;
@@ -6428,6 +6443,7 @@ fn resize_request(request: &WindowRequest) -> Option<ResizeSpec> {
         frame_count,
         surface: surface_of(width_px, height_px, stride_bytes, format),
         view,
+        interim,
     })
 }
 

@@ -9,7 +9,10 @@
 //! interpreter, so each piece lives in a cell that stays reachable for the
 //! whole run instead.
 
+extern crate std;
+
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use tairix_abi::driver::DmaAccess;
 use tairix_sync::{Once, SpinLock};
@@ -20,6 +23,28 @@ use crate::error::AllocError;
 use crate::frame::{Chunks, FrameBlock};
 use crate::frame::{FrameAllocator, PhysAddr, PAGE_SIZE};
 use crate::phys::SimPhysMap;
+use crate::retire::{RecordedRemote, SpaceTlb, TlbContext};
+
+std::thread_local! {
+    static SHOT_DOWN: RefCell<Vec<(u64, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The runs this thread told the other CPUs to discard since it last asked,
+/// each `(base, pages)`.
+pub(crate) fn shot_down() -> Vec<(u64, usize)> {
+    SHOT_DOWN.with(|runs| core::mem::take(&mut *runs.borrow_mut()))
+}
+
+/// The reach of a space another CPU runs too: what it is told to discard is
+/// recorded for [`shot_down`].
+pub(crate) fn running_elsewhere() -> SpaceTlb {
+    static REMOTE: RecordedRemote = RecordedRemote(|base, pages| {
+        SHOT_DOWN.with(|runs| runs.borrow_mut().push((base, pages)));
+    });
+    let cpus = TlbContext::new(2).expect("one word allocates");
+    cpus.enter(1);
+    SpaceTlb::new(cpus, Some(&REMOTE))
+}
 
 /// A frame pool and the simulated direct map that addresses exactly its
 /// RAM.

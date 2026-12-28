@@ -496,6 +496,38 @@ impl SyscallHandlers for AcceptingHandlers {
         *self.invocations.borrow_mut() += 1;
         Ok(0)
     }
+    fn dma_region_map(
+        &self,
+        _c: &CallerContext<'_>,
+        _context: u64,
+        _region: u64,
+        _grantor: u64,
+        _len: usize,
+        _reach: tairix_abi::driver::DmaReach,
+        _access: tairix_abi::driver::DmaAccess,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn dma_region_unmap(
+        &self,
+        _c: &CallerContext<'_>,
+        _context: u64,
+        _device_addr: u64,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
+    fn shm_sync(
+        &self,
+        _c: &CallerContext<'_>,
+        _base: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
     fn shm_grant_peer(
         &self,
         _c: &CallerContext<'_>,
@@ -1693,6 +1725,12 @@ const CLOSED_U32_ARGS: &[ClosedArg] = &[
     (SyscallNumber::SHM_CREATE_DMA, 3, |raw| {
         tairix_abi::driver::DmaAccess::from_u32(raw).is_some()
     }),
+    (SyscallNumber::DMA_REGION_MAP, 4, |raw| {
+        tairix_abi::driver::DmaReach::new(raw).is_some()
+    }),
+    (SyscallNumber::DMA_REGION_MAP, 5, |raw| {
+        tairix_abi::driver::DmaAccess::from_u32(raw).is_some()
+    }),
     (SyscallNumber::CONSOLE_ADOPT, 3, |raw| {
         tairix_abi::driver::DmaReach::new(raw).is_some()
     }),
@@ -2097,9 +2135,9 @@ fn pointer_shaped_user_ptr_inputs_are_handled_deterministically() {
                     args[i] = base;
                 }
             }
-            // A carve's reach (arg 2, arg 3 for the console's) is one to
-            // 64 address bits, and a shared region's access (arg 3) is read
-            // or read-write.
+            // A device's reach (arg 2, arg 3 for the console's, arg 4 for a
+            // region mapped into one) is one to 64 address bits, and its
+            // access, the argument after, is read or read-write.
             if matches!(
                 spec.number,
                 SyscallNumber::DMA_ALLOC | SyscallNumber::SHM_CREATE_DMA
@@ -2108,6 +2146,10 @@ fn pointer_shaped_user_ptr_inputs_are_handled_deterministically() {
             }
             if spec.number == SyscallNumber::SHM_CREATE_DMA {
                 args[3] = u64::from(tairix_abi::driver::DmaAccess::ReadWrite.as_u32());
+            }
+            if spec.number == SyscallNumber::DMA_REGION_MAP {
+                args[4] = 64;
+                args[5] = u64::from(tairix_abi::driver::DmaAccess::Read.as_u32());
             }
             if spec.number == SyscallNumber::CONSOLE_ADOPT {
                 args[3] = 64;

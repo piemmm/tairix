@@ -318,7 +318,8 @@ extern "C" {
 /// U-mode — to re-establish the `sscratch == 0` invariant, say. Arming also
 /// clears `sstatus.SUM`, so no user page is within the hart's S-mode reach: the
 /// kernel reaches user memory only through the direct map. It closes the
-/// counters to U-mode too, whatever reset left in `scounteren`.
+/// counters to U-mode too, whatever reset left in `scounteren`, and the
+/// cache-block instructions, whatever it left in `senvcfg`.
 ///
 /// # Safety
 ///
@@ -358,6 +359,45 @@ pub unsafe fn install_trap_vector() {
     // counters, a clock fine enough to time cache hits.
     unsafe {
         core::arch::asm!("csrw scounteren, zero", options(nomem, nostack));
+    }
+    // SAFETY: the contract above: this hart, in S-mode, with a stack.
+    unsafe { refuse_cache_block_instructions() };
+}
+
+/// Refuse U-mode the cache-block instructions on the calling hart. `cbo.inval`
+/// drops a line unwritten, which shows a program what memory held before the
+/// kernel cleared it, and `senvcfg`, which lets U-mode run it, is UNSPECIFIED
+/// out of reset. A hart that has none of them has no such register, and traps
+/// on the write.
+///
+/// # Safety
+///
+/// Called in S-mode on the hart being armed, which holds nothing in `sepc`,
+/// `scause` or `stval`.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+unsafe fn refuse_cache_block_instructions() {
+    // SAFETY: with interrupts masked the write is all that can trap, and goes
+    // on from the label either way: the vector and the interrupt enable are put
+    // back there, and a trap changes nothing else the hart holds.
+    unsafe {
+        core::arch::asm!(
+            "csrrc {state}, sstatus, {sie}",
+            "csrr {vector}, stvec",
+            "lla {resume}, 2f",
+            "csrw stvec, {resume}",
+            // `senvcfg`, by number: an assembler may not know it.
+            "csrw 0x10a, zero",
+            ".balign 4",
+            "2:",
+            "csrw stvec, {vector}",
+            "and {state}, {state}, {sie}",
+            "csrs sstatus, {state}",
+            sie = in(reg) SSTATUS_SIE,
+            state = out(reg) _,
+            vector = out(reg) _,
+            resume = out(reg) _,
+            options(nostack),
+        );
     }
 }
 

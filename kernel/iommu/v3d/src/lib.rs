@@ -34,6 +34,7 @@ pub mod model;
 mod tests;
 
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use tairix_arch_api::{DeviceReset, PageTableFrames, ResetLine};
 use tairix_inline::ArrayVec;
@@ -92,12 +93,13 @@ pub struct Pages<R> {
 const MIB: u64 = 1 << 20;
 /// Bits of device address the tables index.
 const INPUT_BITS: u32 = 32;
-/// Bits of bus address every V3D 4.x MMU names. A wider one is read only once
-/// its GPU is clocked, after domains may have been mapped, so the unit
-/// promises this and checks the width at each release.
+/// Bits of bus address every V3D 4.x MMU names: all the unit promises until
+/// its GPU, clocked, has said how many its own does.
 const OUTPUT_BITS: u32 = 32;
-/// The reach the unit promises over a bus carrying it up to `bus_limit`,
-/// which its tables are placed within.
+/// The most a table's entry names, however wide the MMU says it is.
+const ENTRY_OUTPUT_BITS: u32 = table::FRAME.trailing_ones() + IO_PAGE_SIZE.trailing_zeros();
+/// The reach every unit has over a bus carrying it up to `bus_limit`, which
+/// its tables are placed within.
 const fn reach(bus_limit: u64) -> Reach {
     Reach {
         input_bits: INPUT_BITS,
@@ -240,6 +242,9 @@ pub struct V3dUnit<'f, R: Registers> {
     /// No domain current: a table mapping nothing, and its own page.
     blocked: Context,
     life: SpinLock<Life<R>>,
+    /// Bits of bus address the MMU names, as far as it has said: never fewer
+    /// than it once did.
+    output_bits: AtomicU32,
     /// Faults refused that `pending` had no room for.
     lost: LostFaults,
 }
@@ -303,8 +308,18 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
                 ids: Ids::new(0, u32::MAX),
                 pending: ArrayVec::new(),
             }),
+            output_bits: AtomicU32::new(OUTPUT_BITS),
             lost: LostFaults::new(),
         })
+    }
+
+    /// What the unit translates to: past what its tables are placed within
+    /// once its MMU has said it names more.
+    fn reach(&self) -> Reach {
+        Reach {
+            output_bits: self.output_bits.load(Ordering::Relaxed),
+            ..self.memory.reach()
+        }
     }
 
     fn context(memory: &TableMemory<'_>, order: u32, cap_mib: u32) -> Result<Context, IommuError> {
@@ -580,7 +595,7 @@ impl<'f, R: Registers> V3dUnit<'f, R> {
         let mut len: u64 = 0;
         for (phys, bytes) in runs.clone() {
             match phys.checked_add(bytes) {
-                Some(end) if end <= self.memory.reach().output_limit() => {}
+                Some(end) if end <= self.reach().output_limit() => {}
                 _ => return Err(IommuError::OutOfRange),
             }
             len = len.checked_add(bytes).ok_or(IommuError::OutOfRange)?;
@@ -639,7 +654,7 @@ impl<R: Registers> IommuUnit for V3dUnit<'_, R> {
     fn profile(&self) -> UnitProfile {
         UnitProfile {
             tables: Tables::Walked(Stage::First),
-            reach: self.memory.reach(),
+            reach: self.reach(),
             reserved: &TOP_MIB,
             write_only: false,
         }
@@ -829,8 +844,9 @@ impl<R: Registers> IntegratedUnit for V3dUnit<'_, R> {
         let mmu = &life.regs.mmu;
         let brought_up = mmu.read32(MMU_DEBUG_INFO).and_then(|info| {
             let width = |shift: u32| WIDTH_BASE + ((info >> shift) & WIDTH_MASK);
-            let (physical, device) = (width(PA_WIDTH_SHIFT), width(VA_WIDTH_SHIFT));
-            if physical < OUTPUT_BITS || device < INPUT_BITS {
+            let physical = width(PA_WIDTH_SHIFT).min(ENTRY_OUTPUT_BITS);
+            let device = width(VA_WIDTH_SHIFT);
+            if physical < self.output_bits.load(Ordering::Relaxed) || device < INPUT_BITS {
                 return Err(IommuError::Hardware);
             }
             // Its traffic is stopped until the open, so no walk sees the order.
@@ -842,10 +858,11 @@ impl<R: Registers> IntegratedUnit for V3dUnit<'_, R> {
             self.reset
                 .open(self.line)
                 .map_err(|_| IommuError::Hardware)?;
-            Ok(device - INPUT_BITS)
+            Ok((physical, device - INPUT_BITS))
         });
         match brought_up {
-            Ok(shift) => {
+            Ok((physical, shift)) => {
+                self.output_bits.store(physical, Ordering::Relaxed);
                 life.address_shift = shift;
                 life.power = Power::Running;
                 Ok(())

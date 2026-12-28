@@ -90,7 +90,8 @@ so the driver runs only on the Pi; its tests run it against the model.
 - `CAP_MMIO_MAP` — the hub's and the core's register windows.
 - `CAP_MEM_DMA` — its DMA contexts, the memory carved into them, the switch
   between them and the GPU's reset.
-- `CAP_SHM` — the carves, each a region mapped into the driver.
+- `CAP_SHM` — the carves, each a region mapped into the driver, and the clients'
+  own regions mapped into their contexts.
 - `CAP_IRQ_BIND` — the GPU's interrupt, which answers each binning and
   rendering job.
 - `CAP_IPC_ENDPOINT` — the calls to its clocks.

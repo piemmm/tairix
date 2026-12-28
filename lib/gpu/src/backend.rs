@@ -11,6 +11,7 @@ use crate::binding::{BindSetLayoutState, Bound};
 use crate::command::Op;
 use crate::device::Shared;
 use crate::fair::FairGuard;
+use crate::hardware::ClientRegion;
 use crate::image::{BufferViewDesc, ImageDesc, ImageViewDesc};
 use crate::info::DeviceInfo;
 use crate::memory::{Budget, Charge, Upkeep};
@@ -76,6 +77,21 @@ pub(crate) trait Backend: Sized + Send + Sync + 'static {
         charges: [Charge; 2],
         beyond: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<Self::Memory, Error>;
+
+    /// The `size` bytes of `region`, a client's own, as memory in `context` the
+    /// device reads and writes where they lie: charged and made as
+    /// [`Self::allocate`]'s is. Asked only of a device stating a memory type of
+    /// its clients' own.
+    fn map_client(
+        &self,
+        context: &Arc<Self::Context>,
+        (region, size): (ClientRegion, u64),
+        charges: [Charge; 2],
+        beyond: impl FnOnce(u64) -> Result<Charge, Error>,
+    ) -> Result<Self::Memory, Error> {
+        let _ = (context, region, size, charges, beyond);
+        Err(Error::Unsupported)
+    }
 
     /// Work of `context` ran past its deadline, losing it, its program gone or
     /// not: a device running work it cannot stop lets the context go once that

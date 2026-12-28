@@ -12,8 +12,9 @@ use tairix_abi::memory::PAGE_SIZE;
 use tairix_abi::DriverError;
 use tairix_collections::{SlotKey, SlotMap};
 use tairix_gpu::{
-    BufferViewDesc, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job, Keep, LayoutBinding,
-    Loss, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource, Upkeep,
+    BufferViewDesc, ClientRegion, Commands, Error, Hardware, ImageDesc, ImageViewDesc, Job, Keep,
+    LayoutBinding, Loss, MemoryRequirements, PipelineStage, RenderStages, SamplerDesc, SetResource,
+    Upkeep,
 };
 use tairix_rt::sync::Mutex;
 
@@ -24,7 +25,7 @@ use crate::kept::{Kept, Needs};
 use crate::own::OwnPrograms;
 use crate::pass::Pass;
 use crate::pipeline::{self, V3dCompute};
-use crate::platform::{Carve, Platform};
+use crate::platform::{Carve, Client, Platform};
 use crate::render::{self, V3dRender};
 use crate::transfer::{arena_address, ARENA_BYTES, DISCARD_OFFSET};
 
@@ -159,12 +160,21 @@ impl<P: Platform> Own<P> {
         len: usize,
         access: DmaAccess,
     ) -> Result<P::Carve, Error> {
-        let carved = platform.carve(&self.domain, len, access).map_err(error);
-        if matches!(carved, Err(Error::OutOfMemory)) {
+        self.asked(
+            platform,
+            platform.carve(&self.domain, len, access).map_err(error),
+        )
+    }
+
+    /// `answer`, what the kernel said to memory asked for in the context: refused
+    /// for want of room, what the context keeps and can do without is given back
+    /// for the next.
+    fn asked<T>(&self, platform: &P, answer: Result<T, Error>) -> Result<T, Error> {
+        if matches!(answer, Err(Error::OutOfMemory)) {
             self.kept.refuse();
             platform.nudge();
         }
-        carved
+        answer
     }
 }
 
@@ -205,25 +215,27 @@ impl<P: Platform> Drop for V3dContext<P> {
 }
 
 /// What a memory or pipeline holds of the GPU: the carve it is reached
-/// through and any beside it, the context they lie in, and what pays for
-/// them. Let go holding a carve, it goes to the engine, which gives it back
-/// while its context's domain is not current or the GPU runs nothing: the
-/// kernel confirms a carve gone from the domain current only once the GPU falls
-/// idle, stopping the traffic of one still busy.
+/// through and any beside it, or a client's own memory, the context they lie
+/// in, and what pays for them. Let go holding any, it goes to the engine, which
+/// gives it back while its context's domain is not current or the GPU runs
+/// nothing: the kernel confirms memory gone from the domain current only once
+/// the GPU falls idle, stopping the traffic of one still busy.
 pub(crate) struct Held<P: Platform> {
     carve: Option<P::Carve>,
     beside: Option<P::Carve>,
+    client: Option<P::Client>,
     context: Arc<V3dContext<P>>,
     upkeep: Upkeep,
 }
 
-/// What a memory or pipeline held, let go: its carves, which go first, then
-/// the context they lie in, then what paid for them.
+/// What a memory or pipeline held, let go: its memory, which goes first, then
+/// the context it lies in, then what paid for it.
 pub(crate) struct Released<P: Platform> {
     /// What is let go later has a greater one.
     number: u64,
     _carve: Option<P::Carve>,
     _beside: Option<P::Carve>,
+    _client: Option<P::Client>,
     _context: Arc<V3dContext<P>>,
     _upkeep: Upkeep,
 }
@@ -247,6 +259,7 @@ impl<P: Platform> Held<P> {
         Ok(Self {
             carve: None,
             beside: None,
+            client: None,
             context: Arc::clone(context),
             upkeep: Upkeep::default(),
         })
@@ -270,6 +283,12 @@ impl<P: Platform> Held<P> {
         self.beside = Some(carve);
     }
 
+    /// Where the GPU reaches the first byte of what it is reached through.
+    fn address(&self) -> Option<u32> {
+        let carved = self.carve.as_ref().map(Carve::address);
+        carved.or_else(|| self.client.as_ref().map(Client::address))
+    }
+
     pub(crate) fn pay(&mut self, upkeep: Upkeep) {
         self.upkeep = upkeep;
     }
@@ -280,7 +299,7 @@ impl<P: Platform> Drop for Held<P> {
         let Some(shared) = self.context.shared.upgrade() else {
             return;
         };
-        let carved = self.carve.is_some() || self.beside.is_some();
+        let mapped = self.carve.is_some() || self.beside.is_some() || self.client.is_some();
         let mut work = shared.work.lock();
         let Work {
             let_go,
@@ -293,7 +312,7 @@ impl<P: Platform> Drop for Held<P> {
             return;
         };
         let_go.held = let_go.held.saturating_sub(1);
-        if carved {
+        if mapped {
             if let_go.released.is_empty() {
                 // Room had as the context was made.
                 turns.push_back(self.context.id);
@@ -304,34 +323,36 @@ impl<P: Platform> Drop for Held<P> {
                 number: *last,
                 _carve: self.carve.take(),
                 _beside: self.beside.take(),
+                _client: self.client.take(),
                 _context: Arc::clone(&self.context),
                 _upkeep: core::mem::take(&mut self.upkeep),
             });
         }
         drop(work);
-        if carved {
+        if mapped {
             shared.platform.nudge();
         }
     }
 }
 
-/// Memory of a context: a carve into its domain, held until the engine
-/// gives it back.
+/// Memory of a context: a carve into its domain, or a client's own mapped into
+/// it, held until the engine gives it back.
 pub struct V3dMemory<P: Platform> {
     held: Held<P>,
 }
 
 impl<P: Platform> V3dMemory<P> {
+    /// The carve it is, as the CPU reaches it: none for a client's own.
     pub(crate) const fn carve(&self) -> Option<&P::Carve> {
         self.held.carve()
     }
 
     /// The device address of byte `offset` of it.
     pub(crate) fn address(&self, offset: u64) -> Result<u32, Loss> {
-        let carve = self.carve().ok_or(Loss::Fault)?;
+        let first = self.held.address().ok_or(Loss::Fault)?;
         u32::try_from(offset)
             .ok()
-            .and_then(|offset| carve.address().checked_add(offset))
+            .and_then(|offset| first.checked_add(offset))
             .ok_or(Loss::Fault)
     }
 }
@@ -339,8 +360,8 @@ impl<P: Platform> V3dMemory<P> {
 impl<P: Platform> fmt::Debug for V3dMemory<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("V3dMemory")
-            .field("address", &self.carve().map(Carve::address))
-            .field("bytes", &self.carve().map(Carve::len))
+            .field("address", &self.held.address())
+            .field("carved", &self.carve().map(Carve::len))
             .finish_non_exhaustive()
     }
 }
@@ -456,6 +477,24 @@ pub(crate) fn error(refused: DriverError) -> Error {
     }
 }
 
+/// The seam's error for a client's region the platform could not map, which the
+/// client then does without.
+fn unmapped(refused: DriverError) -> Error {
+    match refused {
+        DriverError::OutOfMemory | DriverError::NoSpace => Error::OutOfMemory,
+        DriverError::LengthOutOfRange => Error::TooLarge,
+        DriverError::NotFound => Error::Stale,
+        _ => Error::Unsupported,
+    }
+}
+
+/// What memory of `size` bytes takes past them: whole pages are mapped.
+fn past(size: u64) -> Result<u64, Error> {
+    size.checked_next_multiple_of(PAGE_SIZE as u64)
+        .map(|pages| pages - size)
+        .ok_or(Error::TooLarge)
+}
+
 impl<P: Platform> Hardware for V3d<P> {
     type Context = V3dContext<P>;
     type Memory = V3dMemory<P>;
@@ -536,13 +575,25 @@ impl<P: Platform> Hardware for V3d<P> {
     ) -> Result<(V3dMemory<P>, u64), Error> {
         let own = context.own().ok_or(Error::Lost(Loss::Fault))?;
         let len = usize::try_from(size).map_err(|_| Error::TooLarge)?;
-        // A carve takes whole pages.
-        let past = size
-            .checked_next_multiple_of(PAGE_SIZE as u64)
-            .ok_or(Error::TooLarge)?
-            - size;
+        let past = past(size)?;
         let mut held = Held::new(context)?;
         held.keep(own.carve(&self.shared.platform, len, DmaAccess::ReadWrite)?);
+        Ok((V3dMemory { held }, past))
+    }
+
+    fn map_client(
+        &self,
+        context: &Arc<V3dContext<P>>,
+        region: ClientRegion,
+        size: u64,
+    ) -> Result<(V3dMemory<P>, u64), Error> {
+        let own = context.own().ok_or(Error::Lost(Loss::Fault))?;
+        let len = usize::try_from(size).map_err(|_| Error::TooLarge)?;
+        let past = past(size)?;
+        let mut held = Held::new(context)?;
+        let platform = &self.shared.platform;
+        let mapped = platform.map_client(&own.domain, region, len);
+        held.client = Some(own.asked(platform, mapped.map_err(unmapped))?);
         Ok((V3dMemory { held }, past))
     }
 

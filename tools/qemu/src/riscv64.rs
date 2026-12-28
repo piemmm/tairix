@@ -100,6 +100,10 @@ pub fn machine(board: Board) -> (&'static str, &'static [&'static str]) {
 /// either behaviour; this is the conservative, portable choice.
 pub const CPU: &str = "rv64,svade=true,svadu=false";
 
+/// A hart of the privileged architecture before 1.12, as the SiFive boards
+/// have: it lacks the registers later ones added, `senvcfg` among them.
+pub const OLDER_CPU: &str = "sifive-u54";
+
 /// Push the riscv64 QEMU argv onto `cmd`.
 ///
 /// Emits the canonical `virt`-board invocation: `-M virt`, headless

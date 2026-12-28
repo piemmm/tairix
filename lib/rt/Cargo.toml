@@ -80,6 +80,11 @@ tairix-path = { path = "../path", version = "=0.0.0" }
 # edited by, so what a program keeps matches what the console echoed.
 tairix-vt = { path = "../vt", version = "=0.0.0" }
 
+[features]
+# A worker's jobs carried out when a loop's test says (`Worker::serve_one`),
+# never in a shipping build.
+test-support = []
+
 # The host trap seam used to assert the wrappers' marshalling without a kernel.
 # Enabled only for this crate's own tests, so the
 # `std`-pulling seam never reaches a shipping build.

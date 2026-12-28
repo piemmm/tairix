@@ -23,8 +23,6 @@ pub struct Domain<'u> {
     unit: &'u dyn IommuUnit,
     id: DomainId,
     iova: IovaSpace,
-    /// Exclusive physical address the unit's tables can name up to.
-    output_limit: u64,
     /// Every IOVA handed out and not yet confirmed gone.
     mappings: HashMap<u64, Mapping, BuildFastHash>,
     /// The IOVAs [`Self::remove`] took out of the tables, awaiting the one
@@ -132,7 +130,6 @@ impl<'u> Domain<'u> {
             unit,
             id,
             iova,
-            output_limit,
             mappings: HashMap::with_hasher(BuildFastHash::new()),
             removed: Vec::new(),
             mapped_bytes: 0,
@@ -329,6 +326,8 @@ impl<'u> Domain<'u> {
 
     /// The bytes `runs` span, refusing what [`Self::map`] cannot place.
     fn check_runs(&self, runs: &[FrameRun]) -> Result<u64, IommuError> {
+        // Asked each time: a unit may learn it names more once it runs.
+        let output_limit = self.unit.profile().reach.output_limit();
         let mut len: u64 = 0;
         let mut previous = None;
         for run in runs {
@@ -338,7 +337,7 @@ impl<'u> Domain<'u> {
                 .ok_or(IommuError::OutOfRange)?;
             let end = run.phys.checked_add(size).ok_or(IommuError::OutOfRange)?;
             if !run.phys.is_multiple_of(size)
-                || end > self.output_limit
+                || end > output_limit
                 || previous.is_some_and(|larger| run.order > larger)
             {
                 return Err(IommuError::OutOfRange);

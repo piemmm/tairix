@@ -3620,8 +3620,8 @@ one writes a second.
   §16.6), growing only in the heap region the kernel names in the program's
   startup vector, which no window or mapping of its layout holds. It adds no
   syscall and no ambient authority (§5.4): every check stays kernel-side. The arena is mapped `RW`-only, never
-  executable (W^X, §19.2), and the kernel zeroes every frame on map and on
-  free, so no cross-process bytes ever leak (§4).
+  executable (W^X, §19.2), and every page the kernel maps reads as zeros and
+  every one it takes back is cleared, so no cross-process bytes ever leak (§4).
 - **No raw pointer arithmetic without bounds checks (§4).** The free-list
   bookkeeping lives inside the allocator, never as intrusive links in user
   memory; every returned pointer is range-checked before it is handed out.
@@ -3634,8 +3634,8 @@ one writes a second.
   the block abuts the growable arena top, copying only as a last resort.
 - **Free top pages are retained, not surrendered per free (§2.16, §26.3).**
   Unmapping every free page at the arena top on each `free` costs that
-  `mem_unmap` plus the next `mem_map` — two page-table walks, two kernel
-  zeroing passes and a TLB shootdown to every other CPU — for pages the heap
+  `mem_unmap` plus the next `mem_map` — two page-table walks, a kernel
+  zeroing pass and a TLB shootdown to every other CPU — for pages the heap
   is about to want again, and every allocation high-water that oscillates
   across a page boundary pays it. The heap keeps free top pages mapped up to a
   retention and unmaps only the excess. The retention is the shared reclaim

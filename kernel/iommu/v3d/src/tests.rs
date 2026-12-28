@@ -255,6 +255,73 @@ fn a_gpu_reaching_less_than_the_unit_promised_is_held() {
     }
 }
 
+/// A 36-bit MMU's width field.
+const NAMES_36_BITS: (u32, u32) = (6, 2);
+
+/// Frames past 4 GiB are mapped once the MMU has said it names them, through a
+/// domain made before it did as through one made after.
+#[test]
+fn frames_past_four_gib_are_mapped_once_the_mmu_says_it_names_them() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    model.state().widths = NAMES_36_BITS;
+    let past = 1u64 << 32;
+    let run = |phys| [FrameRun { phys, order: 0 }];
+    let mut before = Domain::new(&unit, &[], &[], DOMAIN).unwrap();
+    assert_eq!(
+        before.map(&run(past), 0, Access::READ_WRITE),
+        Err(IommuError::OutOfRange),
+        "the unit promises no more before its GPU is clocked"
+    );
+    unit.reset_master().unwrap();
+    let mut after = Domain::new(&unit, &[], &[], DOMAIN).unwrap();
+    for domain in [&mut before, &mut after] {
+        let iova = domain
+            .map(&run((1 << 36) - PAGE), 0, Access::READ_WRITE)
+            .expect("the last page it names");
+        assert_eq!(
+            domain.map(&run(1 << 36), 0, Access::READ_WRITE),
+            Err(IommuError::OutOfRange)
+        );
+        domain.attach(STREAM).unwrap();
+        assert_eq!(
+            model.access(STREAM, iova + 0x123, true),
+            Some((1 << 36) - PAGE + 0x123)
+        );
+        domain.detach(STREAM).unwrap();
+    }
+}
+
+/// An entry names 36 bits, so an MMU saying it names more is held to those.
+#[test]
+fn an_mmu_naming_more_than_an_entry_holds_is_held_to_the_entry() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    model.state().widths = (10, 2);
+    unit.reset_master().unwrap();
+    assert_eq!(unit.profile().reach.output_limit(), 1 << 36);
+}
+
+/// Frames may be mapped anywhere the MMU once said it names, so one naming less
+/// at a later reset is held.
+#[test]
+fn an_mmu_naming_less_than_it_did_is_held() {
+    let frames = HostFrames::new(FRAMES_AT);
+    let model = Model::new(&frames);
+    let clock = Ticks(AtomicU64::new(0));
+    let unit = unit(&model, &clock);
+    model.state().widths = NAMES_36_BITS;
+    unit.reset_master().unwrap();
+    unit.reset_master().expect("as wide as it was");
+    model.state().widths = (2, 2);
+    assert_eq!(unit.reset_master(), Err(IommuError::Hardware));
+    assert_eq!(model.state().phase, Phase::Held);
+}
+
 #[test]
 fn a_reset_brings_the_gpu_up_translating_through_no_domain() {
     let frames = HostFrames::new(FRAMES_AT);

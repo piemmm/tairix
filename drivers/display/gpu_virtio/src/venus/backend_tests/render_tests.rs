@@ -12,9 +12,9 @@ use tairix_gpu::{
     ClearValue, ColourAttachment, ColourMask, ColourTarget, CompareOp, DepthStencilAttachment,
     DepthStencilState, Device, Draw, Error, Extent3d, Features, Format, FrontFace, ImageDesc,
     ImageDimension, ImageRange, ImageSubresource, ImageUsage, ImageViewDesc, IndexFormat, Indices,
-    Indirect, Load, Loss, MemoryProperties, Multisample, Origin3d, Pass, PushConstants,
-    Rasterization, Rect, RenderPipeline, RenderPipelineDesc, StageDesc, Topology, VertexAttribute,
-    VertexBuffer, VertexStep, ViewDimension, Viewport,
+    Indirect, Load, Loss, Multisample, Origin3d, Pass, PushConstants, Rasterization, Rect,
+    RenderPipeline, RenderPipelineDesc, StageDesc, Topology, VertexAttribute, VertexBuffer,
+    VertexStep, ViewDimension, Viewport,
 };
 use tairix_spirv::assemble::admit;
 
@@ -109,13 +109,8 @@ const SIDE: u32 = 16;
 
 /// A host-visible memory type of `device`.
 fn visible(device: &Device) -> u32 {
-    device
-        .info()
-        .memory_types
-        .iter()
-        .position(|kind| kind.properties.contains(MemoryProperties::HOST_VISIBLE))
-        .and_then(|at| u32::try_from(at).ok())
-        .expect("host-visible memory")
+    let memory = device.info().host_memory();
+    memory.expect("host-visible memory")
 }
 
 /// A buffer of every use holding `words`, in host-visible memory.

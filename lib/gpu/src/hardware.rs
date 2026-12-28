@@ -7,7 +7,7 @@ use core::ops::{Range, RangeInclusive};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::DriverError;
+use tairix_abi::{DriverError, ProcId};
 use tairix_rt::sync::Mutex;
 
 use tairix_spirv::{Admitted, SpecValue, Specialized};
@@ -101,6 +101,27 @@ pub trait Hardware: Send + Sync + Sized + 'static {
         memory_type: u32,
         size: u64,
     ) -> Result<(Self::Memory, u64), Error>;
+
+    /// The `size` bytes of `region`, a client's own, as memory in `context` the
+    /// device reads and writes where they lie, and the bytes past `size` it is
+    /// mapped, charged as [`Self::allocate`]'s are. Buffers over it only
+    /// transfer, and the CPU is asked to reach none of it. Asked only of a
+    /// device stating a memory type of its clients' own
+    /// ([`MemoryProperties::CLIENT`](crate::MemoryProperties)); the default is
+    /// one that states none.
+    ///
+    /// # Errors
+    ///
+    /// Why the device cannot reach it, for the client to do without.
+    fn map_client(
+        &self,
+        context: &Arc<Self::Context>,
+        region: ClientRegion,
+        size: u64,
+    ) -> Result<(Self::Memory, u64), Error> {
+        let _ = (context, region, size);
+        Err(Error::Unsupported)
+    }
 
     /// Hold `upkeep`, the charge for `memory`, until the device has let that
     /// memory go, or [`Upkeep::owe`] it where the device lets it go only as
@@ -245,6 +266,16 @@ pub trait Hardware: Send + Sync + Sized + 'static {
     fn lost(&self, context: &Arc<Self::Context>);
 }
 
+/// A shared region of a client's own, as the client granted it to the process
+/// serving the device.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ClientRegion {
+    /// The client, as the kernel attests it.
+    pub client: ProcId,
+    /// The grant's handle.
+    pub grant: u64,
+}
+
 impl Device {
     /// A device a driver serves through `hardware`, as `info` describes it,
     /// family `i` handed as many jobs at once as `depths[i]` says, its deadlines
@@ -288,6 +319,22 @@ pub(crate) struct Driven<H: Hardware> {
     device: Mutex<Weak<Shared<Self>>>,
 }
 
+/// `memory`, holding `charges` and what `beyond` charges for the `past` bytes it
+/// takes past its size. Refused for those it is let go holding the rest: a
+/// device busy with work holds it a while yet.
+fn paid<H: Hardware>(
+    (mut memory, past): (H::Memory, u64),
+    [mut bytes, besides]: [Charge; 2],
+    beyond: impl FnOnce(u64) -> Result<Charge, Error>,
+) -> Result<H::Memory, Error> {
+    let whole = match past {
+        0 => Ok(()),
+        _ => beyond(past).and_then(|more| bytes.absorb(more)),
+    };
+    H::pay(&mut memory, Upkeep::of([Some(bytes), Some(besides)]));
+    whole.map(|()| memory)
+}
+
 impl<H: Hardware> Backend for Driven<H> {
     type Context = H::Context;
     type Memory = H::Memory;
@@ -318,15 +365,22 @@ impl<H: Hardware> Backend for Driven<H> {
         &self,
         context: &Arc<H::Context>,
         (memory_type, size): (u32, u64),
-        [mut bytes, besides]: [Charge; 2],
+        charges: [Charge; 2],
         beyond: impl FnOnce(u64) -> Result<Charge, Error>,
     ) -> Result<H::Memory, Error> {
-        let (mut memory, past) = self.hardware.allocate(context, memory_type, size)?;
-        if past > 0 {
-            bytes.absorb(beyond(past)?)?;
-        }
-        H::pay(&mut memory, Upkeep::of([Some(bytes), Some(besides)]));
-        Ok(memory)
+        let made = self.hardware.allocate(context, memory_type, size)?;
+        paid::<H>(made, charges, beyond)
+    }
+
+    fn map_client(
+        &self,
+        context: &Arc<H::Context>,
+        (region, size): (ClientRegion, u64),
+        charges: [Charge; 2],
+        beyond: impl FnOnce(u64) -> Result<Charge, Error>,
+    ) -> Result<H::Memory, Error> {
+        let made = self.hardware.map_client(context, region, size)?;
+        paid::<H>(made, charges, beyond)
     }
 
     fn lost(&self, context: &Arc<H::Context>) {

@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tairix_abi::time::MonotonicClock;
+use tairix_abi::{ProcId, PROC_ID_LEN};
 use tairix_drv_display_v3d::engine::{Engine, Record};
-use tairix_drv_display_v3d::gpu_model::Model;
+use tairix_drv_display_v3d::gpu_model::{Lent, Model};
 use tairix_drv_display_v3d::platform::Platform;
 use tairix_drvrt::Recorder;
-use tairix_gpu::{Aspects, Format, FormatFeatures, FormatTable};
-use tairix_gpucheck::{Rendered, Subject};
+use tairix_gpu::testing::Loopback;
+use tairix_gpu::{Aspects, ClientRegion, Format, FormatFeatures, FormatTable};
+use tairix_gpucheck::{InPlace, Rendered, Subject};
 
 /// The machine the V3D is opened on: a Pi 4's smallest.
 const RAM: u64 = 1 << 30;
@@ -191,6 +193,44 @@ fn drawn_as_stated(render: &Rendered, formats: &FormatTable) {
     assert_eq!(count(|of| matches!(of, Subject::Stage(..))), effects);
     // Halves and integers of each sign, in targets of 16 bits and of 32.
     assert_eq!(count(|of| matches!(of, Subject::Narrow(..))), 6);
+}
+
+/// What the V3D writes into its client's own memory arrives as the client reads
+/// it, through its driver's channel as on the board: past the client's caches,
+/// which hold a stripe of what was there before.
+#[test]
+fn gpucheck_s_copies_into_its_own_memory_arrive_from_the_v3d_s_model() {
+    const CLIENT: u8 = 1;
+    let model = Model::new();
+    let mut engine = None;
+    let served = Loopback::over(|clock, _| {
+        let opened = tairix_drv_display_v3d::open(model.clone(), Kept::default(), RAM, clock);
+        let (v3d, made) = opened.expect("the GPU opens");
+        engine = Some(made);
+        Ok(v3d)
+    })
+    .expect("served");
+    let mut engine = engine.expect("made with the device");
+    let raises = model.clone();
+    served.while_waiting(move || {
+        let mut moved = false;
+        while engine.step() {
+            moved = true;
+        }
+        moved | raises.deliver() | (engine.serves_interrupt() && raises.raised())
+    });
+    let client = served.connect(CLIENT, 1 << 20).expect("connected");
+    let region = |len| {
+        let name = ClientRegion {
+            client: ProcId::from_raw([CLIENT; PROC_ID_LEN]),
+            grant: served.grant(CLIENT, len),
+        };
+        model.share(name, len);
+        Some(Lent::new(&model, name, len))
+    };
+    let found = tairix_gpucheck::in_place(&client, region);
+    assert_eq!(model.breaches(), []);
+    assert_eq!(found, Ok(InPlace::Right));
 }
 
 #[test]

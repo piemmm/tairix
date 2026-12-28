@@ -15,11 +15,12 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 use tairix_arch_api::{CpuId, CpuMask, CrossCpuTlbShootdown};
 
-use crate::anon::{zero_frame, AnonError};
+use crate::anon::AnonError;
 use crate::error::AllocError;
 use crate::frame::{Frame, PAGE_SIZE};
 use crate::phys::PhysMap;
 use crate::vmm::{MapFlags, Page};
+use crate::zeroed::Zeroed;
 
 /// Monotonic allocator of the id every user address space is minted with:
 /// never reused within a boot, so neither a CPU's tag for a space, nor the
@@ -261,8 +262,9 @@ pub trait Retire {
     fn restore(&mut self, page: Page, frame: Frame, flags: MapFlags);
 }
 
-/// Pages no view outside the page table ever saw: a mapping undone before
-/// the call that made it returned.
+/// Pages no view outside the page table reaches: those of a mapping undone
+/// before the space it was made in was let go, as another thread's re-freeze may
+/// show it after, or of a space whose views are gone.
 pub struct Unpublished;
 
 impl Retire for Unpublished {
@@ -276,6 +278,14 @@ impl Retire for Unpublished {
 /// A step pays one remote shootdown and one snapshot retirement for the
 /// batch, so the batch is what amortises them; 64 frames is 1 KiB of stack.
 const RETIRE_BATCH: usize = 64;
+
+/// Where frames go once nothing can reach them where they were.
+enum Release<'a> {
+    /// To anyone, so cleared.
+    Cleared(&'a mut dyn FnMut(Zeroed<Frame>)),
+    /// To another space, with what they hold.
+    Kept(&'a mut dyn FnMut(Frame)),
+}
 
 /// The frames an unmap cleared, held until [`SpaceTlb`] and [`Retire`] have
 /// shut every view of them, then zeroed and released.
@@ -292,13 +302,10 @@ pub(crate) struct Retiring<'a> {
     tlb: Option<SpaceTlb>,
     retire: &'a mut dyn Retire,
     physmap: &'a dyn PhysMap,
-    release: &'a mut dyn FnMut(Frame),
+    release: Release<'a>,
     held: [(u64, Frame); RETIRE_BATCH],
     count: usize,
     unscrubbed: bool,
-    /// Whether a frame is zeroed before it goes: not one that moves to
-    /// another space with what it holds.
-    scrub: bool,
 }
 
 impl<'a> Retiring<'a> {
@@ -309,18 +316,9 @@ impl<'a> Retiring<'a> {
         tlb: Option<SpaceTlb>,
         retire: &'a mut dyn Retire,
         physmap: &'a dyn PhysMap,
-        release: &'a mut dyn FnMut(Frame),
+        release: &'a mut dyn FnMut(Zeroed<Frame>),
     ) -> Self {
-        Self {
-            tlb,
-            retire,
-            physmap,
-            release,
-            held: [(0, Frame(0)); RETIRE_BATCH],
-            count: 0,
-            unscrubbed: false,
-            scrub: true,
-        }
+        Self::releasing(tlb, retire, physmap, Release::Cleared(release))
     }
 
     /// Hold frames for `keep` with their contents, once `tlb`'s CPUs and
@@ -331,9 +329,24 @@ impl<'a> Retiring<'a> {
         physmap: &'a dyn PhysMap,
         keep: &'a mut dyn FnMut(Frame),
     ) -> Self {
-        let mut retiring = Self::new(tlb, retire, physmap, keep);
-        retiring.scrub = false;
-        retiring
+        Self::releasing(tlb, retire, physmap, Release::Kept(keep))
+    }
+
+    fn releasing(
+        tlb: Option<SpaceTlb>,
+        retire: &'a mut dyn Retire,
+        physmap: &'a dyn PhysMap,
+        release: Release<'a>,
+    ) -> Self {
+        Self {
+            tlb,
+            retire,
+            physmap,
+            release,
+            held: [(0, Frame(0)); RETIRE_BATCH],
+            count: 0,
+            unscrubbed: false,
+        }
     }
 
     /// Hold `frame`, whose entry at `va` has just been cleared and flushed on
@@ -365,10 +378,12 @@ impl<'a> Retiring<'a> {
             .map(|run| (run[0].0, run.len() as u64));
         self.retire.retire_runs(&mut runs);
         for &(_, frame) in &self.held[..count] {
-            if !self.scrub || zero_frame(self.physmap, frame).is_ok() {
-                (self.release)(frame);
-            } else {
-                self.unscrubbed = true;
+            match &mut self.release {
+                Release::Kept(keep) => keep(frame),
+                Release::Cleared(release) => match Zeroed::clear(self.physmap, frame) {
+                    Ok(frame) => release(frame),
+                    Err(_) => self.unscrubbed = true,
+                },
             }
         }
     }
@@ -494,7 +509,7 @@ mod tests {
         let log = Log::default();
         let physmap = sim();
         let mut retire = Recorder(&log);
-        let mut release = |frame| log.push(Event::Released(frame));
+        let mut release = |frame: Zeroed<Frame>| log.push(Event::Released(frame.into_inner()));
         let mut retiring = Retiring::new(Some(reach(&[1])), &mut retire, &physmap, &mut release);
         retiring.hold(page_va(0), Frame(SIM_BASE_FRAME));
         retiring.hold(page_va(2), Frame(SIM_BASE_FRAME + 1));
@@ -529,11 +544,11 @@ mod tests {
         // lies inside it, as the translation just proved.
         unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0xA5, PAGE_SIZE) };
         let mut retire = Recorder(&log);
-        let mut release = |released: Frame| {
+        let mut release = |released: Zeroed<Frame>| {
             // SAFETY: as above; the frame is unreachable from anywhere else.
             let page = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), PAGE_SIZE) };
             assert!(page.iter().all(|&byte| byte == 0), "released dirty");
-            log.push(Event::Released(released));
+            log.push(Event::Released(released.into_inner()));
         };
         let mut retiring = Retiring::new(None, &mut retire, &physmap, &mut release);
         retiring.hold(page_va(0), frame);
@@ -575,7 +590,7 @@ mod tests {
         let log = Log::default();
         let physmap = sim();
         let mut retire = Recorder(&log);
-        let mut release = |_frame| {};
+        let mut release = |_frame: Zeroed<Frame>| {};
         let mut retiring = Retiring::new(None, &mut retire, &physmap, &mut release);
         for n in 0..RETIRE_BATCH as u64 {
             retiring.hold(page_va(n), Frame(SIM_BASE_FRAME));
@@ -600,7 +615,7 @@ mod tests {
         let log = Log::default();
         let physmap = sim();
         let mut retire = Recorder(&log);
-        let mut release = |frame| log.push(Event::Released(frame));
+        let mut release = |frame: Zeroed<Frame>| log.push(Event::Released(frame.into_inner()));
         let mut retiring = Retiring::new(None, &mut retire, &physmap, &mut release);
         retiring.hold(page_va(0), Frame(SIM_BASE_FRAME + SIM_FRAMES));
         assert_eq!(retiring.finish(), Err(AnonError::PhysUnmapped));
@@ -612,7 +627,7 @@ mod tests {
         let log = Log::default();
         let physmap = sim();
         let mut retire = Recorder(&log);
-        let mut release = |_frame| {};
+        let mut release = |_frame: Zeroed<Frame>| {};
         let mut retiring = Retiring::new(Some(reach(&[])), &mut retire, &physmap, &mut release);
         retiring.hold(page_va(0), Frame(SIM_BASE_FRAME));
         drop(retiring);

@@ -4453,6 +4453,65 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         // As `irq_wait`, once per interrupt: the bind is the audited act.
         audit: false,
     },
+    SyscallSpec {
+        number: SyscallNumber::DMA_REGION_MAP,
+        name: "dma_region_map",
+        arg_count: 6,
+        args: [
+            // The context's handle, the region's grant handle, the grantor's
+            // attested `ProcId`, the bytes the region spans, the address bits
+            // the device drives, and the device's access (`DmaAccess`).
+            AbiType::Handle,
+            AbiType::Handle,
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::U32,
+            AbiType::U32,
+        ],
+        // The device address, or `-errno`.
+        ret: AbiType::U64,
+        // `shm_create_dma`'s reach for a region another process made: gated
+        // and audited alike, the handler demanding `CAP_SHM` too.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: true,
+    },
+    SyscallSpec {
+        number: SyscallNumber::DMA_REGION_UNMAP,
+        name: "dma_region_unmap",
+        arg_count: 2,
+        args: [
+            AbiType::Handle,
+            AbiType::U64,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // It names a context as the other context calls do; giving a reach up
+        // decides nothing worth a record.
+        required_capability: Some(CapabilityId::MEM_DMA),
+        audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::SHM_SYNC,
+        name: "shm_sync",
+        arg_count: 3,
+        args: [
+            // The mapping's base, then the bytes to settle.
+            AbiType::U64,
+            AbiType::U64,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        // The bytes settled, or `-errno`.
+        ret: AbiType::U64,
+        // Only the caller's own mapping, as `shm_unmap`, once a frame.
+        required_capability: None,
+        audit: false,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in

@@ -1,11 +1,12 @@
-//! What the driver reaches the GPU through: the kernel's DMA contexts and the
-//! memory carved into them, the context switch and the reset the kernel
-//! holds, the GPU's clock, its register windows, and the compile workers it
-//! starts. The process's own implementation makes the system calls; the test
-//! model stands in for the GPU.
+//! What the driver reaches the GPU through: the kernel's DMA contexts, the
+//! memory carved into them and the clients' own mapped into them, the context
+//! switch and the reset the kernel holds, the GPU's clock, its register
+//! windows, and the compile workers it starts. The process's own implementation
+//! makes the system calls; the test model stands in for the GPU.
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::DriverError;
+use tairix_gpu::ClientRegion;
 use tairix_log::Sink;
 use tairix_sandbox::{Launcher, ParserSandbox};
 
@@ -17,6 +18,8 @@ pub trait Platform: Send + Sync + 'static {
     type Domain: Send + Sync;
     /// Memory carved into a domain.
     type Carve: Carve;
+    /// A client's own memory mapped into a domain.
+    type Client: Client;
     /// The GPU's register windows, mapped.
     type Windows: Windows;
     /// What starts a compile's worker.
@@ -32,7 +35,7 @@ pub trait Platform: Send + Sync + 'static {
     /// The kernel's refusal.
     fn domain(&self, reach: u64) -> Result<(Self::Domain, u64), DriverError>;
 
-    /// End `domain`, which holds no carve.
+    /// End `domain`, which holds no carve and maps no client's memory.
     ///
     /// # Errors
     ///
@@ -57,6 +60,23 @@ pub trait Platform: Send + Sync + 'static {
         len: usize,
         access: DmaAccess,
     ) -> Result<Self::Carve, DriverError>;
+
+    /// The `len` bytes of `region`, a client's own, mapped into `domain` for the
+    /// GPU to read and write where they lie, and into none of this process.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NotFound`] for a region the client granted no one,
+    /// [`DriverError::LengthOutOfRange`] for one of another length,
+    /// [`DriverError::OutOfMemory`] where the domain has no room for it, and
+    /// the kernel's other refusals, for frames the GPU does not reach among
+    /// them.
+    fn map_client(
+        &self,
+        domain: &Self::Domain,
+        region: ClientRegion,
+        len: usize,
+    ) -> Result<Self::Client, DriverError>;
 
     /// Whether the machine is short enough of memory for what can be done without
     /// to go.
@@ -184,6 +204,13 @@ pub trait Carve: Send + Sync {
     ///
     /// [`DriverError::OutOfRange`] past its end.
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), DriverError>;
+}
+
+/// A client's own memory mapped into a domain, taken from it when dropped:
+/// where the GPU reaches it, of which the CPU here has no view.
+pub trait Client: Send + Sync {
+    /// The device address of its first byte.
+    fn address(&self) -> u32;
 }
 
 /// The GPU's register windows, held by the engine alone.

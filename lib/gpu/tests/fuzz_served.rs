@@ -8,13 +8,14 @@
 //!   device and held to the references they are held to on the device
 //!   itself, so every refusal, byte and loss crosses the channel as the
 //!   device gave it.
-//! - `requests`: what a served round's client sent, sent again to a fresh
+//! - `requests`: what a served round's client sent, and what one mapping its
+//!   own memory into a device that reaches it did, sent again to a fresh
 //!   device by it and by a second client, each frame and the region bytes
 //!   written before it kept or changed: cut short, grown, bytes flipped,
 //!   fields set to their edges, the op changed, region bytes flipped or
-//!   moved, steps dropped and repeated. Each run first sends a fixed session
-//!   waiting on its timeline whole and then misuses its wait, so every kind
-//!   of answer is reached whatever the sweep draws.
+//!   moved, steps dropped and repeated. Each run first sends two fixed
+//!   sessions, each waiting on a timeline, whole and then misuses their
+//!   waits, so every kind of answer is reached whatever the sweep draws.
 //!
 //! The invariants are:
 //!
@@ -26,7 +27,7 @@
 //! 3. Until the first change, a journal sent again is answered byte for byte
 //!    as it was.
 //! 4. Once every client has gone, the device's heap holds nothing a client
-//!    made.
+//!    made, and no region a client granted is mapped.
 
 #[path = "fuzz_gpu/buffers.rs"]
 mod buffers;
@@ -54,7 +55,10 @@ use tairix_abi::time::NANOS_PER_SEC_U64;
 use tairix_abi::Duration64;
 use tairix_fuzzseed::Prng;
 use tairix_gpu::testing::{Answered, Loopback, Step};
-use tairix_gpu::{AllocationDesc, Attachable, ContextDesc, Device, QueueFamily};
+use tairix_gpu::{
+    AllocationDesc, Attachable, BufferDesc, BufferUsage, ContextDesc, CopyRegion, Device, Error,
+    QueueFamily, Submission,
+};
 use tairix_parallel::JobRunner;
 
 /// The region each client grants: room for every module the sweeps make.
@@ -62,6 +66,9 @@ const REGION: usize = 1 << 20;
 
 /// The client a journal is sent again by, beside the one that sent it.
 const OTHER: u8 = 2;
+
+/// The bytes of the region the mapping session maps: no whole page.
+const MAPPED: usize = 5000;
 
 /// Rounds of the request sweep between looks at the budget.
 const REQUEST_ROUNDS: u32 = 4;
@@ -71,11 +78,15 @@ const REQUEST_ROUNDS: u32 = 4;
 /// many readings as its deadline has seconds.
 const CHANGED_CLOCK_STEP: u64 = NANOS_PER_SEC_U64;
 
-/// A served software device whose room for contexts is already what two
-/// clients at their bound take, so a round that leaves the heap above where
-/// it starts left something a client made.
+/// The software device served, its room for contexts taken.
 fn loopback(runner: Arc<dyn JobRunner + Send>, second: Option<QueueFamily>) -> Arc<Loopback> {
-    let loopback = Loopback::new(MEMORY, runner, second).expect("a served device");
+    roomy(Loopback::new(MEMORY, runner, second).expect("a served device"))
+}
+
+/// `loopback`, its room for contexts already what two clients at their bound
+/// take, so a round that leaves the heap above where it starts left something a
+/// client made.
+fn roomy(loopback: Arc<Loopback>) -> Arc<Loopback> {
     let device = loopback.device();
     let contexts: Vec<tairix_gpu::Context> = (0..2 * MAX_CLIENT_CONTEXTS)
         .map(|_| {
@@ -125,12 +136,28 @@ fn served_passes_draws_and_dispatches_agree_with_their_rules_and_their_twins() {
     worlds.exercised();
 }
 
+/// The device a journal's client was served by.
+#[derive(Copy, Clone)]
+enum By {
+    /// The software device, its work shared across a runner this wide, stating
+    /// a family beside its own where given.
+    Software(usize, Option<QueueFamily>),
+    /// One that maps its clients' own memory.
+    Mapping,
+}
+
+impl By {
+    fn served(self) -> Arc<Loopback> {
+        match self {
+            Self::Software(width, second) => loopback(runner(width), second),
+            Self::Mapping => roomy(Loopback::mapping_clients(MEMORY).expect("a served device")),
+        }
+    }
+}
+
 /// What a served device's client sent.
 struct Journal {
-    /// The width of the runner the device shared its work across.
-    width: usize,
-    /// The family the device stated beside its own, if any.
-    second: Option<QueueFamily>,
+    by: By,
     /// Who granted each region, and its bytes, in grant order.
     grants: Vec<(u8, usize)>,
     steps: Vec<Step>,
@@ -154,16 +181,20 @@ fn journals(rng: &mut Prng) -> Vec<Journal> {
     loopbacks
         .into_inner()
         .into_iter()
-        .map(|(width, second, loopback)| Journal {
-            width,
-            second,
-            grants: loopback.grants(),
-            steps: loopback.take_journal(),
-        })
+        .map(|(width, second, loopback)| journal(By::Software(width, second), &loopback))
         .collect()
 }
 
-/// Memory a loopback grant names, attached by the waiting session.
+/// What `loopback`'s clients, served by `by`, sent.
+fn journal(by: By, loopback: &Loopback) -> Journal {
+    Journal {
+        by,
+        grants: loopback.grants(),
+        steps: loopback.take_journal(),
+    }
+}
+
+/// Memory a loopback grant names, attached or mapped by a fixed session.
 struct Granted {
     grant: u64,
     bytes: Vec<u8>,
@@ -181,6 +212,10 @@ impl Attachable for Granted {
     fn region(&self) -> Option<u64> {
         Some(self.grant)
     }
+
+    fn sync(&mut self, _: usize, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// A session waiting on a timeline its context made, a value it has not
@@ -188,9 +223,8 @@ impl Attachable for Granted {
 /// journal every request sweep holds a wait and attaches from, whatever it
 /// draws.
 fn waiting_session() -> Journal {
-    let runner = runner(1);
-    let width = runner.width();
-    let loopback = loopback(runner, None);
+    let by = By::Software(1, None);
+    let loopback = by.served();
     {
         let client = loopback.connect(1, REGION).expect("connected");
         let context = client
@@ -222,12 +256,75 @@ fn waiting_session() -> Journal {
             .write_from(32, &attached, (0, 32))
             .expect("written from it");
     }
-    Journal {
-        width,
-        second: None,
-        grants: loopback.grants(),
-        steps: loopback.take_journal(),
+    journal(by, &loopback)
+}
+
+/// A session mapping a region of its own into its context and copying into it,
+/// then refused another client's and one it maps short of its length: the
+/// journal every request sweep maps memory from.
+fn mapping_session() -> Journal {
+    let by = By::Mapping;
+    let loopback = by.served();
+    {
+        let client = loopback.connect(1, REGION).expect("connected");
+        let context = client
+            .create_context(&ContextDesc::default())
+            .expect("a context");
+        let map = |proc, granted, len| {
+            context.map_client(Granted {
+                grant: loopback.grant(proc, granted),
+                bytes: vec![0; len],
+            })
+        };
+        let mapped = map(1, MAPPED, MAPPED).map_err(|(error, _)| error);
+        let mapped = mapped.expect("mapped");
+        for (proc, granted, refused) in [
+            (OTHER, MAPPED, Error::Stale),
+            (1, 2 * MAPPED, Error::TooLarge),
+        ] {
+            let error = map(proc, granted, MAPPED).map_err(|(error, _)| error);
+            assert_eq!(error.err(), Some(refused));
+        }
+        let memory = context
+            .allocate(&AllocationDesc {
+                size: MAPPED as u64,
+                memory_type: 0,
+            })
+            .expect("memory");
+        memory.write(0, &[7; MAPPED]).expect("written");
+        let buffer = |memory, usage| {
+            let desc = BufferDesc {
+                offset: 0,
+                size: MAPPED as u64,
+                usage,
+            };
+            context.create_buffer(memory, &desc).expect("a buffer")
+        };
+        let from = buffer(&memory, BufferUsage::TRANSFER_SRC);
+        let into = buffer(mapped.allocation(), BufferUsage::CLIENT);
+        let mut commands = context.command_buffer();
+        let whole = CopyRegion {
+            src_offset: 0,
+            dst_offset: 0,
+            size: MAPPED as u64,
+        };
+        commands
+            .copy_buffer(&from, &into, &[whole])
+            .expect("recorded");
+        let second = Duration64::from_secs(1);
+        let fence = context
+            .queue(0, 0)
+            .expect("a queue")
+            .submit(&Submission {
+                command_buffers: &[&commands],
+                waits: &[],
+                signals: &[],
+                deadline: second,
+            })
+            .expect("submitted");
+        fence.wait(second).expect("copied");
     }
+    journal(by, &loopback)
 }
 
 /// A runner as wide as `width`.
@@ -239,12 +336,13 @@ fn runner(width: usize) -> Arc<dyn JobRunner + Send> {
     }
 }
 
-/// What the request sweep reached: frames naming no op, refusals by the
-/// device, waits held, journals answered as they were, and frames another
-/// client sent.
+/// What the request sweep reached: frames naming no op, regions mapped into a
+/// context, refusals by the device, waits held, journals answered as they were,
+/// and frames another client sent.
 #[derive(Debug, Default)]
 struct Tally {
     unframed: usize,
+    mapped: usize,
     refused: usize,
     held: usize,
     replayed: usize,
@@ -254,6 +352,7 @@ struct Tally {
 impl Tally {
     fn add(&mut self, other: &Self) {
         self.unframed += other.unframed;
+        self.mapped += other.mapped;
         self.refused += other.refused;
         self.held += other.held;
         self.replayed += other.replayed;
@@ -265,6 +364,7 @@ impl Tally {
         std::println!("requests exercised: {self:?}");
         assert!(
             self.unframed > 0
+                && self.mapped > 0
                 && self.refused > 0
                 && self.held > 0
                 && self.replayed > 0
@@ -311,6 +411,8 @@ impl Ledger {
                     let Ok((status, _)) = decoded else {
                         panic!("{:?} answered {reply:02x?}", request.op);
                     };
+                    let mapped = request.op == GpuOp::MapClient && status == GpuStatus::Ok;
+                    self.tally.mapped += usize::from(mapped);
                     self.tally.refused += usize::from(matches!(status, GpuStatus::Device(_)));
                 } else {
                     assert_eq!(request.op, GpuOp::Wait, "only a wait is held");
@@ -375,7 +477,8 @@ fn change_frame(rng: &mut Prng, frame: &mut Vec<u8>) {
         }
         4 => {
             if frame.len() >= GPU_HEADER_LEN {
-                let op = u16::try_from(rng.below(40)).expect("small");
+                // Every op, and a number either side of them.
+                let op = u16::try_from(rng.below(GpuOp::ALL.len() + 2)).expect("small");
                 frame[6..8].copy_from_slice(&op.to_le_bytes());
             }
         }
@@ -460,13 +563,8 @@ fn send(
 /// value its timeline reaches, which is held; sent by a client naming no
 /// context of it, which is refused; and cut short of a header.
 fn replay(rng: &mut Prng, journal: &Journal, tally: &mut Tally, misuse: bool) {
-    let Journal {
-        width,
-        second,
-        ref grants,
-        ref steps,
-    } = *journal;
-    let loopback = loopback(runner(width), second);
+    let Journal { by, grants, steps } = journal;
+    let loopback = by.served();
     let idle = loopback.heap_taken();
     for &(proc, len) in grants {
         loopback.grant(proc, len);
@@ -558,6 +656,9 @@ fn replay(rng: &mut Prng, journal: &Journal, tally: &mut Tally, misuse: bool) {
         idle,
         "every client gone, nothing of theirs is held"
     );
+    for (nth, _) in (1..).zip(loopback.grants()) {
+        assert_eq!(loopback.region_holders(nth), 0, "region {nth} stays mapped");
+    }
 }
 
 /// Grant the second client its region and open it, answering its grant.
@@ -594,14 +695,17 @@ fn misuse_wait(loopback: &Loopback, ledger: &mut Ledger, step: &Step, (grant, ot
 fn served_requests_of_any_shape_are_answered_once_and_leave_nothing_behind() {
     let mut tally = Tally::default();
     // Every kind of answer, reached each run whatever the sweep draws; the
-    // replay draws nothing from the generator it is lent.
-    replay(&mut Prng::new(0), &waiting_session(), &mut tally, true);
+    // replays draw nothing from the generator they are lent.
+    let mapping = mapping_session();
+    for fixed in [&waiting_session(), &mapping] {
+        replay(&mut Prng::new(0), fixed, &mut tally, true);
+    }
     sweep(
         "served_requests_of_any_shape_are_answered_once_and_leave_nothing_behind",
         REQUEST_ROUNDS,
         |rng| {
-            for journal in journals(rng) {
-                replay(rng, &journal, &mut tally, false);
+            for journal in journals(rng).iter().chain([&mapping]) {
+                replay(rng, journal, &mut tally, false);
             }
         },
     );

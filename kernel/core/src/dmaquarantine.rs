@@ -27,10 +27,12 @@
 
 use alloc::vec::Vec;
 
-use tairix_abi::Errno;
+use tairix_abi::{DmaCoherence, Errno};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
-use tairix_kernel_mem::{AllocError, DmaCustody, DmaError, FrameAllocator, FrameBlock, PhysMap};
+use tairix_kernel_mem::{
+    scrub, AllocError, DmaCustody, DmaError, FrameAllocator, FrameBlock, PhysMap,
+};
 use tairix_sync::SpinLock;
 
 use crate::devres::DmaQuarantineFacility;
@@ -138,18 +140,14 @@ impl DmaQuarantine {
     /// went back. A block the direct map cannot reach, or the allocator
     /// refuses, stays allocated: nothing unscrubbed is ever freed, and frames
     /// kept from reuse are as safe as held ones.
+    ///
+    /// Its device reached it by its physical address, which no unit takes
+    /// back, so it goes back as holding anything: its next holder has it
+    /// cleared again. No record is kept of whether it snooped, so the block is
+    /// cleaned as for one that did not.
     fn free(&self, block: FrameBlock) -> bool {
-        let len = block.len();
-        let start = block.frame.start();
-        let Some(ptr) = self.physmap.translate(start, len) else {
-            return false;
-        };
-        // SAFETY: the direct map translated exactly `len` bytes of the block's
-        // own frames, which no process maps and no device may still master —
-        // the caller established that before choosing to free.
-        unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, len) };
-        self.physmap.clean_invalidate(start, len);
-        self.frames.free_order(block.frame, block.order).is_ok()
+        scrub(self.physmap, DmaCoherence::Unsnooped, block)
+            .is_ok_and(|block| self.frames.free(block).is_ok())
     }
 
     /// Apply `advance` to `node`'s record and free what it now covers,

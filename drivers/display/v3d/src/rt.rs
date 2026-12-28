@@ -6,10 +6,11 @@ use tairix_abi::driver::{DmaAccess, DmaReach};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{DriverError, Errno, RegisterWindow};
 use tairix_drvrt::{Recorder, RtGrantSyscalls, WindowGrant};
+use tairix_gpu::ClientRegion;
 use tairix_linkclient::{ClockClient, RtLinkCall};
 use tairix_procinfo::pressure;
 use tairix_reclaim::{CacheBudget, PressureGauge, ReclaimClass};
-use tairix_rt::shm::SharedRegion;
+use tairix_rt::shm::{DeviceGrant, SharedRegion};
 use tairix_rt::sync::{Mutex, WorkerWake};
 use tairix_rt::{LogSink, WaitSet};
 use tairix_sandbox::rt::RtLauncher;
@@ -18,7 +19,7 @@ use tairix_sandbox::ParserSandbox;
 use crate::backend::ADDRESS_BITS;
 use crate::carved::Carved;
 use crate::engine::{Engine, Record};
-use crate::platform::{Carve, Platform, Rates, Refused, Windows};
+use crate::platform::{Carve, Client, Platform, Rates, Refused, Windows};
 use crate::regs::{Reg, Window, WINDOW_BYTES};
 use crate::service::{SERVICE, WORKER_MEMORY};
 
@@ -288,6 +289,18 @@ impl Carve for RtCarve {
     }
 }
 
+/// A client's own memory mapped into a context, and where the GPU reaches it.
+pub struct RtClient {
+    _mapped: DeviceGrant,
+    address: u32,
+}
+
+impl Client for RtClient {
+    fn address(&self) -> u32 {
+        self.address
+    }
+}
+
 /// The GPU's windows: the first page of each, mapped. A reset whose windows
 /// would not all map or go back keeps those still mapped, to give back
 /// first at the next.
@@ -330,21 +343,26 @@ fn done(ret: i64) -> Result<(), DriverError> {
     handle(ret).map(|_| ())
 }
 
-/// `ret` of a call on a DMA context as [`done`], its busy and not-found
-/// refusals named as [`Platform`] answers them, which the driver's errors
-/// otherwise fold into a fault.
+/// `ret` of a call on a DMA context as [`done`].
 fn context_done(ret: i64) -> Result<(), DriverError> {
-    match Errno::syscall_result(ret) {
-        Ok(_) => Ok(()),
-        Err(Errno::Busy) => Err(DriverError::Busy),
-        Err(Errno::NotFound) => Err(DriverError::NotFound),
-        Err(errno) => Err(DriverError::from_errno(errno)),
+    Errno::syscall_result(ret).map(|_| ()).map_err(named)
+}
+
+/// `errno` as the driver's error, its busy and not-found refusals named as
+/// [`Platform`] answers them, which the driver's errors otherwise fold into a
+/// fault.
+fn named(errno: Errno) -> DriverError {
+    match errno {
+        Errno::Busy => DriverError::Busy,
+        Errno::NotFound => DriverError::NotFound,
+        errno => DriverError::from_errno(errno),
     }
 }
 
 impl Platform for RtPlatform {
     type Domain = RtDomain;
     type Carve = RtCarve;
+    type Client = RtClient;
     type Windows = RtWindows;
     type Launcher = RtLauncher;
     type Sink = LogSink;
@@ -370,6 +388,23 @@ impl Platform for RtPlatform {
         let address = u32::try_from(device).map_err(|_| DriverError::OutOfRange)?;
         Ok(RtCarve {
             region: Carved::new(region),
+            address,
+        })
+    }
+
+    fn map_client(
+        &self,
+        domain: &RtDomain,
+        region: ClientRegion,
+        len: usize,
+    ) -> Result<RtClient, DriverError> {
+        let ClientRegion { client, grant } = region;
+        let access = DmaAccess::ReadWrite;
+        let mapped =
+            DeviceGrant::map(domain.0, (client, grant), len, REACH, access).map_err(named)?;
+        let address = u32::try_from(mapped.address()).map_err(|_| DriverError::OutOfRange)?;
+        Ok(RtClient {
+            _mapped: mapped,
             address,
         })
     }

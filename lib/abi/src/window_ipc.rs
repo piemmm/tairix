@@ -3370,6 +3370,10 @@ pub enum WindowRequest {
         /// The picture each frame carries after the window's own rows, if
         /// it carries one.
         view: Option<WindowView>,
+        /// Whether the frames are of a size the window has since been told to
+        /// leave: they are shown in it until those of its own come, and its size
+        /// stays what it is.
+        interim: bool,
     },
     /// Retitle window `window_id`, replacing the title given at
     /// [`Self::Create`] with `title`.
@@ -4840,9 +4844,12 @@ const SURFACE_PROLOGUE_END: usize = SURFACE_ID_OFFSET + 8;
 /// frame layout: whether there is one, its width and height, its
 /// placement's four fields, then its filter.
 const RESIZE_VIEW_AT: usize = FRAME_LAYOUT_END;
+/// Byte offset of whether a [`WindowRequest::Resize`]'s frames are interim.
+const RESIZE_INTERIM_AT: usize = RESIZE_VIEW_AT + 26;
 /// Encoded size of a [`WindowRequest::Resize`]: the header, the window id,
-/// the shared-memory handle, the shared frame-layout block and the view.
-const RESIZE_WIRE_LEN: usize = RESIZE_VIEW_AT + 26;
+/// the shared-memory handle, the shared frame-layout block, the view and
+/// whether it is interim.
+const RESIZE_WIRE_LEN: usize = RESIZE_INTERIM_AT + 1;
 /// Encoded size of a [`WindowRequest::SetBackdropBlur`]: the header, the
 /// window id, and the radius.
 const SET_BACKDROP_BLUR_WIRE_LEN: usize = 18;
@@ -6090,12 +6097,14 @@ impl WindowRequest {
             stride_bytes,
             format,
             view,
+            interim,
         } = *self
         else {
             return;
         };
         put_u64(out, 8, window_id);
         put_u64(out, 16, shm_handle);
+        out[RESIZE_INTERIM_AT] = u8::from(interim);
         FrameLayout {
             frame_count,
             width_px,
@@ -6545,6 +6554,7 @@ fn read_resize(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         stride_bytes: layout.stride_bytes,
         format: layout.format,
         view,
+        interim: flag_at(bytes, RESIZE_INTERIM_AT)?,
     })
 }
 
@@ -6553,7 +6563,7 @@ fn read_resize(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 fn read_view(bytes: &[u8]) -> Result<Option<WindowView>, Errno> {
     let at = RESIZE_VIEW_AT;
     match bytes[at] {
-        0 if bytes[at + 1..RESIZE_WIRE_LEN].iter().all(|&b| b == 0) => Ok(None),
+        0 if bytes[at + 1..RESIZE_INTERIM_AT].iter().all(|&b| b == 0) => Ok(None),
         0 => Err(Errno::BadMagic),
         1 => Ok(Some(WindowView {
             width_px: read_u32(bytes, at + 1),
@@ -13715,7 +13725,7 @@ mod tests {
         DROP_LANDING_NAME_OFFSET, DROP_LANDING_STEP_OFFSET, LANDING_MAKING,
     };
     use super::{PreviewOutcome, PreviewSubject, SystemTask};
-    use super::{ViewFilter, WindowView, RESIZE_VIEW_AT};
+    use super::{ViewFilter, WindowView, RESIZE_INTERIM_AT, RESIZE_VIEW_AT};
     use crate::desktop::{Appearance, DesktopInfo};
     use crate::driver::display::{DamageList, DamageRect, DisplayFormat, MAX_DAMAGE_RECTS};
     use crate::elevate::{ElevateWords, ELEVATE_MAX_ARGS, ELEVATE_MAX_ARGV_BYTES};
@@ -14518,6 +14528,7 @@ mod tests {
             stride_bytes: 2560,
             format: DisplayFormat::Bgra8888,
             view: None,
+            interim: false,
         });
         visit(WindowRequest::Resize {
             window_id: 3,
@@ -14528,6 +14539,7 @@ mod tests {
             stride_bytes: 3584,
             format: DisplayFormat::Rgba8888,
             view: Some(sample_view()),
+            interim: true,
         });
         visit(WindowRequest::SetSizing {
             window_id: 3,
@@ -16487,6 +16499,7 @@ mod tests {
             stride_bytes: 2560,
             format: DisplayFormat::Bgra8888,
             view: None,
+            interim: false,
         };
         // A zero window id is refused.
         let mut zero_id = base.frame();
@@ -16512,7 +16525,13 @@ mod tests {
             WindowRequest::from_bytes(&short_stride),
             Err(Errno::LengthOutOfRange)
         );
-        // A byte past the view is past the operation's own end, so the
+        let mut unknown_interim = base.frame();
+        unknown_interim[RESIZE_INTERIM_AT] = 2;
+        assert_eq!(
+            WindowRequest::from_bytes(&unknown_interim),
+            Err(Errno::OutOfRange)
+        );
+        // A byte past the last field is past the operation's own end, so the
         // frame is over-long and refused.
         assert_eq!(
             WindowRequest::from_bytes(&base.frame().over_long(1)),
@@ -16585,6 +16604,7 @@ mod tests {
             stride_bytes,
             format: DisplayFormat::Rgba8888,
             view: Some(view),
+            interim: false,
         };
         let sent = resize(sample_view(), 3584);
         assert_eq!(WindowRequest::from_bytes(&sent.frame()), Ok(sent));

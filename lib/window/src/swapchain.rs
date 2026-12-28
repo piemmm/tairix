@@ -1,12 +1,19 @@
 //! A window whose frames a [`tairix_gpu`] device draws (`plans/GPU.md` GP6.3).
 //!
 //! The renderer draws the swapchain's image. A present copies the rows the
-//! window's next frame lacks from the image into a staging buffer, on the
-//! renderer's queue after the work queued before it. The application's worker
-//! owns the window's frame region, attached to the device: it waits on that
-//! copy and reads the rows straight into the frame — one copy, made by the
-//! driver of a device another process serves — and the loop presents the
-//! frame once the worker answers, so no wait on the device runs on the loop.
+//! window's next frame lacks out of the image, on the renderer's queue after
+//! the work queued before it. Where the device maps a client's own memory
+//! ([`Context::map_client`]) that copy lands in the frame itself, and no CPU
+//! moves a byte of it. On any other it lands in a staging buffer, whose rows
+//! the device's driver, or this process where the device is in it, reads
+//! straight into the frame. The application's worker owns the window's frames:
+//! it waits on the copy and does what is left, and the loop presents the frame
+//! once the worker answers, so no wait on the device runs on the loop.
+//!
+//! The worker makes a window's frames too, and what they are drawn from, as the
+//! window takes another size or comes back once its frames were let go: each part
+//! waits for the device's driver, or for the kernel to find the memory. The window
+//! keeps the frames it has until the next are made, and the worker lets the old go.
 //!
 //! The next frame may be drawn into the image as soon as that copy is queued,
 //! which comes before it on the same queue, so a device has the next to draw
@@ -24,16 +31,16 @@ use tairix_abi::{Duration64, Errno};
 use tairix_geometry::{Rect, Region};
 use tairix_gpu::{
     Allocation, AllocationDesc, Aspects, Attachable, Attachment, Buffer, BufferDesc,
-    BufferImageCopy, BufferUsage, Context, Device, Error, Extent3d, Fence, Format, FormatFeatures,
-    Image, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, MemoryProperties, Origin3d,
+    BufferImageCopy, BufferUsage, ClientMemory, Context, Device, Error, Extent3d, Fence, Format,
+    FormatFeatures, Image, ImageDesc, ImageDimension, ImageSubresource, ImageUsage, Origin3d,
     Queue, Submission,
 };
 use tairix_inline::ArrayVec;
 use tairix_rt::sync::WorkerWake;
 use tairix_rt::work::Worker;
-use tairix_util::defer::JobQueue;
+use tairix_util::defer::{Admit, JobQueue};
 
-use crate::client::{PresentState, WindowClient, WindowTransport};
+use crate::client::{PresentState, RegionSource, WindowClient, WindowTransport};
 use crate::frames::{region_bytes, FrameRing, FRAME_COUNT};
 
 /// The frames a swapchain has under way at most: one on its way to the screen,
@@ -42,9 +49,11 @@ use crate::frames::{region_bytes, FrameRing, FRAME_COUNT};
 const UNDER_WAY: usize = 2;
 const _: () = assert!(UNDER_WAY < FRAME_COUNT as usize);
 
-/// The jobs the worker holds at once: a fill for each frame under way, and the
-/// geometry a resize or a re-attach hands it, twice over.
-const WORKER_JOBS: usize = 2 * (UNDER_WAY + 1);
+/// The jobs the worker holds at once at most. One geometry is made at a time, and
+/// is taken up only once made, when whatever was asked before it is done: so
+/// besides it there are the fills of the frames before and after one is taken up,
+/// that taking up, and one letting go.
+const WORKER_JOBS: usize = 2 * UNDER_WAY + 3;
 
 /// How a swapchain paces the frames it hands out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,75 +139,145 @@ pub struct WindowSpec<'a> {
     pub format: DisplayFormat,
 }
 
-/// What the worker owns: the window's frames attached to the device, and the
-/// staging memory a present's copy lands in. `None` while released.
-struct Filler<B: Attachable> {
-    frames: Option<Attachment<B>>,
-    staging: Option<Allocation>,
-}
-
-/// A job for the worker.
-enum Job<B: Attachable> {
-    /// Read `len` bytes at `staged` of the staging memory into the frames at
-    /// `at`, once `fence` signals: given up past `deadline`, and the frame
-    /// drawn again whole.
-    Fill {
-        fence: Fence,
-        deadline: Duration64,
-        staged: u64,
-        at: usize,
-        len: usize,
+/// The window's frames, as presents' copies reach them.
+enum Frames<B: Attachable> {
+    /// Memory of the context's: a copy lands in the frame itself.
+    Mapped(ClientMemory<B>),
+    /// Attached to the device: filled from the staging memory a copy lands in.
+    Staged {
+        frames: Attachment<B>,
+        staging: Allocation,
     },
-    /// The frames and staging memory of a new geometry, in place of the last.
-    Adopt(Option<(Attachment<B>, Allocation)>),
 }
 
-/// A fill's answer; an adoption answers `None`.
-type Filled = Option<Result<(), Error>>;
-
-/// The worker the frames are filled on.
-type Filling<B> = Worker<Filler<B>, Job<B>, Filled, JobQueue<Job<B>, Filled>>;
-
-/// The worker's whole job: take a new geometry, or fill a frame.
-fn work<B: Attachable>(filler: &mut Filler<B>, job: &mut Job<B>) -> Filled {
-    match job {
-        Job::Adopt(adopted) => {
-            let (frames, staging) = adopted.take().unzip();
-            filler.frames = frames;
-            filler.staging = staging;
-            None
-        }
-        Job::Fill {
-            fence,
-            deadline,
-            staged,
-            at,
-            len,
-        } => Some(fill(filler, (fence, *deadline), *staged, (*at, *len))),
+impl<B: Attachable> Frames<B> {
+    /// Whether copies land in them.
+    const fn mapped(&self) -> bool {
+        matches!(self, Self::Mapped(_))
     }
 }
 
-/// Wait on `fence` up to `deadline`, then read `len` bytes at `staged` of the
-/// staging memory into the frames at `at`.
-fn fill<B: Attachable>(
-    filler: &mut Filler<B>,
+/// What the worker owns: what makes the window's frames, and those it has.
+struct Filler<R: RegionSource<Region: Attachable>> {
+    maker: Maker<R>,
+    /// Those the window shows; `None` while they are let go.
+    frames: Option<Frames<R::Region>>,
+    /// Those last made, for the window's next geometry.
+    next: Option<Frames<R::Region>>,
+}
+
+/// What makes a window's frames, on whichever thread has it.
+struct Maker<R> {
+    device: Device,
+    context: Arc<Context>,
+    regions: R,
+}
+
+/// A job for the worker.
+enum Job {
+    /// Have the frames hold the `len` bytes at `at`, which a copy landed at
+    /// `landed` of the buffer copies land in, once `fence` signals: given up
+    /// past `deadline`, and the frame drawn again whole.
+    Fill {
+        fence: Fence,
+        deadline: Duration64,
+        landed: u64,
+        at: usize,
+        len: usize,
+    },
+    /// Make the frames of a geometry, beside those the window has.
+    Make(DisplayMode),
+    /// Fill the frames last made from here on, letting the last go with what they
+    /// were drawn from.
+    TakeUp(Option<Target>),
+    /// Let the window's frames go, with what they are drawn from.
+    LetGo(Option<Target>),
+    /// Let the frames last made go: no one wants them.
+    Discard(Option<Target>),
+}
+
+/// What a job came to.
+enum Done {
+    /// A fill.
+    Filled(Result<(), Error>),
+    /// A geometry made.
+    Made(Result<Made, Refused>),
+    /// Frames taken up or let go.
+    Settled,
+}
+
+/// A geometry made: what its frames are drawn from, and the grant of the region
+/// they lie in.
+struct Made {
+    target: Target,
+    grant: u64,
+}
+
+/// The worker the frames are made and filled on.
+type Filling<R> = Worker<Filler<R>, Job, Done, JobQueue<Job, Done>>;
+
+/// The worker's whole job.
+fn work<R: RegionSource<Region: Attachable>>(filler: &mut Filler<R>, job: &mut Job) -> Done {
+    match job {
+        Job::Fill {
+            fence,
+            deadline,
+            landed,
+            at,
+            len,
+        } => Done::Filled(fill(filler, (fence, *deadline), *landed, (*at, *len))),
+        Job::Make(mode) => Done::Made(filler.maker.make(mode).map(|(frames, made)| {
+            filler.next = Some(frames);
+            made
+        })),
+        Job::TakeUp(gone) => {
+            filler.frames = filler.next.take();
+            *gone = None;
+            Done::Settled
+        }
+        Job::LetGo(gone) => {
+            filler.frames = None;
+            *gone = None;
+            Done::Settled
+        }
+        Job::Discard(gone) => {
+            filler.next = None;
+            *gone = None;
+            Done::Settled
+        }
+    }
+}
+
+/// Wait on `fence` up to `deadline`, then have the frames hold the bytes of
+/// `span`, which landed at `landed`: read out of the staging memory, or, landed
+/// where they lie, settled for the session to read.
+fn fill<R: RegionSource<Region: Attachable>>(
+    filler: &mut Filler<R>,
     (fence, deadline): (&Fence, Duration64),
-    staged: u64,
+    landed: u64,
     span: (usize, usize),
 ) -> Result<(), Error> {
     fence.wait(deadline)?;
-    let (Some(frames), Some(staging)) = (filler.frames.as_mut(), filler.staging.as_ref()) else {
-        return Err(Error::Stale);
-    };
-    staging.read_into(staged, frames, span)
+    match filler.frames.as_mut().ok_or(Error::Stale)? {
+        Frames::Mapped(frames) => frames.settle(span.0, span.1),
+        Frames::Staged { frames, staging } => staging.read_into(landed, frames, span),
+    }
 }
 
-/// What a geometry's frames are drawn from: the image, and the staging buffer
-/// presents' copies land in, a frame's room for each under way.
+/// What a geometry's frames are drawn from: the image, and the buffer presents'
+/// copies land in.
 struct Target {
     image: Image,
     _memory: Allocation,
-    staging: Buffer,
+    landing: Landing,
+}
+
+/// The buffer presents' copies land in.
+struct Landing {
+    buffer: Buffer,
+    /// Whether it is the window's frames themselves, rather than a frame's room
+    /// for each under way.
+    in_place: bool,
 }
 
 /// A frame drawn and not yet presented.
@@ -212,16 +291,45 @@ struct Drawn {
     filled: bool,
 }
 
+/// The geometry a window is to have next.
+enum Next {
+    /// The worker is making it.
+    Making(DisplayMode),
+    /// It is made, and the window yet to be told.
+    Made(DisplayMode, Made),
+}
+
+/// The image the next frame is drawn into.
+#[derive(Debug)]
+pub struct Canvas<'c> {
+    /// It, as large as [`Swapchain::mode`] says.
+    pub image: &'c Image,
+    /// Whether it holds nothing that was drawn: it was made since the last
+    /// present, at a size that may be another.
+    pub fresh: bool,
+}
+
 /// A window whose frames a device draws.
-pub struct Swapchain<B: Attachable> {
+pub struct Swapchain<R: RegionSource<Region: Attachable>> {
     window: u64,
+    context: Arc<Context>,
+    /// The geometry the window has, or last had.
     mode: DisplayMode,
+    /// The one it was last asked to have.
+    asked: DisplayMode,
+    next: Option<Next>,
     present_mode: PresentMode,
     /// How long a present's copy may run, and its fill wait: the longest the
     /// device lets a job run.
     deadline: Duration64,
-    target: Target,
-    worker: Arc<Filling<B>>,
+    /// `None` while the window has no frames.
+    target: Option<Target>,
+    /// Whether the session let the window's frames go, and has not asked for them
+    /// back.
+    released: bool,
+    /// Whether nothing was presented of `target` yet.
+    fresh: bool,
+    worker: Arc<Filling<R>>,
     ring: FrameRing,
     /// The frames drawn and not yet presented, the oldest first.
     drawn: ArrayVec<Drawn, UNDER_WAY>,
@@ -229,8 +337,6 @@ pub struct Swapchain<B: Attachable> {
     staging: usize,
     /// Fills asked for whose frames were dropped since, owed no present.
     discarded: usize,
-    /// The window's frames are released: drawn again only once re-attached.
-    released: bool,
     /// The serial of the newest present the session has yet to finish.
     unfinished: Option<u64>,
     /// Whether the session reads no frame but the newest presented, if any: it
@@ -240,24 +346,41 @@ pub struct Swapchain<B: Attachable> {
     fate: Option<FrameFate>,
 }
 
-impl<B: Attachable + 'static> Swapchain<B> {
+impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
     /// Open a window as `spec` asks, its frames drawn on `device` in
-    /// `context`, paced as `present_mode` says, and start the worker that
-    /// fills them, its answers waking `waits`. A machine that grants no
-    /// worker has each fill made where it is asked: slower, never wrong.
+    /// `context`, paced as `present_mode` says, and start the worker that makes
+    /// and fills them, its answers waking `waits`. The window's first frames are
+    /// made here, as it is made of them. A machine that grants no worker has each
+    /// job done where it is asked: slower, never wrong.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a frame encoding no image format draws, the
     /// device's refusal of the image, the staging memory or the attachment,
     /// and the window channel's of the region or the window.
-    pub fn open<T: WindowTransport<Region = B>>(
+    pub fn open<T: WindowTransport<Regions = R>>(
         client: &mut WindowClient<T>,
-        (device, context): (&Device, &Context),
+        on: (&Device, &Arc<Context>),
         (spec, present_mode, waits): (&WindowSpec<'_>, PresentMode, Waits<'_>),
     ) -> Result<Self, Refused> {
+        let chain = Self::opened(client, on, (spec, present_mode))?;
+        start_filling(&chain.worker, waits);
+        Ok(chain)
+    }
+
+    /// [`Self::open`], its worker given no thread yet.
+    fn opened<T: WindowTransport<Regions = R>>(
+        client: &mut WindowClient<T>,
+        (device, context): (&Device, &Arc<Context>),
+        (spec, present_mode): (&WindowSpec<'_>, PresentMode),
+    ) -> Result<Self, Refused> {
         let mode = frames_mode(spec.size, spec.format)?;
-        let (frames, target, staging, grant) = geometry(client, (device, context), &mode)?;
+        let mut maker = Maker {
+            device: device.clone(),
+            context: Arc::clone(context),
+            regions: client.regions(),
+        };
+        let (frames, Made { target, grant }) = maker.make(&mode)?;
         let window = client.create(
             grant,
             spec.event_endpoint,
@@ -267,25 +390,28 @@ impl<B: Attachable + 'static> Swapchain<B> {
             spec.sizing,
         )?;
         let filler = Filler {
+            maker,
             frames: Some(frames),
-            staging: Some(staging),
+            next: None,
         };
-        let worker = Worker::queued(work::<B>, filler, WorkerWake::create(), WORKER_JOBS)
+        let worker = Worker::queued(work::<R>, filler, WorkerWake::create(), WORKER_JOBS)
             .map_err(|_| Error::OutOfMemory)?;
-        let worker = Arc::new(worker);
-        start_filling(&worker, waits);
         Ok(Self {
             window,
+            context: Arc::clone(context),
             mode,
+            asked: mode,
+            next: None,
             present_mode,
             deadline: device.info().limits.max_job_time,
-            target,
-            worker,
+            target: Some(target),
+            released: false,
+            fresh: true,
+            worker: Arc::new(worker),
             ring: FrameRing::new(&mode, None),
             drawn: ArrayVec::new(),
             staging: 0,
             discarded: 0,
-            released: false,
             unfinished: None,
             settled: true,
             fate: None,
@@ -298,7 +424,8 @@ impl<B: Attachable + 'static> Swapchain<B> {
         self.window
     }
 
-    /// The frames' shape: the window's size, stride and encoding.
+    /// The frames' shape: the window's size, stride and encoding. It changes as
+    /// [`Self::service`] has the window take up those a [`Self::resize`] asked for.
     #[must_use]
     pub const fn mode(&self) -> DisplayMode {
         self.mode
@@ -319,23 +446,31 @@ impl<B: Attachable + 'static> Swapchain<B> {
 
     /// The image to draw the next frame into, when one may be drawn now: never
     /// while as many are under way as the present mode allows, while the window
-    /// is hidden or its frames released, or while the session may still read
-    /// the frame it would be filled into.
-    pub fn acquire<T: WindowTransport>(&mut self, client: &mut WindowClient<T>) -> Option<&Image> {
-        self.next(client).map(|_| &self.target.image)
+    /// is hidden or has no frames, or while the session may still read the frame
+    /// it would be filled into.
+    pub fn acquire<T: WindowTransport>(
+        &mut self,
+        client: &mut WindowClient<T>,
+    ) -> Option<Canvas<'_>> {
+        self.free(client).map(|(target, _)| Canvas {
+            image: &target.image,
+            fresh: self.fresh,
+        })
     }
 
-    /// The window's frame the next drawn is filled into, where one may be drawn.
-    /// Where the last present's answer alone holds it back, the window is owed an
+    /// What the next frame is drawn from and which of the window's it is filled
+    /// into, where one may be drawn. Where the last present's answer alone holds
+    /// it back, the window is owed an
     /// [`Answer::FrameReturned`](crate::client::Answer::FrameReturned) as it
     /// lands.
-    fn next<T: WindowTransport>(&self, client: &mut WindowClient<T>) -> Option<usize> {
+    fn free<T: WindowTransport>(&self, client: &mut WindowClient<T>) -> Option<(&Target, usize)> {
+        let target = self.target.as_ref()?;
         let drawn = self.drawn.len();
         let room = match self.present_mode {
             PresentMode::Fifo => drawn + usize::from(self.unfinished.is_some()) < UNDER_WAY,
             PresentMode::Mailbox => drawn == 0,
         };
-        if !room || self.released || client.is_hidden(self.window) {
+        if !room || client.is_hidden(self.window) {
             return None;
         }
         // The last present's answer hands over the frame after it; the one after
@@ -349,12 +484,20 @@ impl<B: Attachable + 'static> Swapchain<B> {
         } else {
             self.settled
         };
-        free.then(|| self.ring.after(drawn))
+        free.then(|| (target, self.ring.after(drawn)))
+    }
+
+    /// Whether the device copies its frames straight into the window's own
+    /// memory, no CPU moving a byte of them.
+    #[must_use]
+    pub fn writes_in_place(&self) -> bool {
+        let target = self.target.as_ref();
+        target.is_some_and(|target| target.landing.in_place)
     }
 
     /// Present `damage` of the image, drawn by work queued on `queue`, a
-    /// queue of `context`, before this: the rows the window's next frame
-    /// lacks are copied into the staging buffer after that work, and
+    /// queue of its context, before this: the rows the window's next frame
+    /// lacks are copied out of it after that work, and
     /// [`Self::service`] presents the frame once the worker has filled it and
     /// its turn comes. Answers whether a frame was presented here instead: one
     /// lacking no rows, or one filled on this thread, there being no worker to
@@ -368,10 +511,10 @@ impl<B: Attachable + 'static> Swapchain<B> {
     pub fn present<T: WindowTransport>(
         &mut self,
         client: &mut WindowClient<T>,
-        (context, queue): (&Context, &Queue),
+        queue: &Queue,
         damage: DamageList,
     ) -> Result<bool, Refused> {
-        let index = self.next(client).ok_or(Errno::WouldBlock)?;
+        let (_, index) = self.free(client).ok_or(Errno::WouldBlock)?;
         let bounds = Rect::new(0, 0, self.mode.width_px, self.mode.height_px);
         let mut rows = None;
         self.ring
@@ -381,7 +524,7 @@ impl<B: Attachable + 'static> Swapchain<B> {
             })?;
         let landed = match rows {
             None => true,
-            Some(rows) => match self.fill((index, rows), (context, queue)) {
+            Some(rows) => match self.fill((index, rows), queue) {
                 Ok(filled_here) => filled_here,
                 Err(refused) => {
                     self.ring.invalidate(&self.mode, None);
@@ -395,6 +538,7 @@ impl<B: Attachable + 'static> Swapchain<B> {
             filled: rows.is_none(),
         };
         self.drawn.try_push(drawn).map_err(|_| Errno::OutOfRange)?;
+        self.fresh = false;
         if landed {
             self.service(client, false)
         } else {
@@ -403,15 +547,12 @@ impl<B: Attachable + 'static> Swapchain<B> {
     }
 
     /// Have the worker fill rows `rows` of frame `index` once a copy of them out
-    /// of the image, queued here on `queue` of `context`, lands: whether it is
-    /// filled already, there being no worker.
-    fn fill(
-        &mut self,
-        frame: (usize, (u32, u32)),
-        on: (&Context, &Queue),
-    ) -> Result<bool, Refused> {
-        let shape = (&self.target, &self.mode, self.deadline);
-        let job = fill_job(shape, (frame, self.staging), on)?;
+    /// of the image, queued here on `queue`, lands: whether it is filled already,
+    /// there being no worker.
+    fn fill(&mut self, frame: (usize, (u32, u32)), queue: &Queue) -> Result<bool, Refused> {
+        let target = self.target.as_ref().ok_or(Errno::WouldBlock)?;
+        let shape = (target, &self.mode, self.deadline);
+        let job = fill_job(shape, (frame, self.staging), (&self.context, queue))?;
         let filled_here = self
             .worker
             .submit(job)
@@ -420,17 +561,19 @@ impl<B: Attachable + 'static> Swapchain<B> {
         Ok(filled_here)
     }
 
-    /// Take what the worker answered and present the oldest frame drawn once it
-    /// is filled, answering whether one was presented: on any turn of the loop,
-    /// `woken` saying whether its wait reported the fill wake's token, whose
-    /// nudge is taken then and only then. A frame the worker could not fill goes
-    /// to nobody, nor does one drawn after it, and the image is presented again
-    /// whole; one whose present finds the last unanswered waits for it, and
-    /// under [`PresentMode::Fifo`] for the last to be shown.
+    /// Take what the worker answered: have the window take up the frames made for
+    /// it, and present the oldest frame drawn once it is filled, answering whether
+    /// one was. On every turn of the loop, `woken` saying whether its wait reported
+    /// the fill wake's token, whose nudge is taken then and only then. A frame the
+    /// worker could not fill goes to nobody, nor does one drawn after it, and the
+    /// image is presented again whole; one whose present finds the last unanswered
+    /// waits for it, and under [`PresentMode::Fifo`] for the last to be shown.
     ///
     /// # Errors
     ///
-    /// The device's refusal of a fill, and the window channel's of a present.
+    /// The device's refusal of a fill, the refusal of the frames last asked for —
+    /// the window keeps those it had, if any — and the window channel's of a
+    /// present.
     pub fn service<T: WindowTransport>(
         &mut self,
         client: &mut WindowClient<T>,
@@ -441,34 +584,134 @@ impl<B: Attachable + 'static> Swapchain<B> {
         if woken {
             self.worker.wake().drain();
         }
-        let mut failed = None;
-        let (drawn, discarded) = (&mut self.drawn, &mut self.discarded);
-        self.worker.collect_landed(|answer| {
-            let Some(result) = answer else {
-                return;
-            };
-            if *discarded > 0 {
-                *discarded -= 1;
-                return;
+        let mut outcome = Ok(());
+        loop {
+            // Each is taken in whatever another came to: the nudge for them all
+            // has been.
+            while let Some(done) = self.worker.collect() {
+                outcome = outcome.and(self.take(done));
             }
-            // Fills are answered in the order they were asked for.
-            let Some(at) = drawn.iter().position(|frame| !frame.filled) else {
-                return;
-            };
-            match result {
-                Ok(()) => drawn[at].filled = true,
-                Err(error) => {
-                    // Its own answer is this one.
-                    *discarded += dropped(drawn, at) - 1;
-                    failed = Some(error);
-                }
+            outcome = outcome.and(self.take_up(client));
+            // Made here, there is no one to wake the loop for it.
+            if !self.make_next() {
+                break;
             }
-        });
-        if let Some(error) = failed {
-            self.ring.invalidate(&self.mode, None);
-            return Err(error.into());
         }
+        outcome?;
         self.send(client)
+    }
+
+    /// Take in what a job came to.
+    fn take(&mut self, done: Done) -> Result<(), Refused> {
+        match done {
+            Done::Settled => Ok(()),
+            Done::Filled(filled) => self.filled(filled).map_err(Refused::Device),
+            Done::Made(outcome) => {
+                let Some(Next::Making(mode)) = self.next.take() else {
+                    return Ok(());
+                };
+                match outcome {
+                    Ok(ready) => self.next = Some(Next::Made(mode, ready)),
+                    Err(refused) if self.wants() == Some(mode) => {
+                        self.keep();
+                        return Err(refused);
+                    }
+                    // Another was asked for since, which may yet be had.
+                    Err(_) => {}
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Take in what the oldest fill not yet answered came to: fills are answered
+    /// in the order they were asked for.
+    fn filled(&mut self, filled: Result<(), Error>) -> Result<(), Error> {
+        if self.discarded > 0 {
+            self.discarded -= 1;
+            return Ok(());
+        }
+        let Some(at) = self.drawn.iter().position(|frame| !frame.filled) else {
+            return Ok(());
+        };
+        if filled.is_ok() {
+            self.drawn[at].filled = true;
+        } else {
+            // Its own answer is this one.
+            self.discarded += dropped(&mut self.drawn, at) - 1;
+            self.ring.invalidate(&self.mode, None);
+        }
+        filled
+    }
+
+    /// The geometry whose frames the window lacks, if it is to have any.
+    fn wants(&self) -> Option<DisplayMode> {
+        let has = self.target.is_some() && self.mode == self.asked;
+        (!self.released && !has).then_some(self.asked)
+    }
+
+    /// Ask for no more than the window has.
+    fn keep(&mut self) {
+        self.asked = self.mode;
+        self.released = self.target.is_none();
+    }
+
+    /// Have the worker make the frames the window lacks, one geometry at a time,
+    /// answering whether they are made already, there being no worker.
+    fn make_next(&mut self) -> bool {
+        let Some(mode) = self.wants().filter(|_| self.next.is_none()) else {
+            return false;
+        };
+        self.next = Some(Next::Making(mode));
+        self.hand(Job::Make(mode))
+    }
+
+    /// Have the window take up the frames made for it. Made for a size it was
+    /// asked to have before the last, they are nearer that than what it has, and
+    /// shown until the last's come, so a window dragged from size to size is seen
+    /// to follow; one with no frames, or asked back to the size it has, waits for
+    /// its own.
+    fn take_up<T: WindowTransport>(&mut self, client: &mut WindowClient<T>) -> Result<(), Refused> {
+        let Some(Next::Made(mode, Made { target, grant })) =
+            self.next.take_if(|next| matches!(next, Next::Made(..)))
+        else {
+            return Ok(());
+        };
+        let wanted = self.wants();
+        if wanted.is_none() || self.target.is_none() && wanted != Some(mode) {
+            self.hand(Job::Discard(Some(target)));
+            return Ok(());
+        }
+        let interim = wanted != Some(mode);
+        match client.reframe(self.window, (grant, FRAME_COUNT), &mode, interim) {
+            Ok(()) => {}
+            // The session has yet to take the last; its answer wakes the loop.
+            Err(Errno::WouldBlock) => {
+                self.next = Some(Next::Made(mode, Made { target, grant }));
+                return Ok(());
+            }
+            Err(errno) => {
+                self.hand(Job::Discard(Some(target)));
+                self.keep();
+                return Err(errno.into());
+            }
+        }
+        let gone = self.target.replace(target);
+        self.hand(Job::TakeUp(gone));
+        self.forget_frames();
+        self.mode = mode;
+        self.fresh = true;
+        self.ring.reset(&mode, None);
+        Ok(())
+    }
+
+    /// Hand the worker `job`, which it has room for: this side alone fills its
+    /// queue, to no more than [`WORKER_JOBS`]. Whether it is done already, there
+    /// being no worker.
+    fn hand(&self, job: Job) -> bool {
+        debug_assert!(self.worker.room(), "more jobs than a swapchain has");
+        let handed = self.worker.submit_as(job, Admit::BoundElseOwn);
+        handed.unwrap_or(false)
     }
 
     /// Present the oldest frame drawn, where it is filled and its turn has come,
@@ -525,19 +768,16 @@ impl<B: Attachable + 'static> Swapchain<B> {
         true
     }
 
-    /// Let the frames go, the session having released its side: what was drawn
-    /// and not yet presented is dropped, nothing is awaited, and the window is
-    /// drawn again once [`Self::reattach`] makes them anew.
-    ///
-    /// # Errors
-    ///
-    /// The worker's refusal of the job for want of room, which leaves the
-    /// frames held.
-    pub fn release(&mut self) -> Result<(), Refused> {
-        self.adopt(None)?;
-        self.forget_frames();
+    /// Let the frames go, and the image they are drawn from, the session having
+    /// released its side: what was drawn and not yet presented is dropped,
+    /// nothing is awaited, and the window is drawn again once
+    /// [`Self::reattach`] has them made anew.
+    pub fn release(&mut self) {
         self.released = true;
-        Ok(())
+        if let Some(gone) = self.target.take() {
+            self.hand(Job::LetGo(Some(gone)));
+        }
+        self.forget_frames();
     }
 
     /// Await nothing of the frames there were: what was drawn goes to nobody.
@@ -547,60 +787,34 @@ impl<B: Attachable + 'static> Swapchain<B> {
         self.settled = true;
     }
 
-    /// Make the window's frames anew at its size and re-map the window onto
-    /// them, after [`Self::release`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::resize`].
-    pub fn reattach<T: WindowTransport<Region = B>>(
-        &mut self,
-        client: &mut WindowClient<T>,
-        (device, context): (&Device, &Context),
-    ) -> Result<(), Refused> {
-        let size = (self.mode.width_px, self.mode.height_px);
-        self.resize(client, (device, context), size)
+    /// Have the window drawn again after [`Self::release`]: its frames are made
+    /// anew at the size last asked for, and [`Self::service`] has it take them up.
+    /// Nothing where it has its frames still.
+    pub fn reattach(&mut self) {
+        self.released = false;
+        self.make_next();
     }
 
-    /// Make the image, staging buffer and frames again at `size`, and re-map
-    /// the window onto the frames. What was drawn at the last geometry and not
-    /// yet presented is dropped, and the frames lack everything.
+    /// Have the window drawn at `size`. It keeps the frames it has, and is drawn
+    /// in them still, until those are made and [`Self::service`] has it take them
+    /// up: then what was drawn in the last and not yet presented is dropped, and
+    /// the image handed out is a new one.
     ///
     /// # Errors
     ///
-    /// [`Errno::WouldBlock`] while the worker holds as many jobs as it has
-    /// room for, the device's refusal of the new image, staging memory or
-    /// attachment, and the window channel's of the region or the re-map; the
-    /// window keeps the geometry it had.
-    pub fn resize<T: WindowTransport<Region = B>>(
-        &mut self,
-        client: &mut WindowClient<T>,
-        (device, context): (&Device, &Context),
-        size: (u32, u32),
-    ) -> Result<(), Refused> {
-        let mode = frames_mode(size, self.mode.format)?;
-        // Once the re-map is posted the window has the new geometry, so the
-        // worker must have room to take its frames.
-        if !self.worker.room() {
-            return Err(Errno::WouldBlock.into());
-        }
-        let (frames, target, staging, grant) = geometry(client, (device, context), &mode)?;
-        client.resize(self.window, grant, FRAME_COUNT, &mode, None)?;
-        self.adopt(Some((frames, staging)))?;
-        self.forget_frames();
-        self.released = false;
-        self.mode = mode;
-        self.target = target;
-        self.ring.reset(&mode, None);
+    /// [`Errno::OutOfRange`] for a size no frame has.
+    pub fn resize(&mut self, size: (u32, u32)) -> Result<(), Refused> {
+        self.asked = frames_mode(size, self.mode.format)?;
+        self.make_next();
         Ok(())
     }
+}
 
-    /// Hand the worker the frames and staging memory to fill from.
-    fn adopt(&self, adopted: Option<(Attachment<B>, Allocation)>) -> Result<(), Refused> {
-        self.worker
-            .submit(Job::Adopt(adopted))
-            .map(|_| ())
-            .map_err(|_| Refused::Window(Errno::WouldBlock))
+impl<R: RegionSource<Region: Attachable>> Drop for Swapchain<R> {
+    fn drop(&mut self) {
+        // It holds the frames, mapped into the device and charged to its
+        // context, for as long as it is there to fill them.
+        self.worker.stop();
     }
 }
 
@@ -614,24 +828,27 @@ fn dropped(drawn: &mut ArrayVec<Drawn, UNDER_WAY>, from: usize) -> usize {
 }
 
 /// The fill of rows `rows` of frame `index` of a window shaped as `mode`: the
-/// rows copied from `target`'s image into frame `staging`'s room of its staging
-/// buffer on `queue`, a queue of `context`, run at most `deadline`, and the job
-/// that reads them into the frame once the copy lands.
-fn fill_job<B: Attachable>(
+/// rows copied from `target`'s image into that frame, or, where its copies land
+/// in no frame, into the room of the `staging`th under way, on `queue`, a queue
+/// of `context`, run at most `deadline`; and the job that has the frame hold
+/// them once the copy lands.
+fn fill_job(
     (target, mode, deadline): (&Target, &DisplayMode, Duration64),
     ((index, (top, bottom)), staging): ((usize, (u32, u32)), usize),
     (context, queue): (&Context, &Queue),
-) -> Result<Job<B>, Refused> {
+) -> Result<Job, Refused> {
+    let landing = &target.landing;
     let stride = mode.stride_bytes;
     let frame = region_bytes(mode, 1).ok_or(Errno::OutOfRange)?;
     let above = u64::from(top) * u64::from(stride);
-    let staged = staging as u64 * frame as u64 + above;
+    let room = if landing.in_place { index } else { staging };
+    let landed = room as u64 * frame as u64 + above;
     let mut commands = context.command_buffer();
     commands.copy_image_to_buffer(
         &target.image,
-        &target.staging,
+        &landing.buffer,
         &[BufferImageCopy {
-            buffer_offset: staged,
+            buffer_offset: landed,
             bytes_per_row: stride,
             rows_per_image: bottom - top,
             image: ImageSubresource {
@@ -666,7 +883,7 @@ fn fill_job<B: Attachable>(
     Ok(Job::Fill {
         fence,
         deadline,
-        staged,
+        landed,
         at,
         len,
     })
@@ -674,14 +891,14 @@ fn fill_job<B: Attachable>(
 
 /// Start `worker` on a thread of its own, its answers waking `waits`.
 #[cfg(freestanding)]
-fn start_filling<B: Attachable + 'static>(worker: &Arc<Filling<B>>, waits: Waits<'_>) {
+fn start_filling<R: RegionSource<Region: Attachable>>(worker: &Arc<Filling<R>>, waits: Waits<'_>) {
     crate::app::start_worker(waits.name, worker, waits.set, waits.token, "frame fill");
 }
 
 /// A host has no wake pipe, so its worker stops at once and each fill is made
 /// where it is asked.
 #[cfg(not(freestanding))]
-fn start_filling<B: Attachable + 'static>(worker: &Arc<Filling<B>>, _: Waits<'_>) {
+fn start_filling<R: RegionSource<Region: Attachable>>(worker: &Arc<Filling<R>>, _: Waits<'_>) {
     let _ = Worker::start(worker);
 }
 
@@ -714,28 +931,70 @@ fn image_format(format: DisplayFormat) -> Result<Format, Error> {
     }
 }
 
-/// The frames of `mode`, granted to the session and attached to `device`;
-/// the image and staging buffer they are drawn from; the staging memory; and
-/// the frames' grant.
-fn geometry<B: Attachable, T: WindowTransport<Region = B>>(
-    client: &mut WindowClient<T>,
-    (device, context): (&Device, &Context),
-    mode: &DisplayMode,
-) -> Result<(Attachment<B>, Target, Allocation, u64), Refused> {
-    let len = region_bytes(mode, FRAME_COUNT).ok_or(Errno::OutOfRange)?;
-    let (region, grant) = client.grant_region(len)?;
-    let frames = device.attach(region)?;
-    let (target, staging) = target(device, context, mode)?;
-    Ok((frames, target, staging, grant))
+impl<R: RegionSource<Region: Attachable>> Maker<R> {
+    /// The frames of a window shaped as `mode`, granted to the session and reached
+    /// by the device, and what they are drawn from.
+    fn make(&mut self, mode: &DisplayMode) -> Result<(Frames<R::Region>, Made), Refused> {
+        let len = region_bytes(mode, FRAME_COUNT).ok_or(Errno::OutOfRange)?;
+        let (region, grant) = self.regions.grant_region(len)?;
+        let (image, memory) = picture(&self.device, &self.context, mode)?;
+        let (frames, buffer) = reached(&self.device, &self.context, (region, mode))?;
+        let landing = Landing {
+            buffer,
+            in_place: frames.mapped(),
+        };
+        let target = Target {
+            image,
+            _memory: memory,
+            landing,
+        };
+        Ok((frames, Made { target, grant }))
+    }
 }
 
-/// The image a window shaped as `mode` is drawn in, and a host-visible staging
-/// buffer of as many frames as are under way at once, with its memory.
-fn target(
+/// `region`, a window's frames shaped as `mode`, as `device` reaches them and
+/// the buffer copies into them land in: the frames themselves, where `context`
+/// maps them, and otherwise staging memory of as many frames as are under way at
+/// once.
+fn reached<B: Attachable>(
+    device: &Device,
+    context: &Context,
+    (region, mode): (B, &DisplayMode),
+) -> Result<(Frames<B>, Buffer), Error> {
+    let landing = |memory: &Allocation| {
+        let desc = BufferDesc {
+            offset: 0,
+            size: memory.size(),
+            usage: BufferUsage::TRANSFER_DST,
+        };
+        context.create_buffer(memory, &desc)
+    };
+    // Frames it does not take, for whatever reason, are filled as those of a
+    // device that takes none are.
+    let region = match context.map_client(region) {
+        Ok(frames) => {
+            let buffer = landing(frames.allocation())?;
+            return Ok((Frames::Mapped(frames), buffer));
+        }
+        Err((_, region)) => region,
+    };
+    let frames = device.attach(region)?;
+    let frame = u64::from(mode.stride_bytes) * u64::from(mode.height_px);
+    let near = device.info().host_memory();
+    let staging = context.allocate(&AllocationDesc {
+        size: frame * UNDER_WAY as u64,
+        memory_type: near.ok_or(Error::NoSuchMemoryType)?,
+    })?;
+    let buffer = landing(&staging)?;
+    Ok((Frames::Staged { frames, staging }, buffer))
+}
+
+/// The image a window shaped as `mode` is drawn in, and its memory.
+fn picture(
     device: &Device,
     context: &Context,
     mode: &DisplayMode,
-) -> Result<(Target, Allocation), Error> {
+) -> Result<(Image, Allocation), Error> {
     let format = image_format(mode.format)?;
     let mut usage = ImageUsage::COLOR_ATTACHMENT
         .with(ImageUsage::TRANSFER_SRC)
@@ -768,40 +1027,7 @@ fn target(
         memory_type: required.memory_types.trailing_zeros(),
     })?;
     let image = context.create_image(&memory, 0, &desc)?;
-    let frame = u64::from(mode.stride_bytes) * u64::from(mode.height_px);
-    let size = frame * UNDER_WAY as u64;
-    let near = host_visible(device).ok_or(Error::NoSuchMemoryType)?;
-    let staging_memory = context.allocate(&AllocationDesc {
-        size,
-        memory_type: near,
-    })?;
-    let staging = context.create_buffer(
-        &staging_memory,
-        &BufferDesc {
-            offset: 0,
-            size,
-            usage: BufferUsage::TRANSFER_DST,
-        },
-    )?;
-    Ok((
-        Target {
-            image,
-            _memory: memory,
-            staging,
-        },
-        staging_memory,
-    ))
-}
-
-/// The first of `device`'s memory types the CPU reaches coherently.
-fn host_visible(device: &Device) -> Option<u32> {
-    let wanted = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::HOST_COHERENT);
-    let at = device
-        .info()
-        .memory_types
-        .iter()
-        .position(|kind| kind.properties.contains(wanted))?;
-    u32::try_from(at).ok()
+    Ok((image, memory))
 }
 
 /// The rows `region` spans, top inclusive and bottom exclusive, or `None` for

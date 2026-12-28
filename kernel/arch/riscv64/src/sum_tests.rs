@@ -62,7 +62,7 @@ type Listed = (&'static str, &'static str, Puts);
 /// Every write in an S-mode source that puts anything in `sstatus`. One this
 /// does not list fails the check, so a new one is judged against `SUM` here
 /// before it lands.
-fn listed() -> [Listed; 8] {
+fn listed() -> [Listed; 9] {
     [
         (
             "arch/context.s",
@@ -72,6 +72,12 @@ fn listed() -> [Listed; 8] {
         (
             "arch/trap.rs",
             "\"csrs sstatus, {}\", in(reg) SSTATUS_SIE",
+            Puts::Bits(SSTATUS_SIE),
+        ),
+        // Masked to `SIE` by the line before it.
+        (
+            "arch/trap.rs",
+            "\"csrs sstatus, {state}\",",
             Puts::Bits(SSTATUS_SIE),
         ),
         (
@@ -170,6 +176,33 @@ fn arming_the_trap_vector_clears_sum() {
         arm < clear && clear < end,
         "arming the vector leaves `SUM` as the firmware left it"
     );
+}
+
+/// Arming a hart refuses U-mode the instruction that drops a cached line
+/// unwritten, whatever reset left it: the write traps on a hart with no such
+/// register, so the vector it goes on from is in place before it, and the
+/// hart's own after.
+#[test]
+fn arming_the_trap_vector_refuses_the_cache_block_instructions() {
+    let body = |start: &str| {
+        let start = only(TRAP_RS, start);
+        let end = start + TRAP_RS[start..].find("\n}\n").expect("the function ends");
+        &TRAP_RS[start..end]
+    };
+    let arm = body("pub unsafe fn install_trap_vector() {");
+    assert_eq!(arm.matches("refuse_cache_block_instructions()").count(), 1);
+    let refuse = body("unsafe fn refuse_cache_block_instructions() {");
+    let at = |line: &str| only(refuse, line);
+    let steps = [
+        "\"csrrc {state}, sstatus, {sie}\",",
+        "\"csrw stvec, {resume}\",",
+        "\"csrw 0x10a, zero\",",
+        "\"2:\",",
+        "\"csrw stvec, {vector}\",",
+        "\"and {state}, {state}, {sie}\",",
+        "\"csrs sstatus, {state}\",",
+    ];
+    assert!(steps.map(at).is_sorted(), "{refuse}");
 }
 
 /// Every S-mode source's writes to `sstatus` are the listed ones, and none of

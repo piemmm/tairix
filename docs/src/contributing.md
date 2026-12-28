@@ -104,9 +104,9 @@ overran, and single tests took up to ten minutes interpreted, a shard holding
 one spending four fifths of its job budget there (`plans/OPEN-DEFECTS.md`
 D1154).
 
-The cost that remains is the aliasing model, not the code: a zero-on-free clear
-is a volatile write per byte, and the same `dma` test costs 716 s under Stacked
-Borrows, 208 s under Tree Borrows and 44 s with the model off. Stacked Borrows
+The cost that remains is the aliasing model, not the code: a `dma` test clearing
+its blocks a byte at a time cost 716 s under Stacked Borrows, 208 s under Tree
+Borrows and 44 s with the model off. Stacked Borrows
 stands — it is the stricter of the two, and the one intrusive pointer code is
 likeliest to violate — so where the interpreted extent is a sample rather than
 the assertion it is scaled under `cfg(miri)`. Where the extent is the assertion
@@ -114,13 +114,13 @@ and the `unsafe` it reaches is reached elsewhere, the test is excluded by name
 instead — a capacity, a whole one-mebibyte transfer, a poll budget spun out, a
 batch of samples, a login's derivation, an AMD-Vi device table rewritten for
 interrupt remapping — and so is a test that reaches no `unsafe` at all, such as
-a port's scan of its own assembly sources. A fixture built a byte at a time,
-free natively but minutes interpreted, is built in bulk instead. The heaviest were `kernel/mem`'s two
-`dma` capacity tests, one streaming thirteen 32-page device regions through a
-full-gigabyte window (four hours interpreted) and one carving a page past the
-largest 32 MiB buddy block (some twenty times that), then `lib/abi`'s
+a port's scan of its own assembly sources. The heaviest are `lib/abi`'s
 single-byte sweep of the 2.8 KiB machine report and the aarch64 port's
-redistributor that never wakes, half an hour each through safe code. The
+redistributor that never wakes, half an hour each through safe code. What is
+done a byte at a time, free natively but minutes interpreted, is done in bulk
+instead, a fixture's building and a clear alike: `kernel/mem`'s test streaming
+thirteen 32-page device regions through a full-gigabyte window took four hours
+while each was cleared so, and takes 22 s cleared whole. The
 registry names every exclusion and carries its reason, and the stage checks
 each against the test binary's own listing: an exclusion that names no listed
 test — the old name of a test renamed since, which would otherwise run

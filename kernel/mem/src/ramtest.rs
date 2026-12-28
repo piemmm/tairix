@@ -18,10 +18,8 @@
 //! other live datum sit in [`RegionKind::Reserved`] regions the boot map
 //! already carves out, and are never touched. The sampled words the test
 //! writes are restored to zero, but the test does **not** scrub whole
-//! regions: the allocator's consumers zero their own frames before use (the
-//! page-table frame source hands back zero-initialised frames, anonymous and
-//! DMA memory is zeroed on map, the user stack is zeroed on spawn), so a
-//! clean frame is each consumer's own guarantee, not this test's.
+//! regions: the allocator knows nothing of what a frame holds until someone
+//! gives it back cleared, so a clean frame is never this test's to provide.
 //!
 //! # Defeating the cache
 //!
@@ -197,8 +195,8 @@ fn address_pass<W: WordWindow>(w: &W, base: PhysAddr) -> Result<(), RamFault> {
         check(w, base, off, address_marker(off))?;
     }
     // Restore the handful of cells this pass wrote back to zero (no flush
-    // needed — nothing reads them again, and the allocator's consumers zero
-    // their own frames), so the pass leaves no marker behind in RAM.
+    // needed: nothing reads them again before the allocator has the frames, and
+    // it takes RAM to hold anything until it is first cleared).
     for &off in offsets {
         w.write(off, 0);
     }
@@ -243,15 +241,14 @@ const SAMPLE_BATCH: usize = 64;
 /// proven to hold both a `1` and a `0`, so a bit stuck at either polarity
 /// mismatches on one of the two reads — full stuck-at coverage *of the
 /// sampled cell*. The cell is then set back to zero (a plain store, no
-/// flush: nothing reads it again here, and the allocator's consumers zero
-/// their own frames), so the pass leaves no pattern behind.
+/// flush: nothing reads it again here, and the allocator takes RAM to hold
+/// anything until it is first cleared).
 ///
 /// Only the sampled words are ever written, read, or flushed, so the pass
 /// costs `O(words / stride)` accesses rather than `O(words)` — the
 /// difference between a couple of seconds and many minutes on a large
-/// machine. The unsampled words are left untouched; the allocator's
-/// consumers zero their own frames before use, so this pass owes them no
-/// whole-region scrub.
+/// machine. The unsampled words are left untouched: a frame is cleared before
+/// a program is first shown it, so this pass owes them no whole-region scrub.
 fn device_pass<W: WordWindow>(w: &W, base: PhysAddr) -> Result<(), RamFault> {
     let n = w.words();
     let mut batch = [0; SAMPLE_BATCH];
@@ -282,7 +279,7 @@ fn prove_cells<W: WordWindow>(w: &W, base: PhysAddr, cells: &[usize]) -> Result<
         }
     }
     // Leave the sampled cells zeroed; no flush — nothing reads them again in
-    // this test and each consumer zeroes its own frames before use.
+    // this test, and a frame is cleared before a program is first shown it.
     for &i in cells {
         w.write(i, 0);
     }
@@ -1289,23 +1286,25 @@ mod tests {
         assert_eq!(last, len as u64);
         assert_eq!(steps, 1, "a sub-step region reports progress once");
 
-        // Every cell the passes wrote is restored to zero, and the simulator
-        // starts zeroed, so no test pattern is left behind — checked
-        // byte-wise so the test needs no aligned-pointer cast of its own.
-        let ptr = sim
-            .translate(PhysAddr::new(base), len)
-            .expect("mapped")
-            .as_ptr();
-        for i in 0..len {
-            // SAFETY: `[base, base+len)` is the simulator's own allocation and
-            // `i` is in range; the read observes the zeroed byte.
-            let v = unsafe { ptr.add(i).read() };
-            assert_eq!(v, 0);
-        }
+        assert_no_pattern_left(&sim, base, len);
+    }
+
+    /// Every cell the passes wrote over `sim`'s `[base, base + len)` is
+    /// restored to zero and the rest left as it was, so none holds a test
+    /// pattern — checked byte-wise, so it needs no aligned-pointer cast.
+    fn assert_no_pattern_left(sim: &SimPhysMap, base: u64, len: usize) {
+        let ptr = sim.translate(PhysAddr::new(base), len).expect("mapped");
+        // SAFETY: `[base, base + len)` is the simulator's own allocation, which
+        // nothing else reads or writes now.
+        let held = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+        assert!(held
+            .iter()
+            .all(|&byte| byte == 0 || byte == SimPhysMap::STALE));
+        assert!(held.contains(&0), "the passes wrote something");
     }
 
     #[test]
-    fn test_owned_window_tests_a_mapped_window_and_leaves_it_zeroed() {
+    fn test_owned_window_tests_a_mapped_window_and_leaves_no_pattern() {
         let base = 0x40_0000u64;
         let len = PAGE_SIZE;
         let sim = SimPhysMap::new(PhysAddr::new(base), len);
@@ -1314,16 +1313,7 @@ mod tests {
             Ok(true),
             "healthy owned window passes"
         );
-        // The passes restore every cell they wrote to zero.
-        let ptr = sim
-            .translate(PhysAddr::new(base), len)
-            .expect("mapped")
-            .as_ptr();
-        for i in 0..len {
-            // SAFETY: `[base, base+len)` is the simulator's own allocation and
-            // `i` is in range.
-            assert_eq!(unsafe { ptr.add(i).read() }, 0);
-        }
+        assert_no_pattern_left(&sim, base, len);
     }
 
     #[test]

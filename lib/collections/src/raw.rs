@@ -391,7 +391,21 @@ impl<T> RawTable<T> {
             .items
             .checked_add(additional)
             .ok_or(TryReserveError::CapacityOverflow)?;
-        self.rebuild(buckets_for(wanted)?, hash)
+        self.rebuild(self.buckets_rebuilt_for(wanted)?, hash)
+    }
+
+    /// The slots to rebuild with for `wanted` entries: the fewest that admit
+    /// them, or twice this table's where clearing its tombstones would free
+    /// less than a quarter of its limit. At its own size it would be full again
+    /// within a few insertions, so a holder removing and inserting there would
+    /// have every entry moved each time.
+    fn buckets_rebuilt_for(&self, wanted: usize) -> Result<usize, TryReserveError> {
+        let limit = limit_of(self.buckets);
+        if limit.saturating_sub(wanted) >= limit / 4 {
+            buckets_for(wanted)
+        } else {
+            buckets_for(wanted.max(limit + 1))
+        }
     }
 
     /// Move every entry into a fresh allocation of `buckets` slots, dropping

@@ -20,7 +20,7 @@ A `Device` is described by a `DeviceInfo`:
 | Part | What it says |
 |---|---|
 | `heaps` | pools of memory, each with its size and whether it is the device's own |
-| `memory_types` | the kinds of memory an allocation is made in, each over one heap, with its `MemoryProperties`: device-local, host-visible, host-coherent, host-cached |
+| `memory_types` | the kinds of memory an allocation is made in, each over one heap, with its `MemoryProperties`: device-local, host-visible, host-coherent, host-cached, or a client's own, which is nothing else and is mapped, never allocated |
 | `queue_families` | sets of queues running one kind of work — `QueueCapabilities::TRANSFER`, `COMPUTE`, `GRAPHICS`, and `DEPTH_STENCIL` for transfers an engine that draws makes of depth and stencil, whether or not the device states its draws — how many queues of each a context has, at most `MAX_QUEUES_PER_FAMILY`, and the least its image copies move (`Granularity`): single texels for any family but a copy engine — one running transfers alone — whose copies move blocks of a power of two along each axis or whole levels |
 | `limits` | the bounds it puts on what is asked of it: the largest allocation, the alignments a buffer and a binding's offset take and the granularity a binding's size takes, image sizes and layers, the bits of a texel and of a level a filter's weights are taken to, bind sets, push-constant bytes, binding ranges and texel-buffer elements, workgroup sizes, counts and memory, per-invocation memory, its subgroup size, the longest a submission may run, a render pipeline's vertex attributes, buffers, offsets, strides and stage components, its colour targets, viewports, point sizes and line widths, the records an indirect draw reads, and the largest index a draw's buffer names a vertex by, one less than the most vertices a draw of no indices makes |
 | `capabilities` | the shader capabilities of `lib/spirv`'s allow-list it runs |
@@ -141,6 +141,7 @@ past the heap the device's own memory comes from, with `Error::HeapFull`.
 The CPU reaches host-visible memory through `Allocation::write` and
 `Allocation::read`, at any byte; memory the CPU cannot reach refuses both
 (`Error::NotHostVisible`), as does a range past its end (`Error::OutOfRange`).
+`DeviceInfo::host_memory` is the first memory type it reaches coherently.
 
 Memory of the caller's own is copied into and out of with one copy once it is
 attached: `Device::attach` takes anything `Attachable` — a `SharedRegion`, or
@@ -151,7 +152,24 @@ the memory as it lies; one another process serves maps the shared region the
 memory is (`gpu-v1`'s `Attach`) and its driver makes the copy, so memory only
 this process reaches is refused there (`Error::Unsupported`). An attachment of
 another device is `Error::Foreign`, and dropping one lets the device's mapping
-go. A window's frames are attached this way by the swapchain.
+go.
+
+A device stating a memory type of its clients' own (`DeviceInfo::client_memory`)
+needs no copy at all: `Context::map_client` makes a shared region of the
+caller's own memory of the context (`ClientMemory`), which the device reads and
+writes where every process mapping it does. It is charged to the context, and
+counted by the heap, as an allocation of its size, and a buffer over it only
+transfers (`BufferUsage::CLIENT`, else `Error::Usage`). Such a device may go
+past the CPU's caches, so what it wrote is read once the work that wrote it has
+completed and those bytes are settled: `ClientMemory::settle`, or `read`, which
+settles what it copies out. What a process wrote there is settled likewise
+before work reads it. Whole cache lines are, as a process that wrote in them
+left them, so no process writes in one the device writes. It is no other
+context's to import (`Error::Usage`). Where the device cannot have the memory —
+it states no such type, or does not reach the region's frames
+(`Error::Unsupported`) — the caller is handed it back, and copies as it would on
+any device. Only a device its driver serves is lent one; the software device and
+Venus state none.
 
 A `Buffer` is a span of one allocation, at an offset that is a multiple of the
 device's `buffer_alignment`, made for the `BufferUsage` it states:
@@ -549,14 +567,17 @@ past what its submission reserved (`Loss::OutOfMemory`).
 
 A renderer shows what it draws through a window, like any application: the
 swapchain (`tairix_window::swapchain`, `plans/GPU.md` GP6.3) is a window whose
-frames a device draws. It owns the image the renderer draws — the window's
-size, `Bgra8Unorm` or `Rgba8Unorm` after the frames' encoding, a colour
-attachment, sampled, a transfer source and destination, and storage where the
-format takes it — a host-visible staging buffer with a frame's room for each of
-two, and the window's frame region, attached to the device. Its objects are made
-in the renderer's context and charged to its limit.
+frames a device draws. It owns the image the renderer draws — the window's size,
+`Bgra8Unorm` or `Rgba8Unorm` after the frames' encoding, a colour attachment,
+sampled, a transfer source and destination, and storage where the format takes
+it — and the window's frame region, which the device writes where it lies if it
+can (`Context::map_client`, `Swapchain::writes_in_place`); otherwise a
+host-visible staging buffer with a frame's room for each of two, and the region
+attached to the device. Its objects are made in the renderer's context and
+charged to its limit.
 
-- `acquire` hands the image out when a frame may be drawn now, and again as
+- `acquire` hands the image out (`Canvas`) when a frame may be drawn now,
+  saying whether it holds nothing drawn yet, and again as
   soon as that frame's copy is queued, the next being drawn after it on the same
   queue: so a device has the next to draw while the last is copied, filled and
   shown. `PresentMode::Fifo` keeps two under way so — one on its way to the
@@ -571,29 +592,38 @@ in the renderer's context and charged to its limit.
   client sends it with its next drain — so its frame is not filled again behind
   it.
 - `present` copies the rows the frame lacks — the damage, and what changed
-  while other frames were shown — from the image into the staging buffer, on
-  the renderer's queue after the work queued before it, within the device's
-  longest job time.
-- The application's worker (`tairix_rt::work::Worker`), which owns the
-  attached frames, waits on that copy and reads the rows straight into the
-  frame; `service`, on any turn of the loop, presents it, told whether the
-  loop's wait reported the worker's wake, whose nudge it takes then and only
-  then, the wake's read blocking on an empty pipe. No wait on the device runs
-  on the loop, and a machine that grants no worker makes each fill where it is
-  asked: `present` then presents the frame itself and answers that it did,
-  nothing being left to wake the loop.
+  while other frames were shown — from the image into the frame itself or the
+  staging buffer, on the renderer's queue after the work queued before it,
+  within the device's longest job time.
+- The application's worker (`tairix_rt::work::Worker`), which owns the frames,
+  waits on that copy and settles the rows, or reads them from the staging buffer
+  straight into the frame; `service`, on any turn of the loop, presents it, told
+  whether the loop's wait reported the worker's wake, whose nudge it takes then
+  and only then, the wake's read blocking on an empty pipe. No wait on the
+  device runs on the loop, and a machine that grants no worker makes each fill
+  where it is asked: `present` then presents the frame itself and answers that
+  it did, nothing being left to wake the loop.
 - A fill that fails takes the frame drawn behind it with it and leaves every
   frame to be drawn whole, the next into the frame it was filling, since the
-  session may still read another; `release` lets the frames go when the session
-  released its side, awaiting nothing more of any, `reattach` and `resize` make
-  them anew — refused before the session is told while the worker holds as many
-  jobs as it has room for — and a fill of frames since replaced is presented by
+  session may still read another. A fill of frames since replaced is presented by
   nobody.
+- `resize` has the worker make the image, frames and any staging buffer of the
+  new size beside the old, and the window keeps the old until they are made, when
+  `service` tells the session and the next `acquire` hands out the new image. One
+  size is made at a time, so a drag is followed by those that can be made and
+  ends at the last: a size outrun meanwhile is shown as it is made, said to be
+  `interim`, and never moves the window (`docs/src/desktop/wm.md`). A size the
+  device refuses leaves the window as it was. `release` lets the frames and the
+  image go when the session released its side, awaiting nothing more of any, and
+  `reattach` has them made again at the size last asked for. All of it is the
+  worker's, each part a call to the device's driver or the kernel, so none keeps
+  the loop waiting; the worker goes with the swapchain.
 - `idle` says every present made has been finished: none is being filled,
   waits to go, or awaits its fate.
 
-A frame of a served device reaches its window with one copy, the driver's, and
-the session's decode is the one copy out of the window
+A frame reaches its window with the device's own copy and no CPU's where the
+device writes the frames in place, and with one more, the driver's, where it
+does not; the session's decode is the one copy out of the window
 (`docs/src/desktop/session.md`) — made straight into the buffer the display
 scans where the window is promoted (`docs/src/desktop/wm.md`). `gpucheck
 --present` shows a stated scene full screen through a swapchain and checks
@@ -965,31 +995,35 @@ fill of the whole heap runs far past a deadline.
 ## Tests
 
 `testing::compute::SoftwareGpu` (feature `test-support`) runs an admitted
-module's compute entry point on the software device over buffers of words,
-each bound at its place, and answers each buffer's words: what the pinned
-set's conformance cases and a hardware backend's tests hold a device to.
+module's compute entry point on the software device over buffers of words, each
+bound at its place, and answers each buffer's words: what the pinned set's
+conformance cases and a hardware backend's tests hold a device to.
 `SoftwareGpu::run_given` runs one over images, samplers and texel buffers too
 (`testing::compute::Given`), each image's texels given and answered level by
-level, layer by layer, row by row (`texel_byte`), so a backend laying images
-out its own way is held to the same texels. `testing::compute::dispatch`
-submits the same dispatch on any device and answers its fence, so a backend
-whose test steps its own engine collects the words once it has, and `Layouts`
-makes one entry point's module and layouts for a test building its own
-pipelines and sets. `testing::software` makes the software device of a machine
-of the memory a test names, a second family stated beside its own where given,
-and `testing::software_limited` one stating the test's limits in place of its
-own, so a client is held to bounds smaller than the software device's.
+level, layer by layer, row by row (`texel_byte`), so a backend laying images out
+its own way is held to the same texels. `testing::compute::dispatch` submits the
+same dispatch on any device and answers its fence, so a backend whose test steps
+its own engine collects the words once it has, and `Layouts` makes one entry
+point's module and layouts for a test building its own pipelines and sets.
+`testing::software` makes the software device of a machine of the memory a test
+names, a second family stated beside its own where given, and
+`testing::software_limited` one stating the test's limits in place of its own,
+so a client is held to bounds smaller than the software device's.
 `testing::draw` does the same for drawing: a `Scene` is passes over targets of
 their own described whole, each `SceneDraw` its stages, what they and its
 vertices are read from and its pipeline's and its own state, drawn on the
-software device (`SoftwareGpu::draw`) or any other (`Scene::draw`) and
-answered as the texels of every target a buffer holds and the words of every
-descriptor (`Pictures`). `testing::texel` is the software device's texel
-codec, for a model of a device whose tile buffer moves texels to and from
-memory. `Device::expire` (the same feature) answers every job past its
-deadline at a moment the test names as overran, as the runtime serving a
-device does, so a hardware backend's tests drive the watchdog with no channel
-served.
+software device (`SoftwareGpu::draw`) or any other (`Scene::draw`) and answered
+as the texels of every target a buffer holds and the words of every descriptor
+(`Pictures`). `testing::texel` is the software device's texel codec, for a model
+of a device whose tile buffer moves texels to and from memory. `Device::expire`
+(the same feature) answers every job past its deadline at a moment the test
+names as overran, as the runtime serving a device does, so a hardware backend's
+tests drive the watchdog with no channel served. `testing::Loopback` serves a
+device in this process to clients that are other processes to it, a hardware
+backend's own among them (`Loopback::over`): each region a client grants is kept
+twice, as memory and as its processes' caches hold it (`testing::Cached`), so a
+device that maps its clients' memory is held to what they read once it is
+settled and to nothing sooner.
 
 - The model's tests drive engines of any depth through dispatch and
   completion: out-of-order completions holding a timeline until every earlier
@@ -1225,6 +1259,13 @@ served.
   of contexts, regions outside the channel's bounds refused, clients served
   at once seeing only their own work, and every command but a pass fitting
   the smallest region.
+- The client memory tests serve a device that copies past its clients' caches
+  (`Loopback::mapping_clients`) to a client that maps a region of its own: what
+  either wrote is what the other reads once that much is settled, and no more
+  is; a line a process wrote in is settled as that process left it; memory the
+  device cannot map is handed back, keeping none of its context's room however
+  often it is asked for; and what is mapped only transfers, and is charged and
+  let go as an allocation is.
 - The loop tests run the serve loop over a scripted kernel that hands out its
   ready sources in turn: a client's exit and the runtime's wake each have
   their turn between one queued call and the next, and a call whose caller

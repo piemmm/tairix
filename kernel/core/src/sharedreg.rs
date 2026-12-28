@@ -6,9 +6,9 @@
 //! regions: the kernel-allocated unforgeable region id, the backing block
 //! set (each block's physical base and buddy order — one block for a small
 //! region, several mapped into one contiguous window for a large one), the
-//! reference count across the owner and
-//! every grantee mapping, and the per-task list of live mappings used to
-//! release the right region on `shm_unmap` and to reclaim a task's mappings
+//! reference count across the owner, every grantee mapping and every device
+//! it is mapped into, and the per-task lists of both used to release the
+//! right region on `shm_unmap` or `dma_region_unmap` and to reclaim a task's
 //! on exit or driver-unload teardown.
 //!
 //! The *mechanism* (allocate + zero + map + free frames) lives behind the
@@ -24,34 +24,38 @@
 //! and the exit / driver-unload reclaim paths reach it from different call
 //! sites and neither owns the other. Every operation fails closed.
 
-use alloc::vec::Vec;
+use core::ops::{Bound, Range};
 use core::ptr::NonNull;
 
 use tairix_abi::driver::DmaAccess;
-use tairix_abi::Errno;
-use tairix_collections::{HashMap, SmallVec};
-use tairix_hash::BuildSipHash13;
+use tairix_abi::{DmaCoherence, Errno};
+use tairix_collections::{OrderedMap, OrderedSet, SharedSlice, SmallVec};
 use tairix_kernel_mem::{
-    AllocError, DmaCustodian, DmaError, Frame, FrameBlock, PhysAddr, SharedMemory, PAGE_SIZE,
+    AllocError, DmaCustodian, DmaError, DmaTranslator, Frame, FrameBlock, PhysAddr, Retire,
+    SharedMemory, PAGE_SIZE,
 };
 use tairix_kernel_sec::ProcessId;
 use tairix_sync::SpinLock;
 
 use crate::devres::{DmaBacking, SharedChunk, SharedMemFacility};
+use crate::preempt::yield_if_owed;
 
 /// One live shared-memory region.
 struct Region {
     /// The region's backing blocks, each physically contiguous: one for an
     /// untranslated DMA region, as many as the allocator drew for any other.
     /// Handed to the facility to map (into one contiguous window) and to
-    /// free.
-    chunks: Vec<SharedChunk>,
+    /// free. Shared, so one of many blocks is read outside the lock.
+    chunks: SharedSlice<SharedChunk>,
     /// Region size in whole pages (the sum of the chunks' pages).
     pages: u64,
-    /// Live mappings of the region (owner map + every grantee map) and its
-    /// kernel hold. The region's frames are freed when this reaches zero.
+    /// Live mappings of the region (owner map + every grantee map), the
+    /// devices it is mapped into and its kernel hold. The region's frames are
+    /// freed when this reaches zero.
     refs: usize,
-    /// Set for a region a DMA master may reach.
+    /// How the CPUs map it.
+    memory: SharedMemory,
+    /// Set for a region carved for a DMA master, while something maps it.
     dma: Option<DmaRegion>,
     /// Its node left the tree: it takes no new mapping or hold, so nothing
     /// outside the removed device's session ever reaches it.
@@ -59,13 +63,42 @@ struct Region {
     /// A kernel consumer holds it. One may at a time, so no two of the
     /// kernel's copies race over its bytes.
     kernel_held: bool,
+    /// A device that snoops no cache was given it. What such a device wrote
+    /// stays to be settled once it is gone, so this outlasts its mapping.
+    bypassed: bool,
 }
 
 impl Region {
-    fn memory(&self) -> SharedMemory {
-        self.dma.as_ref().map_or(SharedMemory::Cacheable, |dma| {
-            SharedMemory::dma(dma.custodian.coherence())
-        })
+    /// Whether a CPU's caches may hold other than what a device that snoops
+    /// none wrote or reads.
+    fn wants_sync(&self) -> bool {
+        self.bypassed && self.memory != SharedMemory::DmaCoherent
+    }
+
+    /// Count one more reference to this region, `id`.
+    fn reference<'f>(&mut self, facility: &'f dyn SharedMemFacility, id: u64) -> Reference<'f> {
+        self.refs += 1;
+        Reference { facility, id }
+    }
+}
+
+/// One counted reference to a region, given back as it is dropped.
+struct Reference<'f> {
+    facility: &'f dyn SharedMemFacility,
+    id: u64,
+}
+
+impl Reference<'_> {
+    /// Leave the reference counted: something the registry files holds it, or
+    /// the region's frames are never to be reused.
+    fn keep(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for Reference<'_> {
+    fn drop(&mut self) {
+        release_ref(self.facility, self.id);
     }
 }
 
@@ -92,15 +125,8 @@ impl DmaRegion {
     /// return to the allocator: its translation confirms the unmap, or, with
     /// none, its creator unmapped it and so vouched for the device.
     fn released(&self) -> bool {
-        match self.custodian.translation() {
-            Some(translation) => translation
-                .unmap(
-                    self.custodian.node,
-                    self.custodian.generation,
-                    self.custodian.context,
-                    self.device_addr,
-                )
-                .is_ok(),
+        match self.custodian.translator() {
+            Some(translator) => translator.unmap(self.device_addr).is_ok(),
             None => !self.orphaned,
         }
     }
@@ -109,12 +135,62 @@ impl DmaRegion {
     /// lost them, else to its node's quarantine.
     fn release(&self, facility: &dyn SharedMemFacility, chunks: &[SharedChunk]) {
         if self.released() {
-            facility.free_region(chunks, SharedMemory::dma(self.custodian.coherence()));
+            facility.free_region(chunks, Some(&self.custodian));
             self.custodian.custody().unreserve(self.custodian.node);
         } else {
             facility.surrender_region(chunks, &self.custodian);
         }
     }
+}
+
+/// Where a process mapped a region into its device.
+///
+/// A unit gives an address out again as soon as its device has lost it, so a
+/// mapping has a number of its own: whoever found one never takes the next
+/// mapping there for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DevicePlace {
+    context: u32,
+    device_addr: u64,
+    serial: u64,
+}
+
+impl DevicePlace {
+    /// Where the device reaches the region's first byte.
+    #[must_use]
+    pub const fn device_addr(self) -> u64 {
+        self.device_addr
+    }
+}
+
+/// A device's reach to a region, beside every mapping the region has. It holds
+/// a reference, as a mapping does, given back once the translation confirms the
+/// device lost it.
+struct Reach {
+    custodian: DmaCustodian,
+    /// A call is taking it away and waits on the unit.
+    leaving: bool,
+}
+
+impl Reach {
+    /// Give back what a mapping of region `id` held once it is filed no more:
+    /// the reference where the device `lost` the region, and its frames stay
+    /// out of reuse for good where it may not have.
+    fn give_back(self, facility: &dyn SharedMemFacility, id: u64, lost: bool) {
+        self.custodian.custody().unreserve(self.custodian.node);
+        if lost {
+            release_ref(facility, id);
+        }
+    }
+}
+
+/// Take what `custodian`'s device reaches at `device_addr` back from it,
+/// answering whether its unit confirms the device lost it.
+fn take_back(custodian: &DmaCustodian, device_addr: u64) -> bool {
+    // Only a translated device is ever mapped a region.
+    custodian
+        .translator()
+        .is_some_and(|translator| translator.unmap(device_addr).is_ok())
 }
 
 /// `chunks` as the blocks a translation maps, end to end: each chunk's pages
@@ -148,62 +224,186 @@ pub(crate) fn dma_blocks(chunks: &[SharedChunk]) -> Result<SmallVec<FrameBlock, 
     Ok(blocks)
 }
 
-/// The registry state: the next id to mint, the live regions, and each
-/// task's live `(base_va, region_id)` mappings.
+/// Where a process has a region: in its own memory, or its device's.
+trait Place: Copy + Ord {
+    /// The place none comes before.
+    const FIRST: Self;
+}
+
+impl Place for u64 {
+    const FIRST: Self = 0;
+}
+
+impl Place for DevicePlace {
+    const FIRST: Self = Self {
+        context: 0,
+        device_addr: 0,
+        serial: 0,
+    };
+}
+
+/// What each process has regions at, by where and by region: a driver holds as
+/// many as its clients ask of it, so neither is found by a walk past the rest.
+struct Held<P, V> {
+    at: OrderedMap<(ProcessId, P), (u64, V)>,
+    of: OrderedSet<(ProcessId, u64, P)>,
+}
+
+impl<P: Place, V> Held<P, V> {
+    const fn new() -> Self {
+        Self {
+            at: OrderedMap::new(),
+            of: OrderedSet::new(),
+        }
+    }
+
+    /// File that `process` has `region` at `place`, which is free, or refuse it
+    /// for want of memory with nothing filed.
+    fn file(&mut self, process: ProcessId, region: u64, place: P, how: V) -> Result<(), Errno> {
+        self.of
+            .try_insert((process, region, place))
+            .map_err(|_| Errno::OutOfMemory)?;
+        if self.at.try_insert((process, place), (region, how)).is_err() {
+            self.of.remove(&(process, region, place));
+            return Err(Errno::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    /// The region `process` has at `place`.
+    fn region_at(&self, process: ProcessId, place: P) -> Option<u64> {
+        self.at.get(&(process, place)).map(|&(region, _)| region)
+    }
+
+    fn take(&mut self, process: ProcessId, place: P) -> Option<(u64, V)> {
+        let (region, how) = self.at.remove(&(process, place))?;
+        self.of.remove(&(process, region, place));
+        Some((region, how))
+    }
+
+    /// The first place `process` has a region at.
+    fn first(&self, process: ProcessId) -> Option<P> {
+        let (&(of, place), _) = self.at.range((process, P::FIRST)..).next()?;
+        (of == process).then_some(place)
+    }
+
+    /// The first place past `after` that `process` has `region` at.
+    fn next_of(&self, process: ProcessId, region: u64, after: Option<P>) -> Option<P> {
+        let from = after.map_or(Bound::Included((process, region, P::FIRST)), |after| {
+            Bound::Excluded((process, region, after))
+        });
+        let &(of, at, place) = self.of.range((from, Bound::Unbounded)).next()?;
+        ((of, at) == (process, region)).then_some(place)
+    }
+}
+
+impl Held<DevicePlace, Reach> {
+    fn reach_mut(&mut self, process: ProcessId, place: DevicePlace) -> Option<&mut Reach> {
+        self.at.get_mut(&(process, place)).map(|(_, reach)| reach)
+    }
+
+    /// The latest mapping `process` made at `device_addr` in context `context`
+    /// of its device, if any is there still.
+    fn latest(&self, process: ProcessId, context: u32, device_addr: u64) -> Option<DevicePlace> {
+        let place = |serial| DevicePlace {
+            context,
+            device_addr,
+            serial,
+        };
+        let there = (process, place(0))..=(process, place(u64::MAX));
+        self.at.range(there).next_back().map(|(&(_, at), _)| at)
+    }
+}
+
+/// The registry state: the next id to mint, the live regions, the region each
+/// task maps at each base, and what each driver mapped into its device.
 ///
-/// The kernel assigns both keys, but which regions and processes stay live is
-/// shaped by what an unprivileged user creates and keeps, so both maps hash
-/// under the per-boot key. Both grow fallibly, so a full kernel heap refuses a
-/// syscall rather than aborting it.
+/// Which regions and mappings stay live is up to unprivileged users, and one
+/// lock guards them all: so each is ordered, which costs the same however they
+/// fall, and growing one rebuilds nothing. Each grows fallibly, so a full
+/// kernel heap refuses a syscall rather than aborting it.
 struct State {
     next_id: u64,
-    regions: HashMap<u64, Region, BuildSipHash13>,
-    mappings: HashMap<u64, Vec<(u64, u64)>, BuildSipHash13>,
+    next_serial: u64,
+    regions: OrderedMap<u64, Region>,
+    mappings: Held<u64, ()>,
+    devices: Held<DevicePlace, Reach>,
+    /// Those of `devices` a call took back and the unit has yet to confirm
+    /// gone, for [`retry_unconfirmed`].
+    unconfirmed: OrderedSet<(ProcessId, DevicePlace)>,
 }
 
 impl State {
-    /// Under the published key; a boot that never got one hashes unkeyed, the
-    /// same fallback the futex table takes.
-    fn keyed() -> Self {
-        let hasher = BuildSipHash13::keyed().unwrap_or(BuildSipHash13::UNKEYED);
+    const fn new() -> Self {
         Self {
             next_id: 1,
-            regions: HashMap::with_hasher(hasher),
-            mappings: HashMap::with_hasher(hasher),
+            next_serial: 0,
+            regions: OrderedMap::new(),
+            mappings: Held::new(),
+            devices: Held::new(),
+            unconfirmed: OrderedSet::new(),
         }
     }
 
-    /// Note that `process` maps region `id` at `base_va`.
-    fn add_mapping(&mut self, process: u64, base_va: u64, id: u64) -> Result<(), Errno> {
-        if let Some(list) = self.mappings.get_mut(&process) {
-            list.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
-            list.push((base_va, id));
-            return Ok(());
-        }
-        let mut list = Vec::new();
-        list.try_reserve_exact(1).map_err(|_| Errno::OutOfMemory)?;
-        list.push((base_va, id));
-        self.mappings
-            .try_insert(process, list)
-            .map_err(|_| Errno::OutOfMemory)?;
-        Ok(())
+    /// File that `process`'s device reaches region `id` at `device_addr`.
+    fn file_reach(
+        &mut self,
+        process: ProcessId,
+        id: u64,
+        custodian: DmaCustodian,
+        device_addr: u64,
+    ) -> Result<DevicePlace, Errno> {
+        let place = DevicePlace {
+            context: custodian.context,
+            device_addr,
+            serial: self.next_serial,
+        };
+        let reach = Reach {
+            custodian,
+            leaving: false,
+        };
+        self.devices.file(process, id, place, reach)?;
+        self.next_serial = self.next_serial.wrapping_add(1);
+        Ok(place)
     }
-}
 
-/// A copy of `chunks`, refused rather than aborting when the heap is full.
-fn copy_chunks(chunks: &[SharedChunk]) -> Result<Vec<SharedChunk>, Errno> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(chunks.len())
-        .map_err(|_| Errno::OutOfMemory)?;
-    copy.extend_from_slice(chunks);
-    Ok(copy)
+    /// Leave region `id`, which nothing maps any more, to the translated device
+    /// it was carved for as a region mapped into it, answering its driver and
+    /// where: `None` for any other region, one whose driver has ended, and where
+    /// there is no room to file it.
+    fn leave_to_device(&mut self, id: u64) -> Option<(ProcessId, DevicePlace)> {
+        let carve = self.regions.get(&id)?.dma;
+        let DmaRegion {
+            custodian,
+            creator,
+            device_addr,
+            ..
+        } = carve.filter(|dma| dma.custodian.translation().is_some() && !dma.orphaned)?;
+        let place = self.file_reach(creator, id, custodian, device_addr).ok()?;
+        let region = self.regions.get_mut(&id)?;
+        region.refs = 1;
+        region.retired = true;
+        region.dma = None;
+        Some((creator, place))
+    }
+
+    /// Note that the unit could not confirm `process`'s device lost what it
+    /// maps at `place`. One there is no room to note waits for `process`'s end.
+    fn note_unconfirmed(&mut self, process: ProcessId, place: DevicePlace) {
+        let _ = self.unconfirmed.try_insert((process, place));
+    }
+
+    /// Take `process`'s mapping at `place` of its device off the books.
+    fn take_reach(&mut self, process: ProcessId, place: DevicePlace) -> Option<(u64, Reach)> {
+        self.unconfirmed.remove(&(process, place));
+        self.devices.take(process, place)
+    }
 }
 
 /// The global shared-region registry. Pure data behind a [`SpinLock`]; the
 /// `mechanism` (the [`SharedMemFacility`]) is passed in by the caller, never
-/// held here. Built by the first region's creation, which a user asks for and
-/// so comes after the hash key is published.
-static REGIONS: SpinLock<Option<State>> = SpinLock::new(None);
+/// held here.
+static REGIONS: SpinLock<State> = SpinLock::new(State::new());
 
 /// Byte length of a `pages`-page region, saturating rather than truncating on
 /// a 32-bit target (the value is advisory for the facility's `unmap_region`,
@@ -218,6 +418,9 @@ fn region_len_bytes(pages: u64) -> usize {
 /// the owner's own live address space through `facility`. Returns the base
 /// user virtual address and the kernel-minted region id.
 ///
+/// A mapping undone leaves `retire`'s view as [`unmap`]'s does: a sibling
+/// thread's re-freeze may have put it there since it was made.
+///
 /// # Errors
 ///
 /// The facility error (frame exhaustion, oversize, no virtual slot). A
@@ -228,29 +431,27 @@ pub fn create(
     facility: &dyn SharedMemFacility,
     owner: ProcessId,
     pages: u64,
+    retire: &mut dyn Retire,
 ) -> Result<(u64, u64), Errno> {
     facility.window_room(pages)?;
     let chunks = facility.alloc_region(pages)?;
     let base_va = match facility.map_region(&chunks, SharedMemory::Cacheable) {
         Ok(va) => va,
         Err(err) => {
-            facility.free_region(&chunks, SharedMemory::Cacheable);
+            facility.free_region(&chunks, None);
             return Err(err);
         }
     };
-    match record(owner, base_va, chunks, pages, None) {
-        Ok(id) => Ok((base_va, id)),
-        Err(chunks) => {
-            // A page that may still map the frames keeps them out of reuse.
-            if facility
-                .unmap_region(base_va, region_len_bytes(pages))
-                .is_ok()
-            {
-                facility.free_region(&chunks, SharedMemory::Cacheable);
-            }
-            Err(Errno::OutOfMemory)
+    let id = record(owner, base_va, &chunks, pages, None).inspect_err(|_| {
+        // A page that may still map the frames keeps them out of reuse.
+        if facility
+            .unmap_region(base_va, region_len_bytes(pages), retire)
+            .is_ok()
+        {
+            facility.free_region(&chunks, None);
         }
-    }
+    })?;
+    Ok((base_va, id))
 }
 
 /// A DMA region [`create_dma`] carved and mapped.
@@ -279,7 +480,8 @@ pub struct DmaRegionCreated {
 /// `owner`'s own unmap is its word that the device is done with the region;
 /// should `owner` end still mapping it, the frames pass to the quarantine when
 /// the last mapping goes, because the device may still be mastering them.
-/// Translated, the last mapping takes the device's reach away first.
+/// Translated, the last mapping takes the device's reach away first. A mapping
+/// undone leaves `retire`'s view, as [`create`]'s does.
 ///
 /// # Errors
 ///
@@ -300,6 +502,7 @@ pub fn create_dma(
     pages: u64,
     addr_limit: u64,
     access: DmaAccess,
+    retire: &mut dyn Retire,
 ) -> Result<DmaRegionCreated, Errno> {
     if custodian.translation().is_none() && !access.writes() {
         return Err(Errno::NotSupported);
@@ -320,38 +523,30 @@ pub fn create_dma(
         None => DmaBacking::Contiguous { limit: addr_limit },
     };
     let chunks = facility
-        .alloc_dma_region(pages, backing)
+        .alloc_dma_region(pages, backing, custodian.coherence())
         .inspect_err(|_| unreserve())?;
     let pages = chunks.iter().map(|chunk| chunk.pages).sum();
-    let device_addr = match custodian.translation() {
+    let device_addr = match custodian.translator() {
         None => {
             // The device would be told one run spans frames that do not: a
             // facility breaking its contiguous backing fails closed.
             let [chunk] = *chunks.as_slice() else {
-                facility.free_region(&chunks, memory);
+                facility.free_region(&chunks, Some(&custodian));
                 unreserve();
                 return Err(Errno::BadAddress);
             };
             chunk.phys_base
         }
-        Some(translation) => {
-            let mapped = dma_blocks(&chunks).and_then(|blocks| {
-                translation.map(
-                    custodian.node,
-                    custodian.generation,
-                    custodian.context,
-                    &blocks,
-                    addr_limit,
-                    access,
-                )
-            });
+        Some(translator) => {
+            let mapped =
+                dma_blocks(&chunks).and_then(|blocks| translator.map(&blocks, addr_limit, access));
             match mapped {
                 Ok(iova) => iova,
                 Err(err) => {
                     if err == DmaError::Unconfirmed {
                         facility.surrender_region(&chunks, &custodian);
                     } else {
-                        facility.free_region(&chunks, memory);
+                        facility.free_region(&chunks, Some(&custodian));
                         unreserve();
                     }
                     return Err(crate::live_producer::dma_errno(err));
@@ -372,22 +567,18 @@ pub fn create_dma(
             return Err(err);
         }
     };
-    let id = match record(owner, base_va, chunks, pages, Some(dma)) {
-        Ok(id) => id,
-        Err(chunks) => {
-            // A page that may still map the frames keeps them out of reuse;
-            // the device reaching them then reaches nothing anyone else holds.
-            if facility
-                .unmap_region(base_va, region_len_bytes(pages))
-                .is_ok()
-            {
-                dma.release(facility, &chunks);
-            } else {
-                dma.custodian.custody().unreserve(dma.custodian.node);
-            }
-            return Err(Errno::OutOfMemory);
+    let id = record(owner, base_va, &chunks, pages, Some(dma)).inspect_err(|_| {
+        // A page that may still map the frames keeps them out of reuse; the
+        // device reaching them then reaches nothing anyone else holds.
+        if facility
+            .unmap_region(base_va, region_len_bytes(pages), retire)
+            .is_ok()
+        {
+            dma.release(facility, &chunks);
+        } else {
+            dma.custodian.custody().unreserve(dma.custodian.node);
         }
-    };
+    })?;
     Ok(DmaRegionCreated {
         base_va,
         id,
@@ -397,39 +588,34 @@ pub fn create_dma(
 }
 
 /// Record a freshly mapped region owned by `owner`, returning its new id, or
-/// handing `chunks` back untouched for the caller to free when the registry
-/// cannot grow.
+/// refuse it with nothing recorded where the heap has no room for it.
 fn record(
     owner: ProcessId,
     base_va: u64,
-    chunks: Vec<SharedChunk>,
+    chunks: &[SharedChunk],
     pages: u64,
     dma: Option<DmaRegion>,
-) -> Result<u64, Vec<SharedChunk>> {
-    let mut guard = REGIONS.lock();
-    let state = guard.get_or_insert_with(State::keyed);
+) -> Result<u64, Errno> {
+    let chunks = SharedSlice::try_from_slice(chunks).map_err(|_| Errno::OutOfMemory)?;
+    let mut state = REGIONS.lock();
     let id = state.next_id;
-    // The entry goes in holding no chunks, so a refused insert drops nothing
-    // the caller must still free.
-    let entry = Region {
-        chunks: Vec::new(),
+    state.mappings.file(owner, id, base_va, ())?;
+    let region = Region {
+        chunks,
         pages,
         refs: 1,
+        memory: dma.as_ref().map_or(SharedMemory::Cacheable, |dma| {
+            SharedMemory::dma(dma.custodian.coherence())
+        }),
         dma,
         retired: false,
         kernel_held: false,
+        bypassed: false,
     };
-    if state.regions.try_insert(id, entry).is_err() {
-        return Err(chunks);
+    if state.regions.try_insert(id, region).is_err() {
+        state.mappings.take(owner, base_va);
+        return Err(Errno::OutOfMemory);
     }
-    if state.add_mapping(owner.0, base_va, id).is_err() {
-        state.regions.remove(&id);
-        return Err(chunks);
-    }
-    let Some(region) = state.regions.get_mut(&id) else {
-        return Err(chunks);
-    };
-    region.chunks = chunks;
     state.next_id = state.next_id.wrapping_add(1);
     Ok(id)
 }
@@ -441,7 +627,8 @@ fn record(
 ///
 /// `most` bounds what the caller will map: a region spanning more pages than
 /// `most` bytes do is refused before anything is mapped, so whoever made it
-/// cannot have the caller map more than it asked for.
+/// cannot have the caller map more than it asked for. A mapping undone leaves
+/// `retire`'s view, as [`create`]'s does.
 ///
 /// # Errors
 ///
@@ -454,47 +641,310 @@ pub fn map(
     process: ProcessId,
     id: u64,
     most: usize,
+    retire: &mut dyn Retire,
 ) -> Result<(u64, usize), Errno> {
     // The mapping's reference is taken before its entries exist, so a
     // concurrent last unmap cannot free the frames under it.
-    let (chunks, pages, memory) = {
-        let mut guard = REGIONS.lock();
-        let region = guard
-            .as_mut()
-            .and_then(|state| state.regions.get_mut(&id))
-            .ok_or(Errno::NotFound)?;
+    let (reference, chunks, pages, memory) = {
+        let mut state = REGIONS.lock();
+        let region = state.regions.get_mut(&id).ok_or(Errno::NotFound)?;
         if region.retired {
             return Err(Errno::PermissionDenied);
         }
         if region.pages > crate::aspace::pages_spanning(most as u64) {
             return Err(Errno::LengthOutOfRange);
         }
-        let chunks = copy_chunks(&region.chunks)?;
-        region.refs += 1;
-        (chunks, region.pages, region.memory())
+        (
+            region.reference(facility, id),
+            region.chunks.clone(),
+            region.pages,
+            region.memory,
+        )
     };
     let len = region_len_bytes(pages);
-    let base_va = match facility.map_region(&chunks, memory) {
-        Ok(va) => va,
+    let base_va = facility.map_region(&chunks, memory)?;
+    let filed = REGIONS.lock().mappings.file(process, id, base_va, ());
+    // A page that may still map the frames keeps the region alive.
+    if filed.is_ok() || facility.unmap_region(base_va, len, retire).is_err() {
+        reference.keep();
+    }
+    filed.map(|()| (base_va, len))
+}
+
+/// Map region `id`, of `pages` pages, into `custodian`'s domain beside every
+/// mapping it has, for the device `process` drives to use as `access` says at
+/// one address ending at most at `limit` (`0` for the domain's reach):
+/// answering where, the region's bytes following contiguously, until
+/// [`unmap_device`] or `process`'s end takes it away.
+///
+/// The CPUs' mappings stay as they are. A device that snoops no cache is
+/// mapped cacheable memory only once the caches hold none of it, so it never
+/// reads what the frames held before they were the region's; what either side
+/// writes from then on the other sees once [`sync`] has settled it.
+///
+/// # Errors
+///
+/// [`Errno::NotSupported`] for a device no unit translates, which nothing
+/// would take the region back from, or one that snoops no cache where the
+/// machine cannot clean them; the custody's refusal, as [`create_dma`]'s;
+/// [`Errno::NotFound`] if the region was torn down, [`Errno::PermissionDenied`]
+/// if it is [`retire`]d, [`Errno::LengthOutOfRange`] if it is not `pages`
+/// pages, and [`Errno::Busy`] while the kernel holds it, through the caches a
+/// device snooping none bypasses; the facility's refusal to clean it, or the
+/// translation's to map it. A refusal maps nothing, but where the unit could
+/// not confirm the device lost what it began: the region's frames then never
+/// return to the allocator.
+pub fn map_device(
+    facility: &dyn SharedMemFacility,
+    process: ProcessId,
+    region: (u64, u64),
+    custodian: DmaCustodian,
+    terms: (u64, DmaAccess),
+) -> Result<DevicePlace, Errno> {
+    let translator = custodian.translator().ok_or(Errno::NotSupported)?;
+    custodian
+        .custody()
+        .reserve(custodian.node)
+        .map_err(crate::live_producer::dma_errno)?;
+    give_to_device(facility, process, region, (&custodian, &translator), terms)
+        .inspect_err(|_| custodian.custody().unreserve(custodian.node))
+}
+
+/// The part of [`map_device`] its node's custody is reserved for.
+fn give_to_device(
+    facility: &dyn SharedMemFacility,
+    process: ProcessId,
+    (id, pages): (u64, u64),
+    (custodian, translator): (&DmaCustodian, &DmaTranslator),
+    (limit, access): (u64, DmaAccess),
+) -> Result<DevicePlace, Errno> {
+    let (reference, chunks, cached) = reference_whole(facility, id, pages)?;
+    if custodian.coherence() == DmaCoherence::Unsnooped {
+        // Before the device can read a byte the caches hold and memory does
+        // not.
+        if cached {
+            clean(facility, &chunks)?;
+        }
+        note_bypassed(id)?;
+    }
+    let mapped = dma_blocks(&chunks).and_then(|blocks| translator.map(&blocks, limit, access));
+    let device_addr = match mapped {
+        Ok(device_addr) => device_addr,
         Err(err) => {
-            release_ref(facility, id);
-            return Err(err);
+            // Frames it may reach never return to the allocator.
+            if err == DmaError::Unconfirmed {
+                reference.keep();
+            }
+            return Err(crate::live_producer::dma_errno(err));
         }
     };
-    let recorded = REGIONS
+    let filed = REGIONS
         .lock()
-        .as_mut()
-        .map_or(Err(Errno::NotFound), |state| {
-            state.add_mapping(process.0, base_va, id)
-        });
-    if let Err(err) = recorded {
-        // A page that may still map the frames keeps the region alive.
-        if facility.unmap_region(base_va, len).is_ok() {
-            release_ref(facility, id);
-        }
-        return Err(err);
+        .file_reach(process, id, *custodian, device_addr);
+    if filed.is_ok() || !take_back(custodian, device_addr) {
+        reference.keep();
     }
-    Ok((base_va, len))
+    filed
+}
+
+/// Take a reference on region `id`, of `pages` pages, answering it with the
+/// region's chunks and whether the CPUs cache them, as [`map_device`] refuses
+/// it.
+fn reference_whole(
+    facility: &dyn SharedMemFacility,
+    id: u64,
+    pages: u64,
+) -> Result<(Reference<'_>, SharedSlice<SharedChunk>, bool), Errno> {
+    let mut state = REGIONS.lock();
+    let region = state.regions.get_mut(&id).ok_or(Errno::NotFound)?;
+    if region.retired {
+        return Err(Errno::PermissionDenied);
+    }
+    if region.pages != pages {
+        return Err(Errno::LengthOutOfRange);
+    }
+    Ok((
+        region.reference(facility, id),
+        region.chunks.clone(),
+        region.memory != SharedMemory::DmaCoherent,
+    ))
+}
+
+/// Note that a device that snoops no cache is about to be given region `id`,
+/// which no kernel consumer may then hold.
+fn note_bypassed(id: u64) -> Result<(), Errno> {
+    let mut state = REGIONS.lock();
+    let region = state.regions.get_mut(&id).ok_or(Errno::NotFound)?;
+    if region.kernel_held {
+        return Err(Errno::Busy);
+    }
+    region.bypassed = true;
+    Ok(())
+}
+
+/// Take the region [`map_device`] mapped at `place` of `process`'s device away
+/// from it. The mapping stays filed until the unit confirms that, so whoever
+/// looks for it in between finds the device may reach the region still.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`] where it maps none there, [`Errno::Busy`] while another
+/// call takes it away, and the errno of [`DmaError::Unconfirmed`] where the
+/// device may reach it still: it stays mapped, its frames out of reuse, until a
+/// later call, [`retry_unconfirmed`] or `process`'s end confirms it gone.
+pub fn unmap_device(
+    facility: &dyn SharedMemFacility,
+    process: ProcessId,
+    place: DevicePlace,
+) -> Result<(), Errno> {
+    let custodian = {
+        let mut state = REGIONS.lock();
+        let reach = state
+            .devices
+            .reach_mut(process, place)
+            .ok_or(Errno::NotFound)?;
+        if core::mem::replace(&mut reach.leaving, true) {
+            return Err(Errno::Busy);
+        }
+        reach.custodian
+    };
+    if !take_back(&custodian, place.device_addr) {
+        let mut state = REGIONS.lock();
+        if let Some(reach) = state.devices.reach_mut(process, place) {
+            reach.leaving = false;
+            state.note_unconfirmed(process, place);
+        }
+        return Err(crate::live_producer::dma_errno(DmaError::Unconfirmed));
+    }
+    // `process`'s end may have taken the mapping out meanwhile, and given back
+    // what it held.
+    let taken = REGIONS.lock().take_reach(process, place);
+    if let Some((id, reach)) = taken {
+        reach.give_back(facility, id, true);
+    }
+    Ok(())
+}
+
+/// Take back again each region a call took from `process`'s device and its unit
+/// could not confirm it lost: asked once the device was reset, or a context of
+/// it is to end, when it may have. One it still cannot confirm waits for the
+/// next.
+pub fn retry_unconfirmed(facility: &dyn SharedMemFacility, process: ProcessId) {
+    let mut from = Bound::Included((process, DevicePlace::FIRST));
+    loop {
+        let next = {
+            let state = REGIONS.lock();
+            let next = state.unconfirmed.range((from, Bound::Unbounded)).next();
+            next.copied()
+        };
+        let Some((of, place)) = next.filter(|&(of, _)| of == process) else {
+            return;
+        };
+        let _ = unmap_device(facility, of, place);
+        from = Bound::Excluded((of, place));
+    }
+}
+
+/// Where `process` last mapped a region at `device_addr` in context `context`
+/// of its device, if one is there still.
+#[must_use]
+pub fn device_place(process: ProcessId, context: u32, device_addr: u64) -> Option<DevicePlace> {
+    REGIONS.lock().devices.latest(process, context, device_addr)
+}
+
+/// The first place past `after` at which `process`'s device is mapped region
+/// `id`.
+#[must_use]
+pub fn next_device_place(
+    process: ProcessId,
+    id: u64,
+    after: Option<DevicePlace>,
+) -> Option<DevicePlace> {
+    REGIONS.lock().devices.next_of(process, id, after)
+}
+
+/// The most bytes a turn at the caches settles, and the most chunks a [`sync`]
+/// reaches them in: what bounds how long either holds the CPU.
+const SYNC_BYTES: usize = 1 << 20;
+const SYNC_PIECES: usize = 16;
+
+/// Settle the start of the `len` bytes from `offset` of the region `process`
+/// maps at `base` between the CPUs' caches and every device that snoops none,
+/// answering how many: what the CPUs wrote of them is then what such a device
+/// reads, and what one wrote, whether or not it has the region still, is what
+/// they read. All of them are at once where no such device was ever mapped the
+/// region, or no CPU caches it.
+///
+/// A device writing the bytes as they are settled leaves either side any of
+/// both, so a caller settles what a device wrote once it is done. Whole cache
+/// lines are: bytes a CPU wrote in one a device wrote part of go over the
+/// device's.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`] where `process` maps no region at `base`,
+/// [`Errno::LengthOutOfRange`] past the region's end, and the facility's
+/// refusal.
+pub fn sync(
+    facility: &dyn SharedMemFacility,
+    process: ProcessId,
+    base: u64,
+    (offset, len): (u64, u64),
+) -> Result<u64, Errno> {
+    let (_reference, chunks) = {
+        let mut state = REGIONS.lock();
+        let id = state
+            .mappings
+            .region_at(process, base)
+            .ok_or(Errno::NotFound)?;
+        let region = state.regions.get_mut(&id).ok_or(Errno::NotFound)?;
+        let spanned = region.pages.saturating_mul(PAGE_SIZE as u64);
+        if offset.checked_add(len).is_none_or(|end| end > spanned) {
+            return Err(Errno::LengthOutOfRange);
+        }
+        if !region.wants_sync() {
+            return Ok(len);
+        }
+        // Held while they are cleaned, as another thread may unmap it.
+        (region.reference(facility, id), region.chunks.clone())
+    };
+    let bytes = offset..offset + len.min(SYNC_BYTES as u64);
+    let mut settled = 0;
+    for (phys, len) in pieces(&chunks, bytes).take(SYNC_PIECES) {
+        facility.clean_region(phys, len)?;
+        settled += len as u64;
+    }
+    Ok(settled)
+}
+
+/// Write a region's `chunks` back to memory and drop them from every CPU's
+/// caches, giving the CPU up between turns to a task it is owed to: a region is
+/// as long as whoever made it liked.
+fn clean(facility: &dyn SharedMemFacility, chunks: &[SharedChunk]) -> Result<(), Errno> {
+    for (phys, len) in pieces(chunks, 0..u64::MAX) {
+        for done in (0..len).step_by(SYNC_BYTES) {
+            facility.clean_region(phys + done as u64, SYNC_BYTES.min(len - done))?;
+            let _ = yield_if_owed();
+        }
+    }
+    Ok(())
+}
+
+/// Where the `bytes` of a region of `chunks` lie, in order: each piece a
+/// physical address and a length.
+fn pieces(chunks: &[SharedChunk], bytes: Range<u64>) -> impl Iterator<Item = (u64, usize)> + '_ {
+    let first = chunks.partition_point(|chunk| chunk.span().end <= bytes.start);
+    chunks
+        .get(first..)
+        .unwrap_or_default()
+        .iter()
+        .map_while(move |chunk| {
+            let span = chunk.span();
+            let from = bytes.start.max(span.start);
+            let len = bytes.end.min(span.end).checked_sub(from)?;
+            let len = usize::try_from(len).ok().filter(|&len| len != 0)?;
+            Some((chunk.phys_base + (from - span.start), len))
+        })
 }
 
 /// A shared mapping whose page-table entries are gone but whose reference is
@@ -503,8 +953,7 @@ pub fn map(
 /// frames if it was the last.
 #[must_use = "the reference is released when this is dropped"]
 pub struct Unmapped<'f> {
-    facility: &'f dyn SharedMemFacility,
-    id: u64,
+    reference: Reference<'f>,
     len: usize,
 }
 
@@ -523,30 +972,26 @@ impl Unmapped<'_> {
     }
 }
 
-impl Drop for Unmapped<'_> {
-    fn drop(&mut self) {
-        release_ref(self.facility, self.id);
-    }
-}
-
 /// Release `process`'s shared mapping based at `base`, tearing down its
 /// page-table entries in the calling task's own space; the reference goes
 /// when the returned [`Unmapped`] is dropped, and the region's frames are
 /// zeroed and freed at the last one.
 ///
-/// The caller drops the region's pages from the process's address-space
-/// snapshot first, so no copy can reach frames a release has freed.
+/// The region's pages leave `retire`'s view, the process's address-space
+/// snapshot, before this returns, so no copy can reach frames a release has
+/// freed.
 ///
 /// # Errors
 ///
 /// As [`unmap_with`].
-pub fn unmap(
-    facility: &dyn SharedMemFacility,
+pub fn unmap<'f>(
+    facility: &'f dyn SharedMemFacility,
     process: ProcessId,
     base: u64,
-) -> Result<Unmapped<'_>, Errno> {
+    retire: &mut dyn Retire,
+) -> Result<Unmapped<'f>, Errno> {
     unmap_with(facility, process, base, None, |base, len| {
-        facility.unmap_region(base, len)
+        facility.unmap_region(base, len, retire)
     })
 }
 
@@ -572,26 +1017,25 @@ pub fn unmap_with(
     // Find and remove the mapping record and recover its region's length
     // under the lock; the reference is held by the returned guard.
     let (id, len) = {
-        let mut guard = REGIONS.lock();
-        let state = guard.as_mut().ok_or(Errno::NotFound)?;
-        let list = state.mappings.get_mut(&process.0).ok_or(Errno::NotFound)?;
-        let pos = list
-            .iter()
-            .position(|&(b, id)| b == base && region.is_none_or(|region| region == id))
+        let mut state = REGIONS.lock();
+        let id = state
+            .mappings
+            .region_at(process, base)
+            .filter(|&mapped| region.is_none_or(|region| region == mapped))
             .ok_or(Errno::NotFound)?;
-        let (_, id) = list.remove(pos);
-        if list.is_empty() {
-            state.mappings.remove(&process.0);
-        }
+        state.mappings.take(process, base);
         let region = state.regions.get(&id).ok_or(Errno::NotFound)?;
         (id, region_len_bytes(region.pages))
     };
-    let unmapped = Unmapped { facility, id, len };
+    let unmapped = Unmapped {
+        reference: Reference { facility, id },
+        len,
+    };
     match unmap_entries(base, len) {
         Ok(()) => Ok(unmapped),
         Err(Errno::NotFound) => Err(Errno::NotFound),
         Err(err) => {
-            core::mem::forget(unmapped);
+            unmapped.reference.keep();
             Err(err)
         }
     }
@@ -600,25 +1044,14 @@ pub fn unmap_with(
 /// The base at which `process` maps region `id`, if it maps it.
 #[must_use]
 pub fn mapping_of(process: ProcessId, id: u64) -> Option<u64> {
-    REGIONS
-        .lock()
-        .as_ref()?
-        .mappings
-        .get(&process.0)?
-        .iter()
-        .find(|&&(_, mapped)| mapped == id)
-        .map(|&(base, _)| base)
+    REGIONS.lock().mappings.next_of(process, id, None)
 }
 
 /// Retire region `id` once the node it was conferred through has left the
 /// tree: it takes no new mapping, hold, delegation or conferral, while the
 /// mappings already made keep it alive until they go.
 pub fn retire(id: u64) {
-    if let Some(region) = REGIONS
-        .lock()
-        .as_mut()
-        .and_then(|state| state.regions.get_mut(&id))
-    {
+    if let Some(region) = REGIONS.lock().regions.get_mut(&id) {
         region.retired = true;
     }
 }
@@ -628,8 +1061,8 @@ pub fn retire(id: u64) {
 pub fn is_retired(id: u64) -> bool {
     REGIONS
         .lock()
-        .as_ref()
-        .and_then(|state| state.regions.get(&id))
+        .regions
+        .get(&id)
         .is_some_and(|region| region.retired)
 }
 
@@ -637,38 +1070,37 @@ pub fn is_retired(id: u64) -> bool {
 /// region's id is not issued again, so once this answers `false` it always will.
 #[must_use]
 pub fn exists(id: u64) -> bool {
-    REGIONS
-        .lock()
-        .as_ref()
-        .is_some_and(|state| state.regions.contains_key(&id))
+    REGIONS.lock().regions.contains_key(&id)
 }
 
 /// Drop one reference to region `id`, releasing its frames if this was the
-/// last one: to the allocator, or to its node's custody for a DMA region its
-/// device may still reach. The shared release step behind [`Unmapped`],
-/// [`reclaim_process`], and a [`KernelHold`] drop.
+/// last one: to the allocator, or to its node's custody for a DMA region an
+/// untranslated device may still reach. The shared release step behind a
+/// [`Reference`], a [`Reach`] given back, [`reclaim_process`] and a
+/// [`KernelHold`] drop.
 fn release_ref(facility: &dyn SharedMemFacility, id: u64) {
-    let released = {
-        let mut guard = REGIONS.lock();
-        let Some(state) = guard.as_mut() else {
-            return;
-        };
-        let Some(region) = state.regions.get_mut(&id) else {
-            return;
-        };
-        region.refs -= 1;
-        if region.refs == 0 {
-            state.regions.remove(&id)
-        } else {
-            None
-        }
-    };
-    let Some(region) = released else {
+    let mut state = REGIONS.lock();
+    let Some(region) = state.regions.get_mut(&id) else {
         return;
     };
-    match region.dma {
-        None => facility.free_region(&region.chunks, SharedMemory::Cacheable),
-        Some(dma) => dma.release(facility, &region.chunks),
+    region.refs -= 1;
+    if region.refs > 0 {
+        return;
+    }
+    // Filed before its unit is asked, so its driver's end finds it whatever the
+    // unit answers.
+    if let Some((driver, place)) = state.leave_to_device(id) {
+        drop(state);
+        let _ = unmap_device(facility, driver, place);
+        return;
+    }
+    let released = state.regions.remove(&id);
+    drop(state);
+    if let Some(region) = released {
+        match region.dma {
+            None => facility.free_region(&region.chunks, None),
+            Some(dma) => dma.release(facility, &region.chunks),
+        }
     }
 }
 
@@ -808,11 +1240,7 @@ impl Drop for KernelHold {
 /// Let go of the kernel's hold on region `id`, freeing the region if the
 /// hold was its last reference.
 fn release_hold(facility: &dyn SharedMemFacility, id: u64) {
-    if let Some(region) = REGIONS
-        .lock()
-        .as_mut()
-        .and_then(|state| state.regions.get_mut(&id))
-    {
+    if let Some(region) = REGIONS.lock().regions.get_mut(&id) {
         region.kernel_held = false;
     }
     release_ref(facility, id);
@@ -852,34 +1280,31 @@ impl KernelHold {
 ///
 /// [`Errno::NotFound`] if the region was torn down,
 /// [`Errno::PermissionDenied`] if it is [`retire`]d,
-/// [`Errno::NotImplemented`] for a DMA region, which the kernel cannot read
-/// coherently, or when the facility cannot reach every chunk,
+/// [`Errno::NotImplemented`] for a DMA region or one ever mapped into a device
+/// that snoops no cache, which the kernel cannot read coherently, or when the
+/// facility cannot reach every chunk,
 /// [`Errno::Busy`] while another kernel hold on it lives,
 /// [`Errno::OutOfMemory`] when the hold's chunk list cannot be allocated, and
 /// [`Errno::LengthOutOfRange`] for chunks spanning more bytes than an offset
 /// names. A refused hold releases its reference again.
 pub fn kernel_hold(facility: &'static dyn SharedMemFacility, id: u64) -> Result<KernelHold, Errno> {
     let chunks = {
-        let mut guard = REGIONS.lock();
-        let region = guard
-            .as_mut()
-            .and_then(|state| state.regions.get_mut(&id))
-            .ok_or(Errno::NotFound)?;
+        let mut state = REGIONS.lock();
+        let region = state.regions.get_mut(&id).ok_or(Errno::NotFound)?;
         if region.retired {
             return Err(Errno::PermissionDenied);
         }
-        // A hold reads through the cacheable direct map, which a device's
-        // writes to a coherent region bypass.
-        if region.dma.is_some() {
+        // A hold reads through the cacheable direct map, which such a device's
+        // writes went past.
+        if region.dma.is_some() || region.bypassed {
             return Err(Errno::NotImplemented);
         }
         if region.kernel_held {
             return Err(Errno::Busy);
         }
-        let chunks = copy_chunks(&region.chunks)?;
         region.refs += 1;
         region.kernel_held = true;
-        chunks
+        region.chunks.clone()
     };
     match reach(facility, &chunks) {
         Ok((segments, len)) => Ok(KernelHold {
@@ -911,10 +1336,7 @@ fn reach(
     let mut start: usize = 0;
     for chunk in chunks {
         let base = facility.kernel_window(chunk).ok_or(Errno::NotImplemented)?;
-        let len = usize::try_from(chunk.pages)
-            .ok()
-            .and_then(|pages| pages.checked_mul(PAGE_SIZE))
-            .ok_or(Errno::LengthOutOfRange)?;
+        let len = chunk.bytes().ok_or(Errno::LengthOutOfRange)?;
         segments
             .try_push(Segment { base, start, len })
             .map_err(|_| Errno::OutOfMemory)?;
@@ -924,9 +1346,11 @@ fn reach(
 }
 
 /// Reclaim every shared mapping `process` held when it exits or is torn down,
-/// dropping each reference and freeing any region whose last reference this
-/// releases. Does **not** tear down page-table entries (the task's address
-/// space is being destroyed). Idempotent.
+/// and everything it mapped into its device, dropping each reference and
+/// freeing any region whose last reference this releases. Does **not** tear
+/// down page-table entries (the task's address space is being destroyed). Its
+/// device's domains are to have ended first, so each mapping confirms at once.
+/// Idempotent.
 ///
 /// A DMA region `process` carved and still maps is orphaned first, so its
 /// frames reach the quarantine rather than the allocator. Returns the bytes of
@@ -934,79 +1358,84 @@ fn reach(
 /// audit record.
 #[must_use]
 pub fn reclaim_process(facility: &dyn SharedMemFacility, process: ProcessId) -> u64 {
-    let (ids, orphaned) = {
-        let mut guard = REGIONS.lock();
-        let Some(state) = guard.as_mut() else {
-            return 0;
+    loop {
+        let taken = {
+            let mut state = REGIONS.lock();
+            let first = state.devices.first(process);
+            first.and_then(|place| Some((place, state.take_reach(process, place)?)))
         };
-        let Some(list) = state.mappings.remove(&process.0) else {
-            return 0;
+        let Some((place, (id, reach))) = taken else {
+            break;
         };
-        let mut orphaned: u64 = 0;
-        for &(_, id) in &list {
-            let Some(region) = state.regions.get_mut(&id) else {
-                continue;
+        let lost = take_back(&reach.custodian, place.device_addr);
+        reach.give_back(facility, id, lost);
+    }
+    let mut orphaned: u64 = 0;
+    loop {
+        let (id, blocks) = {
+            let mut state = REGIONS.lock();
+            let first = state.mappings.first(process);
+            let Some((id, ())) = first.and_then(|base| state.mappings.take(process, base)) else {
+                break;
             };
-            if let Some(dma) = region
-                .dma
-                .as_mut()
-                .filter(|dma| dma.creator == process && !dma.orphaned)
-            {
-                dma.orphaned = true;
-                let held: u64 = region.chunks.iter().map(SharedChunk::block_pages).sum();
-                orphaned = orphaned.saturating_add(held.saturating_mul(PAGE_SIZE as u64));
-            }
-        }
-        (list, orphaned)
-    };
-    for (_, id) in ids {
+            (id, orphan(&mut state, id, process))
+        };
+        orphaned = orphaned.saturating_add(blocks);
         release_ref(facility, id);
     }
     orphaned
 }
 
-/// Number of live regions. Diagnostic / test observer.
-#[must_use]
-pub fn live_regions() -> usize {
-    REGIONS
-        .lock()
-        .as_ref()
-        .map_or(0, |state| state.regions.len())
+/// Orphan region `id` if it is a DMA region `process` carved and still maps,
+/// answering the bytes of its blocks the first time.
+fn orphan(state: &mut State, id: u64, process: ProcessId) -> u64 {
+    let Some(region) = state.regions.get_mut(&id) else {
+        return 0;
+    };
+    let Some(dma) = region
+        .dma
+        .as_mut()
+        .filter(|dma| dma.creator == process && !dma.orphaned)
+    else {
+        return 0;
+    };
+    dma.orphaned = true;
+    let held: u64 = region.chunks.iter().map(SharedChunk::block_pages).sum();
+    held.saturating_mul(PAGE_SIZE as u64)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use tairix_abi::DmaCoherence;
-
-    #[test]
-    fn the_registry_hashes_under_the_published_key() {
-        crate::test_boot::publish_hash_key();
-        let state = State::keyed();
-        let keyed = BuildSipHash13::keyed().ok();
-        assert_eq!(Some(*state.regions.hasher()), keyed);
-        assert_eq!(Some(*state.mappings.hasher()), keyed);
-    }
 
     extern crate std;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::boxed::Box;
     use std::sync::Mutex;
     use std::vec::Vec;
+    use tairix_kernel_mem::Unpublished;
+
+    /// A process no other test names: every test's mappings lie in one
+    /// registry, and go with whoever made them.
+    fn process() -> ProcessId {
+        ProcessId(crate::test_boot::claim_peer_task())
+    }
 
     /// A deterministic [`SharedMemFacility`] double: it hands out a distinct
     /// physical base per allocation, derives the mapped VA from it, and
     /// records every `unmap` / `free` so a test can assert the refcounted
     /// zero-on-free fires exactly once at the last reference. Per-test (passed
-    /// in), so the global `REGIONS` is the only shared state and tests use
-    /// distinct task ids to stay independent.
+    /// in), so the global `REGIONS` is the only shared state.
     struct FakeFacility {
         next_phys: AtomicU64,
         maps: Mutex<Vec<(u64, u64)>>,
         map_memory: Mutex<Vec<SharedMemory>>,
+        /// How the device of each region carved for one meets the caches.
+        drawn_for: Mutex<Vec<DmaCoherence>>,
         unmaps: Mutex<Vec<(u64, usize)>>,
         frees: Mutex<Vec<(u64, u32, u64)>>,
-        free_memory: Mutex<Vec<SharedMemory>>,
+        /// The node each freed region was carved for, if for a device.
+        freed_for: Mutex<Vec<Option<u32>>>,
         surrendered: Mutex<Vec<(u64, u32, u64)>>,
         fail_dma_alloc: bool,
         fail_map: bool,
@@ -1025,9 +1454,10 @@ mod tests {
                 next_phys: AtomicU64::new(0x1_0000_0000),
                 maps: Mutex::new(Vec::new()),
                 map_memory: Mutex::new(Vec::new()),
+                drawn_for: Mutex::new(Vec::new()),
                 unmaps: Mutex::new(Vec::new()),
                 frees: Mutex::new(Vec::new()),
-                free_memory: Mutex::new(Vec::new()),
+                freed_for: Mutex::new(Vec::new()),
                 surrendered: Mutex::new(Vec::new()),
                 fail_dma_alloc: false,
                 fail_map: false,
@@ -1062,10 +1492,12 @@ mod tests {
             &self,
             pages: u64,
             backing: DmaBacking,
+            coherence: DmaCoherence,
         ) -> Result<Vec<SharedChunk>, Errno> {
             if self.fail_dma_alloc {
                 return Err(Errno::OutOfMemory);
             }
+            self.drawn_for.lock().unwrap().push(coherence);
             let limit = match backing {
                 DmaBacking::Contiguous { .. } if self.split_contiguous => {
                     return Ok(self.scattered(pages));
@@ -1081,6 +1513,7 @@ mod tests {
                 phys_base: phys,
                 order: pages.next_power_of_two().trailing_zeros(),
                 pages,
+                start: 0,
             }])
         }
         fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno> {
@@ -1095,31 +1528,27 @@ mod tests {
             self.map_memory.lock().unwrap().push(memory);
             Ok(Self::va_for(first))
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
+        fn unmap_region(&self, base: u64, len: usize, _: &mut dyn Retire) -> Result<(), Errno> {
             self.unmaps.lock().unwrap().push((base, len));
             Ok(())
         }
-        fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
+        fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>) {
             for c in chunks {
                 self.frees
                     .lock()
                     .unwrap()
                     .push((c.phys_base, c.order, c.pages));
             }
-            self.free_memory.lock().unwrap().push(memory);
+            self.freed_for
+                .lock()
+                .unwrap()
+                .push(device.map(|device| device.node));
         }
         fn surrender_region(&self, chunks: &[SharedChunk], custodian: &DmaCustodian) {
             for c in chunks {
-                custodian.custody().hold(
-                    custodian.node,
-                    custodian.generation,
-                    tairix_kernel_mem::FrameBlock {
-                        frame: tairix_kernel_mem::Frame::containing(
-                            tairix_kernel_mem::PhysAddr::new(c.phys_base),
-                        ),
-                        order: c.order,
-                    },
-                );
+                custodian
+                    .custody()
+                    .hold(custodian.node, custodian.generation, c.block());
                 self.surrendered
                     .lock()
                     .unwrap()
@@ -1131,18 +1560,21 @@ mod tests {
     #[test]
     fn create_maps_and_grants_an_owner_reference() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0001);
-        let (va, id) = create(&fac, owner, 2).expect("create");
+        let owner = process();
+        let (va, id) = create(&fac, owner, 2, &mut Unpublished).expect("create");
         // The owner's mapping was created and the VA flows back from the
         // facility.
         assert_eq!(fac.maps.lock().unwrap().len(), 1);
         assert_eq!(fac.maps.lock().unwrap()[0].1, 2, "two pages mapped");
         assert_eq!(va, FakeFacility::va_for(fac.maps.lock().unwrap()[0].0));
         // Cleanup: the owner releases its only reference, freeing the region.
-        drop(unmap(&fac, owner, va).expect("unmap"));
+        drop(unmap(&fac, owner, va, &mut Unpublished).expect("unmap"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1, "freed at last ref");
         // The id is unforgeable to a later map once the region is gone.
-        assert_eq!(map(&fac, owner, id, usize::MAX), Err(Errno::NotFound));
+        assert_eq!(
+            map(&fac, owner, id, usize::MAX, &mut Unpublished),
+            Err(Errno::NotFound)
+        );
     }
 
     /// A region exists while any mapping keeps it, and once its last goes it
@@ -1150,41 +1582,43 @@ mod tests {
     #[test]
     fn a_region_exists_until_its_last_mapping_goes() {
         let fac = FakeFacility::new();
-        let (owner, grantee) = (ProcessId(0x5_0301), ProcessId(0x5_0302));
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
-        drop(unmap(&fac, owner, owner_va).expect("owner unmap"));
+        let (owner, grantee) = (process(), process());
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmap"));
         assert!(exists(id), "a grantee's mapping keeps it");
-        drop(unmap(&fac, grantee, grantee_va).expect("grantee unmap"));
+        drop(unmap(&fac, grantee, grantee_va, &mut Unpublished).expect("grantee unmap"));
         assert!(!exists(id));
-        let (va, next) = create(&fac, owner, 1).expect("create");
+        let (va, next) = create(&fac, owner, 1, &mut Unpublished).expect("create");
         assert_ne!(next, id, "a released id is not issued again");
         assert!(exists(next));
-        drop(unmap(&fac, owner, va).expect("unmap"));
+        drop(unmap(&fac, owner, va, &mut Unpublished).expect("unmap"));
     }
 
     #[test]
     fn region_frees_only_when_the_last_reference_is_released() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0002);
-        let grantee = ProcessId(0x5_0003);
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
+        let owner = process();
+        let grantee = process();
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
         // A grantee maps the same region: refs = 2. The reported length is
         // the registry's own record of the one-page region, never a claim.
-        let (grantee_va, grantee_len) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let (grantee_va, grantee_len) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
         assert_eq!(grantee_len, PAGE_SIZE);
         assert_eq!(fac.maps.lock().unwrap().len(), 2);
 
         // The owner releases first: ref drops to 1, the frames are NOT freed
         // while the grantee still maps them (no use-after-free).
-        drop(unmap(&fac, owner, owner_va).expect("owner unmap"));
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmap"));
         assert!(
             fac.frees.lock().unwrap().is_empty(),
             "not freed while a grantee still maps the region"
         );
         // The grantee releases last: now the region's frames are scrubbed and
         // freed exactly once.
-        drop(unmap(&fac, grantee, grantee_va).expect("grantee unmap"));
+        drop(unmap(&fac, grantee, grantee_va, &mut Unpublished).expect("grantee unmap"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1, "freed at last ref");
         assert_eq!(
             fac.unmaps.lock().unwrap().len(),
@@ -1208,8 +1642,9 @@ mod tests {
             &self,
             pages: u64,
             backing: DmaBacking,
+            coherence: DmaCoherence,
         ) -> Result<Vec<SharedChunk>, Errno> {
-            self.inner.alloc_dma_region(pages, backing)
+            self.inner.alloc_dma_region(pages, backing, coherence)
         }
         fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno> {
             let va = self.inner.map_region(chunks, memory)?;
@@ -1218,15 +1653,20 @@ mod tests {
             }
             Ok(va)
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
+        fn unmap_region(
+            &self,
+            base: u64,
+            len: usize,
+            retire: &mut dyn Retire,
+        ) -> Result<(), Errno> {
             crate::test_alloc::refuse_allocations_on_current_thread(false);
             if self.stuck.load(Ordering::Relaxed) {
                 return Err(Errno::BadAddress);
             }
-            self.inner.unmap_region(base, len)
+            self.inner.unmap_region(base, len, retire)
         }
-        fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
-            self.inner.free_region(chunks, memory);
+        fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>) {
+            self.inner.free_region(chunks, device);
         }
         fn surrender_region(&self, chunks: &[SharedChunk], custodian: &DmaCustodian) {
             self.inner.surrender_region(chunks, custodian);
@@ -1246,7 +1686,7 @@ mod tests {
     fn a_region_an_unmap_could_not_take_down_keeps_its_frames() {
         let fac = unrecordable(true);
         assert_eq!(
-            create(&fac, ProcessId(0x5_0201), 2),
+            create(&fac, process(), 2, &mut Unpublished),
             Err(Errno::OutOfMemory)
         );
         assert!(fac.inner.frees.lock().unwrap().is_empty());
@@ -1254,11 +1694,12 @@ mod tests {
         let custody = leaked_custody();
         let made = create_dma(
             &fac,
-            ProcessId(0x5_0202),
+            process(),
             custodian(custody),
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
         assert!(fac.inner.frees.lock().unwrap().is_empty());
@@ -1275,15 +1716,24 @@ mod tests {
     #[test]
     fn a_mapping_an_unmap_could_not_take_down_keeps_its_region_alive() {
         let fac = unrecordable(false);
-        let creator = ProcessId(0x5_0203);
-        let (creator_va, id) = create(&fac, creator, 1).expect("created");
+        let creator = process();
+        let (creator_va, id) = create(&fac, creator, 1, &mut Unpublished).expect("created");
         fac.stuck.store(true, Ordering::Relaxed);
-        assert_eq!(
-            map(&fac, ProcessId(0x5_0204), id, usize::MAX),
-            Err(Errno::OutOfMemory)
-        );
+        let mut grantees = Vec::new();
+        // The registry has room for some before it asks for more.
+        let refused = (0..100_000).find_map(|_| {
+            let grantee = ProcessId(crate::test_boot::claim_peer_task());
+            let mapped = map(&fac, grantee, id, usize::MAX, &mut Unpublished);
+            crate::test_alloc::refuse_allocations_on_current_thread(false);
+            grantees.push(grantee);
+            mapped.err()
+        });
+        assert_eq!(refused, Some(Errno::OutOfMemory));
         fac.stuck.store(false, Ordering::Relaxed);
-        drop(unmap(&fac, creator, creator_va).expect("creator unmaps"));
+        drop(unmap(&fac, creator, creator_va, &mut Unpublished).expect("creator unmaps"));
+        for grantee in grantees {
+            assert_eq!(reclaim_process(&fac, grantee), 0);
+        }
         assert!(
             fac.inner.frees.lock().unwrap().is_empty(),
             "a page may map it still"
@@ -1305,15 +1755,23 @@ mod tests {
         fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno> {
             let owner_va = self.owner_va.swap(0, Ordering::Relaxed);
             if owner_va != 0 {
-                drop(unmap(self, self.owner, owner_va).expect("the owner's last unmap"));
+                drop(
+                    unmap(self, self.owner, owner_va, &mut Unpublished)
+                        .expect("the owner's last unmap"),
+                );
             }
             self.inner.map_region(chunks, memory)
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
-            self.inner.unmap_region(base, len)
+        fn unmap_region(
+            &self,
+            base: u64,
+            len: usize,
+            retire: &mut dyn Retire,
+        ) -> Result<(), Errno> {
+            self.inner.unmap_region(base, len, retire)
         }
-        fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
-            self.inner.free_region(chunks, memory);
+        fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>) {
+            self.inner.free_region(chunks, device);
         }
     }
 
@@ -1321,28 +1779,29 @@ mod tests {
     fn a_last_unmap_racing_a_map_cannot_free_the_frames_under_it() {
         let fac = UnmapDuringMap {
             inner: FakeFacility::new(),
-            owner: ProcessId(0x5_0010),
+            owner: process(),
             owner_va: AtomicU64::new(0),
         };
-        let grantee = ProcessId(0x5_0011);
-        let (owner_va, id) = create(&fac, fac.owner, 1).expect("create");
+        let grantee = process();
+        let (owner_va, id) = create(&fac, fac.owner, 1, &mut Unpublished).expect("create");
         fac.owner_va.store(owner_va, Ordering::Relaxed);
 
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("the grantee maps");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("the grantee maps");
         assert!(
             fac.inner.frees.lock().unwrap().is_empty(),
             "freed while the grantee's entries were being installed"
         );
-        drop(unmap(&fac, grantee, grantee_va).expect("grantee unmap"));
+        drop(unmap(&fac, grantee, grantee_va, &mut Unpublished).expect("grantee unmap"));
         assert_eq!(fac.inner.frees.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn an_unmapped_region_is_freed_only_when_its_reference_goes() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0012);
-        let (va, _) = create(&fac, owner, 1).expect("create");
-        let unmapped = unmap(&fac, owner, va).expect("unmap");
+        let owner = process();
+        let (va, _) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let unmapped = unmap(&fac, owner, va, &mut Unpublished).expect("unmap");
         assert_eq!(unmapped.len(), PAGE_SIZE);
         assert_eq!(fac.unmaps.lock().unwrap().len(), 1, "entries torn down");
         assert!(
@@ -1356,10 +1815,11 @@ mod tests {
     #[test]
     fn a_mapping_is_found_by_region_and_torn_down_in_the_space_named() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0040);
-        let grantee = ProcessId(0x5_0041);
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let owner = process();
+        let grantee = process();
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
         assert_eq!(mapping_of(grantee, id), Some(grantee_va));
         assert_eq!(mapping_of(owner, id), Some(owner_va));
         assert_eq!(mapping_of(grantee, id + 1), None);
@@ -1383,17 +1843,18 @@ mod tests {
         );
         assert_eq!(mapping_of(grantee, id), None);
         drop(unmapped);
-        drop(unmap(&fac, owner, owner_va).expect("owner unmaps"));
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmaps"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn a_teardown_that_failed_keeps_the_region_allocated() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0042);
-        let grantee = ProcessId(0x5_0043);
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let owner = process();
+        let grantee = process();
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
         assert_eq!(
             unmap_with(&fac, grantee, grantee_va, None, |_, _| Err(
                 Errno::BadAddress
@@ -1402,7 +1863,7 @@ mod tests {
             Some(Errno::BadAddress)
         );
         assert_eq!(mapping_of(grantee, id), None);
-        drop(unmap(&fac, owner, owner_va).expect("owner unmaps"));
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmaps"));
         assert!(
             fac.frees.lock().unwrap().is_empty(),
             "an entry may still map the frames"
@@ -1412,30 +1873,32 @@ mod tests {
     #[test]
     fn a_teardown_that_found_nothing_mapped_releases_the_reference() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0044);
-        let grantee = ProcessId(0x5_0045);
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let owner = process();
+        let grantee = process();
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
         assert_eq!(
             unmap_with(&fac, grantee, grantee_va, None, |_, _| Err(Errno::NotFound)).err(),
             Some(Errno::NotFound)
         );
-        drop(unmap(&fac, owner, owner_va).expect("owner unmaps"));
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmaps"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn a_retired_region_takes_no_new_mapping_or_hold_but_keeps_its_own() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0046);
-        let grantee = ProcessId(0x5_0047);
-        let (owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let owner = process();
+        let grantee = process();
+        let (owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
         assert!(!is_retired(id));
         retire(id);
         assert!(is_retired(id));
         assert_eq!(
-            map(&fac, ProcessId(0x5_0048), id, usize::MAX).err(),
+            map(&fac, process(), id, usize::MAX, &mut Unpublished).err(),
             Some(Errno::PermissionDenied)
         );
         let hold_fac: &'static FakeFacility = crate::forever(Box::new(FakeFacility::new()));
@@ -1448,12 +1911,12 @@ mod tests {
             Some(grantee_va),
             "standing mappings stay"
         );
-        drop(unmap(&fac, grantee, grantee_va).expect("grantee unmaps"));
+        drop(unmap(&fac, grantee, grantee_va, &mut Unpublished).expect("grantee unmaps"));
         assert!(
             fac.frees.lock().unwrap().is_empty(),
             "the owner still maps it"
         );
-        drop(unmap(&fac, owner, owner_va).expect("owner unmaps"));
+        drop(unmap(&fac, owner, owner_va, &mut Unpublished).expect("owner unmaps"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
         assert!(!is_retired(id), "a region that is gone is not retired");
     }
@@ -1461,10 +1924,11 @@ mod tests {
     #[test]
     fn reclaim_process_drops_references_and_frees_at_zero() {
         let fac = FakeFacility::new();
-        let owner = ProcessId(0x5_0004);
-        let grantee = ProcessId(0x5_0005);
-        let (_owner_va, id) = create(&fac, owner, 1).expect("create");
-        let (_grantee_va, _) = map(&fac, grantee, id, usize::MAX).expect("grantee maps");
+        let owner = process();
+        let grantee = process();
+        let (_owner_va, id) = create(&fac, owner, 1, &mut Unpublished).expect("create");
+        let (_grantee_va, _) =
+            map(&fac, grantee, id, usize::MAX, &mut Unpublished).expect("grantee maps");
 
         // Reclaiming the grantee (e.g. a class driver unloaded on hot-removal)
         // drops its reference but does not free the region — the owner still
@@ -1520,7 +1984,7 @@ mod tests {
     impl SharedMemFacility for WindowFacility {
         fn alloc_region(&self, pages: u64) -> Result<Vec<SharedChunk>, Errno> {
             let mut chunks = Vec::new();
-            for _ in 0..pages {
+            for start in 0..pages {
                 let phys = self
                     .inner
                     .next_phys
@@ -1529,6 +1993,7 @@ mod tests {
                     phys_base: phys,
                     order: 0,
                     pages: 1,
+                    start,
                 });
             }
             Ok(chunks)
@@ -1536,18 +2001,24 @@ mod tests {
         fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno> {
             self.inner.map_region(chunks, memory)
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
-            self.inner.unmap_region(base, len)
+        fn unmap_region(
+            &self,
+            base: u64,
+            len: usize,
+            retire: &mut dyn Retire,
+        ) -> Result<(), Errno> {
+            self.inner.unmap_region(base, len, retire)
         }
-        fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory) {
-            self.inner.free_region(chunks, memory);
+        fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>) {
+            self.inner.free_region(chunks, device);
         }
         fn alloc_dma_region(
             &self,
             pages: u64,
             backing: DmaBacking,
+            coherence: DmaCoherence,
         ) -> Result<Vec<SharedChunk>, Errno> {
-            self.inner.alloc_dma_region(pages, backing)
+            self.inner.alloc_dma_region(pages, backing, coherence)
         }
         fn kernel_window(&self, chunk: &SharedChunk) -> Option<NonNull<u8>> {
             let index = chunk.phys_base.checked_sub(self.first)? / PAGE_SIZE as u64;
@@ -1564,8 +2035,8 @@ mod tests {
     #[test]
     fn kernel_hold_keeps_the_region_alive_past_the_owner() {
         let fac = WindowFacility::new();
-        let owner = ProcessId(0x5_0007);
-        let (_va, id) = create(fac, owner, 1).expect("create");
+        let owner = process();
+        let (_va, id) = create(fac, owner, 1, &mut Unpublished).expect("create");
         let hold = kernel_hold(fac, id).expect("kernel hold");
         assert_eq!(hold.len(), PAGE_SIZE);
         assert!(!hold.is_empty());
@@ -1588,8 +2059,8 @@ mod tests {
     #[test]
     fn a_region_the_allocator_split_is_held_across_its_chunks() {
         let fac = WindowFacility::new();
-        let owner = ProcessId(0x5_0009);
-        let (va, id) = create(fac, owner, 3).expect("create");
+        let owner = process();
+        let (va, id) = create(fac, owner, 3, &mut Unpublished).expect("create");
         let hold = kernel_hold(fac, id).expect("held in three pieces");
         assert_eq!(hold.len(), 3 * PAGE_SIZE);
         let pattern: Vec<u8> = (0..3 * PAGE_SIZE)
@@ -1620,7 +2091,7 @@ mod tests {
         unsafe { hold.copy_out(PAGE_SIZE, &mut second) }.expect("one whole chunk");
         assert_eq!(second, &pattern[PAGE_SIZE..2 * PAGE_SIZE]);
         drop(hold);
-        drop(unmap(fac, owner, va).expect("unmap"));
+        drop(unmap(fac, owner, va, &mut Unpublished).expect("unmap"));
         assert_eq!(
             fac.inner.frees.lock().unwrap().len(),
             3,
@@ -1633,8 +2104,8 @@ mod tests {
     #[test]
     fn a_copy_past_a_held_region_moves_nothing() {
         let fac = WindowFacility::new();
-        let owner = ProcessId(0x5_000A);
-        let (va, id) = create(fac, owner, 2).expect("create");
+        let owner = process();
+        let (va, id) = create(fac, owner, 2, &mut Unpublished).expect("create");
         let hold = kernel_hold(fac, id).expect("held");
         let end = hold.len();
         // SAFETY: this test makes the hold's only copies.
@@ -1655,7 +2126,7 @@ mod tests {
         assert_eq!(read, Err(Errno::LengthOutOfRange));
         assert_eq!(out, [9; 4], "nothing read");
         drop(hold);
-        drop(unmap(fac, owner, va).expect("unmap"));
+        drop(unmap(fac, owner, va, &mut Unpublished).expect("unmap"));
     }
 
     /// A region the kernel reaches only in part is not held, and the refused
@@ -1663,16 +2134,16 @@ mod tests {
     #[test]
     fn a_region_the_kernel_reaches_only_in_part_is_not_held() {
         let fac = WindowFacility::new();
-        let owner = ProcessId(0x5_000B);
+        let owner = process();
         let pages = WINDOW_PAGES + 1;
-        let (va, id) = create(fac, owner, pages as u64).expect("create");
+        let (va, id) = create(fac, owner, pages as u64, &mut Unpublished).expect("create");
         assert_eq!(kernel_hold(fac, id).err(), Some(Errno::NotImplemented));
         assert_eq!(
             kernel_hold(fac, id).err(),
             Some(Errno::NotImplemented),
             "a refused hold leaves none behind"
         );
-        drop(unmap(fac, owner, va).expect("unmap"));
+        drop(unmap(fac, owner, va, &mut Unpublished).expect("unmap"));
         assert_eq!(
             fac.inner.frees.lock().unwrap().len(),
             pages,
@@ -1685,13 +2156,13 @@ mod tests {
     #[test]
     fn a_region_has_one_kernel_hold_at_a_time() {
         let fac = WindowFacility::new();
-        let owner = ProcessId(0x5_000C);
-        let (va, id) = create(fac, owner, 1).expect("create");
+        let owner = process();
+        let (va, id) = create(fac, owner, 1, &mut Unpublished).expect("create");
         let first = kernel_hold(fac, id).expect("held");
         assert_eq!(kernel_hold(fac, id).err(), Some(Errno::Busy));
         drop(first);
         let again = kernel_hold(fac, id).expect("held again once let go");
-        drop(unmap(fac, owner, va).expect("unmap"));
+        drop(unmap(fac, owner, va, &mut Unpublished).expect("unmap"));
         assert!(
             fac.inner.frees.lock().unwrap().is_empty(),
             "the hold keeps it"
@@ -1708,12 +2179,12 @@ mod tests {
     fn kernel_hold_fails_closed_when_the_kernel_cannot_reach_the_frames() {
         // `FakeFacility` inherits the fail-closed default `kernel_window`.
         let fac: &'static FakeFacility = crate::forever(Box::new(FakeFacility::new()));
-        let owner = ProcessId(0x5_0008);
-        let (va, id) = create(fac, owner, 1).expect("create");
+        let owner = process();
+        let (va, id) = create(fac, owner, 1, &mut Unpublished).expect("create");
         assert_eq!(kernel_hold(fac, id).err(), Some(Errno::NotImplemented));
         // The failed hold released its reference: the owner's unmap still
         // frees exactly once.
-        drop(unmap(fac, owner, va).expect("unmap"));
+        drop(unmap(fac, owner, va, &mut Unpublished).expect("unmap"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
     }
 
@@ -1771,17 +2242,18 @@ mod tests {
         let drawn = || fac.next_phys.load(Ordering::Relaxed);
         let before = drawn();
         assert_eq!(
-            create(&fac, ProcessId(0x5_0111), 2),
+            create(&fac, process(), 2, &mut Unpublished),
             Err(Errno::OutOfMemory)
         );
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_0112),
+                process(),
                 custodian(custody),
                 2,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             )
             .err(),
             Some(Errno::OutOfMemory)
@@ -1802,8 +2274,8 @@ mod tests {
         ] {
             let fac = FakeFacility::new();
             let custody = leaked_custody();
-            let creator = ProcessId(0x5_0101);
-            let consumer = ProcessId(0x5_0102);
+            let creator = process();
+            let consumer = process();
             let made = create_dma(
                 &fac,
                 creator,
@@ -1811,13 +2283,15 @@ mod tests {
                 3,
                 0,
                 DmaAccess::ReadWrite,
+                &mut Unpublished,
             )
             .expect("carves");
+            assert_eq!(*fac.drawn_for.lock().unwrap(), [coherence]);
             // The region is the three pages asked, though a four-page block
             // holds them, so a consumer bounding its map by them maps it.
             assert_eq!(fac.maps.lock().unwrap()[0], (made.device_addr, 3));
-            let (consumer_va, len) =
-                map(&fac, consumer, made.id, 3 * PAGE_SIZE).expect("consumer maps");
+            let (consumer_va, len) = map(&fac, consumer, made.id, 3 * PAGE_SIZE, &mut Unpublished)
+                .expect("consumer maps");
             assert_eq!(len, 3 * PAGE_SIZE);
             assert_eq!(*fac.map_memory.lock().unwrap(), [memory, memory]);
             assert_eq!(*custody.reserves.lock().unwrap(), [7]);
@@ -1825,11 +2299,11 @@ mod tests {
             // The creator releases its own mapping while alive — its claim
             // that the device is stopped — so the last release frees
             // normally.
-            drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+            drop(unmap(&fac, creator, made.base_va, &mut Unpublished).expect("creator unmaps"));
             assert!(fac.frees.lock().unwrap().is_empty());
-            drop(unmap(&fac, consumer, consumer_va).expect("consumer unmaps"));
+            drop(unmap(&fac, consumer, consumer_va, &mut Unpublished).expect("consumer unmaps"));
             assert_eq!(*fac.frees.lock().unwrap(), [(made.device_addr, 2, 3)]);
-            assert_eq!(*fac.free_memory.lock().unwrap(), [memory]);
+            assert_eq!(*fac.freed_for.lock().unwrap(), [Some(7)]);
             assert!(fac.surrendered.lock().unwrap().is_empty());
             assert_eq!(*custody.unreserves.lock().unwrap(), [7]);
         }
@@ -1839,8 +2313,8 @@ mod tests {
     fn a_dma_region_whose_creator_died_holding_it_reaches_the_quarantine() {
         let fac = FakeFacility::new();
         let custody = leaked_custody();
-        let creator = ProcessId(0x5_0103);
-        let consumer = ProcessId(0x5_0104);
+        let creator = process();
+        let consumer = process();
         let made = create_dma(
             &fac,
             creator,
@@ -1848,9 +2322,11 @@ mod tests {
             3,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
-        let (consumer_va, _) = map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
+        let (consumer_va, _) =
+            map(&fac, consumer, made.id, usize::MAX, &mut Unpublished).expect("consumer maps");
 
         // The creator dies still mapping it: the device may still master the
         // block, so the bytes of all of it are reported and nothing is freed
@@ -1861,7 +2337,7 @@ mod tests {
 
         // The consumer's release is the last: the block goes to the node's
         // quarantine under the dead driver's generation, never the allocator.
-        drop(unmap(&fac, consumer, consumer_va).expect("consumer unmaps"));
+        drop(unmap(&fac, consumer, consumer_va, &mut Unpublished).expect("consumer unmaps"));
         assert!(fac.frees.lock().unwrap().is_empty());
         assert_eq!(*custody.held.lock().unwrap(), [(7, 3, made.device_addr)]);
         assert!(
@@ -1874,7 +2350,7 @@ mod tests {
     fn a_dma_region_its_dead_creator_last_mapped_is_quarantined_at_once() {
         let fac = FakeFacility::new();
         let custody = leaked_custody();
-        let creator = ProcessId(0x5_0105);
+        let creator = process();
         let made = create_dma(
             &fac,
             creator,
@@ -1882,6 +2358,7 @@ mod tests {
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
         assert_eq!(reclaim_process(&fac, creator), PAGE_SIZE as u64);
@@ -1889,7 +2366,7 @@ mod tests {
         assert!(custody.unreserves.lock().unwrap().is_empty());
         assert!(fac.frees.lock().unwrap().is_empty());
         assert_eq!(
-            map(&fac, creator, made.id, usize::MAX),
+            map(&fac, creator, made.id, usize::MAX, &mut Unpublished),
             Err(Errno::NotFound)
         );
     }
@@ -1897,7 +2374,7 @@ mod tests {
     #[test]
     fn kernel_hold_refuses_a_dma_region() {
         let fac = WindowFacility::new();
-        let creator = ProcessId(0x5_0108);
+        let creator = process();
         let made = create_dma(
             fac,
             creator,
@@ -1905,11 +2382,12 @@ mod tests {
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
         assert_eq!(kernel_hold(fac, made.id).err(), Some(Errno::NotImplemented));
         // The refusal took no reference: the creator's unmap is the last.
-        drop(unmap(fac, creator, made.base_va).expect("creator unmaps"));
+        drop(unmap(fac, creator, made.base_va, &mut Unpublished).expect("creator unmaps"));
         assert_eq!(fac.inner.frees.lock().unwrap().len(), 1);
     }
 
@@ -1917,8 +2395,8 @@ mod tests {
     fn a_grantee_ending_never_orphans_a_dma_region() {
         let fac = FakeFacility::new();
         let custody = leaked_custody();
-        let creator = ProcessId(0x5_0106);
-        let consumer = ProcessId(0x5_0107);
+        let creator = process();
+        let consumer = process();
         let made = create_dma(
             &fac,
             creator,
@@ -1926,11 +2404,12 @@ mod tests {
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
-        map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
+        map(&fac, consumer, made.id, usize::MAX, &mut Unpublished).expect("consumer maps");
         assert_eq!(reclaim_process(&fac, consumer), 0);
-        drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+        drop(unmap(&fac, creator, made.base_va, &mut Unpublished).expect("creator unmaps"));
         assert_eq!(fac.frees.lock().unwrap().len(), 1);
         assert!(custody.held.lock().unwrap().is_empty());
     }
@@ -1945,11 +2424,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_0108),
+                process(),
                 custodian(refusing),
                 1,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
         );
@@ -1963,11 +2443,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &failing_alloc,
-                ProcessId(0x5_0109),
+                process(),
                 custodian(custody),
                 1,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
         );
@@ -1978,11 +2459,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &failing_map,
-                ProcessId(0x5_010A),
+                process(),
                 custodian(custody),
                 1,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
         );
@@ -1992,11 +2474,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_010B),
+                process(),
                 custodian(custody),
                 1,
                 0x1000,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::OutOfRange)
         );
@@ -2089,8 +2572,8 @@ mod tests {
         let fac = FakeFacility::new();
         let translation: &'static FakeTranslation = crate::forever(Box::default());
         let custody = &translation.custody;
-        let creator = ProcessId(0x5_0111);
-        let consumer = ProcessId(0x5_0112);
+        let creator = process();
+        let consumer = process();
         let made = create_dma(
             &fac,
             creator,
@@ -2098,6 +2581,7 @@ mod tests {
             1,
             0x1000,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("the limit bounds the IOVA, not the frame");
         assert_eq!(made.device_addr, IOVA);
@@ -2106,12 +2590,13 @@ mod tests {
             *translation.maps.lock().unwrap(),
             [(std::vec![(phys, 0)], 0x1000, DmaAccess::ReadWrite)]
         );
-        let (consumer_va, _) = map(&fac, consumer, made.id, usize::MAX).expect("consumer maps");
+        let (consumer_va, _) =
+            map(&fac, consumer, made.id, usize::MAX, &mut Unpublished).expect("consumer maps");
 
         // The creator dies still mapping it, but its device's reach goes with
         // the unmap, so the block frees rather than reaching custody.
         assert_eq!(reclaim_process(&fac, creator), PAGE_SIZE as u64);
-        drop(unmap(&fac, consumer, consumer_va).expect("consumer unmaps"));
+        drop(unmap(&fac, consumer, consumer_va, &mut Unpublished).expect("consumer unmaps"));
         assert_eq!(*translation.unmaps.lock().unwrap(), [IOVA]);
         assert_eq!(*fac.frees.lock().unwrap(), [(phys, 0, 1)]);
         assert!(custody.held.lock().unwrap().is_empty());
@@ -2131,6 +2616,7 @@ mod tests {
             phys_base: base,
             order: 10,
             pages,
+            start: 0,
         };
         assert_eq!(
             dma_blocks(&[chunk(1000)]).expect("room").as_slice(),
@@ -2155,7 +2641,7 @@ mod tests {
         let fac = FakeFacility::new();
         let translation: &'static FakeTranslation = crate::forever(Box::default());
         let custody = &translation.custody;
-        let creator = ProcessId(0x5_0116);
+        let creator = process();
         let made = create_dma(
             &fac,
             creator,
@@ -2163,6 +2649,7 @@ mod tests {
             3,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
         assert_eq!(made.pages, 3, "nothing rounded up to a buddy block");
@@ -2170,7 +2657,7 @@ mod tests {
         assert_eq!(total, 3);
         let mapped = translation.maps.lock().unwrap()[0].0.clone();
         assert_eq!(mapped, [(first, 1), (first + 0x10_0000, 0)]);
-        drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+        drop(unmap(&fac, creator, made.base_va, &mut Unpublished).expect("creator unmaps"));
         assert_eq!(*translation.unmaps.lock().unwrap(), [IOVA]);
         assert_eq!(
             *fac.frees.lock().unwrap(),
@@ -2179,6 +2666,8 @@ mod tests {
         assert_eq!(*custody.unreserves.lock().unwrap(), [7]);
     }
 
+    /// A carve its driver ended still mapping, whose device its unit never
+    /// confirmed stopped, is kept for good.
     #[test]
     fn a_translated_dma_region_its_unit_cannot_confirm_gone_is_never_freed() {
         let fac = FakeFacility::new();
@@ -2187,7 +2676,7 @@ mod tests {
             ..FakeTranslation::default()
         }));
         let custody = &translation.custody;
-        let creator = ProcessId(0x5_0113);
+        let creator = process();
         let made = create_dma(
             &fac,
             creator,
@@ -2195,12 +2684,14 @@ mod tests {
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         )
         .expect("carves");
         let phys = fac.maps.lock().unwrap()[0].0;
-        drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+        assert_eq!(reclaim_process(&fac, creator), PAGE_SIZE as u64);
         assert!(fac.frees.lock().unwrap().is_empty());
         assert_eq!(*custody.held.lock().unwrap(), [(7, 3, phys)]);
+        assert!(!exists(made.id));
     }
 
     /// A translated region whose mapping could be neither recorded nor taken
@@ -2212,11 +2703,12 @@ mod tests {
         let translation: &'static FakeTranslation = crate::forever(Box::default());
         let made = create_dma(
             &fac,
-            ProcessId(0x5_0115),
+            process(),
             translated(translation),
             1,
             0,
             DmaAccess::ReadWrite,
+            &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
         assert_eq!(translation.maps.lock().unwrap().len(), 1);
@@ -2236,11 +2728,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_0114),
+                process(),
                 translated(refusing),
                 1,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::DeviceFault)
         );
@@ -2255,11 +2748,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_0115),
+                process(),
                 translated(unconfirmed),
                 1,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             ),
             Err(Errno::DeviceFault)
         );
@@ -2280,11 +2774,12 @@ mod tests {
         assert_eq!(
             create_dma(
                 &fac,
-                ProcessId(0x5_0117),
+                process(),
                 custodian(custody),
                 3,
                 0,
-                DmaAccess::ReadWrite
+                DmaAccess::ReadWrite,
+                &mut Unpublished
             )
             .err(),
             Some(Errno::BadAddress)
@@ -2302,11 +2797,12 @@ mod tests {
         let custody = leaked_custody();
         let made = create_dma(
             &fac,
-            ProcessId(0x5_0118),
+            process(),
             custodian(custody),
             1,
             0,
             DmaAccess::Read,
+            &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::NotSupported));
         assert!(custody.reserves.lock().unwrap().is_empty());
@@ -2318,7 +2814,7 @@ mod tests {
     fn a_translated_read_only_region_is_mapped_for_reading_alone() {
         let fac = FakeFacility::new();
         let translation: &'static FakeTranslation = crate::forever(Box::default());
-        let creator = ProcessId(0x5_0119);
+        let creator = process();
         let made = create_dma(
             &fac,
             creator,
@@ -2326,25 +2822,32 @@ mod tests {
             1,
             0,
             DmaAccess::Read,
+            &mut Unpublished,
         )
         .expect("carves");
         assert_eq!(translation.maps.lock().unwrap()[0].2, DmaAccess::Read);
-        drop(unmap(&fac, creator, made.base_va).expect("creator unmaps"));
+        drop(unmap(&fac, creator, made.base_va, &mut Unpublished).expect("creator unmaps"));
         assert_eq!(*translation.unmaps.lock().unwrap(), [IOVA]);
     }
 
     #[test]
     fn map_and_unmap_fail_closed_for_unknown_ids() {
         let fac = FakeFacility::new();
-        let process = ProcessId(0x5_0006);
+        let process = process();
         // A region id that was never created.
         assert_eq!(
-            map(&fac, process, 0xDEAD_BEEF, usize::MAX),
+            map(&fac, process, 0xDEAD_BEEF, usize::MAX, &mut Unpublished),
             Err(Errno::NotFound)
         );
         // A base VA the process never mapped.
-        assert_eq!(unmap(&fac, process, 0x1234).err(), Some(Errno::NotFound));
+        assert_eq!(
+            unmap(&fac, process, 0x1234, &mut Unpublished).err(),
+            Some(Errno::NotFound)
+        );
         // Neither touched the facility's free path.
         assert!(fac.frees.lock().unwrap().is_empty());
     }
+
+    pub(crate) mod device;
+    mod held;
 }

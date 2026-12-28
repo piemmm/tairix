@@ -51,6 +51,10 @@ impl PhysMap for HeapPool {
     // them.
     fn clean_invalidate(&self, _phys: PhysAddr, _len: usize) {}
 
+    fn cleans_caches(&self) -> bool {
+        false
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {}
 
     fn fence_instruction_fetch(&self) -> bool {

@@ -1,12 +1,11 @@
 //! Build a freshly spawned process's user address space from a validated
 //! `rxe` load image.
 //!
-//! [`crate::loader::map_image`] maps a validated [`LoadImage`]'s segment pages
-//! but copies no bytes; this module is the kernel-side step that materialises
-//! a *runnable* process: it
+//! This module is the kernel-side step that materialises a *runnable* process
+//! from a validated [`LoadImage`]: it
 //!
-//! 1. maps every segment page (R/RX/RW + USER) **and** fills it with the
-//!    segment's file content, zeroing the BSS tail beyond `file_size`;
+//! 1. maps every segment page (R/RX/RW + USER) and fills it with the
+//!    segment's file content, zeros past `file_size` (the BSS);
 //! 2. allocates and maps a zeroed user stack (U|R|W);
 //! 3. serialises the [`tairix_abi::process`] startup-vector block (arguments,
 //!    environment, and the stack-canary seed) and writes it into the
@@ -51,8 +50,8 @@ use tairix_abi::Errno;
 use crate::frame::{Frame, PAGE_SIZE};
 use crate::loader::{map_flags_for, map_region, LoadError};
 use crate::phys::PhysMap;
-use crate::ptr::slice_within;
 use crate::vmm::{AddressSpace, MapFlags, PageTable};
+use crate::zeroed::Pooled;
 
 /// Where, and how large, a spawned process's initial user stack is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,37 +244,6 @@ fn page_chunk(content: &[u8], start: usize) -> &[u8] {
     &content[start..end]
 }
 
-/// Zero the freshly allocated `frame` and copy `content` (at most one page)
-/// to the start of it, writing through the kernel's direct physical map.
-///
-/// This is a deliberate kernel-side physical write: it bypasses the
-/// user-permission check of [`crate::uaccess::copy_out`] because a
-/// read-execute code page must be initialised before it runs (see the
-/// module-level "W^X and content copy" note).
-fn fill_frame(physmap: &dyn PhysMap, frame: Frame, content: &[u8]) -> Result<(), SpawnError> {
-    if content.len() > PAGE_SIZE {
-        return Err(SpawnError::SegmentContentOutOfRange);
-    }
-    let ptr = physmap
-        .translate(frame.start(), PAGE_SIZE)
-        .ok_or(SpawnError::PhysUnmapped)?;
-    // SAFETY: `physmap.translate` proved `ptr` is valid for `PAGE_SIZE` bytes
-    // inside the kernel's direct map. The frame was just handed out by the
-    // allocator and mapped into the new (not-yet-running) address space, so
-    // nothing else aliases it; the page is fully initialised (zeroed, then the
-    // content copied) before anything reads it. `slice_within` bounds the
-    // window to exactly one page.
-    let page = unsafe {
-        slice_within(ptr.as_ptr(), PAGE_SIZE, 0, PAGE_SIZE).ok_or(SpawnError::PhysUnmapped)?
-    };
-    // Clear through the self-optimising page-zero routine (the hardware
-    // block-zero on a core that has one, the portable byte fill otherwise),
-    // then copy the segment content over the zeroed head.
-    tairix_pagezero::zero(page);
-    page[..content.len()].copy_from_slice(content);
-    Ok(())
-}
-
 /// Map and fill the pages of one region: `page_count` pages from `base_va`,
 /// each mapped with `flags` and filled with the corresponding window of
 /// `content` (zero-filled past the content's end).
@@ -290,7 +258,7 @@ fn map_and_fill<P, A>(
 ) -> Result<(), SpawnError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
+    A: FnMut() -> Option<Pooled<Frame>>,
 {
     let page = PAGE_SIZE as u64;
     // An executable segment's freshly-written bytes must be made visible to
@@ -313,7 +281,11 @@ where
                     .checked_mul(page)
                     .ok_or(SpawnError::Layout(RxeError::AddressOverflow))?,
             )?;
-            fill_frame(physmap, frame, page_chunk(content, start))?;
+            // Mapped into a space not yet running: a frame the direct map
+            // cannot reach goes back with the space.
+            let frame = frame
+                .filled(physmap, page_chunk(content, start))
+                .map_err(|_| SpawnError::PhysUnmapped)?;
             if executable {
                 physmap.sync_instruction_cache(frame.start(), PAGE_SIZE);
             }
@@ -365,7 +337,7 @@ pub fn build_process_image<P, A>(
 ) -> Result<ProcessImage, SpawnError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
+    A: FnMut() -> Option<Pooled<Frame>>,
 {
     let page = PAGE_SIZE as u64;
     if stack.page_count == 0 {
@@ -458,7 +430,8 @@ mod tests {
     use crate::loader::LoadError;
     use crate::phys::SimPhysMap;
     use crate::uaccess::copy_in;
-    use crate::vmm::{AddressSpace, HostPageTable, VirtAddr};
+    use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, VirtAddr};
+    use crate::zeroed::Pooled;
 
     use tairix_abi::process::{self, HeapRegion, StartFacts};
     use tairix_abi::rxe::{LoadHeader, RxePermission, Segment, LOAD_FLAG_PIE};
@@ -485,12 +458,12 @@ mod tests {
     }
 
     // Hand out consecutive frames inside the simulated window.
-    fn frame_source() -> impl FnMut() -> Option<Frame> {
+    fn frame_source() -> impl FnMut() -> Option<Pooled<Frame>> {
         let mut next = SIM_BASE_FRAME;
         move || {
             let f = Frame(next);
             next += 1;
-            Some(f)
+            Some(f.into())
         }
     }
 
@@ -676,6 +649,27 @@ mod tests {
         assert!(second.iter().all(|&b| b == 0));
     }
 
+    /// Each part of the image is mapped as it may be used, and no part of it
+    /// writable and executable at once.
+    #[test]
+    fn every_page_of_an_image_is_mapped_as_its_part_may_be_used() {
+        let (_bytes, img, space, _sim) = code_data_image();
+        let data = MapFlags::READ | MapFlags::WRITE | MapFlags::USER;
+        for (addr, flags) in [
+            (0x1000, MapFlags::READ | MapFlags::EXEC | MapFlags::USER),
+            (0x2000, data),
+            (0x3000, data),
+            (0x10_0000, data),
+            (0x10_1000, data),
+            (img.start_block, data),
+        ] {
+            let page = Page::from_addr(VirtAddr::new(addr)).expect("aligned");
+            let mapped = space.translate(page).map(|(_, flags)| flags);
+            assert_eq!(mapped, Some(flags), "{addr:#x}");
+        }
+        assert_eq!(space.mapped_pages(), 6);
+    }
+
     #[test]
     fn user_stack_is_zeroed() {
         let (_bytes, _img, space, sim) = code_data_image();
@@ -724,6 +718,9 @@ mod tests {
         }
         fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
             self.inner.clean_invalidate(phys, len);
+        }
+        fn cleans_caches(&self) -> bool {
+            self.inner.cleans_caches()
         }
         fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
             self.synced.borrow_mut().push((phys.as_u64(), len));

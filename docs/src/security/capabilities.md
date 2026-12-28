@@ -166,7 +166,11 @@ and the recipient maps it only by naming that instance (`shm_map_from`). A
 recipient named outright never asked for what it holds, so one grantor keeps
 at most `SHM_GRANT_TO_MAX` live regions with it; a region every holder has
 released stops counting, and its grants are swept from the tables that hold
-them.
+them. A driver that also holds `CAP_MEM_DMA` may lend such a region to its
+device instead of mapping it (`dma_region_map`), naming the same grant and
+instance: only a device a translation unit confines, in the context the driver
+says. What a client delegates a driver it trusts to that driver, whose device
+could copy it anywhere.
 
 ## Exercise, release, revoke
 

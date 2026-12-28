@@ -153,7 +153,8 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
     /// # Errors
     ///
     /// [`IommuError::OutOfRange`] for a unit this family cannot drive: one
-    /// without queued invalidation, without an address width it supports,
+    /// without queued invalidation, whose invalidation cannot wait for the
+    /// requests translated before it, without an address width it supports,
     /// whose registers reach past `regs`, or whose walker does not snoop when
     /// no `coherence` was given. [`IommuError::Exhausted`] when its tables
     /// cannot be had, and the unit's own errors or timeouts.
@@ -170,6 +171,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         let faults_end = cap.fault_record_offset() + cap.fault_records() * regs::FAULT_RECORD_LEN;
         let iotlb = ecap.iotlb_offset();
         if !ecap.queued_invalidation()
+            || !cap.drains()
             || (!ecap.coherent() && coherence.is_none())
             || faults_end > regs.window_len()
             || iotlb + regs::IOTLB_REG + 8 > regs.window_len()
@@ -260,14 +262,8 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         // unit cached from an earlier root.
         regs.write64(regs::CCMD, regs::CCMD_ICC | regs::CCMD_GLOBAL)?;
         self.wait_register64(&regs, regs::CCMD, regs::CCMD_ICC)?;
-        let mut flush = regs::IOTLB_IVT | regs::IOTLB_GLOBAL;
-        if self.cap.drain_reads() {
-            flush |= regs::IOTLB_DRAIN_READS;
-        }
-        if self.cap.drain_writes() {
-            flush |= regs::IOTLB_DRAIN_WRITES;
-        }
         let iotlb = self.iotlb + regs::IOTLB_REG;
+        let flush = regs::IOTLB_IVT | regs::IOTLB_GLOBAL | regs::IOTLB_DRAIN;
         regs.write64(iotlb, flush)?;
         self.wait_register64(&regs, iotlb, regs::IOTLB_IVT)?;
         regs.write64(regs::IQT, 0)?;
@@ -320,10 +316,6 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
         self.invalidator().run(descriptors.iter().copied())
     }
 
-    fn domain_iotlb(&self, domain: u16) -> Descriptor {
-        format::iotlb_domain(domain, self.cap.drain_reads(), self.cap.drain_writes())
-    }
-
     /// The invalidation reaching `[iova, iova + len)` of `domain` and the walk
     /// caches above it: page-selective where the unit can name the span, else
     /// the whole domain. Whether it is page-selective.
@@ -335,13 +327,9 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
     ) -> Result<(Descriptor, bool), IommuError> {
         let (base, order) = PageSpan::of(iova, len)?.covering_block();
         if self.cap.page_selective() && order <= self.cap.max_address_mask() {
-            let drain = (self.cap.drain_reads(), self.cap.drain_writes());
-            Ok((
-                format::iotlb_pages(domain, base, order, drain.0, drain.1),
-                true,
-            ))
+            Ok((format::iotlb_pages(domain, base, order), true))
         } else {
-            Ok((self.domain_iotlb(domain), false))
+            Ok((format::iotlb_domain(domain), false))
         }
     }
 
@@ -536,7 +524,7 @@ impl<'f, R: Registers> VtdUnit<'f, R> {
                 None => return Ok(()),
             },
         };
-        let descriptors = [format::context_device(id, source), self.domain_iotlb(id)];
+        let descriptors = [format::context_device(id, source), format::iotlb_domain(id)];
         if life.bindings.get(stream).is_some() {
             self.clear_context(life, source)
                 .map_err(|_| IommuError::Unconfirmed)?;
@@ -855,7 +843,7 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
         }
         // Nothing the unit cached for the id may outlive its tables, or
         // survive into the id's next owner.
-        self.invalidate(&[self.domain_iotlb(id)])
+        self.invalidate(&[format::iotlb_domain(id)])
             .map_err(|_| IommuError::Unconfirmed)?;
         self.domains.remove(u32::from(id));
         life.ids.release(u32::from(id), true);
@@ -879,7 +867,7 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
             format::context_high(id, self.levels),
         )?;
         life.bindings.hold(reserved, stream, u32::from(id));
-        let iotlb = self.domain_iotlb(id);
+        let iotlb = format::iotlb_domain(id);
         if let Err(err) = self.publish_context(&mut life, source, iotlb) {
             // The unit may already walk the entry, so it is taken back and
             // stays counted until that is confirmed.
@@ -914,7 +902,7 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
             format::context_high(id, self.levels),
         )?;
         life.bindings.silence(reserved, stream);
-        let iotlb = self.domain_iotlb(id);
+        let iotlb = format::iotlb_domain(id);
         self.publish_context(&mut life, source, iotlb)
     }
 
@@ -950,7 +938,7 @@ impl<R: Registers> IommuUnit for VtdUnit<'_, R> {
 
     fn sync(&self, domain: DomainId) -> Result<(), IommuError> {
         let id = domain.sixteen_bits()?;
-        let flush = [self.domain_iotlb(id)];
+        let flush = [format::iotlb_domain(id)];
         self.domains.confirm(
             u32::from(id),
             |table| table,

@@ -43,9 +43,9 @@
 //! # Lifecycle
 //!
 //! An entry is [`register`](AddressSpaceRegistry::register)ed when a
-//! task's `rxe` image is mapped (the loader's
-//! [`map_image`](tairix_kernel_mem::map_image) result handed to the
-//! spawner) and [`withdraw`](AddressSpaceRegistry::withdraw)n when the
+//! task's `rxe` image is mapped (the space
+//! [`build_process_image`](tairix_kernel_mem::build_process_image) filled) and
+//! [`withdraw`](AddressSpaceRegistry::withdraw)n when the
 //! task exits. Both are fail-closed: registering an id that is already
 //! present is refused rather than silently
 //! replacing a live mapping, and resolving an unknown id yields
@@ -94,6 +94,10 @@ use crate::rlimit::LimitSet;
 use crate::sleeplock::SleepLock;
 use crate::sysmem::SystemMemory;
 use crate::waitq::{WaitQueue, WakeKey};
+
+mod grants;
+
+use grants::{Grant, SpawnShare, TaskGrants};
 
 /// One thread's reserved user-stack span, with the process that owns it.
 ///
@@ -1580,127 +1584,6 @@ fn ordinary_index(fd: u32) -> Option<usize> {
     usize::try_from(fd).ok()?.checked_sub(STD_STREAM_COUNT)
 }
 
-/// One task's device-resource grants: the handles it may pass to
-/// `mmio_map`, each naming exactly one granted [`HwResource`].
-///
-/// Handles are minted per task, monotonically from `1` (handle `0` is the
-/// reserved invalid value and is never issued), and are never reused
-/// within a task's lifetime — so a stale handle from a reclaimed grant
-/// can never alias a later one. The whole record is dropped when the task
-/// is [`withdraw`](AddressSpaceRegistry::withdraw)n, so a reused [`ProcessId`]
-/// starts from an empty grant set and cannot inherit a dead task's windows
-/// (fail closed).
-#[derive(Default)]
-struct TaskGrants {
-    /// The next handle value to issue. Starts at `1`; only ever increases,
-    /// so handles are unique for the task's whole lifetime.
-    next_handle: u64,
-    /// The grant behind each issued handle.
-    by_handle: OrderedMap<u64, Grant>,
-    /// The region a drawing sandbox was handed at spawn, if this task is one.
-    spawn_share: Option<SpawnShare>,
-    /// How many grants the table held after it was last swept of released
-    /// regions.
-    swept: usize,
-}
-
-impl TaskGrants {
-    /// Drop every grant of a shared region `region_live` reports released,
-    /// returning how many went.
-    fn drop_released(&mut self, region_live: impl Fn(u64) -> bool) -> usize {
-        let before = self.by_handle.len();
-        self.by_handle
-            .retain(|_, grant| grant.region().is_none_or(&region_live));
-        self.swept = self.by_handle.len();
-        before - self.swept
-    }
-
-    /// Make room for one more region `grantor` delegates here, giving up those
-    /// it delegated that `region_live` reports released, or refuse it at
-    /// [`tairix_abi::SHM_GRANT_TO_MAX`]. A repeat of a grant held needs none.
-    fn make_room(
-        &mut self,
-        grantor: ProcId,
-        wanted: &HwResource,
-        region_live: impl Fn(u64) -> bool,
-    ) -> Result<(), Errno> {
-        let from = Some(grantor);
-        let repeat = existing_handle(&self.by_handle, |held| held.is_live_from(from, wanted));
-        if repeat.is_some() {
-            return Ok(());
-        }
-        let delegated = |by_handle: &OrderedMap<u64, Grant>| {
-            by_handle
-                .values()
-                .filter(|grant| grant.grantor == from && grant.region().is_some())
-                .count()
-        };
-        if delegated(&self.by_handle) < tairix_abi::SHM_GRANT_TO_MAX {
-            return Ok(());
-        }
-        self.by_handle
-            .retain(|_, grant| grant.grantor != from || grant.region().is_none_or(&region_live));
-        if delegated(&self.by_handle) < tairix_abi::SHM_GRANT_TO_MAX {
-            Ok(())
-        } else {
-            Err(Errno::LimitExceeded)
-        }
-    }
-}
-
-/// The grant a drawing sandbox was handed at spawn: what `share_map` maps,
-/// once.
-#[derive(Clone, Copy)]
-struct SpawnShare {
-    handle: u64,
-    grantor: ProcId,
-    claimed: bool,
-}
-
-/// One device-resource grant and where its authority comes from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Grant {
-    resource: HwResource,
-    /// The hardware-tree node whose device the authority reaches, or `None`
-    /// for authority no device's removal ends: a region or endpoint its
-    /// holder made, or one delegated from such.
-    origin: Option<u32>,
-    /// The process instance that delegated it, or `None` for a grant the
-    /// kernel minted its holder: a region or endpoint it made, or its node's.
-    grantor: Option<ProcId>,
-    /// The origin left the tree. A revoked grant authorises nothing; it stays
-    /// only until the holder's standing mappings and bindings of it are torn
-    /// down, so a revocation can tell which to tear down.
-    revoked: bool,
-}
-
-impl Grant {
-    /// The resource, while the grant still authorises it.
-    fn live(&self) -> Option<&HwResource> {
-        (!self.revoked).then_some(&self.resource)
-    }
-
-    /// What the grant charged its holder's address space: a DMA context's
-    /// tables.
-    fn charge(&self) -> u64 {
-        self.resource.dma_context().map_or(0, |(_, _, bytes)| bytes)
-    }
-
-    /// Whether this is `grantor`'s live grant of exactly `resource`: what a
-    /// repeated mint of it answers with.
-    fn is_live_from(&self, grantor: Option<ProcId>, resource: &HwResource) -> bool {
-        self.grantor == grantor && self.live() == Some(resource)
-    }
-
-    /// The shared region the grant names, if it names one.
-    fn region(&self) -> Option<u64> {
-        match self.resource.kind() {
-            Some(HwResourceKind::Shared) => Some(self.resource.base()),
-            _ => None,
-        }
-    }
-}
-
 /// What live grants covering a resource hand a grant delegated from them.
 #[derive(Clone, Copy)]
 struct Covered {
@@ -1914,20 +1797,14 @@ pub struct FileLocation {
     pub uid: u32,
 }
 
-/// The handle of the first entry in `by_handle` that `held` accepts — the
-/// duplicate suppression both delegation tables share.
+/// The handle of the first entry in `by_handle` that `held` accepts: the
+/// duplicate suppression of the file delegations minted to one task.
 ///
 /// Delegation conveys a *set* of authority, so re-granting something a
 /// recipient already holds must hand back the handle it already has rather
-/// than append a second entry. That is what bounds these kernel-side tables:
-/// without it a donor can drive an unbounded allocation in a victim's
-/// address-space record by repeating one delegation syscall. A grant matches
-/// on its live resource exactly, never on coverage, and a revoked one never
-/// absorbs a fresh grant; a file delegation matches on what it conveys.
-///
-/// Linear over a table whose length is, by virtue of this very check, the
-/// number of *distinct* authorities the task holds — a handful for a driver,
-/// and never grown by repetition.
+/// than append a second entry. That is what bounds the table: without it a
+/// donor can drive an unbounded allocation in a victim's record by repeating
+/// one delegation syscall.
 fn existing_handle<V>(by_handle: &OrderedMap<u64, V>, held: impl Fn(&V) -> bool) -> Option<u64> {
     by_handle
         .iter()
@@ -2692,27 +2569,12 @@ impl AddressSpaceRegistry {
             grantor,
             revoked: false,
         };
-        let mint = |entry: &mut TaskGrants, grant| {
-            if let Some(handle) = existing_handle(&entry.by_handle, |held| {
-                held.is_live_from(grantor, &resource)
-            }) {
-                // Held twice, it lasts as long as its longest-lived source; two
-                // node origins keep the first, over-revoking rather than under.
-                if origin.is_none() {
-                    if let Some(held) = entry.by_handle.get_mut(&handle) {
-                        held.origin = None;
-                    }
-                }
-                return Ok(handle);
-            }
-            mint_handle(&mut entry.next_handle, &mut entry.by_handle, grant)
-        };
         file_into(
             &mut self.grants,
             task,
             grant,
             |_, _| Errno::OutOfMemory,
-            mint,
+            TaskGrants::mint,
         )
     }
 
@@ -2802,9 +2664,7 @@ impl AddressSpaceRegistry {
     /// table within twice what it holds live, at a constant cost per grant.
     pub fn sweep_released(&mut self, task: ProcessId, region_live: impl Fn(u64) -> bool) -> usize {
         match self.grants.get_mut(&task) {
-            Some(entry) if entry.by_handle.len() > entry.swept.saturating_mul(2) => {
-                entry.drop_released(region_live)
-            }
+            Some(entry) if entry.wants_sweep() => entry.drop_released(region_live),
             _ => 0,
         }
     }
@@ -2812,14 +2672,11 @@ impl AddressSpaceRegistry {
     /// What `from`'s live grants covering `wanted` hand a grant delegated
     /// from them; `None` when no grant covers it.
     fn covered(&self, from: ProcessId, wanted: &HwResource) -> Option<Covered> {
-        self.grants
-            .get(&from)?
-            .by_handle
-            .values()
-            .filter(|grant| grant.live().is_some_and(|held| held.covers(wanted)))
-            .map(|grant| grant.origin)
-            .reduce(|kept, next| if next.is_none() { None } else { kept })
-            .map(|origin| Covered { origin })
+        let mut covering = self.grants.get(&from)?.covering(wanted);
+        let first = covering.next()?.origin;
+        let lasting = first.is_none() || covering.any(|grant| grant.origin.is_none());
+        let origin = first.filter(|_| !lasting);
+        Some(Covered { origin })
     }
 
     /// Hand `to`, a child being admitted, the shared region `region` from its
@@ -2880,10 +2737,11 @@ impl AddressSpaceRegistry {
     /// consumer's request line naming the same endpoint never counts.
     #[must_use]
     pub fn holds_link_duty(&self, task: ProcessId, endpoint: u64) -> bool {
-        self.live_grants(task).any(|grant| {
-            grant
-                .link_duty()
-                .is_ok_and(|duty| duty.endpoint() == endpoint)
+        self.grants.get(&task).is_some_and(|entry| {
+            entry.of_kind(HwResourceKind::LinkDuty).any(|grant| {
+                let duty = grant.resource.link_duty();
+                duty.is_ok_and(|duty| duty.endpoint() == endpoint)
+            })
         })
     }
 
@@ -2896,20 +2754,13 @@ impl AddressSpaceRegistry {
     /// calls this before it unbinds the endpoints, so a holder's next call
     /// fails closed rather than reaching the new instance.
     ///
-    /// A single pass over the grant tables rather than a reverse index:
-    /// teardown is a cold path, and an index would be a second source of truth
-    /// whose drift would reopen exactly this hole.
+    /// A pass over each table's endpoint grants rather than an index from
+    /// endpoint to holder: teardown is a cold path, and one would be a second
+    /// source of truth whose drift would reopen exactly this hole.
     pub fn revoke_endpoint_grants(&mut self, doomed: impl Fn(EndpointId) -> bool) -> usize {
-        let mut revoked = 0;
-        for entry in self.grants.values_mut() {
-            entry.by_handle.retain(|_, grant| {
-                let doomed = grant.resource.kind() == Some(HwResourceKind::Endpoint)
-                    && doomed(EndpointId(grant.resource.base()));
-                revoked += usize::from(doomed);
-                !doomed
-            });
-        }
-        revoked
+        let doomed = |id| doomed(EndpointId(id));
+        let entries = self.grants.values_mut();
+        entries.map(|entry| entry.drop_endpoints(doomed)).sum()
     }
 
     /// Revoke, in every task, each live grant whose origin is one of
@@ -2921,19 +2772,9 @@ impl AddressSpaceRegistry {
     /// `nodes` is credited its owner's first DMA domain, which ends with the
     /// node as its contexts do.
     pub fn revoke_node_grants(&mut self, nodes: &[u32]) -> usize {
-        let mut revoked = 0;
-        for entry in self.grants.values_mut() {
-            for grant in entry.by_handle.values_mut() {
-                if !grant.revoked
-                    && grant
-                        .origin
-                        .is_some_and(|origin| nodes.binary_search(&origin).is_ok())
-                {
-                    grant.revoked = true;
-                    revoked += 1;
-                }
-            }
-        }
+        let gone = |origin| nodes.binary_search(&origin).is_ok();
+        let entries = self.grants.values_mut();
+        let revoked = entries.map(|entry| entry.revoke(gone)).sum();
         for (task, driver) in &mut self.loaded_nodes {
             if nodes.binary_search(&driver.node).is_err() {
                 continue;
@@ -2961,7 +2802,7 @@ impl AddressSpaceRegistry {
             None => self.grants.range(..),
         };
         holders
-            .find(|(_, entry)| entry.by_handle.values().any(|grant| grant.revoked))
+            .find(|(_, entry)| entry.since(0).any(|(_, grant)| grant.revoked))
             .map(|(&task, _)| task)
     }
 
@@ -2976,10 +2817,9 @@ impl AddressSpaceRegistry {
         let from = after.map_or(Some(0), |handle| handle.checked_add(1))?;
         self.grants
             .get(&task)?
-            .by_handle
-            .range(from..)
+            .since(from)
             .find(|(_, grant)| grant.revoked)
-            .map(|(&handle, grant)| (handle, grant.resource))
+            .map(|(handle, grant)| (handle, grant.resource))
     }
 
     /// Drop every revoked grant of `task`, once its holder's standing
@@ -2989,15 +2829,13 @@ impl AddressSpaceRegistry {
         let Some(entry) = self.grants.get_mut(&task) else {
             return 0;
         };
-        let before = entry.by_handle.len();
         let mut charged = 0u64;
-        entry.by_handle.retain(|_, grant| {
+        let retired = entry.retain(|grant| {
             if grant.revoked {
                 charged = charged.saturating_add(grant.charge());
             }
             !grant.revoked
         });
-        let retired = before - entry.by_handle.len();
         self.credit_aspace_bytes(task, charged);
         retired
     }
@@ -3007,8 +2845,11 @@ impl AddressSpaceRegistry {
     /// ([`HwResourceKind::is_window`]) wholly containing it.
     #[must_use]
     pub fn maps_window(&self, task: ProcessId, phys: u64, len: u64) -> bool {
-        self.live_grants(task).any(|grant| {
-            grant.kind().is_some_and(HwResourceKind::is_window) && grant.spans(phys, len)
+        self.grants.get(&task).is_some_and(|entry| {
+            entry.beside_ids().any(|grant| {
+                let window = grant.resource.kind().is_some_and(HwResourceKind::is_window);
+                window && grant.resource.spans(phys, len)
+            })
         })
     }
 
@@ -3017,20 +2858,14 @@ impl AddressSpaceRegistry {
     #[must_use]
     pub fn region_conferred_live(&self, region: u64) -> bool {
         let wanted = HwResource::shared(region);
-        self.grants.values().any(|entry| {
-            entry
-                .by_handle
-                .values()
-                .any(|grant| grant.origin.is_some() && grant.live() == Some(&wanted))
-        })
+        let mut entries = self.grants.values();
+        entries.any(|entry| entry.covering(&wanted).any(|grant| grant.origin.is_some()))
     }
 
     /// Whether a live grant of `task` names interrupt line `line`.
     #[must_use]
     pub fn holds_irq_line(&self, task: ProcessId, line: u32) -> bool {
-        self.live_grants(task).any(|grant| {
-            grant.kind() == Some(HwResourceKind::Irq) && grant.spans(u64::from(line), 1)
-        })
+        self.irqs_naming(task, line).next().is_some()
     }
 
     /// How `task`'s grant signals `line`: by edges where a wired grant naming
@@ -3039,8 +2874,8 @@ impl AddressSpaceRegistry {
     #[must_use]
     pub fn irq_trigger(&self, task: ProcessId, line: u32) -> tairix_kernel_irq::Trigger {
         let edge = self
-            .live_grants(task)
-            .any(|grant| grant.is_edge_triggered() && grant.spans(u64::from(line), 1));
+            .irqs_naming(task, line)
+            .any(|grant| grant.resource.is_edge_triggered());
         if edge {
             tairix_kernel_irq::Trigger::Edge
         } else {
@@ -3052,20 +2887,18 @@ impl AddressSpaceRegistry {
     /// device that raises it by holding a pin, not by a message.
     #[must_use]
     pub fn wired_irq_origin(&self, task: ProcessId, line: u32) -> Option<u32> {
-        let entry = self.grants.get(&task)?;
-        entry.by_handle.values().find_map(|grant| {
-            let held = grant.live()?;
-            let wired = held.kind() == Some(HwResourceKind::Irq) && !held.is_message();
-            (wired && held.spans(u64::from(line), 1)).then_some(grant.origin)?
-        })
+        self.irqs_naming(task, line)
+            .filter(|grant| !grant.resource.is_message())
+            .find_map(|grant| grant.origin)
     }
 
-    /// `task`'s grants that still authorise, in handle order.
-    fn live_grants(&self, task: ProcessId) -> impl Iterator<Item = &HwResource> + '_ {
+    /// `task`'s live grants naming interrupt line `line`.
+    fn irqs_naming(&self, task: ProcessId, line: u32) -> impl Iterator<Item = &Grant> + '_ {
         self.grants
             .get(&task)
             .into_iter()
-            .flat_map(|entry| entry.by_handle.values().filter_map(Grant::live))
+            .flat_map(|entry| entry.of_kind(HwResourceKind::Irq))
+            .filter(move |grant| grant.resource.spans(u64::from(line), 1))
     }
 
     /// Record `space` as `task`'s live address space, so a revocation can
@@ -3103,12 +2936,7 @@ impl AddressSpaceRegistry {
     /// this is the security spine of every handle-taking device syscall.
     #[must_use]
     pub fn grant(&self, task: ProcessId, handle: u64) -> Option<HwResource> {
-        self.grants
-            .get(&task)?
-            .by_handle
-            .get(&handle)?
-            .live()
-            .copied()
+        self.grants.get(&task)?.get(handle)?.live().copied()
     }
 
     /// Take `task`'s grant `handle` out of its table, revoked or not, crediting
@@ -3118,7 +2946,7 @@ impl AddressSpaceRegistry {
         let dropped = self
             .grants
             .get_mut(&task)
-            .and_then(|entry| entry.by_handle.remove(&handle));
+            .and_then(|entry| entry.remove(handle));
         if let Some(grant) = dropped {
             self.credit_aspace_bytes(task, grant.charge());
         }
@@ -3137,7 +2965,7 @@ impl AddressSpaceRegistry {
         handle: u64,
         grantor: Option<ProcId>,
     ) -> Option<HwResource> {
-        let grant = self.grants.get(&task)?.by_handle.get(&handle)?;
+        let grant = self.grants.get(&task)?.get(handle)?;
         if grant.grantor != grantor {
             return None;
         }
@@ -3158,13 +2986,10 @@ impl AddressSpaceRegistry {
     pub fn grants_to_le_bytes(&self, task: ProcessId) -> Result<Vec<u8>, Errno> {
         let mut out = Vec::new();
         if let Some(entry) = self.grants.get(&task) {
-            let wanted = entry
-                .by_handle
-                .len()
-                .saturating_mul(GrantedResource::WIRE_LEN);
+            let wanted = entry.len().saturating_mul(GrantedResource::WIRE_LEN);
             out.try_reserve_exact(wanted)
                 .map_err(|_| Errno::OutOfMemory)?;
-            for (&handle, grant) in &entry.by_handle {
+            for (handle, grant) in entry.since(0) {
                 if let Some(&resource) = grant.live() {
                     out.extend_from_slice(&GrantedResource::new(handle, resource).to_le_bytes());
                 }
@@ -3188,10 +3013,9 @@ impl AddressSpaceRegistry {
         node: u32,
     ) -> bool {
         self.grants.get(&task).is_some_and(|entry| {
-            entry.by_handle.values().any(|grant| {
-                grant.origin.is_none_or(|origin| origin == node)
-                    && grant.live().is_some_and(|held| held.covers(resource))
-            })
+            entry
+                .covering(resource)
+                .any(|grant| grant.origin.is_none_or(|origin| origin == node))
         })
     }
 
@@ -3204,7 +3028,8 @@ impl AddressSpaceRegistry {
     /// caller id, never a caller-supplied value.
     #[must_use]
     pub fn grant_covers(&self, task: ProcessId, resource: &HwResource) -> bool {
-        self.live_grants(task).any(|grant| grant.covers(resource))
+        let entry = self.grants.get(&task);
+        entry.is_some_and(|entry| entry.covering(resource).next().is_some())
     }
 
     /// Establish `task`'s standard-stream descriptor table.
@@ -3874,7 +3699,7 @@ impl AddressSpaceRegistry {
     #[cfg(test)]
     pub(crate) fn spend_grant_handles(&mut self, task: ProcessId) {
         if let Some(grants) = self.grants.get_mut(&task) {
-            grants.next_handle = u64::MAX;
+            grants.spend_handles();
         }
     }
 
@@ -6331,6 +6156,24 @@ mod tests {
             "only a region's grant goes"
         );
         assert_eq!(reg.sweep_released(ProcessId(6), |_| false), 0);
+    }
+
+    /// A holder given a region both by a device's node and by the process that
+    /// made it passes on the authority that lasts.
+    #[test]
+    fn a_delegation_lasts_where_one_of_its_sources_does() {
+        let region = HwResource::shared(0x51);
+        let (maker, holder, next) = (ProcessId(2), ProcessId(5), ProcessId(6));
+        let mut reg = registry_with(&[5, 6]);
+        reg.mint_node_grant(holder, region, 7).unwrap();
+        reg.mint_grant(maker, region).unwrap();
+        reg.delegate_grant(maker, instance_of(maker), holder, region)
+            .unwrap();
+        let onward = reg
+            .delegate_grant(holder, instance_of(holder), next, region)
+            .unwrap();
+        assert_eq!(reg.revoke_node_grants(&[7]), 1, "the device's own alone");
+        assert_eq!(reg.grant(next, onward), Some(region));
     }
 
     #[test]

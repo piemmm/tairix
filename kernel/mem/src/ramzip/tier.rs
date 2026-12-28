@@ -31,7 +31,6 @@ use tairix_collections::OrderedMap;
 use tairix_log::Sink;
 use tairix_reclaim::{FreeMemorySource, MemoryPressure, PressureBand};
 
-use crate::anon::zero_frame;
 use crate::frame::{FrameAllocator, PAGE_SIZE};
 use crate::phys::PhysMap;
 use crate::pressure::{ramzip_handoff, EscalationStep, RamzipHandoff};

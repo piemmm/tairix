@@ -2,12 +2,13 @@
 //! `mem_map`/`mem_unmap`, for the memory vertical
 //! (`tests/integration/mem_vertical`).
 //!
-//! It maps a region where the kernel places it, verifies a pattern there and
-//! gives it back; then maps a region `FIXED` at the address its argument
-//! vector names, verifies it, unmaps it, and reads it, which must kill it with
-//! a fault, since nothing holds the range any more. Each failure before that
-//! read exits with a distinct status, which the vertical reports. On the host
-//! it is an inert stub so the host tooling still covers the crate.
+//! It maps a region where the kernel places it, which must read as zeros,
+//! verifies a pattern there and gives it back; then maps a region `FIXED` at the
+//! address its argument vector names, which must read as zeros too though its
+//! memory may be the first's, verifies it, unmaps it, and reads it, which must
+//! kill it with a fault, since nothing holds the range any more. Each failure
+//! before that read exits with a distinct status, which the vertical reports.
+//! On the host it is an inert stub so the host tooling still covers the crate.
 
 #![cfg_attr(freestanding, no_std)]
 #![cfg_attr(freestanding, no_main)]
@@ -37,6 +38,10 @@ mod program {
     const FAIL_UNMAP: i32 = 17;
     /// The released range still read.
     const FAIL_NO_FAULT: i32 = 18;
+    /// The placed region held something as it was mapped.
+    const FAIL_PLACED_STALE: i32 = 19;
+    /// The `FIXED` region held something as it was mapped.
+    const FAIL_FIXED_STALE: i32 = 20;
 
     const fn pattern_byte(i: usize) -> u8 {
         (i.to_le_bytes()[0] ^ 0xA5).wrapping_add(0x11)
@@ -47,6 +52,13 @@ mod program {
         usize::try_from(base)
             .ok()
             .map(core::ptr::with_exposed_provenance_mut::<u8>)
+    }
+
+    /// Whether the `REGION_LEN` bytes at `region`, just mapped, read as zeros.
+    fn reads_zero(region: *mut u8) -> bool {
+        // SAFETY: `region` names a `REGION_LEN`-byte mapping the caller just
+        // made, which nothing else in this program refers to.
+        (0..REGION_LEN).all(|i| unsafe { region.add(i).read_volatile() } == 0)
     }
 
     /// Whether the `REGION_LEN` bytes at `region` hold the pattern once it is
@@ -65,7 +77,13 @@ mod program {
         let Ok(placed) = u64::try_from(tairix_rt::mem_map(REGION_LEN, MapFlags::empty(), 0)) else {
             return FAIL_PLACE;
         };
-        if !region(placed).is_some_and(holds_pattern) {
+        let Some(first) = region(placed) else {
+            return FAIL_PLACE;
+        };
+        if !reads_zero(first) {
+            return FAIL_PLACED_STALE;
+        }
+        if !holds_pattern(first) {
             return FAIL_PLACED_VERIFY;
         }
         if tairix_rt::mem_unmap(placed, REGION_LEN) != 0 {
@@ -81,6 +99,9 @@ mod program {
         let Some(region) = region(fixed) else {
             return FAIL_FIXED;
         };
+        if !reads_zero(region) {
+            return FAIL_FIXED_STALE;
+        }
         if !holds_pattern(region) {
             return FAIL_VERIFY;
         }

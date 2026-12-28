@@ -1159,6 +1159,10 @@ impl PhysMap for DeviceWindows {
     /// Device memory is never cached, so there is no alias to clean.
     fn clean_invalidate(&self, _phys: PhysAddr, _len: usize) {}
 
+    fn cleans_caches(&self) -> bool {
+        false
+    }
+
     /// Register windows are never executed.
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {}
 

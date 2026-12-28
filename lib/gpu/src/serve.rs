@@ -35,6 +35,7 @@ use tairix_spirv::{Admitted, Module, SpecValue, MAX_BINDINGS, MAX_SPECIALIZED};
 
 use crate::binding::{Named, SetRequest};
 use crate::command::{Command, Recorded};
+use crate::hardware::ClientRegion;
 use crate::host::{ExportId, Served};
 use crate::memory::Charge;
 use crate::model::{
@@ -845,6 +846,7 @@ impl Server {
             | GpuOp::MemoryUsed
             | GpuOp::Release => self.run_device(job),
             GpuOp::Allocate
+            | GpuOp::MapClient
             | GpuOp::Write
             | GpuOp::Read
             | GpuOp::Export
@@ -925,6 +927,21 @@ impl Server {
             GpuOp::Allocate => {
                 let ops::Allocate { context, desc } = decode(body)?;
                 let key = self.host.allocate(self.context(caller, context)?, &desc)?;
+                done(&ops::Made::of(key))?
+            }
+            GpuOp::MapClient => {
+                let ops::MapClient {
+                    context,
+                    grant,
+                    len,
+                } = decode(body)?;
+                let region = ClientRegion {
+                    client: caller,
+                    grant,
+                };
+                let key = self
+                    .host
+                    .map_granted(self.context(caller, context)?, region, len)?;
                 done(&ops::Made::of(key))?
             }
             GpuOp::Write => {

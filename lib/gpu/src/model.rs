@@ -1152,6 +1152,11 @@ impl<B: Backend> Model<B> {
             .allocations
             .get(allocation)
             .ok_or(Error::Stale)?;
+        // A client lent its own memory to the context that maps it alone.
+        let kind = self.info.memory_type(held.memory_type)?;
+        if kind.properties.contains(MemoryProperties::CLIENT) {
+            return Err(Error::Usage);
+        }
         let memory = Arc::clone(&held.memory);
         let desc = AllocationDesc {
             size: held.size,
@@ -1248,7 +1253,7 @@ impl<B: Backend> Model<B> {
     }
 
     /// A buffer over `size` bytes at `offset` into the allocation, used only
-    /// as `usage` says.
+    /// as `usage` says: over a client's own memory, only to transfer.
     pub(crate) fn create_buffer(
         &mut self,
         key: ContextKey,
@@ -1272,6 +1277,12 @@ impl<B: Backend> Model<B> {
                 .allocations
                 .get(allocation)
                 .ok_or(Error::Stale)?;
+            let kind = self.info.memory_type(held.memory_type)?;
+            if kind.properties.contains(MemoryProperties::CLIENT)
+                && !BufferUsage::CLIENT.contains(usage)
+            {
+                return Err(Error::Usage);
+            }
             if offset.checked_add(size).is_none_or(|end| end > held.size) {
                 return Err(Error::OutOfRange);
             }

@@ -15,8 +15,9 @@
 //! away; the region is retired instead, so it can never carry another
 //! device's data. Only a region a node still in the tree also confers (a
 //! transport a parent republished) outlives the removed session: a holder's
-//! mappings of it are withdrawn and the holder killed, since its pointers
-//! into them could otherwise alias whatever is mapped there next.
+//! mappings of it, and its device's, are withdrawn and the holder killed,
+//! since its pointers into them could otherwise alias whatever is mapped there
+//! next.
 //!
 //! Tree removal precedes revocation, and admission checks the tree after it
 //! mints, so a driver admitted during a removal is revoked here or refused
@@ -162,7 +163,8 @@ impl Revoker<'_> {
     }
 
     /// Settle `holder`'s revoked grant for shared region `region`, returning
-    /// whether its mappings were left in place.
+    /// whether its mappings were left in place. One that cannot be withdrawn
+    /// stops none of the others being.
     fn withdraw_region(
         &self,
         holder: ProcessId,
@@ -178,18 +180,28 @@ impl Revoker<'_> {
             crate::sharedreg::retire(region);
             return Ok(true);
         }
-        let Some(space) = space.filter(|_| !covered) else {
+        if covered {
             return Ok(true);
+        }
+        let mut outcome = Ok(true);
+        let mut withdrawn = |by: Result<(), Errno>| match by {
+            Ok(()) => outcome = outcome.map(|_| false),
+            Err(Errno::NotFound) => {}
+            Err(err) => outcome = outcome.and(Err(err)),
         };
-        let mut kept = true;
-        while let Some(base) = crate::sharedreg::mapping_of(holder, region) {
-            match self.unmap_mapping(holder, space, base, region) {
-                Ok(()) => kept = false,
-                Err(Errno::NotFound) => {}
-                Err(err) => return Err(err),
+        // Its device goes on reading and writing the region where it is mapped
+        // one, whatever becomes of the holder's own memory.
+        let mut after = None;
+        while let Some(place) = crate::sharedreg::next_device_place(holder, region, after) {
+            withdrawn(self.unmap_device(holder, place));
+            after = Some(place);
+        }
+        if let Some(space) = space {
+            while let Some(base) = crate::sharedreg::mapping_of(holder, region) {
+                withdrawn(self.unmap_mapping(holder, space, base, region));
             }
         }
-        Ok(kept)
+        outcome
     }
 
     /// Keep `process`'s binding `handle` of `line` only while a grant still
@@ -264,6 +276,20 @@ impl Revoker<'_> {
         Ok(())
     }
 
+    /// Withdraw the region mapped at `place` of `holder`'s device from the
+    /// device.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::sharedreg::unmap_device`].
+    pub(crate) fn unmap_device(
+        &self,
+        holder: ProcessId,
+        place: crate::sharedreg::DevicePlace,
+    ) -> Result<(), Errno> {
+        crate::sharedreg::unmap_device(self.shared, holder, place)
+    }
+
     /// Unmap every device window of `holder` that no grant it still holds
     /// authorises.
     ///
@@ -332,11 +358,12 @@ mod tests {
     use tairix_abi::hwtree::HwResource;
     use tairix_kernel_irq::WaitStep;
     use tairix_kernel_mem::{
-        LiveSpaceError, LiveUserSpace, MmioError, Page, PhysAddr, PhysMap, RecordedRemote,
-        SharedMemory, SimPhysMap, VirtAddr, PAGE_SIZE,
+        DmaCustodian, LiveSpaceError, LiveUserSpace, MmioError, Page, PhysAddr, PhysMap,
+        RecordedRemote, Retire, SharedMemory, SimPhysMap, Unpublished, VirtAddr, PAGE_SIZE,
     };
 
     use crate::devres::SharedChunk;
+    use crate::sharedreg::tests::device::Machine;
 
     /// What the kernel did, in the order it did it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,12 +425,12 @@ mod tests {
                 .with(|live| live.map_shared_chunks(&chunks, memory))
                 .map_err(live_errno)
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
+        fn unmap_region(&self, base: u64, len: usize, _: &mut dyn Retire) -> Result<(), Errno> {
             self.space
                 .with(|live| live.unmap_shared(base, len))
                 .map_err(live_errno)
         }
-        fn free_region(&self, chunks: &[SharedChunk], _memory: SharedMemory) {
+        fn free_region(&self, chunks: &[SharedChunk], _device: Option<&DmaCustodian>) {
             for chunk in chunks {
                 record(Event::Freed(chunk.phys_base));
             }
@@ -628,9 +655,11 @@ mod tests {
         let owner_space = fx.with_space(owner, crate::procspace::host_test_space!(Some(&REMOTE)));
         let holder_space = fx.with_space(holder, crate::procspace::host_test_space!(Some(&REMOTE)));
         let (owner_fac, holder_fac) = (IntoSpace::new(&owner_space), IntoSpace::new(&holder_space));
-        let (owner_va, region) = crate::sharedreg::create(&owner_fac, owner, 1).expect("created");
+        let (owner_va, region) =
+            crate::sharedreg::create(&owner_fac, owner, 1, &mut Unpublished).expect("created");
         let (holder_va, _) =
-            crate::sharedreg::map(&holder_fac, holder, region, usize::MAX).expect("mapped");
+            crate::sharedreg::map(&holder_fac, holder, region, usize::MAX, &mut Unpublished)
+                .expect("mapped");
         fx.aspaces
             .write()
             .mint_node_grant(holder, HwResource::shared(region), 7)
@@ -669,7 +698,14 @@ mod tests {
         assert!(fx.snapshot_maps(m.holder, m.holder_va));
         assert!(crate::sharedreg::is_retired(m.region));
         assert_eq!(
-            crate::sharedreg::map(&m.holder_fac, m.holder, m.region, usize::MAX).err(),
+            crate::sharedreg::map(
+                &m.holder_fac,
+                m.holder,
+                m.region,
+                usize::MAX,
+                &mut Unpublished
+            )
+            .err(),
             Some(Errno::PermissionDenied),
             "nothing new reaches it"
         );
@@ -677,9 +713,13 @@ mod tests {
         assert!(fx.kills.0.lock().unwrap().is_empty());
 
         drop(
-            crate::sharedreg::unmap(&m.holder_fac, m.holder, m.holder_va).expect("holder lets go"),
+            crate::sharedreg::unmap(&m.holder_fac, m.holder, m.holder_va, &mut Unpublished)
+                .expect("holder lets go"),
         );
-        drop(crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va).expect("owner lets go"));
+        drop(
+            crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va, &mut Unpublished)
+                .expect("owner lets go"),
+        );
         assert_eq!(events(), [Event::Freed(0x2000_0000)]);
     }
 
@@ -693,7 +733,10 @@ mod tests {
             .write()
             .mint_node_grant(parent_driver, HwResource::shared(m.region), 8)
             .expect("recorded");
-        drop(crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va).expect("owner lets go"));
+        drop(
+            crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va, &mut Unpublished)
+                .expect("owner lets go"),
+        );
         assert!(events().is_empty(), "the holder's reference keeps it");
 
         let revoked = fx.revoker(&m.holder_fac).revoke(&[7]);
@@ -724,6 +767,90 @@ mod tests {
         );
     }
 
+    /// `m`'s region mapped into its holder's device of `machine` too, and
+    /// conferred by a node that stays.
+    fn give_to_device(
+        fx: &Fixture,
+        m: &Mapped,
+        machine: &'static Machine,
+    ) -> crate::sharedreg::DevicePlace {
+        fx.aspaces
+            .write()
+            .mint_node_grant(
+                task(crate::test_boot::claim_peer_task()),
+                HwResource::shared(m.region),
+                8,
+            )
+            .expect("recorded");
+        crate::sharedreg::map_device(
+            &m.holder_fac,
+            m.holder,
+            (m.region, 1),
+            machine.device(1, tairix_abi::DmaCoherence::Snooped),
+            (0, tairix_abi::driver::DmaAccess::ReadWrite),
+        )
+        .expect("mapped")
+    }
+
+    /// Let everything of `m` go, the holder's device's reach confirmed gone.
+    fn let_go(m: &Mapped, machine: &Machine) {
+        machine.confirms(true);
+        assert_eq!(
+            crate::sharedreg::reclaim_process(&m.holder_fac, m.holder),
+            0
+        );
+        assert_eq!(crate::sharedreg::reclaim_process(&m.owner_fac, m.owner), 0);
+        assert!(events().contains(&Event::Freed(0x2000_0000)));
+    }
+
+    /// A region a device's unit cannot confirm it lost ends its holder, whose
+    /// own mapping of it goes all the same. Regression: the withdrawal stopped
+    /// there and left the holder reading the region until its end.
+    #[test]
+    fn a_device_that_may_keep_a_region_stops_nothing_else_being_withdrawn() {
+        let fx = Fixture::new();
+        let m = map_through_node_7(&fx);
+        let machine = Machine::new();
+        let place = give_to_device(&fx, &m, machine);
+        machine.confirms(false);
+
+        assert_eq!(fx.revoker(&m.holder_fac).revoke(&[7]).killed, 1);
+        assert_eq!(crate::sharedreg::mapping_of(m.holder, m.region), None);
+        assert!(!translates(&m.holder_space, m.holder_va));
+        assert_eq!(
+            crate::sharedreg::next_device_place(m.holder, m.region, None),
+            Some(place),
+            "the device may reach it still"
+        );
+        assert_eq!(*fx.kills.0.lock().unwrap(), [m.holder]);
+        let_go(&m, machine);
+    }
+
+    /// A driver may be taking the region back from its device as its grant for
+    /// it is revoked: the device may keep it, so the driver ends though it maps
+    /// none of it itself. Regression: the revocation found no mapping there and
+    /// let it live.
+    #[test]
+    fn a_region_its_device_is_losing_as_it_is_revoked_ends_its_holder() {
+        let fx: &'static Fixture = crate::forever(Box::new(Fixture::new()));
+        let m: &'static Mapped = crate::forever(Box::new(map_through_node_7(fx)));
+        drop(
+            crate::sharedreg::unmap(&m.holder_fac, m.holder, m.holder_va, &mut Unpublished)
+                .expect("its own"),
+        );
+        let machine = Machine::new();
+        let place = give_to_device(fx, m, machine);
+        machine.confirms(false);
+        machine.as_it_unmaps(Box::new(move || {
+            assert_eq!(fx.revoker(&m.holder_fac).revoke(&[7]).killed, 1);
+        }));
+
+        let unmapped = crate::sharedreg::unmap_device(&m.holder_fac, m.holder, place);
+        assert_eq!(unmapped, Err(Errno::DeviceFault));
+        assert_eq!(*fx.kills.0.lock().unwrap(), [m.holder]);
+        let_go(m, machine);
+    }
+
     #[test]
     fn a_region_a_lasting_grant_still_covers_stays_mapped() {
         let fx = Fixture::new();
@@ -752,9 +879,13 @@ mod tests {
         assert!(events().is_empty());
 
         drop(
-            crate::sharedreg::unmap(&m.holder_fac, m.holder, m.holder_va).expect("holder lets go"),
+            crate::sharedreg::unmap(&m.holder_fac, m.holder, m.holder_va, &mut Unpublished)
+                .expect("holder lets go"),
         );
-        drop(crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va).expect("owner lets go"));
+        drop(
+            crate::sharedreg::unmap(&m.owner_fac, m.owner, m.owner_va, &mut Unpublished)
+                .expect("owner lets go"),
+        );
     }
 
     #[test]

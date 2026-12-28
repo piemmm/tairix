@@ -1615,11 +1615,11 @@ the critical path and land first.
     impossible to destroy an endpoint without withdrawing the authority naming
     it, and id reuse is safe by construction. A call on a revoked grant fails
     closed, never retargets; the withdrawal is audited
-    (`AuditEvent::CallEndpointGrantsRevoked`, 3052). Deliberately a single pass
-    over the grant tables rather than a reverse `endpoint -> holders` index:
-    teardown is a cold path, and an index would be a second source of truth to
-    keep in step across every mint/withdrawal/revocation whose desync would
-    silently reopen the hole.
+    (`AuditEvent::CallEndpointGrantsRevoked`, 3052). Deliberately a pass over
+    each table's endpoint grants rather than a reverse `endpoint -> holders`
+    index: teardown is a cold path, and an index would be a second source of
+    truth to keep in step across every mint/withdrawal/revocation whose desync
+    would silently reopen the hole.
   - **Unbounded grant minting.** `mint_grant` inserted a fresh handle on every
     call into the *recipient's* growable table, so a donor holding one grant
     could call a delegation syscall in a loop and grow a victim's kernel-side
@@ -1633,14 +1633,12 @@ the critical path and land first.
   - **The same hole in the file-delegation table** (found while fixing the
     above, so owned by the same change, §2.18): `mint_fd_delegation` appended
     unconditionally, so any `CAP_FS_ACCESS` holder could grow a victim's pending
-    `fd_grant` table without limit. Same rule, one shared definition
-    (`aspace::existing_handle`, so the two tables' notion of "already held"
-    cannot drift): re-granting a delegation that is **still pending** returns
-    the pending handle. Sound because a pending delegation conveys exactly one
-    right and these descriptors carry no position (every read names its own
-    offset), so a second identical entry conveys nothing the first does not;
-    once redeemed the entry is consumed, so a later grant of the same file
-    legitimately mints afresh.
+    `fd_grant` table without limit. Same rule: re-granting a delegation that is
+    **still pending** returns the pending handle. Sound because a pending
+    delegation conveys exactly one right and these descriptors carry no position
+    (every read names its own offset), so a second identical entry conveys
+    nothing the first does not; once redeemed the entry is consumed, so a later
+    grant of the same file legitimately mints afresh.
 - **IO6b — `call_grant`, the endpoint half of grant delegation. done.**
   Syscall 106 (two `IpcEndpoint` args, `U64` handle-or-`-errno` return,
   `required_capability: CAP_IPC_ENDPOINT` — the capability

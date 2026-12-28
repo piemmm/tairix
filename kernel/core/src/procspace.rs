@@ -183,40 +183,71 @@ pub fn new_space_tlb(
 #[cfg(test)]
 pub(crate) const HOST_USER_VA_TOP: u64 = 1 << 39;
 
+#[cfg(test)]
+use tairix_kernel_mem::{FrameAllocator, PhysAddr, SimPhysMap, PAGE_SIZE};
+
+/// The simulated RAM host test spaces share, and the frame pool over it.
+#[cfg(test)]
+pub(crate) struct TestRam {
+    frames: tairix_sync::OnceCell<FrameAllocator>,
+    sim: tairix_sync::OnceCell<SimPhysMap>,
+}
+
+#[cfg(test)]
+impl TestRam {
+    const START: PhysAddr = PhysAddr::new((PAGE_SIZE * 16) as u64);
+    const BYTES: usize = 256 * PAGE_SIZE;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            frames: tairix_sync::OnceCell::new(),
+            sim: tairix_sync::OnceCell::new(),
+        }
+    }
+
+    /// The pool every space over this RAM draws on.
+    pub(crate) fn frames(&'static self) -> &'static FrameAllocator {
+        use tairix_kernel_mem::{BootMemoryMap, MemoryRegion, RegionKind};
+        self.frames
+            .get_or_try_init(|| {
+                let mut map = BootMemoryMap::new();
+                map.push(MemoryRegion {
+                    kind: RegionKind::Usable,
+                    start: Self::START,
+                    length: Self::BYTES as u64,
+                });
+                FrameAllocator::new(&map)
+            })
+            .expect("allocator")
+    }
+
+    fn sim(&'static self) -> &'static SimPhysMap {
+        let fresh = || SimPhysMap::new(Self::START, Self::BYTES);
+        self.sim
+            .get_or_try_init(|| Ok::<_, core::convert::Infallible>(fresh()))
+            .expect("infallible")
+    }
+}
+
 /// A host [`LiveSpace`](tairix_kernel_mem::LiveSpace) over simulated RAM — the
 /// production space over the host page-table and physical-map doubles, so a
 /// test exercises the real thing rather than a bespoke stub.
 ///
-/// Takes the caller's own frame pool, which the `host_test_space!` macro
+/// Takes the caller's own RAM, which the `host_test_space!` macro
 /// declares, and the reach its unmaps shoot other CPUs down through. Use that
 /// macro rather than calling this directly.
 #[cfg(test)]
 pub(crate) fn host_test_space_over(
-    pool: &'static tairix_sync::OnceCell<tairix_kernel_mem::FrameAllocator>,
+    ram: &'static TestRam,
     remote: Option<&'static (dyn CrossCpuTlbShootdown + Sync)>,
 ) -> Box<dyn LiveUserSpace + Send> {
-    use tairix_kernel_mem::{
-        AddressSpace, BootMemoryMap, FrameAllocator, HostPageTable, LiveSpace, MemoryRegion,
-        PhysAddr, RegionKind, SimPhysMap, VirtAddr, PAGE_SIZE,
-    };
+    use tairix_kernel_mem::{AddressSpace, HostPageTable, LiveSpace, VirtAddr};
 
-    let frames: &'static FrameAllocator = pool
-        .get_or_try_init(|| {
-            let mut map = BootMemoryMap::new();
-            map.push(MemoryRegion {
-                kind: RegionKind::Usable,
-                start: PhysAddr::new((PAGE_SIZE * 16) as u64),
-                length: (256 * PAGE_SIZE) as u64,
-            });
-            FrameAllocator::new(&map)
-        })
-        .expect("allocator");
-    let sim = SimPhysMap::new(PhysAddr::new((PAGE_SIZE * 16) as u64), 256 * PAGE_SIZE);
     let live = LiveSpace::new(
         AddressSpace::new(HostPageTable::new()),
         new_space_tlb(remote).expect("the set allocates"),
-        sim,
-        frames,
+        ram.sim(),
+        ram.frames(),
         VirtAddr::new(0x4000_0000),
         8,
         VirtAddr::new(0x5000_0000),
@@ -235,11 +266,11 @@ pub(crate) fn host_test_space_over(
     Box::new(live)
 }
 
-/// A host process space over this call site's **own** frame pool.
+/// A host process space over this call site's **own** RAM.
 ///
 /// `LiveSpace` borrows its allocator for `'static`. A leaked box would supply
 /// that, but the interpreter cannot tell a deliberately leaked fixture from a
-/// real leak, so the pool is a `static` — one per expansion, so no two
+/// real leak, so the RAM is a `static` — one per expansion, so no two
 /// concurrently-running tests share a frame budget.
 #[cfg(test)]
 macro_rules! host_test_space {
@@ -247,9 +278,8 @@ macro_rules! host_test_space {
         $crate::procspace::host_test_space!(None)
     };
     ($remote:expr) => {{
-        static POOL: tairix_sync::OnceCell<tairix_kernel_mem::FrameAllocator> =
-            tairix_sync::OnceCell::new();
-        $crate::procspace::host_test_space_over(&POOL, $remote)
+        static RAM: $crate::procspace::TestRam = $crate::procspace::TestRam::new();
+        $crate::procspace::host_test_space_over(&RAM, $remote)
     }};
 }
 

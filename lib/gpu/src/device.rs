@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::Duration64;
+use tairix_abi::{Duration64, Errno};
 use tairix_collections::Key;
 use tairix_inline::ArrayVec;
 
@@ -65,7 +65,9 @@ pub(crate) fn notify(woken: &mut Woken) {
     woken.clear();
 }
 
-/// A device work is made on: a GPU, or the CPU standing in for one.
+/// A device work is made on: a GPU, or the CPU standing in for one. A clone is
+/// the same device.
+#[derive(Clone)]
 pub struct Device {
     pub(crate) host: Arc<dyn Host>,
     /// The device itself, where it is in this process: what a runtime
@@ -144,6 +146,17 @@ pub trait Attachable: Send {
     /// another process serves maps; `None` for memory only this process
     /// reaches.
     fn region(&self) -> Option<u64>;
+    /// Settle `len` bytes at `at` between the CPUs' caches and a device that
+    /// goes past them to memory: either then reads what the other wrote. Whole
+    /// cache lines are, as a process that wrote in them left them, so what the
+    /// device wrote beside it in one is lost. The bytes here may change with it,
+    /// so none are lent as it runs.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] past the end, and [`Error::Stale`] where the
+    /// region is gone.
+    fn sync(&mut self, at: usize, len: usize) -> Result<(), Error>;
 }
 
 impl Attachable for Vec<u8> {
@@ -158,6 +171,14 @@ impl Attachable for Vec<u8> {
     fn region(&self) -> Option<u64> {
         None
     }
+
+    // No device but this process's CPUs reaches it.
+    fn sync(&mut self, at: usize, len: usize) -> Result<(), Error> {
+        let end = at.checked_add(len);
+        end.filter(|&end| end <= Self::len(self))
+            .map(|_| ())
+            .ok_or(Error::OutOfRange)
+    }
 }
 
 impl Attachable for tairix_rt::shm::SharedRegion {
@@ -171,6 +192,13 @@ impl Attachable for tairix_rt::shm::SharedRegion {
 
     fn region(&self) -> Option<u64> {
         Some(self.id())
+    }
+
+    fn sync(&mut self, at: usize, len: usize) -> Result<(), Error> {
+        Self::sync(self, at, len).map_err(|errno| match errno {
+            Errno::LengthOutOfRange => Error::OutOfRange,
+            _ => Error::Stale,
+        })
     }
 }
 
@@ -217,6 +245,60 @@ impl<B: Attachable> fmt::Debug for Attachment<B> {
         f.debug_struct("Attachment")
             .field("len", &self.memory.bytes().len())
             .field("filed", &self.filed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Memory of the caller's own as memory of a context
+/// ([`Context::map_client`]): the device reads and writes it where it lies, at
+/// any time work over it runs, so its bytes are lent to no one here. The
+/// device lets go of it once this and everything made over it is.
+pub struct ClientMemory<B: Attachable> {
+    /// Let go of before the memory is.
+    allocation: Allocation,
+    memory: B,
+}
+
+impl<B: Attachable> ClientMemory<B> {
+    /// The memory as the context holds it, which buffers that transfer are made
+    /// over.
+    #[must_use]
+    pub const fn allocation(&self) -> &Allocation {
+        &self.allocation
+    }
+
+    /// Have every process that maps the `len` bytes at `at` read what the
+    /// device wrote there, once the work that wrote them has completed; and the
+    /// device, what a process did. Whole cache lines are settled, so no process
+    /// writes in one the device writes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] past the memory's end, and [`Error::Stale`] where
+    /// the region is gone.
+    pub fn settle(&mut self, at: usize, len: usize) -> Result<(), Error> {
+        self.memory.sync(at, len)
+    }
+
+    /// Read `out.len()` bytes at `at`, settled first: what the device wrote
+    /// there by the work that has completed.
+    ///
+    /// # Errors
+    ///
+    /// As [`settle`](Self::settle).
+    pub fn read(&mut self, at: usize, out: &mut [u8]) -> Result<(), Error> {
+        self.settle(at, out.len())?;
+        let end = at.checked_add(out.len()).ok_or(Error::OutOfRange)?;
+        let bytes = self.memory.bytes().get(at..end).ok_or(Error::OutOfRange)?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl<B: Attachable> fmt::Debug for ClientMemory<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientMemory")
+            .field("allocation", &self.allocation)
             .finish_non_exhaustive()
     }
 }
@@ -289,6 +371,47 @@ impl Context {
             context: self.key,
             key,
             desc: *desc,
+        })
+    }
+
+    /// `memory`, a shared region of the caller's own, as memory of this context
+    /// the device reads and writes where it lies, with no copy of it made and
+    /// no process of the device's reading it: charged to the context, and
+    /// counted by the heap, as an allocation of its size.
+    ///
+    /// # Errors
+    ///
+    /// The memory handed back, with [`Error::Unsupported`] on a device that
+    /// states no such memory type ([`DeviceInfo::client_memory`]) or cannot
+    /// reach the region's frames, and for memory only this process reaches;
+    /// [`Error::Stale`] where the region could not be granted; and
+    /// [`allocate`](Self::allocate)'s.
+    pub fn map_client<B: Attachable>(&self, memory: B) -> Result<ClientMemory<B>, (Error, B)> {
+        let len = memory.bytes().len();
+        let mapped = self
+            .host
+            .info()
+            .client_memory()
+            .ok_or(Error::Unsupported)
+            .and_then(|memory_type| {
+                let key = self.host.map_client(self.key, memory.region(), len)?;
+                Ok((memory_type, key))
+            });
+        let (memory_type, key) = match mapped {
+            Ok(mapped) => mapped,
+            Err(error) => return Err((error, memory)),
+        };
+        Ok(ClientMemory {
+            allocation: Allocation {
+                host: Arc::clone(&self.host),
+                context: self.key,
+                key,
+                desc: AllocationDesc {
+                    size: len as u64,
+                    memory_type,
+                },
+            },
+            memory,
         })
     }
 

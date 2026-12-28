@@ -7,9 +7,9 @@ use core::ops::Range;
 use tairix_abi::DriverError;
 use tairix_gpu::Fair;
 
-/// The most read in a turn, and the most written, which take a Pi 4 about as
-/// long, a tenth of a millisecond: it reads memory the GPU shares at some tens of
-/// megabytes a second, and writes it at a gigabyte or two.
+/// The most read in a turn, and the most written: a tenth of a millisecond each
+/// at the slowest a Pi 4 copies memory the GPU shares, some tens of megabytes a
+/// second out of it and a gigabyte or two into it.
 const READ_BYTES: usize = 4 << 10;
 const WRITTEN_BYTES: usize = 64 << 10;
 

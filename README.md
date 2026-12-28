@@ -90,6 +90,7 @@ for filesystems, the feature section below.
 | Full-screen window laid straight from its frame onto the screen (one copy), each present's fate reported | ✓ virtio-gpu | ✓ virtio-gpu · ✓ Pi 4 HVS | ✓ virtio-gpu | — |
 | Native display engine (mode setting, several outputs, hotplug, HDMI 2.0 scrambling) | ◐ virtio-gpu | ◐ Pi 4 HVS + HDMI | ◐ virtio-gpu | — |
 | GPU served to programs (`gpu-v1` device channel) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D transfers, images, compute, drawing | ▢ | — |
+| A GPU's picture written straight into the window that shows it, no CPU copying it (`plans/GPU.md` GP9.17) | — | ◐ Pi 4 V3D | — | — |
 | Shaders a program supplies at run time (WGSL compiled in the sandbox, SPIR-V validated and guarded, held to the software device by `gpucheck --shader` and its differential corpus) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D compute, drawing | ▢ | — |
 | Sandboxed font service (`fontd`, glyph rendering) | ✓ floor | ✓ store | ✓ floor | ▢ |
 | Graphical login screen (`greeter.app`) | ◐ | ◐ | ◐ | ▢ |
@@ -216,6 +217,7 @@ no ambient root, signed code) are designed in from the kernel up.
 | Kernel cannot touch a user page but through its validated copy (§19.2) | A kernel bug or confused deputy reading or writing user memory in place | ✓ SMAP if offered · ▢ without | ✓ PAN if offered · ▢ without | ✓ `SUM` clear | — |
 | User code cannot read the descriptor-table registers (§19.2) | Kernel addresses disclosed to user code | ✓ UMIP if offered | — | — | — |
 | User code reaches no hardware clock or counter (§19.1) | A clock finer than the coarsened one for timing attacks; a task stopping the kernel's preemption timer | ✓ `CR4.TSD`, `CR4.PCE` | ✓ `CNTKCTL_EL1`, `PMUSERENR_EL0`, `AMUSERENR_EL0` | ✓ `scounteren` | ✓ host |
+| User code drops no cached line unwritten (§4) | What memory held before it was cleared read back from beneath the cache | ✓ `INVD` ring 0 | ✓ `DC IVAC` EL1 | ✓ `senvcfg` | ✓ host |
 | Load-time CFI tag vs syscall-hash (§19.2) | Control-flow hijacking across ABI/IPC | ✓ | ✓ | ✓ | ✓ |
 | Software memory tagging (§19.10) | Use-after-free (software floor) | ✓ | ✓ | ✓ | ✓ |
 | Zero-on-free of secrets (§4) | Secret recovery from reused memory | ✓ | ✓ | ✓ | ✓ |
@@ -244,6 +246,7 @@ no ambient root, signed code) are designed in from the kernel up.
 | Capability-gated, bounded DMA carves and MMIO grants (§4, §18.1) | A driver reaching device registers or memory it was not granted | ✓ | ✓ | ✓ | — |
 | DMA translation: a device reaches only its node's domain, revoked at its driver's end (§4, `plans/IOMMU.md`) | Malicious-device or compromised-driver DMA into any memory, before or after the unit takes over; a dead driver's device writing freed memory | ◐ VT-d, AMD-Vi, virtio-iommu | ✓ SMMUv3, virtio-iommu | ✓ RISC-V IOMMU, virtio-iommu | — |
 | A GPU served to programs only from a node the platform's DMA translation unit translates, or on a platform declaring none; the kernel refuses its channel otherwise, audited (`plans/GPU.md` GP11.3) | A program's GPU work driving a device no unit confines, on a machine whose unit could confine it | ✓ | ✓ | ✓ | — |
+| A program's own memory lent to a driver's device only by the program's grant and through a DMA translation unit, and freed only once the device has lost it (`plans/IOMMU.md` IOM19) | A device reaching memory nobody lent it; a device writing memory its owner has freed | ✓ | ✓ | ✓ | — |
 | A malformed description of the DMA translation units fails closed: nothing it would have described masters DMA; on x86_64 `iommu.malformed=unconfined` publishes it untranslated instead, audited and listed by `sysinfo dma` (`plans/IOMMU.md` IOM1, IOM14) | A firmware table bug leaving every device's DMA unconfined on a machine that has a unit | ✓ DMAR, IVRS, VIOT | ✓ device tree | ✓ device tree | — |
 | Isolation groups: one owner at a time for devices the fabric cannot keep apart — requester-id aliases, ACS (`plans/IOMMU.md` IOM8) | Two drivers whose devices share a bridge's alias or reach each other peer-to-peer below the unit, each reaching the other's memory or device | ✓ VT-d, AMD-Vi, virtio-iommu | ✓ SMMUv3, virtio-iommu | ✓ RISC-V IOMMU, virtio-iommu | — |
 | Address translation services refused: ATS, PRI and PASID off at the device and translated requests refused at the unit; untrusted external-facing ports (`plans/IOMMU.md` IOM10) | A device presenting a pre-translated address past the unit; a hot-plugged device passing as another or reaching firmware's windows | ✓ VT-d, AMD-Vi | ✓ SMMUv3 | ✓ RISC-V IOMMU | — |

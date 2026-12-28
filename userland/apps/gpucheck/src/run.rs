@@ -31,11 +31,12 @@ mod program {
     use tairix_abi::gpu::GpuDeviceDescriptor;
     use tairix_gpu::Device;
     use tairix_gpucheck::{
-        agreement, command, compare, record, reference, reference_width, work, Answer, Command,
-        Difference, USAGE,
+        agreement, command, compare, in_place, record, reference, reference_width, work, Answer,
+        Command, Difference, InPlace, USAGE,
     };
     use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
+    use tairix_rt::shm::SharedRegion;
     use tairix_rt::LogSink;
 
     pub(crate) const NAME: &str = "gpucheck";
@@ -178,20 +179,29 @@ mod program {
         i32::from(!agreed)
     }
 
-    /// The work run on `device` and held to `expected`: how it agrees, or each
-    /// of its differences.
+    /// What `device` writes into this program's own memory held to what it was
+    /// to, and the work run on it held to `expected`: how it agrees, or each of
+    /// its differences.
     fn held(device: &Device, expected: &Answer) -> Result<String, Vec<String>> {
-        let found = match work(device) {
-            Ok(answered) => {
-                let found = compare(&answered, expected);
-                if found.is_empty() {
-                    return Ok(agreement(&answered));
-                }
-                found
+        let mut found = Vec::new();
+        let written = in_place(device, SharedRegion::create);
+        match &written {
+            Ok(InPlace::Wrong { at, reads, held }) => {
+                let (at, reads, held) = (*at, *reads, *held);
+                found.push(Difference::InPlace { at, reads, held });
             }
-            Err(refused) => vec![Difference::Refused(refused)],
-        };
-        Err(found.iter().map(ToString::to_string).collect())
+            Ok(_) => {}
+            Err(refused) => found.push(Difference::Refused(refused.clone())),
+        }
+        let answered = work(device);
+        match &answered {
+            Ok(answered) => found.extend(compare(answered, expected)),
+            Err(refused) => found.push(Difference::Refused(refused.clone())),
+        }
+        match (answered, written) {
+            (Ok(answered), Ok(written)) if found.is_empty() => Ok(agreement(&answered, written)),
+            _ => Err(found.iter().map(ToString::to_string).collect()),
+        }
     }
 
     tairix_rt::entry!(main);
@@ -213,8 +223,8 @@ mod present {
     use tairix_abi::Errno;
     use tairix_gpu::{Context, ContextDesc, Device, Queue, Submission};
     use tairix_gpucheck::{clearing, memory_for, record, software, Scene};
-    use tairix_window::app::{self, RtWindowTransport, Wake};
-    use tairix_window::swapchain::{PresentMode, Refused, Swapchain, Waits, WindowSpec};
+    use tairix_window::app::{self, RtWindowTransport, SessionRegions, Wake};
+    use tairix_window::swapchain::{Canvas, PresentMode, Refused, Swapchain, Waits, WindowSpec};
     use tairix_window::{
         EventDrain, EventError, EventMailbox, EventSource, Parked, WindowClient, WindowEvents,
     };
@@ -236,7 +246,7 @@ mod present {
     };
 
     type Client = WindowClient<RtWindowTransport>;
-    type Chain = Swapchain<tairix_rt::shm::SharedRegion>;
+    type Chain = Swapchain<SessionRegions>;
 
     /// The park: the event mailbox, and the swapchain's fill wake, which ends
     /// the wait for the loop to take the fill in.
@@ -298,14 +308,27 @@ mod present {
     #[derive(Default)]
     struct Tally {
         presented: u64,
+        /// Those the device wrote in the window's own memory.
+        in_place: u64,
         shown: u64,
         unseen: u64,
     }
 
     impl Tally {
+        /// Note a frame of `chain` presented.
+        fn present(&mut self, chain: &Chain) {
+            self.presented += 1;
+            self.in_place += u64::from(chain.writes_in_place());
+        }
+
         /// Every frame presented was shown, each answered on its own.
         const fn all_shown(&self) -> bool {
             self.presented > 0 && self.unseen == 0 && self.shown == self.presented
+        }
+
+        /// Every frame presented was written in place.
+        const fn all_in_place(&self) -> bool {
+            self.presented > 0 && self.in_place == self.presented
         }
     }
 
@@ -313,9 +336,12 @@ mod present {
     /// window's extent once the window covers the screen.
     struct Drawing {
         device: Device,
-        context: Context,
+        context: Arc<Context>,
         queue: Queue,
-        /// Whether the window has covered the screen, so frames may go.
+        /// The size at which the window covers the screen, once it is told it
+        /// does.
+        covering: Option<(u32, u32)>,
+        /// Whether its frames have been of that size, so they may go.
         begun: bool,
         scene: Option<Scene>,
         /// Whether the swapchain's picture holds the scene.
@@ -323,23 +349,6 @@ mod present {
     }
 
     impl Drawing {
-        /// Make the swapchain's frames again at `extent`, the scene laid out
-        /// for them as they are next drawn.
-        fn resize(
-            &mut self,
-            client: &mut Client,
-            chain: &mut Chain,
-            extent: (u32, u32),
-        ) -> Result<(), String> {
-            chain
-                .resize(client, (&self.device, &self.context), extent)
-                .map_err(|refused| format!("the window could not be resized: {refused}"))?;
-            self.begun = true;
-            self.scene = None;
-            self.drawn = false;
-            Ok(())
-        }
-
         /// Draw the scene into the swapchain's picture where it does not hold
         /// it, and present the whole of it, where a frame may go, answering
         /// whether the frame was presented here rather than once filled.
@@ -348,14 +357,21 @@ mod present {
             client: &mut Client,
             chain: &mut Chain,
         ) -> Result<Option<bool>, String> {
+            let mode = chain.mode();
+            let extent = (mode.width_px, mode.height_px);
+            // The scene goes up only once the window covers the screen, so no
+            // frame of it is shown at another size first.
+            self.begun |= self.covering == Some(extent);
             if !self.begun {
                 return Ok(None);
             }
-            let mode = chain.mode();
-            let extent = (mode.width_px, mode.height_px);
-            let Some(image) = chain.acquire(client) else {
+            let Some(Canvas { image, fresh }) = chain.acquire(client) else {
                 return Ok(None);
             };
+            if fresh {
+                self.scene = None;
+                self.drawn = false;
+            }
             if self.scene.is_none() {
                 let laid = Scene::new(&self.device, &self.context, extent, image.desc().format)
                     .map_err(|why| format!("the scene could not be laid out: {why}"))?;
@@ -389,7 +405,7 @@ mod present {
                 height_px: extent.1,
             }])
             .map_err(|why| format!("the frame could not be named: {why}"))?;
-            match chain.present(client, (&self.context, &self.queue), whole) {
+            match chain.present(client, &self.queue, whole) {
                 Ok(presented) => Ok(Some(presented)),
                 Err(Refused::Window(Errno::WouldBlock)) => Ok(None),
                 Err(refused) => Err(format!("a frame could not be presented: {refused}")),
@@ -417,7 +433,7 @@ mod present {
     /// Take `event` in.
     fn take(
         event: &WindowEvent,
-        (client, chain, drawing): (&mut Client, &mut Chain, &mut Drawing),
+        (chain, drawing): (&mut Chain, &mut Drawing),
         tally: &mut Tally,
     ) -> Result<Next, String> {
         let window = chain.window();
@@ -438,21 +454,18 @@ mod present {
                 height_px,
                 state,
             } if window_id == window => {
-                // The scene goes up only once the window covers the screen,
-                // so no frame of it is shown at another size first.
-                if state == WindowSizeState::Fullscreen || drawing.begun {
-                    drawing.resize(client, chain, (width_px, height_px))?;
+                chain
+                    .resize((width_px, height_px))
+                    .map_err(|refused| format!("the window could not be resized: {refused}"))?;
+                if state == WindowSizeState::Fullscreen {
+                    drawing.covering = Some((width_px, height_px));
                 }
             }
             WindowEvent::ContentReleased { window_id } if window_id == window => {
-                chain
-                    .release()
-                    .map_err(|refused| format!("the frames could not be let go: {refused}"))?;
+                chain.release();
             }
             WindowEvent::RedrawRequested { window_id } if window_id == window => {
-                chain
-                    .reattach(client, (&drawing.device, &drawing.context))
-                    .map_err(|refused| format!("the frames could not be made again: {refused}"))?;
+                chain.reattach();
                 drawing.drawn = false;
             }
             WindowEvent::Key { window_id, ref key } if window_id == window && escape(key) => {
@@ -488,6 +501,7 @@ mod present {
         let (device, on) = device(screen)?;
         let context = device
             .create_context(&ContextDesc::default())
+            .map(Arc::new)
             .map_err(|why| format!("the device gave no context: {why}"))?;
         let queue = clearing_queue(&device, &context)?;
         let spec = WindowSpec {
@@ -528,6 +542,7 @@ mod present {
                 device,
                 context,
                 queue,
+                covering: None,
                 begun: false,
                 scene: None,
                 drawn: false,
@@ -553,7 +568,7 @@ mod present {
             loop {
                 match waited {
                     Ok(Some(event)) => {
-                        if let Next::Stop = take(&event, (client, chain, drawing), &mut tally)? {
+                        if let Next::Stop = take(&event, (chain, drawing), &mut tally)? {
                             stopping = true;
                         }
                     }
@@ -573,14 +588,18 @@ mod present {
             let presented = chain
                 .service(client, filled.replace(false))
                 .map_err(|refused| format!("a frame could not be filled: {refused}"))?;
-            tally.presented += u64::from(presented);
+            if presented {
+                tally.present(chain);
+            }
             if stopping {
                 if chain.idle() {
                     return Ok(tally);
                 }
             } else {
                 while let Some(presented) = drawing.present(client, chain)? {
-                    tally.presented += u64::from(presented);
+                    if presented {
+                        tally.present(chain);
+                    }
                 }
             }
         }
@@ -613,7 +632,9 @@ mod present {
                 tally.presented, tally.shown
             )
         };
-        record::presented(&tairix_rt::LogSink, tally.all_shown(), &verdict);
+        let sink = &tairix_rt::LogSink;
+        let kept = (tally.all_shown(), tally.all_in_place());
+        record::presented(sink, kept, &verdict);
         if !say(&verdict) {
             return fail("standard output refused the answer");
         }

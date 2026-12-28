@@ -473,9 +473,9 @@ a modern anonymous-memory **map/unmap** pair.
    never a panic. Consistent with the standing position, SP5 adds **no**
    per-process memory quota/`rlimit`; a process is bounded only by
    available physical frames.
-5. **Zero on map and on free (§4 — secret hygiene).** Pages handed to
-   userland are zeroed before the mapping is visible (no stale kernel /
-   other-process bytes); `mem_unmap` zeroes-on-free the frames it reclaims
+5. **No stale bytes (§4 — secret hygiene).** Pages handed to
+   userland read as zeros before the mapping is visible (no stale kernel /
+   other-process bytes); `mem_unmap` clears the frames it reclaims
    (the existing zero-on-free guarantee extends to user anonymous memory).
 6. **Capability gating — open question for SP5-0.** Ordinary anonymous
    `RW` growth of one's *own* address space is the candidate **unprivileged
@@ -570,8 +570,8 @@ landing):**
   offset). wasm32's linear-memory model is an honest n/a (declared).
 
 **Done when (SP5 overall):** an EL0 process can obtain and release anonymous
-`RW` memory at runtime via `abi-v1` on aarch64 `-M virt`, zeroed on map and
-on free, OOM surfaced as an `Errno`; the immutable-`FrozenAddressSpace` gap
+`RW` memory at runtime via `abi-v1` on aarch64 `-M virt`, reading as zeros when
+mapped and cleared when freed, OOM surfaced as an `Errno`; the immutable-`FrozenAddressSpace` gap
 is closed by a single live-space mutation path (§2.2); `virt` + the headless
 build stay green.
 

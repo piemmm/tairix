@@ -21,6 +21,10 @@
 //! device leaves in memory, and how it refused, is the answer: two devices
 //! that agree leave the same bytes and words, refuse the same command for
 //! the same reason, and lose the same context.
+//!
+//! A device that writes its clients' own memory where it lies is held besides,
+//! before the work, to what this program then reads there (`in_place`): the
+//! reference writes none so.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -37,6 +41,7 @@ static ALLOCATOR: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Mete
 
 mod corpus;
 mod images;
+mod in_place;
 pub mod record;
 mod render;
 mod scene;
@@ -44,6 +49,7 @@ mod shader;
 
 pub use corpus::{Held, Output, Ran, SUBGROUPS};
 pub use images::shapes::{place as shape_place, SHAPES};
+pub use in_place::{in_place, InPlace};
 pub use render::picture::{Differing, Picture, Subject};
 pub use scene::{memory_for, rendered, Scene};
 pub use shader::{
@@ -349,6 +355,16 @@ pub enum Difference {
         /// The reference's.
         reference: Option<SubmitError>,
     },
+    /// A byte of this program's own memory the device was to write where it
+    /// lies differs from what it was to hold.
+    InPlace {
+        /// Its place in the memory.
+        at: usize,
+        /// What it reads.
+        reads: u8,
+        /// What it was to hold.
+        held: u8,
+    },
     /// A word a pinned pass left differs.
     Pass {
         /// The pass.
@@ -436,6 +452,19 @@ pub enum Difference {
     },
 }
 
+/// A byte of what `of` names, at `at`, a device left otherwise than the
+/// reference did.
+fn write_byte(
+    f: &mut fmt::Formatter<'_>,
+    (at, of): (usize, &str),
+    (device, reference): (u8, u8),
+) -> fmt::Result {
+    write!(
+        f,
+        "byte {at} of {of} reads {device:#04x} where the software device left {reference:#04x}"
+    )
+}
+
 impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -463,6 +492,10 @@ impl fmt::Display for Difference {
                 f.write_str(" where the software device's was ")?;
                 write_answer(f, reference.as_ref())
             }
+            Self::InPlace { at, reads, held } => write!(
+                f,
+                "byte {at} of this program's own memory reads {reads:#04x} where the GPU was to leave {held:#04x}"
+            ),
             Self::Pass {
                 name,
                 binding,
@@ -478,18 +511,12 @@ impl fmt::Display for Difference {
                 at,
                 device,
                 reference,
-            } => write!(
-                f,
-                "byte {at} of the render work reads {device:#04x} where the software device left {reference:#04x}"
-            ),
+            } => write_byte(f, (*at, "the render work"), (*device, *reference)),
             Self::Resolved {
                 at,
                 device,
                 reference,
-            } => write!(
-                f,
-                "byte {at} of the resolved samples reads {device:#04x} where the software device left {reference:#04x}"
-            ),
+            } => write_byte(f, (*at, "the resolved samples"), (*device, *reference)),
             Self::Picture {
                 of,
                 texels,
@@ -789,14 +816,8 @@ fn grouping(
 ///
 /// [`Error::NoSuchMemoryType`] where the device has none.
 fn near(device: &Device) -> Result<u32, Error> {
-    let visible = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::HOST_COHERENT);
-    device
-        .info()
-        .memory_types
-        .iter()
-        .position(|kind| kind.properties.contains(visible))
-        .and_then(|index| u32::try_from(index).ok())
-        .ok_or(Error::NoSuchMemoryType)
+    let memory = device.info().host_memory();
+    memory.ok_or(Error::NoSuchMemoryType)
 }
 
 /// Whether `device` states each use `uses` names of its format.
@@ -961,14 +982,10 @@ fn passes(device: &Device, (near, compute): (u32, u32)) -> Result<Vec<Vec<Vec<u3
 /// `near`: the bytes they leave, and how the fill past its buffer was
 /// refused.
 fn transfers(device: &Device, (near, family): (u32, u32)) -> Result<Transferred, Error> {
-    // Memory the device keeps for itself where it has some, else its own.
-    let far = device
-        .info()
-        .memory_types
-        .iter()
-        .position(|kind| !kind.properties.contains(MemoryProperties::HOST_VISIBLE))
-        .and_then(|index| u32::try_from(index).ok())
-        .unwrap_or(near);
+    // Memory the device keeps to itself, where it has any.
+    let shared = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::CLIENT);
+    let kept = device.info().memory_where(|kind| !kind.intersects(shared));
+    let far = kept.unwrap_or(near);
     let context = device.create_context(&ContextDesc::default())?;
     let copies = BufferUsage::TRANSFER_SRC.with(BufferUsage::TRANSFER_DST);
     let (memory, staging) = buffer(&context, (near, BYTES), copies)?;
@@ -1278,12 +1295,16 @@ pub fn unheld(answer: &Answer) -> Vec<&'static str> {
         .collect()
 }
 
-/// How a device that answered `answer`, agreeing with the reference, is said
-/// to agree: naming what it was not held to, so a run shows what it checked.
+/// How a device that answered `answer`, agreeing with the reference, and wrote
+/// this program's own memory as `in_place` found is said to agree: naming what
+/// it was not held to, so a run shows what it checked.
 #[must_use]
-pub fn agreement(answer: &Answer) -> String {
+pub fn agreement(answer: &Answer, in_place: InPlace) -> String {
     let mut said = String::from("agrees with the software device");
-    let unheld = unheld(answer);
+    let mut unheld = unheld(answer);
+    if matches!(in_place, InPlace::Unstated | InPlace::Unmapped) {
+        unheld.push(in_place::STEP);
+    }
     if !unheld.is_empty() {
         said.push_str("; not held to ");
         said.push_str(&unheld.join(", "));

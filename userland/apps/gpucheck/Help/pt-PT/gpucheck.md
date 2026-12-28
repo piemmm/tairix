@@ -21,6 +21,9 @@ O trabalho escreve um padrão conhecido em memória que o comando consegue
 ler, preenche a memória ao lado, copia ambos através de memória que a
 GPU guarda para si própria e de volta, e depois pede um preenchimento
 para além do fim de um buffer, que todo o dispositivo tem de recusar.
+Quando a GPU consegue escrever diretamente na memória própria de um
+programa, o trabalho faz com que ela aí coloque imagens e volta a ler o
+que chegou.
 Quando a GPU executa programas, executa em seguida cada um dos
 programas gráficos do próprio sistema sobre uma imagem conhecida.
 Quando a GPU consegue guardar todos os tipos de imagem que o passo

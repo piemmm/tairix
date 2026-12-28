@@ -616,6 +616,29 @@ pub trait WindowTransport {
     /// dropped.
     type Region: PayloadRegion;
 
+    /// What makes such regions.
+    type Regions: RegionSource<Region = Self::Region>;
+
+    /// What makes regions for this session.
+    fn regions(&self) -> Self::Regions;
+
+    /// A fresh `len`-byte region granted to the session, and the grant's
+    /// handle, as [`Self::regions`] makes one.
+    ///
+    /// # Errors
+    ///
+    /// As [`RegionSource::grant_region`].
+    fn grant_region(&mut self, len: usize) -> Result<(Self::Region, u64), Errno> {
+        self.regions().grant_region(len)
+    }
+}
+
+/// Makes the regions a payload crosses in, on whichever thread has it: finding
+/// the memory for a large one takes the kernel longer than a loop has to spare.
+pub trait RegionSource: Send + 'static {
+    /// What it makes, unmapped when dropped.
+    type Region: PayloadRegion + 'static;
+
     /// A fresh `len`-byte region granted to the session, and the grant's
     /// handle.
     ///
@@ -1961,15 +1984,11 @@ impl<T: WindowTransport> WindowClient<T> {
         Ok(serial)
     }
 
-    /// A fresh `len`-byte region granted to the session, and the grant's
-    /// handle: the frames of a window whose pixels the client fills itself.
-    ///
-    /// # Errors
-    ///
-    /// The transport's refusal.
+    /// What makes the regions the frames of a window its client fills itself
+    /// lie in.
     #[cfg(all(feature = "gpu", any(test, freestanding)))]
-    pub(crate) fn grant_region(&mut self, len: usize) -> Result<(T::Region, u64), Errno> {
-        self.transport.grant_region(len)
+    pub(crate) fn regions(&self) -> T::Regions {
+        self.transport.regions()
     }
 
     /// The serial the next present names.
@@ -2104,6 +2123,30 @@ impl<T: WindowTransport> WindowClient<T> {
         surface: &DisplayMode,
         view: Option<&WindowView>,
     ) -> Result<(), Errno> {
+        self.remap(window_id, (shm_handle, frame_count), surface, (view, false))
+    }
+
+    /// [`Self::resize`] onto frames carrying no view, `interim` where they are of
+    /// a size the window has since been told to leave: it shows them until those
+    /// of its own come, its size staying what it is.
+    #[cfg(all(feature = "gpu", any(test, freestanding)))]
+    pub(crate) fn reframe(
+        &mut self,
+        window_id: u64,
+        frames: (u64, u32),
+        surface: &DisplayMode,
+        interim: bool,
+    ) -> Result<(), Errno> {
+        self.remap(window_id, frames, surface, (None, interim))
+    }
+
+    fn remap(
+        &mut self,
+        window_id: u64,
+        (shm_handle, frame_count): (u64, u32),
+        surface: &DisplayMode,
+        (view, interim): (Option<&WindowView>, bool),
+    ) -> Result<(), Errno> {
         if self.region_in_flight(window_id) {
             return Err(Errno::WouldBlock);
         }
@@ -2117,6 +2160,7 @@ impl<T: WindowTransport> WindowClient<T> {
             stride_bytes: surface.stride_bytes,
             format: surface.format,
             view: view.copied(),
+            interim,
         };
         let posted = if self.waits_for_room() {
             Err(Errno::WouldBlock)

@@ -34,13 +34,17 @@
 //! `kernel/core`.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_abi::driver::{DmaReach, RegionCaching};
 use tairix_abi::hwtree::{FramebufferMemory, HwResource, HwResourceKind};
 use tairix_abi::{DmaCoherence, Errno, MsiAllocation, PortValue, PortWidth};
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
-use tairix_kernel_mem::{DmaCustodian, DmaCustody, DmaError, FrameBlock, Retire, SharedMemory};
+use tairix_kernel_mem::{
+    DmaCustodian, DmaCustody, DmaError, Frame, FrameBlock, PhysAddr, Retire, SharedMemory,
+    PAGE_SIZE,
+};
 
 /// The memory type a mapped device window is given.
 ///
@@ -133,15 +137,17 @@ pub trait MmioMapFacility: Sync {
     fn map_window(&self, phys_base: u64, len: usize, kind: MmioMemoryKind) -> Result<u64, Errno>;
 
     /// Unmap the window based at `base` from the caller's own address space,
-    /// returning how many pages it held; no CPU reaches it once this returns.
-    /// The pages are the device's, so nothing is freed.
+    /// returning how many pages it held; no CPU, nor `retire`'s view, reaches it
+    /// once this returns. The pages leave that view while the space is this
+    /// call's still, so none a sibling maps there next goes with them. They are
+    /// the device's, so nothing is freed.
     ///
     /// # Errors
     ///
     /// [`Errno::NotFound`] for a `base` that is not where a live window of the
     /// caller begins, which unmaps nothing; another stable code the platform
     /// reports; [`Errno::NotImplemented`] from the default producer.
-    fn unmap_window(&self, base: u64) -> Result<u64, Errno>;
+    fn unmap_window(&self, base: u64, retire: &mut dyn Retire) -> Result<u64, Errno>;
 
     /// Keep the caller's device windows unmapped while its device resets,
     /// until [`Self::end_reset`].
@@ -361,7 +367,7 @@ impl MmioMapFacility for NullMmioMapFacility {
         Err(Errno::NotImplemented)
     }
 
-    fn unmap_window(&self, _base: u64) -> Result<u64, Errno> {
+    fn unmap_window(&self, _base: u64, _retire: &mut dyn Retire) -> Result<u64, Errno> {
         Err(Errno::NotImplemented)
     }
 }
@@ -611,14 +617,39 @@ pub struct SharedChunk {
     /// a contiguous carve, whose request need not fill its block. The rest is
     /// mapped nowhere.
     pub pages: u64,
+    /// Pages of the region before this block's.
+    pub start: u64,
 }
 
 impl SharedChunk {
+    /// Which of its region's bytes the block holds.
+    #[must_use]
+    pub const fn span(&self) -> Range<u64> {
+        let from = self.start.saturating_mul(PAGE_SIZE as u64);
+        from..from.saturating_add(self.pages.saturating_mul(PAGE_SIZE as u64))
+    }
+
+    /// How many bytes of its region the block holds, or `None` for more than an
+    /// offset names.
+    #[must_use]
+    pub fn bytes(&self) -> Option<usize> {
+        usize::try_from(self.pages).ok()?.checked_mul(PAGE_SIZE)
+    }
+
     /// The whole block's size in pages, all of which are zeroed before the
     /// block is freed.
     #[must_use]
     pub const fn block_pages(&self) -> u64 {
         1 << self.order
+    }
+
+    /// The whole block, as the frame allocator handed it out.
+    #[must_use]
+    pub fn block(&self) -> FrameBlock {
+        FrameBlock {
+            frame: Frame::containing(PhysAddr::new(self.phys_base)),
+            order: self.order,
+        }
     }
 }
 
@@ -629,13 +660,19 @@ impl SharedChunk {
     /// region under its single-block ceiling that fragmentation splits no
     /// further.
     pub(crate) fn whole_blocks(pages: u64, mut base: impl FnMut(u32) -> u64) -> Vec<Self> {
+        let mut start = 0;
         (0..u64::BITS)
             .rev()
             .filter(|order| pages & (1 << order) != 0)
-            .map(|order| Self {
-                phys_base: base(order),
-                order,
-                pages: 1 << order,
+            .map(|order| {
+                let chunk = Self {
+                    phys_base: base(order),
+                    order,
+                    pages: 1 << order,
+                    start,
+                };
+                start += chunk.pages;
+                chunk
             })
             .collect()
     }
@@ -665,9 +702,11 @@ impl SharedChunk {
 /// * [`free_region`](Self::free_region) — zero (zero-on-free) and return a
 ///   region's chunks to the allocator at its last reference;
 /// * [`surrender_region`](Self::surrender_region) — hand a DMA region whose
-///   device may still master it to its node's quarantine instead.
+///   device may still master it to its node's quarantine instead;
+/// * [`clean_region`](Self::clean_region) — settle a cacheable region's bytes
+///   between the CPUs' caches and a device that snoops none.
 ///
-/// Zeroing on allocation and on free is done through the kernel direct map
+/// Clearing is done through the kernel direct map
 /// of *whatever task is currently running* (the map is identical in every
 /// process and covers all RAM), so the last-reference free works even when
 /// the task whose teardown drops it is not the region's owner (a hot-removed
@@ -709,20 +748,27 @@ pub trait SharedMemFacility: Sync {
     fn alloc_region(&self, pages: u64) -> Result<Vec<SharedChunk>, Errno>;
 
     /// Allocate a **zeroed** backing of `pages` frames laid out as `backing`
-    /// says, cleaned to memory so a coherent mapping and the device read the
-    /// zeros. A contiguous backing is one block, of the least buddy order that
-    /// holds the request, whose chunk holds the request's pages alone.
-    /// Admitted as [`Self::alloc_region`] is.
+    /// says, for a device of `coherence`: cleaned to memory for one that snoops
+    /// no cache, so it and an uncached mapping read the zeros. A contiguous
+    /// backing is one block, of the least buddy order that holds the request,
+    /// whose chunk holds the request's pages alone. Admitted as
+    /// [`Self::alloc_region`] is.
     ///
     /// # Errors
     ///
-    /// [`Errno::LengthOutOfRange`] for zero pages or a contiguous block past
-    /// the largest buddy order, [`Errno::OutOfRange`] when no RAM lies below
-    /// the limit, [`Errno::OutOfMemory`] when the machine cannot spare the
-    /// frames, [`Errno::BadAddress`] when the kernel cannot reach one to zero
-    /// it, or [`Errno::NotImplemented`] for the inert default.
-    fn alloc_dma_region(&self, pages: u64, backing: DmaBacking) -> Result<Vec<SharedChunk>, Errno> {
-        let _ = (pages, backing);
+    /// [`Errno::NotSupported`] for a device that snoops no cache on a machine
+    /// that cannot clean its own, [`Errno::LengthOutOfRange`] for zero pages or
+    /// a contiguous block past the largest buddy order, [`Errno::OutOfRange`]
+    /// when no RAM lies below the limit, [`Errno::OutOfMemory`] when the machine
+    /// cannot spare the frames, [`Errno::BadAddress`] when the kernel cannot
+    /// reach one to zero it, or [`Errno::NotImplemented`] for the inert default.
+    fn alloc_dma_region(
+        &self,
+        pages: u64,
+        backing: DmaBacking,
+        coherence: DmaCoherence,
+    ) -> Result<Vec<SharedChunk>, Errno> {
+        let _ = (pages, backing, coherence);
         Err(Errno::NotImplemented)
     }
 
@@ -739,21 +785,25 @@ pub trait SharedMemFacility: Sync {
     fn map_region(&self, chunks: &[SharedChunk], memory: SharedMemory) -> Result<u64, Errno>;
 
     /// Release the calling task's shared mapping based at `base` (`len`
-    /// bytes), tearing down only its page-table entries.
+    /// bytes), tearing down only its page-table entries. Its pages leave
+    /// `retire`'s view as [`MmioMapFacility::unmap_window`]'s do.
     ///
     /// # Errors
     ///
     /// [`Errno::NotFound`] if `base` does not name a live shared mapping of
     /// the caller, or [`Errno::NotImplemented`] for the inert default.
-    fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno>;
+    fn unmap_region(&self, base: u64, len: usize, retire: &mut dyn Retire) -> Result<(), Errno>;
 
     /// Zero (zero-on-free) and return every block in `chunks` to the
-    /// allocator, cleaning a coherent region's zeros to memory so no dirty
-    /// line of the cacheable direct map is written back over the frames'
-    /// next owner. A block that cannot be reached for scrubbing stays
+    /// allocator: a region carved for `device`, if for any, which has lost it.
+    /// A translated device's unit confirmed that it had. An untranslated one
+    /// has only its driver's word, and may yet reach what it was told to leave,
+    /// so its blocks are left for it to fetch zeros from
+    /// ([`scrub`](tairix_kernel_mem::scrub)) and go back as holding anything. A
+    /// block that cannot be reached for scrubbing stays
     /// allocated for good, since what it held may reach no one else (the
     /// inert default is a no-op).
-    fn free_region(&self, chunks: &[SharedChunk], memory: SharedMemory);
+    fn free_region(&self, chunks: &[SharedChunk], device: Option<&DmaCustodian>);
 
     /// Zero every block of a DMA region and pass it, frames still allocated,
     /// to `custodian`'s quarantine, which frees it once the device is proven
@@ -761,6 +811,21 @@ pub trait SharedMemFacility: Sync {
     /// which costs memory and never lets a device reach reused RAM.
     fn surrender_region(&self, chunks: &[SharedChunk], custodian: &DmaCustodian) {
         let _ = (chunks, custodian);
+    }
+
+    /// Write the `len` bytes of a region's backing from `phys` back to memory
+    /// and drop them from every CPU's caches: a device that snoops none then
+    /// reads what the CPUs wrote, and they read what it did.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotSupported`] on a machine that cannot, which gives such a
+    /// device no memory the CPUs cache; [`Errno::BadAddress`] where the kernel
+    /// cannot reach the bytes, or [`Errno::NotImplemented`] for the inert
+    /// default.
+    fn clean_region(&self, phys: u64, len: usize) -> Result<(), Errno> {
+        let _ = (phys, len);
+        Err(Errno::NotImplemented)
     }
 
     /// `chunk`'s pages as the kernel reaches them (its direct map), for a
@@ -791,10 +856,10 @@ impl SharedMemFacility for NullSharedMemFacility {
     fn map_region(&self, _chunks: &[SharedChunk], _memory: SharedMemory) -> Result<u64, Errno> {
         Err(Errno::NotImplemented)
     }
-    fn unmap_region(&self, _base: u64, _len: usize) -> Result<(), Errno> {
+    fn unmap_region(&self, _base: u64, _len: usize, _retire: &mut dyn Retire) -> Result<(), Errno> {
         Err(Errno::NotImplemented)
     }
-    fn free_region(&self, _chunks: &[SharedChunk], _memory: SharedMemory) {}
+    fn free_region(&self, _chunks: &[SharedChunk], _device: Option<&DmaCustodian>) {}
 }
 
 /// The boot-installed production shared-memory facility, recorded once so
@@ -1005,6 +1070,8 @@ pub fn carve_limit(constraint: &DmaConstraint, reach: DmaReach) -> Result<u64, E
 mod tests {
     use super::*;
 
+    use tairix_kernel_mem::Unpublished;
+
     #[test]
     fn null_facility_fails_closed() {
         assert_eq!(
@@ -1020,7 +1087,7 @@ mod tests {
             Err(Errno::NotImplemented)
         );
         assert_eq!(
-            NULL_MMIO_MAP_FACILITY.unmap_window(0x4000_0000),
+            NULL_MMIO_MAP_FACILITY.unmap_window(0x4000_0000, &mut Unpublished),
             Err(Errno::NotImplemented)
         );
     }

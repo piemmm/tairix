@@ -58,7 +58,7 @@ The ops are one for each method of the seam, numbered from 1 in this order:
 `CreateBindSet`, `CreatePipelineLayout`, `CreateShaderModule`,
 `ImageRequirements`, `CreateImage`, `CreateView`, `CreateBufferView`,
 `CreateSampler`, `CreateComputePipeline`, `CreateRenderPipeline`, `Attach`,
-`Detach`, `ReadInto` and `WriteFrom`.
+`Detach`, `ReadInto`, `WriteFrom` and `MapClient`.
 
 ## The region
 
@@ -117,9 +117,10 @@ device's soonest job deadline.
 ## Attachments
 
 `Attach` maps a further region of the client's own, which the client granted
-to the channel, for transfers straight into and out of it: a window's frames
-among them, which a frame drawn on the device then reaches with one copy, made
-here. It answers the attachment's id; `ReadInto` copies host-visible memory
+to the channel, for transfers straight into and out of it: the frames of a window
+drawn on a device that [writes none of its clients'
+memory](#memory-of-the-clients-own), among them, which a frame then reaches with
+one copy, made here. It answers the attachment's id; `ReadInto` copies host-visible memory
 into an attachment and `WriteFrom` an attachment's bytes into host-visible
 memory, each range checked against the allocation and the attachment and
 refused past either, never clamped. A client holds at most
@@ -130,6 +131,24 @@ is charged those pages. A grant that is not there is refused `Stale`, another
 process's `Foreign`, and one shorter or longer than what is attached
 `OutOfRange`, unmapped. `Detach`, `Close` and the client's
 exit let them go, a mapping going once no copy holds it.
+
+## Memory of the client's own
+
+`MapClient` maps a further region of the client's own, granted to the channel
+as an attachment's is, into one of its contexts, as memory the device itself
+reads and writes: a device whose description states a memory type for it alone.
+It answers an allocation's id, over which the client makes buffers that
+transfer, so a frame is copied from an image straight into the window that shows
+it, and the server neither copies it nor maps it. It is charged to the context,
+whole pages of it, and let go as an allocation is — released, or with its
+context — once no work holds it, so it needs no bound of its own beside the
+context's limit. `Allocate` makes none of that type (`NoSuchMemoryType`). A grant
+the client did not make is refused `Stale`, one that spans other than the pages
+asked for `TooLarge`, and one the device cannot reach `Unsupported`, each
+leaving the client its region to use as it would on any device. A device may go
+past the CPU's caches to it, so a client settles the bytes each side wrote
+(`shm_sync`, [syscalls](../architecture/syscalls.md)); the channel carries
+nothing for that, the memory being the client's.
 
 ## Exports
 

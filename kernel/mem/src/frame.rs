@@ -11,6 +11,10 @@
 //!   immediately and reported as
 //!   [`AllocError::InvariantViolation`].
 //!
+//! - **What freed frames hold.** A second bit per page-frame says whether it
+//!   read as zeros when it was last given back ([`crate::zeroed`]), so a draw
+//!   for a program clears only the frames that may not.
+//!
 //! - **Zones.** The usable span is cut where the DMA windows discovery
 //!   reports stop reaching, and at 4 GiB, so the memory a device that
 //!   reaches less needs is kept for it: ordinary requests take the highest
@@ -37,8 +41,8 @@
 //! a page allocator whose free lists allocated *from that heap* would
 //! deadlock under its own lock). Each free block occupies at most one node
 //! (its start frame), so the per-frame overhead is a fixed `2 * usize + 1`
-//! bytes, proportional to the RAM the machine actually has. In the kernel
-//! the arrays are frames carved from that RAM
+//! bytes and two bits, proportional to the RAM the machine actually has. In
+//! the kernel the arrays are frames carved from that RAM
 //! ([`FrameAllocator::with_dma_reaches_carved`]), so they scale with the
 //! machine rather than with the boot heap.
 //!
@@ -57,6 +61,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem::ManuallyDrop;
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use tairix_collections::SmallVec;
@@ -67,6 +72,7 @@ use tairix_sync::SpinLock;
 use crate::bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 use crate::error::AllocError;
 use crate::phys::PhysMap;
+use crate::zeroed::{clear_run, reaches, vouch, Frames, Holds, Pooled, Zeroed};
 
 /// The one physical-RAM class vocabulary, shared with the reporting ABI so a
 /// charged class and a reported class can never be spelled differently.
@@ -377,6 +383,17 @@ const ALL_FREE: u64 = 0;
 /// A bitmap word whose every frame reads used.
 const ALL_USED: u64 = u64::MAX;
 
+/// A word whose every frame read as zeros when it was last given back.
+const ALL_ZEROED: u64 = u64::MAX;
+
+/// A word of frames none of which is known to have.
+const NONE_ZEROED: u64 = 0;
+
+/// The most frames [`FrameAllocator::zeroed`] clears before it tells its caller,
+/// who may then give the CPU up to a task it is owed to: 2 MiB, about a
+/// millisecond's work on a small machine.
+const CLEAR_PIECE: FrameCount = 512;
+
 /// Bitmap slots `[first, end)`: the words holding them, and the masks of
 /// their slots in the first and last of those words. Every word between is
 /// wholly the run's, so a long run is read and written a word at a time.
@@ -429,6 +446,21 @@ impl SlotRun {
             }
         }
     }
+}
+
+/// The first of `slots` whose bit `select` keeps set: `word` finds a set one,
+/// `!word` a clear one.
+fn first_slot(bitmap: &[u64], slots: Range<usize>, select: impl Fn(u64) -> u64) -> Option<usize> {
+    let mut from = slots.start;
+    while from < slots.end {
+        let hits = select(*bitmap.get(from / 64)?) & (u64::MAX << (from % 64));
+        if hits != 0 {
+            let slot = from / 64 * 64 + hits.trailing_zeros() as usize;
+            return (slot < slots.end).then_some(slot);
+        }
+        from = (from / 64 + 1) * 64;
+    }
+    None
 }
 
 /// One per-frame metadata array of a [`FrameAllocator`]: a heap vector, or
@@ -496,27 +528,30 @@ impl<T> core::ops::DerefMut for Meta<T> {
 unsafe impl<T: Send> Send for Meta<T> {}
 
 /// A [`FrameAllocator`]'s per-frame metadata, every frame reading used and
-/// untracked until its run is freed into the pool.
+/// untracked until its run is freed into the pool, and none known to read as
+/// zeros.
 struct FrameMeta {
     bitmap: Meta<u64>,
+    zeroed: Meta<u64>,
     links: Meta<Link>,
     tags: Meta<FrameTag>,
 }
 
 impl FrameMeta {
-    /// A `span`-frame allocator's metadata, its bitmap `words` long, on the
+    /// A `span`-frame allocator's metadata, its bitmaps `words` long, on the
     /// heap.
     fn owned(words: usize, span: usize) -> Result<Self, AllocError> {
         Ok(Self {
             bitmap: Meta::owned(words, ALL_USED)?,
+            zeroed: Meta::owned(words, NONE_ZEROED)?,
             links: Meta::owned(span, Link::UNLINKED)?,
             tags: Meta::owned(span, FrameTag::UNTRACKED)?,
         })
     }
 }
 
-/// Lay a `span`-frame allocator's bitmap (`words` long), links and tags in
-/// frames taken off the top of the highest run in `runs` that holds them and
+/// Lay a `span`-frame allocator's bitmaps (each `words` long), links and tags
+/// in frames taken off the top of the highest run in `runs` that holds them and
 /// `phys` reaches.
 ///
 /// The top, so the low memory a device that reaches less needs stays with
@@ -528,8 +563,9 @@ fn carve_metadata(
     phys: &'static (dyn PhysMap + Sync),
 ) -> Result<FrameMeta, AllocError> {
     let refused = AllocError::MetadataAllocFailed;
-    let links_at = words
-        .checked_mul(size_of::<u64>())
+    let zeroed_at = words.checked_mul(size_of::<u64>()).ok_or(refused)?;
+    let links_at = zeroed_at
+        .checked_mul(2)
         .ok_or(refused)?
         .next_multiple_of(align_of::<Link>());
     let tags_at = span
@@ -568,6 +604,7 @@ fn carve_metadata(
     unsafe {
         Ok(FrameMeta {
             bitmap: carved(base, 0, words, ALL_USED),
+            zeroed: carved(base, zeroed_at, words, NONE_ZEROED),
             links: carved(base, links_at, span, Link::UNLINKED),
             tags: carved(base, tags_at, span, FrameTag::UNTRACKED),
         })
@@ -609,7 +646,7 @@ struct FrameAllocatorState {
     /// (`span`) and indexed from `base_frame`.
     total_frames: usize,
     /// Lowest usable frame index — the base every per-frame array
-    /// (`bitmap`, `links`, `tags`) is indexed from. A frame `f` maps to
+    /// (`bitmap`, `zeroed`, `links`, `tags`) is indexed from. A frame `f` maps to
     /// slot `f - base_frame`. Sizing the arrays to the *usable* frame span
     /// rather than to the whole address-space extent keeps the per-frame
     /// bookkeeping proportional to the RAM the machine actually has, so a
@@ -624,6 +661,10 @@ struct FrameAllocatorState {
     /// Bit set = "frame is allocated, reserved, or non-existent", one bit
     /// per frame of the usable span (indexed by `frame - base_frame`).
     bitmap: Meta<u64>,
+    /// Bit set = "frame read as zeros when it was last given back", indexed as
+    /// `bitmap` is. A draw leaves it, so it tells who drew a run what of it to
+    /// clear.
+    zeroed: Meta<u64>,
     /// Intrusive free-list links, one per frame of the usable span (indexed
     /// by `frame - base_frame`). Only a free block's start frame holds live
     /// links; every other frame's link reads back unlinked.
@@ -646,7 +687,7 @@ struct FrameAllocatorState {
     usable_frames: usize,
     /// Kernel reserve floor, in frames (`usable_frames / RESERVE_DIVISOR`).
     /// A *user* commit ([`FrameAllocator::alloc_user`] /
-    /// [`FrameAllocator::alloc_order_user`]) is refused when it would drop
+    /// [`FrameAllocator::alloc_order_under_user`]) is refused when it would drop
     /// `free_frames` below this, so the kernel always keeps headroom to make
     /// progress (heap growth, page-table build, fault service).
     /// Kernel-internal allocations draw the whole pool. Fixed after
@@ -700,12 +741,18 @@ impl FrameAllocatorState {
             .saturating_sub(self.committed_frames.saturating_add(floor))
     }
 
-    /// The bitmap slots frames `[start, start + count)` occupy, or `None` when
-    /// the run leaves the usable span the bitmap represents.
-    fn slot_run(&self, start: usize, count: usize) -> Option<SlotRun> {
+    /// The slots frames `[start, start + count)` occupy, or `None` when the
+    /// run leaves the usable span the per-frame arrays represent.
+    fn slots(&self, start: usize, count: usize) -> Option<Range<usize>> {
         let first = start.checked_sub(self.base_frame)?;
         let end = first.checked_add(count).filter(|&end| end <= self.span)?;
-        Some(SlotRun::new(first, end))
+        Some(first..end)
+    }
+
+    /// [`Self::slots`], as a run of the bitmaps' bits.
+    fn slot_run(&self, start: usize, count: usize) -> Option<SlotRun> {
+        self.slots(start, count)
+            .map(|slots| SlotRun::new(slots.start, slots.end))
     }
 
     /// Whether every frame of `[start, start + count)` reads as it does in
@@ -721,6 +768,42 @@ impl FrameAllocatorState {
         if let Some(run) = self.slot_run(start, count) {
             run.write(&mut self.bitmap, want);
         }
+    }
+
+    /// The block of `2^order` frames from `start`, just drawn, with whether
+    /// they are known to read as zeros.
+    fn block(&self, start: usize, order: u32) -> Pooled<FrameBlock> {
+        let zeroed = self
+            .slot_run(start, 1 << order)
+            .is_some_and(|run| run.reads(&self.zeroed, ALL_ZEROED));
+        let frame = Frame(start);
+        Pooled::drawn(FrameBlock { frame, order }, zeroed)
+    }
+
+    /// Draw a `2^order` block charged to `class`, below `ceiling` where one is
+    /// given.
+    fn block_under(
+        &mut self,
+        class: MemoryClass,
+        order: u32,
+        ceiling: Option<PhysAddr>,
+    ) -> Result<Pooled<FrameBlock>, AllocError> {
+        let start = match ceiling {
+            Some(ceiling) => self.alloc_order_under(class, order, frame_ceiling(ceiling)),
+            None => self.alloc_order(class, order),
+        }?;
+        Ok(self.block(start, order))
+    }
+
+    /// The first run of frames of `within` not known to read as zeros; all of
+    /// it where the pool does not know every one.
+    fn unknown_run(&self, within: Range<usize>) -> Option<Range<usize>> {
+        let Some(slots) = self.slots(within.start, within.len()) else {
+            return Some(within);
+        };
+        let first = first_slot(&self.zeroed, slots.clone(), |word| !word)?;
+        let end = first_slot(&self.zeroed, first..slots.end, |word| word).unwrap_or(slots.end);
+        Some(self.base_frame + first..self.base_frame + end)
     }
 
     /// Are all frames in `[start, start + (1<<order))` free in the bitmap?
@@ -1109,7 +1192,7 @@ impl FrameAllocatorState {
     }
 
     /// [`Self::free_run`] for a whole `2^order` block.
-    fn free_order(&mut self, start: usize, order: u32) -> Result<(), AllocError> {
+    fn free_order(&mut self, start: usize, order: u32, holds: Holds) -> Result<(), AllocError> {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
@@ -1117,12 +1200,21 @@ impl FrameAllocatorState {
         if start & (frames - 1) != 0 {
             return Err(AllocError::InvariantViolation);
         }
-        self.free_run(start, frames)
+        self.free_run(start, frames, holds)
     }
 
-    /// Return the `frames` allocated frames at `start` to the lists.
-    fn free_run(&mut self, start: usize, frames: usize) -> Result<(), AllocError> {
+    /// Return the `frames` allocated frames at `start` to the lists, noted as
+    /// `holds` says.
+    fn free_run(&mut self, start: usize, frames: usize, holds: Holds) -> Result<(), AllocError> {
         self.discharge(start, frames)?;
+        let noted = match holds {
+            Holds::Zeros => Some(ALL_ZEROED),
+            Holds::Anything => Some(NONE_ZEROED),
+            Holds::AsRecorded => None,
+        };
+        if let Some((run, noted)) = self.slot_run(start, frames).zip(noted) {
+            run.write(&mut self.zeroed, noted);
+        }
         let end = start + frames;
         let mut at = start;
         while at < end {
@@ -1404,6 +1496,7 @@ impl FrameAllocator {
         let words = span.div_ceil(64);
         let FrameMeta {
             bitmap,
+            zeroed,
             links,
             tags,
         } = match phys {
@@ -1424,6 +1517,7 @@ impl FrameAllocator {
             base_frame,
             span,
             bitmap,
+            zeroed,
             links,
             tags,
             zones,
@@ -1481,7 +1575,9 @@ impl FrameAllocator {
     /// service a fault) under user memory pressure, but never a frame a user
     /// commitment is owed, and a draw on a process's demand only into the
     /// reserve's upper half. A *user* commit must use
-    /// [`Self::alloc_order_user`].
+    /// [`Self::alloc_order_under_user`].
+    ///
+    /// What the frames hold is whatever their last holder left.
     ///
     /// # Errors
     ///
@@ -1490,6 +1586,7 @@ impl FrameAllocator {
     ///   frames, or no block of any order ≥ `order` is available.
     pub fn alloc_order(&self, class: MemoryClass, order: u32) -> Result<Frame, AllocError> {
         self.alloc_order_under(class, order, None)
+            .map(|block| block.frame)
     }
 
     /// Allocate `frames` physically contiguous frames charged to `class`, as
@@ -1512,7 +1609,8 @@ impl FrameAllocator {
 
     /// [`Self::alloc_order`] for hardware that reaches only part of RAM:
     /// every frame of the block lies below `ceiling` when one is given, found
-    /// as [`Self::alloc_order_under_user`] finds one.
+    /// as [`Self::alloc_order_under_user`] finds one. It is handed out with
+    /// what is known of what it holds.
     ///
     /// # Errors
     ///
@@ -1523,7 +1621,7 @@ impl FrameAllocator {
         class: MemoryClass,
         order: u32,
         ceiling: Option<PhysAddr>,
-    ) -> Result<Frame, AllocError> {
+    ) -> Result<Pooled<FrameBlock>, AllocError> {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
@@ -1531,27 +1629,26 @@ impl FrameAllocator {
         if (1usize << order) > g.kernel_headroom(class) {
             return Err(AllocError::OutOfMemory);
         }
-        match ceiling {
-            Some(ceiling) => g.alloc_order_under(class, order, frame_ceiling(ceiling)),
-            None => g.alloc_order(class, order),
-        }
-        .map(Frame)
+        g.block_under(class, order, ceiling)
     }
 
     /// Allocate a single frame on behalf of **userland** (reserve-gated),
-    /// charged to `class`.
+    /// charged to `class`, as [`Self::alloc_order_under_user`] draws a block.
     ///
     /// # Errors
     ///
     /// [`AllocError::OutOfMemory`] if satisfying it would drop the free
     /// pool below the kernel reserve, or if no frame is available.
-    pub fn alloc_user(&self, class: MemoryClass) -> Result<Frame, AllocError> {
-        self.alloc_order_user(class, 0)
+    pub fn alloc_user(&self, class: MemoryClass) -> Result<Pooled<Frame>, AllocError> {
+        self.alloc_order_under_user(class, 0, None)
+            .map(Pooled::into_first_frame)
     }
 
     /// Allocate `2^order` contiguous frames on behalf of **userland**,
     /// charged to `class`, refusing when the draw would drop the free pool
-    /// below the kernel reserve ([`RESERVE_DIVISOR`]).
+    /// below the kernel reserve ([`RESERVE_DIVISOR`]); every frame of the
+    /// block lies below `ceiling` when one is given, for a device that reaches
+    /// only part of RAM.
     ///
     /// A greedy user process therefore fails closed with
     /// [`AllocError::OutOfMemory`] while the kernel still has reserved
@@ -1560,17 +1657,8 @@ impl FrameAllocator {
     /// (including heap growth) use [`Self::alloc_order`] and may draw the
     /// reserve.
     ///
-    /// # Errors
-    ///
-    /// - [`AllocError::SizeUnsupported`] if `order > MAX_ORDER`.
-    /// - [`AllocError::OutOfMemory`] if the draw would breach the reserve,
-    ///   or if no block of any order ≥ `order` is available.
-    pub fn alloc_order_user(&self, class: MemoryClass, order: u32) -> Result<Frame, AllocError> {
-        self.alloc_order_under_user(class, order, None)
-    }
-
-    /// [`Self::alloc_order_user`] for a device that reaches only part of
-    /// RAM: every frame of the block lies below `ceiling` when one is given.
+    /// The block is for a program, which may see it only [`Zeroed`] or written
+    /// whole, so it is handed out with what is known of what it holds.
     ///
     /// A ceiling above every usable frame constrains nothing and costs
     /// nothing. One at a zone's end — every discovered device reach is a zone
@@ -1591,7 +1679,7 @@ impl FrameAllocator {
         class: MemoryClass,
         order: u32,
         ceiling: Option<PhysAddr>,
-    ) -> Result<Frame, AllocError> {
+    ) -> Result<Pooled<FrameBlock>, AllocError> {
         if order > MAX_ORDER {
             return Err(AllocError::SizeUnsupported);
         }
@@ -1602,11 +1690,70 @@ impl FrameAllocator {
         if n > g.user_headroom() {
             return Err(AllocError::OutOfMemory);
         }
-        match ceiling {
-            Some(ceiling) => g.alloc_order_under(class, order, frame_ceiling(ceiling)),
-            None => g.alloc_order(class, order),
+        g.block_under(class, order, ceiling)
+    }
+
+    /// `drawn` reading as zeros, for a program to be shown: each frame of it
+    /// not known to is cleared through the direct map `phys`, and all of memory
+    /// its holder may have written.
+    ///
+    /// `settle` is called with where each piece starts and its length in bytes
+    /// once it reads as zeros, whether or not it had to be cleared. A draw is as
+    /// long as was asked, so this is where its caller gives the CPU up to a task
+    /// it is owed to, and cleans the piece to memory for a device that does not
+    /// snoop.
+    ///
+    /// # Errors
+    ///
+    /// `drawn`, to give back, where `phys` does not reach all of it; a run it
+    /// does not reach whole is left as it was.
+    pub fn zeroed<T: Frames>(
+        &self,
+        phys: &dyn PhysMap,
+        drawn: Pooled<T>,
+        mut settle: impl FnMut(PhysAddr, usize),
+    ) -> Result<Zeroed<T>, Pooled<T>> {
+        let holds = drawn.holds();
+        let reached = drawn.runs().all(|(start, frames)| {
+            let end = start.0 + frames;
+            let mut pieces = (start.0..end).step_by(CLEAR_PIECE);
+            reaches(phys, start, frames)
+                && pieces.all(|at| {
+                    let piece = at..end.min(at + CLEAR_PIECE);
+                    let frames = piece.len();
+                    let reached = match holds {
+                        Holds::Zeros => true,
+                        Holds::AsRecorded => self.clear_unknown(phys, piece),
+                        Holds::Anything => clear_run(phys, Frame(at), frames),
+                    };
+                    if reached {
+                        settle(Frame(at).start(), frames * PAGE_SIZE);
+                    }
+                    reached
+                })
+        });
+        if reached {
+            Ok(vouch(phys, drawn.into_inner()))
+        } else {
+            Err(drawn)
         }
-        .map(Frame)
+    }
+
+    /// Clear, through `phys`, what of frames `piece`, their holder's alone, is
+    /// not known to read as zeros, answering whether `phys` reached it.
+    fn clear_unknown(&self, phys: &dyn PhysMap, mut piece: Range<usize>) -> bool {
+        while !piece.is_empty() {
+            // Asked under the lock and cleared outside it.
+            let unknown = self.inner.lock().unknown_run(piece.clone());
+            let Some(run) = unknown else {
+                break;
+            };
+            if !clear_run(phys, Frame(run.start), run.len()) {
+                return false;
+            }
+            piece.start = run.end;
+        }
+        true
     }
 
     /// Reserve physical headroom for `pages` frames of anonymous/stack user
@@ -1676,16 +1823,17 @@ impl FrameAllocator {
     /// The frame is charged to [`MemoryClass::UserAnon`] with no parameter: a
     /// page committed ahead of its first touch is always anonymous or stack
     /// memory. A draw admitted and taken at once, which may be of any class,
-    /// is [`Self::alloc_chunks_user`].
+    /// is [`Self::alloc_chunks_user`]. As every draw for a program, it is
+    /// handed out with what is known of what it holds.
     ///
     /// # Errors
     ///
     /// [`AllocError::OutOfMemory`] if no frame is available — which, given a
     /// matching prior commit, indicates the commitment invariant was
     /// violated rather than ordinary pressure; the caller still fails closed.
-    pub fn alloc_user_committed(&self) -> Result<Frame, AllocError> {
+    pub fn alloc_user_committed(&self) -> Result<Pooled<Frame>, AllocError> {
         self.alloc_order_committed(MemoryClass::UserAnon, 0, None)
-            .map(|block| block.frame)
+            .map(Pooled::into_first_frame)
     }
 
     /// Draw a `2^order` block a prior [`Self::commit`] admitted, from the
@@ -1696,22 +1844,19 @@ impl FrameAllocator {
         class: MemoryClass,
         order: u32,
         ceiling: Option<usize>,
-    ) -> Result<FrameBlock, AllocError> {
+    ) -> Result<Pooled<FrameBlock>, AllocError> {
         let mut g = self.inner.lock();
         let (start, order) = g.alloc_largest(class, order, ceiling)?;
         g.committed_frames = g.committed_frames.saturating_sub(1 << order);
-        Ok(FrameBlock {
-            frame: Frame(start),
-            order,
-        })
+        Ok(g.block(start, order))
     }
 
     /// Return a block [`Self::alloc_order_committed`] drew to the
     /// commitment it was drawn against; re-charged only on a successful free.
-    fn free_order_committed(&self, frame: Frame, order: u32) -> Result<(), AllocError> {
+    fn free_block_committed(&self, block: FrameBlock, holds: Holds) -> Result<(), AllocError> {
         let mut g = self.inner.lock();
-        g.free_order(frame.0, order)?;
-        g.committed_frames += 1 << order;
+        g.free_order(block.frame.0, block.order, holds)?;
+        g.committed_frames += 1 << block.order;
         Ok(())
     }
 
@@ -1728,8 +1873,13 @@ impl FrameAllocator {
     /// [`AllocError::InvariantViolation`] for a double-free or a free of an
     /// unowned/misaligned frame (as [`Self::free`]); the commitment is
     /// re-charged only on a successful free.
-    pub fn free_committed(&self, frame: Frame) -> Result<(), AllocError> {
-        self.free_order_committed(frame, 0)
+    pub fn free_committed(&self, frame: impl Into<Pooled<Frame>>) -> Result<(), AllocError> {
+        let frame = frame.into();
+        let block = FrameBlock {
+            frame: *frame,
+            order: 0,
+        };
+        self.free_block_committed(block, frame.holds())
     }
 
     /// Frames currently committed to demand-paged user memory but not yet
@@ -1741,22 +1891,39 @@ impl FrameAllocator {
         self.inner.lock().committed_frames
     }
 
-    /// Free a frame previously returned by [`Self::alloc`], discharging the
-    /// class it was charged to.
+    /// Free frames this allocator handed out — one, a block or several —
+    /// discharging the class each was charged to.
     ///
-    /// The class is read from the block's own head, so no caller restates it
-    /// and none can mis-attribute one.
+    /// The class is read from the frames themselves, so no caller restates it
+    /// and none can mis-attribute one. Given back [`Zeroed`], they are noted as
+    /// such and cleared for no one again; given back plain, their next holder
+    /// has them cleared first. Each run is freed in a turn of its own.
     ///
     /// # Errors
     ///
-    /// [`AllocError::InvariantViolation`] for double-free, free of an
-    /// unowned frame, or free of a misaligned address.
-    pub fn free(&self, frame: Frame) -> Result<(), AllocError> {
-        self.free_order(frame, 0)
+    /// [`AllocError::InvariantViolation`] for a double-free or a free of a
+    /// frame it never handed out: that run is refused, and the rest freed.
+    pub fn free<T: Frames>(&self, memory: impl Into<Pooled<T>>) -> Result<(), AllocError> {
+        let memory = memory.into();
+        let holds = memory.holds();
+        memory
+            .runs()
+            .map(|(start, frames)| self.inner.lock().free_run(start.0, frames, holds))
+            .fold(Ok(()), Result::and)
+    }
+
+    /// Free `memory`, its holder's alone, cleared through the direct map `phys`
+    /// first, answering whether it all went back.
+    ///
+    /// What the map does not reach whole stays allocated: nothing that may
+    /// still hold its holder's bytes is drawn again.
+    #[must_use]
+    pub fn free_cleared<T: Frames>(&self, phys: &dyn PhysMap, memory: T) -> bool {
+        Zeroed::clear(phys, memory).is_ok_and(|memory| self.free::<T>(memory).is_ok())
     }
 
     /// Free a `2^order` block previously returned by
-    /// [`Self::alloc_order`].
+    /// [`Self::alloc_order`], what it holds unknown.
     ///
     /// # Errors
     ///
@@ -1764,18 +1931,18 @@ impl FrameAllocator {
     /// `order > MAX_ORDER`.
     pub fn free_order(&self, frame: Frame, order: u32) -> Result<(), AllocError> {
         let mut g = self.inner.lock();
-        g.free_order(frame.0, order)
+        g.free_order(frame.0, order, Holds::Anything)
     }
 
     /// Free the `frames` frames at `frame`, a run [`Self::alloc_run`]
-    /// returned or any part of one, under one lock.
+    /// returned or any part of one, under one lock, what they hold unknown.
     ///
     /// # Errors
     ///
     /// As for [`Self::free`], plus [`AllocError::SizeUnsupported`] for no
     /// frames; nothing is freed unless all of them can be.
     pub fn free_run(&self, frame: Frame, frames: FrameCount) -> Result<(), AllocError> {
-        self.inner.lock().free_run(frame.0, frames)
+        self.inner.lock().free_run(frame.0, frames, Holds::Anything)
     }
 
     /// Allocate `pages` frames on behalf of **userland** as a *set* of
@@ -1807,6 +1974,9 @@ impl FrameAllocator {
     /// admission released before the error propagates, so a failed call
     /// leaves the free pool and the commitment as it found them.
     ///
+    /// As every draw for a program, it is handed out with what is known of
+    /// what it holds.
+    ///
     /// # Errors
     ///
     /// - [`AllocError::SizeUnsupported`] if `pages` is zero.
@@ -1824,7 +1994,7 @@ impl FrameAllocator {
         class: MemoryClass,
         pages: u64,
         ceiling: Option<PhysAddr>,
-    ) -> Result<Chunks, AllocError> {
+    ) -> Result<Pooled<Chunks>, AllocError> {
         if pages == 0 {
             return Err(AllocError::SizeUnsupported);
         }
@@ -1834,7 +2004,7 @@ impl FrameAllocator {
             pages,
             |order| self.alloc_order_committed(class, order, ceiling),
             |block| {
-                let _ = self.free_order_committed(block.frame, block.order);
+                let _ = self.free_block_committed(block, Holds::AsRecorded);
             },
         )
         .inspect_err(|_| self.uncommit(pages))
@@ -1846,16 +2016,19 @@ impl FrameAllocator {
     /// `release` when a draw fails.
     fn draw_chunks(
         pages: u64,
-        mut draw: impl FnMut(u32) -> Result<FrameBlock, AllocError>,
+        mut draw: impl FnMut(u32) -> Result<Pooled<FrameBlock>, AllocError>,
         mut release: impl FnMut(FrameBlock),
-    ) -> Result<Chunks, AllocError> {
+    ) -> Result<Pooled<Chunks>, AllocError> {
         let mut out = Chunks::new();
+        let mut zeroed = true;
         let mut remaining = pages;
         // A block freed elsewhere between draws could otherwise be taken
         // larger than one before it.
         let mut ceiling = MAX_ORDER;
         while remaining > 0 {
-            let pushed = draw(remaining.ilog2().min(ceiling)).and_then(|block| {
+            let pushed = draw(remaining.ilog2().min(ceiling)).and_then(|drawn| {
+                zeroed &= drawn.is_zeroed();
+                let block = drawn.into_inner();
                 out.try_push(block).map(|()| block).map_err(|_| {
                     release(block);
                     AllocError::OutOfMemory
@@ -1871,15 +2044,7 @@ impl FrameAllocator {
             remaining -= 1u64 << block.order;
             ceiling = block.order;
         }
-        Ok(out)
-    }
-
-    /// Return every chunk of an [`Self::alloc_chunks_user`] draw no one has
-    /// reached.
-    pub fn free_chunks(&self, chunks: &[FrameBlock]) {
-        for block in chunks {
-            let _ = self.free_order(block.frame, block.order);
-        }
+        Ok(Pooled::drawn(out, zeroed))
     }
 
     /// Every accounting figure, read under **one** lock acquisition.
@@ -1936,7 +2101,7 @@ impl FrameAllocator {
     }
 
     /// The kernel reserve floor, in frames: the free-pool level a user
-    /// commit ([`Self::alloc_user`] / [`Self::alloc_order_user`]) may not
+    /// commit ([`Self::alloc_user`] / [`Self::alloc_order_under_user`]) may not
     /// draw below. Derived from discovered RAM
     /// (`usable_frames / RESERVE_DIVISOR`), fixed after construction.
     #[must_use]
@@ -2250,6 +2415,401 @@ mod tests {
         }
     }
 
+    /// The first slot of a range set or clear is the one a slot-by-slot search
+    /// finds, wherever in a word the range starts and ends.
+    #[test]
+    fn the_first_slot_found_is_the_first_there_is() {
+        let bitmaps = [
+            [0, 0, 0],
+            [u64::MAX; 3],
+            [1 << 63, 1, 1 << 5],
+            [!(1 << 63), !1, u64::MAX],
+            [0, u64::MAX, 0],
+            [0x0FF0_0000_0000_0FF0, 0, u64::MAX << 32],
+        ];
+        for bitmap in &bitmaps {
+            let is_set = |slot: usize| bitmap[slot / 64] >> (slot % 64) & 1 == 1;
+            for start in [0, 1, 5, 62, 63, 64, 65, 127, 128, 160, 191] {
+                for end in [0, 1, 6, 63, 64, 65, 128, 129, 161, 191, 192] {
+                    let set = (start..end).find(|&slot| is_set(slot));
+                    let clear = (start..end).find(|&slot| !is_set(slot));
+                    assert_eq!(first_slot(bitmap, start..end, |word| word), set);
+                    assert_eq!(first_slot(bitmap, start..end, |word| !word), clear);
+                }
+            }
+        }
+    }
+
+    /// The direct map of a test's RAM, noting every range of frames asked of
+    /// it.
+    struct Asked {
+        ram: SimPhysMap,
+        ranges: core::cell::RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl Asked {
+        fn over(frames: Range<usize>) -> Self {
+            Self {
+                ram: SimPhysMap::new(Frame(frames.start).start(), frames.len() * PAGE_SIZE),
+                ranges: core::cell::RefCell::default(),
+            }
+        }
+
+        /// The ranges asked for since this was last taken.
+        fn take(&self) -> Vec<(usize, usize)> {
+            self.ranges.take()
+        }
+
+        /// Write to `frames` as their holder.
+        fn scribble(&self, start: usize, frames: usize) {
+            let len = frames * PAGE_SIZE;
+            let base = self.ram.translate(Frame(start).start(), len).unwrap();
+            // SAFETY: the RAM is the test's, and `frames` its drawer's alone.
+            unsafe { base.as_ptr().write_bytes(0x5A, len) };
+        }
+
+        fn reads_zero(&self, start: usize, frames: usize) -> bool {
+            let len = frames * PAGE_SIZE;
+            let base = self.ram.translate(Frame(start).start(), len).unwrap();
+            // SAFETY: as above.
+            let bytes = unsafe { core::slice::from_raw_parts(base.as_ptr(), len) };
+            bytes.chunks(PAGE_SIZE).all(|page| *page == [0; PAGE_SIZE])
+        }
+    }
+
+    impl PhysMap for Asked {
+        fn translate(&self, phys: PhysAddr, len: usize) -> Option<NonNull<u8>> {
+            self.ranges
+                .borrow_mut()
+                .push((Frame::containing(phys).0, len / PAGE_SIZE));
+            self.ram.translate(phys, len)
+        }
+        fn clean_invalidate(&self, _phys: PhysAddr, _len: usize) {}
+        fn cleans_caches(&self) -> bool {
+            true
+        }
+        fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {}
+        fn fence_instruction_fetch(&self) -> bool {
+            true
+        }
+    }
+
+    /// A draw is known to read as zeros only where every frame of it was last
+    /// given back so, whichever way it went back and is drawn again.
+    #[test]
+    fn a_draw_is_known_clear_only_where_every_frame_went_back_clear() {
+        let ram = Asked::over(16..80);
+        let a = FrameAllocator::new(&small_map(64)).unwrap();
+        let clear = |frame: Frame| Zeroed::clear(&ram, frame).unwrap();
+        let fresh = a.alloc_user(MemoryClass::UserAnon).unwrap();
+        assert!(!fresh.is_zeroed(), "RAM starts out holding anything");
+        let frame = *fresh;
+
+        // The lists are LIFO, so each draw is the frame just given back.
+        a.free(clear(frame)).unwrap();
+        let again = a.alloc_user(MemoryClass::UserAnon).unwrap();
+        assert_eq!((*again, again.is_zeroed()), (frame, true));
+        a.free(again).unwrap();
+        let again = a.alloc_user(MemoryClass::UserAnon).unwrap();
+        assert!(again.is_zeroed(), "given back as it came");
+        a.free(again.into_inner()).unwrap();
+        let again = a.alloc_user(MemoryClass::UserAnon).unwrap();
+        assert!(!again.is_zeroed(), "given back plain");
+
+        a.free(clear(*again)).unwrap();
+        a.commit(1).unwrap();
+        let committed = a.alloc_user_committed().unwrap();
+        assert!(committed.is_zeroed());
+        a.free_committed(committed).unwrap();
+        let committed = a.alloc_user_committed().unwrap();
+        assert!(committed.is_zeroed(), "a page unwound keeps what is known");
+        a.free_committed(committed.into_inner()).unwrap();
+        let committed = a.alloc_user_committed().unwrap();
+        assert!(!committed.is_zeroed());
+
+        // A block one frame of which went back plain is not known clear.
+        let block = a
+            .alloc_order_under(MemoryClass::PageTable, 2, None)
+            .unwrap()
+            .into_inner();
+        a.free(Zeroed::clear(&ram, block).unwrap()).unwrap();
+        let block = a
+            .alloc_order_under(MemoryClass::PageTable, 2, None)
+            .unwrap();
+        assert!(block.is_zeroed());
+        let first = block.frame.0;
+        for frame in first..first + 4 {
+            if frame == first + 2 {
+                a.free(Frame(frame)).unwrap();
+            } else {
+                a.free(clear(Frame(frame))).unwrap();
+            }
+        }
+        let block = a
+            .alloc_order_under(MemoryClass::PageTable, 2, None)
+            .unwrap();
+        assert_eq!((block.frame.0, block.is_zeroed()), (first, false));
+        // Drawn whole, only that frame of it is cleared.
+        ram.take();
+        let block = a.zeroed(&ram, block, |_, _| {}).unwrap();
+        assert_eq!(ram.take(), [(first, 4), (first + 2, 1), (first, 4)]);
+        assert!(ram.reads_zero(first, 4));
+        a.free(block).unwrap();
+    }
+
+    /// Whatever its frames were used for since, a draw for a program reads as
+    /// zeros, and only the frames that may not have are cleared for it: each of
+    /// a random history is followed by a model of what every frame last went
+    /// back holding.
+    #[test]
+    fn proptest_a_draw_is_cleared_exactly_where_it_may_hold_something() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+
+        const FIRST: usize = 16;
+        const END: usize = 16 + 160;
+        // The runs of `known` clear bits in `within`, as a clear asks for them.
+        let unknown = |known: &[bool; END], within: Range<usize>| {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for frame in within.filter(|&frame| !known[frame]) {
+                match runs.last_mut() {
+                    Some((start, len)) if *start + *len == frame => *len += 1,
+                    _ => runs.push((frame, 1)),
+                }
+            }
+            runs
+        };
+        let op = (0u8..6, 0u32..=6, any::<u8>());
+        let strat = proptest::collection::vec(op, 1..120);
+        let mut runner = TestRunner::new(Config {
+            cases: PROPERTY_CASES,
+            ..Config::default()
+        });
+        runner
+            .run(&strat, |ops| {
+                let ram = Asked::over(FIRST..END);
+                let a = FrameAllocator::new(&small_map(END - FIRST)).unwrap();
+                let mut known = [false; END];
+                let mut held: Vec<(usize, usize)> = Vec::new();
+                for (op, order, pick) in ops {
+                    let pick = usize::from(pick);
+                    match op {
+                        // The kernel's own draw, which it writes.
+                        0 => {
+                            if let Ok(frame) = a.alloc_order(MemoryClass::Kernel, order) {
+                                ram.scribble(frame.0, 1 << order);
+                                held.push((frame.0, 1 << order));
+                            }
+                        }
+                        // A program's, in one block or several.
+                        1 | 2 => {
+                            let drawn = if op == 1 {
+                                a.alloc_order_under_user(MemoryClass::Dma, order, None)
+                                    .map(Pooled::into_chunks)
+                            } else {
+                                let pages = 1 + pick as u64 % 50;
+                                a.alloc_chunks_user(MemoryClass::UserAnon, pages, None)
+                            };
+                            let Ok(drawn) = drawn else {
+                                continue;
+                            };
+                            let runs: Vec<_> = drawn
+                                .runs()
+                                .map(|(start, frames)| (start.0, frames))
+                                .collect();
+                            let clear = |&(start, frames): &(usize, usize)| {
+                                unknown(&known, start..start + frames).is_empty()
+                            };
+                            prop_assert_eq!(drawn.is_zeroed(), runs.iter().all(clear));
+                            let mut asked = Vec::new();
+                            for &(start, frames) in &runs {
+                                asked.push((start, frames));
+                                asked.extend(unknown(&known, start..start + frames));
+                            }
+                            // Then the host tests' check of the whole.
+                            asked.extend(runs.iter().copied());
+                            ram.take();
+                            let reached = a.zeroed(&ram, drawn, |_, _| ()).is_ok();
+                            prop_assert!(reached);
+                            prop_assert_eq!(ram.take(), asked);
+                            for (start, frames) in runs {
+                                prop_assert!(ram.reads_zero(start, frames));
+                                ram.scribble(start, frames);
+                                held.push((start, frames));
+                            }
+                        }
+                        // Given back: plain, whole or in two, or cleared.
+                        _ if held.is_empty() => {}
+                        3 | 4 => {
+                            let (start, frames) = held.swap_remove(pick % held.len());
+                            let cut = if op == 3 { frames } else { 1 + pick % frames };
+                            a.free_run(Frame(start), cut).unwrap();
+                            if cut < frames {
+                                a.free_run(Frame(start + cut), frames - cut).unwrap();
+                            }
+                            known[start..start + frames].fill(false);
+                        }
+                        _ => {
+                            let (start, frames) = held.swap_remove(pick % held.len());
+                            let block = FrameBlock {
+                                frame: Frame(start),
+                                order: frames.ilog2(),
+                            };
+                            a.free(Zeroed::clear(&ram, block).unwrap()).unwrap();
+                            known[start..start + frames].fill(true);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Frames the pool never had are taken to hold anything, as any it knows
+    /// nothing of are.
+    #[test]
+    fn frames_the_pool_does_not_know_are_cleared() {
+        let ram = Asked::over(16..48);
+        let a = FrameAllocator::new(&small_map(16)).unwrap();
+        let strange = FrameBlock {
+            frame: Frame(40),
+            order: 2,
+        };
+        for drawn in [Pooled::from(strange), Pooled::drawn(strange, false)] {
+            ram.scribble(40, 4);
+            let cleared = a.zeroed(&ram, drawn, |_, _| {}).unwrap();
+            assert_eq!(*cleared, strange);
+            assert!(ram.reads_zero(40, 4));
+        }
+    }
+
+    /// Memory a holder took out is cleared whole, though its frames read as
+    /// zeros as they were drawn: it may have written them since.
+    #[test]
+    fn what_its_holder_may_have_written_is_cleared_whole() {
+        let ram = Asked::over(16..80);
+        let a = FrameAllocator::new(&small_map(64)).unwrap();
+        let draw = || a.alloc_order_under(MemoryClass::PageTable, 2, None);
+        assert!(a.free_cleared(&ram, draw().unwrap().into_inner()));
+        let drawn = draw().unwrap();
+        assert!(drawn.is_zeroed());
+        let block = drawn.into_inner();
+        ram.scribble(block.frame.0 + 1, 2);
+        let cleared = a.zeroed(&ram, block.into(), |_, _| {}).unwrap();
+        assert!(ram.reads_zero(block.frame.0, 4));
+        a.free(cleared).unwrap();
+    }
+
+    /// A draw longer than a piece is told of a piece at a time, in order and
+    /// whole, known clear or not: its caller owes each something either way.
+    #[test]
+    fn a_long_draw_is_told_of_a_piece_at_a_time() {
+        const FRAMES: usize = 4 * CLEAR_PIECE;
+        let ram = Asked::over(FRAMES..2 * FRAMES);
+        let a = FrameAllocator::new(&map_of_runs(&[(FRAMES, FRAMES)])).unwrap();
+        let pages = 2 * CLEAR_PIECE as u64 + 3;
+        for known in [false, true] {
+            let drawn = a.alloc_chunks_user(MemoryClass::Dma, pages, None).unwrap();
+            assert_eq!(drawn.is_zeroed(), known);
+            let runs: Vec<_> = drawn.runs().collect();
+            let mut told = Vec::new();
+            let blocks = a.zeroed(&ram, drawn, |base, len| {
+                told.push((Frame::containing(base).0, len / PAGE_SIZE));
+            });
+            assert!(told.iter().all(|&(_, frames)| frames <= CLEAR_PIECE));
+            let mut pieces = told.into_iter();
+            for (start, frames) in runs {
+                let mut at = start.0;
+                while at < start.0 + frames {
+                    let (piece, len) = pieces.next().expect("a piece for every frame");
+                    assert_eq!(piece, at);
+                    at += len;
+                }
+                assert_eq!(at, start.0 + frames, "no piece straddles two blocks");
+            }
+            assert_eq!(pieces.next(), None);
+            a.free(blocks.expect("in reach")).unwrap();
+        }
+    }
+
+    /// A draw the direct map does not reach whole goes back as it came, none of
+    /// it written or told of, whether or not it was said to read as zeros.
+    #[test]
+    fn a_draw_out_of_reach_is_handed_back() {
+        // The map reaches the first piece of the block and no more of it.
+        const FRAMES: usize = 2 * CLEAR_PIECE;
+        let ram = Asked::over(FRAMES..FRAMES + CLEAR_PIECE);
+        let a = FrameAllocator::new(&map_of_runs(&[(FRAMES, FRAMES)])).unwrap();
+        ram.scribble(FRAMES, CLEAR_PIECE);
+        for known in [false, true] {
+            let whole = a
+                .alloc_order_under(MemoryClass::PageTable, FRAMES.ilog2(), None)
+                .unwrap();
+            assert_eq!(whole.is_zeroed(), known);
+            let mut told = 0;
+            let refused = a.zeroed(&ram, whole, |_, _| told += 1);
+            let handed_back = refused.expect_err("out of reach");
+            assert_eq!((handed_back.is_zeroed(), told), (known, 0));
+            assert!(!ram.reads_zero(FRAMES, 1), "left as it was");
+            // SAFETY: a claim the test makes to have it refused; no one reads
+            // the frames by it.
+            a.free(unsafe { Zeroed::vouched(handed_back.into_inner()) })
+                .unwrap();
+        }
+        assert_eq!(a.free_frames(), FRAMES);
+    }
+
+    /// Memory freed cleared goes back known to read as zeros. What the direct
+    /// map does not reach whole, or its freer does not hold, does not go back.
+    #[test]
+    fn memory_is_freed_cleared_or_not_at_all() {
+        // The map reaches the lower half of the pool.
+        const FRAMES: usize = 64;
+        let ram = Asked::over(FRAMES..FRAMES + FRAMES / 2);
+        let a = FrameAllocator::new(&map_of_runs(&[(FRAMES, FRAMES)])).unwrap();
+        let draw = |order| {
+            a.alloc_order_under(MemoryClass::Kernel, order, None)
+                .unwrap()
+        };
+        let whole = draw(6).into_inner();
+        ram.scribble(FRAMES, FRAMES / 2);
+        assert!(!a.free_cleared(&ram, whole), "half of it is out of reach");
+        assert_eq!(a.free_frames(), 0, "kept");
+
+        let lower = FrameBlock { order: 5, ..whole };
+        assert!(a.free_cleared(&ram, lower));
+        assert!(ram.reads_zero(FRAMES, FRAMES / 2));
+        assert_eq!(a.free_frames(), FRAMES / 2);
+        assert!(!a.free_cleared(&ram, lower), "no longer its freer's");
+        let again = draw(5);
+        assert_eq!((again.frame, again.is_zeroed()), (lower.frame, true));
+    }
+
+    /// A draw undone part-way leaves each frame as well known as it was: one
+    /// that read as zeros does still, for no one to clear again, and no other is
+    /// said to.
+    #[test]
+    fn a_draw_undone_part_way_leaves_what_is_known() {
+        const CLEAR: Range<usize> = 16..32;
+        let ram = Asked::over(16..80);
+        let a = FrameAllocator::new(&small_map(64)).unwrap();
+        let clear = a.alloc_order_under(MemoryClass::Kernel, 4, Some(Frame(CLEAR.end).start()));
+        let clear = clear.unwrap().into_inner();
+        assert_eq!(clear.frame.0..clear.frame.0 + 16, CLEAR);
+        assert!(a.free_cleared(&ram, clear));
+
+        // Room for the draw, but not below its ceiling: it takes the clear
+        // block and four frames past it first.
+        let ceiling = Some(Frame(16 + 20).start());
+        let refused = a.alloc_chunks_user(MemoryClass::Dma, 21, ceiling);
+        assert_eq!(refused.err(), Some(AllocError::OutOfMemory));
+        assert_eq!((a.free_frames(), a.committed_frames()), (64, 0));
+        while let Ok(block) = a.alloc_order_under(MemoryClass::Kernel, 0, None) {
+            let frame = block.frame.0;
+            assert_eq!(block.is_zeroed(), CLEAR.contains(&frame), "{frame}");
+        }
+    }
+
     /// Simulated RAM over frames `[0, frames)` for the metadata to land in.
     fn sim_ram(cell: &'static Once<SimPhysMap>, frames: usize) -> &'static SimPhysMap {
         cell.call_once_infallible(|| SimPhysMap::new(PhysAddr::new(0), frames * PAGE_SIZE))
@@ -2261,7 +2821,8 @@ mod tests {
         static RAM: Once<SimPhysMap> = Once::new();
         let ram = sim_ram(&RAM, 528);
         let a = FrameAllocator::with_dma_reaches_carved(&small_map(512), &[], ram).unwrap();
-        // 8 bitmap words, then 512 links of 16 bytes and 512 tags: 8768 bytes.
+        // Two bitmaps of 8 words, then 512 links of 16 bytes and 512 tags:
+        // 8832 bytes.
         let top = 528 - 3;
         assert_eq!(a.usable_frames(), 509);
         assert_eq!(free_runs(&a), [(16, 509)]);
@@ -2284,16 +2845,18 @@ mod tests {
             "a stray free cannot hand the pool its own metadata"
         );
 
-        // The bitmap opens the carve: every slot free but the carve's own.
-        let bitmap = ram
-            .translate(Frame(top).start(), size_of::<[u64; 8]>())
+        // The bitmaps open the carve: every slot free but the carve's own, and
+        // none of them known to read as zeros.
+        let bitmaps = ram
+            .translate(Frame(top).start(), size_of::<[u64; 16]>())
             .unwrap()
             .cast::<u64>();
         // SAFETY: the sim backs the carve, and no allocator call is live.
-        let words: Vec<u64> = (0..8)
-            .map(|word| unsafe { bitmap.add(word).read() })
+        let words: Vec<u64> = (0..16)
+            .map(|word| unsafe { bitmaps.add(word).read() })
             .collect();
-        assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, u64::MAX << 61]);
+        assert_eq!(words[..8], [0, 0, 0, 0, 0, 0, 0, u64::MAX << 61]);
+        assert_eq!(words[8..], [NONE_ZEROED; 8]);
     }
 
     #[test]
@@ -2307,7 +2870,7 @@ mod tests {
             ram,
         )
         .unwrap();
-        // A 2034-frame span: 256 bitmap bytes, 32544 of links, 2034 of tags.
+        // A 2034-frame span: 512 bytes of bitmaps, 32544 of links, 2034 of tags.
         assert_eq!(
             free_runs(&a),
             [(16, 256), (1024, 256 - 9), (2048, 2)],
@@ -2569,7 +3132,7 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].order, 2);
         assert_eq!(a.free_frames(), 16 - 4);
-        for block in chunks {
+        for block in chunks.into_inner() {
             a.free_order(block.frame, block.order).unwrap();
         }
         assert_eq!(a.free_frames(), 16);
@@ -2588,13 +3151,13 @@ mod tests {
             unbounded.iter().any(|block| block.frame.start() >= ceiling),
             "an unbounded draw reaches above the ceiling"
         );
-        a.free_chunks(&unbounded);
+        a.free(unbounded).unwrap();
         let free = a.free_frames();
         let chunks = a
             .alloc_chunks_user(MemoryClass::Dma, 6, Some(ceiling))
             .unwrap();
         assert_eq!(chunk_frames(&chunks), 6);
-        for block in &chunks {
+        for block in chunks.iter() {
             let end = block.frame.start().as_u64() + (PAGE_SIZE << block.order) as u64;
             assert!(end <= ceiling.as_u64(), "a chunk ends at {end:#x}");
         }
@@ -2603,7 +3166,7 @@ mod tests {
                 .err(),
             Some(AllocError::OutOfRange)
         );
-        a.free_chunks(&chunks);
+        a.free(chunks).unwrap();
         assert_eq!(a.free_frames(), free, "the refusal took and kept nothing");
     }
 
@@ -2630,6 +3193,18 @@ mod tests {
 
     /// A device reaching the lowest 64 MiB.
     const LOW_REACH: core::ops::Range<u64> = 0..64 * MIB;
+
+    /// The first frame of the block [`FrameAllocator::alloc_order_under_user`]
+    /// draws.
+    fn carve_under(
+        a: &FrameAllocator,
+        class: MemoryClass,
+        order: u32,
+        ceiling: Option<PhysAddr>,
+    ) -> Result<Frame, AllocError> {
+        a.alloc_order_under_user(class, order, ceiling)
+            .map(|block| block.frame)
+    }
 
     /// Hand `draw` the orders of `frames` frames as descending blocks, so a
     /// zone is emptied a block at a time rather than a frame at a time.
@@ -2661,7 +3236,7 @@ mod tests {
             for _ in 0..(2 * ZONE_GRANULE) >> HALF_GRANULE {
                 a.alloc_order(MemoryClass::Kernel, HALF_GRANULE).unwrap();
             }
-            a.alloc_order_under_user(MemoryClass::Dma, 0, Some(ceiling))
+            carve_under(a, MemoryClass::Dma, 0, Some(ceiling))
         };
         let unzoned = FrameAllocator::new(&map).unwrap();
         assert_eq!(
@@ -2682,9 +3257,8 @@ mod tests {
     fn a_ceiling_at_a_zone_end_is_served_from_the_zones_lists() {
         let map = map_between(32, 128);
         let carved = FrameAllocator::with_dma_reaches(&map, &[LOW_REACH]).unwrap();
-        let carve = carved
-            .alloc_order_under_user(MemoryClass::Dma, 0, Some(PhysAddr::new(64 * MIB)))
-            .unwrap();
+        let limit = Some(PhysAddr::new(64 * MIB));
+        let carve = carve_under(&carved, MemoryClass::Dma, 0, limit).unwrap();
         let drawn = FrameAllocator::with_dma_reaches(&map, &[LOW_REACH]).unwrap();
         for _ in 0..2 {
             assert!(drawn.alloc_order(MemoryClass::Kernel, MAX_ORDER).is_ok());
@@ -2737,7 +3311,12 @@ mod tests {
         let a = FrameAllocator::with_dma_reaches(&map_between(32, 160), &[LOW_REACH, 0..96 * MIB])
             .unwrap();
         let carve = |limit: u64, order: u32| {
-            a.alloc_order_under_user(MemoryClass::Dma, order, Some(PhysAddr::new(limit * MIB)))
+            carve_under(
+                &a,
+                MemoryClass::Dma,
+                order,
+                Some(PhysAddr::new(limit * MIB)),
+            )
         };
         let lowest_reserve = 3 * ZONE_GRANULE / ZONE_RESERVE_RATIO;
         draw_blocks(2 * ZONE_GRANULE - lowest_reserve, |order| {
@@ -2848,9 +3427,7 @@ mod tests {
                 .map(|zone| zone.free_frames)
                 .collect::<Vec<_>>()
         };
-        let low = a
-            .alloc_order_under_user(MemoryClass::Dma, 3, Some(PhysAddr::new(64 * MIB)))
-            .unwrap();
+        let low = carve_under(&a, MemoryClass::Dma, 3, Some(PhysAddr::new(64 * MIB))).unwrap();
         assert_eq!(zone_free(&a), [ZONE_GRANULE - 8, 2 * ZONE_GRANULE]);
         a.free_order(low, 3).unwrap();
         assert_eq!(zone_free(&a), [ZONE_GRANULE, 2 * ZONE_GRANULE]);
@@ -2869,7 +3446,7 @@ mod tests {
             [2, 1]
         );
         assert_eq!(a.free_frames(), 16 - 6);
-        for block in chunks {
+        for block in chunks.into_inner() {
             a.free_order(block.frame, block.order).unwrap();
         }
         assert_eq!(a.free_frames(), 16);
@@ -2896,7 +3473,7 @@ mod tests {
         assert!(chunks.iter().all(|block| block.order <= MAX_ORDER));
         assert_eq!(chunk_frames(&chunks), want);
         assert_eq!(a.free_frames(), total - want_pages);
-        for block in chunks {
+        for block in chunks.into_inner() {
             a.free_order(block.frame, block.order).unwrap();
         }
         assert_eq!(a.free_frames(), total);
@@ -2920,7 +3497,7 @@ mod tests {
         assert_eq!(chunk_frames(&chunks), 11);
         let orders: Vec<u32> = chunks.iter().map(|block| block.order).collect();
         assert_eq!(orders, [3, 0, 0, 0]);
-        a.free_chunks(&chunks);
+        a.free(chunks).unwrap();
         assert_eq!(a.free_frames(), 12);
     }
 
@@ -2950,10 +3527,8 @@ mod tests {
             held.push(frame);
         }
         assert_eq!(a.free_frames(), 5, "the kernel stops at what is promised");
-        held.push(
-            a.alloc_user_committed()
-                .expect("a committed page still finds its frame"),
-        );
+        let promised = a.alloc_user_committed();
+        held.push(*promised.expect("a committed page still finds its frame"));
         for frame in held {
             a.free(frame).unwrap();
         }
@@ -2976,7 +3551,7 @@ mod tests {
         assert_eq!(chunk_frames(&chunks), spare);
         assert_eq!(a.committed_frames(), 3, "the draw spent its own admission");
         assert_eq!(a.commit(1), Err(AllocError::OutOfMemory));
-        a.free_chunks(&chunks);
+        a.free(chunks).unwrap();
         a.uncommit(3);
         assert_eq!(a.free_frames(), 4 * RESERVE_DIVISOR);
         assert_eq!(a.committed_frames(), 0);
@@ -3007,7 +3582,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(seen, [before; 3]);
         assert_eq!(a.committed_frames(), 0);
-        a.free_chunks(&chunks);
+        a.free(chunks).unwrap();
     }
 
     /// A block freed elsewhere between draws never lets a later block grow
@@ -3024,10 +3599,8 @@ mod tests {
                 // Only the first draw finds the pool short of large blocks.
                 let order = if draws == 1 { order.min(1) } else { order };
                 next += 1 << order;
-                Ok(FrameBlock {
-                    frame: Frame(next),
-                    order,
-                })
+                let frame = Frame(next);
+                Ok(FrameBlock { frame, order }.into())
             },
             |_| unreachable!("nothing fails"),
         )
@@ -3053,7 +3626,7 @@ mod tests {
                 }
                 a.alloc_order_committed(MemoryClass::Dma, order, None)
             },
-            |block| a.free_order_committed(block.frame, block.order).unwrap(),
+            |block| a.free_block_committed(block, Holds::AsRecorded).unwrap(),
         );
         assert_eq!(refused.err(), Some(AllocError::InvariantViolation));
         assert_eq!(a.committed_frames(), 7);
@@ -3253,7 +3826,7 @@ mod tests {
         // leaves exactly `reserve`.
         let mut held = Vec::new();
         while let Ok(f) = a.alloc_user(MemoryClass::UserAnon) {
-            held.push(f);
+            held.push(*f);
         }
         assert_eq!(a.free_frames(), reserve);
         assert_eq!(
@@ -3606,7 +4179,7 @@ mod tests {
         assert!(chunks.len() > 1);
         assert_eq!(a.snapshot().class[MemoryClass::UserAnon.index()], 7);
         assert_partitions(&a, 32);
-        for block in chunks {
+        for block in chunks.into_inner() {
             a.free_order(block.frame, block.order).unwrap();
         }
         assert_eq!(a.snapshot().charged(), 0);
@@ -3650,13 +4223,9 @@ mod tests {
         let front = a.alloc_order(MemoryClass::Kernel, 0).unwrap();
         assert!(front.0 >= 48, "the list front lies above the ceiling");
 
-        let one = a
-            .alloc_order_under_user(MemoryClass::Dma, 0, Some(Frame(48).start()))
-            .unwrap();
+        let one = carve_under(&a, MemoryClass::Dma, 0, Some(Frame(48).start())).unwrap();
         assert_eq!(one, Frame(47));
-        let four = a
-            .alloc_order_under_user(MemoryClass::Dma, 2, Some(Frame(48).start()))
-            .unwrap();
+        let four = carve_under(&a, MemoryClass::Dma, 2, Some(Frame(48).start())).unwrap();
         assert_eq!(four, Frame(40), "44..48 holds the frame already taken");
         assert_eq!(a.snapshot().class[MemoryClass::Dma.index()], 5);
         assert_partitions(&a, 64);
@@ -3696,7 +4265,7 @@ mod tests {
             .map(|block| (block.frame.0, block.order))
             .collect();
         assert_eq!(taken, [(24, 2), (46, 0)]);
-        a.free_chunks(&chunks);
+        a.free(chunks).unwrap();
         for frame in held {
             a.free(frame).unwrap();
         }
@@ -3706,18 +4275,16 @@ mod tests {
     #[test]
     fn a_ceiling_carve_refuses_only_when_nothing_below_the_ceiling_is_free() {
         let a = FrameAllocator::new(&small_map(64)).unwrap();
-        let low = a
-            .alloc_order_under_user(MemoryClass::Dma, 4, Some(Frame(32).start()))
-            .unwrap();
+        let low = carve_under(&a, MemoryClass::Dma, 4, Some(Frame(32).start())).unwrap();
         assert_eq!(low, Frame(16));
         assert_eq!(
-            a.alloc_order_under_user(MemoryClass::Dma, 0, Some(Frame(32).start())),
+            carve_under(&a, MemoryClass::Dma, 0, Some(Frame(32).start())),
             Err(AllocError::OutOfMemory)
         );
         assert_eq!(a.free_frames(), 48, "memory above the ceiling is untouched");
         a.free_order(low, 4).unwrap();
         assert_eq!(
-            a.alloc_order_under_user(MemoryClass::Dma, 0, Some(Frame(32).start())),
+            carve_under(&a, MemoryClass::Dma, 0, Some(Frame(32).start())),
             Ok(Frame(31))
         );
     }
@@ -3727,23 +4294,23 @@ mod tests {
         let a = FrameAllocator::new(&small_map(64)).unwrap();
         for ceiling in [0, 10, 16] {
             assert_eq!(
-                a.alloc_order_under_user(MemoryClass::Dma, 0, Some(Frame(ceiling).start())),
+                carve_under(&a, MemoryClass::Dma, 0, Some(Frame(ceiling).start())),
                 Err(AllocError::OutOfRange),
                 "no usable frame lies below frame {ceiling}"
             );
         }
         assert_eq!(
-            a.alloc_order_under_user(MemoryClass::Dma, MAX_ORDER + 1, Some(Frame(48).start())),
+            carve_under(&a, MemoryClass::Dma, MAX_ORDER + 1, Some(Frame(48).start())),
             Err(AllocError::SizeUnsupported)
         );
         // A ceiling part-way into a frame excludes that frame.
         let unaligned = Some(PhysAddr::new(Frame(17).start().as_u64() + 1));
         assert_eq!(
-            a.alloc_order_under_user(MemoryClass::Dma, 0, unaligned),
+            carve_under(&a, MemoryClass::Dma, 0, unaligned),
             Ok(Frame(16))
         );
         assert_eq!(
-            a.alloc_order_under_user(MemoryClass::Dma, 0, unaligned),
+            carve_under(&a, MemoryClass::Dma, 0, unaligned),
             Err(AllocError::OutOfMemory)
         );
     }
@@ -3754,7 +4321,7 @@ mod tests {
         let ordinary = FrameAllocator::new(&small_map(64)).unwrap();
         for ceiling in [None, Some(Frame(80).start()), Some(PhysAddr::new(u64::MAX))] {
             assert_eq!(
-                constrained.alloc_order_under_user(MemoryClass::Kernel, 1, ceiling),
+                carve_under(&constrained, MemoryClass::Kernel, 1, ceiling),
                 ordinary.alloc_order(MemoryClass::Kernel, 1),
                 "{ceiling:?}"
             );
@@ -3811,11 +4378,7 @@ mod tests {
                         continue;
                     }
                     let got = if op % 3 == 0 {
-                        a.alloc_order_under_user(
-                            MemoryClass::Dma,
-                            order,
-                            Some(Frame(ceiling).start()),
-                        )
+                        carve_under(&a, MemoryClass::Dma, order, Some(Frame(ceiling).start()))
                     } else {
                         a.alloc_order(MemoryClass::Kernel, order)
                     };

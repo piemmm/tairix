@@ -3,8 +3,8 @@
 //!
 //! A file mapping reserves user *address space* at map time and backs it one
 //! page at a time from the kernel's fault path: [`map_file_page`] turns one
-//! faulting page resident (fresh frame, zeroed, filled with the file bytes,
-//! mapped [`FILE_FLAGS`] — read-only, never writable or executable), and
+//! faulting page resident (fresh frame, holding the file's bytes and zeros past
+//! them, mapped [`FILE_FLAGS`] — read-only, never writable or executable), and
 //! [`unmap_file_region`] tears a region down **sparsely**, reclaiming only
 //! the pages a fault ever made resident (a never-touched hole is legal and
 //! costs nothing). Both are architecture-neutral mechanism only: which
@@ -13,17 +13,17 @@
 //! (`kernel/core`'s file-mapping region table over
 //! [`LiveSpace`](crate::live::LiveSpace)).
 //!
-//! The sibling of [`crate::anon`]: same frame discipline (zero before the
-//! mapping is visible, zero on free), same fail-closed shape, different
+//! The sibling of [`crate::anon`]: same frame discipline (nothing stale in a
+//! frame a mapping shows, cleared on free), same fail-closed shape, different
 //! backing (file bytes instead of zeroes) and different lifetime (sparse,
 //! fault-driven) — kept separate so neither path carries the other's rules.
 
-use crate::anon::{page_at, zero_frame, AnonError};
+use crate::anon::{map_errno, page_at, AnonError};
 use crate::frame::{Frame, PAGE_SIZE};
 use crate::phys::PhysMap;
-use crate::ptr::slice_within;
 use crate::retire::{Retire, Retiring};
 use crate::vmm::{AddressSpace, MapFlags, PageTable, PageTableError};
+use crate::zeroed::{Pooled, Zeroed};
 
 /// The single permission set file-backed user memory is mapped with:
 /// user-accessible and readable — **never** writable (the file is not
@@ -31,9 +31,9 @@ use crate::vmm::{AddressSpace, MapFlags, PageTable, PageTableError};
 /// once here makes a writable or executable file mapping unrepresentable.
 pub const FILE_FLAGS: MapFlags = MapFlags::READ.union(MapFlags::USER);
 
-/// Make the single faulting page at `va` resident: allocate a frame, zero
-/// it, copy `contents` to its start (the tail past `contents.len()` stays
-/// zero — the end-of-file straddle), and map it [`FILE_FLAGS`] at `va`.
+/// Make the single faulting page at `va` resident: allocate a frame, copy
+/// `contents` to its start with zeros past them (the end-of-file straddle), and
+/// map it [`FILE_FLAGS`] at `va`.
 ///
 /// `contents` carries at most one page of file bytes; a short slice is the
 /// page that straddles end-of-file, and an empty slice is rejected (a page
@@ -61,8 +61,8 @@ pub fn map_file_page<P, A, F>(
 ) -> Result<(), AnonError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
-    F: FnMut(Frame),
+    A: FnMut() -> Option<Pooled<Frame>>,
+    F: FnMut(Pooled<Frame>),
 {
     if contents.is_empty() {
         return Err(AnonError::ZeroLength);
@@ -75,26 +75,23 @@ where
     if space.is_mapped(page) {
         return Err(AnonError::Map(PageTableError::AlreadyMapped));
     }
-    let Some(frame) = alloc_frame() else {
+    let Some(drawn) = alloc_frame() else {
         return Err(AnonError::OutOfMemory);
     };
-    // Zero first so the tail past `contents` never carries stale bytes, then
-    // fill; the frame is not yet mapped anywhere, so nothing user-visible
-    // exists until the map below succeeds.
-    if let Err(err) = zero_frame(physmap, frame) {
-        free_frame(frame);
-        return Err(err);
-    }
-    if let Err(err) = fill_frame(physmap, frame, contents) {
-        // The frame may hold a partial copy of file bytes: scrub before it
-        // returns to the allocator, exactly as on the free path.
-        let _ = zero_frame(physmap, frame);
-        free_frame(frame);
-        return Err(err);
-    }
+    // Written before it is mapped anywhere, so nothing user-visible exists
+    // until the map below succeeds.
+    let frame = match drawn.filled(physmap, contents) {
+        Ok(frame) => frame,
+        Err(unreached) => {
+            free_frame(unreached);
+            return Err(AnonError::PhysUnmapped);
+        }
+    };
     if let Err(err) = space.map(page, frame, FILE_FLAGS) {
-        let _ = zero_frame(physmap, frame);
-        free_frame(frame);
+        // It holds the file's bytes: one not cleared of them is kept.
+        if let Ok(frame) = Zeroed::clear(physmap, frame) {
+            free_frame(frame.into());
+        }
         return Err(map_errno(err));
     }
     Ok(())
@@ -126,7 +123,7 @@ pub fn unmap_file_region<P: PageTable>(
     base_va: u64,
     page_count: u64,
     retire: &mut dyn Retire,
-    release: &mut dyn FnMut(Frame),
+    release: &mut dyn FnMut(Zeroed<Frame>),
 ) -> Result<u64, AnonError> {
     if page_count == 0 {
         return Err(AnonError::ZeroLength);
@@ -165,35 +162,6 @@ pub fn unmap_file_region<P: PageTable>(
     }
 }
 
-/// Copy `contents` to the start of `frame` through the kernel's direct
-/// physical map. The frame was zeroed immediately before, so the tail past
-/// `contents.len()` reads as zeroes.
-fn fill_frame(physmap: &dyn PhysMap, frame: Frame, contents: &[u8]) -> Result<(), AnonError> {
-    let ptr = physmap
-        .translate(frame.start(), PAGE_SIZE)
-        .ok_or(AnonError::PhysUnmapped)?;
-    // SAFETY: `physmap.translate` proved `ptr` is valid for `PAGE_SIZE`
-    // bytes inside the kernel's direct map, the frame was just handed out by
-    // the allocator and is not yet mapped into any address space, so nothing
-    // aliases it, and `slice_within` bounds the window to `contents.len()
-    // <= PAGE_SIZE` bytes (checked by the caller).
-    let window = unsafe {
-        slice_within(ptr.as_ptr(), PAGE_SIZE, 0, contents.len()).ok_or(AnonError::PhysUnmapped)?
-    };
-    window.copy_from_slice(contents);
-    Ok(())
-}
-
-/// Map a [`PageTableError`] onto an [`AnonError`], folding an allocator
-/// exhaustion onto [`AnonError::OutOfMemory`] so callers see one OOM type
-/// (the [`crate::anon`] convention).
-fn map_errno(err: PageTableError) -> AnonError {
-    match err {
-        PageTableError::AllocFailed(_) => AnonError::OutOfMemory,
-        other => AnonError::Map(other),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{map_file_page, unmap_file_region, FILE_FLAGS};
@@ -203,6 +171,7 @@ mod tests {
     use crate::retire::Unpublished;
     use crate::uaccess::copy_in;
     use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, VirtAddr};
+    use crate::zeroed::Pooled;
     use crate::PAGE_SIZE;
 
     extern crate std;
@@ -240,17 +209,17 @@ mod tests {
             }
         }
 
-        fn alloc(&self) -> Option<Frame> {
+        fn alloc(&self) -> Option<Pooled<Frame>> {
             let n = self.next.get();
             if n >= self.limit {
                 return None;
             }
             self.next.set(n + 1);
-            Some(Frame(n))
+            Some(Frame(n).into())
         }
 
-        fn free(&self, f: Frame) {
-            self.freed.borrow_mut().push(f);
+        fn free(&self, f: impl Into<Pooled<Frame>>) {
+            self.freed.borrow_mut().push(f.into().into_inner());
         }
 
         fn freed_len(&self) -> usize {
@@ -430,6 +399,38 @@ mod tests {
         // the first mapping's bytes.
         assert_eq!(frames.freed_len(), before);
         assert_eq!(read_user(&space, &sim, 0x4000, 1), vec![1]);
+    }
+
+    /// A page the table has no memory to map goes back without the file's
+    /// bytes.
+    #[test]
+    fn a_page_the_table_refuses_goes_back_without_the_file_s_bytes() {
+        let mut space = host_space();
+        let sim = sim();
+        let frames = Frames::new(1);
+        // The vendor's own list is not what is refused.
+        frames.freed.borrow_mut().reserve(1);
+        let refused = tairix_fuzzseed::meter::refusing_above(0, || {
+            map_file_page(
+                &mut space,
+                &sim,
+                0x4000,
+                &[7; 64],
+                || frames.alloc(),
+                |f| frames.free(f),
+            )
+        });
+        assert_eq!(refused, Err(AnonError::OutOfMemory));
+        assert_eq!(space.mapped_pages(), 0);
+        let [frame] = frames.freed.borrow()[..] else {
+            panic!("the one frame drawn is given back");
+        };
+        let page = sim
+            .translate(frame.start(), PAGE_SIZE)
+            .expect("in the window");
+        // SAFETY: the window is the test's, and the frame is held by no one.
+        let page = unsafe { core::slice::from_raw_parts(page.as_ptr(), PAGE_SIZE) };
+        assert!(page.iter().all(|&byte| byte == 0));
     }
 
     #[test]

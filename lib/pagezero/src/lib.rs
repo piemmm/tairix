@@ -1,10 +1,10 @@
 //! TAIRiX page/region zeroing — the one first-party definition.
 //!
 //! Clearing memory to zero is one of the kernel's hottest and most
-//! security-critical primitives: every freshly-allocated frame is zeroed
-//! before it becomes user-visible (so no stale bytes leak across a process
-//! boundary), and every frame that ever held a secret is scrubbed on free
-//! (the zero-on-free guarantee). On a page-sized, page-aligned region the
+//! security-critical primitives: every frame a program held is cleared as it
+//! is given back (the zero-on-free guarantee), and one not known to read as
+//! zeros before it becomes user-visible (so no stale bytes leak across a
+//! process boundary). On a page-sized, page-aligned region the
 //! portable byte fill leaves a great deal of the hardware on the table:
 //! modern ISAs carry a dedicated block-zero primitive that clears a whole
 //! cache line without a read-for-ownership.

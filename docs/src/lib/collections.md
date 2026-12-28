@@ -379,10 +379,14 @@ Two invariants carry the removal path:
 * Removal therefore writes `EMPTY` only into a group that already had one, and
   `DELETED` otherwise, which keeps every chain through that group intact.
 
-The load-factor limit is seven eighths. When it is reached — by live entries,
-by tombstones, or by both — the table rebuilds into a fresh allocation sized
-for the live set, which grows it and clears its tombstones in one pass. A
-steady live set therefore settles on a steady footprint no matter how much
+The load-factor limit is seven eighths. When it is reached — by live entries, by
+tombstones, or by both — the table rebuilds into a fresh allocation, clearing
+its tombstones: of its own size where that frees at least a quarter of the
+limit, and twice it otherwise. So a rebuild is always repaid by the insertions
+it makes room for, at most three entries moved for each, however near the limit
+a holder letting one go for each it takes stays; at its own size a full table
+would be rebuilt again for the next few. A steady live set therefore settles on
+a steady footprint, within the next size of what it needs, no matter how much
 churn passes through it.
 
 ## The group scan is a dispatched ops table
@@ -444,13 +448,13 @@ accounts for.
 
 ## Tests
 
-Unit tests live next to the code. Beyond the ordinary map and set behaviour
-they cover the portable scan against a naive lane-by-lane reference over every
+Unit tests live next to the code. Beyond the ordinary map and set behaviour they
+cover the portable scan against a naive lane-by-lane reference over every
 adjacent-byte pair, every compiled vector candidate against the same reference
-at every lane, churn through tens of thousands of tombstones with every
-survivor still reachable and the footprint still bounded, and one drop per
-value ever inserted across growth, overwrite, removal, retention, and an
-abandoned owning iterator.
+at every lane, churn through tens of thousands of tombstones with every survivor
+still reachable and the footprint still bounded, the entries rebuilds move
+counted at every load up to the limit, and one drop per value ever inserted
+across growth, overwrite, removal, retention, and an abandoned owning iterator.
 
 The intrusive list is gated on the same kind of number: a mid-list unlink
 reaches the departing node and its two neighbours and writes exactly those

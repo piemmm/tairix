@@ -13,7 +13,7 @@ use crate::frame::{Frame, MemoryClass};
 use crate::phys::SimPhysMap;
 use crate::ramzip::PageKind;
 use crate::retire::{Retire, Unpublished};
-use crate::test_fixture::frame_backing;
+use crate::test_fixture::{frame_backing, running_elsewhere, shot_down};
 use crate::vmm::{HostPageTable, VirtAddr};
 
 /// Backing frames for the default test machine (512 × 4 KiB = 2 MiB).
@@ -362,24 +362,10 @@ impl Retire for CountedRetire {
     fn restore(&mut self, _page: Page, _frame: Frame, _flags: MapFlags) {}
 }
 
-std::thread_local! {
-    static SHOT_DOWN: core::cell::RefCell<Vec<(u64, usize)>> =
-        const { core::cell::RefCell::new(Vec::new()) };
-}
-
-fn record_shootdown(base: u64, pages: usize) {
-    SHOT_DOWN.with(|shot| shot.borrow_mut().push((base, pages)));
-}
-
-static RECORDED: crate::retire::RecordedRemote = crate::retire::RecordedRemote(record_shootdown);
-
 /// A space active on another CPU too, whose remote shootdowns are recorded.
 fn shared_with_another_cpu(env: &mut Env) {
-    let cpus = crate::retire::TlbContext::new(2).expect("one word allocates");
-    cpus.enter(1);
-    env.space
-        .attach_tlb(crate::retire::SpaceTlb::new(cpus, Some(&RECORDED)));
-    SHOT_DOWN.with(|shot| shot.borrow_mut().clear());
+    env.space.attach_tlb(running_elsewhere());
+    shot_down();
 }
 
 /// Cold pages leave every view a batch at a time: one remote shootdown over
@@ -413,11 +399,7 @@ fn a_batch_is_shot_down_and_retired_once_for_all_its_pages() {
 
     assert_eq!(accepted, pages.len(), "every page sealed");
     let va = |n: u64| page_at(n).start().as_u64();
-    assert_eq!(
-        SHOT_DOWN.with(|shot| shot.borrow().clone()),
-        [(va(10), 25)],
-        "one shootdown over the span"
-    );
+    assert_eq!(shot_down(), [(va(10), 25)], "one shootdown over the span");
     assert_eq!(retire.holds, 1, "one retirement hold");
     assert_eq!(retire.runs, [(va(10), 10), (va(30), 5)]);
 }
@@ -505,8 +487,51 @@ fn compression_frees_the_frame_and_scrubs_it() {
     // The frame went back to the allocator (one more free than while
     // mapped, ignoring the pressure-holding frames)…
     assert_eq!(env.frames.free_frames(), free_before + 1);
-    // …and its contents were zeroed first (zero-on-free).
+    // …and its contents were zeroed first (zero-on-free), for no one to
+    // clear again.
     assert!(env.frame_bytes_mut(frame).iter().all(|b| *b == 0));
+    let next = env
+        .frames
+        .alloc_order_under(MemoryClass::Kernel, 0, None)
+        .expect("the frame just freed");
+    assert_eq!((next.frame, next.is_zeroed()), (frame, true));
+}
+
+/// A page restored and then refused its mapping goes back without its bytes,
+/// the tier keeping it for the next touch.
+#[test]
+fn a_restore_the_table_refuses_leaves_no_plaintext_behind() {
+    let mut env = env!();
+    let mut ramzip = tier(&env);
+    let page = env.map_page(11, 9);
+    let original = env.page_bytes(page);
+    env.press_to(PressureBand::Moderate);
+    compress(&mut env, &mut ramzip, page);
+    // Other pages take up the room its record left, so its next needs more.
+    let mut others = (100..).map(page_at);
+    let mut room = true;
+    while room {
+        let other = others.next().expect("pages enough");
+        room = tairix_fuzzseed::meter::refusing_above(0, || {
+            env.space.map(other, Frame(1), user_rw()).is_ok()
+        });
+    }
+    let refused =
+        tairix_fuzzseed::meter::refusing_above(0, || try_fault(&mut env, &mut ramzip, page));
+    assert!(
+        matches!(refused, Err(FaultError::PageTable(_))),
+        "{refused:?}"
+    );
+    let next = env
+        .frames
+        .alloc_order_under(MemoryClass::Kernel, 0, None)
+        .expect("the frame just given back");
+    assert!(next.is_zeroed());
+    let frame = next.frame;
+    env.frames.free(next).expect("just drawn");
+    assert!(env.frame_bytes_mut(frame).iter().all(|b| *b == 0));
+    try_fault(&mut env, &mut ramzip, page).expect("restores");
+    assert_eq!(env.page_bytes(page), original);
 }
 
 #[test]

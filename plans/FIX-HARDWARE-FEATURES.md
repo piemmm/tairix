@@ -628,8 +628,8 @@ common feature set:
   `cfg(target_arch)` in source). Selected + self-verified (byte-identical to
   the fill over a fixed length/alignment vector, including that it zeroes
   *exactly* the region) + host-fuzzed, fail-closed to the baseline.
-- Consumer: the `kernel/mem` frame scrub (`anon::zero_frame`,
-  `spawn::fill_frame`) routes through `tairix_pagezero::zero`;
+- Consumer: every frame `kernel/mem` clears (`zeroed`) and a dead thread's
+  kernel stack (`kvmap::wipe_run`) go through `tairix_pagezero::zero`;
   `kernel/core::cpuops::resolve_accelerated_ops` resolves it once and audits
   the choice (`CpuOpsRoutineSelected`).
 

@@ -95,8 +95,8 @@ const GRANULARITY_DOMAIN: u64 = 0b10 << 4;
 const GRANULARITY_DEVICE: u64 = 0b11 << 4;
 /// An IOTLB descriptor's page-selective-within-domain granularity.
 const GRANULARITY_PAGES: u64 = 0b11 << 4;
-const IOTLB_DRAIN_WRITES: u64 = 1 << 6;
-const IOTLB_DRAIN_READS: u64 = 1 << 7;
+/// Wait for the writes and reads translated before the invalidation.
+pub(crate) const IOTLB_DRAIN: u64 = 0b11 << 6;
 const WAIT_STATUS_WRITE: u64 = 1 << 5;
 const WAIT_FENCE: u64 = 1 << 6;
 
@@ -114,30 +114,19 @@ pub(crate) fn context_device(domain: u16, source: u16) -> Descriptor {
 }
 
 /// Invalidate every cached translation and paging-structure entry of one
-/// domain, draining the translated requests already in flight where the
-/// unit can.
-pub(crate) fn iotlb_domain(domain: u16, drain_reads: bool, drain_writes: bool) -> Descriptor {
-    let mut low = DESC_IOTLB | GRANULARITY_DOMAIN | (u64::from(domain) << 16);
-    if drain_reads {
-        low |= IOTLB_DRAIN_READS;
-    }
-    if drain_writes {
-        low |= IOTLB_DRAIN_WRITES;
-    }
-    [low, 0]
+/// domain, draining the translated requests already in flight.
+pub(crate) fn iotlb_domain(domain: u16) -> Descriptor {
+    [
+        DESC_IOTLB | GRANULARITY_DOMAIN | IOTLB_DRAIN | (u64::from(domain) << 16),
+        0,
+    ]
 }
 
 /// Invalidate one domain's cached translations of the `2^order` pages at
 /// `base`, aligned to their size, and the paging-structure entries that
 /// translate them, draining as [`iotlb_domain`] does.
-pub(crate) fn iotlb_pages(
-    domain: u16,
-    base: u64,
-    order: u32,
-    drain_reads: bool,
-    drain_writes: bool,
-) -> Descriptor {
-    let [low, _] = iotlb_domain(domain, drain_reads, drain_writes);
+pub(crate) fn iotlb_pages(domain: u16, base: u64, order: u32) -> Descriptor {
+    let [low, _] = iotlb_domain(domain);
     [
         (low & !GRANULARITY_DOMAIN) | GRANULARITY_PAGES,
         (base & !(IO_PAGE_SIZE - 1)) | u64::from(order),

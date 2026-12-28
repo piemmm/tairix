@@ -93,13 +93,23 @@ fn each_thing_found_is_a_record_of_its_own_kind() {
     );
     let every = "9 frames presented on gpu 71, every one shown";
     assert_eq!(
-        records(|sink| presented(sink, true, every)),
-        one(Level::Info, SHOWN, SHOWN_MESSAGE, &[("said", every)])
+        records(|sink| presented(sink, (true, true), every)),
+        one(
+            Level::Info,
+            SHOWN,
+            SHOWN_MESSAGE,
+            &[("in_place", "true"), ("said", every)]
+        )
     );
     let fewer = "9 frames presented on gpu 71, 8 shown";
     assert_eq!(
-        records(|sink| presented(sink, false, fewer)),
-        one(Level::Error, UNSEEN, UNSEEN_MESSAGE, &[("said", fewer)])
+        records(|sink| presented(sink, (false, false), fewer)),
+        one(
+            Level::Error,
+            UNSEEN,
+            UNSEEN_MESSAGE,
+            &[("in_place", "false"), ("said", fewer)]
+        )
     );
     let why = "no GPU is served";
     assert_eq!(

@@ -59,11 +59,17 @@
 //!
 //! # Zero-on-free
 //!
-//! [`DmaPool::free`] zeroes every byte of the data region through the
-//! `zeroize` crate's volatile clear **before** the frames are returned to the
-//! [`FrameAllocator`]. The driver may not see leftover bytes in a
-//! later allocation, and a forensic dump of free physical memory
-//! cannot recover the credentials the buffer once held.
+//! [`DmaPool::free`] clears every byte of the data region **before** the
+//! frames are returned to the [`FrameAllocator`]. The driver may not see
+//! leftover bytes in a later allocation, and a forensic dump of free physical
+//! memory cannot recover the credentials the buffer once held.
+//!
+//! They go back as reading zeros ([`crate::zeroed`]) where a translation unit
+//! confirmed that the device lost them, or none was ever told of them. An
+//! untranslated device has its driver's word alone and may yet reach memory it
+//! was told to leave: what it could reach is cleaned to memory too, so it
+//! fetches zeros, and goes back as holding anything, so its next holder has it
+//! cleared again.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -73,7 +79,6 @@ use tairix_abi::driver::DmaAccess;
 use tairix_abi::DmaCoherence;
 use tairix_collections::HashMap;
 use tairix_hash::BuildFastHash;
-use zeroize::Zeroize;
 
 use crate::error::AllocError;
 use crate::frame::{
@@ -84,6 +89,7 @@ use crate::phys::PhysMap;
 use crate::ptr::slice_within;
 use crate::retire::{Retire, Unpublished};
 use crate::vmm::{AddressSpace, MapFlags, Page, PageTable, PageTableError, VirtAddr};
+use crate::zeroed::{Frames, Pooled, Zeroed};
 
 /// Guard slots bracketing a carve's data pages in the virtual window, one
 /// either side.
@@ -118,50 +124,23 @@ pub const fn window_slots(requested: usize) -> Option<usize> {
     }
 }
 
-/// Zero the `pages`-page block at `start` through the direct map and clean
-/// it to memory, so neither the CPU's caches nor a device read it back.
+/// Clear `memory`, which a device of `coherence` may yet reach by its physical
+/// address, so that what it then fetches is zeros: cleaned to memory as well,
+/// for one that snoops no cache. What it may since have written there is
+/// unknown, so it is handed back as no more than `memory`.
 ///
 /// # Errors
 ///
-/// [`DmaError::DirectMap`] when the direct map does not reach the block.
-fn scrub_block(phys: &dyn PhysMap, start: Frame, pages: usize) -> Result<(), DmaError> {
-    let len = pages * PAGE_SIZE;
-    let ptr = phys
-        .translate(start.start(), len)
-        .ok_or(DmaError::DirectMap)?;
-    // SAFETY: `translate` returned `len` bytes of the block, which its caller
-    // holds and no mapping, CPU or snapshot can still reach.
-    unsafe { slice_within(ptr.as_ptr(), len, 0, len) }
-        .ok_or(DmaError::DirectMap)?
-        .zeroize();
-    phys.clean_invalidate(start.start(), len);
-    Ok(())
-}
-
-/// Scrub every block of `blocks` through the direct map, which no mapping,
-/// CPU or device, may still reach.
-///
-/// # Errors
-///
-/// [`DmaError::DirectMap`] when the direct map does not reach a block: none
-/// of them may then be freed.
-pub fn scrub_blocks(phys: &dyn PhysMap, blocks: &[FrameBlock]) -> Result<(), DmaError> {
-    blocks
-        .iter()
-        .try_for_each(|block| scrub_block(phys, block.frame, 1 << block.order))
-}
-
-/// Free every block of `blocks`, scrubbed already, to `frames`.
-///
-/// # Errors
-///
-/// [`DmaError::Alloc`] for a block the allocator refuses; the rest are freed.
-pub fn free_blocks(frames: &FrameAllocator, blocks: &[FrameBlock]) -> Result<(), DmaError> {
-    blocks
-        .iter()
-        .map(|block| frames.free_order(block.frame, block.order))
-        .fold(Ok(()), Result::and)
-        .map_err(DmaError::Alloc)
+/// `memory`, where the direct map does not reach all of it: none of it may then
+/// be freed.
+pub fn scrub<T: Frames>(phys: &dyn PhysMap, coherence: DmaCoherence, memory: T) -> Result<T, T> {
+    let cleared = Zeroed::clear(phys, memory)?;
+    if coherence == DmaCoherence::Unsnooped {
+        for (start, frames) in cleared.runs() {
+            phys.clean_invalidate(start.start(), frames * PAGE_SIZE);
+        }
+    }
+    Ok(cleared.into_inner())
 }
 
 /// Errors specific to [`DmaPool`].
@@ -214,6 +193,9 @@ pub enum DmaError {
     DeviceGone,
     /// The device's translation unit refused to map the carve.
     Translation,
+    /// The device's translation unit cannot name the frames, so nothing maps
+    /// them for it.
+    OutOfReach,
     /// The device's translation unit did not confirm that the device lost its
     /// reach to a block, so the block stays out of reuse for good.
     Unconfirmed,
@@ -253,6 +235,9 @@ impl fmt::Display for DmaError {
             Self::NoCustody => f.write_str("no custody can take this space's dma memory"),
             Self::DeviceGone => f.write_str("dma carve names a node that has left the tree"),
             Self::Translation => f.write_str("dma translation unit refused the carve"),
+            Self::OutOfReach => {
+                f.write_str("dma frames lie past what the device's translation unit names")
+            }
             Self::Unconfirmed => f.write_str("dma translation unit did not confirm an unmap"),
             Self::KernelOwned => f.write_str("dma carve names a device a kernel driver owns"),
             Self::GroupBusy => {
@@ -323,7 +308,8 @@ pub trait DeviceTranslation: Sync {
     ///
     /// # Errors
     ///
-    /// [`DmaError::Alloc`] when the domain has no room, [`DmaError::Translation`]
+    /// [`DmaError::Alloc`] when the domain has no room, [`DmaError::OutOfReach`]
+    /// for frames the unit cannot name, [`DmaError::Translation`]
     /// when the unit refuses (a node whose earlier end it could not confirm
     /// included), [`DmaError::DeviceGone`] for an owner whose domain was
     /// revoked, a context it no longer has, or a node that has left the tree,
@@ -406,19 +392,34 @@ impl DmaTranslator {
         (self.output_limit != u64::MAX).then_some(PhysAddr::new(self.output_limit))
     }
 
-    /// A pool's carves hold rings and buffers the device writes.
-    fn map(&self, blocks: &[FrameBlock], limit: u64) -> Result<u64, DmaError> {
+    /// Map `blocks` end to end for the device to use as `access` says, below
+    /// `limit`: where it reaches them.
+    ///
+    /// # Errors
+    ///
+    /// As [`DeviceTranslation::map`].
+    pub fn map(
+        &self,
+        blocks: &[FrameBlock],
+        limit: u64,
+        access: DmaAccess,
+    ) -> Result<u64, DmaError> {
         self.domains.map(
             self.node,
             self.generation,
             self.context,
             blocks,
             limit,
-            DmaAccess::ReadWrite,
+            access,
         )
     }
 
-    fn unmap(&self, iova: u64) -> Result<(), DmaError> {
+    /// Take what is mapped at `iova` from the device.
+    ///
+    /// # Errors
+    ///
+    /// As [`DeviceTranslation::unmap`].
+    pub fn unmap(&self, iova: u64) -> Result<(), DmaError> {
         self.domains
             .unmap(self.node, self.generation, self.context, iova)
     }
@@ -745,6 +746,8 @@ struct Record {
     device_addr: u64,
     /// Whether, and how, the device still reaches it.
     device: DeviceSide,
+    /// How the device's accesses meet the CPU's caches.
+    coherence: DmaCoherence,
 }
 
 impl DmaWindowMap {
@@ -914,8 +917,8 @@ impl DmaWindowMap {
     }
 
     /// Release **every** live DMA buffer as its owner ends: each block's pages
-    /// leave `space` and it is zeroed and cleaned to memory. A translated
-    /// owner is ended first ([`DeviceTranslation::end`]). A block whose
+    /// leave `space` and it is zeroed. A translated owner is ended first
+    /// ([`DeviceTranslation::end`]). A block whose
     /// translated device is confirmed to have lost its reach returns to
     /// `frames`; every other block passes, still allocated, to the custodian,
     /// since its device may still master it.
@@ -957,9 +960,10 @@ impl DmaWindowMap {
             // custody keeps no count, so holding each spends nothing it lacks.
             let mut released = unreachable;
             for &block in &record.blocks {
-                let scrubbed = scrub_block(phys, block.frame, 1 << block.order).is_ok();
-                if !(unreachable && scrubbed && frames.free_order(block.frame, block.order).is_ok())
-                {
+                let freed = unreachable && frames.free_cleared(phys, block);
+                if !freed {
+                    // Custody holds it whether or not it could be scrubbed.
+                    let _ = scrub(phys, record.coherence, block);
                     released = false;
                     custodian
                         .custody
@@ -1071,51 +1075,20 @@ impl DmaWindowMap {
         self.ensure_slots(trailing_guard_slot + 1)?;
         self.reserve_record()?;
 
-        // An untranslated device is never handed memory past its reach; a
-        // translated one reaches its frames through an IOVA its domain keeps
-        // within reach, so only its unit's own reach bounds them.
-        let (blocks, reach) = match backing {
-            Backing::Contiguous(translator) => {
-                let ceiling = match translator {
-                    Some(translator) => translator.ceiling(),
-                    None => (addr_limit != 0).then_some(PhysAddr::new(addr_limit)),
-                };
-                let order = data_pages.trailing_zeros();
-                let frame = frames.alloc_order_under_user(MemoryClass::Dma, order, ceiling)?;
-                let mut blocks = Chunks::new();
-                // The first block sits inline, so the push allocates nothing.
-                let _ = blocks.try_push(FrameBlock { frame, order });
-                let reach = translator.map_or(Reach::At(frame.start()), Reach::Through);
-                (blocks, reach)
-            }
-            Backing::Scattered(translator) => (
-                frames.alloc_chunks_user(
-                    MemoryClass::Dma,
-                    data_pages as u64,
-                    translator.ceiling(),
-                )?,
-                Reach::Through(translator),
-            ),
-        };
+        // Cleared before it is mapped: once an entry exists, any thread of
+        // the process can read what the frames held for their previous owner.
+        let (blocks, reach) = carve.draw(frames, phys, data_pages)?;
         // Every draw of a page or more is at least one block.
         let first = blocks
             .first()
             .map(|block| block.frame.start())
             .ok_or(DmaError::SizeUnsupported)?;
-
-        // Scrubbed before it is mapped: once an entry exists, any thread of
-        // the process can read what the frames held for their previous owner.
-        if let Err(err) = blocks
-            .iter()
-            .try_for_each(|block| scrub_block(phys, block.frame, 1 << block.order))
-        {
-            frames.free_chunks(&blocks);
-            return Err(err);
-        }
         self.map_data_pages(space, frames, phys, first_data_slot, &blocks, coherence)?;
+        // Rings and buffers the device writes.
+        let access = DmaAccess::ReadWrite;
         let device_addr = match reach {
             Reach::At(base) => base.as_u64(),
-            Reach::Through(translator) => match translator.map(&blocks, addr_limit) {
+            Reach::Through(translator) => match translator.map(&blocks, addr_limit, access) {
                 Ok(iova) => iova,
                 Err(err) => {
                     // A map the unit could not confirm gone may still be
@@ -1148,6 +1121,7 @@ impl DmaWindowMap {
             blocks,
             device_addr,
             device: translator.map_or(DeviceSide::Physical, DeviceSide::Mapped),
+            coherence,
         };
         // Room was reserved above, and the run was free, so the insert can
         // neither allocate nor displace another record.
@@ -1206,17 +1180,26 @@ impl DmaWindowMap {
             .allocations
             .get_mut(&key)
             .ok_or(DmaError::UnknownBuffer)?;
-        let mut deferred = false;
         if let DeviceSide::Mapped(translator) = record.device {
-            deferred = translator.defer_free(record.device_addr, &mut record.blocks)?;
-            if !deferred {
+            if !translator.defer_free(record.device_addr, &mut record.blocks)? {
                 translator.unmap(record.device_addr)?;
             }
             record.device = DeviceSide::Unmapped;
         }
-        if !deferred {
-            scrub_blocks(phys, &record.blocks)?;
-        }
+        // Deferred blocks left with the translation, which frees them once
+        // their unit confirms them gone.
+        let blocks = core::mem::take(&mut record.blocks);
+        let freeable = match record.device {
+            DeviceSide::Unmapped => Zeroed::clear(phys, blocks).map(Pooled::from),
+            _ => scrub(phys, record.coherence, blocks).map(Pooled::from),
+        };
+        let blocks = match freeable {
+            Ok(blocks) => blocks,
+            Err(blocks) => {
+                record.blocks = blocks;
+                return Err(DmaError::DirectMap);
+            }
+        };
 
         let record = self
             .allocations
@@ -1225,9 +1208,7 @@ impl DmaWindowMap {
         for s in record.leading_guard_slot..=record.leading_guard_slot + 1 + data_pages {
             self.slot_used[s] = false;
         }
-        // Deferred blocks left with the translation, which frees them once
-        // their unit confirms them gone.
-        free_blocks(frames, &record.blocks)
+        frames.free(blocks).map_err(DmaError::Alloc)
     }
 
     fn virt_of_slot(&self, slot: usize) -> VirtAddr {
@@ -1304,10 +1285,8 @@ impl DmaWindowMap {
             mapped_so_far as u64,
         );
         if release {
-            for block in blocks {
-                if scrub_block(phys, block.frame, 1 << block.order).is_ok() {
-                    let _ = frames.free_order(block.frame, block.order);
-                }
+            for &block in blocks {
+                let _ = frames.free_cleared(phys, block);
             }
         }
     }
@@ -1331,6 +1310,52 @@ struct Carve {
     addr_limit: u64,
     backing: Backing,
     coherence: DmaCoherence,
+}
+
+impl Carve {
+    /// Draw its `pages` frames, reading as zeros, and answer how its device is
+    /// to reach them.
+    fn draw(
+        &self,
+        frames: &FrameAllocator,
+        phys: &dyn PhysMap,
+        pages: usize,
+    ) -> Result<(Chunks, Reach), DmaError> {
+        // An untranslated device is never handed memory past its reach; a
+        // translated one reaches its frames through an IOVA its domain keeps
+        // within reach, so only its unit's own reach bounds them.
+        let (drawn, reach) = match self.backing {
+            Backing::Contiguous(translator) => {
+                let ceiling = match translator {
+                    Some(translator) => translator.ceiling(),
+                    None => (self.addr_limit != 0).then_some(PhysAddr::new(self.addr_limit)),
+                };
+                let order = pages.trailing_zeros();
+                let block = frames.alloc_order_under_user(MemoryClass::Dma, order, ceiling)?;
+                let reach = translator.map_or(Reach::At(block.frame.start()), Reach::Through);
+                (block.into_chunks(), reach)
+            }
+            Backing::Scattered(translator) => {
+                let (pages, ceiling) = (pages as u64, translator.ceiling());
+                let blocks = frames.alloc_chunks_user(MemoryClass::Dma, pages, ceiling)?;
+                (blocks, Reach::Through(translator))
+            }
+        };
+        // For a device that does not snoop it is cleaned too, known clear or
+        // not: its zeros may lie in a cache, where the device never sees them.
+        let clean = |base, len| {
+            if self.coherence == DmaCoherence::Unsnooped {
+                phys.clean_invalidate(base, len);
+            }
+        };
+        match frames.zeroed(phys, drawn, clean) {
+            Ok(blocks) => Ok((blocks.into_inner(), reach)),
+            Err(unreached) => {
+                let _ = frames.free(unreached);
+                Err(DmaError::DirectMap)
+            }
+        }
+    }
 }
 
 /// What a carve's frames must be.
@@ -1435,8 +1460,7 @@ impl<'a, P: PageTable> DmaPool<'a, P> {
 
     /// Free a previously-allocated DMA buffer.
     ///
-    /// Every byte of the data region is zeroed (via the audited
-    /// `zeroize` crate's volatile clear) *before* the backing frames
+    /// Every byte of the data region is cleared *before* the backing frames
     /// are returned to the [`FrameAllocator`], so neither a later
     /// allocation nor a forensic dump of free memory can recover the
     /// credentials the buffer once held. The clear

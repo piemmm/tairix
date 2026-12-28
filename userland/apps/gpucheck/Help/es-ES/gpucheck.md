@@ -21,6 +21,9 @@ El trabajo escribe un patrón conocido en memoria que la orden puede
 leer, rellena la memoria contigua, copia ambas cosas a través de memoria
 que la GPU reserva para sí misma y de vuelta, y luego pide un relleno
 más allá del final de un búfer, que todo dispositivo debe rechazar.
+Si la GPU puede escribir directamente en la memoria propia de un
+programa, el trabajo hace que coloque imágenes en ella y lee de vuelta
+lo que ha llegado.
 Si la GPU ejecuta programas, el trabajo ejecuta después cada uno de los
 programas gráficos propios del sistema sobre una imagen conocida. Si la
 GPU puede albergar todos los tipos de

@@ -2214,6 +2214,7 @@ fn stream_ids(streams: IommuStreams) -> core::ops::RangeInclusive<u32> {
 fn dma_error(err: IommuError) -> DmaError {
     match err {
         IommuError::Exhausted => DmaError::Alloc(AllocError::OutOfMemory),
+        IommuError::OutOfRange => DmaError::OutOfReach,
         IommuError::Unconfirmed => DmaError::Unconfirmed,
         _ => DmaError::Translation,
     }

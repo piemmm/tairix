@@ -112,6 +112,10 @@ impl PhysMap for ConfiguredPhysMap {
         // kernel's cacheable writes without maintenance.
     }
 
+    fn cleans_caches(&self) -> bool {
+        false
+    }
+
     fn sync_instruction_cache(&self, _phys: PhysAddr, _len: usize) {
         // Deliberate no-op: the x86_64 instruction cache is coherent with
         // kernel data writes, so freshly loaded code needs no maintenance.

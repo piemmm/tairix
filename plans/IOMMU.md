@@ -197,7 +197,8 @@ These are settled. A change that contradicts one stops and asks (§15.7).
 | A device presents a pre-translated address (ATS) | n/a | refused: ATS never enabled | closed (IOM10) |
 
 Residual, and named: a bug in a unit's family code (the TCB grew by it); a
-unit erratum a family must work around; a platform with no unit; one whose
+unit erratum a family must work around (`plans/OPEN-DEFECTS.md` D2241); a
+platform with no unit; one whose
 DMAR, IVRS or VIOT is malformed, booted with `iommu.malformed=unconfined`
 (without it no PCI function is published, IOM1); the moments
 between firmware's hand-off and the boot probe, which only firmware's own
@@ -405,6 +406,23 @@ Scalable mode (for units that lack legacy mode, and for PASID) is IOM10's.
   default refuses anything short of all 64 bits for a host that cannot bound
   its regions), and `lib/usb` declares 32 bits for a controller without
   `HCCPARAMS1.AC64` before its first chunk.
+- **A region another process made** (`dma_region_map`, `plans/GPU.md` GP9.17).
+  A shared region its maker delegated a driver is mapped into the driver's
+  domain beside every process that maps it, and into none of the driver's own
+  memory. Its frames were drawn for no device, so each is held to what the unit
+  names as it is mapped — `Domain::map` asks the unit, since one inside its
+  master may state its width only once that is clocked — and one past it refuses
+  the region whole (`DmaError::OutOfReach`). `kernel/core::sharedreg` keeps a
+  reference for it until the unit confirms the unmap; one it cannot confirm
+  stays filed and is asked again as the device is reset, its context is to end
+  and its driver does (`sharedreg::retry_unconfirmed`), and a region the driver
+  carved for that device with it. A revoked grant takes the region from the
+  device as from the holder, a mapping being taken back counting as one there
+  still. Only a translated node is lent one,
+  since nothing takes a region back from any other. A region CPUs cache is
+  cleaned before a device that snoops none is lent it, refused where the port
+  cannot clean its caches (`PhysMap::cleans_caches`), and settled from then on
+  by its client (`shm_sync`), whether or not the device has it still.
 
 ## 5. IOM6 — faults
 
@@ -1107,7 +1125,12 @@ each one's state with no other lock held.
   region over scattered frames; the reach narrowing a grant and never
   widening it, refused at 0 and past 64 bits; a translated carve and a
   scattered region drawn below their unit's output reach though frames above
-  are free, and one whose unit names no frame of RAM refused.
+  are free, and one whose unit names no frame of RAM refused. A delegated region
+  reached by the device alone, only as its grantor's and its own length, with the
+  access asked; its frames outliving its client until the unmap is confirmed, an
+  unconfirmed one retried; none for an untranslated node, for frames past the
+  unit's reach or while the kernel holds the region; and one revoked as it is
+  mapped taken back.
 - **IOM20 (done parts):** a range sync keeping the domain's other cached
   translations on every family, reaching the page an unaligned range ends in
   and refusing an empty one; a five-level VT-d unit's descriptor naming every

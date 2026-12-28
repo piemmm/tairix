@@ -32,7 +32,7 @@ use core::ptr::NonNull;
 
 use tairix_arch_api::{KernelStackRegion, STACK_ALIGN};
 use tairix_kernel_mem::{
-    back_run, release_run, FrameAllocator, KernelVirtMap, PhysMap, SlotWindow, PAGE_SIZE,
+    back_run, release_run, wipe_run, FrameAllocator, KernelVirtMap, PhysMap, SlotWindow, PAGE_SIZE,
 };
 use tairix_sync::{Once, SpinLock};
 
@@ -103,7 +103,7 @@ impl StackTier {
         Some((guard, base))
     }
 
-    /// Zero, unmap, and release the stack whose guard slot is at `guard`
+    /// Clear, unmap, and release the stack whose guard slot is at `guard`
     /// and whose usable run starts at `base`.
     fn free(&self, guard: u64, base: NonNull<u8>) {
         let Some(index) = self.kvmap.window().page_index(guard) else {
@@ -114,7 +114,6 @@ impl StackTier {
         let Some(slot) = index.checked_sub(self.base_slot) else {
             return;
         };
-        let usable = guard + PAGE_SIZE as u64;
         let mut slots = self.slots.lock();
         // Release first: it accepts only an exact live run, so a stale guard
         // address is refused before anything is scrubbed or unmapped. The
@@ -123,19 +122,13 @@ impl StackTier {
         if slots.release(slot, RESERVE_PAGES).is_err() {
             return;
         }
-        // A kernel stack can hold spilled capability tokens, so the frames
-        // are scrubbed while they are still reachable, before they rejoin
-        // the pool for any use.
+        // A kernel stack can hold spilled capability tokens, so its frames
+        // are cleared before they rejoin the pool for any use.
         //
         // SAFETY: the run is this tier's own live mapping — `release`
         // accepted it, so no other owner holds it — and every page of it was
-        // installed by `back_run` above and is writable kernel memory until
-        // the teardown below removes it.
-        unsafe {
-            let bytes = core::slice::from_raw_parts_mut(base.as_ptr(), KTHREAD_STACK_BYTES);
-            tairix_pagezero::zero(bytes);
-        }
-        release_run(self.kvmap, self.frames, usable, STACK_PAGES);
+        // installed by `back_run` above.
+        unsafe { wipe_run(self.kvmap, self.frames, base, STACK_PAGES) };
     }
 }
 

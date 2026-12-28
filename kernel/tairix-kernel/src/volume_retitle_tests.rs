@@ -51,8 +51,7 @@ fn plug_unserved(
         Window(window_ptr),
         StdArc::clone(&device),
     );
-    let (_va, region) =
-        sharedreg::create(facility, ProcessId(0x70_0000 + slot), 8).expect("region");
+    let (_va, region) = data_region(facility, 0x70_0000 + slot, 8);
     let outcome = VOLUME_SERVICE.attach(
         &VolumeAttachRequest {
             endpoint: endpoint_id,

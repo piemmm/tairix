@@ -40,7 +40,9 @@ use core::ops::RangeInclusive;
 
 use tairix_abi::driver::DmaAccess;
 use tairix_abi::memory::PAGE_SIZE;
-use tairix_abi::DriverError;
+use tairix_abi::{DriverError, ProcId};
+use tairix_gpu::testing::Cached;
+use tairix_gpu::{Attachable, ClientRegion};
 use tairix_log::DiscardSink;
 use tairix_mix::SplitMix64;
 use tairix_rt::sync::{Condvar, Mutex};
@@ -53,7 +55,7 @@ use crate::csd::Packing;
 use crate::info::LINE_BYTES;
 use crate::model::{self, Fault, Job, Reach};
 use crate::pass::LIST_PREFETCH_BYTES;
-use crate::platform::{Carve, Platform, Rates, Refused, Windows};
+use crate::platform::{Carve, Client, Platform, Rates, Refused, Windows};
 use crate::program::ProgramWord;
 use crate::regs::{self, Reg, Window};
 use crate::service::CompileService;
@@ -217,6 +219,9 @@ pub struct Knobs {
     pub most_carved: Option<usize>,
     /// The machine says it is short of memory, though it refuses none.
     pub scarce: bool,
+    /// Every client's region is refused with this, as the kernel refuses one
+    /// whose frames the GPU does not reach.
+    pub refuse_clients: Option<DriverError>,
 }
 
 /// What the model has seen.
@@ -276,12 +281,74 @@ enum Current {
     Domain(u64),
 }
 
-/// A carve as its domain holds it: its bytes, the block of device addresses
-/// it takes, and whether the GPU may write it.
+/// A carve as its domain holds it, or a client's own memory: its bytes, the
+/// block of device addresses it takes, and whether the GPU may write it.
 struct Carved {
     bytes: Arc<Mutex<Vec<u8>>>,
     block: u64,
     access: DmaAccess,
+    client: bool,
+}
+
+/// A client's own region: its memory, as every domain it is mapped into
+/// reaches it, and the caches of the processes that map it, which the GPU goes
+/// past.
+struct Shared {
+    memory: Arc<Mutex<Vec<u8>>>,
+    caches: Cached,
+    /// Where each domain has it.
+    mapped: Vec<(u64, u64)>,
+}
+
+/// A region a client lent the GPU, as the process that granted it holds it:
+/// what the GPU wrote there is read once settled.
+pub struct Lent {
+    model: Model,
+    name: ClientRegion,
+    read: Vec<u8>,
+}
+
+impl Lent {
+    /// The region [shared](Model::share) as `name`, whose client says it is `len`
+    /// bytes.
+    #[must_use]
+    pub fn new(model: &Model, name: ClientRegion, len: usize) -> Self {
+        Self {
+            model: model.clone(),
+            name,
+            read: vec![0; len],
+        }
+    }
+
+    /// The region as the driver knows it.
+    #[must_use]
+    pub const fn name(&self) -> ClientRegion {
+        self.name
+    }
+}
+
+impl Attachable for Lent {
+    fn bytes(&self) -> &[u8] {
+        &self.read
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.read
+    }
+
+    fn region(&self) -> Option<u64> {
+        Some(self.name.grant)
+    }
+
+    fn sync(&mut self, at: usize, len: usize) -> Result<(), tairix_gpu::Error> {
+        let read = at
+            .checked_add(len)
+            .and_then(|end| self.read.get_mut(at..end));
+        let read = read.filter(|_| self.model.settle(self.name, at, len));
+        let read = read.ok_or(tairix_gpu::Error::OutOfRange)?;
+        self.model.read_shared(self.name, at, read);
+        Ok(())
+    }
 }
 
 /// Where bytes the current domain reaches lie: the carve's domain, base,
@@ -317,6 +384,32 @@ struct DomainState {
 const PAGE: u64 = PAGE_SIZE as u64;
 
 impl DomainState {
+    /// Hold `bytes`, `len` of them, for the GPU to use as `access` says, a
+    /// `client`'s own or a carve's: where it reaches them.
+    fn hold(
+        &mut self,
+        len: usize,
+        bytes: &Arc<Mutex<Vec<u8>>>,
+        (access, client): (DmaAccess, bool),
+    ) -> Result<u32, DriverError> {
+        let block = (len as u64)
+            .div_ceil(PAGE)
+            .max(1)
+            .checked_next_power_of_two()
+            .and_then(|pages| pages.checked_mul(PAGE))
+            .ok_or(DriverError::OutOfMemory)?;
+        let at = self.place(block).ok_or(DriverError::OutOfMemory)?;
+        let address = u32::try_from(at).map_err(|_| DriverError::OutOfMemory)?;
+        let carved = Carved {
+            bytes: Arc::clone(bytes),
+            block,
+            access,
+            client,
+        };
+        self.carves.insert(at, carved);
+        Ok(address)
+    }
+
     /// The highest block of `block` bytes, a power of two of pages, aligned
     /// to its size and free below the reach, as the kernel's IOVA space
     /// places a carve: never the block holding address 0.
@@ -477,6 +570,8 @@ struct State {
     counts: Counts,
     breaches: Vec<Breach>,
     domains: BTreeMap<u64, DomainState>,
+    /// The clients' own regions, by who granted each and as what.
+    clients: BTreeMap<(ProcId, u64), Shared>,
     next_domain: u64,
     current: Current,
     /// Whether the kernel holds the GPU in reset: from the driver's load, and
@@ -574,6 +669,7 @@ impl Model {
                 counts: Counts::default(),
                 breaches: Vec::new(),
                 domains: BTreeMap::new(),
+                clients: BTreeMap::new(),
                 next_domain: 1,
                 current: Current::None,
                 held: true,
@@ -654,12 +750,80 @@ impl Model {
     /// The carves alive, every domain's together.
     #[must_use]
     pub fn carves(&self) -> usize {
-        self.state
-            .lock()
-            .domains
-            .values()
-            .map(|domain| domain.carves.len())
-            .sum()
+        self.state.lock().carves().count()
+    }
+
+    /// `client` grants the driver a region of `len` bytes as `region` names it.
+    pub fn share(&self, region: ClientRegion, len: usize) {
+        let shared = Shared {
+            memory: Arc::new(Mutex::new(vec![0; len.next_multiple_of(4)])),
+            caches: Cached::zeroed(len),
+            mapped: Vec::new(),
+        };
+        let name = (region.client, region.grant);
+        self.state.lock().clients.insert(name, shared);
+    }
+
+    /// How many domains `region` is mapped into.
+    #[must_use]
+    pub fn mapped(&self, region: ClientRegion) -> usize {
+        let state = self.state.lock();
+        let shared = state.clients.get(&(region.client, region.grant));
+        shared.map_or(0, |shared| shared.mapped.len())
+    }
+
+    /// Read `out.len()` bytes at `at` of `region` as the processes that map it
+    /// do; nothing where they are not all its.
+    pub fn read_shared(&self, region: ClientRegion, at: usize, out: &mut [u8]) {
+        let state = self.state.lock();
+        let shared = state.clients.get(&(region.client, region.grant));
+        let end = at.saturating_add(out.len());
+        if let Some(seen) = shared.and_then(|shared| shared.caches.bytes().get(at..end)) {
+            out.copy_from_slice(seen);
+        }
+    }
+
+    /// Write `bytes` at `at` of `region` as a process that maps it does: into
+    /// its caches, for the GPU to read once they are settled.
+    pub fn write_shared(&self, region: ClientRegion, at: usize, bytes: &[u8]) {
+        let mut state = self.state.lock();
+        let shared = state.clients.get_mut(&(region.client, region.grant));
+        let span = at..at.saturating_add(bytes.len());
+        if let Some(cached) = shared.and_then(|shared| shared.caches.bytes_mut(span)) {
+            cached.copy_from_slice(bytes);
+        }
+    }
+
+    /// Settle `len` bytes at `at` of `region`, whole lines of them, as its client
+    /// does once it wrote them for the GPU to read, or the work that wrote them
+    /// has completed: whether they are all its. Lines of them the TMU wrote that
+    /// no clean has written back, or that work in hand writes, are recorded, as
+    /// the client would read what was there before.
+    #[must_use]
+    pub fn settle(&self, region: ClientRegion, at: usize, len: usize) -> bool {
+        let mut state = self.state.lock();
+        let name = (region.client, region.grant);
+        let Some(shared) = state.clients.get(&name) else {
+            return false;
+        };
+        for (domain, base) in shared.mapped.clone() {
+            if state.dirty((domain, base), at, len) {
+                state.breach(Breach::Uncleaned);
+            }
+            let lines = lines(domain, base, at, len);
+            if state.beside.cpu((*lines.start(), *lines.end()), false) {
+                state.breach(Breach::Beside);
+            }
+        }
+        let Some(shared) = state.clients.get_mut(&name) else {
+            return false;
+        };
+        let end = at.saturating_add(len);
+        let all = end <= shared.caches.bytes().len();
+        if all {
+            shared.caches.settle(&mut shared.memory.lock(), at..end);
+        }
+        all
     }
 
     /// The bytes of the carves alive, every domain's together.
@@ -673,10 +837,8 @@ impl Model {
     pub fn read_only_carves(&self) -> usize {
         self.state
             .lock()
-            .domains
-            .values()
-            .flat_map(|domain| domain.carves.values())
-            .filter(|carved| carved.access == DmaAccess::Read)
+            .carves()
+            .filter(|(_, carved)| carved.access == DmaAccess::Read)
             .count()
     }
 
@@ -685,10 +847,8 @@ impl Model {
     pub fn carved_at(&self) -> Vec<u32> {
         self.state
             .lock()
-            .domains
-            .values()
-            .flat_map(|domain| domain.carves.keys())
-            .filter_map(|&at| u32::try_from(at).ok())
+            .carves()
+            .filter_map(|(at, _)| u32::try_from(at).ok())
             .collect()
     }
 
@@ -774,9 +934,29 @@ impl State {
         self.breaches.push(breach);
     }
 
+    /// Take what `domain` holds at `address` from it, which stops a GPU still
+    /// running work there.
+    fn take_back(&mut self, domain: u64, address: u32) {
+        if self.current == Current::Domain(domain) && self.running() {
+            self.breach(Breach::BusyRelease);
+        }
+        if let Some(domain) = self.domains.get_mut(&domain) {
+            domain.carves.remove(&u64::from(address));
+        }
+    }
+
+    /// The carves alive and where each lies, every domain's together and no
+    /// client's own memory among them.
+    fn carves(&self) -> impl Iterator<Item = (u64, &Carved)> {
+        let held = self.domains.values().flat_map(|domain| &domain.carves);
+        held.filter(|(_, carved)| !carved.client)
+            .map(|(&at, carved)| (at, carved))
+    }
+
     fn carved_bytes(&self) -> usize {
-        let carves = self.domains.values().flat_map(|held| held.carves.values());
-        carves.map(|carved| carved.bytes.lock().len()).sum()
+        self.carves()
+            .map(|(_, carved)| carved.bytes.lock().len())
+            .sum()
     }
 
     fn reg(&self, reg: Reg) -> u32 {
@@ -1337,12 +1517,33 @@ impl Carve for ModelCarve {
 impl Drop for ModelCarve {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
+            state.lock().take_back(self.domain, self.address);
+        }
+    }
+}
+
+/// A client's own memory mapped into a domain.
+pub struct ModelClient {
+    domain: u64,
+    address: u32,
+    region: (ProcId, u64),
+    state: Weak<Mutex<State>>,
+}
+
+impl Client for ModelClient {
+    fn address(&self) -> u32 {
+        self.address
+    }
+}
+
+impl Drop for ModelClient {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
             let mut state = state.lock();
-            if state.current == Current::Domain(self.domain) && state.running() {
-                state.breach(Breach::BusyRelease);
-            }
-            if let Some(domain) = state.domains.get_mut(&self.domain) {
-                domain.carves.remove(&u64::from(self.address));
+            state.take_back(self.domain, self.address);
+            let lay = (self.domain, u64::from(self.address));
+            if let Some(shared) = state.clients.get_mut(&self.region) {
+                shared.mapped.retain(|&at| at != lay);
             }
         }
     }
@@ -1486,6 +1687,7 @@ impl ServiceFactory for ModelCompiler {
 impl Platform for Model {
     type Domain = ModelDomain;
     type Carve = ModelCarve;
+    type Client = ModelClient;
     type Windows = ModelWindows;
     type Launcher = LoopbackLauncher<ModelCompiler>;
     type Sink = DiscardSink;
@@ -1568,30 +1770,45 @@ impl Platform for Model {
             .domains
             .get_mut(&domain.0)
             .ok_or(DriverError::NotFound)?;
-        let block = (len as u64)
-            .div_ceil(PAGE)
-            .max(1)
-            .checked_next_power_of_two()
-            .and_then(|pages| pages.checked_mul(PAGE))
-            .ok_or(DriverError::OutOfMemory)?;
-        let at = held.place(block).ok_or(DriverError::OutOfMemory)?;
-        let address = u32::try_from(at).map_err(|_| DriverError::OutOfMemory)?;
         // The kernel maps whole pages: a word holding a last byte is reached
         // whole, and nothing past it that a page's end would hide.
         let bytes = Arc::new(Mutex::new(vec![0u8; len.next_multiple_of(4)]));
-        held.carves.insert(
-            at,
-            Carved {
-                bytes: Arc::clone(&bytes),
-                block,
-                access,
-            },
-        );
+        let address = held.hold(len, &bytes, (access, false))?;
         state.counts.carves += 1;
         Ok(ModelCarve {
             domain: domain.0,
             address,
             bytes,
+            state: Arc::downgrade(&self.state),
+        })
+    }
+
+    fn map_client(
+        &self,
+        domain: &ModelDomain,
+        region: ClientRegion,
+        len: usize,
+    ) -> Result<ModelClient, DriverError> {
+        let mut state = self.state.lock();
+        if let Some(refused) = state.knobs.refuse_clients {
+            return Err(refused);
+        }
+        let State {
+            domains, clients, ..
+        } = &mut *state;
+        let region = (region.client, region.grant);
+        let shared = clients.get_mut(&region).ok_or(DriverError::NotFound)?;
+        let pages = |bytes: usize| bytes.div_ceil(PAGE_SIZE);
+        if pages(shared.caches.bytes().len()) != pages(len) {
+            return Err(DriverError::LengthOutOfRange);
+        }
+        let held = domains.get_mut(&domain.0).ok_or(DriverError::NotFound)?;
+        let address = held.hold(len, &shared.memory, (DmaAccess::ReadWrite, true))?;
+        shared.mapped.push((domain.0, u64::from(address)));
+        Ok(ModelClient {
+            domain: domain.0,
+            address,
+            region,
             state: Arc::downgrade(&self.state),
         })
     }

@@ -442,9 +442,10 @@ impl<P: PageTable> AddressSpace<P> {
     ///
     /// The operation validates the complete range before editing the page
     /// table. If a backend rejects a leaf after an earlier leaf was installed,
-    /// every leaf from this call is removed and the affected range is flushed
-    /// before the error returns, so callers never observe a partial mapping.
-    /// A zero page count is a successful no-op.
+    /// every leaf from this call is removed and discarded on every CPU running
+    /// the space before the error returns: a sibling thread may have used one,
+    /// and the caller may give the frames to another. A zero page count is a
+    /// successful no-op.
     ///
     /// # Errors
     ///
@@ -507,6 +508,7 @@ impl<P: PageTable> AddressSpace<P> {
                     self.live.remove(&rollback_page);
                 }
                 self.table.flush_range(start_vaddr, offset);
+                self.shoot_remote(start_vaddr, offset as u64);
                 return Err(err);
             }
         }
@@ -1288,6 +1290,29 @@ mod tests {
             assert!(s.translate(p(16)).is_none());
         }
         panic!("the map never went through");
+    }
+
+    /// A run the table refuses part-way is discarded on every CPU running the
+    /// space, not only the one mapping it. Regression: a sibling thread on
+    /// another kept writing through what it had cached, into frames their owner
+    /// had since given to someone else.
+    #[test]
+    fn a_contiguous_map_undone_is_discarded_on_every_cpu() {
+        let mut s = AddressSpace::new(HostPageTable::new());
+        s.attach_tlb(crate::test_fixture::running_elsewhere());
+        let flags = MapFlags::READ | MapFlags::WRITE | MapFlags::USER;
+        // A leaf the table holds and this layer has no record of.
+        let taken = p(19).start().as_u64();
+        s.table
+            .map_page(taken, Frame(9).start().as_u64(), to_page_flags(flags))
+            .unwrap();
+        assert_eq!(
+            s.map_contiguous(p(16), Frame(64), 8, flags),
+            Err(PageTableError::AlreadyMapped)
+        );
+        let undone = (p(16).start().as_u64(), 3);
+        assert_eq!(crate::test_fixture::shot_down(), [undone]);
+        assert_eq!(s.mapped_pages(), 0);
     }
 
     #[test]

@@ -21,7 +21,11 @@ Le travail écrit un motif connu dans une mémoire que la commande peut
 lire, remplit la mémoire voisine, copie les deux à travers une mémoire
 que le GPU garde pour lui seul puis les recopie en retour, et demande
 ensuite un remplissage au-delà de la fin d'un tampon, que tout
-périphérique doit refuser. Après cela, si le GPU exécute des programmes,
+périphérique doit refuser.
+Si le GPU peut écrire directement dans la mémoire propre d'un
+programme, le travail lui fait y déposer des images et relit ce qui y
+est arrivé.
+Après cela, si le GPU exécute des programmes,
 le travail exécute chacun des programmes graphiques propres au système
 sur une image connue. Si le GPU peut contenir tous les types d'image
 qu'utilise l'étape suivante, le travail copie des images vers la

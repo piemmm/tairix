@@ -406,8 +406,8 @@ builder the QEMU round-trip needs now exists: `kernel/mem/src/spawn.rs`
 runnable user address space** — it maps and *fills* every segment page with its
 file content (zeroing the BSS tail), maps a zeroed user stack, and writes the
 `tairix_abi::process` startup-vector block into the new address space, returning
-a `ProcessImage` (relocated entry / user-sp / startup-block address). It shares
-one page-mapping loop with `map_image` (`map_region`, §2.2); content is written
+a `ProcessImage` (relocated entry / user-sp / startup-block address). One
+page-mapping loop (`map_region`, §2.2) maps it all; content is written
 kernel-side through `PhysMap` (not `copy_out`) so a read-execute page is
 initialised without being user-writable (W^X); it is capability-agnostic and
 fails closed with `SpawnError` (the cap gate + audit live in the calling spawn

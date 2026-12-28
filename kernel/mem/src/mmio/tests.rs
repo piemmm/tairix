@@ -85,8 +85,9 @@ fn map_then_round_trip_register() {
     let region = map.map(0xFEBD_0000, 0x1000).expect("page-aligned BAR maps");
     assert_eq!(region.phys(), 0xFEBD_0000);
     assert_eq!(region.len(), 0x1000);
-    // A freshly mapped window reads as zero (simulated RAM is zeroed).
-    assert_eq!(read_u32(&map, &region, 0), 0);
+    // Mapping a window writes nothing to it.
+    let held = u32::from_ne_bytes([SimPhysMap::STALE; 4]);
+    assert_eq!(read_u32(&map, &region, 0), held);
     write_u32(&map, &region, 0x10, 0xCAFE_F00D);
     assert_eq!(read_u32(&map, &region, 0x10), 0xCAFE_F00D);
     // One data page mapped (plus two unmapped guard slots).

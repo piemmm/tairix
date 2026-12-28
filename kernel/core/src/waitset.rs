@@ -864,6 +864,12 @@ mod tests {
     use tairix_abi::{LimitKind, RLIMIT_INFINITY};
     use tairix_kernel_sec::ResourceCharges;
 
+    /// A process no other test names: every test's sets lie in one table, and
+    /// go with whoever owns them.
+    fn process() -> u64 {
+        crate::test_boot::claim_peer_task()
+    }
+
     /// A set charged to counters no other test shares.
     fn new_set(owner: u64) -> u64 {
         set_charged_to(owner, &Arc::new(ResourceCharges::new()))
@@ -899,13 +905,14 @@ mod tests {
     /// nor charged; given room, it is added.
     #[test]
     fn a_member_the_heap_refuses_is_neither_added_nor_charged() {
+        let mine = process();
         let charges = Arc::new(ResourceCharges::new());
-        let h = set_charged_to(0xD472, &charges);
+        let h = set_charged_to(mine, &charges);
         let refused = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     crate::test_alloc::refuse_allocations_on_current_thread(true);
-                    let added = put(0xD472, h, ep(7, 70));
+                    let added = put(mine, h, ep(7, 70));
                     crate::test_alloc::refuse_allocations_on_current_thread(false);
                     added
                 })
@@ -918,9 +925,9 @@ mod tests {
             0,
             "nothing charged"
         );
-        assert_eq!(members(0xD472, h).map(|m| m.len()), Ok(0));
-        assert_eq!(put(0xD472, h, ep(7, 70)), Ok(()));
-        assert_eq!(release_owned_by(0xD472), 1);
+        assert_eq!(members(mine, h).map(|m| m.len()), Ok(0));
+        assert_eq!(put(mine, h, ep(7, 70)), Ok(()));
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     /// A wait works in buffers reserved as its members were added, so a heap
@@ -929,17 +936,18 @@ mod tests {
     /// refused for memory rather than aborting the kernel.
     #[test]
     fn a_wait_needs_no_memory_once_its_members_are_added() {
-        let h = new_set(0xD473);
-        assert_eq!(put(0xD473, h, ep(7, 70)), Ok(()));
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(put(mine, h, ep(7, 70)), Ok(()));
         let (lent, second) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     crate::test_alloc::refuse_allocations_on_current_thread(true);
-                    let first = checkout(0xD473, h);
-                    let second = checkout(0xD473, h).map(|scratch| scratch.members.len());
+                    let first = checkout(mine, h);
+                    let second = checkout(mine, h).map(|scratch| scratch.members.len());
                     let lent = first.map(|scratch| {
                         let members = scratch.members.len();
-                        checkin(0xD473, h, scratch);
+                        checkin(mine, h, scratch);
                         members
                     });
                     crate::test_alloc::refuse_allocations_on_current_thread(false);
@@ -950,8 +958,8 @@ mod tests {
         });
         assert_eq!(lent, Ok(1));
         assert_eq!(second, Err(Errno::OutOfMemory));
-        assert_eq!(members(0xD473, h).map(|m| m.len()), Ok(1));
-        assert_eq!(release_owned_by(0xD473), 1);
+        assert_eq!(members(mine, h).map(|m| m.len()), Ok(1));
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     /// A member added while a wait holds the set's buffers gets room of its own
@@ -962,18 +970,19 @@ mod tests {
     /// buffers short and asked the heap for them.
     #[test]
     fn a_member_added_during_a_wait_is_room_for_the_next() {
-        let h = new_set(0xD474);
-        assert_eq!(put(0xD474, h, ep(7, 70)), Ok(()));
-        let lent = checkout(0xD474, h).expect("the first wait's buffers");
-        assert_eq!(put(0xD474, h, ep(8, 80)), Ok(()));
-        checkin(0xD474, h, lent);
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(put(mine, h, ep(7, 70)), Ok(()));
+        let lent = checkout(mine, h).expect("the first wait's buffers");
+        assert_eq!(put(mine, h, ep(8, 80)), Ok(()));
+        checkin(mine, h, lent);
         let next = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     crate::test_alloc::refuse_allocations_on_current_thread(true);
-                    let next = checkout(0xD474, h).map(|scratch| {
+                    let next = checkout(mine, h).map(|scratch| {
                         let members = scratch.members.len();
-                        checkin(0xD474, h, scratch);
+                        checkin(mine, h, scratch);
                         members
                     });
                     crate::test_alloc::refuse_allocations_on_current_thread(false);
@@ -983,7 +992,7 @@ mod tests {
                 .expect("the waiting thread ends")
         });
         assert_eq!(next, Ok(2));
-        assert_eq!(release_owned_by(0xD474), 1);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     /// A registry the heap refuses room in fails the create closed, the
@@ -991,6 +1000,7 @@ mod tests {
     /// aborting the kernel, and its handle is not spent.
     #[test]
     fn a_create_the_heap_refuses_fails_closed_and_returns_its_charges() {
+        let mine = process();
         let charges = Arc::new(ResourceCharges::new());
         let mut registry = Inner::new();
         let refused = std::thread::scope(|scope| {
@@ -1001,7 +1011,7 @@ mod tests {
                         .expect("unlimited");
                     let members = charges.empty(LimitKind::WaitSetMembers);
                     crate::test_alloc::refuse_allocations_on_current_thread(true);
-                    let made = registry.create(0xD471, set, members);
+                    let made = registry.create(mine, set, members);
                     crate::test_alloc::refuse_allocations_on_current_thread(false);
                     made
                 })
@@ -1012,14 +1022,14 @@ mod tests {
         assert_eq!(charges.held(LimitKind::WaitSets), 0, "its charge returned");
         assert_eq!(registry.next_handle, 1, "no handle spent");
         assert!(
-            registry.by_owner.get(&(0xD471, 1)).is_none(),
+            registry.by_owner.get(&(mine, 1)).is_none(),
             "no owner entry left for the set never made"
         );
         let set = charges
             .charge(LimitKind::WaitSets, 1, RLIMIT_INFINITY)
             .expect("unlimited");
         let members = charges.empty(LimitKind::WaitSetMembers);
-        assert_eq!(registry.create(0xD471, set, members), Ok(1));
+        assert_eq!(registry.create(mine, set, members), Ok(1));
     }
 
     fn put(owner: u64, handle: u64, member: Member) -> Result<(), Errno> {
@@ -1138,61 +1148,63 @@ mod tests {
 
     #[test]
     fn create_then_owner_checked_access() {
-        let h = new_set(0x1001);
-        assert!(owned_by(0x1001, h));
+        let mine = process();
+        let theirs = process();
+        let h = new_set(mine);
+        assert!(owned_by(mine, h));
         // A different task cannot see or mutate the set.
-        assert!(!owned_by(0x2002, h));
-        assert_eq!(members(0x2002, h), Err(Errno::NotFound));
+        assert!(!owned_by(theirs, h));
+        assert_eq!(members(theirs, h), Err(Errno::NotFound));
         assert_eq!(
-            put(0x2002, h, ep(7, 70)),
+            put(theirs, h, ep(7, 70)),
             Err(Errno::NotFound),
             "foreign add is refused"
         );
         // Clean up so the global registry does not leak across tests.
-        assert_eq!(release_owned_by(0x1001), 1);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn add_remove_and_duplicate_is_refused() {
-        let h = new_set(0x3003);
-        assert_eq!(put(0x3003, h, ep(7, 70)), Ok(()));
-        assert_eq!(put(0x3003, h, ep(8, 80)), Ok(()));
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(put(mine, h, ep(7, 70)), Ok(()));
+        assert_eq!(put(mine, h, ep(8, 80)), Ok(()));
         // Same (kind,id) is a duplicate, even with a different token.
-        assert_eq!(put(0x3003, h, ep(7, 99)), Err(Errno::AlreadyExists));
-        assert_eq!(members(0x3003, h).map(|m| m.len()), Ok(2));
-        assert_eq!(remove(0x3003, h, WaitSourceKind::Endpoint, 7), Ok(()));
-        assert_eq!(members(0x3003, h).map(|m| m.len()), Ok(1));
+        assert_eq!(put(mine, h, ep(7, 99)), Err(Errno::AlreadyExists));
+        assert_eq!(members(mine, h).map(|m| m.len()), Ok(2));
+        assert_eq!(remove(mine, h, WaitSourceKind::Endpoint, 7), Ok(()));
+        assert_eq!(members(mine, h).map(|m| m.len()), Ok(1));
         // Removing an absent member fails closed.
         assert_eq!(
-            remove(0x3003, h, WaitSourceKind::Endpoint, 7),
+            remove(mine, h, WaitSourceKind::Endpoint, 7),
             Err(Errno::NotFound)
         );
-        assert_eq!(release_owned_by(0x3003), 1);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn a_closed_descriptor_leaves_every_set_of_its_owner_and_only_its_streams() {
-        let (first, second) = (new_set(0x5005), new_set(0x5005));
-        let other = new_set(0x6006);
+        let mine = process();
+        let theirs = process();
+        let (first, second) = (new_set(mine), new_set(mine));
+        let other = new_set(theirs);
         for (set, token) in [(first, 1), (second, 2)] {
+            assert_eq!(put(mine, set, of(WaitSourceKind::Stream, 9, token)), Ok(()));
             assert_eq!(
-                put(0x5005, set, of(WaitSourceKind::Stream, 9, token)),
+                put(mine, set, of(WaitSourceKind::StreamRoom, 9, token)),
                 Ok(())
             );
             assert_eq!(
-                put(0x5005, set, of(WaitSourceKind::StreamRoom, 9, token)),
+                put(mine, set, of(WaitSourceKind::Stream, 10, token)),
                 Ok(())
             );
-            assert_eq!(
-                put(0x5005, set, of(WaitSourceKind::Stream, 10, token)),
-                Ok(())
-            );
-            assert_eq!(put(0x5005, set, ep(9, token)), Ok(()));
+            assert_eq!(put(mine, set, ep(9, token)), Ok(()));
         }
-        assert_eq!(put(0x6006, other, of(WaitSourceKind::Stream, 9, 3)), Ok(()));
-        forget_descriptor(0x5005, 9);
+        assert_eq!(put(theirs, other, of(WaitSourceKind::Stream, 9, 3)), Ok(()));
+        forget_descriptor(mine, 9);
         for set in [first, second] {
-            let left: Vec<_> = members(0x5005, set)
+            let left: Vec<_> = members(mine, set)
                 .expect("live")
                 .iter()
                 .map(|m| (m.kind, m.id))
@@ -1204,26 +1216,27 @@ mod tests {
             );
         }
         assert_eq!(
-            members(0x6006, other).map(|m| m.len()),
+            members(theirs, other).map(|m| m.len()),
             Ok(1),
             "another owner's"
         );
         assert_eq!(
-            put(0x5005, first, of(WaitSourceKind::Stream, 9, 4)),
+            put(mine, first, of(WaitSourceKind::Stream, 9, 4)),
             Ok(()),
             "the number is free for the stream opened next"
         );
-        assert_eq!(release_owned_by(0x5005), 2);
-        assert_eq!(release_owned_by(0x6006), 1);
+        assert_eq!(release_owned_by(mine), 2);
+        assert_eq!(release_owned_by(theirs), 1);
     }
 
     #[test]
     fn an_endpoint_and_an_irq_of_the_same_id_are_distinct_members() {
-        let h = new_set(0x4004);
-        assert_eq!(put(0x4004, h, ep(5, 50)), Ok(()));
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(put(mine, h, ep(5, 50)), Ok(()));
         assert_eq!(
             put(
-                0x4004,
+                mine,
                 h,
                 Member {
                     kind: WaitSourceKind::Irq,
@@ -1239,27 +1252,30 @@ mod tests {
             Ok(()),
             "same id, different kind is not a duplicate"
         );
-        assert_eq!(members(0x4004, h).map(|m| m.len()), Ok(2));
-        assert_eq!(release_owned_by(0x4004), 1);
+        assert_eq!(members(mine, h).map(|m| m.len()), Ok(2));
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn release_owned_by_drops_only_the_owner_and_is_idempotent() {
-        let a = new_set(0x5005);
-        let b = new_set(0x6006);
-        assert_eq!(release_owned_by(0x5005), 1);
-        assert!(!owned_by(0x5005, a));
-        assert!(owned_by(0x6006, b));
-        assert_eq!(release_owned_by(0x5005), 0, "idempotent");
-        assert_eq!(release_owned_by(0x6006), 1);
+        let mine = process();
+        let theirs = process();
+        let a = new_set(mine);
+        let b = new_set(theirs);
+        assert_eq!(release_owned_by(mine), 1);
+        assert!(!owned_by(mine, a));
+        assert!(owned_by(theirs, b));
+        assert_eq!(release_owned_by(mine), 0, "idempotent");
+        assert_eq!(release_owned_by(theirs), 1);
     }
 
     #[test]
     fn handles_are_unique_across_creates() {
-        let a = new_set(0x7007);
-        let b = new_set(0x7007);
+        let mine = process();
+        let a = new_set(mine);
+        let b = new_set(mine);
         assert_ne!(a, b, "each create mints a fresh handle");
-        assert_eq!(release_owned_by(0x7007), 2);
+        assert_eq!(release_owned_by(mine), 2);
     }
 
     fn ids(owner: u64, handle: u64) -> Vec<u64> {
@@ -1272,12 +1288,13 @@ mod tests {
 
     #[test]
     fn a_fresh_set_scans_in_registration_order() {
-        let h = new_set(0x8008);
+        let mine = process();
+        let h = new_set(mine);
         for id in 1..=3 {
-            assert_eq!(put(0x8008, h, ep(id, id * 10)), Ok(()));
+            assert_eq!(put(mine, h, ep(id, id * 10)), Ok(()));
         }
-        assert_eq!(ids(0x8008, h), alloc::vec![1, 2, 3]);
-        assert_eq!(release_owned_by(0x8008), 1);
+        assert_eq!(ids(mine, h), alloc::vec![1, 2, 3]);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     /// The regression this cursor exists for: the scan takes the first ready
@@ -1286,37 +1303,30 @@ mod tests {
     /// start on, so every member reaches the head within one lap.
     #[test]
     fn reporting_a_member_moves_the_scan_past_it() {
-        let h = new_set(0x9009);
+        let mine = process();
+        let h = new_set(mine);
         for id in 1..=3 {
-            assert_eq!(put(0x9009, h, ep(id, id * 10)), Ok(()));
+            assert_eq!(put(mine, h, ep(id, id * 10)), Ok(()));
         }
-        assert_eq!(
-            note_reported(0x9009, h, WaitSourceKind::Endpoint, 1),
-            Ok(())
-        );
-        assert_eq!(ids(0x9009, h), alloc::vec![2, 3, 1]);
-        assert_eq!(
-            note_reported(0x9009, h, WaitSourceKind::Endpoint, 2),
-            Ok(())
-        );
-        assert_eq!(ids(0x9009, h), alloc::vec![3, 1, 2]);
+        assert_eq!(note_reported(mine, h, WaitSourceKind::Endpoint, 1), Ok(()));
+        assert_eq!(ids(mine, h), alloc::vec![2, 3, 1]);
+        assert_eq!(note_reported(mine, h, WaitSourceKind::Endpoint, 2), Ok(()));
+        assert_eq!(ids(mine, h), alloc::vec![3, 1, 2]);
         // A lap brings the first member back to the head, so the rotation
         // cycles rather than walking off the end.
-        assert_eq!(
-            note_reported(0x9009, h, WaitSourceKind::Endpoint, 3),
-            Ok(())
-        );
-        assert_eq!(ids(0x9009, h), alloc::vec![1, 2, 3]);
-        assert_eq!(release_owned_by(0x9009), 1);
+        assert_eq!(note_reported(mine, h, WaitSourceKind::Endpoint, 3), Ok(()));
+        assert_eq!(ids(mine, h), alloc::vec![1, 2, 3]);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn the_rotation_is_per_kind_as_well_as_per_id() {
-        let h = new_set(0xa00a);
-        assert_eq!(put(0xa00a, h, ep(5, 50)), Ok(()));
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(put(mine, h, ep(5, 50)), Ok(()));
         assert_eq!(
             put(
-                0xa00a,
+                mine,
                 h,
                 Member {
                     kind: WaitSourceKind::Irq,
@@ -1332,119 +1342,118 @@ mod tests {
             Ok(())
         );
         // Reporting the endpoint must not move past the same-id IRQ member.
+        assert_eq!(note_reported(mine, h, WaitSourceKind::Endpoint, 5), Ok(()));
         assert_eq!(
-            note_reported(0xa00a, h, WaitSourceKind::Endpoint, 5),
-            Ok(())
-        );
-        assert_eq!(
-            members(0xa00a, h).expect("owned set")[0].kind,
+            members(mine, h).expect("owned set")[0].kind,
             WaitSourceKind::Irq
         );
-        assert_eq!(release_owned_by(0xa00a), 1);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn removing_the_last_reported_member_falls_back_to_registration_order() {
-        let h = new_set(0xb00b);
+        let mine = process();
+        let h = new_set(mine);
         for id in 1..=3 {
-            assert_eq!(put(0xb00b, h, ep(id, id * 10)), Ok(()));
+            assert_eq!(put(mine, h, ep(id, id * 10)), Ok(()));
         }
-        assert_eq!(
-            note_reported(0xb00b, h, WaitSourceKind::Endpoint, 2),
-            Ok(())
-        );
-        assert_eq!(ids(0xb00b, h), alloc::vec![3, 1, 2]);
-        assert_eq!(remove(0xb00b, h, WaitSourceKind::Endpoint, 2), Ok(()));
-        assert_eq!(ids(0xb00b, h), alloc::vec![1, 3]);
-        assert_eq!(release_owned_by(0xb00b), 1);
+        assert_eq!(note_reported(mine, h, WaitSourceKind::Endpoint, 2), Ok(()));
+        assert_eq!(ids(mine, h), alloc::vec![3, 1, 2]);
+        assert_eq!(remove(mine, h, WaitSourceKind::Endpoint, 2), Ok(()));
+        assert_eq!(ids(mine, h), alloc::vec![1, 3]);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn an_empty_set_rotates_to_nothing() {
-        let h = new_set(0xc00c);
-        assert_eq!(ids(0xc00c, h), Vec::<u64>::new());
+        let mine = process();
+        let h = new_set(mine);
+        assert_eq!(ids(mine, h), Vec::<u64>::new());
         assert_eq!(
-            note_reported(0xc00c, h, WaitSourceKind::Endpoint, 1),
+            note_reported(mine, h, WaitSourceKind::Endpoint, 1),
             Ok(()),
             "recording a member the set no longer holds is not an error"
         );
-        assert_eq!(ids(0xc00c, h), Vec::<u64>::new());
-        assert_eq!(release_owned_by(0xc00c), 1);
+        assert_eq!(ids(mine, h), Vec::<u64>::new());
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn note_reported_is_owner_checked() {
-        let h = new_set(0xd00d);
+        let mine = process();
+        let theirs = process();
+        let h = new_set(mine);
         assert_eq!(
-            note_reported(0xe00e, h, WaitSourceKind::Endpoint, 1),
+            note_reported(theirs, h, WaitSourceKind::Endpoint, 1),
             Err(Errno::NotFound)
         );
-        assert_eq!(release_owned_by(0xd00d), 1);
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn a_set_and_its_members_are_charged_until_the_set_goes() {
+        let mine = process();
         let charges = Arc::new(ResourceCharges::new());
-        let h = set_charged_to(0xe11e, &charges);
+        let h = set_charged_to(mine, &charges);
         assert_eq!(charges.held(LimitKind::WaitSets), 1);
-        assert_eq!(add(0xe11e, h, ep(1, 10), 2), Ok(()));
-        assert_eq!(add(0xe11e, h, ep(2, 20), 2), Ok(()));
+        assert_eq!(add(mine, h, ep(1, 10), 2), Ok(()));
+        assert_eq!(add(mine, h, ep(2, 20), 2), Ok(()));
         assert_eq!(
-            add(0xe11e, h, ep(3, 30), 2),
+            add(mine, h, ep(3, 30), 2),
             Err(Errno::LimitExceeded),
             "a member past the limit is refused"
         );
-        assert_eq!(ids(0xe11e, h), alloc::vec![1, 2], "and is not recorded");
+        assert_eq!(ids(mine, h), alloc::vec![1, 2], "and is not recorded");
         assert_eq!(
-            add(0xe11e, h, ep(1, 99), 2),
+            add(mine, h, ep(1, 99), 2),
             Err(Errno::AlreadyExists),
             "a duplicate is a duplicate before it is a charge"
         );
-        assert_eq!(remove(0xe11e, h, WaitSourceKind::Endpoint, 1), Ok(()));
+        assert_eq!(remove(mine, h, WaitSourceKind::Endpoint, 1), Ok(()));
         assert_eq!(charges.held(LimitKind::WaitSetMembers), 1);
-        assert_eq!(add(0xe11e, h, ep(3, 30), 2), Ok(()), "a removal makes room");
-        assert_eq!(release_owned_by(0xe11e), 1);
+        assert_eq!(add(mine, h, ep(3, 30), 2), Ok(()), "a removal makes room");
+        assert_eq!(release_owned_by(mine), 1);
         assert_eq!(charges.held(LimitKind::WaitSets), 0);
         assert_eq!(charges.held(LimitKind::WaitSetMembers), 0);
     }
 
     #[test]
     fn close_releases_one_owned_set_and_refuses_any_other() {
+        let mine = process();
+        let theirs = process();
         let charges = Arc::new(ResourceCharges::new());
-        let kept = set_charged_to(0xf11f, &charges);
-        let closed = set_charged_to(0xf11f, &charges);
-        assert_eq!(put(0xf11f, closed, ep(1, 10)), Ok(()));
+        let kept = set_charged_to(mine, &charges);
+        let closed = set_charged_to(mine, &charges);
+        assert_eq!(put(mine, closed, ep(1, 10)), Ok(()));
         assert_eq!(
-            close(0x0bad, closed),
+            close(theirs, closed),
             Err(Errno::NotFound),
             "a foreign close"
         );
-        assert_eq!(close(0xf11f, closed), Ok(()));
-        assert!(!owned_by(0xf11f, closed));
-        assert_eq!(
-            close(0xf11f, closed),
-            Err(Errno::NotFound),
-            "a second close"
-        );
-        assert_eq!(members(0xf11f, closed), Err(Errno::NotFound));
+        assert_eq!(close(mine, closed), Ok(()));
+        assert!(!owned_by(mine, closed));
+        assert_eq!(close(mine, closed), Err(Errno::NotFound), "a second close");
+        assert_eq!(members(mine, closed), Err(Errno::NotFound));
         assert_eq!(charges.held(LimitKind::WaitSets), 1);
         assert_eq!(charges.held(LimitKind::WaitSetMembers), 0);
-        assert!(owned_by(0xf11f, kept), "the owner's other set is untouched");
-        assert_eq!(release_owned_by(0xf11f), 1);
+        assert!(owned_by(mine, kept), "the owner's other set is untouched");
+        assert_eq!(release_owned_by(mine), 1);
     }
 
     #[test]
     fn teardown_removes_every_set_of_the_owner_among_others() {
-        let mine: Vec<u64> = (0..4)
-            .flat_map(|_| [new_set(0x1221), new_set(0x1331)])
+        let mine = process();
+        let theirs = process();
+        let sets: Vec<u64> = (0..4)
+            .flat_map(|_| [new_set(mine), new_set(theirs)])
             .collect();
-        assert_eq!(release_owned_by(0x1221), 4);
-        for handle in &mine {
-            assert!(!owned_by(0x1221, *handle));
+        assert_eq!(release_owned_by(mine), 4);
+        for handle in &sets {
+            assert!(!owned_by(mine, *handle));
         }
-        assert_eq!(release_owned_by(0x1221), 0, "idempotent");
+        assert_eq!(release_owned_by(mine), 0, "idempotent");
         assert_eq!(
-            release_owned_by(0x1331),
+            release_owned_by(theirs),
             4,
             "interleaved sets are another owner's"
         );

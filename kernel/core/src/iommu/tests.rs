@@ -528,6 +528,17 @@ fn an_unconfirmed_revocation_keeps_its_generation_unconfirmed_for_good() {
     );
 }
 
+/// Frames past what a unit names are told apart from a unit that refuses, so a
+/// driver does without what its device could never reach.
+#[test]
+fn frames_past_what_the_unit_names_are_out_of_reach() {
+    let (model, tree) = rig!(Behaviour::Correct);
+    let translation = started(model, tree, Vec::new());
+    let map = |phys| translation.map(DEVICE, 1, 0, &[block(phys)], 0, DmaAccess::ReadWrite);
+    assert_eq!(map(1 << 46), Err(DmaError::OutOfReach));
+    map(0x8000_0000).expect("frames it does name");
+}
+
 #[test]
 fn a_revoked_generation_carves_nothing_more() {
     let (model, tree) = rig!(Behaviour::Correct);

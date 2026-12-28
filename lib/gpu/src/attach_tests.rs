@@ -36,6 +36,11 @@ impl Attachable for Granted {
     fn region(&self) -> Option<u64> {
         Some(self.grant)
     }
+
+    // The driver copies through a mapping of its own, which every cache sees.
+    fn sync(&mut self, _: usize, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// Bytes `0, 1, 2, …` of `len`.

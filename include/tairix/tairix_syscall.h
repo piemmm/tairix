@@ -213,6 +213,9 @@ extern "C" {
 #define TAIRIX_SYS_FS_LEASE_QUERY 186u
 #define TAIRIX_SYS_FS_LEASE_BREAKS 187u
 #define TAIRIX_SYS_IRQ_REARM 188u
+#define TAIRIX_SYS_DMA_REGION_MAP 189u
+#define TAIRIX_SYS_DMA_REGION_UNMAP 190u
+#define TAIRIX_SYS_SHM_SYNC 191u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -1099,6 +1102,9 @@ int32_t tairix_sys_fs_lease(uint32_t a0, uint32_t a1);
 uint64_t tairix_sys_fs_lease_query(uint32_t a0, void * a1, uintptr_t a2);
 uint64_t tairix_sys_fs_lease_breaks(void * a0, uintptr_t a1);
 int32_t tairix_sys_irq_rearm(uint64_t a0);
+uint64_t tairix_sys_dma_region_map(uint64_t a0, uint64_t a1, void * a2, uintptr_t a3, uint32_t a4, uint32_t a5);
+int32_t tairix_sys_dma_region_unmap(uint64_t a0, uint64_t a1);
+uint64_t tairix_sys_shm_sync(uint64_t a0, uint64_t a1, uintptr_t a2);
 
 #ifdef __cplusplus
 } /* extern "C" */

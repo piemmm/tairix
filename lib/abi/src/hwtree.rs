@@ -1190,9 +1190,10 @@ const fn unbounded_as_max(bound: u64) -> u64 {
 ///
 /// Both ends are computed with checked arithmetic so a length that would
 /// overflow the address space is refused (`false`) rather than wrapping into
-/// a spuriously-contained range. A zero-length
-/// child is contained as long as its base lies within the parent's closed
-/// span. Used by [`HwResource::covers`] for the interval-containment kinds.
+/// a spuriously-contained range. A child of no length is contained only where
+/// its base lies in the parent: one at the parent's end would name what follows
+/// it, which is another's. Used by [`HwResource::covers`] for the
+/// interval-containment kinds.
 fn interval_contains(parent_base: u64, parent_len: u64, child_base: u64, child_len: u64) -> bool {
     let (Some(parent_end), Some(child_end)) = (
         parent_base.checked_add(parent_len),
@@ -1200,7 +1201,7 @@ fn interval_contains(parent_base: u64, parent_len: u64, child_base: u64, child_l
     ) else {
         return false;
     };
-    child_base >= parent_base && child_end <= parent_end
+    (parent_base..parent_end).contains(&child_base) && child_end <= parent_end
 }
 
 /// The bus address of the CPU-physical range `[cpu, cpu + len)` through the
@@ -2489,6 +2490,9 @@ impl HwResource {
     ///   larger extent, a `0` declaring none being the widest of either. A
     ///   translated window's child must also lie within its
     ///   CPU side, `[base - len, base)`, with the identical CPU↔bus offset.
+    /// * [`Endpoint`](HwResourceKind::Endpoint) and
+    ///   [`Shared`](HwResourceKind::Shared) name one thing by its id, whatever
+    ///   the id beside it names, so each covers only itself.
     /// * [`DmaController`](HwResourceKind::LinkDuty) and
     ///   [`DmaRequest`](HwResourceKind::LinkRequest) cover only themselves,
     ///   and a request line also covers an [`Endpoint`](HwResourceKind::Endpoint)
@@ -2546,13 +2550,12 @@ impl HwResource {
             }
             (HwResourceKind::Mmio, HwResourceKind::Mmio)
             | (HwResourceKind::Port, HwResourceKind::Port)
-            | (HwResourceKind::Irq, HwResourceKind::Irq)
-            | (HwResourceKind::Endpoint, HwResourceKind::Endpoint)
-            | (HwResourceKind::Shared, HwResourceKind::Shared) => {
-                // A call-endpoint or shared-region grant is an untranslated
-                // `[id, id+len)` range exactly like an IRQ line range: the
-                // child must lie wholly within the parent grant.
+            | (HwResourceKind::Irq, HwResourceKind::Irq) => {
                 interval_contains(self.base, self.len, child.base, child.len)
+            }
+            (HwResourceKind::Endpoint, HwResourceKind::Endpoint)
+            | (HwResourceKind::Shared, HwResourceKind::Shared) => {
+                self.base == child.base && self.len == child.len
             }
             (HwResourceKind::Framebuffer, HwResourceKind::Framebuffer) => {
                 // A scan-out surface is granted whole, geometry and all:
@@ -5453,6 +5456,51 @@ mod tests {
         // A length that would overflow the address space is refused, never
         // wrapped into a spuriously-contained range.
         assert!(!parent.covers(&HwResource::mmio(0x1000_0000, u64::MAX)));
+    }
+
+    /// A region or an endpoint is one thing its id names: a grant is of that
+    /// one, and a range of ids, however short, names none. Regression: a child
+    /// of no length just past one's own named the next.
+    #[test]
+    fn covers_takes_a_region_or_an_endpoint_only_by_its_id() {
+        for (kind, named) in [
+            (HwResourceKind::Shared, HwResource::shared as fn(u64) -> _),
+            (HwResourceKind::Endpoint, HwResource::endpoint),
+        ] {
+            let held = named(7);
+            assert!(held.covers(&named(7)));
+            let range = |base, len| HwResource::new(kind, base, len, 0);
+            for other in [
+                named(6),
+                named(8),
+                range(7, 0),
+                range(8, 0),
+                range(6, 2),
+                range(7, 2),
+            ] {
+                assert!(!held.covers(&other), "{other:?}");
+                assert!(!other.covers(&held), "{other:?}");
+            }
+        }
+    }
+
+    /// A range of no length names whatever its base does, so one just past what
+    /// is held is another's: the next line, or the register after a window.
+    #[test]
+    fn covers_refuses_an_empty_range_past_what_is_held() {
+        let empty = |kind, base| HwResource::new(kind, base, 0, 0);
+        let window = 0x1000_0000;
+        for (held, end) in [
+            (HwResource::irq(40, 2), 42),
+            (HwResource::mmio(window, 0x1000), window + 0x1000),
+        ] {
+            let kind = held.kind().expect("a kind");
+            assert!(held.covers(&empty(kind, end - 1)), "{held:?}");
+            assert!(!held.covers(&empty(kind, end)), "{held:?}");
+        }
+        let bridge = HwResource::bus_window(window, 0x1000, 0);
+        let past = empty(HwResourceKind::Mmio, window + 0x1000);
+        assert!(!bridge.covers(&past));
     }
 
     #[test]

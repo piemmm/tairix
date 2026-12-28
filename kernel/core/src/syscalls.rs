@@ -129,8 +129,8 @@ use tairix_kernel_irq::{
 use tairix_kernel_mem::sensitive::alloc_sensitive;
 use tairix_kernel_mem::{
     copy_in, copy_out, next_unmapped_page, AllocError, DmaCustodian, DmaError, FrameAllocator,
-    PageCandidate, PhysMap, RamzipFaultOutcome, Retire, SharedMemory, UaccessError,
-    UserAddressSpace, VirtAddr, PAGE_SIZE,
+    PageCandidate, PhysMap, RamzipFaultOutcome, Retire, UaccessError, UserAddressSpace, VirtAddr,
+    PAGE_SIZE,
 };
 use tairix_kernel_sched_api::{Priority, TaskId as SchedTaskId};
 use tairix_kernel_sec::{
@@ -2295,15 +2295,9 @@ where
         )?)
         .map_err(|_| Errno::OutOfMemory)?;
         crate::callreg::register(alloc::sync::Arc::clone(&endpoint), self.audit)?;
-        let (base, region) =
-            match crate::sharedreg::create(self.shared_mem_facility, caller.process(), pages) {
-                Ok(made) => made,
-                Err(err) => {
-                    self.unbind_served(id);
-                    return Err(err);
-                }
-            };
-        self.publish_region_mapping(caller.process(), base, pages);
+        let (base, region) = self
+            .create_region(caller.process(), pages)
+            .inspect_err(|_| self.unbind_served(id))?;
         let window = match crate::sharedreg::kernel_hold(self.shared_mem_facility, region) {
             Ok(window) => window,
             Err(err) => {
@@ -2747,6 +2741,22 @@ where
         aspaces.mint_grant(process, HwResource::shared(id))
     }
 
+    /// The process identity the caller holds at `at`, `len` bytes of it: a
+    /// short one is refused rather than part of one decoded.
+    fn read_proc_id(
+        &self,
+        caller: &CallerContext<'_>,
+        at: u64,
+        len: usize,
+    ) -> Result<ProcId, Errno> {
+        if len < PROC_ID_LEN {
+            return Err(Errno::BufferTooSmall);
+        }
+        let mut bytes = [0u8; PROC_ID_LEN];
+        self.copy_in_user(caller, at, &mut bytes)?;
+        Ok(ProcId::from_raw(bytes))
+    }
+
     /// Map the shared region behind the caller's grant `handle` when
     /// `grantor` delegated it (`None`: the kernel minted it the caller), if it
     /// spans no more pages than `most` bytes, writing its byte length to
@@ -2780,12 +2790,15 @@ where
         // live space and account the mapping so the region's frames are not
         // freed while the caller still maps them. A region torn down between
         // grant and map fails closed `NotFound`.
-        let (base_va, len) = crate::sharedreg::map(
-            self.shared_mem_facility,
-            caller.process(),
-            resource.base(),
-            most,
-        )?;
+        let (base_va, len) = self.retiring(caller.process(), |retire| {
+            crate::sharedreg::map(
+                self.shared_mem_facility,
+                caller.process(),
+                resource.base(),
+                most,
+                retire,
+            )
+        })?;
         // The map grew the caller's live space; publish the region's own
         // pages so the `len_out` copy sees current memory, exactly as
         // `shm_create`. A desktop session takes this path for every frame
@@ -2894,6 +2907,7 @@ where
         let chunks = match self.shared_mem_facility.alloc_dma_region(
             bytes.div_ceil(PAGE_SIZE as u64),
             crate::devres::DmaBacking::Contiguous { limit },
+            custodian.coherence(),
         ) {
             Ok(chunks) => chunks,
             Err(err) => {
@@ -2903,22 +2917,15 @@ where
         };
         let [block] = *chunks.as_slice() else {
             self.shared_mem_facility
-                .free_region(&chunks, SharedMemory::dma(custodian.coherence()));
+                .free_region(&chunks, Some(&custodian));
             custodian.custody().unreserve(custodian.node);
             return Err(Errno::BadAddress);
         };
-        let device_base = match custodian.translation() {
+        let device_base = match custodian.translator() {
             None => block.phys_base,
-            Some(translation) => {
+            Some(translator) => {
                 match crate::sharedreg::dma_blocks(&[block]).and_then(|blocks| {
-                    translation.map(
-                        custodian.node,
-                        custodian.generation,
-                        custodian.context,
-                        &blocks,
-                        terms.limit,
-                        tairix_abi::driver::DmaAccess::Read,
-                    )
+                    translator.map(&blocks, terms.limit, tairix_abi::driver::DmaAccess::Read)
                 }) {
                     Ok(iova) => iova,
                     // The unit could not confirm the device lost a partial
@@ -3003,14 +3010,9 @@ where
             Err(err) => {
                 // A window that does not hold the console is never named to
                 // the device, and its mapping, if any, is undone.
-                let undone = custodian.translation().map_or(Ok(()), |translation| {
-                    translation.unmap(
-                        custodian.node,
-                        custodian.generation,
-                        custodian.context,
-                        device_base,
-                    )
-                });
+                let undone = custodian
+                    .translator()
+                    .map_or(Ok(()), |translator| translator.unmap(device_base));
                 if undone.is_err() {
                     self.surrender_hosting(hosted, console, &custodian);
                 }
@@ -4970,9 +4972,8 @@ where
     /// This rebuilds the *whole* snapshot, so it costs a page-table walk and
     /// a fresh heap node per resident page of the task. A syscall or fault
     /// that knows which pages it changed publishes those instead
-    /// ([`Self::publish_region_mapping`], [`Self::retiring`],
-    /// [`Self::publish_region_teardown`]) and reaches this only as their
-    /// fallback. The unconditional users are
+    /// ([`Self::publish_region_mapping`], [`Self::retiring`]) and reaches this
+    /// only as their fallback. The unconditional users are
     /// the compressed tier's warm and cluster restores, which move several
     /// pages at once and report no list, so no smaller delta exists to name.
     fn refreeze_task_aspace(&self, process: ProcessId) {
@@ -5020,42 +5021,12 @@ where
         result
     }
 
-    /// Publish the teardown of the `page_count`-page region based at `base`
-    /// into `task`'s registry snapshot as one in-place delta per page.
-    ///
-    /// Every page of a released region is unmapped by construction, so each
-    /// delta is a removal and none needs a translation. The cost is the
-    /// region the release already walked, never the whole address space —
-    /// which matters because a wholesale [`Self::refreeze_task_aspace`]
-    /// rebuilds the snapshot with a page-table walk *and* a fresh heap node
-    /// per resident page of the task, and the kernel heap places a node by
-    /// scanning its free list. A task with a large resident set therefore
-    /// paid its page count times that list's length inside one
-    /// non-preemptible syscall: tens of seconds under emulation, during
-    /// which the CPU's dispatch loop makes no progress at all and the
-    /// session appears frozen.
-    ///
-    /// It is also what makes the removal unconditional. The wholesale
-    /// re-freeze is a documented no-op for a task with no live space
-    /// published on this CPU, which would leave freed pages translating in
-    /// the snapshot the copy path walks — reachable memory the task no
-    /// longer owns. Removing by delta cannot silently skip that.
-    pub(crate) fn publish_region_teardown(&self, process: ProcessId, base: u64, page_count: u64) {
-        let absorbed = self
-            .aspaces
-            .write()
-            .forget_region_pages(process, base, page_count);
-        if !absorbed {
-            self.refreeze_task_aspace(process);
-        }
-    }
-
     /// Publish the mapping of the `page_count`-page region based at `base`
     /// into `task`'s registry snapshot as one in-place delta per page,
     /// reading each page's resolved `(frame, flags)` from the live space the
     /// mapping was installed in.
     ///
-    /// The teardown's counterpart, and the same bargain: an eager mapping
+    /// The counterpart of an unmap's view ([`Self::retiring`]): an eager mapping
     /// syscall knows exactly which pages it changed, so it pays one
     /// translation per page of *its own* region instead of the wholesale
     /// [`Self::refreeze_task_aspace`] over the caller's entire resident set.
@@ -5087,16 +5058,36 @@ where
         }
     }
 
+    /// Create a shared region of `pages` pages of `process`'s, mapped into its
+    /// own live space and shown to its copy path: its base and its id. As
+    /// [`crate::sharedreg::create`].
+    fn create_region(&self, process: ProcessId, pages: u64) -> Result<(u64, u64), Errno> {
+        let (base, id) = self.retiring(process, |retire| {
+            crate::sharedreg::create(self.shared_mem_facility, process, pages, retire)
+        })?;
+        self.publish_region_mapping(process, base, pages);
+        Ok((base, id))
+    }
+
+    /// Release the DMA buffer based at `cpu_va` of `process`'s own live space,
+    /// answering its length. Its pages leave the snapshot inside the free,
+    /// before its frames are cleared and returned: a copy through a stale
+    /// snapshot could otherwise write memory the task no longer owns.
+    fn free_carve(&self, process: ProcessId, cpu_va: u64) -> Result<usize, Errno> {
+        self.retiring(process, |retire| {
+            self.dma_alloc_facility.free(cpu_va, retire)
+        })
+    }
+
     /// Release `task`'s shared mapping based at `base` and drop its pages
     /// from the registry snapshot — the shared unwind both `shm_create` and
-    /// `shm_map` take when the copy-out after their map faults.
-    ///
-    /// A mapping that could not be found is already gone, so nothing is
-    /// published: there are no pages to drop.
+    /// `shm_map` take when the copy-out after their map faults. A mapping that
+    /// could not be found is already gone.
     fn release_shared_mapping(&self, process: ProcessId, base: u64) {
-        if let Ok(unmapped) = crate::sharedreg::unmap(self.shared_mem_facility, process, base) {
-            self.publish_region_teardown(process, base, pages_spanning(unmapped.len() as u64));
-        }
+        let unmapped = self.retiring(process, |retire| {
+            crate::sharedreg::unmap(self.shared_mem_facility, process, base, retire)
+        });
+        drop(unmapped);
     }
 
     /// End the fault `thread` took at `access`, which could not be backed for
@@ -8300,17 +8291,10 @@ fn rehost(block: SharedChunk, custodian: &DmaCustodian, limit: u64) -> Result<u6
         .checked_mul(PAGE_SIZE as u64)
         .and_then(|len| block.phys_base.checked_add(len))
         .ok_or(beyond)?;
-    match custodian.translation() {
-        Some(translation) if end <= custodian.output_limit() => {
+    match custodian.translator() {
+        Some(translator) if end <= custodian.output_limit() => {
             crate::sharedreg::dma_blocks(&[block]).and_then(|blocks| {
-                translation.map(
-                    custodian.node,
-                    custodian.generation,
-                    custodian.context,
-                    &blocks,
-                    limit,
-                    tairix_abi::driver::DmaAccess::Read,
-                )
+                translator.map(&blocks, limit, tairix_abi::driver::DmaAccess::Read)
             })
         }
         None if limit == 0 || end <= limit => Ok(block.phys_base),
@@ -10551,10 +10535,9 @@ where
         // (the `shm_unmap` posture). The facility unmaps exactly the window
         // recorded at `base` in the running caller's own device window, and a
         // `base` naming none fails closed `NotFound` with nothing changed.
-        let pages = self.mmio_map_facility.unmap_window(base)?;
-        // The window's pages leave the snapshot the copy path walks.
-        let (first, _) = window_pages(base, 0);
-        self.publish_region_teardown(caller.process(), first, pages);
+        self.retiring(caller.process(), |retire| {
+            self.mmio_map_facility.unmap_window(base, retire)
+        })?;
         Ok(0)
     }
 
@@ -10638,13 +10621,8 @@ where
             Ok(device_addr) => device_addr,
             Err(err) => {
                 // No device was handed a block its window cannot name, so it
-                // goes straight back rather than sit carved and unreported. It
-                // was never published beyond the page table.
-                if self
-                    .dma_alloc_facility
-                    .free(carve.cpu_va, &mut tairix_kernel_mem::Unpublished)
-                    .is_err()
-                {
+                // goes straight back rather than sit carved and unreported.
+                if self.free_carve(caller.process(), carve.cpu_va).is_err() {
                     self.aspaces
                         .write()
                         .note_dma_carved(caller.process(), carve.len);
@@ -10688,12 +10666,7 @@ where
         // (covering a stale, double, or cross-task free) without releasing
         // anything. The default `NULL_DMA_ALLOC_FACILITY` fails closed with
         // `NotImplemented`.
-        // The buffer's pages leave the snapshot inside the free, before its
-        // frames are scrubbed and returned: a copy through a stale snapshot
-        // could otherwise write memory the task no longer owns.
-        let released = self.retiring(caller.process(), |retire| {
-            self.dma_alloc_facility.free(cpu_va, retire)
-        })?;
+        let released = self.free_carve(caller.process(), cpu_va)?;
         self.aspaces
             .write()
             .note_dma_freed(caller.process(), released as u64);
@@ -10765,6 +10738,9 @@ where
 
     fn dma_context_end(&self, caller: &CallerContext<'_>, context: u64) -> SyscallResult {
         let (id, driver, translation) = self.dma_context_of(caller, context)?;
+        // It ends holding nothing, and its unit may have come to confirm what
+        // was taken from it.
+        crate::sharedreg::retry_unconfirmed(self.shared_mem_facility, caller.process());
         // Ended before its handle goes, so a carve racing it finds no domain.
         translation.destroy_context(driver.node, driver.generation, id)?;
         self.aspaces.write().drop_grant(caller.process(), context);
@@ -10789,7 +10765,10 @@ where
             .charge_first_domain(caller.process(), &driver, translation)
             .and_then(|()| translation.reset_master(driver.node, driver.generation));
         self.mmio_map_facility.end_reset(reset.is_ok());
-        reset.map(|()| 0)
+        reset?;
+        // Nothing the device began outlives its reset.
+        crate::sharedreg::retry_unconfirmed(self.shared_mem_facility, caller.process());
+        Ok(0)
     }
 
     fn dma_quiesced(&self, caller: &CallerContext<'_>) -> SyscallResult {
@@ -11711,11 +11690,11 @@ where
         // watches (`caller.task_id` is kernel-trusted), and naming an instance
         // needs its unforgeable id, which only an attested origin hands out.
         let peers = self.peer_watch.ok_or(Errno::NotImplemented)?;
-        if len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
         let watcher = caller.task_id.0;
         if op == PeerWatchOp::Take {
+            if len < PROC_ID_LEN {
+                return Err(Errno::BufferTooSmall);
+            }
             // Delivered before it is consumed, so a faulting buffer loses no
             // exit.
             let exited = peers.oldest(watcher)?;
@@ -11723,9 +11702,7 @@ where
             peers.consume(watcher, exited);
             return Ok(0);
         }
-        let mut bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, proc_id, &mut bytes)?;
-        let peer = ProcId::from_raw(bytes);
+        let peer = self.read_proc_id(caller, proc_id, len)?;
         match op {
             PeerWatchOp::Watch => peers.watch(self.caps, watcher, peer),
             PeerWatchOp::Unwatch | PeerWatchOp::Take => peers.unwatch(watcher, peer),
@@ -12189,14 +12166,8 @@ where
                 // kernel copies it in through the validated boundary and
                 // resolves it against the authoritative `CapTable` (the broker
                 // passes the client's own attested id, so a client reads only
-                // its own limits). A buffer too short to even carry the id
-                // fails closed.
-                if out_cap < PROC_ID_LEN {
-                    return Err(Errno::BufferTooSmall);
-                }
-                let mut id_bytes = [0u8; PROC_ID_LEN];
-                self.copy_in_user(caller, out, &mut id_bytes)?;
-                let proc_id = ProcId::from_raw(id_bytes);
+                // its own limits).
+                let proc_id = self.read_proc_id(caller, out, out_cap)?;
                 self.introspect.task_limits(proc_id)?
             }
         };
@@ -13899,12 +13870,7 @@ where
         // wired holds the fail-closed default and returns `NotImplemented`.
         // On any failure no region is recorded and the frames (if any) are
         // returned to the allocator, so a failed create leaks nothing.
-        let (base_va, id) =
-            crate::sharedreg::create(self.shared_mem_facility, caller.process(), pages)?;
-        // The map grew the caller's live space; publish the region's own
-        // pages so the `id_out` copy (and any later copy) sees current
-        // memory, exactly as `mmio_map` does.
-        self.publish_region_mapping(caller.process(), base_va, pages);
+        let (base_va, id) = self.create_region(caller.process(), pages)?;
         // Write the kernel-minted region id out through the validated
         // `copy_to_user` boundary. A faulting `id_out` releases the region we
         // just created (dropping its only reference, which frees and scrubs
@@ -13960,14 +13926,9 @@ where
         most: usize,
         len_out: u64,
     ) -> SyscallResult {
-        // `CAP_SHM` was enforced by the dispatcher. A short identity buffer
-        // fails closed rather than decoding part of one.
-        if grantor_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, grantor, &mut bytes)?;
-        self.map_granted_region(caller, handle, Some(ProcId::from_raw(bytes)), most, len_out)
+        // `CAP_SHM` was enforced by the dispatcher.
+        let grantor = self.read_proc_id(caller, grantor, grantor_len)?;
+        self.map_granted_region(caller, handle, Some(grantor), most, len_out)
     }
 
     fn shm_grant(&self, caller: &CallerContext<'_>, region: u64, endpoint: u64) -> SyscallResult {
@@ -14021,14 +13982,17 @@ where
         }
         let terms = self.dma_carve_terms(caller, handle, len, reach)?;
         let pages = (len as u64).div_ceil(PAGE_SIZE as u64);
-        let made = crate::sharedreg::create_dma(
-            self.shared_mem_facility,
-            caller.process(),
-            terms.custodian,
-            pages,
-            terms.limit,
-            access,
-        )?;
+        let made = self.retiring(caller.process(), |retire| {
+            crate::sharedreg::create_dma(
+                self.shared_mem_facility,
+                caller.process(),
+                terms.custodian,
+                pages,
+                terms.limit,
+                access,
+                retire,
+            )
+        })?;
         // A block the grant's bus window cannot name is released before the
         // caller learns anything about it.
         let device_addr = match translate_device_addr(
@@ -14061,6 +14025,76 @@ where
             return Err(errno);
         }
         Ok(made.base_va)
+    }
+
+    fn dma_region_map(
+        &self,
+        caller: &CallerContext<'_>,
+        context: u64,
+        region: u64,
+        grantor: u64,
+        len: usize,
+        reach: tairix_abi::driver::DmaReach,
+        access: tairix_abi::driver::DmaAccess,
+    ) -> SyscallResult {
+        // The dispatcher enforced `CAP_MEM_DMA`; a shared region takes the
+        // `CAP_SHM` every other one does.
+        if !caller.caps.has(tairix_abi::CapabilityId::SHM) {
+            return Err(Errno::PermissionDenied);
+        }
+        let process = caller.process();
+        let grantor = Some(self.read_proc_id(caller, grantor, PROC_ID_LEN)?);
+        // As `shm_map_from`: only a region the process named delegated.
+        let granted = || self.aspaces.read().grant_from(process, region, grantor);
+        let resource = granted().ok_or(Errno::NotFound)?;
+        if resource.kind() != Some(HwResourceKind::Shared) {
+            return Err(Errno::OutOfRange);
+        }
+        let terms = self.dma_carve_terms(caller, context, len, reach)?;
+        let id = resource.base();
+        let place = crate::sharedreg::map_device(
+            self.shared_mem_facility,
+            process,
+            (id, pages_spanning(len as u64)),
+            terms.custodian,
+            (terms.limit, access),
+        )?;
+        if granted().is_none() {
+            // Its revocation may already have passed the mapping.
+            return Err(self
+                .undo_revoked_mapping(caller, |revoker, _| revoker.unmap_device(process, place)));
+        }
+        Ok(place.device_addr())
+    }
+
+    fn dma_region_unmap(
+        &self,
+        caller: &CallerContext<'_>,
+        context: u64,
+        device_addr: u64,
+    ) -> SyscallResult {
+        let (id, _, _) = self.dma_context_of(caller, context)?;
+        let process = caller.process();
+        let place =
+            crate::sharedreg::device_place(process, id, device_addr).ok_or(Errno::NotFound)?;
+        crate::sharedreg::unmap_device(self.shared_mem_facility, process, place).map(|()| 0)
+    }
+
+    fn shm_sync(
+        &self,
+        caller: &CallerContext<'_>,
+        base: u64,
+        offset: u64,
+        len: usize,
+    ) -> SyscallResult {
+        // No capability, in `shm_unmap`'s posture: the caller's own mapping
+        // alone, of which no byte changes.
+        crate::sharedreg::sync(
+            self.shared_mem_facility,
+            caller.process(),
+            base,
+            (offset, len as u64),
+        )
     }
 
     fn shm_grant_peer(
@@ -14104,14 +14138,10 @@ where
         if crate::sharedreg::is_retired(region) {
             return Err(Errno::PermissionDenied);
         }
-        if recipient_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, recipient, &mut bytes)?;
+        let recipient = self.read_proc_id(caller, recipient, recipient_len)?;
         // Resolved and minted under one hold of the instance, so the grant
         // cannot land with a successor that drew the recipient's number.
-        self.for_instance(ProcId::from_raw(bytes), |to| {
+        self.for_instance(recipient, |to| {
             self.aspaces.write().delegate_bounded_region(
                 caller.process(),
                 caller.caps.proc_id(),
@@ -14174,14 +14204,9 @@ where
         // entries, and drop the caller's reference; the region's frames are
         // zeroed and freed at its last reference. A `base` that does not name
         // a live shared mapping of the caller fails closed `NotFound`.
-        let unmapped = crate::sharedreg::unmap(self.shared_mem_facility, caller.process(), base)?;
-        // The pages leave the snapshot the copy path walks before the
-        // reference that keeps their frames allocated is released.
-        self.publish_region_teardown(
-            caller.process(),
-            base,
-            pages_spanning(unmapped.len() as u64),
-        );
+        let unmapped = self.retiring(caller.process(), |retire| {
+            crate::sharedreg::unmap(self.shared_mem_facility, caller.process(), base, retire)
+        })?;
         drop(unmapped);
         Ok(0)
     }
@@ -15074,15 +15099,8 @@ where
         // The recipient is named by its attested process *instance*, not by
         // a task id: a number is redrawn once its task is gone, so one the
         // grantor read from an `Origin` may name a later holder by now,
-        // whereas an instance is minted once and never reissued. A buffer
-        // too short to hold a whole identity fails closed rather than
-        // decoding a partial one.
-        if recipient_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut instance_bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, recipient, &mut instance_bytes)?;
-        let instance = ProcId::from_raw(instance_bytes);
+        // whereas an instance is minted once and never reissued.
+        let instance = self.read_proc_id(caller, recipient, recipient_len)?;
         // Resolved and minted under one hold of the instance, so the grant
         // cannot land in the table of a successor that drew the recipient's
         // number between the two. The kernel sentinel and an instance no
@@ -15134,14 +15152,9 @@ where
     ) -> SyscallResult {
         // `fd_redeem` bound to the grantor the caller names: a deputy
         // redeeming a handle another process named to it cannot be made to
-        // consume a delegation somebody else minted. A short buffer fails
-        // closed rather than decoding part of an identity.
-        if grantor_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, grantor, &mut bytes)?;
-        self.redeem(caller, handle, Some(ProcId::from_raw(bytes)))
+        // consume a delegation somebody else minted.
+        let grantor = self.read_proc_id(caller, grantor, grantor_len)?;
+        self.redeem(caller, handle, Some(grantor))
     }
 
     fn fd_grant_location(
@@ -15161,12 +15174,7 @@ where
             .ok_or(Errno::NotFound)?
             .location(caller.caps.owner().0)
             .ok_or(Errno::OutOfRange)?;
-        if recipient_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut instance_bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, recipient, &mut instance_bytes)?;
-        let instance = ProcId::from_raw(instance_bytes);
+        let instance = self.read_proc_id(caller, recipient, recipient_len)?;
         // Resolved and minted under one hold of the instance, as `fd_grant`
         // is, so the location cannot land with a successor that drew the
         // recipient's number.
@@ -15197,15 +15205,10 @@ where
         // `CAP_FS_ACCESS` was enforced by the dispatcher, which also audits
         // the disclosure. Who the path may be told to is decided in the same
         // hold of the registry that consumes it.
-        if grantor_len < PROC_ID_LEN {
-            return Err(Errno::BufferTooSmall);
-        }
-        let mut bytes = [0u8; PROC_ID_LEN];
-        self.copy_in_user(caller, grantor, &mut bytes)?;
         let (task, instance, from) = (
             caller.process(),
             caller.caps.proc_id(),
-            ProcId::from_raw(bytes),
+            self.read_proc_id(caller, grantor, grantor_len)?,
         );
         let path = self.aspaces.write().fd_location(
             task,
@@ -19774,7 +19777,7 @@ mod tests {
     use tairix_kernel_mem::{
         AddressSpace, AnonError, BootMemoryMap, DmaError, DmaMapping, Frame, FrameAllocator,
         FrozenAddressSpace, HostPageTable, LiveSpaceError, LiveUserSpace, MapFlags, MemoryRegion,
-        Page, PhysAddr, RegionKind, SimPhysMap, VirtAddr, PAGE_SIZE,
+        Page, PhysAddr, RegionKind, SharedMemory, SimPhysMap, Unpublished, VirtAddr, PAGE_SIZE,
     };
     use tairix_kernel_sched_api::{Priority, TaskAction};
     use tairix_kernel_sec::{TaskCapabilities, UserId};
@@ -20327,7 +20330,7 @@ mod tests {
         use crate::memstats::MemStats;
         use crate::test_cache::{promise_all_but, Hoard};
 
-        static POOL: tairix_sync::OnceCell<FrameAllocator> = tairix_sync::OnceCell::new();
+        static RAM: crate::procspace::TestRam = crate::procspace::TestRam::new();
         install_trace_filter();
         let sink = make_sink();
         let cpu = crate::test_boot::claim_cpu();
@@ -20338,10 +20341,10 @@ mod tests {
         let task = crate::test_boot::claim_task();
         let fixture = ThreadFixture::new(task, &[0u8; 8], sink);
         let space = Arc::new(crate::procspace::ProcessSpace::for_test(
-            crate::procspace::host_test_space_over(&POOL, None),
+            crate::procspace::host_test_space_over(&RAM, None),
         ));
         let _guard = crate::kthread::publish_live_space_for_test(cpu, Arc::clone(&space));
-        let frames = POOL.get().ok().flatten().expect("the space draws on it");
+        let frames = RAM.frames();
         let stats: &'static MemStats = crate::forever(Box::new(MemStats::new()));
         stats.system_pressure(frames);
         let class = tairix_reclaim::ReclaimClass::CleanFileData;
@@ -20927,7 +20930,7 @@ mod tests {
         Box<dyn PhysMap + Send + Sync>,
     ) {
         let base = PhysAddr::new(SEND_FRAME as u64 * PAGE_SIZE as u64);
-        let sim = SimPhysMap::new(base, PAGE_SIZE);
+        let sim = SimPhysMap::zeroed(base, PAGE_SIZE);
         if !payload.is_empty() {
             let ptr = sim.translate(base, payload.len()).expect("seed in window");
             // SAFETY: the window owns these bytes for the simulator's
@@ -20971,7 +20974,7 @@ mod tests {
         Box<dyn PhysMap + Send + Sync>,
     ) {
         let base = PhysAddr::new(SEND_FRAME as u64 * PAGE_SIZE as u64);
-        let sim = SimPhysMap::new(base, 2 * PAGE_SIZE);
+        let sim = SimPhysMap::zeroed(base, 2 * PAGE_SIZE);
         if !payload.is_empty() {
             let ptr = sim.translate(base, payload.len()).expect("seed in window");
             // SAFETY: the window owns these bytes for the simulator's
@@ -23271,7 +23274,7 @@ mod tests {
 
     /// A boxed single-page direct physical map for the registry entry.
     fn sim_map() -> Box<dyn PhysMap + Send + Sync> {
-        Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE))
+        Box::new(SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE))
     }
 
     /// `with_caller_aspace` resolves a registered caller to its address
@@ -24379,7 +24382,7 @@ mod tests {
                 .expect("host map");
             let frozen: Box<dyn UserAddressSpace + Send + Sync> = Box::new(space.freeze().unwrap());
             let physmap: Box<dyn PhysMap + Send + Sync> =
-                Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE));
+                Box::new(SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE));
             let stack_span = crate::aspace::StackSpan::new(0x2000, 0x2000, 0x3000)
                 .expect("the host test span is page-aligned and well-formed");
             // Inert port double: a host test never enters user mode or
@@ -37785,7 +37788,7 @@ mod tests {
             .register(
                 ProcessId(2),
                 Box::new(snapshot),
-                Box::new(SimPhysMap::new(
+                Box::new(SimPhysMap::zeroed(
                     PhysAddr::new(ANON_FRAME as u64 * PAGE_SIZE as u64),
                     usize::try_from(pages).unwrap() * PAGE_SIZE,
                 )),
@@ -39284,7 +39287,7 @@ mod tests {
             .register(
                 ProcessId(2),
                 Box::new(live.freeze().unwrap()),
-                Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE)),
+                Box::new(SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE)),
             )
             .expect("registers");
         live.map(below(1), Frame(9), MapFlags::READ | MapFlags::USER)
@@ -39696,7 +39699,7 @@ mod tests {
         // Register the spawn-time snapshot: an empty space (no heap page).
         {
             let spawn_time = AddressSpace::new(HostPageTable::new());
-            let physmap = SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE);
+            let physmap = SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE);
             aspaces
                 .write()
                 .register(
@@ -39811,7 +39814,7 @@ mod tests {
                     .map(page, frame, MapFlags::READ | MapFlags::USER)
                     .expect("map page");
             }
-            let physmap = SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE);
+            let physmap = SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE);
             aspaces
                 .write()
                 .register(
@@ -39896,7 +39899,7 @@ mod tests {
             .register(
                 leader,
                 Box::new(space.freeze().unwrap()),
-                Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE)),
+                Box::new(SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE)),
             )
             .expect("register snapshot");
         let span = crate::aspace::StackSpan::new(stack_page, stack_page, stack_page + 0x1000)
@@ -40426,9 +40429,11 @@ mod tests {
             self.ret
         }
 
-        fn unmap_window(&self, base: u64) -> Result<u64, Errno> {
+        fn unmap_window(&self, base: u64, retire: &mut dyn Retire) -> Result<u64, Errno> {
             *self.last.lock() = Some((base, 0));
-            self.ret.map(|_| 2)
+            self.ret?;
+            retire.retire(window_pages(base, 0).0, 2);
+            Ok(2)
         }
     }
 
@@ -40657,7 +40662,7 @@ mod tests {
             self.revoke_then(|live| live.map_device_window(phys_base, len))
         }
 
-        fn unmap_window(&self, base: u64) -> Result<u64, Errno> {
+        fn unmap_window(&self, base: u64, _: &mut dyn Retire) -> Result<u64, Errno> {
             crate::kthread::with_current_live_space(self.cpu, |live| live.unmap_device_window(base))
                 .ok_or(Errno::NotImplemented)?
                 .map_err(crate::live_producer::live_errno)
@@ -40690,7 +40695,7 @@ mod tests {
                 chunks.iter().map(|c| (c.phys_base, c.pages)).collect();
             self.revoke_then(|live| live.map_shared_chunks(&chunks, memory))
         }
-        fn unmap_region(&self, base: u64, len: usize) -> Result<(), Errno> {
+        fn unmap_region(&self, base: u64, len: usize, _: &mut dyn Retire) -> Result<(), Errno> {
             crate::kthread::with_current_live_space(self.cpu, |live| live.unmap_shared(base, len))
                 .ok_or(Errno::NotImplemented)?
                 .map_err(crate::live_producer::live_errno)
@@ -40698,7 +40703,7 @@ mod tests {
         fn free_region(
             &self,
             _chunks: &[crate::devres::SharedChunk],
-            _memory: tairix_kernel_mem::SharedMemory,
+            _device: Option<&DmaCustodian>,
         ) {
         }
     }
@@ -40717,7 +40722,7 @@ mod tests {
             crate::procspace::host_test_space!(),
         ));
         let physmap: Box<dyn tairix_kernel_mem::PhysMap + Send + Sync> = Box::new(
-            tairix_kernel_mem::SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE),
+            tairix_kernel_mem::SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE),
         );
         {
             let mut aspaces = aspaces.write();
@@ -40812,9 +40817,10 @@ mod tests {
             caps: &caps,
         };
         let owner_facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_1000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_1000)));
         let (owner_va, region) =
-            crate::sharedreg::create(owner_facility, ProcessId(owner), 1).expect("created");
+            crate::sharedreg::create(owner_facility, ProcessId(owner), 1, &mut Unpublished)
+                .expect("created");
         let (_space, _published) = driver_with_live_space(aspaces, holder, cpu);
         let handle = aspaces
             .write()
@@ -40837,7 +40843,7 @@ mod tests {
             "the mapping was taken back"
         );
         drop(
-            crate::sharedreg::unmap(owner_facility, ProcessId(owner), owner_va)
+            crate::sharedreg::unmap(owner_facility, ProcessId(owner), owner_va, &mut Unpublished)
                 .expect("owner lets go"),
         );
     }
@@ -46636,13 +46642,37 @@ mod tests {
     /// authority than it holds.
     #[test]
     fn hw_emit_node_without_a_covering_grant_is_denied() {
+        // A *different* window from the node's.
+        emit_is_denied(
+            &emit_child_node(),
+            tairix_abi::HwResource::mmio(0x3F20_0000, 0x1000),
+        );
+    }
+
+    /// Regression: a child carrying an empty range just past its emitter's own
+    /// region was published, and its driver minted a grant naming the next
+    /// region, whoever made it.
+    #[test]
+    fn hw_emit_node_naming_the_region_after_its_own_is_denied() {
+        const OWN: u64 = 0x5EA_7001;
+        let mut record = tairix_abi::HwResource::shared(OWN + 1).to_le_bytes();
+        record[16..24].fill(0);
+        let next = tairix_abi::HwResource::from_bytes(&record).expect("a resource");
+        assert_eq!((next.base(), next.length()), (OWN + 1, 0));
+        let mut node = tairix_abi::HwNode::new(3, 2, tairix_abi::HwDeviceClass::Input);
+        node.push_resource(next).expect("resource fits");
+        emit_is_denied(&node, tairix_abi::HwResource::shared(OWN));
+    }
+
+    /// Have a driver holding `held` alone publish `node`, which is refused and
+    /// published to no one.
+    fn emit_is_denied(node: &tairix_abi::HwNode, held: tairix_abi::HwResource) {
         install_trace_filter();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
         let table = RwLock::new(CapTable::new());
         let ipc = RwLock::new(PortRegistry::new());
-        let node = emit_child_node();
         let bytes = node.to_le_bytes();
         let (space, physmap) = send_aspace(MapFlags::READ | MapFlags::USER, &bytes);
         let aspaces = RwLock::new(AddressSpaceRegistry::over_test_memory());
@@ -46651,15 +46681,7 @@ mod tests {
             .write()
             .register(ProcessId(2), space, physmap)
             .expect("registration succeeds");
-        // The driver holds a grant for a *different* window, so the emitted
-        // node's resource is not covered.
-        aspaces
-            .write()
-            .mint_grant(
-                ProcessId(2),
-                tairix_abi::HwResource::mmio(0x3F20_0000, 0x1000),
-            )
-            .unwrap();
+        aspaces.write().mint_grant(ProcessId(2), held).unwrap();
         // The caller is a driver loaded for a node, so it passes the
         // loaded-node gate and the test exercises the *coverage* refusal.
         aspaces
@@ -47341,9 +47363,10 @@ mod tests {
         let ctl = UnsupportedController;
         let creator = crate::test_boot::claim_task();
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_3000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_3000)));
         let (creator_va, region) =
-            crate::sharedreg::create(facility, ProcessId(creator), 1).expect("created");
+            crate::sharedreg::create(facility, ProcessId(creator), 1, &mut Unpublished)
+                .expect("created");
         let mut child = emit_child_node();
         child
             .push_resource(tairix_abi::HwResource::shared(region))
@@ -47397,7 +47420,7 @@ mod tests {
             Err(Errno::PermissionDenied)
         );
         drop(
-            crate::sharedreg::unmap(facility, ProcessId(creator), creator_va)
+            crate::sharedreg::unmap(facility, ProcessId(creator), creator_va, &mut Unpublished)
                 .expect("creator lets go"),
         );
     }
@@ -47660,7 +47683,8 @@ mod tests {
     /// [`CONSOLE_BLOCK_PHYS`] where the limit admits it, every request, free
     /// and surrender recorded.
     struct ConsoleBlocks {
-        requested: RwLock<alloc::vec::Vec<(u64, u64)>>,
+        /// The pages of each, its limit, and how its device meets the caches.
+        requested: RwLock<alloc::vec::Vec<(u64, u64, tairix_abi::DmaCoherence)>>,
         freed: RwLock<alloc::vec::Vec<u64>>,
         /// Each block surrendered, and the generation of the driver whose
         /// custody took it.
@@ -47689,15 +47713,17 @@ mod tests {
             &self,
             pages: u64,
             backing: crate::devres::DmaBacking,
+            coherence: tairix_abi::DmaCoherence,
         ) -> Result<alloc::vec::Vec<crate::devres::SharedChunk>, Errno> {
             let crate::devres::DmaBacking::Contiguous { limit } = backing else {
                 return Err(Errno::NotSupported);
             };
-            self.requested.write().push((pages, limit));
+            self.requested.write().push((pages, limit, coherence));
             let chunk = crate::devres::SharedChunk {
                 phys_base: CONSOLE_BLOCK_PHYS,
                 order: pages.next_power_of_two().trailing_zeros(),
                 pages,
+                start: 0,
             };
             let end = chunk.phys_base + chunk.block_pages() * tairix_kernel_mem::PAGE_SIZE as u64;
             if limit != 0 && end > limit {
@@ -47714,11 +47740,15 @@ mod tests {
             Err(Errno::NotImplemented)
         }
 
-        fn unmap_region(&self, _base: u64, _len: usize) -> Result<(), Errno> {
+        fn unmap_region(&self, _: u64, _: usize, _: &mut dyn Retire) -> Result<(), Errno> {
             Err(Errno::NotImplemented)
         }
 
-        fn free_region(&self, chunks: &[crate::devres::SharedChunk], _memory: SharedMemory) {
+        fn free_region(
+            &self,
+            chunks: &[crate::devres::SharedChunk],
+            _device: Option<&DmaCustodian>,
+        ) {
             self.freed
                 .write()
                 .extend(chunks.iter().map(|chunk| chunk.phys_base));
@@ -48076,7 +48106,12 @@ mod tests {
     fn console_adopt_moves_a_firmware_lit_console_below_the_engine_s_reach_once() {
         static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
         let scene = ConsoleScene::new();
-        let engine = scene.engine();
+        let engine = scene.driver(
+            0x44,
+            crate::iommu::DmaPath::Untranslated,
+            dma_window(tairix_abi::DmaCoherence::Unsnooped),
+            &[CapabilityId::MEM_DMA],
+        );
         let console = HostableConsole::leaked(Some(firmware_console()), false, 0);
         let blocks = ConsoleBlocks::leaked();
         let h = scene.handlers(display_tree(&[(0x44, true)]), console, blocks, &QUARANTINE);
@@ -48094,8 +48129,8 @@ mod tests {
         let pages = (1920u64 * 4 * 1080).div_ceil(PAGE_SIZE as u64);
         assert_eq!(
             *blocks.requested.read(),
-            alloc::vec![(pages, 0x4000_0000)],
-            "one block, below the window"
+            alloc::vec![(pages, 0x4000_0000, tairix_abi::DmaCoherence::Unsnooped)],
+            "one block, below the window, for an engine that snoops no cache"
         );
         assert_eq!(
             *console.adopted.read(),
@@ -48676,12 +48711,7 @@ mod tests {
             .write()
             .mint_grant(
                 ProcessId(engine.task),
-                HwResource::dma_translated(
-                    0x4000_0000,
-                    0x4000_0000,
-                    0xC000_0000,
-                    tairix_abi::DmaCoherence::Unsnooped,
-                ),
+                dma_window(tairix_abi::DmaCoherence::Unsnooped),
             )
             .unwrap();
         let again = h.console_adopt(
@@ -50413,7 +50443,7 @@ mod tests {
         ) -> Result<u64, Errno> {
             Err(Errno::NotImplemented)
         }
-        fn unmap_window(&self, _base: u64) -> Result<u64, Errno> {
+        fn unmap_window(&self, _base: u64, _retire: &mut dyn Retire) -> Result<u64, Errno> {
             Err(Errno::NotImplemented)
         }
         fn begin_reset(&self) -> Result<(), Errno> {
@@ -51645,7 +51675,7 @@ mod tests {
     /// The two-page caller window both forms above are built from.
     fn call_window(request: &[u8]) -> (AddressSpace<HostPageTable>, SimPhysMap) {
         let base = PhysAddr::new(CALL_FRAME as u64 * PAGE_SIZE as u64);
-        let sim = SimPhysMap::new(base, PAGE_SIZE * 2);
+        let sim = SimPhysMap::zeroed(base, PAGE_SIZE * 2);
         if !request.is_empty() {
             let ptr = sim.translate(base, request.len()).expect("seed request");
             // SAFETY: the window owns these bytes for the simulator's
@@ -51787,6 +51817,7 @@ mod tests {
     fn ipc_call_oversize_request_is_message_too_large() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let caller = crate::test_boot::claim_peer_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -51796,9 +51827,9 @@ mod tests {
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(2, &[], sink);
+        let caps = make_caps_record(caller, &[], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(2),
+            task_id: SecTaskId(caller),
             caps: &caps,
         };
         let id = 0xCA11_1001;
@@ -51820,6 +51851,7 @@ mod tests {
     fn ipc_call_without_registered_aspace_is_bad_address() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let caller = crate::test_boot::claim_peer_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -51829,9 +51861,9 @@ mod tests {
         let rng = unseeded_rng();
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(2, &[], sink);
+        let caps = make_caps_record(caller, &[], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(2),
+            task_id: SecTaskId(caller),
             caps: &caps,
         };
         let id = 0xCA11_1002;
@@ -52409,6 +52441,7 @@ mod tests {
     fn call_cancel_withdraws_the_posted_request() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let caller = crate::test_boot::claim_peer_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -52419,13 +52452,13 @@ mod tests {
         let rng = unseeded_rng();
         aspaces
             .write()
-            .register(ProcessId(2), space, physmap)
+            .register(ProcessId(caller), space, physmap)
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(2, &[], sink);
+        let caps = make_caps_record(caller, &[], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(2),
+            task_id: SecTaskId(caller),
             caps: &caps,
         };
         let id = 0xCA11_2005;
@@ -52437,7 +52470,7 @@ mod tests {
         assert_eq!(h.call_post(&ctx, id, 0x1000, 4, 0x2000, u64::MAX), Ok(0));
         let ticket = {
             let guard = aspaces.read();
-            let (_s, physmap) = guard.resolve(ProcessId(2)).expect("aspace present");
+            let (_s, physmap) = guard.resolve(ProcessId(caller)).expect("aspace present");
             read_ticket(physmap)
         };
         // A ticket the caller never posted cancels nothing (fail closed).
@@ -52732,7 +52765,7 @@ mod tests {
         Box<dyn PhysMap + Send + Sync>,
     ) {
         let base = PhysAddr::new(SERVER_FRAME as u64 * PAGE_SIZE as u64);
-        let sim = SimPhysMap::new(base, PAGE_SIZE * 3);
+        let sim = SimPhysMap::zeroed(base, PAGE_SIZE * 3);
         if !reply.is_empty() {
             let reply_base = PhysAddr::new((SERVER_FRAME as u64 + 2) * PAGE_SIZE as u64);
             let ptr = sim.translate(reply_base, reply.len()).expect("seed reply");
@@ -52932,6 +52965,7 @@ mod tests {
     fn call_create_registers_a_resolvable_endpoint_and_refuses_a_clash() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let owner = crate::test_boot::claim_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -52943,13 +52977,13 @@ mod tests {
         let rng = unseeded_rng();
         aspaces
             .write()
-            .register(ProcessId(5), space, physmap)
+            .register(ProcessId(owner), space, physmap)
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
-        let caps = make_caps_record(5, &[], sink);
+        let caps = make_caps_record(owner, &[], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(5),
+            task_id: SecTaskId(owner),
             caps: &caps,
         };
         let h = KernelSyscallHandlers::new(
@@ -53046,6 +53080,7 @@ mod tests {
     fn call_create_seat_scoped_endpoints_bind_only_for_the_live_seat_lease_holder() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let owner = crate::test_boot::claim_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -53057,14 +53092,14 @@ mod tests {
         let rng = unseeded_rng();
         aspaces
             .write()
-            .register(ProcessId(0x5709), space, physmap)
+            .register(ProcessId(owner), space, physmap)
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
         // An ordinary session process: no `CAP_IPC_BIND_PRIVILEGED`.
-        let caps = make_caps_record(0x5709, &[CapabilityId::DISPLAY], sink);
+        let caps = make_caps_record(owner, &[CapabilityId::DISPLAY], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(0x5709),
+            task_id: SecTaskId(owner),
             caps: &caps,
         };
         let queue: &'static crate::console::ConsoleInputQueue =
@@ -53131,6 +53166,7 @@ mod tests {
     fn call_create_grant_restricted_mints_the_endpoint_grant() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let owner = crate::test_boot::claim_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -53143,14 +53179,14 @@ mod tests {
         let rng = unseeded_rng();
         aspaces
             .write()
-            .register(ProcessId(5), space, physmap)
+            .register(ProcessId(owner), space, physmap)
             .expect("registration succeeds");
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
         // A restricted-sender endpoint requires CAP_IPC_BIND_PRIVILEGED to bind.
-        let caps = make_caps_record(5, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
+        let caps = make_caps_record(owner, &[CapabilityId::IPC_BIND_PRIVILEGED], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(5),
+            task_id: SecTaskId(owner),
             caps: &caps,
         };
         let h = KernelSyscallHandlers::new(
@@ -53161,16 +53197,16 @@ mod tests {
         // No grant for the endpoint before creation.
         assert!(!aspaces
             .read()
-            .grant_covers(ProcessId(5), &tairix_abi::HwResource::endpoint(id)));
+            .grant_covers(ProcessId(owner), &tairix_abi::HwResource::endpoint(id)));
         assert_eq!(h.call_create(&ctx, id, 0x1000, 0x2000, 64, 64, 4), Ok(0));
         // The creator now holds the per-endpoint grant for exactly this id.
         assert!(aspaces
             .read()
-            .grant_covers(ProcessId(5), &tairix_abi::HwResource::endpoint(id)));
+            .grant_covers(ProcessId(owner), &tairix_abi::HwResource::endpoint(id)));
         // …and not for a neighbouring id (the grant is scoped to one endpoint).
         assert!(!aspaces
             .read()
-            .grant_covers(ProcessId(5), &tairix_abi::HwResource::endpoint(id + 1)));
+            .grant_covers(ProcessId(owner), &tairix_abi::HwResource::endpoint(id + 1)));
         crate::callreg::unregister(EndpointId(id));
     }
 
@@ -53584,6 +53620,7 @@ mod tests {
     fn ipc_call_grant_restricted_without_grant_is_permission_denied() {
         let _registry = crate::callreg::registry_guard();
         install_trace_filter();
+        let caller = crate::test_boot::claim_peer_task();
         let sink = make_sink();
         let arch = Arc::new(TestArch::with_cpus(1));
         let sched = make_sched(arch.clone());
@@ -53594,9 +53631,9 @@ mod tests {
         let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
         // Caller holds the class capability but was never granted the endpoint.
-        let caps = make_caps_record(2, &[CapabilityId::IPC_ENDPOINT], sink);
+        let caps = make_caps_record(caller, &[CapabilityId::IPC_ENDPOINT], sink);
         let ctx = CallerContext {
-            task_id: SecTaskId(2),
+            task_id: SecTaskId(caller),
             caps: &caps,
         };
         let id = 0xCA11_4002;
@@ -53778,12 +53815,32 @@ mod tests {
         assert_eq!(destroyed_by(owner), Err(Errno::NotFound));
     }
 
-    /// A recording [`crate::devres::SharedMemFacility`] double: it hands out
-    /// a fixed physical base + VA and records the calls, so a handler test can
-    /// assert `shm_create` mapped and granted without wiring a real
-    /// `kernel/mem` producer or a published live space.
+    /// A [`crate::devres::SharedMemFacility`] double: it hands out a fixed
+    /// physical base and VA, so a handler test can assert `shm_create` mapped
+    /// and granted without wiring a real `kernel/mem` producer or a published
+    /// live space.
     struct RecordingSharedFacility {
-        va: u64,
+        /// Where the next mapping lies.
+        va: core::sync::atomic::AtomicU64,
+        /// How far past it the one after does.
+        apart: u64,
+    }
+
+    impl RecordingSharedFacility {
+        /// One each of whose mappings lies at `va`, each in a process of its
+        /// own.
+        const fn at(va: u64) -> Self {
+            Self::apart(va, 0)
+        }
+
+        /// One whose first mapping lies at `va` and each other `apart` past the
+        /// last, for a process that has several.
+        const fn apart(va: u64, apart: u64) -> Self {
+            Self {
+                va: core::sync::atomic::AtomicU64::new(va),
+                apart,
+            }
+        }
     }
     impl crate::devres::SharedMemFacility for RecordingSharedFacility {
         fn alloc_region(
@@ -53796,6 +53853,7 @@ mod tests {
             &self,
             pages: u64,
             backing: crate::devres::DmaBacking,
+            _: tairix_abi::DmaCoherence,
         ) -> Result<alloc::vec::Vec<crate::devres::SharedChunk>, Errno> {
             let limit = match backing {
                 crate::devres::DmaBacking::Contiguous { limit } => limit,
@@ -53805,6 +53863,7 @@ mod tests {
                 phys_base: RECORDING_DMA_REGION_PHYS,
                 order: pages.next_power_of_two().trailing_zeros(),
                 pages,
+                start: 0,
             };
             let end = chunk.phys_base + chunk.block_pages() * tairix_kernel_mem::PAGE_SIZE as u64;
             if limit != 0 && end > limit {
@@ -53817,17 +53876,33 @@ mod tests {
             _chunks: &[crate::devres::SharedChunk],
             _memory: tairix_kernel_mem::SharedMemory,
         ) -> Result<u64, Errno> {
-            Ok(self.va)
+            Ok(self
+                .va
+                .fetch_add(self.apart, core::sync::atomic::Ordering::Relaxed))
         }
-        fn unmap_region(&self, _base: u64, _len: usize) -> Result<(), Errno> {
+        fn unmap_region(
+            &self,
+            base: u64,
+            len: usize,
+            retire: &mut dyn Retire,
+        ) -> Result<(), Errno> {
+            retire.retire(base, pages_spanning(len as u64));
             Ok(())
         }
         fn free_region(
             &self,
             _chunks: &[crate::devres::SharedChunk],
-            _memory: tairix_kernel_mem::SharedMemory,
+            _device: Option<&DmaCustodian>,
         ) {
         }
+    }
+
+    /// Release `process`'s mapping of a region at `base`, so the one registry
+    /// carries nothing from a test to the next.
+    fn release_region(facility: &dyn SharedMemFacility, process: u64, base: u64) {
+        let released =
+            crate::sharedreg::unmap(facility, ProcessId(process), base, &mut Unpublished);
+        drop(released.expect("mapped there"));
     }
 
     /// Where [`RecordingSharedFacility`] places a DMA region's block.
@@ -53862,7 +53937,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_1000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_1000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -53894,8 +53969,7 @@ mod tests {
         assert!(!aspaces
             .read()
             .grant_covers(ProcessId(task), &tairix_abi::HwResource::shared(id + 1)));
-        // Cleanup so the global region registry does not leak across tests.
-        let _ = crate::sharedreg::unmap(facility, ProcessId(task), va);
+        release_region(facility, task, va);
     }
 
     /// A mapping syscall publishes **its own region's** pages; it never
@@ -53957,9 +54031,10 @@ mod tests {
         // A region owned by another task, granted to the mapper — the app
         // hands the session its frame region.
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: REGION_VA }));
+            crate::forever(Box::new(RecordingSharedFacility::at(REGION_VA)));
         let (owner_va, id) =
-            crate::sharedreg::create(facility, ProcessId(region_owner), 1).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(region_owner), 1, &mut Unpublished)
+                .expect("region created");
         let handle = aspaces
             .write()
             .mint_grant(ProcessId(mapper), tairix_abi::HwResource::shared(id))
@@ -54002,8 +54077,7 @@ mod tests {
             "neither the map nor the unmap walked the caller's whole space"
         );
 
-        // Cleanup so the global region registry does not leak across tests.
-        let _ = crate::sharedreg::unmap(facility, ProcessId(region_owner), owner_va);
+        release_region(facility, region_owner, owner_va);
     }
 
     /// A device window publishes its own pages even where its base keeps its
@@ -54126,7 +54200,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_2000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_2000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -54174,7 +54248,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_3000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_3000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -54182,7 +54256,8 @@ mod tests {
 
         // A two-page region another task created; the caller was granted it.
         let (owner_va, id) =
-            crate::sharedreg::create(facility, ProcessId(region_owner), 2).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(region_owner), 2, &mut Unpublished)
+                .expect("region created");
         let handle = aspaces
             .write()
             .mint_grant(ProcessId(mapper), tairix_abi::HwResource::shared(id))
@@ -54202,9 +54277,8 @@ mod tests {
         );
         let len = u64::from_le_bytes(len_bytes.try_into().expect("8 bytes"));
         assert_eq!(len, 2 * PAGE_SIZE as u64);
-        // Cleanup so the global region registry does not leak across tests.
-        let _ = crate::sharedreg::unmap(facility, ProcessId(mapper), va);
-        let _ = crate::sharedreg::unmap(facility, ProcessId(region_owner), owner_va);
+        release_region(facility, mapper, va);
+        release_region(facility, region_owner, owner_va);
     }
 
     /// A region another process delegated maps only through `shm_map_from`
@@ -54215,26 +54289,20 @@ mod tests {
     /// have a server map more than it asked for.
     #[test]
     fn a_delegated_region_maps_only_as_its_own_grantors() {
-        install_trace_filter();
         let sink = make_sink();
-        let arch = Arc::new(TestArch::with_cpus(1));
+        let (arch, table, ipc, aspaces, rng, irq) = mmio_scaffold();
         let sched = make_sched(arch.clone());
-        let table = RwLock::new(CapTable::new());
-        let ipc = RwLock::new(PortRegistry::new());
         let grantor = ProcId::from_raw([0x3C; PROC_ID_LEN]);
         let stranger = ProcId::from_raw([0x4D; PROC_ID_LEN]);
         // The named grantor's identity is the request page (`0x1000`);
         // `len_out` is page 2 (`0x2000`).
         let (space, physmap) = call_aspace(grantor.as_bytes());
-        let aspaces = RwLock::new(AddressSpaceRegistry::new());
-        let rng = unseeded_rng();
         let mapper = crate::test_boot::claim_task();
         let region_owner = crate::test_boot::claim_peer_task();
         aspaces
             .write()
             .register(ProcessId(mapper), space, physmap)
             .expect("registration succeeds");
-        let irq = IrqTable::new(31);
         let ctl = UnsupportedController;
         let caps = make_caps_record(mapper, &[CapabilityId::SHM], sink);
         let ctx = CallerContext {
@@ -54242,14 +54310,15 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_5000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_5000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
         .with_shared_mem_facility(facility);
 
         let (owner_va, id) =
-            crate::sharedreg::create(facility, ProcessId(region_owner), 2).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(region_owner), 2, &mut Unpublished)
+                .expect("region created");
         let region = tairix_abi::HwResource::shared(id);
         let (from_stranger, from_grantor) = {
             let mut held = aspaces.write();
@@ -54318,8 +54387,8 @@ mod tests {
             u64::from_le_bytes(len_bytes.try_into().expect("8 bytes")),
             2 * PAGE_SIZE as u64
         );
-        let _ = crate::sharedreg::unmap(facility, ProcessId(mapper), va);
-        let _ = crate::sharedreg::unmap(facility, ProcessId(region_owner), owner_va);
+        release_region(facility, mapper, va);
+        release_region(facility, region_owner, owner_va);
     }
 
     /// A drawing sandbox maps the one region its spawner handed it, once and
@@ -54349,7 +54418,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_7000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_7000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
@@ -54358,7 +54427,8 @@ mod tests {
 
         let host_id = ProcId::from_raw([0x5E; PROC_ID_LEN]);
         let (host_va, id) =
-            crate::sharedreg::create(facility, ProcessId(host), 2).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(host), 2, &mut Unpublished)
+                .expect("region created");
         aspaces
             .write()
             .mint_grant(ProcessId(host), tairix_abi::HwResource::shared(id))
@@ -54390,8 +54460,8 @@ mod tests {
             2 * PAGE_SIZE as u64
         );
         assert_eq!(h.share_map(&ctx, 0x2000), Err(Errno::AlreadyExists));
-        let _ = crate::sharedreg::unmap(facility, ProcessId(saver), va);
-        let _ = crate::sharedreg::unmap(facility, ProcessId(host), host_va);
+        release_region(facility, saver, va);
+        release_region(facility, host, host_va);
     }
 
     /// A `share_map` that fails spends the share: it leaves nothing mapped, and
@@ -54421,13 +54491,14 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_9000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_9000)));
         let h = KernelSyscallHandlers::new(
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
         .with_shared_mem_facility(facility);
         let (host_va, id) =
-            crate::sharedreg::create(facility, ProcessId(host), 1).expect("region created");
+            crate::sharedreg::create(facility, ProcessId(host), 1, &mut Unpublished)
+                .expect("region created");
         aspaces
             .write()
             .mint_grant(ProcessId(host), tairix_abi::HwResource::shared(id))
@@ -54458,7 +54529,7 @@ mod tests {
             "the failed call spent the share"
         );
         assert_eq!(crate::sharedreg::mapping_of(ProcessId(saver), id), None);
-        let _ = crate::sharedreg::unmap(facility, ProcessId(host), host_va);
+        release_region(facility, host, host_va);
     }
 
     /// `shm_grant` delegates a mapping right only for a region the caller
@@ -57593,7 +57664,10 @@ mod tests {
                 rng: unseeded_rng(),
                 irq: IrqTable::new(31),
                 ctl: UnsupportedController,
-                facility: crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_D000 })),
+                facility: crate::forever(Box::new(RecordingSharedFacility::apart(
+                    0x2_0000_D000,
+                    0x1_0000,
+                ))),
                 grantor,
                 recipient,
                 stranger,
@@ -57626,8 +57700,13 @@ mod tests {
         /// A one-page region the grantor made and holds the grant for, as
         /// `shm_create` leaves one.
         fn region(&self) -> u64 {
-            let (_, id) = crate::sharedreg::create(self.facility, self.grantor.process(), 1)
-                .expect("created");
+            let (_, id) = crate::sharedreg::create(
+                self.facility,
+                self.grantor.process(),
+                1,
+                &mut Unpublished,
+            )
+            .expect("created");
             self.aspaces
                 .write()
                 .mint_grant(self.grantor.process(), tairix_abi::HwResource::shared(id))
@@ -57638,10 +57717,7 @@ mod tests {
         /// Let go every mapping `caps`'s process holds, so the global region
         /// registry carries none of this test's regions into another.
         fn release(&self, caps: &TaskCapabilities) {
-            let unmap = || crate::sharedreg::unmap(self.facility, caps.process(), self.facility.va);
-            while let Ok(unmapped) = unmap() {
-                drop(unmapped);
-            }
+            let _ = crate::sharedreg::reclaim_process(self.facility, caps.process());
         }
     }
 
@@ -57672,9 +57748,12 @@ mod tests {
             Err(Errno::NotFound),
             "a delegated region maps only as its grantor's"
         );
+        let base = h
+            .shm_map_from(&recipient, handle, 0x1000, PROC_ID_LEN, usize::MAX, 0x2000)
+            .expect("mapped as its grantor's");
         assert_eq!(
-            h.shm_map_from(&recipient, handle, 0x1000, PROC_ID_LEN, usize::MAX, 0x2000),
-            Ok(rig.facility.va)
+            crate::sharedreg::mapping_of(rig.recipient.process(), region),
+            Some(base)
         );
         let stranger = NamedGrantRig::ctx(&rig.stranger);
         assert_eq!(
@@ -57697,7 +57776,8 @@ mod tests {
         let region = rig.region();
         let grantor = NamedGrantRig::ctx(&rig.grantor);
         let (_, foreign) =
-            crate::sharedreg::create(rig.facility, rig.stranger.process(), 1).expect("created");
+            crate::sharedreg::create(rig.facility, rig.stranger.process(), 1, &mut Unpublished)
+                .expect("created");
         rig.aspaces
             .write()
             .mint_grant(
@@ -57758,14 +57838,12 @@ mod tests {
             Err(Errno::LimitExceeded)
         );
         // Nobody else maps the first, so the grantor letting it go releases it.
-        let released = crate::sharedreg::unmap_with(
-            rig.facility,
-            rig.grantor.process(),
-            rig.facility.va,
-            Some(first),
-            |_, _| Ok(()),
+        let grantor_process = rig.grantor.process();
+        let base = crate::sharedreg::mapping_of(grantor_process, first).expect("mapped");
+        drop(
+            crate::sharedreg::unmap(rig.facility, grantor_process, base, &mut Unpublished)
+                .expect("released"),
         );
-        drop(released.expect("released"));
         assert!(
             h.shm_grant_to(&grantor, past, NAMED_RECIPIENT_AT, PROC_ID_LEN)
                 .is_ok(),
@@ -57848,7 +57926,10 @@ mod tests {
             .aspaces
             .read()
             .grant_covers(rig.grantor.process(), &made));
-        drop(crate::sharedreg::unmap(rig.facility, rig.grantor.process(), va).expect("released"));
+        drop(
+            crate::sharedreg::unmap(rig.facility, rig.grantor.process(), va, &mut Unpublished)
+                .expect("released"),
+        );
         h.shm_create(&maker, 4096, 0x2000).expect("made again");
         assert!(!rig
             .aspaces
@@ -57900,12 +57981,12 @@ mod tests {
     }
 
     fn legacy_dma_window() -> tairix_abi::HwResource {
-        tairix_abi::HwResource::dma_translated(
-            0x4000_0000,
-            0x4000_0000,
-            0xC000_0000,
-            tairix_abi::DmaCoherence::Snooped,
-        )
+        dma_window(tairix_abi::DmaCoherence::Snooped)
+    }
+
+    /// [`legacy_dma_window`], of a device of `coherence`.
+    fn dma_window(coherence: tairix_abi::DmaCoherence) -> tairix_abi::HwResource {
+        tairix_abi::HwResource::dma_translated(0x4000_0000, 0x4000_0000, 0xC000_0000, coherence)
     }
 
     #[test]
@@ -57921,7 +58002,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_3000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_3000)));
         let h = KernelSyscallHandlers::new(
             &sched,
             &scene.table,
@@ -57965,7 +58046,7 @@ mod tests {
             .aspaces
             .read()
             .grant_covers(ProcessId(scene.task), &tairix_abi::HwResource::shared(id)));
-        let _ = crate::sharedreg::unmap(facility, ProcessId(scene.task), va);
+        release_region(facility, scene.task, va);
     }
 
     /// A shared DMA region is a carve like `dma_alloc`'s: an untranslated
@@ -57983,7 +58064,7 @@ mod tests {
             caps: &caps,
         };
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_3000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_3000)));
         let port = RecordingMastering::leaked();
         let h = KernelSyscallHandlers::new(
             &sched,
@@ -58018,7 +58099,7 @@ mod tests {
             .and_then(|driver| driver.mastered)
             .expect("handed over");
         assert_eq!(port.calls(), [(Some(0x44), true, epoch)]);
-        let _ = crate::sharedreg::unmap(facility, ProcessId(scene.task), va);
+        release_region(facility, scene.task, va);
     }
 
     #[test]
@@ -58029,7 +58110,7 @@ mod tests {
         let sched = make_sched(scene.arch.clone());
         let ctl = UnsupportedController;
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_4000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_4000)));
         let h = KernelSyscallHandlers::new(
             &sched,
             &scene.table,
@@ -58138,7 +58219,7 @@ mod tests {
         let sched = make_sched(scene.arch.clone());
         let ctl = UnsupportedController;
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_4000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_4000)));
         let h = KernelSyscallHandlers::new(
             &sched,
             &scene.table,
@@ -58173,7 +58254,7 @@ mod tests {
             Err(Errno::NotSupported)
         );
         let va = create(tairix_abi::driver::DmaAccess::ReadWrite).expect("a region it writes");
-        let _ = crate::sharedreg::unmap(facility, ProcessId(scene.task), va);
+        release_region(facility, scene.task, va);
     }
 
     #[test]
@@ -58183,7 +58264,7 @@ mod tests {
         let sched = make_sched(scene.arch.clone());
         let ctl = UnsupportedController;
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_5000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_5000)));
         let h = KernelSyscallHandlers::new(
             &sched,
             &scene.table,
@@ -58225,7 +58306,7 @@ mod tests {
         let sched = make_sched(scene.arch.clone());
         let ctl = UnsupportedController;
         let facility: &'static RecordingSharedFacility =
-            crate::forever(Box::new(RecordingSharedFacility { va: 0x2_0000_6000 }));
+            crate::forever(Box::new(RecordingSharedFacility::at(0x2_0000_6000)));
         let h = KernelSyscallHandlers::new(
             &sched,
             &scene.table,
@@ -64275,12 +64356,11 @@ mod tests {
         spaces: [Arc<crate::procspace::ProcessSpace>; 3],
     }
 
-    /// A [`CodeWorld`] whose spaces draw on a frame pool of this site's own.
+    /// A [`CodeWorld`] whose spaces share RAM of this site's own.
     macro_rules! code_world {
         () => {{
-            static POOL: tairix_sync::OnceCell<tairix_kernel_mem::FrameAllocator> =
-                tairix_sync::OnceCell::new();
-            CodeWorld::new(&POOL)
+            static RAM: crate::procspace::TestRam = crate::procspace::TestRam::new();
+            CodeWorld::new(&RAM)
         }};
     }
 
@@ -64288,7 +64368,7 @@ mod tests {
         /// The base of every host test space's code window.
         const CODE_WINDOW: u64 = 0x9000_0000;
 
-        fn new(pool: &'static tairix_sync::OnceCell<tairix_kernel_mem::FrameAllocator>) -> Self {
+        fn new(ram: &'static crate::procspace::TestRam) -> Self {
             use crate::procwait::{ChildListing, KernelProcessWait};
             install_trace_filter();
             let sink = make_sink();
@@ -64321,7 +64401,7 @@ mod tests {
             let aspaces = RwLock::new(AddressSpaceRegistry::new());
             let spaces = [compiler, target, other].map(|child| {
                 let space = Arc::new(crate::procspace::ProcessSpace::for_test(
-                    crate::procspace::host_test_space_over(pool, None),
+                    crate::procspace::host_test_space_over(ram, None),
                 ));
                 let frozen = space.with(|live| live.freeze()).expect("freezes");
                 let mut aspaces = aspaces.write();
@@ -64329,7 +64409,7 @@ mod tests {
                     .register(
                         ProcessId(child),
                         Box::new(frozen),
-                        Box::new(SimPhysMap::new(PhysAddr::new(0), PAGE_SIZE)),
+                        Box::new(SimPhysMap::zeroed(PhysAddr::new(0), PAGE_SIZE)),
                     )
                     .expect("registered");
                 aspaces
@@ -72229,6 +72309,9 @@ mod tests {
             Err(Errno::NotImplemented)
         );
     }
+
+    mod device_regions;
+    mod siblings;
 }
 
 #[cfg(test)]

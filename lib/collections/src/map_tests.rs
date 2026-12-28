@@ -5,6 +5,9 @@ extern crate std;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::hash::BuildHasher;
+use std::rc::Rc;
 
 use tairix_hash::{BuildFastHash, BuildSipHash13, HashSeed};
 
@@ -349,6 +352,58 @@ fn a_hit_costs_at_most_one_and_a_half_group_scans_at_maximum_load() {
         total * 2 <= live * 3,
         "{total} group scans over {live} hits exceeds 1.5 per hit",
     );
+}
+
+/// A keyed builder counting its hashes: one a lookup, and one an entry a
+/// rebuild moves.
+struct Counting(Rc<Cell<u64>>);
+
+impl BuildHasher for Counting {
+    type Hasher = <BuildSipHash13 as BuildHasher>::Hasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.set(self.0.get() + 1);
+        keyed().build_hasher()
+    }
+}
+
+/// The rebuild gate: a holder letting one entry go for each it takes pays for a
+/// rebuild out of the insertions it made room for, however near the load limit
+/// it stays. Regression: at the limit a table was rebuilt at its own size to
+/// clear one tombstone, so most removals and insertions there moved every
+/// entry.
+#[test]
+fn a_rebuild_is_repaid_by_the_insertions_it_makes_room_for() {
+    let limit = saturated(sweep(4_000)).capacity() as u64;
+    let settled = saturated(sweep(4_000)).allocated_bytes();
+    let (eighths, rounds) = if cfg!(miri) { (8..=8, 1) } else { (4..=8, 4) };
+    for live in eighths
+        .map(|eighths| limit * eighths / 8)
+        .chain([limit - 1])
+    {
+        let hashes = Rc::new(Cell::new(0));
+        let mut map = HashMap::with_hasher(Counting(Rc::clone(&hashes)));
+        map.try_reserve(usize::try_from(limit).expect("fits"))
+            .expect("reserve");
+        for key in 0..live {
+            assert_eq!(map.try_insert(key, key), Ok(None));
+        }
+        let pairs = rounds * limit;
+        let before = hashes.get();
+        for key in 0..pairs {
+            assert_eq!(map.remove(&key), Some(key));
+            assert_eq!(map.try_insert(key + live, key + live), Ok(None));
+        }
+        let moved = hashes.get() - before - 2 * pairs;
+        assert!(
+            moved <= 3 * pairs + limit,
+            "{moved} entries moved over {pairs} insertions with {live} of {limit} live",
+        );
+        assert!(
+            map.allocated_bytes() <= 2 * settled,
+            "{live} of {limit} live settled past the next size",
+        );
+    }
 }
 
 /// The footprint gate: at the maximum load factor the table costs no more than

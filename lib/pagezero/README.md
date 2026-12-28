@@ -3,9 +3,9 @@
 Stability tier: **experimental**
 
 The one first-party definition of TAIRiX's fast memory-clear: the routine the
-kernel uses to zero a freshly-allocated frame before it becomes user-visible
-(so no stale bytes leak across a process boundary) and to scrub a frame on free
-(the zero-on-free secret-hygiene guarantee).
+kernel clears a frame with as its holder gives it back (the zero-on-free
+secret-hygiene guarantee), and as it is drawn for a program where it is not
+known to read as zeros (so no stale bytes leak across a process boundary).
 
 ## What it provides
 

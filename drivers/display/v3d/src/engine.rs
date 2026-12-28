@@ -1709,6 +1709,10 @@ fn indirect<P: Platform>(memory: &V3dMemory<P>, offset: u64) -> Result<[u32; 3],
 pub(crate) mod tests;
 
 #[cfg(test)]
+#[path = "engine_client_tests.rs"]
+mod client_tests;
+
+#[cfg(test)]
 #[path = "engine_compute_tests.rs"]
 mod compute_tests;
 

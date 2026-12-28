@@ -105,5 +105,8 @@ tairix-buildcfg = { path = "../buildcfg", version = "=0.0.0", features = ["std"]
 tairix-fuzzseed = { path = "../../tests/fuzzseed", version = "=0.0.0" }
 # The settings window and the swapchain are tested with the rest of the crate.
 tairix-window = { path = ".", features = ["settings", "gpu"] }
+# The worker a swapchain hands its frames to, which its tests have answer when
+# they say.
+tairix-rt = { path = "../rt", version = "=0.0.0", features = ["test-support"] }
 # The served device a swapchain's frames are filled through on its loopback.
 tairix-gpu = { path = "../gpu", version = "=0.0.0", features = ["test-support"] }

@@ -1,9 +1,9 @@
 //! Anonymous user-memory map/unmap over a *live* [`AddressSpace`]
 //! (`plans/SPAWN.md` `SP5b`).
 //!
-//! [`map_anonymous`] grows the caller's own address space with fresh,
-//! zeroed `RW` pages; [`unmap_anonymous`] releases them, zeroing the frames
-//! it reclaims. Both are the architecture-neutral mechanism only: the
+//! [`map_anonymous`] grows the caller's own address space with fresh `RW`
+//! pages that read as zeros; [`unmap_anonymous`] releases them, clearing the
+//! frames it reclaims. Both are the architecture-neutral mechanism only: the
 //! capability posture (`mem_map` is unprivileged), the
 //! placement of a non-`FIXED` region, and the per-task bookkeeping belong
 //! to the higher-level producer that calls them, preserving the
@@ -16,11 +16,12 @@
 //!   [`READ`](MapFlags::READ) | [`WRITE`](MapFlags::WRITE) |
 //!   [`USER`](MapFlags::USER) and **never** executable; [`ANON_FLAGS`] is
 //!   the single flag set, so an `RWX` mapping is unrepresentable here.
-//! * **Zero on map and on free.** Each frame is zeroed
-//!   through the kernel direct map *before* the mapping is visible, and the
-//!   frames [`unmap_anonymous`] reclaims are zeroed before they are returned
-//!   to the allocator — no stale kernel or other-process bytes are ever
-//!   exposed, and freed user secrets do not survive.
+//! * **No stale bytes.** Each frame reads as zeros *before* the mapping is
+//!   visible — cleared through the kernel direct map unless the allocator knows
+//!   it to already ([`crate::zeroed`]) — and the frames [`unmap_anonymous`]
+//!   reclaims are cleared before they are returned to the allocator: no stale
+//!   kernel or other-process bytes are ever exposed, and freed user secrets do
+//!   not survive.
 //! * **Deterministic OOM, fail-closed reclaim.** A
 //!   frame exhaustion part-way through a map unwinds every page already
 //!   mapped (unmapping and freeing its frame) before returning
@@ -31,9 +32,9 @@
 
 use crate::frame::{Frame, PAGE_SIZE};
 use crate::phys::PhysMap;
-use crate::ptr::slice_within;
 use crate::retire::{Retire, Retiring, Unpublished};
 use crate::vmm::{AddressSpace, MapFlags, Page, PageTable, PageTableError, VirtAddr};
+use crate::zeroed::{Pooled, Zeroed};
 
 /// The single permission set anonymous user memory is mapped with:
 /// user-accessible, readable, and writable — **never** executable
@@ -99,38 +100,6 @@ pub(crate) fn page_at(base_va: u64, page_index: u64) -> Result<Page, AnonError> 
     Page::from_addr(VirtAddr::new(vaddr)).map_err(|_| AnonError::Unaligned)
 }
 
-/// Zero `frame` through the kernel's direct physical map.
-///
-/// This is a deliberate kernel-side physical write — the user permission of
-/// the page the frame is (or was) mapped at is irrelevant; the frame is
-/// scrubbed at its physical address. Used both before a freshly allocated
-/// frame becomes user-visible and as the zero-on-free scrub
-/// (secret hygiene), mirroring [`crate::spawn`]'s
-/// `fill_frame`. Crate-visible so the live-space teardown
-/// ([`crate::live::LiveSpace`]) scrubs a dead task's remaining frames
-/// through the same one definition.
-pub(crate) fn zero_frame(physmap: &dyn PhysMap, frame: Frame) -> Result<(), AnonError> {
-    let ptr = physmap
-        .translate(frame.start(), PAGE_SIZE)
-        .ok_or(AnonError::PhysUnmapped)?;
-    // SAFETY: `physmap.translate` proved `ptr` is valid for `PAGE_SIZE` bytes
-    // inside the kernel's direct map. On the map path the frame was just
-    // handed out by the allocator and is not yet mapped into any address
-    // space, so nothing aliases it; on the free path `Retiring` zeroes it
-    // only after it has left the page table, every CPU's TLB and the copy
-    // path's snapshot, so likewise nothing aliases it. `slice_within` bounds
-    // the window to exactly one page.
-    let page = unsafe {
-        slice_within(ptr.as_ptr(), PAGE_SIZE, 0, PAGE_SIZE).ok_or(AnonError::PhysUnmapped)?
-    };
-    // Clear through the self-optimising page-zero routine: on a core with a
-    // block-zero instruction (`DC ZVA` / ERMS) this is the hardware path,
-    // self-verified bit-identical to the byte fill before it could be
-    // selected, and the portable byte fill everywhere else.
-    tairix_pagezero::zero(page);
-    Ok(())
-}
-
 /// Tear down the first `mapped` pages of the region based at `base_va`,
 /// unmapping each and releasing its frame to `free_frame` once no CPU can
 /// reach it.
@@ -147,10 +116,16 @@ fn reclaim<P: PageTable>(
     physmap: &dyn PhysMap,
     base_va: u64,
     mapped: u64,
-    free_frame: &mut dyn FnMut(Frame),
+    free_frame: &mut dyn FnMut(Pooled<Frame>),
 ) {
     let mut unpublished = Unpublished;
-    let mut retiring = Retiring::new(space.tlb().cloned(), &mut unpublished, physmap, free_frame);
+    let mut release = |frame: Zeroed<Frame>| free_frame(frame.into());
+    let mut retiring = Retiring::new(
+        space.tlb().cloned(),
+        &mut unpublished,
+        physmap,
+        &mut release,
+    );
     for page_index in 0..mapped {
         let Ok(page) = page_at(base_va, page_index) else {
             continue;
@@ -161,15 +136,16 @@ fn reclaim<P: PageTable>(
     }
 }
 
-/// Map `page_count` fresh, zeroed `RW` user pages at `base_va` into the
-/// caller's own live `space` (`plans/SPAWN.md` `SP5b`).
+/// Map `page_count` fresh `RW` user pages reading as zeros at `base_va` into
+/// the caller's own live `space` (`plans/SPAWN.md` `SP5b`).
 ///
-/// Each page gets a frame from `alloc_frame`, which is zeroed through
-/// `physmap` *before* it is mapped, so no stale bytes are ever user-visible. Pages are mapped [`ANON_FLAGS`] — `RW|USER`, never
-/// executable (W^X).
+/// Each page gets a frame from `alloc_frame`, which is cleared through
+/// `physmap` *before* it is mapped unless it is known to read as zeros, so no
+/// stale bytes are ever user-visible. Pages are mapped [`ANON_FLAGS`] —
+/// `RW|USER`, never executable (W^X).
 ///
 /// The map is all-or-nothing: if any page cannot be backed or mapped, every
-/// page already mapped by this call is unmapped, its frame zeroed and
+/// page already mapped by this call is unmapped, its frame cleared and
 /// returned to `free_frame`, and the original error is returned, leaving
 /// `space` unchanged.
 ///
@@ -192,8 +168,8 @@ pub fn map_anonymous<P, A, F>(
 ) -> Result<(), AnonError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
-    F: FnMut(Frame),
+    A: FnMut() -> Option<Pooled<Frame>>,
+    F: FnMut(Pooled<Frame>),
 {
     if page_count == 0 {
         return Err(AnonError::ZeroLength);
@@ -215,21 +191,21 @@ where
             reclaim(space, physmap, base_va, page_index, &mut free_frame);
             return Err(AnonError::Map(PageTableError::AlreadyMapped));
         }
-        let Some(frame) = alloc_frame() else {
+        let Some(drawn) = alloc_frame() else {
             reclaim(space, physmap, base_va, page_index, &mut free_frame);
             return Err(AnonError::OutOfMemory);
         };
-        // Zero before the mapping is visible; on failure the frame is not
-        // yet mapped, so free it directly and unwind the earlier pages.
-        if let Err(err) = zero_frame(physmap, frame) {
-            free_frame(frame);
-            reclaim(space, physmap, base_va, page_index, &mut free_frame);
-            return Err(err);
-        }
-        if let Err(err) = space.map(page, frame, ANON_FLAGS) {
-            // The frame never became user-visible; reclaim it and unwind.
-            let _ = zero_frame(physmap, frame);
-            free_frame(frame);
+        let frame = match drawn.zeroed(physmap) {
+            Ok(frame) => frame,
+            Err(unreached) => {
+                free_frame(unreached);
+                reclaim(space, physmap, base_va, page_index, &mut free_frame);
+                return Err(AnonError::PhysUnmapped);
+            }
+        };
+        if let Err(err) = space.map(page, *frame, ANON_FLAGS) {
+            // Never mapped, so never written: it reads as zeros still.
+            free_frame(frame.into());
             reclaim(space, physmap, base_va, page_index, &mut free_frame);
             return Err(map_errno(err));
         }
@@ -265,7 +241,7 @@ pub fn unmap_anonymous<P: PageTable>(
     base_va: u64,
     page_count: u64,
     retire: &mut dyn Retire,
-    release: &mut dyn FnMut(Frame),
+    release: &mut dyn FnMut(Zeroed<Frame>),
 ) -> Result<(), AnonError> {
     if page_count == 0 {
         return Err(AnonError::ZeroLength);
@@ -358,6 +334,7 @@ mod tests {
     use crate::retire::Unpublished;
     use crate::uaccess::copy_in;
     use crate::vmm::{AddressSpace, HostPageTable, MapFlags, Page, VirtAddr};
+    use crate::zeroed::Pooled;
 
     extern crate std;
     use core::cell::{Cell, RefCell};
@@ -396,17 +373,17 @@ mod tests {
             }
         }
 
-        fn alloc(&self) -> Option<Frame> {
+        fn alloc(&self) -> Option<Pooled<Frame>> {
             let n = self.next.get();
             if n >= self.limit {
                 return None;
             }
             self.next.set(n + 1);
-            Some(Frame(n))
+            Some(Frame(n).into())
         }
 
-        fn free(&self, f: Frame) {
-            self.freed.borrow_mut().push(f);
+        fn free(&self, f: impl Into<Pooled<Frame>>) {
+            self.freed.borrow_mut().push(f.into().into_inner());
         }
 
         fn freed_len(&self) -> usize {
@@ -596,7 +573,7 @@ mod tests {
         space
             .map(
                 code,
-                frames.alloc().unwrap(),
+                *frames.alloc().unwrap(),
                 MapFlags::READ | MapFlags::EXEC | MapFlags::USER,
             )
             .expect("map code");

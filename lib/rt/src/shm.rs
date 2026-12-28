@@ -13,6 +13,8 @@
 //! another task granted it. Both own a mapping and unmap on drop; they differ
 //! only in where the mapping came from, and a grant carries no region id
 //! because the holder is not the owner and may not re-grant it.
+//! [`DeviceGrant`] is one another task granted, mapped into this driver's
+//! device rather than into its memory.
 //! [`SpawnShare`] is the region a drawing sandbox was handed at spawn, which
 //! stays mapped for the life of the process; [`SpawnPart`]s are the disjoint
 //! ranges its owner cuts it into and hands out.
@@ -208,6 +210,35 @@ impl SharedRegion {
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.mapping.bytes_mut()
     }
+
+    /// Settle `len` bytes at `at` between the CPUs' caches and the devices the
+    /// region is mapped into that snoop none ([`shm_sync`](crate::shm_sync)):
+    /// every process mapping it then reads what such a device wrote there, and
+    /// such a device what they did, whole cache lines of it. Free where no such
+    /// device was ever given it. The bytes here may change with it, so none are
+    /// lent as it runs.
+    ///
+    /// # Errors
+    ///
+    /// [`tairix_abi::Errno::LengthOutOfRange`] past the region's end, and the
+    /// kernel's refusal otherwise.
+    pub fn sync(&mut self, at: usize, len: usize) -> Result<(), tairix_abi::Errno> {
+        let end = at
+            .checked_add(len)
+            .filter(|&end| end <= self.mapping.len)
+            .ok_or(tairix_abi::Errno::LengthOutOfRange)?;
+        let mut at = at;
+        while at < end {
+            let done = crate::shm_sync(self.mapping.base(), at as u64, end - at);
+            let done = usize::try_from(tairix_abi::Errno::syscall_result(done)?).ok();
+            // One that settled nothing would be asked for ever.
+            at = done
+                .filter(|&done| done > 0)
+                .and_then(|done| at.checked_add(done))
+                .ok_or(tairix_abi::Errno::BadMagic)?;
+        }
+        Ok(())
+    }
 }
 
 impl AsMut<[u8]> for SharedRegion {
@@ -315,6 +346,50 @@ unsafe impl Send for MappedGrant {}
 
 // SAFETY: as for `SharedRegion`: only `&mut self` writes.
 unsafe impl Sync for MappedGrant {}
+
+/// A shared-memory region another task granted to this one, mapped into a
+/// context of its device and into none of its own memory: taken from the device
+/// when dropped, so it is held for as long as the device may use it.
+pub struct DeviceGrant {
+    context: u64,
+    address: u64,
+}
+
+impl DeviceGrant {
+    /// Map the region `grantor` delegated this task as `handle`, which spans
+    /// `len` bytes to the page, into context `context` of this driver's
+    /// device, driving `reach` address bits, for it to use with `access`
+    /// ([`dma_region_map`](crate::dma_region_map)).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal, which maps nothing.
+    pub fn map(
+        context: u64,
+        (grantor, handle): (tairix_abi::ProcId, u64),
+        len: usize,
+        reach: tairix_abi::driver::DmaReach,
+        access: tairix_abi::driver::DmaAccess,
+    ) -> Result<Self, tairix_abi::Errno> {
+        let mapped = crate::dma_region_map(context, handle, grantor, len, reach, access);
+        tairix_abi::Errno::syscall_result(mapped).map(|address| Self { context, address })
+    }
+
+    /// Where the device reaches its first byte, the rest following
+    /// contiguously.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+}
+
+impl Drop for DeviceGrant {
+    fn drop(&mut self) {
+        // One the unit could not confirm gone stays the kernel's to take away,
+        // once the device is reset, its context ends or the process does.
+        let _ = crate::dma_region_unmap(self.context, self.address);
+    }
+}
 
 /// The region this task's spawner handed it at spawn, mapped read/write for
 /// the rest of the process's life.
@@ -477,7 +552,9 @@ mod tests {
     use core::ptr::NonNull;
     use std::vec;
 
-    use super::{mapped_at, MappedGrant, Mapping, ServeWindow, SharedRegion, SpawnShare};
+    use super::{
+        mapped_at, DeviceGrant, MappedGrant, Mapping, ServeWindow, SharedRegion, SpawnShare,
+    };
 
     /// A slice over a null pointer is undefined behaviour even when it is
     /// empty, so a zero base is not a mapping however the kernel reported
@@ -609,6 +686,86 @@ mod tests {
             [share_map],
             "no unmap follows"
         );
+    }
+
+    /// A long range is settled in as many calls as the kernel takes for it, each
+    /// from where the last left off, and one past the region in none.
+    #[test]
+    fn a_range_is_settled_in_as_many_calls_as_it_takes() {
+        use tairix_abi::syscall::SyscallNumber;
+        use tairix_abi::Errno;
+        use tairix_abi_trap::seam;
+
+        let mut memory = vec![0u8; 0x3000];
+        let mut region = SharedRegion {
+            mapping: over(&mut memory),
+            id: 7,
+        };
+        let base = region.mapping.base();
+        seam::arm_script(&[0x1000, 0x800], 0x700);
+        assert_eq!(region.sync(0x100, 0x1F00), Ok(()));
+        let sync = u64::from(SyscallNumber::SHM_SYNC.as_u16());
+        let spans = [(0x100, 0x1F00), (0x1100, 0xF00), (0x1900, 0x700)];
+        assert_eq!(
+            seam::calls(),
+            spans.map(|(at, len)| (sync, [base, at, len, 0, 0, 0]))
+        );
+
+        seam::arm(0x1000);
+        for (at, len) in [(0x2000, 0x1001), (usize::MAX, 2)] {
+            assert_eq!(region.sync(at, len), Err(Errno::LengthOutOfRange));
+        }
+        assert_eq!(region.sync(0x3000, 0), Ok(()));
+        assert!(seam::calls().is_empty(), "nothing asked");
+        seam::arm(seam::refusal(Errno::NotFound));
+        assert_eq!(region.sync(0, 1), Err(Errno::NotFound));
+        // Settling nothing, the kernel would be asked for ever.
+        seam::arm(0);
+        assert_eq!(region.sync(0, 1), Err(Errno::BadMagic));
+        assert_eq!(seam::calls().len(), 1);
+        seam::arm(0);
+    }
+
+    /// A region mapped into a device is known by its context and address alone,
+    /// which take it away as it drops; a refused one is taken from nowhere.
+    #[test]
+    fn a_region_mapped_into_a_device_is_taken_from_it_when_dropped() {
+        use tairix_abi::driver::{DmaAccess, DmaReach};
+        use tairix_abi::syscall::SyscallNumber;
+        use tairix_abi::Errno;
+        use tairix_abi_trap::seam;
+
+        let grantor = tairix_abi::ProcId::from_raw([2; tairix_abi::PROC_ID_LEN]);
+        let map = || {
+            DeviceGrant::map(
+                9,
+                (grantor, 7),
+                0x2800,
+                DmaReach::of::<32>(),
+                DmaAccess::ReadWrite,
+            )
+        };
+        let call = |number: SyscallNumber| u64::from(number.as_u16());
+        seam::arm(0x10_0000);
+        let mapped = map().expect("mapped");
+        assert_eq!(mapped.address(), 0x10_0000);
+        let (number, args) = seam::last_call().expect("asked");
+        assert_eq!(number, call(SyscallNumber::DMA_REGION_MAP));
+        assert_eq!(
+            [args[0], args[1], args[3], args[4], args[5]],
+            [9, 7, 0x2800, 32, 3]
+        );
+        drop(mapped);
+        assert_eq!(
+            seam::last_call(),
+            Some((
+                call(SyscallNumber::DMA_REGION_UNMAP),
+                [9, 0x10_0000, 0, 0, 0, 0]
+            ))
+        );
+        seam::arm(seam::refusal(Errno::OutOfRange));
+        assert_eq!(map().err(), Some(Errno::OutOfRange));
+        assert_eq!(seam::calls().len(), 1, "nothing to take away");
     }
 
     #[test]

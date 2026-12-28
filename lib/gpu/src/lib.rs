@@ -119,16 +119,16 @@ pub use binding::{
 };
 pub use command::{CopyRegion, CopySpan};
 pub use device::{
-    Allocation, AllocationDesc, Attachable, Attachment, Buffer, BufferDesc, CommandBuffer, Context,
-    ContextDesc, Device, Export, Fence, Queue, Submission, Timeline,
+    Allocation, AllocationDesc, Attachable, Attachment, Buffer, BufferDesc, ClientMemory,
+    CommandBuffer, Context, ContextDesc, Device, Export, Fence, Queue, Submission, Timeline,
 };
 pub use error::{Error, Loss, SubmitError};
 pub use fair::{Fair, FairGuard};
 pub use format::{Aspects, Format, FormatFeatures};
 pub use hardware::{
-    BufferRange, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job, JobCommand, Keep,
-    PassDepthStencil, PassTarget, PipelineStage, RenderStages, Reserved, SetResource, Sets,
-    Sources, Targets,
+    BufferRange, ClientRegion, Commands, Counts, DrawCommand, DrawCount, Draws, Hardware, Job,
+    JobCommand, Keep, PassDepthStencil, PassTarget, PipelineStage, RenderStages, Reserved,
+    SetResource, Sets, Sources, Targets,
 };
 pub use image::{
     level_extent, BufferImageCopy, BufferViewDesc, ClearValue, Extent3d, ImageCopy, ImageDesc,
@@ -183,6 +183,10 @@ pub const MAX_UPDATE_BYTES: usize = 65_536;
 pub(crate) fn shared<T>(value: T) -> Result<alloc::sync::Arc<T>, Error> {
     alloc::sync::Arc::try_new(value).map_err(|_| Error::OutOfMemory)
 }
+
+#[cfg(test)]
+#[path = "client_memory_tests.rs"]
+mod client_memory_tests;
 
 #[cfg(test)]
 #[path = "attach_tests.rs"]

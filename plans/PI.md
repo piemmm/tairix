@@ -979,7 +979,7 @@ on its own before the next.
       `mem_map(FIXED)` and shrinks by `mem_unmap`,
       first-fit with alignment-padding return + neighbour coalescing, real
       free, deterministic-OOM-to-null (`AGENTS.md` §4/§2.9), no re-zero on
-      free (the kernel already zeroes on map/free, §2.16). The pure free-span
+      free (the kernel clears what it takes back, §2.16). The pure free-span
       bookkeeping is host-unit-tested over a fake pager; the heap vertical
       (`tests/integration/mem_vertical`, every port) proves it end to end
       through the production live `MemMap` producer — the program

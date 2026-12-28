@@ -9,8 +9,10 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_abi::desktop::{Appearance, DesktopInfo};
 use tairix_abi::driver::display::{
@@ -46,8 +48,8 @@ use tairix_abi::window_ipc::{HostedSlot, SlotPicture, SlotPress};
 use crate::client::{
     pointer_point, present_damage, present_damage_list, presented_damage, retained_damage, Answer,
     DeclaredTip, EventDrain, EventError, EventSource, OfferedMedia, Owed, Parked, PayloadRegion,
-    PostedRequest, PresentState, Refused, Repaint, Target, WindowClient, WindowEvents,
-    WindowTransport,
+    PostedRequest, PresentState, Refused, RegionSource, Repaint, Target, WindowClient,
+    WindowEvents, WindowTransport,
 };
 use crate::damage_in;
 use crate::desktop::Desktop;
@@ -550,6 +552,8 @@ pub(crate) struct RecordingHost {
     /// Every serial a resize dropped, by window.
     dropped: Vec<(u64, u64)>,
     pub(crate) resized: Vec<(u64, DisplayMode)>,
+    /// Each window handed interim frames, in order.
+    pub(crate) reframed: Vec<u64>,
     closed: Vec<u64>,
     picks: Vec<(u64, PickPurpose)>,
     /// Whether each pick the host was asked for earned the keyboard, and
@@ -711,6 +715,7 @@ impl Default for RecordingHost {
             latched: Vec::new(),
             dropped: Vec::new(),
             resized: Vec::new(),
+            reframed: Vec::new(),
             closed: Vec::new(),
             picks: Vec::new(),
             pick_focus: Vec::new(),
@@ -964,6 +969,11 @@ impl WindowHost for RecordingHost {
         }
         self.resized.push((window_id, *surface));
         self.resized_views.push(view.copied());
+        Ok(())
+    }
+
+    fn window_reframed(&mut self, window_id: u64, _view: Option<&WindowView>) -> Result<(), Errno> {
+        self.reframed.push(window_id);
         Ok(())
     }
 
@@ -1597,6 +1607,14 @@ impl WindowHost for MinimalHost {
         Ok(())
     }
 
+    fn window_reframed(
+        &mut self,
+        _window_id: u64,
+        _view: Option<&WindowView>,
+    ) -> Result<(), Errno> {
+        Ok(())
+    }
+
     fn window_sizing_changed(
         &mut self,
         _window_id: u64,
@@ -1716,8 +1734,7 @@ pub(crate) struct Loopback {
     /// The session's endpoint has gone: nothing is answered, and every reap
     /// says so.
     gone: bool,
-    /// The handle the next region granted to the session is given.
-    next_region: u64,
+    regions: TestRegions,
 }
 
 impl Loopback {
@@ -1752,7 +1769,9 @@ impl Loopback {
             latches: 0,
             refuses_awaits: None,
             gone: false,
-            next_region: 0x44,
+            regions: TestRegions {
+                next: Arc::new(AtomicU64::new(0x44)),
+            },
         }))
     }
 
@@ -2032,10 +2051,24 @@ impl WindowTransport for Rc<RefCell<Loopback>> {
 
     type Region = Vec<u8>;
 
+    type Regions = TestRegions;
+
+    fn regions(&self) -> TestRegions {
+        self.borrow().regions.clone()
+    }
+}
+
+/// Regions granted to the session under handles in turn.
+#[derive(Clone)]
+pub(crate) struct TestRegions {
+    next: Arc<AtomicU64>,
+}
+
+impl RegionSource for TestRegions {
+    type Region = Vec<u8>;
+
     fn grant_region(&mut self, len: usize) -> Result<(Vec<u8>, u64), Errno> {
-        let inner = &mut *self.borrow_mut();
-        let handle = inner.next_region;
-        inner.next_region += 1;
+        let handle = self.next.fetch_add(1, Ordering::Relaxed);
         Ok((alloc::vec![0; len], handle))
     }
 }
@@ -5318,6 +5351,7 @@ fn a_shown_frame_is_shared_and_outlives_the_region_a_resize_took() {
         stride_bytes: SURFACE.stride_bytes,
         format: SURFACE.format,
         view: None,
+        interim: false,
     });
     let _ = inner.serve_request(&resize);
     assert_eq!(inner.host.resized.len(), 1, "the window took region 8");
@@ -5461,6 +5495,7 @@ fn a_resize_leaves_no_frame_of_the_new_region_on_show() {
         stride_bytes: SURFACE.stride_bytes,
         format: SURFACE.format,
         view: None,
+        interim: false,
     });
     let _ = inner.serve_request(&resize);
     let (_, first) = inner.serve_request(&present_frame(window, 0, 2));
@@ -5485,6 +5520,7 @@ fn a_resize_and_a_release_report_the_serial_they_drop() {
         stride_bytes: SURFACE.stride_bytes,
         format: SURFACE.format,
         view: None,
+        interim: false,
     });
     let _ = inner.serve_request(&resize);
     assert_eq!(inner.host.dropped, [(window, 3)]);
@@ -5552,6 +5588,7 @@ fn every_call_is_answered_exactly_once() {
         stride_bytes: SURFACE.stride_bytes,
         format: SURFACE.format,
         view: None,
+        interim: false,
     });
     let close = request_frame(&WindowRequest::Close { window_id: window });
     // `None` is a desktop frame.
@@ -12205,6 +12242,14 @@ fn a_host_that_has_not_implemented_the_layer_refuses_it() {
             &mut self,
             _window_id: u64,
             _surface: &DisplayMode,
+            _view: Option<&WindowView>,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn window_reframed(
+            &mut self,
+            _window_id: u64,
             _view: Option<&WindowView>,
         ) -> Result<(), Errno> {
             Ok(())

@@ -30,6 +30,8 @@
 //! the page tables *are* the record, and teardown recovers each frame by
 //! walking them.
 
+use core::ptr::NonNull;
+
 use tairix_arch_api::mmu::{KernelWindow, MapError, PageFlags};
 use tairix_arch_api::CrossCpuTlbShootdown;
 use tairix_sync::{InterruptControl, IrqSafeSpinLock, NopInterruptControl};
@@ -37,6 +39,7 @@ use tairix_sync::{InterruptControl, IrqSafeSpinLock, NopInterruptControl};
 use crate::error::AllocError;
 use crate::frame::{Frame, FrameAllocator, MemoryClass, PhysAddr, MAX_ORDER, PAGE_SIZE};
 use crate::vmm::PageTable;
+use crate::zeroed::Zeroed;
 
 /// Leaf permissions every remapped page carries: readable and writable,
 /// kernel-only, never executable. The window backs kernel *data*, so W^X
@@ -145,6 +148,31 @@ pub fn back_run(map: &dyn KernelVirtMap, frames: &FrameAllocator, base: u64, pag
         done += chunk;
     }
     true
+}
+
+/// Clear the run of `pages` pages at `base` and [`release_run`] it, its frames
+/// returned as reading zeros: for a run that may have held secrets.
+///
+/// # Safety
+///
+/// `base` addresses `pages` pages of `map`'s window, all backed, that nothing
+/// else reaches.
+pub unsafe fn wipe_run(
+    map: &dyn KernelVirtMap,
+    frames: &FrameAllocator,
+    base: NonNull<u8>,
+    pages: usize,
+) {
+    // SAFETY: the caller's contract: the run is mapped writable, whole, and
+    // the caller's alone.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), pages * PAGE_SIZE) };
+    tairix_pagezero::zero(bytes);
+    map.unmap_run(base.addr().get() as u64, pages, &mut |frame: Frame| {
+        // SAFETY: cleared above, its last mapping gone since.
+        let frame = unsafe { Zeroed::vouched(frame) };
+        // As in `release_run`: there is no recovery beyond declining.
+        let _ = frames.free(frame);
+    });
 }
 
 /// Tear `[base, base + pages)` of `map`'s window down, returning every frame
@@ -436,6 +464,34 @@ mod tests {
         map.map_chunk(base, Frame(2), 1)
             .expect_err("already mapped");
         assert_eq!(xtlb.calls.load(Ordering::Relaxed), before);
+    }
+
+    /// A run that may have held secrets is cleared where its holder reached it,
+    /// and its frames go back known to read as zeros.
+    #[test]
+    fn a_wiped_run_is_cleared_and_its_frames_go_back_known_clear() {
+        const PAGES: usize = 5;
+        let (map, _xtlb, base) = remap!(WINDOW_PAGES);
+        let frames = crate::test_fixture::frame_backing!(16 * PAGE, WINDOW_PAGES).0;
+        let free = frames.free_frames();
+        assert!(back_run(&map, frames, base + PAGE, PAGES));
+        let run = map.window().page_ptr(1).expect("in the window");
+        // SAFETY: the window's arena backs the run, which this test alone
+        // reaches.
+        let held = unsafe { core::slice::from_raw_parts_mut(run.as_ptr(), PAGES * PAGE_SIZE) };
+        held.fill(0x5A);
+        // SAFETY: the run is backed whole, and nothing else reaches it.
+        unsafe { wipe_run(&map, frames, run, PAGES) };
+        // SAFETY: as above.
+        let held = unsafe { core::slice::from_raw_parts(run.as_ptr(), PAGES * PAGE_SIZE) };
+        assert!(held.iter().all(|&byte| byte == 0));
+        assert!((0..PAGES as u64).all(|page| map.translate(base + (1 + page) * PAGE).is_none()));
+        assert_eq!(frames.free_frames(), free);
+        let mut clear = 0;
+        while let Ok(block) = frames.alloc_order_under(MemoryClass::Kernel, 0, None) {
+            clear += usize::from(block.is_zeroed());
+        }
+        assert_eq!(clear, PAGES);
     }
 
     #[test]

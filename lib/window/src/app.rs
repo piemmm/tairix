@@ -47,7 +47,7 @@ use tairix_visible::Shown;
 
 use crate::client::{
     notice_alert, presented_damage, retained_damage, Answer, Framed, PayloadRegion, PostedRequest,
-    PresentState, Refused, WindowClient, WindowTransport,
+    PresentState, Refused, RegionSource, WindowClient, WindowTransport,
 };
 use crate::desktop::Desktop;
 use crate::frames::{draw_frame, draw_view, frame_shape, granted_region, FrameRing, WindowFrames};
@@ -307,6 +307,19 @@ impl WindowTransport for RtWindowTransport {
         tairix_rt::call_await(WINDOW_ENDPOINT, ticket, reply)
     }
 
+    type Region = SharedRegion;
+
+    type Regions = SessionRegions;
+
+    fn regions(&self) -> SessionRegions {
+        SessionRegions
+    }
+}
+
+/// Makes the regions shared with the session serving windows.
+pub struct SessionRegions;
+
+impl RegionSource for SessionRegions {
     type Region = SharedRegion;
 
     fn grant_region(&mut self, len: usize) -> Result<(SharedRegion, u64), Errno> {

@@ -20,7 +20,10 @@ agree.
 The work writes a known pattern into memory the command can read, fills
 the memory beside it, copies both through memory the GPU keeps for
 itself and back again, and then asks for a fill past the end of a
-buffer, which every device must refuse. Where the GPU runs programs, it
+buffer, which every device must refuse.
+Where the GPU can write straight into a program's own memory, the work
+has it put pictures there and reads back what arrived.
+Where the GPU runs programs, it
 then runs each of the system's own graphics programs on a known picture.
 Where the GPU can hold every kind of picture the next step uses, it
 copies pictures in and out of memory and between one another, clears

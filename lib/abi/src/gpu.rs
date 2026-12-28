@@ -9,10 +9,12 @@
 //! by a [`RegionSpan`]: the server copies a span out before it reads it as a
 //! description, moves bytes between a span and host-visible memory in one
 //! copy, and writes what it answers into one. A region of the client's own
-//! beyond that one crosses only as an attachment ([`GpuOp::Attach`]), which
-//! host-visible memory is copied straight into and out of. The bodies are the
-//! seam's descriptions, encoded by `lib/gpu`; this module is the frame every
-//! one of them shares.
+//! beyond that one crosses as an attachment ([`GpuOp::Attach`]), which
+//! host-visible memory is copied straight into and out of, or, on a device that
+//! can, as memory of a context ([`GpuOp::MapClient`]), which the device itself
+//! reads and writes and its driver does not. The bodies are the seam's
+//! descriptions, encoded by `lib/gpu`; this module is the frame every one of
+//! them shares.
 //!
 //! The channel is a per-node device channel ([`GPU_CHANNEL_ENDPOINTS`]),
 //! bound only by its node's driver, and only where a DMA translation unit
@@ -176,11 +178,14 @@ pub enum GpuOp {
     ReadInto = 37,
     /// Copy an attachment's bytes into host-visible memory.
     WriteFrom = 38,
+    /// Map a region of the client's own the client granted into a context, as
+    /// memory the device reads and writes where it lies.
+    MapClient = 39,
 }
 
 impl GpuOp {
     /// Every op, in order.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::Open,
         Self::Close,
         Self::Info,
@@ -219,6 +224,7 @@ impl GpuOp {
         Self::Detach,
         Self::ReadInto,
         Self::WriteFrom,
+        Self::MapClient,
     ];
 
     /// The op `raw` names.

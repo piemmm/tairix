@@ -83,14 +83,15 @@ pub mod tags;
 mod test_fixture;
 pub mod uaccess;
 pub mod vmm;
+pub mod zeroed;
 
 pub use anon::{map_anonymous, page_count_for, unmap_anonymous, AnonError, ANON_FLAGS};
 pub use anon_window::AnonWindowMap;
 pub use bootinfo::{BootMemoryMap, MemoryRegion, RegionKind};
 pub use coldscan::{ColdPageScanner, ColdScanError};
 pub use dma::{
-    free_blocks, scrub_blocks, window_slots, CarveDevice, DeviceTranslation, DmaBuffer,
-    DmaCustodian, DmaCustody, DmaError, DmaPool, DmaTranslator, DmaWindowMap,
+    scrub, window_slots, CarveDevice, DeviceTranslation, DmaBuffer, DmaCustodian, DmaCustody,
+    DmaError, DmaPool, DmaTranslator, DmaWindowMap,
 };
 pub use error::AllocError;
 pub use filemap::{map_file_page, unmap_file_region, FILE_FLAGS};
@@ -99,10 +100,10 @@ pub use frame::{
     MAX_ORDER, MEMORY_CLASS_COUNT, PAGE_SHIFT, PAGE_SIZE,
 };
 pub use framepages::FramePages;
-pub use kvmap::{back_run, release_run, KernelRemap, KernelVirtMap, RemapError};
+pub use kvmap::{back_run, release_run, wipe_run, KernelRemap, KernelVirtMap, RemapError};
 pub use kvslots::{SlotError, SlotWindow};
 pub use live::{DmaMapping, LiveSpace, LiveSpaceError, LiveUserSpace, CODE_FLAGS};
-pub use loader::{map_flags_for, map_image, LoadError};
+pub use loader::{map_flags_for, LoadError};
 pub use mmio::{MmioError, MmioMap, MmioRegion, MmioWindowMap, SharedMemory};
 pub use pagetables::FrameTableSource;
 pub use phys::{DirectPhysMap, PhysMap};
@@ -135,6 +136,7 @@ pub use vmm::{
     AddressSpace, FrozenAddressSpace, MapFlags, Page, PageTable, PageTableError, UserAddressSpace,
     VirtAddr,
 };
+pub use zeroed::{Frames, Pooled, Zeroed};
 
 #[cfg(any(test, feature = "host-tests"))]
 pub use phys::SimPhysMap;

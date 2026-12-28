@@ -460,6 +460,9 @@ rejected for a stated reason.
   costs the same however they fall, and growing one rebuilds nothing under the
   lock every credential read takes (`docs/src/security/captable.md`). Recorded
   here so a later sweep does not "fix" the table into a defect.
+* **`kernel/core/src/sharedreg.rs`'s registry**, for the same reason: which
+  regions and mappings stay is up to unprivileged users, and one lock every
+  process's shared-memory calls and exit take guards them.
 * **An augmented order-statistic tree for EEVDF** — EEVDF is currently the
   only candidate consumer, so it stays scheduler-internal until a second
   appears. Whether EEVDF's `BTreeMap` run queue should become one is a

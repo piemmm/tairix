@@ -639,30 +639,19 @@ pub const TARGETS: &[Target] = &[
         features: &[],
         scope: Scope::LibExcept {
             skip: &[
-                "dma::tests::a_full_span_window_serves_a_multi_device_enclosure_lazily",
-                "dma::tests::a_translated_carve_may_exceed_the_largest_block",
                 "ramtest::tests::a_window_flushes_its_samples_a_batch_per_barrier",
                 "ramtest::tests::a_stuck_cell_past_the_first_batch_is_named",
                 "ramzip::tier::tests::band_cap_is_enforced_and_escalation_is_deterministic",
             ],
-            reason: "the first reserves a full gigabyte of window and streams thirteen 32-page \
-                     device regions through it; the second carves one page past the largest \
-                     buddy block, 32 MiB. Both are zeroed on carve and volatile-cleared on \
-                     release; interpreted, the per-byte aliasing bookkeeping costs four hours for \
-                     the first and, at that rate, some twenty times as long for the second. Each \
-                     passes when run, and what each proves beyond the rest of the module is \
-                     *capacity*: the `unsafe` they reach is the same direct-map slice the other \
-                     dma tests reach, and `a_translated_carve_is_served_from_scattered_blocks` \
-                     drives the same multi-block mapping over a fragmented pool small enough to \
-                     interpret. The two RAM-test windows are more than one batch of samples \
-                     because the batching is their assertion, half a mebibyte of model cells \
-                     and nearly three minutes each interpreted, through safe code the smaller \
-                     windows beside them reach too. The compressed tier's cap test compresses \
-                     page after page until a two-page compressed cap refuses one, the count \
-                     being its assertion: eight minutes interpreted, through the compressor's \
-                     safe code and the frame accesses the tier's round-trip tests reach. The \
-                     crate's integration targets are excluded too: the loom model does not \
-                     build under the interpreter and the fuzz harnesses are budgeted elsewhere",
+            reason: "the two RAM-test windows are more than one batch of samples because the \
+                     batching is their assertion, half a mebibyte of model cells and nearly \
+                     three minutes each interpreted, through safe code the smaller windows \
+                     beside them reach too. The compressed tier's cap test compresses page after \
+                     page until a two-page compressed cap refuses one, the count being its \
+                     assertion: eight minutes interpreted, through the compressor's safe code \
+                     and the frame accesses the tier's round-trip tests reach. The crate's \
+                     integration targets are excluded too: the loom model does not build under \
+                     the interpreter and the fuzz harnesses are budgeted elsewhere",
         },
         spread: Spread::Sharded(
             "over five hundred tests, and interpreted they cost twenty minutes and more end to \

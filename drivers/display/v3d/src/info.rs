@@ -1,5 +1,6 @@
-//! What the V3D states of itself to `lib/gpu`: one memory, the machine's own;
-//! one family that transfers, computes and draws; images, views, texel
+//! What the V3D states of itself to `lib/gpu`: one memory, the machine's own,
+//! and its clients' where their regions lie; one family that transfers,
+//! computes and draws; images, views, texel
 //! buffers and samplers as the compiler and the TMU serve them, and
 //! attachments as the tile buffer holds them (`plans/GPU.md` GP9.7 and GP9.8
 //! decision 18).
@@ -245,6 +246,13 @@ pub fn info(total_ram_bytes: u64, qpus: u32) -> Result<DeviceInfo, DriverError> 
                 properties: MemoryProperties::DEVICE_LOCAL
                     .with(MemoryProperties::HOST_VISIBLE)
                     .with(MemoryProperties::HOST_COHERENT),
+            })
+            .is_ok()
+        && info
+            .memory_types
+            .try_push(MemoryType {
+                heap: 0,
+                properties: MemoryProperties::CLIENT,
             })
             .is_ok()
         && info

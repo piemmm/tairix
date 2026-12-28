@@ -151,30 +151,30 @@ virtio node standing in for a real controller.
 
 ### Recursive, user-space discovery (`hw_emit_node`)
 
-Discovery does not stop at the nodes the kernel's boot-time walk produced.
-A **bus** driver — a PCIe root complex, a USB host — runs in user space too
-(§4), enumerates the devices behind it, and publishes each as a child node
-into the live hardware tree through the `hw_emit_node` syscall (no. 37,
-gated on `CAP_HW_EMIT`; the rt-backed `DriverHost::emit_node`). That bumps
-the tree generation, the reactive `devmgr` loop re-reads and re-matches, and
-the child's driver is autoloaded in turn — so the *set of loadable drivers*
-and the *device topology* both grow at runtime, never from a compiled-in
-list (§18, §18.6). The kernel admits a published node only when every
-`HwResource` it requests is covered by one of the **emitting driver's** own
-minted grants (`HwResource::covers`): a bus driver can hand a child only
-authority it already holds, so the recursion can never escalate privilege
-(§4 — no ambient authority; §18.3). Coverage is decided per resource kind:
-an `Mmio`/`Port`/`Irq` window or line range must lie wholly inside a grant
-of the same kind; a `Dma` constraint may be no wider; a translated `Dma`
-window and a `BusWindow` sub-window must each lie inside the parent's CPU
-side and keep its exact CPU↔bus translation. The one
-cross-kind rule is the central PCI(e) case: a host bridge holds its
-outbound window as a `BusWindow` grant and authorises every CPU access
-within it, so it covers a child device's register **BAR** — an `Mmio`
-window the bridge's enumeration has already resolved to a CPU-physical
-address *inside* that outbound window. The bootstrap floor (§18.6) seeds
-only the first nodes needed to reach the driver store; everything below a
-discovered bus is published by that bus's user-space driver.
+Discovery does not stop at the nodes the kernel's boot-time walk produced. A
+**bus** driver — a PCIe root complex, a USB host — runs in user space too (§4),
+enumerates the devices behind it, and publishes each as a child node into the
+live hardware tree through the `hw_emit_node` syscall (no. 37, gated on
+`CAP_HW_EMIT`; the rt-backed `DriverHost::emit_node`). That bumps the tree
+generation, the reactive `devmgr` loop re-reads and re-matches, and the child's
+driver is autoloaded in turn — so the *set of loadable drivers* and the *device
+topology* both grow at runtime, never from a compiled-in list (§18, §18.6). The
+kernel admits a published node only when every `HwResource` it requests is
+covered by one of the **emitting driver's** own minted grants
+(`HwResource::covers`): a bus driver can hand a child only authority it already
+holds, so the recursion can never escalate privilege (§4 — no ambient authority;
+§18.3). Coverage is decided per resource kind: an `Mmio`/`Port`/`Irq` window or
+line range must begin in, and lie wholly inside, a grant of the same kind, one
+of no length included; a region or an endpoint is covered by a grant of that id
+alone; a `Dma` constraint may be no wider; a translated `Dma` window and a
+`BusWindow` sub-window must each lie inside the parent's CPU side and keep its
+exact CPU↔bus translation. The one cross-kind rule is the central PCI(e) case: a
+host bridge holds its outbound window as a `BusWindow` grant and authorises
+every CPU access within it, so it covers a child device's register **BAR** — an
+`Mmio` window the bridge's enumeration has already resolved to a CPU-physical
+address *inside* that outbound window. The bootstrap floor (§18.6) seeds only
+the first nodes needed to reach the driver store; everything below a discovered
+bus is published by that bus's user-space driver.
 
 The kernel publishes one kind of node itself: for each volume it serves, a
 `tairix,volume-<format>` node carrying the one `Volume` resource the format's

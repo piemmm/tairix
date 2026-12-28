@@ -928,7 +928,7 @@ pub(crate) mod tests {
     fn rsdp_rejects_unsupported_revision() {
         let mut buf = [0u8; 20];
         buf[..8].copy_from_slice(&RSDP_SIGNATURE);
-        buf[15] = 1; // ACPI rev 1 \u2014 spec-undefined; we refuse.
+        buf[15] = 1; // ACPI rev 1: undefined by the specification, so refused.
         let s = buf.iter().fold(0u8, |a, b| a.wrapping_add(*b));
         buf[8] = 0u8.wrapping_sub(s);
         assert_eq!(
@@ -950,7 +950,7 @@ pub(crate) mod tests {
         buf[8] = 4; // revision
                     // 9 = header checksum, fix below
                     // 10..16 OEMID, 16..24 OEM table id, 24..28 OEM rev,
-                    // 28..32 creator id, 32..36 creator rev \u2014 all zero is fine.
+                    // 28..32 creator id, 32..36 creator rev: all zero is fine.
         buf[36..40].copy_from_slice(&lapic.to_le_bytes());
         buf[40..44].copy_from_slice(&flags.to_le_bytes());
         buf[44..].copy_from_slice(entries);

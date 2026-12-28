@@ -202,6 +202,15 @@ body!(
     Attached { attachment: u32 }
 );
 body!(
+    /// [`GpuOp::MapClient`](tairix_abi::gpu::GpuOp::MapClient): the grant of a
+    /// region of the client's own, and the bytes it spans.
+    MapClient {
+        context: ContextId,
+        grant: u64,
+        len: u64
+    }
+);
+body!(
     /// [`GpuOp::ReadInto`](tairix_abi::gpu::GpuOp::ReadInto) and
     /// [`GpuOp::WriteFrom`](tairix_abi::gpu::GpuOp::WriteFrom): `len` bytes,
     /// at `offset` into the allocation and `at` into the attachment.

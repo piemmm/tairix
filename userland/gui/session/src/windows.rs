@@ -3138,10 +3138,9 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             return Err(Errno::NotFound);
         };
         // A drag owns the geometry until its grab ends, so adopting the app's
-        // size would fight it once per sample; the view still changes, as it
-        // shapes the pixels the app is about to present.
+        // size would fight it once per sample.
         if self.shell.router().wm().resizing() == Some(wm) {
-            return self.compositor.set_window_view(wm, view.copied());
+            return self.window_reframed(window_id, view);
         }
         let asked = (surface.width_px, surface.height_px);
         // No larger than it could have been opened.
@@ -3197,6 +3196,14 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             }
         }
         Ok(())
+    }
+
+    fn window_reframed(&mut self, window_id: u64, view: Option<&WindowView>) -> Result<(), Errno> {
+        // The view changes all the same: it shapes the pixels the app is about
+        // to present.
+        let record = self.windows.records.get(&window_id);
+        let wm = record.ok_or(Errno::NotFound)?.wm;
+        self.compositor.set_window_view(wm, view.copied())
     }
 
     fn window_retitled(&mut self, window_id: u64, title: &str) -> Result<(), Errno> {
@@ -10105,6 +10112,16 @@ mod tests {
         crate::tests::with_window_host(&mut shell, &mut compositor, &mut windows, |host| {
             host.window_resized(7, &mode(240, 150, DisplayFormat::Rgba8888), None)
                 .expect("resizes");
+        });
+        assert_eq!(
+            compositor.window(wm).expect("live").client_size(),
+            (240, 150)
+        );
+
+        // Nor do frames the app says are of a size passed over, grab or none.
+        crate::tests::with_window_host(&mut shell, &mut compositor, &mut windows, |host| {
+            assert_eq!(host.window_reframed(7, None), Ok(()));
+            assert_eq!(host.window_reframed(99, None), Err(Errno::NotFound));
         });
         assert_eq!(
             compositor.window(wm).expect("live").client_size(),

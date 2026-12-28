@@ -163,6 +163,13 @@ const NUM_DMA_QUIESCED: u64 = SyscallNumber::DMA_QUIESCED.as_u16() as u64;
 /// `shm_create_dma` syscall number (as above).
 const NUM_SHM_CREATE_DMA: u64 = SyscallNumber::SHM_CREATE_DMA.as_u16() as u64;
 
+/// `dma_region_map` syscall number (as above).
+const NUM_DMA_REGION_MAP: u64 = SyscallNumber::DMA_REGION_MAP.as_u16() as u64;
+/// `dma_region_unmap` syscall number (as above).
+const NUM_DMA_REGION_UNMAP: u64 = SyscallNumber::DMA_REGION_UNMAP.as_u16() as u64;
+/// `shm_sync` syscall number (as above).
+const NUM_SHM_SYNC: u64 = SyscallNumber::SHM_SYNC.as_u16() as u64;
+
 /// `shm_grant_peer` syscall number (as above).
 const NUM_SHM_GRANT_PEER: u64 = SyscallNumber::SHM_GRANT_PEER.as_u16() as u64;
 
@@ -3376,6 +3383,70 @@ pub extern "C" fn sys_shm_create_dma(
     }
 }
 
+/// `dma_region_map`: map the shared region the grant `region` names, which the
+/// process whose `TAIRIX_PROC_ID_LEN`-byte identity is at `grantor` delegated
+/// and which spans `len` bytes, into context `context` of the caller's device,
+/// driving `reach` address bits, for it to use with `access` (a
+/// `TAIRIX_DMA_ACCESS_*`) (`SyscallNumber::DMA_REGION_MAP`). Returns the
+/// address the device reaches it at, or a `TAIRIX_E_*` code reinterpreted into
+/// the result. Gated kernel-side on `TAIRIX_CAP_MEM_DMA` and `TAIRIX_CAP_SHM`,
+/// for a caller loaded for a node a unit translates.
+#[must_use]
+#[export_name = "tairix_sys_dma_region_map"]
+pub extern "C" fn sys_dma_region_map(
+    context: u64,
+    region: u64,
+    grantor: *mut c_void,
+    len: usize,
+    reach: u32,
+    access: u32,
+) -> u64 {
+    // SAFETY: see `sys_dma_alloc`; the kernel validates the identity pointer
+    // against the caller's address space before reading it.
+    unsafe {
+        raw_syscall(
+            NUM_DMA_REGION_MAP,
+            [
+                context,
+                region,
+                ptr_arg(grantor),
+                len as u64,
+                u64::from(reach),
+                u64::from(access),
+            ],
+        )
+    }
+}
+
+/// `dma_region_unmap`: take the region mapped at `device_addr` in context
+/// `context` away from the caller's device
+/// (`SyscallNumber::DMA_REGION_UNMAP`). Returns a `TAIRIX_E_*` code.
+#[must_use]
+#[export_name = "tairix_sys_dma_region_unmap"]
+pub extern "C" fn sys_dma_region_unmap(context: u64, device_addr: u64) -> i32 {
+    // SAFETY: see `sys_yield`; the arguments are a handle and an address the
+    // kernel only looks up.
+    unsafe {
+        ret_i32(raw_syscall(
+            NUM_DMA_REGION_UNMAP,
+            [context, device_addr, 0, 0, 0, 0],
+        ))
+    }
+}
+
+/// `shm_sync`: settle the `len` bytes from `offset` of the shared region the
+/// caller maps at `base` between the CPUs' caches and the devices it is mapped
+/// into that snoop none (`SyscallNumber::SHM_SYNC`). Returns how many it
+/// settled, at least one of any and possibly fewer than asked, or a
+/// `TAIRIX_E_*` code reinterpreted into the result.
+#[must_use]
+#[export_name = "tairix_sys_shm_sync"]
+pub extern "C" fn sys_shm_sync(base: u64, offset: u64, len: usize) -> u64 {
+    // SAFETY: see `sys_yield`; the kernel looks `base` up among the caller's
+    // own mappings and changes no byte of it.
+    unsafe { raw_syscall(NUM_SHM_SYNC, [base, offset, len as u64, 0, 0, 0]) }
+}
+
 /// `shm_grant_peer`: grant the task whose call `ticket` on `endpoint` the
 /// caller is serving the right to map shared region `region`
 /// (`SyscallNumber::SHM_GRANT_PEER`). Returns the minted handle, or a
@@ -4760,6 +4831,9 @@ mod tests {
         (NUM_DMA_FREE, "dma_free", 2),
         (NUM_DMA_QUIESCED, "dma_quiesced", 0),
         (NUM_SHM_CREATE_DMA, "shm_create_dma", 6),
+        (NUM_DMA_REGION_MAP, "dma_region_map", 6),
+        (NUM_DMA_REGION_UNMAP, "dma_region_unmap", 2),
+        (NUM_SHM_SYNC, "shm_sync", 3),
         (NUM_SHM_GRANT_PEER, "shm_grant_peer", 3),
         (NUM_SHM_GRANT_TO, "shm_grant_to", 3),
         (NUM_CALL_PEER_HOLDS, "call_peer_holds", 3),
@@ -6064,6 +6138,27 @@ mod tests {
         assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
         assert_eq!(args[4], id_ptr as usize as u64);
         assert_eq!(args[5], device_ptr as usize as u64);
+    }
+
+    #[test]
+    fn the_region_calls_marshal_their_handles_addresses_and_terms() {
+        let mut grantor = [0x5Fu8; tairix_abi::PROC_ID_LEN];
+        let ptr = grantor.as_mut_ptr().cast::<c_void>();
+        let (number, args) = capture(0x10_0000, || {
+            assert_eq!(sys_dma_region_map(3, 9, ptr, 0x2000, 32, 1), 0x10_0000);
+        });
+        assert_eq!(number, NUM_DMA_REGION_MAP);
+        assert_eq!(args, [3, 9, ptr as usize as u64, 0x2000, 32, 1]);
+        let (number, args) = capture(0, || {
+            assert_eq!(sys_dma_region_unmap(3, 0x10_0000), 0);
+        });
+        assert_eq!(number, NUM_DMA_REGION_UNMAP);
+        assert_eq!(args, [3, 0x10_0000, 0, 0, 0, 0]);
+        let (number, args) = capture(0x1000, || {
+            assert_eq!(sys_shm_sync(0x7000, 0x40, 0x2000), 0x1000);
+        });
+        assert_eq!(number, NUM_SHM_SYNC);
+        assert_eq!(args, [0x7000, 0x40, 0x2000, 0, 0, 0]);
     }
 
     #[test]

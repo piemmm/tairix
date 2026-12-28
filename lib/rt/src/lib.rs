@@ -247,6 +247,13 @@ const NUM_SYSTEM_CONFIG_READ: u64 = SyscallNumber::SYSTEM_CONFIG_READ.as_u16() a
 /// `shm_create_dma` syscall number (as above).
 const NUM_SHM_CREATE_DMA: u64 = SyscallNumber::SHM_CREATE_DMA.as_u16() as u64;
 
+/// `dma_region_map` syscall number (as above).
+const NUM_DMA_REGION_MAP: u64 = SyscallNumber::DMA_REGION_MAP.as_u16() as u64;
+/// `dma_region_unmap` syscall number (as above).
+const NUM_DMA_REGION_UNMAP: u64 = SyscallNumber::DMA_REGION_UNMAP.as_u16() as u64;
+/// `shm_sync` syscall number (as above).
+const NUM_SHM_SYNC: u64 = SyscallNumber::SHM_SYNC.as_u16() as u64;
+
 /// `shm_grant_peer` syscall number (as above).
 const NUM_SHM_GRANT_PEER: u64 = SyscallNumber::SHM_GRANT_PEER.as_u16() as u64;
 
@@ -5929,6 +5936,69 @@ pub fn shm_create_dma(
     ret as i64
 }
 
+/// Map the shared region `region` names, which `grantor` delegated the caller
+/// and which spans `len` bytes, into context `context` of the caller's device,
+/// driving `reach` address bits, for it to use with `access`
+/// (`SyscallNumber::DMA_REGION_MAP`).
+///
+/// Returns the address the device reaches its first byte at, or `-errno`. The
+/// kernel demands `CAP_MEM_DMA`, `CAP_SHM` and a device a unit translates; it
+/// maps the region into none of the caller's own memory.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 address-or-errno encoding (address ≥ 1, else -errno).
+pub fn dma_region_map(
+    context: u64,
+    region: u64,
+    grantor: ProcId,
+    len: usize,
+    reach: DmaReach,
+    access: DmaAccess,
+) -> i64 {
+    let instance = grantor.to_le_bytes();
+    // SAFETY: `raw_syscall` is always safe to invoke. The one pointer is to
+    // this frame's `instance` array, live across the call and of the length
+    // the kernel reads; it resolves both handles against the caller.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_DMA_REGION_MAP,
+            [
+                context,
+                region,
+                instance.as_ptr() as u64,
+                len as u64,
+                u64::from(reach.bits()),
+                u64::from(access.as_u32()),
+            ],
+        )
+    };
+    ret as i64
+}
+
+/// Take the region [`dma_region_map`] mapped at `device_addr` in context
+/// `context` away from the caller's device
+/// (`SyscallNumber::DMA_REGION_UNMAP`). Returns `0`, or `-errno`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // `0` or `-errno`, which fits an i64.
+pub fn dma_region_unmap(context: u64, device_addr: u64) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke; the arguments are a
+    // handle and an address the kernel only looks up.
+    let ret = unsafe { raw_syscall(NUM_DMA_REGION_UNMAP, [context, device_addr, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Settle the start of the `len` bytes from `offset` of the shared region the
+/// caller maps at `base` between the CPUs' caches and the devices it is mapped
+/// into that snoop none (`SyscallNumber::SHM_SYNC`): how many bytes it did, at
+/// least one of any, or `-errno`. [`shm::SharedRegion::sync`] does them all.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 count-or-errno encoding.
+pub fn shm_sync(base: u64, offset: u64, len: usize) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel looks `base`
+    // up among the caller's own mappings and changes no byte of it.
+    let ret = unsafe { raw_syscall(NUM_SHM_SYNC, [base, offset, len as u64, 0, 0, 0]) };
+    ret as i64
+}
+
 /// Grant the task whose call `ticket` on `endpoint` the caller is serving the
 /// right to map shared region `region` (`SyscallNumber::SHM_GRANT_PEER`),
 /// returning the minted handle (≥ 1) or `-errno`.
@@ -10537,6 +10607,30 @@ mod tests {
         assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
         assert_eq!(args[4], core::ptr::addr_of_mut!(id) as usize as u64);
         assert_eq!(args[5], core::ptr::addr_of_mut!(device) as usize as u64);
+    }
+
+    #[test]
+    fn the_region_calls_marshal_their_handles_addresses_and_terms() {
+        let grantor = ProcId::from_raw([0x5F; tairix_abi::PROC_ID_LEN]);
+        let (number, args) = capture(0x10_0000, || {
+            let mapped =
+                dma_region_map(3, 9, grantor, 0x2000, DmaReach::of::<32>(), DmaAccess::Read);
+            assert_eq!(mapped, 0x10_0000);
+        });
+        assert_eq!(number, NUM_DMA_REGION_MAP);
+        assert_eq!(
+            [args[0], args[1], args[3], args[4], args[5]],
+            [3, 9, 0x2000, 32, 1]
+        );
+        assert_ne!(args[2], 0, "the identity's address");
+        let (number, args) = capture(0, || assert_eq!(dma_region_unmap(3, 0x10_0000), 0));
+        assert_eq!(number, NUM_DMA_REGION_UNMAP);
+        assert_eq!(args, [3, 0x10_0000, 0, 0, 0, 0]);
+        let (number, args) = capture(0x1000, || {
+            assert_eq!(shm_sync(0x7000, 0x40, 0x2000), 0x1000);
+        });
+        assert_eq!(number, NUM_SHM_SYNC);
+        assert_eq!(args, [0x7000, 0x40, 0x2000, 0, 0, 0]);
     }
 
     #[test]

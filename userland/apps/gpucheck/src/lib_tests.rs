@@ -22,7 +22,7 @@ use tairix_shaders::SET;
 
 use super::{
     agreement, clearing, command, compare, family, reference, work, Answer, Command, CommandError,
-    Difference, ImageDifference, Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS,
+    Difference, ImageDifference, InPlace, Refusal, Rendered, DEFAULT_WORDS, MAX_WORDS, PAST_COUNTS,
     PINNED_SET, TRANSFERS,
 };
 
@@ -1015,12 +1015,21 @@ fn a_fixed_point_channel_is_read_as_its_own_code_and_every_other_to_the_bit() {
 #[test]
 fn an_agreement_names_what_the_device_was_not_held_to() {
     let expected = expected();
-    assert_eq!(agreement(&expected), "agrees with the software device");
+    assert_eq!(
+        agreement(&expected, InPlace::Right),
+        "agrees with the software device"
+    );
+    for unheld in [InPlace::Unstated, InPlace::Unmapped] {
+        assert_eq!(
+            agreement(&expected, unheld),
+            "agrees with the software device; not held to the copies into this program's own memory"
+        );
+    }
     let mut less = expected.clone();
     less.images = None;
     less.corpus[0].left = None;
     assert_eq!(
-        agreement(&less),
+        agreement(&less, InPlace::Right),
         alloc::format!(
             "agrees with the software device; not held to the image work, {}",
             less.corpus[0].family

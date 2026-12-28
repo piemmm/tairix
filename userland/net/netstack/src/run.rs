@@ -113,8 +113,8 @@ mod program {
 
     /// Sensitivity class of the frame rings. Link-layer frames are not
     /// treated as secrets (confidentiality is an upper-layer concern, e.g.
-    /// TLS), matching every other frame-ring consumer; the shared region is
-    /// still kernel-zeroed on map and on free regardless.
+    /// TLS), matching every other frame-ring consumer; the kernel still clears
+    /// the shared region as it is freed regardless.
     const FRAME_CLASS: BufferClass = BufferClass::NonSensitive;
 
     /// The stack side of one bound NIC driver's `netchan-v1` device channel:

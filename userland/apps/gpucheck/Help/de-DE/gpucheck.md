@@ -21,7 +21,11 @@ Die Arbeit schreibt ein bekanntes Muster in Speicher, den der Befehl
 lesen kann, füllt den Speicher daneben, kopiert beides durch Speicher,
 den die GPU für sich selbst behält, und wieder zurück, und verlangt
 dann eine Füllung über das Ende eines Puffers hinaus, die jedes Gerät
-ablehnen muss. Führt die GPU Programme aus, so führt die Arbeit danach
+ablehnen muss.
+Kann die GPU direkt in den eigenen Speicher eines Programms schreiben,
+so lässt die Arbeit sie dort Bilder ablegen und liest zurück, was
+angekommen ist.
+Führt die GPU Programme aus, so führt die Arbeit danach
 jedes der eigenen Grafikprogramme des Systems auf einem bekannten Bild
 aus. Kann die GPU jede Art von Bild
 aufnehmen, die der nächste Schritt verwendet, so kopiert die Arbeit

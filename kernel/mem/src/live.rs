@@ -45,7 +45,7 @@ use tairix_reclaim::MemoryPressure;
 use tairix_sync::SpinLock;
 
 use crate::anon::{
-    detach_anonymous, map_anonymous, map_errno, page_at, unmap_anonymous, zero_frame, AnonError,
+    detach_anonymous, map_anonymous, map_errno, page_at, unmap_anonymous, AnonError,
 };
 use crate::anon_window::AnonWindowMap;
 use crate::coldscan::{ColdPageScanner, ColdScanError};
@@ -64,6 +64,7 @@ use crate::retire::{Retire, Retiring, SpaceTlb, TlbContext, Unpublished};
 use crate::vmm::{
     AddressSpace, FrozenAddressSpace, MapFlags, Page, PageTable, PageTableError, VirtAddr,
 };
+use crate::zeroed::{Pooled, Zeroed};
 
 /// What an installed code page is mapped with: read and execute, never write.
 pub const CODE_FLAGS: MapFlags = MapFlags::READ.union(MapFlags::EXEC).union(MapFlags::USER);
@@ -506,7 +507,7 @@ pub trait LiveUserSpace: Send {
     /// backed by several blocks the shared-region registry allocated, and this
     /// maps them back-to-back in virtual space so the process sees one flat
     /// buffer (the display frame ring). The frames belong to the registry,
-    /// which zeroed them on allocation and frees them only when the owner and
+    /// which drew them reading as zeros and frees them only when the owner and
     /// every grantee have released the region; this installs page-table
     /// entries only, released by [`Self::unmap_shared`] or a space drop
     /// without freeing the frames.
@@ -529,12 +530,12 @@ pub trait LiveUserSpace: Send {
 
     /// Release the shared-region mapping based at `base_va` from this space,
     /// tearing down only its page-table entries (the registry owns the
-    /// frames). `len` is advisory \u2014 the allocator releases exactly the pages
+    /// frames). `len` is advisory: the allocator releases exactly the pages
     /// it recorded for `base_va`.
     ///
     /// # Errors
     ///
-    /// [`LiveSpaceError::Mmio`] \u2014 [`MmioError::UnknownRegion`] if `base_va`
+    /// [`LiveSpaceError::Mmio`] — [`MmioError::UnknownRegion`] if `base_va`
     /// does not name a live shared mapping of this space (fail closed), or a
     /// page-table error.
     fn unmap_shared(&mut self, base_va: u64, len: usize) -> Result<(), LiveSpaceError>;
@@ -755,8 +756,8 @@ enum DeviceWindows {
 /// * `space` — the live arch [`AddressSpace<P>`] (its page-table frames come
 ///   from the backend's own [`PageTableFrames`](tairix_arch_api::frames::PageTableFrames)
 ///   source, wired at spawn), and `cpus`, the CPUs it is active on;
-/// * `physmap` — the kernel direct map used to zero anonymous frames on map
-///   and on free;
+/// * `physmap` — the kernel direct map the frames of its pages are cleared and
+///   filled through;
 /// * `frames` — the kernel [`FrameAllocator`] anonymous pages are drawn from
 ///   and returned to;
 /// * `mmio` — the per-task guarded device-window virtual-address allocator;
@@ -1184,9 +1185,7 @@ impl<P: PageTable, M: PhysMap> LiveSpace<P, M> {
     /// direct map cannot reach is kept rather than released unscrubbed.
     fn discard(&self, frames: &[Frame]) {
         for &frame in frames {
-            if zero_frame(&self.physmap, frame).is_ok() {
-                let _ = self.frames.free(frame);
-            }
+            let _ = self.frames.free_cleared(&self.physmap, frame);
         }
     }
 
@@ -1394,7 +1393,10 @@ where
             &self.physmap,
             va,
             contents,
-            || frames.alloc(MemoryClass::UserFile).ok(),
+            || {
+                let drawn = frames.alloc_order_under(MemoryClass::UserFile, 0, None);
+                drawn.ok().map(Pooled::into_first_frame)
+            },
             |frame| {
                 // The frame never became user-visible; returning it to the
                 // allocator cannot fail meaningfully (best-effort, never a
@@ -1921,7 +1923,7 @@ unsafe fn release_space<P: PageTable>(
     quiet: bool,
     kept: impl Fn(VirtAddr) -> bool,
 ) {
-    let mut release = |frame| {
+    let mut release = |frame: Zeroed<Frame>| {
         let _ = frames.free(frame);
     };
     let mut unpublished = Unpublished;
@@ -2021,7 +2023,7 @@ mod tests {
     use crate::anon::AnonError;
     use crate::dma::{DmaCustodian, DmaError};
     use crate::error::AllocError;
-    use crate::frame::{FrameAllocator, MemoryClass, PhysAddr, PAGE_SIZE};
+    use crate::frame::{Frame, FrameAllocator, MemoryClass, PhysAddr, PAGE_SIZE};
     use crate::mmio::SharedMemory;
     use crate::phys::SimPhysMap;
     use crate::retire::{SpaceTlb, TlbContext, Unpublished};
@@ -2034,6 +2036,7 @@ mod tests {
     extern crate std;
     use std::boxed::Box;
     use std::vec;
+    use std::vec::Vec;
 
     /// A simulated physical window the frame allocator draws from and the
     /// direct map translates — frame 16 up, 256 KiB. Anonymous frames must be
@@ -2068,41 +2071,18 @@ mod tests {
     const TEST_GENERATION: u64 = 3;
 
     fn custodian(custody: &'static crate::test_fixture::RecordingCustody) -> DmaCustodian {
-        DmaCustodian::untranslated(
-            TEST_NODE,
-            TEST_GENERATION,
-            custody,
-            tairix_abi::DmaCoherence::Snooped,
-        )
+        custodian_for(tairix_abi::DmaCoherence::Snooped, custody)
+    }
+
+    /// [`custodian`], of a device of `coherence`.
+    fn custodian_for(
+        coherence: tairix_abi::DmaCoherence,
+        custody: &'static crate::test_fixture::RecordingCustody,
+    ) -> DmaCustodian {
+        DmaCustodian::untranslated(TEST_NODE, TEST_GENERATION, custody, coherence)
     }
 
     use crate::phys::PhysMap;
-
-    /// A `PhysMap` view over one leaked, shared [`SimPhysMap`], so a test
-    /// observes the same simulated physical memory the live space writes
-    /// and scrubs through (each `sim()` owns disjoint storage).
-    struct SharedSim(&'static SimPhysMap);
-    impl PhysMap for SharedSim {
-        fn translate(
-            &self,
-            phys: crate::frame::PhysAddr,
-            len: usize,
-        ) -> Option<core::ptr::NonNull<u8>> {
-            self.0.translate(phys, len)
-        }
-
-        fn clean_invalidate(&self, phys: crate::frame::PhysAddr, len: usize) {
-            self.0.clean_invalidate(phys, len);
-        }
-
-        fn sync_instruction_cache(&self, phys: crate::frame::PhysAddr, len: usize) {
-            self.0.sync_instruction_cache(phys, len);
-        }
-
-        fn fence_instruction_fetch(&self) -> bool {
-            self.0.fence_instruction_fetch()
-        }
-    }
 
     /// The user virtual window device mappings land in — far above the
     /// anonymous regions the tests map, on freshly walked tables.
@@ -2172,9 +2152,9 @@ mod tests {
 
         // The pages are readable user memory and read back as zero (no stale
         // bytes are ever user-visible).
-        let sim = sim();
         let mut buf = vec![0xAAu8; 3 * PAGE_SIZE];
-        copy_in(live.space(), &sim, VirtAddr::new(base), &mut buf).expect("readable user range");
+        copy_in(live.space(), &live.physmap, VirtAddr::new(base), &mut buf)
+            .expect("readable user range");
         assert!(buf.iter().all(|&b| b == 0), "anonymous pages are zeroed");
     }
 
@@ -2479,9 +2459,9 @@ mod tests {
         assert_eq!(live.space().mapped_pages(), 2);
 
         // The placed pages are readable user memory and read back as zero.
-        let sim = sim();
         let mut buf = vec![0xAAu8; 2 * PAGE_SIZE];
-        copy_in(live.space(), &sim, VirtAddr::new(base), &mut buf).expect("readable user range");
+        copy_in(live.space(), &live.physmap, VirtAddr::new(base), &mut buf)
+            .expect("readable user range");
         assert!(buf.iter().all(|&b| b == 0), "placed pages are zeroed");
     }
 
@@ -2623,7 +2603,7 @@ mod tests {
             LiveSpace::new(
                 AddressSpace::new(HostPageTable::new()),
                 host_tlb(),
-                SharedSim(simmap),
+                simmap,
                 frames,
                 VirtAddr::new(mmio_base),
                 MMIO_WINDOW_PAGES,
@@ -2858,6 +2838,10 @@ mod tests {
                 self.recorded.last_len.store(len, Ordering::Relaxed);
             }
 
+            fn cleans_caches(&self) -> bool {
+                self.inner.cleans_caches()
+            }
+
             fn sync_instruction_cache(&self, phys: crate::frame::PhysAddr, len: usize) {
                 self.inner.sync_instruction_cache(phys, len);
             }
@@ -2900,8 +2884,9 @@ mod tests {
         )
         .expect("windows are valid");
 
+        let unsnooped = custodian_for(tairix_abi::DmaCoherence::Unsnooped, custody!());
         let mapping = live
-            .alloc_dma(2 * PAGE_SIZE, 0, custodian(custody!()))
+            .alloc_dma(2 * PAGE_SIZE, 0, unsnooped)
             .expect("a free block exists");
         assert_eq!(
             recorded.calls.load(Ordering::Relaxed),
@@ -2972,7 +2957,7 @@ mod tests {
             shared_live_space!($frames, $simmap, host_tlb())
         };
         ($frames:expr, $simmap:expr, $tlb:expr) => {
-            shared_live_space!(map: SharedSim($simmap), $frames, $tlb)
+            shared_live_space!(map: $simmap, $frames, $tlb)
         };
         (map: $map:expr, $frames:expr, $tlb:expr) => {
             shared_live_space!(map: $map, $frames, $tlb, code: CODE_WINDOW_PAGES)
@@ -2999,6 +2984,69 @@ mod tests {
             )
             .expect("windows are valid")
         }};
+    }
+
+    /// The free frames of `frames` known to read as zeros, in address order.
+    fn known_clear(frames: &FrameAllocator) -> Vec<Frame> {
+        let mut drawn = Vec::new();
+        while let Ok(block) = frames.alloc_order_under(MemoryClass::Kernel, 0, None) {
+            drawn.push(block);
+        }
+        let mut clear: Vec<Frame> = drawn
+            .iter()
+            .filter(|block| block.is_zeroed())
+            .map(|block| block.frame)
+            .collect();
+        for block in drawn {
+            frames.free(block).expect("just drawn");
+        }
+        clear.sort_unstable();
+        clear
+    }
+
+    /// Whatever a space held, each frame of it goes back known to read as
+    /// zeros, for no one to clear again: what it releases, page by page, and
+    /// what its end finds.
+    #[test]
+    fn what_a_space_gives_back_is_known_to_read_as_zeros() {
+        let (frames, simmap) = frame_backing!(SIM_BASE, SIM_PAGES);
+        let (mut live, _) = live_over(frames, simmap);
+        assert!(known_clear(frames).is_empty(), "RAM starts out unknown");
+
+        let anon = live.reserve_anonymous(3).expect("reserves");
+        live.map_anonymous(anon, 3).expect("backs");
+        let file = live.reserve_file_region(2).expect("places");
+        live.map_file_page_at(file, &[7; 100]).expect("backs");
+        assert!(known_clear(frames).is_empty(), "nothing is back yet");
+        let backing = |live: &LiveSpace<_, _>, base: u64| {
+            let page = Page::from_addr(VirtAddr::new(base)).expect("aligned");
+            live.translate_page(page).expect("resident").0
+        };
+        let mut want: Vec<Frame> = (0..3)
+            .map(|index| backing(&live, anon + index * PAGE_SIZE as u64))
+            .collect();
+        fill_phys(simmap, want[1].start(), PAGE_SIZE, 0x5A);
+        live.unmap_anonymous(anon, 3, &mut Unpublished)
+            .expect("releases");
+        want.sort_unstable();
+        assert_eq!(known_clear(frames), want);
+        want.push(backing(&live, file));
+        live.release_file_region(file, 2, &mut Unpublished)
+            .expect("releases");
+        want.sort_unstable();
+        assert_eq!(known_clear(frames), want);
+
+        let last = live.reserve_anonymous(5).expect("reserves");
+        live.map_anonymous(last, 5).expect("backs");
+        for index in 0..5 {
+            let frame = backing(&live, last + index * PAGE_SIZE as u64);
+            fill_phys(simmap, frame.start(), PAGE_SIZE, 0x5A);
+            want.push(frame);
+        }
+        drop(live);
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(known_clear(frames), want);
     }
 
     /// Whether every byte of `block` reads zero through `simmap`.
@@ -3291,7 +3339,7 @@ mod tests {
             let mut live = LiveSpace::new(
                 AddressSpace::new(HostPageTable::new()),
                 host_tlb(),
-                SharedSim(simmap),
+                simmap,
                 frames,
                 VirtAddr::new(MMIO_WINDOW_BASE),
                 MMIO_WINDOW_PAGES,
@@ -3403,7 +3451,7 @@ mod tests {
         let refused = LiveSpace::new(
             space,
             host_tlb(),
-            SharedSim(simmap),
+            simmap,
             frames,
             VirtAddr::new(MMIO_WINDOW_BASE),
             0,
@@ -3525,7 +3573,7 @@ mod tests {
         );
     }
 
-    /// A [`SharedSim`] that can be told to stop reaching RAM, as a platform
+    /// A shared [`SimPhysMap`] that can be told to stop reaching RAM, as a platform
     /// whose direct map misses a region does.
     struct RefusableSim {
         sim: &'static SimPhysMap,
@@ -3546,6 +3594,10 @@ mod tests {
 
         fn clean_invalidate(&self, phys: crate::frame::PhysAddr, len: usize) {
             self.sim.clean_invalidate(phys, len);
+        }
+
+        fn cleans_caches(&self) -> bool {
+            self.sim.cleans_caches()
         }
 
         fn sync_instruction_cache(&self, phys: crate::frame::PhysAddr, len: usize) {
@@ -3762,7 +3814,10 @@ mod tests {
     fn live_over(
         frames: &'static FrameAllocator,
         simmap: &'static SimPhysMap,
-    ) -> (LiveSpace<HostPageTable, SharedSim>, &'static SimPhysMap) {
+    ) -> (
+        LiveSpace<HostPageTable, &'static SimPhysMap>,
+        &'static SimPhysMap,
+    ) {
         (shared_live_space!(frames, simmap), simmap)
     }
 
@@ -3777,7 +3832,7 @@ mod tests {
 
     /// Memory moved out of one space and code installed in another.
     mod code {
-        use super::{fill_phys, host_tlb, phys_is_zero, SharedSim};
+        use super::{fill_phys, host_tlb, phys_is_zero};
         use super::{
             ANON_WINDOW_BASE, ANON_WINDOW_PAGES, CODE_WINDOW_BASE, CODE_WINDOW_PAGES,
             DMA_WINDOW_BASE, DMA_WINDOW_PAGES, FILE_WINDOW_BASE, FILE_WINDOW_PAGES,
@@ -3836,6 +3891,10 @@ mod tests {
 
             fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
                 self.sim.clean_invalidate(phys, len);
+            }
+
+            fn cleans_caches(&self) -> bool {
+                self.sim.cleans_caches()
             }
 
             fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
@@ -4160,7 +4219,7 @@ mod tests {
     }
 
     mod ramzip {
-        use super::{host_tlb, SharedSim, ANON_WINDOW_BASE, USER_VA_TOP};
+        use super::{host_tlb, ANON_WINDOW_BASE, USER_VA_TOP};
         use crate::frame::{FrameAllocator, MemoryClass, PAGE_SIZE};
         use crate::live::{LiveSpace, LiveUserSpace};
         use crate::phys::SimPhysMap;
@@ -4218,7 +4277,7 @@ mod tests {
             frames: &'static FrameAllocator,
             simmap: &'static SimPhysMap,
         ) -> (
-            LiveSpace<HostPageTable, SharedSim>,
+            LiveSpace<HostPageTable, &'static SimPhysMap>,
             &'static FrameAllocator,
             MemoryPressure,
             &'static SimPhysMap,
@@ -4227,7 +4286,7 @@ mod tests {
             let live = LiveSpace::new(
                 AddressSpace::new(HostPageTable::new()),
                 host_tlb(),
-                SharedSim(simmap),
+                simmap,
                 frames,
                 VirtAddr::new(0x8000_0000),
                 64,
@@ -4374,13 +4433,8 @@ mod tests {
                     "page {i} restored"
                 );
                 let mut buf = [0xAAu8; PAGE_SIZE];
-                crate::uaccess::copy_in(
-                    live.space(),
-                    &SharedSim(simmap),
-                    VirtAddr::new(va),
-                    &mut buf,
-                )
-                .expect("restored page is readable");
+                crate::uaccess::copy_in(live.space(), &simmap, VirtAddr::new(va), &mut buf)
+                    .expect("restored page is readable");
                 assert!(buf.iter().all(|&b| b == 0), "page {i} restored to zeros");
             }
             assert_eq!(entries(&tier), 0, "move-only: tier emptied by fault-ins");
@@ -4755,7 +4809,7 @@ mod tests {
     /// Every release path hands a frame back only once no other CPU and no
     /// snapshot can still reach it.
     mod views {
-        use super::{custodian, fill_phys, phys_is_zero, SharedSim};
+        use super::{custodian, fill_phys, phys_is_zero};
         use super::{
             ANON_WINDOW_BASE, ANON_WINDOW_PAGES, CODE_WINDOW_BASE, CODE_WINDOW_PAGES,
             DMA_WINDOW_BASE, DMA_WINDOW_PAGES, FILE_WINDOW_BASE, FILE_WINDOW_PAGES,
@@ -5050,11 +5104,11 @@ mod tests {
             simmap: &'static SimPhysMap,
             tlb: SpaceTlb,
             file_pages: usize,
-        ) -> LiveSpace<T, SharedSim> {
+        ) -> LiveSpace<T, &'static SimPhysMap> {
             LiveSpace::new(
                 AddressSpace::new(table),
                 tlb,
-                SharedSim(simmap),
+                simmap,
                 frames,
                 VirtAddr::new(MMIO_WINDOW_BASE),
                 MMIO_WINDOW_PAGES,
@@ -5078,7 +5132,7 @@ mod tests {
             simmap: &'static SimPhysMap,
             tlb: SpaceTlb,
             file_pages: usize,
-        ) -> LiveSpace<CountingTable, SharedSim> {
+        ) -> LiveSpace<CountingTable, &'static SimPhysMap> {
             space_over(
                 CountingTable(HostPageTable::new()),
                 frames,

@@ -30,9 +30,12 @@ pub(crate) const IOTLB_OFFSET: usize = 0x300;
 pub(crate) const FAULT_OFFSET: usize = 0x400;
 pub(crate) const WINDOW: usize = 0x1000;
 
+/// Draining of reads and of writes, in a capability register.
+pub(crate) const CAP_DRAINS: [u64; 2] = [1 << 55, 1 << 54];
+
 /// A capability register for the model: `domains_field` (ND), four fault
 /// records at [`FAULT_OFFSET`], a 48-bit 4-level width, 2 MiB and 1 GiB
-/// leaves, plus `extra` bits.
+/// leaves, draining both ways, plus `extra` bits.
 pub(crate) fn cap(domains_field: u64, extra: u64) -> u64 {
     cap_with_records(domains_field, 4, extra)
 }
@@ -46,6 +49,8 @@ pub(crate) fn cap_with_records(domains_field: u64, records: u64, extra: u64) -> 
         | (((FAULT_OFFSET / 16) as u64) << 24)
         | (0b11 << 34)
         | ((records - 1) << 40)
+        | CAP_DRAINS[0]
+        | CAP_DRAINS[1]
         | extra
 }
 

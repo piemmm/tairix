@@ -3069,10 +3069,8 @@ fn serve_deferred_frees<A: KernelArch + 'static>(state: &'static KernelState<A>)
     let frames = state.frame_allocator;
     let release: &'static crate::iommu::Release<'static> = crate::forever(Box::new(
         move |blocks: &[tairix_kernel_mem::FrameBlock]| {
-            // A block that cannot be scrubbed is never reused.
-            if tairix_kernel_mem::scrub_blocks(phys, blocks).is_ok() {
-                let _ = tairix_kernel_mem::free_blocks(frames, blocks);
-            }
+            // Blocks that cannot be cleared are never reused.
+            let _ = frames.free_cleared(phys, blocks);
         },
     ));
     let memory = frames

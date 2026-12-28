@@ -1289,6 +1289,15 @@ step runs on the first family running each command it records — one that draws
 for transfers reaching depth or stencil, one that computes or draws for a
 colour clear:
 
+- **Memory of its own**, before the rest. On a device that writes its clients'
+  memory where it lies (`Context::map_client`), pictures are copied straight
+  into a region of this program's, as a swapchain's frames are: whole, then some
+  rows from within a tile, each over what the last left
+  (`tairix_gpucheck::in_place`). A stripe of each, small enough that a small
+  machine's caches keep it, is read just before the device writes it and first
+  after, so a line settling left in them shows; then every byte of the region is
+  read. The software device writes none so, so this is held to what the pictures
+  are.
 - **Passes.** Every pass of the pinned set on its sample
   (`tairix_shaders::SET`).
 - **Images.** Copies between buffers and images and between images, clears of
@@ -1426,24 +1435,25 @@ subgroups are as wide as its own, since what they answer depends on that; one
 run of it serves every GPU as wide.
 
 For each GPU it prints a line of agreement — naming each step and corpus family
-the device was not held to (`tairix_gpucheck::agreement`), so a run shows what
-it checked — or a line for each part of the work that differs, with the first
-`tairix_gpucheck::Difference` there, so one run on a board says all it found: a
-step of the work refused, named, or a part of its pictures, each drawn in a
-context of its own so that every other is still held — and one the software
-device refused itself, so that no picture goes unheld unsaid; a byte; a
-different answer to the fill; a pass's word, named by pass, binding and place; a
-byte of the image work, or of a shape named by level and layer, a fetched
-texel's channel named by format, a depth's comparison named by texel and side,
-or a filtered sample past what it is allowed (`ImageDifference`); a byte of the
-render work or of the resolved samples, a picture (`tairix_gpucheck::Picture`),
-named by what it is of (`tairix_gpucheck::Subject`), with how many of its texels
-differ, the columns and rows they lie in, the first and which of its samples, or
-a byte of the draw naming its first instance; a different answer to that draw; a
-different answer to the dispatch past the counts; or a corpus word past what it
-is held to, named by family and instruction, with how many of the family's words
-are and every other instruction they answer (`plans/GPU.md` GP11.2, GP5.4–GP5.6,
-GP8).
+the device was not held to (`tairix_gpucheck::agreement`), the copies into this
+program's own memory among them where it states none or could not be given it,
+so a run shows what it checked — or a line for each part of the work that
+differs, with the first `tairix_gpucheck::Difference` there, so one run on a
+board says all it found: a step of the work refused, named, or a part of its
+pictures, each drawn in a context of its own so that every other is still held —
+and one the software device refused itself, so that no picture goes unheld
+unsaid; a byte, or one of this program's own memory; a different answer to the
+fill; a pass's word, named by pass, binding and place; a byte of the image work,
+or of a shape named by level and layer, a fetched texel's channel named by
+format, a depth's comparison named by texel and side, or a filtered sample past
+what it is allowed (`ImageDifference`); a byte of the render work or of the
+resolved samples, a picture (`tairix_gpucheck::Picture`), named by what it is of
+(`tairix_gpucheck::Subject`), with how many of its texels differ, the columns
+and rows they lie in, the first and which of its samples, or a byte of the draw
+naming its first instance; a different answer to that draw; a different answer
+to the dispatch past the counts; or a corpus word past what it is held to, named
+by family and instruction, with how many of the family's words are and every
+other instruction they answer (`plans/GPU.md` GP11.2, GP5.4–GP5.6, GP8).
 
 A device is held to what it states. One stating less than the image or render
 work uses of its formats, or no family that draws, is not held to that step;
@@ -1464,7 +1474,8 @@ Whatever it prints of a GPU it records in the system log too
 line: `44001` for one that agrees, at `Info`; `44002` for each thing one differs
 in, at `Error`, each with the GPU's `node` and the text whole in `said`, and
 `said_2` on where one field holds less; `44003` or `44004` where the screen
-showed every frame of `--present` or did not; and `44005` with the reason a
+showed every frame of `--present` or did not, `in_place` saying whether the
+device wrote every one in the window's own memory; and `44005` with the reason a
 check stopped short. A command line or a kernel's file refused is the caller's
 own, and is only printed.
 

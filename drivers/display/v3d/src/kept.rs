@@ -49,8 +49,8 @@ const ZEROS_BYTES: usize = (DEFAULT_ATTRIBUTE_BYTES as usize).next_multiple_of(L
 /// it holds takes to read, [`WRITER_BYTES`] at a time.
 const NOUGHTS_BYTES: usize = 64 << 10;
 
-/// How many of a frame's records either takes as long as: a Pi 4 reads memory
-/// the GPU shares at some tens of megabytes a second.
+/// How many of a frame's records either takes as long as: a Pi 4 may read memory
+/// the GPU shares at no more than some tens of megabytes a second.
 const RECORDS_A_PIECE: u32 = 8;
 
 /// The bytes of each kind of memory a frame needs, or is assured.

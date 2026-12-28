@@ -561,7 +561,8 @@ mod tests {
                 Err(UaccessError::NotCacheable),
                 "{attribute:?}"
             );
-            assert_eq!(read_frame(&sim, frame, 0, 3), [0, 0, 0], "{attribute:?}");
+            let untouched = [SimPhysMap::STALE; 3];
+            assert_eq!(read_frame(&sim, frame, 0, 3), untouched, "{attribute:?}");
         }
     }
 

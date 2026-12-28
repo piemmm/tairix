@@ -778,11 +778,15 @@ in that case exactly as the user-mode path does.
 Placement is the caller's obligation: the boundary suspends the body, so it may
 only sit where no spin lock is held. A point on a path that can *already* park
 waiting for a slow device is sound by construction, because that park suspends
-the same body in the same place. The two call sites are the storage funnel every
-in-kernel device operation passes through (`SharedBlockHandle`'s `with_device`,
-which offers the turn before taking the shared device's sleeping lock — see
-`docs/src/drivers/block.md`) and the in-kernel `/System` store server's
-between-requests boundary, where nothing of the server's own is held.
+the same body in the same place. Its call sites are the loops whose length
+somebody else decides: the storage funnel every in-kernel device operation
+passes through (`SharedBlockHandle`'s `with_device`, which offers the turn before
+taking the shared device's sleeping lock — see `docs/src/drivers/block.md`), the
+in-kernel `/System` store server between its requests, where nothing of its own
+is held, the passes that reap unlinked files, shrink caches, end sessions and
+drain a translation unit's faults, and a shared region's blocks as they are
+scrubbed for the process making it or cleaned for a device it is lent to
+(`shm_create`, `dma_region_map`).
 
 A body that yields here and is resumed 250 ms or more later is recorded
 (`4077` `KERNEL_YIELD_LATE`, Warn) under the call site that yielded: runnable,

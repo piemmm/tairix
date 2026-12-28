@@ -36,7 +36,8 @@ use tairix_arch_api::{AddressTag, EnterUser, UserEntry};
 use tairix_caps::CapabilitySet;
 use tairix_kernel_mem::{
     build_process_image, AddressSpace, AllocError, Frame, FrameAllocator, LiveUserSpace,
-    MemoryClass, PageTable, PhysMap, SpaceTlb, SpawnError, UserAddressSpace, UserStack, PAGE_SIZE,
+    MemoryClass, PageTable, PhysMap, Pooled, SpaceTlb, SpawnError, UserAddressSpace, UserStack,
+    PAGE_SIZE,
 };
 use tairix_kernel_sec::PlacementError;
 use tairix_log::{Event, Field, Level, Sink};
@@ -623,7 +624,7 @@ pub unsafe fn spawn_and_enter<P, A, E>(
 ) -> Result<core::convert::Infallible, SpawnCallerError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
+    A: FnMut() -> Option<Pooled<Frame>>,
     E: EnterUser,
 {
     // Authorise, build the image, and emit `ProcessSpawned` — everything up
@@ -681,7 +682,7 @@ pub unsafe fn spawn_image<P, A>(
 ) -> Result<UserEntry, SpawnCallerError>
 where
     P: PageTable,
-    A: FnMut() -> Option<Frame>,
+    A: FnMut() -> Option<Pooled<Frame>>,
 {
     // Step 2 — capability check before any state touch.
     if !mode.admits(caps) {
@@ -766,7 +767,7 @@ pub const SPAWN_IMAGE_CLASS: MemoryClass = MemoryClass::UserAnon;
 /// than overcommitting. One the machine is short of is made up from the
 /// caches `stats` lists, so the caller holds no lock; `None` once they cannot.
 #[must_use]
-pub fn image_frame(frames: &FrameAllocator, stats: &MemStats) -> Option<Frame> {
+pub fn image_frame(frames: &FrameAllocator, stats: &MemStats) -> Option<Pooled<Frame>> {
     stats
         .relieved(PAGE_SIZE, || {
             frames
@@ -1454,40 +1455,17 @@ mod tests {
         SimPhysMap::new(PhysAddr::new((PAGE_SIZE * 16) as u64), 64 * PAGE_SIZE)
     }
 
-    /// A `PhysMap` view over one leaked [`SimPhysMap`], so an image build and
-    /// a live space's teardown scrub touch the same simulated memory (each
-    /// `sim()` owns disjoint storage).
-    struct SharedSim(&'static SimPhysMap);
-
-    impl PhysMap for SharedSim {
-        fn translate(&self, phys: PhysAddr, len: usize) -> Option<core::ptr::NonNull<u8>> {
-            self.0.translate(phys, len)
-        }
-
-        fn clean_invalidate(&self, phys: PhysAddr, len: usize) {
-            self.0.clean_invalidate(phys, len);
-        }
-
-        fn sync_instruction_cache(&self, phys: PhysAddr, len: usize) {
-            self.0.sync_instruction_cache(phys, len);
-        }
-
-        fn fence_instruction_fetch(&self) -> bool {
-            self.0.fence_instruction_fetch()
-        }
-    }
-
     /// `space` retained as a live space over `simmap` and `frames`, as the
     /// spawn producers retain it; dropping it is the reap-time teardown.
     fn live_space(
         space: AddressSpace<HostPageTable>,
         simmap: &'static SimPhysMap,
         frames: &'static FrameAllocator,
-    ) -> LiveSpace<HostPageTable, SharedSim> {
+    ) -> LiveSpace<HostPageTable, &'static SimPhysMap> {
         LiveSpace::new(
             space,
             crate::procspace::new_space_tlb(None).expect("the set allocates"),
-            SharedSim(simmap),
+            simmap,
             frames,
             VirtAddr::new(0x4000_0000),
             8,
@@ -1561,7 +1539,7 @@ mod tests {
                     &mut space,
                     simmap,
                     &req,
-                    || frames.alloc(MemoryClass::UserAnon).ok(),
+                    || frames.alloc(MemoryClass::UserAnon).ok().map(Pooled::from),
                 )
             }
             .expect("image builds");
@@ -1611,7 +1589,7 @@ mod tests {
                 &request(&bytes, 2),
                 || {
                     granted = granted.checked_sub(1)?;
-                    frames.alloc(MemoryClass::UserAnon).ok()
+                    frames.alloc(MemoryClass::UserAnon).ok().map(Pooled::from)
                 },
             )
         }
@@ -1959,7 +1937,7 @@ mod tests {
                     &mut space,
                     &simmap,
                     &req,
-                    || frames.alloc(MemoryClass::UserAnon).ok(),
+                    || frames.alloc(MemoryClass::UserAnon).ok().map(Pooled::from),
                 )
             };
             assert!(entry.is_ok(), "the sandbox spawn is admitted");
@@ -1995,7 +1973,7 @@ mod tests {
                 &mut space,
                 &simmap,
                 &req,
-                || frames.alloc(MemoryClass::UserAnon).ok(),
+                || frames.alloc(MemoryClass::UserAnon).ok().map(Pooled::from),
             )
         };
         assert_eq!(result.err(), Some(SpawnCallerError::Denied));

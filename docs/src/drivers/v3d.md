@@ -51,9 +51,11 @@ channel, gated on `CAP_GPU`, a client holding at most eight calls at once, and
 served by `lib/gpu`'s host.
 
 The device states one heap, half the machine's memory
-(`shared_memory_heap_bytes`), of one type that is device-local, host-visible
-and host-coherent — the CPU maps the GPU's memory uncached, so neither cache
-owes the other anything — and one family of one queue that transfers, depth
+(`shared_memory_heap_bytes`), of two types — one that is device-local,
+host-visible and host-coherent, the CPU mapping the GPU's memory uncached, so
+neither cache owes the other anything, and one of its clients' own regions
+(`MemoryProperties::CLIENT`, [below](#contexts)) — and one family of one queue
+that transfers, depth
 and stencil planes among them, computes and draws, each job running at most 10
 s (`info::MAX_JOB_SECS`). An allocation is at most
 `info::MAX_ALLOCATION_BYTES`, 1 GiB: a context reaches three blocks of its
@@ -116,6 +118,17 @@ What its passes need is made as they first need it and kept with it
 ([below](#the-memory-of-a-pass)). Memory is carved into the context's domain
 (`shm_create_dma`), each carve's CPU view a region of the driver's process; a
 carve takes whole pages, and the rest of its last page is charged with it.
+
+A client's own region is mapped into its context instead of carved
+(`dma_region_map`, `Platform::map_client`): the GPU copies into and out of the
+memory the client's processes map, and this process maps none of it. A frame in
+the GPU's own memory would be read out of it by a CPU that maps it uncached: a
+Pi 4 shows whole 1080p frames so only every 48 ms. The GPU snoops no CPU cache,
+so the client settles what it wrote before asking for work that reads it, and
+what the GPU wrote once that work is done ([`tairix-gpu`](../lib/gpu.md)). A
+region the GPU does not reach, frames past what its MMU names among them, is
+refused `Unsupported`, and the client copies instead.
+
 Memory or a pipeline let go in the context whose domain is current is given back
 by the engine only while the GPU runs nothing — nothing of a job on it, nor any
 a refused reset may have left running: the kernel confirms a carve gone from
@@ -1023,23 +1036,23 @@ unissued at a thread switch.
 
 ## The GPU model
 
-`gpu_model` (feature `test-support`) stands in for the GPU and the kernel
-behind the `platform::Platform` seam: domains, carves, the switch and the
-reset; the registers the engine drives; the control list executor running a
-frame's lists, read from memory; and the CSD running a compute job's program
-on the QPU model over its workgroups, the interrupts each raises. Its binner
-(`gpu_model::bin`) runs each draw's coordinate stage, writes its primitives
-into the lists of the tiles they may reach, and asks for memory once those
-outgrow what it was given; its renderer (`gpu_model::frame`) runs the vertex
-and fragment stages, covers, interpolates, tests and blends with `lib/raster`
-as the software device does (`gpu_model::draw`), and moves each tile between
-memory and a tile buffer holding it as its target's format is held
-(`gpu_model::tile`), so a picture is the software device's wherever both hold
-it exactly. Its counters are zeroed and their wraps cleared as the hardware's
-are, and a test sets what a register reads as the GPU's own state
-(`Model::set_register`). An engine stepped on a thread of its own, as its
-`Run` steps it, parks on the nudge the backend gives the model
-(`Model::await_nudge`) while the GPU has neither work nor an answer for it.
+`gpu_model` (feature `test-support`) stands in for the GPU and the kernel behind
+the `platform::Platform` seam: domains, carves, the clients' regions mapped into
+them, the switch and the reset; the registers the engine drives; the control
+list executor running a frame's lists, read from memory; and the CSD running a
+compute job's program on the QPU model over its workgroups, the interrupts each
+raises. Its binner (`gpu_model::bin`) runs each draw's coordinate stage, writes
+its primitives into the lists of the tiles they may reach, and asks for memory
+once those outgrow what it was given; its renderer (`gpu_model::frame`) runs the
+vertex and fragment stages, covers, interpolates, tests and blends with
+`lib/raster` as the software device does (`gpu_model::draw`), and moves each
+tile between memory and a tile buffer holding it as its target's format is held
+(`gpu_model::tile`), so a picture is the software device's wherever both hold it
+exactly. Its counters are zeroed and their wraps cleared as the hardware's are,
+and a test sets what a register reads as the GPU's own state
+(`Model::set_register`). An engine stepped on a thread of its own, as its `Run`
+steps it, parks on the nudge the backend gives the model (`Model::await_nudge`)
+while the GPU has neither work nor an answer for it.
 
 It holds the driver to the rules the hardware and the kernel set, recording a
 `Breach` rather than hanging: the caches flushed before a start since memory was
@@ -1054,12 +1067,14 @@ and something written of the tile by its program; no tile stored, tested, read
 or blended against while it holds what a tile before left there, and none left
 past its clamp's range by a blend of its own; no early depth hiding what the
 tests would pass; a compute job configured as the driver configures one; no job
-queued over one its queue has not yet run; no access outside the current
-domain's carves; no store to memory the GPU only reads; no L2T cleared while it
+queued over one its queue has not yet run; no access outside what the current
+domain holds; no store to memory the GPU only reads; no L2T cleared while it
 holds what the TMU wrote and no such memory reached before it is cleaned; no
 register touched while the GPU is held; no domain ended while current or holding
-memory; no carve of the current domain let go while the GPU runs; and no job
-started without a domain current or the clock asked to work. A program the QPU
+memory; none of the current domain's memory let go while the GPU runs; no
+client's bytes settled while work in hand writes them, or while the caches hold
+what the GPU wrote there; and no job started without a domain current or the
+clock asked to work. A program the QPU
 model faults on is a breach too.
 
 Work may be beside other work only where neither writes a line the other
@@ -1078,7 +1093,8 @@ program has run.
 
 Its `Knobs` make it misbehave as a healthy GPU never does: a job that never
 ends, a binner asking for memory it does not take or its lists taking more than
-they need, a machine short of memory, carves, switches and resets refused, a
+they need, a machine short of memory, carves, clients' regions, switches and
+resets refused, a
 cache that never cleans, a clock that will not change and a core
 stating no QPUs; one, `late`, runs a healthy GPU's jobs in their own time, a
 binning's resumption with its pool among them, each reading memory and raising
@@ -1320,9 +1336,13 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   however much one program lets go or queues, another's work begins and what
   another lets go goes meanwhile, and a job waits for no more than its context
   had let go before it was the next; the clock works from a job and rests once
-  the GPU idles, and one that will not change leaves the GPU running. Each runs
-  with no `Breach` recorded, and the model records a carve of the current domain
-  let go while the GPU runs.
+  the GPU idles, and one that will not change leaves the GPU running; a picture
+  is copied, whole and by rows, straight into the region of a client served as
+  another process is and read straight out of it, each side seeing only what the
+  other settled, a region is let go as a carve is, one refused for want of
+  memory has what its context can do without go as a carve refused does, and one
+  the GPU does not reach is handed back. Each runs with no `Breach` recorded,
+  and the model records a carve of the current domain let go while the GPU runs.
 - `tests/fuzz_transfer.rs` runs the model beside the software device, giving
   both the same contexts, memory and work: copies, fills and updates sized
   about where frames are cut, fitting their buffers or drawn within, at and

@@ -297,34 +297,35 @@ bring back a bit the kernel cleared: a repeated interrupt, never a lost one.
 
 ## Domains and ownership
 
-A node is **translated** when its stream names a unit the kernel brought up.
-Its driver instance, admitted with a generation, gets a domain at its first
-carve: an I/O page table holding the node's streams and the firmware windows
-they keep. Every carve maps there, at an IOVA below the grant's addressing
-limit narrowed to the reach the driver states for its device and to the
-input addresses its unit takes; its frames lie below the output limit of
-every unit it crosses. A unit's output limit (`Reach::output_limit`) is the
-nearer of what its family names — for VT-d and AMD-Vi no wider than the
-width its node states, without which neither is taken over (`no_width`) —
-and what its bus carries. Its own tables, queues and records are drawn below
-that limit (`TableMemory`), so a unit naming less memory than the machine has
-is still brought up, and every identity window and interrupt file it is given
-lies below it too. A carve is its pages, drawn as the largest free
-blocks first and mapped end to end in one naturally aligned IOVA block, so
-each block's leaves are as large as its alignment allows and a carve is
-bounded by RAM and the DMA window rather than by the largest buddy block.
-`dma_alloc` and `shm_create_dma` hand the driver that IOVA, never a physical
-address. A `shm_create_dma` region the driver asks for read-only
-(`DmaAccess::Read`) is mapped without write permission, so a device write
-there faults instead of altering what the device runs from; an untranslated
-node, which cannot hold its device to that, refuses the request. The kernel
-console a display hosts (`console_adopt`) is mapped read-only too, since its
-device only scans it out. No IOVA lies where a PCI segment decodes memory: a root complex may
-route a device's request there to a peer before its unit sees it. At boot the
-probe reads each segment's root-bus memory BARs and what its root-bus
-bridges forward (`PciTopology::decoded_windows`), and every domain keeps
-those addresses out, widened to whole pages. The windows are read from the
-segment itself, so no port needs firmware's description of them.
+A node is **translated** when its stream names a unit the kernel brought up. Its
+driver instance, admitted with a generation, gets a domain at its first carve:
+an I/O page table holding the node's streams and the firmware windows they keep.
+Every carve maps there, at an IOVA below the grant's addressing limit narrowed
+to the reach the driver states for its device and to the input addresses its
+unit takes; its frames lie below the output limit of every unit it crosses. A
+unit's output limit (`Reach::output_limit`) is the nearer of what its family
+names — for VT-d and AMD-Vi no wider than the width its node states, without
+which neither is taken over (`no_width`) — and what its bus carries, asked of
+the unit at each map, since one inside its master may state it only once that is
+clocked. Its own tables, queues and records are drawn below that limit
+(`TableMemory`), so a unit naming less memory than the machine has is still
+brought up, and every identity window and interrupt file it is given lies below
+it too. A carve is its pages, drawn as the largest free blocks first and mapped
+end to end in one naturally aligned IOVA block, so each block's leaves are as
+large as its alignment allows and a carve is bounded by RAM and the DMA window
+rather than by the largest buddy block. `dma_alloc` and `shm_create_dma` hand
+the driver that IOVA, never a physical address. A `shm_create_dma` region the
+driver asks for read-only (`DmaAccess::Read`) is mapped without write
+permission, so a device write there faults instead of altering what the device
+runs from; an untranslated node, which cannot hold its device to that, refuses
+the request. The kernel console a display hosts (`console_adopt`) is mapped
+read-only too, since its device only scans it out. No IOVA lies where a PCI
+segment decodes memory: a root complex may route a device's request there to a
+peer before its unit sees it. At boot the probe reads each segment's root-bus
+memory BARs and what its root-bus bridges forward
+(`PciTopology::decoded_windows`), and every domain keeps those addresses out,
+widened to whole pages. The windows are read from the segment itself, so no port
+needs firmware's description of them.
 
 - **One owner per group.** A later generation's first carve ends the earlier
   owner's domain first; a live owner of another node in the group refuses
@@ -334,6 +335,17 @@ segment itself, so no port needs firmware's description of them.
   group (`DmaError::KernelOwned`, `Busy`).
 - **A bus viewport does not stack on a domain**: a translated driver granted a
   translating `Dma` window is refused with `NotSupported`.
+- **A client's own memory is lent through a domain.** `dma_region_map` maps a
+  shared region another process delegated the driver into its domain, so its
+  device works on the client's bytes where they lie and the driver maps none of
+  them ([syscalls](../architecture/syscalls.md)). The frames were drawn before
+  any device was known, so each is held to what the unit names as it is mapped,
+  and one past it refuses the region whole (`DmaError::OutOfReach`). The mapping
+  keeps a reference on the region, given back once the unit confirms the device
+  lost it, so a client that unmaps the region, or ends, frees nothing a device
+  still reaches. What the unit could not confirm, of a client's region or of one
+  the driver carved, is asked again as its device is reset, its context is to
+  end and its driver does. A device no unit translates is lent none.
 - A stream no owner holds keeps only its firmware windows, in a firmware
   domain of its own. Every other access faults.
 
@@ -349,18 +361,17 @@ driver maps too; a register window the kernel maps for a unit overlapping one
 it already made is refused, so each is reached through one kernel mapping.
 
 - **A domain is a flat table**, one 32-bit entry per 4 KiB page of device
-  address, physically contiguous below the unit's 32-bit reach and sized from
-  the domain's aperture (`IommuUnit::create_domain`) under the MMU's address
-  cap: the cap fills a power-of-two table short of a MiB, so a cap read either
-  way reaches no entry past the table. A context's domain reaches every MiB
-  under its cap (`IntegratedUnit::domain_shape`), at least the reach asked.
-  A run aligned to 1 MiB or 64 KiB in
-  both spaces is marked a superpage or a big page, each entry still naming its
-  own page; removing part of one is refused (`Split`). Each domain has a page
-  of its own that an access it does not map is sent to, so no domain reads
-  what another's faults wrote; no domain current is a table mapping nothing,
-  with its own page, scrubbed at every reset while the GPU is held, as a
-  domain's page is before it is freed.
+  address, physically contiguous below the 32 bits every V3D 4.x's MMU names and
+  sized from the domain's aperture (`IommuUnit::create_domain`) under the MMU's
+  address cap: the cap fills a power-of-two table short of a MiB, so a cap read
+  either way reaches no entry past the table. A context's domain reaches every
+  MiB under its cap (`IntegratedUnit::domain_shape`), at least the reach asked.
+  A run aligned to 1 MiB or 64 KiB in both spaces is marked a superpage or a big
+  page, each entry still naming its own page; removing part of one is refused
+  (`Split`). Each domain has a page of its own that an access it does not map is
+  sent to, so no domain reads what another's faults wrote; no domain current is
+  a table mapping nothing, with its own page, scrubbed at every reset while the
+  GPU is held, as a domain's page is before it is freed.
 - **A domain is made current on an idle GPU and confirmed idle again.**
   Making a domain current waits for the GPU's traffic to fall idle — its
   core's GMP counting no access outstanding and its TFU running nothing —
@@ -398,8 +409,11 @@ it already made is refused, so each is reached through one kernel mapping.
 - **The GPU is held in reset only at take-over, in a reset and at its
   owner's end**, its bridges stopped, and no register is touched while it is
   held. A reset (`IntegratedUnit::reset_master`) releases it with its register
-  bridge alone, checks the MMU's widths, sets the MMU up with no domain
-  current, then opens its memory bridge. A GPU whose bridge never answers,
+  bridge alone, reads the MMU's widths, sets the MMU up with no domain
+  current, then opens its memory bridge. An entry holds a 24-bit frame number,
+  so an MMU stating 36 bits is lent client memory anywhere below 64 GiB from
+  then on; one naming less than it once did, or than every V3D 4.x's does, is
+  held, as frames may be mapped past it. A GPU whose bridge never answers,
   its clock stopped, is held and the reset refused.
 - **Its driver's windows are closed while it is held.** A node whose unit is
   inside it is on a DMA path saying so, decided at admission. Its driver
@@ -451,6 +465,11 @@ DMA quarantine, which exists because nothing but a reset can prove an
 untranslated device quiet, holds nothing for a translated node. A removed node
 is forgotten the same way.
 
+An invalidation confirms that nothing translated before it is still on its way,
+a read or a write, so the frames may be another's once it completes. A VT-d unit
+that cannot wait for both (`CAP.DRD`, `CAP.DWD`) is refused, as one without
+queued invalidation is.
+
 A carve's free confirms its own range rather than the domain
 (`IommuUnit::sync_range`): VT-d page-selectively where one address mask covers
 it, AMD-Vi with one span command, an SMMUv3 and a RISC-V IOMMU a page at a
@@ -470,7 +489,7 @@ device's entry alone.
 Frees are batched behind one invalidation. A carve its live owner frees
 from its first domain leaves the tables at once, but keeps its IOVA, and its
 frames wait with the carves freed near it until one invalidation of each
-domain holding them confirms them all gone; only then are they scrubbed and
+domain holding them confirms them all gone; only then are they cleared and
 freed. The batch is confirmed once it holds 64 carves or its first has waited
 10 ms, and holds back at most 1/256 of memory. A carve is given room in the
 batch before it leaves its tables, so its caller never unmaps an IOVA another

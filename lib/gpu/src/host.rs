@@ -11,8 +11,9 @@ use crate::backend::Backend;
 use crate::binding::{LayoutBinding, LayoutTables, PushConstants, SetRequest};
 use crate::command::Recorded;
 use crate::device::{AllocationDesc, BufferDesc, Shared};
+use crate::hardware::ClientRegion;
 use crate::image::{BufferViewDesc, ImageDesc, ImageViewDesc};
-use crate::info::DeviceInfo;
+use crate::info::{DeviceInfo, MemoryProperties};
 use crate::memory::{Charge, MemoryUse};
 use crate::model::{
     AllocationKey, BindSetKey, BindSetLayoutKey, BufferKey, BufferViewKey, ComputePipelineKey,
@@ -87,6 +88,14 @@ pub(crate) trait Host: Send + Sync {
     fn attach(&self, region: Option<u64>, len: usize) -> Result<Option<u32>, Error>;
     /// Let filed attachment `attachment` go.
     fn detach(&self, attachment: u32);
+    /// The shared region `region` names, the caller's own and of `len` bytes,
+    /// as memory of `context` the device reads and writes where it lies.
+    fn map_client(
+        &self,
+        context: ContextKey,
+        region: Option<u64>,
+        len: usize,
+    ) -> Result<AllocationKey, Error>;
     /// Copy `len` bytes between host-visible memory at `offset` into
     /// `allocation` and filed attachment `attachment` at `at`, into the
     /// attachment where `inward`.
@@ -204,6 +213,14 @@ pub(crate) trait Served: Host {
     /// Charge `bytes` of host memory to the context, for as long as the
     /// charge is held.
     fn charge(&self, context: ContextKey, bytes: u64) -> Result<Charge, Error>;
+    /// The region a client granted this process, of `len` bytes, as memory of
+    /// `context`, as [`Host::map_client`] asks for one.
+    fn map_granted(
+        &self,
+        context: ContextKey,
+        region: ClientRegion,
+        len: u64,
+    ) -> Result<AllocationKey, Error>;
     /// The description of the context's image `image`, where it has one.
     fn image_desc(&self, context: ContextKey, image: ImageKey) -> Option<ImageDesc>;
     /// What the heap working memory is drawn from has given.
@@ -290,45 +307,14 @@ impl<B: Backend> Host for Shared<B> {
     }
 
     fn allocate(&self, context: ContextKey, desc: &AllocationDesc) -> Result<AllocationKey, Error> {
-        let (device, charges) = {
-            let mut model = self.model.lock();
-            let device = model.device(context)?;
-            (
-                device,
-                model.charge_allocation(context, desc.size, desc.memory_type)?,
-            )
-        };
-        // Made between two holds of the device's lock, as zeroing it takes as
-        // long as it is large; its charges stand for it meanwhile.
-        #[cfg(test)]
-        crate::fair::held::note_making();
-        let made = self
-            .backend
-            .allocate(
-                &device,
-                (desc.memory_type, desc.size),
-                charges.into(),
-                |bytes| {
-                    self.model
-                        .lock()
-                        .charge_beyond(context, desc.memory_type, bytes)
-                },
-            )
-            .and_then(crate::shared);
-        let memory = match made {
-            Ok(memory) => memory,
-            Err(error) => {
-                self.model.lock().unreserve_allocation(context);
-                return Err(error);
-            }
-        };
-        let filed = self
-            .model
-            .lock()
-            .file_allocation(context, memory, desc.memory_type, desc.size);
-        filed.map_err(|(error, refused)| {
-            drop(refused);
-            error
+        let kind = self.info.memory_type(desc.memory_type)?;
+        // Its clients' own is none of the device's to give.
+        if kind.properties.contains(MemoryProperties::CLIENT) {
+            return Err(Error::NoSuchMemoryType);
+        }
+        let memory = (desc.memory_type, desc.size);
+        self.make_memory(context, memory, |device, charges, beyond| {
+            self.backend.allocate(device, memory, charges, beyond)
         })
     }
 
@@ -359,6 +345,11 @@ impl<B: Backend> Host for Shared<B> {
     }
 
     fn detach(&self, _: u32) {}
+
+    // Only a device its driver serves is granted a client's region.
+    fn map_client(&self, _: ContextKey, _: Option<u64>, _: usize) -> Result<AllocationKey, Error> {
+        Err(Error::Unsupported)
+    }
 
     // This process's device files no attachment, so none can be named.
     fn transfer(
@@ -598,6 +589,19 @@ impl<B: Backend> Served for Shared<B> {
         self.model.lock().host_charge(context, bytes)
     }
 
+    fn map_granted(
+        &self,
+        context: ContextKey,
+        region: ClientRegion,
+        len: u64,
+    ) -> Result<AllocationKey, Error> {
+        let memory_type = self.info.client_memory().ok_or(Error::Unsupported)?;
+        self.make_memory(context, (memory_type, len), |device, charges, beyond| {
+            self.backend
+                .map_client(device, (region, len), charges, beyond)
+        })
+    }
+
     fn image_desc(&self, context: ContextKey, image: ImageKey) -> Option<ImageDesc> {
         let model = self.model.lock();
         model
@@ -627,6 +631,47 @@ impl<B: Backend> Served for Shared<B> {
 }
 
 impl<B: Backend> Shared<B> {
+    /// Memory of `context`, of type `memory_type` and `size` bytes, as `maker`
+    /// makes it: charged first, by what `maker` is handed and what it charges
+    /// for past `size`, then filed.
+    fn make_memory(
+        &self,
+        context: ContextKey,
+        (memory_type, size): (u32, u64),
+        maker: impl FnOnce(
+            &Arc<B::Context>,
+            [Charge; 2],
+            &dyn Fn(u64) -> Result<Charge, Error>,
+        ) -> Result<B::Memory, Error>,
+    ) -> Result<AllocationKey, Error> {
+        let (device, charges) = {
+            let mut model = self.model.lock();
+            let device = model.device(context)?;
+            (device, model.charge_allocation(context, size, memory_type)?)
+        };
+        // Made between two holds of the device's lock, as zeroing it takes as
+        // long as it is large; its charges stand for it meanwhile.
+        #[cfg(test)]
+        crate::fair::held::note_making();
+        let beyond = |bytes| self.model.lock().charge_beyond(context, memory_type, bytes);
+        let made = maker(&device, charges.into(), &beyond).and_then(crate::shared);
+        let memory = match made {
+            Ok(memory) => memory,
+            Err(error) => {
+                self.model.lock().unreserve_allocation(context);
+                return Err(error);
+            }
+        };
+        let filed = self
+            .model
+            .lock()
+            .file_allocation(context, memory, memory_type, size);
+        filed.map_err(|(error, refused)| {
+            drop(refused);
+            error
+        })
+    }
+
     /// The memory the CPU reaches the allocation through, once `len` bytes at
     /// `offset` are proved within it.
     fn host_memory(

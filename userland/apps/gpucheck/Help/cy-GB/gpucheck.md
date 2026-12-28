@@ -20,7 +20,10 @@ a yw'r ddau'n cytuno.
 Mae'r gwaith yn ysgrifennu patrwm hysbys i gof y gall y gorchymyn ei
 ddarllen, yn llenwi'r cof wrth ei ochr, yn copïo'r ddau drwy gof y mae'r
 GPU yn ei gadw iddo'i hun ac yn ôl, ac yna'n gofyn am lenwad heibio i
-ddiwedd byffer, y mae'n rhaid i bob dyfais ei wrthod. Os yw'r GPU yn
+ddiwedd byffer, y mae'n rhaid i bob dyfais ei wrthod.
+Os gall y GPU ysgrifennu'n syth i gof rhaglen ei hun, mae'r gwaith yn
+peri iddo roi lluniau yno ac yn darllen yn ôl yr hyn a gyrhaeddodd.
+Os yw'r GPU yn
 rhedeg rhaglenni, yna mae'r gwaith yn rhedeg pob un o raglenni graffeg y
 system ei hun ar lun hysbys. Os gall y GPU
 ddal pob math o lun y mae'r cam nesaf yn ei ddefnyddio, mae'r gwaith yn

@@ -313,6 +313,44 @@ fn a_unit_this_family_cannot_drive_is_refused() {
     );
 }
 
+/// A unit that cannot wait for the requests it translated before an
+/// invalidation is refused: a removal it confirmed could still have one on its
+/// way, to memory another holds by then. Every invalidation of one that can asks
+/// it to. Regression: such a unit was driven, and its confirmations believed.
+#[test]
+fn a_unit_that_cannot_drain_what_it_translated_is_refused() {
+    let frames = HostFrames::new(0x1_0000_0000);
+    let clock = clock();
+    for undrained in model::CAP_DRAINS {
+        let model = Model::new(&frames, model::cap(2, 0) & !undrained, model::ecap(true));
+        let unit = VtdUnit::new(
+            &model,
+            &frames,
+            None,
+            &clock,
+            ENTRY_ADDRESS_BITS,
+            UNBOUNDED_BUS,
+        );
+        assert_eq!(unit.err(), Some(IommuError::OutOfRange), "{undrained:#x}");
+    }
+    for [low, _] in [format::iotlb_domain(7), format::iotlb_pages(7, 0x1000, 0)] {
+        assert_eq!(low & format::IOTLB_DRAIN, format::IOTLB_DRAIN);
+    }
+    let taken_over = coherent_model(&frames);
+    VtdUnit::new(
+        &taken_over,
+        &frames,
+        None,
+        &clock,
+        ENTRY_ADDRESS_BITS,
+        UNBOUNDED_BUS,
+    )
+    .expect("it drains");
+    let flush = model::IOTLB_OFFSET + regs::IOTLB_REG;
+    let flushed = (&taken_over).read64(flush).unwrap();
+    assert_eq!(flushed & regs::IOTLB_DRAIN, regs::IOTLB_DRAIN);
+}
+
 /// The platform's DMA width bounds what the unit names, as does a bus
 /// carrying less: none of its tables lies past either, however much memory
 /// there is free, nor past what an entry holds however wide the platform.
@@ -938,7 +976,7 @@ fn a_range_sync_names_every_iova_bit_on_a_five_level_unit() {
 #[test]
 fn a_page_selective_descriptor_reaches_the_walk_caches() {
     const HIGH: u64 = 0x01F0_0000_0040_0000;
-    let [low, high] = format::iotlb_pages(7, HIGH, 10, false, false);
+    let [low, high] = format::iotlb_pages(7, HIGH, 10);
     assert_eq!(low & (0b11 << 4), 0b11 << 4, "page-selective granularity");
     assert_eq!((low >> 16) & 0xFFFF, 7);
     assert_eq!(high & !0xFFF, HIGH);

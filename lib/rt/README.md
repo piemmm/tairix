@@ -66,8 +66,9 @@ metadata page (its own `SpanStore` window, distinct from the data arena) and
 continues, rather than capping the workload at a hand-picked `const`. Only
 genuine resource exhaustion — `mem_map` can no longer supply an arena page *or*
 a metadata page — returns a null pointer per the `GlobalAlloc` contract:
-deterministic OOM, never a panic (`AGENTS.md` §4 / §2.9). The kernel zeroes
-pages on map and on free, so the heap does not re-zero on free; a process
+deterministic OOM, never a panic (`AGENTS.md` §4 / §2.9). A page the kernel
+maps reads as zeros and one it takes back is cleared, so the heap does not
+re-zero on free; a process
 reusing its own freed bytes is not a security boundary (`AGENTS.md` §2.16).
 `alloc_zeroed` clears only the part of a block below a mark above which no
 arena byte has been handed out since its page was mapped, so a large zeroed
@@ -82,7 +83,7 @@ region, is refused.
 ### Retained top pages
 
 Unmapping every free page at the arena top on each `free` costs a `mem_unmap`
-plus the next `mem_map` — two page-table walks, two kernel page-zeroing passes
+plus the next `mem_map` — two page-table walks, a kernel page-zeroing pass
 and a TLB shootdown to every other CPU — for pages the heap is about to want
 again. Any allocation high-water that oscillates across a page boundary pays
 it, which is every paint loop with a transient buffer: measured at two
@@ -111,7 +112,7 @@ no cache at all.
 Conflating those two questions is what made this churn: left to the bare
 fraction, moderate pressure retained nothing, so an allocation high-water merely
 oscillating across one page boundary paid an unmap and a map every iteration —
-two page-table walks, two kernel zeroing passes and a TLB shootdown to every
+two page-table walks, a kernel zeroing pass and a TLB shootdown to every
 other CPU, machine-wide, to hand back one page, and worst exactly when the
 machine was busiest.
 

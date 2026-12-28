@@ -1048,7 +1048,12 @@ window while a grab is live (`InputRouter::resizing` names the grabbed
 window): adopting the size the app re-mapped at — necessarily a sample stale —
 would set the window back to wherever the app had got to, and the two would
 fight once per pointer sample. The settled size goes out when the grab ends,
-and the app's `Resize` moves the geometry again from there.
+and the app's `Resize` moves the geometry again from there. An app that takes
+longer than a sample to make a size's frames may show those of one it was told
+before, grab or none: such a `Resize` says it is `interim`, and its frames are
+taken as they are during a grab (`WindowHost::window_reframed`), the window
+keeping its size until those of its own come. A window a GPU draws follows a
+drag so (`tairix_window::swapchain`).
 
 **A resize to the geometry already in force costs nothing.** `resize_window`
 and `resize_window_client` accept it — the drag has to be told its window is

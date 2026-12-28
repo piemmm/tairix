@@ -56,8 +56,8 @@ pub(crate) const CCMD_GLOBAL: u64 = 0b01 << 61;
 
 pub(crate) const IOTLB_IVT: u64 = 1 << 63;
 pub(crate) const IOTLB_GLOBAL: u64 = 0b01 << 60;
-pub(crate) const IOTLB_DRAIN_READS: u64 = 1 << 49;
-pub(crate) const IOTLB_DRAIN_WRITES: u64 = 1 << 48;
+/// Wait for the reads and writes translated before the invalidation.
+pub(crate) const IOTLB_DRAIN: u64 = 0b11 << 48;
 
 pub(crate) const FSTS_PFO: u32 = 1 << 0;
 pub(crate) const FSTS_PPF: u32 = 1 << 1;
@@ -149,11 +149,11 @@ impl Cap {
     pub fn max_address_mask(self) -> u32 {
         field(self.0, 48, 6)
     }
-    pub fn drain_writes(self) -> bool {
-        self.0 & (1 << 54) != 0
-    }
-    pub fn drain_reads(self) -> bool {
-        self.0 & (1 << 55) != 0
+    /// Whether an invalidation can wait for the writes and the reads
+    /// translated before it (`DWD` and `DRD`).
+    pub fn drains(self) -> bool {
+        const BOTH: u64 = 0b11 << 54;
+        self.0 & BOTH == BOTH
     }
 }
 

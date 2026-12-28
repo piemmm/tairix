@@ -55,6 +55,16 @@ struct Bytes {
     contents: Mutex<Vec<u8>>,
     context: u32,
     upkeep: Upkeep,
+    /// Where what pays for it goes as it is let go, on a busy device.
+    letting: Option<Arc<Mutex<Vec<Upkeep>>>>,
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        if let Some(letting) = &self.letting {
+            letting.lock().push(core::mem::take(&mut self.upkeep));
+        }
+    }
 }
 
 impl core::fmt::Debug for Bytes {
@@ -191,6 +201,10 @@ pub(crate) struct Log {
     holds: AtomicU64,
     /// What each allocation takes whole multiples of, where not zero.
     granule: AtomicU64,
+    /// Whether the device is busy with work that may use the memory let go.
+    busy: core::sync::atomic::AtomicBool,
+    /// What pays for the memory let go while it was, which it holds till then.
+    letting: Arc<Mutex<Vec<Upkeep>>>,
     /// What each pipeline the device makes keeps of it.
     kept: AtomicU64,
     /// The limit each context was made for, in turn.
@@ -246,11 +260,13 @@ impl Hardware for Probe {
     fn allocate(&self, context: &Arc<Tag>, _: u32, size: u64) -> Result<(Bytes, u64), Error> {
         let len = usize::try_from(size).map_err(|_| Error::OutOfMemory)?;
         let granule = self.0.granule.load(Ordering::SeqCst).max(1);
+        let busy = self.0.busy.load(Ordering::SeqCst);
         Ok((
             Bytes {
                 contents: Mutex::new(alloc::vec![0; len]),
                 context: context.number,
                 upkeep: Upkeep::default(),
+                letting: busy.then(|| Arc::clone(&self.0.letting)),
             },
             size.next_multiple_of(granule) - size,
         ))
@@ -716,6 +732,42 @@ fn what_a_device_takes_past_an_allocation_is_charged_to_its_limit() {
     assert_eq!(short.memory_used().allocations, 0, "nothing kept");
     let enough = limited(own.total() + kept + GRANULE);
     assert!(enough.allocate(&byte).is_ok(), "the granule paid for");
+}
+
+/// Memory a limit cannot pay the whole of is refused, but a device busy with
+/// work holds it a while yet: its size stays charged until the device lets it
+/// go, so asking over and over holds no more than the limit. Regression: the
+/// refusal gave the charge back at once.
+#[test]
+fn memory_refused_for_what_it_takes_past_its_size_is_charged_till_it_is_let_go() {
+    const GRANULE: u64 = 4096;
+    let clock = Arc::new(Clock::default());
+    let (device, log) = device(&clock);
+    log.granule.store(GRANULE, Ordering::SeqCst);
+    log.busy.store(true, Ordering::SeqCst);
+    let first = context(&device);
+    let own = first.memory_used();
+    let odd = AllocationDesc {
+        size: 4 * GRANULE - 1,
+        memory_type: 0,
+    };
+    let memory = first.allocate(&odd).expect("odd bytes");
+    let kept = first.memory_used().objects - own.objects;
+    drop(memory);
+    log.letting.lock().clear();
+
+    let short = device
+        .create_context(&ContextDesc {
+            memory_limit: Some(own.total() + kept + odd.size),
+        })
+        .expect("a context");
+    for _ in 0..3 {
+        assert_eq!(short.allocate(&odd).err(), Some(Error::OverLimit));
+        assert_eq!(short.memory_used().allocations, odd.size);
+    }
+    assert_eq!(log.letting.lock().len(), 1, "made once");
+    log.letting.lock().clear();
+    assert_eq!(short.memory_used().allocations, 0);
 }
 
 /// The probe's device behind `device`, to look into what it holds.

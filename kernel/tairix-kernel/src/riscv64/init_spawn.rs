@@ -167,7 +167,7 @@ impl InitSpawn for RiscvInitSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc(SPAWN_IMAGE_CLASS).ok(),
+                        move || frames.alloc_user(SPAWN_IMAGE_CLASS).ok(),
                     )
                 }
             },

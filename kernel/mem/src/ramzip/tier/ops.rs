@@ -6,12 +6,11 @@
 
 use super::{
     bump, decompression_floor, eligibility, entry_aad, free_bytes, log_ramzip_failure, open_page,
-    ramzip_handoff, seal_page, slice_within, zero_frame, CompressRefusal, Entry, FaultError,
-    MemoryPressure, OpenFailure, Page, PageCandidate, PageTable, PressureBand, Ramzip,
-    RamzipAuditEvent, RamzipHandoff, RecentFault, SealFailure, VmContext, WarmOutcome,
-    CLUSTER_EVENT_WINDOW, CLUSTER_MAX_PAGES, CLUSTER_RADIUS, ENTRY_METADATA_BYTES,
-    FORBIDDEN_FLAG_BITS, MAX_COMPRESSED_LEN, PAGE_SIZE, RECENT_FAULTS, WARM_BATCH_PAGES,
-    WARM_RADIUS,
+    ramzip_handoff, seal_page, slice_within, CompressRefusal, Entry, FaultError, MemoryPressure,
+    OpenFailure, Page, PageCandidate, PageTable, PressureBand, Ramzip, RamzipAuditEvent,
+    RamzipHandoff, RecentFault, SealFailure, VmContext, WarmOutcome, CLUSTER_EVENT_WINDOW,
+    CLUSTER_MAX_PAGES, CLUSTER_RADIUS, ENTRY_METADATA_BYTES, FORBIDDEN_FLAG_BITS,
+    MAX_COMPRESSED_LEN, PAGE_SIZE, RECENT_FAULTS, WARM_BATCH_PAGES, WARM_RADIUS,
 };
 use crate::frame::MemoryClass;
 use crate::ramzip::LedgerError;
@@ -222,7 +221,7 @@ impl Ramzip {
         // failure keeps the entry (the data is safe in the tier) and
         // surfaces the defect; the frame is deliberately not recycled
         // unscrubbed.
-        if zero_frame(ctx.physmap, frame).is_err() || ctx.frames.free(frame).is_err() {
+        if !ctx.frames.free_cleared(ctx.physmap, frame) {
             return Err(CompressRefusal::FrameRelease);
         }
         bump(&mut self.ledger.counters_mut().accepted);
@@ -642,10 +641,9 @@ impl Ramzip {
         }
 
         if let Err(e) = ctx.space.map(page, frame, flags) {
-            // The frame briefly held restored plaintext: scrub before
-            // returning it. The entry is retained; the data is intact.
-            let _ = zero_frame(ctx.physmap, frame);
-            let _ = ctx.frames.free(frame);
+            // The frame briefly held restored plaintext: one not cleared of it
+            // is kept. The entry is retained; the data is intact.
+            let _ = ctx.frames.free_cleared(ctx.physmap, frame);
             return Err(FaultError::PageTable(e));
         }
 

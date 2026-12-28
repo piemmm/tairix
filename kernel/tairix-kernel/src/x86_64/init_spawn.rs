@@ -218,7 +218,7 @@ impl InitSpawn for X86_64InitSpawn {
                         space,
                         &physmap,
                         &request,
-                        move || frames.alloc(SPAWN_IMAGE_CLASS).ok(),
+                        move || frames.alloc_user(SPAWN_IMAGE_CLASS).ok(),
                     )
                 }
             },

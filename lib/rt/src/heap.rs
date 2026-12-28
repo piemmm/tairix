@@ -70,7 +70,8 @@
 //!
 //! # Why not zero on free
 //!
-//! The kernel zeroes every page on `mem_map` and on `mem_unmap`, so memory entering or leaving the process is already clean and no
+//! A page `mem_map` maps reads as zeros and one `mem_unmap` takes back is
+//! cleared, so memory entering or leaving the process is already clean and no
 //! cross-process secret can leak. Reuse of a process's *own* freed bytes within
 //! its own heap is not a security boundary, so the heap does not re-zero on
 //! free; doing so would be pure overhead on the hot path.
@@ -227,8 +228,8 @@ trait SpanStore {
 /// kernel actually charges.
 ///
 /// Without that, an allocation high-water merely oscillating across one page
-/// boundary pays an unmap and a map per iteration: two page-table walks, two
-/// kernel zeroing passes and a TLB shootdown to *every other CPU* — machine-wide
+/// boundary pays an unmap and a map per iteration: two page-table walks, a
+/// kernel zeroing pass and a TLB shootdown to *every other CPU* — machine-wide
 /// cost, paid hardest exactly when the machine is busiest, to hand back a single
 /// page.
 ///
@@ -1502,7 +1503,7 @@ mod tests {
     ///
     /// The bare per-band fraction reaches zero here, which turns an allocation
     /// high-water oscillating across one page boundary into an unmap and a map
-    /// per iteration — two kernel zeroing passes and a TLB shootdown to every
+    /// per iteration — a kernel zeroing pass and a TLB shootdown to every
     /// other CPU, to hand back one page, precisely when the machine is
     /// busiest. Severe and critical still surrender everything, because that
     /// is the exhaustion reclaim exists for.
@@ -1746,8 +1747,8 @@ mod tests {
     /// A transient buffer allocated and dropped over a stable live set is the
     /// shape of every paint loop, and it is what the desktop's frame-budget
     /// reports caught: with no retention each cycle trades a `mem_unmap` for a
-    /// `mem_map`, so 100 frames cost 200 syscalls — two page-table walks, two
-    /// kernel page-zeroing passes and a TLB shootdown apiece. Retention that
+    /// `mem_map`, so 100 frames cost 200 syscalls — two page-table walks, a
+    /// kernel page-zeroing pass and a TLB shootdown a frame. Retention that
     /// covers the buffer must reduce that to nothing.
     #[test]
     fn a_transient_buffer_costs_no_syscall_once_the_top_page_is_retained() {

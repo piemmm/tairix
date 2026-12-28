@@ -308,7 +308,7 @@ impl MmioWindowMap {
     /// (the shared-region registry) and this only installs page-table
     /// entries for them, so [`Self::unmap_at`] / a space drop releases only
     /// the mapping, never the frames. Like [`Self::map_into`] it writes
-    /// nothing to the frames (the registry zeroed them on allocation).
+    /// nothing to the frames (the registry draws them reading as zeros).
     ///
     /// # Errors
     ///
@@ -427,8 +427,8 @@ impl MmioWindowMap {
         // No zeroing here: the mapper does not own these frames. For a
         // device window they are the device's own registers (writing them
         // on map would clobber live hardware state); for a shared-memory
-        // region the owning registry already zeroed the frames on
-        // allocation. The mapper only installs page-table entries.
+        // region the owning registry drew frames reading as zeros. The mapper
+        // only installs page-table entries.
         Ok(self.region_of(leading_guard_slot, page_offset, phys_base, len))
     }
 
@@ -444,7 +444,7 @@ impl MmioWindowMap {
     /// blocks (the display frame ring), and this maps them **contiguously in
     /// virtual address space** so the process still sees one flat buffer.
     /// Each `(phys_base, pages)` chunk is page-aligned kernel RAM owned by the
-    /// shared-region registry (which zeroed it on allocation and frees it at
+    /// shared-region registry (which drew it reading as zeros and frees it at
     /// the last reference); this installs page-table entries only, so
     /// [`Self::unmap_at`] / a space drop releases the *mapping* without
     /// touching the frames.

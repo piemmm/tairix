@@ -686,6 +686,23 @@ fn a_block_the_unit_cannot_name_is_refused() {
     );
 }
 
+/// A run is held to what the unit says it names as the run is mapped, so a
+/// domain made before a unit came to name more maps there too, and none maps
+/// past it whatever the unit's tables would take.
+#[test]
+fn a_run_is_held_to_what_the_unit_names_as_it_is_mapped() {
+    let frames = HostFrames::new(0x1000_0000);
+    let unit = ModelUnit::new(&frames, Behaviour::Correct);
+    unit.enable().unwrap();
+    unit.name(32);
+    let mut domain = Domain::new(&unit, &[], &[], u64::MAX).unwrap();
+    let mut map = |phys| domain.map(&[FrameRun { phys, order: 0 }], 0, Access::READ_WRITE);
+    assert_eq!(map(1 << 32), Err(IommuError::OutOfRange));
+    unit.name(33);
+    map(1 << 32).expect("it names it now");
+    assert_eq!(map(1 << 33), Err(IommuError::OutOfRange));
+}
+
 #[test]
 fn a_dropped_domain_blocks_its_streams() {
     let frames = HostFrames::new(0x1000_0000);

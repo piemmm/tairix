@@ -1111,6 +1111,11 @@ plan's own text is corrected when it is next touched, or sooner.
 Why each `AGENTS.md` rule was added or changed, newest first; the rule itself
 lives in the charter.
 
+- **2026-12-28 — §25: a page is cleared once between two holders.** The kernel
+  cleared each frame as it was given back and again as it was handed out. Its
+  frame pool now keeps which frames read as zeros, so the rule states what a
+  program may rely on, not when the clearing is done.
+
 - **2026-12-15 — §2.20: a status register's place in `lib/partids`.** The
   kernel's V3D unit confirms a switch or a removal only once the GPU's GMP
   states no access outstanding, and the GPU's driver reads the same register
