@@ -10,11 +10,18 @@ static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
 mod common;
 
 use common::{
-    bar_session, initialise, poll, swi, template, wimp_session, BLOCK, NOT_HERE, NULLS_MASKED,
+    bar_session, dragging, drained_with, initialise, input, poll, swi, template, wimp_session,
+    BLOCK, NOT_HERE, NULLS_MASKED,
 };
 use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::desktop::menu::{MenuAnswer, MenuPath, MenuPlateView, MenuRowMarks};
-use tairix_riscos_kernel::desktop::wimp::reason::{MENU_SELECTION, USER_MESSAGE};
+use tairix_riscos_kernel::desktop::wimp::reason::{
+    CLOSE_WINDOW_REQUEST, MENU_SELECTION, OPEN_WINDOW_REQUEST, REDRAW_WINDOW_REQUEST,
+    SCROLL_REQUEST, USER_DRAG_BOX, USER_MESSAGE,
+};
+use tairix_riscos_kernel::desktop::{Asked, Under};
+use tairix_riscos_kernel::input::buttons::SELECT;
+use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::swi::wimp;
 
 /// Where a test keeps its menus, its selections, the text decoded, a
@@ -185,6 +192,77 @@ fn answer(s: &mut Session, answer: MenuAnswer<'_>) {
     let mut os = s.kernel.os();
     let desktop = os.wimp_desktop().expect("the Wimp");
     (desktop.answer_menu)(&mut os, answer).expect("answered");
+}
+
+/// A mask with a bit set for each event RISC OS 5.30 was probed giving
+/// whatever its mask says, and for nulls and redraws, which it holds back.
+#[test]
+fn a_mask_holds_back_no_request_of_a_window_no_drag_s_end_and_no_choice() {
+    const MASK: u32 = 0x0011_C68C | NULLS_MASKED | 1 << REDRAW_WINDOW_REQUEST;
+    let mut s = probe_176();
+    let window = dragging::window(&mut s, dragging::WINDOW, dragging::TITLED, dragging::CLICK);
+    let place = |over| InputEvent::Over {
+        window,
+        x: 100,
+        y: 150,
+        buttons: over,
+    };
+    input(&mut s, place(0));
+    input(&mut s, place(SELECT));
+    let reasons = |s: &mut Session| -> Vec<u32> {
+        let given = drained_with(s, MASK);
+        given.into_iter().map(|(reason, _)| reason).collect()
+    };
+    let _ = reasons(&mut s);
+    let ask = |s: &mut Session, asked: Asked| {
+        let mut os = s.kernel.os();
+        let desktop = os.wimp_desktop().expect("the Wimp");
+        (desktop.ask)(&mut os, asked).expect("asked");
+    };
+    ask(
+        &mut s,
+        Asked::Open {
+            window,
+            visible: dragging::WINDOW,
+            scroll: [0, 0],
+            behind: NONE,
+            serial: 1,
+        },
+    );
+    ask(&mut s, Asked::Scroll { window, x: 0, y: 1 });
+    ask(&mut s, Asked::Close { window });
+    assert_eq!(
+        reasons(&mut s),
+        [OPEN_WINDOW_REQUEST, SCROLL_REQUEST, CLOSE_WINDOW_REQUEST]
+    );
+    let block = dragging::block(window, dragging::FIXED, dragging::BOX, dragging::PARENT);
+    s.kernel
+        .os()
+        .write_words(BLOCK, &block)
+        .expect("the drag's block");
+    swi(&mut s, wimp::DRAG_BOX, &[0, BLOCK]).expect("begun");
+    let _ = reasons(&mut s);
+    let let_go = InputEvent::Dragged {
+        x: 100,
+        y: 150,
+        over: Under::Window(window),
+        buttons: 0,
+    };
+    input(&mut s, let_go);
+    assert!(reasons(&mut s).contains(&USER_DRAG_BOX));
+    create(&mut s, ROOT);
+    let _ = reasons(&mut s);
+    let serial = serial(&mut s);
+    answer(
+        &mut s,
+        MenuAnswer::Chosen {
+            serial,
+            path: path(&[1]),
+            adjust: false,
+            text: None,
+        },
+    );
+    assert_eq!(reasons(&mut s), [MENU_SELECTION]);
 }
 
 /// `Wimp_CreateMenu` of `root` at 400, 800.
@@ -381,6 +459,43 @@ fn a_warning_rows_child_is_asked_of_its_task_and_given_by_create_sub_menu() {
     );
     let (reason, block) = polled(&mut s).expect("the choice");
     assert_eq!((reason, &block[..3]), (MENU_SELECTION, &[2, 0, NONE][..]));
+}
+
+/// RISC OS 5.30 shows no arrow by a row whose submenu word is nought, as
+/// programs from before RISC OS 3 leave it, and one by any other but -1.
+#[test]
+fn a_row_s_submenu_word_left_at_nought_opens_nothing() {
+    let mut s = bar_session();
+    menu(
+        &mut s,
+        ROOT,
+        b"Root",
+        &[
+            (0, 0, b"Quacking"),
+            (0, NONE, b"None"),
+            (0, SUB, b"Sub"),
+            (0, SUB + 1, b"Window"),
+            (LAST, 0, b"Quit"),
+        ],
+    );
+    menu(&mut s, SUB, b"Sub", &[(LAST, NONE, b"Alpha")]);
+    create(&mut s, ROOT);
+    assert_eq!(polled(&mut s), None);
+    assert_eq!(
+        shown(&mut s).expect("shown").1,
+        [rows(&[
+            ("Quacking", 0),
+            ("None", 0),
+            ("Sub", 8),
+            ("Window", 8),
+            ("Quit", 0),
+        ])]
+    );
+    assert_eq!(
+        decoded(&mut s, &[4, 0, -1]),
+        b"Quit\rched\r\0\0\0\0\0\0",
+        "nor is anything read through it"
+    );
 }
 
 #[test]

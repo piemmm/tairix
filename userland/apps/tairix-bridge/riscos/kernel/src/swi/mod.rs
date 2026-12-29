@@ -169,6 +169,10 @@ pub mod chunk {
     pub const TASK_MANAGER: u32 = 0x4_2680;
     /// The Filter Manager.
     pub const FILTER_MANAGER: u32 = 0x4_2640;
+    /// `DragASprite`.
+    pub const DRAG_A_SPRITE: u32 = 0x4_2400;
+    /// `DragAnObject`.
+    pub const DRAG_AN_OBJECT: u32 = 0x4_9C40;
     /// `FilerSWIs`, whose SWIs hand `Filer_Action` its work.
     pub const FILER_ACTION: u32 = 0x4_0F80;
     /// `BlendTable`.
@@ -455,6 +459,26 @@ pub mod filter {
     pub const REGISTER_POST_RECT_FILTER: u32 = FILTER_MANAGER + 8;
     /// `Filter_RegisterPostIconFilter`.
     pub const REGISTER_POST_ICON_FILTER: u32 = FILTER_MANAGER + 10;
+}
+
+/// `DragASprite`'s SWIs.
+pub mod drag_a_sprite {
+    use super::chunk::DRAG_A_SPRITE;
+
+    /// `DragASprite_Start`.
+    pub const START: u32 = DRAG_A_SPRITE;
+    /// `DragASprite_Stop`.
+    pub const STOP: u32 = DRAG_A_SPRITE + 1;
+}
+
+/// `DragAnObject`'s SWIs.
+pub mod drag_an_object {
+    use super::chunk::DRAG_AN_OBJECT;
+
+    /// `DragAnObject_Start`.
+    pub const START: u32 = DRAG_AN_OBJECT;
+    /// `DragAnObject_Stop`.
+    pub const STOP: u32 = DRAG_AN_OBJECT + 1;
 }
 
 /// The Task Manager's SWIs.

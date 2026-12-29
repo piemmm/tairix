@@ -50,7 +50,8 @@ const STATE_OF_ICON: u32 = 1;
 /// A menu item as its block holds it.
 struct Item {
     flags: u32,
-    /// What it opens: a menu block, a window's handle, or -1 for nothing.
+    /// What it opens: a menu block, a window's handle, or nothing
+    /// ([`names_child`]).
     child: u32,
     icon: Icon,
 }
@@ -63,7 +64,7 @@ impl Item {
     /// Whether its child may be reached: it has one, and it is not shaded
     /// unless its child opens though it is.
     fn opens(&self) -> bool {
-        self.child != u32::MAX && (!self.shaded() || self.flags & item::OPENS_SHADED != 0)
+        names_child(self.child) && (!self.shaded() || self.flags & item::OPENS_SHADED != 0)
     }
 
     /// The bytes of text the user may give it, where it is writable: its
@@ -230,10 +231,16 @@ impl Menus {
     }
 }
 
+/// Whether a submenu word names anything: neither -1 nor the nought older
+/// programs leave there, which RISC OS 5.30 takes for it.
+const fn names_child(word: u32) -> bool {
+    word != u32::MAX && word != 0
+}
+
 /// Whether a submenu word names a menu block: word-aligned, as a window's
-/// handle never is, and not -1.
+/// handle never is.
 const fn is_menu(word: u32) -> bool {
-    word != u32::MAX && word.is_multiple_of(4)
+    names_child(word) && word.is_multiple_of(4)
 }
 
 /// The item whose block is at `at`.

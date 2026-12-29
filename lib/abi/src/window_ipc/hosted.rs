@@ -19,21 +19,42 @@ pub const HOSTED_SLOT_PICTURE_MAX_SIDE: u32 = 256;
 /// The most hosted slots one application presents at once.
 pub const HOSTED_SLOTS_MAX: usize = 64;
 
-/// A hosted slot's picture: the one frame of a region granted for its
-/// declaration alone, which the session copies as it is declared.
+/// A picture a host hands the desktop of its guest's — a hosted slot's, or a
+/// carried drag's — within its use's own bound: the one frame of a region
+/// granted for that alone, which the session copies as it is handed over.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SlotPicture {
+pub struct HostedPicture {
     /// The `shm_grant` handle minted to the session's serving task, naming
     /// the region.
     pub shm_handle: u64,
-    /// Pixels across, within `1..=`[`HOSTED_SLOT_PICTURE_MAX_SIDE`].
+    /// Pixels across, at least one.
     pub width_px: u32,
-    /// Pixels down, within `1..=`[`HOSTED_SLOT_PICTURE_MAX_SIDE`].
+    /// Pixels down, at least one.
     pub height_px: u32,
     /// Bytes between consecutive scanlines; at least one scanline.
     pub stride_bytes: u32,
     /// Pixel encoding, each colour premultiplied by its alpha.
     pub format: DisplayFormat,
+}
+
+impl HostedPicture {
+    /// One `width_px` by `height_px`, its [`DisplayFormat::Bgra8888`]
+    /// scanlines end to end, whose region is yet to be granted: none where a
+    /// scanline's bytes pass what the wire holds.
+    #[must_use]
+    pub const fn packed(width_px: u32, height_px: u32) -> Option<Self> {
+        let Some(stride_bytes) = width_px.checked_mul(DisplayFormat::Bgra8888.bytes_per_pixel())
+        else {
+            return None;
+        };
+        Some(Self {
+            shm_handle: 0,
+            width_px,
+            height_px,
+            stride_bytes,
+            format: DisplayFormat::Bgra8888,
+        })
+    }
 }
 
 /// A guest application's slot on the desktop's icon bar, which its host
@@ -49,8 +70,9 @@ pub struct HostedSlot {
     /// The guest application's name for itself, which its information
     /// panel names as hosted.
     pub label: WindowTitle,
-    /// Its picture.
-    pub picture: SlotPicture,
+    /// Its picture, at most [`HOSTED_SLOT_PICTURE_MAX_SIDE`] pixels each
+    /// way.
+    pub picture: HostedPicture,
     /// Where it stands among its host's hosted slots: lower first.
     pub place: u32,
     /// The host's own number for this declaration, handed back with every
@@ -201,7 +223,7 @@ fn read_hosted_slot(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         slot_id,
         event_endpoint,
         label: decode_title(bytes, LABEL_LEN_OFFSET)?,
-        picture: SlotPicture {
+        picture: HostedPicture {
             shm_handle,
             width_px: layout.width_px,
             height_px: layout.height_px,

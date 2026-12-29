@@ -3077,6 +3077,7 @@ dependencies = [
  "tairix-abi",
  "tairix-fuzzseed",
  "tairix-hash",
+ "tairix-unicode",
  "tairix-util",
 ]
 
@@ -5187,10 +5188,10 @@ version = "0.0.0"
 dependencies = [
  "tairix-abi",
  "tairix-audio",
+ "tairix-crc32",
  "tairix-fuzzseed",
  "tairix-hash",
  "tairix-log",
- "tairix-mix",
  "tairix-obey",
  "tairix-reclaim",
  "tairix-riscos-arm",

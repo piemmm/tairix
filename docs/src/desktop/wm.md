@@ -2240,13 +2240,38 @@ each application it hosts, beside its own (`plans/RISCOS-EMULATOR.md` RO36).
   press on the slot to its host, which says what it means
   (`WindowServer::deliver_slot_press`).
 
+## Carried drags
+
+A drag a hosted desktop's application begins is shown by the desktop, so it
+crosses every window (`plans/RISCOS-EMULATOR.md` RO37.1).
+
+- **`WindowRequest::CarryHostedDrag(HostedDrag)`**, from
+  `WindowClient::carry_hosted_drag`, takes one up from the press still held in
+  the caller's own window it names: its box, which of the box's corners follow
+  the pointer, where the pointer is taken to stay, and what is shown — nothing,
+  the band the desktop marks out its own selections with, or a picture of at
+  most `HOSTED_DRAG_PICTURE_MAX_SIDE` pixels each way, copied out of its region
+  and decoded as a hosted slot's is. It is admitted as `SetHostedSlot` is, a
+  refusal logged as `HOSTED_DRAG_REFUSED` (event 20059), and refused
+  `PermissionDenied` where no press is held in that window. Asked again, it
+  replaces the one carried.
+- **Above every window, and no longer than the press.** What it shows follows
+  the pointer in overlays that take no press (`drag::guest::GuestDrag`). The
+  press let go, or taken by the desktop, ends it, as `DropHostedDrag
+  { window_id }` does.
+- **`WindowEvent::HostedDrag { window_id, at, over, action, modifiers }`** is
+  told in place of the press's `Pointer` while it lasts: where the pointer is
+  though it is past the window's edges, and which of the host's *own* windows
+  or slots is under it. What of another application's is there is never told.
+
 ## Attached windows
 
 A window kept at an offset from another — a pane of a hosted desktop, such as
-a RISC OS window's toolbar — is an **attached window**.
+a RISC OS window's toolbar — or from the desktop itself is an **attached
+window**.
 
 - **Its own request, and only for a hosted desktop.**
-  `WindowRequest::CreateAttached { parent_window_id, shm_handle,
+  `WindowRequest::CreateAttached { window_id, on, shm_handle,
   event_endpoint, frame_count, width_px, height_px, stride_bytes, format,
   offset_x, offset_y, framed }`, reached from `WindowClient::create_attached`
   with a `tairix_window::AttachedSpec`. Before anything is recorded the engine
@@ -2289,6 +2314,13 @@ a RISC OS window's toolbar — is an **attached window**.
   declare scroll bars. It casts no shadow either way: it is part of its
   parent's picture. `SetTitle` and `SetFurniture` are refused
   (`NotSupported`).
+- **On the desktop.** `AttachedOn::Desktop` hangs it from no window: what a
+  foreign desktop's programs draw on the wallpaper itself. It stands behind
+  every window, at its offset from the work area's corner and moving with it,
+  always borderless; it takes the pointer only where its content is opaque, so
+  the desktop beneath is pressed everywhere else, and never the keyboard.
+  `PlaceAttached` moves it as its next frame is presented, so its picture and
+  its place change together.
 
 ## Dialog windows
 

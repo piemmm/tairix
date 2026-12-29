@@ -49,7 +49,7 @@ fn mouse(s: &mut Session) -> (i32, i32, u32) {
 
 fn over(window: u32, at: (i32, i32), buttons: u32) -> Place {
     Place {
-        window: Some(window),
+        under: Under::Window(window),
         at,
         buttons,
     }
@@ -207,7 +207,7 @@ fn the_pointer_leaves_only_the_window_it_is_over() {
     assert_eq!(
         places(&given(&mut s)),
         [Place {
-            window: None,
+            under: Under::Nothing,
             at: (50, 60),
             buttons: 0
         }]

@@ -107,8 +107,33 @@ fn an_application_is_shown_by_its_name_large_and_behind_sm_small() {
     assert_eq!(long.large(), b"!stronghelpp");
     assert_eq!(long.small(), b"sm!stronghel");
     assert_eq!(SpriteNames::of(""), None);
-    assert_eq!(SpriteNames::of("!Ä"), None);
-    assert_eq!(SpriteNames::of("!a b"), None);
+}
+
+/// A name is the one RISC OS spells: a space its hard space, a dot its slash,
+/// and any other character its own byte, cut by the byte. One RISC OS could
+/// not write names no sprite.
+#[test]
+fn an_application_s_sprites_are_called_what_risc_os_spells_it() {
+    let of = |name: &str| {
+        let names = SpriteNames::of(name)?;
+        Some((names.large().to_vec(), names.small().to_vec()))
+    };
+    for (name, large, small) in [
+        ("!Burn 'Out", &b"!burn\xA0'out"[..], &b"sm!burn\xA0'out"[..]),
+        ("!My.App", b"!my/app", b"sm!my/app"),
+        ("!Käse", b"!k\xE4se", b"sm!k\xE4se"),
+        ("!Élan", b"!\xC9lan", b"sm!\xC9lan"),
+        (
+            "!äöüäöüäöüäöü",
+            b"!\xE4\xF6\xFC\xE4\xF6\xFC\xE4\xF6\xFC\xE4\xF6",
+            b"sm!\xE4\xF6\xFC\xE4\xF6\xFC\xE4\xF6\xFC",
+        ),
+    ] {
+        assert_eq!(of(name), Some((large.to_vec(), small.to_vec())), "{name}");
+    }
+    for name in ["!日本", "!R&D", "!a\u{A0}b", "!a\u{7}b"] {
+        assert_eq!(of(name), None, "{name:?}");
+    }
 }
 
 #[test]
@@ -122,6 +147,17 @@ fn icon_sprites_names_a_file_inside_the_application() {
         files("%IconSprites <Obey$Dir>.Res/ources.!Sprites"),
         ["Res.ources/!Sprites"],
         "a slash in a RISC OS name is a dot here"
+    );
+    let spelt = |boot: &[u8]| boot_sprite_files(boot);
+    assert_eq!(
+        spelt(b"IconSprites <Obey$Dir>.Big\xA0Icons.K\xE4se"),
+        ["Big Icons/Käse"],
+        "each name as TAIRiX spells it"
+    );
+    assert_eq!(
+        spelt(b"IconSprites <Obey$Dir>.K\xE4se\nIconSprites <Obey$Dir>.K\xC4SE"),
+        ["Käse"],
+        "alike but for case, as RISC OS folds it"
     );
 }
 
@@ -450,16 +486,14 @@ fn an_application_with_no_sprite_that_serves_has_no_picture_of_its_own() {
     assert!(application_picture(&mut refused, &mut Sprites::default(), APP, SIDE).is_none());
     let mut files = Files::default().with("!Sprites", b"HAS");
     assert!(application_picture(&mut files, &mut Sprites::default(), APP, 0).is_none());
-    let mut named = Files::default().with("!Sprites", b"HAS");
+    let dir = "/Storage/disc/!日本";
+    let mut named = Files {
+        held: vec![(alloc::format!("{dir}/!Sprites"), b"HAS".to_vec(), 3)],
+        ..Files::default()
+    };
     assert!(
-        application_picture(
-            &mut named,
-            &mut Sprites::default(),
-            "/Storage/disc/!Ä",
-            SIDE
-        )
-        .is_none(),
-        "a name no sprite can be called"
+        application_picture(&mut named, &mut Sprites::default(), dir, SIDE).is_none(),
+        "a name RISC OS could not give an application"
     );
 }
 
@@ -485,20 +519,20 @@ fn a_file_the_scan_answers_outside_the_application_is_never_opened() {
     );
 }
 
-/// The application is named for its sprites as RISC OS spells it, a dot in
-/// the name being RISC OS's slash.
+/// The application is named for its sprites as RISC OS spells it: a space in
+/// the name is RISC OS's hard space.
 #[test]
 fn an_application_is_sought_by_the_name_risc_os_gives_it() {
-    let dir = "/Storage/disc/Apps/!My.App";
-    let mut files = Files::default();
-    files
-        .held
-        .push((alloc::format!("{dir}/!Sprites"), b"HAS".to_vec(), 3));
+    let dir = "/Storage/disc/Apps/!Burn 'Out";
+    let mut files = Files {
+        held: vec![(alloc::format!("{dir}/!Sprites"), b"HAS".to_vec(), 3)],
+        ..Files::default()
+    };
     let mut sprites = Sprites::default();
     assert!(application_picture(&mut files, &mut sprites, dir, SIDE).is_some());
     assert_eq!(
         sprites.asked,
-        [(b"!my/app".to_vec(), b"sm!my/app".to_vec())]
+        [(b"!burn\xA0'out".to_vec(), b"sm!burn\xA0'out".to_vec())]
     );
 }
 

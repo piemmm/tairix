@@ -863,15 +863,13 @@ mod program {
             WindowEvent::MenuClosed {
                 open_id, outcome, ..
             } => {
-                service
-                    .panel_mut()
-                    .menu_closed(host, open_id, outcome, authority);
+                let panel = service.panel_mut();
+                panel.menu_closed(host, open_id, outcome, authority);
                 return;
             }
             WindowEvent::MenuChosen { open_id, item, .. } => {
-                service
-                    .panel_mut()
-                    .menu_chosen(host, open_id, item, authority);
+                let panel = service.panel_mut();
+                panel.menu_chosen(host, open_id, item, authority);
                 return;
             }
             // A secondary press on Close asks to leave what the window is
@@ -884,6 +882,7 @@ mod program {
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
             | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::HostedDrag { .. }
             | WindowEvent::MenuChildWanted { .. }
             | WindowEvent::MenuChildLeft { .. }
             // The layer-surface feeds and a tool window's moves address

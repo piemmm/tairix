@@ -110,6 +110,11 @@ without a per-glyph table.
   own ink in x, with the integer left-bearing column, for laying proportional
   text out by per-glyph `Face::advance` (and `Face::line_gap`).
 
+Each takes a `Drawing`: a glyph of the face's, or a `Ligature`'s letters. Many
+faces have no glyph for the ligatures Unicode has characters for ("ﬁ" and six
+more, U+FB00–U+FB06); `Drawing::Letters` sets the letters' outlines side by
+side and draws, measures and hands them over as one glyph's.
+
 Two consumers share this engine, so the rasteriser is written once
 (`AGENTS.md` §2.2):
 

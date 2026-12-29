@@ -1168,6 +1168,16 @@ impl Window {
         self.fill.filter(|_| self.content.is_none())
     }
 
+    /// Whether it is one plain rectangle of one colour: moved or resized, it
+    /// shows the same wherever it still covers.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.solid_colour().is_some()
+            && !self.is_decorated()
+            && !self.is_frosted()
+            && !self.casts_shadow()
+            && self.shape().is_none()
+    }
+
     /// Take the content pixels out of the window, overwritten, and hand
     /// the spent buffer to the caller to drop; a client's frame is let go, its
     /// memory the client's to clear.

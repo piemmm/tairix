@@ -58,8 +58,9 @@ impl Stage {
     }
 }
 
-/// A filter's routine: its address, its R12 and the profile it runs on.
-#[derive(Clone, Copy, Debug)]
+/// A routine a task or a module lends the Wimp, a filter's among them: its
+/// address, its R12 and the profile it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Routine {
     pub(crate) address: u32,
     pub(crate) workspace: u32,
@@ -68,7 +69,7 @@ pub(crate) struct Routine {
 
 impl Routine {
     /// Entered with `regs`, R12 its workspace, in SVC mode with interrupts
-    /// enabled, as every filter is.
+    /// enabled, as every one is.
     pub(crate) fn enter(self, os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         regs.r[12] = self.workspace;
         let target = Target {

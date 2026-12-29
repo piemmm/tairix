@@ -528,6 +528,7 @@ mod program {
             WindowEvent::AlternateCloseRequested { .. }
             | WindowEvent::AppBarEntered { .. }
             | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::HostedDrag { .. }
             | WindowEvent::MenuChildWanted { .. }
             | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }

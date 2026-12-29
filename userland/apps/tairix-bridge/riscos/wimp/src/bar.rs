@@ -13,32 +13,26 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_kernel::desktop::wimp::handle;
 use tairix_riscos_kernel::desktop::wimp::reason::MOUSE_CLICK;
+use tairix_riscos_kernel::desktop::wimp::{handle, BAR_HEIGHT};
 use tairix_riscos_kernel::desktop::{
     held, BarIconView, DesktopScreen, BAR_ICONS_MOST, BAR_LABEL_MOST, BAR_PICTURE_MOST, COORD_MOST,
 };
 use tairix_riscos_kernel::input::buttons::{ADJUST, MENU, SELECT};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
-use tairix_riscos_kernel::swi::os::SPRITE_OP;
-use tairix_riscos_kernel::swi::sprite_op::{BY_POINTER, SWITCH_TO_SPRITE};
-use tairix_riscos_kernel::swi::X;
 
 use crate::icon::{self, flag, Choosing, Chosen, Icon};
 use crate::input::kind;
 use crate::messages::{BAD_ICON, WINDOW_DENIED};
 use crate::rect::Rect;
-use crate::render::{self, Place as Drawn};
-use crate::surface::{self, Surface};
+use crate::render;
 use crate::window::{self, Definition};
 
 /// The room at each end of the bar and between its icons, in OS units.
 const GAP: i32 = 16;
 /// The least room between the bar's two sides, in OS units.
 const SPLIT: i32 = 64;
-/// The bar's outline's height, and its work area's top and bottom, in OS
-/// units.
-const HEIGHT: i32 = 134;
+/// Its work area's top and bottom, in OS units.
 const WORK_TOP: i32 = 108;
 const WORK_BOTTOM: i32 = -24;
 /// What genuine RISC OS 5.30 gives of the bar's window.
@@ -172,7 +166,7 @@ fn width_on(screen: &DesktopScreen) -> i32 {
 fn visible_on(screen: &DesktopScreen) -> Rect {
     let border = held(screen.furniture.border.cast_signed());
     let across = held((screen.width << screen.eig).cast_signed());
-    Rect::new(border, border, across - border, HEIGHT - border)
+    Rect::new(border, border, across - border, BAR_HEIGHT - border)
 }
 
 /// Why the bar took no icon.
@@ -677,19 +671,6 @@ pub(crate) fn clicked(os: &mut Os<'_>, handle: u32, button: u32) -> Result<(), F
     )
 }
 
-/// What a pixel drawn over black and over white is: `&AARRGGBB`, its colour
-/// premultiplied by the coverage the two grounds tell apart.
-fn covered(black: u32, white: u32) -> u32 {
-    let [br, bg, bb, _] = black.to_le_bytes();
-    let [wr, wg, wb, _] = white.to_le_bytes();
-    let through = wr
-        .saturating_sub(br)
-        .max(wg.saturating_sub(bg))
-        .max(wb.saturating_sub(bb));
-    let alpha = u8::MAX - through;
-    u32::from_be_bytes([alpha, br.min(alpha), bg.min(alpha), bb.min(alpha)])
-}
-
 /// The part of `bbox` its picture shows at `eig`: whole pixels, at most
 /// [`BAR_PICTURE_MOST`] each way, about its middle.
 fn framed(bbox: Rect, eig: u32) -> (Rect, [u32; 2]) {
@@ -721,76 +702,13 @@ fn draw(os: &mut Os<'_>, icon: &Icon) -> Result<Shown, Fail> {
             ..Shown::NONE
         });
     }
-    let (surface, _) = surface::fit(os, None, (size[0], size[1]), (0, 0), eig, None)?;
-    let drawn = over_both(os, icon, frame, surface);
-    let released = surface::release(os, surface);
-    let pixels = drawn?;
-    released?;
+    let pixels = crate::picture::of_icon(os, icon, SPRITE_AREA, frame, size)?;
     Ok(Shown {
         size,
         pixels,
         label,
         version: 0,
     })
-}
-
-/// `icon`'s picture in `surface`, `frame` of the screen: drawn over black
-/// and over white, so its coverage is the difference between them.
-fn over_both(
-    os: &mut Os<'_>,
-    icon: &Icon,
-    frame: Rect,
-    surface: Surface,
-) -> Result<Vec<u32>, Fail> {
-    let count = (surface.width * surface.height) as usize;
-    let mut black = Vec::new();
-    let mut white = Vec::new();
-    if black.try_reserve_exact(count).is_err() || white.try_reserve_exact(count).is_err() {
-        return Err(os.no_memory());
-    }
-    // A pixel of the surface is `&00BBGGRR`; the ground an icon is drawn on
-    // is told it as `&BBGGRR00`.
-    for (pixels, ground) in [(&mut black, 0), (&mut white, 0x00FF_FFFF)] {
-        pixels.resize(count, ground);
-        os.write_words(surface.pixels(), pixels)?;
-        drawn_into(os, icon, frame, surface, ground << 8)?;
-        os.read_words(surface.pixels(), pixels)?;
-    }
-    for (pixel, white) in black.iter_mut().zip(&white) {
-        *pixel = covered(*pixel, *white);
-    }
-    Ok(black)
-}
-
-/// `icon` drawn into `surface`, which shows `frame` of the screen from its
-/// bottom left, on a ground of `ground`, output put back where it was after.
-fn drawn_into(
-    os: &mut Os<'_>,
-    icon: &Icon,
-    frame: Rect,
-    surface: Surface,
-    ground: u32,
-) -> Result<(), Fail> {
-    let mut switch = Regs::default();
-    switch.r[..4].copy_from_slice(&[
-        BY_POINTER | SWITCH_TO_SPRITE,
-        surface.base,
-        surface.sprite(),
-        0,
-    ]);
-    os.perform(X | SPRITE_OP, &mut switch)?;
-    let restore = [switch.r[0], switch.r[1], switch.r[2], switch.r[3]];
-    let place = Drawn {
-        area: SPRITE_AREA,
-        offset: (-frame.x0, -frame.y0),
-        work_area: Some(ground),
-    };
-    let drawn = render::plot(os, icon, &place, None, frame.moved(-frame.x0, -frame.y0));
-    let mut back = Regs::default();
-    back.r[..4].copy_from_slice(&restore);
-    let restored = os.perform(X | SPRITE_OP, &mut back);
-    drawn?;
-    restored
 }
 
 /// The window the bar lies behind: the backmost of the desktop's, as it

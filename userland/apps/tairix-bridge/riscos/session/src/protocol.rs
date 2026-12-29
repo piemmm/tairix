@@ -25,6 +25,8 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_kernel::desktop::drag::DragView;
+use tairix_riscos_kernel::desktop::Under;
 use tairix_riscos_kernel::desktop::{
     is_coord, Asked, Caret, Depth, DesktopFont, DesktopScreen, Furniture, NestedView, NESTED_MOST,
     RING_MOST,
@@ -76,9 +78,9 @@ pub const MEMO_MOST: u32 = 1 << 12;
 /// The largest payload a relay or its answer takes: its tag, serial,
 /// context, flag and side, and its bytes.
 const RELAY_PAYLOAD: usize = RELAY_MOST + 1 + 4 + 4 + 1 + 1 + BYTES_PREFIX;
-/// A desktop screen's bytes: its width, height and eigen factor, and its
-/// furniture's four sides.
-const DESKTOP_SCREEN_LEN: usize = 7 * 4;
+/// A desktop screen's bytes: its width, height, icon bar and eigen factor,
+/// and its furniture's four sides.
+const DESKTOP_SCREEN_LEN: usize = 8 * 4;
 /// The largest [`Begin`]: its tag, sizes and real time, its zone's flag,
 /// store and name, its keyboard, desktop font and screen, pressure and
 /// platform, and its caches' key.
@@ -153,10 +155,12 @@ const _: () = assert!(
 mod debug;
 pub use debug::{Answer, Encoded, Line, Said};
 
+mod drag;
 mod menu;
 pub use menu::{MenuAnswered, MenuPath, MenuShown, MenuText, ShownPlate, ShownRow, ShownRows};
 
 const _: () = assert!(1 + 4 + BYTES_PREFIX + menu::MENU_BYTES_MOST < PAYLOAD_MOST);
+const _: () = assert!(1 + drag::DRAG_BYTES_MOST < PAYLOAD_MOST);
 
 /// Why a worker that ended by itself stopped, beside the ends its sandbox
 /// names, carried as its exit status.
@@ -407,23 +411,27 @@ pub enum Command<'a> {
 /// title, its surface's size, and its place in the session's stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WindowShown<'a> {
-    /// Its visible area, in OS units: left, bottom, right and top.
+    /// Its visible area, in OS units: left, bottom, right and top. Of a
+    /// backdrop, where what is drawn on it shows.
     pub visible: [i32; 4],
     /// Its scroll offsets, in OS units.
     pub scroll: [i32; 2],
     /// Its work area's extent, in OS units: left, bottom, right and top.
     pub extent: [i32; 4],
+    /// The least its visible area is made, across and down, in OS units.
+    pub least: [i32; 2],
     /// Its furniture, how it scrolls and whether it is a pane, as a
-    /// new-format window's flags name them: bits 24 to 30, 8, 9 and 5.
+    /// new-format window's flags name them: bits 24 to 30, 8, 9 and 5. Of a
+    /// backdrop, bit 11 alone.
     pub furniture: u32,
     /// Whether it has a border.
     pub bordered: bool,
     /// Its title, at most [`TITLE_MOST`] bytes of RISC OS text.
     pub title: &'a [u8],
-    /// Its surface's pixels across and down, each from one to
-    /// [`SCREEN_MOST`].
+    /// Its pixels across and down, each from one to [`SCREEN_MOST`].
     pub pixels: [u32; 2],
-    /// The window in front of it, -1 for none.
+    /// The window in front of it, -1 for none. A backdrop is behind every
+    /// window and in front of none.
     pub in_front: u32,
     /// The caret drawn in it.
     pub caret: Option<Caret>,
@@ -434,14 +442,15 @@ pub struct WindowShown<'a> {
 }
 
 impl WindowShown<'_> {
-    /// Whether the protocol carries it: its edges, scroll offsets, extent
-    /// and caret within the desktop's coordinate bound, and its visible area
-    /// no wider or taller than nothing the wrong way round.
+    /// Whether the protocol carries it: its edges, scroll offsets, extent,
+    /// least and caret within the desktop's coordinate bound, and its visible
+    /// area no wider or taller than nothing the wrong way round.
     #[must_use]
     pub const fn is_carried(&self) -> bool {
         is_edges(self.visible)
             && are_coords(&self.scroll)
             && are_coords(&self.extent)
+            && are_coords(&self.least)
             && match self.caret {
                 Some(caret) => are_coords(&caret.at),
                 None => true,
@@ -992,8 +1001,9 @@ pub enum Event<'a> {
         /// space.
         name: Option<&'a [u8]>,
     },
-    /// `lines` lines of Wimp window `window`'s surface from line `first`,
-    /// each its pixels as `&RRGGBB` words, in the damage ring at `offset`.
+    /// `lines` lines of Wimp window `window` from line `first`, each its
+    /// pixels as `&RRGGBB` words, or as a backdrop's `&AARRGGBB`, none where
+    /// nothing is drawn, in the damage ring at `offset`.
     WindowDamage {
         /// The window.
         window: u32,
@@ -1032,6 +1042,10 @@ pub enum Event<'a> {
     },
     /// The menu tree told closed.
     MenuGone,
+    /// A drag begun, for the desktop to show: in place of any told before.
+    Drag(DragView<'a>),
+    /// The drag told ended.
+    DragGone,
 }
 
 /// The icon-bar icons shown, left to right along the bar, at most
@@ -1151,6 +1165,8 @@ mod tag {
     pub(super) const TITLED: u8 = 26;
     pub(super) const MENU: u8 = 30;
     pub(super) const MENU_GONE: u8 = 31;
+    pub(super) const DRAG: u8 = 32;
+    pub(super) const DRAG_GONE: u8 = 33;
 
     pub(super) const KEY: u8 = 1;
     pub(super) const TRANSITION: u8 = 2;
@@ -1161,6 +1177,11 @@ mod tag {
     pub(super) const FOCUS: u8 = 7;
     pub(super) const LEFT: u8 = 8;
     pub(super) const BAR_CLICK: u8 = 9;
+    pub(super) const DRAGGED: u8 = 10;
+
+    pub(super) const OVER_NOTHING: u8 = 0;
+    pub(super) const OVER_WINDOW: u8 = 1;
+    pub(super) const OVER_BAR_ICON: u8 = 2;
 
     pub(super) const FILES: u8 = 0;
     pub(super) const FONTS: u8 = 1;
@@ -1287,6 +1308,28 @@ fn put_event<R: Room>(w: &mut Writer<R>, event: InputEvent) {
             w.i32(y);
             w.u32(buttons);
         }
+        InputEvent::Dragged {
+            x,
+            y,
+            over,
+            buttons,
+        } => {
+            w.u8(tag::DRAGGED);
+            w.i32(x);
+            w.i32(y);
+            match over {
+                Under::Nothing => w.u8(tag::OVER_NOTHING),
+                Under::Window(window) => {
+                    w.u8(tag::OVER_WINDOW);
+                    w.u32(window);
+                }
+                Under::BarIcon(icon) => {
+                    w.u8(tag::OVER_BAR_ICON);
+                    w.u32(icon);
+                }
+            }
+            w.u32(buttons);
+        }
         InputEvent::Typed { code } => {
             w.u8(tag::TYPED);
             w.u32(code);
@@ -1330,6 +1373,17 @@ fn event(r: &mut Reader<'_>) -> Result<InputEvent, WireError> {
             y: coord(r)?,
             buttons: buttons(r)?,
         },
+        tag::DRAGGED => InputEvent::Dragged {
+            x: coord(r)?,
+            y: coord(r)?,
+            over: match r.u8()? {
+                tag::OVER_NOTHING => Under::Nothing,
+                tag::OVER_WINDOW => Under::Window(r.u32()?),
+                tag::OVER_BAR_ICON => Under::BarIcon(r.u32()?),
+                _ => return Err(WireError::Malformed),
+            },
+            buttons: buttons(r)?,
+        },
         tag::TYPED => {
             let code = r.u32()?;
             if code > TYPED_MOST {
@@ -1362,20 +1416,28 @@ fn bar_icon_shown<'a>(r: &mut Reader<'a>) -> Result<BarIconShown<'a>, WireError>
     if !pictured && size != [0, 0] {
         return Err(WireError::Malformed);
     }
-    let pixels = r.take((size[0] * size[1] * 4) as usize)?;
-    let premultiplied = pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|&[blue, green, red, alpha]| blue <= alpha && green <= alpha && red <= alpha);
-    if !premultiplied {
-        return Err(WireError::Malformed);
-    }
+    let pixels = premultiplied(r, size)?;
     Ok(BarIconShown {
         label,
         size,
         pixels,
     })
+}
+
+/// A picture's pixels, `size` across and down, `&AARRGGBB` words: every one's
+/// colour within its alpha.
+fn premultiplied<'a>(r: &mut Reader<'a>, size: [u32; 2]) -> Result<&'a [u8], WireError> {
+    let pixels = r.take((size[0] * size[1] * 4) as usize)?;
+    let held = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&[blue, green, red, alpha]| blue <= alpha && green <= alpha && red <= alpha);
+    if held {
+        Ok(pixels)
+    } else {
+        Err(WireError::Malformed)
+    }
 }
 
 /// The icons along the bar: at most [`BAR_ICONS_MOST`] of them.
@@ -1459,6 +1521,7 @@ fn font(r: &mut Reader<'_>) -> Result<DesktopFont, WireError> {
 fn put_desktop_screen<R: Room>(w: &mut Writer<R>, screen: DesktopScreen) {
     w.u32(screen.width);
     w.u32(screen.height);
+    w.u32(screen.bar);
     w.u32(screen.eig);
     let furniture = screen.furniture;
     for word in [
@@ -1472,13 +1535,15 @@ fn put_desktop_screen<R: Room>(w: &mut Writer<R>, screen: DesktopScreen) {
 }
 
 /// A desktop screen: its pixels across and down, each from one to
-/// [`SCREEN_MOST`], its eigen factor and its windows' furniture.
+/// [`SCREEN_MOST`], those of them down its icon bar takes, fewer than all, its
+/// eigen factor and its windows' furniture.
 fn desktop_screen(r: &mut Reader<'_>) -> Result<DesktopScreen, WireError> {
-    let (width, height, eig) = (r.u32()?, r.u32()?, r.u32()?);
+    let (width, height, bar, eig) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
     let sides = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
     let shown = |pixels: u32| (1..=SCREEN_MOST).contains(&pixels);
     if !shown(width)
         || !shown(height)
+        || bar >= height
         || eig > DesktopScreen::EIG_MOST
         || sides.iter().any(|&side| side > Furniture::MOST)
     {
@@ -1488,6 +1553,7 @@ fn desktop_screen(r: &mut Reader<'_>) -> Result<DesktopScreen, WireError> {
     Ok(DesktopScreen {
         width,
         height,
+        bar,
         eig,
         furniture: Furniture {
             title,
@@ -1797,6 +1863,7 @@ fn put_window_shown<R: Room>(w: &mut Writer<R>, shown: &WindowShown<'_>) {
         .into_iter()
         .chain(shown.scroll)
         .chain(shown.extent)
+        .chain(shown.least)
     {
         w.i32(word);
     }
@@ -1820,6 +1887,7 @@ fn put_window_shown<R: Room>(w: &mut Writer<R>, shown: &WindowShown<'_>) {
 
 fn window_shown<'a>(r: &mut Reader<'a>) -> Result<WindowShown<'a>, WireError> {
     let (visible, scroll, extent) = (edges(r)?, coords(r)?, coords(r)?);
+    let least = coords(r)?;
     let furniture = r.u32()?;
     let bordered = flag(r)?;
     let title = r.bytes(TITLE_MOST)?;
@@ -1834,6 +1902,7 @@ fn window_shown<'a>(r: &mut Reader<'a>) -> Result<WindowShown<'a>, WireError> {
         visible,
         scroll,
         extent,
+        least,
         furniture,
         bordered,
         title,
@@ -2110,24 +2179,12 @@ impl Event<'_> {
                 w.u32(context);
                 w.u32(applied);
             }
-            Self::Launched { serial, context } => {
-                w.u8(tag::LAUNCHED);
-                w.u32(serial);
-                w.u32(context);
-            }
-            Self::Started { context, line } => {
-                w.u8(tag::STARTED);
-                w.u32(context);
-                w.bytes(line);
-            }
-            Self::Refused { serial, error } => {
-                w.u8(tag::REFUSED);
-                w.u32(serial);
-                put_flag(w, error.is_some());
-                if let Some(error) = error {
-                    put_error(w, &error);
-                }
-            }
+            Self::Launched { .. }
+            | Self::Started { .. }
+            | Self::Refused { .. }
+            | Self::BootFailed { .. }
+            | Self::BootOmitted { .. }
+            | Self::Ended { .. } => self.encode_launch(w),
             Self::Screen { .. }
             | Self::Damage { .. }
             | Self::Cursor { .. }
@@ -2165,6 +2222,51 @@ impl Event<'_> {
                 put_side(w, side);
                 w.bytes(request);
             }
+            Self::Sound { frames } => {
+                w.u8(tag::SOUND);
+                w.bytes(frames);
+            }
+            Self::Silent => w.u8(tag::SILENT),
+            Self::Debug(ref said) => {
+                w.u8(tag::DEBUG_SAID);
+                debug::put_said(w, said);
+            }
+            Self::Window { .. }
+            | Self::WindowGone { .. }
+            | Self::WindowDamage { .. }
+            | Self::Task { .. }
+            | Self::BarIcon { .. }
+            | Self::BarIconGone { .. }
+            | Self::BarOrder(_)
+            | Self::Menu { .. }
+            | Self::MenuGone
+            | Self::Drag(_)
+            | Self::DragGone => self.encode_desktop(w),
+        }
+    }
+
+    /// A launch's event appended to `w`: its context, what it started, why
+    /// it did not, or how what it ran ended.
+    fn encode_launch<R: Room>(&self, w: &mut Writer<R>) {
+        match *self {
+            Self::Launched { serial, context } => {
+                w.u8(tag::LAUNCHED);
+                w.u32(serial);
+                w.u32(context);
+            }
+            Self::Started { context, line } => {
+                w.u8(tag::STARTED);
+                w.u32(context);
+                w.bytes(line);
+            }
+            Self::Refused { serial, error } => {
+                w.u8(tag::REFUSED);
+                w.u32(serial);
+                put_flag(w, error.is_some());
+                if let Some(error) = error {
+                    put_error(w, &error);
+                }
+            }
             Self::BootFailed {
                 context,
                 line,
@@ -2185,29 +2287,12 @@ impl Event<'_> {
                 w.u32(context);
                 put_ending(w, &ending);
             }
-            Self::Sound { frames } => {
-                w.u8(tag::SOUND);
-                w.bytes(frames);
-            }
-            Self::Silent => w.u8(tag::SILENT),
-            Self::Debug(ref said) => {
-                w.u8(tag::DEBUG_SAID);
-                debug::put_said(w, said);
-            }
-            Self::Window { .. }
-            | Self::WindowGone { .. }
-            | Self::WindowDamage { .. }
-            | Self::Task { .. }
-            | Self::BarIcon { .. }
-            | Self::BarIconGone { .. }
-            | Self::BarOrder(_)
-            | Self::Menu { .. }
-            | Self::MenuGone => self.encode_desktop(w),
+            _ => {}
         }
     }
 
     /// The desktop's event appended to `w`: a Wimp window shown, gone or
-    /// drawn on, the icon bar, the menu, or a context's task.
+    /// drawn on, the icon bar, the menu, a drag, or a context's task.
     fn encode_desktop<R: Room>(&self, w: &mut Writer<R>) {
         match *self {
             Self::Window {
@@ -2271,6 +2356,11 @@ impl Event<'_> {
                 w.bytes(shown.bytes());
             }
             Self::MenuGone => w.u8(tag::MENU_GONE),
+            Self::Drag(ref shown) => {
+                w.u8(tag::DRAG);
+                drag::put(w, shown);
+            }
+            Self::DragGone => w.u8(tag::DRAG_GONE),
             _ => {}
         }
     }
@@ -2437,6 +2527,8 @@ impl<'a> Event<'a> {
                     shown: MenuShown::of(r.bytes(menu::MENU_BYTES_MOST)?)?,
                 },
                 tag::MENU_GONE => Self::MenuGone,
+                tag::DRAG => Self::Drag(drag::drag(r)?),
+                tag::DRAG_GONE => Self::DragGone,
                 _ => return Err(WireError::Malformed),
             })
         })

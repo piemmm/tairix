@@ -15,7 +15,7 @@ use core::cell::RefCell;
 use tairix_abi::Errno;
 use tairix_log::DiscardSink as NullSink;
 use tairix_machines::input::{QUEUE_MOST, RELEASES_KEPT};
-use tairix_riscos_kernel::desktop::Depth;
+use tairix_riscos_kernel::desktop::{Depth, Under};
 use tairix_riscos_kernel::memory::Bits;
 use tairix_sandbox::loopback::HeapShare;
 use tairix_sandbox::proto::FRAME_HEADER_LEN;
@@ -639,6 +639,34 @@ fn a_pointer_leaving_with_a_button_held_is_taken_however_full_the_queue() {
     let left = Waiting(InputEvent::Left { window: 9 });
     assert!(held.hold(left), "the button let go");
     assert!(!held.hold(left), "with none held, as a press");
+}
+
+/// A drag's motion over one thing runs together, over another does not, and
+/// its release is taken however full the queue.
+#[test]
+fn a_drag_s_motion_runs_together_and_its_release_is_never_dropped() {
+    let mut held = Held::new().expect("room");
+    let at = |x, over, buttons| {
+        Waiting(InputEvent::Dragged {
+            x,
+            y: 0,
+            over,
+            buttons,
+        })
+    };
+    let (window, icon) = (Under::Window(9), Under::BarIcon(9));
+    for (x, over) in [(1, window), (2, window), (3, icon), (4, icon), (5, window)] {
+        assert!(held.hold(at(x, over, 4)));
+    }
+    for run in [at(2, window, 4), at(4, icon, 4), at(5, window, 4)] {
+        let Waiting(event) = held.queue.pop_front().expect("a run's last");
+        assert_eq!(event, run.0);
+    }
+    for _ in 0..QUEUE_MOST - RELEASES_KEPT {
+        assert!(held.hold(Waiting(InputEvent::Key(1))));
+    }
+    assert!(!held.hold(at(6, window, 4)), "no place for more motion");
+    assert!(held.hold(at(6, window, 0)), "the button let go");
 }
 
 /// A tree of one plate, as the worker tells it.

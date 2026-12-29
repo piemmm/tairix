@@ -12,11 +12,11 @@
 
 use alloc::vec::Vec;
 use tairix_controls::scroll::{ScrollOrientation, ScrollView};
-use tairix_controls::{blend_area, fill_area, TileParts};
+use tairix_controls::TileParts;
 
 use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_hash::FastHash;
-use tairix_raster::Surface;
+use tairix_raster::{Color, Surface};
 use tairix_theme::Theme;
 
 use crate::browser::Browser;
@@ -287,20 +287,32 @@ pub fn report_band(before: Option<Rect>, after: Option<Rect>, scale: Scale, dama
     }
 }
 
-/// Paint the band: the theme's selection tint across it, outlined in the
-/// accent.
-pub fn draw(surface: &mut Surface, band: Rect, scale: Scale, theme: &Theme) {
+/// How many parts a band is drawn in.
+pub const PARTS: usize = 5;
+
+/// What a band is drawn as, each part over those before it: the theme's
+/// selection tint across it, then its outline's four sides in the accent.
+#[must_use]
+pub fn parts(band: Rect, scale: Scale, theme: &Theme) -> [(Rect, Color); PARTS] {
     let palette = theme.palette();
-    blend_area(surface, band, palette.selection_fill);
+    let (tint, accent) = (palette.selection_fill.into(), palette.accent.into());
     let edge = outline(scale);
     let mut inner = band;
-    for side in [
-        inner.take_top(edge),
-        inner.take_bottom(edge),
-        inner.take_left(edge),
-        inner.take_right(edge),
-    ] {
-        fill_area(surface, side, palette.accent.into());
+    [
+        (band, tint),
+        (inner.take_top(edge), accent),
+        (inner.take_bottom(edge), accent),
+        (inner.take_left(edge), accent),
+        (inner.take_right(edge), accent),
+    ]
+}
+
+/// Paint the band, as [`parts`] says it is drawn.
+pub fn draw(surface: &mut Surface, band: Rect, scale: Scale, theme: &Theme) {
+    for (part, colour) in parts(band, scale, theme) {
+        if let Some((x, y)) = part.surface_origin() {
+            surface.fill_round_rect(x, y, part.width, part.height, 0, colour);
+        }
     }
 }
 

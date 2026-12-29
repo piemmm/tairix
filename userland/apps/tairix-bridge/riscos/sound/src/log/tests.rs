@@ -42,6 +42,24 @@ fn sound_log_answers_as_recorded_at_full_volume() {
     }
 }
 
+/// Every magnitude is told as the quietest code to reach it, a chord's last
+/// giving way to the next chord's first.
+#[test]
+fn a_magnitude_s_code_is_the_quietest_that_reaches_it() {
+    for magnitude_asked in 0..LIN_TO_LOG_ENTRIES / 2 {
+        let code = code_reaching(magnitude_asked);
+        let quieter = code.checked_sub(2).map(magnitude);
+        assert!(
+            magnitude(code) >= magnitude_asked || code == LOUDEST,
+            "{magnitude_asked} as {code:#X}"
+        );
+        assert!(
+            quieter.is_none_or(|quieter| quieter < magnitude_asked),
+            "{magnitude_asked} as {code:#X}"
+        );
+    }
+}
+
 #[test]
 fn a_lower_volume_keeps_a_negative_values_sign_in_the_linear_table() {
     for (word, answer) in [

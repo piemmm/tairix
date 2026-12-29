@@ -15,6 +15,7 @@ use tairix_sandbox::WorkerEnd;
 mod debug;
 
 use tairix_inline::ArrayVec;
+use tairix_riscos_kernel::desktop::drag::DragView;
 use tairix_riscos_kernel::desktop::{BAR_ICONS_MOST, NESTED_MOST, OPEN_MOST};
 use tairix_riscos_kernel::probe::session::{Breakpoint, Request};
 
@@ -130,6 +131,8 @@ pub struct Front {
     bar: OrderedMap<u32, Context>,
     /// The context of the task whose menu tree is told.
     menu: Option<Context>,
+    /// The window of the drag told.
+    drag: Option<u32>,
     /// The desktop's input credit.
     desktop: Credit,
 }
@@ -166,6 +169,7 @@ impl Front {
             nested,
             bar,
             menu: None,
+            drag: None,
             desktop: Credit::new(),
         })
     }
@@ -400,6 +404,17 @@ impl Front {
                 return self.believe_desktop(event);
             }
             Event::Menu { .. } | Event::MenuGone => self.believe_menu(event)?,
+            Event::Drag(DragView { window, .. }) => {
+                if !self.windows.contains_key(&window) {
+                    return Err(Unbelievable("a drag from a window never shown"));
+                }
+                self.drag = Some(window);
+            }
+            Event::DragGone => {
+                self.drag
+                    .take()
+                    .ok_or(Unbelievable("a drag gone that was never told"))?;
+            }
             Event::Sound { .. } => {
                 if !self.speaker {
                     return Err(Unbelievable("sound before any speaker was told"));
@@ -504,6 +519,9 @@ impl Front {
                     .map_err(|_| Unbelievable("a window with no room to note it"))?;
             }
             Event::WindowGone { window } => {
+                if self.drag == Some(window) {
+                    return Err(Unbelievable("a window gone before the drag from it"));
+                }
                 self.forget_nested(window);
                 self.windows
                     .remove(&window)

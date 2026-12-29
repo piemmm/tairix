@@ -3350,13 +3350,15 @@ as RISC OS lays them, and what they answer is held to recordings of RISC OS
   interrupts, and the fill catches up on what fell due meanwhile.
 - **SoundChannels.** The linear-to-log and log-scale tables at every volume,
   each channel's control block, the amplitudes, gates and smooth changes
-  `Sound_Control` reads, pitches through `Sound_Pitch` under the tuning — set
-  for each rate while tuning is automatic — and durations through the
-  multiplier that keeps them to five centiseconds a unit. The channel handler
-  calls a voice's gate off, gate on, update or fill as the flags ask, a gate
-  off and the gate on after it in consecutive buffers, and flushes a channel
-  whose voice has finished. Voices are installed, removed, attached and named
-  in 32 slots, and `*Voices` lists them.
+  `Sound_Control` reads — a call whose amplitude is none of them changes
+  nothing — pitches through `Sound_Pitch` under the tuning, set for each rate
+  while tuning is automatic, and durations through the multiplier that keeps
+  them to five centiseconds a unit. The channel handler calls a voice's gate
+  off, gate on, update or fill as the flags ask, a gate off and what follows
+  it in consecutive buffers, and flushes a channel whose voice has finished.
+  Voices are installed, removed, attached and named in 32 slots, and `*Voices`
+  lists them; attaching one stops whatever its channel was sounding or about
+  to.
 - **SoundScheduler.** The queue holds 444 units: an event takes one and each
   time events share two more; `Sound_QFree` counts 111 less the events queued.
   A time of −1 joins the last event's time, −2 the end of the queue; with the
@@ -3382,20 +3384,24 @@ as RISC OS lays them, and what they answer is held to recordings of RISC OS
   moving the same amount a centisecond at a scale of its own, the decay's a
   sixteenth of the attack's, the sustain's a sixteenth of the decay's and the
   release's the attack's.
-  StringLib's four strings are delay lines a period long, plucked with noise
-  as bright as the string; Percussion's four drums are noise struck at the
-  recorded level and falling at the recorded rate. A SoundChannels started
-  again has lost every voice until each voice module is started again, as
-  RISC OS 5.30's has.
+  StringLib's four strings and Percussion's four drums are one engine: a
+  period of 128 steps read by a phase and smoothed whole on a clock, each step
+  mixed with its neighbours, a drum's also turned over at random. Every note
+  starts from the same steps, at the level its amplitude gives, so the samples
+  are RISC OS's own, held to its recordings at eight sample rates and
+  seventeen amplitudes. A note is counted in centiseconds and stops dead in the
+  middle of a buffer as they run out. A SoundChannels started again has lost
+  every voice until each voice module is started again, as RISC OS 5.30's has.
 
 Known differences from RISC OS 5.30, each deliberate:
 
 - how WaveSynth's level moves within a buffer is our own, so its samples
   differ from RISC OS's though its table, its envelope's stages and their
   rates are RISC OS's;
-- StringLib's and Percussion's noise is our own: RISC OS draws theirs from a
-  generator that runs on between notes, so no note of theirs can be
-  reproduced, and ours keep only their pitch, envelope and duration;
+- a note of StringLib's or Percussion's takes up the phase its module's last
+  on that channel left, where RISC OS's takes up whatever the block its heap
+  gave the voice holds, so a note after another module's starts at another
+  point of its cycle;
 - a SharedSound handler at a rate of its own is carried to the driver's
   through a band-limited filter rather than by repeating and skipping frames,
   which delays its first frames by the filter's reach;
@@ -3434,10 +3440,12 @@ probed doing with one task and with two.
   tasks: a program waiting to become a task; a poll word of high priority;
   the queue's first entry; a poll word; a null event, no sooner than
   `Wimp_PollIdle`'s time. Poll words and null events go to the tasks in turn,
-  from the one after the last given the processor. A poll word in
-  application space is refused. A task that did less than 20,000 units of
-  work since its last poll is given its next null event no sooner than the
-  screen's next frame, so an idle task polls once a frame. A program that is
+  from the one after the last given the processor. A poll word is looked at
+  for a task of Wimp version 3.00 or later alone, where R3 is not nought, and
+  one in application space is refused. No mask keeps back a window's open or
+  close, a drag's end, a menu's choice or a scroll. A task that did less than
+  20,000 units of work since its last poll is given its next null event no
+  sooner than the screen's next frame, so an idle task polls once a frame. A program that is
   no task ends where it polls, as RISC OS 5 ends it.
 - **Messages.** `Wimp_SendMessage` sends a message, recorded message,
   acknowledgement or event to a task, every task or, for -1, none, its
@@ -3667,8 +3675,11 @@ probed doing with one task and with two.
   nearest it on one of 256, and on a deep one the GCOL of the colour it starts
   as. `Wimp_SetColourMapping` leaves the screen's palette as it is, so on a
   desktop of sixteen colours a Wimp colour is then drawn in the nearest there.
-- **The desktop's screen.** A task's screen is the TAIRiX work area, which each
-  program sees in sixteen colours, in 256 or at 32 bits a pixel.
+- **The desktop's screen.** A task's screen is the TAIRiX work area with the
+  room RISC OS's icon bar takes, 134 OS units, below it: a program that keeps
+  its windows, or what it draws, above the bar has the whole work area, and
+  what is put in the bar's room lies under the desktop's own. Each program
+  sees it in sixteen colours, in 256 or at 32 bits a pixel.
   - What the user chose for the application under *Colours* ▸ decides which;
     else the first file its context runs, as it starts. One dated before
     15 April 1994, when RISC OS 3.5 came out, sees sixteen colours, and any
@@ -3699,10 +3710,16 @@ probed doing with one task and with two.
   left to that; every window is drawn again; and each task's context is given
   the new screen at its own next poll.
 - **Where a window may go.** As RISC OS 5.30 was probed: a window opening is
-  put wholly on the screen, its furniture included; an open one goes off it by
-  the edges `*Configure WimpFlags` frees, bit 5 the right and the bottom and
-  bit 6 the left and the top, both set as it starts; one of flag bit 13 stays
-  on it; and one of bit 6 goes anywhere.
+  put wholly on the screen above the icon bar's room, its furniture included;
+  an open one goes off it by the edges `*Configure WimpFlags` frees, bit 5 the
+  right and the bottom and bit 6 the left and the top, both set as it starts;
+  one of flag bit 13 stays on it; and one of bit 6 goes anywhere.
+- **How large it may be.** No wider or taller than its work area; no smaller
+  than the least its definition names or, where it names none, than its title
+  and buttons, or its scroll bars' own least, need — four OS units where it has
+  none of them; and no larger than fits the screen, or its parent's work area,
+  with its furniture, unless it may leave its bounds. `Wimp_SetExtent` leaves
+  an open window as it stands until it is next opened.
 - **A window's state flags.** Bit 20, the input focus, is set on the
   caret's window, drawn or not, and on each window it is nested in. Bit 21
   is set on a window as it is made, and on an open one as a mode change has
@@ -3735,8 +3752,10 @@ probed doing with one task and with two.
 - **Furniture.** A window's close icon is its TAIRiX window's Close, its
   title bar its title band (`frame::furniture`): a window without a close
   icon has no Close in its band, and one without a title bar has a frame of
-  its rim alone. Minimising is the desktop's, so a RISC OS
-  window can always be minimised.
+  its rim alone. A title foreground of 255 gives a window neither, whatever its
+  flags ask, its outline its visible area; and `Wimp_GetWindowInfo` gives a
+  window made with the flags of RISC OS 2 the later bits they stand for.
+  Minimising is the desktop's, so a RISC OS window can always be minimised.
 - **Scroll bars.** A window's vertical and horizontal bars are the window
   manager's, beside its visible area, their content its work area and their
   offsets its scroll offsets (`frame::Scrolling`). A scroll the user asks
@@ -3747,7 +3766,11 @@ probed doing with one task and with two.
   within its work area. Bit 9's bars step once a press. A waiting scroll is
   replaced by a newer one, as RISC OS asks a held bar's next step only once
   its task polls again.
-- **Stacking.** A session's windows keep one order on both sides
+- **Stacking.** `Wimp_OpenWindow` puts a window in front for −1, exactly
+  behind the window it names, or at the back for −2: in front of the frontmost
+  other backdrop (flag bit 11), whichever kind it is itself, so backdrops stay
+  behind; −3 is behind those too. The windows nested in one are ordered so
+  among themselves. A session's windows keep one order on both sides
   (`stacking::follow`). Where the user or the window manager puts a window,
   its task is asked to open it behind the session's window the desktop now
   has in front of it, or frontmost; the windows it moved past are asked
@@ -3775,6 +3798,16 @@ probed doing with one task and with two.
   with its parent in the stack, so a window's place is followed from the
   window in front of it that is no pane. A pane with a title bar is a window
   of its own, dragged by it.
+- **Drawing on the desktop.** A program from before RISC OS 3 that draws on
+  the desktop itself opens a backdrop with no furniture over all of the screen
+  above the icon bar. Such a window, while nothing is nested in it, is shown as
+  what its task draws on it that is not its ground, and what ground that
+  encloses (`backdrop`), so the wallpaper shows round it: a TAIRiX window
+  attached to the desktop, behind every other, in front of which every window
+  of the session stands. The pointer over anything drawn is its task's, over
+  the rest the desktop's. It is little larger than what is drawn, moves as that
+  moves, and is a window like any other again once it is opened smaller or has
+  one nested in it.
 - **Redraw.** Each open window's work area is held in a surface, a dynamic
   area of its own reserving no more than it holds, so the address space areas
   are placed in holds every window the desktop shows; one a window outgrows is
@@ -3899,9 +3932,33 @@ probed doing with one task and with two.
   drag. A radio icon's click selects it, Adjust's toggles it, and the rest
   of its exclusive selection group are deselected unless its flags keep
   them; a menu icon is selected while the pointer is over it; an
-  auto-repeat icon is reported again while held. `Pointer_Entering_Window`
+  auto-repeat icon is reported again while held. A press and a drag are
+  reported where the button went down, a release where it came up and a repeat
+  where the pointer is. A work area of type 14 reports clicks and drags, the
+  input focus taken first — the caret put in the window, where it is not seen —
+  and one of type 15 double clicks, clicks and drags. `Pointer_Entering_Window`
   and `Pointer_Leaving_Window` tell a window's task as the pointer comes
   and goes.
+- **Drags.** `Wimp_DragBox`, as RISC OS 5.30 was probed giving it: a window,
+  its size or what shows in it, its task asked to open it so as it goes; a box
+  moved or pulled out, or a point; or one its task's own routines draw. The
+  pointer is held where the box stays in its parent, and the box's last place
+  is told in `User_Drag_Box` as the button comes up; one cancelled, or whose
+  place another takes, tells its task nothing. The window under the pointer is
+  told it left once a poll has seen the drag, or, of a drag of a window, as
+  that ends, and the one it ends over that it came. With R2 "TASK", R3's bits
+  keep the corner a box is pulled out from to its window's work area and show
+  the box within its window alone.
+  - *`DragASprite` and `DragAnObject`* show a picture for the box: a sprite put
+    where in it the caller asks, or what a routine or a SWI draws, half seen
+    through or solid, with a soft shadow or a hard one where asked. The picture
+    is what stays within the limits unless the pointer is asked to; the task is
+    told where the box itself was let go.
+  - *Carried by the desktop.* A box and a picture follow the pointer over every
+    TAIRiX window (`carried`, `WindowRequest::CarryHostedDrag`), and what they
+    are let go over is told its task where it is a window or a bar icon of the
+    session's. A box its task draws is drawn in the task's poll and shows in
+    that task's own windows, as anything it draws straight onto the screen does.
 - **The caret and keys.** `Wimp_SetCaretPosition` puts the caret in a
   window's icon at its index, or nearest R2's place, working out its height
   and place where asked; `Wimp_GetCaretPosition` reads it back. Its task is
@@ -4030,7 +4087,8 @@ probed doing with one task and with two.
   window's handle — and with R1 -1 closes the tree open; a tree its task makes
   again keeps the plates it still shows, each read again. A plate is its
   title and its rows to the one marked last, 256 at most, their text ending
-  at a byte below a space. A row reached whose child warns is
+  at a byte below a space. A row whose child's word is neither nought nor −1
+  has an arrow, and can be chosen as well as followed. A row reached whose child warns is
   told its task as `Message_MenuWarning` — the child, its top left against
   the plate's right edge level with the row, and the path — and
   `Wimp_CreateSubMenu` hangs what the task gives; any other child is shown at

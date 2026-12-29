@@ -22,9 +22,10 @@
 //!   is instanced at random axis settings and every draw path is exercised, so
 //!   a hostile delta store cannot make a legitimate face panic or read out of
 //!   bounds.
-//! * **The rasteriser, over the whole glyph and size space.** Random glyphs
-//!   are rasterised at random (bounded) cell heights, asserting the output is
-//!   exactly the sized bitmap of 4-bit coverage.
+//! * **The rasteriser, over the whole glyph and size space.** Random glyphs,
+//!   and now and then a ligature's letters drawn as one, are rasterised at
+//!   random (bounded) cell heights, asserting the output is exactly the sized
+//!   bitmap of 4-bit coverage.
 //! * **The outline API, which hands geometry to a caller.** `glyph_outline`
 //!   is the surface `lib/svg` draws text through, so a hostile face reaches
 //!   a consumer that will transform and fill whatever it is given. Every
@@ -44,7 +45,9 @@
 use std::convert::Infallible;
 use std::path::PathBuf;
 
-use tairix_fontface::{AxisSetting, CellGeometry, Coverage, Face, OutlineSegment, ATLAS_EM_PX};
+use tairix_fontface::{
+    AxisSetting, CellGeometry, Coverage, Drawing, Face, Ligature, OutlineSegment, ATLAS_EM_PX,
+};
 use tairix_fuzzseed::Prng;
 
 /// Fixed-iteration sweep run once by a plain `cargo test` (no budget set).
@@ -82,9 +85,15 @@ fn asset(rel: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// Rasterise `glyph` from a monospace `face` at a `height`-tall cell,
+/// `glyph` to be drawn, or now and then a ligature by its letters instead.
+fn drawing(rng: &mut Prng, glyph: u16) -> Drawing {
+    let letters = Ligature::of(0xFB00 + rng.next_u32() % 64);
+    letters.map_or(Drawing::Glyph(glyph), Drawing::Letters)
+}
+
+/// Rasterise `drawing` from a monospace `face` at a `height`-tall cell,
 /// asserting the output is exactly the sized bitmap and 4-bit coverage.
-fn exercise_rasterise(face: &Face<'_>, glyph: u16, height: u32) {
+fn exercise_rasterise(face: &Face<'_>, drawing: Drawing, height: u32) {
     let Ok(advance) = face.uniform_advance() else {
         return;
     };
@@ -100,7 +109,7 @@ fn exercise_rasterise(face: &Face<'_>, glyph: u16, height: u32) {
     };
     let bitmap_width = geometry.width.saturating_mul(2);
     let px_per_em = f64::from(ATLAS_EM_PX) * f64::from(height) / f64::from(nh);
-    if let Ok(coverage) = face.rasterise_glyph(glyph, &geometry, px_per_em, bitmap_width) {
+    if let Ok(coverage) = face.rasterise_glyph(drawing, &geometry, px_per_em, bitmap_width) {
         assert_eq!(
             coverage.len(),
             (bitmap_width as usize) * (height as usize),
@@ -113,12 +122,12 @@ fn exercise_rasterise(face: &Face<'_>, glyph: u16, height: u32) {
     }
 }
 
-/// Exercise the metrics and proportional draw path for `glyph` on any face,
+/// Exercise the metrics and proportional draw path for `drawing` on any face,
 /// asserting a returned bitmap is exactly its reported size and 4-bit.
-fn exercise_proportional(face: &Face<'_>, glyph: u16, height: u32) {
-    let _ = face.advance(glyph);
+fn exercise_proportional(face: &Face<'_>, drawing: Drawing, height: u32) {
+    let _ = face.advance(drawing);
     let baseline = height * 3 / 4;
-    if let Ok(raster) = face.rasterise_proportional(glyph, f64::from(height), baseline, height) {
+    if let Ok(raster) = face.rasterise_proportional(drawing, f64::from(height), baseline, height) {
         assert_eq!(
             raster.coverage.len(),
             (raster.width as usize) * (height as usize),
@@ -136,8 +145,8 @@ fn exercise_proportional(face: &Face<'_>, glyph: u16, height: u32) {
 ///
 /// A coordinate that is NaN or infinite would propagate straight into a
 /// consumer's transform and fill, so it must never leave the decoder.
-fn exercise_outline(face: &Face<'_>, glyph: u16) {
-    let Ok(contours) = face.glyph_outline(glyph) else {
+fn exercise_outline(face: &Face<'_>, drawing: Drawing) {
+    let Ok(contours) = face.glyph_outline(drawing) else {
         return;
     };
     for contour in &contours {
@@ -201,9 +210,10 @@ fn parsing_any_bytes_fails_closed_and_every_draw_stays_in_bounds() {
         // (1) Fuzz the rasteriser over the whole glyph and size space with the
         // known-good monospace face.
         let (_, glyph) = *rng.pick(&mono_mapped);
+        let drawn = drawing(&mut rng, glyph);
         let height = cell_height(&mut rng, MAX_FUZZ_HEIGHT);
-        exercise_rasterise(&good, glyph, height);
-        exercise_outline(&good, glyph);
+        exercise_rasterise(&good, drawn, height);
+        exercise_outline(&good, drawn);
 
         // (1b) Instance the known-good variable face at random axis settings
         // and exercise its metrics + proportional draw — a hostile *value* on
@@ -216,10 +226,11 @@ fn parsing_any_bytes_fails_closed_and_every_draw_stays_in_bounds() {
         let take = 1 + rng.below(settings.len());
         if let Ok(instanced) = Face::parse_instance(&variable, &settings[..take]) {
             let _ = instanced.axes();
-            let (_, vglyph) = var_mapped[rng.below(var_mapped.len().max(1))];
+            let (_, glyph) = var_mapped[rng.below(var_mapped.len().max(1))];
+            let drawn = drawing(&mut rng, glyph);
             let height = cell_height(&mut rng, MAX_FUZZ_HEIGHT);
-            exercise_proportional(&instanced, vglyph, height);
-            exercise_outline(&instanced, vglyph);
+            exercise_proportional(&instanced, drawn, height);
+            exercise_outline(&instanced, drawn);
         }
 
         // (2) Fuzz the parser. On odd iterations a handful of bit flips into a
@@ -271,10 +282,11 @@ fn parsing_any_bytes_fails_closed_and_every_draw_stays_in_bounds() {
                 let glyph = face.glyph_for(code);
                 assert_eq!(coverage.covers(code), glyph.is_some(), "U+{code:04X}");
                 if let Some(glyph) = glyph {
+                    let drawn = drawing(&mut rng, glyph);
                     let height = cell_height(&mut rng, 32);
-                    exercise_rasterise(&face, glyph, height);
-                    exercise_proportional(&face, glyph, height);
-                    exercise_outline(&face, glyph);
+                    exercise_rasterise(&face, drawn, height);
+                    exercise_proportional(&face, drawn, height);
+                    exercise_outline(&face, drawn);
                 }
             }
         }

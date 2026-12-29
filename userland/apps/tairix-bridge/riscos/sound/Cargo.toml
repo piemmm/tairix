@@ -22,8 +22,6 @@ tairix-riscos-arm = { path = "../arm", version = "=0.0.0" }
 tairix-audio = { path = "../../../../../lib/audio", version = "=0.0.0" }
 # The sample formats the conversion is asked for.
 tairix-abi = { path = "../../../../../lib/abi", version = "=0.0.0" }
-# The noise the strings and drums start from.
-tairix-mix = { path = "../../../../../lib/mix", version = "=0.0.0" }
 # The numbers the commands read.
 tairix-obey = { path = "../../../../../lib/obey", version = "=0.0.0" }
 # The fallible buffers sound is carried in.
@@ -32,6 +30,8 @@ tairix-util = { path = "../../../../../lib/util", version = "=0.0.0" }
 [dev-dependencies]
 # The seeded generator the fuzz harness draws from.
 tairix-fuzzseed = { path = "../../../../../tests/fuzzseed", version = "=0.0.0" }
+# The digests recorded sound is held to.
+tairix-crc32 = { path = "../../../../../lib/crc32", version = "=0.0.0" }
 # FileSwitch's modules, which a session the corpus replays on holds.
 tairix-riscos-filing = { path = "../filing", version = "=0.0.0", features = ["test-support"] }
 # What a test's kernel is configured with: its zone, its pressure, its log

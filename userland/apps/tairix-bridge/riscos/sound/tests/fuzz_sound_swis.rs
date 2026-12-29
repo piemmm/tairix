@@ -14,27 +14,20 @@
 //!   the scheduler counts its queue;
 //! * the modules, re-initialised after a run, hold none of the RMA they took.
 
-use std::sync::LazyLock;
+mod common;
 
+use common::{call, enter, fresh, voice_header, FILL, GATE_OFF, GATE_ON, SLOT, UPDATE};
 use tairix_fuzzseed::Prng;
-use tairix_riscos_filing::session::{command, modules_with, session, Session, Setup};
+use tairix_riscos_filing::session::{command, Session};
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::Bits;
-use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Entry, Fail, Outcome, Regs, Target, Unwind};
 use tairix_riscos_kernel::swi::chunk::{SHARED_SOUND, SOUND_CHANNELS, SOUND_DMA, SOUND_SCHEDULER};
 use tairix_riscos_kernel::swi::os::{MODULE, READ_DYNAMIC_AREA};
 use tairix_riscos_kernel::swi::sound::{CONFIGURE, INSTALL_VOICE, REMOVE_VOICE};
-use tairix_riscos_kernel::swi::X;
-
-/// FileSwitch's modules and the sound system's.
-static MODULES: LazyLock<Vec<&'static Builtin>> =
-    LazyLock::new(|| modules_with(&[&tairix_riscos_sound::MODULES]));
 
 const SMOKE_RUNS: u64 = 4;
 const CALLS: usize = 200;
-/// The application slot's bytes.
-const SLOT: u32 = 1 << 20;
 /// Each chunk's SWIs, and one past them.
 const CHUNKS: [(u32, u32); 4] = [
     (SOUND_DMA, 9),
@@ -74,31 +67,6 @@ const VOLUME: u32 = SOUND_CHANNELS;
 const QFREE: u32 = SOUND_SCHEDULER + 3;
 /// The slots the built-in voices fill.
 const BUILT_IN_VOICES: u32 = 9;
-/// Where a built-in voice's name lies after its header: the header's eight
-/// words and its six three-word stubs.
-const BEFORE_NAME: u32 = 4 * (8 + 6 * 3);
-/// A voice header's word giving its name's offset, and its fill entries'
-/// offsets.
-const NAME_OFFSET: u32 = 28;
-const FILL_ENTRIES: [u32; 4] = [0, 4, 8, 12];
-
-fn fresh() -> Session {
-    session(&Setup {
-        vdu: None,
-        modules: MODULES.as_slice(),
-        bytes: SLOT,
-        keys: &[],
-        disc: None,
-    })
-}
-
-fn call(session: &mut Session, swi: u32, r: &[u32]) -> Result<Regs, Fail> {
-    let mut regs = Regs::default();
-    regs.r[..r.len()].copy_from_slice(r);
-    session.kernel.os().perform(X | swi, &mut regs)?;
-    Ok(regs)
-}
-
 /// The RMA in use, the message files MessageTrans keeps aside.
 fn rma_used(session: &mut Session) -> u32 {
     let free = call(session, MODULE, &[5]).expect("described").r[3];
@@ -142,19 +110,6 @@ fn answering(session: &mut Session) {
     assert!((-331..=111).contains(&free), "{free}");
 }
 
-/// The header of the built-in voice in `slot`, found back from its name;
-/// none where the slot holds another generator or none.
-fn voice_header(session: &mut Session, slot: u32) -> Option<u32> {
-    let name = call(session, INSTALL_VOICE, &[0, slot]).ok()?.r[0];
-    let header = name.checked_sub(BEFORE_NAME)?;
-    let offset = session
-        .kernel
-        .os()
-        .read_word(header.wrapping_add(NAME_OFFSET))
-        .ok()?;
-    (header.wrapping_add(offset) == name).then_some(header)
-}
-
 /// The channel handler's fill code: its header's first word.
 fn channel_fill(session: &mut Session) -> Option<u32> {
     let header = call(session, CONFIGURE, &[0; 5]).ok()?.r[3];
@@ -185,14 +140,8 @@ fn routine(session: &mut Session, rng: &mut Prng, registers: &[u32]) -> Result<(
         let Some(header) = voice_header(session, slot) else {
             return Ok(());
         };
-        let target = Target {
-            address: header + FILL_ENTRIES[rng.below(FILL_ENTRIES.len())],
-            bits: Bits::Bit32,
-        };
-        session
-            .kernel
-            .os()
-            .call_stacked(target, &mut regs, Entry::Supervisor)?;
+        let entry = [FILL, UPDATE, GATE_ON, GATE_OFF][rng.below(4)];
+        enter(session, header, entry, regs)?;
     }
     Ok(())
 }
@@ -294,15 +243,7 @@ fn a_voice_asked_to_fill_no_channel_writes_nothing() {
     let header = voice_header(&mut session, 1).expect("WaveSynth's voice");
     let mut regs = Regs::default();
     regs.r[9..13].copy_from_slice(&[APPLICATION, APPLICATION + 0x100, 0, APPLICATION]);
-    let target = Target {
-        address: header,
-        bits: Bits::Bit32,
-    };
-    session
-        .kernel
-        .os()
-        .call_stacked(target, &mut regs, Entry::Supervisor)
-        .expect("returned");
+    enter(&mut session, header, 0, regs).expect("returned");
     answering(&mut session);
 }
 

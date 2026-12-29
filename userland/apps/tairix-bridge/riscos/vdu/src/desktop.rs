@@ -31,10 +31,10 @@ pub fn set_colours(os: &mut Os<'_>, colours: &[u32; WIMP_COLOURS]) {
     crate::colourtrans::make_stale(os);
 }
 
-/// The bytes from a line of `screen`, shown at `depth`, to the next.
+/// The bytes from a line of `width` pixels, shown at `depth`, to the next.
 #[must_use]
-pub const fn line_bytes(screen: DesktopScreen, depth: Depth) -> u32 {
-    crate::mode::line_bytes(screen.width, depth.log2_bpp())
+pub const fn line_bytes(width: u32, depth: Depth) -> u32 {
+    crate::mode::line_bytes(width, depth.log2_bpp())
 }
 
 /// The pixels across and down of the command window a program the desktop

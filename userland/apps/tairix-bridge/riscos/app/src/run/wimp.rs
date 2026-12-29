@@ -10,8 +10,8 @@ use alloc::string::String;
 
 use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{
-    KeyboardMode, ScrollAxis, ScrollBars, ScrollRequest, WindowEvent, WindowFurniture,
-    WindowSizeState, WindowSizing,
+    AttachedOn, KeyboardMode, PointerAction, ScrollAxis, ScrollBars, ScrollRequest, WindowEvent,
+    WindowFurniture, WindowSizeState, WindowSizing,
 };
 use tairix_abi::Errno;
 use tairix_display::fitted_damage;
@@ -25,11 +25,11 @@ use tairix_riscos_app::input::{wimp_code, ButtonOrder, Held};
 use tairix_riscos_app::nested::NestedFrame;
 use tairix_riscos_app::panes::Stood;
 use tairix_riscos_app::placing;
-use tairix_riscos_app::screen::opaque;
+use tairix_riscos_app::screen::{drawn, opaque};
 use tairix_riscos_app::stacking::{Placed, Restacker};
 use tairix_riscos_app::tasks::shown;
 use tairix_riscos_kernel::desktop::wimp::handle;
-use tairix_riscos_kernel::desktop::wimp::window::ADJUST;
+use tairix_riscos_kernel::desktop::wimp::window::{is_backdrop, ADJUST};
 use tairix_riscos_kernel::desktop::{Asked, Caret, DesktopScreen};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_session::protocol::{Nested, WindowShown};
@@ -46,9 +46,14 @@ const LEAST: u32 = 32;
 /// RISC OS draws windows on as a rule.
 const UNDRAWN: u32 = 0x00DD_DDDD;
 
-/// A picture of `width` by `height` pixels whose rows have yet to come.
-fn undrawn(width: u32, height: u32) -> Option<Surface> {
-    Surface::filled(width, height, opaque(UNDRAWN))
+/// A picture of `width` by `height` pixels whose rows have yet to come, for a
+/// window opened as `opened`.
+fn undrawn(opened: Opened, width: u32, height: u32) -> Option<Surface> {
+    let blank = match opened {
+        Opened::OnDesktop { .. } => Pixel::TRANSPARENT,
+        Opened::Own | Opened::Pane { .. } => opaque(UNDRAWN),
+    };
+    Surface::filled(width, height, blank)
 }
 
 /// A window as its task last opened it.
@@ -56,6 +61,7 @@ struct Told {
     visible: [i32; 4],
     scroll: [i32; 2],
     extent: [i32; 4],
+    least: [i32; 2],
     furniture: u32,
     bordered: bool,
     pixels: [u32; 2],
@@ -70,6 +76,7 @@ impl Told {
             visible: shown.visible,
             scroll: shown.scroll,
             extent: shown.extent,
+            least: shown.least,
             furniture: shown.furniture,
             bordered: shown.bordered,
             pixels: shown.pixels,
@@ -106,19 +113,27 @@ impl Told {
         }
     }
 
-    /// How the desktop may size it: within its extent where it has a resize
-    /// icon, else as it is.
+    /// How the desktop may size it: from its least to its extent, or to what
+    /// it shows beyond that, where it has a resize icon; else as it is.
     fn sizing(&self) -> WindowSizing {
         if self.furniture & ADJUST == 0 {
             return WindowSizing::Fixed;
         }
         let unit = self.unit();
-        let most = |span: i32| u32::try_from(span / unit).unwrap_or(0).max(LEAST);
+        let pixels = |units: i32| {
+            let whole = units.saturating_add(unit - 1) / unit;
+            u32::try_from(whole).unwrap_or(0).max(LEAST)
+        };
+        let [least_width, least_height] = self.least.map(pixels);
+        let [width, height] = [(0, 2), (1, 3)].map(|(low, high)| {
+            let span = |edges: [i32; 4]| edges[high].saturating_sub(edges[low]);
+            pixels(span(self.extent).max(span(self.visible)))
+        });
         WindowSizing::Resizable {
-            min_width_px: LEAST,
-            min_height_px: LEAST,
-            max_width_px: most(self.extent[2] - self.extent[0]),
-            max_height_px: most(self.extent[3] - self.extent[1]),
+            min_width_px: least_width,
+            min_height_px: least_height,
+            max_width_px: width.max(least_width),
+            max_height_px: height.max(least_height),
         }
     }
 }
@@ -128,6 +143,7 @@ pub struct Shown {
     visible: [i32; 4],
     scroll: [i32; 2],
     extent: [i32; 4],
+    least: [i32; 2],
     furniture: u32,
     bordered: bool,
     title: alloc::vec::Vec<u8>,
@@ -145,6 +161,7 @@ impl Shown {
             visible: shown.visible,
             scroll: shown.scroll,
             extent: shown.extent,
+            least: shown.least,
             furniture: shown.furniture,
             bordered: shown.bordered,
             title: tairix_util::fallible::copied(shown.title)?,
@@ -159,6 +176,11 @@ impl Shown {
     /// Where its task opened it, in OS units.
     pub const fn visible(&self) -> [i32; 4] {
         self.visible
+    }
+
+    /// Whether it is a backdrop, shown as what is drawn on it.
+    pub const fn is_backdrop(&self) -> bool {
+        is_backdrop(self.furniture)
     }
 
     /// It as the panes are worked out from, window `handle`.
@@ -177,6 +199,7 @@ impl Shown {
             visible: self.visible,
             scroll: self.scroll,
             extent: self.extent,
+            least: self.least,
             furniture: self.furniture,
             bordered: self.bordered,
             title: &self.title,
@@ -225,9 +248,33 @@ pub enum Opened {
         /// Whether it is framed.
         framed: bool,
     },
+    /// What is drawn on a backdrop, on the desktop itself behind every
+    /// window, `offset` pixels across and down the work area.
+    OnDesktop {
+        /// Where it stands.
+        offset: (i32, i32),
+    },
 }
 
 impl Opened {
+    /// What is drawn on the backdrop at `visible` of `screen`.
+    pub fn on_desktop(visible: [i32; 4], screen: DesktopScreen) -> Self {
+        Self::OnDesktop {
+            offset: placing::place(placing::corner(visible), screen),
+        }
+    }
+
+    /// What it is attached to and where from there, for one that is.
+    const fn attached(self) -> Option<(AttachedOn, (i32, i32))> {
+        match self {
+            Self::Own => None,
+            Self::Pane {
+                attached, offset, ..
+            } => Some((AttachedOn::Window(attached), offset)),
+            Self::OnDesktop { offset } => Some((AttachedOn::Desktop, offset)),
+        }
+    }
+
     /// Whether the window manager draws its scroll bars: a window of its own
     /// or a framed pane.
     const fn scrolls(self) -> bool {
@@ -324,7 +371,7 @@ impl WimpWindow {
     ) -> Result<Self, String> {
         let told = Told::of(shown);
         let [width, height] = told.pixels;
-        let picture = undrawn(width, height).ok_or("no memory for its window")?;
+        let picture = undrawn(opened, width, height).ok_or("no memory for its window")?;
         let (pane, bars, furniture) =
             Self::desktop_window(client, endpoint, &told, (opened, screen))?;
         let mut window = Self {
@@ -346,7 +393,7 @@ impl WimpWindow {
             kept: Kept::default(),
             followed: None,
             depth: None,
-            restacked: None,
+            restacked: Some(Restacker::Task),
             reordered: false,
             nested: alloc::vec::Vec::new(),
             nested_owed: Region::with_budget(MAX_DAMAGE_RECTS),
@@ -401,13 +448,13 @@ impl WimpWindow {
     fn nested_pointer(
         &mut self,
         at: Point,
-        action: tairix_abi::window_ipc::PointerAction,
+        action: PointerAction,
         looks: (Scale, &Theme),
     ) -> Furnished {
         if self.nested.is_empty() {
             return Furnished::Passed;
         }
-        let pressed = matches!(action, tairix_abi::window_ipc::PointerAction::Pressed(_));
+        let pressed = matches!(action, PointerAction::Pressed(_));
         let target = self.nested.iter().position(NestedFrame::holds).or_else(|| {
             pressed
                 .then(|| self.nested.iter().position(|frame| frame.shows(at)))
@@ -471,23 +518,22 @@ impl WimpWindow {
     ) -> Result<(WindowPane, ScrollBars, WindowFurniture), String> {
         let [width, height] = told.pixels;
         let mode = app::mode_for(width, height);
-        let pane = match opened {
-            Opened::Own => {
-                WindowPane::open(client, endpoint, &mode, &fitted(&told.title), told.sizing())
+        let pane = match opened.attached() {
+            None => WindowPane::open(client, endpoint, &mode, &fitted(&told.title), told.sizing()),
+            Some((on, offset)) => {
+                let framed = matches!(opened, Opened::Pane { framed: true, .. });
+                WindowPane::open_attached(client, on, endpoint, &mode, (offset, framed))
             }
-            Opened::Pane {
-                attached,
-                offset,
-                framed,
-                ..
-            } => WindowPane::open_attached(client, attached, endpoint, &mode, (offset, framed)),
         }
         .map_err(|err| format!("its window could not be opened ({err})"))?;
-        if let Err(err) = client.set_keyboard_mode(pane.id(), KeyboardMode::TextAndHeld) {
-            app::report(
-                APP_NAME,
-                format_args!("a window is told no keys held ({err})"),
-            );
+        // One on the desktop never has the keyboard.
+        if !matches!(opened, Opened::OnDesktop { .. }) {
+            if let Err(err) = client.set_keyboard_mode(pane.id(), KeyboardMode::TextAndHeld) {
+                app::report(
+                    APP_NAME,
+                    format_args!("a window is told no keys held ({err})"),
+                );
+            }
         }
         let bars = told.scrolling(told.scroll).bars();
         if opened.scrolls() && bars.vertical.or(bars.horizontal).is_some() {
@@ -537,9 +583,8 @@ impl WimpWindow {
         self.bars = bars;
         self.furniture = furniture;
         self.depth = None;
-        self.restacked = None;
-        let (width, height) = (self.picture.width(), self.picture.height());
-        self.damage.add(Rect::new(0, 0, width, height));
+        self.restacked = Some(Restacker::Task);
+        self.damage_all();
         Ok(())
     }
 
@@ -564,12 +609,10 @@ impl WimpWindow {
         (self.told.visible, self.told.unit())
     }
 
-    /// Its client put `offset` pixels from its parent's, where it is a pane
-    /// standing anywhere else.
+    /// Its client put `offset` pixels from what it is attached to, where it
+    /// is attached and stands anywhere else.
     pub fn place(&mut self, client: &mut Client, offset: (i32, i32)) {
-        let Opened::Pane {
-            offset: ref mut at, ..
-        } = self.opened
+        let (Opened::Pane { offset: at, .. } | Opened::OnDesktop { offset: at }) = &mut self.opened
         else {
             return;
         };
@@ -619,11 +662,9 @@ impl WimpWindow {
                 );
             }
         }
-        if own
-            && (told.furniture, told.extent, told.pixels)
-                != (self.told.furniture, self.told.extent, self.told.pixels)
-        {
-            let _ = client.set_sizing(self.id(), told.sizing());
+        let sizing = told.sizing();
+        if own && sizing != self.told.sizing() {
+            let _ = client.set_sizing(self.id(), sizing);
         }
         self.reordered |= own && told.in_front != self.told.in_front;
         let bars = told.scrolling(told.scroll).bars();
@@ -660,11 +701,17 @@ impl WimpWindow {
     }
 
     /// The desktop's window brought to where its task has it, once a place:
-    /// the desktop puts it as near as it will have it. A pane is placed from
-    /// its parent instead, and one lent to a menu chain where the chain puts
-    /// it.
+    /// the desktop puts it as near as it will have it, and what is drawn on a
+    /// backdrop exactly there. A pane is placed from its parent instead, and
+    /// one lent to a menu chain where the chain puts it.
     fn follow(&mut self, client: &mut Client) {
         let wanted = placing::corner(self.told.visible);
+        if let Opened::OnDesktop { offset: (x, y) } = self.opened {
+            let (dx, dy) = placing::distance(self.placed, wanted, self.unit);
+            self.placed = wanted;
+            self.place(client, (x.saturating_add(dx), y.saturating_add(dy)));
+            return;
+        }
         if self.opened != Opened::Own
             || self.lent
             || self.kept != Kept::default()
@@ -736,13 +783,31 @@ impl WimpWindow {
     }
 
     /// The work area changed from `before` to `after` under it: its task to
-    /// be asked to have it where it stands there. A pane follows its parent.
-    pub fn rescreened(&mut self, before: DesktopScreen, after: DesktopScreen) -> Option<Asked> {
+    /// be asked to have it where it stands there. A pane follows its parent,
+    /// and what is drawn on a backdrop stays from the foot of the screen,
+    /// where its task has it.
+    pub fn rescreened(
+        &mut self,
+        client: &mut Client,
+        before: DesktopScreen,
+        after: DesktopScreen,
+    ) -> Option<Asked> {
         self.unit = placing::unit(after);
-        if self.opened != Opened::Own {
-            return None;
+        match self.opened {
+            Opened::Own => self.stands_at(placing::rescreened(self.placed, before, after)),
+            Opened::Pane { .. } => None,
+            Opened::OnDesktop { .. } => {
+                self.place(client, placing::place(self.placed, after));
+                self.damage_all();
+                None
+            }
         }
-        self.stands_at(placing::rescreened(self.placed, before, after))
+    }
+
+    /// All of its picture to be presented again.
+    fn damage_all(&mut self) {
+        let (width, height) = (self.picture.width(), self.picture.height());
+        self.damage.add(Rect::new(0, 0, width, height));
     }
 
     /// Its place in the stack as the front end follows it.
@@ -755,11 +820,9 @@ impl WimpWindow {
         }
     }
 
-    /// Its place in the stack followed, where the desktop has placed it.
+    /// Its place in the stack followed.
     pub const fn followed(&mut self) {
-        if self.depth.is_some() {
-            self.restacked = None;
-        }
+        self.restacked = None;
     }
 
     /// The desktop refused, as `errno`, to move it `dx` across and `dy` down
@@ -844,8 +907,8 @@ impl WimpWindow {
         })
     }
 
-    /// `pixels`, lines of `&RRGGBB` from line `first` of the surface, drawn
-    /// where they fall in the window.
+    /// `pixels`, lines of `&RRGGBB` from line `first` of it, or `&AARRGGBB` of
+    /// a backdrop, drawn where they fall in the window.
     pub fn damage(&mut self, first: u32, pixels: &[u8]) {
         // The caret is drawn over what arrives, never into what was sent.
         self.uncover();
@@ -854,6 +917,10 @@ impl WimpWindow {
         let row_bytes = across as usize * 4;
         let (width, height) = (self.picture.width(), self.picture.height());
         let shown = across.min(width) as usize;
+        let pixel_of = match self.opened {
+            Opened::OnDesktop { .. } => drawn,
+            Opened::Own | Opened::Pane { .. } => opaque,
+        };
         let mut lines = 0;
         for (row, line) in (first..).zip(pixels.chunks_exact(row_bytes.max(1))) {
             if row >= height {
@@ -864,7 +931,7 @@ impl WimpWindow {
                 break;
             };
             for (pixel, word) in target.iter_mut().zip(line.as_chunks::<4>().0) {
-                *pixel = opaque(u32::from_le_bytes(*word));
+                *pixel = pixel_of(u32::from_le_bytes(*word));
             }
             lines += 1;
         }
@@ -897,7 +964,7 @@ impl WimpWindow {
         if was == (width, height) {
             return;
         }
-        let Some(mut fitted) = undrawn(width, height) else {
+        let Some(mut fitted) = undrawn(self.opened, width, height) else {
             return;
         };
         self.uncover();
@@ -970,6 +1037,12 @@ impl WimpWindow {
         }
     }
 
+    /// The buttons held over it after the desktop's pointer `action`, in
+    /// `order`.
+    pub fn acted(&mut self, order: ButtonOrder, action: PointerAction) -> u32 {
+        self.held.acted(order, action)
+    }
+
     /// What the desktop's `event` for the window asks of its task, the input
     /// it gives the desktop sent through `send`, its buttons in `order`.
     pub fn event(
@@ -1018,8 +1091,9 @@ impl WimpWindow {
             }
             WindowEvent::ScrollRequested { axis, request, .. } => self.scroll_asked(axis, request),
             WindowEvent::Restacked { depth, moved, .. } => {
-                self.depth = Some(depth);
-                if moved {
+                // Where it opened is nobody's putting it there.
+                let opened = self.depth.replace(depth).is_none();
+                if moved && !opened {
                     self.restacked = Some(Restacker::Desktop);
                 }
                 None

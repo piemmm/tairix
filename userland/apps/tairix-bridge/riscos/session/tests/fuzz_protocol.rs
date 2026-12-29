@@ -27,12 +27,13 @@ use tairix_reclaim::PressureBand;
 use tairix_riscos_arm::bus::{Watch, Watched, Watching};
 use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_kernel::desktop::drag::{DragLook, DragView};
 use tairix_riscos_kernel::desktop::menu::{
     MenuPlateView, MenuRowMarks, MenuRowView, MenuTree, MENU_DEPTH_MOST, MENU_ROWS_MOST,
     MENU_TEXT_MOST,
 };
 use tairix_riscos_kernel::desktop::{
-    Asked, Caret, Depth, DesktopFont, DesktopScreen, Furniture, NestedView, BAR_ICONS_MOST,
+    Asked, Caret, Depth, DesktopFont, DesktopScreen, Furniture, NestedView, Under, BAR_ICONS_MOST,
     BAR_PICTURE_MOST, COORD_MOST, OPEN_MOST,
 };
 use tairix_riscos_kernel::input::InputEvent;
@@ -85,7 +86,17 @@ fn rows(rng: &mut Prng) -> [u32; 2] {
 }
 
 fn input(rng: &mut Prng) -> InputEvent {
-    match rng.below(9) {
+    match rng.below(10) {
+        9 => InputEvent::Dragged {
+            x: coord(rng),
+            y: coord(rng),
+            over: match rng.below(3) {
+                0 => Under::Nothing,
+                1 => Under::Window(rng.next_u32()),
+                _ => Under::BarIcon(rng.next_u32()),
+            },
+            buttons: rng.next_u32() & 7,
+        },
         8 => InputEvent::BarClick {
             icon: rng.next_u32(),
             button: 1 << rng.below(3),
@@ -244,9 +255,11 @@ fn font(rng: &mut Prng) -> DesktopFont {
 /// A sound desktop screen: every field within the bounds the protocol
 /// carries.
 fn desktop_screen(rng: &mut Prng) -> DesktopScreen {
+    let height = from_one(rng, SCREEN_MOST);
     DesktopScreen {
         width: from_one(rng, SCREEN_MOST),
-        height: from_one(rng, SCREEN_MOST),
+        height,
+        bar: up_to(rng, height - 1),
         eig: up_to(rng, DesktopScreen::EIG_MOST),
         furniture: Furniture {
             title: up_to(rng, Furniture::MOST),
@@ -668,10 +681,36 @@ fn shown_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
     }
 }
 
+/// A drag of any look, its places anywhere on the desktop.
+fn drag_view<'a>(rng: &mut Prng, bodies: &'a Bodies) -> DragView<'a> {
+    DragView {
+        window: rng.next_u32(),
+        from: [coord(rng), coord(rng)],
+        corners: [[coord(rng), coord(rng)], [coord(rng), coord(rng)]],
+        pulled: rng.below(2) == 0,
+        bounds: edges(rng),
+        look: match rng.below(4) {
+            0 => DragLook::Unseen,
+            1 => DragLook::Band { within: None },
+            2 => DragLook::Band {
+                within: Some(edges(rng)),
+            },
+            _ if bodies.bar_pixels.is_empty() => DragLook::Unseen,
+            _ => DragLook::Picture {
+                size: bodies.bar_size,
+                pixels: &bodies.bar_pixels,
+            },
+        },
+    }
+}
+
 /// A desktop event's: a Wimp window shown with what is nested in it, gone or
-/// drawn on, a task named, a screen out of sight or a command window titled.
+/// drawn on, a drag, a task named, a screen out of sight or a command window
+/// titled.
 fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
-    match rng.below(11) {
+    match rng.below(13) {
+        11 => Event::Drag(drag_view(rng, bodies)),
+        12 => Event::DragGone,
         9 => Event::Menu {
             context: rng.next_u32(),
             shown: MenuShown::of(&bodies.menu).expect("encoded"),
@@ -697,6 +736,7 @@ fn desktop_event<'a>(rng: &mut Prng, bodies: &'a Bodies) -> Event<'a> {
                 visible: edges(rng),
                 scroll: [coord(rng), coord(rng)],
                 extent: [coord(rng), coord(rng), coord(rng), coord(rng)],
+                least: [coord(rng), coord(rng)],
                 furniture: rng.next_u32(),
                 bordered: rng.below(2) == 0,
                 title: &bodies.printed,
@@ -1009,6 +1049,8 @@ struct Honest {
     /// The context of the task whose menu tree is told, and the tree.
     menu: Option<u32>,
     menu_tree: Vec<u8>,
+    /// The window of the drag told.
+    drag: Option<u32>,
 }
 
 /// An honest icon-bar icon's picture: two by one, opaque white and clear.
@@ -1023,6 +1065,7 @@ fn honest_window() -> WindowShown<'static> {
         visible: [0, 0, 16, 12],
         scroll: [0, 0],
         extent: [0, -12, 16, 0],
+        least: [0, 0],
         furniture: 0,
         bordered: false,
         title: b"",
@@ -1136,7 +1179,7 @@ impl Honest {
 
     /// A Wimp window of running context `at`'s shown or restated, gone, or
     /// drawn on: none where an honest worker could not tell it now.
-    fn window(&mut self, at: usize, rng: &mut Prng) -> Option<Event<'static>> {
+    fn window(&mut self, at: usize, rng: &mut Prng) -> Option<Event<'_>> {
         let context = self.running[at].context;
         match rng.below(3) {
             0 if self.windows.len() < OPEN_MOST => {
@@ -1150,8 +1193,8 @@ impl Honest {
                 })
             }
             1 if !self.windows.is_empty() => {
-                let (window, _) = self.windows.swap_remove(rng.below(self.windows.len()));
-                Some(Event::WindowGone { window })
+                let at = rng.below(self.windows.len());
+                Some(self.window_gone(at))
             }
             2 if !self.windows.is_empty() => {
                 let (window, _) = self.windows[rng.below(self.windows.len())];
@@ -1170,6 +1213,37 @@ impl Honest {
             }
             _ => None,
         }
+    }
+
+    /// The window shown at `at` gone: a drag told from it goes first.
+    fn window_gone(&mut self, at: usize) -> Event<'static> {
+        let (window, _) = self.windows[at];
+        if self.drag.take_if(|&mut from| from == window).is_some() {
+            return Event::DragGone;
+        }
+        self.windows.swap_remove(at);
+        Event::WindowGone { window }
+    }
+
+    /// A drag begun from a window shown, or the one told gone.
+    fn drag(&mut self, rng: &mut Prng) -> Option<Event<'_>> {
+        if self.drag.is_some() && rng.below(2) == 0 {
+            self.drag = None;
+            return Some(Event::DragGone);
+        }
+        if self.windows.is_empty() {
+            return None;
+        }
+        let (window, _) = self.windows[rng.below(self.windows.len())];
+        self.drag = Some(window);
+        Some(Event::Drag(DragView {
+            window,
+            from: [1, 1],
+            corners: [[0, 0], [4, 4]],
+            pulled: false,
+            bounds: [0, 0, 8, 6],
+            look: DragLook::Band { within: None },
+        }))
     }
 
     /// A boot failure of running context `at`'s, where it runs the boot and
@@ -1274,7 +1348,8 @@ impl Honest {
         }
         let at = rng.below(self.running.len());
         let context = self.running[at].context;
-        match rng.below(14) {
+        match rng.below(15) {
+            14 => self.drag(rng),
             13 => Some(self.menu(at, rng)),
             12 => self.bar_icon(at, rng),
             10 | 11 => self.window(at, rng),
@@ -1329,8 +1404,7 @@ impl Honest {
                     return Some(Event::MenuGone);
                 }
                 if let Some(at) = self.windows.iter().position(|&(_, of)| of == context) {
-                    let (window, _) = self.windows.swap_remove(at);
-                    return Some(Event::WindowGone { window });
+                    return Some(self.window_gone(at));
                 }
                 if let Some(at) = self.bar.iter().position(|&(_, of)| of == context) {
                     let (icon, _) = self.bar.swap_remove(at);

@@ -350,6 +350,14 @@ pub(crate) fn plot_icon(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     plot(os, &icon, &place, None, given.unwrap_or(whole))
 }
 
+/// The size on the desktop, in OS units, of the sprite `icon` shows: none
+/// where it is not there.
+pub(crate) fn sprite_size(os: &mut Os<'_>, icon: &Icon) -> Result<Option<(i32, i32)>, Fail> {
+    let content = Content::of(os, icon, 0)?;
+    let sprite = content.readied_sprite(os, icon.flags)?;
+    Ok(sprite.map(|sprite| (sprite.width, sprite.height)))
+}
+
 /// `icon` drawn at `place`, `selection` of its text shown selected, within
 /// `clip`, the graphics window, its text within its border.
 pub(crate) fn plot(
@@ -1224,6 +1232,12 @@ struct Set {
 /// The width of `text` in `face`, in OS units.
 fn measure(os: &mut Os<'_>, face: Face, text: &[u8]) -> Result<i32, Fail> {
     Ok(advance(os, face, text)? / MILLIPOINTS)
+}
+
+/// The width of `text` in the desktop's face, in OS units.
+pub(crate) fn desktop_text_width(os: &mut Os<'_>, text: &[u8]) -> Result<u32, Fail> {
+    let face = desktop_font(os)?;
+    Ok(measure(os, face, text)?.max(0).cast_unsigned())
 }
 
 /// How far `text` in `face` takes the pen, in millipoints: exact, so the

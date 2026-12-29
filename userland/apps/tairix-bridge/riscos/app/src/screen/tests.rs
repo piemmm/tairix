@@ -340,3 +340,18 @@ fn the_border_is_the_window_below_the_bar_round_the_picture() {
         .all(|band| band.intersection(&picture).is_empty()));
     assert_eq!(border((100, 100), 20, None)[0], Rect::new(0, 20, 100, 80));
 }
+
+#[test]
+fn a_backdrop_shows_only_what_is_drawn_on_it() {
+    assert_eq!(
+        drawn(0x0012_3456),
+        Pixel::TRANSPARENT,
+        "ground, whatever its colour"
+    );
+    assert_eq!(
+        drawn(0xFF12_3456),
+        opaque(0x0012_3456),
+        "opaque, in the guest's order of colours"
+    );
+    assert_eq!(drawn(0xFF12_3456).a, u8::MAX);
+}

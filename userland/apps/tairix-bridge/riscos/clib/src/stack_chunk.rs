@@ -5,8 +5,7 @@
 /// The mark a chunk's first word holds.
 pub(crate) const MARK: u32 = 0xF606_90FF;
 
-/// SL lies this far above its chunk's base.
-pub(crate) const LIMIT_ABOVE: u32 = 560;
+pub(crate) use tairix_riscos_kernel::memory::layout::STACK_LIMIT_ABOVE as LIMIT_ABOVE;
 
 /// A chunk's words.
 pub(crate) mod word {

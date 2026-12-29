@@ -122,6 +122,197 @@ show r0 v
 call XSound_WriteControlBlock r0=0 r1=0 r2=0
 show r0 v
 
+scenario sound-control
+# With no buffers falling due, nothing but these calls changes channel 1.
+call XSound_Enable r0=1
+show r0 v
+call XSound_AttachVoice r0=1 r1=1
+show v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=1 r2=&4100 r3=9
+show r0 r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FF r2=&4100 r3=9
+show r0 r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&200 r2=&4100 r3=9
+show r0 r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FEFF r2=&4100 r3=9
+show r0 r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=0 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&100 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&17F r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&180 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&1C0 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FF00 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FF7F r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FFF1 r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&FFFFFFFF r2=&4100 r3=9
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&17F r2=100 r3=0
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&02000111
+call XSound_WriteControlBlock r0=1 r1=4 r2=&222
+call XSound_WriteControlBlock r0=1 r1=12 r2=&333
+call XSound_Control r0=1 r1=&17F r2=100 r3=255
+show v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=4
+show r2 v
+call XSound_ReadControlBlock r0=1 r1=12
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&48000340
+call XSound_AttachVoice r0=1 r1=5
+show r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&48000340
+call XSound_AttachVoice r0=1 r1=20
+show r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_WriteControlBlock r0=1 r1=0 r2=&48000340
+call XSound_AttachVoice r0=1 r1=33
+show r1 v
+call XSound_ReadControlBlock r0=1 r1=0
+show r2 v
+call XSound_AttachVoice r0=1 r1=1
+show r1 v
+call XSound_Enable r0=2
+show r0 v
+
 scenario sound-scheduler
 call XSound_QInit
 show r0 v

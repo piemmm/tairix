@@ -53,14 +53,19 @@ use crate::{Errno, ProcId};
 
 mod alert;
 mod chain;
+mod guestdrag;
 mod hosted;
 mod symbol;
 mod task;
 
 pub use chain::{MenuAnchor, MenuChild, MenuOwner};
 
+pub use guestdrag::{
+    DragArea, DragFollow, DragSpot, HostedDrag, HostedDragLook, HostedDragOver,
+    HOSTED_DRAG_PICTURE_MAX_SIDE,
+};
 pub use hosted::{
-    HostedSlot, SlotPicture, SlotPress, HOSTED_SLOTS_MAX, HOSTED_SLOT_PICTURE_MAX_SIDE,
+    HostedPicture, HostedSlot, SlotPress, HOSTED_SLOTS_MAX, HOSTED_SLOT_PICTURE_MAX_SIDE,
 };
 pub use symbol::AppMenuSymbol;
 
@@ -760,12 +765,57 @@ pub const DESKTOP_LAYER_MAX_PER_CLIENT: usize = 1;
 /// per-client bound cannot be multiplied by launching more holders.
 pub const DESKTOP_LAYER_MAX_PER_SEAT: usize = 4;
 
-/// The farthest an attached window's client may stand from its parent's
-/// client origin on either axis, in physical pixels
+/// The farthest an attached window's client may stand from what it is
+/// attached to on either axis, in physical pixels
 /// ([`WindowRequest::CreateAttached`], [`WindowRequest::PlaceAttached`]):
 /// beyond any screen, and near enough that an origin the compositor derives
 /// along a chain of attached windows never overflows.
 pub const ATTACHED_OFFSET_MOST: i32 = 1 << 16;
+
+/// What an attached window is kept at its offset from
+/// ([`WindowRequest::CreateAttached`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum AttachedOn {
+    /// The client of the caller's own top-level or attached window of this
+    /// id: never zero, a popup, a tool window, a dialog, a layer surface or a
+    /// window attached to the desktop.
+    Window(u64),
+    /// The desktop, its offset taken from the work area's top left corner:
+    /// what a foreign desktop's programs draw on the desktop itself. It
+    /// stands behind every window and never comes in front of one, takes the
+    /// pointer only where its content is opaque, and never takes the
+    /// keyboard.
+    Desktop,
+}
+
+/// Wire form of [`AttachedOn::Desktop`], where another names a window: no
+/// window is named zero.
+const ATTACHED_ON_DESKTOP: u64 = 0;
+
+impl AttachedOn {
+    const fn wire(self) -> u64 {
+        match self {
+            Self::Window(window_id) => window_id,
+            Self::Desktop => ATTACHED_ON_DESKTOP,
+        }
+    }
+
+    const fn from_wire(word: u64) -> Self {
+        match word {
+            ATTACHED_ON_DESKTOP => Self::Desktop,
+            window_id => Self::Window(window_id),
+        }
+    }
+
+    /// Whether an attached window hung so may be `framed`: the desktop's own
+    /// is not, and a window is named.
+    const fn admits(self, framed: bool) -> bool {
+        match self {
+            Self::Window(window_id) => window_id != ATTACHED_ON_DESKTOP,
+            Self::Desktop => !framed,
+        }
+    }
+}
 
 /// Most terrain plates one [`WindowRequest::TakeTerrain`] answer carries.
 ///
@@ -3268,18 +3318,19 @@ pub enum WindowRequest {
         /// What its title band reads beside the application's name.
         title: WindowTitle,
     },
-    /// Open a window attached to the caller's own window `parent_window_id`:
-    /// a pane of a hosted desktop, kept at its offset from the parent's
-    /// client origin wherever the parent goes and however its frame changes.
+    /// Open a window attached to `on`, a window of the caller's own or the
+    /// desktop: a pane of a hosted desktop, kept at its offset from there
+    /// wherever a parent goes and however its frame changes.
     ///
-    /// It stands in front of its parent within the parent's family, after
-    /// any window attached there before it, and is hidden, shown and closed
-    /// with the parent, a window attached to it with it. It takes the
+    /// On a window it stands in front of that parent within its family,
+    /// after any window attached there before it, and is hidden, shown and
+    /// closed with the parent, a window attached to it with it. It takes the
     /// keyboard only when pressed, and its parent's frame shows as active
-    /// while it does. Neither the user nor the window manager moves or
-    /// resizes it, and it is not on the taskbar or the window picker.
-    /// Borderless, or `framed` with the window manager's rim and no title
-    /// band, around which it may declare scroll bars ([`Self::SetScrollBars`]).
+    /// while it does. On the desktop it is as [`AttachedOn::Desktop`] says.
+    /// Neither the user nor the window manager moves or resizes it, and it is
+    /// not on the taskbar or the window picker. Borderless, or `framed` with
+    /// the window manager's rim and no title band, around which it may
+    /// declare scroll bars ([`Self::SetScrollBars`]).
     ///
     /// Admitted only to an application whose signed manifest declares it
     /// hosts a foreign desktop ([`crate::APPINFO_FLAG_HOSTS_DESKTOP`]); any
@@ -3288,9 +3339,8 @@ pub enum WindowRequest {
     CreateAttached {
         /// The id the caller names the window by ([`ObjectIds`]).
         window_id: u64,
-        /// The caller's own top-level or attached window it is attached to;
-        /// never zero, a popup, a tool window, a dialog or a layer surface.
-        parent_window_id: u64,
+        /// What it is attached to.
+        on: AttachedOn,
         /// The `shm_grant` handle minted to the session's serving task,
         /// naming the region that holds its frames back-to-back.
         shm_handle: u64,
@@ -3308,13 +3358,14 @@ pub enum WindowRequest {
         stride_bytes: u32,
         /// Pixel encoding of the frames.
         format: DisplayFormat,
-        /// Its client's left from the parent's client origin, in physical
+        /// Its client's left from what it is attached to, in physical
         /// pixels, within [`ATTACHED_OFFSET_MOST`] either side.
         offset_x: i32,
-        /// Its client's top from the parent's client origin, in physical
-        /// pixels, within [`ATTACHED_OFFSET_MOST`] either side.
+        /// Its client's top from there, in physical pixels, within
+        /// [`ATTACHED_OFFSET_MOST`] either side.
         offset_y: i32,
-        /// Whether the window manager frames it with its rim.
+        /// Whether the window manager frames it with its rim: never one on
+        /// the desktop.
         framed: bool,
     },
     /// Show frame `frame_index` of window `window_id`, of which only
@@ -3506,17 +3557,18 @@ pub enum WindowRequest {
     },
     /// Put the caller's own attached window `window_id`
     /// ([`Self::CreateAttached`]) `offset_x` across and `offset_y` down from
-    /// the client origin of the window it is attached to, in physical
-    /// pixels. Exactly there: an attached window is kept on screen by
-    /// nothing but its parent.
+    /// what it is attached to, in physical pixels. Exactly there: an attached
+    /// window is kept on screen by nothing but its parent. One on the desktop
+    /// goes there with the next frame it presents, so that what it shows and
+    /// where never disagree.
     PlaceAttached {
         /// The caller's own attached window.
         window_id: u64,
-        /// Its client's left from the parent's client origin, within
+        /// Its client's left from what it is attached to, within
         /// [`ATTACHED_OFFSET_MOST`] either side.
         offset_x: i32,
-        /// Its client's top from the parent's client origin, within
-        /// [`ATTACHED_OFFSET_MOST`] either side.
+        /// Its client's top from there, within [`ATTACHED_OFFSET_MOST`]
+        /// either side.
         offset_y: i32,
     },
     /// Ask for window `window_id` to be put into `state` — the app's half
@@ -4111,6 +4163,25 @@ pub enum WindowRequest {
         window_id: u64,
         /// The caller's hosted slot, zero for its own.
         slot_id: u64,
+    },
+    /// Carry a drag a guest of the caller's began, from the press still held
+    /// in the caller's own window it names: what it shows follows the pointer
+    /// above every window, and the window's pointer events come as
+    /// [`WindowEvent::HostedDrag`] until that press is let go, which ends it.
+    /// Asked again, it replaces the one carried. The picture's region is
+    /// read as it is taken up, and may go once this is answered.
+    ///
+    /// Admitted only to an application whose signed manifest declares it
+    /// hosts a foreign desktop, as [`Self::SetHostedSlot`] is. Refused
+    /// [`Errno::PermissionDenied`] where no press is held in that window, and
+    /// [`Errno::NotFound`] for a window the caller does not own.
+    CarryHostedDrag(HostedDrag),
+    /// Show the drag carried from the caller's own window `window_id` no
+    /// longer; the press it began with goes on as any other. Refused
+    /// [`Errno::NotFound`] where none is carried from it.
+    DropHostedDrag {
+        /// The window the drag began in.
+        window_id: u64,
     },
     /// Open a menu chain hanging from `anchor`: a region of the caller's
     /// own window, in its client pixels, or one of the hosted slots the
@@ -5497,6 +5568,7 @@ impl WindowRequest {
             Self::SetHostedSlot(_) | Self::RemoveHostedSlot { .. } | Self::SetWindowSlot { .. } => {
                 hosted::wire_len(self)
             }
+            Self::CarryHostedDrag(_) | Self::DropHostedDrag { .. } => guestdrag::wire_len(self),
             Self::RevealDocument { .. } => REVEAL_DOCUMENT_WIRE_LEN,
             Self::HandOverLaunch {
                 ref run_path,
@@ -5619,6 +5691,7 @@ impl WindowRequest {
             | Self::PlaceAttached {
                 offset_x, offset_y, ..
             } if !attached_offset_in_range(offset_x, offset_y) => Err(Errno::OutOfRange),
+            Self::CreateAttached { on, framed, .. } if !on.admits(framed) => Err(Errno::OutOfRange),
             Self::SetScrollBars { bars, .. }
                 if !bars
                     .vertical
@@ -5696,6 +5769,8 @@ impl WindowRequest {
             Self::SetHostedSlot(_) => hosted::OP_SET_HOSTED_SLOT,
             Self::RemoveHostedSlot { .. } => hosted::OP_REMOVE_HOSTED_SLOT,
             Self::SetWindowSlot { .. } => hosted::OP_SET_WINDOW_SLOT,
+            Self::CarryHostedDrag(_) => guestdrag::OP_CARRY_HOSTED_DRAG,
+            Self::DropHostedDrag { .. } => guestdrag::OP_DROP_HOSTED_DRAG,
             Self::OpenMenu { anchor, .. } => {
                 chain::sent_as(anchor.owner(), OP_OPEN_MENU, chain::OP_OPEN_SLOT_MENU)
             }
@@ -5960,6 +6035,9 @@ impl WindowRequest {
             Self::SetHostedSlot(_) | Self::RemoveHostedSlot { .. } | Self::SetWindowSlot { .. } => {
                 hosted::write_operands(self, out);
             }
+            Self::CarryHostedDrag(_) | Self::DropHostedDrag { .. } => {
+                guestdrag::write_operands(self, out);
+            }
             Self::PlaceWindow { .. }
             | Self::MoveWindow { .. }
             | Self::RestackWindow { .. }
@@ -6163,10 +6241,19 @@ impl WindowRequest {
     /// The surface, parent and placement a popup, a tool window or an
     /// attached window opens with, or `None` for any other request.
     const fn transient(&self) -> Option<Transient> {
+        let hangs_from = match *self {
+            Self::CreatePopup {
+                parent_window_id, ..
+            }
+            | Self::CreateTool {
+                parent_window_id, ..
+            } => parent_window_id,
+            Self::CreateAttached { on, .. } => on.wire(),
+            _ => return None,
+        };
         match *self {
             Self::CreatePopup {
                 window_id,
-                parent_window_id,
                 shm_handle,
                 event_endpoint,
                 frame_count,
@@ -6176,10 +6263,10 @@ impl WindowRequest {
                 format,
                 offset_x,
                 offset_y,
+                ..
             }
             | Self::CreateTool {
                 window_id,
-                parent_window_id,
                 shm_handle,
                 event_endpoint,
                 frame_count,
@@ -6193,7 +6280,6 @@ impl WindowRequest {
             }
             | Self::CreateAttached {
                 window_id,
-                parent_window_id,
                 shm_handle,
                 event_endpoint,
                 frame_count,
@@ -6205,7 +6291,7 @@ impl WindowRequest {
                 offset_y,
                 ..
             } => Some(Transient {
-                parent_window_id,
+                hangs_from,
                 surface: SurfaceOperands {
                     window_id,
                     shm_handle,
@@ -6433,6 +6519,7 @@ impl WindowRequest {
             OP_SET_TOOLTIP => read_set_tooltip(bytes),
             OP_SET_APP_BAR => read_app_bar(bytes),
             op if hosted::is_op(op) => hosted::read(op, bytes),
+            op if guestdrag::is_op(op) => guestdrag::read(op, bytes),
             op if chain::is_op(op) => chain::read(op, bytes),
             OP_SET_BACKDROP_BLUR => read_set_backdrop_blur(bytes),
             OP_CONNECT => exact_len(bytes, CONNECT_WIRE_LEN).map(|()| Self::Connect),
@@ -8023,10 +8110,10 @@ const fn crossed_sizing(sizing: WindowSizing) -> bool {
 
 /// What a [`WindowRequest::CreatePopup`], a [`WindowRequest::CreateTool`] and
 /// a [`WindowRequest::CreateAttached`] all open with: the surface prologue and
-/// frame layout every surface-opening request carries, the parent the
-/// transient hangs from, and its offset from that parent's client origin.
+/// frame layout every surface-opening request carries, the word naming what
+/// it hangs from, and its offset from there.
 struct Transient {
-    parent_window_id: u64,
+    hangs_from: u64,
     surface: SurfaceOperands,
     offset: (i32, i32),
 }
@@ -8035,22 +8122,21 @@ impl Transient {
     /// Write the block at the offsets [`read_transient`] reads it from.
     fn write_to(&self, out: &mut [u8]) {
         self.surface.write_to(out);
-        put_u64(out, TRANSIENT_PARENT_OFFSET, self.parent_window_id);
+        put_u64(out, TRANSIENT_PARENT_OFFSET, self.hangs_from);
         put_i32(out, TRANSIENT_OFFSET_X, self.offset.0);
         put_i32(out, TRANSIENT_OFFSET_Y, self.offset.1);
     }
 }
 
 /// Decode what every transient opens with, failing closed exactly as
-/// `Create` does — a reserved endpoint or a bad geometry — and on a zero
-/// parent window id. The offsets are not bounded here: the session clamps a
-/// popup or tool window onto the screen, and an attached window's decoder
-/// bounds its own.
+/// `Create` does: on a reserved endpoint or a bad geometry. What it hangs
+/// from and the offsets are not bounded here: each decoder says which parents
+/// it takes, the session clamps a popup or tool window onto the screen, and
+/// an attached window's decoder bounds its own.
 fn read_transient(bytes: &[u8]) -> Result<Transient, Errno> {
     let surface = read_surface_operands(bytes)?;
-    let parent_window_id = nonzero_id(read_u64(bytes, TRANSIENT_PARENT_OFFSET))?;
     Ok(Transient {
-        parent_window_id,
+        hangs_from: read_u64(bytes, TRANSIENT_PARENT_OFFSET),
         surface,
         offset: (
             read_i32(bytes, TRANSIENT_OFFSET_X),
@@ -8091,7 +8177,7 @@ fn read_create_transient(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> 
 fn read_create_popup(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     exact_len(bytes, CREATE_POPUP_WIRE_LEN)?;
     let Transient {
-        parent_window_id,
+        hangs_from,
         surface:
             SurfaceOperands {
                 window_id,
@@ -8103,7 +8189,7 @@ fn read_create_popup(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     } = read_transient(bytes)?;
     Ok(WindowRequest::CreatePopup {
         window_id,
-        parent_window_id,
+        parent_window_id: nonzero_id(hangs_from)?,
         shm_handle,
         event_endpoint,
         frame_count: layout.frame_count,
@@ -8126,7 +8212,7 @@ fn read_create_popup(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 fn read_create_tool(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     exact_len(bytes, CREATE_TOOL_WIRE_LEN)?;
     let Transient {
-        parent_window_id,
+        hangs_from,
         surface:
             SurfaceOperands {
                 window_id,
@@ -8145,7 +8231,7 @@ fn read_create_tool(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     };
     Ok(WindowRequest::CreateTool {
         window_id,
-        parent_window_id,
+        parent_window_id: nonzero_id(hangs_from)?,
         shm_handle,
         event_endpoint,
         frame_count: layout.frame_count,
@@ -8166,7 +8252,7 @@ fn read_create_tool(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 fn read_create_attached(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     exact_len(bytes, CREATE_ATTACHED_WIRE_LEN)?;
     let Transient {
-        parent_window_id,
+        hangs_from,
         surface:
             SurfaceOperands {
                 window_id,
@@ -8176,12 +8262,16 @@ fn read_create_attached(bytes: &[u8]) -> Result<WindowRequest, Errno> {
             },
         offset: (offset_x, offset_y),
     } = read_transient(bytes)?;
-    if !attached_offset_in_range(offset_x, offset_y) {
+    let (on, framed) = (
+        AttachedOn::from_wire(hangs_from),
+        flag_at(bytes, ATTACHED_FRAMED_OFFSET)?,
+    );
+    if !attached_offset_in_range(offset_x, offset_y) || !on.admits(framed) {
         return Err(Errno::OutOfRange);
     }
     Ok(WindowRequest::CreateAttached {
         window_id,
-        parent_window_id,
+        on,
         shm_handle,
         event_endpoint,
         frame_count: layout.frame_count,
@@ -8191,7 +8281,7 @@ fn read_create_attached(bytes: &[u8]) -> Result<WindowRequest, Errno> {
         format: layout.format,
         offset_x,
         offset_y,
-        framed: flag_at(bytes, ATTACHED_FRAMED_OFFSET)?,
+        framed,
     })
 }
 
@@ -8567,10 +8657,10 @@ pub fn encode_handle_reply(result: Result<u64, Errno>) -> [u8; WINDOW_HANDLE_REP
 ///   carrying the zero handle.
 /// * The decoded [`Errno`] itself, when the session refused the request.
 pub fn decode_handle_reply(bytes: &[u8]) -> Result<u64, Errno> {
+    crate::reply::decode_status_reply(bytes)?;
     let frame = bytes
         .get(..WINDOW_HANDLE_REPLY_LEN)
         .ok_or(Errno::BufferTooSmall)?;
-    crate::reply::decode_status_reply(&frame[..4])?;
     nonzero_id(read_u64(frame, 4))
 }
 
@@ -8604,10 +8694,10 @@ pub fn encode_clipboard_reply(
 /// length or a copy, or a length past [`CLIPBOARD_MAX_BYTES`]; otherwise the
 /// session's refusal.
 pub fn decode_clipboard_reply(bytes: &[u8]) -> Result<ClipboardHeld, Errno> {
+    crate::reply::decode_status_reply(bytes)?;
     let frame = bytes
         .get(..WINDOW_CLIPBOARD_REPLY_LEN)
         .ok_or(Errno::BufferTooSmall)?;
-    crate::reply::decode_status_reply(&frame[..4])?;
     if frame[6] != 0 || frame[7] != 0 {
         return Err(Errno::OutOfRange);
     }
@@ -11225,10 +11315,10 @@ pub fn encode_hand_over_reply(
 /// * [`Errno::BufferTooSmall`] for a short frame.
 /// * [`Errno::OutOfRange`] for an outcome outside the closed set.
 pub fn decode_hand_over_reply(bytes: &[u8]) -> Result<HandOverOutcome, Errno> {
+    crate::reply::decode_status_reply(bytes)?;
     if bytes.len() < WINDOW_HAND_OVER_REPLY_LEN {
         return Err(Errno::BufferTooSmall);
     }
-    crate::reply::decode_status_reply(&bytes[..4])?;
     match bytes[4] {
         HAND_OVER_REACHED => Ok(HandOverOutcome::Reached),
         HAND_OVER_NOT_RUNNING => Ok(HandOverOutcome::NotRunning),
@@ -11482,10 +11572,10 @@ pub fn encode_connect_reply(
 /// * [`Errno::BadMagic`] — a dirty reserved byte in the record.
 /// * The decoded [`Errno`] itself, when the session refused the connect.
 pub fn decode_connect_reply(bytes: &[u8]) -> Result<Connected, Errno> {
+    crate::reply::decode_status_reply(bytes)?;
     if bytes.len() < WINDOW_CONNECT_REPLY_LEN {
         return Err(Errno::BufferTooSmall);
     }
-    crate::reply::decode_status_reply(&bytes[..4])?;
     let desktop = DesktopInfo::from_bytes_at(bytes, 4)?;
     let server =
         ProcId::from_bytes(&bytes[CONNECT_REPLY_SERVER_OFFSET..CONNECT_REPLY_PREFIX_OFFSET])?;
@@ -12152,6 +12242,24 @@ pub enum WindowEvent {
         /// under.
         revision: u32,
     },
+    /// What a [`Self::Pointer`] is, for the press a guest's drag is carried
+    /// from ([`WindowRequest::CarryHostedDrag`]): where the pointer is though
+    /// it is past the window's edges, and what of the application's own is
+    /// under it there. The press let go ends the drag; one the desktop takes
+    /// the pointer from is told as any press is, a [`Self::Pointer`]
+    /// cancelled.
+    HostedDrag {
+        /// The window the drag began in.
+        window_id: u64,
+        /// Where the pointer is.
+        at: DragSpot,
+        /// What it is over.
+        over: HostedDragOver,
+        /// What it did.
+        action: PointerAction,
+        /// The keyboard modifiers held when it did.
+        modifiers: Modifiers,
+    },
     /// The whole answer to one accepted [`WindowRequest::OpenMenu`],
     /// delivered **exactly once**.
     ///
@@ -12380,14 +12488,7 @@ impl WindowEvent {
         put_u16(out, 6, EV_POINTER);
         put_u32(out, 16, x);
         put_u32(out, 20, y);
-        let (kind, button) = match action {
-            PointerAction::Moved => (PTR_MOVED, crate::input::BUTTON_NONE),
-            PointerAction::Pressed(button) => (PTR_PRESSED, button.code()),
-            PointerAction::Released(button) => (PTR_RELEASED, button.code()),
-            PointerAction::Cancelled => (PTR_CANCELLED, crate::input::BUTTON_NONE),
-        };
-        put_u16(out, 24, kind);
-        put_u16(out, 26, button);
+        write_pointer_action(out, 24, action);
         put_u16(out, 28, modifiers.to_bits());
         put_u64(out, 32, at_ns);
     }
@@ -12507,6 +12608,16 @@ impl WindowEvent {
         }
     }
 
+    /// What the pointer did in the window addressed: a [`Self::Pointer`]'s, or
+    /// a [`Self::HostedDrag`]'s, which is the same press past its edges.
+    #[must_use]
+    pub const fn pointer_action(&self) -> Option<PointerAction> {
+        match *self {
+            Self::Pointer { action, .. } | Self::HostedDrag { action, .. } => Some(action),
+            _ => None,
+        }
+    }
+
     /// The window this event addresses, or `None` for an event addressed
     /// to the whole application rather than to one of its windows, which an
     /// application with no window open still receives.
@@ -12516,6 +12627,7 @@ impl WindowEvent {
             Self::Focus { window_id, .. }
             | Self::Key { window_id, .. }
             | Self::Pointer { window_id, .. }
+            | Self::HostedDrag { window_id, .. }
             | Self::CloseRequested { window_id }
             | Self::AlternateCloseRequested { window_id }
             | Self::FilePicked { window_id, .. }
@@ -12688,6 +12800,7 @@ impl WindowEvent {
                 self.write_app_bar(&mut out);
             }
             Self::HostedSlotPressed { .. } => hosted::write_pressed(self, &mut out),
+            Self::HostedDrag { .. } => guestdrag::write_event(self, &mut out),
             Self::MenuClosed { .. }
             | Self::MenuChosen { .. }
             | Self::MenuChildWanted { .. }
@@ -12835,6 +12948,7 @@ impl WindowEvent {
                 Ok(Self::Key { window_id, key })
             }
             EV_POINTER => read_pointer_event(window_id, bytes),
+            guestdrag::EV_HOSTED_DRAG => guestdrag::read_event(window_id, bytes),
             EV_POINTER_MOTION => read_pointer_motion(window_id, bytes),
             EV_MOVED => read_moved(window_id, bytes),
             EV_RESTACKED => read_restacked(window_id, bytes),
@@ -13394,36 +13508,50 @@ fn read_pinch_event(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> 
     })
 }
 
-/// Decode a window-local pointer event: the position, the action, and the
-/// modifiers held when it happened.
+/// Write what a pointer did at `at`: its kind, then its button.
+fn write_pointer_action(out: &mut [u8], at: usize, action: PointerAction) {
+    let (kind, button) = match action {
+        PointerAction::Moved => (PTR_MOVED, crate::input::BUTTON_NONE),
+        PointerAction::Pressed(button) => (PTR_PRESSED, button.code()),
+        PointerAction::Released(button) => (PTR_RELEASED, button.code()),
+        PointerAction::Cancelled => (PTR_CANCELLED, crate::input::BUTTON_NONE),
+    };
+    put_u16(out, at, kind);
+    put_u16(out, at + 2, button);
+}
+
+/// What a pointer did, as [`write_pointer_action`] wrote it at `at`.
 ///
 /// A button code on a move, or one outside the closed set, is refused rather
 /// than dropped, so an action has exactly one encoding.
+fn read_pointer_action(bytes: &[u8], at: usize) -> Result<PointerAction, Errno> {
+    let button = read_u16(bytes, at + 2);
+    let buttonless = |action| {
+        if button == crate::input::BUTTON_NONE {
+            Ok(action)
+        } else {
+            Err(Errno::OutOfRange)
+        }
+    };
+    match read_u16(bytes, at) {
+        PTR_MOVED => buttonless(PointerAction::Moved),
+        PTR_PRESSED => PointerButtonCode::from_code(button).map(PointerAction::Pressed),
+        PTR_RELEASED => PointerButtonCode::from_code(button).map(PointerAction::Released),
+        PTR_CANCELLED => buttonless(PointerAction::Cancelled),
+        _ => Err(Errno::OutOfRange),
+    }
+}
+
+/// Decode a window-local pointer event: the position, the action, and the
+/// modifiers held when it happened.
 fn read_pointer_event(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
     if bytes[30..32] != [0, 0] {
         return Err(Errno::BadMagic);
     }
     let x = read_u32(bytes, 16);
     let y = read_u32(bytes, 20);
-    let button = read_u16(bytes, 26);
     let modifiers = Modifiers::from_bits(read_u16(bytes, 28))?;
-    let action = match read_u16(bytes, 24) {
-        PTR_MOVED => {
-            if button != crate::input::BUTTON_NONE {
-                return Err(Errno::OutOfRange);
-            }
-            PointerAction::Moved
-        }
-        PTR_PRESSED => PointerAction::Pressed(PointerButtonCode::from_code(button)?),
-        PTR_RELEASED => PointerAction::Released(PointerButtonCode::from_code(button)?),
-        PTR_CANCELLED => {
-            if button != crate::input::BUTTON_NONE {
-                return Err(Errno::OutOfRange);
-            }
-            PointerAction::Cancelled
-        }
-        _ => return Err(Errno::OutOfRange),
-    };
+    let action = read_pointer_action(bytes, 24)?;
     Ok(WindowEvent::Pointer {
         window_id,
         x,
@@ -13803,8 +13931,8 @@ mod tests {
         WINDOW_TERRAIN_REPLY_MAX, WINDOW_TITLE_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
     };
     use super::{
-        DocumentsRefusal, ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest, ScrollSpan,
-        StackPlace, WindowFurniture,
+        AttachedOn, DocumentsRefusal, ScrollAxis, ScrollBarPlace, ScrollBars, ScrollRequest,
+        ScrollSpan, StackPlace, WindowFurniture,
     };
 
     /// Where an open's titled menu block lays its fields out.
@@ -14031,9 +14159,14 @@ mod tests {
 
     /// A window attached to window 3, `framed` or borderless.
     fn sample_create_attached(framed: bool) -> WindowRequest {
+        attached_on(AttachedOn::Window(3), framed)
+    }
+
+    /// A window attached to `on`, `framed` or borderless.
+    fn attached_on(on: AttachedOn, framed: bool) -> WindowRequest {
         WindowRequest::CreateAttached {
             window_id: super::object_id(4, 5),
-            parent_window_id: 3,
+            on,
             shm_handle: 7,
             event_endpoint: 0x900d,
             frame_count: 2,
@@ -14532,6 +14665,7 @@ mod tests {
         visit(sample_create_dialog(super::DialogModality::OwnerModal));
         visit(sample_create_attached(false));
         visit(sample_create_attached(true));
+        visit(attached_on(AttachedOn::Desktop, false));
     }
 
     /// Visit one of every operation the request codec encodes, including the
@@ -14636,6 +14770,7 @@ mod tests {
         visit(widest_present());
         visit(WindowRequest::Close { window_id: 9 });
         visit(WindowRequest::RemoveHostedSlot { slot_id: 5 });
+        visit(WindowRequest::DropHostedDrag { window_id: 5 });
         visit(WindowRequest::SetWindowSlot {
             window_id: 9,
             slot_id: 5,
@@ -18905,12 +19040,6 @@ mod tests {
             Err(Errno::OutOfRange),
             "a framing that is neither"
         );
-        let parent = super::TRANSIENT_PARENT_OFFSET;
-        assert_eq!(
-            refused(&|frame| frame[parent..parent + 8].copy_from_slice(&0u64.to_le_bytes())),
-            Err(Errno::OutOfRange),
-            "no parent"
-        );
         assert_eq!(
             refused(&|frame| frame[16..24].copy_from_slice(&SEATMGR_ENDPOINT.to_le_bytes())),
             Err(Errno::OutOfRange),
@@ -18924,6 +19053,29 @@ mod tests {
         assert_eq!(
             WindowRequest::from_bytes(&base.frame().over_long(1)),
             Err(Errno::BadMagic)
+        );
+    }
+
+    #[test]
+    fn a_window_on_the_desktop_is_named_by_no_parent_and_is_never_framed() {
+        let bare = attached_on(AttachedOn::Desktop, false);
+        let frame = bare.frame();
+        let parent = super::TRANSIENT_PARENT_OFFSET;
+        assert_eq!(frame[parent..parent + 8], [0; 8], "no window is named zero");
+        assert_eq!(WindowRequest::from_bytes(&frame), Ok(bare));
+        let mut out = [0u8; WindowRequest::MAX_WIRE_LEN];
+        for refused in [
+            attached_on(AttachedOn::Desktop, true),
+            attached_on(AttachedOn::Window(0), false),
+        ] {
+            assert_eq!(refused.encode(&mut out), Err(Errno::OutOfRange), "not sent");
+        }
+        let mut framed = frame;
+        framed[super::ATTACHED_FRAMED_OFFSET] = 1;
+        assert_eq!(
+            WindowRequest::from_bytes(&framed),
+            Err(Errno::OutOfRange),
+            "nor taken"
         );
     }
 
@@ -20312,12 +20464,13 @@ mod tests {
             assert_eq!(frame.len(), WINDOW_HAND_OVER_REPLY_LEN);
             assert_eq!(decode_hand_over_reply(&frame), Ok(outcome));
         }
-        // A refusal is the shared status frame at the same width, so a client
-        // issues one fixed-size receive whatever the answer.
+        // A refusal is its status word, at whatever width.
         let refused = encode_hand_over_reply(Err(Errno::NotFound));
         assert_eq!(decode_hand_over_reply(&refused), Err(Errno::NotFound));
+        assert_eq!(decode_hand_over_reply(&refused[..4]), Err(Errno::NotFound));
+        let reached = encode_hand_over_reply(Ok(HandOverOutcome::Reached));
         assert_eq!(
-            decode_hand_over_reply(&refused[..4]),
+            decode_hand_over_reply(&reached[..4]),
             Err(Errno::BufferTooSmall)
         );
         // An outcome outside the closed set is refused, never guessed at.

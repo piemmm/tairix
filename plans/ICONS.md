@@ -669,7 +669,8 @@ believes a path it answers only inside the application
 (`is_application_path`), opening every file there through no link
 (`open_inside`). Each sprite file it names is tried,
 then `!Sprites`, each first as its `11` and `22` copies; the two sprites of the
-application's name (`SpriteNames`) are sought, found and drawn in the parser
+application's name as RISC OS spells it (`SpriteNames`,
+`acorn::leaf_to_riscos`) are sought, found and drawn in the parser
 sandbox (`OP_APPLICATION_SPRITE`), the small one kept only where the slot is
 nearer its size. It reads files, so it is thumbnail-class; below it lie the
 folder's picture of what it holds, then the folder.

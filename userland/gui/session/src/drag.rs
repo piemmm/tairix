@@ -34,6 +34,7 @@
 //! stack gathering from where they stood — in windows nothing can be dropped
 //! on, above everything, so it can never become the thing it is dropped on.
 
+mod guest;
 mod stack;
 
 use alloc::boxed::Box;
@@ -861,6 +862,9 @@ pub(crate) struct DragCarrier {
     /// The items the last drag off the desktop dropped on a window, which
     /// that window's application reads until the next such drag.
     dropped: Option<Dropped>,
+    /// A guest application's drag, carried by the press its window holds: the
+    /// seat's own drags take that press away.
+    guest: Option<guest::GuestDrag>,
 }
 
 /// Items dropped off the desktop on a window, for its application to read.
@@ -1628,6 +1632,7 @@ impl DesktopShell {
         compositor: &mut Compositor,
         window: u64,
     ) -> Option<WindowEvent> {
+        self.drop_guest_drag_from(compositor, window);
         self.drag
             .dropped
             .take_if(|dropped| dropped.window_id == window);
@@ -1692,6 +1697,7 @@ impl DesktopShell {
     /// Lay what the carried drag shows out afresh and paint it, at rest under
     /// the pointer: the theme, the scale or the fonts it is laid out by moved.
     pub fn relay_drag(&mut self, compositor: &mut Compositor) {
+        self.relay_guest_drag(compositor);
         let Some(mut carried) = self.drag.carried.take() else {
             return;
         };
@@ -1708,6 +1714,7 @@ impl DesktopShell {
     /// has been taken: what rests on it moves with this batch, and what
     /// travels after it sets out at the next frame.
     pub(crate) fn settle_drag(&mut self, compositor: &mut Compositor) {
+        self.settle_guest_drag(compositor);
         let at = self.router().pointer();
         if let Some(carried) = self.drag.carried.as_mut() {
             carried.stack.follow(at, compositor);

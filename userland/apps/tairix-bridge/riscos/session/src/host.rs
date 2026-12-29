@@ -105,6 +105,17 @@ fn run_together(newest: &mut InputEvent, next: InputEvent) -> bool {
             *newest = next;
             true
         }
+        (
+            InputEvent::Dragged { over, buttons, .. },
+            InputEvent::Dragged {
+                over: then,
+                buttons: now,
+                ..
+            },
+        ) if (over, buttons) == (then, now) => {
+            *newest = next;
+            true
+        }
         _ => false,
     }
 }
@@ -213,7 +224,8 @@ impl<W: Holdable> Held<W> {
         match event {
             InputEvent::Pointer { buttons, .. }
             | InputEvent::Motion { buttons, .. }
-            | InputEvent::Over { buttons, .. } => {
+            | InputEvent::Over { buttons, .. }
+            | InputEvent::Dragged { buttons, .. } => {
                 self.buttons = buttons;
             }
             InputEvent::Left { .. } => self.buttons = 0,
@@ -256,7 +268,8 @@ impl<W: Holdable> Held<W> {
             },
             InputEvent::Pointer { buttons, .. }
             | InputEvent::Motion { buttons, .. }
-            | InputEvent::Over { buttons, .. } => takes_key(len, self.buttons & !buttons == 0),
+            | InputEvent::Over { buttons, .. }
+            | InputEvent::Dragged { buttons, .. } => takes_key(len, self.buttons & !buttons == 0),
             // The pointer leaving lets every button go.
             InputEvent::Left { .. } => takes_key(len, self.buttons == 0),
             InputEvent::Key(_)

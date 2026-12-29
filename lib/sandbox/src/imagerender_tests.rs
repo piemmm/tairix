@@ -2887,6 +2887,9 @@ fn an_application_is_drawn_by_the_sprite_of_its_name_its_tile_suits() {
     let small_only = sprite_area(&[sprite(b"sm!edit", (1, 1), (2, 2), |_, _| BLUE)]);
     let fitted = application_drawn(&small_only, "!Edit", 8).expect("the small one serves");
     assert_eq!(rgba_at(&fitted.pixels, 8, 4, 4), BLUE);
+    let hard_space = sprite_area(&[sprite(b"!burn\xA0'out", (1, 1), (4, 4), |_, _| RED)]);
+    let fitted = application_drawn(&hard_space, "!Burn 'Out", 8).expect("RISC OS's own spelling");
+    assert_eq!(rgba_at(&fitted.pixels, 8, 4, 4), RED);
 }
 
 /// A sprite's transparent margin is trimmed and the drawing grown by whole

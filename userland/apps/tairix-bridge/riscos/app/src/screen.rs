@@ -100,6 +100,17 @@ pub const fn opaque(word: u32) -> Pixel {
     Pixel { r, g, b, a }
 }
 
+/// A backdrop's `&AARRGGBB` as a pixel: opaque, or nothing where nothing is
+/// drawn.
+#[must_use]
+pub const fn drawn(word: u32) -> Pixel {
+    if word >> 24 == 0 {
+        Pixel::TRANSPARENT
+    } else {
+        opaque(word)
+    }
+}
+
 /// Every line of a `width` by `height` screen, black: none where there is no
 /// memory for them. Asked of the allocator zeroed, so a new size is not paid
 /// for a pixel at a time.

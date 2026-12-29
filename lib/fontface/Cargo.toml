@@ -21,6 +21,8 @@ tairix-abi = { path = "../abi", version = "=0.0.0" }
 tairix-util = { path = "../util", version = "=0.0.0" }
 
 [dev-dependencies]
+# What Unicode says each ligature joins.
+tairix-unicode = { path = "../unicode", version = "=0.0.0" }
 # The shared non-cryptographic hash the static-face rasterisation golden is
 # fingerprinted with, so the test carries no private copy of a hash function.
 tairix-hash = { path = "../hash", version = "=0.0.0" }

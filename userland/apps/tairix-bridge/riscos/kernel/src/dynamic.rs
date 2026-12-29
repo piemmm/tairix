@@ -18,8 +18,8 @@ use crate::host::Routine;
 use crate::kheap::KernelHeap;
 use crate::memory::handler_reason as reason;
 use crate::memory::{
-    Allowed, AreaError, Clamps, Create, Failure, Guest, GuestError, Handler, Located, LogicalOp,
-    Memory, PageEntry, PageQuery, PhysicalOp, Service, FREE_POOL, SCREEN,
+    Allowed, AreaError, Bits, Clamps, Create, Created, Failure, Guest, GuestError, Handler,
+    Located, LogicalOp, Memory, PageEntry, PageQuery, PhysicalOp, Service, FREE_POOL, SCREEN,
 };
 use crate::os::{len32, Entry, Fail, Os, Regs, Target, Unwind, World};
 
@@ -424,14 +424,48 @@ impl Os<'_> {
             pool: regs.r[9],
             caller: self.caller_bits(),
         };
-        let created = self.memory.create_area(&request, self.world);
-        self.unwinding()?;
-        let created = created.map_err(|e| self.fail_area(e))?;
+        let created = self.made_area(&request)?;
         regs.r[1] = created.number;
         regs.r[3] = created.base;
         regs.r[5] = created.max;
         regs.r[9] = regs.r[9].min(self.memory.ceiling_pages());
         Ok(())
+    }
+
+    fn made_area(&mut self, request: &Create<'_>) -> Result<Created, Fail> {
+        let created = self.memory.create_area(request, self.world);
+        self.unwinding()?;
+        created.map_err(|e| self.fail_area(e))
+    }
+
+    /// An area of `bytes` titled `title` that a module of the bridge's own
+    /// keeps, never to grow: its number and base. It is placed as a 32-bit
+    /// program's is whoever's call the module answers, taking none of the
+    /// little room 26-bit programs' own areas have.
+    ///
+    /// # Errors
+    ///
+    /// As `OS_DynamicArea` 0 refuses one.
+    pub fn claim_own_area(
+        &mut self,
+        title: &[u8],
+        bytes: u32,
+        flags: u32,
+    ) -> Result<(u32, u32), Fail> {
+        let created = self.made_area(&Create {
+            number: None,
+            size: bytes,
+            base: None,
+            flags,
+            // Reserving no more than it holds, so as many fit as may.
+            max: Some(bytes),
+            handler: None,
+            workspace: None,
+            title: Some(title),
+            pool: 0,
+            caller: Bits::Bit32,
+        })?;
+        Ok((created.number, created.base))
     }
 
     /// Reason 1.

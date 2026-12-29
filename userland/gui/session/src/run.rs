@@ -13380,8 +13380,6 @@ mod program {
                 // A client-area pointer motion the window manager consumed no
                 // furniture for: forward it to the owning app as a window-local
                 // move so its in-content controls track hover and thumb drags.
-                // A negative coordinate cannot occur (the router clamps into the
-                // client); refuse rather than wrap if it ever did.
                 InputResponse::ClientPointerMoved { window, local } => {
                     if let Some(pick) = picker.shown_in(window) {
                         // A press carried off the save panel's icon is the
@@ -13410,28 +13408,17 @@ mod program {
                             shell,
                             compositor,
                         );
-                    } else if let (Some(id), Ok(x), Ok(y)) = (
-                        windows.ipc_id(window),
-                        u32::try_from(local.x),
-                        u32::try_from(local.y),
-                    ) {
-                        deliver(
+                    } else {
+                        tell_pointer(
+                            ((window, local), PointerAction::Moved, at_ns),
                             server,
                             sink,
                             shell,
                             compositor,
                             windows,
                             picker,
-                            &mut apps.service,
+                            apps,
                             menu,
-                            &WindowEvent::Pointer {
-                                window_id: id,
-                                x,
-                                y,
-                                action: PointerAction::Moved,
-                                modifiers: pointer_modifiers(shell),
-                                at_ns,
-                            },
                         );
                     }
                 }
@@ -13488,28 +13475,17 @@ mod program {
                         if let Some(answer) = answer {
                             relay_alert_answer(answer, server, sink, shell, windows);
                         }
-                    } else if let (Some(id), Ok(x), Ok(y)) = (
-                        windows.ipc_id(window),
-                        u32::try_from(local.x),
-                        u32::try_from(local.y),
-                    ) {
-                        deliver(
+                    } else {
+                        tell_pointer(
+                            ((window, local), PointerAction::Released(pointer_button_to_abi(button)), at_ns),
                             server,
                             sink,
                             shell,
                             compositor,
                             windows,
                             picker,
-                            &mut apps.service,
+                            apps,
                             menu,
-                            &WindowEvent::Pointer {
-                                window_id: id,
-                                x,
-                                y,
-                                action: PointerAction::Released(pointer_button_to_abi(button)),
-                                modifiers: pointer_modifiers(shell),
-                                at_ns,
-                            },
                         );
                     }
                 }
@@ -13527,30 +13503,18 @@ mod program {
                     button,
                     pressed: true,
                 } => {
-                    if let (Some(id), Ok(x), Ok(y)) = (
-                        windows.ipc_id(window),
-                        u32::try_from(local.x),
-                        u32::try_from(local.y),
-                    ) {
-                        deliver(
-                            server,
-                            sink,
-                            shell,
-                            compositor,
-                            windows,
-                            picker,
-                            &mut apps.service,
-                            menu,
-                            &WindowEvent::Pointer {
-                                window_id: id,
-                                x,
-                                y,
-                                action: PointerAction::Pressed(pointer_button_to_abi(button)),
-                                modifiers: pointer_modifiers(shell),
-                                at_ns,
-                            },
-                        );
-                    }
+                    let action = PointerAction::Pressed(pointer_button_to_abi(button));
+                    tell_pointer(
+                        ((window, local), action, at_ns),
+                        server,
+                        sink,
+                        shell,
+                        compositor,
+                        windows,
+                        picker,
+                        apps,
+                        menu,
+                    );
                 }
                 InputResponse::LockedButton {
                     window,
@@ -13558,30 +13522,18 @@ mod program {
                     button,
                     pressed: false,
                 } => {
-                    if let (Some(id), Ok(x), Ok(y)) = (
-                        windows.ipc_id(window),
-                        u32::try_from(local.x),
-                        u32::try_from(local.y),
-                    ) {
-                        deliver(
-                            server,
-                            sink,
-                            shell,
-                            compositor,
-                            windows,
-                            picker,
-                            &mut apps.service,
-                            menu,
-                            &WindowEvent::Pointer {
-                                window_id: id,
-                                x,
-                                y,
-                                action: PointerAction::Released(pointer_button_to_abi(button)),
-                                modifiers: pointer_modifiers(shell),
-                                at_ns,
-                            },
-                        );
-                    }
+                    let action = PointerAction::Released(pointer_button_to_abi(button));
+                    tell_pointer(
+                        ((window, local), action, at_ns),
+                        server,
+                        sink,
+                        shell,
+                        compositor,
+                        windows,
+                        picker,
+                        apps,
+                        menu,
+                    );
                 }
                 InputResponse::LockedMotion { window, dx, dy } => {
                     if let Some(id) = windows.ipc_id(window) {
@@ -18206,6 +18158,48 @@ mod program {
     /// qualify a click (a shift-click) by what is held.
     fn pointer_modifiers(shell: &DesktopShell) -> AbiModifiers {
         modifiers_to_abi(shell.modifiers())
+    }
+
+    /// Tell the owner of the application window `window` that its pointer did
+    /// `action` at `local` in its client, at `at_ns`: by the places of the
+    /// guest's drag carried from it, where one is, which its last button let
+    /// go ends.
+    #[allow(clippy::too_many_arguments)] // The serve loop's whole mutable state, threaded explicitly.
+    fn tell_pointer<S: DirectorySource, F: PickSources<S>>(
+        ((window, local), action, at_ns): (
+            (tairix_wm::WindowId, tairix_wm::Point),
+            PointerAction,
+            u64,
+        ),
+        server: &mut WindowServer<RtShmMapper>,
+        sink: &mut RtEventSink,
+        shell: &mut DesktopShell,
+        compositor: &mut Compositor,
+        windows: &mut SessionWindows,
+        picker: &mut SessionPicker<S, F>,
+        apps: &mut AppBarPanel,
+        menu: &mut MenuChain,
+    ) {
+        let event = windows.pointer_event(
+            (shell, compositor, &apps.strip),
+            (window, local),
+            (action, at_ns),
+            |source, under| server.hosted_over(source, under),
+        );
+        if let Some(event) = event {
+            deliver(
+                server,
+                sink,
+                shell,
+                compositor,
+                windows,
+                picker,
+                &mut apps.service,
+                menu,
+                &event,
+            );
+        }
+        shell.guest_drag_told(compositor, window);
     }
 
     /// Relay the user's `answer` to an application's alert. It is the

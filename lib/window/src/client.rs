@@ -26,7 +26,6 @@ use tairix_abi::driver::display::{
 use tairix_abi::fs::FileId;
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::reply::STATUS_REPLY_LEN;
-use tairix_abi::window_ipc::HostedSlot;
 use tairix_abi::window_ipc::{
     decode_authorised_output_reply, decode_clipboard_reply, decode_connect_reply,
     decode_cursor_sets_reply, decode_drop_target_reply, decode_hand_over_reply,
@@ -53,7 +52,8 @@ use tairix_abi::window_ipc::{
     RiscOsChoices, RiscOsChoicesChange, RiscOsRole, RISCOS_APPLICATIONS_MAX,
     WINDOW_RISCOS_APPLICATIONS_REPLY_MAX, WINDOW_RISCOS_SEEN_REPLY_LEN,
 };
-use tairix_abi::window_ipc::{MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{AttachedOn, MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{HostedDrag, HostedDragLook, HostedPicture, HostedSlot};
 use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
 use tairix_input::wire::pointer_button_from_abi;
@@ -768,6 +768,11 @@ pub enum PostedRequest {
     RemoveHostedSlot(u64),
     /// [`WindowClient::set_window_slot`].
     WindowSlot,
+    /// [`WindowClient::carry_hosted_drag`]: each may carry a region of its
+    /// own, so none folds into another.
+    HostedDrag,
+    /// [`WindowClient::drop_hosted_drag`].
+    HostedDragDropped,
     /// [`WindowClient::set_backdrop_blur`].
     BackdropBlur,
     /// [`WindowClient::place_layer`].
@@ -894,6 +899,8 @@ impl PostedRequest {
             Self::HostedSlot(_) => "a hosted slot",
             Self::RemoveHostedSlot(_) => "withdrawing a hosted slot",
             Self::WindowSlot => "the slot a window is shown under",
+            Self::HostedDrag => "a guest's drag",
+            Self::HostedDragDropped => "a guest's drag's end",
             Self::BackdropBlur => "a backdrop blur",
             Self::PlaceLayer => "a layer's place",
             Self::HandOver(_) => "a hand-over",
@@ -1763,44 +1770,43 @@ impl<T: WindowTransport> WindowClient<T> {
         )
     }
 
-    /// Open a window attached to this app's own top-level or attached window
-    /// `spec.transient.parent_window_id`, its client `spec.offset_x` across
-    /// and `spec.offset_y` down from the parent's client origin and kept
-    /// there as the parent moves: a pane of a hosted desktop.
+    /// Open a window attached to `spec.on`, its client `spec.offset_x`
+    /// across and `spec.offset_y` down from there: a pane of a hosted
+    /// desktop, moved and resized only by this app ([`Self::place_attached`],
+    /// [`Self::resize`]).
     ///
-    /// It stands in front of its parent within its family, is hidden, shown
-    /// and closed with it, takes the keyboard only when pressed, and is
-    /// moved and resized only by this app ([`Self::place_attached`],
-    /// [`Self::resize`]). Answered as [`Self::create`] is; the session
-    /// refuses [`Errno::PermissionDenied`] unless this app's signed manifest
-    /// declares it hosts a foreign desktop.
+    /// On this app's own top-level or attached window it is kept there as
+    /// that parent moves, stands in front of it within its family, is hidden,
+    /// shown and closed with it, and takes the keyboard only when pressed. On
+    /// the desktop it stands behind every window, as [`AttachedOn::Desktop`]
+    /// says. Answered as [`Self::create`] is; the session refuses
+    /// [`Errno::PermissionDenied`] unless this app's signed manifest declares
+    /// it hosts a foreign desktop.
     ///
     /// # Errors
     ///
     /// [`Self::create`]'s.
     pub fn create_attached(&mut self, spec: &AttachedSpec) -> Result<u64, Errno> {
-        let transient = &spec.transient;
         let window_id = self.mint()?;
         let request = WindowRequest::CreateAttached {
             window_id,
-            parent_window_id: transient.parent_window_id,
-            shm_handle: transient.shm_handle,
-            event_endpoint: transient.event_endpoint,
-            frame_count: transient.frame_count,
-            width_px: transient.surface.width_px,
-            height_px: transient.surface.height_px,
-            stride_bytes: transient.surface.stride_bytes,
-            format: transient.surface.format,
+            on: spec.on,
+            shm_handle: spec.shm_handle,
+            event_endpoint: spec.event_endpoint,
+            frame_count: spec.frame_count,
+            width_px: spec.surface.width_px,
+            height_px: spec.surface.height_px,
+            stride_bytes: spec.surface.stride_bytes,
+            format: spec.surface.format,
             offset_x: spec.offset_x,
             offset_y: spec.offset_y,
             framed: spec.framed,
         };
-        self.open(
-            window_id,
-            Some(transient.parent_window_id),
-            &request,
-            &transient.surface,
-        )
+        let parent = match spec.on {
+            AttachedOn::Window(parent) => Some(parent),
+            AttachedOn::Desktop => None,
+        };
+        self.open(window_id, parent, &request, &spec.surface)
     }
 
     /// Open a desktop layer surface: an undecorated surface placed in
@@ -2279,8 +2285,9 @@ impl<T: WindowTransport> WindowClient<T> {
     }
 
     /// Put this client's own attached window `window_id` `offset_x` across
-    /// and `offset_y` down from its parent's client origin, exactly. Only the
-    /// newest is sent while one is in flight.
+    /// and `offset_y` down from what it is attached to, exactly; one on the
+    /// desktop goes there with the next frame it presents. Only the newest is
+    /// sent while one is in flight.
     ///
     /// # Errors
     ///
@@ -3522,7 +3529,22 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`Errno::PermissionDenied`] for an application that hosts no foreign
     /// desktop — comes back as [`Refused`].
     pub fn set_hosted_slot(&mut self, mut slot: HostedSlot, pixels: &[u8]) -> Result<(), Errno> {
-        let picture = slot.picture;
+        let region = self.grant_picture(&mut slot.picture, pixels)?;
+        self.post_own(
+            0,
+            PostedRequest::HostedSlot(slot.slot_id),
+            &WindowRequest::SetHostedSlot(slot),
+            Carried::Region(region, false),
+        )
+    }
+
+    /// The region `picture`'s `pixels` cross in, granted for them alone:
+    /// `picture` naming it.
+    fn grant_picture(
+        &mut self,
+        picture: &mut HostedPicture,
+        pixels: &[u8],
+    ) -> Result<T::Region, Errno> {
         let len = u64::from(picture.stride_bytes)
             .checked_mul(u64::from(picture.height_px))
             .and_then(|len| usize::try_from(len).ok())
@@ -3536,12 +3558,55 @@ impl<T: WindowTransport> WindowClient<T> {
             .get_mut(..len)
             .ok_or(Errno::BufferTooSmall)?
             .copy_from_slice(pixels);
-        slot.picture.shm_handle = shm_handle;
+        picture.shm_handle = shm_handle;
+        Ok(region)
+    }
+
+    /// Have the desktop carry a drag a guest of this application's began,
+    /// from the press still held in the window `drag` names: its pointer
+    /// events come as [`WindowEvent::HostedDrag`] until that press is let go.
+    /// A picture's `pixels` cross as a hosted slot's do
+    /// ([`set_hosted_slot`](Self::set_hosted_slot)); any other look has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_hosted_slot`](Self::set_hosted_slot). The session's own
+    /// refusal — [`Errno::PermissionDenied`] once the press is over — comes
+    /// back as [`Refused`].
+    ///
+    /// [`WindowEvent::HostedDrag`]: tairix_abi::window_ipc::WindowEvent::HostedDrag
+    pub fn carry_hosted_drag(&mut self, mut drag: HostedDrag, pixels: &[u8]) -> Result<(), Errno> {
+        let carried = match &mut drag.look {
+            HostedDragLook::Picture(picture) => {
+                Carried::Region(self.grant_picture(picture, pixels)?, false)
+            }
+            HostedDragLook::Unseen | HostedDragLook::Band { .. } if pixels.is_empty() => {
+                Carried::Nothing
+            }
+            HostedDragLook::Unseen | HostedDragLook::Band { .. } => {
+                return Err(Errno::LengthOutOfRange)
+            }
+        };
         self.post_own(
-            0,
-            PostedRequest::HostedSlot(slot.slot_id),
-            &WindowRequest::SetHostedSlot(slot),
-            Carried::Region(region, false),
+            drag.window_id,
+            PostedRequest::HostedDrag,
+            &WindowRequest::CarryHostedDrag(drag),
+            carried,
+        )
+    }
+
+    /// Have the desktop carry the drag begun in window `window_id` no
+    /// longer.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn drop_hosted_drag(&mut self, window_id: u64) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::HostedDragDropped,
+            &WindowRequest::DropHostedDrag { window_id },
+            Carried::Nothing,
         )
     }
 

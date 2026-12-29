@@ -13,9 +13,9 @@ mod common;
 use std::fmt::Write as _;
 
 use common::{
-    answering, block, drained_with, initialise, memory_limit, poll, refusal, session_of, slot_size,
-    slots, swi_number, wimp_session, BLOCK, FIRST_NEXT, LIST, MODULES, NAME, NOT_HERE,
-    NULLS_MASKED, SENDS_MOST, TASK, VERSION,
+    answering, block, drained_with, initialise, logged, logger, memory_limit, poll, refusal,
+    session_of, slot_size, slots, swi, swi_number, wimp_session, BLOCK, FIRST_NEXT, LIST, MODULES,
+    NAME, NOT_HERE, NULLS_MASKED, SENDS_MOST, TASK, VERSION,
 };
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{application_slot_of, command, Session, DISC, SLOT_BYTES};
@@ -629,6 +629,38 @@ fn a_poll_word_lies_outside_application_space_and_is_read_where_it_is_asked_firs
         Err(NOT_HERE),
         "nothing: the task would wait"
     );
+}
+
+/// The mask's bits for a poll word meant nothing to RISC OS 2's Wimp, whose
+/// tasks set them: genuine RISC OS 5.30 reads one for those of RISC OS 3 on
+/// alone, and for none at nought.
+#[test]
+fn a_poll_word_is_read_for_a_task_that_knows_of_them_and_says_where() {
+    // What the desktop toy !DeskDuck polls with.
+    const ANYTHING: u32 = 0xFFF9_FFB0;
+    for (version, knows) in [(200, false), (299, false), (300, true), (310, true)] {
+        let mut s = wimp_session();
+        let mut os = s.kernel.os();
+        os.write_terminated(NAME, b"Probe", 0, 64)
+            .expect("its name");
+        let word = os.rma_claim(4).expect("a word in the RMA");
+        os.write_word(word, 7).expect("set");
+        swi(&mut s, wimp::INITIALISE, &[version, TASK, NAME, 0]).expect("a task");
+        drained(&mut s);
+        for mask in [POLL_WORD, POLL_WORD | POLL_WORD_FIRST, ANYTHING] {
+            for (at, reads) in [(word, knows), (0, false), (BLOCK, false)] {
+                if (at, knows) == (BLOCK, true) {
+                    continue;
+                }
+                let polled = swi_number(&mut s, wimp::POLL, &[mask | NULLS_MASKED, BLOCK, 0, at]);
+                assert_eq!(
+                    polled.map(|regs| regs.r[0]),
+                    if reads { Ok(13) } else { Err(NOT_HERE) },
+                    "version {version}, mask {mask:X}, word at {at:X}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1324,7 +1356,7 @@ fn another_task_s_poll_takes_nothing_the_running_one_may_read() {
     assert!(desk.all_over());
     assert_eq!(
         desk.log().last(),
-        Some(&(2, 3, 140, 259)),
+        Some(&(2, 3, 140, 258)),
         "Adjust, pressed and let go between two of its turns"
     );
 }
@@ -2669,29 +2701,6 @@ fn the_filter_manager_calls_its_filters_as_genuine_risc_os_calls_them() {
     assert_eq!(step(6), [(null, 0)], "every one let go");
 }
 
-/// The assembler text of a filter logger at `C%`: routines `f1` to
-/// `f{count}`, each logging its number then R0 to R10 as twelve words, at
-/// most sixty, after the count at `C%`.
-fn filter_logger(count: u32) -> String {
-    let mut text = String::from(
-        "SYS\"OS_Module\",6,,,4096 TO ,,C%:!C%=0\nFOR pass%=0 TO 2 STEP 2:P%=C%+3072:[OPT pass%\n",
-    );
-    for n in 1..=count {
-        writeln!(text, ".f{n} STMFD R13!,{{R0-R11,R14}}:MOV R11,#{n}:B log").expect("written");
-    }
-    text.push_str(
-        "\
-.log LDR R10,[R12]:CMP R10,#60:BHS out
-ADD R10,R10,R10,LSL #1:ADD R10,R12,R10,LSL #4:ADD R10,R10,#4
-STR R11,[R10]:LDMIA R13,{R0-R9}:STMIB R10,{R0-R9}:LDR R0,[R13,#40]:STR R0,[R10,#44]
-LDR R0,[R12]:ADD R0,R0,#1:STR R0,[R12]
-.out LDMFD R13!,{R0-R11,PC}
-]:NEXT
-",
-    );
-    text
-}
-
 /// A window at (200, 200) to (600, 500) on the screen, its work area from
 /// (0, -400) to (400, 0) light grey, with a filled icon at (20, -120) and an
 /// unfilled one at (20, -260), each 100 by 40: made and opened as `V%`.
@@ -2730,19 +2739,6 @@ UNTIL E%=0:ENDPROC
 DEF PROCredraw:SYS\"Wimp_RedrawWindow\",,B% TO R%:WHILE R%:SYS\"Wimp_GetRectangle\",,B% TO R%:ENDWHILE:ENDPROC
 ";
 
-/// What a filter logger at `at` logged: each call's number, then R0 to R10.
-fn filter_calls(desk: &mut Desk, at: u32) -> Vec<[u32; 12]> {
-    let mut os = desk.s.kernel.os();
-    let count = os.read_word(at).expect("the count");
-    (0..count)
-        .map(|n| {
-            let mut call = [0; 12];
-            os.read_words(at + 4 + 48 * n, &mut call).expect("a call");
-            call
-        })
-        .collect()
-}
-
 /// A call's number, R0, R2 and the rectangle in R6 to R9.
 fn told(call: &[u32; 12]) -> (u32, u32, u32, [i32; 4]) {
     let rect = [call[7], call[8], call[9], call[10]].map(u32::cast_signed);
@@ -2754,7 +2750,7 @@ fn the_rectangle_filters_are_told_of_each_rectangle_as_risc_os_5_30_tells_them()
     let mut desk = Desk::new();
     desk.start(
         &RECTANGLE_FILTERED
-            .replace("{logger}", &filter_logger(5))
+            .replace("{logger}", &logger(5))
             .replace("{window}", FILTERED_WINDOW),
     );
     desk.run();
@@ -2776,7 +2772,7 @@ fn the_rectangle_filters_are_told_of_each_rectangle_as_risc_os_5_30_tells_them()
         mark(6).0,
         mark(7).0,
     ];
-    let calls = filter_calls(&mut desk, logger);
+    let calls = logged(&mut desk.s, logger);
     let low = task & 0xFFFF;
     let definition = window - 1;
     assert!(
@@ -2853,7 +2849,7 @@ fn the_copy_filter_is_told_of_each_copy_a_window_s_scroll_move_or_resize_makes()
     let mut desk = Desk::new();
     desk.start(
         &COPY_FILTERED
-            .replace("{logger}", &filter_logger(1))
+            .replace("{logger}", &logger(1))
             .replace("{window}", FILTERED_WINDOW),
     );
     desk.run();
@@ -2867,7 +2863,7 @@ fn the_copy_filter_is_told_of_each_copy_a_window_s_scroll_move_or_resize_makes()
     };
     let (logger, _) = mark(1);
     let (opened, window) = mark(2);
-    let calls = filter_calls(&mut desk, logger);
+    let calls = logged(&mut desk.s, logger);
     let marks = [opened, mark(3).0, mark(4).0, mark(5).0, mark(6).0];
     assert_eq!(marks[0], 0, "its opening copies nothing");
     let copies: Vec<[u32; 8]> = calls
@@ -2937,7 +2933,7 @@ fn the_filter_manager_tells_its_rectangle_filters_the_window_and_its_copy_filter
     let mut desk = Desk::new();
     desk.start(
         &RECTANGLES_MANAGED
-            .replace("{logger}", &filter_logger(5))
+            .replace("{logger}", &logger(5))
             .replace("{window}", FILTERED_WINDOW),
     );
     desk.run();
@@ -2952,7 +2948,7 @@ fn the_filter_manager_tells_its_rectangle_filters_the_window_and_its_copy_filter
     let (logger, task) = mark(1);
     let (drawn, window) = mark(2);
     let (copied, ended) = (mark(3).0, mark(4).0);
-    let calls = filter_calls(&mut desk, logger);
+    let calls = logged(&mut desk.s, logger);
     let shown = [200, 200, 600, 500];
     let low = task & 0xFFFF;
     assert_eq!(

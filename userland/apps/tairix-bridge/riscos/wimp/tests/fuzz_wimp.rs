@@ -4,12 +4,13 @@
 //! noise and of no sprite, and mode changes between them, so the arrow is set
 //! into screens of every eigen factor. A filter it registers is no routine or
 //! one that returns at once: a hostile routine would run whatever it points
-//! at, as RISC OS runs it, and could never return.
+//! at, as RISC OS runs it, and could never return. So is what a dragged box
+//! or object is drawn by.
 //!
-//! A task also drives windows, icons, the caret, redraw and `Wimp_TextOp`
-//! with coordinates at and past every bound a word holds, the desktop's view
-//! of its windows and the pointer over them read as the worker reads them
-//! after each call.
+//! A task also drives windows, icons, the caret, redraw, drags of every kind
+//! and `Wimp_TextOp` with coordinates at and past every bound a word holds,
+//! and polls, the desktop's view of its windows and its drag, and the pointer
+//! over them, read as the worker reads them after each call.
 //!
 //! The invariants, checked after every call:
 //!
@@ -17,6 +18,9 @@
 //!   aborting as it does on RISC OS;
 //! * a mode change is refused only for the screen memory it cannot take
 //!   from a slot grown over the free pool;
+//! * a drag told the desktop is one its protocol carries: every place within
+//!   the desktop's coordinates, its bounds the right way round, its picture
+//!   of the size it says and no larger than the desktop shows;
 //! * `Wimp_SlotSize` still answers: the current slot the space below the
 //!   memory limit, the next a whole number of pages;
 //! * the module, re-initialised after a run, holds none of the RMA it took,
@@ -24,17 +28,21 @@
 
 mod common;
 
+use common::sprites::{self, with_sprites};
 use common::MODULES;
 
 use tairix_fscopy::fixture::Tree;
 use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::session::{command, session, Session, Setup, DISC, SLOT_BYTES};
+use tairix_riscos_kernel::desktop::drag::{DragLook, DRAG_PICTURE_MOST};
+use tairix_riscos_kernel::desktop::wimp::window::{is_backdrop, BACKDROP};
+use tairix_riscos_kernel::desktop::{DesktopScreen, Under, COORD_MOST};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::AreaError;
 use tairix_riscos_kernel::os::{Fail, Regs, Unwind};
-use tairix_riscos_kernel::swi::os::{GET_ENV, WRITE_C};
-use tairix_riscos_kernel::swi::{chunk, wimp, X};
+use tairix_riscos_kernel::swi::os::{GET_ENV, PLOT, SPRITE_OP, WRITE_C};
+use tairix_riscos_kernel::swi::{chunk, drag_a_sprite, drag_an_object, sprite_op, wimp, X};
 
 const SMOKE_RUNS: u64 = 4;
 const CALLS: usize = 200;
@@ -284,14 +292,18 @@ fn sprite_file_tail(rng: &mut Prng) -> String {
     }
 }
 
+/// A routine in the RMA that returns at once.
+fn returning(session: &mut Session) -> u32 {
+    let mut os = session.kernel.os();
+    let returning = os.rma_claim(4).expect("room");
+    os.write_word(returning, MOV_PC_R14)
+        .expect("a routine that returns");
+    returning
+}
+
 fn run(rng: &mut Prng) {
     let mut session = fresh(rng);
-    let returning = session.kernel.os().rma_claim(4).expect("room");
-    session
-        .kernel
-        .os()
-        .write_word(returning, MOV_PC_R14)
-        .expect("a routine that returns");
+    let returning = returning(&mut session);
     let held = common::rma_used(&mut session);
     // Half the runs call as a task, so the calls only a task may make are
     // made with hostile registers too.
@@ -326,6 +338,12 @@ fn run(rng: &mut Prng) {
             let mut registers: Vec<u32> = (0..8).map(|_| hostile(rng)).collect();
             if swi == wimp::REGISTER_FILTER {
                 registers[1] = [0, returning][rng.below(2)];
+            }
+            if swi == wimp::DRAG_BOX && registers[1].cast_signed() > 0 {
+                let window = hostile(rng);
+                let block = drag_block(rng, window, returning);
+                let written = session.kernel.os().write_words(BUFFER, &block);
+                registers[1] = if written.is_ok() { BUFFER } else { 0 };
             }
             if swi == wimp::INITIALISE && rng.below(2) == 0 {
                 let named = session
@@ -411,11 +429,124 @@ fn window_block(rng: &mut Prng, icons: u32) -> Vec<u32> {
     words
 }
 
-/// One call a task makes with extreme coordinates: the window it made, if
-/// it made one.
-fn tasked_call(session: &mut Session, rng: &mut Prng, made: &[u32]) -> Option<u32> {
-    let window = window_of(rng, made);
-    let (swi, registers, block): (u32, Vec<u32>, Vec<u32>) = match rng.below(12) {
+/// The screen in OS units, across and up.
+fn screen(session: &mut Session) -> [u32; 2] {
+    let screen = session.kernel.os().desktop_screen();
+    [screen.width, screen.height].map(|pixels| pixels << screen.eig)
+}
+
+/// A window block of a bare window at the back over all of `screen`, or all
+/// but some, in any colours.
+fn backdrop_block(rng: &mut Prng, screen: [u32; 2]) -> Vec<u32> {
+    let mut words = window_block(rng, 0);
+    let below = [0, 134, 136, 170][rng.below(4)];
+    let [width, height] = screen.map(|side| side + rng.next_u32() % 200);
+    words[..6].copy_from_slice(&[0, below, width, height, 0, 0]);
+    words[7] = [0x8C0, 0x800, 0x8000_0800, rng.next_u32() | 0x800][rng.below(4)];
+    words[10..14].copy_from_slice(&[0, height.wrapping_neg(), width, 0]);
+    words
+}
+
+/// A window opened over all of the screen or nearly, one just made to be a
+/// backdrop or one of those `made`, and drawn on: its handle where it is new.
+fn backdrop(session: &mut Session, rng: &mut Prng, made: &[u32]) -> Option<u32> {
+    let screen = screen(session);
+    let block = backdrop_block(rng, screen);
+    let new = (rng.below(2) == 0).then(|| {
+        let mut os = session.kernel.os();
+        os.write_words(BUFFER, &block).expect("the block");
+        call(session, wimp::CREATE_WINDOW, &[0, BUFFER])
+    });
+    let new = new.and_then(Result::ok).map(|answer| answer.r[0]);
+    let window = new.unwrap_or_else(|| window_of(rng, made));
+    let [x0, y0, x1, y1] = [block[0], block[1], block[2], block[3]];
+    let behind = [u32::MAX, u32::MAX - 1, u32::MAX - 2, window][rng.below(4)];
+    let mut os = session.kernel.os();
+    os.write_words(BUFFER, &[window, x0, y0, x1, y1, 0, 0, behind])
+        .expect("the block");
+    let _ = call(session, wimp::OPEN_WINDOW, &[0, BUFFER]);
+    for _ in 0..rng.below(4) {
+        draw_box(session, rng, window);
+    }
+    new
+}
+
+/// Window `window` updated where a small box of any colour is filled in it,
+/// near the screen's foot so one on another happens.
+fn draw_box(session: &mut Session, rng: &mut Prng, window: u32) {
+    let small = |rng: &mut Prng, most: u32| rng.next_u32() % most;
+    let (x0, y0) = (small(rng, 900), 136 + small(rng, 300));
+    let (x1, y1) = (x0 + 1 + small(rng, 90), y0 + 1 + small(rng, 90));
+    let block = [window, 0, 0xFFFF_0000, 0xFFFF, 0];
+    session
+        .kernel
+        .os()
+        .write_words(BUFFER, &block)
+        .expect("the block");
+    let begun = call(session, wimp::UPDATE_WINDOW, &[0, BUFFER]);
+    let mut more = begun.map_or(0, |answer| answer.r[0]);
+    for _ in 0..64 {
+        if more == 0 {
+            return;
+        }
+        let _ = call(session, wimp::SET_COLOUR, &[rng.next_u32() & 0x7F]);
+        for (code, x, y) in [(4, x0, y0), (101, x1, y1)] {
+            let _ = call(session, PLOT, &[code, x, y]);
+        }
+        let next = call(session, wimp::GET_RECTANGLE, &[0, BUFFER]);
+        more = next.map_or(0, |answer| answer.r[0]);
+    }
+}
+
+/// A drag's block, of `window` and of any type, its box and parent extreme and
+/// what draws it `returning`.
+fn drag_block(rng: &mut Prng, window: u32, returning: u32) -> Vec<u32> {
+    let kind = match rng.below(8) {
+        0 => rng.next_u32() & !0xF | 0xE,
+        _ => u32::try_from(rng.below(16)).unwrap_or(0),
+    };
+    let mut block = vec![window, kind];
+    block.extend(words(rng, 8));
+    block.push(rng.next_u32());
+    block.extend([returning, returning, [0, returning, u32::MAX][rng.below(3)]]);
+    block
+}
+
+/// A SWI, its registers, and the block it is to find at `BUFFER`.
+type Call = (u32, Vec<u32>, Vec<u32>);
+
+/// A picture dragged: a sprite of [`with_sprites`] or one that is not there,
+/// or what a SWI or `returning` draws, its box in a few pixels at times so
+/// that it is drawn, and its limits extreme.
+fn picture_drag(rng: &mut Prng, returning: u32) -> Call {
+    let given = BUFFER + 32;
+    let mut block = words(rng, 8);
+    if rng.below(4) != 0 {
+        let from = [0, 1].map(|_| rng.next_u32() % 1000);
+        let size = [0, 1].map(|_| rng.next_u32() % 90);
+        block[..4].copy_from_slice(&[from[0], from[1], from[0] + size[0], from[1] + size[1]]);
+    }
+    let flags = rng.next_u32() & 0x3_01FF;
+    if rng.below(2) == 0 {
+        let area = [sprites::AREA, 0, 1, sprites::AREA][rng.below(4)];
+        let start = vec![flags, area, sprites::NAME_AT, BUFFER, BUFFER + 16];
+        return (drag_a_sprite::START, start, block);
+    }
+    let renderer = if flags & 1 << 16 != 0 {
+        returning
+    } else {
+        [PLOT, SPRITE_OP][rng.below(2)]
+    };
+    block.extend([sprite_op::BY_NAME | 0x22, sprites::AREA, sprites::NAME_AT]);
+    block.extend(words(rng, 2));
+    block.extend([8, 0, 0, 0, 0]);
+    let start = vec![flags, renderer, given, BUFFER, BUFFER + 16];
+    (drag_an_object::START, start, block)
+}
+
+/// One call on `window` and its icons, on the caret or drawing in it.
+fn window_call(rng: &mut Prng, made: &[u32], window: u32) -> Call {
+    match rng.below(12) {
         0 => {
             let icons = u32::try_from(rng.below(3)).unwrap_or(0);
             (
@@ -495,6 +626,44 @@ fn tasked_call(session: &mut Session, rng: &mut Prng, made: &[u32]) -> Option<u3
             vec![0, BUFFER],
             vec![window],
         ),
+    }
+}
+
+/// One call a task makes with extreme coordinates: the window it made, if
+/// it made one.
+fn tasked_call(session: &mut Session, rng: &mut Prng, made: &[u32], returning: u32) -> Option<u32> {
+    let window = window_of(rng, made);
+    let (swi, registers, block): Call = match rng.below(20) {
+        16 | 17 => return backdrop(session, rng, made),
+        18 => {
+            draw_box(session, rng, window);
+            return None;
+        }
+        19 => {
+            let palette = (0..20).map(|_| rng.next_u32() & 0xF0F0_F000).collect();
+            (wimp::SET_PALETTE, vec![0, BUFFER], palette)
+        }
+        12 => {
+            let tasked = [0, common::TASK][rng.below(2)];
+            let registers = vec![0, BUFFER, tasked, rng.next_u32() & 3];
+            (
+                wimp::DRAG_BOX,
+                registers,
+                drag_block(rng, window, returning),
+            )
+        }
+        13 => picture_drag(rng, returning),
+        14 => {
+            let stop = [
+                (wimp::DRAG_BOX, vec![0, u32::MAX]),
+                (drag_a_sprite::STOP, Vec::new()),
+                (drag_an_object::STOP, Vec::new()),
+            ];
+            let (swi, registers) = stop[rng.below(stop.len())].clone();
+            (swi, registers, Vec::new())
+        }
+        15 => (wimp::POLL, vec![common::NULLS_MASKED, BUFFER], Vec::new()),
+        _ => window_call(rng, made, window),
     };
     {
         let mut os = session.kernel.os();
@@ -511,20 +680,101 @@ fn tasked_call(session: &mut Session, rng: &mut Prng, made: &[u32]) -> Option<u3
     }
 }
 
-/// The desktop's view of every window read as the worker reads it, and the
-/// pointer put over one of them at an extreme place.
+/// The desktop's view of every window and of the drag read as the worker
+/// reads it, and the pointer put over one of them, or where the drag takes
+/// it, at an extreme place.
 fn desktop_read(session: &mut Session, rng: &mut Prng, made: &[u32]) {
     let mut os = session.kernel.os();
     let desktop = os.wimp_desktop().expect("the Window Manager");
     let mut shown = 0usize;
+    let unit = 1 << os.desktop_screen().eig;
+    let _ = (desktop.generation)(&mut os);
+    let mut told = Vec::new();
     (desktop.windows)(&mut os, &mut |view| {
         shown += view.nested.len() + view.title.len() + usize::from(view.caret.is_some());
+        let backdrop = is_backdrop(view.furniture);
+        if backdrop {
+            let [x0, y0, x1, y1] = view.visible;
+            let [width, height] = view.pixels.map(u32::cast_signed);
+            assert_eq!((x1 - x0, y1 - y0), (width * unit, height * unit));
+            assert!(view.furniture == BACKDROP && view.caret.is_none() && view.nested.is_empty());
+        }
+        told.push((view.handle, view.pixels, backdrop));
     });
-    let event = InputEvent::Over {
-        window: window_of(rng, made),
-        x: extreme(rng).cast_signed(),
-        y: extreme(rng).cast_signed(),
-        buttons: u32::try_from(rng.below(8)).unwrap_or(0),
+    let mut damaged = Vec::new();
+    (desktop.damage)(&mut os, &mut |window, first, last| {
+        damaged.push((window, first, last));
+    });
+    let mut line = Vec::new();
+    for (window, first, last) in damaged {
+        let Some(&(_, [width, height], backdrop)) =
+            told.iter().find(|(shown, ..)| *shown == window)
+        else {
+            continue;
+        };
+        assert!(
+            first <= last && last < height,
+            "{first} to {last} of {height}"
+        );
+        let row = first + rng.next_u32() % (last - first + 1);
+        (desktop.line)(&mut os, window, row, &mut line).expect("a row it has");
+        assert_eq!(line.len(), width as usize);
+        let carried = |&pixel: &u32| match pixel >> 24 {
+            0 => !backdrop || pixel == 0,
+            0xFF => backdrop,
+            _ => false,
+        };
+        assert!(line.iter().all(carried), "{backdrop} {line:X?}");
+    }
+    (desktop.drag)(&mut os, &mut |view| {
+        let carried = |place: i32| (-COORD_MOST..=COORD_MOST).contains(&place);
+        let [left, top, right, bottom] = view.bounds;
+        assert!(left <= right && top <= bottom, "{view:?}");
+        let corners = view.corners.iter().flatten();
+        let mut places = view.from.iter().chain(corners).chain(&view.bounds);
+        assert!(places.all(|&place| carried(place)), "{view:?}");
+        match view.look {
+            DragLook::Band {
+                within: Some([left, top, right, bottom]),
+            } => assert!(
+                left <= right
+                    && top <= bottom
+                    && [left, top, right, bottom].map(carried) == [true; 4],
+                "{view:?}"
+            ),
+            DragLook::Picture { size, pixels } => {
+                assert!(size
+                    .iter()
+                    .all(|side| (1..=DRAG_PICTURE_MOST).contains(side)));
+                assert_eq!(pixels.len(), (size[0] * size[1] * 4) as usize);
+                let (words, _) = pixels.as_chunks::<4>();
+                let held = |&[b, g, r, a]: &[u8; 4]| b <= a && g <= a && r <= a;
+                assert!(words.iter().all(held), "premultiplied");
+            }
+            DragLook::Band { within: None } | DragLook::Unseen => {}
+        }
+    });
+    let window = window_of(rng, made);
+    let (x, y) = (extreme(rng).cast_signed(), extreme(rng).cast_signed());
+    let buttons = u32::try_from(rng.below(8)).unwrap_or(0);
+    let event = if rng.below(2) == 0 {
+        InputEvent::Over {
+            window,
+            x,
+            y,
+            buttons,
+        }
+    } else {
+        InputEvent::Dragged {
+            x,
+            y,
+            over: [
+                Under::Nothing,
+                Under::Window(window),
+                Under::BarIcon(window),
+            ][rng.below(3)],
+            buttons,
+        }
     };
     match (desktop.input)(&mut os, event) {
         Ok(()) | Err(Fail::Error(_) | Fail::Unwind(Unwind::Transfer | Unwind::Abort(_))) => {}
@@ -535,10 +785,25 @@ fn desktop_read(session: &mut Session, rng: &mut Prng, made: &[u32]) {
 
 fn tasked_run(rng: &mut Prng) {
     let mut session = fresh(rng);
+    let returning = returning(&mut session);
     common::initialise(&mut session, "Hostile", None);
+    if rng.below(4) != 0 {
+        // Small, so a run draws on windows that cover it as often as not.
+        let bar = [0, 34, 67][rng.below(3)];
+        session.kernel.os().set_desktop_screen(DesktopScreen {
+            width: 640,
+            height: 480 + bar,
+            bar,
+            eig: u32::from(rng.next_u8() % 3),
+            ..DesktopScreen::REFERENCE
+        });
+    }
+    with_sprites(&mut session);
+    let name = [&b"one"[..], b"two", b"four", b"eight", b"none"][rng.below(5)];
+    sprites::named(&mut session, name);
     let mut made = Vec::new();
     for _ in 0..CALLS {
-        if let Some(handle) = tasked_call(&mut session, rng, &made) {
+        if let Some(handle) = tasked_call(&mut session, rng, &made, returning) {
             made.push(handle);
         }
         desktop_read(&mut session, rng, &made);

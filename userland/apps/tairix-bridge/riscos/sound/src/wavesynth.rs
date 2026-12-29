@@ -238,7 +238,7 @@ fn beep(os: &mut Os<'_>, fill: &Fill) -> Result<u8, Fail> {
     }
     let samples = voices::samples(fill).min(usize::from(MOST_SAMPLES));
     let quiet = voices::loudness(os, &sccb);
-    let increment = sccb.increment();
+    let increment = u32::from(sccb.increment());
     let mut phase = sccb.0[1] >> 16;
     let moving = step(samples, fill.period);
     let mut codes = [0; MOST_SAMPLES as usize];

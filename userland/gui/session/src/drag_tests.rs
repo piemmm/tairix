@@ -36,7 +36,7 @@ fn saved() -> PickId {
 }
 
 /// A shell with one application slot and a window holding a primary press.
-fn pressed() -> (DesktopShell, Compositor, WindowId) {
+pub(super) fn pressed() -> (DesktopShell, Compositor, WindowId) {
     let mut shell = shell();
     let mut comp = compositor();
     shell.set_apps(

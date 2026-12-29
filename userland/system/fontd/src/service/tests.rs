@@ -26,7 +26,7 @@ use tairix_visible::is_hidden;
 
 use crate::discovery::discover;
 use crate::discovery::fixtures::{MemoryFamily, MemoryStore, TalliedStore, Tally};
-use crate::service::{FaceCache, FontService, GlyphCache, Maps};
+use crate::service::{FaceCache, FontService, Form, GlyphCache, Maps};
 
 /// A machine with plenty of RAM, so a test that is not about the bound gets
 /// a cache that comfortably holds what it asks for.
@@ -1223,6 +1223,164 @@ fn a_scalar_no_face_maps_costs_each_fallback_face_its_coverage_alone() {
     assert_eq!(store.tally(HEBREW).loads, 0, "the one that does not is not");
 }
 
+/// `text` outlined from `family`: each character's em, advance, contours and
+/// segments.
+fn outlined(svc: &mut FontService<'_>, family: FamilyKey, text: &str) -> Vec<Outlined> {
+    let run: Vec<char> = text.chars().collect();
+    let (_, glyphs) = request_outlines(
+        svc,
+        family,
+        &run,
+        FontWeight::REGULAR,
+        FontStyle::Normal,
+        FontStretch::NORMAL,
+    )
+    .expect("the run outlines");
+    assert_eq!(glyphs.len(), run.len());
+    glyphs
+}
+
+/// What `letters` make drawn side by side.
+fn side_by_side(letters: &[Outlined]) -> Outlined {
+    let first = letters[0];
+    letters[1..].iter().fold(first, |all, letter| {
+        (
+            first.0,
+            all.1 + letter.1,
+            all.2 + letter.2,
+            all.3 + letter.3,
+            first.4,
+        )
+    })
+}
+
+/// A ligature a family has no glyph for is drawn by the family's own letters,
+/// at no cost to its fallback: the desktop's font lacks "ﬁ", which a fallback
+/// face of many megabytes has.
+#[test]
+fn a_ligature_a_family_lacks_is_drawn_by_its_letters_and_no_other_family_is_read() {
+    let (inter, noto) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("noto-sans/NotoSans-Variable.ttf"),
+    );
+    let mut store = TalliedStore {
+        store: MemoryStore {
+            dirs: vec![
+                (
+                    "inter",
+                    MemoryFamily {
+                        manifest: "label = Inter\nkind = proportional\n\
+                                   face = Inter-Variable.ttf\nfallback = test-fallback\n",
+                        faces: vec![(INTER, &inter)],
+                    },
+                ),
+                (
+                    "test-fallback",
+                    MemoryFamily {
+                        manifest: "label = Fallback\nkind = fallback\nface = Noto.ttf\n",
+                        faces: vec![("Noto.ttf", &noto)],
+                    },
+                ),
+            ],
+        },
+        tallies: Vec::new(),
+    };
+    let mut svc = discover_roomy_from(&mut store);
+    let key = FamilyKey::new("inter").expect("a key");
+
+    let glyphs = outlined(&mut svc, key, "\u{FB01}\u{FB04}fil");
+    let (fi, ffl, f, i, l) = (glyphs[0], glyphs[1], glyphs[2], glyphs[3], glyphs[4]);
+    assert_eq!(fi, side_by_side(&[f, i]));
+    assert_eq!(ffl, side_by_side(&[f, f, l]));
+
+    let rendered = |svc: &mut FontService<'_>, ch: char| {
+        request_glyph(svc, key, ch, 200, FontWeight::REGULAR).expect("drawn")
+    };
+    let (fi, fl) = (
+        rendered(&mut svc, '\u{FB01}'),
+        rendered(&mut svc, '\u{FB02}'),
+    );
+    let (f, i) = (rendered(&mut svc, 'f'), rendered(&mut svc, 'i'));
+    assert!(
+        fi.2.abs_diff(f.2 + i.2) <= 1,
+        "{} against {} + {}",
+        fi.2,
+        f.2,
+        i.2
+    );
+    assert_ne!(fi, fl, "each ligature is kept as itself");
+    assert_eq!(
+        fi,
+        rendered(&mut svc, '\u{FB01}'),
+        "and served from the cache so"
+    );
+
+    assert_eq!(store.tally("Noto.ttf"), Tally::default(), "never touched");
+}
+
+/// A family with a ligature's own glyph in any of its faces draws that one,
+/// though an earlier face maps its letters.
+#[test]
+fn a_family_s_own_ligature_is_drawn_before_its_letters() {
+    let (inter, noto) = (
+        asset("inter/Inter-Variable.ttf"),
+        asset("noto-sans/NotoSans-Variable.ttf"),
+    );
+    let mut store = MemoryStore {
+        dirs: vec![(
+            "test-both",
+            MemoryFamily {
+                manifest: "label = Both\nkind = proportional\n\
+                           face = Inter-Variable.ttf\nface = Noto.ttf\n",
+                faces: vec![(INTER, &inter), ("Noto.ttf", &noto)],
+            },
+        )],
+    };
+    let mut svc = discover_roomy(&mut store);
+    let key = FamilyKey::new("test-both").expect("a key");
+    let own = Face::parse(&noto).expect("parses");
+    let glyph = own.glyph_for(0xFB01).expect("Noto Sans has the ligature");
+    let outline = own.glyph_outline(glyph).expect("outlines");
+    let segments = outline.iter().map(|contour| contour.segments.len()).sum();
+    let count = |n: usize| u32::try_from(n).expect("a count");
+    assert_eq!(
+        outlined(&mut svc, key, "\u{FB01}"),
+        [(
+            own.units_per_em().unsigned_abs(),
+            f64::from(own.advance(glyph).expect("an advance")),
+            count(outline.len()),
+            count(segments),
+            Synthesis::NONE,
+        )]
+    );
+}
+
+/// A character cell holds one glyph: a monospace family with no glyph for a
+/// ligature draws the replacement there, never two letters squeezed into one
+/// cell, though its text off the grid is drawn by them.
+#[test]
+fn a_character_cell_is_never_given_a_ligature_s_letters() {
+    let (mono, hebrew, inter) = (
+        asset("mono/Inconsolata-EX.ttf"),
+        asset("mono/NotoSansHebrew-ExtraCondensed.ttf"),
+        asset("inter/Inter-Variable.ttf"),
+    );
+    let mut store = tallied_store(&mono, &hebrew, &inter);
+    let mut svc = discover_roomy_from(&mut store);
+    let key = FamilyKey::new("mono").expect("a key");
+    let glyphs = request_glyphs(
+        &mut svc,
+        key,
+        &['\u{FB01}', char::REPLACEMENT_CHARACTER],
+        28,
+        FontWeight::REGULAR,
+    )
+    .expect("answered");
+    assert_eq!(glyphs[0], glyphs[1]);
+    let outlines = outlined(&mut svc, key, "\u{FB01}fi");
+    assert_eq!(outlines[0], side_by_side(&outlines[1..]));
+}
+
 #[test]
 fn a_scalar_that_draws_nothing_is_answered_empty_without_consulting_a_face() {
     let (mono, hebrew, inter) = (
@@ -1331,7 +1489,7 @@ fn a_face_that_could_not_be_opened_is_set_aside_for_good() {
     let mut face = FaceCache::new(Box::new(crate::discovery::HandleFace::<Unopened>::new(
         None,
     )));
-    assert_eq!(face.covers(u32::from('A')), Maps::No);
+    assert_eq!(face.covers(Form::Own(u32::from('A'))), Maps::No);
     assert!(face.unusable());
 }
 

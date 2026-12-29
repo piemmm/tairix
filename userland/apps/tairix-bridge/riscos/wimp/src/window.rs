@@ -8,10 +8,11 @@
 use alloc::vec::Vec;
 
 use tairix_collections::{BitVec, OrderedMap};
-use tairix_riscos_kernel::desktop::wimp::handle;
+use tairix_riscos_kernel::desktop::wimp::{handle, BAR_HEIGHT};
 use tairix_riscos_kernel::desktop::{coord, held, DesktopScreen, Furniture, OPEN_MOST};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
+use crate::backdrop::Backdrop;
 use crate::colour::GROUND;
 use crate::icon::{self, Icon};
 use crate::messages::{BAD_WINDOW, NESTED_IN_ITSELF, NESTED_TOO_DEEP, NO_WINDOW_ROOM};
@@ -53,8 +54,6 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"Wind");
 /// for the window's definition.
 const RECORD_WORDS: usize = 4;
 
-/// Open where it already stands in the stack.
-const IN_PLACE: u32 = u32::MAX - 2;
 /// `Wimp_OpenWindow`'s and `Wimp_GetWindowState`'s word in R2 naming their
 /// nested forms, R3 a parent and R4 its linkage.
 const NESTED: u32 = crate::task::TASK;
@@ -65,6 +64,15 @@ const LINKAGE: u32 = 0x0FFF_0000;
 const NO_BORDER: u8 = 0xFF;
 /// The work-area colour that leaves a window's background undrawn.
 const NO_BACKGROUND: u8 = 0xFF;
+/// How far above the icon bar a window may end and still cover the screen as
+/// far as it, in OS units.
+const BAR_CLEARANCE: i32 = 32;
+/// What a title bar shows about its text, or beside its icons at the least,
+/// in OS units.
+const TITLE_MARGIN: u32 = 8;
+/// What a window with no least size of its own shows at the least of a title
+/// that is not text, and down where it has no vertical scroll bar.
+const BARE: u32 = 4;
 
 pub(crate) use tairix_riscos_kernel::desktop::wimp::window as flag;
 
@@ -96,8 +104,14 @@ pub(crate) struct Window {
     pub(crate) shown: Option<(Rect, (i32, i32))>,
     /// Its title's text, read where its task's memory is.
     pub(crate) title_text: Vec<u8>,
+    /// How wide that is in the desktop's face, in OS units, as it was last
+    /// opened, where that bounds how narrow it is made.
+    title_width: u32,
     /// The rows of its surface drawn on since the desktop was last told.
     pub(crate) damaged: BitVec,
+    /// What is drawn on it, all the desktop shows of it where it stands for
+    /// the desktop itself.
+    pub(crate) backdrop: Option<Backdrop>,
     /// The caret it last held, which the input focus coming back gives it.
     pub(crate) kept_caret: Option<crate::caret::Caret>,
     /// The window it is nested in, none for a top-level one.
@@ -165,21 +179,24 @@ impl Workspace {
     }
 }
 
-/// The furniture `flags` give, whichever form they take, as a new-format
-/// window's bits 24 to 30.
-const fn furniture_of(flags: u32) -> u32 {
-    if flags & flag::NEW_FORMAT != 0 {
-        return flags & FURNITURE_BITS;
-    }
+/// A new-format window's furniture bits, which either form is kept with.
+const FURNITURE_BITS: u32 = 0x7F00_0000;
+/// An old-format window's furniture bits.
+const OLD_FURNITURE: u32 =
+    flag::TITLE_OLD | flag::VSCROLL_OLD | flag::HSCROLL_OLD | flag::NO_BACK_CLOSE_OLD;
+
+/// The furniture an old-format window of `flags` has, as RISC OS 5.30 gives
+/// it: its toggle-size icon goes with its vertical scroll bar.
+const fn furniture_of_old(flags: u32) -> u32 {
     let mut furniture = 0;
     if flags & flag::TITLE_OLD != 0 {
         furniture |= flag::TITLE;
         if flags & flag::NO_BACK_CLOSE_OLD == 0 {
-            furniture |= flag::BACK | flag::CLOSE | flag::TOGGLE;
+            furniture |= flag::BACK | flag::CLOSE;
         }
     }
     if flags & flag::VSCROLL_OLD != 0 {
-        furniture |= flag::VSCROLL;
+        furniture |= flag::VSCROLL | flag::TOGGLE;
     }
     if flags & flag::HSCROLL_OLD != 0 {
         furniture |= flag::HSCROLL;
@@ -190,23 +207,24 @@ const fn furniture_of(flags: u32) -> u32 {
     furniture
 }
 
-/// A new-format window's furniture bits.
-const FURNITURE_BITS: u32 = 0x7F00_0000;
-/// An old-format window's furniture bits.
-const OLD_FURNITURE: u32 =
-    flag::TITLE_OLD | flag::VSCROLL_OLD | flag::HSCROLL_OLD | flag::NO_BACK_CLOSE_OLD;
-
-/// The flags a window of `old` takes when `Wimp_OpenWindow` gives it `given`,
-/// as the Nested Window Manager has it: the Wimp's own state kept; an
-/// old-format window's furniture bits brought into the new form, a new-format
-/// one's old bits cleared.
-const fn reflagged(old: u32, given: u32) -> u32 {
-    let flags = (given & !flag::STATE) | (old & flag::STATE);
-    if flags & flag::NEW_FORMAT == 0 {
-        (flags & !FURNITURE_BITS) | furniture_of(flags)
+/// The flags a window given `flags` keeps, as RISC OS 5.30 keeps them: its
+/// furniture in the new form's bits, an old-format window's own bits for it
+/// too, and none of either where it is not `bordered`.
+const fn kept(flags: u32, bordered: bool) -> u32 {
+    let bare = flags & !(FURNITURE_BITS | OLD_FURNITURE);
+    if !bordered {
+        bare
+    } else if flags & flag::NEW_FORMAT != 0 {
+        bare | flags & FURNITURE_BITS
     } else {
-        flags & !OLD_FURNITURE
+        bare | flags & OLD_FURNITURE | furniture_of_old(flags)
     }
+}
+
+/// Whether a window of `colours` has a border, and so furniture: its title
+/// colour is not 255.
+const fn bordered(colours: [u8; 8]) -> bool {
+    colours[0] != NO_BORDER
 }
 
 impl Window {
@@ -218,14 +236,14 @@ impl Window {
             .filter(|icon| !icon.deleted())
     }
 
-    /// Which of the furniture it has, whichever form its flags take.
+    /// Which of the furniture it has.
     pub(crate) const fn furniture(&self) -> u32 {
-        furniture_of(self.flags)
+        self.flags & FURNITURE_BITS
     }
 
-    /// Whether it has a border: none where its title colour is 255.
+    /// Whether it has a border.
     pub(crate) const fn bordered(&self) -> bool {
-        self.colours[0] != NO_BORDER
+        bordered(self.colours)
     }
 
     /// The width of its one-pixel border, none where it has none.
@@ -249,6 +267,54 @@ impl Window {
             NO_BACKGROUND => None,
             colour => Some(colour),
         }
+    }
+
+    /// The Wimp colour that shows in its work area where nothing is drawn.
+    pub(crate) fn ground(&self) -> u8 {
+        self.work_area_colour().unwrap_or(GROUND)
+    }
+
+    /// Whether it stands for the desktop itself on `screen`: at the back,
+    /// with nothing of its own but its work area and a border, over all of
+    /// the screen above the icon bar.
+    fn stands_for_desktop(&self, screen: &DesktopScreen) -> bool {
+        let whole = crate::canvas::whole(screen);
+        let shows = self.outline(screen.furniture);
+        self.flags & flag::BACKDROP != 0
+            && self.furniture() == 0
+            && self.children.is_empty()
+            && shows.x0 <= whole.x0
+            && shows.y0 <= BAR_HEIGHT + BAR_CLEARANCE
+            && shows.x1 >= whole.x1
+            && shows.y1 >= whole.y1
+    }
+
+    /// Where the desktop shows it, a pixel `1 << eig` OS units, and in how
+    /// many pixels across and down: where what is drawn on it lies for one
+    /// standing for the desktop. None where nothing shows.
+    pub(crate) fn shows_at(&self, eig: u32) -> Option<(Rect, [u32; 2])> {
+        let surface = self.surface?;
+        let Some(backdrop) = &self.backdrop else {
+            return Some((self.visible, [surface.width, surface.height]));
+        };
+        let picture = backdrop.picture()?;
+        let units = |pixels: u32| pixels.cast_signed().saturating_mul(1 << eig);
+        let left = self.visible.x0.saturating_add(units(picture.x));
+        let top = self.visible.y1.saturating_sub(units(picture.y));
+        let shows = Rect::new(
+            left,
+            top.saturating_sub(units(picture.height)),
+            left.saturating_add(units(picture.width)),
+            top,
+        );
+        Some((shows, [picture.width, picture.height]))
+    }
+
+    /// The top left corner of what the desktop shows of it, which the desktop
+    /// measures places in it from.
+    pub(crate) fn shown_corner(&self, eig: u32) -> (i32, i32) {
+        let shows = self.shows_at(eig).map_or(self.visible, |(shows, _)| shows);
+        (shows.x0, shows.y1)
     }
 
     /// Its work area's extent on the screen.
@@ -292,22 +358,135 @@ impl Window {
 
     /// The outline its furniture gives it on a desktop of `furniture`.
     pub(crate) fn outline(&self, furniture: Furniture) -> Rect {
+        self.outlined(self.visible, furniture)
+    }
+
+    /// The outline its furniture gives it there, showing at `shows`.
+    pub(crate) fn outlined(&self, shows: Rect, furniture: Furniture) -> Rect {
+        around(shows, self.sides(furniture))
+    }
+
+    /// What its furniture takes to the left of its visible area, below it, to
+    /// its right and above it.
+    fn sides(&self, furniture: Furniture) -> [i32; 4] {
         let has = self.furniture();
         let border = self.border(furniture);
         let side = |bit: u32, bar: u32| if has & bit == 0 { border } else { bar };
-        let border = border.cast_signed();
-        Rect::new(
-            self.visible.x0.saturating_sub(border),
-            self.visible
-                .y0
-                .saturating_sub(side(flag::HSCROLL, furniture.horizontal_bar).cast_signed()),
-            self.visible
-                .x1
-                .saturating_add(side(flag::VSCROLL, furniture.vertical_bar).cast_signed()),
-            self.visible
-                .y1
-                .saturating_add(side(flag::TITLE, furniture.title).cast_signed()),
+        [
+            border,
+            side(flag::HSCROLL, furniture.horizontal_bar),
+            side(flag::VSCROLL, furniture.vertical_bar),
+            side(flag::TITLE, furniture.title),
+        ]
+        .map(u32::cast_signed)
+    }
+
+    /// Whether its title's width bounds how narrow it is made: it names no
+    /// least width of its own.
+    fn as_wide_as_its_title(&self) -> bool {
+        self.min_size[0] == 0 && self.furniture() & flag::TITLE != 0
+    }
+
+    /// The least its visible area is made, across and down, as RISC OS 5.30
+    /// was probed making it: what it names, or room for its title and for its
+    /// scroll bars where it names nothing that way; and room for the icons at
+    /// their ends whatever it names.
+    pub(crate) fn least(&self, furniture: Furniture) -> (i32, i32) {
+        let has = |bit: u32| self.furniture() & bit != 0;
+        let icon = |present: bool, bar: u32| {
+            if present {
+                bar.saturating_sub(furniture.border)
+            } else {
+                0
+            }
+        };
+        // Its two arrows, and a well as long as it is wide.
+        let bar = |named: u32, wide: u32| {
+            if named == 0 {
+                2 * icon(true, wide) + wide + furniture.border
+            } else {
+                0
+            }
+        };
+        let [across, down] = self.min_size.map(u32::from);
+        let (upright, level) = (has(flag::VSCROLL), has(flag::HSCROLL));
+        let title = if has(flag::TITLE) {
+            let icons: u32 = [
+                has(flag::BACK),
+                has(flag::CLOSE),
+                has(flag::TOGGLE) && !upright,
+            ]
+            .map(|had| icon(had, furniture.title))
+            .iter()
+            .sum();
+            let shown = match (across, self.title_flags & icon::flag::TEXT) {
+                (0, 0) => BARE,
+                (0, _) => self.title_width + TITLE_MARGIN,
+                _ => 0,
+            };
+            let beside = if icons == 0 { 0 } else { TITLE_MARGIN };
+            icons + shown.max(beside)
+        } else {
+            0
+        };
+        let along = if level {
+            bar(across, furniture.horizontal_bar)
+                + icon(has(flag::ADJUST) && !upright, furniture.vertical_bar)
+        } else {
+            0
+        };
+        let beside = if upright {
+            bar(down, furniture.vertical_bar)
+                + icon(has(flag::ADJUST) && !level, furniture.horizontal_bar)
+                + icon(has(flag::TOGGLE) && !has(flag::TITLE), furniture.title)
+        } else if down == 0 {
+            BARE
+        } else {
+            0
+        };
+        (
+            across.max(title).max(along).cast_signed(),
+            down.max(beside).cast_signed(),
         )
+    }
+
+    /// How large it is made asked to be `asked`, across and down: no larger
+    /// than its extent nor smaller than its least, in whole pixels of `unit`
+    /// OS units, and, `within` a rectangle its sides are to fit in, no larger
+    /// than leaves them room.
+    pub(crate) fn sized(
+        &self,
+        asked: (i32, i32),
+        (furniture, unit): (Furniture, i32),
+        within: Option<([i32; 4], Rect)>,
+    ) -> (i32, i32) {
+        let least = self.least(furniture);
+        let whole = |units: i32| units & !(unit - 1);
+        let mut width = asked.0.min(self.extent.width()).max(whole(least.0));
+        let mut height = asked.1.min(self.extent.height()).max(whole(least.1));
+        if let Some(([left, below, right, above], bounds)) = within {
+            width = width.min(bounds.width().saturating_sub(left + right));
+            height = height.min(bounds.height().saturating_sub(below + above));
+        }
+        (width.max(0), height.max(0))
+    }
+
+    /// What it is kept within as `keep` says, by the edges given, its sides
+    /// around it: none where it may leave it.
+    pub(crate) fn kept(&self, keep: Keep, furniture: Furniture) -> Option<([i32; 4], Rect, Edges)> {
+        if self.flags & flag::NO_BOUNDS != 0 {
+            return None;
+        }
+        let sides = self.sides(furniture);
+        Some(match keep {
+            Keep::Screen(bounds, _) if self.brought_on() => (sides, bounds, Edges::ALL),
+            Keep::Screen(bounds, edges) => (sides, bounds, edges),
+            // Its border alone may lie past its parent's work area.
+            Keep::Within(bounds) => {
+                let border = self.border(furniture).cast_signed();
+                (sides.map(|side| side - border), bounds, Edges::ALL)
+            }
+        })
     }
 
     /// The definition's 88 bytes, its state as it stands, its flags `flags`.
@@ -483,6 +662,20 @@ impl Windows {
         }
     }
 
+    /// What a window nested in `parent`, or top-level, is kept within: that
+    /// parent's work area, or `screen` above its icon bar by `edges`.
+    pub(crate) fn keep(
+        &self,
+        parent: Option<u32>,
+        edges: Edges,
+        screen: &DesktopScreen,
+    ) -> Option<Keep> {
+        Some(match parent {
+            Some(parent) => Keep::Within(self.get(parent)?.work_on_screen()),
+            None => Keep::Screen(crate::canvas::above_bar(screen), edges),
+        })
+    }
+
     /// The stack window `handle` is placed in: its parent's nested windows,
     /// or the top-level stack.
     pub(crate) fn siblings_of(&self, handle: u32) -> &[u32] {
@@ -501,29 +694,40 @@ impl Windows {
         }
     }
 
-    /// `handle` placed in its stack as `behind` asks, room for it there
-    /// already kept.
+    /// `handle` placed in its stack as `behind` asks, as RISC OS 5.30 was
+    /// probed placing it, room for it there already kept: behind itself, it
+    /// stays where it is; behind every window, in front of the first of those
+    /// at the back; behind none there is, frontmost.
     fn restack(&mut self, handle: u32, behind: u32) {
+        let stack = self.siblings_of(handle);
+        let at = stack.iter().position(|&open| open == handle);
+        if behind == handle && at.is_some() {
+            return;
+        }
+        let at_back = |other: u32| {
+            self.get(other)
+                .is_some_and(|window| window.flags & flag::BACKDROP != 0)
+        };
+        let mut others = stack.iter().copied().filter(|&open| open != handle);
+        let place = match behind {
+            handle::NONE => 0,
+            handle::BENEATH => others.count(),
+            handle::BACKMOST => others.take_while(|&open| !at_back(open)).count(),
+            other => others.position(|open| open == other).map_or(0, |at| at + 1),
+        };
         let parent = self.get(handle).and_then(|window| window.parent);
         let Some(stack) = self.stack_mut(parent) else {
             return;
         };
-        let at = stack.iter().position(|&open| open == handle);
-        if (behind == IN_PLACE || behind == handle) && at.is_some() {
-            return;
-        }
         if let Some(at) = at {
             stack.remove(at);
         }
-        let place = match behind {
-            handle::NONE => 0,
-            handle::BACKMOST => stack.len(),
-            other => stack
-                .iter()
-                .position(|&open| open == other)
-                .map_or(0, |at| at + 1),
-        };
         stack.insert(place, handle);
+        // One with a window nested in it no longer stands for the desktop,
+        // whether or not what follows finds the memory to show it.
+        if let Some(parent) = parent.and_then(|parent| self.get_mut(parent)) {
+            parent.backdrop = None;
+        }
     }
 
     /// `handle` taken out of its stack.
@@ -776,7 +980,7 @@ fn made_window(
         owner,
         visible: Rect::from_words(words(at::VISIBLE)),
         scroll: (coord(word(at::SCROLL)), coord(word(at::SCROLL + 4))),
-        flags: (word(at::FLAGS) & !flag::STATE) | flag::FORCE_ONCE,
+        flags: kept(word(at::FLAGS) & !flag::STATE, bordered(colours)) | flag::FORCE_ONCE,
         colours,
         extent: Rect::from_words(words(at::EXTENT)),
         title_flags: word(at::TITLE_FLAGS),
@@ -787,8 +991,10 @@ fn made_window(
         icons,
         invalid: Region::new(),
         surface: None,
+        backdrop: None,
         shown: None,
         title_text,
+        title_width: 0,
         damaged: BitVec::new(),
         kept_caret: None,
         parent: None,
@@ -867,6 +1073,7 @@ pub(crate) fn open(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         flags,
         edges: crate::configure::screen_edges(os)?,
     };
+    measure_title(os, handle)?;
     retree(os, handle, parent, |windows, screen| {
         reopen(windows, handle, placing, screen)
     })?;
@@ -882,6 +1089,21 @@ pub(crate) fn open(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         ]
     })?;
     os.write_words(at + 4, &opened)
+}
+
+/// Window `handle`'s title measured, where it bounds how narrow it is made.
+fn measure_title(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    let title = with_window(os, handle, |window| {
+        window
+            .as_wide_as_its_title()
+            .then(|| tairix_util::fallible::copied(&window.title_text))
+    })?;
+    let Some(text) = title else {
+        return Ok(());
+    };
+    let text = text.ok_or_else(|| os.no_memory())?;
+    let width = crate::render::desktop_text_width(os, &text)?;
+    with_window(os, handle, |window| window.title_width = width)
 }
 
 /// What `Wimp_OpenWindow` asks of a window.
@@ -1024,11 +1246,12 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
     if tell {
         tell_copy(os, handle)?;
     }
-    let eig = os.desktop_screen().eig;
+    let screen = os.desktop_screen();
+    let eig = screen.eig;
     let open = crate::with(os, |wimp| wimp.windows.shows(handle))?;
-    let ground = with_window(os, handle, |window| window.work_area_colour())?;
+    let ground = with_window(os, handle, |window| window.ground())?;
     // A pixel of a surface is `&00BBGGRR`.
-    let ground = crate::colour::shown(os, ground.unwrap_or(GROUND).into())? >> 8;
+    let ground = crate::colour::shown(os, ground.into())? >> 8;
     let (held, visible, scroll, shown) = with_window(os, handle, |window| {
         (
             window.surface.take(),
@@ -1038,6 +1261,7 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
         )
     })?;
     if !open {
+        with_window(os, handle, |window| window.backdrop = None)?;
         crate::redraw::end_for(os, handle)?;
         return held.map_or(Ok(()), |held| surface::release(os, held));
     }
@@ -1053,7 +1277,10 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
         Ok(fitted) => fitted,
         Err(fail) => {
             // Nothing to draw it in: it is drawn whole once there is.
-            with_window(os, handle, |window| window.invalid.clear())?;
+            with_window(os, handle, |window| {
+                window.invalid.clear();
+                window.backdrop = None;
+            })?;
             return Err(fail);
         }
     };
@@ -1065,6 +1292,11 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
     with_window(os, handle, |window| {
         window.surface = Some(made);
         window.shown = Some((visible, scroll));
+        if !window.stands_for_desktop(&screen) {
+            window.backdrop = None;
+        } else if damaged.is_some() || window.backdrop.is_none() {
+            window.backdrop = Backdrop::new(ground, (made.width, made.height));
+        }
         if let Some(damaged) = damaged {
             window.damaged = damaged;
         }
@@ -1119,15 +1351,13 @@ fn reopen(
     if was_parent != placing.parent {
         windows.detach(handle);
     }
-    let keep = match placing.parent {
-        Some(parent) => Keep::Within(windows.get(parent)?.work_on_screen()),
-        None => Keep::Screen(crate::canvas::whole(&screen), placing.edges),
-    };
+    let keep = windows.keep(placing.parent, placing.edges, &screen)?;
     let window = windows.get_mut(handle)?;
     window.parent = placing.parent;
     window.linkage = placing.linkage;
     if let Some(flags) = placing.flags {
-        window.flags = reflagged(window.flags, flags);
+        let state = window.flags & flag::STATE;
+        window.flags = kept(flags & !flag::STATE, window.bordered()) | state;
     }
     place(window, placing.asked, placing.scroll, keep, screen);
     window.flags = (window.flags | flag::OPEN) & !flag::FORCE_ONCE;
@@ -1153,7 +1383,7 @@ pub(crate) struct Edges {
 }
 
 impl Edges {
-    const ALL: Self = Self {
+    pub(crate) const ALL: Self = Self {
         left_and_top: true,
         right_and_bottom: true,
     };
@@ -1177,9 +1407,20 @@ pub(crate) const fn work_origin(visible: Rect, scroll: (i32, i32)) -> (i32, i32)
     )
 }
 
-/// `window` given `asked` and `scroll`: no larger than its extent, no smaller
-/// than its least size, scrolled within its extent and, unless it may leave
-/// it, held as `keep` says.
+/// `visible` with `sides` around it: to its left, below it, to its right and
+/// above it.
+const fn around(visible: Rect, [left, below, right, above]: [i32; 4]) -> Rect {
+    Rect::new(
+        visible.x0.saturating_sub(left),
+        visible.y0.saturating_sub(below),
+        visible.x1.saturating_add(right),
+        visible.y1.saturating_add(above),
+    )
+}
+
+/// `window` given `asked` and `scroll`: no larger than its extent but no
+/// smaller than its least size, scrolled within its extent and, unless it may
+/// leave it, held as `keep` says and no larger than fits there.
 /// Each edge lies on a pixel's, `1 << eig` OS units, as RISC OS lays windows.
 pub(crate) fn place(
     window: &mut Window,
@@ -1189,34 +1430,23 @@ pub(crate) fn place(
     screen: DesktopScreen,
 ) {
     let (asked, scroll) = (asked.held(), (held(scroll.0), held(scroll.1)));
-    let furniture = screen.furniture;
-    let snap = |units: i32| units & !((1 << screen.eig) - 1);
+    let unit = 1 << screen.eig;
+    let snap = |units: i32| units & !(unit - 1);
     let extent = window.extent;
-    let width = asked
-        .width()
-        .max(i32::from(window.min_size[0]))
-        .min(extent.width())
-        .max(0);
-    let height = asked
-        .height()
-        .max(i32::from(window.min_size[1]))
-        .min(extent.height())
-        .max(0);
+    let kept = window.kept(keep, screen.furniture);
+    let (width, height) = window.sized(
+        (asked.width(), asked.height()),
+        (screen.furniture, unit),
+        kept.map(|(sides, bounds, _)| (sides, bounds)),
+    );
     let mut visible = Rect::new(
         snap(asked.x0),
         snap(asked.y1 - height),
         snap(asked.x0 + width),
         snap(asked.y1),
     );
-    if window.flags & flag::NO_BOUNDS == 0 {
-        window.visible = visible;
-        let (held, bounds, edges) = match keep {
-            Keep::Screen(bounds, _) if window.brought_on() => {
-                (window.outline(furniture), bounds, Edges::ALL)
-            }
-            Keep::Screen(bounds, edges) => (window.outline(furniture), bounds, edges),
-            Keep::Within(bounds) => (visible, bounds, Edges::ALL),
-        };
+    if let Some((sides, bounds, edges)) = kept {
+        let held = around(visible, sides);
         let dx = if edges.right_and_bottom && held.x1 > bounds.x1 {
             bounds.x1 - held.x1
         } else {
@@ -1471,25 +1701,21 @@ pub(crate) fn get_outline(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> 
     os.write_words(at + 4, &outline.words())
 }
 
-/// `Wimp_SetExtent`: window R0's work area made R1's block's, a window open
-/// then kept to it where it stands.
+/// `Wimp_SetExtent`: window R0's work area made R1's block's. A window open
+/// stays as it is until it is next opened, as RISC OS 5.30 leaves one, though
+/// it shows more than there now is.
 pub(crate) fn set_extent(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let handle = regs.r[0];
     let mut words = [0; 4];
     os.read_words(regs.r[1], &mut words)?;
     let extent = Rect::from_words(words);
-    let open = crate::with(os, |wimp| {
+    let set = crate::with(os, |wimp| {
         let windows = &mut wimp.windows;
-        let window = windows.get_mut(handle)?;
-        window.extent = extent;
-        let open = window.is_open();
+        windows.get_mut(handle)?.extent = extent;
         windows.changed();
-        Some(open)
+        Some(())
     })?;
-    if !open.ok_or_else(|| bad_window(os))? {
-        return Ok(());
-    }
-    reopen_in_place(os, handle)
+    set.ok_or_else(|| bad_window(os))
 }
 
 /// Window `handle` opened again where it stands, kept to its extent and the
@@ -1501,7 +1727,7 @@ pub(crate) fn reopen_in_place(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> 
         let placing = Placing {
             asked: window.visible,
             scroll: window.scroll,
-            behind: IN_PLACE,
+            behind: handle,
             parent: window.parent,
             linkage: window.linkage,
             flags: None,

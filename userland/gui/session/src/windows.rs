@@ -23,7 +23,6 @@ use alloc::vec::Vec;
 use tairix_abi::desktop::{DesktopInfo, DesktopText, Motion};
 use tairix_abi::driver::display::{DamageList, DamageRect, DisplayMode};
 use tairix_abi::input::KeyInput;
-use tairix_abi::window_ipc::HostedSlot;
 use tairix_abi::window_ipc::LandingStep;
 use tairix_abi::window_ipc::{
     encode_screensaver_reply, AppBar, AppMenu, ClipboardHeld, ClipboardKind, CursorShape,
@@ -33,7 +32,10 @@ use tairix_abi::window_ipc::{
     SystemTask, TerrainPlate, ToolOver, WindowEvent, WindowFurniture, WindowRegion, WindowView,
     MENU_OPEN_REVISION, WINDOW_SCREENSAVER_REPLY_MAX,
 };
-use tairix_abi::window_ipc::{AppMenuItemId, MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{AppMenuItemId, AttachedOn, MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{
+    HostedDrag, HostedDragLook, HostedDragOver, HostedPicture, HostedSlot,
+};
 use tairix_abi::{AppIdentity as AttestedApp, BundleId, Errno, ProcId};
 use tairix_browse::DirectorySource;
 use tairix_controls::{
@@ -41,13 +43,14 @@ use tairix_controls::{
 };
 use tairix_display::{winframe, FrameRing, OnScreen, SharedFrame};
 use tairix_icon::{ArtworkOutcome, IconKind, IconRequest};
+use tairix_input::wire::modifiers_to_abi;
 use tairix_log::{EventId, Field, FieldValue};
 use tairix_theme::CursorKind;
 use tairix_wallpaper::DesktopSettings;
 use tairix_window::{
     Activation, AlertOpen, AttachedSpec, AuthoriseFor, ClientRegion, CursorSetName, DialogSpec,
-    HandOverDesk, HostedAsk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, WallpaperName,
-    WindowHost,
+    HandOverDesk, HostedAsk, OpenEntry, PlacedFile, PreviewSize, ToolSpec, UnderDrag,
+    WallpaperName, WindowHost,
 };
 
 use crate::documents::{self, before, DocumentsAsk, DocumentsFolders};
@@ -64,7 +67,7 @@ use tairix_wm::{
 };
 
 use crate::alert::{alert_title, app_speaker, dialog_title, Alerts, Speaker, ALERT_ARM_NS};
-use crate::apps::{AppBarBridge, BundleIndex};
+use crate::apps::{AppBarBridge, AppGroup, BundleIndex};
 use crate::clipboard::ClipboardService;
 use crate::confirm::ConfirmPrompt;
 use crate::elevate::{AuthoriseDesk, AuthorisePrompt};
@@ -183,6 +186,13 @@ pub const HOSTED_MENU_REFUSED: EventId = EventId(20_052);
 
 /// The exact message [`HOSTED_MENU_REFUSED`] is emitted with.
 pub const HOSTED_MENU_REFUSED_MESSAGE: &str = "hosted menu refused";
+
+/// Event id of a guest's drag an application asked carried, refused because
+/// its signed manifest does not declare it hosts a foreign desktop.
+pub const HOSTED_DRAG_REFUSED: EventId = EventId(20_059);
+
+/// The exact message [`HOSTED_DRAG_REFUSED`] is emitted with.
+pub const HOSTED_DRAG_REFUSED_MESSAGE: &str = "hosted drag refused";
 
 /// Event id of an application's request to open a window at a place of its
 /// asking, refused because its signed manifest does not declare it hosts a
@@ -506,6 +516,10 @@ enum Standing {
     /// A window kept at its offset from the compositor window it is attached
     /// to, which its application places.
     Attached(WindowId),
+    /// A window attached to the desktop, behind every other: where its
+    /// application has it on the work area, and where it goes with the next
+    /// frame it presents.
+    OnDesktop { at: Point, next: Point },
     /// A desktop layer surface, placed by depth rather than among its
     /// owner's windows.
     Layer,
@@ -516,7 +530,7 @@ impl Standing {
     /// its own.
     const fn parent(self) -> Option<WindowId> {
         match self {
-            Self::TopLevel | Self::Layer => None,
+            Self::TopLevel | Self::Layer | Self::OnDesktop { .. } => None,
             Self::Popup(parent)
             | Self::Tool(parent)
             | Self::Dialog(parent)
@@ -714,6 +728,69 @@ impl SessionWindows {
         self.by_wm.get(&wm).copied()
     }
 
+    /// What the owner of the window shown as `window` is told its pointer did
+    /// at `local` in its client: for the press a guest's drag is carried from,
+    /// by the drag's places, `own` saying what of what lies under the pointer
+    /// is the owner's. None for a window no application is served.
+    #[must_use]
+    pub fn pointer_event(
+        &self,
+        (shell, compositor, strip): (&DesktopShell, &Compositor, &[AppGroup]),
+        (window, local): (WindowId, Point),
+        (action, at_ns): (PointerAction, u64),
+        own: impl FnOnce(u64, UnderDrag) -> HostedDragOver,
+    ) -> Option<WindowEvent> {
+        let window_id = self.ipc_id(window)?;
+        let modifiers = modifiers_to_abi(shell.modifiers());
+        if let Some(at) = shell.guest_drag_spot(window) {
+            return Some(WindowEvent::HostedDrag {
+                window_id,
+                at,
+                over: own(window_id, self.under_pointer(shell, compositor, strip)),
+                action,
+                modifiers,
+            });
+        }
+        Some(WindowEvent::Pointer {
+            window_id,
+            x: u32::try_from(local.x).ok()?,
+            y: u32::try_from(local.y).ok()?,
+            action,
+            modifiers,
+            at_ns,
+        })
+    }
+
+    /// What of an application's the pointer is over: the client of a window
+    /// nothing holds, or a guest's slot on the bar.
+    fn under_pointer(
+        &self,
+        shell: &DesktopShell,
+        compositor: &Compositor,
+        strip: &[AppGroup],
+    ) -> UnderDrag {
+        let at = shell.router().pointer();
+        let Some(over) = compositor.window_at(at) else {
+            return UnderDrag::Nothing;
+        };
+        if let Some(window_id) = self.ipc_id(over) {
+            let inside = compositor
+                .window_client_rect(over)
+                .is_some_and(|client| client.contains(at));
+            return if inside && !self.is_held(window_id) {
+                UnderDrag::Window(window_id)
+            } else {
+                UnderDrag::Nothing
+            };
+        }
+        let taskbar = shell.session().taskbar();
+        taskbar
+            .app_slot_at(at, compositor.scale())
+            .and_then(|index| strip.get(index))
+            .and_then(|group| Some(UnderDrag::Slot(group.owner, group.hosted?)))
+            .unwrap_or(UnderDrag::Nothing)
+    }
+
     /// Note an app-ward event the seat delivered: a key or a button press is
     /// the user working in its window. A release or a modifier change is not:
     /// a window that took the keyboard by opening receives the release of a
@@ -721,7 +798,9 @@ impl SessionWindows {
     pub fn note_delivered(&mut self, event: &WindowEvent) {
         let pressed = match event {
             WindowEvent::Key { key, .. } => matches!(key, KeyInput::Pressed { .. }),
-            WindowEvent::Pointer { action, .. } => matches!(action, PointerAction::Pressed(_)),
+            WindowEvent::Pointer { action, .. } | WindowEvent::HostedDrag { action, .. } => {
+                matches!(action, PointerAction::Pressed(_))
+            }
             _ => false,
         };
         if pressed {
@@ -773,7 +852,10 @@ impl SessionWindows {
             match record.standing {
                 Standing::Popup(owner) | Standing::Tool(owner) => self.holds.holder(owner),
                 Standing::Attached(parent) => self.holder_of(parent),
-                Standing::TopLevel | Standing::Dialog(_) | Standing::Layer => None,
+                Standing::TopLevel
+                | Standing::Dialog(_)
+                | Standing::Layer
+                | Standing::OnDesktop { .. } => None,
             }
         })
     }
@@ -825,6 +907,18 @@ impl SessionWindows {
     pub fn refit(&mut self, compositor: &mut Compositor, work_area: Rect) {
         let resized = compositor.refit_windows(work_area);
         self.owe_resized(resized);
+        self.replace_on_desktop(compositor, work_area);
+    }
+
+    /// Every window attached to the desktop put back at its place on
+    /// `work_area`, which is its application's to choose however the screen
+    /// changes.
+    fn replace_on_desktop(&self, compositor: &mut Compositor, work_area: Rect) {
+        for record in self.records.values() {
+            if let Standing::OnDesktop { at, .. } = record.standing {
+                compositor.move_window(record.wm, on_work_area(work_area, at));
+            }
+        }
     }
 
     /// Put back where `before` says every window a change of size moved and
@@ -838,6 +932,7 @@ impl SessionWindows {
     ) {
         let resized = compositor.restore_placements(before, after, work_area);
         self.owe_resized(resized);
+        self.replace_on_desktop(compositor, work_area);
     }
 
     /// Note top-level window `window_id` where its owner, who asked for its
@@ -1350,12 +1445,13 @@ impl SessionWindows {
         self.records.iter().map(|(&ipc, record)| (ipc, record.wm))
     }
 
-    /// Every live top-level served window, by window-channel id: the windows
-    /// an application is asked to close, its popups going with them.
+    /// Every live served window that hangs from no other, by window-channel
+    /// id: the windows an application is asked to close, its popups going
+    /// with them.
     pub fn top_level(&self) -> impl Iterator<Item = u64> + '_ {
         self.records
             .iter()
-            .filter(|(_, record)| matches!(record.standing, Standing::TopLevel | Standing::Layer))
+            .filter(|(_, record)| record.standing.parent().is_none())
             .map(|(&ipc, _)| ipc)
     }
 
@@ -1425,7 +1521,8 @@ impl SessionWindows {
                     | Standing::Popup(_)
                     | Standing::Tool(_)
                     | Standing::Attached(_)
-                    | Standing::Layer => Armed::Always,
+                    | Standing::Layer
+                    | Standing::OnDesktop { .. } => Armed::Always,
                 },
                 covered: self.desktop_covered,
                 latched: None,
@@ -1493,6 +1590,15 @@ impl SessionWindows {
         }
         Some(record)
     }
+}
+
+/// The point of the screen `at` lies at on `work_area`, across and down from
+/// its top left corner.
+fn on_work_area(work_area: Rect, at: Point) -> Point {
+    Point::new(
+        work_area.left().saturating_add(at.x),
+        work_area.top().saturating_add(at.y),
+    )
 }
 
 /// The `opened`-th cascade slot (zero-based), in screen pixels: the diagonal
@@ -1710,7 +1816,8 @@ fn tool_window(wm: WindowId, windows: &SessionWindows) -> Option<(u64, WindowId)
         | Standing::Popup(_)
         | Standing::Dialog(_)
         | Standing::Attached(_)
-        | Standing::Layer => None,
+        | Standing::Layer
+        | Standing::OnDesktop { .. } => None,
     }
 }
 
@@ -1882,6 +1989,24 @@ pub struct FrameShow<'a> {
     pub seat_held: bool,
 }
 
+impl FrameShow<'_> {
+    /// Window `window_id`, where it is attached to the desktop, taken where
+    /// its application has it next, now that the frame to be shown there is.
+    fn moved_with_frame(&mut self, window_id: u64) {
+        let Some(record) = self.windows.records.get_mut(&window_id) else {
+            return;
+        };
+        let Standing::OnDesktop { ref mut at, next } = record.standing else {
+            return;
+        };
+        if core::mem::replace(at, next) != next {
+            let work_area = self.shell.work_area(self.compositor);
+            self.compositor
+                .move_window(record.wm, on_work_area(work_area, next));
+        }
+    }
+}
+
 #[cfg(test)]
 impl ShellWindowHost<'_> {
     /// Show a frame of `frame`'s bytes through this bridge's own parts, as the
@@ -1925,6 +2050,7 @@ impl tairix_window::FrameHost for FrameShow<'_> {
         let wm = record.wm;
         self.compositor
             .show_client_frame(wm, frame.clone(), surface, damage)?;
+        self.moved_with_frame(window_id);
         // A shown frame is what the frame-report gate classifies.
         if !self.windows.presented.contains(&window_id) {
             self.windows.presented.push(window_id);
@@ -1973,7 +2099,9 @@ impl tairix_window::FrameHost for FrameShow<'_> {
             .get(&window_id)
             .ok_or(Errno::NotFound)?;
         self.compositor
-            .present_window_view(record.wm, surface, frame, damage)
+            .present_window_view(record.wm, surface, frame, damage)?;
+        self.moved_with_frame(window_id);
+        Ok(())
     }
 
     fn frame_refused(&mut self, window_id: u64, serial: u64, errno: Errno, first: bool) {
@@ -2663,6 +2791,31 @@ pub fn chain_geometry<'a>(
 }
 
 impl ShellWindowHost<'_> {
+    /// The picture a host hands over as `picture`, `pixels` its rows with
+    /// nothing between them, through the one decode every client's pixels go
+    /// through: premultiplied whatever the host wrote.
+    fn hosted_picture(&self, picture: &HostedPicture, pixels: &[u8]) -> Result<Surface, Errno> {
+        let mut surface =
+            Surface::new(picture.width_px, picture.height_px).ok_or(Errno::OutOfMemory)?;
+        let mode = DisplayMode {
+            width_px: picture.width_px,
+            height_px: picture.height_px,
+            stride_bytes: picture
+                .width_px
+                .saturating_mul(picture.format.bytes_per_pixel()),
+            format: picture.format,
+        };
+        let whole = DamageRect {
+            x: 0,
+            y: 0,
+            width_px: picture.width_px,
+            height_px: picture.height_px,
+        };
+        let runner = self.compositor.job_runner();
+        winframe::decode(pixels, &mut surface, &mode, whole, runner)?;
+        Ok(surface)
+    }
+
     /// Window `window_id`'s client put at screen point `wanted`, or as near as
     /// the user could drag it, its owner told how far from there that is.
     fn put_client(&mut self, window_id: u64, wm: WindowId, wanted: Point) -> Result<(), Errno> {
@@ -2896,11 +3049,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             return Err(Errno::Busy);
         }
         let work_area = self.shell.work_area(self.compositor);
-        let wanted = Point::new(
-            work_area.left().saturating_add(x),
-            work_area.top().saturating_add(y),
-        );
-        self.put_client(window_id, wm, wanted)
+        self.put_client(window_id, wm, on_work_area(work_area, Point::new(x, y)))
     }
 
     fn foreign_desktop_admitted(
@@ -2917,6 +3066,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             HostedAsk::AttachedWindow => (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
             HostedAsk::Slot => (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
             HostedAsk::Menu => (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
+            HostedAsk::Drag => (HOSTED_DRAG_REFUSED, HOSTED_DRAG_REFUSED_MESSAGE),
         };
         self.note_window_refused(
             event,
@@ -2926,29 +3076,46 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         Err(Errno::PermissionDenied)
     }
 
-    fn attached_opened(&mut self, window_id: u64, spec: &AttachedSpec) -> Result<(), Errno> {
-        let parent_id = spec.transient.parent_window_id;
-        let parent = self.windows.wm_id(parent_id).ok_or(Errno::NotFound)?;
-        let owner = self.windows.owner_of(parent_id).ok_or(Errno::NotFound)?;
-        let surface = &spec.transient.surface;
-        let Some(content) =
-            Surface::filled(surface.width_px, surface.height_px, OPEN_FILL.premultiply())
-        else {
-            return Err(Errno::OutOfMemory);
-        };
+    fn attached_opened(
+        &mut self,
+        owner: ProcId,
+        window_id: u64,
+        spec: &AttachedSpec,
+    ) -> Result<(), Errno> {
         let offset = Point::new(spec.offset_x, spec.offset_y);
-        let wm = self
-            .shell
-            .open_attached_window(self.compositor, parent, offset, content, spec.framed)
-            .ok_or(Errno::NotSupported)?;
+        let blank = |fill| {
+            Surface::filled(spec.surface.width_px, spec.surface.height_px, fill)
+                .ok_or(Errno::OutOfMemory)
+        };
+        let (wm, standing) = match spec.on {
+            AttachedOn::Window(parent) => {
+                let parent = self.windows.wm_id(parent).ok_or(Errno::NotFound)?;
+                let content = blank(OPEN_FILL.premultiply())?;
+                let wm = self
+                    .shell
+                    .open_attached_window(self.compositor, parent, offset, content, spec.framed)
+                    .ok_or(Errno::NotSupported)?;
+                (wm, Standing::Attached(parent))
+            }
+            AttachedOn::Desktop => {
+                let work_area = self.shell.work_area(self.compositor);
+                let content = blank(Pixel::TRANSPARENT)?;
+                let wm = self
+                    .compositor
+                    .add_window(on_work_area(work_area, offset), content);
+                // As a layer surface beneath the windows stands, whose
+                // wallpaper it shows round what it draws.
+                apply_participation(self.compositor, wm, None, LayerDepth::Below);
+                let standing = Standing::OnDesktop {
+                    at: offset,
+                    next: offset,
+                };
+                (wm, standing)
+            }
+        };
         self.compositor.set_app_presented(wm, true);
-        self.windows.insert(
-            window_id,
-            wm,
-            Standing::Attached(parent),
-            owner,
-            FirstFrame::Awaited,
-        );
+        self.windows
+            .insert(window_id, wm, standing, owner, FirstFrame::Awaited);
         Ok(())
     }
 
@@ -2958,11 +3125,14 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         offset_x: i32,
         offset_y: i32,
     ) -> Result<(), Errno> {
-        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
-        if self
-            .compositor
-            .place_attached(wm, Point::new(offset_x, offset_y))
-        {
+        let offset = Point::new(offset_x, offset_y);
+        let record = self.windows.records.get_mut(&window_id);
+        let record = record.ok_or(Errno::NotFound)?;
+        if let Standing::OnDesktop { ref mut next, .. } = record.standing {
+            *next = offset;
+            return Ok(());
+        }
+        if self.compositor.place_attached(record.wm, offset) {
             Ok(())
         } else {
             Err(Errno::NotSupported)
@@ -3246,7 +3416,8 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             | Standing::Popup(_)
             | Standing::Tool(_)
             | Standing::Attached(_)
-            | Standing::Layer => asked,
+            | Standing::Layer
+            | Standing::OnDesktop { .. } => asked,
         };
         let held = self.compositor.window(wm).map(Window::client_size);
         if !self.compositor.resize_window_client(wm, width, height) {
@@ -3319,8 +3490,8 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             Standing::TopLevel | Standing::Popup(_) | Standing::Layer => {
                 self.shell.retitle_window(self.compositor, wm, title)
             }
-            // It has no band to read one and no entry to list.
-            Standing::Attached(_) => return Err(Errno::NotSupported),
+            // Neither has a band to read one or an entry to list.
+            Standing::Attached(_) | Standing::OnDesktop { .. } => return Err(Errno::NotSupported),
         };
         if !retitled {
             return Err(Errno::NotFound);
@@ -3530,7 +3701,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         }
         // Retiring a layer surface is an ordinary close, so the feeds stop
         // here rather than needing a teardown path of their own.
-        let was_layer = self.windows.layers.closed(window_id);
+        let _ = self.windows.layers.closed(window_id);
         if let Some(record) = self.windows.take(window_id) {
             // A dialog holding the keyboard hands it to the front of its
             // owner: the holder behind it, else the owner.
@@ -3541,20 +3712,21 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
                 | Standing::Popup(_)
                 | Standing::Tool(_)
                 | Standing::Attached(_)
-                | Standing::Layer => None,
+                | Standing::Layer
+                | Standing::OnDesktop { .. } => None,
             };
             holds.forget(record.wm);
             self.windows
                 .pick_holds
                 .retain(|_, hold| hold.held != record.wm);
-            // A transient and a layer surface were never tasks, so they leave
+            // Only a window of its own was ever a task, so the others leave
             // through the taskbar-less path; the engine tears a parent's
             // transients down with it, so each arrives here in its own turn.
-            let _ = if record.standing.parent().is_some() || was_layer {
+            let _ = if record.standing == Standing::TopLevel {
+                self.shell.close_window(self.compositor, record.wm)
+            } else {
                 self.shell
                     .close_transient_window(self.compositor, record.wm, next)
-            } else {
-                self.shell.close_window(self.compositor, record.wm)
             };
             self.note_window(
                 (WINDOW_CLOSED, WINDOW_CLOSED_MESSAGE),
@@ -4230,28 +4402,26 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         slot: &HostedSlot,
         pixels: &[u8],
     ) -> Result<(), Errno> {
-        let picture = slot.picture;
-        let mut surface =
-            Surface::new(picture.width_px, picture.height_px).ok_or(Errno::OutOfMemory)?;
-        let mode = DisplayMode {
-            width_px: picture.width_px,
-            height_px: picture.height_px,
-            stride_bytes: picture
-                .width_px
-                .saturating_mul(picture.format.bytes_per_pixel()),
-            format: picture.format,
+        let picture = self.hosted_picture(&slot.picture, pixels)?;
+        self.apps.hosted_slot_declared(owner, slot, picture)
+    }
+
+    fn hosted_drag_requested(&mut self, drag: &HostedDrag, pixels: &[u8]) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(drag.window_id).ok_or(Errno::NotFound)?;
+        let picture = match &drag.look {
+            HostedDragLook::Picture(picture) => Some(self.hosted_picture(picture, pixels)?),
+            HostedDragLook::Unseen | HostedDragLook::Band { .. } => None,
         };
-        let whole = DamageRect {
-            x: 0,
-            y: 0,
-            width_px: picture.width_px,
-            height_px: picture.height_px,
-        };
-        // The one decode every client's pixels go through: premultiplied
-        // whatever the host wrote.
-        let runner = self.compositor.job_runner();
-        winframe::decode(pixels, &mut surface, &mode, whole, runner)?;
-        self.apps.hosted_slot_declared(owner, slot, surface)
+        self.shell
+            .carry_guest_drag(self.compositor, wm, *drag, picture)
+    }
+
+    fn hosted_drag_dropped(&mut self, window_id: u64) -> Result<(), Errno> {
+        if self.shell.drop_guest_drag_from(self.compositor, window_id) {
+            Ok(())
+        } else {
+            Err(Errno::NotFound)
+        }
     }
 
     fn hosted_slot_withdrawn(&mut self, owner: ProcId, slot_id: u64) {
@@ -5415,6 +5585,202 @@ mod tests {
         }
     }
 
+    /// A guest desktop's windows 9 and 10, apart, and the icon bar with a
+    /// guest's slot and then an application's own.
+    fn bench_with_slots() -> (HandOverBench, [AppGroup; 2]) {
+        let mut bench = HandOverBench::new();
+        for (id, at) in [(9, Point::new(60, 60)), (10, Point::new(200, 120))] {
+            bench.open(caller(), id);
+            let wm = bench.windows.wm_id(id).expect("open");
+            assert!(bench.compositor.move_window(wm, at));
+        }
+        let shown = [0, 1].map(|index| {
+            tairix_taskbar::AppSlot::new(
+                crate::tests::slot_owner(index),
+                "Guest",
+                tairix_icon::IconKind::AppBundle,
+            )
+        });
+        bench.shell.set_apps(&mut bench.compositor, shown.into());
+        let groups = [Some(5), None].map(|hosted| AppGroup {
+            owner: caller(),
+            hosted,
+            bundle: None,
+            windows: alloc::vec::Vec::new(),
+        });
+        (bench, groups)
+    }
+
+    /// The pointer of a press a guest's drag is carried from is told past its
+    /// window's edges, with what of an application's lies under it there: a
+    /// window's own content, no window's frame nor one something holds, and a
+    /// guest's slot on the bar, never an application's own.
+    #[test]
+    fn a_guest_s_drag_tells_where_its_pointer_is_and_what_lies_under_it() {
+        use crate::tests::{app_slot_point, moved, PRIMARY_PRESS};
+        use tairix_abi::window_ipc::{DragArea, DragFollow, DragSpot};
+        let (mut bench, strip) = bench_with_slots();
+        let client = |bench: &HandOverBench, id| {
+            let wm = bench.windows.wm_id(id).expect("open");
+            bench.compositor.window_client_rect(wm).expect("shown")
+        };
+        let (source, other) = (client(&bench, 9), client(&bench, 10));
+        let wm = bench.windows.wm_id(9).expect("open");
+        let pointed = |bench: &mut HandOverBench, at: Point| {
+            let _ = bench
+                .shell
+                .handle(moved(at.x, at.y), &mut bench.compositor, 0);
+            bench.shell.settle(&mut bench.compositor);
+        };
+        let told = |bench: &HandOverBench| {
+            let mut found = None;
+            let event = bench
+                .windows
+                .pointer_event(
+                    (&bench.shell, &bench.compositor, &strip),
+                    (wm, Point::new(1, 2)),
+                    (PointerAction::Moved, 33),
+                    |from, under| {
+                        assert_eq!(from, 9, "asked for the window it began in");
+                        found = Some(under);
+                        HostedDragOver::Slot(77)
+                    },
+                )
+                .expect("an application's window");
+            (event, found)
+        };
+        pointed(&mut bench, source.origin);
+        let _ = bench.shell.handle(PRIMARY_PRESS, &mut bench.compositor, 0);
+        let modifiers = tairix_abi::input::Modifiers::default();
+        assert_eq!(
+            told(&bench),
+            (
+                WindowEvent::Pointer {
+                    window_id: 9,
+                    x: 1,
+                    y: 2,
+                    action: PointerAction::Moved,
+                    modifiers,
+                    at_ns: 33,
+                },
+                None
+            ),
+            "an ordinary press's within its client"
+        );
+        let drag = HostedDrag {
+            window_id: 9,
+            from: DragSpot::default(),
+            corners: [DragSpot::default(); 2],
+            follow: DragFollow::Both,
+            bounds: DragArea::EVERYWHERE,
+            look: HostedDragLook::Unseen,
+        };
+        bench
+            .host()
+            .hosted_drag_requested(&drag, &[])
+            .expect("carried");
+        let frame = Point::new(other.left() + 1, other.top() - 2);
+        let on_bar = [0, 1].map(|index| app_slot_point(&bench.shell, index));
+        for (at, under) in [
+            (source.origin, UnderDrag::Window(9)),
+            (other.origin, UnderDrag::Window(10)),
+            (frame, UnderDrag::Nothing),
+            (Point::new(3, 3), UnderDrag::Nothing),
+            (on_bar[0], UnderDrag::Slot(caller(), 5)),
+            (on_bar[1], UnderDrag::Nothing),
+        ] {
+            pointed(&mut bench, at);
+            let spot = DragSpot {
+                x: at.x - source.left(),
+                y: at.y - source.top(),
+            };
+            let event = WindowEvent::HostedDrag {
+                window_id: 9,
+                at: spot,
+                over: HostedDragOver::Slot(77),
+                action: PointerAction::Moved,
+                modifiers,
+            };
+            assert_eq!(told(&bench), (event, Some(under)), "at {at:?}");
+        }
+        let held = bench.windows.wm_id(10).expect("open");
+        bench.windows.holds.take(held, wm);
+        pointed(&mut bench, other.origin);
+        assert_eq!(told(&bench).1, Some(UnderDrag::Nothing), "a held window");
+
+        assert_eq!(bench.host().hosted_drag_dropped(10), Err(Errno::NotFound));
+        assert_eq!(bench.host().hosted_drag_dropped(9), Ok(()));
+        assert!(matches!(told(&bench), (WindowEvent::Pointer { .. }, None)));
+        assert_eq!(bench.host().hosted_drag_dropped(9), Err(Errno::NotFound));
+    }
+
+    /// A drag's picture is decoded as a guest slot's is, and one a press no
+    /// longer held cannot carry, or of a window gone, is refused.
+    #[test]
+    fn a_guest_s_drag_s_picture_is_decoded_and_its_window_must_hold_the_press() {
+        use crate::tests::{moved, PRIMARY_PRESS, PRIMARY_RELEASE};
+        use tairix_abi::window_ipc::{DragArea, DragFollow, DragSpot};
+        let mut bench = HandOverBench::new();
+        bench.open(caller(), 9);
+        let wm = bench.windows.wm_id(9).expect("open");
+        let client = bench.compositor.window_client_rect(wm).expect("shown");
+        let _ = bench
+            .shell
+            .handle(moved(client.left(), client.top()), &mut bench.compositor, 0);
+        let _ = bench.shell.handle(PRIMARY_PRESS, &mut bench.compositor, 0);
+        let drag = |window_id| HostedDrag {
+            window_id,
+            from: DragSpot::default(),
+            corners: [DragSpot::default(), DragSpot { x: 2, y: 1 }],
+            follow: DragFollow::Both,
+            bounds: DragArea::EVERYWHERE,
+            look: HostedDragLook::Picture(HostedPicture {
+                shm_handle: 7,
+                width_px: 2,
+                height_px: 1,
+                stride_bytes: 8,
+                format: DisplayFormat::Bgra8888,
+            }),
+        };
+        let pixels = [0, 0, 255, 128, 9, 9, 9, 255];
+        assert_eq!(
+            bench.host().hosted_drag_requested(&drag(10), &pixels),
+            Err(Errno::NotFound)
+        );
+        let before = bench.compositor.window_count();
+        assert!(
+            bench
+                .host()
+                .hosted_drag_requested(&drag(9), &pixels[..4])
+                .is_err(),
+            "short of its rows"
+        );
+        assert_eq!(bench.compositor.window_count(), before);
+        assert_eq!(
+            bench.host().hosted_drag_requested(&drag(9), &pixels),
+            Ok(())
+        );
+        let (front, _) = bench.compositor.stacking().next_back().expect("a window");
+        let picture = bench.compositor.window(front);
+        assert_eq!(
+            picture.and_then(|picture| picture.content_pixel(0, 0)),
+            Some(Pixel {
+                r: 128,
+                g: 0,
+                b: 0,
+                a: 128
+            }),
+            "no colour past its alpha"
+        );
+        let _ = bench
+            .shell
+            .handle(PRIMARY_RELEASE, &mut bench.compositor, 0);
+        assert_eq!(
+            bench.host().hosted_drag_requested(&drag(9), &pixels),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
     /// Apps hear the keyboard move the way it moved, lost before gained, and
     /// hear nothing when it did not: a window raised from its slot takes it
     /// from the one that had it, a press on the desktop takes it from all.
@@ -5647,8 +6013,8 @@ mod tests {
 
     /// Counts the refusals of what only a host may ask for it records, by
     /// the event each is recorded under: an attached window, a slot, a menu,
-    /// a window's place.
-    struct HostedAudit([core::sync::atomic::AtomicUsize; 4]);
+    /// a window's place, a guest's drag.
+    struct HostedAudit([core::sync::atomic::AtomicUsize; 5]);
 
     impl tairix_log::Sink for HostedAudit {
         fn write_event(&self, event: &tairix_log::Event<'_>) {
@@ -5657,6 +6023,7 @@ mod tests {
                 (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
                 (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
                 (PLACEMENT_REFUSED, PLACEMENT_REFUSED_MESSAGE),
+                (HOSTED_DRAG_REFUSED, HOSTED_DRAG_REFUSED_MESSAGE),
             ];
             if let Some(kind) = kinds
                 .iter()
@@ -5727,7 +6094,7 @@ mod tests {
     #[test]
     fn attached_windows_are_admitted_by_the_manifest_alone() {
         static AUDIT: HostedAudit =
-            HostedAudit([const { core::sync::atomic::AtomicUsize::new(0) }; 4]);
+            HostedAudit([const { core::sync::atomic::AtomicUsize::new(0) }; 5]);
         let refused = || {
             AUDIT
                 .0
@@ -5760,8 +6127,13 @@ mod tests {
             Err(Errno::PermissionDenied),
             "no attested application"
         );
-        assert_eq!(refused(), [3, 0, 0, 0]);
-        for asked in [HostedAsk::Slot, HostedAsk::Menu, HostedAsk::Placement] {
+        assert_eq!(refused(), [3, 0, 0, 0, 0]);
+        for asked in [
+            HostedAsk::Slot,
+            HostedAsk::Menu,
+            HostedAsk::Placement,
+            HostedAsk::Drag,
+        ] {
             assert_eq!(
                 bench
                     .host()
@@ -5771,7 +6143,7 @@ mod tests {
         }
         assert_eq!(
             refused(),
-            [3, 1, 1, 1],
+            [3, 1, 1, 1, 1],
             "each recorded as what it asked for"
         );
         install_caller(&mut bench.manifests, true);
@@ -5780,6 +6152,7 @@ mod tests {
             HostedAsk::Slot,
             HostedAsk::Menu,
             HostedAsk::Placement,
+            HostedAsk::Drag,
         ] {
             assert_eq!(
                 bench
@@ -5788,7 +6161,7 @@ mod tests {
                 Ok(())
             );
         }
-        assert_eq!(refused(), [3, 1, 1, 1], "an admission is not a refusal");
+        assert_eq!(refused(), [3, 1, 1, 1, 1], "an admission is not a refusal");
     }
 
     /// A guest slot's picture goes through the one decode a client's pixels
@@ -5800,7 +6173,7 @@ mod tests {
             slot_id: 5,
             event_endpoint: 0x900d,
             label: tairix_abi::window_ipc::WindowTitle::new("SciCalc").expect("a label"),
-            picture: tairix_abi::window_ipc::SlotPicture {
+            picture: tairix_abi::window_ipc::HostedPicture {
                 shm_handle: 7,
                 width_px: 2,
                 height_px: 1,
@@ -5841,20 +6214,13 @@ mod tests {
         let mut bench = HandOverBench::new();
         bench.open(caller(), 1);
         let m = mode(8, 4, DisplayFormat::Rgba8888);
+        let spec = attached_spec(AttachedOn::Window(1), &m, (-3, -9));
         let spec = tairix_window::AttachedSpec {
-            transient: tairix_window::TransientSpec {
-                parent_window_id: 1,
-                shm_handle: 0,
-                event_endpoint: 0,
-                frame_count: 1,
-                surface: m,
-            },
-            offset_x: -3,
-            offset_y: -9,
             framed: true,
+            ..spec
         };
         let tasks = bench.shell.session().taskbar().tasks().len();
-        assert_eq!(bench.host().attached_opened(2, &spec), Ok(()));
+        assert_eq!(bench.host().attached_opened(caller(), 2, &spec), Ok(()));
         let host = bench.host();
         let parent = host.windows.wm_id(1).expect("served");
         let pane = host.windows.wm_id(2).expect("served");
@@ -5890,6 +6256,117 @@ mod tests {
             Some(holder),
             "held as the window it is part of"
         );
+    }
+
+    /// A borderless window attached to `on`, `offset` from there.
+    fn attached_spec(
+        on: AttachedOn,
+        surface: &DisplayMode,
+        offset: (i32, i32),
+    ) -> tairix_window::AttachedSpec {
+        tairix_window::AttachedSpec {
+            on,
+            shm_handle: 0,
+            event_endpoint: 0,
+            frame_count: 1,
+            surface: *surface,
+            offset_x: offset.0,
+            offset_y: offset.1,
+            framed: false,
+        }
+    }
+
+    /// A bench with window 1 of its own over window 2, attached to the desktop
+    /// at `offset` on the work area, which has presented a frame opaque in
+    /// its left half.
+    fn on_desktop_bench(offset: (i32, i32)) -> HandOverBench {
+        let mut bench = HandOverBench::new();
+        bench.open(caller(), 1);
+        let m = mode(8, 4, DisplayFormat::Rgba8888);
+        let spec = attached_spec(AttachedOn::Desktop, &m, offset);
+        assert_eq!(bench.host().attached_opened(caller(), 2, &spec), Ok(()));
+        let wm = bench.windows.wm_id(2).expect("served");
+        let blank = bench.compositor.window(wm).expect("open").content();
+        let blank = blank.expect("its own pixels").pixels();
+        assert!(blank.iter().all(|&pixel| pixel == Pixel::TRANSPARENT));
+        present_half(&mut bench);
+        bench
+    }
+
+    /// Window 2 of [`on_desktop_bench`] presents its frame again.
+    fn present_half(bench: &mut HandOverBench) {
+        let m = mode(8, 4, DisplayFormat::Rgba8888);
+        let row = [[0xFFu8; 16], [0; 16]].concat();
+        let frame = row.repeat(4);
+        let presented = bench.host().window_presented(2, &m, &frame, &whole(&m));
+        assert_eq!(presented, Ok(()));
+    }
+
+    /// Where window 2 of [`on_desktop_bench`] stands on the work area.
+    fn on_desktop_at(bench: &HandOverBench) -> (i32, i32) {
+        let wm = bench.windows.wm_id(2).expect("served");
+        let work_area = bench.shell.work_area(&bench.compositor);
+        let client = bench.compositor.window_client_rect(wm).expect("a window");
+        (
+            client.left() - work_area.left(),
+            client.top() - work_area.top(),
+        )
+    }
+
+    /// A window attached to the desktop stands behind every window, however
+    /// it is raised or pressed; it is not on the taskbar, takes the pointer
+    /// only where it drew, and never the keyboard.
+    #[test]
+    fn a_window_on_the_desktop_stands_behind_every_window_and_is_only_what_it_draws() {
+        let mut bench = on_desktop_bench((40, 30));
+        assert_eq!(on_desktop_at(&bench), (40, 30));
+        let own = bench.windows.wm_id(1).expect("served");
+        let duck = bench.windows.wm_id(2).expect("served");
+        assert_eq!(
+            bench.compositor.stacking().next().map(|(id, _)| id),
+            Some(duck)
+        );
+        assert!(!bench.compositor.is_focusable(duck));
+        assert_eq!(bench.shell.session().taskbar().tasks().len(), 1, "window 1");
+        let work_area = bench.shell.work_area(&bench.compositor);
+        let at = |x: i32| {
+            Point::new(
+                work_area.left().saturating_add(x),
+                work_area.top().saturating_add(31),
+            )
+        };
+        let pressed = |bench: &HandOverBench, x| bench.compositor.window_at(at(x));
+        bench.compositor.move_window(own, Point::new(300, 200));
+        assert_eq!(pressed(&bench, 41), Some(duck));
+        assert_eq!(pressed(&bench, 46), None, "where it drew nothing");
+        bench.compositor.move_window(own, at(41));
+        assert_eq!(pressed(&bench, 41), Some(own), "in front of it");
+        let mut host = bench.host();
+        assert_eq!(host.window_retitled(2, "duck"), Err(Errno::NotSupported));
+        assert_eq!(
+            host.windows.top_level().collect::<alloc::vec::Vec<_>>(),
+            [1, 2],
+            "asked to close with the application's others"
+        );
+        host.window_closed(2);
+        assert!(bench.compositor.window(duck).is_none());
+    }
+
+    /// It goes where its owner has it with the next frame it presents, not
+    /// before; and stays at its place on the work area as the screen changes.
+    #[test]
+    fn a_window_on_the_desktop_moves_with_its_next_frame_and_keeps_its_place_on_the_work_area() {
+        let mut bench = on_desktop_bench((40, 30));
+        assert_eq!(bench.host().attached_placed(2, 44, -2), Ok(()));
+        assert_eq!(on_desktop_at(&bench), (40, 30), "nothing drawn there yet");
+        present_half(&mut bench);
+        assert_eq!(on_desktop_at(&bench), (44, -2), "partly off it, as asked");
+        let work_area = bench.shell.work_area(&bench.compositor);
+        let smaller = Rect::new(10, 20, work_area.width / 2, work_area.height / 2);
+        bench.windows.refit(&mut bench.compositor, smaller);
+        let duck = bench.windows.wm_id(2).expect("served");
+        let client = bench.compositor.window_client_rect(duck);
+        assert_eq!(client.map(|client| client.origin), Some(Point::new(54, 18)));
     }
 
     /// Counts the RISC OS refusals it records.

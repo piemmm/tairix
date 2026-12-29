@@ -81,17 +81,18 @@ impl Holds {
 /// when the hold ends, and so does the end of a pointer lock.
 #[must_use]
 pub const fn reaches_held_window(event: &WindowEvent) -> bool {
+    if let Some(action) = event.pointer_action() {
+        return matches!(
+            action,
+            PointerAction::Released(_) | PointerAction::Cancelled
+        );
+    }
     match event {
-        WindowEvent::Pointer {
-            action: PointerAction::Released(_) | PointerAction::Cancelled,
-            ..
-        }
-        | WindowEvent::Key {
+        WindowEvent::Key {
             key: KeyInput::Released { .. },
             ..
         } => true,
-        WindowEvent::Pointer { .. }
-        | WindowEvent::PointerMotion { .. }
+        WindowEvent::PointerMotion { .. }
         | WindowEvent::Key { .. }
         | WindowEvent::Scrolled { .. }
         | WindowEvent::ScrollRequested { .. }
@@ -105,16 +106,14 @@ pub const fn reaches_held_window(event: &WindowEvent) -> bool {
 /// there before it appeared cannot answer it.
 #[must_use]
 pub const fn is_press(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::Pointer {
-            action: PointerAction::Pressed(_),
-            ..
-        } | WindowEvent::Key {
-            key: KeyInput::Pressed { .. },
-            ..
-        }
-    )
+    matches!(event.pointer_action(), Some(PointerAction::Pressed(_)))
+        || matches!(
+            event,
+            WindowEvent::Key {
+                key: KeyInput::Pressed { .. },
+                ..
+            }
+        )
 }
 
 #[cfg(test)]

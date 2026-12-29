@@ -2325,6 +2325,7 @@ mod program {
                 | WindowEvent::AppBarMenu { .. }
                 | WindowEvent::AppBarEntered { .. }
                 | WindowEvent::HostedSlotPressed { .. }
+                | WindowEvent::HostedDrag { .. }
                 | WindowEvent::MenuChildWanted { .. }
                 | WindowEvent::MenuChildLeft { .. }
                 | WindowEvent::MenuClosed { .. }
@@ -2447,6 +2448,7 @@ mod program {
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
             | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::HostedDrag { .. }
             | WindowEvent::MenuChildWanted { .. }
             | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }

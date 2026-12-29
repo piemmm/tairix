@@ -12,6 +12,7 @@
 //!   from them.
 //! - `convert`: the 8-bit buffer converted into the 16-bit one, and what
 //!   follows the linear handler.
+//! - `strings`: the string `StringLib` plucks and Percussion strikes.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -72,6 +73,7 @@ mod pitch;
 mod scheduler;
 mod shared;
 mod stringlib;
+mod strings;
 mod voice;
 mod voices;
 mod wavesynth;

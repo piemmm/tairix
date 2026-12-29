@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 
 use crate::engine::MAX_COMPONENTS;
 use crate::tests::asset;
-use crate::{AxisSetting, Contour, Face, OutlineSegment};
+use crate::{AxisSetting, Contour, Drawing, Face, Ligature, OutlineSegment};
 use tairix_abi::font_ipc::FONT_MAX_OUTLINE_POINTS;
+use tairix_unicode::{normalize, Form};
 
 /// Where a segment ends.
 fn end_of(segment: &OutlineSegment) -> (f64, f64) {
@@ -238,6 +239,116 @@ fn a_composite_component_is_moved_by_its_offset() {
         composite, expected,
         "'é' must be its base plus its accent moved by the record's offset"
     );
+}
+
+/// `letters` drawn by `face` one after another, each at the pen the one before
+/// it leaves: their contours, and the pen after the last.
+fn set_side_by_side(face: &Face<'_>, letters: &[char]) -> (Vec<Contour>, i32) {
+    let (mut contours, mut pen) = (Vec::new(), 0);
+    for &letter in letters {
+        let glyph = face.glyph_for(u32::from(letter)).expect("maps the letter");
+        contours.extend(shifted(&outline_of(face, letter), f64::from(pen), 0.0));
+        pen += face.advance(glyph).expect("a letter's advance");
+    }
+    (contours, pen)
+}
+
+/// The ligature `ch` drawn by its letters.
+fn joined(ch: char) -> Drawing {
+    Drawing::Letters(Ligature::of(u32::from(ch)).expect("a ligature"))
+}
+
+#[test]
+fn a_ligature_is_drawn_by_its_letters_side_by_side() {
+    let bytes = asset("inter/Inter-Variable.ttf");
+    let heavy = AxisSetting {
+        tag: *b"wght",
+        value: 900.0,
+    };
+    for settings in [&[][..], &[heavy]] {
+        let face = Face::parse_instance(&bytes, settings).expect("instances");
+        for (ligature, letters) in [
+            ('\u{FB01}', &['f', 'i'][..]),
+            ('\u{FB04}', &['f', 'f', 'l']),
+        ] {
+            assert_eq!(face.glyph_for(u32::from(ligature)), None, "none of its own");
+            let (contours, advance) = set_side_by_side(&face, letters);
+            assert_eq!(
+                face.glyph_outline(joined(ligature)),
+                Ok(contours),
+                "{ligature}"
+            );
+            assert_eq!(face.advance(joined(ligature)), Ok(advance), "{ligature}");
+        }
+    }
+}
+
+/// The bitmap of a ligature drawn so runs from its first letter's left edge to
+/// its last's right one.
+#[test]
+fn a_ligature_drawn_by_its_letters_is_rasterised_whole() {
+    let bytes = asset("inter/Inter-Variable.ttf");
+    let face = Face::parse(&bytes).expect("parses");
+    let (em, baseline, height) = (200.0, 160, 220);
+    let drawn = |drawing: Drawing| {
+        face.rasterise_proportional(drawing, em, baseline, height)
+            .expect("rasterises")
+    };
+    let glyph = |ch: char| Drawing::Glyph(face.glyph_for(u32::from(ch)).expect("maps it"));
+    let (f, i, both) = (
+        drawn(glyph('f')),
+        drawn(glyph('i')),
+        drawn(joined('\u{FB01}')),
+    );
+    let pen = f64::from(face.advance(glyph('f')).expect("an advance")) * em
+        / f64::from(face.units_per_em());
+    let right = pen + f64::from(i.left) + f64::from(i.width);
+    assert_eq!(both.left, f.left);
+    assert!(
+        (f64::from(both.left) + f64::from(both.width) - right).abs() <= 1.0,
+        "{} + {} against {right}",
+        both.left,
+        both.width
+    );
+    let ink =
+        |raster: &crate::GlyphRaster| raster.coverage.iter().map(|&c| u32::from(c)).sum::<u32>();
+    let (apart, together) = (ink(&f) + ink(&i), ink(&both));
+    assert!(
+        together.abs_diff(apart) * 50 < apart,
+        "the ink of both letters: {together} against {apart}"
+    );
+}
+
+/// The letters are the ones Unicode says each of its seven Latin ligatures
+/// joins, and nothing beside them is a ligature.
+#[test]
+fn a_ligature_joins_the_letters_unicode_says_it_does() {
+    let normalized = |text: &mut dyn Iterator<Item = char>| {
+        let mut out = ['\0'; 8];
+        let len = normalize(text, Form::Nfkd, &mut out).expect("room");
+        out[..len].to_vec()
+    };
+    for code in 0xFB00..=0xFB06 {
+        let ch = char::from_u32(code).expect("a character");
+        let ligature = Ligature::of(code).expect("a ligature");
+        assert_eq!(
+            normalized(&mut ligature.letters().filter_map(char::from_u32)),
+            normalized(&mut core::iter::once(ch)),
+            "{ch}"
+        );
+    }
+    for code in [0, u32::from('f'), 0xFAFF, 0xFB07, 0xFC00, u32::MAX] {
+        assert_eq!(Ligature::of(code), None, "U+{code:04X}");
+    }
+}
+
+#[test]
+fn a_ligature_with_a_letter_the_face_lacks_is_refused() {
+    let bytes = asset("mono/NotoSansHebrew-ExtraCondensed.ttf");
+    let face = Face::parse(&bytes).expect("parses");
+    assert_eq!(face.glyph_for(u32::from('f')), None);
+    assert!(face.glyph_outline(joined('\u{FB01}')).is_err());
+    assert!(face.advance(joined('\u{FB01}')).is_err());
 }
 
 #[test]

@@ -1807,6 +1807,10 @@ impl App {
                 }
             }
             PostedRequest::OpenAlert(alert) => self.alert_refused(alert, refused.errno),
+            // The press was let go before the desktop heard, which its guest is
+            // told as of any other.
+            PostedRequest::HostedDrag if refused.errno == Errno::PermissionDenied => {}
+            PostedRequest::HostedDragDropped if refused.errno == Errno::NotFound => {}
             PostedRequest::Move(dx, dy) => {
                 for session in &mut self.sessions {
                     if session.move_refused(window, refused.errno, (dx, dy)) {
@@ -1932,7 +1936,7 @@ impl App {
         }
         self.screen = screen;
         for session in &mut self.sessions {
-            session.desktop_screen(screen);
+            session.desktop_screen(&mut self.client, screen);
         }
     }
 

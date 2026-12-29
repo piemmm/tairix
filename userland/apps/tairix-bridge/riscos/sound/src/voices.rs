@@ -6,10 +6,9 @@
 
 use alloc::vec::Vec;
 
-use tairix_mix::SplitMix64;
 use tairix_riscos_kernel::memory::MemoryError;
 use tairix_riscos_kernel::module::{Builtin, Code};
-use tairix_riscos_kernel::os::{quietly, Fail, Os, Regs};
+use tairix_riscos_kernel::os::{len32, quietly, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::{sound, X};
 
 use crate::config::BUFFER_BYTES;
@@ -126,23 +125,6 @@ pub(crate) fn loudness(os: &mut Os<'_>, sccb: &Sccb) -> u16 {
     log::attenuation(sccb.amplitude()) + log::attenuation(channels::system_volume(os))
 }
 
-/// The noise the voices that start from noise draw: a session's own, the
-/// same each run.
-pub(crate) struct Noise(SplitMix64);
-
-impl Noise {
-    pub(crate) const fn new(seed: u64) -> Self {
-        Self(SplitMix64::new(seed))
-    }
-
-    /// A draw from −`most` to `most`.
-    pub(crate) fn draw(&mut self, most: i32) -> i32 {
-        let unit = i64::from((self.0.next_u64() >> 32) as u32);
-        let span = 2 * i64::from(most.max(0)) + 1;
-        ((unit * span) >> 32) as i32 - most.max(0)
-    }
-}
-
 /// The words of a control block a voice reads: the first, the pitch, the
 /// timbre, the duration, then the voice's own four.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -150,6 +132,8 @@ pub(crate) struct Sccb(pub(crate) [u32; SCCB_WORDS]);
 
 /// The control block's words a voice reads and writes.
 pub(crate) const SCCB_WORDS: usize = 8;
+/// Where the duration is among them.
+const DURATION_WORD: usize = 3;
 
 impl Sccb {
     /// The block at `fill`'s channel's.
@@ -170,15 +154,25 @@ impl Sccb {
     }
 
     /// The pitch's increment, in 1/65536ths of a cycle a sample.
-    pub(crate) const fn increment(&self) -> u32 {
-        self.0[1] & 0xFFFF
+    pub(crate) const fn increment(&self) -> u16 {
+        crate::low_half(self.0[1])
+    }
+
+    /// The buffers the sound was asked to last.
+    pub(crate) const fn duration(&self) -> u32 {
+        self.0[DURATION_WORD]
+    }
+
+    /// The length asked for forgotten.
+    pub(crate) fn forget_duration(os: &mut Os<'_>, fill: &Fill) -> Result<(), Fail> {
+        os.write_word(fill.sccb.wrapping_add(len32(DURATION_WORD * 4)), 0)
     }
 
     /// The buffers the sound has left, counted down by its voice: whether it
     /// has run out once this buffer's is taken.
     pub(crate) fn run_down(&mut self) -> bool {
-        self.0[3] = self.0[3].wrapping_sub(1);
-        self.0[3].cast_signed() < 0
+        self.0[DURATION_WORD] = self.0[DURATION_WORD].wrapping_sub(1);
+        self.0[DURATION_WORD].cast_signed() < 0
     }
 }
 

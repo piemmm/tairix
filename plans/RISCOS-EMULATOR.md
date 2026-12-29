@@ -129,6 +129,7 @@ an application's own documents folder, the reference harness);
 | RO33.5 | Furniture: close and minimise support declared per window, a command it lacks left out of its title bar; a frame with no title bar | done |
 | RO33.6 | Attached windows: a window attached to its parent at an offset, borderless or framed, following its parent, re-placed by its owner, at any depth, stacked and hidden with its family, taking the keyboard only when pressed | done |
 | RO33.7 | Who may use what: attached, borderless and placed windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
+| RO33.9 | A window attached to the desktop itself: behind every window, borderless, pressed only where it is opaque, moved with the frame it presents | done |
 | RO33.8 | Borderless top-level windows, and client-initiated move and resize during a press the window received, for the RISC OS look | planned |
 | RO34 | Pointer: the middle button reaches window content; applications may set their own cursor images | planned |
 | RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | in progress |
@@ -141,7 +142,9 @@ an application's own documents folder, the reference harness);
 | RO36.1 | The wire: a hosted slot declared and withdrawn — its label, its picture in a shared-memory frame, the windows it owns, its revision — and its Select, Adjust and Menu presses as events naming it; fuzzed | done |
 | RO36.2 | The engine: hosted slots admitted only to a bundle whose signed manifest declares it hosts a foreign desktop, each routed by its process and slot, withdrawn with its client | done |
 | RO36.3 | The bar: a hosted slot beside its host's own, the windows it owns its own and not its host's, its picture validated once, its Info panel its host's manifest naming the guest as hosted | done |
-| RO37 | Save drags started by an application, and asking the desktop to open a held document | planned |
+| RO37 | Drags and documents a hosted desktop hands the desktop | in progress |
+| RO37.1 | A guest's drag carried by the desktop from the press it began with: its box or picture above every window, and where the pointer is, over which of the host's own, told its host; admitted to a bundle whose manifest declares it hosts a foreign desktop | done |
+| RO37.2 | Save drags started by an application, and asking the desktop to open a held document | planned |
 | RO38 | Tooltips long enough for hosted interactive help | planned |
 | RO39 | The Wimp: tasks, slots, polling, messages, the Task Manager; the boot sequence's desktop half, `Resources` booted and `Tasks` started | done |
 | RO39.1 | Outside the desktop: `Wimp_SlotSize`, `*WimpSlot`, the sprite pools with `*IconSprites`, `Wimp_SpriteOp` and `Wimp_BaseOfSprites`, and `*Pointer` | done |
@@ -164,11 +167,14 @@ an application's own documents folder, the reference harness);
 | RO40.7 | Error boxes: `Wimp_ReportError` as a desktop alert, holding its task until answered | done |
 | RO40.8 | Nested windows and panes: `Wimp_OpenWindow` and `GetWindowState`'s nested forms, `Wimp_Extend`'s window tree, children drawn within their parent, panes as attached windows | done |
 | RO40.9 | The desktop at each program's own depth, sixteen colours, 256 or 32 bits a pixel, by the user's choice, else its software's age, and deepened for one with more colours to show (decision 13) | done |
+| RO40.10 | The desktop drawn on: a backdrop window over all of it shown as what its task draws, on the wallpaper beneath every window (RO33.9) | done |
 | RO63 | Free, whole: `Free_Register`, `Free_DeRegister` and `*ShowFree`'s desktop window | planned |
 | RO41 | The Wimp: menus in the TAIRiX look | in progress |
 | RO41.1 | The tree between the Wimp and the desktop's chain as RISC OS 5.30 gives it its task: told whole once a turn where it changed, rows stating no function, a child given as its row is reached and `Message_MenuWarning`, a dialogue box as a window child or a tree's root, a writable row as a field, Adjust as the repeatable choice, answers credited in order with the desktop's input, `Message_MenusDeleted` and `Wimp_GetMenuState` | done |
 | RO41.2 | Long menus scroll: a plate past what the desktop's shows is cut, and said, until then | blocked: RO35.4 |
-| RO42 | The Wimp: drags, data transfer and the clipboard, bridged to the desktop | planned |
+| RO42 | The Wimp: drags, data transfer and the clipboard, bridged to the desktop | in progress |
+| RO42.1 | Drags within a session as RISC OS 5.30 gives them: `Wimp_DragBox` at every type, `DragASprite` and `DragAnObject`, across the session's windows and onto its icons on the bar | done |
+| RO42.2 | A drag that leaves the session or comes into it, data transfer and the clipboard | planned |
 | RO43 | The Wimp: the icon bar, interactive help, quitting with the session | in progress |
 | RO43.1 | The icon bar as RISC OS 5.30 lays it out: its two sides and their priority forms, closed up as icons go, and `Wimp_GetWindowState` of the bar, on a bar never shown and so never scrolled | done |
 | RO43.2 | Each icon-bar icon a hosted slot: its sprite and text told the front end, Select and Adjust given its task as `Mouse_Click` on window −2, Menu the press that opens its menu | done |
@@ -380,7 +386,10 @@ run of items is finished.
       units of work, some ten times a BASIC idle poll loop's measured 370 to
       450 and what sixty turns of a BASIC loop do.
 13. **Presentation and scale.**
-    - The desktop mode a session's Wimp sees is the TAIRiX work area. Its
+    - The desktop mode a session's Wimp sees is the TAIRiX work area over the
+      room RISC OS's icon bar takes (`wimp::BAR_HEIGHT`), which lies under the
+      desktop's own bar: a program that keeps above the bar has the whole work
+      area, and one that puts something on the bar's edge has it there. Its
       depth is each context's, sixteen colours, 256 or 32 bits per pixel,
       rather than one for everyone, since software from before RISC OS 3.5 was
       made on a desktop of sixteen. The user's choice for the application
@@ -1686,7 +1695,15 @@ is fuzzed.
   - A window may go where RISC OS 5.30 lets it, probed: one opening is put
     wholly on the screen; an open one leaves it by the edges `*Configure
     WimpFlags` frees, all of them as it starts; its flag bit 13 keeps it on
-    and bit 6 frees it of every bound.
+    and bit 6 frees it of every bound. Its size is bounded as RISC OS's is, by
+    its work area, by the least its definition, title and furniture give, and
+    by what fits.
+  - **Backdrops.** Flag bit 11 keeps a window behind those without it as RISC
+    OS's stack does. One with no furniture over all the screen above the icon
+    bar is how a program draws on the desktop itself: it is told as what its
+    task has drawn that is not its ground, with the ground that encloses
+    (`wimp/src/backdrop.rs`), and shown in a window attached to the desktop
+    (RO33.9), so the wallpaper shows round it and takes the pointer there.
 - **Redraw and update.** `Wimp_RedrawWindow`, `Wimp_GetRectangle`,
   `Wimp_UpdateWindow`, `Wimp_ForceRedraw` and `Wimp_BlockCopy` work over each
   window's work area, held in its TAIRiX surface. Only the rectangles drawn
@@ -1728,9 +1745,9 @@ is fuzzed.
     its own task asks, and leaves any other's box to its task.
   - A window's surface goes or changes only once a loop drawing into it has
     ended.
-- **The screen the guest sees** is the desktop's work area in OS units
-  (decision 13), so windows laid out against each other stand so on the
-  desktop.
+- **The screen the guest sees** is the desktop's work area in OS units, the
+  icon bar's room below it (decision 13), so windows laid out against each
+  other stand so on the desktop.
   - A window opens there where its task put it, and is moved by distances from
     then on, the user's and its task's alike (RO33.2), kept in the user's
     reach. How far short of its task's asking that leaves it is told its task
@@ -1826,8 +1843,14 @@ is fuzzed.
 - **Drag types.** `Wimp_DragBox` with every type, including the user-drawn
   boxes that call guest routines. `DragASprite` and `DragAnObject`, and
   `User_Drag_Box`.
-- **Inside a session.** A drag between a session's own windows stays inside the
-  session.
+- **The Wimp's own** (`wimp/src/drag.rs`, `dragpicture.rs`). Where the pointer
+  is taken to stay, what each kind moves, what the windows it passes are told
+  and in what order are RISC OS 5.30's as probed. A window's drags are opens
+  asked of its task; a box or a picture is told the desktop, which shows it
+  (RO37.1); a box its task draws is drawn by the task's routines in its poll.
+- **Inside a session.** A drag between a session's own windows, or onto its
+  icons on the bar, stays inside the session: the desktop says which of them
+  the pointer is over, and it is let go there.
 - **Leaving the session.** A drag that leaves the session's windows becomes a
   desktop drag, carrying the type's class picture. A save drag (the guest's
   `Message_DataSave` to a window under the pointer) proceeds as follows:
@@ -2064,8 +2087,9 @@ is fuzzed.
     back, their fill routines, and a handler's own rate converted through
     `tairix_audio::resample` with RISC OS's stepping accounting.
 - **The voices.** WaveSynth's recorded table under its recorded envelope;
-  StringLib's strings and Percussion's drums at their recorded pitch, levels,
-  rates and durations, over noise of our own.
+  StringLib's strings and Percussion's drums, one engine (`strings.rs`) whose
+  samples are the recordings' own, a note held to them by its digest
+  (`tests/voices.rs`).
 - **Output.** Mixed in the worker and carried in the session's sound events to
   the front end, which plays each session through a `tairix_audio::live::Playback`
   of its own and tells the worker how the speaker stands, the frames taken
@@ -2538,7 +2562,10 @@ manifest-attested.
   - **Borderless windows.** Top-level windows with no frame.
   - **Attached windows.** A window placed relative to its parent and kept there
     as the parent moves, re-placeable by its owner, at any depth, stacked and
-    hidden with its family.
+    hidden with its family. One may be attached to the desktop itself in place
+    of a window: what a hosted desktop's programs draw on the wallpaper,
+    behind every window, never framed, taking the pointer only where it is
+    opaque and never the keyboard.
   - **Client-initiated move and resize.** Allowed only during a press the
     window received; the window manager performs them.
   - **Moves.** A top-level window placed on the work area before it is shown,
@@ -2592,6 +2619,12 @@ manifest-attested.
     signed manifest, naming the guest application as hosted, so a slot cannot
     pass for a native application.
 - **RO37 — hand-offs started by an application.**
+  - **Carried drags.** A hosting bundle may have a drag its guest began shown
+    from the press still held in its own window: a box or a picture above
+    every window, kept where the guest keeps it, for as long as that press is
+    held (`WindowRequest::CarryHostedDrag`, `docs/src/desktop/wm.md`). It is
+    told where the pointer is past that window's edges and which of its own
+    windows and slots is there, and nothing of another application's.
   - **Save drags.** An application may start a save drag of a document it
     holds (name, type, picture). A drop target answers with `SaveInto` and its
     location grant, as for the Save panel's drag.

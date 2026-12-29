@@ -19,7 +19,8 @@ use tairix_hash::HashSeed;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_filing::hostfs::server::{Given, Server};
 use tairix_riscos_kernel::clock::{CENTISECOND_NS, SECOND_NS};
-use tairix_riscos_kernel::desktop::{Depth, DesktopFont, DesktopScreen};
+use tairix_riscos_kernel::desktop::wimp::window::is_backdrop;
+use tairix_riscos_kernel::desktop::{Depth, DesktopFont, DesktopScreen, Under};
 use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::policy::Ceiling;
@@ -32,7 +33,7 @@ use tairix_riscos_kernel::Choices;
 use tairix_riscos_session::front::{Asked, Front};
 use tairix_riscos_session::protocol::{
     Begin, Command, Context, Ending, Event, MenuAnswered, MenuPath, Platform, Said, Screen,
-    ShownPlate, Speaker, DESKTOP, SLOT_LEAST, SOUND_FRAME, WAITING_MOST,
+    ShownPlate, Speaker, WindowShown, DESKTOP, SLOT_LEAST, SOUND_FRAME, WAITING_MOST,
 };
 use tairix_riscos_session::ring::{Placed, RING_BYTES};
 use tairix_riscos_session::worker::{serve, End, Session, Started, Unconfigured};
@@ -99,6 +100,9 @@ enum Seen {
     /// visible area; one gone; and its surface's damage: its first line,
     /// lines and pixels.
     Window(Context, u32, String, [i32; 4]),
+    /// What is drawn on a backdrop: its task's context, its handle, where it
+    /// shows and its pixels across and down.
+    Backdrop(Context, u32, [i32; 4], [u32; 2]),
     WindowGone(u32),
     WindowDamage(u32, u32, u32, Vec<u32>),
     /// An icon-bar icon drawn: its task's context, its number and its
@@ -110,6 +114,10 @@ enum Seen {
     /// title and rows' texts, and whether it is closing; and its going.
     Menu(Context, u32, Vec<Vec<String>>, bool),
     MenuGone,
+    /// A drag told: its window, where the pointer was, its box's corners and
+    /// where the pointer stays; and its going.
+    Drag(u32, [i32; 2], [[i32; 2]; 2], [i32; 4]),
+    DragGone,
     /// The front end's own: the ring's bytes it gave back at last.
     Withheld(u32),
     /// The session's debugger: a stop and why, a look answered by number,
@@ -189,6 +197,12 @@ impl std::fmt::Debug for Seen {
             Self::Window(context, window, title, visible) => {
                 write!(f, "Window({context}, {window:X}, {title:?}, {visible:?})")
             }
+            Self::Backdrop(context, window, visible, pixels) => {
+                write!(
+                    f,
+                    "Backdrop({context}, {window:X}, {visible:?}, {pixels:?})"
+                )
+            }
             Self::WindowGone(window) => write!(f, "WindowGone({window:X})"),
             Self::WindowDamage(window, first, lines, pixels) => write!(
                 f,
@@ -205,7 +219,21 @@ impl std::fmt::Debug for Seen {
                 write!(f, "Menu({context}, {serial}, {plates:?}{closing})")
             }
             Self::MenuGone => write!(f, "MenuGone"),
+            Self::Drag(window, from, corners, bounds) => {
+                write!(f, "Drag({window:X}, {from:?}, {corners:?}, {bounds:?})")
+            }
+            Self::DragGone => write!(f, "DragGone"),
         }
+    }
+}
+
+/// A window told, or a backdrop's drawing.
+fn window_seen(context: Context, window: u32, shown: &WindowShown<'_>) -> Seen {
+    if is_backdrop(shown.furniture) {
+        Seen::Backdrop(context, window, shown.visible, shown.pixels)
+    } else {
+        let title = String::from_utf8_lossy(shown.title).into_owned();
+        Seen::Window(context, window, title, shown.visible)
     }
 }
 
@@ -497,17 +525,14 @@ impl Driver {
                 context,
                 window,
                 shown,
-            } => Seen::Window(
-                context,
-                window,
-                String::from_utf8_lossy(shown.title).into_owned(),
-                shown.visible,
-            ),
+            } => window_seen(context, window, &shown),
             Event::WindowGone { window } => Seen::WindowGone(window),
             Event::BarIcon { .. } | Event::BarIconGone { .. } | Event::BarOrder(_) => {
                 bar_seen(&event)
             }
             Event::Menu { .. } | Event::MenuGone => menu_seen(&event),
+            Event::Drag(view) => Seen::Drag(view.window, view.from, view.corners, view.bounds),
+            Event::DragGone => Seen::DragGone,
             Event::WindowDamage {
                 window,
                 first,
@@ -2905,13 +2930,13 @@ fn a_service_breakpoint_holds_the_session_where_looks_are_answered_until_it_goes
 const UNKNOWN_COMMAND: u32 = 4;
 
 /// A Wimp task, typed into BASIC and run: a window titled `Hello` opened at
-/// 100,100 to 300,200 and drawn as its task is asked, the task ending with
+/// 100,100 to 300,220 and drawn as its task is asked, the task ending with
 /// code 3 when asked to close it.
 const WINDOWED: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
-20W%!0=100:W%!4=100:W%!8=300:W%!12=200:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
-30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-100:W%!48=200:W%!52=0\r\
+20W%!0=100:W%!4=100:W%!8=300:W%!12=220:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-120:W%!48=200:W%!52=0\r\
 40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Hello\":W%!84=0\r\
-50SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=100:B%!8=100:B%!12=300:B%!16=200:B%!20=0:B%!24=0:B%!28=-1\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:!B%=H%:B%!4=100:B%!8=100:B%!12=300:B%!16=220:B%!20=0:B%!24=0:B%!28=-1\r\
 60SYS \"Wimp_OpenWindow\",,B%\r\
 70REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
 80IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
@@ -2942,7 +2967,7 @@ fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
     let (context, window, title, visible) = shown.expect("its window shown");
     assert_eq!(
         (context, title.as_str(), visible),
-        (1, "Hello", [100, 100, 300, 200])
+        (1, "Hello", [100, 100, 300, 220])
     );
     let damage: Vec<u32> = seen
         .iter()
@@ -2954,8 +2979,8 @@ fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
         .collect();
     assert_eq!(
         damage.len(),
-        100 * 50,
-        "a hundred pixels by fifty, two OS units each"
+        100 * 60,
+        "a hundred pixels by sixty, two OS units each"
     );
     let mut colours: Vec<u32> = damage.clone();
     colours.sort_unstable();
@@ -2975,6 +3000,84 @@ fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
         gone.is_some() && gone < ended,
         "gone before its task's end: {seen:?}"
     );
+}
+
+/// A Wimp task, typed into BASIC and run, that draws on the desktop as
+/// programs from before RISC OS 3 do: a bare window at the back over all of
+/// the screen above the icon bar, a red box drawn on it, then rubbed out and
+/// drawn further along; then the window closed to half the screen, drawn on
+/// no more, the task ending with code 9.
+const ON_THE_DESKTOP: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",200,&4B534154,\"Duck\"\r\
+20W%!0=0:W%!4=136:W%!8=3840:W%!12=2160:W%!16=0:W%!20=0:W%!24=-1:W%!28=&8C0\r\
+30W%!32=&04070207:W%!36=&000C0103:W%!40=0:W%!44=-2160:W%!48=3840:W%!52=0\r\
+40W%!56=0:W%!60=0:W%!64=1:W%!68=0:W%!72=0:W%!84=0\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:PROCopen(3840)\r\
+60T%=0:REPEAT:SYS \"Wimp_Poll\",0,B% TO R%\r\
+70IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+80IF R%=0 THEN T%+=1:IF T%=2 THEN PROCbox(200,11)\r\
+90IF R%=0 AND T%=4 THEN PROCbox(200,4):PROCbox(320,11)\r\
+100IF R%=0 AND T%=6 THEN PROCopen(1920)\r\
+110UNTIL T%=9:SYS \"OS_Exit\",0,&58454241,9\r\
+120DEFPROCopen(X%):!B%=H%:B%!4=0:B%!8=136:B%!12=X%:B%!16=2160:B%!20=0:B%!24=0:B%!28=-2:SYS \"Wimp_OpenWindow\",,B%:ENDPROC\r\
+130DEFPROCbox(X%,C%):LOCAL M%:!B%=H%:B%!4=X%:B%!8=-2024:B%!12=X%+40:B%!16=-2000\r\
+140SYS \"Wimp_UpdateWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_SetColour\",C%:RECTANGLE FILL X%,136,38,22\r\
+150SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE:ENDPROC\r\
+RUN\r";
+
+/// Such a window is told as what is drawn on it alone, wherever that is, and
+/// as another once it no longer covers the screen.
+#[test]
+fn what_is_drawn_on_a_backdrop_is_all_that_is_told_of_it() {
+    let fronting = Fronting {
+        keys: ON_THE_DESKTOP,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let told: Vec<&Seen> = seen
+        .iter()
+        .filter(|seen| {
+            matches!(
+                seen,
+                Seen::Window(..) | Seen::Backdrop(..) | Seen::WindowGone(..) | Seen::Ended(..)
+            )
+        })
+        .collect();
+    let Seen::Backdrop(1, window, ..) = *told[0] else {
+        panic!("{told:?}");
+    };
+    // Its picture's corner and sides are whole numbers of 32 pixels.
+    let at = |x0: i32| [x0, 112, x0 + 64, 176];
+    assert_eq!(
+        told,
+        [
+            &Seen::Backdrop(1, window, at(192), [32, 32]),
+            &Seen::Backdrop(1, window, at(320), [32, 32]),
+            &Seen::WindowGone(window),
+            &Seen::Window(1, window, String::new(), [0, 136, 1920, 2160]),
+            &Seen::WindowGone(window),
+            &Seen::Ended(1, "exit 9".into()),
+        ]
+    );
+    let gone = seen
+        .iter()
+        .position(|seen| *seen == Seen::WindowGone(window))
+        .expect("gone");
+    let mut shown = vec![0; 32 * 32];
+    for seen in &seen[..gone] {
+        if let Seen::WindowDamage(of, first, _, pixels) = seen {
+            assert_eq!(*of, window);
+            let from = *first as usize * 32;
+            shown[from..from + pixels.len()].copy_from_slice(pixels);
+        }
+    }
+    // Twenty pixels by twelve of red, eight down.
+    for (n, &pixel) in shown.iter().enumerate() {
+        let (x, y) = (n % 32, n / 32);
+        let drawn = x < 20 && (8..20).contains(&y);
+        let expected = if drawn { 0xFFDD_0000 } else { 0 };
+        assert_eq!(pixel, expected, "{x},{y}");
+    }
 }
 
 /// A Wimp task, typed into BASIC and run: a window titled `Hello` with a pane
@@ -3165,12 +3268,12 @@ fn a_menu_opened_from_the_bar_is_told_answered_through_the_desktop_and_gone_befo
     );
 }
 
-/// A Wimp task, typed into BASIC and run, that opens a window of no size as
-/// the root of a menu — a dialogue box the protocol carries no window for —
-/// polls a little, and exits.
+/// A Wimp task, typed into BASIC and run, that opens as the root of a menu a
+/// window that may leave the screen, wider than any the protocol carries, so
+/// the front end is told of none, polls a little, and exits.
 const UNCARRIED: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
-20W%!0=100:W%!4=100:W%!8=100:W%!12=100:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000002\r\
-30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-100:W%!48=200:W%!52=0\r\
+20W%!0=100:W%!4=100:W%!8=40100:W%!12=220:W%!16=0:W%!20=0:W%!24=-1:W%!28=&FF000042\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-120:W%!48=40000:W%!52=0\r\
 40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Box\":W%!84=0\r\
 50SYS \"Wimp_CreateWindow\",,W% TO H%:SYS \"Wimp_CreateMenu\",,H%,400,400\r\
 60FOR I%=1 TO 3:SYS \"Wimp_Poll\",0,B% TO R%:NEXT:SYS \"OS_Exit\",0,&58454241,5\r\
@@ -3259,7 +3362,7 @@ static POINT_MOVED: LazyLock<Vec<u8>> = LazyLock::new(|| {
 #[test]
 fn what_a_task_draws_without_polling_is_seen_as_it_moves() {
     const GREY: u32 = 0x00DD_DDDD;
-    const ROW: u32 = 24;
+    const ROW: u32 = 34;
     let fronting = Fronting {
         keys: &POINT_MOVED,
         close_at: Some(100 * CENTISECOND_NS),
@@ -3560,8 +3663,8 @@ const READS_FOR_ITSELF: &str = concat!(
     "60REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
 70IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
 80UNTIL R%=6\r\
-90REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=0:G%=-(X%=150 AND Y%=219)\r\
-100REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=1:G%=G%-2*(X%=160 AND Y%=219)-4*INKEY(-12)-8*INKEY(-1)\r\
+90REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=0:G%=-(X%=150 AND Y%=218)\r\
+100REPEAT:MOUSE X%,Y%,Z%:UNTIL Z%=1:G%=G%-2*(X%=160 AND Y%=218)-4*INKEY(-12)-8*INKEY(-1)\r\
 110REPEAT:MOUSE X%,Y%,Z%:UNTIL X%=170:G%=G%-16*(Z%=1)\r\
 120K%=GET:G%=G%-32*(K%=ASC\"q\")\r\
 130SYS \"OS_Exit\",0,&58454241,G%\r\
@@ -3587,6 +3690,78 @@ const fn typed_at_the_desktop(code: u32) -> Command<'static> {
         context: DESKTOP,
         event: InputEvent::Typed { code },
     }
+}
+
+/// A Wimp task that drags a box from a click on its window: its exit code how
+/// far across the box was let go, in pixels, and ten times how far up in OS
+/// units.
+const DRAGS_A_BOX: &str = concat!(
+    "10DIM D% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Drags\",0\r",
+    opens_a_window!(),
+    "60D%!4=5:D%!8=140:D%!12=200:D%!16=180:D%!20=240:D%!24=0:D%!28=0:D%!32=1000:D%!36=1000\r\
+70REPEAT:SYS \"Wimp_Poll\",1,B% TO R%\r\
+80IF R%=1 THEN SYS \"Wimp_RedrawWindow\",,B% TO M%:WHILE M%:SYS \"Wimp_GetRectangle\",,B% TO M%:ENDWHILE\r\
+90IF R%=6 THEN !D%=H%:SYS \"Wimp_DragBox\",,D%\r\
+100UNTIL R%=7:SYS \"OS_Exit\",0,&58454241,(!B%-140)/2+10*(B%!4-200)\r\
+RUN\r"
+);
+
+/// A drag is told once, from the window pressed, and gone once it is let go,
+/// wherever the front end says the pointer went.
+#[test]
+fn a_box_dragged_past_its_window_is_told_and_let_go_where_the_front_end_says() {
+    let use_it = |seen: &Seen| {
+        let dragged = |x, y, buttons| {
+            Act::Send(Command::Input {
+                context: DESKTOP,
+                event: InputEvent::Dragged {
+                    x,
+                    y,
+                    over: Under::Nothing,
+                    buttons,
+                },
+            })
+        };
+        match *seen {
+            Seen::Window(_, window, ref title, _) if title == "Input" => vec![
+                Act::Send(pointed_at(window, 25, 0)),
+                Act::Send(pointed_at(window, 25, 4)),
+            ],
+            Seen::Drag(..) => vec![dragged(300, -20, 4), dragged(55, 30, 4), dragged(55, 30, 0)],
+            _ => Vec::new(),
+        }
+    };
+    let fronting = Fronting {
+        keys: DRAGS_A_BOX.as_bytes(),
+        react: use_it,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let events: Vec<&Seen> = seen.iter().filter(|seen| !seen.incidental()).collect();
+    let window = seen.iter().find_map(|seen| match seen {
+        Seen::Window(_, window, title, _) if title == "Input" => Some(*window),
+        _ => None,
+    });
+    let window = window.expect("its window shown");
+    let told: Vec<&Seen> = seen
+        .iter()
+        .filter(|seen| matches!(seen, Seen::Drag(..) | Seen::DragGone | Seen::Ended(..)))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            &Seen::Drag(
+                window,
+                [25, 40],
+                [[20, 30], [40, 50]],
+                [-45, -340, 435, 140]
+            ),
+            &Seen::DragGone,
+            &Seen::Ended(1, "exit 230".into()),
+        ],
+        "{events:?}"
+    );
 }
 
 /// What the user does while a desktop program runs its own loop is the

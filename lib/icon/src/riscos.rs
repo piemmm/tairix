@@ -11,7 +11,6 @@
 //! claims ([`boot_claims`]): the filetypes it runs and whether it is a
 //! resource other applications find.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -40,6 +39,7 @@ pub const MAX_BOOT_BYTES: usize = 16 * 1024;
 /// each one tried is streamed whole to the sandbox for one sprite of it.
 pub const MAX_APPLICATION_SPRITES_BYTES: u64 = 2 << 20;
 
+use tairix_abi::driver::filesystem::NameMatching;
 use tairix_abi::fs::RISCOS_BOOT_FILE as BOOT;
 
 /// The sprite file an application keeps its icons in when its `!Boot` names
@@ -95,13 +95,15 @@ pub struct SpriteNames {
 }
 
 impl SpriteNames {
-    /// The sprites the application called `name` is shown by, or `None` for a
-    /// name no sprite can be called: one not wholly printable ASCII.
+    /// The sprites the application a directory lists as `name` is shown by,
+    /// called what RISC OS spells that as; `None` for a name RISC OS could not
+    /// give one.
     #[must_use]
     pub fn of(name: &str) -> Option<Self> {
+        let leaf = acorn::leaf_to_riscos(name.as_bytes()).ok()?;
         Some(Self {
-            large: cut(name)?,
-            small: cut(&format!("sm{name}"))?,
+            large: cut(b"", leaf.as_bytes()),
+            small: cut(b"sm", leaf.as_bytes()),
         })
     }
 
@@ -118,9 +120,14 @@ impl SpriteNames {
     }
 }
 
-/// The sprite name `name` cut to a sprite name's length makes.
-fn cut(name: &str) -> Option<SpriteName> {
-    SpriteName::new(name.get(..name.len().min(SpriteName::MAX_LEN))?)
+/// The sprite name `prefix` and the RISC OS leaf `name` after it make, cut to a
+/// sprite name's length.
+fn cut(prefix: &[u8], name: &[u8]) -> SpriteName {
+    let mut raw = [0; SpriteName::MAX_LEN];
+    for (slot, &byte) in raw.iter_mut().zip(prefix.iter().chain(name)) {
+        *slot = byte;
+    }
+    SpriteName::spelt_by(&raw).lowered()
 }
 
 /// The sprite files `boot`, an application's `!Boot`, loads its icons from with
@@ -340,11 +347,10 @@ impl Found {
             return;
         }
         if let Some(file) = within_application(path) {
-            // RISC OS takes a file's name without regard to case.
             if !self
                 .files
                 .iter()
-                .any(|kept| kept.eq_ignore_ascii_case(&file))
+                .any(|kept| NameMatching::RiscOs.matches(kept.as_bytes(), file.as_bytes()))
             {
                 self.files.push(file);
             }
@@ -389,27 +395,24 @@ impl Observer for Found {
 /// TAIRiX spells it, or `None` where it starts anywhere but the application's
 /// own directory, lies more than [`MAX_DEPTH`] deep, or holds a leaf no RISC
 /// OS name can be. A control character ends the name, as RISC OS ends one.
-///
-/// Only an ASCII path is taken: its leaves become TAIRiX names unchanged.
 fn within_application(path: &[u8]) -> Option<String> {
     let inside = path.strip_prefix(&[APPLICATION, b'.'])?;
     let inside = &inside[..inside
         .iter()
         .position(|&byte| byte < b' ')
         .unwrap_or(inside.len())];
-    if !inside.is_ascii() {
-        return None;
-    }
     let mut out = String::new();
-    out.try_reserve_exact(inside.len()).ok()?;
     for (depth, leaf) in acorn::path_from_riscos(inside).enumerate() {
         if depth == MAX_DEPTH {
             return None;
         }
+        let leaf = leaf.ok()?;
+        let name = core::str::from_utf8(leaf.as_bytes()).ok()?;
+        out.try_reserve(name.len() + 1).ok()?;
         if depth > 0 {
             out.push('/');
         }
-        out.push_str(core::str::from_utf8(leaf.ok()?.as_bytes()).ok()?);
+        out.push_str(name);
     }
     Some(out)
 }
@@ -471,15 +474,7 @@ where
     if side == 0 {
         return None;
     }
-    // A sprite is named as RISC OS spells the application.
-    let leaf = tairix_path::leaf_name(dir);
-    let mut spelled = String::new();
-    spelled.try_reserve_exact(leaf.len()).ok()?;
-    spelled.extend(
-        leaf.bytes()
-            .map(|byte| char::from(acorn::crossed_name_byte(byte))),
-    );
-    let names = SpriteNames::of(&spelled)?;
+    let names = SpriteNames::of(tairix_path::leaf_name(dir))?;
     let mut files = reader
         .open_inside(dir, BOOT)
         .and_then(|mut boot| read_whole(&mut *boot, MAX_BOOT_BYTES))

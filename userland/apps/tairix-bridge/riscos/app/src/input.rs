@@ -163,7 +163,9 @@ impl Held {
                     .for_each(&mut *send);
                 self.modifiers(key.modifiers(), send);
             }
-            WindowEvent::Pointer { modifiers, .. } => self.modifiers(modifiers, send),
+            WindowEvent::Pointer { modifiers, .. } | WindowEvent::HostedDrag { modifiers, .. } => {
+                self.modifiers(modifiers, send);
+            }
             WindowEvent::Focus { focused: false, .. } => self.release_keys().for_each(send),
             _ => {}
         }
@@ -206,6 +208,20 @@ impl Held {
         core::mem::take(&mut self.buttons) != 0
     }
 
+    /// The buttons held after the desktop's pointer `action`, `order` naming
+    /// its button.
+    pub fn acted(&mut self, order: ButtonOrder, action: PointerAction) -> u32 {
+        match action {
+            PointerAction::Pressed(code) => self.button(order, code, true),
+            PointerAction::Released(code) => self.button(order, code, false),
+            PointerAction::Moved => self.buttons,
+            PointerAction::Cancelled => {
+                self.let_go_buttons();
+                self.buttons
+            }
+        }
+    }
+
     /// What the desktop's pointer `action` at `at`, in pixels from the top
     /// left of Wimp window `window`'s visible area, gives the Wimp, `order`
     /// naming its buttons: the pointer over the window with the buttons
@@ -217,15 +233,10 @@ impl Held {
         (x, y): (i32, i32),
         action: PointerAction,
     ) -> InputEvent {
-        let buttons = match action {
-            PointerAction::Pressed(code) => self.button(order, code, true),
-            PointerAction::Released(code) => self.button(order, code, false),
-            PointerAction::Moved => self.buttons,
-            PointerAction::Cancelled => {
-                self.let_go_buttons();
-                return InputEvent::Left { window };
-            }
-        };
+        let buttons = self.acted(order, action);
+        if action == PointerAction::Cancelled {
+            return InputEvent::Left { window };
+        }
         InputEvent::Over {
             window,
             x,

@@ -10,9 +10,10 @@ use tairix_abi::font_ipc::FamilyKey;
 use crate::context::ContextId;
 use crate::os::{BootError, Fail, Os};
 use devices::Devices;
-pub use devices::{Given, Place};
+pub use devices::{Given, Place, Under};
 
 mod devices;
+pub mod drag;
 pub mod error_box;
 pub mod menu;
 mod screen;
@@ -81,16 +82,19 @@ impl Depth {
 }
 
 /// The desktop a session's Wimp sees (`plans/RISCOS-EMULATOR.md` decision
-/// 13): the TAIRiX work area in pixels, each context's programs shown it at
-/// a [`Depth`]; the eigen factor that brings an OS unit nearest its nominal
-/// size at the desktop's scale; and what the furniture of the look in use
-/// takes around a window.
+/// 13): the TAIRiX work area in pixels with the room of RISC OS's icon bar
+/// below it, each context's programs shown it at a [`Depth`]; the eigen
+/// factor that brings an OS unit nearest its nominal size at the desktop's
+/// scale; and what the furniture of the look in use takes around a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesktopScreen {
     /// Pixels across.
     pub width: u32,
     /// Pixels down.
     pub height: u32,
+    /// Of those down, the pixels along its foot where RISC OS's icon bar
+    /// stands: below the work area, so no window is kept there.
+    pub bar: u32,
     /// A pixel is `1 << eig` OS units each way.
     pub eig: u32,
     /// The furniture around a window's visible area.
@@ -126,6 +130,7 @@ impl DesktopScreen {
     pub const REFERENCE: Self = Self {
         width: 1920,
         height: 1080,
+        bar: 0,
         eig: 1,
         furniture: Furniture {
             title: 40,
@@ -260,20 +265,24 @@ pub struct WindowView<'a> {
     /// The context of the task it is the window of.
     pub task: ContextId,
     /// Where it shows on the virtual screen, in OS units: its left, bottom,
-    /// right and top.
+    /// right and top. Of a backdrop, where what is drawn on it does.
     pub visible: [i32; 4],
     /// Its scroll offsets, in OS units.
     pub scroll: [i32; 2],
     /// Its work area's extent: its left, bottom, right and top.
     pub extent: [i32; 4],
+    /// The least its visible area is made, across and down, in OS units.
+    pub least: [i32; 2],
     /// Its furniture, how it scrolls and whether it is a pane, as a
-    /// new-format window's flags name them: bits 24 to 30, 8, 9 and 5.
+    /// new-format window's flags name them: bits 24 to 30, 8, 9 and 5. Of a
+    /// backdrop, bit 11 alone.
     pub furniture: u32,
     /// Whether it has a border.
     pub bordered: bool,
     /// Its title's text.
     pub title: &'a [u8],
-    /// Its surface's pixels across and down.
+    /// The pixels across and down of its surface, or of what of a backdrop's
+    /// shows.
     pub pixels: [u32; 2],
     /// The caret drawn in it.
     pub caret: Option<Caret>,
@@ -354,10 +363,11 @@ pub struct WimpDesktop {
     pub generation: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
     /// Each open window, the frontmost first.
     pub windows: EachWindow,
-    /// The rows of the surfaces drawn on since last asked: each window's
-    /// handle and run of rows, its first and its last, taken.
+    /// The rows of the windows' pixels drawn on since last asked: each
+    /// window's handle and run of rows, its first and its last, taken.
     pub damage: for<'a, 'b, 'c> fn(&'a mut Os<'b>, &'c mut dyn FnMut(u32, u32, u32)),
-    /// Row `row` of window `handle`'s surface, each pixel `&RRGGBB`.
+    /// Row `row` of window `handle`'s pixels, each `&RRGGBB`; of a backdrop's
+    /// `&AARRGGBB`, nothing where nothing is drawn.
     pub line: for<'a, 'b, 'c> fn(&'a mut Os<'b>, u32, u32, &'c mut Vec<u32>) -> Result<(), Fail>,
     /// What the user asks of a window put to its task.
     pub ask: for<'a, 'b> fn(&'a mut Os<'b>, Asked) -> Result<(), Fail>,
@@ -393,6 +403,10 @@ pub struct WimpDesktop {
     pub menu: menu::EachMenu,
     /// What the user did with it.
     pub answer_menu: menu::AnswerMenu,
+    /// What changes whenever a drag begins or ends.
+    pub drag_generation: for<'a, 'b> fn(&'a mut Os<'b>) -> u64,
+    /// The drag in progress that follows the pointer.
+    pub drag: drag::EachDrag,
 }
 
 /// An icon-bar icon as the desktop shows it (`plans/RISCOS-EMULATOR.md`

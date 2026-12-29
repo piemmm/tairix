@@ -388,10 +388,20 @@ fn next(os: &mut Os<'_>, regs: &mut Regs, at: u32) -> Result<(), Fail> {
 /// half done, and all of it at the end.
 pub(crate) fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fail> {
     let eig = os.desktop_screen().eig;
+    // Whole pixels, a part of one drawn on being all of it.
+    let to = |units: i32| units.max(0) >> eig;
+    let past = |units: i32| (units.max(0) + (1 << eig) - 1) >> eig;
     window::with_window(os, handle, |window| {
-        let top = window.visible.y1;
-        let first = (top - rect.y1).max(0) >> eig;
-        let end = ((top - rect.y0).max(0) + (1 << eig) - 1) >> eig;
+        let (left, top) = (window.visible.x0, window.visible.y1);
+        let (first, end) = (to(top - rect.y1), past(top - rect.y0));
+        if let Some(backdrop) = &mut window.backdrop {
+            backdrop.touch(Rect::new(
+                to(rect.x0 - left),
+                first,
+                past(rect.x1 - left),
+                end,
+            ));
+        }
         let rows = window.damaged.len();
         let range =
             (first.cast_unsigned() as usize).min(rows)..(end.cast_unsigned() as usize).min(rows);
@@ -402,16 +412,26 @@ pub(crate) fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fa
 /// The graphics colours made window `handle`'s work area's own for its task
 /// to draw `rect`, the graphics window, with; and, where it is to be
 /// `cleared`, its background drawn there: tiled where its colour is the ground
-/// and the pools hold `tile_1`.
+/// and the pools hold `tile_1`. One standing for the desktop has its ground
+/// laid plain whether it draws a background or not, the desktop showing
+/// wherever that is left.
 fn draw_ground(os: &mut Os<'_>, handle: u32, rect: Rect, cleared: bool) -> Result<(), Fail> {
-    let (ink, background, origin) = window::with_window(os, handle, |window| {
+    let (ink, background, origin, plain) = window::with_window(os, handle, |window| {
+        let plain = window.backdrop.is_some();
+        let background = if plain && cleared {
+            Some(window.ground())
+        } else {
+            window.work_area_colour()
+        };
         (
             window.work_area_ink(),
-            window.work_area_colour(),
+            background,
             window.work_to_screen(),
+            plain,
         )
     })?;
     let tiled = cleared
+        && !plain
         && background == Some(crate::colour::GROUND)
         && crate::render::tile(os, rect, origin)?;
     crate::colour::set(os, u32::from(ink))?;
@@ -499,6 +519,7 @@ pub(crate) fn force_redraw(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail>
 /// Every open window wholly to be drawn again: a change of the palette or
 /// the mode.
 pub(crate) fn all(os: &mut Os<'_>) -> Result<(), Fail> {
+    crate::backdrop::lay_again(os)?;
     crate::with(os, |wimp| {
         wimp.icon_bar.redraw_all();
         for window in wimp.windows.all_mut().filter(|window| window.is_open()) {

@@ -452,6 +452,7 @@ fn a_window_shown_decodes_to_itself_bordered_or_not_and_its_size_is_bounded() {
         visible: [100, -200, 740, 280],
         scroll: [0, -64],
         extent: [0, -1000, 1280, 0],
+        least: [164, 118],
         furniture: (1 << 5) | (1 << 8) | (0x7F << 24),
         bordered: false,
         title: b"Pane",
@@ -528,6 +529,7 @@ fn geometry_past_the_desktop_s_bound_or_the_wrong_way_round_is_neither_taken_nor
         visible: [0, 0, 640, 480],
         scroll: [0, 0],
         extent: [-COORD_MOST, -COORD_MOST, COORD_MOST, COORD_MOST],
+        least: [164, 118],
         furniture: 0,
         bordered: true,
         title: b"",
@@ -564,6 +566,10 @@ fn geometry_past_the_desktop_s_bound_or_the_wrong_way_round_is_neither_taken_nor
         },
         WindowShown {
             extent: [0, 0, i32::MAX, 0],
+            ..shown
+        },
+        WindowShown {
+            least: [0, COORD_MOST + 1],
             ..shown
         },
         WindowShown {
@@ -912,6 +918,7 @@ fn largest_screen() -> DesktopScreen {
     DesktopScreen {
         width: SCREEN_MOST,
         height: SCREEN_MOST,
+        bar: SCREEN_MOST - 1,
         eig: DesktopScreen::EIG_MOST,
         furniture: Furniture {
             title: Furniture::MOST,
@@ -923,7 +930,7 @@ fn largest_screen() -> DesktopScreen {
 }
 
 /// Desktop screens each one past a bound.
-fn screens_out_of_bounds() -> [DesktopScreen; 7] {
+fn screens_out_of_bounds() -> [DesktopScreen; 8] {
     let reference = DesktopScreen::REFERENCE;
     let furniture = |change: fn(&mut Furniture)| {
         let mut furniture = reference.furniture;
@@ -940,6 +947,10 @@ fn screens_out_of_bounds() -> [DesktopScreen; 7] {
         },
         DesktopScreen {
             height: SCREEN_MOST + 1,
+            ..reference
+        },
+        DesktopScreen {
+            bar: reference.height,
             ..reference
         },
         DesktopScreen {

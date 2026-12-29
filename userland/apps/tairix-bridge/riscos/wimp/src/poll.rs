@@ -21,7 +21,8 @@ use alloc::vec::Vec;
 use tairix_riscos_kernel::clock::Moment;
 use tairix_riscos_kernel::context::ContextId;
 use tairix_riscos_kernel::desktop::wimp::reason::{
-    MOUSE_CLICK, NULL, POLL_WORD_NON_ZERO, REDRAW_WINDOW_REQUEST,
+    CLOSE_WINDOW_REQUEST, MENU_SELECTION, MOUSE_CLICK, NULL, OPEN_WINDOW_REQUEST,
+    POLL_WORD_NON_ZERO, REDRAW_WINDOW_REQUEST, SCROLL_REQUEST, USER_DRAG_BOX,
 };
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::os::{Fail, Os, Regs, Unwind};
@@ -33,12 +34,20 @@ use crate::input::Act;
 use crate::message::{Message, RECORDED};
 use crate::messages::POLL_WORD_PLACE;
 use crate::queue::{Entry, Queued, Room, Target};
-use crate::task::{Holder, Kept, Tasks};
+use crate::task::{Holder, Kept, Tasks, RISC_OS_3};
 
 /// The mask's bit that has the poll word read.
 const POLL_WORD: u32 = 1 << 22;
 /// The mask's bit that has it read before anything else.
 const POLL_WORD_FIRST: u32 = 1 << 23;
+/// The events no mask holds back, as RISC OS 5.30 was probed giving them
+/// whatever their bits say: programs from before RISC OS 3 set every bit they
+/// know nothing of.
+const NEVER_MASKED: u32 = 1 << OPEN_WINDOW_REQUEST
+    | 1 << CLOSE_WINDOW_REQUEST
+    | 1 << USER_DRAG_BOX
+    | 1 << MENU_SELECTION
+    | 1 << SCROLL_REQUEST;
 /// The work below which a task that polls for null events did nothing
 /// between two polls: some ten times a BASIC idle poll loop's 370 to 450,
 /// measured, and what sixty turns of a BASIC loop do, so far less than a task
@@ -58,7 +67,7 @@ pub(crate) struct Polling {
 impl Polling {
     /// Whether it masks events of `reason`.
     const fn masks(&self, reason: u32) -> bool {
-        reason < 32 && self.mask & (1 << reason) != 0
+        reason < 32 && self.mask & !NEVER_MASKED & (1 << reason) != 0
     }
 
     const fn word_first(&self) -> bool {
@@ -176,15 +185,21 @@ fn polled(os: &mut Os<'_>, regs: &mut Regs, earliest: Option<u32>) -> Result<(),
     let can_wait = os.can_wait_for_wake();
     crate::render::follow_desktop_font(os)?;
     let (mask, block) = (regs.r[0], regs.r[1]);
-    let poll_word = if mask & POLL_WORD == 0 {
-        None
-    } else {
-        Some(word_at(os, regs.r[3])?)
-    };
     let Some(handle) = crate::caller_task(os)? else {
         // As RISC OS 5 has it: a program that is no task ends where it
         // polls.
         return os.perform(X | EXIT, &mut Regs::default());
+    };
+    // The bit meant nothing to the Wimp of RISC OS 2, whose tasks may set it.
+    let knows_of_words = crate::with_tasks(os, |tasks| {
+        tasks
+            .task(handle)
+            .is_some_and(|task| task.version >= RISC_OS_3)
+    })?;
+    let poll_word = if knows_of_words && mask & POLL_WORD != 0 && regs.r[3] != 0 {
+        Some(word_at(os, regs.r[3])?)
+    } else {
+        None
     };
     crate::mode::follow_desktop_screen(os, handle)?;
     crate::mode::deepen(os)?;
@@ -401,12 +416,16 @@ fn deadline(os: &mut Os<'_>, time: u32) -> u64 {
 
 /// What the poll's order weighs now.
 fn weigh(os: &mut Os<'_>) -> Result<Weighed, Fail> {
-    let pressed = crate::input::tick(os)?;
+    let pressed = crate::input::tick(os)?.and_then(|due| press_owner(os).map(|owner| (owner, due)));
+    let dragged = crate::drag::tick(os)?;
     Ok(Weighed {
         words: poll_words(os)?,
         redraws: pending_redraws(os)?,
         held: Held {
-            pressed: pressed.and_then(|due| press_owner(os).map(|owner| (owner, due))),
+            timed: pressed
+                .into_iter()
+                .chain(dragged)
+                .min_by_key(|&(_, due)| due),
             always: always_of(os)?,
         },
     })
@@ -474,12 +493,12 @@ fn give(os: &mut Os<'_>, block: u32, event: &Event) -> Result<u32, Fail> {
     })
 }
 
-/// What the pointer holds that the poll's order weighs: when the press in
-/// progress next falls due, with the task it is for, and the report of an
-/// icon always reported that the pointer rests over, with its task.
+/// What the pointer holds that the poll's order weighs: when the press or the
+/// drag in progress next falls due, with the task it is for, and the report of
+/// an icon always reported that the pointer rests over, with its task.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Held {
-    pressed: Option<(u32, u64)>,
+    timed: Option<(u32, u64)>,
     always: Option<(u32, [u32; 5])>,
 }
 
@@ -701,7 +720,7 @@ impl Tasks {
             };
             return Step::Wait { until: None, wake };
         }
-        self.wait_for_null(handle, due.held.pressed)
+        self.wait_for_null(handle, due.held.timed)
     }
 
     /// What `handle` was handed with the processor, taken.
@@ -714,10 +733,10 @@ impl Tasks {
     }
 
     /// No task is due anything: `handle` waits, and the task due the next
-    /// null event, or the press in progress, `pressed`, waits on the clock
-    /// for it, woken to where another task should.
-    fn wait_for_null(&mut self, handle: u32, pressed: Option<(u32, u64)>) -> Step {
-        let press = pressed.and_then(|(owner, due)| {
+    /// null event, or what the pointer holds, `timed`, waits on the clock for
+    /// it, woken to where another task should.
+    fn wait_for_null(&mut self, handle: u32, timed: Option<(u32, u64)>) -> Step {
+        let press = timed.and_then(|(owner, due)| {
             Some((Moment::of_tick(due), owner, self.task(owner)?.context))
         });
         let earliest = self

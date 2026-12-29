@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{initialise, pixel, poll, swi, wimp_session, BLOCK, NOT_HERE, NULLS_MASKED};
+use common::{drain, initialise, input, pixel, poll, swi, wimp_session, BLOCK, NULLS_MASKED};
 use tairix_fscopy::fixture::Tree;
 use tairix_riscos_filing::session::{command, Session, DISC};
 use tairix_riscos_kernel::input::InputEvent;
@@ -19,7 +19,6 @@ const ROOM: u32 = 20;
 const VISIBLE: [i32; 4] = [200, 200, 1800, 500];
 /// Each icon's width, in OS units.
 const WIDE: i32 = 96;
-const REDRAW: u32 = 1;
 const POINTER_LEAVING: u32 = 4;
 const POINTER_ENTERING: u32 = 5;
 const MOUSE_CLICK: u32 = 6;
@@ -103,35 +102,6 @@ fn windowed() -> (Session, u32) {
     let icons: Vec<[u32; 8]> = (0..16).map(|n| icon(n, n, 0)).collect();
     let handle = window_of(&mut s, VISIBLE, 0, &icons);
     (s, handle)
-}
-
-/// Everything the task is given before it would wait, each redraw it is
-/// asked for done as it comes and left out.
-fn drain(s: &mut Session) -> Vec<(u32, [u32; 8])> {
-    let mut given = Vec::new();
-    loop {
-        match poll(s, NULLS_MASKED) {
-            Ok((REDRAW, words)) => {
-                s.kernel
-                    .os()
-                    .write_word(BLOCK, words[0])
-                    .expect("the handle");
-                let mut more = swi(s, wimp::REDRAW_WINDOW, &[0, BLOCK]).expect("begun").r[0];
-                while more != 0 {
-                    more = swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("next").r[0];
-                }
-            }
-            Ok(event) => given.push(event),
-            Err(NOT_HERE) => return given,
-            Err(other) => panic!("polled: {other:#X}"),
-        }
-    }
-}
-
-fn input(s: &mut Session, event: InputEvent) {
-    let mut os = s.kernel.os();
-    let desktop = os.wimp_desktop().expect("the Window Manager");
-    (desktop.input)(&mut os, event).expect("taken");
 }
 
 /// Where the middle of the icons' row is, in OS units down window
@@ -346,8 +316,8 @@ fn the_pointer_s_coming_and_going_is_told_and_read_back() {
     swi(&mut s, wimp::GET_POINTER_INFO, &[0, BLOCK]).expect("read");
     let mut info = [0; 5];
     s.kernel.os().read_words(BLOCK, &mut info).expect("read");
-    let x = VISIBLE[0] + WIDE * 3 + WIDE / 2;
-    assert_eq!(info, [x.cast_unsigned(), 459, 0, handle, 3]);
+    let [x, y] = <[i32; 2]>::from(on_screen(3)).map(i32::cast_unsigned);
+    assert_eq!(info, [x, y, 0, handle, 3]);
     let other = window_of(&mut s, [200, 600, 1000, 900], 0, &[]);
     input(
         &mut s,
@@ -382,9 +352,11 @@ fn info(s: &mut Session) -> (u32, u32) {
     (words[2], words[4])
 }
 
-/// Where the middle of icon `n` lies on the virtual screen.
+/// Where the middle of icon `n` lies on the virtual screen, as the Wimp has
+/// the pointer there: its pixel's bottom left.
 const fn on_screen(n: i32) -> (i32, i32) {
-    (VISIBLE[0] + middle(n), VISIBLE[3] - 1 - ROW)
+    let (x, y) = (VISIBLE[0] + middle(n), VISIBLE[3] - 1 - ROW);
+    (x & !1, y & !1)
 }
 
 /// As genuine RISC OS 5.30 shares its mouse: a program that reads it itself
@@ -1423,4 +1395,168 @@ fn the_window_under_a_shaped_pointer_gone_gives_the_arrow_back() {
     s.kernel.os().write_word(BLOCK, handle).expect("the handle");
     swi(&mut s, wimp::DELETE_WINDOW, &[0, BLOCK]).expect("deleted");
     assert_eq!(pointer_shape(&mut s), arrow);
+}
+
+/// The buttons a Wimp makes of a drag of one, and of a single click where it
+/// tells that from a double.
+const DRAG: u32 = 16;
+const SINGLE: u32 = 256;
+
+/// The clicks taken of a work area of button type `kind`, where each was
+/// reported and with which buttons: one, another at once, one held and moved
+/// 80 units, and Adjust's one and another; and whether the caret came.
+fn work_area_clicks(kind: u32) -> [Vec<((i32, i32), u32)>; 5] {
+    use common::dragging::{Probe, Told, TITLED, WINDOW};
+    let mut p = Probe::of(WINDOW, TITLED, kind);
+    let clicked = |p: &mut Probe| {
+        p.told()
+            .into_iter()
+            .filter_map(|told| match told {
+                Told::Click(at, buttons) => Some((at, buttons)),
+                Told::Caret => None,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let at = common::dragging::AT;
+    let click = |p: &mut Probe, button: u32, by: i32| {
+        p.over(at, button);
+        let mut given = clicked(p);
+        if by != 0 {
+            p.over((at.0 + by, at.1), button);
+            given.extend(clicked(p));
+        }
+        p.over((at.0 + by, at.1), 0);
+        given.extend(clicked(p));
+        given
+    };
+    let one = click(&mut p, SELECT, 0);
+    let again = click(&mut p, SELECT, 0);
+    p.s.pass_time(200);
+    let moved = click(&mut p, SELECT, 80);
+    p.s.pass_time(200);
+    p.over(at, 0);
+    let adjust = click(&mut p, ADJUST, 0);
+    [one, again, moved, adjust, click(&mut p, ADJUST, 0)]
+}
+
+/// As genuine RISC OS 5.30 was probed reporting them: a release where the
+/// button came up, a drag where it went down; and the two types that write in
+/// an icon a click and drag, and a double click and drag, of a work area.
+#[test]
+fn a_work_area_s_clicks_are_reported_as_genuine_risc_os_reports_them() {
+    let (here, there) = ((400, 400), (480, 400));
+    let one = |button| vec![(here, button)];
+    for (kind, clicks, moved) in [
+        (0, [vec![], vec![], vec![], vec![]], vec![]),
+        (2, [SELECT, SELECT, ADJUST, ADJUST].map(one), one(SELECT)),
+        (3, [SELECT, SELECT, ADJUST, ADJUST].map(one), one(SELECT)),
+        (
+            4,
+            [SELECT, SELECT, ADJUST, ADJUST].map(one),
+            vec![(there, SELECT)],
+        ),
+        (5, [vec![], one(SELECT), vec![], one(ADJUST)], vec![]),
+        (
+            6,
+            [SELECT, SELECT, ADJUST, ADJUST].map(one),
+            vec![(here, SELECT), (here, SELECT * DRAG)],
+        ),
+        (
+            7,
+            [SELECT, SELECT, ADJUST, ADJUST].map(one),
+            vec![(here, SELECT * DRAG), (there, SELECT)],
+        ),
+        (
+            8,
+            [vec![], one(SELECT), vec![], one(ADJUST)],
+            one(SELECT * DRAG),
+        ),
+        (9, [SELECT, SELECT, ADJUST, ADJUST].map(one), one(SELECT)),
+        (
+            10,
+            [SELECT * SINGLE, SELECT, ADJUST * SINGLE, ADJUST].map(one),
+            vec![(here, SELECT * SINGLE), (here, SELECT * DRAG)],
+        ),
+        (
+            11,
+            [SELECT, SELECT, ADJUST, ADJUST].map(one),
+            vec![(here, SELECT), (here, SELECT * DRAG)],
+        ),
+        (
+            12,
+            [vec![], one(SELECT), vec![], one(ADJUST)],
+            one(SELECT * DRAG),
+        ),
+        (13, [SELECT, SELECT, ADJUST, ADJUST].map(one), one(SELECT)),
+        (
+            14,
+            [SELECT, SELECT, ADJUST, ADJUST].map(one),
+            vec![(here, SELECT), (here, SELECT * DRAG)],
+        ),
+        (
+            15,
+            [SELECT * SINGLE, SELECT, ADJUST * SINGLE, ADJUST].map(one),
+            vec![(here, SELECT * SINGLE), (here, SELECT * DRAG)],
+        ),
+    ] {
+        let [single, double, dragged, adjust, adjust_double] = work_area_clicks(kind);
+        assert_eq!(
+            [single, double, adjust, adjust_double],
+            clicks,
+            "type {kind}"
+        );
+        assert_eq!(dragged, moved, "type {kind}, moved");
+    }
+}
+
+/// A press on a work area of type 14 takes the input focus where it is, the
+/// caret unseen, before it is reported; one of type 15 takes none.
+#[test]
+fn a_work_area_of_type_14_takes_the_input_focus_where_it_is_pressed() {
+    use common::dragging::{Probe, Told, AT, TITLED, WINDOW};
+    const INVISIBLE: u32 = 1 << 25;
+    let caret = |p: &mut Probe| {
+        swi(&mut p.s, wimp::GET_CARET_POSITION, &[0, BLOCK]).expect("read");
+        let mut words = [0; 6];
+        let mut os = p.s.kernel.os();
+        os.read_words(BLOCK, &mut words).expect("read");
+        words
+    };
+    let unseen = |window: u32, x: i32, y: i32| {
+        let [x, y] = [x, y].map(i32::cast_unsigned);
+        [window, u32::MAX, x, y, INVISIBLE, u32::MAX]
+    };
+    for button in [SELECT, ADJUST] {
+        let mut p = Probe::of(WINDOW, TITLED, 14);
+        let window = p.window;
+        p.over(AT, button);
+        assert_eq!(p.told(), [Told::Caret, Told::Click(AT, button)]);
+        assert_eq!(caret(&mut p), unseen(window, 200, -300));
+        p.over(AT, 0);
+        p.over((500, 440), 0);
+        p.s.pass_time(200);
+        p.over((500, 440), button);
+        let again = [Told::Click((500, 440), button)];
+        assert_eq!(p.told(), again, "it has it already");
+        assert_eq!(caret(&mut p), unseen(window, 300, -260), "and it moves");
+        p.over((540, 460), button);
+        assert_eq!(p.told(), [Told::Click((500, 440), button * DRAG)]);
+        assert_eq!(caret(&mut p), unseen(window, 300, -260), "but not dragged");
+    }
+    let mut p = Probe::of(WINDOW, TITLED, 15);
+    p.press();
+    assert_eq!(caret(&mut p)[0], u32::MAX);
+}
+
+/// An auto-repeating press is reported again where the pointer has gone.
+#[test]
+fn a_press_is_repeated_where_the_pointer_is() {
+    use common::dragging::{Probe, Told, AT, TITLED, WINDOW};
+    let mut p = Probe::of(WINDOW, TITLED, 2);
+    p.over(AT, SELECT);
+    p.over((440, 420), SELECT);
+    assert_eq!(p.told(), [Told::Click(AT, SELECT)]);
+    p.s.pass_time(35);
+    assert_eq!(p.told(), [Told::Click((440, 420), SELECT)]);
 }

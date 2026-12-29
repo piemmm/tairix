@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod backdrop;
 mod bar;
 mod canvas;
 mod caret;
@@ -22,6 +23,8 @@ mod commands;
 mod commandwindow;
 mod configure;
 mod desktop;
+mod drag;
+mod dragpicture;
 mod edit;
 mod filer;
 mod filter;
@@ -36,6 +39,7 @@ mod messages;
 mod mode;
 mod nest;
 mod outside;
+mod picture;
 mod pixtrans;
 mod pointer;
 mod poll;
@@ -305,12 +309,14 @@ mod routine {
     pub(crate) const HIGHLIGHT: usize = 1;
 }
 
-/// The Window Manager, the Task Manager, the Filter Manager and the Desktop,
-/// for a session to provide.
-pub static MODULES: [&Builtin; 4] = [
+/// The Window Manager, the Task Manager, the Filter Manager, the two modules
+/// that drag pictures and the Desktop, for a session to provide.
+pub static MODULES: [&Builtin; 6] = [
     &WINDOW_MANAGER,
     &taskmanager::TASK_MANAGER_MODULE,
     &filtermanager::FILTER_MANAGER,
+    &dragpicture::DRAG_A_SPRITE,
+    &dragpicture::DRAG_AN_OBJECT,
     &desktop::DESKTOP,
 ];
 
@@ -358,6 +364,7 @@ struct WindowManager {
     /// The pointer, the caret, and a key offered to the windows that take
     /// hot keys with the window last offered it.
     input: input::Pointer,
+    drags: drag::Drags,
     caret: Option<caret::Caret>,
     offering: Option<(u32, u32)>,
     /// The number the last command window's title took.
@@ -395,15 +402,6 @@ fn desktop_call(os: &mut Os<'_>, swi: u32) -> Fail {
         .copied()
         .unwrap_or_default();
     os.own_error(own, messages::DESKTOP_CALL, &[name.as_bytes()])
-}
-
-/// `Wimp_DragBox`: R1 nought or less cancels the drag in progress, and the
-/// session has none to cancel until it starts drags.
-fn drag_box(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    if regs.r[1].cast_signed() <= 0 {
-        return Ok(());
-    }
-    Err(desktop_call(os, wimp::DRAG_BOX))
 }
 
 /// The refusal of a call the Wimp cannot make where it was made: by a
@@ -487,6 +485,7 @@ fn init(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             menus: menu::Menus::new(),
             template: None,
             input: input::Pointer::default(),
+            drags: drag::Drags::default(),
             caret: None,
             offering: None,
             command_titles: 0,
@@ -592,7 +591,7 @@ fn answer(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
         GET_ICON_STATE => icon::get_state(os, regs),
         WHICH_ICON => icon::which(os, regs),
         SET_EXTENT => window::set_extent(os, regs),
-        DRAG_BOX => drag_box(os, regs),
+        DRAG_BOX => drag::drag_box(os, regs),
         BLOCK_COPY => redraw::block_copy(os, regs),
         READ_PIX_TRANS => pixtrans::read_pix_trans(os, regs),
         SET_MODE => mode::set_mode(os, regs),

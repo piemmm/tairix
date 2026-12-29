@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use tairix_collections::BitVec;
 use tairix_riscos_kernel::context::ContextId;
 use tairix_riscos_kernel::desktop::wimp::handle;
 use tairix_riscos_kernel::desktop::wimp::reason::{
@@ -39,6 +40,8 @@ pub(crate) const DESKTOP: WimpDesktop = WimpDesktop {
     bar: crate::bar::each,
     menu_generation: crate::menu::generation,
     menu: crate::menu::each,
+    drag_generation: crate::drag::generation,
+    drag: crate::drag::each,
     answer_menu: crate::menu::answer,
 };
 
@@ -72,7 +75,18 @@ fn quit(os: &mut Os<'_>, context: ContextId) -> bool {
     .unwrap_or(false)
 }
 
+/// What tasks have drawn taken into their windows, what the current
+/// context's has just drawn straight onto the screen among it, before the
+/// desktop looks at them.
+fn take_in(os: &mut Os<'_>) {
+    crate::outside::settle(os);
+    crate::backdrop::settle(os);
+}
+
+/// What changes as the windows the desktop shows do, a backdrop's with what
+/// is drawn on it.
 fn generation(os: &mut Os<'_>) -> u64 {
+    take_in(os);
     crate::with(os, |wimp| wimp.windows.generation()).unwrap_or(0)
 }
 
@@ -134,10 +148,12 @@ fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
                     let ink = u32::from_be_bytes([0, red, green, blue]);
                     inside.then_some(Caret { at, ink })
                 });
-            let (Some(surface), Some(task)) = (window.surface, wimp.tasks.task(window.owner))
+            let (Some((shows, pixels)), Some(task)) =
+                (window.shows_at(screen.eig), wimp.tasks.task(window.owner))
             else {
                 continue;
             };
+            let backdrop = window.backdrop.is_some();
             let mut rings = Vec::new();
             let children = nested(&wimp.windows, handle, furniture, &mut rings);
             let mut views = Vec::new();
@@ -173,66 +189,100 @@ fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
             each(&WindowView {
                 handle,
                 task: task.context,
-                visible: window.visible.words().map(u32::cast_signed),
+                visible: shows.words().map(u32::cast_signed),
                 scroll: [window.scroll.0, window.scroll.1],
                 extent: window.extent.words().map(u32::cast_signed),
-                furniture: window.furniture()
-                    | window.flags
-                        & (window_flag::PANE
-                            | window_flag::SCROLL_REPEAT
-                            | window_flag::SCROLL_DEBOUNCED),
+                least: window.least(furniture).into(),
+                furniture: if backdrop {
+                    window_flag::BACKDROP
+                } else {
+                    window.furniture()
+                        | window.flags
+                            & (window_flag::PANE
+                                | window_flag::SCROLL_REPEAT
+                                | window_flag::SCROLL_DEBOUNCED)
+                },
                 bordered: window.bordered(),
                 title: &window.title_text,
-                pixels: [surface.width, surface.height],
-                caret: drawn,
+                pixels,
+                caret: drawn.filter(|_| !backdrop),
                 answered: window.answered,
-                on_screen: window.outline(furniture).intersection(bounds).is_some(),
+                on_screen: window
+                    .outlined(shows, furniture)
+                    .intersection(bounds)
+                    .is_some(),
                 nested: &views,
             });
         }
     });
 }
 
-/// The rows of each top-level window's surface drawn on, what the current
-/// context's task has just drawn straight onto the screen among them; a
-/// nested window's reach the desktop copied into its top-level window's.
+/// The rows of each top-level window's pixels drawn on; a nested window's
+/// reach the desktop copied into its top-level window's.
 fn damage(os: &mut Os<'_>, each: &mut dyn FnMut(u32, u32, u32)) {
-    crate::outside::settle(os);
+    take_in(os);
     let _ = crate::with(os, |wimp| {
         for window in wimp.windows.all_mut() {
-            if window.parent.is_some() {
-                window.damaged.fill(false);
-                continue;
-            }
-            let mut from = 0;
-            while let Some(first) = window.damaged.next_one(from) {
-                let end = window
-                    .damaged
-                    .next_zero(first)
-                    .unwrap_or(window.damaged.len());
-                each(window.handle, crate::len32(first), crate::len32(end - 1));
-                from = end;
+            let handle = window.handle;
+            let mut told = |first, last| each(handle, first, last);
+            match &mut window.backdrop {
+                Some(backdrop) => take_rows(backdrop.changed(), &mut told),
+                None if window.parent.is_none() => take_rows(&mut window.damaged, &mut told),
+                None => {}
             }
             window.damaged.fill(false);
         }
     });
 }
 
+/// Each run of `rows` set told, by its first row and its last, and taken.
+fn take_rows(rows: &mut BitVec, told: &mut dyn FnMut(u32, u32)) {
+    let mut from = 0;
+    while let Some(first) = rows.next_one(from) {
+        let end = rows.next_zero(first).unwrap_or(rows.len());
+        told(crate::len32(first), crate::len32(end - 1));
+        from = end;
+    }
+    rows.fill(false);
+}
+
 fn line(os: &mut Os<'_>, handle: u32, row: u32, out: &mut Vec<u32>) -> Result<(), Fail> {
     out.clear();
-    let surface = crate::window::with_window(os, handle, |window| window.surface)?;
-    let Some(surface) = surface.filter(|surface| row < surface.height) else {
+    let shown = crate::window::with_window(os, handle, |window| {
+        let picture = match &window.backdrop {
+            Some(backdrop) => Some(backdrop.picture()?),
+            None => None,
+        };
+        Some((window.surface?, picture))
+    })?;
+    let Some((surface, picture)) = shown else {
         return Ok(());
     };
-    let width = surface.width as usize;
-    out.try_reserve_exact(width).map_err(|_| os.no_memory())?;
-    out.resize(width, 0);
-    os.read_words(surface.pixels() + row * surface.stride(), out)?;
-    for pixel in out.iter_mut() {
-        let [red, green, blue, _] = pixel.to_le_bytes();
-        *pixel = u32::from_be_bytes([0, red, green, blue]);
+    let (from, y, width) = picture.map_or((0, row, surface.width), |picture| {
+        (picture.x, picture.y + row, picture.width)
+    });
+    let within = y < surface.height;
+    if !within && picture.is_none() {
+        return Ok(());
     }
-    Ok(())
+    out.try_reserve_exact(width as usize)
+        .map_err(|_| os.no_memory())?;
+    out.resize(width as usize, 0);
+    if within {
+        let held = surface.width.saturating_sub(from).min(width);
+        os.read_words(surface.pixel(from, y), &mut out[..held as usize])?;
+    }
+    if picture.is_none() {
+        for pixel in out.iter_mut() {
+            *pixel = crate::surface::rgb(*pixel);
+        }
+        return Ok(());
+    }
+    crate::window::with_window(os, handle, |window| {
+        if let Some(backdrop) = &window.backdrop {
+            backdrop.shade(y, from, out);
+        }
+    })
 }
 
 /// What the user asks of a window put to its task, behind what was sent

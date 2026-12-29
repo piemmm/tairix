@@ -564,7 +564,8 @@ fn attached(os: &mut Os<'_>, channel: u32) -> Result<u32, Fail> {
 }
 
 /// `slot`'s voice attached to `channel`, the one before let go of: the
-/// slot before, or the refusal of a voice that will not take it.
+/// slot before, or the refusal of a voice that will not take it. The new
+/// voice starts silent, what the channel was sounding or about to dropped.
 fn attach(os: &mut Os<'_>, channel: u32, slot: u32) -> Result<u32, Fail> {
     let workspace = workspace(os)?;
     let block = sccb(workspace, channel);
@@ -577,6 +578,7 @@ fn attach(os: &mut Os<'_>, channel: u32, slot: u32) -> Result<u32, Fail> {
         if !voice.generator.instantiate(os, channel - 1)? {
             return Err(raise(os, BAD_VOICE));
         }
+        os.write_byte(block + 3, flag::STOPPED)?;
     }
     let slot = u8::try_from(slot).map_err(|_| raise(os, BAD_VOICE))?;
     os.write_byte(block + 1, slot)?;
@@ -584,7 +586,7 @@ fn attach(os: &mut Os<'_>, channel: u32, slot: u32) -> Result<u32, Fail> {
 }
 
 /// `Sound_AttachVoice`: R1's slot attached to R0's channel, R1 the slot
-/// before.
+/// before; a slot there is none of leaves the channel with no voice.
 fn attach_voice(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let channel = regs.r[0];
     if !(1..=CHANNELS).contains(&channel) {
@@ -592,6 +594,7 @@ fn attach_voice(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     }
     if regs.r[1] > SLOTS {
         regs.r[1] = 0;
+        attach(os, channel, 0)?;
         return Err(raise(os, BAD_VOICE));
     }
     regs.r[1] = attach(os, channel, regs.r[1])?;
@@ -638,28 +641,31 @@ struct Amplitude {
     flags: u8,
 }
 
-/// `Sound_Control`'s R1 read, as RISC OS 5.30 reads its low half.
-const fn amplitude(r1: u32) -> Amplitude {
-    let half = r1 & 0xFFFF;
-    match half {
-        0x101..=0x17F => Amplitude {
-            level: (half & 0x7F) as u8,
-            flags: flag::KILL,
-        },
-        0x180..=0x1FF => Amplitude {
-            level: (half & 0x7F) as u8,
-            flags: flag::INITIALISE,
-        },
-        0xFFF1..=0xFFFF => Amplitude {
-            // From 71 to 127: the low byte is the whole of it.
-            level: (67 + 4 * (0x1_0000 - half)).to_le_bytes()[0],
-            flags: flag::KILL,
-        },
-        _ => Amplitude {
-            level: 0,
-            flags: flag::QUIET | flag::KILL,
-        },
-    }
+/// The loudness of the BBC's quietest amplitude, and what each of its fifteen
+/// steps adds.
+const BBC_QUIETEST: u8 = 67;
+const BBC_STEP: u8 = 4;
+
+/// `Sound_Control`'s R1 read, as RISC OS 5.30 reads its low half: none where
+/// it is no amplitude. The BBC's −15 to −1 are read by their low four bits,
+/// anywhere in the last 256.
+const fn amplitude(r1: u32) -> Option<Amplitude> {
+    let half = low_half(r1);
+    let [low, _] = half.to_le_bytes();
+    let (level, gate) = match half {
+        0 | 0x100..=0x17F => (low, flag::KILL),
+        0x180..=0x1FF => (low & 0x7F, flag::INITIALISE),
+        0xFF00.. => (
+            BBC_QUIETEST + BBC_STEP * (low.wrapping_neg() & 0xF),
+            flag::KILL,
+        ),
+        _ => return None,
+    };
+    let quiet = if level == 0 { flag::QUIET } else { 0 };
+    Some(Amplitude {
+        level,
+        flags: gate | quiet,
+    })
 }
 
 /// `value`'s low 32 bits, as a parameter is passed in a register: a
@@ -686,19 +692,22 @@ const fn increment(r2: u32, tuning: u16) -> u16 {
 }
 
 /// `Sound_Control`: channel R0's amplitude, pitch and duration set, its
-/// gate opened, changed smoothly or closed; an unknown channel ignored.
+/// gate opened, changed smoothly or closed; an unknown channel or amplitude
+/// ignored.
 fn control(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let channel = regs.r[0];
     if !(1..=CHANNELS).contains(&channel) {
         return Ok(());
     }
+    let Some(asked) = amplitude(regs.r[1]) else {
+        return Ok(());
+    };
     let Some((workspace, tuning, automatic)) =
         read(os, |state| (state.workspace, state.tuning, state.automatic))
     else {
         return Ok(());
     };
     let block = sccb(workspace, channel);
-    let asked = amplitude(regs.r[1]);
     let flags = os.read_byte(block + 3)?;
     os.write_byte(block, asked.level)?;
     os.write_byte(block + 3, (flags & 0x1F) | asked.flags)?;

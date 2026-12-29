@@ -53,6 +53,7 @@
 
 mod bar;
 mod desktop;
+mod drag;
 mod menu;
 mod port;
 #[cfg(test)]
@@ -315,6 +316,7 @@ struct Display<P, S> {
     bar_generation: Option<u64>,
     /// What the front end was told of the Wimp's menu.
     menu: menu::SeenMenu,
+    drag: drag::SeenDrag,
     /// What the front end was told of each context's command window and
     /// hourglass.
     told: OrderedMap<Context, Told>,
@@ -826,6 +828,7 @@ where
         bar: bar::SeenBar::default(),
         bar_generation: None,
         menu: menu::SeenMenu::default(),
+        drag: drag::SeenDrag::default(),
         told: OrderedMap::new(),
     };
     if kernel.os().hold_extension(display).is_err() {

@@ -57,7 +57,7 @@ impl Screen {
         let (start, _) = os.area_extent(SCREEN)?;
         Ok(Self {
             start,
-            line: line_bytes(desktop, depth),
+            line: line_bytes(desktop.width, depth),
             width: desktop.width,
             height: desktop.height,
             depth,
@@ -129,7 +129,7 @@ impl Output {
         let shows = self.log2_bpp == depth.log2_bpp()
             && self.right.wrapping_add(1) == desktop.width
             && self.top.wrapping_add(1) == desktop.height
-            && self.line == line_bytes(desktop, depth);
+            && self.line == line_bytes(desktop.width, depth);
         shows.then_some(Screen {
             start: self.start,
             line: self.line,
@@ -189,7 +189,15 @@ pub(crate) fn whole(desktop: &DesktopScreen) -> Rect {
     spanning(desktop.width, desktop.height, desktop.eig)
 }
 
-/// The virtual screen, in OS units: the desktop's work area.
+/// What of `desktop` windows are kept on, in OS units: all of it above the
+/// icon bar.
+pub(crate) fn above_bar(desktop: &DesktopScreen) -> Rect {
+    let bar = spanning(0, desktop.bar, desktop.eig).y1;
+    let whole = whole(desktop);
+    Rect::new(whole.x0, bar, whole.x1, whole.y1)
+}
+
+/// The virtual screen, in OS units.
 pub(crate) fn bounds(os: &Os<'_>) -> Rect {
     whole(&os.desktop_screen())
 }

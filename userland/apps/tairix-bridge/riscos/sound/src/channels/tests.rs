@@ -6,27 +6,31 @@ const BOOT_TUNING: u16 = 0x6AF4;
 #[test]
 fn amplitudes_read_as_recorded() {
     for (r1, level, flags) in [
-        (0x17F, 0x7F, flag::KILL),
+        (0, 0, flag::QUIET | flag::KILL),
+        (0x100, 0, flag::QUIET | flag::KILL),
+        (0x101, 1, flag::KILL),
         (0x140, 0x40, flag::KILL),
-        (0x101, 0x01, flag::KILL),
+        (0x17F, 0x7F, flag::KILL),
+        (0x180, 0, flag::QUIET | flag::INITIALISE),
+        (0x181, 1, flag::INITIALISE),
         (0x1FF, 0x7F, flag::INITIALISE),
-        (0x180, 0x00, flag::INITIALISE),
+        (0xFF00, 0x43, flag::KILL),
+        (0xFF01, 0x7F, flag::KILL),
+        (0xFFEF, 0x47, flag::KILL),
+        (0xFFF0, 0x43, flag::KILL),
         (0xFFF1, 0x7F, flag::KILL),
         (0xFFF8, 0x63, flag::KILL),
         (0xFFFF, 0x47, flag::KILL),
         (0xFFFF_FFF1, 0x7F, flag::KILL),
+        (0x1_0000, 0, flag::QUIET | flag::KILL),
+        (0x1_017F, 0x7F, flag::KILL),
     ] {
-        assert_eq!(amplitude(r1), Amplitude { level, flags }, "{r1:#X}");
+        assert_eq!(amplitude(r1), Some(Amplitude { level, flags }), "{r1:#X}");
     }
-    for silent in [0, 1, 0xF, 0x10, 0x100, 0x200] {
-        assert_eq!(
-            amplitude(silent),
-            Amplitude {
-                level: 0,
-                flags: flag::QUIET | flag::KILL
-            },
-            "{silent:#X}"
-        );
+    for ignored in [
+        1, 0xF, 0x10, 0x7F, 0x80, 0xFF, 0x200, 0x27F, 0x7FFF, 0x8000, 0xFEFF, 0x1_0064,
+    ] {
+        assert_eq!(amplitude(ignored), None, "{ignored:#X}");
     }
 }
 

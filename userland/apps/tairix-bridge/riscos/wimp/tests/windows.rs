@@ -552,6 +552,122 @@ fn the_outline_is_the_visible_area_with_its_furniture_round_it() {
     assert_eq!(outline[1..5], words_of([198, 160, 640, 540]));
 }
 
+/// Where a window whose furniture is looked at is shown.
+const SQUARE: [i32; 4] = [300, 300, 500, 500];
+const TITLED: u8 = 7;
+/// The title colour of a window of no border.
+const BORDERLESS: u8 = 0xFF;
+
+/// A window shown at [`SQUARE`] made with `flags`, its title in colour
+/// `title`: its handle.
+fn create_titled(s: &mut Session, flags: u32, title: u8) -> u32 {
+    let mut words = definition(SQUARE, flags, &[]);
+    words[8] = u32::from_le_bytes([title, COLOURS[1], COLOURS[2], COLOURS[3]]);
+    s.kernel
+        .os()
+        .write_words(DEFINITION, &words)
+        .expect("the block");
+    swi(s, wimp::CREATE_WINDOW, &[0, DEFINITION])
+        .expect("made")
+        .r[0]
+}
+
+/// Window `handle`'s outline.
+fn outlined(s: &mut Session, handle: u32) -> [i32; 4] {
+    let outline = with_block(s, wimp::GET_WINDOW_OUTLINE, &[handle]).expect("read");
+    [outline[1], outline[2], outline[3], outline[4]].map(u32::cast_signed)
+}
+
+/// What RISC OS 5.30 was probed keeping of the flags a window was made with:
+/// the flags given, those of a window with a border and its outline at
+/// [`SQUARE`], and those of one with none.
+const KEPT_FURNITURE: [(u32, u32, [i32; 4], u32); 15] = [
+    (0x6713_006B, 0x6700_006B, [298, 260, 502, 540], 0x0000_0062),
+    (0x0000_000F, 0x7F00_000F, [298, 260, 540, 540], 0x0000_0002),
+    (0x0000_008F, 0x7C00_008F, [298, 260, 540, 540], 0x0000_0002),
+    (0x0000_0001, 0x0700_0001, [298, 298, 502, 540], 0),
+    (0x0000_000C, 0x7800_000C, [298, 260, 540, 502], 0),
+    (0, 0, [298, 298, 502, 502], 0),
+    (0xFF00_0002, 0xFF00_0002, [298, 260, 540, 540], 0x8000_0002),
+    (0xFF00_0022, 0xFF00_0022, [298, 260, 540, 540], 0x8000_0022),
+    (0x8400_0012, 0x8400_0012, [298, 298, 502, 540], 0x8000_0012),
+    (0x8000_0002, 0x8000_0002, [298, 298, 502, 502], 0x8000_0002),
+    (0x9F00_000F, 0x9F00_0002, [298, 298, 540, 540], 0x8000_0002),
+    (0xFF00_000F, 0xFF00_0002, [298, 260, 540, 540], 0x8000_0002),
+    (0xFF00_0000, 0xFF00_0000, [298, 260, 540, 540], 0x8000_0000),
+    (0xFF00_2000, 0xFF00_2000, [298, 260, 540, 540], 0x8000_2000),
+    (0xFF00_0040, 0xFF00_0040, [298, 260, 540, 540], 0x8000_0040),
+];
+
+/// The flags and outline each of `KEPT_FURNITURE`'s windows has, as its title
+/// colour makes it: `(given, title, flags, outline)`.
+fn kept_furniture() -> impl Iterator<Item = (u32, u8, u32, [i32; 4])> {
+    KEPT_FURNITURE
+        .into_iter()
+        .flat_map(|(given, titled, outline, borderless)| {
+            [
+                (given, TITLED, titled, outline),
+                (given, BORDERLESS, borderless, SQUARE),
+            ]
+        })
+}
+
+#[test]
+fn a_window_is_made_with_the_furniture_genuine_risc_os_gives_its_flags_and_title_colour() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    for (given, title, flags, outline) in kept_furniture() {
+        let case = format!("{given:08X}, title colour {title}");
+        let handle = create_titled(&mut s, given, title);
+        assert_eq!(
+            state(&mut s, handle).map(|w| w[7]),
+            Ok(flags | 1 << 21),
+            "{case}"
+        );
+        open(&mut s, handle, SQUARE, [0, 0], TOP);
+        assert_eq!(
+            state(&mut s, handle).map(|w| w[7]),
+            Ok(flags | OPEN | FULLY_VISIBLE),
+            "{case}, open"
+        );
+        assert_eq!(outlined(&mut s, handle), outline, "{case}");
+        with_block(&mut s, wimp::DELETE_WINDOW, &[handle]).expect("deleted");
+    }
+}
+
+/// `Wimp_OpenWindow`'s R4 bit giving the window new flags, the word after
+/// the block's others.
+const NEW_FLAGS: u32 = 1;
+
+/// Window `handle` opened at [`SQUARE`] with new flags `flags`.
+fn open_flagged(s: &mut Session, handle: u32, flags: u32) {
+    let [x0, y0, x1, y1] = words_of(SQUARE);
+    let block = [handle, x0, y0, x1, y1, 0, 0, TOP, flags];
+    s.kernel.os().write_words(BLOCK, &block).expect("the block");
+    let top_level = [0, BLOCK, common::TASK, TOP, NEW_FLAGS];
+    swi(s, wimp::OPEN_WINDOW, &top_level).expect("opened");
+}
+
+#[test]
+fn a_window_opened_with_new_flags_has_the_furniture_one_made_with_them_has() {
+    let mut s = wimp_session();
+    initialise(&mut s, "Probe", Some(&[]));
+    for was in [NO_FURNITURE, 0x0000_000F, FURNISHED] {
+        for (given, title, flags, outline) in kept_furniture() {
+            let case = format!("{was:08X} given {given:08X}, title colour {title}");
+            let handle = create_titled(&mut s, was, title);
+            open_flagged(&mut s, handle, given);
+            assert_eq!(
+                state(&mut s, handle).map(|w| w[7]),
+                Ok(flags | OPEN | FULLY_VISIBLE),
+                "{case}"
+            );
+            assert_eq!(outlined(&mut s, handle), outline, "{case}");
+            with_block(&mut s, wimp::DELETE_WINDOW, &[handle]).expect("deleted");
+        }
+    }
+}
+
 #[test]
 fn window_info_gives_the_definition_and_its_icons_unless_asked_not_to() {
     let mut s = wimp_session();

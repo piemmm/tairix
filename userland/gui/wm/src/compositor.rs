@@ -3992,8 +3992,9 @@ impl Compositor {
             }
             let after = window.footprint(reach);
             if after != before {
-                damage.add(before);
-                damage.add(after);
+                for &changed in reshaped(window, before, after).rects() {
+                    damage.add(changed);
+                }
             }
             true
         })
@@ -5007,9 +5008,14 @@ impl Compositor {
         }
         let after = window.footprint(reach);
         let moved = placed(window) != spot;
+        let changed = matches!(kind, Change::Moved).then(|| reshaped(window, before, after));
         if !self.route_to_layer(id, kind, [before, after]) {
-            self.mark_layer(id, before);
-            self.mark_layer(id, after);
+            if let Some(changed) = changed {
+                self.mark_region_from(&changed, self.above(id));
+            } else {
+                self.mark_layer(id, before);
+                self.mark_layer(id, after);
+            }
         }
         if moved {
             self.follow_attachments();
@@ -5886,6 +5892,19 @@ impl BandWork {
             stats.add_encoded(self.encoded);
         }
     }
+}
+
+/// What of the screen changes as `window` goes from covering `before` to
+/// covering `after`: all of both, but for a plain one, which shows the same
+/// wherever it still covers.
+fn reshaped(window: &Window, before: Rect, after: Rect) -> Region {
+    let mut changed = Region::new();
+    changed.add(before);
+    changed.add(after);
+    if window.is_plain() {
+        changed.subtract(before.intersection(&after));
+    }
+    changed
 }
 
 /// Where `window` stands: its top left and its client's, which a window

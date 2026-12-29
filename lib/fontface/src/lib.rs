@@ -29,6 +29,13 @@
 //! faces on disk can therefore read whole only the faces that map what it was
 //! asked for.
 //!
+//! # A ligature drawn by its letters
+//!
+//! Unicode has a character for each of seven [`Ligature`]s of Latin letters,
+//! "ﬁ" among them, and many faces have no glyph for one. A caller may draw it
+//! as [`Drawing::Letters`] instead: its letters' outlines side by side,
+//! filled, measured and handed over as one glyph's are.
+//!
 //! # Monospace and proportional
 //!
 //! [`Face::rasterise_glyph`] fills a fixed cell for a monospace grid, while
@@ -96,7 +103,8 @@ mod tests;
 mod variations_tests;
 
 pub use engine::{
-    CellGeometry, Contour, Coverage, CoverageError, Face, GlyphRaster, OutlineSegment,
+    CellGeometry, Contour, Coverage, CoverageError, Drawing, Face, GlyphRaster, Ligature,
+    OutlineSegment,
 };
 pub use family::FontFamily;
 pub use store::{

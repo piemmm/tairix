@@ -1727,6 +1727,66 @@ fn a_genuine_move_still_damages_the_vacated_and_the_new_rectangle() {
     assert!(region.rects().contains(&Rect::new(8, 8, 4, 4)));
 }
 
+/// A window of one plain colour shows the same wherever it still covers, so
+/// moving it or changing its size repaints only what it uncovered and what it
+/// came to cover — and leaves the screen as one placed there afresh would.
+#[test]
+fn a_plain_window_moved_or_resized_repaints_only_where_it_came_and_went() {
+    let glass = Color::rgba(0, 255, 0, 90);
+    let placed = |c: &mut Compositor, to: Rect| {
+        c.add_window(Point::new(6, 0), opaque(5, 24, RED));
+        c.add_solid_window(to.origin, (to.width, to.height), glass)
+    };
+    let from = Rect::new(2, 2, 8, 6);
+    for (to, changed) in [
+        (Rect::new(4, 2, 8, 6), 2 * 6 * 2),
+        (Rect::new(5, 4, 8, 6), 2 * (8 * 6 - 5 * 4)),
+        (Rect::new(2, 2, 10, 9), 10 * 9 - 8 * 6),
+        (Rect::new(2, 2, 4, 3), 8 * 6 - 4 * 3),
+        (Rect::new(14, 12, 8, 6), 2 * 8 * 6),
+    ] {
+        let mut c = new_compositor(mode(24, 24), BLUE).expect("compositor");
+        let window = placed(&mut c, from);
+        c.composite();
+        assert!(if (to.width, to.height) == (from.width, from.height) {
+            c.move_window(window, to.origin)
+        } else {
+            c.resize_window(window, to)
+        });
+        let region = composite_checked(&mut c);
+        let pixels: u32 = region.rects().iter().map(|r| r.width * r.height).sum();
+        assert_eq!(pixels, changed, "to {to:?}: {region:?}");
+        let mut fresh = new_compositor(mode(24, 24), BLUE).expect("compositor");
+        placed(&mut fresh, to);
+        fresh.composite();
+        assert_eq!(c.frame(), fresh.frame(), "to {to:?}");
+    }
+}
+
+/// A plain window that is not one plain rectangle — rounded, or casting a
+/// shadow — changes at its edges wherever they go.
+#[test]
+fn a_plain_window_with_an_edge_of_its_own_repaints_where_it_still_covers() {
+    let edged: [fn(&mut Compositor, WindowId) -> bool; 2] = [
+        |c, window| c.set_corners(window, Corners::Rounded { radius: 3 }),
+        |c, window| c.set_casts_shadow(window, true),
+    ];
+    for edge in edged {
+        let mut c = new_compositor(mode(40, 40), BLUE).expect("compositor");
+        let window = c.add_solid_window(Point::new(10, 10), (12, 12), RED);
+        assert!(edge(&mut c, window));
+        c.composite();
+        assert!(c.move_window(window, Point::new(12, 12)));
+        let region = composite_checked(&mut c);
+        assert!(region.contains(Point::new(16, 16)), "{region:?}");
+        let mut fresh = new_compositor(mode(40, 40), BLUE).expect("compositor");
+        let window = fresh.add_solid_window(Point::new(12, 12), (12, 12), RED);
+        assert!(edge(&mut fresh, window));
+        fresh.composite();
+        assert_eq!(c.frame(), fresh.frame());
+    }
+}
+
 #[test]
 fn replacing_a_surface_always_marks_damage() {
     // Comparing two whole buffers costs more than recompositing the window,

@@ -579,7 +579,7 @@ impl tairix_icon::ArtworkDocument for Held<'_> {
 
 /// The application names the application-sprite leg seeks: one the template
 /// holds both sprites of, one it holds a large sprite of, and one it lacks.
-const APPLICATION_NAMES: [&str; 3] = ["!App", "!Other", "!Missing"];
+const APPLICATION_NAMES: [&str; 4] = ["!App", "!Other", "!Missing", "!Bür o"];
 
 /// A sprite area of an application's large and small sprites, of pixels of
 /// differing shapes, and a sprite of another name: the application-sprite

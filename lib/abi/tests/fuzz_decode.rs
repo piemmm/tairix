@@ -3949,7 +3949,8 @@ fn window_request_seeds() -> std::vec::Vec<WindowRequest> {
 
 /// The seeds of the requests that hang a surface from one of the caller's
 /// windows: a popup, a fixed tool window carried by a held press and a
-/// resizable one, an owner-modal dialog, and a framed attached window.
+/// resizable one, an owner-modal dialog, a framed attached window, and one
+/// attached to the desktop.
 fn window_request_transient_seeds() -> std::vec::Vec<WindowRequest> {
     std::vec![
         WindowRequest::CreatePopup {
@@ -4017,7 +4018,7 @@ fn window_request_transient_seeds() -> std::vec::Vec<WindowRequest> {
         },
         WindowRequest::CreateAttached {
             window_id: tairix_abi::window_ipc::object_id(4, 6),
-            parent_window_id: 3,
+            on: tairix_abi::window_ipc::AttachedOn::Window(3),
             shm_handle: 7,
             event_endpoint: 0x900d,
             frame_count: 1,
@@ -4028,6 +4029,20 @@ fn window_request_transient_seeds() -> std::vec::Vec<WindowRequest> {
             offset_x: 0,
             offset_y: -20,
             framed: true,
+        },
+        WindowRequest::CreateAttached {
+            window_id: tairix_abi::window_ipc::object_id(4, 7),
+            on: tairix_abi::window_ipc::AttachedOn::Desktop,
+            shm_handle: 7,
+            event_endpoint: 0x900d,
+            frame_count: 1,
+            width_px: 160,
+            height_px: 48,
+            stride_bytes: 640,
+            format: DisplayFormat::Bgra8888,
+            offset_x: 300,
+            offset_y: 700,
+            framed: false,
         },
     ]
 }
@@ -4453,7 +4468,7 @@ fn window_request_hosted_seeds() -> std::vec::Vec<WindowRequest> {
             slot_id: tairix_abi::window_ipc::object_id(4, 9),
             event_endpoint: 0x900d,
             label: WindowTitle::new("SciCalc").expect("a valid label"),
-            picture: tairix_abi::window_ipc::SlotPicture {
+            picture: tairix_abi::window_ipc::HostedPicture {
                 shm_handle: 7,
                 width_px: side,
                 height_px: side,
@@ -4478,10 +4493,50 @@ fn window_request_hosted_seeds() -> std::vec::Vec<WindowRequest> {
         WindowRequest::RemoveHostedSlot {
             slot_id: tairix_abi::window_ipc::object_id(4, 9),
         },
+        WindowRequest::DropHostedDrag { window_id: 3 },
     ]
     .into_iter()
+    .chain(carried_drag_seeds())
     .chain(chain_request_seeds())
     .collect()
+}
+
+/// A guest's drag carried with each look there is, the last of the largest
+/// picture.
+fn carried_drag_seeds() -> impl Iterator<Item = WindowRequest> {
+    use tairix_abi::window_ipc::{
+        DragArea, DragFollow, DragSpot, HostedDrag, HostedDragLook, HostedPicture,
+        HOSTED_DRAG_PICTURE_MAX_SIDE,
+    };
+    let within = Some(DragArea {
+        left: -4,
+        top: 0,
+        right: 640,
+        bottom: 480,
+    });
+    [
+        HostedDragLook::Unseen,
+        HostedDragLook::Band { within: None },
+        HostedDragLook::Band { within },
+        HostedDragLook::Picture(HostedPicture {
+            shm_handle: 7,
+            width_px: HOSTED_DRAG_PICTURE_MAX_SIDE,
+            height_px: HOSTED_DRAG_PICTURE_MAX_SIDE,
+            stride_bytes: HOSTED_DRAG_PICTURE_MAX_SIDE * 4,
+            format: DisplayFormat::Bgra8888,
+        }),
+    ]
+    .into_iter()
+    .map(|look| {
+        WindowRequest::CarryHostedDrag(HostedDrag {
+            window_id: 3,
+            from: DragSpot { x: 12, y: 34 },
+            corners: [DragSpot { x: 2, y: 4 }, DragSpot { x: 52, y: 64 }],
+            follow: DragFollow::Second,
+            bounds: DragArea::EVERYWHERE,
+            look,
+        })
+    })
 }
 
 /// The alert operations: the narrowest open, the widest of four answers with a
@@ -4832,7 +4887,28 @@ fn seeded_window_events() -> Vec<[u8; WindowEvent::WIRE_LEN]> {
     events.extend(seeded_transfer_events());
     events.extend(seeded_placement_events());
     events.extend(seeded_hosted_events());
+    events.extend(seeded_carried_events());
     events
+}
+
+/// The pointer of a guest's drag over each thing it may be.
+fn seeded_carried_events() -> [[u8; WindowEvent::WIRE_LEN]; 3] {
+    use tairix_abi::window_ipc::{DragSpot, HostedDragOver, PointerAction};
+    [
+        HostedDragOver::Elsewhere,
+        HostedDragOver::Window(3),
+        HostedDragOver::Slot(9),
+    ]
+    .map(|over| {
+        WindowEvent::HostedDrag {
+            window_id: 4,
+            at: DragSpot { x: -7, y: 900 },
+            over,
+            action: PointerAction::Moved,
+            modifiers: tairix_abi::input::Modifiers::default(),
+        }
+        .to_le_bytes()
+    })
 }
 
 /// A press of each button on a hosted slot.

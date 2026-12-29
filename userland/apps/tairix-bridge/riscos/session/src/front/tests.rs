@@ -477,6 +477,7 @@ fn window_with(window: u32, children: &[u32]) -> (Vec<u8>, impl Fn(&[u8]) -> Eve
             visible: [0, 0, 640, 480],
             scroll: [0, 0],
             extent: [0, -1000, 1000, 0],
+            least: [164, 118],
             furniture: 0,
             bordered: true,
             title: b"",
@@ -836,4 +837,38 @@ fn a_menu_is_believed_of_a_context_running_showing_windows_shown_and_goes_before
     assert!(!front.menu_told());
     assert!(front.believe(&Event::MenuGone).is_err(), "gone twice");
     assert_eq!(front.believe(&end), Ok(None));
+}
+
+#[test]
+fn a_drag_is_believed_from_a_window_shown_and_goes_before_it() {
+    use tairix_riscos_kernel::desktop::drag::{DragLook, DragView};
+    let mut front = launched(&[b"BASIC"]);
+    let drag = |window| {
+        Event::Drag(DragView {
+            window,
+            from: [0, 0],
+            corners: [[0, 0], [9, 9]],
+            pulled: false,
+            bounds: [0, 0, 99, 99],
+            look: DragLook::Band { within: None },
+        })
+    };
+    assert!(front.believe(&Event::DragGone).is_err(), "none told");
+    assert!(front.believe(&drag(7)).is_err(), "from no window shown");
+    assert!(
+        front.believe(&Event::DragGone).is_err(),
+        "a refusal changed nothing"
+    );
+    for window in [7, 8] {
+        let (nested, shown) = window_with(window, &[]);
+        assert_eq!(front.believe(&shown(&nested)), Ok(None));
+    }
+    assert_eq!(front.believe(&drag(7)), Ok(None));
+    assert_eq!(front.believe(&drag(8)), Ok(None), "another in its place");
+    let gone = |window| Event::WindowGone { window };
+    assert_eq!(front.believe(&gone(7)), Ok(None), "nothing of the drag's");
+    assert!(front.believe(&gone(8)).is_err(), "its drag not yet gone");
+    assert_eq!(front.believe(&Event::DragGone), Ok(None));
+    assert!(front.believe(&Event::DragGone).is_err(), "gone twice");
+    assert_eq!(front.believe(&gone(8)), Ok(None));
 }

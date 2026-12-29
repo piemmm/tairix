@@ -14,7 +14,10 @@
 //! A scalar resolves within the requested family's own faces, in manifest
 //! order; if none maps it, within the family's declared fallback family's
 //! faces, in the same order; if still nothing maps it, U+FFFD is rendered
-//! from the requested family's primary face. Every glyph in one family's run
+//! from the requested family's primary face. A family with no glyph for a
+//! ligature draws it by its letters, side by side, before another family is
+//! asked, so it keeps the family's style; a character cell holds one glyph, so
+//! nothing is drawn so into one. Every glyph in one family's run
 //! shares the geometry (pixels-per-em, baseline, box height) the requested
 //! family's primary face defines at the requested pixel height, even when
 //! the glyph itself came from a fallback face — so mixing scripts never
@@ -38,8 +41,8 @@
 //! the render-path client on the other side of this endpoint uses, declared
 //! once in [`tairix_font::glyph_cache`]. The key names the requesting family,
 //! the family whose face actually supplied the glyph, that face's index,
-//! the glyph id, the pixel height, and the weight, so two families can never
-//! collide on the same slot even when they share a fallback face.
+//! what of it was drawn, the pixel height, and the weight, so two families can
+//! never collide on the same slot even when they share a fallback face.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -56,8 +59,8 @@ use tairix_abi::font_ipc::{
 use tairix_abi::Errno;
 use tairix_font::{glyph_cache_budget, glyph_cache_candidate, CachedGlyph};
 use tairix_fontface::{
-    lineart, AxisSetting, CellGeometry, Contour, Coverage, CoverageError, Face, GenericFamily,
-    OutlineSegment,
+    lineart, AxisSetting, CellGeometry, Contour, Coverage, CoverageError, Drawing, Face,
+    GenericFamily, Ligature, OutlineSegment,
 };
 use tairix_hash::{BuildSipHash13, HashSeed};
 use tairix_log::Sink;
@@ -86,8 +89,8 @@ pub struct GlyphKey {
     resolved: [u8; FONT_FAMILY_KEY_LEN],
     /// The face's index within the resolved family.
     face: u32,
-    /// The glyph id within that face.
-    glyph: u32,
+    /// What of that face is drawn.
+    drawing: Drawing,
     /// The requested pixel height.
     pixel_height: u32,
     /// The grid cells the scalar is drawn across, or `0` where the family is
@@ -336,12 +339,12 @@ impl<'a> FaceCache<'a> {
         }
     }
 
-    /// Whether this face maps `code`.
+    /// Whether this face maps every code `form` needs.
     ///
     /// Read from the `cmap` alone until the face itself has been. A read that
     /// failed is [`Maps::Unknown`], and is tried again once the face's backoff
     /// lets it.
-    fn covers(&mut self, code: u32) -> Maps {
+    fn covers(&mut self, form: Form) -> Maps {
         if let Reading::Unread = self.reading {
             if !self.backoff.ready() {
                 return Maps::Unknown;
@@ -366,8 +369,8 @@ impl<'a> FaceCache<'a> {
             };
         }
         let maps = match &self.reading {
-            Reading::Covered(coverage) => coverage.covers(code),
-            Reading::Parsed(face) => face.glyph_for(code).is_some(),
+            Reading::Covered(coverage) => form.mapped_by(|code| coverage.covers(code)),
+            Reading::Parsed(face) => form.mapped_by(|code| face.glyph_for(code).is_some()),
             Reading::Unread | Reading::Malformed => false,
         };
         if maps {
@@ -612,12 +615,41 @@ impl<'a> FamilyRuntime<'a> {
 
 /// Where one resolved glyph came from: the family whose face set supplied
 /// it (the requested family itself, or its fallback), that family's face
-/// index, and the glyph id within that face.
+/// index, and what of that face draws it.
 struct GlyphSource {
     resolved_family_index: usize,
     resolved_family_key: FamilyKey,
     face_index: usize,
-    glyph: u16,
+    drawing: Drawing,
+}
+
+/// A way a face may draw a character.
+#[derive(Clone, Copy)]
+enum Form {
+    /// By its own glyph for this code.
+    Own(u32),
+    /// By its glyphs for the letters this ligature joins.
+    Letters(Ligature),
+}
+
+impl Form {
+    /// Whether every code this form needs is one of those `mapped`.
+    fn mapped_by(self, mapped: impl Fn(u32) -> bool) -> bool {
+        match self {
+            Self::Own(code) => mapped(code),
+            Self::Letters(ligature) => ligature.letters().all(mapped),
+        }
+    }
+
+    /// What of `face` draws the character so; `None` where it cannot.
+    fn drawing_in(self, face: &Face<'_>) -> Option<Drawing> {
+        match self {
+            Self::Own(code) => face.glyph_for(code).map(Drawing::Glyph),
+            Self::Letters(ligature) => self
+                .mapped_by(|code| face.glyph_for(code).is_some())
+                .then_some(Drawing::Letters(ligature)),
+        }
+    }
 }
 
 /// A family's shared line geometry at one pixel height: the pixels-per-em
@@ -853,18 +885,17 @@ impl<'a> FontService<'a> {
             .position(|family| family.generic == Some(generic))
     }
 
-    /// The first face in `family_index`'s own faces whose `cmap` maps
-    /// `code`, as `(face index, glyph)`, and whether a face that might map it
-    /// could not be read just now.
+    /// The first of `family_index`'s own faces that draws a character in
+    /// `form`, and whether a face that might could not be read just now.
     ///
-    /// A face is read whole only once its `cmap` says it maps `code`.
-    fn resolve_within(&mut self, family_index: usize, code: u32) -> (Option<(usize, u16)>, bool) {
+    /// A face is read whole only once its `cmap` says it maps what `form` needs.
+    fn resolve_within(&mut self, family_index: usize, form: Form) -> (Option<GlyphSource>, bool) {
         let Some(family) = self.families.get_mut(family_index) else {
             return (None, false);
         };
         let mut unsure = false;
         for (face_index, face) in family.faces.iter_mut().enumerate() {
-            match face.covers(code) {
+            match face.covers(form) {
                 Maps::No => continue,
                 Maps::Unknown => {
                     unsure = true;
@@ -874,8 +905,14 @@ impl<'a> FontService<'a> {
             }
             match face.default_face() {
                 Ok(default_face) => {
-                    if let Some(glyph) = default_face.glyph_for(code) {
-                        return (Some((face_index, glyph)), unsure);
+                    if let Some(drawing) = form.drawing_in(default_face) {
+                        let source = GlyphSource {
+                            resolved_family_index: family_index,
+                            resolved_family_key: family.key,
+                            face_index,
+                            drawing,
+                        };
+                        return (Some(source), unsure);
                     }
                 }
                 Err(_) => unsure |= !face.unusable(),
@@ -884,9 +921,11 @@ impl<'a> FontService<'a> {
         (None, unsure)
     }
 
-    /// Resolve `scalar` for a [`FontRequest::Glyphs`] naming `family_index`:
-    /// the family's own faces, then its fallback family's faces, then
-    /// U+FFFD from the family's primary face.
+    /// Resolve `scalar` for a request naming `family_index`: the family's own
+    /// faces, then its fallback family's faces, then U+FFFD from the family's
+    /// primary face. Each family is asked for the scalar's own glyph and then,
+    /// where it is not drawn into a `cell`, which holds one glyph, for the
+    /// letters it joins.
     ///
     /// # Errors
     ///
@@ -896,35 +935,31 @@ impl<'a> FontService<'a> {
     /// structurally-impossible case that even the primary face cannot yield
     /// U+FFFD — every shipped face maps it, so this is a defensive fail-closed
     /// rather than an expected outcome.
-    fn resolve(&mut self, family_index: usize, scalar: char) -> Result<GlyphSource, Errno> {
+    fn resolve(
+        &mut self,
+        family_index: usize,
+        scalar: char,
+        cell: Option<Cell>,
+    ) -> Result<GlyphSource, Errno> {
         let code = u32::from(scalar);
-        let (found, mut unsure) = self.resolve_within(family_index, code);
-        if let Some((face_index, glyph)) = found {
-            let key = self.families.get(family_index).ok_or(Errno::NotFound)?.key;
-            return Ok(GlyphSource {
-                resolved_family_index: family_index,
-                resolved_family_key: key,
-                face_index,
-                glyph,
-            });
-        }
-        let fallback_key = self
+        let joined = Ligature::of(code).filter(|_| cell.is_none());
+        let fallback = self
             .families
             .get(family_index)
             .ok_or(Errno::NotFound)?
-            .fallback;
-        if let Some(fallback_key) = fallback_key {
-            if let Some(fallback_index) = self.index_of(fallback_key) {
-                let (found, fallback_unsure) = self.resolve_within(fallback_index, code);
-                if let Some((face_index, glyph)) = found {
-                    return Ok(GlyphSource {
-                        resolved_family_index: fallback_index,
-                        resolved_family_key: fallback_key,
-                        face_index,
-                        glyph,
-                    });
+            .fallback
+            .and_then(|key| self.index_of(key));
+        let mut unsure = false;
+        for family in [Some(family_index), fallback].into_iter().flatten() {
+            for form in [Some(Form::Own(code)), joined.map(Form::Letters)]
+                .into_iter()
+                .flatten()
+            {
+                let (found, doubtful) = self.resolve_within(family, form);
+                if let Some(source) = found {
+                    return Ok(source);
                 }
-                unsure |= fallback_unsure;
+                unsure |= doubtful;
             }
         }
         if unsure {
@@ -946,7 +981,7 @@ impl<'a> FontService<'a> {
             resolved_family_index: family_index,
             resolved_family_key: key,
             face_index: 0,
-            glyph,
+            drawing: Drawing::Glyph(glyph),
         })
     }
 
@@ -1114,12 +1149,12 @@ impl<'a> FontService<'a> {
                 });
             }
         }
-        let source = self.resolve(family_index, scalar)?;
+        let source = self.resolve(family_index, scalar, cell)?;
         let key = GlyphKey {
             requested: family.to_wire(),
             resolved: source.resolved_family_key.to_wire(),
             face: u32::try_from(source.face_index).unwrap_or(u32::MAX),
-            glyph: u32::from(source.glyph),
+            drawing: source.drawing,
             pixel_height: geometry.height,
             cells: cell.map_or(0, |cell| cell.cells),
             weight: weight.to_wire(),
@@ -1217,7 +1252,7 @@ impl<'a> FontService<'a> {
         instance: FaceInstance,
         writer: &mut OutlineBatchWriter<'_>,
     ) -> Result<bool, Errno> {
-        let source = self.resolve(family_index, scalar)?;
+        let source = self.resolve(family_index, scalar, None)?;
         let face_cache = self
             .families
             .get_mut(source.resolved_family_index)
@@ -1226,9 +1261,9 @@ impl<'a> FontService<'a> {
         let synth = face_cache.synthesis_for(instance)?;
         let face = face_cache.instance_for(instance)?;
         let units_per_em = u32::try_from(face.units_per_em()).map_err(|_| Errno::BadMagic)?;
-        let advance = FontUnits::from_f64(f64::from(face.advance(source.glyph).unwrap_or(0)))?;
+        let advance = FontUnits::from_f64(f64::from(face.advance(source.drawing).unwrap_or(0)))?;
         let outline = face
-            .glyph_outline(source.glyph)
+            .glyph_outline(source.drawing)
             .map_err(|_| Errno::BadMagic)?;
         let (contours, segments) = wire_contours(&outline)?;
         let borrowed: Vec<ContourSource<'_>> = contours
@@ -1335,8 +1370,8 @@ fn build_glyph(
         .instance_for(FaceInstance::upright(weight))
         .ok()?;
     let drawn = match cell {
-        Some(cell) => cell_glyph(face, source.glyph, geometry, cell)?,
-        None => proportional_glyph(face, source.glyph, geometry)?,
+        Some(cell) => cell_glyph(face, source.drawing, geometry, cell)?,
+        None => proportional_glyph(face, source.drawing, geometry)?,
     };
     let mut coverage = samples(&drawn.coverage);
     if !has_wght {
@@ -1405,19 +1440,24 @@ fn wire_point(point: (f64, f64)) -> Result<(FontUnits, FontUnits), Errno> {
 
 /// One rasterised glyph before its coverage is widened and emboldened: the
 /// bitmap's width, the pen advance, the left bearing, and 4-bit coverage.
-struct Drawn {
+struct Raster {
     width: u32,
     advance: u32,
     left: i32,
     coverage: Vec<u8>,
 }
 
-/// Draw `glyph` into its character `cell`.
+/// Draw `drawing` into its character `cell`.
 ///
 /// The bitmap is exactly the cells the scalar occupies, so the client blits
 /// it at the cell origin with no bearing to apply, and the engine fits the
 /// outline to that cell as it rasterises.
-fn cell_glyph(face: &Face<'_>, glyph: u16, geometry: &FamilyGeometry, cell: Cell) -> Option<Drawn> {
+fn cell_glyph(
+    face: &Face<'_>,
+    drawing: Drawing,
+    geometry: &FamilyGeometry,
+    cell: Cell,
+) -> Option<Raster> {
     let box_geometry = CellGeometry {
         width: cell.width,
         height: geometry.height,
@@ -1425,9 +1465,9 @@ fn cell_glyph(face: &Face<'_>, glyph: u16, geometry: &FamilyGeometry, cell: Cell
     };
     let width = cell.advance();
     let coverage = face
-        .rasterise_glyph(glyph, &box_geometry, geometry.px_per_em, width)
+        .rasterise_glyph(drawing, &box_geometry, geometry.px_per_em, width)
         .ok()?;
-    Some(Drawn {
+    Some(Raster {
         width,
         advance: width,
         left: 0,
@@ -1435,19 +1475,23 @@ fn cell_glyph(face: &Face<'_>, glyph: u16, geometry: &FamilyGeometry, cell: Cell
     })
 }
 
-/// Draw `glyph` tight to its own ink, advanced and positioned by the face's
+/// Draw `drawing` tight to its own ink, advanced and positioned by the face's
 /// own metrics.
-fn proportional_glyph(face: &Face<'_>, glyph: u16, geometry: &FamilyGeometry) -> Option<Drawn> {
+fn proportional_glyph(
+    face: &Face<'_>,
+    drawing: Drawing,
+    geometry: &FamilyGeometry,
+) -> Option<Raster> {
     let px_per_em = geometry.px_per_em;
     let raster = face
-        .rasterise_proportional(glyph, px_per_em, geometry.baseline, geometry.height)
+        .rasterise_proportional(drawing, px_per_em, geometry.baseline, geometry.height)
         .ok()?;
-    let advance_units = f64::from(face.advance(glyph).ok()?).max(0.0);
+    let advance_units = f64::from(face.advance(drawing).ok()?).max(0.0);
     let units_per_em = face.units_per_em();
     if units_per_em <= 0 {
         return None;
     }
-    Some(Drawn {
+    Some(Raster {
         width: raster.width,
         advance: round_pixel_measurement(advance_units * px_per_em / f64::from(units_per_em)),
         left: raster.left,

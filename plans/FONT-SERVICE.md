@@ -101,8 +101,12 @@ never baked into the kernel.
   within the named family — its own faces in order, then its fallback family's
   faces, else U+FFFD — rasterises once at the requested size (4-bit engine
   coverage scaled ×17 to the protocol's 8-bit samples), and memoises in the
-  byte-budgeted `(family, resolved family, face, glyph, height, cells,
-  weight)` cache of §3.1. The family and its line geometry are resolved once
+  byte-budgeted `(family, resolved family, face, drawing, height, cells,
+  weight)` cache of §3.1. A family with no glyph for one of the seven Latin
+  ligatures Unicode has characters for draws it by its letters, side by side
+  (`tairix_fontface::Drawing::Letters`), before its fallback family is asked:
+  the desktop's font has none of them, and a fallback face that has is
+  megabytes. A character cell is never given letters. The family and its line geometry are resolved once
   for the whole run. The cell count is keyed because how many cells a scalar
   spans is a property of the scalar, not of the glyph a face maps it to. It
   also answers [`FontRequest::Metrics`] with the family's line metrics, and
@@ -375,7 +379,7 @@ Load-bearing facts a future reader needs:
   discovery-to-serve pipeline is host-tested from an in-memory fixture. The
   host-testable `FontService` dispatcher owns those families, their lazily-read
   faces and per-weight parsed instances, and a byte-budgeted `(requesting
-  family, resolved family, face, glyph, pixel height, cells, weight)` glyph
+  family, resolved family, face, drawing, pixel height, cells, weight)` glyph
   cache (§3.1) — both families in the key because two families sharing a
   fallback face rasterise it at their own primary face's geometry, and the cell
   count because a face maps every scalar it does not cover onto one replacement
@@ -477,7 +481,7 @@ alone, so it takes none of the drawing dependencies):
 
 Each side builds its own `tairix_reclaim::ReclaimCache` from that declaration
 with its own key (the client's `(scalar, family, pixel height, weight)`, the
-service's `(requesting family, resolved family, face, glyph, pixel height,
+service's `(requesting family, resolved family, face, drawing, pixel height,
 cells, weight)`) and a `()` generation, since nothing invalidates a glyph while the
 faces are loaded. Both are owned by `ReclaimOwner::UserlandProcess`
 (`"font-client"` / `"fontd"`), the variant for a cache that cannot resolve a

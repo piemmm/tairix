@@ -2,15 +2,15 @@
 //! it opens and as it changes, each told gone as it closes, before its
 //! task's end is told; and the rows of each surface drawn on sent through
 //! the damage ring while it has room, the rows still waiting once it fills
-//! sent as it empties, each window in turn. The icon bar and the menu are
-//! told after the windows.
+//! sent as it empties, each window in turn. The icon bar, the menu and a
+//! drag are told after the windows.
 
 use alloc::vec::Vec;
 
 use tairix_collections::{BitVec, OrderedMap};
 use tairix_riscos_kernel::context::ContextId;
 use tairix_riscos_kernel::desktop::wimp::handle::NONE;
-use tairix_riscos_kernel::desktop::wimp::window::{is_carried, PANE};
+use tairix_riscos_kernel::desktop::wimp::window::{is_backdrop, is_carried, PANE};
 use tairix_riscos_kernel::desktop::{Caret, WimpDesktop, WindowView};
 use tairix_riscos_kernel::os::{len32, Os};
 use tairix_sandbox::session::ShareWrite;
@@ -36,6 +36,7 @@ struct Told {
     visible: [i32; 4],
     scroll: [i32; 2],
     extent: [i32; 4],
+    least: [i32; 2],
     furniture: u32,
     bordered: bool,
     title: Vec<u8>,
@@ -53,6 +54,7 @@ impl Told {
             visible: self.visible,
             scroll: self.scroll,
             extent: self.extent,
+            least: self.least,
             furniture: self.furniture,
             bordered: self.bordered,
             title: &self.title,
@@ -117,6 +119,7 @@ fn shown(
             visible: view.visible,
             scroll: view.scroll,
             extent: view.extent,
+            least: view.least,
             furniture: view.furniture,
             bordered: view.bordered,
             title,
@@ -140,10 +143,19 @@ fn shown(
             whole = false;
         }
     });
-    let mut shown = Vec::new();
-    if !whole || shown.try_reserve_exact(open.len()).is_err() {
-        return None;
+    if whole {
+        stacked(open)
+    } else {
+        None
     }
+}
+
+/// Those of `open`, front to back, that show, each told the window in front
+/// of it: none where there was no memory. A backdrop is behind every window
+/// and in front of none, wherever its task has it.
+fn stacked(mut open: Vec<Open>) -> Option<Vec<(u32, Context, Told)>> {
+    let mut shown = Vec::new();
+    shown.try_reserve_exact(open.len()).ok()?;
     // A pane shows where the window behind it that carries it does.
     let mut carrier = None;
     for window in open.iter_mut().rev() {
@@ -162,8 +174,9 @@ fn shown(
         ..
     } in open.into_iter().filter(|open| open.shows)
     {
-        told.in_front = in_front;
-        in_front = window;
+        if !is_backdrop(told.furniture) {
+            told.in_front = core::mem::replace(&mut in_front, window);
+        }
         shown.push((window, context, told));
     }
     Some(shown)
@@ -201,6 +214,7 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
         }
         let windows_told = self.desktop == generation;
         self.tell_menu(os, desktop, windows_told, context_of);
+        self.tell_drag(os, desktop);
         if let Some(desktop) = desktop {
             let windows = &mut self.windows;
             (desktop.damage)(os, &mut |window, first, last| {
@@ -249,10 +263,17 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
                 .filter(|window| handles.binary_search(window).is_err()),
         );
         for window in gone {
-            self.windows.remove(&window);
-            self.port.borrow_mut().send(&Event::WindowGone { window });
+            self.window_gone(window);
         }
         for (window, context, told) in open {
+            // One the desktop shows another way is another of its windows.
+            if self
+                .windows
+                .get(&window)
+                .is_some_and(|seen| is_backdrop(seen.told.furniture) != is_backdrop(told.furniture))
+            {
+                self.window_gone(window);
+            }
             let fresh = match self.windows.get(&window) {
                 Some(seen) if seen.context == context && seen.told == told => continue,
                 Some(seen) => seen.context != context || seen.told.pixels != told.pixels,
@@ -289,6 +310,13 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
             }
         }
         whole
+    }
+
+    /// Window `window` told gone.
+    fn window_gone(&mut self, window: u32) {
+        self.drag_window_going(window);
+        self.windows.remove(&window);
+        self.port.borrow_mut().send(&Event::WindowGone { window });
     }
 
     /// The rows of the windows' surfaces waiting sent while the ring has room
@@ -361,5 +389,56 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tairix_riscos_kernel::desktop::wimp::window::{BACKDROP, TITLE};
+
+    fn open(window: u32, furniture: u32, shows: bool) -> Open {
+        let told = Told {
+            visible: [0, 0, 64, 64],
+            scroll: [0; 2],
+            extent: [0, -64, 64, 0],
+            least: [0; 2],
+            furniture,
+            bordered: false,
+            title: Vec::new(),
+            pixels: [32, 32],
+            in_front: NONE,
+            caret: None,
+            answered: 0,
+            nested: Vec::new(),
+        };
+        Open {
+            window,
+            context: 1,
+            told,
+            shows,
+        }
+    }
+
+    #[test]
+    fn a_backdrop_is_in_front_of_no_window_and_told_none_in_front_of_it() {
+        let open = alloc::vec![
+            open(5, TITLE, true),
+            open(7, BACKDROP, true),
+            open(9, PANE, true),
+            open(11, TITLE, false),
+            open(13, TITLE, true),
+            open(15, BACKDROP, true),
+        ];
+        let shown = stacked(open).expect("memory");
+        let told: Vec<(u32, u32)> = shown
+            .iter()
+            .map(|(window, _, told)| (*window, told.in_front))
+            .collect();
+        assert_eq!(
+            told,
+            [(5, NONE), (7, NONE), (13, 5), (15, NONE)],
+            "a pane hidden with the window behind it that carries it"
+        );
     }
 }

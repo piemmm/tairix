@@ -39,7 +39,7 @@ fn slot(width_px: u32, height_px: u32) -> HostedSlot {
         slot_id: 0x0003_0000_0001,
         event_endpoint: 0x900d,
         label: WindowTitle::new("SciCalc").expect("a label"),
-        picture: SlotPicture {
+        picture: HostedPicture {
             shm_handle: 7,
             width_px,
             height_px,
@@ -167,4 +167,25 @@ fn a_press_round_trips_and_one_of_no_button_or_spare_bytes_is_refused() {
     let mut windowed = good;
     put_u64(&mut windowed, 8, 4);
     assert_eq!(WindowEvent::from_bytes(&windowed), Err(Errno::OutOfRange));
+}
+
+#[test]
+fn a_packed_picture_s_scanlines_lie_end_to_end() {
+    let picture = HostedPicture::packed(34, 20).expect("a scanline fits the wire");
+    assert_eq!(
+        picture,
+        HostedPicture {
+            shm_handle: 0,
+            width_px: 34,
+            height_px: 20,
+            stride_bytes: 34 * 4,
+            format: DisplayFormat::Bgra8888,
+        }
+    );
+    let widest = u32::MAX / 4;
+    assert_eq!(
+        HostedPicture::packed(widest, 1).map(|picture| picture.stride_bytes),
+        Some(widest * 4)
+    );
+    assert_eq!(HostedPicture::packed(widest + 1, 1), None);
 }

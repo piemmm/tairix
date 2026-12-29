@@ -25,8 +25,9 @@ use crate::poll::{Granted, Polling};
 use crate::queue::{Queue, Room};
 
 pub(crate) use tairix_riscos_kernel::desktop::wimp::TASK;
-/// The first version whose `Wimp_Initialise` gives a message list.
-const LISTED: u32 = 300;
+/// The first version of the Wimp whose tasks name the messages they take and
+/// have poll words: RISC OS 3's.
+pub(crate) const RISC_OS_3: u32 = 300;
 /// What `Message_TaskInitialise` carries before the task's name: the
 /// current active object and the slot's size.
 const INITIALISE_PREFIX: usize = 8;
@@ -412,7 +413,7 @@ pub(crate) fn initialise(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         return Ok(());
     }
     let name = os.read_text(regs.r[2], NAME_MOST)?;
-    let accepts = if version < LISTED {
+    let accepts = if version < RISC_OS_3 {
         Accepts::All
     } else {
         accepts_at(os, regs.r[3])?
@@ -610,8 +611,8 @@ fn announcement(os: &mut Os<'_>, name: &[u8]) -> Result<(Vec<u8>, [u8; 8], bool)
     Ok((initialise, sizes, slot == 0))
 }
 
-/// Task `handle` closed down, its menu, windows and icon-bar icons with it, its
-/// going told to every task, without letting another task have the
+/// Task `handle` closed down, its drag, menu, windows and icon-bar icons with
+/// it, its going told to every task, without letting another task have the
 /// processor: for a task replaced by its program's new one, which takes the
 /// processor at once.
 fn close_quietly(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
@@ -621,12 +622,17 @@ fn close_quietly(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
     if let Some(lender) = gone.as_ref().and_then(|gone| gone.lender) {
         os.wake(lender);
     }
+    let drag = crate::drag::task_gone(os, handle);
     let menu = crate::menu::task_gone(os, handle);
     let windows = crate::window::remove_owned(os, handle);
     let icons = crate::with(os, |wimp| wimp.icon_bar.remove_owned(handle));
     let filters = crate::filtermanager::task_gone(os, handle);
     let name = gone.map_or(Ok(()), |gone| os.rma_free(gone.name_at));
-    menu.and(windows).and(icons).and(filters).and(name)
+    drag.and(menu)
+        .and(windows)
+        .and(icons)
+        .and(filters)
+        .and(name)
 }
 
 /// Every task closed down as the Window Manager goes, so nothing a task

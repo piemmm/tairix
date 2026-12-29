@@ -426,6 +426,19 @@ pub(crate) fn focused(os: &mut Os<'_>, window: u32) -> Result<(), Fail> {
     set(os, Some(kept.unwrap_or(Caret::unseen(window))))
 }
 
+/// A press at `(x, y)` of window `window`'s work area, whose button type takes
+/// the input focus: the caret there, unseen.
+pub(crate) fn taken(os: &mut Os<'_>, window: u32, (x, y): (i32, i32)) -> Result<(), Fail> {
+    set(
+        os,
+        Some(Caret {
+            x,
+            y,
+            ..Caret::unseen(window)
+        }),
+    )
+}
+
 /// A Select press `x` across the work area of writable icon `icon` of
 /// window `window`: the caret put nearest it, nothing selected.
 pub(crate) fn place_nearest(os: &mut Os<'_>, window: u32, icon: u32, x: i32) -> Result<(), Fail> {

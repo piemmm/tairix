@@ -21885,7 +21885,7 @@ fn guest(slot_id: u64, place: u32, label: &str) -> tairix_abi::window_ipc::Hoste
         slot_id,
         event_endpoint: 0x900d,
         label: tairix_abi::window_ipc::WindowTitle::new(label).expect("a label"),
-        picture: tairix_abi::window_ipc::SlotPicture {
+        picture: tairix_abi::window_ipc::HostedPicture {
             shm_handle: 7,
             width_px: 1,
             height_px: 1,

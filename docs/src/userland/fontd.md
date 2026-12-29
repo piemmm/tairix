@@ -103,7 +103,12 @@ instances, and a byte-budgeted coverage cache, and turns one decoded
 
 1. Resolve the requested scalar within the named family: its own faces in
    manifest order, then its declared fallback family's faces in the same
-   order, then U+FFFD from the family's primary face. A scalar is never
+   order, then U+FFFD from the family's primary face. A family with no glyph
+   for a ligature ("ﬁ" and the six others of U+FB00–U+FB06) draws it by its
+   letters, side by side, before its fallback family is asked: it keeps the
+   family's style, and the desktop's font, which lacks them all, costs no
+   fallback face read for one. A character cell holds one glyph, so nothing is
+   drawn so into a monospace family's. A scalar is never
    refused for lack of coverage; an *unknown family key* is refused with
    `Errno::NotFound` and never silently substituted. A scalar that draws
    nothing (`tairix_visible::is_hidden`: a control, a separator, a
@@ -173,8 +178,9 @@ distinct sizes a caller asks for, the retained bytes stay under that ceiling
 and the least recently used rasters are released and overwritten to make room.
 
 The key names the **requesting** family, the family whose face actually
-supplied the glyph, that face's index, the glyph id, the pixel height, the
-cells the scalar is drawn across, and the weight. Both families are in the key
+supplied the glyph, that face's index, what of it is drawn — a glyph, or a
+ligature's letters — the pixel height, the cells the scalar is drawn across,
+and the weight. Both families are in the key
 because two families sharing one fallback face derive their geometry from
 their own primary faces, so the very same physical glyph can legitimately
 rasterise to two different bitmaps — keying by the resolved face alone could

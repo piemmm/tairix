@@ -374,7 +374,8 @@ impl<'a> Face<'a> {
         self.r.u16(self.tables.hmtx + 4 * usize::from(index))
     }
 
-    /// The advance width of `glyph` in font units at the instanced coordinate.
+    /// The advance width of `drawing` in font units at the instanced
+    /// coordinate.
     ///
     /// For a variable face the `hmtx` base is corrected by the `HVAR` advance
     /// delta when present, else derived from the glyph's varied phantom points;
@@ -382,9 +383,32 @@ impl<'a> Face<'a> {
     ///
     /// # Errors
     ///
-    /// Returns a [`FontError`] when `hmtx` is truncated or a variation store is
-    /// malformed.
-    pub fn advance(&self, glyph: u16) -> Result<i32, FontError> {
+    /// Returns a [`FontError`] when `hmtx` is truncated, a variation store is
+    /// malformed, or the face lacks a letter the drawing joins.
+    pub fn advance(&self, drawing: impl Into<Drawing>) -> Result<i32, FontError> {
+        match drawing.into() {
+            Drawing::Glyph(glyph) => self.glyph_advance(glyph),
+            Drawing::Letters(ligature) => {
+                self.letter_glyphs(ligature).try_fold(0i32, |pen, glyph| {
+                    Ok(pen.saturating_add(self.glyph_advance(glyph?)?))
+                })
+            }
+        }
+    }
+
+    /// The glyph of each letter `ligature` joins.
+    fn letter_glyphs(
+        &self,
+        ligature: Ligature,
+    ) -> impl Iterator<Item = Result<u16, FontError>> + '_ {
+        ligature.letters().map(|letter| {
+            self.glyph_for(letter)
+                .ok_or(err("no glyph for a joined letter"))
+        })
+    }
+
+    /// [`advance`](Self::advance) of one glyph.
+    fn glyph_advance(&self, glyph: u16) -> Result<i32, FontError> {
         let base = i32::from(self.base_advance(glyph)?);
         let Some(var) = &self.var else {
             return Ok(base);
@@ -553,7 +577,7 @@ impl<'a> Face<'a> {
         Ok((start != end).then_some((self.tables.glyf + start, self.tables.glyf + end)))
     }
 
-    /// The contours of `glyph`'s outline, in the face's own font units with
+    /// The contours of `drawing`'s outline, in the face's own font units with
     /// y up, instanced exactly as the rasteriser sees it.
     ///
     /// Curves come through as quadratics rather than chords: a caller drawing
@@ -570,13 +594,31 @@ impl<'a> Face<'a> {
     /// Returns a [`FontError`] for a glyph id past the face's count, a
     /// malformed or unsupported outline, or one whose point or component
     /// count runs past the bounds a hostile face is held to.
-    pub fn glyph_outline(&self, glyph: u16) -> Result<Vec<Contour>, FontError> {
+    pub fn glyph_outline(&self, drawing: impl Into<Drawing>) -> Result<Vec<Contour>, FontError> {
         let mut sink = ContourSink::new();
-        Outliner::new(self, &mut sink).glyph(glyph, Affine::IDENTITY, 0)?;
+        self.walk(drawing.into(), &mut sink)?;
         Ok(sink.finish())
     }
 
-    /// Rasterise `glyph` into `bitmap_width × geometry.height` bytes of 4-bit
+    /// Hand `drawing`'s outline to `sink`, each joined letter placed where the
+    /// one before it leaves the pen. Their points are charged together, as one
+    /// glyph's are.
+    fn walk(&self, drawing: Drawing, sink: &mut impl OutlineSink) -> Result<(), FontError> {
+        let mut outliner = Outliner::new(self, sink);
+        let ligature = match drawing {
+            Drawing::Glyph(glyph) => return outliner.glyph(glyph, Affine::IDENTITY, 0),
+            Drawing::Letters(ligature) => ligature,
+        };
+        let mut placed = Affine::IDENTITY;
+        for glyph in self.letter_glyphs(ligature) {
+            let glyph = glyph?;
+            outliner.glyph(glyph, placed, 0)?;
+            placed.dx += f64::from(self.glyph_advance(glyph)?);
+        }
+        Ok(())
+    }
+
+    /// Rasterise `drawing` into `bitmap_width × geometry.height` bytes of 4-bit
     /// (`0..=15`) coverage, row-major, one value per byte.
     ///
     /// `px_per_em` is the pixels-per-em the outline is scaled by (font units
@@ -592,7 +634,7 @@ impl<'a> Face<'a> {
     /// advance is refused rather than allocated.
     pub fn rasterise_glyph(
         &self,
-        glyph: u16,
+        drawing: impl Into<Drawing>,
         geometry: &CellGeometry,
         px_per_em: f64,
         bitmap_width: u32,
@@ -609,7 +651,7 @@ impl<'a> Face<'a> {
             scale_x: cell_scale.unwrap_or(scale),
             ..RasterSink::uniform(scale, f64::from(geometry.baseline))
         };
-        let segments = self.fitted_outline(glyph, sink, Axes::RowsAndColumns { span })?;
+        let segments = self.fitted_outline(drawing.into(), sink, Axes::RowsAndColumns { span })?;
         Ok(rasterise(&segments, geometry, bitmap_width))
     }
 
@@ -632,7 +674,7 @@ impl<'a> Face<'a> {
         Ok(rasterise(&sink.segments, geometry, bitmap_width))
     }
 
-    /// Decode `glyph` into `sink`, snap it to the pixel grid along `axes`, and
+    /// Walk `drawing` into `sink`, snap it to the pixel grid along `axes`, and
     /// hand back the segments that can fill.
     ///
     /// A segment with no height crosses no sample row and so contributes
@@ -640,11 +682,11 @@ impl<'a> Face<'a> {
     /// fitter reads an outline's flat edges off exactly those segments.
     fn fitted_outline(
         &self,
-        glyph: u16,
+        drawing: Drawing,
         mut sink: RasterSink,
         axes: Axes,
     ) -> Result<Vec<Segment>, FontError> {
-        Outliner::new(self, &mut sink).glyph(glyph, Affine::IDENTITY, 0)?;
+        self.walk(drawing, &mut sink)?;
         gridfit::fit(
             &mut sink.segments,
             axes,
@@ -684,8 +726,8 @@ impl<'a> Face<'a> {
         Some(cells * f64::from(width) / f64::from(advance))
     }
 
-    /// Rasterise `glyph` proportionally: a bitmap tight to the glyph's own ink
-    /// in x, positioned by its left bearing rather than inside a fixed cell.
+    /// Rasterise `drawing` proportionally: a bitmap tight to its own ink in x,
+    /// positioned by its left bearing rather than inside a fixed cell.
     ///
     /// The outline is scaled by `px_per_em / units_per_em` and laid out with
     /// the baseline `baseline` pixel rows below the top of a `height`-row box.
@@ -704,14 +746,14 @@ impl<'a> Face<'a> {
     /// demanding an unbounded bitmap.
     pub fn rasterise_proportional(
         &self,
-        glyph: u16,
+        drawing: impl Into<Drawing>,
         px_per_em: f64,
         baseline: u32,
         height: u32,
     ) -> Result<GlyphRaster, FontError> {
         let scale = px_per_em / f64::from(self.units_per_em);
         let sink = RasterSink::uniform(scale, f64::from(baseline));
-        let mut segments = self.fitted_outline(glyph, sink, Axes::Rows)?;
+        let mut segments = self.fitted_outline(drawing.into(), sink, Axes::Rows)?;
         let Some(left_edge) = ink_left_edge(&segments) else {
             return Ok(GlyphRaster {
                 width: 0,
@@ -745,6 +787,45 @@ impl<'a> Face<'a> {
             left,
             coverage,
         })
+    }
+}
+
+/// What of a face draws one character.
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Drawing {
+    /// A glyph of its own.
+    Glyph(u16),
+    /// The letters it joins, side by side.
+    Letters(Ligature),
+}
+
+impl From<u16> for Drawing {
+    fn from(glyph: u16) -> Self {
+        Self::Glyph(glyph)
+    }
+}
+
+/// A Latin ligature Unicode gives a character of its own, "ﬁ" among them, for
+/// older character sets' sake. Many faces have no glyph for one, and draw it
+/// by its letters.
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Ligature(u8);
+
+impl Ligature {
+    /// The code of the first, and the letters each from there joins.
+    const FIRST: u32 = 0xFB00;
+    const LETTERS: [&'static str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "\u{17F}t", "st"];
+
+    /// The ligature `code` is, if it is one.
+    #[must_use]
+    pub fn of(code: u32) -> Option<Self> {
+        let index = u8::try_from(code.checked_sub(Self::FIRST)?).ok()?;
+        (usize::from(index) < Self::LETTERS.len()).then_some(Self(index))
+    }
+
+    /// The codes of the letters it joins, in order.
+    pub fn letters(self) -> impl Iterator<Item = u32> {
+        Self::LETTERS[usize::from(self.0)].chars().map(u32::from)
     }
 }
 

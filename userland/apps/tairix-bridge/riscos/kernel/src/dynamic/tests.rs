@@ -1,8 +1,9 @@
-//! Dynamic areas through their SWIs, with a handler in guest code.
+//! Dynamic areas through their SWIs, with a handler in guest code, and the
+//! areas the bridge's own modules keep.
 
 use tairix_riscos_arm::psr;
 
-use crate::memory::layout::RISC_OS_5;
+use crate::memory::layout::{RISC_OS_5, SHARED};
 use crate::memory::Bits;
 use crate::swi::os::{CHANGE_DYNAMIC_AREA, DYNAMIC_AREA};
 use crate::swi::X;
@@ -65,4 +66,52 @@ fn a_shrink_handler_s_message_is_the_refusal_s_text() {
     assert!(shrunk.flag(psr::V), "refused");
     assert_eq!(s.peek(shrunk.r[0]), 0x1C1);
     assert_eq!(s.error_text(shrunk.r[0]), b"Busy");
+}
+
+#[test]
+fn a_module_of_the_bridges_own_takes_none_of_26_bit_programs_room() {
+    const BYTES: u32 = 0x3000;
+    let mut s = with_application(&SHARED, Bits::Bit26);
+    s.write(DATA, b"Program\0");
+    let (made, _) = s.user_swi(
+        X | DYNAMIC_AREA,
+        [
+            0,
+            u32::MAX,
+            0x1000,
+            u32::MAX,
+            0x80,
+            0x1000,
+            0,
+            0,
+            DATA,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(!made.flag(psr::V), "made");
+    let room = SHARED
+        .window
+        .as_ref()
+        .expect("room for its programs' areas");
+    assert!(room.contains(&made.r[3]), "{:#X}", made.r[3]);
+
+    let mut os = s.kernel.os();
+    let (number, base) = os
+        .claim_own_area(b"Bridge", BYTES, 0x80)
+        .unwrap_or_else(|_| panic!("claimed"));
+    assert!(SHARED.areas.contains(&base), "{base:#X}");
+    let (info, _) = s.user_swi(
+        X | DYNAMIC_AREA,
+        [2, number, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert!(!info.flag(psr::V), "described");
+    assert_eq!(
+        (info.r[2], info.r[3], info.r[5]),
+        (BYTES, base, BYTES),
+        "it reserves no more than it holds"
+    );
+    assert_eq!(s.read(info.r[8], 7), b"Bridge\0");
 }

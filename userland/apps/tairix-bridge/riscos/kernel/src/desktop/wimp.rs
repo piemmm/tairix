@@ -40,6 +40,10 @@ pub mod reason {
     pub const USER_MESSAGE_ACKNOWLEDGE: u32 = 19;
 }
 
+/// The height of the icon bar along the foot of the screen, in OS units,
+/// which RISC OS programs keep clear of.
+pub const BAR_HEIGHT: i32 = 134;
+
 /// The word `Wimp_Initialise`, `Wimp_CloseDown` and the nested forms take in
 /// R1 or R2 from a task of RISC OS 2 or later: "TASK".
 pub const TASK: u32 = u32::from_le_bytes(*b"TASK");
@@ -49,8 +53,11 @@ pub mod handle {
     /// No window: a top-level window's parent, nothing in front of a window,
     /// and, as the window to open behind, in front of every window.
     pub const NONE: u32 = u32::MAX;
-    /// As the window to open behind, behind every window.
+    /// As the window to open behind, behind every window but those at the
+    /// back ([`BACKDROP`](super::window::BACKDROP)).
     pub const BACKMOST: u32 = u32::MAX - 1;
+    /// As the window to open behind, behind those too.
+    pub const BENEATH: u32 = u32::MAX - 2;
     /// The icon bar's right side in a window's place, where an icon is put.
     pub const BAR_RIGHT: u32 = u32::MAX;
     /// Its left side: where an icon is put, and the window a click on any
@@ -81,7 +88,8 @@ pub mod window {
     pub const SCROLL_REPEAT: u32 = 1 << 8;
     /// Its task is told `Scroll_Request` once a press.
     pub const SCROLL_DEBOUNCED: u32 = 1 << 9;
-    /// It stays at the back.
+    /// It stands at the back. Told the desktop, it is a backdrop: what is
+    /// drawn on it is all that shows of it.
     pub const BACKDROP: u32 = 1 << 11;
     /// It stays wholly on the screen, however far others may go off it.
     pub const ON_SCREEN: u32 = 1 << 13;
@@ -125,6 +133,13 @@ pub mod window {
     #[must_use]
     pub const fn is_carried(flags: u32) -> bool {
         flags & (PANE | TITLE) == PANE
+    }
+
+    /// Whether a window told the desktop with `flags` is a backdrop, shown as
+    /// what is drawn on it.
+    #[must_use]
+    pub const fn is_backdrop(flags: u32) -> bool {
+        flags & BACKDROP != 0
     }
 }
 

@@ -12,6 +12,8 @@
 const LOUDEST: u8 = 0xFE;
 /// The sign bit.
 const NEGATIVE: u8 = 1;
+/// The points along a chord.
+const CHORD_POINTS: u16 = 16;
 /// The full volume, at which the tables scale nothing.
 pub const FULL_VOLUME: u8 = 127;
 /// The linear-to-log table's entries: a word's top thirteen bits.
@@ -35,7 +37,7 @@ pub const TABLES_BYTES: u32 = LOG_SCALE_ENTRIES as u32 + LIN_TO_LOG_ENTRIES as u
 pub const fn magnitude(sample: u8) -> u16 {
     let chord = (sample >> 5) & 7;
     let point = ((sample >> 1) & 15) as u16;
-    ((16 << chord) - 16) + (point << chord)
+    ((CHORD_POINTS + point) << chord) - CHORD_POINTS
 }
 
 /// `sample` as a signed linear value, −3952 to 3952.
@@ -74,41 +76,17 @@ pub const fn attenuated(sample: u8, by: u16) -> u8 {
     }
 }
 
-/// The code of the signed linear value `value`: the quietest at least as
-/// loud, or the loudest.
-#[must_use]
-pub const fn code_of(value: i32) -> u8 {
-    let magnitude = value.unsigned_abs();
-    let [low, high, wide, wider] = magnitude.to_le_bytes();
-    let magnitude = if wide | wider != 0 {
-        u16::MAX
-    } else {
-        u16::from_le_bytes([low, high])
-    };
-    let code = code_reaching(magnitude);
-    if value < 0 && code != 0 {
-        code | NEGATIVE
-    } else {
-        code
-    }
-}
-
 /// The quietest code whose magnitude reaches `magnitude`, or the loudest.
 const fn code_reaching(magnitude: u16) -> u8 {
-    let mut low = 0u8;
-    let mut high = LOUDEST / 2;
     if magnitude > self::magnitude(LOUDEST) {
         return LOUDEST;
     }
-    while low < high {
-        let mid = u8::midpoint(low, high);
-        if self::magnitude(mid * 2) >= magnitude {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    low * 2
+    // Sixteen more is a chord's first magnitude, doubling with each chord.
+    let raised = magnitude + CHORD_POINTS;
+    let chord = raised.ilog2() - CHORD_POINTS.ilog2();
+    let point = (raised - (CHORD_POINTS << chord)).div_ceil(1 << chord);
+    // A point past the chord's last carries into the next chord's first.
+    ((chord << 5) + ((point as u32) << 1)).to_le_bytes()[0]
 }
 
 /// `sample` scaled to `volume` as the log-scale table holds it.

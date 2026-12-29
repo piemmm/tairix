@@ -8,8 +8,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use tairix_abi::window_ipc::{
-    AppMenu, AppMenuItemId, MenuAnchor, MenuChild, MenuOwner, SlotPress, WindowEvent, WindowRegion,
-    APP_MENU_LABEL_MAX,
+    AppMenu, AppMenuItemId, MenuAnchor, MenuChild, MenuOwner, PointerAction, SlotPress,
+    WindowEvent, WindowRegion, APP_MENU_LABEL_MAX,
 };
 use tairix_abi::Errno;
 use tairix_collections::OrderedMap;
@@ -18,6 +18,7 @@ use tairix_geometry::{Region, Scale};
 use tairix_machines::window::Refusal;
 use tairix_reclaim::PressureBand;
 use tairix_riscos_app::bar::Command as ScreenCommand;
+use tairix_riscos_app::carried::{self, Carried};
 use tairix_riscos_app::guestbar::{self, GuestBar};
 use tairix_riscos_app::guestmenu::{
     Anchoring, Clicked, Desk, GuestMenu, Refused as MenuRefused, Unfollowed,
@@ -31,8 +32,10 @@ use tairix_riscos_app::screen::{admits, footprint, unshown};
 use tairix_riscos_app::stacking::{self, Follow, Placed};
 use tairix_riscos_app::tasks::{shown, Command, Kind, Task, Tasks};
 use tairix_riscos_arm::cpu::Unmodelled;
+use tairix_riscos_kernel::desktop::drag::DragView;
 use tairix_riscos_kernel::desktop::wimp::handle::NONE;
 use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
+use tairix_riscos_kernel::input::InputEvent as GuestInput;
 use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::relay::Side;
 use tairix_riscos_session::front::Why;
@@ -360,6 +363,8 @@ impl Telling {
             | Event::Silent
             | Event::Menu { .. }
             | Event::MenuGone
+            | Event::Drag(_)
+            | Event::DragGone
             | Event::Debug(_) => Self::Nothing,
         })
     }
@@ -612,6 +617,8 @@ pub struct Session {
     slots: GuestSlots,
     /// Its guest's menu as the desktop's menu chain.
     menu: GuestMenu,
+    /// The drag its guest began, as the desktop carries it.
+    drag: Option<Carried>,
 }
 
 /// The desktop a session's guest menu is followed through: the window
@@ -714,6 +721,49 @@ impl Desk for MenuDesk<'_> {
     }
 }
 
+/// What `event` tells of the guest's `menu` or `drag`, which the desktop
+/// shows above every window: what the user is told of one that is lost.
+fn seat_told(
+    event: &Event<'_>,
+    (menu, drag): (&mut GuestMenu, &mut Option<Carried>),
+    windows: &OrderedMap<u32, WimpWindow>,
+    client: &mut Client,
+) -> Option<&'static str> {
+    match *event {
+        Event::Menu { context, shown } => {
+            if menu.told(context, shown).is_err() {
+                return Some(
+                    "A RISC OS menu could not be shown: there was no memory to follow it.",
+                );
+            }
+        }
+        Event::MenuGone => menu.gone(),
+        Event::Drag(ref view) => *drag = carry(client, windows, view),
+        Event::DragGone => {
+            let begun_in = drag.take().and_then(|drag| windows.get(&drag.window()));
+            if let Some(window) = begun_in {
+                let _ = client.drop_hosted_drag(window.id());
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The desktop asked to carry drag `view` from the one of `windows` it began
+/// in: none where that does not show or could not be asked, its guest then
+/// given the pointer over that window alone.
+fn carry(
+    client: &mut Client,
+    windows: &OrderedMap<u32, WimpWindow>,
+    view: &DragView<'_>,
+) -> Option<Carried> {
+    let window = windows.get(&view.window)?;
+    let (carried, drag, pixels) = Carried::of(view, window.id())?;
+    client.carry_hosted_drag(drag, pixels).ok()?;
+    Some(carried)
+}
+
 /// The host of a session running.
 fn running(stage: &mut Stage) -> Option<&mut SessionHost> {
     match stage {
@@ -766,6 +816,7 @@ impl Session {
             unheard: None,
             slots: GuestSlots::new(id),
             menu: GuestMenu::default(),
+            drag: None,
         }
     }
 
@@ -1102,14 +1153,14 @@ impl Session {
 
     /// The desktop its Wimp sees is now `screen`: each window's task asked to
     /// open it where on that it stands.
-    pub fn desktop_screen(&mut self, screen: DesktopScreen) {
+    pub fn desktop_screen(&mut self, client: &mut Client, screen: DesktopScreen) {
         let before = core::mem::replace(&mut self.screen, screen);
         let Stage::Running(host) = &mut self.stage else {
             return;
         };
         host.desktop_screen(screen);
         for window in self.windows.values_mut() {
-            if let Some(asked) = window.rescreened(before, screen) {
+            if let Some(asked) = window.rescreened(client, before, screen) {
                 host.ask_window(asked);
             }
         }
@@ -1235,16 +1286,15 @@ impl Session {
                             self.tell_speaker();
                             continue;
                         }
-                        Event::Menu { context, shown } => {
-                            if self.menu.told(context, shown).is_err() {
-                                self.note(String::from(
-                                    "A RISC OS menu could not be shown: there was no memory to follow it.",
-                                ));
+                        ref event @ (Event::Menu { .. }
+                        | Event::MenuGone
+                        | Event::Drag(_)
+                        | Event::DragGone) => {
+                            let guest = (&mut self.menu, &mut self.drag);
+                            let lost = seat_told(event, guest, &self.windows, around.client);
+                            if let Some(why) = lost {
+                                self.note(String::from(why));
                             }
-                            continue;
-                        }
-                        Event::MenuGone => {
-                            self.menu.gone();
                             continue;
                         }
                         Event::Debug(ref said) => {
@@ -1554,10 +1604,15 @@ impl Session {
             return;
         }
         let looks = around.looks();
+        let opened = if told.is_backdrop() {
+            Opened::on_desktop(told.visible(), self.screen)
+        } else {
+            Opened::Own
+        };
         self.open_guest_window(
             (around.client, around.endpoint),
             (window, &shown),
-            Opened::Own,
+            opened,
             looks,
         );
     }
@@ -1718,6 +1773,7 @@ impl Session {
             app::report(APP_NAME, "a session's pipes could not be let go");
         }
         self.let_speaker_go();
+        self.drag = None;
         self.tasks.boot_ended();
         self.tasks.clear_busy();
         let was_running = self.running();
@@ -1777,14 +1833,15 @@ impl Session {
     /// window it was attached to.
     fn shows(&self, window: &WimpWindow) -> bool {
         match window.opened() {
-            Opened::Own => true,
+            Opened::Own | Opened::OnDesktop { .. } => true,
             Opened::Pane { attached, .. } => self.windows.values().any(|by| by.id() == attached),
         }
     }
 
-    /// How `window` stands on the desktop now, as its panes are planned from.
-    fn was(&self, window: &WimpWindow) -> Was {
-        match window.opened() {
+    /// `window` as its panes are planned from: none for what is drawn on a
+    /// backdrop, which is no pane's parent.
+    fn held(&self, window: &WimpWindow) -> Option<Held> {
+        let was = match window.opened() {
             Opened::Own => Was::Own,
             Opened::Pane {
                 parent,
@@ -1797,7 +1854,15 @@ impl Session {
                 offset,
                 alive: self.shows(window),
             },
-        }
+            Opened::OnDesktop { .. } => return None,
+        };
+        let (visible, unit) = window.visible();
+        Some(Held {
+            stood: window.stood(),
+            was,
+            visible,
+            unit,
+        })
     }
 
     /// What a window planned to become `to` opens as: a pane on its parent's
@@ -1833,7 +1898,7 @@ impl Session {
             || self
                 .windows
                 .values()
-                .any(|open| open.stood().carried() || open.opened() != Opened::Own);
+                .any(|open| open.stood().carried() || matches!(open.opened(), Opened::Pane { .. }));
         if !any {
             return;
         }
@@ -1846,15 +1911,7 @@ impl Session {
         {
             return;
         }
-        held.extend(self.windows.values().map(|open| {
-            let (visible, unit) = open.visible();
-            Held {
-                stood: open.stood(),
-                was: self.was(open),
-                visible,
-                unit,
-            }
-        }));
+        held.extend(self.windows.values().filter_map(|open| self.held(open)));
         unplaced.extend(
             self.panes
                 .unplaced
@@ -1929,11 +1986,13 @@ impl Session {
         let Some(follows) = stacking::follow(&placed) else {
             return;
         };
-        for open in self.windows.values_mut() {
-            open.followed();
-        }
         let Self { windows, stage, .. } = self;
-        for follow in follows {
+        for handle in follows.settled {
+            if let Some(open) = windows.get_mut(&handle) {
+                open.followed();
+            }
+        }
+        for follow in follows.asks {
             match follow {
                 Follow::Ask { handle, behind } => {
                     let (Some(open), Stage::Running(host)) =
@@ -2111,9 +2170,14 @@ impl Session {
         }
         let found = self
             .windows
-            .iter_mut()
-            .find(|(_, window)| window.id() == window_id);
-        if let Some((&handle, window)) = found {
+            .iter()
+            .find(|(_, window)| window.id() == window_id)
+            .map(|(&handle, _)| handle);
+        if let Some(handle) = found {
+            let dragged = self.dragged(around.order, handle, event);
+            let Some(window) = self.windows.get_mut(&handle) else {
+                return false;
+            };
             let mut host = running(&mut self.stage);
             self.desktop_keys.follow(event, &mut |input| {
                 if let Some(host) = host.as_mut() {
@@ -2134,6 +2198,12 @@ impl Session {
                 if matches!(event, WindowEvent::Key { .. }) {
                     return true;
                 }
+            }
+            if let Some(input) = dragged {
+                if let Some(host) = host {
+                    host.input(DESKTOP, input);
+                }
+                return true;
             }
             let looks = (around.order, around.looks());
             let asked = window.event(event, looks, &mut |input| {
@@ -2170,6 +2240,44 @@ impl Session {
             None => {}
         }
         true
+    }
+
+    /// What `event` of Wimp window `handle` gives its guest where the desktop
+    /// carries a drag from it, or did as it sent the event, the buttons in
+    /// `order`: none for an event that is none of a drag's.
+    fn dragged(
+        &mut self,
+        order: ButtonOrder,
+        handle: u32,
+        event: &WindowEvent,
+    ) -> Option<GuestInput> {
+        let mut drag = self.drag.as_mut().filter(|drag| drag.window() == handle);
+        let (action, given) = match *event {
+            WindowEvent::HostedDrag {
+                at, over, action, ..
+            } => {
+                if let Some(drag) = &mut drag {
+                    drag.moved(at);
+                }
+                let shown = |id| {
+                    let mut windows = self.windows.iter();
+                    windows
+                        .find(|(_, window)| window.id() == id)
+                        .map(|(&handle, _)| handle)
+                };
+                (action, Some((at, carried::under(over, self.id, shown))))
+            }
+            WindowEvent::Pointer {
+                action: action @ PointerAction::Cancelled,
+                ..
+            } if drag.is_some() => (action, None),
+            _ => return None,
+        };
+        let buttons = self.windows.get_mut(&handle)?.acted(order, action);
+        given.map_or_else(
+            || self.drag.as_ref().map(Carried::taken),
+            |(at, over)| Some(carried::pointer(at, over, buttons)),
+        )
     }
 
     fn screen_command(

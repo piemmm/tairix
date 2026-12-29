@@ -5,6 +5,7 @@
 //! - [`bar`]: a screen window's bar and its menu.
 //! - [`begin`]: what a session is started with beside its memory.
 //! - [`caret`]: the Wimp's caret as a window shows it.
+//! - [`carried`]: a drag its guest began, as the desktop carries it.
 //! - [`debugger`]: a session's debugger window.
 //! - [`error_box`]: RISC OS error boxes as the desktop's alerts.
 //! - [`events`]: the diagnostic records.
@@ -58,6 +59,7 @@ pub mod asks;
 pub mod bar;
 pub mod begin;
 pub mod caret;
+pub mod carried;
 pub mod debugger;
 pub mod error_box;
 pub mod events;

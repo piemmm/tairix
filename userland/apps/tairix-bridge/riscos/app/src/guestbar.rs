@@ -9,9 +9,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::DisplayFormat;
 use tairix_abi::window_ipc::{
-    HostedSlot, SlotPicture, SlotPress, WindowTitle, HOSTED_SLOTS_MAX, WINDOW_TITLE_MAX,
+    HostedPicture, HostedSlot, SlotPress, WindowTitle, HOSTED_SLOTS_MAX, WINDOW_TITLE_MAX,
 };
 use tairix_abi::Errno;
 use tairix_collections::OrderedMap;
@@ -58,6 +57,12 @@ pub const fn slot_of(session: SessionId, icon: u32) -> u64 {
 #[must_use]
 pub const fn session_of(slot_id: u64) -> SessionId {
     slot_id >> 32
+}
+
+/// The guest icon slot `slot_id` is, where it is one of session `session`'s.
+#[must_use]
+pub fn icon_in(session: SessionId, slot_id: u64) -> Option<u32> {
+    icon_of_slot(slot_id).filter(|_| session_of(slot_id) == session)
 }
 
 /// The guest icon slot `slot_id` is, within its session.
@@ -197,13 +202,7 @@ impl GuestBar {
         let shown = self.icon_of(slot_id)?;
         let label = WindowTitle::new(bounded(&shown.label)).ok()?;
         let [width_px, height_px] = shown.size;
-        let picture = SlotPicture {
-            shm_handle: 0,
-            width_px,
-            height_px,
-            stride_bytes: width_px.checked_mul(4)?,
-            format: DisplayFormat::Bgra8888,
-        };
+        let picture = HostedPicture::packed(width_px, height_px)?;
         (width_px != 0 && height_px != 0).then_some(())?;
         let slot = HostedSlot {
             slot_id,

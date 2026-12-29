@@ -17,6 +17,7 @@ use tairix_riscos_arm::reg::Reg;
 
 use crate::byte::var;
 use crate::clock::Moment;
+use crate::desktop::Under;
 use crate::events::number::{CHAR_INPUT, ESCAPE as ESCAPE_EVENT, INPUT_FULL, OUTPUT_EMPTY};
 use crate::memory::layout::HIGH_ZERO_PAGE;
 use crate::mouse::Packet;
@@ -220,6 +221,20 @@ pub enum InputEvent {
         x: i32,
         /// Down.
         y: i32,
+        /// The buttons: Adjust, Menu, Select from bit 0.
+        buttons: u32,
+    },
+    /// The pointer of a drag the desktop shows, `x` and `y` pixels from the
+    /// top left of the visible area of the window its press is held in, as
+    /// that stood when the drag began, with these buttons held: past that
+    /// window's edges where it is, over whatever of the session's it is.
+    Dragged {
+        /// Across.
+        x: i32,
+        /// Down.
+        y: i32,
+        /// What it is over.
+        over: Under,
         /// The buttons: Adjust, Menu, Select from bit 0.
         buttons: u32,
     },
@@ -570,6 +585,7 @@ impl Os<'_> {
                 | InputEvent::Typed { .. }
                 | InputEvent::Focus { .. }
                 | InputEvent::Left { .. }
+                | InputEvent::Dragged { .. }
                 | InputEvent::BarClick { .. } => {}
             }
         }

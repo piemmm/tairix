@@ -3357,6 +3357,7 @@ impl DesktopShell {
     /// loop to deliver ([`take_abandoned`](Self::take_abandoned)).
     pub fn yield_pointer(&mut self, compositor: &mut Compositor) {
         let _ = self.unlock_pointer(compositor);
+        self.drop_guest_drag(compositor);
         let Abandoned {
             client,
             resized,

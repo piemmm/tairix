@@ -10,13 +10,16 @@
 
 use core::ops::Range;
 
-use tairix_image::{sprite_area, SpriteMode, SPRITE_HEADER_LEN as SPRITE_HEADER};
+use tairix_image::{sprite_area, IndexDepth, SpriteMode, SPRITE_HEADER_LEN as SPRITE_HEADER};
 use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
 use tairix_riscos_kernel::swi::X;
+use tairix_riscos_vdu::desktop::line_bytes;
 
-const AREA_HEADER: u32 = sprite_area::LEN;
+/// Where in an area of one sprite the sprite lies, and its first pixel.
+pub(crate) const SPRITE_AT: u32 = sprite_area::LEN;
+pub(crate) const PIXELS_AT: u32 = SPRITE_AT + SPRITE_HEADER;
 /// The bytes of a pixel.
 pub(crate) const PIXEL: u32 = (1 << Depth::Bits32.log2_bpp()) / 8;
 /// The area's access: none for User mode, as the screen's own is kept.
@@ -24,7 +27,7 @@ const PRIVILEGED_ONLY: u32 = 2;
 /// The area flags: its access, and not to be dragged in the Task Manager.
 const AREA_FLAGS: u32 = PRIVILEGED_ONLY | 1 << 7;
 /// The area's title, as `OS_DynamicArea` 2 lists it.
-const TITLE: &[u8] = b"Wimp window\0";
+const TITLE: &[u8] = b"Wimp window";
 
 /// A surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,20 +42,26 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
-    /// The sprite's address.
-    pub(crate) const fn sprite(&self) -> u32 {
-        self.base + AREA_HEADER
-    }
-
     /// The address of its first pixel, its top row's leftmost.
     pub(crate) const fn pixels(&self) -> u32 {
-        self.sprite() + SPRITE_HEADER
+        self.base + PIXELS_AT
     }
 
     /// The bytes between one row and the next.
     pub(crate) const fn stride(&self) -> u32 {
         self.width * PIXEL
     }
+
+    /// The address of the pixel at `column` and `row`.
+    pub(crate) const fn pixel(&self, column: u32, row: u32) -> u32 {
+        self.pixels() + row * self.stride() + column * PIXEL
+    }
+}
+
+/// A surface's `pixel`, `&00BBGGRR`, as the desktop takes one: `&00RRGGBB`.
+pub(crate) const fn rgb(pixel: u32) -> u32 {
+    let [red, green, blue, _] = pixel.to_le_bytes();
+    u32::from_be_bytes([0, red, green, blue])
 }
 
 /// The pixels of a surface that what was shown before was kept in.
@@ -73,7 +82,7 @@ fn bytes_for(width: u32, height: u32) -> Option<u32> {
     width
         .checked_mul(height)?
         .checked_mul(PIXEL)?
-        .checked_add(AREA_HEADER + SPRITE_HEADER)
+        .checked_add(PIXELS_AT)
 }
 
 /// A surface of `width` by `height` pixels, a pixel `1 << eig` OS units:
@@ -153,8 +162,8 @@ fn lay_ground(os: &mut Os<'_>, surface: Surface, kept: &Kept, ground: u32) -> Re
     lay(os, row(rows.end), below, ground)
 }
 
-/// `count` pixels of `ground` from `at` on.
-fn lay(os: &mut Os<'_>, mut at: u32, mut count: u32, ground: u32) -> Result<(), Fail> {
+/// `count` words of `ground` from `at` on, each a pixel of a surface.
+pub(crate) fn lay(os: &mut Os<'_>, mut at: u32, mut count: u32, ground: u32) -> Result<(), Fail> {
     while count > 0 {
         let words = os.page_words_mut(at, count as usize)?;
         words.fill(ground);
@@ -200,40 +209,45 @@ fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> R
 
 /// A new area of `bytes` for a surface of `width` by `height`.
 fn create(os: &mut Os<'_>, bytes: u32, width: u32, height: u32) -> Result<Surface, Fail> {
-    let title = os.rma_claim(crate::len32(TITLE.len()))?;
-    let made = os.write_bytes(title, TITLE).and_then(|()| {
-        let mut regs = Regs::default();
-        // Reserving no more than it holds, so the address space areas are
-        // placed in holds as many windows as the desktop shows.
-        regs.r[..9].copy_from_slice(&[
-            0,
-            u32::MAX,
-            bytes,
-            u32::MAX,
-            AREA_FLAGS,
-            bytes,
-            0,
-            0,
-            title,
-        ]);
-        os.perform(X | DYNAMIC_AREA, &mut regs)?;
-        Ok(Surface {
-            area: regs.r[1],
-            base: regs.r[3],
-            width,
-            height,
-        })
-    });
-    os.free_rma_quietly(title);
-    made
+    let (area, base) = claim(os, bytes)?;
+    Ok(Surface {
+        area,
+        base,
+        width,
+        height,
+    })
 }
 
-/// `surface`'s sprite area and sprite headers written: one sprite, its mode
-/// word a 32-bit pixel's at `eig`.
+/// A dynamic area of `bytes` only privileged code reaches: its number and
+/// base.
+pub(crate) fn claim(os: &mut Os<'_>, bytes: u32) -> Result<(u32, u32), Fail> {
+    os.claim_own_area(TITLE, bytes, AREA_FLAGS)
+}
+
+/// `surface`'s headers written, a pixel `1 << eig` OS units.
 fn write_headers(os: &mut Os<'_>, surface: Surface, eig: u32) -> Result<(), Fail> {
-    let sprite_bytes = SPRITE_HEADER + surface.height * surface.stride();
+    let size = [surface.width, surface.height];
+    write_sprite(os, surface.base, size, Depth::Bits32, eig)
+}
+
+/// The headers of a sprite area at `base` holding one sprite of `width` by
+/// `height` pixels written, each pixel of `depth` and `1 << eig` OS units.
+pub(crate) fn write_sprite(
+    os: &mut Os<'_>,
+    base: u32,
+    [width, height]: [u32; 2],
+    depth: Depth,
+    eig: u32,
+) -> Result<(), Fail> {
+    let sprite_bytes = SPRITE_HEADER + height * line_bytes(width, depth);
     let eig = eig.min(DesktopScreen::EIG_MOST).to_le_bytes()[0];
-    let mode = SpriteMode::truecolour((eig, eig), false).value();
+    let mode = match depth {
+        Depth::Bits4 => SpriteMode::indexed(IndexDepth::Four, (eig, eig), false),
+        Depth::Bits8 => SpriteMode::indexed(IndexDepth::Eight, (eig, eig), false),
+        Depth::Bits32 => SpriteMode::truecolour((eig, eig), false),
+    };
+    let last_word = line_bytes(width, depth) / 4;
+    let last_bit = (width << depth.log2_bpp()).wrapping_sub(1) % 32;
     let mut name_bytes = [0; 12];
     name_bytes[..7].copy_from_slice(b"surface");
     let name = |n: usize| {
@@ -245,35 +259,40 @@ fn write_headers(os: &mut Os<'_>, surface: Surface, eig: u32) -> Result<(), Fail
         ])
     };
     os.write_words(
-        surface.base,
+        base,
         &[
-            AREA_HEADER + sprite_bytes,
+            SPRITE_AT + sprite_bytes,
             1,
-            AREA_HEADER,
-            AREA_HEADER + sprite_bytes,
+            SPRITE_AT,
+            SPRITE_AT + sprite_bytes,
         ],
     )?;
     os.write_words(
-        surface.sprite(),
+        base + SPRITE_AT,
         &[
             sprite_bytes,
             name(0),
             name(1),
             name(2),
-            surface.width.saturating_sub(1),
-            surface.height.saturating_sub(1),
+            last_word.saturating_sub(1),
+            height.saturating_sub(1),
             0,
-            31,
+            last_bit,
             SPRITE_HEADER,
             SPRITE_HEADER,
-            mode,
+            mode.value(),
         ],
     )
 }
 
 /// `surface`'s area given back.
 pub(crate) fn release(os: &mut Os<'_>, surface: Surface) -> Result<(), Fail> {
+    give_back(os, surface.area)
+}
+
+/// The area numbered `area` given back.
+pub(crate) fn give_back(os: &mut Os<'_>, area: u32) -> Result<(), Fail> {
     let mut regs = Regs::default();
-    regs.r[..2].copy_from_slice(&[1, surface.area]);
+    regs.r[..2].copy_from_slice(&[1, area]);
     os.perform(X | DYNAMIC_AREA, &mut regs)
 }

@@ -23,11 +23,23 @@ const WAITING_MOST: usize = 512;
 /// its key handler gives it below that.
 const KEY_CODES: u32 = 0x100;
 
+/// What of the session's the desktop's pointer is over.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Under {
+    /// None of it.
+    #[default]
+    Nothing,
+    /// This top-level window.
+    Window(u32),
+    /// The desktop's slot for this icon-bar icon.
+    BarIcon(u32),
+}
+
 /// Where the desktop's pointer is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Place {
-    /// The session's top-level window it is over, if any.
-    pub window: Option<u32>,
+    /// What it is over.
+    pub under: Under,
     /// On the virtual screen, in OS units from its bottom left.
     pub at: (i32, i32),
     /// The buttons held: Adjust, Menu, Select from bit 0.
@@ -143,6 +155,12 @@ impl Os<'_> {
         self.world.desktop.screen_held
     }
 
+    /// Where the desktop's pointer is.
+    #[must_use]
+    pub const fn desktop_place(&self) -> Place {
+        self.world.desktop.devices.place
+    }
+
     /// The desktop's pointer now at `place`.
     pub fn move_desktop_pointer(&mut self, place: Place) {
         let now = self.now();
@@ -153,9 +171,9 @@ impl Os<'_> {
     /// button let go, where it was over it.
     pub fn desktop_pointer_left(&mut self, window: u32) {
         let place = self.world.desktop.devices.place;
-        if place.window == Some(window) {
+        if place.under == Under::Window(window) {
             self.move_desktop_pointer(Place {
-                window: None,
+                under: Under::Nothing,
                 buttons: 0,
                 ..place
             });

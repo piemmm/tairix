@@ -33,7 +33,7 @@ use tairix_abi::window_ipc::{
     APP_MENU_MAX_TOTAL_ROWS, DESKTOP_LAYER_MAX_PER_CLIENT, HAND_OVER_RUN_PATH_MAX,
     TOOLTIP_TEXT_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_MAX_OPEN_TARGETS, WINDOW_TITLE_MAX,
 };
-use tairix_abi::window_ipc::{MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{AttachedOn, MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::{BundleId, CapabilityId, Errno, PublisherId};
 use tairix_display::{FrameRegion, SharedFrame, ShmMapper};
 use tairix_geometry::{Point, Rect, Region, Scale};
@@ -43,7 +43,10 @@ use tairix_abi::window_ipc::{
     RiscOsChoices, RiscOsChoicesChange, RiscOsColours, RiscOsMachine, RiscOsMachineMode,
     RiscOsProfile, RiscOsRole, ViewFilter, WindowView, DROP_LANDINGS_MAX, RISCOS_APPLICATIONS_MAX,
 };
-use tairix_abi::window_ipc::{HostedSlot, SlotPicture, SlotPress};
+use tairix_abi::window_ipc::{
+    DragArea, DragFollow, DragSpot, HostedDrag, HostedDragLook, HostedDragOver, HostedPicture,
+    HostedSlot, SlotPress,
+};
 
 use crate::client::{
     pointer_point, present_damage_list, presented_damage, retained_damage, Answer, DeclaredTip,
@@ -57,8 +60,8 @@ use crate::server::{
     client_frame_budget_bytes, Activation, AlertOpen, AttachedSpec, AuthoriseFor, CallerIdentity,
     ClientRegion, CursorSetName, DialogSpec, DragConclusion, DragReport, EventSink, FrameHost,
     HandOverDesk, LayerSpec, OpenEntry, PickedFile, PlacedFile, Placement, PopupSpec, PreviewSize,
-    ReleasedFrames, Served, ToolSpec, TransientSpec, WallpaperName, WindowHost, WindowServer,
-    WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
+    ReleasedFrames, Served, ToolSpec, TransientSpec, UnderDrag, WallpaperName, WindowHost,
+    WindowServer, WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
 };
 
 /// 4×3 BGRA test surface, stride == one scanline.
@@ -502,6 +505,10 @@ struct HostedLog {
     presented: Vec<(ProcId, u64, Vec<u8>)>,
     withdrawn: Vec<(ProcId, u64)>,
     windows: Vec<(ProcId, u64, u64)>,
+    /// Every drag carried, with its picture's rows, and the window each was
+    /// dropped from.
+    drags: Vec<(HostedDrag, Vec<u8>)>,
+    drops: Vec<u64>,
 }
 
 /// The places and the distances the host was asked to put windows at and move
@@ -523,9 +530,9 @@ struct AttachedLog {
     admissions: Vec<(ProcId, Option<AppIdentity>)>,
     /// What each admission asked for.
     asked: Vec<crate::HostedAsk>,
-    /// Every attached window opened — its id, parent, offset and framing —
+    /// Every attached window opened — its id, what it is on, offset and framing —
     /// and every place given one.
-    opened: Vec<(u64, u64, i32, i32, bool)>,
+    opened: Vec<(u64, AttachedOn, i32, i32, bool)>,
     places: Vec<(u64, i32, i32)>,
 }
 
@@ -1047,13 +1054,23 @@ impl WindowHost for RecordingHost {
         }
     }
 
-    fn attached_opened(&mut self, window_id: u64, spec: &AttachedSpec) -> Result<(), Errno> {
+    fn attached_opened(
+        &mut self,
+        owner: ProcId,
+        window_id: u64,
+        spec: &AttachedSpec,
+    ) -> Result<(), Errno> {
+        assert_eq!(
+            self.attached.admissions.last().map(|&(asker, _)| asker),
+            Some(owner),
+            "opened for whom it was admitted for"
+        );
         if self.refuse_popup {
             return Err(Errno::WouldBlock);
         }
         self.attached.opened.push((
             window_id,
-            spec.transient.parent_window_id,
+            spec.on,
             spec.offset_x,
             spec.offset_y,
             spec.framed,
@@ -1451,6 +1468,16 @@ impl WindowHost for RecordingHost {
 
     fn window_slot_set(&mut self, owner: ProcId, window_id: u64, slot_id: u64) {
         self.hosted.windows.push((owner, window_id, slot_id));
+    }
+
+    fn hosted_drag_requested(&mut self, drag: &HostedDrag, pixels: &[u8]) -> Result<(), Errno> {
+        self.hosted.drags.push((*drag, pixels.to_vec()));
+        Ok(())
+    }
+
+    fn hosted_drag_dropped(&mut self, window_id: u64) -> Result<(), Errno> {
+        self.hosted.drops.push(window_id);
+        Ok(())
     }
 
     fn backdrop_blur_set(&mut self, window: u64, radius_px: u16) {
@@ -3984,16 +4011,16 @@ fn an_owner_says_what_its_own_top_level_window_s_frame_offers_and_nothing_else()
     assert_eq!(loopback.borrow().host.furniture.len(), 1);
 }
 
-/// An attached window of `parent` granted as `shm`, `framed` or not, at
-/// `offset` from the parent's client origin.
-fn attached_spec(
-    parent_window_id: u64,
-    shm: u64,
-    offset: (i32, i32),
-    framed: bool,
-) -> AttachedSpec {
+/// A window attached to window `parent` granted as `shm`, `framed` or not,
+/// at `offset` from the parent's client origin.
+fn attached_spec(parent: u64, shm: u64, offset: (i32, i32), framed: bool) -> AttachedSpec {
+    let given = transient_spec(parent, shm, EVENTS_A);
     AttachedSpec {
-        transient: transient_spec(parent_window_id, shm, EVENTS_A),
+        on: AttachedOn::Window(parent),
+        shm_handle: given.shm_handle,
+        event_endpoint: given.event_endpoint,
+        frame_count: given.frame_count,
+        surface: given.surface,
         offset_x: offset.0,
         offset_y: offset.1,
         framed,
@@ -4079,7 +4106,10 @@ fn an_attached_window_hangs_from_a_window_or_an_attached_one_and_closes_with_its
     .expect("attached to the attached window");
     assert_eq!(
         loopback.borrow().host.attached.opened,
-        [(pane, window, 0, -20, true), (inner, pane, -4, 2, false)]
+        [
+            (pane, AttachedOn::Window(window), 0, -20, true),
+            (inner, AttachedOn::Window(pane), -4, 2, false)
+        ]
     );
     let tool = settled(&mut client, |client| {
         client.create_tool(&tool_spec(window, 10, None))
@@ -4104,6 +4134,70 @@ fn an_attached_window_hangs_from_a_window_or_an_attached_one_and_closes_with_its
         assert!(closed.contains(&id), "{id} closed with its window");
         assert!(!client.holds_window(id), "{id} forgotten by its client");
     }
+    assert_eq!(loopback.borrow().server.window_count(), 0);
+}
+
+/// A window attached to the desktop is admitted and placed as one attached to
+/// a window is, but hangs from none: it outlives its owner's others, parents
+/// none and is given no scroll bars.
+#[test]
+fn a_window_attached_to_the_desktop_hangs_from_none_of_its_owner_s() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (8, FRAME_LEN), (9, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    let on_desktop = AttachedSpec {
+        on: AttachedOn::Desktop,
+        ..attached_spec(window, 8, (40, 900), false)
+    };
+    let duck =
+        settled(&mut client, |client| client.create_attached(&on_desktop)).expect("attached to it");
+    assert_eq!(
+        loopback.borrow().host.attached.opened,
+        [(duck, AttachedOn::Desktop, 40, 900, false)]
+    );
+    assert_eq!(
+        loopback.borrow().host.attached.asked,
+        [crate::HostedAsk::AttachedWindow],
+        "admitted as any attached window is"
+    );
+    client.place_attached(duck, 44, 900).expect("posted");
+    assert_eq!(loopback.borrow().host.attached.places, [(duck, 44, 900)]);
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.create_attached(&attached_spec(duck, 9, (0, 0), false))
+        }),
+        Err(Errno::NotSupported),
+        "nothing is attached to it"
+    );
+    let bars = ScrollBars {
+        place: ScrollBarPlace::Over,
+        vertical: None,
+        horizontal: None,
+        repeats: false,
+    };
+    client.set_scroll_bars(duck, bars).expect("posted");
+    client.move_window(duck, 1, 1).expect("posted");
+    let refusals = [refusal(&mut client), refusal(&mut client)];
+    assert_eq!(
+        refusals,
+        [
+            Some(refused(
+                duck,
+                PostedRequest::ScrollBars,
+                Errno::NotSupported
+            )),
+            Some(refused(
+                duck,
+                PostedRequest::Move(1, 1),
+                Errno::NotSupported
+            )),
+        ]
+    );
+    client.close(window).expect("posted");
+    assert_eq!(loopback.borrow().host.closed, [window]);
+    assert!(client.holds_window(duck), "it is no part of the window");
+    client.close(duck).expect("posted");
+    assert_eq!(loopback.borrow().host.closed, [window, duck]);
     assert_eq!(loopback.borrow().server.window_count(), 0);
 }
 
@@ -4412,7 +4506,7 @@ fn a_request_naming_another_applications_mailbox_is_refused() {
     assert!(loopback.borrow().host.alerts.is_empty());
     let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
     let foreign = AttachedSpec {
-        transient: transient_spec(window, 8, EVENTS_B),
+        event_endpoint: EVENTS_B,
         ..attached_spec(window, 8, (0, 0), false)
     };
     assert_eq!(
@@ -13359,7 +13453,7 @@ fn hosted_slot_of(slot_id: u64, (width, height, stride): (u32, u32, u32)) -> Hos
         slot_id,
         event_endpoint: EVENTS_A,
         label: tairix_abi::window_ipc::WindowTitle::new("SciCalc").expect("a label"),
-        picture: SlotPicture {
+        picture: HostedPicture {
             shm_handle: 0,
             width_px: width,
             height_px: height,
@@ -13587,6 +13681,203 @@ fn a_hosted_slot_s_pixels_are_exactly_its_picture_s_rows() {
         Err(Errno::LengthOutOfRange)
     );
     assert!(loopback.borrow().host.hosted.presented.is_empty());
+}
+
+/// The answer to `request` of a caller no identity is attested for.
+fn unattested(request: &WindowRequest) -> Vec<u8> {
+    let mut server = WindowServer::new(MockMapper::with_regions(&[]), SERVER, CLIENT_FRAME_MAX);
+    let mut reply = [0u8; WINDOW_REPLY_MAX];
+    let outcome = server.serve(
+        &mut RecordingHost::default(),
+        &mut QueueSink::default(),
+        &mut MockIdentity::holding_layer(&[]),
+        u64::MAX,
+        &request_frame(request),
+        &mut reply,
+    );
+    reply[..replied(outcome)].to_vec()
+}
+
+/// Whatever a request would have been answered with, its client reads a
+/// refusal of it as that refusal.
+#[test]
+fn a_refusal_is_read_as_itself_whatever_was_asked() {
+    use tairix_abi::window_ipc::{
+        decode_clipboard_reply, decode_connect_reply, decode_cursor_sets_reply,
+        decode_hand_over_reply, decode_handle_reply, decode_menu_text_reply,
+        decode_open_target_reply, decode_screensaver_reply, decode_wallpapers_reply,
+    };
+    let refused = Some(Errno::NotFound);
+    let answer = unattested(&WindowRequest::Connect);
+    assert_eq!(decode_connect_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::TakeZoneStore);
+    assert_eq!(decode_handle_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::GetClipboard {
+        window_id: 1,
+        shm_handle: 1,
+    });
+    assert_eq!(decode_clipboard_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::HandOverLaunch {
+        run_path: tairix_abi::window_ipc::BundleRunPath::new("/System/Applications/view.app/Run")
+            .expect("a valid bundle path"),
+        target: HandOverTarget::Bare,
+    });
+    assert_eq!(decode_hand_over_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::TakeOpenTarget);
+    assert_eq!(decode_open_target_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::TakeMenuText {
+        owner: MenuOwner::Window(1),
+        open_id: 1,
+    });
+    assert_eq!(decode_menu_text_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::QueryCursorSets);
+    assert_eq!(decode_cursor_sets_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::QueryScreensaver { index: 0 });
+    assert_eq!(decode_screensaver_reply(&answer).err(), refused);
+    let answer = unattested(&WindowRequest::QueryWallpapers { from: 0 });
+    assert_eq!(decode_wallpapers_reply(&answer).err(), refused);
+}
+
+/// A guest's drag from `window_id`, shown as `look`.
+const fn hosted_drag(window_id: u64, look: HostedDragLook) -> HostedDrag {
+    HostedDrag {
+        window_id,
+        from: DragSpot { x: 9, y: 8 },
+        corners: [DragSpot { x: 1, y: 2 }, DragSpot { x: 30, y: 40 }],
+        follow: DragFollow::Both,
+        bounds: DragArea::EVERYWHERE,
+        look,
+    }
+}
+
+/// A drag's band crosses alone and its picture with the rows the region
+/// held, and each goes as its host drops it.
+#[test]
+fn a_guest_s_drag_reaches_its_host_with_its_picture_and_is_dropped() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (granted(0), 8)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a window");
+    let band = hosted_drag(window, HostedDragLook::Band { within: None });
+    settled(&mut client, |client| client.carry_hosted_drag(band, &[])).expect("carried");
+    let picture = |shm_handle| {
+        hosted_drag(
+            window,
+            HostedDragLook::Picture(HostedPicture {
+                shm_handle,
+                width_px: 1,
+                height_px: 2,
+                stride_bytes: 4,
+                format: DisplayFormat::Bgra8888,
+            }),
+        )
+    };
+    settled(&mut client, |client| {
+        client.carry_hosted_drag(picture(0), &[0; 8])
+    })
+    .expect("carried");
+    settled(&mut client, |client| client.drop_hosted_drag(window)).expect("dropped");
+    let rows: Vec<u8> = (0..8).map(|i| region_byte(granted(0), i)).collect();
+    let inner = loopback.borrow();
+    assert_eq!(
+        inner.host.hosted.drags,
+        [(band, Vec::new()), (picture(granted(0)), rows)]
+    );
+    assert_eq!(inner.host.hosted.drops, [window]);
+    assert_eq!(
+        inner.host.attached.asked,
+        [crate::HostedAsk::Drag; 2],
+        "each admitted as a host's"
+    );
+}
+
+/// A drag is a host's own window's alone, and one an application hosting no
+/// foreign desktop asks for reaches nothing.
+#[test]
+fn a_guest_s_drag_is_carried_only_for_a_host_and_from_a_window_of_its_own() {
+    let unseen = |window| hosted_drag(window, HostedDragLook::Unseen);
+    let loopback = hosting_loopback(&[(7, FRAME_LEN)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a window");
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.carry_hosted_drag(unseen(window + 1), &[])
+        }),
+        Err(Errno::NotFound),
+        "a window that is not its own"
+    );
+    assert_eq!(
+        settled(&mut client, |client| client.drop_hosted_drag(window + 1)),
+        Err(Errno::NotFound)
+    );
+    assert!(loopback.borrow().host.hosted.drags.is_empty());
+    assert!(loopback.borrow().host.hosted.drops.is_empty());
+
+    let plain = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let mut client = connected(&plain);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a window");
+    assert_eq!(
+        settled(&mut client, |client| {
+            client.carry_hosted_drag(unseen(window), &[])
+        }),
+        Err(Errno::PermissionDenied)
+    );
+    assert!(plain.borrow().host.hosted.drags.is_empty());
+}
+
+#[test]
+fn a_guest_s_drag_s_pixels_are_exactly_its_picture_s_and_no_other_look_has_any() {
+    let loopback = hosting_loopback(&[(7, FRAME_LEN), (granted(0), 8)]);
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "a").expect("a window");
+    let picture = HostedDragLook::Picture(hosted_slot(5).picture);
+    for (look, pixels) in [
+        (picture, &[0xFF; 8][..]),
+        (picture, &[]),
+        (HostedDragLook::Unseen, &ONE_PIXEL),
+        (HostedDragLook::Band { within: None }, &ONE_PIXEL),
+    ] {
+        assert_eq!(
+            client.carry_hosted_drag(hosted_drag(window, look), pixels),
+            Err(Errno::LengthOutOfRange)
+        );
+    }
+}
+
+/// What a drag's host is told the pointer is over names its own windows and
+/// slots, and of another application's only that they are not its own.
+#[test]
+fn a_drag_s_host_is_told_of_nothing_but_its_own_under_the_pointer() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN), (9, FRAME_LEN)]);
+    let mut host = connected(&loopback);
+    let source = create_id(&mut host, 7, EVENTS_A, 1, "a").expect("a window");
+    let other = create_id(&mut host, 8, EVENTS_A, 1, "b").expect("a window");
+    loopback.borrow_mut().ticket = TICKET_B;
+    let mut stranger = connected_as(&loopback, TICKET_B);
+    let foreign = create_id(&mut stranger, 9, EVENTS_B, 1, "c").expect("a window");
+    let over = |source, under| loopback.borrow().server.hosted_over(source, under);
+    for own in [source, other] {
+        assert_eq!(
+            over(source, UnderDrag::Window(own)),
+            HostedDragOver::Window(own)
+        );
+    }
+    assert_eq!(
+        over(source, UnderDrag::Slot(proc_id(0xA1), 5)),
+        HostedDragOver::Slot(5)
+    );
+    for under in [
+        UnderDrag::Nothing,
+        UnderDrag::Window(foreign),
+        UnderDrag::Window(foreign + 1),
+        UnderDrag::Slot(proc_id(0xB2), 5),
+    ] {
+        assert_eq!(over(source, under), HostedDragOver::Elsewhere, "{under:?}");
+    }
+    assert_eq!(
+        over(foreign + 1, UnderDrag::Window(foreign + 2)),
+        HostedDragOver::Elsewhere,
+        "of no window at all"
+    );
 }
 
 /// A guest's menu: a row whose child its owner gives as it is reached, and a

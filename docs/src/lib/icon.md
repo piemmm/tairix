@@ -189,8 +189,9 @@ different ways:
   `MAX_APPLICATION_SPRITES_BYTES` is passed over, and one picture streams no
   more than `MAX_APPLICATION_PICTURE_BYTES` to the sandbox. The sprite
   is sought by the two names the Filer uses (`SpriteNames`: the application's
-  name as RISC OS spells it and `sm` before it, cut to a sprite name's twelve
-  characters and matched without regard to case) and drawn in the sandbox
+  name as RISC OS spells it, a space its hard space and an accented letter its
+  own byte, and `sm` before it, cut to a sprite name's twelve characters and
+  matched without regard to case) and drawn in the sandbox
   (`ArtworkRasteriser::application_sprite`). It reads files, so it is
   thumbnail-class work the inline resolver declines; `or_folder(sample)` puts
   the folder's picture of what it holds beneath it, then the plain folder.

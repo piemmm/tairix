@@ -9,12 +9,13 @@
 //!   files, each once whatever its case, and every one lies inside the
 //!   application ([`is_application_path`]), however its macros nest.
 //! * [`SpriteNames::of`] never panics, and a name it accepts is two sprite
-//!   names of printable lower-case ASCII, the small one the large one's `sm`
-//!   form.
+//!   names a control block can hold, their ASCII letters lower-case, the small
+//!   one the large one's `sm` form.
 //!
 //! The run aborting *is* the failure. A plain `cargo test` runs the smoke
 //! sweep; `cargo xtask fuzz` extends the loop to a wall-clock budget.
 
+use tairix_abi::driver::filesystem::NameMatching;
 use tairix_fuzzseed::Prng;
 use tairix_icon::riscos::{
     boot_sprite_files, is_application_path, MAX_BOOT_BYTES, MAX_SPRITE_FILES,
@@ -64,7 +65,7 @@ fn exercise_boot(boot: &[u8]) {
         assert!(
             !files[at + 1..]
                 .iter()
-                .any(|later| later.eq_ignore_ascii_case(file)),
+                .any(|later| NameMatching::RiscOs.matches(later.as_bytes(), file.as_bytes())),
             "{file:?} named twice"
         );
         assert!(is_application_path(file), "{file:?} leaves the application");
@@ -81,7 +82,7 @@ fn exercise_names(name: &str) {
         assert!(
             sprite
                 .iter()
-                .all(|&byte| byte.is_ascii_graphic() && !byte.is_ascii_uppercase()),
+                .all(|&byte| byte > b' ' && byte != 0x7F && !byte.is_ascii_uppercase()),
             "{sprite:?}"
         );
     }
@@ -140,7 +141,7 @@ fn scanning_any_boot_file_names_only_files_inside_the_application() {
         }
 
         let name: String = (0..rng.at_most(20))
-            .map(|_| char::from(rng.next_u8() & 0x7F))
+            .map(|_| char::from(rng.next_u8()))
             .collect();
         exercise_names(&name);
         exercise_names(&String::from_utf8_lossy(&noise[..noise.len().min(16)]));

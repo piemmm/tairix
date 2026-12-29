@@ -13,6 +13,7 @@ use tairix_controls::{WindowFrame, WindowFurnitureState};
 use tairix_geometry::{Scale, REFERENCE_DPI};
 use tairix_image::OS_UNITS_PER_INCH;
 use tairix_riscos_kernel::clock::CENTISECOND_NS;
+use tairix_riscos_kernel::desktop::wimp::BAR_HEIGHT;
 use tairix_riscos_kernel::desktop::{DesktopScreen, Furniture};
 use tairix_riscos_kernel::os::UNIX_EPOCH;
 use tairix_riscos_session::protocol::{Zoned, SCREEN_MOST, ZONE_STORE_MOST};
@@ -90,9 +91,11 @@ pub fn zone<'a>(store: Option<&'a [u8]>, name: Option<&'a str>) -> Option<Zoned<
 }
 
 /// The desktop a session's Wimp sees on a work area `work` pixels across
-/// and down, at `scale` under `theme`: the eigen factor whose OS unit is
-/// nearest its nominal size, and, as each window's furniture, the window
-/// manager's frame with its root-viewport scroll bars.
+/// and down, at `scale` under `theme`: the work area over the room of RISC
+/// OS's icon bar, which its programs keep clear of as they do the bar they
+/// know; the eigen factor whose OS unit is nearest its nominal size; and, as
+/// each window's furniture, the window manager's frame with its root-viewport
+/// scroll bars.
 #[must_use]
 pub fn desktop_screen((width, height): (u32, u32), scale: Scale, theme: &Theme) -> DesktopScreen {
     let eig = eig_at(scale);
@@ -105,9 +108,12 @@ pub fn desktop_screen((width, height): (u32, u32), scale: Scale, theme: &Theme) 
     .insets(scale, theme);
     let bar = tairix_controls::ScrollBar::breadth(scale, theme);
     let shown = |pixels: u32| pixels.clamp(1, SCREEN_MOST);
+    let foot = BAR_HEIGHT.unsigned_abs().div_ceil(1 << eig);
+    let height = shown(shown(height).saturating_add(foot));
     DesktopScreen {
         width: shown(width),
-        height: shown(height),
+        height,
+        bar: foot.min(height - 1),
         eig,
         furniture: Furniture {
             title: os_units(frame.top),
@@ -182,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn the_furniture_is_the_window_managers_frame_and_scroll_bars_in_os_units() {
+    fn the_screen_is_the_work_area_over_the_icon_bars_room_with_the_window_managers_furniture() {
         let themes = tairix_theme::ThemeRegistry::with_builtins();
         let theme = themes.active();
         for (scale, eig) in [(Scale::ONE, 1), (at(200), 0), (at(50), 2)] {
@@ -194,7 +200,12 @@ mod tests {
             })
             .insets(scale, theme);
             let bar = tairix_controls::ScrollBar::breadth(scale, theme);
-            assert_eq!((screen.width, screen.height, screen.eig), (1600, 1000, eig));
+            let foot = 134u32.div_ceil(1 << eig);
+            assert_eq!(
+                (screen.width, screen.height, screen.bar, screen.eig),
+                (1600, 1000 + foot, foot, eig),
+                "the work area over the icon bar's room"
+            );
             assert_eq!(
                 screen.furniture,
                 Furniture {
@@ -213,7 +224,12 @@ mod tests {
     fn the_desktop_screen_is_held_to_what_the_protocol_carries() {
         let themes = tairix_theme::ThemeRegistry::with_builtins();
         let screen = desktop_screen((SCREEN_MOST + 1, 0), Scale::ONE, themes.active());
-        assert_eq!((screen.width, screen.height), (SCREEN_MOST, 1));
+        assert_eq!(
+            (screen.width, screen.height, screen.bar),
+            (SCREEN_MOST, 1 + 67, 67)
+        );
+        let tall = desktop_screen((1, SCREEN_MOST), Scale::ONE, themes.active());
+        assert_eq!((tall.height, tall.bar), (SCREEN_MOST, 67));
         let huge = desktop_screen((640, 480), at(Scale::MAX_PERCENT), themes.active());
         for side in [
             huge.furniture.title,

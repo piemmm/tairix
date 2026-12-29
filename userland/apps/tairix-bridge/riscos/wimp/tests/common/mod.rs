@@ -3,7 +3,10 @@
 
 #![allow(dead_code, reason = "each test crate uses its own part")]
 
+pub mod dragging;
+
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -12,6 +15,8 @@ use tairix_riscos_filing::session::{
     application_slot, command, modules_with, session, Session, Setup, SLOT_BYTES,
 };
 use tairix_riscos_kernel::desktop::error_box::ErrorBox;
+use tairix_riscos_kernel::desktop::wimp::reason::REDRAW_WINDOW_REQUEST;
+use tairix_riscos_kernel::input::InputEvent;
 use tairix_riscos_kernel::module::Builtin;
 use tairix_riscos_kernel::os::{Fail, Os, Outcome, Regs, Unwind};
 use tairix_riscos_kernel::swi::os::DYNAMIC_AREA;
@@ -104,13 +109,7 @@ pub fn bar_icon(s: &mut Session, window: u32, flags: u32, data: [u32; 3], size: 
 
 /// A click of `button` on icon `icon` from its slot on the bar.
 pub fn bar_click(s: &mut Session, icon: u32, button: u32) {
-    let mut os = s.kernel.os();
-    let desktop = os.wimp_desktop().expect("the Wimp's desktop");
-    (desktop.input)(
-        &mut os,
-        tairix_riscos_kernel::input::InputEvent::BarClick { icon, button },
-    )
-    .expect("taken");
+    input(s, InputEvent::BarClick { icon, button });
 }
 
 /// A session of `modules` with the VDU drivers, and `disc` as its HostFS
@@ -273,6 +272,113 @@ pub fn drained_with(s: &mut Session, mask: u32) -> Vec<(u32, [u32; 8])> {
             Err(other) => panic!("polled: {other:#X}"),
         }
     }
+}
+
+/// Everything the task is given before it would wait, each redraw it is
+/// asked for done as it comes and left out.
+pub fn drain(s: &mut Session) -> Vec<(u32, [u32; 8])> {
+    let mut given = Vec::new();
+    loop {
+        match poll(s, NULLS_MASKED) {
+            Ok((REDRAW_WINDOW_REQUEST, words)) => redraw(s, words[0]),
+            Ok(event) => given.push(event),
+            Err(NOT_HERE) => return given,
+            Err(other) => panic!("polled: {other:#X}"),
+        }
+    }
+}
+
+/// A window as a test makes one, black on white or on the Wimp colour it
+/// names, titled `Probe`.
+pub struct Window {
+    pub visible: [i32; 4],
+    pub extent: [i32; 4],
+    pub flags: u32,
+    /// Its work area's button type.
+    pub kind: u32,
+    /// Its work area's background colour.
+    pub ground: u8,
+}
+
+impl Window {
+    /// It made and not yet open: its handle.
+    pub fn create(&self, s: &mut Session) -> u32 {
+        let mut words = self.visible.map(i32::cast_unsigned).to_vec();
+        words.extend([0, 0, u32::MAX, self.flags]);
+        words.extend([[7, 2, 7, self.ground], [3, 1, 12, 0]].map(u32::from_le_bytes));
+        words.extend(self.extent.map(i32::cast_unsigned));
+        words.extend([0x19, self.kind << 12, 1, 0]);
+        words.extend([*b"Prob", *b"e\0\0\0", [0; 4]].map(u32::from_le_bytes));
+        words.push(0);
+        s.kernel
+            .os()
+            .write_words(dragging::DEFINITION, &words)
+            .expect("the block");
+        swi(s, wimp::CREATE_WINDOW, &[0, dragging::DEFINITION])
+            .expect("made")
+            .r[0]
+    }
+}
+
+/// Window `handle` opened at `visible`, unscrolled, behind `behind`.
+pub fn open(s: &mut Session, handle: u32, visible: [i32; 4], behind: u32) {
+    let mut words = vec![handle];
+    words.extend(visible.map(i32::cast_unsigned));
+    words.extend([0, 0, behind]);
+    s.kernel.os().write_words(BLOCK, &words).expect("the block");
+    swi(s, wimp::OPEN_WINDOW, &[0, BLOCK]).expect("opened");
+}
+
+/// Window `handle` drawn again, nothing of the task's in it.
+pub fn redraw(s: &mut Session, handle: u32) {
+    s.kernel.os().write_word(BLOCK, handle).expect("the handle");
+    let mut more = swi(s, wimp::REDRAW_WINDOW, &[0, BLOCK]).expect("begun").r[0];
+    while more != 0 {
+        more = swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("next").r[0];
+    }
+}
+
+/// The assembler text of a logger at `C%`: routines `f1` to `f{count}`, each
+/// logging its number then R0 to R10 as twelve words, at most sixty, after
+/// the count at `C%`, which each is to be entered with in R12.
+pub fn logger(count: u32) -> String {
+    let mut text = String::from(
+        "SYS\"OS_Module\",6,,,4096 TO ,,C%:!C%=0\nFOR pass%=0 TO 2 STEP 2:P%=C%+3072:[OPT pass%\n",
+    );
+    for n in 1..=count {
+        let _ = writeln!(text, ".f{n} STMFD R13!,{{R0-R11,R14}}:MOV R11,#{n}:B log");
+    }
+    text.push_str(
+        "\
+.log LDR R10,[R12]:CMP R10,#60:BHS out
+ADD R10,R10,R10,LSL #1:ADD R10,R12,R10,LSL #4:ADD R10,R10,#4
+STR R11,[R10]:LDMIA R13,{R0-R9}:STMIB R10,{R0-R9}:LDR R0,[R13,#40]:STR R0,[R10,#44]
+LDR R0,[R12]:ADD R0,R0,#1:STR R0,[R12]
+.out LDMFD R13!,{R0-R11,PC}
+]:NEXT
+",
+    );
+    text
+}
+
+/// What a [`logger`] at `at` logged: each call's number, then R0 to R10.
+pub fn logged(s: &mut Session, at: u32) -> Vec<[u32; 12]> {
+    let mut os = s.kernel.os();
+    let count = os.read_word(at).expect("the count");
+    (0..count)
+        .map(|n| {
+            let mut call = [0; 12];
+            os.read_words(at + 4 + 48 * n, &mut call).expect("a call");
+            call
+        })
+        .collect()
+}
+
+/// What the user does, given the Wimp as the desktop gives it.
+pub fn input(s: &mut Session, event: InputEvent) {
+    let mut os = s.kernel.os();
+    let desktop = os.wimp_desktop().expect("the Window Manager");
+    (desktop.input)(&mut os, event).expect("taken");
 }
 
 /// The surface the Wimp holds window `handle`'s work area in, the only

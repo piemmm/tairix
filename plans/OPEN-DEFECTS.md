@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 509 open, 1770 closed, 2279 total.
+**closed**, and a partial fix stays **open**. 509 open, 1790 closed, 2299 total.
 
 ### Open (509)
 
@@ -538,7 +538,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2241 | the SMMUv3 family asks a unit what it can do and never which part it is (`SMMU_IIDR`), so it works no part's published errata around: on an MMU-700 of r0p0 to r1p0 a transaction translated before an invalidation may complete after the `CMD_SYNC` behind it (Arm SDEN-1786925, erratum 2216408), so a device's write may still be on its way to memory the unit confirmed it had lost, and another holds by then | noticed checking what each family's confirmation promises now memory is cleared once; not absorbed: no machine TAIRiX is built for has the part, and the notice's workaround could not be had to build from. Closed by reading the part at bring-up and working its errata around, or refusing one with none known. `kernel/iommu/smmuv3/src/{regs.rs,lib.rs}` |
 | D2280 | a key at the RISC OS desktop passes no `KeyV` and raises no event 11, so a module or program that watches the keyboard by either, as a hot-key utility does, hears nothing while the desktop has it; `INKEY`, `OS_ReadC` and `Key_Pressed` do read it | the desktop's keys are applied between turns, where no guest code may be called, and the key handler behind `KeyV` would type each a second time beside the character the desktop gives |
 
-### Closed (1770)
+### Closed (1790)
 
 | ID | Subject |
 |---|---|
@@ -2314,6 +2314,26 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2295 | BASIC's `QUIT n`, once the program had trapped an error from outside BASIC, took n for the address of an error to leave with, so its parent was given whatever memory held there — closed: only `ERROR EXT` leaves with an error; `quit_gives_its_code_whatever_error_was_trapped_before_it` |
 | D2296 | the random test of MessageTrans calls let a descriptor begin just before the room it watches, so a file closed there looked like a write past what the call was given, once in some hundreds of runs — closed: none is drawn that reaches into the room (`kernel/tests/fuzz_international.rs`) |
 | D2297 | what a RISC OS window's growing uncovered was black until its task drew there, plain to see while one busy playing was resized — closed: it shows the window's background, as does a window as it opens; `what_growing_adds_to_a_window_shows_its_background_until_it_is_drawn` |
+| D2298 | windows a RISC OS program opened together stood in the order TAIRiX first showed them, so `!Meteors`' score lay behind its game — closed: they are put in their tasks' order once every one is shown; `windows_opened_together_are_put_in_their_task_s_order` |
+| D2299 | a RISC OS window whose title colour is 255 was given the title bar its flags ask, and `Wimp_GetWindowInfo` gave the flags of an older program's window back as it set them, both unlike RISC OS — closed: `a_window_is_made_with_the_furniture_genuine_risc_os_gives_its_flags_and_title_colour` |
+| D2300 | the pointer stood an OS unit above its pixel's lowest, so what a program compared it with missed by one — closed: `a_desktop_program_reads_the_mouse_and_keyboard_itself` |
+| D2301 | `Wimp_DragBox` was refused, so nothing in a RISC OS program could be dragged, and `DragASprite` and `DragAnObject`, listed as provided, were not there — closed: `each_box_is_let_go_where_genuine_risc_os_lets_it_go` and the rest of `drags.rs` and `drag_pictures.rs` |
+| D2302 | the areas the emulator keeps windows' pictures in took the little room a 26-bit program's own areas have, so a few large windows left none for the program — closed: `a_module_of_the_bridges_own_takes_none_of_26_bit_programs_room` |
+| D2303 | a click's release and its repeats were reported where the button went down rather than where the pointer was — closed: `a_press_is_repeated_where_the_pointer_is` |
+| D2304 | a work area of button type 14 or 15 reported no click — closed: `a_work_area_of_type_14_takes_the_input_focus_where_it_is_pressed`, `a_work_area_s_clicks_are_reported_as_genuine_risc_os_reports_them` |
+| D2305 | a RISC OS window opened larger than fits the screen, or smaller than its title and buttons need, and a nested one's furniture lay outside its parent — closed: `window_sizes.rs` |
+| D2306 | `Wimp_SetExtent` moved an open window at once, where RISC OS leaves it until it is next opened — closed: `an_open_window_keeps_its_place_as_its_extent_changes` |
+| D2307 | a poll word was looked at for a task of RISC OS 2 and at address nought, so one that left R3 as it was could be refused its poll — closed: `a_poll_word_is_read_for_a_task_that_knows_of_them_and_says_where` |
+| D2308 | a window a RISC OS program draws on the desktop with was shown as an opaque one over the whole of it, `!DeskDuck`'s among them, and the backdrop flag and a window opened behind −3 were passed over in the stack — closed: `a_backdrop_is_shown_as_what_is_drawn_on_it_and_follows_that`, `windows_are_stacked_against_backdrops_as_risc_os_stacks_them` |
+| D2309 | the screen a RISC OS program sees had no room for the icon bar at its foot, so one that keeps above the bar lost that much of the work area — closed: `the_screen_is_the_work_area_over_the_icon_bars_room_with_the_window_managers_furniture` |
+| D2310 | a menu row whose submenu word a program left at nought was shown with a submenu and could not be chosen — closed: `a_row_s_submenu_word_left_at_nought_opens_nothing` |
+| D2311 | a poll mask with bits RISC OS gives no meaning kept back a menu's choice, a window's open or close, a scroll and a drag's end — closed: `a_mask_holds_back_no_request_of_a_window_no_drag_s_end_and_no_choice` |
+| D2312 | StringLib's four voices were some fifteen times too quiet, `!Maestro`'s among them, and Percussion's four were noise of another kind, each guessed at — closed: both are RISC OS's own engine found from recordings; `every_note_is_the_recording_sample_for_sample` |
+| D2313 | attaching a voice to a sound channel left it sounding, and attaching one there is not left the voice before it attached — closed: the corpus's `sound-control` |
+| D2314 | `Sound_Control` took an amplitude it does not know for silence, and one of &180 without the pause RISC OS makes — closed: an unknown one changes nothing; the corpus's `sound-control`, `a_note_changed_or_stopped_part_way_is_the_recording` |
+| D2315 | the desktop's font has no "ﬁ" or "ﬂ", so the first program to ask for all of its characters, as a RISC OS window with a title does, had the font service read the 17 MB fallback face for those two and drew them in another style — closed: a family draws a ligature it lacks by its own letters; `a_ligature_a_family_lacks_is_drawn_by_its_letters_and_no_other_family_is_read`, `a_family_s_own_ligature_is_drawn_before_its_letters`, `a_character_cell_is_never_given_a_ligature_s_letters` |
+| D2316 | a RISC OS application whose name holds a space or a letter past ASCII was drawn as a plain folder, `!Burn 'Out` among them: its sprite was sought only by an ASCII name, and a sprite file its `!Boot` names so was passed over — closed: `an_application_s_sprites_are_called_what_risc_os_spells_it`, `icon_sprites_names_a_file_inside_the_application` |
+| D2317 | a clipboard read or a hand-over refused before it was looked at, its caller's identity not to be had, was answered with a bare status word its client took for a frame cut short, and reported that in place of the refusal — closed: every reply is read from its status word first; `a_refusal_is_read_as_itself_whatever_was_asked` |
 
 ## Scope
 

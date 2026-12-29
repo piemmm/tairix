@@ -43,8 +43,8 @@
 //!   `CloseRequested`, `Minimized`) is a value the app converges on, not an
 //!   occurrence it must witness. A later one overwrites the held one where
 //!   it stands, so one window owes at most one of each.
-//! * A **position sample** (a `Pointer` whose action is
-//!   `PointerAction::Moved`) is level-triggered: the
+//! * A **position sample** (a `Pointer`, or a guest drag's `HostedDrag`,
+//!   whose action is `PointerAction::Moved`) is level-triggered: the
 //!   newest supersedes an unbroken run of its predecessors. So is a pinch's
 //!   `Update`, whose scale is relative to where the pinch began, while the
 //!   modifiers stay the same, a tool window's move sample (`ToolMoved`), and
@@ -509,6 +509,16 @@ fn fold_sample(held: &mut WindowEvent, next: &WindowEvent) -> bool {
                 ..
             },
         )
+        | (
+            held @ WindowEvent::HostedDrag {
+                action: PointerAction::Moved,
+                ..
+            },
+            WindowEvent::HostedDrag {
+                action: PointerAction::Moved,
+                ..
+            },
+        )
         | (held @ WindowEvent::DragOver { .. }, WindowEvent::DragOver { .. })
         | (held @ WindowEvent::SaveOffered { .. }, WindowEvent::SaveOffered { .. }) => {
             *held = *next;
@@ -748,6 +758,7 @@ const fn is_input(event: &WindowEvent) -> bool {
         event,
         WindowEvent::Key { .. }
             | WindowEvent::Pointer { .. }
+            | WindowEvent::HostedDrag { .. }
             | WindowEvent::PointerMotion { .. }
             | WindowEvent::Scrolled { .. }
             | WindowEvent::ScrollRequested { .. }
@@ -771,36 +782,35 @@ const fn is_offer(event: &WindowEvent) -> bool {
 /// Whether `event` is a press the window holds until it is told it ended: a
 /// key's or a button's.
 const fn holds_press(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::Pointer {
-            action: PointerAction::Pressed(_),
-            ..
-        } | WindowEvent::Key {
-            key: KeyInput::Pressed { .. },
-            ..
-        }
-    )
+    crate::hold::is_press(event)
 }
 
 /// Whether `event` ends a press a window holds: a key's or a button's
 /// release, or the cancel that took the pointer's away.
 const fn ends_press(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::Pointer {
-            action: PointerAction::Released(_) | PointerAction::Cancelled,
-            ..
-        } | WindowEvent::Key {
-            key: KeyInput::Released { .. },
-            ..
-        }
-    )
+    match event.pointer_action() {
+        Some(action) => matches!(
+            action,
+            PointerAction::Released(_) | PointerAction::Cancelled
+        ),
+        None => matches!(
+            event,
+            WindowEvent::Key {
+                key: KeyInput::Released { .. },
+                ..
+            }
+        ),
+    }
 }
 
 /// Whether `end` is the held press `press`'s own release: the same key's, or
 /// the same button's.
 fn releases(press: &WindowEvent, end: &WindowEvent) -> bool {
+    if let (Some(PointerAction::Pressed(button)), Some(PointerAction::Released(up))) =
+        (press.pointer_action(), end.pointer_action())
+    {
+        return button == up;
+    }
     match (press, end) {
         (
             WindowEvent::Key {
@@ -812,16 +822,6 @@ fn releases(press: &WindowEvent, end: &WindowEvent) -> bool {
                 ..
             },
         ) => physical == up,
-        (
-            WindowEvent::Pointer {
-                action: PointerAction::Pressed(button),
-                ..
-            },
-            WindowEvent::Pointer {
-                action: PointerAction::Released(up),
-                ..
-            },
-        ) => button == up,
         _ => false,
     }
 }
@@ -829,13 +829,7 @@ fn releases(press: &WindowEvent, end: &WindowEvent) -> bool {
 /// Whether `event` is the cancel that ends every press of the pointer's a
 /// window holds.
 const fn cancels(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::Pointer {
-            action: PointerAction::Cancelled,
-            ..
-        }
-    )
+    matches!(event.pointer_action(), Some(PointerAction::Cancelled))
 }
 
 /// Where what follows the drop `queue` holds begins, or its start where it

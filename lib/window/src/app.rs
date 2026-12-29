@@ -35,8 +35,8 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::notice::{Notice, NoticeTopic};
 use tairix_abi::window_ipc::{
-    AlertSeverity, DialogModality, LayerDepth, WindowEvent, WindowSizing, WindowTitle, WindowView,
-    WINDOW_ENDPOINT,
+    AlertSeverity, AttachedOn, DialogModality, LayerDepth, WindowEvent, WindowSizing, WindowTitle,
+    WindowView, WINDOW_ENDPOINT,
 };
 use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
 use tairix_raster::Surface;
@@ -963,9 +963,8 @@ impl WindowPane {
         Ok(Self::adopt(window, frames, mode))
     }
 
-    /// Open a window of client `mode` attached to `parent` at `offset` from
-    /// its client origin, framed by the window manager's rim when `rim`, else
-    /// borderless.
+    /// Open a window of client `mode` attached to `on` at `offset` from
+    /// there, framed by the window manager's rim when `rim`, else borderless.
     ///
     /// # Errors
     ///
@@ -973,7 +972,7 @@ impl WindowPane {
     /// window could not be asked for.
     pub fn open_attached<T: WindowTransport>(
         client: &mut WindowClient<T>,
-        parent: u64,
+        on: AttachedOn,
         event_endpoint: u64,
         mode: &DisplayMode,
         (offset, rim): ((i32, i32), bool),
@@ -981,13 +980,11 @@ impl WindowPane {
         let (frames, grant) = Self::region(mode)?;
         let window = client
             .create_attached(&AttachedSpec {
-                transient: TransientSpec {
-                    parent_window_id: parent,
-                    shm_handle: grant,
-                    event_endpoint,
-                    frame_count: FRAME_COUNT,
-                    surface: *mode,
-                },
+                on,
+                shm_handle: grant,
+                event_endpoint,
+                frame_count: FRAME_COUNT,
+                surface: *mode,
                 offset_x: offset.0,
                 offset_y: offset.1,
                 framed: rim,

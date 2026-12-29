@@ -31,6 +31,11 @@ pub const SCRATCH: Range<u32> = 0x4000..0x8000;
 /// finds nothing it may change.
 pub const COMPATIBILITY: Range<u32> = 0..0x1000;
 
+/// How far above its stack chunk's base a C program's stack limit lies, which
+/// it is entered with in R10: a module's C code has the supervisor stack for
+/// its first chunk.
+pub const STACK_LIMIT_ABOVE: u32 = 560;
+
 /// Each processor mode's stack: where it lies, its top being where it
 /// starts.
 #[derive(Clone, PartialEq, Eq, Debug)]

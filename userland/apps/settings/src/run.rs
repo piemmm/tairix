@@ -1973,7 +1973,6 @@ mod program {
         damage: &mut Region,
     ) -> Acted {
         let viewport = surface.viewport();
-        let concluded = acted_of;
         match event {
             WindowEvent::CloseRequested { .. } => Acted::Quit,
             // Pixels the session let go are the window's to paint again; while
@@ -2004,14 +2003,14 @@ mod program {
                 ..
             } => Keystroke::pressed(key_input_event(*pressed), tairix_rt::clock_get())
                 .map_or(Acted::Idle, |stroke| {
-                    concluded(shell.on_key(stroke, viewport, scale, theme, damage))
+                    acted_of(shell.on_key(stroke, viewport, scale, theme, damage))
                 }),
-            WindowEvent::Pointer { x, y, action, .. } => concluded(apply_pointer(
+            WindowEvent::Pointer { x, y, action, .. } => acted_of(apply_pointer(
                 pointer_input_events(*action, pointer_point(*x, *y)),
                 damage,
                 |input, damage| shell.on_pointer(input, viewport, scale, theme, damage),
             )),
-            WindowEvent::Scrolled { x, y, dx, dy, .. } => concluded(apply_pointer(
+            WindowEvent::Scrolled { x, y, dx, dy, .. } => acted_of(apply_pointer(
                 scroll_input_events(pointer_point(*x, *y), *dx, *dy),
                 damage,
                 |input, damage| shell.on_pointer(input, viewport, scale, theme, damage),
@@ -2062,6 +2061,7 @@ mod program {
             | WindowEvent::AppBarMenu { .. }
             | WindowEvent::AppBarEntered { .. }
             | WindowEvent::HostedSlotPressed { .. }
+            | WindowEvent::HostedDrag { .. }
             | WindowEvent::MenuChildWanted { .. }
             | WindowEvent::MenuChildLeft { .. }
             | WindowEvent::MenuClosed { .. }
