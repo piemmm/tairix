@@ -44,23 +44,7 @@ fn if_takes_its_then_and_else_parts_and_blocks() {
 /// What BASIC V prints of `lines` as a program saved tokenised, which keeps
 /// the spaces a line's end loses as text.
 fn saved(lines: &[&str]) -> String {
-    use tairix_openbasic::{program, tokenise, Dialect};
-    let tokenised: Vec<Vec<u8>> = lines
-        .iter()
-        .map(|line| {
-            let mut out = Vec::new();
-            let start = tokenise::Start::Statement;
-            tokenise::tokenise(Dialect::BasicV, line.as_bytes(), start, &mut out)
-                .expect("tokenised");
-            out
-        })
-        .collect();
-    let numbered = (1..).zip(&tokenised).map(|(number, text)| program::Line {
-        number: 10 * number,
-        text,
-    });
-    let image = program::image(numbered).expect("a program");
-    run_program("BASIC", image, &[]).text()
+    run_program("BASIC", common::saved(lines), &[]).text()
 }
 
 /// `THEN` and `OF` open a block only as a line's last byte: RISC OS 5's BASIC
@@ -136,6 +120,18 @@ fn error_ext_is_its_keyword_s_token_and_leaves_basic_with_its_error() {
         out, "         7plain\n",
         "a name spelt from EXT is no keyword"
     );
+}
+
+#[test]
+fn quit_gives_its_code_whatever_error_was_trapped_before_it() {
+    for error in ["PRINT 1/0", "ERROR 5,\"five\"", "SYS \"OS_NoSuchCall\""] {
+        let run = run_program("BASIC", format!("ON ERROR QUIT 7\n{error}\n"), &[]);
+        assert_eq!(
+            run.outcome,
+            Outcome::Ended(Ended::Exit { code: 7 }),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -257,4 +253,158 @@ fn sys_passes_a_string_in_any_register_the_first_included() {
         "first then\n"
     );
     assert_eq!(basic("10 R%=7:SYS &2,\"x\":PRINT R%\n"), "x         7\n");
+}
+
+/// The loop an error is met in goes on under a handler whose own routine has
+/// returned. RISC OS 5 takes the stack back to where that routine was, over
+/// whatever has been put there since.
+#[test]
+fn a_handler_whose_routine_has_returned_leaves_the_stack_where_the_error_was_met() {
+    let out = basic(
+        "REPEAT N%+=1:IF N%=1 THEN PROCset:PROCdeep(6):ERROR 5,\"x\"\nUNTIL N%>2\nPRINT N%\nEND\n\
+         DEF PROCset:ON ERROR LOCAL PRINT;\"met \";ERR:GOTO 20\nENDPROC\n\
+         DEF PROCdeep(z):LOCAL u,v,w$:w$=\"w\":IF z>0 THEN PROCdeep(z-1)\nENDPROC\n",
+    );
+    assert_eq!(out, "met 5\n         3\n");
+}
+
+/// A disc with overlay files `One`, whose `PROCone` prints `one`, and `Two`.
+fn overlays() -> Tree {
+    let file = |name: &str| {
+        let line = format!("DEF PROC{name}:PRINT \"{name}\":ENDPROC");
+        common::saved(&[&format!("REM> {name}"), &line])
+    };
+    Tree::new()
+        .dir(DISC)
+        .file(&format!("{DISC}/One,ffb"), &file("one"))
+        .file(&format!("{DISC}/Two,ffb"), &file("two"))
+}
+
+/// What BASIC V prints of `lines`, from line 30, with `disc`'s files on its
+/// disc: each error told as its number and line and the overlay with the room
+/// after it, and `lines` run again from the first, `N%` counting the runs.
+fn overlaid(disc: &Tree, lines: &str) -> String {
+    let program = format!(
+        "DIM L$(1):L$()=\"HostFS:$.One\",\"HostFS:$.Two\"\n\
+         ON ERROR PRINT;ERR;\" \";ERL;\" \";!(!&86A8+4)\nN%+=1:{lines}"
+    );
+    run_in(hosted(SLOT_BYTES, disc), "BASIC", program, 1 << 32).text()
+}
+
+/// As probed on RISC OS 5.30: the search meets the missing file where the
+/// call is, and the overlay that had the room keeps it.
+#[test]
+fn an_overlay_whose_file_has_gone_is_an_error_a_program_traps() {
+    let said = overlaid(
+        &overlays(),
+        "IF N%=1 THEN OVERLAY L$():PROCone:L$(1)=\"HostFS:$.Gone\":PROCtwo\n\
+         IF N%=2 THEN L$(1)=\"HostFS:$.Two\":PROCtwo:PROCone\n",
+    );
+    assert_eq!(said, "one\n214 30 0\ntwo\none\n");
+}
+
+/// One missing from the start is passed over as the room is made, as probed.
+#[test]
+fn an_overlay_missing_from_the_start_is_met_only_by_a_search() {
+    let said = overlaid(
+        &overlays(),
+        "IF N%=1 THEN L$(1)=\"HostFS:$.Gone\":OVERLAY L$():PROCone:PROCtwo\n",
+    );
+    assert_eq!(said, "one\n214 30 0\n");
+}
+
+/// A return into the room goes on in whatever file has it by then, as probed,
+/// on the line of that file.
+#[test]
+fn an_error_after_a_return_into_another_overlay_is_told_by_that_one_s_line() {
+    let disc = Tree::new()
+        .dir(DISC)
+        .file(
+            &format!("{DISC}/One,ffb"),
+            &common::saved(&["REM> one", "DEF PROCone", "PRINT \"one\":PROCtwo:ENDPROC"]),
+        )
+        .file(
+            &format!("{DISC}/Two,ffb"),
+            &common::saved(&[
+                "REM> two",
+                "REM",
+                "DEF PROCtwo:ENDPROC::::::::::::PRINT 1/0",
+            ]),
+        );
+    let program = "DIM L$(1):L$()=\"HostFS:$.One\",\"HostFS:$.Two\":OVERLAY L$()\n\
+                   ON ERROR PRINT;ERL;MID$(REPORT$,17):END\nPROCone\n";
+    let run = run_in(hosted(SLOT_BYTES, &disc), "BASIC", program, 1 << 32);
+    assert_eq!(run.text(), "one\n30 in \"two\"\n");
+}
+
+/// Genuine BASIC loads one past its room, over the variables after it.
+#[test]
+fn an_overlay_grown_past_its_room_is_refused_and_the_room_left_as_it_was() {
+    let disc = overlays().file(
+        &format!("{DISC}/Big,ffb"),
+        &common::saved(&[
+            "REM> big",
+            "DEF PROCbig:PRINT \"big\":ENDPROC",
+            "REM a remark",
+        ]),
+    );
+    let said = overlaid(
+        &disc,
+        "IF N%=1 THEN OVERLAY L$():PROCone:L$(1)=\"HostFS:$.Big\":PROCbig\n\
+         IF N%=2 THEN PROCone:PRINT REPORT$\n",
+    );
+    assert_eq!(said, "one\n52 30 0\none\nNo room for library\n");
+}
+
+/// Genuine BASIC never comes back from a text file it takes for one.
+#[test]
+fn an_overlay_that_is_no_tokenised_program_is_refused_and_none_has_the_room() {
+    let disc = overlays().file(&format!("{DISC}/Text,fff"), b"DEF PROCtext:ENDPROC\n");
+    let said = overlaid(
+        &disc,
+        "IF N%=1 THEN OVERLAY L$():PROCone:L$(1)=\"HostFS:$.Text\":PROCtext\n\
+         IF N%=2 THEN PROCone:PRINT !(!&86A8+4)\n",
+    );
+    assert_eq!(said, "one\n52 30 -1\none\n         0\n");
+}
+
+/// The room still holds the end of the file that had it last.
+#[test]
+fn an_overlay_cut_short_is_refused_whatever_follows_it() {
+    let whole = common::saved(&["DEF PROCone:PRINT \"one\":ENDPROC", "REM the end"]);
+    let disc = Tree::new()
+        .dir(DISC)
+        .file(&format!("{DISC}/One,ffb"), &whole)
+        .file(&format!("{DISC}/Two,ffb"), &whole[..whole.len() - 2]);
+    let said = overlaid(&disc, "IF N%=1 THEN OVERLAY L$():PROCone:PROCgone\n");
+    assert_eq!(said, "one\n52 30 -1\n");
+}
+
+/// A routine's entry names a file past those there are: here the next array's
+/// name for one, which `OVERLAY` was not given.
+#[test]
+fn a_routine_said_to_be_in_an_overlay_past_the_last_is_no_such_routine() {
+    let said = overlaid(
+        &overlays(),
+        // What a `DIM M$(` takes first is 24 bytes, its names a whole number
+        // of names past the last of `L$(`'s.
+        "IF N%>1 THEN END ELSE OVERLAY L$():PROCq:REPEAT DIM P% 3:UNTIL (END+24-!!&86A8) MOD 5=0\n\
+         DIM M$(1):M$()=\"HostFS:$.Two\":N%=!(!(&8400+4*ASC\"M\")+8)+12-!!&86A8\n\
+         PRINT N%>5;N% MOD 5:E%=!&8500:E%!16=N% DIV 5:N%=1:PROCq\nEND\nDEF PROCq:PRINT \"q\":ENDPROC\n",
+    );
+    assert_eq!(said, "q\n        -10\n29 70 -1\n");
+}
+
+#[test]
+fn a_file_cut_short_is_no_library() {
+    let whole = common::saved(&["DEF PROCa:PRINT \"a\":ENDPROC", "REM the end"]);
+    let disc = Tree::new()
+        .dir(DISC)
+        .file(&format!("{DISC}/Cut,ffb"), &whole[..whole.len() - 2])
+        .file(&format!("{DISC}/Whole,ffb"), &whole);
+    let program = "ON ERROR PRINT;ERR:END\n\
+                   LIBRARY \"HostFS:$.Whole\":PROCa\n\
+                   LIBRARY \"HostFS:$.Cut\":PRINT \"loaded\"\n";
+    let run = run_in(hosted(SLOT_BYTES, &disc), "BASIC", program, 1 << 32);
+    assert_eq!(run.text(), "a\n52\n");
 }

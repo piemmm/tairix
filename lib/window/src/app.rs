@@ -1390,16 +1390,33 @@ impl WindowPane {
         if client.region_in_flight(self.window) {
             return Fitted::Deferred;
         }
-        self.remap(client, new_mode, view)
+        self.remap(client, new_mode, view, false)
     }
 
-    /// Post the resize onto a fresh region for `new_mode` carrying `view`
-    /// and adopt it.
+    /// The window's frames of `new_mode` from here on, carrying no view: its
+    /// size too, asked for again where it is already theirs, unless they are
+    /// `interim` — of a size the desktop has since told it to leave, and shown
+    /// in it as it stands. The caller presents a picture of their size next.
+    pub fn reframe<T: WindowTransport>(
+        &mut self,
+        client: &mut WindowClient<T>,
+        new_mode: &DisplayMode,
+        interim: bool,
+    ) -> Fitted {
+        if client.region_in_flight(self.window) {
+            return Fitted::Deferred;
+        }
+        self.remap(client, new_mode, None, interim)
+    }
+
+    /// Post the resize onto a fresh region for `new_mode` carrying `view`,
+    /// or `interim` and carrying none, and adopt it.
     fn remap<T: WindowTransport>(
         &mut self,
         client: &mut WindowClient<T>,
         new_mode: &DisplayMode,
         view: Option<WindowView>,
+        interim: bool,
     ) -> Fitted {
         let Some(shape) = frame_shape(new_mode, view.as_ref()) else {
             return Fitted::Kept;
@@ -1429,7 +1446,11 @@ impl WindowPane {
             height_px: new_mode.height_px,
             ..shape
         };
-        match client.resize(self.window, grant, FRAME_COUNT, &rows, view.as_ref()) {
+        let posted = match &view {
+            None => client.reframe(self.window, (grant, FRAME_COUNT), &rows, interim),
+            view => client.resize(self.window, grant, FRAME_COUNT, &rows, view.as_ref()),
+        };
+        match posted {
             Ok(()) => {}
             // This process's own calls fill its place at the endpoint; the
             // size is delivered again once one of them is answered.
@@ -1466,7 +1487,7 @@ impl WindowPane {
         let Some(fresh) = Surface::new(new_mode.width_px, new_mode.height_px) else {
             return Fitted::Kept;
         };
-        let fitted = self.remap(client, new_mode, None);
+        let fitted = self.remap(client, new_mode, None, false);
         if fitted == Fitted::Adopted {
             *surface = fresh;
         }

@@ -82,6 +82,8 @@ pub(crate) const MOUSE_STEP: u8 = 0xC2;
 pub(crate) const SYSTEM_SPEED: u8 = 0xC3;
 /// The configured mode.
 pub(crate) const WIMP_MODE: u8 = 0xC4;
+/// The Window Manager's behaviour flags.
+pub const WIMP_FLAGS: u8 = 0xC5;
 
 /// `OS_Byte` 161: read a CMOS location.
 pub const READ_CMOS: u32 = 161;
@@ -89,11 +91,12 @@ pub const READ_CMOS: u32 = 161;
 pub const WRITE_CMOS: u32 = 162;
 
 /// The values a CMOS reset writes, by logical address, for the settings the
-/// kernel's own keywords and start-up read: genuine RISC OS 5's, but for the
-/// configured filing system, HostFS, the emulator's discs; the country; and
-/// the display's monitor type and sync. Every other location, the settings
-/// of modules the emulator does not provide among them, resets to zero.
-const DEFAULTS: [(u8, u8); 17] = [
+/// kernel's own keywords and start-up and the Window Manager read: genuine
+/// RISC OS 5's, but for the configured filing system, HostFS, the emulator's
+/// discs; the country; and the display's monitor type and sync. Every other
+/// location, the settings of modules the emulator does not provide among
+/// them, resets to zero.
+const DEFAULTS: [(u8, u8); 18] = [
     (KEY_DELAY, 32),
     (KEY_REPEAT, 8),
     (FILE_LANG, HOSTFS),
@@ -110,7 +113,8 @@ const DEFAULTS: [(u8, u8); 17] = [
     (MOUSE_STEP, 2),
     (SYSTEM_SPEED, (1 << 2) | (1 << 4) | (1 << 6)),
     (PRINT_SOUND, 0b1010_0100),
-    (VDU, 0x7C), // monitor type and sync automatic: the display is a window
+    (VDU, 0x7C),              // monitor type and sync automatic: the display is a window
+    (WIMP_FLAGS, 0b110_1111), // drags instant, windows free of the screen's edges
 ];
 
 /// A setting spread over bit fields of CMOS: the value that means it is

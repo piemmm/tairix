@@ -9,7 +9,10 @@
 //! * any assembler statement drawn from the mnemonics, their suffixes and
 //!   every kind of operand, or of any printable bytes, assembled under any
 //!   `OPT` raises an error or moves `P%` and `O%` on by no more than a string
-//!   and an alignment, so it lays nothing down outside its block.
+//!   and an alignment, so it lays nothing down outside its block;
+//! * an expression worked out in place comes to the value, or the error, the
+//!   machine comes to with everything it is working on on the BASIC stack,
+//!   where a function called at its end has the machine work it out.
 //!
 //! Inputs are drawn from a per-run-seeded `Prng`; the smoke sweep runs on a
 //! plain `cargo test` and `cargo xtask fuzz --soak` extends it to a
@@ -141,10 +144,17 @@ const KEYWORDS: &[&str] = &[
     "@%=",
     "P%",
     "HIMEM",
+    "HIMEM=",
     "LOMEM",
+    "LOMEM=",
+    "END=",
     "PAGE",
     "TOP",
     "LIST",
+    "LOCAL E$()",
+    "DIM E$(2)",
+    "OVERLAY E$()",
+    "LIBRARY",
     "TRACE ON",
     "TRACE OFF",
     "TRACE PROC",
@@ -495,6 +505,7 @@ const WAITING: &[&str] = &[
     "Z$=STRING$(@,\"x\")",
     "VDU @",
     "B%()=@",
+    "END=@",
 ];
 
 /// A program of [`statement`]s among others that overwrite a word of BASIC's
@@ -558,6 +569,314 @@ fn check_assembly(rng: &mut Prng) -> u64 {
         }
     }
     checked
+}
+
+/// Numbers an expression ends in: literals of every spelling, at the edges of
+/// both dialects' types, variables and constants, one that was never made.
+const NUMBERS: &[&str] = &[
+    "0",
+    "1",
+    "7",
+    "255",
+    "32768",
+    "2147483647",
+    "213909504",
+    "99999999999",
+    "1.5",
+    ".1",
+    "3.25E3",
+    "1E9",
+    "1E-5",
+    "&FF",
+    "&80000000",
+    "&FFFFFFFF",
+    "%1011",
+    "A%",
+    "B%",
+    "Z%",
+    "@%",
+    "C",
+    "D",
+    "E",
+    "unmade",
+    "unmade%",
+    "PI",
+    "TRUE",
+    "FALSE",
+    "M%?3",
+    "M%!4",
+    "POS",
+    "RND(6)",
+    "RND(1)",
+];
+/// Strings an expression ends in.
+const STRINGS: &[&str] = &["\"\"", "\"abc\"", "\"-12.5E1x\"", "A$", "B$", "$(M%+8)"];
+/// What an operand follows.
+const PREFIXES: &[&str] = &[
+    "-", "+", "NOT ", "ABS", "SGN", "INT", "SQR", "SIN", "COS", "TAN", "ATN", "ASN", "ACS", "LN",
+    "LOG", "EXP", "DEG", "RAD",
+];
+const OPERATORS: &[&str] = &[
+    "+", "-", "*", "/", " DIV ", " MOD ", "^", " AND ", " OR ", " EOR ", "=", "<>", "<", ">", "<=",
+    ">=", "<<", ">>", ">>>",
+];
+const COMPARISONS: &[&str] = &["=", "<>", "<", ">", "<=", ">="];
+
+/// Calls of a function given the wrong number of arguments.
+const MISCOUNTED: &[&str] = &[
+    "INSTR(A$)",
+    "LEN(LEFT$(A$,1,1))",
+    "LEN(MID$(A$))",
+    "LEN(STRING$(2))",
+    "INSTR(A$,B$,1,1)",
+];
+
+/// Expressions of shapes a random one seldom takes: comparisons of strings
+/// among others of numbers, looser and tighter operators about them, and one
+/// more comparison than an expression has.
+const SHAPES: &[&str] = &[
+    "A$=\"hello\" AND A%=7",
+    "A%=7 AND A$=\"hello\"",
+    "A$=\"hello\" AND A$<B$ OR A%>B%",
+    "A$<B$ EOR 5>3 AND A$>B$",
+    "NOT A%=7 OR A$=\"hello\"",
+    "1+(A$=\"hello\")*2^3-1",
+    "A$=\"hello\"=TRUE",
+    "1=1=1",
+    "A$=\"hello\"+1",
+    "1+A$=\"hello\"",
+    "2*3+4*5-6 DIV 4 MOD 3^2",
+    "-2^2+-A%*-1",
+    "1<<2+1>>1",
+];
+
+/// Whether the first operand of `expression` is certainly a string, none
+/// where a bracket hides what it is.
+fn leads_with_text(expression: &str) -> Option<bool> {
+    const TEXTS: &[&str] = &[
+        "\"", "A$", "B$", "c$(", "$(", "CHR$", "STR$", "LEFT$", "RIGHT$", "MID$", "STRING$",
+    ];
+    (!expression.starts_with('(')).then(|| TEXTS.iter().any(|text| expression.starts_with(text)))
+}
+
+/// A numeric expression nested at most `depth` deeper, now and then of a
+/// string where a number belongs.
+fn numeric(rng: &mut Prng, depth: usize) -> String {
+    if depth == 0 {
+        return String::from(*rng.pick(NUMBERS));
+    }
+    let depth = depth - 1;
+    // A subscript, mostly within what it picks from.
+    let index = |rng: &mut Prng, most: usize| match rng.below(12) {
+        0 => numeric(rng, depth),
+        _ => rng.below(most + 1).to_string(),
+    };
+    // An offset always within the block, beside which two programs differ.
+    let offset = |rng: &mut Prng| match rng.below(4) {
+        0 => format!("(({}) AND 47)", numeric(rng, depth)),
+        _ => rng.below(48).to_string(),
+    };
+    match rng.below(22) {
+        0..=5 => {
+            let (left, op) = (numeric(rng, depth), *rng.pick(OPERATORS));
+            format!("{left}{op}{}", numeric(rng, depth))
+        }
+        6 | 7 => format!("({})", numeric(rng, depth)),
+        8..=10 => format!("{}{}", rng.pick(PREFIXES), numeric(rng, depth.min(1))),
+        11 => format!("a%({})", index(rng, 5)),
+        12 => format!("b({})", index(rng, 5)),
+        13 => format!("c({},{})", index(rng, 3), index(rng, 4)),
+        14 => format!("{}(M%+{})", rng.pick(&["?", "!", "|"]), offset(rng)),
+        15 => format!("M%{}{}", rng.pick(&["?", "!"]), offset(rng)),
+        16 => format!("{}({})", rng.pick(&["LEN", "ASC", "VAL"]), text(rng, depth)),
+        17 => format!("INSTR({},{})", text(rng, depth), text(rng, depth)),
+        18 => format!(
+            "INSTR({},{},{})",
+            text(rng, depth),
+            text(rng, depth),
+            index(rng, 4)
+        ),
+        19 => format!(
+            "{}{}{}",
+            text(rng, depth),
+            rng.pick(COMPARISONS),
+            text(rng, depth)
+        ),
+        20 if rng.below(6) == 0 => text(rng, depth),
+        21 if rng.below(8) == 0 => String::from(*rng.pick(MISCOUNTED)),
+        _ => String::from(*rng.pick(NUMBERS)),
+    }
+}
+
+/// A string expression, as [`numeric`] makes a number's.
+fn text(rng: &mut Prng, depth: usize) -> String {
+    if depth == 0 {
+        return String::from(*rng.pick(STRINGS));
+    }
+    let depth = depth - 1;
+    match rng.below(14) {
+        0..=2 => format!("{}+{}", text(rng, depth), text(rng, depth)),
+        3 => format!("CHR$({})", numeric(rng, depth)),
+        4 => format!("STR$({})", numeric(rng, depth)),
+        5 => format!("STR$~({})", numeric(rng, depth)),
+        6 => format!("LEFT$({},{})", text(rng, depth), numeric(rng, depth)),
+        7 => format!("RIGHT$({},{})", text(rng, depth), numeric(rng, depth)),
+        8 => format!("{}({})", rng.pick(&["LEFT$", "RIGHT$"]), text(rng, depth)),
+        9 => format!("MID$({},{})", text(rng, depth), numeric(rng, depth)),
+        10 => format!(
+            "MID$({},{},{})",
+            text(rng, depth),
+            numeric(rng, depth),
+            numeric(rng, depth)
+        ),
+        11 => format!("STRING$({},{})", rng.below(9), text(rng, depth)),
+        12 => format!("c$({})", rng.below(7)),
+        _ => String::from(*rng.pick(STRINGS)),
+    }
+}
+
+/// An expression, whether it is a string's, and the calls that have the
+/// machine work it out: before it and after.
+struct Compared {
+    string: bool,
+    expression: String,
+    before: &'static str,
+    after: &'static str,
+}
+
+impl Compared {
+    /// `expression`, a number, with the call before it.
+    fn bare(expression: &str) -> Self {
+        let text = leads_with_text(expression) == Some(true);
+        Self {
+            string: false,
+            expression: expression.to_string(),
+            before: if text { "FNe+" } else { "FNz+" },
+            after: "",
+        }
+    }
+
+    /// An expression of `rng`'s: on its own where what it begins with says
+    /// which function may go before it, else bracketed with one after it.
+    fn of(rng: &mut Prng) -> Self {
+        let string = rng.below(3) == 0;
+        let depth = 1 + rng.at_most(3);
+        let made = if string {
+            text(rng, depth)
+        } else {
+            numeric(rng, depth)
+        };
+        // Now and then deeper than any is worked out in place.
+        let brackets = if rng.below(12) == 0 { 14 } else { 0 };
+        let (expression, before, after) = match leads_with_text(&made) {
+            Some(text) if brackets == 0 && rng.below(2) == 0 => {
+                (made, if text { "FNe+" } else { "FNz+" }, "")
+            }
+            _ => {
+                let (open, close) = ("(".repeat(brackets), ")".repeat(brackets));
+                let after = if string { "+FNe" } else { "*FNo" };
+                (format!("({open}{made}{close})"), "", after)
+            }
+        };
+        Self {
+            string,
+            expression,
+            before,
+            after,
+        }
+    }
+
+    /// It as a program spells it, `called` to have the machine work it out.
+    fn spelt(&self, called: bool) -> String {
+        if called {
+            format!("{}{}{}", self.before, self.expression, self.after)
+        } else {
+            self.expression.clone()
+        }
+    }
+}
+
+/// A program printing what each of `expressions` comes to and a real's own
+/// bytes, or its error's number: worked out in place where it can be, or,
+/// `called`, by the machine.
+fn worked(expressions: &[Compared], called: bool) -> String {
+    let mut program = String::from(
+        "10 DIM M% 63,V% 15,a%(5),b(5),c(3,4),c$(5):FOR I%=0 TO 60 STEP 4:M%!I%=I%*&1234567:NEXT\n\
+         20 $(M%+8)=\"text in memory\":A%=7:B%=-12345:Z%=&7FFFFFF0:C=2.5:D=-1E7:E=1E-3\n\
+         30 A$=\"hello\":B$=\"wide\"+CHR$200:FOR I%=0 TO 5:a%(I%)=I%*I%-3:b(I%)=I%/3:c$(I%)=STR$I%:NEXT\n\
+         40 FOR I%=0 TO 3:FOR J%=0 TO 4:c(I%,J%)=I%-J%/7:NEXT:NEXT:I%=RND(-7)\n",
+    );
+    for (n, compared) in expressions.iter().enumerate() {
+        let line = 100 + 10 * n;
+        let next = line + 9;
+        let spelt = compared.spelt(called);
+        let _ = writeln!(program, "{line} ON ERROR PRINT;\"E\";ERR:GOTO {next}");
+        let _ = if compared.string {
+            writeln!(program, "{} S$={spelt}:PRINT S$;LEN(S$);{spelt}", line + 1)
+        } else {
+            writeln!(
+                program,
+                "{} !V%=0:V%!4=0:|V%={spelt}:PRINT;~!V%;\" \";~V%!4;\" \";{spelt}",
+                line + 1
+            )
+        };
+        let _ = writeln!(program, "{next} REM");
+    }
+    program.push_str("9000 END\n9010 DEF FNo=1\n9020 DEF FNz=0\n9030 DEF FNe=\"\"\n");
+    program
+}
+
+/// What `line` prints of a nought whatever its sign, which adding one to it
+/// loses in BASIC VI.
+fn unsigned(line: &str) -> String {
+    match line.strip_prefix("80000000 0 ") {
+        Some(printed) => format!("0 0 {}", printed.trim_start_matches('-')),
+        None => line.to_string(),
+    }
+}
+
+/// `expressions` worked out in place and by the machine held to one answer.
+fn check_expressions(expressions: &[Compared]) {
+    for basic in DIALECTS {
+        let [in_place, by_machine]: [Vec<String>; 2] = [false, true].map(|called| {
+            let run = run_within(basic, worked(expressions, called), b"", BUDGET);
+            run.text().lines().map(unsigned).collect()
+        });
+        for (compared, (quick, slow)) in expressions.iter().zip(in_place.iter().zip(&by_machine)) {
+            assert_eq!(quick, slow, "{basic}, {}", compared.expression);
+        }
+        assert_eq!(in_place, by_machine, "{basic}");
+    }
+}
+
+#[test]
+fn an_expression_worked_out_in_place_is_what_the_machine_works_out() {
+    /// Room in a line for an expression twice over and what is around it.
+    const LONGEST: usize = 90;
+    let shapes: Vec<Compared> = SHAPES.iter().map(|shape| Compared::bare(shape)).collect();
+    check_expressions(&shapes);
+    let deadline = tairix_fuzzseed::budget_deadline(tairix_fuzzseed::FUZZ_BUDGET_ENV);
+    let mut rng = Prng::new(tairix_fuzzseed::start(
+        "an_expression_worked_out_in_place_is_what_the_machine_works_out",
+        tairix_fuzzseed::FUZZ_SEED_ENV,
+    ));
+    let mut iteration: u64 = 0;
+    let mut checked = 0;
+    loop {
+        let expressions: Vec<Compared> = (0..12)
+            .map(|_| Compared::of(&mut rng))
+            .filter(|compared| compared.expression.len() <= LONGEST)
+            .collect();
+        check_expressions(&expressions);
+        checked += expressions.len();
+        iteration += 1;
+        match deadline {
+            None if iteration >= SMOKE_ITERATIONS => break,
+            Some(_) if !tairix_fuzzseed::within_budget(deadline) => break,
+            _ => {}
+        }
+    }
+    assert!(checked as u64 >= 4 * iteration, "{checked} in {iteration}");
 }
 
 #[test]

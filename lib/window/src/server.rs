@@ -325,6 +325,8 @@ pub const CLIENT_WINDOWS_MAX: usize = 1024;
 /// [`WindowHost::foreign_desktop_admitted`] is asked it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HostedAsk {
+    /// A window opened at a place of its asking on the work area.
+    Placement,
     /// A window attached to one of its own.
     AttachedWindow,
     /// A slot on the icon bar for an application it hosts.
@@ -624,9 +626,23 @@ pub trait WindowHost {
         Err(Errno::NotSupported)
     }
 
-    /// A validated `MoveWindow` asks for top-level window `window_id` to be
-    /// moved `dx` across and `dy` down, kept on the work area. Nothing of
-    /// where it went is told its owner.
+    /// A validated `PlaceWindow` asks for top-level window `window_id`, not
+    /// yet shown, to be opened with its client's top left corner `x` across
+    /// and `y` down the work area, kept reachable there; how far from there
+    /// it was put is told its owner as any move is.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Errno`] the host refuses the place with.
+    fn window_place_requested(&mut self, window_id: u64, x: i32, y: i32) -> Result<(), Errno> {
+        let _ = (window_id, x, y);
+        Err(Errno::NotSupported)
+    }
+
+    /// A validated `MoveWindow` asks for top-level window `window_id`, which
+    /// its owner placed, to be moved `dx` across and `dy` down, kept
+    /// reachable; what of that it did not go is told its owner as any move
+    /// is.
     ///
     /// # Errors
     ///
@@ -2477,6 +2493,8 @@ struct WindowRecord<R> {
     owner: ProcId,
     event_endpoint: u64,
     surface: DisplayMode,
+    /// Its owner placed it on the work area, so may move it.
+    placed: bool,
     /// The picture each frame carries after the window's own rows.
     view: Option<WindowView>,
     frame_count: u32,
@@ -2582,6 +2600,7 @@ impl<R> WindowRecord<R> {
             frame_len: opened.frame_len,
             region: Some(Arc::new(region)),
             replaced: None,
+            placed: false,
             pending: Pending::new(),
             shown: None,
             pick_pending: None,
@@ -3123,18 +3142,13 @@ impl<M: ShmMapper> WindowServer<M> {
         reply: &mut [u8; WINDOW_REPLY_MAX],
     ) -> Option<usize> {
         let len = match *decoded {
-            WindowRequest::CreateAttached { .. } | WindowRequest::SetHostedSlot(_) => {
+            WindowRequest::CreateAttached { .. }
+            | WindowRequest::SetHostedSlot(_)
+            | WindowRequest::PlaceWindow { .. } => {
                 // An attestation that fails names no application, so the host
                 // refuses and records it as it does any caller it cannot admit.
                 let app = identity.caller_app(ticket).ok().flatten();
-                let asked = if matches!(*decoded, WindowRequest::SetHostedSlot(_)) {
-                    HostedAsk::Slot
-                } else {
-                    HostedAsk::AttachedWindow
-                };
-                let served = host
-                    .foreign_desktop_admitted(caller, app.as_ref(), asked)
-                    .and_then(|()| self.serve_hosting(host, caller, decoded));
+                let served = self.serve_hosting(host, (caller, app.as_ref()), decoded);
                 write_status_reply(served, reply)
             }
             WindowRequest::QueryNotifySources => {
@@ -3843,6 +3857,7 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::CreateDialog { .. }
             | WindowRequest::CreateAttached { .. }
             | WindowRequest::SetHostedSlot(_)
+            | WindowRequest::PlaceWindow { .. }
             | WindowRequest::OpenLayer { .. }
             | WindowRequest::OpenMenu { .. }
             | WindowRequest::RestateMenu { .. }
@@ -4298,8 +4313,9 @@ impl<M: ShmMapper> WindowServer<M> {
         Ok(())
     }
 
-    /// Ask the host to move `caller`'s own top-level window `window_id`: a
-    /// transient moves with its parent and a layer surface is placed.
+    /// Ask the host to move `caller`'s own top-level window `window_id`, which
+    /// it was admitted to place: a transient moves with its parent and a layer
+    /// surface is placed.
     fn move_window(
         &mut self,
         host: &mut dyn WindowHost,
@@ -4308,7 +4324,9 @@ impl<M: ShmMapper> WindowServer<M> {
         dx: i32,
         dy: i32,
     ) -> Result<(), Errno> {
-        top_level(&self.windows, caller, window_id)?;
+        if !top_level(&self.windows, caller, window_id)?.placed {
+            return Err(Errno::PermissionDenied);
+        }
         host.window_move_requested(window_id, dx, dy)
     }
 
@@ -5400,16 +5418,31 @@ impl<M: ShmMapper> WindowServer<M> {
     }
 
     /// Serve `decoded`, a request only an application hosting a foreign
-    /// desktop makes, from `caller`, which the host has admitted as one.
+    /// desktop makes, from `caller`, attested as `app`, where the host admits
+    /// it as one.
     fn serve_hosting(
         &mut self,
         host: &mut dyn WindowHost,
-        caller: ProcId,
+        (caller, app): (ProcId, Option<&AppIdentity>),
         decoded: &WindowRequest,
     ) -> Result<(), Errno> {
+        let asked = match *decoded {
+            WindowRequest::SetHostedSlot(_) => HostedAsk::Slot,
+            WindowRequest::PlaceWindow { .. } => HostedAsk::Placement,
+            _ => HostedAsk::AttachedWindow,
+        };
+        host.foreign_desktop_admitted(caller, app, asked)?;
         match *decoded {
             WindowRequest::CreateAttached { .. } => self.create_attached(host, caller, decoded),
             WindowRequest::SetHostedSlot(ref slot) => self.set_hosted_slot(host, caller, slot),
+            WindowRequest::PlaceWindow { window_id, x, y } => {
+                top_level(&self.windows, caller, window_id)?;
+                host.window_place_requested(window_id, x, y)?;
+                if let Some(record) = self.windows.get_mut(&window_id) {
+                    record.placed = true;
+                }
+                Ok(())
+            }
             _ => Err(Errno::NotSupported),
         }
     }

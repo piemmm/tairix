@@ -18084,7 +18084,7 @@ mod program {
         menu: &mut MenuChain,
     ) {
         windows.time_unseen(tairix_rt::clock_get());
-        windows.owe_moves(compositor);
+        windows.owe_moves(compositor, shell.router().wm().grabbed());
         windows.owe_rebanded(compositor);
         windows.owe_restacks(compositor);
         windows.deliver_owed(|windows, event| {

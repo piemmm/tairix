@@ -90,13 +90,18 @@ pub fn call(session: &mut Session, swi: u32, r: &[u32]) -> Regs {
     regs
 }
 
-/// `code` run from [`CODE`] in user mode on the 26-bit profile, R0 onwards
+/// `code` run from [`CODE`] in 26-bit user mode, R0 onwards
 /// `registers` and R12 [`RESULTS`]: how its run ended.
 pub fn run(session: &mut Session, code: &[u32], registers: &[u32]) -> Outcome {
+    run_in(session, Bits::Bit26, code, registers)
+}
+
+/// As [`run`], in a processor mode of `bits`.
+pub fn run_in(session: &mut Session, bits: Bits, code: &[u32], registers: &[u32]) -> Outcome {
     {
         let mut os = session.kernel.os();
         os.write_words(CODE, code).expect("loaded");
-        let entered = os.enter_application(Bits::Bit26, CODE, |r| {
+        let entered = os.enter_application(bits, CODE, |r| {
             r[..registers.len()].copy_from_slice(registers);
             r[12] = RESULTS;
         });

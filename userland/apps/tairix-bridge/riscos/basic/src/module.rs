@@ -11,7 +11,9 @@ use tairix_riscos_kernel::memory::MemoryError;
 use tairix_riscos_kernel::module::{instruction, routine_branch as branch, Builtin, Code, Command};
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::{os as swi, X};
+use tairix_riscos_kernel::Lent;
 
+use crate::machine::references::References;
 use crate::machine::{self, flag, Leave, Machine, Mode};
 use crate::value::Dialect;
 use crate::workspace::{self as ws, reg};
@@ -180,9 +182,12 @@ fn emit(first: i32, floating: bool) -> Result<Vec<u32>, MemoryError> {
 /// Where the token table lies after the SWI stub.
 const TOKEN_TABLE: u32 = SWI_STUB + 8;
 
-/// The token table's address in the module of `dialect`, while it is active.
-pub(crate) fn token_table_address(os: &Os<'_>, dialect: Dialect) -> Option<u32> {
-    Some(os.guest_code_of(module_of(dialect))? + TOKEN_TABLE)
+/// The token table's address in a module that is active: each has the same.
+pub(crate) fn token_table_address(os: &Os<'_>) -> Option<u32> {
+    let code = os
+        .guest_code_of(&BASIC)
+        .or_else(|| os.guest_code_of(&BASIC64))?;
+    Some(code + TOKEN_TABLE)
 }
 
 fn emit_v(first: i32) -> Result<Vec<u32>, MemoryError> {
@@ -304,19 +309,29 @@ pub(crate) fn slice(
     os: &mut Os<'_>,
     first: impl FnOnce(&mut Machine<'_, '_>) -> machine::Step<machine::next::Next>,
 ) -> Result<(), Fail> {
-    let leave = {
-        let mut m = match Machine::load(os) {
-            Ok(m) => m,
-            Err(trap) => return Err(crate::start::fatal(os, trap)),
-        };
-        let leave = m.resume_with(first);
-        if let Err(trap) = m.save() {
-            return Err(crate::start::fatal(m.os, trap));
-        }
-        leave
+    let mut lent = machine::references::lend(os);
+    let leave = slice_with(os, lent.as_mut().map(Lent::value), first);
+    if let Some(lent) = lent {
+        os.take_back(lent);
+    }
+    depart(os, leave?)
+}
+
+/// [`slice()`]'s machine loaded with `references`, run and saved.
+fn slice_with(
+    os: &mut Os<'_>,
+    references: Option<&mut References>,
+    first: impl FnOnce(&mut Machine<'_, '_>) -> machine::Step<machine::next::Next>,
+) -> Result<Leave, Fail> {
+    let mut m = match Machine::load(os, references) {
+        Ok(m) => m,
+        Err(trap) => return Err(crate::start::fatal(os, trap)),
     };
-    let leave = leave.map_err(Fail::Unwind)?;
-    depart(os, leave)
+    let leave = m.resume_with(first);
+    if let Err(trap) = m.save() {
+        return Err(crate::start::fatal(m.os, trap));
+    }
+    leave.map_err(Fail::Unwind)
 }
 
 /// Control on to where the machine leaves for.

@@ -2899,6 +2899,15 @@ fn title_bar_grip(comp: &Compositor, window: WindowId) -> Point {
         .expect("a decorated window has a title bar")
 }
 
+/// Whether the user can reach `window`'s title bar to drag it by.
+fn in_reach(comp: &Compositor, window: WindowId) -> bool {
+    let bounds = comp.window(window).expect("live").bounds();
+    let shown = bounds.intersection(&comp.screen_rect());
+    (shown.top()..shown.bottom())
+        .flat_map(|y| (shown.left()..shown.right()).map(move |x| Point::new(x, y)))
+        .any(|at| comp.frame_hit(window, at) == Some(tairix_controls::FurniturePart::TitleBar))
+}
+
 /// What the second of two clicks on a title bar comes to when its device
 /// reported it `gap_ns` after the first, both drained by one wake a second
 /// after that.
@@ -18055,13 +18064,24 @@ fn owed_moves(windows: &mut SessionWindows) -> Vec<WindowEvent> {
         .collect()
 }
 
+/// Window 1 told it was moved, `held` where the user has hold of it yet.
+const fn moved_by(dx: i32, dy: i32, held: bool) -> WindowEvent {
+    WindowEvent::Moved {
+        window_id: 1,
+        dx,
+        dy,
+        held,
+    }
+}
+
 #[test]
-fn a_window_moved_by_the_desktop_is_told_the_distance_and_never_its_owner_s_own_move() {
+fn a_window_moved_by_the_desktop_is_told_the_distance_and_of_its_owner_s_own_move_what_it_fell_short(
+) {
     let mut shell = shell();
     let mut comp = compositor();
     let mut windows = SessionWindows::new();
     let (parent, _) = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (0, 0), (8, 8));
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     assert_eq!(owed_moves(&mut windows), [], "where it opened is not told");
     let client = |comp: &Compositor| comp.window_client_rect(parent).expect("shown").origin;
     let start = client(&comp);
@@ -18077,38 +18097,220 @@ fn a_window_moved_by_the_desktop_is_told_the_distance_and_never_its_owner_s_own_
         Point::new(start.x + 40, start.y + 30),
         "its owner's move made"
     );
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     assert_eq!(owed_moves(&mut windows), [], "and not told it");
     let bounds = comp.window(parent).expect("shown").bounds();
     assert!(comp.move_window(
         parent,
         Point::new(bounds.origin.x - 25, bounds.origin.y + 10)
     ));
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     assert_eq!(
         owed_moves(&mut windows),
-        [WindowEvent::Moved {
-            window_id: 1,
-            dx: -25,
-            dy: 10,
-        }],
+        [moved_by(-25, 10, false)],
         "the desktop's move told as its distance"
     );
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     assert_eq!(owed_moves(&mut windows), [], "once");
+    let before = client(&comp);
     assert_eq!(
         move_by(&mut shell, &mut comp, &mut windows, -100_000, -100_000),
         Ok(())
     );
-    let work_area = shell.work_area(&comp);
-    let bounds = comp.window(parent).expect("shown").bounds();
-    assert_eq!(bounds.origin, work_area.origin, "kept on the work area");
-    windows.owe_moves(&mut comp);
+    let stands = client(&comp);
+    assert!(in_reach(&comp, parent), "kept where the user can drag it");
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     assert_eq!(
         owed_moves(&mut windows),
-        [],
-        "how far it went told nothing either"
+        [moved_by(
+            stands.x - (before.x - 100_000),
+            stands.y - (before.y - 100_000),
+            false
+        )],
+        "how far short of where its owner had it, so its owner knows where it is"
     );
+}
+
+/// The user's hold of a window, by its title bar, over its owner's own moves:
+/// they are refused while it lasts, the user's say it lasts, and its end is
+/// told once whether or not the user moved the window at all.
+#[test]
+fn a_window_the_user_has_hold_of_refuses_its_owner_s_move_and_tells_it_when_they_let_go() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let (parent, _) = open_parent_and_popup(&mut shell, &mut comp, &mut windows, (0, 0), (8, 8));
+    windows.owe_moves(&mut comp, None);
+    let _ = owed_moves(&mut windows);
+    let grip = title_bar_grip(&comp, parent);
+    let own_move = |shell: &mut DesktopShell, comp: &mut Compositor, windows: &mut _| {
+        with_window_host(shell, comp, windows, |host| {
+            host.window_move_requested(1, 5, 5)
+        })
+    };
+    let owed = |shell: &DesktopShell, comp: &mut Compositor, windows: &mut SessionWindows| {
+        windows.owe_moves(comp, shell.router().wm().grabbed());
+        owed_moves(windows)
+    };
+    let _ = shell.handle(moved(grip.x, grip.y), &mut comp, 0);
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 0);
+    assert_eq!(shell.router().wm().grabbed(), Some(parent));
+    assert_eq!(
+        own_move(&mut shell, &mut comp, &mut windows),
+        Err(Errno::SeatBusy)
+    );
+    assert_eq!(owed(&shell, &mut comp, &mut windows), [], "held yet");
+    let _ = shell.handle(PRIMARY_RELEASE, &mut comp, 0);
+    assert_eq!(
+        owed(&shell, &mut comp, &mut windows),
+        [moved_by(0, 0, false)],
+        "let go unmoved, which its owner was waiting for"
+    );
+    assert_eq!(owed(&shell, &mut comp, &mut windows), [], "told once");
+
+    // Each press late enough to be no double click with the last.
+    let later = 10 * NANOS_PER_SEC_U64;
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, later);
+    let _ = shell.handle(moved(grip.x + 30, grip.y + 8), &mut comp, later);
+    let [WindowEvent::Moved {
+        dx: 30,
+        dy: 8,
+        held: true,
+        ..
+    }] = owed(&shell, &mut comp, &mut windows)[..]
+    else {
+        panic!("a drag is told as it goes, as one still held");
+    };
+    let _ = shell.handle(PRIMARY_RELEASE, &mut comp, 0);
+    assert_eq!(
+        owed(&shell, &mut comp, &mut windows),
+        [moved_by(0, 0, false)],
+        "and its end"
+    );
+    assert_eq!(own_move(&mut shell, &mut comp, &mut windows), Ok(()));
+    assert_eq!(
+        owed(&shell, &mut comp, &mut windows),
+        [],
+        "an owner's own move is no user's"
+    );
+    let _ = shell.handle(PRIMARY_PRESS, &mut comp, 2 * later);
+    assert_eq!(
+        own_move(&mut shell, &mut comp, &mut windows),
+        Err(Errno::SeatBusy)
+    );
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.window_closed(1);
+    });
+    assert_eq!(
+        owed(&shell, &mut comp, &mut windows),
+        [],
+        "one gone is owed nothing"
+    );
+}
+
+/// A window of a hosted desktop opens where its program put it on the work
+/// area, or as near as the user could have dragged it, and only before it is
+/// seen.
+#[test]
+fn a_window_is_placed_on_the_work_area_before_it_is_shown_and_told_what_it_fell_short() {
+    let mut shell = shell();
+    let mut comp = compositor();
+    let mut windows = SessionWindows::new();
+    let placed = |shell: &mut DesktopShell, comp: &mut Compositor, windows: &mut _, x, y| {
+        with_window_host(shell, comp, windows, |host| {
+            host.window_place_requested(1, x, y)
+        })
+    };
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        assert_eq!(
+            host.window_opened(
+                window_owner(1),
+                1,
+                &served_mode(320, 240),
+                "Edit",
+                resizable_sizing(),
+            ),
+            Ok(())
+        );
+    });
+    let wm = windows.wm_id(1).expect("live");
+    let work_area = shell.work_area(&comp).origin;
+    let client = |comp: &Compositor| comp.window_client_rect(wm).expect("live").origin;
+    assert_eq!(placed(&mut shell, &mut comp, &mut windows, 412, 96), Ok(()));
+    assert_eq!(
+        client(&comp),
+        Point::new(work_area.x + 412, work_area.y + 96)
+    );
+    windows.owe_moves(&mut comp, None);
+    assert_eq!(owed_moves(&mut windows), [], "where it asked");
+
+    assert_eq!(
+        placed(&mut shell, &mut comp, &mut windows, 412, 9_000),
+        Ok(())
+    );
+    assert!(in_reach(&comp, wm));
+    windows.owe_moves(&mut comp, None);
+    assert_eq!(
+        owed_moves(&mut windows),
+        [moved_by(0, client(&comp).y - work_area.y - 9_000, false)],
+        "how far short of there it was kept"
+    );
+
+    with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+        host.window_presented(
+            1,
+            &served_mode(320, 240),
+            &vec![0u8; 320 * 240 * 4],
+            &whole(&served_mode(320, 240)),
+        )
+    })
+    .expect("presented");
+    let stands = client(&comp);
+    assert_eq!(
+        placed(&mut shell, &mut comp, &mut windows, 0, 0),
+        Err(Errno::Busy),
+        "one the user may have seen is moved, never put"
+    );
+    assert_eq!(client(&comp), stands);
+    assert_eq!(
+        with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+            host.window_place_requested(9, 0, 0)
+        }),
+        Err(Errno::NotFound)
+    );
+}
+
+/// The work area starts past the bar, so a place on it does too.
+#[test]
+fn a_window_is_placed_from_the_work_area_s_own_corner() {
+    for edge in [Edge::Top, Edge::Left] {
+        let mut shell = shell_for(TaskbarConfig {
+            edge,
+            ..TaskbarConfig::bottom_bar(1920, 1080)
+        });
+        let mut comp = compositor();
+        let mut windows = SessionWindows::new();
+        with_window_host(&mut shell, &mut comp, &mut windows, |host| {
+            assert_eq!(
+                host.window_opened(
+                    window_owner(1),
+                    1,
+                    &served_mode(320, 240),
+                    "Edit",
+                    resizable_sizing(),
+                ),
+                Ok(())
+            );
+            assert_eq!(host.window_place_requested(1, 412, 96), Ok(()));
+        });
+        let corner = shell.work_area(&comp).origin;
+        assert_ne!(corner, Point::new(0, 0), "the bar is in the way");
+        let wm = windows.wm_id(1).expect("live");
+        assert_eq!(
+            comp.window_client_rect(wm).expect("live").origin,
+            Point::new(corner.x + 412, corner.y + 96)
+        );
+    }
 }
 
 /// Open and map top-level window `id` of `owner`'s.
@@ -18564,12 +18766,12 @@ fn a_layer_surface_s_own_placement_is_never_told_it_as_a_move_or_a_place() {
             Ok(())
         );
     });
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     let _ = owed_restacks(&mut windows, &comp);
     with_window_host(&mut shell, &mut comp, &mut windows, |host| {
         assert_eq!(host.layer_placed(2, 90, 70, LayerDepth::Below), Ok(()));
     });
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     let told = windows.take_owed_events();
     assert!(
         !told.iter().any(|event| event.window_id() == Some(2)),
@@ -18602,13 +18804,13 @@ fn a_second_layer_surface_leaves_the_first_placed_by_depth() {
             );
         }
     });
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     let _ = owed_restacks(&mut windows, &comp);
     let _ = windows.take_owed_events();
     with_window_host(&mut shell, &mut comp, &mut windows, |host| {
         assert_eq!(host.layer_placed(2, 90, 70, LayerDepth::Below), Ok(()));
     });
-    windows.owe_moves(&mut comp);
+    windows.owe_moves(&mut comp, shell.router().wm().grabbed());
     let told = windows.take_owed_events();
     assert!(
         !told

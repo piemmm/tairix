@@ -975,6 +975,47 @@ opt-level = 3
 [profile.dev.package.tairix-riscos-arm]
 opt-level = 3
 
+# The rest of the RISC OS bridge is what a guest runs through as much as the
+# processor is: BASIC interprets every statement of a program written in it,
+# the drivers and the Wimp draw every pixel, the sound system makes every
+# sample, and the front end copies what changed. At `opt-level = 1` a debug
+# image's programs would stutter for the profile, not for their work.
+[profile.dev.package.tairix-riscos-kernel]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-filing]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-basic]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-vdu]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-machine]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-draw]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-font]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-clib]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-sound]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-wimp]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-session]
+opt-level = 3
+
+[profile.dev.package.tairix-riscos-app]
+opt-level = 3
+
 # The emulated x87, FPA, VFP and Advanced SIMD compute every floating-point
 # result here, so at `opt-level = 1` a debug image's arithmetic would measure
 # the profile, not the operations.

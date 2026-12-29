@@ -10,7 +10,7 @@
 //! stays within the buffer, refused with an overflow. A title is looked up
 //! into all the room left, then partly overwritten by the header's words.
 
-use super::{Found, Parameters, BUFFER_OVERFLOW};
+use super::{Found, BUFFER_OVERFLOW, NO_PARAMETERS};
 use crate::os::{len32, Fail, Os, Regs};
 
 /// A menu's header: each field's offset, and its length.
@@ -86,8 +86,7 @@ impl Os<'_> {
     /// bytes with its terminator: its length.
     fn menu_text(&mut self, descriptor: u32, token: u32, out: u32, size: u32) -> Result<u32, Fail> {
         let found = self.look_up_token(descriptor, token)?;
-        let none: Parameters = [None, None, None, None];
-        self.expand_into(found, &none, out, size)
+        self.expand_into(found, NO_PARAMETERS, out, size)
     }
 }
 

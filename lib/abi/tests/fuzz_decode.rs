@@ -4036,6 +4036,11 @@ fn window_request_transient_seeds() -> std::vec::Vec<WindowRequest> {
 /// window's surface: its queries, the lock, and the choosers' previews.
 fn window_request_desktop_seeds() -> std::vec::Vec<WindowRequest> {
     std::vec![
+        WindowRequest::PlaceWindow {
+            window_id: 3,
+            x: 120,
+            y: -8,
+        },
         WindowRequest::MoveWindow {
             window_id: 3,
             dx: -12,
@@ -4851,6 +4856,7 @@ fn seeded_placement_events() -> [[u8; WindowEvent::WIRE_LEN]; 3] {
             window_id: 3,
             dx: 5,
             dy: -6,
+            held: true,
         }
         .to_le_bytes(),
         WindowEvent::Restacked {

@@ -30,6 +30,17 @@ enum Seek {
     Endcase,
 }
 
+impl Seek {
+    /// What a line that opens another of its structure ends with: a block
+    /// `IF`'s `THEN`, or a `CASE`'s `OF`.
+    const fn opener(self) -> u8 {
+        match self {
+            Self::ElseOrEndif | Self::Endif => token::THEN,
+            Self::When | Self::Endcase => token::OF,
+        }
+    }
+}
+
 impl Machine<'_, '_> {
     /// The line's end met: the next line begun, or the program's or the
     /// immediate line's end reached.
@@ -174,19 +185,30 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// `RETURN`: back to after the innermost `GOSUB`, loops begun since it
-    /// left.
-    pub(crate) fn return_statement(&mut self) -> Step<Next> {
+    /// The stack taken back to its innermost frame of `kind`, what is open
+    /// inside it ended as a routine's end would end it, as recorded: loops,
+    /// the arrays they dimensioned, and the error handling and `DATA` pointer
+    /// a `LOCAL` in them saved. `none` where a `GOSUB`, a routine or nothing
+    /// is met first.
+    fn back_to(&mut self, kind: Kind, none: Error) -> Step {
         loop {
-            let header = self.top_header()?.ok_or(Error::NotInSubroutine)?;
+            let header = self.top_header()?.ok_or(none)?;
             match header.kind {
-                Kind::Gosub => break,
+                found if found == kind => return Ok(()),
                 Kind::For | Kind::Repeat | Kind::While => {
                     self.drop_top()?;
                 }
-                _ => return Err(Error::NotInSubroutine.into()),
+                Kind::LocalError => self.restore_local_error()?,
+                Kind::LocalData => self.restore_local_data()?,
+                _ if self.release_local_array()? => {}
+                _ => return Err(none.into()),
             }
         }
+    }
+
+    /// `RETURN`: back to after the innermost `GOSUB`.
+    pub(crate) fn return_statement(&mut self) -> Step<Next> {
+        self.back_to(Kind::Gosub, Error::NotInSubroutine)?;
         let mut words = [0; 3];
         self.pop_record(Kind::Gosub, &mut words)?;
         self.ptr = words[0];
@@ -257,7 +279,7 @@ impl Machine<'_, '_> {
     /// rest of the current line opens among them, as `WHEN 1:CASE a OF` or
     /// `ELSE IF b THEN` does.
     fn seek(&mut self, seek: Seek) -> Step {
-        let mut depth = u32::from(self.line_opens(seek)?);
+        let mut depth = u32::from(self.rest_opens(seek)?);
         self.skip_line()?;
         loop {
             let line = self.ptr;
@@ -271,10 +293,15 @@ impl Machine<'_, '_> {
                 }
                 .into());
             }
+            let end = line + u32::from(self.byte_at(line + 3)?);
+            if end < line + 4 {
+                return Err(Error::BadProgram.into());
+            }
             self.line = line;
             self.ptr = line + 4;
             let first = self.skip_spaces()?;
-            let opens = self.line_opens(seek)?;
+            // Only a line whose last byte could open one is looked along.
+            let opens = self.byte_at(end - 1)? == seek.opener() && self.rest_opens(seek)?;
             match (seek, first) {
                 (Seek::ElseOrEndif, token::ELSE_BLOCK) if depth == 0 => {
                     self.ptr += 1;
@@ -296,19 +323,16 @@ impl Machine<'_, '_> {
             if opens {
                 depth += 1;
             }
-            self.skip_line()?;
+            self.ptr = end;
             self.os.yield_point()?;
         }
     }
 
     /// Whether the line from the pointer on opens a structure of `seek`'s
-    /// kind that its own end closes: a block `IF`'s `THEN` or a `CASE`'s `OF`
-    /// is the line's last byte.
-    fn line_opens(&mut self, seek: Seek) -> Step<bool> {
-        let opener = match seek {
-            Seek::ElseOrEndif | Seek::Endif => token::THEN,
-            Seek::When | Seek::Endcase => token::OF,
-        };
+    /// kind that its own end closes: its last byte, neither quoted nor past a
+    /// `REM` or `DATA`, the kind's opener.
+    fn rest_opens(&mut self, seek: Seek) -> Step<bool> {
+        let opener = seek.opener();
         let start = self.ptr;
         let mut opens = false;
         loop {
@@ -433,29 +457,31 @@ impl Machine<'_, '_> {
         self.next_loop(Some(lvalue))
     }
 
+    /// The stack taken back to the innermost `FOR` of `lvalue`: only other
+    /// `FOR`s are ended on the way, as recorded.
+    fn back_to_loop_of(&mut self, lvalue: Lvalue) -> Step {
+        let mut unmatched = Error::NotInFor;
+        loop {
+            let header = self.top_header()?.ok_or(unmatched)?;
+            if header.kind == Kind::For {
+                if self.record_word(self.sp, 0)? == lvalue.address {
+                    return Ok(());
+                }
+                unmatched = Error::CannotMatchFor;
+                self.drop_top()?;
+            } else if !self.release_local_array()? {
+                return Err(unmatched.into());
+            }
+        }
+    }
+
     /// The innermost loop, or the innermost of `lvalue`'s, stepped: round
     /// again, or ended and what follows a comma stepped as `NEXT`'s own
     /// operands are, a comma with no variable the loop outside it.
     fn next_loop(&mut self, lvalue: Option<Lvalue>) -> Step<Next> {
-        let mut unmatched = Error::NotInFor;
-        loop {
-            self.release_local_arrays()?;
-            let header = self.top_header()?.ok_or(unmatched)?;
-            if header.kind != Kind::For {
-                return Err(match header.kind {
-                    Kind::Repeat | Kind::While | Kind::Gosub => Error::CannotMatchFor,
-                    _ => unmatched,
-                }
-                .into());
-            }
-            let variable = self.record_word(self.sp, 0)?;
-            match lvalue {
-                Some(lvalue) if lvalue.address != variable => {
-                    unmatched = Error::CannotMatchFor;
-                    self.drop_top()?;
-                }
-                _ => break,
-            }
+        match lvalue {
+            Some(lvalue) => self.back_to_loop_of(lvalue)?,
+            None => self.back_to(Kind::For, Error::NotInFor)?,
         }
         let mut words = [0; 8];
         let frame = self.sp;
@@ -514,11 +540,7 @@ impl Machine<'_, '_> {
     /// `UNTIL`'s condition: round again while it is false.
     pub(crate) fn until_condition(&mut self, value: &Value) -> Step<Next> {
         self.statement_done()?;
-        self.release_local_arrays()?;
-        let header = self.top_header()?.ok_or(Error::NotInRepeat)?;
-        if header.kind != Kind::Repeat {
-            return Err(Error::NotInRepeat.into());
-        }
+        self.back_to(Kind::Repeat, Error::NotInRepeat)?;
         if self.int_value(value)? == 0 {
             self.ptr = self.record_word(self.sp, 0)?;
             self.line = self.record_word(self.sp, 1)?;
@@ -584,11 +606,7 @@ impl Machine<'_, '_> {
     /// `ENDWHILE`: back to the `WHILE` to test again.
     pub(crate) fn endwhile_statement(&mut self) -> Step<Next> {
         self.statement_done()?;
-        self.release_local_arrays()?;
-        let header = self.top_header()?.ok_or(Error::NotInWhile)?;
-        if header.kind != Kind::While {
-            return Err(Error::NotInWhile.into());
-        }
+        self.back_to(Kind::While, Error::NotInWhile)?;
         let mut words = [0; 2];
         self.pop_record(Kind::While, &mut words)?;
         self.ptr = words[0];
@@ -753,15 +771,7 @@ impl Machine<'_, '_> {
     /// The procedure named at the pointer called, to return to `return_to`
     /// or where its arguments end.
     fn proc_call(&mut self, return_to: Option<u32>) -> Step<Next> {
-        let start = self.ptr;
-        while super::super::vars::in_name(self.peek()?) {
-            self.ptr += 1;
-        }
-        let length = self.ptr - start;
-        if length == 0 {
-            return Err(Error::BadCall.into());
-        }
-        self.begin_call(Routine::Proc, start, length, return_to)
+        self.begin_call(Routine::Proc, return_to)
     }
 
     /// A function's result after `=`: its routine returned from, the value

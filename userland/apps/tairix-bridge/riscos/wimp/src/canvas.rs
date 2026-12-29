@@ -6,7 +6,7 @@
 //! straight from its memory — is its window's; once the rectangle is drawn,
 //! it goes back into the surface, which is what the desktop shows.
 
-use tairix_riscos_kernel::desktop::Depth;
+use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
 use tairix_riscos_kernel::memory::SCREEN;
 use tairix_riscos_kernel::os::{len32, Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::READ_VDU_VARIABLES;
@@ -71,7 +71,7 @@ impl Screen {
 
     /// The whole of it, in OS units.
     fn bounds(self, eig: u32) -> Rect {
-        whole(self.width, self.height, eig)
+        spanning(self.width, self.height, eig)
     }
 
     /// Where the pixel at `column` and `row` lies: its byte, and how many
@@ -179,15 +179,19 @@ fn span(screen: Screen, surface: Surface, visible: Rect, rect: Rect, eig: u32) -
 
 /// A screen of `width` by `height` pixels, a pixel `1 << eig` OS units, in
 /// OS units.
-fn whole(width: u32, height: u32, eig: u32) -> Rect {
+fn spanning(width: u32, height: u32, eig: u32) -> Rect {
     let units = |pixels: u32| i32::try_from(pixels << eig).unwrap_or(i32::MAX);
     Rect::new(0, 0, units(width), units(height))
 }
 
+/// The whole of `desktop`, in OS units.
+pub(crate) fn whole(desktop: &DesktopScreen) -> Rect {
+    spanning(desktop.width, desktop.height, desktop.eig)
+}
+
 /// The virtual screen, in OS units: the desktop's work area.
 pub(crate) fn bounds(os: &Os<'_>) -> Rect {
-    let desktop = os.desktop_screen();
-    whole(desktop.width, desktop.height, desktop.eig)
+    whole(&os.desktop_screen())
 }
 
 /// A window's surface, and the visible area it shows.

@@ -702,6 +702,16 @@ impl InputRouter {
         }
     }
 
+    /// The window the user has hold of, moving or resizing it, or `None` when
+    /// they have none.
+    #[must_use]
+    pub const fn grabbed(&self) -> Option<WindowId> {
+        match self.moving() {
+            None => self.resizing(),
+            moving => moving,
+        }
+    }
+
     /// Give keyboard focus to `window`, validated against `compositor`.
     ///
     /// This is the programmatic counterpart of focusing by a pointer press:
@@ -1947,6 +1957,20 @@ fn local_drag_surface(window: WindowId, origin: Point, compositor: &Compositor) 
                 rect.height,
             )
         })
+}
+
+/// Where decorated `window` would stand with its top left corner asked for at
+/// `origin`: there, or as near as leaves enough of its title bar on screen to
+/// drag it by, as a window the user moves is held.
+#[must_use]
+pub fn reachable_origin(window: WindowId, origin: Point, compositor: &Compositor) -> Point {
+    let drag = compositor
+        .window(window)
+        .map(Window::origin)
+        .map_or(Rect::EMPTY, |stands| {
+            local_drag_surface(window, stands, compositor)
+        });
+    clamp_move_origin(origin, drag, compositor.screen_rect())
 }
 
 /// `origin` clamped so `drag` — the title bar's move surface in window-local

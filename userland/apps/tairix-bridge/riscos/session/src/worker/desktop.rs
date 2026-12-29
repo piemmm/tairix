@@ -7,9 +7,11 @@
 
 use alloc::vec::Vec;
 
-use tairix_collections::BitVec;
+use tairix_collections::{BitVec, OrderedMap};
 use tairix_riscos_kernel::context::ContextId;
-use tairix_riscos_kernel::desktop::{Caret, WimpDesktop};
+use tairix_riscos_kernel::desktop::wimp::handle::NONE;
+use tairix_riscos_kernel::desktop::wimp::window::{is_carried, PANE};
+use tairix_riscos_kernel::desktop::{Caret, WimpDesktop, WindowView};
 use tairix_riscos_kernel::os::{len32, Os};
 use tairix_sandbox::session::ShareWrite;
 use tairix_sandbox::WorkerPort;
@@ -63,17 +65,38 @@ impl Told {
     }
 }
 
+/// An open window, as the front end is to be told it.
+struct Open {
+    window: u32,
+    /// Its task's context.
+    context: Context,
+    told: Told,
+    /// Whether it shows.
+    shows: bool,
+}
+
+/// Whether window `view`, last told as `seen`, shows of itself: one its task
+/// puts wholly off the screen does not, as on RISC OS, but one the user took
+/// there does, the desktop keeping some of it in their reach.
+fn shows(view: &WindowView<'_>, seen: Option<&SeenWindow>) -> bool {
+    view.on_screen
+        || seen.is_some_and(|SeenWindow { told, .. }| {
+            let corner = |[x0, _, _, y1]: [i32; 4]| [x0, y1];
+            told.answered != view.answered || corner(told.visible) == corner(view.visible)
+        })
+}
+
 /// The windows `desktop` shows that the protocol carries, each with its
-/// task's context and as the front end is to be told it, front to back:
-/// none where one was missed for want of memory.
+/// task's context and as the front end is to be told it, front to back, those
+/// told before being `seen`: none where one was missed for want of memory.
 fn shown(
     os: &mut Os<'_>,
     desktop: WimpDesktop,
     context_of: &dyn Fn(ContextId) -> Option<Context>,
+    seen: &OrderedMap<u32, SeenWindow>,
 ) -> Option<Vec<(u32, Context, Told)>> {
-    let mut open: Vec<(u32, Context, Told)> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
     let mut whole = true;
-    let mut in_front = u32::MAX;
     (desktop.windows)(os, &mut |view| {
         let sized = view
             .pixels
@@ -98,7 +121,7 @@ fn shown(
             bordered: view.bordered,
             title,
             pixels: view.pixels,
-            in_front,
+            in_front: NONE,
             caret: view.caret,
             answered: view.answered,
             nested,
@@ -107,13 +130,43 @@ fn shown(
             return;
         }
         if open.try_reserve(1).is_ok() {
-            open.push((view.handle, context, told));
-            in_front = view.handle;
+            open.push(Open {
+                window: view.handle,
+                context,
+                told,
+                shows: shows(view, seen.get(&view.handle)),
+            });
         } else {
             whole = false;
         }
     });
-    whole.then_some(open)
+    let mut shown = Vec::new();
+    if !whole || shown.try_reserve_exact(open.len()).is_err() {
+        return None;
+    }
+    // A pane shows where the window behind it that carries it does.
+    let mut carrier = None;
+    for window in open.iter_mut().rev() {
+        let flags = window.told.furniture;
+        if is_carried(flags) {
+            window.shows = carrier.unwrap_or(window.shows);
+        } else if flags & PANE == 0 {
+            carrier = Some(window.shows);
+        }
+    }
+    let mut in_front = NONE;
+    for Open {
+        window,
+        context,
+        mut told,
+        ..
+    } in open.into_iter().filter(|open| open.shows)
+    {
+        told.in_front = in_front;
+        in_front = window;
+        shown.push((window, context, told));
+    }
+    Some(shown)
 }
 
 impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
@@ -173,8 +226,10 @@ impl<P: WorkerPort, S: ShareWrite> Display<P, S> {
         desktop: Option<WimpDesktop>,
         context_of: &dyn Fn(ContextId) -> Option<Context>,
     ) -> bool {
-        let Some(open) = desktop.map_or(Some(Vec::new()), |desktop| shown(os, desktop, context_of))
-        else {
+        let seen = &self.windows;
+        let Some(open) = desktop.map_or(Some(Vec::new()), |desktop| {
+            shown(os, desktop, context_of, seen)
+        }) else {
             return false;
         };
         let mut whole = true;

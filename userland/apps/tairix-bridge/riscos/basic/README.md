@@ -38,5 +38,6 @@ each laid down (`assembler.txt`, `assembled.txt`,
 `tests/riscos5_assembler.rs`), and what is typed at the prompt
 (`sessions.txt`, `typed.txt`, `tests/riscos5_sessions.rs`).
 `tests/hostile.rs` holds programs that overwrite BASIC's own workspace and
-stack. `tests/fuzz_numbers.rs` and `tests/fuzz_basic.rs` are its fuzz
+stack, and `tests/remembered.rs` those that change what BASIC keeps of their
+text. `tests/fuzz_numbers.rs` and `tests/fuzz_basic.rs` are its fuzz
 harnesses.

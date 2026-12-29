@@ -1,6 +1,5 @@
 //! The commands that change the program as a whole — `AUTO`, `RENUMBER`,
-//! `DELETE`, `LISTO` and `CRUNCH` — with `EDIT` and `HELP`; and the
-//! libraries — `LIBRARY`, `INSTALL`, `APPEND` and `OVERLAY` — with a
+//! `DELETE`, `LISTO`, `CRUNCH` and `APPEND` — with `EDIT` and `HELP`, and a
 //! program loaded from memory.
 
 use alloc::vec::Vec;
@@ -8,13 +7,13 @@ use alloc::vec::Vec;
 use tairix_openbasic::lineref;
 use tairix_openbasic::program::HEADER;
 
-use super::next::{Next, Payload};
+use super::next::Next;
 use super::statements::{setting, Then};
 use super::{len32, Machine, Mode, Step, MARGIN};
 use crate::messages::Error;
 use crate::token::{self, command};
 use crate::value::{Text, Value};
-use crate::workspace::{self as ws, reg};
+use crate::workspace::reg;
 
 /// A program's end.
 const END: u8 = tairix_openbasic::program::END;
@@ -237,7 +236,7 @@ impl Machine<'_, '_> {
         let tail = self.top.checked_sub(stop).ok_or(Error::BadProgram)?;
         self.os.as_caller().copy_bytes(stop, start, tail)?;
         self.set_top(self.top - (stop - start))?;
-        self.clear()
+        self.start_afresh()
     }
 
     // LISTO and CRUNCH.
@@ -285,107 +284,12 @@ impl Machine<'_, '_> {
         out.extend_from_slice(&[b'\r', END]);
         self.os.as_caller().write_bytes(self.page, &out)?;
         self.set_top(self.page + len32(out.len()))?;
-        self.clear()
-    }
-
-    // Libraries.
-
-    /// A file a command or statement names: `LOAD`, `SAVE`, `TEXTLOAD`,
-    /// `TEXTSAVE`, `APPEND` and `INSTALL` as commands, `LIBRARY` and
-    /// `INSTALL` as statements.
-    pub(crate) fn library(&mut self, payload: Payload, value: &Value) -> Step<Next> {
-        let name = super::functions::string_of(value)?;
-        let word = payload.word(0);
-        let [which, ..] = word.to_le_bytes();
-        if word & super::program::FILE_COMMAND != 0 {
-            return self.file_command(which, name);
-        }
-        if word != 0 {
-            self.install(name)?;
-        } else {
-            self.load_library(name)?;
-        }
-        Ok(Next::Done)
-    }
-
-    /// `APPEND`, and `INSTALL` as a command.
-    pub(crate) fn library_file(&mut self, which: u8, name: &Text) -> Step<Next> {
-        match which {
-            command::APPEND => self.append(name)?,
-            command::INSTALL => self.install(name)?,
-            _ => return Err(Error::Mistake.into()),
-        }
-        Ok(Next::Done)
-    }
-
-    /// A library's file loaded at `at`: its length, refused where it is not
-    /// a tokenised program.
-    fn library_at(&mut self, name: &Text, at: u32, room: u32) -> Step<u32> {
-        let (length, _) = self.file_length(name)?;
-        if length.saturating_add(4) > room {
-            return Err(Error::NoLibraryRoom.into());
-        }
-        self.load_file_at(name, at + 4)?;
-        let end = self.program_extent(at + 4).map_err(|_| Error::BadLibrary)?;
-        Ok(end - at)
-    }
-
-    /// `LIBRARY`: a library loaded into the heap and linked first among
-    /// the transient ones.
-    fn load_library(&mut self, name: &Text) -> Step {
-        let room = self.sp.saturating_sub(self.fsa).saturating_sub(MARGIN);
-        let at = self.fsa;
-        let size = self.library_at(name, at, room)?.next_multiple_of(4);
-        let at = self.allocate(size, Error::NoLibraryRoom)?;
-        let next = self.os.as_caller().read_word(ws::LIBRARYLIST.at())?;
-        self.os.as_caller().write_word(at, next)?;
-        self.os.as_caller().write_word(ws::LIBRARYLIST.at(), at)?;
-        Ok(())
-    }
-
-    /// `INSTALL`: a library loaded below `HIMEM`, which it lowers, and
-    /// linked first among the installed ones; only with nothing on the
-    /// stack.
-    fn install(&mut self, name: &Text) -> Step {
-        if self.sp != self.himem
-            && self
-                .top_header()?
-                .is_some_and(|h| h.kind != crate::stack::Kind::Guest)
-        {
-            return Err(Error::CannotInstall.into());
-        }
-        let (length, _) = self.file_length(name)?;
-        let size = length
-            .checked_add(4)
-            .and_then(|bytes| bytes.checked_next_multiple_of(4))
-            .ok_or(Error::NoLibraryRoom)?;
-        let held = self.sp;
-        let sp = held
-            .checked_sub(size)
-            .filter(|&sp| sp >= self.fsa.saturating_add(MARGIN))
-            .ok_or(Error::NoLibraryRoom)?;
-        let at = self.himem - size;
-        // The stack moves below the library first, as the library's room is
-        // the top of the stack's.
-        let in_use = self.himem - held;
-        self.os.as_caller().copy_bytes(held, sp, in_use)?;
-        self.sp = sp;
-        if let Err(failed) = self.library_at(name, at, size) {
-            self.os.as_caller().copy_bytes(sp, held, in_use)?;
-            self.sp = held;
-            return Err(failed);
-        }
-        let next = self.os.as_caller().read_word(ws::INSTALLLIST.at())?;
-        self.os.as_caller().write_word(at, next)?;
-        self.os.as_caller().write_word(ws::INSTALLLIST.at(), at)?;
-        self.himem = at;
-        self.os.as_caller().write_word(ws::HIMEM.at(), at)?;
-        Ok(())
+        self.start_afresh()
     }
 
     /// `APPEND`: a program's lines added after the last, numbered on from
     /// it.
-    fn append(&mut self, name: &Text) -> Step {
+    pub(super) fn append(&mut self, name: &Text) -> Step {
         let last = self.lines()?.last().map_or(0, |line| line.number);
         let (length, _) = self.file_length(name)?;
         let staging = length
@@ -421,46 +325,7 @@ impl Machine<'_, '_> {
         for (number, text, n) in &incoming {
             self.store_line(*number, Some(&text[..*n]))?;
         }
-        self.clear()
-    }
-
-    /// `OVERLAY a$()`: the overlay structure set up from the array of file
-    /// names, its room the longest file's.
-    pub(crate) fn overlay_statement(&mut self) -> Step<Next> {
-        self.skip_spaces()?;
-        let name = self.read_name()?.ok_or(Error::NeedStringArray)?;
-        if !name.is_array() || name.kind() != super::vars::Type::Str {
-            return Err(Error::NeedStringArray.into());
-        }
-        self.expect(b')', Error::MissingBracket)?;
-        let lvalue = self.variable(&name, false)?.ok_or(Error::UnknownArray)?;
-        let shape = self.shape(lvalue.address, super::lvalue::Element::Str)?;
-        let mut largest = 0;
-        for i in 0..shape.total() {
-            let sib = self.element_at(&shape, i).address;
-            let file = self.read_sib(sib)?;
-            let (length, _) = self.file_length(&file)?;
-            largest = largest.max(length);
-        }
-        let room = largest
-            .checked_add(4)
-            .and_then(|bytes| bytes.checked_next_multiple_of(4))
-            .ok_or(Error::NoLibraryRoom)?;
-        let structure = self.allocate(
-            room.checked_add(16).ok_or(Error::NoLibraryRoom)?,
-            Error::NoLibraryRoom,
-        )?;
-        let first = self.os.as_caller().read_word(lvalue.address)?;
-        self.os.as_caller().write_word(structure, first)?;
-        self.os.as_caller().write_word(structure + 4, u32::MAX)?;
-        self.os.as_caller().write_word(structure + 8, room)?;
-        self.os
-            .as_caller()
-            .write_word(structure + 12, structure + 16)?;
-        self.os
-            .as_caller()
-            .write_word(ws::OVERPTR.at(), structure)?;
-        Ok(Next::Done)
+        self.start_afresh()
     }
 
     /// A program held in memory from `start` to `end`, copied to `PAGE`:

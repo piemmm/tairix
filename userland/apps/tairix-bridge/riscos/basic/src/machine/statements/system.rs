@@ -59,10 +59,9 @@ impl Machine<'_, '_> {
             .as_caller()
             .write_word(reg::ON_ERROR.at(), self.ptr)?;
         self.os.as_caller().write_word(reg::ON_ERROR_SP.at(), sp)?;
-        let line = if self.line == 0 { 0 } else { self.line };
         self.os
             .as_caller()
-            .write_word(reg::ON_ERROR_LINE.at(), line)?;
+            .write_word(reg::ON_ERROR_LINE.at(), self.line)?;
         self.skip_line()?;
         Ok(Next::Done)
     }
@@ -275,7 +274,7 @@ impl Machine<'_, '_> {
     /// The program run from its first line, every variable but the
     /// resident integers forgotten.
     pub(crate) fn run_program(&mut self) -> Step {
-        self.clear()?;
+        self.start_afresh()?;
         self.flags |= flag::RUNNING;
         self.os.as_caller().write_word(reg::ERL.at(), 0)?;
         self.line = 0;
@@ -776,6 +775,8 @@ impl Machine<'_, '_> {
     /// `text` put on the stack and evaluated there as an expression, then
     /// `cont` resumed with its value, the pointer put back first.
     pub(crate) fn evaluate_text(&mut self, text: &[u8], cont: u8, payload: Payload) -> Step<Next> {
+        // While the pointer is still on it: an error in the text is its.
+        self.current_line()?;
         self.push(Kind::Continuation, cont, payload.words())?;
         self.push(
             Kind::Continuation,
@@ -825,7 +826,7 @@ impl Machine<'_, '_> {
     /// does: its handlers given back and the error raised to its parent.
     fn leave_with_error(&mut self, block: u32) -> Step<Next> {
         self.os.as_caller().write_word(reg::EXIT_CODE.at(), block)?;
-        self.flags |= flag::OS_ERROR;
+        self.flags |= flag::LEAVING_WITH_ERROR;
         self.mode = Mode::Quit;
         Ok(Next::Leave(Leave::Quit))
     }

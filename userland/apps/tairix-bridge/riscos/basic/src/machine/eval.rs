@@ -13,13 +13,16 @@
 //! or shift is the only one of its group an unbracketed expression holds, as
 //! in BASIC V.
 
+use core::cmp::Ordering;
+
 use super::functions::{Bracketed, Unary};
 use super::next::{Cont, Delivered, Next, Payload};
 use super::{Machine, Mode, Step};
 use crate::messages::Error;
 use crate::stack::Kind;
 use crate::token;
-use crate::value::{Text, Value};
+use crate::value::{Number, Text, Value};
+use crate::Fault;
 
 /// A binary operator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,11 +73,11 @@ impl Op {
     ];
 
     fn of(byte: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|&op| op as u8 == byte)
+        super::numbered(&Self::ALL, byte)
     }
 
     /// Its priority: 2 binds tightest, 7 loosest.
-    const fn priority(self) -> u8 {
+    pub(super) const fn priority(self) -> u8 {
         match self {
             Self::Pow => 2,
             Self::Mul | Self::Div | Self::IntDiv | Self::Mod => 3,
@@ -95,7 +98,7 @@ impl Op {
 }
 
 /// The comparison and shift group's priority.
-const RELATION: u8 = 5;
+pub(super) const RELATION: u8 = 5;
 
 /// An expression marker's flag: it ends after its first factor.
 pub(crate) const FACTOR_ONLY: u8 = 1;
@@ -104,6 +107,9 @@ impl Machine<'_, '_> {
     /// An expression evaluated at the pointer, then `cont` resumed with its
     /// value and `payload`.
     pub(crate) fn evaluate(&mut self, cont: Cont, payload: Payload) -> Step<Next> {
+        if let Some(value) = self.value_in_place() {
+            return Ok(Next::Resume(cont, payload, Delivered::Value(value)));
+        }
         self.push(Kind::Continuation, cont, payload.words())?;
         self.push(Kind::Expression, 0, &[])?;
         self.mode = Mode::Operand;
@@ -112,6 +118,9 @@ impl Machine<'_, '_> {
 
     /// A factor evaluated at the pointer, then `cont` resumed with it.
     pub(crate) fn evaluate_factor(&mut self, cont: Cont, payload: Payload) -> Step<Next> {
+        if let Some(value) = self.factor_in_place() {
+            return Ok(Next::Resume(cont, payload, Delivered::Value(value)));
+        }
         self.push(Kind::Continuation, cont, payload.words())?;
         self.push(Kind::Expression, FACTOR_ONLY, &[])?;
         self.mode = Mode::Operand;
@@ -154,10 +163,13 @@ impl Machine<'_, '_> {
     /// The operand step: reads what begins a factor.
     pub(crate) fn operand(&mut self) -> Step<Next> {
         let b = self.skip_spaces()?;
+        if let Some(op) = Unary::of_operator(b) {
+            return self.unary(op);
+        }
         match b {
             b'0'..=b'9' | b'.' => {
                 let value = self.number_literal()?;
-                self.operand_is(&value)
+                self.operand_is(&value.into())
             }
             b'"' => {
                 self.ptr += 1;
@@ -179,13 +191,6 @@ impl Machine<'_, '_> {
                 self.push(Kind::Bracket, 0, &[])?;
                 Ok(Next::Moved)
             }
-            b'-' => self.unary(Unary::Neg),
-            b'+' => self.unary(Unary::Plus),
-            b'?' => self.unary(Unary::Byte),
-            b'!' => self.unary(Unary::Word),
-            b'$' => self.unary(Unary::Dollar),
-            b'|' => self.unary(Unary::Real),
-            token::NOT => self.unary(Unary::Not),
             b if super::vars::starts_name(b) || b == b'@' => self.variable_operand(),
             _ if b >= 0x7F => self.keyword_operand(),
             _ => Err(Error::NoSuchVariable.into()),
@@ -272,7 +277,7 @@ impl Machine<'_, '_> {
 
     /// The binary operator at the pointer, taken; none, the pointer where it
     /// was, where none is.
-    fn read_operator(&mut self) -> Step<Option<Op>> {
+    pub(super) fn read_operator(&mut self) -> Step<Option<Op>> {
         let b = self.skip_spaces()?;
         let (op, length) = match b {
             b'^' => (Op::Pow, 1),
@@ -424,25 +429,15 @@ impl Machine<'_, '_> {
 
     /// `left op right`.
     pub(crate) fn binary(&mut self, op: Op, left: &Value, right: &Value) -> Step<Value> {
-        use core::cmp::Ordering;
         if let (Value::Str(a), Value::Str(b)) = (left, right) {
-            let order = a.as_bytes().cmp(b.as_bytes());
-            let truth = match op {
-                Op::Add => {
-                    let mut joined = *a;
-                    joined
-                        .push_bytes(b.as_bytes())
-                        .ok_or(Error::StringTooLong)?;
-                    return Ok(Value::Str(joined));
-                }
-                Op::Eq => order == Ordering::Equal,
-                Op::Ne => order != Ordering::Equal,
-                Op::Lt => order == Ordering::Less,
-                Op::Gt => order == Ordering::Greater,
-                Op::Le => order != Ordering::Greater,
-                Op::Ge => order != Ordering::Less,
-                _ => return Err(Error::NeedNumber.into()),
-            };
+            if op == Op::Add {
+                let mut joined = *a;
+                joined
+                    .push_bytes(b.as_bytes())
+                    .ok_or(Error::StringTooLong)?;
+                return Ok(Value::Str(joined));
+            }
+            let truth = compared(op, a, b).ok_or(Error::NeedNumber)?;
             return Ok(truth_value(truth));
         }
         let (Some(a), Some(b)) = (left.number(), right.number()) else {
@@ -452,34 +447,33 @@ impl Machine<'_, '_> {
             }
             .into());
         };
+        Ok(self.numeric(op, a, b)?.into())
+    }
+
+    /// `a op b`.
+    pub(super) fn numeric(&mut self, op: Op, a: Number, b: Number) -> Result<Number, Fault> {
         let arith = &mut self.arith;
         Ok(match op {
-            Op::Add => arith.add(a, b)?.into(),
-            Op::Sub => arith.sub(a, b)?.into(),
-            Op::Mul => arith.mul(a, b)?.into(),
-            Op::Div => arith.div(a, b)?.into(),
-            Op::Pow => arith.pow(a, b)?.into(),
-            Op::IntDiv => Value::Int(arith.div_mod(a, b)?.0),
-            Op::Mod => Value::Int(arith.div_mod(a, b)?.1),
+            Op::Add => arith.add(a, b)?,
+            Op::Sub => arith.sub(a, b)?,
+            Op::Mul => arith.mul(a, b)?,
+            Op::Div => arith.div(a, b)?,
+            Op::Pow => arith.pow(a, b)?,
+            Op::IntDiv => Number::Int(arith.div_mod(a, b)?.0),
+            Op::Mod => Number::Int(arith.div_mod(a, b)?.1),
             Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge => {
-                let order = arith.compare(a, b)?;
-                truth_value(match (op, order) {
-                    (_, None) => op == Op::Ne,
-                    (Op::Eq, Some(o)) => o == Ordering::Equal,
-                    (Op::Ne, Some(o)) => o != Ordering::Equal,
-                    (Op::Lt, Some(o)) => o == Ordering::Less,
-                    (Op::Gt, Some(o)) => o == Ordering::Greater,
-                    (Op::Le, Some(o)) => o != Ordering::Greater,
-                    (_, Some(o)) => o != Ordering::Less,
-                })
+                Number::Int(truth_word(match arith.compare(a, b)? {
+                    Some(order) => holds(op, order),
+                    None => op == Op::Ne,
+                }))
             }
             Op::Shl | Op::Shr | Op::Lsr => {
                 let (x, n) = (arith.int(a)?, arith.int(b)?);
-                Value::Int(shift(op, x, n))
+                Number::Int(shift(op, x, n))
             }
             Op::And | Op::Or | Op::Eor => {
                 let (x, y) = (arith.int(a)?, arith.int(b)?);
-                Value::Int(match op {
+                Number::Int(match op {
                     Op::And => x & y,
                     Op::Or => x | y,
                     _ => x ^ y,
@@ -492,7 +486,10 @@ impl Machine<'_, '_> {
 
     /// A decimal number at the pointer, taken: an integer where it has no
     /// point or exponent and fits one, a real otherwise.
-    fn number_literal(&mut self) -> Step<Value> {
+    pub(super) fn number_literal(&mut self) -> Step<Number> {
+        if let Some(n) = self.whole_literal()? {
+            return Ok(Number::Int(n));
+        }
         let mut text = [0; LITERAL_MOST];
         let mut n = 0;
         while n < LITERAL_MOST {
@@ -510,9 +507,32 @@ impl Machine<'_, '_> {
         let written = crate::text::Written::literal(&text[..n], digits).ok_or(Error::Mistake)?;
         self.ptr += super::len32(written.length);
         if let Some(n) = self.integer_of(&written) {
-            return Ok(Value::Int(n));
+            return Ok(Number::Int(n));
         }
-        Ok(Value::Real(self.read_real(&written)?))
+        Ok(Number::Real(self.read_real(&written)?))
+    }
+
+    /// The decimal digits at the pointer alone, taken, where they are few
+    /// enough to be an integer in either dialect and nothing after them goes
+    /// on with the number.
+    fn whole_literal(&mut self) -> Step<Option<i32>> {
+        const DIGITS_MOST: u32 = 8;
+        const _: () = assert!(10_i64.pow(DIGITS_MOST) <= crate::text::SIX_INTEGERS_BELOW);
+        let mut n = 0;
+        for i in 0..=DIGITS_MOST {
+            let b = self.byte_at(self.ptr + i)?;
+            if !b.is_ascii_digit() {
+                if i == 0 || matches!(b, b'.' | b'E') {
+                    return Ok(None);
+                }
+                self.ptr += i;
+                return Ok(Some(n));
+            }
+            if i < DIGITS_MOST {
+                n = n * 10 + i32::from(b - b'0');
+            }
+        }
+        Ok(None)
     }
 
     /// The integer a number written as `written` is read as, none where the
@@ -539,7 +559,7 @@ impl Machine<'_, '_> {
 
     /// A string literal's characters after its opening quote, taken with its
     /// closing one: `""` stands for a quote.
-    fn string_literal(&mut self) -> Step<Text> {
+    pub(super) fn string_literal(&mut self) -> Step<Text> {
         let mut text = Text::EMPTY;
         loop {
             let b = self.next()?;
@@ -558,7 +578,7 @@ impl Machine<'_, '_> {
     }
 
     /// A hexadecimal number after `&`.
-    fn hex_literal(&mut self) -> Step<i32> {
+    pub(super) fn hex_literal(&mut self) -> Step<i32> {
         let mut value: u32 = 0;
         let mut digits = 0;
         while let Some(d) = (self.peek()? as char).to_digit(16) {
@@ -576,7 +596,7 @@ impl Machine<'_, '_> {
     }
 
     /// A binary number after `%`.
-    fn binary_literal(&mut self) -> Step<i32> {
+    pub(super) fn binary_literal(&mut self) -> Step<i32> {
         let mut value: u32 = 0;
         let mut digits = 0;
         while let b @ (b'0' | b'1') = self.peek()? {
@@ -595,8 +615,36 @@ impl Machine<'_, '_> {
 const LITERAL_MOST: usize = 64;
 
 /// BASIC's truth: `TRUE` is -1, `FALSE` 0.
+pub(super) const fn truth_word(truth: bool) -> i32 {
+    if truth {
+        -1
+    } else {
+        0
+    }
+}
+
+/// [`truth_word`] as a value.
 pub(crate) const fn truth_value(truth: bool) -> Value {
-    Value::Int(if truth { -1 } else { 0 })
+    Value::Int(truth_word(truth))
+}
+
+/// Whether comparison `op` holds of two values standing as `order`.
+fn holds(op: Op, order: Ordering) -> bool {
+    match op {
+        Op::Eq => order == Ordering::Equal,
+        Op::Ne => order != Ordering::Equal,
+        Op::Lt => order == Ordering::Less,
+        Op::Gt => order == Ordering::Greater,
+        Op::Le => order != Ordering::Greater,
+        _ => order != Ordering::Less,
+    }
+}
+
+/// Whether comparison `op` holds of two strings: none where `op` is no
+/// comparison.
+pub(super) fn compared(op: Op, a: &Text, b: &Text) -> Option<bool> {
+    matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge)
+        .then(|| holds(op, a.as_bytes().cmp(b.as_bytes())))
 }
 
 /// `x` shifted by `n` as BASIC V shifts: the count's low byte, an ARM
@@ -615,6 +663,12 @@ const fn shift(op: Op, x: i32, n: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{shift, Op};
+    use crate::machine::tests::are_in_order;
+
+    #[test]
+    fn each_operator_is_found_by_the_number_a_frame_keeps_of_it() {
+        are_in_order(&Op::ALL, |op| op as u32);
+    }
 
     #[test]
     fn shifts_take_the_count_s_low_byte_as_the_arm_shifts_do() {

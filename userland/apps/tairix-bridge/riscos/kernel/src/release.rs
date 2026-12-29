@@ -6,6 +6,8 @@
 
 use tairix_inline::ArrayVec;
 
+use crate::desktop::Depth;
+
 /// What a session's software is told of the RISC OS it runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Release {
@@ -105,8 +107,40 @@ pub const BUILD_DATE: &[u8] = b"Wed,24 Apr 2024.16:29:06";
 /// That time's day as a message gives it: `24 Apr 2024`.
 pub const BUILT_ON: &[u8] = BUILD_DATE.split_at(4).1.split_at(11).0;
 /// The five-byte time RISC OS 3.5 came out, with the Risc PC on 15 April
-/// 1994: the first RISC OS to show more than 256 colours at once.
-pub const DEEP_COLOUR: u64 = 0x45_4682_2E00;
+/// 1994: the first RISC OS to show more than 256 colours at once, and to run
+/// on anything but the Archimedes and its kin.
+pub const RISC_PC: u64 = 0x45_4682_2E00;
+
+/// What software was made for, by when it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Era {
+    /// The Archimedes and its kin, before RISC OS 3.5.
+    Archimedes,
+    /// The Risc PC or anything since, or what no date says.
+    Later,
+}
+
+impl Era {
+    /// That of software made at five-byte time `made`, none for one with no
+    /// date.
+    #[must_use]
+    pub const fn of(made: Option<u64>) -> Self {
+        match made {
+            Some(made) if made < RISC_PC => Self::Archimedes,
+            _ => Self::Later,
+        }
+    }
+
+    /// The depth its software expects the desktop at: the Wimp's sixteen
+    /// colours, which it was made on, or all there are.
+    #[must_use]
+    pub const fn desktop_depth(self) -> Depth {
+        match self {
+            Self::Archimedes => Depth::Bits4,
+            Self::Later => Depth::Bits32,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -147,7 +181,7 @@ mod tests {
         let time = [seconds / 3600, seconds / 60 % 60, seconds % 60];
         assert_eq!(time, [16, 29, 6]);
         assert_eq!(BUILT_ON, b"24 Apr 2024", "the day the build date names");
-        assert_eq!(DEEP_COLOUR, midnight(1994, 4, 15));
+        assert_eq!(RISC_PC, midnight(1994, 4, 15));
         assert_eq!(&BUILD_DATE[16..], b"16:29:06");
     }
 }

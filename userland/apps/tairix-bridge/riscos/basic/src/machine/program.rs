@@ -13,6 +13,7 @@ use tairix_riscos_kernel::filing::fs::{kind, stamp};
 use tairix_riscos_kernel::os::Regs;
 use tairix_riscos_kernel::swi::{os as swi, X};
 
+use super::libraries::LINK;
 use super::next::{Next, Payload};
 use super::statements::{cont, setting};
 use super::{len32, Machine, Mode, Step, MARGIN};
@@ -52,7 +53,7 @@ impl Machine<'_, '_> {
             Some(image::stored(Dialect::BasicV, text, listo).map_err(|_| Error::LineTooLong)?)
         };
         self.store_line(number, text.as_deref())?;
-        self.clear()
+        self.start_afresh()
     }
 
     /// Line `number` given `text`, or deleted for none.
@@ -130,7 +131,7 @@ impl Machine<'_, '_> {
             .write_word(reg::OLD.at(), u32::from(first))?;
         self.os.as_caller().write_bytes(self.page, &[b'\r', END])?;
         self.set_top(self.page + 2)?;
-        self.clear()
+        self.start_afresh()
     }
 
     /// `OLD`: the program `NEW` emptied back, where its lines still chain.
@@ -146,7 +147,7 @@ impl Machine<'_, '_> {
             .program_extent(self.page)
             .map_err(|_| Error::BadProgram)?;
         self.set_top(top)?;
-        self.clear()
+        self.start_afresh()
     }
 
     /// The address past the end of the program from `start`: its lines must
@@ -154,18 +155,30 @@ impl Machine<'_, '_> {
     pub(crate) fn program_extent(&mut self, start: u32) -> Step<u32> {
         let mut line = start;
         loop {
-            if line.saturating_add(2) > self.himem || self.byte_at(line)? != b'\r' {
+            if line.saturating_add(2) > self.himem {
                 return Err(Error::BadProgram.into());
             }
-            if self.byte_at(line + 1)? == END {
-                return Ok(line + 2);
+            match self.line_length(line)? {
+                Some(length) => line += length,
+                None => return Ok(line + 2),
             }
-            let length = u32::from(self.byte_at(line + 3)?);
-            if length < len32(HEADER) {
-                return Err(Error::BadProgram.into());
-            }
-            line += length;
         }
+    }
+
+    /// The length of the program line whose CR is at `line`: none at the
+    /// program's end.
+    pub(super) fn line_length(&mut self, line: u32) -> Step<Option<u32>> {
+        if self.byte_at(line)? != b'\r' {
+            return Err(Error::BadProgram.into());
+        }
+        if self.byte_at(line.wrapping_add(1))? == END {
+            return Ok(None);
+        }
+        let length = u32::from(self.byte_at(line.wrapping_add(3))?);
+        if length < len32(HEADER) {
+            return Err(Error::BadProgram.into());
+        }
+        Ok(Some(length))
     }
 
     // Loading and saving.
@@ -178,7 +191,7 @@ impl Machine<'_, '_> {
         self.load_file_at(name, staging)?;
         if file_type == filetype::TEXT {
             self.tokenise_text(staging, length)?;
-            return self.clear();
+            return self.start_afresh();
         }
         self.load_staged(staging, length)
     }
@@ -204,7 +217,7 @@ impl Machine<'_, '_> {
         } else {
             self.tokenise_text(staging, length)?;
         }
-        self.clear()
+        self.start_afresh()
     }
 
     /// Whether the `length` bytes at `at` are a tokenised program.
@@ -272,10 +285,7 @@ impl Machine<'_, '_> {
     /// The length and file type `OS_File` 5 gives for `name`; for what is
     /// not a file, the error FileSwitch makes for it.
     pub(crate) fn file_length(&mut self, name: &Text) -> Step<(u32, u32)> {
-        let at = self.name_block(name)?;
-        let mut regs = Regs::default();
-        regs.r[..2].copy_from_slice(&[swi::file::READ_INFO, at]);
-        self.os.perform(X | swi::FILE, &mut regs)?;
+        let (at, regs) = self.object_at(name)?;
         if !matches!(regs.r[0], kind::FILE | kind::IMAGE) {
             let mut raise = Regs::default();
             raise.r[..3].copy_from_slice(&[swi::file::MAKE_ERROR, at, regs.r[0]]);
@@ -283,6 +293,21 @@ impl Machine<'_, '_> {
             return Err(Error::BadProgram.into());
         }
         Ok((regs.r[4], stamp::type_of(regs.r[2]).unwrap_or(0)))
+    }
+
+    /// The length of the file `name`, where it is one.
+    pub(super) fn file_found(&mut self, name: &Text) -> Step<Option<u32>> {
+        let (_, regs) = self.object_at(name)?;
+        Ok(matches!(regs.r[0], kind::FILE | kind::IMAGE).then_some(regs.r[4]))
+    }
+
+    /// What `OS_File` 5 answers for `name`, with where the call found it.
+    fn object_at(&mut self, name: &Text) -> Step<(u32, Regs)> {
+        let at = self.name_block(name)?;
+        let mut regs = Regs::default();
+        regs.r[..2].copy_from_slice(&[swi::file::READ_INFO, at]);
+        self.os.perform(X | swi::FILE, &mut regs)?;
+        Ok((at, regs))
     }
 
     /// The file `name` loaded at `at`.
@@ -487,9 +512,9 @@ impl Machine<'_, '_> {
     }
 
     /// `LVAR`: `@%` and the resident integers, then the variables with
-    /// their values or bounds, the procedures and functions known and each
-    /// library's first line, a section where there are any, as genuine
-    /// BASIC lays them out.
+    /// their values or bounds, the procedures and functions known and the
+    /// first line of each library and of the current overlay, a section where
+    /// there are any, as genuine BASIC lays them out.
     fn lvar(&mut self) -> Step {
         let mut row = 0;
         self.lvar_item(&mut row, LVAR_RESIDENT)?;
@@ -523,7 +548,8 @@ impl Machine<'_, '_> {
         self.lvar_section(LVAR_PROCEDURES, [ws::PROC_HEAD].into_iter(), b"PROC")?;
         self.lvar_section(LVAR_FUNCTIONS, [ws::FN_HEAD].into_iter(), b"FN")?;
         self.lvar_libraries(LVAR_LIBRARIES, ws::LIBRARYLIST.at())?;
-        self.lvar_libraries(LVAR_INSTALLED, ws::INSTALLLIST.at())
+        self.lvar_libraries(LVAR_INSTALLED, ws::INSTALLLIST.at())?;
+        self.lvar_overlay()
     }
 
     /// An `LVAR` section, its heading where it has any items: each entry of
@@ -639,18 +665,21 @@ impl Machine<'_, '_> {
                 self.newline()?;
                 opened = true;
             }
-            let line = block.wrapping_add(4);
-            let length = u32::from(self.byte_at(line + 3)?);
-            if self.byte_at(line)? != b'\r' || length < len32(HEADER) {
-                return Err(Error::BadProgram.into());
-            }
-            let text = self.copied(line + len32(HEADER), (length - len32(HEADER)) as usize)?;
-            self.output(&spelt(&text)?)?;
-            self.newline()?;
+            self.lvar_first_line(block.wrapping_add(LINK))?;
             block = self.os.as_caller().read_word(block)?;
             self.check_escape()?;
         }
         Ok(())
+    }
+
+    /// The first of the lines from `text`, as `LVAR` lists a library: an
+    /// empty one's is empty.
+    pub(super) fn lvar_first_line(&mut self, text: u32) -> Step {
+        if let Some(length) = self.line_length(text)? {
+            let line = self.copied(text + len32(HEADER), length as usize - HEADER)?;
+            self.output(&spelt(&line)?)?;
+        }
+        self.newline()
     }
 
     /// An `LVAR` item at the next column past the last on `row`, a line

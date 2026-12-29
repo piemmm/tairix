@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 
 use tairix_obey::command::MOST_LINE;
 use tairix_riscos_kernel::aif;
-use tairix_riscos_kernel::desktop::Depth;
 use tairix_riscos_kernel::error::Error;
 use tairix_riscos_kernel::filing::filetype::{ABSOLUTE, UTILITY};
 use tairix_riscos_kernel::filing::fs::stamp;
@@ -18,7 +17,7 @@ use tairix_riscos_kernel::filing::NOT_FOUND;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Entry, Fail, Os, Regs};
-use tairix_riscos_kernel::release::DEEP_COLOUR;
+use tairix_riscos_kernel::release::Era;
 use tairix_riscos_kernel::swi::os::{self as swi, fs_control as reason};
 use tairix_riscos_kernel::swi::X;
 
@@ -58,7 +57,7 @@ pub(crate) fn run(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     let canonical = args::canonical(os, resolved.calls.number, resolved.whole())?;
     match found.kind {
         FILE | IMAGE => {
-            settle_depth(os, &canonical, &found)?;
+            settle_era(os, &canonical, &found)?;
             run_file(os, &found, &canonical, start, tail)
         }
         DIRECTORY if name::leaf(&resolved.path).starts_with(b"!") => {
@@ -84,13 +83,11 @@ fn beneath(os: &mut Os<'_>, canonical: &[u8], leaf: &[u8]) -> Result<Vec<u8>, Fa
     Ok(whole)
 }
 
-/// The depth the current context's programs see the desktop at settled by
-/// `found`, named `canonical`, the first it runs: the Wimp's sixteen colours
-/// for software from before RISC OS 3.5, which was made on a desktop of
-/// those, and all there are for any other or one with no date. An application
-/// is as new as its `!Run` or its `!RunImage`, whichever is the newer.
-fn settle_depth(os: &mut Os<'_>, canonical: &[u8], found: &Info) -> Result<(), Fail> {
-    if !os.desktop_depth_unsettled() {
+/// What the current context's software was made for settled by `found`, named
+/// `canonical`, the first it runs. An application is as new as its `!Run` or
+/// its `!RunImage`, whichever is the newer.
+fn settle_era(os: &mut Os<'_>, canonical: &[u8], found: &Info) -> Result<(), Fail> {
+    if os.era().is_some() {
         return Ok(());
     }
     let mut made = made(found);
@@ -105,11 +102,7 @@ fn settle_depth(os: &mut Os<'_>, canonical: &[u8], found: &Info) -> Result<(), F
             Err(unwind) => return Err(unwind),
         }
     }
-    let depth = match made {
-        Some(made) if made < DEEP_COLOUR => Depth::Bits4,
-        _ => Depth::Bits32,
-    };
-    os.set_desktop_depth(depth)
+    os.settle_era(Era::of(made))
 }
 
 /// When the file `found` was made, none for one with no date.

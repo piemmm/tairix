@@ -357,11 +357,12 @@ impl Machine<'_, '_> {
     /// The text from `from` to its line's CR: the line's own bytes, or the
     /// immediate line's room.
     fn statement_text(&mut self, from: u32) -> Step<Vec<u8>> {
-        let end = if self.line == 0 {
+        let line = self.current_line()?;
+        let end = if line == 0 {
             ws::IMMEDIATE.at() + ws::LINE_ROOM
         } else {
-            let length = self.byte_at(self.line.wrapping_add(3))?;
-            self.line.wrapping_add(u32::from(length))
+            let length = self.byte_at(line.wrapping_add(3))?;
+            line.wrapping_add(u32::from(length))
         };
         let room = end.saturating_sub(from).min(ws::LINE_ROOM);
         let mut text = Vec::new();

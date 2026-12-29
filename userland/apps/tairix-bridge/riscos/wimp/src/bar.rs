@@ -721,7 +721,7 @@ fn draw(os: &mut Os<'_>, icon: &Icon) -> Result<Shown, Fail> {
             ..Shown::NONE
         });
     }
-    let (surface, _) = surface::fit(os, None, (size[0], size[1]), (0, 0), eig)?;
+    let (surface, _) = surface::fit(os, None, (size[0], size[1]), (0, 0), eig, None)?;
     let drawn = over_both(os, icon, frame, surface);
     let released = surface::release(os, surface);
     let pixels = drawn?;

@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 
-use tairix_riscos_kernel::desktop::wimp::window::{PANE, TITLE};
+use tairix_riscos_kernel::desktop::wimp::window::{is_carried, PANE};
 
 use crate::placing;
 
@@ -30,7 +30,7 @@ impl Stood {
     /// own to be dragged by.
     #[must_use]
     pub const fn carried(&self) -> bool {
-        self.furniture & (PANE | TITLE) == PANE
+        is_carried(self.furniture)
     }
 
     const fn pane(&self) -> bool {
@@ -234,7 +234,11 @@ pub fn plan(held: &[Held], unplaced: &[(Stood, [i32; 4])]) -> Option<Vec<Step>> 
         Standing::Pane { parent, framed } => held_at(parent).map_or(To::Own, |by| To::Pane {
             parent,
             framed,
-            offset: placing::distance(by.visible, visible, by.unit),
+            offset: placing::distance(
+                placing::corner(by.visible),
+                placing::corner(visible),
+                by.unit,
+            ),
         }),
         Standing::Own => To::Own,
     };
@@ -323,6 +327,7 @@ pub fn plan(held: &[Held], unplaced: &[(Stood, [i32; 4])]) -> Option<Vec<Step>> 
 mod tests {
     use super::*;
     use tairix_riscos_kernel::desktop::wimp::handle::NONE;
+    use tairix_riscos_kernel::desktop::wimp::window::TITLE;
 
     /// Window `handle` behind `in_front`, its flags `furniture`.
     const fn stood(handle: u32, in_front: u32, furniture: u32) -> Stood {

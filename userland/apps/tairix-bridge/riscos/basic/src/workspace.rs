@@ -142,8 +142,8 @@ pub mod reg {
     /// The last error, as RISC OS lays an error block: its number, then its
     /// text to a zero.
     pub const ERROR: Slot = Slot(0x400);
-    /// The last error's room.
-    pub const ERROR_ROOM: u32 = 256;
+    /// The last error's room: its text as long as a string can be.
+    pub const ERROR_ROOM: u32 = 4 + 255 + 1;
 }
 
 /// The workspace's end: where `PAGE` starts while nothing has moved it.

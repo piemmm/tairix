@@ -196,6 +196,33 @@ fn a_file_in_resourcefs_is_held_in_place() {
     assert_eq!(regs.r[1], TOKEN + 5, "R1 past the token");
 }
 
+/// A caller leaves what it likes in the registers of parameters its message
+/// has no place for, as `StrongED` does.
+#[test]
+fn only_the_parameters_a_value_has_a_place_for_are_read() {
+    /// Where nothing is.
+    const NOWHERE: u32 = 0xFFFF_8000;
+    let mut s = with_file();
+    s.write(TOKEN + 0x80, b"world\0");
+    for number in [LOOKUP, GS_LOOKUP] {
+        for (token, r4, text) in [
+            (&b"Plain\0"[..], NOWHERE, &b"Just text"[..]),
+            (b"Hello\0", TOKEN + 0x80, b"Hello, world!"),
+        ] {
+            s.write(TOKEN, token);
+            let regs = swi(
+                &mut s,
+                number,
+                [
+                    DESCRIPTOR, TOKEN, BUFFER, 64, r4, NOWHERE, NOWHERE, NOWHERE, 0, 0, 0, 0, 0,
+                ],
+            )
+            .expect("found");
+            assert_eq!(s.read(BUFFER, regs.r[3] as usize), text);
+        }
+    }
+}
+
 #[test]
 fn a_value_is_expanded_with_its_parameters() {
     let mut s = with_file();

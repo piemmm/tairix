@@ -460,9 +460,34 @@ impl Memory {
         self.mmu.words(frame)
     }
 
-    /// `frame`'s words, for the SWIs to write; whatever watches them is told.
+    /// `frame`'s words, for the kernel to write; whatever watches them is
+    /// told.
     pub(crate) fn frame_words_mut(&mut self, frame: Frame) -> Option<&mut [u32; FRAME_WORDS]> {
         self.mmu.words_mut(frame)
+    }
+
+    /// `frame`'s words holding the `length` bytes from `offset`, for the SWIs
+    /// to write those; whatever watches them is told.
+    #[inline]
+    pub(crate) fn frame_span_mut(
+        &mut self,
+        frame: Frame,
+        offset: usize,
+        length: usize,
+    ) -> Option<&mut [u32]> {
+        self.mmu.span_words_mut(frame, offset, length)
+    }
+
+    /// The frame showing `address`, where the TLB grants the access: nothing
+    /// watches or holds back its page.
+    #[inline]
+    pub(crate) fn granted(&self, address: u32, write: bool, privileged: bool) -> Option<Frame> {
+        self.mmu.granted(address, write, privileged)
+    }
+
+    /// Has the TLB grant the next such access at `address`, if it may.
+    pub(crate) fn grant(&mut self, address: u32, write: bool, privileged: bool) {
+        self.mmu.grant(address, write, privileged);
     }
 
     /// The RAM the guest has: the ceiling.

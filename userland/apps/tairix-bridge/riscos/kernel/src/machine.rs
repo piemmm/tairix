@@ -7,11 +7,12 @@ use alloc::boxed::Box;
 use core::ops::Range;
 
 use tairix_riscos_arm::bus::Watch;
+use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::{Device, PAGE_SIZE};
 use tairix_riscos_arm::profile::{Profile, ARM3};
 
 use crate::memory::layout::{Layout, ARCHIMEDES, MEMC_RAM};
-use crate::os::Os;
+use crate::os::{Fail, Os, Unwind};
 use crate::release::{Release, RISC_OS_3_10, RISC_OS_5};
 
 /// A machine that machine mode models.
@@ -90,6 +91,11 @@ pub type Sync = for<'a, 'b> fn(&'a mut Os<'b>);
 /// of the session first: it is made again once [`Sync`] has told them.
 pub type Asks = for<'a, 'b> fn(&'a mut Os<'b>) -> bool;
 
+/// What the program's placing the desktop's screen `start` bytes into its
+/// memory reached of the machine it was made for: none where the session is
+/// one.
+pub type Placing = for<'a, 'b> fn(&'a mut Os<'b>, start: u32) -> Option<Unmodelled>;
+
 /// The chips a session's address space answers through where its layout
 /// maps nothing.
 pub struct Chips {
@@ -107,6 +113,8 @@ pub struct Chips {
     pub sync: Option<Sync>,
     /// Whether an access they stopped is to be made again.
     pub asks: Option<Asks>,
+    /// What placing the desktop's screen reached.
+    pub placing: Option<Placing>,
 }
 
 /// What the chips do at the session's turns.
@@ -116,6 +124,7 @@ pub(crate) struct Hooks {
     waiting: Option<Waiting>,
     sync: Option<Sync>,
     asks: Option<Asks>,
+    placing: Option<Placing>,
 }
 
 /// `chips`, if any, attached to `memory`: the hooks they leave the session.
@@ -132,6 +141,7 @@ pub(crate) fn attach(
         waiting: chips.waiting,
         sync: chips.sync,
         asks: chips.asks,
+        placing: chips.placing,
     })
 }
 
@@ -154,6 +164,28 @@ impl Os<'_> {
     /// The chips' device, as the crate that made it knows it.
     pub fn chips<T: core::any::Any>(&mut self) -> Option<&mut T> {
         self.memory.device_mut::<T>()
+    }
+
+    /// The program places the screen shown `start` bytes into screen memory.
+    /// One made for the Archimedes that has chosen no mode takes the
+    /// desktop's for its machine's, whose memory it goes on to find and to
+    /// write as that machine's lies.
+    ///
+    /// # Errors
+    ///
+    /// The unwind that stops such a program, outside machine mode.
+    pub fn screen_placed(&mut self, start: u32) -> Result<(), Fail> {
+        if !self.takes_desktop_for_machine() {
+            return Ok(());
+        }
+        let reached = self
+            .world
+            .chips
+            .placing
+            .and_then(|placing| placing(self, start));
+        reached.map_or(Ok(()), |reached| {
+            Err(Fail::Unwind(Unwind::Unmodelled(reached)))
+        })
     }
 
     /// A frame of the screen: what the chips latch at a vertical sync.

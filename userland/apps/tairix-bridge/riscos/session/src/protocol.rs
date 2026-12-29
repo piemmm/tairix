@@ -1191,6 +1191,7 @@ mod tag {
     pub(super) const NOT_MODELLED: u8 = 0;
     pub(super) const RASTER_EFFECT: u8 = 1;
     pub(super) const NOT_MACHINE_MODE: u8 = 2;
+    pub(super) const DESKTOP_PLACED: u8 = 3;
 }
 
 fn flag(r: &mut Reader<'_>) -> Result<bool, WireError> {
@@ -2044,6 +2045,7 @@ fn put_ending<R: Room>(w: &mut Writer<R>, ending: &Ending<'_>) {
                 Why::NotModelled => tag::NOT_MODELLED,
                 Why::RasterEffect => tag::RASTER_EFFECT,
                 Why::NotMachineMode => tag::NOT_MACHINE_MODE,
+                Why::DesktopPlaced => tag::DESKTOP_PLACED,
             });
             put_flag(w, bits26);
         }
@@ -2061,6 +2063,7 @@ fn refusal(r: &mut Reader<'_>) -> Result<Refusal, WireError> {
         tag::NOT_MODELLED => Why::NotModelled,
         tag::RASTER_EFFECT => Why::RasterEffect,
         tag::NOT_MACHINE_MODE => Why::NotMachineMode,
+        tag::DESKTOP_PLACED => Why::DesktopPlaced,
         _ => return Err(WireError::Malformed),
     };
     Ok(Refusal {

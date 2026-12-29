@@ -2977,6 +2977,87 @@ fn a_wimp_window_is_shown_drawn_and_asked_to_close_as_its_task_answers() {
     );
 }
 
+/// A Wimp task, typed into BASIC and run: a window titled `Hello` with a pane
+/// in front of it, opened together at 100, 100 and wherever the window is
+/// asked to be; put off the screen when it is asked to close, and back on it a
+/// little later, when it ends with code 7.
+const HIDING: &[u8] = b"10DIM B% 100,W% 100:SYS \"Wimp_Initialise\",310,&4B534154,\"Test\",0\r\
+20W%!0=100:W%!4=100:W%!8=300:W%!12=200:W%!16=0:W%!20=0:W%!24=-1:W%!28=&84000012\r\
+30W%!32=&01070207:W%!36=&000C0103:W%!40=0:W%!44=-100:W%!48=200:W%!52=0\r\
+40W%!56=&19:W%!60=0:W%!64=1:W%!68=0:$(W%+72)=\"Hello\":W%!84=0\r\
+50SYS \"Wimp_CreateWindow\",,W% TO H%:W%!28=&80000032:$(W%+72)=\"Pane\":SYS \"Wimp_CreateWindow\",,W% TO P%\r\
+60T%=0:E%=0:PROCopen(100,100)\r\
+70REPEAT:SYS \"Wimp_Poll\",0,B% TO R%\r\
+80IF R%=2 AND !B%=H% THEN PROCopen(B%!4,B%!8)\r\
+90IF R%=3 THEN PROCopen(-900,100):T%=5\r\
+100IF R%=0 AND T%>0 THEN T%-=1:IF T%=0 THEN PROCopen(200,100):E%=1\r\
+110IF R%=0 AND E%>0 THEN E%+=1\r\
+120UNTIL E%=5:SYS \"OS_Exit\",0,&58454241,7\r\
+130DEFPROCopen(X%,Y%):PROCat(P%,X%,Y%,40,-1):PROCat(H%,X%,Y%,200,P%):ENDPROC\r\
+140DEFPROCat(N%,X%,Y%,L%,F%):LOCAL O%:DIM O% LOCAL 32\r\
+150!O%=N%:O%!4=X%:O%!8=Y%:O%!12=X%+L%:O%!16=Y%+100:O%!20=0:O%!24=0:O%!28=F%\r\
+160SYS \"Wimp_OpenWindow\",,O%:ENDPROC\r\
+RUN\r";
+
+/// A window its task puts off the screen is not shown, as on RISC OS, nor a
+/// pane it carries, and both are again once it is back; one the user took off
+/// the virtual screen stays shown, the desktop keeping it in their reach.
+#[test]
+fn a_window_goes_from_the_desktop_only_where_its_task_put_it_off_the_screen() {
+    const TAKEN: [i32; 4] = [-500, 100, -300, 200];
+    let react = |seen: &Seen| match seen {
+        Seen::Window(_, window, title, [100, ..]) if title == "Hello" => {
+            vec![Act::Send(Command::Ask(
+                tairix_riscos_kernel::desktop::Asked::Open {
+                    window: *window,
+                    visible: TAKEN,
+                    scroll: [0, 0],
+                    behind: u32::MAX,
+                    serial: 1,
+                },
+            ))]
+        }
+        Seen::Window(_, window, title, visible) if title == "Hello" && *visible == TAKEN => {
+            vec![Act::Send(Command::Ask(
+                tairix_riscos_kernel::desktop::Asked::Close { window: *window },
+            ))]
+        }
+        _ => Vec::new(),
+    };
+    let fronting = Fronting {
+        keys: HIDING,
+        react,
+        ..Fronting::default()
+    };
+    let Served { end, seen, .. } = served(&launch(b"BASIC"), fronting);
+    assert_eq!(end, End::Closed);
+    let at = |title: &str, x0: i32| {
+        seen.iter().position(
+            |seen| matches!(seen, Seen::Window(_, _, of, [x, ..]) if of == title && *x == x0),
+        )
+    };
+    let handle = |title: &str| {
+        seen.iter().find_map(|seen| match seen {
+            Seen::Window(_, window, of, _) if of == title => Some(*window),
+            _ => None,
+        })
+    };
+    let gone = |title: &str| {
+        let window = handle(title).expect("shown");
+        seen.iter()
+            .position(|seen| *seen == Seen::WindowGone(window))
+    };
+    for title in ["Hello", "Pane"] {
+        let places = [at(title, 100), at(title, -500), gone(title), at(title, 200)];
+        assert!(
+            places.iter().all(Option::is_some) && places.is_sorted(),
+            "{title:?} shown, taken off the screen by the user, put off it by its task and back: {places:?} of {seen:?}"
+        );
+        assert_eq!(at(title, -900), None, "never shown where it was hidden");
+    }
+    assert!(seen.contains(&Seen::Ended(1, "exit 7".into())), "{seen:?}");
+}
+
 /// A Wimp task, typed into BASIC and run: a text icon `Bar` put on the icon
 /// bar's right, the task ending with the buttons of the first click on it as
 /// its code.

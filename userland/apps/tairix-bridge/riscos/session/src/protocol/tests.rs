@@ -1008,8 +1008,16 @@ fn a_stop_at_the_boundary_names_a_register_of_its_kind_and_a_known_reason() {
     ] {
         assert_eq!(Event::decode(&event_bytes(&event)), Ok(event), "{event:?}");
     }
+    for why in [
+        Why::NotModelled,
+        Why::RasterEffect,
+        Why::NotMachineMode,
+        Why::DesktopPlaced,
+    ] {
+        let event = ended(Refusal { why, ..refusal });
+        assert_eq!(Event::decode(&event_bytes(&event)), Ok(event), "{why:?}");
+    }
     let bytes = event_bytes(&ended(refusal));
-    assert_eq!(Event::decode(&bytes), Ok(ended(refusal)));
     // The ending's tag, kind, number, address, write and why, then bits26.
     let number = bytes.len() - 1 - 1 - 1 - 4 - 1;
     let mut past_its_kind = bytes.clone();
@@ -1018,7 +1026,7 @@ fn a_stop_at_the_boundary_names_a_register_of_its_kind_and_a_known_reason() {
     no_kind[number - 1] = u8::try_from(KINDS.len()).unwrap();
     let mut no_reason = bytes;
     let why = no_reason.len() - 2;
-    no_reason[why] = 3;
+    no_reason[why] = 4;
     for bytes in [past_its_kind, no_kind, no_reason] {
         assert_eq!(Event::decode(&bytes), Err(WireError::Malformed));
     }

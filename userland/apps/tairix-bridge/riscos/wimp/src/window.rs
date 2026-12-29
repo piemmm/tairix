@@ -12,6 +12,7 @@ use tairix_riscos_kernel::desktop::wimp::handle;
 use tairix_riscos_kernel::desktop::{coord, held, DesktopScreen, Furniture, OPEN_MOST};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
+use crate::colour::GROUND;
 use crate::icon::{self, Icon};
 use crate::messages::{BAD_WINDOW, NESTED_IN_ITSELF, NESTED_TOO_DEEP, NO_WINDOW_ROOM};
 use crate::rect::{Rect, Region};
@@ -89,9 +90,6 @@ pub(crate) struct Window {
     pub(crate) icons: Vec<Icon>,
     /// What of its work area is to be drawn again, in work-area units.
     pub(crate) invalid: Region,
-    /// Some of what it showed lay off the screen when it was last drawn, so
-    /// was not: it is drawn whole again once it is placed anew.
-    pub(crate) unshown: bool,
     /// What it shows held while it is open.
     pub(crate) surface: Option<Surface>,
     /// The visible area and scroll offsets its surface holds the view of.
@@ -109,8 +107,10 @@ pub(crate) struct Window {
     pub(crate) linkage: u32,
     /// The windows open in it, the frontmost first.
     pub(crate) children: Vec<u32>,
-    /// The desktop's number of the latest open asked of it its task has
-    /// answered: polled again after being given.
+    /// The desktop's number of the latest open asked of it.
+    pub(crate) asked: u32,
+    /// That of the latest its task has answered: polled again after being
+    /// given.
     pub(crate) answered: u32,
     /// The blocks of the RMA its definition and icons are charged to, as a
     /// RISC OS Wimp keeps them there: a task holds no more of them than the
@@ -275,6 +275,19 @@ impl Window {
     /// The offset that takes a work-area point to the screen.
     pub(crate) const fn work_to_screen(&self) -> (i32, i32) {
         work_origin(self.visible, self.scroll)
+    }
+
+    /// What of its visible area lies on the screen `screen`, in work-area
+    /// units: none where none does.
+    pub(crate) fn on_screen_work(&self, screen: Rect) -> Option<Rect> {
+        let (dx, dy) = self.work_to_screen();
+        Some(self.visible.intersection(screen)?.moved(-dx, -dy))
+    }
+
+    /// Whether it is put wholly on the screen when next opened, wherever an
+    /// open window may go: one opening is, as RISC OS 5.30 puts it.
+    const fn brought_on(&self) -> bool {
+        self.flags & flag::OPEN == 0 || self.flags & (flag::FORCE_ONCE | flag::ON_SCREEN) != 0
     }
 
     /// The outline its furniture gives it on a desktop of `furniture`.
@@ -773,7 +786,6 @@ fn made_window(
         title,
         icons,
         invalid: Region::new(),
-        unshown: false,
         surface: None,
         shown: None,
         title_text,
@@ -782,6 +794,7 @@ fn made_window(
         parent: None,
         linkage: 0,
         children: Vec::new(),
+        asked: 0,
         answered: 0,
         workspace,
     };
@@ -852,6 +865,7 @@ pub(crate) fn open(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         parent,
         linkage,
         flags,
+        edges: crate::configure::screen_edges(os)?,
     };
     retree(os, handle, parent, |windows, screen| {
         reopen(windows, handle, placing, screen)
@@ -879,6 +893,8 @@ struct Placing {
     parent: Option<u32>,
     linkage: u32,
     flags: Option<u32>,
+    /// The screen's edges it is kept within once open.
+    edges: Edges,
 }
 
 /// `change` made to the windows, with window `handle`'s tree, and `also`'s
@@ -1010,6 +1026,9 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
     }
     let eig = os.desktop_screen().eig;
     let open = crate::with(os, |wimp| wimp.windows.shows(handle))?;
+    let ground = with_window(os, handle, |window| window.work_area_colour())?;
+    // A pixel of a surface is `&00BBGGRR`.
+    let ground = crate::colour::shown(os, ground.unwrap_or(GROUND).into())? >> 8;
     let (held, visible, scroll, shown) = with_window(os, handle, |window| {
         (
             window.surface.take(),
@@ -1029,7 +1048,7 @@ pub(crate) fn sync(os: &mut Os<'_>, handle: u32, tell: bool) -> Result<(), Fail>
     if held.is_none_or(|held| (held.width, held.height) != size) || shift != (0, 0) {
         crate::redraw::end_for(os, handle)?;
     }
-    let fitted = surface::fit(os, held, size, shift, eig);
+    let fitted = surface::fit(os, held, size, shift, eig, Some(ground));
     let (made, kept) = match fitted {
         Ok(fitted) => fitted,
         Err(fail) => {
@@ -1102,12 +1121,7 @@ fn reopen(
     }
     let keep = match placing.parent {
         Some(parent) => Keep::Within(windows.get(parent)?.work_on_screen()),
-        None => Keep::Screen(Rect::new(
-            0,
-            0,
-            (screen.width << screen.eig).cast_signed(),
-            (screen.height << screen.eig).cast_signed(),
-        )),
+        None => Keep::Screen(crate::canvas::whole(&screen), placing.edges),
     };
     let window = windows.get_mut(handle)?;
     window.parent = placing.parent;
@@ -1116,10 +1130,6 @@ fn reopen(
         window.flags = reflagged(window.flags, flags);
     }
     place(window, placing.asked, placing.scroll, keep, screen);
-    if core::mem::take(&mut window.unshown) {
-        let (shown, extent) = (window.visible_work(), window.extent);
-        window.invalid.add(shown, extent);
-    }
     window.flags = (window.flags | flag::OPEN) & !flag::FORCE_ONCE;
     if window.visible.width() == window.extent.width()
         && window.visible.height() == window.extent.height()
@@ -1135,11 +1145,26 @@ fn reopen(
     Some(())
 }
 
-/// What a window's place is kept within: the screen, its outline held on it;
-/// or, nested, its parent's work area, its visible area held in it.
+/// The edges of the screen a window is kept within.
+#[derive(Clone, Copy)]
+pub(crate) struct Edges {
+    pub(crate) left_and_top: bool,
+    pub(crate) right_and_bottom: bool,
+}
+
+impl Edges {
+    const ALL: Self = Self {
+        left_and_top: true,
+        right_and_bottom: true,
+    };
+}
+
+/// What a window's place is kept within: the screen, its outline held on it
+/// by the edges given; or, nested, its parent's work area, its visible area
+/// held in it.
 #[derive(Clone, Copy)]
 pub(crate) enum Keep {
-    Screen(Rect),
+    Screen(Rect, Edges),
     Within(Rect),
 }
 
@@ -1185,26 +1210,29 @@ pub(crate) fn place(
     );
     if window.flags & flag::NO_BOUNDS == 0 {
         window.visible = visible;
-        let (held, bounds) = match keep {
-            Keep::Screen(bounds) => (window.outline(furniture), bounds),
-            Keep::Within(bounds) => (visible, bounds),
+        let (held, bounds, edges) = match keep {
+            Keep::Screen(bounds, _) if window.brought_on() => {
+                (window.outline(furniture), bounds, Edges::ALL)
+            }
+            Keep::Screen(bounds, edges) => (window.outline(furniture), bounds, edges),
+            Keep::Within(bounds) => (visible, bounds, Edges::ALL),
         };
-        let dx = if held.x1 > bounds.x1 {
+        let dx = if edges.right_and_bottom && held.x1 > bounds.x1 {
             bounds.x1 - held.x1
         } else {
             0
         };
-        let dx = if held.x0 + dx < bounds.x0 {
+        let dx = if edges.left_and_top && held.x0 + dx < bounds.x0 {
             bounds.x0 - held.x0
         } else {
             dx
         };
-        let dy = if held.y0 < bounds.y0 {
+        let dy = if edges.right_and_bottom && held.y0 < bounds.y0 {
             bounds.y0 - held.y0
         } else {
             0
         };
-        let dy = if held.y1 + dy > bounds.y1 {
+        let dy = if edges.left_and_top && held.y1 + dy > bounds.y1 {
             bounds.y1 - held.y1
         } else {
             dy
@@ -1278,6 +1306,7 @@ pub(crate) fn open_at_front(os: &mut Os<'_>, handle: u32, at: (i32, i32)) -> Res
         parent,
         linkage,
         flags: None,
+        edges: Edges::ALL,
     };
     retree(os, handle, parent, |windows, screen| {
         reopen(windows, handle, placing, screen)
@@ -1466,6 +1495,7 @@ pub(crate) fn set_extent(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
 /// Window `handle` opened again where it stands, kept to its extent and the
 /// screen as they now are.
 pub(crate) fn reopen_in_place(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
+    let edges = crate::configure::screen_edges(os)?;
     retree(os, handle, None, |windows, screen| {
         let window = windows.get(handle)?;
         let placing = Placing {
@@ -1475,6 +1505,7 @@ pub(crate) fn reopen_in_place(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> 
             parent: window.parent,
             linkage: window.linkage,
             flags: None,
+            edges,
         };
         reopen(windows, handle, placing, screen)
     })

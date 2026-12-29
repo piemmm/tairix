@@ -22,6 +22,32 @@ pub enum Start {
     LineNumbers,
 }
 
+impl Start {
+    /// A statement's start or, but for `statement`, its middle, where numbers
+    /// are line numbers if `numbers`.
+    #[must_use]
+    pub const fn new(statement: bool, numbers: bool) -> Self {
+        match (statement, numbers) {
+            (true, true) => Self::Line,
+            (true, false) => Self::Statement,
+            (false, false) => Self::Expression,
+            (false, true) => Self::LineNumbers,
+        }
+    }
+
+    /// Whether a statement starts here.
+    #[must_use]
+    pub const fn is_statement(self) -> bool {
+        matches!(self, Self::Line | Self::Statement)
+    }
+
+    /// Whether a number here is a line number.
+    #[must_use]
+    pub const fn takes_line_numbers(self) -> bool {
+        matches!(self, Self::Line | Self::LineNumbers)
+    }
+}
+
 /// What BASIC V warns of once a typed line is tokenised.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Warnings {
@@ -34,10 +60,12 @@ pub struct Warnings {
 }
 
 /// What tokenising a line read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tokenised {
     /// The bytes of the text it read: the line, to the byte that ends it.
     pub read: usize,
+    /// Where text that went on from there would start.
+    pub next: Start,
     /// BASIC V's warnings; none for BASIC II.
     pub warnings: Warnings,
 }
@@ -68,8 +96,8 @@ pub fn tokenise(
         text,
         at: 0,
         out: &mut *out,
-        start: !matches!(start, Start::Expression | Start::LineNumbers),
-        numbers: matches!(start, Start::Line | Start::LineNumbers),
+        start: start.is_statement(),
+        numbers: start.takes_line_numbers(),
     };
     let tokenised = line
         .out
@@ -80,8 +108,13 @@ pub fn tokenise(
             Dialect::BasicV => line.basic5(),
         });
     let read = line.at;
+    let next = Start::new(line.start, line.numbers);
     match tokenised {
-        Ok(warnings) => Ok(Tokenised { read, warnings }),
+        Ok(warnings) => Ok(Tokenised {
+            read,
+            next,
+            warnings,
+        }),
         Err(error) => {
             out.truncate(kept);
             Err(error)

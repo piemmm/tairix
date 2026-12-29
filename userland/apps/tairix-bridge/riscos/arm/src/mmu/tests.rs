@@ -629,6 +629,90 @@ fn a_host_write_or_a_freed_frame_reports_every_watched_granule() {
 }
 
 #[test]
+fn a_host_s_write_of_part_of_a_frame_reports_what_it_touches_and_reaches_no_more() {
+    const GRANULE: usize = GRANULE_SIZE as usize;
+    const PAGE: usize = PAGE_SIZE as usize;
+    let (mut mmu, frame) = mapped(0xB000, RW);
+    mmu.watch(frame, u16::MAX, CODE).unwrap();
+    for (offset, length, touched) in [
+        (0, 4, 0b1),
+        (GRANULE - 1, 1, 0b1),
+        (GRANULE - 2, 4, 0b11),
+        (3 * GRANULE, 2 * GRANULE, 0b11 << 3),
+        (PAGE - 1, 1, 1 << 15),
+        (15 * GRANULE - 4, 8, 0b11 << 14),
+        (0, PAGE, u16::MAX),
+        (8, 0, 0),
+    ] {
+        let words = mmu.span_words_mut(frame, offset, length).unwrap();
+        words.fill(0xA5A5_A5A5);
+        let held = offset / 4..(offset + length).div_ceil(4);
+        assert_eq!(words.len(), held.len(), "{length} bytes from {offset}");
+        let written = mmu.words(frame).unwrap().iter().enumerate();
+        assert!(written
+            .clone()
+            .all(|(n, &word)| (word == 0xA5A5_A5A5) == held.contains(&n)));
+        mmu.span_words_mut(frame, offset, length).unwrap().fill(0);
+        let mut reported = 0;
+        mmu.take_written(CODE, |_, granules| reported |= granules);
+        assert_eq!(reported, touched, "{length} bytes from {offset}");
+    }
+    assert!(mmu.span_words_mut(frame, PAGE - 4, 8).is_none(), "past it");
+    assert!(
+        mmu.span_words_mut(Frame::new(9), 0, 4).is_none(),
+        "no frame"
+    );
+}
+
+/// The host's own way past the tables is what the TLB grants and no more: a
+/// right the page lacks, or one withheld for a debugger's watch, a guard or a
+/// range held back, is not granted however often it is asked for.
+#[test]
+fn the_host_is_granted_what_the_tlb_holds_and_nothing_withheld() {
+    use crate::bus::{Watch, Watching};
+    const AT: u32 = 0xB000;
+    let writes = Watch {
+        start: AT + 0x20,
+        length: 4,
+        watching: Watching::Writes,
+    };
+    let grants = |mmu: &mut Mmu| {
+        [(false, false), (true, false), (false, true), (true, true)].map(|(write, privileged)| {
+            mmu.grant(AT, write, privileged);
+            mmu.granted(AT, write, privileged).is_some()
+        })
+    };
+    let (mut mmu, frame) = mapped(AT, RW);
+    assert_eq!(mmu.granted(AT, false, true), None, "not looked up yet");
+    assert_eq!(grants(&mut mmu), [true; 4]);
+    assert_eq!(mmu.granted(AT + 0xFFF, true, false), Some(frame));
+    assert_eq!(mmu.granted(AT + 0x1000, true, false), None, "another page");
+    let shares_its_entry = AT + u32::try_from(TLB_ENTRIES).unwrap() * PAGE_SIZE;
+    assert_eq!(mmu.granted(shares_its_entry, true, false), None);
+    mmu.unmap(Table::Global, AT).unwrap();
+    assert_eq!(grants(&mut mmu), [false; 4], "nothing mapped");
+
+    let (mut mmu, _) = mapped(AT, READ_ONLY);
+    assert_eq!(grants(&mut mmu), [true, false, true, false]);
+    let (mut mmu, _) = mapped(AT, PRIVILEGED);
+    assert_eq!(grants(&mut mmu), [false, false, true, true]);
+
+    let reads_alone = [true, false, true, false];
+    let (mut mmu, _) = mapped(AT, RW);
+    mmu.set_watches(alloc::vec![writes]);
+    assert_eq!(grants(&mut mmu), reads_alone, "a debugger's watch");
+    let (mut mmu, _) = mapped(AT, RW);
+    mmu.set_guards(alloc::vec![writes]);
+    assert_eq!(grants(&mut mmu), reads_alone, "a guard");
+    let (mut mmu, _) = mapped(AT, RW);
+    assert_eq!(grants(&mut mmu), [true; 4]);
+    mmu.hold_back(Some(writes));
+    assert_eq!(grants(&mut mmu), reads_alone, "a range held back");
+    mmu.hold_back(None);
+    assert_eq!(grants(&mut mmu), [true; 4], "and let go");
+}
+
+#[test]
 fn a_frame_past_the_limit_is_refused_before_anything_grows() {
     let mut mmu = Mmu::new(8).unwrap();
     let slots = mmu.store.frames.slots.len();

@@ -288,7 +288,7 @@ pub mod session {
 
     /// The calibration: each message's kind, and the lines that make it
     /// the first one the last of them prints.
-    pub const CALIBRATION: [(&str, &[&str]); 11] = [
+    pub const CALIBRATION: [(&str, &[&str]); 15] = [
         ("syntax", &["DELETE"]),
         ("comma", &["DELETE 1"]),
         ("step", &["AUTO 1,0"]),
@@ -300,7 +300,14 @@ pub mod session {
         ("number", &["HELP 123"]),
         ("resident", &["LVAR"]),
         ("high", &["1 REM", "2 REM", "RENUMBER 65279,1"]),
+        ("zero", &["PRINT 1/0"]),
+        ("routine", &["PROCn"]),
+        ("array", &["OVERLAY"]),
+        ("strings", &["DIM n%(0)", "OVERLAY n%()"]),
     ];
+
+    /// What follows a message that says where its error was met.
+    const PLACES: [&[u8]; 2] = [b" in \"", b" at line "];
 
     /// The sessions `corpus` holds.
     ///
@@ -424,17 +431,23 @@ pub mod session {
     }
 
     /// A session's answer lines: each line it printed quoted, or `message`
-    /// and its kind where it is a calibration message.
+    /// and its kind where it is a calibration message, and where one says
+    /// where its error was met, that quoted after it.
     #[must_use]
     pub fn told(out: &[u8], messages: &[(&'static str, Vec<u8>)]) -> Vec<String> {
+        let message = |line: &[u8]| {
+            messages.iter().find_map(|(kind, said)| {
+                let place = line.strip_prefix(said.as_slice())?;
+                if place.is_empty() {
+                    return Some(format!("message {kind}"));
+                }
+                let placed = PLACES.iter().any(|opening| place.starts_with(opening));
+                placed.then(|| format!("message {kind} {}", quoted(place)))
+            })
+        };
         printed(out)
             .into_iter()
-            .map(
-                |line| match messages.iter().find(|(_, said)| said.as_slice() == line) {
-                    Some((kind, _)) => format!("message {kind}"),
-                    None => quoted(line),
-                },
-            )
+            .map(|line| message(line).unwrap_or_else(|| quoted(line)))
             .collect()
     }
 
@@ -547,6 +560,7 @@ mod tests {
         answers, line_number, lines, program, recorded, results, Framing, Line,
     };
     use super::language::programs;
+    use super::session::told;
     use super::unquoted;
     use alloc::string::ToString;
     use alloc::vec;
@@ -575,6 +589,24 @@ mod tests {
         ] {
             assert!(programs(corpus).is_err(), "{corpus:?}");
         }
+    }
+
+    #[test]
+    fn a_message_is_told_by_its_kind_and_the_place_it_names() {
+        let messages = [("zero", b"By zero".to_vec()), ("none", b"No".to_vec())];
+        let out = b"BASIC\n\r>PRINT 1/0\n\rBy zero\n\rBy zero in \"a\" at line 20\n\r\
+                    By zero at line 30\n\rBy zeros\n\rNo\n\r";
+        assert_eq!(
+            told(out, &messages),
+            [
+                "\">PRINT 1/0\"",
+                "message zero",
+                "message zero \" in \\x22a\\x22 at line 20\"",
+                "message zero \" at line 30\"",
+                "\"By zeros\"",
+                "message none",
+            ]
+        );
     }
 
     #[test]

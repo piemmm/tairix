@@ -5,8 +5,9 @@
 //!
 //! The workspace's words, as `src/workspace.rs` lays them out about ARGP,
 //! &8700: PAGE &866C, TOP &8670, FSA &8674, the installed libraries' list
-//! &86A0, `ON ERROR`'s line &8740, `AUTO`'s line &8748 and step &874C, and the
-//! chain of variables whose names begin `Q` at &8544.
+//! &86A0, the overlay structure's address &86A8, `ON ERROR`'s line &8740,
+//! `AUTO`'s line &8748 and step &874C, and the chain of variables whose names
+//! begin `Q` at &8544.
 
 mod common;
 
@@ -62,6 +63,46 @@ fn a_local_block_past_what_a_record_s_first_word_holds_is_unwound_whole() {
 #[test]
 fn a_library_list_overwritten_is_a_bad_program() {
     assert_says(&run("10 !&86A0=-1:PROCq\n"), "Bad program at line 10");
+}
+
+/// Its words in turn: the names' address, their number before them, the file
+/// with the room and the room's bytes.
+#[test]
+fn an_overlay_structure_overwritten_is_an_error_or_no_such_routine() {
+    /// The error each is told by, in hexadecimal; the last no program traps.
+    const ABORT: &str = "80000002\n";
+    const NO_SUCH_ROUTINE: &str = "1D\n";
+    const BAD_PROGRAM: &str = "Bad program at line 20\n";
+    for (poke, error, why) in [
+        ("!&86A8=&70000000", ABORT, "it is nowhere"),
+        ("!S%=&70000000", ABORT, "its names are"),
+        ("!S%=S%+20:S%!16=0", NO_SUCH_ROUTINE, "it lists none"),
+        ("!S%=S%+20:S%!16=3", NO_SUCH_ROUTINE, "they are empty"),
+        (
+            "S%!4=5:!S%=S%+20:S%!16=0",
+            BAD_PROGRAM,
+            "its room holds none",
+        ),
+        (
+            "H%=HIMEM:HIMEM=H%-64:FOR I%=H%-64 TO H%-4 STEP 4:!I%=0:NEXT:!S%=H%-60:!(H%-64)=-1",
+            ABORT,
+            "it lists more than there is memory for",
+        ),
+    ] {
+        let said = run(&format!(
+            "10 DIM S% 99:!&86A8=S%:S%!4=-1:ON ERROR PRINT;~ERR:END\n20 {poke}:PROCq\n"
+        ));
+        assert_eq!(said, error, "{poke}: {why}");
+    }
+}
+
+/// A routine's entry says which overlay it is in: one there never was.
+#[test]
+fn a_routine_said_to_be_in_an_overlay_there_is_not_is_no_such_routine() {
+    let said = run(
+        "10 PROCq:ON ERROR PRINT;ERR:END\n20 E%=!&8500:E%!16=2:PROCq\n30 END\n40 DEF PROCq:ENDPROC\n",
+    );
+    assert_eq!(said, "29\n");
 }
 
 #[test]

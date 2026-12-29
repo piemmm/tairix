@@ -357,6 +357,9 @@ struct Found {
 /// The four parameters, read from where R4 to R7 point.
 type Parameters = [Option<Vec<u8>>; 4];
 
+/// The addresses of no parameters.
+const NO_PARAMETERS: [u32; 4] = [0; 4];
+
 /// The longest parameter read.
 const PARAMETER_MOST: usize = 256;
 
@@ -796,11 +799,13 @@ impl Os<'_> {
         Err(self.message_trans_error(TOKEN_NOT_FOUND, name))
     }
 
-    /// The four parameters R4 to R7 point at, each to its terminator.
-    fn parameters(&mut self, regs: &Regs) -> Result<Parameters, Fail> {
+    /// The parameters at `addresses`, each to its terminator: only those
+    /// `used`, as a caller leaves what it likes for one its message has no
+    /// place for.
+    fn parameters(&mut self, addresses: [u32; 4], used: [bool; 4]) -> Result<Parameters, Fail> {
         let mut parameters: Parameters = [None, None, None, None];
-        for (slot, &address) in parameters.iter_mut().zip(&regs.r[4..8]) {
-            if address != 0 {
+        for ((slot, address), used) in parameters.iter_mut().zip(addresses).zip(used) {
+            if used && address != 0 {
                 let (text, _) = self.read_until(address, PARAMETER_MOST, scan::ends_value)?;
                 *slot = Some(text);
             }
@@ -824,12 +829,13 @@ impl Os<'_> {
         }
     }
 
-    /// The value at `found` expanded with `parameters` into the buffer at
-    /// `buffer` of `size` bytes, its terminator after: its length.
+    /// The value at `found` expanded with the parameters at `addresses` into
+    /// the buffer at `buffer` of `size` bytes, its terminator after: its
+    /// length.
     fn expand_into(
         &mut self,
         found: Found,
-        parameters: &Parameters,
+        addresses: [u32; 4],
         buffer: u32,
         size: u32,
     ) -> Result<u32, Fail> {
@@ -839,6 +845,7 @@ impl Os<'_> {
         } else {
             Vec::new()
         };
+        let parameters = self.parameters(addresses, scan::parameters_of(&value, &dictionary))?;
         let expansion = scan::Expansion {
             parameters: [0, 1, 2, 3].map(|n| parameters[n].as_deref()),
             dictionary: &dictionary,
@@ -1232,6 +1239,11 @@ fn swi(os: &mut Os<'_>, offset: u32, regs: &mut Regs) -> Result<(), Fail> {
     }
 }
 
+/// Where a lookup's parameters are.
+const fn parameters_at(regs: &Regs) -> [u32; 4] {
+    [regs.r[4], regs.r[5], regs.r[6], regs.r[7]]
+}
+
 /// `MessageTrans_Lookup`: R2 the value in place, or expanded into R2's
 /// buffer of R3 bytes; R3 its length, R1 past the token.
 fn lookup(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
@@ -1242,8 +1254,7 @@ fn lookup(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         regs.r[3] = found.length;
         return Ok(());
     }
-    let parameters = os.parameters(regs)?;
-    regs.r[3] = os.expand_into(found, &parameters, regs.r[2], regs.r[3])?;
+    regs.r[3] = os.expand_into(found, parameters_at(regs), regs.r[2], regs.r[3])?;
     Ok(())
 }
 
@@ -1267,10 +1278,9 @@ fn error_lookup(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         buffer => (buffer, regs.r[3]),
     };
     let found = os.look_up_token(regs.r[1], block.wrapping_add(4))?;
-    let parameters = os.parameters(regs)?;
     os.expand_into(
         found,
-        &parameters,
+        parameters_at(regs),
         buffer.wrapping_add(4),
         size.saturating_sub(4),
     )?;
@@ -1285,9 +1295,8 @@ fn gs_lookup(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
         return lookup(os, regs);
     }
     let found = os.look_up_token(regs.r[0], regs.r[1])?;
-    let parameters = os.parameters(regs)?;
     let temporary = os.rma_claim(regs.r[3].max(1))?;
-    let expanded = os.expand_into(found, &parameters, temporary, regs.r[3]);
+    let expanded = os.expand_into(found, parameters_at(regs), temporary, regs.r[3]);
     let result = expanded.and_then(|_| {
         let mut trans = Regs::default();
         trans.r[..3].copy_from_slice(&[temporary, regs.r[2], regs.r[3]]);

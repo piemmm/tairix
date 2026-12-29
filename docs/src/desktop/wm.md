@@ -1754,27 +1754,40 @@ fullscreen, and came back maximized still restores to where it began.
 
 ## Moving a top-level window
 
-An application never learns where its windows are.
-`WindowRequest::MoveWindow { window_id, dx, dy }` moves one of its own
-top-level windows a distance in physical pixels, kept on the work area
-(`clamped_origin`). A transient — popup, tool window or dialog — moves with
-its parent and is refused `NotSupported`; a window the user is carrying, or
-while the seat is held, `SeatBusy`; a maximized or fullscreen one `Busy`.
-Nothing answers where it went, so a move kept short by the work area, even one
-aimed far off it, tells nothing of the window's place.
+An application never learns where its windows are, but for one hosting a
+foreign desktop, whose programs lay their windows out on one screen of their
+own: the work area. `WindowRequest::PlaceWindow { window_id, x, y }` opens such
+a window with its client's top left corner there, in physical pixels from the
+work area's. It is taken before the window is first shown (`Busy` after), for a
+top-level window alone (`NotSupported` for a transient), from a bundle whose
+signed manifest declares it hosts a foreign desktop; anyone else is refused
+`PermissionDenied` and recorded (`PLACEMENT_REFUSED`, event 20058).
+
+`WindowRequest::MoveWindow { window_id, dx, dy }` then moves it a distance, and
+is refused `PermissionDenied` for a window its owner never placed. A window the
+user is carrying, or while the seat is held, is refused `SeatBusy`; a maximized
+or fullscreen one `Busy`.
+
+Placed or moved, a window is kept as reachable as one the user drags
+(`tairix_wm::reachable_origin`): its title bar on screen, with enough of it to
+take hold of. What of its owner's asking that leaves undone is told as a move,
+so the owner knows where the window is, and an owner's move and the user's may
+be made at once and add up either way round.
 
 Every move the user or the window manager makes is told the window's owner as
-`WindowEvent::Moved { window_id, dx, dy }`. The session keeps where each
+`WindowEvent::Moved { window_id, dx, dy, held }`. The session keeps where each
 top-level window's client area stood when its owner last moved it or was told
 of a move, and compares it before each delivery of owed events
 (`SessionWindows::owe_moves`), so a drag, a window kept on a work area that
 shrank, a refit and a restoration all reach the owner the same way, and its
-own move never does. A layer surface is placed by depth, so neither its
-moves nor its place among its owner's windows are told. The hold-back adds a
-window's moves into the one it holds wherever that stands, and never sheds
-it. A refused move names its distance (`PostedRequest::Move(dx, dy)`), so an
-owner keeping its own record of where a window stands can take the distance
-back.
+own move only as far as it fell short. `held` says the user has hold of the
+window yet, moving or resizing it; once they let go of one told so, or of one
+whose owner's move they were refused for, it is told a last time, however far
+it went. A layer surface is placed by depth, so neither its moves nor its place
+among its owner's windows are told. The hold-back adds a window's moves into
+the one it holds wherever that stands, `held` as last told, and never sheds it.
+A refused move names its distance (`PostedRequest::Move(dx, dy)`), so an owner
+keeping its own record of where a window stands can take the distance back.
 
 ## Restacking among one's own windows
 

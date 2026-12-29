@@ -10,12 +10,15 @@ use alloc::string::String;
 
 use tairix_abi::driver::display::MAX_DAMAGE_RECTS;
 use tairix_abi::window_ipc::{
-    KeyboardMode, ScrollAxis, ScrollBars, ScrollRequest, WindowEvent, WindowFurniture, WindowSizing,
+    KeyboardMode, ScrollAxis, ScrollBars, ScrollRequest, WindowEvent, WindowFurniture,
+    WindowSizeState, WindowSizing,
 };
+use tairix_abi::Errno;
 use tairix_display::fitted_damage;
 use tairix_geometry::{to_i32, Point, Rect, Region, Scale};
 use tairix_machines::title::fitted;
 use tairix_raster::{Pixel, Surface};
+use tairix_riscos_app::asks::{Asks, Change, Opening};
 use tairix_riscos_app::caret::Mark;
 use tairix_riscos_app::frame::{self, Scroll, Scrolling};
 use tairix_riscos_app::input::{wimp_code, ButtonOrder, Held};
@@ -39,6 +42,14 @@ use tairix_riscos_app::APP_NAME;
 
 /// The least a resizable window shrinks to, in pixels.
 const LEAST: u32 = 32;
+/// What shows of a window until its task's rows come, as `&RRGGBB`: the grey
+/// RISC OS draws windows on as a rule.
+const UNDRAWN: u32 = 0x00DD_DDDD;
+
+/// A picture of `width` by `height` pixels whose rows have yet to come.
+fn undrawn(width: u32, height: u32) -> Option<Surface> {
+    Surface::filled(width, height, opaque(UNDRAWN))
+}
 
 /// A window as its task last opened it.
 struct Told {
@@ -50,7 +61,6 @@ struct Told {
     pixels: [u32; 2],
     in_front: u32,
     caret: Option<Caret>,
-    answered: u32,
     title: String,
 }
 
@@ -65,9 +75,13 @@ impl Told {
             pixels: shown.pixels,
             in_front: shown.in_front,
             caret: shown.caret,
-            answered: shown.answered,
             title: shown_title(shown.title),
         }
+    }
+
+    /// How its task has it opened.
+    const fn stands(&self) -> Opening {
+        Opening::of(self.visible, self.scroll, self.in_front)
     }
 
     /// Where its caret is drawn in the window.
@@ -82,11 +96,11 @@ impl Told {
         (across / to_i32(self.pixels[0]).max(1)).clamp(1, 1 << DesktopScreen::EIG_MOST)
     }
 
-    /// Its scrolling as its task opened it.
-    fn scrolling(&self) -> Scrolling {
+    /// Its scrolling, scrolled to `scroll`.
+    fn scrolling(&self, scroll: [i32; 2]) -> Scrolling {
         Scrolling {
             extent: self.extent,
-            scroll: self.scroll,
+            scroll,
             furniture: self.furniture,
             unit: self.unit(),
         }
@@ -221,6 +235,29 @@ impl Opened {
     }
 }
 
+/// Why the desktop's window is not brought to where its task has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Kept {
+    /// The user has hold of it.
+    grabbed: bool,
+    /// It fills the screen.
+    fills: bool,
+    /// How the desktop last answered a move.
+    refusal: Refusal,
+}
+
+/// How the desktop refuses to move a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Refusal {
+    /// It has not.
+    #[default]
+    None,
+    /// Until it is next heard from about the window.
+    UntilHeard,
+    /// For good: it never placed the window for its task.
+    ForGood,
+}
+
 /// One Wimp window.
 pub struct WimpWindow {
     pane: WindowPane,
@@ -237,16 +274,27 @@ pub struct WimpWindow {
     /// Where the caret is drawn, and the picture's pixels under it.
     caret: Option<Mark>,
     under: alloc::vec::Vec<Pixel>,
-    /// Where the window stands on the virtual screen as the desktop has it,
-    /// which its task follows once it answers what it was asked.
-    placed: [i32; 4],
-    /// The number of the latest open asked of its task.
-    asked: u32,
+    /// Where on the virtual screen the desktop has its visible area's top
+    /// left corner.
+    placed: [i32; 2],
+    /// The OS units a pixel of the desktop's is across.
+    unit: i32,
+    /// The size the desktop has its client at, in pixels.
+    client: (u32, u32),
+    /// What keeps it where the desktop has it.
+    kept: Kept,
+    /// Where its task had it when the desktop's window was last to be brought
+    /// there, which is as near as the desktop will have it.
+    followed: Option<[i32; 2]>,
+    /// What its task is asked, one opening at a time.
+    asks: Asks,
     /// How many of the front end's windows the desktop last said stand in
     /// front of it.
     depth: Option<u32>,
     /// Who last put it somewhere in the stack the other is yet to follow.
     restacked: Option<Restacker>,
+    /// Its task put it somewhere in the stack since that was last looked at.
+    reordered: bool,
     /// The scroll bars last declared for it.
     bars: ScrollBars,
     /// What of its frame it was last declared to have.
@@ -271,18 +319,20 @@ impl WimpWindow {
         client: &mut Client,
         endpoint: u64,
         (handle, shown): (u32, &WindowShown<'_>),
-        opened: Opened,
+        (opened, screen): (Opened, DesktopScreen),
         looks: (Scale, &Theme),
     ) -> Result<Self, String> {
         let told = Told::of(shown);
         let [width, height] = told.pixels;
-        let picture = Surface::new(width, height).ok_or("no memory for its window")?;
-        let (pane, bars, furniture) = Self::desktop_window(client, endpoint, &told, opened)?;
+        let picture = undrawn(width, height).ok_or("no memory for its window")?;
+        let (pane, bars, furniture) =
+            Self::desktop_window(client, endpoint, &told, (opened, screen))?;
         let mut window = Self {
             pane,
             opened,
             picture,
             damage: Region::with_budget(MAX_DAMAGE_RECTS),
+            asks: Asks::new(shown.answered, told.stands()),
             told,
             bars,
             furniture,
@@ -290,10 +340,14 @@ impl WimpWindow {
             held: Held::default(),
             caret: None,
             under: alloc::vec::Vec::new(),
-            placed: shown.visible,
-            asked: shown.answered,
+            placed: placing::corner(shown.visible),
+            unit: placing::unit(screen),
+            client: (width, height),
+            kept: Kept::default(),
+            followed: None,
             depth: None,
             restacked: None,
+            reordered: false,
             nested: alloc::vec::Vec::new(),
             nested_owed: Region::with_budget(MAX_DAMAGE_RECTS),
             lent: false,
@@ -407,12 +461,13 @@ impl WimpWindow {
     }
 
     /// The desktop's window for `told` opened as `opened`, with the scroll
-    /// bars and furniture declared for it.
+    /// bars and furniture declared for it: one of its own where its task put
+    /// it on `screen`.
     fn desktop_window(
         client: &mut Client,
         endpoint: u64,
         told: &Told,
-        opened: Opened,
+        (opened, screen): (Opened, DesktopScreen),
     ) -> Result<(WindowPane, ScrollBars, WindowFurniture), String> {
         let [width, height] = told.pixels;
         let mode = app::mode_for(width, height);
@@ -434,13 +489,19 @@ impl WimpWindow {
                 format_args!("a window is told no keys held ({err})"),
             );
         }
-        let bars = told.scrolling().bars();
+        let bars = told.scrolling(told.scroll).bars();
         if opened.scrolls() && bars.vertical.or(bars.horizontal).is_some() {
             let _ = client.set_scroll_bars(pane.id(), bars);
         }
         let furniture = frame::furniture(told.furniture);
         if opened == Opened::Own && furniture != WindowFurniture::ALL {
             let _ = client.set_furniture(pane.id(), furniture);
+        }
+        // Once its frame is what it is to have, since that decides where in
+        // it the client lies.
+        if opened == Opened::Own {
+            let (x, y) = placing::place(placing::corner(told.visible), screen);
+            let _ = client.place_window(pane.id(), x, y);
         }
         Ok((pane, bars, furniture))
     }
@@ -457,14 +518,21 @@ impl WimpWindow {
         &mut self,
         client: &mut Client,
         endpoint: u64,
-        opened: Opened,
+        (opened, screen): (Opened, DesktopScreen),
         closing: bool,
     ) -> Result<(), String> {
         if closing {
             let _ = client.close(self.pane.id());
         }
-        let (pane, bars, furniture) = Self::desktop_window(client, endpoint, &self.told, opened)?;
+        let (pane, bars, furniture) =
+            Self::desktop_window(client, endpoint, &self.told, (opened, screen))?;
+        let [width, height] = self.told.pixels;
         self.pane = pane;
+        self.placed = placing::corner(self.told.visible);
+        self.unit = placing::unit(screen);
+        self.client = (width, height);
+        self.kept = Kept::default();
+        self.followed = None;
         self.opened = opened;
         self.bars = bars;
         self.furniture = furniture;
@@ -513,7 +581,8 @@ impl WimpWindow {
 
     /// Its parent moved `dx` across and `dy` down in pixels, taking it along.
     pub fn carried(&mut self, by: (i32, i32)) {
-        self.placed = placing::moved(self.placed, by, self.told.unit());
+        let corner = placing::shifted(self.asks.aim().corner, by, self.unit);
+        self.asks.carried(corner);
     }
 
     /// The desktop's id of the window.
@@ -532,8 +601,14 @@ impl WimpWindow {
     }
 
     /// The window as its task now opens it: its title and sizing told the
-    /// desktop where they changed.
-    pub fn told(&mut self, client: &mut Client, shown: &WindowShown<'_>, looks: (Scale, &Theme)) {
+    /// desktop where they changed. What its task is to be asked next, where
+    /// the user moved on before it answered.
+    pub fn told(
+        &mut self,
+        client: &mut Client,
+        shown: &WindowShown<'_>,
+        looks: (Scale, &Theme),
+    ) -> Option<Asked> {
         let told = Told::of(shown);
         let own = self.opened == Opened::Own;
         if own && told.title != self.told.title {
@@ -550,8 +625,8 @@ impl WimpWindow {
         {
             let _ = client.set_sizing(self.id(), told.sizing());
         }
-        let restacked = told.in_front != self.told.in_front;
-        let bars = told.scrolling().bars();
+        self.reordered |= own && told.in_front != self.told.in_front;
+        let bars = told.scrolling(told.scroll).bars();
         if self.opened.scrolls() && bars != self.bars {
             let _ = client.set_scroll_bars(self.id(), bars);
             self.bars = bars;
@@ -562,13 +637,12 @@ impl WimpWindow {
             self.furniture = furniture;
         }
         self.told = told;
-        if self.told.answered == self.asked {
-            self.follow(client);
-            // The desktop's own restack is followed first: it is what shows.
-            // A pane stands with its parent, which the desktop stacks.
-            if restacked && self.restacked.is_none() && self.opened == Opened::Own {
-                self.restacked = Some(Restacker::Task);
-            }
+        self.fit(looks);
+        let next = self.asks.answered(shown.answered, self.told.stands());
+        // The desktop's own restack is followed first: it is what shows.
+        if self.reordered && !self.asks.restacks() {
+            self.reordered = false;
+            self.restacked = self.restacked.or(Some(Restacker::Task));
         }
         let caret = self.told.caret_mark();
         if caret != self.caret {
@@ -577,6 +651,7 @@ impl WimpWindow {
             self.cover();
         }
         self.restate_nested(shown.nested, looks);
+        next.map(|ask| self.opening(ask))
     }
 
     /// It lent to the desktop's menu chain, or no longer.
@@ -584,48 +659,90 @@ impl WimpWindow {
         self.lent = lent;
     }
 
-    /// The window moved to where its task, having answered every open asked
-    /// of it, last opened it; a pane is placed from its parent instead, and
-    /// one lent to a menu chain where the chain puts it.
+    /// The desktop's window brought to where its task has it, once a place:
+    /// the desktop puts it as near as it will have it. A pane is placed from
+    /// its parent instead, and one lent to a menu chain where the chain puts
+    /// it.
     fn follow(&mut self, client: &mut Client) {
-        let wanted = self.told.visible;
-        let (dx, dy) = placing::distance(self.placed, wanted, self.told.unit());
-        if self.opened == Opened::Own && !self.lent && (dx, dy) != (0, 0) {
-            let _ = client.move_window(self.id(), dx, dy);
+        let wanted = placing::corner(self.told.visible);
+        if self.opened != Opened::Own
+            || self.lent
+            || self.kept != Kept::default()
+            || self.asks.moves()
+            || self.followed == Some(wanted)
+        {
+            return;
         }
-        self.placed = wanted;
+        let (dx, dy) = placing::distance(self.placed, wanted, self.unit);
+        // One there is no room to post is made at a later paint.
+        if (dx, dy) == (0, 0) || client.move_window(self.id(), dx, dy).is_ok() {
+            self.placed = wanted;
+            self.followed = Some(wanted);
+        }
     }
 
-    /// Its task asked to open it where it now stands, behind window `behind`
-    /// or, for -1, frontmost.
-    pub fn ask_open(&mut self, behind: u32) -> Asked {
-        self.ask_scrolled(self.told.scroll, behind)
+    /// Its task to be asked to open it behind window `behind` or, for -1,
+    /// frontmost: what to ask now, none while it has yet to answer the last.
+    pub fn ask_open(&mut self, behind: u32) -> Option<Asked> {
+        self.want(Change {
+            behind: Some(behind),
+            ..Change::default()
+        })
     }
 
-    /// Its task asked to open it where it now stands scrolled to `scroll`,
-    /// behind window `behind`.
-    fn ask_scrolled(&mut self, scroll: [i32; 2], behind: u32) -> Asked {
-        self.asked = self.asked.wrapping_add(1);
+    /// `change` to be asked of its task, as [`Self::ask_open`] asks it.
+    fn want(&mut self, change: Change) -> Option<Asked> {
+        let ask = self.asks.want(change)?;
+        Some(self.opening(ask))
+    }
+
+    /// Opening `opening`, numbered `serial`, asked of its task.
+    const fn opening(&self, (serial, opening): (u32, Opening)) -> Asked {
         Asked::Open {
             window: self.handle,
-            visible: self.placed,
-            scroll,
-            behind,
-            serial: self.asked,
+            visible: opening.visible(),
+            scroll: opening.scroll,
+            behind: opening.behind,
+            serial,
         }
     }
 
     /// What its scroll bar along `axis` asked of its task, as RISC OS asks
-    /// it.
-    fn scroll_asked(&mut self, axis: ScrollAxis, request: ScrollRequest) -> Asked {
-        match self.told.scrolling().asked(self.placed, axis, request) {
-            Scroll::Request { x, y } => Asked::Scroll {
+    /// it, from where it is to be scrolled to.
+    fn scroll_asked(&mut self, axis: ScrollAxis, request: ScrollRequest) -> Option<Asked> {
+        let aim = self.asks.aim();
+        let scrolling = self.told.scrolling(aim.scroll);
+        match scrolling.asked(aim.visible(), axis, request) {
+            Scroll::Request { x, y } => Some(Asked::Scroll {
                 window: self.handle,
                 x,
                 y,
-            },
-            Scroll::Open(scroll) => self.ask_scrolled(scroll, self.told.in_front),
+            }),
+            Scroll::Open(scroll) => self.want(Change {
+                scroll: Some(scroll),
+                ..Change::default()
+            }),
         }
+    }
+
+    /// The desktop has it at `placed`, which its task is to be asked to open
+    /// it at.
+    fn stands_at(&mut self, placed: [i32; 2]) -> Option<Asked> {
+        self.placed = placed;
+        self.want(Change {
+            corner: Some(placed),
+            ..Change::default()
+        })
+    }
+
+    /// The work area changed from `before` to `after` under it: its task to
+    /// be asked to have it where it stands there. A pane follows its parent.
+    pub fn rescreened(&mut self, before: DesktopScreen, after: DesktopScreen) -> Option<Asked> {
+        self.unit = placing::unit(after);
+        if self.opened != Opened::Own {
+            return None;
+        }
+        self.stands_at(placing::rescreened(self.placed, before, after))
     }
 
     /// Its place in the stack as the front end follows it.
@@ -645,12 +762,17 @@ impl WimpWindow {
         }
     }
 
-    /// The desktop refused to move it `dx` across and `dy` down in pixels:
-    /// the move taken back, and its task asked to open it where it stayed.
-    pub fn move_refused(&mut self, dx: i32, dy: i32) -> Asked {
+    /// The desktop refused, as `errno`, to move it `dx` across and `dy` down
+    /// in pixels: the move taken back, to be made once it may be.
+    pub fn move_refused(&mut self, errno: Errno, (dx, dy): (i32, i32)) {
         let back = (dx.saturating_neg(), dy.saturating_neg());
-        self.placed = placing::moved(self.placed, back, self.told.unit());
-        self.ask_open(self.told.in_front)
+        self.placed = placing::shifted(self.placed, back, self.unit);
+        self.followed = None;
+        self.kept.refusal = if errno == Errno::PermissionDenied {
+            Refusal::ForGood
+        } else {
+            Refusal::UntilHeard
+        };
     }
 
     /// The desktop refused to restack it, so its task is to be asked to open
@@ -766,30 +888,61 @@ impl WimpWindow {
         }
     }
 
-    /// Its window and picture brought to the size its task last showed it
-    /// at; a resize the desktop has yet to answer holds it to a later paint.
-    fn fit(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
+    /// Its picture made the size its task now shows it at, what it showed
+    /// kept until its task's rows come: every one does once its size changes,
+    /// the caret and the nested furniture drawn over them as they do.
+    fn fit(&mut self, looks: (Scale, &Theme)) {
         let [width, height] = self.told.pixels;
-        if (self.picture.width(), self.picture.height()) == (width, height) {
+        let was = (self.picture.width(), self.picture.height());
+        if was == (width, height) {
             return;
         }
-        let mode = app::mode_for(width, height);
-        if matches!(
-            self.pane.resize_with(client, &mode, &mut self.picture),
-            Fitted::Adopted
-        ) {
-            // A window's every row comes again once its size changes, the
-            // caret and the nested furniture drawn over them as they do.
-            self.under.clear();
-            self.caret = None;
-            self.relook(looks);
+        let Some(mut fitted) = undrawn(width, height) else {
+            return;
+        };
+        self.uncover();
+        let shared = was.0.min(width) as usize;
+        let rows = self.picture.pixels().chunks_exact(was.0.max(1) as usize);
+        let fresh = fitted.pixels_mut().chunks_exact_mut(width.max(1) as usize);
+        for (to, from) in fresh.zip(rows) {
+            to[..shared].copy_from_slice(&from[..shared]);
         }
+        self.picture = fitted;
+        self.damage.clear();
+        self.damage.add(Rect::new(0, 0, width, height));
+        self.under.clear();
+        self.caret = None;
+        self.relook(looks);
     }
 
-    /// What changed presented, the furniture of its nested windows drawn
-    /// where it is owed first.
+    /// Its frames made its picture's size, and the desktop's window with them
+    /// unless its task has yet to answer the size the user gave it: false
+    /// where they are not that size yet, to be presented by a later paint.
+    fn framed(&mut self, client: &mut Client) -> bool {
+        let size = (self.picture.width(), self.picture.height());
+        let mode = app::mode_for(size.0, size.1);
+        let interim = self.asks.sizes() && size != self.client;
+        if *self.pane.mode() == mode && (interim || size == self.client) {
+            return true;
+        }
+        let framed = self.pane.reframe(client, &mode, interim) == Fitted::Adopted;
+        if framed {
+            if !interim {
+                self.client = size;
+            }
+            self.damage.add(Rect::new(0, 0, size.0, size.1));
+        }
+        framed
+    }
+
+    /// The desktop's window brought to where its task has it and what changed
+    /// presented, the furniture of its nested windows drawn where it is owed
+    /// first.
     pub fn paint(&mut self, client: &mut Client, looks: (Scale, &Theme)) {
-        self.fit(client, looks);
+        self.follow(client);
+        if !self.framed(client) {
+            return;
+        }
         if !self.nested_owed.is_empty() {
             let owed = self.nested_owed.bounds();
             self.nested_owed.clear();
@@ -821,12 +974,14 @@ impl WimpWindow {
     /// it gives the desktop sent through `send`, its buttons in `order`.
     pub fn event(
         &mut self,
-        client: &mut Client,
         event: &WindowEvent,
         (order, looks): (ButtonOrder, (Scale, &Theme)),
         send: &mut impl FnMut(InputEvent),
     ) -> Option<Asked> {
         let window = self.handle;
+        if self.kept.refusal == Refusal::UntilHeard {
+            self.kept.refusal = Refusal::None;
+        }
         match *event {
             WindowEvent::Pointer { x, y, action, .. } => {
                 let at = (to_i32(x), to_i32(y));
@@ -851,13 +1006,17 @@ impl WimpWindow {
                 None
             }
             WindowEvent::CloseRequested { .. } => Some(Asked::Close { window }),
-            WindowEvent::Moved { dx, dy, .. } => {
-                self.placed = placing::moved(self.placed, (dx, dy), self.told.unit());
-                Some(self.ask_open(self.told.in_front))
+            WindowEvent::Moved { dx, dy, held, .. } => {
+                // Let go, it goes where its task had it meanwhile.
+                if core::mem::replace(&mut self.kept.grabbed, held) || held {
+                    self.followed = None;
+                }
+                if (dx, dy) == (0, 0) {
+                    return None;
+                }
+                self.stands_at(placing::shifted(self.placed, (dx, dy), self.unit))
             }
-            WindowEvent::ScrollRequested { axis, request, .. } => {
-                Some(self.scroll_asked(axis, request))
-            }
+            WindowEvent::ScrollRequested { axis, request, .. } => self.scroll_asked(axis, request),
             WindowEvent::Restacked { depth, moved, .. } => {
                 self.depth = Some(depth);
                 if moved {
@@ -868,27 +1027,20 @@ impl WimpWindow {
             WindowEvent::Resized {
                 width_px,
                 height_px,
+                state,
                 ..
             } => {
-                let mode = app::mode_for(width_px, height_px);
-                match self.pane.resize_with(client, &mode, &mut self.picture) {
-                    Fitted::Deferred => return None,
-                    Fitted::Kept | Fitted::Adopted => {}
+                self.client = (width_px, height_px);
+                let fills = state != WindowSizeState::Restored;
+                if core::mem::replace(&mut self.kept.fills, fills) != fills {
+                    self.followed = None;
                 }
-                let unit = self.told.unit();
-                let [x0, _, _, y1] = self.placed;
-                let span = |pixels: u32| {
-                    i32::try_from(pixels)
-                        .unwrap_or(i32::MAX)
-                        .saturating_mul(unit)
-                };
-                self.placed = [
-                    x0,
-                    y1.saturating_sub(span(height_px)),
-                    x0.saturating_add(span(width_px)),
-                    y1,
-                ];
-                Some(self.ask_open(self.told.in_front))
+                self.want(Change {
+                    size: Some(
+                        [width_px, height_px].map(|px| to_i32(px).saturating_mul(self.unit)),
+                    ),
+                    ..Change::default()
+                })
             }
             WindowEvent::ContentReleased { .. } => {
                 self.pane.release_frames();

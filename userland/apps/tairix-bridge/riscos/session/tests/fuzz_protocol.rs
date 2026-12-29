@@ -837,7 +837,12 @@ fn ending<'a>(rng: &mut Prng, text: &'a [u8]) -> Ending<'a> {
                     register: Register::checked(kind, number).expect("one of its kind"),
                     address: rng.next_u32(),
                     write: rng.below(2) == 0,
-                    why: *rng.pick(&[Why::NotModelled, Why::RasterEffect, Why::NotMachineMode]),
+                    why: *rng.pick(&[
+                        Why::NotModelled,
+                        Why::RasterEffect,
+                        Why::NotMachineMode,
+                        Why::DesktopPlaced,
+                    ]),
                 },
                 bits26: rng.below(2) == 0,
             }

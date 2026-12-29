@@ -170,13 +170,20 @@ pub(crate) const COMMAND: u8 = basic5::COMMAND;
 pub(crate) const STATEMENT: u8 = basic5::STATEMENT;
 
 /// BASIC's token table as the module's code holds it for `TOKENADDR`: each
-/// token's spelling, ended by its token's first byte — `&7F` or above —
-/// the one-byte tokens in order, then each prefix's two-byte tokens.
+/// spelling once, ended as recorded by its token's last byte — `&7F` or
+/// above — the one-byte tokens in order, then each prefix's two-byte tokens,
+/// then what a token with no spelling is given.
 pub(crate) mod table {
     use alloc::vec::Vec;
 
     use tairix_openbasic::basic5::{PREFIXES, SPELLINGS};
-    use tairix_openbasic::keyword::Token;
+    use tairix_openbasic::keyword::{Token, PSEUDO_LHS};
+
+    use crate::machine::len32;
+
+    /// What a token with no spelling is given, and what ends it, as recorded.
+    const UNSPELT: &str = " no such token ";
+    const UNSPELT_END: u8 = 0xFF;
 
     /// The second bytes a two-byte token may have.
     const SECONDS: core::ops::Range<u8> = 0x8E..0xAE;
@@ -186,68 +193,126 @@ pub(crate) mod table {
         PREFIXES.contains(&b)
     }
 
-    /// Every token with a spelling, in the table's order.
+    /// The token whose entry gives `token`'s spelling: another's where the
+    /// two are one keyword, as recorded.
+    const fn entered_as(token: Token) -> Token {
+        match token {
+            Token::One(super::ELSE_BLOCK) => Token::One(super::ELSE),
+            Token::One(
+                b @ (super::PTR_LHS
+                | super::PAGE_LHS
+                | super::TIME_LHS
+                | super::LOMEM_LHS
+                | super::HIMEM_LHS),
+            ) => Token::One(b & !PSEUDO_LHS),
+            Token::Two(super::STATEMENT, super::statement::INSTALL) => {
+                Token::Two(super::COMMAND, super::command::INSTALL)
+            }
+            token => token,
+        }
+    }
+
+    /// Every token with an entry, and its spelling, in the table's order.
     fn tokens() -> impl Iterator<Item = (Token, &'static str)> {
         let ones = (0x7F..=0xFF_u8).filter(|&b| !is_prefix(b)).map(Token::One);
         let twos = PREFIXES
             .into_iter()
             .flat_map(|p| SECONDS.map(move |b| Token::Two(p, b)));
         ones.chain(twos)
+            .filter(|&token| entered_as(token) == token)
             .filter_map(|token| Some((token, SPELLINGS.of_token(token)?)))
     }
 
-    /// The first byte of `token`.
-    const fn first(token: Token) -> u8 {
+    /// The last byte of `token`.
+    const fn last(token: Token) -> u8 {
         match token {
-            Token::One(b) | Token::Two(b, _) => b,
+            Token::One(b) | Token::Two(_, b) => b,
         }
+    }
+
+    /// Every entry of the table, its text and the byte that ends it.
+    fn entries() -> impl Iterator<Item = (&'static str, u8)> {
+        tokens()
+            .map(|(token, spelling)| (spelling, last(token)))
+            .chain([(UNSPELT, UNSPELT_END)])
     }
 
     /// The table's bytes.
     pub(crate) fn bytes() -> Result<Vec<u8>, alloc::collections::TryReserveError> {
         let mut out = Vec::new();
-        for (token, spelling) in tokens() {
-            out.try_reserve(spelling.len() + 1)?;
-            out.extend_from_slice(spelling.as_bytes());
-            out.push(first(token));
+        for (text, end) in entries() {
+            out.try_reserve(text.len() + 1)?;
+            out.extend_from_slice(text.as_bytes());
+            out.push(end);
         }
         Ok(out)
     }
 
     /// Where `token`'s spelling starts in the table, its second byte given
-    /// for a two-byte token.
-    pub(crate) fn offset_of(token: u8, second: Option<u8>) -> Option<u32> {
-        let wanted = match second {
+    /// for a two-byte token; the last entry's text for one with none.
+    pub(crate) fn offset_of(token: u8, second: Option<u8>) -> u32 {
+        let wanted = entered_as(match second {
             Some(b) => Token::Two(token, b),
             None => Token::One(token),
-        };
-        let mut offset = 0_u32;
-        for (token, spelling) in tokens() {
-            if token == wanted {
-                return Some(offset);
-            }
-            offset += u32::try_from(spelling.len()).ok()? + 1;
-        }
-        None
+        });
+        tokens()
+            .take_while(|&(token, _)| token != wanted)
+            .map(|(_, spelling)| len32(spelling.len()) + 1)
+            .sum()
     }
 
     #[cfg(test)]
     mod tests {
+        use alloc::vec::Vec;
+
         use super::{bytes, offset_of};
         use crate::token::{PRINT, STATEMENT};
 
+        /// The table from `token`'s text on.
+        fn from(token: u8, second: Option<u8>) -> Vec<u8> {
+            bytes().expect("memory")[offset_of(token, second) as usize..].to_vec()
+        }
+
         #[test]
-        fn a_spelling_ends_at_its_token_s_first_byte() {
-            let table = bytes().expect("memory");
-            let print = offset_of(PRINT, None).expect("PRINT") as usize;
-            assert_eq!(&table[print..print + 6], b"PRINT\xF1");
-            let sys =
-                offset_of(STATEMENT, Some(crate::token::statement::SYS)).expect("SYS") as usize;
-            assert_eq!(&table[sys..sys + 4], b"SYS\xC8");
+        fn a_spelling_ends_at_its_token_s_last_byte() {
+            assert!(from(PRINT, None).starts_with(b"PRINT\xF1"));
+            let sys = crate::token::statement::SYS;
+            let mut ended = b"SYS".to_vec();
+            ended.push(sys);
+            assert!(from(STATEMENT, Some(sys)).starts_with(&ended));
+            let entries = bytes().expect("memory");
             assert!(
-                table.iter().filter(|&&b| b >= 0x7F).count() > 150,
+                entries.iter().filter(|&&b| b >= 0x7F).count() > 150,
                 "a terminator each"
             );
+        }
+
+        #[test]
+        fn a_keyword_s_other_token_is_given_its_one_entry() {
+            use crate::token::{command, statement, COMMAND, ELSE, ELSE_BLOCK, HIMEM_LHS};
+            assert_eq!(offset_of(ELSE_BLOCK, None), offset_of(ELSE, None));
+            assert!(from(HIMEM_LHS, None).starts_with(b"HIMEM\x93"));
+            assert_eq!(
+                offset_of(STATEMENT, Some(statement::INSTALL)),
+                offset_of(COMMAND, Some(command::INSTALL))
+            );
+        }
+
+        #[test]
+        fn a_token_with_no_spelling_is_given_the_last_text() {
+            for (token, second) in [
+                (0, None),
+                (b'A', None),
+                (0x8D, None),
+                (STATEMENT, Some(b'A')),
+                (STATEMENT, Some(0xFF)),
+            ] {
+                assert_eq!(
+                    from(token, second),
+                    b" no such token \xFF",
+                    "{token:X} {second:X?}"
+                );
+            }
         }
     }
 }

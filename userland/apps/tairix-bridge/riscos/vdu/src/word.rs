@@ -95,8 +95,12 @@ fn bases(os: &mut Os<'_>, block: u32) -> Result<(), Fail> {
     let mut offset = [0; 4];
     os.read_bytes(block.wrapping_add(1), &mut offset)?;
     let offset = u32::from_le_bytes(offset);
+    let (written, shown) = (kind & 1 != 0, kind & 2 != 0);
+    if shown {
+        os.screen_placed(offset)?;
+    }
     with(os, |vdu, _| {
-        vdu.screen.set_base(kind & 1 != 0, kind & 2 != 0, offset);
+        vdu.screen.set_base(written, shown, offset);
         Ok(())
     })
 }

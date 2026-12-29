@@ -44,6 +44,7 @@ const FILE_MOST: usize = 0xE00;
 const BLOCK: u32 = APPLICATION + 0x1000;
 const BLOCK_MOST: usize = 0xF00;
 const DESCRIPTOR: u32 = APPLICATION + 0x2000;
+const DESCRIPTOR_BYTES: u32 = 16;
 const STRINGS: u32 = APPLICATION + 0x2100;
 const STRING_ROOM: u32 = 0x100;
 const OUT: u32 = APPLICATION + 0x3000;
@@ -268,10 +269,10 @@ fn message_call(kernel: &mut Kernel, rng: &mut Prng) {
             string(kernel, 1 + slot, &value)
         }
     });
-    // A descriptor is the call's to write, so none is drawn in the room
-    // the guard watches.
-    let anywhere =
-        Some(hostile(rng)).filter(|at| !(OUT..OUT + OUT_ROOM + CANARY_LEN + 16).contains(at));
+    // A descriptor is the call's to write, so none is drawn that reaches into
+    // the room the guard watches.
+    let anywhere = Some(hostile(rng))
+        .filter(|&at| !(OUT - DESCRIPTOR_BYTES + 1..OUT + OUT_ROOM + CANARY_LEN).contains(&at));
     let descriptor = *rng.pick(&[DESCRIPTOR, DESCRIPTOR, 0, anywhere.unwrap_or(DESCRIPTOR)]);
     let size = u32::try_from(rng.below(OUT_ROOM as usize)).unwrap_or(0);
     let buffer = if rng.below(6) == 0 { 0 } else { OUT };

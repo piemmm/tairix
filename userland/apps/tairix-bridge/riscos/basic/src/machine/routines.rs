@@ -6,8 +6,10 @@
 
 use alloc::vec::Vec;
 
+use super::libraries::NO_OVERLAY;
 use super::lvalue::{Lvalue, Place};
 use super::next::{Delivered, Next, Payload};
+use super::references::Known;
 use super::statements::cont;
 use super::vars::{in_name, Found};
 use super::{len32, Machine, Mode, Step};
@@ -15,7 +17,7 @@ use crate::messages::Error;
 use crate::stack::{local, Kind};
 use crate::token;
 use crate::value::{Text, Value};
-use crate::workspace::{self as ws, FN_HEAD, PROC_HEAD};
+use crate::workspace::{FN_HEAD, PROC_HEAD};
 
 /// A routine's kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,7 +36,7 @@ impl Routine {
         }
     }
 
-    const fn token(self) -> u8 {
+    pub(super) const fn token(self) -> u8 {
         match self {
             Self::Proc => token::PROC,
             Self::Fn => token::FN,
@@ -101,43 +103,110 @@ fn of_type_word(word: u32, dialect: crate::value::Dialect) -> Option<(Place, boo
 /// The most parameters a routine takes: as many as a line could name.
 const PARAMETERS_MOST: usize = 127;
 
+/// The most arguments bound without the stack.
+const ARGUMENTS_IN_PLACE: usize = 8;
+
+/// Where an entry whose parameters begin at `parameters` keeps its `index`th,
+/// or past its last the word before its body.
+fn parameter_at(parameters: u32, index: u32) -> Step<u32> {
+    if index as usize > PARAMETERS_MOST {
+        return Err(Error::StackCorrupt.into());
+    }
+    Ok(parameters.wrapping_add(8 * index))
+}
+
 /// An array pointer made `LOCAL` but not yet dimensioned, below the least a
 /// dimensioned one holds: its `DIM` takes its block from the stack.
 pub(crate) const LOCAL_ARRAY: u32 = 1;
 
 impl Machine<'_, '_> {
-    /// A call of the `routine` named by the program's text at `start` for
-    /// `length` bytes, its arguments read from the pointer; it returns to
-    /// `return_to`, or where its arguments end.
-    pub(crate) fn begin_call(
-        &mut self,
-        routine: Routine,
-        start: u32,
-        length: u32,
-        return_to: Option<u32>,
-    ) -> Step<Next> {
-        let entry = self.routine_entry(routine, start, length)?;
-        let count = self.parameter_count(entry)?;
-        let payload = Payload::of(&[routine as u32, entry, 0, count, return_to.unwrap_or(0)]);
-        if self.skip_spaces()? == b'(' {
-            self.ptr += 1;
-            if count == 0 {
+    /// A call of the `routine` named at the pointer, just past its keyword,
+    /// its arguments after its name; it returns to `return_to`, or where they
+    /// end.
+    pub(crate) fn begin_call(&mut self, routine: Routine, return_to: Option<u32>) -> Step<Next> {
+        let known = self.routine_here(routine)?;
+        if self.skip_spaces()? != b'(' {
+            if known.count != 0 {
                 return Err(Error::BadArguments.into());
             }
-            return self.next_argument(payload);
+            self.push_frame(routine, return_to)?;
+            return self.enter(known.body);
         }
-        if count != 0 {
+        self.ptr += 1;
+        if known.count == 0 {
             return Err(Error::BadArguments.into());
         }
-        self.call(routine, entry, 0, return_to)
+        if let Some(entered) = self.call_in_place(routine, known, return_to)? {
+            return Ok(entered);
+        }
+        self.next_argument(Payload::of(&[
+            routine as u32,
+            known.parameters,
+            0,
+            known.count,
+            return_to.unwrap_or(0),
+        ]))
+    }
+
+    /// The call's arguments at the pointer read, every one a number given by
+    /// value and worked out in place, and the routine entered: none, the
+    /// pointer where it was, where one is anything else.
+    fn call_in_place(
+        &mut self,
+        routine: Routine,
+        known: Known,
+        return_to: Option<u32>,
+    ) -> Step<Option<Next>> {
+        let mut bound = [None; ARGUMENTS_IN_PLACE];
+        let Some(bound) = bound.get_mut(..known.count as usize) else {
+            return Ok(None);
+        };
+        let start = self.ptr;
+        for (index, slot) in (1..).zip(bound.iter_mut()) {
+            let (address, place, returned) = self.parameter(known.parameters, index - 1)?;
+            if !returned && matches!(place, Place::Int | Place::Real) {
+                let number = self.value_in_place().and_then(|value| value.number());
+                *slot = number.map(|number| (Lvalue { address, place }, number));
+            }
+            let end = if index == known.count { b')' } else { b',' };
+            if slot.is_none() || !self.take(end)? {
+                self.ptr = start;
+                return Ok(None);
+            }
+        }
+        self.push_frame(routine, return_to)?;
+        for &(formal, number) in bound.iter().flatten() {
+            self.keep_local(formal, None)?;
+            self.write(formal, &number.into())?;
+        }
+        self.enter(known.body).map(Some)
+    }
+
+    /// The frame of a call of `routine` pushed: it returns to `return_to`,
+    /// or the pointer.
+    fn push_frame(&mut self, routine: Routine, return_to: Option<u32>) -> Step {
+        let back = return_to.unwrap_or(self.ptr);
+        let running = self.flags & super::flag::RUNNING;
+        self.push(routine.frame(), 0, &[back, self.line, running])
+    }
+
+    /// The routine of `body` run next, its overlay given the room: as
+    /// recorded, an error doing so is met where the body is.
+    fn enter(&mut self, body: Body) -> Step<Next> {
+        self.ptr = body.at;
+        self.line = super::UNSOUGHT;
+        self.flags |= super::flag::RUNNING;
+        self.mode = Mode::Statement;
+        if body.overlay != NO_OVERLAY {
+            self.bring_in(body.overlay)?;
+        }
+        Ok(Next::Moved)
     }
 
     /// The argument `payload`'s count of them says comes next, read as its
     /// parameter wants: a value, or an l-value to return to.
     fn next_argument(&mut self, payload: Payload) -> Step<Next> {
-        let entry = payload.word(1);
-        let index = payload.word(2);
-        let (_, place, returned) = self.parameter(entry, index)?;
+        let (_, place, returned) = self.parameter(payload.word(1), payload.word(2))?;
         if returned || matches!(place, Place::Array(_)) {
             return self.lvalue(cont::ARGUMENT, payload);
         }
@@ -152,7 +221,7 @@ impl Machine<'_, '_> {
         } else {
             Routine::Fn
         };
-        let entry = payload.word(1);
+        let parameters = payload.word(1);
         let index = payload.word(2);
         let count = payload.word(3);
         if index >= count || count as usize > PARAMETERS_MOST {
@@ -172,21 +241,42 @@ impl Machine<'_, '_> {
         }
         self.expect(b')', Error::BadArguments)?;
         let return_to = Some(payload.word(4)).filter(|&at| at != 0);
-        self.call(routine, entry, count, return_to)
+        self.call(routine, parameters, count, return_to)
     }
 
-    /// The catalogue entry of the routine named at `start`, made from its
-    /// `DEF` the first time it is called.
-    fn routine_entry(&mut self, routine: Routine, start: u32, length: u32) -> Step<u32> {
-        let mut name = [0; super::NAME_MOST];
-        let n = length as usize;
-        let name = name.get_mut(..n).ok_or(Error::BadCall)?;
-        self.os.as_caller().read_bytes(start, name)?;
-        let head = Self::head(routine.head())?;
-        match self.find(head, name)? {
-            Found::Entry(entry) => Ok(entry),
-            Found::Missing(link) => self.define(routine, name, link),
+    /// The routine named at the pointer, which moves past its name: its
+    /// catalogue entry is made from its `DEF` the first time it is called.
+    fn routine_here(&mut self, routine: Routine) -> Step<Known> {
+        // From its keyword, so what is remembered is a procedure's or a
+        // function's as it was.
+        let keyword = self.ptr.wrapping_sub(1);
+        if let Some((length, known)) = self.known_routine(keyword) {
+            self.ptr = keyword.wrapping_add(length);
+            return Ok(known);
         }
+        let mut name = [0; super::NAME_MOST];
+        let mut length = 0;
+        while in_name(self.peek()?) {
+            *name.get_mut(length).ok_or(Error::BadCall)? = self.next()?;
+            length += 1;
+        }
+        if length == 0 {
+            return Err(Error::BadCall.into());
+        }
+        let name = &name[..length];
+        let entry = match self.find(Self::head(routine.head())?, name)? {
+            Found::Entry(entry) => entry,
+            Found::Missing(link) => self.define(routine, name, link)?,
+        };
+        let parameters = self.parameters_at(entry)?;
+        let count = self.parameter_count(parameters)?;
+        let known = Known {
+            parameters,
+            count,
+            body: self.body(parameters, count)?,
+        };
+        self.know_routine(keyword, len32(length) + 1, known);
+        Ok(known)
     }
 
     /// The entry made for the routine `name` from its `DEF`, linked from
@@ -221,7 +311,7 @@ impl Machine<'_, '_> {
         }
         self.os.as_caller().write_word(at, 0)?;
         self.os.as_caller().write_word(at + 4, body)?;
-        self.os.as_caller().write_word(at + 8, u32::MAX)?;
+        self.os.as_caller().write_word(at + 8, def.overlay)?;
         self.os.as_caller().write_word(link, entry)?;
         Ok(entry)
     }
@@ -273,9 +363,9 @@ impl Machine<'_, '_> {
         Err(Error::StackCorrupt.into())
     }
 
-    /// How many parameters the entry at `entry` lists.
-    fn parameter_count(&mut self, entry: u32) -> Step<u32> {
-        let mut at = self.parameters_at(entry)?;
+    /// How many parameters an entry lists from `parameters`.
+    fn parameter_count(&mut self, parameters: u32) -> Step<u32> {
+        let mut at = parameters;
         let mut count = 0;
         while self.os.as_caller().read_word(at)? != 0 {
             count += 1;
@@ -287,29 +377,23 @@ impl Machine<'_, '_> {
         Ok(count)
     }
 
-    /// The `index`th parameter of the entry at `entry`: its l-value's
-    /// address, its place and whether it returns.
-    fn parameter(&mut self, entry: u32, index: u32) -> Step<(u32, Place, bool)> {
-        let at = self.parameter_at(entry, index)?;
+    /// The `index`th parameter of those an entry lists from `parameters`: its
+    /// l-value's address, its place and whether it returns.
+    fn parameter(&mut self, parameters: u32, index: u32) -> Step<(u32, Place, bool)> {
+        let at = parameter_at(parameters, index)?;
         let address = self.os.as_caller().read_word(at)?;
         let word = self.os.as_caller().read_word(at + 4)?;
         let (place, returned) = of_type_word(word, self.dialect()).ok_or(Error::StackCorrupt)?;
         Ok((address, place, returned))
     }
 
-    /// The body an entry names.
-    fn body(&mut self, entry: u32, count: u32) -> Step<u32> {
-        let at = self.parameter_at(entry, count)?;
-        Ok(self.os.as_caller().read_word(at.wrapping_add(4))?)
-    }
-
-    /// Where the entry at `entry` keeps its `index`th parameter, or past its
-    /// last the word before its body.
-    fn parameter_at(&mut self, entry: u32, index: u32) -> Step<u32> {
-        if index as usize > PARAMETERS_MOST {
-            return Err(Error::StackCorrupt.into());
-        }
-        Ok(self.parameters_at(entry)?.wrapping_add(8 * index))
+    /// The body an entry of `count` parameters from `parameters` names.
+    fn body(&mut self, parameters: u32, count: u32) -> Step<Body> {
+        let mut words = [0; 3];
+        let at = parameter_at(parameters, count)?;
+        self.os.as_caller().read_words(at, &mut words)?;
+        let [_, at, overlay] = words;
+        Ok(Body { at, overlay })
     }
 
     /// The routine called: its `count` arguments on top bound to its
@@ -318,7 +402,7 @@ impl Machine<'_, '_> {
     fn call(
         &mut self,
         routine: Routine,
-        entry: u32,
+        parameters: u32,
         count: u32,
         return_to: Option<u32>,
     ) -> Step<Next> {
@@ -343,16 +427,10 @@ impl Machine<'_, '_> {
             arguments.push(argument);
         }
         arguments.reverse();
-        let body = self.body(entry, count)?;
-        let def_line = self.line_of(body)?;
-        let back = return_to.unwrap_or(self.ptr);
-        self.push(
-            routine.frame(),
-            0,
-            &[back, self.line, self.flags & super::flag::RUNNING],
-        )?;
+        let body = self.body(parameters, count)?;
+        self.push_frame(routine, return_to)?;
         for (index, argument) in (0..).zip(&arguments) {
-            let (address, place, returned) = self.parameter(entry, index)?;
+            let (address, place, returned) = self.parameter(parameters, index)?;
             let formal = Lvalue { address, place };
             match (argument, place) {
                 (Argument::Lvalue(actual), Place::Array(element)) => {
@@ -378,17 +456,30 @@ impl Machine<'_, '_> {
                 _ => return Err(Error::BadReturnArgument.into()),
             }
         }
-        self.ptr = body;
-        self.line = def_line;
-        self.flags |= super::flag::RUNNING;
-        self.mode = Mode::Statement;
-        Ok(Next::Moved)
+        self.enter(body)
     }
 
     /// The value of `formal` saved on the stack, as `LOCAL` saves it, and it
     /// emptied; `returned`, an argument to return its value to on the way
     /// back.
     pub(crate) fn save_local(&mut self, formal: Lvalue, returned: Option<Lvalue>) -> Step {
+        self.keep_local(formal, returned)?;
+        match formal.place {
+            Place::Sib => {
+                self.os.as_caller().write_word(formal.address, 0)?;
+                self.os.as_caller().write_byte(formal.address + 4, 0)?;
+            }
+            Place::Array(_) => self
+                .os
+                .as_caller()
+                .write_word(formal.address, LOCAL_ARRAY)?,
+            _ => self.write(formal, &Value::Int(0))?,
+        }
+        Ok(())
+    }
+
+    /// The value of `formal` saved on the stack, and left in it.
+    fn keep_local(&mut self, formal: Lvalue, returned: Option<Lvalue>) -> Step {
         let dialect = self.dialect();
         let (actual, actual_place) =
             returned.map_or((0, u32::MAX), |a| (a.address, a.place.call_type(dialect)));
@@ -424,22 +515,7 @@ impl Machine<'_, '_> {
                 actual,
                 actual_place,
             ],
-        )?;
-        match formal.place {
-            Place::Sib => {
-                self.os.as_caller().write_word(formal.address, 0)?;
-                self.os.as_caller().write_byte(formal.address + 4, 0)?;
-            }
-            Place::Array(_) => self
-                .os
-                .as_caller()
-                .write_word(formal.address, LOCAL_ARRAY)?,
-            _ => {
-                let zero = Value::Int(0);
-                self.write(formal, &zero)?;
-            }
-        }
-        Ok(())
+        )
     }
 
     /// The saved value on top put back, then a returned parameter's value
@@ -509,7 +585,7 @@ impl Machine<'_, '_> {
                 Kind::LocalError => self.restore_local_error()?,
                 Kind::LocalData => self.restore_local_data()?,
                 kind if kind == routine.frame() => break,
-                Kind::Proc | Kind::Fn | Kind::Expression | Kind::Continuation => {
+                Kind::Gosub | Kind::Proc | Kind::Fn | Kind::Expression | Kind::Continuation => {
                     return Err(match routine {
                         Routine::Proc => Error::NotInProcedure,
                         Routine::Fn => Error::NotInFunction,
@@ -528,124 +604,14 @@ impl Machine<'_, '_> {
         self.flags = (self.flags & !super::flag::RUNNING) | (words[2] & super::flag::RUNNING);
         Ok(())
     }
-
-    /// The `DEF` of `routine` `name`, in the program or a library.
-    fn find_def(&mut self, routine: Routine, name: &[u8]) -> Step<Option<Def>> {
-        if let Some(def) = self.find_def_in(self.page, routine, name)? {
-            return Ok(Some(def));
-        }
-        for list in [ws::INSTALLLIST.at(), ws::LIBRARYLIST.at()] {
-            let mut library = self.os.as_caller().read_word(list)?;
-            let mut hops = 0;
-            while library != 0 && hops < LIBRARIES_MOST {
-                if let Some(def) = self.find_def_in(library.wrapping_add(4), routine, name)? {
-                    return Ok(Some(def));
-                }
-                library = self.os.as_caller().read_word(library)?;
-                hops += 1;
-            }
-        }
-        Ok(None)
-    }
-
-    /// The `DEF` of `routine` `name` among the lines from `start`.
-    fn find_def_in(&mut self, start: u32, routine: Routine, name: &[u8]) -> Step<Option<Def>> {
-        let mut line = start;
-        for _ in 0..LINES_MOST {
-            if self.byte_at(line)? != b'\r' {
-                return Err(Error::BadProgram.into());
-            }
-            if self.byte_at(line + 1)? == tairix_openbasic::program::END {
-                return Ok(None);
-            }
-            let length = u32::from(self.byte_at(line + 3)?);
-            if length < 4 {
-                return Err(Error::BadProgram.into());
-            }
-            let mut at = line + 4;
-            while self.byte_at(at)? == b' ' {
-                at += 1;
-            }
-            if self.byte_at(at)? == token::DEF {
-                at += 1;
-                while self.byte_at(at)? == b' ' {
-                    at += 1;
-                }
-                if self.byte_at(at)? == routine.token() {
-                    at += 1;
-                    let mut matched = true;
-                    for &b in name {
-                        if self.byte_at(at)? != b {
-                            matched = false;
-                            break;
-                        }
-                        at += 1;
-                    }
-                    if matched && !in_name(self.byte_at(at)?) {
-                        return Ok(Some(Def {
-                            line,
-                            after_name: at,
-                        }));
-                    }
-                }
-            }
-            line += length;
-            self.os.yield_point()?;
-        }
-        Err(Error::BadProgram.into())
-    }
-
-    /// The line holding `at`: its CR's address, zero outside the program.
-    pub(crate) fn line_of(&mut self, at: u32) -> Step<u32> {
-        let mut line = self.page;
-        for _ in 0..LINES_MOST {
-            if self.byte_at(line)? != b'\r'
-                || self.byte_at(line + 1)? == tairix_openbasic::program::END
-            {
-                break;
-            }
-            let length = u32::from(self.byte_at(line + 3)?);
-            if length < 4 {
-                break;
-            }
-            if at >= line && at < line + length {
-                return Ok(line);
-            }
-            line += length;
-        }
-        for list in [ws::INSTALLLIST.at(), ws::LIBRARYLIST.at()] {
-            let mut library = self.os.as_caller().read_word(list)?;
-            let mut hops = 0;
-            while library != 0 && hops < LIBRARIES_MOST {
-                let mut line = library.wrapping_add(4);
-                for _ in 0..LINES_MOST {
-                    if self.byte_at(line)? != b'\r'
-                        || self.byte_at(line + 1)? == tairix_openbasic::program::END
-                    {
-                        break;
-                    }
-                    let length = u32::from(self.byte_at(line + 3)?);
-                    if length < 4 {
-                        break;
-                    }
-                    if at >= line && at < line + length {
-                        return Ok(line);
-                    }
-                    line += length;
-                }
-                library = self.os.as_caller().read_word(library)?;
-                hops += 1;
-            }
-        }
-        Ok(0)
-    }
 }
 
-/// A `DEF` found: its line, and where its name ends.
+/// Where a routine's text goes on after its parameters, and the overlay it is
+/// in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Def {
-    line: u32,
-    after_name: u32,
+pub(super) struct Body {
+    at: u32,
+    overlay: u32,
 }
 
 /// An argument as the call binds it.
@@ -658,13 +624,6 @@ enum Argument {
     Value(Value),
     Lvalue(Lvalue),
 }
-
-/// The most lines a walk of a program visits: more than memory holds.
-const LINES_MOST: u32 = 1 << 24;
-
-/// The most libraries a list holds before the walk stops: a list the
-/// program overwrote cannot hold it.
-const LIBRARIES_MOST: u32 = 4096;
 
 #[cfg(test)]
 mod tests {

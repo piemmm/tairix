@@ -167,7 +167,7 @@ impl Machine<'_, '_> {
     pub(crate) fn restore_to(&mut self, payload: Payload, value: &Value) -> Step<Next> {
         let n = self.int_value(value)?;
         let line = if payload.word(0) != 0 {
-            let mut line = self.line;
+            let mut line = self.current_line()?;
             for _ in 0..n.max(0) {
                 if line == 0
                     || self.byte_at(line.wrapping_add(1))? == tairix_openbasic::program::END
@@ -401,14 +401,13 @@ impl Machine<'_, '_> {
         Ok(self.os.as_caller().write_word(pointer_at, array)?)
     }
 
-    /// Each local array dimensioned on top let go, as RISC OS 5 lets go
-    /// those a loop's body dimensioned when the loop's end is reached: an
-    /// array whose pointer still names its block undimensioned again.
-    pub(crate) fn release_local_arrays(&mut self) -> Step {
-        while let Some(header) = self.top_header()? {
-            if (header.kind, header.aux) != (Kind::LocalBlock, block::ARRAY) {
-                break;
-            }
+    /// The local array whose block is on top let go, where one is: it is
+    /// undimensioned again if its pointer still names that block.
+    pub(crate) fn release_local_array(&mut self) -> Step<bool> {
+        let on_top = self
+            .top_header()?
+            .is_some_and(|top| (top.kind, top.aux) == (Kind::LocalBlock, block::ARRAY));
+        if on_top {
             let record = self.sp + crate::stack::LONG_HEADER;
             let pointer_at = self.os.as_caller().read_word(record)?;
             if self.os.as_caller().read_word(pointer_at)? == record + 4 {
@@ -416,7 +415,7 @@ impl Machine<'_, '_> {
             }
             self.drop_top()?;
         }
-        Ok(())
+        Ok(on_top)
     }
 
     // SWAP.
@@ -468,9 +467,12 @@ impl Machine<'_, '_> {
 
     // CLEAR and the memory pointers.
 
-    /// `CLEAR`: every variable but the resident integers forgotten, the
-    /// heap emptied and the stack with it.
+    /// `CLEAR`: every variable but the resident integers forgotten, with the
+    /// routines and libraries found, and `DATA` read from its first again.
+    /// As recorded, what is on the stack goes on: loops, routines and the
+    /// error handler.
     pub(crate) fn clear(&mut self) -> Step {
+        self.forget_references();
         self.fsa = self.lomem;
         self.os.as_caller().write_word(ws::FSA.at(), self.lomem)?;
         self.os
@@ -478,7 +480,13 @@ impl Machine<'_, '_> {
         for slot in [ws::LOCALARLIST, ws::LIBRARYLIST, ws::OVERPTR] {
             self.os.as_caller().write_word(slot.at(), 0)?;
         }
-        self.os.as_caller().write_word(reg::DATA.at(), 0)?;
+        Ok(self.os.as_caller().write_word(reg::DATA.at(), 0)?)
+    }
+
+    /// Everything a program left forgotten, as one starts or changes: its
+    /// variables, its error handler and the stack.
+    pub(crate) fn start_afresh(&mut self) -> Step {
+        self.clear()?;
         self.os.as_caller().write_word(reg::ON_ERROR.at(), 0)?;
         self.sp = self.himem;
         Ok(())
@@ -504,31 +512,19 @@ impl Machine<'_, '_> {
         self.clear()
     }
 
-    /// `HIMEM` set: where the stack starts, only while the stack holds
-    /// nothing but the statement's own work.
+    /// `HIMEM` set: where the stack starts, which empties it, as recorded.
     pub(crate) fn set_himem(&mut self, himem: u32) -> Step {
         let limit = self.os.as_caller().read_word(ws::MEMLIMIT.at())?;
         if !himem.is_multiple_of(4) || himem > limit || himem < self.fsa.saturating_add(MARGIN) {
             return Err(Error::InsufficientMemory.into());
         }
-        let in_use = self.himem - self.sp;
-        let sp = himem.checked_sub(in_use).ok_or(Error::InsufficientMemory)?;
-        if sp < self.fsa.saturating_add(MARGIN) {
-            return Err(Error::InsufficientMemory.into());
-        }
-        self.move_stack(sp, in_use)?;
+        self.sp = himem;
         self.himem = himem;
         self.os.as_caller().write_word(ws::HIMEM.at(), himem)?;
-        Ok(())
-    }
-
-    /// The stack's `bytes` moved to start at `sp`.
-    fn move_stack(&mut self, sp: u32, bytes: u32) -> Step {
-        if bytes > 0 {
-            self.os.as_caller().copy_bytes(self.sp, sp, bytes)?;
-        }
-        self.sp = sp;
-        Ok(())
+        Ok(self
+            .os
+            .as_caller()
+            .write_word(reg::ON_ERROR_SP.at(), himem)?)
     }
 
     /// `END=`: the memory BASIC runs in changed through the Wimp's slot,
@@ -536,12 +532,14 @@ impl Machine<'_, '_> {
     /// recorded. The stack is moved below `end` before a slot shrinks from
     /// under it, and to the top once the slot is changed.
     pub(crate) fn set_end(&mut self, end: u32) -> Step {
+        // Refused first, though the slot may stay and the stack with it.
+        self.pointers_into_stack()?;
         if end < self.fsa.saturating_add(MARGIN) {
             return Err(Error::InsufficientMemory.into());
         }
         let size = end.checked_sub(ws::BASE).ok_or(Error::InsufficientMemory)?;
         if end < self.himem {
-            self.set_himem(end & !3)?;
+            self.move_stack(end & !3)?;
         }
         let mut regs = tairix_riscos_kernel::os::Regs::default();
         regs.r[..2].copy_from_slice(&[size, u32::MAX]);
@@ -556,6 +554,6 @@ impl Machine<'_, '_> {
             return Err(Error::InsufficientMemory.into());
         }
         self.os.as_caller().write_word(ws::MEMLIMIT.at(), top)?;
-        self.set_himem(top)
+        self.move_stack(top)
     }
 }

@@ -2,16 +2,20 @@
 //! §9.1), kept in CMOS as RISC OS 5.30 keeps them, each field exclusive-ored
 //! with its default so a cleared CMOS gives it, and a value past what a
 //! field holds made the nearest it does rather than refused. The Wimp reads
-//! them as it needs them: a drag's and a double click's measures, the
-//! auto-scroll delay, and the sprite pools' precedence. The rest are the
-//! TAIRiX desktop's own to decide — its font, its icon bar, its furniture —
-//! and are kept for the session's programs to read.
+//! them as it needs them: which edges of the screen a window may cross, a
+//! drag's and a double click's measures, the auto-scroll delay, and the
+//! sprite pools' precedence. The rest are the TAIRiX desktop's own to
+//! decide — its font, its icon bar, its furniture — and are kept for the
+//! session's programs to read.
 
+use tairix_riscos_kernel::cmos::WIMP_FLAGS;
 use tairix_riscos_kernel::module::{Asked, Command, Refused};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 use tairix_riscos_kernel::swi::os::read_unsigned::DECIMAL;
 use tairix_riscos_kernel::swi::os::READ_UNSIGNED;
 use tairix_riscos_kernel::swi::X;
+
+use crate::window::Edges;
 
 /// How a keyword's value is kept.
 #[derive(Clone, Copy)]
@@ -43,7 +47,7 @@ enum Kept {
 const RATES: [u32; 8] = [0, 20, 50, 100, 200, 500, 1000, 2000];
 
 const FLAGS: Kept = Kept::Field {
-    at: 0xC5,
+    at: WIMP_FLAGS,
     shift: 0,
     bits: 8,
 };
@@ -337,6 +341,17 @@ fn set_bits(os: &mut Os<'_>, at: u8, shift: u32, bits: u32, value: u32) -> Resul
     let mask = ((1 << bits) - 1) << shift;
     let byte = (cmos(os, at)? & !mask) | ((value << shift) & mask);
     os.write_cmos(at, byte.to_le_bytes()[0])
+}
+
+/// The edges of the screen an open window is kept within, as configured.
+pub(crate) fn screen_edges(os: &mut Os<'_>) -> Result<Edges, Fail> {
+    const OFF_RIGHT_AND_BOTTOM: u32 = 1 << 5;
+    const OFF_LEFT_AND_TOP: u32 = 1 << 6;
+    let flags = read(os, FLAGS)?;
+    Ok(Edges {
+        left_and_top: flags & OFF_LEFT_AND_TOP == 0,
+        right_and_bottom: flags & OFF_RIGHT_AND_BOTTOM == 0,
+    })
 }
 
 /// The measures of a drag and a double click as configured, in

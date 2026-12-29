@@ -390,6 +390,25 @@ fn an_ended_context_gives_back_its_slot_buffers_and_values() {
 }
 
 #[test]
+fn a_context_s_value_lent_comes_back_to_it_with_its_end() {
+    let mut s = session();
+    let first = s.kernel.os().context();
+    launched(&mut s, Bits::Bit32, SLOT_BYTES);
+    let ended = Rc::new(Cell::new(0));
+    let mut os = s.kernel.os();
+    os.hold_context_extension(Marker(Rc::clone(&ended)), marker_ended)
+        .expect("held");
+    let lent = os.lend_extension::<Marker>().expect("lent");
+    os.take_back(lent);
+    os.end_context(first).expect("ended");
+    assert_eq!(ended.get(), 1, "the end it was held with run");
+    assert!(
+        s.kernel.os().extension::<Marker>().is_none(),
+        "the first context was given none"
+    );
+}
+
+#[test]
 fn a_context_s_name_is_never_given_to_another() {
     let mut s = session();
     let first = s.kernel.os().context();

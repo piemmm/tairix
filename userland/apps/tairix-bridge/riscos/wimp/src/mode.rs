@@ -132,9 +132,10 @@ fn shape(os: &mut Os<'_>, mode: u32) -> Result<Option<[u32; 5]>, Fail> {
 }
 
 /// The desktop's screen followed at task `task`'s poll: where it changed
-/// since a poll last looked, every open window kept to it and drawn again
-/// and every task told as of a mode change; and, where `task`'s context
-/// does not show it yet, made its screen, as a mode change makes it.
+/// since a poll last looked, every open window drawn again and every task
+/// told as of a mode change, then asked to open its windows; and, where
+/// `task`'s context does not show it yet, made its screen, as a mode change
+/// makes it.
 pub(crate) fn follow_desktop_screen(os: &mut Os<'_>, task: u32) -> Result<(), Fail> {
     let now = os.desktop_screen();
     if crate::with(os, |wimp| core::mem::replace(&mut wimp.screen_seen, now))? != now {
@@ -153,6 +154,7 @@ pub(crate) fn follow_desktop_screen(os: &mut Os<'_>, task: u32) -> Result<(), Fa
             crate::window::reopen_in_place(os, handle)?;
         }
         changed(os)?;
+        crate::shown::ask_all_again(os)?;
     }
     let shown = crate::with_tasks(os, |tasks| {
         let task = tasks.task_mut(task)?;

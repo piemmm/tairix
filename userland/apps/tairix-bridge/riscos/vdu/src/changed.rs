@@ -21,20 +21,19 @@ const EMPTY: [u32; 4] = [0x7FFF_FFFF, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0000];
 
 /// Widens the box over `rect`, while the box is enabled.
 pub(crate) fn cover(os: &mut Os<'_>, rect: Rect) -> Result<(), Fail> {
-    let (words, at) = os.page_words_mut(BOX, EMPTY.len() + 1)?;
-    if words[at] & ENABLED == 0 {
+    let words = os.page_words_mut(BOX, EMPTY.len() + 1)?;
+    let [flags, left, bottom, right, top] = words else {
+        return Ok(());
+    };
+    if *flags & ENABLED == 0 {
         return Ok(());
     }
-    let mut widen = |i: usize, value: i32, smaller: bool| {
-        let old = words[at + i].cast_signed();
-        if (smaller && value < old) || (!smaller && value > old) {
-            words[at + i] = value.cast_unsigned();
-        }
-    };
-    widen(1, rect.left, true);
-    widen(2, rect.bottom, true);
-    widen(3, rect.right, false);
-    widen(4, rect.top, false);
+    for (edge, value) in [(left, rect.left), (bottom, rect.bottom)] {
+        *edge = edge.cast_signed().min(value).cast_unsigned();
+    }
+    for (edge, value) in [(right, rect.right), (top, rect.top)] {
+        *edge = edge.cast_signed().max(value).cast_unsigned();
+    }
     Ok(())
 }
 

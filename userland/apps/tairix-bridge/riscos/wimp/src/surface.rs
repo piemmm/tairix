@@ -4,8 +4,11 @@
 //! that only privileged code reaches. A redraw switches the VDU drivers'
 //! output to it, so what is drawn stays for the front end to show. As the
 //! window scrolls or changes size, what was drawn is moved to where its
-//! work area now shows, so only what is newly shown is drawn again; a closed
-//! window gives its surface back.
+//! work area now shows, so only what is newly shown is drawn again, and what a
+//! change of size adds shows the window's ground until it is; a closed window
+//! gives its surface back.
+
+use core::ops::Range;
 
 use tairix_image::{sprite_area, SpriteMode, SPRITE_HEADER_LEN as SPRITE_HEADER};
 use tairix_riscos_kernel::desktop::{Depth, DesktopScreen};
@@ -52,6 +55,19 @@ impl Surface {
     }
 }
 
+/// The pixels of a surface that what was shown before was kept in.
+struct Kept {
+    columns: Range<u32>,
+    rows: Range<u32>,
+}
+
+impl Kept {
+    const NOTHING: Self = Self {
+        columns: 0..0,
+        rows: 0..0,
+    };
+}
+
 /// The bytes a surface of `width` by `height` pixels takes.
 fn bytes_for(width: u32, height: u32) -> Option<u32> {
     width
@@ -62,8 +78,9 @@ fn bytes_for(width: u32, height: u32) -> Option<u32> {
 
 /// A surface of `width` by `height` pixels, a pixel `1 << eig` OS units:
 /// a new area, or `now`'s grown or shrunk, what it shows moved by `shift`
-/// pixels and kept where it overlaps. The second value says whether what it
-/// held was kept: where there was no room to move it, it holds nothing.
+/// pixels and kept where it overlaps. Of another size, the rest of it shows
+/// `ground`, a pixel, where one is given. The second value says whether what
+/// it held was kept: where there was no room to move it, it holds nothing.
 ///
 /// Where it fails, the area it leaves holding nothing — `now`'s, or one made
 /// for it — is given back, so a window that could not be shown loses no
@@ -74,9 +91,10 @@ pub(crate) fn fit(
     size: (u32, u32),
     shift: (i32, i32),
     eig: u32,
+    ground: Option<u32>,
 ) -> Result<(Surface, bool), Fail> {
     let mut made = now;
-    let fitted = refit(os, &mut made, size, shift, eig);
+    let fitted = refit(os, &mut made, size, shift, eig, ground);
     if fitted.is_err() {
         if let Some(surface) = made {
             // Its failure is the one reported; this is only tidying up.
@@ -93,36 +111,65 @@ fn refit(
     (width, height): (u32, u32),
     shift: (i32, i32),
     eig: u32,
+    ground: Option<u32>,
 ) -> Result<(Surface, bool), Fail> {
     let bytes = bytes_for(width, height).ok_or_else(|| os.no_memory())?;
-    let Some(now) = *held else {
-        let surface = create(os, bytes, width, height)?;
-        *held = Some(surface);
-        write_headers(os, surface, eig)?;
-        return Ok((surface, false));
-    };
-    if (now.width, now.height) == (width, height) {
+    let was = *held;
+    if let Some(now) = was.filter(|now| (now.width, now.height) == (width, height)) {
         if shift == (0, 0) {
             return Ok((now, true));
         }
         let kept = carry(os, now, now, shift)?;
-        return Ok((now, kept));
+        return Ok((now, !kept.rows.is_empty()));
     }
     // An area reserves no more than it holds, so one of another size is made
     // again at it, what it kept carried across.
     let made = create(os, bytes, width, height)?;
-    let carried = write_headers(os, made, eig).and_then(|()| carry(os, now, made, shift));
-    let released = release(os, now);
+    let carried = write_headers(os, made, eig).and_then(|()| match was {
+        Some(was) => carry(os, was, made, shift),
+        None => Ok(Kept::NOTHING),
+    });
+    let released = was.map_or(Ok(()), |was| release(os, was));
     *held = Some(made);
     let kept = carried?;
     released?;
-    Ok((made, kept))
+    if let Some(ground) = ground {
+        lay_ground(os, made, &kept, ground)?;
+    }
+    Ok((made, !kept.rows.is_empty()))
+}
+
+/// `ground` over all of `surface` but what was `kept` in it.
+fn lay_ground(os: &mut Os<'_>, surface: Surface, kept: &Kept, ground: u32) -> Result<(), Fail> {
+    let row = |y: u32| surface.pixels() + y * surface.stride();
+    let Kept { columns, rows } = kept;
+    lay(os, row(0), rows.start * surface.width, ground)?;
+    for y in rows.clone() {
+        lay(os, row(y), columns.start, ground)?;
+        let after = row(y) + columns.end * PIXEL;
+        lay(os, after, surface.width - columns.end, ground)?;
+    }
+    let below = (surface.height - rows.end) * surface.width;
+    lay(os, row(rows.end), below, ground)
+}
+
+/// `count` pixels of `ground` from `at` on.
+fn lay(os: &mut Os<'_>, mut at: u32, mut count: u32, ground: u32) -> Result<(), Fail> {
+    while count > 0 {
+        let words = os.page_words_mut(at, count as usize)?;
+        words.fill(ground);
+        let laid = crate::len32(words.len());
+        at += laid * PIXEL;
+        count -= laid;
+        os.yield_point()?;
+    }
+    Ok(())
 }
 
 /// What of `from` a surface `to` shows, moved by `shift`, copied into it,
-/// in place where the two are one: whether any of it was. A pixel (x, y) of
+/// in place where the two are one: where in `to` it is. A pixel (x, y) of
 /// `to` shows `from`'s at (x + dx, y + dy).
-fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> Result<bool, Fail> {
+fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> Result<Kept, Fail> {
     let span = |old: u32, new: u32, shift: i32| {
         let first_new = (-shift).max(0).cast_unsigned();
         let first_old = shift.max(0).cast_unsigned();
@@ -134,7 +181,7 @@ fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> R
     let (new_x, old_x, across) = span(from.width, to.width, dx);
     let (new_y, old_y, down) = span(from.height, to.height, dy);
     if across == 0 || down == 0 {
-        return Ok(false);
+        return Ok(Kept::NOTHING);
     }
     let source = |row: u32| from.pixels() + (old_y + row) * from.stride() + old_x * PIXEL;
     let target = |row: u32| to.pixels() + (new_y + row) * to.stride() + new_x * PIXEL;
@@ -145,7 +192,10 @@ fn carry(os: &mut Os<'_>, from: Surface, to: Surface, (dx, dy): (i32, i32)) -> R
         let row = if backward { down - 1 - step } else { step };
         os.copy_bytes(source(row), target(row), across * PIXEL)?;
     }
-    Ok(true)
+    Ok(Kept {
+        columns: new_x..new_x + across,
+        rows: new_y..new_y + down,
+    })
 }
 
 /// A new area of `bytes` for a surface of `width` by `height`.

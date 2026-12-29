@@ -2192,12 +2192,92 @@ pub(crate) const fn cargo_profile(profile: tairix_mkimage::ImageProfile) -> Prof
     }
 }
 
-/// Where the kernel an image of `profile` carries is built.
-fn kernel_elf(ctx: &Context, profile: tairix_mkimage::ImageProfile) -> PathBuf {
-    ctx.target_dir()
-        .join("aarch64-unknown-none")
-        .join(cargo_profile(profile).dir())
-        .join(KERNEL_PACKAGE)
+/// One build of the freestanding aarch64 kernel in the profile its image
+/// names. What it runs and where it leaves the kernel are of one target
+/// directory, so no build is read from another's.
+struct KernelBuild {
+    target_dir: PathBuf,
+    profile: tairix_mkimage::ImageProfile,
+    boots: KernelBoots,
+}
+
+/// What a [`KernelBuild`] boots.
+#[derive(Clone, Copy)]
+enum KernelBoots {
+    /// The flashable image's board.
+    Image,
+    /// QEMU's `virt` board, for `run`.
+    Virt,
+}
+
+impl KernelBuild {
+    const TRIPLE: &str = "aarch64-unknown-none";
+
+    /// The kernel the flashable image of `profile` carries.
+    fn image(ctx: &Context, profile: tairix_mkimage::ImageProfile) -> Self {
+        Self {
+            target_dir: ctx.target_dir(),
+            profile,
+            boots: KernelBoots::Image,
+        }
+    }
+
+    /// The kernel an interactive session of the image of `profile` boots, in
+    /// a directory of its own so the image's stays cached.
+    fn virt(ctx: &Context, profile: tairix_mkimage::ImageProfile) -> Self {
+        Self {
+            target_dir: ctx.target_dir().join("virt-kernel"),
+            profile,
+            boots: KernelBoots::Virt,
+        }
+    }
+
+    /// The invocation that builds it, against its image's CPU floor. The
+    /// floor's `rustflags` *replace* the shared `.cargo/config.toml` block, so
+    /// they carry the base flags too (`CpuFloor::rustflags`).
+    fn command(&self, ctx: &Context) -> std::process::Command {
+        let floor = crate::floor::floor_for_image(match self.boots {
+            KernelBoots::Image => crate::floor::ImageKind::AArch64Generic,
+            KernelBoots::Virt => crate::floor::ImageKind::AArch64Virt,
+        });
+        let mut cmd = ctx.cargo();
+        cmd.args(["build", "--locked"])
+            .args(cargo_profile(self.profile).args())
+            .args(["-p", KERNEL_PACKAGE, "--target", Self::TRIPLE])
+            .arg("--target-dir")
+            .arg(&self.target_dir)
+            .args(kernel_diag_feature_args(self.profile))
+            .env("CARGO_ENCODED_RUSTFLAGS", floor.encoded_rustflags());
+        if matches!(self.boots, KernelBoots::Virt) {
+            cmd.env("TAIRIX_KERNEL_BOARD", "virt");
+        }
+        cmd
+    }
+
+    /// Where it leaves the kernel.
+    fn elf(&self) -> PathBuf {
+        self.target_dir
+            .join(Self::TRIPLE)
+            .join(cargo_profile(self.profile).dir())
+            .join(KERNEL_PACKAGE)
+    }
+
+    /// The kernel built for `step`, and read.
+    ///
+    /// # Errors
+    ///
+    /// A failed build, or a kernel that could not be read.
+    fn build(&self, ctx: &Context, step: &str) -> Result<Vec<u8>, String> {
+        let (triple, dir) = (Self::TRIPLE, cargo_profile(self.profile).dir());
+        ctx.run_with_timeout(
+            &format!("{step} kernel build ({triple}, {dir})"),
+            self.command(ctx),
+            LONG_BUILD_COMMAND_TIMEOUT,
+        )?;
+        let elf = self.elf();
+        std::fs::read(&elf)
+            .map_err(|e| format!("{step} cannot read kernel ELF {}: {e}", elf.display()))
+    }
 }
 
 /// The kernel features that make up the debug image's diagnostics: the
@@ -2234,7 +2314,9 @@ fn kernel_diag_feature_args(profile: tairix_mkimage::ImageProfile) -> &'static [
 
 fn run_image(ctx: &Context, args: &[OsString]) -> Result<(), String> {
     let parsed = parse_image_args(args)?;
-    let elf = parsed.boot.then(|| kernel_elf(ctx, parsed.kind.profile()));
+    let elf = parsed
+        .boot
+        .then(|| KernelBuild::image(ctx, parsed.kind.profile()).elf());
     let image = build_platform_image(ctx, parsed)?;
     let Some(elf) = elf else { return Ok(()) };
     let label = format!("image: boot {}", image.display());
@@ -2538,38 +2620,10 @@ fn build_platform_image(ctx: &Context, args: ImageArgs) -> Result<PathBuf, Strin
     //    `debug_assertions`-on kernel so the console diverts the boot-log
     //    stream to the UART, the shippable `installer` image gets an
     //    optimised `--release` kernel that renders the log on screen.
-    let (build_profile_args, kernel_profile_dir) =
-        (cargo_profile(profile).args(), cargo_profile(profile).dir());
-    // The flashable image is the universal ARM media, so its kernel builds
-    // against that image's CPU floor. Injecting the floor's `rustflags` via
-    // `CARGO_ENCODED_RUSTFLAGS` *replaces* the shared `.cargo/config.toml`
-    // block, so the floor carries the base flags too (`CpuFloor::rustflags`);
-    // a baseline floor reproduces the config byte-for-byte.
-    let floor = crate::floor::floor_for_image(crate::floor::ImageKind::AArch64Generic);
-    let mut cmd = ctx.cargo();
-    cmd.arg("build").arg("--locked");
-    cmd.args(build_profile_args);
-    cmd.args(["-p", KERNEL_PACKAGE, "--target", "aarch64-unknown-none"]);
-    cmd.args(kernel_diag_feature_args(profile));
-    cmd.env("CARGO_ENCODED_RUSTFLAGS", floor.encoded_rustflags());
-    // A bare-metal kernel build from a clean `target/` can legitimately
-    // outrun an incremental host compile pass; see `LONG_BUILD_COMMAND_TIMEOUT`.
-    ctx.run_with_timeout(
-        &format!("image: kernel build (aarch64-unknown-none, {kernel_profile_dir})"),
-        cmd,
-        LONG_BUILD_COMMAND_TIMEOUT,
-    )?;
+    let kernel_elf = KernelBuild::image(ctx, profile).build(ctx, "image:")?;
 
     // 2. Resolve the pinned firmware inputs, then assemble the image.
     let (_, firmware) = staged_pi_firmware(ctx, firmware_dir, FirmwareFor::Image)?;
-
-    let kernel_path = kernel_elf(ctx, profile);
-    let kernel_elf = std::fs::read(&kernel_path).map_err(|e| {
-        format!(
-            "image: cannot read kernel ELF {}: {e}",
-            kernel_path.display()
-        )
-    })?;
 
     // Cross-compile and sign the autoloaded `/System/Drivers/` bundles the
     // image ships, then install them into the read-only `/System` store.
@@ -2697,44 +2751,14 @@ fn build_virt_run_kernel(
     ctx: &Context,
     profile: tairix_mkimage::ImageProfile,
 ) -> Result<PathBuf, String> {
-    let (build_profile_args, kernel_profile_dir) =
-        (cargo_profile(profile).args(), cargo_profile(profile).dir());
-    let target_dir = ctx.target_dir().join("virt-kernel");
-    // The `run` development kernel targets the QEMU `virt` board (not shipped
-    // hardware); it builds against that image's CPU floor, injected the same
-    // way as the flashable image's kernel so both go through one definition.
-    let floor = crate::floor::floor_for_image(crate::floor::ImageKind::AArch64Virt);
-    let mut cmd = ctx.cargo();
-    cmd.arg("build").arg("--locked");
-    cmd.args(build_profile_args);
-    cmd.args([
-        "-p",
-        "tairix-kernel",
-        "--target",
-        "aarch64-unknown-none",
-        "--target-dir",
-    ]);
-    cmd.arg(&target_dir);
-    cmd.args(kernel_diag_feature_args(profile));
-    cmd.env("TAIRIX_KERNEL_BOARD", "virt");
-    cmd.env("CARGO_ENCODED_RUSTFLAGS", floor.encoded_rustflags());
-    // Same clean-rebuild cost as the flashable image's kernel build above.
-    ctx.run_with_timeout(
-        &format!("run: virt kernel build (aarch64-unknown-none, {kernel_profile_dir})"),
-        cmd,
-        LONG_BUILD_COMMAND_TIMEOUT,
-    )?;
-    let elf_path = kernel_elf(ctx, profile);
-    let elf = std::fs::read(&elf_path).map_err(|e| {
-        format!(
-            "run: cannot read virt kernel ELF {}: {e}",
-            elf_path.display()
-        )
-    })?;
+    let build = KernelBuild::virt(ctx, profile);
+    let elf = build.build(ctx, "run: virt")?;
     let boot_image =
         tairix_mkimage::elfflat::elf_to_flat(&elf, tairix_mkimage::elfflat::VIRT_KERNEL_LOAD_ADDR)
             .map_err(|e| format!("run: {e}"))?;
-    let out = target_dir.join(format!("tairix-kernel-virt-{}.img", profile.label()));
+    let out = build
+        .target_dir
+        .join(format!("tairix-kernel-virt-{}.img", profile.label()));
     tairix_mkimage::replace_file(&out, &boot_image)
         .map_err(|e| format!("run: cannot write {}: {e}", out.display()))?;
     Ok(out)
@@ -2861,9 +2885,9 @@ mod tests {
         gate_image_args, host_build_command, host_clippy, host_command, host_order_args, host_pass,
         image_drivers, kernel_diag_feature_args, libtest, parse_image_args, parse_run_args,
         parse_test_options, run_session_spec, CiStage, Command, Filter, HostLane, HostRun,
-        HostStep, LongStep, PassOrder, Path, RunBudget, RunMachine, CI_STAGES, CI_TEST_ARGS,
-        DEFAULT_RUN_CPUS, DOCS_RUSTDOCFLAGS, PI_FIRMWARE_ENV, PLATFORM_IMAGE_DRIVER_STORE,
-        STATIC_GATES,
+        HostStep, KernelBuild, LongStep, PassOrder, Path, PathBuf, RunBudget, RunMachine,
+        CI_STAGES, CI_TEST_ARGS, DEFAULT_RUN_CPUS, DOCS_RUSTDOCFLAGS, PI_FIRMWARE_ENV,
+        PLATFORM_IMAGE_DRIVER_STORE, STATIC_GATES,
     };
     use crate::commands::soak::{Budget, NIGHTLY};
     use crate::Context;
@@ -3493,6 +3517,51 @@ mod tests {
             tairix_itest_harness::pie::Profile::Release,
             "the installer image must build optimised"
         );
+    }
+
+    /// Each kernel is read from where its own build put it, and the two builds
+    /// share no directory. Regression: `run` built its `virt` kernel apart
+    /// and then read the image's, which its board cannot load.
+    #[test]
+    fn a_kernel_is_read_from_where_its_own_build_leaves_it() {
+        let ctx = Context {
+            workspace_root: PathBuf::from("/workspace"),
+            cargo: OsString::from("true"),
+            children: std::sync::Arc::new(crate::children::Children::new(None)),
+        };
+        for profile in [
+            tairix_mkimage::ImageProfile::Debug,
+            tairix_mkimage::ImageProfile::Installer,
+        ] {
+            let builds = [
+                KernelBuild::image(&ctx, profile),
+                KernelBuild::virt(&ctx, profile),
+            ];
+            for build in &builds {
+                let command = build.command(&ctx);
+                let args: Vec<_> = command.get_args().collect();
+                let after = |flag: &str| {
+                    let at = args.iter().position(|arg| *arg == flag).expect("named");
+                    Path::new(args[at + 1])
+                };
+                assert_eq!(
+                    build.elf(),
+                    after("--target-dir")
+                        .join(after("--target"))
+                        .join(cargo_profile(profile).dir())
+                        .join(after("-p"))
+                );
+            }
+            let boards = builds.each_ref().map(|build| {
+                let command = build.command(&ctx);
+                let board = command
+                    .get_envs()
+                    .find(|(key, _)| *key == "TAIRIX_KERNEL_BOARD");
+                board.and_then(|(_, board)| board.map(OsString::from))
+            });
+            assert_eq!(boards, [None, Some(OsString::from("virt"))]);
+            assert_ne!(builds[0].target_dir, builds[1].target_dir);
+        }
     }
 
     /// The kernel diagnostics are gated to the non-shippable `debug` image:

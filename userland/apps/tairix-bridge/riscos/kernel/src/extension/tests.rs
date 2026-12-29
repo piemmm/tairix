@@ -48,3 +48,20 @@ fn letting_go_of_one_leaves_the_others() {
     assert!(os.extension::<Counter>().is_none());
     assert_eq!(os.extension::<Name>(), Some(&mut Name("kept")));
 }
+
+/// A value lent is nobody's to find until it is given back.
+#[test]
+fn a_value_lent_is_found_by_nothing_until_it_is_back() {
+    let mut s = boot(&RISC_OS_5);
+    let mut os = s.kernel.os();
+    assert!(os.lend_extension::<Counter>().is_none(), "none is held");
+    os.hold_extension(Counter(1)).expect("held");
+    os.hold_extension(Name("another")).expect("held");
+    let mut lent = os.lend_extension::<Counter>().expect("lent");
+    assert!(os.extension::<Counter>().is_none(), "it is lent");
+    assert!(os.lend_extension::<Counter>().is_none(), "and only once");
+    assert_eq!(os.extension::<Name>(), Some(&mut Name("another")));
+    lent.value().0 += 4;
+    os.take_back(lent);
+    assert_eq!(os.extension::<Counter>(), Some(&mut Counter(5)));
+}

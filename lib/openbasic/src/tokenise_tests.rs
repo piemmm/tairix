@@ -378,3 +378,40 @@ fn line_numbers_mid_expression_are_encoded_where_a_statement_start_is_not_assume
         "a line number, and TIME read, not assigned"
     );
 }
+
+#[test]
+fn a_text_says_where_what_goes_on_from_it_starts() {
+    for dialect in [Dialect::BasicII, Dialect::BasicV] {
+        for (text, next) in [
+            ("", Start::Line),
+            ("PRINT A", Start::Expression),
+            ("A=1:", Start::Statement),
+            ("GOTO", Start::LineNumbers),
+            ("IF A THEN", Start::Line),
+        ] {
+            let read = tokenise(dialect, text.as_bytes(), Start::Line, &mut Vec::new()).unwrap();
+            assert_eq!(read.next, next, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_line_read_in_two_is_the_line_read_whole() {
+    for dialect in [Dialect::BasicII, Dialect::BasicV] {
+        for text in [
+            "10 IF A THEN 20 ELSE PRINT TIME",
+            "TIME = TIME : GOTO 100 , 200",
+            "ON X GOSUB 10 , 20 ELSE PROCa ( 30 )",
+            "RESTORE 90 : PAGE = &1900 : X = 12 * PI",
+        ] {
+            let whole = line(dialect, text);
+            for (at, _) in text.match_indices(' ') {
+                let (first, rest) = text.as_bytes().split_at(at);
+                let mut parts = Vec::new();
+                let read = tokenise(dialect, first, Start::Line, &mut parts).unwrap();
+                tokenise(dialect, rest, read.next, &mut parts).unwrap();
+                assert_eq!(parts, whole, "{text} parted at {at}");
+            }
+        }
+    }
+}

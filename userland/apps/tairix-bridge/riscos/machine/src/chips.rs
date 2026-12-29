@@ -10,6 +10,7 @@ use core::ops::Range;
 
 use tairix_collections::BitVec;
 use tairix_riscos_arm::bus::{Abort, Watch, Watching, Width};
+use tairix_riscos_arm::cpu::Unmodelled;
 use tairix_riscos_arm::mmu::{Device, PAGE_SIZE};
 use tairix_riscos_kernel::machine::{Chips, Machine};
 use tairix_riscos_kernel::memory::layout::Layout;
@@ -330,6 +331,17 @@ fn asks_absent(os: &mut Os<'_>) -> bool {
         .is_some_and(|absent| absent.timer.asks())
 }
 
+/// The desktop's screen placed `start` bytes into its memory, as the machine
+/// the program was made for has MEMC show it from there: what it reached.
+fn placing(os: &mut Os<'_>, start: u32) -> Option<Unmodelled> {
+    let refusal = Refusal::desktop_placed(start)?;
+    os.chips::<Absent>()?.refused = Some(refusal);
+    Some(Unmodelled::Access {
+        address: refusal.address,
+        write: refusal.write,
+    })
+}
+
 /// Whether the Archimedes's chips did.
 fn asks(os: &mut Os<'_>) -> bool {
     os.chips::<Archimedes>()
@@ -352,6 +364,7 @@ pub fn chips(machine: Option<Machine>) -> Option<Chips> {
                 waiting: Some(waiting),
                 sync: Some(sync),
                 asks: Some(asks),
+                placing: None,
             })
         }
         None => {
@@ -364,6 +377,7 @@ pub fn chips(machine: Option<Machine>) -> Option<Chips> {
                 waiting: None,
                 sync: Some(sync_absent),
                 asks: Some(asks_absent),
+                placing: Some(placing),
             })
         }
     }

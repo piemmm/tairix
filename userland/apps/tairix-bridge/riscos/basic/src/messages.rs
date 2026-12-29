@@ -110,6 +110,8 @@ pub(crate) enum Error {
     CannotInstall,
     BadLibrary,
     NoLibraryRoom,
+    UnreferencedArray,
+    EndInDimLocal,
 }
 
 impl Error {
@@ -155,7 +157,7 @@ impl Error {
             | E::ImpossibleDimension
             | E::MissingDimEnd
             | E::MatrixSame => 10,
-            E::InsufficientMemory | E::NoDimRoom | E::NoDimensionRoom => 11,
+            E::InsufficientMemory | E::NoDimRoom | E::NoDimensionRoom | E::UnreferencedArray => 11,
             E::LocalOutside => 12,
             E::NotInProcedure => 13,
             E::ArrayReference | E::Undimensioned | E::UnknownArray | E::UnknownArrayInDim => 14,
@@ -195,6 +197,7 @@ impl Error {
             E::BadMouseVariable => 50,
             E::TooManyInputs | E::TooManyOutputs => 51,
             E::CannotInstall | E::BadLibrary | E::NoLibraryRoom => 52,
+            E::EndInDimLocal => 54,
         }
     }
 
@@ -250,6 +253,8 @@ impl Error {
             E::MissingDimEnd => "No end of dimension list )",
             E::MatrixSame => "No room to do matrix multiple with source(s) the same as destination",
             E::InsufficientMemory => "Attempt to allocate insufficient memory",
+            E::UnreferencedArray => "Unreferenced local array in END=",
+            E::EndInDimLocal => "END= not allowed within DIM LOCAL",
             E::NoDimRoom => "No room for this DIM",
             E::NoDimensionRoom => "No room for this dimension",
             E::LocalOutside => "Items can only be made local in a function or procedure",

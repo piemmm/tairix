@@ -184,6 +184,14 @@ pub const HOSTED_MENU_REFUSED: EventId = EventId(20_052);
 /// The exact message [`HOSTED_MENU_REFUSED`] is emitted with.
 pub const HOSTED_MENU_REFUSED_MESSAGE: &str = "hosted menu refused";
 
+/// Event id of an application's request to open a window at a place of its
+/// asking, refused because its signed manifest does not declare it hosts a
+/// foreign desktop.
+pub const PLACEMENT_REFUSED: EventId = EventId(20_058);
+
+/// The exact message [`PLACEMENT_REFUSED`] is emitted with.
+pub const PLACEMENT_REFUSED_MESSAGE: &str = "window placement refused";
+
 /// Event id of a hand-over that reached a running instance but may bring
 /// nothing forward, because the user was neither working in the caller nor
 /// had just made a gesture at it, or the seat was held.
@@ -548,6 +556,9 @@ pub struct SessionWindows {
     places: Vec<OwnPlace>,
     /// The stack generation the last walk saw.
     stack_seen: u64,
+    /// The top-level window whose owner is to be told once the user no
+    /// longer has hold of it.
+    grab_told: Option<u64>,
     /// Window-channel ids closed since the last take, whose previews the serve
     /// loop has yet to withdraw: a teardown bridge cannot reach the preview
     /// desk, and every close reaches this table.
@@ -829,14 +840,33 @@ impl SessionWindows {
         self.owe_resized(resized);
     }
 
-    /// Note top-level window `window_id` where its owner just moved it, so
-    /// its own move is never told it.
-    fn moved_by_owner(&mut self, window_id: u64, compositor: &Compositor) {
-        if let Some(record) = self.records.get_mut(&window_id) {
-            record.origin = compositor
-                .window_client_rect(record.wm)
-                .map(|client| client.origin);
+    /// Note top-level window `window_id` where its owner, who asked for its
+    /// client at `wanted`, just had it put: the move is told its owner only
+    /// as far as the window is from there.
+    fn moved_by_owner(&mut self, window_id: u64, wanted: Point, compositor: &Compositor) {
+        let Some(record) = self.records.get_mut(&window_id) else {
+            return;
+        };
+        let stands = compositor
+            .window_client_rect(record.wm)
+            .map(|client| client.origin);
+        record.origin = stands;
+        if let Some(stands) = stands.filter(|&stands| stands != wanted) {
+            self.owed.push_back(WindowEvent::Moved {
+                window_id,
+                dx: stands.x.saturating_sub(wanted.x),
+                dy: stands.y.saturating_sub(wanted.y),
+                held: false,
+            });
         }
+    }
+
+    /// Whether `window_id` has yet to be shown: nothing its owner presented
+    /// has come.
+    fn is_unpresented(&self, window_id: u64) -> bool {
+        self.records
+            .get(&window_id)
+            .is_some_and(|record| record.first_frame == FirstFrame::Unpresented)
     }
 
     /// The served top-level window `wm` is: never a layer surface, which is
@@ -933,8 +963,11 @@ impl SessionWindows {
 
     /// Owe each top-level window's owner how far the user or the window
     /// manager moved it since it was last told or moved it itself, never
-    /// where it is.
-    pub fn owe_moves(&mut self, compositor: &mut Compositor) {
+    /// where it is; and the owner of the one last told to be in the user's
+    /// hold that they let go, `grabbed` being the window they now have hold
+    /// of.
+    pub fn owe_moves(&mut self, compositor: &mut Compositor, grabbed: Option<WindowId>) {
+        let mut told = self.grab_told.take();
         for (wm, now) in compositor.take_client_moves() {
             let Some(window_id) = self.placed_window(wm).map(|(window_id, _)| window_id) else {
                 continue;
@@ -943,12 +976,33 @@ impl SessionWindows {
                 continue;
             };
             if let Some(was) = record.origin.replace(now).filter(|&was| was != now) {
+                let held = grabbed == Some(wm);
+                if held {
+                    self.grab_told = Some(window_id);
+                } else if told == Some(window_id) {
+                    told = None;
+                }
                 self.owed.push_back(WindowEvent::Moved {
                     window_id,
                     dx: now.x.saturating_sub(was.x),
                     dy: now.y.saturating_sub(was.y),
+                    held,
                 });
             }
+        }
+        let Some((window_id, record)) = told.and_then(|id| Some((id, self.records.get(&id)?)))
+        else {
+            return;
+        };
+        if grabbed == Some(record.wm) {
+            self.grab_told = told;
+        } else {
+            self.owed.push_back(WindowEvent::Moved {
+                window_id,
+                dx: 0,
+                dy: 0,
+                held: false,
+            });
         }
     }
 
@@ -2608,6 +2662,32 @@ pub fn chain_geometry<'a>(
     }
 }
 
+impl ShellWindowHost<'_> {
+    /// Window `window_id`'s client put at screen point `wanted`, or as near as
+    /// the user could drag it, its owner told how far from there that is.
+    fn put_client(&mut self, window_id: u64, wm: WindowId, wanted: Point) -> Result<(), Errno> {
+        let client = self
+            .compositor
+            .window_client_rect(wm)
+            .ok_or(Errno::NotFound)?
+            .origin;
+        let outer = self
+            .compositor
+            .window(wm)
+            .map(Window::origin)
+            .ok_or(Errno::NotFound)?;
+        let asked = Point::new(
+            wanted.x.saturating_sub(client.x.saturating_sub(outer.x)),
+            wanted.y.saturating_sub(client.y.saturating_sub(outer.y)),
+        );
+        let origin = tairix_wm::reachable_origin(wm, asked, self.compositor);
+        self.compositor.move_window(wm, origin);
+        self.windows
+            .moved_by_owner(window_id, wanted, self.compositor);
+        Ok(())
+    }
+}
+
 impl tairix_window::WindowHost for ShellWindowHost<'_> {
     fn window_opened(
         &mut self,
@@ -2789,12 +2869,11 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
         // A window the user is moving or resizing, or one filling the
         // screen, stays as the user has it.
-        let grabs = self.shell.router().wm();
-        if self.seat_held
-            || self.shell.drag_active()
-            || self.windows.is_held(window_id)
-            || grabs.moving() == Some(wm)
-            || grabs.resizing() == Some(wm)
+        let grabbed = self.shell.router().wm().grabbed() == Some(wm);
+        if grabbed {
+            self.windows.grab_told = Some(window_id);
+        }
+        if grabbed || self.seat_held || self.shell.drag_active() || self.windows.is_held(window_id)
         {
             return Err(Errno::SeatBusy);
         }
@@ -2802,19 +2881,26 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
         if window.size_state() != WindowSizeState::Restored {
             return Err(Errno::Busy);
         }
-        let bounds = window.bounds();
-        let work_area = self.shell.work_area(self.compositor);
-        if work_area.is_empty() {
-            return Err(Errno::NotFound);
+        let client = self
+            .compositor
+            .window_client_rect(wm)
+            .ok_or(Errno::NotFound)?
+            .origin;
+        let wanted = Point::new(client.x.saturating_add(dx), client.y.saturating_add(dy));
+        self.put_client(window_id, wm, wanted)
+    }
+
+    fn window_place_requested(&mut self, window_id: u64, x: i32, y: i32) -> Result<(), Errno> {
+        let wm = self.windows.wm_id(window_id).ok_or(Errno::NotFound)?;
+        if !self.windows.is_unpresented(window_id) {
+            return Err(Errno::Busy);
         }
-        let wanted = (
-            bounds.origin.x.saturating_add(dx),
-            bounds.origin.y.saturating_add(dy),
+        let work_area = self.shell.work_area(self.compositor);
+        let wanted = Point::new(
+            work_area.left().saturating_add(x),
+            work_area.top().saturating_add(y),
         );
-        let origin = clamped_origin(wanted, (bounds.width, bounds.height), work_area);
-        self.compositor.move_window(wm, origin);
-        self.windows.moved_by_owner(window_id, self.compositor);
-        Ok(())
+        self.put_client(window_id, wm, wanted)
     }
 
     fn foreign_desktop_admitted(
@@ -2827,6 +2913,7 @@ impl tairix_window::WindowHost for ShellWindowHost<'_> {
             return Ok(());
         }
         let event = match asked {
+            HostedAsk::Placement => (PLACEMENT_REFUSED, PLACEMENT_REFUSED_MESSAGE),
             HostedAsk::AttachedWindow => (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
             HostedAsk::Slot => (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
             HostedAsk::Menu => (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
@@ -5559,8 +5646,9 @@ mod tests {
     }
 
     /// Counts the refusals of what only a host may ask for it records, by
-    /// the event each is recorded under: an attached window, a slot, a menu.
-    struct HostedAudit([core::sync::atomic::AtomicUsize; 3]);
+    /// the event each is recorded under: an attached window, a slot, a menu,
+    /// a window's place.
+    struct HostedAudit([core::sync::atomic::AtomicUsize; 4]);
 
     impl tairix_log::Sink for HostedAudit {
         fn write_event(&self, event: &tairix_log::Event<'_>) {
@@ -5568,6 +5656,7 @@ mod tests {
                 (ATTACHED_REFUSED, ATTACHED_REFUSED_MESSAGE),
                 (HOSTED_SLOT_REFUSED, HOSTED_SLOT_REFUSED_MESSAGE),
                 (HOSTED_MENU_REFUSED, HOSTED_MENU_REFUSED_MESSAGE),
+                (PLACEMENT_REFUSED, PLACEMENT_REFUSED_MESSAGE),
             ];
             if let Some(kind) = kinds
                 .iter()
@@ -5631,13 +5720,14 @@ mod tests {
     }
 
     /// Only an application whose installed, signed manifest declares it hosts a
-    /// foreign desktop opens attached windows: one the session has read no
-    /// manifest for, one whose manifest says nothing of it, and one with no
-    /// attested identity are refused and each refusal is on the audit trail.
+    /// foreign desktop opens attached windows or places its own: one the
+    /// session has read no manifest for, one whose manifest says nothing of
+    /// it, and one with no attested identity are refused and each refusal is
+    /// on the audit trail.
     #[test]
     fn attached_windows_are_admitted_by_the_manifest_alone() {
         static AUDIT: HostedAudit =
-            HostedAudit([const { core::sync::atomic::AtomicUsize::new(0) }; 3]);
+            HostedAudit([const { core::sync::atomic::AtomicUsize::new(0) }; 4]);
         let refused = || {
             AUDIT
                 .0
@@ -5670,8 +5760,8 @@ mod tests {
             Err(Errno::PermissionDenied),
             "no attested application"
         );
-        assert_eq!(refused(), [3, 0, 0]);
-        for asked in [HostedAsk::Slot, HostedAsk::Menu] {
+        assert_eq!(refused(), [3, 0, 0, 0]);
+        for asked in [HostedAsk::Slot, HostedAsk::Menu, HostedAsk::Placement] {
             assert_eq!(
                 bench
                     .host()
@@ -5679,9 +5769,18 @@ mod tests {
                 Err(Errno::PermissionDenied)
             );
         }
-        assert_eq!(refused(), [3, 1, 1], "each recorded as what it asked for");
+        assert_eq!(
+            refused(),
+            [3, 1, 1, 1],
+            "each recorded as what it asked for"
+        );
         install_caller(&mut bench.manifests, true);
-        for asked in [attached, HostedAsk::Slot, HostedAsk::Menu] {
+        for asked in [
+            attached,
+            HostedAsk::Slot,
+            HostedAsk::Menu,
+            HostedAsk::Placement,
+        ] {
             assert_eq!(
                 bench
                     .host()
@@ -5689,7 +5788,7 @@ mod tests {
                 Ok(())
             );
         }
-        assert_eq!(refused(), [3, 1, 1], "an admission is not a refusal");
+        assert_eq!(refused(), [3, 1, 1, 1], "an admission is not a refusal");
     }
 
     /// A guest slot's picture goes through the one decode a client's pixels

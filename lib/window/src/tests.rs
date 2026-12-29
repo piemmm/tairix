@@ -504,6 +504,16 @@ struct HostedLog {
     windows: Vec<(ProcId, u64, u64)>,
 }
 
+/// The places and the distances the host was asked to put windows at and move
+/// them by, in order.
+#[derive(Default)]
+struct PositionLog {
+    places: Vec<(u64, i32, i32)>,
+    /// Why the next place is refused.
+    refuse: Option<Errno>,
+    moves: Vec<(u64, i32, i32)>,
+}
+
 /// What a recording host was asked of attached windows.
 #[derive(Default)]
 struct AttachedLog {
@@ -579,7 +589,7 @@ pub(crate) struct RecordingHost {
     blur_sets: Vec<(u64, u16)>,
     retitled: Vec<(u64, String)>,
     resized_range: Vec<(u64, WindowSizing)>,
-    moves: Vec<(u64, i32, i32)>,
+    positions: PositionLog,
     restacks: Vec<(u64, u64, StackPlace)>,
     scroll_bars: Vec<(u64, ScrollBars)>,
     furniture: Vec<(u64, WindowFurniture)>,
@@ -750,7 +760,7 @@ impl Default for RecordingHost {
             blur_sets: Vec::new(),
             retitled: Vec::new(),
             resized_range: Vec::new(),
-            moves: Vec::new(),
+            positions: PositionLog::default(),
             restacks: Vec::new(),
             scroll_bars: Vec::new(),
             furniture: Vec::new(),
@@ -985,8 +995,16 @@ impl WindowHost for RecordingHost {
         Ok(())
     }
 
+    fn window_place_requested(&mut self, window_id: u64, x: i32, y: i32) -> Result<(), Errno> {
+        if let Some(refused) = self.positions.refuse.take() {
+            return Err(refused);
+        }
+        self.positions.places.push((window_id, x, y));
+        Ok(())
+    }
+
     fn window_move_requested(&mut self, window_id: u64, dx: i32, dy: i32) -> Result<(), Errno> {
-        self.moves.push((window_id, dx, dy));
+        self.positions.moves.push((window_id, dx, dy));
         Ok(())
     }
 
@@ -3752,14 +3770,42 @@ const TOOL_RANGE: WindowSizing = WindowSizing::Resizable {
 };
 
 #[test]
-fn an_owner_moves_its_own_top_level_window_and_nothing_else() {
+fn a_host_places_and_then_moves_its_own_top_level_window_and_nothing_else() {
     let loopback = Loopback::with_regions(&[(7, FRAME_LEN), (8, FRAME_LEN)]);
+    let host = AppIdentity::new("os.tairix.bridge", PublisherId::from_raw([4; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, host)];
+    loopback.borrow_mut().host.attached.hosts_desktop = Some(host);
     let mut client = connected(&loopback);
     let window = create_id(&mut client, 7, EVENTS_A, 1, "Bridge").expect("a window");
+    client.move_window(window, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            window,
+            PostedRequest::Move(1, 1),
+            Errno::PermissionDenied
+        )),
+        "a window it never placed is where the desktop has it"
+    );
+    loopback.borrow_mut().host.positions.refuse = Some(Errno::Busy);
+    client.place_window(window, 40, 60).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(window, PostedRequest::Place, Errno::Busy))
+    );
+    client.move_window(window, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client).map(|refused| refused.errno),
+        Some(Errno::PermissionDenied),
+        "one refused a place has none"
+    );
+    client.place_window(window, 40, 60).expect("posted");
+    assert_eq!(loopback.borrow().host.positions.places, [(window, 40, 60)]);
     client.move_window(window, -30, 12).expect("posted");
     client.move_window(window, 5, 0).expect("posted");
     assert_eq!(
-        loopback.borrow().host.moves,
+        loopback.borrow().host.positions.moves,
         [(window, -30, 12), (window, 5, 0)],
         "each move reaches the host, none folded into another"
     );
@@ -3776,6 +3822,12 @@ fn an_owner_moves_its_own_top_level_window_and_nothing_else() {
         )),
         "a transient moves with its parent"
     );
+    client.place_window(tool, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(tool, PostedRequest::Place, Errno::NotSupported)),
+        "and is placed with it"
+    );
     client.move_window(window + 99, 1, 1).expect("posted");
     assert_eq!(
         refusal(&mut client),
@@ -3785,7 +3837,38 @@ fn an_owner_moves_its_own_top_level_window_and_nothing_else() {
             Errno::NotFound
         ))
     );
-    assert_eq!(loopback.borrow().host.moves.len(), 2);
+    client.place_window(window + 99, 1, 1).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(window + 99, PostedRequest::Place, Errno::NotFound))
+    );
+    assert_eq!(loopback.borrow().host.positions.moves.len(), 2);
+    assert_eq!(loopback.borrow().host.positions.places.len(), 1);
+}
+
+/// Placing its windows is a host's alone: an application's own learn no
+/// place on the screen, so none may be given one to count from.
+#[test]
+fn a_window_is_placed_only_for_an_application_hosting_a_foreign_desktop() {
+    let loopback = Loopback::with_regions(&[(7, FRAME_LEN)]);
+    let other = AppIdentity::new("os.tairix.paint", PublisherId::from_raw([4; 32]))
+        .expect("a well-formed identity");
+    loopback.borrow_mut().identity.apps = alloc::vec![(TICKET_A, other)];
+    let mut client = connected(&loopback);
+    let window = create_id(&mut client, 7, EVENTS_A, 1, "Paint").expect("a window");
+    client.place_window(window, 40, 60).expect("posted");
+    assert_eq!(
+        refusal(&mut client),
+        Some(refused(
+            window,
+            PostedRequest::Place,
+            Errno::PermissionDenied
+        ))
+    );
+    let host = &loopback.borrow().host;
+    assert_eq!(host.attached.asked, [crate::HostedAsk::Placement]);
+    assert_eq!(host.attached.admissions, [(proc_id(0xA1), Some(other))]);
+    assert!(host.positions.places.is_empty());
 }
 
 #[test]

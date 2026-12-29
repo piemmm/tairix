@@ -26,8 +26,6 @@ use crate::rect::{Rect, Region};
 use crate::surface::Surface;
 use crate::window::{self, flag};
 
-/// The work area colour the Wimp tiles with `tile_1`.
-const TILED: u8 = 1;
 /// What `Wimp_RedrawWindow` and its kin leave in R0 while there is more.
 const MORE: u32 = u32::MAX;
 /// `Wimp_ForceRedraw`'s window naming the whole screen.
@@ -287,7 +285,7 @@ fn begin(
         .iter()
         .any(|&rect| rect.intersection(bounds) != Some(rect))
     {
-        window::with_window(os, handle, |window| window.unshown = true)?;
+        leave_off_screen(os, handle, &rects, bounds)?;
         rects.clip(bounds);
     }
     crate::with(os, |wimp| {
@@ -303,6 +301,30 @@ fn begin(
         });
     })?;
     next(os, regs, at)
+}
+
+/// What of `rects` of window `handle` lies off the screen `bounds`, which is
+/// not drawn, left to be drawn once it comes onto it.
+fn leave_off_screen(
+    os: &mut Os<'_>,
+    handle: u32,
+    rects: &Region,
+    bounds: Rect,
+) -> Result<(), Fail> {
+    let mut beyond = alloc::vec::Vec::new();
+    if !rects
+        .rects()
+        .iter()
+        .all(|rect| rect.minus(bounds, &mut beyond))
+    {
+        return Err(os.no_memory());
+    }
+    window::with_window(os, handle, |window| {
+        let ((dx, dy), extent) = (window.work_to_screen(), window.extent);
+        for piece in beyond {
+            window.invalid.add(piece.moved(-dx, -dy), extent);
+        }
+    })
 }
 
 /// The loop in progress on to its next rectangle, the icons of the one the
@@ -379,8 +401,8 @@ pub(crate) fn damaged(os: &mut Os<'_>, handle: u32, rect: Rect) -> Result<(), Fa
 
 /// The graphics colours made window `handle`'s work area's own for its task
 /// to draw `rect`, the graphics window, with; and, where it is to be
-/// `cleared`, its background drawn there: tiled where its colour is 1 and the
-/// pools hold `tile_1`.
+/// `cleared`, its background drawn there: tiled where its colour is the ground
+/// and the pools hold `tile_1`.
 fn draw_ground(os: &mut Os<'_>, handle: u32, rect: Rect, cleared: bool) -> Result<(), Fail> {
     let (ink, background, origin) = window::with_window(os, handle, |window| {
         (
@@ -389,7 +411,9 @@ fn draw_ground(os: &mut Os<'_>, handle: u32, rect: Rect, cleared: bool) -> Resul
             window.work_to_screen(),
         )
     })?;
-    let tiled = cleared && background == Some(TILED) && crate::render::tile(os, rect, origin)?;
+    let tiled = cleared
+        && background == Some(crate::colour::GROUND)
+        && crate::render::tile(os, rect, origin)?;
     crate::colour::set(os, u32::from(ink))?;
     let Some(background) = background else {
         return Ok(());

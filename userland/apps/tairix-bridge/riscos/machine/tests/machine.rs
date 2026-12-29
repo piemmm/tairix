@@ -7,17 +7,18 @@
 mod common;
 
 use common::{
-    archimedes, call, run, screen_base, screen_size, shared, show_from, unframed, vdu, AWAIT_FRAME,
-    CODE, ENTER_OS, EXIT, MODES, QUESTIONS, RESULTS, USER_MODE,
+    archimedes, call, run, run_in, screen_base, screen_size, shared, show_from, unframed, vdu,
+    AWAIT_FRAME, CODE, ENTER_OS, EXIT, MODES, QUESTIONS, RESULTS, USER_MODE,
 };
 use tairix_riscos_arm::cpu::Unmodelled;
-use tairix_riscos_arm::mmu::PAGE_SIZE;
+use tairix_riscos_arm::mmu::{GRANULE_SIZE, PAGE_SIZE};
 use tairix_riscos_filing::session::{application_slot_of, Session};
 use tairix_riscos_kernel::error::exception::DATA_ABORT;
 use tairix_riscos_kernel::machine::Machine;
 use tairix_riscos_kernel::memory::layout::{APPLICATION, MEMC_SCREEN_MOST, SHARED};
 use tairix_riscos_kernel::memory::{Bits, FREE_POOL};
 use tairix_riscos_kernel::os::{Ended, Outcome};
+use tairix_riscos_kernel::release::Era;
 use tairix_riscos_kernel::swi::chunk::HOURGLASS;
 use tairix_riscos_kernel::swi::os::{
     BYTE, CHANGE_DYNAMIC_AREA, MEMORY, READ_DYNAMIC_AREA, READ_PALETTE, READ_VDU_VARIABLES,
@@ -40,6 +41,8 @@ const LINE: u32 = 320;
 /// `STR R1, [R0]` and `STR R2, [R0]`.
 const STORE_R1: u32 = 0xE580_1000;
 const STORE_R2: u32 = 0xE580_2000;
+/// `SWI OS_Word`.
+const WORD_SWI: u32 = 0xEF00_0000 | WORD;
 /// `B .`: a program still running when its turn ends.
 const SPIN: u32 = 0xEAFF_FFFE;
 
@@ -49,12 +52,12 @@ const fn vidc_word(slot: u32, colour: u32) -> u32 {
 }
 
 /// The lines a host's store at screen offset `stored` damages, MEMC showing
-/// the frame from offset `init`: its page's, which a host store reports
-/// whole, from `init` on where `init` lies inside it.
-fn page_lines(stored: u32, init: u32) -> (u32, u32) {
-    let page = stored - stored % PAGE_SIZE;
-    let first = page.max(init) - init;
-    (first / LINE, (page + PAGE_SIZE - 1 - init) / LINE)
+/// the frame from offset `init`: those its granule shows on, from `init` on
+/// where `init` lies inside it.
+fn granule_lines(stored: u32, init: u32) -> (u32, u32) {
+    let granule = stored - stored % GRANULE_SIZE;
+    let first = granule.max(init) - init;
+    (first / LINE, (granule + GRANULE_SIZE - 1 - init) / LINE)
 }
 
 /// Word `n` of what the program wrote at [`RESULTS`].
@@ -532,7 +535,7 @@ fn vinit_written_starts_the_next_frame_where_it_points_and_damages_it_whole() {
     let init = line_10 - base;
     assert_eq!(
         damaged(&mut session),
-        [page_lines(init, init)],
+        [granule_lines(init, init)],
         "line 10, shown at the top"
     );
 }
@@ -581,7 +584,7 @@ fn a_store_into_the_frame_damages_the_lines_it_shows_on() {
     store(&mut session, line_20, &[0x11; 8]);
     assert_eq!(
         damaged(&mut session),
-        [page_lines(line_20 - base, start - base)]
+        [granule_lines(line_20 - base, start - base)]
     );
 }
 
@@ -692,14 +695,14 @@ fn lines_showing_memory_past_screen_memory_are_damaged_at_every_asking() {
     store(&mut session, base + init, &[0x33; 4]);
     assert_eq!(
         damaged(&mut session),
-        [(0, (PAGE_SIZE - 1) / LINE), unwatched],
-        "the page it starts in"
+        [granule_lines(init, init), unwatched],
+        "the granule it starts in"
     );
     store(&mut session, base + 2 * PAGE_SIZE, &[0x33; 4]);
     let round = 0x8000 + 2 * PAGE_SIZE;
     assert_eq!(
         damaged(&mut session),
-        [unwatched, (round / LINE, (round + PAGE_SIZE - 1) / LINE)],
+        [unwatched, (round / LINE, (round + GRANULE_SIZE - 1) / LINE)],
         "read again from Vstart"
     );
 }
@@ -1097,6 +1100,84 @@ fn outside_machine_mode_a_program_reaching_for_the_chips_where_nothing_is_mapped
     assert_eq!(
         refusal.to_string(),
         "it wrote the logical-to-physical address translator of MEMC at &3E40000, which tier 2 of machine mode models"
+    );
+}
+
+/// A 26-bit program from before RISC OS 3.5 that has the drivers place the
+/// screen shown while it is the desktop's still, before any mode of its own,
+/// takes it for an Archimedes's, and is stopped to be given one; any other
+/// is served.
+#[test]
+fn outside_machine_mode_an_old_program_taking_the_desktop_s_screen_for_its_machine_s_stops() {
+    type Settling<'a> = &'a dyn Fn(&mut Session);
+    const SHOWN: u8 = 2;
+    const WRITTEN: u8 = 1;
+    let place = |settle: Settling<'_>, bits: Bits, which: u8| {
+        let mut session = shared();
+        session.kernel.os().show_desktop().expect("the desktop");
+        settle(&mut session);
+        store(&mut session, QUESTIONS, &[which, 0x40, 0x06, 0, 0]);
+        let outcome = run_in(&mut session, bits, &[WORD_SWI, EXIT], &[22, QUESTIONS]);
+        (session, outcome)
+    };
+    let of = |era| move |session: &mut Session| session.kernel.os().settle_era(era).expect("made");
+    let old = of(Era::Archimedes);
+    let address = memc(VINIT, 0x640);
+    for which in [SHOWN, SHOWN | WRITTEN] {
+        let (mut session, outcome) = place(&old, Bits::Bit26, which);
+        assert_eq!(
+            outcome,
+            Outcome::Unmodelled(Unmodelled::Access {
+                address,
+                write: true
+            })
+        );
+        let refusal = refused(&mut session, address, true);
+        assert_eq!(
+            (refusal.register.kind(), refusal.why),
+            (Kind::Vinit, Why::DesktopPlaced)
+        );
+        assert!(refusal.why.answered_in_machine_mode());
+        assert_eq!(
+            refusal.to_string(),
+            "it placed the desktop's screen in memory, which only machine mode models"
+        );
+    }
+    let task = |session: &mut Session| {
+        old(session);
+        session.kernel.os().became_task();
+    };
+    let own_mode = |session: &mut Session| {
+        old(session);
+        vdu(session, &[22, 12]);
+    };
+    let own_mode_and_back = |session: &mut Session| {
+        own_mode(session);
+        session.kernel.os().show_desktop().expect("the desktop");
+    };
+    let cases: [(Settling<'_>, u8, &str); 6] = [
+        (
+            &old,
+            WRITTEN,
+            "the screen written alone, which is not shown",
+        ),
+        (&of(Era::Later), SHOWN, "one made since RISC OS 3.5"),
+        (&|_| {}, SHOWN, "one of no known age"),
+        (&task, SHOWN, "a task, whose screen is the desktop's"),
+        (&own_mode, SHOWN, "a mode of its own"),
+        (&own_mode_and_back, SHOWN, "back from a mode of its own"),
+    ];
+    for (settle, which, what) in cases {
+        assert_eq!(
+            place(settle, Bits::Bit26, which).1,
+            Outcome::Ended(Ended::Exit { code: 0 }),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        place(&old, Bits::Bit32, SHOWN).1,
+        Outcome::Ended(Ended::Exit { code: 0 }),
+        "32-bit code, which no Archimedes ran"
     );
 }
 

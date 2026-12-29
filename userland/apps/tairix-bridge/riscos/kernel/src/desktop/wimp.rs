@@ -83,6 +83,8 @@ pub mod window {
     pub const SCROLL_DEBOUNCED: u32 = 1 << 9;
     /// It stays at the back.
     pub const BACKDROP: u32 = 1 << 11;
+    /// It stays wholly on the screen, however far others may go off it.
+    pub const ON_SCREEN: u32 = 1 << 13;
     /// Open (the Wimp's).
     pub const OPEN: u32 = 1 << 16;
     /// Uncovered (the Wimp's).
@@ -117,6 +119,13 @@ pub mod window {
     pub const HSCROLL: u32 = 1 << 30;
     /// The bits from 24 give its furniture.
     pub const NEW_FORMAT: u32 = 1 << 31;
+
+    /// Whether a window of `flags` is a pane the window behind it carries:
+    /// one with no title bar of its own to be dragged by.
+    #[must_use]
+    pub const fn is_carried(flags: u32) -> bool {
+        flags & (PANE | TITLE) == PANE
+    }
 }
 
 /// An icon block's flags.

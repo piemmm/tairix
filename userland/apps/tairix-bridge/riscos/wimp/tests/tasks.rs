@@ -150,6 +150,96 @@ fn end_changes_a_task_s_slot_to_whole_pages_with_its_stack_moved_first() {
     }
 }
 
+/// What pointed into the stack `END=` moves goes on naming what it named: a
+/// local array, one another of its name hides, the argument one is, an
+/// element being assigned or returned to, and the place an error handler takes
+/// the stack back to. RISC OS 5 moves a lone array and the handler alike,
+/// refuses some of the rest and loses what others are given.
+#[test]
+fn what_points_into_the_stack_follows_it_as_end_moves_it() {
+    let programs = [
+        (
+            "a local array",
+            "PROCa(D%):QUIT 7+E%\n\
+             DEF PROCa(d%):LOCAL z(),z$():DIM z(3),z$(2):z(2)=6:z$(1)=\"abc\":END=HIMEM+d%:z(1)=5\n\
+             IF z(1)<>5 OR z(2)<>6 OR z$(1)<>\"abc\" THEN E%=1\nENDPROC",
+        ),
+        (
+            "arrays hidden by others of their name",
+            "PROCn(3):QUIT 7+E%\n\
+             DEF PROCn(n%):LOCAL z():DIM z(n%):z(n%)=n%*10:IF n%>1 THEN PROCn(n%-1) ELSE END=HIMEM+D%\n\
+             IF z(n%)<>n%*10 THEN E%=1\nENDPROC",
+        ),
+        (
+            "arrays passed to routines",
+            "PROCo:QUIT 7+E%\n\
+             DEF PROCo:LOCAL z():DIM z(4):z(4)=44:PROCy(z()):PROCz(z()):IF z(1)<>7 OR z(2)<>8 THEN E%=1\nENDPROC\n\
+             DEF PROCy(y()):END=HIMEM+D%:y(1)=7:IF y(4)<>44 THEN E%=2\nENDPROC\n\
+             DEF PROCz(z()):END=HIMEM-D%:z(2)=8:IF z(4)<>44 THEN E%=3\nENDPROC",
+        ),
+        (
+            "an element assigned a function's result",
+            "PROCe:QUIT 7+E%\n\
+             DEF PROCe:LOCAL z():DIM z(8):z(2)=6:z(8)=1:z(1)=FNg(8):z(0)=z(FNg(2)):IF z(1)<>8 OR z(0)<>6 THEN E%=1\n\
+             z()=FNg(3):IF z(0)<>3 OR z(8)<>3 THEN E%=2\nENDPROC\n\
+             DEF FNg(n%):END=HIMEM+D%:=n%",
+        ),
+        (
+            "an element a parameter returns to",
+            "PROCr:QUIT 7+E%\n\
+             DEF PROCr:LOCAL z():DIM z(3):z(2)=6:PROCi(z(2)):IF z(2)<>7 THEN E%=1\nENDPROC\n\
+             DEF PROCi(RETURN v):END=HIMEM+D%:v=v+1:ENDPROC",
+        ),
+        (
+            "an error handler and the loops it is in",
+            "N%=0:REPEAT N%+=1:PROCh:UNTIL N%>1:IF N%<>2 THEN E%=1\n\
+             QUIT 7+E%\n\
+             DEF PROCh:LOCAL y:y=3:LOCAL ERROR:ON ERROR LOCAL IF y=3 AND ERR=5 THEN ENDPROC ELSE QUIT 1\n\
+             END=HIMEM+D%:FOR I%=1 TO 9:ERROR 5,\"five\"",
+        ),
+    ];
+    for (what, program) in programs {
+        for by in [0x4000, -0x2000] {
+            let mut s = wimp_session();
+            let program =
+                format!("SYS \"Wimp_Initialise\",200,&4B534154,\"Slot\"\nE%=0:D%={by}\n{program}");
+            assert_eq!(
+                common::basic(&mut s, &program, 1 << 24),
+                Outcome::Ended(Ended::Exit { code: 7 }),
+                "{what}, END=HIMEM{by:+}"
+            );
+        }
+    }
+}
+
+/// `END=` is refused, the slot left as it was, where something on the stack
+/// could not follow it, as on RISC OS 5: a block of bytes, which the program
+/// itself holds the address of, an array its own variable no longer names, and
+/// one a statement is part way through.
+#[test]
+fn end_is_refused_where_the_stack_holds_what_cannot_be_moved() {
+    for (error, body) in [
+        (54, "LOCAL b%:DIM b% LOCAL 20:END=HIMEM+&4000"),
+        (11, "LOCAL z():DIM z(3),g(2):SWAP z(),g():END=HIMEM+&4000"),
+        (11, "LOCAL z():DIM z(3):SWAP z(1),z(FNg)"),
+        (54, "LOCAL x:x=EVAL(\"FNg\")"),
+    ] {
+        let mut s = wimp_session();
+        let program = format!(
+            "SYS \"Wimp_Initialise\",200,&4B534154,\"Slot\"\nH%=HIMEM\n\
+             SYS \"Wimp_SlotSize\",-1,-1 TO S%\n\
+             ON ERROR SYS \"Wimp_SlotSize\",-1,-1 TO T%:IF HIMEM=H% AND S%=T% THEN QUIT ERR ELSE QUIT 1\n\
+             PROCa:QUIT 2\n\
+             DEF PROCa:{body}\nENDPROC\nDEF FNg:END=HIMEM+&4000:=1"
+        );
+        assert_eq!(
+            common::basic(&mut s, &program, 1 << 24),
+            Outcome::Ended(Ended::Exit { code: error }),
+            "{body}"
+        );
+    }
+}
+
 /// `END=` below the variables is refused with error 11; and outside the
 /// desktop, for a program that is no task, the Wimp leaves the slot, so
 /// `HIMEM` stays where it was, as recorded on RISC OS 5.
@@ -157,7 +247,8 @@ fn end_changes_a_task_s_slot_to_whole_pages_with_its_stack_moved_first() {
 fn end_below_the_variables_is_refused_and_outside_the_desktop_a_program_keeps_its_slot() {
     let mut s = wimp_session();
     let program = "A%=HIMEM:END=&139EA:IF HIMEM<>A% THEN QUIT 1\n\
-                   ON ERROR QUIT ERR\nEND=&8001\nQUIT 0";
+                   FOR I%=1 TO 2:PROCe:NEXT\nON ERROR QUIT ERR\nEND=&8001\nQUIT 0\n\
+                   DEF PROCe:LOCAL z():DIM z(2):z(2)=6:END=END+8192:IF z(2)<>6 THEN QUIT 2\nENDPROC";
     assert_eq!(
         common::basic(&mut s, program, 1 << 24),
         Outcome::Ended(Ended::Exit { code: 11 })

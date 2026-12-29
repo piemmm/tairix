@@ -921,23 +921,24 @@ it is zero, which brings in R2's string.
   `riscos-sprites` gate holds the committed file to the masters.
 - **MessageTrans** keeps descriptors in guest memory, a file held in place in
   ResourceFS or copied into the RMA or the caller's buffer, and an index for a
-  large file. Tokens match as the PRM sets out — `?` wildcards, alternatives
-  by `/` or on following lines, a comment only at a line's start, a value
-  running to its line feed — then the caller's default, then the global
-  file, as RISC OS 5.30 orders them. The global file holds RISC OS 5.30's 58
-  tokens under their own names, each taking the parameters it was recorded
-  taking, in the emulator's own words; `%0` to `%3` and `%%` are
-  substituted. An escape and the byte after it are
-  expanded from a dictionary as RISC OS 5's are, from one of the emulator's
-  own, which is empty, since RISC OS 5's words are not carried. Errors go into
-  the PRM's ten foreground and two interrupt buffers, used in turn. A file held in place is found
-  again when ResourceFS changes, and its holders are told when it goes; a file
-  outside ResourceFS is read through FileSwitch's SWIs (RO19), which
-  `messagetrans.scenarios` holds to RISC OS 5 on a RAM disc's file. Where RISC OS's
-  copies are unbounded — a lookup into no room, an error into less than its
-  number and a terminator, menus past their buffer — nothing is written past
-  the room the caller gave, and "Buffer overflow" is the answer. A SWI of its
-  chunk past its table is error &110, as the other modules' are.
+  large file. Tokens match as the PRM sets out — `?` wildcards, alternatives by
+  `/` or on following lines, a comment only at a line's start, a value running
+  to its line feed — then the caller's default, then the global file, as RISC
+  OS 5.30 orders them. The global file holds RISC OS 5.30's 58 tokens under
+  their own names, each taking the parameters it was recorded taking, in the
+  emulator's own words; `%0` to `%3` and `%%` are substituted, and only a
+  parameter the value has a place for is read, since a caller leaves anything
+  in the registers of the rest. An escape and the byte after it are expanded
+  from a dictionary as RISC OS 5's are, from one of the emulator's own, which
+  is empty, since RISC OS 5's words are not carried. Errors go into the PRM's
+  ten foreground and two interrupt buffers, used in turn. A file held in place
+  is found again when ResourceFS changes, and its holders are told when it
+  goes; a file outside ResourceFS is read through FileSwitch's SWIs (RO19),
+  which `messagetrans.scenarios` holds to RISC OS 5 on a RAM disc's file. Where
+  RISC OS's copies are unbounded — a lookup into no room, an error into less
+  than its number and a terminator, menus past their buffer — nothing is
+  written past the room the caller gave, and "Buffer overflow" is the answer. A
+  SWI of its chunk past its table is error &110, as the other modules' are.
 
 ### Territories and International
 
@@ -2096,7 +2097,16 @@ user chose otherwise ([Running files](#running-files)).
   the offsets `CALL`'s routine table gives, its exception word holding the
   Escape flag (`&80`) and the trace flag (`&8000`). Every value an
   expression is working on and every statement waiting on one is on that
-  stack, so BASIC never recurses on the host and can stop at any statement.
+  stack, so a program's depth is the guest's to hold and BASIC can stop at
+  any statement.
+- **Its pace.** An expression that never leaves BASIC is first worked out
+  without that stack, nested at most twelve deep (`machine/quick.rs`): one
+  that calls a routine, reads a key, draws from `RND`, nests deeper or comes
+  to an error is begun again on it, having changed nothing. What a name in the
+  program names, a variable or a routine, is remembered by where the program
+  names it, held to the program's own words there, and let go of by `CLEAR`
+  (`machine/references.rs`); a line's number is found when something asks for
+  it.
 - **Its memory is the program's to overwrite.** A workspace word or stack
   record a program writes over meets an error where BASIC next uses it — a
   stack it did not leave is "Corruption of stack", a wild address a data
@@ -2105,11 +2115,22 @@ user chose otherwise ([Running files](#running-files)).
   stack's memory away, ends BASIC with that error, raised to its parent.
 - **Errors** carry BASIC V's numbers, each message the BBC BASIC Reference
   Manual's text where it gives one and TAIRiX Bridge's own words otherwise.
-  An untrapped error's report opens a line of its own in an immediate line;
-  a program's follows whatever it printed last, then gives the line.
+  An error in a library or an overlay names it (` in "…"`) by what follows
+  the `REM` or `REM>` its first line begins with. An untrapped error's report
+  opens a line of its own in an immediate line; a program's follows whatever
+  it printed last, then gives the line. Either is a string, cut at 255
+  characters.
+- **An error a program traps** takes the stack back to where its handler was
+  set, as recorded: a local array on the way is left undimensioned and nothing
+  a `LOCAL` saved is put back, so a variable keeps the value it had. Under a
+  handler whose own routine has returned the stack stays where the error met
+  it, where RISC OS 5 goes back to where that routine was.
 - **The machine interface.** `CALL` and `USR` enter code with A% to H% in
   R0 to R7 and the routine table at R14; `SYS` takes a SWI by number or
-  name, an unknown name raised through the OS.
+  name, an unknown name raised through the OS. The table's `MATCH` and
+  `TOKENADDR` need no BASIC running, as recorded: a text editor learns where
+  they are once and calls them as it colours a program. A token with no
+  spelling is given a text saying so.
 - **The pointer and the mode**, as BASIC V reaches them: `MOUSE ON` and
   `MOUSE OFF` select the pointer through `OS_Byte` 106, `MOUSE ON` alone
   the first shape; `MOUSE TO`, `MOUSE STEP` and `MOUSE RECTANGLE` set the
@@ -2142,8 +2163,21 @@ user chose otherwise ([Running files](#running-files)).
   to run, so the lines after it run whatever its condition, and one after
   `OF` is error 48. A line typed or loaded as text is stored without the
   spaces at its end, so only a program saved tokenised holds either.
-- **`NEXT`** naming a variable no loop steps ends the `FOR` loops it passes,
-  then is error 33.
+- **A loop's end** ends what was left open inside it, as recorded: `UNTIL`,
+  `ENDWHILE`, a bare `NEXT` and `RETURN` pass over loops begun since, putting
+  back the error handling or `DATA` pointer a `LOCAL` in them saved, and stop
+  at a `GOSUB` or a routine; so do `ENDPROC` and a function's `=` at a
+  `GOSUB`. `NEXT` naming a variable passes over other `FOR`s alone: error 33
+  once it has, error 32 where something else comes first.
+- **Libraries and overlays.** A routine is looked for in the program, in what
+  `LIBRARY` loaded, latest first, in what `INSTALL` did, then in the files
+  `OVERLAY` names (`machine/libraries.rs`). Those share one room, the
+  longest's when `OVERLAY` ran: the one that has it is looked through first,
+  then each from the first on as it is given it. A routine's entry keeps which
+  file it is in, so a call of it brings that file back; a return into the room
+  goes on in whatever is there by then, as on RISC OS 5. A file that has
+  outgrown the room, or is no tokenised program, is error 52, where RISC OS 5
+  loads it over what follows the room or never comes back.
 - **`TAB` and `SPC`** do in `INPUT` what they do in `PRINT`, `SPC5` without
   brackets and `TAB(x,y)` among their forms. `TAB(x)` to a negative column,
   and a negative `SPC`, do nothing; any other number counts modulo 256.
@@ -2160,8 +2194,17 @@ user chose otherwise ([Running files](#running-files)).
   which rounds it up to whole pages, and `HIMEM` is then the slot's top. The
   stack is moved below the new end before a shrink takes the memory above it,
   and up once a grow has given it, so a routine that changes it runs on.
+  What points into the stack follows it (`machine/moving.rs`): a local array,
+  one another of its name hides, an element passed or being assigned, the
+  place an error handler goes back to. Where something else may, such as a
+  `DIM … LOCAL` block or a text `EVAL` is part way through, `END=` is refused
+  with error 54 or 11. RISC OS 5 moves a lone local array, and refuses or
+  loses the rest.
   Outside the desktop the Wimp leaves a program's slot where it is no task,
-  and `HIMEM` stays; in the desktop it changes, task or not.
+  and `HIMEM` stays; in the desktop it changes, task or not. `HIMEM=` empties
+  the stack; `CLEAR` and `LOMEM=` forget the variables, the libraries and the
+  overlays, and leave the stack and the error handler as they are, so the loop
+  or routine they are in goes on.
 - **Locals.** `LOCAL` and `DIM … LOCAL` are refused with error 12 unless
   only the routine's other locals lie above its frame, so within a loop, or
   after `LOCAL ERROR` or `LOCAL DATA`; those two stand anywhere, outside a
@@ -2262,9 +2305,9 @@ at the prompt:
 - **`LISTO n`** takes 0 to 31; **`CRUNCH n`** strips as its bits ask.
 - **`LVAR`** lists `@%` as the string that would set it and the resident
   integers, then the variables with their values or bounds, the procedures
-  and functions known and each library's first line: four columns of 20, an
-  item at the next column past the one before, numbers in nine digits'
-  general form whatever `@%` says.
+  and functions known, each library's first line and the current overlay's,
+  with its file: four columns of 20, an item at the next column past the one
+  before, numbers in nine digits' general form whatever `@%` says.
 - **`HELP`** gives a keyword's topic, every keyword (`HELP .`) or those a
   letter begins in rows of eight, `@%`'s topic, the assembler's (`HELP [`),
   or for anything else the general text and the program's sizes, all in
@@ -2326,9 +2369,10 @@ and BASIC VI by the reference harness and replayed against both dialects:
 `fuzz_numbers` reads any text as a number, runs every operation on any
 operands, and holds `STR$`'s own layout to reading back as the value it
 wrote. `fuzz_basic` runs programs of BASIC's keywords and operands, or any
-text, in both dialects, and holds any assembler statement under any `OPT` to
+text, in both dialects; holds any assembler statement under any `OPT` to
 raising an error or moving `P%` and `O%` on by no more than a string after an
-alignment.
+alignment; and holds an expression worked out in place to what it comes to
+with a function called at its end, which has it worked out on the stack.
 
 ## The VDU drivers
 
@@ -3647,26 +3691,47 @@ probed doing with one task and with two.
   window manager's frame — its title band above, its rim on the other sides
   — and the root-viewport scroll bars beside it, in OS units. When the work
   area, scale or theme changes these, the Wimp follows at its next poll, a
-  waiting task woken to make one: every open window is opened again where it
-  stands, kept to the new screen; every task is told
+  waiting task woken to make one: every task is told
   `Message_PaletteChange`, `Message_FontChanged` and `Message_ModeChange`,
-  as RISC OS 5.30 tells them of a mode change; every window is drawn again;
-  and each task's context is given the new screen at its own next poll.
+  then asked to open each of its windows where it stands, the backmost first,
+  which puts it wholly on the new screen that once, as RISC OS 5.30 does at a
+  mode change; a window the desktop has asked to have opened somewhere is
+  left to that; every window is drawn again; and each task's context is given
+  the new screen at its own next poll.
+- **Where a window may go.** As RISC OS 5.30 was probed: a window opening is
+  put wholly on the screen, its furniture included; an open one goes off it by
+  the edges `*Configure WimpFlags` frees, bit 5 the right and the bottom and
+  bit 6 the left and the top, both set as it starts; one of flag bit 13 stays
+  on it; and one of bit 6 goes anywhere.
 - **A window's state flags.** Bit 20, the input focus, is set on the
   caret's window, drawn or not, and on each window it is nested in. Bit 21
-  is set on a window as it is made and cleared as it opens, a mode change
-  leaving it so, as RISC OS 5.30 keeps both.
+  is set on a window as it is made, and on an open one as a mode change has
+  its task asked to open it again, and cleared as it opens, as RISC OS 5.30
+  keeps both.
 - **On the desktop.** Each open window is a TAIRiX window showing its
-  surface. The user's resizes, closes and the moves the desktop reports reach
-  its task as RISC OS sends them, `Open_Window_Request` at the place the
-  desktop left it and `Close_Window_Request`; each open asked is numbered,
-  and the window's view gives back the number of the latest its task has
-  answered — polled again after being given it. Once the task has answered
-  every one, the place it last opened the window is where it wants it, and
-  the front end moves the TAIRiX window there by the difference, so neither
-  side ever learns where on the screen a window is. A move the desktop
-  refuses is taken back, and the task asked to open the window where it
-  stayed.
+  surface. RISC OS's screen is the desktop's work area, so a window opens where
+  its task put it (`placing::place`), and windows laid out against each other
+  stand so; the desktop admits that because the Bridge's manifest declares it
+  hosts a foreign desktop.
+  - *Asked of its task.* The user's moves, resizes, scrolls and restacks reach
+    its task as RISC OS sends them, `Open_Window_Request`, and its close
+    `Close_Window_Request`. Each open is numbered, and the window's view gives
+    back the number of the latest its task has answered — polled again after
+    being given it. One is outstanding at a time (`asks`): what the user does
+    meanwhile is asked once it is answered, as it then stands, so a task
+    slower than the pointer is a step behind it rather than a queue of steps.
+    Only what the user changed is asked for as they have it; the rest is as
+    the task has it, so what it scrolls or moves of itself is not undone.
+  - *Followed.* Once what the user changed is answered, the TAIRiX window goes
+    where its task opened it, by the distance, and takes the size it opened it
+    at; until then it keeps the user's, its task's picture shown in it. While
+    the user has hold of a window, and while it fills the screen, it stays
+    where they have it. The desktop keeps every window in the user's reach,
+    and a task is asked to open one where that left it; one that goes on
+    opening it elsewhere is let believe so.
+  - *Off the screen.* A window its task puts wholly off the screen is not
+    shown, nor the panes it carries, as on RISC OS. One the user took off the
+    work area is.
 - **Furniture.** A window's close icon is its TAIRiX window's Close, its
   title bar its title band (`frame::furniture`): a window without a close
   icon has no Close in its band, and one without a title bar has a frame of
@@ -3713,19 +3778,19 @@ probed doing with one task and with two.
 - **Redraw.** Each open window's work area is held in a surface, a dynamic
   area of its own reserving no more than it holds, so the address space areas
   are placed in holds every window the desktop shows; one a window outgrows is
-  made again at its new size, what it showed carried across. A redraw loop
-  draws on the virtual screen, the desktop's screen memory at the depth its
-  task sees, as RISC OS 5.30 draws on its own screen: `Wimp_RedrawWindow` its
-  invalid parts, `Wimp_UpdateWindow` a box but for what of it already waits to
-  be drawn again, each rectangle in turn as `Wimp_GetRectangle`
-  goes on. Before its task is given a rectangle, what the window's surface
-  shows there is put on the screen; once it is drawn, it goes back into the
-  surface (`canvas`). As RISC OS 5.30 draws each: the rectangle filter told
-  of it, the graphics window set to it, text put at the graphics cursor, the
-  graphics colours made the work area's own, a redraw's rectangle cleared to
-  its background, the post-rectangle filter told, the task given it;
-  then, at its next `Wimp_GetRectangle`, the window's icons drawn over what
-  the task drew and the post-icon filter told. A task therefore draws at the
+  made again at its new size, what it showed carried across and the rest its
+  background until it is drawn. A redraw loop draws on the virtual screen, the
+  desktop's screen memory at the depth its task sees, as RISC OS 5.30 draws on
+  its own screen: `Wimp_RedrawWindow` its invalid parts, `Wimp_UpdateWindow` a
+  box but for what of it already waits to be drawn again, each rectangle in
+  turn as `Wimp_GetRectangle` goes on. Before its task is given a rectangle,
+  what the window's surface shows there is put on the screen; once it is drawn,
+  it goes back into the surface (`canvas`). As RISC OS 5.30 draws each: the
+  rectangle filter told of it, the graphics window set to it, text put at the
+  graphics cursor, the graphics colours made the work area's own, a redraw's
+  rectangle cleared to its background, the post-rectangle filter told, the task
+  given it; then, at its next `Wimp_GetRectangle`, the window's icons drawn over
+  what the task drew and the post-icon filter told. A task therefore draws at the
   screen's own coordinates whatever it draws with — a plot, a paint, a
   sprite, a Draw path, or a store straight into the screen's memory at
   `ScreenStart` and `LineLength`, as games written for the desktop draw —
@@ -3736,8 +3801,8 @@ probed doing with one task and with two.
   leaving them. A task that switched output to a sprite of its own draws each
   rectangle there, and its window keeps what it showed; the loop leaves its
   output there, and a mode of the task's own as it is. What of a window
-  lies off the screen is not drawn, as on RISC OS, and the window is drawn
-  whole again once it is placed anew. A window that redraws itself is drawn
+  lies off the screen is not drawn, as on RISC OS, and waits to be until it
+  comes onto it. A window that redraws itself is drawn
   so by the Wimp alone. The desktop is told of a rectangle's rows once what was
   drawn in it is kept, so one drawn over several turns shows whole. A window
   closed, deleted or resized within its own redraw ends the loop, and so do its
@@ -4576,10 +4641,13 @@ beyond it. Tier 1 is built.
     for it. A question the desktop will not show is let go at once, and the
     session's window says so.
 
-  A program that only assumes an Archimedes's layout — screen memory ending at
-  `&2000000`, say — touches no chip, so it is neither moved nor asked about;
-  its application is given *Machine Mode* ▸ *On* in advance, from its folder's
-  context menu.
+  A program that only assumes an Archimedes's layout touches no chip. One dated
+  before RISC OS 3.5, 26-bit, no task and yet to choose a mode, that has
+  `OS_Word` 22 place the screen shown takes the desktop's for the machine's,
+  whose memory it expects to end at `&2000000`: it is stopped there
+  (`Os::screen_placed`), as placing the screen by MEMC's `Vinit`, and moved or
+  asked about the same way. Any other is neither; its application is given
+  *Machine Mode* ▸ *On* in advance, from its folder's context menu.
 - **Known differences.** A single colour change inside a frame shows from
   the next frame, where hardware would split the frame it lands in. A frame
   no part of RISC OS holds shows as zeros. The flyback pin keeps to the frame

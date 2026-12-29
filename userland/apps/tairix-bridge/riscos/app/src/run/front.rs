@@ -346,8 +346,8 @@ impl App {
         let offers = !self.live().isolate_all && kind == Kind::Shared;
         let taken = |number| self.sessions.iter().any(|other| other.number() == number);
         let number = free_number(self.sessions.len(), taken);
-        self.sessions
-            .push(Session::new(id, (kind, number), offers, members));
+        let session = Session::new(id, (kind, number), offers, self.screen, members);
+        self.sessions.push(session);
         Some(id)
     }
 
@@ -1809,7 +1809,7 @@ impl App {
             PostedRequest::OpenAlert(alert) => self.alert_refused(alert, refused.errno),
             PostedRequest::Move(dx, dy) => {
                 for session in &mut self.sessions {
-                    if session.move_refused(window, (dx, dy)) {
+                    if session.move_refused(window, refused.errno, (dx, dy)) {
                         break;
                     }
                 }

@@ -15,6 +15,7 @@ use crate::desktop::Depth;
 use crate::error::{exception, Error};
 use crate::memory::{Bits, MemoryError};
 use crate::os::{Ended, Entry, Fail, Os, Regs, Transfer, Unwind};
+use crate::release::Era;
 use crate::swi::os::fs_control::START_APPLICATION;
 use crate::vectors;
 
@@ -240,6 +241,12 @@ pub(crate) struct Environment {
     /// The bytes of screen memory its program asked to have while it showed
     /// the desktop.
     pub(crate) screen_asked: Option<u32>,
+    /// What its software was made for, once the first of it says.
+    era: Option<Era>,
+    /// It has had a screen of its own.
+    pub(crate) own_screen: bool,
+    /// It has been a task of the desktop.
+    task: bool,
     /// How its program has the desktop's screen.
     pub(crate) screen_use: crate::desktop::ScreenUse,
     /// What runs as the program's last act, and how it ended while that runs.
@@ -315,6 +322,9 @@ impl Environment {
             depth: None,
             depth_wanted: None,
             screen_asked: None,
+            era: None,
+            own_screen: false,
+            task: false,
             screen_use: crate::desktop::ScreenUse::Free,
             epilogue: None,
             concluding: None,
@@ -705,11 +715,46 @@ impl Os<'_> {
         self.world.env.depth.unwrap_or_default()
     }
 
-    /// Whether neither the user nor a program the current context has run
-    /// has settled the depth its programs see the desktop at.
+    /// What the current context's software was made for, none while nothing
+    /// it has run has said.
     #[must_use]
-    pub const fn desktop_depth_unsettled(&self) -> bool {
-        self.world.env.depth.is_none()
+    pub const fn era(&self) -> Option<Era> {
+        self.world.env.era
+    }
+
+    /// The current context's software of `era`, which settles the depth its
+    /// programs see the desktop at where the user has not.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_desktop_depth`].
+    pub fn settle_era(&mut self, era: Era) -> Result<(), Fail> {
+        self.world.env.era = Some(era);
+        if self.world.env.depth.is_some() {
+            return Ok(());
+        }
+        self.set_desktop_depth(era.desktop_depth())
+    }
+
+    /// The current context's program a task of the desktop from now on, whose
+    /// screen is the desktop's: nothing asked for of one of its own.
+    pub fn became_task(&mut self) {
+        let env = &mut self.world.env;
+        env.screen_asked = None;
+        env.task = true;
+    }
+
+    /// Whether the current context's program is one made for the Archimedes
+    /// that has the desktop's screen still, no task and never having chosen a
+    /// mode: what it does to the screen it takes for its machine's.
+    pub(crate) fn takes_desktop_for_machine(&mut self) -> bool {
+        let bits = self.caller_bits();
+        let env = &self.world.env;
+        env.era == Some(Era::Archimedes)
+            && !env.task
+            && !env.own_screen
+            && self.world.desktop.screen_held
+            && bits == Bits::Bit26
     }
 
     /// A program the current context runs has colours of `depth` to show on
@@ -1619,23 +1664,22 @@ mod tests {
     }
 
     #[test]
-    fn a_context_s_desktop_is_deep_until_the_user_or_a_program_settles_another() {
+    fn a_context_s_desktop_is_deep_until_the_user_or_the_age_of_its_software_settles_another() {
+        use crate::release::Era;
         let mut s = boot(&SHARED);
         let mut os = s.kernel.os();
         assert_eq!(os.desktop_depth(), Depth::Bits32);
-        assert!(os.desktop_depth_unsettled());
-        os.set_desktop_depth(Depth::Bits4).expect("settled");
+        assert_eq!(os.era(), None);
+        os.settle_era(Era::Archimedes).expect("settled");
         assert_eq!(os.desktop_depth(), Depth::Bits4);
-        assert!(!os.desktop_depth_unsettled());
+        assert_eq!(os.era(), Some(Era::Archimedes));
         os.choose(Choices {
             depth: Some(Depth::Bits8),
             ..Choices::NONE
         });
         assert_eq!(os.desktop_depth(), Depth::Bits8);
-        assert!(!os.desktop_depth_unsettled(), "the user's choice");
-        os.choose(Choices::NONE);
-        assert_eq!(os.desktop_depth(), Depth::Bits32);
-        assert!(os.desktop_depth_unsettled(), "none chosen");
+        os.settle_era(Era::Archimedes).expect("settled");
+        assert_eq!(os.desktop_depth(), Depth::Bits8, "the user's choice stands");
     }
 
     /// Only a program that says nothing, and was given what no 26-bit

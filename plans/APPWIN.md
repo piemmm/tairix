@@ -475,8 +475,9 @@ Done. What now holds:
   `Create`/`Resize`, so one definition validates the geometry of all
   three. The popup is named and answered as a `Create` is.
 - **Placement is parent-relative; the session resolves and clamps it.**
-  An app is never told its own window's screen position, so the offsets
-  are physical pixels from the **parent's client origin** and any signed
+  An app is never told its own window's screen position — a bundle hosting a
+  foreign desktop alone places its windows itself — so the offsets are
+  physical pixels from the **parent's client origin** and any signed
   value is legitimate. `ShellWindowHost::popup_opened` adds them to the
   parent's live client origin and clamps the whole popup on screen with
   the shared `tairix_geometry::Rect::clamped_onto`, which the one plate
@@ -568,8 +569,9 @@ draws (`plans/COMPOSITOR-WORK.md` stage M).
   transient's parent is a top-level window of the caller's, never a transient
   or a layer surface (`NotSupported`), for popups as for tool windows. Not
   opened while the seat is held, since opening restacks the family.
-  `plans/RISCOS-EMULATOR.md` RO33 plans what a hosted desktop's panes need,
-  still never revealing a screen position:
+  `plans/RISCOS-EMULATOR.md` RO33 plans what a hosted desktop's windows need:
+  - top-level windows its programs place on the work area, the one case in
+    which an application knows where its windows are;
   - attached windows, at any depth, that follow their parent;
   - borderless top-level windows;
   - client-initiated move and resize;

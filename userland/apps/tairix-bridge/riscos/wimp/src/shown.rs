@@ -111,7 +111,8 @@ fn nested(
 }
 
 fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
-    let furniture = os.desktop_screen().furniture;
+    let screen = os.desktop_screen();
+    let (bounds, furniture) = (crate::canvas::whole(&screen), screen.furniture);
     let _ = crate::with(os, |wimp| {
         let caret = wimp.caret;
         for &handle in wimp.windows.stack() {
@@ -185,6 +186,7 @@ fn windows(os: &mut Os<'_>, each: &mut dyn FnMut(&WindowView<'_>)) {
                 pixels: [surface.width, surface.height],
                 caret: drawn,
                 answered: window.answered,
+                on_screen: window.outline(furniture).intersection(bounds).is_some(),
                 nested: &views,
             });
         }
@@ -234,7 +236,9 @@ fn line(os: &mut Os<'_>, handle: u32, row: u32, out: &mut Vec<u32>) -> Result<()
 }
 
 /// What the user asks of a window put to its task, behind what was sent
-/// before; nothing for a window gone since, or a queue with no room.
+/// before; nothing for a window gone since. An opening there is no room to
+/// put is answered as the window stands, since the desktop asks its next only
+/// once it is.
 fn ask(os: &mut Os<'_>, asked: Asked) -> Result<(), Fail> {
     let (window, reason, words, asks) = match asked {
         Asked::Open {
@@ -279,7 +283,11 @@ fn ask(os: &mut Os<'_>, asked: Asked) -> Result<(), Fail> {
         }
     };
     let Some(owner) = crate::with(os, |wimp| {
-        wimp.windows.get(window).map(|window| window.owner)
+        let window = wimp.windows.get_mut(window)?;
+        if let Some((_, serial)) = asks {
+            window.asked = serial;
+        }
+        Some(window.owner)
     })?
     else {
         return Ok(());
@@ -289,10 +297,59 @@ fn ask(os: &mut Os<'_>, asked: Asked) -> Result<(), Fail> {
         SCROLL_REQUEST => words.len(),
         _ => 1,
     };
-    let mut message = Message::of_words(reason, &words[..length]).ok_or_else(|| os.no_memory())?;
-    message.asks = asks;
-    crate::with_tasks(os, |tasks| tasks.post(message, To::Task(owner)))?;
+    let put = put(os, owner, (reason, &words[..length]), asks);
+    if !matches!(put, Ok(true)) {
+        crate::poll::answered(os, asks)?;
+    }
     crate::poll::reschedule(os);
+    put.map(|_| ())
+}
+
+/// Event `reason` of `words` put to task `owner`, behind what was sent
+/// before, answering `asks`: whether there was room.
+fn put(
+    os: &mut Os<'_>,
+    owner: u32,
+    (reason, words): (u32, &[u32]),
+    asks: Option<(u32, u32)>,
+) -> Result<bool, Fail> {
+    let mut message = Message::of_words(reason, words).ok_or_else(|| os.no_memory())?;
+    message.asks = asks;
+    crate::with_tasks(os, |tasks| tasks.post(message, To::Task(owner)))
+}
+
+/// Each open window's task asked to open it where it stands, the backmost
+/// first, to be put wholly on the screen when it does, as RISC OS 5.30 asks
+/// after a change of mode. One the desktop has asked to have opened somewhere
+/// is left to that.
+pub(crate) fn ask_all_again(os: &mut Os<'_>) -> Result<(), Fail> {
+    let mut asking = Vec::new();
+    let room = crate::with(os, |wimp| {
+        let stack = wimp.windows.stack().len();
+        if asking.try_reserve_exact(stack).is_err() {
+            return false;
+        }
+        for at in (0..stack).rev() {
+            let handle = wimp.windows.stack()[at];
+            let Some(window) = wimp.windows.get_mut(handle) else {
+                continue;
+            };
+            if window.asked == window.answered {
+                window.flags |= window_flag::FORCE_ONCE;
+                let [x0, y0, x1, y1] = window.visible.words();
+                let [sx, sy] = [window.scroll.0, window.scroll.1].map(i32::cast_unsigned);
+                asking.push((window.owner, [handle, x0, y0, x1, y1, sx, sy, handle]));
+            }
+        }
+        true
+    })?;
+    if !room {
+        return Err(os.no_memory());
+    }
+    for (owner, words) in asking {
+        // One there is no room to put goes on the screen when next opened.
+        let _ = put(os, owner, (OPEN_WINDOW_REQUEST, &words), None)?;
+    }
     Ok(())
 }
 

@@ -873,3 +873,373 @@ program ends_checked_before_acting
 150 ENDCASE:PRINT N%;" ";A%;" ";I%;" ";B%:ENDPROC
 160 DEF PROCx(X%):A%+=1:ENDPROC
 170 DEF FNz:A%+=1:=5
+
+program loop_ends
+10 Q%=0
+20 ON ERROR PROCw("  error "+STR$ERR)
+30 REPEAT
+40 Q%+=1
+50 CASE Q% OF
+60 WHEN 1:PROCw("until over for"):N%=0:REPEAT N%+=1:FOR I%=1 TO 9:UNTIL N%>1:PROCw("ok "+STR$N%)
+70 WHEN 2:PROCw("next over for"):FOR J%=1 TO 2:FOR I%=1 TO 9:NEXT:PROCw("ok "+STR$J%)
+80 WHEN 3:PROCw("next J% over for"):FOR J%=1 TO 2:FOR I%=1 TO 9:NEXT J%:PROCw("ok "+STR$J%)
+90 WHEN 4:PROCw("endwhile over for"):N%=0:WHILE N%<2:N%+=1:FOR I%=1 TO 9:ENDWHILE:PROCw("ok "+STR$N%)
+100 WHEN 5:PROCw("endproc over for"):PROCfor:PROCw("ok")
+110 WHEN 6:PROCw("fn over for"):X%=FNfor:PROCw("ok "+STR$X%)
+120 WHEN 7:PROCw("return over for"):GOSUB 510:PROCw("ok")
+130 WHEN 8:PROCw("next over rep"):FOR J%=1 TO 2:REPEAT:NEXT:PROCw("ok "+STR$J%)
+140 WHEN 9:PROCw("next J% over rep"):FOR J%=1 TO 2:REPEAT:NEXT J%:PROCw("ok "+STR$J%)
+150 WHEN 10:PROCw("endwhile over rep"):N%=0:WHILE N%<2:N%+=1:REPEAT:ENDWHILE:PROCw("ok "+STR$N%)
+160 WHEN 11:PROCw("endproc over rep"):PROCrep:PROCw("ok")
+170 WHEN 12:PROCw("fn over rep"):X%=FNrep:PROCw("ok "+STR$X%)
+180 WHEN 13:PROCw("return over rep"):GOSUB 520:PROCw("ok")
+190 WHEN 14:PROCw("until over whi"):N%=0:REPEAT N%+=1:WHILE TRUE:UNTIL N%>1:PROCw("ok "+STR$N%)
+200 WHEN 15:PROCw("next over whi"):FOR J%=1 TO 2:WHILE TRUE:NEXT:PROCw("ok "+STR$J%)
+210 WHEN 16:PROCw("next J% over whi"):FOR J%=1 TO 2:WHILE TRUE:NEXT J%:PROCw("ok "+STR$J%)
+220 WHEN 17:PROCw("endproc over whi"):PROCwhi:PROCw("ok")
+230 WHEN 18:PROCw("fn over whi"):X%=FNwhi:PROCw("ok "+STR$X%)
+240 WHEN 19:PROCw("return over whi"):GOSUB 530:PROCw("ok")
+250 WHEN 20:PROCw("until over err"):N%=0:REPEAT N%+=1:LOCAL ERROR:UNTIL N%>1:PROCw("ok "+STR$N%)
+260 WHEN 21:PROCw("next over err"):FOR J%=1 TO 2:LOCAL ERROR:NEXT:PROCw("ok "+STR$J%)
+270 WHEN 22:PROCw("next J% over err"):FOR J%=1 TO 2:LOCAL ERROR:NEXT J%:PROCw("ok "+STR$J%)
+280 WHEN 23:PROCw("endwhile over err"):N%=0:WHILE N%<2:N%+=1:LOCAL ERROR:ENDWHILE:PROCw("ok "+STR$N%)
+290 WHEN 24:PROCw("endproc over err"):PROCerr:PROCw("ok")
+300 WHEN 25:PROCw("fn over err"):X%=FNerr:PROCw("ok "+STR$X%)
+310 WHEN 26:PROCw("return over err"):GOSUB 540:PROCw("ok")
+320 WHEN 27:PROCw("until over dat"):N%=0:REPEAT N%+=1:LOCAL DATA:UNTIL N%>1:PROCw("ok "+STR$N%)
+330 WHEN 28:PROCw("next over dat"):FOR J%=1 TO 2:LOCAL DATA:NEXT:PROCw("ok "+STR$J%)
+340 WHEN 29:PROCw("next J% over dat"):FOR J%=1 TO 2:LOCAL DATA:NEXT J%:PROCw("ok "+STR$J%)
+350 WHEN 30:PROCw("endwhile over dat"):N%=0:WHILE N%<2:N%+=1:LOCAL DATA:ENDWHILE:PROCw("ok "+STR$N%)
+360 WHEN 31:PROCw("endproc over dat"):PROCdat:PROCw("ok")
+370 WHEN 32:PROCw("fn over dat"):X%=FNdat:PROCw("ok "+STR$X%)
+380 WHEN 33:PROCw("return over dat"):GOSUB 550:PROCw("ok")
+390 WHEN 34:PROCw("until in gosub"):N%=0:REPEAT N%+=1:GOSUB 560:PROCw("not here")
+400 WHEN 35:PROCw("next in gosub"):FOR J%=1 TO 2:GOSUB 570:PROCw("not here")
+410 WHEN 36:PROCw("endproc in gosub"):PROCgos:PROCw("ok")
+420 WHEN 37:PROCw("return in proc"):GOSUB 580:PROCw("back")
+430 WHEN 38:PROCw("until past proc"):N%=0:REPEAT N%+=1:PROCunt:PROCw("came back"):UNTIL TRUE:PROCw("ok")
+440 WHEN 39:PROCw("next past proc"):FOR J%=1 TO 2:PROCnex:PROCw("came back"):NEXT:PROCw("ok")
+450 WHEN 40:PROCw("for reused"):FOR I%=1 TO 2:FOR J%=1 TO 2:FOR I%=5 TO 6:NEXT:PROCw("i "+STR$I%):NEXT:PROCw("j "+STR$J%):NEXT:PROCw("i "+STR$I%)
+460 OTHERWISE Q%=-1
+470 ENDCASE
+480 UNTIL Q%=-1
+490 REM
+500 END
+510 FOR I%=1 TO 9:RETURN
+520 REPEAT:RETURN
+530 WHILE TRUE:RETURN
+540 LOCAL ERROR:RETURN
+550 LOCAL DATA:RETURN
+560 UNTIL N%>1:PROCw("until ran "+STR$N%):RETURN
+570 NEXT:PROCw("next ran "+STR$J%):RETURN
+580 PROCret:PROCw("proc came back"):RETURN
+590 DEF PROCfor:FOR I%=1 TO 9:ENDPROC
+600 DEF FNfor:FOR I%=1 TO 9:=5
+610 DEF PROCrep:REPEAT:ENDPROC
+620 DEF FNrep:REPEAT:=5
+630 DEF PROCwhi:WHILE TRUE:ENDPROC
+640 DEF FNwhi:WHILE TRUE:=5
+650 DEF PROCerr:LOCAL ERROR:ENDPROC
+660 DEF FNerr:LOCAL ERROR:=5
+670 DEF PROCdat:LOCAL DATA:ENDPROC
+680 DEF FNdat:LOCAL DATA:=5
+690 DEF PROCgos:GOSUB 770
+700 ENDPROC
+710 DEF PROCret:RETURN
+720 DEF PROCunt:UNTIL N%>1
+730 ENDPROC
+740 DEF PROCnex:NEXT
+750 ENDPROC
+760 DEF PROCw(A$):PRINT A$:ENDPROC
+770 ENDPROC
+
+
+program loop_locals_and_mismatched_ends
+10 Q%=0:x=9
+20 ON ERROR PROCw("main handler "+STR$ERR)
+30 REPEAT
+40 Q%+=1
+50 CASE Q% OF
+60 WHEN 1:PROCw("local x in for"):x=9:PROCxfor:PROCw("x "+STR$x)
+70 WHEN 2:PROCw("dim local in for"):PROCdfor:PROCw("back")
+80 WHEN 3:PROCw("handler after for"):PROCefor
+90 WHEN 4:PROCw("local handler set before for"):PROCgfor
+100 WHEN 5:PROCw("local x in rep"):x=9:PROCxrep:PROCw("x "+STR$x)
+110 WHEN 6:PROCw("dim local in rep"):PROCdrep:PROCw("back")
+120 WHEN 7:PROCw("handler after rep"):PROCerep
+130 WHEN 8:PROCw("local handler set before rep"):PROCgrep
+140 WHEN 9:PROCw("array over for in rep"):PROCarep:PROCw("ok")
+150 WHEN 10:PROCw("local x in whi"):x=9:PROCxwhi:PROCw("x "+STR$x)
+160 WHEN 11:PROCw("dim local in whi"):PROCdwhi:PROCw("back")
+170 WHEN 12:PROCw("handler after whi"):PROCewhi
+180 WHEN 13:PROCw("local handler set before whi"):PROCgwhi
+190 WHEN 14:PROCw("array over for in whi"):PROCawhi:PROCw("ok")
+200 WHEN 15:PROCw("next other variable"):FOR I%=1 TO 2:NEXT J%:PROCw("ok")
+210 WHEN 16:PROCw("next other in proc"):FOR J%=1 TO 2:PROCnj:NEXT:PROCw("ok")
+220 WHEN 17:PROCw("next with none"):NEXT
+230 WHEN 18:PROCw("next J% with none"):NEXT J%
+240 WHEN 19:PROCw("next list"):FOR I%=1 TO 2:FOR J%=1 TO 2:PROCw(STR$I%+STR$J%):NEXT J%,I%:PROCw("ok "+STR$I%+STR$J%)
+250 WHEN 20:PROCw("next list wrong"):FOR I%=1 TO 2:FOR J%=1 TO 2:PROCw(STR$I%+STR$J%):NEXT I%,J%:PROCw("ok "+STR$I%+STR$J%)
+260 WHEN 21:PROCw("next commas"):FOR I%=1 TO 2:FOR J%=1 TO 2:PROCw(STR$I%+STR$J%):NEXT ,:PROCw("ok "+STR$I%+STR$J%)
+270 WHEN 22:PROCw("after a failed until"):UNTIL TRUE
+280 WHEN 23:PROCw("return in repeat in proc"):PROCrr:PROCw("back")
+290 WHEN 24:PROCw("until in proc after for outside"):REPEAT:PROCuf:UNTIL TRUE:PROCw("ok")
+300 WHEN 25:PROCw("endwhile with none"):ENDWHILE
+310 WHEN 26:PROCw("endproc with none"):ENDPROC
+320 WHEN 27:PROCw("return with none"):RETURN
+330 WHEN 28:PROCw("= with none"):=5
+340 WHEN 29:PROCw("jump out and in again"):N%=0:GOTO 430
+350 WHEN 30:PROCw("for in fn"):X%=FNq:PROCw("ok "+STR$X%)
+360 WHEN 31:PROCw("same for again"):FOR I%=1 TO 2:N%=0:PROCw("i "+STR$I%):NEXT:FOR I%=1 TO 2:FOR I%=1 TO 2:NEXT:PROCw("one left "+STR$I%):NEXT:PROCw("over")
+370 OTHERWISE Q%=-1
+380 ENDCASE
+390 UNTIL Q%=-1
+400 REM
+410 END
+420 REPEAT:LOCAL x:x=4:RETURN
+430 FOR I%=1 TO 5:N%+=1:IF N%<4 THEN GOTO 430
+440 NEXT:PROCw("n "+STR$N%+" i "+STR$I%):GOTO 30
+450 DEF PROCxfor:FOR I%=1 TO 2:LOCAL x:PROCw("in "+STR$x):x=I%:NEXT:PROCw("after "+STR$x):ENDPROC
+460 DEF PROCdfor:LOCAL b%:FOR I%=1 TO 2:DIM b% LOCAL 20:!b%=I%:NEXT:PROCw("after "+STR$!b%):ENDPROC
+470 DEF PROCefor:FOR I%=1 TO 2:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler"):ENDPROC
+480 FOR I%=1 TO 2:LOCAL ERROR:NEXT:PROCw("done"):ERROR 7,"seven"
+490 DEF PROCgfor:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler "+STR$ERR):ENDPROC
+500 FOR I%=1 TO 2:ERROR 6,"six"
+510 ENDPROC
+520 DEF PROCxrep:I%=0:REPEAT I%+=1:LOCAL x:PROCw("in "+STR$x):x=I%:UNTIL I%>1:PROCw("after "+STR$x):ENDPROC
+530 DEF PROCdrep:LOCAL b%:I%=0:REPEAT I%+=1:DIM b% LOCAL 20:!b%=I%:UNTIL I%>1:PROCw("after "+STR$!b%):ENDPROC
+540 DEF PROCerep:I%=0:REPEAT I%+=1:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler"):ENDPROC
+550 I%=0:REPEAT I%+=1:LOCAL ERROR:UNTIL I%>1:PROCw("done"):ERROR 7,"seven"
+560 DEF PROCgrep:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler "+STR$ERR):ENDPROC
+570 I%=0:REPEAT I%+=1:ERROR 6,"six"
+580 ENDPROC
+590 DEF PROCarep:LOCAL a():I%=0:REPEAT I%+=1:FOR K%=1 TO 9:DIM a(I%):a(1)=I%:PROCw("a "+STR$a(1)):UNTIL I%>1:ENDPROC
+600 DEF PROCxwhi:I%=0:WHILE I%<2:I%+=1:LOCAL x:PROCw("in "+STR$x):x=I%:ENDWHILE:PROCw("after "+STR$x):ENDPROC
+610 DEF PROCdwhi:LOCAL b%:I%=0:WHILE I%<2:I%+=1:DIM b% LOCAL 20:!b%=I%:ENDWHILE:PROCw("after "+STR$!b%):ENDPROC
+620 DEF PROCewhi:I%=0:WHILE I%<2:I%+=1:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler"):ENDPROC
+630 I%=0:WHILE I%<2:I%+=1:LOCAL ERROR:ENDWHILE:PROCw("done"):ERROR 7,"seven"
+640 DEF PROCgwhi:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler "+STR$ERR):ENDPROC
+650 I%=0:WHILE I%<2:I%+=1:ERROR 6,"six"
+660 ENDPROC
+670 DEF PROCawhi:LOCAL a():I%=0:WHILE I%<2:I%+=1:FOR K%=1 TO 9:DIM a(I%):a(1)=I%:PROCw("a "+STR$a(1)):ENDWHILE:ENDPROC
+680 DEF PROCnj:FOR I%=1 TO 2:NEXT J%:PROCw("came"):ENDPROC
+690 DEF PROCrr:GOSUB 420:PROCw("returned "+STR$x):ENDPROC
+700 DEF PROCuf:FOR I%=1 TO 2:UNTIL TRUE:ENDPROC
+710 DEF FNq:FOR I%=1 TO 3:REPEAT:WHILE TRUE:=I%
+720 DEF PROCw(A$):PRINT A$:ENDPROC
+
+
+program loop_saved_state
+10 Q%=0:x=9
+20 ON ERROR PROCw("main handler "+STR$ERR)
+30 REPEAT
+40 Q%+=1
+50 CASE Q% OF
+60 WHEN 1:PROCw("local data in for"):PROCofor:PROCw("back")
+70 WHEN 2:PROCw("local data in rep"):PROCorep:PROCw("back")
+80 WHEN 3:PROCw("local data in whi"):PROCowhi:PROCw("back")
+90 WHEN 4:PROCw("local data in gosub"):GOSUB 280:PROCw("back")
+100 WHEN 5:PROCw("array under return"):PROCar:PROCw("back")
+110 WHEN 6:PROCw("= in gosub"):X%=FNg:PROCw("ok "+STR$X%)
+120 WHEN 7:PROCw("error in loop then on"):N%=0:REPEAT N%+=1:PROCer(N%):UNTIL N%>2:PROCw("ok")
+130 WHEN 8:PROCw("handler outlives its loop"):PROChl:PROCw("back")
+140 WHEN 9:PROCw("until after handler"):PROCua:PROCw("back")
+150 WHEN 10:PROCw("array after handler"):PROCah:PROCw("back")
+160 WHEN 11:PROCw("array before handler"):PROCbh:PROCw("back")
+170 WHEN 12:PROCw("local data and an error"):RESTORE:READ A%:PROCle
+180 WHEN 13:PROCw("after it"):READ C%:PROCw("c "+STR$C%)
+190 WHEN 14:PROCw("error in fn in expression"):X%=0:X%=5+FNer(2):PROCw("not here")
+200 WHEN 15:PROCw("local restored by an error"):x=9:PROClr
+210 WHEN 16:PROCw("x then"):PROCw("x "+STR$x)
+220 OTHERWISE Q%=-1
+230 ENDCASE
+240 UNTIL Q%=-1
+250 REM
+260 END
+270 DATA 1,2,3
+280 LOCAL DATA
+290 RETURN
+300 DIM a(2):a(1)=5:PROCw("dim "+STR$a(1)):RETURN
+310 =7
+320 PROCw("went on"):GOTO 30
+330 DEF PROCle
+340 LOCAL DATA
+350 RESTORE:READ B%,B%:ERROR 7,"seven"
+360 DEF PROCofor:RESTORE:READ A%:FOR I%=1 TO 2
+370 LOCAL DATA
+380 RESTORE:READ B%,B%
+390 NEXT
+400 READ C%:PROCw("data "+STR$A%+STR$B%+STR$C%):ENDPROC
+410 DEF PROCorep:RESTORE:READ A%:I%=0:REPEAT I%+=1
+420 LOCAL DATA
+430 RESTORE:READ B%,B%
+440 UNTIL I%>1
+450 READ C%:PROCw("data "+STR$A%+STR$B%+STR$C%):ENDPROC
+460 DEF PROCowhi:RESTORE:READ A%:I%=0:WHILE I%<2:I%+=1
+470 LOCAL DATA
+480 RESTORE:READ B%,B%
+490 ENDWHILE
+500 READ C%:PROCw("data "+STR$A%+STR$B%+STR$C%):ENDPROC
+510 DEF PROCar:LOCAL a():GOSUB 300:DIM a(4):PROCw("a "+STR$a(1)):ENDPROC
+520 DEF FNg:GOSUB 310
+530 =6
+540 DEF PROCer(n%):LOCAL ERROR:ON ERROR LOCAL PROCw("caught "+STR$n%):ENDPROC
+550 FOR I%=1 TO 3:REPEAT:ERROR 5,"x"
+560 DEF PROChl:LOCAL y:y=3:REPEAT:LOCAL ERROR:ON ERROR LOCAL PROCw("caught y "+STR$y):ENDPROC
+570 PROCdeep(5):UNTIL TRUE:PROCdeep(20):y=4:PROCw("on"):ERROR 6,"six"
+580 DEF PROCdeep(z):LOCAL u,v,w$:w$="w":IF z>0 THEN PROCdeep(z-1)
+590 ENDPROC
+600 DEF PROCua:M%=0:REPEAT M%+=1:LOCAL ERROR
+610 ON ERROR LOCAL PROCw("e "+STR$M%):UNTIL M%>2:PROCw("left"):ENDPROC
+620 ERROR 4,"four"
+630 DEF PROCah:LOCAL a():N%=0:LOCAL ERROR:ON ERROR LOCAL PROCw("e "+STR$N%):IF N%>1 THEN ENDPROC
+640 N%+=1:DIM a(N%):a(1)=N%:PROCw("a "+STR$a(1)):ERROR 5,"x"
+650 DEF PROCbh:LOCAL a():DIM a(3):a(1)=8:N%=0:LOCAL ERROR:ON ERROR LOCAL PROCw("e "+STR$a(1)):IF N%>1 THEN ENDPROC
+660 N%+=1:ERROR 5,"x"
+670 DEF FNer(z):LOCAL z2:ERROR 8,"fn"
+680 DEF PROClr:LOCAL x:x=1:ERROR 9,"lr"
+690 DEF PROCw(A$):PRINT A$:ENDPROC
+
+
+program error_handlers_and_locals
+10 Q%=0:x=9:y$="out":DIM g(2)
+20 ON ERROR PROCw("main "+STR$ERR)
+30 REPEAT
+40 Q%+=1
+50 CASE Q% OF
+60 WHEN 1:PROCw("inner locals under a local handler"):x=9:y$="out":PROCh1:PROCw("then "+STR$x+y$)
+70 WHEN 2:PROCw("own locals under a local handler"):x=9:PROCh2:PROCw("then "+STR$x)
+80 WHEN 3:PROCw("local after the handler"):x=9:PROCh3:PROCw("then "+STR$x)
+90 WHEN 4:PROCw("data under a local handler"):RESTORE:READ A%:PROCh5:READ C%:PROCw("c "+STR$C%)
+100 WHEN 5:PROCw("inner handler set then its caller s"):PROCh6:PROCw("then")
+110 WHEN 6:PROCw("inner handler whose error handler errs"):PROCh7:PROCw("then")
+120 WHEN 7:PROCw("main handler and a string local"):y$="out":PROCi8
+130 WHEN 8:PROCw("y$ then"):PROCw("y$ "+y$):y$="out":x=9
+140 WHEN 9:PROCw("main handler and a parameter"):PROCi9(4)
+150 WHEN 10:PROCw("x then"):PROCw("x "+STR$x):x=9
+160 WHEN 11:PROCw("main handler and a local array"):PROCia
+170 WHEN 12:PROCw("g then"):PROCw("g "+STR$DIM(g(),1)+" "+STR$g(1))
+180 WHEN 13:PROCw("main handler and a returned parameter"):v=1:PROCib(v)
+190 WHEN 14:PROCw("v then"):PROCw("v "+STR$v)
+200 WHEN 15:PROCw("local handler outside a proc"):LOCAL ERROR:ON ERROR LOCAL PROCw("l "+STR$x):RESTORE ERROR:GOTO 30
+210 WHEN 16:PROCw("error under it"):x=9:PROCic
+220 OTHERWISE Q%=-1
+230 ENDCASE
+240 UNTIL Q%=-1
+250 REM
+260 END
+270 DATA 1,2,3
+280 DEF PROCh1:LOCAL ERROR:ON ERROR LOCAL PROCw("h "+STR$x+y$):ENDPROC
+290 PROCi1(3)
+300 DEF PROCi1(z):LOCAL x,y$:x=1:y$="in":ERROR 1,"i1"
+310 DEF PROCh2:LOCAL x:x=2:LOCAL ERROR:ON ERROR LOCAL PROCw("h "+STR$x):ENDPROC
+320 x=3:ERROR 1,"h2"
+330 DEF PROCh3:LOCAL ERROR:ON ERROR LOCAL PROCw("h "+STR$x):ENDPROC
+340 PROCi3
+350 DEF PROCi3:PROCi4(5):ENDPROC
+360 DEF PROCi4(x):LOCAL w:x=6:ERROR 1,"i4"
+370 DEF PROCh5:LOCAL ERROR:ON ERROR LOCAL PROCw("h"):ENDPROC
+380 PROCi5
+390 DEF PROCi5
+400 LOCAL DATA
+410 RESTORE:READ B%,B%:ERROR 1,"i5"
+420 DEF PROCh6:LOCAL ERROR:ON ERROR LOCAL PROCw("outer "+STR$ERR):ENDPROC
+430 PROCi6:ERROR 2,"after"
+440 DEF PROCi6:LOCAL ERROR:ON ERROR LOCAL PROCw("inner "+STR$ERR):ENDPROC
+450 ERROR 1,"i6"
+460 DEF PROCh7:LOCAL ERROR:ON ERROR LOCAL PROCw("outer "+STR$ERR):ENDPROC
+470 PROCi7
+480 DEF PROCi7:LOCAL ERROR:ON ERROR LOCAL RESTORE ERROR:PROCw("inner "+STR$ERR):ERROR 3,"again"
+490 ERROR 1,"i7"
+500 DEF PROCi8:LOCAL y$:y$="in":ERROR 1,"i8"
+510 DEF PROCi9(x):ERROR 1,"i9"
+520 DEF PROCia:LOCAL g():DIM g(3):g(1)=5:ERROR 1,"ia"
+530 DEF PROCib(RETURN u):u=2:ERROR 1,"ib"
+540 DEF PROCic:LOCAL x:x=7:ERROR 1,"ic"
+550 DEF PROCw(A$):PRINT A$:ENDPROC
+
+program clear_and_memory_in_structures
+10 Q%=0
+20 ON ERROR PROCw("main handler "+STR$ERR)
+30 REPEAT
+40 Q%+=1
+50 CASE Q% OF
+60 WHEN 1:PROCw("in repeat"):CLEAR
+70 WHEN 2:PROCw("in for"):FOR I%=1 TO 3:PROCw("for "+STR$I%):CLEAR:NEXT
+80 WHEN 3:PROCw("in while"):I%=0:WHILE I%<3:I%+=1:CLEAR:PROCw("while "+STR$I%):ENDWHILE
+90 WHEN 4:PROCw("in gosub"):GOSUB 300:PROCw("back")
+100 WHEN 5:PROCw("in proc"):PROCp:PROCw("back")
+110 WHEN 6:PROCw("in fn"):PROCw("fn "+STR$FNf)
+120 WHEN 7:PROCw("data"):RESTORE:READ A%:CLEAR:READ B%:PROCw(STR$A%+STR$B%)
+130 WHEN 8:PROCw("under a local handler"):PROCe:PROCw("back")
+140 WHEN 9:PROCw("the main handler still"):CLEAR:ERROR 9,"nine"
+150 WHEN 10:PROCw("a real argument"):PROCv(4):PROCw("back")
+160 WHEN 11:PROCw("string and array locals"):PROCs(3):PROCw("back")
+170 WHEN 12:PROCw("a for of a real"):FOR i=1 TO 3:PROCw("for "+STR$i):CLEAR:NEXT
+180 WHEN 13:PROCw("a local array"):PROCa:PROCw("back")
+190 WHEN 14:PROCw("lomem in repeat"):x=1:LOMEM=LOMEM+64
+200 WHEN 15:PROCw("x then"):PROCw(STR$x)
+210 WHEN 16:PROCw("lomem in proc"):PROCl:PROCw("back")
+220 WHEN 17:PROCw("himem in repeat"):HIMEM=HIMEM-1024
+230 WHEN 18:PROCw("himem in proc"):PROCh:PROCw("back")
+240 WHEN 19:PROCw("the same himem in for"):FOR I%=1 TO 2:HIMEM=HIMEM:PROCw("for "+STR$I%):NEXT
+250 WHEN 20:PROCw("end under a dim local"):PROCd:PROCw("back")
+260 OTHERWISE Q%=-1
+270 ENDCASE
+280 UNTIL Q%=-1
+290 END
+300 CLEAR:PROCw("cleared"):RETURN
+310 DATA 11,22
+320 DEF PROCw(A$):PRINT A$:ENDPROC
+330 DEF PROCp:CLEAR:PROCw("cleared"):ENDPROC
+340 DEF FNf:CLEAR:PROCw("cleared"):=7
+350 DEF PROCe:LOCAL ERROR:ON ERROR LOCAL PROCw("local handler "+STR$ERR):ENDPROC
+360 CLEAR:PROCw("cleared"):ERROR 8,"eight"
+370 DEF PROCv(x):CLEAR:PROCw("cleared"):ENDPROC
+380 DEF PROCs(x):LOCAL a$,b():a$="one":CLEAR:PROCw("cleared"):ENDPROC
+390 DEF PROCa:LOCAL a():DIM a(3):a(1)=2:CLEAR:PROCw("cleared"):ENDPROC
+400 DEF PROCl:LOMEM=LOMEM+64:PROCw("set"):ENDPROC
+410 DEF PROCh:HIMEM=HIMEM-1024:PROCw("set"):ENDPROC
+420 DEF PROCd:LOCAL b%:DIM b% LOCAL 20:END=END+8192:PROCw("not here"):ENDPROC
+
+program the_text_routines_of_the_table
+10 DIM C% 400,B% 300,D% 300
+20 FOR I%=0 TO 2 STEP 2:P%=C%
+30 [OPT I%
+40 .toka STMFD R13!,{R14}:MOV R11,R14:LDR R0,tok:LDR R12,nxt:MOV R2,#22:MOV R9,#99
+50 MOV R14,PC:ADD PC,R11,#19*4
+60 ADR R14,out:STMIA R14,{R0-R9,R12}:LDMFD R13!,{PC}
+70 .matc STMFD R13!,{R14}:MOV R11,R14:LDR R1,src:LDR R2,dst:LDR R3,mode:LDR R4,numb:MOV R5,#55:MOV R8,#88:MOV R12,#0
+80 MOV R14,PC:ADD PC,R11,#18*4
+90 ADR R14,out:STMIA R14,{R0-R9,R12}:LDMFD R13!,{PC}
+100 .tok EQUD 0:.nxt EQUD 0:.src EQUD B%:.dst EQUD D%:.mode EQUD 0:.numb EQUD 0
+110 .out EQUS STRING$(44," ")
+120 ]NEXT
+130 FOR I%=1 TO 12:READ A%,N%:!tok=A%:!nxt=B%:?B%=N%:CALL toka
+140 S$="":P%=out!4:WHILE ?P%<&7F:S$+=CHR$?P%:P%+=1:ENDWHILE
+150 PRINT S$;" ";~?P%;" ";out!40-B%;" ";out!8;" ";out!36:NEXT
+160 FOR I%=1 TO 12:READ A$,M%,O%:$B%=A$:!mode=M%:!numb=O%:CALL matc
+170 S$="":FOR K%=0 TO out!8-D%-1:S$+=RIGHT$("0"+STR$~(D%?K%),2):NEXT
+180 PRINT A$;" ";S$;" ";out!4-B%;" ";out!12;" ";~out!16;" ";~(out!20 AND &1101);" ";out!32:NEXT
+190 DATA &F1,0,&7F,0,&FF,0,&C6,&8E,&C7,&8E,&C8,&8E,&C8,&A3,&CC,0,&8C,0,&D3,0,&93,0,&C8,&9A
+200 DATA PRINT A%,0,0,PRINT A%,1,0,GOTO 100,0,0,GOTO 100,0,&8D,10 PRINT "a,0,&8D
+210 DATA HIMEM=HIMEM,0,0,HIMEM=HIMEM,1,0,TIME$,1,0,P.A,0,0,A=(1,0,0,REM PRINT,0,0,100,1,&8D
+
+program the_text_routines_with_no_basic_running
+10 DIM C% 99,D% 400
+20 FOR I%=0 TO 2 STEP 2:P%=C%:[OPT I%:.find ADR R0,found:STR R14,[R0]:MOV PC,R14:.found EQUD 0:]:NEXT:CALL find:T%=!found
+30 FOR I%=4 TO 6 STEP 2:O%=D%:P%=&8000
+40 [OPT I%
+50 MOV R13,#&C000:MOV R0,#&C8:ADR R12,second:MOV R14,PC:LDR PC,tokenaddr
+60 .spell LDRB R0,[R1],#1:CMP R0,#&7F:SWILO "OS_WriteC":BLO spell
+70 SWI "OS_NewLine"
+80 ADR R1,source:ADR R2,result:MOV R3,#0:MOV R4,#0:MOV R14,PC:LDR PC,match
+90 LDR R0,result:ADR R1,digits:MOV R2,#9:SWI "OS_ConvertHex8":SWI "OS_Write0"
+100 SWI "OS_NewLine":SWI "OS_Exit"
+110 .tokenaddr EQUD T%+19*4:.match EQUD T%+18*4
+120 .second EQUB &8E:.source EQUS "PRINT 1"+CHR$13:ALIGN
+130 .result EQUD 0:EQUD 0:EQUD 0:.digits EQUD 0:EQUD 0:EQUD 0
+140 ]NEXT
+150 SYS "OS_File",10,"HostFS:$.LangU",&FF8,,D%,O%
+160 PRINT "run":OSCLI "Run HostFS:$.LangU"
+170 PRINT "not here"

@@ -15,10 +15,14 @@ mod eval;
 pub(crate) mod functions;
 mod guest;
 mod help;
+mod libraries;
 mod lvalue;
+mod moving;
 pub(crate) mod next;
 mod print;
 mod program;
+mod quick;
+pub(crate) mod references;
 mod routines;
 mod session;
 mod statements;
@@ -34,10 +38,17 @@ use crate::value::{Arith, Dialect, Number, Real, Text, Value, STRING_MOST};
 use crate::workspace::{self as ws, reg};
 use crate::Fault;
 
+use references::References;
+
 pub(crate) use guest::RoutineCall;
 pub(crate) use lvalue::{Lvalue, Place};
 pub(crate) use tairix_riscos_kernel::os::len32;
 pub(crate) use vars::{in_name, starts_name, Name};
+
+/// The member of `all`, numbered from one in its order, that `number` numbers.
+fn numbered<T: Copy>(all: &[T], number: impl Into<u32>) -> Option<T> {
+    all.get((number.into() as usize).checked_sub(1)?).copied()
+}
 
 /// What the machine does next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,9 +96,9 @@ pub(crate) mod flag {
     pub(crate) const TRACE: u32 = 1 << 3;
     /// `TRACE PROC` is on.
     pub(crate) const TRACE_PROC: u32 = 1 << 4;
-    /// The last error came from a SWI rather than BASIC: `REPORT` shows its
-    /// text whole.
-    pub(crate) const OS_ERROR: u32 = 1 << 5;
+    /// BASIC is being left with an error for its parent, whose block takes the
+    /// exit code's place.
+    pub(crate) const LEAVING_WITH_ERROR: u32 = 1 << 5;
     /// Between `[` and `]`: an unknown variable is `P%` where `OPT` hides
     /// errors.
     pub(crate) const ASSEMBLING: u32 = 1 << 6;
@@ -190,14 +201,21 @@ pub(crate) const MARGIN: u32 = 512;
 /// Work a statement weighs toward the host's slice: the kernel's own step.
 const SLICE_STEPS: u32 = 4096;
 
+/// The current line after a call entered it part way along: which one it is
+/// takes a search of the program, made only if something asks. No line's CR is
+/// at this address.
+const UNSOUGHT: u32 = 1;
+
 /// The machine, its registers loaded from the workspace for one slice.
 pub(crate) struct Machine<'o, 'a> {
     pub(crate) os: &'o mut Os<'a>,
+    /// What the program's text names, where it is remembered.
+    references: Option<&'o mut References>,
     pub(crate) arith: Arith,
     pub(crate) mode: Mode,
     /// The next byte to interpret.
     pub(crate) ptr: u32,
-    /// The current line's CR, zero in an immediate line.
+    /// The current line's CR, zero in an immediate line, or [`UNSOUGHT`].
     pub(crate) line: u32,
     /// The BASIC stack's pointer.
     pub(crate) sp: u32,
@@ -211,8 +229,9 @@ pub(crate) struct Machine<'o, 'a> {
 }
 
 impl<'o, 'a> Machine<'o, 'a> {
-    /// The machine as the workspace leaves it.
-    pub(crate) fn load(os: &'o mut Os<'a>) -> Step<Self> {
+    /// The machine as the workspace leaves it, remembering what its text
+    /// names in `references`.
+    pub(crate) fn load(os: &'o mut Os<'a>, references: Option<&'o mut References>) -> Step<Self> {
         let flags = os.as_caller().read_word(reg::FLAGS.at())?;
         let dialect = if flags & flag::BASIC64 == 0 {
             Dialect::V
@@ -235,6 +254,7 @@ impl<'o, 'a> Machine<'o, 'a> {
             page: os.as_caller().read_word(ws::PAGE.at())?,
             top: os.as_caller().read_word(ws::TOP.at())?,
             os,
+            references,
         };
         Ok(machine)
     }
@@ -567,13 +587,28 @@ impl<'o, 'a> Machine<'o, 'a> {
         Ok(self.arith.real_of(number)?)
     }
 
+    /// The current line's CR: zero in an immediate line, and where no text
+    /// holds the pointer.
+    pub(crate) fn current_line(&mut self) -> Step<u32> {
+        if self.line == UNSOUGHT || self.in_overlay_room(self.line)? {
+            // The byte before the pointer is on it wherever on it the pointer
+            // is, its end included.
+            let Some((_, line)) = self.text_holding(self.ptr.wrapping_sub(1))? else {
+                return Ok(0);
+            };
+            self.line = line;
+        }
+        Ok(self.line)
+    }
+
     /// The current line's number, zero in an immediate line.
     pub(crate) fn line_number(&mut self) -> Step<u32> {
-        if self.line == 0 {
+        let line = self.current_line()?;
+        if line == 0 {
             return Ok(0);
         }
-        let high = self.byte_at(self.line.wrapping_add(1))?;
-        let low = self.byte_at(self.line.wrapping_add(2))?;
+        let high = self.byte_at(line.wrapping_add(1))?;
+        let low = self.byte_at(line.wrapping_add(2))?;
         Ok(u32::from(u16::from_be_bytes([high, low])))
     }
 
@@ -602,3 +637,27 @@ pub(crate) const NAME_MOST: usize = STRING_MOST;
 
 /// The most words of a continuation's payload.
 pub(crate) const PAYLOAD_MOST: usize = MOST_WORDS;
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Debug;
+
+    use super::numbered;
+
+    /// `all` is in the order of the numbers `number` gives, as [`numbered`]
+    /// takes it to be.
+    pub(super) fn are_in_order<T: Copy + PartialEq + Debug>(all: &[T], number: fn(T) -> u32) {
+        for &member in all {
+            assert_eq!(numbered(all, number(member)), Some(member));
+        }
+    }
+
+    #[test]
+    fn a_number_none_has_finds_none() {
+        let two = ["first", "second"];
+        assert_eq!(
+            [0_u8, 1, 2, 3].map(|number| numbered(&two, number)),
+            [None, Some("first"), Some("second"), None]
+        );
+    }
+}

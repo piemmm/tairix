@@ -123,12 +123,12 @@ an application's own documents folder, the reference harness);
 | RO65 | An Absolute's AIF header held to RISC OS 5's own checks, each recorded first: its workspace and size fields, and what RISC OS 5 does with an image that declares 26-bit in a layout that admits none | planned |
 | RO33 | The window model the Wimp needs: borderless and attached windows, client-initiated move and resize, relative moves and move deltas, restacking among one's own windows, root-viewport scroll bars, furniture selection, the work area | in progress |
 | RO33.1 | The work area's size in `DesktopInfo`, kept current | done |
-| RO33.2 | Moves: a relative move of one's own top-level window, clamped to the work area and answered with nothing of where it went; every move the user or the window manager makes reported as a delta | done |
+| RO33.2 | Moves: a top-level window placed on the work area before it is shown and moved by distances after, kept in the user's reach, its owner told what each fell short by; every move the user or the window manager makes reported as a delta, and the user's hold of the window with it | done |
 | RO33.3 | Stacking: one's own window put directly behind or in front of another of one's own, never above another application's; every window told its depth among its owner's whenever it changes, and whether it was itself moved | done |
 | RO33.4 | Root-viewport scroll bars: extent, offsets and line declared, beside or over the client, the window manager drawing them with the shared scroll bar and sending typed scroll requests | done |
 | RO33.5 | Furniture: close and minimise support declared per window, a command it lacks left out of its title bar; a frame with no title bar | done |
 | RO33.6 | Attached windows: a window attached to its parent at an offset, borderless or framed, following its parent, re-placed by its owner, at any depth, stacked and hidden with its family, taking the keyboard only when pressed | done |
-| RO33.7 | Who may use what: attached and borderless windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
+| RO33.7 | Who may use what: attached, borderless and placed windows admitted to a bundle whose signed manifest declares it hosts a foreign desktop | done |
 | RO33.8 | Borderless top-level windows, and client-initiated move and resize during a press the window received, for the RISC OS look | planned |
 | RO34 | Pointer: the middle button reaches window content; applications may set their own cursor images | planned |
 | RO35 | Menus for a hosted environment: children built on demand, a window as a child, scrolling plates, rows that state no function, the popup grab | in progress |
@@ -376,8 +376,9 @@ run of items is finished.
     - A task that polls for null events gets the next one at once if it did
       measurable work since its last poll. Otherwise it waits for the
       display's next frame. An idle spinner therefore costs one poll a frame,
-      and a background worker keeps its throughput. The threshold is 20,000
-      units of work, some hundred times a BASIC idle poll loop's measured 215.
+      and a background worker keeps its throughput. The threshold is 4,000
+      units of work, some ten times a BASIC idle poll loop's measured 370 to
+      450 and what sixty turns of a BASIC loop do.
 13. **Presentation and scale.**
     - The desktop mode a session's Wimp sees is the TAIRiX work area. Its
       depth is each context's, sixteen colours, 256 or 32 bits per pixel,
@@ -1189,6 +1190,15 @@ is fuzzed.
   point it can stop at and be resumed from, which RO27's scheduling takes.
   It reaches guest memory only with its caller's rights, as BASIC runs in
   User mode, so memory only the privileged modes may touch aborts.
+  - **Worked out in place.** An expression that never leaves BASIC is worked
+    out without the guest's stack, to a fixed depth (`machine/quick.rs`): one
+    that calls a routine, draws from `RND`, or comes to an error is begun
+    again on it, so there is one answer and one place an error is raised.
+  - **Looked for once.** What a name in the program names, a variable or a
+    routine, is remembered by where the program names it and held to the
+    program's own words there, so an edited line is looked up anew; `CLEAR`
+    lets go of it all (`machine/references.rs`). A line's number is found
+    when something asks for it.
 - **Recording.** Each part is recorded before it is built. The harness's
   numbers part has genuine BASIC V and BASIC VI evaluate its cases and
   records the bytes of each answer (`tests/riscos5/numbers.txt`); later parts
@@ -1214,15 +1224,25 @@ is fuzzed.
   - `CASE`, `WHILE`, `REPEAT`, multi-line `IF`;
   - `PROC` and `FN` with `LOCAL`, `RETURN` parameters and array parameters;
   - `LOCAL ERROR` and `RESTORE ERROR`, `LOCAL DATA` and `RESTORE DATA`;
-  - `LIBRARY`, `INSTALL` and `OVERLAY`; `QUIT`;
+  - `LIBRARY`, `INSTALL` and `OVERLAY`, one routine search over the
+    program, each kind of library and the overlays in turn
+    (`machine/libraries.rs`); `QUIT`;
   - the graphics statements (§8); `SOUND`, `BEATS`, `TEMPO`, `VOICES` and
     `STEREO` (§11.1); `MOUSE`;
   - files, `GET$#` and `INPUT#`, `TIME` and `TIME$`; `TRACE`.
 
+  Every loop's end, and an error's return to its handler, takes the stack
+  back by the one rule recorded for it: a loop's end closes what was left open
+  inside it and puts back what a `LOCAL` in it saved; an error puts back
+  nothing.
+
   BASIC VI is the same language over eight-byte reals. Where RISC OS 5's
   BASIC is itself faulty the bridge's is sound: a local array dimensioned in
   a loop's body is undimensioned again as each pass ends, where RISC OS 5
-  leaves it naming the block the loop let go.
+  leaves it naming the block the loop let go; `END=` moves every pointer into
+  the stack with it or is refused (`machine/moving.rs`), where RISC OS 5
+  loses some; and an overlay that has outgrown its room is refused, where
+  RISC OS 5 loads it over the variables.
 - **Numbers.** Integers are 32-bit.
   - BASIC V's reals are five bytes: a 32-bit mantissa, little-endian, its top
     bit the sign, then an excess-128 exponent; only the all-zero pattern is
@@ -1296,7 +1316,13 @@ is fuzzed.
     would anywhere, where genuine BASIC corrupts the outer instruction;
   - memory BASIC never wrote reads as nought, where genuine BASIC leaves what
     was there before: the resident integers at the start, a `DIM` block's
-    unset bytes.
+    unset bytes;
+  - an error under a handler whose own routine has returned leaves the stack
+    where it was met, where genuine BASIC goes back to where the routine was,
+    and an overlay too long for its room is refused
+    (`tests/interpreter.rs`);
+  - `END=` moves what genuine BASIC loses or refuses to
+    (`wimp/tests/tasks.rs`).
 
 ## 8. Graphics (RO21–RO25)
 
@@ -1652,9 +1678,15 @@ is fuzzed.
     number there as RISC OS 5.30's record starts, so a program reading
     through a handle, as BASIC menu code does, reads memory that is there.
   - Opening, closing and deleting; extents and scroll offsets.
-  - `Open_Window_Request` stays the guest's to answer. The user's moves and
-    resizes reach it as the request RISC OS would send, and the window moves
-    when the task opens it there.
+  - `Open_Window_Request` stays the guest's to answer. The user's moves,
+    resizes, scrolls and restacks reach it as the request RISC OS would send,
+    one outstanding at a time and then for the latest of each
+    (`tairix_riscos_app::asks`), what the user left alone being as its task
+    has it. The desktop's window follows what its task then opens.
+  - A window may go where RISC OS 5.30 lets it, probed: one opening is put
+    wholly on the screen; an open one leaves it by the edges `*Configure
+    WimpFlags` frees, all of them as it starts; its flag bit 13 keeps it on
+    and bit 6 frees it of every bound.
 - **Redraw and update.** `Wimp_RedrawWindow`, `Wimp_GetRectangle`,
   `Wimp_UpdateWindow`, `Wimp_ForceRedraw` and `Wimp_BlockCopy` work over each
   window's work area, held in its TAIRiX surface. Only the rectangles drawn
@@ -1684,9 +1716,8 @@ is fuzzed.
     so has them put there. What it writes is taken into its windows as it next
     calls the Wimp and at the end of each of its turns, and what it draws past
     them shows nowhere.
-  - What of a window lies off the screen is not drawn, as on RISC OS; a
-    window part of which was left so is drawn whole again once it is placed
-    anew.
+  - What of a window lies off the screen is not drawn, as on RISC OS, and
+    waits to be until it comes onto it.
   - Each rectangle is drawn as RISC OS 5.30 draws it: the rectangle filter,
     the background, the post-rectangle filter, the task; the icons over what
     the task drew at its next `Wimp_GetRectangle`, then the post-icon
@@ -1697,11 +1728,20 @@ is fuzzed.
     its own task asks, and leaves any other's box to its task.
   - A window's surface goes or changes only once a loop drawing into it has
     ended.
-- **The screen the guest sees.** It is virtual: the work area in OS units
-  (decision 13), with each window at the place the guest gave it. Pointer
-  positions are window-local coordinates plus that place. Move deltas the
-  desktop reports (RO33) keep the guest's view of its windows true, and real
-  screen positions are never revealed.
+- **The screen the guest sees** is the desktop's work area in OS units
+  (decision 13), so windows laid out against each other stand so on the
+  desktop.
+  - A window opens there where its task put it, and is moved by distances from
+    then on, the user's and its task's alike (RO33.2), kept in the user's
+    reach. How far short of its task's asking that leaves it is told its task
+    as a move of the user's is.
+  - A window its task puts wholly off the screen is not shown, as on RISC OS,
+    with the panes it carries; one the user took there is.
+  - When the work area changes, each window stays where it is on the desktop
+    and its task is asked to open it at what that place has become. A window
+    not shown is brought onto the new screen, as RISC OS 5.30 brings every
+    one on a change of mode.
+  - Pointer positions are window-local coordinates plus a window's place.
 - **Nested windows** are composited by the emulator inside their parent's
   surface.
   - Each window keeps a surface of its own; within a tree the windows'
@@ -2152,6 +2192,12 @@ the host. The boundary is about fidelity, not safety.
     handed over is then run again in machine mode: the front end keeps a
     second descriptor on each handed program or application folder (`fd_dup`),
     a document's with its claimant's, until its task ends.
+    - A program that only takes the machine's layout for granted touches no
+      chip. One dated before RISC OS 3.5 that is no task and has chosen no
+      mode, and has `OS_Word` 22 place the screen shown, takes the desktop's
+      screen for an Archimedes's, whose memory it goes on to find ending at
+      `&2000000` and to write. It is stopped there, as placing the screen by
+      MEMC's `Vinit`.
     - It is moved there unasked only while nothing is done twice by it and
       machine mode may suit it: its launch has shown the user nothing, asked
       for no file to be changed, joined the desktop in no task, and has no
@@ -2372,8 +2418,10 @@ with tests that fail before and pass after (`AGENTS.md` §2.2, §2.18). A new
 ## 14. Desktop facilities this plan adds
 
 Each item amends the plan that owns the facility in the same change, and keeps
-that plan's guarantees: real screen positions are never revealed; window
-management stays the window manager's; identity stays manifest-attested.
+that plan's guarantees: an application is never told where its windows are on
+the screen, but one hosting a foreign desktop, of its own windows on the work
+area alone; window management stays the window manager's; identity stays
+manifest-attested.
 
 - **RO2 — one association path.** What RO32 builds on:
   - **One table.** `tairix_browse::association_of` is the one rule for which
@@ -2493,8 +2541,12 @@ management stays the window manager's; identity stays manifest-attested.
     hidden with its family.
   - **Client-initiated move and resize.** Allowed only during a press the
     window received; the window manager performs them.
-  - **Moves.** Relative moves of one's own top-level windows, clamped to the
-    work area; the user's moves are reported as deltas.
+  - **Moves.** A top-level window placed on the work area before it is shown,
+    since a hosted desktop's programs lay their windows out on one screen;
+    then relative moves, which commute with the user's, each kept as reachable
+    as a drag keeps a window and told what it fell short by. The user's moves
+    are reported as deltas, each saying whether they have hold of the window
+    yet, and their letting go is told.
   - **Stacking.** Restacking among one's own windows, never above another
     application's.
   - **Scroll bars.** Root-viewport scroll bars declared over the channel:
@@ -2503,8 +2555,8 @@ management stays the window manager's; identity stays manifest-attested.
   - **Furniture.** Per-window furniture selection: which controls are shown,
     or no title bar at all.
   - **The work area's size.**
-  - **Who may use what.** Borderless and attached windows are admitted to a
-    bundle whose signed manifest declares that it hosts a foreign desktop
+  - **Who may use what.** Borderless, attached and placed windows are admitted
+    to a bundle whose signed manifest declares that it hosts a foreign desktop
     (`APPINFO_FLAG_HOSTS_DESKTOP`, read from the installed manifest the kernel
     attests the caller runs; refused `PermissionDenied` and logged
     otherwise). So is the RISC OS look's drawing of its own furniture, the one

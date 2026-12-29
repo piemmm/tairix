@@ -482,7 +482,7 @@ fn admitted(
         os.rma_free(name_at)?;
         return Err(os.no_memory());
     };
-    os.forget_asked_screen();
+    os.became_task();
     // The depth it starts at stays its own, whatever it goes on to run.
     let depth = os.desktop_depth();
     if let Err(fail) = crate::commandwindow::forget(os)

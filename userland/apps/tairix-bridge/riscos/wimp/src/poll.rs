@@ -40,9 +40,10 @@ const POLL_WORD: u32 = 1 << 22;
 /// The mask's bit that has it read before anything else.
 const POLL_WORD_FIRST: u32 = 1 << 23;
 /// The work below which a task that polls for null events did nothing
-/// between two polls: some hundred times a BASIC idle poll loop's 215,
-/// measured, and far less than a task computing between its polls does.
-const IDLE_WORK: u64 = 20_000;
+/// between two polls: some ten times a BASIC idle poll loop's 370 to 450,
+/// measured, and what sixty turns of a BASIC loop do, so far less than a task
+/// computing between its polls does.
+const IDLE_WORK: u64 = 4_000;
 
 /// How a task polls.
 #[derive(Clone, Copy, Debug)]
@@ -335,7 +336,12 @@ fn note_answered(os: &mut Os<'_>, handle: u32) -> Result<(), Fail> {
             .task_mut(handle)
             .and_then(|task| task.answering.take())
     })?;
-    if let Some((window, serial)) = answered {
+    self::answered(os, answered)
+}
+
+/// The window `asks` names answered up to the opening it numbers.
+pub(crate) fn answered(os: &mut Os<'_>, asks: Option<(u32, u32)>) -> Result<(), Fail> {
+    if let Some((window, serial)) = asks {
         crate::with(os, |wimp| {
             if let Some(window) = wimp.windows.get_mut(window) {
                 if window.answered != serial {
@@ -505,10 +511,11 @@ fn draws_itself(os: &mut Os<'_>, window: u32) -> Result<bool, Fail> {
     })
 }
 
-/// The open windows with something to draw where they show, the frontmost
-/// first, each with its task.
+/// The open windows with something to draw where they show on the screen, the
+/// frontmost first, each with its task.
 fn pending_redraws(os: &mut Os<'_>) -> Result<Vec<(u32, u32)>, Fail> {
-    let furniture = os.desktop_screen().furniture;
+    let screen = os.desktop_screen();
+    let (bounds, furniture) = (crate::canvas::whole(&screen), screen.furniture);
     let pending = crate::with(os, |wimp| {
         let windows = &wimp.windows;
         let mut pending = Vec::new();
@@ -517,12 +524,10 @@ fn pending_redraws(os: &mut Os<'_>) -> Result<Vec<(u32, u32)>, Fail> {
                 continue;
             };
             if window.children.is_empty() {
-                let shown = window.visible_work();
-                let due = window
-                    .invalid
-                    .rects()
-                    .iter()
-                    .any(|rect| rect.intersection(shown).is_some());
+                let due = window.on_screen_work(bounds).is_some_and(|shown| {
+                    let mut invalid = window.invalid.rects().iter();
+                    invalid.any(|rect| rect.intersection(shown).is_some())
+                });
                 if due && !tairix_util::fallible::push(&mut pending, (handle, window.owner)) {
                     return None;
                 }
@@ -535,12 +540,13 @@ fn pending_redraws(os: &mut Os<'_>) -> Result<Vec<(u32, u32)>, Fail> {
                     continue;
                 };
                 let due = window.invalid.rects().iter().any(|rect| {
-                    let on = rect.moved(shown.origin.0, shown.origin.1);
-                    shown
-                        .region
-                        .rects()
-                        .iter()
-                        .any(|part| part.intersection(on).is_some())
+                    let on = rect
+                        .moved(shown.origin.0, shown.origin.1)
+                        .intersection(bounds);
+                    on.is_some_and(|on| {
+                        let mut parts = shown.region.rects().iter();
+                        parts.any(|part| part.intersection(on).is_some())
+                    })
                 });
                 if due && !tairix_util::fallible::push(&mut pending, (shown.handle, window.owner)) {
                     return None;

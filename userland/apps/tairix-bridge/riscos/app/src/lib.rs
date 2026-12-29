@@ -54,6 +54,7 @@ static ALLOC: tairix_fuzzseed::meter::Metered = tairix_fuzzseed::meter::Metered;
 /// it, and its refusals are stated under it.
 pub const APP_NAME: &str = "TAIRiXBridge";
 
+pub mod asks;
 pub mod bar;
 pub mod begin;
 pub mod caret;

@@ -27,6 +27,10 @@ pub(crate) const PALETTE: [u32; WIMP_COLOURS] = {
     }
     palette
 };
+/// The Wimp colour windows are drawn on as a rule: tiled where there is a tile
+/// for it, and what a window that leaves its background undrawn shows until its
+/// task draws there.
+pub(crate) const GROUND: u8 = 1;
 /// White as the screen shows it, `&BBGGRR00`.
 pub(crate) const WHITE: u32 = 0xFFFF_FF00;
 /// `Wimp_SetColour`'s bit for the background colour.

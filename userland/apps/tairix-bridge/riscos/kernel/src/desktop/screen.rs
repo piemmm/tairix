@@ -186,12 +186,6 @@ impl Os<'_> {
             .map_err(|failure| self.fail_area(failure.error))
     }
 
-    /// Nothing asked for, as a program becomes a task, whose screen is the
-    /// desktop's.
-    pub fn forget_asked_screen(&mut self) {
-        self.world.env.screen_asked = None;
-    }
-
     /// The desktop's screen area asked to change by `change` bytes by a
     /// program showing it: kept as the size its own is to have, from what it
     /// was last told it is, and what it is told moved.
@@ -298,6 +292,7 @@ impl Os<'_> {
         match self.replace_screen(make) {
             Ok(desktop) => {
                 self.world.env.screen_asked = None;
+                self.world.env.own_screen = true;
                 if self.world.contexts.desktop_screen_held_parked() {
                     self.world.desktop.parked_screen = desktop;
                 } else {

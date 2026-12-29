@@ -10,7 +10,7 @@ use tairix_riscos_kernel::filing::fs::stamp;
 use tairix_riscos_kernel::memory::layout::{APPLICATION, SHARED};
 use tairix_riscos_kernel::memory::Bits;
 use tairix_riscos_kernel::os::{Ended, Fail, Os, Outcome, Regs, Unwind};
-use tairix_riscos_kernel::release::DEEP_COLOUR;
+use tairix_riscos_kernel::release::{Era, RISC_PC};
 use tairix_riscos_kernel::swi::os::{fs_control, CHANGE_REDIRECTION, FILE, FIND, FS_CONTROL};
 use tairix_riscos_kernel::swi::X;
 use tairix_riscos_kernel::Choices;
@@ -152,9 +152,10 @@ fn made_at(os: &mut Os<'_>, name: &[u8], made: u64) {
     call(os, FILE, &[1, name, load, exec, 0, 0x03]).expect("dated");
 }
 
-/// The depth a context sees the desktop at once it has run each of `runs`,
-/// among `files` each made when it says, after `chosen` was chosen for it.
-fn desktop_after(files: &[(&[u8], u64)], runs: &[&[u8]], chosen: Option<Depth>) -> Depth {
+/// The depth a context sees the desktop at, and what its software is taken to
+/// be made for, once it has run each of `runs`, among `files` each made when
+/// it says, after `chosen` was chosen for it.
+fn after(files: &[(&[u8], u64)], runs: &[&[u8]], chosen: Option<Depth>) -> (Depth, Option<Era>) {
     let mut kernel = common::kernel_shared();
     common::session_of(&mut kernel, 0x1_0000, Bits::Bit26);
     let mut os = kernel.os();
@@ -174,19 +175,24 @@ fn desktop_after(files: &[(&[u8], u64)], runs: &[&[u8]], chosen: Option<Depth>) 
             "{outcome:?}"
         );
     }
-    os.desktop_depth()
+    (os.desktop_depth(), os.era())
+}
+
+/// As [`after`], the depth alone.
+fn desktop_after(files: &[(&[u8], u64)], runs: &[&[u8]], chosen: Option<Depth>) -> Depth {
+    after(files, runs, chosen).0
 }
 
 const RUN_FILE: &[u8] = b"RAM:$.!App.!Run";
 const RUN_IMAGE: &[u8] = b"RAM:$.!App.!RunImage";
-const OLD: u64 = DEEP_COLOUR - 1;
+const OLD: u64 = RISC_PC - 1;
 
 #[test]
 fn a_program_from_before_risc_os_3_5_sees_a_desktop_of_sixteen_colours() {
     const FILE: &[u8] = b"RAM:$.Prog";
     for (made, depth) in [
         (OLD, Depth::Bits4),
-        (DEEP_COLOUR, Depth::Bits32),
+        (RISC_PC, Depth::Bits32),
         (0, Depth::Bits32),
     ] {
         let seen = desktop_after(&[(FILE, made)], &[FILE], None);
@@ -199,8 +205,8 @@ fn an_application_is_as_new_as_the_newer_of_its_run_file_and_its_image() {
     for (run, image, depth) in [
         (OLD, Some(OLD), Depth::Bits4),
         (OLD, None, Depth::Bits4),
-        (OLD, Some(DEEP_COLOUR), Depth::Bits32),
-        (DEEP_COLOUR, Some(OLD), Depth::Bits32),
+        (OLD, Some(RISC_PC), Depth::Bits32),
+        (RISC_PC, Some(OLD), Depth::Bits32),
         (0, Some(OLD), Depth::Bits4),
     ] {
         let mut files = vec![(RUN_FILE, run)];
@@ -214,13 +220,17 @@ fn an_application_is_as_new_as_the_newer_of_its_run_file_and_its_image() {
 }
 
 #[test]
-fn the_first_program_a_context_runs_settles_its_desktop_unless_the_user_chose() {
+fn the_first_program_a_context_runs_settles_its_age_and_its_desktop_unless_the_user_chose() {
     const NEW: &[u8] = b"RAM:$.New";
-    let files = [(RUN_FILE, OLD), (NEW, DEEP_COLOUR)];
+    let files = [(RUN_FILE, OLD), (NEW, RISC_PC)];
     assert_eq!(
-        desktop_after(&files, &[RUN_FILE, NEW], None),
-        Depth::Bits4,
+        after(&files, &[RUN_FILE, NEW], None),
+        (Depth::Bits4, Some(Era::Archimedes)),
         "what it goes on to run changes nothing"
+    );
+    assert_eq!(
+        after(&files, &[NEW, RUN_FILE], None),
+        (Depth::Bits32, Some(Era::Later))
     );
     for chosen in Depth::ALL {
         for name in [RUN_FILE, NEW] {

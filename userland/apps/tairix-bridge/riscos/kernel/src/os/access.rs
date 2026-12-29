@@ -13,7 +13,23 @@ use super::{len32, Fail, Os};
 /// with may read it, or write it when `write`. The `length` bytes from
 /// `address` the access touches in the page are the guest's to a debugger's
 /// watches.
+#[inline]
 fn page_of(
+    os: &mut Os<'_>,
+    address: u32,
+    length: usize,
+    write: bool,
+    privileged: bool,
+) -> Option<(Frame, usize)> {
+    match os.memory.granted(address, write, privileged) {
+        Some(frame) => Some((frame, (address % PAGE_SIZE) as usize)),
+        None => page_missed(os, address, length, write, privileged),
+    }
+}
+
+/// [`page_of`] where the TLB does not grant the access.
+#[cold]
+fn page_missed(
     os: &mut Os<'_>,
     address: u32,
     length: usize,
@@ -24,11 +40,13 @@ fn page_of(
     let found = os.memory.page_with(address, write, privileged)?;
     let length = len32(length).min(to_page_end(address));
     os.memory.tell_watches(address, length, write);
+    os.memory.grant(address, write, privileged);
     Some(found)
 }
 
 /// The words of the page holding `address`, if the rights reached with may
 /// read `length` bytes there, and the offset of `address` in them.
+#[inline]
 fn readable<'a>(
     os: &'a mut Os<'_>,
     address: u32,
@@ -39,16 +57,19 @@ fn readable<'a>(
     Some((os.memory.frame_words(frame)?, offset))
 }
 
-/// As [`readable`], for a write: whatever watches the page is told it is
-/// written.
+/// The words holding the `length` bytes at `address`, in its page, if the
+/// rights reached with may write them, and the offset of `address` in the
+/// first: whatever watches those bytes is told they are written.
+#[inline]
 fn writable<'a>(
     os: &'a mut Os<'_>,
     address: u32,
     length: usize,
     privileged: bool,
-) -> Option<(&'a mut [u32; FRAME_WORDS], usize)> {
+) -> Option<(&'a mut [u32], usize)> {
     let (frame, offset) = page_of(os, address, length, true, privileged)?;
-    Some((os.memory.frame_words_mut(frame)?, offset))
+    let words = os.memory.frame_span_mut(frame, offset, length)?;
+    Some((words, offset % 4))
 }
 
 /// The byte at `offset` in a frame's words.
@@ -56,8 +77,8 @@ const fn byte(words: &[u32; FRAME_WORDS], offset: usize) -> u8 {
     words[offset / 4].to_le_bytes()[offset % 4]
 }
 
-/// Sets the byte at `offset` in a frame's words to `value`.
-fn set_byte(words: &mut [u32; FRAME_WORDS], offset: usize, value: u8) {
+/// Sets the byte at `offset` in `words` to `value`.
+fn set_byte(words: &mut [u32], offset: usize, value: u8) {
     let shift = 8 * (offset % 4);
     let word = &mut words[offset / 4];
     *word = (*word & !(0xFF << shift)) | (u32::from(value) << shift);
@@ -87,9 +108,9 @@ fn copy_out(words: &[u32; FRAME_WORDS], offset: usize, out: &mut [u8]) {
     }
 }
 
-/// Writes `bytes` into a frame's words at `offset`, a whole word at a time
-/// between the boundaries.
-fn copy_in(words: &mut [u32; FRAME_WORDS], offset: usize, bytes: &[u8]) {
+/// Writes `bytes` into `words` at `offset`, a whole word at a time between
+/// the boundaries.
+fn copy_in(words: &mut [u32], offset: usize, bytes: &[u8]) {
     let (head, rest) = bytes.split_at(to_boundary(offset, bytes.len()));
     for (n, &value) in head.iter().enumerate() {
         set_byte(words, offset + n, value);
@@ -131,6 +152,7 @@ impl<'o> Os<'o> {
     /// reach it: with user mode's rights where user-mode code called the
     /// routine, a privileged mode's where privileged code did, and for a
     /// SWI's work.
+    #[inline]
     pub fn as_caller(&mut self) -> Reach<'_, 'o> {
         Reach {
             privileged: !self.world.user_caller,
@@ -243,37 +265,26 @@ impl<'a> Reach<'a, '_> {
     pub fn write_bytes(&mut self, address: u32, bytes: &[u8]) -> Result<(), Fail> {
         self.walk(address, bytes.len(), true, |os, frame, offset, done, n| {
             os.memory
-                .frame_words_mut(frame)
-                .map(|words| copy_in(words, offset, &bytes[done..done + n]))
+                .frame_span_mut(frame, offset, n)
+                .map(|words| copy_in(words, offset % 4, &bytes[done..done + n]))
                 .is_some()
         })
         .map_err(Fail::aborted)
     }
 
-    /// The words of the page holding `address`, which the rights may write,
-    /// and the index of the word holding `address` among them: a writer of
-    /// `words` words there pays one lookup a page. Whatever watches the page
-    /// is told it is written.
+    /// The words from the one holding `address`, which the rights may write,
+    /// on: `words` of them, or as many as its page holds, so a writer pays
+    /// one lookup a page. Whatever watches them is told they are written.
     ///
     /// # Errors
     ///
     /// The abort an access there takes.
-    pub fn page_words_mut(
-        self,
-        address: u32,
-        words: usize,
-    ) -> Result<(&'a mut [u32; FRAME_WORDS], usize), Fail> {
-        let length = words.saturating_mul(4);
-        let Some((frame, offset)) = page_of(self.os, address, length, true, self.privileged)
-            .filter(|&(frame, _)| self.os.memory.frame_words(frame).is_some())
-        else {
-            return Err(Fail::aborted(address));
-        };
-        self.os
-            .memory
-            .frame_words_mut(frame)
-            .map(|words| (words, offset / 4))
-            .ok_or(Fail::Unwind(super::Unwind::Ended(super::Ended::Fault)))
+    pub fn page_words_mut(self, address: u32, words: usize) -> Result<&'a mut [u32], Fail> {
+        let from = address & !3;
+        let length = words.saturating_mul(4).min(to_page_end(from) as usize);
+        writable(self.os, from, length, self.privileged)
+            .map(|(words, _)| words)
+            .ok_or(Fail::aborted(address))
     }
 
     /// The words of the page holding `address`, which the rights may read,
@@ -306,6 +317,7 @@ impl<'a> Reach<'a, '_> {
     /// # Errors
     ///
     /// The abort the read takes.
+    #[inline]
     pub fn read_byte(&mut self, address: u32) -> Result<u8, Fail> {
         let value = readable(self.os, address, 1, self.privileged)
             .map(|(words, offset)| byte(words, offset));
@@ -335,8 +347,9 @@ impl<'a> Reach<'a, '_> {
     /// # Errors
     ///
     /// The abort the write takes.
+    #[inline]
     pub fn write_byte(&mut self, address: u32, value: u8) -> Result<(), Fail> {
-        self.write_bytes(address, &[value])
+        self.poke_byte(address, value).ok_or(Fail::aborted(address))
     }
 
     /// The pair of signed 16-bit coordinates at `address`, as an `OS_Word`
@@ -373,11 +386,10 @@ impl<'a> Reach<'a, '_> {
     /// # Errors
     ///
     /// The abort the read takes.
+    #[inline]
     pub fn read_word(&mut self, address: u32) -> Result<u32, Fail> {
         if address.is_multiple_of(4) {
-            let value = readable(self.os, address, 4, self.privileged)
-                .map(|(words, offset)| words[offset / 4]);
-            return value.ok_or(Fail::aborted(address));
+            return self.peek_word(address).ok_or(Fail::aborted(address));
         }
         let mut bytes = [0; 4];
         self.read_bytes(address, &mut bytes)?;
@@ -389,7 +401,11 @@ impl<'a> Reach<'a, '_> {
     /// # Errors
     ///
     /// The abort the write takes.
+    #[inline]
     pub fn write_word(&mut self, address: u32, value: u32) -> Result<(), Fail> {
+        if address.is_multiple_of(4) {
+            return self.poke_word(address, value).ok_or(Fail::aborted(address));
+        }
         self.write_bytes(address, &value.to_le_bytes())
     }
 
@@ -434,11 +450,8 @@ impl<'a> Reach<'a, '_> {
         };
         self.walk(address, length, true, |os, frame, offset, done, n| {
             os.memory
-                .frame_words_mut(frame)
-                .map(|page| {
-                    page[offset / 4..(offset + n) / 4]
-                        .copy_from_slice(&words[done / 4..(done + n) / 4]);
-                })
+                .frame_span_mut(frame, offset, n)
+                .map(|page| page.copy_from_slice(&words[done / 4..(done + n) / 4]))
                 .is_some()
         })
         .map_err(Fail::aborted)
@@ -472,6 +485,7 @@ impl<'a> Reach<'a, '_> {
     /// The word at `address`, a multiple of four, if the rights may read it,
     /// without aborting: for walking what a caller hands over as the caller
     /// itself would.
+    #[inline]
     pub fn peek_word(&mut self, address: u32) -> Option<u32> {
         if !address.is_multiple_of(4) {
             return None;
@@ -481,6 +495,7 @@ impl<'a> Reach<'a, '_> {
 
     /// Writes the word `value` at `address`, a multiple of four, if the
     /// rights may write it, without aborting.
+    #[inline]
     pub(crate) fn poke_word(&mut self, address: u32, value: u32) -> Option<()> {
         if !address.is_multiple_of(4) {
             return None;
@@ -492,6 +507,7 @@ impl<'a> Reach<'a, '_> {
 
     /// Writes the byte `value` at `address` if the rights may write it,
     /// without aborting.
+    #[inline]
     pub(crate) fn poke_byte(&mut self, address: u32, value: u8) -> Option<()> {
         let (words, offset) = writable(self.os, address, 1, self.privileged)?;
         set_byte(words, offset, value);
@@ -749,11 +765,7 @@ impl Os<'_> {
     }
 
     /// [`Reach::page_words_mut`], privileged.
-    pub fn page_words_mut(
-        &mut self,
-        address: u32,
-        words: usize,
-    ) -> Result<(&mut [u32; FRAME_WORDS], usize), Fail> {
+    pub fn page_words_mut(&mut self, address: u32, words: usize) -> Result<&mut [u32], Fail> {
         self.privileged().page_words_mut(address, words)
     }
 
@@ -842,7 +854,8 @@ impl Os<'_> {
         if offset.checked_add(bytes.len())? > PAGE_SIZE as usize {
             return None;
         }
-        copy_in(self.memory.frame_words_mut(frame)?, offset, bytes);
+        let words = self.memory.frame_span_mut(frame, offset, bytes.len())?;
+        copy_in(words, offset % 4, bytes);
         Some(())
     }
 

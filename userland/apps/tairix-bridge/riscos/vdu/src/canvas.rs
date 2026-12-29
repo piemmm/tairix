@@ -119,12 +119,12 @@ impl Canvas {
             let address = base.wrapping_add(4 * word);
             let room = (PAGE_SIZE - (address & (PAGE_SIZE - 1))) / 4;
             let here = (last - word + 1).min(room);
-            let (words, at) = os.page_words_mut(address, here as usize)?;
-            for i in 0..here {
-                let bit = 32 * (word + i);
+            let words = os.page_words_mut(address, here as usize)?;
+            for (i, slot) in (word..).zip(words) {
+                let bit = 32 * i;
                 let mask = mask_between(first.saturating_sub(bit), (end - bit).min(32));
-                let old = words[at + i as usize];
-                words[at + i as usize] = (old & !mask) | (((old | ora) ^ eor) & mask);
+                let old = *slot;
+                *slot = (old & !mask) | (((old | ora) ^ eor) & mask);
             }
             word += here;
         }

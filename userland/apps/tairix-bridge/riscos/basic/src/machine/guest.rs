@@ -40,6 +40,7 @@ impl Machine<'_, '_> {
         if sp > self.sp || sp < self.fsa.saturating_add(super::MARGIN) {
             return Err(Error::StackCorrupt.into());
         }
+        self.current_line()?;
         self.sp = sp;
         let mut kept = [0; KEPT];
         kept[..4].copy_from_slice(&[self.ptr, self.line, self.mode as u32, self.flags]);

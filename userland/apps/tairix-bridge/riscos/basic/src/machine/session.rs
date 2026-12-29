@@ -10,7 +10,7 @@ use super::functions::{decimal, Guest};
 use super::next::Next;
 use super::{flag, len32, Leave, Machine, Mode, Step, Trap};
 use crate::messages::Error;
-use crate::stack::{local, Kind};
+use crate::stack::Kind;
 use crate::value::{Text, Value};
 use crate::workspace::{self as ws, reg};
 
@@ -199,7 +199,9 @@ impl Machine<'_, '_> {
 
     fn raise_to_handler_or_prompt(&mut self, trap: Trap) -> Step {
         self.os.as_caller().write_word(reg::AUTO_STEP.at(), 0)?;
-        let (number, text, from_os) = self.describe(trap)?;
+        let (number, mut text, from_os) = self.describe(trap)?;
+        let line = self.current_line()?;
+        self.tell_library(&mut text, line)?;
         let erl = self.line_number()?;
         self.os.as_caller().write_word(reg::ERR.at(), number)?;
         self.os.as_caller().write_word(reg::ERL.at(), erl)?;
@@ -211,11 +213,6 @@ impl Machine<'_, '_> {
         self.os
             .as_caller()
             .write_byte(block + 4 + u32::from(text.len()), 0)?;
-        if from_os {
-            self.flags |= flag::OS_ERROR;
-        } else {
-            self.flags &= !flag::OS_ERROR;
-        }
         let handler = self.os.as_caller().read_word(reg::ON_ERROR.at())?;
         if handler != 0 && trappable(number, from_os) {
             let sp = self.os.as_caller().read_word(reg::ON_ERROR_SP.at())?;
@@ -234,12 +231,12 @@ impl Machine<'_, '_> {
         if erl == 0 {
             self.newline()?;
         }
-        self.output(text.as_bytes())?;
+        // A report is a string, cut where one would be too long.
         if erl != 0 {
-            self.output(b" at line ")?;
-            let digits = decimal(erl.cast_signed());
-            self.output(digits.as_bytes())?;
+            text.push_fitting(b" at line ");
+            text.push_fitting(decimal(erl.cast_signed()).as_bytes());
         }
+        self.output(text.as_bytes())?;
         self.newline()?;
         self.flags &= !flag::RUNNING;
         self.mode = if self.flags & flag::QUIT_AT_END != 0 {
@@ -285,21 +282,15 @@ impl Machine<'_, '_> {
         Ok((number, text))
     }
 
-    /// The stack unwound to `sp` for an `ON ERROR`: every value `LOCAL`
-    /// saved above it put back, everything else dropped.
+    /// The stack taken back to `sp` for an `ON ERROR`, unless it is past it
+    /// already, its handler's own frame having gone. As recorded, what is
+    /// above it is dropped where it stands, no value a `LOCAL` saved put back,
+    /// and a local array is left undimensioned.
     fn unwind_to(&mut self, sp: u32) -> Step {
         while self.sp < sp {
-            let header = self.top_header()?.ok_or(Error::StackCorrupt)?;
-            match header.kind {
-                Kind::Local if header.aux == local::SAVED => self.restore_local()?,
-                Kind::LocalError => self.restore_local_error()?,
-                _ => {
-                    self.drop_top()?;
-                }
+            if !self.release_local_array()? {
+                self.drop_top()?;
             }
-        }
-        if self.sp != sp {
-            self.sp = sp.min(self.himem);
         }
         Ok(())
     }

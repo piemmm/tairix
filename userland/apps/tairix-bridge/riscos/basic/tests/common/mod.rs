@@ -134,6 +134,26 @@ pub fn run_in(mut kernel: Kernel, basic: &str, program: impl AsRef<[u8]>, budget
     Run { outcome, screen }
 }
 
+/// `lines` as BASIC V saves them, tokenised and numbered in tens.
+pub fn saved(lines: &[&str]) -> Vec<u8> {
+    use tairix_openbasic::{program, tokenise, Dialect};
+    let tokenised: Vec<Vec<u8>> = lines
+        .iter()
+        .map(|line| {
+            let mut out = Vec::new();
+            let start = tokenise::Start::Statement;
+            tokenise::tokenise(Dialect::BasicV, line.as_bytes(), start, &mut out)
+                .expect("tokenised");
+            out
+        })
+        .collect();
+    let numbered = (1..).zip(&tokenised).map(|(number, text)| program::Line {
+        number: 10 * number,
+        text,
+    });
+    program::image(numbered).expect("a program")
+}
+
 /// BASIC V's output for `program`.
 pub fn basic(program: &str) -> String {
     let run = run_program("BASIC", program, &[]);

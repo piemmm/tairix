@@ -32,6 +32,7 @@ const DEFINITION_WORDS: usize = 22;
 /// Furniture of every kind, in the new format, and moveable.
 const FURNISHED: u32 = 0xFF00_0002;
 const AUTO_REDRAW: u32 = 1 << 4;
+const NO_BOUNDS: u32 = 1 << 6;
 const OPEN: u32 = 1 << 16;
 const FULLY_VISIBLE: u32 = 1 << 17;
 /// Black on grey titles, black on light grey work areas, cream focus.
@@ -41,6 +42,7 @@ const VISIBLE: [i32; 4] = [200, 200, 600, 500];
 const EXTENT: [i32; 4] = [0, -1000, 1000, 0];
 const MORE: u32 = u32::MAX;
 const REDRAW: u32 = 1;
+const OPEN_REQUEST: u32 = 2;
 const USER_MESSAGE: u32 = 17;
 const POLL_WORD: u32 = 1 << 22;
 const NULLS_MASKED: u32 = 1;
@@ -1579,11 +1581,11 @@ fn a_task_in_its_own_mode_drawing_into_a_sprite_keeps_its_output_there() {
     assert_eq!(output(&mut s), own, "the task's own mode as it left it");
 }
 
-/// What of a window lies off the screen is not drawn, as on RISC OS, and
-/// is asked for once the window is placed where it shows.
+/// What of a window lies off the screen is not drawn, as on RISC OS, nor
+/// asked for while it stays there; it is once it comes onto the screen, and
+/// what was drawn before is not asked for again.
 #[test]
-fn what_of_a_window_lies_off_the_screen_is_drawn_once_it_is_placed_anew() {
-    const NO_BOUNDS: u32 = 1 << 6;
+fn what_of_a_window_lies_off_the_screen_is_drawn_once_it_comes_onto_it() {
     let mut s = wimp_session();
     initialise(&mut s, "Probe", Some(&[]));
     let handle = create(&mut s, FURNISHED | NO_BOUNDS, &[]);
@@ -1594,10 +1596,142 @@ fn what_of_a_window_lies_off_the_screen_is_drawn_once_it_is_placed_anew() {
         [[0, 200, 200, 500]],
         "its part on the screen"
     );
-    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(
+        drained_with(&mut s, NULLS_MASKED),
+        [],
+        "nothing is asked of what cannot be seen"
+    );
+    open(&mut s, handle, [-100, 200, 300, 500], [0, 0], TOP);
     let polled = poll(&mut s, NULLS_MASKED).expect("polled");
-    assert_eq!((polled.0, polled.1[0]), (REDRAW, handle), "asked for again");
-    assert_eq!(redrawn(&mut s, handle), [VISIBLE], "the whole of it");
+    assert_eq!((polled.0, polled.1[0]), (REDRAW, handle), "asked for");
+    assert_eq!(
+        redrawn(&mut s, handle),
+        [[0, 200, 100, 500]],
+        "what came onto the screen"
+    );
+    open(&mut s, handle, VISIBLE, [0, 0], TOP);
+    assert_eq!(poll(&mut s, NULLS_MASKED).map(|(r, _)| r), Ok(REDRAW));
+    assert_eq!(redrawn(&mut s, handle), [[200, 200, 300, 500]], "the rest");
+    assert_eq!(drained_with(&mut s, NULLS_MASKED), []);
+}
+
+/// Where window `handle` lies after it is opened at `at`, 400 by 300.
+fn opened_at(s: &mut Session, handle: u32, at: [i32; 2]) -> [i32; 2] {
+    let [x, y] = at;
+    open(s, handle, [x, y, x + 400, y + 300], [0, 0], TOP);
+    let [x, y, ..] = state(s, handle).expect("its state");
+    [x, y].map(u32::cast_signed)
+}
+
+/// The places of an open window's bottom left that genuine RISC OS 5.30 was
+/// probed giving, asked for beyond each edge of a screen of 1280 by 960 OS
+/// units.
+const BEYOND: [[i32; 2]; 6] = [
+    [-2000, 300],
+    [3000, 300],
+    [300, -2000],
+    [300, 3000],
+    [-2000, -2000],
+    [3000, 3000],
+];
+
+/// A session whose desktop is the screen [`BEYOND`] was probed on, with
+/// RISC OS 5.30's own furniture.
+fn probed_screen() -> Session {
+    let mut s = wimp_session();
+    s.kernel.os().set_desktop_screen(DesktopScreen {
+        width: 640,
+        height: 480,
+        ..DesktopScreen::REFERENCE
+    });
+    initialise(&mut s, "Probe", Some(&[]));
+    drained_with(&mut s, NULLS_MASKED);
+    s
+}
+
+/// `*Configure WimpFlags` says which edges of the screen an open window is
+/// held within, each pair of them as genuine RISC OS 5.30 was probed holding
+/// it; as it starts, none.
+#[test]
+fn an_open_window_goes_off_the_screen_by_the_edges_it_is_configured_to() {
+    let bounded = [
+        [2, 300],
+        [840, 300],
+        [300, 40],
+        [300, 620],
+        [2, 40],
+        [840, 620],
+    ];
+    // Beyond the right and the bottom alone, then the left and the top.
+    let right_and_bottom = [
+        [2, 300],
+        [3000, 300],
+        [300, -2000],
+        [300, 620],
+        [2, -2000],
+        [3000, 620],
+    ];
+    let left_and_top = [
+        [-2000, 300],
+        [840, 300],
+        [300, 40],
+        [300, 3000],
+        [-2000, 40],
+        [840, 3000],
+    ];
+    let mut s = probed_screen();
+    let handle = create(&mut s, FURNISHED, &[]);
+    opened_at(&mut s, handle, [300, 300]);
+    for (flags, places) in [
+        (None, BEYOND),
+        (Some(0), bounded),
+        (Some(32), right_and_bottom),
+        (Some(64), left_and_top),
+        (Some(96), BEYOND),
+    ] {
+        if let Some(flags) = flags {
+            command(&mut s.kernel.os(), &format!("Configure WimpFlags {flags}"))
+                .expect("configured");
+        }
+        for (asked, given) in BEYOND.into_iter().zip(places) {
+            assert_eq!(
+                opened_at(&mut s, handle, asked),
+                given,
+                "WimpFlags {flags:?}, asked {asked:?}"
+            );
+        }
+    }
+}
+
+/// A window opening is put on the screen wherever it is asked for, and one
+/// that stays there is however often it is opened; a window that may leave
+/// the screen goes where it is asked to, first and last, even one that stays.
+#[test]
+fn a_window_opening_is_put_on_the_screen_unless_it_may_leave_it() {
+    const STAYS: u32 = 1 << 13;
+    let off = [-2000, 300];
+    for (flags, first, then) in [
+        (0, [2, 300], off),
+        (STAYS, [2, 300], [2, 300]),
+        (NO_BOUNDS, off, off),
+        (NO_BOUNDS | STAYS, off, off),
+    ] {
+        let mut s = probed_screen();
+        let handle = create(&mut s, FURNISHED | flags, &[]);
+        for turn in ["made", "closed"] {
+            assert_eq!(
+                opened_at(&mut s, handle, off),
+                first,
+                "{flags:X}, opened once {turn}"
+            );
+            assert_eq!(opened_at(&mut s, handle, off), then, "{flags:X}, open");
+            s.kernel
+                .os()
+                .write_words(BLOCK, &[handle])
+                .expect("the block");
+            swi(&mut s, wimp::CLOSE_WINDOW, &[0, BLOCK]).expect("closed");
+        }
+    }
 }
 
 #[test]
@@ -1791,6 +1925,59 @@ fn painted(s: &mut Session, handle: u32, rect: [i32; 4], colour: u32) {
     swi(s, wimp::SET_COLOUR, &[behind(colour)]).expect("its colour behind");
     swi(s, WRITE_C, &[16]).expect("cleared");
     swi(s, wimp::GET_RECTANGLE, &[0, BLOCK]).expect("ended");
+}
+
+/// What a change of size adds to a window shows its background until its task
+/// draws there, and the rest is as it was; a window that leaves its background
+/// undrawn shows the Wimp's grey.
+#[test]
+fn what_growing_adds_to_a_window_shows_its_background_until_it_is_drawn() {
+    const SMALL: [i32; 4] = [200, 300, 500, 500];
+    for (background, ground) in [(0, WHITE), (1, GREY), (255, GREY)] {
+        for (from, to, kept, added) in [
+            // Out to the right and down.
+            (
+                [0, 0],
+                [0, 0],
+                [(0, 0), (149, 99)],
+                [(150, 0), (199, 99), (0, 100), (199, 149)],
+            ),
+            // Scrolled back as it grows, so out to the left and up too.
+            (
+                [40, -60],
+                [0, 0],
+                [(20, 30), (169, 129)],
+                [(19, 30), (20, 29), (170, 129), (169, 130)],
+            ),
+        ] {
+            let mut s = wimp_session();
+            initialise(&mut s, "Probe", Some(&[]));
+            let mut words = definition(SMALL, FURNISHED, &[]);
+            words[8] = words[8] & 0x00FF_FFFF | background << 24;
+            s.kernel
+                .os()
+                .write_words(DEFINITION, &words)
+                .expect("the block");
+            let made = swi(&mut s, wimp::CREATE_WINDOW, &[0, DEFINITION]).expect("made");
+            let handle = made.r[0];
+            drained_with(&mut s, NULLS_MASKED);
+            open(&mut s, handle, SMALL, from, TOP);
+            assert_eq!(at(&mut s, (75, 50)), ground, "{background}, as it opens");
+            painted(&mut s, handle, EXTENT, 11);
+            assert_eq!(at(&mut s, (75, 50)), RED, "{background}, once drawn");
+            open(&mut s, handle, VISIBLE, to, TOP);
+            for place in kept {
+                assert_eq!(at(&mut s, place), RED, "{background}, kept at {place:?}");
+            }
+            for place in added {
+                assert_eq!(
+                    at(&mut s, place),
+                    ground,
+                    "{background}, added at {place:?}"
+                );
+            }
+        }
+    }
 }
 
 /// `Wimp_BlockCopy` of window `handle`'s box `source` to `to`, in work-area
@@ -2676,13 +2863,18 @@ fn events_drawing(s: &mut Session) -> Vec<(u32, [u32; 8])> {
     panic!("events given again and again: {given:x?}");
 }
 
+/// The desktop's screen changing is a mode change to its tasks: told as one,
+/// and each open window's task then asked to open it where it stands, which
+/// puts it on the new screen once, unless it may leave it.
 #[test]
-fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_on_it() {
+fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_brings_windows_onto_it() {
     use tairix_riscos_kernel::swi::os::READ_MODE_VARIABLE;
     let mut s = wimp_session();
     initialise(&mut s, "Probe", Some(&[]));
     let handle = create(&mut s, FURNISHED, &[]);
     open(&mut s, handle, [1400, 600, 1800, 900], [0, 0], TOP);
+    let free = create(&mut s, FURNISHED | NO_BOUNDS, &[]);
+    open(&mut s, free, [1500, 700, 1900, 1000], [0, 0], TOP);
     events_drawing(&mut s);
     let smaller = DesktopScreen {
         width: 800,
@@ -2690,7 +2882,8 @@ fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_o
         ..DesktopScreen::REFERENCE
     };
     s.kernel.os().set_desktop_screen(smaller);
-    let told: Vec<u32> = events_drawing(&mut s)
+    let events = events_drawing(&mut s);
+    let told: Vec<u32> = events
         .iter()
         .filter(|(reason, _)| *reason == USER_MESSAGE)
         .map(|(_, words)| words[4])
@@ -2700,6 +2893,27 @@ fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_o
         [9, 0x400CF, 0x400C1],
         "the palette, the font, then the mode, as RISC OS 5.30 tells of a mode change"
     );
+    let asked: Vec<[u32; 8]> = events
+        .into_iter()
+        .filter(|(reason, _)| *reason == OPEN_REQUEST)
+        .map(|(_, words)| words)
+        .collect();
+    let request = |handle: u32, visible: [i32; 4]| {
+        let [x0, y0, x1, y1] = words_of(visible);
+        [handle, x0, y0, x1, y1, 0, 0, handle]
+    };
+    assert_eq!(
+        asked,
+        [
+            request(handle, [1400, 600, 1800, 900]),
+            request(free, [1500, 700, 1900, 1000])
+        ],
+        "each asked to be opened where it stands, the backmost first"
+    );
+    for words in &asked {
+        s.kernel.os().write_words(BLOCK, words).expect("the block");
+        swi(&mut s, wimp::OPEN_WINDOW, &[0, BLOCK]).expect("opened");
+    }
     let limit = |s: &mut Session, variable: u32| {
         swi(s, READ_MODE_VARIABLE, &[u32::MAX, variable])
             .expect("read")
@@ -2714,9 +2928,18 @@ fn a_change_of_the_desktop_s_screen_is_told_as_a_mode_change_and_keeps_windows_o
     let outline_right = x1.cast_signed() + 40;
     assert!(
         outline_right <= 1600 && y1.cast_signed() + 40 <= 1200,
-        "kept on the smaller screen: {:?}",
+        "brought onto the smaller screen: {:?}",
         [x0, y0, x1, y1]
     );
+    let [x0, y0, ..] = state(&mut s, free).expect("its state");
+    assert_eq!(
+        [x0, y0],
+        [1500, 700],
+        "one that may leave it left where it is"
+    );
+    open(&mut s, handle, [1400, 600, 1800, 900], [0, 0], TOP);
+    let [x0, y0, ..] = state(&mut s, handle).expect("its state");
+    assert_eq!([x0, y0], [1400, 600], "once: then it goes where it is put");
 }
 
 /// A window whose indirected title its task's memory no longer holds keeps

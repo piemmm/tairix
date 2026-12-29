@@ -1366,7 +1366,31 @@ fn a_locked_pointers_motion_sums_and_a_lock_change_takes_the_one_held() {
 }
 
 fn window_moved(window_id: u64, dx: i32, dy: i32) -> WindowEvent {
-    WindowEvent::Moved { window_id, dx, dy }
+    WindowEvent::Moved {
+        window_id,
+        dx,
+        dy,
+        held: false,
+    }
+}
+
+/// A move of one the user has hold of says so, and the last to be folded in
+/// says whether they still do.
+#[test]
+fn a_window_owes_whether_the_user_still_has_hold_of_it_as_last_told() {
+    let dragged = |dx| WindowEvent::Moved {
+        window_id: WINDOW,
+        dx,
+        dy: 0,
+        held: true,
+    };
+    let mut held = HoldBack::new();
+    let _ = hold(&mut held, dragged(4));
+    let _ = hold(&mut held, dragged(5));
+    assert_eq!(drain_events(&mut held), [dragged(9)]);
+    let _ = hold(&mut held, dragged(4));
+    let _ = hold(&mut held, window_moved(WINDOW, 0, 0));
+    assert_eq!(drain_events(&mut held), [window_moved(WINDOW, 4, 0)]);
 }
 
 /// A window's moves add into the one it owes wherever that stands, so a

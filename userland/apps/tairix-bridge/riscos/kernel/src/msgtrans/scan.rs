@@ -316,11 +316,92 @@ impl Sink for Filled<'_> {
     }
 }
 
+/// A piece of what a value expands to.
+enum Piece<'a> {
+    Text(&'a [u8]),
+    /// The `n`th parameter, or `written` where it is not given.
+    Parameter {
+        n: usize,
+        written: &'a [u8],
+    },
+}
+
+/// Each piece `value` expands to under `dictionary` given to `take`, until the
+/// value ends or `take` is false, which is handed back.
+fn walk(
+    value: &[u8],
+    dictionary: &[u8],
+    depth: u32,
+    take: &mut impl FnMut(Piece<'_>) -> bool,
+) -> bool {
+    let mut at = 0;
+    while let Some(&byte) = value.get(at) {
+        if ends_value(byte) {
+            return true;
+        }
+        let start = at;
+        at += 1;
+        let goes_on = match byte {
+            b'%' => match value.get(at) {
+                Some(&digit @ b'0'..=b'3') => {
+                    at += 1;
+                    take(Piece::Parameter {
+                        n: usize::from(digit - b'0'),
+                        written: &value[start..at],
+                    })
+                }
+                Some(b'%') => {
+                    at += 1;
+                    take(Piece::Text(b"%"))
+                }
+                _ => take(Piece::Text(b"%")),
+            },
+            ESCAPE => {
+                let Some(&n) = value.get(at) else {
+                    return true;
+                };
+                at += 1;
+                if n == 0 {
+                    take(Piece::Parameter { n: 0, written: &[] })
+                } else if depth < NESTING {
+                    dictionary_word(dictionary, n)
+                        .is_none_or(|word| walk(word, dictionary, depth + 1, take))
+                } else {
+                    true
+                }
+            }
+            _ => take(Piece::Text(&value[start..at])),
+        };
+        if !goes_on {
+            return false;
+        }
+    }
+    true
+}
+
+/// Which parameters `value` expands with under `dictionary`.
+pub(crate) fn parameters_of(value: &[u8], dictionary: &[u8]) -> [bool; 4] {
+    let mut used = [false; 4];
+    walk(value, dictionary, 0, &mut |piece| {
+        if let Piece::Parameter { n, .. } = piece {
+            used[n] = true;
+        }
+        true
+    });
+    used
+}
+
 impl Expansion<'_> {
     /// Expands `value` into `sink`, until the value ends or the sink is
     /// full.
     pub(crate) fn expand(&self, value: &[u8], sink: &mut impl Sink) {
-        self.expand_into(value, sink, 0);
+        walk(value, self.dictionary, 0, &mut |piece| match piece {
+            Piece::Text(text) => sink.take(text),
+            Piece::Parameter { n, written } => match self.parameters[n] {
+                Some(text) => sink.take(Self::parameter(text)),
+                None => written.is_empty() || sink.take(written),
+            },
+        });
     }
 
     fn parameter(text: &[u8]) -> &[u8] {
@@ -328,52 +409,6 @@ impl Expansion<'_> {
             .iter()
             .position(|&b| ends_value(b))
             .unwrap_or(text.len())]
-    }
-
-    /// Expands `value` into `sink`: false once the sink is full.
-    fn expand_into(&self, value: &[u8], sink: &mut impl Sink, depth: u32) -> bool {
-        let mut at = 0;
-        while let Some(&byte) = value.get(at) {
-            if ends_value(byte) {
-                return true;
-            }
-            at += 1;
-            let room = match byte {
-                b'%' => match value.get(at) {
-                    Some(&digit @ b'0'..=b'3') => {
-                        at += 1;
-                        match self.parameters[usize::from(digit - b'0')] {
-                            Some(text) => sink.take(Self::parameter(text)),
-                            None => sink.take(&[b'%', digit]),
-                        }
-                    }
-                    Some(b'%') => {
-                        at += 1;
-                        sink.take(b"%")
-                    }
-                    _ => sink.take(b"%"),
-                },
-                ESCAPE => {
-                    let Some(&n) = value.get(at) else {
-                        return true;
-                    };
-                    at += 1;
-                    if n == 0 {
-                        self.parameters[0].is_none_or(|text| sink.take(Self::parameter(text)))
-                    } else if depth < NESTING {
-                        dictionary_word(self.dictionary, n)
-                            .is_none_or(|word| self.expand_into(word, sink, depth + 1))
-                    } else {
-                        true
-                    }
-                }
-                _ => sink.take(&[byte]),
-            };
-            if !room {
-                return false;
-            }
-        }
-        true
     }
 }
 

@@ -598,6 +598,12 @@ pub const fn dma_address(address: u32) -> u32 {
     ((address >> 2) & 0x7FFF) << 4
 }
 
+/// The bits of an address whose write sets a MEMC DMA address register to
+/// physical address `to`, as [`dma_address`] reads them.
+const fn dma_register(to: u32) -> u32 {
+    ((to >> 4) & 0x7FFF) << 2
+}
+
 /// Why the session stopped a program at the machine's hardware.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Why {
@@ -609,6 +615,17 @@ pub enum Why {
     /// The session is not in machine mode, whose built tiers answer the
     /// access.
     NotMachineMode,
+    /// Nor when the program had the drivers place the desktop's screen, in
+    /// what it took for the machine's screen memory.
+    DesktopPlaced,
+}
+
+impl Why {
+    /// Whether the program would have been answered in machine mode.
+    #[must_use]
+    pub const fn answered_in_machine_mode(self) -> bool {
+        matches!(self, Self::NotMachineMode | Self::DesktopPlaced)
+    }
 }
 
 /// A program stopped at the machine's hardware: where, what it reached, and
@@ -637,6 +654,13 @@ impl Refusal {
         })
     }
 
+    /// The refusal of the desktop's screen placed `start` bytes into its
+    /// memory, which the machine's own drivers do by MEMC's `Vinit`.
+    pub(crate) fn desktop_placed(start: u32) -> Option<Self> {
+        let address = place::MEMC.start | dma_register(start);
+        Self::at(address, true, 0, Why::DesktopPlaced)
+    }
+
     /// As [`Refusal::at`], from a session not in machine mode: for not being
     /// in it where machine mode's built tiers answer the access, a register
     /// tier 1 models or physically mapped RAM, which it maps where RISC OS
@@ -661,6 +685,10 @@ impl Refusal {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MODELS: &str = "which only machine mode models";
+        if self.why == Why::DesktopPlaced {
+            return write!(f, "it placed the desktop's screen in memory, {MODELS}");
+        }
         let verb = if self.write { "wrote" } else { "read" };
         write!(f, "it {verb} {}", self.register)?;
         match self.register.kind.chip() {
@@ -677,7 +705,7 @@ impl fmt::Display for Refusal {
                 f.write_str(", changing it twice in one frame: a raster effect, which tier 1 does not model, and tier 2 will")
             }
             (_, None) => f.write_str(", which no tier of machine mode models"),
-            (Why::NotMachineMode, Some(_)) => f.write_str(", which only machine mode models"),
+            (Why::NotMachineMode | Why::DesktopPlaced, Some(_)) => write!(f, ", {MODELS}"),
             (Why::NotModelled, Some(tier)) => match self.register.split() {
                 Some((_, other)) => write!(f, ", which {tier} models, its I²C lines {other}"),
                 None => write!(f, ", which {tier} of machine mode models"),

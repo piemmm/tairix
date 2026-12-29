@@ -46,7 +46,7 @@ pub use env::{hex, hex8, Choices, Epilogue, ExceptionKind, Hex, Registers};
 pub mod error;
 mod events;
 mod extension;
-pub use extension::Reclaims;
+pub use extension::{Lent, Reclaims};
 pub mod filing;
 mod fpemulator;
 pub use fpemulator::FRESH_FPSR;

@@ -3436,15 +3436,36 @@ pub enum WindowRequest {
         /// on.
         sizing: WindowSizing,
     },
-    /// Move window `window_id`, one of the caller's own top-level windows,
-    /// `dx` across and `dy` down in physical pixels, kept on the work area.
-    /// Nothing answers where it went, so no window learns its place on the
-    /// screen; a move the user or the window manager makes is told with
-    /// [`WindowEvent::Moved`]. Refused with [`Errno::SeatBusy`] while the
-    /// user is moving or resizing the window, carrying a drag, or a modal
-    /// surface holds it, and [`Errno::Busy`] while it fills the screen.
-    MoveWindow {
+    /// Open top-level window `window_id`, the caller's own and not yet shown,
+    /// with its client's top left corner `x` across and `y` down the work
+    /// area, in physical pixels: how a foreign desktop's windows stand where
+    /// its programs put them, its screen being the work area. Kept as
+    /// reachable as a window the user drags; how far from there that puts it
+    /// is told with [`WindowEvent::Moved`].
+    ///
+    /// Admitted to a bundle whose signed manifest declares that it hosts a
+    /// foreign desktop alone, since a window so placed knows its place on
+    /// the work area for good: [`Errno::PermissionDenied`] otherwise.
+    /// Refused with [`Errno::Busy`] once the window has been shown.
+    PlaceWindow {
         /// The caller's own top-level window.
+        window_id: u64,
+        /// Its client's left, from the work area's.
+        x: i32,
+        /// Its client's top, from the work area's.
+        y: i32,
+    },
+    /// Move window `window_id`, one the caller placed with
+    /// [`Self::PlaceWindow`], `dx` across and `dy` down in physical pixels,
+    /// kept as reachable as a window the user drags. What of that distance it
+    /// did not go is told with [`WindowEvent::Moved`]. Distances add, so the
+    /// owner and the user may move it at once and both still know where it
+    /// stands. Refused with [`Errno::SeatBusy`] while the user is moving or
+    /// resizing the window, which [`WindowEvent::Moved`] says the end of,
+    /// carrying a drag, or a modal surface holds it, and [`Errno::Busy`]
+    /// while it fills the screen.
+    MoveWindow {
+        /// The caller's own placed window.
         window_id: u64,
         /// The distance across, rightwards.
         dx: i32,
@@ -4580,6 +4601,8 @@ const OP_CREATE_ATTACHED: u16 = 67;
 const OP_PLACE_ATTACHED: u16 = 68;
 /// Wire operation of [`WindowRequest::TakePickedPath`].
 const OP_TAKE_PICKED_PATH: u16 = 79;
+/// Wire operation of [`WindowRequest::PlaceWindow`].
+const OP_PLACE_WINDOW: u16 = 80;
 /// Wire operation discriminant of [`WindowRequest::QueryWallpapers`].
 const OP_QUERY_WALLPAPERS: u16 = 23;
 /// Wire operation discriminant of [`WindowRequest::RenderPreview`].
@@ -5092,9 +5115,9 @@ const SET_SIZING_OFFSET: usize = 16;
 const SET_SIZING_WIRE_LEN: usize = SET_SIZING_OFFSET + SIZING_WIRE_LEN;
 
 /// Byte offsets of the two signed values after the window id of a
-/// [`WindowRequest::MoveWindow`] (its distances) or a
-/// [`WindowRequest::PlaceAttached`] (its offset), and the encoded size both
-/// share.
+/// [`WindowRequest::PlaceWindow`] (its place), a [`WindowRequest::MoveWindow`]
+/// (its distances) or a [`WindowRequest::PlaceAttached`] (its offset), and the
+/// encoded size they share.
 const WINDOW_PAIR_X: usize = 16;
 const WINDOW_PAIR_Y: usize = WINDOW_PAIR_X + 4;
 const WINDOW_PAIR_WIRE_LEN: usize = WINDOW_PAIR_Y + 4;
@@ -5482,7 +5505,9 @@ impl WindowRequest {
             Self::Resize { .. } => RESIZE_WIRE_LEN,
             Self::SetTitle { .. } => SET_TITLE_WIRE_LEN,
             Self::SetSizing { .. } => SET_SIZING_WIRE_LEN,
-            Self::MoveWindow { .. } | Self::PlaceAttached { .. } => WINDOW_PAIR_WIRE_LEN,
+            Self::PlaceWindow { .. } | Self::MoveWindow { .. } | Self::PlaceAttached { .. } => {
+                WINDOW_PAIR_WIRE_LEN
+            }
             Self::RestackWindow { .. } => RESTACK_WIRE_LEN,
             Self::SetScrollBars { .. } => SCROLL_BARS_WIRE_LEN,
             Self::SetFurniture { .. } => FURNITURE_WIRE_LEN,
@@ -5640,6 +5665,7 @@ impl WindowRequest {
             Self::Resize { .. } => OP_RESIZE,
             Self::SetTitle { .. } => OP_SET_TITLE,
             Self::SetSizing { .. } => OP_SET_SIZING,
+            Self::PlaceWindow { .. } => OP_PLACE_WINDOW,
             Self::MoveWindow { .. } => OP_MOVE_WINDOW,
             Self::RestackWindow { .. } => OP_RESTACK_WINDOW,
             Self::SetScrollBars { .. } => OP_SET_SCROLL_BARS,
@@ -5847,7 +5873,8 @@ impl WindowRequest {
                 }
                 out[SCROLL_BARS_AXES] = axes | if bars.repeats { SCROLL_BARS_REPEATS } else { 0 };
             }
-            Self::MoveWindow {
+            Self::PlaceWindow { window_id, x, y }
+            | Self::MoveWindow {
                 window_id,
                 dx: x,
                 dy: y,
@@ -5933,7 +5960,8 @@ impl WindowRequest {
             Self::SetHostedSlot(_) | Self::RemoveHostedSlot { .. } | Self::SetWindowSlot { .. } => {
                 hosted::write_operands(self, out);
             }
-            Self::MoveWindow { .. }
+            Self::PlaceWindow { .. }
+            | Self::MoveWindow { .. }
             | Self::RestackWindow { .. }
             | Self::SetScrollBars { .. }
             | Self::SetFurniture { .. }
@@ -7317,6 +7345,16 @@ fn read_set_tooltip(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     })
 }
 
+/// Decode a [`WindowRequest::PlaceWindow`].
+fn read_place_window(bytes: &[u8]) -> Result<WindowRequest, Errno> {
+    exact_len(bytes, WINDOW_PAIR_WIRE_LEN)?;
+    Ok(WindowRequest::PlaceWindow {
+        window_id: nonzero_id(read_u64(bytes, 8))?,
+        x: read_i32(bytes, WINDOW_PAIR_X),
+        y: read_i32(bytes, WINDOW_PAIR_Y),
+    })
+}
+
 /// Decode a [`WindowRequest::MoveWindow`].
 fn read_move_window(bytes: &[u8]) -> Result<WindowRequest, Errno> {
     exact_len(bytes, WINDOW_PAIR_WIRE_LEN)?;
@@ -7372,7 +7410,8 @@ fn read_restack_window(bytes: &[u8]) -> Result<WindowRequest, Errno> {
 const fn is_placement_op(op: u16) -> bool {
     matches!(
         op,
-        OP_MOVE_WINDOW
+        OP_PLACE_WINDOW
+            | OP_MOVE_WINDOW
             | OP_RESTACK_WINDOW
             | OP_SET_SCROLL_BARS
             | OP_SET_FURNITURE
@@ -7383,6 +7422,7 @@ const fn is_placement_op(op: u16) -> bool {
 /// Decode a request that places or furnishes a window, `op` its operation.
 fn read_placement(op: u16, bytes: &[u8]) -> Result<WindowRequest, Errno> {
     match op {
+        OP_PLACE_WINDOW => read_place_window(bytes),
         OP_MOVE_WINDOW => read_move_window(bytes),
         OP_RESTACK_WINDOW => read_restack_window(bytes),
         OP_SET_SCROLL_BARS => read_set_scroll_bars(bytes),
@@ -11982,8 +12022,9 @@ pub enum WindowEvent {
         modifiers: Modifiers,
     },
     /// The user or the window manager moved top-level window `window_id`
-    /// `dx` across and `dy` down in physical pixels: never its owner's own
-    /// [`WindowRequest::MoveWindow`], and never its place.
+    /// `dx` across and `dy` down in physical pixels: of its owner's own
+    /// [`WindowRequest::PlaceWindow`] or [`WindowRequest::MoveWindow`], only
+    /// how far from where it asked the window went.
     Moved {
         /// The window moved.
         window_id: u64,
@@ -11991,6 +12032,10 @@ pub enum WindowEvent {
         dx: i32,
         /// The distance down.
         dy: i32,
+        /// The user has hold of it still, moving or resizing it, so a move
+        /// of its owner's own is refused. It is told once more when they let
+        /// go, however far that moved it.
+        held: bool,
     },
     /// Where top-level window `window_id` stands among its owner's own
     /// top-level windows changed. Every change is told, so the latest report
@@ -12681,10 +12726,11 @@ impl WindowEvent {
     /// already-headed frame `out`. A no-op for any other event.
     fn write_placement(&self, out: &mut [u8; Self::WIRE_LEN]) {
         match *self {
-            Self::Moved { dx, dy, .. } => {
+            Self::Moved { dx, dy, held, .. } => {
                 put_u16(out, 6, EV_MOVED);
                 put_i32(out, 16, dx);
                 put_i32(out, 20, dy);
+                out[24] = u8::from(held);
             }
             Self::Restacked { depth, moved, .. } => {
                 put_u16(out, 6, EV_RESTACKED);
@@ -13416,11 +13462,12 @@ fn read_restacked(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
 
 /// Decode window `window_id`'s [`WindowEvent::Moved`].
 fn read_moved(window_id: u64, bytes: &[u8]) -> Result<WindowEvent, Errno> {
-    event_reserved_zero(bytes, 24)?;
+    event_reserved_zero(bytes, 25)?;
     Ok(WindowEvent::Moved {
         window_id,
         dx: read_i32(bytes, 16),
         dy: read_i32(bytes, 20),
+        held: flag_at(bytes, 24)?,
     })
 }
 
@@ -14540,6 +14587,11 @@ mod tests {
 
     /// Every request that places a window or declares its scroll bars.
     fn each_placement_request(visit: &mut impl FnMut(WindowRequest)) {
+        visit(WindowRequest::PlaceWindow {
+            window_id: 3,
+            x: i32::MIN,
+            y: 40,
+        });
         visit(WindowRequest::MoveWindow {
             window_id: 3,
             dx: -40,
@@ -18876,23 +18928,31 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_window_is_placed_by_the_layout_a_move_is_sent_in() {
-        let place = WindowRequest::PlaceAttached {
-            window_id: 5,
-            offset_x: -3,
-            offset_y: 4,
-        };
+    fn a_window_is_placed_and_an_attached_one_by_the_layout_a_move_is_sent_in() {
         let moved = WindowRequest::MoveWindow {
             window_id: 5,
             dx: -3,
             dy: 4,
-        };
-        let (place, moved) = (place.frame(), moved.frame());
-        assert_eq!(place.len(), moved.len());
-        assert_eq!(place[8..], moved[8..], "one operand layout for both");
-        let mut zero = place;
-        zero[8..16].copy_from_slice(&0u64.to_le_bytes());
-        assert_eq!(WindowRequest::from_bytes(&zero), Err(Errno::OutOfRange));
+        }
+        .frame();
+        for place in [
+            WindowRequest::PlaceWindow {
+                window_id: 5,
+                x: -3,
+                y: 4,
+            },
+            WindowRequest::PlaceAttached {
+                window_id: 5,
+                offset_x: -3,
+                offset_y: 4,
+            },
+        ] {
+            let mut frame = place.frame();
+            assert_eq!(frame.len(), moved.len());
+            assert_eq!(frame[8..], moved[8..], "one operand layout for them all");
+            frame[8..16].copy_from_slice(&0u64.to_le_bytes());
+            assert_eq!(WindowRequest::from_bytes(&frame), Err(Errno::OutOfRange));
+        }
     }
 
     #[test]
@@ -19503,6 +19563,13 @@ mod tests {
                 window_id: 4,
                 dx: i32::MIN,
                 dy: 7,
+                held: false,
+            },
+            WindowEvent::Moved {
+                window_id: 4,
+                dx: 0,
+                dy: 0,
+                held: true,
             },
             WindowEvent::Restacked {
                 window_id: 4,

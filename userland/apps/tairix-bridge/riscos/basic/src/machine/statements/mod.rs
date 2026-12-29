@@ -13,7 +13,7 @@ use super::functions::Bracketed;
 use super::lvalue::{Lvalue, Place};
 use super::next::{Cont, Delivered, Next, Payload};
 use super::routines::Routine;
-use super::{Leave, Machine, Mode, Name, Step};
+use super::{Leave, Machine, Mode, Step};
 use crate::messages::Error;
 use crate::stack::Kind;
 use crate::token;
@@ -418,25 +418,29 @@ impl Machine<'_, '_> {
         let b = self.skip_spaces()?;
         if let Some(op) = indirection(b) {
             self.ptr += 1;
+            if let Some(address) = self.factor_in_place() {
+                let lvalue = self.indirected(op, &address)?;
+                return Ok(Next::Resume(cont, payload, Delivered::Lvalue(lvalue)));
+            }
             self.push(Kind::Continuation, cont, payload.words())?;
             self.push(Kind::Continuation, cont::INDIRECT, &[u32::from(op)])?;
             self.push(Kind::Expression, FACTOR_ONLY, &[])?;
             self.mode = Mode::Operand;
             return Ok(Next::Moved);
         }
-        let name = self.read_name()?.ok_or(Error::Mistake)?;
-        if !name.is_array() {
-            return self.scalar_lvalue(&name, cont, payload);
-        }
-        // As recorded, only `LOCAL` makes an array an l-value names.
-        let Some(lvalue) = self.variable(&name, cont == cont::LOCAL)? else {
-            return Err(match cont {
-                cont::SWAP => Error::NoSuchVariable,
-                cont::ARGUMENT => Error::BadArrayArgument,
-                _ => Error::UnknownArray,
-            }
-            .into());
+        let Some(lvalue) = self.named_variable()? else {
+            return self.new_lvalue(cont, payload);
         };
+        if !matches!(lvalue.place, Place::Array(_)) {
+            return self.after_lvalue(cont, payload, lvalue);
+        }
+        self.array_lvalue(lvalue, cont, payload)
+    }
+
+    /// The l-value the array `lvalue`, its open bracket taken, is part of:
+    /// itself whole, or the element its subscripts pick, then `cont` resumed
+    /// with it.
+    fn array_lvalue(&mut self, lvalue: Lvalue, cont: Cont, payload: Payload) -> Step<Next> {
         if self.skip_spaces()? == b')' {
             self.ptr += 1;
             return Ok(Next::Resume(cont, payload, Delivered::Lvalue(lvalue)));
@@ -445,6 +449,9 @@ impl Machine<'_, '_> {
         let Place::Array(element) = lvalue.place else {
             return Err(Error::ArrayHere.into());
         };
+        if let Some(lvalue) = self.element_in_place(pointer, element) {
+            return self.after_lvalue(cont, payload, lvalue);
+        }
         self.push(Kind::Continuation, cont, payload.words())?;
         self.push(
             Kind::Arguments,
@@ -455,18 +462,27 @@ impl Machine<'_, '_> {
         Ok(Next::Moved)
     }
 
-    /// The l-value of the variable `name`, then `cont` resumed with it. As
-    /// recorded, `SWAP` names only a variable that exists, every other
-    /// l-value makes one that does not, and a `?` or `!` after one just made
-    /// is no indirection.
-    fn scalar_lvalue(&mut self, name: &Name, cont: Cont, payload: Payload) -> Step<Next> {
-        if let Some(found) = self.variable(name, false)? {
-            return self.after_lvalue(cont, payload, found);
+    /// The l-value of the variable named at the pointer, which none has made
+    /// yet, then `cont` resumed with it. As recorded, `SWAP` names only a
+    /// variable that exists and only `LOCAL` makes an array; every other
+    /// l-value makes its variable, and a `?` or `!` after one just made is no
+    /// indirection.
+    fn new_lvalue(&mut self, cont: Cont, payload: Payload) -> Step<Next> {
+        let name = self.read_name()?.ok_or(Error::Mistake)?;
+        let refused = match cont {
+            cont::SWAP => Some(Error::NoSuchVariable),
+            cont::LOCAL => None,
+            cont::ARGUMENT if name.is_array() => Some(Error::BadArrayArgument),
+            _ if name.is_array() => Some(Error::UnknownArray),
+            _ => None,
+        };
+        if let Some(error) = refused {
+            return Err(error.into());
         }
-        if cont == cont::SWAP {
-            return Err(Error::NoSuchVariable.into());
+        let made = self.variable(&name, true)?.ok_or(Error::NoSuchVariable)?;
+        if matches!(made.place, Place::Array(_)) {
+            return self.array_lvalue(made, cont, payload);
         }
-        let made = self.variable(name, true)?.ok_or(Error::NoSuchVariable)?;
         Ok(Next::Resume(cont, payload, Delivered::Lvalue(made)))
     }
 
@@ -478,22 +494,33 @@ impl Machine<'_, '_> {
         payload: Payload,
         lvalue: Lvalue,
     ) -> Step<Next> {
-        if !matches!(self.peek()?, b'?' | b'!') {
+        let op @ (b'?' | b'!') = self.peek()? else {
             return Ok(Next::Resume(cont, payload, Delivered::Lvalue(lvalue)));
-        }
+        };
         self.push(Kind::Continuation, cont, payload.words())?;
-        self.deliver_lvalue(lvalue)
+        self.after_base(lvalue, op)
     }
 
     /// An l-value read for the continuation waiting on top: a binary `?` or
     /// `!` after it makes its value an indirection's base first.
     pub(crate) fn deliver_lvalue(&mut self, lvalue: Lvalue) -> Step<Next> {
-        let op @ (b'?' | b'!') = self.peek()? else {
-            return self.deliver(Delivered::Lvalue(lvalue));
-        };
+        match self.peek()? {
+            op @ (b'?' | b'!') => self.after_base(lvalue, op),
+            _ => self.deliver(Delivered::Lvalue(lvalue)),
+        }
+    }
+
+    /// `lvalue`'s value the base of binary indirection `op`, which follows
+    /// it: the l-value at the offset after `op` delivered to the continuation
+    /// waiting on top.
+    fn after_base(&mut self, lvalue: Lvalue, op: u8) -> Step<Next> {
         self.ptr += 1;
         let value = self.read(lvalue)?;
         let base = self.int_value(&value)?;
+        if let Some(offset) = self.factor_in_place() {
+            let lvalue = self.based(base.cast_unsigned(), op, &offset)?;
+            return self.deliver(Delivered::Lvalue(lvalue));
+        }
         self.push(
             Kind::Continuation,
             cont::BASE,
@@ -523,8 +550,14 @@ impl Machine<'_, '_> {
 
     /// An indirection's address read: its l-value delivered.
     fn indirect_lvalue(&mut self, payload: Payload, value: &Value) -> Step<Next> {
+        let lvalue = self.indirected(payload.byte(0), value)?;
+        self.deliver(Delivered::Lvalue(lvalue))
+    }
+
+    /// The l-value indirection `op` makes of the address `value`.
+    fn indirected(&mut self, op: u8, value: &Value) -> Step<Lvalue> {
         let address = self.int_value(value)?.cast_unsigned();
-        let place = match payload.byte(0) {
+        let place = match op {
             b'?' => Place::Byte,
             b'!' => Place::Int,
             b'$' => Place::Dollar,
@@ -533,19 +566,23 @@ impl Machine<'_, '_> {
         if place == Place::Dollar && address < super::functions::DOLLAR_LEAST {
             return Err(Error::LowDollar.into());
         }
-        self.deliver(Delivered::Lvalue(Lvalue { address, place }))
+        Ok(Lvalue { address, place })
     }
 
     /// A binary indirection's offset read: its l-value delivered.
     fn base_lvalue(&mut self, payload: Payload, value: &Value) -> Step<Next> {
+        let lvalue = self.based(payload.word(0), payload.byte(1), value)?;
+        self.deliver(Delivered::Lvalue(lvalue))
+    }
+
+    /// The l-value binary indirection `op` makes of `base` and the offset
+    /// `value`.
+    fn based(&mut self, base: u32, op: u8, value: &Value) -> Step<Lvalue> {
         let offset = self.int_value(value)?;
-        let address = payload.word(0).wrapping_add_signed(offset);
-        let place = if payload.word(1) == u32::from(b'?') {
-            Place::Byte
-        } else {
-            Place::Int
-        };
-        self.deliver(Delivered::Lvalue(Lvalue { address, place }))
+        Ok(Lvalue {
+            address: base.wrapping_add_signed(offset),
+            place: if op == b'?' { Place::Byte } else { Place::Int },
+        })
     }
 
     // Assignment.

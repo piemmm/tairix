@@ -39,7 +39,8 @@ pub(crate) fn start(os: &mut Os<'_>, tail: u32, dialect: Dialect) -> Result<(), 
     lay_out(os, limit, dialect)?;
     take_handlers(os, module_of(dialect))?;
     let options = Options::of(parameters(&tail));
-    let mut m = match Machine::load(os) {
+    crate::machine::references::forget(os);
+    let mut m = match Machine::load(os, None) {
         Ok(m) => m,
         Err(trap) => return Err(fatal(os, trap)),
     };
@@ -154,13 +155,13 @@ pub(crate) fn give_back_handlers(os: &mut Os<'_>) -> Result<(), Fail> {
 /// to exit as `QUIT` does.
 pub(crate) fn quit(os: &mut Os<'_>) -> Result<(), Fail> {
     let flags = os.as_caller().read_word(reg::FLAGS.at())?;
-    let code = os.as_caller().read_word(reg::EXIT_CODE.at())?;
-    if flags & flag::OS_ERROR != 0 && code != 0 {
-        give_back_handlers(os)?;
-        os.raise(code)?;
-        return exit_with(os, 0);
+    let left_with = os.as_caller().read_word(reg::EXIT_CODE.at())?;
+    if flags & flag::LEAVING_WITH_ERROR == 0 {
+        return exit_with(os, left_with);
     }
-    exit_with(os, code)
+    give_back_handlers(os)?;
+    os.raise(left_with)?;
+    exit_with(os, 0)
 }
 
 /// BASIC gone, its handlers given back, by `OS_Exit` with return code `code`.

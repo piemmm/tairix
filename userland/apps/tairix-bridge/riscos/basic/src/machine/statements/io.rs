@@ -132,7 +132,7 @@ impl Gathered {
     ];
 
     fn of(word: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&g| g as u32 == word)
+        crate::machine::numbered(&Self::ALL, word)
     }
 
     /// The fewest and most arguments it takes.
@@ -1581,7 +1581,8 @@ mod tests {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{input_field_of, palette_entry, splice};
+    use super::{input_field_of, palette_entry, splice, Gathered};
+    use crate::machine::tests::are_in_order;
     use crate::token;
     use crate::value::Text;
 
@@ -1602,6 +1603,11 @@ mod tests {
                 None => return out,
             }
         }
+    }
+
+    #[test]
+    fn each_statement_is_found_by_the_number_a_frame_keeps_of_it() {
+        are_in_order(&Gathered::ALL, |statement| statement as u32);
     }
 
     #[test]

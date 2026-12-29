@@ -44,9 +44,10 @@ first `ELSE`, and `&C8 &9A`, `INSTALL` as a statement.
 `tokenise::tokenise` takes a line from a typed line's start (`Start::Line`),
 where a number is a line number, from a statement's start, or from an
 expression's middle. It appends the line's tokens to the caller's buffer,
-which a refusal leaves as it was, and answers how much of the text it read, to
+which a refusal leaves as it was. It answers how much of the text it read, to
 the byte that ends the line, so many lines are tokenised one after another
-into one buffer. In both dialects:
+into one buffer, and where text that went on from there would start. In both
+dialects:
 
 - At a capital letter the keywords are tried in table order, and the first
   the text spells whole, or begins and then stands at a `.`, is taken: `P.` is

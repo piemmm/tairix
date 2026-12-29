@@ -35,7 +35,6 @@ use tairix_riscos_kernel::desktop::wimp::handle::NONE;
 use tairix_riscos_kernel::desktop::{DesktopFont, DesktopScreen};
 use tairix_riscos_kernel::memory::Shared;
 use tairix_riscos_kernel::relay::Side;
-use tairix_riscos_machine::boundary::Why as Boundary;
 use tairix_riscos_session::front::Why;
 use tairix_riscos_session::host::Host;
 use tairix_riscos_session::protocol::{
@@ -266,7 +265,7 @@ fn ending_said(ending: &Ending<'_>) -> Option<String> {
 /// Whether `ending` is a 26-bit program's stop reaching for the chips
 /// outside machine mode, which machine mode could run.
 fn machine_mode_could(ending: &Ending<'_>) -> bool {
-    matches!(ending, Ending::Boundary { refusal, bits26: true } if refusal.why == Boundary::NotMachineMode)
+    matches!(ending, Ending::Boundary { refusal, bits26: true } if refusal.why.answered_in_machine_mode())
 }
 
 impl Telling {
@@ -573,6 +572,8 @@ pub struct Session {
     screens: OrderedMap<Context, ScreenWindow>,
     /// The Wimp's windows shown, by their handles.
     windows: OrderedMap<u32, WimpWindow>,
+    /// The desktop its Wimp sees.
+    screen: DesktopScreen,
     /// The keys held at them, as its desktop was told.
     desktop_keys: input::Held,
     /// Its panes as they are settled.
@@ -723,12 +724,13 @@ fn running(stage: &mut Stage) -> Option<&mut SessionHost> {
 
 impl Session {
     /// Session `id` of `kind`, machine `number` to the user, its worker yet to
-    /// start and no window open, offering a run in the shared session where
-    /// `offers_shared`.
+    /// start and no window open, its Wimp to see `screen`, offering a run in
+    /// the shared session where `offers_shared`.
     pub fn new(
         id: SessionId,
         (kind, number): (Kind, u32),
         offers_shared: bool,
+        screen: DesktopScreen,
         members: SessionMembers,
     ) -> Self {
         Self {
@@ -743,6 +745,7 @@ impl Session {
             members,
             screens: OrderedMap::new(),
             windows: OrderedMap::new(),
+            screen,
             desktop_keys: input::Held::default(),
             panes: Panes {
                 unplaced: OrderedMap::new(),
@@ -1097,10 +1100,18 @@ impl Session {
         }
     }
 
-    /// The desktop its Wimp sees is now `screen`.
+    /// The desktop its Wimp sees is now `screen`: each window's task asked to
+    /// open it where on that it stands.
     pub fn desktop_screen(&mut self, screen: DesktopScreen) {
-        if let Stage::Running(host) = &mut self.stage {
-            host.desktop_screen(screen);
+        let before = core::mem::replace(&mut self.screen, screen);
+        let Stage::Running(host) = &mut self.stage else {
+            return;
+        };
+        host.desktop_screen(screen);
+        for window in self.windows.values_mut() {
+            if let Some(asked) = window.rescreened(before, screen) {
+                host.ask_window(asked);
+            }
         }
     }
 
@@ -1524,7 +1535,10 @@ impl Session {
                 }
                 self.refuse(window);
             } else if let Some(open) = self.windows.get_mut(&window) {
-                open.told(around.client, &shown, around.looks());
+                let asked = open.told(around.client, &shown, around.looks());
+                if let (Some(asked), Stage::Running(host)) = (asked, &mut self.stage) {
+                    host.ask_window(asked);
+                }
             }
             return;
         }
@@ -1567,7 +1581,8 @@ impl Session {
             ));
             return;
         }
-        match WimpWindow::open(client, endpoint, (window, shown), opened, looks) {
+        let onto = (opened, self.screen);
+        match WimpWindow::open(client, endpoint, (window, shown), onto, looks) {
             Ok(open) => {
                 self.refused.retain(|&other| other != window);
                 let _ = self.windows.try_insert(window, open);
@@ -1738,17 +1753,13 @@ impl Session {
         NONE
     }
 
-    /// The desktop refused to move Wimp window `window` `dx` across and `dy`
-    /// down in pixels, so its task is asked to open it where it stands:
-    /// whether it was this session's.
-    pub fn move_refused(&mut self, window: u64, (dx, dy): (i32, i32)) -> bool {
+    /// The desktop refused, as `errno`, to move Wimp window `window` `by`
+    /// pixels across and down: whether it was this session's.
+    pub fn move_refused(&mut self, window: u64, errno: Errno, by: (i32, i32)) -> bool {
         let Some(open) = self.windows.values_mut().find(|open| open.id() == window) else {
             return false;
         };
-        let asked = open.move_refused(dx, dy);
-        if let Stage::Running(host) = &mut self.stage {
-            host.ask_window(asked);
-        }
+        open.move_refused(errno, by);
         true
     }
 
@@ -1861,11 +1872,11 @@ impl Session {
                     to,
                     closing,
                 } => {
-                    let opened = self.opened_as(to);
+                    let onto = (self.opened_as(to), self.screen);
                     let reopened = self
                         .windows
                         .get_mut(&handle)
-                        .map(|open| open.reopen(client, endpoint, opened, closing));
+                        .map(|open| open.reopen(client, endpoint, onto, closing));
                     if let Some(Err(why)) = reopened {
                         self.windows.remove(&handle);
                         self.note(format!("A RISC OS window could not be shown: {why}."));
@@ -1930,7 +1941,9 @@ impl Session {
                     else {
                         continue;
                     };
-                    host.ask_window(open.ask_open(behind));
+                    if let Some(asked) = open.ask_open(behind) {
+                        host.ask_window(asked);
+                    }
                 }
                 Follow::Restack {
                     handle,
@@ -2123,7 +2136,7 @@ impl Session {
                 }
             }
             let looks = (around.order, around.looks());
-            let asked = window.event(around.client, event, looks, &mut |input| {
+            let asked = window.event(event, looks, &mut |input| {
                 if let Some(host) = host.as_mut() {
                     host.input(DESKTOP, input);
                 }

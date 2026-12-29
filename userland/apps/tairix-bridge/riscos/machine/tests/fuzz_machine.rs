@@ -162,7 +162,7 @@ fn check_stop(session: &mut Session, accesses: &[Access], address: u32, write: b
             Kind::Palette | Kind::Border | Kind::CursorColour | Kind::Vstart | Kind::Vend
         ),
         Why::NotModelled => !tier_1,
-        Why::NotMachineMode => false,
+        Why::NotMachineMode | Why::DesktopPlaced => false,
     };
     assert!(fits, "{refusal:?} for {made:?}");
     let text = refusal.to_string();

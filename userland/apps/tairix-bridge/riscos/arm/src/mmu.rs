@@ -19,7 +19,8 @@
 //!   write one, and an instruction fetched from one says so.
 //! - **The watch.** A store into a watched 256-byte granule reports it to each
 //!   watcher watching it, once until that watcher takes its reports. A frame
-//!   written by the host, or freed, reports every granule watched in it.
+//!   freed, or handed the host to write whole, reports every granule watched
+//!   in it.
 //! - **A debugger's watches** are virtual ranges in whichever space is
 //!   current. A TLB entry for a page one covers withholds the rights the
 //!   watch could see used, so only accesses to such pages take the slow path,
@@ -778,6 +779,22 @@ impl Tables {
     }
 }
 
+/// The granules the `length` bytes from `offset` in a frame touch, a bit
+/// each.
+const fn granules(offset: usize, length: usize) -> u16 {
+    if length == 0 {
+        return 0;
+    }
+    let first = (offset % PAGE_SIZE as usize) >> GRANULE_BITS;
+    let last = (offset % PAGE_SIZE as usize + length - 1) >> GRANULE_BITS;
+    let past = if last >= 15 {
+        0
+    } else {
+        u16::MAX << (last + 1)
+    };
+    (u16::MAX << first) & !past
+}
+
 /// The tables needed to map pages below `extent`.
 const fn tables_for(extent: u32) -> usize {
     (extent as usize).div_ceil(1 << (PAGE_BITS + TABLE_BITS))
@@ -1220,9 +1237,58 @@ impl Mmu {
     /// The words of `frame`, for the host to write: every granule watched in
     /// it is reported, since any may change.
     pub fn words_mut(&mut self, frame: Frame) -> Option<&mut [u32; FRAME_WORDS]> {
-        self.store.frames.slot(frame)?;
-        self.store.report(frame, u16::MAX);
+        self.granule_words_mut(frame, u16::MAX)
+    }
+
+    /// The words of `frame` holding the `length` bytes from `offset` in it,
+    /// for the host to write those: the granules watched there are reported.
+    /// None where they run past the frame.
+    #[inline]
+    pub fn span_words_mut(
+        &mut self,
+        frame: Frame,
+        offset: usize,
+        length: usize,
+    ) -> Option<&mut [u32]> {
+        let span = offset / 4..(offset + length).div_ceil(4);
+        self.granule_words_mut(frame, granules(offset, length))?
+            .get_mut(span)
+    }
+
+    #[inline]
+    fn granule_words_mut(
+        &mut self,
+        frame: Frame,
+        granules: u16,
+    ) -> Option<&mut [u32; FRAME_WORDS]> {
+        if self.store.frames.slot(frame)?.armed & granules != 0 {
+            self.store.report(frame, granules);
+        }
         self.store.frames.slot_mut(frame)?.words.as_deref_mut()
+    }
+
+    /// The frame an access of the host's at `address`, made with the given
+    /// privilege, reaches where the TLB grants it: no watch, guard or range
+    /// held back concerns the page then, so there is nothing to tell or ask.
+    #[inline]
+    #[must_use]
+    pub fn granted(&self, address: u32, write: bool, privileged: bool) -> Option<Frame> {
+        let page = address >> PAGE_BITS;
+        let tag = if address < self.extent { self.tag } else { 0 };
+        let want = wanted(if write { Kind::Write } else { Kind::Read }, privileged);
+        let entry = &self.tlb[page as usize % TLB_ENTRIES];
+        (entry.page == page && entry.tag == tag && entry.allows & want != 0).then_some(entry.frame)
+    }
+
+    /// Has the TLB grant what the tables or the physical window grant an
+    /// access at `address`, for the host's next one to be found by
+    /// [`Mmu::granted`]: withheld as any entry's rights are.
+    pub fn grant(&mut self, address: u32, write: bool, privileged: bool) {
+        let page = address >> PAGE_BITS;
+        let tag = if address < self.extent { self.tag } else { 0 };
+        let want = wanted(if write { Kind::Write } else { Kind::Read }, privileged);
+        // What refuses it is the caller's to find: this only caches.
+        let _ = self.found(page, tag, want);
     }
 
     /// Copies `from`'s words over `to`'s; every granule watched in `to` is
@@ -1714,12 +1780,7 @@ impl Mmu {
                 return Err(Miss::Abort(Abort::Unmodelled));
             }
         }
-        let page = address >> PAGE_BITS;
-        let found = match self.fill(page, tag, want) {
-            Err(Abort::Translation) if tag == 0 => self.physical_entry(page, want),
-            found => found,
-        };
-        match found {
+        match self.found(address >> PAGE_BITS, tag, want) {
             Ok(entry) => {
                 if let Some(access) = access {
                     self.tell(access);
@@ -1735,6 +1796,15 @@ impl Mmu {
                 Err(Miss::Device(abort))
             }
             Err(abort) => Err(Miss::Abort(abort)),
+        }
+    }
+
+    /// The entry the tables, or where they map nothing the physical window,
+    /// give `page`, cached.
+    fn found(&mut self, page: u32, tag: u32, want: u8) -> Result<Entry, Abort> {
+        match self.fill(page, tag, want) {
+            Err(Abort::Translation) if tag == 0 => self.physical_entry(page, want),
+            found => found,
         }
     }
 

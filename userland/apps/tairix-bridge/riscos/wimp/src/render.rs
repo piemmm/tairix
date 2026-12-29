@@ -325,13 +325,7 @@ pub(crate) fn plot_icon(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
             .as_ref()
             .map(|running| (running.window(), running.given()))
     })?;
-    let screen = os.desktop_screen();
-    let whole = Rect::new(
-        0,
-        0,
-        (screen.width << screen.eig).cast_signed(),
-        (screen.height << screen.eig).cast_signed(),
-    );
+    let whole = crate::canvas::bounds(os);
     let Some((handle, given)) = drawing else {
         let place = Place {
             area: 1,

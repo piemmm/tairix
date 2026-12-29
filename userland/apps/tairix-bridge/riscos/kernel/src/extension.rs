@@ -128,6 +128,20 @@ enum Holder {
     Context,
 }
 
+/// A value lent out of where it is held, by [`Os::lend_extension`].
+pub struct Lent<T> {
+    value: Box<T>,
+    ways: Ways,
+    holder: Holder,
+}
+
+impl<T> Lent<T> {
+    /// The value.
+    pub fn value(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
 /// The session's values, and the current context's.
 pub(crate) struct Extensions {
     session: Values,
@@ -249,13 +263,30 @@ impl Os<'_> {
         &mut self,
         work: impl FnOnce(&mut T, &mut Self) -> R,
     ) -> Option<R> {
-        let holder = self.world.extensions.holder::<T>()?;
-        let (mut value, ways) = self.world.extensions.values(holder).set_aside::<T>()?;
-        let answer = work(&mut value, self);
-        // Only `work` letting go of its own `T` empties the place; the value
-        // set aside is its holder's again.
-        let _ = self.world.extensions.values(holder).hold::<T>(value, ways);
+        let mut lent = self.lend_extension::<T>()?;
+        let answer = work(lent.value(), self);
+        self.take_back(lent);
         Some(answer)
+    }
+
+    /// The `T` held, lent until [`Self::take_back`] is given it: nothing
+    /// finds it meanwhile, and none is to be held or released.
+    pub fn lend_extension<T: Any>(&mut self) -> Option<Lent<T>> {
+        let holder = self.world.extensions.holder::<T>()?;
+        let (value, ways) = self.world.extensions.values(holder).set_aside::<T>()?;
+        Some(Lent {
+            value,
+            ways,
+            holder,
+        })
+    }
+
+    /// `lent` held again where it was.
+    pub fn take_back<T: Any>(&mut self, lent: Lent<T>) {
+        // Its place is empty only where a `T` was let go of meanwhile; the
+        // value lent is its holder's again.
+        let values = self.world.extensions.values(lent.holder);
+        let _ = values.hold::<T>(lent.value, lent.ways);
     }
 
     /// Lets go of the session's `T`, or of every context's, handing back the

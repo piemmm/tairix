@@ -73,7 +73,8 @@
 //! * A locked pointer's **motion** (`PointerMotion`) is additive too: a run
 //!   made with the same modifiers held sums, stamped with the newest time.
 //! * A window's **move** (`Moved`) adds into the one held wherever it
-//!   stands: a distance told late, or in pieces, is the same distance, so a
+//!   stands: a distance told late, or in pieces, is the same distance, and
+//!   whether the user still has hold of the window is as last told, so a
 //!   window owes at most one, and it is never shed.
 //! * A window's **place among its owner's** (`Restacked`) replaces the one
 //!   held wherever it stands, which still says the window was itself moved
@@ -459,16 +460,17 @@ fn fold(queue: &mut VecDeque<WindowEvent>, next: &WindowEvent) -> bool {
     if is_offer(next) {
         return fold_offer(queue, next);
     }
-    if let WindowEvent::Moved { dx, dy, .. } = *next {
-        let held = queue.iter_mut().find_map(|held| match held {
-            WindowEvent::Moved { dx, dy, .. } => Some((dx, dy)),
+    if let WindowEvent::Moved { dx, dy, held, .. } = *next {
+        let owed = queue.iter_mut().find_map(|owed| match owed {
+            WindowEvent::Moved { dx, dy, held, .. } => Some((dx, dy, held)),
             _ => None,
         });
-        let Some((across, down)) = held else {
+        let Some((across, down, still_held)) = owed else {
             return false;
         };
         *across = across.saturating_add(dx);
         *down = down.saturating_add(dy);
+        *still_held = held;
         return true;
     }
     if let WindowEvent::Restacked { depth, moved, .. } = *next {

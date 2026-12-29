@@ -106,6 +106,13 @@ impl Text {
         self.extend(more.len(), |room| room.copy_from_slice(more))
     }
 
+    /// As much of `more` added at its end as the longest string leaves room
+    /// for.
+    pub(crate) fn push_fitting(&mut self, more: &[u8]) {
+        let fits = more.len().min(STRING_MOST - usize::from(self.len));
+        let _ = self.push_bytes(&more[..fits]);
+    }
+
     /// Its bytes from `start` for `count`, within it.
     pub(crate) fn slice(&self, start: usize, count: usize) -> Self {
         let bytes = self.as_bytes();

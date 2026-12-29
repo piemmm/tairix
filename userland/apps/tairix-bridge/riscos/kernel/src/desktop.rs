@@ -279,6 +279,8 @@ pub struct WindowView<'a> {
     pub caret: Option<Caret>,
     /// The number of the latest [`Asked::Open`] its task has answered.
     pub answered: u32,
+    /// Whether any of its outline lies on the virtual screen.
+    pub on_screen: bool,
     /// The windows nested in it, whose furniture the desktop draws: at most
     /// [`NESTED_MOST`].
     pub nested: &'a [NestedView<'a>],

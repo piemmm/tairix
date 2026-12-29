@@ -742,6 +742,8 @@ pub enum PostedRequest {
     RiscOsChoices(u64),
     /// [`WindowClient::activate_window`].
     Activate,
+    /// [`WindowClient::place_window`].
+    Place,
     /// [`WindowClient::move_window`], the distance across and down it asked:
     /// each move its own, never folded, as distances add, so a refused one
     /// names the distance its window did not go.
@@ -872,6 +874,7 @@ impl PostedRequest {
             Self::OpenAlert(_) => "an alert",
             Self::Close => "a window's closing",
             Self::SizeState => "a window's size",
+            Self::Place => "where a window opens",
             Self::Move(..) => "a window's move",
             Self::Restack => "a window's place in the stack",
             Self::ScrollBars => "a window's scroll bars",
@@ -2110,7 +2113,7 @@ impl<T: WindowTransport> WindowClient<T> {
     /// [`Self::resize`] onto frames carrying no view, `interim` where they are of
     /// a size the window has since been told to leave: it shows them until those
     /// of its own come, its size staying what it is.
-    #[cfg(all(feature = "gpu", any(test, freestanding)))]
+    #[cfg(any(all(freestanding, feature = "rt"), all(feature = "gpu", test)))]
     pub(crate) fn reframe(
         &mut self,
         window_id: u64,
@@ -3360,9 +3363,28 @@ impl<T: WindowTransport> WindowClient<T> {
         )
     }
 
-    /// Move this client's own top-level window `window_id` `dx` across and
-    /// `dy` down in physical pixels, kept on the work area. Nothing says
-    /// where it went: a window is never told its place on the screen.
+    /// Have this client's own top-level window `window_id`, not yet shown,
+    /// open with its client's top left corner `x` across and `y` down the work
+    /// area in physical pixels, kept reachable there: how far from there it
+    /// was put arrives as [`WindowEvent::Moved`]. A bundle that hosts a
+    /// foreign desktop alone is admitted.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure.
+    pub fn place_window(&mut self, window_id: u64, x: i32, y: i32) -> Result<(), Errno> {
+        self.post_own(
+            window_id,
+            PostedRequest::Place,
+            &WindowRequest::PlaceWindow { window_id, x, y },
+            Carried::Nothing,
+        )
+    }
+
+    /// Move this client's own window `window_id`, which it placed with
+    /// [`Self::place_window`], `dx` across and `dy` down in physical pixels,
+    /// kept reachable: what of that it did not go arrives as
+    /// [`WindowEvent::Moved`].
     ///
     /// # Errors
     ///

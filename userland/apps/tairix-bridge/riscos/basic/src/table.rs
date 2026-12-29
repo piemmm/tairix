@@ -10,6 +10,9 @@
 //! when done. An error any of them meets is BASIC's, ending the `CALL` as on
 //! RISC OS.
 
+use alloc::vec::Vec;
+
+use tairix_openbasic::tokenise::{tokenise, Start};
 use tairix_riscos_kernel::os::{Fail, Os, Regs};
 
 use crate::five::Five;
@@ -28,7 +31,7 @@ fn with_machine<T>(
     os: &mut Os<'_>,
     f: impl FnOnce(&mut Machine<'_, '_>) -> machine::Step<T>,
 ) -> Result<T, Fail> {
-    let mut m = match Machine::load(os) {
+    let mut m = match Machine::load(os, None) {
         Ok(m) => m,
         Err(trap) => return Err(crate::start::fatal(os, trap)),
     };
@@ -239,14 +242,72 @@ pub(crate) fn expr(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
     })
 }
 
-/// `MATCH`: the text at R1 tokenised to R2.
+/// The most text `MATCH` reads of a line.
+const MATCHED_MOST: usize = 2 * machine::NAME_MOST;
+
+/// `MATCH`: the text at R1, to its CR or LF, tokenised to R2 under R3's mode
+/// and R4's line-number token, nought where numbers are not line numbers,
+/// each left as the text leaves it; R5 the warnings. Like [`tokenaddr`] it is
+/// no running BASIC's, so code may call it while there is none, as editors
+/// that found it through one do.
 pub(crate) fn matcher(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    with_machine(os, |m| m.match_text(regs))
+    let (source, destination) = (regs.r[1], regs.r[2]);
+    let mut line = [0; MATCHED_MOST];
+    let mut length = 0;
+    for slot in &mut line {
+        *slot = os
+            .as_caller()
+            .read_byte(source.wrapping_add(machine::len32(length)))?;
+        if matches!(*slot, b'\r' | b'\n') {
+            break;
+        }
+        length += 1;
+    }
+    let start = Start::new(regs.r[3] & 1 == 0, regs.r[4] != 0);
+    let mut out = Vec::new();
+    let Ok(tokenised) = tokenise(
+        tairix_openbasic::Dialect::BasicV,
+        &line[..length],
+        start,
+        &mut out,
+    ) else {
+        return Err(os.no_memory());
+    };
+    os.as_caller().write_bytes(destination, &out)?;
+    let end = destination.wrapping_add(machine::len32(out.len()));
+    os.as_caller().write_byte(end, b'\r')?;
+    regs.r[1] = source.wrapping_add(machine::len32(length) + 1);
+    regs.r[2] = end.wrapping_add(1);
+    regs.r[3] = u32::from(!tokenised.next.is_statement());
+    regs.r[4] = if tokenised.next.takes_line_numbers() {
+        u32::from(tairix_openbasic::lineref::MARKER)
+    } else {
+        0
+    };
+    let warnings = tokenised.warnings;
+    regs.r[5] = u32::from(warnings.quote)
+        | u32::from(warnings.line_number) << 8
+        | u32::from(warnings.brackets) << 12;
+    Ok(())
 }
 
-/// `TOKENADDR`: the text a token stands for.
+/// `TOKENADDR`: R1 the text R0's token stands for in BASIC's token table, R0
+/// the table; R12 past the second byte of a two-byte token.
 pub(crate) fn tokenaddr(os: &mut Os<'_>, regs: &mut Regs) -> Result<(), Fail> {
-    with_machine(os, |m| m.token_address(regs))
+    let token = (regs.r[0] & 0xFF) as u8;
+    let second = if crate::token::table::is_prefix(token) {
+        let second = os.as_caller().read_byte(regs.r[12])?;
+        regs.r[12] = regs.r[12].wrapping_add(1);
+        Some(second)
+    } else {
+        None
+    };
+    let Some(table) = crate::module::token_table_address(os) else {
+        return Err(os.no_memory());
+    };
+    regs.r[0] = table;
+    regs.r[1] = table.wrapping_add(crate::token::table::offset_of(token, second));
+    Ok(())
 }
 
 /// The five-byte real at R9.
@@ -450,64 +511,6 @@ impl Machine<'_, '_> {
         regs.r[0] = lvalue.address;
         regs.r[9] = lvalue.place.call_type(self.dialect());
         regs.set_flag(tairix_riscos_arm::psr::Z, false);
-        Ok(())
-    }
-
-    /// `MATCH`: R1's text to its CR or LF tokenised to R2, under R3's mode
-    /// and R4's line-number switch; R5 the warnings.
-    fn match_text(&mut self, regs: &mut Regs) -> machine::Step {
-        use tairix_openbasic::tokenise::{tokenise, Start};
-        let source = regs.r[1];
-        let mut text = alloc::vec::Vec::new();
-        for i in 0..super::machine::NAME_MOST * 2 {
-            let b = self
-                .os
-                .as_caller()
-                .read_byte(source.wrapping_add(machine::len32(i)))?;
-            if b == b'\r' || b == b'\n' {
-                break;
-            }
-            text.try_reserve(1).map_err(|_| Error::NoRoom)?;
-            text.push(b);
-        }
-        let start = match (regs.r[3] & 1, regs.r[4] != 0) {
-            (0, false) => Start::Statement,
-            (0, true) => Start::Line,
-            (_, false) => Start::Expression,
-            (_, true) => Start::LineNumbers,
-        };
-        let mut out = alloc::vec::Vec::new();
-        let tokenised = tokenise(tairix_openbasic::Dialect::BasicV, &text, start, &mut out)
-            .map_err(|_| Error::NoRoom)?;
-        let destination = regs.r[2];
-        self.os.as_caller().write_bytes(destination, &out)?;
-        self.os
-            .write_byte(destination.wrapping_add(machine::len32(out.len())), b'\r')?;
-        regs.r[1] = source.wrapping_add(machine::len32(text.len()) + 1);
-        regs.r[2] = destination.wrapping_add(machine::len32(out.len()) + 1);
-        let warnings = tokenised.warnings;
-        regs.r[5] = u32::from(warnings.quote)
-            | u32::from(warnings.line_number) << 8
-            | u32::from(warnings.brackets) << 12;
-        Ok(())
-    }
-
-    /// `TOKENADDR`: R1 the text R0's token stands for in BASIC's token
-    /// table, R0 the table; R12 past the second byte of a two-byte token.
-    fn token_address(&mut self, regs: &mut Regs) -> machine::Step {
-        let token = (regs.r[0] & 0xFF) as u8;
-        let second = if crate::token::table::is_prefix(token) {
-            let b = self.os.as_caller().read_byte(regs.r[12])?;
-            regs.r[12] += 1;
-            Some(b)
-        } else {
-            None
-        };
-        let table =
-            crate::module::token_table_address(self.os, self.dialect()).ok_or(Error::Mistake)?;
-        let offset = crate::token::table::offset_of(token, second).ok_or(Error::Mistake)?;
-        regs.r[0] = table;
-        regs.r[1] = table + offset;
         Ok(())
     }
 }
