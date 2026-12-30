@@ -34,6 +34,7 @@ use crate::qpu::{
     AddOp, Alu, Branch, BranchCond, Cond, CondField, Dest, Flags, Instruction, Magic, MsfIgnore,
     MulOp, Mux, Pack, ReadB, Signals, Target, UniformTarget, Unpack, Update,
 };
+use crate::texture::ACCESS_BLOCK_BYTES;
 
 /// What the pipeline the program is admitted for allows it.
 #[derive(Copy, Clone, Debug)]
@@ -761,7 +762,20 @@ fn check_entries(program: &Program, setting: &Setting, layout: &Layout<'_>) -> R
             Uniform::Workgroups(_) | Uniform::WorkgroupBase(_) | Uniform::WorkgroupMemory => {
                 matches!(setting, Setting::Compute(_))
             }
-            Uniform::VertexBase | Uniform::InstanceBase | Uniform::Zeros | Uniform::Viewport(_) => {
+            Uniform::Within {
+                binding,
+                element,
+                byte,
+                bytes,
+            } => {
+                let block = ACCESS_BLOCK_BYTES;
+                descriptor(binding, element) && bytes <= block && byte % block + bytes <= block
+            }
+            Uniform::VertexBase
+            | Uniform::InstanceBase
+            | Uniform::Zeros
+            | Uniform::BoundOnBlocks
+            | Uniform::Viewport(_) => {
                 matches!(setting, Setting::Vertex(_))
             }
             Uniform::Attribute(attribute) | Uniform::AttributeLast(attribute) => {

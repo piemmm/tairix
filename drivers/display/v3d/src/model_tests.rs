@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use super::{run, Fault, Lanes, Memory, Reach, Supply, N, UNGIVEN};
 use crate::admit::tests::{end, magic, mov, nop, op, program, rf, sig, Operand};
-use crate::program::{ComputeForm, Form, Uniform};
+use crate::program::{ComputeForm, Form, Threads, Uniform};
 use crate::qpu::{
     AddOp, Alu, Cond, CondField, Dest, Flags, Input, Instruction, Magic, MulOp, Mux, Pack, Push,
     ReadB, Rotation, Signals, Slot, Unpack,
@@ -146,6 +146,47 @@ fn an_access_of_two_bytes_moves_a_word_s_low_half() {
     assert_eq!(left(AT), Ok(0x8001_beef));
     assert_eq!(left(AT + 2), Ok(0xbeef_7fff));
     assert_eq!(left(AT + 1), Err(Fault::Memory(3)));
+}
+
+/// An access of several words stays in the block of sixteen bytes it starts in,
+/// coming round to its start past its end, loading and storing alike.
+#[test]
+fn an_access_of_several_words_comes_round_in_its_block() {
+    // `count` words from `from` stored at `to`.
+    let moved = |ty: AccessType, count: u8, (from, to): (u32, u32)| {
+        let config =
+            ACCESS_PAST | ACCESS_OP.put(15) | ACCESS_PER_LANE.mask() | ACCESS_TYPE.put(ty.code());
+        let held = 10..10 + count;
+        let mut code = vec![given(7), mov(magic(Magic::Tmuau), 7, Cond::Always)];
+        code.extend(
+            held.clone()
+                .map(|r| sig(Signals::LDTMU, Some(Dest::Reg(rf(r))))),
+        );
+        code.push(given(8));
+        code.extend(held.map(|r| mov(magic(Magic::Tmud), r, Cond::Always)));
+        code.push(mov(magic(Magic::Tmuau), 8, Cond::Always));
+        code.extend(end());
+        let mut program = program(
+            &code,
+            [from, config, to, config].map(Uniform::Constant).to_vec(),
+        );
+        program.threads = Threads::Two;
+        let supply = Supply {
+            workgroups: [1, 1, 1],
+            ..Supply::default()
+        };
+        let mut memory = Memory {
+            words: vec![0, 0, 0, 0, 10, 11, 12, 13, 0, 0, 0, 0],
+        };
+        run(&program, &mut memory, &supply).expect("ran");
+        memory.words[8..].to_vec()
+    };
+    let (three, four) = (AccessType::Three, AccessType::Four);
+    assert_eq!(moved(three, 3, (16, 32)), [10, 11, 12, 0]);
+    assert_eq!(moved(three, 3, (24, 32)), [12, 13, 10, 0], "loaded");
+    assert_eq!(moved(three, 3, (16, 40)), [12, 0, 10, 11], "stored");
+    assert_eq!(moved(four, 4, (16, 32)), [10, 11, 12, 13]);
+    assert_eq!(moved(four, 4, (28, 36)), [12, 13, 10, 11]);
 }
 
 /// Memory ends where its words do, and its addresses do.

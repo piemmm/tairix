@@ -2485,7 +2485,8 @@ lives in the firmware's memory.
   reads one HVS output and drives one encoder, and a mode set interleaves its
   steps with the HVS channel's, so the aarch64 port describes each HDMI-feeding
   pixel valve as a named window of the HVS node (`valve2`, `valve4`, beside the
-  HVS's own `hvs`), read from the valve's own node, which stays disabled, rather
+  HVS's own `hvs`) and an interrupt of it, read from the valve's own node, which
+  stays disabled, rather
   than as a node of its own; links the HVS node to each encoder it feeds
   (`hdmi0`, `hdmi1`), which carries the matching duty; gives it its bus's DMA
   windows; and marks it `ConsoleHost` in place of a boot display node, so the

@@ -97,12 +97,12 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.9 | 16-bit arithmetic and storage on the QPU: modules declaring `Int16`, `Float16` and the 16-bit storage capabilities compiled, the halves' rounding through the ALUs' packs, and a half a word or the tile holds read by the operation wanting it, not unpacked first by one of its own | done |
 | GP9.10 | Subgroup operations on the QPU: the non-uniform group's elect, votes, broadcasts, ballots and folds over a batch's sixteen lanes, folds in lane order | done |
 | GP9.11 | Jobs side by side: frames written and binned while those before them render, within a submission and into its context's next, wherever nothing their vertices read is still being written; a context's pass memory in blocks each frame has its own of, which writing ahead only ever takes where it can be spared, each queue answered by its own interrupt as a frame is written, and the GPU model finding a wrong overlap whatever order it runs in | done |
-| GP9.13 | Vectors in one access: the words of a load or store that lie together in one 16-byte block, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within | planned |
+| GP9.13 | Vectors in one access: the words of a load or store that lie together in one 16-byte block, and the halves of a word, moved by one TMU access of up to four words rather than one each, a lane whose vector runs past its buffer's end still reading and writing what lies within | done |
 | GP9.14 | The clocks a working GPU needs: the core clock, which the display's driver keeps at what the screen takes, held at its most with the GPU's own while the GPU has work and let go as it rests | done |
 | GP9.15 | Whole pictures copied out by the tile buffer: a frame of no draws, each tile loaded from the image in its tiling and stored to the buffer in rows, lying beside what comes after it; the dispatch that moves a texel a lane keeps every other region and format | done |
-| GP9.16 | Whole pictures copied in by the texture formatting unit, a queue of its own | planned |
-| GP9.17 | A presented picture written where the desktop reads it: a window's own frames mapped by the kernel into its client's GPU context, so the frame's copy out lands in them and no CPU reads the GPU's memory | in progress |
-| GP9.18 | A promoted window's frame scanned as it lies: frames the display's driver allocated lent to the window's client while it covers the screen, written by the GPU and read by the display engine with no CPU between | blocked: the user's ruling that a client may draw into frames the display's driver allocated, which `plans/FIX-DISPLAY-ACCELERATION.md` decision 1 keeps to its own |
+| GP9.16 | Whole pictures copied in, copied across and cleared by the tile buffer, as GP9.15 copies them out: frames of no draws; the dispatch that moves a texel a lane keeps every other region and format | done |
+| GP9.17 | A presented picture written where the desktop reads it: a window's own frames mapped by the kernel into its client's GPU context, so the frame's copy out lands in them and no CPU reads the GPU's memory | done |
+| GP9.18 | A promoted window's frame scanned as it lies: frames the display's driver allocated lent to the window's client while it covers the screen, written by the GPU and read by the display engine with no CPU between | planned |
 | GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
@@ -114,7 +114,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GD10 | Black as no layer: a solid black window over the screen is the engine's own background, nothing written, baked or held | done |
 | GD6 | The desktop's frost, dithered blend, copy, fill and encode as pinned compute passes (`lib/shaders`), `lib/raster`'s arithmetic to the bit | done |
 | GD7 | Copy engines as `lib/gpu`'s transfer queue: each family's transfers held to Vulkan's rules for it, a copy engine's granularity, Venus stating the host's copy engine, `gpucheck` holding every family that transfers | done |
-| GD11 | The desktop's compositing engine on a device: GD6's passes drawing its frost and flattened layers where the session is given hardware, `lib/raster` everywhere else | blocked: GP9.17's run on the Pi |
+| GD11 | The desktop's compositing engine on a device: GD6's passes drawing its frost and flattened layers where the session is given hardware, `lib/raster` everywhere else | planned |
 
 Items are built in ledger order. An item is complete — tests, docs, and a green
 whole-project gate — before the next begins. Several items additionally wait on
@@ -2584,28 +2584,38 @@ spill beside each other. A thread's index is its own whichever queue started it,
 and binning and rendering share the VPM in halves, as the GPL-2.0+ `v3d` driver
 and Mesa's `v3dv` (MIT) have it.
 
-**GP9.13 — vectors in one access.** The TMU moves up to four words of a lane in
-one general access, and the compiler issues one for each scalar, checked alone
-(GP9.3 decision 4): a matrix read of a uniform buffer is sixteen accesses where
-four would do, and four halves are four where two would. Its settled decisions:
+**GP9.13 — vectors in one access.** One general access of the TMU moves up to four
+words of a lane, and wraps at the end of the 16-byte block it starts in (Mesa's
+vectorizer states it). A matrix read of a uniform buffer is four accesses, where
+one for each scalar would be sixteen. Its settled decisions (`compile::runs`,
+`compile::memory`):
 
-1. **One check answers for a vector.** The scalars of a load or store that lie
-   together are one access where every lane's lie whole within its buffer. Where
-   a lane's run past its end, which a branch tells, they are taken one by one,
-   so each still reads or writes what lies within, as the software device does.
-2. **A run ends within one 16-byte block.** A vector access wraps at a 16-byte
-   boundary (Mesa's vectorizer states it), so words are joined only where the
-   compiler knows, from their pointer's steps, that they lie in one block. On a
-   Pi 4 words joined without that rule drew the game's vertices elsewhere. The
-   GPU model wraps as the hardware does.
-3. **Two halves are a word** where the compiler knows their offset a multiple of
-   four, from its pointer's steps.
+1. **A run ends within one block.** Words are joined only where the compiler
+   knows, from their pointer's steps, that one block holds them for every lane: a
+   step of some stride leaves known what the stride and a block have in common.
+   On a Pi 4 words joined without that rule drew the game's vertices elsewhere.
+   The GPU model wraps as the hardware does.
+2. **A load is held to its buffer by its first word.** A storage buffer may end at
+   any word, so each word a run brings past its first is cleared in the lanes
+   whose buffer ends before it. A uniform buffer's size is a multiple of a block,
+   so its runs are held whole or not at all.
+3. **A store writes its run whole or nothing.** Where its buffer ends partway
+   into a block, the words of a run that end cuts are then stored one by one, in
+   code every lane branches past for a buffer that ends where a block does.
+4. **A place the compiler knows is checked by whoever writes the stream**, which
+   gives the zeros' address where the buffer does not hold the bytes
+   (`Uniform::Within`). No instruction checks it.
+5. **A vertex's words are joined as its pipeline's strides and offsets lie**, which
+   is where they do for a buffer bound at a block's start. The program holds
+   both ways of fetching them, and each draw says which its buffers allow
+   (`Uniform::BoundOnBlocks`).
+6. **Two halves are a word** where the compiler knows their offset a multiple of
+   four.
 
 On a Pi 4 matrix products over a uniform buffer take 37 % less time so, a kernel
 of 16-bit vectors 23 %, and frames of small triangles, whose vertices read their
-attributes so, 10 to 13 %. `gpucheck` gains work that joins words at every place
-in a block, and vertex and fragment stages that spill, which none of its
-programs do.
+attributes so, 10 to 13 %. `gpucheck`'s corpus moves runs of words from every place
+in a block, and has a vertex and a fragment stage that spill.
 
 **GP9.14 — the clocks a working GPU needs.** The V3D runs at 500 MHz while it
 works, which its own cycle counter shows on a Pi 4. Its way to memory runs at
@@ -2629,7 +2639,7 @@ work (`plans/CPUFREQ.md`).
 **GP9.15 — whole pictures copied out by the tile buffer.** A copy between an
 image and a buffer was a dispatch moving a texel a lane (GP9.7.5): 23 ms for a
 1280×720 picture on a Pi 4, nearly a third of the game's own drawing, and a
-presented frame ends with one. Its settled decisions (`copies`):
+presented frame ends with one. Its settled decisions (`pictures`):
 
 1. **A frame of no draws a layer.** Each tile is loaded from the image in its
    tiling and stored to the buffer in rows, its texels as the unsigned integers
@@ -2648,12 +2658,32 @@ presented frame ends with one. Its settled decisions (`copies`):
 back copied out so, a region at a tile's corner among them. The copy alone is
 timed by GP9.17's run, whose frames wait on little else.
 
-**GP9.16 — whole pictures copied in by the texture formatting unit.** The unit
-is a queue of its own, which reads rows and writes an optimal image's tiling;
-the 4.2 writes no rows, so it takes no picture out. A dispatch keeps what it
-cannot move and answers for every region and format as it does now; the two
-leave the same bytes, held to each other on the GPU model, which gains the unit.
-Mesa's `v3dv` (MIT) tries its copies in that order.
+**GP9.16 — whole pictures copied in, across and cleared by the tile buffer.** A
+picture is copied out in 3.0 ms on a Pi 4 (1920×1080, GP9.15), stored alone in 1.7;
+the dispatches that move a texel a lane took 47 ms to copy one in, 54 across and 44
+to clear, since the TMU writes general words so slowly. So each of them is a frame
+for each layer too. Its settled decisions (`pictures`):
+
+1. **In**: each tile is loaded from the buffer's rows, as a buffer's own copies
+   already are, and stored to the image in its tiling. **Across**: loaded from one
+   image's tiling and stored to the other's, where the region has one origin in
+   both, since a tiled image is moved no part of a tile. **Cleared**: nothing
+   loaded, every tile cleared to the texel and stored.
+2. **GP9.15's rule decides which**: whole tiles, a format that is all its texel
+   holds, an image of two dimensions; and as a tile is stored whole, what lands in
+   an image ends at a supertile's edge or its level's. The dispatch keeps the rest,
+   and the two leave the same bytes, held to each other on the GPU model.
+3. **What is drawn beside one is judged as beside a copy out**
+   (`Commands::shades_beside`): vertices read from anywhere the image lies wait for
+   it, and fragments, rendered after it, do not. So the pass that samples a texture
+   is binned while that is copied in.
+4. **The texture formatting unit is not used.** It moves only whole levels, and the
+   tile buffer already moves a picture at 5.5 GB/s, about what a Pi 4's memory
+   gives; it would be a second engine to bring up, wait on and reset for nothing
+   gained.
+
+Its run on a Pi 4 is still to come: `gpucheck` for the pictures, `gpucheck --time`
+for what each takes.
 
 **GP9.17 — a presented picture written where the desktop reads it.** A frame
 copied into the context's own memory has then to be read into the window's by
@@ -2684,14 +2714,16 @@ Its settled decisions:
    of its own. Whole cache lines are settled, so no process writes a window's
    frames while the device does.
 
-**The Pi run shows** `gpucheck` agreeing, pictures written into its own memory
-among its work, and `gpucheck --present` showing 1080p frames in less than the
-48 ms above, its record saying they were written in place.
+**On a Pi 4** `gpucheck` agrees, pictures written into its own memory among its work,
+and `gpucheck --present` shows 1080p frames written in place in 30 ms each, against
+48 for frames the driver's CPU copied. The copy itself is 3 ms of that; what the
+rest waits on is GP9.18's.
 
 **GP9.18 — a promoted window's frame scanned as it lies.** What is left between
 the GPU's copy and the screen is the session's: a promoted window laid into the
-buffer the display scans, some 6 ms of a Pi 4 core a 1080p frame at the rate it
-writes such memory. The HVS cannot scan the window's own frame instead: it has
+buffer the display scans, 16 ms of every core of a Pi 4 for a 1080p frame, beside
+which the GPU's next copy takes 15 where it takes 3 alone. So a frame misses one
+refresh in two. The HVS cannot scan the window's own frame instead: it has
 no translation unit, so it reads contiguous memory below 1 GiB alone, and
 nothing would take back what it was pointed at. So the client is lent what it
 can scan:

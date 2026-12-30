@@ -129,6 +129,7 @@ fn drawing(rng: &mut Prng, stage: Stage, k: usize) -> Setting {
             stride: 12,
             instanced,
             aligned: k.is_multiple_of(2),
+            phase: [0, 4, 8, 12][k / 2 % 4],
         };
         let shaded = (0..6).map(|word| (u32::from(word) / 4, word % 4)).collect();
         return Setting::Vertex(VertexSetting {
@@ -199,7 +200,7 @@ fn below(rng: &mut Prng, n: usize) -> usize {
 /// A uniform entry of any kind.
 fn uniform(rng: &mut Prng) -> Uniform {
     let small = |rng: &mut Prng| u32::try_from(rng.below(4)).expect("small");
-    match rng.below(19) {
+    match rng.below(21) {
         0 => Uniform::Constant(rng.next_u32()),
         1 => Uniform::Push(small(rng) * 4),
         2 => Uniform::PushAddress,
@@ -231,6 +232,13 @@ fn uniform(rng: &mut Prng) -> Uniform {
             channel: *rng.pick(&[0, 1, 2, 3, 4]),
             normalised: rng.below(2) == 0,
         },
+        18 => Uniform::Within {
+            binding: small(rng),
+            element: small(rng),
+            byte: *rng.pick(&[0, 4, 8, 14, 1024 - 8, u32::MAX - 3]),
+            bytes: *rng.pick(&[2, 4, 8, 12, 16, 20]),
+        },
+        19 => Uniform::BoundOnBlocks,
         _ => Uniform::Discard,
     }
 }
@@ -704,7 +712,11 @@ fn check(program: &Program, setting: &Setting, other: u32) -> Result<(), admit::
         push_bytes: 256,
     };
     admit(program, setting, &layout)?;
-    let supply = supply(program);
+    // A draw's vertex buffers lie either way.
+    let supply = Supply {
+        on_blocks: other.is_multiple_of(2),
+        ..supply(program)
+    };
     let left = |lane, pixel| run_as(program, setting, &supply, Others { lane, pixel });
     let (shown, memory) = left(0, 0.0);
     if let Err(fault) = &shown {

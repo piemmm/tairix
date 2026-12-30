@@ -46,8 +46,8 @@ rendered to, held to Mesa's own tables.
 The driver binds the V3D's node and serves the GPU through `lib/gpu`: each
 context a DMA context of its own, the kernel's, its memory carved into it;
 buffer copies, fills and updates run as frames through the tile buffer, and so
-does a picture copied out to a buffer where tiles hold it whole (`copies`); other
-copies of images and their clears as texel moves — `lib/shaders`' pinned `texels`
+do a picture's copies and clears where tiles hold it whole (`pictures`); other
+copies of images and their clears run as texel moves — `lib/shaders`' pinned `texels`
 programs, compiled as the driver opens and carved into each context (`moves`,
 `own`), each region planned by `texels` — compute dispatches, direct and
 indirect, as jobs of

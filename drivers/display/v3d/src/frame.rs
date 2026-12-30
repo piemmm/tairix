@@ -169,17 +169,17 @@ impl Tiling {
         }
     }
 
-    /// Whether `area` is every pixel of the supertiles it meets.
+    /// Whether `area` is every pixel of the supertiles it meets but those past the
+    /// edge of `within`, the extent of what they are stored to.
     #[must_use]
-    pub const fn holds_whole(&self, area: Rect) -> bool {
+    pub const fn holds_whole(&self, area: Rect, within: (u32, u32)) -> bool {
         const fn along(at: u32, size: u32, all: u32, supertile: u32) -> bool {
             let end = at.saturating_add(size);
             at.is_multiple_of(supertile) && (end.is_multiple_of(supertile) || end >= all)
         }
         let across = self.supertile_width * self.tile_width;
         let down = self.supertile_height * self.tile_height;
-        along(area.x, area.width, self.width, across)
-            && along(area.y, area.height, self.height, down)
+        along(area.x, area.width, within.0, across) && along(area.y, area.height, within.1, down)
     }
 
     /// Each supertile, column by row, that `area` of the frame meets, in the

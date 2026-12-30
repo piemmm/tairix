@@ -12,7 +12,7 @@ use tairix_spirv::{assemble, Admitted};
 
 use super::tests::{rig, rig_with, submit, Rig, DEADLINE};
 use super::{Phase, Record};
-use crate::compile::tests::{admitted, neighboured, neighbours, numbered, numbering};
+use crate::compile::tests::{admitted, neighboured, neighbours, numbered, numbering, wgsl};
 use crate::csd::MAX_WORKGROUP_COUNT;
 use crate::gpu_model::Knobs;
 use crate::{hang, regs};
@@ -108,6 +108,45 @@ fn every_pinned_pass_runs_on_the_gpu_as_the_software_device_runs_it() {
         "a worker for each pipeline, and one for the moves"
     );
     assert!(counts.dispatches >= made);
+}
+
+/// What a program reads of its buffers at places known as it is compiled is what
+/// each binds, and nought past it.
+#[test]
+fn a_buffer_shorter_than_a_program_reads_of_it_reads_nought_past_its_end() {
+    let source = "
+struct Rows { a: mat4x4<f32>, b: array<vec4<f32>, 4> }
+@group(0) @binding(0) var<storage, read_write> to: array<vec4<f32>>;
+@group(0) @binding(1) var<uniform> rows: Rows;
+@group(0) @binding(2) var<storage, read> pairs: array<vec2<f32>>;
+@compute @workgroup_size(1) fn main() {
+    to[0] = rows.a[0];
+    to[1] = rows.a[3];
+    to[2] = rows.b[1];
+    to[3] = rows.b[3];
+    to[4] = vec4(pairs[0], pairs[2]);
+}";
+    let software = SoftwareGpu::new(crate::program::LANES).expect("a software device");
+    let mut rig = rig();
+    let context = rig.context();
+    let singles = |count: u8| -> Vec<u32> { (1..=count).map(|k| f32::from(k).to_bits()).collect() };
+    for (rows, pairs) in [(32, 6), (28, 5), (24, 4), (12, 2), (4, 1)] {
+        let buffers = [vec![7; 20], singles(rows), singles(pairs)];
+        let buffers: Vec<&[u32]> = buffers.iter().map(Vec::as_slice).collect();
+        let groups = [1, 1, 1];
+        let expected = software.run(wgsl(source), &[], &buffers, groups);
+        let dispatched = dispatch(&context, wgsl(source), &[], &buffers, (groups, DEADLINE));
+        let dispatched = dispatched.expect("dispatched");
+        rig.settle();
+        dispatched.fence().wait(Duration64::ZERO).expect("ran");
+        assert_eq!(dispatched.words(), expected, "{rows} and {pairs} words");
+    }
+    assert_eq!(rig.model.breaches(), []);
+    // No uniform buffer ends partway into a block.
+    let (to, rows) = (vec![7; 20], singles(5));
+    let buffers: [&[u32]; 3] = [&to, &rows, &rows];
+    let refused = dispatch(&context, wgsl(source), &[], &buffers, ([1; 3], DEADLINE));
+    assert_eq!(refused.err(), Some(Error::Misaligned));
 }
 
 /// A dispatch past one job's batches runs as slabs, a job each — the whole

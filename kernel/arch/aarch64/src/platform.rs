@@ -43,7 +43,9 @@ use tairix_abi::{
     DmaCoherence, HwDeviceClass, HwNode, HwProperty, HwResource, HwResourceKind, IrqGate,
     HW_NODE_MAX_RESOURCES,
 };
-use tairix_arch_api::fdtwalk::{emitted, physical_master_window, push_dma_windows, FdtPlatform};
+use tairix_arch_api::fdtwalk::{
+    emitted, physical_master_window, push_dma_windows, FdtPlatform, InterruptParents,
+};
 use tairix_fdt::pci::{bridge_windows, PciSpace, PciWindow};
 use tairix_fdt::{
     bus_dma_ranges, dma_reach, read_cells, scan_translated, translated_reg, BusLevel, Node,
@@ -118,19 +120,41 @@ pub struct Aarch64Fdt {
 struct OutputWiring {
     /// The pixel valve's translated register window.
     window: (u64, u64),
+    /// Its interrupt's line, where the GIC raises it.
+    interrupt: Option<u32>,
     /// The id the walk gives the encoder's node.
     encoder: u32,
 }
 
+/// The cells of a GIC specifier: its type, number and flags.
+const GIC_CELLS: usize = 3;
+
+/// The global line a GIC `specifier` names, where this port routes it.
+fn gic_line(specifier: &[u8]) -> Option<u32> {
+    let kind = u32::try_from(read_cells(specifier, 0, 1)?).ok()?;
+    let number = u32::try_from(read_cells(specifier, 4, 1)?).ok()?;
+    gic_intid_from_cells(kind, number)
+}
+
+/// The global line of interrupt `at` of those `node` states in the GIC's binding.
+fn stated_gic_line(node: &Node<'_>, at: usize) -> Option<u32> {
+    let interrupts = node.property("interrupts")?;
+    let (specifiers, _) = interrupts.value().as_chunks::<{ 4 * GIC_CELLS }>();
+    gic_line(specifiers.get(at)?)
+}
+
 /// Each display engine output whose pixel valve the tree describes — a valve
 /// is never a node of its own, so its own status does not matter — and whose
-/// encoder the walk emits.
-fn engine_outputs(fdt: &Fdt<'_>) -> [Option<OutputWiring>; ENGINE_OUTPUTS.len()] {
-    let mut windows = [None; ENGINE_OUTPUTS.len()];
+/// encoder the walk emits; `gic` is the phandle of the GIC, where it has one.
+fn engine_outputs(fdt: &Fdt<'_>, gic: Option<u32>) -> [Option<OutputWiring>; ENGINE_OUTPUTS.len()] {
+    let mut valves = [None; ENGINE_OUTPUTS.len()];
+    let mut parents = InterruptParents::of(fdt);
     scan_translated(fdt, |node, levels, depth| {
-        for (window, output) in windows.iter_mut().zip(&ENGINE_OUTPUTS) {
-            if window.is_none() && node.is_compatible(output.valve) {
-                *window = translated_reg(node, depth, levels, 0);
+        let parent = parents.reach(node, depth);
+        for (valve, output) in valves.iter_mut().zip(&ENGINE_OUTPUTS) {
+            if valve.is_none() && node.is_compatible(output.valve) {
+                let interrupt = stated_gic_line(node, 0).filter(|_| parent == gic);
+                *valve = translated_reg(node, depth, levels, 0).map(|window| (window, interrupt));
             }
         }
         None::<()>
@@ -144,10 +168,14 @@ fn engine_outputs(fdt: &Fdt<'_>) -> [Option<OutputWiring>; ENGINE_OUTPUTS.len()]
         }
     }
     let mut outputs = [None; ENGINE_OUTPUTS.len()];
-    for ((output, window), encoder) in outputs.iter_mut().zip(windows).zip(encoders) {
-        *output = window
+    for ((output, valve), encoder) in outputs.iter_mut().zip(valves).zip(encoders) {
+        *output = valve
             .zip(encoder)
-            .map(|(window, encoder)| OutputWiring { window, encoder });
+            .map(|((window, interrupt), encoder)| OutputWiring {
+                window,
+                interrupt,
+                encoder,
+            });
     }
     outputs
 }
@@ -217,8 +245,8 @@ pub fn display_engine(fdt: &Fdt<'_>) -> Option<u32> {
 
 impl Aarch64Fdt {
     /// The engine's outputs as its node carries them — each pixel valve's
-    /// window and a link to the encoder it feeds — and the windows its
-    /// scan-out reads memory through.
+    /// window and interrupt and a link to the encoder it feeds — and the windows
+    /// its scan-out reads memory through.
     fn describe_engine(
         &self,
         depth: usize,
@@ -229,6 +257,7 @@ impl Aarch64Fdt {
         for ((output, wiring), index) in ENGINE_OUTPUTS.iter().zip(self.outputs).zip(0u8..) {
             let Some(OutputWiring {
                 window: (base, len),
+                interrupt,
                 encoder,
             }) = wiring
             else {
@@ -241,12 +270,14 @@ impl Aarch64Fdt {
             ) else {
                 continue;
             };
+            let interrupt = interrupt.map(|line| HwResource::irq_at(line.into(), output.interrupt));
             // A node with no room left simply describes fewer outputs; the
             // capacity bound is the ABI's.
-            if hw.push_resource(window).is_err()
-                || hw.push_resource(HwResource::request(&link)).is_err()
-            {
-                return;
+            let described = [Some(window), Some(HwResource::request(&link)), interrupt];
+            for resource in described.into_iter().flatten() {
+                if hw.push_resource(resource).is_err() {
+                    return;
+                }
             }
         }
         push_dma_windows(depth, levels, coherence, hw);
@@ -257,17 +288,18 @@ impl FdtPlatform for Aarch64Fdt {
     /// The three-cell `<type, number, flags>` GIC binding both supported
     /// boards describe interrupts with.
     fn interrupt_cells(&self) -> usize {
-        3
+        GIC_CELLS
     }
 
     /// The GIC mapping is a pure function of the specifier's own cells; only
     /// the GIC's identity is read, to know which nodes it serves.
     fn from_tree(fdt: &Fdt<'_>) -> Self {
+        let gic = crate::gic::find_gic(fdt).and_then(|gic| gic.phandle);
         Self {
-            gic: crate::gic::find_gic(fdt).and_then(|gic| gic.phandle),
+            gic,
             raspberry_pi: is_raspberry_pi(fdt),
             avs_sensor: avs_sensor(fdt),
-            outputs: engine_outputs(fdt),
+            outputs: engine_outputs(fdt, gic),
         }
     }
 
@@ -327,9 +359,7 @@ impl FdtPlatform for Aarch64Fdt {
     /// (a GICv3-only extended-SPI binding) maps to nothing rather than a
     /// guessed line.
     fn interrupt_line(&self, specifier: &[u8]) -> Option<u32> {
-        let kind = u32::try_from(read_cells(specifier, 0, 1)?).ok()?;
-        let number = u32::try_from(read_cells(specifier, 4, 1)?).ok()?;
-        gic_intid_from_cells(kind, number)
+        gic_line(specifier)
     }
 
     /// The GIC binding's flags cell: a rising or falling edge in its low two
@@ -529,11 +559,7 @@ pub struct PcieDiscovery {
 /// specifier, or a GIC line this port routes.
 #[must_use]
 pub fn pcie_msi_intid(fdt: &Fdt<'_>) -> Option<u32> {
-    let node = fdt.find_compatible(PCIE_COMPATIBLE)?;
-    let interrupts = node.property("interrupts")?;
-    let kind = interrupts.read_be_u32(12).ok()?;
-    let number = interrupts.read_be_u32(16).ok()?;
-    gic_intid_from_cells(kind, number)
+    stated_gic_line(&fdt.find_compatible(PCIE_COMPATIBLE)?, 1)
 }
 
 /// Discover the BCM2711 PCIe root complex's three address windows from the
@@ -2140,15 +2166,17 @@ mod tests {
         b.prop_str("compatible", "brcm,bcm2711-hvs");
         b.prop("reg", &be_cells(&[0x7e40_0000, 0x8000]));
         b.prop_str("reg-names", "hvs");
+        b.prop("interrupts", &be_cells(&[0, 0x61, 4]));
         b.prop_str("status", engine);
         b.end_node();
-        for (address, valve) in [
-            (0x7e20_a000u32, "brcm,bcm2711-pixelvalve2"),
-            (0x7e21_6000, "brcm,bcm2711-pixelvalve4"),
+        for (address, line, valve) in [
+            (0x7e20_a000u32, 0x65, "brcm,bcm2711-pixelvalve2"),
+            (0x7e21_6000, 0x6e, "brcm,bcm2711-pixelvalve4"),
         ] {
             b.begin_node(&std::format!("pixelvalve@{address:x}"));
             b.prop_str("compatible", valve);
             b.prop("reg", &be_cells(&[address, 0x100]));
+            b.prop("interrupts", &be_cells(&[0, line, 4]));
             b.prop_str("status", "disabled");
             b.end_node();
         }
@@ -2184,7 +2212,21 @@ mod tests {
         let blob = display_engine_tree("okay");
         let nodes = discover_all(&blob);
         let engine = by_key(&nodes, b"brcm,bcm2711-hvs");
-        for (output, base) in ENGINE_OUTPUTS.iter().zip([0xfe20_a000u64, 0xfe21_6000]) {
+        let interrupt = |position| {
+            let mut resources = engine.resources().iter();
+            let at = resources.find(|r| r.interrupt_position() == Some(position));
+            at.map(|irq| (irq.base(), irq.is_edge_triggered()))
+        };
+        assert_eq!(interrupt(0), Some((32 + 0x61, false)), "its own");
+        for (output, (base, valve)) in ENGINE_OUTPUTS
+            .iter()
+            .zip([(0xfe20_a000u64, 0x65), (0xfe21_6000, 0x6e)])
+        {
+            assert_eq!(
+                interrupt(output.interrupt),
+                Some((32 + valve, false)),
+                "and each valve's, as the GIC numbers it"
+            );
             let window = engine
                 .resources()
                 .iter()
@@ -2233,6 +2275,45 @@ mod tests {
             Some(engine.id()),
             "the boot console moves to the engine"
         );
+    }
+
+    /// A valve whose interrupt goes to another controller than the GIC has a window
+    /// and no line: its number there is none of the GIC's.
+    #[test]
+    fn a_valve_s_interrupt_another_controller_takes_is_no_line_of_the_engine_s() {
+        use super::engine_outputs;
+        use tairix_vcmailbox::ENGINE_OUTPUTS;
+        let mut b = FdtWriter::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.prop_u32("interrupt-parent", 1);
+        b.begin_node("gic");
+        b.prop_str("compatible", "arm,gic-400");
+        b.prop("interrupt-controller", &[]);
+        b.prop_u32("#interrupt-cells", 3);
+        b.prop("reg", &be_cells(&[0x1000, 0x1000, 0x2000, 0x2000]));
+        b.prop_u32("phandle", 1);
+        b.end_node();
+        for (parent, output) in [(None, &ENGINE_OUTPUTS[0]), (Some(7), &ENGINE_OUTPUTS[1])] {
+            b.begin_node(core::str::from_utf8(output.window).expect("a name"));
+            b.prop("compatible", &[output.valve, b"\0"].concat());
+            b.prop("reg", &be_cells(&[0x1_0000, 0x100]));
+            b.prop("interrupts", &be_cells(&[0, 9, 4]));
+            if let Some(parent) = parent {
+                b.prop_u32("interrupt-parent", parent);
+            }
+            b.end_node();
+            b.begin_node(core::str::from_utf8(output.link).expect("a name"));
+            b.prop("compatible", &[output.encoder, b"\0"].concat());
+            b.end_node();
+        }
+        b.end_node();
+        let blob = b.build();
+        let fdt = Fdt::new(&blob).expect("valid fdt");
+        let lines =
+            engine_outputs(&fdt, Some(1)).map(|output| output.expect("described").interrupt);
+        assert_eq!(lines, [Some(32 + 9), None]);
     }
 
     #[test]

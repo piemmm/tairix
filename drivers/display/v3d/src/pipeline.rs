@@ -30,7 +30,7 @@ use crate::program::{
     THREAD_SLOTS,
 };
 use crate::service::{self, CompileFailure, Request};
-use crate::texture::{sampler_word, texture_word, StateWords, STATE_WORDS};
+use crate::texture::{sampler_word, texture_word, StateWords, ACCESS_BLOCK_BYTES, STATE_WORDS};
 use crate::transfer::{arena_address, DISCARD_OFFSET};
 
 /// A compute pipeline: its program, uniform stream and push constants' copy
@@ -285,14 +285,21 @@ impl Laid {
         let narrow = |offset: u64| usize::try_from(offset).map_err(|_| Loss::Fault);
         let copy = self.parts.push.map(narrow).transpose()?;
         let first = narrow(self.parts.records)?;
-        let records = u32::try_from(self.parts.records)
-            .ok()
-            .and_then(|offset| code.address().checked_add(offset))
-            .ok_or(Loss::Fault)?;
+        let at = |offset: u64| {
+            let offset = u32::try_from(offset).ok();
+            offset
+                .and_then(|offset| code.address().checked_add(offset))
+                .ok_or(Loss::Fault)
+        };
+        let records = at(self.parts.records)?;
+        let zeros = at(self.parts.zeros)?;
         let patched = self.patches.iter().map(|&(at, uniform)| {
             let word = match uniform {
                 Uniform::Workgroups(axis) => counts.get(axis as usize).copied(),
-                uniform => given(uniform, descriptors, push, (&self.records, records)),
+                uniform => {
+                    let beside = ((&*self.records, records), zeros);
+                    given(uniform, descriptors, push, beside)
+                }
             };
             unresolved |= word.is_none();
             (at, word.unwrap_or(0))
@@ -408,13 +415,14 @@ fn record_state<P: Platform>(
 }
 
 /// The word a run's `push` constants or `descriptors` give `uniform`, the
-/// state records its program names lying in turn from device address `at`:
-/// `None` for one neither gives, or that they lack.
+/// state records its program names lying in turn from device address `at` and
+/// sixteen bytes of zeros at `zeros`: `None` for one neither gives, or that they
+/// lack.
 pub(crate) fn given(
     uniform: Uniform,
     descriptors: &impl Descriptors,
     push: &[u32],
-    (records, at): (&[Record], u32),
+    ((records, at), zeros): ((&[Record], u32), u32),
 ) -> Option<u32> {
     match uniform {
         Uniform::Push(byte) => push.get(byte as usize / 4).copied(),
@@ -424,6 +432,18 @@ pub(crate) fn given(
         Uniform::Range { binding, element } => {
             descriptors.memory(binding, element).map(|(_, range)| range)
         }
+        Uniform::Within {
+            binding,
+            element,
+            byte,
+            bytes,
+        } => descriptors
+            .memory(binding, element)
+            .map(|(address, range)| {
+                let end = byte.checked_add(bytes);
+                let within = end.filter(|&end| end <= range);
+                within.map_or(zeros, |_| address.wrapping_add(byte))
+            }),
         Uniform::Sampler { record, quads } => {
             let named = records.get(record as usize)?;
             let unnormalized = descriptors.unnormalized(named.binding, named.element)?;
@@ -478,6 +498,7 @@ impl Supplier {
             | Uniform::View { .. }
             | Uniform::Address { .. }
             | Uniform::Range { .. }
+            | Uniform::Within { .. }
             | Uniform::Workgroups(_) => Self::Dispatch,
             Uniform::WorkgroupBase(axis) => Self::Job(axis),
             Uniform::VertexBase
@@ -485,6 +506,7 @@ impl Supplier {
             | Uniform::Attribute(_)
             | Uniform::AttributeLast(_)
             | Uniform::Zeros
+            | Uniform::BoundOnBlocks
             | Uniform::Viewport(_)
             | Uniform::BlendConstant { .. } => Self::Draw,
         }
@@ -550,6 +572,7 @@ impl Fixed {
             Uniform::Push(_)
             | Uniform::Address { .. }
             | Uniform::Range { .. }
+            | Uniform::Within { .. }
             | Uniform::Workgroups(_)
             | Uniform::WorkgroupBase(_)
             | Uniform::Sampler { .. }
@@ -559,6 +582,7 @@ impl Fixed {
             | Uniform::Attribute(_)
             | Uniform::AttributeLast(_)
             | Uniform::Zeros
+            | Uniform::BoundOnBlocks
             | Uniform::Viewport(_)
             | Uniform::BlendConstant { .. } => 0,
         }
@@ -578,6 +602,8 @@ struct Parts {
     push: Option<u64>,
     /// The state records, past the copy, on a line of their own.
     records: u64,
+    /// Sixteen bytes of zeros, past the records, where the program may read them.
+    zeros: u64,
     /// The memory the GPU only reads, whole.
     read: u64,
     /// Scratch, past every workgroup memory slot.
@@ -603,6 +629,13 @@ impl Parts {
         let copy_end = push.map_or(stream_end, |push| push + u64::from(push_bytes));
         let records = copy_end.next_multiple_of(line);
         let records_end = records + program.records.len() as u64 * u64::from(RECORD_BYTES);
+        let read = if program.records.is_empty() {
+            copy_end
+        } else {
+            records_end
+        };
+        let checked = |uniform: &Uniform| matches!(uniform, Uniform::Within { .. });
+        let zeros = read.next_multiple_of(u64::from(ACCESS_BLOCK_BYTES));
         let scratch = workgroups.next_multiple_of(line);
         // Each thread index of every QPU has a thread's scratch.
         let threads = u64::from(THREAD_SLOTS) * u64::from(qpus);
@@ -612,10 +645,11 @@ impl Parts {
             stream,
             push,
             records,
-            read: if program.records.is_empty() {
-                copy_end
+            zeros,
+            read: if program.uniforms.iter().any(checked) {
+                zeros + u64::from(ACCESS_BLOCK_BYTES)
             } else {
-                records_end
+                read
             },
             scratch,
             work: if scratch_bytes == 0 {
@@ -637,6 +671,7 @@ impl Parts {
                 None => None,
             },
             records: self.records + at,
+            zeros: self.zeros + at,
             read: self.read + at,
             ..self
         }

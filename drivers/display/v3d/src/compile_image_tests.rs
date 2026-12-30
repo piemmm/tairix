@@ -17,7 +17,9 @@ use tairix_gpu::{
 use tairix_shaderir::ir::ImageOp;
 use tairix_spirv::Component;
 
-use super::tests::{admitted_text, dispatch, lowered};
+use super::tests::{
+    admitted_text, dispatch, lowered, taken, unwritten, ASTRAY, WORKGROUP_MEMORY, ZEROS,
+};
 use crate::image::ViewWords;
 use crate::layout::{ImageLayout, Shape};
 use crate::model::{run, Memory, Reach, Supply};
@@ -27,7 +29,7 @@ use crate::texture::{texel_bytes, SamplerState, TextureState};
 /// Where the model's memory holds what a run binds: below the workgroup
 /// memory, scratch and discard region `ran_on` places from `0x30_0000`.
 const FIRST: u32 = 0x1000;
-const LIMIT: u32 = 0x30_0000;
+const LIMIT: u32 = WORKGROUP_MEMORY;
 
 /// A descriptor placed in the model's memory: what the dispatch gives the
 /// program for it, and where its words or texels lie.
@@ -116,6 +118,9 @@ fn place(memory: &mut Memory, at: &mut u32, given: &Given) -> Placed {
             .expect("laid out");
             let address =
                 u32::try_from(u64::from(*at).next_multiple_of(layout.alignment())).expect("small");
+            // One given no texels holds noughts, as the software device's does.
+            let words = usize::try_from(layout.size().div_ceil(4)).expect("small");
+            memory.words[(address / 4) as usize..][..words].fill(0);
             let texel = layout.shape().texel.get() as usize;
             if !image.texels.is_empty() {
                 for level in 0..desc.mip_levels {
@@ -215,7 +220,7 @@ fn ran_given(
 ) -> Vec<Vec<Held>> {
     let (mut memory, placed, supply) = prepared(program, given, push, groups);
     run(program, &mut memory, &supply).unwrap_or_else(|fault| panic!("{fault:?}"));
-    given
+    let left = given
         .iter()
         .zip(&placed)
         .map(|(descriptors, placed)| {
@@ -225,7 +230,20 @@ fn ran_given(
                 .map(|(g, p)| held(&mut memory, g, p))
                 .collect()
         })
-        .collect()
+        .collect();
+    let own = placed.iter().flatten().map(|p| (p.address, p.range));
+    let records = u32::try_from(program.records.len()).expect("small") * RECORD_BYTES;
+    let pushed = u32::try_from(push.len() * 4).expect("small");
+    let beside = [
+        (ZEROS, 16),
+        (supply.records, records),
+        (supply.push_address, pushed),
+    ];
+    for part in own.chain(beside) {
+        taken(&mut memory, part);
+    }
+    unwritten(&memory);
+    left
 }
 
 /// The model's memory and supply for `program` over `given`, as
@@ -237,8 +255,9 @@ pub(super) fn prepared(
     groups: [u32; 3],
 ) -> (Memory, Vec<Vec<Placed>>, Supply) {
     let mut memory = Memory {
-        words: vec![0; 1 << 20],
+        words: vec![ASTRAY; 1 << 20],
     };
+    memory.words[(ZEROS / 4) as usize..][..4].fill(0);
     let mut at = FIRST;
     let placed: Vec<Vec<Placed>> = given
         .iter()
@@ -284,9 +303,10 @@ pub(super) fn prepared(
         unnormalized,
         records,
         workgroups: groups,
-        workgroup_memory: 0x30_0000,
+        workgroup_memory: WORKGROUP_MEMORY,
         scratch: 0x38_0000,
         discard: 0x3f_0000,
+        zeros: ZEROS,
         ..Supply::default()
     };
     (memory, placed, supply)
@@ -294,7 +314,11 @@ pub(super) fn prepared(
 
 /// `text` compiled and run on the model and on the software device over
 /// `given`: both answers, which each test holds to one another.
-fn both(text: &str, given: &[Vec<Given>], groups: [u32; 3]) -> (Vec<Vec<Held>>, Vec<Vec<Held>>) {
+pub(super) fn both(
+    text: &str,
+    given: &[Vec<Given>],
+    groups: [u32; 3],
+) -> (Vec<Vec<Held>>, Vec<Vec<Held>>) {
     let module = admitted_text(text);
     let program = super::tests::compiled_from(&module);
     let model = ran_given(&program, given, &[], groups);

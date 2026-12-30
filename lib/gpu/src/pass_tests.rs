@@ -528,8 +528,12 @@ fn an_indirect_draw_of_more_records_than_its_device_reads_is_refused() {
     }
 }
 
-/// A layout of one sampled image of `sample` the fragment stage reads.
-fn sampling(context: &Context, sample: crate::SampleType) -> (BindSetLayout, PipelineLayout) {
+/// A layout of one sampled image of `sample` that `stages` read.
+fn sampling(
+    context: &Context,
+    stages: Stages,
+    sample: crate::SampleType,
+) -> (BindSetLayout, PipelineLayout) {
     let set_layout = context
         .create_bind_set_layout(&[crate::LayoutBinding {
             binding: 0,
@@ -545,7 +549,7 @@ fn sampling(context: &Context, sample: crate::SampleType) -> (BindSetLayout, Pip
             ),
             count: 1,
             access: Access::READ,
-            stages: Stages::FRAGMENT,
+            stages,
         }])
         .expect("a layout");
     let layout = context
@@ -612,7 +616,11 @@ fn draw_sampling(
 fn a_draw_binding_what_its_pass_writes_is_refused() {
     let device = rendering();
     let context = context(&device);
-    let (set_layout, layout) = sampling(&context, crate::SampleType::UnfilterableFloat);
+    let (set_layout, layout) = sampling(
+        &context,
+        Stages::FRAGMENT,
+        crate::SampleType::UnfilterableFloat,
+    );
     let targets = [plain(Format::Rgba8Unorm)];
     let pipeline = plain_pipeline(&context, &layout, &targets, None);
     let colour = target(&context, Format::Rgba8Unorm, (8, 8), 1);
@@ -629,7 +637,11 @@ fn a_draw_binding_what_its_pass_writes_is_refused() {
 fn a_depth_attachment_only_tested_may_be_sampled_and_one_written_may_not() {
     let device = rendering();
     let context = context(&device);
-    let (set_layout, layout) = sampling(&context, crate::SampleType::UnfilterableDepth);
+    let (set_layout, layout) = sampling(
+        &context,
+        Stages::FRAGMENT,
+        crate::SampleType::UnfilterableDepth,
+    );
     let targets = [plain(Format::Rgba8Unorm)];
     let colour = target(&context, Format::Rgba8Unorm, (8, 8), 1);
     let depth = target(&context, Format::Depth32Float, (8, 8), 1);
@@ -655,18 +667,23 @@ fn a_depth_attachment_only_tested_may_be_sampled_and_one_written_may_not() {
     }
 }
 
-/// An image of `format` to render to, with room past it in its allocation,
-/// its view, and a buffer over all of its allocation and one over the room
-/// past it alone.
+/// An image of `format` to render or copy to, `at` bytes into its allocation with
+/// room past it there, its view, and a buffer from where it starts to its
+/// allocation's end, one over its last bytes, and one over the room before it and
+/// one over that past it.
 pub(crate) struct Aliased {
     memory: crate::Allocation,
-    image: crate::Image,
+    at: u64,
+    pub(crate) image: crate::Image,
     pub(crate) view: crate::ImageView,
     pub(crate) whole: crate::Buffer,
+    pub(crate) last: crate::Buffer,
+    pub(crate) before: crate::Buffer,
     pub(crate) past: crate::Buffer,
 }
 
 pub(crate) fn aliased(context: &Context, format: Format) -> Aliased {
+    const ROOM: u64 = 256;
     let usage = if format.aspects() == crate::Aspects::COLOR {
         crate::ImageUsage::COLOR_ATTACHMENT
     } else {
@@ -683,14 +700,15 @@ pub(crate) fn aliased(context: &Context, format: Format) -> Aliased {
         mip_levels: 1,
         array_layers: 1,
         samples: 1,
-        usage,
+        usage: usage
+            .with(crate::ImageUsage::SAMPLED)
+            .with(crate::ImageUsage::TRANSFER_DST),
     };
-    let size = context
-        .image_requirements(&desc)
-        .expect("requirements")
-        .size;
-    let memory = crate::device_tests::memory(context, size + 256);
-    let image = context.create_image(&memory, 0, &desc).expect("an image");
+    let needs = context.image_requirements(&desc).expect("requirements");
+    let at = ROOM.next_multiple_of(needs.alignment);
+    let size = needs.size;
+    let memory = crate::device_tests::memory(context, at + size + ROOM);
+    let image = context.create_image(&memory, at, &desc).expect("an image");
     let view = context
         .create_image_view(
             &image,
@@ -707,13 +725,17 @@ pub(crate) fn aliased(context: &Context, format: Format) -> Aliased {
             },
         )
         .expect("a view");
-    let whole = crate::device_tests::over(context, &memory, 0, size + 256);
-    let past = crate::device_tests::over(context, &memory, size, 256);
+    let over = |offset, size| crate::device_tests::over(context, &memory, offset, size);
+    let (whole, last) = (over(at, size + ROOM), over(at + size - 64, 64));
+    let (before, past) = (over(0, at), over(at + size, ROOM));
     Aliased {
         memory,
+        at,
         image,
         view,
         whole,
+        last,
+        before,
         past,
     }
 }
@@ -745,7 +767,7 @@ fn a_draw_reading_as_vertices_indices_or_records_what_its_pass_renders_to_is_ref
     let (_held, apart) = three(&context);
     let (over, beyond) = (&rendered.whole, &rendered.past);
     // Ends half way into the target, so a read from its end starts within it.
-    let half = crate::device_tests::over(&context, &rendered.memory, 0, 128);
+    let half = crate::device_tests::over(&context, &rendered.memory, rendered.at, 128);
     let cases = [
         ("vertices over the target", Read::Vertices(over, 0), true),
         ("indices over the target", Read::Indices(over, 0, 3), true),
@@ -853,7 +875,7 @@ fn a_binding_reaching_what_its_pass_renders_to_is_refused_only_where_its_stages_
     let targets = [plain(Format::Rgba8Unorm)];
     let (_held, buffer) = three(&context);
     let (viewport, scissor) = whole((8, 8));
-    let over_target = crate::device_tests::over(&context, &rendered.memory, 0, 16);
+    let over_target = crate::device_tests::over(&context, &rendered.memory, rendered.at, 16);
     for (what, stages, bound, refused) in [
         (
             "seen by its fragment stage",
@@ -911,33 +933,14 @@ fn a_binding_reaching_what_its_pass_renders_to_is_refused_only_where_its_stages_
     }
 }
 
-/// A set of one sampled image, `view`, seen by the fragment stage, and a
-/// pipeline layout of it.
-fn sampled_set(
+/// A set of one sampled image, `view`, seen by `stages`, and a pipeline layout
+/// of it.
+pub(crate) fn sampled_set(
     context: &Context,
+    stages: Stages,
     view: &crate::ImageView,
 ) -> (crate::BindSet, BindSetLayout, PipelineLayout) {
-    let set_layout = context
-        .create_bind_set_layout(&[crate::LayoutBinding {
-            binding: 0,
-            kind: crate::DescriptorType::SampledImage(
-                ImageShape {
-                    dim: tairix_spirv::enumerant::Dim::DIM_2D,
-                    arrayed: false,
-                    multisampled: false,
-                    component: Component::Float,
-                    format: tairix_spirv::enumerant::ImageFormat::UNKNOWN,
-                },
-                crate::SampleType::UnfilterableFloat,
-            ),
-            count: 1,
-            access: Access::READ,
-            stages: Stages::FRAGMENT,
-        }])
-        .expect("a set layout");
-    let layout = context
-        .create_pipeline_layout(&[&set_layout], crate::PushConstants::NONE)
-        .expect("a layout");
+    let (set_layout, layout) = sampling(context, stages, crate::SampleType::UnfilterableFloat);
     let set = context
         .create_bind_set(
             &set_layout,
@@ -1006,7 +1009,7 @@ fn a_sampled_view_meets_an_attachment_by_subresource_of_its_image_and_placement_
         ("an image placed over it", view(&aliasing, 1, 0), true),
         ("an image placed past it", view(&apart, 0, 1), false),
     ] {
-        let (set, _set_layout, layout) = sampled_set(&context, &sampled);
+        let (set, _set_layout, layout) = sampled_set(&context, Stages::FRAGMENT, &sampled);
         let pipeline = plain_pipeline(&context, &layout, &targets, None);
         let mut commands = context.command_buffer();
         commands
@@ -1052,7 +1055,7 @@ fn nothing_is_made_under_the_devices_lock() {
     // Memory, an image's layout, a set's descriptors and reach, and both
     // kinds of pipeline with the working memory they reserve.
     let rendered = target(&context, Format::Rgba8Unorm, (8, 8), 1);
-    let (_set, _set_layout, layout) = sampled_set(&context, &rendered.view);
+    let (_set, _set_layout, layout) = sampled_set(&context, Stages::FRAGMENT, &rendered.view);
     let _render = plain_pipeline(&context, &layout, &[plain(Format::Rgba8Unorm)], None);
     let _compute =
         crate::pipeline::tests::rig(&context, &crate::pipeline::tests::doubles(64), 256, &[])
@@ -1073,7 +1076,7 @@ fn a_draw_writing_a_depth_attachment_it_only_tests_is_refused() {
     let context = context(&device);
     let colour = target(&context, Format::Rgba8Unorm, (8, 8), 1);
     let depth = aliased(&context, Format::Depth32Float);
-    let over_depth = crate::device_tests::over(&context, &depth.memory, 0, 16);
+    let over_depth = crate::device_tests::over(&context, &depth.memory, depth.at, 16);
     let (set, _set_layout, layout) = storage_set(&context, Stages::FRAGMENT, &over_depth);
     let counting = crate::render::tests::counting(false);
     let targets = [plain(Format::Rgba8Unorm)];

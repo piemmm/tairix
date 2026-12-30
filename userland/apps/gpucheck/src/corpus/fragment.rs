@@ -1,9 +1,9 @@
 //! The corpus's fragment stage: the derivatives, the samples whose level of
 //! detail is implicit and that level queried, and the two ways a fragment
-//! ends its invocation. A draw covers a square of the image work's sampled
-//! images' own side, so each pixel samples its own texel at the image's one
-//! level; each derivative is of a function linear across the square, so it
-//! is exact.
+//! ends its invocation; and both stages holding more than a small GPU's registers
+//! do. A draw covers a square of the image work's sampled images' own side, so each
+//! pixel samples its own texel at the image's one level; each derivative is of a
+//! function linear across the square, so it is exact.
 
 use alloc::vec::Vec;
 
@@ -17,7 +17,8 @@ use tairix_spirv::enumerant::{BuiltIn, Capability, Decoration, ExecutionModel, S
 use tairix_spirv::{Admitted, BuildError, Builder, Function, Id, Op, Stage, Stages, Version};
 
 use super::{
-    declare_sampled, exact, layout, member, sampled_bindings, through_buffer, Family, Held, Io,
+    declare_sampled, exact, folded, layout, member, sampled_bindings, through_buffer, Family, Held,
+    Io, CROWD,
 };
 use crate::images::{placed, square, whole_view, Sampled, SIDE};
 use crate::render::{built_in, target, ONE_SAMPLE};
@@ -29,6 +30,10 @@ pub(super) const FAMILY: Family = Family::compute(
     fragment,
 )
 .fragment(SIDE * SIDE, &["SPV_KHR_terminate_invocation"]);
+
+pub(super) const CROWDED: Family =
+    Family::compute("the corpus's stages holding many values", &[], crowded)
+        .fragment(SIDE * SIDE, &[]);
 
 /// The format of the pass's target, which each fragment writes its pixel's
 /// place to.
@@ -62,6 +67,62 @@ const DERIVATIVES: [(&str, Op); 9] = [
 /// before writing their last word.
 fn fragment(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let kit = io.kit;
+    let Shaded {
+        across,
+        down,
+        column,
+        lane,
+    } = shaded(f, io)?;
+    let (slope_across, slope_down) = (io.float(f, 3.0)?, io.float(f, 5.0)?);
+    let along = f.op(Op::F_MUL, kit.float, &[across, slope_across])?;
+    let over = f.op(Op::F_MUL, kit.float, &[down, slope_down])?;
+    let linear = f.op(Op::F_ADD, kit.float, &[along, over])?;
+    for (case, code) in DERIVATIVES {
+        let derived = f.op(code, kit.float, &[linear])?;
+        io.out_lanes(f, exact(case), (derived, kit.float), lane)?;
+    }
+    sampled(f, io, ((across, down), column), lane)?;
+    ended(f, io, lane)
+}
+
+/// What each pixel comes to of [`CROWD`] values held at once, and what its
+/// primitive's first vertex came to of as many of its own.
+fn crowded(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let uint = io.kit.uint;
+    let lane = shaded(f, io)?.lane;
+    let given = io.global(f, (uint, StorageClass::INPUT))?;
+    f.module().decorate(given, Decoration::LOCATION, &[0])?;
+    f.module().decorate(given, Decoration::FLAT, &[])?;
+    let given = f.op(Op::LOAD, uint, &[given])?;
+    io.out_lanes(f, exact("Load"), (given, uint), lane)?;
+    let own = crowd(f, uint, lane)?;
+    io.out_lanes(f, exact("IMul"), (own, uint), lane)
+}
+
+/// What [`CROWD`] words made of `seed`, each unlike the rest and all made before
+/// the first is read, come to.
+fn crowd(f: &mut Function<'_>, uint: Id, seed: Id) -> Result<Id, BuildError> {
+    let mut held = Vec::new();
+    for at in 0..CROWD {
+        let (times, more) = (f.module().uint(2 * at + 3)?, f.module().uint(at)?);
+        let word = f.op(Op::I_MUL, uint, &[seed, times])?;
+        held.push(f.op(Op::I_ADD, uint, &[word, more])?);
+    }
+    folded(f, uint, &held, |_, word| Ok(word))
+}
+
+/// The pixel a fragment shades: its centre, its column, and its place among the
+/// square's, row by row.
+struct Shaded {
+    across: Id,
+    down: Id,
+    column: Id,
+    lane: Id,
+}
+
+/// A fragment's own pixel, its place written to the target.
+fn shaded(f: &mut Function<'_>, io: &mut Io) -> Result<Shaded, BuildError> {
+    let kit = io.kit;
     let place = io.built_in(f, (BuiltIn::FRAG_COORD, kit.vec(4)))?;
     let (across, down) = (
         member(f, place, kit.float, 0)?,
@@ -75,16 +136,12 @@ fn fragment(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
     let written = io.global(f, (kit.uint, StorageClass::OUTPUT))?;
     f.module().decorate(written, Decoration::LOCATION, &[0])?;
     f.emit(Op::STORE, &[written, lane])?;
-    let (slope_across, slope_down) = (io.float(f, 3.0)?, io.float(f, 5.0)?);
-    let along = f.op(Op::F_MUL, kit.float, &[across, slope_across])?;
-    let over = f.op(Op::F_MUL, kit.float, &[down, slope_down])?;
-    let linear = f.op(Op::F_ADD, kit.float, &[along, over])?;
-    for (case, code) in DERIVATIVES {
-        let derived = f.op(code, kit.float, &[linear])?;
-        io.out_lanes(f, exact(case), (derived, kit.float), lane)?;
-    }
-    sampled(f, io, ((across, down), column), lane)?;
-    ended(f, io, lane)
+    Ok(Shaded {
+        across,
+        down,
+        column,
+        lane,
+    })
 }
 
 /// The sampled images at each pixel's own texel: samples at the level of
@@ -187,8 +244,8 @@ fn ended(f: &mut Function<'_>, io: &mut Io, lane: Id) -> Result<(), BuildError> 
     )
 }
 
-/// The vertex stage: the triangle whose three corners from `VertexIndex`
-/// cover the whole viewport.
+/// The vertex stage: the triangle whose three corners from `VertexIndex` cover
+/// the whole viewport, each vertex giving, flat, what its [`crowd`] comes to.
 fn covering() -> Result<Admitted, BuildError> {
     let mut b = Builder::new(Version::OLDEST, 0)?;
     b.capability(Capability::SHADER)?;
@@ -200,6 +257,11 @@ fn covering() -> Result<Admitted, BuildError> {
         (StorageClass::OUTPUT, corner_type),
         BuiltIn::POSITION,
     )?;
+    let uint = b.int(32, false)?;
+    let given = b.pointer(StorageClass::OUTPUT, uint)?;
+    let given = b.variable(given, StorageClass::OUTPUT)?;
+    b.decorate(given, Decoration::LOCATION, &[0])?;
+    b.decorate(given, Decoration::FLAT, &[])?;
     let (void, main) = (b.void()?, b.id()?);
     b.define(main, void, &[], |f, _| {
         let at = f.op(Op::LOAD, int, &[index])?;
@@ -219,15 +281,28 @@ fn covering() -> Result<Admitted, BuildError> {
             &[along, down, zero, one],
         )?;
         f.emit(Op::STORE, &[position, corner])?;
+        // Told apart from its neighbours, whose first is nought.
+        let (more, number) = (f.module().uint(5)?, f.op(Op::BITCAST, uint, &[at])?);
+        let seed = f.op(Op::I_ADD, uint, &[number, more])?;
+        let own = crowd(f, uint, seed)?;
+        f.emit(Op::STORE, &[given, own])?;
         f.emit(Op::RETURN, &[])
     })?;
-    b.entry_point(ExecutionModel::VERTEX, main, "main", &[index, position])?;
+    b.entry_point(
+        ExecutionModel::VERTEX,
+        main,
+        "main",
+        &[index, position, given],
+    )?;
     b.finish()
 }
 
-/// The pipeline drawing the family's fragment stage `module` over
-/// [`covering`], into the pass's one target, and its set's layout.
-fn pipeline(context: &Context, module: Admitted) -> Result<(BindSetLayout, RenderPipeline), Error> {
+/// The pipeline drawing a family's fragment stage `module` over [`covering`], into
+/// the pass's one target, its set's layout, and how many bindings that has.
+fn pipeline(
+    context: &Context,
+    module: Admitted,
+) -> Result<(RenderPipeline, BindSetLayout, usize), Error> {
     let bindings = layout(
         &module,
         (Stage::Fragment, Stages::FRAGMENT),
@@ -261,7 +336,7 @@ fn pipeline(context: &Context, module: Admitted) -> Result<(BindSetLayout, Rende
         targets: &[target(TARGET, None, ColourMask::ALL)],
         logic_op: None,
     })?;
-    Ok((set_layout, pipeline))
+    Ok((pipeline, set_layout, bindings.len()))
 }
 
 /// The family's fragment stage `module` run over one draw on `device`, its
@@ -292,7 +367,7 @@ pub(super) fn draw(
         &square(TARGET, (1, 1), ImageUsage::COLOR_ATTACHMENT),
     )?;
     let target_view = whole_view(&context, &target, (TARGET, Aspects::COLOR))?;
-    let (set_layout, pipeline) = pipeline(&context, module)?;
+    let (pipeline, set_layout, bound) = pipeline(&context, module)?;
     let area = Rect {
         x: 0,
         y: 0,
@@ -312,8 +387,10 @@ pub(super) fn draw(
             depth,
             comparing,
         ];
+        // A stage binds the first of them, however many it has.
         let entries = in_binding_order(&resources);
-        let set = context.create_bind_set(&set_layout, &entries)?;
+        let entries = entries.get(..bound).ok_or(Error::Malformed)?;
+        let set = context.create_bind_set(&set_layout, entries)?;
         let drawn = Draw {
             pipeline: &pipeline,
             sets: &[&set],

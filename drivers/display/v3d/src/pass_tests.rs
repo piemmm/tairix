@@ -143,17 +143,6 @@ fn a_clear_s_pixel_is_what_the_tile_holds_of_its_value() {
     }
 }
 
-/// An image padded past what a frame implies by fewer blocks than the clear
-/// counts states nothing of it.
-#[test]
-fn a_target_s_padding_is_stated_only_where_its_frame_does_not_imply_it() {
-    let view = placed_view(256);
-    let (blocks, rows) = view.uif_blocks().expect("an image of blocks");
-    let short_of = |past: u32| (blocks - past) * rows;
-    assert_eq!(stated_padding(&view, short_of(PADDING_STATED - 1)), 0);
-    assert_eq!(stated_padding(&view, short_of(PADDING_STATED)), blocks);
-}
-
 /// A frame's part of its memory: what its draws write, then its lists, what the
 /// executor fetches past them left over.
 #[test]
@@ -222,7 +211,7 @@ fn written(
             code: 0,
             scratch: 0,
             push: &[],
-            attributes: &[],
+            attributes: &Attributes::none(),
             viewport,
             window,
             stencil_reference: 0,

@@ -31,7 +31,6 @@ use crate::dlist::{
     LBM_WORDS, UNITY_POINTER, UNITY_POSITION, UNITY_SIZE,
 };
 use crate::hvs::{Hvs, List, KERNEL_AT, STACKS, STACK_PLANES};
-use crate::regs::hvs::CHANNELS;
 use crate::valve::{Load, Valve, ValveKind};
 
 /// The outputs one engine drives.
@@ -265,7 +264,8 @@ pub struct Engine<H, V, C: LinkCall, A: BufferMemory, D, L> {
     latched: ArrayVec<Shown, MAX_ACCEL_LAYERS>,
     slots: [Slots; OUTPUTS_MAX],
     cursor: Cursor<A::Region>,
-    /// Whether the channels raise an interrupt at each frame end.
+    /// Whether the running valves raise an interrupt as each frame ends and as the
+    /// next begins.
     watching: bool,
     /// An output a queued present waited on was brought down, so it latched
     /// there.
@@ -920,34 +920,34 @@ where
                 .any(|image| image.retire.is_some_and(|stamp| !self.passed(&stamp)))
     }
 
-    /// Have the running channels raise frame ends exactly while something
-    /// waits on one.
+    /// Have the running valves raise their frames' ends and starts exactly while
+    /// something waits on one.
     fn watch_frames(&mut self) -> Result<(), DriverError> {
         let wanted = self.waits_on_frames();
         if wanted == self.watching {
             return Ok(());
         }
-        for channel in 0..CHANNELS {
-            self.hvs.watch_frames(channel, wanted)?;
+        for pipe in self.pipes.iter().filter(|pipe| pipe.runs.is_some()) {
+            pipe.valve.watch_frames(wanted)?;
         }
         self.watching = wanted;
         Ok(())
     }
 
     /// Count the frames that ended, settle what waited on them, and answer
-    /// whether a queued present has latched on every channel it went to.
+    /// whether a queued present has latched on every channel it went to: each takes
+    /// its list up between one frame's end and the next one's start.
     fn note_frames(&mut self) -> Result<bool, DriverError> {
-        let ended = self.hvs.take_frame_ends()?;
         let mut waited = core::mem::take(&mut self.wait_dropped);
         let mut still = false;
         for at in 0..self.pipes.len() {
             let channel = self.pipes[at].valve.kind().channel;
-            if ended.get(channel).copied().unwrap_or(false) {
+            let running = self.pipes[at].runs.is_some();
+            if running && self.pipes[at].valve.take_frame_end()? {
                 self.slots[at].ends += 1;
             }
             if let Some(index) = self.slots[at].waiting {
                 waited = true;
-                let running = self.pipes[at].runs.is_some();
                 if !running || self.hvs.lists(channel)?[0] == Some(List::Stack(index)) {
                     self.slots[at].waiting = None;
                 } else {
@@ -1123,6 +1123,7 @@ where
         self.step(at, EncoderOp::Prepare)?;
         self.pipes[at].valve.start_video()?;
         self.step(at, EncoderOp::Enable)?;
+        self.pipes[at].valve.watch_frames(self.watching)?;
         let pipe = &mut self.pipes[at];
         pipe.runs = Some(timing);
         pipe.runs_link = pipe.connector.link;

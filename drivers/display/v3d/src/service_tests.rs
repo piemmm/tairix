@@ -524,6 +524,7 @@ fn every_uniform_entry_is_answered_as_it_is() {
         Uniform::Attribute(15),
         Uniform::AttributeLast(u32::MAX),
         Uniform::Zeros,
+        Uniform::BoundOnBlocks,
         Uniform::Viewport(ViewportTerm::XScale),
         Uniform::Viewport(ViewportTerm::YScale),
         Uniform::Viewport(ViewportTerm::ZScale),
@@ -542,8 +543,15 @@ fn every_uniform_entry_is_answered_as_it_is() {
         element: u32::MAX,
         field,
     });
+    let within = |bytes| Uniform::Within {
+        binding: 1,
+        element: 0x00aa_bbcc,
+        byte: u32::MAX,
+        bytes,
+    };
+    let withins = [2, 4, 8, 12, 16].map(within);
     let mut last = 0;
-    for uniform in entries.into_iter().chain(views) {
+    for uniform in entries.into_iter().chain(views).chain(withins) {
         let mut w = Writer::refusable();
         put_uniform(&mut w, uniform);
         let bytes = w.finish().expect("room");
@@ -560,6 +568,11 @@ fn every_uniform_entry_is_answered_as_it_is() {
         take_uniform(&mut r).is_err(),
         "no entry is numbered past the last"
     );
+    // No access moves so many bytes.
+    let mut w = Writer::refusable();
+    put_uniform(&mut w, within(6));
+    let bytes = w.finish().expect("room");
+    assert!(take_uniform(&mut Reader::new(&bytes)).is_err());
 }
 
 /// A program's state records are answered as they are, and a record of no
@@ -599,6 +612,7 @@ fn crowded_vertices() -> VertexSetting {
             stride: 1 << (k % 12),
             instanced: k % 2 == 1,
             aligned: k % 3 == 0,
+            phase: u8::try_from(k % 16).expect("in a block"),
         })
         .collect();
     VertexSetting {
@@ -693,9 +707,11 @@ fn every_setting_is_asked_as_it_is() {
     };
     refused(&settings[0], 0, 3);
     refused(&settings[1], 1, 1 << 2);
-    // The first attribute's format and flags, past the count and location.
+    // The first attribute's format, flags and place in a block, past the count and
+    // location.
     refused(&settings[1], 10, 48);
     refused(&settings[1], 15, 1 << 2);
+    refused(&settings[1], 16, 16);
     refused(&settings[3], 1, 1 << 5);
     refused(&settings[3], 2, 8);
     // The second target's blend: a factor, an operation, whether it is

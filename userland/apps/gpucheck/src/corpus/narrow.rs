@@ -17,7 +17,8 @@ use tairix_spirv::{Admitted, Arg, BuildError, Builder, Function, GlslStd450, Id,
 use tairix_util::mathf::to_half;
 
 use super::{
-    folded, laid, local, member, through_buffer, Before, Dispatched, Family, Held, Io, Kit, CROWD,
+    folded, laid, local, member, reach, strided, through_buffer, Before, Declared, Dispatched,
+    Family, Held, Io, Kit, CROWD,
 };
 use crate::{buffer, bytes_of, family, near};
 
@@ -59,7 +60,7 @@ pub(super) const FAMILIES: &[Family] = &[
         memory,
     )
     .beginning(Before {
-        ty: stored,
+        declare: stored,
         words: &STORED,
     }),
     Family::compute(
@@ -956,7 +957,7 @@ const STORED: [u32; 36] = [
 /// and a half in the fourth's place; four halves; four pairs of them; the terms
 /// of four sums and of four products; and eight arrays of four, to be stored each
 /// way a conversion rounds.
-fn stored(b: &mut Builder) -> Result<Id, BuildError> {
+fn stored(b: &mut Builder) -> Result<Declared, BuildError> {
     let (ushort, half) = (Narrow::Unsigned.one(b)?, Narrow::Half.one(b)?);
     let triple = Narrow::Signed.vector(b, 3)?;
     let (pair, quad) = (Narrow::Half.vector(b, 2)?, Narrow::Half.vector(b, 4)?);
@@ -964,26 +965,19 @@ fn stored(b: &mut Builder) -> Result<Id, BuildError> {
     let pairs = strided(b, (pair, PAIRED), 4)?;
     let terms = strided(b, (quad, JOINED), 8)?;
     let rounded = strided(b, (quad, ROUNDS), 8)?;
-    laid(
-        b,
-        &[
-            (counts, 0),
-            (triple, 16),
-            (half, 22),
-            (quad, 24),
-            (pairs, 32),
-            (terms, 48),
-            (rounded, 80),
-        ],
-    )
-}
-
-/// An array of `count` of `of`, each `stride` bytes past the last.
-fn strided(b: &mut Builder, (of, count): (Id, u32), stride: u32) -> Result<Id, BuildError> {
-    let length = b.uint(count)?;
-    let array = b.array(of, length)?;
-    b.decorate(array, Decoration::ARRAY_STRIDE, &[stride])?;
-    Ok(array)
+    let members = [
+        (counts, 0),
+        (triple, 16),
+        (half, 22),
+        (quad, 24),
+        (pairs, 32),
+        (terms, 48),
+        (rounded, 80),
+    ];
+    Ok(Declared {
+        ty: laid(b, &members)?,
+        within: Vec::new(),
+    })
 }
 
 /// Singles a half rounds two ways: ties either side of an even half, of each
@@ -997,16 +991,6 @@ const TIES: [f32; 4] = [
 
 /// Singles between halves, each nearer the one farther from nought.
 const BETWEEN: [f32; 4] = [0.3, -0.7, 1000.4, 0.000_123_7];
-
-/// The pointer to what `at` reaches in the structure a buffer of 16-bit values
-/// begins with, a value of `ty`.
-fn reach(f: &mut Function<'_>, io: &Io, ty: Id, at: &[Id]) -> Result<Id, BuildError> {
-    let pointer = f.module().pointer(StorageClass::STORAGE_BUFFER, ty)?;
-    let first = f.module().uint(0)?;
-    let mut path = vec![io.kit.words, first];
-    path.extend_from_slice(at);
-    f.op(Op::ACCESS_CHAIN, pointer, &path)
-}
 
 /// 16-bit values read and written in a buffer, alone and as vectors, at places
 /// known and computed, by a kernel that may only move and convert them; and

@@ -8,16 +8,17 @@ use tairix_spirv::Stages;
 
 use super::{context, device, submit};
 use crate::device_tests::{memory, over, Clock};
-use crate::pass::tests::{aliased, attachment, plain_pipeline, storage_set, three};
+use crate::pass::tests::{aliased, attachment, plain_pipeline, sampled_set, storage_set, three};
 use crate::render::tests::{
     bare, counting, counting_vertex, painting, passing, pipeline, plain, target, whole, Shape,
     FILLED, ONE_SAMPLE, VEC4,
 };
 use crate::{
-    Aspects, BindSet, BindSetEntry, BindSetLayout, Buffer, BufferImageCopy, ColourAttachment,
-    CompareOp, Context, DepthStencilAttachment, DepthStencilState, Draw, Drawer, Error, Extent3d,
-    Format, ImageSubresource, IndexFormat, Indices, Indirect, LayoutBinding, Load, Origin3d, Pass,
-    PipelineLayout, RenderPipeline, Resource, Topology,
+    Aspects, BindSet, BindSetEntry, BindSetLayout, Buffer, BufferImageCopy, ClearValue,
+    ColourAttachment, CommandBuffer, CompareOp, Context, DepthStencilAttachment, DepthStencilState,
+    Draw, Drawer, Error, Extent3d, Format, ImageCopy, ImageRange, ImageSubresource, IndexFormat,
+    Indices, Indirect, LayoutBinding, Load, Origin3d, Pass, PipelineLayout, RenderPipeline,
+    Resource, Topology,
 };
 
 /// A pipeline of `stages` under `layout` into one 8-bit target.
@@ -546,96 +547,157 @@ fn vertices_that_store_are_never_shaded_beside_a_pass() {
     assert!(!rig.beside((into.0, &before), (into.1, &later)));
 }
 
+/// Moves recorded after each other: a copy to or from an image, or its clear.
+type Moves<'a> = &'a dyn Fn(&mut CommandBuffer) -> Result<(), Error>;
+
+/// Each pass of `cases` may be shaded beside what `moves` records where it is said
+/// to, and what `moves` records beside the pass, or beside itself, always.
+fn moves_hold_back(rig: &Rig, moves: Moves<'_>, cases: &[(&str, Case<'_>, bool)]) {
+    let context = &rig.context;
+    let next = target(context, Format::Rgba8Unorm, (8, 8), 1);
+    let pass = Pass {
+        colour: &[attachment(&next.view)],
+        depth_stencil: None,
+        area: whole((8, 8)).1,
+    };
+    for &(what, later, may) in cases {
+        let mut commands = context.command_buffer();
+        moves(&mut commands).expect("recorded");
+        commands
+            .render_pass(&pass, |drawer| record(drawer, later))
+            .expect("recorded");
+        moves(&mut commands).expect("recorded");
+        let _fence = submit(context, &commands);
+        let job = rig.log.take().pop().expect("started");
+        let run = job.commands();
+        assert_eq!(run.shades_beside((1, 0..1), (run, 0, 0..0)), may, "{what}");
+        for (before, drawn) in [(0, 0..0), (1, 0..1)] {
+            assert!(run.shades_beside((2, 0..0), (run, before, drawn)), "{what}");
+        }
+        job.finish(Ok(()));
+    }
+}
+
+/// All of an 8 by 8 image of words between it and a buffer.
+const ROWS: BufferImageCopy = BufferImageCopy {
+    buffer_offset: 0,
+    bytes_per_row: 32,
+    rows_per_image: 8,
+    image: ALL,
+    origin: Origin3d { x: 0, y: 0, z: 0 },
+    extent: EXTENT,
+};
+
+const ALL: ImageSubresource = ImageSubresource {
+    aspect: Aspects::COLOR,
+    level: 0,
+    base_layer: 0,
+    layers: 1,
+};
+
+const EXTENT: Extent3d = Extent3d {
+    width: 8,
+    height: 8,
+    depth: 1,
+};
+
+/// The cases of draws reading what a move writes, and what lies before and past it
+/// and apart: their vertices, indices and records, and sets over it their vertices
+/// or fragments see.
+fn reading_over<'b>(
+    unbound: &'b RenderPipeline,
+    [over, before, past, apart]: [&'b Buffer; 4],
+    sets: &'b [(RenderPipeline, BindSet, BindSetLayout); 2],
+) -> [(&'static str, Case<'b>, bool); 7] {
+    let reading = |vertices, reads| Case {
+        pipeline: unbound,
+        set: None,
+        vertices,
+        reads,
+    };
+    let bound = |(made, set, _): &'b (RenderPipeline, BindSet, BindSetLayout)| Case {
+        pipeline: made,
+        set: Some(set),
+        vertices: apart,
+        reads: Reads::Vertices,
+    };
+    [
+        ("vertices", reading(over, Reads::Vertices), false),
+        ("indices", reading(apart, Reads::Indices(over)), false),
+        ("records", reading(apart, Reads::Records(over)), false),
+        ("a set its vertices see", bound(&sets[0]), false),
+        ("a set its fragments see", bound(&sets[1]), true),
+        ("vertices before it", reading(before, Reads::Vertices), true),
+        ("vertices past it", reading(past, Reads::Vertices), true),
+    ]
+}
+
 /// A copy out of an image holds back what is read from anywhere in the buffer it
 /// lands in, and shades nothing itself.
 #[test]
 fn vertices_wait_for_a_copy_out_into_what_they_are_read_from() {
     let rig = Rig::new();
     let context = &rig.context;
-    let [first, next] = [(); 2].map(|()| target(context, Format::Rgba8Unorm, (8, 8), 1));
+    let from = target(context, Format::Rgba8Unorm, (8, 8), 1);
     let (_held, apart) = three(context);
-    let held = memory(context, 1024);
-    let [into, beyond] = [0, 512].map(|offset| over(context, &held, offset, 512));
+    let held = memory(context, 1536);
+    let [before, into, past] = [0, 512, 1024].map(|offset| over(context, &held, offset, 512));
+    // Past what the copy fills of it.
+    let last = over(context, &held, 768, 256);
     let stages = (passing(VEC4, ""), painting(""));
     let unbound = drawn_by(context, &bare(context), (&stages.0, &stages.1));
     let sets = [Stages::VERTEX, Stages::FRAGMENT].map(|seen| {
-        let (set, set_layout, layout) = storage_set(context, seen, &into);
+        let (set, set_layout, layout) = storage_set(context, seen, &last);
         let made = drawn_by(context, &layout, (&stages.0, &stages.1));
         (made, set, set_layout)
     });
-    let reading = |vertices, reads| Case {
-        pipeline: &unbound,
-        set: None,
-        vertices,
-        reads,
+    moves_hold_back(
+        &rig,
+        &|commands| commands.copy_image_to_buffer(&from.image, &into, &[ROWS]),
+        &reading_over(&unbound, [&last, &before, &past, &apart], &sets),
+    );
+}
+
+/// A copy into an image, of a buffer or another image, and a clear of it hold back
+/// what is read from anywhere it lies, and shade nothing themselves.
+#[test]
+fn vertices_wait_for_what_moves_into_the_image_they_are_read_from() {
+    let rig = Rig::new();
+    let context = &rig.context;
+    let into = aliased(context, Format::Rgba8Unorm);
+    let from = target(context, Format::Rgba8Unorm, (8, 8), 1);
+    let (_held, apart) = three(context);
+    let (_rows, rows) = crate::device_tests::buffer(context, 256);
+    let stages = (passing(VEC4, ""), painting(""));
+    let unbound = drawn_by(context, &bare(context), (&stages.0, &stages.1));
+    let sets = [Stages::VERTEX, Stages::FRAGMENT].map(|seen| {
+        let (set, set_layout, layout) = sampled_set(context, seen, &into.view);
+        let made = drawn_by(context, &layout, (&stages.0, &stages.1));
+        (made, set, set_layout)
+    });
+    let read = [&into.last, &into.before, &into.past, &apart];
+    let cases = reading_over(&unbound, read, &sets);
+    let across = ImageCopy {
+        src: ALL,
+        src_origin: Origin3d::default(),
+        dst: ALL,
+        dst_origin: Origin3d::default(),
+        extent: EXTENT,
     };
-    let bound = |at: usize| {
-        let (made, set, _) = &sets[at];
-        Case {
-            pipeline: made,
-            set: Some(set),
-            vertices: &apart,
-            reads: Reads::Vertices,
-        }
+    let range = ImageRange {
+        aspects: Aspects::COLOR,
+        base_level: 0,
+        levels: 1,
+        base_layer: 0,
+        layers: 1,
     };
-    let copy = BufferImageCopy {
-        buffer_offset: 0,
-        bytes_per_row: 32,
-        rows_per_image: 8,
-        image: ImageSubresource {
-            aspect: Aspects::COLOR,
-            level: 0,
-            base_layer: 0,
-            layers: 1,
-        },
-        origin: Origin3d::default(),
-        extent: Extent3d {
-            width: 8,
-            height: 8,
-            depth: 1,
-        },
-    };
-    let (_, area) = whole((8, 8));
-    for (what, later, may) in [
-        ("vertices", reading(&into, Reads::Vertices), false),
-        ("indices", reading(&apart, Reads::Indices(&into)), false),
-        ("records", reading(&apart, Reads::Records(&into)), false),
-        ("a set its vertices see", bound(0), false),
-        ("a set its fragments see", bound(1), true),
-        (
-            "vertices past the buffer",
-            reading(&beyond, Reads::Vertices),
-            true,
-        ),
-    ] {
-        let mut commands = context.command_buffer();
-        let out = |commands: &mut crate::CommandBuffer, image| {
-            commands
-                .copy_image_to_buffer(image, &into, &[copy])
-                .expect("recorded");
-        };
-        out(&mut commands, &first.image);
-        let pass = Pass {
-            colour: &[attachment(&next.view)],
-            depth_stencil: None,
-            area,
-        };
-        commands
-            .render_pass(&pass, |drawer| record(drawer, later))
-            .expect("recorded");
-        out(&mut commands, &next.image);
-        let _fence = submit(context, &commands);
-        let job = rig.log.take().pop().expect("started");
-        let run = job.commands();
-        assert_eq!(
-            run.shades_beside((1, 0..1), (run, 0, 0..0)),
-            may,
-            "{what} copied in"
-        );
-        for (before, drawn) in [(0, 0..0), (1, 0..1)] {
-            assert!(run.shades_beside((2, 0..0), (run, before, drawn)), "{what}");
-        }
-        job.finish(Ok(()));
+    let moves: [Moves<'_>; 3] = [
+        &|commands| commands.copy_buffer_to_image(&rows, &into.image, &[ROWS]),
+        &|commands| commands.copy_image(&from.image, &into.image, &[across]),
+        &|commands| commands.clear_image(&into.image, ClearValue::Float([0.5; 4]), &[range]),
+    ];
+    for moves in moves {
+        moves_hold_back(&rig, moves, &cases);
     }
 }
 

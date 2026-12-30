@@ -150,8 +150,8 @@ impl<R: RegisterBlock> Hvs<R> {
         self.regs.write32(reg::dispctrlx(channel), 0)
     }
 
-    /// Take the HVS over: every channel stopped and every output unfed, the
-    /// interrupts the engine does not use masked, the composite output
+    /// Take the HVS over: every channel stopped and every output unfed, its
+    /// interrupts masked, the composite output
     /// buffer divided and the filter kernel in place.
     pub fn take_over(&self) -> Result<(), DriverError> {
         for channel in 0..reg::CHANNELS {
@@ -282,28 +282,6 @@ impl<R: RegisterBlock> Hvs<R> {
         }
         self.write_list(at, &[END])?;
         Ok(starts)
-    }
-
-    /// Raise an interrupt at the end of each of `channel`'s frames, or stop.
-    pub fn watch_frames(&self, channel: usize, on: bool) -> Result<(), DriverError> {
-        let source = reg::dispctrl_dspeieof(channel);
-        self.modify(reg::DISPCTRL, source, if on { source } else { 0 })
-    }
-
-    /// Clear and answer the channels that finished a frame since last asked.
-    pub fn take_frame_ends(&self) -> Result<[bool; reg::CHANNELS], DriverError> {
-        let status = self.regs.read32(reg::DISPSTAT)?;
-        let mut ended = [false; reg::CHANNELS];
-        let mut clear = 0;
-        for (channel, end) in ended.iter_mut().enumerate() {
-            let bit = reg::dispstat_eof(channel);
-            *end = status & bit != 0;
-            clear |= status & bit;
-        }
-        if clear != 0 {
-            self.regs.write32(reg::DISPSTAT, clear)?;
-        }
-        Ok(ended)
     }
 
     /// Have `channel` latch `list` at its next frame start.

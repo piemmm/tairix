@@ -5,14 +5,22 @@
 use alloc::vec::Vec;
 
 use tairix_spirv::enumerant::{BuiltIn, MemorySemantics, Scope, StorageClass};
-use tairix_spirv::{Arg, BuildError, Function, Id, Op, Version};
+use tairix_spirv::{Arg, BuildError, Builder, Function, Id, Op, Version};
 
-use super::{exact, folded, local, member, op, Family, Io, CROWD};
+use super::{
+    exact, folded, laid, local, member, op, reach, strided, Before, Declared, Family, Io, CROWD,
+};
 
 pub(super) const FAMILIES: &[Family] = &[
     Family::compute("the corpus's composites", &[], composites),
     Family::compute("the corpus's logical copy", &[], logical).at(Version { major: 1, minor: 4 }),
     Family::compute("the corpus's memory", &[], memory),
+    Family::compute("the corpus's words moved together", &[], together)
+        .across(MOVED)
+        .beginning(Before {
+            declare: cells,
+            words: &CELLS,
+        }),
     Family::compute("the corpus's control flow", &[], control),
     Family::compute("the corpus's choices held at once", &[], choices),
     Family::compute("the corpus's atomics", &[], atomics),
@@ -155,6 +163,74 @@ fn memory(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
         &[Arg::Id(kit.words), Arg::Word(kit.runtime)],
     )?;
     io.out(f, exact("ArrayLength"), (length, kit.uint))
+}
+
+/// How many cells are copied, one by each invocation, and the words of each.
+pub(super) const MOVED: u32 = 16;
+pub(super) const CELL_WORDS: u32 = 32;
+
+/// The runs of words each cell holds, by how many each is and how many bytes in it
+/// starts: one from every place in a block of sixteen bytes, and past the end of one.
+pub(super) const RUNS: [(u32, u32); 6] = [(4, 0), (3, 20), (2, 40), (6, 60), (4, 88), (5, 108)];
+
+/// What the cells copied and those they are copied to start as.
+pub(super) static CELLS: [u32; (2 * MOVED * CELL_WORDS) as usize] = {
+    let mut words = [0; (2 * MOVED * CELL_WORDS) as usize];
+    let mut at = 0;
+    while at < 2 * MOVED * CELL_WORDS {
+        words[at as usize] = (at + 1).wrapping_mul(0x9e37_79b9);
+        at += 1;
+    }
+    words
+};
+
+/// The array of cells, and each run's type.
+fn cells(b: &mut Builder) -> Result<Declared, BuildError> {
+    let uint = b.int(32, false)?;
+    let mut within = Vec::new();
+    let mut members = Vec::new();
+    for (count, offset) in RUNS {
+        let run = strided(b, (uint, count), 4)?;
+        within.push(run);
+        members.push((run, offset));
+    }
+    let cell = laid(b, &members)?;
+    Ok(Declared {
+        ty: strided(b, (cell, 2 * MOVED), CELL_WORDS * 4)?,
+        within,
+    })
+}
+
+/// Each invocation's cell copied to one of its own a run of words at a time, the
+/// first of each run told by its invocation; and the last cell's read where constants
+/// say it lies.
+fn together(f: &mut Function<'_>, io: &mut Io) -> Result<(), BuildError> {
+    let kit = io.kit;
+    let lane = io.built_in(f, (BuiltIn::LOCAL_INVOCATION_INDEX, kit.uint))?;
+    let across = f.module().uint(MOVED)?;
+    let to = f.op(Op::I_ADD, kit.uint, &[lane, across])?;
+    let last = f.module().uint(MOVED - 1)?;
+    let runs = core::mem::take(&mut io.within);
+    for ((at, run), (count, _)) in (0..).zip(runs).zip(RUNS) {
+        let member = f.module().uint(at)?;
+        let read = |f: &mut Function<'_>, io: &Io, cell| {
+            let from = reach(f, io, run, &[cell, member])?;
+            f.op(Op::LOAD, run, &[from])
+        };
+        let held = read(f, io, lane)?;
+        let first = super::member(f, held, kit.uint, 0)?;
+        let told = f.op(Op::I_ADD, kit.uint, &[first, lane])?;
+        let args = [Arg::Id(told), Arg::Id(held), Arg::Word(0)];
+        let changed = f.op_args(Op::COMPOSITE_INSERT, run, &args)?;
+        let into = reach(f, io, run, &[to, member])?;
+        f.emit(Op::STORE, &[into, changed])?;
+        let known = read(f, io, last)?;
+        for word in 0..count {
+            let part = super::member(f, known, kit.uint, word)?;
+            io.out_lanes(f, exact("Load"), (part, kit.uint), lane)?;
+        }
+    }
+    Ok(())
 }
 
 /// What each choice is between, and what it is made by: about half fall either

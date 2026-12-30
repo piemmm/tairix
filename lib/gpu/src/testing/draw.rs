@@ -84,6 +84,8 @@ pub struct SceneDraw<'a> {
     pub shares: &'a [Shares],
     /// Each vertex buffer, and the bytes it holds and no more.
     pub buffers: &'a [(VertexBuffer<'a>, &'a [u8])],
+    /// How many bytes into its memory each of those is bound.
+    pub bound: usize,
     /// The indices' format, and the bytes they hold.
     pub indices: Option<(IndexFormat, &'a [u8])>,
     /// Its vertices and instances.
@@ -313,6 +315,7 @@ struct MadeDraw<'a> {
     pipeline: RenderPipeline,
     push: Vec<u8>,
     buffers: Vec<(Allocation, Buffer)>,
+    bound: u64,
     indices: Option<(Allocation, Buffer, IndexFormat)>,
     records: Option<(Allocation, Buffer)>,
     count: SceneCount<'a>,
@@ -374,7 +377,11 @@ impl<'a> MadeDraw<'a> {
         let buffers = draw
             .buffers
             .iter()
-            .map(|(_, bytes)| holding(context, bytes, bytes.len()))
+            .map(|(_, bytes)| {
+                let mut held = vec![u8::MAX; draw.bound];
+                held.extend_from_slice(bytes);
+                holding(context, &held, held.len())
+            })
             .collect::<Result<_, _>>()?;
         let indices = match draw.indices {
             Some((format, bytes)) => {
@@ -392,6 +399,7 @@ impl<'a> MadeDraw<'a> {
             pipeline,
             push,
             buffers,
+            bound: u64::try_from(draw.bound).map_err(|_| Error::TooLarge)?,
             indices,
             records,
             count: draw.count,
@@ -404,8 +412,9 @@ impl<'a> MadeDraw<'a> {
 
     fn record(&self, drawer: &mut Drawer<'_>) -> Result<(), Error> {
         let sets = [self.bindings.set()];
+        let buffers = self.buffers.iter();
         let vertex_buffers: Vec<(&Buffer, u64)> =
-            self.buffers.iter().map(|(_, buffer)| (buffer, 0)).collect();
+            buffers.map(|(_, buffer)| (buffer, self.bound)).collect();
         let bound = Draw {
             pipeline: &self.pipeline,
             sets: &sets,

@@ -15,31 +15,23 @@ use tairix_gpu::{
     Context, ContextDesc, CullMode, DepthStencilState, Error, Filter, Format, ImageDimension,
     IndexFormat, Load, Loss, Multisample, PushConstants, Rasterization, Rect, RenderPipeline,
     RenderPipelineDesc, SamplerDesc, SamplerType, ShaderModule, StageDesc, StencilFaceState,
-    StencilOp, Topology, ViewDimension,
+    StencilOp, Topology, VertexAttribute, VertexBuffer, VertexStep, ViewDimension,
 };
-use tairix_spirv::{Admitted, Module};
+use tairix_spirv::Admitted;
 
 use super::tests::{rig, rig_with, Rig, DEADLINE};
 use super::{Pass, PassFrame, Record, ResetCause, Step};
 use crate::compile::image_tests::{image, sampled};
-use crate::compile::tests::try_compiled_for;
+use crate::compile::tests::{admitted, try_compiled_for, wgsl};
 use crate::gpu_model::Knobs;
 use crate::info::{MAX_DRAW_INDEX, MAX_DRAW_INDICES};
 use crate::kept::FRAMES_LOOKED_BACK;
 use crate::program::{FragmentSetting, Gives, Pixel, Setting, VertexSetting, LANES};
 use crate::scene_tests::{filling, replacing, whole, FILLED, ONE_SAMPLE};
 
-/// `source`'s module.
-pub(super) fn wgsl(source: &str) -> Admitted {
-    let compiled = tairix_wgsl::compile(source, &tairix_wgsl::Options::default());
-    let compiled = compiled.unwrap_or_else(|refused| panic!("{refused:?} in {source}"));
-    Admitted::new(Module::decode(&compiled.module).expect("decoded")).expect("admitted")
-}
-
 /// The same, a fragment stage's asking for its tests before it runs.
 fn wgsl_tested_first(source: &str) -> Admitted {
-    let module = tested_first(wgsl(source).module()).expect("a fragment stage's");
-    Admitted::new(Module::decode(&module).expect("decoded")).expect("admitted")
+    admitted(&tested_first(wgsl(source).module()).expect("a fragment stage's"))
 }
 
 impl Rig {
@@ -107,6 +99,7 @@ pub(super) fn draw_of<'a>(
         given: &[],
         shares: &[],
         buffers: &[],
+        bound: 0,
         indices: None,
         count: SceneCount::Direct {
             positions: 0..3,
@@ -250,6 +243,76 @@ struct Moved {{ scale: vec2f, by: vec2f }}
         };
         one_pass(extent, (&WORDS, &NO_WORDS), vec![draw])
     });
+}
+
+/// Vertices are read of their buffers wherever in a block those are bound, their
+/// attributes' words lying together there or not, and past a buffer's last element.
+#[test]
+fn vertices_are_read_alike_wherever_their_buffers_are_bound() {
+    let vertex = "
+struct Placed { @builtin(position) at: vec4f, @location(0) @interpolate(flat) tint: vec4u }
+@vertex fn place(
+    @location(0) at: vec4f,
+    @location(1) tint: vec4u,
+    @location(2) over: vec2u,
+) -> Placed {
+    return Placed(at, tint + vec4u(over, over));
+}";
+    let fragment = "
+@fragment fn paint(@location(0) @interpolate(flat) tint: vec4u) -> @location(0) vec4u {
+    return tint;
+}";
+    // A power of two of pixels, so that every place is one no device rounds.
+    let extent = [64, 32];
+    let targets = [replacing(Format::Rgba32Uint)];
+    let attribute = |location, format, offset| VertexAttribute {
+        location,
+        format,
+        offset,
+    };
+    for (stride, first) in [(48, 0), (48, 4), (40, 0), (44, 8)] {
+        let attributes = [
+            attribute(0, Format::Rgba32Float, first),
+            attribute(1, Format::Rgba32Uint, first + 16),
+            attribute(2, Format::Rg32Uint, first + 32),
+        ];
+        // Six triangles about the picture, the last past what the buffer holds.
+        let mut bytes = vec![0; (first + 15 * stride) as usize + 40];
+        for k in 0..15_u8 {
+            let [across, down] = [k * 7 % 16, k * 5 % 8].map(|at| f32::from(at) * 4.0);
+            let at = [across / 32.0 - 1.0, down / 16.0 - 1.0, 0.5, 1.0];
+            let words = at
+                .map(f32::to_bits)
+                .into_iter()
+                .chain((0..6).map(|word| 40 * u32::from(k) + word));
+            let start = (first + u32::from(k) * stride) as usize;
+            for (word, at) in words.zip((start..).step_by(4)) {
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let form = VertexBuffer {
+            stride,
+            step: VertexStep::Vertex,
+            attributes: &attributes,
+        };
+        let buffers = [(form, &bytes[..])];
+        for bound in [0, 4, 8, 12, 16, 28] {
+            agrees("vertices bound in a block", || {
+                let draw = SceneDraw {
+                    buffers: &buffers,
+                    bound,
+                    targets: &targets,
+                    count: SceneCount::Direct {
+                        positions: 0..18,
+                        base_vertex: 0,
+                        instances: 0..1,
+                    },
+                    ..draw_of(wgsl(vertex), Some(wgsl(fragment)), extent)
+                };
+                one_pass(extent, (&WORDS, &NO_WORDS), vec![draw])
+            });
+        }
+    }
 }
 
 /// A texture minified four times across and twice down is read at its level

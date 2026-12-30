@@ -12,6 +12,7 @@ pub use tairix_shaderir::ir::Binding;
 use crate::cl::MAX_TARGETS;
 use crate::csd::Packing;
 pub use crate::layout::UtileStep;
+use crate::texture::block_step;
 
 /// The most instructions a program holds: with [`MAX_UNIFORMS`], what one
 /// compile sandbox's answer carries.
@@ -276,6 +277,18 @@ pub enum Uniform {
         /// The descriptor.
         element: u32,
     },
+    /// The address `byte` bytes into a binding's descriptor's range where that
+    /// holds `bytes` more whole, and of sixteen bytes of zeros where it does not.
+    Within {
+        /// The binding.
+        binding: u32,
+        /// The descriptor.
+        element: u32,
+        /// How far into it.
+        byte: u32,
+        /// How many bytes from there, all in one block of sixteen.
+        bytes: u32,
+    },
     /// The dispatch's workgroups along an axis.
     Workgroups(Axis),
     /// The id along an axis of the first workgroup of the job running: a
@@ -310,6 +323,10 @@ pub enum Uniform {
     /// The address of sixteen bytes of zeros, which an attribute's elements
     /// past its buffer are read from.
     Zeros,
+    /// Nought where an element of an attribute lies elsewhere in its block than it
+    /// would were its buffer bound at a block's start
+    /// ([`Attribute::on_blocks_at`]).
+    BoundOnBlocks,
     /// A term of what the viewport makes of a vertex's position.
     Viewport(ViewportTerm),
     /// A channel of a draw's blend constant.
@@ -505,6 +522,9 @@ pub struct Attribute {
     /// Whether each of its elements starts a whole number of words into its
     /// memory.
     pub aligned: bool,
+    /// How far into its block its first element starts where its buffer is bound at
+    /// a block's start.
+    pub phase: u8,
 }
 
 impl Attribute {
@@ -516,6 +536,15 @@ impl Attribute {
         let past = bytes.checked_sub(u64::from(element))?;
         let last = past.checked_div(u64::from(self.stride)).unwrap_or(0);
         Some(u32::try_from(last).unwrap_or(u32::MAX))
+    }
+
+    /// Whether, its first element lying at `address`, every one lies in its block
+    /// as it would were its buffer bound at a block's start.
+    #[must_use]
+    pub const fn on_blocks_at(&self, address: u32) -> bool {
+        address
+            .wrapping_sub(self.phase as u32)
+            .is_multiple_of(block_step(self.stride))
     }
 }
 

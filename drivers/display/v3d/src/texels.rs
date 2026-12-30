@@ -254,7 +254,7 @@ impl Transfer<'_> {
 
 /// The range of `ranges` unit `unit` of a clear lies in, each range's levels
 /// a unit each in turn, and the unit's level.
-fn level_of(ranges: &[ImageRange], unit: usize) -> Option<(&ImageRange, u32)> {
+pub(crate) fn level_of(ranges: &[ImageRange], unit: usize) -> Option<(&ImageRange, u32)> {
     let mut left = unit;
     for range in ranges {
         let levels = range.levels as usize;
@@ -268,7 +268,7 @@ fn level_of(ranges: &[ImageRange], unit: usize) -> Option<(&ImageRange, u32)> {
 
 /// The texels along each side of a pixel an image of `desc` is laid out in: a
 /// square of its samples'.
-const fn sides(desc: &ImageDesc) -> u32 {
+pub(crate) const fn sides(desc: &ImageDesc) -> u32 {
     if desc.samples > 1 {
         2
     } else {
@@ -277,7 +277,7 @@ const fn sides(desc: &ImageDesc) -> u32 {
 }
 
 /// An image of `desc` as it is laid out: a sample a texel.
-const fn laid(desc: &ImageDesc) -> ImageDesc {
+pub(crate) const fn laid(desc: &ImageDesc) -> ImageDesc {
     let sides = sides(desc);
     let mut laid = *desc;
     laid.samples = 1;
@@ -468,7 +468,11 @@ fn clear(
 /// The texel a clear of `aspects` of `format` to `value` writes, and the
 /// bits of each texel it keeps: a depth-stencil texel of the V3D's own, its
 /// depth above its stencil, writing one plane alone keeps the other's.
-fn cleared(format: Format, aspects: Aspects, value: ClearValue) -> Option<([u32; 4], u32)> {
+pub(crate) fn cleared(
+    format: Format,
+    aspects: Aspects,
+    value: ClearValue,
+) -> Option<([u32; 4], u32)> {
     if format != Format::Depth24PlusStencil8 {
         return Some((value.texel(format, aspects)?, 0));
     }

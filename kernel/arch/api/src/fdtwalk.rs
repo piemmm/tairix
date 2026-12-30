@@ -248,8 +248,7 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
         // children name as their parent, and of the I²C controller there.
         let mut ancestors = [0u32; MAX_WALK_DEPTH];
         let mut i2c_buses = [None; MAX_WALK_DEPTH];
-        // The interrupt parent the children of the node at each depth inherit.
-        let mut interrupt_parents = [None; MAX_WALK_DEPTH];
+        let mut interrupt_parents = InterruptParents::of(&self.fdt);
         let mut stated = StatedCoherence::new();
 
         // A tree nested beyond the tracked depth is refused as malformed
@@ -261,13 +260,11 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
             if depth == 0 {
                 ancestors[0] = HW_NODE_ROOT_ID;
                 i2c_buses[0] = None;
-                interrupt_parents[0] =
-                    children_interrupt_parent(&node, own_interrupt_parent(&node, None));
                 stated.reach(&node, 0);
                 continue;
             }
 
-            let interrupt_parent = own_interrupt_parent(&node, interrupt_parents[depth - 1]);
+            let interrupt_parent = interrupt_parents.reach(&node, depth);
             let coherence = stated
                 .reach(&node, depth)
                 .unwrap_or(P::DEFAULT_DMA_COHERENCE);
@@ -311,7 +308,6 @@ impl<P: FdtPlatform> PlatformDiscovery for FdtDiscovery<'_, P> {
             }
             ancestors[depth] = ancestor;
             i2c_buses[depth] = i2c_bus;
-            interrupt_parents[depth] = children_interrupt_parent(&node, interrupt_parent);
         }
 
         Ok(())
@@ -506,6 +502,31 @@ fn children_interrupt_parent(node: &Node<'_>, own: Option<u32>) -> Option<u32> {
     if node.property("#interrupt-cells").is_some() {
         node.phandle()
     } else {
+        own
+    }
+}
+
+/// The interrupt parent each depth's node hands down to its children, as a scan
+/// reaches the nodes below the root in tree order.
+pub struct InterruptParents([Option<u32>; MAX_WALK_DEPTH]);
+
+impl InterruptParents {
+    /// Those of `fdt`, its root alone reached.
+    #[must_use]
+    pub fn of(fdt: &Fdt<'_>) -> Self {
+        let mut parents = Self([None; MAX_WALK_DEPTH]);
+        if let Some(Ok(root)) = fdt.nodes().next() {
+            parents.reach(&root, 0);
+        }
+        parents
+    }
+
+    /// The phandle of the effective interrupt parent of `node`, reached at `depth`;
+    /// [`None`] where the tree names none, or past the depth a walk tracks.
+    pub fn reach(&mut self, node: &Node<'_>, depth: usize) -> Option<u32> {
+        let above = depth.checked_sub(1).and_then(|above| self.0.get(above));
+        let own = own_interrupt_parent(node, above.copied().flatten());
+        *self.0.get_mut(depth)? = children_interrupt_parent(node, own);
         own
     }
 }

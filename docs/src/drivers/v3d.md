@@ -191,9 +191,10 @@ carved, then carved into the context's domain in two:
 - what the GPU only reads (`DmaAccess::Read`): the program and the instruction
   the QPU fetches past it, the uniform stream and the word it fetches past
   that, a copy of the push constants where the program reads them through an
-  address, and a 32-byte slot for each state record its lookups read. The
-  kernel's table maps it read-only, so a write the GPU issues there faults and
-  no program rewrites its code, its stream or its states;
+  address, a 32-byte slot for each state record its lookups read, and a block of
+  zeros where it asks for bytes a buffer may not hold. The kernel's table maps it
+  read-only, so a write the GPU issues there faults and no program rewrites its
+  code, its stream or its states;
 - what it writes, where the program takes any: workgroup memory for each of a
   job's workgroups, then a thread's scratch for each thread index of every
   QPU.
@@ -202,9 +203,10 @@ Each part starts a cache line of its own. The stream's entries the pipeline
 knows are written as it is made, a part it does not take named by the
 context's discard line.
 
-A dispatch writes its push constants, each binding's address and range, each
-view's words, each sampler's configuration word and its workgroup counts into
-the stream, and each record's state as its descriptor packs it, under one
+A dispatch writes its push constants, each binding's address and range, the place
+in one of each access the compiler could name, each view's words, each sampler's
+configuration word and its workgroup counts into the stream, and each record's
+state as its descriptor packs it, under one
 lock; a descriptor holding no state, sampler or view a program reads of it
 loses the context, the dispatch running no job. It then runs as compute shader
 dispatch (CSD) jobs. Workgroups are packed into batches of 16 lanes a
@@ -220,7 +222,9 @@ slab, x fastest, which the program finds once at entry: the payload numbers a
 workgroup only by its place in its supergroup, which supergroups the core
 holds at once share. A job starts only once the last is answered, so no two
 share a slot. Buffers are reached through the TMU, every access held to its
-binding's range: one past it reads zero and writes nothing. An indirect
+binding's range: one past it reads zero and writes nothing. A uniform buffer is
+held to it by the block of sixteen bytes, which its size is a multiple of
+(`Limits::uniform_buffer_size_alignment`). An indirect
 dispatch's counts are read from memory as its first job is made, once the jobs
 before it are cleaned; a count of none runs no job, and one past 65535 loses
 the context as a fault. Float operations propagate NaNs.
@@ -250,17 +254,21 @@ four-sample image moves as the one of twice its sides it is laid out as, each
 pixel's samples a square of two texels. A pass's clear of part of a target is
 a move of that part.
 
-A region copied out of a 2D image into a buffer is a frame for each of its
-layers instead where tiles hold it whole (`copies`, `plans/GPU.md` GP9.15): a
-frame of no draws, each of its tiles loaded from the image as it is tiled and
-stored to the buffer in rows, its texels as the unsigned integers of their size,
-which the tile buffer keeps bit for bit. Tiles hold a region whole where it
-starts at a supertile's corner — it may end anywhere, as the frame ends there
-too — and its format is all its texel holds, so not a stencil beside a depth;
-its rows must lie as near as a store states, below 2<sup>20</sup> bytes, and its
-frame's first row at an address. The frame lies in the memory the context keeps
-for its passes, so it runs [beside](#the-engine) what comes after it. Every
-other region is a move, in the order the copy names them.
+Where tiles hold what is copied or cleared of a 2D image whole, a frame for each
+of its layers does it instead (`pictures`, `plans/GPU.md` GP9.15, GP9.16), which
+takes a Pi 4 a fifteenth of the time to copy a picture out: a frame of no draws,
+each of its tiles loaded from an image as it is tiled or from a buffer's rows,
+or cleared, and stored to an image or in a buffer's rows, its texels as the
+unsigned integers of their size, which the tile buffer keeps bit for bit. Tiles
+hold a region whole where it starts at a supertile's corner and ends at one or
+at the edge of the level it lands in — into a buffer it may end anywhere, as the
+frame ends there too — and what is moved is all its texels hold, so not one
+plane of a depth beside a stencil. A region copied between images must lie at
+one place in both, and a buffer's rows as near as a load or a store states,
+below 2<sup>20</sup> bytes, its frame's first at an address. The frame lies in
+the memory the context keeps for its passes, so it runs [beside](#the-engine)
+what comes after it. Everything else is a move, in the order the command names
+it.
 
 The 45 moves are compiled as the driver starts, through one sandbox worker,
 with the draw that averages a pass's samples (`own::OwnPrograms`), and
@@ -328,7 +336,9 @@ loses its context (`Loss::Fault`).
 
 A program fetches its own attributes, through the TMU as a buffer's words are,
 from the element its lane names, held to the last its buffer holds whole: one
-past it reads the zeros. The hardware is given one attribute no program reads,
+past it reads the zeros. Each draw tells it whether its buffers are bound so that
+an element's words lie in their blocks as the pipeline's strides and offsets say
+(`Attribute::on_blocks_at`). The hardware is given one attribute no program reads,
 as it must have one (Broadcom's GFXH-930). An indexed draw's indices are the
 hardware's to fetch, and none of them lies past its buffer, where a Pi 4 reads
 no nought. A record running past it is drawn from a list of its own, which the
@@ -509,9 +519,9 @@ first word last; each is answered by its interrupt.
   records, indices, attributes and what its vertex stages' bindings reach — is
   written by any frame in hand: `lib/gpu` judges it (`Commands::shades_beside`).
   What its fragments read is no bar, as frames are rendered in turn. The frame
-  of a [picture copied out](#copies-and-clears-of-images) is one of these: it
-  shades nothing itself, and what is read from the buffer it lands in waits for
-  it. Everything else — a transfer's frame, which lies in the context's one
+  of a [picture copied or cleared](#copies-and-clears-of-images) is one of these:
+  it shades nothing itself, and what is read from the buffer or image it lands in
+  waits for it. Everything else — a transfer's frame, which lies in the context's one
   arena, and a compute job, which may read anything — runs with nothing beside
   it. A job is answered as its own last frame is rendered, whatever is in hand
   behind it.
@@ -700,7 +710,7 @@ channel its targets have none of.
   shift past the width gives zero, GLSL's minimum, maximum and clamp are a
   comparison and a selection, a float converted to an integer saturates with
   `NaN` as zero, and an access past what its pointer reaches reads zero and
-  writes nothing, checked scalar by scalar. Integer and bit operations,
+  writes nothing, each scalar by itself. Integer and bit operations,
   conversions, comparisons, rounding, sign, minimum, maximum and clamp agree
   with the software device to the bit, every `NaN` alike, as does a float sum,
   difference or product. A float operation reads a subnormal operand as a zero
@@ -768,7 +778,9 @@ channel its targets have none of.
   attribute it reads through the TMU, held to the last element its buffer
   holds whole, as whole words where its pipeline proves them aligned and else
   as the words holding its first and last byte, shifted; and decodes each
-  channel as the software device does. At its end it writes the VPM: for the
+  channel as the software device does. Whole words lying in one block are fetched
+  at once, in a block of code of their own beside one fetching each alone, for a
+  draw whose buffers are bound elsewhere. At its end it writes the VPM: for the
   renderer, a vertex's place on screen, its depth, one over its W and its
   components; for the binner, its clip-space position and place; for either, a
   point's size, held to 1–512.
@@ -809,6 +821,17 @@ channel its targets have none of.
   many places one of its size may start at, worked out once in a block; and an
   index into a run-time array is held to what a pointer reaches by one
   comparison, where the compiler knows the offset it is taken from.
+- **Words moved together** (`compile::runs`, `plans/GPU.md` GP9.13). One access
+  moves up to four words of a lane, wrapping at the end of the block of sixteen
+  bytes it starts in, so a value's words are joined only where its pointer's
+  steps say, for every lane, that one block holds them; two 16-bit scalars are
+  joined into a word where they are one. A load is held to its buffer by its first
+  word, and each other it brings is cleared in a lane whose buffer ends before it.
+  A store joined so writes nothing in a lane its buffer's end cuts, whose words are
+  then stored one by one: a buffer ending where a block does cuts none, and every
+  lane branches past that. An access at a place the compiler knows carries no
+  check: its address comes from the stream, which whoever writes it points at zeros
+  where the buffer does not hold the bytes (`Uniform::Within`).
 - **Images** (`compile::image`, `plans/GPU.md` GP9.7). Each image operation is
   a TMU lookup — its configuration words read from the stream by `wrtmuc`, its
   data and coordinates, then the write issuing it, in one run no thread switch
@@ -1300,9 +1323,10 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   A region whose rows lie past a texel buffer's state moves in pieces that find
   each texel once, each state within a texel buffer's texels from an aligned
   base, and an area a pass clears is one move over every sample of its pixels. A
-  copy out is a frame for each layer of the regions tiles hold whole and compute
-  jobs for the rest, whichever it names first, each loaded from where the image
-  holds it and stored where the buffer lays it. Every move compiles through one
+  copy or a clear is a frame for each layer of what tiles hold whole and compute
+  jobs for the rest, whichever it names first, each loaded from where one side
+  holds it and stored where the other lays it, every sample of an image of four
+  among them. Every move compiles through one
   worker onto lines of its own, and a context's reach keeps a block of its
   largest allocation whole beside its arena and the driver's own programs. The
   device's statement is held format by format.
@@ -1440,7 +1464,7 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   stored, by buffers of their own, or painting from either, leave the software
   device's pictures in whatever order the GPU's queues run, frames binned beside
   others' rendering among them. A frame waits for the one before it only where
-  its vertices are read from what that stores, a picture's copy out among them;
+  its vertices are read from what that stores, a picture's copy or clear among them;
   a compute job runs alone; a job is answered as its own last frame ends; no
   more jobs or frames are in hand than the engine and their memory hold; none
   begins beside another while memory of its context waits to be given back,

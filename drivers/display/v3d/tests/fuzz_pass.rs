@@ -360,6 +360,8 @@ struct OwnedDraw {
     /// Whether its tests are asked for first, where it stores.
     stores: Option<bool>,
     layout: Vec<Fed>,
+    /// How many bytes into their memory those are bound.
+    bound: usize,
     indices: Option<(IndexFormat, Vec<u8>)>,
     count: OwnedCount,
     topology: Topology,
@@ -1011,6 +1013,7 @@ impl Attached<'_> {
             shares: shares.into_iter().collect(),
             stores: stores.then_some(first),
             layout,
+            bound: 4 * rng.below(8),
             indices,
             count,
             topology,
@@ -1234,6 +1237,7 @@ impl OwnedDraw {
             given: &self.given,
             shares: &self.shares,
             buffers: &borrowed.buffers,
+            bound: self.bound,
             indices: self
                 .indices
                 .as_ref()

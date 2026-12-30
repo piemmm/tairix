@@ -39,12 +39,6 @@ pub(crate) mod hvs {
     }
     pub const DISPCTRL_SCLEIRQ: u32 = 1;
 
-    pub const DISPSTAT: usize = 0x04;
-    /// A channel finished compositing a frame; written as one to clear.
-    pub const fn dispstat_eof(channel: usize) -> u32 {
-        1 << (8 + 8 * channel)
-    }
-
     pub const DISPECTRL: usize = 0x0C;
     pub const DISPECTRL_DSP2_MUX: u32 = 1 << 31;
     pub const DISPDITHER: usize = 0x14;
@@ -142,7 +136,14 @@ pub(crate) mod pv {
     pub const VERTB: usize = 0x18;
     pub const VERTA_EVEN: usize = 0x1C;
     pub const VERTB_EVEN: usize = 0x20;
+    /// Which of its events a valve raises its interrupt for.
     pub const INTEN: usize = 0x24;
+    /// Those met since each was last written as one.
+    pub const INTSTAT: usize = 0x28;
+    /// A frame's first line is sent.
+    pub const INT_VACT_START: u32 = 1 << 6;
+    /// Its last has been: the vertical front porch starts.
+    pub const INT_VFP_START: u32 = 1 << 7;
     pub const MUX_CFG: usize = 0x34;
     /// RGB pixels pass to the encoder unswapped.
     pub const MUX_CFG_NO_SWAP: u32 = 8 << 2;

@@ -42,7 +42,7 @@ fn program(
 }
 
 /// One uniform of every kind a program reads.
-const EVERY: [Uniform; 22] = [
+const EVERY: [Uniform; 24] = [
     Uniform::Constant(7),
     Uniform::Push(4),
     Uniform::PushAddress,
@@ -54,6 +54,12 @@ const EVERY: [Uniform; 22] = [
     Uniform::Range {
         binding: 1,
         element: 0,
+    },
+    Uniform::Within {
+        binding: 1,
+        element: 1,
+        byte: 8,
+        bytes: 4,
     },
     Uniform::Workgroups(Axis::Y),
     Uniform::WorkgroupBase(Axis::Z),
@@ -79,6 +85,7 @@ const EVERY: [Uniform; 22] = [
     Uniform::Attribute(1),
     Uniform::AttributeLast(1),
     Uniform::Zeros,
+    Uniform::BoundOnBlocks,
     Uniform::Viewport(ViewportTerm::ZScale),
     Uniform::BlendConstant {
         channel: 2,
@@ -187,9 +194,11 @@ fn each_entry_of_the_stream_has_one_writer() {
             Supplier::Dispatch,
             Supplier::Dispatch,
             Supplier::Dispatch,
+            Supplier::Dispatch,
             Supplier::Job(Axis::Z),
             Supplier::Dispatch,
             Supplier::Dispatch,
+            Supplier::Draw,
             Supplier::Draw,
             Supplier::Draw,
             Supplier::Draw,
@@ -256,6 +265,73 @@ fn each_part_of_a_pipeline_s_memory_starts_a_line_of_its_own() {
         parts.work,
         parts.scratch + u64::from(THREAD_SLOTS) * u64::from(QPUS) * 48
     );
+}
+
+/// A program asking for bytes a buffer may not hold keeps a block of zeros, past all
+/// else the GPU only reads.
+#[test]
+fn a_program_told_where_it_may_read_keeps_a_block_of_zeros() {
+    let within = Uniform::Within {
+        binding: 0,
+        element: 0,
+        byte: 16,
+        bytes: 16,
+    };
+    let mut asking = program(3, vec![within, Uniform::PushAddress], 0, 0);
+    let parts = Parts::of(&asking, 0, 20, QPUS);
+    let copied = parts.push.expect("a copy") + 20;
+    assert_eq!(parts.zeros, copied.next_multiple_of(16));
+    assert_eq!(parts.read, parts.zeros + 16);
+    asking.records = vec![Record {
+        binding: 0,
+        element: 0,
+        kind: RecordKind::Texels,
+    }];
+    let parts = Parts::of(&asking, 0, 20, QPUS);
+    assert_eq!(parts.zeros, parts.records + u64::from(RECORD_BYTES));
+    assert_eq!(parts.shifted(4096).zeros, parts.zeros + 4096);
+}
+
+/// The bytes a program asks for are given where its descriptor holds them whole, and
+/// else as the zeros.
+#[test]
+fn bytes_a_buffer_does_not_hold_whole_are_read_from_the_zeros() {
+    /// Two buffers, of 24 bytes and of 48.
+    struct Buffers;
+    impl Descriptors for Buffers {
+        fn memory(&self, binding: u32, element: u32) -> Option<(u32, u32)> {
+            [(0x4000, 24), (0x8000, 48)]
+                .get(element as usize)
+                .copied()
+                .filter(|_| binding == 1)
+        }
+        fn view(&self, _: u32, _: u32) -> Option<ViewWords> {
+            None
+        }
+        fn state(&self, _: RecordKind, _: u32, _: u32) -> Option<StateWords> {
+            None
+        }
+        fn unnormalized(&self, _: u32, _: u32) -> Option<bool> {
+            None
+        }
+    }
+    let zeros = 0x60;
+    let read = |element, byte, bytes| {
+        let within = Uniform::Within {
+            binding: 1,
+            element,
+            byte,
+            bytes,
+        };
+        given(within, &Buffers, &[], ((&[], 0), zeros))
+    };
+    assert_eq!(read(0, 0, 16), Some(0x4000));
+    assert_eq!(read(0, 16, 8), Some(0x4010));
+    assert_eq!(read(0, 16, 12), Some(zeros), "in part");
+    assert_eq!(read(0, 32, 16), Some(zeros), "none of them");
+    assert_eq!(read(1, 32, 16), Some(0x8020));
+    assert_eq!(read(1, u32::MAX - 3, 4), Some(zeros), "past every address");
+    assert_eq!(read(2, 0, 4), None, "no such descriptor");
 }
 
 #[test]

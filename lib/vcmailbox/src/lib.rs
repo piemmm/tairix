@@ -99,14 +99,18 @@ pub const DISPLAY_ENGINE_KEY: HwMatchKey = compatible_key!(DISPLAY_ENGINE_COMPAT
 ///
 /// The device tree leaves the wiring implicit, so the aarch64 port states it
 /// on the engine's node — the pixel valve's register window, named
-/// [`Self::window`], and a link named [`Self::link`] to the encoder it feeds —
-/// and the engine's driver finds each output by those names.
+/// [`Self::window`], its interrupt, the [`Self::interrupt`]th, and a link named
+/// [`Self::link`] to the encoder it feeds — and the engine's driver finds each
+/// output by those.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EngineOutput {
     /// The name the valve's window carries.
     pub window: &'static [u8],
     /// The name the encoder's link carries.
     pub link: &'static [u8],
+    /// The place the valve's interrupt takes among the engine's node's, after the
+    /// one the node has itself.
+    pub interrupt: u32,
     /// The pixel valve's `compatible`.
     pub valve: &'static [u8],
     /// The HDMI encoder's `compatible`.
@@ -119,12 +123,14 @@ pub const ENGINE_OUTPUTS: [EngineOutput; 2] = [
     EngineOutput {
         window: b"valve2",
         link: b"hdmi0",
+        interrupt: 1,
         valve: b"brcm,bcm2711-pixelvalve2",
         encoder: b"brcm,bcm2711-hdmi0",
     },
     EngineOutput {
         window: b"valve4",
         link: b"hdmi1",
+        interrupt: 2,
         valve: b"brcm,bcm2711-pixelvalve4",
         encoder: b"brcm,bcm2711-hdmi1",
     },
@@ -140,6 +146,10 @@ const _: () = {
             "an output's names fit a window and a link"
         );
         at += 1;
+        assert!(
+            output.interrupt as usize == at,
+            "each valve's interrupt has a place of its own, past the node's"
+        );
     }
 };
 

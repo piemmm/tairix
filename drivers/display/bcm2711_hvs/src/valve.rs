@@ -26,6 +26,8 @@ pub struct ValveKind {
     pub window: &'static [u8],
     /// The name of the node's link to the encoder it feeds.
     pub encoder: &'static [u8],
+    /// The place its interrupt takes among the engine's node's.
+    pub interrupt: u32,
     /// The HVS output it reads.
     pub output: Output,
     /// The HVS channel the engine feeds that output from.
@@ -51,6 +53,10 @@ const STOP_BUDGET_US: u64 = 1_000;
 /// How long a stopped valve's last pixels are given to leave the FIFO between
 /// it and the encoder before the valve is reset.
 const DRAIN_US: u32 = 20_000;
+
+/// The events a valve is watched for: a frame's end, about which the HVS takes up
+/// the list it composites next, and the next one's first line, by which it has.
+const FRAME_EVENTS: u32 = reg::INT_VFP_START | reg::INT_VACT_START;
 
 /// A valve behind its window.
 pub(crate) struct Valve<R> {
@@ -106,8 +112,27 @@ impl<R: RegisterBlock> Valve<R> {
         Ok(stopped)
     }
 
-    /// Disable the valve and clear its FIFO; it raises no interrupt, which
-    /// the engine has no use for.
+    /// Raise an interrupt as each frame ends and as the next begins, or raise none.
+    /// What passed before it was watched is no frame's end.
+    pub fn watch_frames(&self, on: bool) -> Result<(), DriverError> {
+        if on {
+            self.regs.write32(reg::INTSTAT, FRAME_EVENTS)?;
+        }
+        self.regs
+            .write32(reg::INTEN, if on { FRAME_EVENTS } else { 0 })
+    }
+
+    /// Clear what the valve raised, answering whether a frame ended since last
+    /// asked.
+    pub fn take_frame_end(&self) -> Result<bool, DriverError> {
+        let met = self.regs.read32(reg::INTSTAT)? & FRAME_EVENTS;
+        if met != 0 {
+            self.regs.write32(reg::INTSTAT, met)?;
+        }
+        Ok(met & reg::INT_VFP_START != 0)
+    }
+
+    /// Disable the valve and clear its FIFO; it raises no interrupt.
     pub fn reset(&self) -> Result<(), DriverError> {
         self.regs.write32(reg::INTEN, 0)?;
         self.modify(reg::CONTROL, reg::CONTROL_EN, 0)?;

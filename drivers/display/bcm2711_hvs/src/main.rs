@@ -3,8 +3,8 @@
 //! serve, it hosts the kernel console on memory the kernel owns, tells the
 //! firmware the display is the ARM's, takes the pipes over and serves the
 //! seat's display for the life of the process: its presenter's buffers
-//! carved under the node's DMA window, its latches heard on the HVS's
-//! interrupt.
+//! carved under the node's DMA window, its latches heard on the pixel valves'
+//! interrupts.
 //!
 //! On the host it is an inert stub so the workspace build, clippy and fmt
 //! still cover the file.
@@ -19,14 +19,15 @@ mod program {
     use tairix_abi::driver::mailbox::MailboxChannel;
     use tairix_abi::driver::{named_register_window, DeviceWake, DmaReach};
     use tairix_abi::hwlink::{LinkRequest, LinkRole};
+    use tairix_abi::hwtree::dma_carve_window;
     use tairix_abi::hwtree::HwResource;
-    use tairix_abi::hwtree::{dma_carve_window, HwResourceKind};
     use tairix_abi::MmioMapper;
     use tairix_abi::{DriverError, Errno, HwProperty, HW_NODE_MAX_RESOURCES};
     use tairix_display::service::serve;
     use tairix_display::RtDeviceMemory;
     use tairix_drv_display_bcm2711_hvs::{
-        Engine, Parts, Record, Surface, HVS_WINDOW, OUTPUTS_MAX, REQUIRED_CAPABILITIES, VALVES,
+        Engine, Parts, Record, Surface, ValveKind, HVS_WINDOW, OUTPUTS_MAX, REQUIRED_CAPABILITIES,
+        VALVES,
     };
     use tairix_drvrt::exit::{end, step, DriverExit};
     use tairix_drvrt::serve::log_event;
@@ -286,13 +287,13 @@ mod program {
         })
     }
 
-    /// The HVS's interrupt, bound to wake the engine at a frame's end; `None`,
-    /// recorded, where it cannot be. A present is still latched without it,
-    /// and completed at the display service's deadline instead.
-    fn frame_ends(granted: &[HwResource]) -> Option<DeviceWake> {
+    /// The interrupt of the valve of `kind`, bound to wake the engine at its frames'
+    /// ends and starts; `None`, recorded, where it cannot be. A present is still
+    /// latched without it, and completed at the display service's deadline instead.
+    fn frame_ends(granted: &[HwResource], kind: &ValveKind) -> Option<DeviceWake> {
         let bound = granted
             .iter()
-            .find(|resource| resource.kind() == Some(HwResourceKind::Irq))
+            .find(|resource| resource.interrupt_position() == Some(kind.interrupt))
             .and_then(|line| u32::try_from(line.base()).ok())
             .map(tairix_rt::irq_bind)
             .and_then(|handle| u64::try_from(handle).ok());
@@ -300,8 +301,11 @@ mod program {
             log_event(
                 Level::Warn,
                 FRAME_ENDS_UNHEARD,
-                "display: the HVS's interrupt could not be bound; presents complete at the service's deadline",
-                &[],
+                "display: a pixel valve's interrupt could not be bound; its presents complete at the service's deadline",
+                &[Field {
+                    key: "valve",
+                    value: FieldValue::Bytes(kind.window),
+                }],
             );
         }
         bound.map(DeviceWake::Irq)
@@ -347,20 +351,22 @@ mod program {
                 &[step("display: the node names no HVS window and core clock")],
             );
         };
-        // Each output's encoder wakes the engine when its connector moves.
+        // Each output's encoder wakes the engine when its connector moves, and its
+        // valve as its frames pass.
         let mut valves = ArrayVec::<_, OUTPUTS_MAX>::new();
-        let mut wakes = ArrayVec::<DeviceWake, { OUTPUTS_MAX + 1 }>::new();
+        let mut wakes = ArrayVec::<DeviceWake, { 2 * OUTPUTS_MAX }>::new();
         for kind in VALVES {
             let (Some(window), Some(link)) = (map(kind.window), encoder(kind.encoder)) else {
                 continue;
             };
             let client = EncoderClient::new(RtLinkCall::new(link.endpoint()), link);
-            if valves.try_push((window, kind, client)).is_err()
-                || wakes
-                    .try_push(DeviceWake::CallReply(link.endpoint()))
-                    .is_err()
-            {
+            if valves.try_push((window, kind, client)).is_err() {
                 break;
+            }
+            let moved = Some(DeviceWake::CallReply(link.endpoint()));
+            for wake in [moved, frame_ends(&granted, &kind)].into_iter().flatten() {
+                // Room for both of every output's was made.
+                let _ = wakes.try_push(wake);
             }
         }
         let Some((alloc, budget)) = carving(&host, &granted) else {
@@ -371,16 +377,6 @@ mod program {
                 )],
             );
         };
-        if let Some(wake) = frame_ends(&granted) {
-            if wakes.try_push(wake).is_err() {
-                return end(
-                    DriverExit::NoResources,
-                    &[step(
-                        "display: the frame-end interrupt has no room to wake the engine",
-                    )],
-                );
-            }
-        }
         let console = match adopt_console(&host, &granted) {
             Ok(console) => console,
             Err(code) => return code,

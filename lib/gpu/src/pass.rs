@@ -23,7 +23,7 @@ use crate::memory::overlaps;
 use crate::model::{BindSetKey, BufferKey, BufferState, ContextState, RenderPipelineKey, ViewKey};
 use crate::objects::ImageView;
 use crate::render::{RenderPipeline, RenderPipelineState};
-use crate::resource::ViewState;
+use crate::resource::{ImageState, ViewState};
 use crate::wire::{put_key, take_key, Reader, Wire, Writer};
 use crate::{Error, MAX_DISPATCH_SETS, MAX_PUSH_BYTES, MAX_SUBMISSION_COMMANDS};
 
@@ -925,7 +925,7 @@ impl<B: Backend> PassWork<B> {
         Some(Written {
             attachments,
             stored: storing_sets(self.draws.get(drawn)?)?,
-            copied: None,
+            moved: None,
         })
     }
 
@@ -971,8 +971,8 @@ pub(crate) struct Written<'w, B: Backend> {
     attachments: ArrayVec<Touched, { 2 * MAX_PASS_ATTACHMENTS + 1 }>,
     /// The bind sets of the draws whose stages may store.
     stored: ArrayVec<&'w Arc<BindSetState<B>>, MAX_STORING_SETS>,
-    /// The memory and bytes of the buffer a copy lands in.
-    copied: Option<(usize, Range<u64>)>,
+    /// The memory a copy or a clear writes, and the bytes it may.
+    moved: Option<(usize, Range<u64>)>,
 }
 
 impl<B: Backend> Written<'_, B> {
@@ -981,25 +981,25 @@ impl<B: Backend> Written<'_, B> {
         let memory = identity(memory);
         let mut attachments = self.attachments.iter();
         let mut stored = self.stored.iter();
-        let mut copied = self.copied.iter();
+        let mut moved = self.moved.iter();
         attachments.any(|held| held.meets_bytes(memory, span))
             || stored.any(|held| held.reach.stores_meet(memory, span))
-            || copied.any(|(into, all)| *into == memory && overlaps(all, span))
+            || moved.any(|(into, all)| *into == memory && overlaps(all, span))
     }
 
     /// Whether it writes anything `set`'s vertex stage sees.
     fn meets_seen(&self, set: &BindSetState<B>) -> bool {
         let mut attachments = self.attachments.iter();
         let mut stored = self.stored.iter();
-        let mut copied = self.copied.iter();
+        let mut moved = self.moved.iter();
         attachments.any(|held| set.reach.vertex_meets(held))
             || stored.any(|held| set.reach.vertex_meets_stores(&held.reach))
-            || copied.any(|(into, all)| set.reach.vertex_meets_span(*into, all))
+            || moved.any(|(into, all)| set.reach.vertex_meets_span(*into, all))
     }
 
     /// How many places a span is looked for in it.
     fn places(&self) -> usize {
-        self.attachments.len() + self.stored.len() + usize::from(self.copied.is_some())
+        self.attachments.len() + self.stored.len() + usize::from(self.moved.is_some())
     }
 
     /// How many parts are looked for to tell what `set`'s vertex stage sees from
@@ -1011,12 +1011,20 @@ impl<B: Backend> Written<'_, B> {
     }
 
     /// What a copy into `buffer` writes: any of it.
-    pub(crate) fn copy_into(buffer: &BufferState<B>) -> Self {
-        let all = buffer.offset..buffer.offset + buffer.size;
+    pub(crate) fn into_buffer(buffer: &BufferState<B>) -> Self {
+        Self::moving(&buffer.memory, (buffer.offset, buffer.size))
+    }
+
+    /// What a copy into `image` or its clear writes: any of where it is placed.
+    pub(crate) fn into_image(image: &ImageState<B>) -> Self {
+        Self::moving(&image.memory, (image.offset, image.size))
+    }
+
+    fn moving(memory: &Arc<B::Memory>, (offset, size): (u64, u64)) -> Self {
         Self {
             attachments: ArrayVec::new(),
             stored: ArrayVec::new(),
-            copied: Some((identity(&buffer.memory), all)),
+            moved: Some((identity(memory), offset..offset.saturating_add(size))),
         }
     }
 }

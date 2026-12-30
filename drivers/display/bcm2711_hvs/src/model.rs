@@ -86,16 +86,27 @@ impl Model {
         }
     }
 
-    /// `channel` finishes compositing a frame: its end is raised in the
-    /// status, and answered whether its interrupt is enabled.
-    pub fn frame_end(&self, channel: usize) -> bool {
-        let status = self.read(None, hvs::DISPSTAT) | hvs::dispstat_eof(channel);
-        self.set(None, hvs::DISPSTAT, status);
-        self.read(None, hvs::DISPCTRL) & hvs::dispctrl_dspeieof(channel) != 0
+    /// Valve `at` meets `event`, answering whether it raises its interrupt for it.
+    fn meets(&self, at: usize, event: u32) -> bool {
+        let met = self.read(Some(at), pv::INTSTAT) | event;
+        self.set(Some(at), pv::INTSTAT, met);
+        self.read(Some(at), pv::INTEN) & event != 0
     }
 
-    /// One whole frame on `channel`: it ends, and the next starts, latching
-    /// what it was told to. Answers whether the end raised an interrupt.
+    /// Valve `at` has sent its frame's last line: whether it raised its interrupt.
+    pub fn frame_end(&self, at: usize) -> bool {
+        self.meets(at, pv::INT_VFP_START)
+    }
+
+    /// Valve `at` sends a frame's first line, which its channel has composited:
+    /// whether it raised its interrupt.
+    pub fn first_line(&self, at: usize) -> bool {
+        self.meets(at, pv::INT_VACT_START)
+    }
+
+    /// Between two frames of the output `channel` and its valve are: one ends, and
+    /// the channel takes up what it was told to for the next. Answers whether the
+    /// end raised an interrupt.
     pub fn next_frame(&self, channel: usize) -> bool {
         let raised = self.frame_end(channel);
         self.frame(channel);
@@ -142,9 +153,9 @@ impl RegisterBlock for Block {
         state.writes.push((self.1, offset, value));
         match self.1 {
             None if (hvs::displact(0)..=hvs::displact(2)).contains(&offset) => {}
-            // Status bits are cleared by writing them as one.
-            None if offset == hvs::DISPSTAT => state.hvs[offset / 4] &= !value,
             None => state.hvs[offset / 4] = value,
+            // Status bits are cleared by writing them as one.
+            Some(index) if offset == pv::INTSTAT => state.valves[index][offset / 4] &= !value,
             Some(index) => {
                 let stuck = state.stuck == Some(index) && offset == pv::V_CONTROL;
                 let old = state.valves[index][offset / 4];

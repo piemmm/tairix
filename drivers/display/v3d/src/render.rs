@@ -40,6 +40,7 @@ use crate::program::{
     SECTOR_BYTES, THREAD_SLOTS,
 };
 use crate::target::ColourForm;
+use crate::texture::block_phase;
 
 /// The packets a pipeline encodes once: which targets it blends into and how
 /// each is, the runs of each of three kinds of varying flags, and one each of
@@ -348,6 +349,7 @@ impl<'a> Described<'a> {
                         aligned: [bound, buffer.stride, attribute.offset]
                             .iter()
                             .all(|bytes| bytes.is_multiple_of(4)),
+                        phase: block_phase(attribute.offset),
                     },
                 }
             }));

@@ -1,6 +1,6 @@
 //! Where a byte of a shape read back lies.
 
-use super::{place, PARTS, SHAPES};
+use super::{place, PARTS, REFILLED, SHAPES};
 
 #[test]
 fn a_byte_read_back_lies_in_its_level_and_layer() {
@@ -43,7 +43,7 @@ fn a_byte_of_a_part_read_back_lies_where_its_texel_does_in_the_whole() {
 /// Every part lies within its shape's first level.
 #[test]
 fn every_part_lies_within_its_shape() {
-    for (index, [x, y], [width, height]) in PARTS {
+    for (index, [x, y], [width, height]) in PARTS.into_iter().chain(REFILLED) {
         let extent = SHAPES[index].extent;
         assert!(x + width <= extent.width && y + height <= extent.height);
         assert_eq!(extent.depth, 1);

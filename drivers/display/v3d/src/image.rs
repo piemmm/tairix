@@ -15,7 +15,7 @@ use tairix_gpu::{
 use tairix_spirv::Component;
 
 use crate::backend::V3dMemory;
-use crate::cl::{Decimate, ImageFormat, MemoryFormat, TileBuffer, Transfer};
+use crate::cl::{Decimate, ImageFormat, MemoryFormat, TileBuffer, Transfer, PADDING_STATED};
 use crate::layout::{ImageLayout, Level, Shape, UTILE_STEPS};
 use crate::platform::{Carve, Platform};
 use crate::program::{RecordKind, ViewField};
@@ -116,6 +116,16 @@ impl V3dImage {
         let (_, rows) = self.layout.shape().texel.block();
         matches!(level.tiling, MemoryFormat::Uif | MemoryFormat::UifXor)
             .then_some((level.padded_height / rows, rows))
+    }
+
+    /// The padded height of `level` in UIF blocks, where it lies far enough past
+    /// what a frame of `height` pixels implies to be stated as its tiles are cleared.
+    pub(crate) fn stated_padding(&self, level: u32, height: u32) -> u32 {
+        self.uif_blocks(level)
+            .filter(|&(blocks, rows)| {
+                blocks.saturating_sub(height.div_ceil(rows)) >= PADDING_STATED
+            })
+            .map_or(0, |(blocks, _)| blocks)
     }
 
     /// Level `level` of layer `layer` moved to or from `buffer`, its texels held
@@ -335,10 +345,9 @@ impl V3dView {
         (self.words.width, self.words.height)
     }
 
-    /// The padded height of its first level in UIF blocks, and the rows of
-    /// texels of each; `None` for one tiled otherwise.
-    pub(crate) fn uif_blocks(&self) -> Option<(u32, u32)> {
-        self.image.uif_blocks(self.first.0)
+    /// As [`V3dImage::stated_padding`] of its first level.
+    pub(crate) fn stated_padding(&self, height: u32) -> u32 {
+        self.image.stated_padding(self.first.0, height)
     }
 
     /// The samples a texel of its image holds.

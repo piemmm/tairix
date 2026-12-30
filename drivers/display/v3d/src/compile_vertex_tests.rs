@@ -15,16 +15,18 @@ use tairix_gpu::{
 };
 use tairix_spirv::Component;
 
-use super::tests::{admitted_text, try_compiled_for};
+use super::tests::{admitted_text, try_compiled_for, wgsl};
 use super::Refusal;
 use crate::model::{listing, run_vertices, Lanes, Memory, Reach, Supply, VertexBatch, N};
 use crate::program::{
     Attribute, Form, Gives, Program, Setting, VertexForm, VertexSetting, LANES, MAX_POINT_SIZE,
     PLACE_ROWS, SHADED_ROWS,
 };
+use crate::qpu::{Dest, Instruction, Magic};
 use crate::scene_tests::{
     drawn_by_software, filling, replacing, whole, words_of, FILLED, ONE_SAMPLE,
 };
+use crate::texture::block_phase;
 
 /// The vertices and the instances a test draws, each vertex a point on a
 /// pixel of its own: its number's low bits along a row, its instance's down.
@@ -232,6 +234,7 @@ impl Source {
             stride: self.stride,
             instanced: self.instanced,
             aligned: (self.stride | self.offset | self.start).is_multiple_of(4),
+            phase: block_phase(self.offset),
         }
     }
 }
@@ -264,7 +267,7 @@ fn supplied(sources: &[Source], (vertex_base, instance_base): (u32, u32)) -> (Me
     };
     put(&mut memory, ZEROS, &[0; 16]);
     let mut at = ATTRIBUTES;
-    let mut attributes = Vec::new();
+    let (mut attributes, mut on_blocks) = (Vec::new(), true);
     for source in sources {
         let start = at + source.start;
         put(&mut memory, start, &source.bytes);
@@ -273,7 +276,11 @@ fn supplied(sources: &[Source], (vertex_base, instance_base): (u32, u32)) -> (Me
             .checked_sub(u64::from(source.offset))
             .and_then(|bytes| source.attribute(0).last(bytes));
         attributes.push(match last {
-            Some(last) => (start + source.offset, last),
+            Some(last) => {
+                let first = start + source.offset;
+                on_blocks &= source.attribute(0).on_blocks_at(first);
+                (first, last)
+            }
             None => (ZEROS, 0),
         });
         at = (start + u32::try_from(source.bytes.len()).expect("small")).next_multiple_of(0x100);
@@ -283,6 +290,7 @@ fn supplied(sources: &[Source], (vertex_base, instance_base): (u32, u32)) -> (Me
         instance_base,
         attributes,
         zeros: ZEROS,
+        on_blocks,
         scratch: 0x2_0000,
         discard: 0x3_0000,
         viewport: [256.0 * 8.0, 256.0 * 8.0, 1.0, 0.0],
@@ -396,6 +404,7 @@ fn given_by_software(
         given: &[],
         shares: &[],
         buffers: &buffers,
+        bound: 0,
         indices: Some((tairix_gpu::IndexFormat::U32, &indices)),
         count: SceneCount::Direct {
             positions: 0..SIDE,
@@ -529,6 +538,146 @@ fn every_format_is_fetched_as_the_software_device_fetches_it() {
         }
     }
     assert_eq!(read, 39, "each storage format's");
+}
+
+/// How many TMU accesses `program`'s code makes.
+fn accesses(program: &Program) -> usize {
+    let issues = |&word: &u64| {
+        let Ok(Instruction::Alu(alu)) = Instruction::decode(word) else {
+            return false;
+        };
+        [alu.add.dest, alu.mul.dest]
+            .into_iter()
+            .flatten()
+            .any(|dest| matches!(dest, Dest::Magic(Magic::Tmua | Magic::Tmuau)))
+    };
+    program.code.iter().filter(|word| issues(word)).count()
+}
+
+/// Whole words of an attribute lying in one block are loaded together where its
+/// buffer is bound so that they do, and one at a time where it is not, wherever it
+/// starts.
+#[test]
+fn an_attribute_is_fetched_alike_wherever_its_buffer_is_bound() {
+    for (format, strides) in [
+        (Format::Rgba32Float, [0, 16, 20, 24, 32, 40]),
+        (Format::Rgba32Uint, [0, 16, 28, 36, 44, 48]),
+        (Format::Rg32Sint, [0, 8, 12, 16, 20, 24]),
+        (Format::Rgba16Uint, [0, 8, 12, 16, 20, 24]),
+    ] {
+        for stride in strides {
+            for offset in [0, 4, 8, 12] {
+                for start in [0, 4, 8, 12] {
+                    let source = |format, seed| Source {
+                        format,
+                        stride,
+                        instanced: false,
+                        start,
+                        offset,
+                        bytes: bytes((offset + stride * SIDE + 16) as usize, seed),
+                    };
+                    let beside = source(Format::R32Uint, 5);
+                    let sources = [source(format, 3), beside];
+                    fetched_alike(&sources, (0, 0), Width::Thirty2);
+                }
+            }
+        }
+    }
+}
+
+/// The accesses a stage's attributes take: of a buffer bound at a block's start, and
+/// of one that is not, where the two differ.
+#[test]
+fn an_attribute_s_words_are_one_access_where_every_element_s_lie_in_one_block() {
+    let made = |stride, offset, start| {
+        let source = Source {
+            format: Format::Rgba32Uint,
+            stride,
+            instanced: false,
+            start,
+            offset,
+            bytes: Vec::new(),
+        };
+        let setting = VertexSetting {
+            attributes: vec![source.attribute(0)],
+            points: false,
+            gives: Gives::Shaded((0..4).map(|component| (0, component)).collect()),
+        };
+        accesses(&compiled(
+            &passing(&[Component::Uint], Width::Thirty2),
+            &setting,
+        ))
+    };
+    let apart = 4;
+    assert_eq!(made(16, 0, 0), 1 + apart);
+    assert_eq!(made(0, 0, 0), 1 + apart);
+    assert_eq!(made(48, 4, 0), 2 + apart, "three words, then one");
+    assert_eq!(made(24, 8, 0), 2 + apart, "two in each half of a block");
+    assert_eq!(made(24, 4, 0), 3 + apart, "one, two and one");
+    assert_eq!(made(20, 0, 0), apart, "anywhere in a block");
+    // Each word lies in two that are read whole.
+    assert_eq!(made(16, 0, 1), 2 * apart);
+
+    // Only the words a stage reads are loaded.
+    let source = "
+@vertex fn main(@location(0) at: vec3<f32>, @location(1) over: vec2<f32>)
+    -> @builtin(position) vec4<f32> {
+    return vec4(at.yz, over.x, 1.0);
+}";
+    let attribute = |location, offset| Attribute {
+        location,
+        format: Format::Rgba32Float,
+        stride: 32,
+        instanced: false,
+        aligned: true,
+        phase: block_phase(offset),
+    };
+    let setting = Setting::Vertex(VertexSetting {
+        attributes: vec![attribute(0, 0), attribute(1, 16)],
+        points: false,
+        gives: Gives::Place,
+    });
+    let program = try_compiled_for(&wgsl(source), &setting).expect("compiled");
+    assert_eq!(accesses(&program), (1 + 1) + (2 + 1));
+    // One word of each lies together with no other, so there is one way to load it.
+    let source = "
+@vertex fn main(@location(0) at: vec3<f32>, @location(1) over: vec2<f32>)
+    -> @builtin(position) vec4<f32> {
+    return vec4(at.x, over.y, 0.0, 1.0);
+}";
+    let program = try_compiled_for(&wgsl(source), &setting).expect("compiled");
+    assert_eq!(accesses(&program), 1 + 1);
+}
+
+/// Every element lies in its block as it would were its buffer bound at a block's
+/// start exactly where the first is said to.
+#[test]
+fn a_first_element_tells_where_every_other_lies_in_its_block() {
+    for stride in 0..=64 {
+        for offset in 0..32 {
+            let source = Source {
+                format: Format::Rg8Uint,
+                stride,
+                instanced: false,
+                start: 0,
+                offset,
+                bytes: Vec::new(),
+            };
+            let attribute = source.attribute(0);
+            // What any number of strides leaves known of a place in a block.
+            let kept = (1..=16u32).rfind(|kept| 16 % kept == 0 && stride % kept == 0);
+            let kept = kept.expect("one");
+            for bound in 0x1000..0x1010 {
+                let first = bound + offset;
+                let alike = (0..17).all(|k| (first + k * stride) % kept == offset % kept);
+                assert_eq!(
+                    attribute.on_blocks_at(first),
+                    alike,
+                    "every {stride} from {offset}, bound at {bound:#x}"
+                );
+            }
+        }
+    }
 }
 
 /// Attributes of buffers of their own: one stepped by its vertex, one by its

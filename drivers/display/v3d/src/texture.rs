@@ -499,6 +499,22 @@ pub(crate) const ACCESS_OP: Field<4, u32> = Field::new(3);
 pub(crate) const ACCESS_PER_LANE: Field<1, u32> = Field::new(7);
 pub(crate) const ACCESS_PAST: u32 = 0xffff_ff00;
 
+/// The bytes of the block an access of several words stays in: past its end one
+/// comes round to its start (Mesa's `mem_vectorize_callback`).
+pub(crate) const ACCESS_BLOCK_BYTES: u32 = 16;
+
+/// The most bytes, a power of two, that every step of `stride` keeps a byte's place
+/// in its block over: a block's where each is a whole number of them.
+pub(crate) const fn block_step(stride: u32) -> u32 {
+    1 << (stride | ACCESS_BLOCK_BYTES).trailing_zeros()
+}
+
+/// How far into its block a byte `offset` from a block's start lies.
+#[allow(clippy::cast_possible_truncation)] // less than a block
+pub(crate) const fn block_phase(offset: u32) -> u8 {
+    (offset % ACCESS_BLOCK_BYTES) as u8
+}
+
 /// What a general access moves of a lane, each by its code in
 /// [`ACCESS_TYPE`] (Mesa's `GENERAL_TMU_LOOKUP_TYPE`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -689,7 +689,9 @@ earlier pass is still being drawn, `Commands::shades_beside` answers it for the
 draws of each: whether shading them writes nothing, and nothing they are shaded
 from — their records, indices, vertex buffers and what the vertex stage's
 bindings reach — is anything drawing the others writes, to an attachment, a
-resolve or a binding a stage stores in. It looks at no more than a bound the
+resolve or a binding a stage stores in. It answers so too while an image is still
+being copied or cleared, whose copy or clear writes the buffer or the image it
+lands in, and shades nothing of its own. It looks at no more than a bound the
 draws it is asked of set, and answers no past it, so asking costs less than
 waiting would. Commands between the two are the backend's to have ended.
 

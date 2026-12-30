@@ -981,6 +981,43 @@ OpStore %left %made";
     }
 }
 
+/// Two 16-bit integers stored at once are each as computed, whatever lies past the
+/// low half of the word each is computed in, and as constant ones are.
+#[test]
+fn a_pair_of_16_bit_integers_is_stored_as_each_was_computed() {
+    let decorations = "OpDecorate %pairs ArrayStride 4
+OpMemberDecorate %pair_block 0 Offset 0
+OpDecorate %pair_block Block
+";
+    let decls = "%v2ushort = OpTypeVector %ushort 2
+%pairs = OpTypeRuntimeArray %v2ushort
+%pair_block = OpTypeStruct %pairs
+%p_pair = OpTypePointer StorageBuffer %v2ushort
+%u16 = OpConstant %uint 16
+%sall = OpConstant %ushort 65535
+%sone = OpConstant %ushort 1
+%sfive = OpConstant %ushort 5
+%known = OpConstantComposite %v2ushort %sall %sone
+";
+    let body = "%pa = OpAccessChain %p_ushort %in %u0 %x
+%a = OpLoad %ushort %pa
+%less = OpISub %ushort %a %sall
+%more = OpIMul %ushort %a %sfive
+%pair = OpCompositeConstruct %v2ushort %less %more
+%to = OpAccessChain %p_pair %left %u0 %x
+%held = OpLoad %v2ushort %to
+%both = OpISub %v2ushort %pair %held
+OpStore %to %both
+%later = OpIAdd %uint %x %u16
+%beside = OpAccessChain %p_pair %left %u0 %later
+OpStore %beside %known";
+    let globals = [("StorageBuffer", "%left", "%pair_block", Some(0)), IN];
+    let text = stored(16, &globals, (decorations, decls), body);
+    let mut rng = Prng::new(0x1622);
+    let buffers = [noise(&mut rng, 32), noise(&mut rng, 8)];
+    same_as_software(&text, &buffers, &[], [1, 1, 1]);
+}
+
 /// Push constants of 16 bits, each half of a word, at a place the compiler
 /// knows and at one it does not.
 #[test]

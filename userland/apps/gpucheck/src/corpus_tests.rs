@@ -5,6 +5,7 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use tairix_abi::time::MonotonicClock;
@@ -13,7 +14,7 @@ use tairix_shaderir::{lower, Lanes};
 use tairix_spirv::assemble::{admitted_body_ops, admitted_glsl};
 use tairix_spirv::{Op, Value};
 
-use super::structure::{chosen_by, CHOSEN};
+use super::structure::{chosen_by, CELLS, CELL_WORDS, CHOSEN, MOVED, RUNS};
 use super::{compare, families, run, Family, Held, Output, Ran, CROWD, FOLD};
 use crate::{Difference, REFERENCE_MEMORY};
 
@@ -157,6 +158,65 @@ fn known_answers_are_what_the_specification_gives() {
     }
 }
 
+/// Each run of words lands in its own cell whole and no other, whichever place in a
+/// block it starts at.
+#[test]
+fn each_run_of_words_is_moved_whole_to_its_place() {
+    let name = "the corpus's words moved together";
+    let left = left(name, "Store");
+    let mut expected = CELLS.to_vec();
+    let place =
+        |cell: u32, offset: u32, word: u32| (cell * CELL_WORDS + offset / 4 + word) as usize;
+    let mut starts = BTreeSet::new();
+    for (count, offset) in RUNS {
+        starts.insert(offset % 16);
+        for lane in 0..MOVED {
+            for word in 0..count {
+                let told = if word == 0 { lane } else { 0 };
+                let held = CELLS[place(lane, offset, word)].wrapping_add(told);
+                expected[place(MOVED + lane, offset, word)] = held;
+            }
+        }
+    }
+    assert_eq!(left, expected);
+    assert_eq!(
+        Vec::from_iter(starts),
+        [0, 4, 8, 12],
+        "every place in a block"
+    );
+    // The last cell's words, read by every invocation.
+    let read = self::left(name, "Load");
+    let runs = RUNS
+        .iter()
+        .flat_map(|&(count, offset)| (0..count).map(move |word| (offset, word)));
+    for (words, (offset, word)) in read.chunks(MOVED as usize).zip(runs) {
+        let held = CELLS[place(MOVED - 1, offset, word)];
+        assert!(words.iter().all(|&read| read == held), "{offset}: {word}");
+    }
+}
+
+/// Both stages of the draw that hold more than the registers do come to what each
+/// value of theirs, read in turn, comes to.
+#[test]
+fn stages_holding_many_values_read_every_one_back() {
+    let comes_to = |seed: u32| {
+        (0..CROWD).rev().fold(0_u32, |all, at| {
+            let word = seed.wrapping_mul(2 * at + 3).wrapping_add(at);
+            all.wrapping_mul(FOLD).wrapping_add(word)
+        })
+    };
+    let name = "the corpus's stages holding many values";
+    let pixels = crate::images::SIDE.pow(2);
+    let own: Vec<u32> = (0..pixels).map(comes_to).collect();
+    assert_eq!(left(name, "IMul"), own, "each fragment's");
+    let given = left(name, "Load");
+    assert_eq!(
+        given,
+        vec![comes_to(5); pixels as usize],
+        "the first vertex's"
+    );
+}
+
 /// A device's limits made one short.
 type Shorten = fn(&mut Limits);
 
@@ -291,6 +351,7 @@ fn image_work_or_a_draw_as_many_workgroups_is_the_corpus_s_own_defect() {
     for family in [
         super::images::FAMILY.over(2),
         super::fragment::FAMILY.over(2),
+        super::fragment::CROWDED.over(2),
     ] {
         assert!(
             matches!(family.build(), Err(tairix_gpu::Error::Malformed)),

@@ -20,6 +20,7 @@ use crate::program::{
     VertexForm, VertexSetting, ViewField, ViewportTerm, MAX_INSTRUCTIONS, MAX_RECORDS,
     MAX_UNIFORMS, MAX_VARYINGS,
 };
+use crate::texture::block_phase;
 
 pub(super) const REPLY_PROGRAM: u8 = 1;
 pub(super) const REPLY_REFUSED: u8 = 2;
@@ -136,6 +137,14 @@ const UNIFORM_Y_SCALE: u8 = 26;
 const UNIFORM_Z_SCALE: u8 = 27;
 const UNIFORM_Z_OFFSET: u8 = 28;
 const UNIFORM_BLEND_CONSTANT: u8 = 29;
+const UNIFORM_BOUND_ON_BLOCKS: u8 = 30;
+/// The first of the kinds of the bytes a binding is asked for: one for each of
+/// [`WITHIN_BYTES`], so that an entry takes no more than its place does.
+const UNIFORM_WITHIN: u8 = 31;
+/// How many a program asks for: what one access of its moves.
+const WITHIN_BYTES: [u32; 5] = [2, 4, 8, 12, 16];
+/// A kind no entry is of.
+const UNIFORM_NONE: u8 = u8::MAX;
 /// A blend constant's channel's flag: it is held from nought to one.
 const CONSTANT_NORMALISED: u8 = 1 << 2;
 const CONSTANT_CHANNEL: u8 = 3;
@@ -174,8 +183,8 @@ pub(super) const VIEW_FIELDS: [ViewField; 19] = [
     ViewField::ReferenceCeiling,
 ];
 
-/// An attribute in a setting: its location, format, stride and flags.
-const ATTRIBUTE_BYTES: usize = 4 + 1 + 4 + 1;
+/// An attribute in a setting: its location, format, stride, flags and phase.
+const ATTRIBUTE_BYTES: usize = 4 + 1 + 4 + 1 + 1;
 
 /// A component a vertex stage gives in a setting: its location and place.
 const GIVEN_BYTES: usize = 4 + 1;
@@ -210,9 +219,8 @@ const BINDING_BYTES: usize = 3 * 4;
 /// An instruction in a reply.
 const WORD_BYTES: usize = 8;
 
-/// The most a uniform entry takes in a reply: its kind, two words and a
-/// field.
-pub(super) const MAX_ENTRY_BYTES: usize = 1 + 2 * 4 + 1;
+/// The most a uniform entry takes in a reply: its kind and three words.
+pub(super) const MAX_ENTRY_BYTES: usize = 1 + 3 * 4;
 
 /// A record in a reply: its binding, descriptor and kind.
 const RECORD_ENTRY_BYTES: usize = 2 * 4 + 1;
@@ -341,6 +349,7 @@ pub(super) fn put_setting(w: &mut Writer<Refusable>, setting: &Setting) {
                 w.u32(attribute.stride);
                 w.u8(flag(attribute.instanced, ATTRIBUTE_INSTANCED)
                     | flag(attribute.aligned, ATTRIBUTE_ALIGNED));
+                w.u8(attribute.phase);
             });
             put_list(w, given, |w, &(location, component)| {
                 w.u32(location);
@@ -436,12 +445,17 @@ pub(super) fn take_setting(r: &mut Reader<'_>) -> Result<Setting, Untaken> {
                     let format = coded(r, &Format::ALL)?;
                     let stride = r.u32()?;
                     let how = flags(r, ATTRIBUTE_INSTANCED | ATTRIBUTE_ALIGNED)?;
+                    let phase = r.u8()?;
+                    if block_phase(phase.into()) != phase {
+                        return Err(WireError::Malformed);
+                    }
                     Ok(Attribute {
                         location,
                         format,
                         stride,
                         instanced: how & ATTRIBUTE_INSTANCED != 0,
                         aligned: how & ATTRIBUTE_ALIGNED != 0,
+                        phase,
                     })
                 })?;
             let given = take_list(r, (MAX_VARYINGS as usize, GIVEN_BYTES), |r| {
@@ -593,7 +607,8 @@ pub(super) const fn entry_bytes(uniform: Uniform) -> usize {
         Uniform::Texture { .. } => 1 + 4 + 1,
         Uniform::BlendConstant { .. } => 1 + 1,
         Uniform::Address { .. } | Uniform::Range { .. } => 1 + 2 * 4,
-        Uniform::View { .. } => MAX_ENTRY_BYTES,
+        Uniform::View { .. } => 1 + 2 * 4 + 1,
+        Uniform::Within { .. } => MAX_ENTRY_BYTES,
         Uniform::PushAddress
         | Uniform::PushRange
         | Uniform::Workgroups(_)
@@ -605,6 +620,7 @@ pub(super) const fn entry_bytes(uniform: Uniform) -> usize {
         | Uniform::VertexBase
         | Uniform::InstanceBase
         | Uniform::Zeros
+        | Uniform::BoundOnBlocks
         | Uniform::Viewport(_) => 1,
     }
 }
@@ -685,6 +701,20 @@ pub(super) fn put_uniform(w: &mut Writer<Refusable>, uniform: Uniform) {
             w.u8(channel | flag(normalised, CONSTANT_NORMALISED));
             return;
         }
+        Uniform::Within {
+            binding,
+            element,
+            byte,
+            bytes,
+        } => {
+            let kinds = (UNIFORM_WITHIN..).zip(WITHIN_BYTES);
+            let kind = kinds.into_iter().find(|&(_, of)| of == bytes);
+            w.u8(kind.map_or(UNIFORM_NONE, |(kind, _)| kind));
+            w.u32(binding);
+            w.u32(element);
+            w.u32(byte);
+            return;
+        }
         _ => {}
     }
     let (kind, words) = match uniform {
@@ -717,11 +747,15 @@ pub(super) fn put_uniform(w: &mut Writer<Refusable>, uniform: Uniform) {
         Uniform::Attribute(attribute) => (UNIFORM_ATTRIBUTE, [Some(attribute), None]),
         Uniform::AttributeLast(attribute) => (UNIFORM_ATTRIBUTE_LAST, [Some(attribute), None]),
         Uniform::Zeros => (UNIFORM_ZEROS, [None; 2]),
+        Uniform::BoundOnBlocks => (UNIFORM_BOUND_ON_BLOCKS, [None; 2]),
         Uniform::Viewport(ViewportTerm::XScale) => (UNIFORM_X_SCALE, [None; 2]),
         Uniform::Viewport(ViewportTerm::YScale) => (UNIFORM_Y_SCALE, [None; 2]),
         Uniform::Viewport(ViewportTerm::ZScale) => (UNIFORM_Z_SCALE, [None; 2]),
         Uniform::Viewport(ViewportTerm::ZOffset) => (UNIFORM_Z_OFFSET, [None; 2]),
-        Uniform::Texture { .. } | Uniform::View { .. } | Uniform::BlendConstant { .. } => return,
+        Uniform::Texture { .. }
+        | Uniform::View { .. }
+        | Uniform::BlendConstant { .. }
+        | Uniform::Within { .. } => return,
     };
     w.u8(kind);
     for word in words.into_iter().flatten() {
@@ -775,6 +809,7 @@ pub(super) fn take_uniform(r: &mut Reader<'_>) -> Result<Uniform, WireError> {
         UNIFORM_ATTRIBUTE => Uniform::Attribute(r.u32()?),
         UNIFORM_ATTRIBUTE_LAST => Uniform::AttributeLast(r.u32()?),
         UNIFORM_ZEROS => Uniform::Zeros,
+        UNIFORM_BOUND_ON_BLOCKS => Uniform::BoundOnBlocks,
         UNIFORM_X_SCALE => Uniform::Viewport(ViewportTerm::XScale),
         UNIFORM_Y_SCALE => Uniform::Viewport(ViewportTerm::YScale),
         UNIFORM_Z_SCALE => Uniform::Viewport(ViewportTerm::ZScale),
@@ -786,7 +821,16 @@ pub(super) fn take_uniform(r: &mut Reader<'_>) -> Result<Uniform, WireError> {
                 normalised: how & CONSTANT_NORMALISED != 0,
             }
         }
-        _ => return Err(WireError::Malformed),
+        kind => {
+            let width = kind.checked_sub(UNIFORM_WITHIN).map(usize::from);
+            let bytes = width.and_then(|width| WITHIN_BYTES.get(width).copied());
+            Uniform::Within {
+                bytes: bytes.ok_or(WireError::Malformed)?,
+                binding: r.u32()?,
+                element: r.u32()?,
+                byte: r.u32()?,
+            }
+        }
     })
 }
 

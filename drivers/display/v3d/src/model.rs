@@ -38,7 +38,8 @@ use crate::qpu::{
     MulOp, Mux, Pack, Push, ReadB, Signals, Target, UniformTarget, Unpack, Update, ACCUMULATORS,
 };
 use crate::texture::{
-    sampler_word, texture_word, AccessType, ACCESS_OP, ACCESS_PER_LANE, ACCESS_TYPE,
+    sampler_word, texture_word, AccessType, ACCESS_BLOCK_BYTES, ACCESS_OP, ACCESS_PER_LANE,
+    ACCESS_TYPE,
 };
 use draw::{quads, Given};
 use tmu::{Coordinate, Issue, Pending, Written};
@@ -304,6 +305,9 @@ pub struct Supply {
     pub attributes: Vec<(u32, u32)>,
     /// Where sixteen bytes of zeros lie.
     pub zeros: u32,
+    /// Whether each attribute's elements lie in their blocks as they would were
+    /// its buffer bound at a block's start.
+    pub on_blocks: bool,
     /// The viewport's terms, in [`ViewportTerm`]'s order.
     pub viewport: [f32; 4],
     /// The blend's constant.
@@ -353,6 +357,19 @@ impl Supply {
             Uniform::PushRange => u32::try_from(self.push.len() * 4).ok()?,
             Uniform::Address { binding, element } => descriptor(binding, element)?.0,
             Uniform::Range { binding, element } => descriptor(binding, element)?.1,
+            Uniform::Within {
+                binding,
+                element,
+                byte,
+                bytes,
+            } => {
+                let (address, range) = descriptor(binding, element)?;
+                if u64::from(byte) + u64::from(bytes) <= u64::from(range) {
+                    address.checked_add(byte)?
+                } else {
+                    self.zeros
+                }
+            }
             Uniform::Workgroups(axis) => self.workgroups[axis as usize],
             Uniform::WorkgroupBase(axis) => bases[axis as usize],
             Uniform::WorkgroupMemory => self.workgroup_memory,
@@ -364,6 +381,7 @@ impl Supply {
             Uniform::Attribute(attribute) => self.attributes.get(attribute as usize)?.0,
             Uniform::AttributeLast(attribute) => self.attributes.get(attribute as usize)?.1,
             Uniform::Zeros => self.zeros,
+            Uniform::BoundOnBlocks => self.on_blocks.into(),
             Uniform::Viewport(term) => {
                 let at = match term {
                     ViewportTerm::XScale => 0,
@@ -1023,6 +1041,13 @@ impl<M: Reach> Machine<'_, M> {
                 continue;
             }
             let at = address[lane];
+            // A word past the end of the block the first lies in is one from its
+            // start.
+            let word = |k: usize| {
+                let ahead = 4 * u32::try_from(k).unwrap_or(0);
+                let block = ACCESS_BLOCK_BYTES - 1;
+                at & !block | at.wrapping_add(ahead) & block
+            };
             if op == 15 && ty == AccessType::Half {
                 let reached = match (data.as_slice(), results.first_mut()) {
                     ([d], _) => {
@@ -1044,18 +1069,15 @@ impl<M: Reach> Machine<'_, M> {
             }
             if op == 15 && data.is_empty() {
                 for (k, result) in results.iter_mut().enumerate() {
-                    result[lane] = self
-                        .memory
-                        .load(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)))
-                        .ok_or(Fault::Memory(ip))?;
+                    let read = self.memory.load(word(k));
+                    result[lane] = read.ok_or(Fault::Memory(ip))?;
                 }
                 continue;
             }
             if op == 15 {
                 for (k, d) in data.iter().enumerate() {
-                    self.memory
-                        .store(at.wrapping_add(4 * u32::try_from(k).unwrap_or(0)), d[lane])
-                        .ok_or(Fault::Memory(ip))?;
+                    let written = self.memory.store(word(k), d[lane]);
+                    written.ok_or(Fault::Memory(ip))?;
                 }
                 continue;
             }

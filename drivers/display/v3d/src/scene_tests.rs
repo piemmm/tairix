@@ -115,6 +115,7 @@ pub(crate) fn covered<'a>(
         given,
         shares: &[],
         buffers: &[],
+        bound: 0,
         indices: None,
         count: SceneCount::Direct {
             positions: 0..3,

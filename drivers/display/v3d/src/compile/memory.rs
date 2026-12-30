@@ -3,7 +3,10 @@
 //! variable held in registers — every scalar checked against what its pointer
 //! reaches, a lane past it reading zero and writing nothing.
 //!
-//! A TMU access is one scalar of 32 bits or 16, so each is checked alone.
+//! A buffer's words that lie in one block are one TMU access and checked as one,
+//! what its end cuts told apart; one at a place known as the program is compiled
+//! is checked by what writes the stream (`plans/GPU.md` GP9.13).
+//!
 //! Loads queue until something needs their words, the TMU's output queue would
 //! overflow, or the block ends; then one thread switch covers them all and each
 //! word is collected in turn, a lane that issued nothing given zero.
@@ -14,11 +17,14 @@ use tairix_shaderir::ir::{Atomic, Order, Plan, Reg, Root, Step};
 
 use super::mach::{Loc, MInst, Op, Sig, Src};
 use super::narrow::HIGH_HALF;
+use super::runs::{accesses, most_stored, parts, Access, Holds, Place, MOST_WORDS, WORD_BYTES};
 use super::select::{FlagA, Held, Runs, Sel};
 use super::{imm, push, Refusal, Unsupported};
 use crate::program::{index_bits, invocations, Axis, Uniform, LANES, SLOT_BYTES};
-use crate::qpu::{AddOp, Cond, Magic, MulOp, Push, Update};
-use crate::texture::{AccessType, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE};
+use crate::qpu::{AddOp, BranchCond, Cond, Magic, MulOp, Push, Update};
+use crate::texture::{
+    AccessType, ACCESS_BLOCK_BYTES, ACCESS_OP, ACCESS_PAST, ACCESS_PER_LANE, ACCESS_TYPE,
+};
 
 /// A pointer's offset once it is past its object.
 pub(super) const INVALID: u32 = u32::MAX;
@@ -47,13 +53,9 @@ pub(super) const fn regular(quads: bool) -> u32 {
     }
 }
 
-/// `config`, a regular access's, of a scalar of `bytes` bytes.
-const fn of_width(config: u32, bytes: u32) -> u32 {
-    if bytes == HALF_BYTES {
-        config & !ACCESS_TYPE.mask() | ACCESS_TYPE.put(AccessType::Half.code())
-    } else {
-        config
-    }
+/// `config`, a regular access's, moving what `ty` says of each lane.
+const fn of_type(config: u32, ty: AccessType) -> u32 {
+    config & !ACCESS_TYPE.mask() | ACCESS_TYPE.put(ty.code())
 }
 
 /// The register an access configured by `config` is issued through, and the
@@ -66,25 +68,37 @@ pub(super) const fn issue(config: u32) -> (Magic, Option<Uniform>) {
     }
 }
 
-/// The bytes of a 16-bit scalar and of a 32-bit one.
-const HALF_BYTES: u32 = 2;
-const WORD_BYTES: u32 = 4;
-
-/// One scalar of a value a buffer's access moves: the value's word holding it,
-/// and its first byte past the pointer and its bytes there.
+/// What a buffer's access goes through: the space, the element of it and the
+/// byte there a pointer names, and what is known of each as the program is
+/// compiled.
 #[derive(Copy, Clone, Debug)]
-struct Part {
-    word: u32,
-    byte: u32,
-    bytes: u32,
+struct Through {
+    space: Space,
+    element: Src,
+    known: Option<u32>,
+    offset: Src,
+    place: Place,
 }
 
-/// A load issued and not yet collected: its destination, and the temporary
-/// set where the lane issued it with what a lane that did not reads instead.
+/// A load issued and not yet collected: the word it brings, which lanes read it,
+/// and the halves it is where it is two.
 #[derive(Copy, Clone, Debug)]
 struct Load {
     dst: u32,
-    issued: Option<(u32, Src)>,
+    reads: Reads,
+    halves: Option<[u32; 2]>,
+}
+
+/// Which lanes read what a load brings.
+#[derive(Copy, Clone, Debug)]
+enum Reads {
+    /// Every one.
+    All,
+    /// Those this temporary is set in; another reads what goes with it.
+    Issued(u32, Src),
+    /// Those whose buffer holds more than `past` bytes from the access's first,
+    /// this temporary being how many it does; another reads nought.
+    Held { held: u32, past: u32 },
 }
 
 /// The TMU's outstanding work.
@@ -98,7 +112,12 @@ pub(super) struct Pending {
 impl Pending {
     /// Whether `src` is a word a queued load has yet to bring.
     fn brings(&self, src: Src) -> bool {
-        matches!(src, Src::Loc(Loc::Temp(t)) if self.loads.iter().any(|load| load.dst == t))
+        let Src::Loc(Loc::Temp(t)) = src else {
+            return false;
+        };
+        self.loads
+            .iter()
+            .any(|load| load.dst == t || load.halves.is_some_and(|halves| halves.contains(&t)))
     }
 
     /// Whether `inst` reads or writes a word a queued load has yet to bring.
@@ -120,7 +139,15 @@ impl Pending {
     /// A load into `dst` queued, each lane `issued` holds zero in reading
     /// `instead`.
     pub(super) fn queue(&mut self, dst: u32, issued: Option<(u32, Src)>) -> Result<(), Refusal> {
-        push(&mut self.loads, Load { dst, issued })
+        let reads = issued.map_or(Reads::All, |(issued, instead)| {
+            Reads::Issued(issued, instead)
+        });
+        let load = Load {
+            dst,
+            reads,
+            halves: None,
+        };
+        push(&mut self.loads, load)
     }
 
     /// One more TMU access outstanding, a store where it returns nothing.
@@ -151,16 +178,31 @@ impl Sel<'_> {
             self.emit(MInst::signal(Sig::LdTmu, Some(Loc::Temp(load.dst))))?;
         }
         for load in loads {
-            if let Some((issued, instead)) = load.issued {
-                self.zero_test(Src::Loc(Loc::Temp(issued)))?;
+            let (instead, cond) = match load.reads {
+                Reads::All => (None, Cond::Always),
+                Reads::Issued(issued, instead) => {
+                    self.zero_test(Src::Loc(Loc::Temp(issued)))?;
+                    (Some(instead), Cond::IfA)
+                }
+                Reads::Held { held, past } => {
+                    let past = self.konst(past)?;
+                    let held = Some(Src::Loc(Loc::Temp(held)));
+                    self.flags(Op::Add(AddOp::Sub), past, held, Push::C)?;
+                    (Some(Src::Imm(imm(0)?)), Cond::IfNa)
+                }
+            };
+            if let Some(instead) = instead {
                 let mut replaced = MInst::alu(
                     Op::Mul(MulOp::Mov),
                     Some(Loc::Temp(load.dst)),
                     Some(instead),
                     None,
                 );
-                replaced.cond = Cond::IfA;
+                replaced.cond = cond;
                 self.emit(replaced)?;
+            }
+            if let Some(halves) = load.halves {
+                self.part_halves(load.dst, halves)?;
             }
         }
         if self.pending.writes {
@@ -244,35 +286,39 @@ impl Sel<'_> {
     /// so; `cfg` its configuration; `dst` the word it returns, if any.
     fn access(
         &mut self,
-        (base, byte): (Src, Src),
+        at: (Src, Src),
         cfg: u32,
         guard: bool,
         dst: Option<u32>,
     ) -> Result<(), Refusal> {
-        let issued = if guard && dst.is_some() {
-            let t = self.temp()?;
-            self.emit(MInst::alu(
-                Op::Mul(MulOp::Mov),
-                Some(Loc::Temp(t)),
-                Some(Src::Imm(imm(0)?)),
-                None,
-            ))?;
-            let mut set = MInst::alu(
-                Op::Mul(MulOp::Mov),
-                Some(Loc::Temp(t)),
-                Some(Src::Imm(imm(1)?)),
-                None,
-            );
-            set.cond = Cond::IfA;
-            self.emit(set)?;
-            Some((t, Src::Imm(imm(0)?)))
-        } else {
-            None
+        let issued = match dst {
+            Some(_) if guard => Some(self.issued()?),
+            _ => None,
         };
-        let (magic, uniform) = issue(cfg);
+        self.send(at, cfg, guard)?;
+        if let Some(dst) = dst {
+            return self.pending.queue(dst, issued);
+        }
+        self.pending.writes = true;
+        Ok(())
+    }
+
+    /// The temporary set in the lanes flag A holds, and what another reads where
+    /// one issues a load.
+    fn issued(&mut self) -> Result<(u32, Src), Refusal> {
+        let nought = Src::Imm(imm(0)?);
+        let Src::Loc(Loc::Temp(issued)) = self.pick(Src::Imm(imm(1)?), nought)? else {
+            return Err(Refusal::Malformed);
+        };
+        Ok((issued, nought))
+    }
+
+    /// The write that issues an access of `base + byte`, or of the discard region
+    /// by the lanes flag A does not hold where `guard` says so.
+    fn send(&mut self, (base, byte): (Src, Src), cfg: u32, guard: bool) -> Result<(), Refusal> {
         // Every lane issues the access, so none reads back what the TMU last
         // held for another.
-        let mut addr = if guard {
+        if guard {
             let sum = self.add(AddOp::Add, base, byte)?;
             let Src::Loc(Loc::Temp(at)) = sum else {
                 return Err(Refusal::Malformed);
@@ -286,33 +332,58 @@ impl Sel<'_> {
             );
             away.cond = Cond::IfNa;
             self.emit(away)?;
-            MInst::alu(
-                Op::Mul(MulOp::Mov),
-                Some(Loc::Magic(magic)),
-                Some(sum),
-                None,
-            )
+            self.send_to(sum, cfg)
         } else {
-            MInst::alu(
-                Op::Add(AddOp::Add),
-                Some(Loc::Magic(magic)),
-                Some(base),
-                Some(byte),
-            )
-        };
-        addr.uniform = uniform;
-        self.emit(addr)?;
-        self.pending.ops += 1;
-        match dst {
-            Some(dst) => push(&mut self.pending.loads, Load { dst, issued })?,
-            None => self.pending.writes = true,
+            let sent = MInst::alu(Op::Add(AddOp::Add), None, Some(base), Some(byte));
+            self.sent(sent, cfg)
         }
+    }
+
+    /// The write that issues an access of `at`.
+    fn send_to(&mut self, at: Src, cfg: u32) -> Result<(), Refusal> {
+        let sent = MInst::alu(Op::Mul(MulOp::Mov), None, Some(at), None);
+        self.sent(sent, cfg)
+    }
+
+    /// `address`, computing where an access lies, written to issue it.
+    fn sent(&mut self, mut address: MInst, cfg: u32) -> Result<(), Refusal> {
+        let (magic, uniform) = issue(cfg);
+        address.dst = Some(Loc::Magic(magic));
+        address.uniform = uniform;
+        self.emit(address)?;
+        self.pending.ops += 1;
         Ok(())
     }
 
     /// The pointer `reg`'s element and offset.
     fn pointer(&mut self, reg: Reg) -> Result<(Src, Src), Refusal> {
-        Ok((self.src(reg, 0)?, self.src(reg, 1)?))
+        let mut word = |word| match self.constant(reg, word) {
+            Some(value) => self.konst(value),
+            None => self.src(reg, word),
+        };
+        Ok((word(0)?, word(1)?))
+    }
+
+    /// What an access of `space` through `ptr` goes through.
+    fn through(&mut self, space: Space, ptr: Reg) -> Result<Through, Refusal> {
+        let known = self.constant(ptr, 0);
+        let (element, offset) = self.pointer(ptr)?;
+        Ok(Through {
+            space,
+            element,
+            known,
+            offset,
+            place: self.places.pointer(self.shader, ptr),
+        })
+    }
+
+    /// Whether what `space` holds ends where a block does, so that it holds a
+    /// block it holds any of whole.
+    fn ends_on_blocks(&self, space: Space) -> bool {
+        match space {
+            Space::Binding(binding) => self.uniform_buffer(binding),
+            Space::Push | Space::Workgroup { .. } => false,
+        }
     }
 
     /// `offset + by`, past its object where it was already, or where the
@@ -423,9 +494,11 @@ impl Sel<'_> {
                 }
             }
         }
-        let (d0, d1) = (Self::dst(dst, 0)?, Self::dst(dst, 1)?);
-        self.mov(d0, element, false)?;
-        self.mov(d1, offset, false)
+        for (word, value) in [(0, element), (1, offset)] {
+            self.know(dst, word, self.literal(value))?;
+            self.mov(Self::dst(dst, word)?, value, false)?;
+        }
+        Ok(())
     }
 
     /// [`Self::advance_wide`] from an offset known as `from`, a pointer's, by a
@@ -565,16 +638,10 @@ impl Sel<'_> {
         Ok((address, range))
     }
 
-    /// The base address and range of `space` for each lane, given the
-    /// pointer's element and, where the pointer is constant, its value.
-    fn base(
-        &mut self,
-        space: Space,
-        element: Src,
-        known: Option<u32>,
-    ) -> Result<(Src, Src), Refusal> {
-        match space {
-            Space::Binding(binding) => self.descriptor(binding, element, known),
+    /// The base address and range each lane's access goes `through`.
+    fn base(&mut self, through: &Through) -> Result<(Src, Src), Refusal> {
+        match through.space {
+            Space::Binding(binding) => self.descriptor(binding, through.element, through.known),
             Space::Push => Ok((
                 self.uniform(Uniform::PushAddress)?,
                 self.uniform(Uniform::PushRange)?,
@@ -599,80 +666,239 @@ impl Sel<'_> {
         let Src::Loc(Loc::Temp(of)) = range else {
             return Err(Refusal::Malformed);
         };
-        if let Some(&held) = self.starts.get(&(of, bytes)) {
+        if let Some(&held) = self.at_hand.starts.get(&(of, bytes)) {
             return Ok(Src::Loc(Loc::Temp(held)));
         }
         let rest = self.konst(rest)?;
         let floor = self.add(AddOp::UMax, range, rest)?;
         let starts = self.add(AddOp::Sub, floor, rest)?;
         if let Src::Loc(Loc::Temp(held)) = starts {
-            self.starts
+            self.at_hand
+                .starts
                 .try_insert((of, bytes), held)
                 .map_err(|_| Refusal::OutOfMemory)?;
         }
         Ok(starts)
     }
 
-    /// Flag A set where the scalar of `bytes` bytes at byte `scalar` past
-    /// `offset` lies within `range` bytes, aligned, and the lane is active;
-    /// the scalar's byte returned.
+    /// Flag A set where the `bytes` bytes at byte `scalar` past `offset` lie
+    /// within `range` bytes, a whole number of them in unless `aligned` says they
+    /// are known to, and the lane is active; the first's byte returned.
     fn within(
         &mut self,
         offset: Src,
         (scalar, bytes): (u32, u32),
         range: Src,
+        aligned: bool,
     ) -> Result<Src, Refusal> {
         let starts = self.starts(range, bytes)?;
         let below = Op::Add(AddOp::Sub);
-        let byte = if scalar == 0 {
-            self.flags(below, offset, Some(starts), Push::C)?;
-            offset
-        } else {
-            let scalar = self.konst(scalar)?;
-            let byte = self.add(AddOp::Add, offset, scalar)?;
-            self.flags(below, byte, Some(starts), Push::C)?;
+        let byte = self.past(offset, scalar)?;
+        self.flags(below, byte, Some(starts), Push::C)?;
+        if scalar != 0 {
             // Past a pointer's reach the sum comes round, to less than what was
             // added.
+            let scalar = self.konst(scalar)?;
             self.update(below, byte, Some(scalar), Update::AndNc)?;
-            byte
-        };
-        let rest = self.konst(bytes - 1)?;
-        self.update(Op::Add(AddOp::And), byte, Some(rest), Update::AndZ)?;
+        }
+        if !aligned {
+            let rest = self.konst(bytes - 1)?;
+            self.update(Op::Add(AddOp::And), byte, Some(rest), Update::AndZ)?;
+        }
         self.and_active()?;
         Ok(byte)
     }
 
-    /// A scalar of a buffer, the push constants' copy or workgroup memory
-    /// loaded into `dst`.
-    fn load_scalar(
-        &mut self,
-        space: Space,
-        (element, known): (Src, Option<u32>),
-        offset: Src,
-        part: Part,
-        dst: u32,
-    ) -> Result<(), Refusal> {
-        self.room(1, &[element, offset])?;
-        let (base, range) = self.base(space, element, known)?;
-        let byte = self.within(offset, (part.byte, part.bytes), range)?;
-        let config = of_width(self.regular(), part.bytes);
-        self.access((base, byte), config, true, Some(dst))
+    /// `offset + bytes`.
+    fn past(&mut self, offset: Src, bytes: u32) -> Result<Src, Refusal> {
+        if bytes == 0 {
+            return Ok(offset);
+        }
+        let bytes = self.konst(bytes)?;
+        self.add(AddOp::Add, offset, bytes)
     }
 
-    /// `value` stored as a scalar.
-    fn store_scalar(
+    /// The place of what `access` moves `through` a pointer, where that is known as
+    /// the program is compiled: what writes the stream holds it to the buffer.
+    fn known_place(&self, through: &Through, access: &Access) -> Option<Uniform> {
+        let Space::Binding(binding) = through.space else {
+            return None;
+        };
+        let byte = self
+            .literal(through.offset)?
+            .checked_add(access.byte)
+            .filter(|byte| byte.is_multiple_of(access.unit()))?;
+        Some(Uniform::Within {
+            binding,
+            element: through.known?,
+            byte,
+            bytes: access.bytes(),
+        })
+    }
+
+    /// Each scalar of `plan` loaded from `space`, the words that lie together at
+    /// once.
+    fn load_scalars(
         &mut self,
+        dst: Reg,
         space: Space,
-        (element, known): (Src, Option<u32>),
-        offset: Src,
-        part: Part,
-        value: Src,
+        ptr: Reg,
+        plan: &Plan,
     ) -> Result<(), Refusal> {
-        self.room(0, &[element, offset, value])?;
-        self.tmu_data(&[value])?;
-        let (base, range) = self.base(space, element, known)?;
-        let byte = self.within(offset, (part.byte, part.bytes), range)?;
-        self.access((base, byte), of_width(REGULAR, part.bytes), true, None)
+        let through = self.through(space, ptr)?;
+        let blocks = self.ends_on_blocks(space);
+        // The stream's writer gives an access's bytes whole or none of them.
+        let known = through.known.is_some() && self.literal(through.offset).is_some();
+        let most = if known && !blocks { 1 } else { MOST_WORDS };
+        for access in accesses(parts(self.shader, plan)?, through.place, most)? {
+            let mut loads = self.brought(dst, &access)?;
+            let config = of_type(self.regular(), access.ty());
+            if let Some(at) = self.known_place(&through, &access) {
+                self.room(access.words(), &[])?;
+                let at = self.uniform(at)?;
+                self.send_to(at, config)?;
+            } else {
+                self.room(access.words(), &[through.element, through.offset])?;
+                let (base, range) = self.base(&through)?;
+                let aligned = through.place.ahead(access.byte).aligns(access.unit());
+                let first = (access.byte, access.unit());
+                let byte = self.within(through.offset, first, range, aligned)?;
+                if blocks || access.words() == 1 {
+                    let (issued, instead) = self.issued()?;
+                    for load in &mut loads {
+                        load.reads = Reads::Issued(issued, instead);
+                    }
+                } else {
+                    let held = self.held_past(range, byte)?;
+                    for (load, past) in loads.iter_mut().zip((0..).step_by(4)) {
+                        load.reads = Reads::Held { held, past };
+                    }
+                }
+                self.send((base, byte), config, true)?;
+            }
+            for load in loads {
+                push(&mut self.pending.loads, load)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many bytes of `range` lie from `byte` on in the lanes flag A holds,
+    /// none in another.
+    fn held_past(&mut self, range: Src, byte: Src) -> Result<u32, Refusal> {
+        let Src::Loc(Loc::Temp(held)) = self.add(AddOp::Sub, range, byte)? else {
+            return Err(Refusal::Malformed);
+        };
+        let nought = Src::Imm(imm(0)?);
+        let mut none = MInst::alu(
+            Op::Mul(MulOp::Mov),
+            Some(Loc::Temp(held)),
+            Some(nought),
+            None,
+        );
+        none.cond = Cond::IfNa;
+        self.emit(none)?;
+        Ok(held)
+    }
+
+    /// The loads that bring what `access` moves of `dst`, each its word or, of two
+    /// halves, one of its own they are parted from.
+    fn brought(&mut self, dst: Reg, access: &Access) -> Result<Vec<Load>, Refusal> {
+        let own = |word| match Self::dst(dst, word)? {
+            Loc::Temp(t) => Ok(t),
+            _ => Err(Refusal::Malformed),
+        };
+        let mut loads = Vec::new();
+        for &holds in &access.holds {
+            let (dst, halves) = match holds {
+                Holds::Word(word) | Holds::Half(word) => (own(word)?, None),
+                Holds::Halves([low, high]) => (self.temp()?, Some([own(low)?, own(high)?])),
+            };
+            let load = Load {
+                dst,
+                reads: Reads::All,
+                halves,
+            };
+            push(&mut loads, load)?;
+        }
+        Ok(loads)
+    }
+
+    /// Each scalar of `plan` stored to `space`, the words that lie together at
+    /// once.
+    fn store_scalars(
+        &mut self,
+        src: Reg,
+        space: Space,
+        ptr: Reg,
+        plan: &Plan,
+    ) -> Result<(), Refusal> {
+        let through = self.through(space, ptr)?;
+        let most = most_stored(self.threads);
+        let all = accesses(parts(self.shader, plan)?, through.place, most)?;
+        for access in &all {
+            self.write(src, &through, &access.holds)?;
+            let (base, range) = self.base(&through)?;
+            let aligned = through.place.ahead(access.byte).aligns(access.unit());
+            let bytes = (access.byte, access.bytes());
+            let byte = self.within(through.offset, bytes, range, aligned)?;
+            self.access((base, byte), of_type(REGULAR, access.ty()), true, None)?;
+        }
+        if all.iter().any(|access| access.words() > 1) {
+            self.store_cut(src, &through, &all)?;
+        }
+        Ok(())
+    }
+
+    /// `holds` of `src` written for the next access, what brings any of it or
+    /// `through` collected first.
+    fn write(&mut self, src: Reg, through: &Through, holds: &[Holds]) -> Result<(), Refusal> {
+        let mut reads = Vec::new();
+        push(&mut reads, through.element)?;
+        push(&mut reads, through.offset)?;
+        for &held in holds {
+            let words = match held {
+                Holds::Word(word) | Holds::Half(word) => [word; 2],
+                Holds::Halves(halves) => halves,
+            };
+            for word in words {
+                push(&mut reads, self.src(src, word)?)?;
+            }
+        }
+        self.room(0, &reads)?;
+        let mut data = Vec::new();
+        for &held in holds {
+            let word = match held {
+                Holds::Word(word) => self.src(src, word)?,
+                // The TMU takes a 16-bit scalar of its word's low half.
+                Holds::Half(word) => self.low_half(src, word)?,
+                Holds::Halves(halves) => self.joined_halves(src, halves)?,
+            };
+            push(&mut data, word)?;
+        }
+        self.tmu_data(&data)
+    }
+
+    /// The runs of `all` stored again a word at a time, for the lanes whose run its
+    /// buffer's end cuts. No run passes its block, so an end where a block's is cuts
+    /// none, and every lane passes this over.
+    fn store_cut(&mut self, src: Reg, through: &Through, all: &[Access]) -> Result<(), Refusal> {
+        self.flush()?;
+        let (_, range) = self.base(through)?;
+        let within = self.konst(ACCESS_BLOCK_BYTES - 1)?;
+        self.flags(Op::Add(AddOp::And), range, Some(within), Push::Z)?;
+        self.passed_over(BranchCond::AllA, |sel| {
+            for run in all.iter().filter(|access| access.words() > 1) {
+                for (held, on) in run.holds.iter().zip((0..).step_by(4)) {
+                    sel.write(src, through, core::slice::from_ref(held))?;
+                    let (base, range) = sel.base(through)?;
+                    let word = (run.byte + on, WORD_BYTES);
+                    let byte = sel.within(through.offset, word, range, true)?;
+                    sel.access((base, byte), REGULAR, true, None)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Each lane's word of scratch slot `slot`: its scratch, and how far on.
@@ -693,6 +919,27 @@ impl Sel<'_> {
     /// `dst`, the queue having room for it.
     pub(super) fn load_at(&mut self, place: (Src, Src), dst: u32) -> Result<(), Refusal> {
         self.access(place, self.regular(), false, Some(dst))
+    }
+
+    /// The words `access` moves of what lies `at` in every lane, each a word of
+    /// memory whole, loaded into those of `into` they are.
+    pub(super) fn load_words(
+        &mut self,
+        at: Src,
+        access: &Access,
+        into: [u32; MOST_WORDS],
+    ) -> Result<(), Refusal> {
+        self.room(access.words(), &[at])?;
+        let byte = self.konst(access.byte)?;
+        self.send((at, byte), of_type(self.regular(), access.ty()), false)?;
+        for holds in &access.holds {
+            let Holds::Word(word) = *holds else {
+                return Err(Refusal::Malformed);
+            };
+            let dst = *into.get(word as usize).ok_or(Refusal::Malformed)?;
+            self.pending.queue(dst, None)?;
+        }
+        Ok(())
     }
 
     /// Each lane's scratch as far on as the slots before byte `offset` of a
@@ -803,68 +1050,10 @@ impl Sel<'_> {
         }
     }
 
-    /// Each scalar of `plan` loaded from `space`.
-    fn load_scalars(
-        &mut self,
-        dst: Reg,
-        space: Space,
-        ptr: Reg,
-        plan: &Plan,
-    ) -> Result<(), Refusal> {
-        let known = self.constant(ptr, 0);
-        let (element, offset) = self.pointer(ptr)?;
-        for part in self.parts(plan)? {
-            let d = Self::dst(dst, part.word)?;
-            let Loc::Temp(t) = d else {
-                return Err(Refusal::Malformed);
-            };
-            self.load_scalar(space, (element, known), offset, part, t)?;
-        }
-        Ok(())
-    }
-
-    /// Each scalar `plan` moves.
-    fn parts(&self, plan: &Plan) -> Result<Vec<Part>, Refusal> {
-        let mut out = Vec::new();
-        match *plan {
-            Plan::Words(n) => {
-                for word in 0..n {
-                    let part = Part {
-                        word,
-                        byte: word * WORD_BYTES,
-                        bytes: WORD_BYTES,
-                    };
-                    push(&mut out, part)?;
-                }
-            }
-            Plan::Scalars { scalars, .. } => {
-                let laid = self
-                    .shader
-                    .scalars
-                    .get(scalars.0 as usize..scalars.1 as usize)
-                    .ok_or(Refusal::Malformed)?;
-                for scalar in laid {
-                    let bytes = match scalar.bits {
-                        16 => HALF_BYTES,
-                        32 => WORD_BYTES,
-                        _ => return Err(Refusal::Unsupported(Unsupported::Wide)),
-                    };
-                    let part = Part {
-                        word: scalar.word,
-                        byte: scalar.byte,
-                        bytes,
-                    };
-                    push(&mut out, part)?;
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Push constants at a constant offset: each scalar a uniform the driver
     /// writes from the dispatch's push constants, or a half of one.
     fn load_push_constant(&mut self, dst: Reg, offset: u32, plan: &Plan) -> Result<(), Refusal> {
-        for part in self.parts(plan)? {
+        for part in parts(self.shader, plan)? {
             let d = Self::dst(dst, part.word)?;
             let at = offset
                 .checked_add(part.byte)
@@ -988,26 +1177,7 @@ impl Sel<'_> {
                 }
                 Ok(())
             }
-            Root::Binding(binding) => {
-                let known = self.constant(ptr, 0);
-                let (element, offset) = self.pointer(ptr)?;
-                for part in self.parts(&plan)? {
-                    // The TMU takes a 16-bit scalar of its word's low half.
-                    let value = if part.bytes == HALF_BYTES {
-                        self.low_half(src, part.word)?
-                    } else {
-                        self.src(src, part.word)?
-                    };
-                    self.store_scalar(
-                        Space::Binding(binding),
-                        (element, known),
-                        offset,
-                        part,
-                        value,
-                    )?;
-                }
-                Ok(())
-            }
+            Root::Binding(binding) => self.store_scalars(src, Space::Binding(binding), ptr, &plan),
             // Read-only: the front end admits no store to either.
             Root::Shared { .. } | Root::PushConstants => Err(Refusal::Malformed),
         }
@@ -1122,23 +1292,22 @@ impl Sel<'_> {
             self.pending.writes = true;
             self.flush()?;
         }
-        let known = self.constant(ptr, 0);
-        let (element, offset) = self.pointer(ptr)?;
+        let through = self.through(space, ptr)?;
         match op {
             Atomic::Load => {
                 let d = Self::dst(dst, 0)?;
                 let Loc::Temp(t) = d else {
                     return Err(Refusal::Malformed);
                 };
-                self.atomic_load(space, (element, known), offset, t)?;
+                self.atomic_load(&through, t)?;
             }
             Atomic::Store => {
                 let value = self.src(a, 0)?;
-                self.atomic_store(space, (element, known), offset, value)?;
+                self.atomic_store(&through, value)?;
             }
             _ => {
                 let (value, comparand) = (self.src(a, 0)?, self.src(b, 0)?);
-                self.room(1, &[value, comparand, element, offset])?;
+                self.room(1, &[value, comparand, through.element, through.offset])?;
                 let code = match op {
                     Atomic::Increment | Atomic::Decrement | Atomic::Add | Atomic::Sub => 0,
                     Atomic::Exchange => 2,
@@ -1165,8 +1334,8 @@ impl Sel<'_> {
                 let compare = op == Atomic::CompareExchange;
                 let data = [comparand, operand];
                 self.tmu_data(if compare { &data } else { &data[1..] })?;
-                let (base, range) = self.base(space, element, known)?;
-                let byte = self.within_space(space, offset, range)?;
+                let (base, range) = self.base(&through)?;
+                let byte = self.within_space(&through, range)?;
                 self.and_covered()?;
                 // Every lane issues it, those beside a covered one of their
                 // quad on the discard region, so each reads back its own.
@@ -1191,43 +1360,31 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// Flag A set where a word at `offset` of `space` lies within it; the
-    /// byte returned.
-    fn within_space(&mut self, space: Space, offset: Src, range: Src) -> Result<Src, Refusal> {
-        match space {
-            Space::Workgroup { words, .. } => {
-                self.held_valid(offset, words, 1)?;
-                Ok(offset)
-            }
-            _ => self.within(offset, (0, WORD_BYTES), range),
+    /// Flag A set where the word an atomic goes `through` lies within `range`;
+    /// its byte returned.
+    fn within_space(&mut self, through: &Through, range: Src) -> Result<Src, Refusal> {
+        let offset = through.offset;
+        if let Space::Workgroup { words, .. } = through.space {
+            self.held_valid(offset, words, 1)?;
+            return Ok(offset);
         }
+        let aligned = through.place.aligns(WORD_BYTES);
+        self.within(offset, (0, WORD_BYTES), range, aligned)
     }
 
-    fn atomic_load(
-        &mut self,
-        space: Space,
-        (element, known): (Src, Option<u32>),
-        offset: Src,
-        dst: u32,
-    ) -> Result<(), Refusal> {
-        self.room(1, &[element, offset])?;
-        let (base, range) = self.base(space, element, known)?;
-        let byte = self.within_space(space, offset, range)?;
+    fn atomic_load(&mut self, through: &Through, dst: u32) -> Result<(), Refusal> {
+        self.room(1, &[through.element, through.offset])?;
+        let (base, range) = self.base(through)?;
+        let byte = self.within_space(through, range)?;
         self.and_covered()?;
         self.access((base, byte), self.regular(), true, Some(dst))
     }
 
-    fn atomic_store(
-        &mut self,
-        space: Space,
-        (element, known): (Src, Option<u32>),
-        offset: Src,
-        value: Src,
-    ) -> Result<(), Refusal> {
-        self.room(0, &[element, offset, value])?;
+    fn atomic_store(&mut self, through: &Through, value: Src) -> Result<(), Refusal> {
+        self.room(0, &[through.element, through.offset, value])?;
         self.tmu_data(&[value])?;
-        let (base, range) = self.base(space, element, known)?;
-        let byte = self.within_space(space, offset, range)?;
+        let (base, range) = self.base(through)?;
+        let byte = self.within_space(through, range)?;
         self.access((base, byte), REGULAR, true, None)
     }
 

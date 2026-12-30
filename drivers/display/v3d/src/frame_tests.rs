@@ -221,19 +221,20 @@ fn an_area_is_whole_where_it_leaves_no_pixel_of_the_supertiles_it_meets() {
             width,
             height,
         };
+        let held = |area| tiling.holds_whole(area, (width, height));
         for whole in [
             tiling.whole(),
             area(0, 0, across, down),
             area(right, bottom, width - right, height - bottom),
             area(across, 0, width - across, height),
         ] {
-            assert!(tiling.holds_whole(whole), "{whole:?} of {tiling:?}");
+            assert!(held(whole), "{whole:?} of {tiling:?}");
         }
         // A tile's column or row alone is whole only where it is a supertile's.
         let column = area(0, 0, tiling.tile_width, height);
-        assert_eq!(tiling.holds_whole(column), tiling.supertile_width == 1);
+        assert_eq!(held(column), tiling.supertile_width == 1);
         let row = area(0, 0, width, tiling.tile_height);
-        assert_eq!(tiling.holds_whole(row), tiling.supertile_height == 1);
+        assert_eq!(held(row), tiling.supertile_height == 1);
         for part in [
             area(1, 0, width - 1, height),
             area(0, 0, width - 1, height),
@@ -242,7 +243,13 @@ fn an_area_is_whole_where_it_leaves_no_pixel_of_the_supertiles_it_meets() {
             area(0, 0, across + 1, down),
             area(across - 1, 0, 1, down),
         ] {
-            assert!(!tiling.holds_whole(part), "{part:?} of {tiling:?}");
+            assert!(!held(part), "{part:?} of {tiling:?}");
+        }
+        // One ending partway into a supertile is whole only where what it is stored
+        // to ends there too, or before.
+        let part = area(0, 0, across + 1, down);
+        for (right, whole) in [(across + 1, true), (across, true), (across + 2, false)] {
+            assert_eq!(tiling.holds_whole(part, (right, down)), whole, "{right}");
         }
     }
 }

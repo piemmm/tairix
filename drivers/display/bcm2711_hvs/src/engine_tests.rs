@@ -386,28 +386,19 @@ fn a_present_scans_the_presenters_buffer_where_it_lies_once_the_frame_starts() {
         Err(DriverError::Busy),
         "one present waits on the frame start at a time"
     );
-    assert_ne!(
-        rig.model.read(None, hvs::DISPCTRL) & hvs::dispctrl_dspeieof(0),
-        0,
-        "the frame's end is raised while a present waits on it"
+    assert!(
+        rig.model.next_frame(0),
+        "raised while a present waits on it"
     );
-    rig.model.frame_end(0);
     assert_eq!(
         engine.service_events().map(|serviced| serviced.latched),
-        Ok(false),
-        "the frame that ended was the old one"
-    );
-    rig.model.frame(0);
-    rig.model.frame_end(0);
-    assert_eq!(
-        engine.service_events().map(|serviced| serviced.latched),
-        Ok(true)
+        Ok(true),
+        "as the frame before it ends"
     );
     assert_eq!(rig.model.scanned(0), Some(rig.buffers.bus_of(first.region)));
-    assert_eq!(
-        rig.model.read(None, hvs::DISPCTRL) & hvs::dispctrl_dspeieof(0),
-        0,
-        "and is raised no more once nothing waits"
+    assert!(
+        !rig.model.first_line(0) && !rig.model.next_frame(0),
+        "and no more once nothing waits"
     );
     engine
         .present(second.id, &[rect(0, 0, 8, 8)])
@@ -504,6 +495,86 @@ fn a_buffer_given_back_while_a_list_names_it_is_kept_until_none_does() {
         Some(rig.buffers.bus_of(second.region))
     );
     assert!(!rig.buffers.live(bus), "given back once no list names it");
+}
+
+/// A channel that takes its list up only once the end of the frame before has been
+/// answered is seen to by the next one's first line, never a whole frame later: a
+/// presenter waiting on its latch would show half the frames its screen does.
+#[test]
+fn a_list_taken_up_after_a_frame_s_end_latches_by_the_next_one_s_first_line() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    let mode = engine.output().expect("an output");
+    let first = filled(&rig, &mut engine, &mode, 0x11);
+    let latched = |engine: &mut Hvs| engine.service_events().map(|serviced| serviced.latched);
+    engine
+        .present(first.id, &[DamageRect::full(&mode)])
+        .expect("queued");
+    assert!(rig.model.frame_end(0));
+    assert_eq!(latched(&mut engine), Ok(false), "the old list is still its");
+    rig.model.frame(0);
+    assert!(rig.model.first_line(0), "the wake that finds it taken up");
+    assert_eq!(latched(&mut engine), Ok(true));
+}
+
+/// A valve watched again answers for no frame that ended while it was not, nor twice
+/// for one that did: a pointer image a list stopped naming waits out two frames that
+/// ended since.
+#[test]
+fn a_frame_that_ended_unwatched_is_no_frame_a_pointer_image_waits_for() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    let _ = latched_frame(&rig, &mut engine);
+    let image = engine.alloc_buffer(8, 8).expect("an image");
+    let ended = |rig: &Rig, engine: &mut Hvs| {
+        let raised = rig.model.next_frame(0);
+        engine.service_events().expect("serviced");
+        raised
+    };
+    // The second retires the first's.
+    for _ in 0..2 {
+        engine.set_cursor(image.id, 0, 0).expect("shown");
+    }
+    assert!(ended(&rig, &mut engine) && ended(&rig, &mut engine));
+    assert!(
+        !rig.model.next_frame(0),
+        "nothing waits, so nothing is raised"
+    );
+    engine.set_cursor(image.id, 0, 0).expect("shown");
+    engine.service_events().expect("serviced");
+    assert!(
+        ended(&rig, &mut engine),
+        "the one that ended before is not counted"
+    );
+    engine.service_events().expect("serviced");
+    assert!(rig.model.first_line(0));
+    engine.service_events().expect("serviced");
+    assert!(
+        ended(&rig, &mut engine),
+        "one end is one, and a frame's start is none"
+    );
+    assert!(!ended(&rig, &mut engine), "two have, so it waits no more");
+}
+
+/// An output coming up while a present waits on another is watched as that one is.
+#[test]
+fn an_output_brought_up_while_a_present_waits_raises_its_own_frames() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    let mode = engine.output().expect("an output");
+    let frame = filled(&rig, &mut engine, &mode, 1);
+    engine
+        .present(frame.id, &[DamageRect::full(&mode)])
+        .expect("queued");
+    rig.hdmi1.plug(true, HD);
+    engine.service_events().expect("serviced");
+    assert!(rig.model.next_frame(1), "the second output's");
+    assert!(rig.model.next_frame(0), "and the first's");
+    assert_eq!(
+        engine.service_events().map(|serviced| serviced.latched),
+        Ok(true)
+    );
+    assert!(!rig.model.next_frame(0) && !rig.model.next_frame(1));
 }
 
 #[test]

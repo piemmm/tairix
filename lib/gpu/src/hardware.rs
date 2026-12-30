@@ -758,11 +758,12 @@ impl<'a, H: Hardware> Commands<'a, H> {
     /// Whether the vertices of the draws `shaded` of the pass at `index` may be
     /// shaded, their indices and records read among it, while the draws `drawn`
     /// of the pass at `before` of `earlier` — commands run before these, or
-    /// these themselves — are still being drawn, or while the copy out of an image
-    /// there still runs. They may where shading them writes nothing and nothing
-    /// they read is anything that writes; and a copy out of an image at `index`,
-    /// which shades nothing, always may. Commands between the two are the
-    /// backend's to have ended; an index that names neither may not.
+    /// these themselves — are still being drawn, or while the copy to or from an
+    /// image or the clear of one there still runs. They may where shading them
+    /// writes nothing and nothing they read is anything that writes; and such a copy
+    /// or clear at `index`, which shades nothing, always may. Commands between the
+    /// two are the backend's to have ended; an index that names none of these may
+    /// not.
     #[must_use]
     pub fn shades_beside(
         &self,
@@ -775,17 +776,19 @@ impl<'a, H: Hardware> Commands<'a, H> {
                 buffer,
                 direction: Direction::ToBuffer,
                 ..
-            }) => Some(Written::copy_into(buffer)),
+            }) => Some(Written::into_buffer(buffer)),
+            Some(
+                Op::BufferImage { image, .. }
+                | Op::CopyImage { dst: image, .. }
+                | Op::ClearImage { image, .. },
+            ) => Some(Written::into_image(image)),
             _ => return false,
         };
         match self.ops.get(index) {
             Some(Op::Pass(later)) => {
                 written.is_some_and(|written| later.shades_beside(shaded, &written))
             }
-            Some(Op::BufferImage {
-                direction: Direction::ToBuffer,
-                ..
-            }) => true,
+            Some(Op::BufferImage { .. } | Op::CopyImage { .. } | Op::ClearImage { .. }) => true,
             _ => false,
         }
     }

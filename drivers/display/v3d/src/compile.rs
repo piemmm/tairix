@@ -27,6 +27,7 @@ mod math;
 mod memory;
 mod narrow;
 mod regs;
+mod runs;
 mod schedule;
 mod select;
 mod vertex;
@@ -264,6 +265,10 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "compile_float_tests.rs"]
 mod float_tests;
+
+#[cfg(test)]
+#[path = "compile_memory_tests.rs"]
+mod memory_tests;
 
 #[cfg(test)]
 #[path = "compile_narrow_tests.rs"]

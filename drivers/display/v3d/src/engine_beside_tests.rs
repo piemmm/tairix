@@ -20,12 +20,13 @@ use tairix_gpu::{
 };
 
 use super::pass_tests::{
-    cleared, clearing, draw_of, listed, matches, one_pass, wgsl, ADDING, COVERING, LARGE, NO_WORDS,
+    cleared, clearing, draw_of, listed, matches, one_pass, ADDING, COVERING, LARGE, NO_WORDS,
     SMALL, WORDS,
 };
 use super::tests::{rig, rig_with, Rig, DEADLINE};
 use super::{Gpu, Phase, Record, ATTEND_EVERY, MAX_JOBS, REST_AFTER_NS};
 use crate::compile::image_tests::{image, sampled};
+use crate::compile::tests::wgsl;
 use crate::engine::lane::MAX_FRAMES;
 use crate::gpu_model::{Knobs, Queue};
 use crate::hang;
@@ -84,7 +85,27 @@ const FETCHES: &str = "
     return vec4u(textureLoad(seen, vec2u(at.xy) & vec2u(7u), 0) * 255.0);
 }";
 
-/// The points [`PLACES`] places.
+/// Paints each pixel a texel of a small volume.
+const FETCHES_A_SLICE: &str = "
+@group(0) @binding(0) var seen: texture_3d<f32>;
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4u {
+    return vec4u(textureLoad(seen, vec3u(vec2u(at.xy) & vec2u(7u), 1u), 0) * 255.0);
+}";
+
+/// Places a point by each texel of a small texture, and gives it what that holds.
+const PLACES_BY_TEXELS: &str = "
+@group(0) @binding(0) var seen: texture_2d<f32>;
+struct Placed {
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) tint: vec4u,
+}
+@vertex fn place(@builtin(vertex_index) i: u32) -> Placed {
+    let texel = textureLoad(seen, vec2u(i & 7u, i >> 3u), 0);
+    let at = floor(texel.xy * 31.0) + 0.5;
+    return Placed(vec4f(at / 16.0 - 1.0, 0.25, 1.0), vec4u(texel * 255.0));
+}";
+
+/// The points [`PLACES`] and [`PLACES_BY_TEXELS`] place.
 const POINTS: u32 = 60;
 
 const INTO_WORDS: [ColourTarget; 1] = [replacing(Format::Rgba32Uint)];
@@ -95,11 +116,12 @@ const UNREAD: [(Format, bool); 1] = [(Format::Rgba8Uint, false)];
 const INTO_BYTES: [ColourTarget; 1] = [replacing(Format::Rgba8Uint)];
 
 /// What the passes of these scenes store in and read from: the buffer the
-/// first draw is given, or one of a draw's own.
+/// first draw is given, or a buffer or a small texture of a draw's own.
 struct Cells {
     none: [Vec<Given>; 1],
     stored: [Vec<Given>; 1],
     own: [Vec<Given>; 1],
+    texture: [Vec<Given>; 1],
 }
 
 /// The buffer the first draw is given.
@@ -127,6 +149,10 @@ enum Reaches {
     PlacesByFirst,
     /// It places them by its own.
     PlacesByOwn,
+    /// It paints the texels of a texture copied in for it.
+    Samples,
+    /// It places its points by them.
+    PlacesByTexels,
 }
 
 impl Cells {
@@ -134,12 +160,15 @@ impl Cells {
         let cells = SIDE * SIDE;
         // As much as the target copied out, four words a pixel.
         let target = 4 * cells as usize;
+        let planes = (ImageDimension::D2, ViewDimension::D2);
+        let texture = sampled(image(Format::Rgba8Unorm, planes, [8, 8, 1], (1, 1)));
         Self {
             none: [Vec::new()],
             stored: [vec![Given::Buffer(vec![0; target])]],
             own: [vec![Given::Buffer(
                 (0..cells).map(|at| at * 37 % cells).collect(),
             )]],
+            texture: [vec![Given::Image(texture)]],
         }
     }
 
@@ -156,25 +185,29 @@ impl Cells {
     /// A later pass's.
     fn later<'a>(&'a self, reaches: Reaches, turn: &'a [u32; 1]) -> SceneDraw<'a> {
         let covers = |fragment| draw_of(wgsl(COVERING), Some(wgsl(fragment)), EXTENT);
-        let places = || SceneDraw {
-            topology: Topology::Points,
-            count: SceneCount::Direct {
-                positions: 0..POINTS,
-                base_vertex: 0,
-                instances: 0..1,
-            },
-            ..draw_of(wgsl(PLACES), Some(wgsl(TINTS)), EXTENT)
+        let sharing = |draw| SceneDraw {
+            push: turn,
+            given: &self.none,
+            shares: &FIRST,
+            ..draw
         };
-        let (draw, own) = match reaches {
-            Reaches::Stores => (covers(STORES), false),
-            Reaches::Paints => (covers(PAINTS), false),
-            Reaches::PlacesByFirst => (places(), false),
-            Reaches::PlacesByOwn => (places(), true),
+        let seeing = |draw| SceneDraw {
+            given: &self.texture,
+            ..draw
+        };
+        let draw = match reaches {
+            Reaches::Stores => sharing(covers(STORES)),
+            Reaches::Paints => sharing(covers(PAINTS)),
+            Reaches::PlacesByFirst => sharing(points(PLACES)),
+            Reaches::PlacesByOwn => SceneDraw {
+                push: turn,
+                given: &self.own,
+                ..points(PLACES)
+            },
+            Reaches::Samples => seeing(covers(FETCHES)),
+            Reaches::PlacesByTexels => seeing(points(PLACES_BY_TEXELS)),
         };
         SceneDraw {
-            push: turn,
-            given: if own { &self.own } else { &self.none },
-            shares: if own { &[] } else { &FIRST },
             targets: &INTO_WORDS,
             ..draw
         }
@@ -243,6 +276,19 @@ impl Cells {
     }
 }
 
+/// The points `vertex` places, each painted its own tint.
+fn points<'a>(vertex: &str) -> SceneDraw<'a> {
+    SceneDraw {
+        topology: Topology::Points,
+        count: SceneCount::Direct {
+            positions: 0..POINTS,
+            base_vertex: 0,
+            instances: 0..1,
+        },
+        ..draw_of(wgsl(vertex), Some(wgsl(TINTS)), EXTENT)
+    }
+}
+
 /// A GPU running what it is given only as a test has it.
 fn late() -> Knobs {
     Knobs {
@@ -276,8 +322,8 @@ fn answered(drawn: &Drawn<'_>) -> Result<bool, Error> {
 fn frames_run_in_any_order_leave_what_they_would_one_after_another() {
     const ROUNDS: usize = 24;
     let cells = Cells::new();
-    let turns = [[3], [5], [11]];
-    let later: [([Reaches; 3], &[usize]); 3] = [
+    let turns = [[3], [5], [11], [13]];
+    let later: [([Reaches; 3], &[usize]); 4] = [
         (
             [
                 Reaches::PlacesByFirst,
@@ -297,6 +343,14 @@ fn frames_run_in_any_order_leave_what_they_would_one_after_another() {
         (
             [Reaches::Stores, Reaches::PlacesByFirst, Reaches::Paints],
             &[],
+        ),
+        (
+            [
+                Reaches::Samples,
+                Reaches::PlacesByTexels,
+                Reaches::PlacesByFirst,
+            ],
+            &[1],
         ),
     ];
     let scenes = || {
@@ -399,15 +453,47 @@ fn a_frame_waits_for_a_copy_out_only_where_its_vertices_read_what_it_lands() {
     }
 }
 
-/// A compute job, as a texture's texels are copied in by, runs with nothing
+/// A texture is copied in by a frame, and what samples it is binned beside that but
+/// where its vertices are placed by its texels.
+#[test]
+fn a_frame_waits_for_its_texture_only_where_its_vertices_sample_it() {
+    let cells = Cells::new();
+    let turn = [3];
+    for (reaches, beside) in [(Reaches::Samples, true), (Reaches::PlacesByTexels, false)] {
+        let scene = || {
+            let draw = cells.later(reaches, &turn);
+            one_pass(EXTENT, (&WORDS, &NO_WORDS), vec![draw])
+        };
+        let mut rig = rig_with(late());
+        let context = rig.context();
+        let drawn = submitted(&context, scene());
+        rig.step();
+        assert_eq!(rig.model.waiting_queues(), [Binner], "the copy in");
+        rig.turn(&[Binner]);
+        let left: &[Queue] = if beside {
+            &[Binner, Renderer]
+        } else {
+            &[Renderer]
+        };
+        assert_eq!(rig.model.waiting_queues(), left, "{reaches:?}");
+        rig.settle();
+        assert_eq!(answered(&drawn), Ok(true));
+        assert_eq!(rig.model.counts().dispatches, 0);
+        let what = format!("{reaches:?}");
+        matches(&what, &drawn.pictures().expect("read"), scene());
+        assert_eq!(rig.model.breaches(), [], "{reaches:?}");
+    }
+}
+
+/// A compute job, as a volume's texels are copied in by, runs with nothing
 /// beside it, and nothing of its context's is given back under it.
 #[test]
 fn a_compute_job_runs_with_nothing_beside_it() {
     let cells = Cells::new();
     let turn = [3];
-    let planes = (ImageDimension::D2, ViewDimension::D2);
-    let texture = sampled(image(Format::Rgba8Unorm, planes, [8, 8, 1], (1, 1)));
-    let seen = [vec![Given::Image(texture)]];
+    let planes = (ImageDimension::D3, ViewDimension::D3);
+    let volume = sampled(image(Format::Rgba8Unorm, planes, [8, 8, 2], (1, 1)));
+    let seen = [vec![Given::Image(volume)]];
     let mut rig = rig_with(late());
     let context = rig.context();
     let later = [Reaches::PlacesByOwn, Reaches::Paints];
@@ -416,7 +502,7 @@ fn a_compute_job_runs_with_nothing_beside_it() {
         let fetches = SceneDraw {
             given: &seen,
             targets: &INTO_WORDS,
-            ..draw_of(wgsl(COVERING), Some(wgsl(FETCHES)), EXTENT)
+            ..draw_of(wgsl(COVERING), Some(wgsl(FETCHES_A_SLICE)), EXTENT)
         };
         scene.passes.push(cleared(EXTENT, &KEPT, vec![fetches]));
         scene
@@ -439,7 +525,7 @@ fn a_compute_job_runs_with_nothing_beside_it() {
         both += u32::from(waiting == [Binner, Renderer]);
         rig.turn(&waiting);
     }
-    assert!(dispatched >= 2, "each scene's texture is copied in");
+    assert!(dispatched >= 2, "each scene's volume is copied in");
     assert!(both > 0);
     assert_eq!(scenes.each_ref().map(answered), [Ok(true); 2]);
     assert_eq!(rig.model.breaches(), []);

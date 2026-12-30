@@ -19,9 +19,10 @@ The BCM2711's fifth-generation HVS (`brcm,bcm2711-hvs`) and its two
 HDMI-feeding pixel valves: pixel valve 2 on HVS output 4 feeding HDMI0, and
 pixel valve 4 on output 5 feeding HDMI1. The node carries the HVS window as
 `hvs`, the valves' windows as `valve2` and `valve4` with `Encoder` links
-`hdmi0` and `hdmi1` to the blocks they feed (`tairix_vcmailbox::ENGINE_OUTPUTS`,
-the wiring the aarch64 port states), the core clock's link, the DMA windows
-its scan-out reads memory through, and the `ConsoleHost` fact.
+`hdmi0` and `hdmi1` to the blocks they feed and the valves' interrupts after its
+own (`tairix_vcmailbox::ENGINE_OUTPUTS`, the wiring the aarch64 port states), the
+core clock's link, the DMA windows its scan-out reads memory through, and the
+`ConsoleHost` fact.
 
 ## What it does
 
@@ -48,11 +49,18 @@ its scan-out reads memory through, and the `ConsoleHost` fact.
   names — `Busy` until a frame start frees one. Every running output's list
   is built before any is written, so a stack one output cannot take is
   refused whole. The present is queued until every channel latches the list
-  at a frame start, which the end-of-frame interrupt reports, and is latched
+  between two frames, and is latched
   at once for an output brought down or switched off meanwhile; the
   presenter draws into its other frame meanwhile. A present the display
   service gives up on at its deadline is withdrawn, and the outputs go on
   showing the stack they latched before it.
+- **A present is answered as its frame begins.** Each output's pixel valve
+  raises an interrupt as it has sent a frame's last line, about which its
+  channel takes up the list it composites next, and another at the next frame's
+  first line, by which it has; the engine looks at the list the channel
+  composites on each. The HVS's own end-of-frame interrupt comes while a channel
+  still composites the old list: a present answered by it would wait out a whole
+  frame more, and a presenter waiting on it show half the frames its screen does.
 - **Layers are cut and scaled in the HVS.** A layer partly off the surface
   is read from its first visible pixel, and one shown at another size is
   scaled by the HVS's filters, within each channel's share of the line
@@ -76,8 +84,8 @@ its scan-out reads memory through, and the `ConsoleHost` fact.
 - **Memory a list names is never given back.** A buffer its presenter frees
   while a list a channel composites or latches next still names it is kept
   until none does: giving it back tells the kernel the HVS has stopped
-  reading it. The frame-end interrupt is raised only while a present, a
-  pointer image or such a buffer waits on it.
+  reading it. The valves raise their interrupts only while a present, a
+  pointer image or such a buffer waits on them.
 - **The screen goes where the seat does.** While the seat shows text the
   outputs show the boot console's surface, scaled to fit; while a presenter
   takes over they show black; a departed presenter's frames are never shown

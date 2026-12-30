@@ -656,6 +656,33 @@ fn a_conditional_branch_ignores_the_lanes_never_dispatched() {
     );
 }
 
+/// Bytes asked of a descriptor lie in one block, of one the layout binds.
+#[test]
+fn bytes_asked_of_a_descriptor_lie_in_one_block() {
+    let asked = |binding, element, byte, bytes| {
+        let mut code = vec![sig(Signals::LDUNIF, None)];
+        code.extend(end());
+        let within = Uniform::Within {
+            binding,
+            element,
+            byte,
+            bytes,
+        };
+        let mut asking = program(&code, vec![within]);
+        asking.bindings = ONE_BINDING.to_vec();
+        admit(&asking, &layout(ONE_BINDING))
+    };
+    for (byte, bytes) in [(0, 16), (20, 12), (14, 2), (u32::MAX - 15, 16)] {
+        assert_eq!(asked(0, 0, byte, bytes), Ok(()), "{bytes} from {byte}");
+    }
+    for (byte, bytes) in [(4, 16), (12, 8), (15, 2), (0, 20), (4, u32::MAX - 3)] {
+        let refused = Err(Refusal::Entry(0));
+        assert_eq!(asked(0, 0, byte, bytes), refused, "{bytes} from {byte}");
+    }
+    assert_eq!(asked(1, 0, 0, 4), Err(Refusal::Entry(0)), "no such binding");
+    assert_eq!(asked(0, 1, 0, 4), Err(Refusal::Entry(0)), "one descriptor");
+}
+
 #[test]
 fn a_push_constant_past_the_layout_s_range_is_refused() {
     let mut code = vec![sig(Signals::LDUNIF, None)];

@@ -16,8 +16,8 @@
 //! [`image`] the images, views, texel buffers and samplers `lib/gpu` makes,
 //! [`csd`] the compute jobs a dispatch runs as, [`pipeline`] a compute
 //! pipeline's program and memory, [`render`] a render pipeline's programs and
-//! state, `pass` the steps a render pass runs as, `copies` the frame a picture
-//! is copied out as and `kept` the memory both lie in, `own` the programs the
+//! state, `pass` the steps a render pass runs as, `pictures` the frames a picture
+//! is copied or cleared by and `kept` the memory both lie in, `own` the programs the
 //! driver runs itself, [`engine`] the thread that puts work on the GPU's
 //! queues, and [`hang`] what it reads of the GPU as a reset stops work. The GPU
 //! is served through `lib/gpu` ([`backend`], [`info`]) over a [`platform`]: the
@@ -39,7 +39,6 @@ pub mod backend;
 pub mod carved;
 pub mod cl;
 pub mod compile;
-mod copies;
 pub mod csd;
 pub mod engine;
 mod field;
@@ -57,6 +56,7 @@ pub mod model;
 mod moves;
 mod own;
 mod pass;
+mod pictures;
 pub mod pipeline;
 pub mod platform;
 pub mod program;

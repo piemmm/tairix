@@ -16,12 +16,13 @@ use tairix_collections::OrderedMap;
 use tairix_shaderir::ir::{
     virtual_index, Carries, Edge, Fixed, Inst, Parts, Reg, Root, Shader, Term, VIRTUAL,
 };
-use tairix_spirv::{Component, EntryPoint, Varying};
+use tairix_spirv::{BindingKind, Component, EntryPoint, Varying};
 
 use super::flow::Flow;
 use super::mach::{Exit, Loc, MBlock, MInst, Op, Sig, Src};
 use super::regs::place_scratch_base;
-use super::{filled, push, Refusal, Unsupported};
+use super::runs::{most_stored, Places};
+use super::{filled, push, vertex, Refusal, Unsupported};
 use crate::program::{
     ComputeForm, Form, FragmentForm, FragmentSetting, Record, Setting, Threads, Uniform,
     VertexForm, VertexSetting, PAYLOAD,
@@ -254,6 +255,22 @@ struct Escape {
     base: u32,
 }
 
+/// What the machine block being built has made, to be read again there rather than
+/// made twice.
+#[derive(Default)]
+pub(super) struct AtHand {
+    /// Uniforms, each in its temporary.
+    loaded: OrderedMap<Uniform, u32>,
+    /// The temporaries of 16-bit integers, each with the word its high half was
+    /// cleared of.
+    pub left: OrderedMap<u32, u32>,
+    /// The temporaries of 16-bit scalars parted from a word, each with that word
+    /// and whether it is its high half.
+    pub parted: OrderedMap<u32, (u32, bool)>,
+    /// How many bytes of each range scalars of one of so many bytes may start at.
+    pub starts: OrderedMap<(u32, u32), u32>,
+}
+
 /// The selection of one shader.
 pub(super) struct Sel<'s> {
     pub(super) shader: &'s Shader,
@@ -284,14 +301,9 @@ pub(super) struct Sel<'s> {
     /// Each lane's workgroup memory, found at entry where the shader takes
     /// any.
     pub(super) workgroup: Option<Src>,
-    /// Uniforms already loaded in this machine block, each in its temporary.
-    loaded: OrderedMap<Uniform, u32>,
-    /// The temporaries of 16-bit integers this machine block made, each with
-    /// the word its high half was cleared of.
-    pub(super) left: OrderedMap<u32, u32>,
-    /// How many bytes of each range this machine block holds scalars to one of
-    /// so many bytes may start at.
-    pub(super) starts: OrderedMap<(u32, u32), u32>,
+    pub(super) at_hand: AtHand,
+    /// What is known of how far into its block each pointer lies.
+    pub(super) places: Places,
     /// Each private word's place, then each shared word's.
     pub(super) private: Vec<Held>,
     pub(super) shared: Vec<u32>,
@@ -382,11 +394,70 @@ impl Sel<'_> {
                 exit: Some(exit),
             },
         )?;
-        self.loaded.clear();
-        self.left.clear();
-        self.starts.clear();
+        self.at_hand = AtHand::default();
         self.flag_a = FlagA::Unknown;
         Ok(())
+    }
+
+    /// What `rest` makes in a machine block of its own, which is passed over where
+    /// `cond` holds of flag A: two more than there were. Nothing is outstanding of
+    /// the TMU at a block's end.
+    pub(super) fn passed_over(
+        &mut self,
+        cond: BranchCond,
+        rest: impl FnOnce(&mut Self) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let target = self.after(PASSED_OVER_BLOCKS)?;
+        let held = core::mem::take(&mut self.at_hand);
+        self.close(Exit::Branch {
+            cond,
+            ignore: self.silent(),
+            target,
+            otherwise: None,
+        })?;
+        rest(self)?;
+        self.flush()?;
+        self.close(Exit::Next)?;
+        self.at_hand = held;
+        Ok(())
+    }
+
+    /// What `one` makes in a machine block of its own or, where `cond` holds of flag
+    /// A, `other`: three more than there were. Nothing is outstanding of the TMU at a
+    /// block's end.
+    pub(super) fn either(
+        &mut self,
+        cond: BranchCond,
+        one: impl FnOnce(&mut Self) -> Result<(), Refusal>,
+        other: impl FnOnce(&mut Self) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let (second, target) = (self.after(EITHER_BLOCKS - 1)?, self.after(EITHER_BLOCKS)?);
+        let held = core::mem::take(&mut self.at_hand);
+        self.close(Exit::Branch {
+            cond,
+            ignore: self.silent(),
+            target: second,
+            otherwise: None,
+        })?;
+        one(self)?;
+        self.flush()?;
+        self.close(Exit::Branch {
+            cond: BranchCond::Always,
+            ignore: MsfIgnore::None,
+            target,
+            otherwise: None,
+        })?;
+        other(self)?;
+        self.flush()?;
+        self.close(Exit::Next)?;
+        self.at_hand = held;
+        Ok(())
+    }
+
+    /// The machine block `blocks` past the one being built.
+    fn after(&self, blocks: u32) -> Result<u32, Refusal> {
+        let at = u32::try_from(self.blocks.len()).map_err(|_| Refusal::Budget)?;
+        at.checked_add(blocks).ok_or(Refusal::Budget)
     }
 
     /// The value of `value`: a small immediate, or a uniform loaded.
@@ -399,7 +470,7 @@ impl Sel<'_> {
 
     /// `uniform` loaded, once in a machine block.
     pub(super) fn uniform(&mut self, uniform: Uniform) -> Result<Src, Refusal> {
-        if let Some(&t) = self.loaded.get(&uniform) {
+        if let Some(&t) = self.at_hand.loaded.get(&uniform) {
             return Ok(Src::Loc(Loc::Temp(t)));
         }
         let t = self.temp()?;
@@ -407,7 +478,8 @@ impl Sel<'_> {
             info.remat = Some(uniform);
         }
         self.emit(MInst::signal(Sig::LdUnif(uniform), Some(Loc::Temp(t))))?;
-        self.loaded
+        self.at_hand
+            .loaded
             .try_insert(uniform, t)
             .map_err(|_| Refusal::OutOfMemory)?;
         Ok(Src::Loc(Loc::Temp(t)))
@@ -486,6 +558,24 @@ impl Sel<'_> {
         }
         let word = slot.checked_sub(VIRTUAL)?;
         self.known.get(word as usize).copied().flatten()
+    }
+
+    /// Word `word` of `reg`, which an instruction only copies a constant to where
+    /// `value` is one.
+    pub(super) fn know(&mut self, reg: Reg, word: u32, value: Option<u32>) -> Result<(), Refusal> {
+        let at = Self::own_temp(reg, word)?;
+        *self.known.get_mut(at as usize).ok_or(Refusal::Malformed)? = value;
+        Ok(())
+    }
+
+    /// Whether binding `binding` is of uniform buffers.
+    pub(super) fn uniform_buffer(&self, binding: u32) -> bool {
+        let Some(named) = self.shader.bindings.get(binding as usize) else {
+            return false;
+        };
+        let used = self.point.bindings();
+        used.binary_search_by_key(&(named.set, named.number), |of| (of.set, of.binding))
+            .is_ok_and(|at| used[at].kind == BindingKind::UniformBuffer)
     }
 
     /// Word `word` of `reg` as a destination: its own temporary, wherever
@@ -714,21 +804,22 @@ impl Sel<'_> {
     }
 }
 
-/// For each block, the phis whose copies some lanes write alone — a copy
-/// along a predicated edge, or on either side of a uniform choice, which
+/// For each block, the phis some lanes may reach unwritten — of a predicated
+/// block, which lanes that have ended pass too, or given by copies some lanes write
+/// alone: along a predicated edge, or on either side of a uniform choice, which
 /// predicates its copies by the choice — listed at the nearest of their
 /// block's dominators outside every loop the block is not in: it precedes
 /// every copy, and runs once however often a loop the block follows repeats.
 fn held_phis(shader: &Shader, flow: &Flow, nest: &Nest) -> Result<Vec<Vec<(Reg, u32)>>, Refusal> {
     let mut held: Vec<Vec<(Reg, u32)>> = filled(shader.blocks.len(), Vec::new())?;
+    let predicated = |at: usize| flow.divergent.get(at).copied().unwrap_or(false);
     for (at, block) in shader.blocks.iter().enumerate() {
-        let divergent = flow.divergent.get(at).copied().unwrap_or(false);
         let apart =
-            divergent || matches!(block.term, Term::Conditional { .. } | Term::Switch { .. });
-        if !apart {
-            continue;
-        }
+            predicated(at) || matches!(block.term, Term::Conditional { .. } | Term::Switch { .. });
         for edge in block.term.edges() {
+            if !apart && !predicated(edge.target as usize) {
+                continue;
+            }
             let mut dominator = *flow
                 .idom
                 .get(edge.target as usize)
@@ -1056,12 +1147,22 @@ fn escaping(
     Ok((list, free))
 }
 
-/// Each IR block's first machine block, and the end's: a block takes an
-/// entry check where it may be skipped, and a case test for each of a
-/// uniform switch's literals.
-fn machine_blocks(shader: &Shader, flow: &Flow) -> Result<(Vec<u32>, u32), Refusal> {
+/// The machine blocks [`Sel::passed_over`] adds, and [`Sel::either`].
+const PASSED_OVER_BLOCKS: u32 = 2;
+pub(super) const EITHER_BLOCKS: u32 = 3;
+
+/// Each IR block's first machine block, after `entry` of the prologue's, and the
+/// end's: a block takes an entry check where it may be skipped, a case test for
+/// each of a uniform switch's literals, and what each store that joins words
+/// passes over, each of `most` at most.
+fn machine_blocks(
+    shader: &Shader,
+    flow: &Flow,
+    entry: u32,
+    (places, most): (&Places, usize),
+) -> Result<(Vec<u32>, u32), Refusal> {
     let mut first = Vec::new();
-    let mut next = 1u32;
+    let mut next = entry;
     for (at, block) in shader.blocks.iter().enumerate() {
         push(&mut first, next)?;
         let divergent = flow.divergent.get(at).copied().unwrap_or(false);
@@ -1081,6 +1182,13 @@ fn machine_blocks(shader: &Shader, flow: &Flow) -> Result<(Vec<u32>, u32), Refus
         {
             if selector.is_uniform() && edges.len() > 1 {
                 count += u32::try_from(cases.len()).map_err(|_| Refusal::Budget)?;
+            }
+        }
+        for inst in &block.insts {
+            if places.joins(shader, inst, most)? {
+                count = count
+                    .checked_add(PASSED_OVER_BLOCKS)
+                    .ok_or(Refusal::Budget)?;
             }
         }
         next = next.checked_add(count).ok_or(Refusal::Budget)?;
@@ -1125,7 +1233,12 @@ pub(super) fn select(
     }
     let shared = (shared_base..fixed).collect();
 
-    let (first, end) = machine_blocks(shader, flow)?;
+    let places = Places::of(shader, virtual_words)?;
+    let entry = match runs {
+        Runs::Vertex(setting, _) => vertex::entry_blocks(shader, setting)?,
+        Runs::Compute(_) | Runs::Fragment(..) => 1,
+    };
+    let (first, end) = machine_blocks(shader, flow, entry, (&places, most_stored(threads)))?;
     let mut by_loop: Vec<Vec<u32>> = filled(shader.loops.len(), Vec::new())?;
     for (at, escape) in (0u32..).zip(&escapes) {
         push(
@@ -1158,9 +1271,8 @@ pub(super) fn select(
         block: 0,
         payload: None,
         workgroup: None,
-        loaded: OrderedMap::new(),
-        left: OrderedMap::new(),
-        starts: OrderedMap::new(),
+        at_hand: AtHand::default(),
+        places,
         private,
         shared,
         scratch_slots: slots,
@@ -1186,15 +1298,10 @@ impl Sel<'_> {
     fn selected(mut self) -> Result<Selected, Refusal> {
         self.scratch = self.scratch_temp()?;
         self.prologue()?;
+        self.numbered(0)?;
         for at in 0..self.shader.blocks.len() {
             self.select_block(u32::try_from(at).map_err(|_| Refusal::Budget)?)?;
-            // Every branch was aimed by the numbering, so a block selected into
-            // other than the machine blocks it was numbered would misdirect
-            // them.
-            let numbered = self.first.get(at + 1).copied().unwrap_or(self.end);
-            if self.blocks.len() != numbered as usize {
-                return Err(Refusal::Malformed);
-            }
+            self.numbered(at + 1)?;
         }
         self.epilogue()?;
         if let Some(base) = self.scratch {
@@ -1211,6 +1318,17 @@ impl Sel<'_> {
             quads: self.quads,
             access_writes: self.access_writes,
         })
+    }
+
+    /// Refused unless IR block `at`, or the end where there is none, starts the
+    /// machine block it was numbered: every branch was aimed by the numbering.
+    fn numbered(&self, at: usize) -> Result<(), Refusal> {
+        let numbered = self.first.get(at).copied().unwrap_or(self.end);
+        if self.blocks.len() == numbered as usize {
+            Ok(())
+        } else {
+            Err(Refusal::Malformed)
+        }
     }
 
     /// Where each lane's scratch is to be found, where any private word is held
@@ -1752,12 +1870,8 @@ impl Sel<'_> {
                         Some(value) => self.konst(value)?,
                         None => self.src(src, k)?,
                     };
-                    let word = Self::own_temp(dst, k)?;
-                    *self
-                        .known
-                        .get_mut(word as usize)
-                        .ok_or(Refusal::Malformed)? = known;
-                    self.mov(Loc::Temp(word), s, false)?;
+                    self.know(dst, k, known)?;
+                    self.mov(Self::dst(dst, k)?, s, false)?;
                 }
                 Ok(())
             }

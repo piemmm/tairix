@@ -25,6 +25,13 @@ pub(crate) fn admitted_text(text: &str) -> Admitted {
     assemble::admit(text).unwrap_or_else(|refusal| panic!("{refusal:?} in\n{text}"))
 }
 
+/// The module WGSL's `source` compiles to, admitted.
+pub(crate) fn wgsl(source: &str) -> Admitted {
+    let compiled = tairix_wgsl::compile(source, &tairix_wgsl::Options::default());
+    let compiled = compiled.unwrap_or_else(|refused| panic!("{refused:?} in {source}"));
+    admitted(&compiled.module)
+}
+
 /// The committed module `spirv` admitted.
 pub(crate) fn admitted(spirv: &[u8]) -> Admitted {
     Admitted::new(Module::decode(spirv).expect("decoded")).expect("admitted")
@@ -112,9 +119,13 @@ pub(crate) fn try_compiled_for(
 /// The machine instructions the entry point of `text`, a compute one, is
 /// selected as for four threads, before they are given registers.
 pub(super) fn chosen(text: &str) -> Vec<MInst> {
-    let admitted = admitted_text(text);
-    let setting = dispatch(&admitted);
-    let (mut shader, point) = lowered(&admitted, &setting);
+    chosen_from(&admitted_text(text))
+}
+
+/// The same of `admitted`'s first entry point.
+pub(super) fn chosen_from(admitted: &Admitted) -> Vec<MInst> {
+    let setting = dispatch(admitted);
+    let (mut shader, point) = lowered(admitted, &setting);
     let form = form(&mut shader, point, &setting).expect("a form");
     let flow = Flow::of(&shader).expect("a flow");
     let runs = Runs::of(&setting, &form).expect("a dispatch's");
@@ -191,6 +202,27 @@ pub(super) fn ran(
     ran_on(program, buffers, (push, groups), Model::default())
 }
 
+/// `program`, of the module `admitted` makes, held to what the software device
+/// leaves in `buffers` over `groups` workgroups.
+pub(super) fn held_to_software(
+    gpu: &SoftwareGpu,
+    (program, admitted): (&Program, Admitted),
+    (buffers, push): (&[Vec<u32>], &[u32]),
+    groups: [u32; 3],
+) {
+    let given: Vec<&[u32]> = buffers.iter().map(Vec::as_slice).collect();
+    let expected = gpu.run(admitted, push, &given, groups);
+    let expected = expected.expect("ran on the software device");
+    assert_eq!(ran(program, buffers, push, groups), expected);
+}
+
+/// What each word of the model's memory a test gives nothing holds, so that one
+/// read or written there shows; where its line of zeros lies, and where what a
+/// program writes of its own starts: workgroup memory, scratch, and the discard line.
+pub(super) const ASTRAY: u32 = 0xa5a5_a5a5;
+pub(super) const ZEROS: u32 = 0x800;
+pub(super) const WORKGROUP_MEMORY: u32 = 0x30_0000;
+
 /// What a model [`ran_on`] differs in from the plainest.
 #[derive(Copy, Clone, Default)]
 pub(super) struct Model {
@@ -210,17 +242,17 @@ pub(super) fn ran_on(
     model: Model,
 ) -> Vec<Vec<u32>> {
     let mut memory = Memory {
-        words: vec![0; 1 << 20],
+        words: vec![ASTRAY; 1 << 20],
     };
+    memory.words[(ZEROS / 4) as usize..][..4].fill(0);
     let mut places = Vec::new();
     let mut at = 0x1000u32;
     for words in buffers {
         let first = (at / 4) as usize;
         memory.words[first..first + words.len()].copy_from_slice(words);
-        places.push((at, u32::try_from(words.len() * 4).expect("small")));
-        at += (u32::try_from(words.len()).expect("small") * 4)
-            .next_multiple_of(0x1000)
-            .max(0x1000);
+        let bytes = u32::try_from(words.len() * 4).expect("small");
+        places.push((at, bytes));
+        at += bytes.next_multiple_of(0x1000).max(0x1000);
     }
     let descriptors = program
         .bindings
@@ -238,24 +270,41 @@ pub(super) fn ran_on(
         records: 0,
         workgroups: groups,
         job_batches: model.job_batches,
-        workgroup_memory: 0x30_0000,
+        workgroup_memory: WORKGROUP_MEMORY,
         scratch: 0x38_0000,
         discard: 0x3f_0000,
+        zeros: ZEROS,
         sfu_skew: model.sfu_skew,
         leftover: model.leftover,
         ..Supply::default()
     };
     run(program, &mut memory, &supply).unwrap_or_else(|fault| panic!("{fault:?}"));
-    let mut out = Vec::new();
-    let mut at = 0x1000u32;
-    for words in buffers {
-        let first = (at / 4) as usize;
-        out.push(memory.words[first..first + words.len()].to_vec());
-        at += (u32::try_from(words.len()).expect("small") * 4)
-            .next_multiple_of(0x1000)
-            .max(0x1000);
-    }
+    let out = places
+        .iter()
+        .map(|&place| taken(&mut memory, place))
+        .collect();
+    assert_eq!(taken(&mut memory, (ZEROS, 16)), [0; 4], "its zeros");
+    let pushed = (push_address, u32::try_from(push.len() * 4).expect("small"));
+    assert_eq!(taken(&mut memory, pushed), push, "its push constants");
+    unwritten(&memory);
     out
+}
+
+/// The words of `memory` at `address`, so many bytes, given back as a test gives
+/// nothing.
+pub(super) fn taken(memory: &mut Memory, (address, bytes): (u32, u32)) -> Vec<u32> {
+    let words = &mut memory.words[(address / 4) as usize..][..(bytes / 4) as usize];
+    let held = words.to_vec();
+    words.fill(ASTRAY);
+    held
+}
+
+/// Every word of `memory` before what a program may write of its own is one nothing
+/// was given and nothing wrote.
+pub(super) fn unwritten(memory: &Memory) {
+    let own = &memory.words[..(WORKGROUP_MEMORY / 4) as usize];
+    let written = own.iter().position(|&word| word != ASTRAY);
+    assert_eq!(written, None, "a word of nothing it was given was written");
 }
 
 /// A compute shader over one storage buffer of words, `%buf`, whose body

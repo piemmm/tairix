@@ -59,7 +59,6 @@ use tairix_shaders::texels::Move;
 
 use crate::backend::{Core, Own, Retiring, Shared, V3d, V3dContext, V3dMemory};
 use crate::cl::WRITER_BYTES;
-use crate::copies::{self, CopyOut};
 use crate::csd::{Slabs, MAX_JOB_BATCHES, MAX_WORKGROUP_COUNT};
 use crate::frame::{transfer_frame, Tiling, TEXEL_BYTES};
 use crate::hang;
@@ -68,6 +67,7 @@ use crate::lists::Span;
 use crate::moves::Moves;
 use crate::own::OwnPrograms;
 use crate::pass::{resolve_bytes, DrawBytes, Pass, PassFrame, Room, Step, Written};
+use crate::pictures::{self, Picture};
 use crate::pipeline::V3dCompute;
 use crate::platform::{Carve, Platform, Rates, Refused, Windows};
 use crate::regs;
@@ -265,8 +265,8 @@ enum Work<'a, P: Platform> {
 enum Laid<'a, P: Platform> {
     /// A pass's.
     Pass(Pass<'a, P>, PassFrame<'a, P>),
-    /// What copies a picture out.
-    Copy(CopyOut),
+    /// What moves a picture whole.
+    Picture(Picture),
 }
 
 impl<P: Platform> Laid<'_, P> {
@@ -274,14 +274,14 @@ impl<P: Platform> Laid<'_, P> {
     fn draws(&self) -> Range<usize> {
         match self {
             Self::Pass(_, PassFrame::Draw(part)) => part.draws.clone(),
-            Self::Pass(_, PassFrame::Resolve(_)) | Self::Copy(_) => 0..0,
+            Self::Pass(_, PassFrame::Resolve(_)) | Self::Picture(_) => 0..0,
         }
     }
 
     const fn tiling(&self) -> &Tiling {
         match self {
             Self::Pass(pass, _) => pass.tiling(),
-            Self::Copy(copy) => copy.tiling(),
+            Self::Picture(picture) => picture.tiling(),
         }
     }
 
@@ -290,7 +290,7 @@ impl<P: Platform> Laid<'_, P> {
         match self {
             Self::Pass(pass, PassFrame::Draw(part)) => pass.draw_bytes(part),
             Self::Pass(_, PassFrame::Resolve(_)) => resolve_bytes(programs.resolve()),
-            Self::Copy(_) => DrawBytes::default(),
+            Self::Picture(_) => DrawBytes::default(),
         }
     }
 
@@ -306,7 +306,7 @@ impl<P: Platform> Laid<'_, P> {
             Self::Pass(pass, PassFrame::Resolve(target)) => {
                 pass.write_resolve(target, (programs.resolve(), code), room)
             }
-            Self::Copy(copy) => copy.write(room),
+            Self::Picture(picture) => picture.write(room),
         }
     }
 }
@@ -1166,9 +1166,9 @@ fn next_kind<P: Platform>(job: &Job<V3d<P>>, cursor: &Cursor, own: &Own<P>) -> R
                 Some(Step::Clear(_)) => return Ok(Next::Alone),
                 None => {}
             }
-        } else if copied_out(&command, &mut from.clone())?.is_some() {
+        } else if pictured(&command, &mut from.clone())?.is_some() {
             return Ok(Next::Frame);
-        } else if !copies::ended(&command, from.span) {
+        } else if !pictures::ended(&command, from.span) {
             return Ok(Next::Alone);
         }
         from = Cursor {
@@ -1281,7 +1281,7 @@ fn settle<W: Windows>(windows: &mut W) -> Result<(), DriverError> {
     windows.write(regs::CTL_INT_MSK_SET, regs::INT_ALL & !regs::INT_SERVED)?;
     windows.write(regs::CTL_INT_MSK_CLR, regs::INT_SERVED)?;
     windows.write(regs::CTL_INT_CLR, regs::INT_ALL)?;
-    // The MMU's are the kernel's, and the TFU runs nothing yet.
+    // The MMU's are the kernel's, and the TFU runs nothing.
     windows.write(regs::HUB_INT_MSK_SET, regs::HUB_INT_ALL)?;
     windows.write(regs::HUB_INT_CLR, regs::HUB_INT_ALL)?;
     hang::arm(windows)
@@ -1478,8 +1478,8 @@ fn next<'j, P: Platform>(
             | JobCommand::ClearImage { .. } => {
                 let transfer = image_transfer(command, arena)?;
                 while transfer.has(cursor.span) {
-                    if let Some(copy) = copied_out(&command, cursor)? {
-                        return Ok(Some(Work::Laid(Laid::Copy(copy))));
+                    if let Some(picture) = pictured(&command, cursor)? {
+                        return Ok(Some(Work::Laid(Laid::Picture(picture))));
                     }
                     if let Some(work) = moved(&transfer, cursor, (own, moves), job_batches)? {
                         return Ok(Some(work));
@@ -1623,13 +1623,14 @@ fn image_transfer<'a, P: Platform>(
 }
 
 /// The next frame of `command` from `cursor`, which it moves past the frame: a
-/// layer of the region there, where the tile buffer copies it out.
-fn copied_out<P: Platform>(
+/// layer of the copy's region or the clear's level there, where the tile buffer
+/// moves it whole.
+fn pictured<P: Platform>(
     command: &JobCommand<'_, V3d<P>>,
     cursor: &mut Cursor,
-) -> Result<Option<CopyOut>, Loss> {
+) -> Result<Option<Picture>, Loss> {
     let layer = u32::try_from(cursor.done).map_err(|_| Loss::Fault)?;
-    let Some((copy, last)) = CopyOut::of(command, cursor.span, layer)? else {
+    let Some((picture, last)) = Picture::of(command, cursor.span, layer)? else {
         return Ok(None);
     };
     (cursor.span, cursor.done) = if last {
@@ -1637,7 +1638,7 @@ fn copied_out<P: Platform>(
     } else {
         (cursor.span, cursor.done + 1)
     };
-    Ok(Some(copy))
+    Ok(Some(picture))
 }
 
 /// The next compute job of the texel moves of `transfer`'s region at `cursor`,

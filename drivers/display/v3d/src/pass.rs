@@ -36,8 +36,7 @@ use crate::cl::{
     Address, BlendConstant, Bpp, ClipWindow, ClipperXy, ClipperZ, Configuration, DepthDirection,
     DepthRange, DepthType, Faces, IndexBuffer, IndexedDraw, InstancedIndexedDraw,
     InstancedVertexDraw, ListWriter, ShaderState, Stages, StencilConfig, TargetFormat, TileBuffer,
-    TileContents, Unencodable, VertexDraw, ViewportCentre, MAX_PACKET_BYTES, PADDING_STATED,
-    WRITER_BYTES,
+    TileContents, Unencodable, VertexDraw, ViewportCentre, MAX_PACKET_BYTES, WRITER_BYTES,
 };
 use crate::frame::Tiling;
 use crate::image::V3dView;
@@ -51,7 +50,7 @@ use crate::program::{Record, Uniform, ViewportTerm, RECORD_BYTES};
 use crate::render::{DepthUse, DrawProgram, Drawing};
 use crate::target::{ColourForm, DepthForm};
 use crate::texels::Transfer;
-use crate::texture::{texture_word, STATE_WORDS};
+use crate::texture::{texture_word, ACCESS_BLOCK_BYTES, STATE_WORDS};
 
 /// What the list executor fetches past the end of a list, which must lie in
 /// memory it reaches.
@@ -60,6 +59,10 @@ pub(crate) const LIST_PREFETCH_BYTES: usize = 256;
 /// The boundary a shader record starts on, as a state record does.
 const SHADER_RECORD_ALIGNMENT: u32 = 32;
 const _: () = assert!(SHADER_RECORD_ALIGNMENT == RECORD_BYTES);
+const _: () = assert!(
+    RECORD_BYTES.is_multiple_of(ACCESS_BLOCK_BYTES),
+    "the push constants' copy, past a draw's records, starts where a block does"
+);
 
 /// The packets a draw states beside its pipeline's own, at most: its
 /// configuration, each face's stencil test, its blend's constant, its window
@@ -241,7 +244,7 @@ impl<'a, P: Platform> Pass<'a, P> {
             draws,
             contents,
             tiling,
-            whole: tiling.holds_whole(area),
+            whole: tiling.holds_whole(area, (width, height)),
         }))
     }
 
@@ -528,7 +531,7 @@ impl<'a, P: Platform> Pass<'a, P> {
             code,
             scratch: frame.discard,
             push: &[],
-            attributes: &[],
+            attributes: &Attributes::none(),
             viewport: Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -612,7 +615,7 @@ fn frame_lists<'a>(
         *lists.targets.get_mut(slot).ok_or(Loss::Fault)? = form.target;
         *lists.clears.get_mut(slot).ok_or(Loss::Fault)? = Some(Clear {
             pixel,
-            padded_blocks: stated_padding(attached.view, tiling.height),
+            padded_blocks: attached.view.stated_padding(tiling.height),
         });
         if let Some(into) = attached.averaged {
             lists.stores.try_push(moved(into, true)?).map_err(fault)?;
@@ -628,14 +631,6 @@ fn tile_pixel(value: ClearValue, format: Format, held: TargetFormat) -> Option<u
     let words = value.held(format).texel(held.texel()?, Aspects::COLOR)?;
     let bits = words.iter().rev();
     Some(bits.fold(0, |pixel, &word| pixel << u32::BITS | u128::from(word)))
-}
-
-/// The padded height of the image `view` is of in UIF blocks, where it lies
-/// far enough past what a frame of `height` pixels implies to be stated.
-fn stated_padding(view: &V3dView, height: u32) -> u32 {
-    view.uif_blocks()
-        .filter(|&(blocks, rows)| blocks.saturating_sub(height.div_ceil(rows)) >= PADDING_STATED)
-        .map_or(0, |(blocks, _)| blocks)
 }
 
 /// The records a draw's vertices are counted by.
@@ -701,9 +696,25 @@ fn counted<P: Platform>(
     }
 }
 
-/// Each attribute's first element's address and the number of the last its
-/// buffer holds whole.
-type Attributes = ArrayVec<(Address, u32), MAX_ATTRIBUTES>;
+/// Where a draw's attributes are read from.
+struct Attributes {
+    /// Each one's first element's address and the number of the last its buffer
+    /// holds whole.
+    elements: ArrayVec<(Address, u32), MAX_ATTRIBUTES>,
+    /// Whether every element lies in its block as it would were its buffer bound at
+    /// a block's start.
+    on_blocks: bool,
+}
+
+impl Attributes {
+    /// None.
+    const fn none() -> Self {
+        Self {
+            elements: ArrayVec::new(),
+            on_blocks: true,
+        }
+    }
+}
 
 /// Where each of `drawing`'s attributes is read from as `draw` binds its
 /// buffers: at `zeros` for one its buffer holds no element of.
@@ -716,17 +727,21 @@ fn attributes<P: Platform>(
     for buffer in draw.vertex_buffers.iter() {
         buffers.try_push(buffer).map_err(fault)?;
     }
-    let mut attributes = Attributes::new();
+    let mut attributes = Attributes::none();
     for fed in &drawing.attributes {
         let buffer = buffers.get(fed.buffer).ok_or(Loss::Fault)?;
         let offset = u64::from(fed.offset);
         let held = buffer.size.checked_sub(offset);
         let last = held.and_then(|bytes| fed.attribute.last(bytes));
         let read = match last {
-            Some(last) => (buffer.memory.address(buffer.offset + offset)?, last),
+            Some(last) => {
+                let first = buffer.memory.address(buffer.offset + offset)?;
+                attributes.on_blocks &= fed.attribute.on_blocks_at(first);
+                (first, last)
+            }
             None => (zeros, 0),
         };
-        attributes.try_push(read).map_err(fault)?;
+        attributes.elements.try_push(read).map_err(fault)?;
     }
     Ok(attributes)
 }
@@ -820,7 +835,7 @@ struct Call<'d, 'c> {
     code: Address,
     scratch: Address,
     push: &'c [u32],
-    attributes: &'c [(Address, u32)],
+    attributes: &'c Attributes,
     viewport: Viewport,
     window: Rect,
     stencil_reference: u8,
@@ -1341,7 +1356,7 @@ impl<D: Descriptors> Values<'_, D> {
     fn word(&self, uniform: Uniform) -> Option<u32> {
         let call = self.call;
         let viewport = &call.viewport;
-        let attribute = |at: u32| call.attributes.get(at as usize);
+        let attribute = |at: u32| call.attributes.elements.get(at as usize);
         Some(match uniform {
             Uniform::Constant(word) => word,
             Uniform::PushAddress => self.copy,
@@ -1357,6 +1372,7 @@ impl<D: Descriptors> Values<'_, D> {
             Uniform::Attribute(at) => attribute(at)?.0,
             Uniform::AttributeLast(at) => attribute(at)?.1,
             Uniform::Zeros => self.zeros,
+            Uniform::BoundOnBlocks => call.attributes.on_blocks.into(),
             Uniform::Viewport(term) => match term {
                 ViewportTerm::XScale => half(viewport.width),
                 ViewportTerm::YScale => half(viewport.height),
@@ -1374,8 +1390,12 @@ impl<D: Descriptors> Values<'_, D> {
             Uniform::Push(_)
             | Uniform::Address { .. }
             | Uniform::Range { .. }
+            | Uniform::Within { .. }
             | Uniform::Sampler { .. }
-            | Uniform::View { .. } => given(uniform, &self.descriptors, call.push, self.records)?,
+            | Uniform::View { .. } => {
+                let beside = (self.records, self.zeros);
+                given(uniform, &self.descriptors, call.push, beside)?
+            }
             Uniform::Workgroups(_) | Uniform::WorkgroupBase(_) | Uniform::WorkgroupMemory => {
                 return None;
             }

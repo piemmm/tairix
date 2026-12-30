@@ -656,7 +656,8 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
 - **Its node.** The aarch64 port states the engine's fixed wiring on the HVS
   node, which the image's display overlay enables: the HVS window `hvs`, the
   pixel valves' windows `valve2` and `valve4` with `Encoder` links `hdmi0`
-  and `hdmi1` to the blocks they feed (`tairix_vcmailbox::ENGINE_OUTPUTS`),
+  and `hdmi1` to the blocks they feed and the valves' interrupts after its own
+  (`tairix_vcmailbox::ENGINE_OUTPUTS`),
   the core clock's link, its bus's DMA windows, and the discovery-only
   `ConsoleHost` fact in place of a boot display node, so no generic
   framebuffer service binds the firmware's surface ([aarch64
@@ -718,14 +719,19 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
   Every running output's list is built before any is written: a stack one
   output cannot composite, its scaled layers outrunning that output's share of
   the line buffer, is refused `OutOfRange` with nothing moved. It answers
-  `Queued` until every running channel has latched the list at a frame start,
-  which the end-of-frame interrupt reports, so a present never tears and the
+  `Queued` until every running channel has latched the list between two frames, so
+  a present never tears and the
   presenter draws its next frame into the buffer no list names. An output
   brought down or switched off latches what it waited for at once, and a
   present the display service abandons at its deadline is withdrawn, leaving
   the stack the outputs latched before it. An output coming up is given the
   stack standing, and one that cannot show it shows black until the
   presenter's next one.
+- **A present is answered as its frame begins.** A channel takes its next list up
+  about as its pixel valve has sent the last line of the frame before, and has by
+  the next one's first: the valve raises an interrupt at each, and the engine
+  looks at the list the channel composites on both. The HVS's own end-of-frame
+  interrupt comes too early to tell, while the old list is still composited.
 - **The cursor plane.** A pointer image is copied into one of the engine's
   own, and the pointer's position, size and image words are rewritten in the
   lists the channels read, so moving the pointer presents nothing; a changed
@@ -737,8 +743,8 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
   have ended on every running channel.
 - **Memory a list names is never given back.** A buffer freed while a list a
   channel composites or latches next names it is kept until none does:
-  unmapping it tells the kernel the HVS has stopped reading it. The
-  end-of-frame interrupt is raised only while something waits on it.
+  unmapping it tells the kernel the HVS has stopped reading it. The valves
+  raise their interrupts only while something waits on them.
 - **Where the screen goes.** While the seat shows text the outputs show the
   boot console's surface scaled to fit; while another presenter takes over
   they show black, and a departed presenter's buffers are never shown

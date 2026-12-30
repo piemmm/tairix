@@ -8,7 +8,7 @@
 | B | The `DISPLAY_ENDPOINT` protocol for it: `Configure` answering with frames, `AllocBuffer`/`FreeBuffer`, `QueryPlanes`, `PresentLayers`, the cursor requests, and the `Presented` event; `RemoteDisplay` presenting layers; the session reading the device's planes once | done |
 | C | `gpu_virtio`: kernel discovery of virtio-gpu, the 2D driver (zero-copy primary plane, host-side damage, power, EDID and hotplug, the hosted console, interrupt completion), and its QEMU verticals on aarch64, riscv64 and x86_64 | done |
 | P | The hardware cursor plane: cursor caps and requests, `gpu_virtio`'s cursor queue, the HVS cursor plane, the WM moving a plain pointer without a composite | done |
-| H | `bcm2711_hvs` as an `AcceleratedDisplay`: frames and layers scanned out of the buffers it allocated, one display-list plane per layer, the end-of-frame interrupt | done |
+| H | `bcm2711_hvs` as an `AcceleratedDisplay`: frames and layers scanned out of the buffers it allocated, one display-list plane per layer, a present answered as its frame begins | done |
 | D | The WM's retained hardware layers: per-window layer buffers re-baked by damage, flattened layers for frosted and translucent surfaces, a layered present consuming the damage it carried | done |
 | E | Flips signalled by completion and paced off it, `Busy` coalesced rather than fatal, and hardware scaling of the scaled desktop | done |
 | R | The output's refresh rate: `Display::refresh`, the `Query` reply's rate, `gpu_virtio` reading it from the EDID and the HVS from the timing its surface is shaped for | done |
@@ -352,9 +352,13 @@ calls `move_to`.
   layers outrun an output's share of the line buffer is refused `OutOfRange`
   with every output's list built before any is written, so a refusal moves
   nothing on screen.
-- **Latching is interrupt-driven.** The driver binds the HVS node's interrupt
-  (`CAP_IRQ_BIND`) and enables the end-of-frame source; a wake that finds the
-  queued list active completes the present.
+- **Latching is interrupt-driven, and told as it happens.** The driver binds each
+  output's pixel valve's interrupt (`CAP_IRQ_BIND`), raised as a frame's last
+  line has been sent, about which the channel takes up its next list, and at the
+  next one's first line, by which it has; a wake that finds the queued list active
+  completes the present. The HVS's own end-of-frame interrupt comes before the
+  list is taken up, so it would tell of a flip a whole refresh late: a program
+  presenting 1080p frames on a Pi 4 has one shown every 29.6 ms, against 41.4 so.
 - The device report states the engine's caps; its memory is none (it scans
   system RAM).
 
@@ -443,7 +447,7 @@ calls `move_to`.
 | Target | Accelerated path |
 |---|---|
 | aarch64 / riscv64 / x86_64 (QEMU) | `gpu_virtio`: zero-copy primary plane, host-side damage, power, EDID and hotplug, the cursor plane, the hosted console, interrupt completion. One driver, no per-arch code. |
-| Raspberry Pi 4 | `bcm2711_hvs`: zero-copy frames and layers, one plane per layer, the cursor plane, end-of-frame completion, the scaler. |
+| Raspberry Pi 4 | `bcm2711_hvs`: zero-copy frames and layers, one plane per layer, the cursor plane, completion at the frame's start, the scaler. |
 | wasm32, framebuffer, VESA | The software path; one synchronously blitted frame. |
 
 ## Refused by name

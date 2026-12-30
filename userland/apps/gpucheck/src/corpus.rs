@@ -135,7 +135,8 @@ fn families() -> impl Iterator<Item = &'static Family> {
     written
         .into_iter()
         .flatten()
-        .chain([&images::FAMILY, &images::MULTISAMPLED, &fragment::FAMILY])
+        .chain([&images::FAMILY, &images::MULTISAMPLED])
+        .chain([&fragment::FAMILY, &fragment::CROWDED])
 }
 
 /// One kernel of the corpus: how it runs, the bytes its buffer starts as,
@@ -370,12 +371,19 @@ pub(crate) fn compare(answered: &[Ran], expected: &[Ran], found: &mut Vec<Differ
     }
 }
 
-/// What a buffer holds before its words: a structure, and the words it starts
-/// as, each held too as the kernel leaves it.
+/// What a buffer holds before its words: what declares its type, and the words it
+/// starts as, each held too as the kernel leaves it.
 #[derive(Clone, Copy)]
 pub(crate) struct Before {
-    ty: fn(&mut Builder) -> Result<Id, BuildError>,
+    declare: fn(&mut Builder) -> Result<Declared, BuildError>,
     words: &'static [u32],
+}
+
+/// The type of what a buffer holds before its words, and those within it a kernel
+/// reaches through that are equal to no other's.
+struct Declared {
+    ty: Id,
+    within: Vec<Id>,
 }
 
 /// A family of the corpus: its name as a step of the work, the capabilities
@@ -568,8 +576,12 @@ impl Family {
         for extension in self.extensions {
             builder.extension(extension)?;
         }
-        let kit = Kit::declare(&mut builder, self.before.as_ref())?;
-        let mut io = Io::new(kit, (self.invocations, self.groups));
+        let before = self.before.map(|before| (before.declare)(&mut builder));
+        let before = before.transpose()?;
+        let begun = self.before.map_or(0, |before| before.words.len());
+        let kit = Kit::declare(&mut builder, before.as_ref().map(|of| (of.ty, begun)))?;
+        let within = before.map_or_else(Vec::new, |of| of.within);
+        let mut io = Io::new(kit, (self.invocations, self.groups), within);
         for &word in self.before.iter().flat_map(|before| before.words) {
             let at = io.next(word)?;
             io.record(
@@ -616,7 +628,9 @@ pub(crate) struct Kit {
 }
 
 impl Kit {
-    fn declare(b: &mut Builder, before: Option<&Before>) -> Result<Self, BuildError> {
+    /// Those of a kernel whose buffer holds a value of `before`'s type, of so many
+    /// words, before its own.
+    fn declare(b: &mut Builder, before: Option<(Id, usize)>) -> Result<Self, BuildError> {
         let scalars = [
             b.boolean()?,
             b.int(32, false)?,
@@ -635,9 +649,9 @@ impl Kit {
         b.decorate(array, Decoration::ARRAY_STRIDE, &[4])?;
         let mut members = Vec::new();
         let mut words = 0;
-        if let Some(before) = before {
-            members.push(((before.ty)(b)?, 0));
-            words = At::try_from(before.words.len()).map_err(|_| BuildError::OutOfMemory)?;
+        if let Some((ty, held)) = before {
+            members.push((ty, 0));
+            words = At::try_from(held).map_err(|_| BuildError::OutOfMemory)?;
         }
         members.push((array, words * 4));
         let block = laid(b, &members)?;
@@ -711,6 +725,8 @@ impl Kit {
 /// lists; and the bytes of workgroup memory it declares.
 pub(crate) struct Io {
     pub(crate) kit: Kit,
+    /// The types within what the buffer holds before its words.
+    within: Vec<Id>,
     lanes: u32,
     groups: u32,
     start: Vec<u32>,
@@ -720,9 +736,10 @@ pub(crate) struct Io {
 }
 
 impl Io {
-    const fn new(kit: Kit, (lanes, groups): (u32, u32)) -> Self {
+    const fn new(kit: Kit, (lanes, groups): (u32, u32), within: Vec<Id>) -> Self {
         Self {
             kit,
+            within,
             lanes,
             groups,
             start: Vec::new(),
@@ -1114,6 +1131,24 @@ fn laid(b: &mut Builder, members: &[(Id, u32)]) -> Result<Id, BuildError> {
         b.member_decorate(structure, at, Decoration::OFFSET, &[offset])?;
     }
     Ok(structure)
+}
+
+/// An array of `count` of `of`, each `stride` bytes past the last.
+fn strided(b: &mut Builder, (of, count): (Id, u32), stride: u32) -> Result<Id, BuildError> {
+    let length = b.uint(count)?;
+    let array = b.array(of, length)?;
+    b.decorate(array, Decoration::ARRAY_STRIDE, &[stride])?;
+    Ok(array)
+}
+
+/// The pointer to what `at` reaches in what a kernel's buffer holds before its
+/// words, a value of `ty`.
+fn reach(f: &mut Function<'_>, io: &Io, ty: Id, at: &[Id]) -> Result<Id, BuildError> {
+    let pointer = f.module().pointer(StorageClass::STORAGE_BUFFER, ty)?;
+    let first = f.module().uint(0)?;
+    let mut path = Vec::from([io.kit.words, first]);
+    path.extend_from_slice(at);
+    f.op(Op::ACCESS_CHAIN, pointer, &path)
 }
 
 /// A `Function` variable of `ty`.

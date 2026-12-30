@@ -713,6 +713,7 @@ fn an_attribute_is_read_in_words_only_where_every_element_starts_on_one() {
         attribute(Format::Rg32Float, 0),
         attribute(Format::Rgba8Unorm, 8),
         attribute(Format::Rg8Unorm, 14),
+        attribute(Format::Rg8Unorm, 20),
     ];
     let bytes = [attribute(Format::Rgba8Unorm, 0)];
     let shorts = [attribute(Format::Rg16Float, 0)];
@@ -738,8 +739,10 @@ fn an_attribute_is_read_in_words_only_where_every_element_starts_on_one() {
                 stride,
                 instanced,
                 aligned,
+                phase,
                 ..
             } = fed.attribute;
+            assert_eq!(u32::from(phase), fed.offset % 16, "its place in a block");
             (fed.buffer, fed.offset, stride, instanced, aligned)
         })
         .collect();
@@ -750,6 +753,7 @@ fn an_attribute_is_read_in_words_only_where_every_element_starts_on_one() {
             (0, 0, 16, false, true),
             (0, 8, 16, false, true),
             (0, 14, 16, false, false),
+            (0, 20, 16, false, true),
             (1, 0, 6, true, false),
             (2, 0, 4, false, false),
         ]

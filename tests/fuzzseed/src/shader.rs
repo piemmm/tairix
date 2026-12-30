@@ -12,7 +12,8 @@
 //! [`Stage`] says. A module of 16-bit scalars reaches `in`, `out` and the push
 //! constants as words and, past `WORDS_BEFORE_HALVES` of them, as those, each
 //! invocation's own of `out` a word of two, and half of them give and take some
-//! of what [`Stage`] says so. A module's accesses reach past each
+//! of what [`Stage`] says so. Half of all modules' buffers end in `Row`s, each
+//! invocation's own of `out` the one its number names. A module's accesses reach past each
 //! object's end as often as not, and it stores words a quarter of a gibibyte
 //! into `out`, so a device that does not hold an access to what its pointer
 //! reaches is caught writing elsewhere.
@@ -26,9 +27,11 @@ use crate::Prng;
 /// The words each invocation owns, one per kind of value it ends with.
 pub const OWN_WORDS: u32 = 6;
 
-/// The words `out` and `in` begin with in a module of 16-bit scalars, which
-/// follow them: more than its invocations own of `out`, 340 of them at most.
+/// The words `out` and `in` begin with in a module whose 16-bit scalars or rows
+/// follow them, and the 16-bit scalars of one whose rows follow those: more than
+/// its invocations own of `out`, 340 of them at most.
 const WORDS_BEFORE_HALVES: [u32; 2] = [2048, 128];
+const HALVES_BEFORE_ROWS: [u32; 2] = [680, 64];
 
 /// The pixels, or the vertices and instances, along each side of the square a
 /// draw's invocations are numbered over, row by row.
@@ -246,23 +249,16 @@ OpFunctionEnd
 %entry = OpLabel
 {start}"#;
 
-/// How a module's buffers and push constants are laid out, and their types: of
-/// words, or of words and then 16-bit integers.
+/// How a module's push constants are laid out, and their types and what else it
+/// declares beside its buffers: of words, or of words and then 16-bit integers.
 struct Laid {
     laid: &'static str,
     memory: &'static str,
 }
 
 const WORDS: Laid = Laid {
-    laid: "OpDecorate %block Block
-OpMemberDecorate %block 0 Offset 0
-OpDecorate %words ArrayStride 4
-",
-    memory: "%words = OpTypeRuntimeArray %uint
-%block = OpTypeStruct %words
-%in_ptr = OpTypePointer StorageBuffer %block
-%out_ptr = OpTypePointer StorageBuffer %block
-%push_words = OpTypeArray %uint %c4
+    laid: "",
+    memory: "%push_words = OpTypeArray %uint %c4
 %push_block = OpTypeStruct %push_words
 ",
 };
@@ -270,19 +266,11 @@ OpDecorate %words ArrayStride 4
 const NARROW: Laid = Laid {
     laid: "OpMemberDecorate %push_block 1 Offset 8
 OpDecorate %push_shorts ArrayStride 2
-OpDecorate %out_words ArrayStride 4
-OpDecorate %in_words ArrayStride 4
-OpDecorate %shorts ArrayStride 2
-OpDecorate %out_block Block
-OpMemberDecorate %out_block 0 Offset 0
-OpMemberDecorate %out_block 1 Offset {out_shorts}
-OpDecorate %in_block Block
-OpMemberDecorate %in_block 0 Offset 0
-OpMemberDecorate %in_block 1 Offset {in_shorts}
 ",
     memory: "%ushort = OpTypeInt 16 0
 %short = OpTypeInt 16 1
 %v2ushort = OpTypeVector %ushort 2
+%v3ushort = OpTypeVector %ushort 3
 %v4ushort = OpTypeVector %ushort 4
 %v4short = OpTypeVector %short 4
 %s0 = OpConstant %ushort 0
@@ -291,16 +279,7 @@ OpMemberDecorate %in_block 1 Offset {in_shorts}
 %s3 = OpConstant %ushort 32767
 %s4 = OpConstant %ushort 32768
 %s5 = OpConstant %ushort 65535
-%out_count = OpConstant %uint {out_words}
-%in_count = OpConstant %uint {in_words}
 %c2 = OpConstant %uint 2
-%shorts = OpTypeRuntimeArray %ushort
-%out_words = OpTypeArray %uint %out_count
-%in_words = OpTypeArray %uint %in_count
-%out_block = OpTypeStruct %out_words %shorts
-%in_block = OpTypeStruct %in_words %shorts
-%out_ptr = OpTypePointer StorageBuffer %out_block
-%in_ptr = OpTypePointer StorageBuffer %in_block
 %short_ptr = OpTypePointer StorageBuffer %ushort
 %push_words = OpTypeArray %uint %c2
 %push_shorts = OpTypeArray %ushort %c4
@@ -313,6 +292,99 @@ OpMemberDecorate %in_block 1 Offset {in_shorts}
 %kept = OpVariable %kept_ptr Private %kept_zero
 ",
 };
+
+/// What a module moves several scalars of at once: a vector of them, or an array,
+/// which starts wherever one of them does.
+#[derive(Copy, Clone, Debug)]
+struct Row {
+    /// Whether its scalars are of 16 bits.
+    shorts: bool,
+    scalars: usize,
+    array: bool,
+    /// The bytes from one to the next, and those the first starts past the least
+    /// it may.
+    stride: usize,
+    astray: usize,
+}
+
+impl Row {
+    /// One of a module that has 16-bit scalars where `narrow`.
+    fn draw(rng: &mut Prng, narrow: bool) -> Self {
+        let array = rng.below(2) == 0;
+        let mut row = Self {
+            shorts: narrow && rng.below(2) == 0,
+            scalars: 2 + rng.below(if array { 7 } else { 3 }),
+            array,
+            stride: 0,
+            astray: 0,
+        };
+        let (scalar, alignment) = (row.scalar_bytes(), row.alignment());
+        let bytes = (row.scalars * scalar).next_multiple_of(alignment);
+        row.stride = bytes + alignment * rng.below(3);
+        row.astray = alignment * rng.below(4);
+        row
+    }
+
+    const fn scalar_bytes(self) -> usize {
+        if self.shorts {
+            2
+        } else {
+            4
+        }
+    }
+
+    const fn alignment(self) -> usize {
+        match self.scalars {
+            _ if self.array => self.scalar_bytes(),
+            2 => 2 * self.scalar_bytes(),
+            _ => 4 * self.scalar_bytes(),
+        }
+    }
+
+    /// The kind of its scalars.
+    const fn kind(self) -> Kind {
+        if self.shorts {
+            Kind::Ushort
+        } else {
+            Kind::Uint
+        }
+    }
+
+    /// Its type's name.
+    fn ty(self) -> String {
+        let scalar = self.kind().ty().trim_start_matches('%');
+        if self.array {
+            String::from("%row_t")
+        } else {
+            format!("%v{}{scalar}", self.scalars)
+        }
+    }
+
+    /// Its decorations and those of a buffer's array of it, and their types.
+    fn declared(self) -> [String; 2] {
+        let ty = self.ty();
+        let mut laid = format!("OpDecorate %rows_t ArrayStride {}\n", self.stride);
+        let mut types = String::new();
+        if self.array {
+            let _ = writeln!(
+                laid,
+                "OpDecorate %row_t ArrayStride {}",
+                self.scalar_bytes()
+            );
+            let _ = writeln!(
+                types,
+                "%row_count = OpConstant %uint {}\n%row_t = OpTypeArray {} %row_count",
+                self.scalars,
+                self.kind().ty()
+            );
+        }
+        let _ = writeln!(
+            types,
+            "%rows_t = OpTypeRuntimeArray {ty}\n%row_ptr = OpTypePointer StorageBuffer {ty}"
+        );
+        [laid, types]
+    }
+}
 
 /// The constants of halves a module of them starts with.
 const HALVES: &str = "%half = OpTypeFloat 16
@@ -604,6 +676,8 @@ struct Generator<'r> {
     parted: bool,
     /// Whether its stage gives and takes 16-bit integers, and halves.
     passes_shorts: bool,
+    /// What its buffers end in, if anything past what they hold a scalar of.
+    row: Option<Row>,
 }
 
 impl Generator<'_> {
@@ -1022,6 +1096,61 @@ impl Generator<'_> {
         }
     }
 
+    /// A row of `in` or the invocation's own of `out` loaded whole, some of its
+    /// scalars taken, and a row, that one or another, stored whole.
+    fn row_memory(&mut self, row: Row) {
+        let member = if self.profile.narrow { "%c2" } else { "%c1" };
+        let (ty, kind) = (row.ty(), row.kind());
+        let pointer = self.fresh("p");
+        if self.profile.stores && self.rng.below(3) == 0 {
+            let slot = self.own_row();
+            self.line(&format!(
+                "{pointer} = OpAccessChain %row_ptr %out {member} {slot}"
+            ));
+        } else {
+            let index = self.index();
+            self.line(&format!(
+                "{pointer} = OpAccessChain %row_ptr %in {member} {index}"
+            ));
+        }
+        let loaded = self.fresh("row");
+        self.line(&format!("{loaded} = OpLoad {ty} {pointer}"));
+        for _ in 0..=self.rng.below(row.scalars) {
+            let at = self.rng.below(row.scalars);
+            self.define(
+                kind,
+                &format!("OpCompositeExtract {} {loaded} {at}", kind.ty()),
+            );
+        }
+        if !self.profile.stores || self.rng.below(3) == 0 {
+            return;
+        }
+        let stored = if self.rng.below(3) == 0 {
+            loaded
+        } else {
+            let scalars: Vec<String> = (0..row.scalars).map(|_| self.some(kind)).collect();
+            let made = self.fresh("row");
+            self.line(&format!(
+                "{made} = OpCompositeConstruct {ty} {}",
+                scalars.join(" ")
+            ));
+            made
+        };
+        let (slot, pointer) = (self.own_row(), self.fresh("p"));
+        self.line(&format!(
+            "{pointer} = OpAccessChain %row_ptr %out {member} {slot}\nOpStore {pointer} {stored}"
+        ));
+    }
+
+    /// The number of this invocation's own row of `out`, or one past the output
+    /// range.
+    fn own_row(&mut self) -> String {
+        let slot = self.fresh("slot");
+        let from = *self.rng.pick(&["%c0", "%c0", "%c0", "%far"]);
+        self.line(&format!("{slot} = OpIAdd %uint %gx {from}"));
+        slot
+    }
+
     /// A word of `in`, past its end as often as not, loaded.
     fn load_in(&mut self) -> String {
         let index = self.index();
@@ -1045,6 +1174,9 @@ impl Generator<'_> {
     /// Reads and writes of memory at indexes from the data, past each
     /// object's end as often as not, or at a constant one.
     fn memory(&mut self) {
+        if let Some(row) = self.row.filter(|_| self.rng.below(2) == 0) {
+            return self.row_memory(row);
+        }
         if self.profile.narrow && self.rng.below(2) == 0 {
             return self.narrow_memory();
         }
@@ -1729,11 +1861,13 @@ impl Constants {
 }
 
 /// What is drawn of a module before its body: what it runs as, what it may use,
-/// and whether what its stage gives and takes is of 16 bits.
+/// whether what its stage gives and takes is of 16 bits, and what its buffers end
+/// in rows of.
 struct Module {
     stage: Stage,
     profile: Profile,
     passes_shorts: bool,
+    row: Option<Row>,
 }
 
 impl Module {
@@ -1749,7 +1883,56 @@ impl Module {
                 ..profile
             },
             passes_shorts: narrow && !matches!(stage, Stage::Compute(_)) && rng.below(2) == 0,
+            row: (rng.below(2) == 0).then(|| Row::draw(rng, narrow)),
         }
+    }
+
+    /// How its buffers are laid out, and their types: of words, then its 16-bit
+    /// scalars, then its rows, each it has, the last to the buffer's end.
+    fn buffers(&self) -> [String; 2] {
+        let [mut laid, mut types] = self.row.map(Row::declared).unwrap_or_default();
+        let counts = WORDS_BEFORE_HALVES.into_iter().zip(HALVES_BEFORE_ROWS);
+        for (buffer, (words, halves)) in ["out", "in"].into_iter().zip(counts) {
+            let mut members = Vec::new();
+            let mut at = 0;
+            let scalars = [
+                ("words", "%uint", 4, words, true),
+                ("shorts", "%ushort", 2, halves, self.profile.narrow),
+            ];
+            for (name, scalar, bytes, count, held) in scalars {
+                if !held {
+                    continue;
+                }
+                let array = format!("%{buffer}_{name}");
+                let _ = writeln!(laid, "OpDecorate {array} ArrayStride {bytes}");
+                let last = self.row.is_none() && (name == "shorts" || !self.profile.narrow);
+                let _ = if last {
+                    writeln!(types, "{array} = OpTypeRuntimeArray {scalar}")
+                } else {
+                    writeln!(
+                        types,
+                        "{array}_count = OpConstant %uint {count}\n{array} = OpTypeArray {scalar} {array}_count"
+                    )
+                };
+                members.push((array, at));
+                at += count as usize * bytes;
+            }
+            if let Some(row) = self.row {
+                let first = at.next_multiple_of(row.alignment()) + row.astray;
+                members.push((String::from("%rows_t"), first));
+            }
+            let _ = write!(types, "%{buffer}_block = OpTypeStruct");
+            for (k, (member, at)) in members.iter().enumerate() {
+                let _ = writeln!(laid, "OpMemberDecorate %{buffer}_block {k} Offset {at}");
+                let _ = write!(types, " {member}");
+            }
+            let _ = writeln!(laid, "OpDecorate %{buffer}_block Block");
+            let _ = writeln!(
+                types,
+                "\n%{buffer}_ptr = OpTypePointer StorageBuffer %{buffer}_block"
+            );
+        }
+        [laid, types]
     }
 
     fn capabilities(&self) -> String {
@@ -1784,8 +1967,8 @@ impl Module {
 
     /// Its text up to its body, declaring `constants`.
     fn header(&self, rng: &mut Prng, constants: &str) -> String {
-        let laid = if self.profile.narrow { &NARROW } else { &WORDS };
-        let [out_words, in_words] = WORDS_BEFORE_HALVES;
+        let own = if self.profile.narrow { &NARROW } else { &WORDS };
+        let [laid, types] = self.buffers();
         let size = match self.stage {
             Stage::Compute(size) => size.to_string(),
             Stage::Vertex | Stage::Fragment => String::new(),
@@ -1812,12 +1995,8 @@ impl Module {
             .replace("{entry}", &entry.replacen("%private %held", kept, 1))
             .replace("{globals}", &globals)
             .replace("{start}", &start)
-            .replace("{laid}", laid.laid)
-            .replace("{memory}", &format!("{}{halves}", laid.memory))
-            .replace("{out_shorts}", &(out_words * 4).to_string())
-            .replace("{in_shorts}", &(in_words * 4).to_string())
-            .replace("{out_words}", &out_words.to_string())
-            .replace("{in_words}", &in_words.to_string())
+            .replace("{laid}", &format!("{}{laid}", own.laid))
+            .replace("{memory}", &format!("{}{types}{halves}", own.memory))
             .replace("{capabilities}", &self.capabilities())
             .replace("{size}", &size)
             .replace("{early}", early)
@@ -1904,6 +2083,7 @@ pub fn generate(rng: &mut Prng, stage: Stage, profile: Profile) -> String {
         budget: 160,
         parted: false,
         passes_shorts: module.passes_shorts,
+        row: module.row,
     };
     generator.body(0);
     generator.finish()

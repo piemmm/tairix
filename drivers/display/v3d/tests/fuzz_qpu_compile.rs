@@ -107,12 +107,14 @@ const SENTINEL: u32 = 0xa5a5_a5a5;
 /// A thread's instructions before it is held to have run away.
 const STEPS: u64 = 1 << 22;
 
-/// The model's memory and the dispatch a round runs its programs over, and what
-/// a lane given nothing holds.
+/// The model's memory and the dispatch or draw a round runs its programs over,
+/// and what a lane given nothing holds.
 struct Inputs {
     memory: Vec<u32>,
     push: [u32; 4],
     groups: u32,
+    /// The words of the input buffer a draw's vertex buffers are bound past.
+    bound: u32,
     leftover: u32,
 }
 
@@ -136,6 +138,7 @@ impl Inputs {
             memory,
             push,
             groups: 1 + rng.next_u32() % MOST_GROUPS,
+            bound: *rng.pick(&[0, 0, 0, 1, 2, 3]),
             leftover: rng.next_u32(),
         }
     }
@@ -155,6 +158,7 @@ const ATTRIBUTES: [Attribute; 2] = [
         stride: 16,
         instanced: false,
         aligned: true,
+        phase: 0,
     },
     Attribute {
         location: 1,
@@ -162,6 +166,7 @@ const ATTRIBUTES: [Attribute; 2] = [
         stride: 10,
         instanced: true,
         aligned: false,
+        phase: 0,
     },
 ];
 
@@ -412,11 +417,12 @@ fn check(program: &Program, setting: &Setting, inputs: &Inputs, generated: bool)
             vec![place; binding.count as usize]
         })
         .collect();
+    let first = INPUT_AT + 4 * inputs.bound;
     let attributes = ATTRIBUTES
         .iter()
         .map(|attribute| {
-            let last = attribute.last(u64::from(INPUT_WORDS) * 4);
-            (INPUT_AT, last.expect("an element"))
+            let last = attribute.last(u64::from(INPUT_WORDS - inputs.bound) * 4);
+            (first, last.expect("an element"))
         })
         .collect();
     let supply = Supply {
@@ -429,6 +435,7 @@ fn check(program: &Program, setting: &Setting, inputs: &Inputs, generated: bool)
         discard: DISCARD_AT,
         attributes,
         zeros: ZEROS_AT,
+        on_blocks: ATTRIBUTES.iter().all(|a| a.on_blocks_at(first)),
         steps: STEPS,
         leftover: inputs.leftover,
         ..Supply::default()
@@ -486,8 +493,9 @@ fn on_software(gpu: &SoftwareGpu, admitted: Admitted, stage: Stage, inputs: &Inp
         vec![Given::Buffer(output.to_vec())],
         vec![Given::Buffer(input.to_vec())],
     ];
+    let bound = &input[inputs.bound as usize..];
     let mut pictures =
-        draw(gpu, admitted, stage, &given, &inputs.push, input).unwrap_or_else(|e| refused(e));
+        draw(gpu, admitted, stage, &given, &inputs.push, bound).unwrap_or_else(|e| refused(e));
     let Held::Words(output) = pictures.held[0].swap_remove(0).swap_remove(0) else {
         panic!("a buffer's words");
     };
@@ -576,6 +584,7 @@ fn draw(
                 given,
                 shares: &[],
                 buffers: if vertices { &buffers } else { &[] },
+                bound: 0,
                 indices: None,
                 count: SceneCount::Direct {
                     positions: 0..if vertices { SIDE } else { 3 },

@@ -12,13 +12,14 @@ use tairix_spirv::Component;
 use super::image::{Kind, Packing};
 use super::mach::{Loc, MInst, Op, Sig, Src, ROW};
 use super::math::ONE;
-use super::select::{narrow, Held, Kept, Sel};
-use super::{imm, push, Refusal};
+use super::runs::{accesses, Access, Part, Place, MOST_WORDS, WORD_BYTES};
+use super::select::{narrow, Held, Kept, Sel, EITHER_BLOCKS};
+use super::{filled, imm, push, Refusal};
 use crate::program::{
     Attribute, Gives, Uniform, VertexForm, VertexSetting, ViewportTerm, MAX_POINT_SIZE,
     MAX_VARYINGS,
 };
-use crate::qpu::{AddOp, Magic, Push, SmallImm};
+use crate::qpu::{AddOp, BranchCond, Magic, Push, SmallImm};
 
 /// What `shader` runs as in a pipeline fixing `setting`: its outputs cut to
 /// those the setting gives first, with all only they needed.
@@ -65,6 +66,85 @@ fn attribute_at(setting: &VertexSetting, location: u32) -> Result<(u32, &Attribu
         .zip(&setting.attributes)
         .find(|(_, attribute)| attribute.location == location)
         .ok_or(Refusal::Malformed)
+}
+
+/// The words of an element.
+type Words = [bool; MOST_WORDS];
+
+/// The words `shader` reads of an element of each of `setting`'s attributes.
+fn read_words(shader: &Shader, setting: &VertexSetting) -> Result<Vec<Words>, Refusal> {
+    let mut read = filled(setting.attributes.len(), Words::default())?;
+    for port in &shader.inputs {
+        let Carries::Located {
+            location,
+            component,
+            ..
+        } = port.carries
+        else {
+            continue;
+        };
+        let (at, attribute) = attribute_at(setting, location)?;
+        let of = read.get_mut(at as usize).ok_or(Refusal::Malformed)?;
+        for word in 0..port.words {
+            if let Some(channel) = Channel::of(attribute, component + word)? {
+                *of.get_mut(channel.word as usize)
+                    .ok_or(Refusal::Malformed)? = true;
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// The accesses that load the words `read` of an element of `attribute`, `most` at
+/// a time at most, where its buffer is bound at a block's start.
+fn loads(attribute: &Attribute, read: Words, most: usize) -> Result<Vec<Access>, Refusal> {
+    let mut parts = Vec::new();
+    for (word, _) in (0u32..).zip(read).filter(|&(_, read)| read) {
+        let part = Part {
+            word,
+            byte: word * WORD_BYTES,
+            bytes: WORD_BYTES,
+        };
+        push(&mut parts, part)?;
+    }
+    let first = Place::at(attribute.phase.into());
+    accesses(parts, first.stepped(attribute.stride), most)
+}
+
+/// The access that loads one word wherever it lies.
+fn word_alone() -> Result<Vec<Access>, Refusal> {
+    let word = Part {
+        word: 0,
+        byte: 0,
+        bytes: WORD_BYTES,
+    };
+    let mut parts = Vec::new();
+    push(&mut parts, word)?;
+    accesses(parts, Place::ANYWHERE, 1)
+}
+
+/// The machine blocks the prologue of `shader` takes, its vertices `setting`'s:
+/// where words of an attribute are loaded together, a way for a draw whose buffers
+/// are bound so that they lie together and one for any other.
+pub(super) fn entry_blocks(shader: &Shader, setting: &VertexSetting) -> Result<u32, Refusal> {
+    let read = read_words(shader, setting)?;
+    Ok(if joins(setting, &read)? {
+        1 + EITHER_BLOCKS
+    } else {
+        1
+    })
+}
+
+/// Whether words of an attribute of `setting`'s are loaded together, `read` of
+/// each being read.
+fn joins(setting: &VertexSetting, read: &[Words]) -> Result<bool, Refusal> {
+    for (attribute, &read) in setting.attributes.iter().zip(read) {
+        let loads = loads(attribute, read, MOST_WORDS)?;
+        if attribute.aligned && loads.iter().any(|access| access.words() > 1) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where a channel lies in its element: its word, its bits there, and what
@@ -165,6 +245,17 @@ enum Piece {
     Split { first: Src, last: Src, up: Src },
 }
 
+/// Words of memory to be loaded, each into the temporary it is numbered by.
+struct Wanted {
+    /// Where the first word lies.
+    at: Src,
+    into: [u32; MOST_WORDS],
+    /// The accesses that load them where the draw's buffers are bound at blocks'
+    /// starts, and where one may not be.
+    together: Vec<Access>,
+    apart: Vec<Access>,
+}
+
 /// A channel of an attribute, read into a word of an input.
 #[derive(Copy, Clone)]
 struct Read {
@@ -252,29 +343,36 @@ impl Sel<'_> {
                 }
             }
         }
-        let mut fetched = Vec::new();
+        let read_words = read_words(shader, setting)?;
+        let (mut fetched, mut wanted) = (Vec::new(), Vec::new());
         let mut scaled = OrderedMap::new();
-        for (place, attribute) in (0u32..).zip(&setting.attributes) {
-            let mut wanted = [false; 4];
-            let of = reads.iter().filter(|read| read.attribute == place);
-            for channel in of.filter_map(|read| read.channel) {
-                *wanted
-                    .get_mut(channel.word as usize)
-                    .ok_or(Refusal::Malformed)? = true;
-            }
+        for ((place, attribute), &words) in (0u32..).zip(&setting.attributes).zip(&read_words) {
             let index = if attribute.instanced {
                 instance
             } else {
                 vertex
             };
-            let words = if wanted.contains(&true) {
-                self.fetch_attribute((place, attribute), index, wanted, &mut scaled)?
+            let pieces = if words.contains(&true) {
+                let at = self.element_at((place, attribute), index, &mut scaled)?;
+                self.pieces(attribute, (at, words), &mut wanted)?
             } else {
                 Fetched::default()
             };
-            push(&mut fetched, words)?;
+            push(&mut fetched, pieces)?;
         }
-        self.flush()?;
+        if joins(setting, &read_words)? {
+            self.flush()?;
+            let bound = self.uniform(Uniform::BoundOnBlocks)?;
+            self.zero_test(bound)?;
+            self.either(
+                BranchCond::AnyA,
+                |sel| sel.load_wanted(wanted.iter().map(|wanted| (wanted, &wanted.together))),
+                |sel| sel.load_wanted(wanted.iter().map(|wanted| (wanted, &wanted.apart))),
+            )?;
+        } else {
+            self.load_wanted(wanted.iter().map(|wanted| (wanted, &wanted.apart)))?;
+            self.flush()?;
+        }
         for read in reads {
             let at = read.attribute as usize;
             let (Some(words), Some(attribute)) = (fetched.get(at), setting.attributes.get(at))
@@ -299,49 +397,83 @@ impl Sel<'_> {
         Ok(())
     }
 
-    /// The words `wanted` of the element of an attribute each lane's `index`
-    /// names loaded: of zeros where its buffer does not hold the element
-    /// whole. `scaled` keeps each index already multiplied by a stride.
-    fn fetch_attribute(
+    /// Each of the accesses paired with what is `wanted` made of it.
+    fn load_wanted<'w>(
+        &mut self,
+        wanted: impl Iterator<Item = (&'w Wanted, &'w Vec<Access>)>,
+    ) -> Result<(), Refusal> {
+        for (of, accesses) in wanted {
+            for access in accesses {
+                self.load_words(of.at, access, of.into)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the element of an attribute each lane's `index` names starts: at zeros
+    /// where its buffer does not hold it whole. `scaled` keeps each index already
+    /// multiplied by a stride.
+    fn element_at(
         &mut self,
         (place, attribute): (u32, &Attribute),
         index: Option<Src>,
-        wanted: [bool; 4],
         scaled: &mut OrderedMap<(bool, u32), Src>,
-    ) -> Result<Fetched, Refusal> {
+    ) -> Result<Src, Refusal> {
         let first = self.uniform(Uniform::Attribute(place))?;
-        let at = if attribute.stride == 0 {
-            first
-        } else {
-            let index = index.ok_or(Refusal::Malformed)?;
-            let key = (attribute.instanced, attribute.stride);
-            let offset = if let Some(&offset) = scaled.get(&key) {
-                offset
-            } else {
-                let offset = self.scale(index, attribute.stride)?;
-                scaled
-                    .try_insert(key, offset)
-                    .map_err(|_| Refusal::OutOfMemory)?;
-                offset
-            };
-            let element = self.add(AddOp::Add, first, offset)?;
-            let last = self.uniform(Uniform::AttributeLast(place))?;
-            let zeros = self.uniform(Uniform::Zeros)?;
-            // Past the last element its buffer holds.
-            self.flags(Op::Add(AddOp::Sub), last, Some(index), Push::C)?;
-            self.pick(zeros, element)?
-        };
-        let mut fetched = Fetched::default();
-        for ((word, slot), wanted) in (0u32..).zip(&mut fetched.words).zip(wanted) {
-            if !wanted {
-                continue;
-            }
-            *slot = Some(if attribute.aligned {
-                Piece::Whole(self.load_word(at, word * 4)?)
-            } else {
-                self.load_split(attribute, at, word * 4)?
-            });
+        if attribute.stride == 0 {
+            return Ok(first);
         }
+        let index = index.ok_or(Refusal::Malformed)?;
+        let key = (attribute.instanced, attribute.stride);
+        let offset = if let Some(&offset) = scaled.get(&key) {
+            offset
+        } else {
+            let offset = self.scale(index, attribute.stride)?;
+            scaled
+                .try_insert(key, offset)
+                .map_err(|_| Refusal::OutOfMemory)?;
+            offset
+        };
+        let element = self.add(AddOp::Add, first, offset)?;
+        let last = self.uniform(Uniform::AttributeLast(place))?;
+        let zeros = self.uniform(Uniform::Zeros)?;
+        // Past the last element its buffer holds.
+        self.flags(Op::Add(AddOp::Sub), last, Some(index), Push::C)?;
+        self.pick(zeros, element)
+    }
+
+    /// The pieces the words `words` of the element of `attribute` at `at` are to be
+    /// loaded as, what loads them `wanted`.
+    fn pieces(
+        &mut self,
+        attribute: &Attribute,
+        (at, words): (Src, Words),
+        wanted: &mut Vec<Wanted>,
+    ) -> Result<Fetched, Refusal> {
+        let mut fetched = Fetched::default();
+        let slots = (0u32..).zip(&mut fetched.words).zip(words);
+        let slots = slots.filter_map(|(slot, read)| read.then_some(slot));
+        if !attribute.aligned {
+            for (word, slot) in slots {
+                *slot = Some(self.split(attribute, at, word * WORD_BYTES, wanted)?);
+            }
+            return Ok(fetched);
+        }
+        let mut into = [0; MOST_WORDS];
+        for t in &mut into {
+            *t = self.temp()?;
+        }
+        for (word, slot) in slots {
+            let t = *into.get(word as usize).ok_or(Refusal::Malformed)?;
+            *slot = Some(Piece::Whole(Src::Loc(Loc::Temp(t))));
+        }
+        let of = Wanted {
+            at,
+            into,
+            together: loads(attribute, words, MOST_WORDS)?,
+            apart: loads(attribute, words, 1)?,
+        };
+        push(wanted, of)?;
         Ok(fetched)
     }
 
@@ -355,37 +487,38 @@ impl Sel<'_> {
         self.imul(index, stride)
     }
 
-    /// The word `byte` past `at` queued.
-    fn load_word(&mut self, at: Src, byte: u32) -> Result<Src, Refusal> {
-        let t = self.temp()?;
-        self.room(1, &[at])?;
-        let byte = self.konst(byte)?;
-        self.load_at((at, byte), t)?;
-        Ok(Src::Loc(Loc::Temp(t)))
-    }
-
-    /// The four bytes `byte` past `at`, which starts at any byte, queued as
-    /// the words holding the first and the last of them the element has.
-    fn load_split(&mut self, attribute: &Attribute, at: Src, byte: u32) -> Result<Piece, Refusal> {
+    /// The four bytes `byte` past `at`, which starts at any byte, as the words
+    /// holding the first and the last of them the element has, each `wanted`.
+    fn split(
+        &mut self,
+        attribute: &Attribute,
+        at: Src,
+        byte: u32,
+        wanted: &mut Vec<Wanted>,
+    ) -> Result<Piece, Refusal> {
         let taken = element_bytes(attribute)?.saturating_sub(byte).min(4);
         let whole = self.konst(!3)?;
-        let mut starts = [at; 2];
-        for (start, by) in starts
+        let mut pieces = [at; 2];
+        for (piece, by) in pieces
             .iter_mut()
             .zip([byte, byte + taken.saturating_sub(1)])
         {
             let by = self.konst(by)?;
             let to = self.add(AddOp::Add, at, by)?;
-            *start = self.add(AddOp::And, to, whole)?;
+            let into = self.temp()?;
+            let of = Wanted {
+                at: self.add(AddOp::And, to, whole)?,
+                into: [into; MOST_WORDS],
+                together: word_alone()?,
+                apart: word_alone()?,
+            };
+            push(wanted, of)?;
+            *piece = Src::Loc(Loc::Temp(into));
         }
         let three = Src::Imm(imm(3)?);
         let up = self.add(AddOp::Shl, at, three)?;
-        let [first, last] = starts;
-        Ok(Piece::Split {
-            first: self.load_word(first, 0)?,
-            last: self.load_word(last, 0)?,
-            up,
-        })
+        let [first, last] = pieces;
+        Ok(Piece::Split { first, last, up })
     }
 
     /// A fetched word's bits, those of the element from its lowest.

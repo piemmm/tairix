@@ -1,10 +1,11 @@
 //! Images of every texel size and of shapes a tiled device lays out each its
 //! own way — full chains in layers, tall and odd heights, a row and a column,
 //! slices and rows in layers — each level of each layer filled with texels of
-//! its own, cleared and copied in part between them, and read back whole, then
-//! parts of some, from a tile's corner and from none. A device that sizes or
-//! strides any level apart from where its copies place it leaves a neighbour's
-//! texels where these differ.
+//! its own, parts of some filled again, levels cleared, wholes and parts copied
+//! between them, and each read back whole, then parts of some. A tiled device may
+//! move what lies between its tiles' corners tile by tile, and the rest otherwise:
+//! each way is asked for. A device that sizes or strides any level apart from where
+//! its copies place it leaves a neighbour's texels where these differ.
 
 use alloc::vec::Vec;
 
@@ -45,7 +46,7 @@ const fn shape(
 
 /// The shapes the image work copies through, in the order it reads them
 /// back.
-pub const SHAPES: [ImageDesc; 11] = {
+pub const SHAPES: [ImageDesc; 12] = {
     use Format::{R16Uint, R32Uint, R8Uint, Rg32Uint, Rgba32Uint};
     use ImageDimension::{D1, D2, D3};
     [
@@ -63,6 +64,8 @@ pub const SHAPES: [ImageDesc; 11] = {
         shape(R32Uint, D2, [3, 70, 1], (1, 1)),
         shape(R32Uint, D3, [9, 10, 5], (3, 1)),
         shape(R8Uint, D1, [100, 1, 1], (3, 2)),
+        // Its third level laid out in many rows past the 300 it has.
+        shape(R32Uint, D2, [70, 1200, 1], (3, 1)),
     ]
 };
 
@@ -76,12 +79,25 @@ const ROW: usize = 7;
 const COLUMN: usize = 8;
 const VOLUME: usize = 9;
 const LINE: usize = 10;
+const DEEP: usize = 11;
 
-/// Parts of the first level of some shapes, read back after the whole of each:
-/// the shape, the part's first texel and its texels across and down. A tiled
-/// device may copy one from the corner of a tile of 64 texels square, or half
-/// that either way for wider texels, tile by tile.
-const PARTS: [(usize, [u32; 2], [u32; 2]); 6] = [
+/// A part of the first level of a shape: the shape, the part's first texel, and its
+/// texels across and down. A tile is 64 texels square, or half that either way for
+/// wider texels.
+type Part = (usize, [u32; 2], [u32; 2]);
+
+/// What is filled again, once each shape is, from its own texels' start: from a tile's
+/// corner to another's or to the level's edge, and from none.
+const REFILLED: [Part; 5] = [
+    (CHAIN + 1, [0, 32], [64, 32]),
+    (CHAIN + 2, [32, 0], [32, 32]),
+    (TALL, [0, 64], [64, 64]),
+    (TALL, [3, 135], [20, 9]),
+    (PADDED, [0, 256], [64, 8]),
+];
+
+/// What is read back after the whole of each shape.
+const PARTS: [Part; 6] = [
     (CHAIN + 1, [0, 32], [64, 20]),
     (CHAIN + 2, [32, 32], [31, 32]),
     (TALL, [0, 64], [37, 100]),
@@ -90,12 +106,49 @@ const PARTS: [(usize, [u32; 2], [u32; 2]); 6] = [
     (ROW, [64, 0], [6, 3]),
 ];
 
-/// The first texels and extents of shape `index`'s parts.
-fn parts(index: usize) -> impl Iterator<Item = ([u32; 2], [u32; 2])> {
-    PARTS
-        .into_iter()
-        .filter(move |&(of, ..)| of == index)
-        .map(|(_, from, extent)| (from, extent))
+/// The first texels and extents of those of `parts` that are shape `index`'s.
+fn of_shape(parts: &[Part], index: usize) -> impl Iterator<Item = ([u32; 2], [u32; 2])> + '_ {
+    parts
+        .iter()
+        .filter(move |&&(of, ..)| of == index)
+        .map(|&(_, from, extent)| (from, extent))
+}
+
+/// The copy between the part of a first level from `[x, y]` of `[width, height]`
+/// texels of `texel` bytes, and a buffer's rows of `pitch` texels from `offset`.
+const fn part(
+    ([x, y], [width, height]): ([u32; 2], [u32; 2]),
+    texel: u32,
+    (offset, pitch): (u64, u32),
+) -> BufferImageCopy {
+    BufferImageCopy {
+        buffer_offset: offset,
+        bytes_per_row: pitch * texel,
+        rows_per_image: height,
+        image: at(0, 0),
+        origin: Origin3d { x, y, z: 0 },
+        extent: Extent3d {
+            width,
+            height,
+            depth: 1,
+        },
+    }
+}
+
+/// The copies filling again what [`REFILLED`] names of shape `index`, of `desc`, from
+/// rows past the start of its texels and further apart than they are long.
+fn refills(index: usize, desc: &ImageDesc) -> Result<Vec<BufferImageCopy>, Error> {
+    let texel = texel_bytes(desc)?;
+    let refilled = of_shape(&REFILLED, index);
+    let mut regions = Vec::new();
+    regions
+        .try_reserve_exact(REFILLED.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    regions.extend(refilled.map(|(from, extent)| {
+        let rows = (u64::from(texel) * 4, extent[0] + 3);
+        part((from, extent), texel, rows)
+    }));
+    Ok(regions)
 }
 
 /// The bytes a texel of `desc`'s colour takes.
@@ -151,21 +204,11 @@ fn read_out(index: usize, desc: &ImageDesc) -> Result<(Vec<BufferImageCopy>, u64
     let texel = texel_bytes(desc)?;
     let (mut regions, mut offset) = whole(desc)?;
     regions
-        .try_reserve_exact(parts(index).count())
+        .try_reserve_exact(PARTS.len())
         .map_err(|_| Error::OutOfMemory)?;
-    for ([x, y], [width, height]) in parts(index) {
-        regions.push(BufferImageCopy {
-            buffer_offset: offset,
-            bytes_per_row: width * texel,
-            rows_per_image: height,
-            image: at(0, 0),
-            origin: Origin3d { x, y, z: 0 },
-            extent: Extent3d {
-                width,
-                height,
-                depth: 1,
-            },
-        });
+    for (from, extent) in of_shape(&PARTS, index) {
+        let [width, height] = extent;
+        regions.push(part((from, extent), texel, (offset, width)));
         offset += u64::from(width) * u64::from(height) * u64::from(texel);
     }
     Ok((regions, offset))
@@ -187,7 +230,7 @@ pub fn place(index: usize, mut at: u64) -> Option<(u32, u32, u64)> {
         at -= bytes;
     }
     let texel = u64::from(texel);
-    for (from, extent) in parts(index) {
+    for (from, extent) in of_shape(&PARTS, index) {
         let [x, y, width, height] = [from[0], from[1], extent[0], extent[1]].map(u64::from);
         let row = width * texel;
         if at < row * height {
@@ -255,8 +298,8 @@ const fn copy(
     }
 }
 
-/// Some levels of `chain`, shape `index`, cleared, and part of another copied
-/// into its first.
+/// Some levels of `chain`, shape `index`, cleared, and of its second, a part copied
+/// into its first and a layer whole to the other.
 fn clear_and_copy_within(
     commands: &mut CommandBuffer,
     chain: &Image,
@@ -275,7 +318,10 @@ fn clear_and_copy_within(
     commands.copy_image(
         chain,
         chain,
-        &[copy((at(1, 0), [3, 2, 0]), (at(0, 1), [40, 50]), [20, 11])],
+        &[
+            copy((at(1, 0), [3, 2, 0]), (at(0, 1), [40, 50]), [20, 11]),
+            copy((at(1, 0), [0; 3]), (at(1, 1), [0; 2]), [32, 32]),
+        ],
     )
 }
 
@@ -301,6 +347,10 @@ pub(super) fn copied(
         let (staging_memory, staging) = buffer(context, (near, size), BufferUsage::TRANSFER_SRC)?;
         staging_memory.write(0, &texels(index, size)?)?;
         commands.copy_buffer_to_image(&staging, &image, &regions)?;
+        let refills = refills(index, desc)?;
+        if !refills.is_empty() {
+            commands.copy_buffer_to_image(&staging, &image, &refills)?;
+        }
         stagings.push((staging_memory, staging));
         images.push((memory, image));
     }
@@ -313,11 +363,16 @@ pub(super) fn copied(
     for index in CHAINS {
         clear_and_copy_within(&mut commands, image(index)?, index)?;
     }
-    let crossings: [(usize, usize, ImageCopy); 5] = [
+    let crossings: [(usize, usize, ImageCopy); 6] = [
         (
             CHAIN,
             TALL,
             copy((at(0, 0), [5, 7, 0]), (at(0, 0), [9, 100]), [30, 20]),
+        ),
+        (
+            TALL,
+            PADDED,
+            copy((at(0, 0), [0; 3]), (at(0, 0), [0; 2]), [64, 256]),
         ),
         (
             TALL,
@@ -349,18 +404,16 @@ pub(super) fn copied(
         line,
         &[copy((at(0, 0), [10, 0, 0]), (at(1, 1), [5, 0]), [40, 1])],
     )?;
-    let padded_second = ImageRange {
-        aspects: Aspects::COLOR,
-        base_level: 1,
-        levels: 1,
-        base_layer: 0,
-        layers: 1,
-    };
-    commands.clear_image(
-        image(PADDED)?,
-        ClearValue::Uint([0x00c0_ffee; 4]),
-        &[padded_second],
-    )?;
+    for (index, base_level) in [(PADDED, 1), (DEEP, 2)] {
+        let level = ImageRange {
+            aspects: Aspects::COLOR,
+            base_level,
+            levels: 1,
+            base_layer: 0,
+            layers: 1,
+        };
+        commands.clear_image(image(index)?, ClearValue::Uint([0x00c0_ffee; 4]), &[level])?;
+    }
     submit(context, transfer, &commands)?;
     drop(stagings);
     let mut read = Vec::new();

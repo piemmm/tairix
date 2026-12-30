@@ -1,3 +1,4 @@
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use core::fmt::Write;
@@ -12,7 +13,7 @@ use crate::program::{Program, Threads, Uniform};
 /// 64 words, `%shared`, whose body reads `%x`, the global x, `%w`, the
 /// workgroup's x, and `%l`, the local index.
 fn kernel(size: u32, decls: &str, body: &str) -> alloc::string::String {
-    alloc::format!(
+    format!(
         r#"OpCapability Shader
 OpExtension "SPV_KHR_storage_buffer_storage_class"
 OpMemoryModel Logical GLSL450
@@ -178,6 +179,36 @@ OpStore %p %v";
     holds(16, 2, body, &[0; 32]);
 }
 
+/// Past a barrier a lane that has returned still runs to the end, so it reaches the
+/// join after its return with none of the join's values given it, whichever arm is
+/// laid out next to it.
+#[test]
+fn a_workgroup_returning_between_a_barrier_and_a_join_reaches_the_join_defined() {
+    for arms in ["%first 2 %second", "%second 0 %first 1 %first"] {
+        let body = format!(
+            "%early = OpIEqual %bool %w %one
+OpControlBarrier %workgroup %workgroup %sem
+OpSelectionMerge %join None
+OpSwitch %w {arms}
+%first = OpLabel
+OpSelectionMerge %leave None
+OpBranchConditional %early %leave %stay
+%stay = OpLabel
+OpBranch %join
+%leave = OpLabel
+OpReturn
+%second = OpLabel
+OpBranch %join
+%join = OpLabel
+%kept = OpPhi %uint %x %stay %k100 %second
+%sum = OpIAdd %uint %kept %one
+%p = OpAccessChain %puint %buf %zero %x
+OpStore %p %sum"
+        );
+        holds(16, 3, &body, &[]);
+    }
+}
+
 #[test]
 fn lanes_never_dispatched_keep_no_loop_going() {
     // Eight invocations: half a batch's lanes are never dispatched, read
@@ -325,7 +356,7 @@ OpStore %p %r";
 /// first store, in the block those lanes alone run. The program compiled
 /// and held to the software device.
 fn stored_apart(values: u32) -> Program {
-    let mut decls = alloc::format!("%kn = OpConstant %uint {values}\n");
+    let mut decls = format!("%kn = OpConstant %uint {values}\n");
     let mut body = String::from(
         "%odd = OpBitwiseAnd %uint %x %one
 %run = OpINotEqual %bool %odd %zero
@@ -389,7 +420,7 @@ fn values_carried_out_of_a_block_some_lanes_run_keep_their_activity() {
     // last instructions, are predicated on the activity flag A holds across
     // all of them, which every fill before a copy loses.
     let values: u32 = 40;
-    let mut decls = alloc::format!("%kn = OpConstant %uint {values}\n");
+    let mut decls = format!("%kn = OpConstant %uint {values}\n");
     let mut body = String::from(
         "%odd = OpBitwiseAnd %uint %x %one
 %run = OpINotEqual %bool %odd %zero

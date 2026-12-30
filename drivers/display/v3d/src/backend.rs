@@ -18,12 +18,12 @@ use tairix_gpu::{
 };
 use tairix_rt::sync::Mutex;
 
-use crate::copies;
 use crate::image::{V3dBufferView, V3dImage, V3dSampler, V3dView};
 use crate::info::MAX_ALLOCATION_BYTES;
 use crate::kept::{Kept, Needs};
 use crate::own::OwnPrograms;
 use crate::pass::Pass;
+use crate::pictures;
 use crate::pipeline::{self, V3dCompute};
 use crate::platform::{Carve, Client, Platform};
 use crate::render::{self, V3dRender};
@@ -457,7 +457,7 @@ pub(crate) fn needs_of<P: Platform>(
     let resolve = programs.resolve();
     let needs = commands.iter().map(|command| {
         let pass = Pass::of(&command).ok().flatten();
-        pass.map_or_else(|| copies::needs(&command), |pass| pass.needs(resolve))
+        pass.map_or_else(|| pictures::needs(&command), |pass| pass.needs(resolve))
     });
     needs.fold(Needs::default(), Needs::most)
 }

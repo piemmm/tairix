@@ -1463,7 +1463,9 @@ The display engine's fixed wiring, which the tree leaves implicit, is stated
 here too, from the outputs `tairix_vcmailbox::ENGINE_OUTPUTS` names. The HVS
 node (`brcm,bcm2711-hvs`) carries each pixel valve's translated window —
 `valve2` and `valve4`, read from the valves' own nodes, which stay disabled
-because a valve is never a node of its own — an `Encoder` link to the HDMI
+because a valve is never a node of its own — and its interrupt, where the GIC
+takes it, at the place `ENGINE_OUTPUTS` gives it after the node's own; an
+`Encoder` link to the HDMI
 block each feeds (`hdmi0`, `hdmi1`), and the translated DMA windows of its
 bus, through which its scan-out reads memory. Each HDMI block carries the
 `Encoder` duty those links name. The HDMI binding lists its interrupt

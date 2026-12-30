@@ -39,7 +39,7 @@ use tairix_vcmailbox::{DISPLAY_ENGINE_KEY, ENGINE_OUTPUTS};
 
 /// The capabilities the engine runs with, which its signed manifest requests:
 /// the register windows, the buffers it carves and grants its presenter, the
-/// frame-end interrupt, the calls to its encoders and its core clock, the
+/// valves' interrupts, the calls to its encoders and its core clock, the
 /// seat's display endpoint, the firmware notice, and the log.
 pub const REQUIRED_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::MMIO_MAP,
@@ -67,6 +67,7 @@ pub const VALVES: [ValveKind; 2] = [
     ValveKind {
         window: ENGINE_OUTPUTS[0].window,
         encoder: ENGINE_OUTPUTS[0].link,
+        interrupt: ENGINE_OUTPUTS[0].interrupt,
         output: Output::Four,
         channel: 0,
         fifo_depth: 256,
@@ -76,6 +77,7 @@ pub const VALVES: [ValveKind; 2] = [
     ValveKind {
         window: ENGINE_OUTPUTS[1].window,
         encoder: ENGINE_OUTPUTS[1].link,
+        interrupt: ENGINE_OUTPUTS[1].interrupt,
         output: Output::Five,
         channel: 1,
         fifo_depth: 64,

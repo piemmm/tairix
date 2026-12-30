@@ -92,6 +92,9 @@ impl Sel<'_> {
             return self.f(single_in(word));
         }
         if let Src::Loc(Loc::Temp(t)) = x {
+            if let Some(&(word, high)) = self.at_hand.parted.get(&t) {
+                return self.unpack_half(Src::Loc(Loc::Temp(word)), high);
+            }
             self.temps
                 .get_mut(t as usize)
                 .ok_or(Refusal::Malformed)?
@@ -141,7 +144,7 @@ impl Sel<'_> {
         }
         let x = self.src(reg, c)?;
         let left = match x {
-            Src::Loc(Loc::Temp(t)) => self.left.get(&t).copied(),
+            Src::Loc(Loc::Temp(t)) => self.at_hand.left.get(&t).copied(),
             _ => None,
         };
         Ok(match left {
@@ -201,7 +204,8 @@ impl Sel<'_> {
                 // Dropped as dead where nothing reads the word whole.
                 let whole = self.cut(word)?;
                 if let (Loc::Temp(at), Src::Loc(Loc::Temp(left))) = (d, word) {
-                    self.left
+                    self.at_hand
+                        .left
                         .try_insert(at, left)
                         .map_err(|_| Refusal::OutOfMemory)?;
                 }
@@ -215,6 +219,47 @@ impl Sel<'_> {
     pub(super) fn cut(&mut self, x: Src) -> Result<Src, Refusal> {
         let low = self.konst(LOW_HALF)?;
         self.add(AddOp::And, x, low)
+    }
+
+    /// The 16-bit scalars in the low half of `word` and its high given to `into`,
+    /// each for what reads it whole: what reads its low half alone finds it in the
+    /// word.
+    pub(super) fn part_halves(&mut self, word: u32, into: [u32; 2]) -> Result<(), Refusal> {
+        let [low, high] = into;
+        let (mask, down) = (self.konst(LOW_HALF)?, self.konst(HIGH_HALF)?);
+        for (t, op, by) in [(low, AddOp::And, mask), (high, AddOp::Shr, down)] {
+            self.emit(MInst::alu(
+                Op::Add(op),
+                Some(Loc::Temp(t)),
+                Some(Src::Loc(Loc::Temp(word))),
+                Some(by),
+            ))?;
+            self.at_hand
+                .parted
+                .try_insert(t, (word, t == high))
+                .map_err(|_| Refusal::OutOfMemory)?;
+        }
+        self.at_hand
+            .left
+            .try_insert(low, word)
+            .map_err(|_| Refusal::OutOfMemory)?;
+        Ok(())
+    }
+
+    /// The word whose low half and high components `low` and `high` of `reg`,
+    /// 16-bit scalars, are.
+    pub(super) fn joined_halves(
+        &mut self,
+        reg: Reg,
+        [low, high]: [u32; 2],
+    ) -> Result<Src, Refusal> {
+        let high = self.aligned(reg, high)?;
+        let (low, clear) = self.low(reg, low)?;
+        if let (Some(low), Some(high)) = (self.literal(low), self.literal(high)) {
+            return self.konst(low & LOW_HALF | high);
+        }
+        let low = if clear { low } else { self.cut(low)? };
+        self.add(AddOp::Or, low, high)
     }
 
     /// The low 32 bits of `a * b`, each a signed word of 24 bits at most.

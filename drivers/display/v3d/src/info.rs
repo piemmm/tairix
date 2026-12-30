@@ -24,7 +24,7 @@ use crate::program::{
     MAX_WORKGROUP_INVOCATIONS,
 };
 use crate::target::{ColourForm, DepthForm};
-use crate::texture::{Texture, MAX_ROW_TEXELS};
+use crate::texture::{Texture, ACCESS_BLOCK_BYTES, MAX_ROW_TEXELS};
 
 /// The largest single allocation: the largest power of two whose
 /// `LARGEST_BLOCK_SLOTS`, a context's reach, lie within the 4 GiB the GPU
@@ -43,6 +43,11 @@ pub const LINE_BYTES: u32 = 64;
 /// What a buffer's offset into its memory is a multiple of: a line, so none
 /// the GPU writes back holds another buffer's bytes.
 pub const BUFFER_ALIGNMENT: u64 = LINE_BYTES as u64;
+
+const _: () = assert!(
+    BUFFER_ALIGNMENT.is_multiple_of(ACCESS_BLOCK_BYTES as u64),
+    "a program takes each buffer it is given to start where a block does"
+);
 
 /// The longest a job runs before its context is lost.
 pub const MAX_JOB_SECS: i64 = 10;
@@ -303,9 +308,9 @@ const fn limits(heap: u64, qpus: u32) -> Limits {
         max_push_constant_bytes: MAX_PUSH_CONSTANT_BYTES,
         uniform_buffer_alignment: BUFFER_ALIGNMENT,
         storage_buffer_alignment: BUFFER_ALIGNMENT,
-        // A program bounds each access by the word: one past a binding's
-        // range reads zero and writes nothing.
-        uniform_buffer_size_alignment: 4,
+        // A program bounds what it reads of a uniform buffer by the block, and of a
+        // storage buffer by the word: past a binding's range either reads zero.
+        uniform_buffer_size_alignment: ACCESS_BLOCK_BYTES as u64,
         storage_buffer_size_alignment: 4,
         max_uniform_buffer_range: max_allocation_size,
         max_storage_buffer_range: max_allocation_size,
