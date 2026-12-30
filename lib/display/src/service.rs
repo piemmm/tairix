@@ -22,6 +22,8 @@
 //! also watches that port's room, and the retry of one the kernel had no
 //! memory for bounds the park.
 
+use core::num::NonZeroU64;
+
 use tairix_abi::display_ipc::{DisplayEvent, DISPLAY_ENDPOINT, DISPLAY_MAX_REQUEST};
 use tairix_abi::driver::display::{Display, OutputMode, RefreshRate};
 use tairix_abi::driver::{sole_framebuffer, DeviceWake};
@@ -198,9 +200,9 @@ impl Rendezvous for RtRendezvous {
 ///
 /// The exit the service ends with, its reason recorded.
 fn bind(wakes: &[DeviceWake]) -> Result<u64, i32> {
-    // Unrestricted-sender: the engine gates every request — `Query`
-    // included — on the caller's live seat lease, so an unentitled sender
-    // is answered with a typed refusal.
+    // Unrestricted-sender: the engine gates every request on the caller's live
+    // seat lease — `Query` on the seat at least being given to it — so an
+    // unentitled sender is answered with a typed refusal.
     let empty = CapabilitySet::empty();
     if tairix_rt::call_create(
         DISPLAY_ENDPOINT,
@@ -328,12 +330,8 @@ fn record(level: Level, id: EventId, message: &str, fields: &[Field<'_>]) {
 struct RtPeerFacts;
 
 impl PeerFacts for RtPeerFacts {
-    fn live_generation(&mut self, ticket: u64, seat_id: u64) -> Result<u64, Errno> {
-        let ret = tairix_rt::call_peer_seat(DISPLAY_ENDPOINT, ticket, seat_id);
-        u64::try_from(ret)
-            .ok()
-            .filter(|generation| *generation >= 1)
-            .ok_or_else(|| Errno::from_syscall(ret))
+    fn standing(&mut self, ticket: u64, seat_id: u64) -> Result<Option<NonZeroU64>, Errno> {
+        tairix_rt::call_peer_seat(DISPLAY_ENDPOINT, ticket, seat_id)
     }
 
     fn holds_capability(&mut self, ticket: u64, cap: CapabilityId) -> Result<bool, Errno> {

@@ -69,9 +69,9 @@ mod program {
         let taken = tairix_rt::display_acquire(SEAT_PRIMARY);
         if taken < 1 {
             return match Errno::from_syscall(taken) {
-                Errno::SeatBusy => {
-                    fail("a session holds the display; run blendcheck from a text session")
-                }
+                Errno::PermissionDenied => fail(
+                    "the screen is not this session's to take; run blendcheck from a text session",
+                ),
                 refused => fail(&alloc::format!("the display could not be taken: {refused}")),
             };
         }

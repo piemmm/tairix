@@ -61,7 +61,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP6.5 | Shown end to end: `gpucheck --present` through the swapchain, promoted on virtio-gpu in a desktop vertical | done |
 | GP7 | `plans/WINTERSUN.md` WS19: the game's 3D view (WS32) — its terrain, entity, particle and light passes — as pinned SPIR-V, offloaded | blocked: `plans/WINTERSUN.md` builds WS19 in its row order, after its M2–M5 items |
 | GP8 | Untrusted-shader admission: `plans/SHADER.md`'s runtime path wired into pipeline creation | done |
-| GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | in progress |
+| GP9 | `drivers/display/v3d`: the Pi 4's V3D 4.2 backend, its instruction set, compiler and memory model TAIRiX's own | done |
 | GP9.1 | The QPU instruction set: every V3D 4.2 instruction modelled, encoded and decoded totally — each 64-bit word one instruction or refused — and shown in Mesa's notation, held to Mesa's disassembler vectors | done |
 | GP9.2 | The shared lowering front end: what the software device's lowering does before it allocates registers, hoisted into `lib/shaderir` so the interpreter and the QPU compiler lower from one definition; the edge-copy sequencer made one, `lib/codegen`'s | done |
 | GP9.3 | The QPU compiler: selection, scheduling for the two ALUs and their latencies, register allocation over the accumulators and a register file divided among threads, the uniform stream; in the driver's compile sandbox, its output validated by the driver; a QPU model holding compiled programs to the software device | done |
@@ -116,7 +116,7 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GD12 | Display memory the CPUs cache: what the desktop draws for an engine that snoops no cache is drawn through the caches and settled to memory before it is shown | done |
 | GD6 | The desktop's frost, dithered blend, copy, fill and encode as pinned compute passes (`lib/shaders`), `lib/raster`'s arithmetic to the bit | done |
 | GD7 | Copy engines as `lib/gpu`'s transfer queue: each family's transfers held to Vulkan's rules for it, a copy engine's granularity, Venus stating the host's copy engine, `gpucheck` holding every family that transfers | done |
-| GD11 | The desktop's compositing engine on a device: GD6's passes drawing its frost and flattened layers where the session is given hardware, `lib/raster` everywhere else | blocked: what a drawn pass costs a Pi 4's GPU, which GP9.19 times there |
+| GD11 | Where the desktop's own pixels are computed, decided from what a Pi 4's GPU was timed at: the CPUs and the display engine's planes, no compositing engine on a GPU | done |
 
 Items are built in ledger order. An item is complete — tests, docs, and a green
 whole-project gate — before the next begins. Several items additionally wait on
@@ -676,7 +676,7 @@ geometry and tessellation stages, mesh and ray-tracing pipelines, per-sample
 shading and the `InterpolateAt` family, whose capability Vulkan grants only
 with it, sparse resources, and sample counts other than 1 and 4, among them —
 is outside it until a consumer states its reason, and is revisited when §11's
-second open decision sets GP10's target.
+first open decision sets GP10's target.
 
 ## 2. GP2 and GP11 — memory, submission, isolation
 
@@ -2716,10 +2716,9 @@ Its settled decisions:
    of its own. Whole cache lines are settled, so no process writes a window's
    frames while the device does.
 
-**On a Pi 4** `gpucheck` agrees, pictures written into its own memory among its work,
-and `gpucheck --present` shows 1080p frames written in place in 30 ms each, against
-48 for frames the driver's CPU copied. The copy itself is 3 ms of that; what the
-rest waits on is GP9.18's.
+**On a Pi 4** `gpucheck` agrees, pictures written into its own memory among its work.
+A 1080p frame written in place took 30 ms to show against 48 for one the driver's CPU
+copied; the copy itself is 3 ms of that, and the rest went as GP9.18 landed.
 
 **GP9.18 — a promoted window's frame scanned as it lies.** What is left between
 the GPU's copy and the screen is the session's: a promoted window laid into the
@@ -2780,8 +2779,8 @@ can scan:
    the picture. A lent frame is handed back to its client only once the display
    reads it no more, by the answer to the present that hands it over.
 
-Its run on a Pi 4 is still to come: `gpucheck --present`, whose verdict counts the
-frames shown where they were drawn and how far apart they came.
+**On a Pi 4** `gpucheck --present` keeps the display's own pace at 1080p: 523 of 526
+frames were scanned where they were drawn, 17.0 ms apart, where the lay's took 28.
 
 **GP9.19 — a GPU timed by the image it runs.** What a Pi 4's GPU takes over a copy
 or a lay was read from images built for one measurement. `gpucheck --time` reads it
@@ -2838,7 +2837,7 @@ not reached on any engine TAIRiX drives: virtio-gpu's host renderer reaches no
 guest memory without a host `udmabuf`, and scanning a host blob out
 (`SET_SCANOUT_BLOB`) needs a GL display no vertical can hold to a picture
 (`plans/FIX-DISPLAY-ACCELERATION.md` decision 2); on the Pi it is GP9.18's for a
-window and GD11's for the desktop.
+window, and the desktop's own pixels are not a GPU's to compute (GD11).
 
 ### 4.1 GP6.1 — the flip's moment and each frame's fate
 
@@ -3382,7 +3381,9 @@ copies as much between memory it caches in 6.
   since its client's device draws there past the caches; one the display shows and no
   CPU reads is never settled (GP9.18).
 
-What it gains on a Pi 4 is still to be measured there.
+Measured on a Pi 4 at 1080p, three programs loading beside it: all four cores draw a
+frame into display memory in 9.1 ms where past the caches it took them 14.6, and one
+core reads a frame back in 7.0 where it took 244.
 
 **GD6 — the desktop's passes on a GPU.** The frost's passes — `frost_reduce`,
 `frost_blur` along each axis, `frost_spread` and `frost_mix` — and the
@@ -3450,25 +3451,26 @@ queues there run beside its other families' work rather than behind it.
   coherency, a pass over the same bytes. They are a transfer family's on a
   device of the board's (GP9).
 
-**GD11 — the desktop on a device.** The compositor's pixel work goes through a
-compositing engine of which there are two, drawing one definition: `lib/raster`,
-on every target, and GD6's passes on a `lib/gpu` device, its surfaces device
-memory the display scans (GP6). The session picks the engine once, from the
-device it was given — exactly as it reads the display's planes once
-(`plans/FIX-DISPLAY-ACCELERATION.md` B) — and never per draw, so the compositor
-writes one path against the engine and both engines draw every frame whole.
-GD6's conformance cases hold them to the bit. The `lib/gpu` software device is
-never the compositing engine: interpreting a pass the CPU already draws natively
-would only be slower, so a session given no hardware composes through
-`lib/raster` (User-delegated ruling, 2026-11-10). The device channel (GP11) and a
-hardware backend (GP5) serve it. The display's frames, which its driver allocates
-and grants the session, are mapped into the session's context as a window's are
-into its client's (GP9.17), so the device copies what it drew into the buffer the
-display scans: copied there by a CPU, every pixel it changes would cost a copy GD2
-removed, besides its window's upload. What it waits on is GP9.19 read on a Pi 4: a
-dispatch there writes a screen's pixels in 44 ms or more where the tile buffer
-stores them in 3, so GD6's passes are worth running on it only as fragment stages,
-and what one costs is what it is timed at.
+**GD11 — the desktop's pixels are the CPUs' and the planes'.** No compositing engine
+is built on a GPU. One would draw GD6's passes as fragment stages into frames the
+display scans, and what that costs was timed on a Pi 4 (`gpucheck --time`, GP9.19), the
+board whose GPU TAIRiX drives itself:
+- **What a GPU could win is already nobody's work.** A picture drawn over another
+  takes it 7.3 ms at 1080p, 285 million pixels a second, and the four cores draw a whole
+  desktop frame in 9.1 with three programs loading beside them (GD12). Only a change
+  of the whole screen is large enough to tell the two apart, and those move no
+  pixel: a fade is a layer's opacity (GD5) and a drag a plane's place (GD4, GD9).
+- **What the desktop does draw is small, and a job is not.** The least job takes
+  0.53 ms, in which the cores compose some 120,000 pixels: more than most frames
+  change.
+- **The windows' pixels lie in the wrong memory.** They are their clients', cached for
+  the CPUs that drew them, so each would be settled or copied for the GPU to read.
+- GD6's passes as they stand are dispatches, and one that lays a translucent surface
+  over the screen takes 297 ms: a workgroup writes its pixels one lane at a time where
+  the tile buffer stores a tile.
+
+GD6's passes stay in the pinned set, held to `lib/raster` to the bit, and the question
+is asked again of a GPU that draws a screen in about a millisecond.
 
 ## 8. Refused by name
 
@@ -3479,8 +3481,8 @@ and what one costs is what it is timed at.
 - **An external graphics crate, or Mesa in any form** (§1, §2.12).
 - **A GPU-only code path with no software equivalent**, and any consumer branch
   of the form "if accelerated, draw it this way" (§17.3, §2.2). An engine
-  chosen once by the device a session was given — the display's layer engine,
-  GD11's compositing engine — is not such a branch: each engine draws the whole
+  chosen once by the device a session was given, as the display's layer engine
+  is, is not such a branch: each engine draws the whole
   of one definition.
 - **A private game or compositor back-channel to the device** (§17.3).
 - **A second rasteriser or blend path.** The software backend's 3D stages —
@@ -4153,16 +4155,12 @@ Each needs sign-off before the item that depends on it; none is assumed.
 
 ## 11. Open decisions
 
-1. **What the V3D should draw.** How much of the desktop and the game gains by
-   it on that board is a measurement on a Pi 4, not a preference. §7.2's peak
-   figures say it offloads the Pi 4's desktop rather than speeding it, so the
-   board's desktop speed is the GD track's.
-2. **What GP10 actually publishes.** A Vulkan-shaped C surface generated from
+1. **What GP10 actually publishes.** A Vulkan-shaped C surface generated from
    Rust definitions (§9) is the obvious answer and is enormous; a smaller
    TAIRiX-native surface is tractable but is a porting burden on every game. The
    decision needs MG2's measurements and a stated target for what "a modern
    game" means concretely, and is deliberately left open rather than guessed.
-3. **Whether compute is exposed to applications at GP10 or held to first-party
+2. **Whether compute is exposed to applications at GP10 or held to first-party
    use.** Compute is in the seam from GP3 because the renderer needs it;
    publishing it to third parties widens the attack surface and is a separate
    decision.

@@ -1,0 +1,18 @@
+# Signed-AppInfo manifest source for the `seatgrab` fixture
+# (plans/DISPLAY.md D14). Composed and planted ONLY on the aarch64
+# switch-user QEMU vertical's disk image by tools/xtask — the crate lives
+# outside the userland discovery walk, so no production image ever ships it.
+#
+# CAP_DISPLAY is what any program of an account may hold, and is the whole of
+# what taking a free screen used to need; CAP_LOG_EMIT records the first
+# refusal, which the vertical's script waits for.
+id = "os.tairix.test.seatgrab"
+name = "seatgrab"
+version = "0.1.0"
+kind = "command"
+purpose = "Keep asking for the screen from a session's background"
+author = "The TAIRiX Project"
+capabilities = ["CAP_DISPLAY", "CAP_LOG_EMIT"]
+# Listed in the desktop's program library so the vertical's pointer script can
+# launch it with a click.
+library = "Programming"

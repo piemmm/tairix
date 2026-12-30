@@ -166,11 +166,7 @@ impl<H: RegionHost, N: Notifier, C: MonotonicClock> AudioService<H, N, C> {
             &[
                 Field {
                     key: "room",
-                    value: FieldValue::Str(match room {
-                        Room::Unclaimed => "unclaimed",
-                        Room::Session(_) => "session",
-                        Room::Withheld => "withheld",
-                    }),
+                    value: FieldValue::Str(room.as_str()),
                 },
                 Field {
                     key: "held",

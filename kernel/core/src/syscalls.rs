@@ -104,8 +104,8 @@ use tairix_abi::{
     decode_log_record, AtFlags, BootFacts, BootId, CallRecvFlags, CapabilityId, CapabilityQuery,
     DescriptorTable, DirChange, DirChangeBatch, DirWatchStatus, Errno, FdWire, FileKind, FileStat,
     InputMode, IntrospectDomain, IrqHandle, LeaseLevel, LeaseStatus, LimitKind, LockConflict,
-    LockFlags, LockMode, LockRange, MapFlags, NodeExpect, OpenFlags, PathAt, PeerWatchOp, PortName,
-    PortWidth, PowerAction, ProcId, ProcessStart, RandomFlags, ReaddirFrom, RenameFlags,
+    LockFlags, LockMode, LockRange, MapFlags, NodeExpect, OpenFlags, Origin, PathAt, PeerWatchOp,
+    PortName, PortWidth, PowerAction, ProcId, ProcessStart, RandomFlags, ReaddirFrom, RenameFlags,
     ResourceLimit, SchedPriority, ShareTerms, Signal, SignalIntakeOp, SpawnAttach, SpawnSession,
     StampChange, StreamMode, SyscallNumber, TerminalSize, Time64, TimesChange, TimesKept,
     UnlinkFlags, WaitFlags, WaitSetOp, WaitSourceKind, WallClockReading, WallTimeState,
@@ -139,7 +139,7 @@ use tairix_kernel_sec::{
 };
 use tairix_kernel_syscall::{CallerContext, Dispatcher, RawArgs, SyscallHandlers, SyscallResult};
 use tairix_log::{Event, EventId, Field, Level, Sink};
-use tairix_seat::{ConsoleIndex, SeatOwner};
+use tairix_seat::{Claimant, ConsoleIndex, Grantee, SeatInstance, SeatOwner};
 use tairix_sync::RwLock;
 use tairix_util::fallible::{collected, concatenated, copied, filled};
 use tairix_util::fmt::{format_hex_u64, format_u64, format_usize};
@@ -242,6 +242,42 @@ const SMALL_STAGE_BYTES: usize = 256;
 /// returns to the draw when that thread alone ends.
 fn seat_owner(caller: &CallerContext<'_>) -> SeatOwner {
     SeatOwner(caller.process().0)
+}
+
+fn seat_instance(instance: ProcId) -> SeatInstance {
+    SeatInstance(instance.to_le_bytes())
+}
+
+/// The instance that holds `process`'s number now.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`] once its teardown has removed the record that says so.
+fn live_instance(caps: &CapTable, process: ProcessId) -> Result<ProcId, Errno> {
+    let instance = caps.instance_of(process);
+    if instance.is_kernel() {
+        return Err(Errno::NotFound);
+    }
+    Ok(instance)
+}
+
+/// `caller` as one who asks to take a seat.
+fn seat_claimant(caller: &CallerContext<'_>) -> Claimant {
+    Claimant {
+        owner: seat_owner(caller),
+        instance: seat_instance(caller.caps.proc_id()),
+        session: seat_instance(caller.caps.login_session()),
+    }
+}
+
+/// The process `process` that posted a call as `peer`, as one who asks to take a
+/// seat.
+fn peer_claimant(process: ProcessId, peer: &Origin) -> Claimant {
+    Claimant {
+        owner: SeatOwner(process.0),
+        instance: seat_instance(peer.proc_id()),
+        session: seat_instance(peer.login_session().unwrap_or(ROOT_SESSION)),
+    }
 }
 
 /// A no-op diagnostic [`Sink`] — the fail-closed default for the
@@ -4771,7 +4807,8 @@ where
     /// process. A drawing sandbox is handed only a region its spawner holds,
     /// live and not retired with a removed device; admission delegates it
     /// again under the registry's lock, and this answers the spawner before
-    /// any child state exists.
+    /// any child state exists. A login session is given a seat by a seat
+    /// administrator alone, and only one there is.
     fn check_spawn_mode(
         &self,
         caller: &CallerContext<'_>,
@@ -4789,6 +4826,16 @@ where
             {
                 self.audit_spawn_denied("spawn_share_not_held");
                 return Err(Errno::PermissionDenied);
+            }
+        }
+        if let Some(seat) = attach.given_seat() {
+            if !caller.caps.has(CapabilityId::SEAT_ADMIN) {
+                self.audit_spawn_denied("seat_admin_required");
+                return Err(Errno::PermissionDenied);
+            }
+            if !self.seat_registry.is_live(seat) {
+                self.audit_spawn_denied("seat_unknown");
+                return Err(Errno::NotFound);
             }
         }
         Ok(())
@@ -6185,7 +6232,7 @@ where
         // dead (`plans/DISPLAY.md` D5). Independent of the shared
         // process-bookkeeping teardown below, so it runs first, while the
         // record naming the dying instance still stands.
-        let dying = self.foreground_owner(process);
+        let dying = self.instance_now(process);
         for device in self.consoles {
             device.clear_dead_foreground(dying);
         }
@@ -6219,9 +6266,10 @@ where
             process,
             ending,
         );
-        // After its record is gone, so no offer for it can be held again.
+        // After its record is gone, so nothing can be offered or given to it again.
         if let Some(instance) = departed.instance {
             self.volume_service.process_ended(instance);
+            self.seat_registry.process_ended(seat_instance(instance));
         }
         departed
     }
@@ -6448,14 +6496,14 @@ where
         self.check_terminal_foreground(caller, device.foreground_ownership())
     }
 
-    /// Bind `process` to the instance that holds it now, so the ownership
-    /// names a process rather than a number.
+    /// Bind `process` to the instance that holds it now, so what is given to
+    /// it names a process rather than a number.
     ///
     /// A task id whose task is gone may be drawn again, so a `^C` resolved
     /// only by pid could reach whoever inherited it; recording the instance
     /// at the grant — the moment the parent's authority over the target was
     /// checked — is what lets the delivery refuse a stale target instead.
-    fn foreground_owner(&self, process: ProcessId) -> crate::foreground::ProcessInstance {
+    fn instance_now(&self, process: ProcessId) -> crate::foreground::ProcessInstance {
         crate::foreground::ProcessInstance {
             process,
             instance: self.caps.read().instance_of(process),
@@ -6655,8 +6703,7 @@ where
     /// # Errors
     ///
     /// [`Errno::NotFound`] for a `pid` that is neither the caller nor a live
-    /// child of it — a child whose record its teardown has already removed
-    /// included, since no instance is left to hand the terminal to.
+    /// child of it ([`Self::live_child`]).
     fn foreground_target(
         &self,
         caller: &CallerContext<'_>,
@@ -6668,12 +6715,25 @@ where
         if u64::try_from(pid) == Ok(caller.process().0) {
             return Ok(Some(caller_instance(caller)));
         }
-        let child = self.process_wait.authorise_child(caller.process(), pid)?;
-        let owner = self.foreground_owner(child);
-        if owner.instance.is_kernel() {
-            return Err(Errno::NotFound);
-        }
-        Ok(Some(owner))
+        self.live_child(caller, pid).map(Some)
+    }
+
+    /// The caller's live child `pid`, bound to the instance that holds the
+    /// number now.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NotFound`] for a `pid` that is no live child of the caller's —
+    /// a child whose record its teardown has already removed included, since
+    /// no instance is left to name.
+    fn live_child(
+        &self,
+        caller: &CallerContext<'_>,
+        pid: i64,
+    ) -> Result<crate::foreground::ProcessInstance, Errno> {
+        let process = self.process_wait.authorise_child(caller.process(), pid)?;
+        let instance = live_instance(&self.caps.read(), process)?;
+        Ok(crate::foreground::ProcessInstance { process, instance })
     }
 
     /// Copy a filesystem path of `len` bytes from the caller's address space
@@ -9766,14 +9826,11 @@ where
 
         let placement = self.spawn_placement(caller, &attach)?;
 
-        // The kernel has now committed to running an executable, and from
-        // here the launch is latency-critical: most of what follows waits on
-        // the volume the image is read from, during which every CPU can be
-        // idle and the frequency governor would measure no demand at all. So
-        // it is told outright, and the load, the signature check, and the new
-        // program's first moments all run at full speed. Stamped behind both
-        // authority checks, so a caller the kernel refused cannot raise the
-        // machine's clock by asking.
+        // From here the launch is latency-critical, and what follows waits on the
+        // volume the image is read from, during which the frequency governor would
+        // measure no demand at all: it is told outright, and the load holds what this
+        // begins. Behind both authority checks, so a caller the kernel refused cannot
+        // raise the machine's clock by asking.
         let cpu = SchedulerArch::current_cpu(self.arch);
         crate::cpufreq::note_launch(self.arch.monotonic_ns(cpu));
 
@@ -9886,6 +9943,10 @@ where
         };
         let ctx = match attach.spawn_share() {
             Some(share) => ctx.with_share(share, caller.caps.proc_id()),
+            None => ctx,
+        };
+        let ctx = match attach.given_seat() {
+            Some(seat) => ctx.with_seat(self.seat_registry, seat),
             None => ctx,
         };
         let ctx = match working_directory {
@@ -10179,6 +10240,7 @@ where
         // caller's process is recorded as the named seat's owner: key edges
         // injected for that seat now follow the new surface owner
         // (`plans/PI.md` P11), an unknown seat id fails closed (`NotFound`),
+        // a seat the caller is not given is refused (`PermissionDenied`),
         // and a seat held by another process refuses the claim (`SeatBusy`)
         // rather than displacing the holder — ownership is exclusive even between two
         // principals that both hold the capability (`plans/DISPLAY.md` D2).
@@ -10186,8 +10248,10 @@ where
         // holds the handle its present right is later derived from
         // (`plans/DISPLAY.md` D4); a stale pre-revoke handle can then never
         // be mistaken for the live grant.
-        let lease = self.seat_registry.acquire(seat, seat_owner(caller))?;
+        let lease = self.seat_registry.acquire(seat, seat_claimant(caller))?;
         self.follow_display(caller.process());
+        let cpu = SchedulerArch::current_cpu(self.arch);
+        crate::cpufreq::note_session(self.arch.monotonic_ns(cpu));
         Ok(lease.generation)
     }
 
@@ -10242,6 +10306,26 @@ where
                 },
             ],
         );
+        Ok(0)
+    }
+
+    fn seat_give(&self, caller: &CallerContext<'_>, seat_id: u64, pid: i64) -> SyscallResult {
+        // The dispatcher already checked `CAP_SEAT_ADMIN`.
+        let child = (pid != 0)
+            .then(|| self.process_wait.authorise_child(caller.process(), pid))
+            .transpose()?;
+        // Given under the table a child's teardown takes its record out of before
+        // it ends what the child was given: one already on its way out is
+        // refused, and one that goes next takes the gift with it.
+        let caps = self.caps.read();
+        let grantee = child
+            .map(|child| live_instance(&caps, child))
+            .transpose()?
+            .map(|instance| Grantee::Process(seat_instance(instance)));
+        self.seat_registry
+            .give(seat_id, seat_instance(caller.caps.proc_id()), grantee)?;
+        drop(caps);
+        audit_seat_given(self.audit, seat_id, grantee, child);
         Ok(0)
     }
 
@@ -13122,16 +13206,16 @@ where
         // actively servicing (between `call_recv` and `call_reply`), so
         // seat ownership is never enumerable through this path.
         let peer = ep.peer_origin(CallTicket(ticket)).ok_or(Errno::NotFound)?;
-        // Read the seat's *live* lease for the peer — fresh at check time,
-        // exactly like the kernel-side present gate — and answer with its
-        // generation. Every refusal is typed and fail-closed: `SeatNotOwner`
-        // (unowned or another task holds it), `SeatRevoked` (the peer's
-        // unacknowledged eviction), `NotFound` (no such seat, or a poster that
-        // has ended).
+        // Read the seat for the peer fresh at check time, exactly like the
+        // kernel-side present gate: its *live* lease's generation, or zero,
+        // which no lease has, where the seat is its to take. Every refusal is
+        // typed and fail-closed: `SeatNotOwner` (neither the peer's nor given
+        // to it), `SeatRevoked` (the peer's unacknowledged eviction),
+        // `NotFound` (no such seat, or a poster that has ended).
         self.for_instance(peer.proc_id(), |process| {
             self.seat_registry
-                .live_lease(seat, SeatOwner(process.0))
-                .map(|lease| lease.generation)
+                .standing(seat, peer_claimant(process, &peer))
+                .map(|lease| lease.map_or(0, |lease| lease.generation))
         })
     }
 
@@ -17076,6 +17160,10 @@ where
     /// The shared region a drawing sandbox is handed, and the spawner's own
     /// instance it is delegated from; `None` for every other spawn.
     share: Option<(u64, ProcId)>,
+    /// The seat the login session the child founds is given as it is admitted
+    /// (`SPAWN_FLAG_SEAT`), already checked as one the spawner may give; `None`
+    /// for every other spawn.
+    seat: Option<(&'a SeatRegistry, u64)>,
     /// The working directory the spawn resolved for the child; `None` to
     /// share the parent's.
     working_directory: Option<Cwd>,
@@ -17145,6 +17233,7 @@ where
             lowered: tairix_abi::SpawnLimits::INHERIT,
             foreground: None,
             share: None,
+            seat: None,
             working_directory: None,
         }
     }
@@ -17185,6 +17274,14 @@ where
     #[must_use]
     pub(crate) fn with_share(mut self, region: u64, grantor: ProcId) -> Self {
         self.share = Some((region, grantor));
+        self
+    }
+
+    /// Give the login session the child founds the seat `seat` of `seats` as it
+    /// is admitted, before anything in it can run.
+    #[must_use]
+    pub(crate) fn with_seat(mut self, seats: &'a SeatRegistry, seat: u64) -> Self {
+        self.seat = Some((seats, seat));
         self
     }
 
@@ -17766,6 +17863,10 @@ fn build_child_image(
         collected(args.len(), args.iter().map(Vec::as_slice)).ok_or(Errno::OutOfMemory)?;
     let env_views =
         collected(env.len(), env.iter().map(Vec::as_slice)).ok_or(Errno::OutOfMemory)?;
+    if matches!(plan, LoadPlan::Bundle { .. }) {
+        body_wait_app_store(services, task)?;
+    }
+    let _loading = crate::cpufreq::Loading::begin(|| services.runtime().now_ns());
     match plan {
         LoadPlan::Prebuilt { rxe, requested } => build_from_bytes(
             services,
@@ -17784,12 +17885,10 @@ fn build_child_image(
             &env_views,
         ),
         LoadPlan::Bundle { bundle, mode, .. } => {
-            // Park until the store latch resolves, then read + verify under
-            // the child's own credential. The effective set for the read is
-            // the account ceiling (a system principal with no ceiling reads
-            // under its full system identity, exactly as the synchronous
-            // predecessor did); it is never wider than the account allows.
-            body_wait_app_store(services, task)?;
+            // Read and verified under the child's own credential. The effective
+            // set for the read is the account ceiling (a system principal with
+            // no ceiling reads under its full system identity); it is never
+            // wider than the account allows.
             let (uid, effective) = seed.credential.read_authority();
             let app = body_load_bundle(services, uid, &effective, bundle, *mode)?;
             // The build copies the image bytes before `app` is dropped at the
@@ -17937,6 +18036,41 @@ fn audit_port_refused(audit: &(dyn Sink + Sync), task: ProcessId, port: u16, wid
     );
 }
 
+/// Audit seat `seat` given to `grantee`, which `task` is or anchors.
+fn audit_seat_given(
+    audit: &(dyn Sink + Sync),
+    seat: u64,
+    grantee: Option<Grantee>,
+    task: Option<ProcessId>,
+) {
+    let to = match grantee {
+        Some(Grantee::Process(_)) => "process",
+        Some(Grantee::Session(_)) => "session",
+        None => "nobody",
+    };
+    crate::audit::emit(
+        audit,
+        Level::Info,
+        AuditEvent::SeatGiven,
+        &[
+            Field {
+                key: "seat",
+                value: tairix_log::FieldValue::UnsignedInt(seat),
+            },
+            Field {
+                key: "to",
+                value: tairix_log::FieldValue::Str(to),
+            },
+            Field {
+                key: "task",
+                value: task.map_or(tairix_log::FieldValue::Null, |task| {
+                    tairix_log::FieldValue::UnsignedInt(task.0)
+                }),
+            },
+        ],
+    );
+}
+
 /// Audit a child refused at admission for `cause`, before it could run: the
 /// session it was bound for began ending while it was built (`session_ending`),
 /// the terminal it was to be handed changed hands (`terminal_changed_hands`),
@@ -17999,6 +18133,10 @@ fn retire_loading_child(
         sec_id,
         DriverEnding::of_status(status),
     );
+    // It may have been given a seat to take once it had loaded.
+    if let Some(instance) = departed.instance {
+        services.seats().process_ended(seat_instance(instance));
+    }
     finish_death(
         services.caps(),
         services.audit(),
@@ -18573,8 +18711,8 @@ where
 
     /// Make a child whose every other piece of state is installed reachable
     /// and runnable at once: the terminal it is handed, its placeholder record,
-    /// its place in a session and its first wake land under one write lock of
-    /// the table.
+    /// its place in a session, the seat that session is given and its first wake
+    /// land under one write lock of the table.
     ///
     /// A signal reaches a thread only through that table, so none reaches the
     /// child before it can run, and none tears down a half-admitted one. A
@@ -18650,6 +18788,12 @@ where
             self.abandon_admission(task_id, sec_id, peers, Signal::Kill.termination_status());
             return Ok(());
         }
+        let grantee = Grantee::Session(seat_instance(self.proc_id));
+        let spawner = seat_instance(seed.parent_proc_id);
+        // A seat unplugged since the spawn checked it is there for nobody.
+        let given = self
+            .seat
+            .filter(|(seats, seat)| seats.give(*seat, spawner, Some(grantee)).is_ok());
         // Only a terminated task refuses a wake, and no claim on its death can
         // have been made while the lock excluded every claim.
         let started = self.sched.unpark(task_id);
@@ -18658,6 +18802,9 @@ where
             started.is_ok(),
             "a child no signal could reach refused its first wake"
         );
+        if let Some((_, seat)) = given {
+            audit_seat_given(self.audit, seat, Some(grantee), Some(sec_id));
+        }
         Ok(())
     }
 
@@ -19769,10 +19916,25 @@ fn reschedule_action_for(number: Option<SyscallNumber>) -> Option<RescheduleActi
 }
 
 #[cfg(test)]
+impl<A> KernelSyscallHandlers<'_, A>
+where
+    A: KernelArch + 'static,
+{
+    /// Give `caller` alone the seat `seat` and have it acquire.
+    fn acquire_given(&self, caller: &CallerContext<'_>, seat: u64) -> SyscallResult {
+        let instance = seat_instance(caller.caps.proc_id());
+        self.seat_registry
+            .give(seat, instance, Some(Grantee::Process(instance)))?;
+        self.display_acquire(caller, seat)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs::test_volume::at;
     use crate::sched::SchedulerConfig;
+    use crate::seat::TEST_GIVER;
     use crate::test_arch::TestArch;
     use crate::test_boot::HostBoot;
     use crate::test_sink::TestSink;
@@ -24419,7 +24581,7 @@ mod tests {
     /// Leak a per-test [`SpawnServices`] over the given deferred-load handles,
     /// so a test can drive [`build_child_image`] / [`body_load_bundle`]
     /// directly under fully isolated registries (no process-global sharing).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // The handles `SpawnServices::new` takes apart.
     fn leak_body_services(
         frames: &'static FrameAllocator,
         audit: &'static (dyn Sink + Sync),
@@ -24430,6 +24592,30 @@ mod tests {
         image_builder: &'static (dyn ArchImageBuilder + 'static),
     ) -> &'static SpawnServices {
         let runtime: &'static TestSpawnRuntime = crate::forever(Box::new(TestSpawnRuntime));
+        leak_body_services_on(
+            runtime,
+            frames,
+            audit,
+            filesystem,
+            app_store,
+            aspaces,
+            caps,
+            image_builder,
+        )
+    }
+
+    /// [`leak_body_services`] whose loading body reads its clock from `runtime`.
+    #[allow(clippy::too_many_arguments)] // The handles `SpawnServices::new` takes apart.
+    fn leak_body_services_on(
+        runtime: &'static (dyn SpawnRuntime + 'static),
+        frames: &'static FrameAllocator,
+        audit: &'static (dyn Sink + Sync),
+        filesystem: &'static (dyn crate::fs::FilesystemService + 'static),
+        app_store: Option<&'static crate::appspawn::AppStore>,
+        aspaces: &'static RwLock<AddressSpaceRegistry>,
+        caps: &'static RwLock<CapTable>,
+        image_builder: &'static (dyn ArchImageBuilder + 'static),
+    ) -> &'static SpawnServices {
         let peers: &'static PeerWatch = crate::forever(Box::new(PeerWatch::new()));
         crate::forever(Box::new(SpawnServices::new(
             frames,
@@ -24444,6 +24630,9 @@ mod tests {
             image_builder,
             runtime,
             crate::random::leaked_unseeded_reserve(),
+            crate::forever(Box::new(SeatRegistry::new(
+                &crate::console::NULL_CONSOLE_INPUT,
+            ))),
         )))
     }
 
@@ -25179,6 +25368,83 @@ mod tests {
             &[],
         ));
         assert_eq!(err, Errno::NotFound);
+    }
+
+    /// Tells the time, noting whether a program was being loaded each time it was
+    /// asked: as the load begins, by the load gate once it has the manifest, and as the
+    /// load ends.
+    #[derive(Default)]
+    struct LoadWitness(std::sync::Mutex<Vec<bool>>);
+
+    impl SpawnRuntime for LoadWitness {
+        fn current_cpu(&self) -> CpuId {
+            0
+        }
+        fn ticks_now(&self) -> u64 {
+            0
+        }
+        fn now_ns(&self) -> u64 {
+            let mut asked = self.0.lock().expect("not poisoned");
+            asked.push(crate::cpufreq::boosted().0);
+            asked.len() as u64
+        }
+        fn tlb_shootdown(
+            &self,
+        ) -> Option<&'static (dyn tairix_arch_api::CrossCpuTlbShootdown + Sync)> {
+            None
+        }
+    }
+
+    /// A program is read, verified and built at full speed, and given its first
+    /// moments at it; a load that is refused ends its hold with it.
+    #[test]
+    fn a_program_is_loaded_at_full_speed_from_its_first_read_to_its_start() {
+        install_trace_filter();
+        let limits =
+            CpuFreqLimits::new(600_000_000, 1_500_000_000, 100_000_000).expect("a real range");
+        for available in [true, false] {
+            let (memfs, anchor, _) = crate::test_bundle::composed_bundle(alloc::vec![]);
+            let memfs: &'static crate::test_bundle::MemFs = crate::forever(Box::new(memfs));
+            let store: &'static crate::appspawn::AppStore =
+                crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+            if available {
+                store.note_available();
+            } else {
+                store.note_unavailable();
+            }
+            let witness: &'static LoadWitness = crate::forever(Box::default());
+            let services = leak_body_services_on(
+                witness,
+                crate::forever(Box::new(spawn_test_frames())),
+                crate::forever(Box::new(TestSink::new())),
+                memfs,
+                Some(store),
+                crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new()))),
+                crate::forever(Box::new(RwLock::new(CapTable::new()))),
+                crate::forever(Box::new(RecordingImageBuilder::new())),
+            );
+            let driver = ProcessId(crate::test_boot::claim_task());
+            crate::cpufreq::with_bound_mechanism(driver, limits, 0, |_handle| {
+                let built = build_admitted(
+                    services,
+                    ProcessId(7),
+                    7,
+                    &bundle_plan(),
+                    &body_seed(),
+                    &[],
+                    &[],
+                );
+                assert_eq!(built.is_ok(), available);
+                let asked = witness.0.lock().expect("not poisoned");
+                assert!(asked.iter().all(|loading| *loading), "{asked:?}");
+                assert!(asked.len() >= if available { 3 } else { 2 }, "{asked:?}");
+                let ended = asked.len() as u64;
+                assert_eq!(
+                    crate::cpufreq::boosted(),
+                    (false, ended + crate::cpufreq::START_BOOST_NS)
+                );
+            });
+        }
     }
 
     /// With an available store, the child's own load reads the bundle off
@@ -27381,11 +27647,11 @@ mod tests {
         };
         assert!(!seated(&seats, 2), "an unheld seat has no one at it");
         let held = |holder: u64| {
-            seats.release_owned_by(SeatOwner(1), make_sink());
-            seats.release_owned_by(SeatOwner(5), make_sink());
-            seats.release_owned_by(SeatOwner(6), make_sink());
+            seats.end_process(SeatOwner(1), make_sink());
+            seats.end_process(SeatOwner(5), make_sink());
+            seats.end_process(SeatOwner(6), make_sink());
             seats
-                .acquire(SEAT_PRIMARY, SeatOwner(holder))
+                .acquire_given(SEAT_PRIMARY, SeatOwner(holder))
                 .expect("the seat is free");
         };
         held(1);
@@ -27618,6 +27884,72 @@ mod tests {
             .with_foreground(Terminal::Pty(Arc::clone(&pty)));
         admit_prebuilt_child(&ctx, &NODE_CHILD_PROGRAM).expect("the admission stands");
         assert_eq!(pty.foreground().current(), None, "an open pty stays open");
+    }
+
+    /// Whether a process of the login session anchored at `session` may take
+    /// `seats`' boot seat, which it lets go of again.
+    fn session_may_take(seats: &SeatRegistry, session: ProcId) -> bool {
+        let member = Claimant {
+            owner: SeatOwner(0x5EA7),
+            instance: seat_instance(ProcId::from_raw([0xEE; PROC_ID_LEN])),
+            session: seat_instance(session),
+        };
+        match seats.acquire(SEAT_PRIMARY, member) {
+            Ok(_) => {
+                seats
+                    .release(SEAT_PRIMARY, member.owner, ReleaseSurface::Text)
+                    .expect("let go of");
+                true
+            }
+            Err(refusal) => {
+                assert_eq!(refusal, Errno::PermissionDenied);
+                false
+            }
+        }
+    }
+
+    /// A child that never came to be takes nothing: the seat its spawn would
+    /// have given its session stays with whom it was given to.
+    #[test]
+    fn a_child_born_dead_leaves_the_seat_with_whom_it_was_given_to() {
+        install_trace_filter();
+        let table: &'static RwLock<CapTable> =
+            crate::forever(Box::new(RwLock::new(CapTable::new())));
+        {
+            let mut caps = table.write();
+            place(
+                &mut caps,
+                session_record(2, 0x21),
+                ProcessId::KERNEL,
+                SpawnSession::New,
+            );
+            place(
+                &mut caps,
+                session_record(1, 0x22),
+                ProcessId(2),
+                SpawnSession::Inherit,
+            );
+        }
+        let aspaces: &'static RwLock<AddressSpaceRegistry> =
+            crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new())));
+        let seats: &'static SeatRegistry = crate::forever(Box::new(SeatRegistry::new(
+            &crate::console::NULL_CONSOLE_INPUT,
+        )));
+        let standing = ProcId::from_raw([0x77; PROC_ID_LEN]);
+        seats
+            .give(
+                SEAT_PRIMARY,
+                TEST_GIVER,
+                Some(Grantee::Session(seat_instance(standing))),
+            )
+            .expect("the boot seat");
+        let sink = make_sink();
+        let wait = OnRegister::leaked(table, Some(ProcessId(2)));
+        let ctx = node_child_ctx(wait, table, aspaces, sink).with_seat(seats, SEAT_PRIMARY);
+        let pid = admit_prebuilt_child(&ctx, &NODE_CHILD_PROGRAM).expect("the admission stands");
+        assert_eq!(*wait.exits.lock(), [(pid, KILLED_STATUS)]);
+        assert!(session_may_take(seats, standing));
+        assert!(!sink.event_ids().contains(&AuditEvent::SeatGiven.id().0));
     }
 
     /// A terminal that changes hands between the spawn's check and the child's
@@ -28264,6 +28596,7 @@ mod tests {
             builder2,
             runtime2,
             crate::random::leaked_unseeded_reserve(),
+            &NULL_SEAT_REGISTRY,
         )));
         build_admitted(services2, ProcessId(1), 1, &plan, &seed, &[], &[])
             .expect("prebuilt build succeeds");
@@ -33296,7 +33629,7 @@ mod tests {
         );
 
         // Held: the record routes whole to the owner's drain.
-        assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
         assert_eq!(
             h.pointer_inject(
                 &ctx,
@@ -33489,7 +33822,7 @@ mod tests {
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
         .with_seat_registry(seat);
-        assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
         arch.set_monotonic_ns(NOW_NS);
 
         let len = PointerInput::WIRE_LEN;
@@ -33593,7 +33926,7 @@ mod tests {
         {
             seat_handlers!(&press('p').to_le_bytes() => h, ctx, _arch, _sink);
             let len = KeyInput::WIRE_LEN;
-            assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
             assert_eq!(
                 h.key_inject(&ctx, SEAT_PRIMARY, 0x1000, KeyEdge::WIRE_LEN),
                 Ok(KeyEdge::WIRE_LEN as u64)
@@ -33617,7 +33950,7 @@ mod tests {
         {
             seat_handlers!(&motion.to_le_bytes() => h, ctx, _arch, _sink);
             let len = TimedPointer::WIRE_LEN;
-            assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
             assert_eq!(
                 h.pointer_inject(
                     &ctx,
@@ -33658,7 +33991,7 @@ mod tests {
         {
             seat_handlers!(&touch.to_le_bytes() => h, ctx, _arch, _sink);
             let len = TouchFrame::WIRE_LEN;
-            assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
             assert_eq!(
                 h.touch_inject(&ctx, SEAT_PRIMARY, 0x1000, len),
                 Ok(len as u64)
@@ -33708,7 +34041,7 @@ mod tests {
             Ok(len as u64),
             "consumed and discarded while unowned"
         );
-        assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
         assert_eq!(
             h.touch_read(&ctx, SEAT_PRIMARY, 0x1000, len),
             Ok(0),
@@ -33839,7 +34172,11 @@ mod tests {
 
         // The acquire returns the minted lease generation (the first grant
         // on a fresh seat is generation 1).
-        assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(
+            h.acquire_given(&ctx, SEAT_PRIMARY),
+            Err(Errno::AlreadyExists)
+        );
         assert_eq!(
             h.key_inject(&ctx, SEAT_PRIMARY, edge_addr(0), KeyEdge::WIRE_LEN),
             Ok(KeyEdge::WIRE_LEN as u64)
@@ -33883,7 +34220,7 @@ mod tests {
 
         // Every seat-addressed call fails closed for a seat that does not
         // exist, before any capability-independent state is touched.
-        assert_eq!(h.display_acquire(&ctx, 42), Err(Errno::NotFound));
+        assert_eq!(h.acquire_given(&ctx, 42), Err(Errno::NotFound));
         assert_eq!(
             h.display_release(&ctx, 42, ReleaseSurface::Text),
             Err(Errno::NotFound)
@@ -33896,6 +34233,45 @@ mod tests {
             h.keyboard_read(&ctx, 42, 0x1000, KeyInput::WIRE_LEN),
             Err(Errno::NotFound)
         );
+    }
+
+    /// A session taking a screen is brought up at full speed; one refused it raises
+    /// nothing.
+    #[test]
+    fn taking_a_screen_asks_for_full_speed_and_being_refused_one_does_not() {
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let caps = make_caps_record(2, &[], sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let queue: &'static crate::console::ConsoleInputQueue =
+            crate::forever(Box::new(crate::console::ConsoleInputQueue::new()));
+        let seat: &'static SeatRegistry = crate::forever(Box::new(SeatRegistry::new(queue)));
+        let h = KernelSyscallHandlers::new(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
+        )
+        .with_seat_registry(seat);
+        let limits =
+            CpuFreqLimits::new(600_000_000, 1_500_000_000, 100_000_000).expect("a real range");
+        let driver = ProcessId(crate::test_boot::claim_task());
+        crate::cpufreq::with_bound_mechanism(driver, limits, 0, |_handle| {
+            let (_, at_rest) = crate::cpufreq::boosted();
+            assert_eq!(h.acquire_given(&ctx, 42), Err(Errno::NotFound));
+            assert_eq!(crate::cpufreq::boosted(), (false, at_rest));
+            assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
+            let (_, until) = crate::cpufreq::boosted();
+            assert!(until > crate::cpufreq::SESSION_BOOST_NS, "until {until}");
+        });
     }
 
     /// A seat lease is the acquiring thread's process's: a sibling thread
@@ -33933,14 +34309,14 @@ mod tests {
             caps: &caps,
         };
 
-        assert_eq!(h.display_acquire(&worker_ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&worker_ctx, SEAT_PRIMARY), Ok(1));
         assert_eq!(
             h.keyboard_read(&leader_ctx, SEAT_PRIMARY, 0x1000, KeyInput::WIRE_LEN),
             Ok(0),
             "a sibling of the acquiring thread drains the seat"
         );
 
-        seat.release_owned_by(SeatOwner(process), sink);
+        seat.end_process(SeatOwner(process), sink);
         let other = crate::test_boot::claim_peer_task();
         let other_caps = make_caps_record(other, &[], sink);
         let other_ctx = CallerContext {
@@ -33948,7 +34324,7 @@ mod tests {
             caps: &other_caps,
         };
         assert_eq!(
-            h.display_acquire(&other_ctx, SEAT_PRIMARY),
+            h.acquire_given(&other_ctx, SEAT_PRIMARY),
             Ok(2),
             "the process teardown left the seat held"
         );
@@ -33995,16 +34371,16 @@ mod tests {
 
         // The window manager takes the seat (lease generation 1); a repeat
         // claim is a surfaced caller bug, not a silent success.
-        assert_eq!(h.display_acquire(&wm, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&wm, SEAT_PRIMARY), Ok(1));
         assert_eq!(
-            h.display_acquire(&wm, SEAT_PRIMARY),
+            h.acquire_given(&wm, SEAT_PRIMARY),
             Err(Errno::AlreadyExists)
         );
 
         // A second task can neither steal nor release the held seat, and
         // the owner keeps it.
         assert_eq!(
-            h.display_acquire(&intruder, SEAT_PRIMARY),
+            h.acquire_given(&intruder, SEAT_PRIMARY),
             Err(Errno::SeatBusy)
         );
         assert_eq!(
@@ -34033,7 +34409,7 @@ mod tests {
             h.display_release(&wm, SEAT_PRIMARY, ReleaseSurface::Text),
             Ok(0)
         );
-        assert_eq!(h.display_acquire(&intruder, SEAT_PRIMARY), Ok(2));
+        assert_eq!(h.acquire_given(&intruder, SEAT_PRIMARY), Ok(2));
     }
 
     /// `seat_switch` validates the seat id and the target console against
@@ -34137,7 +34513,7 @@ mod tests {
         assert_eq!(h.seat_revoke(&admin, 0), Err(Errno::SeatNotOwner));
 
         // The window manager holds the seat; the admin evicts it.
-        assert_eq!(h.display_acquire(&wm, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&wm, SEAT_PRIMARY), Ok(1));
         assert_eq!(h.seat_revoke(&admin, 0), Ok(0));
         assert_eq!(seat.owner(SEAT_PRIMARY), None);
 
@@ -34174,7 +34550,7 @@ mod tests {
 
         // The seat is acquirable again after the revoke, under a fresh
         // lease generation the stale pre-revoke handle can never match.
-        assert_eq!(h.display_acquire(&wm, SEAT_PRIMARY), Ok(2));
+        assert_eq!(h.acquire_given(&wm, SEAT_PRIMARY), Ok(2));
     }
 
     /// The `Seats` introspection domain reports every live seat — id,
@@ -34207,7 +34583,7 @@ mod tests {
         let seat: &'static SeatRegistry = crate::forever(Box::new(SeatRegistry::new(
             &crate::console::NULL_CONSOLE_INPUT,
         )));
-        seat.acquire(SEAT_PRIMARY, SeatOwner(7))
+        seat.acquire_given(SEAT_PRIMARY, SeatOwner(7))
             .expect("fresh seat is acquirable");
         // A discovery-created seat pages after the boot seat.
         let hotplug_seat = seat
@@ -34689,6 +35065,319 @@ mod tests {
         assert_eq!(child.supplementary_gids(), &[GroupId(99)]);
     }
 
+    /// The spawn that founds a login session for uid 2000 and gives it the seat
+    /// `seat`.
+    fn login_given(seat: u64) -> SpawnAttach {
+        SpawnAttach {
+            session: SpawnSession::New,
+            ..as_user_2000()
+        }
+        .with_seat(seat)
+    }
+
+    /// Run `test` against process `2`, holding `items` and with `attach` staged
+    /// as its spawn attach block, on a kernel whose identity table knows uid
+    /// 2000 and whose seats are the registry handed over.
+    fn on_a_login_service(
+        items: &[CapabilityId],
+        attach: &SpawnAttach,
+        test: impl FnOnce(
+            &KernelSyscallHandlers<'_, TestArch>,
+            &CallerContext<'_>,
+            &RwLock<CapTable>,
+            &'static SeatRegistry,
+            &TestSink,
+        ),
+    ) {
+        use tairix_kernel_sec::{GroupRecord, IdentityTableBuilder, UserRecord};
+        install_trace_filter();
+        let sink = make_sink();
+        let arch = Arc::new(TestArch::with_cpus(1));
+        let sched = make_sched(arch.clone());
+        let table = RwLock::new(CapTable::new());
+        let ipc = RwLock::new(PortRegistry::new());
+        let (space, physmap) = send_aspace_with_attach(SPAWN_PATH, core::slice::from_ref(attach));
+        let aspaces = RwLock::new(AddressSpaceRegistry::new());
+        let rng = unseeded_rng();
+        aspaces
+            .write()
+            .register(ProcessId(2), space, physmap)
+            .expect("caller registration");
+        let irq = IrqTable::new(31);
+        let ctl = UnsupportedController;
+        let frames = spawn_test_frames();
+        let caps = admitted_record(&table, 2, items, sink);
+        let ctx = CallerContext {
+            task_id: SecTaskId(2),
+            caps: &caps,
+        };
+        let mut builder = IdentityTableBuilder::new();
+        builder.push_group(GroupRecord { gid: GroupId(88) });
+        builder.push_user(UserRecord {
+            uid: UserId(2000),
+            primary_gid: GroupId(88),
+            supplementary_gids: Vec::new(),
+            capability_grants: CapabilitySet::empty(),
+        });
+        let id_table = builder.verify(sink).expect("valid identity table");
+        let identity: &'static LateIdentity = crate::forever(Box::new(LateIdentity::new()));
+        identity.install(id_table).expect("identity install");
+        let programs: &'static ProgramRegistry =
+            crate::forever(Box::new(ProgramRegistry::new(crate::forever(Box::new([
+                EmbeddedProgram {
+                    path: SPAWN_PATH,
+                    rxe: SPAWN_RXE,
+                    caps: &[],
+                    args: &[],
+                },
+            ])))));
+        let seats: &'static SeatRegistry = crate::forever(Box::new(SeatRegistry::new(
+            &crate::console::NULL_CONSOLE_INPUT,
+        )));
+        let wait_arch: &'static TestArch = crate::forever(Box::new(TestArch::with_cpus(1)));
+        let wait: &'static crate::procwait::KernelProcessWait<TestArch> =
+            crate::forever(Box::new(crate::procwait::KernelProcessWait::new(wait_arch)));
+        let h = spawn_handler(
+            &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng, &frames, programs,
+        )
+        .with_identity(identity)
+        .with_process_wait(wait)
+        .with_seat_registry(seats);
+        test(&h, &ctx, &table, seats, sink);
+    }
+
+    /// What a login service holds of these calls' authorities.
+    const LOGIN_CAPS: [CapabilityId; 3] = [
+        CapabilityId::PROC_SPAWN,
+        CapabilityId::SPAWN_AS_USER,
+        CapabilityId::SEAT_ADMIN,
+    ];
+
+    /// Every record of a seat given that `sink` holds: to whom, and the task.
+    fn seats_given(sink: &TestSink) -> Vec<(String, String)> {
+        let field = |fields: &[(String, String)], key: &str| {
+            fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .expect("the field is recorded")
+        };
+        sink.snapshot()
+            .iter()
+            .filter(|event| event.id == AuditEvent::SeatGiven.id())
+            .map(|event| (field(&event.fields, "to"), field(&event.fields, "task")))
+            .collect()
+    }
+
+    /// The seat is the new login session's by the time `spawn` returns: every
+    /// process of it may take the seat, and whoever had it before may not.
+    #[test]
+    fn a_login_spawn_gives_its_session_the_seat_before_spawn_returns() {
+        on_a_login_service(
+            &LOGIN_CAPS,
+            &login_given(SEAT_PRIMARY),
+            |h, ctx, table, seats, sink| {
+                let before = ProcId::from_raw([0x77; PROC_ID_LEN]);
+                seats
+                    .give(
+                        SEAT_PRIMARY,
+                        TEST_GIVER,
+                        Some(Grantee::Session(seat_instance(before))),
+                    )
+                    .expect("the boot seat");
+                let pid = spawn_staged(h, ctx).expect("the login spawn succeeds");
+                let anchor = table.read().instance_of(ProcessId(pid));
+                assert!(!anchor.is_kernel(), "the child's record is admitted");
+                assert!(session_may_take(seats, anchor));
+                assert!(!session_may_take(seats, before));
+                assert_eq!(
+                    seats_given(sink),
+                    [(String::from("session"), alloc::format!("{pid}"))]
+                );
+            },
+        );
+    }
+
+    /// A seat is given by a seat administrator alone, and only one there is:
+    /// either refusal comes before the child exists and moves no seat.
+    #[test]
+    fn a_login_spawn_that_may_not_give_its_seat_is_refused_before_the_child_exists() {
+        let standing = ProcId::from_raw([0x77; PROC_ID_LEN]);
+        for (items, seat, refusal, cause) in [
+            (
+                &LOGIN_CAPS[..2],
+                SEAT_PRIMARY,
+                Errno::PermissionDenied,
+                "seat_admin_required",
+            ),
+            (&LOGIN_CAPS[..], 42, Errno::NotFound, "seat_unknown"),
+        ] {
+            on_a_login_service(items, &login_given(seat), |h, ctx, table, seats, sink| {
+                seats
+                    .give(
+                        SEAT_PRIMARY,
+                        TEST_GIVER,
+                        Some(Grantee::Session(seat_instance(standing))),
+                    )
+                    .expect("the boot seat");
+                assert_eq!(spawn_staged(h, ctx), Err(refusal));
+                assert_eq!(table.read().len(), 1, "no child was admitted");
+                assert!(denied_for(sink, cause));
+                assert!(session_may_take(seats, standing));
+                assert!(seats_given(sink).is_empty());
+            });
+        }
+    }
+
+    /// `seat_give` gives the seat to the child it names and to nothing else —
+    /// not to what that child starts — then to nobody; a number that is no live
+    /// child of the caller's, or a seat there is not, moves nothing.
+    #[test]
+    fn a_seat_is_given_to_the_child_named_alone_and_taken_back_again() {
+        on_a_login_service(
+            &LOGIN_CAPS,
+            &SpawnAttach {
+                session: SpawnSession::New,
+                ..as_user_2000()
+            },
+            |h, ctx, table, seats, sink| {
+                let pid = spawn_staged(h, ctx).expect("the spawn succeeds");
+                assert!(seats_given(sink).is_empty(), "a plain spawn gives no seat");
+                let child = table
+                    .read()
+                    .caps_of_process(ProcessId(pid))
+                    .expect("admitted")
+                    .clone();
+                let child_ctx = CallerContext {
+                    task_id: SecTaskId(pid),
+                    caps: &child,
+                };
+                assert_eq!(
+                    h.display_acquire(&child_ctx, SEAT_PRIMARY),
+                    Err(Errno::PermissionDenied),
+                    "a seat starts given to nobody"
+                );
+
+                let signed = i64::try_from(pid).expect("a pid");
+                assert_eq!(h.seat_give(ctx, SEAT_PRIMARY, signed), Ok(0));
+                assert!(
+                    !session_may_take(seats, child.login_session()),
+                    "nothing the child starts may take it"
+                );
+                assert_eq!(
+                    peer_claimant(ProcessId(pid), &child.attest_origin()),
+                    seat_claimant(&child_ctx),
+                    "a server is told of the seat as the child would take it"
+                );
+                for stranger in [2, signed + 1, -1, i64::MIN] {
+                    assert_eq!(
+                        h.seat_give(ctx, SEAT_PRIMARY, stranger),
+                        Err(Errno::NotFound),
+                        "{stranger} is no child of the caller's"
+                    );
+                }
+                assert_eq!(h.seat_give(ctx, 42, signed), Err(Errno::NotFound));
+                assert_eq!(h.seat_give(ctx, 42, 0), Err(Errno::NotFound));
+                assert_eq!(
+                    h.display_acquire(&child_ctx, SEAT_PRIMARY),
+                    Ok(1),
+                    "no refusal moved the seat"
+                );
+
+                // The holder keeps what it holds until it lets go.
+                assert_eq!(h.seat_give(ctx, SEAT_PRIMARY, 0), Ok(0));
+                assert!(seats
+                    .live_lease(SEAT_PRIMARY, seat_owner(&child_ctx))
+                    .is_ok());
+                assert_eq!(
+                    h.display_release(&child_ctx, SEAT_PRIMARY, ReleaseSurface::Handover),
+                    Ok(0)
+                );
+                assert_eq!(
+                    h.display_acquire(&child_ctx, SEAT_PRIMARY),
+                    Err(Errno::PermissionDenied)
+                );
+                assert_eq!(
+                    seats_given(sink),
+                    [
+                        (String::from("process"), alloc::format!("{pid}")),
+                        (String::from("nobody"), String::from("null")),
+                    ]
+                );
+            },
+        );
+    }
+
+    /// A program the loader refuses never ran, and still leaves the seat it was
+    /// given while it loaded to nobody, by the time its parent hears of it.
+    #[test]
+    fn a_program_the_loader_refuses_leaves_the_seat_it_was_given_to_nobody() {
+        let caps: &'static RwLock<CapTable> =
+            crate::forever(Box::new(RwLock::new(CapTable::new())));
+        let services = leak_body_services(
+            crate::forever(Box::new(spawn_test_frames())),
+            make_sink(),
+            &crate::fs::NULL_FILESYSTEM,
+            None,
+            crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new()))),
+            caps,
+            crate::forever(Box::new(StubImageBuilder)),
+        );
+        let child = crate::test_boot::claim_task();
+        let record = admitted_record(caps, child, &[], make_sink());
+        let claimant = seat_claimant(&CallerContext {
+            task_id: SecTaskId(child),
+            caps: &record,
+        });
+        let seats = services.seats();
+        seats
+            .give(
+                SEAT_PRIMARY,
+                TEST_GIVER,
+                Some(Grantee::Process(claimant.instance)),
+            )
+            .expect("the boot seat");
+
+        retire_loading_child(services, ProcessId(child), Some(KILLED_STATUS));
+        assert_eq!(
+            seats.acquire(SEAT_PRIMARY, claimant),
+            Err(Errno::PermissionDenied)
+        );
+    }
+
+    /// A program that ends before it takes the seat it was given leaves it to
+    /// nobody.
+    #[test]
+    fn a_program_that_ends_before_it_takes_its_seat_leaves_it_to_nobody() {
+        on_a_login_service(
+            &LOGIN_CAPS,
+            &SpawnAttach {
+                session: SpawnSession::New,
+                ..as_user_2000()
+            },
+            |h, ctx, table, seats, _| {
+                let pid = spawn_staged(h, ctx).expect("the spawn succeeds");
+                let child = table
+                    .read()
+                    .caps_of_process(ProcessId(pid))
+                    .expect("admitted")
+                    .clone();
+                let claimant = seat_claimant(&CallerContext {
+                    task_id: SecTaskId(pid),
+                    caps: &child,
+                });
+                let signed = i64::try_from(pid).expect("a pid");
+                assert_eq!(h.seat_give(ctx, SEAT_PRIMARY, signed), Ok(0));
+
+                let _ = h.reclaim_process_resources(ProcessId(pid), DriverEnding::Clean);
+                assert_eq!(
+                    seats.acquire(SEAT_PRIMARY, claimant),
+                    Err(Errno::PermissionDenied)
+                );
+            },
+        );
+    }
+
     /// The kernel a spawn into a working directory runs in: `ProcessId(2)`
     /// spawning as uid 2000, whose account may be granted `CAP_FS_ACCESS`,
     /// with `/Users/ada` named as the child's directory.
@@ -35122,7 +35811,9 @@ mod tests {
 
         // The capability that defines each service (the grant only that
         // service's ceiling carries — pinned sibling-disjoint by the
-        // `lib/users` grants tests).
+        // `lib/users` grants tests), but for the one two of them hold: the
+        // login service gives seats and the seat manager administers them.
+        let shared = (tairix_users::LOGIN_UID.0, CapabilityId::SEAT_ADMIN);
         let defining: &[&[CapabilityId]] = &[
             &[CapabilityId::DRV_LOAD],
             &[CapabilityId::SYSINFO_INTROSPECT],
@@ -35144,7 +35835,7 @@ mod tests {
             let mut borrowed: alloc::vec::Vec<CapabilityId> = alloc::vec::Vec::new();
             for (other, caps) in defining.iter().enumerate() {
                 if other != index {
-                    borrowed.extend_from_slice(caps);
+                    borrowed.extend(caps.iter().filter(|&&cap| (*uid, cap) != shared));
                 }
             }
             assert_service_spawn_strips(*uid, ceiling, &borrowed);
@@ -43568,7 +44259,7 @@ mod tests {
     #[test]
     fn the_display_owner_runs_in_the_strongest_band_while_it_holds_the_seat() {
         with_display_owner(|h, ctx, sched, (owner, second, pid)| {
-            assert_eq!(h.display_acquire(ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(ctx, SEAT_PRIMARY), Ok(1));
             for thread in [owner, second] {
                 assert_eq!(sched.priority(thread), Ok(Priority::High));
             }
@@ -43592,7 +44283,7 @@ mod tests {
     #[test]
     fn a_revoked_display_owner_drops_back_to_its_own_level() {
         with_display_owner(|h, ctx, sched, (owner, second, _)| {
-            assert_eq!(h.display_acquire(ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(ctx, SEAT_PRIMARY), Ok(1));
             assert_eq!(h.seat_revoke(ctx, SEAT_PRIMARY), Ok(0));
             for thread in [owner, second] {
                 assert_eq!(sched.priority(thread), Ok(Priority::Normal));
@@ -43606,7 +44297,7 @@ mod tests {
     #[test]
     fn a_display_released_with_the_heap_exhausted_still_drops_its_owner_back() {
         with_display_owner(|h, ctx, sched, (owner, second, _)| {
-            assert_eq!(h.display_acquire(ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(ctx, SEAT_PRIMARY), Ok(1));
             h.seat_registry
                 .release(SEAT_PRIMARY, seat_owner(ctx), ReleaseSurface::Text)
                 .expect("the owner releases its lease");
@@ -43655,7 +44346,7 @@ mod tests {
     #[test]
     fn a_display_owner_still_needs_the_capability_to_raise_its_own_level() {
         with_display_owner(|h, ctx, sched, (owner, _, pid)| {
-            assert_eq!(h.display_acquire(ctx, SEAT_PRIMARY), Ok(1));
+            assert_eq!(h.acquire_given(ctx, SEAT_PRIMARY), Ok(1));
             assert_eq!(
                 h.sched_set_priority(ctx, pid, SchedPriority::High),
                 Err(Errno::PermissionDenied)
@@ -49070,7 +49761,7 @@ mod tests {
             &[("seat", "1"), ("node", "100")],
         );
         // The new seat is live, ownable, and independent of the boot seat.
-        assert_eq!(h.display_acquire(&wm, 1), Ok(1));
+        assert_eq!(h.acquire_given(&wm, 1), Ok(1));
         assert_eq!(seat.owner(SEAT_PRIMARY), None);
 
         // Removing the node destroys the seat with no reboot: the audit
@@ -49078,7 +49769,7 @@ mod tests {
         // including the still-held lease.
         assert_eq!(h.hw_remove_node(&ctx, 100, 0), Ok(0));
         assert_audited(sink, AuditEvent::SeatDestroyed, &[("seat", "1")]);
-        assert_eq!(h.display_acquire(&wm, 1), Err(Errno::NotFound));
+        assert_eq!(h.acquire_given(&wm, 1), Err(Errno::NotFound));
         assert_eq!(
             h.display_release(&wm, 1, ReleaseSurface::Text),
             Err(Errno::NotFound)
@@ -53141,7 +53832,7 @@ mod tests {
         }
 
         // Holding the boot seat's live lease authorises the bind of each.
-        assert!(h.display_acquire(&ctx, SEAT_PRIMARY).is_ok());
+        assert!(h.acquire_given(&ctx, SEAT_PRIMARY).is_ok());
         for id in seat_scoped {
             assert_eq!(h.call_create(&ctx, id, 0x1000, 0x2000, 64, 64, 4), Ok(0));
             assert!(crate::callreg::contains(EndpointId(id)));
@@ -56846,11 +57537,43 @@ mod tests {
         );
     }
 
+    /// A caller is weighed for the seat by the login session it lies within,
+    /// which every process but the session's first knows by another's name, and by
+    /// none a seat could be given where no login encloses it.
+    #[test]
+    fn a_posting_process_claims_a_seat_by_the_login_session_it_lies_within() {
+        let (own, founder) = (
+            ProcId::from_raw([3; PROC_ID_LEN]),
+            ProcId::from_raw([4; PROC_ID_LEN]),
+        );
+        let origin = Origin::new(
+            tairix_abi::TrustDomain::User,
+            1000,
+            1000,
+            42,
+            own,
+            tairix_abi::CapabilitySummary::EMPTY,
+            0,
+        );
+        let claimant = |session| Claimant {
+            owner: SeatOwner(42),
+            instance: seat_instance(own),
+            session: seat_instance(session),
+        };
+        let within = origin.with_login_session(founder);
+        assert_eq!(peer_claimant(ProcessId(42), &within), claimant(founder));
+        assert_eq!(
+            peer_claimant(ProcessId(42), &origin),
+            claimant(ROOT_SESSION)
+        );
+    }
+
     /// `call_peer_seat` answers only while the ticket is in service, only
-    /// for the endpoint's owning server, and reports the *live* lease of
-    /// the peer: `SeatNotOwner` before an acquire, the minted generation
-    /// while held, and the distinct `SeatRevoked` after an eviction
-    /// (`plans/DISPLAY.md` D7a).
+    /// for the endpoint's owning server, and reports the seat as it is for the
+    /// peer: `SeatNotOwner` while it is neither the peer's nor given to it,
+    /// zero once it is given, to the peer or to its login session, the minted
+    /// generation while held, and the distinct `SeatRevoked` after an eviction
+    /// (`plans/DISPLAY.md` D7a, D14).
     #[test]
     fn call_peer_seat_reports_the_live_lease_of_the_in_service_peer() {
         let _registry = crate::callreg::registry_guard();
@@ -56916,12 +57639,10 @@ mod tests {
             &sched, &table, &arch, sink, &irq, &ctl, &ipc, &aspaces, &rng,
         )
         .with_seat_registry(seat);
+        let asked = || h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY);
 
         // Not yet in service: the peer is not readable (fail closed).
-        assert_eq!(
-            h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY),
-            Err(Errno::NotFound)
-        );
+        assert_eq!(asked(), Err(Errno::NotFound));
         // Move the call into service.
         let RecvCall::Received(call) = ep.recv_call(usize::MAX) else {
             panic!("posted call is receivable");
@@ -56940,19 +57661,23 @@ mod tests {
             Err(Errno::PermissionDenied)
         );
 
-        // The peer holds no lease: the typed SeatNotOwner refusal.
-        assert_eq!(
-            h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY),
-            Err(Errno::SeatNotOwner)
-        );
+        // The seat is neither the peer's nor given to it: the typed
+        // SeatNotOwner refusal, whoever else it is given to.
+        assert_eq!(asked(), Err(Errno::SeatNotOwner));
+        let give = |grantee| {
+            seat.give(SEAT_PRIMARY, TEST_GIVER, Some(grantee))
+                .expect("a live seat");
+        };
+        give(Grantee::Process(seat_instance(server_caps.proc_id())));
+        assert_eq!(asked(), Err(Errno::SeatNotOwner));
+        // Given to the peer, which has yet to take it: no lease's generation.
+        give(Grantee::Process(seat_instance(client_caps.proc_id())));
+        assert_eq!(asked(), Ok(0));
         // The peer acquires the seat: the answer is the live generation.
         let lease = seat
-            .acquire(SEAT_PRIMARY, SeatOwner(client))
+            .acquire_given(SEAT_PRIMARY, SeatOwner(client))
             .expect("seat acquired");
-        assert_eq!(
-            h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY),
-            Ok(lease.generation)
-        );
+        assert_eq!(asked(), Ok(lease.generation));
         // An unknown seat fails closed regardless of the lease.
         assert_eq!(
             h.call_peer_seat(&ctx, id, ticket.0, 999),
@@ -56963,17 +57688,11 @@ mod tests {
         // learns it lost the seat.
         let evicted = seat.revoke(SEAT_PRIMARY).expect("lease revoked");
         assert_eq!(evicted, SeatOwner(client));
-        assert_eq!(
-            h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY),
-            Err(Errno::SeatRevoked)
-        );
+        assert_eq!(asked(), Err(Errno::SeatRevoked));
         // Once the poster has ended and its number been issued to a successor,
         // the seat's record under that number is not the poster's.
         admit_successor(&table, client, sink);
-        assert_eq!(
-            h.call_peer_seat(&ctx, id, ticket.0, SEAT_PRIMARY),
-            Err(Errno::NotFound)
-        );
+        assert_eq!(asked(), Err(Errno::NotFound));
         crate::callreg::unregister(EndpointId(id));
     }
 
@@ -58651,7 +59370,7 @@ mod tests {
             Err(Errno::NotFound)
         );
         // The live owner may observe its seat.
-        seat.acquire(SEAT_PRIMARY, SeatOwner(owner))
+        seat.acquire_given(SEAT_PRIMARY, SeatOwner(owner))
             .expect("seat acquired");
         assert_eq!(h.waitset_ctl(&ctx, ws, add, kind, SEAT_PRIMARY, 0xA), Ok(0));
         // A different task cannot observe someone else's seat, even knowing
@@ -59767,6 +60486,28 @@ mod tests {
         crate::callreg::unregister(EndpointId(endpoint));
     }
 
+    /// The login service puts nobody on a screen before the last holder has left
+    /// it, which it learns from the lease: binding the reserved session
+    /// rendezvous is what lets it follow one.
+    #[test]
+    fn the_login_service_follows_the_lease_once_it_serves_sessions() {
+        let _calls = crate::callreg::registry_guard();
+        let world =
+            LeaseTopicWorld::serving(ServiceIs::Account(tairix_abi::system_account::LOGIN_UID));
+        let h = world.handlers();
+        let (service, bystander) = (world.ctx(LEASE_SERVICE), world.ctx(LEASE_BYSTANDER));
+        let lease = tairix_abi::NoticeTopic::DisplayLease;
+        assert!(!crate::notice::may_observe(lease, service.process().0));
+        let endpoint = tairix_abi::session_ipc::SESSION_ENDPOINT;
+        assert_eq!(
+            h.call_create(&service, endpoint, 0x1000, 0x2000, 64, 64, 4),
+            Ok(0)
+        );
+        assert!(crate::notice::may_observe(lease, service.process().0));
+        assert!(!crate::notice::may_observe(lease, bystander.process().0));
+        crate::callreg::unregister(EndpointId(endpoint));
+    }
+
     /// Only the display service, by its reserved rendezvous, may state that
     /// the display's output moved; anybody may read that it did.
     #[test]
@@ -59908,7 +60649,7 @@ mod tests {
             Err(Errno::TimedOut)
         );
 
-        assert!(h.display_acquire(&session, SEAT_PRIMARY).is_ok());
+        assert!(h.acquire_given(&session, SEAT_PRIMARY).is_ok());
         assert_eq!(h.waitset_wait(&service, set, 0, 0x2000), Ok(0));
         let token = read_reply_page(
             world
@@ -60168,7 +60909,7 @@ mod tests {
             Err(Errno::PermissionDenied)
         );
 
-        assert_eq!(h.display_acquire(&ctx, SEAT_PRIMARY), Ok(1));
+        assert_eq!(h.acquire_given(&ctx, SEAT_PRIMARY), Ok(1));
         // A wrong-length payload is refused before the caller's memory is
         // touched, so a short or over-long publish cannot store a partial
         // record.
@@ -72115,7 +72856,7 @@ mod tests {
         let caller = VolumeCaller::new(&[], None, sink);
         let (caps, seats) = caller.admitted_beside_a_seat(sink);
         seats
-            .acquire(SEAT_PRIMARY, SeatOwner(caller.owner))
+            .acquire_given(SEAT_PRIMARY, SeatOwner(caller.owner))
             .expect("the seat is free");
         let h = caller
             .handlers(&sched, &arch, sink, recorder)
@@ -72181,7 +72922,7 @@ mod tests {
             "no one holds the seat"
         );
         seats
-            .acquire(SEAT_PRIMARY, SeatOwner(caller.owner))
+            .acquire_given(SEAT_PRIMARY, SeatOwner(caller.owner))
             .expect("the seat is free");
         assert_eq!(h.volume_replay(&ctx, 0x1000, VOLUME_REPLAY_LEN), Ok(0));
         assert_eq!(

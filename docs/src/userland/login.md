@@ -115,21 +115,67 @@ well-formed reply proves something is serving the reserved rendezvous,
 while an unbound endpoint fails the call itself. The probe learns nothing
 about the seat and gains no authority.
 
+## Who has the screen
+
+Holding `CAP_DISPLAY` is not enough to take the screen: the kernel admits only the
+party the seat is given to ([Who may take the
+screen](../desktop/seat.md#who-may-take-the-screen-stage-d14)), and login is the
+service that gives it, holding `CAP_SEAT_ADMIN` for that.
+
+- A **login screen** or a **desktop** is given it alone, as it is started, and
+  takes it when called. Both are started with a pipe for their standard input and
+  wait there for the one byte that is the call. A desktop first makes itself ready:
+  whoever the seat is given to may ask what its display runs, so it is laid out for
+  that screen before it has it. One let go uncalled leaves, and the seat is
+  nobody's again, as it is where a session to be brought back could not be woken.
+  Nothing a desktop starts may take the screen, then or later.
+- A **text login** is given it whole, with the spawn that starts its shell, so a
+  program run from the shell — or elevated from it, which joins the same session —
+  may draw on the screen.
+- A desktop that **steps aside** has it taken away at once, and gets it back only
+  with its next call. So a session left in the background, and everything in it, can
+  put nothing before the next person at the machine.
+
+Nobody is called to a screen the last holder has not left. A desktop that stepped
+aside plays its fade first, so login waits on the seat's lease (the `DisplayLease`
+notice) until it lets go; the login screen loads meanwhile. One still there after
+`SESSION_LEAVE_GRACE` (3 s) has the seat revoked from it (`SEAT_TAKEN_BACK`), so a
+session that will not leave keeps nobody else from logging in. The text prompt
+waits the same way, the seat left to nobody first: it is on the text console, which
+has the screen only once the desktop has left it, and nobody else is on their way to
+it. So has the reason a desktop could not be started, until the next login screen is
+up.
+
 ## The graphical round
 
 1. **Start one login screen** — `/System/Services/greeter.app/Run`, spawned
-   as the `greeter` service account (uid 16) on login's own console.
+   as the `greeter` service account (uid 16) on login's own console — and call it
+   to the screen once nobody else holds that.
 2. **Serve `session-v1`** while it runs, on the same wait-set that
    supervises it. Anything already queued on the endpoint is answered and
    discarded before the screen starts, so a round never inherits a call
    posted while it was not listening — the endpoint holds one call, so an
    uncollected request from an unauthorised poster would otherwise block
    the next legitimate one.
-3. **The screen exits `0`** once a secret was verified, which also frees
+3. **Start the accepted account's desktop at once**, while the screen fades, and
+   give it the seat. A desktop has a second's work before its first frame — its own
+   program to load, the stores to read, itself to lay out — and needs to hold no
+   screen for any of it. It is started with `SESSION_WHEN_CALLED` and a pipe for
+   its standard input, does that work, and waits on the pipe. An account with a
+   live session to resume is given none.
+4. **The screen exits `0`** once it is black, which also frees
    the seat. The authority learns *which* account was accepted from its own
    authenticator, never from anything the login screen said.
-4. **Bring that account's session to the foreground** and supervise it
-   until it ends or steps aside; then open a fresh round.
+5. **Bring that account's session to the foreground**: one byte down the pipe
+   calls the waiting desktop to the screen, or a session to resume is given the
+   seat and woken, and the authority supervises it until it ends or steps aside;
+   then it opens a fresh round.
+
+The pipe closed with no byte lets the desktop go, and it leaves having shown
+nothing: the login screen named another account since, or the authority died. So
+one desktop at most waits, and only the account named last is ever shown. A
+desktop that could not be started early — no pipe, a refused start — is started
+once the screen is free, and its refusal is stated there.
 
 A login screen that exits without an accepted verdict — it failed to start,
 was dismissed, or died — is audited (`GREETER_FAILED`) and restarted. After
@@ -163,7 +209,7 @@ never accept it. "Which accounts exist" and "which are already logged in"
 are one question about one set of records, so they are one request with a
 flag per record rather than two answers that could disagree.
 
-`Authenticate` deliberately starts nothing: it answers a verdict, and the
+`Authenticate` itself starts nothing: it answers a verdict, and the
 authority acts on its own loop, so a compromised login screen can never
 choose which program runs as the authenticated user.
 
@@ -270,17 +316,19 @@ authority posts to and the id the session bound cannot drift apart. The
 table is also what supplies the login screen's live badge.
 
 **Switching away.** The presenting desktop session sends `Background`. Only
-on `Accepted` does it tear down presentation and release the seat —
+on `Accepted` does it fade, tear down presentation and release the seat —
 releasing first would black the screen with nobody drawing. It keeps
-running and parks on its wake mailbox; the authority keeps its entry and
-puts the login screen back up. Before each round the authority reaps any
+running and parks on its wake mailbox; the authority keeps its entry, gives the
+seat to nobody, and puts the login screen back up once the screen is free.
+Before each round the authority reaps any
 background session that has exited meanwhile and forgets its entry
 (`SESSION_ENDED`), so a session that dies while switched away neither
 lingers as a zombie nor reads as live.
 
 **Switching back.** When the login screen accepts an account that already
-has a live session, the authority does **not** start a second one: it wakes
-that session through its mailbox and promotes it (`SESSION_RESUMED`). A
+has a live session, the authority does **not** start a second one: it gives that
+session the seat, wakes it through its mailbox and promotes it
+(`SESSION_RESUMED`). A
 wake that cannot be delivered means the session may already be gone, so it
 is reaped non-blockingly to find out — a reaped session leaves the table
 and a fresh desktop starts, while one still running keeps its entry and the

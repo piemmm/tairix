@@ -328,7 +328,7 @@ that ink (`IconTile::with_label_ink`): a selected icon, or a folder lit for a
 drop, keeps the theme's ink on its plate. The halo is clipped to the icon's
 cell, so repainting a cell still covers everything it drew. Each name's halo is
 blurred once and kept until the name shown, the scale or the theme changes, so
-repainting the layer — every frame of a wallpaper crossfade — lays the halos
+repainting the layer lays the halos
 down again rather than blurring each anew.
 
 **A folder no watch can follow.** The column follows its folder through a

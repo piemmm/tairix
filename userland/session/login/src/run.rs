@@ -53,6 +53,10 @@
 //!   accepted, then starts — or resumes — that account's desktop. A session
 //!   that asks to step aside keeps its processes and its place in the
 //!   session table while the login screen comes back up.
+//! * [`tairix_login::Seat`] through `seat_give` and `seat_revoke`: this service
+//!   alone says who may take the screen, giving it to each login screen, desktop
+//!   and text login as it starts, and calls nobody to a screen the last holder
+//!   has not left.
 //!
 //! Each completed session (or exhausted attempt budget) loops back to a
 //! fresh `login:` prompt — login supervises this console's sessions. A dead
@@ -87,12 +91,12 @@ mod program {
         elevate_endpoint, ElevateArgv, WiredLaunch, ELEVATE_MAX_OUTPUT, ELEVATE_MAX_REPLY,
         ELEVATE_MAX_REQUEST,
     };
-    use tairix_abi::notice::NoticeTopic;
+    use tairix_abi::notice::{Notice, NoticeTopic};
     use tairix_abi::seat::SEAT_PRIMARY;
     use tairix_abi::secret::Secret;
     use tairix_abi::session_ipc::{
         SessionWake, SESSION_ENDPOINT, SESSION_END_GRACE, SESSION_MAX_REPLY, SESSION_MAX_REQUEST,
-        SESSION_WAKE_LEN,
+        SESSION_WAKE_LEN, SESSION_WHEN_CALLED,
     };
     use tairix_abi::sysinfo::{KernelMemoryStats, LoadAverage, SysinfoQueryId, SystemIdentity};
     use tairix_abi::time::Duration64;
@@ -111,13 +115,13 @@ mod program {
         audit_launch_ended_abnormally, audit_wired_ended, configured_session_kind, drain_bounded,
         effective_session_kind, elevated_attach, end_live_sessions, end_session, events,
         forget_ended_sessions, handle_elevate_request, handle_session_request, home_refusal,
-        session_attach, session_environment, session_program, supervise, AttemptBudget,
-        AuthenticatedUser, Authenticator, Authority, Caller, Captured, ConfigStore, ConsoleMode,
-        Credentials, CursesView, DbAccounts, DbLoad, ElevateDirectory, GuessMeter, HashOffer,
-        InputWait, InputWake, LiveSessions, Login, LoginConfig, LoginError, LoginStatus, LoginView,
-        ProgramRequests, SessionDirectory, SessionEnd, SessionKind, SessionLauncher,
-        SessionOutcome, SessionWaker, StatusSource, Wired, ZoneStoreGrant,
-        SESSION_FALLBACK_DIRECTORY,
+        presenter_attach, seat, session_environment, session_program, supervise,
+        text_session_attach, Ahead, AttemptBudget, AuthenticatedUser, Authenticator, Authority,
+        Call, Caller, Captured, ConfigStore, ConsoleMode, Credentials, CursesView, DbAccounts,
+        DbLoad, ElevateDirectory, GuessMeter, HashOffer, InputWait, InputWake, LiveSessions, Login,
+        LoginConfig, LoginError, LoginStatus, LoginView, ProgramRequests, Seat, SessionDirectory,
+        SessionEnd, SessionKind, SessionLauncher, SessionOutcome, SessionWaker, StatusSource,
+        Wired, ZoneStoreGrant, SESSION_FALLBACK_DIRECTORY,
     };
     use tairix_procinfo::{call, IpcTransport};
     use tairix_rt::io::write_stderr_line;
@@ -958,8 +962,60 @@ mod program {
         Some(alloc::format!("TZ={}", zone.as_str()))
     }
 
-    /// Start `user`'s session program for `kind` as that user, returning its
-    /// PID.
+    /// The boot seat, given on and taken back through the kernel, with a
+    /// wait-set of its own over its lease.
+    struct RtSeat {
+        /// `None` when the lease could not be watched.
+        lease: Option<u64>,
+    }
+
+    impl RtSeat {
+        /// Watch the seat's lease, which only the process serving the session
+        /// rendezvous may.
+        fn watch() -> Self {
+            let lease = Errno::syscall_result(tairix_rt::waitset_create())
+                .ok()
+                .filter(|&set| {
+                    tairix_rt::waitset_ctl(
+                        set,
+                        WaitSetOp::Add,
+                        WaitSourceKind::SystemNotice,
+                        u64::from(NoticeTopic::DisplayLease.as_u32()),
+                        0,
+                    ) == 0
+                });
+            Self { lease }
+        }
+    }
+
+    impl Seat for RtSeat {
+        fn give(&self, pid: Option<i64>) -> Result<(), Errno> {
+            Errno::syscall_result(tairix_rt::seat_give(SEAT_PRIMARY, pid.unwrap_or(0))).map(drop)
+        }
+
+        fn held(&self) -> Result<bool, Errno> {
+            match tairix_rt::notice(NoticeTopic::DisplayLease)? {
+                Notice::DisplayLease(lease) => Ok(lease.live_generation().is_some()),
+                _ => Err(Errno::OutOfRange),
+            }
+        }
+
+        fn wait(&self, bound_ns: u64) -> Result<(), Errno> {
+            let set = self.lease.ok_or(Errno::NotFound)?;
+            tairix_rt::waitset_wait(set, bound_ns).map(drop)
+        }
+
+        fn take_back(&self) -> Result<(), Errno> {
+            Errno::syscall_result(tairix_rt::seat_revoke(SEAT_PRIMARY)).map(drop)
+        }
+
+        fn now_ns(&self) -> u64 {
+            tairix_rt::clock_get()
+        }
+    }
+
+    /// Start `user`'s session program for `kind` as that user under `attach`,
+    /// returning its PID.
     ///
     /// The one spawn both the text round and the graphical round use, so the
     /// environment they hand a session and the credential it starts under
@@ -972,24 +1028,29 @@ mod program {
     /// and grants no authority. Privilege switches user only at process creation, never
     /// by a running process mutating its own identity, and the kernel
     /// resolves the full credential from the authoritative identity table —
-    /// login chooses *which* user but never fabricates the identity. The
-    /// child stays on login's own console.
+    /// login chooses *which* user but never fabricates the identity. A shell
+    /// stays on login's own console; a desktop waits to be called to the screen.
     fn spawn_session(
         user: &AuthenticatedUser,
         kind: SessionKind,
+        attach: &SpawnAttach,
         broker: &Broker<'_>,
     ) -> Result<i64, Errno> {
         let program = session_program(user, kind).as_bytes();
-        let attach = session_attach(user.uid.0);
+        let when_called = [program, SESSION_WHEN_CALLED.as_bytes()];
+        let args = match kind {
+            SessionKind::Graphical => &when_called[..],
+            SessionKind::Text => &[],
+        };
         // The home is entered as the account, which may search it where login
         // may not. A session refused it starts at the root instead; the
         // refusal is stated only once that start succeeds, since only then is
         // the home known to be what was refused.
-        let refused = match start_session(program, &attach, user, &user.home) {
+        let refused = match start_session((program, args), attach, user, &user.home) {
             Err(errno) if home_refusal(errno) => errno,
             started => return started,
         };
-        let pid = start_session(program, &attach, user, SESSION_FALLBACK_DIRECTORY)?;
+        let pid = start_session((program, args), attach, user, SESSION_FALLBACK_DIRECTORY)?;
         let reason = alloc::format!("{refused}");
         write_stderr_line(format_args!(
             "login: cannot enter {}: {reason}; the session starts in {SESSION_FALLBACK_DIRECTORY}",
@@ -1021,7 +1082,7 @@ mod program {
     }
 
     fn start_session(
-        program: &[u8],
+        (program, args): (&[u8], &[&[u8]]),
         attach: &SpawnAttach,
         user: &AuthenticatedUser,
         directory: &str,
@@ -1030,11 +1091,93 @@ mod program {
         // parsed the database, so the heap is live well before this launch.
         let env_owned = session_environment(user, directory);
         let env: Vec<&[u8]> = env_owned.iter().map(String::as_bytes).collect();
-        let ret = tairix_rt::spawn_attached_in(program, attach, directory.as_bytes(), &[], &env);
+        let ret = tairix_rt::spawn_attached_in(program, attach, directory.as_bytes(), args, &env);
         if ret < 0 {
             return Err(Errno::from_syscall(ret));
         }
         Ok(ret)
+    }
+
+    /// The write end of the pipe a login screen or a desktop waits on to be
+    /// called to the screen, closed as it is dropped.
+    struct CallPipe(u32);
+
+    impl Drop for CallPipe {
+        fn drop(&mut self) {
+            let _ = tairix_rt::fs_close(self.0);
+        }
+    }
+
+    /// A login screen or a desktop started and not yet called to the screen. One
+    /// let go of uncalled leaves, and the seat it was given is nobody's again.
+    struct Gate<'a> {
+        pid: i64,
+        pipe: CallPipe,
+        called: bool,
+        seat: &'a RtSeat,
+        sink: LogSink,
+    }
+
+    impl<'a> Gate<'a> {
+        /// Start the program `spawn` starts on the standard input it is handed,
+        /// to wait there for its call, and give it `seat`: whoever is given it
+        /// may ask what its screen runs, and prepares for that while its last
+        /// holder leaves it.
+        fn start(
+            seat: &'a RtSeat,
+            sink: LogSink,
+            spawn: impl FnOnce(u32) -> Result<i64, Errno>,
+        ) -> Result<Self, Errno> {
+            let (read_end, write_end) = tairix_rt::pipe_create().map_err(Errno::from_syscall)?;
+            let pipe = CallPipe(write_end);
+            let started = spawn(read_end);
+            // The program holds the end it reads.
+            let _ = tairix_rt::fs_close(read_end);
+            let pid = started?;
+            seat::give(seat, Some(pid), &sink);
+            Ok(Self {
+                pid,
+                pipe,
+                called: false,
+                seat,
+                sink,
+            })
+        }
+
+        /// Start `user`'s desktop.
+        fn desktop(
+            user: &AuthenticatedUser,
+            seat: &'a RtSeat,
+            broker: &Broker<'_>,
+        ) -> Result<Self, Errno> {
+            Self::start(seat, broker.sink, |call| {
+                let attach = presenter_attach(user.uid.0, call);
+                spawn_session(user, SessionKind::Graphical, &attach, broker)
+            })
+        }
+
+        /// Call it to the screen, answering its PID.
+        fn called(self) -> i64 {
+            let pid = self.pid;
+            self.call();
+            pid
+        }
+    }
+
+    impl Call for Gate<'_> {
+        fn call(mut self) {
+            self.called = true;
+            // A program that is gone reads nothing, and its end says why.
+            let _ = tairix_rt::fs_write(self.pipe.0, 0, &[1]);
+        }
+    }
+
+    impl Drop for Gate<'_> {
+        fn drop(&mut self) {
+            if !self.called {
+                seat::give(self.seat, None, &self.sink);
+            }
+        }
     }
 
     /// Runs one re-authenticated elevated command: spawn it as the target
@@ -1258,6 +1401,7 @@ mod program {
         server: Option<&'a ConsoleServer>,
         broker: &'a Broker<'a>,
         directory: &'a dyn ElevateDirectory,
+        seat: &'a RtSeat,
     }
 
     /// What every endpoint login serves decides through: the authenticator,
@@ -1303,7 +1447,12 @@ mod program {
             // user**: the desktop session's seat lease, input drains, and
             // frame region are that user's authority (its manifest ∩ the
             // account ceiling), never login's.
-            let pid = spawn_session(user, kind, self.broker)?;
+            let pid = match kind {
+                SessionKind::Text => {
+                    spawn_session(user, kind, &text_session_attach(user.uid.0), self.broker)?
+                }
+                SessionKind::Graphical => Gate::desktop(user, self.seat, self.broker)?.called(),
+            };
             if let Some(server) = self.server {
                 server.cue(SoundEvent::Login);
             }
@@ -1367,6 +1516,11 @@ mod program {
         fn take(&self) -> Option<AuthenticatedUser> {
             self.user.borrow_mut().take()
         }
+
+        /// The account accepted so far this round.
+        fn named(&self) -> Option<AuthenticatedUser> {
+            self.user.borrow().clone()
+        }
     }
 
     impl Authenticator for Accepted<'_> {
@@ -1394,15 +1548,17 @@ mod program {
         server: &'a ConsoleServer,
         session_endpoint: u64,
         broker: &'a Broker<'a>,
+        seat: &'a RtSeat,
     }
 
-    impl GraphicalRound<'_> {
+    impl<'a> GraphicalRound<'a> {
         /// Run the round: restart a login screen that reaches no verdict,
         /// and degrade to the text login once the budget is spent.
         fn run(&self, db: Option<&UsersDb>, live: &mut LiveSessions) -> GraphicalOutcome {
             for _ in 0..GREETER_ATTEMPTS {
                 forget_ended_sessions(live, session_gone, &self.broker.sink);
                 let accepted = Accepted::new(self.broker.authenticator);
+                let mut ahead = Ahead::default();
                 // The chooser's account list reads the session table for its
                 // live flags and a served request may write it, so this borrow
                 // ends before the table is used below.
@@ -1410,7 +1566,7 @@ mod program {
                     let mut accounts = DbAccounts::new(db, &mut *live);
                     self.server
                         .drain_session(&mut accounts, &accepted, self.broker);
-                    self.serve_greeter(&mut accounts, &accepted)
+                    self.serve_greeter(&mut accounts, &accepted, &mut ahead)
                 };
                 let Some(user) = accepted.take() else {
                     match served {
@@ -1424,7 +1580,7 @@ mod program {
                     }
                     continue;
                 };
-                self.present(&user, live, db);
+                self.present(&user, &mut ahead, live, db);
                 return GraphicalOutcome::Completed;
             }
             // A broken login screen must never leave the machine
@@ -1442,11 +1598,16 @@ mod program {
             GraphicalOutcome::Degraded
         }
 
-        /// Start one login screen and serve `session-v1` until it exits.
+        /// Start one login screen, call it to the screen once nobody else holds
+        /// that, and serve `session-v1` until it exits, starting `ahead` the
+        /// desktop of the account it is told is accepted.
+        ///
+        /// It loads while a desktop that stepped aside still fades.
         fn serve_greeter(
             &self,
             directory: &mut DbAccounts<'_>,
             accepted: &Accepted<'_>,
+            ahead: &mut Ahead<Gate<'a>>,
         ) -> Result<(), Errno> {
             // The login screen runs as its own service account: it draws and
             // types, and holds no authority to read the user database or
@@ -1454,16 +1615,17 @@ mod program {
             // reaches its clock as data, the way `TZ` reaches any program.
             let zone = machine_zone_variable();
             let env: Vec<&[u8]> = zone.iter().map(String::as_bytes).collect();
-            let ret = tairix_rt::spawn_attached(
-                GREETER_RUN_PATH.as_bytes(),
-                &session_attach(GREETER_UID.0),
-                &[],
-                &env,
-            );
-            if ret < 0 {
-                return Err(Errno::from_syscall(ret));
-            }
-            let pid = ret;
+            let screen = Gate::start(self.seat, self.broker.sink, |call| {
+                let attach = presenter_attach(GREETER_UID.0, call);
+                let ret =
+                    tairix_rt::spawn_attached(GREETER_RUN_PATH.as_bytes(), &attach, &[], &env);
+                if ret < 0 {
+                    return Err(Errno::from_syscall(ret));
+                }
+                Ok(ret)
+            })?;
+            seat::clear(self.seat, &self.broker.sink);
+            let pid = screen.called();
             let _ = self.server.supervise_child(pid, |token| {
                 match token {
                     TOKEN_SESSION => {
@@ -1476,6 +1638,19 @@ mod program {
                             accepted,
                             self.broker,
                         );
+                        if let Some(user) = accepted.named() {
+                            let let_go = ahead.accepted(
+                                &user.username,
+                                directory.is_live(&user.username),
+                                || {
+                                    let desktop = Gate::desktop(&user, self.seat, self.broker);
+                                    desktop.ok().map(|desktop| (desktop.pid, desktop))
+                                },
+                            );
+                            if let Some(pid) = let_go {
+                                self.server.track_launched(Launched { pid, wired: false });
+                            }
+                        }
                     }
                     TOKEN_ELEVATE => {
                         if let Some(endpoint) = self.server.elevate {
@@ -1492,79 +1667,21 @@ mod program {
         /// Bring `user`'s desktop session to the foreground and supervise it
         /// until it ends or steps aside.
         ///
-        /// An account that already has a live session is **resumed** through
-        /// its wake mailbox; a second desktop is never started for one
-        /// account. A wake that cannot be delivered means the session may be
-        /// gone, so it is reaped non-blockingly to find out: a reaped
-        /// session leaves the table and a fresh desktop starts, while one
-        /// that is still running keeps its entry and the round returns to the
-        /// login screen rather than duplicating it.
-        ///
         /// The two ways supervision ends are kept apart. A session that
         /// **exited** loses its table entry and is audited as ended. One that
         /// **stepped aside** keeps both its processes and its entry, so the
-        /// next round offers it as live and can resume it; the broker already
-        /// audited that decision, so nothing is recorded twice.
-        fn present(&self, user: &AuthenticatedUser, live: &mut LiveSessions, db: Option<&UsersDb>) {
-            let mut resumed = None;
-            if let Some((task, mailbox)) = live
-                .get(&user.username)
-                .map(|session| (session.pid(), session.wake_endpoint()))
-            {
-                let Ok(pid) = i64::try_from(task) else {
-                    self.audit(
-                        Level::Warn,
-                        events::SESSION_LAUNCH_FAILED,
-                        "live desktop session cannot be supervised",
-                        &user.username,
-                    );
-                    return;
-                };
-                if RtWaker.wake(mailbox, SessionWake::Foreground) {
-                    let _ = live.set_foreground(&user.username);
-                    self.audit(
-                        Level::Info,
-                        events::SESSION_RESUMED,
-                        "desktop session resumed",
-                        &user.username,
-                    );
-                    resumed = Some(pid);
-                } else if reap_if_exited(pid).is_some() {
-                    // It was already gone, so its slot frees for a fresh one.
-                    let _ = live.remove(&user.username);
-                } else {
-                    self.audit(
-                        Level::Warn,
-                        events::SESSION_LAUNCH_FAILED,
-                        "live desktop session could not be resumed",
-                        &user.username,
-                    );
-                    return;
-                }
-            }
-            let pid = if let Some(pid) = resumed {
-                pid
-            } else {
-                let Ok(pid) = spawn_session(user, SessionKind::Graphical, self.broker) else {
-                    self.audit(
-                        Level::Warn,
-                        events::SESSION_LAUNCH_FAILED,
-                        "desktop session could not be started",
-                        &user.username,
-                    );
-                    return;
-                };
-                // The resume branch above owns the case where an entry
-                // already exists, so this insert cannot collide.
-                let _ = live.insert(&user.username, user.uid.0, pid.unsigned_abs());
-                self.audit(
-                    Level::Info,
-                    events::SESSION_STARTED,
-                    "desktop session started",
-                    &user.username,
-                );
-                self.server.cue(SoundEvent::Login);
-                pid
+        /// next round offers it as live and can resume it, but no claim on the
+        /// screen it leaves; the broker already audited that decision, so
+        /// nothing is recorded twice.
+        fn present(
+            &self,
+            user: &AuthenticatedUser,
+            ahead: &mut Ahead<Gate<'_>>,
+            live: &mut LiveSessions,
+            db: Option<&UsersDb>,
+        ) {
+            let Some(pid) = self.bring_up(user, ahead, live) else {
+                return;
             };
             let watched = {
                 let mut accounts = DbAccounts::new(db, &mut *live);
@@ -1589,17 +1706,99 @@ mod program {
                 })
             };
             let code = match watched {
-                Ok(Watched::Released) => return,
+                Ok(Watched::Released) => {
+                    seat::give(self.seat, None, &self.broker.sink);
+                    return;
+                }
                 Ok(Watched::Exited(code)) => Some(code),
                 Err(_) => None,
             };
             match end_session(live, &user.username, code, &self.broker.sink) {
                 SessionEnd::LoggedOut => self.server.cue(SoundEvent::Logout),
-                SessionEnd::NeverRan(reason) => write_stderr_line(format_args!(
-                    "login: the desktop session of {} could not be started: {reason}",
-                    user.username
-                )),
+                SessionEnd::NeverRan(reason) => {
+                    // Read on the text console until the next login screen has it.
+                    seat::give(self.seat, None, &self.broker.sink);
+                    write_stderr_line(format_args!(
+                        "login: the desktop session of {} could not be started: {reason}",
+                        user.username
+                    ));
+                }
             }
+        }
+
+        /// Call `user`'s desktop to the screen the login screen has just left:
+        /// the one the account left running, else the one started `ahead`, else
+        /// a new one. `None` where there is none to show.
+        ///
+        /// An account that already has a live session is **resumed** through
+        /// its wake mailbox; a second desktop is never started for one
+        /// account. A wake that cannot be delivered means the session may be
+        /// gone, so it is reaped non-blockingly to find out: a reaped
+        /// session leaves the table and a fresh desktop starts, while one
+        /// that is still running keeps its entry and the round returns to the
+        /// login screen rather than duplicating it.
+        fn bring_up(
+            &self,
+            user: &AuthenticatedUser,
+            ahead: &mut Ahead<Gate<'_>>,
+            live: &mut LiveSessions,
+        ) -> Option<i64> {
+            if let Some((task, mailbox)) = live
+                .get(&user.username)
+                .map(|session| (session.pid(), session.wake_endpoint()))
+            {
+                let Ok(pid) = i64::try_from(task) else {
+                    self.launch_failed("live desktop session cannot be supervised", user);
+                    return None;
+                };
+                seat::give(self.seat, Some(pid), &self.broker.sink);
+                if RtWaker.wake(mailbox, SessionWake::Foreground) {
+                    let _ = live.set_foreground(&user.username);
+                    self.audit(
+                        Level::Info,
+                        events::SESSION_RESUMED,
+                        "desktop session resumed",
+                        &user.username,
+                    );
+                    return Some(pid);
+                }
+                // It was not told, so it is not on its way.
+                seat::give(self.seat, None, &self.broker.sink);
+                if reap_if_exited(pid).is_none() {
+                    self.launch_failed("live desktop session could not be resumed", user);
+                    return None;
+                }
+                // It was already gone, so its slot frees for a fresh one.
+                let _ = live.remove(&user.username);
+            }
+            let started = match ahead.call(&user.username) {
+                Some(pid) => Ok(pid),
+                None => Gate::desktop(user, self.seat, self.broker).map(Gate::called),
+            };
+            let Ok(pid) = started else {
+                self.launch_failed("desktop session could not be started", user);
+                return None;
+            };
+            // An account with an entry was resumed above, so this insert cannot
+            // collide.
+            let _ = live.insert(&user.username, user.uid.0, pid.unsigned_abs());
+            self.audit(
+                Level::Info,
+                events::SESSION_STARTED,
+                "desktop session started",
+                &user.username,
+            );
+            self.server.cue(SoundEvent::Login);
+            Some(pid)
+        }
+
+        fn launch_failed(&self, message: &str, user: &AuthenticatedUser) {
+            self.audit(
+                Level::Warn,
+                events::SESSION_LAUNCH_FAILED,
+                message,
+                &user.username,
+            );
         }
 
         /// Say why the login screen could not be started, on the console and
@@ -1855,7 +2054,7 @@ mod program {
     /// round; nothing here can leave the console without a way in.
     fn login_round(
         view: &dyn LoginView,
-        server: Option<&ConsoleServer>,
+        (server, seat): (Option<&ConsoleServer>, &RtSeat),
         broker: &Broker<'_>,
         db: Option<&UsersDb>,
         live: &mut LiveSessions,
@@ -1880,6 +2079,7 @@ mod program {
                 server,
                 session_endpoint: endpoint,
                 broker,
+                seat,
             };
             if matches!(round.run(db, live), GraphicalOutcome::Completed) {
                 return true;
@@ -1889,11 +2089,14 @@ mod program {
         // is reaped and forgotten here, as the graphical round does before
         // each login screen.
         forget_ended_sessions(live, session_gone, &sink);
+        // The prompt is on the text console.
+        seat::leave_to_text(seat, &sink);
         let accounts = DbAccounts::new(db, live);
         let launcher = RtLauncher {
             server,
             broker,
             directory: &accounts,
+            seat,
         };
         let meter = RtMeter(broker.meter);
         let login = Login::new(LoginConfig {
@@ -2013,6 +2216,7 @@ mod program {
                 "session endpoint unavailable; rounds use the text login",
             );
         }
+        let seat = RtSeat::watch();
         // The machine's live desktop sessions and the guess meter outlive a
         // round: switching between two logged-in accounts, and a cooldown
         // earned in one round, must survive into the next.
@@ -2049,7 +2253,7 @@ mod program {
                     meter: &meter,
                     sink,
                 };
-                login_round(&view, server.as_ref(), &broker, db, &mut live)
+                login_round(&view, (server.as_ref(), &seat), &broker, db, &mut live)
             },
         );
         // The console is dead and this process is about to go, and every
@@ -2106,7 +2310,6 @@ mod program {
         }
     }
 
-    /// Audit a rendezvous this process could not bind.
     /// Offers each verified password's NT hash to the kernel through
     /// `ntlm_capture`, which keeps it only for an account whose SMB sign-in
     /// waits for one.
@@ -2150,6 +2353,7 @@ mod program {
         }
     }
 
+    /// Audit a rendezvous this process could not bind.
     fn unavailable(sink: LogSink, id: EventId, message: &str) {
         log(
             &sink,

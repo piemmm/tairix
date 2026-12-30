@@ -1088,7 +1088,9 @@ pub trait Display {
 
     /// The lease the display's buffers were presented under has ended, and
     /// `surface` says what the seat shows until a presenter's next frame:
-    /// its text console, or nothing while another presenter takes over.
+    /// its text console, or nothing while another presenter takes over. Told
+    /// again, with nothing presented since, when the text console takes back a
+    /// screen left to a presenter that did not come.
     ///
     /// A display shows the console's surface, or nothing, never a buffer the
     /// outgoing presenter left: one principal's screen is never shown to the

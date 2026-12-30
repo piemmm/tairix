@@ -37,8 +37,8 @@ with a hotspot and an optional outline, so the same definition is
 - `placed` — `PlacedCursor`: a `CursorImage` put somewhere. It stores the
   image's top-left corner as the pointer minus the hotspot, reports its
   `bounds()` for damage — and `bounds_at` another pointer position, for a copy
-  of it drawn where the pointer has been — and samples per row (`local_row` /
-  `sample_row`), or lends its `image` whole, for a screen blending it over
+  of it drawn where the pointer has been — and hands out the run of its pixels on
+  a screen row (`row_within`), or its `image` whole, for a screen blending it over
   whatever is behind it. Every screen that shows a pointer places it through this, so "the
   hotspot lands on the pointer" has one definition (`AGENTS.md` §2.2).
 - `theme` — `CursorTheme`: one `VectorCursor` per `tairix_theme::CursorKind`,

@@ -9,9 +9,11 @@ and the client can never drift apart.
 
 - **Server** (`DisplayServer`): the engine a display driver's `Run`
   binary hosts. It decodes each fixed-width `DisplayRequest`, gates each
-  request that acts for a seat — `Query` included — on the caller's **live
+  request that acts for a seat on the caller's **live
   seat lease** through the injected `PeerFacts` seam (the kernel's
-  `call_peer_seat`, an oracle-free fact about the in-flight caller), and
+  `call_peer_seat`, an oracle-free fact about the in-flight caller) —
+  `Query` it answers a caller the seat is given to as well, which may take the
+  seat and ask, so that a program waiting for its screen can prepare for it — and
   gates the seatless `QueryStats` device read on that same seam's
   capability question (`CAP_SYSINFO_HW`, since a monitor holds no lease).
   At `Configure` it

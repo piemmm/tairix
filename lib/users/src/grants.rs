@@ -534,8 +534,9 @@ pub const GREETER_CEILING: &[CapabilityId] = &[
 ];
 
 /// The `login` service account's grant ceiling: run the prompt on the
-/// console, read the user database, and drop the authenticated session
-/// into the target account — the instructive shape: it holds
+/// console, read the user database, drop the authenticated session
+/// into the target account, and give the screen to whichever session it
+/// starts or resumes — the instructive shape: it holds
 /// `CAP_SPAWN_AS_USER` while itself being an unprivileged no-login
 /// service account (authority from ceiling∩manifest, never identity).
 pub const LOGIN_CEILING: &[CapabilityId] = &[
@@ -548,6 +549,7 @@ pub const LOGIN_CEILING: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
     CapabilityId::SYSINFO_KERNEL,
     CapabilityId::FS_ACCESS,
+    CapabilityId::SEAT_ADMIN,
 ];
 
 /// The administrator account ceiling: [`SESSION_BASELINE`] ∪
@@ -664,7 +666,7 @@ mod tests {
         assert_eq!(SYSINFOD_CEILING.len(), 4);
         assert_eq!(NETSTACK_CEILING.len(), 4);
         assert_eq!(SEATMGR_CEILING.len(), 3);
-        assert_eq!(LOGIN_CEILING.len(), 9);
+        assert_eq!(LOGIN_CEILING.len(), 10);
         assert_eq!(GREETER_CEILING.len(), 5);
         assert_eq!(DISCOVERYD_CEILING.len(), 5);
         assert_eq!(SOUNDD_CEILING.len(), 5);
@@ -787,10 +789,14 @@ mod tests {
         for other in [&devmgr, &sysinfod, &seatmgr, &login] {
             assert!(!other.contains(CapabilityId::NET_RAW));
         }
+        // The session authority says who may take the screen, so it administers
+        // seats too; what it starts there never does.
         assert!(seatmgr.contains(CapabilityId::SEAT_ADMIN));
-        for other in [&devmgr, &sysinfod, &netstack, &login] {
+        assert!(login.contains(CapabilityId::SEAT_ADMIN));
+        for other in [&devmgr, &sysinfod, &netstack, &greeter] {
             assert!(!other.contains(CapabilityId::SEAT_ADMIN));
         }
+        assert!(!administrator_ceiling().contains(CapabilityId::SEAT_ADMIN));
         assert!(login.contains(CapabilityId::SPAWN_AS_USER));
         assert!(login.contains(CapabilityId::USERS_READ));
         for other in [&devmgr, &sysinfod, &netstack, &seatmgr, &greeter] {

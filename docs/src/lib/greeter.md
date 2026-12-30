@@ -134,13 +134,10 @@ is shown and the screen they leave are the same black at the same weight.
 
 **It changes no painted pixel.** The veil is a flat black field over
 everything, so `reveal()` reports how much of the painted surface reaches the
-screen and the embedder applies it where that surface is blitted into the
-frame — `Outcome::paints()` is `false` for a veil step and nothing else. A fade
-frame is then one blit of a surface that is already painted, instead of
-repainting the backdrop, the chrome, both bodies and every glyph and its shadow
-to change one number. The rounding error is dithered across the pixels the
-field covers exactly as the wash that painted it in did, so what a fade
-presents has not changed by a byte.
+screen, and a step of it is no `Outcome` to repaint for: the embedder shows
+what is already painted at the new strength. A display that dims a frame itself
+then moves no pixel at all for a fade, and the login screen shows it one that
+way ([How a frame reaches the display](../userland/greeter.md#how-a-frame-reaches-the-display)).
 
 `begin_entry_fade(now_ns, theme)` starts it opaque and opens it off over
 `SessionFade`, before the first frame is presented. A greeter is spawned onto a
@@ -155,14 +152,7 @@ paints.
 Only the leaving half is modal. Input is ignored once it starts: the decision
 is made, and a keystroke must not re-open the prompt. A screen that is still
 *arriving* answers everything, because somebody may pick an account and start
-typing while it comes up — so `session_fade_begun()` is direction-aware, and
-both things that must stop when the screen is leaving read that one definition.
-The second of them is the pointer: an embedder that draws one over this surface
-stops, because the veil is applied to what is *under* the cursor — as the wash
-painted into the surface was — so a cursor sampled over it would stay bright
-all the way down to black. A pointer is an affordance for a screen that is
-still answering, and a leaving one is not, so it leaves with the screen rather
-than being dimmed by a second copy of the veil's arithmetic.
+typing while it comes up.
 
 A secret accepted while the screen is still arriving leaves from the strength
 the veil had reached, rather than restarting at nothing and flashing the screen

@@ -37,47 +37,26 @@ pub trait BundleStore {
     /// Returns the store's [`Errno`] if the manifest cannot be read.
     fn read_appinfo(&self, bundle: &str) -> Result<Vec<u8>, Errno>;
 
-    /// Hash every bundle file the signature covers **and** return the
-    /// entry-point `Run` image read during that same walk.
+    /// Every file of the bundle the signature covers — all but the top-level
+    /// `AppInfo`, whose own hash it would have to hold — in any order.
     ///
-    /// The `Run` binary is one of the files the content hash covers, so a
-    /// store must already read it to compute the digest. Returning it here
-    /// means the load path reads `Run` from disk exactly **once** — the
-    /// content-hash pass and the entry-point read are the same pass — rather
-    /// than reading the whole file a second time. The loader compares the
-    /// returned [`BundleContents::content_hash`] against the hash embedded in
-    /// the signed manifest before it trusts [`BundleContents::run_image`],
-    /// so the bytes are authenticated by the same signed hash.
+    /// The one read a load makes of them. The loader hashes what it is handed
+    /// against the signed manifest and runs the entry point out of the same
+    /// bytes, so nothing is read twice and nothing runs that was not hashed.
     ///
     /// # Errors
     ///
-    /// Returns the store's [`Errno`] if the contents cannot be read or
-    /// hashed, or if the bundle carries no `Run` file.
-    fn contents(&self, bundle: &str) -> Result<BundleContents, Errno>;
+    /// Returns the store's [`Errno`] if any of them cannot be read.
+    fn files(&self, bundle: &str) -> Result<Vec<BundleFile>, Errno>;
 }
 
-/// A bundle's verified contents: the content hash over every file the
-/// signature covers, paired with the entry-point `Run` image read out of
-/// that same hashing walk.
-///
-/// Produced by [`BundleStore::contents`]. Pairing the two is what lets the
-/// loader read `Run` from disk once instead of twice (once to hash, once to
-/// execute).
+/// One file of a bundle, as its store read it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BundleContents {
-    /// The cryptographic digest over the canonical framing of every bundle
-    /// file the signature covers (every file except the top-level
-    /// `AppInfo`). Compared against the signed manifest's embedded hash.
-    pub content_hash: [u8; 32],
-    /// The raw bytes of the entry-point `Run` binary (an `rxe` load image),
-    /// as read during the content-hash walk. Authenticated by
-    /// `content_hash` once that hash matches the signed manifest.
-    pub run_image: Vec<u8>,
-    /// Bytes the walk actually read off the store, across every covered
-    /// file. Reported on the load record, so the measured load span has a
-    /// denominator and a slow store is a throughput figure a maintainer can
-    /// act on rather than a bare duration.
-    pub read_bytes: usize,
+pub struct BundleFile {
+    /// Its path from the bundle's root, `/`-separated.
+    pub path: String,
+    /// All it holds.
+    pub bytes: Vec<u8>,
 }
 
 /// A monotonic clock the loader reads only to *measure* how long its two

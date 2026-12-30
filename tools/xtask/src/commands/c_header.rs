@@ -4393,6 +4393,14 @@ fn emit_wait_contract(out: &mut String) {
     out.push('\n');
 }
 
+/// Every spawn attach-block flag by its C name.
+const SPAWN_FLAGS: [(&str, u64); 4] = [
+    ("SANDBOX", tairix_abi::SPAWN_FLAG_SANDBOX),
+    ("FOREGROUND", tairix_abi::SPAWN_FLAG_FOREGROUND),
+    ("DRAWING", tairix_abi::SPAWN_FLAG_DRAWING),
+    ("SEAT", tairix_abi::SPAWN_FLAG_SEAT),
+];
+
 /// Emit the `spawn()` attach-block contract items into `tairix_syscall.h`:
 /// the version/length constants, the per-descriptor wire kinds, the session
 /// selector kinds, and the typed `tairix_spawn_attach_t` block the syscall's
@@ -4427,19 +4435,17 @@ fn emit_spawn_attach_contract(out: &mut String) {
          * reaps it, never a wait for any child. FOREGROUND hands the child the\n\
          * terminal behind the spawner's stdin before it can run, as\n\
          * tairix_sys_console_foreground would after the spawn; it needs the\n\
-         * same authority, and is refused beside SANDBOX. Any reserved flag bit\n\
-         * is refused. */\n",
+         * same authority, and is refused beside SANDBOX. DRAWING marks a\n\
+         * SANDBOX handed a share as the drawing sandbox, which runs a\n\
+         * screensaver and nothing else. SEAT gives the login session the child\n\
+         * founds the seat named in seat, so every process of it and nobody else\n\
+         * may take it with tairix_sys_display_acquire; it needs\n\
+         * TAIRIX_CAP_SEAT_ADMIN, a named target_uid and a NEW session. Any\n\
+         * reserved flag bit is refused. */\n",
     );
-    let _ = writeln!(
-        out,
-        "#define TAIRIX_SPAWN_FLAG_SANDBOX {}u",
-        tairix_abi::SPAWN_FLAG_SANDBOX
-    );
-    let _ = writeln!(
-        out,
-        "#define TAIRIX_SPAWN_FLAG_FOREGROUND {}u",
-        tairix_abi::SPAWN_FLAG_FOREGROUND
-    );
+    for (name, value) in SPAWN_FLAGS {
+        let _ = writeln!(out, "#define TAIRIX_SPAWN_FLAG_{name} {value}u");
+    }
     let _ = writeln!(
         out,
         "#define TAIRIX_FD_WIRE_INHERIT {}u",
@@ -4489,10 +4495,15 @@ fn emit_spawn_attach_contract(out: &mut String) {
          * bounds. */\n",
     );
     out.push_str(
-        "/* Spawn share: a SANDBOX spawn naming a non-zero share is a drawing\n\
-         * sandbox, handed the shared region of that id the caller holds a live\n\
-         * grant for, which the child maps once with tairix_sys_share_map. A share\n\
-         * on any other spawn is refused. */\n",
+        "/* Spawn share: a SANDBOX spawn naming a non-zero share is handed the\n\
+         * shared region of that id the caller holds a live grant for, which the\n\
+         * child maps once with tairix_sys_share_map: the region it writes its\n\
+         * output into, or a DRAWING one's frame. A share on any other spawn is\n\
+         * refused. */\n",
+    );
+    out.push_str(
+        "/* Given seat: the seat the SEAT flag gives; zero, the boot seat's own id,\n\
+         * without the flag. */\n",
     );
     out.push_str(
         "/* Working directory: a tairix_path_at_t naming the directory the child\n\
@@ -4523,7 +4534,7 @@ fn emit_spawn_attach_contract(out: &mut String) {
         tairix_abi::LimitKind::COUNT
     );
     out.push_str(
-        "    uint64_t share;\n    tairix_path_at_t working_directory;\n} tairix_spawn_attach_t;\n\n",
+        "    uint64_t share;\n    uint64_t seat;\n    tairix_path_at_t working_directory;\n} tairix_spawn_attach_t;\n\n",
     );
 }
 
@@ -7356,19 +7367,18 @@ mod tests {
             )),
             "spawn attach length: {h}"
         );
-        assert!(
-            h.contains(&format!(
-                "#define TAIRIX_SPAWN_FLAG_SANDBOX {}u",
-                tairix_abi::SPAWN_FLAG_SANDBOX
-            )),
-            "spawn sandbox flag: {h}"
-        );
-        assert!(
-            h.contains(&format!(
-                "#define TAIRIX_SPAWN_FLAG_FOREGROUND {}u",
-                tairix_abi::SPAWN_FLAG_FOREGROUND
-            )),
-            "spawn foreground flag: {h}"
+        for (name, value) in super::SPAWN_FLAGS {
+            assert!(
+                h.contains(&format!("#define TAIRIX_SPAWN_FLAG_{name} {value}u")),
+                "spawn flag {name}: {h}"
+            );
+        }
+        assert_eq!(
+            super::SPAWN_FLAGS
+                .iter()
+                .fold(0, |all, (_, value)| all | value),
+            tairix_abi::SPAWN_FLAGS_ALL,
+            "every flag there is has a C name"
         );
         assert!(
             h.contains("    uint64_t flags;"),
@@ -7408,17 +7418,30 @@ mod tests {
                     "    uint32_t limits_reserved;\n",
                     "    tairix_resource_limit_t limits[{}];\n",
                     "    uint64_t share;\n",
+                    "    uint64_t seat;\n",
                     "    tairix_path_at_t working_directory;\n",
                     "}} tairix_spawn_attach_t;",
                 ),
                 tairix_abi::LimitKind::COUNT
             )),
-            "spawn attach session selector, lowered limits and spawn share: {h}"
+            "spawn attach session selector, lowered limits, spawn share and seat: {h}"
         );
         assert!(h.contains("#include \"tairix_rlimit.h\""), "{h}");
         // The struct is the block: its members sum to the encoded length.
         assert_eq!(
-            4 + 4 + 8 + 8 + 4 * 8 + 4 + 4 + 16 + 4 + 4 + tairix_abi::LimitKind::COUNT * 16 + 8 + 16,
+            4 + 4
+                + 8
+                + 8
+                + 4 * 8
+                + 4
+                + 4
+                + 16
+                + 4
+                + 4
+                + tairix_abi::LimitKind::COUNT * 16
+                + 8
+                + 8
+                + 16,
             tairix_abi::SPAWN_ATTACH_LEN
         );
     }

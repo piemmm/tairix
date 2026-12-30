@@ -663,6 +663,20 @@ pub const fn session_wake_endpoint(pid: u64) -> u64 {
     WAKE_ENDPOINT_TAG | (pid & crate::PID_MAX)
 }
 
+/// The argument the authority starts a desktop with: read whatever needs no
+/// screen, then wait on standard input to be called to it.
+///
+/// One byte is the call, made once the seat is the desktop's to take and nobody
+/// else holds it. An end with none says the desktop is not wanted — the login screen
+/// named another account since, or the authority is gone — and it leaves without
+/// having shown anything. The login screen is called the same way, and is started no
+/// other.
+pub const SESSION_WHEN_CALLED: &str = "--when-called";
+
+/// How long a session told it may step aside has to leave the screen — its fade to
+/// black, with room to spare — before the authority takes the screen from it.
+pub const SESSION_LEAVE_GRACE: Duration64 = Duration64::from_secs(3);
+
 /// How long a desktop session that is ending — by its own log out or by
 /// [`SessionWake::End`] — gives its applications to close their windows
 /// before it leaves without them, when the kernel ends whatever still runs.

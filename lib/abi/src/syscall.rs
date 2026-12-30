@@ -421,10 +421,12 @@ impl SyscallNumber {
     /// [`crate::input::KeyInput`] records the owner drains with
     /// [`SyscallNumber::KEYBOARD_READ`] — the same keyboard stream now
     /// following the new surface owner automatically (the desktop analogue
-    /// of "input follows the foreground tty"). A seat held by another
-    /// task refuses the claim with [`crate::Errno::SeatBusy`] (ownership
-    /// is never displaced), and a repeat acquire by the holder is refused
-    /// with [`crate::Errno::AlreadyExists`]. Gated by
+    /// of "input follows the foreground tty"). A seat the caller is not
+    /// given ([`SyscallNumber::SEAT_GIVE`]) refuses the claim with
+    /// [`crate::Errno::PermissionDenied`], one held by another task with
+    /// [`crate::Errno::SeatBusy`] (ownership is never displaced), and a
+    /// repeat acquire by the holder is refused with
+    /// [`crate::Errno::AlreadyExists`]. Gated by
     /// [`crate::CapabilityId::DISPLAY`]: owning the seat is privileged,
     /// never ambient (`plans/DISPLAY.md`).
     pub const DISPLAY_ACQUIRE: Self = Self(23);
@@ -1728,9 +1730,10 @@ impl SyscallNumber {
     /// server learns seat facts only about a task it is actively
     /// servicing — seat ownership is never enumerable (that listing stays
     /// behind `CAP_SYSINFO_HW`). Returns the live lease's generation
-    /// (`>= 1`) when the peer holds the seat; fails closed with
-    /// [`crate::Errno::SeatNotOwner`] (another task holds it or it is
-    /// unowned), [`crate::Errno::SeatRevoked`] (the peer's lease was
+    /// (`>= 1`) when the peer holds the seat, and `0` when it holds none and
+    /// the seat is given to it ([`Self::SEAT_GIVE`]), so is its to take; fails
+    /// closed with [`crate::Errno::SeatNotOwner`] (neither),
+    /// [`crate::Errno::SeatRevoked`] (the peer's lease was
     /// revoked and is unacknowledged), or [`crate::Errno::NotFound`] (no
     /// such seat, endpoint, or in-flight ticket). No capability beyond the
     /// endpoint's own receive gate: the authority is serving the in-flight
@@ -3732,6 +3735,26 @@ impl SyscallNumber {
     /// no such region. Needs **no capability**: it answers for the caller's own
     /// carves alone.
     pub const SHM_LIVES: Self = Self(192);
+    /// Give a seat to one process alone, in place of whomever it was given to,
+    /// or to nobody (`plans/DISPLAY.md` D14). Only the party a seat is given to
+    /// may take it ([`Self::DISPLAY_ACQUIRE`]), and every seat starts given to
+    /// nobody.
+    ///
+    /// Arguments: `seat_id: u64` and `pid: i64`, a live child of the caller's,
+    /// or `0` for nobody. Returns `0` or a negative [`Errno`]:
+    /// [`Errno::NotFound`] for an unknown seat or a `pid` that is no live child
+    /// of the caller's. The seat is given to the child's own instance, so
+    /// nothing the child starts may take it, and neither may a later process
+    /// that comes to have its number. A lease already held stands until it
+    /// ends: [`Self::SEAT_REVOKE`] ends one that will not.
+    ///
+    /// A whole login session is given its seat by the spawn that founds it
+    /// ([`crate::SPAWN_FLAG_SEAT`]), before anything in it can run.
+    ///
+    /// Gated on `CAP_SEAT_ADMIN` at dispatch and audited per call: whoever a
+    /// screen goes to next can put a login prompt before the next person at the
+    /// machine.
+    pub const SEAT_GIVE: Self = Self(193);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -4071,6 +4094,7 @@ mod tests {
         assert_eq!(SyscallNumber::DMA_REGION_UNMAP.as_u16(), 190);
         assert_eq!(SyscallNumber::SHM_SYNC.as_u16(), 191);
         assert_eq!(SyscallNumber::SHM_LIVES.as_u16(), 192);
+        assert_eq!(SyscallNumber::SEAT_GIVE.as_u16(), 193);
     }
 
     #[test]

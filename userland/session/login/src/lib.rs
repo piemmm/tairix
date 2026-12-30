@@ -65,6 +65,10 @@
 //!   [`SessionDirectory`] the chooser is drawn from and the presenting
 //!   session steps aside through, and one reasonless refusal for every
 //!   failure.
+//! * [`ahead`](mod@ahead) — [`Ahead`], the desktop a graphical round starts
+//!   while the login screen still fades, and calls once the screen is free.
+//! * [`seat`](mod@seat) — [`Seat`], whom the screen is given to and how it is
+//!   cleared of whoever had it before.
 //! * [`budget`](mod@budget) — [`AttemptBudget`], the per-account,
 //!   monotonic-clock-driven guess meter a refusal's cooldown is reported
 //!   from.
@@ -91,6 +95,7 @@
 
 extern crate alloc;
 
+pub mod ahead;
 pub mod auth;
 pub mod broker;
 pub mod budget;
@@ -99,11 +104,13 @@ pub mod elevate;
 pub mod error;
 pub mod events;
 pub mod login;
+pub mod seat;
 pub mod session;
 pub mod supervise;
 pub mod table;
 pub mod view;
 
+pub use ahead::{Ahead, Call};
 pub use auth::{DenyAll, HashOffer, LiveAuthenticator, UsersAuthenticator};
 pub use broker::{
     handle_session_request, DbAccounts, SessionDirectory, SessionReply, ZoneStoreGrant,
@@ -116,11 +123,12 @@ pub use elevate::{
 };
 pub use error::LoginError;
 pub use login::{Login, LoginConfig};
+pub use seat::Seat;
 pub use session::{
-    configured_session_kind, effective_session_kind, elevated_attach, home_refusal, session_attach,
-    session_environment, session_program, AuthenticatedUser, Authenticator, ConfigStore,
-    Credentials, Gid, LoginView, SessionKind, SessionLauncher, SessionOutcome, Uid,
-    SESSION_FALLBACK_DIRECTORY,
+    configured_session_kind, effective_session_kind, elevated_attach, home_refusal,
+    presenter_attach, session_environment, session_program, text_session_attach, AuthenticatedUser,
+    Authenticator, ConfigStore, Credentials, Gid, LoginView, SessionKind, SessionLauncher,
+    SessionOutcome, Uid, SESSION_FALLBACK_DIRECTORY,
 };
 pub use supervise::{supervise, DbLoad};
 pub use table::{

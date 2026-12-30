@@ -80,10 +80,13 @@ mod capture;
 #[path = "lent.rs"]
 mod lent;
 
+#[path = "desktop.rs"]
+mod desktop;
 #[path = "direct.rs"]
 mod direct;
 
 pub use capture::{CaptureError, CaptureTap};
+use desktop::{DesktopLayer, DesktopRow};
 use layers::{Change, Depth};
 
 /// The furniture a composite pass built for itself because the cache would
@@ -275,12 +278,9 @@ pub struct Compositor {
     rebanded: Vec<(WindowId, tairix_controls::WindowSizeState, Rect)>,
     background: Color,
     order: ChannelOrder,
-    /// The desktop's own layer: the session's wallpaper-and-icons surface,
-    /// anchored at the screen origin and composited over the root fill but
-    /// *under* every window. It is deliberately not a [`Window`]: it has no
-    /// id, so it can never be raised, focused, moved, or restacked, and
-    /// nothing in the ordinary z-order can end up beneath it by accident.
-    desktop: Option<Surface>,
+    /// The desktop's own layer, over the root fill and beneath every window (see
+    /// `desktop`).
+    desktop: Option<DesktopLayer>,
     windows: Vec<Window>,
     /// The cursor and the aids drawn with it, composed after every window
     /// (see [`crate::pointer`]).
@@ -668,6 +668,7 @@ impl Compositor {
         };
         if screen != self.screen {
             self.capture = None;
+            self.end_dissolve();
         }
         self.mode = mode;
         self.screen = screen;
@@ -733,6 +734,7 @@ impl Compositor {
         self.screen = (width, height);
         self.scaled = scaled;
         self.capture = None;
+        self.end_dissolve();
         self.back = back;
         self.frost_plane = frost_plane;
         self.blur_scratch = blur_scratch;
@@ -1670,130 +1672,6 @@ impl Compositor {
     #[must_use]
     pub fn window_scale(&self, id: WindowId) -> Option<Scale> {
         self.window(id).map(|_| self.scale)
-    }
-
-    /// Install `surface` as the desktop layer, replacing any previous one,
-    /// and mark both footprints dirty.
-    ///
-    /// The desktop layer is anchored at the screen origin and composited over
-    /// the opaque root fill but beneath every window, so nothing in the
-    /// ordinary z-order can cover it by accident: it carries no
-    /// [`WindowId`], which is precisely why it cannot be raised, focused,
-    /// moved, or restacked. A surface smaller than the screen simply leaves
-    /// the root fill showing where it does not reach, and one larger is
-    /// clipped — the layer is never a reason to fail a frame.
-    pub fn set_desktop(&mut self, surface: Surface) {
-        if let Some(previous) = self.desktop_bounds() {
-            self.mark(previous);
-        }
-        self.desktop = Some(surface);
-        if let Some(current) = self.desktop_bounds() {
-            self.mark(current);
-        }
-    }
-
-    /// Repaint the parts of the desktop layer covered by `area` through
-    /// `paint`, keeping the screen-sized buffer it is already drawn into, and
-    /// mark exactly those parts dirty.
-    ///
-    /// The desktop is repainted whenever its owner's model changes — an icon
-    /// takes the hover, a selection moves, the folder re-lists — which is
-    /// often, and the layer is a whole screen of pixels. Two things follow,
-    /// and this method is where both are paid:
-    ///
-    /// * Handing the existing buffer back to the painter means a repaint
-    ///   costs a paint, not a paint plus a multi-megabyte allocation the heap
-    ///   may refuse.
-    /// * Painting and marking only `area` means an icon taking the hover
-    ///   costs that icon. Marking the whole layer would not merely repaint a
-    ///   screen: the desktop is the bottom layer, so every window above it
-    ///   would recomposite and every frosted backdrop over the marked pixels
-    ///   would be thrown away and blurred again — a screenful of work to
-    ///   redraw one label.
-    ///
-    /// `paint` receives the surface and the rectangles to paint, already
-    /// clipped to the layer and disjoint; it must write inside them and
-    /// nowhere else, since nothing outside them is marked. It sees the
-    /// surface exactly as the previous frame left it, so it lays down its own
-    /// background over each rectangle rather than relying on a clear this
-    /// method cannot know is redundant.
-    ///
-    /// A layer that is absent, or sized for a screen this output no longer
-    /// has, is allocated fresh at the current screen size and painted whole
-    /// however little `area` asked for — a buffer with no pixels worth keeping
-    /// has nothing for a partial paint to preserve.
-    ///
-    /// Returns `false` — having changed and damaged nothing — when no such
-    /// surface could be allocated, so a heap that will not give back a screen
-    /// of pixels leaves the desktop exactly as it was rather than blanking it.
-    pub fn repaint_desktop(
-        &mut self,
-        area: &Region,
-        paint: impl FnOnce(&mut Surface, &[Rect]),
-    ) -> bool {
-        let screen = self.screen_rect();
-        let fits = self
-            .desktop
-            .as_ref()
-            .is_some_and(|s| s.width() == screen.width && s.height() == screen.height);
-        if !fits {
-            let Some(fresh) = Surface::new(screen.width, screen.height) else {
-                return false;
-            };
-            self.set_desktop(fresh);
-        }
-        let Some(layer) = self.desktop_bounds() else {
-            return false;
-        };
-        let mut painted = core::mem::take(&mut self.repaint_scratch);
-        if fits {
-            painted.clone_from(area);
-            painted.clip(layer);
-        } else {
-            painted.clear();
-            painted.add(layer);
-        }
-        let repainted = self.paint_desktop(&painted, paint);
-        self.repaint_scratch = painted;
-        repainted
-    }
-
-    /// Paint `painted`, already clipped to the desktop layer, into it and mark
-    /// it on screen.
-    fn paint_desktop(
-        &mut self,
-        painted: &Region,
-        paint: impl FnOnce(&mut Surface, &[Rect]),
-    ) -> bool {
-        if painted.is_empty() {
-            return true;
-        }
-        let Some(surface) = self.desktop.as_mut() else {
-            return false;
-        };
-        paint(surface, painted.rects());
-        self.mark_region_from(painted, 0);
-        true
-    }
-
-    /// Take the desktop layer down, marking what it covered dirty. Returns
-    /// `false` when none was installed (nothing to do, nothing damaged).
-    pub fn clear_desktop(&mut self) -> bool {
-        let Some(covered) = self.desktop_bounds() else {
-            return false;
-        };
-        self.desktop = None;
-        self.mark(covered);
-        true
-    }
-
-    /// The screen rectangle the desktop layer covers, or `None` when none is
-    /// installed.
-    #[must_use]
-    pub fn desktop_bounds(&self) -> Option<Rect> {
-        self.desktop
-            .as_ref()
-            .map(|surface| Rect::new(0, 0, surface.width(), surface.height()))
     }
 
     /// Add `surface` as the top-most window at `origin`, returning its
@@ -3139,14 +3017,21 @@ impl Compositor {
     /// reach. Answers each window whose client size changed, with its size
     /// state and new client rectangle, for the embedder to tell its
     /// application. A transient is placed by its application and keeps its
-    /// size; it is only moved back within reach.
+    /// size; it is only moved back within reach. A surface the embedder places
+    /// for itself, neither framed nor presented by a client, is not a window here:
+    /// a bar the work area leaves out would be moved onto it.
     pub fn refit_windows(
         &mut self,
         work_area: Rect,
     ) -> Vec<(WindowId, tairix_controls::WindowSizeState, Rect)> {
         let screen = self.screen_rect();
         let reach = self.shadow.reach();
-        let ids: Vec<WindowId> = self.windows.iter().map(Window::id).collect();
+        let ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|window| window.is_kept_in_reach())
+            .map(Window::id)
+            .collect();
         let mut resized = Vec::new();
         for id in ids {
             let refit = self
@@ -3168,11 +3053,15 @@ impl Compositor {
         resized
     }
 
-    /// Where every window sits now, for
-    /// [`restore_placements`](Self::restore_placements) to put back.
+    /// Where every window [`refit_windows`](Self::refit_windows) may move sits
+    /// now, for [`restore_placements`](Self::restore_placements) to put back.
     #[must_use]
     pub fn placements(&self) -> Vec<Placement> {
-        self.windows.iter().map(Window::placement).collect()
+        self.windows
+            .iter()
+            .filter(|window| window.is_kept_in_reach())
+            .map(Window::placement)
+            .collect()
     }
 
     /// Put back where `before` says each window a change of desktop size
@@ -5648,7 +5537,7 @@ struct RowLayers<'a> {
     /// What the layers compose over: the root fill, or `None` to continue
     /// from whatever the back buffer already holds.
     under: Option<Pixel>,
-    desktop: Option<&'a [Pixel]>,
+    desktop: Option<DesktopRow<'a>>,
     windows: &'a [RowLayer<'a>],
     /// The pointer overlay's runs on this row, bottom to top.
     pointer: &'a [SpriteRun<'a>],
@@ -5687,7 +5576,7 @@ struct SpanShared<'a> {
     area: Rect,
     /// What the layers compose over, or `None` to continue from the back buffer.
     under: Option<Pixel>,
-    desktop: Option<&'a Surface>,
+    desktop: Option<&'a DesktopLayer>,
     /// Each covering window with the furniture it draws from.
     sources: &'a [(&'a Window, Option<&'a WindowChrome>)],
     /// What the windows' shadows are drawn from.
@@ -6150,7 +6039,6 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
         for run in pointer.iter().filter_map(|sprite| sprite.run(y)) {
             let _ = pointer_runs.try_push(run);
         }
-        let desktop_row = desktop.map(|layer| crate::surface::row(layer, py));
         // The front-most window that draws a body here is the one whose opaque
         // runs replace everything beneath them; any row above it is a shadow
         // alone, laid over each run it copies. The screen reveal is applied as
@@ -6165,7 +6053,7 @@ fn compose_band(shared: &SpanShared<'_>, band: &mut SpanBand<'_>) {
             .rposition(|layer| matches!(layer, RowLayer::Body(_)));
         let layers = RowLayers {
             under,
-            desktop: desktop_row,
+            desktop: desktop.map(|layer| layer.row(py)),
             windows: &window_rows,
             pointer: &pointer_runs,
             front: front
@@ -6362,11 +6250,9 @@ fn compose_segment(
     if let Some(base) = layers.under {
         dst.fill(base);
     }
-    // The desktop layer is a whole screen row, so its first pixel is screen
-    // column zero.
-    let mut blended = layers.desktop.map_or(0, |desktop| {
-        blend_run(dst, first_x, desktop, 0, u8::MAX, dither)
-    });
+    let mut blended = layers
+        .desktop
+        .map_or(0, |desktop| desktop.lay(dst, first_x, dither));
     for layer in layers.windows {
         blended = blended.saturating_add(layer.blend_into(dst, first_x, dither));
     }

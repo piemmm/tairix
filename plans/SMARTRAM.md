@@ -1551,30 +1551,37 @@ ordering as every other class:
   down to — one it could not hold without evicting itself — streams
   through uncached. The bound follows
   the machine's memory, never a hand-picked length.
-- Sequential readahead: the filesystem's per-block content path
-  reads a file one `data_capacity()` block per iteration, so a cold
-  sequential load (a program image, a bundle, the users database)
-  would cost one device round-trip — one submit/park/wake on virtio
-  or EMMC2 — per block. The cache detects a sequential stream (a miss
-  whose LBA continues exactly where the previous request ended) and
-  reads a bounded readahead window ahead in a single coalesced device
-  request, retaining the window so the following blocks are cache
-  hits. The window ramps from 32 KiB to 256 KiB (doubling per sustained
-  sequential miss, capped where a command's fixed latency is a few
+- Sequential readahead: a cold load (a program image, a bundle, the users
+  database) would cost one device round-trip — one submit/park/wake on virtio
+  or EMMC2 — for every run the filesystem asks for. A miss that reads on from a
+  stream is read with a bounded window ahead of it in one device
+  request, retained so the following blocks are cache
+  hits. The window ramps from 32 KiB to 256 KiB (doubling at each such
+  miss, capped where a command's fixed latency is a few
   percent of its time on a 50 MB/s bus — a bound on what the cache
   *guesses*, not on what it keeps). The windows are bytes, not blocks, so
   a 512-byte-sector SD card is given the same transfer as a 4 KiB-sector
   disk, and the window is clamped to the budget's low watermark (it never
-  evicts its own head) and to the end of the device. It is a pure hint:
-  a random access disarms the ramp (so scattered reads never
-  over-read), a coalesced read that faults falls back to the exact
-  requested span (a speculative over-read never widens a caller's
-  fault), and a scratch reservation
-  refused under pressure falls back to the exact read. Admission of
-  the prefetched blocks still passes the SMART2 pressure/budget gate.
+  evicts its own head) and to the end of the device.
+  - A stream is known by how far the disk had been asked for it (`Streams`),
+    not by being the request before, because a filesystem reads its maps
+    between two runs of a file: ARXFS reads three map nodes before every run of a
+    compressed one. As many are followed as the budget holds widest windows of,
+    from 8 to 1024.
+  - A miss no wider than 32 KiB is widened to its whole pages, the cache's own
+    unit, so map nodes that share a page cost one command.
+  - It changes how often the disk is asked and never what a read answers: a wider
+    read that faults, or that the heap has no room for, falls back to the exact
+    span — but for one that finds the disk gone, which fails the request at once —
+    and no later one reaches into the blocks it failed over until a stream
+    has read past them. Admission of
+    the prefetched blocks still passes the SMART2 pressure/budget gate.
 - Secret hygiene: `BufferClass::Sensitive` reads and writes bypass
-  the cache entirely *and* erase any cached copy of their range, so
-  no key-slot or credential-bearing block is ever retained; every
+  the cache entirely, erase any cached copy of their range, *and* bar it from
+  every wider read since (`SensitiveSpans`: sixteen spans, the nearest two joined
+  past that, never one forgotten), so
+  no key-slot or credential-bearing block is ever retained, not even for lying
+  beside one that was asked for; every
   released page is volatilely wiped.
 - Observability rides SMART9 unchanged: cache label `block`, the
   split payload/metadata ledger, and the one-shot 2000/2001 audit
@@ -1591,8 +1598,10 @@ admission of a wide read (a 64 KiB run retained and its repeat served
 without a device request, against a request the budget cannot hold
 streaming through), sequential readahead coalescing a streaming read
 into a handful of device round-trips at 512-byte and 4 KiB sectors
-alike (byte-correctness, prefetch-served-from-cache,
-no-speculation-on-random-access, bypass-resets-the-run, a window
+alike (a file read ahead of through its filesystem's map reads and beside other
+files, a small read widened to its pages, byte-correctness,
+prefetch-served-from-cache,
+no window ahead of random access, no read widened over a sensitive block, a window
 clamped to what the budget retains, and
 coalesced-fault fallback), unaligned passthrough, LRU eviction with
 hysteresis, per-band

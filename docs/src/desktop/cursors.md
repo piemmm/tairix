@@ -206,9 +206,9 @@ A `CursorImage` is artwork; where it goes is a `PlacedCursor`. It stores the
 image's top-left corner as the pointer position minus the hotspot, so the
 hotspot lands exactly on the pointer, and it answers the two questions a
 screen has about a drawn cursor: `bounds()` — the rectangle it covers, for
-damage — and how to get its pixels: sampled a row at a time (`local_row` /
-`sample_row`), or read whole rows of its `image` by a screen that blends a run
-at once, as the compositor does. Either way the cursor is blended over what
+damage — and how to get its pixels: the run of them that lies on a screen row
+within some columns (`row_within`), or its `image` whole, as the compositor lays
+it. Either way the cursor is blended over what
 lies behind rather than painted into it: a screen that painted it in would
 have to rebuild those pixels before it could move.
 
@@ -306,7 +306,7 @@ its own pointer and offers none of them: it runs before any user's settings.
 The greeter has no compositor, and it runs before any user's own settings,
 so it takes the built-in `Arrow` at the reference pointer side, rasterises it
 once at start-up for the active
-`tairix_geometry::Scale`, and samples the `PlacedCursor` over the painted
+`tairix_geometry::Scale`, and lays the `PlacedCursor` over the painted
 surface as each frame is composed — the pointer is therefore always on top of
 everything the authentication surface drew, and the surface itself never
 holds it. That is what lets the login screen keep its rendered surface

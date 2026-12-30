@@ -1,9 +1,11 @@
-//! Placing a rasterised cursor on screen and sampling it.
+//! Placing a rasterised cursor on screen.
 //!
 //! [`CursorImage`] is artwork; where it goes is [`PlacedCursor`]. Every
 //! surface that draws a pointer — the compositor's top-most overlay, the
 //! login screen's own frame — places it the same way, so the hotspot lands
 //! on the pointer in exactly one definition rather than one per screen.
+
+use core::ops::Range;
 
 use tairix_geometry::{Point, Rect};
 use tairix_raster::color::Pixel;
@@ -64,37 +66,26 @@ impl PlacedCursor {
         Rect::new(origin.x, origin.y, self.image.width(), self.image.height())
     }
 
-    /// This cursor's local row for screen row `y`, or `None` when the row
-    /// falls outside its image.
-    ///
-    /// A draw loop calls this once per dirty screen row rather than
-    /// re-deriving the image-local `y` for every column in it.
+    /// The premultiplied pixels the image lays on screen row `y` within
+    /// `columns`, and the column the first of them lies on; `None` where it
+    /// lays none there.
     #[must_use]
-    pub fn local_row(&self, y: i32) -> Option<u32> {
-        let ly = u32::try_from(y.checked_sub(self.origin.y)?).ok()?;
-        if ly >= self.image.height() {
+    pub fn row_within(&self, y: i32, columns: Range<i32>) -> Option<(i32, &[Pixel])> {
+        let bounds = self.bounds();
+        let row = u32::try_from(y.checked_sub(bounds.top())?).ok()?;
+        let left = columns.start.max(bounds.left());
+        let len = usize::try_from(columns.end.min(bounds.right()).checked_sub(left)?).ok()?;
+        if len == 0 {
             return None;
         }
-        Some(ly)
-    }
-
-    /// The premultiplied cursor pixel at column `x` of local row `ly` (as
-    /// produced by [`Self::local_row`]), or `None` where the cursor draws
-    /// nothing there (outside its image, or a transparent pixel within it).
-    ///
-    /// The row is already resolved to an image-local `y`, so a draw loop pays
-    /// that conversion once per row instead of once per pixel.
-    #[must_use]
-    pub fn sample_row(&self, x: i32, ly: u32) -> Option<Pixel> {
-        let lx = u32::try_from(x.checked_sub(self.origin.x)?).ok()?;
-        self.sample_local(lx, ly)
-    }
-
-    /// The premultiplied cursor pixel at *image-local* `(lx, ly)`, or
-    /// `None` outside the image or where it draws nothing.
-    fn sample_local(&self, lx: u32, ly: u32) -> Option<Pixel> {
-        let pixel = self.image.surface().get(lx, ly)?;
-        (pixel.a > 0).then_some(pixel)
+        let skipped = usize::try_from(left.checked_sub(bounds.left())?).ok()?;
+        let start = usize::try_from(row)
+            .ok()?
+            .checked_mul(usize::try_from(bounds.width).ok()?)?
+            .checked_add(skipped)?;
+        let pixels = self.image.surface().pixels();
+        let run = pixels.get(start..start.checked_add(len)?)?;
+        Some((left, run))
     }
 }
 

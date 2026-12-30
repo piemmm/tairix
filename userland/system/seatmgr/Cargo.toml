@@ -1,6 +1,6 @@
 [package]
 name = "tairix-seatmgr"
-description = "TAIRiX seat-manager service: the sole CAP_SEAT_ADMIN holder, serving capability-gated seat switch/revoke requests (`plans/DISPLAY.md` D3)."
+description = "TAIRiX seat-manager service: serves capability-gated seat switch/revoke requests under CAP_SEAT_ADMIN (`plans/DISPLAY.md` D3)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

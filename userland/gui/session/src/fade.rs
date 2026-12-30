@@ -11,7 +11,7 @@
 //! into the black the login screen then appears out of, and the two ends of
 //! a switch meet on the same colour.
 //!
-//! It is one [`Fade`] and nothing else: the shared motion state machine
+//! It is one [`Fade`]: the shared motion state machine
 //! decides how a duration becomes frames, when the next frame is worth
 //! drawing, and that a reduced-motion theme's zero duration is complete
 //! immediately — so a desktop that is not fading arms no timer and presents
@@ -19,9 +19,13 @@
 //! actually on screen, so a log-out chosen while the desktop is still
 //! revealing dims from where it had got to rather than flashing bright.
 //!
-//! Reaching full strength is announced once, as [`DESKTOP_REVEALED`]: until
+//! Reaching full strength is announced, once an arrival, as
+//! [`DESKTOP_REVEALED`]: until
 //! then the desktop is on screen but dark, so "a frame was presented" is not
-//! yet "a user can see the desktop". A departure never announces it; the
+//! yet "a user can see the desktop". The record says in how many frames it came,
+//! the longest any was waited for, and how long the screen stood dark before the
+//! first, so a log tells an arrival that stuttered or kept its user waiting from one
+//! that did not, on a board nothing models. A departure never announces it; the
 //! witness says the desktop became visible, not that it stopped being. Nor does
 //! a screen still waiting for its first backdrop: the wallpaper is prepared on a
 //! worker thread, and a frame carrying the backdrop colour in its place is not
@@ -31,9 +35,9 @@
 use tairix_abi::driver::display::RefreshRate;
 use tairix_abi::NO_TIMEOUT_NS;
 use tairix_display::{FrameRing, Presenter};
-use tairix_log::{log, Event, EventId, Level, Sink};
+use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
 use tairix_theme::{Fade, MotionInteraction};
-use tairix_wm::{Compositor, Surface};
+use tairix_wm::{Color, Compositor, Surface};
 
 use crate::switchuser::park_within;
 use crate::windows::SessionWindows;
@@ -47,9 +51,10 @@ pub const DESKTOP_SESSION_RANGE_START: u32 = tairix_log::registry::DESKTOP_SESSI
 /// Range end (exclusive) reserved for desktop-session event identifiers.
 pub const DESKTOP_SESSION_RANGE_END: u32 = tairix_log::registry::DESKTOP_SESSION.end();
 
-/// One-shot: a composited desktop frame at full reveal strength has reached
+/// A composited desktop frame at full reveal strength has reached
 /// the display — the witness that the desktop is not merely presenting but
-/// visible. Emitted at most once per session, after the present rather than
+/// visible. Emitted once each time the desktop arrives — at a login, and when a
+/// session is brought back to the screen — after the present rather than
 /// on the way to it.
 pub const DESKTOP_REVEALED: EventId = EventId(20_001);
 
@@ -69,35 +74,83 @@ pub struct ScreenFade {
     ///
     /// [`awaiting_backdrop`]: ScreenFade::awaiting_backdrop
     awaiting_backdrop: bool,
+    /// When the screen became this session's, black until it arrives.
+    taken_ns: u64,
+    steps: Steps,
+}
+
+/// The steps the desktop arrived in: its fade's, and its first backdrop's dissolving
+/// in.
+#[derive(Default)]
+struct Steps {
+    /// How long the screen had stood dark before the first.
+    dark_ns: u64,
+    shown: u64,
+    /// The longest one was waited for after the one before.
+    longest_ns: u64,
+    /// When the last frame reached the display, while what it showed had further to
+    /// go. A frame after one that had not is no step: nothing was waiting for it.
+    moving_since_ns: Option<u64>,
+}
+
+impl Steps {
+    fn note(&mut self, now_ns: u64, moving: bool) {
+        if let Some(last) = self.moving_since_ns {
+            self.shown += 1;
+            self.longest_ns = self.longest_ns.max(now_ns.saturating_sub(last));
+        }
+        self.moving_since_ns = moving.then_some(now_ns);
+    }
+
+    fn fields(&self) -> [Field<'static>; 3] {
+        [
+            ("frames", self.shown),
+            ("longest_us", self.longest_ns / 1000),
+            ("dark_us", self.dark_ns / 1000),
+        ]
+        .map(|(key, value)| Field {
+            key,
+            value: FieldValue::UnsignedInt(value),
+        })
+    }
 }
 
 impl ScreenFade {
-    /// Begin revealing `compositor`'s screen at `now_ns`, applying the first
-    /// frame's strength before the caller presents it.
-    ///
-    /// Begin this where the session first has something to show: the span is
-    /// wall-clock, so a reveal begun over bring-up would spend itself on a
-    /// screen with nothing on it yet.
+    /// `compositor`'s screen as the login authority hands it over, black, until the
+    /// session, whose it became at `taken_ns`, [arrives](Self::arrive) on it.
     #[must_use]
-    pub fn begin(now_ns: u64, compositor: &mut Compositor) -> Self {
-        let mut screen = Self {
-            // The screen the login authority hands over is already black,
-            // and this fade has not touched it yet.
-            fade: Fade::start(now_ns, 0, 0, 0),
+    pub fn dark(taken_ns: u64, compositor: &mut Compositor) -> Self {
+        compositor.set_reveal(0);
+        Self {
+            fade: Fade::at(0),
             announced: false,
             awaiting_backdrop: false,
-        };
-        screen.arrive(now_ns, compositor);
-        screen
+            taken_ns,
+            steps: Steps::default(),
+        }
+    }
+
+    /// The screen, handed back cleared, is this session's again from `now_ns`.
+    pub fn retaken(&mut self, now_ns: u64) {
+        self.taken_ns = now_ns;
     }
 
     /// Fade the screen up to the composed desktop from wherever it is now,
     /// applying the first frame's strength before the caller presents it.
     ///
-    /// What a session resumed from the background does: it was dimmed to
+    /// Begun once the session has nothing left to do but draw: the span is
+    /// wall-clock, so whatever else is done meanwhile is steps of the fade nobody
+    /// sees.
+    ///
+    /// A session resumed from the background does the same: it was dimmed to
     /// black on its way out and the login screen has handed the seat back
     /// cleared, so it appears exactly as a fresh session does.
     pub fn arrive(&mut self, now_ns: u64, compositor: &mut Compositor) {
+        self.announced = false;
+        self.steps = Steps {
+            dark_ns: now_ns.saturating_sub(self.taken_ns),
+            ..Steps::default()
+        };
         self.turn(now_ns, compositor, u8::MAX);
     }
 
@@ -153,8 +206,8 @@ impl ScreenFade {
         self.awaiting_backdrop = awaiting;
     }
 
-    /// Announce, once, that the frame just handed to the display carried the
-    /// fully-revealed screen.
+    /// Announce, once an arrival, that the frame just handed to the display
+    /// carried the fully-revealed screen.
     ///
     /// Call this after a present that actually reached the display: a session
     /// holding no screen has shown nothing and may not claim it. Anything
@@ -164,8 +217,15 @@ impl ScreenFade {
     /// nothing at all, whichever end it reaches. Nor does a screen still
     /// waiting for its first backdrop ([`set_awaiting_backdrop`]).
     ///
+    /// `now_ns` is when the frame reached it, and `dissolving` whether the backdrop in
+    /// it had further to go: every frame of the arrival is one of the steps the
+    /// announcement counts.
+    ///
     /// [`set_awaiting_backdrop`]: Self::set_awaiting_backdrop
-    pub fn presented<S: Sink + ?Sized>(&mut self, sink: &S) {
+    pub fn presented<S: Sink + ?Sized>(&mut self, now_ns: u64, dissolving: bool, sink: &S) {
+        if !self.announced {
+            self.steps.note(now_ns, dissolving || self.fade.running());
+        }
         if self.announced
             || self.awaiting_backdrop
             || self.fade.running()
@@ -180,13 +240,13 @@ impl ScreenFade {
                 level: Level::Info,
                 id: DESKTOP_REVEALED,
                 message: DESKTOP_REVEALED_MESSAGE,
-                fields: &[],
+                fields: &self.steps.fields(),
             },
         );
     }
 
-    /// Whether the reveal witness above has been given, so a frame the screen
-    /// has since presented is one a user can see the desktop in.
+    /// Whether the reveal witness above has been given for this arrival, so a
+    /// frame the screen has since presented is one a user can see the desktop in.
     ///
     /// The precondition anything announcing a *later* bring-up milestone needs:
     /// a surface reaching the display says nothing about whether the screen it
@@ -252,8 +312,16 @@ pub fn fade_to_black<R: Presenter + FrameRing>(
     }
 }
 
-/// The desktop backdrop's crossfade: the ground the desktop layer is painted
-/// over dissolving into the ground it is becoming.
+/// What the desktop layer is painted over.
+pub struct Ground {
+    /// The backdrop colour, showing wherever the picture does not reach.
+    pub colour: Color,
+    /// The wallpaper, fitted to the screen, where there is one.
+    pub picture: Option<Surface>,
+}
+
+/// The desktop's backdrop dissolving into another: how far the one arriving has come,
+/// and the ground being left.
 ///
 /// A backdrop arriving between one frame and the next is the one change on a
 /// desktop nobody can miss — it is the whole screen. So every ground change
@@ -262,32 +330,26 @@ pub fn fade_to_black<R: Presenter + FrameRing>(
 /// wallpaper giving way to another when the choice changes, and a wallpaper
 /// giving way back to the plain backdrop colour.
 ///
-/// It holds one [`Fade`], the strength that fade has reached, and the ground
-/// being left — nothing else. Which ground is being left is the whole of the
-/// arithmetic, and both cases come out as the straight mix of the two grounds,
-/// so no frame part-way through shows a colour neither ground has:
+/// The desktop is painted whole once over the arriving ground, and the compositor mixes
+/// that with the layer already on screen at the strength each step has reached
+/// ([`Compositor::dissolve_desktop`]), so a step paints nothing. The ground being left is
+/// kept to repaint what changes on that layer meanwhile.
 ///
-/// * leaving the plain colour, the desktop layer's own base fill *is* that
-///   ground, so the arriving wallpaper landing at [`arriving`] strength is
-///   already the mix — and nothing is allocated to fade in from a colour;
-/// * leaving a wallpaper, the layer is painted whole and [`leaving`] is laid
-///   back over it at the inverse strength.
-///
-/// The ground being left is flattened over the backdrop colour when the fade
-/// begins, so a picture that did not cover the screen crossfades in its
-/// margins too rather than snapping there. A change arriving while a fade is
-/// still running takes the picture that was installed as the ground it leaves,
-/// which is what the screen predominantly shows.
-///
-/// [`arriving`]: Self::arriving
-/// [`leaving`]: Self::leaving
+/// A change arriving while a dissolve is still running leaves the ground that was
+/// arriving, which is what the screen predominantly shows.
 pub struct BackdropFade {
     fade: Fade,
-    /// The arriving ground's strength on screen now, so a paint reads what
-    /// the last [`advance`](Self::advance) drew rather than the clock: the
-    /// desktop layer is repainted from gestures that carry no time.
+    /// The arriving ground's strength on screen now: what the last
+    /// [`advance`](Self::advance) showed rather than what the clock says, since the
+    /// desktop is repainted from gestures that carry no time.
     strength: u8,
-    leaving: Option<Surface>,
+    left: Option<Left>,
+}
+
+struct Left {
+    ground: Ground,
+    /// Whether the desktop has been painted over the arriving ground.
+    begun: bool,
 }
 
 impl Default for BackdropFade {
@@ -297,63 +359,65 @@ impl Default for BackdropFade {
             // backdrop yet paints the plain ground and arms no timer.
             fade: Fade::at(u8::MAX),
             strength: u8::MAX,
-            leaving: None,
+            left: None,
         }
     }
 }
 
 impl BackdropFade {
-    /// Begin dissolving into the ground that has just been installed, over
-    /// `span_ms`, leaving the ground in `leaving` behind.
+    /// Leave `ground` for the one just installed, over `span_ms`.
     ///
-    /// A zero span — what a reduced-motion theme answers with — arrives
-    /// immediately, and the ground being left is dropped here rather than
-    /// held for a fade that will never draw it.
-    pub fn begin(&mut self, now_ns: u64, span_ms: u16, leaving: Option<Surface>) {
+    /// A zero span — what a reduced-motion theme answers with — arrives at once, and
+    /// `ground` is let go.
+    pub fn begin(&mut self, now_ns: u64, span_ms: u16, ground: Ground) {
         self.fade = Fade::start(now_ns, span_ms, 0, u8::MAX);
         self.strength = self.fade.strength(now_ns);
-        self.leaving = leaving;
+        self.left = Some(Left {
+            ground,
+            begun: false,
+        });
         if !self.fade.running() {
             self.arrive();
         }
     }
 
-    /// Whether this fade has arrived, so the desktop layer paints its ground
-    /// plainly and no timer is armed for it.
+    /// Whether the backdrop has arrived, so the desktop owes no step and no timer is
+    /// armed for one.
     #[must_use]
     pub const fn settled(&self) -> bool {
         !self.fade.running()
     }
 
-    /// The arriving ground's strength, or `None` once the fade has arrived
-    /// and the ground is simply painted.
+    /// Whether the desktop is still to be painted over the arriving ground. Asked once:
+    /// whoever is told so paints it.
     #[must_use]
-    pub const fn arriving(&self) -> Option<u8> {
-        if self.fade.running() {
-            Some(self.strength)
-        } else {
-            None
-        }
+    pub fn take_unpainted(&mut self) -> bool {
+        self.left
+            .as_mut()
+            .is_some_and(|left| !core::mem::replace(&mut left.begun, true))
     }
 
-    /// The ground being left, already flattened over the backdrop colour, or
-    /// `None` when that ground was the colour itself.
+    /// The ground being left, or `None` once the arriving one has replaced it.
     #[must_use]
-    pub fn leaving(&self) -> Option<&Surface> {
-        self.leaving.as_ref()
+    pub fn left(&self) -> Option<&Ground> {
+        self.left.as_ref().map(|left| &left.ground)
     }
 
-    /// Step the fade to `now_ns`, returning whether the ground on screen
-    /// changed (and so owes a repaint of the desktop layer). An arrived fade
-    /// is no work at all.
+    /// The arriving ground's strength on screen, out of 255.
+    #[must_use]
+    pub const fn strength(&self) -> u8 {
+        self.strength
+    }
+
+    /// Step to `now_ns`, answering the arriving ground's strength where it changed. An
+    /// arrived backdrop is no work at all.
     ///
     /// Time drives this alone: reaching the end of the span arrives, whatever
-    /// became of any frame drawn on the way, so a repaint that could not be
-    /// made cannot leave the desktop stuck between two grounds. A clock that
-    /// jumped backwards arrives too, rather than stalling.
-    pub fn advance(&mut self, now_ns: u64) -> bool {
+    /// became of any frame drawn on the way. A clock that jumped backwards arrives
+    /// too, rather than stalling.
+    pub fn advance(&mut self, now_ns: u64) -> Option<u8> {
         if !self.fade.running() {
-            return false;
+            return None;
         }
         let strength = self.fade.strength(now_ns);
         let changed = strength != self.strength;
@@ -361,7 +425,7 @@ impl BackdropFade {
         if strength == self.fade.target() {
             self.arrive();
         }
-        changed
+        changed.then_some(strength)
     }
 
     /// `park_ns` shortened to this fade's next frame on a display refreshing
@@ -372,12 +436,15 @@ impl BackdropFade {
         park_within(park_ns, self.fade.next_frame_in(now_ns, refresh))
     }
 
-    /// Settle on the arriving ground, releasing the screen-sized surface the
-    /// ground being left was held in: it can no longer be seen, and a desktop
-    /// must not carry a copy of a picture it has finished with.
-    fn arrive(&mut self) {
+    /// Arrive now, letting the ground being left go: a desktop must not carry a picture
+    /// it has finished with.
+    pub fn arrive(&mut self) {
         self.fade.settle();
         self.strength = u8::MAX;
-        self.leaving = None;
+        self.left = None;
     }
 }
+
+#[cfg(test)]
+#[path = "fade_tests.rs"]
+mod tests;

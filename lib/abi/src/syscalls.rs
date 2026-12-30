@@ -1848,8 +1848,8 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         ret: AbiType::Errno,
         // Retargeting a seat's foreground redirects every subsequent
         // keystroke of an unowned seat — the console-hijack primitive — so
-        // it is the seat-multiplexing authority's alone (`CAP_SEAT_ADMIN`,
-        // held only by the seat manager), never ambient and never a
+        // it is the seat-multiplexing authority's alone (`CAP_SEAT_ADMIN`),
+        // never ambient and never a
         // `CAP_DISPLAY` power. A security-relevant ownership change, so it
         // IS audited per call; switches are low-volume (a session
         // hand-over), so the record cannot drown the log.
@@ -2175,7 +2175,8 @@ pub const SYSCALLS: &[SyscallSpec] = &[
             AbiType::Unit,
             AbiType::Unit,
         ],
-        // `U64` carries the live lease generation (>= 1) or a negated errno.
+        // `U64` carries the live lease generation (>= 1), zero where the
+        // peer holds none and the seat is given to it, or a negated errno.
         ret: AbiType::U64,
         // Gated like `call_peer_origin` by the endpoint's required receive
         // capability against the reading server (enforced in the handler),
@@ -4530,6 +4531,27 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         // A query of the caller's own carves, which decides nothing.
         required_capability: None,
         audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::SEAT_GIVE,
+        name: "seat_give",
+        arg_count: 2,
+        args: [
+            // The seat to give, then the child it is given to, the whole
+            // register (`0` gives it to nobody).
+            AbiType::U64,
+            AbiType::I64,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // Who may take a screen next decides who can draw a login prompt on
+        // it, so it is the seat-multiplexing authority's alone, and audited:
+        // once a session hand-over, so the record cannot drown the log.
+        required_capability: Some(CapabilityId::SEAT_ADMIN),
+        audit: true,
     },
 ];
 

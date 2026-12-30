@@ -39,6 +39,7 @@ use tairix_sync::SpinLock;
 
 use super::governor::{
     fold, held_target_hz, hold_expiry, target_hz, ACTIVE_REVIEW_NS, RESPONSE_WINDOW_NS,
+    SESSION_BOOST_NS, START_BOOST_NS,
 };
 use crate::cpu_state::{self, CpuState};
 
@@ -73,9 +74,47 @@ pub(super) fn is_bound() -> bool {
     BOUND.load(Ordering::Acquire)
 }
 
-/// Monotonic time the current launch boost expires. Only starting a program
-/// extends it, and nothing shortens it.
-static LAUNCH_BOOST_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+/// What holds the maximum whatever the machine measures.
+#[derive(Clone, Copy)]
+struct Boosts {
+    /// Monotonic time the last start's boost expires. Only a start extends it, and
+    /// nothing shortens it.
+    until_ns: u64,
+    /// The programs being loaded, whose end is not known ahead: while there is one
+    /// the boost has no expiry. Counted with no mechanism bound too, so one bound
+    /// meanwhile finds it right.
+    loading: u32,
+}
+
+impl Boosts {
+    const NONE: Self = Self {
+        until_ns: 0,
+        loading: 0,
+    };
+
+    fn live(self, now_ns: u64) -> bool {
+        self.loading != 0 || now_ns < self.until_ns
+    }
+}
+
+/// The machine's boosts, under a lock of their own: a start or a review takes it, and
+/// nothing the dispatch loop runs.
+#[cfg(not(test))]
+fn boosts() -> &'static SpinLock<Boosts> {
+    static MACHINE: SpinLock<Boosts> = SpinLock::new(Boosts::NONE);
+    &MACHINE
+}
+
+/// In a host test, the calling test's own, so a program a concurrent test starts, by a
+/// clock of its own, never reads as this test's.
+#[cfg(test)]
+fn boosts() -> &'static SpinLock<Boosts> {
+    std::thread_local! {
+        static OWN: &'static SpinLock<Boosts> =
+            crate::forever(alloc::boxed::Box::new(SpinLock::new(Boosts::NONE)));
+    }
+    OWN.with(|own| *own)
+}
 
 /// Monotonic time until which the waiter has already been told the machine is
 /// active, so a further wake has nothing to add.
@@ -92,6 +131,13 @@ static ATTENTION_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 /// over from a released binding cannot name the next one, and zero is never
 /// issued.
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Whether a program is being loaded, and when the last start's boost expires.
+#[cfg(test)]
+pub(crate) fn boosted() -> (bool, u64) {
+    let boosts = *boosts().lock();
+    (boosts.loading != 0, boosts.until_ns)
+}
 
 /// Take the mechanism role for `process` over `limits` as of `now_ns`,
 /// returning its handle.
@@ -141,7 +187,7 @@ pub(crate) fn bind(process: ProcessId, limits: CpuFreqLimits, now_ns: u64) -> Re
     // The mechanism driver is itself a program that has just been started, so
     // the machine is demonstrably busy: the same boost a launch gets covers
     // the window the filters take to fill.
-    LAUNCH_BOOST_UNTIL_NS.store(now_ns.saturating_add(RESPONSE_WINDOW_NS), Ordering::Relaxed);
+    boosts().lock().until_ns = now_ns.saturating_add(RESPONSE_WINDOW_NS);
     ATTENTION_UNTIL_NS.store(now_ns.saturating_add(ACTIVE_REVIEW_NS), Ordering::Relaxed);
     // Arm the idle path last, once the binding behind it exists.
     BOUND.store(true, Ordering::Release);
@@ -162,7 +208,7 @@ pub(crate) fn release_process(process: ProcessId) -> bool {
     // nothing at all, so nothing accounts against a binding being torn down.
     BOUND.store(false, Ordering::Release);
     *slot = None;
-    LAUNCH_BOOST_UNTIL_NS.store(0, Ordering::Relaxed);
+    boosts().lock().until_ns = 0;
     ATTENTION_UNTIL_NS.store(0, Ordering::Relaxed);
     true
 }
@@ -188,18 +234,18 @@ pub(crate) fn on_idle_edge(state: &CpuState, now_ns: u64) {
     fold_span(state, now_ns, true);
 }
 
-/// Note that a program is being launched as of `now_ns`.
-///
-/// A launch is latency-sensitive before it has done anything measurable, and
-/// much of it is spent waiting on the volume the bundle is read from — during
-/// which every CPU may be idle and no utilisation accrues at all. So it says
-/// so directly rather than waiting to be inferred.
-pub(crate) fn note_launch(now_ns: u64) {
+/// Hold the maximum for `span_ns` from `now_ns`.
+fn boost(now_ns: u64, span_ns: u64) {
     if !BOUND.load(Ordering::Acquire) {
         return;
     }
-    let until = now_ns.saturating_add(RESPONSE_WINDOW_NS);
-    let previous = LAUNCH_BOOST_UNTIL_NS.fetch_max(until, Ordering::Relaxed);
+    let until = now_ns.saturating_add(span_ns);
+    let previous = {
+        let mut boosts = boosts().lock();
+        let previous = boosts.until_ns;
+        boosts.until_ns = previous.max(until);
+        previous
+    };
     // While a boost is live the published target is already the maximum, so
     // there is nothing to say; a lapsed one means the rate may have decayed
     // and the mechanism must be told. Stamping before testing is what makes
@@ -209,6 +255,46 @@ pub(crate) fn note_launch(now_ns: u64) {
         crate::waitq::cpufreq_wake();
     }
     attention(now_ns);
+}
+
+/// Note that a program is being launched as of `now_ns`: it has a window to begin
+/// [loading](Loading) in.
+pub(crate) fn note_launch(now_ns: u64) {
+    boost(now_ns, RESPONSE_WINDOW_NS);
+}
+
+/// Note that a session took a screen as of `now_ns`, to bring a desktop up on it.
+pub(crate) fn note_session(now_ns: u64) {
+    boost(now_ns, SESSION_BOOST_NS);
+}
+
+/// A program being loaded: the maximum is held for as long as this is, and for the
+/// program's first moments once it is let go. `C` tells the time then.
+pub(crate) struct Loading<C: Fn() -> u64>(C);
+
+impl<C: Fn() -> u64> Loading<C> {
+    pub(crate) fn begin(clock: C) -> Self {
+        boosts().lock().loading += 1;
+        // The count alone has the target reviewed as the maximum; this has it reviewed.
+        boost(clock(), RESPONSE_WINDOW_NS);
+        Self(clock)
+    }
+}
+
+impl<C: Fn() -> u64> Drop for Loading<C> {
+    fn drop(&mut self) {
+        // Stamped before the count falls, so no review finds neither.
+        boost((self.0)(), START_BOOST_NS);
+        let last = {
+            let mut boosts = boosts().lock();
+            boosts.loading -= 1;
+            boosts.loading == 0
+        };
+        if last {
+            // The waiter parked with no expiry to wake for.
+            crate::waitq::cpufreq_wake();
+        }
+    }
 }
 
 /// Make sure the waiter is looking at the machine, without asking for a rate.
@@ -297,10 +383,11 @@ fn survey(now_ns: u64) -> Survey {
 
 /// When the answer could next change, and so when to look again.
 ///
-/// Five cases, in order. A held ceiling comes first: while the minimum hold
+/// Six cases, in order. A held ceiling comes first: while the minimum hold
 /// stands nothing else can move the published rate, so its expiry is the only
-/// event worth waking for. A live launch boost expires at a known instant, so
-/// that is the next thing to reconsider. Work that is still running produces
+/// event worth waking for. A program being loaded holds the maximum until it is
+/// loaded, which wakes the waiter itself. A live boost expires at a known
+/// instant, so that is the next thing to reconsider. Work that is still running produces
 /// no transition to observe, so a busy machine is revisited on the active
 /// cadence — that is what turns a rising filter into a rising rate. An
 /// `attention_until` still in the future must be honoured even when nothing
@@ -316,15 +403,17 @@ fn next_review(
     limits: &CpuFreqLimits,
     target: u64,
     now_ns: u64,
-    launch_until: u64,
+    boosts: Boosts,
     attention_until: u64,
     any_active: bool,
     held_until: Option<u64>,
 ) -> u64 {
     if let Some(expiry) = held_until {
         expiry
-    } else if now_ns < launch_until {
-        launch_until
+    } else if boosts.loading != 0 {
+        crate::waitq::NO_DEADLINE
+    } else if now_ns < boosts.until_ns {
+        boosts.until_ns
     } else if any_active {
         now_ns.saturating_add(ACTIVE_REVIEW_NS)
     } else if now_ns < attention_until {
@@ -366,14 +455,14 @@ pub(crate) trait TargetWaiter {
 /// [`Errno::NotFound`] when the binding is absent, held by another process,
 /// or named by a different handle.
 fn review(process: ProcessId, handle: u64, now_ns: u64) -> Result<(u64, u64, u64), Errno> {
-    let launch_until = LAUNCH_BOOST_UNTIL_NS.load(Ordering::Relaxed);
+    let boosts = *boosts().lock();
     let mut slot = BINDING.lock();
     let bound = match slot.as_mut() {
         Some(bound) if bound.process == process && bound.handle == handle => bound,
         _ => return Err(Errno::NotFound),
     };
     let found = survey(now_ns);
-    let want = target_hz(&bound.limits, found.peak_util, now_ns < launch_until);
+    let want = target_hz(&bound.limits, found.peak_util, boosts.live(now_ns));
     let held_until = hold_expiry(
         &bound.limits,
         want,
@@ -404,7 +493,7 @@ fn review(process: ProcessId, handle: u64, now_ns: u64) -> Result<(u64, u64, u64
         &bound.limits,
         target,
         now_ns,
-        launch_until,
+        boosts,
         ATTENTION_UNTIL_NS.load(Ordering::Relaxed),
         found.any_active,
         held_until,

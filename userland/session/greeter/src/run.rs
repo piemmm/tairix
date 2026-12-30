@@ -10,8 +10,9 @@
 //!
 //! # What it does
 //!
-//! Acquire the boot seat's exclusive lease, query the display mode, map a
-//! double-buffered frame region and grant it to the display service, page the
+//! Wait on its standard input for the login service to call it to the screen, then
+//! acquire the boot seat's exclusive lease, query the display mode, map the
+//! frames the display's driver allocated for it, page the
 //! offerable accounts off `SESSION_ENDPOINT`, raise the ribbon of light behind
 //! the column, paint the first frame, and then **park**: one wait set holding
 //! the seat's input, with a timeout set to the next thing that actually needs
@@ -23,7 +24,8 @@
 //! it, and the gesture that does reaches nothing behind it.
 //!
 //! A verified secret fades the screen to black and then exits `0`; the
-//! authority is watching for that exit and starts the session itself, and the
+//! authority is watching for that exit and gives the screen to the session it
+//! started, and the
 //! desktop comes up out of the same black. The fade is bounded and cannot
 //! fail: a lost seat, a refused present, or a stopped clock ends it early and
 //! the exit is still `0`. Everything else keeps asking.
@@ -49,7 +51,7 @@ mod program {
 
     use tairix_abi::latency::DEFAULT_FRAME_BUDGET_NS;
 
-    use tairix_abi::driver::display::{DamageRect, DisplayMode, OutputMode, RefreshRate};
+    use tairix_abi::driver::display::{DisplayMode, OutputMode, RefreshRate};
     use tairix_abi::input::{KeyInput, TimedPointer};
     use tairix_abi::seat::ReleaseSurface;
     use tairix_abi::seat::SEAT_PRIMARY;
@@ -61,8 +63,8 @@ mod program {
     use tairix_abi::NoticeTopic;
     use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
     use tairix_display::{
-        establish_display, DisplayClient, FrameRing, FramesRefused, Presenter, RtDisplay,
-        RtDisplayTransport, SwitchedOff,
+        called_to_the_screen, establish_display, DisplayClient, FrameRing, FramesRefused,
+        RtDisplay, RtDisplayTransport, SwitchedOff,
     };
     use tairix_geometry::Scale;
     use tairix_greeter::{Courier, Ticket, Verdict};
@@ -75,7 +77,7 @@ mod program {
         SCREEN_READY, SCREEN_READY_MESSAGE, SCREEN_UNAVAILABLE, VERDICT_RECEIVED,
         ZONES_UNAVAILABLE,
     };
-    use tairix_greeter_service::frame::{Present, Scanout};
+    use tairix_greeter_service::frame::Composer;
     use tairix_greeter_service::screen::LoginScreen;
     use tairix_greeter_service::verify::{exchange, Check, Checked};
     use tairix_greeter_service::zones::zone_store_grant;
@@ -125,6 +127,9 @@ mod program {
 
     /// The wait set could not be built, so the loop could only busy-poll.
     const EXIT_NO_WAITSET: i32 = 6;
+
+    /// The login service's call to the screen could not be waited for.
+    const EXIT_NO_CALL: i32 = 7;
 
     /// The name this program states its refusals under.
     const APP_NAME: &str = "greeter";
@@ -319,27 +324,10 @@ mod program {
         );
     }
 
-    /// Hand `present` to the display, when there is an output to show it on,
-    /// answering what it could not take yet: a display still reading the
-    /// last frame keeps the frame owed until its latch.
-    fn show(display: &mut Option<Ring>, frame: &[u8], present: Present) -> Present {
-        let Some(display) = display.as_mut() else {
-            return Present::Nothing;
-        };
-        if !display.ready() {
-            return present;
-        }
-        let whole = [DamageRect::full(&display.mode())];
-        let damage = match &present {
-            Present::Nothing => return Present::Nothing,
-            Present::Region(list) => list.rects(),
-            Present::Whole => &whole,
-        };
-        match display.present(frame, damage) {
-            Err(DriverError::Busy) => present,
-            // Any other refusal is the output's to announce, or a lost seat
-            // the next drain observes.
-            Ok(()) | Err(_) => Present::Nothing,
+    /// Show `screen` on the display, when there is an output to show it on.
+    fn show(display: &mut Option<Ring>, screen: &mut Screen) {
+        if let Some(ring) = display.as_mut() {
+            screen.show(ring);
         }
     }
 
@@ -507,30 +495,30 @@ mod program {
     }
 
     /// Converge on the display's output once (`plans/DISPLAY.md` D12): with
-    /// none, present nothing; with one, frames established afresh — the
+    /// none, hold no display; with one, frames established afresh — the
     /// output may be a new sink, or a restarted service holding none of the
-    /// old ones — and the screen rebuilt in place when the mode is another,
-    /// answering the whole of it to show.
-    fn follow_output(screen: &mut Screen, (display, set): (&mut Option<Ring>, u64)) -> Present {
+    /// old ones — the screen rebuilt in place when the mode is another, and
+    /// all of it owed.
+    fn follow_output(screen: &mut Screen, (display, set): (&mut Option<Ring>, u64)) {
         let output = DisplayClient::new(RtDisplayTransport, SEAT_PRIMARY).query();
         let _ = hold_display(set, display, None);
         // A refused query is a lost seat, which the next drain observes.
         let Ok(Some(OutputMode { mode, refresh })) = output else {
-            return Present::Nothing;
+            return;
         };
         screen.set_refresh_rate(refresh);
         let rebuilt = if &mode == screen.mode() {
             None
         } else {
-            let Some(scanout) = Scanout::new(mode) else {
+            let Some(composer) = Composer::new(mode) else {
                 record(
                     SCREEN_UNAVAILABLE,
                     Level::Warn,
                     "greeter: the display's new mode describes no drawable screen",
                 );
-                return Present::Nothing;
+                return;
             };
-            Some(scanout)
+            Some(composer)
         };
         match frames_for(&mode) {
             Ok(ring) => {
@@ -540,27 +528,29 @@ mod program {
                         Level::Warn,
                         "greeter: the display's latches cannot be waited on",
                     );
-                    return Present::Nothing;
+                    return;
                 }
             }
             // It moved again, and that announcement brings the screen onto
             // where it went.
-            Err(FramesRefused::Configure(Errno::Stale)) => return Present::Nothing,
+            Err(FramesRefused::Configure(Errno::Stale)) => return,
             Err(refused) => {
                 record(SCREEN_UNAVAILABLE, Level::Warn, refused.reason());
-                return Present::Nothing;
+                return;
             }
         }
-        match rebuilt {
-            Some(scanout) => screen.adopt_scanout(scanout, tairix_rt::clock_get()),
-            None => screen.repaint(),
+        if let Some(composer) = rebuilt {
+            screen.adopt_mode(composer, tairix_rt::clock_get());
+        }
+        if let Some(ring) = display.as_mut() {
+            screen.take_display(ring);
         }
     }
 
-    /// The login screen on `scanout`, paced by `refresh`, asking through
+    /// The login screen drawn by `composer`, paced by `refresh`, asking through
     /// `courier`: its ribbon raised and painted across every online CPU, and
     /// its pointer drawn.
-    fn login_screen(scanout: Scanout, refresh: Option<RefreshRate>, courier: ToWorker) -> Screen {
+    fn login_screen(composer: Composer, refresh: Option<RefreshRate>, courier: ToWorker) -> Screen {
         // The ribbon is a night sky, so the column is drawn in the dark theme
         // whichever appearance the desktop defaults to: a dark ink on it
         // would be unreadable.
@@ -568,7 +558,7 @@ mod program {
         let _ = themes.set_appearance(Appearance::Dark);
         let online = tairix_procinfo::online_cpus(&IpcTransport);
         let mut screen = LoginScreen::new(
-            scanout,
+            composer,
             themes.active().clone(),
             Scale::ONE,
             (identity(), civil()),
@@ -627,10 +617,10 @@ mod program {
             Ok(first) => first,
             Err(code) => return code,
         };
-        let Some(scanout) = Scanout::new(mode) else {
+        let Some(composer) = Composer::new(mode) else {
             return fail(
                 EXIT_NO_DISPLAY,
-                "the queried mode describes no drawable screen, or no memory holds its frame",
+                "the queried mode describes no drawable screen, or no memory is left to draw one",
             );
         };
         let mut display = None;
@@ -668,13 +658,16 @@ mod program {
             );
         }
 
-        let mut screen = login_screen(scanout, refresh, ToWorker(Arc::clone(&worker)));
-        // The opening frame is the veil at full black, with the chrome already
-        // up behind it, so the screen appears out of the black the seat was
-        // handed over cleared to rather than snapping onto it; the park loop
-        // below runs the fade off the same deadline as every other animation.
-        let opening = screen.open(tairix_rt::clock_get(), wall_now());
-        let owed = show(&mut display, screen.frame(), opening);
+        let mut screen = login_screen(composer, refresh, ToWorker(Arc::clone(&worker)));
+        // The opening frame is full black, with the chrome already up behind
+        // it, so the screen appears out of the black the seat was handed over
+        // cleared to rather than snapping onto it; the park loop below runs the
+        // fade off the same deadline as every other animation.
+        if let Some(ring) = display.as_mut() {
+            screen.take_display(ring);
+        }
+        screen.open(tairix_rt::clock_get(), wall_now());
+        show(&mut display, &mut screen);
         record(SCREEN_READY, Level::Info, SCREEN_READY_MESSAGE);
 
         if tairix_rt::waitset_ctl(
@@ -687,23 +680,22 @@ mod program {
         {
             return fail(EXIT_NO_WAITSET, "the seat's input could not be waited on");
         }
-        park_loop(&mut screen, &mut display, (set, worker.wake()), owed)
+        park_loop(&mut screen, &mut display, (set, worker.wake()))
     }
 
     /// Serve the screen until it is finished, parking between wakes.
     ///
     /// Each round drains the seat, adopts whatever the authority has answered,
     /// wakes a sleeping display for whatever input reached it, brings the
-    /// clock, any lockout and the ribbon up to date, draws and presents what
-    /// all of that changed once, puts the display to sleep once the screen has
-    /// been left alone long enough, and then parks on `set` until input or an
-    /// answer arrives or the nearest of those falls due. A sleeping screen
-    /// arms no timer at all.
+    /// clock, any lockout and the ribbon up to date, shows what all of that
+    /// changed once, puts the display to sleep once the screen has been left
+    /// alone long enough, and then parks on `set` until input or an answer
+    /// arrives or the nearest of those falls due. A sleeping screen arms no
+    /// timer at all.
     fn park_loop(
         screen: &mut Screen,
         display: &mut Option<Ring>,
         (set, answered): (u64, &WorkerWake),
-        mut owed: Present,
     ) -> i32 {
         let mut told_unswitchable = false;
         let mut told_unwakeable = false;
@@ -714,11 +706,9 @@ mod program {
                     ring.take_events();
                 }
             }
-            let mut round = if token == DISPLAY_OUTPUT_TOKEN {
-                follow_output(screen, (display, set))
-            } else {
-                core::mem::replace(&mut owed, Present::Nothing)
-            };
+            if token == DISPLAY_OUTPUT_TOKEN {
+                follow_output(screen, (display, set));
+            }
             if token == AUTHORITY_TOKEN {
                 answered.drain();
             }
@@ -732,23 +722,18 @@ mod program {
                 );
             }
             if adopt_answers(screen) {
-                let verified = round.merged(screen.draw(), screen.mode());
-                let owed = show(display, screen.frame(), verified);
-                fade_out(screen, display, set, owed);
+                fade_out(screen, display, set);
                 return 0;
             }
             let now = tairix_rt::clock_get();
             let wall = wall_now();
             let woke = match display.as_mut() {
                 Some(ring) => screen.wake(ring, now, wall),
-                None => Ok(Present::Nothing),
+                None => Ok(false),
             };
             match woke {
-                Ok(Present::Nothing) => {}
-                Ok(opening) => {
-                    told_unwakeable = false;
-                    round = round.merged(opening, screen.mode());
-                }
+                Ok(false) => {}
+                Ok(true) => told_unwakeable = false,
                 Err(refusal) => {
                     if !told_unwakeable {
                         told_unwakeable = true;
@@ -763,8 +748,7 @@ mod program {
             // The clock, a running lockout and the ribbon ask the authority
             // nothing, so they add to the round's frame and to no verdict.
             screen.refresh(now, wall);
-            round = round.merged(screen.draw(), screen.mode());
-            owed = show(display, screen.frame(), round);
+            show(display, screen);
             let slept = display
                 .as_mut()
                 .and_then(|ring| screen.sleep_if_idle(ring, tairix_rt::clock_get()));
@@ -812,12 +796,9 @@ mod program {
     /// The seat's channels are still drained, though nothing acts on them:
     /// input left unread reads ready forever, and the park would return at
     /// once instead of pacing the fade.
-    fn fade_out(screen: &mut Screen, display: &mut Option<Ring>, set: u64, owed: Present) {
-        let opening = owed.merged(
-            screen.begin_session_fade(tairix_rt::clock_get()),
-            screen.mode(),
-        );
-        let mut owed = show(display, screen.frame(), opening);
+    fn fade_out(screen: &mut Screen, display: &mut Option<Ring>, set: u64) {
+        screen.begin_session_fade(tairix_rt::clock_get());
+        show(display, screen);
         for _ in 0..screen.session_fade_budget() {
             let Some(due) = screen.session_fade_due(tairix_rt::clock_get()) else {
                 return;
@@ -836,30 +817,36 @@ mod program {
                     ring.take_events();
                 }
             }
-            let darkened = screen.session_fade_step(tairix_rt::clock_get());
-            owed = show(
-                display,
-                screen.frame(),
-                owed.merged(darkened, screen.mode()),
-            );
+            screen.session_fade_step(tairix_rt::clock_get());
+            show(display, screen);
         }
     }
 
     /// The program's entry point.
     ///
     /// Exit codes: `0` once a secret is verified and the screen has faded to
-    /// black, and otherwise the bring-up code that names what was missing,
-    /// each stated on `stderr`.
+    /// black, or when the login service lets it go uncalled, and otherwise the
+    /// bring-up code that names what was missing, each stated on `stderr`.
     fn main() -> i32 {
         // This task drives a user-facing loop, so declare the frame it owes.
         // A debug image then reports any span that overruns, naming the call
         // that spent it; a shippable one arms nothing and answers zero, which
         // is why the result is not examined.
         let _ = tairix_rt::latency_watch(DEFAULT_FRAME_BUDGET_NS);
+        match called_to_the_screen() {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(_) => {
+                return fail(
+                    EXIT_NO_CALL,
+                    "the login service's call to the screen could not be waited for",
+                );
+            }
+        }
         if tairix_rt::display_acquire(SEAT_PRIMARY) < 1 {
             return fail(
                 EXIT_NO_SEAT,
-                "the seat is already held, so there is no screen to own",
+                "the seat is not this program's to take, so there is no screen to own",
             );
         }
         let code = session();

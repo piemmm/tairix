@@ -120,7 +120,8 @@ fn a_chooserless_question_shakes_and_fades() {
     let fade = span_of(MotionInteraction::SessionFade);
     surface.begin_session_fade(BOOT, &theme);
     assert_eq!(surface.motion_due(BOOT, RATE), Some(RATE.frame_ns()));
-    assert!(surface.advance(BOOT + fade / 4).redraw(), "it darkens");
+    surface.advance(BOOT + fade / 4);
+    assert!(surface.reveal() < u8::MAX, "it darkens");
     surface.advance(BOOT + fade);
     assert!(surface.session_fade_finished(), "and reaches black");
 }
@@ -661,24 +662,17 @@ fn the_veil_darkens_to_black() {
     assert_eq!(surface.reveal(), 0, "and it reaches full black");
 }
 
-/// A veil step changes no painted pixel, so it owes a blit and never a paint.
-///
-/// This is what keeps a screen fade off the paint path entirely: repainting
-/// chrome, text and both stages to change one strength is the cost the fade
-/// used to carry every frame.
+/// A veil step moves the strength the screen is shown at and no painted pixel, so it
+/// owes no repaint.
 #[test]
-fn a_veil_step_owes_a_blit_and_not_a_paint() {
+fn a_veil_step_owes_no_repaint() {
     let span = span_of(MotionInteraction::SessionFade);
     let theme = theme();
     let mut surface = AuthSurface::new("ann", "ann");
     let painted = render(&surface);
 
-    let opening = surface.begin_session_fade(0, &theme);
-    assert!(opening.redraw(), "the first veiled frame is owed");
-    assert!(!opening.paints(), "and it is a blit, not a paint");
-
-    let stepped = surface.advance(span / 2);
-    assert!(stepped.redraw() && !stepped.paints());
+    surface.begin_session_fade(0, &theme);
+    assert!(!surface.advance(span / 2).redraw());
     assert_eq!(
         render(&surface),
         painted,
@@ -733,7 +727,14 @@ fn a_second_begin_does_not_restart_the_fade() {
     surface.advance(span / 2);
     let half = render(&surface);
 
-    assert!(!surface.begin_session_fade(span / 2, &theme).redraw());
+    let reached = surface.reveal();
+    surface.begin_session_fade(span / 2, &theme);
+    assert_eq!(surface.reveal(), reached, "no brighter");
+    surface.advance(span);
+    assert!(
+        surface.session_fade_finished(),
+        "and over when it was to be"
+    );
     assert_eq!(render(&surface), half);
 }
 
@@ -751,7 +752,8 @@ fn a_veil_at_full_black_asks_for_no_further_frame() {
     assert!(surface.session_fade_finished());
     assert_eq!(surface.motion_due(BOOT + fade, RATE), None);
     assert_eq!(surface.motion_due(BOOT + fade * 2, RATE), None, "nor later");
-    assert!(!surface.advance(BOOT + fade * 2).redraw());
+    surface.advance(BOOT + fade * 2);
+    assert_eq!(surface.reveal(), 0, "and it stays black");
 }
 
 /// A reduced-motion theme's fade is over the moment it begins, so an owner
@@ -765,8 +767,8 @@ fn a_reduced_motion_fade_is_finished_at_once() {
     assert_eq!(surface.motion_due(0, RATE), None);
 }
 
-/// The surface says it has begun leaving from the first veiled frame, which
-/// is what an owner drawing a pointer over it reads to stop drawing one.
+/// The surface has begun leaving from the first veiled frame, which is where it
+/// stops answering input.
 #[test]
 fn a_surface_that_has_begun_leaving_says_so() {
     let span = span_of(MotionInteraction::SessionFade);
@@ -849,7 +851,9 @@ fn a_finished_veil_of_either_direction_asks_for_no_further_frame() {
         assert!(veil.finished());
         assert_eq!(veil.next_frame_in(BOOT + span, RATE), None);
         assert_eq!(veil.next_frame_in(BOOT + span * 2, RATE), None, "nor later");
-        assert!(!veil.advance(BOOT + span * 2), "and nothing moves");
+        let reached = veil.strength();
+        veil.advance(BOOT + span * 2);
+        assert_eq!(veil.strength(), reached, "and nothing moves");
     }
 }
 

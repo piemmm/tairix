@@ -265,6 +265,81 @@ fn a_console_handed_to_a_session_paints_and_owes_nothing_until_it_is_shown() {
     assert!(memory.lit());
 }
 
+/// A program's output that takes a cleared screen back says so, once for each
+/// clearing and for nothing else: not a kernel diagnostic, not a line kept for a
+/// presenter on its way until none is, and not the seat's own word.
+#[test]
+fn a_cleared_screen_taken_back_by_a_program_is_said_so_once() {
+    let (_memory, console, _) = attached(4, 2);
+    console.on_taken_back(wake);
+    console.write_output_bytes(b"shown");
+    console.set_surface(Surface::Blank);
+    console.write_bytes(b"logged");
+    assert_eq!(wakes(), 0);
+    console.write_output_bytes(b"x");
+    assert_eq!(wakes(), 1);
+    console.write_output_bytes(b"y");
+    assert_eq!(wakes(), 0, "it has the screen already");
+
+    console.set_surface(Surface::Hidden);
+    console.await_presenter(true);
+    console.set_surface(Surface::Blank);
+    console.write_output_bytes(b"kept");
+    assert_eq!(wakes(), 0);
+    console.await_presenter(false);
+    assert_eq!(wakes(), 1);
+
+    console.set_surface(Surface::Blank);
+    console.set_surface(Surface::Shown);
+    assert_eq!(wakes(), 0, "the seat knows what it did");
+}
+
+/// A CPU still running when another reports a fatal fault may be halfway through
+/// a hand-over: it may not clear the report away.
+#[test]
+fn a_fatal_reports_screen_is_nobodys_to_clear() {
+    let (memory, console, _) = attached(4, 2);
+    console.set_surface(Surface::Hidden);
+    console.write_bytes(b"why");
+    console.reclaim_surface();
+    let report = memory.read();
+    for surface in [Surface::Blank, Surface::Hidden] {
+        console.set_surface(surface);
+        assert_eq!(memory.read(), report);
+    }
+    console.write_bytes(b"!");
+    assert_ne!(memory.read(), report, "and the report goes on");
+}
+
+/// A screen kept dark for a presenter on its way owes its host nothing for what
+/// is written meanwhile, on the display it was cleared on or one found since,
+/// until nobody is coming.
+#[test]
+fn a_screen_kept_for_a_presenter_owes_its_host_nothing_until_none_is_coming() {
+    let console = FramebufferConsole::<HostPort>::new();
+    assert!(console.attach(Some(grid(8, 2))));
+    console.on_damage(wake);
+    console.set_surface(Surface::Hidden);
+    console.await_presenter(true);
+    console.set_surface(Surface::Blank);
+    let (first, at_first) = surface(8, 2);
+    assert_eq!(console.adopt(first.base, at_first, true, true), Ok(()));
+    let _ = (wakes(), console.take_damage());
+
+    console.write_output_bytes(b"x");
+    assert_eq!((wakes(), console.take_damage()), (0, None));
+    assert!(!first.lit());
+
+    let (second, at_second) = surface(10, 3);
+    assert_eq!(console.adopt(second.base, at_second, true, true), Ok(()));
+    let _ = (wakes(), console.take_damage());
+    assert!(!second.lit(), "a display found since is as dark");
+
+    console.await_presenter(false);
+    assert_eq!(wakes(), 1);
+    assert!(second.lit(), "what was written is on the screen");
+}
+
 #[test]
 fn a_new_host_surface_of_another_size_re_cuts_the_grid() {
     let console = FramebufferConsole::<HostPort>::new();

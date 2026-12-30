@@ -25,7 +25,7 @@ use tairix_kernel_sec::captable::{ProcessId, TaskCapabilities};
 use tairix_kernel_sec::identity::UserId;
 use tairix_kernel_virtio::KernelMmioMapper;
 use tairix_log::Event;
-use tairix_seat::SeatOwner;
+use tairix_seat::{Claimant, Grantee, Lease, SeatInstance, SeatOwner};
 
 use crate::surface::{frame, FB_BYTES, HEIGHT, STRIDE, WIDTH};
 
@@ -473,6 +473,22 @@ fn lifecycle<B: Board>(screen: &Screen<'_, B>) -> Result<(), Step> {
     Ok(())
 }
 
+/// Give `seat` to the process `client` alone and have it acquire.
+fn take(seats: &SeatRegistry, seat: u64, client: u64) -> Result<Lease, Errno> {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&client.to_be_bytes());
+    let instance = SeatInstance(bytes);
+    seats.give(seat, instance, Some(Grantee::Process(instance)))?;
+    seats.acquire(
+        seat,
+        Claimant {
+            owner: SeatOwner(client),
+            instance,
+            session: instance,
+        },
+    )
+}
+
 /// The present right follows the live seat lease (`plans/DISPLAY.md` D4): the
 /// owner presents, an administrative revoke has its next present refused
 /// before the surface is touched, and the new foreground's fresh lease
@@ -482,9 +498,7 @@ fn seat_lease<B: Board>(screen: &Screen<'_, B>) -> Result<(), Step> {
     // boot stack a witness runs on.
     static SEATS: SeatRegistry = SeatRegistry::new(&NULL_CONSOLE_INPUT);
     let seats = &SEATS;
-    let first = seats
-        .acquire(SEAT_PRIMARY, SeatOwner(CLIENT_A))
-        .map_err(|_| Step::OwnerAcquire)?;
+    let first = take(seats, SEAT_PRIMARY, CLIENT_A).map_err(|_| Step::OwnerAcquire)?;
     let owner_gate = seats.present_gate(SeatLease {
         seat_id: SEAT_PRIMARY,
         owner_task: CLIENT_A,
@@ -507,9 +521,7 @@ fn seat_lease<B: Board>(screen: &Screen<'_, B>) -> Result<(), Step> {
     )?;
     note("framebuffer-qemu: revoked present refused");
 
-    let second = seats
-        .acquire(SEAT_PRIMARY, SeatOwner(CLIENT_B))
-        .map_err(|_| Step::ForegroundAcquire)?;
+    let second = take(seats, SEAT_PRIMARY, CLIENT_B).map_err(|_| Step::ForegroundAcquire)?;
     if second.generation <= first.generation {
         return Err(Step::Generation);
     }
@@ -540,13 +552,11 @@ fn multi_seat<B: Board>(screen: &Screen<'_, B>) -> Result<(), Step> {
     if hotplug == SEAT_PRIMARY {
         return Err(Step::Attach);
     }
-    if seats.acquire(SEAT_PRIMARY, SeatOwner(CLIENT_A)).is_err() {
+    if take(seats, SEAT_PRIMARY, CLIENT_A).is_err() {
         return Err(Step::BootAcquire);
     }
-    let lease = seats
-        .acquire(hotplug, SeatOwner(CLIENT_B))
-        .map_err(|_| Step::HotplugAcquire)?;
-    if seats.acquire(hotplug, SeatOwner(CLIENT_A)) != Err(Errno::SeatBusy) {
+    let lease = take(seats, hotplug, CLIENT_B).map_err(|_| Step::HotplugAcquire)?;
+    if take(seats, hotplug, CLIENT_A) != Err(Errno::SeatBusy) {
         return Err(Step::HotplugBusy);
     }
     route_input(seats, hotplug)?;

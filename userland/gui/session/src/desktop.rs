@@ -283,6 +283,10 @@ pub enum DesktopAction {
     Refuse(GestureRefusal),
 }
 
+/// Why what depends on the installed programs is refused until they have been read.
+pub(crate) const PROGRAMS_UNKNOWN: &str =
+    "The installed applications are still being read; try again once they are.";
+
 /// A refused gesture, worded once for the alert the user reads and the line
 /// `stderr` records, with the system-log record it carries where it is one.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3061,7 +3065,7 @@ impl<S: DirectorySource> Desktop<S> {
         scale: Scale,
         theme: &Theme,
         now_ns: u64,
-        apps: &[AppAssociation],
+        apps: Option<&[AppAssociation]>,
         damage: &mut Region,
     ) -> DesktopOutcome {
         self.settle(layout);
@@ -3645,7 +3649,7 @@ impl<S: DirectorySource> Desktop<S> {
         &mut self,
         command: PinboardCommand,
         layout: &GridView,
-        apps: &[AppAssociation],
+        apps: Option<&[AppAssociation]>,
     ) -> DesktopOutcome {
         match command {
             PinboardCommand::Open => self.activate_selection(apps),
@@ -3831,7 +3835,7 @@ impl<S: DirectorySource> Desktop<S> {
         key: Key,
         pressed: bool,
         layout: &GridView,
-        apps: &[AppAssociation],
+        apps: Option<&[AppAssociation]>,
         damage: &mut Region,
     ) -> DesktopOutcome {
         if !pressed || !self.focused {
@@ -3892,7 +3896,7 @@ impl<S: DirectorySource> Desktop<S> {
     /// The one definition of "open the selection", so the menu's `Open` row,
     /// the `Enter` key, and a double-click can never disagree about what
     /// opening an icon means.
-    fn activate_selection(&self, apps: &[AppAssociation]) -> DesktopOutcome {
+    fn activate_selection(&self, apps: Option<&[AppAssociation]>) -> DesktopOutcome {
         if self.selection.len() > 1 {
             return DesktopOutcome::acting(DesktopAction::Refuse(GestureRefusal::new(
                 String::from("Nothing was opened"),
@@ -3911,7 +3915,9 @@ impl<S: DirectorySource> Desktop<S> {
     /// launches; a disk image is mounted, as the file manager mounts one; any
     /// other file launches the application the shared association model picks
     /// for it, opening the file. A file nothing is associated with is refused
-    /// with a stated reason and nothing else happens.
+    /// with a stated reason and nothing else happens, and so is any while `apps` is
+    /// `None`: the installed programs are still being read, and what opens it is not
+    /// known.
     ///
     /// A **shortcut** — a symbolic link on the desktop — acts on what it
     /// names: a folder or a file is opened through the link (the kernel
@@ -3923,7 +3929,7 @@ impl<S: DirectorySource> Desktop<S> {
     /// refused with its reason, never launched blind. A drive, or a shortcut
     /// to a volume, opens the volume where the storage catalog shows it while
     /// it is attached, and says it is not there otherwise.
-    fn activate(&self, index: usize, apps: &[AppAssociation]) -> DesktopOutcome {
+    fn activate(&self, index: usize, apps: Option<&[AppAssociation]>) -> DesktopOutcome {
         let Some(entry) = self.entries.get(index) else {
             return DesktopOutcome::ignored();
         };
@@ -3974,6 +3980,15 @@ impl<S: DirectorySource> Desktop<S> {
                 }))
             }
             EntryKind::File | EntryKind::Link(LinkTarget::File) => {
+                let Some(apps) = apps else {
+                    return DesktopOutcome::acting(DesktopAction::Refuse(GestureRefusal::new(
+                        format!(
+                            "\u{201c}{}\u{201d} was not opened",
+                            tairix_util::utf8::shown(entry.name())
+                        ),
+                        PROGRAMS_UNKNOWN,
+                    )));
+                };
                 match applications_for(entry.name(), entry.filetype(), apps).first() {
                     Some(app) => DesktopOutcome::acting(DesktopAction::Activate(launch_of(
                         app.bundle_path(),

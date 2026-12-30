@@ -52,7 +52,7 @@ filesystem's locks.
 | `Desktop` | `DesktopInfo` (200 B) | the seat's **live display lease** holder | every windowed app, through `lib/window` |
 | `Mounts` | none — the generation *is* the news | the kernel, from every `MountTable` mutation and every volume crossing into or out of its reserve | `files.app`'s places rail |
 | `MemoryPressure` | the band depth (1 B) | the kernel, from `MEM_STATS` | `lib/procinfo::pressure`, for every process holding a cache |
-| `DisplayLease` | the boot seat's lease word and its holder's login session (24 B) | the kernel, from its seat registry and capability table | the display service (`lib/display::service`), to release a configuration whose lease ended and light the display it left dark; the audio service, to mix only the holder's session into the seat's speakers; the cue authority, to apply only the holder's sound choices (`plans/SOUND.md` SND23); the wireless service, to know whose session is at the machine (`plans/WIRELESS.md` §4) |
+| `DisplayLease` | the boot seat's lease word and its holder's login session (24 B) | the kernel, from its seat registry and capability table | the display service (`lib/display::service`), to release a configuration whose lease ended and light the display it left dark; the audio service, to mix only the holder's session into the seat's speakers; the cue authority, to apply only the holder's sound choices (`plans/SOUND.md` SND23); the wireless service, to know whose session is at the machine (`plans/WIRELESS.md` §4); the login service, to call nobody to a screen its last holder has not left (`plans/DISPLAY.md` D14) |
 | `AudioCapture` | the capture streams moving frames (4 B) | the audio service, by its reserved rendezvous | the session's recording indicator, the Settings Sound pane |
 | `AudioDevices` | how many times a device or its controls changed (8 B) | the audio service, by its reserved rendezvous | the session, which remembers its user's controls; the Settings Sound pane |
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (8 B) | the network stack, by its reserved rendezvous | the Switchboard, which re-reads the interfaces it reports to the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
@@ -107,7 +107,8 @@ Authority carries **no new capability**:
   the read would only force applications to guess. The lease's history is what
   `SEAT_LIST` reports under `CAP_SYSINFO_HW`, so only the services that follow
   the seat — the processes bound to the reserved `DISPLAY_ENDPOINT`,
-  `AUDIO_ENDPOINT`, `SOUND_CUE_ENDPOINT` and `WLAN_ENDPOINT` — may read it,
+  `AUDIO_ENDPOINT`, `SOUND_CUE_ENDPOINT`, `WLAN_ENDPOINT` and
+  `SESSION_ENDPOINT` — may read it,
   subscribe to it, or be woken by it (`notice::may_observe`, the one
   definition the read, the subscription and the readiness scan share).
 
@@ -142,7 +143,8 @@ copy:
   rather than copied: four times the generation, plus the lease's phase —
   held, ended in a handover, or ended back to the text console. It only grows,
   so it is its own generation, and every acquire, release, revocation, dead
-  owner's reclaim, and console switch that ends a handover is one edge. The
+  owner's reclaim, and handover ended without a lease — by a console switch, or
+  by text taking the screen back — is one edge. The
   holder's login session is read from the capability table when the payload
   is, taken before the seat's lock, never after; it changes only with the
   holder, so it needs no edge of its own.

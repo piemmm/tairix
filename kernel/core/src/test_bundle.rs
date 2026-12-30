@@ -265,16 +265,20 @@ impl MemFs {
         }
     }
 
+    /// What the file `path` is, as a stat and its folder's listing both say.
+    fn file_kind(&self, path: &str) -> FileKind {
+        if self.links.contains(path) {
+            FileKind::Symlink
+        } else {
+            FileKind::Regular
+        }
+    }
+
     /// What `path` names in the map, as a stat that follows no swap reports
     /// it.
     fn entry_stat(&self, path: &str) -> Result<FileStat, Errno> {
         if let Some(body) = self.files.get(path) {
-            let kind = if self.links.contains(path) {
-                FileKind::Symlink
-            } else {
-                FileKind::Regular
-            };
-            return Ok(fixture_stat(kind, body.len() as u64));
+            return Ok(fixture_stat(self.file_kind(path), body.len() as u64));
         }
         if self.is_dir(path) {
             return Ok(fixture_stat(FileKind::Directory, 0));
@@ -324,7 +328,7 @@ impl MemFs {
             };
             let (kind, name, size) = match rest.split_once('/') {
                 Some((first, _)) => (FileKind::Directory, first, 0),
-                None => (FileKind::Regular, rest, body.len() as u64),
+                None => (self.file_kind(path), rest, body.len() as u64),
             };
             if !out.iter().any(|e| e.name == name) {
                 let name = concatenated(&[name]).ok_or(Errno::OutOfMemory)?;

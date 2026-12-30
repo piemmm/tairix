@@ -9,6 +9,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::num::NonZeroU64;
 
 use tairix_abi::display_ipc::{
     decode_buffer_reply, decode_configure_reply, decode_lent_reply, decode_mode_reply,
@@ -87,7 +88,7 @@ const CLOCK_STEP_NS: u64 = 1_000;
 
 /// A caller oracle scripted per test.
 struct MockSeat {
-    answer: Result<u64, Errno>,
+    answer: Result<Option<NonZeroU64>, Errno>,
     holds: Result<bool, Errno>,
     owns_port: bool,
     asked: Vec<(u64, u64)>,
@@ -96,7 +97,7 @@ struct MockSeat {
 impl MockSeat {
     fn live(generation: u64) -> Self {
         Self {
-            answer: Ok(generation),
+            answer: Ok(NonZeroU64::new(generation)),
             holds: Ok(false),
             owns_port: true,
             asked: Vec::new(),
@@ -105,7 +106,7 @@ impl MockSeat {
 }
 
 impl PeerFacts for MockSeat {
-    fn live_generation(&mut self, ticket: u64, seat_id: u64) -> Result<u64, Errno> {
+    fn standing(&mut self, ticket: u64, seat_id: u64) -> Result<Option<NonZeroU64>, Errno> {
         self.asked.push((ticket, seat_id));
         self.answer
     }
@@ -630,6 +631,52 @@ fn query_returns_the_mode_to_the_live_owner_only() {
     }
 }
 
+/// A party the seat is given to and has yet to take is told what its display
+/// runs and is refused everything else, the driver never asked.
+#[test]
+fn a_party_waiting_for_its_seat_learns_its_screen_and_nothing_more() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.cursor = Some(CURSOR);
+    rig.seat.answer = Ok(None);
+    assert_eq!(
+        rig.query(),
+        Ok(Some(OutputMode {
+            mode: MODE,
+            refresh: None
+        }))
+    );
+    let refused = Some(Errno::SeatNotOwner);
+    let buffer = BufferId::new(1).expect("an id");
+    assert_eq!(rig.configure().err(), refused);
+    assert_eq!(rig.planes().err(), refused);
+    assert_eq!(rig.alloc(2, 2).err(), refused);
+    assert_eq!(rig.lend().err(), refused);
+    assert_eq!(rig.free(buffer).err(), refused);
+    assert_eq!(rig.present(buffer, &[full()]).err(), refused);
+    assert_eq!(rig.present_layers(&[layer(buffer, 1, 1)]).err(), refused);
+    assert_eq!(rig.set_power(DisplayPower::Off).err(), refused);
+    for request in [
+        DisplayRequest::SetCursor {
+            seat_id: SEAT,
+            buffer,
+            hot_x: 0,
+            hot_y: 0,
+        },
+        DisplayRequest::MoveCursor {
+            seat_id: SEAT,
+            x: 0,
+            y: 0,
+        },
+        DisplayRequest::HideCursor { seat_id: SEAT },
+    ] {
+        assert_eq!(rig.status(&request).err(), refused, "{request:?}");
+    }
+    assert!(!rig.server.is_configured());
+    assert!(rig.display.live.is_empty() && rig.display.powered.is_empty());
+    assert!(rig.display.cursor_ops.is_empty() && rig.delivery.grants.is_empty());
+}
+
 #[test]
 fn a_query_carries_the_rate_the_device_states_and_none_without_an_output() {
     let mut rig = Rig::new();
@@ -841,7 +888,7 @@ fn frames_go_stale_while_the_output_runs_another_mode_and_serve_again_after() {
 fn frames_are_bound_to_the_lease_that_configured_them() {
     let mut rig = Rig::new();
     let frames = rig.frames();
-    rig.seat.answer = Ok(2);
+    rig.seat.answer = Ok(NonZeroU64::new(2));
     assert_eq!(
         rig.present(frames[0], &[full()]).err(),
         Some(Errno::NotFound)
@@ -853,7 +900,7 @@ fn frames_are_bound_to_the_lease_that_configured_them() {
     );
     rig.seat.answer = Err(Errno::SeatNotOwner);
     assert_eq!(rig.alloc(2, 2).err(), Some(Errno::SeatNotOwner));
-    rig.seat.answer = Ok(1);
+    rig.seat.answer = Ok(NonZeroU64::new(1));
     assert!(
         rig.present(frames[0], &[full()]).is_ok(),
         "refusing a stranger left the owner presenting"
@@ -1048,6 +1095,28 @@ fn a_later_latch_takes_the_place_of_one_still_owed() {
     assert_eq!(rig.redeliver(), Latch::Idle, "nothing more is owed");
 }
 
+/// A screen cleared for a presenter that never comes goes back to the text
+/// console when the seat says it has, once, so what was cleared never stays dark
+/// over a text login; and a presenter that does come is not disturbed by it.
+#[test]
+fn a_screen_cleared_for_a_presenter_that_never_comes_goes_back_to_text() {
+    let mut rig = Rig::new();
+    let text = DisplayLease::ended(1, ReleaseSurface::Text);
+    rig.lease_moved(text);
+    assert!(rig.display.released.is_empty(), "it was never cleared");
+
+    let _ = rig.frames();
+    rig.lease_moved(DisplayLease::ended(1, ReleaseSurface::Handover));
+    rig.lease_moved(DisplayLease::ended(1, ReleaseSurface::Handover));
+    assert_eq!(rig.display.released, [ReleaseSurface::Handover]);
+    rig.lease_moved(text);
+    rig.lease_moved(text);
+    assert_eq!(
+        rig.display.released,
+        [ReleaseSurface::Handover, ReleaseSurface::Text]
+    );
+}
+
 /// A present released at its deadline is overdue however its latch fares; an
 /// owed latch whose port's room cannot be watched is posted on the retry
 /// instead, and one owed to a presenter whose lease ended is owed no more.
@@ -1117,7 +1186,7 @@ fn frames_are_lent_to_the_configuration_as_buffers_of_its_own() {
     let _ = rig.frames();
     rig.seat.answer = Err(Errno::SeatNotOwner);
     assert_eq!(rig.lend().err(), Some(Errno::SeatNotOwner));
-    rig.seat.answer = Ok(1);
+    rig.seat.answer = Ok(NonZeroU64::new(1));
     let before = rig.delivery.grants.len();
     let lent = rig.lend().expect("lent");
     assert_eq!((lent.stride_bytes, lent.grantor), (20, DRIVER));
@@ -1352,10 +1421,10 @@ fn the_configured_owner_switches_its_display_off_and_on() {
     rig.frames();
     assert_eq!(rig.set_power(DisplayPower::Off), Ok(()));
     assert_eq!(rig.set_power(DisplayPower::On), Ok(()));
-    rig.seat.answer = Ok(5);
+    rig.seat.answer = Ok(NonZeroU64::new(5));
     assert_eq!(rig.set_power(DisplayPower::Off), Err(Errno::NotFound));
     rig.display.power_refusal = Some(DriverError::Unsupported);
-    rig.seat.answer = Ok(1);
+    rig.seat.answer = Ok(NonZeroU64::new(1));
     assert_eq!(rig.set_power(DisplayPower::Off), Err(Errno::NotImplemented));
 }
 
@@ -1403,7 +1472,7 @@ fn the_same_presenter_reconfiguring_keeps_its_screen_and_a_new_one_takes_it_over
     assert!(second
         .iter()
         .all(|frame| !rig.display.freed.contains(frame)));
-    rig.seat.answer = Ok(2);
+    rig.seat.answer = Ok(NonZeroU64::new(2));
     rig.frames();
     assert_eq!(rig.display.released, vec![ReleaseSurface::Handover]);
 }

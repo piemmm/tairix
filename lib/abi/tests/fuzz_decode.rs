@@ -76,7 +76,7 @@ use tairix_abi::pinboard_ipc::{
 use tairix_abi::power::PowerAction;
 use tairix_abi::process::{
     FdWire, ProcessStart, ProcessStartHeader, SpawnAttach, SpawnLimits, SpawnSession, StringSlot,
-    SPAWN_ATTACH_LEN, STD_STREAM_COUNT,
+    SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT, STD_STREAM_COUNT,
 };
 use tairix_abi::reply::decode_status_reply;
 use tairix_abi::rlimit::ResourceLimit;
@@ -2534,9 +2534,10 @@ fn key_edges_with_flipped_bits_round_trip_or_are_refused() {
 }
 
 /// Every bit of every canonical attach-block shape, flipped: each result is
-/// refused or round-trips, and a sandbox block never parses with any session
-/// but the one anchored at its owner. Random bytes almost never reach this far
-/// into the parser, since the length and version must match first.
+/// refused or round-trips, a sandbox block never parses with any session but
+/// the one anchored at its owner, and a seat is only ever given to a login
+/// session the child founds. Random bytes almost never reach this far into the
+/// parser, since the length and version must match first.
 #[test]
 fn spawn_attach_blocks_with_flipped_bits_round_trip_or_are_refused() {
     let explicit = [
@@ -2576,6 +2577,12 @@ fn spawn_attach_blocks_with_flipped_bits_round_trip_or_are_refused() {
             console: 2,
             ..SpawnAttach::INHERIT
         },
+        SpawnAttach {
+            session: SpawnSession::New,
+            target_uid: 1000,
+            ..SpawnAttach::INHERIT
+        }
+        .with_seat(3),
     ];
     for shape in shapes {
         let canonical = shape.to_le_bytes();
@@ -2587,6 +2594,10 @@ fn spawn_attach_blocks_with_flipped_bits_round_trip_or_are_refused() {
             if let Ok(parsed) = SpawnAttach::parse(&flipped) {
                 if parsed.is_sandbox() {
                     assert_eq!(parsed.session, SpawnSession::Anchored, "bit {bit}");
+                }
+                if parsed.given_seat().is_some() {
+                    assert_eq!(parsed.session, SpawnSession::New, "bit {bit}");
+                    assert_ne!(parsed.target_uid, SPAWN_UID_INHERIT, "bit {bit}");
                 }
             }
         }

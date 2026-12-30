@@ -47,7 +47,7 @@ blocking I/O an interactive surface may not perform.
 | `Desktop` | `DesktopInfo` (200 bytes) | the holder of a seat's live display lease | every windowed application |
 | `Mounts` | none — the generation *is* the news | the kernel, on every mount-table mutation and every change to the volume behind a mount | the file manager's places rail, PID 1, the device manager, and login's text prompt, which re-checks whether a graphical login can start |
 | `MemoryPressure` | the band depth (1 byte) | the kernel, from the pressure gauge | any process holding a reclaimable cache |
-| `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display, audio and wireless services and the cue authority alone |
+| `DisplayLease` | the boot seat's lease word and its holder's login session (`DisplayLease`, 24 bytes) | the kernel, from its seat registry | the display, audio and wireless services, the cue authority and the login service alone |
 | `AudioCapture` | the capture streams moving frames (`u32`, 4 bytes) | the audio service | the session's recording indicator |
 | `AudioDevices` | how many times a device or its controls changed (`u64`, 8 bytes) | the audio service | the session, which remembers its user's controls |
 | `Network` | how many times an interface's presence, link, addresses, address states or the servers its leases name changed (`u64`, 8 bytes) | the network stack | the Switchboard, which re-reads the interfaces for the bar's network signal; the clock service, which reads the time servers the network offers again; `ping`, `traceroute` and `telnet`, which wait on it for a route rather than a timer |
@@ -143,8 +143,8 @@ stays behind the display service's lease-gated `Query`.
 is what the seat inventory reports only under `CAP_SYSINFO_HW`. It is read,
 subscribed to and woken for only by the services that follow the seat, the
 processes bound to the reserved `DISPLAY_ENDPOINT`, `AUDIO_ENDPOINT`,
-`SOUND_CUE_ENDPOINT` and `WLAN_ENDPOINT` — binds only a privileged service can
-make — and anyone
+`SOUND_CUE_ENDPOINT`, `WLAN_ENDPOINT` and `SESSION_ENDPOINT` — binds only a
+privileged service can make — and anyone
 else is refused `PermissionDenied`. A member whose owner has since given the
 rendezvous up reports nothing more.
 
@@ -172,8 +172,9 @@ Each generation comes from its topic's own source of truth:
   already was, changed nothing and bumps nothing.
 - `DisplayLease`'s is the lease word itself — four times the boot seat's lease
   generation, plus its phase: held, ended in a handover, or ended back to the
-  text console — which only grows, so every acquire, every end, and a console
-  switch that ends a handover is one edge. The payload adds the login session
+  text console — which only grows, so every acquire, every end, and a handover
+  ended without a lease, by a console switch or by text taking the screen back,
+  is one edge. The payload adds the login session
   the holder lies within (`DisplayLease::session`), which changes only with
   the holder. The display service releases a configuration whose lease has
   ended, and lights the display it left dark, without waiting for anyone to

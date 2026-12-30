@@ -207,7 +207,9 @@ impl CapabilityId {
     /// The gate on the `display_acquire` / `display_release` syscalls
     /// (`abi-v1` numbers 23 / 24): the compositing window manager holds
     /// this capability and acquires the seat when it takes over the
-    /// screen. The kernel records the **kernel-attested caller** as the
+    /// screen. Holding it is not a claim on one: only the party a seat is
+    /// given to may take it ([`SEAT_ADMIN`](Self::SEAT_ADMIN)). The kernel
+    /// records the **kernel-attested caller** as the
     /// seat owner and checks that owner on every ownership-changing call:
     /// a `display_acquire` while another task holds the seat is refused
     /// (`SeatBusy`) rather than displacing the holder — even when both
@@ -395,18 +397,20 @@ impl CapabilityId {
     /// ring-0 attack surface down while the kernel stays the identity
     /// authority (no ambient authority; fail closed).
     pub const SYSINFO_INTROSPECT: Self = Self(32);
-    /// Administer **all seats**: switch which session is foreground across
+    /// Administer **all seats**: say who may take each (`seat_give`, and a
+    /// spawn's [`SPAWN_FLAG_SEAT`](crate::SPAWN_FLAG_SEAT), `plans/DISPLAY.md`
+    /// D14), switch which session is foreground across
     /// every seat and forcibly revoke another principal's seat lease
-    /// (`seat_switch` / `seat_revoke`, `plans/DISPLAY.md` D3).
+    /// (`seat_switch` / `seat_revoke`, D3).
     ///
     /// This is the seat-multiplexing authority — the `chvt`/`logind`
     /// equivalent — and it guards a *group* of resources (every seat, every
     /// session's focus), not one surface: `CAP_DISPLAY` owns a single seat's
     /// lease, the `CAP_INPUT_*` pair route input, and none of them can evict
     /// another principal's lease or retarget a seat's foreground console.
-    /// Its sole intended holder is the seat-manager service (`seatmgr`),
-    /// introduced in the same change as the two syscalls that enforce this
-    /// capability. Every switch and revoke is a security-relevant ownership
+    /// Its holders are the seat-manager service (`seatmgr`) and the login
+    /// service, which gives the screen to each session it starts or resumes.
+    /// Every gift, switch and revoke is a security-relevant ownership
     /// change and is audit-logged with a stable event id; the evicted
     /// owner's next owner-gated call fails closed with the distinct
     /// `SeatRevoked` refusal, so the loss is observable, never silent.

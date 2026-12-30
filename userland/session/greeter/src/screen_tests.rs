@@ -1,19 +1,22 @@
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 
 use tairix_abi::driver::display::{
-    DamageRect, DisplayFormat, DisplayMode, DisplayPower, RefreshRate,
+    AccelCaps, AccelLayer, BufferId, DamageList, DamageRect, DisplayFormat, DisplayMode,
+    DisplayPower, RefreshRate,
 };
 use tairix_abi::input::{PointerButtonCode, PointerInput};
 use tairix_abi::session_ipc::{SessionRequest, SessionVerdict};
 use tairix_abi::time::{Duration64, Time64, NANOS_PER_SEC_U64};
 use tairix_abi::{DriverError, Errno, NO_TIMEOUT_NS};
 use tairix_cursor::{CursorImage, PlacedCursor};
-use tairix_display::ChannelOrder;
-use tairix_display::Presenter;
-use tairix_display::SwitchedOff;
-use tairix_geometry::{Point, Rect, Scale};
+use tairix_display::{
+    fitted_damage, scanout_len, Base, BaseFrame, ChannelOrder, DrawInPlace, LayerPresenter,
+    Presenter, SwitchedOff,
+};
+use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_greeter::{AccountTile, Verdict};
 use tairix_input::{InputEvent, Key, Modifiers, NamedKey};
 use tairix_raster::Pixel;
@@ -23,13 +26,44 @@ use tairix_theme::{MotionInteraction, Theme};
 use super::LoginScreen;
 use crate::accounts::SessionTransport;
 use crate::cursor::pointer_image;
-use crate::frame::{rect_of, Present, Scanout};
+use crate::frame::Composer;
 use crate::test_courier::Inline;
 use crate::verify::Answer;
 use crate::wait::ENERGY_SAVING_AFTER_NS;
 use tairix_abi::time::NANOS_PER_SEC_U64 as SEC;
 
 const SECRET: &str = "open-sesame";
+
+/// What one showing of the screen put on its display.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Present {
+    Nothing,
+    /// These parts of the frame, drawn again.
+    Region(DamageList),
+    /// The whole of it.
+    Whole,
+}
+
+impl Present {
+    /// The present of what `damage` names of a `screen`.
+    fn of(damage: &Region, screen: Rect) -> Self {
+        match fitted_damage(damage) {
+            None => Self::Nothing,
+            Some(_) if damage.rects() == [screen] => Self::Whole,
+            Some(list) => Self::Region(list),
+        }
+    }
+}
+
+/// `damage` as a geometry rectangle.
+fn rect_of(damage: DamageRect) -> Rect {
+    Rect::new(
+        i32::try_from(damage.x).expect("a small screen"),
+        i32::try_from(damage.y).expect("a small screen"),
+        damage.width_px,
+        damage.height_px,
+    )
+}
 
 /// What a park round holding one input did: the step it took, and the frame
 /// the round then drew.
@@ -49,8 +83,84 @@ impl Drawn {
     };
 }
 
-/// The screen as these tests run it: its authority carried at once.
-type Login = LoginScreen<Inline<Authority>>;
+/// The screen as these tests run it, its authority carried at once, on a display of
+/// its own.
+struct Login {
+    screen: LoginScreen<Inline<Authority>>,
+    panel: Panel,
+}
+
+impl Deref for Login {
+    type Target = LoginScreen<Inline<Authority>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.screen
+    }
+}
+
+impl DerefMut for Login {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.screen
+    }
+}
+
+impl Login {
+    /// Show what the screen owes, answering what that put on the display.
+    fn draw(&mut self) -> Present {
+        self.panel.took = Present::Nothing;
+        self.screen.show(&mut self.panel);
+        self.panel.took
+    }
+
+    /// The bytes the display scans.
+    fn frame(&self) -> &[u8] {
+        &self.panel.frame
+    }
+
+    /// Put the screen up on `panel`, which records what comes after.
+    fn show_on(&mut self, panel: Panel) {
+        self.panel = panel;
+        self.screen.take_display(&mut self.panel);
+        self.draw();
+        self.panel.seen.clear();
+    }
+
+    /// Show all of the screen again.
+    fn repaint(&mut self) -> Present {
+        self.screen.owed = tairix_controls::damage::Repaint::Whole;
+        self.draw()
+    }
+
+    fn open(&mut self, now_ns: u64, wall: Option<Time64>) -> Present {
+        self.screen.open(now_ns, wall);
+        self.draw()
+    }
+
+    fn begin_session_fade(&mut self, now_ns: u64) -> Present {
+        self.screen.begin_session_fade(now_ns);
+        self.draw()
+    }
+
+    fn session_fade_step(&mut self, now_ns: u64) -> Present {
+        self.screen.session_fade_step(now_ns);
+        self.draw()
+    }
+
+    fn sleep_if_idle(&mut self, now_ns: u64) -> Option<SwitchedOff> {
+        self.screen.sleep_if_idle(&mut self.panel, now_ns)
+    }
+
+    /// Wake the display for input it slept through, then show what the screen owes.
+    fn wake(&mut self, now_ns: u64) -> Result<Present, DriverError> {
+        let woke = self.screen.wake(&mut self.panel, now_ns, None)?;
+        let present = self.draw();
+        assert!(
+            woke || present == Present::Nothing,
+            "a sleeping screen drew"
+        );
+        Ok(present)
+    }
+}
 
 /// The rest of a park round holding one input, which has been applied: every
 /// answer the authority has given adopted, then the frame drawn.
@@ -161,8 +271,8 @@ fn screen(accounts: Vec<AccountTile>, authority: Authority) -> Login {
 }
 
 fn screen_in(accounts: Vec<AccountTile>, authority: Authority, theme: Theme) -> Login {
-    LoginScreen::new(
-        Scanout::new(mode()).expect("a valid mode"),
+    let screen = LoginScreen::new(
+        Composer::new(mode()).expect("a valid mode"),
         theme,
         Scale::ONE,
         (
@@ -172,7 +282,11 @@ fn screen_in(accounts: Vec<AccountTile>, authority: Authority, theme: Theme) -> 
         accounts,
         Inline::new(authority),
         alloc::boxed::Box::new(tairix_parallel::Serial),
-    )
+    );
+    Login {
+        screen,
+        panel: Panel::switchable(),
+    }
 }
 
 /// The shipped theme with reduced motion: every animation lands at once.
@@ -311,8 +425,7 @@ fn covers(present: Present, rect: Rect) -> bool {
             let covered: u64 = list
                 .rects()
                 .iter()
-                .filter_map(|part| rect_of(*part))
-                .map(|part| area(part.intersection(&rect)))
+                .map(|part| area(rect_of(*part).intersection(&rect)))
                 .sum();
             covered == area(rect)
         }
@@ -345,12 +458,17 @@ const MARK: Pixel = Pixel {
 
 /// A screen with its pointer and its first frame already up.
 fn ready() -> Login {
+    ready_on(Panel::switchable())
+}
+
+/// [`ready`], on `panel`.
+fn ready_on(panel: Panel) -> Login {
     let mut login = screen(
         vec![AccountTile::new("Ann Example", "ann")],
         Authority::accepting("ann", SECRET),
     );
     login.set_pointer(arrow());
-    login.repaint();
+    login.show_on(panel);
     login
 }
 
@@ -428,7 +546,7 @@ fn the_opening_frame_is_black_and_the_chooser_appears_out_of_it() {
         Authority::accepting("ann", SECRET),
     );
 
-    let opening = login.begin_entry_fade(0);
+    let opening = login.open(0, None);
     assert!(covers(opening, login.screen()), "the whole screen is shown");
 
     let (x, y) = (mode().width_px / 2, mode().height_px / 2);
@@ -457,27 +575,25 @@ fn the_opening_frame_is_black_and_the_chooser_appears_out_of_it() {
     );
 }
 
-/// A veil step re-blits the surface it already holds and never paints it
-/// again.
-///
-/// The veil is a flat black field over everything, so painting it in would
-/// have meant redrawing the chrome, both stages and every glyph and shadow to
-/// change one number — the whole cost of a screen, once per frame of a fade.
-/// The stamp is what proves the paint did not happen: a paint writes every
-/// pixel, so a surviving stamp is a surface that was not painted.
+/// A step of the fade draws the surface it already holds again, dimmer, and never
+/// paints it: a paint writes every pixel, so a surviving stamp is a surface that was
+/// not painted.
 #[test]
-fn a_veil_step_reblits_the_surface_and_never_repaints_it() {
+fn a_fade_step_draws_the_surface_again_and_never_repaints_it() {
     let mut login = ready();
-    login.repaint();
     stamp(&mut login, centre());
+    login.repaint();
     let before = login.frame().to_vec();
 
-    let opening = login.begin_session_fade(0);
-    assert!(covers(opening, login.screen()), "the whole screen is shown");
+    assert_eq!(
+        login.begin_session_fade(0),
+        Present::Nothing,
+        "undimmed yet"
+    );
     let Some(due) = login.session_fade_due(0) else {
         panic!("the shipped theme animates the session fade");
     };
-    login.session_fade_step(due);
+    assert_eq!(login.session_fade_step(due), Present::Whole);
 
     assert_eq!(
         kept(&login, centre()),
@@ -559,15 +675,13 @@ fn a_reduced_motion_screen_opens_on_the_chooser() {
         still(),
     );
 
-    assert_eq!(login.begin_entry_fade(0), Present::Nothing);
+    let opening = login.open(0, None);
+    assert!(covers(opening, login.screen()));
     assert_eq!(
         login.park_timeout(0, None),
         resting(0),
         "nothing but the display's sleep is armed"
     );
-
-    let opening = login.repaint();
-    assert!(covers(opening, login.screen()));
     assert!(
         brightness(login.frame(), mode().width_px / 2, 0) > 0,
         "the screen it opens on is the chooser, not the black"
@@ -578,6 +692,7 @@ fn a_reduced_motion_screen_opens_on_the_chooser() {
         Authority::accepting("ann", SECRET),
         still(),
     );
+    plain.refresh(0, None);
     plain.repaint();
     assert!(
         differing(login.frame(), plain.frame()).is_empty(),
@@ -601,8 +716,7 @@ fn a_verified_secret_fades_the_screen_to_black() {
     let start = settled_ns();
     refreshed(&mut login, start, None);
 
-    let opening = login.begin_session_fade(start);
-    assert_ne!(opening, Present::Nothing, "the fade has a first frame");
+    login.begin_session_fade(start);
     assert!(!login.session_fade_finished());
 
     let (x, y) = (mode().width_px / 2, mode().height_px / 2);
@@ -724,19 +838,22 @@ fn input_during_the_fade_is_ignored() {
     }
 }
 
-/// A reduced-motion theme has nothing to fade: the screen leaves at once,
-/// with no extra frame presented.
+/// A reduced-motion theme has nothing to fade: the screen is black in one frame,
+/// pointer and all, and leaves on it.
 #[test]
-fn a_reduced_motion_fade_leaves_at_once() {
+fn a_reduced_motion_fade_is_black_at_once() {
     let mut login = screen_in(
         vec![AccountTile::new("Ann Example", "ann")],
         Authority::accepting("ann", SECRET),
         still(),
     );
+    login.set_pointer(arrow());
     login.repaint();
     assert!(offer(&mut login, SECRET, 0).verified);
+    assert!(!is_black(login.frame()));
 
-    assert_eq!(login.begin_session_fade(0), Present::Nothing);
+    assert_eq!(login.begin_session_fade(0), Present::Whole);
+    assert!(is_black(login.frame()));
     assert!(login.session_fade_finished());
     assert_eq!(login.session_fade_due(0), None);
 }
@@ -754,117 +871,47 @@ fn about_to_leave() -> (Login, u64) {
     (login, start)
 }
 
-/// The pointer leaves with the screen it belonged to. From the first veiled
-/// frame nothing is drawn for it: the verdict is given, input is no longer
-/// answered, and a bright arrow over the black would point at nothing.
+/// The pointer fades with the screen it lies on, so no bright arrow is left over the
+/// black, and it is gone when the screen is.
 #[test]
-fn the_pointer_is_gone_from_the_first_veiled_frame() {
+fn the_pointer_fades_with_the_screen() {
     let (mut login, start) = about_to_leave();
-    assert!(
-        !drawn_over(&login).is_empty(),
-        "the arrow is on the frame to begin with"
-    );
-
-    login.begin_session_fade(start);
-
-    assert_eq!(
-        drawn_over(&login),
-        Vec::new(),
-        "the veiled frame is the veiled surface and nothing over it"
-    );
-}
-
-/// The frame the pointer leaves on repaints where it sat, so no arrow can
-/// be left burned into the presented bytes.
-#[test]
-fn the_frame_the_pointer_leaves_on_repaints_where_it_sat() {
-    let (mut login, start) = about_to_leave();
-    let sat = cursor_rect(&arrow(), centre().0, centre().1).intersection(&login.screen());
-    assert!(!sat.is_empty(), "the arrow is on the screen");
     let ink = drawn_over(&login);
-    let before = login.frame().to_vec();
+    let &(x, y) = ink
+        .iter()
+        .max_by_key(|(x, y)| brightness(login.frame(), on_screen(*x), on_screen(*y)))
+        .expect("the arrow is on the frame");
+    let (x, y) = (on_screen(x), on_screen(y));
+    let mut last = brightness(login.frame(), x, y);
+    assert!(last > 0, "a bright pixel of the arrow");
 
-    let opening = login.begin_session_fade(start);
-
-    assert!(
-        covers(opening, sat),
-        "{opening:?} does not present the {sat:?} the arrow sat on"
-    );
-    // The veil opens fully transparent, so the only pixels this frame can
-    // change are the ones the arrow was inking — and it changes all of them.
-    assert_eq!(
-        differing(&before, login.frame()),
-        ink,
-        "the frame changed somewhere other than where the arrow was"
-    );
+    login.begin_session_fade(start);
+    let mut now = start;
+    while let Some(due) = login.session_fade_due(now) {
+        now += due;
+        login.session_fade_step(now);
+        let shown = brightness(login.frame(), x, y);
+        assert!(shown <= last, "the arrow brightened");
+        last = shown;
+    }
+    assert_eq!(last, 0, "and it is gone with the screen");
 }
 
-/// The pointer still tracks while the screen leaves; it is only not drawn.
-/// Nothing is presented for a move nobody can see.
+/// The pointer goes on following the hand while the screen leaves.
 #[test]
-fn a_move_during_the_fade_presents_nothing_and_still_tracks_the_pointer() {
+fn a_move_during_the_fade_carries_the_pointer() {
     let (mut login, start) = about_to_leave();
     login.begin_session_fade(start);
-    let veiled = login.frame().to_vec();
 
     let corner = (30, 30);
     let step = point(&mut login, &moved_from(centre(), corner), start);
 
-    assert_eq!(step.present, Present::Nothing, "a move nobody can see");
-    assert_eq!(login.frame(), veiled.as_slice(), "and nothing was drawn");
+    let landed = cursor_rect(&arrow(), corner.0, corner.1);
+    assert!(covers(step.present, landed), "{:?}", step.present);
     assert_eq!(login.cursor.at(), Point::new(corner.0, corner.1));
     assert_eq!(
         login.pointer.as_ref().map(PlacedCursor::bounds),
-        Some(cursor_rect(&arrow(), corner.0, corner.1)),
-        "the artwork followed the position it is not drawn at"
-    );
-}
-
-/// Only the screen leaving hides the pointer. A screen animating for any
-/// other reason — a refused attempt shaking, a lockout counting down —
-/// draws it exactly where it sits, as it always did.
-#[test]
-fn an_unveiled_screen_still_draws_its_pointer() {
-    let mut login = ready();
-    let sits = cursor_rect(&arrow(), centre().0, centre().1);
-    let confined = |ink: &[(i32, i32)]| {
-        assert!(!ink.is_empty(), "the arrow is drawn");
-        for (x, y) in ink {
-            assert!(
-                sits.contains(Point::new(*x, *y)),
-                "({x}, {y}) is drawn outside the cursor at {sits:?}"
-            );
-        }
-    };
-    confined(&drawn_over(&login));
-
-    assert!(!offer(&mut login, "wrong", 0).verified);
-    refreshed(&mut login, RefreshRate::ASSUMED.frame_ns(), None);
-    login.repaint();
-    confined(&drawn_over(&login));
-}
-
-/// A reduced-motion theme has no veil to present, so the screen leaves on
-/// the frame it was already showing — pointer and all. There is no veiled
-/// frame for the arrow to be absent from.
-#[test]
-fn a_reduced_motion_fade_leaves_the_frame_as_it_was() {
-    let mut login = screen_in(
-        vec![AccountTile::new("Ann Example", "ann")],
-        Authority::accepting("ann", SECRET),
-        still(),
-    );
-    login.set_pointer(arrow());
-    login.repaint();
-    assert!(offer(&mut login, SECRET, 0).verified);
-    login.repaint();
-    let showing = login.frame().to_vec();
-
-    assert_eq!(login.begin_session_fade(0), Present::Nothing);
-    assert_eq!(login.frame(), showing.as_slice());
-    assert!(
-        !drawn_over(&login).is_empty(),
-        "the arrow is still on the frame the screen leaves on"
+        Some(landed)
     );
 }
 
@@ -890,6 +937,38 @@ fn a_refusal_puts_its_lockout_on_the_screen_and_keeps_asking() {
         "the notice presents the lockout, got {:?}",
         login.notice()
     );
+}
+
+/// The answer to an offer the user stepped back from is not theirs to read any more, but
+/// its lockout is: it is on the screen at once where that account was picked again.
+#[test]
+fn a_late_refusals_lockout_is_shown_to_the_account_picked_again() {
+    let mut login = screen(
+        vec![
+            AccountTile::new("Ann Example", "ann"),
+            AccountTile::new("Bo Example", "bo"),
+        ],
+        Authority::accepting("bo", SECRET),
+    );
+    login.repaint();
+    for event in [
+        key(NamedKey::Enter),
+        typed('x'),
+        key(NamedKey::Enter),
+        key(NamedKey::Escape),
+        key(NamedKey::Enter),
+    ] {
+        login.on_input(&event, 0);
+    }
+    assert_eq!(login.surface.selected_account(), Some("ann"));
+    login.draw();
+    assert!(!login.notice().contains("20"), "{:?}", login.notice());
+
+    assert_ne!(round(&mut login, 0).present, Present::Nothing);
+    assert!(login.notice().contains("20"), "{:?}", login.notice());
+    let shown = login.frame().to_vec();
+    login.repaint();
+    assert!(differing(&shown, login.frame()).is_empty());
 }
 
 #[test]
@@ -1108,7 +1187,7 @@ fn presented(step: Drawn) -> Rect {
     };
     list.rects()
         .iter()
-        .map(|part| rect_of(*part).expect("a region on the screen"))
+        .map(|part| rect_of(*part))
         .fold(Rect::EMPTY, |bounds, part| bounds.union(&part))
 }
 
@@ -1194,34 +1273,34 @@ fn the_frame_after_a_move_is_what_a_full_repaint_would_have_drawn() {
     );
 }
 
-/// What a drain does with a burst: apply every record, merge what each one
-/// changed, and hand the display that one present.
+/// What a drain does with a burst: apply every record, and show what they came to
+/// once — where the pointer was and where it is, and all it crossed between.
 #[test]
-fn a_run_of_moves_merges_into_one_present_covering_every_one_of_them() {
+fn a_run_of_moves_is_shown_once_and_covers_every_one_of_them() {
     let mut login = ready();
     let image = arrow();
     let start = (100, 100);
     point(&mut login, &moved_from(centre(), start), 0);
 
-    let mut merged = Present::Nothing;
     let mut from = start;
     for step in 1..=8 {
         let to = (start.0 + step * 3, start.1);
-        let present = point(&mut login, &moved_from(from, to), 0).present;
-        merged = merged.merged(present, login.scanout.mode());
+        login.on_pointer(&moved_from(from, to), 0);
         from = to;
     }
 
     let expected = cursor_rect(&image, start.0, start.1)
         .union(&cursor_rect(&image, from.0, from.1))
         .intersection(&login.screen());
-    let Present::Region(list) = merged else {
-        panic!("a run across the backdrop is one sub-screen region, got {merged:?}");
+    let shown = login.draw();
+    let Present::Region(list) = shown else {
+        panic!("a run across the backdrop is one sub-screen region, got {shown:?}");
     };
     let [region] = list.rects() else {
         panic!("the overlapping steps merge into one rectangle, got {list:?}");
     };
-    assert_eq!(rect_of(*region), Some(expected));
+    assert_eq!(rect_of(*region), expected);
+    assert_eq!(login.draw(), Present::Nothing, "and nothing is owed twice");
 }
 
 #[test]
@@ -1606,30 +1685,61 @@ const SLEPT: u64 = ENERGY_SAVING_AFTER_NS;
 /// What a display was shown or asked, in order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Seen {
-    /// A frame presented whole, and whether every pixel of it was black.
-    Present {
+    /// A frame was shown, and whether every pixel of it was black.
+    Shown {
         black: bool,
     },
     Power(DisplayPower),
 }
 
-/// A display that records what it was shown and asked, and refuses as told.
+/// Whether a panel is still latching a present, so that it takes no other.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Latching {
+    No,
+    /// And it says so before it is asked.
+    Told,
+    /// And it says so only in answer.
+    Untold,
+}
+
+/// A display that shows one frame of its own, records what it was shown and
+/// asked, and refuses as told.
 struct Panel {
+    mode: DisplayMode,
+    /// Its frame, drawn into in place.
+    frame: Vec<u8>,
+    /// The strength it is showing that frame at.
+    opacity: u8,
+    /// Whether it has shown one yet.
+    lit: bool,
     can_switch: bool,
     refuse: Option<DriverError>,
-    /// Still latching a present, so it takes no other.
-    busy: bool,
+    latching: Latching,
+    /// What its layer engine answers a present with, where it has one.
+    engine: Option<Result<(), DriverError>>,
     seen: Vec<Seen>,
+    /// What was drawn since it was last asked.
+    took: Present,
 }
 
 impl Panel {
-    fn switchable() -> Self {
+    fn showing(mode: DisplayMode) -> Self {
         Self {
+            mode,
+            frame: vec![0; scanout_len(&mode).expect("a valid mode")],
+            opacity: u8::MAX,
+            lit: false,
             can_switch: true,
             refuse: None,
-            busy: false,
+            latching: Latching::No,
+            engine: None,
             seen: Vec::new(),
+            took: Present::Nothing,
         }
+    }
+
+    fn switchable() -> Self {
+        Self::showing(mode())
     }
 
     fn fixed() -> Self {
@@ -1639,36 +1749,80 @@ impl Panel {
         }
     }
 
+    /// One that shows a frame at any strength itself.
+    fn dimming() -> Self {
+        Self {
+            engine: Some(Ok(())),
+            ..Self::switchable()
+        }
+    }
+
     fn switches(&self) -> Vec<DisplayPower> {
         self.seen
             .iter()
             .filter_map(|seen| match seen {
                 Seen::Power(power) => Some(*power),
-                Seen::Present { .. } => None,
+                Seen::Shown { .. } => None,
             })
             .collect()
     }
+
+    /// What its glass shows of `(x, y)`: the frame at the strength it is shown at.
+    fn shows(&self, x: u32, y: u32) -> u32 {
+        brightness(&self.frame, x, y) * u32::from(self.opacity) / 255
+    }
+
+    fn draw(&mut self, damage: &Region, draw: &mut DrawInPlace<'_>) -> Result<(), DriverError> {
+        let stride = self.mode.stride_bytes;
+        draw(&mut self.frame, stride, damage)?;
+        let screen = Rect::new(0, 0, self.mode.width_px, self.mode.height_px);
+        self.took = Present::of(damage, screen);
+        Ok(())
+    }
+
+    fn show(&mut self, opacity: u8) {
+        self.lit = true;
+        self.opacity = opacity;
+        let black = opacity == 0 || is_black(&self.frame);
+        self.seen.push(Seen::Shown { black });
+    }
+}
+
+/// Whether every pixel of `frame` is black.
+fn is_black(frame: &[u8]) -> bool {
+    frame
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|pixel| pixel[..3] == [0, 0, 0])
 }
 
 impl Presenter for Panel {
     fn mode(&self) -> DisplayMode {
-        mode()
+        self.mode
     }
 
     fn ready(&self) -> bool {
-        !self.busy
+        self.latching != Latching::Told
     }
 
-    fn present(&mut self, frame: &[u8], _damage: &[DamageRect]) -> Result<(), DriverError> {
-        if self.busy {
+    fn present(&mut self, _frame: &[u8], _damage: &[DamageRect]) -> Result<(), DriverError> {
+        unreachable!("the screen draws into the display's own frame")
+    }
+
+    fn present_drawn(
+        &mut self,
+        damage: &Region,
+        draw: &mut DrawInPlace<'_>,
+    ) -> Result<(), DriverError> {
+        if self.latching != Latching::No {
             return Err(DriverError::Busy);
         }
-        let black = frame
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[..3] == [0, 0, 0]);
-        self.seen.push(Seen::Present { black });
+        if damage.is_empty() {
+            return Ok(());
+        }
+        self.draw(damage, draw)?;
+        self.show(u8::MAX);
         Ok(())
     }
 
@@ -1682,6 +1836,73 @@ impl Presenter for Panel {
         self.seen.push(Seen::Power(power));
         Ok(())
     }
+
+    fn layers(&mut self) -> Option<&mut dyn LayerPresenter> {
+        if self.engine.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl LayerPresenter for Panel {
+    fn caps(&self) -> AccelCaps {
+        AccelCaps {
+            max_layers: 1,
+            max_width_px: self.mode.width_px,
+            max_height_px: self.mode.height_px,
+            per_layer_opacity: true,
+            hw_scaling: false,
+            band_free_blend: true,
+        }
+    }
+
+    fn alloc(&mut self, _width_px: u32, _height_px: u32) -> Result<BufferId, DriverError> {
+        Err(DriverError::NoSpace)
+    }
+
+    fn free(&mut self, _id: BufferId) -> Result<(), DriverError> {
+        Err(DriverError::NotFound)
+    }
+
+    fn holds(&self, _id: BufferId) -> bool {
+        false
+    }
+
+    fn reads(&self, _id: BufferId) -> bool {
+        false
+    }
+
+    fn pixels(&mut self, _id: BufferId) -> Option<(&mut [u8], u32)> {
+        None
+    }
+
+    fn settle(&mut self, _id: BufferId, _drawn: &[Rect]) -> Result<(), DriverError> {
+        Err(DriverError::NotFound)
+    }
+
+    fn present_layers(
+        &mut self,
+        base: Option<Base<'_, '_>>,
+        layers: &[AccelLayer],
+    ) -> Result<(), DriverError> {
+        if self.latching != Latching::No {
+            return Err(DriverError::Busy);
+        }
+        assert!(layers.is_empty(), "the screen is one frame");
+        let base = base.expect("the screen's own frame");
+        let BaseFrame::Drawn { damage, draw } = base.frame else {
+            panic!("the screen draws into the display's own frame");
+        };
+        // A frame with nothing new is the one on screen, named again.
+        if !damage.is_empty() || !self.lit {
+            self.draw(damage, draw)?;
+        }
+        self.engine.unwrap_or(Err(DriverError::Unsupported))?;
+        self.show(base.opacity);
+        Ok(())
+    }
 }
 
 /// A screen standing over the ribbon with its chrome told and its first frame
@@ -1692,8 +1913,8 @@ fn ribboned() -> Login {
         Authority::accepting("ann", SECRET),
     );
     assert!(login.raise_ribbon(0), "the heap gives a ribbon");
-    refreshed(&mut login, 0, None);
-    login.repaint();
+    login.refresh(0, None);
+    login.show_on(Panel::switchable());
     login
 }
 
@@ -1710,53 +1931,55 @@ fn a_screen_moved_onto_another_mode_is_rebuilt_in_place() {
         stride_bytes: 1600 * 4,
         format: DisplayFormat::Bgra8888,
     };
-    let present = login.adopt_scanout(Scanout::new(larger).expect("a valid mode"), 0);
+    login.adopt_mode(Composer::new(larger).expect("a valid mode"), 0);
+    login.panel = Panel::showing(larger);
+    login.screen.take_display(&mut login.panel);
 
-    assert_eq!(present, Present::Whole);
+    assert_eq!(login.draw(), Present::Whole);
     assert_eq!(login.mode(), &larger);
     assert_eq!(login.screen(), Rect::new(0, 0, 1600, 900));
     assert_eq!(login.frame().len(), 1600 * 900 * 4);
     assert_eq!(login.notice(), notice);
 }
 
-/// A new configuration lights the display, so a screen that had put it to
-/// sleep is awake again after the move, and sleeps again once idle.
+/// A new configuration lights the display, whether or not its mode is another, so a
+/// screen that had put it to sleep is awake again and sleeps again once idle — rather
+/// than leaving the chooser lit and still behind a display it takes to be asleep.
 #[test]
-fn a_sleeping_screen_moved_onto_another_mode_goes_back_to_sleep() {
-    let mut login = ready();
-    let mut panel = Panel::switchable();
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
-        Some(SwitchedOff::Off)
-    );
-    let _ = login.adopt_scanout(Scanout::new(mode()).expect("a valid mode"), SLEPT);
-    assert!(!login.is_asleep(), "the move lit the display");
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
-        Some(SwitchedOff::Off),
-        "and it is switched off again, its input still a full wait old"
-    );
+fn a_sleeping_screen_given_another_display_goes_back_to_sleep() {
+    for moved in [false, true] {
+        let mut login = ready();
+        assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Off));
+        if moved {
+            login.adopt_mode(Composer::new(mode()).expect("a valid mode"), SLEPT);
+        }
+        login.panel = Panel::switchable();
+        login.screen.take_display(&mut login.panel);
+        assert!(!login.is_asleep(), "the new display is lit");
+        assert_eq!(
+            login.sleep_if_idle(SLEPT),
+            Some(SwitchedOff::Off),
+            "and it is switched off again, its input still a full wait old"
+        );
+        assert_eq!(
+            login.panel.seen,
+            [Seen::Shown { black: true }, Seen::Power(DisplayPower::Off)]
+        );
+    }
 }
 
 #[test]
 fn a_screen_left_alone_puts_its_display_to_sleep_after_thirty_minutes() {
     let mut login = ready();
-    let mut panel = Panel::switchable();
-    assert_eq!(login.sleep_if_idle(&mut panel, SLEPT - 1), None, "not yet");
+    assert_eq!(login.sleep_if_idle(SLEPT - 1), None, "not yet");
     assert!(!login.is_asleep());
-    assert!(panel.seen.is_empty());
+    assert!(login.panel.seen.is_empty());
 
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
-        Some(SwitchedOff::Off)
-    );
+    assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Off));
     assert!(login.is_asleep());
     assert_eq!(
-        panel.seen,
-        [
-            Seen::Present { black: true },
-            Seen::Power(DisplayPower::Off)
-        ],
+        login.panel.seen,
+        [Seen::Shown { black: true }, Seen::Power(DisplayPower::Off)],
         "the screen goes black, then the display off, so it wakes on black"
     );
     assert_eq!(
@@ -1770,11 +1993,7 @@ fn a_screen_left_alone_puts_its_display_to_sleep_after_thirty_minutes() {
         Present::Nothing,
         "a sleeping screen presents nothing, not even the minute turning"
     );
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, u64::MAX),
-        None,
-        "asleep already"
-    );
+    assert_eq!(login.sleep_if_idle(u64::MAX), None, "asleep already");
 }
 
 /// A display still latching the last frame as the screen goes to sleep is
@@ -1782,38 +2001,40 @@ fn a_screen_left_alone_puts_its_display_to_sleep_after_thirty_minutes() {
 /// showing the chooser.
 #[test]
 fn a_sleep_a_latching_display_missed_owes_it_the_black() {
-    let mut login = ready();
-    let mut panel = Panel::fixed();
-    panel.busy = true;
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
-        Some(SwitchedOff::Blanked)
-    );
-    assert!(panel.seen.is_empty(), "nothing was taken");
-    assert_eq!(login.draw(), Present::Whole, "the black is owed");
-    assert!(login
-        .frame()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|pixel| pixel[..3] == [0, 0, 0]));
-    assert_eq!(login.draw(), Present::Nothing, "and owed once");
+    for panel in [
+        Panel::fixed(),
+        Panel {
+            can_switch: false,
+            ..Panel::dimming()
+        },
+    ] {
+        let mut login = ready_on(panel);
+        login.panel.latching = Latching::Told;
+        assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Blanked));
+        login.draw();
+        assert!(login.panel.seen.is_empty(), "nothing was taken");
+
+        login.panel.latching = Latching::No;
+        login.draw();
+        assert_eq!(login.panel.seen, [Seen::Shown { black: true }]);
+        login.draw();
+        assert_eq!(login.panel.seen.len(), 1, "the black is owed once");
+    }
 }
 
 /// Any input puts the sleep off by the whole wait again.
 #[test]
 fn input_puts_the_sleep_off_by_the_whole_wait() {
     let mut login = ready();
-    let mut panel = Panel::switchable();
     point(
         &mut login,
         &PointerInput::Scrolled { dx: 0, dy: 1 },
         10 * SEC,
     );
-    assert_eq!(login.sleep_if_idle(&mut panel, SLEPT), None);
+    assert_eq!(login.sleep_if_idle(SLEPT), None);
     assert_eq!(login.park_timeout(SLEPT, None), 10 * SEC);
     assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT + 10 * SEC),
+        login.sleep_if_idle(SLEPT + 10 * SEC),
         Some(SwitchedOff::Off)
     );
 }
@@ -1830,7 +2051,7 @@ fn the_wait_for_sleep_starts_when_the_screen_opens() {
     let opened = 100 * SEC;
     assert!(covers(login.open(opened, None), login.screen()));
     assert_eq!(login.park_timeout(opened, None), ENERGY_SAVING_AFTER_NS);
-    assert_eq!(login.sleep_if_idle(&mut Panel::switchable(), SLEPT), None);
+    assert_eq!(login.sleep_if_idle(SLEPT), None);
 }
 
 /// The gesture that wakes the screen reaches nothing behind it: the display is
@@ -1838,17 +2059,17 @@ fn the_wait_for_sleep_starts_when_the_screen_opens() {
 #[test]
 fn input_while_asleep_reaches_nothing_and_wakes_the_display() {
     let mut login = ready();
-    let mut panel = Panel::switchable();
-    let _ = login.sleep_if_idle(&mut panel, SLEPT);
+    let _ = login.sleep_if_idle(SLEPT);
     let woke = SLEPT + 10 * SEC;
 
     assert_eq!(input(&mut login, &key(NamedKey::Enter), woke), Drawn::QUIET);
-    let opened = login
-        .wake(&mut panel, woke, None)
-        .expect("the display wakes");
+    let opened = login.wake(woke).expect("the display wakes");
     assert!(covers(opened, login.screen()));
     assert!(!login.is_asleep());
-    assert_eq!(panel.switches(), [DisplayPower::Off, DisplayPower::On]);
+    assert_eq!(
+        login.panel.switches(),
+        [DisplayPower::Off, DisplayPower::On]
+    );
     assert_eq!(
         login.surface.selected_account(),
         None,
@@ -1861,7 +2082,7 @@ fn input_while_asleep_reaches_nothing_and_wakes_the_display() {
         "it arrives out of black"
     );
     assert_eq!(
-        login.wake(&mut panel, woke, None),
+        login.wake(woke),
         Ok(Present::Nothing),
         "a wake with no input owed presents nothing"
     );
@@ -1877,11 +2098,10 @@ fn a_secret_half_typed_when_the_screen_sleeps_is_erased() {
     for ch in "open-".chars() {
         input(&mut login, &typed(ch), 0);
     }
-    let mut panel = Panel::switchable();
-    let _ = login.sleep_if_idle(&mut panel, SLEPT);
+    let _ = login.sleep_if_idle(SLEPT);
     let woke = SLEPT + SEC;
     input(&mut login, &key(NamedKey::Enter), woke);
-    let _ = login.wake(&mut panel, woke, None);
+    let _ = login.wake(woke);
 
     assert_eq!(
         login.surface.selected_account(),
@@ -1904,13 +2124,10 @@ fn a_secret_half_typed_when_the_screen_sleeps_is_erased() {
 #[test]
 fn a_display_that_cannot_switch_off_sleeps_black() {
     let mut login = ribboned();
-    let mut panel = Panel::fixed();
-    assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
-        Some(SwitchedOff::Blanked)
-    );
+    login.panel = Panel::fixed();
+    assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Blanked));
     assert!(login.is_asleep());
-    assert_eq!(panel.seen, [Seen::Present { black: true }]);
+    assert_eq!(login.panel.seen, [Seen::Shown { black: true }]);
     assert!(
         login
             .frame()
@@ -1934,11 +2151,12 @@ fn a_display_that_cannot_switch_off_sleeps_black() {
 
     let woke = SLEPT + SEC;
     point(&mut login, &PointerInput::MovedBy { dx: 3, dy: 0 }, woke);
-    let opened = login
-        .wake(&mut panel, woke, None)
-        .expect("a black screen wakes");
+    let opened = login.wake(woke).expect("a black screen wakes");
     assert!(covers(opened, login.screen()));
-    assert!(panel.switches().is_empty(), "nothing to switch back on");
+    assert!(
+        login.panel.switches().is_empty(),
+        "nothing to switch back on"
+    );
 }
 
 /// A refusal to switch off is named, and the screen is kept black in its
@@ -1946,16 +2164,13 @@ fn a_display_that_cannot_switch_off_sleeps_black() {
 #[test]
 fn a_refused_switch_is_named_and_the_screen_kept_black() {
     let mut login = ready();
-    let mut panel = Panel {
-        refuse: Some(DriverError::DeviceFault),
-        ..Panel::switchable()
-    };
+    login.panel.refuse = Some(DriverError::DeviceFault);
     assert_eq!(
-        login.sleep_if_idle(&mut panel, SLEPT),
+        login.sleep_if_idle(SLEPT),
         Some(SwitchedOff::Refused(DriverError::DeviceFault))
     );
     assert!(login.is_asleep());
-    assert_eq!(panel.seen, [Seen::Present { black: true }]);
+    assert_eq!(login.panel.seen, [Seen::Shown { black: true }]);
 }
 
 /// A display that will not light again keeps the screen asleep, and it is the
@@ -1963,23 +2178,19 @@ fn a_refused_switch_is_named_and_the_screen_kept_black() {
 #[test]
 fn a_display_that_will_not_wake_stays_asleep_and_the_next_input_asks_again() {
     let mut login = ready();
-    let mut panel = Panel::switchable();
-    let _ = login.sleep_if_idle(&mut panel, SLEPT);
-    panel.refuse = Some(DriverError::DeviceFault);
+    let _ = login.sleep_if_idle(SLEPT);
+    login.panel.refuse = Some(DriverError::DeviceFault);
     let woke = SLEPT + SEC;
     input(&mut login, &key(NamedKey::Enter), woke);
-    assert_eq!(
-        login.wake(&mut panel, woke, None),
-        Err(DriverError::DeviceFault)
-    );
+    assert_eq!(login.wake(woke), Err(DriverError::DeviceFault));
     assert!(login.is_asleep());
-    assert_eq!(login.wake(&mut panel, woke, None), Ok(Present::Nothing));
+    assert_eq!(login.wake(woke), Ok(Present::Nothing));
     assert_eq!(login.park_timeout(woke, None), NO_TIMEOUT_NS);
 
-    panel.refuse = None;
+    login.panel.refuse = None;
     input(&mut login, &key(NamedKey::Enter), woke + SEC);
     assert!(login
-        .wake(&mut panel, woke + SEC, None)
+        .wake(woke + SEC)
         .is_ok_and(|opened| opened != Present::Nothing));
     assert!(!login.is_asleep());
 }
@@ -1988,8 +2199,7 @@ fn a_display_that_will_not_wake_stays_asleep_and_the_next_input_asks_again() {
 #[test]
 fn the_pointer_follows_the_hand_while_the_screen_sleeps() {
     let mut login = ready();
-    let mut panel = Panel::switchable();
-    let _ = login.sleep_if_idle(&mut panel, SLEPT);
+    let _ = login.sleep_if_idle(SLEPT);
     let step = point(&mut login, &moved_from(centre(), (30, 30)), SLEPT + SEC);
     assert_eq!(step.present, Present::Nothing);
     assert_eq!(login.cursor.at(), Point::new(30, 30));
@@ -2005,6 +2215,7 @@ fn a_ribbon_frame_recomposes_what_it_moved_and_paints_nothing() {
     let step = refreshed(&mut login, SceneClock::frame_on(RefreshRate::ASSUMED), None);
     assert_ne!(step.present, Present::Nothing, "the ribbon moved");
     assert_ne!(step.present, Present::Whole, "and only where it moved");
+    assert_eq!(login.draw(), Present::Nothing, "and it is shown once");
     assert_eq!(
         kept(&login, (0, 0)),
         Some(MARK),
@@ -2157,4 +2368,261 @@ fn a_lockout_is_still_counting_when_its_account_is_picked_again() {
         "ann's lockout counts on: {:?}",
         login.notice()
     );
+}
+
+/// Every step of a fade on `login` from `start`, handed what each put on the display.
+fn fade_through(login: &mut Login, start: u64, mut step: impl FnMut(&Login, Present)) {
+    let mut now = start;
+    while let Some(due) = login.session_fade_due(now) {
+        now += due;
+        let present = login.session_fade_step(now);
+        step(login, present);
+    }
+}
+
+/// A display that dims a frame itself is shown the whole fade out without a pixel being
+/// drawn: only the strength it shows the frame at moves.
+#[test]
+fn a_display_that_dims_fades_out_without_a_pixel_drawn() {
+    let mut login = ready_on(Panel::dimming());
+    assert!(offer(&mut login, SECRET, 0).verified);
+    let start = settled_ns();
+    refreshed(&mut login, start, None);
+    let standing = login.frame().to_vec();
+    login.panel.seen.clear();
+
+    login.begin_session_fade(start);
+    let mut last = u8::MAX;
+    let mut steps = 0;
+    fade_through(&mut login, start, |login, present| {
+        assert_eq!(present, Present::Nothing, "a step drew something");
+        assert!(login.panel.opacity <= last, "it brightened");
+        last = login.panel.opacity;
+        steps += 1;
+    });
+
+    assert!(steps > 1, "it faded rather than cut, in {steps} steps");
+    assert_eq!(login.panel.opacity, 0, "and it ends black");
+    assert_eq!(login.frame(), standing, "over the same picture throughout");
+}
+
+/// It arrives the same way: drawn whole once, at no strength at all, and then only
+/// brightened.
+#[test]
+fn a_display_that_dims_is_drawn_the_screen_once_as_it_arrives() {
+    let mut login = screen(
+        vec![AccountTile::new("Ann Example", "ann")],
+        Authority::accepting("ann", SECRET),
+    );
+    login.panel = Panel::dimming();
+    login.screen.take_display(&mut login.panel);
+    assert_eq!(login.open(0, None), Present::Whole);
+    assert_eq!(login.panel.opacity, 0, "out of black");
+    assert!(!is_black(login.frame()), "with the screen already drawn");
+
+    let mut now = 0;
+    let mut last = 0;
+    while login.park_timeout(now, None) < resting(now) {
+        now += login.park_timeout(now, None);
+        let step = refreshed(&mut login, now, None);
+        assert_eq!(step.present, Present::Nothing, "a step drew something");
+        assert!(login.panel.opacity >= last, "it darkened");
+        last = login.panel.opacity;
+    }
+    assert_eq!(login.panel.opacity, u8::MAX);
+}
+
+/// What does change during a fade is drawn, and nothing beside it: the ribbon behind a
+/// screen that is still arriving.
+#[test]
+fn a_ribbon_frame_during_a_fade_draws_only_what_the_ribbon_moved() {
+    let mut login = ribboned();
+    login.panel = Panel::dimming();
+    login.screen.take_display(&mut login.panel);
+    login.open(0, None);
+    let mut frames = 0;
+    for frame in 1..=10 {
+        let now = frame * SceneClock::frame_on(RefreshRate::ASSUMED);
+        let before = login.frame().to_vec();
+        let shown = login.panel.opacity;
+        let step = refreshed(&mut login, now, None);
+        assert_ne!(step.present, Present::Whole, "frame {frame}");
+        assert!(login.panel.opacity > shown, "the fade went on");
+        for (x, y) in differing(&before, login.frame()) {
+            assert!(
+                covers(step.present, Rect::new(x, y, 1, 1)),
+                "({x}, {y}) changed outside the present"
+            );
+        }
+        frames += u32::from(step.present != Present::Nothing);
+    }
+    assert!(frames > 1, "the ribbon moved through the fade");
+}
+
+/// Whether the display dims or the frame is drawn dimmed, the glass shows the same
+/// screen at every step.
+#[test]
+fn a_fade_looks_the_same_on_a_display_that_dims_and_one_that_does_not() {
+    let mut dimming = ready_on(Panel::dimming());
+    let mut drawn = ready();
+    for login in [&mut dimming, &mut drawn] {
+        assert!(offer(login, SECRET, 0).verified);
+        refreshed(login, settled_ns(), None);
+        login.begin_session_fade(settled_ns());
+    }
+    let (frame_ns, mut compared) = (RefreshRate::ASSUMED.frame_ns() * 7, 0);
+    for step in 1..=9 {
+        let now = settled_ns() + step * frame_ns;
+        dimming.session_fade_step(now);
+        drawn.session_fade_step(now);
+        assert!(dimming.panel.opacity < u8::MAX);
+        assert_eq!(drawn.panel.opacity, u8::MAX, "dimmed as it was drawn");
+        for y in (0..mode().height_px).step_by(3) {
+            for x in (0..mode().width_px).step_by(3) {
+                let (ours, theirs) = (dimming.panel.shows(x, y), drawn.panel.shows(x, y));
+                assert!(
+                    ours.abs_diff(theirs) <= 3,
+                    "({x}, {y}) at step {step}: {ours} and {theirs}"
+                );
+                compared += u32::from(ours > 0);
+            }
+        }
+    }
+    assert!(compared > 1000, "there was something to compare");
+}
+
+/// A display that says it dims and then refuses to is drawn the fade instead, at once
+/// and for good, rather than left as it was.
+#[test]
+fn a_display_that_refuses_to_dim_is_drawn_the_fade() {
+    for refusal in [
+        DriverError::Unsupported,
+        DriverError::OutOfRange,
+        DriverError::LengthOutOfRange,
+    ] {
+        let mut login = ready_on(Panel::dimming());
+        assert!(offer(&mut login, SECRET, 0).verified);
+        let start = settled_ns();
+        refreshed(&mut login, start, None);
+        login.panel.engine = Some(Err(refusal));
+        login.panel.seen.clear();
+
+        login.begin_session_fade(start);
+        let mut steps = 0;
+        fade_through(&mut login, start, |login, present| {
+            assert_eq!(present, Present::Whole, "{refusal:?}");
+            assert_eq!(login.panel.opacity, u8::MAX, "{refusal:?}");
+            steps += 1;
+        });
+        assert!(steps > 1);
+        assert!(is_black(login.frame()), "{refusal:?}: it ends black");
+        assert_eq!(login.panel.seen.len(), steps, "{refusal:?}: a frame a step");
+    }
+}
+
+/// A display that stops dimming part-way through a fade holds the screen undimmed, so
+/// all of it is drawn again at the strength it is shown at, and not only what changed.
+#[test]
+fn a_refusal_to_dim_part_way_through_a_fade_redraws_all_of_it() {
+    let mut login = ready_on(Panel::dimming());
+    login.set_pointer(arrow());
+    login.repaint();
+    let start = settled_ns();
+    login.begin_session_fade(start);
+    let part_way = start + 10 * RefreshRate::ASSUMED.frame_ns();
+    login.session_fade_step(part_way);
+    let strength = login.panel.opacity;
+    assert!((1..u8::MAX).contains(&strength), "{strength}");
+
+    login.panel.engine = Some(Err(DriverError::Unsupported));
+    let moved = PointerInput::MovedBy { dx: 30, dy: 0 };
+    assert_eq!(point(&mut login, &moved, part_way).present, Present::Whole);
+    assert_eq!(login.panel.opacity, u8::MAX, "dimmed as it was drawn");
+    let drawn = login.frame().to_vec();
+    login.repaint();
+    assert!(differing(&drawn, login.frame()).is_empty());
+}
+
+/// A refusal that says nothing about dimming leaves the way the fade is shown alone: a
+/// lost seat is the next drain's to notice.
+#[test]
+fn a_lost_seat_does_not_change_how_the_fade_is_shown() {
+    let mut login = ready_on(Panel::dimming());
+    login.panel.engine = Some(Err(DriverError::SeatRevoked));
+    let start = settled_ns();
+    login.begin_session_fade(start);
+    login.session_fade_step(start + settled_ns());
+    assert!(login.display_dims);
+    assert!(login.panel.seen.is_empty());
+}
+
+/// Going to sleep on a display that dims draws nothing at all: the same picture is
+/// shown at no strength, and the screen arrives out of that black when it wakes.
+#[test]
+fn a_display_that_dims_sleeps_and_wakes_through_black() {
+    let mut login = ready_on(Panel::dimming());
+    let standing = login.frame().to_vec();
+    assert_eq!(login.sleep_if_idle(SLEPT), Some(SwitchedOff::Off));
+    assert_eq!(login.panel.opacity, 0);
+    assert_eq!(login.frame(), standing, "nothing was drawn");
+    assert_eq!(
+        login.panel.seen,
+        [Seen::Shown { black: true }, Seen::Power(DisplayPower::Off)]
+    );
+
+    let woke = SLEPT + SEC;
+    input(&mut login, &key(NamedKey::Enter), woke);
+    assert_eq!(login.wake(woke), Ok(Present::Whole));
+    assert_eq!(login.panel.opacity, 0, "it arrives out of black");
+    refreshed(&mut login, woke + settled_ns(), None);
+    assert_eq!(login.panel.opacity, u8::MAX);
+}
+
+/// A display still reading the last frame takes nothing, whether it says so before it is
+/// asked or in answer, and everything that changed meanwhile is on the next frame it
+/// takes: pointer, ribbon and what was typed.
+#[test]
+fn what_changed_while_the_display_was_busy_is_shown_when_it_is_ready() {
+    for latching in [Latching::Told, Latching::Untold] {
+        let mut login = ribboned();
+        login.set_pointer(arrow());
+        login.repaint();
+        input(&mut login, &key(NamedKey::Enter), 0);
+        let before = login.frame().to_vec();
+
+        login.panel.latching = latching;
+        for step in 1..=5 {
+            let now = step * SceneClock::frame_on(RefreshRate::ASSUMED);
+            login.on_pointer(&PointerInput::MovedBy { dx: -40, dy: -20 }, now);
+            login.on_input(&typed('x'), now);
+            assert_eq!(refreshed(&mut login, now, None).present, Present::Nothing);
+        }
+        assert_eq!(login.frame(), before, "nothing was drawn under the display");
+
+        login.panel.latching = Latching::No;
+        assert_ne!(login.draw(), Present::Nothing);
+        let shown = login.frame().to_vec();
+        login.repaint();
+        assert!(
+            differing(&shown, login.frame()).is_empty(),
+            "something that changed was left out"
+        );
+    }
+}
+
+/// Nothing is painted for a display that says it would not take it: the round it is
+/// ready paints everything that changed since, once.
+#[test]
+fn nothing_is_painted_for_a_display_that_says_it_is_busy() {
+    let mut login = ready();
+    input(&mut login, &key(NamedKey::Enter), 0);
+    login.panel.latching = Latching::Told;
+    stamp(&mut login, centre());
+    for ch in "burst".chars() {
+        assert_eq!(input(&mut login, &typed(ch), 0).present, Present::Nothing);
+    }
+    assert_eq!(kept(&login, centre()), Some(MARK), "it was painted in vain");
+    login.panel.latching = Latching::No;
+    assert_ne!(login.draw(), Present::Nothing);
+    assert_ne!(kept(&login, centre()), Some(MARK));
 }

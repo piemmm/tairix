@@ -217,6 +217,7 @@ extern "C" {
 #define TAIRIX_SYS_DMA_REGION_UNMAP 190u
 #define TAIRIX_SYS_SHM_SYNC 191u
 #define TAIRIX_SYS_SHM_LIVES 192u
+#define TAIRIX_SYS_SEAT_GIVE 193u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -453,8 +454,8 @@ typedef struct tairix_times_change {
 * other than the values below (including 0) is reserved and refused; a HANDLE
 * wire names a descriptor of the CALLER'S OWN open table (a file, resource, or
 * pipe end), owner-checked kernel-side before any child state exists. */
-#define TAIRIX_SPAWN_ATTACH_VERSION 6u
-#define TAIRIX_SPAWN_ATTACH_LEN 288u
+#define TAIRIX_SPAWN_ATTACH_VERSION 7u
+#define TAIRIX_SPAWN_ATTACH_LEN 296u
 /* Attach-block flags. SANDBOX starts the child as a minimum-capability
 * parser sandbox: empty capability set, closed syscall allow-list, and
 * every wire must be CLOSED or HANDLE (nothing ambient flows in). A
@@ -462,10 +463,17 @@ typedef struct tairix_times_change {
 * reaps it, never a wait for any child. FOREGROUND hands the child the
 * terminal behind the spawner's stdin before it can run, as
 * tairix_sys_console_foreground would after the spawn; it needs the
-* same authority, and is refused beside SANDBOX. Any reserved flag bit
-* is refused. */
+* same authority, and is refused beside SANDBOX. DRAWING marks a
+* SANDBOX handed a share as the drawing sandbox, which runs a
+* screensaver and nothing else. SEAT gives the login session the child
+* founds the seat named in seat, so every process of it and nobody else
+* may take it with tairix_sys_display_acquire; it needs
+* TAIRIX_CAP_SEAT_ADMIN, a named target_uid and a NEW session. Any
+* reserved flag bit is refused. */
 #define TAIRIX_SPAWN_FLAG_SANDBOX 1u
 #define TAIRIX_SPAWN_FLAG_FOREGROUND 2u
+#define TAIRIX_SPAWN_FLAG_DRAWING 4u
+#define TAIRIX_SPAWN_FLAG_SEAT 8u
 #define TAIRIX_FD_WIRE_INHERIT 1u
 #define TAIRIX_FD_WIRE_INHERIT_SLOT 2u
 #define TAIRIX_FD_WIRE_CLOSED 3u
@@ -490,10 +498,13 @@ typedef struct tairix_times_change {
 * bit, and a limit whose soft bound exceeds its hard one are refused. A
 * SANDBOX spawn must lower ADDRESS_SPACE_BYTES and THREADS to finite hard
 * bounds. */
-/* Spawn share: a SANDBOX spawn naming a non-zero share is a drawing
-* sandbox, handed the shared region of that id the caller holds a live
-* grant for, which the child maps once with tairix_sys_share_map. A share
-* on any other spawn is refused. */
+/* Spawn share: a SANDBOX spawn naming a non-zero share is handed the
+* shared region of that id the caller holds a live grant for, which the
+* child maps once with tairix_sys_share_map: the region it writes its
+* output into, or a DRAWING one's frame. A share on any other spawn is
+* refused. */
+/* Given seat: the seat the SEAT flag gives; zero, the boot seat's own id,
+* without the flag. */
 /* Working directory: a tairix_path_at_t naming the directory the child
 * starts in, resolved as the child from where the path starts for the
 * caller and refused with the resolution's error when the child may not
@@ -515,6 +526,7 @@ typedef struct tairix_spawn_attach {
     uint32_t limits_reserved;
     tairix_resource_limit_t limits[11];
     uint64_t share;
+    uint64_t seat;
     tairix_path_at_t working_directory;
 } tairix_spawn_attach_t;
 
@@ -1122,6 +1134,7 @@ uint64_t tairix_sys_dma_region_map(uint64_t a0, uint64_t a1, void * a2, uintptr_
 int32_t tairix_sys_dma_region_unmap(uint64_t a0, uint64_t a1);
 uint64_t tairix_sys_shm_sync(uint64_t a0, uint64_t a1, uintptr_t a2);
 int32_t tairix_sys_shm_lives(uint64_t a0);
+int32_t tairix_sys_seat_give(uint64_t a0, int64_t a1);
 
 #ifdef __cplusplus
 } /* extern "C" */

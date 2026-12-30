@@ -848,6 +848,23 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// Give a seat to the caller's live child `pid` alone, or for `0` to
+    /// nobody: the one party [`Self::display_acquire`] admits from here on
+    /// (`plans/DISPLAY.md` D14).
+    ///
+    /// The dispatcher has already checked the caller holds
+    /// [`CapabilityId::SEAT_ADMIN`], and takes `pid` from the whole register.
+    /// An unknown seat, or a `pid` that is no live child of the caller's, fails
+    /// closed with [`Errno::NotFound`]. A lease already held stands until it
+    /// ends.
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`]: a build with no seat registry wired has no
+    /// seat to give. The real handler is installed in `kernel/core`.
+    fn seat_give(&self, _caller: &CallerContext<'_>, _seat_id: u64, _pid: i64) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// Report how many system text consoles are installed (`plans/PI.md` P11).
     ///
     /// The dispatcher has already checked the caller holds
@@ -983,10 +1000,11 @@ pub trait SyscallHandlers {
     /// [`Errno::NotFound`]. The implementation records the
     /// kernel-attested caller as the seat owner, so subsequently injected
     /// key edges ([`Self::key_inject`]) are delivered as records the owner
-    /// drains with [`Self::keyboard_read`]. A seat held by another task
-    /// refuses the claim with [`Errno::SeatBusy`] (ownership is never
-    /// displaced); a repeat acquire by the holder is refused with
-    /// [`Errno::AlreadyExists`].
+    /// drains with [`Self::keyboard_read`]. A seat the caller is not given
+    /// ([`Self::seat_give`]) refuses the claim with
+    /// [`Errno::PermissionDenied`], and one held by another task with
+    /// [`Errno::SeatBusy`] (ownership is never displaced); a repeat acquire
+    /// by the holder is refused with [`Errno::AlreadyExists`].
     ///
     /// The default implementation fails closed with
     /// [`Errno::NotImplemented`]: a build with no
@@ -2025,18 +2043,19 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
-    /// Report whether the in-flight caller of a served call endpoint holds a
-    /// seat's live lease, returning the lease's generation
-    /// (`plans/DISPLAY.md` D7a — the display service's per-present check).
+    /// Report what a seat is to the in-flight caller of a served call endpoint:
+    /// the generation of the live lease it holds, or zero where it holds none
+    /// and the seat is given to it (`plans/DISPLAY.md` D7a, D14 — the display
+    /// service's per-present check).
     ///
     /// The implementation resolves `endpoint`, enforces the endpoint's
     /// required **receive** capability against the caller and confirms it is
     /// the owning task — both before touching state, exactly as
     /// [`Self::call_peer_origin`] — then looks up the attested identity
-    /// captured for `ticket` and reads seat `seat`'s **live** lease for that
-    /// peer, answering with its generation (`>= 1`). A foreign endpoint or
-    /// an unknown/not-in-service ticket fails closed; a peer that does not
-    /// hold the seat is the typed [`Errno::SeatNotOwner`] /
+    /// captured for `ticket` and reads seat `seat` for that peer as it is now.
+    /// A foreign endpoint or
+    /// an unknown/not-in-service ticket fails closed; a peer that neither
+    /// holds the seat nor is given it is the typed [`Errno::SeatNotOwner`] /
     /// [`Errno::SeatRevoked`] refusal.
     ///
     /// The default implementation fails closed with
@@ -4429,6 +4448,11 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                     .seat_switch(caller, args.0[0], decode_u32(args.0[1]))
             }
             SyscallNumber::SEAT_REVOKE => self.handlers.seat_revoke(caller, args.0[0]),
+            SyscallNumber::SEAT_GIVE => {
+                // A `0` PID gives the seat to nobody.
+                let pid = i64_from_register(args.0[1]);
+                self.handlers.seat_give(caller, args.0[0], pid)
+            }
             SyscallNumber::CONSOLE_COUNT => self.handlers.console_count(caller),
             SyscallNumber::STREAM_INPUT_MODE => self.handlers.stream_input_mode(
                 caller,
@@ -6277,6 +6301,11 @@ mod tests {
             // Echo the seat id back so the reachability test can assert the
             // dispatcher decoded it without wiring a real seat registry here.
             Ok(seat_id)
+        }
+        fn seat_give(&self, _c: &CallerContext<'_>, seat_id: u64, pid: i64) -> SyscallResult {
+            self.record("seat_give");
+            // Both arguments, told apart by where they land in the answer.
+            Ok(seat_id << 32 | pid.cast_unsigned())
         }
         fn console_count(&self, _c: &CallerContext<'_>) -> SyscallResult {
             self.record("console_count");

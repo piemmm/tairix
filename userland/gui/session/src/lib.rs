@@ -62,7 +62,7 @@
 //! settled, it asks for no wake at all. Logging out, stepping aside for
 //! another account, and being resumed all run that same fade, so a session
 //! dissolves into the black the login screen appears out of instead of
-//! cutting to it. Reaching full strength is announced once as
+//! cutting to it. Reaching full strength is announced, once an arrival, as
 //! [`DESKTOP_REVEALED`], the witness that the desktop is visible rather than
 //! merely presented.
 //!
@@ -88,7 +88,7 @@
 //! `/System/Graphics`: the [`assets`] module's
 //! [`SessionFileReader`] seam reads the bytes (a filesystem capability the
 //! `no_std` `lib/cursor` / `lib/icon` crates must not hold),
-//! and [`DesktopSession::load_cursors`] / [`DesktopSession::load_icons`]
+//! and [`load_cursor_theme`] / [`DesktopSession::load_icons`]
 //! assemble a [`CursorTheme`](tairix_cursor::CursorTheme) /
 //! [`IconSet`](tairix_icon::IconSet), failing closed per kind to the built-in
 //! artwork. The same seam feeds the program-library loader above — one
@@ -244,8 +244,6 @@ mod desktop_tests;
 #[cfg(test)]
 mod drain_tests;
 #[cfg(test)]
-mod fade_tests;
-#[cfg(test)]
 mod holdback_tests;
 #[cfg(test)]
 mod menu_tests;
@@ -295,7 +293,7 @@ pub use elevate::{
     ELEVATE_PROMPT_SHOWN, ELEVATE_PROMPT_SHOWN_MESSAGE,
 };
 pub use fade::{
-    fade_to_black, BackdropFade, ScreenFade, DESKTOP_REVEALED, DESKTOP_REVEALED_MESSAGE,
+    fade_to_black, BackdropFade, Ground, ScreenFade, DESKTOP_REVEALED, DESKTOP_REVEALED_MESSAGE,
     DESKTOP_SESSION_RANGE_END, DESKTOP_SESSION_RANGE_START,
 };
 pub use frames::{FrameStatsPublisher, FrameStatsSink, MIN_FRAME_PUBLISH_INTERVAL_NS};

@@ -1,8 +1,14 @@
 # CPU frequency scaling
 
-Status: **done** for the Raspberry Pi (aarch64). No other port has a
-frequency mechanism, and none is staged — the kernel half is
-architecture-neutral and ready for one.
+| Id | Item | Status |
+|---|---|---|
+| CF1 | The boot floor, the governor, and the Raspberry Pi's mechanism | done |
+| CF2 | The live-clock estimator's idle exclusion | done |
+| CF3 | The core clock raised and let down with the CPUs | done |
+| CF4 | The maximum held while a program loads and for a second after, and for five when a session takes a screen | done |
+
+No port but the Raspberry Pi's (aarch64) has a frequency mechanism, and none is
+staged — the kernel half is architecture-neutral and ready for one.
 
 ## Why this exists
 
@@ -53,8 +59,10 @@ of a core asks for the floor on a Pi 4B. Sustained work climbs as the filter
 fills. A machine past `BUSY_THRESHOLD` (half a core) is given the ceiling
 outright, and once the ceiling is asked for it is held for `MAX_HOLD_NS`
 (600 ms) — both operator decisions, trading some power for the top of the
-range. A program launch holds the maximum across the load and start, which is
-mostly spent waiting on a volume rather than accruing utilisation. A machine
+range. A program launch holds the maximum for as long as the program loads,
+which is mostly spent waiting on a volume rather than accruing utilisation, and
+for `START_BOOST_NS` (1 s) after; a session taking a screen holds it for
+`SESSION_BOOST_NS` (5 s). A machine
 that falls quiet walks back to the minimum a step per response window and then
 takes no wakeup at all.
 
@@ -105,8 +113,8 @@ step.
 * *A sequence, not the rate, is what a driver waits on.* Firmware clamps and
   rounds, so "block until target equals what I applied" would spin forever.
 * *One policy constant, and one cadence derived from it.*
-  `RESPONSE_WINDOW_NS` (100 ms) is the filter's time constant, the launch-boost
-  window, and the step-down pacing — the same question asked three ways —
+  `RESPONSE_WINDOW_NS` (100 ms) is the filter's time constant and the step-down
+  pacing — the same question asked two ways —
   with `ACTIVE_REVIEW_NS` a quarter of it.
 * *The bind seeds a clean slate plus a boost.* A filter dated time zero would
   read the whole boot as idle and ask for the *minimum* on a machine that is
@@ -139,11 +147,15 @@ step.
   and a rise is never delayed. While it stands nothing else can move the
   published rate, so it is also the waiter's park deadline — one review at the
   expiry rather than six inside it.
-* *The launch boost is the one thing measurement cannot answer,* and there is
+* *A launch and a session's arrival are what measurement cannot answer.* There is
   exactly one `spawn` syscall, so every launch goes through it. The stamp sits
   behind both of the spawn path's authority checks and grants nothing a caller
   did not have: a principal that may start a program may equally pin the clock
-  by running work that deserves it.
+  by running work that deserves it. The hold is a count the load keeps
+  (`Loading`, taken in the child's own bring-up and let go as it drops) rather
+  than a guessed length, because a load is as long as its volume is slow and a
+  boost that ends before it leaves most of a load at whatever its waiting
+  measures. `display_acquire` holds the session's.
 
 **The filter is not composable.** The blend is linear in the span's length,
 so the same duty cycle switched coarsely and finely settle to slightly

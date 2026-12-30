@@ -10,9 +10,8 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::iter;
 
-use tairix_abi::driver::display::{DamageRect, DisplayMode, RefreshRate};
+use tairix_abi::driver::display::{DisplayMode, RefreshRate};
 use tairix_abi::input::{PointerButtonCode, PointerInput};
 use tairix_abi::time::Time64;
 use tairix_abi::touch::TouchFrame;
@@ -20,8 +19,8 @@ use tairix_abi::window_ipc::PointerAction;
 use tairix_abi::{DriverError, NO_TIMEOUT_NS};
 use tairix_controls::damage;
 use tairix_cursor::{CursorImage, PlacedCursor};
-use tairix_display::{DisplaySleep, Presenter, SwitchedOff};
-use tairix_geometry::{Point, Rect, Scale};
+use tairix_display::{Base, BaseFrame, DisplaySleep, Presenter, SwitchedOff};
+use tairix_geometry::{Point, Rect, Region, Scale};
 use tairix_greeter::{AccountTile, Asking, AuthSurface, Backdrop, Courier, EventContext, Outcome};
 use tairix_input::{InputEvent, PointerButton};
 use tairix_parallel::JobRunner;
@@ -34,19 +33,19 @@ use tairix_window::pointer_input_events;
 
 use crate::chrome::Teller;
 use crate::cursor::Cursor;
-use crate::frame::{Layers, Present, Scanout};
+use crate::frame::{Composer, Layers};
 use crate::scene::Scene;
 use crate::verify::{Answer, Checked};
 use crate::wait::{frame_budget, park_timeout, Idle};
 use tairix_greeter::Cooldown;
 
 /// What adopting one of the authority's answers did, beyond what it owes the
-/// frame ([`draw`](LoginScreen::draw)).
+/// frame ([`show`](LoginScreen::show)).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Step {
     /// Whether it verified the secret the screen was waiting on. The screen
-    /// is finished: the authority is watching for the exit and starts the
-    /// session itself.
+    /// is finished: the authority has the session, and gives it the screen as
+    /// this process exits.
     pub verified: bool,
     /// The answer itself, for the embedder to audit.
     pub answer: Answer,
@@ -55,18 +54,6 @@ pub struct Step {
 /// The wakes one frame of the session fade can bring: its deadline, its
 /// present's latch, and input.
 const WAKES_PER_FADE_FRAME: u32 = 3;
-
-/// What a sleeping screen owes its display.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum AsleepOwes {
-    Nothing,
-    /// Its black frame: the display was still latching the last one when
-    /// the screen went to sleep.
-    Black,
-    /// A wake: input reached the screen while the display slept, which
-    /// supersedes any black still owed.
-    Wake,
-}
 
 /// The graphical login screen.
 ///
@@ -80,7 +67,7 @@ pub struct LoginScreen<C: Courier<Answer = Checked>> {
     surface: AuthSurface,
     /// The accounts the screen offers, which it comes back to rest on.
     accounts: Vec<AccountTile>,
-    scanout: Scanout,
+    composer: Composer,
     cooldown: Cooldown,
     verifier: Asking<C>,
     theme: Theme,
@@ -98,7 +85,7 @@ pub struct LoginScreen<C: Courier<Answer = Checked>> {
     ///
     /// Everything the render reads — the account tiles, the field, the
     /// chrome, the lockout, the backdrop — changes only through the surface
-    /// reporting it or a ribbon being raised, and both drop this. A pointer
+    /// reporting it or a ribbon being raised, and both have it painted again. A pointer
     /// sliding across an unchanged screen, or the ribbon moving behind it,
     /// therefore re-composes pixels that already exist instead of building a
     /// whole screen for every report the seat delivers or every frame the
@@ -109,21 +96,22 @@ pub struct LoginScreen<C: Courier<Answer = Checked>> {
     /// than mapping, zeroing and unmapping a screenful to draw the picture one
     /// step on.
     painted: Option<Surface>,
-    /// Whether [`painted`](Self::painted) must be painted again before the next
-    /// blit. Set by everything the paint reads changing, cleared by the paint.
+    /// Whether [`painted`](Self::painted) must be painted again before it is next
+    /// drawn from. Set by everything the paint reads changing, cleared by the
+    /// paint.
     paint_owed: bool,
-    /// What of the frame is owed a compose since it was last
-    /// [drawn](Self::draw), so a burst of events costs one paint and one
-    /// compose rather than one of each per event.
+    /// What of the screen changed since it was last [shown](Self::show), so a
+    /// burst of events costs one paint and one compose rather than one of each
+    /// per event.
     owed: damage::Repaint,
-    /// Whether the ribbon moved since the frame was last drawn.
-    ribbon_owed: bool,
+    /// What one frame draws, kept for its buffer.
+    area: Region,
     /// When the screen last saw input, which is when its display is put to
     /// sleep from.
     idle: Idle,
     sleep: DisplaySleep,
-    /// What the screen owes its display while it sleeps.
-    asleep_owes: AsleepOwes,
+    /// Whether input reached the screen while its display slept.
+    wake_owed: bool,
     /// What the seat's touch frames mean. No user is signed in to have chosen
     /// otherwise, so a touch means what it means by default.
     touch: Recogniser,
@@ -131,6 +119,11 @@ pub struct LoginScreen<C: Courier<Answer = Checked>> {
     refresh: RefreshRate,
     /// What the ribbon is painted across.
     runner: Box<dyn JobRunner>,
+    /// Whether the display dims a frame itself, so a fade moves no pixel; one
+    /// that does not is drawn each step of it.
+    display_dims: bool,
+    /// The strength the screen was last shown at.
+    shown_at: u8,
 }
 
 /// One pointing action, from a mouse report or a touch gesture.
@@ -143,72 +136,16 @@ enum Pointing {
     Nothing,
 }
 
-/// A repaint request: what changed, and which pixels it changed.
-///
-/// Two updates can land in one round — a keystroke and the lockout that
-/// answered it, or a move and the tile it moved onto — and each is reported
-/// separately, so they are combined here. A whole-screen surface change from
-/// either side stays whole: one part of a paint changing everything is not
-/// narrowed by another changing a rectangle.
-///
-/// A pointer that only moved is kept apart from a surface that changed: the
-/// pixels it moves over are already rendered, so only the frame composed
-/// from them is redone.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Repaint {
-    /// Nothing changed, so nothing is painted.
-    Nothing,
-    /// The painted surface stands and only the bytes blitted from it changed,
-    /// over these pixels — `None` for all of them. The pointer moved over
-    /// them, or the veil closed further over them.
-    Scanout(Option<Rect>),
-    /// The surface's own content changed, within this rectangle — `None` for
-    /// all of it.
-    Painted(Option<Rect>),
-}
-
-impl Repaint {
-    fn of(outcome: Outcome) -> Self {
-        if !outcome.redraw() {
-            return Self::Nothing;
-        }
-        if outcome.paints() {
-            return Self::Painted(outcome.damage());
-        }
-        Self::Scanout(outcome.damage())
-    }
-
-    /// The wider of two reports, and the stronger: a round that must paint
-    /// paints, over everything either half of it changed.
-    fn merged(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Nothing, repaint) | (repaint, Self::Nothing) => repaint,
-            (Self::Scanout(mine), Self::Scanout(theirs)) => Self::Scanout(wider(mine, theirs)),
-            (Self::Painted(mine), Self::Painted(theirs) | Self::Scanout(theirs))
-            | (Self::Scanout(mine), Self::Painted(theirs)) => Self::Painted(wider(mine, theirs)),
-        }
-    }
-}
-
-/// The rectangle covering both, `None` — the whole screen — swallowing whatever
-/// it is merged with.
-fn wider(one: Option<Rect>, other: Option<Rect>) -> Option<Rect> {
-    match (one, other) {
-        (Some(one), Some(other)) => Some(one.union(&other)),
-        _ => None,
-    }
-}
-
 impl<C: Courier<Answer = Checked>> LoginScreen<C> {
-    /// A screen offering `accounts`, painted into `scanout` with its ribbon
-    /// and its frames spread across `runner`, naming the machine by
-    /// `identity`, asking its authority through `courier`.
+    /// A screen offering `accounts`, drawn by `composer` with its ribbon and
+    /// its frames spread across `runner`, naming the machine by `identity`,
+    /// asking its authority through `courier`.
     ///
     /// An empty list is not an error: the chooser always carries its
     /// typed-name tile, so a machine whose account directory could not be
     /// read is still one a user can log into.
     pub fn new(
-        mut scanout: Scanout,
+        mut composer: Composer,
         theme: Theme,
         scale: Scale,
         (identity, civil): (String, CivilClock<'static>),
@@ -216,15 +153,15 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         courier: C,
         runner: Box<dyn JobRunner>,
     ) -> Self {
-        scanout.spread_over(&*runner);
-        let cursor = Cursor::centred(scanout.mode());
+        composer.spread_over(&*runner);
+        let cursor = Cursor::centred(composer.mode());
         let mut touch = Recogniser::new(TouchSettings::DEFAULT);
-        let mode = scanout.mode();
+        let mode = composer.mode();
         touch.set_screen(mode.width_px, mode.height_px, scale.dpi());
         Self {
             surface: AuthSurface::with_accounts(accounts.clone()),
             accounts,
-            scanout,
+            composer,
             cooldown: Cooldown::default(),
             verifier: Asking::new(courier),
             theme,
@@ -235,15 +172,138 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             pointer: None,
             painted: None,
             paint_owed: true,
-            owed: damage::Repaint::clean(),
-            ribbon_owed: false,
+            owed: damage::Repaint::Whole,
+            area: Region::new(),
             idle: Idle::new(0),
             sleep: DisplaySleep::new(),
-            asleep_owes: AsleepOwes::Nothing,
+            wake_owed: false,
             touch,
             refresh: RefreshRate::ASSUMED,
             runner,
+            display_dims: false,
+            shown_at: u8::MAX,
         }
+    }
+
+    /// Take `display` as the one the screen is shown on, owing it all of it.
+    ///
+    /// A new configuration lights the display, so the screen counts as awake
+    /// again and goes back to sleep once the input it has seen is a full wait
+    /// old.
+    pub fn take_display(&mut self, display: &mut dyn Presenter) {
+        self.display_dims = display
+            .layers()
+            .is_some_and(|engine| engine.caps().per_layer_opacity);
+        self.sleep = DisplaySleep::new();
+        self.wake_owed = false;
+        self.owed = damage::Repaint::Whole;
+    }
+
+    /// How much of the painted screen reaches the display: less than all of it
+    /// while it fades, and none of it while it sleeps.
+    fn strength(&self) -> u8 {
+        if self.sleep.is_awake() {
+            self.surface.reveal()
+        } else {
+            0
+        }
+    }
+
+    /// Whether the display already shows the screen as it stands, at
+    /// `strength`.
+    fn is_shown(&self, strength: u8) -> bool {
+        let still = |scene: &Scene| scene.damage().is_empty();
+        self.owed.is_clean() && self.scene.as_ref().is_none_or(still) && strength == self.shown_at
+    }
+
+    /// Show `display` everything that changed since it was last shown, once
+    /// however many events, lockout ticks and animation steps changed it,
+    /// drawn straight into the frame it scans next.
+    ///
+    /// What a display still reading its last frame cannot take yet stays owed
+    /// until that latches, and so does all of a screen the heap gives no
+    /// surface to paint: the frame on screen then stays as it is.
+    pub fn show(&mut self, display: &mut dyn Presenter) {
+        self.show_at(self.strength(), display);
+    }
+
+    /// [`show`](Self::show) the screen at `strength`.
+    fn show_at(&mut self, strength: u8, display: &mut dyn Presenter) {
+        if self.is_shown(strength) || !display.ready() {
+            return;
+        }
+        if self.paint_owed {
+            self.paint();
+        }
+        let display_dims = self.display_dims;
+        let redrawn = strength != self.shown_at && !display_dims;
+        let Self {
+            composer,
+            pointer,
+            painted,
+            scene,
+            owed,
+            area,
+            runner,
+            ..
+        } = self;
+        let Some(surface) = painted.as_ref() else {
+            return;
+        };
+        area.clear();
+        match owed {
+            damage::Repaint::Parts(parts) if !redrawn => {
+                area.add_region(parts);
+                if let Some(scene) = scene {
+                    area.add_region(scene.damage());
+                }
+            }
+            _ => area.add(composer.screen()),
+        }
+        let layers = Layers {
+            cursor: pointer.as_ref(),
+            surface,
+            ground: scene.as_ref().map(Scene::layer),
+            reveal: if display_dims { u8::MAX } else { strength },
+        };
+        let mut draw = |frame: &mut [u8], stride: u32, area: &Region| {
+            composer.compose((frame, stride), layers, area, &**runner)
+        };
+        let shown = match display.layers().filter(|_| display_dims) {
+            Some(engine) => {
+                let base = Base {
+                    frame: BaseFrame::Drawn {
+                        damage: area,
+                        draw: &mut draw,
+                    },
+                    opacity: strength,
+                };
+                engine.present_layers(Some(base), &[])
+            }
+            None => display.present_drawn(area, &mut draw),
+        };
+        match shown {
+            Err(DriverError::Busy) => return,
+            // It states an opacity it will not lay, so it is drawn the fade.
+            Err(
+                DriverError::Unsupported | DriverError::OutOfRange | DriverError::LengthOutOfRange,
+            ) if display_dims => {
+                self.display_dims = false;
+                self.owed = damage::Repaint::Whole;
+                return self.show_at(strength, display);
+            }
+            // Any other refusal is the output's to announce, or a lost seat
+            // the next drain observes.
+            Ok(()) | Err(_) => {}
+        }
+        match owed {
+            damage::Repaint::Whole => *owed = damage::Repaint::clean(),
+            damage::Repaint::Parts(parts) => parts.clear(),
+        }
+        if let Some(scene) = scene {
+            scene.shown();
+        }
+        self.shown_at = strength;
     }
 
     /// Pace every animation by a display scanning at `rate`, or at
@@ -258,7 +318,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// A screen with no ribbon keeps the theme's flat desktop colour behind
     /// the column. Under reduced motion the ribbon holds still.
     pub fn raise_ribbon(&mut self, now_ns: u64) -> bool {
-        let screen = self.scanout.screen();
+        let screen = self.composer.screen();
         let clear = self.surface.column_rect(screen, self.scale);
         let still = self.theme.motion().reduced_motion();
         self.scene = Scene::new(screen, clear, (now_ns, self.refresh), still, &*self.runner);
@@ -278,26 +338,24 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// The rectangle the screen covers.
     #[must_use]
     pub const fn screen(&self) -> Rect {
-        self.scanout.screen()
+        self.composer.screen()
     }
 
     /// The mode the screen is drawn for.
     #[must_use]
     pub const fn mode(&self) -> &DisplayMode {
-        self.scanout.mode()
+        self.composer.mode()
     }
 
-    /// Draw on `scanout` from now on, the output having moved to its mode
+    /// Draw with `composer` from now on, the output having moved to its mode
     /// (`plans/DISPLAY.md` D12), at monotonic `now_ns`.
     ///
     /// Only what is shaped by the screen is rebuilt: the pointer is held on
     /// the new screen, the ribbon raised again over it, and everything
     /// painted afresh. The account chosen, anything typed and a lockout
-    /// running all carry over. A new configuration lights the display, so
-    /// the screen counts as awake again and goes back to sleep once the
-    /// input it has seen is a full wait old.
-    pub fn adopt_scanout(&mut self, scanout: Scanout, now_ns: u64) -> Present {
-        let mode = *scanout.mode();
+    /// running all carry over.
+    pub fn adopt_mode(&mut self, composer: Composer, now_ns: u64) {
+        let mode = *composer.mode();
         self.cursor.rescreen(&mode);
         self.touch
             .set_screen(mode.width_px, mode.height_px, self.scale.dpi());
@@ -305,16 +363,14 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             pointer.set_pointer(self.cursor.at());
         }
         let ribbon = self.scene.take().is_some();
-        self.scanout = scanout;
-        self.scanout.spread_over(&*self.runner);
+        self.composer = composer;
+        self.composer.spread_over(&*self.runner);
         self.painted = None;
         self.paint_owed = true;
-        self.sleep = DisplaySleep::new();
-        self.asleep_owes = AsleepOwes::Nothing;
+        self.owed = damage::Repaint::Whole;
         if ribbon {
             let _ = self.raise_ribbon(now_ns);
         }
-        self.repaint()
     }
 
     /// The line currently shown under the field.
@@ -323,99 +379,20 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         self.surface.notice()
     }
 
-    /// The frame's bytes, for the present call.
-    #[must_use]
-    pub fn frame(&self) -> &[u8] {
-        self.scanout.frame()
-    }
-
-    /// Compose the whole screen and present all of it.
-    ///
-    /// Used for the first frame and after anything that changes more than one
-    /// part of the surface.
-    pub fn repaint(&mut self) -> Present {
-        self.owe(Repaint::Scanout(None));
-        self.draw()
-    }
-
-    /// Compose everything owed since the frame was last drawn — once, however
-    /// many events, lockout ticks and animation steps owed it — and answer
-    /// what to present.
-    ///
-    /// A surface that could not be painted leaves the frame on screen as it
-    /// is and stays owed, so the next draw composes it.
-    pub fn draw(&mut self) -> Present {
-        if self.asleep_owes == AsleepOwes::Black {
-            self.asleep_owes = AsleepOwes::Nothing;
-            return Present::Whole;
-        }
-        if self.owed.is_clean() && !self.ribbon_owed {
-            return Present::Nothing;
-        }
-        if self.paint_owed {
-            self.paint();
-        }
-        // The veil is applied as the surface is blitted, so it is read here
-        // rather than painted in: a fade step re-blits what is already painted.
-        // A screen that is leaving hands the composer no pointer, so the first
-        // veiled frame, which covers the whole screen, paints the arrow out.
-        let drawn = self.draws_pointer();
-        let reveal = self.surface.reveal();
-        let Self {
-            scanout,
-            pointer,
-            painted,
-            scene,
-            owed,
-            ribbon_owed,
-            runner,
-            ..
-        } = self;
-        let Some(painted) = painted.as_ref() else {
-            return Present::Nothing;
-        };
-        let layers = Layers {
-            cursor: if drawn { pointer.as_ref() } else { None },
-            surface: painted,
-            ground: scene.as_ref().map(Scene::layer),
-            reveal,
-        };
-        let present = match owed {
-            damage::Repaint::Whole => {
-                let screen = scanout.screen();
-                scanout.compose(layers, iter::once(screen), &**runner)
-            }
-            damage::Repaint::Parts(parts) => {
-                let strips = match scene.as_ref() {
-                    Some(scene) if *ribbon_owed => scene.damage().rects(),
-                    _ => &[],
-                };
-                let damage = parts.rects().iter().chain(strips).copied();
-                scanout.compose(layers, damage, &**runner)
-            }
-        };
-        match owed {
-            damage::Repaint::Whole => *owed = damage::Repaint::clean(),
-            damage::Repaint::Parts(parts) => parts.clear(),
-        }
-        *ribbon_owed = false;
-        present
-    }
-
     /// Put the chrome up for `wall` and begin the fade the screen arrives out
-    /// of, answering the frame to open on: full black, or — for a theme that
-    /// fades instantly — the screen itself.
+    /// of, so the first frame shown is full black — or, for a theme that fades
+    /// instantly, the screen itself.
     ///
     /// The screen has seen no input yet, so its display is put to sleep a
     /// full wait from `now_ns`.
-    pub fn open(&mut self, now_ns: u64, wall: Option<Time64>) -> Present {
+    pub fn open(&mut self, now_ns: u64, wall: Option<Time64>) {
         self.idle = Idle::new(now_ns);
         if let Some(chrome) = self.teller.tell(wall) {
-            let told = Repaint::of(self.surface.set_chrome(chrome));
+            let told = self.surface.set_chrome(chrome);
             self.owe(told);
         }
-        self.owe(Repaint::Scanout(None));
-        self.begin_entry_fade(now_ns)
+        self.owed = damage::Repaint::Whole;
+        self.surface.begin_entry_fade(now_ns, &self.theme);
     }
 
     /// Apply one input event, owing the frame what it changed.
@@ -428,11 +405,11 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     pub fn on_input(&mut self, event: &InputEvent, now_ns: u64) {
         self.idle.input(now_ns);
         if !self.sleep.is_awake() {
-            self.asleep_owes = AsleepOwes::Wake;
+            self.wake_owed = true;
             return;
         }
-        let repaint = self.apply(event, now_ns);
-        self.owe(repaint);
+        let outcome = self.apply(event, now_ns);
+        self.owe(outcome);
     }
 
     /// Adopt the oldest answer the authority has given that the screen has
@@ -456,8 +433,9 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         let remaining = self
             .cooldown
             .remaining(now_ns, self.surface.selected_account());
-        let lockout = Repaint::of(self.surface.set_cooldown(remaining));
-        self.owe(Repaint::of(outcome).merged(lockout));
+        let lockout = self.surface.set_cooldown(remaining);
+        self.owe(outcome);
+        self.owe(lockout);
         Some(Step {
             verified: outcome.verified(),
             answer,
@@ -468,9 +446,8 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// changed.
     ///
     /// The report is relative motion or a button, so the running position is
-    /// kept here and the surface is given the absolute events it hit-tests.
-    /// One report expands to as many as two of them, and they are drawn
-    /// together: a press is a move and a press, not two frames.
+    /// kept here and the surface is given the absolute events it hit-tests, as
+    /// many as two of them for one report.
     ///
     /// A move also repaints the pointer itself — the union of where it was
     /// and where it now is — so no cursor is left painted behind. Motion
@@ -538,7 +515,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             Pointing::Pressed(_) | Pointing::Released(_) | Pointing::Nothing => None,
         };
         if !self.sleep.is_awake() {
-            self.asleep_owes = AsleepOwes::Wake;
+            self.wake_owed = true;
             return;
         }
         let action = match action {
@@ -547,38 +524,39 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             Pointing::Released(button) => PointerAction::Released(button),
             Pointing::Nothing => return,
         };
-        let mut repaint = moved.map_or(Repaint::Nothing, |damage| Repaint::Scanout(Some(damage)));
-        for event in pointer_input_events(action, self.cursor.at()) {
-            repaint = repaint.merged(self.apply(&event, now_ns));
+        if let Some(moved) = moved {
+            self.owed.add(moved);
         }
-        self.owe(repaint);
+        for event in pointer_input_events(action, self.cursor.at()) {
+            let outcome = self.apply(&event, now_ns);
+            self.owe(outcome);
+        }
     }
 
     /// Bring the clock, the lockout, the surface's animations and the ribbon
     /// up to date, owing the frame what they changed.
     ///
     /// Called on every round the loop wakes for. Nothing is owed unless one
-    /// of them actually changed, so a wake that finds nothing to do draws
+    /// of them actually changed, so a wake that finds nothing to do shows
     /// nothing — and nothing at all is owed while the display sleeps.
     pub fn refresh(&mut self, now_ns: u64, wall: Option<Time64>) {
         if !self.sleep.is_awake() {
             return;
         }
-        let clock = self.teller.tell(wall).map_or(Repaint::Nothing, |chrome| {
-            Repaint::of(self.surface.set_chrome(chrome))
-        });
+        if let Some(chrome) = self.teller.tell(wall) {
+            let clock = self.surface.set_chrome(chrome);
+            self.owe(clock);
+        }
         let remaining = self
             .cooldown
             .remaining(now_ns, self.surface.selected_account());
-        let cooldown = Repaint::of(self.surface.set_cooldown(remaining));
-        let motion = Repaint::of(self.surface.advance(now_ns));
-        let runner = &*self.runner;
-        let moved = self
-            .scene
-            .as_mut()
-            .is_some_and(|scene| scene.advance(now_ns, self.refresh, runner));
-        self.owe(clock.merged(cooldown).merged(motion));
-        self.ribbon_owed |= moved;
+        let lockout = self.surface.set_cooldown(remaining);
+        self.owe(lockout);
+        let motion = self.surface.advance(now_ns);
+        self.owe(motion);
+        if let Some(scene) = self.scene.as_mut() {
+            scene.advance(now_ns, self.refresh, &*self.runner);
+        }
     }
 
     /// The relative nanosecond timeout for the next park.
@@ -621,9 +599,11 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     ///
     /// The screen goes back to rest first — the chooser as it first came up,
     /// with whatever was typed erased — and then goes black, and the display
-    /// is asked to switch off. One that cannot is left showing that black.
-    /// Either way nothing more is presented, and no timer is armed, until
-    /// input wakes it.
+    /// is asked to switch off. One that cannot is left showing that black, as
+    /// one that can is left holding it, so it wakes on black rather than on
+    /// the screen it went dark over. Either way nothing more is shown, and no
+    /// timer is armed, until input wakes it — but the black itself, to a
+    /// display that was still latching the last frame.
     pub fn sleep_if_idle(
         &mut self,
         display: &mut dyn Presenter,
@@ -633,17 +613,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
             return None;
         }
         self.rest();
-        let _ = self.scanout.blacken();
-        let whole = DamageRect::full(self.scanout.mode());
-        // A display still latching the last frame takes the black once it has.
-        if !display.ready()
-            || display.present(self.scanout.frame(), &[whole]) == Err(DriverError::Busy)
-        {
-            self.asleep_owes = AsleepOwes::Black;
-        }
-        // The black stands until a wake opens the whole screen again.
-        self.owed = damage::Repaint::clean();
-        self.ribbon_owed = false;
+        self.show_at(0, display);
         self.sleep.switch_off(Some(display), true)
     }
 
@@ -655,8 +625,8 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     }
 
     /// Wake `display` for the input that reached the screen while it slept,
-    /// answering the frame to present: the screen arriving out of black, as it
-    /// first did. A screen that has seen no such input presents nothing.
+    /// answering whether it did: the screen then arrives out of black, as it
+    /// first did.
     ///
     /// # Errors
     ///
@@ -667,52 +637,25 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         display: &mut dyn Presenter,
         now_ns: u64,
         wall: Option<Time64>,
-    ) -> Result<Present, DriverError> {
-        if self.asleep_owes != AsleepOwes::Wake {
-            return Ok(Present::Nothing);
+    ) -> Result<bool, DriverError> {
+        if !core::mem::take(&mut self.wake_owed) || !self.sleep.wake(Some(display))? {
+            return Ok(false);
         }
-        self.asleep_owes = AsleepOwes::Nothing;
-        if !self.sleep.wake(Some(display))? {
-            return Ok(Present::Nothing);
-        }
-        Ok(self.open(now_ns, wall))
+        self.open(now_ns, wall);
+        Ok(true)
     }
 
-    /// Begin the fade the screen arrives out of, and present its first frame.
-    ///
-    /// Called before the opening present, so the first frame the display is
-    /// handed is full black and the login screen appears out of it. That
-    /// black is what the seat was handed over cleared to — and at first boot
-    /// it covers the text console's pixels in one step instead of replacing
-    /// them with a chooser. The screen answers input and draws its pointer
-    /// throughout: it is arriving, not leaving.
-    ///
-    /// [`Present::Nothing`] when the theme fades instantly: there is nothing
-    /// to cover, so the opening frame is the screen itself.
-    pub fn begin_entry_fade(&mut self, now_ns: u64) -> Present {
-        let outcome = self.surface.begin_entry_fade(now_ns, &self.theme);
-        self.owe(Repaint::of(outcome));
-        self.draw()
-    }
-
-    /// Begin the fade to black the screen leaves through, and present its
-    /// first frame.
+    /// Begin the fade to black the screen leaves through.
     ///
     /// Called once a secret has been accepted. The desktop cannot appear
     /// until this process exits, so the screen goes black *before* it does
     /// and the desktop comes up out of the same black — that is what makes
     /// the handover read as one movement rather than two screens swapping.
-    /// The surface stops answering input from here on.
-    ///
-    /// [`Present::Nothing`] when the theme fades instantly: there is no frame
-    /// worth showing, so the caller leaves at once.
-    pub fn begin_session_fade(&mut self, now_ns: u64) -> Present {
-        let outcome = self.surface.begin_session_fade(now_ns, &self.theme);
-        if self.surface.session_fade_finished() {
-            return Present::Nothing;
-        }
-        self.owe(Repaint::of(outcome));
-        self.draw()
+    /// The surface stops answering input from here on; the pointer goes on
+    /// following the hand, and fades with the screen it lies on. A theme that
+    /// fades instantly is black at once.
+    pub fn begin_session_fade(&mut self, now_ns: u64) {
+        self.surface.begin_session_fade(now_ns, &self.theme);
     }
 
     /// Whether the screen has finished going black, so its owner may leave.
@@ -730,11 +673,10 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
         self.surface.motion_due(now_ns, self.refresh)
     }
 
-    /// Darken the fade to `now_ns` and present what changed.
-    pub fn session_fade_step(&mut self, now_ns: u64) -> Present {
-        let darkened = Repaint::of(self.surface.advance(now_ns));
-        self.owe(darkened);
-        self.draw()
+    /// Darken the fade to `now_ns`.
+    pub fn session_fade_step(&mut self, now_ns: u64) {
+        let motion = self.surface.advance(now_ns);
+        self.owe(motion);
     }
 
     /// The most wakes the loop presenting the fade may take: each of its
@@ -766,9 +708,8 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
 
     /// Move the pointer by `(dx, dy)` and report the pixels that owe a
     /// repaint: where the cursor was, unioned with where it now is, clipped
-    /// to the screen. `None` when the pointer did not move, when there is no
-    /// cursor drawn to move, or once the screen is leaving and nothing is
-    /// drawn for it — the position is still tracked either way.
+    /// to the screen. `None` when the pointer did not move, or when there is
+    /// no cursor drawn to move — the position is still tracked either way.
     fn move_pointer(&mut self, dx: i32, dy: i32) -> Option<Rect> {
         let was = self.cursor.at();
         let at = self.cursor.moved_by(dx, dy);
@@ -784,56 +725,37 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// Draw the pointer at `at`, moved from `was`, answering the pixels that
     /// changed.
     fn repoint(&mut self, was: Point, at: Point) -> Option<Rect> {
-        let screen = self.scanout.screen();
-        let drawn = self.draws_pointer();
+        let screen = self.composer.screen();
         if at == was {
             return None;
         }
         let pointer = self.pointer.as_mut()?;
         let vacated = pointer.bounds();
         pointer.set_pointer(at);
-        if !drawn {
-            return None;
-        }
         let damage = vacated.union(&pointer.bounds()).intersection(&screen);
         (!damage.is_empty()).then_some(damage)
     }
 
-    /// Whether the pointer is drawn over the frame at all.
-    ///
-    /// It stops the moment the screen begins leaving: a pointer is something
-    /// to point *with*, and the verdict is given, input is no longer
-    /// answered, and there is nothing left under the black to point at. It
-    /// goes with the screen it belonged to rather than staying bright over
-    /// it.
-    fn draws_pointer(&self) -> bool {
-        !self.surface.session_fade_begun()
-    }
-
-    /// One event through the surface, answering what it repaints.
-    fn apply(&mut self, event: &InputEvent, now_ns: u64) -> Repaint {
+    /// One event through the surface, answering what it changed.
+    fn apply(&mut self, event: &InputEvent, now_ns: u64) -> Outcome {
         let mut ctx = EventContext {
-            screen: self.scanout.screen(),
+            screen: self.composer.screen(),
             scale: self.scale,
             theme: &self.theme,
             verifier: &mut self.verifier,
             now_ns,
         };
-        Repaint::of(self.surface.on_event(event, &mut ctx))
+        self.surface.on_event(event, &mut ctx)
     }
 
-    /// Owe the frame what `repaint` changed: the pixels to compose, and the
-    /// surface's paint where its own content changed.
-    fn owe(&mut self, repaint: Repaint) {
-        let damage = match repaint {
-            Repaint::Nothing => return,
-            Repaint::Scanout(damage) => damage,
-            Repaint::Painted(damage) => {
-                self.paint_owed = true;
-                damage
-            }
-        };
-        match damage {
+    /// Owe the frame what `outcome` changed: the surface's paint, and the
+    /// pixels to compose from it.
+    fn owe(&mut self, outcome: Outcome) {
+        if !outcome.redraw() {
+            return;
+        }
+        self.paint_owed = true;
+        match outcome.damage() {
             Some(rect) => self.owed.add(rect),
             None => self.owed = damage::Repaint::Whole,
         }
@@ -851,7 +773,7 @@ impl<C: Courier<Answer = Checked>> LoginScreen<C> {
     /// screen rather than blanking it, and leaves the paint owed so the next
     /// round tries again.
     fn paint(&mut self) {
-        let screen = self.scanout.screen();
+        let screen = self.composer.screen();
         let fits = self
             .painted
             .as_ref()

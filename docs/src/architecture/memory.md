@@ -2199,33 +2199,42 @@ calling task across a completion interrupt.
   could not hold without evicting itself — wider than the low watermark
   it evicts down to — streams through uncached, a bound that scales with
   the machine rather than a hand-picked length.
-- **Sequential readahead.** The filesystem serves file content one
-  block per iteration, so a cold sequential load (a program image, a
-  bundle, the users database) would otherwise cost one device
-  round-trip — one submit/park/wake on virtio or EMMC2 — per block.
-  The cache detects a sequential stream (a miss whose LBA continues
-  exactly where the previous request ended) and reads a bounded
-  window ahead in a single coalesced device request, retaining it so
-  the following blocks are hits; the window ramps from 32 KiB to 256 KiB
-  (doubling per sustained sequential miss) — bytes, not blocks, so a
+- **Sequential readahead.** A cold load — a program image, a bundle, the users
+  database — would otherwise cost one device round-trip, one submit/park/wake
+  on virtio or EMMC2, for every run the filesystem asks for. A miss that reads
+  on from where a stream had got to is read with a bounded window ahead of it,
+  in one device request, and what follows is a hit. The window ramps from
+  32 KiB to 256 KiB, doubling at each such miss — bytes, not blocks, so a
   512-byte-sector SD card is streamed in the same 256 KiB commands as a
   4 KiB-sector disk — and is clamped to the budget's low watermark, so a
   window never evicts its own head, and to the device end. The ceiling
-  bounds what the cache *guesses*, not what it keeps. It is a pure hint:
-  random access disarms the ramp (scattered reads never over-read), a
-  coalesced read that faults falls back to the exact
-  requested span (a speculative over-read never widens a caller's
-  fault) and restarts the ramp, no later window reaching into the blocks
-  it speculated across until a stream has read past them — so a stream
-  nearing a bad block reads it once ahead of time, not once per request —
-  and a scratch reservation refused under pressure falls back
-  to the exact read. Prefetched blocks still pass the pressure/budget
-  admission gate.
+  bounds what the cache *guesses*, not what it keeps.
+
+  *Many streams at once.* A filesystem reads its own maps between two runs of a
+  file, and several files are loaded at a time, so a stream is known by how far
+  the disk had been asked for it, never by being the request before. The cache
+  follows as many as its budget holds widest windows of, eight at the least and
+  1024 at the most, letting go of the one read longest ago.
+
+  *Whole pages.* A miss of 32 KiB or less is widened to the pages it lies in: what
+  is kept is kept by the page, and a filesystem's map nodes lie several to one.
+
+  It changes how often the disk is asked and never what a read answers. A wider
+  read that faults, or that the heap has no room for, is read again exactly as
+  asked, so a bad block nobody asked for is nobody's error; one that finds the
+  disk gone is not, so its patience is waited out once. No later window
+  reaches into the blocks a wider read failed over until a stream has read past
+  them, so a stream nearing a bad block reads it once ahead of time, not once per
+  request.
+  Prefetched blocks still pass the pressure/budget admission gate.
 - **Secret hygiene.** `BufferClass::Sensitive` reads and writes (key
   slots, credentials) bypass the cache entirely *and* erase any cached
-  copy of their range, the blocks beside it in its page still served, so no
-  credential-bearing block is ever
-  retained; every released page is volatilely wiped (invalidation,
+  copy of their range, the blocks beside it in its page still served, and no
+  read is widened over those blocks again, so no
+  credential-bearing block is ever retained, not even for lying beside one that
+  was asked for. Sixteen such spans are told apart, and past that the two nearest
+  are taken as one, blocks between them included: none is ever forgotten. Every
+  released page is volatilely wiped (invalidation,
   eviction, pressure shrink, poisoning, teardown).
 - **Observability.** The §7k ledger/counters and audit events apply
   unchanged: the cache label is `block`, a classification refusal
@@ -2240,9 +2249,12 @@ sensitive-class scrubbing, the budget-bounded admission of a wide read
 (a 64 KiB run retained and its repeat served without a device request,
 against a request the budget cannot hold streaming through),
 sequential readahead (a streaming read collapsing to a handful of device
-round-trips at 512-byte and 4 KiB sectors alike, byte-correctness,
-prefetch-served-from-cache, no-speculation-on-random-access,
-bypass-resets-the-run, a window clamped to what the budget retains,
+round-trips at 512-byte and 4 KiB sectors alike, a file still read ahead of with
+its filesystem's maps read between its runs and with other files read beside it,
+a small read widened to its pages, byte-correctness,
+prefetch-served-from-cache, no window ahead of random access, no read widened
+over a block handled as sensitive,
+a window clamped to what the budget retains,
 coalesced-fault fallback, and a bad block read once ahead of a stream
 rather than once per request), LRU eviction with
 hysteresis, per-band growth/shrink/drain enforcement with recovery,

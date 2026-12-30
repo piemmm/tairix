@@ -3,10 +3,12 @@
 //! A graphical login starts the component; it starts the session or serves
 //! its own short help — nothing else — so the grammar is deliberately
 //! closed: it takes no operands and no options beyond the reserved
-//! short-help switches, and anything outside it is a usage error (fail
-//! closed), never a guess.
+//! short-help switches and the login service's own, and anything outside it
+//! is a usage error (fail closed), never a guess.
 
 use core::fmt;
+
+use tairix_abi::session_ipc::SESSION_WHEN_CALLED;
 
 /// The usage banner the short-help switches print when the bundle's own
 /// Help tree is unavailable.
@@ -17,6 +19,10 @@ pub const USAGE: &str = "usage: desktop [-h | -?]";
 pub enum Command {
     /// Start the graphical desktop session.
     Run,
+    /// Start it as the login service does while its login screen still holds
+    /// the seat: take the screen once called to it
+    /// ([`SESSION_WHEN_CALLED`]). The service's alone, so no help names it.
+    RunWhenCalled,
     /// Render the command's own short help (`-h`/`-?`/`--help`): the
     /// `NAME`, `SYNOPSIS`, and compact `OPTIONS` of its Help document,
     /// through the same engine as any other command's short help
@@ -46,6 +52,7 @@ impl fmt::Display for CliError {
 ///
 /// * `-h` / `-?` / `--help` — the reserved short-help switches
 ///   (plans/APPS.md; they win immediately).
+/// * [`SESSION_WHEN_CALLED`] alone — the login service's early start.
 /// * anything else — a [`CliError::Usage`] error: the tool takes no
 ///   operands and no other options.
 ///
@@ -55,6 +62,7 @@ impl fmt::Display for CliError {
 pub fn parse(args: &[&str]) -> Result<Command, CliError> {
     match args {
         [] => Ok(Command::Run),
+        [SESSION_WHEN_CALLED] => Ok(Command::RunWhenCalled),
         ["-h" | "-?" | "--help", ..] => Ok(Command::Help),
         _ => Err(CliError::Usage),
     }
@@ -66,11 +74,24 @@ mod tests {
 
     use alloc::string::ToString;
 
-    use super::{parse, CliError, Command};
+    use super::{parse, CliError, Command, SESSION_WHEN_CALLED};
 
     #[test]
     fn no_arguments_starts_the_session() {
         assert_eq!(parse(&[]), Ok(Command::Run));
+    }
+
+    #[test]
+    fn the_login_services_early_start_stands_alone() {
+        assert_eq!(parse(&[SESSION_WHEN_CALLED]), Ok(Command::RunWhenCalled));
+        for args in [
+            [SESSION_WHEN_CALLED, SESSION_WHEN_CALLED],
+            [SESSION_WHEN_CALLED, "operand"],
+            [SESSION_WHEN_CALLED, "-h"],
+            ["operand", SESSION_WHEN_CALLED],
+        ] {
+            assert_eq!(parse(&args), Err(CliError::Usage), "{args:?}");
+        }
     }
 
     #[test]

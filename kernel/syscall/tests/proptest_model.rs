@@ -373,6 +373,10 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn seat_give(&self, _c: &CallerContext<'_>, _seat_id: u64, _pid: i64) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn key_inject(
         &self,
         _c: &CallerContext<'_>,

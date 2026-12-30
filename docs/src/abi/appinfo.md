@@ -197,8 +197,7 @@ given counts.
 
 `digest_bundle_contents(files, update)` is the **one** definition of what
 `content_hash` is computed over, shared by the build-time bundle composer
-and every `BundleStore::content_hash` implementation so the two can never
-drift. The digest covers every file in the bundle except `AppInfo` itself
+and the load gate, so the two can never drift. The digest covers every file in the bundle except `AppInfo` itself
 (the manifest cannot cover its own bytes). The framing is injective — the
 `BUNDLE_CONTENT_DIGEST_MAGIC` domain prefix, a little-endian `u32` file
 count, then per file its length-framed path and length-framed bytes — and

@@ -1063,6 +1063,96 @@ fn a_programs_output_takes_a_blanked_surface_back_whole() {
     assert_eq!(pixels, plain_px);
 }
 
+/// While the presenter a surface was cleared for is on its way, nothing a
+/// program writes lights it: a line between two presenters would flash the
+/// whole text screen up. Once it is known not to be coming, what was written is
+/// shown at once, with all that was on the screen before it.
+#[test]
+fn what_is_written_while_a_presenter_is_on_its_way_waits_for_it_not_to_come() {
+    let (mut console, mut pixels) = cursor_console_of(5, 2);
+    console.write_output_bytes(&mut pixels, b"one\n");
+    console.await_presenter(&mut pixels, true);
+    console.blank(&mut pixels);
+
+    assert_eq!(console.write_output_bytes(&mut pixels, b"two"), None);
+    assert_eq!(console.surface(), Surface::Blank);
+    assert!(pixels.iter().all(|&p| p == DEFAULT_BACKGROUND));
+
+    let band = console.await_presenter(&mut pixels, false);
+
+    let (mut plain, mut plain_px) = cursor_console_of(5, 2);
+    plain.write_output_bytes(&mut plain_px, b"one\ntwo");
+    assert_eq!(console.surface(), Surface::Shown);
+    assert_eq!(band, Some((0, 2 * CELL_HEIGHT)), "the whole screen comes");
+    assert_eq!(pixels, plain_px);
+}
+
+/// A presenter that does not come leaves a screen nobody wrote to black, and the
+/// next thing a program writes takes it.
+#[test]
+fn a_blank_surface_nobody_wrote_to_stays_blank_once_nobody_is_coming() {
+    let (mut console, mut pixels) = cursor_console_of(5, 2);
+    console.write_output_bytes(&mut pixels, b"one\n");
+    console.blank(&mut pixels);
+    console.await_presenter(&mut pixels, true);
+    console.write_output_bytes(&mut pixels, b"");
+    console.write_bytes(&mut pixels, b"logged");
+
+    assert_eq!(console.await_presenter(&mut pixels, false), None);
+    assert_eq!(console.surface(), Surface::Blank);
+    assert!(pixels.iter().all(|&p| p == DEFAULT_BACKGROUND));
+
+    assert!(console.write_output_bytes(&mut pixels, b"two").is_some());
+    assert_eq!(console.surface(), Surface::Shown);
+}
+
+/// What was written is owed to the screen only until something answers for it:
+/// the presenter taking the surface, or the session's text being discarded.
+#[test]
+fn a_waiting_line_is_forgotten_once_the_surface_is_taken_or_the_text_discarded() {
+    type Answer = fn(&mut TextConsole<Vec<Cell>>, &mut [u32]);
+    let answers: [Answer; 3] = [
+        |console, pixels| {
+            console.hide();
+            console.blank(pixels);
+        },
+        |console, pixels| {
+            console.purge(pixels);
+        },
+        |console, pixels| {
+            console.clear(pixels);
+        },
+    ];
+    for answer in answers {
+        let (mut console, mut pixels) = cursor_console_of(5, 2);
+        console.blank(&mut pixels);
+        console.await_presenter(&mut pixels, true);
+        console.write_output_bytes(&mut pixels, b"two");
+        answer(&mut console, &mut pixels);
+
+        assert_eq!(console.await_presenter(&mut pixels, false), None);
+        assert_eq!(console.surface(), Surface::Blank);
+        assert!(pixels.iter().all(|&p| p == DEFAULT_BACKGROUND));
+    }
+}
+
+/// Whether anybody is coming matters to a cleared surface alone: a console with
+/// the screen goes on drawing, and one without it draws nothing.
+#[test]
+fn a_presenter_on_its_way_changes_nothing_for_a_shown_or_a_hidden_console() {
+    let (mut console, mut pixels) = cursor_console_of(5, 2);
+    assert_eq!(console.await_presenter(&mut pixels, true), None);
+    assert!(console.write_output_bytes(&mut pixels, b"one").is_some());
+    assert_eq!(console.await_presenter(&mut pixels, false), None);
+    assert_eq!(console.surface(), Surface::Shown);
+
+    console.hide();
+    console.await_presenter(&mut pixels, true);
+    assert_eq!(console.write_output_bytes(&mut pixels, b"two"), None);
+    assert_eq!(console.await_presenter(&mut pixels, false), None);
+    assert_eq!(console.surface(), Surface::Hidden);
+}
+
 /// A kernel diagnostic must not take a blanked surface back. On a shippable
 /// image the diagnostic sink renders onto this very framebuffer, so one
 /// routine record logged between two graphical sessions — "desktop session

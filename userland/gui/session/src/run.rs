@@ -27,14 +27,15 @@
 //! * `display_acquire(SEAT_PRIMARY)`: the kernel binds this task as the
 //!   seat's owner and mints the revocable lease. Every later drain and
 //!   present is owner-gated kernel-side against that live lease — the
-//!   session holds no oracle and asserts nothing.
+//!   session holds no oracle and asserts nothing. It is taken last: started
+//!   ahead of its call to the screen, the session makes its first frame ready
+//!   before it holds one.
 //! * `DisplayClient` over `ipc_call` to the reserved `DISPLAY_ENDPOINT`:
 //!   the display service re-checks the caller's live lease per request via
 //!   `call_peer_seat`, so a stale session cannot scribble on a switched
 //!   seat.
-//! * `shm_create` + `shm_grant`: the frame region is the session's own
-//!   kernel-zeroed mapping, granted *to the serving task of the display
-//!   endpoint* — never to a raw, recyclable PID.
+//! * `tairix_display::establish_display`: the frames are the display driver's,
+//!   allocated for the output's mode and granted to this process alone.
 //! * `SeatEventReader` over the seat-addressed `pointer_read` /
 //!   `keyboard_read`: each drain is `CAP_INPUT_READ`- and owner-gated
 //!   kernel-side; a truncated or malformed record fails closed in the
@@ -231,8 +232,8 @@ mod program {
     };
     use tairix_desktop_session::{machine_zone_place, moves_machine_zone, read_machine_zone};
     use tairix_display::{
-        DisplayClient, FrameRing, FramesRefused, Presenter, RtDisplay, RtDisplayTransport,
-        RtShmMapper, SharedFrame, SwitchedOff,
+        called_to_the_screen, DisplayClient, FrameRing, FramesRefused, Presenter, RtDisplay,
+        RtDisplayTransport, RtShmMapper, SharedFrame, SwitchedOff,
     };
     use tairix_greeter::AccountTile;
     use tairix_greeter::{Asking, Courier, Ticket, Tickets, Verdict};
@@ -1474,11 +1475,10 @@ mod program {
     /// idle once nothing is in flight, which is what leaves an idle desktop's
     /// park indefinite; what each owes next is folded through
     /// [`FramePacer::step_deadline_ns`].
-    fn animate<S: DirectorySource>(
+    fn animate(
         fade: &mut ScreenFade,
         (lock, elevate): (&mut ScreenLock, &mut AuthorisePrompt),
         shell: &mut DesktopShell,
-        desktop: &Desktop<S>,
         (compositor, pacer): (&mut Compositor, &FramePacer),
         now_ns: u64,
     ) {
@@ -1502,15 +1502,9 @@ mod program {
             log_info(ELEVATE_PROMPT_SHOWN, ELEVATE_PROMPT_SHOWN_MESSAGE, &[]);
         }
         tick_clock(shell, compositor, now_ns);
-        // A backdrop dissolving into another is a repaint of the desktop
-        // layer rather than a compositor state change, so each frame of it is
-        // the layer drawn again. Only a frame that changed the ground costs
-        // one, and only a running fade can have changed it — which is why the
-        // reveal witness may be answered from in here: the wallpaper is on
-        // screen but still arriving, and a user cannot yet see the desktop
-        // they configured.
-        if shell.advance_backdrop(now_ns) {
-            shell.present_desktop(compositor, desktop);
+        // A wallpaper still arriving is not yet the desktop the user configured,
+        // so the reveal waits for it.
+        if shell.advance_backdrop(compositor, now_ns) {
             fade.set_awaiting_backdrop(!shell.backdrop_settled());
         }
     }
@@ -1765,7 +1759,8 @@ mod program {
         }
         let refused = match compositor.present(display) {
             Ok(()) => {
-                fade.presented(&LOG_SINK);
+                let dissolving = !shell.backdrop_settled();
+                fade.presented(tairix_rt::clock_get(), dissolving, &LOG_SINK);
                 let bars = (apps, desktop);
                 report_surfaces_shown(shell, compositor, fade, windows, menu, prompts, bars, text);
                 return Ok(true);
@@ -2265,7 +2260,6 @@ mod program {
         /// One wallpaper preparer per CPU; empty when the kernel granted none.
         wallpaper: Vec<tairix_rt::thread::JoinHandle<()>>,
         publish: Option<tairix_rt::thread::JoinHandle<()>>,
-        catalog: Option<tairix_rt::thread::JoinHandle<()>>,
     }
 
     /// Spawn one named session worker, stating a refusal once.
@@ -2753,6 +2747,7 @@ mod program {
                 let _ = tairix_rt::display_release(SEAT_PRIMARY, ReleaseSurface::Text);
                 return Err(Errno::SeatRevoked);
             }
+            self.fade.retaken(tairix_rt::clock_get());
             Ok(())
         }
 
@@ -2934,11 +2929,99 @@ mod program {
         }
     }
 
-    /// Bring the desktop up and run it until the seat is lost or a fault
-    /// ends it. Split from `main` so every exit path after the acquire
+    /// What the desktop reads of `/System`'s stores, which are fixed for the
+    /// life of the boot.
+    ///
+    /// Read on this task, before anything is on screen for it to owe a frame of.
+    struct Stores {
+        zones: Option<HeldZones>,
+        sound_themes: Vec<alloc::string::String>,
+        wallpapers: Vec<WallpaperName>,
+        cursor_sets: Vec<(tairix_theme::CursorSetId, tairix_cursor::CursorTheme)>,
+        font_families: Vec<tairix_font::FamilyEntry>,
+    }
+
+    impl Stores {
+        fn read() -> Self {
+            Self {
+                zones: load_zones(),
+                sound_themes: list_sound_themes(),
+                wallpapers: list_wallpaper_store(),
+                cursor_sets: load_cursor_sets(),
+                font_families: tairix_font::families(),
+            }
+        }
+    }
+
+    /// The seat, as the desktop comes to it.
+    struct Seating {
+        /// Started ahead, to wait for the login service's call.
+        when_called: bool,
+        taken_ns: Option<u64>,
+    }
+
+    impl Seating {
+        /// What the seat's display runs, asked before the seat is taken: one
+        /// started ahead is given the seat already, and is told what screen it is
+        /// to have. `None` for any other, and where it is not told or nothing is
+        /// connected.
+        fn foretold(&self) -> Option<OutputMode> {
+            self.when_called
+                .then(|| DisplayClient::new(RtDisplayTransport, SEAT_PRIMARY).query())
+                .and_then(Result::ok)
+                .flatten()
+        }
+
+        /// Take the seat's exclusive, revocable lease, waiting first to be called
+        /// to it where the desktop was started ahead, and answer when it was
+        /// taken. Asked again, it is the desktop's already.
+        ///
+        /// # Errors
+        ///
+        /// What the desktop ends with instead: cleanly where the login service let
+        /// it go uncalled.
+        fn take(&mut self) -> Result<u64, i32> {
+            if let Some(taken_ns) = self.taken_ns {
+                return Ok(taken_ns);
+            }
+            if self.when_called {
+                match called_to_the_screen() {
+                    Ok(true) => {}
+                    Ok(false) => return Err(0),
+                    Err(_) => {
+                        return Err(app::fail(
+                            APP_NAME,
+                            EXIT_WAIT_FAILED,
+                            "the login service's call to the screen could not be waited for",
+                        ));
+                    }
+                }
+            }
+            if tairix_rt::display_acquire(SEAT_PRIMARY) < 1 {
+                return Err(app::fail(APP_NAME, EXIT_NO_SEAT, "seat acquire refused"));
+            }
+            // From here this task is the desktop's compositor loop, so declare
+            // the frame it owes the user. A debug image then reports any span
+            // that overruns, naming the call that spent it; a shippable one
+            // arms nothing and answers zero, which is why the result is not
+            // examined.
+            let _ = tairix_rt::latency_watch(DEFAULT_FRAME_BUDGET_NS);
+            let taken_ns = tairix_rt::clock_get();
+            self.taken_ns = Some(taken_ns);
+            Ok(taken_ns)
+        }
+    }
+
+    /// Bring the desktop up on the seat and run it until the seat is lost or a
+    /// fault ends it. Split from `main` so every exit path after the acquire
     /// flows back through the one owner-checked `display_release`.
+    ///
+    /// The seat is taken last. A desktop started ahead of its call makes
+    /// everything its first frame is drawn from while the login screen still
+    /// fades, laid out for the screen it is told it will have, so the screen
+    /// stands dark only for what the seat's holder alone may do.
     #[allow(clippy::too_many_lines)] // One linear bring-up + serve loop; splitting it would scatter the lease lifecycle.
-    fn session() -> i32 {
+    fn session(seating: &mut Seating) -> i32 {
         // The session's own kernel-attested identity, read before anything
         // else: the window engine stamps it into every create reply, the
         // wake mailbox below is addressed by its pid, and a session that
@@ -2951,6 +3034,40 @@ mod program {
                 "session identity unavailable",
             );
         };
+        // The session's workers, and the one pipe they all nudge the serve loop
+        // through: a directory read, an icon decode, and a wallpaper
+        // preparation are each a disk and a sandbox away, so each costs a
+        // repaint's delay rather than a frozen desktop. A pipe the kernel
+        // refuses, or a thread it will not grant, leaves that work on the serve
+        // loop's own task: slower under load, never wrong, and stated once.
+        let worker_wake = alloc::sync::Arc::new(tairix_rt::sync::WorkerWake::create());
+        if !worker_wake.is_armed() {
+            io::write_stderr_line(
+                "desktop: no worker wake pipe; directory listings, icon artwork, the wallpaper, \
+                 the program catalogue, settings publishing, and opening files all happen on \
+                 the serve loop",
+            );
+        }
+        // The program catalogue is asked for before anything else: a manifest for
+        // every installed bundle, it is the longest read there is and nothing
+        // drawn first waits on it.
+        let catalogs = alloc::sync::Arc::new(Catalogs::new(alloc::sync::Arc::clone(&worker_wake)));
+        let scanner = worker_wake.is_armed().then(|| {
+            let served = alloc::sync::Arc::clone(&catalogs);
+            spawn_worker("program catalogue", move || served.serve())
+        });
+        if scanner.flatten().is_none() {
+            catalogs.stop();
+        }
+        let library = catalogs.submit();
+        let Stores {
+            zones,
+            sound_themes,
+            wallpapers: wallpaper_catalog,
+            cursor_sets,
+            font_families,
+        } = Stores::read();
+
         // Bind the fast-user-switching wake mailbox before the first frame,
         // so a session is resumable from the moment it can be switched away
         // from. The id is derived from this session's own pid, so only the
@@ -2991,42 +3108,23 @@ mod program {
             return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display output wait refused");
         }
 
-        // --- Display bring-up: the output → shared frames → grant →
-        // configure. A configure refused as stale means the output moved
-        // after it was read, and its announcement is what is waited for.
-        let mut moved = false;
-        let (ring, OutputMode { mode, refresh }) = loop {
-            if moved {
-                let Ok(Some(_)) = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS) else {
-                    return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display output wait failed");
-                };
+        // Told what screen it is to have, the desktop is laid out for it now; one
+        // that is not takes the seat first and asks as its holder.
+        let output = if let Some(output) = seating.foretold() {
+            output
+        } else {
+            if let Err(code) = seating.take() {
+                return code;
             }
-            let output = match first_output(set) {
+            match first_output(set) {
                 Ok(output) => output,
                 Err((code, reason)) => return app::fail(APP_NAME, code, reason),
-            };
-            match establish_frames(&output.mode) {
-                Ok(ring) => break (ring, output),
-                Err(FramesRefused::Configure(Errno::Stale)) => moved = true,
-                Err(refused) => {
-                    return app::fail(APP_NAME, refused_exit(refused), refused.reason());
-                }
             }
         };
-        let Some(frame_len) = frame_len(&mode) else {
+        let OutputMode { mode, refresh } = output;
+        let Some(mut frame_bytes) = frame_len(&mode) else {
             return app::fail(APP_NAME, EXIT_BAD_MODE, "queried mode is zero-sized");
         };
-        // Held as an option so a step-aside, or an output that went away, can
-        // give the frames back and a resume or a new output build them again
-        // for the mode then in force — there is no second bring-up path.
-        let mut display = None;
-        if hold_display(set, &mut display, Some(ring)).is_err() {
-            return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display latch wait refused");
-        }
-        // Set while the service refuses the frames, until its next
-        // announcement of the output: whether it holds no configuration for
-        // them at all.
-        let mut suspended: Option<bool> = None;
 
         // --- Desktop bring-up: the shell, the compositor over the active
         // theme's desktop colour, and the two live seat input sources with
@@ -3036,12 +3134,6 @@ mod program {
         // a large display than a small one and no ceiling is guessed. They
         // are governed by the process pressure gauge, which the wait loop
         // below keeps current from the kernel's band.
-        //
-        // Publish the band *before* those caches exist: the gauge starts in
-        // its fail-closed unknown state, where every cache admits nothing, so
-        // a desktop that waited for its wait-set member would draw the whole
-        // bring-up with no cached cursor, glyph, or icon artwork.
-        let _ = tairix_procinfo::pressure::refresh();
         // The machine's memory bounds what one client may map here, what a
         // ray-traced scene may hold, and how much decoded artwork and stacked
         // frosted glass is retained.
@@ -3051,7 +3143,7 @@ mod program {
         let mut shell = DesktopShell::new(
             bar_config(Rect::new(0, 0, mode.width_px, mode.height_px)),
             SEAT_PRIMARY,
-            (frame_len, memory_bytes),
+            (frame_bytes, memory_bytes),
             tairix_rt::pressure::gauge(),
             &LOG_SINK,
         );
@@ -3073,13 +3165,13 @@ mod program {
         // ledger is a shared handle to the figures, not the cache itself.
         let chrome = chrome_cache(
             SEAT_PRIMARY,
-            frame_len,
+            frame_bytes,
             tairix_rt::pressure::gauge(),
             &LOG_SINK,
         );
         let frost = frost_cache(
             SEAT_PRIMARY,
-            frame_len,
+            frame_bytes,
             memory_bytes,
             tairix_rt::pressure::gauge(),
             &LOG_SINK,
@@ -3134,20 +3226,6 @@ mod program {
                 tairix_rt::LogSink,
             )));
 
-        // The session's workers, and the one pipe they all nudge the serve loop
-        // through: a directory read, an icon decode, and a wallpaper
-        // preparation are each a disk and a sandbox away, so each costs a
-        // repaint's delay rather than a frozen desktop. A pipe the kernel
-        // refuses, or a thread it will not grant, leaves that work on the serve
-        // loop's own task: slower under load, never wrong, and stated once.
-        let worker_wake = alloc::sync::Arc::new(tairix_rt::sync::WorkerWake::create());
-        if !worker_wake.is_armed() {
-            io::write_stderr_line(
-                "desktop: no worker wake pipe; directory listings, icon artwork, the wallpaper, \
-                 the program catalogue, settings publishing, and opening files all happen on \
-                 the serve loop",
-            );
-        }
         // Every call this session posts to the cue authority — a notification's
         // cue, the volume's feedback, the push of its user's choices — is
         // answered on one wake.
@@ -3174,7 +3252,6 @@ mod program {
         ));
         let publisher =
             alloc::sync::Arc::new(Publisher::new(alloc::sync::Arc::clone(&worker_wake)));
-        let catalogs = alloc::sync::Arc::new(Catalogs::new(alloc::sync::Arc::clone(&worker_wake)));
         // One worker per kind of work, spawned only where there is a wake to
         // deliver through. Each handle is held for the session's life; the
         // worker's own `Arc` keeps its desk alive either way.
@@ -3184,10 +3261,6 @@ mod program {
                 publish: {
                     let served = alloc::sync::Arc::clone(&publisher);
                     spawn_worker("settings", move || served.serve())
-                },
-                catalog: {
-                    let served = alloc::sync::Arc::clone(&catalogs);
-                    spawn_worker("program catalogue", move || served.serve())
                 },
             }
         } else {
@@ -3214,9 +3287,6 @@ mod program {
         }
         if workers.publish.is_none() {
             publisher.stop();
-        }
-        if workers.catalog.is_none() {
-            catalogs.stop();
         }
         // The audio service's round trips leave the loop, as every other
         // service call does; with no thread they run here.
@@ -3442,30 +3512,13 @@ mod program {
         }
         let _held_writes_guard = tairix_rt::work::WorkerGuard::new(&held_writes);
         let mut held_questions = HeldQuestions::default();
-        // This session took the seat before it got here.
-        effects.seat(true);
-        let sound_themes = list_sound_themes();
-        // The shipped wallpaper store, walked once: `/System` is read-only,
-        // so this is the catalog for the life of the boot and the query that
-        // answers it never reaches a directory again. Bring-up, not a frame:
-        // a browsing application must never make the compositor walk a
-        // store.
-        let wallpaper_catalog = list_wallpaper_store();
-        // The shipped cursor store, walked once for the same reason, and
-        // every set it offers loaded here rather than when one is first
-        // chosen: a set becomes active on the loop that owes the user a
-        // frame, so activating one must not read a directory.
-        let cursor_sets = load_cursor_sets(&shell);
         let cursor_set_names: Vec<tairix_window::CursorSetName> = cursor_sets
             .iter()
             .map(|(id, _)| tairix_window::CursorSetName(alloc::string::String::from(id.name())))
             .collect();
         shell.set_cursors(cursor_sets, &mut compositor);
-        // The font store is read once per boot, so its families are listed
-        // once, before the stored text choice is resolved against them.
-        shell
-            .session_mut()
-            .set_font_families(tairix_font::families());
+        // Before the stored text choice is resolved against them.
+        shell.session_mut().set_font_families(font_families);
         let mut clipboard =
             tairix_desktop_session::clipboard::SessionClipboard::new(RtPayloadRegions);
         let mut documents_asks: Vec<DocumentsAsk> = Vec::new();
@@ -3507,25 +3560,13 @@ mod program {
             )));
         }
 
-        // The program library and what each installed application opens: the
-        // machine store, the logged-in user's overlay, and one bundle manifest
-        // per catalogued application, all read under the session's own
-        // identity. A layer or manifest that cannot be used is reported loudly
-        // and contributes nothing, so the desktop comes up with a calm empty
-        // library rather than dying over a settings file.
-        //
-        // Read on this task, unlike every later refresh: no window is on
-        // screen yet and nothing can be clicked, so there is no frame to owe
-        // anyone — and the very first double-click on a document should find
-        // the application that opens it rather than a not-yet-scanned
-        // catalogue.
+        // Read here where there was no worker to: a layer or manifest that cannot
+        // be used is reported loudly and contributes nothing, so the desktop comes
+        // up with a calm empty library rather than dying over a settings file.
         let mut programs = Programs::new();
-        adopt_programs(
-            load_programs(&mut VfsFileReader, &mut RtHost, home_dir().as_deref()),
-            &mut shell,
-            &mut compositor,
-            &mut programs,
-        );
+        if let Some(loaded) = library {
+            adopt_programs(loaded, &mut shell, &mut compositor, &mut programs);
+        }
 
         // The icon bar's application strip: one slot per running
         // application, resolved from the bundle the kernel attested owns
@@ -3560,7 +3601,7 @@ mod program {
         // *before* the first listing, so the very first frame already has
         // the user's own sort order and icon arrangement rather than
         // re-sorting a frame later.
-        shell.set_zones(load_zones());
+        shell.set_zones(zones);
         // Armed before the zone is read, so a change between the two is not
         // missed.
         let machine_settings = watch_machine_settings(set);
@@ -3615,15 +3656,59 @@ mod program {
         // worker, once. A wallpaper that cannot be read or rendered leaves
         // the backdrop colour showing and states why — the desktop never
         // fails over a picture.
-        let backdrop_ready = prepare_wallpaper(
+        let papered = paper_unseen_screen(
             &mut pinboard,
             &wallpapers,
             &mut shell,
             &desktop,
             &compositor,
-            tairix_rt::clock_get(),
         );
 
+        // What this account is *called*, as the login screen showed it: a mark
+        // derived from the login name instead differs from that screen's.
+        // Unset leaves the surfaces unnamed rather than guessing.
+        let shown_name = tairix_rt::env_var(ENV_SHOWN_NAME.as_bytes())
+            .and_then(|raw| core::str::from_utf8(raw).ok())
+            .unwrap_or_default();
+        // The bar's trailing capsule wears this account's identity disc, the
+        // same mark the login screen drew for it.
+        shell.set_account(&mut compositor, shown_name);
+        // What the machine is, read here because it cannot be read on the
+        // loop: a screensaver is told the machine's name, and *About This
+        // System* states its version.
+        let machine = tairix_procinfo::system_identity(&IpcTransport).ok();
+        let host_name = machine.as_ref().map_or_else(
+            || {
+                io::write_stderr_line(
+                    "desktop: the machine's name could not be read; a screensaver is told only the account",
+                );
+                alloc::string::String::new()
+            },
+            |machine| tairix_procinfo::field_lossy(machine.hostname_bytes()),
+        );
+        let system = SystemFacts {
+            version: machine
+                .as_ref()
+                .map(tairix_abi::sysinfo::SystemIdentity::version),
+            processor: cpus.as_deref().and_then(tairix_procinfo::processor_summary),
+            memory_bytes: memory_read,
+        };
+        // What tells this desktop's own Settings application apart from a
+        // bundle merely claiming its identifier.
+        shell.set_own_app(self_origin.app().copied());
+        // Offer the rows that need re-authentication only where this session
+        // really has a broker for it: the Lock row (which would otherwise
+        // strand the user behind a screen with no way back) and the clock's
+        // set-time row (which needs an account holding CAP_TIME_SET
+        // authenticated). One console fact, read once.
+        shell.set_elevation_available(
+            &mut compositor,
+            elevate_endpoint(self_origin.console()).is_ok(),
+        );
+        // Offer the Switch User row only where this session really could be
+        // resumed: the wake mailbox bound. Without it the row is absent
+        // rather than refused — there is no authority to explain.
+        shell.set_switch_user_available(&mut compositor, switch.is_available());
         // The session-side served-window table. Declared before the first
         // present because every present reports which served windows that
         // frame has just put on screen, and bring-up presents before any
@@ -3638,28 +3723,17 @@ mod program {
         // seat drain's, which routes them in the wake they were chosen in.
         let mut seat_drain = SeatDrain::new();
         let mut answered: Vec<tairix_desktop_session::ShellOutcome> = Vec::new();
-        // First frame: place the bar, paint the desktop's icons beneath
-        // every window, install the pointer cursor at the seat's initial
-        // pointer position, and push the whole surface once;
-        // every later present carries only the composited damage. The cursor
-        // is then kept live by the shell as each seat event is pumped.
-        // The device resolves its first motion from where it starts, so the
-        // seat starts there too and the first frame draws the cursor there.
+        // What deferred font fetches had brought when the desktop last laid
+        // its text out.
+        let mut text_drawn = tairix_font::text_generation();
+        // What the first frame shows: the bar, the desktop's icons beneath every
+        // window, and the pointer, which the device resolves its first motion
+        // from and so the seat starts at.
         shell.track_pointer(pointer.pointer(), &mut compositor);
         shell.present(&mut compositor);
         shell.present_desktop(&mut compositor, &desktop);
         shell.refresh_cursor(&mut compositor);
-        // The login screen faded to black before it exited, so the desktop
-        // comes up over a dark screen and reveals itself rather than
-        // snapping on. Begun here, with the first frame composed and about
-        // to be shown: begun any earlier, the fade would spend itself on
-        // bring-up with nothing on screen yet.
-        let mut fade = ScreenFade::begin(tairix_rt::clock_get(), &mut compositor);
-        // The reveal witness says a user can see the desktop, so it waits for the
-        // backdrop they chose rather than announcing a frame that carries the
-        // fallback colour in its place — and, once that backdrop lands, for it to
-        // finish dissolving in over that colour.
-        fade.set_awaiting_backdrop(!backdrop_ready || !shell.backdrop_settled());
+        fetch_drawn_text(&font_worker);
         // The trusted file picker (AW5/CU6): the one shared browser engine
         // over the session's own capability-checked listing call. Every
         // pick starts from a fresh listing under the session's authority;
@@ -3684,6 +3758,125 @@ mod program {
         let mut picker = SessionPicker::new(PickerListings(alloc::sync::Arc::clone(&listings)))
             .starting_at(picker_start);
         let mut resolution = ResolutionPrompt::new();
+
+        let taken_ns = match seating.take() {
+            Ok(taken_ns) => taken_ns,
+            Err(code) => return code,
+        };
+        effects.seat(true);
+
+        // The trusted confirmation prompt for a power transition. It is the
+        // session's own window, so the question the user answers is asked by
+        // the desktop itself rather than by the bar, which holds no
+        // authority; an unanswered prompt relays nothing.
+        let mut confirm = ConfirmPrompt::new();
+        // The system authorisation prompt, for a program that needs authority
+        // the signed-in account may not hold. The session draws it and holds
+        // the seat for it, so a password is typed into desktop chrome and
+        // offered to the console's broker, never to an application; an
+        // unanswered prompt offers nothing.
+        let mut elevate = AuthorisePrompt::new();
+        // The screen lock, and the account it re-verifies. `USER` is what
+        // login exported for this session; it names whose password the
+        // prompt is asking for and nothing more — the broker reads the
+        // identity it actually checks against from the kernel, so a wrong
+        // or missing name here cannot unlock anybody's session. An unset or
+        // malformed value simply leaves the prompt unnamed.
+        let mut lock = ScreenLock::new();
+        // The idle deadline the screensaver and the idle lock ride, and the
+        // screensaver it puts up.
+        let mut idle = IdleClock::new(tairix_rt::clock_get());
+        let mut idle_policy = IdlePolicy::default();
+        let mut saver: DesktopSaver = Screensaver::new(tairix_rt::LogSink);
+        // --- Display bring-up: the output → shared frames → grant →
+        // configure. A configure refused as stale means the output moved
+        // after it was read, and its announcement is what is waited for.
+        let mut moved = false;
+        let (ring, output) = loop {
+            if moved {
+                let Ok(Some(_)) = tairix_rt::waitset_wait(set, NO_TIMEOUT_NS) else {
+                    return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display output wait failed");
+                };
+            }
+            let output = match first_output(set) {
+                Ok(output) => output,
+                Err((code, reason)) => return app::fail(APP_NAME, code, reason),
+            };
+            match establish_frames(&output.mode) {
+                Ok(ring) => break (ring, output),
+                Err(FramesRefused::Configure(Errno::Stale)) => moved = true,
+                Err(refused) => {
+                    return app::fail(APP_NAME, refused_exit(refused), refused.reason());
+                }
+            }
+        };
+        // Held as an option so a step-aside, or an output that went away, can
+        // give the frames back and a resume or a new output build them again
+        // for the mode then in force — there is no second bring-up path.
+        let mut display = None;
+        if hold_display(set, &mut display, Some(ring)).is_err() {
+            return app::fail(APP_NAME, EXIT_WAIT_FAILED, "display latch wait refused");
+        }
+        // Set while the service refuses the frames, until its next
+        // announcement of the output: whether it holds no configuration for
+        // them at all.
+        let mut suspended: Option<bool> = None;
+
+        // The desktop was laid out for what the output ran when it was told, which
+        // a monitor plugged in since moves it off.
+        let OutputMode { mode, refresh } = output;
+        compositor.set_refresh_rate(refresh);
+        if compositor.mode() != mode {
+            let mut parts = Resize {
+                compositor: &mut compositor,
+                shell: &mut shell,
+                desktop: &mut desktop,
+                pinboard: &mut pinboard,
+                wallpapers: &wallpapers,
+                windows: &mut windows,
+                menu: &mut menu,
+                pointer: &mut pointer,
+                prompts: (&mut confirm, &mut elevate, &mut resolution),
+                saver: &mut saver,
+                lock: &mut lock,
+                idle: &mut idle,
+                memory_bytes,
+            };
+            if !adopt_output(mode, &mut parts) {
+                return app::fail(
+                    APP_NAME,
+                    EXIT_BAD_MODE,
+                    "compositor rejected the queried mode",
+                );
+            }
+            sized_for = Some((
+                desktop.settings().resolution,
+                (mode.width_px, mode.height_px),
+            ));
+            frame_bytes = frame_len(&mode).unwrap_or(frame_bytes);
+        }
+        // The desktop's record on the board is the last session's to hold the
+        // seat, or nobody's.
+        publish_desktop(&compositor, &shell);
+
+        // The login screen faded to black before it exited, and the desktop comes up
+        // out of that once the loop below can draw every step of it.
+        let mut fade = ScreenFade::dark(taken_ns, &mut compositor);
+        // The reveal witness says a user can see the desktop, so it waits for the
+        // backdrop they chose rather than announcing a frame that carries the
+        // fallback colour in its place — and, once that backdrop lands, for it to
+        // finish dissolving in over that colour.
+        let papered_since = paper_unseen_screen(
+            &mut pinboard,
+            &wallpapers,
+            &mut shell,
+            &desktop,
+            &compositor,
+        );
+        if papered_since {
+            shell.present_desktop(&mut compositor, &desktop);
+        }
+        fade.set_awaiting_backdrop(!(papered || papered_since));
         if let Err(code) = present(
             &mut shell,
             &mut compositor,
@@ -3696,7 +3889,7 @@ mod program {
             &mut suspended,
             TextDrawn {
                 fonts: &font_worker,
-                generation: tairix_font::text_generation(),
+                generation: text_drawn,
             },
         ) {
             return code;
@@ -4131,7 +4324,7 @@ mod program {
         let mut server = WindowServer::new(
             RtShmMapper,
             self_origin.proc_id(),
-            tairix_window::client_frame_budget_bytes(memory_total, frame_len),
+            tairix_window::client_frame_budget_bytes(memory_total, frame_bytes),
         );
         let mut identity = RtWindowIdentity::new();
         let mut sink = RtEventSink::new(set);
@@ -4190,29 +4383,6 @@ mod program {
         // park below to the moment it comes due and nothing else; a desktop
         // with nothing held arms nothing.
         let mut pacer = FramePacer::new();
-        // The trusted confirmation prompt for a power transition. It is the
-        // session's own window, so the question the user answers is asked by
-        // the desktop itself rather than by the bar, which holds no
-        // authority; an unanswered prompt relays nothing.
-        let mut confirm = ConfirmPrompt::new();
-        // The system authorisation prompt, for a program that needs authority
-        // the signed-in account may not hold. The session draws it and holds
-        // the seat for it, so a password is typed into desktop chrome and
-        // offered to the console's broker, never to an application; an
-        // unanswered prompt offers nothing.
-        let mut elevate = AuthorisePrompt::new();
-        // The screen lock, and the account it re-verifies. `USER` is what
-        // login exported for this session; it names whose password the
-        // prompt is asking for and nothing more — the broker reads the
-        // identity it actually checks against from the kernel, so a wrong
-        // or missing name here cannot unlock anybody's session. An unset or
-        // malformed value simply leaves the prompt unnamed.
-        let mut lock = ScreenLock::new();
-        // The idle deadline the screensaver and the idle lock ride, and the
-        // screensaver it puts up.
-        let mut idle = IdleClock::new(tairix_rt::clock_get());
-        let mut idle_policy = IdlePolicy::default();
-        let mut saver: DesktopSaver = Screensaver::new(tairix_rt::LogSink);
         // The pipes of the saver drawing, watched in the directions it wants.
         let mut saver_members = SessionMembers::new(set, SAVER_READ_TOKEN, SAVER_WRITE_TOKEN);
         let child_reaper = alloc::sync::Arc::new(WaitSetReaper::new(set, REAPED_TOKEN));
@@ -4253,56 +4423,11 @@ mod program {
             own: alloc::string::String::from(account),
             unasked: None,
         };
-        // What this account is *called*, as the login screen showed it: a mark
-        // derived from the login name instead differs from that screen's.
-        // Unset leaves the surfaces unnamed rather than guessing.
-        let shown_name = tairix_rt::env_var(ENV_SHOWN_NAME.as_bytes())
-            .and_then(|raw| core::str::from_utf8(raw).ok())
-            .unwrap_or_default();
-        // The bar's trailing capsule wears this account's identity disc, the
-        // same mark the login screen drew for it.
-        shell.set_account(&mut compositor, shown_name);
-        // What the machine is, read here because it cannot be read on the
-        // loop: a screensaver is told the machine's name, and *About This
-        // System* states its version.
-        let machine = tairix_procinfo::system_identity(&IpcTransport).ok();
-        let host_name = machine.as_ref().map_or_else(
-            || {
-                io::write_stderr_line(
-                    "desktop: the machine's name could not be read; a screensaver is told only the account",
-                );
-                alloc::string::String::new()
-            },
-            |machine| tairix_procinfo::field_lossy(machine.hostname_bytes()),
-        );
-        let system = SystemFacts {
-            version: machine
-                .as_ref()
-                .map(tairix_abi::sysinfo::SystemIdentity::version),
-            processor: cpus.as_deref().and_then(tairix_procinfo::processor_summary),
-            memory_bytes: memory_read,
-        };
         // A display with no power control of its own is said so once a
         // session, not at every idle, and one that will not light again once
         // until it does, not at every input.
         let mut told_unswitchable = false;
         let mut told_unwakeable = false;
-        // What tells this desktop's own Settings application apart from a
-        // bundle merely claiming its identifier.
-        shell.set_own_app(self_origin.app().copied());
-        // Offer the rows that need re-authentication only where this session
-        // really has a broker for it: the Lock row (which would otherwise
-        // strand the user behind a screen with no way back) and the clock's
-        // set-time row (which needs an account holding CAP_TIME_SET
-        // authenticated). One console fact, read once.
-        shell.set_elevation_available(
-            &mut compositor,
-            elevate_endpoint(self_origin.console()).is_ok(),
-        );
-        // Offer the Switch User row only where this session really could be
-        // resumed: the wake mailbox bound. Without it the row is absent
-        // rather than refused — there is no authority to explain.
-        shell.set_switch_user_available(&mut compositor, switch.is_available());
         // The clock's first reading, so the bar carries the time from the
         // frame the user first sees rather than from the next minute.
         tick_clock(&mut shell, &mut compositor, tairix_rt::clock_get());
@@ -4322,14 +4447,12 @@ mod program {
         let mut reply = [0u8; WINDOW_REPLY_MAX];
         // The look the retained prompts were last painted in.
         let mut prompts_style = shell.style_generation();
-        // What deferred font fetches had brought when the desktop last laid
-        // its text out.
-        let mut text_drawn = tairix_font::text_generation();
         // Whether the screen was locked or handed to another session as of the
         // last turn, so a key held across that edge stops repeating.
         let mut was_screened = false;
         // Set once the session is ending, until its applications have closed.
         let mut departure: Option<Departure> = None;
+        fade.arrive(tairix_rt::clock_get(), &mut compositor);
         loop {
             // Each listed bundle's version is asked of the readers once a turn.
             shell.begin_artwork_turn();
@@ -5011,7 +5134,6 @@ mod program {
                     &mut fade,
                     (&mut lock, &mut elevate),
                     &mut shell,
-                    &desktop,
                     (&mut compositor, &pacer),
                     now_ns,
                 );
@@ -6692,7 +6814,6 @@ mod program {
                 &mut fade,
                 (&mut lock, &mut elevate),
                 &mut shell,
-                &desktop,
                 (&mut compositor, &pacer),
                 now_ns,
             );
@@ -6841,6 +6962,11 @@ mod program {
         /// Take the adoption latch.
         fn take_adopted(&mut self) -> bool {
             core::mem::take(&mut self.adopted)
+        }
+
+        /// What each installed application opens, once a scan has landed.
+        fn known(&self) -> Option<&[AppAssociation]> {
+            self.landed.then_some(self.associations.as_slice())
         }
 
         /// What the installed bundle at `bundle` declares, when it is known.
@@ -12248,6 +12374,24 @@ mod program {
         }
     }
 
+    /// Take up the wallpaper where it is ready while the screen still shows
+    /// nothing, there from the first frame: nobody has seen the plain ground it
+    /// would dissolve from. Answers whether it was.
+    fn paper_unseen_screen<S: DirectorySource>(
+        pinboard: &mut PinboardPanel,
+        wallpapers: &Wallpapers,
+        shell: &mut DesktopShell,
+        desktop: &Desktop<S>,
+        compositor: &Compositor,
+    ) -> bool {
+        let now_ns = tairix_rt::clock_get();
+        let papered = prepare_wallpaper(pinboard, wallpapers, shell, desktop, compositor, now_ns);
+        if papered {
+            shell.settle_backdrop();
+        }
+        papered
+    }
+
     /// Deliver every answer the chain owes, and bring the screen into line
     /// with what it now has.
     ///
@@ -12507,7 +12651,7 @@ mod program {
                 let layout = shell.desktop_layout(compositor, desk.desktop);
                 let acted = desk
                     .desktop
-                    .command(command, &layout, &desk.programs.associations);
+                    .command(command, &layout, desk.programs.known());
                 (acted, command == PinboardCommand::Refresh)
             }
             // A drive's *Title* field is the menu's one field.
@@ -15486,7 +15630,7 @@ mod program {
                     compositor.scale(),
                     shell.session().active_theme(),
                     outcome.at_ns,
-                    &programs.associations,
+                    programs.known(),
                     &mut damage,
                 ),
                 InputResponse::DesktopSecondaryPressed => {
@@ -15507,7 +15651,7 @@ mod program {
                     DesktopOutcome::ignored()
                 }
                 InputResponse::DesktopKey { key, pressed, .. } => {
-                    desktop.key(*key, *pressed, &layout, &programs.associations, &mut damage)
+                    desktop.key(*key, *pressed, &layout, programs.known(), &mut damage)
                 }
                 _ => DesktopOutcome::ignored(),
             },
@@ -16293,6 +16437,9 @@ mod program {
                         shell.present(compositor);
                     }
                 }
+                // Every served window holds its application's own pixels, which
+                // the session cannot redraw: told how the desktop now looks,
+                // each application repaints itself.
                 ChangeEffect::Described => publish_desktop(compositor, shell),
             }
         }
@@ -16346,14 +16493,6 @@ mod program {
                 settings.cursor_shadow,
                 compositor,
             );
-        }
-        if change.any() {
-            // Every served window holds its application's own pixels, which
-            // the session cannot redraw: it says how the desktop now looks
-            // and each application repaints itself. Without this the desktop
-            // would change and every open window would sit there in the
-            // appearance and density the user just left.
-            publish_desktop(compositor, shell);
         }
     }
 
@@ -16618,9 +16757,7 @@ mod program {
     /// A store that cannot be listed is not fatal — the desktop then offers
     /// only the built-in set — and one unreadable asset costs only its own
     /// kind, which keeps its built-in cursor.
-    fn load_cursor_sets(
-        shell: &DesktopShell,
-    ) -> Vec<(tairix_theme::CursorSetId, tairix_cursor::CursorTheme)> {
+    fn load_cursor_sets() -> Vec<(tairix_theme::CursorSetId, tairix_cursor::CursorTheme)> {
         let Some(entries) = list_store_dir(tairix_cursor::CURSOR_STORE, "pointer sets") else {
             return Vec::new();
         };
@@ -16632,11 +16769,13 @@ mod program {
                 .filter(|entry| entry.is_directory_backed())
                 .map(tairix_browse::Entry::name),
         );
+        let names = tairix_theme::CursorSet::canonical();
         sets.into_iter()
             .map(|set| {
-                let theme = shell.session().load_cursors(
+                let theme = tairix_desktop_session::load_cursor_theme(
                     &mut VfsFileReader,
                     set,
+                    &names,
                     &mut tairix_font::ServiceFonts::new(),
                 );
                 (set, theme)
@@ -18417,42 +18556,41 @@ mod program {
         let Some(arguments) = tairix_help::arguments(APP_NAME) else {
             return tairix_help::MISUSE;
         };
-        match parse(&arguments) {
-            Ok(Command::Run) => {}
+        let when_called = match parse(&arguments) {
+            Ok(Command::Run) => false,
+            Ok(Command::RunWhenCalled) => true,
             Ok(Command::Help) => return tairix_help::print_own_short_help(APP_NAME, Some(USAGE)),
             Err(err @ CliError::Usage) => {
                 tairix_help::report_misuse(APP_NAME, &err);
                 return tairix_help::MISUSE;
             }
-        }
-
-        // From here this task is the desktop's compositor loop, so declare
-        // the frame it owes the user. A debug image then reports any span
-        // that overruns, naming the call that spent it; a shippable one
-        // arms nothing and answers zero, which is why the result is not
-        // examined.
-        let _ = tairix_rt::latency_watch(DEFAULT_FRAME_BUDGET_NS);
-
-        // Acquire the boot seat's exclusive, revocable lease. The kernel
-        // binds this task as the owner; a seat already held refuses with a
-        // typed error rather than displacing its owner.
-        if tairix_rt::display_acquire(SEAT_PRIMARY) < 1 {
-            return app::fail(APP_NAME, EXIT_NO_SEAT, "seat acquire refused");
-        }
-        let code = session();
-        // Owner-checked release on every exit path: a lease already lost
-        // refuses (typed, ignored) — heal, never widen.
-        //
-        // A clean exit is a session the user ended, and the authority brings
-        // the login screen back on this seat, so the screen is handed on
-        // cleared. Any other exit is a failure whose reason belongs on the
-        // console, which therefore takes the screen back.
-        let next = if code == 0 {
-            ReleaseSurface::Handover
-        } else {
-            ReleaseSurface::Text
         };
-        let _ = tairix_rt::display_release(SEAT_PRIMARY, next);
+
+        // The memory-pressure band before anything is kept: until it is
+        // published the gauge is in its fail-closed unknown state, where the
+        // heap retains nothing and every cache admits nothing.
+        let _ = tairix_procinfo::pressure::refresh();
+
+        let mut seating = Seating {
+            when_called,
+            taken_ns: None,
+        };
+        let code = session(&mut seating);
+        if seating.taken_ns.is_some() {
+            // Owner-checked release on every exit path: a lease already lost
+            // refuses (typed, ignored) — heal, never widen.
+            //
+            // A clean exit is a session the user ended, and the authority brings
+            // the login screen back on this seat, so the screen is handed on
+            // cleared. Any other exit is a failure whose reason belongs on the
+            // console, which therefore takes the screen back.
+            let next = if code == 0 {
+                ReleaseSurface::Handover
+            } else {
+                ReleaseSurface::Text
+            };
+            let _ = tairix_rt::display_release(SEAT_PRIMARY, next);
+        }
         code
     }
 

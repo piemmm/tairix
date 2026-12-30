@@ -157,8 +157,8 @@ asset per kind, bounded by that asset class's own ceiling
 (`MAX_CURSOR_ASSET_BYTES`, `MAX_ARTWORK_BYTES`), and the module assembles the
 set; an asset over its ceiling keeps the built-in picture:
 
-- `DesktopSession::load_cursors` reads, for one named cursor **set**, the
-  asset the active theme's `CursorSet` gives each kind, from
+- `load_cursor_theme` reads, for one named cursor **set**, the
+  asset the themes' `CursorSet` gives each kind, from
   `/System/Graphics/Cursors/<set>/<asset-id>.svg`, and returns a
   `CursorTheme`. The session walks the store once at bring-up
   (`tairix_cursor::catalog_sets`) and loads every set it offers, so

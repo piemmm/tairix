@@ -45,11 +45,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use tairix_abi::{
-    digest_bundle_contents, Access, BundleFileDigest, CapabilityQuery, Errno, FileKind, OpenFlags,
-    ProgramKind, APPINFO_WIRE_MAX, BUNDLE_SUFFIX,
+    Access, CapabilityQuery, Errno, FileKind, OpenFlags, ProgramKind, APPINFO_WIRE_MAX,
+    BUNDLE_SUFFIX,
 };
-use tairix_appload::{AppError, BundleContents, BundleStore, Clock, LoadedApp, Verifier};
-use tairix_crypto::{Ed25519PublicKey, Ed25519Signature, Sha256Stream};
+use tairix_appload::{AppError, BundleFile, BundleStore, Clock, LoadedApp, Verifier};
+use tairix_crypto::{Ed25519PublicKey, Ed25519Signature};
 use tairix_log::Sink;
 use tairix_reclaim::{CacheBudget, MemoryPressure};
 use tairix_sync::OnceCell;
@@ -397,7 +397,7 @@ impl<'a> FsBundleStore<'a> {
         rel_dir: &str,
         depth: usize,
         total: &mut usize,
-        files: &mut Vec<(String, Vec<u8>)>,
+        files: &mut Vec<BundleFile>,
     ) -> Result<(), Errno> {
         if depth > WALK_DEPTH_MAX {
             return Err(Errno::OutOfRange);
@@ -438,7 +438,7 @@ impl<'a> FsBundleStore<'a> {
                         return Err(Errno::LengthOutOfRange);
                     }
                     files.try_reserve(1).map_err(|_| Errno::OutOfMemory)?;
-                    files.push((rel, bytes));
+                    files.push(BundleFile { path: rel, bytes });
                 }
                 FileKind::Directory => {
                     self.collect_files(root, &rel, depth + 1, total, files)?;
@@ -477,39 +477,10 @@ impl BundleStore for FsBundleStore<'_> {
         self.read_file(&path, APPINFO_WIRE_MAX)
     }
 
-    fn contents(&self, bundle: &str) -> Result<BundleContents, Errno> {
+    fn files(&self, bundle: &str) -> Result<Vec<BundleFile>, Errno> {
         let mut files = Vec::new();
-        let mut total = 0usize;
-        self.collect_files(bundle, "", 0, &mut total, &mut files)?;
-        // The canonical framing requires strictly ascending paths; one
-        // directory tree cannot yield duplicates, so a sort that takes no
-        // scratch from the heap suffices.
-        files.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let digests = collected(
-            files.len(),
-            files
-                .iter()
-                .map(|(path, bytes)| BundleFileDigest { path, bytes }),
-        )
-        .ok_or(Errno::OutOfMemory)?;
-        let mut hasher = Sha256Stream::new();
-        digest_bundle_contents(&digests, &mut |chunk| hasher.update(chunk))?;
-        let content_hash = hasher.finalize();
-        drop(digests);
-        // The `Run` binary is one of the files the walk just read and
-        // hashed, so hand its bytes straight back rather than reading the
-        // whole file a second time. Its layout presence is guaranteed by the
-        // loader's layout check; a bundle missing it fails closed here too.
-        let run_image = files
-            .into_iter()
-            .find(|(path, _)| path == "Run")
-            .map(|(_, bytes)| bytes)
-            .ok_or(Errno::NotFound)?;
-        Ok(BundleContents {
-            content_hash,
-            run_image,
-            read_bytes: total,
-        })
+        self.collect_files(bundle, "", 0, &mut 0, &mut files)?;
+        Ok(files)
     }
 }
 
@@ -715,12 +686,10 @@ mod tests {
     }
 
     /// A bundle walk the heap cannot hold is refused, never an abort, however
-    /// many files the bundle holds: its paths, listings and sort ask the
-    /// heap only fallibly.
+    /// many files the bundle holds: its paths and listings ask the heap only
+    /// fallibly.
     ///
-    /// Regression: the walk built its paths and listings infallibly, and
-    /// sorted its files stably, which past 4 KiB takes its scratch from the
-    /// heap infallibly.
+    /// Regression: the walk built its paths and listings infallibly.
     #[test]
     fn a_bundle_walk_the_heap_cannot_hold_is_refused() {
         let names: Vec<String> = (0..90)
@@ -735,20 +704,18 @@ mod tests {
         let store = FsBundleStore::new(&fs, 0, &NoCaps);
         let read = crate::test_alloc::past_each_refusal(&Err(Errno::OutOfMemory), || {
             store
-                .contents("/System/Commands/x.app")
-                .map(|contents| contents.read_bytes)
+                .files("/System/Commands/x.app")
+                .map(|files| files.iter().map(|file| file.bytes.len()).sum::<usize>())
         });
         assert_eq!(read, Ok(93));
     }
 
     #[test]
     fn the_run_binary_is_read_from_disk_exactly_once() {
-        // Regression: the load gate used to read `Run` twice — once in the
-        // content-hash walk and again to fetch the entry-point image — which
-        // doubled the disk I/O for the biggest file in a command bundle. The
-        // hash walk now hands the `Run` bytes back, so `Run` is read exactly
-        // as many times as any other single-pass bundle file (here the help
-        // document, read only during the walk), and never more.
+        // Regression: the load gate used to read `Run` twice — once to hash the
+        // bundle and again to fetch the entry-point image — which doubled the
+        // disk I/O for the biggest file in a command bundle. It is read exactly
+        // as many times as any other file of it, here the help document.
         let (fs, anchor, _) = composed_bundle(vec![]);
         load(&fs, anchor).expect("loads");
         let run_reads = fs.read_calls("/System/Commands/ps.app/Run");
@@ -756,26 +723,29 @@ mod tests {
         assert!(run_reads > 0, "the Run image must actually be read");
         assert_eq!(
             run_reads, help_reads,
-            "Run is read once (the content-hash walk), not a second time for the entry image"
+            "Run is read once, not a second time for the entry image"
         );
     }
 
     #[test]
     fn a_symlinked_bundle_file_is_refused_rather_than_read_through() {
         // A bundle is self-contained, so a link inside one could name
-        // something outside it that the signature never covered. The
-        // manifest is the sharp case: it is read *before* the content walk
-        // that refuses a link entry, so the refusal has to live at the read
-        // itself rather than in a caller's kind check.
-        for path in [
-            "/System/Commands/ps.app/AppInfo",
-            "/System/Commands/ps.app/Run",
+        // something outside it that the signature never covered. The walk
+        // refuses one its folder lists; the manifest is read before that walk,
+        // so the read itself has to refuse it.
+        for (path, refusal) in [
+            ("/System/Commands/ps.app/AppInfo", Errno::LinkLoop),
+            ("/System/Commands/ps.app/Run", Errno::NotSupported),
+            (
+                "/System/Commands/ps.app/Help/en-US/ps.md",
+                Errno::NotSupported,
+            ),
         ] {
             let (fs, anchor, _) = composed_bundle(vec![]);
             let linked = fs.with_link(path);
             assert_eq!(
                 load(&linked, anchor),
-                Err(AppError::Store(Errno::LinkLoop)),
+                Err(AppError::Store(refusal)),
                 "a symlinked {path} must be refused, never read through"
             );
             assert_eq!(linked.read_calls(path), 0);

@@ -379,19 +379,16 @@ impl Veil {
         self.fade.target() == u8::MAX
     }
 
-    /// Recompute the strength from `now_ns`, reporting whether it moved.
+    /// Recompute the strength from `now_ns`.
     ///
     /// The end strength is the end of the fade, and the owner holds a veil
     /// for as long as it holds the screen, so the fade settles here: a
     /// screen that has already gone asks for no further frame.
-    pub(crate) fn advance(&mut self, now_ns: u64) -> bool {
-        let strength = self.fade.strength(now_ns);
-        let moved = strength != self.strength;
-        self.strength = strength;
+    pub(crate) fn advance(&mut self, now_ns: u64) {
+        self.strength = self.fade.strength(now_ns);
         if self.finished() {
             self.fade.settle();
         }
-        moved
     }
 
     /// Whether the fade has reached the strength it runs to.

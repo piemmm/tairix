@@ -165,11 +165,9 @@ impl Engaged {
         self.owe(shown);
     }
 
-    /// Fold what `outcome` changed into what the frame owes. A step that
-    /// moves only the strength a surface is blitted at owes nothing here:
-    /// the lock is always shown at full strength.
+    /// Fold what `outcome` changed into what the frame owes.
     fn owe(&mut self, outcome: Outcome) {
-        if !outcome.paints() {
+        if !outcome.redraw() {
             return;
         }
         match outcome.damage() {

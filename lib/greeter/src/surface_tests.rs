@@ -257,21 +257,19 @@ fn a_finished_entry_fade_is_not_a_finished_session_fade() {
     assert!(!surface.session_fade_finished(), "nor once it has arrived");
 }
 
-/// The veil the screen arrived out of is let go once it is transparent: a
-/// screen-wide fill of nothing must not be painted, or repainted for, on
-/// every frame after.
+/// The veil the screen arrived out of is let go once it has lifted, so an arrived
+/// screen asks for no frame for it, and none of its frames asked for a repaint.
 #[test]
 fn an_arrived_screen_owes_no_further_frame_and_holds_no_veil() {
     let mut surface = AuthSurface::new("ann", "ann");
     surface.begin_entry_fade(0, &theme());
     assert!(surface.veiled(), "it comes up under the black");
 
-    let arrived = surface.advance(u64::MAX);
-    assert!(arrived.redraw(), "the frame it arrives on is drawn");
-    assert_eq!(arrived.damage(), None, "and it is the whole screen");
+    assert_eq!(surface.reveal(), 0);
 
-    assert!(!surface.veiled(), "and the veil is gone with it");
-    assert!(!surface.advance(u64::MAX).redraw(), "nothing after it");
+    assert!(!surface.advance(u64::MAX).redraw(), "nothing is painted");
+    assert_eq!(surface.reveal(), u8::MAX, "the whole of it shows");
+    assert!(!surface.veiled(), "and the veil is gone");
     assert_eq!(surface.motion_due(u64::MAX, RATE), None);
     assert_eq!(
         render(&surface),
@@ -292,14 +290,16 @@ fn leaving_part_way_through_the_entry_fade_does_not_brighten_the_screen() {
         .motion_due(0, RATE)
         .expect("an arriving screen asks");
     surface.advance(frame);
-    let arriving = render(&surface);
+    let arriving = surface.reveal();
+    assert!(arriving < u8::MAX, "part of the way up");
 
-    assert!(surface.begin_session_fade(frame, &theme).redraw());
+    surface.begin_session_fade(frame, &theme);
     assert!(surface.session_fade_begun());
-    assert_eq!(render(&surface), arriving, "the screen did not brighten");
+    assert_eq!(surface.reveal(), arriving, "the screen did not brighten");
 
     surface.advance(u64::MAX);
     assert!(surface.session_fade_finished(), "and it still ends black");
+    assert_eq!(surface.reveal(), 0);
     assert!(surface.veiled(), "a screen that has gone stays black");
 }
 
@@ -309,9 +309,10 @@ fn leaving_part_way_through_the_entry_fade_does_not_brighten_the_screen() {
 fn a_reduced_motion_entry_fade_is_over_before_it_begins() {
     let mut surface = AuthSurface::new("ann", "ann");
 
-    assert!(!surface.begin_entry_fade(0, &still()).redraw());
+    surface.begin_entry_fade(0, &still());
 
     assert!(!surface.veiled(), "there is nothing to uncover");
+    assert_eq!(surface.reveal(), u8::MAX);
     assert_eq!(surface.motion_due(0, RATE), None, "nothing is armed");
     assert!(!surface.session_fade_begun());
     assert_eq!(render(&surface), render(&AuthSurface::new("ann", "ann")));
@@ -784,7 +785,7 @@ fn the_secret_markers_dots_move_on_a_scheduled_frame_confined_to_the_field() {
 
     let before = render(&surface);
     let outcome = surface.advance(frame);
-    assert!(outcome.redraw() && outcome.paints());
+    assert!(outcome.redraw());
     let field = surface.field_rect(SCREEN, Scale::ONE, &theme());
     assert_eq!(outcome.damage(), Some(field));
     let after = render(&surface);

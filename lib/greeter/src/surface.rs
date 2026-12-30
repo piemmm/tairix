@@ -211,7 +211,6 @@ pub enum Backdrop {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Outcome {
     redraw: bool,
-    paints: bool,
     verified: bool,
     damage: Option<Rect>,
 }
@@ -221,7 +220,6 @@ impl Outcome {
     const fn quiet() -> Self {
         Self {
             redraw: false,
-            paints: false,
             verified: false,
             damage: Some(Rect::EMPTY),
         }
@@ -232,42 +230,17 @@ impl Outcome {
     const fn changed(damage: Option<Rect>) -> Self {
         Self {
             redraw: true,
-            paints: true,
             verified: false,
             damage,
         }
     }
 
-    /// A change to the strength the surface reaches the screen at, over
-    /// `damage`: the painted pixels are exactly as they were.
-    ///
-    /// What a veil step is. The embedder blits the surface it already holds at
-    /// the new [`AuthSurface::reveal`] rather than painting chrome,
-    /// text and both stages again to change one number.
-    const fn rescanned(damage: Option<Rect>) -> Self {
-        Self {
-            redraw: true,
-            paints: false,
-            verified: false,
-            damage,
-        }
-    }
-
-    /// Whether the frame on screen is now stale and the embedder must
-    /// repaint.
+    /// Whether the painted surface is now stale and the embedder must repaint
+    /// it. A step of the screen's own fade is not: that moves only
+    /// [`AuthSurface::reveal`], the strength the painted surface is shown at.
     #[must_use]
     pub const fn redraw(self) -> bool {
         self.redraw
-    }
-
-    /// Whether the *painted surface* is stale, rather than only the strength it
-    /// is blitted at.
-    ///
-    /// `false` for a veil step and nothing else, which is what lets a screen
-    /// fade cost one blit instead of a whole re-render.
-    #[must_use]
-    pub const fn paints(self) -> bool {
-        self.paints
     }
 
     /// Whether this was the answer accepting the secret offered, which was
@@ -596,7 +569,6 @@ impl AuthSurface {
             Verdict::Verified => {
                 return Outcome {
                     redraw: true,
-                    paints: true,
                     verified: true,
                     damage: None,
                 };
@@ -734,9 +706,9 @@ impl AuthSurface {
     /// Step every running animation and report the damage.
     ///
     /// A selection fade damages the tiles whose mark strength moved; a
-    /// rejected attempt's shake damages the band it displaces; a stage
-    /// transition and the session fade both cover the screen. A round that
-    /// moved nothing repaints nothing.
+    /// rejected attempt's shake and a stage transition the bands they move
+    /// through. The screen's own fade damages nothing: it is read back as
+    /// [`reveal`](Self::reveal). A round that moved nothing repaints nothing.
     pub fn advance(&mut self, now_ns: u64) -> Outcome {
         let placed = self.placement.get();
         let mut changed = self.advance_selection(now_ns, placed);
@@ -774,29 +746,18 @@ impl AuthSurface {
                 None => Changed::Whole,
             });
         }
-        // The veil is kept apart from the animations above because it alone
-        // changes no painted pixel: it is the strength the surface is blitted
-        // at. A round that moved only the veil therefore owes a blit, and one
-        // that moved anything else owes the paint as well — over the whole
-        // screen, since the strength every pixel is blitted at has moved too.
-        let paints = changed.moved();
         if let Some(mut veil) = self.veil {
-            if veil.advance(now_ns) {
-                changed = changed.merged(Changed::Whole);
-            }
-            // A veil that has uncovered the screen is gone, so no later frame
-            // fills the screen with nothing. The one the screen leaves
-            // through is held: its owner holds the black until it exits.
+            veil.advance(now_ns);
+            // The veil the screen leaves through is held: its owner holds the
+            // black until it exits.
             self.veil = (veil.is_leaving() || !veil.finished()).then_some(veil);
         }
 
-        if !changed.moved() {
-            return Outcome::quiet();
+        if changed.moved() {
+            Outcome::changed(changed.damage())
+        } else {
+            Outcome::quiet()
         }
-        if paints {
-            return Outcome::changed(changed.damage());
-        }
-        Outcome::rescanned(changed.damage())
     }
 
     /// Nanoseconds until the next animation frame on a display refreshing at
@@ -839,18 +800,13 @@ impl AuthSurface {
     /// pick an account while it is still coming up.
     ///
     /// A reduced-motion theme has nothing to uncover, so it is over before it
-    /// begins and no repaint is owed. Beginning it when a veil already exists
-    /// changes nothing.
-    pub fn begin_entry_fade(&mut self, now_ns: u64, theme: &Theme) -> Outcome {
+    /// begins. Beginning it when a veil already exists changes nothing.
+    pub fn begin_entry_fade(&mut self, now_ns: u64, theme: &Theme) {
         if self.veiled() {
-            return Outcome::quiet();
+            return;
         }
         let arriving = Veil::arriving(now_ns, session_fade_ms(theme));
-        if arriving.finished() {
-            return Outcome::quiet();
-        }
-        self.veil = Some(arriving);
-        Outcome::rescanned(None)
+        self.veil = (!arriving.finished()).then_some(arriving);
     }
 
     /// Begin the fade the screen leaves through, once a secret has been
@@ -861,29 +817,28 @@ impl AuthSurface {
     /// made, and a keystroke must not take it back. An owner presents frames
     /// while [`motion_due`](Self::motion_due) asks for them and leaves once
     /// [`session_fade_finished`](Self::session_fade_finished) says so — which
-    /// a reduced-motion theme says immediately, with no frame to present.
+    /// a reduced-motion theme says immediately, the screen black at once.
     ///
     /// A screen still arriving leaves from the strength it had reached, so a
     /// secret accepted while it comes up cannot brighten it first. Beginning
     /// a departure already begun changes nothing.
-    pub fn begin_session_fade(&mut self, now_ns: u64, theme: &Theme) -> Outcome {
+    pub fn begin_session_fade(&mut self, now_ns: u64, theme: &Theme) {
         if self.session_fade_begun() {
-            return Outcome::quiet();
+            return;
         }
         let from = self.veil.map_or(0, Veil::strength);
         self.veil = Some(Veil::leaving(from, now_ns, session_fade_ms(theme)));
-        Outcome::rescanned(None)
     }
 
     /// How much of the painted surface reaches the screen: [`u8::MAX`] with no
     /// veil held, and down to `0` as one closes over it.
     ///
-    /// The veil is a flat black field over the whole surface, so the embedder
-    /// applies it where the surface is blitted into the frame rather than this
-    /// painting it in: a fade step then re-blits what is already painted at a
-    /// new strength, and never repaints chrome, text and both stages to change
-    /// one number. It is the same absolute black the desktop reveals out of,
-    /// read the other way round, so the two ends of the handover meet.
+    /// The veil is a flat black field over the whole surface, so it is the
+    /// strength the embedder shows the painted surface at rather than anything
+    /// this paints: a display that dims a frame itself is told a new one, and
+    /// a fade there moves no pixel. It is the same absolute black the desktop
+    /// reveals out of, read the other way round, so the two ends of the
+    /// handover meet.
     #[must_use]
     pub fn reveal(&self) -> u8 {
         self.veil
@@ -900,16 +855,10 @@ impl AuthSurface {
         self.veil.is_some()
     }
 
-    /// Whether the screen has begun leaving, from the first veiled frame on.
-    ///
-    /// An owner that draws a pointer over this surface stops drawing it from
-    /// here: a pointer is something to point *with*, and the screen has
-    /// stopped answering input, so an arrow left over the black points at
-    /// nothing. It leaves with the screen it belonged to. A screen still
-    /// arriving is under the same black and answers both, so only the
+    /// Whether the screen has begun leaving, and so answers no more input. One
+    /// still arriving is under the same black and answers it, so only the
     /// departure counts.
-    #[must_use]
-    pub const fn session_fade_begun(&self) -> bool {
+    pub(crate) const fn session_fade_begun(&self) -> bool {
         match self.veil {
             Some(veil) => veil.is_leaving(),
             None => false,

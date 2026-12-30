@@ -236,7 +236,8 @@ no-login service account.
     (`kernel/core/src/syscalls.rs`) drives the real spawn handler over the
     real compiled identity table for all four service accounts, each under
     a manifest padded with every sibling's defining capability
-    (`CAP_DRV_LOAD`, `CAP_SYSINFO_INTROSPECT`, `CAP_SEAT_ADMIN`,
+    (`CAP_DRV_LOAD`, `CAP_SYSINFO_INTROSPECT`, `CAP_SEAT_ADMIN` — which `login`
+    holds beside `seatmgr`, to give the screen to each session —
     `CAP_SPAWN_AS_USER`+`CAP_USERS_READ`): the child's effective set keeps
     the account's own ceiling and strips every borrowed sibling grant.
   - QEMU: the `service_ceiling_qemu_aarch64` vertical (fixture:

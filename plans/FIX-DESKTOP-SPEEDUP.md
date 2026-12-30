@@ -27,6 +27,7 @@
 | M | A window's content is the frame its client last presented, read where it lies: no copy of its own and nothing compared | done |
 | N | An application draws in the frame it presents next, in place of a surface of its own copied out | planned |
 | O | A free layer baked across the worker pool, each opaque run written once, with nothing taken from the heap | done |
+| P | A whole-screen fade repaints nothing: the wallpaper's dissolve mixed as the screen is composed, and the login screen drawn in the display's own frame and dimmed by the display | done |
 
 Binding under `AGENTS.md` (§3, §15.18). This plan closes the standing
 performance defect that the desktop repaints **orders of magnitude more pixels
@@ -1833,6 +1834,31 @@ and to a heap refusing everything (`a_bake_takes_nothing_from_the_heap`).
 
 ---
 
+## Stage P — A whole-screen fade repaints nothing
+
+A fade over the whole screen changes every pixel for as long as it runs, and it
+must not be paid for by drawing the screen again at each step.
+
+**The wallpaper's dissolve** (`userland/gui/wm/src/desktop.rs`). The session
+paints the desktop once over the arriving ground; `Compositor::dissolve_desktop`
+keeps the layer on screen beside it, and a row of the desktop is then the two
+mixed (`DesktopRow::Dissolving`, `lib/raster`'s `mix_span`), inside the banded
+composite and beneath the frosts and shadows that read it. A step so paints
+nothing and runs on every core, and lands the pixels a layer mixed beforehand
+would. What changes on the desktop meanwhile is repainted on both layers. The
+second layer is a screen of pixels held only while the dissolve runs, and where
+the heap gives none the desktop is repainted over the new ground at once. A
+1080p step on four cores of the reference PC takes 0.93 ms where repainting took
+2.75 over a colour, and 1.0 where it took 4.4 over a picture.
+
+**The login screen** (`userland/session/greeter`). It draws straight into the
+frame the display scans next, as the desktop's compositor does, and keeps none
+of its own. Its fade is the strength that frame is shown at: a display whose
+layers take an opacity is told a new one and no pixel moves, and any other is
+drawn the screen dimmed.
+
+---
+
 ## What this plan refuses
 
 Stated so a later change cannot quietly take a shortcut:
@@ -1871,6 +1897,7 @@ Stated so a later change cannot quietly take a shortcut:
 | M | the client's frame read where it lies | J, `plans/GPU.md` GP6 | the frames a window's region holds, and which one a present's answer hands back | no |
 | N | the frame drawn in place | M | the frames' channel order | no |
 | O | free layers baked across the pool | I | no | no |
+| P | the dissolve mixed as composed; the login screen in the display's frame | F, I | no | no |
 
 A–E are expected to dominate F entirely.
 

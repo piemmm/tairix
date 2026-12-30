@@ -1,9 +1,11 @@
 # `tairix-seatmgr` — seat-manager service
 
-`plans/DISPLAY.md` Stage D3 deliverable. The user-space service that holds
+`plans/DISPLAY.md` Stage D3 deliverable. The user-space service that carries out
+seat administration for the programs that ask for it, under
 `CAP_SEAT_ADMIN` — the seat-multiplexing authority (the `chvt`/`logind`
 analogue: switch which session is foreground across every seat, forcibly
-revoke a wedged owner's lease). Installed to
+revoke a wedged owner's lease). Its other holder is the login service, which
+says who may take the screen (Stage D14). Installed to
 `/System/Services/seatmgr.app/Run`; headless-safe (no `userland/gui/*`
 edge).
 

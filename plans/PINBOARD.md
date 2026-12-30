@@ -231,9 +231,10 @@ One document, one engine, one writer.
 - **The picture is never cut to.** It arrives whenever the worker finishes, so
   installing it begins a crossfade over the theme's own `BackdropChange` span:
   the arriving picture rises over the backdrop colour at login, and over the
-  picture it replaces when the choice changes — margins and all, since the
-  ground being left is flattened over the backdrop colour for the duration and
-  released the moment the fade arrives. One `Fade` and the session's own park
+  picture it replaces when the choice changes, margins and all. The desktop is
+  painted over the arriving ground once and the compositor mixes that layer with
+  the one on screen as it composes (`plans/FIX-DESKTOP-SPEEDUP.md` Stage P). One
+  `Fade` and the session's own park
   deadline, so an arrived backdrop arms no timer
   (`docs/src/desktop/session.md`).
 - **Fit geometry** is one pure function in `lib/wallpaper`, shared by the
@@ -396,8 +397,8 @@ actually lays down, so the ink changes when the picture arrives rather than
 when the setting does. A name on a state's plate keeps the theme's ink, and the
 halo is clipped to the icon's cell, so a cell's repaint still covers
 everything it drew. Each resting name's halo is blurred once and kept until
-the name shown, the scale or the theme changes, so a repaint — every frame of a
-crossfade — lays it down again rather than blurring it.
+the name shown, the scale or the theme changes, so a repaint
+lays it down again rather than blurring it.
 
 A folder on a volume that records no changes — a network share, the stand-in
 of a volume that has gone away — is listed without a watch (P11). The desktop
@@ -729,7 +730,8 @@ nothing in the settings model needs to change.
   clamping, choosing, dismissing — is the chain's and is tested there. The crossfade: a picture is
   invisible at the instant it is installed and stands alone once arrived, a
   frame part-way through is the mix of the two grounds (including in the
-  outgoing picture's margins), the copy of the ground being left is released on
+  outgoing picture's margins), a step paints nothing, a cell repainted mid-way
+  is repainted over both, the ground being left is released on
   arrival, and reduced motion arrives before it draws.
 - **The icons** — a resting name light over a halo on a picture and in the ink
   its luminance favours on a flat backdrop, a selected one in the theme's ink;

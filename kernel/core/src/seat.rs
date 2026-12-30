@@ -21,11 +21,14 @@
 //!   `touch_read`); while the seat is unowned both are consumed and
 //!   discarded, because the text console has no pointer consumer.
 //!
-//! Ownership is a kernel fact, not a capability side effect: `display_acquire`
-//! records the kernel-attested caller as the seat owner ([`SeatOwner`]), a
-//! second task's acquire is refused (`SeatBusy`) rather than displacing the
-//! holder, `display_release` and the desktop keyboard drain are owner-checked
-//! (`SeatNotOwner`), and every refusal is a typed error, never a silent flip.
+//! Ownership is a kernel fact, not a capability side effect: a seat is
+//! *given* to one party by the seat administrator ([`SeatRegistry::give`]) and
+//! to nobody until then, `display_acquire` refuses every other caller
+//! (`PermissionDenied`) and records the kernel-attested one as the seat owner
+//! ([`SeatOwner`]), a second task's acquire is refused (`SeatBusy`) rather than
+//! displacing the holder, `display_release` and the desktop keyboard drain are
+//! owner-checked (`SeatNotOwner`), and every refusal is a typed error, never a
+//! silent flip.
 //! The keyboard follows the surface owner automatically — the desktop
 //! analogue of "input follows the foreground tty". Routing is
 //! kernel-arbitrated and capability-gated (the syscalls carry
@@ -52,7 +55,9 @@ use tairix_inline::{BitSet256, SecretRing};
 use tairix_input::KeyboardState;
 use tairix_keymap::{encode_key_input, key_record, MAX_KEY_BYTES};
 use tairix_log::Field;
-use tairix_seat::{ConsoleIndex, Lease, Route, SeatError, SeatOwner, SeatState};
+use tairix_seat::{
+    Claimant, ConsoleIndex, Grantee, Lease, Route, SeatError, SeatInstance, SeatOwner, SeatState,
+};
 use tairix_sync::SpinLock;
 use tairix_sysconfig::DEFAULT_CLICK_DEBOUNCE_MS;
 use zeroize::Zeroize;
@@ -333,6 +338,7 @@ impl<Q: Records> InputQueue for InputChannel<Q> {
 #[must_use]
 pub fn seat_errno(err: SeatError) -> Errno {
     match err {
+        SeatError::NotGiven => Errno::PermissionDenied,
         SeatError::SeatBusy => Errno::SeatBusy,
         SeatError::AlreadyOwner => Errno::AlreadyExists,
         SeatError::NotOwner | SeatError::SeatUnowned => Errno::SeatNotOwner,
@@ -796,6 +802,8 @@ impl SeatRegistry {
     ) {
         let handing_over = state.owner().is_none() && unowned == Surface::Blank;
         slot.handover.store(handing_over, Ordering::Relaxed);
+        // Before the surface is cleared, so that no line lands between the two.
+        self.tell_awaited(seat_id, state);
         if seat_id != SEAT_PRIMARY {
             return;
         }
@@ -806,6 +814,44 @@ impl SeatRegistry {
                 _ => Surface::Hidden,
             };
             device.set_surface(surface);
+        }
+    }
+
+    /// Tell the consoles whether the unowned boot seat's next presenter is on its
+    /// way, which decides whether a cleared screen waits for it.
+    ///
+    /// A seat that is held says nothing: its screen is not theirs to wait for.
+    fn tell_awaited(&self, seat_id: u64, state: &SeatState) {
+        if seat_id != SEAT_PRIMARY || state.owner().is_some() {
+            return;
+        }
+        for device in self.consoles {
+            device.await_presenter(state.is_awaited());
+        }
+    }
+
+    /// Have `change` say whom seat `seat_id` is given to, and tell the consoles
+    /// where that moves whether anybody is on their way to it. A gift that moves
+    /// nothing waits on no console.
+    fn regive(&self, slot: &SeatSlot, seat_id: u64, change: impl FnOnce(&mut SeatState)) {
+        let mut state = slot.state.lock();
+        let awaited = state.is_awaited();
+        change(&mut state);
+        if state.is_awaited() != awaited {
+            self.tell_awaited(seat_id, &state);
+        }
+    }
+
+    /// The boot seat's text console took its cleared screen back, which ends the
+    /// hand-over the screen was cleared for: whoever was waiting it out — a
+    /// display driver showing nothing, a service asking whose room it is — learns
+    /// that the screen is the text console's.
+    ///
+    /// Takes no lock, so a console says so from inside its own, whether a
+    /// program's write moved it or this registry did.
+    pub fn text_took_screen(&self) {
+        if self.primary.handover.swap(false, Ordering::AcqRel) {
+            announce_lease(SEAT_PRIMARY);
         }
     }
 
@@ -828,7 +874,49 @@ impl SeatRegistry {
             .ok_or(Errno::NotFound)
     }
 
-    /// Grant seat `seat_id` to the kernel-attested `owner`
+    /// Whether a live seat has the id `seat_id`.
+    #[must_use]
+    pub fn is_live(&self, seat_id: u64) -> bool {
+        self.resolve(seat_id).is_ok()
+    }
+
+    /// Give seat `seat_id`, as `giver`, to `grantee` in place of whomever it was
+    /// given to, or to nobody: the one party [`Self::acquire`] admits from here
+    /// on.
+    ///
+    /// A lease already held stands until it ends, so an administrator hands the
+    /// screen on without cutting short whoever is leaving it, and takes it from
+    /// one that will not leave with [`Self::revoke`]. A screen cleared for the
+    /// next presenter waits, whatever programs write meanwhile, while the seat
+    /// is given to one process and, once that has ended, until its giver says
+    /// who is next.
+    ///
+    /// # Errors
+    ///
+    /// - [`Errno::NotFound`] — no live seat has that id.
+    pub fn give(
+        &self,
+        seat_id: u64,
+        giver: SeatInstance,
+        grantee: Option<Grantee>,
+    ) -> Result<(), Errno> {
+        let slot = self.resolve(seat_id)?;
+        self.regive(&slot, seat_id, |state| state.give(giver, grantee));
+        Ok(())
+    }
+
+    /// The process that ran as `instance` has ended and holds no record any
+    /// more, so nothing can be given to it: whatever seat it was given is nobody's
+    /// to take, and what it gave waits on it no longer.
+    pub fn process_ended(&self, instance: SeatInstance) {
+        let ended = |state: &mut SeatState| state.process_ended(instance);
+        self.regive(&self.primary, SEAT_PRIMARY, ended);
+        for seat in &self.hotplug.lock().seats {
+            self.regive(&seat.slot, seat.seat_id, ended);
+        }
+    }
+
+    /// Grant seat `seat_id` to the kernel-attested `claimant`
     /// (`display_acquire`), returning the minted [`Lease`]: subsequently
     /// injected key edges route to that seat's keyboard channel, and the
     /// lease's generation is the handle the present path is later checked
@@ -837,14 +925,15 @@ impl SeatRegistry {
     /// # Errors
     ///
     /// - [`Errno::NotFound`] — no live seat has that id.
+    /// - [`Errno::PermissionDenied`] — the seat is not given to `claimant`.
     /// - [`Errno::SeatBusy`] — another task holds the seat; ownership
     ///   is never displaced.
-    /// - [`Errno::AlreadyExists`] — `owner` already holds it; a double
+    /// - [`Errno::AlreadyExists`] — `claimant` already holds it; a double
     ///   acquire is a caller bug, surfaced rather than silently succeeding.
-    pub fn acquire(&self, seat_id: u64, owner: SeatOwner) -> Result<Lease, Errno> {
+    pub fn acquire(&self, seat_id: u64, claimant: Claimant) -> Result<Lease, Errno> {
         let slot = self.resolve(seat_id)?;
         let mut state = slot.state.lock();
-        let lease = state.acquire(owner).map_err(seat_errno)?;
+        let lease = state.acquire(claimant).map_err(seat_errno)?;
         // Under the same guard as the grant: the incoming owner can never
         // read a record it did not produce, and the text console gives the
         // display surface up before the new owner presents its first frame.
@@ -863,8 +952,8 @@ impl SeatRegistry {
     /// held cleared for the graphical presenter taking over
     /// ([`ReleaseSurface::Handover`]). Only a clean, owner-initiated release
     /// may ask for the latter — a revocation or a dead owner's reclaim
-    /// always restores the text console, so a wedged or hostile presenter
-    /// cannot leave the screen dark.
+    /// always restores the text console, so a presenter that is evicted or dies
+    /// leaves no dark screen.
     ///
     /// # Errors
     ///
@@ -1359,8 +1448,7 @@ impl SeatRegistry {
 
     /// The live lease `owner` currently holds on seat `seat_id`
     /// (`plans/DISPLAY.md` D7a): the owner-check behind adding a
-    /// `SeatInput` wait-set member and behind `call_peer_seat`'s
-    /// per-present answer.
+    /// `SeatInput` wait-set member.
     ///
     /// # Errors
     ///
@@ -1373,6 +1461,19 @@ impl SeatRegistry {
         let slot = self.resolve(seat_id)?;
         let lease = slot.state.lock().access(owner);
         lease.map_err(seat_errno)
+    }
+
+    /// What `claimant` is to seat `seat_id`: its live lease, or `None` where it
+    /// holds none and the seat is its to take ([`SeatState::standing`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::live_lease`], with [`Errno::SeatNotOwner`] only where
+    /// the seat is not given to `claimant` either.
+    pub fn standing(&self, seat_id: u64, claimant: Claimant) -> Result<Option<Lease>, Errno> {
+        let slot = self.resolve(seat_id)?;
+        let standing = slot.state.lock().standing(claimant);
+        standing.map_err(seat_errno)
     }
 
     /// Whether `owner` holds the live lease of **any** registered seat —
@@ -1464,7 +1565,8 @@ impl SeatGate for PresentGate<'_> {
         let verdict = slot.state.lock().verify(lease);
         verdict.map_err(|err| match err {
             SeatError::SeatRevoked => DriverError::SeatRevoked,
-            SeatError::SeatBusy
+            SeatError::NotGiven
+            | SeatError::SeatBusy
             | SeatError::AlreadyOwner
             | SeatError::NotOwner
             | SeatError::SeatUnowned => DriverError::PermissionDenied,
@@ -1485,6 +1587,41 @@ pub static NULL_SEAT_REGISTRY: SeatRegistry = SeatRegistry::new(&NULL_CONSOLE_IN
 fn announce_lease(seat_id: u64) {
     if seat_id == SEAT_PRIMARY {
         crate::waitq::notice_wake(tairix_abi::NoticeTopic::DisplayLease);
+    }
+}
+
+/// The process that gives the seats in tests.
+#[cfg(test)]
+pub(crate) const TEST_GIVER: SeatInstance = SeatInstance([0x61; 16]);
+
+/// The instance the tests' one process numbered `owner` runs as.
+#[cfg(test)]
+pub(crate) fn test_instance(owner: SeatOwner) -> SeatInstance {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&owner.0.to_be_bytes());
+    SeatInstance(bytes)
+}
+
+#[cfg(test)]
+impl SeatRegistry {
+    /// Give seat `seat_id` to `owner`'s process alone and have it acquire.
+    pub(crate) fn acquire_given(&self, seat_id: u64, owner: SeatOwner) -> Result<Lease, Errno> {
+        let instance = test_instance(owner);
+        self.give(seat_id, TEST_GIVER, Some(Grantee::Process(instance)))?;
+        self.acquire(
+            seat_id,
+            Claimant {
+                owner,
+                instance,
+                session: instance,
+            },
+        )
+    }
+
+    /// End `owner`'s process, as its teardown does.
+    pub(crate) fn end_process(&self, owner: SeatOwner, audit: &(dyn tairix_log::Sink + Sync)) {
+        self.release_owned_by(owner, audit);
+        self.process_ended(test_instance(owner));
     }
 }
 
@@ -1510,7 +1647,7 @@ mod tests {
     #[test]
     fn a_read_checks_its_lease_and_drains_under_one_hold() {
         let seat = super::SeatRegistry::new(&super::NULL_CONSOLE_INPUT);
-        seat.acquire(super::SEAT_PRIMARY, super::SeatOwner(7))
+        seat.acquire_given(super::SEAT_PRIMARY, super::SeatOwner(7))
             .expect("acquired");
         let (_, held_while_draining) = seat
             .under_lease(super::SEAT_PRIMARY, super::SeatOwner(7), |slot| {
@@ -1526,6 +1663,52 @@ mod tests {
             Err(tairix_abi::Errno::SeatNotOwner)
         );
         assert!(!drained.get(), "a reader without the lease drains nothing");
+    }
+
+    /// Every seat, the boot seat and one a display brought, starts given to
+    /// nobody, and one is given on without touching the other.
+    #[test]
+    fn each_seat_is_nobodys_until_it_is_given_and_given_alone() {
+        let seats = SeatRegistry::new(&NULL_CONSOLE_INPUT);
+        let hotplugged = seats.reserve_display().expect("room").attach(5);
+        let desktop = SeatOwner(7);
+        let claimant = Claimant {
+            owner: desktop,
+            instance: test_instance(desktop),
+            session: test_instance(desktop),
+        };
+        for seat in [SEAT_PRIMARY, hotplugged] {
+            assert!(seats.is_live(seat));
+            assert_eq!(seats.acquire(seat, claimant), Err(Errno::PermissionDenied));
+            assert_eq!(seats.owner(seat), None);
+        }
+        let to = Some(Grantee::Process(claimant.instance));
+        assert_eq!(seats.give(hotplugged, TEST_GIVER, to), Ok(()));
+        assert_eq!(
+            seats.acquire(SEAT_PRIMARY, claimant),
+            Err(Errno::PermissionDenied)
+        );
+        assert_eq!(
+            seats.standing(SEAT_PRIMARY, claimant),
+            Err(Errno::SeatNotOwner)
+        );
+        assert_eq!(seats.standing(hotplugged, claimant), Ok(None));
+        let lease = seats.acquire(hotplugged, claimant).expect("given");
+        assert_eq!(seats.standing(hotplugged, claimant), Ok(Some(lease)));
+
+        assert!(!seats.is_live(hotplugged + 1));
+        assert_eq!(
+            seats.give(hotplugged + 1, TEST_GIVER, to),
+            Err(Errno::NotFound)
+        );
+        assert_eq!(
+            seats.acquire(hotplugged + 1, claimant),
+            Err(Errno::NotFound)
+        );
+        assert_eq!(
+            seats.standing(hotplugged + 1, claimant),
+            Err(Errno::NotFound)
+        );
     }
 
     /// Every pointer record seat `SEAT_PRIMARY` holds for `owner`, drained.
@@ -1551,7 +1734,8 @@ mod tests {
         // the release. The seat drops it and the release that closes the same
         // pulse, so the desktop sees one click and no unpaired edge.
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, SeatOwner(7)).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, SeatOwner(7))
+            .expect("acquired");
         for (record, at) in [
             (PRESS, 0),
             (RELEASE, 80 * MS),
@@ -1580,7 +1764,8 @@ mod tests {
         // A device whose rapid-fire mode emits click pairs at ~10 ms is
         // reporting real intent; zero must deliver every edge.
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, SeatOwner(9)).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, SeatOwner(9))
+            .expect("acquired");
         for step in 0..3u64 {
             for (record, at) in [(PRESS, step * 10 * MS), (RELEASE, step * 10 * MS + 5 * MS)] {
                 seat.inject_pointer(
@@ -1610,7 +1795,8 @@ mod tests {
         // injections dropped it, and the launch that click asked for.
         for at in [None, Some(TEST_NOW_NS)] {
             let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-            seat.acquire(SEAT_PRIMARY, SeatOwner(5)).expect("acquired");
+            seat.acquire_given(SEAT_PRIMARY, SeatOwner(5))
+                .expect("acquired");
             for record in [PRESS, RELEASE, PRESS, RELEASE] {
                 seat.inject_pointer(
                     SEAT_PRIMARY,
@@ -1633,7 +1819,8 @@ mod tests {
     #[test]
     fn one_devices_release_never_judges_anothers_press() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, SeatOwner(6)).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, SeatOwner(6))
+            .expect("acquired");
         for (record, injector, at) in [
             (PRESS, 1, 0),
             (RELEASE, 1, 80 * MS),
@@ -1658,6 +1845,7 @@ mod tests {
     use crate::test_sink::TestSink;
     use alloc::boxed::Box;
     use tairix_abi::input::{KeyValue, Modifiers, NamedKeyCode, PhysicalKey};
+    use tairix_fbcon::{Cell, Geometry, TextConsole};
 
     /// The seat for display node `node`, through a reservation the heap grants.
     fn attach(seat: &SeatRegistry, node: u32) -> u64 {
@@ -1706,7 +1894,7 @@ mod tests {
         let lease = |seat: &SeatRegistry| seat.boot_lease(&session_of);
         assert_eq!(lease(&seat), DisplayLease::UNHELD);
 
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         let held = lease(&seat);
         assert_eq!(held.live_generation(), Some(1));
         assert_eq!(held.session(), Some(desktop));
@@ -1719,7 +1907,8 @@ mod tests {
         assert_eq!(gap.session(), None);
         assert!(gap.epoch() > held.epoch());
 
-        seat.acquire(SEAT_PRIMARY, INTRUDER).expect("reacquired");
+        seat.acquire_given(SEAT_PRIMARY, INTRUDER)
+            .expect("reacquired");
         let next = lease(&seat);
         assert_eq!(next.live_generation(), Some(2));
         assert_eq!(next.session(), None, "no login encloses this holder");
@@ -1738,7 +1927,7 @@ mod tests {
     #[test]
     fn a_console_switch_that_ends_a_handover_moves_the_lease() {
         let (seat, console) = registry_with_surface();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
             .expect("seat released");
         let gap = seat.boot_lease_epoch();
@@ -1762,7 +1951,7 @@ mod tests {
     #[test]
     fn an_evicted_presenter_cannot_hand_the_screen_over_cleared() {
         let (seat, console) = registry_with_surface();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
         let evicted = seat.boot_lease_epoch();
 
@@ -1849,29 +2038,74 @@ mod tests {
         crate::forever(Box::new(ConsoleInputQueue::new()))
     }
 
-    /// A console whose write half records only the disposition of its
-    /// display surface — the observable half of the D8 handover.
+    /// The framebuffer console over memory of the test's own: what a screen
+    /// shows of the D8 handover.
     struct SurfaceConsole {
-        surface: SpinLock<Surface>,
+        screen: SpinLock<(TextConsole<Vec<Cell>>, Vec<u32>)>,
+        /// Whether some program writes a line the instant the screen is cleared.
+        heckled: AtomicBool,
+    }
+
+    impl SurfaceConsole {
+        const SIDE_PX: u32 = 64;
+
+        fn new() -> Self {
+            let geometry = Geometry::for_display(Self::SIDE_PX, Self::SIDE_PX, Self::SIDE_PX * 4)
+                .expect("room for a cell");
+            let grid = || alloc::vec![Cell::BLANK; geometry.cell_count()];
+            Self {
+                screen: SpinLock::new((
+                    TextConsole::new(geometry, grid(), grid()),
+                    alloc::vec![0; geometry.pixel_count()],
+                )),
+                heckled: AtomicBool::new(false),
+            }
+        }
     }
 
     impl ConsoleWrite for SurfaceConsole {
         fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+            let mut screen = self.screen.lock();
+            let (console, pixels) = &mut *screen;
+            console.write_bytes(pixels, bytes);
+            Ok(bytes.len())
+        }
+
+        fn write_output(&self, bytes: &[u8]) -> Result<usize, Errno> {
+            let mut screen = self.screen.lock();
+            let (console, pixels) = &mut *screen;
+            console.write_output_bytes(pixels, bytes);
             Ok(bytes.len())
         }
 
         fn set_surface(&self, surface: Surface) {
-            *self.surface.lock() = surface;
+            let mut screen = self.screen.lock();
+            let (console, pixels) = &mut *screen;
+            match surface {
+                Surface::Shown => {
+                    console.show(pixels);
+                }
+                Surface::Hidden => console.hide(),
+                Surface::Blank => {
+                    console.blank(pixels);
+                    if self.heckled.load(Ordering::Relaxed) {
+                        console.write_output_bytes(pixels, b"a line");
+                    }
+                }
+            }
+        }
+
+        fn await_presenter(&self, coming: bool) {
+            let mut screen = self.screen.lock();
+            let (console, pixels) = &mut *screen;
+            console.await_presenter(pixels, coming);
         }
     }
 
     /// A registry over one surface-bearing console, plus the handle the
     /// test reads the surface state back through.
     fn registry_with_surface() -> (SeatRegistry, &'static SurfaceConsole) {
-        let console: &'static SurfaceConsole = crate::forever(Box::new(SurfaceConsole {
-            // A fresh system is a text login, so the console starts shown.
-            surface: SpinLock::new(Surface::Shown),
-        }));
+        let console: &'static SurfaceConsole = crate::forever(Box::new(SurfaceConsole::new()));
         let devices: &'static [ConsoleDevice] =
             crate::forever(Box::new([ConsoleDevice::new(console, &NULL_CONSOLE_READ)]));
         (
@@ -1881,7 +2115,7 @@ mod tests {
     }
 
     fn surface_of(console: &SurfaceConsole) -> Surface {
-        *console.surface.lock()
+        console.screen.lock().0.surface()
     }
 
     fn shown(console: &SurfaceConsole) -> bool {
@@ -1901,7 +2135,7 @@ mod tests {
         let (seat, console) = registry_with_surface();
         assert!(shown(console), "a text login owns the screen at boot");
 
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert!(!shown(console), "the session owns the screen while held");
 
         seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Text)
@@ -1909,7 +2143,7 @@ mod tests {
         assert!(shown(console), "a clean exit returns the screen");
 
         // A revoked lease ends the same way.
-        seat.acquire(SEAT_PRIMARY, WM).expect("reacquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("reacquired");
         assert!(!shown(console));
         assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
         assert!(shown(console), "an eviction returns the screen");
@@ -1930,7 +2164,7 @@ mod tests {
     #[test]
     fn a_handover_release_leaves_the_screen_cleared() {
         let (seat, console) = registry_with_surface();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
 
         seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
             .expect("seat released");
@@ -1940,8 +2174,150 @@ mod tests {
             "the gap before the next presenter shows nothing"
         );
 
-        seat.acquire(SEAT_PRIMARY, INTRUDER).expect("reacquired");
+        seat.acquire_given(SEAT_PRIMARY, INTRUDER)
+            .expect("reacquired");
         assert_eq!(surface_of(console), Surface::Hidden);
+    }
+
+    /// A turn of events for a seat, and what to call it.
+    type Turn<'a> = (&'a str, &'a dyn Fn(&SeatRegistry));
+
+    /// A line some program writes between two presenters waits while the next is
+    /// on its way, so nothing flashes up in the gap; and it is shown the moment
+    /// nobody is, so no failure is left in the dark.
+    #[test]
+    fn a_cleared_screen_waits_for_the_program_it_is_given_to_and_for_its_giver_after() {
+        let audit = TestSink::new();
+        let next = Grantee::Process(test_instance(INTRUDER));
+        let give = |seat: &SeatRegistry, to| {
+            seat.give(SEAT_PRIMARY, TEST_GIVER, to)
+                .expect("a live seat");
+        };
+        let nobody_is_coming: [Turn<'_>; 3] = [
+            ("nobody has it", &|seat| give(seat, None)),
+            ("a text login has it", &|seat| {
+                give(seat, Some(Grantee::Session(test_instance(INTRUDER))));
+            }),
+            ("it ended, and so has whoever gave it", &|seat| {
+                seat.end_process(INTRUDER, &audit);
+                seat.process_ended(TEST_GIVER);
+            }),
+        ];
+        // Given to the next before its holder leaves, and only after, having been
+        // left to nobody as it was told to go.
+        for given_first in [true, false] {
+            for (why, nobody_is_coming) in nobody_is_coming {
+                let (seat, console) = registry_with_surface();
+                seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
+                give(&seat, given_first.then_some(next));
+                seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
+                    .expect("seat released");
+                give(&seat, Some(next));
+                console.write_output(b"a line").expect("written");
+                seat.end_process(SeatOwner(11), &audit);
+                assert_eq!(surface_of(console), Surface::Blank, "{why}");
+
+                nobody_is_coming(&seat);
+                assert!(shown(console), "{why}");
+            }
+        }
+    }
+
+    /// Between the end of one program given the screen and the giver's next word
+    /// there is a gap too, and nothing shows in it.
+    #[test]
+    fn a_program_that_ends_untaken_leaves_the_screen_dark_for_its_giver() {
+        let (seat, console) = registry_with_surface();
+        let audit = TestSink::new();
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
+            .expect("seat released");
+        seat.end_process(WM, &audit);
+        console.write_output(b"a line").expect("written");
+        assert_eq!(surface_of(console), Surface::Blank);
+
+        seat.acquire_given(SEAT_PRIMARY, INTRUDER)
+            .expect("the next");
+        assert_eq!(surface_of(console), Surface::Hidden);
+    }
+
+    /// The text console taking a cleared screen back ends the hand-over, for
+    /// everyone who waits one out: the lease says the screen is text's, under the
+    /// generation that ended, and only once.
+    #[test]
+    fn text_taking_the_screen_back_ends_the_hand_over() {
+        let (seat, _) = registry_with_surface();
+        let lease = || seat.boot_lease(&|_| ProcId::KERNEL);
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
+        let held = lease();
+        seat.text_took_screen();
+        assert_eq!(lease(), held, "a held screen is not text's to take");
+
+        seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
+            .expect("seat released");
+        let gap = lease();
+        assert_eq!(gap.released_to(), Some(ReleaseSurface::Handover));
+        seat.text_took_screen();
+        let text = lease();
+        assert_eq!(text.released_to(), Some(ReleaseSurface::Text));
+        assert!(text.epoch() > gap.epoch(), "whoever waits is woken");
+        seat.text_took_screen();
+        assert_eq!(lease(), text);
+    }
+
+    /// The console knows somebody is coming before the screen is cleared for them,
+    /// so a line written the instant it is waits as any other does.
+    #[test]
+    fn a_line_written_as_the_screen_is_cleared_waits_too() {
+        let (seat, console) = registry_with_surface();
+        console.heckled.store(true, Ordering::Relaxed);
+        // Held through its login session, so that nobody was ever on the way.
+        let holder = Claimant {
+            owner: WM,
+            instance: test_instance(WM),
+            session: test_instance(SeatOwner(1)),
+        };
+        seat.give(
+            SEAT_PRIMARY,
+            TEST_GIVER,
+            Some(Grantee::Session(holder.session)),
+        )
+        .expect("a live seat");
+        seat.acquire(SEAT_PRIMARY, holder).expect("seat acquired");
+        let next = Grantee::Process(test_instance(INTRUDER));
+        seat.give(SEAT_PRIMARY, TEST_GIVER, Some(next))
+            .expect("a live seat");
+        seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
+            .expect("seat released");
+        assert_eq!(surface_of(console), Surface::Blank);
+    }
+
+    /// A presenter that comes takes the screen with nothing of the gap on it, and
+    /// what was written there is on the text screen once that is back.
+    #[test]
+    fn a_program_that_comes_finds_a_dark_screen_whatever_was_written_meanwhile() {
+        let (seat, console) = registry_with_surface();
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.give(
+            SEAT_PRIMARY,
+            TEST_GIVER,
+            Some(Grantee::Process(test_instance(INTRUDER))),
+        )
+        .expect("a live seat");
+        seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Handover)
+            .expect("seat released");
+        console.write_output(b"a line").expect("written");
+        let dark = console.screen.lock().1.clone();
+        assert!(dark.iter().all(|&pixel| pixel == dark[0]));
+
+        seat.acquire_given(SEAT_PRIMARY, INTRUDER).expect("it came");
+        assert_eq!(surface_of(console), Surface::Hidden);
+        assert_eq!(console.screen.lock().1, dark, "taking it lit nothing");
+
+        seat.release(SEAT_PRIMARY, INTRUDER, ReleaseSurface::Text)
+            .expect("seat released");
+        assert!(shown(console));
+        assert_ne!(console.screen.lock().1, dark, "the line is on it");
     }
 
     /// A handover is the outgoing owner's own clean exit and nothing else:
@@ -1953,12 +2329,12 @@ mod tests {
         let (seat, console) = registry_with_surface();
         let audit = TestSink::new();
 
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
         assert!(shown(console), "an eviction returns the screen");
 
-        seat.acquire(SEAT_PRIMARY, WM).expect("reacquired");
-        seat.release_owned_by(WM, &audit);
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("reacquired");
+        seat.end_process(WM, &audit);
         assert!(shown(console), "a dead owner's seat returns the screen");
     }
 
@@ -1968,8 +2344,11 @@ mod tests {
     #[test]
     fn a_refused_acquire_leaves_the_surface_where_it_was() {
         let (seat, console) = registry_with_surface();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
-        assert_eq!(seat.acquire(SEAT_PRIMARY, INTRUDER), Err(Errno::SeatBusy));
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
+        assert_eq!(
+            seat.acquire_given(SEAT_PRIMARY, INTRUDER),
+            Err(Errno::SeatBusy)
+        );
         assert!(!shown(console), "the live owner still holds the screen");
 
         seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Text)
@@ -1992,14 +2371,14 @@ mod tests {
     fn a_dead_owner_loses_the_seat_and_the_screen() {
         let (seat, console) = registry_with_surface();
         let audit = TestSink::new();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert!(!shown(console));
 
-        seat.release_owned_by(WM, &audit);
+        seat.end_process(WM, &audit);
 
         assert!(shown(console), "the terminal's screen comes back");
         assert!(
-            seat.acquire(SEAT_PRIMARY, INTRUDER).is_ok(),
+            seat.acquire_given(SEAT_PRIMARY, INTRUDER).is_ok(),
             "the seat is acquirable again, not wedged SeatBusy"
         );
         assert_eq!(reclaimed_count(&audit), 1);
@@ -2012,13 +2391,16 @@ mod tests {
     fn reclaiming_a_task_that_holds_nothing_is_inert() {
         let (seat, console) = registry_with_surface();
         let audit = TestSink::new();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
 
-        seat.release_owned_by(INTRUDER, &audit);
+        seat.end_process(INTRUDER, &audit);
 
         assert!(!shown(console), "the live owner keeps the screen");
         assert_eq!(reclaimed_count(&audit), 0);
-        assert_eq!(seat.acquire(SEAT_PRIMARY, INTRUDER), Err(Errno::SeatBusy));
+        assert_eq!(
+            seat.acquire_given(SEAT_PRIMARY, INTRUDER),
+            Err(Errno::SeatBusy)
+        );
     }
 
     /// A pending eviction naming the dead task is cleared with it, so a
@@ -2028,16 +2410,16 @@ mod tests {
     fn the_reclaim_clears_a_pending_eviction_naming_the_dead_task() {
         let (seat, _console) = registry_with_surface();
         let audit = TestSink::new();
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
 
-        seat.release_owned_by(WM, &audit);
+        seat.end_process(WM, &audit);
 
         // The same task id acquires cleanly rather than meeting the stale
         // `SeatRevoked` marker its predecessor left, and the reclaim of a
         // revoked-but-unacknowledged lease is still recorded.
         assert_eq!(reclaimed_count(&audit), 1);
-        assert!(seat.acquire(SEAT_PRIMARY, WM).is_ok());
+        assert!(seat.acquire_given(SEAT_PRIMARY, WM).is_ok());
     }
 
     /// Undrained records never outlive their lease: a keystroke typed at
@@ -2054,12 +2436,12 @@ mod tests {
                 assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
             },
             &|seat| {
-                seat.release_owned_by(WM, &TestSink::new());
+                seat.end_process(WM, &TestSink::new());
             },
         ];
         for end_lease in ends {
             let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-            seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+            seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
             seat.inject(SEAT_PRIMARY, press('s')).expect("keyed");
             seat.inject_pointer(
                 SEAT_PRIMARY,
@@ -2074,7 +2456,8 @@ mod tests {
                 .expect("touched");
 
             end_lease(&seat);
-            seat.acquire(SEAT_PRIMARY, INTRUDER).expect("reacquired");
+            seat.acquire_given(SEAT_PRIMARY, INTRUDER)
+                .expect("reacquired");
 
             let mut key = [0u8; KeyInput::WIRE_LEN];
             assert_eq!(
@@ -2119,7 +2502,7 @@ mod tests {
 
         // A held seat keeps routing to its owner, so a switch underneath
         // it must not take the screen back from the live session.
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         assert_eq!(
             seat.switch_foreground(SEAT_PRIMARY, ConsoleIndex(0)),
             Ok(())
@@ -2136,7 +2519,8 @@ mod tests {
         let second = attach(&seat, 42);
         assert_ne!(second, SEAT_PRIMARY);
 
-        seat.acquire(second, WM).expect("second head acquired");
+        seat.acquire_given(second, WM)
+            .expect("second head acquired");
         assert!(shown(console), "the boot console keeps its own screen");
 
         seat.release(second, WM, ReleaseSurface::Text)
@@ -2151,7 +2535,7 @@ mod tests {
     #[test]
     fn input_ready_reports_queued_records_and_lease_loss() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM).expect("seat acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("seat acquired");
         // Held, both channels empty: the owner parks.
         assert!(!seat.input_ready(SEAT_PRIMARY, WM));
         // A key record queues: ready until drained.
@@ -2253,7 +2637,7 @@ mod tests {
     #[test]
     fn a_held_seat_relays_every_edge_with_the_modifiers_it_left() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let shift = Modifiers {
             shift: true,
@@ -2301,7 +2685,7 @@ mod tests {
     #[test]
     fn a_seat_reads_a_repeat_and_an_unheld_release_as_nothing() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("acquired");
         for edge in [
             release('q'),
             press('q'),
@@ -2335,7 +2719,7 @@ mod tests {
     fn a_held_seat_routes_records_to_the_owner_drain() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let lease = seat
-            .acquire(SEAT_PRIMARY, WM)
+            .acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(lease.owner, WM);
         assert_eq!(lease.generation, 1);
@@ -2365,7 +2749,7 @@ mod tests {
     #[test]
     fn a_non_owner_cannot_drain_the_desktop_channel() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(seat.inject(SEAT_PRIMARY, press('s')), Ok(KeyEdge::WIRE_LEN));
         let mut buf = [0u8; KeyInput::WIRE_LEN];
@@ -2395,16 +2779,19 @@ mod tests {
     #[test]
     fn a_second_task_cannot_steal_a_held_seat() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
-        assert_eq!(seat.acquire(SEAT_PRIMARY, INTRUDER), Err(Errno::SeatBusy));
+        assert_eq!(
+            seat.acquire_given(SEAT_PRIMARY, INTRUDER),
+            Err(Errno::SeatBusy)
+        );
         assert_eq!(seat.owner(SEAT_PRIMARY), Some(WM));
     }
 
     #[test]
     fn a_non_owner_cannot_release_a_held_seat() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(
             seat.release(SEAT_PRIMARY, INTRUDER, ReleaseSurface::Text),
@@ -2417,7 +2804,7 @@ mod tests {
     fn release_returns_input_to_the_text_sink() {
         let queue = text_queue();
         let seat = SeatRegistry::new(queue);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         // A press routed to the desktop channel while held.
         assert_eq!(seat.inject(SEAT_PRIMARY, press('x')), Ok(KeyEdge::WIRE_LEN));
@@ -2452,7 +2839,7 @@ mod tests {
     #[test]
     fn a_held_seat_routes_pointer_records_to_the_owner_drain() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let record = PointerInput::MovedBy { dx: 40, dy: -8 };
         assert_eq!(
@@ -2502,7 +2889,7 @@ mod tests {
         );
         // Acquiring afterwards finds an empty channel: the pre-ownership
         // record was not retained.
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let mut buf = [0u8; TimedPointer::WIRE_LEN];
         assert_eq!(
@@ -2514,7 +2901,7 @@ mod tests {
     #[test]
     fn a_non_owner_cannot_drain_the_pointer_channel() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let record = PointerInput::MovedBy { dx: 3, dy: 4 };
         assert_eq!(
@@ -2588,7 +2975,7 @@ mod tests {
     #[test]
     fn a_full_pointer_channel_folds_motion_into_its_newest_record() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let step = PointerInput::MovedBy { dx: 1, dy: -2 };
         let extra = 10;
@@ -2627,7 +3014,7 @@ mod tests {
     #[test]
     fn a_full_pointer_channel_keeps_its_owed_button_releases() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let step = PointerInput::MovedBy { dx: 1, dy: 0 };
         let secondary = PointerButtonCode::Secondary;
@@ -2657,7 +3044,7 @@ mod tests {
         // is only ever drained by `read_key`, a pointer record only by
         // `read_pointer`.
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(seat.inject(SEAT_PRIMARY, press('k')), Ok(KeyEdge::WIRE_LEN));
         let mut buf = [0u8; TimedPointer::WIRE_LEN];
@@ -2684,7 +3071,7 @@ mod tests {
             seat.take(InputKind::Touch, SEAT_PRIMARY, WM, &mut buf),
             Err(Errno::SeatNotOwner)
         );
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(
             seat.take(InputKind::Touch, SEAT_PRIMARY, WM, &mut buf),
@@ -2715,7 +3102,7 @@ mod tests {
     #[test]
     fn touch_channel_drops_the_oldest_frame_on_overflow() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         for x in 0..=TOUCH_CHANNEL_CAPACITY {
             seat.inject_touch(SEAT_PRIMARY, &touch_at(u16::try_from(x).unwrap()))
@@ -2744,7 +3131,7 @@ mod tests {
     #[test]
     fn a_full_keyboard_channel_refuses_a_press_and_its_release() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let taps = KEYBOARD_CHANNEL_CAPACITY / 2;
         for i in 0..=taps {
@@ -2775,7 +3162,7 @@ mod tests {
     #[test]
     fn a_full_keyboard_channel_takes_every_owed_release() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let held = KEYBOARD_CHANNEL_CAPACITY / 2;
         for i in 0..=held {
@@ -2806,7 +3193,7 @@ mod tests {
         let queue = text_queue();
         let seat = SeatRegistry::new(queue);
         assert_eq!(seat.inject(SEAT_PRIMARY, press('h')), Ok(KeyEdge::WIRE_LEN));
-        seat.acquire(SEAT_PRIMARY, WM).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("acquired");
         assert_eq!(
             seat.inject(SEAT_PRIMARY, release('h')),
             Ok(KeyEdge::WIRE_LEN)
@@ -2832,7 +3219,7 @@ mod tests {
     #[test]
     fn a_record_its_reader_refuses_stays_first() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("acquired");
         let taps = KEYBOARD_CHANNEL_CAPACITY / 2;
         let tap = |i: usize| {
             for pressed in [true, false] {
@@ -2865,7 +3252,7 @@ mod tests {
     #[test]
     fn a_record_left_by_a_refused_read_goes_with_its_lease() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
-        seat.acquire(SEAT_PRIMARY, WM).expect("acquired");
+        seat.acquire_given(SEAT_PRIMARY, WM).expect("acquired");
         assert!(seat.inject(SEAT_PRIMARY, press('s')).is_ok());
         assert_eq!(
             seat.read_with(SEAT_PRIMARY, WM, InputKind::Key, &mut |_| false),
@@ -2873,7 +3260,8 @@ mod tests {
         );
         seat.release(SEAT_PRIMARY, WM, ReleaseSurface::Text)
             .expect("released");
-        seat.acquire(SEAT_PRIMARY, WM).expect("acquired again");
+        seat.acquire_given(SEAT_PRIMARY, WM)
+            .expect("acquired again");
         assert!(seat.inject(SEAT_PRIMARY, press('t')).is_ok());
         assert_eq!(keys_left(&seat, WM), [typed('t')]);
     }
@@ -2882,7 +3270,7 @@ mod tests {
     fn revoke_evicts_the_owner_and_returns_input_to_text() {
         let queue = text_queue();
         let seat = SeatRegistry::new(queue);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(seat.revoke(SEAT_PRIMARY), Ok(WM));
         assert_eq!(seat.owner(SEAT_PRIMARY), None);
@@ -2941,7 +3329,7 @@ mod tests {
         assert_eq!(fresh.owner(), None);
         assert_eq!(fresh.generation, 0);
 
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let held = seat.record(SEAT_PRIMARY).expect("boot seat exists");
         assert!(held.owned());
@@ -2969,7 +3357,7 @@ mod tests {
     fn present_gate_admits_only_the_live_lease() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let lease = seat
-            .acquire(SEAT_PRIMARY, WM)
+            .acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         assert_eq!(
             seat.present_gate(handle(WM, lease.generation))
@@ -3000,7 +3388,7 @@ mod tests {
     fn present_gate_refuses_a_revoked_lease_distinctly() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let lease = seat
-            .acquire(SEAT_PRIMARY, WM)
+            .acquire_given(SEAT_PRIMARY, WM)
             .expect("fresh seat is acquirable");
         let gate_handle = handle(WM, lease.generation);
         seat.revoke(SEAT_PRIMARY).expect("held seat revokes");
@@ -3014,7 +3402,7 @@ mod tests {
         // The new foreground's fresh lease presents; the stale pre-revoke
         // handle stays dead even though its owner may reacquire later.
         let fresh = seat
-            .acquire(SEAT_PRIMARY, INTRUDER)
+            .acquire_given(SEAT_PRIMARY, INTRUDER)
             .expect("revoked seat is acquirable");
         assert_eq!(
             seat.present_gate(handle(INTRUDER, fresh.generation))
@@ -3031,7 +3419,7 @@ mod tests {
     fn every_seat_operation_fails_closed_for_an_unknown_seat() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let mut buf = [0u8; KeyInput::WIRE_LEN];
-        assert_eq!(seat.acquire(42, WM), Err(Errno::NotFound));
+        assert_eq!(seat.acquire_given(42, WM), Err(Errno::NotFound));
         assert_eq!(
             seat.release(42, WM, ReleaseSurface::Text),
             Err(Errno::NotFound)
@@ -3171,9 +3559,9 @@ mod tests {
     fn two_seats_route_input_to_their_own_owners_independently() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let second = attach(&seat, 5);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("boot seat is acquirable");
-        seat.acquire(second, INTRUDER)
+        seat.acquire_given(second, INTRUDER)
             .expect("hotplug seat is acquirable by another owner");
         // Each seat's records land on its own channel…
         assert_eq!(seat.inject(SEAT_PRIMARY, press('a')), Ok(KeyEdge::WIRE_LEN));
@@ -3204,9 +3592,9 @@ mod tests {
     fn revoking_one_seat_leaves_the_other_held() {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let second = attach(&seat, 5);
-        seat.acquire(SEAT_PRIMARY, WM)
+        seat.acquire_given(SEAT_PRIMARY, WM)
             .expect("boot seat is acquirable");
-        seat.acquire(second, INTRUDER)
+        seat.acquire_given(second, INTRUDER)
             .expect("hotplug seat is acquirable");
         assert_eq!(seat.revoke(second), Ok(INTRUDER));
         // The revoked seat's evicted owner observes the loss; the boot
@@ -3225,7 +3613,7 @@ mod tests {
         let seat = SeatRegistry::new(&NULL_CONSOLE_INPUT);
         let second = attach(&seat, 5);
         let lease = seat
-            .acquire(second, WM)
+            .acquire_given(second, WM)
             .expect("hotplug seat is acquirable");
         let mut gate_handle = handle(WM, lease.generation);
         gate_handle.seat_id = second;
@@ -3235,7 +3623,7 @@ mod tests {
         // Every operation naming the dead seat fails closed, including the
         // still-held present handle — unplugging the display ends the
         // lease's authority immediately.
-        assert_eq!(seat.acquire(second, WM), Err(Errno::NotFound));
+        assert_eq!(seat.acquire_given(second, WM), Err(Errno::NotFound));
         assert_eq!(seat.owner(second), None);
         assert_eq!(
             seat.present_gate(gate_handle).check_present(),
@@ -3263,6 +3651,7 @@ mod tests {
 
     #[test]
     fn seat_errno_maps_every_refusal_onto_its_abi_code() {
+        assert_eq!(seat_errno(SeatError::NotGiven), Errno::PermissionDenied);
         assert_eq!(seat_errno(SeatError::SeatBusy), Errno::SeatBusy);
         assert_eq!(seat_errno(SeatError::AlreadyOwner), Errno::AlreadyExists);
         assert_eq!(seat_errno(SeatError::NotOwner), Errno::SeatNotOwner);

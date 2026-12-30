@@ -255,6 +255,7 @@ compiled in only under the `watchdog-diagnostics` feature:
 | 4055 | Warn  | `SEAT_LEASE_RECLAIMED`      | audit  |
 | 4056 | Info  | `NTLM_SIGN_IN_VERIFIED`     | audit  |
 | 4057 | Warn  | `NTLM_SIGN_IN_REFUSED`      | audit  |
+| 4058 | Info  | `SEAT_GIVEN`                | audit  |
 | 4060 | Info  | `ENTROPY_RESERVE_SEEDED`    | audit  |
 | 4061 | Error | `ENTROPY_RESERVE_UNSEEDED`  | audit  |
 | 4062 | Info  | `BOOT_ID_MINTED`            | audit  |
@@ -750,13 +751,15 @@ per-keystroke record would leak typed secrets and their cadence and is
 forbidden (`AGENTS.md` §20 — no input-content/timing noise on the log;
 §23.1 — secret hygiene).
 
-The `SEAT_*` pair records the `CAP_SEAT_ADMIN` seat administration
-(`plans/DISPLAY.md` D3): `SEAT_SWITCHED` is emitted by the `seat_switch`
+Three records state the `CAP_SEAT_ADMIN` seat administration
+(`plans/DISPLAY.md` D3, D14): `SEAT_SWITCHED` is emitted by the `seat_switch`
 handler after a validated foreground retarget (fields: `seat`, `console`),
-and `SEAT_LEASE_REVOKED` by the `seat_revoke` handler after a forced
+`SEAT_LEASE_REVOKED` by the `seat_revoke` handler after a forced
 eviction (fields: `seat`, `evicted` — the evicted owner's task id, so
-every eviction is attributable). Refused calls emit no seat event; the
-dispatcher's own denial records cover them.
+every eviction is attributable), and `SEAT_GIVEN` by the `seat_give` handler and
+by the admission of a child whose spawn gave its login session a seat (fields:
+`seat`, `to` — `process`, `session` or `nobody` — and `task`). Refused calls emit
+no seat event; the dispatcher's own denial records cover them.
 
 The `USERS_DB_*` pair reports the boot-time users-database load
 (`tairix_kernel_core::users::load_users_db`, `plans/PI.md` P11): given the

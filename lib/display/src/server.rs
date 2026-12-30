@@ -7,10 +7,13 @@
 //!
 //! # Security shape
 //!
-//! * **Identity is kernel-attested.** [`PeerFacts::live_generation`] asks the
-//!   kernel whether the *in-flight caller of this endpoint* holds the seat's
-//!   live lease, and every request that acts for a seat — `Query` included —
-//!   is gated on it before any state is read or mutated. `QueryStats` acts for
+//! * **Identity is kernel-attested.** [`PeerFacts::standing`] asks the
+//!   kernel what the seat is to the *in-flight caller of this endpoint*, and
+//!   every request that acts for a seat is gated on the live lease it answers
+//!   before any state is read or mutated. `Query` alone is answered before the
+//!   lease as well, to a caller the seat is given to: it could take the seat
+//!   and ask, so it learns nothing it may not, and told first it can have its
+//!   screen drawn when it does. `QueryStats` acts for
 //!   no seat and is gated on the caller's `CAP_SYSINFO_HW` instead.
 //! * **Buffers belong to the configuration that allocated them.** Every
 //!   reference is checked against the configuration's own table, under the
@@ -35,6 +38,8 @@
 //!   for once [`IPC_MEMORY_RETRY_NS`](tairix_abi::ipc::IPC_MEMORY_RETRY_NS)
 //!   has passed. Only the latest is owed: a
 //!   present latching answers for every one before it.
+
+use core::num::NonZeroU64;
 
 use tairix_abi::display_ipc::{
     encode_buffer_reply, encode_configure_reply, encode_lent_reply, encode_mode_reply,
@@ -86,15 +91,17 @@ pub const PRESENT_LATCH_DEADLINE_NS: u64 = 200_000_000;
 /// itself. Every question is about the caller of this endpoint identified by
 /// `ticket`.
 pub trait PeerFacts {
-    /// The live lease generation of `seat_id` **if and only if** the
-    /// in-flight caller identified by `ticket` holds it.
+    /// What `seat_id` is to the in-flight caller identified by `ticket`: the
+    /// generation of the live lease it holds, or `None` where it holds none and
+    /// the seat is given to it, so is its to take.
     ///
     /// # Errors
     ///
-    /// * [`Errno::SeatNotOwner`] — the caller does not hold the live lease.
+    /// * [`Errno::SeatNotOwner`] — the caller neither holds the seat nor is
+    ///   given it.
     /// * [`Errno::SeatRevoked`] — the caller's lease was forcibly revoked.
     /// * [`Errno::NotFound`] — no such seat.
-    fn live_generation(&mut self, ticket: u64, seat_id: u64) -> Result<u64, Errno>;
+    fn standing(&mut self, ticket: u64, seat_id: u64) -> Result<Option<NonZeroU64>, Errno>;
 
     /// Whether the in-flight caller identified by `ticket` holds `cap`.
     ///
@@ -242,6 +249,9 @@ pub enum Latch {
 pub struct DisplayServer<C: MonotonicClock> {
     clock: C,
     configured: Option<Configured>,
+    /// The display shows nothing, told a presenter is taking over that has yet to
+    /// configure it.
+    cleared: bool,
     /// The instant the device was first driven, which `busy_ns` and the idle
     /// time partition; [`None`] until then.
     window_start_ns: Option<u64>,
@@ -265,6 +275,7 @@ impl<C: MonotonicClock> DisplayServer<C> {
         Self {
             clock,
             configured: None,
+            cleared: false,
             window_start_ns: None,
             busy_ns: 0,
             engine_origin_ns: None,
@@ -297,7 +308,8 @@ impl<C: MonotonicClock> DisplayServer<C> {
                 frame(reply, &encode_stats_reply(result))
             }
             DisplayRequest::Query { seat_id } => {
-                let result = leased(peer, ticket, seat_id).map(|_| output_mode(display));
+                let standing = peer.standing(ticket, seat_id);
+                let result = standing.map(|_| output_mode(display));
                 frame(reply, &encode_mode_reply(result))
             }
             DisplayRequest::Configure {
@@ -392,7 +404,9 @@ impl<C: MonotonicClock> DisplayServer<C> {
     ///
     /// A configuration of that seat made under any other lease is dead: its
     /// owner released the seat, lost it, or died. It is released here, and
-    /// the display switched back on if it was switched off.
+    /// the display switched back on if it was switched off. A screen cleared for
+    /// a presenter that never came is shown the text console's again once the
+    /// seat says it is.
     pub fn lease_moved(&mut self, display: &mut dyn Display, lease: DisplayLease) {
         let dead = self.configured.as_ref().is_none_or(|c| {
             c.seat_id == SEAT_PRIMARY && lease.live_generation() != Some(c.generation)
@@ -513,10 +527,10 @@ impl<C: MonotonicClock> DisplayServer<C> {
         latch
     }
 
-    /// Drop the configuration — the display told where the screen went first
-    /// when it leaves its presenter, then every buffer freed, each once the
-    /// device has stopped reading it — and light the display unless it is
-    /// known to be lit.
+    /// Drop the configuration, if there is one — the display told where the
+    /// screen went first when it leaves its presenter, then every buffer freed,
+    /// each once the device has stopped reading it — and light the display unless
+    /// it is known to be lit.
     ///
     /// # Errors
     ///
@@ -527,10 +541,15 @@ impl<C: MonotonicClock> DisplayServer<C> {
         display: &mut dyn Display,
         surface: Option<ReleaseSurface>,
     ) -> Result<(), Errno> {
-        if let Some(configured) = self.configured.take() {
-            if let Some(surface) = surface {
-                display.released(surface);
-            }
+        let ended = self.configured.take();
+        let told = surface.filter(|&surface| {
+            ended.is_some() || (self.cleared && surface == ReleaseSurface::Text)
+        });
+        if let Some(surface) = told {
+            display.released(surface);
+            self.cleared = surface == ReleaseSurface::Handover;
+        }
+        if let Some(configured) = ended {
             if configured.cursor.is_some() {
                 if let Some(cursor) = display.hardware_cursor() {
                     // A cursor plane that will not hide shows a buffer the
@@ -1048,8 +1067,8 @@ pub(crate) fn output_mode(display: &dyn Display) -> Option<OutputMode> {
 
 /// The lease `seat_id`'s live owner holds, when the caller `ticket` is it.
 fn leased(peer: &mut dyn PeerFacts, ticket: u64, seat_id: u64) -> Result<(u64, u64), Errno> {
-    peer.live_generation(ticket, seat_id)
-        .map(|generation| (seat_id, generation))
+    let generation = peer.standing(ticket, seat_id)?.ok_or(Errno::SeatNotOwner)?;
+    Ok((seat_id, generation.get()))
 }
 
 /// Copy an encoded reply frame into `reply`, returning its length.

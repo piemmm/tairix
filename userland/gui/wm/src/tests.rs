@@ -6521,6 +6521,7 @@ fn a_transient_left_off_a_smaller_desktop_is_brought_back_within_it_unresized() 
     let dialog = c
         .add_transient_window(id, Point::new(240, 180), opaque(60, 40, GREEN))
         .expect("a transient of a live window");
+    assert!(c.set_app_presented(dialog, true));
     assert!(c.set_desktop_size(160, 120));
     let smaller = c.screen_rect();
     let _ = c.refit_windows(smaller);
@@ -6535,12 +6536,39 @@ fn a_transient_left_off_a_smaller_desktop_is_brought_back_within_it_unresized() 
     );
 }
 
+/// The bar stands outside the work area, and a refit onto that area leaves it
+/// there: only a window of the user's is brought in.
+#[test]
+fn a_refit_moves_no_surface_the_embedder_placed_for_itself() {
+    let (mut c, _) = decorated_compositor();
+    let screen = c.screen_rect();
+    let bar_at = Point::new(0, screen.bottom() - 40);
+    let bar = c.add_window(bar_at, opaque(screen.width, 40, GREEN));
+    let client = add_client_window(&mut c, bar_at, &opaque(60, 40, RED));
+    let work_area = Rect::new(0, 0, screen.width, screen.height - 40);
+    let placed = |c: &Compositor| {
+        c.placements()
+            .iter()
+            .map(crate::Placement::id)
+            .collect::<alloc::vec::Vec<_>>()
+    };
+    assert!(placed(&c).contains(&client) && !placed(&c).contains(&bar));
+
+    let _ = c.refit_windows(work_area);
+
+    assert_eq!(c.window(bar).expect("window").origin(), bar_at);
+    assert_eq!(
+        c.window(client).expect("window").bounds().bottom(),
+        work_area.bottom()
+    );
+}
+
 /// A trial of a smaller desktop that is reverted puts back what its refit
 /// moved, and only that: a window the user moved meanwhile stays put.
 #[test]
 fn restoring_placements_undoes_a_refit_and_nothing_the_user_did_since() {
     let (mut c, shrunk) = decorated_compositor();
-    let moved = c.add_window(Point::new(150, 100), opaque(120, 80, GREEN));
+    let moved = add_client_window(&mut c, Point::new(150, 100), &opaque(120, 80, GREEN));
     let maximized = c.add_window(Point::new(10, 10), opaque(240, 150, BLUE));
     assert!(c.set_window_frame(maximized, WindowFrame::new(decorated())));
     let maximized_was = c.window(maximized).expect("window").bounds();

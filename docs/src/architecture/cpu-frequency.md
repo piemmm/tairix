@@ -1,9 +1,10 @@
 # CPU frequency scaling
 
-TAIRiX runs each CPU at the rate its work justifies: work arriving on an idle
-core is served at full speed immediately, sustained partial load settles
-proportionally, and a machine that falls quiet walks back to its minimum. The
-policy is in the kernel and the mechanism is a user-space driver.
+TAIRiX runs each CPU at the rate its work justifies: sustained load climbs as it
+is measured, partial load settles proportionally, and a machine that falls quiet
+walks back to its minimum. Where measurement would come too late — a program
+starting, a desktop coming up — the machine is at full speed before the work
+arrives. The policy is in the kernel and the mechanism is a user-space driver.
 
 The staged design and its decisions are `plans/CPUFREQ.md`.
 
@@ -44,7 +45,8 @@ the clock their way to memory runs at with them
 
 | Situation | Rate asked for |
 |---|---|
-| A program is launched | the maximum, across the load and start |
+| A program is launched | the maximum, for as long as it loads and for a second after |
+| A session takes a screen | the maximum, for five seconds |
 | The busiest CPU past half busy | the maximum, outright |
 | Load with utilisation `u` | `1.25 × max × u`, rounded up to a step |
 | Sustained load | climbs as the filter fills, reaching the maximum |
@@ -138,11 +140,14 @@ reporting 2% busy. The bracket now opens only for a dispatched task body.
 
 ### The launch boost
 
-A program launch is the one case measurement cannot answer. It is
+A program launch is a case measurement cannot answer. It is
 latency-critical before it has run an instruction, and most of what follows
 waits on the volume the executable is read from — during which every CPU can
-be idle and no utilisation accrues at all. So the kernel commits to the
-maximum for one window at the point it starts an executable.
+be idle and no utilisation accrues at all. So the maximum is **held** from the
+launch for as long as any program is loading (`Loading`, a count the load itself
+keeps, so a load that fails lets go of it too), and for one second after each,
+in which a program reads its settings and draws its first window, or answers and
+ends.
 
 There is exactly one `spawn` syscall, so every launch goes through it: the
 shell, the taskbar, the file manager starting a bundle, and `devmgr`
@@ -151,6 +156,15 @@ authority checks, so a caller the kernel refused cannot raise the machine's
 clock by asking — and it grants nothing a caller did not already have, since a
 principal that may start a program may equally pin the clock by running work
 that genuinely deserves it.
+
+### A session taking a screen
+
+Coming up on a screen is the other. A desktop draws a whole screen, fades it in
+and settles its wallpaper while its own programs load beside it, and a machine
+that measured its way up would show the first of that at its lowest rate. So
+`display_acquire` holds the maximum for five seconds: a login screen, a desktop
+after it, one returning from another user's. It takes the screen's lease to earn
+it, which one holder has at a time.
 
 ### Cost when nothing is bound
 

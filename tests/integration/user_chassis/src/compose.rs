@@ -662,6 +662,7 @@ fn services<V: Vertical>(
         wait,
         PROCESS_SPAWN,
         rng,
+        &NULL_SEAT_REGISTRY,
     );
     let spawner = KernelInitSpawner::new(
         frames,

@@ -62,6 +62,7 @@ use crate::fs::FilesystemService;
 use crate::peerwatch::PeerWatch;
 use crate::procwait::ProcessWait;
 use crate::random::RandomReserve;
+use crate::seat::SeatRegistry;
 use crate::spawn::ArchImageBuilder;
 
 /// The architecture-dependent operations the child loading body needs,
@@ -172,6 +173,7 @@ pub struct SpawnServices {
     image_builder: &'static (dyn ArchImageBuilder + 'static),
     runtime: &'static (dyn SpawnRuntime + 'static),
     rng: &'static RwLock<Box<dyn RandomReserve + Send + Sync>>,
+    seats: &'static SeatRegistry,
 }
 
 impl SpawnServices {
@@ -204,6 +206,8 @@ impl SpawnServices {
     ///   live CPU / tick / nanoseconds from.
     /// * `rng` — the kernel's CSPRNG reserve each child's stack canary is
     ///   drawn from.
+    /// * `seats` — the seats, one of which a child that fails to load may have
+    ///   been given.
     // Mirrors `KernelSpawnCtx::new`: the same distinct kernel-state handles
     // threaded explicitly, not a one-use wrapper type.
     #[must_use]
@@ -221,6 +225,7 @@ impl SpawnServices {
         image_builder: &'static (dyn ArchImageBuilder + 'static),
         runtime: &'static (dyn SpawnRuntime + 'static),
         rng: &'static RwLock<Box<dyn RandomReserve + Send + Sync>>,
+        seats: &'static SeatRegistry,
     ) -> Self {
         Self {
             frames,
@@ -235,6 +240,7 @@ impl SpawnServices {
             image_builder,
             runtime,
             rng,
+            seats,
         }
     }
 
@@ -305,6 +311,12 @@ impl SpawnServices {
     #[must_use]
     pub fn image_builder(&self) -> &'static (dyn ArchImageBuilder + 'static) {
         self.image_builder
+    }
+
+    /// The seats, one of which the child may have been given.
+    #[must_use]
+    pub fn seats(&self) -> &'static SeatRegistry {
+        self.seats
     }
 
     /// The type-erased architecture runtime (CPU / tick / nanoseconds).
@@ -388,6 +400,7 @@ pub fn install_over<A: KernelArch + 'static>(
     process_wait: &'static (dyn ProcessWait + 'static),
     image_builder: &'static (dyn ArchImageBuilder + 'static),
     rng: &'static RwLock<Box<dyn RandomReserve + Send + Sync>>,
+    seats: &'static SeatRegistry,
 ) -> &'static SpawnServices {
     let runtime: &'static (dyn SpawnRuntime + 'static) =
         crate::forever(alloc::boxed::Box::new(ArchSpawnRuntime::new(arch)));
@@ -405,6 +418,7 @@ pub fn install_over<A: KernelArch + 'static>(
             image_builder,
             runtime,
             rng,
+            seats,
         )));
     // Set-once: publish this bundle only if none is installed yet, then
     // return whichever bundle is live (this one, or an earlier winner).
@@ -511,6 +525,7 @@ mod tests {
             builder,
             runtime,
             crate::random::leaked_unseeded_reserve(),
+            &crate::seat::NULL_SEAT_REGISTRY,
         )))
     }
 

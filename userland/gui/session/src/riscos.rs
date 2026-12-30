@@ -49,7 +49,7 @@ use tairix_proglib::personal::FORGOTTEN;
 use tairix_util::utf8::refusal_headline;
 use tairix_window::{Activation, OpenEntry};
 
-use crate::desktop::GestureRefusal;
+use crate::desktop::{GestureRefusal, PROGRAMS_UNKNOWN};
 use crate::launcher::{Kept, RecordMemory};
 
 /// The most applications the registry holds.
@@ -107,11 +107,6 @@ const NOT_STARTED: &str = "The application that runs RISC OS applications could 
 
 /// Why a launch whose handler ended before taking it is not run.
 const ENDED: &str = "The application that runs RISC OS applications ended before it could take it.";
-
-/// Why a run from the desktop before the installed programs are known is not
-/// run.
-const PROGRAMS_UNKNOWN: &str =
-    "The installed applications are still being read; run it again once they are.";
 
 /// Why a run from the desktop before the registry's record is read is not run:
 /// it would run without what the user chose for it.

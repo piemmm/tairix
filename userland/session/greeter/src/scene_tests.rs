@@ -3,7 +3,7 @@
 //! reports.
 
 use tairix_abi::driver::display::RefreshRate;
-use tairix_geometry::{Point, Rect};
+use tairix_geometry::{Point, Rect, Region};
 use tairix_parallel::SERIAL;
 use tairix_raster::Surface;
 use tairix_ribbon::SKY;
@@ -40,6 +40,17 @@ fn changed(before: &Surface, after: &Surface) -> impl Iterator<Item = Point> {
     pairs.into_iter()
 }
 
+/// Whether two regions of the screen are the same pixels, however each is cut up.
+fn same_pixels(left: &Region, right: &Region) -> bool {
+    let pixels = |region: &Region| -> alloc::vec::Vec<bool> {
+        (SCREEN.top()..SCREEN.bottom())
+            .flat_map(|y| (SCREEN.left()..SCREEN.right()).map(move |x| Point::new(x, y)))
+            .map(|at| region.contains(at))
+            .collect()
+    };
+    pixels(left) == pixels(right)
+}
+
 #[test]
 fn the_ribbon_is_painted_as_it_is_raised_and_keeps_the_column_dark() {
     let scene = moving();
@@ -70,17 +81,16 @@ fn a_moving_ribbon_asks_for_its_frames_and_a_still_one_for_none() {
 
     let mut still = Scene::new(SCREEN, COLUMN, (0, RATE), true, &SERIAL).expect("a ribbon");
     assert_eq!(still.due_in(0), None);
-    assert!(
-        !still.advance(u64::MAX, RATE, &SERIAL),
-        "a still ribbon never moves"
-    );
+    still.advance(u64::MAX, RATE, &SERIAL);
+    assert!(still.damage().is_empty(), "a still ribbon never moves");
 }
 
 #[test]
 fn an_early_wake_moves_nothing() {
     let mut scene = moving();
     let before = scene.layer().clone();
-    assert!(!scene.advance(FRAME_NS - 1, RATE, &SERIAL));
+    scene.advance(FRAME_NS - 1, RATE, &SERIAL);
+    assert!(scene.damage().is_empty());
     assert_eq!(changed(&before, scene.layer()).count(), 0, "it repainted");
 }
 
@@ -93,12 +103,10 @@ fn a_frame_repaints_only_what_it_reports() {
     for _ in 0..12 {
         now += FRAME_NS;
         let before = scene.layer().clone();
-        assert!(
-            scene.advance(now, RATE, &SERIAL),
-            "a frame moved the ribbon"
-        );
+        scene.shown();
+        scene.advance(now, RATE, &SERIAL);
         let damage = scene.damage();
-        assert!(!damage.is_empty());
+        assert!(!damage.is_empty(), "a frame moved the ribbon");
         for pixel in changed(&before, scene.layer()) {
             assert!(
                 damage.rects().iter().any(|rect| rect.contains(pixel)),
@@ -110,6 +118,27 @@ fn a_frame_repaints_only_what_it_reports() {
             Some(FRAME_NS),
             "the next frame a frame on"
         );
+    }
+}
+
+/// Frames of the ribbon a busy display never took are owed with the next it does:
+/// what each of them moved adds up until it is shown.
+#[test]
+fn what_moved_adds_up_until_it_is_shown() {
+    let (mut unshown, mut shown) = (moving(), moving());
+    let mut moved = Region::new();
+    for frame in 1..=5 {
+        let now = frame * 20 * FRAME_NS;
+        unshown.advance(now, RATE, &SERIAL);
+        shown.advance(now, RATE, &SERIAL);
+        let last = shown.damage().clone();
+        shown.shown();
+        assert!(shown.damage().is_empty(), "nothing is owed twice");
+        moved.add_region(&last);
+        assert!(same_pixels(unshown.damage(), &moved), "frame {frame}");
+        if frame > 1 {
+            assert!(!same_pixels(&last, &moved), "frame {frame} moved it all");
+        }
     }
 }
 

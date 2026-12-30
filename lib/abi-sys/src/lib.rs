@@ -151,6 +151,7 @@ const NUM_TOUCH_INJECT: u64 = SyscallNumber::TOUCH_INJECT.as_u16() as u64;
 const NUM_TOUCH_READ: u64 = SyscallNumber::TOUCH_READ.as_u16() as u64;
 const NUM_SEAT_SWITCH: u64 = SyscallNumber::SEAT_SWITCH.as_u16() as u64;
 const NUM_SEAT_REVOKE: u64 = SyscallNumber::SEAT_REVOKE.as_u16() as u64;
+const NUM_SEAT_GIVE: u64 = SyscallNumber::SEAT_GIVE.as_u16() as u64;
 const NUM_MMIO_MAP: u64 = SyscallNumber::MMIO_MAP.as_u16() as u64;
 const NUM_MMIO_UNMAP: u64 = SyscallNumber::MMIO_UNMAP.as_u16() as u64;
 const NUM_PORT_READ: u64 = SyscallNumber::PORT_READ.as_u16() as u64;
@@ -1197,8 +1198,9 @@ pub extern "C" fn sys_key_inject(seat: u64, buf: *mut c_void, len: usize) -> u64
 /// lease handle — the present right is derived from it, so a stale
 /// pre-revoke handle can never be mistaken for the live grant
 /// (`plans/DISPLAY.md` D4). An unknown seat id is refused with
-/// `TAIRIX_E_NOT_FOUND`, a seat held by another task refuses the claim
-/// (`TAIRIX_E_SEAT_BUSY` — ownership is never displaced), and a repeat acquire
+/// `TAIRIX_E_NOT_FOUND`, a seat the caller is not given ([`sys_seat_give`])
+/// refuses the claim (`TAIRIX_E_PERMISSION_DENIED`), as does one held by
+/// another task (`TAIRIX_E_SEAT_BUSY` — ownership is never displaced), and a repeat acquire
 /// by the holder is refused (`TAIRIX_E_ALREADY_EXISTS`). Gated kernel-side on
 /// `TAIRIX_CAP_DISPLAY` (owning a seat is privileged).
 #[must_use]
@@ -1272,6 +1274,30 @@ pub extern "C" fn sys_seat_revoke(seat_id: u64) -> i32 {
     // SAFETY: see `sys_yield`. The call carries no pointers; the kernel
     // validates `CAP_SEAT_ADMIN` and the seat id before touching state.
     unsafe { ret_i32(raw_syscall(NUM_SEAT_REVOKE, [seat_id, 0, 0, 0, 0, 0])) }
+}
+
+/// `seat_give`: give a seat to the caller's live child `pid` alone, or for `0`
+/// to nobody (`SyscallNumber::SEAT_GIVE`, `plans/DISPLAY.md` D14). Returns a
+/// `TAIRIX_E_*` code (`0` on success).
+///
+/// Only the party a seat is given to may take it ([`sys_display_acquire`]); a
+/// lease already held stands until it ends. Gated kernel-side on
+/// `TAIRIX_CAP_SEAT_ADMIN`. An unknown seat, or a `pid` that is no live child of
+/// the caller's, is refused with `TAIRIX_E_NOT_FOUND`, and every call is
+/// audit-logged. A whole login session is given its seat with its spawn
+/// (`TAIRIX_SPAWN_FLAG_SEAT`).
+#[must_use]
+#[export_name = "tairix_sys_seat_give"]
+pub extern "C" fn sys_seat_give(seat_id: u64, pid: i64) -> i32 {
+    // SAFETY: see `sys_yield`. The call carries no pointers; the kernel
+    // validates `CAP_SEAT_ADMIN`, the seat id and the child before touching
+    // state.
+    unsafe {
+        ret_i32(raw_syscall(
+            NUM_SEAT_GIVE,
+            [seat_id, i64_arg(pid), 0, 0, 0, 0],
+        ))
+    }
 }
 
 /// `keyboard_read`: read one decoded keyboard event from seat `seat`'s
@@ -3305,13 +3331,13 @@ pub extern "C" fn sys_call_grant(endpoint: u64, recipient: u64) -> u64 {
     unsafe { raw_syscall(NUM_CALL_GRANT, [endpoint, recipient, 0, 0, 0, 0]) }
 }
 
-/// `call_peer_seat`: ask whether the in-flight caller of served call
-/// endpoint `endpoint` (ticket `ticket`, the value `tairix_sys_call_recv`
-/// wrote) holds seat `seat`'s live lease
-/// (`SyscallNumber::CALL_PEER_SEAT`). Returns the live lease generation
-/// (>= 1), or a `TAIRIX_E_*` code reinterpreted into the result
-/// (`TAIRIX_E_SEAT_NOT_OWNER`, `TAIRIX_E_SEAT_REVOKED`, `TAIRIX_E_NOT_FOUND`,
-/// `TAIRIX_E_PERMISSION_DENIED`).
+/// `call_peer_seat`: ask what seat `seat` is to the in-flight caller of
+/// served call endpoint `endpoint` (ticket `ticket`, the value
+/// `tairix_sys_call_recv` wrote) (`SyscallNumber::CALL_PEER_SEAT`). Returns
+/// the generation (>= 1) of the live lease it holds, `0` where it holds none
+/// and the seat is given to it, or a `TAIRIX_E_*` code reinterpreted into the
+/// result (`TAIRIX_E_SEAT_NOT_OWNER` for neither, `TAIRIX_E_SEAT_REVOKED`,
+/// `TAIRIX_E_NOT_FOUND`, `TAIRIX_E_PERMISSION_DENIED`).
 ///
 /// Valid only between `tairix_sys_call_recv` and `tairix_sys_call_reply` on an
 /// endpoint the caller owns and may receive from — the
@@ -4846,6 +4872,7 @@ mod tests {
         (NUM_KEYBOARD_READ, "keyboard_read", 3),
         (NUM_SEAT_SWITCH, "seat_switch", 2),
         (NUM_SEAT_REVOKE, "seat_revoke", 1),
+        (NUM_SEAT_GIVE, "seat_give", 2),
         (NUM_MMIO_MAP, "mmio_map", 4),
         (NUM_MMIO_UNMAP, "mmio_unmap", 1),
         (NUM_PORT_READ, "port_read", 3),
@@ -5506,7 +5533,7 @@ mod tests {
     }
 
     #[test]
-    fn seat_switch_and_revoke_marshal_their_arguments() {
+    fn seat_switch_revoke_and_give_marshal_their_arguments() {
         let (number, args) = capture(0, || {
             assert_eq!(sys_seat_switch(0, 1), 0);
         });
@@ -5518,6 +5545,12 @@ mod tests {
         });
         assert_eq!(number, NUM_SEAT_REVOKE);
         assert_eq!(args, NO_ARGS);
+
+        let (number, args) = capture(0, || {
+            assert_eq!(sys_seat_give(3, 41), 0);
+        });
+        assert_eq!(number, NUM_SEAT_GIVE);
+        assert_eq!(args, [3, 41, 0, 0, 0, 0]);
     }
 
     #[test]

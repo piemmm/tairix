@@ -50,13 +50,15 @@ exec time.
    identity it first saw (`plans/APPDATA.md`). This is why a release may be
    re-signed with a fresh build key without the app losing the settings,
    secrets, and blobs it stored.
-7. **Contents** — compares the bundle's actual content hash (from the
-   `BundleStore` seam) against the hash the signature covers, in constant
-   time. A mismatch is `AppError::ContentHashMismatch` (§16.5).
+7. **Contents** — hashes every file the signature covers, as the
+   `BundleStore` seam read them, and compares it against the hash the
+   signature covers, in constant time. A mismatch is
+   `AppError::ContentHashMismatch` (§16.5).
 8. **Authority** — decodes the requested capabilities and grants the
    **intersection** of that request with `user_grants`; ambient authority
    is forbidden (§4, §5.2), so the loader never widens a request.
-9. **Run image** — reads the `Run` binary and validates it through
+9. **Run image** — takes the `Run` binary out of the bytes just hashed,
+   never a second read of it, and validates it through
    `tairix_abi::rxe::LoadImage::parse` with the kernel's syscall hash as the
    expected CFI tag, enforcing the §19.2 hardening invariants (PIE, W^X,
    CFI tag); a malformed image or CFI-tag mismatch is `AppError::RunImage`.
@@ -85,9 +87,10 @@ dynamic-loader policy: a reference resolves only against the bundle's own
 The two operations that touch the outside world are injected, so the
 security-relevant code is testable without a kernel:
 
-- `BundleStore` — lists a bundle's top-level entries, reads its `AppInfo`
-  bytes, reads its `Run` image, and hashes its contents. Backed by the VFS
-  on a running system.
+- `BundleStore` — lists a bundle's top-level entries and reads its `AppInfo`
+  and every other file. It only reads: the loader does the hashing, so no store
+  is trusted to have hashed what it hands over. Backed by the VFS on a running
+  system.
 - `Verifier` — decides whether a manifest signer is trusted to sign a bundle
   here, and verifies its signature. The seam exists for the *trust root*,
   which genuinely differs per host: the kernel's store path pins the build's

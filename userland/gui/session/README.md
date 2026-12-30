@@ -167,9 +167,9 @@ capability, so it is the session's job (`AGENTS.md` §17.4 / §19.5). The
   in-memory table in tests). Each read names the bound of what it reads — a
   configuration document, a cursor, icon artwork — so no class is read to
   another's ceiling.
-- `DesktopSession::load_cursors` reads one asset per cursor kind named by the
-  active theme's `CursorSet`, from
-  `/System/Graphics/Cursors/<asset-id>.svg`, and returns a `CursorTheme` the
+- `load_cursor_theme` reads one asset per cursor kind named by the
+  themes' `CursorSet`, from
+  `/System/Graphics/Cursors/<set>/<asset-id>.svg`, and returns a `CursorTheme` the
   window manager registers through its `CursorRegistry`.
 - `DesktopSession::load_icons` reads one asset per icon kind, from
   `/System/Graphics/Icons/<asset-id>.svg`, and returns an `IconSet` the
@@ -254,9 +254,11 @@ first frame with no extra present and no timer; and a clock that jumped
 backwards settles rather than stalling. A fade turned around picks up the
 strength that is actually on screen, so a log-out chosen while the desktop
 is still revealing dims from where it had got to rather than flashing
-bright. The reveal begins at the session's first successful present, because
-the span is wall-clock and one begun over bring-up would spend itself on an
-empty screen.
+bright. The screen is held at black through what is left of bring-up once it is
+the session's and the reveal begins as
+the serve loop does, because the span is wall-clock and one begun over bring-up
+would spend itself on frames nobody drew. Little is left: a desktop started ahead
+of its call takes the seat last, its first frame ready.
 
 The run loop's existing park drives the reveal: each wake steps the fade, and
 the park is shortened to its next frame through `park_within` — the one fold
@@ -284,10 +286,13 @@ the seat and the frame ring are still up. Coming back, the arrival is begun
 after `reconfigure` and before `repaint_all`, so the repaint presents the
 first frame of the fade rather than the whole desktop at once.
 
-Reaching full strength is announced once per session as `DESKTOP_REVEALED`
+Reaching full strength is announced once an arrival as `DESKTOP_REVEALED`
 (message `DESKTOP_REVEALED_MESSAGE`), emitted after a present that reached
 the display — the witness that the desktop is *visible*, not merely
-presenting, since every frame before it is black to a degree. A
+presenting, since every frame before it is black to a degree. It carries how
+many steps of the reveal and of the backdrop's dissolve reached the display
+(`frames`), the longest any was waited for (`longest_us`), and how long the screen
+was the session's and black before the reveal began (`dark_us`). A
 reduced-motion theme is settled on its first frame, so its witness lands
 there; nothing is ever said twice. A fade heading for black never announces
 at all: it reaches black, not visibility. The desktop QEMU verticals gate their
@@ -733,11 +738,12 @@ the real seams end to end:
   live, revocable lease — the session asserts nothing itself.
 - `DisplayClient` over `ipc_call` to the reserved `DISPLAY_ENDPOINT`
   performs the bring-up handshake: query the mode (checked frame
-  arithmetic, fail closed on overflow or a zero-sized mode), `shm_create`
-  the double-buffered frame region, `shm_grant` it **to the serving task of
-  the display endpoint** (never a raw, recyclable PID), configure, then
-  present by frame index through `RemoteDisplay` — no frame bytes ever
-  cross the IPC.
+  arithmetic, fail closed on overflow or a zero-sized mode), take the frames
+  the display driver allocated for it and granted **to this process alone**
+  (`tairix_display::establish_display`), then present by buffer through
+  `RemoteDisplay` — no frame bytes ever cross the IPC. A session started ahead
+  of its call to the screen asks for the mode before it takes the seat, and has
+  its first frame ready by then.
 - The `DesktopShell` is driven from the three live seat readers (the
   seat-addressed `pointer_read` / `touch_read` / `keyboard_read` behind the
   `SeatEventReader` seam, touch frames through the seat's gesture recogniser,

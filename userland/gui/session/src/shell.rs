@@ -81,7 +81,7 @@ use crate::apps::{picker_cells, prefetch_bar_icons, resolve_library_icons};
 use crate::clipboard::TextClipboard;
 use crate::clock::{CivilAdoption, HeldZones, SessionClock};
 use crate::desktop::Desktop;
-use crate::fade::BackdropFade;
+use crate::fade::{BackdropFade, Ground};
 use crate::input::{SessionInputResponse, SessionInputRouter};
 use crate::keyboard::{KeyInputChannel, KeyboardInputSource};
 use crate::menu::{resolve_chain_icons, ChainAction, MenuChain, SurfaceKind};
@@ -747,8 +747,7 @@ impl DesktopShell {
     /// they show without waiting for the next interaction.
     ///
     /// Each set is a [`CursorTheme`] the session assembled from one store
-    /// directory's SVG assets
-    /// ([`DesktopSession::load_cursors`](crate::DesktopSession::load_cursors)),
+    /// directory's SVG assets ([`load_cursor_theme`](crate::load_cursor_theme)),
     /// already failed closed per kind to the built-in cursor, so none of
     /// them can blank the pointer. The built-in set is always registered
     /// beside them, and a set whose id collides with one already registered
@@ -1738,19 +1737,18 @@ impl DesktopShell {
     /// The new ground dissolves into place rather than replacing the old one
     /// between two frames — see [`BackdropFade`] — so this needs the clock and
     /// the `backdrop` the settings name, which is both the colour under a
-    /// picture's margins and the whole ground when there is no picture. The
-    /// desktop layer then owes a repaint per frame until
+    /// picture's margins and the whole ground when there is no picture.
+    /// [`advance_backdrop`](Self::advance_backdrop) then steps it until
     /// [`backdrop_settled`](Self::backdrop_settled).
     pub fn set_wallpaper(&mut self, wallpaper: Option<Surface>, backdrop: Backdrop, now_ns: u64) {
-        let leaving = self
-            .wallpaper
-            .take()
-            .and_then(|picture| flatten_ground(&picture, self.backdrop_colour(backdrop)));
-        self.wallpaper = wallpaper;
+        let left = Ground {
+            colour: self.backdrop_colour(backdrop),
+            picture: core::mem::replace(&mut self.wallpaper, wallpaper),
+        };
         // Neither ground has a picture in it, so there is nothing to dissolve
         // between: a desktop with no wallpaper, told again that it has none,
-        // arms no timer and repaints nothing.
-        if leaving.is_none() && self.wallpaper.is_none() {
+        // arms no timer.
+        if left.picture.is_none() && self.wallpaper.is_none() {
             return;
         }
         let span = self
@@ -1758,20 +1756,30 @@ impl DesktopShell {
             .active_theme()
             .motion()
             .duration(MotionInteraction::BackdropChange);
-        self.backdrop_fade.begin(now_ns, span, leaving);
+        self.backdrop_fade.begin(now_ns, span, left);
     }
 
-    /// Whether the backdrop has finished arriving, so the desktop layer owes
-    /// no further repaint of its own.
+    /// Let the backdrop arrive at once rather than dissolve in: nobody has seen the
+    /// ground it leaves. The next [`present_desktop`](Self::present_desktop) shows it.
+    pub fn settle_backdrop(&mut self) {
+        self.backdrop_fade.arrive();
+    }
+
+    /// Whether the backdrop has finished arriving, so the screen owes no further
+    /// step of it.
     #[must_use]
     pub const fn backdrop_settled(&self) -> bool {
         self.backdrop_fade.settled()
     }
 
-    /// Step the backdrop's crossfade to `now_ns`, answering whether the ground
-    /// changed and the desktop layer owes a repaint.
-    pub fn advance_backdrop(&mut self, now_ns: u64) -> bool {
-        self.backdrop_fade.advance(now_ns)
+    /// Step the backdrop's dissolve on `compositor`'s screen to `now_ns`, answering
+    /// whether it moved.
+    pub fn advance_backdrop(&mut self, compositor: &mut Compositor, now_ns: u64) -> bool {
+        let Some(strength) = self.backdrop_fade.advance(now_ns) else {
+            return false;
+        };
+        compositor.arrive_desktop(strength);
+        true
     }
 
     /// `park_ns` shortened to the backdrop crossfade's next frame on a display
@@ -1847,10 +1855,13 @@ impl DesktopShell {
     /// rectangle draw over that. Laying the colour down under the wallpaper is
     /// what makes a letterboxed or centred picture show the user's chosen
     /// backdrop in the margins it does not cover, rather than whatever the
-    /// previous frame happened to leave there. Mid-crossfade the ground is the
-    /// mix of the two grounds, laid down by the one ground routine every
-    /// rectangle paints through, so a rectangle repainted for a selection
-    /// during a fade still comes out the same as its neighbours.
+    /// previous frame happened to leave there.
+    ///
+    /// The first repaint after the ground changed paints the layer whole over the new
+    /// one and [dissolves](Compositor::dissolve_desktop) into it. While that runs a
+    /// rectangle is repainted on both layers, each over its own ground, so it goes on
+    /// dissolving with its neighbours. Where the machine has no memory for a second
+    /// layer the new ground replaces the old at once.
     pub fn present_desktop_area<S: DirectorySource>(
         &mut self,
         compositor: &mut Compositor,
@@ -1862,13 +1873,14 @@ impl DesktopShell {
         let layout = self.desktop_layout(compositor, desktop);
         let backdrop = self.backdrop_colour(desktop.settings().backdrop);
         let theme = self.session.active_theme();
-        let wallpaper = self.wallpaper.as_ref();
-        let ground = wallpaper.is_none().then_some(backdrop);
-        let fade = &self.backdrop_fade;
+        let arriving = (backdrop, self.wallpaper.as_ref());
         let cache = &mut self.artwork;
         let resolver: &mut dyn ArtworkResolver = &mut self.artwork_resolver;
-        compositor.repaint_desktop(area, |surface, rects| {
+        let mut lay = |surface: &mut Surface,
+                       rects: &[Rect],
+                       (colour, picture): (Color, Option<&Surface>)| {
             let mut artwork = IconArtworkSource::new(cache, resolver);
+            let ground = picture.is_none().then_some(colour);
             for rect in rects {
                 // The layer sits at the screen origin and every rectangle is
                 // clipped to it, so its corner is a surface coordinate; a
@@ -1878,12 +1890,29 @@ impl DesktopShell {
                     continue;
                 };
                 surface.with_clip(x, y, rect.width, rect.height, |surface| {
-                    surface.fill_rect(0, 0, screen.width, screen.height, backdrop);
-                    paint_ground(surface, wallpaper, fade);
+                    surface.fill_rect(0, 0, screen.width, screen.height, colour);
+                    if let Some(picture) = picture {
+                        surface.blit(0, 0, picture);
+                    }
                     desktop.render(surface, &layout, scale, theme, &mut artwork, *rect, ground);
                 });
             }
-        });
+        };
+        if self.backdrop_fade.take_unpainted() {
+            if compositor.dissolve_desktop(|surface, rects| lay(surface, rects, arriving)) {
+                compositor.arrive_desktop(self.backdrop_fade.strength());
+                return;
+            }
+            self.backdrop_fade.arrive();
+            let whole = Region::from(screen);
+            compositor.repaint_desktop(&whole, |surface, rects| lay(surface, rects, arriving));
+            return;
+        }
+        compositor.repaint_desktop(area, |surface, rects| lay(surface, rects, arriving));
+        if let Some(left) = self.backdrop_fade.left() {
+            let left = (left.colour, left.picture.as_ref());
+            compositor.repaint_left_desktop(area, |surface, rects| lay(surface, rects, left));
+        }
     }
 
     /// Whether every icon `desktop` shows is drawn as it will stay: none waits
@@ -3006,17 +3035,13 @@ impl DesktopShell {
     /// will not give one.
     #[must_use]
     pub fn backdrop_ground(&self, backdrop: Backdrop, width: u32, height: u32) -> Option<Surface> {
-        let colour = self.backdrop_colour(backdrop);
-        match self.wallpaper.as_ref() {
-            Some(picture) if picture.width() == width && picture.height() == height => {
-                flatten_ground(picture, colour)
-            }
-            _ => {
-                let mut ground = Surface::new(width, height)?;
-                ground.fill(colour);
-                Some(ground)
-            }
+        let mut ground = Surface::new(width, height)?;
+        ground.fill(self.backdrop_colour(backdrop));
+        let fitted = |picture: &&Surface| (picture.width(), picture.height()) == (width, height);
+        if let Some(picture) = self.wallpaper.as_ref().filter(fitted) {
+            ground.blit(0, 0, picture);
         }
+        Some(ground)
     }
 
     /// The icon bar clock.
@@ -3682,56 +3707,6 @@ impl DesktopShell {
         compositor.teardown_frost();
         compositor.teardown_content();
     }
-}
-
-/// Lay the desktop layer's ground over the backdrop colour already filled:
-/// the `wallpaper`, and — while one ground is dissolving into another — the
-/// ground being left, over it.
-///
-/// Both mid-fade cases come out as the straight mix of the two grounds. The
-/// arriving picture lands at the fade's strength when the ground being left is
-/// the plain colour the layer is already filled with; otherwise the arriving
-/// ground is painted whole and the ground being left goes back over it at the
-/// inverse strength. Either way an arrived fade costs one blit, exactly as it
-/// did before there was a fade at all.
-fn paint_ground(surface: &mut Surface, wallpaper: Option<&Surface>, fade: &BackdropFade) {
-    let Some(strength) = fade.arriving() else {
-        if let Some(paper) = wallpaper {
-            surface.blit(0, 0, paper);
-        }
-        return;
-    };
-    match fade.leaving() {
-        None => {
-            if let Some(paper) = wallpaper {
-                surface.blit_faded(0, 0, paper, strength);
-            }
-        }
-        Some(previous) => {
-            if let Some(paper) = wallpaper {
-                surface.blit(0, 0, paper);
-            }
-            surface.blit_faded(0, 0, previous, u8::MAX - strength);
-        }
-    }
-}
-
-/// The ground a `picture` makes over `colour`: the two flattened into one
-/// opaque surface, or `None` when the heap will not give one back.
-///
-/// A crossfade lays the ground it is leaving back over the ground it is
-/// arriving at, and that only mixes to the right colour if what it lays is
-/// opaque — a picture that letterboxes, or one with alpha of its own, would
-/// otherwise let the arriving ground through at full strength in exactly the
-/// places the outgoing one showed the backdrop colour.
-///
-/// Fails closed: a desktop that cannot afford the copy fades the arriving
-/// ground in over the colour instead of holding a wrong one.
-fn flatten_ground(picture: &Surface, colour: Color) -> Option<Surface> {
-    let mut ground = Surface::new(picture.width(), picture.height())?;
-    ground.fill(colour);
-    ground.blit(0, 0, picture);
-    Some(ground)
 }
 
 /// Fold `next` into `last` when the two are one continuing gesture over the

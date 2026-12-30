@@ -306,7 +306,7 @@ fn a_relist_keeps_the_selection_on_the_same_named_icon() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(desktop.entries()[1].name(), "c.txt");
@@ -335,7 +335,7 @@ fn a_relist_that_removes_the_selected_icon_selects_nothing() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     folder.borrow_mut().answer = Some(Ok(Listing::Ready(vec![file("a.txt")])));
@@ -399,7 +399,7 @@ fn a_reported_change_merges_in_place_and_repaints_only_the_icons_it_moved() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let damage = damage_of(|damage| {
@@ -457,7 +457,7 @@ fn a_reported_change_keeps_a_double_click_on_an_icon_it_did_not_move() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     desktop.apply_changes(
@@ -472,7 +472,7 @@ fn a_reported_change_keeps_a_double_click_on_an_icon_it_did_not_move() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -497,7 +497,7 @@ fn a_relist_moving_the_icons_ends_a_double_click_in_progress() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     folder.borrow_mut().answer = Some(Ok(Listing::Ready(vec![file("c.txt")])));
@@ -509,7 +509,7 @@ fn a_relist_moving_the_icons_ends_a_double_click_in_progress() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -696,7 +696,7 @@ fn a_reported_removal_takes_its_selection_and_an_unchanged_entry_costs_nothing()
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let damage = damage_of(|damage| {
@@ -735,7 +735,7 @@ fn the_ground_in_an_icons_cell_is_the_desktops() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(desktop.selected(), Some(0));
@@ -749,7 +749,7 @@ fn the_ground_in_an_icons_cell_is_the_desktops() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(desktop.selected(), None);
@@ -795,7 +795,7 @@ fn moving_over_an_icon_draws_the_same_pixels_and_owes_no_damage() {
     for focused in [false, true] {
         if focused {
             desktop.set_focused(true, &layout, &mut Region::new());
-            desktop.key(down(), true, &layout, &[], &mut Region::new());
+            desktop.key(down(), true, &layout, Some(&[]), &mut Region::new());
             assert!(desktop.selected().is_some(), "an icon is selected");
         }
         let still = paint(&desktop);
@@ -847,7 +847,7 @@ fn a_press_selects_an_icon_and_a_press_on_empty_desktop_clears_it() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     assert_eq!(damage.rects(), [cell(&layout, 1)]);
@@ -863,7 +863,7 @@ fn a_press_selects_an_icon_and_a_press_on_empty_desktop_clears_it() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     assert_eq!(damage.rects(), [cell(&layout, 0), cell(&layout, 1)]);
@@ -877,7 +877,7 @@ fn a_press_selects_an_icon_and_a_press_on_empty_desktop_clears_it() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     assert_eq!(damage.rects(), [cell(&layout, 0)]);
@@ -891,7 +891,7 @@ fn a_press_selects_an_icon_and_a_press_on_empty_desktop_clears_it() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     assert!(
@@ -925,7 +925,7 @@ fn focus_moves_the_ring_onto_the_selection_and_costs_nothing_without_one() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert!(desktop.is_focused(), "a press claims the keyboard");
@@ -968,23 +968,23 @@ fn the_arrows_move_the_selection_the_way_the_icons_run_under_both_arrangements()
         // With nothing selected the first arrow starts at the first icon.
         assert_eq!(
             damage_of(|damage| {
-                desktop.key(down(), true, &layout, &[], damage);
+                desktop.key(down(), true, &layout, Some(&[]), damage);
             })
             .rects(),
             [cell(&layout, 0)]
         );
         assert_eq!(desktop.selected(), Some(0));
 
-        desktop.key(down(), true, &layout, &[], &mut Region::new());
+        desktop.key(down(), true, &layout, Some(&[]), &mut Region::new());
         assert_eq!(desktop.selected(), Some(1));
-        desktop.key(up(), true, &layout, &[], &mut Region::new());
+        desktop.key(up(), true, &layout, Some(&[]), &mut Region::new());
         assert_eq!(desktop.selected(), Some(0));
 
         // One whole column further into the listing, and back out again. The
         // two cells lie in different columns, so their order in the damage is
         // the arrangement's, not the listing's.
         let stepped = damage_of(|damage| {
-            desktop.key(later, true, &layout, &[], damage);
+            desktop.key(later, true, &layout, Some(&[]), damage);
         });
         assert_eq!(desktop.selected(), Some(per_column), "{icons:?} onward");
         assert!(
@@ -992,7 +992,7 @@ fn the_arrows_move_the_selection_the_way_the_icons_run_under_both_arrangements()
             "{icons:?} repaints the icon left and the icon reached"
         );
         assert_eq!(stepped.rects().len(), 2, "{icons:?} and nothing else");
-        desktop.key(earlier, true, &layout, &[], &mut Region::new());
+        desktop.key(earlier, true, &layout, Some(&[]), &mut Region::new());
         assert_eq!(desktop.selected(), Some(0), "{icons:?} back");
     }
 }
@@ -1002,17 +1002,17 @@ fn the_selection_clamps_at_both_ends_of_the_listing() {
     let mut desktop = desktop_of(vec![file("a.txt"), file("b.txt")]);
     let layout = layout_of(&desktop);
     desktop.set_focused(true, &layout, &mut Region::new());
-    desktop.key(down(), true, &layout, &[], &mut Region::new());
+    desktop.key(down(), true, &layout, Some(&[]), &mut Region::new());
     assert!(damage_of(|damage| {
-        desktop.key(up(), true, &layout, &[], damage);
+        desktop.key(up(), true, &layout, Some(&[]), damage);
     })
     .is_empty());
     assert_eq!(desktop.selected(), Some(0));
 
-    desktop.key(down(), true, &layout, &[], &mut Region::new());
+    desktop.key(down(), true, &layout, Some(&[]), &mut Region::new());
     assert_eq!(desktop.selected(), Some(1));
     assert!(damage_of(|damage| {
-        desktop.key(down(), true, &layout, &[], damage);
+        desktop.key(down(), true, &layout, Some(&[]), damage);
     })
     .is_empty());
     assert_eq!(desktop.selected(), Some(1), "clamped at the last icon");
@@ -1024,7 +1024,7 @@ fn keys_do_nothing_while_the_desktop_does_not_hold_the_keyboard() {
     let layout = layout_of(&desktop);
     let mut damage = Region::new();
     assert_eq!(
-        desktop.key(down(), true, &layout, &[], &mut damage),
+        desktop.key(down(), true, &layout, Some(&[]), &mut damage),
         DesktopOutcome::ignored()
     );
     assert!(damage.is_empty(), "and paints nothing either");
@@ -1039,15 +1039,21 @@ fn a_key_release_and_an_unknown_key_change_nothing() {
     let mut damage = Region::new();
     desktop.set_focused(true, &layout, &mut damage);
     assert_eq!(
-        desktop.key(down(), false, &layout, &[], &mut damage),
+        desktop.key(down(), false, &layout, Some(&[]), &mut damage),
         DesktopOutcome::ignored()
     );
     assert_eq!(
-        desktop.key(Key::Char('x'), true, &layout, &[], &mut damage),
+        desktop.key(Key::Char('x'), true, &layout, Some(&[]), &mut damage),
         DesktopOutcome::ignored()
     );
     assert_eq!(
-        desktop.key(Key::Named(NamedKey::Tab), true, &layout, &[], &mut damage),
+        desktop.key(
+            Key::Named(NamedKey::Tab),
+            true,
+            &layout,
+            Some(&[]),
+            &mut damage
+        ),
         DesktopOutcome::ignored()
     );
     assert!(damage.is_empty(), "and none of them paints anything");
@@ -1064,12 +1070,12 @@ fn escape_clears_the_selection() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
         damage_of(|damage| {
-            desktop.key(escape(), true, &layout, &[], damage);
+            desktop.key(escape(), true, &layout, Some(&[]), damage);
         })
         .rects(),
         [cell(&layout, 0)]
@@ -1077,7 +1083,7 @@ fn escape_clears_the_selection() {
     assert_eq!(desktop.selected(), None);
     let mut damage = Region::new();
     assert_eq!(
-        desktop.key(escape(), true, &layout, &[], &mut damage),
+        desktop.key(escape(), true, &layout, Some(&[]), &mut damage),
         DesktopOutcome::ignored(),
         "nothing selected and no offer outstanding"
     );
@@ -1098,7 +1104,7 @@ fn double_clicking_a_folder_opens_the_file_manager_at_its_path() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let acted = desktop.press(
@@ -1108,7 +1114,7 @@ fn double_clicking_a_folder_opens_the_file_manager_at_its_path() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1131,7 +1137,7 @@ fn double_clicking_an_application_bundle_launches_its_run_binary() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1143,8 +1149,8 @@ fn double_clicking_an_application_bundle_launches_its_run_binary() {
                 Scale::ONE,
                 &theme(),
                 1,
-                &[],
-                &mut Region::new()
+                Some(&[]),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Activate(DesktopActivation::Launch {
@@ -1161,7 +1167,7 @@ fn double_clicking_an_application_bundle_launches_its_run_binary() {
     assert!(offered, "a bundle is an application, so its menu offers it");
     assert_eq!(
         desktop
-            .command(PinboardCommand::OpenAsFolder, &layout, &[])
+            .command(PinboardCommand::OpenAsFolder, &layout, Some(&[]))
             .action,
         Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
             path: "/Users/ada/Desktop/Chess.app".to_string(),
@@ -1182,7 +1188,7 @@ fn double_clicking_a_file_launches_its_associated_application_with_the_file() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1194,8 +1200,8 @@ fn double_clicking_a_file_launches_its_associated_application_with_the_file() {
                 Scale::ONE,
                 &theme(),
                 1,
-                &editor(),
-                &mut Region::new()
+                Some(&editor()),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Activate(DesktopActivation::Launch {
@@ -1228,7 +1234,7 @@ fn double_clicking_a_risc_os_application_runs_it_and_its_menu_opens_it_as_a_fold
                 Scale::ONE,
                 &theme(),
                 now_ns,
-                &[],
+                Some(&[]),
                 &mut Region::new(),
             )
             .action
@@ -1244,7 +1250,7 @@ fn double_clicking_a_risc_os_application_runs_it_and_its_menu_opens_it_as_a_fold
     );
     assert_eq!(
         desktop
-            .command(PinboardCommand::OpenAsFolder, &layout, &[])
+            .command(PinboardCommand::OpenAsFolder, &layout, Some(&[]))
             .action,
         Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
             path: String::from("/Users/ada/Desktop/!Zarch"),
@@ -1289,7 +1295,7 @@ fn double_clicking_a_disk_image_mounts_it_even_where_an_application_claims_it() 
                     Scale::ONE,
                     &theme(),
                     now_ns,
-                    &burner,
+                    Some(&burner),
                     &mut Region::new(),
                 )
                 .action
@@ -1321,7 +1327,7 @@ fn a_file_opened_with_an_editor_carries_the_editor_s_signed_claim_to_edit() {
         Scale::ONE,
         &theme(),
         0,
-        &writer,
+        Some(&writer),
         &mut Region::new(),
     );
     let Some(DesktopAction::Activate(DesktopActivation::Launch { document, .. })) = desktop
@@ -1332,7 +1338,7 @@ fn a_file_opened_with_an_editor_carries_the_editor_s_signed_claim_to_edit() {
             Scale::ONE,
             &theme(),
             1,
-            &writer,
+            Some(&writer),
             &mut Region::new(),
         )
         .action
@@ -1354,7 +1360,7 @@ fn a_file_no_application_opens_is_refused_with_its_reason_and_does_nothing_else(
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let acted = desktop.press(
@@ -1364,7 +1370,7 @@ fn a_file_no_application_opens_is_refused_with_its_reason_and_does_nothing_else(
         Scale::ONE,
         &theme(),
         1,
-        &editor(),
+        Some(&editor()),
         &mut Region::new(),
     );
     let Some(DesktopAction::Refuse(refusal)) = acted.action else {
@@ -1518,7 +1524,7 @@ fn double_clicking_a_shortcut_to_a_bundle_launches_the_resolved_target() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1530,8 +1536,8 @@ fn double_clicking_a_shortcut_to_a_bundle_launches_the_resolved_target() {
                 Scale::ONE,
                 &theme(),
                 1,
-                &[],
-                &mut Region::new()
+                Some(&[]),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Activate(DesktopActivation::Launch {
@@ -1557,7 +1563,7 @@ fn double_clicking_a_shortcut_to_a_folder_or_a_file_acts_through_the_link() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1569,8 +1575,8 @@ fn double_clicking_a_shortcut_to_a_folder_or_a_file_acts_through_the_link() {
                 Scale::ONE,
                 &theme(),
                 1,
-                &[],
-                &mut Region::new()
+                Some(&[]),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
@@ -1586,7 +1592,7 @@ fn double_clicking_a_shortcut_to_a_folder_or_a_file_acts_through_the_link() {
         Scale::ONE,
         &theme(),
         2,
-        &editor(),
+        Some(&editor()),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1598,8 +1604,8 @@ fn double_clicking_a_shortcut_to_a_folder_or_a_file_acts_through_the_link() {
                 Scale::ONE,
                 &theme(),
                 3,
-                &editor(),
-                &mut Region::new()
+                Some(&editor()),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Activate(DesktopActivation::Launch {
@@ -1630,7 +1636,7 @@ fn double_clicking_a_shortcut_whose_target_has_gone_is_refused_with_its_reason()
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let acted = desktop.press(
@@ -1640,7 +1646,7 @@ fn double_clicking_a_shortcut_whose_target_has_gone_is_refused_with_its_reason()
         Scale::ONE,
         &theme(),
         1,
-        &editor(),
+        Some(&editor()),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1673,7 +1679,7 @@ fn a_shortcut_that_names_nothing_at_all_is_refused_rather_than_opened() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
@@ -1685,8 +1691,8 @@ fn a_shortcut_that_names_nothing_at_all_is_refused_rather_than_opened() {
                 Scale::ONE,
                 &theme(),
                 1,
-                &[],
-                &mut Region::new()
+                Some(&[]),
+                &mut Region::new(),
             )
             .action,
         Some(DesktopAction::Refuse(GestureRefusal::new(
@@ -1713,7 +1719,7 @@ fn a_refused_entry_is_quoted_with_what_hides_in_its_name_shown() {
                 Scale::ONE,
                 &theme(),
                 clicks,
-                &editor(),
+                Some(&editor()),
                 &mut Region::new(),
             );
             if clicks == 1 {
@@ -1759,7 +1765,7 @@ fn enter_activates_the_selection_and_does_nothing_with_no_selection() {
     let mut damage = Region::new();
     desktop.set_focused(true, &layout, &mut damage);
     assert_eq!(
-        desktop.key(enter(), true, &layout, &[], &mut damage),
+        desktop.key(enter(), true, &layout, Some(&[]), &mut damage),
         DesktopOutcome::ignored()
     );
     assert!(
@@ -1773,12 +1779,12 @@ fn enter_activates_the_selection_and_does_nothing_with_no_selection() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(
         desktop
-            .key(enter(), true, &layout, &[], &mut Region::new())
+            .key(enter(), true, &layout, Some(&[]), &mut Region::new())
             .action,
         Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
             path: "/Users/ada/Desktop/Work".to_string(),
@@ -1798,7 +1804,7 @@ fn two_slow_clicks_are_two_clicks_not_an_activation() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let past = desktop.settings().double_click.saturating_total_nanos() + 1;
@@ -1809,7 +1815,7 @@ fn two_slow_clicks_are_two_clicks_not_an_activation() {
         Scale::ONE,
         &theme(),
         past,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(late.action, None);
@@ -1831,7 +1837,7 @@ fn the_icons_pair_clicks_under_the_chosen_interval() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let slow = desktop.press(
@@ -1841,7 +1847,7 @@ fn the_icons_pair_clicks_under_the_chosen_interval() {
         Scale::ONE,
         &theme(),
         tairix_abi::time::NANOS_PER_SEC_U64,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert!(
@@ -1866,7 +1872,7 @@ fn every_icon_the_column_shows_is_painted_even_with_no_artwork_at_all() {
         Scale::ONE,
         &theme,
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
 
@@ -2057,7 +2063,7 @@ fn a_selected_name_keeps_the_theme_ink_on_its_plate() {
         Scale::ONE,
         &theme,
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(desktop.selected(), Some(0));
@@ -2456,7 +2462,7 @@ fn each_arrangement_lays_the_column_out_at_its_own_corner_and_hit_tests_there() 
             Scale::ONE,
             &theme(),
             0,
-            &[],
+            Some(&[]),
             &mut Region::new(),
         );
         assert_eq!(desktop.selected(), Some(0), "{icons:?} hit-test");
@@ -2633,7 +2639,7 @@ fn a_new_sort_order_reorders_the_icons_shown_without_reading_the_folder() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
 
@@ -2651,7 +2657,7 @@ fn a_new_sort_order_reorders_the_icons_shown_without_reading_the_folder() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(acted.action, None, "c.txt was never pressed before");
@@ -2693,7 +2699,7 @@ fn a_secondary_press_on_the_backdrop_leaves_the_selection_untouched() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
 
@@ -2722,7 +2728,7 @@ fn the_menus_open_command_resolves_exactly_as_a_double_click_does() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let clicked = desktop.press(
@@ -2732,12 +2738,14 @@ fn the_menus_open_command_resolves_exactly_as_a_double_click_does() {
         Scale::ONE,
         &theme(),
         1,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
 
     assert_eq!(
-        desktop.command(PinboardCommand::Open, &layout, &[]).action,
+        desktop
+            .command(PinboardCommand::Open, &layout, Some(&[]))
+            .action,
         clicked.action,
         "one definition of what opening an icon means"
     );
@@ -2749,12 +2757,49 @@ fn the_menus_open_command_resolves_exactly_as_a_double_click_does() {
     );
 }
 
+/// Until the installed programs have been read nobody can say what opens a document:
+/// it is refused for that, not as one nothing here opens. A folder needs none of them.
+#[test]
+fn a_document_opened_before_the_programs_are_read_says_so() {
+    let opened = |entry: Entry| {
+        let mut desktop = desktop_of(vec![entry]);
+        let layout = layout_of(&desktop);
+        desktop.press(
+            centre_of(&layout, 0),
+            tairix_input::Modifiers::default(),
+            &layout,
+            Scale::ONE,
+            &theme(),
+            0,
+            None,
+            &mut Region::new(),
+        );
+        desktop.command(PinboardCommand::Open, &layout, None)
+    };
+    let Some(DesktopAction::Refuse(refusal)) = opened(file("notes.txt")).action else {
+        panic!("the document is refused");
+    };
+    assert_eq!(
+        refusal,
+        GestureRefusal::new(
+            "\u{201c}notes.txt\u{201d} was not opened",
+            crate::desktop::PROGRAMS_UNKNOWN
+        )
+    );
+    assert!(matches!(
+        opened(folder("Work")).action,
+        Some(DesktopAction::Activate(
+            DesktopActivation::OpenFolder { .. }
+        ))
+    ));
+}
+
 #[test]
 fn open_with_nothing_selected_asks_for_nothing() {
     let mut desktop = desktop_of(vec![folder("Work")]);
     let layout = layout_of(&desktop);
     assert_eq!(
-        desktop.command(PinboardCommand::Open, &layout, &[]),
+        desktop.command(PinboardCommand::Open, &layout, Some(&[])),
         DesktopOutcome::ignored()
     );
 }
@@ -2765,7 +2810,7 @@ fn a_new_folder_is_named_through_the_shared_naming_over_the_listing() {
     let layout = layout_of(&desktop);
     assert_eq!(
         desktop
-            .command(PinboardCommand::NewFolder, &layout, &[])
+            .command(PinboardCommand::NewFolder, &layout, Some(&[]))
             .action,
         Some(DesktopAction::CreateFolder {
             path: "/Users/ada/Desktop/New Folder 2".to_string(),
@@ -2779,7 +2824,7 @@ fn a_sort_or_arrangement_row_asks_the_embedder_to_adopt_the_edit() {
     let layout = layout_of(&desktop);
     assert_eq!(
         desktop
-            .command(PinboardCommand::SortBy(IconSort::Size), &layout, &[])
+            .command(PinboardCommand::SortBy(IconSort::Size), &layout, Some(&[]))
             .action,
         Some(DesktopAction::EditSettings(SettingsEdit::Sort(
             IconSort::Size
@@ -2795,7 +2840,7 @@ fn a_sort_or_arrangement_row_asks_the_embedder_to_adopt_the_edit() {
             .command(
                 PinboardCommand::ArrangeFrom(IconFlow::Trailing),
                 &layout,
-                &[]
+                Some(&[])
             )
             .action,
         Some(DesktopAction::EditSettings(SettingsEdit::Icons(
@@ -2803,7 +2848,7 @@ fn a_sort_or_arrangement_row_asks_the_embedder_to_adopt_the_edit() {
         )))
     );
     assert_eq!(
-        desktop.command(PinboardCommand::SortBy(IconSort::Name), &layout, &[]),
+        desktop.command(PinboardCommand::SortBy(IconSort::Name), &layout, Some(&[])),
         DesktopOutcome::ignored(),
         "the order already in force is no edit at all"
     );
@@ -2819,7 +2864,7 @@ fn refresh_relists_now_and_the_remaining_rows_name_their_own_action() {
     // A re-list reports no icon: the icons themselves moved, so the caller
     // repaints the whole layer instead of any icon of the listing it replaced.
     assert_eq!(
-        desktop.command(PinboardCommand::Refresh, &layout, &[]),
+        desktop.command(PinboardCommand::Refresh, &layout, Some(&[])),
         DesktopOutcome {
             rearranged: true,
             action: None,
@@ -2828,14 +2873,14 @@ fn refresh_relists_now_and_the_remaining_rows_name_their_own_action() {
     assert_eq!(listings(&folder), 2);
     assert_eq!(desktop.entries().len(), 2);
     assert_eq!(
-        desktop.command(PinboardCommand::Refresh, &layout, &[]),
+        desktop.command(PinboardCommand::Refresh, &layout, Some(&[])),
         DesktopOutcome::ignored(),
         "a refresh that finds nothing changed costs nothing"
     );
 
     assert_eq!(
         desktop
-            .command(PinboardCommand::OpenDesktopFolder, &layout, &[])
+            .command(PinboardCommand::OpenDesktopFolder, &layout, Some(&[]))
             .action,
         Some(DesktopAction::Activate(DesktopActivation::OpenFolder {
             path: "/Users/ada/Desktop".to_string(),
@@ -2843,7 +2888,7 @@ fn refresh_relists_now_and_the_remaining_rows_name_their_own_action() {
     );
     assert_eq!(
         desktop
-            .command(PinboardCommand::ChangeBackground, &layout, &[])
+            .command(PinboardCommand::ChangeBackground, &layout, Some(&[]))
             .action,
         Some(DesktopAction::ChangeBackground)
     );
@@ -3174,7 +3219,7 @@ fn press_at(
         Scale::ONE,
         &theme(),
         now_ns,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     )
 }
@@ -3408,7 +3453,7 @@ fn a_press_brings_back_icons_still_lent() {
             Scale::ONE,
             &theme(),
             0,
-            &[],
+            Some(&[]),
             damage,
         );
     });
@@ -3456,7 +3501,7 @@ fn a_selection_is_handed_over_with_the_pressed_icon_first() {
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     let to = Point::new(from.x + 300, from.y + 200);
@@ -3797,7 +3842,7 @@ fn tidying_lays_every_icon_out_in_its_order_and_keeps_the_lot_at_once() {
     carry(&mut desktop, &layout, 0, (300, 200));
     let _ = desktop.take_arrangement_edits();
     assert_eq!(
-        desktop.command(PinboardCommand::TidyUp(TidyOrder::Size), &layout, &[]),
+        desktop.command(PinboardCommand::TidyUp(TidyOrder::Size), &layout, Some(&[])),
         DesktopOutcome {
             rearranged: true,
             action: None,
@@ -4407,25 +4452,25 @@ fn an_arrow_moves_to_the_nearest_icon_that_way_wherever_the_icons_stand() {
     );
     let layout = layout_of(&desktop);
     desktop.set_focused(true, &layout, &mut Region::new());
-    desktop.key(right(), true, &layout, &[], &mut Region::new());
+    desktop.key(right(), true, &layout, Some(&[]), &mut Region::new());
     assert_eq!(
         desktop.selected(),
         Some(0),
         "the first arrow starts somewhere"
     );
-    desktop.key(right(), true, &layout, &[], &mut Region::new());
+    desktop.key(right(), true, &layout, Some(&[]), &mut Region::new());
     assert_eq!(
         desktop.selected(),
         Some(1),
         "b.txt is the icon to the right"
     );
-    desktop.key(down(), true, &layout, &[], &mut Region::new());
+    desktop.key(down(), true, &layout, Some(&[]), &mut Region::new());
     assert_eq!(desktop.selected(), Some(2), "c.txt is the one below");
-    desktop.key(left(), true, &layout, &[], &mut Region::new());
+    desktop.key(left(), true, &layout, Some(&[]), &mut Region::new());
     assert_eq!(desktop.selected(), Some(0), "a.txt is the one to the left");
     assert!(
         damage_of(|damage| {
-            desktop.key(up(), true, &layout, &[], damage);
+            desktop.key(up(), true, &layout, Some(&[]), damage);
         })
         .is_empty(),
         "with no icon that way nothing moves"
@@ -4497,7 +4542,7 @@ fn routed(
                     comp.scale(),
                     shell.session().active_theme(),
                     outcome.at_ns,
-                    &[],
+                    Some(&[]),
                     &mut Region::new(),
                 );
             }
@@ -4599,7 +4644,7 @@ fn a_tidy_of_more_icons_than_cells_stands_none_on_another() {
         .collect();
     let mut desktop = desktop_of(entries);
     let layout = layout_of(&desktop);
-    desktop.command(PinboardCommand::TidyUp(TidyOrder::Size), &layout, &[]);
+    desktop.command(PinboardCommand::TidyUp(TidyOrder::Size), &layout, Some(&[]));
     let shown: Vec<Rect> = (0..total)
         .filter_map(|index| desktop.bounds_for_test(&layout, index))
         .collect();
@@ -4656,7 +4701,7 @@ fn a_trailing_arrangement_keeps_its_places_against_the_trailing_edge() {
         arranged_by(IconFlow::Trailing, IconSort::Name),
     );
     let layout = layout_of(&desktop);
-    desktop.command(PinboardCommand::TidyUp(TidyOrder::Name), &layout, &[]);
+    desktop.command(PinboardCommand::TidyUp(TidyOrder::Name), &layout, Some(&[]));
     let wide = desktop.layout(Rect::new(0, 0, 1200, 600), Scale::ONE, &theme());
     assert_eq!(
         [bounds(&desktop, &wide, 0), bounds(&desktop, &wide, 1)],
@@ -4752,7 +4797,7 @@ fn an_arrow_starts_from_the_first_icon_shown_when_the_selection_is_not() {
     );
     assert_eq!(one.visible_range(0).len(), 1, "a field of one cell");
     assert_eq!(desktop.bounds_for_test(&one, 1), None, "b.txt is not shown");
-    desktop.key(down(), true, &one, &[], &mut Region::new());
+    desktop.key(down(), true, &one, Some(&[]), &mut Region::new());
     assert_eq!(desktop.selected(), Some(0), "the first icon shown");
 }
 
@@ -4778,7 +4823,7 @@ fn the_arrows_reach_every_icon_of_a_stack_in_the_order_they_are_drawn() {
     );
     let mut met = Vec::new();
     for key in [left(), left(), left(), right(), right(), right()] {
-        desktop.key(key, true, &layout, &[], &mut Region::new());
+        desktop.key(key, true, &layout, Some(&[]), &mut Region::new());
         met.push(desktop.selected());
     }
     assert_eq!(met, [Some(1), Some(0), Some(0), Some(1), Some(2), Some(2)]);
@@ -4972,7 +5017,7 @@ fn opened<S: DirectorySource>(
                 Scale::ONE,
                 &theme(),
                 now_ns,
-                &[],
+                Some(&[]),
                 &mut Region::new(),
             )
             .action
@@ -5159,12 +5204,14 @@ fn a_drive_offers_its_eject_and_refuses_the_trash_with_the_reason() {
             )),
         };
         assert_eq!(
-            desktop.command(PinboardCommand::Eject, &layout, &[]).action,
+            desktop
+                .command(PinboardCommand::Eject, &layout, Some(&[]))
+                .action,
             Some(ejected)
         );
         assert_eq!(
             desktop
-                .command(PinboardCommand::MoveToTrash, &layout, &[])
+                .command(PinboardCommand::MoveToTrash, &layout, Some(&[]))
                 .action,
             Some(DesktopAction::Refuse(GestureRefusal::new(
                 tairix_util::utf8::refusal_headline(name, "moved to the Trash"),
@@ -5429,7 +5476,7 @@ fn band_to(
         Scale::ONE,
         &theme(),
         0,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     damage_of(|damage| {
@@ -5541,7 +5588,7 @@ fn escape_takes_back_what_the_band_selected() {
         Key::Named(NamedKey::Escape),
         true,
         &layout,
-        &[],
+        Some(&[]),
         &mut Region::new(),
     );
     assert_eq!(chosen(&desktop), [3]);
@@ -5589,7 +5636,7 @@ fn control_toggles_and_shift_adds_an_icon() {
             Scale::ONE,
             &theme(),
             0,
-            &[],
+            Some(&[]),
             &mut Region::new(),
         );
         desktop.follow_press(
@@ -5693,7 +5740,9 @@ fn a_menu_over_several_icons_says_why_it_opens_none() {
         offered(&menu, "Open"),
         Some((false, Some(String::from(REASON_SEVERAL))))
     );
-    let opened = desktop.command(PinboardCommand::Open, &layout, &[]).action;
+    let opened = desktop
+        .command(PinboardCommand::Open, &layout, Some(&[]))
+        .action;
     assert!(
         matches!(&opened, Some(DesktopAction::Refuse(refusal)) if refusal.detail() == REASON_SEVERAL),
         "{opened:?}"

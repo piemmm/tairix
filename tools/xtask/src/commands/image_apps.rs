@@ -664,6 +664,35 @@ pub fn framestats_store_files(
     )
 }
 
+/// The composed store files the switch-user vertical's disk plants: the shared
+/// [`app_store_files`] set plus the test-only `seatgrab` fixture bundle
+/// (`plans/DISPLAY.md` D14), which is listed in the program library so the
+/// vertical's script can launch it with a click, memoised per arch.
+///
+/// # Errors
+///
+/// As [`fixture_store_files`].
+pub fn seatgrab_store_files(
+    ctx: &Context,
+    arch: PieArch,
+    profile: ImageProfile,
+) -> Result<&'static [AppStoreFile], String> {
+    static FILES: [OnceLock<Result<Vec<AppStoreFile>, String>>; MEMO_SLOTS] =
+        [const { OnceLock::new() }; MEMO_SLOTS];
+    fixture_store_files(
+        ctx,
+        arch,
+        profile,
+        SEATGRAB_FIXTURE_CRATE,
+        tairix_test_seatgrab::COMMAND,
+        &FILES,
+    )
+}
+
+/// Workspace-relative crate directory of the `seatgrab` fixture bundle, named once
+/// for the disk composer and the vertical's script.
+pub const SEATGRAB_FIXTURE_CRATE: &str = "tests/integration/seatgrab_program";
+
 /// Workspace-relative crate directory of the `framestats` fixture bundle.
 ///
 /// Named once: the disk composer plants the bundle from here and the

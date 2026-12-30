@@ -46,7 +46,8 @@
 //! screen into that gap would flash minutes-old output between two frames of
 //! black, and leaving the outgoing session's pixels there would show one
 //! principal's screen to the next, so the surface is cleared and left that
-//! way — until a *program* writes to this console, which takes it back whole.
+//! way — until a *program* writes to this console, which takes it back whole
+//! once no presenter is [on its way](TextConsole::await_presenter) to it.
 //! A kernel diagnostic does not: a routine record whose home is the log has
 //! no claim on a screen the seat has promised to an incoming presenter,
 //! whereas a text login or a stated failure is a session a user is looking
@@ -1179,15 +1180,17 @@ pub enum Surface {
     Hidden,
     /// Nobody owns the surface: it has been cleared for a hand-over between
     /// graphical presenters and stays cleared until the next one takes it,
-    /// or until a program writes to this console and takes it back.
+    /// or until a program writes to this console and takes it back — which
+    /// it does only once no presenter is
+    /// [on its way](TextConsole::await_presenter).
     Blank,
 }
 
 impl Surface {
     /// Whether output written to a console in this disposition can reach the
     /// scan-out — directly when [`Shown`](Self::Shown), by taking the
-    /// surface back when [`Blank`](Self::Blank) and the output is a
-    /// program's.
+    /// surface back when [`Blank`](Self::Blank), the output is a program's
+    /// and nobody else is about to.
     #[must_use]
     pub const fn paints(self) -> bool {
         !matches!(self, Self::Hidden)
@@ -1209,6 +1212,11 @@ pub struct TextConsole<G> {
     /// Which presenter owns the scan-out surface this console shares with a
     /// graphical session, and so whether this console paints.
     surface: Surface,
+    /// Whether the presenter a blank surface was cleared for is on its way.
+    awaited: bool,
+    /// Whether a program has written to a blank surface that was left to that
+    /// presenter.
+    unseen: bool,
 }
 
 /// Fill every pixel of the surface with the default background.
@@ -1233,9 +1241,9 @@ enum WriteKind {
     /// hand-over.
     Diagnostic,
     /// A program's own output on this console: `LF` becomes `CR LF`, and it
-    /// does take a cleared surface back. A text login, a shell, or a stated
-    /// failure is something a user is looking at, and it has to be visible
-    /// the moment it exists.
+    /// does take a cleared surface back, at once or when the presenter it was
+    /// cleared for turns out not to be coming. A text login, a shell, or a
+    /// stated failure is something a user has to see.
     ProgramOutput,
 }
 
@@ -1249,6 +1257,8 @@ impl<G: Grid> TextConsole<G> {
             parser: Parser::new(),
             screen: Screen::new(geometry, main, alt),
             surface: Surface::Shown,
+            awaited: false,
+            unseen: false,
         }
     }
 
@@ -1266,6 +1276,8 @@ impl<G: Grid> TextConsole<G> {
             parser: self.parser,
             screen: self.screen.resized(geometry, main, alt),
             surface: self.surface,
+            awaited: self.awaited,
+            unseen: self.unseen,
         }
     }
 
@@ -1288,6 +1300,7 @@ impl<G: Grid> TextConsole<G> {
     /// is lost: [`Self::show`] paints it. Idempotent.
     pub const fn hide(&mut self) {
         self.surface = Surface::Hidden;
+        self.unseen = false;
     }
 
     /// Clear the scan-out surface and leave it that way, because the seat's
@@ -1306,6 +1319,23 @@ impl<G: Grid> TextConsole<G> {
         Some((0, self.screen.geometry().height_px))
     }
 
+    /// Say whether the presenter a [`blank`](Self::blank) surface is cleared for
+    /// is on its way.
+    ///
+    /// While it is, the surface waits for it: a program's output advances the
+    /// retained grid and takes nothing back, so no line written between two
+    /// presenters flashes the text screen up. Told that nobody is coming after
+    /// all, the console shows what was written meanwhile, if anything was.
+    /// Said before the surface is cleared as well as after, and of no
+    /// consequence to a surface that is shown or hidden.
+    pub fn await_presenter(&mut self, pixels: &mut [u32], coming: bool) -> Option<DirtyBand> {
+        self.awaited = coming;
+        if coming || !self.unseen {
+            return None;
+        }
+        self.show(pixels)
+    }
+
     /// Take the scan-out surface back and repaint the whole screen from the
     /// retained grid, returning the dirty band (the full surface height).
     ///
@@ -1315,6 +1345,7 @@ impl<G: Grid> TextConsole<G> {
     /// the panic path reclaim the screen without knowing who had it.
     pub fn show(&mut self, pixels: &mut [u32]) -> Option<DirtyBand> {
         self.surface = Surface::Shown;
+        self.unseen = false;
         Some(self.repaint_surface(pixels))
     }
 
@@ -1344,6 +1375,7 @@ impl<G: Grid> TextConsole<G> {
     /// blanked rather than taking it back to show nothing.
     pub fn clear(&mut self, pixels: &mut [u32]) -> Option<DirtyBand> {
         self.screen.clear();
+        self.unseen = false;
         if self.surface != Surface::Shown {
             return None;
         }
@@ -1367,6 +1399,7 @@ impl<G: Grid> TextConsole<G> {
     pub fn purge(&mut self, pixels: &mut [u32]) -> Option<DirtyBand> {
         self.screen.purge();
         self.parser = Parser::new();
+        self.unseen = false;
         if self.surface != Surface::Shown {
             return None;
         }
@@ -1438,6 +1471,10 @@ impl<G: Grid> TextConsole<G> {
             // already logged: neither may replay the retained screen over a
             // hand-over's black.
             Surface::Blank if bytes.is_empty() || matches!(kind, WriteKind::Diagnostic) => None,
+            Surface::Blank if self.awaited => {
+                self.unseen = true;
+                None
+            }
             Surface::Blank => self.show(pixels),
             Surface::Shown => {
                 let band = dirty.map(|rect| self.screen.flush(pixels, rect));

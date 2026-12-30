@@ -1,15 +1,15 @@
 //! The seat-manager service ABI (`plans/DISPLAY.md` D3): the reserved
 //! `seatmgr` rendezvous and the typed seat-administration request it serves.
 //!
-//! The seat manager (`userland/system/seatmgr`) is the sole holder of
-//! `CAP_SEAT_ADMIN` — the seat-multiplexing authority. It binds the
+//! The seat manager (`userland/system/seatmgr`) binds the
 //! reserved [`SEATMGR_ENDPOINT`] (squat-protected by
 //! [`crate::ipc::is_reserved_endpoint`]) and serves the two administrative
 //! operations over the kernel's `seat_switch` / `seat_revoke` syscalls,
 //! gating every request on the *requester's* kernel-attested
 //! `CAP_SEAT_ADMIN` — the same broker discipline `sysinfod` applies to its
-//! privileged queries, so administrative seat policy flows through one
-//! audited service rather than ad-hoc syscall callers.
+//! privileged queries, so the seat administration a program asks for flows
+//! through one audited service. Whom a seat is given to is the login service's
+//! own to say (`seat_give`), and no request here can.
 //!
 //! Requests are the fixed-width [`SeatAdminRequest`]; the reply is the
 //! shared [`SEATMGR_REPLY_LEN`]-byte status frame
@@ -76,9 +76,10 @@ pub struct SeatLease {
 ///
 /// Neither disposition is a licence: an owner that claims a handover and
 /// never returns has not blanked the machine, because the text console takes
-/// the screen back the moment a program writes to it — a text login, or a
-/// stated failure. Only the kernel's own routine diagnostics stay off a
-/// screen promised to an incoming presenter, and they are in the log.
+/// the screen back once a program has written to it — a text login, or a
+/// stated failure — and no process is on its way to take the seat it was
+/// given. The kernel's own routine diagnostics never do, and they are in the
+/// log.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ReleaseSurface {
     /// The seat is going back to its text console, which takes the screen

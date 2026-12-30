@@ -33,6 +33,7 @@ seams in place (`AGENTS.md` §2.13), never bolting a second model beside them.
 | **D11** | A user-settable desktop resolution, resampled onto the unchanged output | done |
 | **D12** | The display follows its output: no output, an output arriving and leaving, a new mode announced, and every client converging onto it | done |
 | **D13** | The seat reads its keyboards: key edges from every driver, one keyboard state per seat, a release that types what its press did, channels that never lose a release, and a window that chooses how it reads the keyboard: its text, its text and the keys held, or raw | done |
+| **D14** | A seat is given to one party at a time and nobody else may take it: `seat_give`, a spawn's seat gift, and the login service giving the screen to each session | done |
 
 ## 0. Scope and decisions (binding for this plan)
 
@@ -57,7 +58,8 @@ seams in place (`AGENTS.md` §2.13), never bolting a second model beside them.
   stays gated by the existing `CAP_DISPLAY` (owning the surface is exactly
   what it already means). Only the **seat-multiplexing authority** — the
   `chvt`/`logind`-equivalent power to switch which session is foreground
-  across *all* seats and to *forcibly revoke* a wedged owner — is a genuinely
+  across *all* seats, to say who may take one next, and to *forcibly revoke* a
+  wedged owner — is a genuinely
   new security boundary over a *group* of resources (every seat, every
   session's focus), so it becomes `CAP_SEAT_ADMIN`, introduced **in the same
   stage as the seat-manager service that holds it and the switch/revoke
@@ -89,6 +91,7 @@ seams in place (`AGENTS.md` §2.13), never bolting a second model beside them.
 | Concern | Linux | TAIRiX today | This plan |
 | --- | --- | --- | --- |
 | Exclusive display owner | DRM master per-`fd`, revocable | kernel-tracked owner task id (D2) | + revocable lease enforcement end-to-end |
+| Who may take a free display | the first opener of the node becomes master; `logind` hands devices to the active session | any holder of `CAP_DISPLAY` | only the party the seat is given to (D14) |
 | Steal-focus protection | master check in ioctl | owner-checked acquire/release/read (D2) | + owner-checked present |
 | Present ↔ ownership coupling | scanout gated by master | `CAP_MMIO_MAP` decoupled from `CAP_DISPLAY` | present right derived from the live seat lease |
 | Seat multiplexing (VT switch) | `chvt`/`VT_ACTIVATE`, `logind` seats | single text-vs-desktop boolean | `CAP_SEAT_ADMIN` foreground switch across sessions |
@@ -182,10 +185,11 @@ seat manager both build on it, never re-deriving the state machine.
   no longer over-promises; it states the owner-checked, revocable lease).
 
 - **`CAP_SEAT_ADMIN` (new) — introduced with its enforcement point (D3).**
-  Guards the *group* authority to switch the foreground session across seats
-  and to forcibly revoke a lease — a real security boundary over every seat,
-  not a single object (§5.2 rule 1). Its sole holder is the seat-manager
-  service, added in the same stage (§5.2 rule 2). No existing capability
+  Guards the *group* authority to switch the foreground session across seats,
+  to say who may take a seat next, and to forcibly revoke a lease — a real
+  security boundary over every seat, not a single object (§5.2 rule 1). Its
+  holders are the seat-manager service, added in the same stage (§5.2 rule 2),
+  and the login service (D14). No existing capability
   expresses "administer all seats" at this granularity (§5.2 rule 3):
   `CAP_DISPLAY` owns *one* surface, `CAP_INPUT_*` route input, none can
   revoke another principal's lease.
@@ -196,11 +200,14 @@ seat manager both build on it, never re-deriving the state machine.
     fail-closed foreground handoff, logged.
   - `seat_revoke(seat_id)` — gated `CAP_SEAT_ADMIN`; revoke the current
     lease, logged; the old owner's next present/read denies.
+  - `seat_give(seat_id, pid)` — gated `CAP_SEAT_ADMIN`; the one live child that
+    may take the seat, or nobody, logged (D14).
   - `seat_query` folded into the System Information API (`AGENTS.md` §16.6)
     behind a privileged query (`CAP_SYSINFO_HW`-class): enumerate seats,
     owners, foreground console — never a `/proc`-style file (§16.1).
   - `display_acquire`/`display_release` keep their numbers (23/24), gain
-    owner semantics, and return typed errors (`NotOwner`, `SeatBusy`,
+    owner semantics, and return typed errors (`PermissionDenied` for a seat the
+    caller is not given, `NotOwner`, `SeatBusy`,
     `SeatRevoked`) instead of always `Ok`.
 
   The syscall table stays generated from `lib/abi/src/syscalls.rs`
@@ -215,8 +222,8 @@ seat manager both build on it, never re-deriving the state machine.
   the caller's own seat, names no other principal's data, and authorises
   nothing; gating it would only force every application back to guessing at
   facts the user can see by looking at their monitor, which is precisely the
-  defect it exists to remove. The display service's own `Query` stays
-  lease-gated: that one is a step toward *driving* the output, not describing
+  defect it exists to remove. The display service's own `Query` stays gated by
+  the seat (D14): that one is a step toward *driving* the output, not describing
   it.
 
 ## 5. Work breakdown (stages)
@@ -333,7 +340,7 @@ under a running session.
   moved the output — before it serves another request, so a refusal that
   follows a move always has its edge pending. Only the process bound to
   `DISPLAY_ENDPOINT` may publish it. Reading it is ungated: it says only that
-  something moved, and what moved stays behind the lease-gated `Query`.
+  something moved, and what moved stays behind `Query`, which the seat gates.
 - **The protocol.** `Query` answers the output: a mode, or none. A
   `Configure` whose geometry is not the output's mode — none included — is
   refused `Stale`, and so is a `Present` of frames whose mode is not the
@@ -408,6 +415,56 @@ under a running session.
   it every key edge and repeats it nothing (`Raw`). The secure attention key,
   the capture chords and a lone tap of Meta stay the desktop's either way.
 
+### Stage D14 — a seat is given to one party at a time
+
+`CAP_DISPLAY` says a program may draw on a screen, and every account's desktop
+holds it, so it cannot say whose turn a free screen is. Without a rule of its own,
+a program of a session left in the background could take the screen in the moment
+between a login screen's end and the next desktop, or a desktop's end and the next
+login screen, and put a login screen of its own before the next person at the
+machine.
+
+- **The rule** is `lib/seat`'s: `SeatState::give` names the one `Grantee` that may
+  acquire, and `acquire` refuses every other `Claimant` with `NotGiven`
+  (`PermissionDenied`). A grantee is a process alone or a whole login session, by
+  kernel-minted instance, so a reused process number inherits nothing. Every seat
+  starts given to nobody, a hotplugged one included.
+- **Two ways to give one**, both `CAP_SEAT_ADMIN`'s and both recorded as
+  `SEAT_GIVEN`. `seat_give` (`abi-v1` 193) gives it to one live child alone, or to
+  nobody. `SPAWN_FLAG_SEAT` gives it to the login session a spawn founds, as the
+  child is admitted and before it can run: a session's programs exist from its
+  first instant, so a gift made after the spawn could come too late for one. A
+  desktop's own login session holds every application run on it, so a desktop is
+  always given its seat alone.
+- **A gift moves no lease.** Whoever is leaving finishes; one that will not leave is
+  the administrator's to revoke.
+- **A gift tells its party what screen it is for.** `SeatState::standing` answers a
+  claimant's lease, or that it holds none and the seat is its to take, and
+  `call_peer_seat` answers the display service the same: a generation, or `0`. `Query`
+  is answered on either and every other request on a lease alone. Whoever is given the
+  seat could take it and ask, so it is told nothing it could not learn, and it can have
+  its first frame laid out before the last holder has gone.
+- **A gift ends with its party.** The kernel takes it back as the process's record
+  goes (`SeatRegistry::process_ended`), a program the loader refused included, and
+  makes one only under the table that record is in, so a program on its way out is
+  never left the seat.
+- **A gift keeps the dark.** A screen cleared for a hand-over (D8) waits for the one
+  process it is given to, and once that has ended for whoever gave it, who is to say
+  who is next (`SeatState::is_awaited`, `ConsoleWrite::await_presenter`): the console
+  keeps what programs write meanwhile instead of taking the screen back. A gift to
+  nobody or to a login session is awaited by none and shows what was written, as does
+  the giver's own end. A screen that is not cleared is never darkened by a gift.
+- **The login service gives the boot seat** (`tairix_login::seat`): to each login
+  screen and desktop as it starts it, to a text login with its spawn, to a session it
+  brings back, and to nobody as a desktop steps aside, a program started for the
+  screen is let go uncalled, a session cannot be woken, or it is about to write on the
+  text console (`leave_to_text`). It calls nobody to a screen the last
+  holder has not left, which it follows through the `DisplayLease` notice, and
+  revokes a session's seat `SESSION_LEAVE_GRACE` after telling it that it may leave
+  (`plans/NEW-DESKTOP-LOGIN.md` G4.2, G5.1).
+
+A seat hotplug brought has no login service of its own, so nobody may take it.
+
 ### Stage D1 — `lib/seat`: the arch-neutral seat model
 
 The dependency-free `no_std` crate `lib/seat` (`tairix-seat`,
@@ -458,7 +515,7 @@ seat returns input to the text foreground.
 ### Stage D3 — `CAP_SEAT_ADMIN`, `seat_switch` / `seat_revoke`, and `seatmgr`
 
 The single new capability `CAP_SEAT_ADMIN` (id 33) landed with
-its two enforcement points and its sole holder in one change (§5.2 rule 2):
+its two enforcement points and its holder in one change (§5.2 rule 2):
 
 - `seat_switch` (`abi-v1` 70) retargets an unowned seat's foreground text
   console; the seat id and console index are
@@ -472,7 +529,7 @@ its two enforcement points and its sole holder in one change (§5.2 rule 2):
   `lib/abi-sys`; C headers regenerated.
 - `userland/system/seatmgr` (installed at
   `/System/Services/seatmgr.app/Run`, launched by PID 1, headless-safe) is
-  the sole manifest holder. It binds the reserved `SEATMGR_ENDPOINT`
+  the manifest holder. It binds the reserved `SEATMGR_ENDPOINT`
   (`tairix_abi::seat`, squat-protected) and serves the fixed-width
   `SeatAdminRequest` (`Switch`/`Revoke`), requiring each requester's
   attested origin to itself carry `CAP_SEAT_ADMIN` before forwarding — the
@@ -730,7 +787,7 @@ Sub-stages, each shipped complete (code + tests + docs, §7 gate green):
   over injected seams so the protocol semantics have one definition
   (§2.2): the server engine (`DisplayServer`: decode → lease check via
   the `PeerFacts` seam over `call_peer_seat` on every request that acts for
-  a seat, `Query` included — only the seat owner learns the mode → exact-mode
+  a seat, `Query` also from whoever the seat is given to → exact-mode
   validation → the driver-allocated frames granted to the configuring
   caller → `Display::present` by buffer id;
   the configure state is bound to the granting lease's *generation*, so a
@@ -915,7 +972,8 @@ being descriptors rather than devices (§20) already promises.
   two graphical presenters. `show(pixels)` is **idempotent**, so it serves the
   lease-end transition and the panic break-through alike. While hidden, a
   write updates the grid and performs **zero** pixel accesses; while blank, a
-  write is what takes the surface back — whole, from the retained grid — so a
+  write is what takes the surface back — whole, from the retained grid, once no
+  presenter is on its way (D14) — so a
   hand-over can never silence the console, only quieten it. The model/pixel
   split this needs is a correctness
   fix in its own right: `Screen::apply` loses its `pixels` argument (its only
@@ -923,14 +981,25 @@ being descriptors rather than devices (§20) already promises.
   blanks the margins outside the cell grid becomes `Screen::fill_surface`,
   called by `clear` and `show` — the two moments a margin can be stale (a free
   function, since it touches only pixels).
-- **`kernel/core/src/console.rs`** — `ConsoleWrite` gains two defaulted
-  methods: `set_surface(surface)` for the lease handover and
-  `reclaim_surface()` for the panic path. They differ *only* in what they do
+- **`kernel/core/src/console.rs`** — `ConsoleWrite` has three defaulted
+  methods: `set_surface(surface)` for the lease handover, `await_presenter(coming)`
+  for whom a cleared screen waits (D14), and `reclaim_surface()` for the panic path.
+  The first and the last differ in what they do
   when the surface is contended — the handover **waits**, because a skipped
   hide would leave the console painting over the session's frame; the panic
-  **gives up**, because the panicking CPU may itself be inside the renderer.
-  A byte-stream console shares no surface with anything, so both defaults do
-  nothing and serial output is never suppressed.
+  **gives up**, because the panicking CPU may itself be inside the renderer — and
+  what the panic takes is taken for good, since a CPU still running may be halfway
+  through a handover. A byte-stream console shares no surface with anything, so the
+  defaults do nothing and serial output is never suppressed.
+- **Text taking a cleared screen back ends the handover.** The framebuffer console
+  says so as it happens (`FramebufferConsole::on_taken_back`), the seat's lease moves
+  to its text phase (`SeatRegistry::text_took_screen`), and everyone who follows it
+  acts: `DisplayServer` has a display that was told to show nothing show the console
+  again, the audio room opens, and a login on the text console is at the machine. A
+  display that is told once per lease would stay black over a text login for good; the
+  `text-return-qemu-aarch64` vertical logs out of a desktop started from a shell on a
+  virtio GPU, whose console only its driver can show, and reads the prompt off the
+  screen.
 - **`kernel/core/src/seat.rs`** — the registry drives the transition, so it
   cannot be forgotten at a call site. It gains the installed console list
   (`with_consoles`, defaulting to the existing `NO_CONSOLES`, so no non-boot
@@ -947,9 +1016,10 @@ being descriptors rather than devices (§20) already promises.
   shows neither the outgoing session's pixels nor a stale text screen. An
   unrecognised value is refused `OutOfRange` before any state is touched. The
   disposition binds only a *clean, owner-initiated* release: `seat_revoke` and
-  the task-exit reclaim always restore the text console, so a wedged or
-  hostile presenter cannot leave the machine dark, and the blank self-heals
-  the moment a **program** writes to the console regardless. A kernel
+  the task-exit reclaim always restore the text console, so a presenter that is
+  evicted or dies leaves no dark machine, and the blank self-heals
+  once a **program** has written to the console and nobody is on their way to the
+  seat (D14). A kernel
   *diagnostic* does not reclaim a cleared surface: on a shippable image the
   diagnostic sink renders onto that same framebuffer, so a routine record
   logged in the gap — the login authority's `SESSION_ENDED` — would replay
@@ -1002,9 +1072,9 @@ What it guarantees:
   unconfigure the display by sending something it will be refused.
 - **The service learns a lease ended from the kernel.** `NoticeTopic::
   DisplayLease` carries the boot seat's lease word (`tairix_abi::seat::
-  DisplayLease`: the generation doubled, its low bit set once the lease has
-  ended), rendered from the seat registry at every acquire, release,
-  revocation and dead owner's reclaim. Only the process bound to the reserved
+  DisplayLease`: four times the generation, plus the lease's phase), rendered from
+  the seat registry at every acquire, release, revocation, dead owner's reclaim and
+  handover ended without a lease. Only the process bound to the reserved
   `DISPLAY_ENDPOINT` may read or subscribe to it, since the same history is
   `SEAT_LIST`'s under `CAP_SYSINFO_HW` (`plans/NOTICE.md`).
 - **One service loop.** `lib/display::service` (feature `service`) is the

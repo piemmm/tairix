@@ -10,11 +10,13 @@
 //! [`establish_display`] is a presenter's: the one way the desktop session
 //! and the login screen take the frames a display driver allocated for the
 //! mode its output runs, with the port the driver posts its latches to.
+//! [`called_to_the_screen`] is how either learns the screen is its to take.
 
 use tairix_abi::display_ipc::{DisplayEvent, DISPLAY_ENDPOINT};
 use tairix_abi::driver::display::DisplayMode;
 use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach};
 use tairix_abi::{DriverError, Errno, ProcId, ORIGIN_WIRE_LEN};
+use tairix_rt::io::{self, Read, Stdin};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
 use tairix_rt::PrivatePort;
 
@@ -27,6 +29,18 @@ use crate::client::{
 use crate::memory::{BufferMemory, DeviceBuffer, LendingMemory, SharedBuffer};
 use crate::presenter::{CursorPlane, DrawInPlace, LayerPresenter, Presenter};
 use crate::region::{FrameRegion, ShmMapper};
+
+/// Wait on standard input for the login service to call this program to the screen
+/// ([`tairix_abi::session_ipc::SESSION_WHEN_CALLED`]), answering whether it did;
+/// `false` once it has let the program go.
+///
+/// # Errors
+///
+/// The refusal that stopped standard input being read.
+pub fn called_to_the_screen() -> io::Result<bool> {
+    let mut call = [0u8; 1];
+    Ok(Stdin.read(&mut call)? > 0)
+}
 
 /// A client region mapped through `shm_map`, unmapped on drop.
 pub struct RtShmRegion(MappedGrant);

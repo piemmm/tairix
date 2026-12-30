@@ -7,21 +7,44 @@
 //! content-hash mismatch — refuses the whole bundle and nothing is launched.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use tairix_abi::{
-    decode_capability_ids, is_user_saver_bundle, resolve_library as resolve_library_policy,
-    validate_bundle_layout, validate_saver_options, AppInfoHeader, CapabilityId, Duration64, Errno,
-    LibraryScope, LoadImage, ProgramKind, PublisherBinding, PublisherId, APPINFO_FLAGS_SAVER,
+    decode_capability_ids, digest_bundle_contents, is_user_saver_bundle,
+    resolve_library as resolve_library_policy, validate_bundle_layout, validate_saver_options,
+    AppInfoHeader, BundleEntry, BundleFileDigest, CapabilityId, Duration64, Errno, LibraryScope,
+    LoadImage, ProgramKind, PublisherBinding, PublisherId, APPINFO_FLAGS_SAVER,
     APPINFO_FLAGS_SAVER_OWN, APPINFO_MAX_CAPABILITIES, SYSCALL_TABLE_HASH_LEN,
 };
 use tairix_caps::CapabilitySet;
-use tairix_crypto::{sha256, Ed25519PublicKey, Ed25519Signature};
+use tairix_crypto::{sha256, Ed25519PublicKey, Ed25519Signature, Sha256Stream};
 use tairix_log::{log, Event, EventId, Field, Level, Sink};
 use tairix_path::join;
 
-use crate::bundle::{BundleIdentity, BundleStore, Clock, LoadedApp, ResolvedLibrary, Verifier};
+use crate::bundle::{
+    BundleFile, BundleIdentity, BundleStore, Clock, LoadedApp, ResolvedLibrary, Verifier,
+};
 use crate::error::AppError;
 use crate::events;
+
+/// The digest a manifest signs of its bundle's `files`, left in the order the
+/// format takes them in.
+///
+/// # Errors
+///
+/// The framing's refusal of a path it cannot take.
+fn content_hash(files: &mut [BundleFile]) -> Result<[u8; 32], Errno> {
+    // One directory tree yields no path twice, so a sort that takes no scratch
+    // from the heap suffices.
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256Stream::new();
+    let framed = files.iter().map(|file| BundleFileDigest {
+        path: &file.path,
+        bytes: &file.bytes,
+    });
+    digest_bundle_contents(framed, &mut |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize())
+}
 
 /// Why a manifest's capability request could not be read.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -174,7 +197,7 @@ impl<'a> AppLoader<'a> {
         let names = self
             .timed(&mut load_ns, || self.cfg.store.entries(bundle))
             .map_err(|e| self.store_error(bundle, e))?;
-        let refs: alloc::vec::Vec<&str> = names.iter().map(String::as_str).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         if let Err(e) = validate_bundle_layout(&refs) {
             self.audit(
                 events::APP_LAYOUT_REJECTED,
@@ -236,31 +259,13 @@ impl<'a> AppLoader<'a> {
             return Err(AppError::Manifest(e));
         }
 
-        // One pass reads and hashes the bundle contents and hands back the
-        // entry-point `Run` image read during that same walk, so `Run` is
-        // read from disk once rather than twice.
-        let contents = self
-            .timed(&mut load_ns, || self.cfg.store.contents(bundle))
-            .map_err(|e| self.store_error(bundle, e))?;
-        let read_bytes = contents.read_bytes;
-        if ct_ne(&contents.content_hash, &header.content_hash) {
-            self.audit(
-                events::APP_CONTENT_MISMATCH,
-                Level::Warn,
-                bundle,
-                "content hash mismatch",
-            );
-            return Err(AppError::ContentHashMismatch);
-        }
-
+        let (run, read_bytes) =
+            self.authenticated_run(bundle, &header.content_hash, &mut load_ns)?;
         let requested = self.requested_capabilities(&bytes, &header, bundle)?;
         let granted = requested.intersection(user_grants);
+        let (run_image, libraries) = self.validate_run_image(bundle, run)?;
 
-        // The `Run` bytes are already authenticated: they were part of the
-        // content the signed hash just matched.
-        let (run_image, libraries) = self.validate_run_image(bundle, contents.run_image)?;
-
-        let run_path = join(bundle, "Run");
+        let run_path = join(bundle, BundleEntry::Run.as_str());
         // The two phases split the whole load: time spent inside the store
         // seam (reading the bundle off disk) is the load cost; everything
         // else since `start_ns` (layout, manifest, interface-hash, signature,
@@ -286,6 +291,38 @@ impl<'a> AppLoader<'a> {
             granted,
             libraries,
         ))
+    }
+
+    /// The bundle's entry point, out of the very bytes the hash its manifest
+    /// signs was matched over, with how many bytes of the bundle were read. The
+    /// reading's time is added to `load_ns`.
+    fn authenticated_run(
+        &self,
+        bundle: &str,
+        signed: &[u8; 32],
+        load_ns: &mut u64,
+    ) -> Result<(Vec<u8>, usize), AppError> {
+        let mut files = self
+            .timed(load_ns, || self.cfg.store.files(bundle))
+            .map_err(|e| self.store_error(bundle, e))?;
+        let read_bytes = files
+            .iter()
+            .fold(0usize, |sum, file| sum.saturating_add(file.bytes.len()));
+        let hash = content_hash(&mut files).map_err(|e| self.store_error(bundle, e))?;
+        if ct_ne(&hash, signed) {
+            self.audit(
+                events::APP_CONTENT_MISMATCH,
+                Level::Warn,
+                bundle,
+                "content hash mismatch",
+            );
+            return Err(AppError::ContentHashMismatch);
+        }
+        let run = files
+            .into_iter()
+            .find(|file| file.path == BundleEntry::Run.as_str())
+            .ok_or_else(|| self.store_error(bundle, Errno::NotFound))?;
+        Ok((run.bytes, read_bytes))
     }
 
     /// Resolve a shared-library `reference` for the bundle rooted at
@@ -331,8 +368,8 @@ impl<'a> AppLoader<'a> {
     fn validate_run_image(
         &self,
         bundle: &str,
-        run_bytes: alloc::vec::Vec<u8>,
-    ) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<ResolvedLibrary>), AppError> {
+        run_bytes: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<ResolvedLibrary>), AppError> {
         let image = LoadImage::parse(&run_bytes, &self.cfg.syscall_table_hash).map_err(|e| {
             self.audit(
                 events::APP_RUN_IMAGE_INVALID,
@@ -361,8 +398,8 @@ impl<'a> AppLoader<'a> {
         &self,
         bundle: &str,
         image: &LoadImage<'_>,
-    ) -> Result<alloc::vec::Vec<ResolvedLibrary>, AppError> {
-        let mut resolved = alloc::vec::Vec::new();
+    ) -> Result<Vec<ResolvedLibrary>, AppError> {
+        let mut resolved = Vec::new();
         for reference in image.needed_libraries() {
             let scope = self.resolve_library(bundle, reference)?;
             resolved.push(ResolvedLibrary {
@@ -451,7 +488,7 @@ impl<'a> AppLoader<'a> {
         header: &AppInfoHeader,
         own_signer: bool,
     ) -> Result<(), AppError> {
-        let mut signed = alloc::vec::Vec::with_capacity(
+        let mut signed = Vec::with_capacity(
             AppInfoHeader::signed_range().end + (bytes.len() - AppInfoHeader::WIRE_LEN),
         );
         signed.extend_from_slice(&bytes[AppInfoHeader::signed_range()]);
@@ -719,7 +756,7 @@ fn event_message(id: EventId) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{event_message, AppLoader, AppLoaderConfig, LoadMode};
-    use crate::bundle::{BundleContents, BundleStore, Verifier};
+    use crate::bundle::{BundleFile, BundleStore, Verifier};
     use crate::error::AppError;
     use crate::events;
     use alloc::string::{String, ToString};
@@ -727,10 +764,10 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::RefCell;
     use tairix_abi::{
-        AppInfoHeader, BundleLayoutError, CapabilityId, Errno, LibraryError, LibraryScope,
-        LoadHeader, NeededLibrary, RxeError, RxePermission, Segment, ABI_VERSION_CURRENT,
-        APPINFO_MAGIC, BUNDLE_ID_MAX, BUNDLE_NAME_MAX, BUNDLE_VERSION_MAX, LOAD_FLAG_PIE,
-        LOAD_MAGIC, MIME_TYPE_MAX, SYSCALL_TABLE_HASH_LEN,
+        digest_bundle_contents, AppInfoHeader, BundleFileDigest, BundleLayoutError, CapabilityId,
+        Errno, LibraryError, LibraryScope, LoadHeader, NeededLibrary, RxeError, RxePermission,
+        Segment, ABI_VERSION_CURRENT, APPINFO_MAGIC, BUNDLE_ID_MAX, BUNDLE_NAME_MAX,
+        BUNDLE_VERSION_MAX, LOAD_FLAG_PIE, LOAD_MAGIC, MIME_TYPE_MAX, SYSCALL_TABLE_HASH_LEN,
     };
     use tairix_abi::{ProgramKind, PublisherId};
     use tairix_caps::CapabilitySet;
@@ -738,7 +775,6 @@ mod tests {
     use tairix_log::{Event, EventId, Sink};
 
     const KERNEL_HASH: [u8; SYSCALL_TABLE_HASH_LEN] = [0x11; SYSCALL_TABLE_HASH_LEN];
-    const CONTENT_HASH: [u8; 32] = [0x22; 32];
     /// The build signing key the fixture manifests declare. The `Verifier`
     /// seam is mocked, so it needs no real key material.
     const SIGNER: [u8; 32] = [0xEF; 32];
@@ -879,25 +915,67 @@ mod tests {
     struct MockStore {
         entries: Vec<String>,
         appinfo: Vec<u8>,
-        content: [u8; 32],
-        run: Vec<u8>,
+        files: Vec<BundleFile>,
         entries_fail: bool,
-        /// How many times [`BundleStore::contents`] was called, so a test can
-        /// prove the load path reads (and so hashes) the bundle contents —
-        /// which carry the `Run` image — exactly once.
-        contents_calls: core::cell::Cell<usize>,
+        /// How many times [`BundleStore::files`] was called, so a test can
+        /// prove the load path reads the bundle once.
+        files_calls: core::cell::Cell<usize>,
     }
     impl MockStore {
         fn good(caps: &[CapabilityId]) -> Self {
+            Self::carrying(caps, good_run())
+        }
+
+        /// A bundle whose entry point is `run`, its manifest requesting `caps`
+        /// and hashing what it carries.
+        fn carrying(caps: &[CapabilityId], run: Vec<u8>) -> Self {
+            Self::of_files(caps, vec![file("Run", run)])
+        }
+
+        fn of_files(caps: &[CapabilityId], files: Vec<BundleFile>) -> Self {
             Self {
                 entries: full_layout(),
-                appinfo: build_manifest(caps, KERNEL_HASH, CONTENT_HASH),
-                content: CONTENT_HASH,
-                run: build_run_image(&[RUNTIME_LIB], KERNEL_HASH),
+                appinfo: build_manifest(caps, KERNEL_HASH, hash_of(&files)),
+                files,
                 entries_fail: false,
-                contents_calls: core::cell::Cell::new(0),
+                files_calls: core::cell::Cell::new(0),
             }
         }
+    }
+
+    fn file(path: &str, bytes: Vec<u8>) -> BundleFile {
+        BundleFile {
+            path: path.to_string(),
+            bytes,
+        }
+    }
+
+    fn good_run() -> Vec<u8> {
+        build_run_image(&[RUNTIME_LIB], KERNEL_HASH)
+    }
+
+    /// The content hash of a bundle carrying `files`, over the format's own
+    /// framing of them.
+    fn hash_of(files: &[BundleFile]) -> [u8; 32] {
+        let mut rows: Vec<_> = files
+            .iter()
+            .map(|file| BundleFileDigest {
+                path: &file.path,
+                bytes: &file.bytes,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.path);
+        let mut framed = Vec::new();
+        digest_bundle_contents(rows.into_iter(), &mut |chunk| {
+            framed.extend_from_slice(chunk);
+        })
+        .expect("a bundle's framing");
+        sha256(&framed)
+    }
+
+    /// The content hash of [`MockStore::good`].
+    fn good_hash() -> [u8; 32] {
+        hash_of(&[file("Run", good_run())])
     }
     impl BundleStore for MockStore {
         fn entries(&self, _bundle: &str) -> Result<Vec<String>, Errno> {
@@ -909,13 +987,9 @@ mod tests {
         fn read_appinfo(&self, _bundle: &str) -> Result<Vec<u8>, Errno> {
             Ok(self.appinfo.clone())
         }
-        fn contents(&self, _bundle: &str) -> Result<BundleContents, Errno> {
-            self.contents_calls.set(self.contents_calls.get() + 1);
-            Ok(BundleContents {
-                content_hash: self.content,
-                read_bytes: self.run.len(),
-                run_image: self.run.clone(),
-            })
+        fn files(&self, _bundle: &str) -> Result<Vec<BundleFile>, Errno> {
+            self.files_calls.set(self.files_calls.get() + 1);
+            Ok(self.files.clone())
         }
     }
 
@@ -1086,7 +1160,7 @@ mod tests {
     fn a_forged_publisher_delegation_is_refused() {
         let mut store = MockStore::good(&[]);
         store.appinfo =
-            build_manifest_published_by(&[], KERNEL_HASH, CONTENT_HASH, [0x5A; 32], [0x77; 64]);
+            build_manifest_published_by(&[], KERNEL_HASH, good_hash(), [0x5A; 32], [0x77; 64]);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1112,7 +1186,7 @@ mod tests {
         for (publisher, cert) in [([0x5A; 32], [0u8; 64]), (SIGNER, [0x77; 64])] {
             let mut store = MockStore::good(&[]);
             store.appinfo =
-                build_manifest_published_by(&[], KERNEL_HASH, CONTENT_HASH, publisher, cert);
+                build_manifest_published_by(&[], KERNEL_HASH, good_hash(), publisher, cert);
             let verifier = AcceptVerifier;
             let sink = RecordingSink::new();
             let clock = StepClock::new();
@@ -1155,27 +1229,17 @@ mod tests {
         assert_eq!(app.run_path(), "/System/Applications/Example.app/Run");
         // The returned image is byte-for-byte the store's validated `Run`,
         // so a spawner maps exactly what the pipeline checked.
-        assert_eq!(
-            app.run_image(),
-            store
-                .contents("/System/Applications/Example.app")
-                .expect("contents")
-                .run_image
-                .as_slice()
-        );
+        assert_eq!(app.run_image(), store.files[0].bytes.as_slice());
         assert!(app.granted().contains(CapabilityId::NET_RAW));
         assert!(!app.granted().contains(CapabilityId::FS_MOUNT));
         assert_eq!(app.granted().len(), 1);
         assert_eq!(sink.count(events::APP_LOADED), 1);
-        // The load path reads (and hashes) the bundle contents exactly once;
-        // the `Run` image comes back from that same pass rather than a
-        // second disk read. The extra `+ 1` is this test's own probe above.
-        assert_eq!(store.contents_calls.get(), 1 + 1);
+        assert_eq!(store.files_calls.get(), 1, "what is hashed is what runs");
     }
 
     /// Records the exact byte stream the loader asked to be verified, so a
     /// test can pin what the signature covers.
-    struct CapturingVerifier(core::cell::RefCell<alloc::vec::Vec<u8>>);
+    struct CapturingVerifier(core::cell::RefCell<Vec<u8>>);
     impl Verifier for CapturingVerifier {
         fn verify(&self, signed: &[u8], _: &[u8; 64], _: &[u8; 32]) -> Result<(), Errno> {
             *self.0.borrow_mut() = signed.to_vec();
@@ -1190,7 +1254,7 @@ mod tests {
         // header alone would let a tampered store swap capability ids
         // behind a valid signature.
         let store = MockStore::good(&[CapabilityId::FS_MOUNT, CapabilityId::NET_RAW]);
-        let verifier = CapturingVerifier(core::cell::RefCell::new(alloc::vec::Vec::new()));
+        let verifier = CapturingVerifier(core::cell::RefCell::new(Vec::new()));
         let sink = RecordingSink::new();
         let clock = StepClock::new();
         let loader = AppLoader::new(cfg(&store, &verifier, &clock, &sink));
@@ -1347,12 +1411,8 @@ mod tests {
     #[test]
     fn rejects_interface_hash_mismatch() {
         let store = MockStore {
-            entries: full_layout(),
-            appinfo: build_manifest(&[], [0x99; SYSCALL_TABLE_HASH_LEN], CONTENT_HASH),
-            content: CONTENT_HASH,
-            run: build_run_image(&[RUNTIME_LIB], KERNEL_HASH),
-            entries_fail: false,
-            contents_calls: core::cell::Cell::new(0),
+            appinfo: build_manifest(&[], [0x99; SYSCALL_TABLE_HASH_LEN], good_hash()),
+            ..MockStore::good(&[])
         };
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
@@ -1390,7 +1450,7 @@ mod tests {
     #[test]
     fn rejects_content_hash_mismatch() {
         let mut store = MockStore::good(&[]);
-        store.content = [0x77; 32]; // does not match the manifest's CONTENT_HASH
+        store.files[0].bytes[0] ^= 1;
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1404,6 +1464,32 @@ mod tests {
             Err(AppError::ContentHashMismatch)
         );
         assert_eq!(sink.count(events::APP_CONTENT_MISMATCH), 1);
+    }
+
+    /// Every file is in the hash, the entry point or not, whatever order the
+    /// store reads them in; and none of them stands in for an absent entry
+    /// point.
+    #[test]
+    fn every_file_is_hashed_whatever_order_the_store_reads_them_in() {
+        let load = |store: &MockStore| {
+            let sink = RecordingSink::new();
+            let clock = StepClock::new();
+            AppLoader::new(cfg(store, &AcceptVerifier, &clock, &sink))
+                .load(
+                    "/System/Applications/Example.app",
+                    &CapabilitySet::empty(),
+                    LoadMode::Ordinary,
+                )
+                .map(|app| app.run_image().to_vec())
+        };
+        let help = file("Help/en-US/example.md", b"# example".to_vec());
+        let mut store = MockStore::of_files(&[], vec![file("Run", good_run()), help.clone()]);
+        assert_eq!(load(&store), Ok(good_run()));
+        store.files[1].bytes[0] ^= 1;
+        assert_eq!(load(&store), Err(AppError::ContentHashMismatch));
+
+        let headless = MockStore::of_files(&[], vec![help]);
+        assert_eq!(load(&headless), Err(AppError::Store(Errno::NotFound)));
     }
 
     #[test]
@@ -1518,14 +1604,14 @@ mod tests {
     fn resolves_c_runtime_from_system_libraries() {
         // A C-compiled bundle whose Run binary dynamically links the curated
         // System runtime / C ABI library plus one private bundle library.
-        let mut store = MockStore::good(&[]);
-        store.run = build_run_image(
+        let run = build_run_image(
             &[
                 RUNTIME_LIB,
                 "/System/Applications/Example.app/Libraries/private.so",
             ],
             KERNEL_HASH,
         );
+        let store = MockStore::carrying(&[], run);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1578,8 +1664,8 @@ mod tests {
 
     #[test]
     fn refuses_run_image_out_of_tree_library() {
-        let mut store = MockStore::good(&[]);
-        store.run = build_run_image(&["/System/Kernel/secret.so"], KERNEL_HASH);
+        let run = build_run_image(&["/System/Kernel/secret.so"], KERNEL_HASH);
+        let store = MockStore::carrying(&[], run);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1597,8 +1683,8 @@ mod tests {
 
     #[test]
     fn refuses_run_image_with_cfi_mismatch() {
-        let mut store = MockStore::good(&[]);
-        store.run = build_run_image(&[RUNTIME_LIB], [0x99; SYSCALL_TABLE_HASH_LEN]);
+        let run = build_run_image(&[RUNTIME_LIB], [0x99; SYSCALL_TABLE_HASH_LEN]);
+        let store = MockStore::carrying(&[], run);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1616,8 +1702,7 @@ mod tests {
 
     #[test]
     fn refuses_malformed_run_image() {
-        let mut store = MockStore::good(&[]);
-        store.run = alloc::vec![0u8, 1, 2, 3];
+        let store = MockStore::carrying(&[], alloc::vec![0u8, 1, 2, 3]);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1635,14 +1720,10 @@ mod tests {
 
     #[test]
     fn app_loaded_records_load_and_verify_durations() {
-        // The clock advances 1000 ns per read; the pipeline makes three timed
-        // store reads (entries, AppInfo, and the single contents pass that
-        // both hashes the bundle and returns the `Run` image), each opened and
-        // closed once, so the load phase is 3 × 1000 ns and the verify phase
-        // is the remaining elapsed span. Both must be present and non-zero on
-        // the successful-load record, so a slow first launch is diagnosable.
-        // (`Run` is no longer read a second time, so this is one span fewer
-        // than the old read-twice pipeline.)
+        // The clock advances 1000 ns per read. The store is read three times —
+        // its entries, its manifest and its files, once each — so the load
+        // phase is 3 × 1000 ns, and the hashing of what came back is in the
+        // verify phase with everything else that judges it.
         let store = MockStore::good(&[]);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
@@ -1671,7 +1752,7 @@ mod tests {
         // tell a slow store from a large bundle.
         assert_eq!(
             *sink.loaded_bytes.borrow(),
-            Some(store.run.len() as u64),
+            Some(store.files[0].bytes.len() as u64),
             "APP_LOADED carries the bytes the load span moved"
         );
     }
@@ -1716,7 +1797,7 @@ mod tests {
         let key = tairix_crypto::Ed25519SecretKey::from_seed(&seed);
         let signer = *key.public_key().as_bytes();
         let mut header =
-            AppInfoHeader::from_bytes(&build_manifest(&[], KERNEL_HASH, CONTENT_HASH)).unwrap();
+            AppInfoHeader::from_bytes(&build_manifest(&[], KERNEL_HASH, good_hash())).unwrap();
         header.kind = ProgramKind::Screensaver.to_wire();
         header.mime_count = 0;
         header.flags = flags;

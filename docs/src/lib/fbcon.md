@@ -148,6 +148,13 @@ refusing a console.
   into the gap. The record still reaches the retained grid, and its log; it
   simply has no claim on a screen the seat has promised to an incoming
   presenter, where a text login or a stated failure plainly does.
+- `await_presenter(pixels, coming)` — whether the presenter a blank surface is
+  cleared for is on its way. While it is, a program's write waits in the
+  retained grid with a diagnostic's, so nothing written between two presenters
+  flashes the text screen up; told that nobody is coming, the console takes the
+  surface back if a program wrote meanwhile, and leaves it black if none did. The
+  hosted console calls `on_taken_back`'s hook either way, so that the seat ends the
+  hand-over for whoever else waits on it.
 - `DirtyBand` / `merge_bands` — the `(start_y, end_y)` band a render touched, so
   a freestanding consumer can clean exactly those scanlines to coherency.
 

@@ -96,11 +96,17 @@ const BS: u32 = 512;
 /// The blocks of one page of the test disk.
 const PER_PAGE: u64 = (PAGE_SIZE / BS as usize) as u64;
 
-/// Read the first block of page `page`, which no stream reaches: pages read
-/// this way in any order are single random reads.
+/// The first block of the `page`th page read alone, each a page from the next, so
+/// that none reads on from another.
+const fn apart(page: u64) -> u64 {
+    2 * page * PER_PAGE
+}
+
+/// Read the first block of page [`apart`] `page`: pages read this way in any order
+/// are single random reads.
 fn read_page<B: Block>(cache: &mut BlockCache<B>, page: u64) -> Result<Vec<u8>, DriverError> {
     let mut buf = block_of(0);
-    cache.read_blocks(page * PER_PAGE, &mut buf).map(|()| buf)
+    cache.read_blocks(apart(page), &mut buf).map(|()| buf)
 }
 
 /// The shared backing a test disk and its observer both hold: the byte
@@ -317,19 +323,20 @@ fn a_miss_reads_the_device_and_a_hit_never_does() {
 #[test]
 fn a_multi_block_read_is_served_only_when_fully_cached() {
     let (store, mut cache) = cached();
+    let last = PER_PAGE - 1;
     let mut one = block_of(0);
-    cache.read_blocks(4, &mut one).unwrap();
+    cache.read_blocks(last, &mut one).unwrap();
     assert_eq!(store.borrow().reads, 1);
 
-    // Blocks 4..6: block 5 is uncached, so the whole span re-reads the
-    // device (one call) and both blocks are then retained.
+    // The page after it is uncached, so a span reaching into it reads the
+    // device again, in one call, and both blocks are then retained.
     let mut two = vec![0u8; 2 * BS as usize];
-    cache.read_blocks(4, &mut two).unwrap();
+    cache.read_blocks(last, &mut two).unwrap();
     assert_eq!(store.borrow().reads, 2);
 
     // Now fully cached: the same span is a single hit.
     let mut three = vec![0u8; 2 * BS as usize];
-    cache.read_blocks(4, &mut three).unwrap();
+    cache.read_blocks(last, &mut three).unwrap();
     assert_eq!(store.borrow().reads, 2, "the full span hit issued no read");
     assert_eq!(three, two);
 }
@@ -391,12 +398,11 @@ fn a_failed_write_invalidates_the_range() {
 #[test]
 fn a_discard_invalidates_its_range_and_is_forwarded() {
     let (store, mut cache) = cached();
-    let mut buf = vec![0u8; 2 * BS as usize];
-    cache.read_blocks(10, &mut buf).unwrap();
+    read_page(&mut cache, 1).unwrap();
     assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
-    cache.discard(10, 2).unwrap();
-    assert_eq!(store.borrow().discards.as_slice(), &[(10, 2)]);
+    cache.discard(apart(1), PER_PAGE).unwrap();
+    assert_eq!(store.borrow().discards.as_slice(), &[(apart(1), PER_PAGE)]);
     assert_eq!(cache.accounting().invalidations(), 1);
     assert_eq!(cache.accounting().total_bytes(), 0);
 }
@@ -408,15 +414,15 @@ fn a_sensitive_read_bypasses_the_cache_and_scrubs_the_range() {
     cache.read_blocks(5, &mut plain).unwrap();
     assert_eq!(cache.accounting().total_bytes(), PAGE_COST);
 
-    // The sensitive read reaches the device and evicts the cached
-    // copy: no block a key slot lives in is ever retained.
+    // The sensitive read reaches the device and lets the cached copy go: no
+    // block a key slot lives in is ever retained.
     let mut secret = block_of(0);
     cache
         .read_blocks_with_class(5, &mut secret, BufferClass::Sensitive)
         .unwrap();
     assert_eq!(store.borrow().reads, 2);
     assert_eq!(cache.accounting().invalidations(), 1);
-    assert_eq!(cache.accounting().total_bytes(), 0);
+    assert_eq!(kept_page(&cache, 5, |page| page.held >> 5 & 1), Some(0));
 
     // And it admitted nothing: the next plain read is a device read.
     let mut again = block_of(0);
@@ -434,7 +440,11 @@ fn a_sensitive_write_is_never_retained() {
         .write_blocks_with_class(6, &block_of(0x99), BufferClass::Sensitive)
         .unwrap();
     assert_eq!(store.borrow().writes, 1, "the write reached the device");
-    assert_eq!(cache.accounting().total_bytes(), 0, "no copy is retained");
+    assert_eq!(
+        kept_page(&cache, 6, |page| page.held >> 6 & 1),
+        Some(0),
+        "no copy is retained"
+    );
 
     // The next read is served from the device, seeing the new bytes.
     let mut back = block_of(0);
@@ -611,16 +621,16 @@ fn memory_can_be_taken_back_while_the_disk_is_waited_on() {
     .unwrap();
     *cell.borrow_mut() = Some(cache.cached_blocks());
     let mut buf = block_of(0);
-    // Single reads, a sequential pair that reads ahead, a sensitive one, a
-    // write over what is kept, a discard and a flush.
-    for lba in [8u64, 20, 21] {
+    // Single reads, one that reads on from another and so ahead, a sensitive
+    // one, a write over what is kept, a discard and a flush.
+    for lba in [8u64, 20, 24] {
         cache.read_blocks(lba, &mut buf).unwrap();
     }
     cache
-        .read_blocks_with_class(21, &mut buf, BufferClass::Sensitive)
+        .read_blocks_with_class(24, &mut buf, BufferClass::Sensitive)
         .unwrap();
     cache.write_blocks(8, &block_of(7)).unwrap();
-    cache.discard(21, 1).unwrap();
+    cache.discard(24, 1).unwrap();
     cache.flush().unwrap();
     assert_eq!(*taken.borrow(), 7, "every operation went to the disk");
     cache.read_blocks(8, &mut buf).unwrap();
@@ -669,15 +679,15 @@ fn a_cache_that_can_retain_nothing_does_not_speculate() {
         .expect("geometry queried")
         .with_cache_control(control);
 
-    // Enabled: a sequential pair of single-block reads opens a window, so
-    // the second read fetches more than the one block it was asked for.
+    // Enabled: a read that goes on from the one before opens a window, so it
+    // fetches more than the page it was asked for a block of.
     let mut one = block_of(0);
     cache.read_blocks(0, &mut one).unwrap();
-    cache.read_blocks(1, &mut one).unwrap();
+    cache.read_blocks(PER_PAGE, &mut one).unwrap();
     let admitted = cache.accounting().total_bytes();
     assert!(
         admitted > 2 * PAGE_COST,
-        "the sequential second read prefetched a window"
+        "the second read prefetched a window"
     );
 
     // Off: the same sequential pattern must read exactly what was asked.
@@ -970,12 +980,14 @@ fn kept_page<B: Block, T>(
 }
 
 /// Blocks of a page read one by one share the one page it costs, and none is
-/// served before it has been read.
+/// served before it has been read. The disk reads a block at a time, so nothing
+/// more than was asked is read with it.
 #[test]
 fn a_page_costs_once_and_serves_only_the_blocks_read() {
-    let (store, mut cache) = cached();
+    let (store, disk) = SingleBlockOnly::of(PER_PAGE);
+    let mut cache =
+        BlockCache::new(disk, BOOT_DISK_OWNER, budget(), unpressured(), sink()).unwrap();
     let on_disk = store.borrow().data.clone();
-    // Backwards, so that no stream is seen and each read is its own.
     for (read, lba) in (0..PER_PAGE).rev().enumerate() {
         let mut buf = block_of(0);
         cache.read_blocks(lba, &mut buf).unwrap();
@@ -1001,6 +1013,8 @@ fn a_page_being_filled_is_a_page_in_use() {
     for page in 0..BUDGET_PAGES {
         read_page(&mut cache, page).unwrap();
     }
+    // A block of page 0 let go, and read back into it.
+    cache.discard(5, 1).unwrap();
     let mut more = block_of(0);
     cache.read_blocks(5, &mut more).unwrap();
     read_page(&mut cache, BUDGET_PAGES).unwrap();
@@ -1040,12 +1054,70 @@ fn a_sensitive_read_erases_its_block_and_no_other() {
     assert_eq!(store.borrow().reads, reads + 1, "and it is not");
 }
 
+/// A block handled as sensitive is never brought in with the blocks beside it, by the
+/// page they share or by a stream that runs up to it and on past it.
+#[test]
+fn a_sensitive_block_is_never_brought_in_with_its_neighbours() {
+    let secret = 5 + 4 * PER_PAGE;
+    let held = |cache: &BlockCache<MemDisk>, lba: u64| {
+        kept_page(cache, lba, |page| page.held >> (lba % PER_PAGE) & 1)
+    };
+    for write in [false, true] {
+        let (_store, mut cache) = roomy_cached();
+        let class = BufferClass::Sensitive;
+        if write {
+            cache.write_blocks_with_class(secret, &block_of(9), class)
+        } else {
+            cache.read_blocks_with_class(secret, &mut block_of(0), class)
+        }
+        .unwrap();
+        for lba in [secret - 1, secret + 1] {
+            cache.read_blocks(lba, &mut block_of(0)).unwrap();
+            assert_eq!(held(&cache, lba), Some(1));
+        }
+        assert_eq!(held(&cache, secret), Some(0), "read by its page");
+        // A run of its own up to the secret and another from past it: each is read
+        // ahead of, neither into the secret.
+        for lba in (0..secret).chain(secret + 1..200) {
+            cache.read_blocks(lba, &mut block_of(0)).unwrap();
+        }
+        assert_eq!(held(&cache, secret), Some(0), "read by a stream");
+        assert_eq!(held(&cache, 200), Some(1), "read ahead of all the same");
+    }
+}
+
+/// However many sensitive runs there are and in whatever order they are met, every
+/// block of every one is barred; while they are few, nothing else is.
+#[test]
+fn every_sensitive_run_is_remembered() {
+    let mut rng = tairix_fuzzseed::Prng::new(0x5EC2_E7B1);
+    for runs in [1, SENSITIVE_SPANS, SENSITIVE_SPANS + 1, 100] {
+        let mut spans = SensitiveSpans::default();
+        let mut met = Vec::new();
+        for _ in 0..runs {
+            let start = u64::try_from(rng.below(1000)).unwrap();
+            let span = start..start + 1 + u64::try_from(rng.below(9)).unwrap();
+            met.push(span.clone());
+            spans.note(span);
+        }
+        let barred = |block: u64| spans.0.iter().any(|span| span.contains(&block));
+        for block in met.iter().cloned().flatten() {
+            assert!(barred(block), "block {block} of {runs} runs");
+        }
+        if runs <= SENSITIVE_SPANS {
+            let own = |block: u64| met.iter().any(|span| span.contains(&block));
+            assert!((0..1010).all(|block| barred(block) == own(block)));
+        }
+    }
+}
+
 /// A write over part of a kept page is served back from it, the blocks that
 /// had not been read with the rest: the page is paid for.
 #[test]
 fn a_write_into_a_kept_page_is_served_back() {
     let (store, mut cache) = cached();
     read_page(&mut cache, 0).unwrap();
+    cache.discard(2, 3).unwrap();
     let written = vec![0x5Au8; 3 * BS as usize];
     cache.write_blocks(2, &written).unwrap();
     let reads = store.borrow().reads;
@@ -1156,7 +1228,7 @@ fn room_an_invalidation_freed_is_given_back_once_pressure_rises() {
     for page in 0..3 {
         read_page(&mut cache, page).unwrap();
     }
-    cache.discard(0, 3 * PER_PAGE).unwrap();
+    cache.discard(0, apart(3)).unwrap();
     assert_eq!(cache.accounting().total_bytes(), 0);
     assert!(index_room(&cache)[0] > 0, "the indexes kept their room");
     // Mild pressure holds the class to its low watermark, which it is under.
@@ -1178,7 +1250,7 @@ fn a_page_refused_its_room_evicts_nothing_for_it() {
     let held = cache.accounting().total_bytes();
     let evictions = cache.accounting().evictions();
     let mut next = block_of(0);
-    let lba = BUDGET_PAGES * PER_PAGE;
+    let lba = apart(BUDGET_PAGES);
     // The page is refused; the read itself asks for nothing.
     let read = tairix_fuzzseed::meter::refusing_above(256, || cache.read_blocks(lba, &mut next));
     assert_eq!(read, Ok(()));
@@ -1290,52 +1362,178 @@ fn a_prefetched_block_is_served_from_cache_not_the_device() {
     assert_eq!(b2, expected2, "the retained (pre-corruption) bytes served");
 }
 
+/// A scattered read costs the page its block lies in, in one command: a page is
+/// what a block of it costs the cache, and what it costs an SD card is hardly more.
+/// Only a read that goes on from another is read ahead of.
 #[test]
-fn random_access_never_speculates() {
-    // Readahead arms only on a sequential continuation; scattered reads
-    // each cost exactly one single-block device read and admit no page
-    // but their own, so a random workload is never penalised by speculative
-    // over-reads. Blocks 3 and 1 share a page.
+fn a_scattered_read_brings_its_page_and_no_more() {
     let (store, mut cache) = roomy_cached();
-    let pattern = [10u64, 3, 40, 1, 99];
-    for lba in pattern {
+    // Blocks 3 and 1 share a page.
+    for lba in [10u64, 3, 40, 1, 99] {
         let mut buf = block_of(0);
         cache.read_blocks(lba, &mut buf).unwrap();
+        let at = usize::try_from(lba).unwrap() * BS as usize;
+        assert_eq!(buf, store.borrow().data[at..at + BS as usize]);
     }
-    assert_eq!(
-        store.borrow().reads,
-        pattern.len() as u64,
-        "each random read issued exactly one device read"
-    );
-    assert_eq!(
-        cache.accounting().total_bytes(),
-        4 * PAGE_COST,
-        "random access admitted only the pages of the requested blocks"
+    let read = (store.borrow().reads, store.borrow().bytes_read);
+    assert_eq!(read, (4, 4 * PAGE_SIZE));
+    assert_eq!(cache.accounting().total_bytes(), 4 * PAGE_COST);
+}
+
+/// A read wide enough to be worth its command brings what it asked for and nothing
+/// beside it, whatever it goes on from; the widest that is not brings more.
+#[test]
+fn a_wide_read_brings_only_what_it_asked_for() {
+    let (store, mut cache) = roomy_cached();
+    let mut brought = |lba: u64, blocks: u64| {
+        let before = store.borrow().bytes_read;
+        let mut buf = vec![0u8; usize::try_from(blocks).unwrap() * BS as usize];
+        cache.read_blocks(lba, &mut buf).unwrap();
+        (store.borrow().bytes_read - before) as u64 / u64::from(BS)
+    };
+    let narrow = READAHEAD_TRIGGER_BYTES / u64::from(BS);
+    let wide = narrow + 1;
+    // From part-way through a page, so its pages whole would be more.
+    assert_eq!(brought(3, wide), wide, "read on its own");
+    assert_eq!(brought(3 + wide, wide), wide, "on from another");
+    assert!(brought(3 + 2 * wide, narrow) > narrow);
+}
+
+/// How many times fewer requests a long run makes when interpreted, where one costs a
+/// tenth of a second: the interpreter needs each path, not the length.
+const SPARING: usize = if cfg!(miri) { 8 } else { 1 };
+
+/// The commands a disk of `blocks` blocks is sent for the reads `asks` makes of it, each
+/// one a block and a run, through a roomy cache.
+fn commands_for(blocks: u64, asks: impl Iterator<Item = (u64, u64)>) -> u64 {
+    let (store, disk) = MemDisk::with_geometry(BS, blocks);
+    let mut cache =
+        BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
+    for (lba, run) in asks {
+        let mut buf = vec![0u8; usize::try_from(run).unwrap() * BS as usize];
+        cache.read_blocks(lba, &mut buf).unwrap();
+        let at = usize::try_from(lba).unwrap() * BS as usize;
+        assert_eq!(buf, store.borrow().data[at..at + buf.len()], "block {lba}");
+    }
+    let reads = store.borrow().reads;
+    reads
+}
+
+/// A file whose filesystem looks up where each run of it lies before reading it is
+/// read ahead of all the same, the look-ups being read from the cache.
+///
+/// Regression: one stream was followed, by the request before, so every look-up ended
+/// it and each run of a program cost a command of its own.
+#[test]
+fn a_file_looked_up_between_its_reads_is_read_ahead_of() {
+    // Runs of the lengths compressed ones have, each looked up in three blocks of
+    // the map first, past the file.
+    let lengths = [13u64, 12, 10, 11, 14];
+    let runs = 512 / SPARING;
+    let file: u64 = (0..runs).map(|run| lengths[run % 5]).sum();
+    let mut at = 0;
+    let asks = (0..runs).flat_map(|run| {
+        let data = (at, lengths[run % 5]);
+        at += data.1;
+        [(file, 1), (file + 64, 1), (file + 200, 1), data]
+    });
+    let commands = commands_for(file + 256, asks);
+    // Three for the map, one that finds the stream, four that ramp to the widest
+    // window, and the rest of the file in those.
+    let widest = READAHEAD_MAX_BYTES / u64::from(BS);
+    assert!(
+        commands <= 3 + 5 + file.div_ceil(widest),
+        "{commands} commands for {runs} runs"
     );
 }
 
+/// Files read at once are each read ahead of, however their reads interleave.
 #[test]
-fn a_bulk_bypass_breaks_the_sequential_run() {
-    // A bulk (bypassed) read must not leave a stale sequential
-    // expectation that mis-fires readahead on the next small read.
-    let (store, mut cache) = cached();
-    let mut b0 = block_of(0);
-    cache.read_blocks(0, &mut b0).unwrap();
-    // A read the budget cannot hold streams uncached and resets the
-    // tracker.
-    let bulk_blocks = budget().low() / BS as usize + 1;
-    let mut bulk = vec![0u8; bulk_blocks * BS as usize];
-    cache.read_blocks(1, &mut bulk).unwrap();
-    let reads_after_bulk = store.borrow().reads;
-    // Block 1 begins a fresh, cold pattern: no speculation yet (the run
-    // was broken), so this is a single-block device read.
-    let mut b1 = block_of(0);
-    cache.read_blocks(1, &mut b1).unwrap();
-    assert_eq!(
-        store.borrow().reads,
-        reads_after_bulk + 1,
-        "the reset run reads exactly the requested block"
+fn files_read_at_once_are_each_read_ahead_of() {
+    let (files, each) = (STREAMS_LEAST as u64, 2048 / SPARING as u64);
+    let asks = (0..each / 8).flat_map(|run| (0..files).map(move |file| (file * each + run * 8, 8)));
+    let commands = commands_for(files * each, asks);
+    let alone = commands_for(each, (0..each / 8).map(|run| (run * 8, 8)));
+    let windows = if cfg!(miri) { 3 } else { 7 };
+    assert_eq!(alone, 1 + windows, "one cold read, the ramp and the widest");
+    assert!(
+        commands <= files * (alone + 1),
+        "{commands} commands for {files} files of {alone} each"
     );
+}
+
+/// A read that starts in what was read ahead and goes past it goes on with the stream,
+/// from where it starts.
+#[test]
+fn a_read_reaching_past_what_was_read_ahead_goes_on_with_its_stream() {
+    let runs = 300 / SPARING as u64;
+    let (read, disk) = (runs * 7, runs * 7 + 4);
+    let runs = commands_for(disk, (0..runs).map(|run| (run * 7, 7)));
+    let blocks = commands_for(disk, (0..read).map(|block| (block, 1)));
+    assert_eq!(runs, blocks, "no more commands than block by block");
+}
+
+/// Streams are followed until as many others have been read since, so the one let go
+/// is the one read longest ago.
+#[test]
+fn the_stream_read_longest_ago_is_let_go() {
+    let budget = budget();
+    let mut streams = Streams::new(budget);
+    assert_eq!(streams.most, STREAMS_LEAST);
+    let ends = |streams: &Streams| -> Vec<u64> {
+        streams.followed.iter().map(|stream| stream.tail).collect()
+    };
+    for tail in 1..=STREAMS_LEAST as u64 {
+        streams.follow(Stream {
+            tail: tail * 100,
+            window: tail,
+        });
+    }
+    // Read on from, the first is the last to have been read.
+    let first = streams.take(&(95..110)).expect("followed");
+    assert_eq!((first.tail, first.window), (100, 1));
+    streams.follow(Stream {
+        tail: 110,
+        window: 64,
+    });
+    streams.follow(Stream {
+        tail: 5000,
+        window: 0,
+    });
+    assert_eq!(ends(&streams), [300, 400, 500, 600, 700, 800, 110, 5000]);
+    assert!(streams.take(&(100..110)).is_none(), "it has moved on");
+    assert!(streams.take(&(111..120)).is_none(), "past where it ended");
+    assert!(streams.take(&(200..210)).is_none(), "let go");
+}
+
+/// A larger cache follows more streams, up to what looking through them is worth, and
+/// none where the heap has no room to: the disk is then only read as it is asked.
+#[test]
+fn as_many_streams_are_followed_as_the_cache_holds_windows_of() {
+    let most = |backing: usize| Streams::new(CacheBudget::from_backing(backing)).most;
+    assert_eq!(most(0), STREAMS_LEAST);
+    let gibibyte = CacheBudget::from_backing(1 << 30);
+    let windows = gibibyte.low() / usize::try_from(READAHEAD_MAX_BYTES).unwrap();
+    assert!((STREAMS_LEAST + 1..STREAMS_MOST).contains(&windows));
+    assert_eq!(most(1 << 30), windows);
+    assert_eq!(most(1 << 40), STREAMS_MOST);
+    let mut none = tairix_fuzzseed::meter::refusing_above(0, || Streams::new(gibibyte));
+    none.follow(Stream { tail: 8, window: 0 });
+    assert!(none.take(&(8..9)).is_none());
+}
+
+/// A read the cache cannot hold is nothing's to go on from: what it read went to its
+/// caller alone.
+#[test]
+fn a_read_the_cache_cannot_hold_is_not_read_on_from() {
+    let (store, mut cache) = cached();
+    let bulk_blocks = (budget().low() + PAGE_SIZE) / BS as usize;
+    let mut bulk = vec![0u8; bulk_blocks * BS as usize];
+    cache.read_blocks(0, &mut bulk).unwrap();
+    let before = store.borrow().bytes_read;
+    let mut next = block_of(0);
+    cache.read_blocks(bulk_blocks as u64, &mut next).unwrap();
+    assert_eq!(store.borrow().bytes_read - before, PAGE_SIZE);
 }
 
 /// A device that rejects any read wider than one block: a coalesced
@@ -1345,6 +1543,14 @@ fn a_bulk_bypass_breaks_the_sequential_run() {
 struct SingleBlockOnly {
     store: Rc<RefCell<Store>>,
     geo: BlockGeometry,
+}
+
+impl SingleBlockOnly {
+    fn of(blocks: u64) -> (Rc<RefCell<Store>>, Self) {
+        let (store, disk) = MemDisk::with_geometry(BS, blocks);
+        let geo = disk.geo;
+        (Rc::clone(&store), Self { store, geo })
+    }
 }
 
 impl Block for SingleBlockOnly {
@@ -1377,28 +1583,11 @@ impl Block for SingleBlockOnly {
 
 #[test]
 fn readahead_falls_back_to_the_exact_span_when_the_coalesced_read_faults() {
-    let len = BS as usize * 64;
-    let store = Rc::new(RefCell::new(Store {
-        data: (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect(),
-        reads: 0,
-        bytes_read: 0,
-        writes: 0,
-        flushes: 0,
-        discards: Vec::new(),
-        fail_writes: false,
-    }));
-    let disk = SingleBlockOnly {
-        store: Rc::clone(&store),
-        geo: BlockGeometry {
-            block_size: BS,
-            block_count: 64,
-        },
-    };
+    let (store, disk) = SingleBlockOnly::of(64);
     let mut cache =
         BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
-    // Stream sequentially: block 1 onward would coalesce, but the device
-    // refuses the wide read, so each such miss falls back to the exact
-    // single-block read. Correctness is preserved throughout.
+    // Every miss asks for more than its block, which the device refuses, so each
+    // falls back to the exact single-block read. Correctness is preserved throughout.
     for lba in 0..16u64 {
         let mut buf = block_of(0);
         cache.read_blocks(lba, &mut buf).unwrap();
@@ -1417,7 +1606,34 @@ struct OneBadBlock {
     store: Rc<RefCell<Store>>,
     geo: BlockGeometry,
     bad: u64,
+    /// How many reads of it fail before it is read after all, and what they answer.
+    fails: (u32, DriverError),
     attempts_on_bad: Rc<RefCell<u32>>,
+}
+
+/// A block that is never read.
+const SCRATCHED: (u32, DriverError) = (u32::MAX, DriverError::MediumError);
+
+/// What a cache over a disk with one bad block is watched by: the disk's store, and the
+/// reads that met the block.
+type Watched = (Rc<RefCell<Store>>, Rc<RefCell<u32>>);
+
+impl OneBadBlock {
+    /// A cache over a disk of `blocks` whose block `bad` [fails](Self::fails) so.
+    fn cached(blocks: u64, bad: u64, fails: (u32, DriverError)) -> (Watched, BlockCache<Self>) {
+        let (store, disk) = MemDisk::with_geometry(BS, blocks);
+        let attempts_on_bad = Rc::new(RefCell::new(0));
+        let disk = Self {
+            store: Rc::clone(&store),
+            geo: disk.geo,
+            bad,
+            fails,
+            attempts_on_bad: Rc::clone(&attempts_on_bad),
+        };
+        let cache =
+            BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
+        ((store, attempts_on_bad), cache)
+    }
 }
 
 impl Block for OneBadBlock {
@@ -1428,12 +1644,17 @@ impl Block for OneBadBlock {
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DriverError> {
         let bs = self.geo.block_size as usize;
         let span = (buf.len() / bs) as u64;
+        let mut store = self.store.borrow_mut();
+        store.reads += 1;
         if (lba..lba + span).contains(&self.bad) {
-            *self.attempts_on_bad.borrow_mut() += 1;
-            return Err(DriverError::DeviceFault);
+            let mut attempts = self.attempts_on_bad.borrow_mut();
+            *attempts += 1;
+            if *attempts <= self.fails.0 {
+                return Err(self.fails.1);
+            }
         }
         let start = usize::try_from(lba).unwrap() * bs;
-        buf.copy_from_slice(&self.store.borrow().data[start..start + buf.len()]);
+        buf.copy_from_slice(&store.data[start..start + buf.len()]);
         Ok(())
     }
 
@@ -1448,21 +1669,8 @@ impl Block for OneBadBlock {
 
 #[test]
 fn a_stream_nearing_a_bad_block_reads_it_once_ahead_not_once_per_request() {
-    let blocks = 256u64;
-    let bad = 20;
-    let (store, _) = MemDisk::with_geometry(BS, blocks);
-    let attempts_on_bad = Rc::new(RefCell::new(0));
-    let disk = OneBadBlock {
-        store,
-        geo: BlockGeometry {
-            block_size: BS,
-            block_count: blocks,
-        },
-        bad,
-        attempts_on_bad: Rc::clone(&attempts_on_bad),
-    };
-    let mut cache =
-        BlockCache::new(disk, BOOT_DISK_OWNER, roomy_budget(), unpressured(), sink()).unwrap();
+    let (blocks, bad) = (256, 20);
+    let ((_, attempts_on_bad), mut cache) = OneBadBlock::cached(blocks, bad, SCRATCHED);
     for lba in 0..blocks {
         let mut buf = block_of(0);
         assert_eq!(
@@ -1476,6 +1684,63 @@ fn a_stream_nearing_a_bad_block_reads_it_once_ahead_not_once_per_request() {
         2,
         "one speculative read across the bad block, and the request for it"
     );
+}
+
+/// A stretch the disk failed to read ahead of once is read ahead of again the next time
+/// through it: a fault that passed is not held against it for good.
+#[test]
+fn a_stretch_that_failed_once_is_read_ahead_of_again() {
+    let blocks = 1024 / SPARING as u64;
+    let once = (1, DriverError::TransferCorrupted);
+    let ((store, attempts), mut cache) = OneBadBlock::cached(blocks, 20, once);
+    let mut commands = || {
+        let before = store.borrow().reads;
+        for lba in 0..blocks {
+            cache.read_blocks(lba, &mut block_of(0)).unwrap();
+        }
+        cache.forget(0, store.borrow().data.len());
+        store.borrow().reads - before
+    };
+    let (sound, _) = stream_whole_disk(BS, blocks);
+    assert!(commands() > sound, "the fault costs the run that meets it");
+    assert_eq!(
+        *attempts.borrow(),
+        2,
+        "read ahead into it, and then up to it"
+    );
+    assert_eq!(commands(), sound);
+}
+
+/// A block beside a bad one is read, in whatever order the two are asked for, and the
+/// bad one is met once for the page and once for itself.
+#[test]
+fn a_block_beside_a_bad_one_is_read() {
+    let bad = 3;
+    for order in [[2u64, 5, bad], [5, bad, 2], [bad, 2, 5]] {
+        let ((_, attempts_on_bad), mut cache) = OneBadBlock::cached(64, bad, SCRATCHED);
+        for lba in order {
+            let read = cache.read_blocks(lba, &mut block_of(0));
+            assert_eq!(read.is_err(), lba == bad, "block {lba} in {order:?}");
+        }
+        assert_eq!(*attempts_on_bad.borrow(), 2, "in {order:?}");
+    }
+}
+
+/// A request is asked for alone after its page failed, unless the disk is gone or its
+/// caller is: that would wait out the disk's patience a second time for the same answer.
+#[test]
+fn a_disk_that_is_gone_is_asked_once() {
+    for (error, times) in [
+        (DriverError::DeviceOffline, 1),
+        (DriverError::Interrupted, 1),
+        (DriverError::MediumError, 2),
+        (DriverError::DeviceFault, 2),
+        (DriverError::TimedOut, 2),
+    ] {
+        let ((_, attempts), mut cache) = OneBadBlock::cached(64, 3, (u32::MAX, error));
+        assert_eq!(cache.read_blocks(3, &mut block_of(0)), Err(error));
+        assert_eq!(*attempts.borrow(), times, "{error:?}");
+    }
 }
 
 /// A leaked cache-admission control with the block class disabled
@@ -1557,7 +1822,10 @@ fn a_block_the_heap_cannot_index_is_served_and_not_kept() {
             break;
         }
         granted += 1;
-        assert!(granted < 8, "the block was never kept");
+        assert!(granted < 12, "the block was never kept");
     }
-    assert!(granted >= 2, "the copy and an index were each refused");
+    assert!(
+        granted >= 3,
+        "the page, its copy and an index were each refused"
+    );
 }

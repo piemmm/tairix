@@ -19,7 +19,7 @@ pub struct Scene {
     layer: Surface,
     /// The rectangle the column stands in, which the ribbon keeps dark.
     clear: Rect,
-    /// What the last frame repainted.
+    /// What has moved since the ribbon was last shown.
     damage: Region,
 }
 
@@ -60,26 +60,28 @@ impl Scene {
     }
 
     /// Move the ribbon on to `now_ns` on a display now refreshing at
-    /// `refresh` if a frame is due, repainting what it moved across `runner`,
-    /// and answer whether anything did; [`damage`](Self::damage) then holds
-    /// those pixels.
-    pub fn advance(&mut self, now_ns: u64, refresh: RefreshRate, runner: &dyn JobRunner) -> bool {
+    /// `refresh` if a frame is due, repainting what it moved across `runner`
+    /// and adding that to its [`damage`](Self::damage).
+    pub fn advance(&mut self, now_ns: u64, refresh: RefreshRate, runner: &dyn JobRunner) {
         if !self.motion.frame_due(now_ns) {
-            return false;
+            return;
         }
         let t = self.motion.advance(now_ns, refresh);
-        self.damage.clear();
-        if !self.light.step(t, self.clear, &mut self.damage) {
-            return false;
+        if self.light.step(t, self.clear, &mut self.damage) {
+            self.light.paint_moved(&mut self.layer, runner);
         }
-        self.light.paint_moved(&mut self.layer, runner);
-        !self.damage.is_empty()
     }
 
-    /// The pixels the last frame that moved repainted.
+    /// The pixels repainted since the ribbon was last [shown](Self::shown),
+    /// over however many frames of it.
     #[must_use]
     pub const fn damage(&self) -> &Region {
         &self.damage
+    }
+
+    /// Its layer is on screen as it stands.
+    pub fn shown(&mut self) {
+        self.damage.clear();
     }
 
     /// The ribbon's pixels.

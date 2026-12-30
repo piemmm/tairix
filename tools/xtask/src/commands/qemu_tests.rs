@@ -621,6 +621,16 @@ enum FsDisk {
     /// desktop vertical's library rows out from under the coordinates their
     /// scripts click.
     HoverRootDisk,
+    /// The [`Self::AutoloadRootDisk`] layout whose store additionally carries
+    /// the test-only `seatgrab` fixture bundle
+    /// ([`super::image_apps::seatgrab_store_files`]): the switch-user
+    /// vertical's backing (`plans/DISPLAY.md` D14). Its own disk for the reason
+    /// [`Self::HoverRootDisk`] is: the fixture is listed in the library.
+    SwitchUserRootDisk,
+    /// The [`Self::VirtioGpuRootDisk`] layout set to log in as text
+    /// ([`login_type_plant`]): the text-return vertical's backing
+    /// (`plans/DISPLAY.md` D8).
+    TextReturnRootDisk,
     /// The [`Self::AutoloadRootDisk`] layout, whose seeded account's own
     /// screensaver store holds two savers a user installed
     /// ([`user_saver_plants`]): the screensaver vertical's backing
@@ -872,6 +882,7 @@ impl FsDisk {
                 | Self::RtcRootDisk
                 | Self::GreeterRootDisk
                 | Self::VirtioGpuRootDisk
+                | Self::TextReturnRootDisk
                 | Self::VenusRootDisk
         )
     }
@@ -890,7 +901,10 @@ impl FsDisk {
     const fn carries_virtio_gpu_drivers(self) -> bool {
         matches!(
             self,
-            Self::VirtioGpuRootDisk | Self::CaptureVirtioGpuRootDisk | Self::ShaderRootDisk
+            Self::VirtioGpuRootDisk
+                | Self::CaptureVirtioGpuRootDisk
+                | Self::TextReturnRootDisk
+                | Self::ShaderRootDisk
         )
     }
 
@@ -904,6 +918,7 @@ impl FsDisk {
                 | Self::CaptureRootDisk
                 | Self::GreeterRootDisk
                 | Self::HoverRootDisk
+                | Self::SwitchUserRootDisk
                 | Self::SvgTextRootDisk
         )
     }
@@ -1258,6 +1273,10 @@ const GREETER_LOGIN_DIALOGUE: &str = "\nroot\n";
 /// credentials and the fixture's own `COMMAND` by a unit test below, so the
 /// bundle it installs under and the word the script types cannot drift.
 const SVGTEXT_LOGIN_DIALOGUE: &str = "root\nroot\nsvgtext\n";
+
+/// The fixture account's text login, then the desktop started from its shell by
+/// path, as no typed word names it.
+const TEXT_RETURN_LOGIN_DIALOGUE: &str = "root\nroot\n/System/Components/desktop.app/Run\n";
 
 /// Serial marker after which the SVG-text vertical types the shell `exit`
 /// that completes its PASS chain: the fixture's measured record, read from
@@ -2022,8 +2041,6 @@ const _: () = {
     );
 };
 
-/// An enrolment [`TESTS`] runs twice, the second time with its input
-/// devices on the PCI host.
 /// The autoload desktop's seat-keyboard dialogue, its passphrase typed once
 /// `armed` drivers have armed.
 const fn autoload_dialogue(armed: u32) -> [TypedStep; 4] {
@@ -9305,6 +9322,105 @@ static TESTS: &[QemuTest] = &[
         serial: &[],
         expect: Expect::Pass,
     },
+    // `plans/NEW-DESKTOP-LOGIN.md` G7.2 and `plans/DISPLAY.md` D14: a whole turn of
+    // fast user switching. The script signs in at the login screen, starts the
+    // `seatgrab` fixture from the program library, and once that has been refused
+    // the screen chooses *Switch User…*, signs in again at the login screen that
+    // comes back, and logs out of the desktop it is returned to.
+    //
+    // The guest passes on the third login screen, having followed the screen
+    // changing hands by the kernel's own records: to a login screen, a desktop,
+    // nobody, a login screen, that same desktop and a login screen, in that order.
+    // `seatgrab` asks for the screen fifty times a second throughout, as a program
+    // left running behind a login screen would, and one success fails the run. So
+    // does the text console having the screen at any moment between them, which what
+    // the desktop's programs write as it logs out would once have given it. The
+    // dump is the desktop back on the screen.
+    //
+    // Single CPU and the same 300-second *inactivity* budget as its siblings.
+    QemuTest {
+        package: "tairix-test-switch-user-qemu-aarch64",
+        binary: "tairix-test-switch-user-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        profile: Profile::Dev,
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::None,
+        display: Display::Ramfb,
+        crypto: false,
+        fs_disk: FsDisk::SwitchUserRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(GREETER_READY_MARKER, 1, GREETER_LOGIN_DIALOGUE),
+            TypedStep::text(GREETER_READY_MARKER, 2, GREETER_LOGIN_DIALOGUE),
+        ],
+        screendumps: &[ScreendumpPlan {
+            marker: AUTOLOAD_DESKTOP_REVEALED_MARKER,
+            occurrences: 2,
+            suffix: "returned.ppm",
+            assert: assert_booted_desktop_screendump,
+        }],
+        pointer_script: Some(switch_user_pointer_script),
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: &[],
+        expect: Expect::Pass,
+    },
+    // `plans/DISPLAY.md` D8: text that comes back after a desktop, on a display
+    // whose text console only its driver can show. The machine is set to log in as
+    // text. The script logs in, starts the desktop from the shell, and logs out of
+    // it, which gives the screen up cleared for whoever is next; nobody is, and the
+    // prompt the shell writes takes the screen back.
+    //
+    // The driver records the console it shows once at boot, and again only if it
+    // learns that text has the screen. The dump is taken there and holds text; the
+    // shell's `exit`, typed after it, ends the run.
+    //
+    // Single CPU and the same 300-second *inactivity* budget as its siblings.
+    QemuTest {
+        package: "tairix-test-text-return-qemu-aarch64",
+        binary: "tairix-test-text-return-qemu-aarch64",
+        target: "aarch64-unknown-none",
+        profile: Profile::Dev,
+        cpus: 1,
+        timeout: Duration::from_secs(300),
+        ram_mib: None,
+        disk_sectors: None,
+        netstack_peer: NetPeerMode::None,
+        display: VIRTIO_GPU,
+        crypto: false,
+        fs_disk: FsDisk::TextReturnRootDisk,
+        rtc_base: None,
+        keyboard: None,
+        typed_keys: &[
+            TypedStep::text(
+                AUTOLOAD_INPUT_KEY_MARKER,
+                AUTOLOAD_INPUT_ARMED_OCCURRENCES + 1,
+                UNLOCK_PASSPHRASE_LINE,
+            ),
+            TypedStep::text(AUTOLOAD_LOGIN_MARKER, 1, TEXT_RETURN_LOGIN_DIALOGUE),
+            TypedStep::text(VIRTIO_GPU_CONSOLE_SHOWN_MARKER, 2, "exit\n"),
+        ],
+        screendumps: &[ScreendumpPlan {
+            marker: VIRTIO_GPU_CONSOLE_SHOWN_MARKER,
+            occurrences: 2,
+            suffix: "text",
+            assert: assert_virtio_gpu_console_screendump,
+        }],
+        pointer_script: Some(log_out_pointer_script),
+        bounded_pointer_script: false,
+        cpu: None,
+        serial: &[],
+        expect: Expect::Pass,
+    },
     // `plans/FIX-DISPLAY-ACCELERATION.md` C: the virtio-gpu verticals, one per
     // port, each on a board whose only display is a virtio GPU — virtio-mmio
     // on the `virt` boards, virtio-PCI on `q35`. The console dump is keyed on
@@ -10448,10 +10564,12 @@ fn root_volume_components(t: &QemuTest, path: &str) -> Result<Vec<String>, Strin
 /// parses.
 fn login_type_plant(t: &QemuTest) -> Result<Option<(Vec<String>, String)>, String> {
     let settings = match t.fs_disk {
-        FsDisk::SvgTextRootDisk | FsDisk::ShaderRootDisk => tairix_sysconfig::SystemConfig {
-            login_type: tairix_sysconfig::LoginType::Text,
-            ..tairix_sysconfig::SystemConfig::default()
-        },
+        FsDisk::SvgTextRootDisk | FsDisk::TextReturnRootDisk | FsDisk::ShaderRootDisk => {
+            tairix_sysconfig::SystemConfig {
+                login_type: tairix_sysconfig::LoginType::Text,
+                ..tairix_sysconfig::SystemConfig::default()
+            }
+        }
         // The time vertical's server list lives on this same layer: `timed`
         // reads the store through the ordinary VFS, where `/System/Settings`
         // is the writable sub-mount the encrypted root backs, so a document
@@ -11368,6 +11486,9 @@ pub(crate) struct StoreSet {
     /// shared set plus the test-only `framestats` fixture bundle, which the
     /// seeded program-library catalog is derived from and so lists.
     apps_with_framestats: &'static [AppStoreFile],
+    /// The application/service bundles the switch-user vertical plants: the
+    /// shared set plus the test-only `seatgrab` fixture bundle.
+    apps_with_seatgrab: &'static [AppStoreFile],
     /// The application/service bundles the SVG-text vertical plants: the
     /// shared set plus the test-only `svgtext` fixture bundle.
     apps_with_svgtext: &'static [AppStoreFile],
@@ -11462,6 +11583,7 @@ fn stores_for(ctx: &Context, t: &QemuTest) -> Result<StoreSet, String> {
         pcemu: apps_with_pcemu,
         watchdog: apps_with_watchdog,
         framestats: apps_with_framestats,
+        seatgrab: apps_with_seatgrab,
         svgtext: apps_with_svgtext,
         shadercheck: apps_with_shadercheck,
     } = fixture_stores(ctx, t, arch, profile)?;
@@ -11517,6 +11639,7 @@ fn stores_for(ctx: &Context, t: &QemuTest) -> Result<StoreSet, String> {
         apps_with_pcemu,
         apps_with_watchdog,
         apps_with_framestats,
+        apps_with_seatgrab,
         apps_with_svgtext,
         apps_with_shadercheck,
         autoload_drivers,
@@ -11573,6 +11696,8 @@ struct FixtureStores {
     watchdog: &'static [AppStoreFile],
     /// The desktop-hover vertical's set.
     framestats: &'static [AppStoreFile],
+    /// The switch-user vertical's set.
+    seatgrab: &'static [AppStoreFile],
     /// The SVG-text vertical's set.
     svgtext: &'static [AppStoreFile],
     /// The Venus shader vertical's set.
@@ -11610,6 +11735,12 @@ fn fixture_stores(
         },
         framestats: match t.fs_disk {
             FsDisk::HoverRootDisk => super::image_apps::framestats_store_files(ctx, arch, profile)?,
+            _ => EMPTY,
+        },
+        seatgrab: match t.fs_disk {
+            FsDisk::SwitchUserRootDisk => {
+                super::image_apps::seatgrab_store_files(ctx, arch, profile)?
+            }
             _ => EMPTY,
         },
         svgtext: match t.fs_disk {
@@ -14647,8 +14778,11 @@ fn settings_window_layout(theme: &tairix_theme::Theme) -> tairix_controls::Frame
 /// through and a wake mailbox to be resumed on — because the plate opens
 /// upward from the bar, so a row the reconstruction left out would move every
 /// row above it.
+///
+/// `what` names the caller in the refusals.
 fn system_menu_aim(
     action: tairix_taskbar::SystemAction,
+    what: &str,
 ) -> Result<(tairix_geometry::Point, tairix_geometry::Point), String> {
     use tairix_input::PointerButton;
     use tairix_taskbar::{TaskbarInput, TaskbarResponse};
@@ -14664,7 +14798,7 @@ fn system_menu_aim(
         TaskbarResponse::OpenMenu(request) => request,
         other => {
             return Err(format!(
-                "settings script: a secondary press on the capsule asked for no menu: {other:?}"
+                "{what}: a secondary press on the capsule asked for no menu: {other:?}"
             ))
         }
     };
@@ -14672,8 +14806,8 @@ fn system_menu_aim(
         .iter()
         .find(|row| row.action == action)
         .map(|row| row.label)
-        .ok_or_else(|| format!("settings script: the system menu has no {action:?} row"))?;
-    let (_, row) = chain_plate_and_row(request.model, request.placement, label, "settings script")?;
+        .ok_or_else(|| format!("{what}: the system menu has no {action:?} row"))?;
+    let (_, row) = chain_plate_and_row(request.model, request.placement, label, what)?;
     Ok((capsule, rect_centre(row, label)?))
 }
 
@@ -14936,7 +15070,7 @@ fn reconstruct_settings_walk() -> Result<SettingsWalk, String> {
     let origin = Point::new(window.client.left(), window.client.top());
     let to_screen = |local: Point| settings_press(window, local, &theme);
 
-    let (capsule, settings_row) = system_menu_aim(SystemAction::Settings)?;
+    let (capsule, settings_row) = system_menu_aim(SystemAction::Settings, "settings script")?;
 
     let mut shell = Shell::new(
         tairix_wallpaper::DesktopSettings::default(),
@@ -15423,7 +15557,7 @@ fn reconstruct_saver_walk() -> Result<SaverWalk, String> {
     let to_screen = |local: Point| settings_press(window, local, &theme);
     let chosen = format!("screensaver.saver = {GOOD_SAVER}");
 
-    let (capsule, settings_row) = system_menu_aim(SystemAction::Settings)?;
+    let (capsule, settings_row) = system_menu_aim(SystemAction::Settings, "settings script")?;
     let mut shell = Shell::new(
         tairix_wallpaper::DesktopSettings::default(),
         tairix_settings::Board::default(),
@@ -16169,6 +16303,62 @@ fn resized_desktop_covered(
     .into_iter()
     .map(|rect| tairix_wm::output_reach(rect, resized.size, output))
     .collect()
+}
+
+/// Build the switch-user script: start the `seatgrab` fixture from the program
+/// library, step aside through *Switch User…* once it has been refused the screen,
+/// and log out once the desktop is back. Signing in is the keyboard's.
+///
+/// The pointer is each program's own to keep, so the one the login screen moves is
+/// not the desktop's, which comes back with its where it was left.
+fn switch_user_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    use tairix_qemu::MouseButton;
+    use tairix_taskbar::SystemAction;
+
+    const WHAT: &str = "switch-user script";
+    let shell = reconstructed_shell(&[super::image_apps::SEATGRAB_FIXTURE_CRATE])?;
+    let taskbar = shell.session().taskbar();
+    let bar = taskbar.layout(RECONSTRUCTION_SCALE);
+    let library_button = rect_centre(bar.library, "Library button")?;
+    let launch = LibraryClicks::to(
+        taskbar,
+        RECONSTRUCTION_SCALE,
+        &bundle_path(
+            tairix_abi::SYSTEM_COMMAND_STORE,
+            tairix_test_seatgrab::COMMAND,
+        ),
+        WHAT,
+    )?;
+    let (capsule, switch_user) = system_menu_aim(SystemAction::SwitchUser, WHAT)?;
+    let (_, log_out) = system_menu_aim(SystemAction::LogOut, WHAT)?;
+
+    let revealed = AUTOLOAD_DESKTOP_REVEALED_MARKER;
+    let mut pen = PointerPen::pinned_at_origin(revealed, ramfb_screen());
+    pen.click(revealed, 1, MouseButton::Primary, library_button);
+    launch.click(&mut pen, LIBRARY_SHOWN_MARKER, 1);
+    pen.click(
+        tairix_test_seatgrab::REFUSED_MESSAGE,
+        1,
+        MouseButton::Secondary,
+        capsule,
+    );
+    pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, switch_user);
+    pen.click(revealed, 2, MouseButton::Secondary, capsule);
+    pen.click(MENU_SHOWN_MARKER, 2, MouseButton::Primary, log_out);
+    Ok(pen.steps())
+}
+
+/// Build the script that logs out of the desktop once it is up.
+fn log_out_pointer_script() -> Result<Vec<tairix_qemu::PointerStep>, String> {
+    use tairix_qemu::MouseButton;
+    use tairix_taskbar::SystemAction;
+
+    let (capsule, log_out) = system_menu_aim(SystemAction::LogOut, "log-out script")?;
+    let revealed = AUTOLOAD_DESKTOP_REVEALED_MARKER;
+    let mut pen = PointerPen::pinned_at_origin(revealed, ramfb_screen());
+    pen.click(revealed, 1, MouseButton::Secondary, capsule);
+    pen.click(MENU_SHOWN_MARKER, 1, MouseButton::Primary, log_out);
+    Ok(pen.steps())
 }
 
 /// Build the desktop-hover script: launch the `framestats` fixture from the
@@ -19169,6 +19359,8 @@ fn fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<Option<FsImage>, Str
         | FsDisk::VirtioGpuRootDisk
         | FsDisk::VenusRootDisk
         | FsDisk::HoverRootDisk
+        | FsDisk::SwitchUserRootDisk
+        | FsDisk::TextReturnRootDisk
         | FsDisk::SvgTextRootDisk
         | FsDisk::ShaderRootDisk
         | FsDisk::StreamRootDisk
@@ -19203,6 +19395,7 @@ fn net_root_fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<FsImage, St
     let StoreSet {
         apps,
         apps_with_framestats,
+        apps_with_seatgrab,
         apps_with_svgtext,
         apps_with_shadercheck,
         autoload_drivers,
@@ -19230,8 +19423,12 @@ fn net_root_fs_disk_image(t: &QemuTest, stores: &StoreSet) -> Result<FsImage, St
         FsDisk::CaptureVirtioGpuRootDisk => (virtio_gpu_drivers, apps, CAPTURE_DISK_EXT),
         FsDisk::GreeterRootDisk => (autoload_drivers, apps, "greeter-root.img"),
         FsDisk::VirtioGpuRootDisk => (virtio_gpu_drivers, apps, "virtio-gpu-root.img"),
+        FsDisk::TextReturnRootDisk => (virtio_gpu_drivers, apps, "text-return-root.img"),
         FsDisk::VenusRootDisk => (venus_drivers, apps, "venus-root.img"),
         FsDisk::HoverRootDisk => (autoload_drivers, apps_with_framestats, "hover-root.img"),
+        FsDisk::SwitchUserRootDisk => {
+            (autoload_drivers, apps_with_seatgrab, "switch-user-root.img")
+        }
         FsDisk::SvgTextRootDisk => (autoload_drivers, apps_with_svgtext, "svgtext-root.img"),
         FsDisk::ShaderRootDisk => (virtio_gpu_drivers, apps_with_shadercheck, "shader-root.img"),
         FsDisk::StreamRootDisk => (net_only_drivers, apps_with_tcpecho, "stream-root.img"),
@@ -21342,6 +21539,14 @@ mod tests {
     /// Planted components are therefore relative to the **root** volume and
     /// keep the leading `System` segment.
     #[test]
+    fn the_desktop_is_started_from_the_shell_by_the_path_it_lives_at() {
+        assert_eq!(
+            super::TEXT_RETURN_LOGIN_DIALOGUE,
+            format!("root\nroot\n{}\n", tairix_abi::DESKTOP_RUN_PATH)
+        );
+    }
+
+    #[test]
     fn a_shell_driving_vertical_plants_its_text_login_on_the_root_volume() {
         let svgtext = enrolment_with(FsDisk::SvgTextRootDisk, "svgtext");
         let (components, conf) = login_type_plant(svgtext)
@@ -21987,6 +22192,46 @@ mod tests {
                 "{name}: the launch waits on every slot ahead of its own"
             );
         }
+    }
+
+    /// The switch-user vertical's two system-menu rows are two, its script leaves
+    /// the desktop only once the fixture has been refused the screen, and it signs in
+    /// at each login screen before the last.
+    #[test]
+    fn the_switch_user_script_leaves_and_returns_in_turn() {
+        use tairix_taskbar::SystemAction;
+        let aim = |action| super::system_menu_aim(action, "test").expect("the menu has it");
+        let (capsule, switch_user) = aim(SystemAction::SwitchUser);
+        let (again, log_out) = aim(SystemAction::LogOut);
+        assert_eq!(capsule, again);
+        assert_ne!(switch_user, log_out);
+
+        let steps = super::switch_user_pointer_script().expect("the script builds");
+        let clicks: Vec<(&str, u32)> = steps
+            .iter()
+            .filter(|step| matches!(step.action, tairix_qemu::PointerAction::Click(_)))
+            .map(|step| (step.ready_marker.as_str(), step.ready_occurrences))
+            .collect();
+        let revealed = super::AUTOLOAD_DESKTOP_REVEALED_MARKER;
+        assert_eq!(
+            clicks,
+            [
+                (revealed, 1),
+                (super::LIBRARY_SHOWN_MARKER, 1),
+                (super::LIBRARY_SHOWN_MARKER, 1),
+                (tairix_test_seatgrab::REFUSED_MESSAGE, 1),
+                (super::MENU_SHOWN_MARKER, 1),
+                (revealed, 2),
+                (super::MENU_SHOWN_MARKER, 2),
+            ]
+        );
+        let test = enrolment_with(FsDisk::SwitchUserRootDisk, "switch-user");
+        let signs_in = test
+            .typed_keys
+            .iter()
+            .filter(|step| step.marker == super::GREETER_READY_MARKER)
+            .map(|step| step.occurrences);
+        assert!(signs_in.eq([1, 2]));
     }
 
     /// The SVG-text vertical types the fixture's own command word and waits

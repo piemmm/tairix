@@ -8,7 +8,7 @@
 //! rest of the compositor keeps referring to `crate::surface::Surface`.
 
 use tairix_display::FrameRow;
-use tairix_raster::{blend_solid_span, blend_span, DitherRow};
+use tairix_raster::{blend_solid_span, blend_span, mix_span, DitherRow};
 
 use crate::color::Pixel;
 
@@ -45,6 +45,33 @@ pub(crate) fn blend_run(
         return 0;
     };
     blend_span(dst, src, factor, dither, column);
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// Lay `weight`/255 of the way from the first of `runs` to the second over the part of
+/// `dst` they reach, both beginning at screen column zero and `dst` at `dst_x`; report
+/// how many columns overlapped.
+pub(crate) fn mix_run(
+    dst: &mut [Pixel],
+    dst_x: i32,
+    (from, to): (&[Pixel], &[Pixel]),
+    weight: u8,
+    dither: DitherRow,
+) -> u64 {
+    let Some(Overlap {
+        dst,
+        taken,
+        column,
+        len,
+    }) = overlap(dst, dst_x, 0, from.len().min(to.len()))
+    else {
+        return 0;
+    };
+    let taken = taken..taken.saturating_add(len);
+    let (Some(from), Some(to)) = (from.get(taken.clone()), to.get(taken)) else {
+        return 0;
+    };
+    mix_span(dst, from, to, weight, dither, column);
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 

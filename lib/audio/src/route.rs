@@ -51,6 +51,18 @@ pub enum Room {
     Withheld,
 }
 
+impl Room {
+    /// What a record calls it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unclaimed => "unclaimed",
+            Self::Session(_) => "session",
+            Self::Withheld => "withheld",
+        }
+    }
+}
+
 impl From<DisplayLease> for Room {
     fn from(lease: DisplayLease) -> Self {
         if lease.live_generation().is_some() {

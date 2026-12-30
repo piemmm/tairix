@@ -182,6 +182,10 @@ impl<P: ConsolePort, S: GridSource> ConsoleWrite for FramebufferConsoleDevice<P,
         self.console.set_surface(surface);
     }
 
+    fn await_presenter(&self, coming: bool) {
+        self.console.await_presenter(coming);
+    }
+
     fn reclaim_surface(&self) {
         self.console.reclaim_surface();
     }
@@ -256,7 +260,7 @@ pub use layout::{console_layout, framebuffer_console0, FRAMEBUFFER_KEYBOARD};
 mod layout {
     use tairix_kernel_core::{ConsoleDevice, ConsoleInputQueue, SeatRegistry};
 
-    use super::FRAMEBUFFER;
+    use super::{CONSOLE, FRAMEBUFFER};
     #[cfg(kernel_isa = "aarch64")]
     use crate::aarch64::arch_wrapper::UART_ONLY_CONSOLES as SERIAL_CONSOLES;
     #[cfg(kernel_isa = "riscv64")]
@@ -296,10 +300,12 @@ mod layout {
     static SERIAL_SEAT_REGISTRY: SeatRegistry =
         SeatRegistry::new(&SERIAL_CONSOLES[0]).with_consoles(&SERIAL_CONSOLES);
 
-    /// The console list and the boot seat the port installs.
+    /// The console list and the boot seat the port installs, the seat told when
+    /// its text console takes a cleared screen back.
     #[must_use]
     pub fn console_layout() -> (&'static [ConsoleDevice], &'static SeatRegistry) {
         if FRAMEBUFFER.is_attached() {
+            CONSOLE.on_taken_back(|| FRAMEBUFFER_SEAT_REGISTRY.text_took_screen());
             (&FRAMEBUFFER_CONSOLES, &FRAMEBUFFER_SEAT_REGISTRY)
         } else {
             (&SERIAL_CONSOLES, &SERIAL_SEAT_REGISTRY)
@@ -321,7 +327,10 @@ mod layout {
 #[cfg(test)]
 mod tests {
     use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU32, Ordering};
 
+    use alloc::boxed::Box;
+    use tairix_abi::driver::display::DisplayFormat;
     use tairix_fbcon::port::LinearMap;
     use tairix_sync::NopInterruptControl;
 
@@ -374,5 +383,48 @@ mod tests {
             Some((30, 80))
         );
         assert_eq!(device.surface(), None, "no driver hosts it yet");
+    }
+
+    static SEATED: FramebufferConsole<HostPort, HeapGrids> = FramebufferConsole::new();
+
+    /// What the seat says of a hand-over reaches the screen itself: dark while the
+    /// next presenter is on its way, whatever is written, and lit by that once
+    /// nobody is.
+    #[test]
+    fn a_screen_handed_over_is_dark_until_the_seat_says_nobody_is_coming() {
+        const SIDE_PX: u32 = 64;
+        const PIXELS: usize = (SIDE_PX * SIDE_PX) as usize;
+        let screen: &'static [AtomicU32; PIXELS] =
+            tairix_kernel_core::forever(Box::new([const { AtomicU32::new(0) }; PIXELS]));
+        let placement = ConsoleSurface {
+            phys: 0x4000_0000,
+            mode: DisplayMode {
+                width_px: SIDE_PX,
+                height_px: SIDE_PX,
+                stride_bytes: SIDE_PX * 4,
+                format: DisplayFormat::Bgra8888,
+            },
+            kernel_owned: false,
+        };
+        // SAFETY: nothing has called the console yet, and `screen` is memory of
+        // the mode's extent, writable through its atomics and the console's
+        // alone to write, for ever.
+        assert!(unsafe { SEATED.publish(NonNull::from(screen).cast(), placement) });
+        assert!(SEATED.attach(None));
+        let device = FramebufferConsoleDevice::new(&SEATED);
+        let dark = || {
+            let ground = screen[0].load(Ordering::Relaxed);
+            screen
+                .iter()
+                .all(|pixel| pixel.load(Ordering::Relaxed) == ground)
+        };
+
+        device.set_surface(Surface::Hidden);
+        device.await_presenter(true);
+        device.set_surface(Surface::Blank);
+        assert_eq!(device.write_output(b"x"), Ok(1));
+        assert!(dark());
+        device.await_presenter(false);
+        assert!(!dark());
     }
 }

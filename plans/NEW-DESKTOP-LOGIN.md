@@ -36,9 +36,15 @@ Every `lib/abi` change regenerates the C header
 | G6 | `ScreenLock` composes `lib/greeter` | done |
 | G7 | Docs and README matrix | done |
 | G7.1 | QEMU verticals: 1 (a graphical boot reaches the greeter) | done |
-| G7.2 | QEMU verticals: 2–4 (authenticate, log out, switch accounts); its harness also carries the two-session audio vertical (`plans/SOUND.md` SND13.1) | planned |
+| G7.2 | QEMU verticals: 2 and 3 (authenticate, log out), and 4 for one account (switch away and back) | done |
+| G7.3 | QEMU verticals: 4 between two accounts; its harness also carries the two-session audio vertical (`plans/SOUND.md` SND13.1) | planned |
 | G8 | Text session boundary: `terminal_purge` + `session_ended` | done |
 | G9 | The ribbon of light behind the login column, and the screen's sleep after thirty idle minutes | done |
+| G10 | The desktop started with the verdict, made ready while the login screen fades and called once the screen is free (G4.2) | done |
+| G11 | The wallpaper up as the desktop appears on every machine, not only one that decodes it inside the login screen's fade (G4.5) | planned |
+| G12 | The screen given to one session at a time, and nobody called to it before the last has left (G4.2, G5.1; `plans/DISPLAY.md` D14) | done |
+| G13 | The login screen made ready before its call, as a desktop is (G4.2) | planned |
+| G14 | The login screen says why the last desktop could not be started (G4.2) | planned |
 
 ## Terminology
 
@@ -362,20 +368,19 @@ login screen's — it opens on the chooser.
     directions rather than two: `AuthSurface::begin_entry_fade` opens it off
     full black as the screen arrives, and `begin_session_fade` closes it to
     opaque as the screen leaves. There is deliberately no second fade type.
-    - *Arriving.* The service calls `begin_entry_fade` before its opening
+    - *Arriving.* The service begins the entry fade before its opening
       present, so the very first frame the display ever receives is full
       black and the chooser appears out of it. That is what makes the whole
       cycle symmetric (chooser in → login → chooser to black → desktop from
       black → log out → desktop to black → chooser in again), and at first
       boot it covers the kernel text console's pixels in one step instead of
       replacing them with a chooser. Only the *leaving* direction is modal:
-      `session_fade_begun` is direction-aware, so neither input handling nor
-      the pointer stops for an arriving screen and a user may pick an account
+      `session_fade_begun` is direction-aware, so input handling does not
+      stop for an arriving screen and a user may pick an account
       and type while it is still appearing. The arriving veil is **dropped**
-      the frame it uncovers, so no fully-transparent fill is blended
-      thereafter.
+      once it has lifted, so an arrived screen asks for no frame for it.
     - *Leaving.* On a verified secret, before the process exits. The
-      authority starts the session on that exit, so a screen that has already
+      authority calls the desktop to the screen on that exit, so a screen that has already
       gone black is what lets the desktop reveal from black over it without a
       seam — and it is why the fade must complete first. A secret accepted
       mid-arrival leaves from the strength the veil had reached, so the
@@ -614,19 +619,19 @@ record, and never carried in a reply.
 authority starts the session on its own loop, so the greeter can never
 choose *which* program runs as the authenticated user.
 
-That ordering is also what makes the hand-over seamless, and it is seamless
+The hand-over is seamless
 in **both** directions. The greeter fades its screen to black and only then
-exits; the authority starts the desktop on that exit; the desktop **reveals
-from black** over the same `SessionFade` duration, applied by the compositor
-at the one point composed pixels become the scan-out frame. Going the other
+exits; the authority calls the desktop to the screen on that exit; the desktop
+**reveals from black** over the same `SessionFade` duration, applied by the
+compositor at the one point composed pixels become the scan-out frame. Going the other
 way, the desktop **dissolves back into that black** before it releases the
 seat — on log out, and on the fast-user-switch step-aside — and the greeter
 the authority brings back appears out of it. The two halves never negotiate:
 each simply animates its own second of the same continuous transition, which
-is why neither needs to know about the other. The reveal is why the
-compositor's hardware-layer path declines while it runs: a layer the display
-scans out directly never passes through the dimming, so an accelerated frame
-would appear at full brightness and lose the fade.
+is why neither needs to know about the other. Where the display's layers take an
+opacity, both ends of the hand-over are that opacity and neither draws a pixel
+for it: the compositor shows its one frame at the reveal's strength, and the
+greeter shows its own at the veil's.
 
 The desktop side is `ScreenFade` (`userland/gui/session/src/fade.rs`), one
 `tairix_theme::Fade` over the compositor's screen reveal, turned around by
@@ -697,11 +702,46 @@ loop {
 ```
 
 A graphical round: start the greeter → serve `session-v1` until it reports
-`Accepted` and exits → bring the target session to the foreground → wait →
+`Accepted`, start that account's desktop then, and go on serving until the
+greeter exits → bring the target session to the foreground → wait →
 loop. A greeter that dies without accepting is restarted; three consecutive
 failures degrade the round to the text login with the reason on stderr and
 in the log (§2.24), so a broken greeter can never leave the machine
-unusable.
+unusable. A desktop that could not be started has its reason on the text console,
+the seat left to nobody for it, until the next login screen has the screen about a
+second later; that login screen is to say it too, handed the reason as it is started
+(G14).
+
+The desktop is started with the verdict because the greeter keeps the seat for
+the second its fade takes, and a desktop has about as long to go before its first
+frame: its program to load, the stores to read, itself to lay out. It is started
+with `SESSION_WHEN_CALLED` and a pipe for its standard input, and given the seat.
+Given it, a program may ask what its display runs before it takes it
+(`plans/DISPLAY.md` D14), so the desktop is laid out for its screen, its settings in
+force and its wallpaper asked for, before it waits on the pipe and takes the seat
+(`Seating`, `userland/gui/session/src/run.rs`). What is left for the dark is the
+lease, the display's frames, the first present and the seat's own rendezvous, and
+`DESKTOP_REVEALED` tells how long that took (`dark_us`). One byte, sent once the
+greeter has gone, calls it to the screen; an end with none lets it go, and the seat
+is nobody's again. `tairix_login::Ahead` holds the rule: at most one desktop waits,
+for the account the greeter named last, and none for an account that resumes a
+session. It is a pipe rather than the wake mailbox because a message to a mailbox
+not yet bound is lost, and a byte in a pipe is not.
+
+The greeter is started and given the seat the same way: the
+kernel admits only the process the seat is given to (`plans/DISPLAY.md` D14), so
+nothing else can take the screen as its last holder lets it go. It makes nothing
+before its call yet. The accounts it shows are the authority's to list, and the
+authority waits for the seat with nothing served meanwhile, so a greeter that is to
+be ready first needs that wait to serve `session-v1` (G13). A text login has no call
+to wait for and is given the seat with its spawn, for its whole session.
+
+Nobody is called to a screen still held. A desktop stepping aside plays its fade
+after the verdict, for a second, and a greeter loads in a fraction of that: called
+at once, it would find the seat busy, and three such would degrade the round to the
+text login. So the greeter loads meanwhile and is called once the lease has ended,
+or once `SESSION_LEAVE_GRACE` has passed and the authority has revoked it
+(`tairix_login::seat::clear`).
 
 ### G4.3 Availability
 
@@ -724,6 +764,18 @@ that lands mid-typing is weighed at the next untouched prompt. A text round
 the graphical round degraded to (G4.2) never gives way, so a failing greeter
 is not restarted by display moves. A console the wait-set cannot watch keeps
 the plain bounded read.
+
+### G4.5 The wallpaper before the screen
+
+A desktop started ahead (G4.2) asks for its wallpaper as soon as it has its
+settings, a fraction of a second before it is called. One decoded and fitted by then
+is there from the first frame; a later one dissolves in over the plain ground
+(`paper_unseen_screen`). A Pi 4 takes about a second over the shipped 4K picture, so
+there it arrives while the screen fades in. What closes that is the fitted picture
+kept from the last login in the session's own store, by picture, content
+generation, fit and screen, and read in place of the decode: eight megabytes at
+1080p, where the shipped picture is read, decoded and fitted in about a second. To
+be measured there first: a card gives a program some sixteen megabytes a second.
 
 ## G5. Fast user switching
 
@@ -750,8 +802,10 @@ the two cannot disagree.
 3. It keeps running: its apps keep running, its window server keeps
    answering, it simply presents nothing and parks on its wake mailbox with
    no timeout.
-4. The authority's round returns to the login screen, leaving the entry in
-   the table. Before each round it reaps any background session that has
+4. The authority gives the seat to nobody and its round returns to the login
+   screen, leaving the entry in
+   the table: from here nothing of that session's can take the screen until its
+   next call. Before each round it reaps any background session that has
    exited and forgets its entry, so one that dies while switched away
    neither lingers as a zombie nor reads as live.
 
@@ -776,7 +830,8 @@ When the greeter reports `Accepted` for an account that already has a live
 session, the authority does **not** start a second one. It:
 
 1. waits for the greeter to exit (which frees the seat);
-2. wakes the background session through its **wake mailbox** —
+2. gives the background session's process the seat, and wakes it through its
+   **wake mailbox** —
    `session_wake_endpoint(pid)`: the session's own never-reused task id under
    a fixed high tag, so every session binds a distinct, collision-free,
    unreserved id and no new kernel namespace is invented. The session holds
@@ -792,9 +847,9 @@ entry and the round returns to the login screen rather than starting a
 second desktop for one account.
 
 The wake message carries no authority: it says "you are foreground", and the
-kernel's own seat exclusivity is what actually decides who may present. A
-session that finds the seat busy fails closed and reports rather than
-spinning.
+kernel's own rule — whom the seat is given to, and that one process holds it — is
+what actually decides who may present. A session refused the seat fails closed and
+reports rather than spinning.
 
 ### G5.3 Guarantees
 
@@ -866,16 +921,22 @@ mounted and its settings store answered "no configuration" rather than "not
 here". The sibling autoload verticals plant `os.loginType text` precisely
 because their scripts drive a shell.
 
-**2–4.** These need what 1 deliberately does not: a scripted
-authentication at the login screen (a pointer script selecting a tile and
-typed credentials reaching the greeter's own field, not the console
-type-ahead the unlock prompt drains), and then screendump assertions over
-the desktop that follows. Vertical 2 MUST assert on *content*, not merely
-that a frame arrived: readable text present, the ribbon drawn rather than a
-flat colour, and a pointer visible — the three things a host suite cannot
-see. The harness for all of it now exists (`ramfb`, virtio
-keyboard/mouse, `ScreendumpPlan`, `pointer_script`), so what remains is the
-verticals themselves, not infrastructure.
+**2 and 3, and 4 for one account.** Every desktop vertical signs in at the login
+screen — Enter on the focused tile, then the password, typed once `SCREEN_READY`
+says the screen is listening — and dumps the desktop that follows.
+`tairix-test-switch-user-qemu-aarch64` runs a whole turn of it: sign in, *Switch
+User…*, sign in again at the login screen that comes back, the same desktop back on
+the screen (dumped once `DESKTOP_REVEALED` says so again), *Log Out*, and the login
+screen once more. The guest follows the screen changing hands by the kernel's own
+`SEAT_GIVEN` records — a login screen, a desktop, nobody, a login screen, that same
+desktop, a login screen — so a second desktop started for the account, or a session
+that kept a claim on the screen it left, fails the run. Meanwhile the `seatgrab`
+fixture, left running in the session, asks for the screen fifty times a second: one
+success fails the run, and so does a run in which it was never refused while the
+session was off the screen.
+
+**4 between two accounts** needs a second account on the disk the desktop verticals
+share, which is chosen by name rather than as the focused tile.
 
 ## G8. The terminal a text session leaves behind
 

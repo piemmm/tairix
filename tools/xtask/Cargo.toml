@@ -567,6 +567,9 @@ tairix-test-wlanap = { path = "../../tests/wlanap", version = "=0.0.0" }
 # `default-features = false`: the fixture's `program` feature (its `Run`
 # binary's userland runtime) is for its freestanding cross-compile only.
 tairix-test-framestats = { path = "../../tests/integration/framestats_program", version = "=0.0.0", default-features = false }
+# The `seatgrab` fixture's name and first record, which the switch-user script
+# launches and waits for; without its `Run` binary's runtime, as above.
+tairix-test-seatgrab = { path = "../../tests/integration/seatgrab_program", version = "=0.0.0", default-features = false }
 # The kernel/ipc audit vocabulary: the AW3 vertical's markers key on the
 # `MessageDelivered` / `CallReplied` records the kernel emits for the
 # window channel — the shared definitions, never literals.

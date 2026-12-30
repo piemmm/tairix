@@ -140,8 +140,12 @@ pub struct FramebufferConsole<P: ConsolePort, S: GridSource> {
     /// A fatal reclaim found the lock held, so the report's first paint
     /// takes the screen back.
     reclaim_owed: AtomicBool,
+    /// A fatal report has the scan-out, for good.
+    reported: AtomicBool,
     /// Called once rows become owed to a host that tracks them.
     damage_hook: FnCell<fn()>,
+    /// Called when a program's output takes a cleared scan-out back.
+    taken_back_hook: FnCell<fn()>,
     port: PhantomData<fn() -> (P, S)>,
 }
 
@@ -169,7 +173,9 @@ impl<P: ConsolePort, S: GridSource> FramebufferConsole<P, S> {
             lock: IrqSafeSpinLock::new(()),
             paint_lock: AtomicU8::new(PAINT_LOCKED),
             reclaim_owed: AtomicBool::new(false),
+            reported: AtomicBool::new(false),
             damage_hook: FnCell::empty(),
+            taken_back_hook: FnCell::empty(),
             port: PhantomData,
         }
     }
@@ -278,6 +284,15 @@ impl<P: ConsolePort, S: GridSource> FramebufferConsole<P, S> {
     /// host that tracks them.
     pub fn on_damage(&self, hook: fn()) {
         self.damage_hook.install(hook);
+    }
+
+    /// Call `hook` whenever a program's output takes back a scan-out cleared for
+    /// a hand-over, which ends that hand-over.
+    ///
+    /// Called under the render lock, so that it is said of this clearing and
+    /// never of a later one: `hook` may take no lock.
+    pub fn on_taken_back(&self, hook: fn()) {
+        self.taken_back_hook.install(hook);
     }
 
     /// Host the console on the surface the kernel reaches at `base`, re-cutting it
@@ -439,17 +454,28 @@ impl<P: ConsolePort, S: GridSource> FramebufferConsole<P, S> {
 
     /// Give the scan-out to whoever the boot seat says owns it. Waits for a
     /// concurrent write, because a skipped hide would leave the console
-    /// painting over a session's frame.
+    /// painting over a session's frame. A fatal report's screen is nobody's to
+    /// give.
     pub fn set_surface(&self, surface: Surface) {
         if !self.is_active() {
             return;
         }
         let owed = {
             let _guard = self.lock.lock();
+            if self.reported.load(Ordering::Relaxed) {
+                return;
+            }
             // SAFETY: render lock held.
             unsafe { (*self.slot.get()).as_mut() }
                 .is_some_and(|state| apply_surface::<P, S::Grid>(state, surface))
         };
+        self.notify(owed);
+    }
+
+    /// Say whether the presenter a cleared scan-out is cleared for is on its way
+    /// ([`TextConsole::await_presenter`]).
+    pub fn await_presenter(&self, coming: bool) {
+        let owed = self.paint(|console, pixels| console.await_presenter(pixels, coming));
         self.notify(owed);
     }
 
@@ -463,13 +489,15 @@ impl<P: ConsolePort, S: GridSource> FramebufferConsole<P, S> {
         }
     }
 
-    /// Take the scan-out back for a fatal report. The lock may be held by the
+    /// Take the scan-out back for a fatal report, for good: a CPU still running
+    /// may be about to give it away. The lock may be held by the
     /// reporting CPU itself, so a contended reclaim is not waited for: it is
     /// owed to the report's first paint instead.
     pub fn reclaim_surface(&self) {
         if !self.is_active() {
             return;
         }
+        self.reported.store(true, Ordering::Relaxed);
         let Some(_guard) = self.lock.try_lock() else {
             self.reclaim_owed.store(true, Ordering::Release);
             return;
@@ -572,7 +600,13 @@ impl<P: ConsolePort, S: GridSource> FramebufferConsole<P, S> {
         // ever withdrawn. A console with no scan-out to paint gets no slice,
         // so no reference into a session's surface is formed.
         let surface: &mut [u32] = scanout.map_or(&mut [], |scanout| unsafe { pixels(scanout) });
+        let cleared = console.surface() == Surface::Blank;
         let band = op(console, surface);
+        if cleared && console.surface() == Surface::Shown {
+            if let Some(hook) = self.taken_back_hook.load() {
+                hook();
+            }
+        }
         let owed = match (band, scanout) {
             (Some(band), Some(scanout)) => {
                 publish_band::<P>(scanout, band);

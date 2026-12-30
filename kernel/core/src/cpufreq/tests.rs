@@ -15,7 +15,9 @@ use tairix_arch_api::{CoreClock, CoreClockSupport};
 use tairix_kernel_sec::ProcessId;
 
 use super::domain::{self, TargetWaiter};
-use super::governor::{MAX_HOLD_NS, RESPONSE_WINDOW_NS, UTIL_ONE};
+use super::governor::{
+    MAX_HOLD_NS, RESPONSE_WINDOW_NS, SESSION_BOOST_NS, START_BOOST_NS, UTIL_ONE,
+};
 use super::{estimate, note_active, note_idle};
 use crate::cpu_state;
 
@@ -576,6 +578,127 @@ fn a_program_launch_is_served_at_full_speed_from_an_idle_machine() {
                 .target_hz,
             limits.max_hz
         );
+    });
+}
+
+/// The rate asked for at `now_ns`, once whatever a later review would change by then
+/// has been: the last one published.
+fn asked_at(handle: u64, seq: u64, now_ns: u64) -> (u64, u64) {
+    let waiter = ScriptedWaiter::at(now_ns);
+    // A sequence no publication has reached reads back what stands.
+    let target = domain::wait(DRIVER, handle, u64::MAX, &waiter).expect("a target");
+    assert!(target.seq >= seq);
+    (target.target_hz, target.seq)
+}
+
+/// A program is loaded at full speed however long its volume takes, every CPU idle
+/// throughout, and given its first moments at it too; then the machine quiets.
+///
+/// Regression: the maximum was held for a tenth of a second from the launch, and with
+/// the hold at the top for six tenths more, and a program on a slow volume takes longer.
+#[test]
+fn a_load_is_served_at_full_speed_however_long_it_takes() {
+    let limits = stepped_range();
+    let start = 1_000_000;
+    with_mechanism(limits, start, |handle| {
+        governed_cpus_idle(start);
+        let quiet = ScriptedWaiter::at(start);
+        let (settled_at, seq) = settle(handle, &quiet, &limits);
+        assert_eq!(settled_at, limits.min_hz);
+
+        let clock = AtomicU64::new(quiet.now_ns() + 1_000);
+        let now = || clock.load(Ordering::Relaxed);
+        domain::note_launch(now());
+        let loading = domain::Loading::begin(now);
+        let (raised_to, seq) = asked_at(handle, seq, now());
+        assert_eq!(raised_to, limits.max_hz);
+        // Nothing but the load's end moves it, so the waiter parks with no deadline.
+        let parked = ScriptedWaiter::at(now());
+        assert_eq!(
+            domain::wait(DRIVER, handle, seq, &parked),
+            Err(Errno::Interrupted)
+        );
+        assert!(parked.settled(), "no wakeup is armed while it loads");
+
+        for _ in 0..30 {
+            clock.fetch_add(MAX_HOLD_NS, Ordering::Relaxed);
+            assert_eq!(asked_at(handle, seq, now()), (limits.max_hz, seq));
+        }
+        drop(loading);
+        let loaded_at = now();
+        assert_eq!(
+            asked_at(handle, seq, loaded_at + START_BOOST_NS - 1),
+            (limits.max_hz, seq),
+            "its first moments"
+        );
+        let after = ScriptedWaiter::at(loaded_at + START_BOOST_NS);
+        assert_eq!(settle(handle, &after, &limits).0, limits.min_hz);
+        assert!(after.settled(), "and then nothing is armed");
+    });
+}
+
+/// While programs load side by side the maximum is held until the last of them is
+/// loaded, whatever order they end in.
+#[test]
+fn programs_loaded_side_by_side_are_each_loaded_at_full_speed() {
+    let limits = stepped_range();
+    let start = 1_000_000;
+    with_mechanism(limits, start, |handle| {
+        governed_cpus_idle(start);
+        let clock = AtomicU64::new(start);
+        let now = || clock.load(Ordering::Relaxed);
+        let (first, second) = (domain::Loading::begin(now), domain::Loading::begin(now));
+        drop(first);
+        clock.fetch_add(10 * START_BOOST_NS, Ordering::Relaxed);
+        let (still, seq) = asked_at(handle, 0, now());
+        assert_eq!(still, limits.max_hz, "the second is being loaded yet");
+        drop(second);
+        clock.fetch_add(START_BOOST_NS + MAX_HOLD_NS, Ordering::Relaxed);
+        assert!(asked_at(handle, seq, now()).0 < limits.max_hz);
+    });
+}
+
+/// A program loaded as the mechanism is bound is loaded at full speed from then.
+#[test]
+fn a_load_begun_before_the_mechanism_is_bound_is_still_a_load() {
+    let limits = stepped_range();
+    let clock = AtomicU64::new(1_000);
+    let now = || clock.load(Ordering::Relaxed);
+    // Under the lock, so no concurrent test's mechanism is the one it begins under.
+    super::with_mechanism_lock(|| {
+        assert!(!domain::is_bound());
+        let loading = domain::Loading::begin(now);
+        super::bound_while_locked(DRIVER, limits, 2_000, |handle| {
+            governed_cpus_idle(2_000);
+            clock.store(20 * MAX_HOLD_NS, Ordering::Relaxed);
+            assert_eq!(asked_at(handle, 0, now()).0, limits.max_hz);
+            drop(loading);
+            clock.fetch_add(START_BOOST_NS + MAX_HOLD_NS, Ordering::Relaxed);
+            assert!(asked_at(handle, 1, now()).0 < limits.max_hz);
+        });
+    });
+}
+
+/// A session taking a screen has the maximum while it brings its desktop up, though
+/// every CPU is idle between what it reads.
+#[test]
+fn a_session_taking_a_screen_is_brought_up_at_full_speed() {
+    let limits = stepped_range();
+    let start = 1_000_000;
+    with_mechanism(limits, start, |handle| {
+        governed_cpus_idle(start);
+        let quiet = ScriptedWaiter::at(start);
+        let (_, seq) = settle(handle, &quiet, &limits);
+        let taken_at = quiet.now_ns() + 1_000;
+        domain::note_session(taken_at);
+        let (raised_to, seq) = asked_at(handle, seq, taken_at);
+        assert_eq!(raised_to, limits.max_hz);
+        assert_eq!(
+            asked_at(handle, seq, taken_at + SESSION_BOOST_NS - 1),
+            (limits.max_hz, seq)
+        );
+        let after = ScriptedWaiter::at(taken_at + SESSION_BOOST_NS);
+        assert_eq!(settle(handle, &after, &limits).0, limits.min_hz);
     });
 }
 

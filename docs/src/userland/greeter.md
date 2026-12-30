@@ -54,7 +54,7 @@ ceiling's own tests pin each absence:
   decodes no untrusted image, so it starts no process of any kind: it cannot
   start the session it is authenticating for, and can never choose *which*
   program runs as the authenticated user. The authority starts that on its
-  own loop after the greeter exits.
+  own loop.
 - **No `CAP_IPC_BIND_PRIVILEGED`.** It serves nothing and binds no reserved
   rendezvous; it is only ever a *client* of the session and display
   endpoints.
@@ -63,58 +63,83 @@ Compromising it therefore yields a screen, not an account.
 
 ## Bring-up
 
-1. **Acquire the boot seat's exclusive lease.** A seat already held means
-   there is no screen to own.
-2. **Query the display's output** and size the scan-out from it. With no
+1. **Wait on standard input to be called to the screen**
+   (`tairix_display::called_to_the_screen`). The login service calls once nobody
+   else holds the screen, and closes the pipe to let the program go instead.
+2. **Acquire the boot seat's exclusive lease**, which the login service gave this
+   process as it started it. A seat it was not given, or lost since, means there is
+   no screen to own.
+3. **Query the display's output** and size the scan-out from it. With no
    output connected the greeter parks on the display's output announcement
    until one arrives.
-3. **Take the frames the display allocates** for it
+4. **Take the frames the display allocates** for it
    (`tairix_display::establish_display`), mapping each one the driver
    grants, so a frame is presented by naming a buffer rather than copying
    pixels through IPC.
-4. **Page the offerable accounts** off the authority's `session-v1`
+5. **Page the offerable accounts** off the authority's `session-v1`
    endpoint into chooser tiles. The walk is bounded three ways — by the
    `total` the first page announced, by a ceiling of eight pages' worth of
    tiles, and by the offset having to advance every round — because the
    authority's answer is input like any other; a page that repeats an
    offset, overruns the total, or never says it is last ends the walk
    rather than spinning.
-5. **Start the authority's worker**, the thread every offered secret goes to
+6. **Start the authority's worker**, the thread every offered secret goes to
    the session authority on, and add its wake to the wait set. The authority
    derives a key from every secret on purpose — about a second on a Pi 4 — so
    the screen asks and goes on drawing; the answer wakes the loop, which
    adopts it. A kernel that grants no thread, or no way to wait on its wake,
    leaves each check on the screen's own thread, audited `AUTHORITY_ON_LOOP`:
    the screen then pauses for every answer, slower and never wrong.
-6. **Raise the ribbon of light** behind the column, painted whole once.
-7. **Open**: put the chrome up and begin the entry fade, so the first frame
+7. **Raise the ribbon of light** behind the column, painted whole once.
+8. **Open**: put the chrome up and begin the entry fade, so the first frame
    the display receives is full black.
-8. **Paint that frame** and audit `SCREEN_READY`.
-9. **Park**, which uncovers the chooser out of the black.
+9. **Paint that frame** and audit `SCREEN_READY`.
+10. **Park**, which uncovers the chooser out of the black.
 
 The output can move while the screen is up (`plans/DISPLAY.md` D12): the
 greeter parks on its announcement beside the seat's input. With no output it
 presents nothing; with one, frames are established afresh — the output may
 be a new sink, or a restarted display service holding none of the old ones —
 and a new mode rebuilds the screen in place, keeping the account chosen and
-anything typed, and painting the whole of it.
+anything typed, and painting the whole of it. A new configuration lights the
+display, so a screen that had put it to sleep counts as awake again, and puts
+it back to sleep at once if its idle wait is up.
 
 A verified secret fades the screen to black and then exits `0`, which also
-releases the seat: the authority is watching for that exit and starts the
-session itself. Exiting rather than lingering is deliberate — the seat
+releases the seat: the authority is watching for that exit, and calls the desktop
+it started with the verdict to the screen ([the graphical
+round](./login.md#the-graphical-round)). Exiting rather than lingering is
+deliberate — the seat
 hand-off then has one mechanism (the kernel's reclaim on exit), no lease
 transfer is needed, and a login screen cannot hold the screen behind a
 running desktop. The release is owner-checked on every exit path, and a lease
 already lost refuses with a typed error that is ignored rather than
 escalated.
 
+## How a frame reaches the display
+
+The screen keeps no frame of its own. What a round owes is drawn straight into
+the frame the display scans next (`Presenter::present_drawn`), together with
+whatever that frame missed while another was shown, so nothing is drawn once and
+copied after. A display still reading its last frame is shown the next once that
+latches; what changed meanwhile stays owed, the ribbon's strips among it.
+
+A fade is the strength that frame is *shown* at. A display whose layers take an
+opacity (`AccelCaps::per_layer_opacity`) is told a new one at each step, and no
+pixel is drawn or moved for it; only what really changed meanwhile is — the
+ribbon behind a screen still arriving, a marker's dots. Any other display is
+drawn the whole screen dimmed at every step, and so is one that states an
+opacity and then refuses the stack. Either way the pointer dims with the screen
+it lies on. The black a sleeping display is left on is the same thing at no
+strength at all.
+
 ## The fade in from black
 
 The screen this process inherits is black — cleared by the seat hand-over
 from whichever session released it, or, at first boot, showing the kernel
-text console. So the chooser does not snap on: `begin_entry_fade` is called
-*before* the opening present, which makes that first frame full black and
-lets the chooser appear out of it as the park loop runs. Nothing else is
+text console. So the chooser does not snap on: `LoginScreen::open` begins the
+surface's entry fade before anything is shown, which makes the first frame full
+black and lets the chooser appear out of it as the park loop runs. Nothing else is
 needed for it — `refresh` steps the veil and `park_timeout` folds its next
 frame, exactly as for every other animation — and under reduced motion the
 fade is over before it begins, so the screen simply opens on the chooser.
@@ -140,13 +165,11 @@ duration caps it, so even a clock that stopped leaves; a seat that stops
 delivering or a wait that fails returns at once; a refused present is ignored
 exactly as on any other frame. Every one of those paths still exits `0`.
 
-The seat is drained each round but nothing is applied — unread input reads
-ready forever and would spin the park, and a keystroke must not re-open a
-prompt whose answer is already accepted. The pointer leaves with the screen for
-the same reason: it is an affordance for a screen that has stopped answering,
-so from the first veiled frame it is simply not drawn rather than left bright
-over the black. Under reduced motion the duration is zero, so the screen leaves
-immediately with no extra present.
+The seat is drained each round but no key or press is applied — unread input
+reads ready forever and would spin the park, and a keystroke must not re-open a
+prompt whose answer is already accepted. The pointer goes on following the hand
+and fades with the screen. Under reduced motion the duration is zero, so the
+screen is black in one frame and leaves on it.
 
 ## How it parks
 
@@ -178,18 +201,17 @@ keystroke uploads a small rectangle rather than a screen.
 A wake also drains a whole burst before it draws. Every waiting keyboard,
 pointer and touch record is applied and only *owes* the frame what it
 changed; the round's clock, lockout and ribbon steps owe theirs too, and the
-round then paints the surface at most once, composes what is owed once, and
-calls the display once with what it composed, because a paint is a whole
+round then paints the surface at most once, draws what is owed once, and
+calls the display once, because a paint is a whole
 surface, a present is a round trip to the display service, and a moving
 mouse or a repeating key delivers records far faster than a screen
-refreshes. That call names up to eight disjoint rectangles
-(`DamageList::fitted`, merging the pair that over-covers least beyond
+refreshes. Each change keeps its own rectangle, and the call names up to eight
+of them (`DamageList::fitted`, merging the pair that over-covers least beyond
 that), so changes far apart — the ribbon's strips across the screen, a
 field and a clock — present as themselves rather than as the box between
-them, and only damage that covers the screen is a whole present. A round
-that changed nothing calls nothing; a verified secret stops the drain there
-and then, and what the records before it changed is presented before the
-fade begins.
+them. A round that changed nothing calls nothing; a verified secret stops the
+drain there and then, and what the records before it changed is on the fade's
+first frame.
 
 ## The pointer
 
@@ -210,7 +232,7 @@ read, and folds the recogniser's next deadline into the park.
 
 The pointer is also drawn, which is what makes it usable: the built-in
 `Arrow` from [`lib/cursor`](../desktop/cursors.md) is rasterised **once** at
-start-up for the active UI scale, and it is **sampled over the surface as
+start-up for the active UI scale, and it is **laid over the surface as
 the frame is composed** rather than painted into it, so it is on top of
 everything the surface drew and the pixels beneath it are still there when
 it moves off them. Motion presents the union of the cursor's old and new
@@ -227,26 +249,13 @@ content changes — a keystroke, a verdict, a countdown, a clock tick, a
 chooser tile taking the focus, a ribbon being raised — so a report that
 slides the pointer over an unchanged screen re-composes a cursor-sized patch
 of pixels that already exist and paints nothing. Motion that does change
-something merges the two rectangles and pays exactly one paint for the
+something pays exactly one paint for the
 report, never one per surface event it expanded into.
 
 The **buffer** is kept too, not just its contents: a paint writes every pixel,
 so it is painted in place rather than allocated afresh. An animated frame would
 otherwise map, zero and unmap a screenful of pixels to draw the same picture
 one step on.
-
-The veil is the case that pays for both. It is a flat black field over
-everything, so it is applied where the surface is blitted into the frame rather
-than painted into it — a fade step is one blit of a surface nobody repainted.
-
-The one thing that stops it being drawn is the screen leaving. Because the
-veil is applied to what is under the cursor and the cursor is sampled over the
-top, a drawn arrow would stay at full brightness all the way down to black; so the
-screen hands the composer no cursor at all once the fade begins. That first
-veiled frame covers the whole screen, which is what paints the arrow out
-where it sat. Dimming it instead would have put a second copy of the veil's
-blend arithmetic on the raw scan-out bytes, and there is one definition of
-that. The position is still tracked; a move nobody can see presents nothing.
 
 ## The top of the screen
 
@@ -275,7 +284,7 @@ may not reach into the desktop session for it. It is its own layer — a
 screen-sized surface repainted only in the strips a frame moved — and the
 painted surface is `Backdrop::Scene`, transparent behind the column, laid over
 it one scanline at a time through `lib/raster`'s one span composite before the
-veil and the pointer. A frame of the ribbon therefore re-composes the pixels it
+pointer. A frame of the ribbon therefore re-composes the pixels it
 moved and never paints the column, and a keystroke never paints the ribbon.
 Where a run of the surface is wholly clear the scene is encoded straight from
 its own pixels, since laying nothing over it is the identity, and most of a
@@ -318,7 +327,7 @@ belong to one user, and nobody is logged in.
   chooser as it first came up, with whatever was typed erased as the old
   surface drops, and no lockout shown. A half-typed secret does not outlive
   the person who walked away from it.
-- **Then black, then off.** The whole frame is presented black and the
+- **Then black, then off.** The screen is shown black and the
   display is asked to switch off through `lib/display`'s `DisplaySleep`, the
   same state machine the desktop's screensaver uses, audited `DISPLAY_ASLEEP`.
   A display with no power control, or one that refuses, is left showing the
@@ -407,13 +416,15 @@ malformed paging walks, the park deadline (including an untouched screen
 arming no timer), the drawn pointer and its damage, the kept surface (a move
 that changes nothing paints once in total, a paint reuses the buffer it already
 holds, and the frame it leaves is what a full repaint would have drawn), the
-surface-to-scan-out composition — including that a veiled blit presents exactly
-what the wash painted into the surface used to — and
+composition into the display's frame — at the stride it is handed with, and
+refused untouched where it cannot hold the screen — what a busy display is owed
+once it is ready, and
 the closing fade — that it darkens monotonically to black within its budget,
 that it ends on the clock and the budget alone so a stopped clock still lets
-the login leave, that input during it is ignored, that the pointer is gone
-from the first veiled frame and that frame repaints where it sat while an
-unveiled screen still draws it, and that reduced motion leaves at once — the
+the login leave, that input during it is ignored, that the pointer fades with
+the screen, that reduced motion is black at once, that a display which dims a
+frame itself is drawn nothing for it and shows the same picture as one that does
+not, and that one which refuses to is drawn it instead — the
 ribbon (its column kept dark, a frame presenting only what it moved and
 painting nothing of the column, no stale pixel after many frames, none under
 reduced motion or while asleep), the sleep and wake (nothing before thirty

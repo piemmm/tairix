@@ -65,10 +65,8 @@ charter forbids.
 - `AuthSurface::begin_session_fade` / `session_fade_finished` — start the veil
   that takes a successful login to black, and ask whether it has arrived. The
   embedder drives it, because the embedder is what decides the login is over.
-- `AuthSurface::session_fade_begun` — whether the screen has started leaving.
-  One definition, so the two things that must stop when it has — accepting
-  input, and drawing a pointer over the frame — cannot disagree, and neither
-  of them stops for a screen that is merely arriving.
+- `AuthSurface::reveal` — how much of the painted surface reaches the screen: the
+  strength its embedder shows it at, which is all a step of either fade moves.
 - `Backdrop` — what is painted behind the column: the theme's flat desktop
   colour, or nothing at all (`Backdrop::Scene`) for an embedder that
   composites the surface over a scene of its own. Over a scene every line of
@@ -170,14 +168,14 @@ what makes the screen idle again.
   over to whatever comes next with no cut. One veil, so both halves of a
   handover are the same black at the same weight, and a login accepted while
   the screen is still arriving leaves from the strength it had reached rather
-  than brightening first. Only the *leaving* half is modal: input is ignored
+  than brightening first. It is never painted: `reveal` answers the strength the
+  painted surface is shown at, so a step asks for no repaint, and a display that
+  dims a frame itself moves no pixel for one. Only the *leaving* half is modal:
+  input is ignored
   once it starts, because the decision is made and a keystroke may not re-open
-  the prompt, and `session_fade_begun` reports that from the first veiled
-  frame so an embedder drawing a pointer over this surface stops drawing one —
-  the veil is painted into the surface, and a cursor sampled over it would
-  stay bright all the way down to black. A screen still arriving answers both,
+  the prompt. A screen still arriving answers it,
   because somebody may pick an account while it comes up, and the veil is let
-  go the frame it uncovers.
+  go once it has lifted.
 
 Reduced motion sets each duration to zero, which a `Timeline` starts already
 settled — so every one of them becomes instant with no branch here, and the

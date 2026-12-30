@@ -52,9 +52,8 @@
 //! * [`chrome`](mod@chrome) — the clock, date, and host name text.
 //! * [`cursor`] — the pointer position the seat's relative motion feeds,
 //!   and the arrow drawn at it.
-//! * [`frame`] — the surface-to-scan-out composition over the ribbon, the
-//!   pointer sampled over both, and the merge that turns a drain's changes
-//!   into one present.
+//! * [`frame`] — the composition of the painted surface over the ribbon, and
+//!   of the pointer over both, straight into the frame the display scans next.
 //! * [`scene`] — the ribbon of light behind the column, its own layer.
 //! * [`wait`] — the lockout countdown, the park deadline, and the idle wait
 //!   after which the display is put to sleep.
@@ -91,7 +90,7 @@ mod test_courier;
 pub use accounts::{load_accounts, DirectoryError, SessionTransport, MAX_ACCOUNTS};
 pub use chrome::chrome;
 pub use cursor::{pointer_image, Cursor};
-pub use frame::{Present, Scanout};
+pub use frame::{Composer, Layers};
 pub use screen::{LoginScreen, Step};
 pub use verify::{exchange, Answer, Check, Checked};
 pub use wait::park_timeout;

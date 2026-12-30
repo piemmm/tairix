@@ -1,6 +1,7 @@
 //! TAIRiX seat-manager service (`seatmgr`) — `plans/DISPLAY.md` D3.
 //!
-//! The seat manager is the sole holder of `CAP_SEAT_ADMIN`, the
+//! The seat manager carries out seat administration for the programs that ask
+//! for it, under `CAP_SEAT_ADMIN`, the
 //! seat-multiplexing authority: the `chvt`/`logind`-class power to switch
 //! which session is foreground across every seat and to forcibly revoke a
 //! wedged owner's lease. It binds the reserved

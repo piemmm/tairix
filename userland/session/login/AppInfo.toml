@@ -17,9 +17,12 @@
 # elevated program's manifest, whose request decides which accounts may
 # allow it (plans/CAPABILITY_USE.md CU5). Credentials still flow only
 # through the gated users_db_read syscall, never the filesystem.
+# CAP_SEAT_ADMIN says who may take the screen — each login screen, desktop
+# and text login as it is started or brought back — and takes it from one
+# that will not leave (plans/DISPLAY.md D14).
 id = "os.tairix.login"
 name = "login"
 title = "Login"
 version = "0.1.0"
 kind = "service"
-capabilities = ["CAP_CONSOLE_WRITE", "CAP_CONSOLE_READ", "CAP_PROC_SPAWN", "CAP_USERS_READ", "CAP_SPAWN_AS_USER", "CAP_IPC_BIND_PRIVILEGED", "CAP_LOG_EMIT", "CAP_SYSINFO_KERNEL", "CAP_FS_ACCESS"]
+capabilities = ["CAP_CONSOLE_WRITE", "CAP_CONSOLE_READ", "CAP_PROC_SPAWN", "CAP_USERS_READ", "CAP_SPAWN_AS_USER", "CAP_IPC_BIND_PRIVILEGED", "CAP_LOG_EMIT", "CAP_SYSINFO_KERNEL", "CAP_FS_ACCESS", "CAP_SEAT_ADMIN"]

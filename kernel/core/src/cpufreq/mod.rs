@@ -24,11 +24,11 @@
 //!
 //! Leaving idle is *not* itself a reason to go fast — a CPU that wakes for a
 //! millisecond and parks again has not earned the top rate, and treating
-//! every wake as if it had, pinned an idle desktop at its ceiling. Starting a
-//! **program** is the exception, because it is latency-critical before it has
-//! run an instruction and spends most of its time waiting on a volume where
-//! no utilisation accrues, so the kernel commits to the maximum outright for
-//! that.
+//! every wake as if it had, pinned an idle desktop at its ceiling. A **start**
+//! is the exception, a program's or a session's on a screen: it is
+//! latency-critical before it has run an instruction and spends much of its time
+//! waiting on a volume where no utilisation accrues, so the kernel commits to
+//! the maximum outright for that.
 //!
 //! # The two halves watch different edges
 //!
@@ -57,7 +57,11 @@ mod tests;
 
 pub use estimate::{current_freq_hz, enable_this_cpu, install, is_supported, reference_hz, sample};
 
-pub(crate) use domain::{bind, note_launch, release_process, wait, TargetWaiter};
+pub(crate) use domain::{
+    bind, note_launch, note_session, release_process, wait, Loading, TargetWaiter,
+};
+#[cfg(test)]
+pub(crate) use {domain::boosted, governor::SESSION_BOOST_NS, governor::START_BOOST_NS};
 
 use core::sync::atomic::Ordering;
 
@@ -95,6 +99,18 @@ pub(crate) fn with_bound_mechanism<R>(
     now_ns: u64,
     body: impl FnOnce(u64) -> R,
 ) -> R {
+    with_mechanism_lock(|| bound_while_locked(process, limits, now_ns, body))
+}
+
+/// [`with_bound_mechanism`] for a caller already holding the
+/// [lock](with_mechanism_lock).
+#[cfg(test)]
+fn bound_while_locked<R>(
+    process: ProcessId,
+    limits: tairix_abi::cpufreq::CpuFreqLimits,
+    now_ns: u64,
+    body: impl FnOnce(u64) -> R,
+) -> R {
     struct Release(ProcessId);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -104,14 +120,12 @@ pub(crate) fn with_bound_mechanism<R>(
             );
         }
     }
-    with_mechanism_lock(|| {
-        // A previous test that stranded the role would otherwise fail every
-        // bind from here on; releasing first is what keeps a failure local.
-        let _ = domain::release_process(process);
-        let handle = domain::bind(process, limits, now_ns).expect("the role is free");
-        let _release = Release(process);
-        body(handle)
-    })
+    // A previous test that stranded the role would otherwise fail every
+    // bind from here on; releasing first is what keeps a failure local.
+    let _ = domain::release_process(process);
+    let handle = domain::bind(process, limits, now_ns).expect("the role is free");
+    let _release = Release(process);
+    body(handle)
 }
 
 /// Note that `cpu` executed a task body over the span ending at `now_ns`.

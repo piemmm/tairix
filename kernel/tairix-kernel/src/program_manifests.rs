@@ -97,9 +97,10 @@ pub const SHELL_MANIFEST: &[CapabilityId] = &[
 /// memory figures (a refusal degrades that one figure to a placeholder,
 /// never the login), and `CAP_FS_ACCESS` for exactly one read-only probe
 /// — whether the desktop-session bundle exists, which decides if the
-/// graphical option is offered (`plans/DISPLAY.md` D7d). Credentials
-/// still flow only through the gated `users_db_read` syscall, never the
-/// filesystem.
+/// graphical option is offered (`plans/DISPLAY.md` D7d) — and
+/// `CAP_SEAT_ADMIN` to say who may take the screen, each session as it is
+/// started or resumed (`plans/DISPLAY.md` D14). Credentials still flow only
+/// through the gated `users_db_read` syscall, never the filesystem.
 #[cfg(any(test, not(all(freestanding, kernel_isa = "aarch64"))))]
 pub const LOGIN_MANIFEST: &[CapabilityId] = &[
     CapabilityId::CONSOLE_WRITE,
@@ -111,6 +112,7 @@ pub const LOGIN_MANIFEST: &[CapabilityId] = &[
     CapabilityId::LOG_EMIT,
     CapabilityId::SYSINFO_KERNEL,
     CapabilityId::FS_ACCESS,
+    CapabilityId::SEAT_ADMIN,
 ];
 
 /// The device-manager service's manifest: `CAP_SYSINFO_HW` for the
@@ -153,8 +155,8 @@ pub const SYSINFOD_MANIFEST: &[CapabilityId] = &[
 ];
 
 /// The seat-manager service's manifest (`plans/DISPLAY.md` D3):
-/// `CAP_SEAT_ADMIN` — the seat-multiplexing authority this service is the
-/// sole holder of, re-checked by the kernel on every `seat_switch` /
+/// `CAP_SEAT_ADMIN` — the seat-multiplexing authority, re-checked by the
+/// kernel on every `seat_switch` /
 /// `seat_revoke` it forwards — `CAP_IPC_BIND_PRIVILEGED` to bind the
 /// reserved well-known `SEATMGR_ENDPOINT` rendezvous (reserved ids fail
 /// closed against squatters intercepting seat-administration requests),
@@ -635,6 +637,7 @@ mod tests {
                 CapabilityId::LOG_EMIT,
                 CapabilityId::SYSINFO_KERNEL,
                 CapabilityId::FS_ACCESS,
+                CapabilityId::SEAT_ADMIN,
             ])
         );
     }

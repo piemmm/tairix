@@ -67,8 +67,9 @@ conformance cases state is zero. The ordered dither's biases and the rounding
 point are read from `lib/raster` as each module is built, so the two cannot
 disagree about a constant. A device runs the frost as `frost_reduce`, then
 `frost_blur` along the rows and down the columns at half the frost's radius,
-then `frost_spread` into a field and `frost_mix` over the surface; the
-desktop drawing through them on a device is `plans/GPU.md` GD11.
+then `frost_spread` into a field and `frost_mix` over the surface. No device
+draws the desktop through them: its pixels are the CPUs' and the display
+engine's planes' (`plans/GPU.md` GD11).
 
 ## Texel moves
 

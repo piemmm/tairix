@@ -722,7 +722,7 @@ pub const CONSOLE_INDEX_MAX: u8 = u8::MAX;
 /// block. A block bearing any other value is refused with
 /// [`Errno::BadMagic`], so a stale or foreign encoding can never be
 /// misread as wiring.
-pub const SPAWN_ATTACH_VERSION: u32 = 6;
+pub const SPAWN_ATTACH_VERSION: u32 = 7;
 
 /// Byte offset of the session selector in an encoded [`SpawnAttach`] block:
 /// after the version and target-uid words, the console selector, the flags
@@ -739,9 +739,13 @@ const SPAWN_ATTACH_LIMITS_AT: usize = SPAWN_ATTACH_SESSION_AT + 4 + 4 + PROC_ID_
 const SPAWN_ATTACH_SHARE_AT: usize =
     SPAWN_ATTACH_LIMITS_AT + 4 + 4 + LimitKind::COUNT * ResourceLimit::WIRE_LEN;
 
+/// Byte offset of the given seat in an encoded [`SpawnAttach`] block: after the
+/// spawn share's region id.
+const SPAWN_ATTACH_SEAT_AT: usize = SPAWN_ATTACH_SHARE_AT + 8;
+
 /// Byte offset of the working directory in an encoded [`SpawnAttach`] block:
-/// after the spawn share's region id.
-const SPAWN_ATTACH_CWD_AT: usize = SPAWN_ATTACH_SHARE_AT + 8;
+/// after the given seat's id.
+const SPAWN_ATTACH_CWD_AT: usize = SPAWN_ATTACH_SEAT_AT + 8;
 
 /// Exact byte length of an encoded [`SpawnAttach`] block: everything before
 /// the working directory, then its [`PathAt`]. The block is fixed-length by
@@ -876,10 +880,26 @@ pub const SPAWN_FLAG_FOREGROUND: u64 = 2;
 /// at parse.
 pub const SPAWN_FLAG_DRAWING: u64 = 4;
 
+/// [`SpawnAttach::flags`] bit: give the login session the child founds the seat
+/// [`SpawnAttach::seat`] names ([`SpawnAttach::with_seat`]), in place of whomever
+/// it was given to.
+///
+/// Every process of that session may then take the seat
+/// ([`crate::SyscallNumber::DISPLAY_ACQUIRE`]) and nobody else: what a text login
+/// is given, so a program run from it may draw. Made with the child's admission,
+/// so nothing the session starts is refused its own screen for being early. It
+/// carries the authority of [`crate::SyscallNumber::SEAT_GIVE`], `CAP_SEAT_ADMIN`,
+/// which gives a seat to one process alone.
+///
+/// Refused at parse unless the child founds a login session: a named
+/// [`SpawnAttach::target_uid`] and [`SpawnSession::New`].
+pub const SPAWN_FLAG_SEAT: u64 = 8;
+
 /// Every [`SpawnAttach::flags`] bit with a defined meaning. A block
 /// carrying any bit outside this mask is refused — reserved bits fail
 /// closed instead of silently meaning nothing.
-pub const SPAWN_FLAGS_ALL: u64 = SPAWN_FLAG_SANDBOX | SPAWN_FLAG_FOREGROUND | SPAWN_FLAG_DRAWING;
+pub const SPAWN_FLAGS_ALL: u64 =
+    SPAWN_FLAG_SANDBOX | SPAWN_FLAG_FOREGROUND | SPAWN_FLAG_DRAWING | SPAWN_FLAG_SEAT;
 
 /// Reserved `spawn` path token: re-spawn the **caller's own program**.
 ///
@@ -1048,8 +1068,8 @@ impl FdWire {
 /// [`FdWire::Handle`] is owner-checked against the kernel-trusted caller
 /// identity before anything is built, and the session is placed only inside
 /// the spawner's own. No flag widens authority: [`SPAWN_FLAG_SANDBOX`]
-/// narrows the child, and [`SPAWN_FLAG_FOREGROUND`] hands it only a terminal
-/// the spawner may hand over itself.
+/// narrows the child, and [`SPAWN_FLAG_FOREGROUND`] and [`SPAWN_FLAG_SEAT`] hand
+/// it only a terminal or a seat the spawner may hand over itself.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SpawnAttach {
     /// The child's target user: [`SPAWN_UID_INHERIT`] or a concrete uid
@@ -1073,6 +1093,9 @@ pub struct SpawnAttach {
     /// sandbox writes; zero for none. Refused on any spawn but a sandbox one,
     /// and required by a drawing one.
     pub share: u64,
+    /// The seat [`SPAWN_FLAG_SEAT`] gives the child's login session; zero, the
+    /// boot seat's own id, without the flag.
+    pub seat: u64,
     /// The directory the child starts in, resolved as the child from where
     /// the path starts for the spawner, or [`None`] to share the spawner's.
     /// A spawner may so start a child where only the child may go. Encoded as
@@ -1164,6 +1187,7 @@ impl SpawnAttach {
         session: SpawnSession::Inherit,
         limits: SpawnLimits::INHERIT,
         share: 0,
+        seat: 0,
         working_directory: None,
     };
 
@@ -1194,6 +1218,7 @@ impl SpawnAttach {
                 .lowering(LimitKind::AddressSpaceBytes, ceiling)
                 .lowering(LimitKind::Threads, SANDBOX_THREADS),
             share: 0,
+            seat: 0,
             working_directory: None,
         }
     }
@@ -1241,6 +1266,27 @@ impl SpawnAttach {
     #[must_use]
     pub const fn with_share(self, share: u64) -> Self {
         Self { share, ..self }
+    }
+
+    /// This block, giving the login session its child founds the seat `seat`
+    /// ([`SPAWN_FLAG_SEAT`]).
+    #[must_use]
+    pub const fn with_seat(self, seat: u64) -> Self {
+        Self {
+            flags: self.flags | SPAWN_FLAG_SEAT,
+            seat,
+            ..self
+        }
+    }
+
+    /// The seat this block gives its child's login session, if any.
+    #[must_use]
+    pub const fn given_seat(&self) -> Option<u64> {
+        if self.flags & SPAWN_FLAG_SEAT == 0 {
+            None
+        } else {
+            Some(self.seat)
+        }
     }
 
     /// Whether this block is the drawing sandbox's ([`SPAWN_FLAG_DRAWING`]).
@@ -1292,7 +1338,8 @@ impl SpawnAttach {
         out[at + 8..SPAWN_ATTACH_LIMITS_AT].copy_from_slice(&instance.to_le_bytes());
         self.limits
             .write(&mut out[SPAWN_ATTACH_LIMITS_AT..SPAWN_ATTACH_SHARE_AT]);
-        out[SPAWN_ATTACH_SHARE_AT..SPAWN_ATTACH_CWD_AT].copy_from_slice(&self.share.to_le_bytes());
+        out[SPAWN_ATTACH_SHARE_AT..SPAWN_ATTACH_SEAT_AT].copy_from_slice(&self.share.to_le_bytes());
+        out[SPAWN_ATTACH_SEAT_AT..SPAWN_ATTACH_CWD_AT].copy_from_slice(&self.seat.to_le_bytes());
         if let Some(at) = &self.working_directory {
             out[SPAWN_ATTACH_CWD_AT..].copy_from_slice(&at.to_le_bytes());
         }
@@ -1314,8 +1361,10 @@ impl SpawnAttach {
     /// finite memory ceiling and thread bound, or a terminal hand-over —
     /// nothing ambient may flow into a sandbox, nothing may let it outlive its
     /// owner, and nothing it decodes may take the machine's memory), a
-    /// working directory on a sandbox block, or a spawn share on a block that
-    /// is not a sandbox one; [`PathAt::from_le_bytes`]'s refusals for a
+    /// working directory on a sandbox block, a spawn share on a block that
+    /// is not a sandbox one, a seat given to a child that founds no login
+    /// session, or one named without [`SPAWN_FLAG_SEAT`];
+    /// [`PathAt::from_le_bytes`]'s refusals for a
     /// working directory that is neither absent nor well formed. A refused
     /// block wires nothing.
     pub fn parse(bytes: &[u8]) -> Result<Self, Errno> {
@@ -1358,8 +1407,16 @@ impl SpawnAttach {
             session,
             limits,
             share: read_u64(bytes, SPAWN_ATTACH_SHARE_AT),
+            seat: read_u64(bytes, SPAWN_ATTACH_SEAT_AT),
             working_directory,
         };
+        let founds_login =
+            block.target_uid != SPAWN_UID_INHERIT && block.session == SpawnSession::New;
+        if block.given_seat().is_some() && !founds_login
+            || block.given_seat().is_none() && block.seat != 0
+        {
+            return Err(Errno::OutOfRange);
+        }
         if block.share != 0 && !block.is_sandbox()
             || block.is_drawing() && (!block.is_sandbox() || block.share == 0)
         {
@@ -2094,13 +2151,17 @@ mod tests {
         WaitStatusRecord, LOAD_FAILURE_STATUS_BASE, LOAD_MALFORMED, LOAD_NOT_FOUND, LOAD_OOM,
         LOAD_UNVERIFIED, PROCESS_START_MAGIC, PROCESS_START_MAX_STRINGS,
         PROCESS_START_MAX_STRING_LEN, PROCESS_START_MAX_TOTAL_LEN, SPAWN_ATTACH_CWD_AT,
-        SPAWN_ATTACH_LEN, SPAWN_ATTACH_LIMITS_AT, SPAWN_ATTACH_SESSION_AT, SPAWN_ATTACH_SHARE_AT,
-        SPAWN_ATTACH_VERSION, SPAWN_FLAGS_ALL, SPAWN_FLAG_FOREGROUND, SPAWN_FLAG_SANDBOX,
-        SPAWN_SESSION_ANCHORED, SPAWN_SESSION_INHERIT, SPAWN_SESSION_JOIN, STDERR, STDIN, STDINFO,
-        STDOUT, STD_STREAM_COUNT, WAIT_STATUS_KIND_EXITED, WAIT_STATUS_KIND_STOPPED,
+        SPAWN_ATTACH_LEN, SPAWN_ATTACH_LIMITS_AT, SPAWN_ATTACH_SEAT_AT, SPAWN_ATTACH_SESSION_AT,
+        SPAWN_ATTACH_SHARE_AT, SPAWN_ATTACH_VERSION, SPAWN_FLAGS_ALL, SPAWN_FLAG_FOREGROUND,
+        SPAWN_FLAG_SANDBOX, SPAWN_FLAG_SEAT, SPAWN_SESSION_ANCHORED, SPAWN_SESSION_INHERIT,
+        SPAWN_SESSION_JOIN, STDERR, STDIN, STDINFO, STDOUT, STD_STREAM_COUNT,
+        WAIT_STATUS_KIND_EXITED, WAIT_STATUS_KIND_STOPPED,
     };
     use crate::fs::{PathAt, FD_CWD};
-    use crate::{Errno, LimitKind, ProcId, ResourceLimit, ABI_VERSION_CURRENT, RLIMIT_INFINITY};
+    use crate::{
+        Errno, LimitKind, ProcId, ResourceLimit, ABI_VERSION_CURRENT, RLIMIT_INFINITY,
+        SPAWN_UID_INHERIT,
+    };
     use alloc::vec::Vec;
 
     /// A sandbox worker's memory ceiling, for blocks that need one.
@@ -2130,6 +2191,7 @@ mod tests {
             session: SpawnSession::Inherit,
             limits: SpawnLimits::INHERIT,
             share: 0,
+            seat: 0,
             working_directory: None,
         };
         let bytes = attach.to_le_bytes();
@@ -2367,7 +2429,8 @@ mod tests {
         assert_eq!(SpawnAttach::parse(&all.to_le_bytes()), Ok(all));
         assert_eq!(SPAWN_ATTACH_LIMITS_AT, 80);
         assert_eq!(SPAWN_ATTACH_SHARE_AT, 80 + 8 + LimitKind::COUNT * 16);
-        assert_eq!(SPAWN_ATTACH_CWD_AT, SPAWN_ATTACH_SHARE_AT + 8);
+        assert_eq!(SPAWN_ATTACH_SEAT_AT, SPAWN_ATTACH_SHARE_AT + 8);
+        assert_eq!(SPAWN_ATTACH_CWD_AT, SPAWN_ATTACH_SEAT_AT + 8);
         assert_eq!(SPAWN_ATTACH_LEN, SPAWN_ATTACH_CWD_AT + PathAt::WIRE_LEN);
     }
 
@@ -2541,8 +2604,77 @@ mod tests {
             Err(Errno::OutOfRange)
         );
         let mut bytes = SpawnAttach::INHERIT.to_le_bytes();
-        bytes[SPAWN_ATTACH_CWD_AT - 1] = 1;
+        bytes[SPAWN_ATTACH_SEAT_AT - 1] = 1;
         assert_eq!(SpawnAttach::parse(&bytes), Err(Errno::OutOfRange));
+    }
+
+    /// A block founding a login session for uid 1000.
+    fn login_block() -> SpawnAttach {
+        SpawnAttach {
+            target_uid: 1000,
+            session: SpawnSession::New,
+            ..SpawnAttach::INHERIT
+        }
+    }
+
+    #[test]
+    fn a_login_block_carries_the_seat_its_session_is_given() {
+        assert_eq!(login_block().given_seat(), None);
+        // The boot seat is numbered zero, so presence is the flag's to say.
+        for seat in [0, 7, u64::MAX] {
+            let block = login_block().with_seat(seat);
+            assert_eq!(block.given_seat(), Some(seat));
+            assert_eq!(SpawnAttach::parse(&block.to_le_bytes()), Ok(block));
+        }
+    }
+
+    #[test]
+    fn only_a_spawn_that_founds_a_login_session_gives_it_a_seat() {
+        let explicit = [FdWire::Closed; STD_STREAM_COUNT];
+        for block in [
+            SpawnAttach {
+                target_uid: SPAWN_UID_INHERIT,
+                ..login_block()
+            },
+            SpawnAttach {
+                session: SpawnSession::Inherit,
+                ..login_block()
+            },
+            SpawnAttach {
+                session: SpawnSession::Anchored,
+                ..login_block()
+            },
+            SpawnAttach {
+                session: SpawnSession::Join(ProcId::from_raw([3; 16])),
+                ..login_block()
+            },
+            SpawnAttach::sandbox(explicit, CEILING),
+        ] {
+            assert_eq!(SpawnAttach::parse(&block.to_le_bytes()), Ok(block));
+            assert_eq!(
+                SpawnAttach::parse(&block.with_seat(0).to_le_bytes()),
+                Err(Errno::OutOfRange),
+                "{block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seat_named_without_the_flag_is_refused() {
+        for at in [SPAWN_ATTACH_SEAT_AT, SPAWN_ATTACH_CWD_AT - 1] {
+            let mut bytes = login_block().to_le_bytes();
+            bytes[at] = 1;
+            assert_eq!(SpawnAttach::parse(&bytes), Err(Errno::OutOfRange));
+        }
+        let unflagged = SpawnAttach {
+            flags: SPAWN_FLAG_FOREGROUND,
+            ..login_block().with_seat(7)
+        };
+        assert_eq!(
+            SpawnAttach::parse(&unflagged.to_le_bytes()),
+            Err(Errno::OutOfRange)
+        );
+        assert_eq!(login_block().with_seat(7).flags, SPAWN_FLAG_SEAT);
     }
 
     #[test]

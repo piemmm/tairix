@@ -1,7 +1,9 @@
 //! Unit tests for placing a rasterised cursor: hotspot-relative origin,
-//! bounds that follow the pointer, and row/pixel sampling.
+//! bounds that follow the pointer, and the run of pixels a row takes.
 
 use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
 
 use tairix_geometry::Point;
 use tairix_raster::Color;
@@ -65,32 +67,48 @@ fn a_copy_elsewhere_is_placed_by_the_same_hotspot_and_moves_nothing() {
     );
 }
 
-#[test]
-fn a_local_row_resolves_only_inside_the_image() {
-    let placed = PlacedCursor::new(image(8, 0, 0), Point::new(20, 30));
-    assert_eq!(placed.local_row(29), None);
-    assert_eq!(placed.local_row(30), Some(0));
-    assert_eq!(placed.local_row(37), Some(7));
-    assert_eq!(placed.local_row(38), None);
+/// The columns and the pixels of a run, as numbers to compare.
+fn run(placed: &PlacedCursor, y: i32, columns: Range<i32>) -> Option<(i32, Vec<u8>)> {
+    let (left, pixels) = placed.row_within(y, columns)?;
+    Some((left, pixels.iter().map(|pixel| pixel.a).collect()))
 }
 
 #[test]
-fn a_row_sample_reads_the_pixel_under_that_screen_column() {
+fn a_row_is_laid_only_where_the_image_covers_it() {
     let placed = PlacedCursor::new(image(8, 0, 0), Point::new(20, 30));
-    let ly = placed.local_row(30).expect("inside");
-    assert!(placed.sample_row(20, ly).is_some());
-    assert!(placed.sample_row(27, ly).is_some());
-    assert_eq!(placed.sample_row(19, ly), None);
-    assert_eq!(placed.sample_row(28, ly), None);
+    let all = Some((20, vec![255; 8]));
+    assert_eq!(run(&placed, 29, 0..100), None, "above it");
+    assert_eq!(run(&placed, 30, 0..100), all);
+    assert_eq!(run(&placed, 37, 0..100), all);
+    assert_eq!(run(&placed, 38, 0..100), None, "below it");
+    assert_eq!(run(&placed, 30, 0..20), None, "left of it");
+    assert_eq!(run(&placed, 30, 28..100), None, "right of it");
+    assert_eq!(run(&placed, 30, 24..24), None, "no columns at all");
 }
 
+/// A run cut by the columns asked for begins at the pixel that lies on its first
+/// column, so half an image is never shown from its other end.
 #[test]
-fn a_transparent_pixel_draws_nothing() {
-    let placed = PlacedCursor::new(half_image(8), Point::new(0, 0));
-    assert!(placed.sample_local(0, 0).is_some());
-    assert_eq!(placed.sample_local(7, 0), None);
-    assert_eq!(placed.sample_local(8, 0), None);
-    assert_eq!(placed.sample_local(0, 8), None);
+fn a_row_cut_by_its_columns_keeps_each_pixel_on_its_own() {
+    let placed = PlacedCursor::new(half_image(8), Point::new(20, 30));
+    let clear_from_the_middle = vec![255, 255, 255, 255, 0, 0, 0, 0];
+    assert_eq!(
+        run(&placed, 33, 0..100),
+        Some((20, clear_from_the_middle.clone()))
+    );
+    assert_eq!(
+        run(&placed, 33, 22..26),
+        Some((22, clear_from_the_middle[2..6].to_vec()))
+    );
+    assert_eq!(run(&placed, 33, 0..21), Some((20, vec![255])));
+    assert_eq!(run(&placed, 33, 27..100), Some((27, vec![0])));
+}
+
+/// An image hanging off the left of the screen lays the pixels that are on it.
+#[test]
+fn a_row_hanging_off_the_screen_lays_what_is_on_it() {
+    let placed = PlacedCursor::new(half_image(8), Point::new(-3, 0));
+    assert_eq!(run(&placed, 0, 0..100), Some((0, vec![255, 0, 0, 0, 0])));
 }
 
 #[test]
@@ -98,5 +116,9 @@ fn a_pointer_at_the_coordinate_floor_saturates_rather_than_wrapping() {
     let placed = PlacedCursor::new(image(8, 4, 4), Point::new(i32::MIN, i32::MIN));
     assert_eq!(placed.bounds().left(), i32::MIN);
     assert_eq!(placed.bounds().top(), i32::MIN);
-    assert_eq!(placed.local_row(i32::MIN), Some(0));
+    assert_eq!(
+        run(&placed, i32::MIN, i32::MIN..0),
+        Some((i32::MIN, vec![255; 8]))
+    );
+    assert_eq!(run(&placed, i32::MAX, i32::MIN..0), None);
 }

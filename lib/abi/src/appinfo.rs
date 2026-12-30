@@ -2018,8 +2018,8 @@ pub struct BundleFileDigest<'a> {
 
 /// Feed the canonical framing of a bundle's signed contents into `update`
 /// — the **one** definition of what [`AppInfoHeader::content_hash`] is
-/// computed over, shared by the build-time bundle composer and every
-/// `BundleStore::content_hash` implementation so the two can never drift.
+/// computed over, shared by the build-time bundle composer and the load gate,
+/// so the two can never drift.
 ///
 /// The digest covers **every file in the bundle except `AppInfo` itself**
 /// (the manifest cannot cover its own bytes: the hash is inside it). The
@@ -2042,8 +2042,8 @@ pub struct BundleFileDigest<'a> {
 /// [`crate::FS_PATH_MAX`], or is not strictly greater than its
 /// predecessor (unsorted or duplicate), or if the file count exceeds
 /// `u32::MAX`.
-pub fn digest_bundle_contents(
-    files: &[BundleFileDigest<'_>],
+pub fn digest_bundle_contents<'a>(
+    files: impl ExactSizeIterator<Item = BundleFileDigest<'a>>,
     update: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Errno> {
     let count = u32::try_from(files.len()).map_err(|_| Errno::OutOfRange)?;
@@ -3274,7 +3274,7 @@ mod tests {
         buf: &'a mut [u8],
     ) -> Result<&'a [u8], Errno> {
         let mut used = 0usize;
-        digest_bundle_contents(files, &mut |chunk| {
+        digest_bundle_contents(files.iter().copied(), &mut |chunk| {
             buf[used..used + chunk.len()].copy_from_slice(chunk);
             used += chunk.len();
         })?;
@@ -3361,7 +3361,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            digest_bundle_contents(&unsorted, &mut sink),
+            digest_bundle_contents(unsorted.iter().copied(), &mut sink),
             Err(Errno::OutOfRange)
         );
         // Duplicate.
@@ -3376,7 +3376,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            digest_bundle_contents(&duplicate, &mut sink),
+            digest_bundle_contents(duplicate.iter().copied(), &mut sink),
             Err(Errno::OutOfRange)
         );
         // The manifest itself, absolute/parent/empty components, and NUL.
@@ -3392,7 +3392,7 @@ mod tests {
         ] {
             let files = [BundleFileDigest { path, bytes: b"" }];
             assert_eq!(
-                digest_bundle_contents(&files, &mut sink),
+                digest_bundle_contents(files.iter().copied(), &mut sink),
                 Err(Errno::OutOfRange),
                 "path {path:?} must be refused"
             );
@@ -3403,7 +3403,10 @@ mod tests {
             path: "Resources/AppInfo",
             bytes: b"",
         }];
-        assert_eq!(digest_bundle_contents(&nested, &mut sink), Ok(()));
+        assert_eq!(
+            digest_bundle_contents(nested.iter().copied(), &mut sink),
+            Ok(())
+        );
     }
 
     #[test]

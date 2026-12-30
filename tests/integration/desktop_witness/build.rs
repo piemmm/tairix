@@ -1,11 +1,14 @@
-//! Generates the desktop session's announcement ids from their own
-//! definitions, so a guest kernel links none of the desktop.
+//! Generates the announcements of the desktop session, the login screen and the
+//! audio service from their own definitions, so a guest kernel links none.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use tairix_audio::route::Room;
+use tairix_audiod::events::ROOM_CHANGED;
 use tairix_desktop_session::{MENU_SHOWN, NOTICES_LEFT, WINDOW_SHOWN};
+use tairix_greeter_service::events::SCREEN_READY;
 
 fn main() {
     let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR set by cargo");
@@ -16,10 +19,19 @@ fn main() {
          /// The desktop's record of a menu chain's plates on screen.\n\
          pub const MENU_SHOWN: u32 = {menu};\n\
          /// The desktop's record of the last notification gone from the screen.\n\
-         pub const NOTICES_LEFT: u32 = {left};\n",
+         pub const NOTICES_LEFT: u32 = {left};\n\
+         /// The login screen's record of its first frame on screen.\n\
+         pub const LOGIN_SCREEN_UP: u32 = {login};\n\
+         /// The audio service's record of the seat's room changing.\n\
+         pub const ROOM_CHANGED: u32 = {room};\n\
+         /// What that record calls a room nobody holds.\n\
+         pub const UNCLAIMED: &str = {unclaimed:?};\n",
         shown = WINDOW_SHOWN.0,
         menu = MENU_SHOWN.0,
         left = NOTICES_LEFT.0,
+        login = SCREEN_READY.0,
+        room = ROOM_CHANGED.0,
+        unclaimed = Room::Unclaimed.as_str(),
     );
     fs::write(PathBuf::from(out_dir).join("announcements.rs"), ids)
         .expect("write announcements.rs");

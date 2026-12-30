@@ -94,10 +94,12 @@ pub enum NoticeTopic {
     /// Read by the services that follow the seat: the display service, which
     /// must never keep a configuration — or a switched-off screen — past the
     /// lease that asked for it, the audio service, which mixes only the
-    /// holder's session into the seat's speakers, and the cue authority,
-    /// which applies only the holder's sound choices. Nothing else may observe
-    /// it, because the lease's history is the seat inventory's, which is
-    /// privileged.
+    /// holder's session into the seat's speakers, the cue authority, which
+    /// applies only the holder's sound choices, the wireless service, which
+    /// lets the holder's session manage its networks, and the session
+    /// authority, which puts nobody new on a screen before its last holder has
+    /// left it. Nothing else may observe it, because the lease's history is the
+    /// seat inventory's, which is privileged.
     DisplayLease = 3,
     /// How many capture streams are moving frames on this machine, as a
     /// `u32`: the recording indicator's whole input. Published by the audio

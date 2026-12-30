@@ -70,7 +70,10 @@ placed in output pixels the desktop does not draw in.
 size change: a fullscreen window covers it, a maximised one fills the work
 area, and a restored one is brought inside the work area, shrunk only on an
 axis where it does not fit, its held restore geometry with it. It answers each
-window whose client size changed, for the session to tell its application.
+window whose client size changed, for the session to tell its application. Only a
+window with a frame, or whose pixels a client presents, is fitted: the bar, a
+popover and a cover are the session's own to place, and the bar stands outside the
+work area, so fitting it there would lift it off its edge.
 
 ## Spread across the machine's cores
 
@@ -290,6 +293,14 @@ layer that is absent or sized for a screen this output no longer has is
 allocated fresh and painted whole, since it holds no pixels a partial paint
 could preserve; a heap that will not give one back leaves the desktop exactly
 as it was rather than blanking it.
+
+`Compositor::dissolve_desktop(paint)` brings another layer in over the one on
+screen. `paint` draws the whole of it once, and `arrive_desktop(arrived)` says
+how much of it shows; each row of the desktop is then the two layers mixed at
+that weight as it is composed, beneath every shadow, window and frost, so a step
+paints nothing. The layer being left is let go once the other has wholly arrived;
+until then `repaint_left_desktop` repaints it as `repaint_desktop` repaints the
+one arriving. A screen that changes size cuts the dissolve to its end.
 
 Pointer and keyboard input that resolves to no window is reported to the
 desktop layer's owner rather than swallowed: see *Input routing*, below.

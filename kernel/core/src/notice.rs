@@ -62,6 +62,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use tairix_abi::audio::AUDIO_ENDPOINT;
 use tairix_abi::display_ipc::DISPLAY_ENDPOINT;
 use tairix_abi::notice::{Notice, NoticeTopic, NOTICE_PAYLOAD_MAX};
+use tairix_abi::session_ipc::SESSION_ENDPOINT;
 use tairix_abi::sound_cue::SOUND_CUE_ENDPOINT;
 use tairix_abi::wlan::WLAN_ENDPOINT;
 use tairix_abi::{Errno, ProcId};
@@ -151,9 +152,9 @@ const fn source(topic: NoticeTopic) -> Source {
 /// Whether the process `observer` may read `topic` or be woken by it.
 ///
 /// The display lease is for the services following the seat alone: the
-/// processes the kernel attests bound the reserved display, audio, cue and
-/// wireless rendezvous, which only their owning accounts' privileged binds
-/// can.
+/// processes the kernel attests bound the reserved display, audio, cue,
+/// wireless and session rendezvous, which only their owning accounts'
+/// privileged binds can.
 #[must_use]
 pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
     match source(topic) {
@@ -163,6 +164,7 @@ pub fn may_observe(topic: NoticeTopic, observer: u64) -> bool {
                 || binds(AUDIO_ENDPOINT, observer)
                 || binds(SOUND_CUE_ENDPOINT, observer)
                 || binds(WLAN_ENDPOINT, observer)
+                || binds(SESSION_ENDPOINT, observer)
         }
     }
 }
@@ -532,7 +534,7 @@ mod tests {
         let unheld = generation(NoticeTopic::DisplayLease, &seats);
 
         let owner = SeatOwner(7);
-        let lease = seats.acquire(SEAT_PRIMARY, owner).expect("free");
+        let lease = seats.acquire_given(SEAT_PRIMARY, owner).expect("free");
         let held = generation(NoticeTopic::DisplayLease, &seats);
         assert!(held > unheld);
         let read = lease_notice(&seats, &caps);
@@ -571,14 +573,18 @@ mod tests {
             .with_proc_id(desktop);
             table.admit(record, placement).expect("admitted");
         }
-        seats.acquire(SEAT_PRIMARY, SeatOwner(7)).expect("free");
+        seats
+            .acquire_given(SEAT_PRIMARY, SeatOwner(7))
+            .expect("free");
         assert_eq!(lease_notice(&seats, &caps).session(), Some(desktop));
 
         // A holder no login encloses names none.
         seats
             .release(SEAT_PRIMARY, SeatOwner(7), ReleaseSurface::Handover)
             .expect("held");
-        seats.acquire(SEAT_PRIMARY, SeatOwner(9)).expect("free");
+        seats
+            .acquire_given(SEAT_PRIMARY, SeatOwner(9))
+            .expect("free");
         assert_eq!(lease_notice(&seats, &caps).session(), None);
     }
 

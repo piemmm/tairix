@@ -2315,6 +2315,14 @@ impl Window {
         }
     }
 
+    /// Whether this is a window to its user, which a change of screen keeps in
+    /// reach: one with a frame, or whose pixels a client presents. Any other is
+    /// a surface the embedder paints and places for itself — a bar, a popover, a
+    /// cover over the screen — and stands where it was put.
+    pub(crate) const fn is_kept_in_reach(&self) -> bool {
+        self.frame.is_some() || self.app_presented
+    }
+
     /// Fit this window to a screen that changed size: a fullscreen window
     /// covers `screen`, a maximized one fills `work_area`, and a restored one
     /// is brought inside `work_area`, shrunk only where it no longer fits. A

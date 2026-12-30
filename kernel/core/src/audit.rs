@@ -300,6 +300,15 @@ pub enum AuditEvent {
     /// display surface and the keyboard returning to the text console is an
     /// ownership change, and it is attributable.
     SeatLeaseReclaimed,
+    /// A `CAP_SEAT_ADMIN` holder gave a seat to the one party that may take it
+    /// (`plans/DISPLAY.md` D14).
+    ///
+    /// Emitted by the `seat_give` syscall handler and by the admission of a
+    /// child whose login session its spawn gave the seat. Carries the `seat` id,
+    /// whom it is given `to` — a `process` alone, a login `session`, or `nobody`
+    /// — and the `task` that is or anchors it: whoever a screen goes to next can
+    /// put a login prompt before the next person at the machine.
+    SeatGiven,
     /// A display-class hardware-tree node was published into the live tree
     /// and the kernel minted an independent seat for it
     /// (`plans/DISPLAY.md` D6 — multi-seat / hotplug).
@@ -944,6 +953,7 @@ impl AuditEvent {
             Self::SeatCreated => 4053,
             Self::SeatDestroyed => 4054,
             Self::SeatLeaseReclaimed => 4055,
+            Self::SeatGiven => 4058,
             Self::EntropyReserveSeeded => 4060,
             Self::EntropyReserveUnseeded => 4061,
             Self::BootIdMinted => 4062,
@@ -1065,6 +1075,7 @@ impl AuditEvent {
             Self::SeatCreated => "seat created for display node",
             Self::SeatDestroyed => "seat destroyed with display node",
             Self::SeatLeaseReclaimed => "seat lease reclaimed from dead owner",
+            Self::SeatGiven => "seat given",
             Self::EntropyReserveSeeded => "entropy reserve seeded",
             Self::EntropyReserveUnseeded => "entropy reserve unseeded",
             Self::BootIdMinted => "per-boot id minted",
@@ -1223,6 +1234,7 @@ mod tests {
         AuditEvent::SeatCreated,
         AuditEvent::SeatDestroyed,
         AuditEvent::SeatLeaseReclaimed,
+        AuditEvent::SeatGiven,
         AuditEvent::EntropyReserveSeeded,
         AuditEvent::EntropyReserveUnseeded,
         AuditEvent::BootIdMinted,
@@ -1302,7 +1314,7 @@ mod tests {
         // A guard on the list itself: the count is the one thing neither
         // exhaustive match can enforce, so it is asserted rather than
         // assumed.
-        assert_eq!(ALL.len(), 111, "a new event belongs in `ALL`");
+        assert_eq!(ALL.len(), 112, "a new event belongs in `ALL`");
     }
 
     #[test]

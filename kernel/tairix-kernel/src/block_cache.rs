@@ -98,6 +98,7 @@ use tairix_abi::driver::BufferClass;
 use tairix_abi::sysinfo::MountAvailability;
 use tairix_abi::{DriverError, PAGE_SHIFT, PAGE_SIZE};
 use tairix_collections::OrderedMap;
+use tairix_inline::ArrayVec;
 use tairix_kernel_core::memstats::{cache_budget, MemStats};
 use tairix_kernel_core::reclaim::{CacheCell, Reclaim};
 use tairix_kernel_core::{CacheClass, CacheControl, SleepLock, CACHE_CONTROL};
@@ -120,18 +121,12 @@ pub const BOOT_DISK_OWNER: &str = "boot_block_device";
 /// The same for the disk of an attached removable device.
 pub const REMOVABLE_DISK_OWNER: &str = "removable_block_device";
 
-/// Readahead only drives off *small* requests: one already this wide
-/// amortises its own device round-trip, so speculating past it wins nothing
-/// and only risks pulling in blocks the caller never asked for. The
-/// filesystem's per-block content read is the request this bound is sized
-/// for.
+/// The widest request more is read with than it asked for: a wider one is worth its
+/// command alone, and past it lie blocks nobody has asked for.
 const READAHEAD_TRIGGER_BYTES: u64 = 32 * 1024;
 
-/// The first readahead window opened when a sequential access pattern is
-/// detected. It then doubles on each further sequential miss up to
-/// [`READAHEAD_MAX_BYTES`], so an
-/// isolated read pays no speculation and a long stream quickly reaches the
-/// widest coalesced I/O.
+/// What a stream is first read ahead by, once it has been read on from. Each miss
+/// that reads on from it again doubles that, up to [`READAHEAD_MAX_BYTES`].
 const READAHEAD_INIT_BYTES: u64 = 32 * 1024;
 
 /// The widest readahead window: past it a command's fixed latency — a few
@@ -142,6 +137,134 @@ const READAHEAD_INIT_BYTES: u64 = 32 * 1024;
 /// transfer. Bounds only what the cache *guesses*; what it retains is bounded
 /// by the budget and its LRU.
 const READAHEAD_MAX_BYTES: u64 = 256 * 1024;
+
+/// The fewest streams a disk is followed through, however little its cache holds: a
+/// filesystem reads several blocks of its own maps between two of a file.
+const STREAMS_LEAST: usize = 8;
+
+/// The most: looking through them is then about a microsecond, beside a read of the
+/// disk that a miss is about to wait for.
+const STREAMS_MOST: usize = 1024;
+
+/// One run of reads through the disk.
+#[derive(Clone, Copy)]
+struct Stream {
+    /// The block past the last the disk was asked for.
+    tail: u64,
+    /// The blocks it was last read ahead by, nought until it is read on from.
+    window: u64,
+}
+
+/// The runs of reads the disk is serving, each told by where it had got to, so one is
+/// read ahead of whatever is read between two of its reads: the maps that say where a
+/// file's next blocks lie, and other files.
+struct Streams {
+    /// The one read longest ago first.
+    followed: Vec<Stream>,
+    most: usize,
+}
+
+impl Streams {
+    /// Room to follow as many as `budget` holds a widest window of, or none where the
+    /// heap has no room for them: a stream not followed is only read as it asks.
+    fn new(budget: CacheBudget) -> Self {
+        let windows = budget.low() as u64 / READAHEAD_MAX_BYTES;
+        let most = usize::try_from(windows)
+            .unwrap_or(usize::MAX)
+            .clamp(STREAMS_LEAST, STREAMS_MOST);
+        let mut followed = Vec::new();
+        let most = followed.try_reserve_exact(most).map_or(0, |()| most);
+        Self { followed, most }
+    }
+
+    /// The stream that a miss of `span` reads on from, no longer followed: the one
+    /// whose end the miss starts at, or starts short of and reads past.
+    fn take(&mut self, span: &Range<u64>) -> Option<Stream> {
+        let at = self
+            .followed
+            .iter()
+            .rposition(|stream| span.contains(&stream.tail))?;
+        Some(self.followed.remove(at))
+    }
+
+    /// Follow `stream` from here, in place of the one read longest ago when there is no
+    /// room for both.
+    fn follow(&mut self, stream: Stream) {
+        if self.most == 0 {
+            return;
+        }
+        if self.followed.len() == self.most {
+            self.followed.remove(0);
+        }
+        self.followed.push(stream);
+    }
+}
+
+/// The runs of sensitive blocks told apart from one another ([`SensitiveSpans`]).
+const SENSITIVE_SPANS: usize = 16;
+
+/// Where the disk has been read or written as sensitive. Nothing there is read but
+/// what is asked for, so no block a secret lies in is kept for having lain beside
+/// another.
+///
+/// Past [`SENSITIVE_SPANS`] the two nearest are taken as one, blocks between them
+/// included: none is ever forgotten.
+#[derive(Default)]
+struct SensitiveSpans(ArrayVec<Range<u64>, SENSITIVE_SPANS>);
+
+impl SensitiveSpans {
+    fn note(&mut self, span: Range<u64>) {
+        let mut span = span;
+        while let Some(met) = self.take_meeting(&span) {
+            span = covering(&span, &met);
+        }
+        if self.0.is_full() {
+            self.join_nearest();
+        }
+        let _ = self.0.try_push(span);
+    }
+
+    /// One held span that `span` overlaps or lies against, held no longer.
+    fn take_meeting(&mut self, span: &Range<u64>) -> Option<Range<u64>> {
+        let at = self
+            .0
+            .iter()
+            .position(|held| held.start <= span.end && span.start <= held.end)?;
+        self.0.swap_remove(at)
+    }
+
+    /// Take the two spans with the fewest blocks between them as one.
+    fn join_nearest(&mut self) {
+        self.0.sort_unstable_by_key(|span| span.start);
+        let nearest = self
+            .0
+            .array_windows()
+            .enumerate()
+            .min_by_key(|(_, [before, after])| after.start.saturating_sub(before.end))
+            .map(|(at, _)| at);
+        let joined = nearest.and_then(|at| self.0.remove(at + 1).zip(self.0.get_mut(at)));
+        if let Some((after, before)) = joined {
+            *before = covering(before, &after);
+        }
+    }
+}
+
+/// The blocks from the first of either span to the last.
+fn covering(a: &Range<u64>, b: &Range<u64>) -> Range<u64> {
+    a.start.min(b.start)..a.end.max(b.end)
+}
+
+/// `asked`, which holds `wanted`, drawn in until nothing of `barred` lies in it but
+/// what `wanted` asks for.
+fn keep_clear(asked: Range<u64>, wanted: &Range<u64>, barred: &Range<u64>) -> Range<u64> {
+    if barred.end <= wanted.start {
+        asked.start.max(barred.end)..asked.end
+    } else if wanted.end <= barred.start {
+        asked.start..asked.end.min(barred.start)
+    } else {
+        wanted.clone()
+    }
+}
 
 /// Which blocks of a page of the disk are cached, the lowest bit its first.
 type Held = u8;
@@ -250,6 +373,12 @@ impl Paging {
         Held::MAX.checked_shr(past).unwrap_or(0) << blocks.start
     }
 
+    /// `span` and what else its first page and its last hold.
+    const fn whole_pages(self, span: &Range<u64>) -> Range<u64> {
+        let past = (1 << self.page_shift) - 1;
+        span.start & !past..span.end.saturating_add(past) & !past
+    }
+
     fn bytes(self, blocks: &Range<u8>) -> Range<usize> {
         usize::from(blocks.start) << self.block_shift..usize::from(blocks.end) << self.block_shift
     }
@@ -282,23 +411,25 @@ pub struct BlockCache<B: Block> {
     kept: CachedBlocks,
     /// The books `kept` charges its blocks in.
     accounting: Arc<CacheAccounting>,
-    /// The LBA the next read is *expected* at if the caller is streaming
-    /// sequentially: the block just past the previous request's span.
-    /// A request whose start matches it is a sequential continuation and
-    /// arms readahead; any other start is random access and disarms it.
-    /// `None` before the first read and after a bypass breaks the run.
-    readahead_next: Option<u64>,
-    /// The current readahead window in device blocks: `0` while the
-    /// pattern looks random, ramping [`READAHEAD_INIT_BYTES`] →
-    /// [`READAHEAD_MAX_BYTES`] (doubling) across a sustained sequential
-    /// stream. Only ever a hint — a wrong guess costs at most one
-    /// bounded, budget-gated over-read, never a wrong result.
-    readahead_window: u64,
-    /// The blocks a failed speculative read covered past its request, one
-    /// of which faulted: no later window reaches into them, so a stream
-    /// nearing a bad block does not read it once per request. Forgotten
-    /// once a stream reads on past them.
-    readahead_suspect: Option<Range<u64>>,
+    streams: Streams,
+    /// The blocks of a read wider than its request that failed, one of them bad: no
+    /// later one reaches into them, so a stream nearing a bad block does not read it
+    /// once a request. Forgotten once a stream has read on past them.
+    suspect: Option<Range<u64>>,
+    sensitive: SensitiveSpans,
+}
+
+/// What became of a read wider than its request.
+enum Wider {
+    /// It was read, and the request answered from it.
+    Read(WipedBuf),
+    /// The disk failed it, it may be over a block the request does not name.
+    Failed,
+    /// The disk is gone, or whoever asked is: the request alone would only wait for
+    /// the same answer.
+    Ended(DriverError),
+    /// The heap had no room for it.
+    NoRoom,
 }
 
 /// A disk's cached blocks, reached apart from the disk.
@@ -420,9 +551,9 @@ impl<B: Block> BlockCache<B> {
             geometry,
             kept: CachedBlocks(kept),
             accounting,
-            readahead_next: None,
-            readahead_window: 0,
-            readahead_suspect: None,
+            streams: Streams::new(budget),
+            suspect: None,
+            sensitive: SensitiveSpans::default(),
         })
     }
 
@@ -510,6 +641,14 @@ impl<B: Block> BlockCache<B> {
         self.kept.0.lock().invalidate_range(lba, blocks);
     }
 
+    /// Let go of what is kept of the `len` bytes at `lba`, handled as sensitive, and
+    /// keep them from being read with anything else.
+    fn bar(&mut self, lba: u64, len: usize) {
+        let blocks = u64::try_from(len.div_ceil(self.block_size().max(1))).unwrap_or(u64::MAX);
+        self.sensitive.note(lba..lba.saturating_add(blocks));
+        self.kept.0.lock().scrub_span(lba, len);
+    }
+
     /// The device block size in bytes.
     fn block_size(&self) -> usize {
         self.geometry.block_size as usize
@@ -523,82 +662,55 @@ impl<B: Block> BlockCache<B> {
             .max(1)
     }
 
-    /// Reset the sequential-readahead tracker: the next small read
-    /// starts a fresh pattern with no speculation. Called when a bypass
-    /// or a poisoned pass-through breaks the run.
-    fn readahead_reset(&mut self) {
-        self.readahead_next = None;
-        self.readahead_window = 0;
-    }
-
-    /// How many contiguous device blocks to fetch for a miss at `lba`
-    /// that wants `blocks` blocks: `blocks` (no speculation) unless a
-    /// sequential stream is detected, in which case a bounded readahead
-    /// window is opened and doubled up to [`READAHEAD_MAX_BYTES`],
-    /// clamped to the end of the device and short of any blocks a failed
-    /// speculation left suspect. Never returns fewer than `blocks`.
+    /// What to ask the disk for on a miss of `wanted`, and the blocks its stream is
+    /// read ahead by: `wanted` alone, or the pages it lies in, and where it reads on
+    /// from a stream, that stream's next window with them.
     ///
-    /// Readahead is a pure performance hint: it turns one device
-    /// round-trip per block of a sequential read (the filesystem's
-    /// per-block content path) into one round-trip per window, so a
-    /// cold sequential load — a program image, a bundle, a
-    /// driver-store scan — pays a small fraction of the round-trips.
-    /// A wrong guess (random access, or a stream that ends early)
-    /// over-reads at most one bounded, budget-gated window and never
-    /// changes a result.
-    ///
-    /// `admissible` is whether the prefetched blocks could actually be
-    /// retained. The whole value of speculating is that the *next* read
-    /// is served from RAM, so when nothing can be admitted — an
-    /// operator-disabled or poisoned cache, or any pressure band above
-    /// normal — the over-read is discarded as fast as it arrives and
-    /// there is nothing to win.
-    fn plan_readahead(
+    /// More than was asked is only worth reading where it would be kept, which
+    /// `admissible` says; it changes how often the disk is asked and never what a read
+    /// answers.
+    fn plan(
         &mut self,
-        (lba, blocks): (u64, u64),
-        sequential: bool,
+        wanted: &Range<u64>,
+        paging: Paging,
         admissible: bool,
         budget: CacheBudget,
-    ) -> u64 {
-        if sequential
-            && self
-                .readahead_suspect
-                .as_ref()
-                .is_some_and(|suspect| lba >= suspect.end)
-        {
-            self.readahead_suspect = None;
+    ) -> (Range<u64>, u64) {
+        let stream = self.streams.take(wanted);
+        if stream.is_some() && self.suspect.as_ref().is_some_and(|s| wanted.start >= s.end) {
+            self.suspect = None;
         }
-        if blocks > self.span_blocks(READAHEAD_TRIGGER_BYTES) || !sequential || !admissible {
-            self.readahead_window = 0;
-            return blocks;
+        let blocks = wanted.end - wanted.start;
+        if !admissible || blocks > self.span_blocks(READAHEAD_TRIGGER_BYTES) {
+            return (wanted.clone(), 0);
         }
-        // A window wider than the low watermark would evict its own head
-        // before the stream reached it.
+        // One wider than the low watermark would evict its own head before the stream
+        // reached it.
         let widest = self
             .span_blocks(READAHEAD_MAX_BYTES)
             .min(self.span_blocks(budget.low() as u64));
-        let window = if self.readahead_window == 0 {
-            self.span_blocks(READAHEAD_INIT_BYTES)
-        } else {
-            self.readahead_window.saturating_mul(2)
-        }
-        .min(widest);
-        self.readahead_window = window;
-        let mut reach = window.min(self.geometry.block_count.saturating_sub(lba));
-        if let Some(suspect) = &self.readahead_suspect {
-            if lba < suspect.end && lba.saturating_add(reach) > suspect.start {
-                reach = suspect.start.saturating_sub(lba);
-            }
-        }
-        reach.max(blocks)
+        let window = stream.map_or(0, |stream| {
+            stream
+                .window
+                .saturating_mul(2)
+                .max(self.span_blocks(READAHEAD_INIT_BYTES))
+                .min(widest)
+        });
+        let ahead = wanted.start..wanted.start.saturating_add(window).max(wanted.end);
+        let mut asked = paging.whole_pages(&ahead);
+        asked.end = asked.end.min(self.geometry.block_count).max(wanted.end);
+        let asked = self
+            .suspect
+            .iter()
+            .chain(&self.sensitive.0)
+            .fold(asked, |asked, barred| keep_clear(asked, wanted, barred));
+        (asked, window)
     }
 
-    /// The shared read path: serve from cache when the whole span is
-    /// retained, else read the device through `forward` and retain the
-    /// result. A sequential miss reads a bounded readahead window ahead
-    /// in one device request and retains it, so the following blocks of
-    /// a streaming read are served from cache. Bypassed spans go
-    /// straight to the device.
+    /// The shared read path: serve from the cache where it holds all that is asked,
+    /// else read the disk through `forward` and keep what was read, which is
+    /// [more than was asked](Self::plan) where that saves later commands. What cannot
+    /// be kept goes straight to the disk.
     fn cached_read(
         &mut self,
         lba: u64,
@@ -609,61 +721,84 @@ impl<B: Block> BlockCache<B> {
         let mut allowance = kept.enforce_pressure();
         let Some(blocks) = kept.cacheable_span(lba, buf.len()) else {
             drop(kept);
-            // A bypassed (uncacheable or bulk) read breaks the tracked
-            // sequential run; the next small read starts cold.
-            self.readahead_reset();
             return forward(&mut self.device, lba, buf);
         };
-        // A request that begins exactly where the previous one ended is a
-        // sequential continuation. Recorded before serving so both a hit
-        // and a miss advance the expectation to the block past this span.
-        let sequential = self.readahead_next == Some(lba);
-        self.readahead_next = Some(lba.saturating_add(blocks));
         if kept.try_serve(lba, blocks, buf) {
             self.accounting.record_hit(ReclaimClass::CleanFileData);
             return Ok(());
         }
         if kept.poisoned {
             drop(kept);
-            self.readahead_reset();
             return forward(&mut self.device, lba, buf);
         }
         self.accounting.record_miss(ReclaimClass::CleanFileData);
-        let budget = kept.budget;
+        let (paging, budget) = (kept.paging, kept.budget);
         drop(kept);
         let admissible = allowance.permits(ReclaimClass::CleanFileData, budget, PAGE_COST);
-        let prefetch = self.plan_readahead((lba, blocks), sequential, admissible, budget);
-        let want_bytes = usize::try_from(prefetch)
-            .unwrap_or(0)
-            .saturating_mul(self.block_size());
-        if want_bytes > buf.len() {
-            // A refused readahead buffer falls back to the exact read: a real
-            // read never fails for want of a speculative one.
-            if let Some(scratch) = tairix_util::fallible::filled(want_bytes, 0) {
-                let mut scratch = WipedBuf::new(scratch);
-                if forward(&mut self.device, lba, &mut scratch).is_ok() {
-                    buf.copy_from_slice(&scratch[..buf.len()]);
-                    self.kept
-                        .0
-                        .lock()
-                        .populate(lba, prefetch, &scratch, &mut allowance);
+        let wanted = lba..lba.saturating_add(blocks);
+        let (asked, window) = self.plan(&wanted, paging, admissible, budget);
+        if asked != wanted {
+            match self.read_wider(&asked, lba, buf, &forward) {
+                Wider::Read(read) => {
+                    let tail = asked.end;
+                    self.streams.follow(Stream { tail, window });
+                    self.kept.0.lock().populate(
+                        asked.start,
+                        asked.end - asked.start,
+                        &read,
+                        &mut allowance,
+                    );
                     return Ok(());
                 }
-                // The coalesced read faulted: fall through to the
-                // exact-span read so a genuine device fault is reported
-                // for the requested blocks alone — a speculative
-                // over-read never widens a caller's fault.
-                self.readahead_window = 0;
-                self.readahead_suspect =
-                    Some(lba.saturating_add(blocks)..lba.saturating_add(prefetch));
+                Wider::Failed => self.suspect = Some(asked),
+                Wider::Ended(error) => return Err(error),
+                Wider::NoRoom => {}
             }
         }
         forward(&mut self.device, lba, buf)?;
+        self.streams.follow(Stream {
+            tail: wanted.end,
+            window: 0,
+        });
         self.kept
             .0
             .lock()
             .populate(lba, blocks, buf, &mut allowance);
         Ok(())
+    }
+
+    /// Read `asked`, the request of `buf` at `lba` among it, and answer the request.
+    /// Neither a disk that fails it nor a heap with no room for it fails the request,
+    /// which is then read alone: a bad block nobody asked for is nobody's error. A disk
+    /// that is gone does fail it.
+    fn read_wider(
+        &mut self,
+        asked: &Range<u64>,
+        lba: u64,
+        buf: &mut [u8],
+        forward: &impl Fn(&mut B, u64, &mut [u8]) -> Result<(), DriverError>,
+    ) -> Wider {
+        let bytes = |blocks: u64| usize::try_from(blocks).ok()?.checked_mul(self.block_size());
+        let (Some(len), Some(at)) = (bytes(asked.end - asked.start), bytes(lba - asked.start))
+        else {
+            return Wider::NoRoom;
+        };
+        let Some(room) = tairix_util::fallible::zeroed(len) else {
+            return Wider::NoRoom;
+        };
+        let mut read = WipedBuf::new(room);
+        match forward(&mut self.device, asked.start, &mut read) {
+            Ok(()) => {}
+            Err(error @ (DriverError::DeviceOffline | DriverError::Interrupted)) => {
+                return Wider::Ended(error);
+            }
+            Err(_) => return Wider::Failed,
+        }
+        let Some(answer) = read.get(at..at.saturating_add(buf.len())) else {
+            return Wider::NoRoom;
+        };
+        buf.copy_from_slice(answer);
+        Wider::Read(read)
     }
 
     /// The shared write path: write through to the device via
@@ -1091,7 +1226,7 @@ impl<B: Block> Block for BlockCache<B> {
             // Sensitive reads carry material the caller will scrub;
             // the cache must retain no copy of the range, before or
             // after.
-            self.kept.0.lock().scrub_span(lba, buf.len());
+            self.bar(lba, buf.len());
             return self.device.read_blocks_with_class(lba, buf, class);
         }
         self.cached_read(lba, buf, |device, lba, buf| {
@@ -1108,7 +1243,7 @@ impl<B: Block> Block for BlockCache<B> {
         if class.is_sensitive() {
             // A sensitive write's bytes are never retained, and any
             // prior cached copy of the range goes with them.
-            self.kept.0.lock().scrub_span(lba, buf.len());
+            self.bar(lba, buf.len());
             return self.device.write_blocks_with_class(lba, buf, class);
         }
         self.cached_write(lba, buf, |device, lba, buf| {

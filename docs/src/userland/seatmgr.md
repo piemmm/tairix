@@ -1,9 +1,12 @@
 # Seat-manager service
 
-`tairix-seatmgr` is the user-space service that holds `CAP_SEAT_ADMIN` —
+`tairix-seatmgr` is the user-space service that carries out seat
+administration for the programs that ask for it, under `CAP_SEAT_ADMIN` —
 the seat-multiplexing authority (`plans/DISPLAY.md` D3): the
 `chvt`/`logind`-class power to switch which session is foreground across
-every seat and to forcibly revoke a wedged owner's lease. The installed
+every seat and to forcibly revoke a wedged owner's lease. The [login
+service](./login.md#who-has-the-screen) holds the same capability, to say who may
+take the screen next, and is its only other holder. The installed
 binary lives at `/System/Services/seatmgr.app/Run`, launched by PID 1 at
 startup; it is headless-safe (no `userland/gui/*` edge). The seat model
 itself — leases, revocation, routing, the two syscalls, and the audit

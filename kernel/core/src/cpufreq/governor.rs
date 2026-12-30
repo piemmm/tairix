@@ -42,7 +42,7 @@
 //! that is *fully* busy at some rate has no way to say how much faster it
 //! would like to be, so the governor must overshoot to find out.
 //!
-//! # A wake is not a reason to go fast; a launch is
+//! # A wake is not a reason to go fast; a start is
 //!
 //! Leaving idle says *something* happened, not how much: a CPU that wakes to
 //! do a millisecond of work and parks again has not earned the top rate. An
@@ -54,20 +54,25 @@
 //! So a wake grants no rate at all; it merely tells the governor to start
 //! looking again ([`ACTIVE_REVIEW_NS`]).
 //!
-//! A program **launch** is the one case measurement cannot answer, and it is
-//! the reason the boost still exists. The work is latency-critical from
-//! before it has run an instruction, and most of what follows is waiting on
-//! the volume the executable is read from — during which every CPU may be
-//! idle and no utilisation accrues at all. So the kernel commits to the
-//! maximum for one window when it starts an executable, and the filter takes
-//! over from there. That is an explicit, bounded, infrequent event, not an
-//! inference from a wake.
+//! A **start** is the case measurement cannot answer. The work is
+//! latency-critical from before it has run an instruction, and much of it is
+//! waiting on a volume, during which every CPU may be idle and no utilisation
+//! accrues at all. So the kernel commits to the maximum
 //!
-//! It grants no authority a caller did not have: stamping it needs spawn
-//! authority, and a principal that may start a program may equally pin the
-//! clock by running work that genuinely deserves it.
+//! * for as long as a program is being loaded, and its first moments after
+//!   ([`START_BOOST_NS`]), and
+//! * as a session takes a screen ([`SESSION_BOOST_NS`]): somebody has just
+//!   logged in or come back, and waits for a desktop to be drawn,
+//!
+//! and the filter takes over from there. Each is an explicit, infrequent event,
+//! not an inference from a wake.
+//!
+//! None grants authority a caller did not have: a principal that may start a
+//! program or take a screen may equally pin the clock by running work that
+//! genuinely deserves it.
 
 use tairix_abi::cpufreq::CpuFreqLimits;
+use tairix_abi::time::NANOS_PER_SEC_U64;
 
 /// Fixed-point shift for a utilisation fraction: `1 << UTIL_SHIFT` is 1.0.
 ///
@@ -86,7 +91,7 @@ pub(super) const UTIL_ONE: u64 = 1 << UTIL_SHIFT;
 /// question:
 ///
 /// * the utilisation filter's time constant,
-/// * how long a program launch holds the maximum rate, and
+/// * how long a launch is given to begin loading, and
 /// * how often the target may step back down.
 ///
 /// A tenth of a second is under the threshold at which a person perceives a
@@ -95,6 +100,16 @@ pub(super) const UTIL_ONE: u64 = 1 << UTIL_SHIFT;
 /// step rather than a storm of them. A policy constant, not a capacity: it
 /// paces decisions and bounds nothing.
 pub(super) const RESPONSE_WINDOW_NS: u64 = 100_000_000;
+
+/// How long the maximum is held for a program once it is loaded, in nanoseconds: a
+/// second, in which a program reads its settings, draws its first window or answers and
+/// ends. A pacing constant like the window, which delays a reduction and bounds nothing.
+pub(crate) const START_BOOST_NS: u64 = NANOS_PER_SEC_U64;
+
+/// How long the maximum is held for a session that has just taken a screen, in
+/// nanoseconds: room for a desktop to draw itself, fade in and settle its wallpaper with
+/// its own programs loading beside it.
+pub(crate) const SESSION_BOOST_NS: u64 = 5 * NANOS_PER_SEC_U64;
 
 /// How often the target is revisited while any CPU is running work, in
 /// nanoseconds.
@@ -201,14 +216,13 @@ pub(super) fn proportional_hz(limits: &CpuFreqLimits, util: u64) -> u64 {
     u64::try_from(clamped).unwrap_or(limits.max_hz)
 }
 
-/// The rate to ask for, given the machine's busiest CPU and whether a launch
-/// boost is still live.
+/// The rate to ask for, given the machine's busiest CPU and whether a boost is
+/// live.
 ///
 /// `boosted` is decided by the caller against its own clock, so this stays
 /// pure. Two cases ask for the ceiling outright rather than scaling up to it:
-/// a launch, because no measurement yet describes the program that is
-/// starting, and a machine past [`BUSY_THRESHOLD`], because it has already
-/// shown it wants the whole range.
+/// a start, because no measurement yet describes what is starting, and a machine
+/// past [`BUSY_THRESHOLD`], because it has already shown it wants the whole range.
 #[must_use]
 pub(super) fn target_hz(limits: &CpuFreqLimits, peak_util: u64, boosted: bool) -> u64 {
     if boosted || peak_util > BUSY_THRESHOLD {
@@ -404,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_boost_asks_for_the_maximum_however_idle_the_machine_looks() {
+    fn a_boost_asks_for_the_maximum_however_idle_the_machine_looks() {
         let limits = stepped_range();
         assert_eq!(target_hz(&limits, 0, true), limits.max_hz);
         assert_eq!(target_hz(&limits, 0, false), limits.min_hz);

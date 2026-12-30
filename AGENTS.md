@@ -816,7 +816,7 @@ tairix/
 │   │   ├── drvhost/     # Driver host: loads, verifies and lifecycles signed drivers.
 │   │   ├── sysinfod/    # System Information service: the sysinfo API's dispatcher.
 │   │   ├── journald/    # Journal service: admits system-log records and commits them.
-│   │   ├── seatmgr/     # Seat manager: sole CAP_SEAT_ADMIN holder, seat switch/revoke.
+│   │   ├── seatmgr/     # Seat manager: seat switch/revoke on request.
 │   │   ├── fontd/       # Font service: the sandboxed glyph rasteriser over FONT_ENDPOINT.
 │   │   ├── audiod/      # Audio mixer/router: sole holder of CAP_AUDIO_DEVICE.
 │   │   ├── soundd/      # Cue authority: plays the desktop's sounds.

@@ -136,6 +136,18 @@ pub trait ConsoleWrite: Sync {
         let _ = surface;
     }
 
+    /// Say whether the graphical presenter a cleared surface
+    /// ([`Surface::Blank`]) is cleared for is on its way.
+    ///
+    /// While it is, what a program writes waits in the retained screen instead
+    /// of taking the surface back, so nothing shows between one presenter and
+    /// the next; told that nobody is coming after all, the console shows what
+    /// was written meanwhile. The default does nothing, for the same reason as
+    /// [`Self::set_surface`]'s.
+    fn await_presenter(&self, coming: bool) {
+        let _ = coming;
+    }
+
     /// Take the display surface back for a **panic report**, best-effort.
     ///
     /// Separate from [`Self::set_surface`] only in what it does when the
@@ -1190,6 +1202,12 @@ impl ConsoleDevice {
     /// [`ConsoleWrite::set_surface`] for the contract.
     pub fn set_surface(&self, surface: Surface) {
         self.write.set_surface(surface);
+    }
+
+    /// Say whether a cleared surface's next presenter is on its way — see
+    /// [`ConsoleWrite::await_presenter`] for the contract.
+    pub fn await_presenter(&self, coming: bool) {
+        self.write.await_presenter(coming);
     }
 
     /// Take this console's display surface back for a panic report — see

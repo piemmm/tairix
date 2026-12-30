@@ -41,7 +41,7 @@ catalog engine, and merges them:
   guessing at a half-parsed store or dying over a settings file
   (`AGENTS.md` §2.24, §5.4).
 
-The `Run` binary loads the library at session bring-up and **re-reads the
+The `Run` binary asks for the library as the session starts and **re-reads the
 stores each time the popup opens**, so an edit made through `applib` shows
 without restarting the session. The merged catalog is handed to the popup
 with `DesktopShell::set_library`, which re-presents an open popup in the
@@ -727,30 +727,18 @@ holds it, `set_wallpaper` begins it, and the loop steps it in `animate` — so i
 shares the screen fade's timing, its park deadline, and its reduced-motion
 answer, where a zero duration means the ground is simply there.
 
-Which ground is being *left* is the whole of the arithmetic, and both cases come
-out as the straight mix of the two grounds, so no frame part-way through shows a
-colour neither ground has:
+The desktop is painted over the arriving ground **once**, as the dissolve
+begins. The compositor keeps the layer already on screen beside it and mixes the
+two, row by row on every core, at the strength each step has reached
+([the desktop layer](wm.md#the-desktop-layer)), so a step paints nothing and no
+frame part-way through shows a colour neither ground has. A picture that does
+not cover the screen dissolves in its margins too, since both layers are whole.
 
-- Leaving the plain colour, the layer's own base fill **is** that ground, so the
-  arriving picture landing at the fade's strength (`Surface::blit_faded`) is
-  already the mix. Nothing is allocated to fade a picture in over a colour,
-  which is the login case.
-- Leaving a picture, the layer is painted whole and the ground being left is laid
-  back over it at the inverse strength. That ground is *flattened* — the outgoing
-  picture composited over the backdrop colour — when the fade begins, so a
-  picture that did not cover the screen crossfades in its margins too instead of
-  snapping there. It is released the moment the fade arrives; a desktop never
-  holds a screen-sized copy of a picture nobody can see.
-
-Every rectangle of the layer paints through the same ground routine, so a cell
-repainted for a selection mid-dissolve matches its neighbours exactly. An arrived
-fade costs one blit, exactly as it did before there was a fade at all, and arms
-no timer.
-
-While it *is* dissolving, the whole layer is repainted each frame — the ground
-genuinely changed everywhere, so this is what any whole-screen transition costs,
-and it ends when the fade does. At login it overlaps the screen fade, which is
-already recompositing the screen, so the marginal cost is the ground blit.
+A gesture during a dissolve — a moved selection, a re-list — repaints its cells
+on both layers, each over its own ground, which is the one thing the ground
+being left is kept for. Both it and its layer are let go the moment the dissolve
+arrives. Where the heap gives no second layer the desktop is repainted over the
+new ground at once.
 
 #### Only what changed is repainted
 
@@ -1868,9 +1856,11 @@ degenerate cases free of any branch here:
   screen, so a log-out chosen while the desktop is still revealing dims
   from where it had got to rather than flashing bright first.
 
-The reveal begins at the session's first successful present, not at
-bring-up: the span is wall-clock, and a fade started earlier would spend
-itself on a screen with nothing on it yet.
+The screen is held at black through what is left of bring-up once it is the
+session's (`ScreenFade::dark`), and the reveal begins as the serve loop does: the
+span is wall-clock, and a fade begun over the rest of bring-up would spend its
+first steps on frames nobody drew. That dark is what a login waits for, so little
+is left for it (*Ready before its screen*, below).
 
 It is driven by the run loop's existing park, never by a frame timer. Each
 wake steps the fade to the current instant, and the park the loop was
@@ -1911,16 +1901,43 @@ output connected, or one that moves before frames reach it, the session comes
 back foreground and dormant, its desktop record published, and follows the
 next announcement of the output.
 
-### The one-shot visible witness
+### Ready before its screen
 
-Reaching full strength is announced once per session as `DESKTOP_REVEALED`
-("desktop fully revealed on screen"), emitted after a present that reached
-the display. It marks the desktop *visible*, which "a frame was presented"
+A desktop the login service starts while its login screen still fades
+([The graphical round](../userland/login.md#the-graphical-round)) takes the seat
+last (`Seating`). Given the seat but not yet holding it, it may ask the display
+service what the output runs, and so has everything its first frame is drawn from
+made before it is called: the stores read, its workers started, the shell and the
+compositor laid out for that screen, the user's settings in force, the wallpaper
+and the text it drew provisionally asked for. Only what the seat's holder alone
+may do is left for the dark: taking the lease and the display's frames, presenting,
+and binding the seat's rendezvous.
+
+- **The output is read again once the seat is held.** One that moved since — a
+  monitor plugged in meanwhile — goes through the one re-lay a resume and a change
+  of mode use.
+- **Whatever landed meanwhile is on the first frame.** A wallpaper ready before the
+  screen shows anything is simply there: nobody has seen the plain ground it would
+  dissolve from.
+- **Any other start takes the seat first**: a desktop run by hand from a text login,
+  one the display service will not answer yet, or one with no output connected.
+- **Let go uncalled, it leaves** having held no seat and shown nothing.
+
+### The visible witness
+
+Reaching full strength is announced as `DESKTOP_REVEALED`
+("desktop fully revealed on screen"), once each time the desktop arrives — at a
+login, and when a session is brought back to the screen — after a present that reached
+the display. It carries how the desktop came up: `frames`, the steps of
+the reveal and the backdrop's dissolve that reached the display,
+`longest_us`, the longest any of them was waited for, and `dark_us`, how long the
+screen was the session's and black before the reveal began. It marks the desktop
+*visible*, which "a frame was presented"
 no longer does: every frame before it is black to a degree, so an observer
 keyed on the first present cannot tell a revealing desktop from a blank
 screen. Under reduced motion the first frame is already at full strength
 and the witness lands there, so a consumer waiting on it never waits for a
-fade that will not happen. It is said once and never repeated, and a fade
+fade that will not happen. It is said once an arrival, and a fade
 heading for black never says it at all: it reaches black, not visibility.
 
 It also waits for the desktop's **first backdrop**. The wallpaper is read and
@@ -3438,9 +3455,11 @@ asking again for a folder whose read is merely under way (`take`) joins it.
   the fresh one when it lands. The catalogue and the file-type associations
   arrive as *one* snapshot, because the associations are read from the bundles
   that very catalogue names — so a click can never resolve a bundle against a
-  catalogue it was not read from. The one read that stays on the session's own
-  task is the bring-up read, before any window is on screen and before anything
-  can be clicked.
+  catalogue it was not read from. The first read is the longest the session makes,
+  a manifest for every installed bundle, so it is asked for before anything else and
+  nothing waits on it: until it lands the launcher is empty, a slot wears its neutral
+  label, and a document opened is answered that the applications are still being
+  read.
 
 ### Text never waits on the font service
 

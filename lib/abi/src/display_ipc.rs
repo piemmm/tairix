@@ -9,9 +9,11 @@
 //! presenter rotates through; `AllocBuffer` answers a further buffer, for a
 //! layer or the pointer, and `LendFrames` a set for one window's client to draw
 //! in. Every request that acts *for a seat* carries that
-//! seat's id, and the service gates each one, `Query` included, on the
-//! caller's live seat lease (`call_peer_seat`), so only the seat owner learns
-//! the mode, holds buffers, or scans out.
+//! seat's id, and the service gates each one on the caller's live seat lease
+//! (`call_peer_seat`), so only the seat owner holds buffers or scans out.
+//! `Query` alone is answered before the lease as well, to a caller the seat is
+//! given to: it may take the seat and ask, and told first it can have its
+//! screen drawn when it does.
 //!
 //! [`DisplayRequest::QueryStats`] is the one operation that acts for no seat:
 //! it describes the *device*, for the monitor that draws graphics
@@ -133,8 +135,9 @@ impl Eq for LayerList {}
 ///
 /// Every variant that acts for a seat names it, and the service derives the
 /// right to perform it from the caller's **live lease** on that seat
-/// (`call_peer_seat`), never from a claimed handle. [`Self::QueryStats`] acts
-/// for no seat and carries its own authority.
+/// (`call_peer_seat`), never from a claimed handle — [`Self::Query`]'s also
+/// from the seat being given to a caller yet to take it. [`Self::QueryStats`]
+/// acts for no seat and carries its own authority.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DisplayRequest {
     /// Report the output of `seat_id`'s display: the mode it runs, or none

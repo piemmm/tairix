@@ -6369,6 +6369,22 @@ pub(crate) mod tests {
         assert_eq!(client.map(|client| client.origin), Some(Point::new(54, 18)));
     }
 
+    /// The bar stands on its edge outside the work area, where a changed screen
+    /// has just laid it, and fitting the programs' windows onto that area leaves
+    /// it there.
+    #[test]
+    fn fitting_the_windows_to_the_screen_leaves_the_bar_on_its_edge() {
+        let (mut shell, mut compositor) = desktop();
+        shell.present(&mut compositor);
+        let bar = shell.presenter().bar_window().expect("presented");
+        let bounds = |c: &Compositor| c.window(bar).expect("shown").bounds();
+        let laid = bounds(&compositor);
+        let work_area = shell.work_area(&compositor);
+        assert!(laid.top() >= work_area.bottom(), "{laid:?} {work_area:?}");
+        SessionWindows::new().refit(&mut compositor, work_area);
+        assert_eq!(bounds(&compositor), laid);
+    }
+
     /// Counts the RISC OS refusals it records.
     struct RiscOsAudit(core::sync::atomic::AtomicUsize);
 
@@ -7534,7 +7550,8 @@ pub(crate) mod tests {
             .frame_handed(FrameOutcome::Queued { port: 9, seq: 1 }, 100, &shows_a);
         let mut display = LatchingRing::queuing(rig.compositor.screen_rect(), 1, 150);
         let clock = core::cell::Cell::new(200);
-        let mut fade = crate::fade::ScreenFade::begin(clock.get(), &mut rig.compositor);
+        let mut fade = crate::fade::ScreenFade::dark(clock.get(), &mut rig.compositor);
+        fade.arrive(clock.get(), &mut rig.compositor);
         crate::fade::fade_to_black(
             &mut fade,
             &mut rig.compositor,

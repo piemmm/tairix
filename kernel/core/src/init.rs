@@ -2841,6 +2841,7 @@ fn run_phases<A: KernelArch>(
         process_wait,
         image_builder,
         &state.rng,
+        seat_registry,
     );
 
     Ok((state, process_wait))

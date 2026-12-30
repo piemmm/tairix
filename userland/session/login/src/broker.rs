@@ -124,6 +124,12 @@ impl<'a> DbAccounts<'a> {
         Self { db, live }
     }
 
+    /// Whether `login_name` has a live session to resume.
+    #[must_use]
+    pub fn is_live(&self, login_name: &str) -> bool {
+        self.live.is_live(login_name)
+    }
+
     /// Every record a login could succeed for, in database order.
     fn login_able(&self) -> impl Iterator<Item = &UserRecord> {
         self.db
@@ -152,7 +158,7 @@ impl<'a> DbAccounts<'a> {
                 SessionAccount::new(
                     record.shown_name(),
                     record.username(),
-                    self.live.is_live(record.username()),
+                    self.is_live(record.username()),
                 )
                 .ok()
             })

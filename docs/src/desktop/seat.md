@@ -13,25 +13,38 @@ behind seat ownership — the single definition the in-kernel seat registry and
 the user-space seat manager both build on (Stages D2–D6 of
 `plans/DISPLAY.md`).
 
-One seat is a `SeatState`: a **lease** plus a **foreground text console**.
+One seat is a `SeatState`: a **lease**, whom the seat is **given** to, and a
+**foreground text console**.
 
+- **Give** (`SeatState::give`): the administrator path that decides who may
+  acquire the seat — one process alone, every process of one login session, or
+  nobody, which is how a seat starts (`Grantee`). Each is named by a process
+  instance, which is never reused, so what was given to a process that has ended
+  is nobody's rather than the next one's. A lease already held stands until it
+  ends.
 - **Acquire** (`SeatState::acquire`): grants the seat to the kernel-attested
-  caller (`SeatOwner` — the kernel's task identity, never a caller-supplied
-  claim) and mints a `Lease`. A seat held by another task refuses the acquire
+  caller (`Claimant` — its process, its instance and its login session, never a
+  caller-supplied claim) and mints a `Lease`. A seat not given to the claimant
+  refuses it with `NotGiven`, held or not; one held by another task refuses
   with `SeatBusy` — ownership is never displaced — and a double acquire by
   the holder is surfaced as `AlreadyOwner` rather than silently succeeding.
+- **Standing** (`SeatState::standing`): what the seat is to a claimant — the
+  lease it holds, or that it holds none and the seat is given to it. A program
+  waiting for its screen is told apart from every other by it before it has taken
+  anything.
 - **Release** (`SeatState::release`): only the recorded owner may release;
   anyone else is refused with `NotOwner`. This is what makes "an ordinary
   task cannot steal focus" an enforced invariant rather than a documentation
   claim.
-- **Revoke** (`SeatState::revoke`): the administrator path (the seat
-  manager's `CAP_SEAT_ADMIN` authority, Stage D3) evicts the current owner,
+- **Revoke** (`SeatState::revoke`): the administrator path (the
+  `CAP_SEAT_ADMIN` authority, Stage D3) evicts the current owner,
   returning the evicted identity for the audit log. Revocation is
   **observable**: the evicted task's next owner-gated call is refused with
   the distinct `SeatRevoked`, so a well-behaved compositor learns it lost the
   seat instead of scribbling over the new foreground. A fresh acquire —
-  including an explicit reacquire by the evicted task — clears the marker: an
-  acquire is a new, capability-checked claim.
+  including an explicit reacquire by the evicted task, where the seat is still
+  given to it — clears the marker: an acquire is a new, capability-checked
+  claim.
 - **Lease generations**: every grant carries a per-seat monotonic
   generation, so a lease that survived a revoke/reacquire cycle can never be
   confused with the live one. Stage D4 derives the framebuffer present right
@@ -78,8 +91,9 @@ that does not (or no longer) exist.
 - `display_acquire` (`abi-v1` 23, `CAP_DISPLAY`) records the
   kernel-attested calling task as the named seat's owner and returns the
   minted lease's generation (`>= 1`) — the client-visible handle the
-  present right is derived from (Stage D4 below). A seat held by another
-  task refuses the claim with `Errno::SeatBusy`; a repeat acquire by the
+  present right is derived from (Stage D4 below). A seat the caller is not
+  given refuses the claim with `Errno::PermissionDenied` (Stage D14 below), one
+  held by another task with `Errno::SeatBusy`; a repeat acquire by the
   holder is surfaced as `Errno::AlreadyExists`. While a process holds any
   seat's display, every thread of it runs in the scheduler's `High` band, so
   the session the user is looking at keeps its frames however busy the
@@ -164,9 +178,11 @@ analogue of a foreground-tty switch), and every refusal is a typed
 
 ## Seat administration (Stage D3)
 
-The seat-multiplexing authority — the `chvt`/`logind` analogue — is the
-single new capability **`CAP_SEAT_ADMIN`** (id 33), enforced by two
-audited syscalls and held by exactly one service:
+The seat-multiplexing authority — the `chvt`/`logind` analogue — is one
+capability, **`CAP_SEAT_ADMIN`** (id 33), enforced by audited syscalls and
+held by two services: the seat manager, which carries out other programs'
+administrative requests, and the login service, which says who may take the
+screen (Stage D14 below).
 
 - `seat_switch` (`abi-v1` 70, `CAP_SEAT_ADMIN`) retargets which installed
   text console an unowned seat's input drains to. The seat id and the
@@ -186,8 +202,7 @@ audited syscalls and held by exactly one service:
   event 4052) **with the evicted owner's task id**, so every eviction is
   attributable.
 - **`seatmgr`** (`userland/system/seatmgr`, installed at
-  `/System/Services/seatmgr.app/Run`, launched by PID 1) is the sole
-  manifest holder of `CAP_SEAT_ADMIN`. It binds the reserved
+  `/System/Services/seatmgr.app/Run`, launched by PID 1) binds the reserved
   `SEATMGR_ENDPOINT` rendezvous (`tairix_abi::seat`, squat-protected by
   the `CAP_IPC_BIND_PRIVILEGED` gate) and serves the typed
   `SeatAdminRequest` operations, requiring each *requester's*
@@ -196,6 +211,41 @@ audited syscalls and held by exactly one service:
   its own authority onto an unprivileged caller, and the kernel re-checks
   the capability and every index on each call. Headless-safe: nothing in
   it depends on a graphical session.
+
+## Who may take the screen (Stage D14)
+
+Every account's desktop holds `CAP_DISPLAY`, and so may any program the account
+runs, so the capability alone cannot say whose turn the screen is: between a
+login screen's end and the next desktop, or a desktop's end and the next login
+screen, whoever acquired first would have it, and could put a login screen of its
+own before the next person at the machine. So a seat is **given** to one party at
+a time, and `display_acquire` admits no other:
+
+- `seat_give` (`abi-v1` 193, `CAP_SEAT_ADMIN`) gives a seat to one live child of
+  the caller's — that process alone, and nothing it starts — or, for `0`, to
+  nobody. The child is bound to its instance while the kernel checks it is the
+  caller's.
+- `SPAWN_FLAG_SEAT`, on a spawn that founds a login session, gives the seat to
+  every process of that session. The gift is made under the lock that admits the
+  child's record, before the child can run, so nothing the session starts is
+  refused its own screen for being early; it needs `CAP_SEAT_ADMIN` too, and a
+  child that is never admitted moves no seat.
+- Every seat starts given to nobody, a hotplugged one included, and each gift
+  replaces the last. A lease already held stands until it ends: whoever is leaving
+  finishes, and one that will not leave is put off with `seat_revoke`.
+- Whoever a seat is given to may ask what its display runs (`Query`) while the last
+  holder still has it, and may do nothing else there until it takes the seat. It
+  could take the seat and ask, so it learns nothing it may not; told early, it has
+  its first frame ready when its turn comes.
+
+Each gift is audited (`SEAT_GIVEN`, event 4058, with the seat, whether it went to
+a `process`, a `session` or `nobody`, and the task). A refused acquire is recorded
+by the dispatcher with the caller's attested identity, as every refused audited
+call is.
+
+The [login service](../userland/login.md#who-has-the-screen) is what gives the
+boot seat: to each login screen, desktop and text login as it starts it, to a
+session it brings back, and to nobody once a desktop has stepped aside.
 
 ## The present right follows the live lease (Stage D4)
 
@@ -360,8 +410,9 @@ Its kernel surfaces are live:
   never touch unrelated waiters.
 - **The per-present check is `call_peer_seat`** (`abi-v1` 83): while a
   present request is in service (between `call_recv` and `call_reply`),
-  the display service asks the kernel whether the *in-flight caller*
-  holds the named seat's live lease and receives the lease generation or
+  the display service asks the kernel what the named seat is to the *in-flight
+  caller* and receives the generation of the live lease it holds, zero where it
+  holds none and the seat is given to it, or
   the typed refusal. The trust shape is exactly `call_peer_origin` — a
   server learns seat facts only about a task it is actively servicing —
   so seat ownership is never enumerable, and the answer is fresh at
@@ -396,8 +447,8 @@ are live (stage D7b):
 - **One definition of the semantics.** The `lib/display` crate hosts
   both halves over injected seams: the `DisplayServer` engine a display
   driver's `Run` binary hosts (decode → `call_peer_seat` lease gate on
-  **every** request, `Query` included, so only the seat owner learns
-  the mode → exact-mode validation → the `Display` trait) and the
+  every request but `Query`, which whoever the seat is given to may make
+  before taking it → exact-mode validation → the `Display` trait) and the
   `DisplayClient`/`RemoteDisplay` client the desktop session presents
   through — `RemoteDisplay` implements `tairix_display::Presenter` over
   its mappings of the granted frames, tracking what each frame lacks so a
@@ -470,8 +521,8 @@ A display's output arrives, leaves, or runs another mode under a running
 seat: a monitor plugged in, unplugged, or swapped for another. The display
 service announces each move on `NoticeTopic::DisplayOutput` (a counted topic
 only its process may publish, readable by anyone, which says only *that* the
-output moved), and answers what it runs now through the lease-gated `Query`:
-a mode, or none.
+output moved), and answers what it runs now through `Query`, for whoever holds the seat
+or is given it: a mode, or none.
 
 The desktop session parks on the announcement, and on a present refused
 `Stale` (frames no longer the output's) or `NotFound` (a restarted service
@@ -539,10 +590,27 @@ it is, so `display_release` carries a second argument — a
 The blank is **not** a lockout, and a `Handover` is not a grant of one. The
 console is only quiet, not silenced: it keeps its retained grid, and the first
 thing a **program** writes to it — a failure message, a text login, a shell
-prompt, a keystroke echo — takes the screen back whole. So a hand-over whose
+prompt — takes the screen back whole. So a hand-over whose
 successor never arrives shows the reason it failed rather than a dark
 machine, and the disposition binds only the outgoing owner's *own clean*
 release.
+
+**A screen given to one program waits for it.** While the seat is given to one
+process that has yet to take it (Stage D14), the successor is on its way, and
+whatever a program writes meanwhile — a service's complaint, or the successor's
+own about a setting it could not use — is kept with the retained text instead of
+flashing the whole text screen up between two graphical ones. Once that process
+has ended, the screen waits for whoever gave it the seat to say who is next. What
+was written is shown the moment the seat is given to nobody or to a login session,
+or nobody is left to say: the login service leaves it to nobody before it prompts on
+the text console, and before it says why a desktop could not start. A process that
+neither comes nor ends leaves the screen dark, as one that took it and drew nothing
+would.
+
+**Text taking the screen back ends the hand-over**, for everyone waiting one out:
+the lease then says that the screen is the text console's. A display driver showing
+nothing for a presenter that never came shows the console again, sound is anybody's
+room, and a login on the text console is at the machine.
 
 The one thing that does **not** reclaim it is a kernel diagnostic. On a
 shippable image the kernel's diagnostic sink renders onto the same
@@ -568,6 +636,9 @@ change ownership cannot leave the surface with the loser's answer:
 | `display_acquire` | handed to the session | purged before the new owner can read |
 | `display_release(Text)` | repainted from the retained grid | purged |
 | `display_release(Handover)` | cleared, and held cleared | purged |
+| a program writes to a cleared screen nobody is on their way to | repainted, ending the hand-over | — |
+| the seat given to one process, cleared | held cleared whatever programs write, that process's end included | — |
+| the seat then given to nobody or a session, or its giver gone too | what was written meanwhile is shown, ending the hand-over; cleared where nothing was | — |
 | `seat_revoke` | repainted | purged |
 | owner task exits, faults, or is killed | repainted | purged |
 | `seat_switch` on an unowned seat | moves to the new foreground console, ending a hand-over | — |
@@ -616,11 +687,12 @@ a serial console untouched. Losing a repaint is the lesser failure; the record
 still reaches its log sink.
 
 **The lease is a notice the seat's device services follow.** Every row above
-that changes the lease — and a `seat_switch` that ends a hand-over — moves the
+that changes the lease or ends a hand-over — a `seat_switch` included — moves the
 boot seat's `DisplayLease` notice (`docs/src/abi/notice.md`), whose payload
 says whether the seat is held, handed over, or back with its text console, and
 names the login session its holder lies within. The display service follows
-it to release a dead lease's configuration; the audio service follows it to
+it to release a dead lease's configuration, and to show the console again where text
+took the screen back; the audio service follows it to
 mix only that session into the seat's speakers (`docs/src/userland/audiod.md`).
 
 ## Observing seats

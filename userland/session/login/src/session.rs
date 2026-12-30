@@ -21,10 +21,12 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use tairix_abi::seat::SEAT_PRIMARY;
 use tairix_abi::secret::Secret;
 use tairix_abi::time::Duration64;
 use tairix_abi::{
-    BootSession, Errno, ProcId, SpawnAttach, SpawnSession, DESKTOP_RUN_PATH, ENV_SHOWN_NAME,
+    BootSession, Errno, FdWire, ProcId, SpawnAttach, SpawnSession, DESKTOP_RUN_PATH,
+    ENV_SHOWN_NAME, STDIN,
 };
 use tairix_caps::CapabilitySet;
 use tairix_sysconfig::{LoginType, SystemConfig};
@@ -175,6 +177,24 @@ pub const fn session_attach(uid: u32) -> SpawnAttach {
         session: SpawnSession::New,
         ..SpawnAttach::INHERIT
     }
+}
+
+/// How login starts a text login: as [`session_attach`] does, with the screen
+/// given to everything in it, so a program run from its shell may draw.
+#[must_use]
+pub const fn text_session_attach(uid: u32) -> SpawnAttach {
+    session_attach(uid).with_seat(SEAT_PRIMARY)
+}
+
+/// How login starts a login screen or a desktop: as [`session_attach`] does, with
+/// `call` for its standard input, where it is told the screen is its to take. Its
+/// session is given no seat with the spawn: what it starts may never take one, so it
+/// is given its own alone once it is started ([`seat::give`](crate::seat::give)).
+#[must_use]
+pub const fn presenter_attach(uid: u32, call: u32) -> SpawnAttach {
+    let mut attach = session_attach(uid);
+    attach.wires[STDIN as usize] = FdWire::Handle(call);
+    attach
 }
 
 /// How login starts an elevated program for `requester`: as `uid`, in the
@@ -493,6 +513,39 @@ mod tests {
         assert_eq!(attach.target_uid, 1000);
         assert_eq!(attach.session, tairix_abi::SpawnSession::New);
         assert_eq!(attach.console, tairix_abi::CONSOLE_INHERIT);
+    }
+
+    #[test]
+    fn a_text_login_is_given_the_screen_and_a_presenter_is_not() {
+        let text = super::text_session_attach(1000);
+        assert_eq!(text.given_seat(), Some(tairix_abi::seat::SEAT_PRIMARY));
+        assert_eq!(
+            tairix_abi::SpawnAttach {
+                flags: 0,
+                seat: 0,
+                ..text
+            },
+            super::session_attach(1000)
+        );
+        let presenter = super::presenter_attach(1000, 9);
+        assert_eq!(presenter.given_seat(), None);
+        assert_eq!(presenter.wires[0], tairix_abi::FdWire::Handle(9));
+        assert_eq!(
+            tairix_abi::SpawnAttach {
+                wires: tairix_abi::SpawnAttach::INHERIT.wires,
+                ..presenter
+            },
+            super::session_attach(1000),
+            "and nothing else sets it apart"
+        );
+        for attach in [text, presenter] {
+            assert_eq!(
+                tairix_abi::SpawnAttach::parse(&attach.to_le_bytes()),
+                Ok(attach)
+            );
+        }
+        let requester = tairix_abi::ProcId::from_raw([0x42; 16]);
+        assert_eq!(super::elevated_attach(0, requester).given_seat(), None);
     }
 
     #[test]

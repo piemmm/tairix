@@ -348,6 +348,9 @@ const NUM_SEAT_SWITCH: u64 = SyscallNumber::SEAT_SWITCH.as_u16() as u64;
 /// `seat_revoke` syscall number (as above).
 const NUM_SEAT_REVOKE: u64 = SyscallNumber::SEAT_REVOKE.as_u16() as u64;
 
+/// `seat_give` syscall number (as above).
+const NUM_SEAT_GIVE: u64 = SyscallNumber::SEAT_GIVE.as_u16() as u64;
+
 /// `resource_grants` syscall number (as above).
 const NUM_RESOURCE_GRANTS: u64 = SyscallNumber::RESOURCE_GRANTS.as_u16() as u64;
 
@@ -861,7 +864,8 @@ pub fn key_inject(seat: u64, edge: &KeyEdge) -> i64 {
 /// handle — the display present right is derived from it
 /// (`plans/DISPLAY.md` D4), so a stale pre-revoke handle can never be
 /// mistaken for the live grant. An unknown seat id fails closed
-/// (`NotFound`), a seat held by another task refuses the claim (`SeatBusy`
+/// (`NotFound`), a seat the caller is not given ([`seat_give`]) refuses the
+/// claim (`PermissionDenied`), as does one held by another task (`SeatBusy`
 /// — ownership is never displaced), and a repeat acquire by the holder is
 /// refused (`AlreadyExists`). Requires `CAP_DISPLAY` (owning a seat is
 /// privileged).
@@ -922,7 +926,8 @@ pub fn seat_switch(seat_id: u64, console: u32) -> i64 {
 /// switched-away owner (`SyscallNumber::SEAT_REVOKE`, `plans/DISPLAY.md`
 /// D3), returning `0` on success or `-errno`.
 ///
-/// The seat manager (`seatmgr`) calls this to reclaim a seat. Requires
+/// The seat manager (`seatmgr`) and the login service call this to reclaim a
+/// seat. Requires
 /// `CAP_SEAT_ADMIN`; the kernel validates the seat id (`NotFound` for an
 /// unknown seat), refuses an unowned seat (`SeatNotOwner` — there is no
 /// lease to revoke), and audit-logs every eviction with the evicted
@@ -935,6 +940,26 @@ pub fn seat_revoke(seat_id: u64) -> i64 {
     // pointers and the kernel validates `CAP_SEAT_ADMIN` and the seat id
     // before touching state.
     let ret = unsafe { raw_syscall(NUM_SEAT_REVOKE, [seat_id, 0, 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Give a seat to the caller's live child `pid` alone, or for `0` to nobody
+/// (`SyscallNumber::SEAT_GIVE`, `plans/DISPLAY.md` D14), returning `0` on
+/// success or `-errno`.
+///
+/// Only the party a seat is given to may take it ([`display_acquire`]); a
+/// lease already held stands until it ends. Requires `CAP_SEAT_ADMIN`; the
+/// kernel refuses an unknown seat, or a `pid` that is no live child of the
+/// caller's, with `NotFound`, and audit-logs every call. A whole login session
+/// is given its seat with its spawn
+/// ([`SPAWN_FLAG_SEAT`](tairix_abi::SPAWN_FLAG_SEAT)).
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0 on success, else -errno).
+pub fn seat_give(seat_id: u64, pid: i64) -> i64 {
+    // SAFETY: `raw_syscall` is always safe to invoke; the call carries no
+    // pointers and the kernel validates `CAP_SEAT_ADMIN`, the seat id and the
+    // child before touching state.
+    let ret = unsafe { raw_syscall(NUM_SEAT_GIVE, [seat_id, i64_arg(pid), 0, 0, 0, 0]) };
     ret as i64
 }
 
@@ -5848,30 +5873,36 @@ pub fn fd_redeem_location(handle: u64, grantor: ProcId, out: &mut [u8]) -> Resul
         .ok_or(Errno::LengthOutOfRange)
 }
 
-/// Ask whether the in-flight caller of served call endpoint `endpoint`
-/// (ticket `ticket`) holds seat `seat`'s live lease
-/// (`SyscallNumber::CALL_PEER_SEAT`, `plans/DISPLAY.md` D7a — the display
-/// service's per-present check), returning the live lease generation
-/// (≥ 1) or `-errno`.
+/// Ask what seat `seat` is to the in-flight caller of served call endpoint
+/// `endpoint` (ticket `ticket`) (`SyscallNumber::CALL_PEER_SEAT`,
+/// `plans/DISPLAY.md` D7a — the display service's per-present check): the
+/// generation of the live lease it holds, or `None` where it holds none and the
+/// seat is given to it, so is its to take.
 ///
 /// Valid only between [`call_recv`] and [`call_reply`] on an endpoint the
 /// caller owns and may receive from (the [`call_peer_origin`] window): a
 /// server learns seat facts only about a task it is actively servicing, so
 /// seat ownership is never enumerable through this path. The kernel reads
 /// the seat's **live** lease at check time — a revocation between two
-/// frames refuses the very next present. Refusals are typed and
-/// fail-closed: `SeatNotOwner` (unowned or another task holds it),
-/// `SeatRevoked` (the peer's unacknowledged eviction), `NotFound` (no such
-/// seat, endpoint, or in-service ticket), `PermissionDenied` (the caller
-/// does not own the endpoint or lacks its receive capability).
-#[must_use]
-#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 generation-or-errno encoding (generation ≥ 1, else -errno).
-pub fn call_peer_seat(endpoint: u64, ticket: u64, seat: u64) -> i64 {
+/// frames refuses the very next present.
+///
+/// # Errors
+///
+/// [`Errno::SeatNotOwner`] for a peer that neither holds the seat nor is given
+/// it, [`Errno::SeatRevoked`] for one yet to acknowledge its eviction,
+/// [`Errno::NotFound`] for no such seat, endpoint, or in-service ticket, and
+/// [`Errno::PermissionDenied`] when the caller does not own the endpoint or
+/// lacks its receive capability.
+pub fn call_peer_seat(
+    endpoint: u64,
+    ticket: u64,
+    seat: u64,
+) -> Result<Option<core::num::NonZeroU64>, Errno> {
     // SAFETY: `raw_syscall` is always safe to invoke — the call carries no
     // pointers, and the kernel gates it on endpoint ownership + receive
     // capability before reading any seat state.
     let ret = unsafe { raw_syscall(NUM_CALL_PEER_SEAT, [endpoint, ticket, seat, 0, 0, 0]) };
-    ret as i64
+    Errno::syscall_result(ret.cast_signed()).map(core::num::NonZeroU64::new)
 }
 
 /// Ask whether the in-flight caller of served call endpoint `endpoint`
@@ -10320,7 +10351,7 @@ mod tests {
     }
 
     #[test]
-    fn seat_switch_and_revoke_marshal_their_arguments() {
+    fn seat_switch_revoke_and_give_marshal_their_arguments() {
         let (number, args) = capture(0, || {
             assert_eq!(seat_switch(0, 2), 0);
         });
@@ -10338,6 +10369,15 @@ mod tests {
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
             assert_eq!(seat_revoke(0), want);
+        });
+
+        let (number, args) = capture(0, || {
+            assert_eq!(seat_give(3, 41), 0);
+        });
+        assert_eq!(number, NUM_SEAT_GIVE);
+        assert_eq!(args, [3, 41, 0, 0, 0, 0]);
+        let (_, _) = capture(neg, || {
+            assert_eq!(seat_give(3, 41), want);
         });
     }
 
@@ -10590,7 +10630,10 @@ mod tests {
     #[test]
     fn call_peer_seat_marshals_endpoint_ticket_and_seat() {
         let (number, args) = capture(3, || {
-            assert_eq!(call_peer_seat(0xD15_1001, 9, 0), 3);
+            assert_eq!(
+                call_peer_seat(0xD15_1001, 9, 0),
+                Ok(core::num::NonZeroU64::new(3))
+            );
         });
         assert_eq!(number, NUM_CALL_PEER_SEAT);
         assert_eq!(args[0], 0xD15_1001);
@@ -10734,16 +10777,17 @@ mod tests {
         );
     }
 
+    /// A seat given to the peer and not yet taken has no lease's generation,
+    /// and an eviction keeps its own distinct refusal.
     #[test]
-    fn call_peer_seat_surfaces_negative_errno_encoding() {
-        // The evicted peer's check is refused with the distinct
-        // `SeatRevoked`; the wrapper surfaces the raw `-errno` register
-        // unchanged so the service can refuse the present with the typed
-        // cause.
-        let want = tairix_abi::Errno::SeatRevoked.to_syscall();
-        let neg = u64::from_ne_bytes(want.to_ne_bytes());
+    fn call_peer_seat_tells_a_waiting_peer_from_a_refused_one() {
+        let (_, _) = capture(0, || {
+            assert_eq!(call_peer_seat(0xD15_1001, 9, 0), Ok(None));
+        });
+        let refused = Errno::SeatRevoked;
+        let neg = u64::from_ne_bytes(refused.to_syscall().to_ne_bytes());
         let (_, _) = capture(neg, || {
-            assert_eq!(call_peer_seat(0xD15_1001, 9, 0), want);
+            assert_eq!(call_peer_seat(0xD15_1001, 9, 0), Err(refused));
         });
     }
 

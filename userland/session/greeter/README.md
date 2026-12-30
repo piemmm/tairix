@@ -22,10 +22,10 @@ secret is one of three answers, and only a verified one finishes the screen.
 Compromising it therefore yields a screen, not an account.
 
 The one shared surface it paints is `lib/greeter`'s, the same one the desktop's
-screen lock uses; there is no second login surface here. The one pixel path it
-scans out through is `lib/display`'s (`ChannelOrder`, `scanout_len`,
-`sub_screen_damage`); only the loop that walks one painted surface into one
-frame at the mode's stride is this crate's own, because a compositor blending
+screen lock uses; there is no second login surface here. It draws straight into
+the display's own frames, as the desktop's compositor does, through
+`lib/display`'s `Presenter`; only the loop that walks one painted surface into
+one frame is this crate's own, because a compositor blending
 many windows is genuinely different work. The pointer it draws is
 `lib/cursor`'s artwork placed by `lib/cursor`'s `PlacedCursor` — the same type
 the compositor uses, which is why the placement lives in `lib/*`: a
@@ -41,7 +41,7 @@ that request intersected with the `greeter` service account's ceiling
 |---|---|
 | `CAP_DISPLAY` | hold the seat's exclusive revocable lease, configure the display service, and switch the display off while the screen sleeps |
 | `CAP_INPUT_READ` | drain the owned seat's keyboard and pointer channels |
-| `CAP_SHM` | create the double-buffered frame region and grant it to the display service |
+| `CAP_SHM` | map the frames the display's driver allocated for the screen, so no picture crosses the IPC |
 | `CAP_CONSOLE_WRITE` | state an abnormal exit's reason on `stderr` |
 | `CAP_LOG_EMIT` | its own audit records |
 
@@ -51,7 +51,7 @@ so it reads no file. No `CAP_PROC_SPAWN`, `CAP_SPAWN_AS_USER` or
 `CAP_SANDBOX_SPAWN`: it decodes no untrusted image and starts no process of
 any kind, so it cannot start the session it is authenticating for or choose
 *which* program runs as the authenticated user — the authority starts that on
-its own loop once the greeter exits `0`. No `CAP_IPC_BIND_PRIVILEGED`: it
+its own loop. No `CAP_IPC_BIND_PRIVILEGED`: it
 serves nothing and is only ever a *client* of `SESSION_ENDPOINT` and
 `DISPLAY_ENDPOINT`.
 
@@ -80,7 +80,8 @@ reason never names an account or anything about a secret.
 ## Leaving the screen
 
 A verified secret exits `0`, and the authority — watching for exactly that —
-starts the session itself. The desktop therefore cannot appear until this
+calls the desktop it started with the verdict to the screen. The desktop
+therefore cannot appear until this
 process is gone, which is why the fade to black is finished *before* the exit:
 the screen is already black when the desktop reveals from black over it, and
 there is no seam between the two.
@@ -93,13 +94,15 @@ duration, so even a clock that stops leaves; a seat that stops delivering or a
 wait that fails returns at once; and a refused present is ignored, exactly as
 it is on any other frame. The caller exits `0` regardless.
 
-The seat is still drained each round, though nothing acts on what it holds:
+The fade is the strength the frame is shown at. A display whose layers take an
+opacity is told a new one each step, and no pixel is drawn or moved; any other
+is drawn the screen dimmed.
+
+The seat is still drained each round, though no key or press acts on anything:
 unread input reads ready forever, and the park would return immediately instead
-of pacing the fade. Input is *dropped*, not applied — the decision is made, and
-a keystroke must not re-open the prompt. The pointer goes with the screen for
-the same reason: it is an affordance for a screen that has stopped answering,
-so it is not drawn from the first veiled frame rather than left bright over the
-black. A reduced-motion theme leaves immediately, with no extra present at all.
+of pacing the fade, and a keystroke must not re-open the prompt. The pointer
+follows the hand and fades with the screen. A reduced-motion theme is black in
+one frame and leaves on it.
 
 ## How it parks
 
@@ -118,7 +121,7 @@ instant, which asks for no frames; the ribbon holds still under it too.
 
 A wake drains the whole burst the seat is holding before it draws: every
 record is applied and owes the frame what it changed, and the round paints the
-surface at most once, composes what is owed once, and presents the union once.
+surface at most once, draws what is owed once, and presents once.
 A paint is a whole surface and a present a round trip, and a moving mouse or a
 repeating key outpaces the screen, so one per record would be one of each per
 record. A round that changed nothing presents nothing.
@@ -131,7 +134,7 @@ hit-tests. One seat report expands to at most two surface events — a button is
 a move *and* a transition — and they are drawn as one frame.
 
 The built-in arrow is rasterised **once** at start-up for the active scale and
-sampled over the surface as the frame is composed — never painted into it — so
+laid over the surface as the frame is composed — never painted into it — so
 it sits on top of everything the surface drew and the pixels beneath it
 survive for when it moves off them. A move presents the union of the cursor's
 old and new rectangles clipped to the screen — never the whole screen, and
@@ -143,11 +146,6 @@ rebuilt only when its own content changes — a keystroke, a verdict, a
 countdown, a clock tick, a tile taking the focus, a raised ribbon — so a
 report sliding the pointer across an unchanged screen re-composes a
 cursor-sized patch of pixels that already exist and renders nothing at all.
-
-The one thing that stops it being drawn is the screen leaving. From the first
-veiled frame the composer is handed no cursor at all, and that frame covers the
-whole screen, so the arrow is painted out where it sat. The position is still
-tracked; a move nobody can see simply presents nothing.
 
 ## The ribbon behind the column
 
@@ -196,9 +194,8 @@ reported for; picking another account is never held behind it.
 * `cursor` — the pointer position the seat's relative motion accumulates into,
   held inside the screen for every screen shape, and the built-in arrow
   resolved for a scale.
-* `frame` — the surface-to-scan-out composition over the ribbon, the pointer
-  sampled over both, the merge that turns a round's changes into one present,
-  and the black a sleeping display is left on.
+* `frame` — the composition of the painted surface over the ribbon, and of the
+  pointer over both, straight into the frame the display scans next.
 * `scene` — the ribbon of light behind the column, its own layer.
 * `wait` — the lockout countdown, the park deadline, the thirty-minute idle
   wait, and the frame budget that bounds the closing fade.

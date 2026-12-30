@@ -85,6 +85,17 @@ therefore carries a `Surface` disposition that the kernel's seat lease drives
   not reclaim it: its home is the log, and one routine record must not replay
   a boot log's worth of text over a hand-over.
 
+`await_presenter(pixels, coming)` says whether the presenter a blank surface is
+cleared for is on its way. While it is, a program's output waits in the retained
+grid instead of taking the surface back, so no line written between two
+presenters flashes the text screen up; told that nobody is coming, the console
+shows what was written meanwhile, if anything was.
+
+The hosted console (`FramebufferConsole`) calls the `on_taken_back` hook as a
+program's output takes a cleared surface back, whichever way it came about, since
+that ends the hand-over for whoever else waits on it. What a fatal report takes
+(`reclaim_surface`) is taken for good.
+
 Every disposition is idempotent, so the kernel panic path can reclaim the
 surface without knowing who held it.
 

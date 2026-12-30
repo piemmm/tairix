@@ -65,7 +65,7 @@ pub mod events;
 pub mod loader;
 
 pub use bundle::{
-    BundleContents, BundleIdentity, BundleStore, Clock, LoadedApp, ResolvedLibrary, Verifier,
+    BundleFile, BundleIdentity, BundleStore, Clock, LoadedApp, ResolvedLibrary, Verifier,
 };
 pub use error::AppError;
 pub use loader::{

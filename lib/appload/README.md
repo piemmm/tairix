@@ -31,13 +31,11 @@ Fails closed at the first problem (`AGENTS.md` §5.4):
    `LoadMode` (`AppError::Misplaced`, `AppError::DrawingOnly`), a user's own
    saver may claim only `APPINFO_FLAGS_SAVER_OWN` (`AppError::PrivilegedFeed`),
    and a screensaver's options must decode, all before the bundle is read.
-5. **Contents** — the `BundleStore::contents` seam hashes every file the
-   signature covers **and**, in that same walk, returns the entry-point
-   `Run` image (the `Run` binary is one of the hashed files, so it is read
-   from disk exactly once — never a second time for the entry image). The
-   content hash is compared constant-time against the hash the signature
-   covers (`AppError::ContentHashMismatch`, §16.5); the `Run` bytes are
-   thereby authenticated by that same signed hash.
+5. **Contents** — hash every file the signature covers, as the
+   `BundleStore::files` seam read them, and compare it constant-time against
+   the hash the signature covers (`AppError::ContentHashMismatch`, §16.5). The
+   `Run` image is one of them, so it is read once and authenticated by that
+   same signed hash.
 6. **Authority** — grant the **intersection** of the manifest's requested
    capabilities with the launching user's grants; ambient authority is
    forbidden (§4, §5.2), so a request is never widened.
@@ -69,10 +67,9 @@ component or one pointing anywhere else is refused (`AppError::Library`,
 
 Injected, so the security-relevant code is testable without a kernel:
 
-- `BundleStore` — `entries` / `read_appinfo` / `contents` (the single pass
-  that both hashes the bundle contents and returns the `Run` image, so the
-  entry binary is read from disk once). Backed by the VFS on a running
-  system.
+- `BundleStore` — `entries` / `read_appinfo` / `files`. It only reads: the
+  loader does the hashing, so no store is trusted to have hashed what it hands
+  over. Backed by the VFS on a running system.
 - `Verifier::verify(signed, signature, signer_pubkey)` — Ed25519
   verification. Backed by `lib/crypto` (§2.12).
 - `Clock::now_ns()` — monotonic nanoseconds, read only to time the load and
@@ -122,8 +119,8 @@ error; a truncated capability body; the in-policy and out-of-policy library
 resolutions; the C-bundle run-image needed-library resolution (runtime from
 `/System/Libraries/` + a private bundle library), capability intersection for
 a C bundle, an out-of-tree needed library, a run-image CFI mismatch, and a
-malformed run image; that the bundle contents (carrying the `Run` image) are
-read exactly once per load; the `APP_LOADED` record carrying non-zero `load`
+malformed run image; that a bundle is read once per load, and every file of it
+hashed whatever order the store reads them in; the `APP_LOADED` record carrying non-zero `load`
 and `verify` durations; plus the `EventId` range/uniqueness invariants.
 
 The kernel-side single-read guarantee is additionally pinned by

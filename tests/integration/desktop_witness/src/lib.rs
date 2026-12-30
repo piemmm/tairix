@@ -1,5 +1,6 @@
-//! The desktop session's on-screen announcements a freestanding QEMU
-//! integration kernel's PASS witnesses gate on.
+//! The on-screen announcements a freestanding QEMU integration kernel's PASS
+//! witnesses gate on: the desktop session's, the login screen's, and the audio
+//! service's of whose room the seat is.
 //!
 //! Only the session knows that a served window's first frame, or a menu
 //! chain's plates, reached the display, and it states each in a record of its
@@ -43,6 +44,20 @@ pub fn menu_shown(event: &Event<'_>) -> bool {
 #[must_use]
 pub fn notices_left(event: &Event<'_>) -> bool {
     event.id.0 == ids::NOTICES_LEFT
+}
+
+/// Whether `event` is a login screen's record that its first frame is on screen.
+#[must_use]
+pub fn login_screen_up(event: &Event<'_>) -> bool {
+    event.id.0 == ids::LOGIN_SCREEN_UP
+}
+
+/// Whether `event` is the audio service's record that the seat's room is
+/// anybody's, which it is while the text console has the screen.
+#[must_use]
+pub fn text_on_screen(event: &Event<'_>) -> bool {
+    event.id.0 == ids::ROOM_CHANGED
+        && tairix_itest_witness::field_str(event, "room") == Some(ids::UNCLAIMED)
 }
 
 /// A floor no window is above: the tally is not armed.
@@ -125,7 +140,9 @@ impl<const N: usize> Default for ShownWindows<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ids, menu_shown, notices_left, window_shown, ShownWindows};
+    use super::{
+        ids, login_screen_up, menu_shown, notices_left, text_on_screen, window_shown, ShownWindows,
+    };
     use tairix_log::{Event, EventId, Field, FieldValue, Level};
 
     /// A record `id` naming `window`, under the kernel's stamp of its task.
@@ -156,6 +173,26 @@ mod tests {
     }
 
     #[test]
+    fn text_is_on_the_screen_while_the_room_is_nobodys() {
+        for (id, room, on_screen) in [
+            (ids::ROOM_CHANGED, ids::UNCLAIMED, true),
+            (ids::ROOM_CHANGED, "session", false),
+            (ids::MENU_SHOWN, ids::UNCLAIMED, false),
+        ] {
+            let event = Event {
+                level: Level::Info,
+                id: EventId(id),
+                message: "",
+                fields: &[Field {
+                    key: "room",
+                    value: FieldValue::Str(room),
+                }],
+            };
+            assert_eq!(text_on_screen(&event), on_screen, "{id} {room}");
+        }
+    }
+
+    #[test]
     fn a_window_shown_record_names_its_window() {
         record(ids::WINDOW_SHOWN, Some(0x3_0000_0001), |event| {
             assert_eq!(window_shown(event), Some(0x3_0000_0001));
@@ -170,6 +207,10 @@ mod tests {
         });
         record(ids::NOTICES_LEFT, None, |event| {
             assert!(notices_left(event) && !menu_shown(event));
+            assert!(!login_screen_up(event));
+        });
+        record(ids::LOGIN_SCREEN_UP, None, |event| {
+            assert!(login_screen_up(event) && !notices_left(event));
         });
         record(ids::WINDOW_SHOWN, None, |event| {
             assert_eq!(window_shown(event), None);

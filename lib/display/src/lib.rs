@@ -60,9 +60,9 @@ pub use presenter::{Base, BaseFrame, CursorPlane, DrawInPlace, LayerPresenter, P
 pub use region::{FrameRegion, SharedFrame, ShmMapper};
 #[cfg(feature = "rt")]
 pub use rt::{
-    establish_display, FramesRefused, RtBufferMapper, RtBufferMemory, RtDeviceBuffer,
-    RtDeviceMemory, RtDisplay, RtDisplayTransport, RtMapping, RtSharedBuffer, RtShmMapper,
-    RtShmRegion,
+    called_to_the_screen, establish_display, FramesRefused, RtBufferMapper, RtBufferMemory,
+    RtDeviceBuffer, RtDeviceMemory, RtDisplay, RtDisplayTransport, RtMapping, RtSharedBuffer,
+    RtShmMapper, RtShmRegion,
 };
 pub use scanout::{
     add_damage, as_damage, damage_list, fitted_damage, scanout_len, stale_frames,

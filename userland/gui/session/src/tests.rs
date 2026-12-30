@@ -43,7 +43,7 @@ use tairix_icon::{
     ArtworkRasteriser, ArtworkResolver, IconArtworkSource, IconKind, IconSet, InlineArtwork,
     Landed, NoArtwork, Resolved, MAX_ARTWORK_BYTES,
 };
-use tairix_log::{Event, Sink};
+use tairix_log::{Event, FieldValue, Sink};
 use tairix_proglib::{
     BundlePath, Catalog, DisplayName, EntryId, IconAsset, LibraryCategory, LibraryEntry,
     LIBRARY_PATH, LIBRARY_PUBLISHER, MAX_ENTRIES,
@@ -54,8 +54,8 @@ use tairix_taskbar::{
     TaskbarRepaint, TaskbarResponse, PICKER_CLOSE_GRACE_NS, PICKER_OPEN_DELAY_NS,
 };
 use tairix_theme::{
-    Appearance, CursorKind, CursorSetId, Metrics, MotionInteraction, SurfaceGround, Theme,
-    ThemeError, ThemeId, ThemeRegistry, Timeline,
+    Appearance, CursorKind, CursorSet, CursorSetId, Metrics, MotionInteraction, SurfaceGround,
+    Theme, ThemeError, ThemeId, ThemeRegistry, Timeline,
 };
 use tairix_wm::{
     chrome_cache, cursor_cache, frost_cache, ChromeEpoch, Color, Compositor, Corners, FrostEpoch,
@@ -69,8 +69,8 @@ use crate::menu::{
 };
 use crate::shell::{SettleWork, Timed};
 use crate::{
-    deliver_pending_open, desktop_info, drop_is_noteworthy, load_icon_set, load_library,
-    load_programs, maybe_send_seat_report, open_tray, picker_cells, resolve_launch,
+    deliver_pending_open, desktop_info, drop_is_noteworthy, load_cursor_theme, load_icon_set,
+    load_library, load_programs, maybe_send_seat_report, open_tray, picker_cells, resolve_launch,
     resolve_library_icons, resolve_window_identities, serve_switchboard_request,
     tool_move_abandoned_event, tool_move_event, AppBarService, AppGroup, ArtworkFileReader,
     BundleIndex, DesktopSession, DesktopShell, DocumentRelay, FrameContent, FramePacer,
@@ -586,14 +586,18 @@ fn test_set() -> CursorSetId {
     CursorSetId::new("High Visibility").expect("a legal set name")
 }
 
+/// The test set as `reader` holds it.
+fn cursors_from(reader: &mut MemoryAssets) -> CursorTheme {
+    load_cursor_theme(reader, test_set(), &CursorSet::canonical(), &mut NoFonts)
+}
+
 #[test]
-fn loads_cursor_assets_for_the_active_theme_and_falls_back_per_kind() {
-    let session = session();
+fn a_cursor_sets_assets_load_and_a_kind_without_one_falls_back() {
     let mut reader = MemoryAssets::default().with(
         "/System/Graphics/Cursors/High Visibility/cursor.arrow.svg",
         VALID_SVG,
     );
-    let cursors = session.load_cursors(&mut reader, test_set(), &mut NoFonts);
+    let cursors = cursors_from(&mut reader);
 
     let builtin = CursorTheme::builtin();
     // The arrow asset loaded, so its cursor differs from the built-in arrow.
@@ -614,8 +618,7 @@ fn loads_cursor_assets_for_the_active_theme_and_falls_back_per_kind() {
 
 #[test]
 fn empty_cursor_source_is_the_builtin_set() {
-    let session = session();
-    let cursors = session.load_cursors(&mut MemoryAssets::default(), test_set(), &mut NoFonts);
+    let cursors = cursors_from(&mut MemoryAssets::default());
 
     let builtin = CursorTheme::builtin();
     for kind in [
@@ -631,12 +634,11 @@ fn empty_cursor_source_is_the_builtin_set() {
 
 #[test]
 fn malformed_cursor_asset_falls_back_to_builtin() {
-    let session = session();
     let mut reader = MemoryAssets::default().with(
         "/System/Graphics/Cursors/High Visibility/cursor.arrow.svg",
         MALFORMED_SVG,
     );
-    let cursors = session.load_cursors(&mut reader, test_set(), &mut NoFonts);
+    let cursors = cursors_from(&mut reader);
     assert_eq!(
         cursors.cursor(CursorKind::Arrow),
         CursorTheme::builtin().cursor(CursorKind::Arrow)
@@ -3907,9 +3909,7 @@ fn set_cursors_offers_the_loaded_sets_beside_the_builtin_one() {
         "/System/Graphics/Cursors/High Visibility/cursor.arrow.svg",
         VALID_SVG,
     );
-    let theme = shell
-        .session()
-        .load_cursors(&mut reader, test_set(), &mut NoFonts);
+    let theme = cursors_from(&mut reader);
 
     shell.set_cursors(alloc::vec![(test_set(), theme)], &mut comp);
 
@@ -3936,9 +3936,7 @@ fn the_cursor_look_follows_the_document_and_falls_back_to_the_builtin() {
         "/System/Graphics/Cursors/High Visibility/cursor.arrow.svg",
         VALID_SVG,
     );
-    let theme = shell
-        .session()
-        .load_cursors(&mut reader, test_set(), &mut NoFonts);
+    let theme = cursors_from(&mut reader);
     shell.set_cursors(alloc::vec![(test_set(), theme)], &mut comp);
     let native = comp.cursor_bounds().expect("a pointer is shown").width;
 
@@ -15451,13 +15449,13 @@ fn backdrop_span_ns(shell: &DesktopShell) -> u64 {
 /// crossfade arrive, so what follows measures the ground itself rather than a
 /// frame part-way through the dissolve.
 fn install_wallpaper(
-    shell: &mut DesktopShell,
+    (shell, comp): (&mut DesktopShell, &mut Compositor),
     backdrop: Backdrop,
     paper: Option<tairix_wm::Surface>,
 ) {
     shell.set_wallpaper(paper, backdrop, WALLPAPER_AT_NS);
     let span = backdrop_span_ns(shell);
-    shell.advance_backdrop(WALLPAPER_AT_NS + span);
+    shell.advance_backdrop(comp, WALLPAPER_AT_NS + span);
 }
 
 /// The composited pixel at (`x`, `y`) as its four raw frame bytes.
@@ -15571,7 +15569,11 @@ fn the_desktop_layer_paints_the_wallpaper_when_one_is_set() {
 
     let mut paper = Surface::new(640, 480).expect("a screen-sized wallpaper");
     paper.fill_rect(0, 0, 640, 480, Color::rgb(200, 100, 50));
-    install_wallpaper(&mut shell, desktop.settings().backdrop, Some(paper));
+    install_wallpaper(
+        (&mut shell, &mut comp),
+        desktop.settings().backdrop,
+        Some(paper),
+    );
     shell.present_desktop(&mut comp, &desktop);
     comp.composite();
 
@@ -15591,7 +15593,7 @@ fn the_desktop_layer_paints_the_wallpaper_when_one_is_set() {
         "the icons are drawn over the wallpaper"
     );
 
-    install_wallpaper(&mut shell, desktop.settings().backdrop, None);
+    install_wallpaper((&mut shell, &mut comp), desktop.settings().backdrop, None);
     shell.present_desktop(&mut comp, &desktop);
     comp.composite();
     assert_eq!(
@@ -15631,8 +15633,7 @@ fn a_wallpaper_arriving_over_the_backdrop_colour_fades_up_into_it() {
     );
 
     let span = backdrop_span_ns(&shell);
-    assert!(shell.advance_backdrop(WALLPAPER_AT_NS + span / 2));
-    shell.present_desktop(&mut comp, &desktop);
+    assert!(shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2));
     comp.composite();
     let midway = frame_pixel(&comp, x, y);
     for channel in 0..3 {
@@ -15645,8 +15646,7 @@ fn a_wallpaper_arriving_over_the_backdrop_colour_fades_up_into_it() {
         );
     }
 
-    assert!(shell.advance_backdrop(WALLPAPER_AT_NS + span));
-    shell.present_desktop(&mut comp, &desktop);
+    assert!(shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span));
     comp.composite();
     let arrived = frame_pixel(&comp, x, y);
     assert!(
@@ -15660,9 +15660,7 @@ fn a_wallpaper_arriving_over_the_backdrop_colour_fades_up_into_it() {
 /// mix of the two pictures, and neither is what is on screen on its own.
 ///
 /// Including in the margins of the outgoing picture, where the ground being
-/// left was the backdrop colour — that is what the flattened copy of the
-/// outgoing ground is for, and a fade that skipped it would snap those margins
-/// to the arriving picture while the rest dissolved.
+/// left was the backdrop colour.
 #[test]
 fn one_wallpaper_replacing_another_crossfades_margins_and_all() {
     let (mut shell, mut comp) = headless_desktop();
@@ -15674,7 +15672,11 @@ fn one_wallpaper_replacing_another_crossfades_margins_and_all() {
     // where the margin is sampled.
     let mut leaving = Surface::new(640, 480).expect("a screen-sized wallpaper");
     leaving.fill_rect(0, 0, 500, 480, Color::rgb(200, 0, 0));
-    install_wallpaper(&mut shell, desktop.settings().backdrop, Some(leaving));
+    install_wallpaper(
+        (&mut shell, &mut comp),
+        desktop.settings().backdrop,
+        Some(leaving),
+    );
     shell.present_desktop(&mut comp, &desktop);
     comp.composite();
     let (x, y) = CLEAR_OF_EVERYTHING;
@@ -15689,9 +15691,9 @@ fn one_wallpaper_replacing_another_crossfades_margins_and_all() {
     let mut arriving = Surface::new(640, 480).expect("a screen-sized wallpaper");
     arriving.fill_rect(0, 0, 640, 480, Color::rgb(0, 0, 200));
     shell.set_wallpaper(Some(arriving), desktop.settings().backdrop, WALLPAPER_AT_NS);
-    let span = backdrop_span_ns(&shell);
-    shell.advance_backdrop(WALLPAPER_AT_NS + span / 2);
     shell.present_desktop(&mut comp, &desktop);
+    let span = backdrop_span_ns(&shell);
+    shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2);
     comp.composite();
 
     let covered = frame_pixel(&comp, 300, 200);
@@ -15705,14 +15707,198 @@ fn one_wallpaper_replacing_another_crossfades_margins_and_all() {
         "the margin dissolves from the colour to the arriving picture, got {margin:?}"
     );
 
-    shell.advance_backdrop(WALLPAPER_AT_NS + span);
-    shell.present_desktop(&mut comp, &desktop);
+    shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span);
     comp.composite();
     let arrived = frame_pixel(&comp, x, y);
     assert!(
         arrived[2] > 190 && arrived[0] < 10,
         "the arriving picture stands alone everywhere, got {arrived:?}"
     );
+}
+
+/// A desktop showing a flat blue ground.
+fn blue_desktop() -> (DesktopShell, Compositor, Desktop<TreeSource>) {
+    let (mut shell, mut comp) = headless_desktop();
+    let mut desktop = pinboard_desktop();
+    with_backdrop(&mut desktop, Rgb::new(0, 0, 200));
+    shell.present_desktop(&mut comp, &desktop);
+    comp.composite();
+    (shell, comp, desktop)
+}
+
+/// Give it a flat red wallpaper, so a step's mix can be told from either ground.
+fn install_red_paper(shell: &mut DesktopShell, desktop: &Desktop<TreeSource>) {
+    let mut paper = Surface::new(640, 480).expect("a screen-sized wallpaper");
+    paper.fill(Color::rgb(200, 0, 0));
+    shell.set_wallpaper(Some(paper), desktop.settings().backdrop, WALLPAPER_AT_NS);
+}
+
+/// The two with the desktop painted over the red, so it is dissolving.
+fn dissolving_desktop() -> (DesktopShell, Compositor, Desktop<TreeSource>) {
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    install_red_paper(&mut shell, &desktop);
+    shell.present_desktop(&mut comp, &desktop);
+    comp.composite();
+    (shell, comp, desktop)
+}
+
+/// A wallpaper ready before the screen has shown anything is simply there: it has no
+/// ground anyone saw to dissolve from.
+#[test]
+fn a_wallpaper_up_before_the_screen_is_seen_does_not_dissolve_in() {
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    install_red_paper(&mut shell, &desktop);
+    shell.settle_backdrop();
+    assert!(shell.backdrop_settled());
+    shell.present_desktop(&mut comp, &desktop);
+    comp.composite();
+    let at = CLEAR_OF_EVERYTHING;
+    let [red, _, blue, _] = frame_pixel(&comp, at.0, at.1);
+    assert!(
+        red > 190 && blue < 10,
+        "the picture alone, got {red} {blue}"
+    );
+    assert!(!shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + 1));
+}
+
+/// A step paints neither layer: what the desktop would now draw differently is not on
+/// screen until it is asked to draw.
+///
+/// Regression: each step filled, blended and drew the whole desktop again on one core.
+#[test]
+fn a_step_of_the_dissolve_paints_nothing() {
+    let (mut shell, mut comp, mut desktop) = dissolving_desktop();
+    let at = CLEAR_OF_EVERYTHING;
+    with_backdrop(&mut desktop, Rgb::new(0, 250, 0));
+    let span = backdrop_span_ns(&shell);
+    for quarter in 1..=3 {
+        assert!(shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span * quarter / 4));
+        comp.composite();
+        let [red, green, blue, _] = frame_pixel(&comp, at.0, at.1);
+        assert_eq!(green, 0, "the new colour is not drawn by a step");
+        assert!(
+            red > 0 && blue > 0,
+            "the mix of the two grounds, got {red} {blue}"
+        );
+    }
+    assert_eq!(comp.composite().rects(), [], "and nothing more is owed");
+}
+
+/// An icon repainted part-way through is repainted on both layers, so the ground in its
+/// cell goes on dissolving with the ground around it.
+#[test]
+fn a_cell_repainted_part_way_goes_on_dissolving_with_its_neighbours() {
+    let (mut shell, mut comp, desktop) = dissolving_desktop();
+    let layout = shell.desktop_layout(&comp, &desktop);
+    let cell = layout.shown_rect(0, 1).expect("a shown icon");
+    let corner = |rect: Rect| {
+        let at = |v: i32| usize::try_from(v).expect("on screen");
+        (at(rect.left()), at(rect.top()))
+    };
+    let (inside, (x, y)) = (corner(cell), CLEAR_OF_EVERYTHING);
+    let span = backdrop_span_ns(&shell);
+    for quarter in 1..=4 {
+        shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span * quarter / 4);
+        comp.composite();
+        shell.present_desktop_area(&mut comp, &desktop, &Region::from(cell));
+        assert_eq!(comp.composite().rects(), [cell], "the cell alone");
+        let (cell_shows, beside) = (
+            frame_pixel(&comp, inside.0, inside.1),
+            frame_pixel(&comp, x, y),
+        );
+        for channel in 0..3 {
+            assert!(
+                cell_shows[channel].abs_diff(beside[channel]) <= 1,
+                "{quarter} quarters through the cell shows {cell_shows:?} by {beside:?}"
+            );
+        }
+    }
+}
+
+/// Press the desktop's second icon and repaint the cells that changed.
+fn select_an_icon(
+    (shell, comp): (&mut DesktopShell, &mut Compositor),
+    desktop: &mut Desktop<TreeSource>,
+) {
+    let layout = shell.desktop_layout(comp, desktop);
+    let (scale, theme) = (comp.scale(), shell.session().active_theme().clone());
+    let mut cells = Region::new();
+    desktop.press(
+        centre_of(&layout, 1),
+        tairix_input::Modifiers::default(),
+        &layout,
+        scale,
+        &theme,
+        0,
+        Some(&[]),
+        &mut cells,
+    );
+    assert_eq!(desktop.selected(), Some(1));
+    shell.present_desktop_area(comp, desktop, &cells);
+}
+
+/// An icon selected part-way through a dissolve is drawn selected on both layers, so
+/// every step from there shows what it would have, had it been selected all along.
+#[test]
+fn an_icon_selected_part_way_shows_as_if_it_had_been_all_along() {
+    let quarter = |shell: &DesktopShell, quarters: u64| {
+        WALLPAPER_AT_NS + backdrop_span_ns(shell) * quarters / 4
+    };
+    let [all_along, part_way] = [true, false].map(|from_the_start| {
+        let (mut shell, mut comp, mut desktop) = blue_desktop();
+        if from_the_start {
+            select_an_icon((&mut shell, &mut comp), &mut desktop);
+        }
+        install_red_paper(&mut shell, &desktop);
+        shell.present_desktop(&mut comp, &desktop);
+        shell.advance_backdrop(&mut comp, quarter(&shell, 1));
+        comp.composite();
+        if !from_the_start {
+            select_an_icon((&mut shell, &mut comp), &mut desktop);
+        }
+        [1, 2, 3, 4].map(|quarters| {
+            shell.advance_backdrop(&mut comp, quarter(&shell, quarters));
+            comp.composite();
+            comp.frame().to_vec()
+        })
+    });
+    for (step, (left, right)) in all_along.iter().zip(part_way.iter()).enumerate() {
+        assert!(left == right, "step {step} differs");
+    }
+}
+
+/// A dissolve the desktop is first painted for part-way through its span comes in at the
+/// strength it has reached, rather than showing the ground being left once more.
+#[test]
+fn a_dissolve_first_painted_part_way_comes_in_at_its_strength() {
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    install_red_paper(&mut shell, &desktop);
+    let span = backdrop_span_ns(&shell);
+    shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2);
+
+    shell.present_desktop(&mut comp, &desktop);
+    comp.composite();
+    let (x, y) = CLEAR_OF_EVERYTHING;
+    let [red, _, blue, _] = frame_pixel(&comp, x, y);
+    assert!(red > 0 && blue > 0, "the mix, got {red} {blue}");
+}
+
+/// A desktop the heap gives no second layer takes the wallpaper at once, whole, and
+/// owes no step.
+#[test]
+fn a_wallpaper_there_is_no_room_to_dissolve_in_is_simply_there() {
+    let (mut shell, mut comp, desktop) = blue_desktop();
+    install_red_paper(&mut shell, &desktop);
+    let cell = Region::from(Rect::new(0, 0, 8, 8));
+    tairix_fuzzseed::meter::refusing_above(640 * 480, || {
+        shell.present_desktop_area(&mut comp, &desktop, &cell);
+    });
+    assert!(shell.backdrop_settled());
+    comp.composite();
+    let (x, y) = CLEAR_OF_EVERYTHING;
+    assert_eq!(frame_pixel(&comp, x, y)[..3], [200, 0, 0]);
+    let span = backdrop_span_ns(&shell);
+    assert!(!shell.advance_backdrop(&mut comp, WALLPAPER_AT_NS + span / 2));
 }
 
 /// A wallpaper that does not cover the screen — a centred or letterboxed
@@ -15732,7 +15918,11 @@ fn a_wallpaper_that_does_not_cover_the_screen_shows_the_backdrop_in_its_margins(
     // and leaves every pixel outside it fully transparent.
     let mut paper = Surface::new(640, 480).expect("a screen-sized wallpaper");
     paper.fill_rect(220, 140, 200, 200, Color::rgb(200, 100, 50));
-    install_wallpaper(&mut shell, desktop.settings().backdrop, Some(paper));
+    install_wallpaper(
+        (&mut shell, &mut comp),
+        desktop.settings().backdrop,
+        Some(paper),
+    );
     shell.present_desktop(&mut comp, &desktop);
     comp.composite();
 
@@ -15790,7 +15980,7 @@ fn moving_focus_between_a_window_and_the_desktop_repaints_one_icon() {
         scale,
         &theme,
         0,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     shell.present_desktop_area(&mut comp, &desktop, &damage);
@@ -15835,7 +16025,7 @@ fn moving_focus_between_a_window_and_the_desktop_repaints_one_icon() {
         scale,
         &theme,
         1,
-        &[],
+        Some(&[]),
         &mut damage,
     );
     shell.present_desktop_area(&mut comp, &desktop, &damage);
@@ -16223,7 +16413,7 @@ fn a_partial_desktop_repaint_draws_what_a_whole_one_would() {
     }
     for (shell, comp) in [&mut cheap, &mut whole] {
         install_wallpaper(
-            shell,
+            (shell, comp),
             Backdrop::Colour(Rgb::new(10, 20, 30)),
             Some(paper.clone()),
         );
@@ -16249,7 +16439,7 @@ fn a_partial_desktop_repaint_draws_what_a_whole_one_would() {
                 scale,
                 &theme,
                 1,
-                &[],
+                Some(&[]),
                 dmg,
             );
         },
@@ -16261,7 +16451,7 @@ fn a_partial_desktop_repaint_draws_what_a_whole_one_would() {
                 scale,
                 &theme,
                 2,
-                &[],
+                Some(&[]),
                 dmg,
             );
         },
@@ -16275,7 +16465,7 @@ fn a_partial_desktop_repaint_draws_what_a_whole_one_would() {
                 scale,
                 &theme,
                 3,
-                &[],
+                Some(&[]),
                 dmg,
             );
         },
@@ -19700,6 +19890,13 @@ fn session_fade(comp: &Compositor) -> (Timeline, Vec<u64>) {
     (timeline, wakes)
 }
 
+/// The fade of a session that arrives on `comp`'s screen at [`SESSION_START_NS`].
+fn arriving(comp: &mut Compositor) -> ScreenFade {
+    let mut fade = ScreenFade::dark(SESSION_START_NS, comp);
+    fade.arrive(SESSION_START_NS, comp);
+    fade
+}
+
 /// A display that refuses every frame it is handed, so a test can prove a
 /// fade nobody could put on screen still ends fully revealed.
 struct RefusingDisplay {
@@ -19761,12 +19958,43 @@ impl Sink for RecordingSink {
     }
 }
 
+/// The screen stays black while the session is still being brought up, however long that
+/// takes, asking for no frame and announcing nothing; the fade then runs its whole span
+/// from there.
+///
+/// Regression: the fade began with the first frame, and its first steps went by while
+/// the session bound its endpoints and started its programs.
+#[test]
+fn a_session_still_being_brought_up_spends_none_of_its_fade() {
+    let mut comp = compositor();
+    let sink = RecordingSink::new();
+    let mut fade = ScreenFade::dark(SESSION_START_NS, &mut comp);
+    assert_eq!(comp.reveal(), 0);
+    fade.presented(SESSION_START_NS, false, &sink);
+    let ready = SESSION_START_NS + 700_000_000;
+    assert_eq!(
+        fade.park_deadline_ns(ready, NO_TIMEOUT_NS, RefreshRate::ASSUMED),
+        NO_TIMEOUT_NS
+    );
+    assert!(!fade.advance(ready, &mut comp));
+    assert_eq!((comp.reveal(), sink.witnesses()), (0, 0));
+
+    fade.arrive(ready, &mut comp);
+    assert_eq!(comp.reveal(), 0, "from the black it stood at");
+    let (reference, wakes) = session_fade(&comp);
+    for at in wakes {
+        fade.advance(at + (ready - SESSION_START_NS), &mut comp);
+        assert_eq!(comp.reveal(), reference.progress(at));
+    }
+    assert_eq!(comp.reveal(), u8::MAX);
+}
+
 #[test]
 fn the_desktop_reveals_from_black_over_the_themes_session_fade() {
     let mut comp = compositor();
     let (reference, wakes) = session_fade(&comp);
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
 
     assert_eq!(
         comp.reveal(),
@@ -19808,9 +20036,6 @@ fn the_desktop_reveals_from_black_over_the_themes_session_fade() {
     );
 }
 
-/// The stall this guards: the loop steps the reveal, spends real time
-/// presenting that frame, and only then works out its park. A span that ended
-/// in between still owes the frame that completes the reveal, or the desktop
 /// The reveal witness must not fire while the user's own backdrop is still being
 /// prepared: the wallpaper is read and decoded on a worker thread, and the frame
 /// on screen until it lands carries the fallback colour in its place. The
@@ -19822,12 +20047,12 @@ fn the_reveal_witness_waits_for_the_first_backdrop() {
     let (_, wakes) = session_fade(&comp);
     let end = wakes[wakes.len() - 1];
     let sink = RecordingSink::new();
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
 
     fade.set_awaiting_backdrop(true);
     fade.advance(end + 1, &mut comp);
     assert_eq!(comp.reveal(), u8::MAX, "the fade itself is unaffected");
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(
         sink.witnesses(),
         0,
@@ -19837,19 +20062,22 @@ fn the_reveal_witness_waits_for_the_first_backdrop() {
     // The preparation resolves — installed, refused, or never wanted — and the
     // frame that carries it is the one the witness follows.
     fade.set_awaiting_backdrop(false);
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(sink.witnesses(), 1);
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(sink.witnesses(), 1, "the witness is still one-shot");
 }
 
+/// The stall this guards: the loop steps the reveal, spends real time
+/// presenting that frame, and only then works out its park. A span that ended
+/// in between still owes the frame that completes the reveal, or the desktop
 /// parks indefinitely one step short of visible.
 #[test]
 fn a_fade_that_ended_while_its_frame_was_presented_still_tightens_the_park() {
     let mut comp = compositor();
     let (_, wakes) = session_fade(&comp);
     let end = wakes[wakes.len() - 1];
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
 
     fade.advance(end - 1, &mut comp);
     assert!(comp.reveal() < u8::MAX, "a step short of the desktop");
@@ -19881,7 +20109,7 @@ fn an_idle_desktop_parks_exactly_as_it_would_without_a_fade() {
     let mut comp = compositor();
     let (_, wakes) = session_fade(&comp);
     let end = wakes[wakes.len() - 1];
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     let lock = ScreenLock::new();
 
     fade.advance(end, &mut comp);
@@ -19901,19 +20129,18 @@ fn an_idle_desktop_parks_exactly_as_it_would_without_a_fade() {
 }
 
 #[test]
-fn reduced_motion_shows_the_desktop_at_once_with_no_frame_and_no_timer() {
+fn reduced_motion_shows_the_desktop_as_it_arrives_in_one_frame_and_no_timer() {
     let mut comp = compositor();
     assert!(comp.set_theme(still_dark()));
+    let mut fade = ScreenFade::dark(SESSION_START_NS, &mut comp);
     comp.composite();
-    assert!(!comp.has_damage(), "the theme switch is already drawn");
+    assert!(!comp.has_damage(), "the black is already drawn");
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    fade.arrive(SESSION_START_NS, &mut comp);
 
     assert_eq!(comp.reveal(), u8::MAX, "the desktop is simply there");
-    assert!(
-        !comp.has_damage(),
-        "nothing was dimmed, so nothing owes a repaint"
-    );
+    comp.composite();
+    assert!(!comp.has_damage(), "in the one frame");
     assert!(
         !fade.advance(SESSION_START_NS, &mut comp),
         "and no frame is owed"
@@ -19938,7 +20165,7 @@ fn a_refused_present_mid_fade_still_reaches_a_fully_revealed_desktop() {
         refusals: 0,
     };
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     fade.advance(mid, &mut comp);
     assert!(comp.reveal() < u8::MAX, "the fade is still in flight");
     assert!(
@@ -19970,8 +20197,8 @@ fn the_desktop_announces_itself_visible_once_the_fade_has_completed() {
     let (_, wakes) = session_fade(&comp);
     let sink = RecordingSink::new();
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
-    fade.presented(&sink);
+    let mut fade = arriving(&mut comp);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(
         comp.reveal(),
         0,
@@ -19981,7 +20208,7 @@ fn the_desktop_announces_itself_visible_once_the_fade_has_completed() {
 
     for at in &wakes {
         fade.advance(*at, &mut comp);
-        fade.presented(&sink);
+        fade.presented(SESSION_START_NS, false, &sink);
         assert_eq!(
             sink.witnesses(),
             usize::from(comp.reveal() == u8::MAX),
@@ -19991,13 +20218,98 @@ fn the_desktop_announces_itself_visible_once_the_fade_has_completed() {
 
     let end = wakes[wakes.len() - 1];
     fade.advance(end, &mut comp);
-    fade.presented(&sink);
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(
         sink.witnesses(),
         1,
-        "once per session, never once per frame"
+        "once per arrival, never once per frame"
     );
+    assert!(fade.revealed());
+}
+
+/// A session brought back to the screen fades up from black again, and is no more
+/// visible until it has than one that has just been started.
+#[test]
+fn a_desktop_brought_back_to_the_screen_announces_itself_visible_again() {
+    let mut comp = compositor();
+    let (_, wakes) = session_fade(&comp);
+    let sink = RecordingSink::new();
+    let mut fade = arriving(&mut comp);
+    let span = wakes[wakes.len() - 1] - SESSION_START_NS;
+
+    let mut at = SESSION_START_NS + span;
+    fade.advance(at, &mut comp);
+    fade.presented(at, false, &sink);
+    assert_eq!(sink.witnesses(), 1);
+
+    fade.depart(at, &mut comp);
+    at += span;
+    fade.advance(at, &mut comp);
+    assert_eq!(comp.reveal(), 0);
+
+    fade.arrive(at, &mut comp);
+    fade.presented(at, false, &sink);
+    assert!(!fade.revealed(), "it is back, and dark");
+    assert_eq!(sink.witnesses(), 1);
+    at += span;
+    fade.advance(at, &mut comp);
+    fade.presented(at, false, &sink);
+    assert!(fade.revealed());
+    assert_eq!(sink.witnesses(), 2);
+}
+
+/// Keeps what each arrival it is told of came to, field by field.
+#[derive(Default)]
+struct ArrivalSink(RefCell<Vec<Vec<(&'static str, u64)>>>);
+
+impl Sink for ArrivalSink {
+    fn write_event(&self, event: &Event<'_>) {
+        let told = event.fields.iter().map(|field| {
+            let key = ["frames", "longest_us", "dark_us"]
+                .into_iter()
+                .find(|key| *key == field.key);
+            match (key, &field.value) {
+                (Some(key), FieldValue::UnsignedInt(value)) => (key, *value),
+                _ => panic!("no field of an arrival"),
+            }
+        });
+        self.0.borrow_mut().push(told.collect());
+    }
+}
+
+/// Each arrival tells how long the screen was its session's and black before it
+/// began, and its own frames alone: a login's from when the desktop took the screen,
+/// and a return's from when it was handed back, not from when the session first had it.
+#[test]
+fn an_arrival_tells_how_long_the_screen_stood_dark_before_it() {
+    let mut comp = compositor();
+    let (_, wakes) = session_fade(&comp);
+    let span = wakes[wakes.len() - 1] - SESSION_START_NS;
+    let sink = ArrivalSink::default();
+    let mut fade = ScreenFade::dark(SESSION_START_NS, &mut comp);
+    let arrive = |fade: &mut ScreenFade, comp: &mut Compositor, at| {
+        fade.arrive(at, comp);
+        fade.presented(at, false, &sink);
+        fade.advance(at + span, comp);
+        fade.presented(at + span, false, &sink);
+    };
+    let first = SESSION_START_NS + 70_000_000;
+    arrive(&mut fade, &mut comp, first);
+    let left = first + 2 * span;
+    fade.depart(left, &mut comp);
+    fade.advance(left + span, &mut comp);
+    let back = left + 600 * span;
+    fade.retaken(back);
+    arrive(&mut fade, &mut comp, back + 4_000_000);
+    let told = |dark_us| {
+        vec![
+            ("frames", 1),
+            ("longest_us", span / 1000),
+            ("dark_us", dark_us),
+        ]
+    };
+    assert_eq!(*sink.0.borrow(), [told(70_000), told(4_000)]);
 }
 
 /// A theme that reports a zero duration is fully revealed from its first
@@ -20009,13 +20321,13 @@ fn reduced_motion_announces_the_desktop_visible_on_its_first_frame() {
     assert!(comp.set_theme(still_dark()));
     let sink = RecordingSink::new();
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     assert_eq!(comp.reveal(), u8::MAX, "nothing was dimmed");
 
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(sink.witnesses(), 1, "so the desktop is visible at once");
 
-    fade.presented(&sink);
+    fade.presented(SESSION_START_NS, false, &sink);
     assert_eq!(sink.witnesses(), 1, "and is still announced only once");
 }
 
@@ -20038,7 +20350,7 @@ fn the_desktop_dissolves_back_to_black_when_it_gives_the_screen_up() {
     let mut comp = compositor();
     let (reference, wakes) = session_fade(&comp);
     let arrived = wakes[wakes.len() - 1];
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     fade.advance(arrived, &mut comp);
     assert_eq!(comp.reveal(), u8::MAX, "a fully revealed desktop");
 
@@ -20082,7 +20394,7 @@ fn a_departure_mid_reveal_dims_from_what_is_on_screen() {
     let mut comp = compositor();
     let (_, wakes) = session_fade(&comp);
     let mid = wakes[wakes.len() / 2];
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     fade.advance(mid, &mut comp);
     let part_way = comp.reveal();
     assert!(part_way > 0 && part_way < u8::MAX, "part-way through");
@@ -20108,12 +20420,12 @@ fn a_departing_desktop_never_announces_itself_visible() {
     let span = end - SESSION_START_NS;
     let sink = RecordingSink::new();
 
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     fade.advance(mid, &mut comp);
     fade.depart(mid, &mut comp);
     for at in [mid, mid + span / 2, mid + span] {
         fade.advance(at, &mut comp);
-        fade.presented(&sink);
+        fade.presented(SESSION_START_NS, false, &sink);
     }
 
     assert_eq!(comp.reveal(), 0, "the screen is black");
@@ -20133,7 +20445,7 @@ fn a_resumed_desktop_fades_in_rather_than_returning_to_black() {
     let (_, wakes) = session_fade(&comp);
     let end = wakes[wakes.len() - 1];
     let span = end - SESSION_START_NS;
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     fade.advance(end, &mut comp);
     fade.depart(end, &mut comp);
     fade.advance(end + span, &mut comp);
@@ -20156,7 +20468,7 @@ fn a_resumed_desktop_fades_in_rather_than_returning_to_black() {
 fn reduced_motion_blacks_the_screen_at_once_with_no_frame_and_no_timer() {
     let mut comp = compositor();
     assert!(comp.set_theme(still_dark()));
-    let mut fade = ScreenFade::begin(SESSION_START_NS, &mut comp);
+    let mut fade = arriving(&mut comp);
     assert_eq!(comp.reveal(), u8::MAX);
 
     fade.depart(SESSION_START_NS, &mut comp);

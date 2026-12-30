@@ -20,7 +20,7 @@ names one by id:
 | `present`         | show an output-sized buffer, of which only a list of `DamageRect`s changed, answering `Presented::Shown` or `Presented::Queued` |
 | `service_events`  | collect what woke the display's event sources: the output moving, and a queued present latching (`Serviced { latched }`) |
 | `memory`          | the device's own memory, for the monitor |
-| `released`        | the seat moved on: show the text console, or black for a handover |
+| `released`        | the seat moved on: show the text console, or black for a handover — and the text console after all, where it takes back a screen nobody came for |
 | `set_power`       | switch the display `On` or `Off` (`DisplayPower`) |
 | `as_accelerated`  | the hardware layer compositor, where the device has one |
 | `hardware_cursor` | the cursor plane, where the device has one |
@@ -257,9 +257,10 @@ until a discovered backend can guarantee bounded pan or true wrap.
 The service binds the reserved `DISPLAY_ENDPOINT` (its manifest's
 `CAP_IPC_BIND_PRIVILEGED` — a squatter cannot intercept presents) and
 serves the `lib/display` protocol from a wait-set park that also holds the
-kernel's display-lease notice: every request that acts *for a seat* —
-`Query` included — is gated on the in-flight caller's live seat lease
-through `call_peer_seat`. `Configure` allocates the configuration's output
+kernel's display-lease notice: every request that acts *for a seat*
+is gated on the in-flight caller's live seat lease
+through `call_peer_seat`, but for `Query`, which a caller the seat is given to may
+make before it takes the seat. `Configure` allocates the configuration's output
 frames, `AllocBuffer` one more buffer and `LendFrames` a set to lend a window's
 client, each granted to the calling process alone (`shm_grant_peer`) and the set
 named by its regions too, which the caller passes on; a `Present` names a buffer

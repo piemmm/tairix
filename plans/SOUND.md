@@ -38,7 +38,7 @@ seek slider.
 | SND11 | `drivers/audio/hda`: controller, CORB/RIRB, stream descriptors, the pure-graph codec walk; the QEMU `intel-hda` vertical | done |
 | SND12 | `lib/sound`: FLAC, decoder and feature-gated encoder, verified by round-trip and against each stream's own STREAMINFO digest | done |
 | SND13 | Seat integration: the lease followed through the kernel's notice, pause-and-resume on the exact frame, notifications dropped, the capture count published as a notice; the seat vertical | done |
-| SND13.1 | The two-session vertical: a fast user switch between two signed-in accounts, the departing session's stream held and resumed on its frame | blocked: needs the login vertical harness (`plans/NEW-DESKTOP-LOGIN.md` G7.2) |
+| SND13.1 | The two-session vertical: a fast user switch between two signed-in accounts, the departing session's stream held and resumed on its frame | blocked: needs the login vertical harness (`plans/NEW-DESKTOP-LOGIN.md` G7.3) |
 | SND14 | `userland/apps/music`, the shared engine `lib/player`, and the picker's folder pick | done |
 | SND15 | Desktop integration: device controls and their room, the machine baseline, locations, the Settings pane, the taskbar volume control and recording indicator, Switchboard, sysinfo, the `audio:` resolver, media types, `audioctl` | done |
 | SND16 | `lib/sound`: MPEG audio Layers I/II/III, verified against the ISO compliance limits | done |

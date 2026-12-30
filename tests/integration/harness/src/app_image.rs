@@ -1141,8 +1141,10 @@ pub fn compose_signed_appinfo(
 ) -> Result<ComposedAppInfo, AppImageError> {
     let ctx = &manifest.name;
     let mut framing = Vec::new();
-    digest_bundle_contents(contents, &mut |chunk| framing.extend_from_slice(chunk))
-        .map_err(|e| AppImageError::new(ctx, format!("invalid bundle contents: {e:?}")))?;
+    digest_bundle_contents(contents.iter().copied(), &mut |chunk| {
+        framing.extend_from_slice(chunk);
+    })
+    .map_err(|e| AppImageError::new(ctx, format!("invalid bundle contents: {e:?}")))?;
     let content_hash = sha256(&framing);
 
     let signing_key = Ed25519SecretKey::from_seed(seed);
@@ -1922,15 +1924,17 @@ mod tests {
             .verify(&tampered, &Ed25519Signature(header.signature))
             .is_err());
         let mut framing = Vec::new();
-        digest_bundle_contents(&[run], &mut |chunk| framing.extend_from_slice(chunk))
-            .expect("frames");
+        digest_bundle_contents([run].into_iter(), &mut |chunk| {
+            framing.extend_from_slice(chunk);
+        })
+        .expect("frames");
         assert_eq!(header.content_hash, sha256(&framing));
         let other = BundleFileDigest {
             path: "Run",
             bytes: b"different bytes",
         };
         let mut other_framing = Vec::new();
-        digest_bundle_contents(&[other], &mut |chunk| {
+        digest_bundle_contents([other].into_iter(), &mut |chunk| {
             other_framing.extend_from_slice(chunk);
         })
         .expect("frames");

@@ -1592,11 +1592,9 @@ impl Surface {
     /// blit, and an opaque source at `s` mixes the destination toward it in
     /// exactly that proportion.
     ///
-    /// This is how one picture dissolves into another: the desktop paints the
-    /// arriving wallpaper, then lays the ground that was on screen over it at
-    /// the inverse strength, so a frame part-way through a crossfade is the
-    /// straight mix of the two. Weakening on the way in leaves the source
-    /// untouched, so neither picture is copied to be faded.
+    /// Weakening on the way in leaves the source untouched, so a picture fades
+    /// in over whatever is there without being copied. Two whole pictures
+    /// dissolve into each other in one pass by [`mix_span`](crate::mix_span).
     pub fn blit_faded(&mut self, x: i32, y: i32, src: &Surface, strength: u8) {
         // A full-strength fade is the plain blit, and a zero-strength one
         // changes nothing: both are taken here rather than per pixel so the

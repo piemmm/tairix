@@ -249,6 +249,22 @@ fn a_background_session_that_is_leaving_wakes_for_its_grace() {
     );
 }
 
+/// The authority takes the screen from a session that has not left it in time, so
+/// the fade every session plays on its way out has to fit, and with room.
+#[test]
+fn a_session_stepping_aside_has_time_to_fade_out_before_the_screen_is_taken() {
+    let allowed = tairix_abi::session_ipc::SESSION_LEAVE_GRACE.saturating_total_nanos();
+    let themes = tairix_theme::ThemeRegistry::with_builtins();
+    assert!(themes.themes().next().is_some());
+    for theme in themes.themes() {
+        let fade = theme
+            .motion()
+            .duration(tairix_theme::MotionInteraction::SessionFade);
+        let fade_ns = u64::from(fade) * tairix_abi::time::NANOS_PER_MILLI;
+        assert!(fade_ns * 2 <= allowed, "{fade} ms of a {allowed} ns leave");
+    }
+}
+
 #[test]
 fn a_refused_background_keeps_the_seat_and_the_session_drawing() {
     let mut switch = switchable();

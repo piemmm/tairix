@@ -13,7 +13,7 @@
 //!
 //! # What this service does
 //!
-//! `seatmgr` is the sole holder of `CAP_SEAT_ADMIN`. At startup it binds
+//! At startup `seatmgr` binds
 //! the well-known [`tairix_abi::seat::SEATMGR_ENDPOINT`] (a reserved
 //! rendezvous, so binding it needs the manifest's
 //! `CAP_IPC_BIND_PRIVILEGED`: a squatter could otherwise intercept
