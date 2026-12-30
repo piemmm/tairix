@@ -20,7 +20,7 @@
 
 mod common;
 
-use common::{answers, command, drivers, wait};
+use common::{answers, command, drivers, try_wait, HOSTILE_CALL_WORDS};
 use tairix_fuzzseed::Prng;
 use tairix_riscos_filing::session::Session;
 use tairix_riscos_kernel::memory::layout::APPLICATION;
@@ -189,8 +189,11 @@ fn hourglass(session: &mut Session, rng: &mut Prng, regs: &mut Regs) -> Result<(
     session.kernel.os().perform(X | (HOURGLASS + offset), regs)
 }
 
-/// One hostile call, its outcome a value.
-fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) {
+/// One hostile call, its outcome a value: whether the guest goes on. One that
+/// had the drivers write over its own interrupt vectors never comes back from
+/// its next interrupt, and is stopped as a host would stop it.
+fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) -> bool {
+    session.allow_words(Some(HOSTILE_CALL_WORDS));
     let mut regs = Regs::new([0; 13]);
     for register in &mut regs.r {
         *register = hostile(rng);
@@ -225,7 +228,10 @@ fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) {
         }
         4 => hourglass(session, rng, &mut regs),
         _ => {
-            wait(session, u64::try_from(rng.below(WAIT_MOST)).unwrap_or(0));
+            let centiseconds = u64::try_from(rng.below(WAIT_MOST)).unwrap_or(0);
+            if try_wait(session, centiseconds).is_err() {
+                return false;
+            }
             Ok(())
         }
     };
@@ -235,6 +241,7 @@ fn call(session: &mut Session, rng: &mut Prng, bytes: &mut Vec<u8>) {
             "the error block at {block:#x} can be read"
         );
     }
+    true
 }
 
 /// The drivers still answer.
@@ -286,6 +293,26 @@ fn the_calls_fuzzing_found_are_answered() {
     pointer_fits(&mut session, &mut Vec::new(), 0);
 }
 
+/// A guest that has its variables written over the vectors its interrupts are
+/// taken through never comes back from the next: the host can stop it, and the
+/// drivers still answer.
+#[test]
+fn a_guest_that_breaks_its_own_interrupts_can_be_stopped() {
+    let mut session = boot(&mut Prng::new(1));
+    let mut regs = Regs::new([0x11, 0xFFFF_003E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let _ = session
+        .kernel
+        .os()
+        .perform(X | READ_VDU_VARIABLES, &mut regs);
+    session.allow_words(Some(HOSTILE_CALL_WORDS));
+    let outcome = try_wait(&mut session, 12);
+    assert!(
+        matches!(outcome, Err(Fail::Unwind(Unwind::Stopped))),
+        "{outcome:?}"
+    );
+    still_answers(&mut session, 0);
+}
+
 /// Paged mode at a page's end waits for Shift; once what is left to type is
 /// taken and none of it is Shift, the wait is stopped, however often the
 /// flashing palette's frames fall due.
@@ -326,9 +353,12 @@ fn hostile_streams_and_calls_leave_the_drivers_answering() {
         }
         let mut session = boot(&mut rng);
         for step in 0..CALLS {
-            call(&mut session, &mut rng, &mut bytes);
+            let goes_on = call(&mut session, &mut rng, &mut bytes);
             still_answers(&mut session, step);
             pointer_fits(&mut session, &mut pixels, step);
+            if !goes_on {
+                break;
+            }
         }
         runs += 1;
     }

@@ -265,9 +265,7 @@ pub use clock::{
     machine_zone_place, moves_machine_zone, read_machine_zone, CivilAdoption, HeldZones,
     SessionClock,
 };
-pub use config::{
-    DATETIME_LABEL, FILES_LABEL, SETTINGS_LABEL, SWITCHBOARD_LABEL, SWITCHBOARD_RUN_PATH,
-};
+pub use config::{DATETIME_LABEL, FILES_LABEL, SETTINGS_LABEL, SWITCHBOARD_LABEL};
 pub use confirm::{Answer, ConfirmPrompt};
 pub use depart::{serve_park_ns, Departure};
 pub use desktop::{

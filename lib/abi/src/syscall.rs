@@ -3756,6 +3756,34 @@ impl SyscallNumber {
     /// machine.
     pub const SEAT_GIVE: Self = Self(193);
 
+    /// Have the program at `path` read and verified before it is started, so
+    /// that a later [`Self::SPAWN`] of it waits for no disk.
+    ///
+    /// Arguments: `path: *const u8`, `path_len: usize`, an entry point as
+    /// [`Self::SPAWN`] takes it. Returns once the program is ready, or a
+    /// negative error code. Nobody is waiting for what is read, so the disk is
+    /// read only while everybody else leaves it alone: the call may take as
+    /// long as they keep it, and a caller with anything else to do makes it on
+    /// a thread of its own. Whoever starts the program meanwhile waits for this
+    /// reading of it, which from then on stands aside for nobody.
+    ///
+    /// It starts nothing and promises nothing: what was read is kept as any
+    /// program's launch is, until memory is wanted for something else, and a
+    /// spawn that finds it gone reads it again. Only the system's own stores
+    /// qualify, since what they hold cannot change before it is run.
+    ///
+    /// Fails with [`crate::Errno::NotFound`] where `path` names no program,
+    /// [`crate::Errno::NotSupported`] outside the system's stores,
+    /// [`crate::Errno::OutOfMemory`] where there is no room to keep it beside
+    /// the others read ahead and not started yet,
+    /// [`crate::Errno::Interrupted`] once the caller is to end, and otherwise as
+    /// loading the program for the caller would.
+    ///
+    /// Gated on `CAP_PROC_SPAWN` at dispatch and read under the caller's own
+    /// identity: it reaches no file, and costs no more, than starting the
+    /// program does.
+    pub const SPAWN_PREPARE: Self = Self(194);
+
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
 
@@ -4095,6 +4123,7 @@ mod tests {
         assert_eq!(SyscallNumber::SHM_SYNC.as_u16(), 191);
         assert_eq!(SyscallNumber::SHM_LIVES.as_u16(), 192);
         assert_eq!(SyscallNumber::SEAT_GIVE.as_u16(), 193);
+        assert_eq!(SyscallNumber::SPAWN_PREPARE.as_u16(), 194);
     }
 
     #[test]

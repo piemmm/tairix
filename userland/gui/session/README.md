@@ -291,8 +291,9 @@ Reaching full strength is announced once an arrival as `DESKTOP_REVEALED`
 the display — the witness that the desktop is *visible*, not merely
 presenting, since every frame before it is black to a degree. It carries how
 many steps of the reveal and of the backdrop's dissolve reached the display
-(`frames`), the longest any was waited for (`longest_us`), and how long the screen
-was the session's and black before the reveal began (`dark_us`). A
+(`frames`), the longest any was waited for (`longest_us`) and how far into the
+arrival that wait began (`longest_from_us`), and how long the screen was the
+session's and black before the reveal began (`dark_us`). A
 reduced-motion theme is settled on its first frame, so its witness lands
 there; nothing is ever said twice. A fade heading for black never announces
 at all: it reaches black, not visibility. The desktop QEMU verticals gate their

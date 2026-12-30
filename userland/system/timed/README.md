@@ -129,9 +129,10 @@ The cadence controls live in the engine (`tairix_net::ntp`), not here: a hard
 minimum poll floor configuration cannot lower, one request in flight at a time,
 rotation across the configured servers, bounded exponential backoff with CSPRNG
 jitter, a randomised initial delay, and Kiss-o'-Death obeyed. A request that
-cannot be sent is not retried on the spot — the engine's own response timeout
-ends the transaction and its backoff paces the next attempt, so a machine whose
-network is not up yet sends nothing and spins on nothing.
+cannot be sent is not retried on the spot: it waits out a backoff of its own, or
+about a second after the network stack's notice that the network moved, so a
+machine whose network comes up late learns the time then, and one whose network
+never does spins on nothing.
 
 ## Tests
 

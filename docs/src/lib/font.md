@@ -189,7 +189,10 @@ Under the `rt` feature the client asks the service manager to connect it to
 the service has bound its endpoint. `fontd` is activated on demand, so on a
 machine where nothing has drawn text yet the connect is what starts it; the
 handshake lives here so every graphical consumer inherits the ordering rather
-than each racing the bind and painting textless frames. The connection is held
+than each racing the bind and painting textless frames. A surface that is the first
+to draw, as the login screen is at boot, asks for it as it starts on a thread of its
+own (`tairix_font::prepare`), so the service loads beside the rest of what that
+surface needs rather than after it. The connection is held
 for the life of the process — while it lives it may ask for a glyph at any
 moment, which is exactly what the manager's idle-stop refcount is asking — and
 a refusal is not fatal: the call is an ordering handshake, not an

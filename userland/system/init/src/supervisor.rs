@@ -36,22 +36,10 @@
 //! is host-tested without a kernel, mirroring the `startup` config parser's
 //! split. The freestanding `run` binary backs [`Sessions`] with the real
 //! `tairix-rt` syscall wrappers and [`Services`] with the live
-//! [`Init`](tairix_init::Init) engine; the per-console session table is a fixed
-//! stack array, so the session half itself allocates nothing.
+//! [`Init`](tairix_init::Init) engine.
 
 use tairix_abi::time::NANOS_PER_SEC_U64;
-
-/// Most consoles PID 1 supervises in the bootstrap (allocation-free)
-/// supervisor.
-///
-/// A stack-array sizing for the no-heap PID 1, not a system policy: the
-/// kernel's console list is discovered hardware (today a single display
-/// or UART console), and the slot table must live on `main`'s stack until the
-/// userland heap lands (`plans/SPAWN.md` `SP5b`), after which the table can
-/// size itself from `console_count` alone (grow when
-/// growth is possible). Consoles beyond the bound are left without a
-/// session rather than overrunning the table (fail closed).
-pub const MAX_SUPERVISED_CONSOLES: usize = 8;
+use tairix_util::fallible::collected;
 
 /// How many times PID 1 will (re)launch one console's session before
 /// declaring that console's session unable to stay up and abandoning it.
@@ -249,6 +237,8 @@ pub enum Outcome {
     /// a session could attach to, so PID 1 reports the system unusable
     /// rather than spawning sessions with no streams.
     NoConsoles,
+    /// There was no memory to keep the consoles' sessions in.
+    OutOfMemory,
     /// `wait` failed (`-errno`): the supervisor cannot reap its own
     /// children — a kernel-state inconsistency it surfaces rather than
     /// continuing blindly.
@@ -292,14 +282,15 @@ struct Slot<'a> {
     launches: u32,
 }
 
-impl Slot<'_> {
+impl<'a> Slot<'a> {
     const ABANDONED: i64 = -1;
 
-    const fn vacant() -> Self {
+    /// `session` on `console`, not launched yet.
+    const fn of(session: Launch<'a>, console: u32) -> Self {
         Self {
-            path: &[],
-            uid: 0,
-            console: 0,
+            path: session.path,
+            uid: session.uid,
+            console,
             pid: Self::ABANDONED,
             launches: 0,
         }
@@ -334,11 +325,11 @@ fn serve<E: Services>(services: &mut E, woke: Woke) {
 /// behind the [`Services`] seam, not a launch list.
 ///
 /// 1. Read the console count; zero (or an error) is [`Outcome::NoConsoles`].
-/// 2. Launch the `session` program once on each console (up to
-///    [`MAX_SUPERVISED_CONSOLES`]) through [`Sessions::spawn_at`]. A refused
-///    session is reported through [`Sessions::report_launch_failure`] and
-///    its slot abandoned; the remaining sessions still launch — one console
-///    that cannot host a session must not take the others down.
+/// 2. Launch the `session` program once on each console through
+///    [`Sessions::spawn_at`]. A refused session is reported through
+///    [`Sessions::report_launch_failure`] and its slot abandoned; the
+///    remaining sessions still launch — one console that cannot host a session
+///    must not take the others down.
 /// 3. Park on [`Sessions::wait_next`] in a loop, waking for whichever of the
 ///    three events comes first.
 ///    * A reaped pid that matches a live session slot is relaunched on **its
@@ -362,28 +353,18 @@ pub fn supervise<E: Services, S: Sessions>(
     sys: &mut S,
     session: Launch<'_>,
 ) -> Outcome {
-    let count = sys.console_count();
-    if count <= 0 {
+    let count = u32::try_from(sys.console_count()).unwrap_or(0);
+    if count == 0 {
         return Outcome::NoConsoles;
     }
-    // Clamp to the allocation-free session table; consoles past the bound
-    // are left without a session rather than overrunning it (fail closed).
-    // `count` is positive here, so the conversion only fails on a width the
-    // clamp would saturate anyway.
-    let consoles =
-        usize::try_from(count).map_or(MAX_SUPERVISED_CONSOLES, |n| n.min(MAX_SUPERVISED_CONSOLES));
-
-    let mut slots = [Slot::vacant(); MAX_SUPERVISED_CONSOLES];
-    for (console, slot) in slots[..consoles].iter_mut().enumerate() {
-        slot.path = session.path;
-        slot.uid = session.uid;
-        // Console indices fit `u32`: the table is bounded far below it.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            slot.console = console as u32;
-        }
-    }
-    for slot in &mut slots[..consoles] {
+    let sessions = (0..count).map(|console| Slot::of(session, console));
+    let Some(mut slots) = usize::try_from(count)
+        .ok()
+        .and_then(|count| collected(count, sessions))
+    else {
+        return Outcome::OutOfMemory;
+    };
+    for slot in &mut slots {
         let pid = sys.spawn_at(slot.path, slot.console, slot.uid);
         slot.launches = 1;
         if pid < 0 {
@@ -399,7 +380,7 @@ pub fn supervise<E: Services, S: Sessions>(
 
     let mut rest_ns = 0u64;
     loop {
-        let any_session = slots[..consoles].iter().any(Slot::alive);
+        let any_session = slots.iter().any(Slot::alive);
         if !any_session && !services.any_running() {
             // No session can stay up anywhere and no service holds a live
             // process: there is nothing left to wait on, so PID 1 declares
@@ -432,11 +413,10 @@ pub fn supervise<E: Services, S: Sessions>(
             }
         };
 
-        if let Some(index) = slots[..consoles]
-            .iter()
-            .position(|slot| slot.alive() && slot.pid.unsigned_abs() == reaped)
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|slot| slot.alive() && slot.pid.unsigned_abs() == reaped)
         {
-            let slot = &mut slots[index];
             if slot.launches >= SESSION_SPAWN_BUDGET {
                 // This console's session cannot stay up; abandon the slot
                 // rather than busy-looping on `spawn`. The rest keep running.
@@ -852,27 +832,24 @@ mod tests {
     }
 
     #[test]
-    fn console_count_is_clamped_to_the_slot_table() {
-        // More consoles than slots: only the first
-        // `MAX_SUPERVISED_CONSOLES` get sessions, and the run still
-        // terminates through the budget.
-        let launches = MAX_SUPERVISED_CONSOLES * SESSION_SPAWN_BUDGET as usize;
-        let bound = i64::try_from(launches).expect("small test constant");
-        let spawn_results: Vec<i64> = (0..bound).map(|n| 100 + n).collect();
+    fn every_console_has_a_session_however_many_there_are() {
+        const CONSOLES: u32 = 64;
+        let launches = i64::from(CONSOLES * SESSION_SPAWN_BUDGET);
+        let spawn_results: Vec<i64> = (0..launches).map(|n| 100 + n).collect();
         let waits: Vec<Woke> = spawn_results
             .iter()
             .map(|&p| child(p.unsigned_abs()))
             .collect();
-        let mut sys = ScriptedSessions::new(64, spawn_results, waits);
+        let mut sys = ScriptedSessions::new(i64::from(CONSOLES), spawn_results, waits);
         assert_eq!(
             supervise(&mut MockServices::idle(), &mut sys, session(b"login")),
             Outcome::Exhausted
         );
-        assert_eq!(sys.spawns.len(), launches);
-        assert!(sys
-            .spawns
-            .iter()
-            .all(|&console| (console as usize) < MAX_SUPERVISED_CONSOLES));
+        let every: Vec<u32> = (0..CONSOLES).collect();
+        assert_eq!(
+            sys.spawns,
+            every.repeat(usize::try_from(SESSION_SPAWN_BUDGET).expect("few"))
+        );
     }
 
     #[test]

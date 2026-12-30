@@ -711,8 +711,11 @@ pub struct NtpClient {
     cursor: u8,
     phase: Phase,
     failures: u32,
+    /// The requests in a row, up to the last claimed, that never left
+    /// ([`Self::unsent`]).
+    stranded: u32,
     poll_interval: u128,
-    /// Whether a request has ever left this client.
+    /// Whether a request has ever been claimed.
     queried: bool,
     /// The earliest instant its next query may go ([`Self::hold_until`]).
     held_until: u128,
@@ -742,6 +745,7 @@ impl NtpClient {
             cursor: 0,
             phase,
             failures: 0,
+            stranded: 0,
             poll_interval: nanos(poll_interval).max(nanos(MIN_POLL)),
             queried: false,
             held_until: 0,
@@ -766,12 +770,43 @@ impl NtpClient {
     /// every server's hold decide alone, so nothing a caller does here can
     /// shorten the interval between two requests.
     pub fn expedite_first(&mut self, at: Duration64) -> bool {
+        !self.queried && self.bring_forward(at)
+    }
+
+    /// The request [`Self::poll`] returned never left the machine, as its
+    /// caller knew at monotonic `at`: no server was asked, so nothing is
+    /// waited for and nothing is held against one. The next query waits out a
+    /// backoff of its own from `at`, or until [`Self::retry_unsent`]. With
+    /// nothing outstanding, changes nothing.
+    pub fn unsent(&mut self, at: Duration64) {
+        if matches!(self.phase, Phase::Awaiting { .. }) {
+            let wait = nanos(backoff(self.stranded));
+            self.stranded = self.stranded.saturating_add(1);
+            self.schedule_next(nanos(at), wait);
+        }
+    }
+
+    /// What kept the last request from leaving may be over: ask at monotonic
+    /// `at`, never later than its backoff has it and never inside a hold.
+    /// Answers whether a request was waiting for this.
+    ///
+    /// The interval between two requests that leave is not shortened: the one
+    /// asked for here was due before it could not be sent.
+    pub fn retry_unsent(&mut self, at: Duration64) -> bool {
+        if self.stranded == 0 || !self.bring_forward(at) {
+            return false;
+        }
+        self.stranded = 0;
+        true
+    }
+
+    /// Bring the scheduled query forward to `at`, never later, never inside a
+    /// hold and never before a server may be asked; answers whether one was
+    /// scheduled.
+    fn bring_forward(&mut self, at: Duration64) -> bool {
         let Phase::Scheduled(due) = self.phase else {
             return false;
         };
-        if self.queried {
-            return false;
-        }
         let available = self.earliest_available().unwrap_or(due);
         let target = nanos(at).max(self.held_until).max(available);
         self.phase = Phase::Scheduled(due.min(target));
@@ -782,12 +817,12 @@ impl NtpClient {
     /// [`MIN_POLL`] as the one the client was built with is.
     ///
     /// A query waiting out the old cadence is brought within the new one of
-    /// `now`, never pushed later. One waiting out a failure's backoff, and one
-    /// in flight, is left alone.
+    /// `now`, never pushed later. One waiting out a backoff, and one in flight,
+    /// is left alone.
     pub fn set_poll_interval(&mut self, poll_interval: Duration64, now: Duration64) {
         self.poll_interval = nanos(poll_interval).max(nanos(MIN_POLL));
         if let Phase::Scheduled(due) = self.phase {
-            if self.failures == 0 {
+            if self.failures == 0 && self.stranded == 0 {
                 let available = self.earliest_available().unwrap_or(due);
                 let within = nanos(now)
                     .saturating_add(self.poll_interval)
@@ -955,6 +990,7 @@ impl NtpClient {
             Reply::Unsolicited => Outcome::Unsolicited,
             Reply::Sample(sample) => {
                 self.failures = 0;
+                self.stranded = 0;
                 self.schedule_next(now_ns, self.poll_interval);
                 Outcome::Sample(sample)
             }
@@ -992,6 +1028,7 @@ impl NtpClient {
     /// server per failure — with two configured servers that lands back on the
     /// one that just failed.
     fn fail_transaction(&mut self, now_ns: u128) {
+        self.stranded = 0;
         self.failures = self.failures.saturating_add(1);
         let wait = nanos(backoff(self.failures.saturating_sub(1)));
         self.schedule_next(now_ns, wait);

@@ -165,6 +165,66 @@ fn eviction_is_least_recently_used_with_hysteresis() {
     assert!(cache.accounting().total_bytes() <= budget.hard());
 }
 
+/// What is loaded ahead of its start takes the place of what was started before
+/// it, the services a boot starts once say, and never of another still waiting
+/// for its own start, which is wanted sooner.
+#[test]
+fn a_program_kept_ahead_of_its_start_pushes_out_only_what_has_been_started() {
+    let [a, b, c, d] =
+        ["a", "b", "c", "d"].map(|name| alloc::format!("/System/Commands/{name}.app"));
+    let cost = entry_cost(&a);
+    let budget = CacheBudget::from_backing((2 * cost + cost / 2) * 16);
+    let mut cache = LaunchCache::new(budget, unpressured(), sink());
+    let app = verified_app();
+    let image = app.run_image().len();
+    cache.insert(&a, &app);
+    for bundle in [&b, &c] {
+        assert!(cache.admits_ahead(image));
+        cache.insert_ahead(bundle, &app);
+    }
+    assert_eq!(cache.resident(), [&b, &c], "the started one made way");
+
+    assert!(!cache.admits_ahead(image));
+    cache.insert_ahead(&d, &app);
+    assert_eq!(cache.resident(), [&b, &c]);
+    assert_eq!(cache.accounting().refusals(), 1);
+
+    // Once started, one makes way as any other does.
+    assert!(cache.lookup(&b).is_some());
+    assert!(
+        !cache.admits_ahead(image),
+        "it was started after the other came"
+    );
+    assert!(cache.lookup(&c).is_some());
+    assert!(cache.admits_ahead(image));
+    cache.insert_ahead(&d, &app);
+    assert_eq!(cache.resident(), [&c, &d]);
+
+    // And what is started pushes out whatever is oldest, waiting or not.
+    cache.insert_ahead(&b, &app);
+    assert_eq!(cache.resident(), [&d, &b]);
+    cache.insert(&a, &app);
+    assert_eq!(cache.resident(), [&b, &a]);
+}
+
+/// An eviction goes on past the room it needs, so that the next insert need not
+/// evict again, but for one ahead of its start never so far that another waiting
+/// for its own goes.
+#[test]
+fn making_room_ahead_of_a_start_stops_at_those_still_waiting() {
+    let [started, waiting @ ..] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|at| alloc::format!("/System/Commands/{at}.app"));
+    let cost = entry_cost(&started);
+    let budget = CacheBudget::from_backing((8 * cost + cost / 2) * 16);
+    assert!(budget.low() < 7 * cost);
+    let mut cache = LaunchCache::new(budget, unpressured(), sink());
+    cache.insert(&started, &verified_app());
+    for bundle in &waiting {
+        cache.insert_ahead(bundle, &verified_app());
+    }
+    assert_eq!(cache.resident(), waiting);
+}
+
 #[test]
 fn an_entry_larger_than_the_hard_limit_is_refused() {
     let cost = entry_cost("/System/Commands/a.app");
@@ -221,6 +281,7 @@ fn a_reading_inside_the_reserve_admits_nothing() {
     // clause itself is proven by the pressure module's own tests.)
     let (_, pressure) = pressured(TEST_TOTAL / 64 + 4096);
     let mut cache = LaunchCache::new(budget(), pressure, sink());
+    assert!(!cache.admits_ahead(0));
     cache.insert("/System/Commands/a.app", &verified_app());
     assert_eq!(cache.accounting().total_bytes(), 0);
     assert_eq!(cache.accounting().refusals(), 1);
@@ -413,6 +474,7 @@ fn a_detected_defect_is_counted_and_reported_once() {
     assert_eq!(events[0].fields[0].1, "launch");
     assert_eq!(events[0].fields[1].1, "app_store");
     assert_eq!(events[0].fields[3].1, "ledger_imbalance");
+    assert!(!cache.admits_ahead(0));
     // An already-poisoned cache never reports again.
     cache.poison("orphan_index_slot");
     assert_eq!(captured.snapshot().len(), 1);
@@ -465,6 +527,7 @@ fn a_disabled_launch_cache_admits_nothing() {
         "off is a miss"
     );
     assert_eq!(cache.accounting().total_bytes(), 0, "off admits nothing");
+    assert!(!cache.admits_ahead(0));
     assert!(cache.accounting().refusals() >= 1);
 }
 

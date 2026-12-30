@@ -784,9 +784,11 @@ passes through (`SharedBlockHandle`'s `with_device`, which offers the turn befor
 taking the shared device's sleeping lock — see `docs/src/drivers/block.md`), the
 in-kernel `/System` store server between its requests, where nothing of its own
 is held, the passes that reap unlinked files, shrink caches, end sessions and
-drain a translation unit's faults, and a shared region's blocks as they are
+drain a translation unit's faults, a shared region's blocks as they are
 scrubbed for the process making it or cleaned for a device it is lent to
-(`shm_create`, `dma_region_map`).
+(`shm_create`, `dma_region_map`), and a program's contents as they are checked,
+64 KiB at a time (`AppLoaderConfig::pause`), and its pages as they are laid out
+(`image_frame`).
 
 A body that yields here and is resumed 250 ms or more later is recorded
 (`4077` `KERNEL_YIELD_LATE`, Warn) under the call site that yielded: runnable,

@@ -63,6 +63,10 @@ Compromising it therefore yields a screen, not an account.
 
 ## Bring-up
 
+`login` has the font service up by the time this screen starts at boot
+([login](login.md)). It is asked for at once all the same, on a thread of its own
+(`tairix_font::prepare`), so one that has ended since starts beside everything below.
+
 1. **Wait on standard input to be called to the screen**
    (`tairix_display::called_to_the_screen`). The login service calls once nobody
    else holds the screen, and closes the pipe to let the program go instead.

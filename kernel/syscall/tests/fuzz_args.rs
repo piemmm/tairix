@@ -361,6 +361,10 @@ impl SyscallHandlers for AcceptingHandlers {
         *self.invocations.borrow_mut() += 1;
         Ok(0)
     }
+    fn spawn_prepare(&self, _c: &CallerContext<'_>, _path: u64, _len: usize) -> SyscallResult {
+        *self.invocations.borrow_mut() += 1;
+        Ok(0)
+    }
     fn key_inject(
         &self,
         _c: &CallerContext<'_>,

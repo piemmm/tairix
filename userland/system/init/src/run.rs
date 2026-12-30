@@ -134,6 +134,9 @@ mod program {
     /// control, and timers over.
     const EXIT_WAITSET_FAILED: i32 = 75;
 
+    /// Exit code when there was no memory to keep the consoles' sessions in.
+    const EXIT_OUT_OF_MEMORY: i32 = 76;
+
     /// The primary console index services attach their standard streams to
     /// (for their fd 2 diagnostics). Sessions fan out across every console;
     /// a service has no console of its own, so it takes console 0.
@@ -1211,8 +1214,7 @@ mod program {
 
         // Supervise one login session per console and route every other
         // reaped child — a service the engine started, or an untracked one —
-        // back to the engine. The session table is a fixed stack
-        // array; the engine owns the (heap-backed) service state.
+        // back to the engine.
         let mut services = EngineServices {
             engine: &mut engine,
             reaper: &reaper,
@@ -1239,6 +1241,7 @@ mod program {
         };
         match supervise(&mut services, &mut sessions, session) {
             Outcome::NoConsoles => EXIT_NO_CONSOLES,
+            Outcome::OutOfMemory => EXIT_OUT_OF_MEMORY,
             Outcome::WaitFailed => EXIT_WAIT_FAILED,
             Outcome::Exhausted => EXIT_SESSION_EXHAUSTED,
         }

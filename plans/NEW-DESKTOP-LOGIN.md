@@ -45,6 +45,7 @@ Every `lib/abi` change regenerates the C header
 | G12 | The screen given to one session at a time, and nobody called to it before the last has left (G4.2, G5.1; `plans/DISPLAY.md` D14) | done |
 | G13 | The login screen made ready before its call, as a desktop is (G4.2) | planned |
 | G14 | The login screen says why the last desktop could not be started (G4.2) | planned |
+| G15 | What a graphical login starts, read and verified, and the font service up, while the machine waits for its root and for somebody to log in (G4.2) | done |
 
 ## Terminology
 
@@ -736,6 +737,20 @@ authority waits for the seat with nothing served meanwhile, so a greeter that is
 be ready first needs that wait to serve `session-v1` (G13). A text login has no call
 to wait for and is given the seat with its spawn, for its whole session.
 
+The programs it starts are in memory before it starts them. `login` asks for each of
+`GRAPHICAL_LOGIN_PROGRAMS` as it comes up (`spawn_prepare`, on a thread of its own),
+and the kernel loads them into the launch cache in the time the Esc window and then
+the login screen spend waiting. Three rules keep that free: a load nobody waits for reads
+a step at a time, only once the disk has been left alone for a moment
+(`FilesystemService::await_quiet`), so no driver or service starting meanwhile is held
+up by more than one step; what is read takes the place of what was started before it,
+never of another waiting for its start, and what there is no room for is not read; and
+a start that comes before its
+program is ready waits for that one reading of it (`kernel/core::launch_load`), which
+then stands aside for nobody. The kernel names no program: which are wanted, and that
+they are, is the login service's to say. The font service is started in the same time,
+for the look through its store the login screen's first word waits for.
+
 Nobody is called to a screen still held. A desktop stepping aside plays its fade
 after the verdict, for a second, and a greeter loads in a fraction of that: called
 at once, it would find the seat busy, and three such would degrade the round to the
@@ -912,10 +927,11 @@ The verticals owed are
 application store, so no `os.loginType` is planted and the machine is in the
 state a fresh installation boots in. The host script types the unlock
 passphrase and nothing else: no account, no `desktop` command. It passes only
-on two **kernel-attested** witnesses — an `APP_LOADED` naming the greeter's
-bundle in the system service store, then a reply the display service serves
-on `DISPLAY_ENDPOINT` after it — because a userland record reaches the
-diagnostic sink alone and could be forged or truncated by user space. So the
+on the kernel's own records that it loaded the greeter's bundle from the system
+service store and that the greeter took the screen, and then the record of the
+first frame the display took, by the process the kernel names as serving
+`DISPLAY_ENDPOINT`. A second load of the bundle fails it, since the first is the
+one asked for ahead of the start (G15). So the
 login screen is provably login's own choice, reached after the root
 mounted and its settings store answered "no configuration" rather than "not
 here". The sibling autoload verticals plant `os.loginType text` precisely

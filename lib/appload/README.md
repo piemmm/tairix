@@ -76,6 +76,9 @@ Injected, so the security-relevant code is testable without a kernel:
   verify phases for the `APP_LOADED` record. Backed by the architecture
   monotonic clock in the kernel; audit-only, so no load decision depends on
   it.
+- `pause` — called after each 64 KiB of a bundle's contents checked, so a
+  caller nothing may interrupt can let others at the CPU. The kernel gives it
+  up there to a task it is owed to.
 
 ## Audit events
 
@@ -92,7 +95,7 @@ Reserved `EventId` range `11000..12000`:
 - `11005 APP_SIGNATURE_INVALID` — signature did not verify (Warn).
 - `11006 APP_CONTENT_MISMATCH` — contents differ from the signed hash (Warn).
 - `11007 APP_STORE_ERROR` — the bundle could not be read (Warn); its `errno`
-  field is the store's refusal.
+  field is the store's refusal. A load called off (`Interrupted`) is not one.
 - `11008 LIBRARY_RESOLVED` — a library reference resolved within policy (Info).
 - `11009 LIBRARY_REFUSED` — a library reference violated the §16.4 policy (Warn).
 - `11010 APP_RUN_IMAGE_INVALID` — the `Run` binary is not a valid `rxe` image

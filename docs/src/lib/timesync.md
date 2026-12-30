@@ -47,7 +47,7 @@ keeps a frequently-rebooting machine from re-querying on every boot: one that
 never stays up for a whole cadence queries once `STALE_BOOT_GAP` (5 days)
 separates it from the last instant it saw.
 
-`decide` is the start of a boot. Three later moments change the schedule without
+`decide` is the start of a boot. Four later moments change the schedule without
 it, each one the engine's own politeness still bounds:
 
 | Call | When | Effect |
@@ -55,6 +55,7 @@ it, each one the engine's own politeness still bounds:
 | `TimeSync::switched_on` | Network time was switched on while the service ran | The first query is as prompt as an unset clock's, reason `SwitchedOn`. |
 | `TimeSync::reconsider` | The record was read only after the client was built | A first query not yet sent is brought forward when the record now gives a reason; once a request has left, nothing moves. |
 | `TimeSync::set_refresh` | The cadence changed | A query waiting out the old cadence is brought within the new one, never later; a backoff is left alone. |
+| `TimeSync::network_moved` | The network moved | A request that never left (`TimeSync::unsent`) is made again after `RETRY_DELAY`; any other query keeps its schedule. |
 
 `TimeSync::not_before` holds a client built to replace another back to the poll
 floor after its predecessor's last request, against `reconsider` and

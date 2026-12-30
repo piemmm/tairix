@@ -89,7 +89,9 @@ exception.
   plaintext root through a read-only open and the bootstrap files the unlock
   loads, an encrypted root as far as its lock), writing nothing, so the mount
   after the window finds it cached and a slow disk still cannot hold the
-  window off.
+  window off. The login service has the programs a graphical login starts read
+  in the same time (`plans/NEW-DESKTOP-LOGIN.md` G15), only while nothing else
+  wants the disk.
 - **Complete, not minimal (§27).** The command dispatcher is a full table
   of `&'static` entries (name, summary, per-command help, handler) with
   prefix-free exact matching, argument tokenisation, and unknown-command

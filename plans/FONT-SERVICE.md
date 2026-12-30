@@ -113,10 +113,13 @@ never baked into the kernel.
   [`FontRequest::Families`] with the installed selectable families so a
   settings surface offers exactly what the store holds.
 - **Reads a face whole only once it maps the scalar asked for.** Until then
-  only the face's table directory and `cmap` are read, by position
-  (`tairix_fontface::Coverage`, the same decoding the face parser applies), so
+  only what the face says of itself is read, by position: its table directory, its
+  `cmap`, and the thirty bytes of `head` and `hhea` that say how tall its line is
+  (`tairix_fontface::Survey`, the same decoding the face parser applies). So
   a scalar no face maps costs each fallback face tens of kilobytes rather than
-  all of it. A failed read is tried again on the next request; only a face
+  all of it, and listing the families costs each primary face no more, though the
+  list says how tall each family's line is: a desktop asks for it as it starts, and
+  draws in one of them. A failed read is tried again on the next request; only a face
   that does not parse is set aside. A scalar that draws nothing
   (`tairix_visible::is_hidden`) is answered empty without consulting a
   face.

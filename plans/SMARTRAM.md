@@ -969,7 +969,11 @@ Status: **done** for every part with a current in-tree consumer
   `/System`-mount readiness latch; `install_system_mount` installs the
   budget and gauge just before resolving the latch, and an uninstalled
   or poisoned cache serves every launch uncached through the full gate
-  (fail closed).
+  (fail closed). An entry is made by a launch, or by `spawn_prepare` ahead of
+  one, which reads only while nothing else wants the disk and only what there is
+  room for beside the others still waiting for their start; what was started
+  before them makes way. Launches that miss a bundle at the same time share one
+  load of it (`kernel/core::launch_load::Loads`).
 - **Scoping and invalidation.** Only immutable read-only store bundles
   are cacheable (`AppStore::cacheable_bundle`); a writable-volume
   bundle is re-verified every launch, so bundle-content, signature,

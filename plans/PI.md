@@ -2027,16 +2027,9 @@ two users — or the same user twice — can be logged in concurrently.
   the runner fails the run if the guest exits before every scripted
   prompt appeared, so a login crashing per keystroke cannot pass on
   relaunch event counts alone).
-  Login's **entire prompt/credential input path is allocation-free** —
-  the userland heap's production `mem_map` producer is staged
-  (`plans/SPAWN.md` SP5b), so any allocation there would abort the
-  process (the original per-keystroke `Vec::push` did exactly that on
-  metal: every typed character killed login and `init`'s relaunch
-  re-printed `Username: `). `tairix_login::Prompt` fills caller stack
-  buffers (`INPUT_LINE_MAX` = 512), `Credentials` borrows `&str`, and
-  `Login::run` zeroes the password buffer after every attempt; only the
-  authenticate path (which parses a delivered database) still needs
-  SP5b and the P8 root mount.
+  Login keeps what is typed in one place: `tairix_login::Prompt` fills
+  caller stack buffers (`INPUT_LINE_MAX` = 512), `Credentials` borrows
+  `&str`, and `Login::run` zeroes the password buffer after every attempt.
 - **Beacon + bring-up debug removal** (former increment 2): the
   boot-progress beacons (`aarch64::boot`/`serial`/`video`) and the
   serial bring-up mirror in `kernel/arch/aarch64/src/serial.rs` are
@@ -2095,9 +2088,7 @@ two users — or the same user twice — can be logged in concurrently.
     fan-out, wait-any reaping, relaunch on the exited session's own
     console within a per-console `SESSION_SPAWN_BUDGET`, exhaustion /
     spawn / wait failures and a zero-console system fail closed
-    (`EXIT_NO_CONSOLES` 74). The bootstrap slot table is a fixed
-    8-entry stack array until the userland heap (SP5b) lets it size
-    from the count.
+    (`EXIT_NO_CONSOLES` 74). The slot table is sized from the count.
   - Proven by kernel-core unit tests (per-descriptor console routing
     both directions, console_count, spawn explicit/invalid/inherit
     attachment), lib/rt + abi-sys marshalling tests, and the init
@@ -2210,8 +2201,8 @@ two users — or the same user twice — can be logged in concurrently.
   meta-prefix arithmetic), `Enter`→CR, `Backspace`→DEL, `Tab`, `Escape`,
   the arrows (`ESC [ A`..`D`), and the editing/nav/function keys via the
   canonical `lib/vt` `SS3`/`CSI … ~` tables (no second escape definition,
-  §2.2). It is `no_std`, allocation-free (writes a caller buffer, so it
-  works before the SP5b userland heap), and fail-closed (`MAX_KEY_BYTES`
+  §2.2). It is `no_std`, allocation-free (writes a caller buffer), and
+  fail-closed (`MAX_KEY_BYTES`
   bounds it; an unmappable key emits nothing). A keyboard driver injects
   only physical key edges (`key_inject`); the kernel seat reads every
   keyboard on it through one `lib/input` `KeyboardState` (the US layout,

@@ -460,6 +460,13 @@ count, and its first announcement always reaches the subscribers.
 state counts its changes; `ChangeNotice::announce_next` announces the count
 after the last, for one whose count exists only for its notice.
 
+## Having an on-demand service up (`services` module)
+
+`services::connect` takes an interest in a service through the service manager,
+which starts it where it is not up and answers once it is ready;
+`services::disconnect` lets the interest go. `servicenotice` is the other half,
+what a service says of itself.
+
 ## Targets
 
 The `_start` trampoline, stack-canary symbols, and panic handler are compiled

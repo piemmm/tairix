@@ -130,9 +130,9 @@ lib/i2c + drivers/bus/i2c/bcm2835/   the transfer path the I2C chips are reached
   - It is an **enrolled** service, not part of PID 1's compiled-in startup
     floor: its SUM1 unit metadata travels in its own signed `AppInfo` and the
     image's vendor enrolment layer names it (TS-5b).
-  - It needs no readiness gate: a query it cannot send simply fails, and the
-    engine's bounded backoff paces the retry, so an interface that appears
-    late costs nothing. That is why its unit metadata declares no `requires` —
+  - It needs no readiness gate: a query it cannot send asked no server and is
+    made again when the network moves (§3), so an interface that appears late
+    costs nothing. That is why its unit metadata declares no `requires` —
     a board with no NIC still needs its clock service to read its RTC.
 - An RTC driver is an ordinary `drivers/` module: matched by its
   hardware-tree `compatible` key through `lib/devmatch`, autoloaded by
@@ -210,6 +210,13 @@ retry-until-it-works. The reference is RFC 8633 (NTP BCP).
   clamped to a cap. Jitter is load-bearing, not decoration: a fleet of Pis
   restored from the same image and rebooting together must not stampede one
   server.
+- **A request that never left asked no server.** One whose server's name led
+  nowhere, or that the stack refused, is held against none: it waits out a
+  backoff of its own, apart from the servers', or `RETRY_DELAY` (a second, give
+  or take a quarter) after the network stack's `Network` notice, whichever is
+  sooner. No two requests that leave come closer together for it, since the one
+  made again was already due. A machine's first query keeps its initial delay
+  whatever the network does.
 - **A randomised initial delay** before the very first query, for the same
   reason. The `Unset`-clock case still resolves quickly — the delay is small
   and bounded — because a machine with no clock is unusable until it has one.

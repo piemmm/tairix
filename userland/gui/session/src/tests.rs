@@ -30,7 +30,7 @@ use tairix_abi::window_ipc::{
 use tairix_abi::window_ipc::{MenuAnchor, MenuOwner};
 use tairix_abi::{
     manifest_header, AppIdentity as AttestedApp, AppInfoHeader, DriverError, Errno, ProcId,
-    NANOS_PER_SEC_U64, NO_TIMEOUT_NS,
+    NANOS_PER_SEC_U64, NO_TIMEOUT_NS, SWITCHBOARD_RUN_PATH,
 };
 use tairix_controls::damage::Repaint;
 use tairix_controls::{ChainModel, ChainRow, ControlState, Fact, FactList, MenuItem, PointerState};
@@ -80,7 +80,7 @@ use crate::{
     ShellWindowHost, Stopped, SwitchboardMailbox, SwitchboardOutcome, SwitchboardRefusal,
     SwitchboardServe, TaskBridge, TaskbarPresenter, UnlockAnswer, UnlockAsk, DESKTOP_REVEALED,
     DESKTOP_REVEALED_MESSAGE, DESKTOP_SESSION_RANGE_END, DESKTOP_SESSION_RANGE_START, MAX_BAR_APPS,
-    MIN_FRAME_REPORT_INTERVAL_NS, SWITCHBOARD_RUN_PATH,
+    MIN_FRAME_REPORT_INTERVAL_NS,
 };
 use tairix_svg::font::NoFonts;
 use tairix_window::WindowSizing;
@@ -20266,7 +20266,7 @@ struct ArrivalSink(RefCell<Vec<Vec<(&'static str, u64)>>>);
 impl Sink for ArrivalSink {
     fn write_event(&self, event: &Event<'_>) {
         let told = event.fields.iter().map(|field| {
-            let key = ["frames", "longest_us", "dark_us"]
+            let key = ["frames", "longest_us", "longest_from_us", "dark_us"]
                 .into_iter()
                 .find(|key| *key == field.key);
             match (key, &field.value) {
@@ -20306,6 +20306,7 @@ fn an_arrival_tells_how_long_the_screen_stood_dark_before_it() {
         vec![
             ("frames", 1),
             ("longest_us", span / 1000),
+            ("longest_from_us", 0),
             ("dark_us", dark_us),
         ]
     };

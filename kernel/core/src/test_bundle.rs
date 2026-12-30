@@ -722,8 +722,23 @@ pub(crate) fn composed_bundle_published_by(
     publisher: PublisherSource<'_>,
     caps: Vec<CapabilityId>,
 ) -> (MemFs, [u8; 32], Vec<u8>) {
+    composed_bundle_of(seed, publisher, caps, b"# ps\n")
+}
+
+/// The same bundle with `help` for its help document.
+pub(crate) fn composed_bundle_helped(help: &[u8]) -> (MemFs, [u8; 32]) {
+    let publisher = PublisherSource::Delegating(&PUBLISHER_SEED);
+    let (fs, anchor, _run) = composed_bundle_of(&SEED, publisher, Vec::new(), help);
+    (fs, anchor)
+}
+
+fn composed_bundle_of(
+    seed: &[u8; 32],
+    publisher: PublisherSource<'_>,
+    caps: Vec<CapabilityId>,
+    help: &[u8],
+) -> (MemFs, [u8; 32], Vec<u8>) {
     let run = tiny_run();
-    let help = b"# ps\n";
     let manifest = AppManifestSource {
         id: "os.tairix.ps".to_string(),
         name: "ps".to_string(),
@@ -765,7 +780,7 @@ pub(crate) fn composed_bundle_published_by(
     let fs = MemFs::new(&[
         ("/System/Commands/ps.app/AppInfo", composed.bytes.as_slice()),
         ("/System/Commands/ps.app/Run", run.as_slice()),
-        ("/System/Commands/ps.app/Help/en-US/ps.md", help.as_slice()),
+        ("/System/Commands/ps.app/Help/en-US/ps.md", help),
     ]);
     (fs, composed.signer_pubkey, run)
 }
@@ -878,6 +893,7 @@ pub(crate) fn gate_load_at(
         store: &store,
         verifier: &verifier,
         clock: &clock,
+        pause: &|| {},
         sink,
     });
     loader.load(bundle, &CapabilitySet::from_words([u64::MAX; 4]), mode)

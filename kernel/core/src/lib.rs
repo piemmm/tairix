@@ -116,6 +116,7 @@ pub mod kthread_irq;
 #[cfg(feature = "watchdog-diagnostics")]
 pub mod latency;
 pub mod launch_cache;
+pub(crate) mod launch_load;
 pub mod lease;
 pub mod live_producer;
 pub mod loadavg;

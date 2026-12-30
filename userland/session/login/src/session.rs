@@ -41,14 +41,11 @@ pub const INPUT_LINE_MAX: usize = 512;
 
 /// A username and the password offered for it.
 ///
-/// Both fields **borrow** the caller's stack line buffers rather than
-/// owning heap strings: the whole prompt → authenticate path runs without
-/// an allocator, because the userland heap (the `mem_map` syscall's
-/// production producer, `plans/SPAWN.md` `SP5b`) is not required to read a
-/// keystroke. Login holds the password only for as long as it takes the
-/// [`Authenticator`] to verify it, then zeroes the backing buffer itself
-/// (nothing that held a credential survives the attempt);
-/// it is never logged.
+/// Both fields **borrow** the caller's line buffers rather than owning
+/// strings, so the password is in one place to wipe. Login holds it only for
+/// as long as it takes the [`Authenticator`] to verify it, then zeroes that
+/// buffer (nothing that held a credential survives the attempt); it is never
+/// logged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Credentials<'a> {
     /// The offered account name.

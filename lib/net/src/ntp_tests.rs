@@ -981,6 +981,115 @@ fn only_a_first_query_not_yet_sent_is_brought_forward() {
     assert!(!NtpClient::new(0, MIN_POLL, Duration64::ZERO).expedite_first(Duration64::ZERO));
 }
 
+/// A request that never left asked no server: the next waits out a backoff of
+/// its own, widening while nothing can be sent, until what kept them may have
+/// moved, and a server's own backoff goes on from where it was.
+#[test]
+fn a_request_that_never_left_is_made_again_once_told_and_counts_against_no_server() {
+    let at = Duration64::from_secs;
+    let mut client = NtpClient::new(2, MIN_POLL, at(10));
+    client.unsent(at(10));
+    assert_eq!(client.next_deadline(), Some(at(10)), "nothing was asked");
+    assert!(!client.retry_unsent(at(5)), "nor is anything owed");
+
+    assert_eq!(
+        client.poll(at(10), NONCE).map(|query| query.server),
+        Some(0)
+    );
+    assert!(!client.retry_unsent(at(11)), "it may have left");
+    client.unsent(at(12));
+    assert_eq!(client.outstanding(), None);
+    assert_eq!(client.next_deadline(), Some(at(20)), "a backoff from then");
+    assert!(!client.expedite_first(at(13)), "it is not the first");
+    client.set_poll_interval(MIN_POLL, at(12));
+    assert_eq!(client.next_deadline(), Some(at(20)), "nor the cadence's");
+
+    assert_eq!(
+        client.poll(at(20), NONCE).map(|query| query.server),
+        Some(1)
+    );
+    client.unsent(at(20));
+    assert_eq!(client.next_deadline(), Some(at(36)), "ever wider");
+    assert!(client.retry_unsent(at(50)), "never later than it was");
+    assert_eq!(client.next_deadline(), Some(at(36)));
+
+    let asked = client.poll(at(36), NONCE).expect("due");
+    assert_eq!(asked.server, 0, "the rotation goes on");
+    client.unsent(at(36));
+    assert_eq!(client.next_deadline(), Some(at(44)), "afresh once told");
+    assert!(client.retry_unsent(at(40)));
+    assert_eq!(client.next_deadline(), Some(at(40)));
+    assert!(!client.retry_unsent(at(38)), "once is enough");
+    assert_eq!(client.next_deadline(), Some(at(40)));
+
+    // This one leaves, and is never answered: a server's first failure.
+    assert!(client.poll(at(40), NONCE).is_some());
+    assert!(client.poll(at(45), NONCE).is_none());
+    assert_eq!(client.next_deadline(), Some(at(53)));
+    assert!(!client.retry_unsent(at(46)), "that one left");
+    assert!(client.poll(at(53), NONCE).is_some());
+    client.unsent(at(53));
+    assert!(client.retry_unsent(at(54)));
+    assert!(client.poll(at(54), NONCE).is_some());
+    assert!(client.poll(at(59), NONCE).is_none());
+    assert_eq!(client.next_deadline(), Some(at(75)), "a server's second");
+}
+
+/// One that leaves after one that could not has asked a server, answered or
+/// not: what kept the earlier one hastens nothing any more.
+#[test]
+fn a_request_that_left_is_not_hastened_by_one_that_did_not() {
+    let at = Duration64::from_secs;
+    let left_the_second_time = || {
+        let mut client = NtpClient::new(1, MIN_POLL, at(10));
+        assert!(client.poll(at(10), NONCE).is_some());
+        client.unsent(at(10));
+        assert!(client.poll(at(18), NONCE).is_some());
+        client
+    };
+
+    let mut unanswered = left_the_second_time();
+    assert!(unanswered.poll(at(23), NONCE).is_none());
+    assert!(!unanswered.retry_unsent(at(24)));
+    assert_eq!(unanswered.next_deadline(), Some(at(31)));
+
+    let mut answered = left_the_second_time();
+    let reply = ReplyBuilder::good(NtpTimestamp::from_raw(NONCE)).encode();
+    assert!(matches!(
+        answered.on_datagram(at(19), &reply),
+        Outcome::Sample(_)
+    ));
+    let steady = answered.next_deadline();
+    assert!(!answered.retry_unsent(at(20)));
+    assert_eq!(answered.next_deadline(), steady);
+}
+
+/// A request made again never goes inside a hold: the caller's, or the one a
+/// server asked for.
+#[test]
+fn a_request_made_again_waits_out_every_hold() {
+    let at = Duration64::from_secs;
+    let mut client = NtpClient::new(1, MIN_POLL, at(10));
+    assert!(client.poll(at(10), NONCE).is_some());
+    client.unsent(at(10));
+    client.hold_until(at(74));
+    assert!(client.retry_unsent(at(11)));
+    assert_eq!(client.next_deadline(), Some(at(74)));
+
+    let mut client = NtpClient::new(1, MIN_POLL, at(10));
+    assert!(client.poll(at(10), NONCE).is_some());
+    client.unsent(at(10));
+    client.adopt(
+        0,
+        ServerStanding {
+            not_before: u128::from(at(4000).saturating_total_nanos()),
+            ..ServerStanding::CLEAR
+        },
+    );
+    assert!(client.retry_unsent(at(11)));
+    assert_eq!(client.next_deadline(), Some(at(4000)));
+}
+
 #[test]
 fn a_new_cadence_brings_a_waiting_query_within_it_and_never_later() {
     let day = Duration64::from_secs(86_400);
@@ -1028,6 +1137,21 @@ fn a_new_cadence_leaves_a_failures_backoff_alone() {
     let backoff_due = client.next_deadline();
     client.set_poll_interval(MIN_POLL, now);
     assert_eq!(client.next_deadline(), backoff_due);
+}
+
+#[test]
+fn a_new_cadence_leaves_the_backoff_of_requests_that_never_left_alone() {
+    let mut client = NtpClient::new(2, MIN_POLL, Duration64::ZERO);
+    let mut now = Duration64::ZERO;
+    let mut due = Some(now);
+    while due <= Some(now.saturating_add(MIN_POLL)) {
+        now = due.expect("a query is scheduled");
+        assert!(client.poll(now, NONCE).is_some());
+        client.unsent(now);
+        due = client.next_deadline();
+    }
+    client.set_poll_interval(MIN_POLL, now);
+    assert_eq!(client.next_deadline(), due);
 }
 
 #[test]

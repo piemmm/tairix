@@ -1152,7 +1152,7 @@ mod tests {
         publish_hash_key, HostBoot, HostTask, CLAIMED_CPU_BASE, LOST_WAKE,
     };
     use crate::sleep::park_on_until;
-    use crate::waitq::{park_calling_task, wait_arch, WaitQueue, NO_DEADLINE};
+    use crate::waitq::{park_calling_task, wait_arch, WaitQueue, WakeKey, NO_DEADLINE};
 
     #[test]
     fn a_claimed_cpu_is_one_no_other_claim_and_no_unpinned_test_names() {
@@ -1353,7 +1353,8 @@ mod tests {
         let boot = HostBoot::claim();
         let sleeper = boot.spawn(|| {
             let queue = WaitQueue::new();
-            assert_eq!(park_on_until(&queue, 1_000, || false), Ok(false));
+            let key = WakeKey::NONE;
+            assert_eq!(park_on_until(&queue, key, 1_000, || false), Ok(false));
         });
         let id = sleeper.id();
         boot.until_blocked(id);

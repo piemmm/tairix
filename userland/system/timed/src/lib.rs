@@ -396,6 +396,17 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
         }
     }
 
+    /// The network moved: a request that could not leave is made again
+    /// shortly, rather than once its backoff ends.
+    ///
+    /// `entropy` must be a fresh CSPRNG word.
+    pub fn network_moved(&mut self, entropy: u64) {
+        let now = self.clock.monotonic();
+        if let Some(network) = self.network.as_mut() {
+            let _ = network.sync.network_moved(now, entropy);
+        }
+    }
+
     /// The volume holding the record has been served, holding `stored`:
     /// keep what this boot learned beside it, and decide again from it.
     ///
@@ -517,10 +528,7 @@ impl<C: Clock, R: RecordStore, T: Transport, L: Launcher, S: Sink + Clone, K: Rt
                 Step::Queried(server)
             }
             Err(unsent) => {
-                // No packet left the machine. The engine's response timeout
-                // ends the transaction and its backoff schedules the retry, so
-                // a network that is not up yet costs one silent attempt per
-                // backoff step rather than a spin.
+                network.sync.unsent(self.clock.monotonic().max(now));
                 let (message, reason) = match unsent {
                     Unsent::Unresolved(failure) => (
                         "timed: the time server's name led to no address",

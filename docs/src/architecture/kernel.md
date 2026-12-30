@@ -1018,11 +1018,9 @@ vertical drives the unlock *policy* directly, and the `root_unlock_admission`
 vertical boots the *production* pipeline (`aarch64::boot::boot`) with a planted
 virtio-blk disk so the bootstrap-floor enumeration binds the root, the kthread
 is admitted, and it mounts the root + installs the database — the install is
-the vertical's PASS witness on the audit channel. Driving the per-console
-`login` to authenticate `root`/`root` end to end additionally needs the
-userland heap to parse the served database (`plans/SPAWN.md` SP5b); the
-database *content* authenticating `root`/`root` is proven by
-`root_unlock_login`. The EMMC2 arm is wired into this same path, which each
+the vertical's PASS witness on the audit channel. That the database's
+*content* authenticates `root`/`root` is proven by `root_unlock_login`, and
+every vertical that signs in does so over a database served this way. The EMMC2 arm is wired into this same path, which each
 Raspberry Pi image takes to its card's volumes on QEMU's model of the board
 (`docs/src/platform/aarch64.md`). That controller moves every word itself and
 stays at 3.3 V, so DMA and 1.8 V signalling are proven on metal.

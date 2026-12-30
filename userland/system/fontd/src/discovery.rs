@@ -27,8 +27,8 @@ use crate::GlyphCache;
 ///
 /// A face's bytes are read once, on first use, and retained for the
 /// service's life; a session that never touches a family's script never pays
-/// for its face. Before that, what the face covers is read from its table
-/// directory and `cmap` alone, through [`read_at`](Self::read_at). A host test
+/// for its face. Before that, only what the face says of itself is read, its
+/// [`Survey`](tairix_fontface::Survey), through [`read_at`](Self::read_at). A host test
 /// hands back bytes it already holds ([`Preloaded`]); the freestanding service
 /// reads the handle it opened at discovery.
 pub trait FaceLoad<'a> {

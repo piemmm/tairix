@@ -111,7 +111,16 @@ pub struct BlkIoStatsAtomic {
     /// The monotonic reading the open device-busy interval started at, read
     /// only on the edge that closes it.
     busy_since_ns: AtomicU64,
+    /// When the last attempt left the device.
+    left_ns: AtomicU64,
 }
+
+/// How long a disk is left alone before a read nobody is waiting for goes to
+/// it: longer than a program takes between two reads of its own.
+const QUIET_NS: u64 = 2_000_000;
+
+/// The longest such a read sleeps between two looks at a disk still in use.
+const QUIET_LOOK_MOST_NS: u64 = 64_000_000;
 
 impl BlkIoStatsAtomic {
     /// Record one attempt being issued at `now_ns`: take the queue-depth
@@ -139,6 +148,7 @@ impl BlkIoStatsAtomic {
     /// overlap, an interval could be attributed slightly short. That is
     /// observability drift, never a torn or invalid value.
     fn note_done(&self, now_ns: u64) {
+        self.left_ns.fetch_max(now_ns, Ordering::AcqRel);
         // Saturating: were a completion ever folded without its issue, a
         // wrapping decrement would report an absurd queue depth to a reader
         // rather than merely losing one interval.
@@ -171,6 +181,34 @@ impl BlkIoStatsAtomic {
         add(&self.io[direction.bytes], bytes);
         add(&self.io[direction.ops], 1);
         add(&self.io[direction.wait_ns], wait_ns);
+    }
+
+    /// When the device will have been left alone for [`QUIET_NS`] should
+    /// nothing more be asked of it: no later than `now_ns` where it has been.
+    fn quiet_at(&self, now_ns: u64) -> u64 {
+        let busy = self.queue[BlkQueueCounters::IN_FLIGHT].load(Ordering::Acquire) > 0;
+        let left_ns = if busy {
+            now_ns
+        } else {
+            self.left_ns.load(Ordering::Acquire)
+        };
+        left_ns.saturating_add(QUIET_NS)
+    }
+
+    /// Wait until the device has been left alone for a moment. Nothing tells of
+    /// that, so one that stays in use is looked at again, ever less often:
+    /// `park` sleeps until the instant it is given, and answers whether the wait
+    /// goes on.
+    pub fn await_quiet(&self, park: &dyn Fn(u64) -> bool) {
+        let mut look = 0;
+        loop {
+            let now = now_ns();
+            let quiet = self.quiet_at(now);
+            if quiet <= now || !park(quiet.max(now.saturating_add(look))) {
+                return;
+            }
+            look = (look * 2).clamp(QUIET_NS, QUIET_LOOK_MOST_NS);
+        }
     }
 
     /// A consistent-enough point-in-time snapshot of the service tallies,

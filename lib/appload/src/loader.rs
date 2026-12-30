@@ -27,13 +27,17 @@ use crate::bundle::{
 use crate::error::AppError;
 use crate::events;
 
+/// The most of a bundle hashed before its loader is given a turn
+/// ([`AppLoaderConfig::pause`]): half a millisecond's work for a slow core.
+const HASH_STEP: usize = 64 << 10;
+
 /// The digest a manifest signs of its bundle's `files`, left in the order the
-/// format takes them in.
+/// format takes them in, with `pause` called after each [`HASH_STEP`] of it.
 ///
 /// # Errors
 ///
 /// The framing's refusal of a path it cannot take.
-fn content_hash(files: &mut [BundleFile]) -> Result<[u8; 32], Errno> {
+fn content_hash(files: &mut [BundleFile], pause: &dyn Fn()) -> Result<[u8; 32], Errno> {
     // One directory tree yields no path twice, so a sort that takes no scratch
     // from the heap suffices.
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -42,7 +46,17 @@ fn content_hash(files: &mut [BundleFile]) -> Result<[u8; 32], Errno> {
         path: &file.path,
         bytes: &file.bytes,
     });
-    digest_bundle_contents(framed, &mut |chunk| hasher.update(chunk))?;
+    let mut since = 0;
+    digest_bundle_contents(framed, &mut |chunk| {
+        for step in chunk.chunks(HASH_STEP) {
+            hasher.update(step);
+            since += step.len();
+            if since >= HASH_STEP {
+                since = 0;
+                pause();
+            }
+        }
+    })?;
     Ok(hasher.finalize())
 }
 
@@ -132,6 +146,10 @@ pub struct AppLoaderConfig<'a> {
     /// verification phases for the [`events::APP_LOADED`] audit record. No
     /// load decision depends on it.
     pub clock: &'a dyn Clock,
+    /// Called every so often as a bundle's contents are checked, which for a
+    /// large one is long work: where a caller nothing may interrupt lets others
+    /// at the CPU.
+    pub pause: &'a dyn Fn(),
     /// Structured audit log sink.
     pub sink: &'a dyn Sink,
 }
@@ -308,7 +326,8 @@ impl<'a> AppLoader<'a> {
         let read_bytes = files
             .iter()
             .fold(0usize, |sum, file| sum.saturating_add(file.bytes.len()));
-        let hash = content_hash(&mut files).map_err(|e| self.store_error(bundle, e))?;
+        let hash =
+            content_hash(&mut files, self.cfg.pause).map_err(|e| self.store_error(bundle, e))?;
         if ct_ne(&hash, signed) {
             self.audit(
                 events::APP_CONTENT_MISMATCH,
@@ -567,25 +586,29 @@ impl<'a> AppLoader<'a> {
         Ok(publisher_id_of(header))
     }
 
+    /// What a refused read of `bundle` makes of its load, recorded unless the
+    /// load was called off, which is no fault of the bundle or the store.
     fn store_error(&self, bundle: &str, err: Errno) -> AppError {
-        log(
-            self.cfg.sink,
-            &Event {
-                level: Level::Warn,
-                id: events::APP_STORE_ERROR,
-                message: event_message(events::APP_STORE_ERROR),
-                fields: &[
-                    Field {
-                        key: "bundle",
-                        value: tairix_log::FieldValue::Str(bundle),
-                    },
-                    Field {
-                        key: "errno",
-                        value: tairix_log::FieldValue::SignedInt(i64::from(err.as_i32())),
-                    },
-                ],
-            },
-        );
+        if err != Errno::Interrupted {
+            log(
+                self.cfg.sink,
+                &Event {
+                    level: Level::Warn,
+                    id: events::APP_STORE_ERROR,
+                    message: event_message(events::APP_STORE_ERROR),
+                    fields: &[
+                        Field {
+                            key: "bundle",
+                            value: tairix_log::FieldValue::Str(bundle),
+                        },
+                        Field {
+                            key: "errno",
+                            value: tairix_log::FieldValue::SignedInt(i64::from(err.as_i32())),
+                        },
+                    ],
+                },
+            );
+        }
         AppError::Store(err)
     }
 
@@ -755,10 +778,11 @@ fn event_message(id: EventId) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_message, AppLoader, AppLoaderConfig, LoadMode};
+    use super::{event_message, AppLoader, AppLoaderConfig, LoadMode, HASH_STEP};
     use crate::bundle::{BundleFile, BundleStore, Verifier};
     use crate::error::AppError;
     use crate::events;
+    use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -916,7 +940,8 @@ mod tests {
         entries: Vec<String>,
         appinfo: Vec<u8>,
         files: Vec<BundleFile>,
-        entries_fail: bool,
+        /// What listing the bundle is refused with.
+        refusal: Option<Errno>,
         /// How many times [`BundleStore::files`] was called, so a test can
         /// prove the load path reads the bundle once.
         files_calls: core::cell::Cell<usize>,
@@ -937,7 +962,7 @@ mod tests {
                 entries: full_layout(),
                 appinfo: build_manifest(caps, KERNEL_HASH, hash_of(&files)),
                 files,
-                entries_fail: false,
+                refusal: None,
                 files_calls: core::cell::Cell::new(0),
             }
         }
@@ -979,10 +1004,7 @@ mod tests {
     }
     impl BundleStore for MockStore {
         fn entries(&self, _bundle: &str) -> Result<Vec<String>, Errno> {
-            if self.entries_fail {
-                return Err(Errno::NotFound);
-            }
-            Ok(self.entries.clone())
+            self.refusal.map_or_else(|| Ok(self.entries.clone()), Err)
         }
         fn read_appinfo(&self, _bundle: &str) -> Result<Vec<u8>, Errno> {
             Ok(self.appinfo.clone())
@@ -1101,6 +1123,7 @@ mod tests {
             store,
             verifier,
             clock,
+            pause: &|| {},
             sink,
         }
     }
@@ -1492,10 +1515,41 @@ mod tests {
         assert_eq!(load(&headless), Err(AppError::Store(Errno::NotFound)));
     }
 
+    /// A bundle's contents are as long as its author made them, so whoever loads
+    /// one is given a turn as they are checked, whether they are in one file or
+    /// in many.
+    #[test]
+    fn a_large_bundle_is_checked_in_turns() {
+        let turns = |files: Vec<BundleFile>| {
+            let store = MockStore::of_files(&[], files);
+            let sink = RecordingSink::new();
+            let clock = StepClock::new();
+            let turns = core::cell::Cell::new(0);
+            let pause = || turns.set(turns.get() + 1);
+            AppLoader::new(AppLoaderConfig {
+                pause: &pause,
+                ..cfg(&store, &AcceptVerifier, &clock, &sink)
+            })
+            .load(
+                "/System/Applications/Example.app",
+                &CapabilitySet::empty(),
+                LoadMode::Ordinary,
+            )
+            .expect("loads");
+            turns.get()
+        };
+        let run = || file("Run", good_run());
+        assert_eq!(turns(vec![run()]), 0);
+        let big = file("Resources/big.bin", vec![7; 3 * HASH_STEP]);
+        assert_eq!(turns(vec![run(), big]), 3);
+        let many = (0..8).map(|at| file(&format!("Help/en-US/{at}.md"), vec![7; HASH_STEP / 2]));
+        assert_eq!(turns(many.chain([run()]).collect()), 4);
+    }
+
     #[test]
     fn store_failure_is_reported() {
         let mut store = MockStore::good(&[]);
-        store.entries_fail = true;
+        store.refusal = Some(Errno::NotFound);
         let verifier = AcceptVerifier;
         let sink = RecordingSink::new();
         let clock = StepClock::new();
@@ -1514,6 +1568,24 @@ mod tests {
             Some(i64::from(Errno::NotFound.as_i32())),
             "the record names why the store refused"
         );
+    }
+
+    #[test]
+    fn a_load_that_is_called_off_is_no_fault_of_the_store() {
+        let mut store = MockStore::good(&[]);
+        store.refusal = Some(Errno::Interrupted);
+        let sink = RecordingSink::new();
+        let clock = StepClock::new();
+        let loader = AppLoader::new(cfg(&store, &AcceptVerifier, &clock, &sink));
+        assert_eq!(
+            loader.load(
+                "/System/Applications/Example.app",
+                &CapabilitySet::empty(),
+                LoadMode::Ordinary
+            ),
+            Err(AppError::Store(Errno::Interrupted))
+        );
+        assert!(sink.events.borrow().is_empty());
     }
 
     #[test]

@@ -84,6 +84,13 @@ pub const DEFAULT_REFRESH: Duration64 = Duration64::from_secs(86_400);
 /// on together would otherwise all query at the same instant.
 pub const INITIAL_DELAY_SPAN: Duration64 = Duration64::from_secs(8);
 
+/// How long after the network moves a request that could not leave is made
+/// again, give or take a quarter.
+///
+/// Long enough for what moved with it, a lease's name servers say, to be in
+/// place, and randomised for the machines one outage held back together.
+pub const RETRY_DELAY: Duration64 = Duration64::from_secs(1);
+
 /// Correction magnitude above which an applied sample is reported as a step
 /// rather than a refinement.
 ///
@@ -488,6 +495,21 @@ impl TimeSync {
     /// ([`tairix_net::ntp::NtpClient::sent`]).
     pub fn sent(&mut self, at: Duration64) {
         self.ntp.sent(at);
+    }
+
+    /// The request [`Self::poll`] returned never left, as known at monotonic
+    /// `at` ([`tairix_net::ntp::NtpClient::unsent`]).
+    pub fn unsent(&mut self, at: Duration64) {
+        self.ntp.unsent(at);
+    }
+
+    /// The network moved at `now`, which is what a request that could not
+    /// leave waits for: make it again shortly. Answers whether one was waiting.
+    ///
+    /// `entropy` must be a CSPRNG word.
+    pub fn network_moved(&mut self, now: Duration64, entropy: u64) -> bool {
+        self.ntp
+            .retry_unsent(after(now, jitter(RETRY_DELAY, entropy)))
     }
 
     /// The standing of the server at `server`

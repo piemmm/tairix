@@ -180,7 +180,9 @@ type SentPacket = (u8, Vec<u8>);
 #[derive(Clone, Default)]
 struct FakeTransport {
     sent: Rc<RefCell<Vec<SentPacket>>>,
-    unresolved: Option<TargetFailure>,
+    /// Why every server's name leads nowhere, if it does; shared, so a case can
+    /// have the network come up partway through.
+    unresolved: Rc<Cell<Option<TargetFailure>>>,
     refuse: Option<Errno>,
     stall: Option<Stall>,
 }
@@ -210,7 +212,7 @@ impl Transport for FakeTransport {
         if let Some(stall) = &self.stall {
             stall.by(stall.route);
         }
-        if let Some(failure) = self.unresolved {
+        if let Some(failure) = self.unresolved.get() {
             return Err(Unsent::Unresolved(failure));
         }
         Ok(index)
@@ -723,8 +725,7 @@ fn the_exhaustion_warning_is_reported_once_not_on_every_poll() {
 #[test]
 fn a_refused_send_is_audited_and_left_to_the_engines_own_backoff() {
     // No packet left the machine, so the request must not be retried on the
-    // spot: the response timeout ends the transaction and the backoff paces
-    // the next attempt.
+    // spot: a backoff paces the next attempt.
     let sink = RecordingSink::default();
     let transport = FakeTransport {
         refuse: Some(Errno::NetworkUnreachable),
@@ -747,11 +748,58 @@ fn a_refused_send_is_audited_and_left_to_the_engines_own_backoff() {
         sink.message(events::QUERY_NOT_SENT).as_deref(),
         Some("timed: no request could be sent to the time server")
     );
-    // A second poll at the same instant sends nothing more: the transaction
-    // is awaiting its own timeout.
     assert_eq!(svc.poll(due, 2), Step::Idle);
     let next = svc.next_deadline().expect("still scheduled");
     assert!(next > due, "the next attempt is later, never immediate");
+}
+
+/// `at` and `secs` more.
+fn later(at: Duration64, secs: u64) -> Duration64 {
+    let more = Duration64::from_secs(i64::try_from(secs).expect("a short span"));
+    Duration64::from_nanos(at.saturating_total_nanos() + more.saturating_total_nanos())
+}
+
+/// A request the network was not there for is made again about a second after
+/// the network moves, by whichever half of the service then stands, and never
+/// before a machine's first is due.
+#[test]
+fn a_request_that_could_not_leave_is_made_again_when_the_network_moves() {
+    for replaced in [false, true] {
+        let clock = FakeClock::unset();
+        let transport = FakeTransport::default();
+        transport.unresolved.set(Some(TargetFailure::Unanswered));
+        let mut svc = service(
+            clock.clone(),
+            FakeStore::default(),
+            transport.clone(),
+            configured(),
+            RecordingSink::default(),
+        );
+        let due = svc.next_deadline().expect("the first query is scheduled");
+        svc.network_moved(7);
+        assert_eq!(svc.next_deadline(), Some(due), "its delay stands");
+
+        *clock.monotonic.borrow_mut() = due;
+        assert!(matches!(svc.poll(due, 1), Step::NotSent(_)));
+        assert_eq!(svc.next_deadline(), Some(later(due, 8)), "a backoff");
+
+        transport.unresolved.set(None);
+        let moved = later(due, 1);
+        *clock.monotonic.borrow_mut() = moved;
+        svc.network_moved(7);
+        if replaced {
+            svc.replace_network(Some(network_time(transport.clone(), fallback())));
+        }
+        let again = svc.next_deadline().expect("asked again");
+        assert!(again > moved && again < later(moved, 2), "{again:?}");
+        *clock.monotonic.borrow_mut() = again;
+        assert!(matches!(svc.poll(again, 2), Step::Queried(_)));
+        assert_eq!(transport.sent.borrow().len(), 1);
+
+        let waiting = svc.next_deadline();
+        svc.network_moved(7);
+        assert_eq!(svc.next_deadline(), waiting, "this one left");
+    }
 }
 
 /// The record of a name that led nowhere says so, with the lookup's reason,
@@ -763,7 +811,7 @@ fn a_name_that_led_nowhere_is_recorded_as_that() {
         FakeClock::unset(),
         FakeStore::default(),
         FakeTransport {
-            unresolved: Some(TargetFailure::Unanswered),
+            unresolved: Rc::new(Cell::new(Some(TargetFailure::Unanswered))),
             ..FakeTransport::default()
         },
         configured(),

@@ -6732,6 +6732,7 @@ dependencies = [
  "tairix-appload",
  "tairix-display",
  "tairix-itest-boot-chassis",
+ "tairix-itest-finisher",
  "tairix-itest-witness",
  "tairix-kernel-ipc",
  "tairix-log",

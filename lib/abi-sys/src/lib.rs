@@ -152,6 +152,7 @@ const NUM_TOUCH_READ: u64 = SyscallNumber::TOUCH_READ.as_u16() as u64;
 const NUM_SEAT_SWITCH: u64 = SyscallNumber::SEAT_SWITCH.as_u16() as u64;
 const NUM_SEAT_REVOKE: u64 = SyscallNumber::SEAT_REVOKE.as_u16() as u64;
 const NUM_SEAT_GIVE: u64 = SyscallNumber::SEAT_GIVE.as_u16() as u64;
+const NUM_SPAWN_PREPARE: u64 = SyscallNumber::SPAWN_PREPARE.as_u16() as u64;
 const NUM_MMIO_MAP: u64 = SyscallNumber::MMIO_MAP.as_u16() as u64;
 const NUM_MMIO_UNMAP: u64 = SyscallNumber::MMIO_UNMAP.as_u16() as u64;
 const NUM_PORT_READ: u64 = SyscallNumber::PORT_READ.as_u16() as u64;
@@ -1296,6 +1297,28 @@ pub extern "C" fn sys_seat_give(seat_id: u64, pid: i64) -> i32 {
         ret_i32(raw_syscall(
             NUM_SEAT_GIVE,
             [seat_id, i64_arg(pid), 0, 0, 0, 0],
+        ))
+    }
+}
+
+/// `spawn_prepare`: have the program at the `path_len` bytes `path`, in one of
+/// the system's own stores, read and verified before it is started
+/// (`SyscallNumber::SPAWN_PREPARE`). Returns a `TAIRIX_E_*` code, `0` once a
+/// spawn of it would wait for no disk.
+///
+/// The disk is read only while others leave it alone, so the call may take as
+/// long as they keep it. Gated kernel-side on `TAIRIX_CAP_PROC_SPAWN`. A path
+/// that names no program is refused with `TAIRIX_E_NOT_FOUND`, one outside the
+/// system's stores with `TAIRIX_E_NOT_SUPPORTED`, and one there is no room to
+/// keep with `TAIRIX_E_OUT_OF_MEMORY`.
+#[must_use]
+#[export_name = "tairix_sys_spawn_prepare"]
+pub extern "C" fn sys_spawn_prepare(path: *mut c_void, path_len: usize) -> i32 {
+    // SAFETY: see `sys_ipc_send`; the kernel validates `(path, path_len)`.
+    unsafe {
+        ret_i32(raw_syscall(
+            NUM_SPAWN_PREPARE,
+            [ptr_arg(path), path_len as u64, 0, 0, 0, 0],
         ))
     }
 }
@@ -4873,6 +4896,7 @@ mod tests {
         (NUM_SEAT_SWITCH, "seat_switch", 2),
         (NUM_SEAT_REVOKE, "seat_revoke", 1),
         (NUM_SEAT_GIVE, "seat_give", 2),
+        (NUM_SPAWN_PREPARE, "spawn_prepare", 2),
         (NUM_MMIO_MAP, "mmio_map", 4),
         (NUM_MMIO_UNMAP, "mmio_unmap", 1),
         (NUM_PORT_READ, "port_read", 3),
@@ -5551,6 +5575,17 @@ mod tests {
         });
         assert_eq!(number, NUM_SEAT_GIVE);
         assert_eq!(args, [3, 41, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn spawn_prepare_marshals_the_path() {
+        let mut path = *b"/System/Components/desktop.app/Run";
+        let (ptr, len) = (path.as_mut_ptr().cast::<c_void>(), path.len());
+        let (number, args) = capture(0, || {
+            assert_eq!(sys_spawn_prepare(ptr, len), 0);
+        });
+        assert_eq!(number, NUM_SPAWN_PREPARE);
+        assert_eq!(args, [ptr_arg(ptr), len as u64, 0, 0, 0, 0]);
     }
 
     #[test]

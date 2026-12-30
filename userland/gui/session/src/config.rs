@@ -25,14 +25,6 @@ pub const FILES_LABEL: &str = "Files";
 /// Label of the Switchboard monitor service, for launch diagnostics.
 pub const SWITCHBOARD_LABEL: &str = "Switchboard";
 
-/// The Switchboard service bundle's entry-point path in the system service
-/// store (`kind = "service"`, so it is planted under `/System/Services` and
-/// the shell never resolves it as a command word). The session spawns it at
-/// desktop bring-up as the logged-in user; its summaries feed the taskbar's
-/// tray capsule and an absent or dead service simply leaves the capsule
-/// calm.
-pub const SWITCHBOARD_RUN_PATH: &str = "/System/Services/switchboard.app/Run";
-
 /// Label of the Settings application, for launch diagnostics.
 pub const SETTINGS_LABEL: &str = "Settings";
 

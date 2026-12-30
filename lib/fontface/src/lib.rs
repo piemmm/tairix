@@ -21,13 +21,13 @@
 //! request at a face's defaults, and any static face, applies no variation and
 //! rasterises byte-identically to an unvaried face.
 //!
-//! # Coverage, before the face
+//! # A survey, before the face
 //!
-//! [`Coverage::read`] answers which characters a face maps from its table
-//! directory and `cmap` alone, through positioned reads a caller supplies, and
-//! decodes that table exactly as [`Face::parse`] does. A caller holding many
-//! faces on disk can therefore read whole only the faces that map what it was
-//! asked for.
+//! [`Survey::read`] answers which characters a face maps and how tall its line
+//! is from its table directory, its `cmap` and a few bytes more, through
+//! positioned reads a caller supplies, and decodes them exactly as
+//! [`Face::parse`] does. A caller holding many faces on disk can therefore read
+//! whole only the faces that map what it was asked to draw.
 //!
 //! # A ligature drawn by its letters
 //!
@@ -103,8 +103,8 @@ mod tests;
 mod variations_tests;
 
 pub use engine::{
-    CellGeometry, Contour, Coverage, CoverageError, Drawing, Face, GlyphRaster, Ligature,
-    OutlineSegment,
+    CellGeometry, Contour, Drawing, Face, GlyphRaster, Ligature, OutlineSegment, Survey,
+    SurveyError, VerticalMetrics,
 };
 pub use family::FontFamily;
 pub use store::{

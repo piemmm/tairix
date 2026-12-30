@@ -247,9 +247,11 @@ is process-private (`tairix_rt::PrivatePort`), so no other process can
 squat it; the socket layer discards any datagram the network stack did not
 send.
 
-A request that cannot be sent is not retried on the spot: the engine's own
-response timeout ends the transaction and its bounded backoff paces the next
-attempt, so a machine whose network is not up yet sends nothing and spins on
+A request that cannot be sent asked no server, so it is held against none and
+no reply is waited for. It is not retried on the spot either: it waits out a
+bounded backoff of its own, or about a second after the network stack's notice
+that the network moved. A machine whose lease arrives after its first attempt
+therefore learns the time then, and one whose network never comes up spins on
 nothing.
 
 ## Audit records

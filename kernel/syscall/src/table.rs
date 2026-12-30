@@ -865,6 +865,25 @@ pub trait SyscallHandlers {
         Err(Errno::NotImplemented)
     }
 
+    /// Have the program whose entry point is the `path_len` bytes at `path`
+    /// read and verified for a later [`Self::spawn`], reading the disk only
+    /// while others leave it alone.
+    ///
+    /// The dispatcher has already checked the caller holds
+    /// [`CapabilityId::PROC_SPAWN`] and that `path` is non-null.
+    ///
+    /// The default implementation fails closed with
+    /// [`Errno::NotImplemented`]: a build with no program store has nothing to
+    /// read. The real handler is installed in `kernel/core`.
+    fn spawn_prepare(
+        &self,
+        _caller: &CallerContext<'_>,
+        _path: u64,
+        _path_len: usize,
+    ) -> SyscallResult {
+        Err(Errno::NotImplemented)
+    }
+
     /// Report how many system text consoles are installed (`plans/PI.md` P11).
     ///
     /// The dispatcher has already checked the caller holds
@@ -4453,6 +4472,10 @@ impl<'a, H: SyscallHandlers + ?Sized, S: Sink + ?Sized> Dispatcher<'a, H, S> {
                 let pid = i64_from_register(args.0[1]);
                 self.handlers.seat_give(caller, args.0[0], pid)
             }
+            SyscallNumber::SPAWN_PREPARE => {
+                let len = decode_len(args.0[1])?;
+                self.handlers.spawn_prepare(caller, args.0[0], len)
+            }
             SyscallNumber::CONSOLE_COUNT => self.handlers.console_count(caller),
             SyscallNumber::STREAM_INPUT_MODE => self.handlers.stream_input_mode(
                 caller,
@@ -6302,6 +6325,15 @@ mod tests {
             // dispatcher decoded it without wiring a real seat registry here.
             Ok(seat_id)
         }
+        fn spawn_prepare(
+            &self,
+            _c: &CallerContext<'_>,
+            path: u64,
+            path_len: usize,
+        ) -> SyscallResult {
+            self.record("spawn_prepare");
+            Ok(path + path_len as u64)
+        }
         fn seat_give(&self, _c: &CallerContext<'_>, seat_id: u64, pid: i64) -> SyscallResult {
             self.record("seat_give");
             // Both arguments, told apart by where they land in the answer.
@@ -8071,6 +8103,7 @@ mod tests {
         let caps = build_caps(
             &[
                 CapabilityId::USER_ADMIN,
+                CapabilityId::PROC_SPAWN,
                 CapabilityId::IRQ_BIND,
                 CapabilityId::CONSOLE_WRITE,
                 CapabilityId::CONSOLE_READ,

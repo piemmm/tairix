@@ -116,6 +116,8 @@ pub mod svgfont;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "rt")]
+pub use client::prepare;
 #[cfg(feature = "render")]
 pub use client::{
     cached_outline, defer_fetches, families, fetch_deferred, has_deferred, install_caches,

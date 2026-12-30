@@ -4553,6 +4553,24 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         required_capability: Some(CapabilityId::SEAT_ADMIN),
         audit: true,
     },
+    SyscallSpec {
+        number: SyscallNumber::SPAWN_PREPARE,
+        name: "spawn_prepare",
+        arg_count: 2,
+        args: [
+            AbiType::UserPtr,
+            AbiType::Len,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // What starting the program would read, under the same authority, with
+        // nothing started: the load's own record says what became of it.
+        required_capability: Some(CapabilityId::PROC_SPAWN),
+        audit: false,
+    },
 ];
 
 /// Length, in bytes, of the canonical encoding stored in

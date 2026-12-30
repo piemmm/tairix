@@ -103,13 +103,9 @@ impl<'a> Login<'a> {
         let mut remaining = self.cfg.max_attempts;
         while remaining > 0 {
             remaining -= 1;
-            // The line buffers live on this frame, not the heap: the whole
-            // prompt → authenticate path must work without an allocator
-            // (the `mem_map`-backed userland heap is not required to read
-            // a keystroke). The password buffer is erased after every
-            // attempt, success or failure, through the one volatile wipe an
-            // optimiser cannot delete — nothing that held a credential
-            // survives the attempt.
+            // The password is in one place, this frame, and is erased there
+            // after every attempt, success or failure, through the one
+            // volatile wipe an optimiser cannot delete.
             let mut username_buf = [0u8; INPUT_LINE_MAX];
             let mut password_buf = [0u8; INPUT_LINE_MAX];
             let attempt = self.attempt(&mut username_buf, &mut password_buf);

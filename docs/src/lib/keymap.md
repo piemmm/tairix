@@ -46,8 +46,8 @@ allocation-free.
 
 ## Allocation-free and fail-closed
 
-`encode_key` writes into a caller buffer and never allocates, so it runs in a
-driver process before the userland heap is available (`plans/SPAWN.md` SP5b),
+`encode_key` writes into a caller buffer and never allocates, so a key costs its
+reader nothing of the heap,
 and it never panics (`AGENTS.md` §2.9): a too-small buffer is a
 `KeymapError::BufferTooSmall` and a key with no terminal encoding produces
 nothing rather than guessing. It is an encoder of already-typed input, not a

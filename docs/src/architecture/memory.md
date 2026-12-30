@@ -1954,6 +1954,21 @@ re-verifies its Ed25519 signature; with it, once per boot.
   (`InvalidationSource::GenerationToken`): an app or system update is a
   new volume image and a new boot, and there is no stale-entry window to
   invalidate across.
+- **A launch fills it, and so does a program asked for ahead of its launch**
+  (`spawn_prepare`), so that the launch waits for no disk. Nobody is waiting for
+  such a load, so it reads 256 KiB at a time and only once the disk has been left
+  alone for 2 ms, looking at a busy one ever less often
+  (`BlkIoStatsAtomic::await_quiet`). It takes the place of what was started before
+  it, the services a boot starts once say, and never of another still waiting for
+  its own start, which is wanted sooner; a program there is no such room for is not
+  read at all.
+- **A bundle is read once for everybody who wants it at the same time**
+  (`launch_load::Loads`): each of many people logging in, or a launch of a program
+  that is being read ahead of it. The first loads it, and the others wait for what
+  that one loads and take it as they would a hit, each re-authorised for itself. A
+  load that stood aside does so no longer once somebody waits for it. One that
+  fails may have failed for a reason of its loader's own, so each that waited for it
+  then loads the bundle for itself.
 - **A hit carries no caller authority.** The cached ceiling is the
   manifest request itself (the spawn path loads under the full-word
   intersection identity before inserting, making the result

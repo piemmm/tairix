@@ -84,8 +84,8 @@ dynamic-loader policy: a reference resolves only against the bundle's own
 
 ## Seams
 
-The two operations that touch the outside world are injected, so the
-security-relevant code is testable without a kernel:
+What touches the outside world is injected, so the security-relevant code is
+testable without a kernel:
 
 - `BundleStore` — lists a bundle's top-level entries and reads its `AppInfo`
   and every other file. It only reads: the loader does the hashing, so no store
@@ -102,6 +102,9 @@ security-relevant code is testable without a kernel:
   verify phases for the `APP_LOADED` record. Backed by the architecture
   monotonic clock in the kernel; audit-only, so no load decision depends on
   it.
+- `pause` — called after each 64 KiB of a bundle's contents checked. A bundle is
+  as long as its author made it, and the kernel, whose own work nothing
+  interrupts, gives the CPU up there to a task it is owed to.
 
 ## Audit
 
@@ -112,7 +115,9 @@ Every decision is recorded through `lib/log` (§19.4) in the reserved
 `LIBRARY_RESOLVED`, `LIBRARY_REFUSED`, `APP_RUN_IMAGE_INVALID`, `APP_MISPLACED`,
 `APP_DRAWING_ONLY` (11013, saying which way the drawing sandbox's rule was
 broken) and `APP_FEED_REFUSED` (11014). A launch-cache hit is held to the
-drawing rule by `admit_cached`, audited the same way.
+drawing rule by `admit_cached`, audited the same way. A load called off, its
+store answering `Interrupted`, is no fault of the bundle or the store and is not
+recorded as one.
 
 The `APP_LOADED` record additionally carries a `load` duration (time spent
 reading the bundle off the store — the "getting it from disk" cost), a

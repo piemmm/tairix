@@ -354,6 +354,56 @@ fn a_status_with_no_availability_signal_leaves_the_overlay_alone() {
 }
 
 #[test]
+fn a_disk_is_quiet_once_it_has_been_left_alone_a_while() {
+    let stats = BlkIoStatsAtomic::default();
+    let at = |now_ns: u64| now_ns.saturating_add(QUIET_NS);
+    assert_eq!(stats.quiet_at(0), at(0), "nothing is known of one just met");
+    assert!(stats.quiet_at(QUIET_NS) <= QUIET_NS);
+
+    stats.note_issue(9_000_000);
+    assert_eq!(stats.quiet_at(20_000_000), at(20_000_000), "in use");
+    stats.note_issue(21_000_000);
+    stats.note_done(22_000_000);
+    assert_eq!(stats.quiet_at(23_000_000), at(23_000_000), "by another");
+    stats.note_done(24_000_000);
+    assert_eq!(stats.quiet_at(25_000_000), at(24_000_000), "from the last");
+    // A completion recorded late, by a slower CPU, takes nothing back.
+    stats.note_issue(26_000_000);
+    stats.note_done(23_500_000);
+    assert_eq!(stats.quiet_at(27_000_000), at(24_000_000));
+}
+
+/// A disk in use is looked at ever less often, and one left alone no longer
+/// than it need be.
+#[test]
+fn a_wait_for_a_quiet_disk_looks_ever_less_often_and_ends_with_the_quiet() {
+    let _ = crate::test_boot::claim_scheduler();
+    let stats = BlkIoStatsAtomic::default();
+    let slept = core::cell::RefCell::new(alloc::vec::Vec::new());
+    let sleep = |until: u64| {
+        let ns = until - now_ns();
+        crate::test_boot::advance_clock(ns);
+        slept.borrow_mut().push(ns / 1_000_000);
+    };
+    stats.note_issue(now_ns());
+    stats.await_quiet(&|until| {
+        sleep(until);
+        slept.borrow().len() < 8
+    });
+    assert_eq!(slept.take(), [2, 2, 4, 8, 16, 32, 64, 64]);
+
+    stats.note_done(now_ns());
+    crate::test_boot::advance_clock(500_000);
+    stats.await_quiet(&|until| {
+        assert_eq!(until - now_ns(), 1_500_000);
+        sleep(until);
+        true
+    });
+    assert_eq!(slept.take().len(), 1);
+    stats.await_quiet(&|_| panic!("it has been quiet"));
+}
+
+#[test]
 fn concurrent_attempts_read_a_deeper_queue() {
     let meter = meter();
     meter.issued(0);

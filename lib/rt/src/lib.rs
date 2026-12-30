@@ -111,6 +111,8 @@ pub mod room;
 
 pub mod servicenotice;
 
+pub mod services;
+
 pub mod shm;
 
 pub mod submit;
@@ -350,6 +352,9 @@ const NUM_SEAT_REVOKE: u64 = SyscallNumber::SEAT_REVOKE.as_u16() as u64;
 
 /// `seat_give` syscall number (as above).
 const NUM_SEAT_GIVE: u64 = SyscallNumber::SEAT_GIVE.as_u16() as u64;
+
+/// `spawn_prepare` syscall number (as above).
+const NUM_SPAWN_PREPARE: u64 = SyscallNumber::SPAWN_PREPARE.as_u16() as u64;
 
 /// `resource_grants` syscall number (as above).
 const NUM_RESOURCE_GRANTS: u64 = SyscallNumber::RESOURCE_GRANTS.as_u16() as u64;
@@ -960,6 +965,28 @@ pub fn seat_give(seat_id: u64, pid: i64) -> i64 {
     // pointers and the kernel validates `CAP_SEAT_ADMIN`, the seat id and the
     // child before touching state.
     let ret = unsafe { raw_syscall(NUM_SEAT_GIVE, [seat_id, i64_arg(pid), 0, 0, 0, 0]) };
+    ret as i64
+}
+
+/// Have the program at `path`, in one of the system's own stores, read and
+/// verified before it is started (`SyscallNumber::SPAWN_PREPARE`), returning
+/// `0` once a [`spawn`] of it would wait for no disk, or `-errno`.
+///
+/// The disk is read only while others leave it alone, so the call may take as
+/// long as they keep it: made on a thread of its own by a program with anything
+/// else to do. A refusal costs nothing but the head start, `OutOfMemory` among
+/// them, where there is no room to keep the program. Requires `CAP_PROC_SPAWN`.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 errno-result encoding (0 on success, else -errno).
+pub fn spawn_prepare(path: &[u8]) -> i64 {
+    // SAFETY: the pointer and length name `path`, which outlives the call; the
+    // kernel copies the bytes in and validates them before touching state.
+    let ret = unsafe {
+        raw_syscall(
+            NUM_SPAWN_PREPARE,
+            [path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0],
+        )
+    };
     ret as i64
 }
 
@@ -10378,6 +10405,21 @@ mod tests {
         assert_eq!(args, [3, 41, 0, 0, 0, 0]);
         let (_, _) = capture(neg, || {
             assert_eq!(seat_give(3, 41), want);
+        });
+    }
+
+    #[test]
+    fn spawn_prepare_marshals_the_path_and_surfaces_a_refusal() {
+        let path = b"/System/Components/desktop.app/Run";
+        let (number, args) = capture(0, || {
+            assert_eq!(spawn_prepare(path), 0);
+        });
+        assert_eq!(number, NUM_SPAWN_PREPARE);
+        assert_eq!(args, [path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0]);
+        let want = tairix_abi::Errno::OutOfMemory.to_syscall();
+        let neg = u64::from_ne_bytes(want.to_ne_bytes());
+        let (_, _) = capture(neg, || {
+            assert_eq!(spawn_prepare(path), want);
         });
     }
 

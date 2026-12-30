@@ -394,9 +394,15 @@ pub fn launched(session: &mut Session) -> tairix_riscos_kernel::context::Context
 
 /// The clock moved on `centiseconds`, its interrupts taken as it goes.
 pub fn wait(session: &mut Session, centiseconds: u64) {
+    try_wait(session, centiseconds).expect("waited");
+}
+
+/// As [`wait`], for a guest whose interrupts may never come back: what the wait
+/// ends with.
+pub fn try_wait(session: &mut Session, centiseconds: u64) -> Result<(), Fail> {
     let mut os = session.kernel.os();
     let until = Moment::of_tick(os.now() + centiseconds);
-    os.wait_until(until).expect("waited");
+    os.wait_until(until)
 }
 
 /// The pointer's selection, as `OS_Byte` 106 gives it back.

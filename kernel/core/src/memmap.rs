@@ -12,9 +12,7 @@
 //! handler reaches it through this trait.
 //!
 //! Until a producer is installed the handler holds [`NULL_MEM_MAP`], which
-//! fails closed with [`Errno::NotImplemented`]. A build
-//! whose `kernel/mem` live-mapping producer is not yet wired (the state
-//! before `plans/SPAWN.md` `SP5b` lands a real producer) therefore announces
+//! fails closed with [`Errno::NotImplemented`], announcing
 //! an intentionally inert interface rather than pretending a mapping
 //! succeeded — exactly as [`NULL_CONSOLE`](crate::console::NULL_CONSOLE) and
 //! [`NULL_ARCH_IMAGE_BUILDER`](crate::spawn::NULL_ARCH_IMAGE_BUILDER) do for their
@@ -169,7 +167,7 @@ pub trait MemMap: Sync {
 /// Every operation fails closed with [`Errno::NotImplemented`] — the
 /// fail-closed default require, so a `mem_map` or
 /// `mem_unmap` issued before the boot path installs the `kernel/mem`
-/// producer (the state before `plans/SPAWN.md` `SP5b`) announces an inert
+/// producer announces an inert
 /// interface rather than pretending a region was mapped or freed.
 #[derive(Debug, Default, Copy, Clone)]
 pub struct NullMemMap;
@@ -203,7 +201,7 @@ impl MemMap for NullMemMap {
 /// `KernelSyscallHandlers::new` points its `mem_map` borrow here so the
 /// field is always valid without an `Option` branch on the hot path; the
 /// boot path replaces it with the real producer through
-/// `KernelSyscallHandlers::with_mem_map` once `plans/SPAWN.md` `SP5b` lands.
+/// `KernelSyscallHandlers::with_mem_map`.
 pub static NULL_MEM_MAP: NullMemMap = NullMemMap;
 
 #[cfg(test)]

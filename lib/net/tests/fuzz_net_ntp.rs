@@ -94,6 +94,7 @@ fn exercise_client(rng: &mut Prng, buf: &mut [u8]) {
     let mut client = NtpClient::new(servers, MIN_POLL, Duration64::ZERO);
     let mut now = Duration64::ZERO;
     let mut sent = false;
+    let mut stranded = false;
 
     for _ in 0..12 {
         // Advance time by an arbitrary but non-negative amount.
@@ -104,6 +105,7 @@ fn exercise_client(rng: &mut Prng, buf: &mut [u8]) {
         let outstanding_before = client.outstanding().is_some();
         if let Some(query) = client.poll(now, rng.next_u64()) {
             sent = true;
+            stranded = false;
             assert!(
                 !outstanding_before,
                 "a request was emitted while one was outstanding"
@@ -114,6 +116,14 @@ fn exercise_client(rng: &mut Prng, buf: &mut [u8]) {
             let header = Header::decode(&query.packet).expect("own request decodes");
             assert_eq!(header.version, 4);
             assert_eq!(header.stratum, 0);
+            // Now and then it never leaves: nothing is waited for, and the
+            // next is no sooner for it.
+            if rng.below(3) == 0 {
+                client.unsent(now);
+                stranded = true;
+                assert!(client.outstanding().is_none());
+                assert!(client.next_deadline().is_none_or(|due| due > now));
+            }
         }
         // Feed an arbitrary datagram, sometimes echoing the real nonce so the
         // accepting path is explored too rather than only the rejecting one.
@@ -147,7 +157,13 @@ fn exercise_client(rng: &mut Prng, buf: &mut [u8]) {
 
         let before = client.next_deadline();
         let at = Duration64::from_nanos(rng.next_u64() % 400_000_000_000);
-        match rng.below(4) {
+        match rng.below(5) {
+            4 => {
+                let waited = stranded && !client.is_exhausted();
+                assert_eq!(client.retry_unsent(at), waited);
+                assert!(client.next_deadline() <= before, "a retry put a query off");
+                stranded = false;
+            }
             0 => {
                 client.hold_until(at);
                 assert!(

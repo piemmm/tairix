@@ -1,12 +1,13 @@
 //! The graphical verticals (`plans/DISPLAY.md`), judged over the production
-//! boot: the login screen reaches the display.
+//! boot: the login screen reaches the display, its program read from the disk
+//! once, ahead of its start.
 //!
 //! Test scaffolding: nothing in TAIRiX itself links it.
 
 #![no_std]
 #![deny(missing_docs)]
 
-use tairix_itest_boot_chassis::{NoFailure, Stream, Verdict, Witness};
+use tairix_itest_boot_chassis::{Stream, Verdict, Witness};
 use tairix_itest_witness::{GreeterFrame, GreeterRecords};
 use tairix_log::Event;
 
@@ -17,8 +18,16 @@ const RECORDS: GreeterRecords = GreeterRecords {
     first_present: tairix_display::events::FIRST_PRESENT,
 };
 
+tairix_itest_finisher::failure_table! {
+    /// What kept the login screen from the display, or late.
+    pub enum Step {
+        /// What `login` had read ahead of the start was gone by then.
+        LoadedAgain = 1 => "the greeter was read from the disk a second time",
+    }
+}
+
 /// Passes once the greeter loads and the display's server presents its first
-/// frame.
+/// frame; fails if the greeter loads twice.
 pub struct GreeterPresented(GreeterFrame);
 
 impl GreeterPresented {
@@ -36,10 +45,13 @@ impl Default for GreeterPresented {
 }
 
 impl Witness for GreeterPresented {
-    type Step = NoFailure;
+    type Step = Step;
 
-    fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<NoFailure> {
-        if self.0.observe(event, stream, RECORDS) {
+    fn observe(&self, event: &Event<'_>, stream: Stream) -> Verdict<Step> {
+        let presented = self.0.observe(event, stream, RECORDS);
+        if self.0.loaded_again() {
+            Verdict::Fail(Step::LoadedAgain)
+        } else if presented {
             Verdict::Pass("the greeter's first frame reached the display")
         } else {
             Verdict::Pending

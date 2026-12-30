@@ -246,6 +246,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 191 | `shm_sync` | `u64 base`, `u64 offset`, `len` | `u64` (bytes settled) | — (the caller's own mapping) | no |
 | 192 | `shm_lives` | `Handle` (region) | `errno` | — (the caller's own carve) | no |
 | 193 | `seat_give` | `u64 seat`, `i64 pid` (`0` = nobody) | `errno` | `CAP_SEAT_ADMIN` | yes |
+| 194 | `spawn_prepare` | `user_ptr` (path), `len` | `errno` | `CAP_PROC_SPAWN` | no |
 
 The table in `lib/abi/src/syscalls.rs` is the source of truth, and
 `cargo xtask abi-check` is what enforces it.
@@ -818,7 +819,7 @@ state. The matrix is exhaustive — anything not listed below is ungated:
 | `CAP_USER_ADMIN`   | `cap_revoke`, `users_admin` |
 | `CAP_IRQ_BIND`     | `irq_bind`, `irq_wait`, `irq_rearm` |
 | `CAP_CONSOLE_WRITE`| `stream_write` (console-backed descriptors only, checked in-handler), `console_count`, `terminal_purge` |
-| `CAP_PROC_SPAWN`   | `spawn` (checked in-handler: required by every non-sandbox spawn, and admits a sandbox spawn too) |
+| `CAP_PROC_SPAWN`   | `spawn` (checked in-handler: required by every non-sandbox spawn, and admits a sandbox spawn too), `spawn_prepare` |
 | `CAP_SANDBOX_SPAWN`| `spawn` (checked in-handler: canonical parser-sandbox blocks only) |
 | `CAP_CONSOLE_READ` | `stream_read` (console-backed descriptors only, checked in-handler), `stream_input_mode`, `console_foreground`, `foreground_held`, `terminal_purge` (checked in-handler, in addition to the dispatcher's `CAP_CONSOLE_WRITE`) |
 | `CAP_USERS_READ`   | `users_db_read`, `users_db_wait`, `ntlm_capture` |
@@ -3301,11 +3302,14 @@ read-only system-store bundle (`/System/Commands`, `/System/Applications`,
 `/System/Services` — immutable for the life of the boot): the accepted
 `LoadedApp` is cached in the kernel's `AppStore` (keyed by bundle root,
 LRU-evicted under a byte budget of a fixed fraction of discovered RAM,
-`appspawn::APP_CACHE_RAM_DIVISOR`), and a later launch of the same
+`memstats::cache_budget`), and a later launch of the same
 bundle serves the cached, already-verified image after re-authorising
 the **caller's** read of the bundle's `Run` through the secured VFS —
 verification is hoisted off the launch hot path (`AGENTS.md` §2.16),
-authorisation never is. Bundles on writable volumes (a user's own stores)
+authorisation never is. Launches that want a bundle at the same moment share one
+reading of it, and `spawn_prepare` has one read ahead of its launch
+([the launch cache](memory.md#7j-the-semantic-application-launch-cache-smart4)).
+Bundles on writable volumes (a user's own stores)
 are never cached and re-verify through the full gate on every launch.
 
 `KernelArch::monotonic_ns` is a new trait method with **no default

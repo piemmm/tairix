@@ -766,8 +766,12 @@ pub const SPAWN_IMAGE_CLASS: MemoryClass = MemoryClass::UserAnon;
 /// `mem_map`/stack reservation is guaranteeing, so it fails closed rather
 /// than overcommitting. One the machine is short of is made up from the
 /// caches `stats` lists, so the caller holds no lock; `None` once they cannot.
+///
+/// An image is as long as its program made it, so the CPU is given up between
+/// its pages to a task it is owed to.
 #[must_use]
 pub fn image_frame(frames: &FrameAllocator, stats: &MemStats) -> Option<Pooled<Frame>> {
+    let _ = crate::preempt::yield_if_owed();
     stats
         .relieved(PAGE_SIZE, || {
             frames
@@ -1364,6 +1368,28 @@ mod tests {
         promise_all_but(frames, 0);
         let drawn = core::iter::from_fn(|| image_frame(frames, &stats)).count();
         assert_eq!((drawn, hoard.lock().pages()), (100, 0));
+    }
+
+    /// A program is as long as its author made it, so whoever else wants the
+    /// CPU has it between two pages of one being laid out.
+    #[test]
+    fn a_program_is_laid_out_in_turns() {
+        let frames = crate::test_cache::counted_ram(8);
+        crate::test_boot::claim_scheduler();
+        let cpu = crate::test_boot::claim_cpu();
+        crate::test_boot::run_claim_on(cpu);
+        crate::test_boot::with_park_probe(
+            cpu,
+            |_| {},
+            |probe| {
+                for _ in 0..3 {
+                    crate::traps::on_reschedule_ipi(cpu);
+                    assert!(image_frame(frames, &MemStats::new()).is_some());
+                }
+                assert!(image_frame(frames, &MemStats::new()).is_some());
+                assert_eq!(probe.parks(), 3, "one owed, one given up");
+            },
+        );
     }
 
     /// A refused join reads as `NotFound` whatever refused it, so a spawner

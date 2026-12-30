@@ -205,10 +205,10 @@ impl Gvar {
             return Err(err("gvar axis count differs from fvar"));
         }
         let shared_tuple_count = usize::from(r.u16(gvar + 6)?);
-        let shared_tuples = gvar + offset32(r, gvar + 8)?;
+        let shared_tuples = r.led_from(gvar, gvar + 8)?;
         let glyph_count = usize::from(r.u16(gvar + 12)?);
         let long_offsets = r.u16(gvar + 14)? & 1 != 0;
-        let data_array = gvar + offset32(r, gvar + 16)?;
+        let data_array = r.led_from(gvar, gvar + 16)?;
         Ok(Self {
             axis_count,
             shared_tuples,
@@ -227,21 +227,22 @@ impl Gvar {
         if i >= self.glyph_count {
             return Err(err("gvar glyph id out of range"));
         }
+        let (offsets, data) = (self.offsets, self.data_array);
         let (start, end) = if self.long_offsets {
             (
-                offset32(r, self.offsets + 4 * i)?,
-                offset32(r, self.offsets + 4 * i + 4)?,
+                r.led_from(data, offsets + 4 * i)?,
+                r.led_from(data, offsets + 4 * i + 4)?,
             )
         } else {
             (
-                usize::from(r.u16(self.offsets + 2 * i)?) * 2,
-                usize::from(r.u16(self.offsets + 2 * i + 2)?) * 2,
+                data + usize::from(r.u16(offsets + 2 * i)?) * 2,
+                data + usize::from(r.u16(offsets + 2 * i + 2)?) * 2,
             )
         };
         if end < start {
             return Err(err("gvar glyph offsets not monotonic"));
         }
-        Ok((start != end).then_some((self.data_array + start, self.data_array + end)))
+        Ok((start != end).then_some((start, end)))
     }
 
     /// Accumulate `glyph`'s variation deltas for the current `coords` into
@@ -578,16 +579,12 @@ pub(crate) fn hvar_advance_delta(
     coords: &[f32],
     glyph: u16,
 ) -> Result<i32, FontError> {
-    let store = hvar + offset32(r, hvar + 4)?;
-    let map_offset = r.u32(hvar + 8)?;
-    let (outer, inner) = if map_offset == 0 {
+    let store = r.led_from(hvar, hvar + 4)?;
+    let map = r.led_from(hvar, hvar + 8)?;
+    let (outer, inner) = if map == hvar {
         (0, u32::from(glyph))
     } else {
-        delta_set_index(
-            r,
-            hvar + usize::try_from(map_offset).unwrap_or(usize::MAX),
-            glyph,
-        )?
+        delta_set_index(r, map, glyph)?
     };
     Ok(mathf::round_i32(item_variation_delta(
         r, store, coords, outer, inner,
@@ -633,13 +630,13 @@ fn item_variation_delta(
     outer: u32,
     inner: u32,
 ) -> Result<f64, FontError> {
-    let region_list = store + offset32(r, store + 2)?;
+    let region_list = r.led_from(store, store + 2)?;
     let data_count = usize::from(r.u16(store + 6)?);
     let outer = usize::try_from(outer).unwrap_or(usize::MAX);
     if outer >= data_count {
         return Err(err("HVAR outer index out of range"));
     }
-    let data = store + offset32(r, store + 8 + 4 * outer)?;
+    let data = r.led_from(store, store + 8 + 4 * outer)?;
     let axis_count = usize::from(r.u16(region_list)?);
     if axis_count != coords.len() {
         return Err(err("HVAR region axis count differs from fvar"));
@@ -657,7 +654,7 @@ fn item_variation_delta(
     let (word_size, short_size) = if long_words { (4, 2) } else { (2, 1) };
     let row_size = word_count * word_size + (region_index_count - word_count) * short_size;
     let region_indexes = data + 6;
-    let mut at = region_indexes + 2 * region_index_count + row_size * inner;
+    let mut at = r.item(region_indexes + 2 * region_index_count, row_size, inner)?;
     let mut delta = 0.0;
     for k in 0..region_index_count {
         let region = usize::from(r.u16(region_indexes + 2 * k)?);
@@ -819,11 +816,6 @@ fn read_tuple(r: &Reader<'_>, at: usize, axis_count: usize) -> Result<Vec<f64>, 
         tuple.push(f2dot14(r.i16(at + 2 * axis)?));
     }
     Ok(tuple)
-}
-
-/// A 32-bit table offset read as a `usize`.
-fn offset32(r: &Reader<'_>, at: usize) -> Result<usize, FontError> {
-    usize::try_from(r.u32(at)?).map_err(|_| err("32-bit offset exceeds the address space"))
 }
 
 /// An `F2Dot14` fixed-point value as an `f64`.

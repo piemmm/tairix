@@ -377,6 +377,10 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn spawn_prepare(&self, _c: &CallerContext<'_>, _path: u64, _len: usize) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn key_inject(
         &self,
         _c: &CallerContext<'_>,

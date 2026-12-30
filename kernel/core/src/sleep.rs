@@ -9,7 +9,9 @@
 
 use crate::dispatch_slot::RescheduleAction;
 use crate::kthread::reschedule_current;
-use crate::waitq::{deadline_for, nearest_timed_deadline, wait_arch, WaitQueue, SLEEP_WAITQ};
+use crate::waitq::{
+    deadline_for, nearest_timed_deadline, wait_arch, WaitQueue, WakeKey, SLEEP_WAITQ,
+};
 
 /// The caller cannot be parked — the boot flow before the dispatch loop runs,
 /// a context with no wait hook, or a wait the heap has no room to register —
@@ -26,7 +28,7 @@ pub struct NotParkable;
 /// [`NotParkable`] when the caller is not a task the scheduler can park; it
 /// leaves no registration behind and has not slept to the deadline.
 pub fn park_until(deadline_ns: u64) -> Result<(), NotParkable> {
-    park_on_until(&SLEEP_WAITQ, deadline_ns, || false).map(|_| ())
+    park_on_until(&SLEEP_WAITQ, WakeKey::NONE, deadline_ns, || false).map(|_| ())
 }
 
 /// Park the calling task for `span_ns` of the monotonic clock.
@@ -39,18 +41,19 @@ pub fn park_for(span_ns: u64) -> Result<(), NotParkable> {
     park_until(deadline_for(hook.now_ns(), span_ns))
 }
 
-/// Park the calling task on `queue` until `ready` holds or the monotonic
-/// clock reaches `deadline_ns`, re-checking `ready` on every wake: whether it
-/// holds.
+/// Park the calling task on the condition `key` of `queue` until `ready` holds
+/// or the monotonic clock reaches `deadline_ns`, re-checking `ready` on every
+/// wake: whether it holds.
 ///
 /// `ready` is read again once the task is registered, so a change that wakes
-/// `queue` between the first check and the park is not lost.
+/// `key` between the first check and the park is not lost.
 ///
 /// # Errors
 ///
 /// As [`park_until`].
 pub fn park_on_until(
     queue: &WaitQueue,
+    key: WakeKey,
     deadline_ns: u64,
     ready: impl Fn() -> bool,
 ) -> Result<bool, NotParkable> {
@@ -64,17 +67,17 @@ pub fn park_on_until(
         }
         let cpu = hook.current_cpu().ok_or(NotParkable)?;
         let task = hook.current_task(cpu).ok_or(NotParkable)?;
-        if queue.register(task, deadline_ns).is_err() {
+        if queue.register_keyed(key, task, deadline_ns).is_err() {
             return Err(NotParkable);
         }
         if ready() {
-            queue.deregister(task);
+            queue.deregister_keyed(key, task);
             hook.set_wakeup(nearest_timed_deadline());
             return Ok(true);
         }
         hook.set_wakeup(nearest_timed_deadline());
         let parked = reschedule_current(cpu, RescheduleAction::Park);
-        queue.deregister(task);
+        queue.deregister_keyed(key, task);
         hook.set_wakeup(nearest_timed_deadline());
         if !parked {
             return Err(NotParkable);
@@ -121,8 +124,9 @@ mod tests {
         let _ = test_boot::claim_scheduler();
         test_boot::advance_clock(5_000);
         let queue = WaitQueue::new();
-        assert_eq!(park_on_until(&queue, u64::MAX - 1, || true), Ok(true));
-        assert_eq!(park_on_until(&queue, 5_000, || false), Ok(false));
+        let key = WakeKey::NONE;
+        assert_eq!(park_on_until(&queue, key, u64::MAX - 1, || true), Ok(true));
+        assert_eq!(park_on_until(&queue, key, 5_000, || false), Ok(false));
     }
 
     #[test]
@@ -130,7 +134,7 @@ mod tests {
         let (_, task) = test_boot::claim_scheduler();
         let queue = WaitQueue::new();
         assert_eq!(
-            park_on_until(&queue, u64::MAX - 1, || false),
+            park_on_until(&queue, WakeKey::NONE, u64::MAX - 1, || false),
             Err(NotParkable)
         );
         let arch = test_boot::claimed_wait_arch().expect("claimed hook");

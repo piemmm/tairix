@@ -833,6 +833,9 @@ mod program {
         // that spent it; a shippable one arms nothing and answers zero, which
         // is why the result is not examined.
         let _ = tairix_rt::latency_watch(DEFAULT_FRAME_BUDGET_NS);
+        // At boot this screen is the first to draw text, so the font service is
+        // still to be loaded. With no thread for it, the first text asks.
+        let _ = tairix_rt::thread::Thread::spawn(tairix_font::prepare);
         match called_to_the_screen() {
             Ok(true) => {}
             Ok(false) => return 0,

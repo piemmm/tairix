@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-display-vertical"
-description = "plans/DISPLAY.md: the graphical verticals' witness over the production boot. It passes once the greeter bundle loads and the process serving the display endpoint presents its first frame. Test scaffolding: nothing in TAIRiX itself links it."
+description = "plans/DISPLAY.md: the graphical verticals' witness over the production boot. It passes once the greeter bundle loads, no more than once, and the process serving the display endpoint presents its first frame. Test scaffolding: nothing in TAIRiX itself links it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,7 @@ path = "src/lib.rs"
 tairix-appload = { path = "../../../lib/appload", version = "=0.0.0" }
 tairix-display = { path = "../../../lib/display", version = "=0.0.0" }
 tairix-itest-boot-chassis = { path = "../boot_chassis", version = "=0.0.0" }
+tairix-itest-finisher = { path = "../finisher", version = "=0.0.0" }
 tairix-itest-witness = { path = "../witness", version = "=0.0.0" }
 tairix-kernel-ipc = { path = "../../../kernel/ipc", version = "=0.0.0" }
 tairix-log = { path = "../../../lib/log", version = "=0.0.0" }

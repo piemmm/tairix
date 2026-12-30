@@ -175,6 +175,7 @@ use crate::fs::{
 use crate::hwtree::{HwTreeSource, NULL_HW_TREE};
 use crate::introspect::{IntrospectSource, NULL_INTROSPECT};
 use crate::kthread::{reschedule_current, spawn_kthread_with_stack_parked, BodyEnd, Yielder};
+use crate::launch_load::Turn;
 use crate::lease::{Access as LeaseAccess, Counted, Need, Set as LeaseSet};
 use crate::memmap::{MemMap, NULL_MEM_MAP};
 use crate::peerwatch::PeerWatch;
@@ -434,7 +435,7 @@ where
     /// `mem_unmap` syscalls drive to map and unmap fresh `RW` regions in the
     /// caller's own live address space (`plans/SPAWN.md` SP5). Defaults to
     /// [`NULL_MEM_MAP`] (fail closed with [`Errno::NotImplemented`]); the boot path installs the concrete `kernel/mem`
-    /// producer through [`Self::with_mem_map`] once `SP5b` lands. Held as a
+    /// producer through [`Self::with_mem_map`]. Held as a
     /// `'static` borrow, exactly like the console device and spawn producer.
     pub(crate) mem_map: &'static (dyn MemMap + 'static),
     /// The architecture-specific demand-paged file-mapping producer the
@@ -10309,6 +10310,28 @@ where
         Ok(0)
     }
 
+    fn spawn_prepare(
+        &self,
+        caller: &CallerContext<'_>,
+        path: u64,
+        path_len: usize,
+    ) -> SyscallResult {
+        if path_len == 0 || path_len > SPAWN_PATH_MAX {
+            return Err(Errno::NotFound);
+        }
+        let path = self.copy_bytes_in(caller, path, path_len)?;
+        let services = installed_spawn_services().ok_or(Errno::NotImplemented)?;
+        let uid = caller.caps.owner().0;
+        prepare_bundle(
+            services,
+            caller.task_id.0,
+            uid,
+            caller.caps.effective(),
+            &path,
+        )?;
+        Ok(0)
+    }
+
     fn seat_give(&self, caller: &CallerContext<'_>, seat_id: u64, pid: i64) -> SyscallResult {
         // The dispatcher already checked `CAP_SEAT_ADMIN`.
         let child = (pid != 0)
@@ -17628,13 +17651,17 @@ impl ImageBuildCtx for ServicesBuildCtx {
 /// [`crate::spawn_services::SpawnRuntime`], so the child-side bundle read
 /// times its load phases without the loading body naming the concrete
 /// architecture.
+///
+/// It stands still while a load nobody waits for stands aside, which is no part
+/// of what the load took.
 struct RuntimeClock<'a> {
     runtime: &'a dyn crate::spawn_services::SpawnRuntime,
+    aside_ns: &'a core::cell::Cell<u64>,
 }
 
 impl tairix_appload::Clock for RuntimeClock<'_> {
     fn now_ns(&self) -> u64 {
-        self.runtime.now_ns()
+        self.runtime.now_ns().saturating_sub(self.aside_ns.get())
     }
 }
 
@@ -17693,12 +17720,20 @@ fn body_wait_app_store(
 /// `LaunchCache` still hoists verification off a re-launch; the entry-point
 /// read is always re-authorised through the secured VFS, so a principal who
 /// could not read the bundle cannot launch it from the cache.
+///
+///
+/// A bundle of the system's own stores is loaded once for everybody who wants
+/// it at the same time ([`crate::launch_load`]). With `ahead`, nobody does yet:
+/// `task` then reads only while others leave the disk alone, until somebody
+/// starts the program.
 fn body_load_bundle(
     services: &'static crate::spawn_services::SpawnServices,
     uid: u32,
     effective: &dyn tairix_abi::CapabilityQuery,
     bundle: &str,
     mode: tairix_appload::LoadMode,
+    task: u64,
+    ahead: bool,
 ) -> Result<alloc::sync::Arc<tairix_appload::LoadedApp>, Errno> {
     let Some(store) = services.app_store() else {
         return Err(Errno::NotFound);
@@ -17706,27 +17741,65 @@ fn body_load_bundle(
     if !store.is_available() {
         return Err(Errno::NotFound);
     }
-    let cacheable = crate::appspawn::AppStore::cacheable_bundle(bundle);
-    if cacheable {
-        if let Some(app) = store.cached(bundle) {
-            // Re-authorised as a program read: the caller must still be able
-            // to read the entry point, and its mount still run programs.
-            let run = At {
-                start: Start::Root,
-                path: app.run_path(),
-            };
-            services
-                .filesystem()
-                .read_program(uid, effective, run, 0, &mut [])?;
-            tairix_appload::admit_cached(&app, mode, services.audit())
-                .map_err(crate::appspawn::app_error_errno)?;
-            return Ok(app);
+    // Another's load is served re-authorised as a program read: the caller must
+    // still be able to read the entry point, and its mount still run programs.
+    let serve = |app: alloc::sync::Arc<tairix_appload::LoadedApp>| {
+        let run = At {
+            start: Start::Root,
+            path: app.run_path(),
+        };
+        services
+            .filesystem()
+            .read_program(uid, effective, run, 0, &mut [])?;
+        tairix_appload::admit_cached(&app, mode, services.audit())
+            .map_err(crate::appspawn::app_error_errno)?;
+        Ok(app)
+    };
+    let mut loading = None;
+    if crate::appspawn::AppStore::cacheable_bundle(bundle) {
+        let kept = || {
+            if ahead {
+                store.ready(bundle)
+            } else {
+                store.cached(bundle)
+            }
+        };
+        if let Some(app) = kept() {
+            return serve(app);
+        }
+        let left = || store.cached_present(bundle).then(kept).flatten();
+        match store.loads().turn(bundle, task, !ahead, left)? {
+            Turn::Loaded(app) => return serve(app),
+            Turn::Load(own) => loading = Some(own),
         }
     }
+    let aside_ns = core::cell::Cell::new(0u64);
+    let stand_aside = |file: &crate::fs::NodeHandle| {
+        let Some(own) = loading.as_ref().filter(|own| !own.wanted()) else {
+            return Ok(());
+        };
+        let from = services.runtime().now_ns();
+        services
+            .filesystem()
+            .await_quiet(file, &|until| own.stand_aside(task, until));
+        let stood = services.runtime().now_ns().saturating_sub(from);
+        aside_ns.set(aside_ns.get().saturating_add(stood));
+        if crate::procsignal::kill_pending(task) {
+            Err(Errno::Interrupted)
+        } else {
+            Ok(())
+        }
+    };
     let fs_store = crate::appspawn::FsBundleStore::new(services.filesystem(), uid, effective);
+    let fs_store = if ahead {
+        fs_store.standing_aside(&stand_aside)
+    } else {
+        fs_store
+    };
     let verifier = crate::appspawn::AnchorVerifier::new(store.anchor());
     let clock = RuntimeClock {
         runtime: services.runtime(),
+        aside_ns: &aside_ns,
     };
     let loader = tairix_appload::AppLoader::new(tairix_appload::AppLoaderConfig {
         accepted_abi_version: tairix_abi::ABI_VERSION_CURRENT,
@@ -17734,6 +17807,9 @@ fn body_load_bundle(
         store: &fs_store,
         verifier: &verifier,
         clock: &clock,
+        pause: &|| {
+            let _ = crate::preempt::yield_if_owed();
+        },
         sink: services.audit(),
     });
     // The full-word set is the identity element of the gate's request∩grants
@@ -17745,10 +17821,63 @@ fn body_load_bundle(
         .load(bundle, &full_grants, mode)
         .map(alloc::sync::Arc::new)
         .map_err(crate::appspawn::app_error_errno)?;
-    if cacheable {
-        store.cache_verified(bundle, &app);
+    if let Some(own) = loading {
+        if ahead && !own.wanted() {
+            store.cache_ahead(bundle, &app);
+        } else {
+            store.cache_verified(bundle, &app);
+        }
+        own.finish(&app);
     }
     Ok(app)
+}
+
+/// Load the bundle whose entry point `path` names into the launch cache for
+/// `task`, under its `(uid, effective)` authority, so a later spawn of it waits
+/// for no disk; the disk is read only while others leave it alone.
+///
+/// # Errors
+///
+/// [`Errno::NotFound`] for a `path` that names no bundle's entry point, or a
+/// build with no store; [`Errno::NotSupported`] for a bundle outside the
+/// system's own stores, which may change before it is run and so is never kept;
+/// [`Errno::OutOfMemory`] where there is no room to keep it beside the others
+/// still waiting for their start; [`Errno::Interrupted`] once `task` is to end;
+/// else the load's refusal.
+fn prepare_bundle(
+    services: &'static crate::spawn_services::SpawnServices,
+    task: u64,
+    uid: u32,
+    effective: &dyn tairix_abi::CapabilityQuery,
+    path: &[u8],
+) -> Result<(), Errno> {
+    let program = crate::appspawn::bundle_run_path(path).ok_or(Errno::NotFound)?;
+    let bundle = program.bundle;
+    if !crate::appspawn::AppStore::cacheable_bundle(bundle) {
+        return Err(Errno::NotSupported);
+    }
+    body_wait_app_store(services, task)?;
+    let store = services.app_store().ok_or(Errno::NotFound)?;
+    if !store.cached_present(bundle) {
+        let run = At {
+            start: Start::Root,
+            path: program.run,
+        };
+        let image = services
+            .filesystem()
+            .stat(uid, effective, run, crate::fs::FinalLink::Keep)?
+            .size;
+        if !store.keeps_ahead(usize::try_from(image).unwrap_or(usize::MAX)) {
+            return Err(Errno::OutOfMemory);
+        }
+    }
+    let mode = tairix_appload::LoadMode::Ordinary;
+    body_load_bundle(services, uid, effective, bundle, mode, task, true)?;
+    if store.cached_present(bundle) {
+        Ok(())
+    } else {
+        Err(Errno::OutOfMemory)
+    }
 }
 
 /// Build the child's isolated address space from `rxe`, install its
@@ -17890,7 +18019,7 @@ fn build_child_image(
             // no ceiling reads under its full system identity); it is never
             // wider than the account allows.
             let (uid, effective) = seed.credential.read_authority();
-            let app = body_load_bundle(services, uid, &effective, bundle, *mode)?;
+            let app = body_load_bundle(services, uid, &effective, bundle, *mode, task, false)?;
             // The build copies the image bytes before `app` is dropped at the
             // end of this arm, so the borrow of the retained image is sound.
             let program = VerifiedProgram {
@@ -25772,7 +25901,12 @@ mod tests {
         read_bytes: core::sync::atomic::AtomicUsize,
         revoked: core::sync::atomic::AtomicBool,
         noexec: core::sync::atomic::AtomicBool,
+        waits: core::sync::atomic::AtomicUsize,
+        waiting: Option<Box<QuietWait>>,
     }
+
+    /// What a wait for a quiet disk does with the park it is given.
+    type QuietWait = dyn Fn(&dyn Fn(u64) -> bool) + Send + Sync;
 
     impl InstrumentedFs {
         fn new(inner: crate::test_bundle::MemFs) -> Self {
@@ -25781,7 +25915,20 @@ mod tests {
                 read_bytes: core::sync::atomic::AtomicUsize::new(0),
                 revoked: core::sync::atomic::AtomicBool::new(false),
                 noexec: core::sync::atomic::AtomicBool::new(false),
+                waits: core::sync::atomic::AtomicUsize::new(0),
+                waiting: None,
             }
+        }
+
+        /// Have each wait for a quiet disk do `wait`.
+        fn waiting(mut self, wait: impl Fn(&dyn Fn(u64) -> bool) + Send + Sync + 'static) -> Self {
+            self.waiting = Some(Box::new(wait));
+            self
+        }
+
+        /// How often a reader waited for a quiet disk.
+        fn waits(&self) -> usize {
+            self.waits.load(core::sync::atomic::Ordering::Relaxed)
         }
 
         /// Serve every later program read as a `noexec` mount does.
@@ -25856,6 +26003,14 @@ mod tests {
         ) -> Result<usize, Errno> {
             self.readable()?;
             self.counted(self.inner.read_node(node, who, offset, buf))
+        }
+
+        fn await_quiet(&self, _node: &crate::fs::NodeHandle, park: &dyn Fn(u64) -> bool) {
+            self.waits
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if let Some(wait) = &self.waiting {
+                wait(park);
+            }
         }
 
         fn read_program(
@@ -26072,6 +26227,11 @@ mod tests {
     /// normal pressure, as the boot path does once the `/System` mount is
     /// published, so the cache-behaviour tests exercise admission and hits.
     fn install_launch_cache(store: &crate::appspawn::AppStore) {
+        install_launch_cache_over(store, 1 << 24);
+    }
+
+    /// As [`install_launch_cache`], for a machine of `ram` bytes.
+    fn install_launch_cache_over(store: &crate::appspawn::AppStore, ram: usize) {
         struct PlentyFree;
         impl tairix_reclaim::FreeMemorySource for PlentyFree {
             fn free_bytes(&self) -> usize {
@@ -26091,7 +26251,7 @@ mod tests {
         crate::test_boot::publish_hash_key();
         store.install_reclaim(
             &crate::memstats::MemStats::new(),
-            tairix_reclaim::CacheBudget::from_backing(1 << 24),
+            tairix_reclaim::CacheBudget::from_backing(ram),
             pressure,
             audit,
         );
@@ -26134,6 +26294,8 @@ mod tests {
             &grants,
             BUNDLE_ROOT,
             tairix_appload::LoadMode::Ordinary,
+            2,
+            false,
         )
         .expect("first load verifies");
         assert_eq!(first.run_image(), run.as_slice());
@@ -26146,6 +26308,8 @@ mod tests {
             &grants,
             BUNDLE_ROOT,
             tairix_appload::LoadMode::Ordinary,
+            2,
+            false,
         )
         .expect("second load serves cache");
         assert_eq!(second.run_image(), run.as_slice());
@@ -26154,6 +26318,263 @@ mod tests {
             reads_after_first,
             "a cached launch reads no byte of the bundle"
         );
+    }
+
+    /// A store whose one bundle is on `fs`, and the loading services over it.
+    fn services_over(
+        fs: &'static InstrumentedFs,
+        store: &'static crate::appspawn::AppStore,
+        runtime: &'static (dyn SpawnRuntime + 'static),
+        audit: &'static TestSink,
+    ) -> &'static SpawnServices {
+        let frames: &'static FrameAllocator = crate::forever(Box::new(spawn_test_frames()));
+        let aspaces: &'static RwLock<AddressSpaceRegistry> =
+            crate::forever(Box::new(RwLock::new(AddressSpaceRegistry::new())));
+        let caps: &'static RwLock<CapTable> =
+            crate::forever(Box::new(RwLock::new(CapTable::new())));
+        let builder: &'static StubImageBuilder = crate::forever(Box::new(StubImageBuilder));
+        leak_body_services_on(
+            runtime,
+            frames,
+            audit,
+            fs,
+            Some(store),
+            aspaces,
+            caps,
+            builder,
+        )
+    }
+
+    /// A clock every reading moves on, and every wait for a quiet disk by much
+    /// more.
+    #[derive(Default)]
+    struct TickingRuntime(core::sync::atomic::AtomicU64);
+
+    impl SpawnRuntime for TickingRuntime {
+        fn current_cpu(&self) -> CpuId {
+            0
+        }
+        fn ticks_now(&self) -> u64 {
+            0
+        }
+        fn now_ns(&self) -> u64 {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        }
+        fn tlb_shootdown(
+            &self,
+        ) -> Option<&'static (dyn tairix_arch_api::CrossCpuTlbShootdown + Sync)> {
+            None
+        }
+    }
+
+    /// The entry point of the one bundle the fixtures compose.
+    const PREPARED: &[u8] = b"/System/Commands/ps.app/Run";
+
+    /// The least RAM whose launch cache holds the fixtures' program, and so no
+    /// second of its size.
+    fn ram_for_one_program() -> usize {
+        let app = crate::test_bundle::verified_app();
+        (1..1 << 10)
+            .map(|step| step << 10)
+            .find(|&ram| {
+                let store = crate::appspawn::AppStore::pending([0; 32]);
+                install_launch_cache_over(&store, ram);
+                store.cache_verified(BUNDLE_ROOT, &app);
+                store.cached_present(BUNDLE_ROOT)
+            })
+            .expect("one is large enough")
+    }
+
+    /// A program prepared is loaded for its caller while others leave the disk
+    /// alone, and a spawn after it reads nothing; what it waited is no part of
+    /// what the load is said to have taken. Until that spawn, however often it is
+    /// prepared, no other takes its place.
+    #[test]
+    fn a_prepared_program_is_spawned_without_a_read() {
+        const WAIT_NS: u64 = 5_000_000_000;
+        install_trace_filter();
+        let (memfs, anchor, run) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let runtime: &'static TickingRuntime = crate::forever(Box::default());
+        let clock = &runtime.0;
+        let fs: &'static InstrumentedFs =
+            crate::forever(Box::new(InstrumentedFs::new(memfs).waiting(|_| {
+                clock.fetch_add(WAIT_NS, core::sync::atomic::Ordering::Relaxed);
+            })));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        install_launch_cache_over(store, ram_for_one_program());
+        store.note_available();
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, runtime, audit);
+        let grants = full_grants();
+
+        assert_eq!(prepare_bundle(services, 2, 0, &grants, PREPARED), Ok(()));
+        assert!(fs.waits() > 0, "it stood aside before it read");
+        let read = fs.read_bytes();
+        assert_eq!(prepare_bundle(services, 2, 0, &grants, PREPARED), Ok(()));
+        assert_eq!(fs.read_bytes(), read, "once is enough");
+        assert!(!store.keeps_ahead(run.len()), "it keeps its place");
+        let loaded = audit
+            .snapshot()
+            .into_iter()
+            .find(|event| event.id == tairix_appload::events::APP_LOADED)
+            .expect("recorded");
+        let took = loaded.fields.iter().find(|(key, _)| *key == "load");
+        assert!(
+            took.is_some_and(|(_, took)| took.starts_with("0.0000")),
+            "{took:?}"
+        );
+
+        let app = body_load_bundle(
+            services,
+            0,
+            &grants,
+            BUNDLE_ROOT,
+            tairix_appload::LoadMode::Ordinary,
+            2,
+            false,
+        )
+        .expect("spawned");
+        assert_eq!(app.run_image(), run.as_slice());
+        assert_eq!(fs.read_bytes(), read, "from memory");
+        assert!(store.keeps_ahead(run.len()), "as any started one's is");
+    }
+
+    /// A program started while it is being prepared is read once: what prepares
+    /// it lets nobody at the disk before it any more, and gives it to the start.
+    #[test]
+    fn a_program_started_while_it_is_prepared_is_read_once() {
+        install_trace_filter();
+        let boot = crate::test_boot::HostBoot::claim();
+        let (memfs, anchor, run) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(
+            InstrumentedFs::new(memfs).waiting(|park| while park(crate::NO_DEADLINE) {}),
+        ));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        install_launch_cache_over(store, ram_for_one_program());
+        store.note_available();
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+
+        let prepared =
+            boot.spawn(move || prepare_bundle(services, boot.task(), 0, &full_grants(), PREPARED));
+        boot.until_blocked(prepared.id());
+        assert_eq!(fs.read_bytes(), 0, "it leaves the disk alone");
+        let app = body_load_bundle(
+            services,
+            0,
+            &full_grants(),
+            BUNDLE_ROOT,
+            tairix_appload::LoadMode::Ordinary,
+            boot.task(),
+            false,
+        )
+        .expect("started");
+        assert_eq!(app.run_image(), run.as_slice());
+        assert_eq!(prepared.join(), Ok(()));
+        assert_eq!(fs.waits(), 1);
+        let loads = audit
+            .snapshot()
+            .into_iter()
+            .filter(|event| event.id == tairix_appload::events::APP_LOADED);
+        assert_eq!(loads.count(), 1);
+        assert!(store.keeps_ahead(run.len()), "it waits for no start now");
+    }
+
+    /// Of two programs being prepared where there is room for one, the first to
+    /// be ready keeps it, and the other's caller is told so.
+    #[test]
+    fn a_program_being_prepared_leaves_the_room_to_one_that_is_ready_first() {
+        const FIRST: &str = "/System/Commands/ls.app";
+        install_trace_filter();
+        let (memfs, anchor, run) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        let first = crate::test_bundle::verified_app();
+        assert_eq!(first.run_image(), run.as_slice());
+        install_launch_cache_over(store, ram_for_one_program());
+        store.note_available();
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(
+            InstrumentedFs::new(memfs).waiting(move |_| store.cache_ahead(FIRST, &first)),
+        ));
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+        assert!(store.keeps_ahead(run.len()), "there was room as it began");
+        assert_eq!(
+            prepare_bundle(services, 2, 0, &full_grants(), PREPARED),
+            Err(Errno::OutOfMemory)
+        );
+        assert!(store.cached_present(FIRST) && !store.cached_present(BUNDLE_ROOT));
+    }
+
+    /// A bundle's contents are as long as its author made them, so whoever else
+    /// wants the CPU has it while they are checked.
+    #[test]
+    fn a_large_program_is_checked_in_turns() {
+        install_trace_filter();
+        let help = alloc::vec![b'x'; 1 << 16];
+        let (memfs, anchor) = crate::test_bundle::composed_bundle_helped(&help);
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(InstrumentedFs::new(memfs)));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        store.note_available();
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+        crate::test_boot::claim_scheduler();
+        let cpu = crate::test_boot::claim_cpu();
+        crate::test_boot::run_claim_on(cpu);
+        let owe = |_| crate::traps::on_reschedule_ipi(cpu);
+        crate::test_boot::with_park_probe(cpu, owe, |probe| {
+            owe(0);
+            let mode = tairix_appload::LoadMode::Ordinary;
+            body_load_bundle(services, 0, &full_grants(), BUNDLE_ROOT, mode, 2, false)
+                .expect("loads");
+            assert_eq!(probe.parks(), 1, "once for each 64 KiB");
+        });
+    }
+
+    /// Nothing is read of a program that could not be kept, that may change
+    /// before it is run, or that is none; and a caller who may not read one is
+    /// told so, whoever had it prepared.
+    #[test]
+    fn a_program_that_would_not_be_kept_is_not_read() {
+        install_trace_filter();
+        let (memfs, anchor, _run) = crate::test_bundle::composed_bundle(alloc::vec![]);
+        let fs: &'static InstrumentedFs = crate::forever(Box::new(InstrumentedFs::new(memfs)));
+        let store: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        store.note_available();
+        let audit: &'static TestSink = crate::forever(Box::new(TestSink::new()));
+        let services = services_over(fs, store, &TestSpawnRuntime, audit);
+        let grants = full_grants();
+        let prepare = |path: &[u8]| prepare_bundle(services, 2, 0, &grants, path);
+
+        assert_eq!(prepare(PREPARED), Err(Errno::OutOfMemory), "no cache");
+        install_launch_cache(store);
+        for (path, refusal) in [
+            (&b"/Users/ada/Commands/ps.app/Run"[..], Errno::NotSupported),
+            (b"/System/Commands/ps.app", Errno::NotFound),
+            (b"/System/Commands/absent.app/Run", Errno::NotFound),
+            (b"ps", Errno::NotFound),
+        ] {
+            assert_eq!(prepare(path), Err(refusal));
+        }
+        let small: &'static crate::appspawn::AppStore =
+            crate::forever(Box::new(crate::appspawn::AppStore::pending(anchor)));
+        install_launch_cache_over(small, 1 << 10);
+        small.note_available();
+        let crowded = services_over(fs, small, &TestSpawnRuntime, audit);
+        assert_eq!(
+            prepare_bundle(crowded, 2, 0, &grants, PREPARED),
+            Err(Errno::OutOfMemory),
+            "no room"
+        );
+        assert_eq!(fs.read_bytes(), 0);
+        assert!(audit.snapshot().is_empty(), "and nothing is amiss");
+        assert_eq!(prepare(PREPARED), Ok(()));
+        fs.revoke();
+        assert_eq!(prepare(PREPARED), Err(Errno::PermissionDenied));
     }
 
     /// A cache hit never bypasses authorisation: when the secured VFS
@@ -26184,6 +26605,8 @@ mod tests {
             &grants,
             BUNDLE_ROOT,
             tairix_appload::LoadMode::Ordinary,
+            2,
+            false,
         )
         .expect("first load verifies and caches");
         fs.revoke();
@@ -26196,7 +26619,9 @@ mod tests {
                     0,
                     &grants,
                     BUNDLE_ROOT,
-                    tairix_appload::LoadMode::Ordinary
+                    tairix_appload::LoadMode::Ordinary,
+                    2,
+                    false,
                 ),
                 Err(Errno::PermissionDenied)
             ),
@@ -26232,6 +26657,8 @@ mod tests {
             &grants,
             BUNDLE_ROOT,
             tairix_appload::LoadMode::Ordinary,
+            2,
+            false,
         )
         .expect("first load verifies and caches");
         fs.stop_running_programs();
@@ -26241,7 +26668,9 @@ mod tests {
                 0,
                 &grants,
                 BUNDLE_ROOT,
-                tairix_appload::LoadMode::Ordinary
+                tairix_appload::LoadMode::Ordinary,
+                2,
+                false,
             )
             .err(),
             Some(Errno::PermissionDenied)

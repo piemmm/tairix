@@ -6,7 +6,9 @@ use alloc::vec::Vec;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::{CellGeometry, Coverage, CoverageError, Face, FontFamily, ATLAS_EM_PX};
+use crate::{
+    AxisSetting, CellGeometry, Face, FontError, FontFamily, Survey, SurveyError, ATLAS_EM_PX,
+};
 
 /// The native cell height the atlas is authored at (ascent 13 + descent 3).
 const NATIVE_HEIGHT: u32 = 16;
@@ -268,85 +270,186 @@ fn recording_read<'f>(
     }
 }
 
-/// What a face can draw is read from its directory and `cmap` alone, and is
-/// exactly what the parsed face maps: a scalar the coverage says no face
-/// covers must never be one a face would have drawn.
+/// Where the directory of `face` records its table `tag`.
+fn record_of(face: &[u8], tag: [u8; 4]) -> usize {
+    let count = usize::from(u16::from_be_bytes([face[4], face[5]]));
+    (0..count)
+        .map(|i| 12 + 16 * i)
+        .find(|&at| face[at..at + 4] == tag)
+        .expect("a record of the table")
+}
+
+/// The big-endian `u32` at `at`.
+fn word_at(face: &[u8], at: usize) -> usize {
+    let word = u32::from_be_bytes(face[at..at + 4].try_into().expect("four bytes"));
+    usize::try_from(word).expect("an offset or a length")
+}
+
+/// Survey `face`, keeping what it was read for.
+fn survey_of(face: &[u8]) -> Result<Survey, SurveyError<()>> {
+    let spans = core::cell::RefCell::new(Vec::new());
+    let len = u64::try_from(face.len()).expect("len");
+    Survey::read(len, recording_read(face, &spans))
+}
+
+/// A survey says what the parsed face does, from its directory, its `cmap` and
+/// thirty bytes more: a scalar it says no face covers must never be one a face
+/// would have drawn.
 #[test]
-fn coverage_is_what_the_parsed_face_maps_read_from_the_cmap_alone() {
+fn a_survey_says_what_the_parsed_face_does_and_reads_little_of_it() {
     for (name, bytes) in committed_faces() {
         let spans = core::cell::RefCell::new(Vec::new());
         let face_len = u64::try_from(bytes.len()).expect("small face");
-        let coverage = Coverage::read(face_len, recording_read(&bytes, &spans))
+        let survey = Survey::read(face_len, recording_read(&bytes, &spans))
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let face = Face::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(survey.vertical_metrics(), face.vertical_metrics(), "{name}");
         assert_eq!(
-            coverage.count(),
+            survey.count(),
             u64::try_from(face.mapped().len()).expect("count"),
             "{name}"
         );
         for &(code, _) in face.mapped() {
-            assert!(coverage.covers(code), "{name}: U+{code:04X}");
+            assert!(survey.covers(code), "{name}: U+{code:04X}");
         }
-        assert!(!coverage.covers(0x10_FFFF), "{name}");
+        assert!(!survey.covers(0x10_FFFF), "{name}");
 
         let count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-        let cmap_len = (0..count)
-            .map(|i| 12 + 16 * i)
-            .find(|&at| &bytes[at..at + 4] == b"cmap")
-            .map(|at| u32::from_be_bytes(bytes[at + 12..at + 16].try_into().expect("u32")))
-            .expect("a cmap record");
+        let cmap_len = word_at(&bytes, record_of(&bytes, *b"cmap") + 12);
         let read: usize = spans.borrow().iter().map(|&(_, len)| len).sum();
-        assert_eq!(
-            read,
-            12 + 16 * count + usize::try_from(cmap_len).expect("len"),
-            "{name}: only the directory and the cmap are read"
-        );
+        assert_eq!(read, 12 + 16 * count + cmap_len + 20 + 10, "{name}");
     }
 }
 
 #[test]
-fn coverage_refuses_a_malformed_face_and_passes_a_read_failure_on() {
+fn a_survey_refuses_a_malformed_face_and_passes_a_read_failure_on() {
     let spans = core::cell::RefCell::new(Vec::new());
     for garbage in [&[][..], &[0u8; 32][..]] {
-        let len = u64::try_from(garbage.len()).expect("len");
-        assert!(matches!(
-            Coverage::read(len, recording_read(garbage, &spans)),
-            Err(CoverageError::Malformed(_))
-        ));
+        assert!(matches!(survey_of(garbage), Err(SurveyError::Malformed(_))));
     }
 
     // A directory naming a `cmap` far larger than the face: refused before
     // anything is allocated or read for it.
     let mut face = primary_bytes();
-    let count = usize::from(u16::from_be_bytes([face[4], face[5]]));
-    let cmap = (0..count)
-        .map(|i| 12 + 16 * i)
-        .find(|&at| &face[at..at + 4] == b"cmap")
-        .expect("a cmap record");
+    let cmap = record_of(&face, *b"cmap");
     face[cmap + 12..cmap + 16].copy_from_slice(&u32::MAX.to_be_bytes());
-    spans.borrow_mut().clear();
     let len = u64::try_from(face.len()).expect("len");
     assert!(matches!(
-        Coverage::read(len, recording_read(&face, &spans)),
-        Err(CoverageError::Malformed(_))
+        Survey::read(len, recording_read(&face, &spans)),
+        Err(SurveyError::Malformed(_))
     ));
-    assert_eq!(spans.borrow().len(), 2, "the header and the records only");
+    let lens: Vec<usize> = spans.borrow().iter().map(|&(_, len)| len).collect();
+    assert_eq!(lens[2..], [20, 10], "nothing is read for it");
 
     let failing = |_: u64, _: &mut [u8]| Err::<usize, &str>("disk gone");
     assert_eq!(
-        Coverage::read(len, failing),
-        Err(CoverageError::Read("disk gone"))
+        Survey::read(len, failing),
+        Err(SurveyError::Read("disk gone"))
     );
 }
 
-/// A face of one table, a `cmap` whose format-4 segments are `segments`, each
-/// mapping its codes one glyph on.
-fn face_with_segments(segments: &[(u16, u16)]) -> Vec<u8> {
-    let count = u16::try_from(segments.len()).expect("few segments");
-    let mut subtable = Vec::new();
-    for word in [4, 0, 0, count * 2, 0, 0, 0] {
-        subtable.extend_from_slice(&u16::to_be_bytes(word));
+/// A face without a table the parser needs, or whose line has no height, is
+/// told from its first few bytes, never offered and then found undrawable.
+#[test]
+fn a_survey_refuses_the_faces_the_parser_would_for_what_it_reads() {
+    let whole = face_of(&plain_tables());
+    survey_of(&whole).expect("a plain face");
+    Face::parse(&whole).expect("a plain face");
+
+    for tag in [
+        b"head", b"maxp", b"cmap", b"hhea", b"hmtx", b"loca", b"glyf",
+    ] {
+        let mut face = whole.clone();
+        let record = record_of(&face, *tag);
+        face[record..record + 4].copy_from_slice(b"none");
+        let refused = Face::parse(&face).err().expect("the parser refuses it");
+        assert_eq!(survey_of(&face), Err(SurveyError::Malformed(refused)));
     }
+    for (tag, at) in [(b"head", 18), (b"hhea", 4)] {
+        let mut face = whole.clone();
+        let field = word_at(&face, record_of(&face, *tag) + 8) + at;
+        face[field..field + 2].copy_from_slice(&[0, 0]);
+        let refused = Face::parse(&face).err().expect("the parser refuses it");
+        assert_eq!(survey_of(&face), Err(SurveyError::Malformed(refused)));
+    }
+}
+
+#[test]
+fn each_measure_of_a_line_is_read_from_its_own_field() {
+    let mut bytes = face_of(&plain_tables());
+    for (tag, at, value) in [
+        (b"head", 18, 1000_i16),
+        (b"hhea", 4, 900),
+        (b"hhea", 6, -250),
+        (b"hhea", 8, 30),
+    ] {
+        let field = word_at(&bytes, record_of(&bytes, *tag) + 8) + at;
+        bytes[field..field + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    let line = survey_of(&bytes).expect("a plain face").vertical_metrics();
+    assert_eq!(
+        (
+            line.units_per_em(),
+            line.ascent(),
+            line.descent(),
+            line.line_gap()
+        ),
+        (1000, 900, 250, 30)
+    );
+    let face = Face::parse(&bytes).expect("a plain face");
+    assert_eq!(
+        (
+            face.units_per_em(),
+            face.ascent(),
+            face.descent(),
+            face.line_gap()
+        ),
+        (1000, 900, 250, 30)
+    );
+}
+
+/// `words`, big-endian.
+fn be16(words: &[u16]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
+/// `words`, big-endian.
+fn be32(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
+/// `len` zero bytes but for each `(at, word)` of `fields`.
+fn record(len: usize, fields: &[(usize, u16)]) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    for &(at, word) in fields {
+        bytes[at..at + 2].copy_from_slice(&word.to_be_bytes());
+    }
+    bytes
+}
+
+/// A face of `tables`, one after another behind their directory.
+fn face_of(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let count = u16::try_from(tables.len()).expect("few tables");
+    let mut face = be32(&[0x0001_0000]);
+    face.extend(be16(&[count, 0, 0, 0]));
+    let mut at = 12 + 16 * tables.len();
+    for (tag, bytes) in tables {
+        face.extend_from_slice(*tag);
+        let word = |value: usize| u32::try_from(value).expect("a small face");
+        face.extend(be32(&[0, word(at), word(bytes.len())]));
+        at += bytes.len();
+    }
+    for (_, bytes) in tables {
+        face.extend_from_slice(bytes);
+    }
+    face
+}
+
+/// A `cmap` whose format-4 segments are `segments`, each mapping a code to the
+/// glyph `delta` past it.
+fn cmap_of(segments: &[(u16, u16)], delta: u16) -> Vec<u8> {
+    let count = u16::try_from(segments.len()).expect("few segments");
+    let mut subtable = be16(&[4, 0, 0, count * 2, 0, 0, 0]);
     let column = |subtable: &mut Vec<u8>, word: &dyn Fn(u16, u16) -> u16| {
         for &(start, end) in segments {
             subtable.extend_from_slice(&word(start, end).to_be_bytes());
@@ -355,54 +458,171 @@ fn face_with_segments(segments: &[(u16, u16)]) -> Vec<u8> {
     column(&mut subtable, &|_, end| end);
     subtable.extend_from_slice(&[0, 0]);
     column(&mut subtable, &|start, _| start);
-    column(&mut subtable, &|_, _| 1);
+    column(&mut subtable, &|_, _| delta);
     column(&mut subtable, &|_, _| 0);
     let length = u16::try_from(subtable.len()).expect("a short subtable");
     subtable[2..4].copy_from_slice(&length.to_be_bytes());
 
-    let mut cmap = Vec::new();
-    for word in [0u16, 1, 3, 1] {
-        cmap.extend_from_slice(&word.to_be_bytes());
-    }
-    cmap.extend_from_slice(&12u32.to_be_bytes());
+    let mut cmap = be16(&[0, 1, 3, 1]);
+    cmap.extend(be32(&[12]));
     cmap.extend_from_slice(&subtable);
-
-    let mut face = Vec::new();
-    face.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-    face.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
-    face.extend_from_slice(b"cmap");
-    face.extend_from_slice(&0u32.to_be_bytes());
-    face.extend_from_slice(&28u32.to_be_bytes());
-    face.extend_from_slice(&u32::try_from(cmap.len()).expect("len").to_be_bytes());
-    face.extend_from_slice(&cmap);
-    face
+    cmap
 }
 
-fn coverage_of(face: &[u8]) -> Result<Coverage, CoverageError<()>> {
-    let spans = core::cell::RefCell::new(Vec::new());
-    Coverage::read(
-        u64::try_from(face.len()).expect("len"),
-        recording_read(face, &spans),
-    )
+/// The tables of a face that draws 'A', a box 300 by 700 in an em of 1000, on
+/// an advance of 500, as glyph 1.
+fn plain_tables() -> Vec<(&'static [u8; 4], Vec<u8>)> {
+    let mut boxed = be16(&[1, 0, 0, 0, 0, 3, 0]);
+    boxed.extend_from_slice(&[1; 4]);
+    boxed.extend(be16(&[100, 300, 0, 300u16.wrapping_neg()]));
+    boxed.extend(be16(&[0, 0, 700, 0]));
+    let len = u32::try_from(boxed.len()).expect("a small glyph");
+    vec![
+        (b"head", record(54, &[(18, 1000), (50, 1)])),
+        (
+            b"hhea",
+            record(
+                36,
+                &[(4, 800), (6, 200u16.wrapping_neg()), (8, 90), (34, 1)],
+            ),
+        ),
+        (b"maxp", record(6, &[(4, 2)])),
+        (
+            b"cmap",
+            cmap_of(&[(0x41, 0x41), (0xFFFF, 0xFFFF)], 1u16.wrapping_sub(0x41)),
+        ),
+        (b"hmtx", be16(&[500, 0, 0])),
+        (b"loca", be32(&[0, 0, len])),
+        (b"glyf", boxed),
+    ]
+}
+
+/// [`plain_tables`] varied along `wght`, whose heaviest adds 100 to the
+/// advance and moves no point.
+fn varied_tables() -> Vec<(&'static [u8; 4], Vec<u8>)> {
+    let fixed = |value: u32| value << 16;
+    let mut fvar = be32(&[0x0001_0000]);
+    fvar.extend(be16(&[16, 2, 1, 20, 0, 0]));
+    fvar.extend_from_slice(b"wght");
+    fvar.extend(be32(&[fixed(100), fixed(400), fixed(900), 0]));
+
+    let tuple = [be16(&[1, 10, 3, 0xA000, 0x4000]), vec![0, 0x87, 0x87]].concat();
+    let mut gvar = be32(&[0x0001_0000]);
+    gvar.extend(be16(&[1, 0]));
+    gvar.extend(be32(&[32]));
+    gvar.extend(be16(&[2, 1]));
+    let len = u32::try_from(tuple.len()).expect("a small tuple");
+    gvar.extend(be32(&[32, 0, 0, len]));
+    gvar.extend_from_slice(&tuple);
+
+    let mut hvar = be32(&[0x0001_0000, 20, 54, 0, 0]);
+    hvar.extend(be16(&[1]));
+    hvar.extend(be32(&[12]));
+    hvar.extend(be16(&[1]));
+    hvar.extend(be32(&[22]));
+    hvar.extend(be16(&[1, 1, 0, 0x4000, 0x4000]));
+    hvar.extend(be16(&[2, 1, 1, 0, 0, 100]));
+    hvar.extend_from_slice(&[1, 0]);
+    hvar.extend(be32(&[2]));
+    hvar.extend_from_slice(&[0, 1]);
+
+    let mut tables = plain_tables();
+    tables.extend([(b"fvar", fvar), (b"gvar", gvar), (b"HVAR", hvar)]);
+    tables
+}
+
+/// 'A' of `face` at its heaviest, measured and outlined: its advance and how
+/// many contours it has.
+fn drawn(face: &[u8]) -> Result<(i32, usize), FontError> {
+    let heaviest = [AxisSetting {
+        tag: *b"wght",
+        value: 900.0,
+    }];
+    let face = Face::parse_instance(face, &heaviest)?;
+    let glyph = face.glyph_for(0x41).expect("it maps 'A'");
+    Ok((face.advance(glyph)?, face.glyph_outline(glyph)?.len()))
+}
+
+/// An offset that leads past the end of the face is refused as what it is,
+/// before anything is added to it: on a machine whose addresses are 32 bits
+/// wide that sum would overflow.
+#[test]
+fn an_offset_leading_past_the_end_is_refused_wherever_it_is_read() {
+    let whole = face_of(&varied_tables());
+    assert_eq!(drawn(&whole).expect("a varied face"), (600, 1));
+
+    let table = |tag: &[u8; 4]| word_at(&whole, record_of(&whole, *tag) + 8);
+    let recorded = [
+        b"head", b"maxp", b"cmap", b"hhea", b"hmtx", b"loca", b"glyf", b"fvar", b"gvar", b"HVAR",
+    ]
+    .map(|tag| record_of(&whole, *tag) + 8);
+    let within = [
+        (b"cmap", 8),
+        (b"loca", 4),
+        (b"loca", 8),
+        (b"gvar", 8),
+        (b"gvar", 16),
+        (b"gvar", 24),
+        (b"gvar", 28),
+        (b"HVAR", 4),
+        (b"HVAR", 8),
+        (b"HVAR", 22),
+        (b"HVAR", 28),
+    ]
+    .map(|(tag, at)| table(tag) + at);
+    for at in recorded.into_iter().chain(within) {
+        for past in [0x7FFF_FFF0, u32::MAX - 1, u32::MAX] {
+            let mut face = whole.clone();
+            face[at..at + 4].copy_from_slice(&past.to_be_bytes());
+            assert!(drawn(&face).is_err(), "{past:#x} at {at}");
+        }
+    }
+}
+
+/// So is an item of a table placed past it by how wide and how many the items
+/// say they are.
+#[test]
+fn a_delta_row_placed_past_the_end_is_refused() {
+    let mut face = face_of(&varied_tables());
+    let hvar = word_at(&face, record_of(&face, *b"HVAR") + 8);
+    let mut put = |at: usize, bytes: &[u8]| {
+        face[hvar + at..hvar + at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(42, &be16(&[0xFFFF, 0xFFFF, 0xFFFF]));
+    put(55, &[0x1F]);
+    put(56, &be32(&[1]));
+    put(60, &be16(&[0xFFFE]));
+    assert!(drawn(&face).is_err());
+}
+
+/// [`plain_tables`] with a `cmap` of `segments`.
+fn face_with_segments(segments: &[(u16, u16)]) -> Vec<u8> {
+    let mut tables = plain_tables();
+    for (tag, bytes) in &mut tables {
+        if *tag == b"cmap" {
+            *bytes = cmap_of(segments, 1);
+        }
+    }
+    face_of(&tables)
 }
 
 /// The lookup takes the first segment ending at or after a code, so a code
 /// an earlier segment reaches is never a later one's.
 #[test]
 fn overlapping_cmap_segments_decode_as_the_lookup_reads_them() {
-    let coverage =
-        coverage_of(&face_with_segments(&[(10, 20), (15, 30), (0xFFFF, 0xFFFF)])).expect("read");
-    assert!((10..=30).all(|code| coverage.covers(code)));
-    assert!(!coverage.covers(9) && !coverage.covers(31));
-    assert_eq!(coverage.count(), 21);
+    let survey =
+        survey_of(&face_with_segments(&[(10, 20), (15, 30), (0xFFFF, 0xFFFF)])).expect("read");
+    assert!((10..=30).all(|code| survey.covers(code)));
+    assert!(!survey.covers(9) && !survey.covers(31));
+    assert_eq!(survey.count(), 21);
 
-    let coverage =
-        coverage_of(&face_with_segments(&[(10, 20), (5, 30), (0xFFFF, 0xFFFF)])).expect("read");
+    let survey =
+        survey_of(&face_with_segments(&[(10, 20), (5, 30), (0xFFFF, 0xFFFF)])).expect("read");
     assert!(
-        !coverage.covers(7),
+        !survey.covers(7),
         "the first segment ending past it starts after it"
     );
-    assert!((10..=30).all(|code| coverage.covers(code)));
+    assert!((10..=30).all(|code| survey.covers(code)));
 }
 
 /// Segments that do not ascend would each be decoded whole: twenty spanning
@@ -411,7 +631,7 @@ fn overlapping_cmap_segments_decode_as_the_lookup_reads_them() {
 fn a_cmap_whose_segments_do_not_ascend_is_refused_without_decoding_them() {
     let segments = [(0, 0xFFFE); 20];
     assert!(matches!(
-        coverage_of(&face_with_segments(&segments)),
-        Err(CoverageError::Malformed(_))
+        survey_of(&face_with_segments(&segments)),
+        Err(SurveyError::Malformed(_))
     ));
 }

@@ -171,6 +171,18 @@ up.
    seat and woken, and the authority supervises it until it ends or steps aside;
    then it opens a fresh round.
 
+What a graphical login starts — the login screen, the desktop, and the monitor and
+file manager a desktop comes up with (`GRAPHICAL_LOGIN_PROGRAMS`) — is in memory by
+then. As `login` starts it asks for each in turn on a thread of its own
+(`tairix_rt::spawn_prepare`), and the kernel reads and verifies them while the machine
+waits for its root to be mounted, and then for somebody to log in, using the disk only
+while nothing else does. One that is not installed, or that there is no room to keep,
+is read as it is started; one started before it is ready waits for what is already
+being read. With the login screen in memory it has the font service up as well
+(`tairix_rt::services`), which the login screen's first word waits for, and lets it go
+at once: the service lingers long enough for the login screen to come, and ends on a
+machine that logs in as text.
+
 The pipe closed with no byte lets the desktop go, and it leaves having shown
 nothing: the login screen named another account since, or the authority died. So
 one desktop at most waits, and only the account named last is ever shown. A
@@ -698,12 +710,9 @@ program PID 1 `init`'s `session` directive launches and supervises
   then fail closed at the missing endpoint.
 
 Each finished session or exhausted attempt budget loops back to a fresh
-prompt; a dead console exits fail-closed and `init` relaunches login. The
-whole path from launch through prompt and credential collection is
-allocation-free (see above) — only parsing a *delivered* user database
-allocates, which arrives with the staged `mem_map` producer
-(`plans/SPAWN.md` SP5b); login's audit records are emitted as terse lines
-on fd 2 until a userland audit transport exists.
+prompt; a dead console exits fail-closed and `init` relaunches login. Login's
+audit records are emitted as terse lines on fd 2 until a userland audit
+transport exists.
 
 ## Audit events
 
@@ -811,9 +820,12 @@ truth, so the default is also proven on a real boot. The QEMU vertical
 with a display and the signed driver bundles on a disk carrying the
 **standard** application store — no planted `os.loginType`, the state a
 fresh installation boots in — types the unlock passphrase and nothing
-else, and passes only on two kernel-attested witnesses: an `APP_LOADED`
-naming the greeter's bundle, then a reply the display service serves after
-it. No account is typed and no `desktop` command is issued, so the login
-screen can only be login's own choice. It is the sibling of the autoload
+else, and passes only on three witnesses: the kernel's records that it loaded
+the greeter's bundle and that the greeter took the screen, then the display
+service's of the first frame its display took. No account is typed and no
+`desktop` command is issued, so the login screen can only be login's own choice.
+A second load of the bundle fails it: the first is the one `login` asks for ahead
+of the start, and one more would mean that head start had been thrown away. It is
+the sibling of the autoload
 verticals, which plant `os.loginType text` because their scripts drive a
 shell.

@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 510 open, 1812 closed, 2322 total.
+**closed**, and a partial fix stays **open**. 510 open, 1820 closed, 2330 total.
 
 ### Open (510)
 
@@ -539,7 +539,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2280 | a key at the RISC OS desktop passes no `KeyV` and raises no event 11, so a module or program that watches the keyboard by either, as a hot-key utility does, hears nothing while the desktop has it; `INKEY`, `OS_ReadC` and `Key_Pressed` do read it | the desktop's keys are applied between turns, where no guest code may be called, and the key handler behind `KeyV` would type each a second time beside the character the desktop gives |
 | D2338 | on a display whose driver copies frames into the surface the kernel's text console draws on (`drivers/display/framebuffer`: `ramfb`, `simple-framebuffer`, a UEFI display), a frame still being copied as its presenter is evicted or dies leaves rows of that session's picture over the text screen the kernel has just drawn | **low, confidentiality**; found reviewing D14, by reading. The kernel redraws at the lease's end and the service checks the lease only before a copy. The driver has to say once it has let go of an ended lease (`Display::released`, reached after any copy in hand) and the console draw itself again then: a call of its own, for the process serving the display |
 
-### Closed (1812)
+### Closed (1820)
 
 | ID | Subject |
 |---|---|
@@ -2355,6 +2355,14 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2335 | a line any program wrote between a login screen and the desktop after it, or a desktop and the login screen after that, put the whole text console up in the gap: a screen cleared for the next presenter was anybody's writing to take back — closed: while the seat is given to one process on its way to take it the cleared screen waits, and once that has ended for whoever gave it to say who is next, what is written kept with the text; the seat given on to nobody or to a text login, or nobody left to say, shows it at once (`plans/DISPLAY.md` D14); `a_cleared_screen_waits_for_the_program_it_is_given_to_and_for_its_giver_after`, `a_program_that_ends_untaken_leaves_the_screen_dark_for_its_giver`, `a_line_written_as_the_screen_is_cleared_waits_too`, `what_is_written_while_a_presenter_is_on_its_way_waits_for_it_not_to_come` |
 | D2336 | text that came back after a clean graphical hand-over — a desktop started from a shell and logged out of, a machine set to log in as text, a desktop that could not start — stayed invisible for good on a display whose driver shows the console (the Pi 4's display engine, a virtio GPU), was mute, and counted as nobody at the machine: the driver is told once per lease where the screen went, and nothing said that text had taken it back — closed: the console says so as it does, the lease moves to its text phase and its notice with it, and the display service has a display told to show nothing show the console again; `a_cleared_screen_taken_back_by_a_program_is_said_so_once`, `text_taking_the_screen_back_ends_the_hand_over`, `a_screen_cleared_for_a_presenter_that_never_comes_goes_back_to_text`, and the `text-return-qemu-aarch64` vertical |
 | D2337 | a CPU still running as another reported a fatal fault, halfway through giving the screen from one program to the next, could clear the report off the screen, where the report never took a cleared one back — closed: what a fatal report takes is nobody's to give; `a_fatal_reports_screen_is_nobodys_to_clear` |
+| D2339 | listing the installed font families read every family's first face off the disk whole, megabytes the login screen and every desktop waited for as they started, to learn how tall its line is — closed: what a face says of itself, its directory, its `cmap` and thirty bytes more, says that too; `listing_the_families_reads_no_face_whole`, `a_survey_says_what_the_parsed_face_does_and_reads_little_of_it` |
+| D2340 | a font face's 32-bit offsets were added unchecked to where its tables lie, which overflows where an address is no wider than an offset (the `wasm32` build): a crafted face panicked a build that checks its sums, and was read elsewhere than it said in one that does not — closed: an offset leads nowhere past the face's end; `an_offset_leading_past_the_end_is_refused_wherever_it_is_read`, which overflows as a 32-bit program without it |
+| D2341 | a time request that could not leave the machine, as none sent before the network has an address can, waited out the backoff owed a server that fails to answer, so a machine whose lease came a moment late set its clock ten seconds and more after its network was up — closed: a request that never left asked no server, and is made again about a second after the network moves; `a_request_that_never_left_is_made_again_once_told_and_counts_against_no_server`, `a_request_that_left_is_not_hastened_by_one_that_did_not`, `a_request_that_could_not_leave_is_made_again_when_the_network_moves` |
+| D2342 | a program's entry point was read in one piece, its volume kept from everybody else for the whole of it: 0.4 s for the desktop on a Raspberry Pi's card — closed: it is read 256 KiB at a time; `a_large_file_is_read_a_step_at_a_time` |
+| D2343 | each of those who started a program at the same moment read, hashed and held the whole of its bundle, so fifty people logging in after a restart read the desktop off the disk fifty times over — closed: the first loads it and the rest are served what it loaded, each authorised for itself (`kernel/core/src/launch_load.rs`); `a_program_is_loaded_once_for_all_who_want_it_meanwhile`, `those_who_waited_for_a_load_that_failed_load_it_for_themselves`, `a_waiter_that_is_to_end_waits_no_longer` |
+| D2344 | PID 1 kept its login sessions in a table of eight, so a ninth text console never had a login, for want of a program heap that had long been there — closed: the table is as long as the kernel's list of consoles; `every_console_has_a_session_however_many_there_are` |
+| D2345 | starting a program held its CPU for the whole of checking its contents, 70 ms for the desktop on a Raspberry Pi 4 and four times that for the largest there may be, and then for laying it out, so what else wanted that CPU, a window being animated say, stood still — closed: it is given up between the pieces to a task it is owed to; `a_large_bundle_is_checked_in_turns`, `a_large_program_is_checked_in_turns`, `a_program_is_laid_out_in_turns` |
+| D2346 | the RISC OS VDU drivers' fuzz harness never stopped its guest, so one that had the drivers write a list of variables over the vectors its interrupts are taken through, which a real machine would not survive either, ran for ever at the next interrupt and the soak with it — closed: a hostile call is given a few of the host's words, as its siblings' are, and a guest that spends them ends its run; `a_guest_that_breaks_its_own_interrupts_can_be_stopped` |
 
 ## Scope
 
@@ -3071,10 +3079,8 @@ The open items, in priority order:
     guard-arena growth/fail-closed by the `stack_arena` host tests
     (`kernel/tairix-kernel/src/stack_arena_tests.rs`). SVC-A has since moved
     PID 1 onto the heap-backed `Init` engine (`plans/NEW-SERVICEMANAGER.md`),
-    so the services are no longer bounded by a no-heap `const`; only the
-    per-console session table (`supervisor::MAX_SUPERVISED_CONSOLES`) remains a
-    fixed stack bound, and the growable discovery-registered service tier lands
-    with its own N-service guard on the `lib/rt` heap (`plans/SPAWN.md` SP5b).
+    so neither the services nor the per-console session table is bounded by a
+    no-heap `const`.
 
 - **D19 / D20 — `autoload-input-qemu-aarch64` terminal + post-terminal
   sequencing drift — CLOSED (green).** The vertical was RED because its

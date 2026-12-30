@@ -27,12 +27,11 @@ use tairix_abi::switchboard_ipc::{
     MachineReport, NetworkReport, OwnerBundleDir, SeatReport, SwitchboardCommand,
     SwitchboardRequest, SEAT_REPORT_OWNERS_MAX, SWITCHBOARD_PUBLISH_REPLY_LEN,
 };
-use tairix_abi::{Errno, ProcId};
+use tairix_abi::{Errno, ProcId, SWITCHBOARD_RUN_PATH};
 use tairix_log::EventId;
 use tairix_wm::{Compositor, WindowId};
 
 use crate::apps::AppGroup;
-use crate::config::SWITCHBOARD_RUN_PATH;
 use crate::confirm::Answer;
 use crate::launch::LaunchTable;
 use crate::shell::DesktopShell;

@@ -293,19 +293,23 @@ impl SyscallChain {
 }
 
 /// The login screen's witnesses that its frame reached a display: the system
-/// service store's greeter bundle was verified and loaded, and then the
-/// process the kernel names as serving the display endpoint reported the first
-/// client frame its display took — a report the service makes only once a
-/// present was accepted, and the kernel attributes to its emitter. The greeter
-/// is the only graphical client alive at that point, so the frame is its own;
-/// ordering it after the load is what attributes it.
+/// service store's greeter bundle was verified and loaded, the greeter took the
+/// screen, and then the process the kernel names as serving the display endpoint
+/// reported the first client frame its display took — a report the service makes
+/// only once a present was accepted, and the kernel attributes to its emitter.
+/// Only whoever has the screen can present, so the frame is the greeter's.
 pub struct GreeterFrame {
     loaded: AtomicBool,
+    loaded_again: AtomicBool,
+    has_screen: AtomicBool,
     /// The process serving the display endpoint, [`NO_SERVER`] until the
     /// kernel names one.
     display: AtomicU64,
     presented: AtomicBool,
 }
+
+/// The word the greeter runs as.
+const GREETER: &str = "greeter";
 
 /// No process is known to serve the display endpoint.
 const NO_SERVER: u64 = u64::MAX;
@@ -332,27 +336,44 @@ pub struct GreeterRecords {
 }
 
 impl GreeterFrame {
-    /// Neither witness in.
+    /// No witness in.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             loaded: AtomicBool::new(false),
+            loaded_again: AtomicBool::new(false),
+            has_screen: AtomicBool::new(false),
             display: AtomicU64::new(NO_SERVER),
             presented: AtomicBool::new(false),
         }
     }
 
-    /// Read `event`, off `stream`, answering whether both witnesses are in.
-    /// The load and the endpoint count only off the audit stream, which no
-    /// process can write; the frame is the display service's own record.
+    /// Whether the greeter was loaded more than once: `login` has it read ahead
+    /// of its start, so a second load is the first one's work thrown away.
+    pub fn loaded_again(&self) -> bool {
+        self.loaded_again.load(Ordering::Acquire)
+    }
+
+    /// Read `event`, off `stream`, answering whether every witness is in. All but
+    /// the frame, which is the display service's own record, count only off the
+    /// audit stream, which no process can write.
     pub fn observe(&self, event: &Event<'_>, stream: Stream, records: GreeterRecords) -> bool {
         let audited = stream == Stream::Audit;
         if audited && event.id == records.app_loaded {
             let greeter = tairix_abi::GREETER_RUN_PATH
                 .rsplit_once('/')
                 .map(|(bundle, _)| bundle);
-            if greeter.is_some() && field_str(event, "bundle") == greeter {
-                self.loaded.store(true, Ordering::Release);
+            if greeter.is_some()
+                && field_str(event, "bundle") == greeter
+                && self.loaded.swap(true, Ordering::AcqRel)
+            {
+                self.loaded_again.store(true, Ordering::Release);
+            }
+        } else if audited && event.id == SYSCALL_INVOKED {
+            if field_str(event, "comm") == Some(GREETER)
+                && field_str(event, "sc") == Some("display_acquire")
+            {
+                self.has_screen.store(true, Ordering::Release);
             }
         } else if audited && event.id == records.endpoint_created {
             let mut hex = [0u8; 16];
@@ -366,7 +387,7 @@ impl GreeterFrame {
             }
         } else if !audited
             && event.id == records.first_present
-            && self.loaded.load(Ordering::Acquire)
+            && self.has_screen.load(Ordering::Acquire)
         {
             let server = self.display.load(Ordering::Acquire);
             // The kernel stamps a process's record with its emitter first.
@@ -636,89 +657,112 @@ mod tests {
         assert!(!bundle(""));
     }
 
-    #[test]
-    fn a_greeter_frame_is_the_display_server_s_first_frame_after_the_greeter_loaded() {
+    /// A login screen's witness, shown the records of one arriving.
+    struct Arrival(GreeterFrame);
+
+    impl Arrival {
         const RECORDS: GreeterRecords = GreeterRecords {
             app_loaded: EventId(11_001),
             endpoint_created: EventId(3_040),
             first_present: EventId(15_001),
         };
-        let event = |id, fields: &'static [Field<'static>]| Event {
-            level: Level::Info,
-            id,
-            message: "",
-            fields,
-        };
-        let leak = |fields: std::vec::Vec<Field<'static>>| -> &'static [Field<'static>] {
-            std::boxed::Box::leak(fields.into_boxed_slice())
-        };
-        let text = |value: std::string::String| -> &'static str {
-            std::boxed::Box::leak(value.into_boxed_str())
-        };
-        let greeter = text(format!("{SYSTEM_SERVICE_STORE}/greeter.app"));
-        let display = text(format!(
-            "{:016x}",
-            tairix_abi::display_ipc::DISPLAY_ENDPOINT
-        ));
-        let loaded = leak(std::vec![Field {
-            key: "bundle",
-            value: FieldValue::Str(greeter),
-        }]);
-        let bound = |endpoint: &'static str, process: u64| {
-            leak(std::vec![
+
+        const fn new() -> Self {
+            Self(GreeterFrame::new())
+        }
+
+        fn see(&self, stream: Stream, id: EventId, fields: &[Field<'_>]) -> bool {
+            let event = Event {
+                level: Level::Info,
+                id,
+                message: "",
+                fields,
+            };
+            self.0.observe(&event, stream, Self::RECORDS)
+        }
+
+        fn loaded(&self, stream: Stream) -> bool {
+            let greeter = format!("{SYSTEM_SERVICE_STORE}/greeter.app");
+            let bundle = Field {
+                key: "bundle",
+                value: FieldValue::Str(&greeter),
+            };
+            self.see(stream, Self::RECORDS.app_loaded, &[bundle])
+        }
+
+        fn bound(&self, stream: Stream, endpoint: u64, process: u64) -> bool {
+            let endpoint = format!("{endpoint:016x}");
+            let fields = [
                 Field {
                     key: "endpoint",
-                    value: FieldValue::Str(endpoint),
+                    value: FieldValue::Str(&endpoint),
                 },
                 Field {
                     key: "process",
                     value: FieldValue::UnsignedInt(process),
                 },
-            ])
-        };
-        let shown_by = |task: u64| {
-            leak(std::vec![Field {
+            ];
+            self.see(stream, Self::RECORDS.endpoint_created, &fields)
+        }
+
+        fn taken(&self, stream: Stream, comm: &str) -> bool {
+            let fields = [("sc", "display_acquire"), ("comm", comm)].map(|(key, value)| Field {
+                key,
+                value: FieldValue::Str(value),
+            });
+            self.see(stream, SYSCALL_INVOKED, &fields)
+        }
+
+        fn presented(&self, task: u64) -> bool {
+            let emitter = Field {
                 key: "task",
                 value: FieldValue::UnsignedInt(task),
-            }])
-        };
-        let witness = GreeterFrame::new();
-        let stream_of = |id| {
-            if id == RECORDS.first_present {
-                Stream::Log
-            } else {
-                Stream::Audit
-            }
-        };
-        let observe = |id, fields| witness.observe(&event(id, fields), stream_of(id), RECORDS);
+            };
+            self.see(Stream::Log, Self::RECORDS.first_present, &[emitter])
+        }
+    }
+
+    #[test]
+    fn a_greeter_frame_is_the_display_server_s_first_once_the_greeter_has_the_screen() {
+        const DISPLAY: u64 = tairix_abi::display_ipc::DISPLAY_ENDPOINT;
+        let arrival = Arrival::new();
         assert!(
-            !witness.observe(&event(RECORDS.app_loaded, loaded), Stream::Log, RECORDS)
-                && !witness.observe(
-                    &event(RECORDS.endpoint_created, bound(display, 39)),
-                    Stream::Log,
-                    RECORDS
-                )
-                && !witness.observe(
-                    &event(RECORDS.first_present, shown_by(39)),
-                    Stream::Log,
-                    RECORDS
-                ),
-            "a process's own load and endpoint records prove nothing"
+            !arrival.loaded(Stream::Log)
+                && !arrival.bound(Stream::Log, DISPLAY, 39)
+                && !arrival.taken(Stream::Log, "greeter")
+                && !arrival.presented(39),
+            "what a process writes of the first three proves nothing"
         );
-        assert!(!observe(RECORDS.endpoint_created, bound(display, 40)));
+        assert!(!arrival.bound(Stream::Audit, DISPLAY, 40));
         assert!(
-            !observe(RECORDS.first_present, shown_by(40)),
+            !arrival.presented(40),
             "a frame before the greeter is nobody's"
         );
-        assert!(!observe(RECORDS.app_loaded, loaded));
+        assert!(!arrival.loaded(Stream::Audit));
+        assert!(!arrival.taken(Stream::Audit, "desktop"));
         assert!(
-            !observe(RECORDS.first_present, shown_by(41)),
+            !arrival.presented(40),
+            "one read ahead of its start has shown nothing"
+        );
+        assert!(!arrival.taken(Stream::Audit, "greeter"));
+        assert!(
+            !arrival.presented(41),
             "a report from a process not serving the display proves nothing"
         );
-        let other = text(format!("{:016x}", 7));
-        assert!(!observe(RECORDS.endpoint_created, bound(other, 41)));
-        assert!(!observe(RECORDS.first_present, shown_by(41)));
-        assert!(observe(RECORDS.first_present, shown_by(40)));
+        assert!(!arrival.bound(Stream::Audit, 7, 41));
+        assert!(!arrival.presented(41));
+        assert!(arrival.presented(40));
+    }
+
+    #[test]
+    fn a_greeter_loaded_a_second_time_is_told_by_the_kernels_word_alone() {
+        let arrival = Arrival::new();
+        let _ = arrival.loaded(Stream::Audit);
+        assert!(!arrival.0.loaded_again());
+        let _ = arrival.loaded(Stream::Log);
+        assert!(!arrival.0.loaded_again());
+        let _ = arrival.loaded(Stream::Audit);
+        assert!(arrival.0.loaded_again());
     }
 
     /// The steps a session-to-viewer delegation is recognised by.

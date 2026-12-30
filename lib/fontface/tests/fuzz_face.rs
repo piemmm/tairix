@@ -31,11 +31,11 @@
 //!   a consumer that will transform and fill whatever it is given. Every
 //!   contour it returns must be closed and finite, or the bound it broke must
 //!   have refused it.
-//! * **Coverage, read apart from the face.** Every candidate is also read
-//!   through [`Coverage::read`]'s positioned reads, which must fail closed as
-//!   the parser does; wherever the face parses, its coverage must be exactly
-//!   the face's own map, or the font service would skip a face that draws a
-//!   scalar or read one whole that does not.
+//! * **The survey, read apart from the face.** Every candidate is also read
+//!   through [`Survey::read`]'s positioned reads, which must fail closed as
+//!   the parser does; wherever the face parses, what the survey says must be
+//!   exactly the face's own map and line, or the font service would skip a face
+//!   that draws a scalar, read one whole that does not, or size text wrongly.
 //!
 //! No external fuzz runner: a per-run-seeded `Prng` (seed drawn and logged by
 //! `tairix_fuzzseed`) drives the loop. A plain `cargo test` runs the fixed
@@ -46,7 +46,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 
 use tairix_fontface::{
-    AxisSetting, CellGeometry, Coverage, Drawing, Face, Ligature, OutlineSegment, ATLAS_EM_PX,
+    AxisSetting, CellGeometry, Drawing, Face, Ligature, OutlineSegment, Survey, ATLAS_EM_PX,
 };
 use tairix_fuzzseed::Prng;
 
@@ -262,14 +262,15 @@ fn parsing_any_bytes_fails_closed_and_every_draw_stays_in_bounds() {
             &scratch
         };
 
-        let coverage = Coverage::read(candidate.len() as u64, |offset, buf| {
+        let survey = Survey::read(candidate.len() as u64, |offset, buf| {
             Ok::<_, Infallible>(read_at(candidate, offset, buf))
         });
         if let Ok(face) = Face::parse(candidate) {
-            let coverage = coverage.expect("a face that parses has a readable cmap");
+            let survey = survey.expect("a face that parses can be surveyed");
+            assert_eq!(survey.vertical_metrics(), face.vertical_metrics());
             if !face.mapped().is_empty() {
                 let (code, _) = *rng.pick(face.mapped());
-                assert!(coverage.covers(code), "U+{code:04X} is mapped");
+                assert!(survey.covers(code), "U+{code:04X} is mapped");
             }
             // A face that parses must not panic any accessor. Probe the map and
             // draw a couple of its glyphs, both fixed-cell and proportional, at
@@ -280,7 +281,7 @@ fn parsing_any_bytes_fails_closed_and_every_draw_stays_in_bounds() {
                 let code =
                     u32::try_from(rng.next_u64().wrapping_add(probe) & 0x1F_FFFF).unwrap_or(0);
                 let glyph = face.glyph_for(code);
-                assert_eq!(coverage.covers(code), glyph.is_some(), "U+{code:04X}");
+                assert_eq!(survey.covers(code), glyph.is_some(), "U+{code:04X}");
                 if let Some(glyph) = glyph {
                     let drawn = drawing(&mut rng, glyph);
                     let height = cell_height(&mut rng, 32);

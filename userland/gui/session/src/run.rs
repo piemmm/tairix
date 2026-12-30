@@ -116,7 +116,8 @@ mod program {
     use tairix_abi::{
         CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, ShareTerms, WaitFlags,
         WaitSetOp, WaitSourceKind, WaitStatus, DATETIME_RUN_PATH, ENV_SHOWN_NAME, FILES_RUN_PATH,
-        NO_TIMEOUT_NS, ORIGIN_WIRE_LEN, SETTINGS_RUN_PATH, STDIN, WAIT_PID_ANY,
+        NO_TIMEOUT_NS, ORIGIN_WIRE_LEN, SETTINGS_RUN_PATH, STDIN, SWITCHBOARD_RUN_PATH,
+        WAIT_PID_ANY,
     };
     use tairix_appdata::RtHost;
     use tairix_audio::live::{live_captures, RtAudio};
@@ -222,9 +223,9 @@ mod program {
         MENU_SHOWN_MESSAGE, MIN_FRAME_PUBLISH_INTERVAL_NS, NOTICES_LEFT, NOTICES_LEFT_MESSAGE,
         PICKER_SHOWN, PICKER_SHOWN_MESSAGE, PINBOARD_SETTLED, PINBOARD_SETTLED_MESSAGE,
         SETTINGS_LABEL, SET_TIME_PURPOSE, SWITCHBOARD_CALL_REFUSED, SWITCHBOARD_LABEL,
-        SWITCHBOARD_RUN_PATH, TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE, TRIAL_SHOWN,
-        TRIAL_SHOWN_MESSAGE, USAGE, WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE, WINDOW_SHOWN,
-        WINDOW_SHOWN_MESSAGE, WINDOW_SIZED, WINDOW_SIZED_MESSAGE,
+        TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE, TRIAL_SHOWN, TRIAL_SHOWN_MESSAGE, USAGE,
+        WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE, WINDOW_SHOWN, WINDOW_SHOWN_MESSAGE, WINDOW_SIZED,
+        WINDOW_SIZED_MESSAGE,
     };
     use tairix_desktop_session::{
         fade_to_black, preview_source, resolution_ask, slide_positions, slide_source,
@@ -2931,8 +2932,6 @@ mod program {
 
     /// What the desktop reads of `/System`'s stores, which are fixed for the
     /// life of the boot.
-    ///
-    /// Read on this task, before anything is on screen for it to owe a frame of.
     struct Stores {
         zones: Option<HeldZones>,
         sound_themes: Vec<alloc::string::String>,
@@ -2950,6 +2949,34 @@ mod program {
                 cursor_sets: load_cursor_sets(),
                 font_families: tairix_font::families(),
             }
+        }
+    }
+
+    /// The stores, being read while the rest of the desktop is made.
+    struct StoresRead(Option<tairix_rt::thread::JoinHandle<Stores>>);
+
+    impl StoresRead {
+        fn begin() -> Self {
+            match tairix_rt::thread::Thread::spawn(Stores::read) {
+                Ok(reading) => Self(Some(reading)),
+                Err(reason) => {
+                    app::report(
+                        APP_NAME,
+                        format_args!(
+                            "no thread to read the system's stores ({reason:?}); the desktop waits for them"
+                        ),
+                    );
+                    Self(None)
+                }
+            }
+        }
+
+        /// What they hold, waiting for what is not in yet; read here where no
+        /// thread was to be had, or it ended early.
+        fn finish(self) -> Stores {
+            self.0
+                .and_then(|reading| reading.join().ok())
+                .unwrap_or_else(Stores::read)
         }
     }
 
@@ -3060,13 +3087,7 @@ mod program {
             catalogs.stop();
         }
         let library = catalogs.submit();
-        let Stores {
-            zones,
-            sound_themes,
-            wallpapers: wallpaper_catalog,
-            cursor_sets,
-            font_families,
-        } = Stores::read();
+        let stores = StoresRead::begin();
 
         // Bind the fast-user-switching wake mailbox before the first frame,
         // so a session is resumable from the moment it can be switched away
@@ -3512,6 +3533,13 @@ mod program {
         }
         let _held_writes_guard = tairix_rt::work::WorkerGuard::new(&held_writes);
         let mut held_questions = HeldQuestions::default();
+        let Stores {
+            zones,
+            sound_themes,
+            wallpapers: wallpaper_catalog,
+            cursor_sets,
+            font_families,
+        } = stores.finish();
         let cursor_set_names: Vec<tairix_window::CursorSetName> = cursor_sets
             .iter()
             .map(|(id, _)| tairix_window::CursorSetName(alloc::string::String::from(id.name())))

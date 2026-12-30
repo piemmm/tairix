@@ -598,17 +598,22 @@ mod program {
                 );
                 return EXIT_UNAVAILABLE;
             };
-            reactor.woken(match woken {
+            let woken = match woken {
                 Some(CONFIG_TOKEN) => Woken::Configuration,
                 Some(MOUNTS_TOKEN) => Woken::Mounts,
                 Some(NETWORK_TOKEN) => Woken::Network,
                 _ => Woken::Other,
-            });
+            };
+            reactor.woken(woken);
             let stored = take_readings(&mut reactor, &set);
             // After the readings, so a reply that came in while they waited
             // is judged before a replacement or a timeout ends its
             // transaction.
             drain_datagrams(&mut service, deliver.id(), &mut scratch);
+            // Before the retune, so a replacement asks no later than this.
+            if woken == Woken::Network {
+                service.network_moved(rng.next_u64());
+            }
             let now = tairix_rt::clock_get();
             let retune = reactor.retune(now);
             retune_service(&mut service, retune, deliver.id(), &mut rng);

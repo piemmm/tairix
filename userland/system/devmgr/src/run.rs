@@ -481,10 +481,7 @@ mod program {
         let n = StoreRequest::ReadConfig { which }
             .encode(&mut request)
             .ok()?;
-        // Deliberately on the stack: this runs before the root unlock, so the
-        // heap's producer is not up yet. The spawn stack sizing covers it.
-        #[allow(clippy::large_stack_arrays)]
-        let mut reply = [0u8; STORE_CONFIG_REPLY_LEN];
+        let mut reply = tairix_util::fallible::zeroed::<u8>(STORE_CONFIG_REPLY_LEN)?;
         let len = tairix_rt::ipc_call(DRIVER_STORE_ENDPOINT, &request[..n], &mut reply).ok()?;
         let bytes = decode_config_reply(&reply[..len]).ok()?;
         if bytes.len() > out.len() {

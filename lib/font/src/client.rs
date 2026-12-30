@@ -1297,21 +1297,7 @@ fn install_defaults() {
 /// or the caller degrades.
 #[cfg(feature = "rt")]
 fn connect_font_service() {
-    use tairix_abi::service_control::{
-        ServiceActivationOp, ServiceActivationRequest, REPLY_LEN, REQUEST_LEN,
-        SERVICE_ACTIVATION_ENDPOINT,
-    };
-
-    let mut request = [0u8; REQUEST_LEN];
-    let Ok(len) = (ServiceActivationRequest {
-        op: ServiceActivationOp::Connect,
-        name: tairix_abi::font_ipc::FONT_SERVICE_NAME,
-    })
-    .encode(&mut request) else {
-        return;
-    };
-    let mut reply = [0u8; REPLY_LEN];
-    let _ = tairix_rt::ipc_call(SERVICE_ACTIVATION_ENDPOINT, &request[..len], &mut reply);
+    let _ = tairix_rt::services::connect(tairix_abi::font_ipc::FONT_SERVICE_NAME);
 }
 
 /// Build the client's own glyph cache, budgeted from the machine's total
@@ -1696,6 +1682,16 @@ pub fn defer_fetches() {
             .deferred
             .get_or_insert_with(Deferred::default);
     });
+}
+
+/// Have the font service up and answering this process, waiting until it is.
+///
+/// Whichever program first asks for text has the service loaded from the disk
+/// and waits for it. One that asks here as it starts, on a thread of its own,
+/// has the rest of itself made meanwhile; without it, the first text asks.
+#[cfg(feature = "rt")]
+pub fn prepare() {
+    with_client(|client| client.with_channel(Channel::ready));
 }
 
 /// Whether drawing has missed anything [`fetch_deferred`] has not yet asked

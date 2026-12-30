@@ -295,8 +295,8 @@ a feature.
   floor set and **fail closed** (`ConfigError::TooManyServices`) if the
   config exceeds it, never drop entries.
 - The **discovered / registered tier** (everything past the floor) is a
-  **growable capacity**: sized from what is discovered and grown once the
-  `lib/rt` heap lands (`plans/SPAWN.md` SP5b, §25). **No `const` cap there.**
+  **growable capacity** on the `lib/rt` heap (§25), sized from what is
+  discovered. **No `const` cap there.**
 
 ---
 
@@ -329,8 +329,8 @@ a feature.
   from `DEFAULT_CONFIG` (not a magic `4`); the bound tests assert the floor
   exactly fills it and that a longer config fails closed (SVC-1, done). The
   supervisor no longer carries a service slot bound at all — SVC-A moved the
-  services into the `Init` engine, so `supervisor.rs` now sizes only the
-  per-console session table (`MAX_SUPERVISED_CONSOLES`).
+  services into the `Init` engine, so `supervisor.rs` keeps only the
+  per-console session table, sized from the consoles there are.
 - **`login` starts `fontd`** (`FONT-SERVICE.md` §3; `login`'s start path,
   the x86_64/riscv64 compiled-in `FONTD_PATH`/`FONTD_MANIFEST`/
   `SPAWN_PROGRAMS` fallbacks): deleted in favour of readiness-condition
@@ -341,9 +341,8 @@ a feature.
   new pre-unlock read path.
 - **Discovery**: reuse `enumerate_driver_store`/`list_store` over
   `/System/Services/` — no new scanner.
-- **Heap dependency**: the growable registered tier depends on the `lib/rt`
-  userland heap (`plans/SPAWN.md` SP5b). Until it lands the floor stays
-  no-heap and exactly-sized; the growable tier is staged behind the heap.
+- **Heap dependency**: the growable registered tier is on the `lib/rt`
+  userland heap; the floor stays exactly sized from its own text.
 - **New `lib/abi`**: readiness-notification, control API, and (if needed) a
   service-manager IPC endpoint — versioned/hashed (§9), C view regenerated
   (`cargo xtask c-header --write`), `abi-check` clean.

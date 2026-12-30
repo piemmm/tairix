@@ -132,10 +132,8 @@ use tairix_util::conf::strip_comment;
 pub const MAX_CONFIG_LEN: usize = 4096;
 
 /// The boot service floor: how many `service` directives the compiled-in
-/// [`DEFAULT_CONFIG`] declares, and thus the size of the allocation-free
-/// array [`StartupConfig::parse`] borrows the parsed service paths into for
-/// the no-heap PID 1 (`plans/SPAWN.md` `SP5b` — the userland heap producer is
-/// still staged).
+/// [`DEFAULT_CONFIG`] declares, and thus the size of the array
+/// [`StartupConfig::parse`] borrows the parsed service paths into.
 ///
 /// This is a **bound dictated by the floor**, not a hand-picked cap: it is
 /// derived from the floor text itself by [`count_keyword_directives`], so
@@ -143,9 +141,7 @@ pub const MAX_CONFIG_LEN: usize = 4096;
 /// — the floor can never overrun the array nor be silently truncated by a
 /// stale magic number. A config that declares *more* `service` directives
 /// than the floor does fails closed ([`ConfigError::TooManyServices`]) rather
-/// than overrunning the array; the growable, discovery-registered tier past
-/// the floor lands with the userland heap (`plans/NEW-SERVICEMANAGER.md`
-/// §3.10).
+/// than overrunning the array.
 pub const MAX_SERVICES: usize = count_keyword_directives(DEFAULT_CONFIG, b"service");
 
 /// The enrolment-governed tier's size: how many `enrolled` directives the

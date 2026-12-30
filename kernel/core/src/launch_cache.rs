@@ -89,6 +89,13 @@ const MAX_BUNDLE_KEY: usize = 256;
 /// The fixed `cache` label this cache's audit records carry.
 const CACHE_LABEL: &str = "launch";
 
+/// One retained bundle.
+struct Kept {
+    app: Arc<LoadedApp>,
+    /// It was loaded ahead of its first start, and has not been started since.
+    awaited: bool,
+}
+
 /// The reclaimable semantic launch cache the app store installs once
 /// the `/System` mount is published. See the module docs.
 pub struct LaunchCache {
@@ -117,7 +124,7 @@ pub struct LaunchCache {
     poisoned: bool,
     /// Retained verification results, keyed by the bundle root path, with the
     /// recency order eviction takes maintained alongside them.
-    entries: LruMap<String, Arc<LoadedApp>, BuildSipHash13>,
+    entries: LruMap<String, Kept, BuildSipHash13>,
 }
 
 impl LaunchCache {
@@ -255,10 +262,10 @@ impl LaunchCache {
     /// Remove the entry under `key`, discharging its cost. `false` when no
     /// such entry exists.
     fn remove_key(&mut self, key: &str) -> bool {
-        let Some(app) = self.entries.remove(key) else {
+        let Some(kept) = self.entries.remove(key) else {
             return false;
         };
-        self.discharge(key, &app);
+        self.discharge(key, &kept.app);
         true
     }
 
@@ -304,13 +311,13 @@ impl LaunchCache {
     /// most `target`.
     fn evict_until(&mut self, target: usize) {
         while self.accounting.total_bytes() > target {
-            let Some((key, app)) = self.entries.pop_lru() else {
+            let Some((key, kept)) = self.entries.pop_lru() else {
                 // Bytes charged with nothing left to release is a ledger
                 // defect; fail closed rather than loop.
                 self.poison("orphan_index_slot");
                 return;
             };
-            self.discharge(&key, &app);
+            self.discharge(&key, &kept.app);
             self.accounting.record_eviction();
             if self.poisoned {
                 return;
@@ -355,12 +362,25 @@ impl LaunchCache {
             return None;
         }
         self.enforce_pressure();
-        let Some(app) = self.entries.get(bundle).map(Arc::clone) else {
+        let Some(kept) = self.entries.get_mut(bundle) else {
             self.accounting.record_miss(ReclaimClass::SemanticAppCache);
             return None;
         };
+        kept.awaited = false;
+        let app = Arc::clone(&kept.app);
         self.accounting.record_hit(ReclaimClass::SemanticAppCache);
         Some(app)
+    }
+
+    /// The cached result for `bundle`, for a caller that wants it ready and is
+    /// not starting it: neither its place in the eviction order nor what is
+    /// known of its start changes, and nothing is counted.
+    #[must_use]
+    pub fn peek(&self, bundle: &str) -> Option<Arc<LoadedApp>> {
+        if self.poisoned {
+            return None;
+        }
+        self.entries.peek(bundle).map(|kept| Arc::clone(&kept.app))
     }
 
     /// Record `app` as the verified result for `bundle`.
@@ -372,6 +392,18 @@ impl LaunchCache {
     /// least-recently-used entries down to the low watermark; a
     /// re-verification of an already cached bundle replaces its entry.
     pub fn insert(&mut self, bundle: &str, app: &Arc<LoadedApp>) {
+        self.file(bundle, app, false);
+    }
+
+    /// Record `app`, which nobody has started yet, as [`Self::insert`] does but
+    /// never in the place of another still waiting for its start: only what was
+    /// started before every such one makes way.
+    pub fn insert_ahead(&mut self, bundle: &str, app: &Arc<LoadedApp>) {
+        self.file(bundle, app, true);
+    }
+
+    /// File `app` under `bundle`: the one admission every insert goes through.
+    fn file(&mut self, bundle: &str, app: &Arc<LoadedApp>, awaited: bool) {
         if self.poisoned {
             return;
         }
@@ -401,12 +433,13 @@ impl LaunchCache {
         // band, so both come from the same fold.
         let mut allowance = self.pressure.growth_allowance();
         let ceiling = shrink_target(allowance.band(), class, self.budget);
-        if !allowance.take(class, self.budget, cost) {
+        let spared = if awaited { self.awaited_bytes() } else { 0 };
+        if spared.saturating_add(cost) > ceiling || !allowance.take(class, self.budget, cost) {
             self.accounting.record_refusal(class);
             return;
         }
         if self.accounting.total_bytes().saturating_add(cost) > ceiling {
-            let headroom = self.budget.low().min(ceiling - cost);
+            let headroom = self.budget.low().min(ceiling - cost).max(spared);
             self.evict_until(headroom);
             if self.poisoned {
                 return;
@@ -437,7 +470,11 @@ impl LaunchCache {
                 .record_refusal(ReclaimClass::SemanticAppCache);
             return;
         }
-        if self.entries.try_insert(key, Arc::clone(app)).is_err() {
+        let kept = Kept {
+            app: Arc::clone(app),
+            awaited,
+        };
+        if self.entries.try_insert(key, kept).is_err() {
             debug_assert!(false, "a reservation left room for the entry");
             self.accounting
                 .record_refusal(ReclaimClass::SemanticAppCache);
@@ -462,6 +499,33 @@ impl LaunchCache {
     #[must_use]
     pub fn contains(&self, bundle: &str) -> bool {
         !self.poisoned && self.entries.contains_key(bundle)
+    }
+
+    /// Whether a bundle nobody has started yet, its entry point `image` bytes
+    /// long, would be kept were it verified now ([`Self::insert_ahead`]).
+    #[must_use]
+    pub fn admits_ahead(&self, image: usize) -> bool {
+        let class = ReclaimClass::SemanticAppCache;
+        let cost = image.saturating_add(ENTRY_OVERHEAD);
+        let allowance = self.pressure.growth_allowance();
+        let ceiling = shrink_target(allowance.band(), class, self.budget);
+        !self.poisoned
+            && self.control.admits(CacheClass::Semantic)
+            && allowance.permits(class, self.budget, cost)
+            && self.awaited_bytes().saturating_add(cost) <= ceiling
+    }
+
+    /// What the oldest entry still waiting for its start and every newer one
+    /// cost together.
+    fn awaited_bytes(&self) -> usize {
+        self.entries
+            .iter_lru()
+            .skip_while(|(_, kept)| !kept.awaited)
+            .map(|(key, kept)| {
+                let (payload, metadata) = Self::cost_of(key, &kept.app);
+                payload.saturating_add(metadata)
+            })
+            .fold(0, usize::saturating_add)
     }
 
     /// The keys currently resident, oldest first — test and diagnostics

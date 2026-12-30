@@ -108,8 +108,8 @@ mod program {
     use tairix_curses::{Screen, Size, StreamTty};
     use tairix_login::elevate::ElevateLauncher;
 
-    use tairix_abi::DESKTOP_RUN_PATH;
-    use tairix_abi::GREETER_RUN_PATH;
+    use tairix_abi::font_ipc::FONT_SERVICE_NAME;
+    use tairix_abi::{DESKTOP_RUN_PATH, GRAPHICAL_LOGIN_PROGRAMS, GREETER_RUN_PATH};
     use tairix_log::{log, Event, EventId, Field, FieldValue, Level};
     use tairix_login::{
         audit_launch_ended_abnormally, audit_wired_ended, configured_session_kind, drain_bounded,
@@ -125,6 +125,7 @@ mod program {
     };
     use tairix_procinfo::{call, IpcTransport};
     use tairix_rt::io::write_stderr_line;
+    use tairix_rt::services::{connect, disconnect};
     use tairix_rt::LogSink;
     use tairix_soundtheme::cue::RtCuePost;
     use tairix_soundtheme::{Answer, PostedCues, SoundEvent, CUE_ANSWER_DEADLINE_NS};
@@ -1851,22 +1852,13 @@ mod program {
     ///   [`DbLoad::Absent`]: the caller wires the deny-all authenticator.
     ///
     /// The intermediate buffer holds credential records, so it is zeroed
-    /// before release. It is a stack array, **not** a heap
-    /// allocation: everything on the path to the first prompt must be
-    /// allocation-free, because the userland heap is backed by the
-    /// `mem_map` syscall whose production producer is still staged
-    /// (`plans/SPAWN.md` `SP5b`) — a pre-prompt allocation would fail and the
-    /// console would never reach `login:`. The pending and absent paths
-    /// allocate nothing; parsing a *successfully delivered* database
-    /// allocates, which is only reachable once the root that holds it is
-    /// mounted (`plans/PI.md` P11). [`supervise()`] calls this
+    /// before release. [`supervise()`] calls this
     /// before each round, so a database installed after `login` started —
     /// the design-B order, where `login` is spawned before the in-kernel
     /// unlock kthread mounts the root — is picked up by the next round
     /// instead of a stale answer being cached for the process's lifetime.
     fn load_users_db() -> DbLoad {
-        // Deliberately on the stack, as the rustdoc above explains: this runs
-        // before the heap's producer exists. The spawn stack sizing covers it.
+        // Held for one read; the stack it runs on is sized for it.
         #[allow(clippy::large_stack_arrays)]
         let mut buf = [0u8; MAX_DB_LEN];
         // The wrapper returns the raw `-errno` on failure; `WouldBlock` is the only one that means "retry", every
@@ -2180,6 +2172,24 @@ mod program {
         );
     }
 
+    /// Have the programs a graphical login starts read off the disk, and the font
+    /// service the login screen waits for before it can show a word up, while the
+    /// machine waits: first for its root, then for somebody to log in.
+    ///
+    /// The programs are read only while nothing else wants the disk, so nothing
+    /// starting meanwhile is slowed, and one that is not installed, or that the
+    /// machine has no memory to keep, is loaded as it is started.
+    fn prepare_graphical_login() {
+        for program in GRAPHICAL_LOGIN_PROGRAMS {
+            let ready = tairix_rt::spawn_prepare(program.as_bytes()) == 0;
+            if ready && program == GREETER_RUN_PATH {
+                // Let go at once: it lingers for the login screen, which takes an
+                // interest of its own, and ends on a machine that logs in as text.
+                let _ = connect(FONT_SERVICE_NAME).and_then(|()| disconnect(FONT_SERVICE_NAME));
+            }
+        }
+    }
+
     /// Program entry point. `tairix-rt`'s `_start` calls it once the runtime
     /// is set up and routes its return value through the `exit` syscall.
     ///
@@ -2217,6 +2227,7 @@ mod program {
             );
         }
         let seat = RtSeat::watch();
+        let _ = tairix_rt::thread::Thread::spawn(prepare_graphical_login);
         // The machine's live desktop sessions and the guess meter outlive a
         // round: switching between two logged-in accounts, and a cooldown
         // earned in one round, must survive into the next.

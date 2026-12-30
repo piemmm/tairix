@@ -59,8 +59,8 @@ use tairix_abi::font_ipc::{
 use tairix_abi::Errno;
 use tairix_font::{glyph_cache_budget, glyph_cache_candidate, CachedGlyph};
 use tairix_fontface::{
-    lineart, AxisSetting, CellGeometry, Contour, Coverage, CoverageError, Drawing, Face,
-    GenericFamily, Ligature, OutlineSegment,
+    lineart, AxisSetting, CellGeometry, Contour, Drawing, Face, GenericFamily, Ligature,
+    OutlineSegment, Survey, SurveyError, VerticalMetrics,
 };
 use tairix_hash::{BuildSipHash13, HashSeed};
 use tairix_log::Sink;
@@ -295,8 +295,9 @@ enum Maps {
 enum Reading<'a> {
     /// Nothing of it yet.
     Unread,
-    /// Its `cmap` alone: what it maps, and so whether it is worth reading.
-    Covered(Coverage),
+    /// What it says of itself alone: what it maps, and so whether it is worth
+    /// reading, and how tall its line is.
+    Surveyed(Survey),
     /// Whole, and parsed at its default instance.
     Parsed(Box<Face<'a>>),
     /// Not a face the engine reads, or one that could not be opened, and
@@ -306,11 +307,11 @@ enum Reading<'a> {
 
 /// One face's lazily-read bytes and its cached parsed instances.
 ///
-/// Until something it maps is asked for, only the face's table directory and
-/// `cmap` are read ([`FaceLoad::read_at`]), so a scalar it does not cover
-/// never costs the rest of it. The bytes are read whole the first time a
-/// scalar it maps is drawn ([`FaceLoad::load`]) and retained for the service's
-/// life. The default (unvaried) instance is parsed once and used for every
+/// Until something it maps is drawn, only what the face says of itself is read
+/// ([`Survey`], through [`FaceLoad::read_at`]), so a scalar it does not cover,
+/// and listing its family, never cost the rest of it. The bytes are read whole
+/// the first time a scalar it maps is drawn ([`FaceLoad::load`]) and retained
+/// for the service's life. The default (unvaried) instance is parsed once and used for every
 /// codepoint lookup and as the geometry source, since a face's `cmap` and
 /// vertical metrics never change with variation in this engine. A face
 /// declaring an axis a request moves additionally caches one instanced
@@ -339,37 +340,58 @@ impl<'a> FaceCache<'a> {
         }
     }
 
-    /// Whether this face maps every code `form` needs.
+    /// Read what the face says of itself, if nothing of it has been read yet.
     ///
-    /// Read from the `cmap` alone until the face itself has been. A read that
-    /// failed is [`Maps::Unknown`], and is tried again once the face's backoff
-    /// lets it.
-    fn covers(&mut self, form: Form) -> Maps {
-        if let Reading::Unread = self.reading {
-            if !self.backoff.ready() {
-                return Maps::Unknown;
+    /// # Errors
+    ///
+    /// [`Errno::WouldBlock`] where it could not be read just now, and is tried
+    /// again once the face's backoff lets it.
+    fn survey(&mut self) -> Result<(), Errno> {
+        if !matches!(self.reading, Reading::Unread) {
+            return Ok(());
+        }
+        if !self.backoff.ready() {
+            return Err(Errno::WouldBlock);
+        }
+        let loader = &mut self.loader;
+        let read = loader
+            .size()
+            .map_err(SurveyError::Read)
+            .and_then(|len| Survey::read(len, |offset, buf| loader.read_at(offset, buf)));
+        self.reading = match read {
+            Ok(survey) => {
+                self.backoff.cleared();
+                Reading::Surveyed(survey)
             }
-            let loader = &mut self.loader;
-            let read = loader
-                .size()
-                .map_err(CoverageError::Read)
-                .and_then(|len| Coverage::read(len, |offset, buf| loader.read_at(offset, buf)));
-            self.reading = match read {
-                Ok(coverage) => {
-                    self.backoff.cleared();
-                    Reading::Covered(coverage)
-                }
-                Err(CoverageError::Malformed(_) | CoverageError::Read(Errno::NotFound)) => {
-                    Reading::Malformed
-                }
-                Err(CoverageError::Read(_) | CoverageError::OutOfMemory) => {
-                    self.backoff.failed();
-                    return Maps::Unknown;
-                }
-            };
+            Err(SurveyError::Malformed(_) | SurveyError::Read(Errno::NotFound)) => {
+                Reading::Malformed
+            }
+            Err(SurveyError::Read(_) | SurveyError::OutOfMemory) => {
+                self.backoff.failed();
+                return Err(Errno::WouldBlock);
+            }
+        };
+        Ok(())
+    }
+
+    /// How tall the face's line is, never costing more of it than its survey.
+    fn vertical_metrics(&mut self) -> Result<VerticalMetrics, Errno> {
+        self.survey()?;
+        match &self.reading {
+            Reading::Surveyed(survey) => Ok(survey.vertical_metrics()),
+            Reading::Parsed(face) => Ok(face.vertical_metrics()),
+            Reading::Unread | Reading::Malformed => Err(Errno::BadMagic),
+        }
+    }
+
+    /// Whether this face maps every code `form` needs, never costing more of it
+    /// than its survey: [`Maps::Unknown`] where that could not be read.
+    fn covers(&mut self, form: Form) -> Maps {
+        if self.survey().is_err() {
+            return Maps::Unknown;
         }
         let maps = match &self.reading {
-            Reading::Covered(coverage) => form.mapped_by(|code| coverage.covers(code)),
+            Reading::Surveyed(survey) => form.mapped_by(|code| survey.covers(code)),
             Reading::Parsed(face) => form.mapped_by(|code| face.glyph_for(code).is_some()),
             Reading::Unread | Reading::Malformed => false,
         };
@@ -408,7 +430,7 @@ impl<'a> FaceCache<'a> {
         match self.reading {
             Reading::Parsed(_) => return Ok(()),
             Reading::Malformed => return Err(Errno::BadMagic),
-            Reading::Unread | Reading::Covered(_) => {}
+            Reading::Unread | Reading::Surveyed(_) => {}
         }
         if !self.backoff.ready() {
             return Err(Errno::WouldBlock);
@@ -448,7 +470,7 @@ impl<'a> FaceCache<'a> {
         self.ensure_default()?;
         match &self.reading {
             Reading::Parsed(face) => Ok(face),
-            Reading::Unread | Reading::Covered(_) | Reading::Malformed => Err(Errno::BadMagic),
+            Reading::Unread | Reading::Surveyed(_) | Reading::Malformed => Err(Errno::BadMagic),
         }
     }
 
@@ -581,16 +603,13 @@ impl<'a> FamilyRuntime<'a> {
     /// The primary face's line box — ascent and descent — in thousandths of
     /// its em, rounded.
     fn line_box(&mut self) -> Result<u16, Errno> {
-        let face = self
+        let metrics = self
             .faces
             .first_mut()
             .ok_or(Errno::NotFound)?
-            .default_face()?;
-        let em = i64::from(face.units_per_em());
-        let line = i64::from(face.ascent()) + i64::from(face.descent());
-        if em <= 0 || line <= 0 {
-            return Err(Errno::BadMagic);
-        }
+            .vertical_metrics()?;
+        let em = i64::from(metrics.units_per_em());
+        let line = i64::from(metrics.ascent()) + i64::from(metrics.descent());
         u16::try_from((line * 1000 + em / 2) / em).map_err(|_| Errno::OutOfRange)
     }
 
@@ -1057,8 +1076,9 @@ impl<'a> FontService<'a> {
     /// The installed selectable families — never a fallback-role family —
     /// in discovery order, framed as a [`FontRequest::Families`] reply.
     ///
-    /// A family whose primary face cannot be read is not offered: a picker
-    /// must never list a family that would draw nothing.
+    /// A family whose primary face cannot be surveyed is not offered: a picker
+    /// must never list a family that would draw nothing. Nor is any face read
+    /// whole for it: a desktop asks as it starts, and draws in one of them.
     pub(crate) fn families_reply(&mut self, reply: &mut [u8]) -> Result<usize, Errno> {
         let mut entries: Vec<FamilyEntry> = Vec::new();
         for family in &mut self.families {

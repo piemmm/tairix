@@ -1907,7 +1907,8 @@ A desktop the login service starts while its login screen still fades
 ([The graphical round](../userland/login.md#the-graphical-round)) takes the seat
 last (`Seating`). Given the seat but not yet holding it, it may ask the display
 service what the output runs, and so has everything its first frame is drawn from
-made before it is called: the stores read, its workers started, the shell and the
+made before it is called: the stores read, on a thread of their own so their disk is
+waited for beside the rest (`StoresRead`), its workers started, the shell and the
 compositor laid out for that screen, the user's settings in force, the wallpaper
 and the text it drew provisionally asked for. Only what the seat's holder alone
 may do is left for the dark: taking the lease and the display's frames, presenting,
@@ -1930,8 +1931,9 @@ Reaching full strength is announced as `DESKTOP_REVEALED`
 login, and when a session is brought back to the screen — after a present that reached
 the display. It carries how the desktop came up: `frames`, the steps of
 the reveal and the backdrop's dissolve that reached the display,
-`longest_us`, the longest any of them was waited for, and `dark_us`, how long the
-screen was the session's and black before the reveal began. It marks the desktop
+`longest_us`, the longest any of them was waited for, `longest_from_us`, how far
+into the arrival that wait began, and `dark_us`, how long the screen was the
+session's and black before the reveal began. It marks the desktop
 *visible*, which "a frame was presented"
 no longer does: every frame before it is black to a degree, so an observer
 keyed on the first present cannot tell a revealing desktop from a blank

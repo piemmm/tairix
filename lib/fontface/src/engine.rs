@@ -51,7 +51,40 @@ pub(crate) struct Reader<'a> {
     data: &'a [u8],
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// What lies from `at` on: nothing, where that is past the end.
+    fn after(&self, at: usize) -> Reader<'a> {
+        Reader {
+            data: self.data.get(at..).unwrap_or_default(),
+        }
+    }
+
+    /// Where the 32-bit offset stored at `at` leads, counted from `base`:
+    /// never past the end, so what little is added to it cannot overflow on a
+    /// machine whose addresses are no wider than the offset.
+    pub(crate) fn led_from(&self, base: usize, at: usize) -> Result<usize, FontError> {
+        usize::try_from(self.u32(at)?)
+            .ok()
+            .and_then(|offset| base.checked_add(offset))
+            .filter(|&place| place <= self.data.len())
+            .ok_or(err("an offset leads past the end"))
+    }
+
+    /// Where item `index` starts of those `stride` bytes long laid from `base`
+    /// on: never past the end.
+    pub(crate) fn item(
+        &self,
+        base: usize,
+        stride: usize,
+        index: usize,
+    ) -> Result<usize, FontError> {
+        stride
+            .checked_mul(index)
+            .and_then(|into| base.checked_add(into))
+            .filter(|&at| at <= self.data.len())
+            .ok_or(err("an item lies past the end"))
+    }
+
     pub(crate) fn u8(&self, at: usize) -> Result<u8, FontError> {
         self.data.get(at).copied().ok_or(err("truncated u8"))
     }
@@ -78,6 +111,66 @@ impl Reader<'_> {
     pub(crate) fn i32(&self, at: usize) -> Result<i32, FontError> {
         let b = self.data.get(at..at + 4).ok_or(err("truncated i32"))?;
         Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+}
+
+/// How tall a face's line is: its em, how far the line reaches above and below
+/// the baseline, and the gap it leaves before the next, in font units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerticalMetrics {
+    units_per_em: i32,
+    ascent: i32,
+    descent: i32,
+    line_gap: i32,
+}
+
+impl VerticalMetrics {
+    /// The bytes of `head`, and of `hhea`, they are read from.
+    const HEAD_LEN: usize = 20;
+    const HHEA_LEN: usize = 10;
+
+    /// The metrics `head` and `hhea` declare.
+    fn of(head: &Reader<'_>, hhea: &Reader<'_>) -> Result<Self, FontError> {
+        let units_per_em = i32::from(head.u16(18)?);
+        if units_per_em == 0 {
+            return Err(err("unitsPerEm is zero"));
+        }
+        let ascent = i32::from(hhea.i16(4)?);
+        let descent = -i32::from(hhea.i16(6)?);
+        if ascent <= 0 || descent < 0 {
+            return Err(err("non-positive vertical metrics"));
+        }
+        Ok(Self {
+            units_per_em,
+            ascent,
+            descent,
+            line_gap: i32::from(hhea.i16(8)?),
+        })
+    }
+
+    /// Font units per em, never zero.
+    #[must_use]
+    pub const fn units_per_em(self) -> i32 {
+        self.units_per_em
+    }
+
+    /// Ascender in font units, never zero.
+    #[must_use]
+    pub const fn ascent(self) -> i32 {
+        self.ascent
+    }
+
+    /// Descender magnitude in font units, zero or more.
+    #[must_use]
+    pub const fn descent(self) -> i32 {
+        self.descent
+    }
+
+    /// The extra leading between lines on top of ascent plus descent, in font
+    /// units.
+    #[must_use]
+    pub const fn line_gap(self) -> i32 {
+        self.line_gap
     }
 }
 
@@ -122,7 +215,7 @@ struct Tables {
     head: usize,
     maxp: usize,
     /// Where the `cmap` lies and how long it is: it is read as a table of its
-    /// own, exactly as [`Coverage`] reads it.
+    /// own, exactly as a [`Survey`] reads it.
     cmap: (usize, usize),
     hhea: usize,
     hmtx: usize,
@@ -135,14 +228,9 @@ struct Tables {
 }
 
 impl Tables {
-    fn locate(r: &Reader<'_>) -> Result<Self, FontError> {
-        let count = r.u16(4)?;
-        let records = Reader {
-            data: r
-                .data
-                .get(DIRECTORY_HEADER_LEN..)
-                .ok_or(err("truncated table directory"))?,
-        };
+    /// The tables the `count` records `records` holds name, in a face
+    /// `face_len` bytes long, which none may start past.
+    fn of(count: u16, records: &Reader<'_>, face_len: u64) -> Result<Self, FontError> {
         let mut head = None;
         let mut maxp = None;
         let mut cmap = None;
@@ -154,31 +242,39 @@ impl Tables {
         let mut avar = None;
         let mut gvar = None;
         let mut hvar = None;
-        for record in table_records(count, &records) {
+        let mut cmap_len = 0;
+        for record in table_records(count, records) {
             let TableRecord {
                 tag,
                 offset,
                 length,
             } = record?;
-            match &tag {
-                b"head" => head = Some(offset),
-                b"maxp" => maxp = Some(offset),
-                b"cmap" => cmap = Some((offset, length)),
-                b"hhea" => hhea = Some(offset),
-                b"hmtx" => hmtx = Some(offset),
-                b"loca" => loca = Some(offset),
-                b"glyf" => glyf = Some(offset),
-                b"fvar" => fvar = Some(offset),
-                b"avar" => avar = Some(offset),
-                b"gvar" => gvar = Some(offset),
-                b"HVAR" => hvar = Some(offset),
-                _ => {}
+            let named = match &tag {
+                b"head" => &mut head,
+                b"maxp" => &mut maxp,
+                b"cmap" => {
+                    cmap_len = length;
+                    &mut cmap
+                }
+                b"hhea" => &mut hhea,
+                b"hmtx" => &mut hmtx,
+                b"loca" => &mut loca,
+                b"glyf" => &mut glyf,
+                b"fvar" => &mut fvar,
+                b"avar" => &mut avar,
+                b"gvar" => &mut gvar,
+                b"HVAR" => &mut hvar,
+                _ => continue,
+            };
+            if u64::try_from(offset).is_ok_and(|offset| offset > face_len) {
+                return Err(err("a table starts past the end of the face"));
             }
+            *named = Some(offset);
         }
         Ok(Self {
             head: head.ok_or(err("missing head table"))?,
             maxp: maxp.ok_or(err("missing maxp table"))?,
-            cmap: cmap.ok_or(err("missing cmap table"))?,
+            cmap: (cmap.ok_or(err("missing cmap table"))?, cmap_len),
             hhea: hhea.ok_or(err("missing hhea table"))?,
             hmtx: hmtx.ok_or(err("missing hmtx table"))?,
             loca: loca.ok_or(err("missing loca table"))?,
@@ -201,10 +297,7 @@ impl Tables {
 pub struct Face<'a> {
     r: Reader<'a>,
     tables: Tables,
-    units_per_em: i32,
-    ascent: i32,
-    descent: i32,
-    line_gap: i32,
+    vertical: VerticalMetrics,
     glyph_count: u16,
     advance_count: u16,
     long_loca: bool,
@@ -254,22 +347,14 @@ impl<'a> Face<'a> {
     /// (`fvar`/`avar`/`gvar`) is malformed.
     pub fn parse_instance(data: &'a [u8], settings: &[AxisSetting]) -> Result<Self, FontError> {
         let r = Reader { data };
-        let tables = Tables::locate(&r)?;
-        let units_per_em = i32::from(r.u16(tables.head + 18)?);
-        if units_per_em == 0 {
-            return Err(err("unitsPerEm is zero"));
-        }
+        let face_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let tables = Tables::of(r.u16(4)?, &r.after(DIRECTORY_HEADER_LEN), face_len)?;
+        let vertical = VerticalMetrics::of(&r.after(tables.head), &r.after(tables.hhea))?;
         let long_loca = match r.i16(tables.head + 50)? {
             0 => false,
             1 => true,
             _ => return Err(err("unknown indexToLocFormat")),
         };
-        let ascent = i32::from(r.i16(tables.hhea + 4)?);
-        let descent = -i32::from(r.i16(tables.hhea + 6)?);
-        if ascent <= 0 || descent < 0 {
-            return Err(err("non-positive vertical metrics"));
-        }
-        let line_gap = i32::from(r.i16(tables.hhea + 8)?);
         let advance_count = r.u16(tables.hhea + 34)?;
         if advance_count == 0 {
             return Err(err("numberOfHMetrics is zero"));
@@ -296,10 +381,7 @@ impl<'a> Face<'a> {
         let mut face = Self {
             r,
             tables,
-            units_per_em,
-            ascent,
-            descent,
-            line_gap,
+            vertical,
             glyph_count,
             advance_count,
             long_loca,
@@ -315,22 +397,28 @@ impl<'a> Face<'a> {
         Ok(face)
     }
 
+    /// How tall the face's line is.
+    #[must_use]
+    pub const fn vertical_metrics(&self) -> VerticalMetrics {
+        self.vertical
+    }
+
     /// Font units per em.
     #[must_use]
     pub fn units_per_em(&self) -> i32 {
-        self.units_per_em
+        self.vertical.units_per_em
     }
 
     /// Ascender in font units.
     #[must_use]
     pub fn ascent(&self) -> i32 {
-        self.ascent
+        self.vertical.ascent
     }
 
     /// Descender magnitude in font units (positive).
     #[must_use]
     pub fn descent(&self) -> i32 {
-        self.descent
+        self.vertical.descent
     }
 
     /// The sorted `(codepoint, glyph)` pairs the face's `cmap` maps.
@@ -364,7 +452,7 @@ impl<'a> Face<'a> {
     /// top of ascent plus descent.
     #[must_use]
     pub fn line_gap(&self) -> i32 {
-        self.line_gap
+        self.vertical.line_gap
     }
 
     /// The unvaried advance width of `glyph` in font units, straight from
@@ -560,21 +648,22 @@ impl<'a> Face<'a> {
             return Err(err("glyph id out of range"));
         }
         let i = usize::from(glyph);
+        let Tables { loca, glyf, .. } = self.tables;
         let (start, end) = if self.long_loca {
             (
-                self.r.u32(self.tables.loca + 4 * i)? as usize,
-                self.r.u32(self.tables.loca + 4 * i + 4)? as usize,
+                self.r.led_from(glyf, loca + 4 * i)?,
+                self.r.led_from(glyf, loca + 4 * i + 4)?,
             )
         } else {
             (
-                usize::from(self.r.u16(self.tables.loca + 2 * i)?) * 2,
-                usize::from(self.r.u16(self.tables.loca + 2 * i + 2)?) * 2,
+                glyf + usize::from(self.r.u16(loca + 2 * i)?) * 2,
+                glyf + usize::from(self.r.u16(loca + 2 * i + 2)?) * 2,
             )
         };
         if end < start {
             return Err(err("loca offsets not monotonic"));
         }
-        Ok((start != end).then_some((self.tables.glyf + start, self.tables.glyf + end)))
+        Ok((start != end).then_some((start, end)))
     }
 
     /// The contours of `drawing`'s outline, in the face's own font units with
@@ -642,7 +731,7 @@ impl<'a> Face<'a> {
         if bitmap_width > MAX_GLYPH_WIDTH {
             return Err(err("glyph cell is implausibly wide"));
         }
-        let scale = px_per_em / f64::from(self.units_per_em);
+        let scale = px_per_em / f64::from(self.vertical.units_per_em);
         let cell_scale = self.cell_scale(geometry.width, scale);
         let span = cell_scale
             .zip(self.uniform)
@@ -665,7 +754,7 @@ impl<'a> Face<'a> {
         px_per_em: f64,
         bitmap_width: u32,
     ) -> Result<Vec<u8>, FontError> {
-        let scale = px_per_em / f64::from(self.units_per_em);
+        let scale = px_per_em / f64::from(self.vertical.units_per_em);
         let mut sink = RasterSink {
             scale_x: self.cell_scale(geometry.width, scale).unwrap_or(scale),
             ..RasterSink::uniform(scale, f64::from(geometry.baseline))
@@ -751,7 +840,7 @@ impl<'a> Face<'a> {
         baseline: u32,
         height: u32,
     ) -> Result<GlyphRaster, FontError> {
-        let scale = px_per_em / f64::from(self.units_per_em);
+        let scale = px_per_em / f64::from(self.vertical.units_per_em);
         let sink = RasterSink::uniform(scale, f64::from(baseline));
         let mut segments = self.fitted_outline(drawing.into(), sink, Axes::Rows)?;
         let Some(left_edge) = ink_left_edge(&segments) else {
@@ -914,7 +1003,7 @@ fn parse_cmap_format4(r: &Reader<'_>) -> Result<Vec<(u32, u16)>, FontError> {
     let subtables = r.u16(2)?;
     let mut format4 = None;
     for i in 0..usize::from(subtables) {
-        let offset = r.u32(8 + 8 * i)? as usize;
+        let offset = r.led_from(0, 8 + 8 * i)?;
         if r.u16(offset)? == 4 {
             format4 = Some(offset);
             break;
@@ -972,20 +1061,22 @@ fn parse_cmap_format4(r: &Reader<'_>) -> Result<Vec<(u32, u16)>, FontError> {
     Ok(mapped)
 }
 
-/// The characters a face maps, read from its table directory and its `cmap`
-/// alone, so what a face can draw is known before the rest of it is read.
+/// What a face says of itself before its outlines are read: the characters it
+/// maps and how tall its line is.
 ///
-/// Decoded exactly as [`Face::parse`] decodes the same table, so a face covers
-/// a code precisely when the parsed face maps it.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Coverage {
+/// Decoded exactly as [`Face::parse`] decodes the same tables, so a face
+/// covers a code precisely when the parsed face maps it, and a face that
+/// parses can be surveyed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Survey {
     /// The mapped codes, as ascending, disjoint, inclusive ranges.
     ranges: Vec<(u32, u32)>,
+    vertical: VerticalMetrics,
 }
 
-/// Why a face's [`Coverage`] could not be read.
+/// Why a face could not be surveyed.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CoverageError<E> {
+pub enum SurveyError<E> {
     /// The face could not be read; asking again may succeed.
     Read(E),
     /// No buffer could be had for a table the face holds; asking again may
@@ -995,59 +1086,58 @@ pub enum CoverageError<E> {
     Malformed(FontError),
 }
 
-impl Coverage {
-    /// Read the coverage of a face `face_len` bytes long through `read`, which
-    /// fills its buffer from an offset into the face and answers how many
-    /// bytes it filled: fewer only where the face ends.
+impl Survey {
+    /// Survey a face `face_len` bytes long through `read`, which fills its
+    /// buffer from an offset into the face and answers how many bytes it
+    /// filled: fewer only where the face ends.
     ///
-    /// Reads the table directory and the `cmap` table, and nothing else.
+    /// Reads the table directory, the `cmap`, and the few bytes of `head` and
+    /// `hhea` that say how tall the line is, and nothing else.
     ///
     /// # Errors
     ///
-    /// [`CoverageError::Read`] with whatever `read` raised;
-    /// [`CoverageError::OutOfMemory`] when a table's buffer cannot be had;
-    /// [`CoverageError::Malformed`] when the directory or the `cmap` is
-    /// truncated, lies past `face_len`, or holds no format-4 subtable.
+    /// [`SurveyError::Read`] with whatever `read` raised;
+    /// [`SurveyError::OutOfMemory`] when a table's buffer cannot be had;
+    /// [`SurveyError::Malformed`] when the directory names no table the parser
+    /// needs, or one it reads is truncated, lies past `face_len`, or says what
+    /// the parser refuses.
     pub fn read<E>(
         face_len: u64,
         mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-    ) -> Result<Self, CoverageError<E>> {
+    ) -> Result<Self, SurveyError<E>> {
         let mut header = [0u8; DIRECTORY_HEADER_LEN];
         fill(&mut read, 0, &mut header)?;
         let count = Reader { data: &header }
             .u16(4)
-            .map_err(CoverageError::Malformed)?;
+            .map_err(SurveyError::Malformed)?;
         let records = read_table(
             &mut read,
             face_len,
             DIRECTORY_HEADER_LEN,
             TABLE_RECORD_LEN * usize::from(count),
         )?;
-        let mut cmap = None;
-        for record in table_records(count, &Reader { data: &records }) {
-            let record = record.map_err(CoverageError::Malformed)?;
-            if &record.tag == b"cmap" {
-                cmap = Some(record);
-            }
-        }
-        let cmap = cmap.ok_or(CoverageError::Malformed(err("missing cmap table")))?;
-        let table = read_table(&mut read, face_len, cmap.offset, cmap.length)?;
+        let tables = Tables::of(count, &Reader { data: &records }, face_len)
+            .map_err(SurveyError::Malformed)?;
+        let mut head = [0u8; VerticalMetrics::HEAD_LEN];
+        fill(&mut read, tables.head, &mut head)?;
+        let mut hhea = [0u8; VerticalMetrics::HHEA_LEN];
+        fill(&mut read, tables.hhea, &mut hhea)?;
+        let vertical = VerticalMetrics::of(&Reader { data: &head }, &Reader { data: &hhea })
+            .map_err(SurveyError::Malformed)?;
+        let (cmap, cmap_len) = tables.cmap;
+        let table = read_table(&mut read, face_len, cmap, cmap_len)?;
         let mapped =
-            parse_cmap_format4(&Reader { data: &table }).map_err(CoverageError::Malformed)?;
-        Ok(Self::of(&mapped))
+            parse_cmap_format4(&Reader { data: &table }).map_err(SurveyError::Malformed)?;
+        Ok(Self {
+            ranges: ranges_of(&mapped),
+            vertical,
+        })
     }
 
-    /// The ranges the sorted `(codepoint, glyph)` pairs `mapped` cover.
-    fn of(mapped: &[(u32, u16)]) -> Self {
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for &(code, _) in mapped {
-            match ranges.last_mut() {
-                Some((_, end)) if code <= end.saturating_add(1) => *end = (*end).max(code),
-                _ => ranges.push((code, code)),
-            }
-        }
-        ranges.shrink_to_fit();
-        Self { ranges }
+    /// How tall the face's line is.
+    #[must_use]
+    pub const fn vertical_metrics(&self) -> VerticalMetrics {
+        self.vertical
     }
 
     /// Whether the face maps `code` to a glyph.
@@ -1076,19 +1166,32 @@ impl Coverage {
     }
 }
 
+/// The ranges the sorted `(codepoint, glyph)` pairs `mapped` cover, ascending,
+/// disjoint and inclusive.
+fn ranges_of(mapped: &[(u32, u16)]) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &(code, _) in mapped {
+        match ranges.last_mut() {
+            Some((_, end)) if code <= end.saturating_add(1) => *end = (*end).max(code),
+            _ => ranges.push((code, code)),
+        }
+    }
+    ranges.shrink_to_fit();
+    ranges
+}
+
 /// Fill `buf` from `offset` through `read`, refusing a face that ends first.
 fn fill<E>(
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
-    offset: u64,
+    offset: usize,
     buf: &mut [u8],
-) -> Result<(), CoverageError<E>> {
-    let filled = read(offset, buf).map_err(CoverageError::Read)?;
+) -> Result<(), SurveyError<E>> {
+    let at = u64::try_from(offset).map_err(|_| SurveyError::Malformed(err("table offset")))?;
+    let filled = read(at, buf).map_err(SurveyError::Read)?;
     if filled == buf.len() {
         Ok(())
     } else {
-        Err(CoverageError::Malformed(err(
-            "the face ends inside a table",
-        )))
+        Err(SurveyError::Malformed(err("the face ends inside a table")))
     }
 }
 
@@ -1102,20 +1205,21 @@ fn read_table<E>(
     face_len: u64,
     offset: usize,
     length: usize,
-) -> Result<Vec<u8>, CoverageError<E>> {
-    let start = u64::try_from(offset).map_err(|_| CoverageError::Malformed(err("table offset")))?;
-    let size = u64::try_from(length).map_err(|_| CoverageError::Malformed(err("table length")))?;
-    if start.checked_add(size).is_none_or(|end| end > face_len) {
-        return Err(CoverageError::Malformed(err(
+) -> Result<Vec<u8>, SurveyError<E>> {
+    let end = offset
+        .checked_add(length)
+        .and_then(|end| u64::try_from(end).ok());
+    if end.is_none_or(|end| end > face_len) {
+        return Err(SurveyError::Malformed(err(
             "a table runs past the end of the face",
         )));
     }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
-        .map_err(|_| CoverageError::OutOfMemory)?;
+        .map_err(|_| SurveyError::OutOfMemory)?;
     bytes.resize(length, 0);
-    fill(read, start, &mut bytes)?;
+    fill(read, offset, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -1818,15 +1922,15 @@ impl CellGeometry {
     /// Returns a [`FontError`] when a metric overflows a `u32` or the derived
     /// cell is implausibly large.
     pub fn derive(face: &Face<'_>, advance: u16, em_px: u32) -> Result<Self, FontError> {
-        let units = i64::from(face.units_per_em);
+        let units = i64::from(face.vertical.units_per_em);
         let width_px = (i64::from(advance) * i64::from(em_px) + units / 2).div_euclid(units);
         let width = u32::try_from(width_px).map_err(|_| err("advance overflows the cell width"))?;
         let ceil_px = |value: i32| -> Result<u32, FontError> {
             let px = (i64::from(value) * i64::from(em_px) + units - 1).div_euclid(units);
             u32::try_from(px).map_err(|_| err("negative vertical metric"))
         };
-        let baseline = ceil_px(face.ascent)?;
-        let descent_rows = ceil_px(face.descent)?;
+        let baseline = ceil_px(face.vertical.ascent)?;
+        let descent_rows = ceil_px(face.vertical.descent)?;
         let height = baseline + descent_rows;
         if width == 0 || height == 0 || height > 64 {
             return Err(err("implausible cell geometry"));

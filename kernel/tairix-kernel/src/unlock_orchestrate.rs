@@ -41,7 +41,7 @@ use tairix_crypto::Ed25519PublicKey;
 use tairix_drv_fs_arxfs::{IntegrityLog, Keying, ARXFS};
 use tairix_drv_storage_virtio_blk::VirtioBlk;
 use tairix_kernel_core::memstats::MEM_STATS;
-use tairix_kernel_core::waitq::deadline_for;
+use tairix_kernel_core::waitq::{deadline_for, WakeKey};
 use tairix_kernel_core::{
     park_on_until, wait_now_ns, ConsoleRead, ConsoleWrite, CooperativeYield, DriverLock,
     InitSpawnCtx, NotParkable, SecretFeedback, YieldHandle, HW_TREE_WAITQ,
@@ -646,6 +646,7 @@ impl KeyArrival for HwTreeKeyArrival {
         let present = wait_now_ns().is_some_and(|now| {
             park_on_until(
                 &HW_TREE_WAITQ,
+                WakeKey::NONE,
                 deadline_for(now, KEY_SOURCE_WAIT_NS),
                 keyboard_present,
             )

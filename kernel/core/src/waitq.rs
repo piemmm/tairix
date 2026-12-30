@@ -1896,6 +1896,19 @@ pub fn app_store_wake() {
     }
 }
 
+/// The wait-queue of those waiting for a program another task is loading, and
+/// of a task loading one nobody waits for while it leaves the disk to others,
+/// each keyed by the load (`crate::launch_load`).
+pub static APP_LOAD_WAITQ: WaitQueue = WaitQueue::new();
+
+/// Wake whoever is parked on the load `key` names: it is over, or somebody now
+/// waits for it. A fail-safe no-op before the arch hook is installed.
+pub(crate) fn app_load_wake(key: WakeKey) {
+    if let Some(arch) = wait_arch() {
+        APP_LOAD_WAITQ.wake_key(arch, key);
+    }
+}
+
 /// The wait-queue holding a desktop session parked on a `SeatInput`
 /// wait-set member while its seat's keyboard and pointer channels are both
 /// empty (`plans/DISPLAY.md` D7a). Only wait-sets that actually contain a
@@ -2329,6 +2342,11 @@ static ALL_QUEUES: &[GlobalQueue] = &[
     GlobalQueue {
         queue: &APP_STORE_WAITQ,
         timed: false,
+        deferred: false,
+    },
+    GlobalQueue {
+        queue: &APP_LOAD_WAITQ,
+        timed: true,
         deferred: false,
     },
     GlobalQueue {

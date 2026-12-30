@@ -142,11 +142,13 @@ fn a_clock_that_jumped_backwards_arrives_rather_than_stalling() {
 }
 
 /// The frames counted are those something was moving towards, and the wait told is
-/// the longest between two of them: a desktop standing still waits for nothing.
+/// the longest between two of them, with when it came: a desktop standing still
+/// waits for nothing.
 #[test]
 fn only_a_frame_the_arrival_was_waiting_for_is_a_step_of_it() {
     let told = |frames: &[(u64, bool)]| {
         let mut steps = Steps {
+            began_ns: BEGAN_NS,
             dark_ns: 61_000_000,
             ..Steps::default()
         };
@@ -158,15 +160,16 @@ fn only_a_frame_the_arrival_was_waiting_for_is_a_step_of_it() {
             _ => panic!("a count"),
         })
     };
-    let of = |frames, longest| {
+    let of = |frames, longest, from| {
         [
             ("frames", frames),
             ("longest_us", longest),
+            ("longest_from_us", from),
             ("dark_us", 61_000),
         ]
     };
-    assert_eq!(told(&[]), of(0, 0));
-    assert_eq!(told(&[(0, false), (900_000, false)]), of(0, 0));
+    assert_eq!(told(&[]), of(0, 0, 0));
+    assert_eq!(told(&[(0, false), (900_000, false)]), of(0, 0, 0));
     // A fade of three steps, a second of nothing, and a dissolve of two.
     let arrival = [
         (0, true),
@@ -178,5 +181,5 @@ fn only_a_frame_the_arrival_was_waiting_for_is_a_step_of_it() {
         (1_016_700, true),
         (1_040_000, false),
     ];
-    assert_eq!(told(&arrival), of(5, 33_300));
+    assert_eq!(told(&arrival), of(5, 33_300, 16_700));
 }

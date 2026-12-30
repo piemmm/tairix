@@ -1139,15 +1139,16 @@ fn an_outline_batch_answers_a_prefix_of_a_long_run() {
     assert!(!glyphs.is_empty() && glyphs.len() <= run.len());
 }
 
-/// What a coverage read may cost `face`: its table directory and its `cmap`.
-fn coverage_bytes(face: &[u8]) -> usize {
+/// What a survey may cost `face`: its table directory, its `cmap`, and the
+/// thirty bytes that say how tall its line is.
+fn survey_bytes(face: &[u8]) -> usize {
     let count = usize::from(u16::from_be_bytes([face[4], face[5]]));
     let cmap = (0..count)
         .map(|i| 12 + 16 * i)
         .find(|&at| &face[at..at + 4] == b"cmap")
         .expect("a cmap record");
     let len = u32::from_be_bytes(face[cmap + 12..cmap + 16].try_into().expect("a u32"));
-    12 + 16 * count + usize::try_from(len).expect("a length")
+    12 + 16 * count + usize::try_from(len).expect("a length") + 30
 }
 
 const HEBREW: &str = "NotoSansHebrew-ExtraCondensed.ttf";
@@ -1192,10 +1193,81 @@ fn inter_only(mono: &[u8], hebrew: &[u8], inter: &[u8]) -> char {
         .expect("Inter maps something the others do not")
 }
 
-/// A scalar no face maps costs each fallback face its coverage alone, never
+/// The families `svc` lists, each as its key and its line box.
+fn listed(svc: &mut FontService<'_>) -> Vec<(FamilyKey, u16)> {
+    let mut reply = vec![0u8; tairix_abi::font_ipc::FONT_MAX_FAMILIES_REPLY];
+    let len = svc.families_reply(&mut reply).expect("listed");
+    let list = tairix_abi::font_ipc::decode_families_reply(&reply[..len]).expect("decodes");
+    list.entries()
+        .iter()
+        .map(|entry| (entry.key, entry.line_box()))
+        .collect()
+}
+
+/// Listing the families costs each primary face its survey, once, and its
+/// fallbacks nothing: a desktop lists them as it starts, and reading megabytes
+/// of faces it does not draw with would hold its first picture back.
+#[test]
+fn listing_the_families_reads_no_face_whole() {
+    let (mono, hebrew, inter) = (
+        asset("mono/Inconsolata-EX.ttf"),
+        asset("mono/NotoSansHebrew-ExtraCondensed.ttf"),
+        asset("inter/Inter-Variable.ttf"),
+    );
+    let mut store = tallied_store(&mono, &hebrew, &inter);
+    let mut svc = discover_roomy_from(&mut store);
+    let key = FamilyKey::new("mono").expect("a key");
+    // Inconsolata EX's `hhea` is 939 up and 198 down on a 1024-unit em.
+    for ask in 0..2 {
+        assert_eq!(listed(&mut svc), [(key, 1110)], "ask {ask}");
+    }
+    let tally = store.tally("Inconsolata-EX.ttf");
+    assert_eq!(tally.loads, 0);
+    assert_eq!(tally.read, survey_bytes(&mono), "once");
+    for face in [HEBREW, INTER] {
+        assert_eq!(store.tally(face), Tally::default(), "{face} is not read");
+    }
+
+    request_glyph(&mut svc, key, 'A', 28, FontWeight::REGULAR).expect("drawn");
+    let drawn = store.tally("Inconsolata-EX.ttf");
+    assert_eq!((drawn.loads, drawn.read), (1, tally.read));
+    assert_eq!(listed(&mut svc), [(key, 1110)], "as the face itself says");
+}
+
+/// A family whose face cannot be read just now is left out of this list and
+/// tried for the next; one whose face will never draw is never listed.
+#[test]
+fn a_family_whose_face_cannot_be_surveyed_is_not_listed() {
+    let (mono, hebrew, inter) = (
+        asset("mono/Inconsolata-EX.ttf"),
+        asset("mono/NotoSansHebrew-ExtraCondensed.ttf"),
+        asset("inter/Inter-Variable.ttf"),
+    );
+    let mut store = tallied_store(&mono, &hebrew, &inter);
+    let mut svc = discover_roomy_from(&mut store);
+    let key = FamilyKey::new("mono").expect("a key");
+    store.refuse("Inconsolata-EX.ttf", 1);
+    assert_eq!(listed(&mut svc), [], "refused");
+    assert_eq!(listed(&mut svc), [], "its backoff");
+    assert_eq!(listed(&mut svc), [(key, 1110)]);
+
+    let mut unmapped = mono.clone();
+    let count = usize::from(u16::from_be_bytes([mono[4], mono[5]]));
+    let glyf = (0..count)
+        .map(|i| 12 + 16 * i)
+        .find(|&at| &mono[at..at + 4] == b"glyf")
+        .expect("a glyf record");
+    unmapped[glyf..glyf + 4].copy_from_slice(b"none");
+    let mut store = tallied_store(&unmapped, &hebrew, &inter);
+    let mut svc = discover_roomy_from(&mut store);
+    assert_eq!(listed(&mut svc), []);
+    assert_eq!(store.tally("Inconsolata-EX.ttf").loads, 0);
+}
+
+/// A scalar no face maps costs each fallback face its survey alone, never
 /// the whole face, before its U+FFFD.
 #[test]
-fn a_scalar_no_face_maps_costs_each_fallback_face_its_coverage_alone() {
+fn a_scalar_no_face_maps_costs_each_fallback_face_its_survey_alone() {
     let (mono, hebrew, inter) = (
         asset("mono/Inconsolata-EX.ttf"),
         asset("mono/NotoSansHebrew-ExtraCondensed.ttf"),
@@ -1210,11 +1282,7 @@ fn a_scalar_no_face_maps_costs_each_fallback_face_its_coverage_alone() {
     for (face, bytes) in [(HEBREW, &hebrew), (INTER, &inter)] {
         let tally = store.tally(face);
         assert_eq!(tally.loads, 0, "{face} is never read whole");
-        assert_eq!(
-            tally.read,
-            coverage_bytes(bytes),
-            "{face}: its directory and cmap, once"
-        );
+        assert_eq!(tally.read, survey_bytes(bytes), "{face}: its survey, once");
     }
 
     let only = inter_only(&mono, &hebrew, &inter);
@@ -1418,7 +1486,7 @@ fn a_scalar_that_draws_nothing_is_answered_empty_without_consulting_a_face() {
 /// meanwhile with a replacement the client would keep as the scalar's glyph:
 /// the scalar is refused, and the face read again once its backoff allows.
 #[test]
-fn a_coverage_read_that_failed_is_refused_meanwhile_and_tried_again() {
+fn a_survey_that_failed_is_refused_meanwhile_and_tried_again() {
     let (mono, hebrew, inter) = (
         asset("mono/Inconsolata-EX.ttf"),
         asset("mono/NotoSansHebrew-ExtraCondensed.ttf"),
@@ -1439,7 +1507,7 @@ fn a_coverage_read_that_failed_is_refused_meanwhile_and_tried_again() {
     }
     assert_eq!(store.tally(INTER).loads, 0);
     request_glyph(&mut svc, key, only, 28, FontWeight::REGULAR).expect("from Inter");
-    assert_eq!(store.tally(INTER).loads, 1, "the coverage was read again");
+    assert_eq!(store.tally(INTER).loads, 1, "it was surveyed again");
 }
 
 /// A face that goes on failing is read at doubling intervals of asks rather

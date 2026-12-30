@@ -84,7 +84,7 @@ use crate::audit::{self, AuditEvent};
 use crate::fswatch::ClaimRef;
 use crate::wallclock::WallClockSource;
 
-use super::blkmeter::VolumeIoSource;
+use super::blkmeter::{BlkIoStatsAtomic, VolumeIoSource};
 use super::served::ServedState;
 
 use super::delegate::{
@@ -1143,6 +1143,13 @@ impl<F: FilesystemWrite + Send + 'static> LateFilesystem<F> {
     /// (fail closed — nothing is attached).
     pub fn set_io_source(&self, handle: DriverHandle, io: VolumeIoSource) -> Result<(), Errno> {
         self.relisted(handle, |entry| entry.io = Some(io)).map(drop)
+    }
+
+    /// The service counters of the disk the registration `instance` is on.
+    fn disk_stats(&self, instance: u64) -> Option<Arc<BlkIoStatsAtomic>> {
+        let drivers = self.drivers.lock();
+        let source = drivers.by_instance(instance)?.io.as_ref()?;
+        Some(Arc::clone(&source.stats))
     }
 
     /// Apply `change` to the entry registered for `handle`, telling the mount
@@ -3335,6 +3342,12 @@ where
         self.with_node(node, who, |mut held, cred, _| {
             held.read(cred, !who.granted, offset, buf)
         })
+    }
+
+    fn await_quiet(&self, node: &NodeHandle, park: &dyn Fn(u64) -> bool) {
+        if let Some(stats) = self.mount.disk_stats(node.node.instance()) {
+            stats.await_quiet(park);
+        }
     }
 
     fn write_node(

@@ -218,6 +218,7 @@ extern "C" {
 #define TAIRIX_SYS_SHM_SYNC 191u
 #define TAIRIX_SYS_SHM_LIVES 192u
 #define TAIRIX_SYS_SEAT_GIVE 193u
+#define TAIRIX_SYS_SPAWN_PREPARE 194u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -1135,6 +1136,7 @@ int32_t tairix_sys_dma_region_unmap(uint64_t a0, uint64_t a1);
 uint64_t tairix_sys_shm_sync(uint64_t a0, uint64_t a1, uintptr_t a2);
 int32_t tairix_sys_shm_lives(uint64_t a0);
 int32_t tairix_sys_seat_give(uint64_t a0, int64_t a1);
+int32_t tairix_sys_spawn_prepare(void * a0, uintptr_t a1);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -677,6 +677,13 @@ pub trait FilesystemService: Send + Sync {
         Err(Errno::NotImplemented)
     }
 
+    /// Wait until the disk `node` is on has been left alone for a moment, so a
+    /// read nobody is waiting for never keeps one somebody is: `park` sleeps
+    /// until the instant it is given, and answers whether the wait goes on. A
+    /// volume on no disk the kernel meters is always quiet, which the default
+    /// is.
+    fn await_quiet(&self, _node: &NodeHandle, _park: &dyn Fn(u64) -> bool) {}
+
     /// Write `data` to the node at byte `offset`, or at its current end when
     /// `append`, as `who`, returning the number of bytes written.
     ///

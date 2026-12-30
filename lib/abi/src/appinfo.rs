@@ -594,6 +594,19 @@ pub const DATETIME_RUN_PATH: &str = "/System/Components/datetime.app/Run";
 /// session authority starts for a graphical round.
 pub const GREETER_RUN_PATH: &str = "/System/Services/greeter.app/Run";
 
+/// The entry point of the Switchboard monitor the session starts, whose
+/// summaries feed the taskbar's tray capsule.
+pub const SWITCHBOARD_RUN_PATH: &str = "/System/Services/switchboard.app/Run";
+
+/// What a graphical login starts, in that order: the login screen, the desktop,
+/// and the two programs a desktop comes up with.
+pub const GRAPHICAL_LOGIN_PROGRAMS: [&str; 4] = [
+    GREETER_RUN_PATH,
+    DESKTOP_RUN_PATH,
+    SWITCHBOARD_RUN_PATH,
+    FILES_RUN_PATH,
+];
+
 /// The directory-name suffix every application bundle carries
 /// (`<name>.app`). Command resolution appends it to a bare command word and
 /// recognises it on an explicitly-typed bundle name (`plans/APPS.md` §9).

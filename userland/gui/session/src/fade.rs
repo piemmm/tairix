@@ -83,11 +83,14 @@ pub struct ScreenFade {
 /// in.
 #[derive(Default)]
 struct Steps {
+    began_ns: u64,
     /// How long the screen had stood dark before the first.
     dark_ns: u64,
     shown: u64,
-    /// The longest one was waited for after the one before.
+    /// The longest one was waited for after the one before, and how long after
+    /// they began that wait did.
     longest_ns: u64,
+    longest_from_ns: u64,
     /// When the last frame reached the display, while what it showed had further to
     /// go. A frame after one that had not is no step: nothing was waiting for it.
     moving_since_ns: Option<u64>,
@@ -97,15 +100,20 @@ impl Steps {
     fn note(&mut self, now_ns: u64, moving: bool) {
         if let Some(last) = self.moving_since_ns {
             self.shown += 1;
-            self.longest_ns = self.longest_ns.max(now_ns.saturating_sub(last));
+            let waited = now_ns.saturating_sub(last);
+            if waited > self.longest_ns {
+                self.longest_ns = waited;
+                self.longest_from_ns = last.saturating_sub(self.began_ns);
+            }
         }
         self.moving_since_ns = moving.then_some(now_ns);
     }
 
-    fn fields(&self) -> [Field<'static>; 3] {
+    fn fields(&self) -> [Field<'static>; 4] {
         [
             ("frames", self.shown),
             ("longest_us", self.longest_ns / 1000),
+            ("longest_from_us", self.longest_from_ns / 1000),
             ("dark_us", self.dark_ns / 1000),
         ]
         .map(|(key, value)| Field {
@@ -148,6 +156,7 @@ impl ScreenFade {
     pub fn arrive(&mut self, now_ns: u64, compositor: &mut Compositor) {
         self.announced = false;
         self.steps = Steps {
+            began_ns: now_ns,
             dark_ns: now_ns.saturating_sub(self.taken_ns),
             ..Steps::default()
         };

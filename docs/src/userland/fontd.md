@@ -82,11 +82,13 @@ face — which matters on a small machine, where the shipped CJK companions are
 tens of megabytes. What is retained is bounded by the store's own size, not by
 anything a caller can grow.
 
-**Whether a face is worth reading is known from its `cmap` alone.** Before a
-face is read whole, only its table directory and `cmap` are read, by position
-(`tairix_fontface::Coverage`, decoded exactly as the face parser decodes the
-same table). A scalar the face does not map therefore costs it no more than
-that: tens of kilobytes where the face is megabytes. A read that fails is tried
+**Whether a face is worth reading, and how tall its line is, are known from what
+it says of itself.** Before a face is read whole, only its table directory, its
+`cmap` and thirty bytes of its `head` and `hhea` are read, by position
+(`tairix_fontface::Survey`, decoded exactly as the face parser decodes the
+same tables). A scalar the face does not map therefore costs it no more than
+that, tens of kilobytes where the face is megabytes, and neither does listing the
+installed families, which every desktop asks for as it starts. A read that fails is tried
 again rather than remembered as "covers nothing", at doubling intervals of
 asks while it goes on failing, and a handle whose whole read failed is kept for
 the next try; only a face that does not parse, or could not be opened, is set
@@ -297,7 +299,7 @@ The weight is part of the service's cache key, so each
 
 `fontd` ships as a signed `/System/Services/fontd.app` bundle — a service is an
 app (§16.2, §16.5). It is **not** a boot-floor service: text rendering is only
-needed by the graphical desktop, so a headless or text-only system never runs
+needed by the graphical desktop, so a headless system never runs
 it (headless-first, §17.3). PID 1 **registers** it on-demand (the `ondemand`
 directive in the startup description) and starts nothing; the service manager
 activates it the first time a client asks to connect to it, and idle-stops it
@@ -305,10 +307,16 @@ once the last client has gone (`plans/NEW-SERVICEMANAGER.md` SVC-4/SVC-5).
 Nothing on a headless machine ever asks, so nothing ever starts it — the
 guarantee is structural rather than a condition somebody has to assert.
 
-The client side of that handshake lives in exactly one place: `lib/font`
-connects through the service manager's activation endpoint before it sends its
-first request, so every graphical consumer inherits the ordering without its
-own handshake. Because the manager holds that call until `fontd` announces it
+Where a login screen is installed, `login` asks for it while the machine waits for
+its root, and lets it go at once ([login](login.md)). Looking through the store
+costs a dozen and more lookups on the disk, a quarter of a second on a card, which
+the login screen would otherwise wait for before its first word. It idles for the
+manager's linger, and the login screen's own connection keeps it; on a machine that
+logs in as text it ends.
+
+`lib/font` connects through the service manager's activation endpoint
+(`tairix_rt::services`) before it sends its first request, so every graphical
+consumer inherits the ordering without its own handshake. Because the manager holds that call until `fontd` announces it
 has bound `FONT_ENDPOINT`, a consumer can no longer race the bind and paint
 textless frames.
 
@@ -329,7 +337,7 @@ the compiled-in program registry on x86_64/riscv64 until those ports' on-disk
 storage floors land.
 
 > Note: activating `fontd` on demand (rather than as an init boot service) is
-> the headless-first-correct design in its own right — a text-only or headless
+> the headless-first-correct design in its own right — a headless
 > system never needs a font renderer. An earlier concern that a 5th concurrent
 > boot service crashed the kernel (D18 in `plans/OPEN-DEFECTS.md`) was
 > investigated and found non-reproducing once this service's ~10 MB payload was
