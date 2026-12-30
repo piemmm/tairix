@@ -2040,6 +2040,8 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::Moved { .. }
             | WindowEvent::Restacked { .. }
             | WindowEvent::ScrollRequested { .. }

@@ -33,7 +33,7 @@ use tairix_abi::window_ipc::{
     APP_MENU_MAX_TOTAL_ROWS, DESKTOP_LAYER_MAX_PER_CLIENT, HAND_OVER_RUN_PATH_MAX,
     TOOLTIP_TEXT_MAX, WINDOW_FOLDER_PICK_MAX, WINDOW_MAX_OPEN_TARGETS, WINDOW_TITLE_MAX,
 };
-use tairix_abi::window_ipc::{AttachedOn, MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{AttachedOn, LentRegions, MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::{BundleId, CapabilityId, Errno, PublisherId};
 use tairix_display::{FrameRegion, SharedFrame, ShmMapper};
 use tairix_geometry::{Point, Rect, Region, Scale};
@@ -64,11 +64,14 @@ use crate::server::{
     WindowServer, WindowSizeState, WindowSizing, CLIENT_WINDOWS_MAX, WINDOW_REPLY_MAX,
 };
 
-/// 4×3 BGRA test surface, stride == one scanline.
+#[path = "lent_tests.rs"]
+pub(crate) mod lent;
+
 /// An activation minted while none of the engine's windows held the keyboard,
 /// which is where the test host's keyboard starts.
 const GRANTED: Activation = Activation::Granted { focus: None };
 
+/// 4×3 BGRA test surface, stride == one scanline.
 const SURFACE: DisplayMode = DisplayMode {
     width_px: 4,
     height_px: 3,
@@ -359,11 +362,19 @@ const SERVER: ProcId = ProcId::from_raw([0x5D; PROC_ID_LEN]);
 
 /// A mapped region backed by a `Vec` with deterministic per-handle
 /// content, so a presented frame slice is checkable byte for byte.
-struct MockRegion(Vec<u8>);
+struct MockRegion {
+    bytes: Vec<u8>,
+    settled: Arc<AtomicU64>,
+}
 
 impl FrameRegion for MockRegion {
     fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    fn settle(&self) -> Result<(), Errno> {
+        self.settled.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -372,6 +383,8 @@ struct MockMapper {
     /// Each region's length and, when a test binds it, the client that
     /// granted it: the kernel maps it for no other.
     regions: BTreeMap<u64, (usize, Option<ProcId>)>,
+    /// How often one of its regions was settled.
+    settled: Arc<AtomicU64>,
 }
 
 impl MockMapper {
@@ -381,6 +394,7 @@ impl MockMapper {
                 .iter()
                 .map(|&(handle, len)| (handle, (len, None)))
                 .collect(),
+            settled: Arc::default(),
         }
     }
 
@@ -391,6 +405,7 @@ impl MockMapper {
                 .iter()
                 .map(|&(handle, len, grantor)| (handle, (len, Some(grantor))))
                 .collect(),
+            settled: Arc::default(),
         }
     }
 }
@@ -412,9 +427,10 @@ impl ShmMapper for MockMapper {
         if len < want || pages(len) > pages(want) {
             return Err(Errno::LengthOutOfRange);
         }
-        Ok(MockRegion(
-            (0..len).map(|i| region_byte(handle, i)).collect(),
-        ))
+        Ok(MockRegion {
+            bytes: (0..len).map(|i| region_byte(handle, i)).collect(),
+            settled: Arc::clone(&self.settled),
+        })
     }
 }
 
@@ -554,7 +570,9 @@ pub(crate) struct RecordingHost {
     refuse_terrain: Option<Errno>,
     pub(crate) presented: Vec<(u64, Vec<u8>, DamageList)>,
     /// The frame last shown, as the latch shared it.
-    shown: BTreeMap<u64, SharedFrame>,
+    pub(crate) shown: BTreeMap<u64, SharedFrame>,
+    /// How far apart its rows were said to be.
+    strides: BTreeMap<u64, u32>,
     /// Every view shown: the window, the view, its rows and what changed.
     views_presented: Vec<(u64, WindowView, Vec<u8>, DamageList)>,
     /// The view each resize carried.
@@ -725,6 +743,7 @@ impl Default for RecordingHost {
             refuse_terrain: None,
             presented: Vec::new(),
             shown: BTreeMap::new(),
+            strides: BTreeMap::new(),
             views_presented: Vec::new(),
             resized_views: Vec::new(),
             refuse_frames: None,
@@ -828,13 +847,14 @@ impl FrameHost for RecordingHost {
     fn window_presented(
         &mut self,
         window_id: u64,
-        _surface: &DisplayMode,
+        surface: &DisplayMode,
         frame: &SharedFrame,
         damage: &Region,
     ) -> Result<(), Errno> {
         if let Some(errno) = self.refuse_frames {
             return Err(errno);
         }
+        self.strides.insert(window_id, surface.stride_bytes);
         let changed = damage.rects().iter().filter_map(tairix_display::as_damage);
         if let Some(changed) = DamageList::fitted(changed) {
             self.presented
@@ -1998,7 +2018,7 @@ fn request_frame(request: &WindowRequest) -> alloc::vec::Vec<u8> {
 fn replied(served: Served) -> usize {
     match served {
         Served::Reply(len) => len,
-        Served::Withheld => panic!("only a present replacing an unshown frame is withheld"),
+        Served::Withheld => panic!("answered at once"),
     }
 }
 
@@ -2115,6 +2135,14 @@ impl RegionSource for TestRegions {
     fn grant_region(&mut self, len: usize) -> Result<(Vec<u8>, u64), Errno> {
         let handle = self.next.fetch_add(1, Ordering::Relaxed);
         Ok((alloc::vec![0; len], handle))
+    }
+
+    fn take_frames(&mut self, _: u64) -> Result<LentRegions, Errno> {
+        Err(Errno::NotSupported)
+    }
+
+    fn return_frames(&mut self, _: u64, _: u64) -> Result<(), Errno> {
+        Err(Errno::NotFound)
     }
 }
 

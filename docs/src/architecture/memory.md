@@ -790,21 +790,27 @@ the port cannot — and records
 it in the shared-region registry (`kernel/core::sharedreg`) like any other
 region — except that every mapping of it, the creator's and each grantee's,
 is as its device snoops (`SharedMemory::dma`): ordinary memory for one that
-does (`SharedMemory::DmaSnooped`), `DMA_COHERENT` (`SharedMemory::DmaCoherent`)
-for one that does not, so no mapping can hold a line the device never sees,
-and either way marked `MapFlags::DMA`. The region reserves room in the creator's node
+does (`SharedMemory::DmaSnooped`); and for one that does not, as its driver asked,
+`DMA_COHERENT` (`SharedMemory::DmaCoherent`), so no mapping can hold a line the
+device never sees, or ordinary memory whose bytes each side settles
+(`SharedMemory::DmaSettled`, `shm_sync`). All are
+marked `MapFlags::DMA`. The region reserves room in the creator's node
 quarantine at creation, and returns it when freed. The creator's own unmap is its word
 that its device is done with the region, exactly as `dma_free` is for a
 carve, so a driver keeps its mapping while its device may master the
 region. Should the creator end — however it ends — still mapping it, the
 region is orphaned: the last unmap anywhere scrubs its frames and hands them
 to that quarantine rather than to the allocator, because the device the
-driver programmed may still be mastering them. The syscall contract is in
-[the syscall reference](syscalls.md); the design is `plans/SOUND.md` SND5b.
+driver programmed may still be mastering them. The registry files what each
+running process carved and parts it from them as it ends, so a later process given
+the same number is never taken for the device's driver. A region outlives its
+creator's own mapping while anyone else holds it, and `shm_lives` tells the creator
+when nobody does. The syscall contract is in [the syscall reference](syscalls.md);
+the design is `plans/SOUND.md` SND5b.
 
 **A region a process made can be lent to a driver's device.** The other way
-about, `dma_region_map` maps a region the driver was delegated into its
-translated device, beside every mapping the region has and into none of the
+about, `dma_region_map` maps a region the driver was delegated, on terms that let a
+device have it (`ShareTerms`), into its translated device, beside every mapping the region has and into none of the
 driver's own (`sharedreg::map_device`). The registry counts the device as it
 counts a process: the frames are freed when the last of both has let go, a
 device having let go once its unit confirms it. The region's mappings stay as
@@ -812,8 +818,8 @@ they were made, cached, so one lent to a device that snoops no cache is cleaned
 through the direct map before the device is given it — refused where the port's
 map can clean nothing (`PhysMap::cleans_caches`) — and each side sees what the
 other wrote once `shm_sync` has cleaned and dropped those lines, then or after
-the device is gone. A region made for DMA already, mapped `DMA_COHERENT`, needs
-neither.
+the device is gone. A region carved for DMA was cleaned as it was made, and one
+mapped `DMA_COHERENT` is settled by nobody.
 
 One lock guards the registry, and what each process has there, a driver by its
 clients' asking, is found by where it lies and by which region it is, never by a

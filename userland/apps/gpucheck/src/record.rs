@@ -1,7 +1,7 @@
 //! What `gpucheck` records in the system log beside what it prints, so what a
 //! board's serial line carries says all the check found: a record for each GPU
-//! that agrees, each thing one differs in, the frames shown, and why a check
-//! stopped short, its text whole.
+//! that agrees, each thing one differs in, the frames shown, each thing one is
+//! timed at, and why a check stopped short, its text whole.
 
 use tairix_abi::LOG_FIELD_TEXT_MAX;
 use tairix_log::{log, Event, EventId, Field, FieldValue, Level, Sink};
@@ -28,6 +28,11 @@ pub const UNSEEN_MESSAGE: &str = "gpucheck: the screen did not show every frame 
 pub const STOPPED: EventId = EventId(44_005);
 /// [`STOPPED`]'s message.
 pub const STOPPED_MESSAGE: &str = "gpucheck: the check stopped short";
+/// A served GPU was timed: its node, and one thing it takes so long over, or those
+/// it states it cannot run.
+pub const TIMED: EventId = EventId(44_006);
+/// [`TIMED`]'s message.
+pub const TIMED_MESSAGE: &str = "gpucheck: a GPU was timed";
 
 /// The keys a record's text goes under, a part to each where one field holds
 /// less than the whole.
@@ -40,7 +45,7 @@ pub fn agreed<S: Sink + ?Sized>(sink: &S, node: u32, said: &str) {
     record(
         sink,
         (Level::Info, AGREED, AGREED_MESSAGE),
-        Some(of_node(node)),
+        &[of_node(node)],
         said,
     );
 }
@@ -54,44 +59,66 @@ const fn of_node(node: u32) -> (&'static str, FieldValue<'static>) {
 /// names none, differed in, as `said` says.
 pub fn differed<S: Sink + ?Sized>(sink: &S, node: Option<u32>, said: &str) {
     let what = (Level::Error, DIFFERED, DIFFERED_MESSAGE);
-    record(sink, what, node.map(of_node), said);
+    record(sink, what, node.map(of_node).as_slice(), said);
 }
 
 /// Record what became of the frames presented, as `said` says: whether the
-/// screen showed `every` one, and whether the device wrote every one `in_place`,
-/// in the window's own memory, rather than any being copied there.
-pub fn presented<S: Sink + ?Sized>(sink: &S, (every, in_place): (bool, bool), said: &str) {
+/// screen showed `every` one, whether the device wrote every one `in_place`,
+/// in the window's own memory or the display's, rather than any being copied
+/// there, and how many were the display's own frames `lent` to the window, which it
+/// showed where they lie.
+pub fn presented<S: Sink + ?Sized>(
+    sink: &S,
+    (every, in_place, lent): (bool, bool, u64),
+    said: &str,
+) {
     let what = if every {
         (Level::Info, SHOWN, SHOWN_MESSAGE)
     } else {
         (Level::Error, UNSEEN, UNSEEN_MESSAGE)
     };
-    let written = ("in_place", FieldValue::Bool(in_place));
-    record(sink, what, Some(written), said);
+    let written = [
+        ("in_place", FieldValue::Bool(in_place)),
+        ("lent", FieldValue::UnsignedInt(lent)),
+    ];
+    record(sink, what, &written, said);
+}
+
+/// Record what the GPU of hardware node `node` was timed at, as `said` says.
+pub fn timed<S: Sink + ?Sized>(sink: &S, node: u32, said: &str) {
+    record(
+        sink,
+        (Level::Info, TIMED, TIMED_MESSAGE),
+        &[of_node(node)],
+        said,
+    );
 }
 
 /// Record that the check stopped short, as `said` says.
 pub fn stopped<S: Sink + ?Sized>(sink: &S, said: &str) {
-    record(sink, (Level::Error, STOPPED, STOPPED_MESSAGE), None, said);
+    record(sink, (Level::Error, STOPPED, STOPPED_MESSAGE), &[], said);
 }
 
-/// Record `text` whole, after the field `first` where there is one: in as many
-/// fields as it takes, and as many records where one holds no more.
+/// The most fields a record carries before its text.
+const FIRST_MAX: usize = 2;
+
+/// Record `text` whole, after the fields `first`, [`FIRST_MAX`] of them at most: in
+/// as many fields as it takes, and as many records where one holds no more.
 fn record<S: Sink + ?Sized>(
     sink: &S,
     (level, id, message): (Level, EventId, &str),
-    first: Option<(&'static str, FieldValue<'_>)>,
+    first: &[(&'static str, FieldValue<'_>)],
     text: &str,
 ) {
     let mut rest = text;
     loop {
-        let mut fields = [Field::UNSET; 1 + TEXT_KEYS.len()];
+        let mut fields = [Field::UNSET; FIRST_MAX + TEXT_KEYS.len()];
         let mut taken = 0;
         let mut push = |key, value| {
             fields[taken] = Field { key, value };
             taken += 1;
         };
-        if let Some((key, value)) = first {
+        for &(key, value) in first.iter().take(FIRST_MAX) {
             push(key, value);
         }
         for key in TEXT_KEYS {

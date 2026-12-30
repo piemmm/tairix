@@ -217,7 +217,8 @@ flags (bits 3:0).
   a request line naming its own endpoint, or an MMIO window.
 - **`shm_create_dma`** carves a channel's buffer below the controller's own
   `Dma` window and the engines' 32-bit reach, mapped coherent in every process
-  that maps it, and returns the bus address the controller programs;
+  that maps it (`DmaCaching::Coherent`), and returns the bus address the controller
+  programs;
   **`shm_grant_peer`** mints that buffer to the client whose call is being
   served. The driver narrows its runtime host to the same reach, so the
   control-block chains it carves are placed within it too.

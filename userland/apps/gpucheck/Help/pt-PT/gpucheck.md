@@ -9,6 +9,8 @@ desenha, e um kernel fornecido por si
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -92,6 +94,18 @@ uma vez por fotograma até se premir Escape ou se fechar a janela, e
 depois imprime quantos fotogramas apresentou, o que os desenhou e se o
 ecrã os mostrou todos.
 
+Com `--time`, o comando mede em vez disso quanto tempo demora cada GPU:
+a preencher e a copiar 8 MiB de memória; a copiar uma imagem de 1920 por
+1080 píxeis para a memória, a partir da memória e para outra imagem, e a
+limpar uma; a pousar uma superfície translúcida sobre outra, como faz o
+ambiente de trabalho, e a desenhar uma imagem sobre outra; e a fazer o
+menor trabalho que existe, que é o que custa qualquer trabalho. De cada
+coisa imprime quanto tempo demora uma, a mediana de cinco medições, e
+quanto isso dá por segundo; indica pelo nome o que uma GPU não executa.
+Nenhum tempo está errado: servem para comparar uma GPU com outra, ou a
+mesma de uma versão do sistema para a seguinte. Os outros programas que
+desenhem entretanto partilham a GPU e prolongam os tempos.
+
 Com `--shader`, o comando executa em vez disso um programa fornecido por
 si: o kernel de computação contido em FILE, escrito em WGSL ou compilado
 para SPIR-V, duas formas que se distinguem pelo início do ficheiro. O
@@ -118,6 +132,8 @@ que nada mais serviu depois de o ter abandonado.
 
 - `--present` — mostrar a imagem em ecrã inteiro e verificar que o ecrã
   mostrou cada fotograma apresentado.
+- `--time` — medir quanto tempo demora cada GPU servida a preencher,
+  copiar, limpar e desenhar.
 - `--shader FILE` — executar o kernel de computação contido em FILE,
   código WGSL ou módulo SPIR-V, em cada GPU servida e no dispositivo de
   software.
@@ -130,6 +146,7 @@ que nada mais serviu depois de o ter abandonado.
 - `gpucheck` — verificar cada GPU servida.
 - `gpucheck --present` — mostrar a imagem em ecrã inteiro; premir Escape
   para parar.
+- `gpucheck --time` — medir os tempos de cada GPU servida.
 - `gpucheck --shader double.wgsl` — executar um kernel WGSL sobre
   256 palavras em cada GPU servida.
 - `gpucheck --shader kernel.spv --words 4096` — executar um kernel
@@ -138,16 +155,17 @@ que nada mais serviu depois de o ter abandonado.
 ## EXIT STATUS
 
 - `0` — cada GPU servida concordou com o dispositivo de software; com
-  `--present`, o ecrã mostrou cada fotograma apresentado; com
-  `--shader`, cada GPU servida concordou com o dispositivo de software
-  quanto ao kernel.
+  `--present`, o ecrã mostrou cada fotograma apresentado; com `--time`,
+  foram medidos os tempos de cada GPU servida; com `--shader`, cada GPU
+  servida concordou com o dispositivo de software quanto ao kernel.
 - `1` — uma GPU diferiu ou não pôde ser contactada, nenhuma GPU é
   servida, as GPU servidas não puderam ser listadas, ou o dispositivo de
   software não pôde executar o trabalho; com `--present`, um fotograma
   não foi mostrado, nenhum foi apresentado, ou a janela ou o dispositivo
-  recusou um passo; com `--shader`, o ficheiro não pôde ser lido, o
-  kernel foi recusado, ou uma GPU diferiu. Uma linha de comandos não
-  compreendida também termina com `1`.
+  recusou um passo; com `--time`, uma GPU recusou parte do trabalho; com
+  `--shader`, o ficheiro não pôde ser lido, o kernel foi recusado, ou
+  uma GPU diferiu. Uma linha de comandos não compreendida também termina
+  com `1`.
 
 ## ENVIRONMENT
 

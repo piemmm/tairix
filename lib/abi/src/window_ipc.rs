@@ -55,6 +55,7 @@ mod alert;
 mod chain;
 mod guestdrag;
 mod hosted;
+mod lent;
 mod symbol;
 mod task;
 
@@ -66,6 +67,10 @@ pub use guestdrag::{
 };
 pub use hosted::{
     HostedPicture, HostedSlot, SlotPress, HOSTED_SLOTS_MAX, HOSTED_SLOT_PICTURE_MAX_SIDE,
+};
+pub use lent::{
+    decode_lent_regions_reply, encode_lent_regions_reply, LentRegions, WINDOW_LENT_REPLY_LEN,
+    WINDOW_LENT_REQUEST_MAX,
 };
 pub use symbol::AppMenuSymbol;
 
@@ -3382,7 +3387,8 @@ pub enum WindowRequest {
     Present {
         /// The window being presented (from the `Create` reply).
         window_id: u64,
-        /// Index of the frame inside the window's region.
+        /// Index of the frame inside the window's region, or past its last, that
+        /// of one it was lent ([`Self::TakeFrames`]).
         frame_index: u32,
         /// The client's number for this present: nonzero and above every
         /// serial the window presented before, or the present is refused.
@@ -3390,6 +3396,28 @@ pub enum WindowRequest {
         /// The changed rectangles, each non-empty: the edits themselves, so
         /// the session recomposes what moved rather than the box spanning it.
         damage: DamageList,
+    },
+    /// Take the frames the desktop offered window `window_id`
+    /// ([`WindowEvent::FramesOffered`]), for the caller's device to draw in: the
+    /// display shows them where they lie, every pixel opaque.
+    ///
+    /// Presents may name them from the answer on, as the frames after the window's
+    /// own: the first lent is the one past its region's last. Each present's answer
+    /// hands over the next of whichever of the two its frame is one of. They are the
+    /// window's until it is told [`WindowEvent::FramesTaken`], gives them back or is
+    /// [resized](Self::Resize), and a present naming one after that is refused as one
+    /// naming no frame of the window's is.
+    TakeFrames {
+        /// The window (from the `Create` reply).
+        window_id: u64,
+    },
+    /// Give back the frames of set `set`, which window `window_id` was lent: its
+    /// presents name its own from now on.
+    ReturnFrames {
+        /// The window (from the `Create` reply).
+        window_id: u64,
+        /// The set given back.
+        set: u64,
     },
     /// Close window `window_id`, tearing down its region mapping and its
     /// taskbar entry.
@@ -5569,6 +5597,7 @@ impl WindowRequest {
                 hosted::wire_len(self)
             }
             Self::CarryHostedDrag(_) | Self::DropHostedDrag { .. } => guestdrag::wire_len(self),
+            Self::TakeFrames { .. } | Self::ReturnFrames { .. } => lent::wire_len(self),
             Self::RevealDocument { .. } => REVEAL_DOCUMENT_WIRE_LEN,
             Self::HandOverLaunch {
                 ref run_path,
@@ -5771,6 +5800,8 @@ impl WindowRequest {
             Self::SetWindowSlot { .. } => hosted::OP_SET_WINDOW_SLOT,
             Self::CarryHostedDrag(_) => guestdrag::OP_CARRY_HOSTED_DRAG,
             Self::DropHostedDrag { .. } => guestdrag::OP_DROP_HOSTED_DRAG,
+            Self::TakeFrames { .. } => lent::OP_TAKE_FRAMES,
+            Self::ReturnFrames { .. } => lent::OP_RETURN_FRAMES,
             Self::OpenMenu { anchor, .. } => {
                 chain::sent_as(anchor.owner(), OP_OPEN_MENU, chain::OP_OPEN_SLOT_MENU)
             }
@@ -5976,6 +6007,23 @@ impl WindowRequest {
         }
     }
 
+    /// Write an [`Self::OpenAlert`]'s operands. A no-op for any other request.
+    fn write_open_alert_operands(&self, out: &mut [u8]) {
+        let Self::OpenAlert {
+            alert_id,
+            event_endpoint,
+            owner_window_id,
+            ref alert,
+        } = *self
+        else {
+            return;
+        };
+        put_u64(out, 8, event_endpoint);
+        put_u64(out, OPEN_ALERT_OWNER_OFFSET, owner_window_id);
+        put_u64(out, OPEN_ALERT_ID_OFFSET, alert_id);
+        alert::write(&mut out[OPEN_ALERT_SPEC_OFFSET..], alert);
+    }
+
     /// Write `self`'s operand block into the already-headed frame `out`,
     /// which is exactly [`wire_len`](Self::wire_len) bytes long.
     fn write_operands(&self, out: &mut [u8]) {
@@ -6005,17 +6053,7 @@ impl WindowRequest {
             Self::Authorise { .. } | Self::TakeAuthorisedOutput { .. } => {
                 self.write_authorise_operands(out);
             }
-            Self::OpenAlert {
-                alert_id,
-                event_endpoint,
-                owner_window_id,
-                ref alert,
-            } => {
-                put_u64(out, 8, event_endpoint);
-                put_u64(out, OPEN_ALERT_OWNER_OFFSET, owner_window_id);
-                put_u64(out, OPEN_ALERT_ID_OFFSET, alert_id);
-                alert::write(&mut out[OPEN_ALERT_SPEC_OFFSET..], alert);
-            }
+            Self::OpenAlert { .. } => self.write_open_alert_operands(out),
             Self::PickFile { .. }
             | Self::BeginDrag { .. }
             | Self::DragVerdict { .. }
@@ -6037,6 +6075,9 @@ impl WindowRequest {
             }
             Self::CarryHostedDrag(_) | Self::DropHostedDrag { .. } => {
                 guestdrag::write_operands(self, out);
+            }
+            Self::TakeFrames { .. } | Self::ReturnFrames { .. } => {
+                lent::write_operands(self, out);
             }
             Self::PlaceWindow { .. }
             | Self::MoveWindow { .. }
@@ -6520,6 +6561,7 @@ impl WindowRequest {
             OP_SET_APP_BAR => read_app_bar(bytes),
             op if hosted::is_op(op) => hosted::read(op, bytes),
             op if guestdrag::is_op(op) => guestdrag::read(op, bytes),
+            op if lent::is_op(op) => lent::read(op, bytes),
             op if chain::is_op(op) => chain::read(op, bytes),
             OP_SET_BACKDROP_BLUR => read_set_backdrop_blur(bytes),
             OP_CONNECT => exact_len(bytes, CONNECT_WIRE_LEN).map(|()| Self::Connect),
@@ -12018,6 +12060,23 @@ pub enum WindowEvent {
         /// then reads no frame presented before it.
         shown: bool,
     },
+    /// The display has frames of its own to lend the window while it has the
+    /// screen to itself, for its client's device to draw in and the display to show
+    /// where they lie: they are asked for with [`WindowRequest::TakeFrames`]. A
+    /// client may leave the offer be, and one it takes up may be refused.
+    FramesOffered {
+        /// The window.
+        window_id: u64,
+    },
+    /// The desktop took back the frames the window was lent, those of set `set`: a
+    /// present may name them no more, and the window's own lack all of the picture.
+    /// What it shows stays as it was until it presents again.
+    FramesTaken {
+        /// The window.
+        window_id: u64,
+        /// The set taken back.
+        set: u64,
+    },
     /// The window manager changed the window's client content size — one
     /// sample of a live resize-grab, or a maximize/restore size toggle. The
     /// app re-lays-out to the new size: it allocates a fresh frame region
@@ -12656,6 +12715,8 @@ impl WindowEvent {
             | Self::PointerLock { window_id, .. }
             | Self::Shown { window_id, .. }
             | Self::FramePresented { window_id, .. }
+            | Self::FramesOffered { window_id }
+            | Self::FramesTaken { window_id, .. }
             | Self::TerrainChanged { window_id, .. }
             | Self::LayerPointer { window_id, .. }
             | Self::ToolMoved { window_id, .. } => Some(window_id),
@@ -12801,6 +12862,9 @@ impl WindowEvent {
             }
             Self::HostedSlotPressed { .. } => hosted::write_pressed(self, &mut out),
             Self::HostedDrag { .. } => guestdrag::write_event(self, &mut out),
+            Self::FramesOffered { .. } | Self::FramesTaken { .. } => {
+                lent::write_event(self, &mut out);
+            }
             Self::MenuClosed { .. }
             | Self::MenuChosen { .. }
             | Self::MenuChildWanted { .. }
@@ -12949,6 +13013,9 @@ impl WindowEvent {
             }
             EV_POINTER => read_pointer_event(window_id, bytes),
             guestdrag::EV_HOSTED_DRAG => guestdrag::read_event(window_id, bytes),
+            lent::EV_FRAMES_OFFERED | lent::EV_FRAMES_TAKEN => {
+                lent::read_event(kind, window_id, bytes)
+            }
             EV_POINTER_MOTION => read_pointer_motion(window_id, bytes),
             EV_MOVED => read_moved(window_id, bytes),
             EV_RESTACKED => read_restacked(window_id, bytes),
@@ -14939,6 +15006,11 @@ mod tests {
             });
         }
         visit(WindowRequest::ActivateWindow { window_id: 9 });
+        visit(WindowRequest::TakeFrames { window_id: 9 });
+        visit(WindowRequest::ReturnFrames {
+            window_id: 9,
+            set: 3,
+        });
         for kind in [
             ClipboardKind::Text,
             ClipboardKind::Octets,

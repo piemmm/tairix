@@ -42,7 +42,9 @@ core clock's link, the DMA windows its scan-out reads memory through, and the
   same surface scaled to its own mode, its aspect kept. An output whose sink
   lost its link is set up again, the surface kept.
 - **A present writes no pixel.** The engine carves its presenter's buffers
-  in memory the HVS reaches, under the node's DMA window, and grants them;
+  in memory the HVS reaches, under the node's DMA window, and grants them,
+  cached by whoever maps them and settled before a present names them, since the
+  HVS snoops no cache (`plans/GPU.md` GD12);
   a present hands each running channel a list naming them, one plane per
   layer, bottom first, the pointer on a plane of its own above, in a stack
   slot neither the list the channel composites nor the one it latches next
@@ -86,6 +88,13 @@ core clock's link, the DMA windows its scan-out reads memory through, and the
   until none does: giving it back tells the kernel the HVS has stopped
   reading it. The valves raise their interrupts only while a present, a
   pointer image or such a buffer waits on them.
+- **It lends frames of its own.** The HVS reads only memory this driver carved,
+  so a window that has the whole screen is shown where it lies by lending its
+  client three such frames to draw in (`lend_frames`, `plans/GPU.md` GP9.18):
+  zeroed, within a budget of their own, and shown with their alpha taken as full,
+  since no CPU looked at what was drawn. One set is out at a time: while anyone
+  holds memory of the last, the client's GPU included, another is refused
+  `Busy`.
 - **The screen goes where the seat does.** While the seat shows text the
   outputs show the boot console's surface, scaled to fit; while a presenter
   takes over they show black; a departed presenter's frames are never shown
@@ -106,8 +115,6 @@ core clock's link, the DMA windows its scan-out reads memory through, and the
 
 - QEMU models no HVS, so the engine is proven on the host against the model;
   the metal run is `plans/SOUND.md` SND19q.
-- The end-of-frame interrupt reports a latch up to a frame late; a present
-  is still shown at the frame start it latched at.
 
 ## Required capabilities
 
@@ -115,8 +122,9 @@ core clock's link, the DMA windows its scan-out reads memory through, and the
 - `CAP_MEM_DMA` — the presenter's buffers and the pointer's images, and the
   console's memory the HVS reads.
 - `CAP_SHM` — granting the buffers to the presenter.
-- `CAP_IRQ_BIND` — the HVS's interrupt, which reports each frame's end;
-  without it a present completes at the display service's deadline.
+- `CAP_IRQ_BIND` — the pixel valves' interrupts, by which the engine answers a
+  present as its frame begins; without one a present completes at the display
+  service's deadline.
 - `CAP_IPC_ENDPOINT` — the calls to its encoders and its core clock.
 - `CAP_IPC_BIND_PRIVILEGED` — the seat's display endpoint.
 - `CAP_MAILBOX` — the lit screen's size and the takeover notice, which the
@@ -136,7 +144,7 @@ It runs in user space and never requests `CAP_DRV_KERNEL`.
 | An encoder's driver ended | 24904 |
 | A valve outran its budget stopping | 24905 |
 | The core clock refused a floor | 24906 |
-| The HVS's interrupt could not be bound | 24907 |
+| A pixel valve's interrupt could not be bound | 24907 |
 | The firmware accepted the hand-over | 24908 |
 | The firmware refused the hand-over | 24909 |
 

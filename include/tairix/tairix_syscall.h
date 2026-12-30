@@ -216,6 +216,7 @@ extern "C" {
 #define TAIRIX_SYS_DMA_REGION_MAP 189u
 #define TAIRIX_SYS_DMA_REGION_UNMAP 190u
 #define TAIRIX_SYS_SHM_SYNC 191u
+#define TAIRIX_SYS_SHM_LIVES 192u
 
 /* The timeout_ns, or call_post() deadline_ns, that never elapses: the wait
 * lasts until it is answered. */
@@ -696,6 +697,21 @@ typedef struct tairix_attach_outcome {
 * TAIRIX_E_NOT_SUPPORTED otherwise; any other value TAIRIX_E_OUT_OF_RANGE. */
 #define TAIRIX_DMA_ACCESS_READ 1u
 #define TAIRIX_DMA_ACCESS_READ_WRITE 3u
+/* shm_create_dma() caching: how every process that maps the region reaches it,
+* where the device snoops no cache. Coherent, past the caches; settled, through
+* them, each side seeing what the other wrote once shm_sync() settled it. Any
+* other value is refused TAIRIX_E_OUT_OF_RANGE. */
+#define TAIRIX_DMA_CACHING_COHERENT 0u
+#define TAIRIX_DMA_CACHING_SETTLED 1u
+
+/* shm_grant() and shm_grant_to() terms (uint32_t): what the recipient may do
+* with the region. OPEN maps it, and passes it on on any terms; LENT maps it
+* nowhere, and passes it on as DEVICE alone; DEVICE maps it into a device whose
+* traffic is translated, and passes it to nobody. A caller passes on no more
+* than it holds; any other value is refused TAIRIX_E_OUT_OF_RANGE. */
+#define TAIRIX_SHARE_TERMS_OPEN 0u
+#define TAIRIX_SHARE_TERMS_LENT 1u
+#define TAIRIX_SHARE_TERMS_DEVICE 2u
 
 /* call_reap() ticket that names no call: reaping it takes nothing and
 * answers whether the endpoint can still answer (-BrokenPipe once gone). */
@@ -995,7 +1011,7 @@ uint64_t tairix_sys_pointer_inject(uint64_t a0, void * a1, uintptr_t a2, uint64_
 uint64_t tairix_sys_pointer_read(uint64_t a0, void * a1, uintptr_t a2);
 int32_t tairix_sys_volume_attach(void * a0, uintptr_t a1);
 int32_t tairix_sys_volume_detach(void * a0, uintptr_t a1);
-uint64_t tairix_sys_shm_grant(uint64_t a0, uint64_t a1);
+uint64_t tairix_sys_shm_grant(uint64_t a0, uint64_t a1, uint32_t a2);
 uint64_t tairix_sys_call_peer_seat(uint64_t a0, uint64_t a1, uint64_t a2);
 uint64_t tairix_sys_fs_attr_get(uint32_t a0, void * a1, uintptr_t a2, void * a3, uintptr_t a4);
 int32_t tairix_sys_fs_attr_set(uint32_t a0, void * a1, uintptr_t a2, void * a3, uintptr_t a4);
@@ -1040,7 +1056,7 @@ int32_t tairix_sys_cpufreq_wait(uint64_t a0, uint64_t a1, void * a2);
 uint64_t tairix_sys_notice_read(uint32_t a0, void * a1, uintptr_t a2);
 int32_t tairix_sys_notice_publish(uint32_t a0, void * a1, uintptr_t a2);
 uint64_t tairix_sys_dma_quiesced(void);
-uint64_t tairix_sys_shm_create_dma(uint64_t a0, uintptr_t a1, uint32_t a2, uint32_t a3, void * a4, void * a5);
+uint64_t tairix_sys_shm_create_dma(uint64_t a0, uintptr_t a1, uint32_t a2, uint32_t a3, uint32_t a4, void * a5);
 uint64_t tairix_sys_shm_grant_peer(uint64_t a0, uint64_t a1, uint64_t a2);
 int32_t tairix_sys_call_peer_holds(uint64_t a0, uint64_t a1, void * a2);
 int32_t tairix_sys_peer_watch(uint32_t a0, void * a1, uintptr_t a2);
@@ -1084,7 +1100,7 @@ uint64_t tairix_sys_call_await(uint64_t a0, uint64_t a1, void * a2, uintptr_t a3
 int32_t tairix_sys_volume_retitle(void * a0, uintptr_t a1);
 int32_t tairix_sys_volume_replay(void * a0, uintptr_t a1);
 uint64_t tairix_sys_child_origin(int64_t a0, void * a1, uintptr_t a2);
-uint64_t tairix_sys_shm_grant_to(uint64_t a0, void * a1, uintptr_t a2);
+uint64_t tairix_sys_shm_grant_to(uint64_t a0, void * a1, uintptr_t a2, uint32_t a3);
 uint64_t tairix_sys_code_install(int64_t a0, int64_t a1, uint64_t a2, uintptr_t a3);
 uint64_t tairix_sys_fs_set_times(uint32_t a0, void * a1, uintptr_t a2, void * a3, uintptr_t a4, uint32_t a5);
 uint64_t tairix_sys_fs_volume_stats(uint32_t a0, void * a1, uintptr_t a2);
@@ -1105,6 +1121,7 @@ int32_t tairix_sys_irq_rearm(uint64_t a0);
 uint64_t tairix_sys_dma_region_map(uint64_t a0, uint64_t a1, void * a2, uintptr_t a3, uint32_t a4, uint32_t a5);
 int32_t tairix_sys_dma_region_unmap(uint64_t a0, uint64_t a1);
 uint64_t tairix_sys_shm_sync(uint64_t a0, uint64_t a1, uintptr_t a2);
+int32_t tairix_sys_shm_lives(uint64_t a0);
 
 #ifdef __cplusplus
 } /* extern "C" */

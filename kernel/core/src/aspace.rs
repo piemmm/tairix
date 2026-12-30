@@ -66,7 +66,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use tairix_abi::driver::filesystem::NodeKind;
 use tairix_abi::fs::{FD_CWD, FS_INITIAL_UMASK};
-use tairix_abi::hwtree::{GrantedResource, HwResource, HwResourceKind};
+use tairix_abi::hwtree::{GrantedResource, HwResource, HwResourceKind, ShareTerms};
 use tairix_abi::{
     CapabilityId, DescriptorTable, Errno, LimitKind, OpenFlags, ProcId, ResourceLimit,
     STD_STREAM_COUNT,
@@ -2601,7 +2601,7 @@ impl AddressSpaceRegistry {
         self.delegate_into(from, grantor, to, wanted, |_| Ok(()))
     }
 
-    /// [`Self::delegate_grant`] of shared region `region` to `to`, a recipient
+    /// [`Self::delegate_grant`] of a shared region, `wanted`, to `to`, a recipient
     /// that never asked for it (`shm_grant_to`), within a bound per grantor.
     ///
     /// Repeating a delegation `to` still holds answers its handle. A fresh one
@@ -2621,14 +2621,13 @@ impl AddressSpaceRegistry {
         from: ProcessId,
         grantor: ProcId,
         to: ProcessId,
-        region: u64,
+        wanted: HwResource,
         region_live: impl Fn(u64) -> bool,
     ) -> Result<u64, Errno> {
-        if !region_live(region) {
+        if wanted.share_terms().is_none() || !region_live(wanted.base()) {
             return Err(Errno::NotFound);
         }
         self.sweep_released(to, &region_live);
-        let wanted = HwResource::shared(region);
         self.delegate_into(from, grantor, to, wanted, |entry| {
             entry.make_room(grantor, &wanted, &region_live)
         })
@@ -2857,9 +2856,24 @@ impl AddressSpaceRegistry {
     /// some task: a live grant for it whose authority comes from a device.
     #[must_use]
     pub fn region_conferred_live(&self, region: u64) -> bool {
-        let wanted = HwResource::shared(region);
         let mut entries = self.grants.values();
-        entries.any(|entry| entry.covering(&wanted).any(|grant| grant.origin.is_some()))
+        entries.any(|entry| entry.of_region(region).any(|grant| grant.origin.is_some()))
+    }
+
+    /// Whether a live grant of `task` names shared region `region` on terms
+    /// that `allow`.
+    #[must_use]
+    pub fn holds_region(
+        &self,
+        task: ProcessId,
+        region: u64,
+        allow: impl Fn(ShareTerms) -> bool,
+    ) -> bool {
+        self.grants.get(&task).is_some_and(|entry| {
+            entry
+                .of_region(region)
+                .any(|grant| grant.resource.share_terms().is_some_and(&allow))
+        })
     }
 
     /// Whether a live grant of `task` names interrupt line `line`.
@@ -6096,7 +6110,7 @@ mod tests {
                 grantor,
                 instance_of(grantor),
                 ProcessId(11),
-                region,
+                HwResource::shared(region),
                 region_live,
             )
         }

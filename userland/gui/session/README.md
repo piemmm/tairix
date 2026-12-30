@@ -700,16 +700,26 @@ rest of its life (the engine clears the pick only once the conclusion is
   `(destination, window)` and a flush serves an owner's windows
   round-robin, so one window's backlog starves no sibling.
 - **Folded by meaning.** A state edge (`Focus`, `Resized`,
-  `RedrawRequested`, `CloseRequested`, `Minimized`, `DesktopChanged`) is a
-  value the app converges on, so a later one replaces the held one in
-  place. A position is latest-wins and a wheel run sums — the same rule
+  `RedrawRequested`, `CloseRequested`, `Minimized`, `Shown`, `FramePresented`,
+  `FramesOffered`, `FramesTaken`) is a value the app converges on, so a later
+  one replaces the held one in place. A position is latest-wins and a wheel run sums — the same rule
   `pump` applies live, from one shared predicate. Keys, buttons, and the
   pick conclusion are owed in full.
 - **Bounded.** `HOLD_BACK_CAPACITY` (64 per window) caps what an app that
   never drains can make the desktop hold: a security bound, not a scalable
   capacity (`AGENTS.md` §24.4). Overflow sheds the oldest *input* event —
-  total, because folding leaves at most six state edges and one conclusion,
+  total, because folding leaves at most nine state edges and one conclusion,
   and safe, because a press is shed before its release.
+
+## Frames the display lends (`lend`)
+
+`FrameLender` offers the window that has the screen to itself frames the display's
+driver allocated, lends its client a set as it asks, and has them back once the
+window is off the display, or that is dark: meanwhile its GPU draws straight into
+what the display scans. Its `turn` runs once each turn of the loop; granting a
+region, answering a client and copying a picture out of the display's memory are the
+embedder's (`LendingHost`), the copy on a thread of its own
+([the desktop session](../../../docs/src/desktop/session.md)).
 
 ## The `Run` binary — the live desktop session (`plans/DISPLAY.md` D7c)
 

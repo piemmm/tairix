@@ -47,12 +47,16 @@ use tairix_abi::window_ipc::{
     WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_SCREENSAVER_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX,
     WINDOW_WALLPAPERS_REPLY_MAX,
 };
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+use tairix_abi::window_ipc::{
+    decode_lent_regions_reply, WINDOW_LENT_REPLY_LEN, WINDOW_LENT_REQUEST_MAX,
+};
 use tairix_abi::window_ipc::{
     decode_riscos_applications_reply, decode_riscos_seen_reply, RegisteredApplication,
     RiscOsChoices, RiscOsChoicesChange, RiscOsRole, RISCOS_APPLICATIONS_MAX,
     WINDOW_RISCOS_APPLICATIONS_REPLY_MAX, WINDOW_RISCOS_SEEN_REPLY_LEN,
 };
-use tairix_abi::window_ipc::{AttachedOn, MenuAnchor, MenuChild, MenuOwner};
+use tairix_abi::window_ipc::{AttachedOn, LentRegions, MenuAnchor, MenuChild, MenuOwner};
 use tairix_abi::window_ipc::{HostedDrag, HostedDragLook, HostedPicture, HostedSlot};
 use tairix_abi::{Errno, ProcId};
 use tairix_geometry::{Point, Rect, Region};
@@ -627,6 +631,57 @@ pub trait RegionSource: Send + 'static {
     ///
     /// [`Errno::OutOfMemory`] when the kernel refuses the region or its grant.
     fn grant_region(&mut self, len: usize) -> Result<(Self::Region, u64), Errno>;
+
+    /// Take the frames the session offered window `window_id`
+    /// ([`WindowEvent::FramesOffered`]), waiting while it has the display make them.
+    ///
+    /// # Errors
+    ///
+    /// The session's refusal, or a transport failure.
+    fn take_frames(&mut self, window_id: u64) -> Result<LentRegions, Errno>;
+
+    /// Give back set `set` of them, waiting for the session to take it.
+    ///
+    /// # Errors
+    ///
+    /// The session's refusal — [`Errno::NotFound`] for one it took back already — or
+    /// a transport failure.
+    fn return_frames(&mut self, window_id: u64, set: u64) -> Result<(), Errno>;
+}
+
+/// [`RegionSource::take_frames`], its one call issued by `call` as
+/// [`WindowTransport::call`] issues one.
+///
+/// # Errors
+///
+/// As [`RegionSource::take_frames`].
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+pub(crate) fn take_frames(
+    call: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, Errno>,
+    window_id: u64,
+) -> Result<LentRegions, Errno> {
+    let mut frame = [0u8; WINDOW_LENT_REQUEST_MAX];
+    let len = WindowRequest::TakeFrames { window_id }.encode(&mut frame)?;
+    let mut reply = [0u8; WINDOW_LENT_REPLY_LEN];
+    let answered = call(&frame[..len], &mut reply)?;
+    decode_lent_regions_reply(reply.get(..answered).ok_or(Errno::BufferTooSmall)?)
+}
+
+/// [`RegionSource::return_frames`], issued as [`take_frames`]' call is.
+///
+/// # Errors
+///
+/// As [`RegionSource::return_frames`].
+#[cfg(any(test, all(freestanding, feature = "rt")))]
+pub(crate) fn return_frames(
+    call: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, Errno>,
+    (window_id, set): (u64, u64),
+) -> Result<(), Errno> {
+    let mut frame = [0u8; WINDOW_LENT_REQUEST_MAX];
+    let len = WindowRequest::ReturnFrames { window_id, set }.encode(&mut frame)?;
+    let mut reply = [0u8; STATUS_REPLY_LEN];
+    let answered = call(&frame[..len], &mut reply)?;
+    decode_status_reply(reply.get(..answered).ok_or(Errno::BufferTooSmall)?)
 }
 
 /// The bytes of a region a payload crosses ([`WindowTransport::Region`]).
@@ -1367,9 +1422,9 @@ struct LastPresent {
     /// The width and height of the view its frames carry after its rows, as
     /// last resized.
     view: Option<(u32, u32)>,
-    /// The frame index of the last accepted present, if the window has
-    /// presented at all since it was created or resized.
-    frame_index: Option<u32>,
+    /// The frame the last accepted present named, if the window has presented
+    /// at all since it was created or resized.
+    named: Option<Named>,
     /// The extent the session last accepted, which a refused resize leaves
     /// the window at.
     accepted: (u32, u32),
@@ -1389,6 +1444,27 @@ struct LastPresent {
     /// A paint was deferred behind the present in flight, so the window is
     /// owed [`Answer::FrameReturned`] once that one is answered.
     frame_owed: bool,
+}
+
+/// Which frame a window presented.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Named {
+    /// One of its own.
+    Own(u32),
+    /// One it was lent, named after its own.
+    Lent(u32),
+    /// One it was lent and has no more.
+    TakenBack,
+}
+
+impl Named {
+    /// Its index, while a present may name it again.
+    const fn index(self) -> Option<u32> {
+        match self {
+            Self::Own(index) | Self::Lent(index) => Some(index),
+            Self::TakenBack => None,
+        }
+    }
 }
 
 /// Where a window's frames stand with the session.
@@ -1875,7 +1951,7 @@ impl<T: WindowTransport> WindowClient<T> {
             width_px: surface.width_px,
             height_px: surface.height_px,
             view: None,
-            frame_index: None,
+            named: None,
             accepted: (surface.width_px, surface.height_px),
             accepted_view: None,
             reported: None,
@@ -1949,6 +2025,32 @@ impl<T: WindowTransport> WindowClient<T> {
         frame_index: u32,
         damage: DamageList,
     ) -> Result<u64, Errno> {
+        self.present_frame(window_id, (frame_index, false), damage)
+    }
+
+    /// [`Self::present`] of a frame window `window_id` was lent
+    /// ([`WindowRequest::TakeFrames`]): one taken back as it is presented is
+    /// refused unreported, since [`WindowEvent::FramesTaken`] tells of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::present`].
+    #[cfg(any(test, freestanding))]
+    pub(crate) fn present_lent(
+        &mut self,
+        window_id: u64,
+        frame_index: u32,
+        damage: DamageList,
+    ) -> Result<u64, Errno> {
+        self.present_frame(window_id, (frame_index, true), damage)
+    }
+
+    fn present_frame(
+        &mut self,
+        window_id: u64,
+        (frame_index, lent): (u32, bool),
+        damage: DamageList,
+    ) -> Result<u64, Errno> {
         if self.present_state(window_id) == PresentState::InFlight {
             self.owe_frame(window_id);
             return Err(Errno::WouldBlock);
@@ -1968,7 +2070,8 @@ impl<T: WindowTransport> WindowClient<T> {
             Carried::Nothing,
         )?;
         if let Some(record) = self.record_mut(window_id) {
-            record.frame_index = Some(frame_index);
+            let name = if lent { Named::Lent } else { Named::Own };
+            record.named = Some(name(frame_index));
             record.owed_whole = false;
         }
         Ok(serial)
@@ -3683,7 +3786,8 @@ impl<T: WindowTransport> WindowClient<T> {
         };
         // A released window's frames are gone on the session's side, so only
         // the application's own next paint can bring it back.
-        let (Frames::Mapped, Some(frame_index)) = (record.frames, record.frame_index) else {
+        let named = record.named.and_then(Named::index);
+        let (Frames::Mapped, Some(frame_index)) = (record.frames, named) else {
             return Ok(false);
         };
         let damage = record.framed().whole()?;
@@ -3759,7 +3863,7 @@ impl<T: WindowTransport> WindowClient<T> {
         };
         record.width_px = width_px;
         record.height_px = height_px;
-        record.frame_index = None;
+        record.named = None;
         // A fresh region, which the application paints whole; a hidden
         // window stays hidden until the session asks for it again.
         if record.frames == Frames::Released {
@@ -4190,7 +4294,7 @@ impl<T: WindowTransport> WindowClient<T> {
         } else {
             (record.width_px, record.height_px) = record.accepted;
             record.view = record.accepted_view;
-            record.frame_index = None;
+            record.named = None;
             Some(WindowEvent::Resized {
                 window_id: posting.window_id,
                 width_px: record.accepted.0,
@@ -4214,7 +4318,8 @@ impl<T: WindowTransport> WindowClient<T> {
     /// Note that a present of window `window_id` was refused: a window whose
     /// frames the session released re-attaches on its next present, and any
     /// other refusal leaves that present declaring the whole window. Answers
-    /// whether the application hears of it, which it does not of a release.
+    /// whether the application hears of it, which it does not of a release, nor of
+    /// a lent frame taken back as it was presented.
     fn present_refused(&mut self, window_id: u64, errno: Errno) -> bool {
         let Some(record) = self.record_mut(window_id) else {
             return true;
@@ -4226,7 +4331,19 @@ impl<T: WindowTransport> WindowClient<T> {
             return false;
         }
         record.owed_whole = true;
-        true
+        let lent = matches!(record.named, Some(Named::Lent(_) | Named::TakenBack));
+        !(lent && errno == Errno::OutOfRange)
+    }
+
+    /// Note that window `window_id` has none of the frames it was lent any more: the
+    /// last it presented is not to be presented again where it was one.
+    fn note_frames_taken(&mut self, window_id: u64) {
+        if let Some(record) = self.record_mut(window_id) {
+            if matches!(record.named, Some(Named::Lent(_))) {
+                record.named = Some(Named::TakenBack);
+                record.owed_whole = true;
+            }
+        }
     }
 
     /// Note that the session released its side of window `window_id`'s
@@ -5141,6 +5258,7 @@ fn decode_delivered<T: WindowTransport>(
             let _ = client.answer_redraw(window_id);
         }
         WindowEvent::ContentReleased { window_id } => client.note_released(window_id),
+        WindowEvent::FramesTaken { window_id, .. } => client.note_frames_taken(window_id),
         _ => {}
     }
     client.note_reported(&event);

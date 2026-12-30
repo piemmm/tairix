@@ -2606,6 +2606,8 @@ impl<A: DocumentApp> Host<A> {
             WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::ToolMoved { .. }
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
@@ -2740,6 +2742,8 @@ impl<A: DocumentApp> Host<A> {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::ToolMoved { .. }
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }
@@ -2909,6 +2913,8 @@ impl<A: DocumentApp> Host<A> {
             WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::PickCancelled { .. }
             | WindowEvent::FolderPicked { .. }
             | WindowEvent::PathPicked { .. }

@@ -6,6 +6,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use tairix_abi::ShareTerms;
+
 use crate::device_tests::{context, device, memory, SECOND};
 use crate::testing::{Granted, Loopback, CACHE_LINE};
 use crate::{
@@ -168,6 +170,62 @@ fn a_line_a_process_wrote_in_is_settled_as_the_process_left_it() {
     assert_eq!(held(&mapped, &loopback, grant), want);
 }
 
+/// A region lent this process for a device alone is named rather than mapped, and
+/// written, charged and let go as memory of its own is.
+#[test]
+fn a_region_lent_for_a_device_alone_is_written_where_it_lies() {
+    let (loopback, context) = served();
+    let region = loopback.grant(CLIENT, LEN);
+    let lent = context.map_lent(region, LEN).expect("mapped");
+    assert_eq!(lent.size(), LEN as u64);
+    assert_eq!(context.memory_used().allocations, 8192, "two whole pages");
+    let to = over(&context, &lent, BufferUsage::TRANSFER_DST).expect("a buffer");
+    let mut commands = context.command_buffer();
+    commands
+        .fill_buffer(&to, 4, 8, 0x1111_1111)
+        .expect("recorded");
+    submit(&context, &commands);
+    loopback.settle_region(region, 0, LEN).expect("settled");
+    let mut held = [0; 16];
+    loopback.read_region(region, 0, &mut held);
+    assert_eq!(held[..4], [0; 4]);
+    assert_eq!(held[4..12], [0x11; 8]);
+    drop(lent);
+    assert_eq!(loopback.region_holders(region), 1, "a buffer over it");
+    drop(to);
+    assert_eq!(loopback.region_holders(region), 0);
+
+    assert_eq!(
+        context.map_lent(region, LEN + 1).err(),
+        Some(Error::TooLarge)
+    );
+    let another = loopback.grant(CLIENT + 1, LEN);
+    assert_eq!(context.map_lent(another, LEN).err(), Some(Error::Stale));
+}
+
+/// A driver is passed a region on terms that let it do what is asked of it and no
+/// more: map one attached, and have its device reach one that is a context's memory.
+#[test]
+fn a_region_is_passed_on_the_terms_its_use_needs() {
+    let loopback = Loopback::mapping_clients(MACHINE).expect("served");
+    let device = loopback.connect(CLIENT, CHANNEL).expect("connected");
+    let context = context(&device);
+    let (attached, mapped) = (region(&loopback, CLIENT), region(&loopback, CLIENT));
+    let lent = loopback.grant(CLIENT, LEN);
+    let terms = [
+        (attached.grant(), ShareTerms::Open),
+        (mapped.grant(), ShareTerms::Device),
+        (lent, ShareTerms::Device),
+    ];
+    let _attached = device.attach(attached).expect("attached");
+    let _mapped = context
+        .map_client(mapped)
+        .map_err(|(error, _)| error)
+        .expect("mapped");
+    let _lent = context.map_lent(lent, LEN).expect("mapped");
+    assert_eq!(loopback.passed(), terms);
+}
+
 /// A device that cannot reach the memory hands it back, so its client falls
 /// back on a copy.
 #[test]
@@ -202,6 +260,11 @@ fn memory_a_device_cannot_map_is_handed_back() {
     assert_eq!(
         refused(&of_staged, region(&staged, CLIENT)),
         Error::Unsupported
+    );
+    let lent = staged.grant(CLIENT, LEN);
+    assert_eq!(
+        of_staged.map_lent(lent, LEN).err(),
+        Some(Error::Unsupported)
     );
     assert_eq!(
         staged.take_journal().len(),

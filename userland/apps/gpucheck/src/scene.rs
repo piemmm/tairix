@@ -156,7 +156,7 @@ fn room_for(len: usize) -> Result<Vec<u8>, Error> {
 }
 
 /// The colour aspect of a picture's one level and layer.
-const COLOUR: ImageSubresource = ImageSubresource {
+pub(crate) const COLOUR: ImageSubresource = ImageSubresource {
     aspect: Aspects::COLOR,
     level: 0,
     base_layer: 0,
@@ -164,12 +164,12 @@ const COLOUR: ImageSubresource = ImageSubresource {
 };
 
 /// The point `(x, y)` of a picture's one layer.
-const fn origin(x: u32, y: u32) -> Origin3d {
+pub(crate) const fn origin(x: u32, y: u32) -> Origin3d {
     Origin3d { x, y, z: 0 }
 }
 
 /// `width` by `height` pixels of one layer.
-const fn extent3d(width: u32, height: u32) -> Extent3d {
+pub(crate) const fn extent3d(width: u32, height: u32) -> Extent3d {
     Extent3d {
         width,
         height,

@@ -158,7 +158,7 @@ impl ChannelOrder {
 
     /// [`decode`](Self::decode) with alpha taken as full.
     #[inline]
-    fn decode_opaque(self, [b0, b1, b2, _]: [u8; 4]) -> Pixel {
+    pub(crate) fn decode_opaque(self, [b0, b1, b2, _]: [u8; 4]) -> Pixel {
         self.decode([b0, b1, b2, u8::MAX])
     }
 

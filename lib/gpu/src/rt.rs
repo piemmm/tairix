@@ -9,7 +9,7 @@ use tairix_abi::gpu::{
     GPU_STATS_REQUEST,
 };
 use tairix_abi::time::NO_TIMEOUT_NS;
-use tairix_abi::{Errno, ProcId, WaitSetOp, WaitSourceKind};
+use tairix_abi::{Errno, ProcId, ShareTerms, WaitSetOp, WaitSourceKind};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
 use tairix_rt::sync::{Mutex, WorkerWake};
 use tairix_rt::ServedCall;
@@ -322,8 +322,8 @@ impl Link for RtLink {
         }
     }
 
-    fn grant(&self, region: u64) -> Result<u64, Errno> {
-        let grant = tairix_rt::shm_grant(region, self.endpoint);
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
+        let grant = tairix_rt::shm_grant(region, self.endpoint, terms);
         u64::try_from(grant)
             .ok()
             .filter(|&grant| grant >= 1)
@@ -349,7 +349,7 @@ impl Device {
             return Err(Errno::LengthOutOfRange);
         }
         let region = SharedRegion::create(region_bytes).ok_or(Errno::OutOfMemory)?;
-        let grant = tairix_rt::shm_grant(region.id(), endpoint);
+        let grant = tairix_rt::shm_grant(region.id(), endpoint, ShareTerms::Open);
         let grant = u64::try_from(grant).map_err(|_| Errno::from_syscall(grant))?;
         let link = RtLink {
             endpoint,

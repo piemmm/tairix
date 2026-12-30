@@ -27,7 +27,7 @@
 use core::ops::{Bound, Range};
 use core::ptr::NonNull;
 
-use tairix_abi::driver::DmaAccess;
+use tairix_abi::driver::{DmaAccess, DmaCaching};
 use tairix_abi::{DmaCoherence, Errno};
 use tairix_collections::{OrderedMap, OrderedSet, SharedSlice, SmallVec};
 use tairix_kernel_mem::{
@@ -57,14 +57,18 @@ struct Region {
     memory: SharedMemory,
     /// Set for a region carved for a DMA master, while something maps it.
     dma: Option<DmaRegion>,
+    /// The process that carved it for its device, while that process runs: its
+    /// driver, the one process that can have left the device running on it.
+    carver: Option<ProcessId>,
     /// Its node left the tree: it takes no new mapping or hold, so nothing
     /// outside the removed device's session ever reaches it.
     retired: bool,
     /// A kernel consumer holds it. One may at a time, so no two of the
     /// kernel's copies race over its bytes.
     kernel_held: bool,
-    /// A device that snoops no cache was given it. What such a device wrote
-    /// stays to be settled once it is gone, so this outlasts its mapping.
+    /// A device that snoops no cache was given it, or it was carved for one. What
+    /// such a device wrote stays to be settled once it is gone, so this outlasts
+    /// its mapping.
     bypassed: bool,
 }
 
@@ -109,10 +113,7 @@ impl Drop for Reference<'_> {
 #[derive(Clone, Copy)]
 struct DmaRegion {
     custodian: DmaCustodian,
-    /// The process that carved it: its driver, the one process that can have
-    /// left the device running on it.
-    creator: ProcessId,
-    /// The creator ended still mapping it: an untranslated device may still
+    /// Its carver ended still mapping it: an untranslated device may still
     /// master it, so its frames go to the quarantine rather than the
     /// allocator.
     orphaned: bool,
@@ -123,7 +124,7 @@ struct DmaRegion {
 impl DmaRegion {
     /// Whether the device is known to have lost the region, so its frames may
     /// return to the allocator: its translation confirms the unmap, or, with
-    /// none, its creator unmapped it and so vouched for the device.
+    /// none, its carver unmapped it and so vouched for the device.
     fn released(&self) -> bool {
         match self.custodian.translator() {
             Some(translator) => translator.unmap(self.device_addr).is_ok(),
@@ -326,6 +327,8 @@ struct State {
     next_id: u64,
     next_serial: u64,
     regions: OrderedMap<u64, Region>,
+    /// Which of `regions` each process that still runs carved for its device.
+    carves: OrderedSet<(ProcessId, u64)>,
     mappings: Held<u64, ()>,
     devices: Held<DevicePlace, Reach>,
     /// Those of `devices` a call took back and the unit has yet to confirm
@@ -339,10 +342,62 @@ impl State {
             next_id: 1,
             next_serial: 0,
             regions: OrderedMap::new(),
+            carves: OrderedSet::new(),
             mappings: Held::new(),
             devices: Held::new(),
             unconfirmed: OrderedSet::new(),
         }
+    }
+
+    /// File `region` as `id`, or refuse it for want of memory with nothing filed.
+    fn file_region(&mut self, id: u64, region: Region) -> Result<(), Errno> {
+        let carve = region.carver.map(|carver| (carver, id));
+        if let Some(carve) = carve {
+            self.carves
+                .try_insert(carve)
+                .map_err(|_| Errno::OutOfMemory)?;
+        }
+        if self.regions.try_insert(id, region).is_err() {
+            if let Some(carve) = carve {
+                self.carves.remove(&carve);
+            }
+            return Err(Errno::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    /// Take region `id` off the books.
+    fn take_region(&mut self, id: u64) -> Option<Region> {
+        let region = self.regions.remove(&id)?;
+        if let Some(carver) = region.carver {
+            self.carves.remove(&(carver, id));
+        }
+        Some(region)
+    }
+
+    /// Part `process`, which has ended, from one region it carved, so nothing takes
+    /// a later process of its number for the region's driver; `None` once it is
+    /// parted from all of them.
+    ///
+    /// One it still maps is orphaned, as an untranslated device may still master
+    /// it: the bytes of its blocks are answered, and nothing for any other.
+    fn disown_next(&mut self, process: ProcessId) -> Option<u64> {
+        let &(carver, id) = self.carves.range((process, 0)..).next()?;
+        if carver != process {
+            return None;
+        }
+        self.carves.remove(&(process, id));
+        let mapped = self.mappings.next_of(process, id, None).is_some();
+        let Some(region) = self.regions.get_mut(&id) else {
+            return Some(0);
+        };
+        region.carver = None;
+        let Some(dma) = region.dma.as_mut().filter(|_| mapped) else {
+            return Some(0);
+        };
+        dma.orphaned = true;
+        let held: u64 = region.chunks.iter().map(SharedChunk::block_pages).sum();
+        Some(held.saturating_mul(PAGE_SIZE as u64))
     }
 
     /// File that `process`'s device reaches region `id` at `device_addr`.
@@ -372,19 +427,17 @@ impl State {
     /// where: `None` for any other region, one whose driver has ended, and where
     /// there is no room to file it.
     fn leave_to_device(&mut self, id: u64) -> Option<(ProcessId, DevicePlace)> {
-        let carve = self.regions.get(&id)?.dma;
-        let DmaRegion {
-            custodian,
-            creator,
-            device_addr,
-            ..
-        } = carve.filter(|dma| dma.custodian.translation().is_some() && !dma.orphaned)?;
-        let place = self.file_reach(creator, id, custodian, device_addr).ok()?;
+        let region = self.regions.get(&id)?;
+        let (driver, dma) = region.carver.zip(region.dma)?;
+        dma.custodian.translation()?;
+        let place = self
+            .file_reach(driver, id, dma.custodian, dma.device_addr)
+            .ok()?;
         let region = self.regions.get_mut(&id)?;
         region.refs = 1;
         region.retired = true;
         region.dma = None;
-        Some((creator, place))
+        Some((driver, place))
     }
 
     /// Note that the unit could not confirm `process`'s device lost what it
@@ -471,10 +524,10 @@ pub struct DmaRegionCreated {
 
 /// Create a region a DMA master may reach with `access` at contiguous
 /// addresses below `addr_limit`, of `pages` pages, carved for `custodian`'s
-/// device, owned by `owner` and mapped coherent into its live space.
-/// Untranslated, it lies in one physically contiguous block; a custodian
-/// naming a translation has its frames drawn wherever they are free and maps
-/// them end to end in its node's domain.
+/// device, owned by `owner` and mapped into its live space as `caching` says
+/// every process that maps it does. Untranslated, it lies in one physically
+/// contiguous block; a custodian naming a translation has its frames drawn
+/// wherever they are free and maps them end to end in its node's domain.
 ///
 /// The region reserves its node's custody for its life. Untranslated,
 /// `owner`'s own unmap is its word that the device is done with the region;
@@ -500,15 +553,14 @@ pub fn create_dma(
     owner: ProcessId,
     custodian: DmaCustodian,
     pages: u64,
-    addr_limit: u64,
-    access: DmaAccess,
+    (addr_limit, access, caching): (u64, DmaAccess, DmaCaching),
     retire: &mut dyn Retire,
 ) -> Result<DmaRegionCreated, Errno> {
     if custodian.translation().is_none() && !access.writes() {
         return Err(Errno::NotSupported);
     }
     facility.window_room(pages)?;
-    let memory = SharedMemory::dma(custodian.coherence());
+    let memory = SharedMemory::dma(custodian.coherence(), caching);
     custodian
         .custody()
         .reserve(custodian.node)
@@ -556,7 +608,6 @@ pub fn create_dma(
     };
     let dma = DmaRegion {
         custodian,
-        creator: owner,
         orphaned: false,
         device_addr,
     };
@@ -567,7 +618,8 @@ pub fn create_dma(
             return Err(err);
         }
     };
-    let id = record(owner, base_va, &chunks, pages, Some(dma)).inspect_err(|_| {
+    let made = Some((dma, memory));
+    let id = record(owner, base_va, &chunks, pages, made).inspect_err(|_| {
         // A page that may still map the frames keeps them out of reuse; the
         // device reaching them then reaches nothing anyone else holds.
         if facility
@@ -587,14 +639,15 @@ pub fn create_dma(
     })
 }
 
-/// Record a freshly mapped region owned by `owner`, returning its new id, or
-/// refuse it with nothing recorded where the heap has no room for it.
+/// Record a freshly mapped region owned by `owner`, carved for a device and mapped as
+/// `made` says where it was, returning its new id, or refuse it with nothing recorded
+/// where the heap has no room for it.
 fn record(
     owner: ProcessId,
     base_va: u64,
     chunks: &[SharedChunk],
     pages: u64,
-    dma: Option<DmaRegion>,
+    made: Option<(DmaRegion, SharedMemory)>,
 ) -> Result<u64, Errno> {
     let chunks = SharedSlice::try_from_slice(chunks).map_err(|_| Errno::OutOfMemory)?;
     let mut state = REGIONS.lock();
@@ -604,17 +657,16 @@ fn record(
         chunks,
         pages,
         refs: 1,
-        memory: dma.as_ref().map_or(SharedMemory::Cacheable, |dma| {
-            SharedMemory::dma(dma.custodian.coherence())
-        }),
-        dma,
+        memory: made.map_or(SharedMemory::Cacheable, |(_, memory)| memory),
+        dma: made.map(|(dma, _)| dma),
+        carver: made.map(|_| owner),
         retired: false,
         kernel_held: false,
-        bypassed: false,
+        bypassed: made.is_some_and(|(_, memory)| memory == SharedMemory::DmaSettled),
     };
-    if state.regions.try_insert(id, region).is_err() {
+    if let Err(refused) = state.file_region(id, region) {
         state.mappings.take(owner, base_va);
-        return Err(Errno::OutOfMemory);
+        return Err(refused);
     }
     state.next_id = state.next_id.wrapping_add(1);
     Ok(id)
@@ -1073,6 +1125,13 @@ pub fn exists(id: u64) -> bool {
     REGIONS.lock().regions.contains_key(&id)
 }
 
+/// Whether region `id`, which `process` carved for its device
+/// ([`create_dma`]), still [`exists`], whether or not `process` maps it.
+#[must_use]
+pub fn lives(process: ProcessId, id: u64) -> bool {
+    REGIONS.lock().carves.contains(&(process, id))
+}
+
 /// Drop one reference to region `id`, releasing its frames if this was the
 /// last one: to the allocator, or to its node's custody for a DMA region an
 /// untranslated device may still reach. The shared release step behind a
@@ -1094,7 +1153,7 @@ fn release_ref(facility: &dyn SharedMemFacility, id: u64) {
         let _ = unmap_device(facility, driver, place);
         return;
     }
-    let released = state.regions.remove(&id);
+    let released = state.take_region(id);
     drop(state);
     if let Some(region) = released {
         match region.dma {
@@ -1372,36 +1431,24 @@ pub fn reclaim_process(facility: &dyn SharedMemFacility, process: ProcessId) -> 
     }
     let mut orphaned: u64 = 0;
     loop {
-        let (id, blocks) = {
-            let mut state = REGIONS.lock();
-            let first = state.mappings.first(process);
-            let Some((id, ())) = first.and_then(|base| state.mappings.take(process, base)) else {
-                break;
-            };
-            (id, orphan(&mut state, id, process))
+        let parted = REGIONS.lock().disown_next(process);
+        let Some(blocks) = parted else {
+            break;
         };
         orphaned = orphaned.saturating_add(blocks);
+    }
+    loop {
+        let taken = {
+            let mut state = REGIONS.lock();
+            let first = state.mappings.first(process);
+            first.and_then(|base| state.mappings.take(process, base))
+        };
+        let Some((id, ())) = taken else {
+            break;
+        };
         release_ref(facility, id);
     }
     orphaned
-}
-
-/// Orphan region `id` if it is a DMA region `process` carved and still maps,
-/// answering the bytes of its blocks the first time.
-fn orphan(state: &mut State, id: u64, process: ProcessId) -> u64 {
-    let Some(region) = state.regions.get_mut(&id) else {
-        return 0;
-    };
-    let Some(dma) = region
-        .dma
-        .as_mut()
-        .filter(|dma| dma.creator == process && !dma.orphaned)
-    else {
-        return 0;
-    };
-    dma.orphaned = true;
-    let held: u64 = region.chunks.iter().map(SharedChunk::block_pages).sum();
-    held.saturating_mul(PAGE_SIZE as u64)
 }
 
 #[cfg(test)]
@@ -1697,8 +1744,7 @@ pub(crate) mod tests {
             process(),
             custodian(custody),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
@@ -2251,8 +2297,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(custody),
                 2,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             )
             .err(),
@@ -2267,10 +2312,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_dma_region_is_mapped_as_its_device_snoops_everywhere_and_frees_once_its_creator_let_go() {
-        for (coherence, memory) in [
-            (DmaCoherence::Unsnooped, SharedMemory::DmaCoherent),
-            (DmaCoherence::Snooped, SharedMemory::DmaSnooped),
+    fn a_dma_region_is_mapped_alike_everywhere_and_frees_once_its_creator_let_go() {
+        use DmaCaching::{Coherent, Settled};
+        use DmaCoherence::{Snooped, Unsnooped};
+        for (coherence, caching, memory) in [
+            (Unsnooped, Coherent, SharedMemory::DmaCoherent),
+            (Unsnooped, Settled, SharedMemory::DmaSettled),
+            (Snooped, Coherent, SharedMemory::DmaSnooped),
+            (Snooped, Settled, SharedMemory::DmaSnooped),
         ] {
             let fac = FakeFacility::new();
             let custody = leaked_custody();
@@ -2281,8 +2330,7 @@ pub(crate) mod tests {
                 creator,
                 custodian_of(custody, coherence),
                 3,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, caching),
                 &mut Unpublished,
             )
             .expect("carves");
@@ -2320,8 +2368,7 @@ pub(crate) mod tests {
             creator,
             custodian(custody),
             3,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2356,8 +2403,7 @@ pub(crate) mod tests {
             creator,
             custodian(custody),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2371,6 +2417,68 @@ pub(crate) mod tests {
         );
     }
 
+    /// A carve its driver let go of is the driver's to ask after while both last,
+    /// and nobody's once the driver has ended: a later process of its number
+    /// carved nothing, and leaves nothing of it for the quarantine.
+    #[test]
+    fn a_carve_is_its_driver_s_and_no_later_process_s_of_its_number() {
+        let fac = FakeFacility::new();
+        let custody = leaked_custody();
+        let (driver, consumer) = (process(), process());
+        let made = create_dma(
+            &fac,
+            driver,
+            custodian(custody),
+            1,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
+            &mut Unpublished,
+        )
+        .expect("carved");
+        let (consumer_va, _) =
+            map(&fac, consumer, made.id, usize::MAX, &mut Unpublished).expect("consumer maps");
+        drop(unmap(&fac, driver, made.base_va, &mut Unpublished).expect("driver unmaps"));
+        assert!(lives(driver, made.id));
+        assert!(!lives(consumer, made.id));
+
+        assert_eq!(reclaim_process(&fac, driver), 0, "it mapped nothing");
+        assert!(exists(made.id) && !lives(driver, made.id));
+        map(&fac, driver, made.id, usize::MAX, &mut Unpublished).expect("its successor maps it");
+        assert_eq!(reclaim_process(&fac, driver), 0, "it carved nothing");
+        drop(unmap(&fac, consumer, consumer_va, &mut Unpublished).expect("consumer unmaps"));
+        assert_eq!(fac.frees.lock().unwrap().len(), 1);
+        assert!(custody.held.lock().unwrap().is_empty());
+    }
+
+    /// A carve outliving its driver, which its unit cannot confirm the device lost,
+    /// is kept for good rather than filed for a driver that is gone.
+    #[test]
+    fn a_translated_carve_outliving_its_driver_is_never_freed_unconfirmed() {
+        let fac = FakeFacility::new();
+        let translation: &'static FakeTranslation = crate::forever(Box::new(FakeTranslation {
+            unconfirmed: true,
+            ..FakeTranslation::default()
+        }));
+        let (driver, consumer) = (process(), process());
+        let made = create_dma(
+            &fac,
+            driver,
+            translated(translation),
+            1,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
+            &mut Unpublished,
+        )
+        .expect("carved");
+        let phys = fac.maps.lock().unwrap()[0].0;
+        let (consumer_va, _) =
+            map(&fac, consumer, made.id, usize::MAX, &mut Unpublished).expect("consumer maps");
+        drop(unmap(&fac, driver, made.base_va, &mut Unpublished).expect("driver unmaps"));
+        assert_eq!(reclaim_process(&fac, driver), 0);
+        drop(unmap(&fac, consumer, consumer_va, &mut Unpublished).expect("consumer unmaps"));
+        assert!(fac.frees.lock().unwrap().is_empty());
+        assert_eq!(*translation.custody.held.lock().unwrap(), [(7, 3, phys)]);
+        assert!(!exists(made.id));
+    }
+
     #[test]
     fn kernel_hold_refuses_a_dma_region() {
         let fac = WindowFacility::new();
@@ -2380,8 +2488,7 @@ pub(crate) mod tests {
             creator,
             custodian(leaked_custody()),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2402,8 +2509,7 @@ pub(crate) mod tests {
             creator,
             custodian(custody),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2427,8 +2533,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(refusing),
                 1,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
@@ -2446,8 +2551,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(custody),
                 1,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
@@ -2462,8 +2566,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(custody),
                 1,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::OutOfMemory)
@@ -2477,8 +2580,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(custody),
                 1,
-                0x1000,
-                DmaAccess::ReadWrite,
+                (0x1000, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::OutOfRange)
@@ -2579,8 +2681,7 @@ pub(crate) mod tests {
             creator,
             translated(translation),
             1,
-            0x1000,
-            DmaAccess::ReadWrite,
+            (0x1000, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("the limit bounds the IOVA, not the frame");
@@ -2647,8 +2748,7 @@ pub(crate) mod tests {
             creator,
             translated(translation),
             3,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2682,8 +2782,7 @@ pub(crate) mod tests {
             creator,
             translated(translation),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");
@@ -2706,8 +2805,7 @@ pub(crate) mod tests {
             process(),
             translated(translation),
             1,
-            0,
-            DmaAccess::ReadWrite,
+            (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
             &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::OutOfMemory));
@@ -2731,8 +2829,7 @@ pub(crate) mod tests {
                 process(),
                 translated(refusing),
                 1,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::DeviceFault)
@@ -2751,8 +2848,7 @@ pub(crate) mod tests {
                 process(),
                 translated(unconfirmed),
                 1,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             ),
             Err(Errno::DeviceFault)
@@ -2777,8 +2873,7 @@ pub(crate) mod tests {
                 process(),
                 custodian(custody),
                 3,
-                0,
-                DmaAccess::ReadWrite,
+                (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
                 &mut Unpublished
             )
             .err(),
@@ -2800,8 +2895,7 @@ pub(crate) mod tests {
             process(),
             custodian(custody),
             1,
-            0,
-            DmaAccess::Read,
+            (0, DmaAccess::Read, DmaCaching::Coherent),
             &mut Unpublished,
         );
         assert_eq!(made.err(), Some(Errno::NotSupported));
@@ -2820,8 +2914,7 @@ pub(crate) mod tests {
             creator,
             translated(translation),
             1,
-            0,
-            DmaAccess::Read,
+            (0, DmaAccess::Read, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carves");

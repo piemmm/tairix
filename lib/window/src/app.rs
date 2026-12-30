@@ -35,8 +35,8 @@ use tairix_abi::driver::display::{
 };
 use tairix_abi::notice::{Notice, NoticeTopic};
 use tairix_abi::window_ipc::{
-    AlertSeverity, AttachedOn, DialogModality, LayerDepth, WindowEvent, WindowSizing, WindowTitle,
-    WindowView, WINDOW_ENDPOINT,
+    AlertSeverity, AttachedOn, DialogModality, LayerDepth, LentRegions, WindowEvent, WindowSizing,
+    WindowTitle, WindowView, WINDOW_ENDPOINT,
 };
 use tairix_abi::{Errno, WaitSetOp, WaitSourceKind, NO_TIMEOUT_NS};
 use tairix_raster::Surface;
@@ -324,6 +324,16 @@ impl RegionSource for SessionRegions {
 
     fn grant_region(&mut self, len: usize) -> Result<(SharedRegion, u64), Errno> {
         granted_region(len).ok_or(Errno::OutOfMemory)
+    }
+
+    fn take_frames(&mut self, window_id: u64) -> Result<LentRegions, Errno> {
+        let call = |request: &[u8], reply: &mut [u8]| RtWindowTransport.call(request, reply);
+        crate::client::take_frames(call, window_id)
+    }
+
+    fn return_frames(&mut self, window_id: u64, set: u64) -> Result<(), Errno> {
+        let call = |request: &[u8], reply: &mut [u8]| RtWindowTransport.call(request, reply);
+        crate::client::return_frames(call, (window_id, set))
     }
 }
 

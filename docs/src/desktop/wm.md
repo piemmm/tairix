@@ -348,7 +348,10 @@ beneath it is composed again before it can show, because a zone that moves, a
 window that joins the base and layers given back each mark where they lay. A
 layer's buffers alternate: the engine shows one while what changed is baked
 into the other, so it never reads a buffer being written, and
-`Presenter::ready` holds a frame while a present is queued. Each buffer
+`Presenter::ready` holds a frame while a present is queued. What was baked is
+settled (`LayerPresenter::settle`) before the present that names it, since the CPUs
+may cache what they draw where the engine reads memory; a settling refused presents
+nothing, and the frame is owed. Each buffer
 catches up on what changed while the other was shown, including what no client
 reports: a shadow easing between its levels, a frame's activation, and a new
 theme or scale. A frame with nothing new presents nothing.
@@ -418,6 +421,25 @@ compositor also holds the rate the output scans at (`set_refresh_rate`), which
 every animation on it is paced by. A presenter that was replaced — the
 driver restarted under the session — is noticed by its buffers and plane no
 longer being held, and the layers are rebuilt.
+
+### Frames the display lends
+
+A promoted window whose client draws in memory of the display's own
+([display drivers](../drivers/display.md#frames-lent-to-a-window)) needs no copy
+laid: its layer names the frame its client presented, `opaque`, and the engine
+scans it where it lies (`Role::AsItLies`, `plans/GPU.md` GP9.18). It goes on
+doing so as a layer beneath others, and the buffers the window's presents were laid
+in are given back meanwhile.
+
+Whatever else shows the window — a composite, a frost or a flattened window over it,
+a recording, the frame where the engine refuses it a layer — reads the frame there,
+as it would one in the client's own memory. The client's device drew it past the
+CPUs' caches, so the first CPU to ask for the bytes of a present settles them
+(`SharedFrame::bytes`); one nobody reads costs nothing. `take_lent_back` has a window
+whose frames were taken back shown where it lies no more, so nothing drawn in them
+since is ever shown as its picture, and owes the display a frame naming none of them;
+`replace_lent` shows its newest from a copy, so that memory can go; and
+`alone_on_layer` names the one window a lent frame could be shown for.
 
 ## Window views
 
@@ -2485,7 +2507,11 @@ rather than the box between them, and a list naming overlapping rectangles is
 refused at decode. A window holds three frames: the session shows its newest
 once a desktop frame and reads that one until it shows a later, so the app draws
 its next present into the one presented longest ago, brought up to date from its
-own picture first (`plans/FIX-DESKTOP.md` DESK-19). A
+own picture first (`plans/FIX-DESKTOP.md` DESK-19). Told `FramesOffered`, a
+window's app may take three more of the display's own (`TakeFrames`), which its
+presents name after the window's own until it hears `FramesTaken` or gives them
+back (`ReturnFrames`): one is handed to it again only once the display reads it no
+more, and a present naming one it has lost is refused (`plans/GPU.md` GP9.18). A
 `Create` also carries the frame geometry, a bounded, validated
 `WindowTitle` (UTF-8, no control characters — it crosses into the taskbar
 renderer), the app's own **event endpoint**, and the window's id, which the

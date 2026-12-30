@@ -106,14 +106,14 @@ use tairix_abi::{
     InputMode, IntrospectDomain, IrqHandle, LeaseLevel, LeaseStatus, LimitKind, LockConflict,
     LockFlags, LockMode, LockRange, MapFlags, NodeExpect, OpenFlags, PathAt, PeerWatchOp, PortName,
     PortWidth, PowerAction, ProcId, ProcessStart, RandomFlags, ReaddirFrom, RenameFlags,
-    ResourceLimit, SchedPriority, Signal, SignalIntakeOp, SpawnAttach, SpawnSession, StampChange,
-    StreamMode, SyscallNumber, TerminalSize, Time64, TimesChange, TimesKept, UnlinkFlags,
-    WaitFlags, WaitSetOp, WaitSourceKind, WallClockReading, WallTimeState, BOOT_ID_LEN,
-    CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX, FS_ATTR_VALUE_MAX,
-    FS_IO_MAX, FS_PATH_MAX, FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX, PORT_NAME_MAX_LEN,
-    PROCESS_START_MAX_TOTAL_LEN, PROC_ID_HEX_LEN, PROC_ID_LEN, RANDOM_REQUEST_MAX_BYTES,
-    READDIR_BATCH_MAX, RESOURCE_REF_MAX, SPAWN_ATTACH_LEN, SPAWN_UID_INHERIT,
-    TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
+    ResourceLimit, SchedPriority, ShareTerms, Signal, SignalIntakeOp, SpawnAttach, SpawnSession,
+    StampChange, StreamMode, SyscallNumber, TerminalSize, Time64, TimesChange, TimesKept,
+    UnlinkFlags, WaitFlags, WaitSetOp, WaitSourceKind, WallClockReading, WallTimeState,
+    BOOT_ID_LEN, CONSOLE_INHERIT, DIR_WATCH_LATENCY_MAX_NS, FD_CWD, FS_ATTR_KEY_MAX,
+    FS_ATTR_VALUE_MAX, FS_IO_MAX, FS_PATH_MAX, FS_SYMLINK_MAX, LOG_FIELDS_MAX, LOG_RECORD_MAX,
+    PORT_NAME_MAX_LEN, PROCESS_START_MAX_TOTAL_LEN, PROC_ID_HEX_LEN, PROC_ID_LEN,
+    RANDOM_REQUEST_MAX_BYTES, READDIR_BATCH_MAX, RESOURCE_REF_MAX, SPAWN_ATTACH_LEN,
+    SPAWN_UID_INHERIT, TERMINAL_SIZE_WIRE_LEN, WAITSET_CHILD_ANY, WAIT_PID_ANY,
 };
 use tairix_arch_api::backtrace::{walk, StackBounds, UserRegisterFrame};
 use tairix_caps::CapabilitySet;
@@ -2733,6 +2733,27 @@ where
         })
     }
 
+    /// The grant of shared region `region` the caller may pass on, on `terms`,
+    /// of what it holds itself: delegation never widens authority. An unknown
+    /// region and one it holds on no such terms are the same `NotFound`, so the
+    /// error shape confirms nothing about foreign regions; one its node's
+    /// removal retired is refused `PermissionDenied`.
+    fn region_to_pass(
+        &self,
+        caller: &CallerContext<'_>,
+        region: u64,
+        terms: ShareTerms,
+    ) -> Result<HwResource, Errno> {
+        let wanted = HwResource::shared_on(region, terms);
+        if !self.aspaces.read().grant_covers(caller.process(), &wanted) {
+            return Err(Errno::NotFound);
+        }
+        if crate::sharedreg::is_retired(region) {
+            return Err(Errno::PermissionDenied);
+        }
+        Ok(wanted)
+    }
+
     /// Mint `process` its own grant for region `id`, which it has just made,
     /// first sweeping its table of regions released since.
     fn mint_own_region(&self, process: ProcessId, id: u64) -> Result<u64, Errno> {
@@ -2781,10 +2802,10 @@ where
         else {
             return Err(Errno::NotFound);
         };
-        // The grant must name a shared region; reject any other kind before
-        // mapping (fail closed).
-        if resource.kind() != Some(HwResourceKind::Shared) {
-            return Err(Errno::OutOfRange);
+        // The grant must name a shared region, held on terms that let it be
+        // mapped; anything else is refused before mapping (fail closed).
+        if !resource.share_terms().ok_or(Errno::OutOfRange)?.maps() {
+            return Err(Errno::PermissionDenied);
         }
         // Map the region (its id is the grant's base) into the caller's own
         // live space and account the mapping so the region's frames are not
@@ -13931,22 +13952,17 @@ where
         self.map_granted_region(caller, handle, Some(grantor), most, len_out)
     }
 
-    fn shm_grant(&self, caller: &CallerContext<'_>, region: u64, endpoint: u64) -> SyscallResult {
+    fn shm_grant(
+        &self,
+        caller: &CallerContext<'_>,
+        region: u64,
+        endpoint: u64,
+        terms: ShareTerms,
+    ) -> SyscallResult {
         // Step 2 (capability) was enforced by the dispatcher: the `shm_grant`
         // spec carries `CAP_SHM`, and the mint is dispatcher-audited exactly
-        // as `shm_create`. Step 3 (validate every input): the caller must
-        // itself hold a `Shared` grant covering the region — delegation
-        // never widens authority, a task can share only a mapping right it
-        // already has. An unknown region and a region the caller cannot map
-        // are the same `NotFound`, so the error shape confirms nothing about
-        // foreign regions.
-        let wanted = HwResource::shared(region);
-        if !self.aspaces.read().grant_covers(caller.process(), &wanted) {
-            return Err(Errno::NotFound);
-        }
-        if crate::sharedreg::is_retired(region) {
-            return Err(Errno::PermissionDenied);
-        }
+        // as `shm_create`.
+        let wanted = self.region_to_pass(caller, region, terms)?;
         // An unknown endpoint fails closed before any state changes.
         let Some(ep) = crate::callreg::lookup(EndpointId(endpoint)) else {
             return Err(Errno::NotFound);
@@ -13971,9 +13987,11 @@ where
         handle: u64,
         len: usize,
         reach: tairix_abi::driver::DmaReach,
-        access: tairix_abi::driver::DmaAccess,
-        id_out: u64,
-        device_out: u64,
+        (access, caching): (
+            tairix_abi::driver::DmaAccess,
+            tairix_abi::driver::DmaCaching,
+        ),
+        out: u64,
     ) -> SyscallResult {
         // The dispatcher enforced `CAP_MEM_DMA`; a shared region takes the
         // `CAP_SHM` every other one does.
@@ -13988,8 +14006,7 @@ where
                 caller.process(),
                 terms.custodian,
                 pages,
-                terms.limit,
-                access,
+                (terms.limit, access, caching),
                 retire,
             )
         })?;
@@ -14007,15 +14024,12 @@ where
             }
         };
         self.publish_region_mapping(caller.process(), made.base_va, made.pages);
-        let written = self
-            .copy_out_user(caller, id_out, &made.id.to_le_bytes())
-            .and_then(|()| self.copy_out_user(caller, device_out, &device_addr.to_le_bytes()));
-        match written {
-            Ok(()) => {}
-            Err(err) => {
-                self.release_shared_mapping(caller.process(), made.base_va);
-                return Err(err);
-            }
+        let mut told = [0; 16];
+        told[..8].copy_from_slice(&made.id.to_le_bytes());
+        told[8..].copy_from_slice(&device_addr.to_le_bytes());
+        if let Err(err) = self.copy_out_user(caller, out, &told) {
+            self.release_shared_mapping(caller.process(), made.base_va);
+            return Err(err);
         }
         self.hand_over_untranslated(caller.process(), &terms);
         // The creator's own forwardable right to the region, as `shm_create`.
@@ -14047,8 +14061,9 @@ where
         // As `shm_map_from`: only a region the process named delegated.
         let granted = || self.aspaces.read().grant_from(process, region, grantor);
         let resource = granted().ok_or(Errno::NotFound)?;
-        if resource.kind() != Some(HwResourceKind::Shared) {
-            return Err(Errno::OutOfRange);
+        let held = resource.share_terms().ok_or(Errno::OutOfRange)?;
+        if !held.maps_into_device() {
+            return Err(Errno::PermissionDenied);
         }
         let terms = self.dma_carve_terms(caller, context, len, reach)?;
         let id = resource.base();
@@ -14097,6 +14112,16 @@ where
         )
     }
 
+    fn shm_lives(&self, caller: &CallerContext<'_>, region: u64) -> SyscallResult {
+        // No capability: the kernel's own record of who carved it is the whole
+        // authority, and another's region answers as one there is not.
+        if crate::sharedreg::lives(caller.process(), region) {
+            Ok(0)
+        } else {
+            Err(Errno::NotFound)
+        }
+    }
+
     fn shm_grant_peer(
         &self,
         caller: &CallerContext<'_>,
@@ -14104,16 +14129,9 @@ where
         endpoint: u64,
         ticket: u64,
     ) -> SyscallResult {
-        // The dispatcher enforced `CAP_SHM`. The caller can share only a
-        // region it can map itself, checked before any endpoint state is read;
-        // an unheld and an unknown region are the same `NotFound`.
-        let wanted = HwResource::shared(region);
-        if !self.aspaces.read().grant_covers(caller.process(), &wanted) {
-            return Err(Errno::NotFound);
-        }
-        if crate::sharedreg::is_retired(region) {
-            return Err(Errno::PermissionDenied);
-        }
+        // The dispatcher enforced `CAP_SHM`. What the caller may share is
+        // checked before any endpoint state is read.
+        let wanted = self.region_to_pass(caller, region, ShareTerms::Open)?;
         let ep = served_endpoint(caller, endpoint)?;
         // The recipient is the instance the kernel recorded as posting the
         // call being served, and only while it is being served.
@@ -14127,17 +14145,11 @@ where
         region: u64,
         recipient: u64,
         recipient_len: usize,
+        terms: ShareTerms,
     ) -> SyscallResult {
-        // The dispatcher enforced `CAP_SHM`. The caller can share only a
-        // region it can map itself, checked before the recipient is read; an
-        // unheld and an unknown region are the same `NotFound`.
-        let wanted = HwResource::shared(region);
-        if !self.aspaces.read().grant_covers(caller.process(), &wanted) {
-            return Err(Errno::NotFound);
-        }
-        if crate::sharedreg::is_retired(region) {
-            return Err(Errno::PermissionDenied);
-        }
+        // The dispatcher enforced `CAP_SHM`. What the caller may share is
+        // checked before the recipient is read.
+        let wanted = self.region_to_pass(caller, region, terms)?;
         let recipient = self.read_proc_id(caller, recipient, recipient_len)?;
         // Resolved and minted under one hold of the instance, so the grant
         // cannot land with a successor that drew the recipient's number.
@@ -14146,7 +14158,7 @@ where
                 caller.process(),
                 caller.caps.proc_id(),
                 to,
-                region,
+                wanted,
                 crate::sharedreg::exists,
             )
         })
@@ -47412,7 +47424,7 @@ mod tests {
         );
         assert!(source.published.read().is_empty());
         assert_eq!(
-            h.shm_grant(&ctx, region, 0xD15_2002),
+            h.shm_grant(&ctx, region, 0xD15_2002, ShareTerms::Open),
             Err(Errno::PermissionDenied)
         );
         assert_eq!(
@@ -53824,6 +53836,8 @@ mod tests {
         va: core::sync::atomic::AtomicU64,
         /// How far past it the one after does.
         apart: u64,
+        /// How the last mapping reaches its memory.
+        memory: std::sync::Mutex<Option<tairix_kernel_mem::SharedMemory>>,
     }
 
     impl RecordingSharedFacility {
@@ -53839,6 +53853,7 @@ mod tests {
             Self {
                 va: core::sync::atomic::AtomicU64::new(va),
                 apart,
+                memory: std::sync::Mutex::new(None),
             }
         }
     }
@@ -53874,8 +53889,9 @@ mod tests {
         fn map_region(
             &self,
             _chunks: &[crate::devres::SharedChunk],
-            _memory: tairix_kernel_mem::SharedMemory,
+            memory: tairix_kernel_mem::SharedMemory,
         ) -> Result<u64, Errno> {
+            *self.memory.lock().unwrap() = Some(memory);
             Ok(self
                 .va
                 .fetch_add(self.apart, core::sync::atomic::Ordering::Relaxed))
@@ -54564,7 +54580,10 @@ mod tests {
         // A region the caller holds no grant for is refused before any
         // endpoint state is read — indistinguishable from a region that
         // does not exist.
-        assert_eq!(h.shm_grant(&ctx, 42, 0xD15_2001), Err(Errno::NotFound));
+        assert_eq!(
+            h.shm_grant(&ctx, 42, 0xD15_2001, ShareTerms::Open),
+            Err(Errno::NotFound)
+        );
 
         // The caller now holds the region's grant, but the endpoint is
         // unknown: still refused, nothing minted.
@@ -54572,7 +54591,10 @@ mod tests {
             .write()
             .mint_grant(ProcessId(holder), tairix_abi::HwResource::shared(42))
             .unwrap();
-        assert_eq!(h.shm_grant(&ctx, 42, 0xD15_2001), Err(Errno::NotFound));
+        assert_eq!(
+            h.shm_grant(&ctx, 42, 0xD15_2001, ShareTerms::Open),
+            Err(Errno::NotFound)
+        );
 
         // A live endpoint owned by the service task: the grant lands on the
         // endpoint's *server*, resolved kernel-side at grant time.
@@ -54597,14 +54619,19 @@ mod tests {
         crate::callreg::register(ep.clone(), sink).expect("registered");
         // A server that has ended receives nothing, even through a live
         // endpoint record.
-        assert_eq!(h.shm_grant(&ctx, 42, id), Err(Errno::NotFound));
+        assert_eq!(
+            h.shm_grant(&ctx, 42, id, ShareTerms::Open),
+            Err(Errno::NotFound)
+        );
         assert_eq!(aspaces.read().grant(ProcessId(server), 1), None);
         let (space, physmap) = call_aspace(b"");
         aspaces
             .write()
             .register(ProcessId(server), space, physmap)
             .expect("registration succeeds");
-        let handle = h.shm_grant(&ctx, 42, id).expect("grant mints a handle");
+        let handle = h
+            .shm_grant(&ctx, 42, id, ShareTerms::Open)
+            .expect("grant mints a handle");
         // The recipient resolves it to exactly the shared region…
         assert_eq!(
             aspaces.read().grant(ProcessId(server), handle),
@@ -54622,7 +54649,10 @@ mod tests {
             .mint_grant(ProcessId(holder), tairix_abi::HwResource::shared(43))
             .unwrap();
         admit_successor(&table, server, sink);
-        assert_eq!(h.shm_grant(&ctx, 43, id), Err(Errno::NotFound));
+        assert_eq!(
+            h.shm_grant(&ctx, 43, id, ShareTerms::Open),
+            Err(Errno::NotFound)
+        );
         assert!(!aspaces
             .read()
             .grant_covers(ProcessId(server), &tairix_abi::HwResource::shared(43)));
@@ -54699,7 +54729,10 @@ mod tests {
         endpoint(0xD15_3002, &[CapabilityId::IPC_ENDPOINT]);
 
         for id in [0xD15_3001, 0xD15_3002] {
-            assert_eq!(h.shm_grant(&ctx, 43, id), Err(Errno::PermissionDenied));
+            assert_eq!(
+                h.shm_grant(&ctx, 43, id, ShareTerms::Open),
+                Err(Errno::PermissionDenied)
+            );
             assert_eq!(
                 h.call_grant(&ctx, 0xD15_3000, id),
                 Err(Errno::PermissionDenied)
@@ -54716,7 +54749,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            h.shm_grant(&ctx, 43, 0xD15_3002).is_ok(),
+            h.shm_grant(&ctx, 43, 0xD15_3002, ShareTerms::Open).is_ok(),
             "the donor may post to it now"
         );
         for id in [0xD15_3001, 0xD15_3002] {
@@ -57604,6 +57637,9 @@ mod tests {
     const NAMED_RECIPIENT_AT: u64 = 0x1000;
     const NAMED_UNKNOWN_AT: u64 = 0x1010;
     const NAMED_SENTINEL_AT: u64 = 0x1020;
+    /// Where its recipient's names it back, then the stranger.
+    const NAMED_GRANTOR_AT: u64 = 0x1000;
+    const NAMED_STRANGER_AT: u64 = 0x1010;
 
     /// The kernel a `shm_grant_to` test runs in: a grantor, the recipient it
     /// names and a stranger, each holding `CAP_SHM` and admitted under an
@@ -57641,11 +57677,13 @@ mod tests {
             let mut named = [0u8; 3 * PROC_ID_LEN];
             named[..PROC_ID_LEN].copy_from_slice(recipient.proc_id().as_bytes());
             named[PROC_ID_LEN..2 * PROC_ID_LEN].fill(0xB7);
-            let staged = grantor.proc_id();
+            let mut staged = [0u8; 2 * PROC_ID_LEN];
+            staged[..PROC_ID_LEN].copy_from_slice(grantor.proc_id().as_bytes());
+            staged[PROC_ID_LEN..].copy_from_slice(stranger.proc_id().as_bytes());
             let pages: [(&TaskCapabilities, &[u8]); 3] = [
                 (&grantor, &named),
-                (&recipient, staged.as_bytes()),
-                (&stranger, staged.as_bytes()),
+                (&recipient, &staged),
+                (&stranger, &staged),
             ];
             for (caps, page) in pages {
                 let (space, physmap) = call_aspace(page);
@@ -57731,14 +57769,32 @@ mod tests {
         let region = rig.region();
         let grantor = NamedGrantRig::ctx(&rig.grantor);
         assert_eq!(
-            h.shm_grant_to(&grantor, region, NAMED_RECIPIENT_AT, PROC_ID_LEN - 1),
+            h.shm_grant_to(
+                &grantor,
+                region,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN - 1,
+                ShareTerms::Open
+            ),
             Err(Errno::BufferTooSmall)
         );
         let handle = h
-            .shm_grant_to(&grantor, region, NAMED_RECIPIENT_AT, PROC_ID_LEN)
+            .shm_grant_to(
+                &grantor,
+                region,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open,
+            )
             .expect("the named instance is granted");
         assert_eq!(
-            h.shm_grant_to(&grantor, region, NAMED_RECIPIENT_AT, PROC_ID_LEN),
+            h.shm_grant_to(
+                &grantor,
+                region,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open
+            ),
             Ok(handle),
             "a repeated grant is the one grant"
         );
@@ -57787,24 +57843,36 @@ mod tests {
             .expect("minted");
         for named in [NAMED_RECIPIENT_AT, 0x9_0000_0000] {
             assert_eq!(
-                h.shm_grant_to(&grantor, foreign, named, PROC_ID_LEN),
+                h.shm_grant_to(&grantor, foreign, named, PROC_ID_LEN, ShareTerms::Open),
                 Err(Errno::NotFound),
                 "another's region, whoever is named"
             );
         }
         assert_eq!(
-            h.shm_grant_to(&grantor, region, 0x9_0000_0000, PROC_ID_LEN),
+            h.shm_grant_to(
+                &grantor,
+                region,
+                0x9_0000_0000,
+                PROC_ID_LEN,
+                ShareTerms::Open
+            ),
             Err(Errno::BadAddress)
         );
         for named in [NAMED_UNKNOWN_AT, NAMED_SENTINEL_AT] {
             assert_eq!(
-                h.shm_grant_to(&grantor, region, named, PROC_ID_LEN),
+                h.shm_grant_to(&grantor, region, named, PROC_ID_LEN, ShareTerms::Open),
                 Err(Errno::NotFound)
             );
         }
         admit_successor(&rig.table, rig.recipient.process().0, rig.sink);
         assert_eq!(
-            h.shm_grant_to(&grantor, region, NAMED_RECIPIENT_AT, PROC_ID_LEN),
+            h.shm_grant_to(
+                &grantor,
+                region,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open
+            ),
             Err(Errno::NotFound),
             "a successor on the recipient's number is not the recipient"
         );
@@ -57813,6 +57881,58 @@ mod tests {
             assert!(!rig.aspaces.read().grant_covers(caps.process(), &shared));
         }
         rig.release(&rig.stranger);
+        rig.release(&rig.grantor);
+    }
+
+    /// A region lent is its holder's to give a device and nothing more: it maps
+    /// it nowhere, and passes it on for a device alone, which no process maps
+    /// nor passes on.
+    #[test]
+    fn a_region_lent_is_mapped_nowhere_and_passed_on_for_a_device_alone() {
+        let rig = NamedGrantRig::new();
+        let h = rig.handlers();
+        let region = rig.region();
+        let pass = |from: &TaskCapabilities, to: u64, terms| {
+            h.shm_grant_to(&NamedGrantRig::ctx(from), region, to, PROC_ID_LEN, terms)
+        };
+        let map = |by: &TaskCapabilities, handle, grantor| {
+            let ctx = NamedGrantRig::ctx(by);
+            h.shm_map_from(&ctx, handle, grantor, PROC_ID_LEN, usize::MAX, 0x2000)
+        };
+        let lent = pass(&rig.grantor, NAMED_RECIPIENT_AT, ShareTerms::Lent).expect("lent");
+        assert_eq!(
+            map(&rig.recipient, lent, NAMED_GRANTOR_AT),
+            Err(Errno::PermissionDenied)
+        );
+        for terms in [ShareTerms::Open, ShareTerms::Lent] {
+            assert_eq!(
+                pass(&rig.recipient, NAMED_STRANGER_AT, terms),
+                Err(Errno::NotFound),
+                "{terms:?}: as a region it holds nothing of"
+            );
+        }
+        let held = |terms| {
+            let grant = tairix_abi::HwResource::shared_on(region, terms);
+            let aspaces = rig.aspaces.read();
+            aspaces.grant_covers(rig.stranger.process(), &grant)
+        };
+        assert!(ShareTerms::ALL.iter().all(|&terms| !held(terms)));
+
+        pass(&rig.recipient, NAMED_STRANGER_AT, ShareTerms::Device).expect("for a device");
+        assert!(
+            ShareTerms::ALL.iter().all(|&terms| !held(terms)),
+            "none it may pass on"
+        );
+        // The grantor's own is on terms of its own, beside the one it was passed.
+        let own = pass(&rig.grantor, NAMED_RECIPIENT_AT, ShareTerms::Device).expect("granted");
+        assert_ne!(own, lent, "a grant on other terms is another grant");
+        assert_eq!(
+            map(&rig.recipient, own, NAMED_GRANTOR_AT),
+            Err(Errno::PermissionDenied)
+        );
+        for caps in [&rig.recipient, &rig.stranger] {
+            assert_eq!(crate::sharedreg::mapping_of(caps.process(), region), None);
+        }
         rig.release(&rig.grantor);
     }
 
@@ -57825,16 +57945,34 @@ mod tests {
         let h = rig.handlers();
         let grantor = NamedGrantRig::ctx(&rig.grantor);
         let first = rig.region();
-        h.shm_grant_to(&grantor, first, NAMED_RECIPIENT_AT, PROC_ID_LEN)
-            .expect("within the bound");
+        h.shm_grant_to(
+            &grantor,
+            first,
+            NAMED_RECIPIENT_AT,
+            PROC_ID_LEN,
+            ShareTerms::Open,
+        )
+        .expect("within the bound");
         for _ in 1..tairix_abi::SHM_GRANT_TO_MAX {
             let region = rig.region();
-            h.shm_grant_to(&grantor, region, NAMED_RECIPIENT_AT, PROC_ID_LEN)
-                .expect("within the bound");
+            h.shm_grant_to(
+                &grantor,
+                region,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open,
+            )
+            .expect("within the bound");
         }
         let past = rig.region();
         assert_eq!(
-            h.shm_grant_to(&grantor, past, NAMED_RECIPIENT_AT, PROC_ID_LEN),
+            h.shm_grant_to(
+                &grantor,
+                past,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open
+            ),
             Err(Errno::LimitExceeded)
         );
         // Nobody else maps the first, so the grantor letting it go releases it.
@@ -57845,8 +57983,14 @@ mod tests {
                 .expect("released"),
         );
         assert!(
-            h.shm_grant_to(&grantor, past, NAMED_RECIPIENT_AT, PROC_ID_LEN)
-                .is_ok(),
+            h.shm_grant_to(
+                &grantor,
+                past,
+                NAMED_RECIPIENT_AT,
+                PROC_ID_LEN,
+                ShareTerms::Open
+            )
+            .is_ok(),
             "a released region no longer counts"
         );
         let gone = tairix_abi::HwResource::shared(first);
@@ -57887,7 +58031,8 @@ mod tests {
         let grantor = NamedGrantRig::ctx(&rig.grantor);
         let server = rig.recipient.process();
         let first = rig.region();
-        h.shm_grant(&grantor, first, id).expect("delegated");
+        h.shm_grant(&grantor, first, id, ShareTerms::Open)
+            .expect("delegated");
         rig.release(&rig.grantor);
         let released = tairix_abi::HwResource::shared(first);
         assert!(
@@ -57895,7 +58040,8 @@ mod tests {
             "nothing is swept until a mint"
         );
         let second = rig.region();
-        h.shm_grant(&grantor, second, id).expect("delegated");
+        h.shm_grant(&grantor, second, id, ShareTerms::Open)
+            .expect("delegated");
         assert!(!rig.aspaces.read().grant_covers(server, &released));
         let kept = tairix_abi::HwResource::shared(second);
         assert!(rig.aspaces.read().grant_covers(server, &kept));
@@ -57993,7 +58139,8 @@ mod tests {
     fn shm_create_dma_carves_under_the_grant_and_names_the_bus_address() {
         static QUARANTINE: RecordingQuarantine = RecordingQuarantine::new();
         let sink = make_sink();
-        let (scene, handle) = DmaRegionScene::new(legacy_dma_window());
+        let window = dma_window(tairix_abi::DmaCoherence::Unsnooped);
+        let (scene, handle) = DmaRegionScene::new(window);
         let sched = make_sched(scene.arch.clone());
         let ctl = UnsupportedController;
         let caps = make_caps_record(scene.task, &[CapabilityId::SHM], sink);
@@ -58023,12 +58170,18 @@ mod tests {
                 handle,
                 3000,
                 tairix_abi::driver::DmaReach::FULL,
-                tairix_abi::driver::DmaAccess::ReadWrite,
+                (
+                    tairix_abi::driver::DmaAccess::ReadWrite,
+                    tairix_abi::driver::DmaCaching::Settled,
+                ),
                 0x2000,
-                0x2008,
             )
             .expect("carves");
         assert_eq!(va, 0x2_0000_3000);
+        assert_eq!(
+            *facility.memory.lock().unwrap(),
+            Some(tairix_kernel_mem::SharedMemory::DmaSettled)
+        );
         let out = read_reply_page(
             scene
                 .aspaces
@@ -58046,7 +58199,29 @@ mod tests {
             .aspaces
             .read()
             .grant_covers(ProcessId(scene.task), &tairix_abi::HwResource::shared(id)));
+
+        // Its driver asks after it until everyone has let it go, itself among
+        // them; nobody else is told of it at all.
+        let consumer = crate::test_boot::claim_peer_task();
+        let others = make_caps_record(consumer, &[CapabilityId::SHM], sink);
+        let stranger = CallerContext {
+            task_id: SecTaskId(consumer),
+            caps: &others,
+        };
+        let (held_at, _) = crate::sharedreg::map(
+            facility,
+            ProcessId(consumer),
+            id,
+            usize::MAX,
+            &mut Unpublished,
+        )
+        .expect("a consumer maps it");
+        assert_eq!(h.shm_lives(&ctx, id), Ok(0));
+        assert_eq!(h.shm_lives(&stranger, id), Err(Errno::NotFound));
         release_region(facility, scene.task, va);
+        assert_eq!(h.shm_lives(&ctx, id), Ok(0), "its consumer maps it still");
+        release_region(facility, consumer, held_at);
+        assert_eq!(h.shm_lives(&ctx, id), Err(Errno::NotFound));
     }
 
     /// A shared DMA region is a carve like `dma_alloc`'s: an untranslated
@@ -58087,9 +58262,11 @@ mod tests {
                 handle,
                 3000,
                 tairix_abi::driver::DmaReach::FULL,
-                tairix_abi::driver::DmaAccess::ReadWrite,
+                (
+                    tairix_abi::driver::DmaAccess::ReadWrite,
+                    tairix_abi::driver::DmaCaching::Coherent,
+                ),
                 0x2000,
-                0x2008,
             )
             .expect("carves");
         let epoch = scene
@@ -58135,9 +58312,11 @@ mod tests {
                 grant,
                 len,
                 tairix_abi::driver::DmaReach::FULL,
-                tairix_abi::driver::DmaAccess::ReadWrite,
+                (
+                    tairix_abi::driver::DmaAccess::ReadWrite,
+                    tairix_abi::driver::DmaCaching::Coherent,
+                ),
                 0x2000,
-                0x2008,
             )
         };
 
@@ -58244,9 +58423,8 @@ mod tests {
                 handle,
                 4096,
                 tairix_abi::driver::DmaReach::FULL,
-                access,
+                (access, tairix_abi::driver::DmaCaching::Coherent),
                 0x2000,
-                0x2008,
             )
         };
         assert_eq!(
@@ -58288,9 +58466,11 @@ mod tests {
                 handle,
                 4096,
                 tairix_abi::driver::DmaReach::FULL,
-                tairix_abi::driver::DmaAccess::ReadWrite,
+                (
+                    tairix_abi::driver::DmaAccess::ReadWrite,
+                    tairix_abi::driver::DmaCaching::Coherent
+                ),
                 0x2000,
-                0x2008
             ),
             Err(Errno::NotImplemented)
         );
@@ -58330,9 +58510,11 @@ mod tests {
             handle,
             3 * 4096,
             tairix_abi::driver::DmaReach::FULL,
-            tairix_abi::driver::DmaAccess::ReadWrite,
+            (
+                tairix_abi::driver::DmaAccess::ReadWrite,
+                tairix_abi::driver::DmaCaching::Coherent,
+            ),
             0x2000,
-            0x2008,
         )
         .expect("carves");
         let _ = h.reclaim_process_resources(ProcessId(scene.task), DriverEnding::Clean);

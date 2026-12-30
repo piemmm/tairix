@@ -4,6 +4,7 @@
 //! and on the software device, and states whether they agree; asked
 //! `--present`, shows [`tairix_gpucheck::Scene`] full screen through a
 //! swapchain and states whether every frame it presented was shown; asked
+//! `--time`, times each of them over stated work; asked
 //! `--shader`, runs the kernel a file holds the same way, WGSL compiled in a
 //! sandbox worker that is this binary in its worker role. Every refusal
 //! states its reason, and the step it met, on `stderr`; and what is found of a
@@ -31,8 +32,8 @@ mod program {
     use tairix_abi::gpu::GpuDeviceDescriptor;
     use tairix_gpu::Device;
     use tairix_gpucheck::{
-        agreement, command, compare, in_place, record, reference, reference_width, work, Answer,
-        Command, Difference, InPlace, USAGE,
+        agreement, command, compare, in_place, record, reference, reference_width, time, work,
+        Answer, Command, Difference, InPlace, Size, Timed, USAGE,
     };
     use tairix_procinfo::{for_each_gpu_device, IpcTransport, WalkStep};
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
@@ -93,6 +94,16 @@ mod program {
         Some(served)
     }
 
+    /// Every GPU a driver serves: at least one, or the status having none, or no
+    /// list of them, ends the command with.
+    pub(crate) fn every_gpu() -> Result<Vec<GpuDeviceDescriptor>, i32> {
+        match served() {
+            None => Err(fail("the served GPUs could not be listed")),
+            Some(served) if served.is_empty() => Err(fail("no GPU is served")),
+            Some(served) => Ok(served),
+        }
+    }
+
     /// What the software device left that a GPU was last held to, and how wide
     /// its subgroups were.
     pub(crate) struct Reference<T>(Option<(u32, T)>);
@@ -136,6 +147,7 @@ mod program {
         match command(&arguments) {
             Ok(Command::Check) => check(),
             Ok(Command::Present) => crate::present::run(),
+            Ok(Command::Time) => timings(),
             Ok(Command::Shader { file, words }) => crate::kernel::run(file, words),
             Ok(Command::Help) => tairix_help::print_own_short_help(NAME, Some(USAGE)),
             Err(err) => {
@@ -148,12 +160,10 @@ mod program {
     /// `0` once every served GPU agreed with the software device, `1` where
     /// one differed, none was served, or they could not be listed.
     fn check() -> i32 {
-        let Some(served) = served() else {
-            return fail("the served GPUs could not be listed");
+        let served = match every_gpu() {
+            Ok(served) => served,
+            Err(status) => return status,
         };
-        if served.is_empty() {
-            return fail("no GPU is served");
-        }
         let mut reference = Reference::NONE;
         let mut agreed = true;
         for gpu in &served {
@@ -177,6 +187,40 @@ mod program {
             }
         }
         i32::from(!agreed)
+    }
+
+    /// `0` once every served GPU was timed at all it states it can run, `1` where
+    /// one refused some of it or could not be reached, none was served, or they
+    /// could not be listed.
+    fn timings() -> i32 {
+        let served = match every_gpu() {
+            Ok(served) => served,
+            Err(status) => return status,
+        };
+        let mut status = 0;
+        for gpu in &served {
+            let mut said = true;
+            let mut tell = |line: &str| {
+                record::timed(&LogSink, gpu.node, line);
+                said &= say(&format!("gpu {}: {line}", gpu.node));
+            };
+            let timed = Device::connect(gpu.endpoint, REGION)
+                .map_err(|why| format!("could not be reached: {why}"))
+                .and_then(|device| {
+                    let took = |timed: &Timed| tell(&timed.to_string());
+                    time(&device, &tairix_rt::ClockDelay, Size::SCREEN, took)
+                        .map_err(|refused| format!("refused {refused}"))
+                });
+            match timed {
+                Ok(untimed) if untimed.is_empty() => {}
+                Ok(untimed) => tell(&format!("not timed at {}", untimed.join(", "))),
+                Err(why) => status = fail(&format!("gpu {}: {why}", gpu.node)),
+            }
+            if !said {
+                return fail("standard output refused the answer");
+            }
+        }
+        status
     }
 
     /// What `device` writes into this program's own memory held to what it was
@@ -308,8 +352,10 @@ mod present {
     #[derive(Default)]
     struct Tally {
         presented: u64,
-        /// Those the device wrote in the window's own memory.
+        /// Those the device wrote in the window's own memory, or the display's.
         in_place: u64,
+        /// Those of the display's own frames, which it showed where they lie.
+        lent: u64,
         shown: u64,
         unseen: u64,
     }
@@ -319,6 +365,7 @@ mod present {
         fn present(&mut self, chain: &Chain) {
             self.presented += 1;
             self.in_place += u64::from(chain.writes_in_place());
+            self.lent += u64::from(chain.shown_in_place());
         }
 
         /// Every frame presented was shown, each answered on its own.
@@ -447,6 +494,9 @@ mod present {
                 } else {
                     tally.unseen += 1;
                 }
+            }
+            WindowEvent::FramesOffered { .. } | WindowEvent::FramesTaken { .. } => {
+                chain.event(event);
             }
             WindowEvent::Resized {
                 window_id,
@@ -621,19 +671,19 @@ mod present {
         // The verdict stands on the frames already answered.
         let _ = client.close(opened.chain.window());
         let on = &opened.on;
-        let verdict = if tally.all_shown() {
-            format!(
-                "{} frames presented on {on}, every one shown",
-                tally.presented
-            )
+        let lent = if tally.lent > 0 {
+            format!(", {} where they were drawn", tally.lent)
         } else {
-            format!(
-                "{} frames presented on {on}, {} shown",
-                tally.presented, tally.shown
-            )
+            String::new()
+        };
+        let (presented, shown) = (tally.presented, tally.shown);
+        let verdict = if tally.all_shown() {
+            format!("{presented} frames presented on {on}, every one shown{lent}")
+        } else {
+            format!("{presented} frames presented on {on}, {shown} shown{lent}")
         };
         let sink = &tairix_rt::LogSink;
-        let kept = (tally.all_shown(), tally.all_in_place());
+        let kept = (tally.all_shown(), tally.all_in_place(), tally.lent);
         record::presented(sink, kept, &verdict);
         if !say(&verdict) {
             return fail("standard output refused the answer");
@@ -660,7 +710,7 @@ mod kernel {
     use tairix_sandbox::wgsl::{compile, CompileFailure, Fault, WORKER_MEMORY};
     use tairix_wgsl::{Diagnostic, Severity};
 
-    use crate::program::{fail, refuse, served, tell, Reference, REGION};
+    use crate::program::{every_gpu, fail, refuse, tell, Reference, REGION};
 
     /// What the marker a neighbour's memory holds always carries, so no word
     /// of a kernel's starting buffer could be it.
@@ -679,12 +729,10 @@ mod kernel {
             return fail("no random marker could be drawn");
         }
         let marker = u32::from_le_bytes(drawn) | MARKED;
-        let Some(served) = served() else {
-            return fail("the served GPUs could not be listed");
+        let served = match every_gpu() {
+            Ok(served) => served,
+            Err(status) => return status,
         };
-        if served.is_empty() {
-            return fail("no GPU is served");
-        }
         let mut reference = Reference::NONE;
         let mut agreed = true;
         for gpu in &served {

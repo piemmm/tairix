@@ -22,7 +22,7 @@ Index only. Each defect's own section — or, for the entries that have no
 section, its Scope bullet below, and for those with neither, its row here —
 is authoritative if they ever disagree. The record spells closure as DONE,
 FIXED, and CLOSED interchangeably; this table normalises all three to
-**closed**, and a partial fix stays **open**. 509 open, 1794 closed, 2303 total.
+**closed**, and a partial fix stays **open**. 509 open, 1796 closed, 2305 total.
 
 ### Open (509)
 
@@ -538,7 +538,7 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2241 | the SMMUv3 family asks a unit what it can do and never which part it is (`SMMU_IIDR`), so it works no part's published errata around: on an MMU-700 of r0p0 to r1p0 a transaction translated before an invalidation may complete after the `CMD_SYNC` behind it (Arm SDEN-1786925, erratum 2216408), so a device's write may still be on its way to memory the unit confirmed it had lost, and another holds by then | noticed checking what each family's confirmation promises now memory is cleared once; not absorbed: no machine TAIRiX is built for has the part, and the notice's workaround could not be had to build from. Closed by reading the part at bring-up and working its errata around, or refusing one with none known. `kernel/iommu/smmuv3/src/{regs.rs,lib.rs}` |
 | D2280 | a key at the RISC OS desktop passes no `KeyV` and raises no event 11, so a module or program that watches the keyboard by either, as a hot-key utility does, hears nothing while the desktop has it; `INKEY`, `OS_ReadC` and `Key_Pressed` do read it | the desktop's keys are applied between turns, where no guest code may be called, and the key handler behind `KeyV` would type each a second time beside the character the desktop gives |
 
-### Closed (1794)
+### Closed (1796)
 
 | ID | Subject |
 |---|---|
@@ -2336,6 +2336,9 @@ FIXED, and CLOSED interchangeably; this table normalises all three to
 | D2317 | a clipboard read or a hand-over refused before it was looked at, its caller's identity not to be had, was answered with a bare status word its client took for a frame cut short, and reported that in place of the refusal — closed: every reply is read from its status word first; `a_refusal_is_read_as_itself_whatever_was_asked` |
 | D2318 | on a Pi 4 a frame was told as shown a whole refresh after it was: the display engine looked for the list it had handed over on the HVS's end-of-frame interrupt, which comes while the old one is still composited, so a presenter waiting on each flip showed at most half the frames its screen does — closed: the pixel valves' interrupts tell it, at a frame's end and at the next one's first line; `a_list_taken_up_after_a_frame_s_end_latches_by_the_next_one_s_first_line`, `a_frame_that_ended_unwatched_is_no_frame_a_pointer_image_waits_for` |
 | D2319 | the V3D's compiler refused a valid shader: where some of a workgroup's lanes had returned past a barrier, a value joined after it was seen as read by lanes that never wrote it — closed: a join lanes that have ended pass is given its values before they part, as one their choice parts was; `a_workgroup_returning_between_a_barrier_and_a_join_reaches_the_join_defined` |
+| D2320 | a region a driver carved for its device named the driver by its process number, which another process may be given once it ends: one on that number that mapped the region and ended sent its memory to the quarantine rather than back to the allocator, and one whose last mapping went after its driver ended was filed as that number's device's rather than taken from the device it was carved for — closed: the registry files what each running process carved and parts it from them as it ends; `a_carve_is_its_driver_s_and_no_later_process_s_of_its_number`, `a_translated_carve_outliving_its_driver_is_never_freed_unconfirmed` |
+| D2321 | the gate's wasm32 browser harnesses ran on whatever puppeteer Node found in a folder above the tree, taken for the one `tests/integration/package-lock.json` pins — closed: the check before them asks for that version, installed beside them; `only_the_pinned_puppeteer_beside_the_harnesses_will_do` |
+| D2322 | the random test holding BASIC expressions worked out in place to the machine's own failed on some seeds: it took the nought an expression stores and the one it prints for one number, which an `RND` makes two draws, so one that lost its sign alone was seen as a difference, and a minus the printed one had was dropped with the other's — closed: each is compared on its own; `a_nought_loses_its_sign_in_either_number_alone` |
 
 ## Scope
 

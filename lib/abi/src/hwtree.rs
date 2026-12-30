@@ -1159,6 +1159,65 @@ pub const IRQ_EDGE: u32 = 1 << 1;
 /// entry.
 const NO_MESSAGE_ENTRY: u64 = 1 << 16;
 
+/// What the holder of a shared region's grant may do with the region
+/// ([`HwResourceKind::Shared`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum ShareTerms {
+    /// Map it, and pass it on, on any terms.
+    Open = 0,
+    /// Pass it on for a device alone, and map it nowhere itself: a display's
+    /// own memory lent to a program, whose GPU draws in it.
+    Lent = 1,
+    /// Map it into a device whose traffic the kernel translates, and nothing
+    /// else.
+    Device = 2,
+}
+
+impl ShareTerms {
+    /// Every one.
+    pub const ALL: [Self; 3] = [Self::Open, Self::Lent, Self::Device];
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Decode a wire value, `None` for anything but one of [`Self::ALL`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Open),
+            1 => Some(Self::Lent),
+            2 => Some(Self::Device),
+            _ => None,
+        }
+    }
+
+    /// Whether a holder on these terms may map the region into its own memory.
+    #[must_use]
+    pub const fn maps(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    /// Whether one may map it into its device.
+    #[must_use]
+    pub const fn maps_into_device(self) -> bool {
+        matches!(self, Self::Open | Self::Device)
+    }
+
+    /// Whether a holder on these terms may pass the region on, on `terms`.
+    #[must_use]
+    pub const fn passes(self, terms: Self) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Lent => matches!(terms, Self::Device),
+            Self::Device => false,
+        }
+    }
+}
+
 /// One resource a hardware-tree node exposes, expressed as a
 /// capability-grant request.
 ///
@@ -1689,7 +1748,22 @@ impl HwResource {
     /// autoloaded class driver inherits it as its sole reach.
     #[must_use]
     pub fn shared(id: u64) -> Self {
-        Self::new(HwResourceKind::Shared, id, 1, 0)
+        Self::shared_on(id, ShareTerms::Open)
+    }
+
+    /// Shared region `id`, held on `terms`.
+    #[must_use]
+    pub fn shared_on(id: u64, terms: ShareTerms) -> Self {
+        Self::new(HwResourceKind::Shared, id, 1, terms.as_u32())
+    }
+
+    /// What its holder may do with the shared region it names; `None` for any
+    /// other kind, and on terms there are not.
+    #[must_use]
+    pub fn share_terms(&self) -> Option<ShareTerms> {
+        (self.kind() == Some(HwResourceKind::Shared))
+            .then(|| ShareTerms::from_u32(self.flags))
+            .flatten()
     }
 
     /// The device's firmware-published link-layer address, packed into
@@ -2494,7 +2568,8 @@ impl HwResource {
     ///   CPU side, `[base - len, base)`, with the identical CPU↔bus offset.
     /// * [`Endpoint`](HwResourceKind::Endpoint) and
     ///   [`Shared`](HwResourceKind::Shared) name one thing by its id, whatever
-    ///   the id beside it names, so each covers only itself.
+    ///   the id beside it names, so each covers only itself, and a region only
+    ///   on terms its holder's pass on ([`ShareTerms::passes`]).
     /// * [`DmaController`](HwResourceKind::LinkDuty) and
     ///   [`DmaRequest`](HwResourceKind::LinkRequest) cover only themselves,
     ///   and a request line also covers an [`Endpoint`](HwResourceKind::Endpoint)
@@ -2512,10 +2587,13 @@ impl HwResource {
             // An undecodable discriminant on either side fails closed.
             return false;
         };
-        // Like kinds must carry identical flags; the cross-kind arms state
-        // their own flag rule (a per-kind field is only comparable within
-        // its kind).
-        if parent_kind == child_kind && self.flags != child.flags {
+        // Like kinds must carry identical flags, but for a region's, which are
+        // its terms; the cross-kind arms state their own flag rule (a per-kind
+        // field is only comparable within its kind).
+        if parent_kind == child_kind
+            && parent_kind != HwResourceKind::Shared
+            && self.flags != child.flags
+        {
             return false;
         }
         match (parent_kind, child_kind) {
@@ -2555,9 +2633,14 @@ impl HwResource {
             | (HwResourceKind::Irq, HwResourceKind::Irq) => {
                 interval_contains(self.base, self.len, child.base, child.len)
             }
-            (HwResourceKind::Endpoint, HwResourceKind::Endpoint)
-            | (HwResourceKind::Shared, HwResourceKind::Shared) => {
+            (HwResourceKind::Endpoint, HwResourceKind::Endpoint) => {
                 self.base == child.base && self.len == child.len
+            }
+            (HwResourceKind::Shared, HwResourceKind::Shared) => {
+                let passed = self.share_terms().zip(child.share_terms());
+                self.base == child.base
+                    && self.len == child.len
+                    && passed.is_some_and(|(held, wanted)| held.passes(wanted))
             }
             (HwResourceKind::Framebuffer, HwResourceKind::Framebuffer) => {
                 // A scan-out surface is granted whole, geometry and all:
@@ -5640,6 +5723,46 @@ mod tests {
         );
         assert_eq!(super::dma_carve_window([&mmio]), None);
         assert_eq!(super::dma_carve_window([]), None);
+    }
+
+    #[test]
+    fn a_region_passes_on_no_more_than_its_holder_s_terms_let_it() {
+        use super::ShareTerms::{Device, Lent, Open};
+        for (held, passed) in [
+            (Open, &[Open, Lent, Device][..]),
+            (Lent, &[Device]),
+            (Device, &[]),
+        ] {
+            let grant = HwResource::shared_on(7, held);
+            assert_eq!(grant.share_terms(), Some(held));
+            for terms in super::ShareTerms::ALL {
+                let wanted = HwResource::shared_on(7, terms);
+                assert_eq!(
+                    grant.covers(&wanted),
+                    passed.contains(&terms),
+                    "{held:?} {terms:?}"
+                );
+                assert!(
+                    !grant.covers(&HwResource::shared_on(8, terms)),
+                    "another region"
+                );
+            }
+        }
+        assert_eq!(HwResource::shared(7), HwResource::shared_on(7, Open));
+        assert_eq!(HwResource::endpoint(7).share_terms(), None);
+        assert_eq!(super::ShareTerms::from_u32(3), None);
+        assert_eq!(
+            super::ShareTerms::ALL.map(super::ShareTerms::maps),
+            [true, false, false]
+        );
+        assert_eq!(
+            super::ShareTerms::ALL.map(super::ShareTerms::maps_into_device),
+            [true, false, true]
+        );
+        // One on terms there are not is held on none.
+        let unknown = HwResource::new(super::HwResourceKind::Shared, 7, 1, 3);
+        assert_eq!(unknown.share_terms(), None);
+        assert!(!unknown.covers(&unknown));
     }
 
     #[test]

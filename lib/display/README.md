@@ -89,7 +89,9 @@ and the client can never drift apart.
 - **Frame regions** (`region`): the map-once seam a window server reads an
   application's granted frames through (`ShmMapper`, `FrameRegion`), and
   `SharedFrame`, one frame of a mapped region whose holders keep it mapped, so a
-  compositor reads a region nothing has let go, on any of its threads.
+  compositor reads a region nothing has let go, on any of its threads. One lying in
+  memory the display lent its client, whose device draws there past the CPUs' caches,
+  is settled as a CPU first asks for its bytes, once a present.
 - **Service loop** (`service`, feature `service`): the one bring-up and
   serve loop every display driver's `Run` binary hosts — the reserved
   endpoint bind, one wait-set holding it, the kernel's display-lease notice
@@ -100,12 +102,12 @@ and the client can never drift apart.
   build of the engine stays free of it.
 - **Client** (`DisplayClient` / `RemoteDisplay`): the session-side half
   over the injected `DisplayTransport` seam. `RemoteDisplay` implements
-  the existing `tairix_abi` `Display` trait over the client's own
-  mapping of the shared frame region, so `Compositor::present` is
-  unchanged: a present copies only the changed pixels (the damage
-  unioned with the target frame's stale region — the double-buffer
-  bookkeeping that keeps every frame current) into the back frame and
-  sends the index + damage, never the pixels. `Presenter::present_drawn`
+  `Presenter`, `LayerPresenter` and `CursorPlane` over its own mappings of the
+  buffers the driver granted it: a present copies only the changed pixels (the
+  damage unioned with what the target frame missed while others were shown) into
+  the back frame, settles the rows drawn (`MappedBuffer::settle`) so that a device
+  that snoops no cache reads them, and sends the frame's id and damage, never the
+  pixels. `Presenter::present_drawn`
   hands that same back frame and region to a caller that draws into it
   itself — a picture covering the output reaching the display with no copy
   between — and presents it the same way, or, where the caller refuses,

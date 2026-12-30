@@ -221,7 +221,7 @@ impl Hardware for Transfers {
 
 /// The test's device: the software device's description narrowed to
 /// transfers, its one memory type host-visible.
-fn transfers() -> Device {
+pub(crate) fn transfers() -> Device {
     let reference = software();
     let mut info: DeviceInfo = reference.info().clone();
     info.capabilities.clear();
@@ -1230,7 +1230,13 @@ fn help_documents_the_parser_switches() {
         let path = alloc::format!("{help_root}/{locale}/gpucheck.md");
         let text =
             std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
-        for switch in ["`-h, -?`", "`--present`", "`--shader FILE`", "`--words N`"] {
+        for switch in [
+            "`-h, -?`",
+            "`--present`",
+            "`--time`",
+            "`--shader FILE`",
+            "`--words N`",
+        ] {
             assert!(
                 text.contains(switch),
                 "{locale}/gpucheck.md must document {switch}"
@@ -1240,10 +1246,11 @@ fn help_documents_the_parser_switches() {
 }
 
 #[test]
-fn the_command_line_takes_present_and_the_help_switches_and_nothing_else() {
+fn the_command_line_takes_present_time_and_the_help_switches_and_nothing_else() {
     assert_eq!(command(&[]), Ok(Command::Check));
     assert_eq!(command(&["--present"]), Ok(Command::Present));
     assert_eq!(command(&["--pres"]), Ok(Command::Present), "abbreviated");
+    assert_eq!(command(&["--time"]), Ok(Command::Time));
     for help in ["-h", "-?", "--help"] {
         assert_eq!(command(&[help]), Ok(Command::Help), "{help}");
         assert_eq!(command(&["--present", help]), Ok(Command::Help), "{help}");
@@ -1295,9 +1302,26 @@ fn the_command_line_takes_a_kernel_and_the_length_of_its_buffer() {
         command(&["--words", "4"]),
         Err(CommandError::WordsWithoutShader)
     );
+    for (both, one, other) in [
+        (&["--present", "--shader", "k"][..], "--present", "--shader"),
+        (&["--shader", "k", "--time"], "--time", "--shader"),
+        (&["--time", "--present"], "--present", "--time"),
+        (
+            &["--time", "--present", "--words", "4"],
+            "--present",
+            "--time",
+        ),
+    ] {
+        let refused = command(both).expect_err("one thing at a time");
+        assert_eq!(refused, CommandError::Exclusive(one, other), "{both:?}");
+        assert_eq!(
+            alloc::string::ToString::to_string(&refused),
+            alloc::format!("{one} and {other} exclude each other")
+        );
+    }
     assert_eq!(
-        command(&["--present", "--shader", "k"]),
-        Err(CommandError::PresentAndShader)
+        command(&["--time", "--words", "4"]),
+        Err(CommandError::WordsWithoutShader)
     );
     assert!(matches!(
         command(&["--shader"]),

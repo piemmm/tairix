@@ -1130,6 +1130,10 @@ pub trait Display {
     }
 }
 
+/// The frames of one set an [`AcceleratedDisplay::lend_frames`] lends: the one
+/// on screen, the one presented to follow it, and one to draw meanwhile.
+pub const LENT_FRAMES: usize = 3;
+
 /// What an [`AcceleratedDisplay`] can composite in hardware.
 ///
 /// These bound each stack; a stack within them can still outrun what the
@@ -1187,6 +1191,10 @@ pub struct AccelLayer {
     /// Constant opacity over the whole layer, `255` opaque; anything else
     /// needs [`AccelCaps::per_layer_opacity`].
     pub opacity: u8,
+    /// Every pixel is shown opaque, whatever alpha it carries: a picture whose
+    /// alpha nobody checked hides what lies beneath it. Only of a layer at
+    /// full opacity.
+    pub opaque: bool,
 }
 
 impl AccelLayer {
@@ -1199,7 +1207,7 @@ impl AccelLayer {
     ///   source, a destination larger than `caps` sources, or a destination
     ///   whose size differs from its source without hardware scaling.
     /// * [`DriverError::Unsupported`] for an opacity the hardware cannot
-    ///   apply.
+    ///   apply, or an opaque layer at less than full opacity.
     pub fn validate(
         &self,
         caps: &AccelCaps,
@@ -1221,7 +1229,7 @@ impl AccelLayer {
         {
             return Err(DriverError::LengthOutOfRange);
         }
-        if self.opacity != u8::MAX && !caps.per_layer_opacity {
+        if self.opacity != u8::MAX && (self.opaque || !caps.per_layer_opacity) {
             return Err(DriverError::Unsupported);
         }
         Ok(())
@@ -1260,6 +1268,30 @@ pub trait AcceleratedDisplay {
     ///   had.
     /// * [`DriverError::DeviceFault`] if the device refused it.
     fn present_layers(&mut self, layers: &[AccelLayer]) -> Result<Presented, DriverError>;
+
+    /// Whether [`Self::lend_frames`] may lend any. The default says not.
+    fn lends(&self) -> bool {
+        false
+    }
+
+    /// Allocate [`LENT_FRAMES`] buffers the output's size, zeroed, that the
+    /// presenter lends to one window for its client's own device to draw in: each
+    /// is named and freed as any other buffer is, and shown to nobody else.
+    ///
+    /// One set is out at a time, until its memory has come back from everyone who
+    /// reached it, whoever kept it: another's presenter is refused meanwhile. It is
+    /// budgeted apart from the presenter's other buffers. The default lends none.
+    ///
+    /// # Errors
+    ///
+    /// * [`DriverError::Unsupported`] where the driver lends none.
+    /// * [`DriverError::Stale`] if there is no output.
+    /// * [`DriverError::Busy`] while the last set's memory is out.
+    /// * [`DriverError::NoSpace`] past what the driver lends.
+    /// * [`DriverError::OutOfMemory`] when no memory can be had.
+    fn lend_frames(&mut self) -> Result<[AllocatedBuffer; LENT_FRAMES], DriverError> {
+        Err(DriverError::Unsupported)
+    }
 }
 
 /// The size of pointer image a [`HardwareCursor`] shows.
@@ -1587,6 +1619,7 @@ mod tests {
             dst_width_px: src.width_px,
             dst_height_px: src.height_px,
             opacity: 255,
+            opaque: false,
         }
     }
 
@@ -1640,6 +1673,31 @@ mod tests {
             ..CAPS
         };
         assert_eq!(faded.validate(&fading, 16, 8), Ok(()));
+    }
+
+    /// A layer shown opaque hides everything beneath it, so it is at full
+    /// opacity or refused, whatever the hardware blends.
+    #[test]
+    fn an_opaque_layer_is_at_full_opacity() {
+        let fading = AccelCaps {
+            per_layer_opacity: true,
+            ..CAPS
+        };
+        let opaque = AccelLayer {
+            opaque: true,
+            ..layer(rect(0, 0, 16, 8))
+        };
+        for caps in [&CAPS, &fading] {
+            assert_eq!(opaque.validate(caps, 16, 8), Ok(()));
+        }
+        for opacity in [0, 128, 254] {
+            let faded = AccelLayer { opacity, ..opaque };
+            assert_eq!(
+                faded.validate(&fading, 16, 8),
+                Err(DriverError::Unsupported),
+                "{opacity}"
+            );
+        }
     }
 
     /// A display whose compositor shows every layer it admits.

@@ -12,7 +12,8 @@
 //!   the session, a byte-order copy.
 //! * [`ClientFrame`] — the desktop's side: a presented frame read where it lies,
 //!   a row at a time as the desktop is composed, every colour channel clamped to
-//!   its alpha because the bytes are the client's.
+//!   its alpha because the bytes are the client's, or every pixel opaque where the
+//!   display shows the frame so.
 //! * [`decode`] — a picture handed over once, copied in on the same terms.
 //! * [`lay_opaque`] — the desktop's side for a picture that may not show what
 //!   it covers, a screensaver's: every pixel laid opaque, at copy speed.
@@ -582,7 +583,7 @@ impl ClientFrame {
     /// ever missing.
     pub fn new(frame: SharedFrame, mode: &DisplayMode) -> Result<Self, Errno> {
         let size = (mode.width_px, mode.height_px);
-        let shape = Shape::resolve(mode, size, DamageRect::full(mode), frame.bytes().len())?;
+        let shape = Shape::resolve(mode, size, DamageRect::full(mode), frame.len())?;
         Ok(Self {
             frame,
             mode: *mode,
@@ -598,8 +599,33 @@ impl ClientFrame {
 
     /// Bytes of the client's memory it is.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.frame.bytes().len()
+    pub const fn len(&self) -> usize {
+        self.frame.len()
+    }
+
+    /// The frame, as its client shared it.
+    #[must_use]
+    pub const fn frame(&self) -> &SharedFrame {
+        &self.frame
+    }
+
+    /// The display may show it as it lies no more
+    /// ([`SharedFrame::take_back`]).
+    pub const fn take_back(&mut self) {
+        self.frame.take_back();
+    }
+
+    /// The same picture from `frame`, its bytes held elsewhere, laid out as this
+    /// one is.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::OutOfRange`] for one of another length.
+    pub fn moved_to(&self, frame: SharedFrame) -> Result<Self, Errno> {
+        if frame.len() != self.len() {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(Self { frame, ..*self })
     }
 
     /// Whether it holds no pixel.
@@ -625,6 +651,7 @@ impl ClientFrame {
         FrameRow {
             pixels: bytes.as_chunks().0,
             order: self.order,
+            opaque: self.frame.is_opaque(),
         }
     }
 
@@ -642,7 +669,8 @@ impl ClientFrame {
         region: &Region,
         runner: &dyn JobRunner,
     ) -> Result<bool, Errno> {
-        lay_rows_into(self.frame.bytes(), &self.mode, target, region, runner)
+        let judged = lay_rows_into(self.frame.bytes(), &self.mode, target, region, runner)?;
+        Ok(judged || self.frame.is_opaque())
     }
 }
 
@@ -653,6 +681,8 @@ impl ClientFrame {
 pub struct FrameRow<'a> {
     pixels: &'a [[u8; PIXEL_BYTES]],
     order: ChannelOrder,
+    /// Every pixel is opaque, whatever alpha it carries.
+    opaque: bool,
 }
 
 impl FrameRow<'_> {
@@ -681,11 +711,20 @@ impl FrameRow<'_> {
     /// Pixel `at`.
     #[must_use]
     pub fn pixel(&self, at: usize) -> Option<Pixel> {
-        self.pixels.get(at).map(|&bytes| self.order.decode(bytes))
+        self.pixels.get(at).map(|&bytes| {
+            if self.opaque {
+                self.order.decode_opaque(bytes)
+            } else {
+                self.order.decode(bytes)
+            }
+        })
     }
 
     /// Read its leading pixels into `out`, answering how many.
     pub fn read(&self, out: &mut [Pixel]) -> usize {
+        if self.opaque {
+            return self.read_opaque(out);
+        }
         self.order.decode_run(self.pixels, out)
     }
 
@@ -705,12 +744,18 @@ impl FrameRow<'_> {
     /// How many pixels lead it whose alpha is full.
     #[must_use]
     pub fn leading_opaque(&self) -> usize {
+        if self.opaque {
+            return self.pixels.len();
+        }
         tairix_raster::leading_opaque_quads(self.pixels)
     }
 
     /// How many pixels lead it whose alpha is not full.
     #[must_use]
     pub fn leading_translucent(&self) -> usize {
+        if self.opaque {
+            return 0;
+        }
         tairix_raster::leading_translucent_quads(self.pixels)
     }
 

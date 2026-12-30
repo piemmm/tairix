@@ -6,11 +6,12 @@
 //! shows buffers the driver allocated; a presenter is what fills them. A
 //! compositor names only these traits, never a driver's.
 
+use tairix_abi::display_ipc::LentFrames;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageRect, DisplayMode, DisplayPower,
 };
 use tairix_abi::DriverError;
-use tairix_geometry::Region;
+use tairix_geometry::{Rect, Region};
 
 /// What [`Presenter::present_drawn`] hands a frame to: its bytes, its stride,
 /// and the region of it to bring up to date, answering whether it drew it.
@@ -133,13 +134,48 @@ pub trait LayerPresenter {
     /// [`DriverError::NotFound`] for a buffer this presenter does not hold.
     fn free(&mut self, id: BufferId) -> Result<(), DriverError>;
 
-    /// Whether `id` is a layer buffer this presenter allocated: a compositor
-    /// still holding one from a display since replaced finds it is not.
+    /// Whether `id` is a layer buffer this presenter allocated, or a frame it was
+    /// lent: a compositor still holding one from a display since replaced finds it
+    /// is not.
     fn holds(&self, id: BufferId) -> bool;
 
+    /// Whether the display may read buffer `id` still: the newest present named
+    /// it, or the one before did and the newest has yet to reach the screen.
+    fn reads(&self, id: BufferId) -> bool;
+
+    /// Whether [`Self::lend`] may lend any. The default says not.
+    fn lends(&self) -> bool {
+        false
+    }
+
+    /// Take the frames the display lends for one window's client to draw in, the
+    /// output's size each: buffers of this presenter's, shown by naming one in a
+    /// layer, and [freed](Self::free) one by one once the window has them no more.
+    /// The default lends none.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Unsupported`] where the display lends none,
+    /// [`DriverError::Busy`] while the last it lent are out, and the display's
+    /// other refusals.
+    fn lend(&mut self) -> Result<LentFrames, DriverError> {
+        Err(DriverError::Unsupported)
+    }
+
     /// The pixels of buffer `id` and the bytes from one of its rows to the
-    /// next, to bake a layer into: premultiplied, in the mode's format.
+    /// next, to bake a layer into: premultiplied, in the mode's format. What is
+    /// drawn there is shown once it is [settled](Self::settle).
     fn pixels(&mut self, id: BufferId) -> Option<(&mut [u8], u32)>;
+
+    /// Have the display read what was drawn in `drawn` of buffer `id`: before the
+    /// present that names it, since the CPUs may cache what they drew and the
+    /// device go past them to memory.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NotFound`] for a buffer this presenter does not hold, and the
+    /// kernel's refusal: what was drawn may not be shown.
+    fn settle(&mut self, id: BufferId, drawn: &[Rect]) -> Result<(), DriverError>;
 
     /// Show `layers`, bottom-most first, over `base` where there is one: the
     /// output frame [`Presenter::present`] would have shown — or, drawn in

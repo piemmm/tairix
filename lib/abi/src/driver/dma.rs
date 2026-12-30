@@ -171,6 +171,41 @@ impl DmaAccess {
     }
 }
 
+/// How a process that maps a DMA region reaches it, where its device snoops no
+/// cache. A device that snoops one sees what a process does whichever is asked for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum DmaCaching {
+    /// Past every cache: each sees what the other writes as it lands, and every access
+    /// a process makes goes to memory.
+    Coherent = 0,
+    /// Through its caches, as it reaches memory of its own: each sees what the other
+    /// wrote once the bytes are settled
+    /// ([`SHM_SYNC`](crate::SyscallNumber::SHM_SYNC)).
+    Settled = 1,
+}
+
+impl DmaCaching {
+    /// Every one.
+    pub const ALL: [Self; 2] = [Self::Coherent, Self::Settled];
+
+    /// The wire value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Decode a wire value, `None` for anything but one of [`Self::ALL`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Coherent),
+            1 => Some(Self::Settled),
+            _ => None,
+        }
+    }
+}
+
 /// Stable identifier of a DMA pool.
 ///
 /// The driver code is opaque to pool internals; the identifier

@@ -162,7 +162,10 @@ it may post to (`shm_grant`), to the caller whose call it is serving
 (`shm_grant_peer`), or to a process it names by the attested `ProcId` read from
 an `Origin` (`shm_grant_to`), resolved as the grant is minted, so an ended
 process receives nothing. Each grant records the instance that delegated it,
-and the recipient maps it only by naming that instance (`shm_map_from`). A
+and the recipient maps it only by naming that instance (`shm_map_from`), where
+the terms it was granted on let it: a region may be granted for a device alone,
+or to be passed on for one and nothing else, and nobody passes on more than it
+holds ([syscalls](../architecture/syscalls.md)). A
 recipient named outright never asked for what it holds, so one grantor keeps
 at most `SHM_GRANT_TO_MAX` live regions with it; a region every holder has
 released stops counting, and its grants are swept from the tables that hold

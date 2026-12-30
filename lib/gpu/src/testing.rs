@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tairix_abi::gpu::{GpuUsage, GPU_MAX_REPLY};
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::{Errno, ProcId, PROC_ID_LEN};
+use tairix_abi::{Errno, ProcId, ShareTerms, PROC_ID_LEN};
 use tairix_inline::ArrayVec;
 use tairix_parallel::JobRunner;
 use tairix_rt::sync::Mutex;
@@ -524,6 +524,7 @@ pub struct Loopback {
     clock: Arc<Manual>,
     tickets: AtomicU64,
     journal: Mutex<Vec<Step>>,
+    passed: Mutex<Vec<(u64, ShareTerms)>>,
     engine: Mutex<Option<Engine>>,
 }
 
@@ -583,6 +584,7 @@ impl Loopback {
             clock,
             tickets: AtomicU64::new(0),
             journal: Mutex::new(Vec::new()),
+            passed: Mutex::new(Vec::new()),
             engine: Mutex::new(None),
         }))
     }
@@ -780,6 +782,13 @@ impl Loopback {
         core::mem::take(&mut *self.journal.lock())
     }
 
+    /// Each region a connected client passed the device's driver, and on which
+    /// terms, in order.
+    #[must_use]
+    pub fn passed(&self) -> Vec<(u64, ShareTerms)> {
+        self.passed.lock().clone()
+    }
+
     /// Who granted each region, and its bytes, in grant order.
     #[must_use]
     pub fn grants(&self) -> Vec<(u8, usize)> {
@@ -874,7 +883,8 @@ impl Link for Client {
 
     // The loopback's grants are made by the test, which names one as the
     // region it attaches.
-    fn grant(&self, region: u64) -> Result<u64, Errno> {
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno> {
+        self.loopback.passed.lock().push((region, terms));
         Ok(region)
     }
 }

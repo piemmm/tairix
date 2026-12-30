@@ -9,6 +9,8 @@ kernel of your own
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -81,6 +83,18 @@ presents the picture once each frame until Escape is pressed or the
 window is closed, then prints how many frames it presented, what drew
 them, and whether the screen showed every one.
 
+With `--time` it times each GPU instead: at filling and copying 8 MiB of
+memory; at copying a picture of 1920 by 1080 pixels out to memory, in
+from memory and to another picture, and clearing one; at laying a
+translucent surface over another, as the desktop does, and drawing a
+picture over another; and at the least work there is, which is what any
+work costs. For each it prints how long one takes, the middle one of
+five measurements, and how much that comes to in a second; it names what
+a GPU does not run. No time is wrong: they are for comparing one GPU
+with another, or the same one from one version of the system to the
+next. Other programs drawing meanwhile share the GPU and lengthen the
+times.
+
 With `--shader` it runs a program of your own instead: the compute
 kernel in FILE, written in WGSL or compiled to SPIR-V, told apart by
 how the file begins. WGSL is compiled in a separate process that can
@@ -104,6 +118,8 @@ abandoned it.
 
 - `--present` — show the picture full screen, and check that the screen
   showed every frame presented.
+- `--time` — time each served GPU at filling, copying, clearing and
+  drawing.
 - `--shader FILE` — run the compute kernel in FILE, WGSL source or a
   SPIR-V module, on every served GPU and on the software device.
 - `--words N` — with `--shader`, how many words the kernel's buffer
@@ -115,6 +131,7 @@ abandoned it.
 - `gpucheck` — check every served GPU.
 - `gpucheck --present` — show the picture full screen; press Escape to
   stop.
+- `gpucheck --time` — time every served GPU.
 - `gpucheck --shader double.wgsl` — run a WGSL kernel over 256 words on
   every served GPU.
 - `gpucheck --shader kernel.spv --words 4096` — run a compiled kernel
@@ -123,15 +140,16 @@ abandoned it.
 ## EXIT STATUS
 
 - `0` — every served GPU agreed with the software device; with
-  `--present`, the screen showed every frame presented; with
-  `--shader`, every served GPU agreed with the software device on the
-  kernel.
+  `--present`, the screen showed every frame presented; with `--time`,
+  every served GPU was timed at all it runs; with `--shader`, every
+  served GPU agreed with the software device on the kernel.
 - `1` — a GPU differed or could not be reached, no GPU is served, the
   served GPUs could not be listed, or the software device could not run
   the work; with `--present`, a frame was not shown, none was
-  presented, or the window or the device refused a step; with
-  `--shader`, the file could not be read, the kernel was refused, or a
-  GPU differed. A command line that was not understood exits `1` too.
+  presented, or the window or the device refused a step; with `--time`,
+  a GPU refused some of the work; with `--shader`, the file could not be
+  read, the kernel was refused, or a GPU differed. A command line that
+  was not understood exits `1` too.
 
 ## ENVIRONMENT
 

@@ -1,6 +1,6 @@
 [package]
 name = "tairix-test-shadercheck"
-description = "plans/GPU.md GP8 / MG3 fixture: the `shadercheck` command app the x86_64 Venus shader QEMU vertical plants on its disk and runs from the scripted root shell. It hands each kernel the disk plants — honest, reaching past every memory, never ending, and refused by the front end and by the validator — to `gpucheck --shader` and holds each answer to what it must be. Never planted on a production image."
+description = "plans/GPU.md GP8 / MG3 fixture: the `shadercheck` command app the x86_64 Venus shader QEMU vertical plants on its disk and runs from the scripted root shell. It hands each kernel the disk plants — honest, reaching past every memory, never ending, and refused by the front end and by the validator — to `gpucheck --shader` and holds each answer to what it must be, then has `gpucheck --time` time every GPU. Never planted on a production image."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

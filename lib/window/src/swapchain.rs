@@ -22,10 +22,17 @@
 //! The frames go through the ring every window presents through
 //! ([`FrameRing`]): a frame the session still reads is never filled, and what
 //! a frame lacks is filled with it.
+//!
+//! While the window has the screen to itself the display may lend it frames of its
+//! own ([`WindowEvent::FramesOffered`]), where the device maps a client's memory. The
+//! worker takes them and has the device reach them; presents' copies then land in
+//! those, in a ring of their own, and the display shows them where they lie. Taken
+//! back, they are let go and the window presents its own again, which lack all of
+//! the picture. The image is drawn in as ever throughout.
 
 use alloc::sync::Arc;
 
-use tairix_abi::driver::display::{DamageList, DisplayFormat, DisplayMode};
+use tairix_abi::driver::display::{DamageList, DisplayFormat, DisplayMode, LENT_FRAMES};
 use tairix_abi::window_ipc::{WindowEvent, WindowSizing};
 use tairix_abi::{Duration64, Errno};
 use tairix_geometry::{Rect, Region};
@@ -48,12 +55,17 @@ use crate::frames::{region_bytes, FrameRing, FRAME_COUNT};
 /// [`FRAME_COUNT`].
 const UNDER_WAY: usize = 2;
 const _: () = assert!(UNDER_WAY < FRAME_COUNT as usize);
+/// The display lends as many as a window has of its own, so one ring's pacing is the
+/// other's.
+const _: () = assert!(LENT_FRAMES == FRAME_COUNT as usize);
 
 /// The jobs the worker holds at once at most. One geometry is made at a time, and
 /// is taken up only once made, when whatever was asked before it is done: so
 /// besides it there are the fills of the frames before and after one is taken up,
-/// that taking up, and one letting go.
-const WORKER_JOBS: usize = 2 * UNDER_WAY + 3;
+/// of those the window was lent before either, that taking up, and one letting go.
+/// Beside those are one taking of lent frames and the letting go of those had
+/// before.
+const WORKER_JOBS: usize = 3 * UNDER_WAY + 5;
 
 /// How a swapchain paces the frames it hands out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,6 +185,57 @@ struct Maker<R> {
     regions: R,
 }
 
+/// Frames of the display's own the window was lent, as the device reaches them.
+struct Lent {
+    set: u64,
+    /// Bytes from one row to the next.
+    stride_bytes: u32,
+    /// A buffer over each, which keeps it for as long as it is there.
+    frames: [Buffer; LENT_FRAMES],
+}
+
+/// The lent frames presents land in, and what each lacks.
+struct Lending {
+    lent: Lent,
+    ring: FrameRing,
+}
+
+/// Whether the worker is taking frames the window was offered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Taking {
+    /// No.
+    No,
+    /// It is.
+    Wanted,
+    /// It is, and the window has lost them since, by a change of its own.
+    Unwanted,
+}
+
+/// The display's own frames, as the window is offered them, lent them and has them
+/// taken back.
+struct Loan {
+    /// Those it has, while it has any.
+    lending: Option<Lending>,
+    /// It was offered some since the worker was last sent for any.
+    offered: bool,
+    taking: Taking,
+    /// The newest set taken back.
+    taken_back: u64,
+    /// Whether the newest present named one.
+    shown: bool,
+}
+
+impl Loan {
+    /// Neither offered nor lent any.
+    const NONE: Self = Self {
+        lending: None,
+        offered: false,
+        taking: Taking::No,
+        taken_back: 0,
+        shown: false,
+    };
+}
+
 /// A job for the worker.
 enum Job {
     /// Have the frames hold the `len` bytes at `at`, which a copy landed at
@@ -185,6 +248,16 @@ enum Job {
         at: usize,
         len: usize,
     },
+    /// Wait for a copy landing in a lent frame: until `fence` signals, given up past
+    /// `deadline` as a [`Self::Fill`] is. No CPU reads such a frame, so nothing is
+    /// left to do.
+    Land { fence: Fence, deadline: Duration64 },
+    /// Take the frames window `window` was offered, shaped as `mode`, and have the
+    /// device reach them.
+    Take { window: u64, mode: DisplayMode },
+    /// Let lent frames go, the window having them no more; and tell the session so,
+    /// for window `of`, where it is not the session's own doing.
+    GiveBack { gone: Option<Lent>, of: Option<u64> },
     /// Make the frames of a geometry, beside those the window has.
     Make(DisplayMode),
     /// Fill the frames last made from here on, letting the last go with what they
@@ -202,6 +275,9 @@ enum Done {
     Filled(Result<(), Error>),
     /// A geometry made.
     Made(Result<Made, Refused>),
+    /// The frames offered, taken: none where they were refused, or the device cannot
+    /// draw in them.
+    Taken(Option<Lent>),
     /// Frames taken up or let go.
     Settled,
 }
@@ -226,6 +302,15 @@ fn work<R: RegionSource<Region: Attachable>>(filler: &mut Filler<R>, job: &mut J
             at,
             len,
         } => Done::Filled(fill(filler, (fence, *deadline), *landed, (*at, *len))),
+        Job::Land { fence, deadline } => Done::Filled(fence.wait(*deadline)),
+        Job::Take { window, mode } => Done::Taken(filler.maker.take(*window, mode)),
+        Job::GiveBack { gone, of } => {
+            let set = gone.take().map(|lent| lent.set);
+            if let Some((window, set)) = of.zip(set) {
+                let _ = filler.maker.regions.return_frames(window, set);
+            }
+            Done::Settled
+        }
         Job::Make(mode) => Done::Made(filler.maker.make(mode).map(|(frames, made)| {
             filler.next = Some(frames);
             made
@@ -282,7 +367,9 @@ struct Landing {
 
 /// A frame drawn and not yet presented.
 struct Drawn {
-    /// Its place among the window's.
+    /// Whether it is one the window was lent.
+    lent: bool,
+    /// Its place among those, or among the window's own.
     index: usize,
     /// What it changes.
     damage: DamageList,
@@ -331,6 +418,7 @@ pub struct Swapchain<R: RegionSource<Region: Attachable>> {
     fresh: bool,
     worker: Arc<Filling<R>>,
     ring: FrameRing,
+    loan: Loan,
     /// The frames drawn and not yet presented, the oldest first.
     drawn: ArrayVec<Drawn, UNDER_WAY>,
     /// Which frame's room in the staging buffer the next copy lands in.
@@ -409,6 +497,7 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
             fresh: true,
             worker: Arc::new(worker),
             ring: FrameRing::new(&mode, None),
+            loan: Loan::NONE,
             drawn: ArrayVec::new(),
             staging: 0,
             discarded: 0,
@@ -452,18 +541,21 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         &mut self,
         client: &mut WindowClient<T>,
     ) -> Option<Canvas<'_>> {
-        self.free(client).map(|(target, _)| Canvas {
+        self.free(client).map(|(target, ..)| Canvas {
             image: &target.image,
             fresh: self.fresh,
         })
     }
 
-    /// What the next frame is drawn from and which of the window's it is filled
-    /// into, where one may be drawn. Where the last present's answer alone holds
-    /// it back, the window is owed an
-    /// [`Answer::FrameReturned`](crate::client::Answer::FrameReturned) as it
-    /// lands.
-    fn free<T: WindowTransport>(&self, client: &mut WindowClient<T>) -> Option<(&Target, usize)> {
+    /// What the next frame is drawn from and which it is filled into, of the
+    /// frames the window was lent while it has them or else of its own, where one may
+    /// be drawn. Where the last present's answer alone holds it back, the window is
+    /// owed an [`Answer::FrameReturned`](crate::client::Answer::FrameReturned) as
+    /// it lands.
+    fn free<T: WindowTransport>(
+        &self,
+        client: &mut WindowClient<T>,
+    ) -> Option<(&Target, bool, usize)> {
         let target = self.target.as_ref()?;
         let drawn = self.drawn.len();
         let room = match self.present_mode {
@@ -484,7 +576,19 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         } else {
             self.settled
         };
-        free.then(|| (target, self.ring.after(drawn)))
+        let (lent, ring) = match &self.loan.lending {
+            Some(lending) => (true, &lending.ring),
+            None => (false, &self.ring),
+        };
+        let ahead = self.drawn.iter().filter(|frame| frame.lent == lent);
+        free.then(|| (target, lent, ring.after(ahead.count())))
+    }
+
+    /// Whether the newest frame presented was drawn in memory the display lent the
+    /// window, to be shown where it lies.
+    #[must_use]
+    pub const fn shown_in_place(&self) -> bool {
+        self.loan.shown
     }
 
     /// Whether the device copies its frames straight into the window's own
@@ -514,25 +618,26 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         queue: &Queue,
         damage: DamageList,
     ) -> Result<bool, Refused> {
-        let (_, index) = self.free(client).ok_or(Errno::WouldBlock)?;
+        let (_, lent, index) = self.free(client).ok_or(Errno::WouldBlock)?;
         let bounds = Rect::new(0, 0, self.mode.width_px, self.mode.height_px);
         let mut rows = None;
-        self.ring
+        self.ring_of(lent)
             .bring_up_to_date(index, (damage.rects(), bounds), |refresh| {
                 rows = row_span(refresh);
                 Ok(())
             })?;
         let landed = match rows {
             None => true,
-            Some(rows) => match self.fill((index, rows), queue) {
+            Some(rows) => match self.fill((lent, index, rows), queue) {
                 Ok(filled_here) => filled_here,
                 Err(refused) => {
-                    self.ring.invalidate(&self.mode, None);
+                    self.lacks_all(lent);
                     return Err(refused);
                 }
             },
         };
         let drawn = Drawn {
+            lent,
             index,
             damage,
             filled: rows.is_none(),
@@ -546,13 +651,34 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         }
     }
 
-    /// Have the worker fill rows `rows` of frame `index` once a copy of them out
-    /// of the image, queued here on `queue`, lands: whether it is filled already,
-    /// there being no worker.
-    fn fill(&mut self, frame: (usize, (u32, u32)), queue: &Queue) -> Result<bool, Refused> {
+    /// The ring of the frames the window was `lent`, or of its own.
+    fn ring_of(&mut self, lent: bool) -> &mut FrameRing {
+        match &mut self.loan.lending {
+            Some(lending) if lent => &mut lending.ring,
+            _ => &mut self.ring,
+        }
+    }
+
+    /// Every frame of [`Self::ring_of`] `lent` lacks all of the picture.
+    fn lacks_all(&mut self, lent: bool) {
+        let mode = self.mode;
+        self.ring_of(lent).invalidate(&mode, None);
+    }
+
+    /// Have the worker fill rows `rows` of frame `index`, a `lent` one or the
+    /// window's own, once a copy of them out of the image, queued here on `queue`,
+    /// lands: whether it is filled already, there being no worker.
+    fn fill(
+        &mut self,
+        (lent, index, rows): (bool, usize, (u32, u32)),
+        queue: &Queue,
+    ) -> Result<bool, Refused> {
         let target = self.target.as_ref().ok_or(Errno::WouldBlock)?;
-        let shape = (target, &self.mode, self.deadline);
-        let job = fill_job(shape, (frame, self.staging), (&self.context, queue))?;
+        let on = (&*self.context, queue, self.deadline);
+        let job = match self.loan.lending.as_ref().filter(|_| lent) {
+            Some(lending) => land_job((target, &self.mode), (&lending.lent, index), rows, on)?,
+            None => fill_job((target, &self.mode), ((index, rows), self.staging), on)?,
+        };
         let filled_here = self
             .worker
             .submit(job)
@@ -606,6 +732,24 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         match done {
             Done::Settled => Ok(()),
             Done::Filled(filled) => self.filled(filled).map_err(Refused::Device),
+            Done::Taken(lent) => {
+                let taking = core::mem::replace(&mut self.loan.taking, Taking::No);
+                // Asked for as another shape than it has now, it would take others.
+                self.loan.offered |= taking == Taking::Unwanted;
+                if let Some(lent) = lent {
+                    if taking == Taking::Wanted && lent.set > self.loan.taken_back {
+                        let ring = FrameRing::of_lent(&self.mode);
+                        self.loan.lending = Some(Lending { lent, ring });
+                    } else {
+                        self.hand(Job::GiveBack {
+                            gone: Some(lent),
+                            of: Some(self.window),
+                        });
+                    }
+                }
+                self.take_offer();
+                Ok(())
+            }
             Done::Made(outcome) => {
                 let Some(Next::Making(mode)) = self.next.take() else {
                     return Ok(());
@@ -639,7 +783,8 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         } else {
             // Its own answer is this one.
             self.discarded += dropped(&mut self.drawn, at) - 1;
-            self.ring.invalidate(&self.mode, None);
+            self.lacks_all(false);
+            self.lacks_all(true);
         }
         filled
     }
@@ -698,6 +843,7 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         }
         let gone = self.target.replace(target);
         self.hand(Job::TakeUp(gone));
+        self.lose_lent();
         self.forget_frames();
         self.mode = mode;
         self.fresh = true;
@@ -721,40 +867,100 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         let Some(oldest) = self.drawn.first().filter(|frame| frame.filled && !paced) else {
             return Ok(false);
         };
-        let (index, damage) = (oldest.index, oldest.damage);
-        match self.ring.commit(client, self.window, index, damage) {
+        let (lent, index, damage) = (oldest.lent, oldest.index, oldest.damage);
+        let window = self.window;
+        match self.ring_of(lent).commit(client, window, index, damage) {
             Ok(serial) => {
                 self.drawn.remove(0);
                 self.unfinished = Some(serial);
+                self.loan.shown = lent;
                 self.settled = false;
                 Ok(true)
             }
             Err(Errno::WouldBlock) => Ok(false),
             Err(errno) => {
                 self.discarded += dropped(&mut self.drawn, 0);
-                self.ring.invalidate(&self.mode, None);
+                self.lacks_all(false);
+                self.lacks_all(true);
                 Err(errno.into())
             }
         }
     }
 
     /// Take `event`, answering whether it was this swapchain's: a frame's
-    /// fate, which advances the pacing.
+    /// fate, which advances the pacing, or word of frames of the display's own.
     pub fn event(&mut self, event: &WindowEvent) -> bool {
-        let WindowEvent::FramePresented {
-            window_id,
-            serial,
-            at_ns,
-            shown,
-        } = *event
-        else {
-            return false;
-        };
-        if window_id != self.window {
-            return false;
+        match *event {
+            WindowEvent::FramePresented {
+                window_id,
+                serial,
+                at_ns,
+                shown,
+            } if window_id == self.window => {
+                self.finished(serial, at_ns, shown);
+                true
+            }
+            WindowEvent::FramesOffered { window_id } if window_id == self.window => {
+                self.loan.offered = true;
+                self.take_offer();
+                true
+            }
+            WindowEvent::FramesTaken { window_id, set } if window_id == self.window => {
+                self.loan.taken_back = self.loan.taken_back.max(set);
+                let has = self.loan.lending.as_ref();
+                if has.is_some_and(|lending| lending.lent.set <= set) {
+                    self.lose_lent();
+                }
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// Have the worker take the frames the window was offered, where the device
+    /// draws in a client's memory and the window has none lent: once it has done with
+    /// those offered before.
+    fn take_offer(&mut self) {
+        let free = self.loan.lending.is_none() && self.loan.taking == Taking::No;
+        if !(self.loan.offered && free && self.writes_in_place()) {
+            return;
+        }
+        self.loan.offered = false;
+        self.loan.taking = Taking::Wanted;
+        self.hand(Job::Take {
+            window: self.window,
+            mode: self.mode,
+        });
+    }
+
+    /// The window has the frames it was lent no more: what was drawn in them goes to
+    /// nobody, and its own lack all of the picture.
+    fn lose_lent(&mut self) {
+        if self.loan.taking == Taking::Wanted {
+            self.loan.taking = Taking::Unwanted;
+        }
+        let Some(Lending { lent, .. }) = self.loan.lending.take() else {
+            return;
+        };
+        self.hand(Job::GiveBack {
+            gone: Some(lent),
+            of: None,
+        });
+        if let Some(first) = self.drawn.iter().position(|frame| frame.lent) {
+            self.discarded += dropped(&mut self.drawn, first);
+        }
+        self.lacks_all(false);
+        if core::mem::take(&mut self.loan.shown) {
+            // One presented as they were taken was refused, and has no fate to come.
+            self.unfinished = None;
+        }
+    }
+
+    /// The session finished the presents up to `serial` at `at_ns`, the last of them
+    /// `shown` or not.
+    fn finished(&mut self, serial: u64, at_ns: u64, shown: bool) {
         if self.fate.is_some_and(|newest| serial <= newest.serial) {
-            return true;
+            return;
         }
         if self.unfinished.is_some_and(|waited| serial >= waited) {
             self.unfinished = None;
@@ -765,7 +971,6 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
             at_ns,
             shown,
         });
-        true
     }
 
     /// Let the frames go, and the image they are drawn from, the session having
@@ -777,6 +982,7 @@ impl<R: RegionSource<Region: Attachable>> Swapchain<R> {
         if let Some(gone) = self.target.take() {
             self.hand(Job::LetGo(Some(gone)));
         }
+        self.lose_lent();
         self.forget_frames();
     }
 
@@ -829,13 +1035,12 @@ fn dropped(drawn: &mut ArrayVec<Drawn, UNDER_WAY>, from: usize) -> usize {
 
 /// The fill of rows `rows` of frame `index` of a window shaped as `mode`: the
 /// rows copied from `target`'s image into that frame, or, where its copies land
-/// in no frame, into the room of the `staging`th under way, on `queue`, a queue
-/// of `context`, run at most `deadline`; and the job that has the frame hold
-/// them once the copy lands.
+/// in no frame, into the room of the `staging`th under way, `on` a context's queue
+/// within a deadline; and the job that has the frame hold them once the copy lands.
 fn fill_job(
-    (target, mode, deadline): (&Target, &DisplayMode, Duration64),
+    (target, mode): (&Target, &DisplayMode),
     ((index, (top, bottom)), staging): ((usize, (u32, u32)), usize),
-    (context, queue): (&Context, &Queue),
+    on: (&Context, &Queue, Duration64),
 ) -> Result<Job, Refused> {
     let landing = &target.landing;
     let stride = mode.stride_bytes;
@@ -843,10 +1048,56 @@ fn fill_job(
     let above = u64::from(top) * u64::from(stride);
     let room = if landing.in_place { index } else { staging };
     let landed = room as u64 * frame as u64 + above;
+    let into = (&landing.buffer, landed, stride);
+    let fence = copy_out((target, mode), (top, bottom), into, on)?;
+    let start = usize::try_from(above).map_err(|_| Errno::OutOfRange)?;
+    let len = usize::try_from(u64::from(bottom - top) * u64::from(stride))
+        .map_err(|_| Errno::OutOfRange)?;
+    let at = index
+        .checked_mul(frame)
+        .and_then(|base| base.checked_add(start))
+        .ok_or(Errno::OutOfRange)?;
+    Ok(Job::Fill {
+        fence,
+        deadline: on.2,
+        landed,
+        at,
+        len,
+    })
+}
+
+/// The landing of rows `rows` of `target`'s image, a window's shaped as `mode`, in
+/// frame `index` of those it was `lent`, `on` a context's queue within a deadline;
+/// and the job that waits for it.
+fn land_job(
+    source: (&Target, &DisplayMode),
+    (lent, index): (&Lent, usize),
+    rows: (u32, u32),
+    on: (&Context, &Queue, Duration64),
+) -> Result<Job, Refused> {
+    let frame = lent.frames.get(index).ok_or(Errno::OutOfRange)?;
+    let above = u64::from(rows.0) * u64::from(lent.stride_bytes);
+    let into = (frame, above, lent.stride_bytes);
+    let fence = copy_out(source, rows, into, on)?;
+    Ok(Job::Land {
+        fence,
+        deadline: on.2,
+    })
+}
+
+/// Queue the copy of rows `rows` of `target`'s image, a window's shaped as `mode`,
+/// into the buffer of `into` from its offset on, its stride apart, on a queue of a
+/// context, run at most a deadline: its fence.
+fn copy_out(
+    (target, mode): (&Target, &DisplayMode),
+    (top, bottom): (u32, u32),
+    (buffer, landed, stride): (&Buffer, u64, u32),
+    (context, queue, deadline): (&Context, &Queue, Duration64),
+) -> Result<Fence, Refused> {
     let mut commands = context.command_buffer();
     commands.copy_image_to_buffer(
         &target.image,
-        &landing.buffer,
+        buffer,
         &[BufferImageCopy {
             buffer_offset: landed,
             bytes_per_row: stride,
@@ -865,28 +1116,14 @@ fn fill_job(
             },
         }],
     )?;
-    let fence = queue
-        .submit(&Submission {
-            command_buffers: &[&commands],
-            waits: &[],
-            signals: &[],
-            deadline,
-        })
-        .map_err(|refused| refused.error)?;
-    let start = usize::try_from(above).map_err(|_| Errno::OutOfRange)?;
-    let len = usize::try_from(u64::from(bottom - top) * u64::from(stride))
-        .map_err(|_| Errno::OutOfRange)?;
-    let at = index
-        .checked_mul(frame)
-        .and_then(|base| base.checked_add(start))
-        .ok_or(Errno::OutOfRange)?;
-    Ok(Job::Fill {
-        fence,
+    let submission = Submission {
+        command_buffers: &[&commands],
+        waits: &[],
+        signals: &[],
         deadline,
-        landed,
-        at,
-        len,
-    })
+    };
+    let fence = queue.submit(&submission);
+    fence.map_err(|refused| refused.error.into())
 }
 
 /// Start `worker` on a thread of its own, its answers waking `waits`.
@@ -950,6 +1187,31 @@ impl<R: RegionSource<Region: Attachable>> Maker<R> {
         };
         Ok((frames, Made { target, grant }))
     }
+
+    /// Take the frames window `window` was offered, shaped as `mode`, and have the
+    /// device reach each: none where the session refuses them, or where the device
+    /// cannot, which gives them back.
+    fn take(&mut self, window: u64, mode: &DisplayMode) -> Option<Lent> {
+        let offered = self.regions.take_frames(window).ok()?;
+        let len = usize::try_from(offered.stride_bytes)
+            .ok()
+            .zip(usize::try_from(mode.height_px).ok())
+            .and_then(|(stride, rows)| stride.checked_mul(rows));
+        let reach = |region: u64| {
+            let memory = self.context.map_lent(region, len?).ok()?;
+            landing_over(&self.context, &memory).ok()
+        };
+        if let [Some(first), Some(second), Some(third)] = offered.regions.map(reach) {
+            return Some(Lent {
+                set: offered.set,
+                stride_bytes: offered.stride_bytes,
+                frames: [first, second, third],
+            });
+        }
+        // Refused only where they were taken back already.
+        let _ = self.regions.return_frames(window, offered.set);
+        None
+    }
 }
 
 /// `region`, a window's frames shaped as `mode`, as `device` reaches them and
@@ -961,19 +1223,11 @@ fn reached<B: Attachable>(
     context: &Context,
     (region, mode): (B, &DisplayMode),
 ) -> Result<(Frames<B>, Buffer), Error> {
-    let landing = |memory: &Allocation| {
-        let desc = BufferDesc {
-            offset: 0,
-            size: memory.size(),
-            usage: BufferUsage::TRANSFER_DST,
-        };
-        context.create_buffer(memory, &desc)
-    };
     // Frames it does not take, for whatever reason, are filled as those of a
     // device that takes none are.
     let region = match context.map_client(region) {
         Ok(frames) => {
-            let buffer = landing(frames.allocation())?;
+            let buffer = landing_over(context, frames.allocation())?;
             return Ok((Frames::Mapped(frames), buffer));
         }
         Err((_, region)) => region,
@@ -985,8 +1239,18 @@ fn reached<B: Attachable>(
         size: frame * UNDER_WAY as u64,
         memory_type: near.ok_or(Error::NoSuchMemoryType)?,
     })?;
-    let buffer = landing(&staging)?;
+    let buffer = landing_over(context, &staging)?;
     Ok((Frames::Staged { frames, staging }, buffer))
+}
+
+/// A buffer over all of `memory`, for presents' copies to land in.
+fn landing_over(context: &Context, memory: &Allocation) -> Result<Buffer, Error> {
+    let desc = BufferDesc {
+        offset: 0,
+        size: memory.size(),
+        usage: BufferUsage::TRANSFER_DST,
+    };
+    context.create_buffer(memory, &desc)
 }
 
 /// The image a window shaped as `mode` is drawn in, and its memory.

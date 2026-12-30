@@ -1699,10 +1699,11 @@ impl SyscallNumber {
     /// client hands its frame buffer to the display service).
     ///
     /// Arguments: the region id a prior [`SyscallNumber::SHM_CREATE`]
-    /// returned, then the call-endpoint id whose **serving task** receives
-    /// the grant. The caller must itself hold a `Shared` grant for the
-    /// region (it can map what it shares — delegation never widens
-    /// authority), and the endpoint must have a live server; the recipient
+    /// returned, the call-endpoint id whose **serving task** receives the
+    /// grant, and the [`crate::ShareTerms`] it receives it on. The caller must
+    /// itself hold a `Shared` grant for the region on terms that pass those on
+    /// (delegation never widens authority), and the endpoint must have a live
+    /// server; the recipient
     /// is resolved kernel-side from the endpoint at grant time, never a
     /// caller-supplied (recyclable) PID, so a grant cannot land on a reused
     /// task id. Returns the minted unforgeable grant handle, which the
@@ -2692,24 +2693,27 @@ impl SyscallNumber {
     /// SND5b): zeroed memory carved under a DMA grant's addressing constraint
     /// — one physically contiguous block for an untranslated device, its
     /// pages mapped end to end into its domain for a translated one — and
-    /// mapped coherent in every process that maps it, so no mapping can hold
-    /// a line the device never sees.
+    /// mapped alike in every process that maps it: coherent, so no mapping can
+    /// hold a line the device never sees, or through the caches, each then
+    /// seeing what the other wrote once it is settled
+    /// ([`SyscallNumber::SHM_SYNC`]).
     ///
     /// Arguments: the handle of the caller's `Dma` grant, or of a context
     /// [`SyscallNumber::DMA_CONTEXT_CREATE`] made from it, which carves into
     /// that context, the byte length,
     /// the address bits its device drives (as [`SyscallNumber::DMA_ALLOC`]'s
     /// `reach`), what the device may do to the region
-    /// ([`crate::driver::DmaAccess`]), then the user pointers the region id
-    /// and the region's device address — translated through the grant's bus
-    /// window — are written to. Returns the base virtual address of the
+    /// ([`crate::driver::DmaAccess`]), how the processes that map it cache it
+    /// ([`crate::driver::DmaCaching`]), then the user pointer the region id and
+    /// the region's device address — translated through the grant's bus window —
+    /// are written to, a `u64` each. Returns the base virtual address of the
     /// caller's mapping, or `-errno`:
     /// [`Errno::NotFound`] for a handle the caller does not hold, which is
     /// what a grant revoked by its node's removal answers, or a context whose
     /// grant it no longer holds,
     /// [`Errno::OutOfRange`] for a grant that is neither `Dma` nor a context,
-    /// a reach of no bits or more than 64, an access that is neither, a length
-    /// past its extent, a block the device could not reach, or an
+    /// a reach of no bits or more than 64, an access or a caching there is not, a
+    /// length past its extent, a block the device could not reach, or an
     /// address-space limit that cannot hold the first domain of a unit inside
     /// the device,
     /// [`Errno::NotSupported`] for a context of a device no unit translates,
@@ -3360,12 +3364,14 @@ impl SyscallNumber {
     /// [`Self::SHM_GRANT_PEER`] for a recipient that binds no endpoint and has
     /// no call in service, named as [`Self::FD_GRANT`] names its recipient.
     ///
-    /// Arguments: the region id, then a user pointer to and the length of the
+    /// Arguments: the region id, a user pointer to and the length of the
     /// recipient's 16-byte attested [`crate::ProcId`], read from an `Origin`
-    /// ([`Self::CHILD_ORIGIN`], [`Self::CALL_PEER_ORIGIN`]). The caller's own
-    /// `Shared` grant for the region is checked before the recipient is read,
-    /// and the instance is resolved as the grant is minted, so one no live
-    /// process holds receives nothing, though a successor holds its number.
+    /// ([`Self::CHILD_ORIGIN`], [`Self::CALL_PEER_ORIGIN`]), then the
+    /// [`crate::ShareTerms`] it receives it on. The caller's own `Shared`
+    /// grant for the region, on terms that pass those on, is checked before
+    /// the recipient is read, and the instance is resolved as the grant is
+    /// minted, so one no live process holds receives nothing, though a
+    /// successor holds its number.
     /// Returns the minted handle, which maps only through the recipient's
     /// [`Self::SHM_MAP_FROM`] naming the caller, or `-errno`:
     /// [`Errno::NotFound`] (no such region held, a released region, or no live
@@ -3700,9 +3706,10 @@ impl SyscallNumber {
     /// the context ends or the driver does.
     pub const DMA_REGION_UNMAP: Self = Self(190);
     /// Settle bytes of a shared region the caller maps between the CPUs'
-    /// caches and the devices it is mapped into that snoop none: what the CPUs
-    /// wrote is then what such a device reads, and what one wrote, whether or
-    /// not it has the region still, is what they read. Whole cache lines are:
+    /// caches and the devices that snoop none it is mapped into, or was carved
+    /// settled for ([`crate::driver::DmaCaching`]): what the CPUs wrote is then
+    /// what such a device reads, and what one wrote, whether or not it has the
+    /// region still, is what they read. Whole cache lines are:
     /// where a CPU wrote in one, the line is left as that CPU has it, and what a
     /// device wrote beside it there is lost.
     ///
@@ -3715,6 +3722,16 @@ impl SyscallNumber {
     /// [`crate::Errno::LengthOutOfRange`] past the region's end, and
     /// [`crate::Errno::BadAddress`] for bytes the kernel cannot reach.
     pub const SHM_SYNC: Self = Self(191);
+    /// Ask whether a region the caller carved for its device
+    /// ([`Self::SHM_CREATE_DMA`]) still holds its memory: something maps it, or
+    /// some device reaches it, whether or not the caller does. What a driver
+    /// that let a region go counts it by until everyone has.
+    ///
+    /// Argument: `region: u64`, its id. Returns `0` while it does, or
+    /// [`crate::Errno::NotFound`] once it does not, or where the caller carved
+    /// no such region. Needs **no capability**: it answers for the caller's own
+    /// carves alone.
+    pub const SHM_LIVES: Self = Self(192);
 
     /// Inclusive upper bound on the syscall identifier space in `abi-v1`.
     pub const MAX: u16 = 1023;
@@ -4053,6 +4070,7 @@ mod tests {
         assert_eq!(SyscallNumber::DMA_REGION_MAP.as_u16(), 189);
         assert_eq!(SyscallNumber::DMA_REGION_UNMAP.as_u16(), 190);
         assert_eq!(SyscallNumber::SHM_SYNC.as_u16(), 191);
+        assert_eq!(SyscallNumber::SHM_LIVES.as_u16(), 192);
     }
 
     #[test]

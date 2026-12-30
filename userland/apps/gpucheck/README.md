@@ -61,6 +61,13 @@ same reason, answer those draws and that dispatch alike, and leave every word of
 the corpus within what it is held to. A device stating less than a step or a
 kernel uses is not held to it, and its agreement names what it was not held to.
 
+`gpucheck --time` times each GPU instead (`tairix_gpucheck::time`), at filling and
+copying 8 MiB, at copying a 1920×1080 picture out to memory, in from it and to
+another, clearing one, laying the desktop's translucent surface over another,
+drawing one over another, and at the least work there is: the middle of five
+rounds of each, every round as many as last 50 ms, and what that is a second. It
+holds none to a time.
+
 `gpucheck --shader FILE [--words N]` runs a kernel of the caller's own
 instead: WGSL, compiled in `lib/sandbox`'s `wgsl` worker, or SPIR-V, told
 apart by the file's first word, admitted before any device is given it and
@@ -74,7 +81,7 @@ its end is told only after; a submission answered neither way in that time
 is a kernel the device never answered.
 
 What it finds of each GPU, and why a check stopped short, it records in the
-system log beside printing it, whole: events `44001` to `44005`
+system log beside printing it, whole: events `44001` to `44006`
 (`tairix_gpucheck::record`), a `--present` run's saying whether the GPU wrote
 every frame in the window's own memory.
 

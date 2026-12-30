@@ -94,7 +94,7 @@ mod program {
         ArtworkRasteriser, ArtworkReader, ArtworkResolver, Delivered, IconArtworkSource, Resolved,
         MAX_ARTWORK_BYTES,
     };
-    use tairix_input::{InputEvent, Key};
+    use tairix_input::InputEvent;
     use tairix_log::{
         log, Event as LogEvent, Field as LogField, FieldValue as LogFieldValue, Level as LogLevel,
     };
@@ -783,10 +783,17 @@ mod program {
             .repeat(now_ns, bounds, scale, theme, font);
     }
 
-    /// Feed one key to the composition, laid out exactly as a present would
-    /// lay it out, so every control the key reaches reports the rectangle it
-    /// is drawn in.
-    fn route_key(service: &mut Service, host: &RtHost, key: Key) -> Option<SwitchboardAction> {
+    /// Feed the key `pressed` to the composition, laid out exactly as a present
+    /// would lay it out, so every control the key reaches reports the rectangle
+    /// it is drawn in.
+    fn route_key(
+        service: &mut Service,
+        host: &RtHost,
+        pressed: KeyInput,
+    ) -> Option<SwitchboardAction> {
+        let InputEvent::KeyPressed { key, .. } = key_input_event(pressed) else {
+            return None;
+        };
         let bounds = host.bounds()?;
         let theme = host.themes.active();
         let font = panel_font(theme, host.desktop.scale());
@@ -840,10 +847,7 @@ mod program {
             WindowEvent::Key {
                 key: pressed @ KeyInput::Pressed { .. },
                 ..
-            } => match key_input_event(pressed) {
-                InputEvent::KeyPressed { key, .. } => route_key(service, host, key),
-                _ => None,
-            },
+            } => route_key(service, host, pressed),
             WindowEvent::Pointer { x, y, action, .. } => route_inputs(
                 service,
                 host,
@@ -899,6 +903,8 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::Moved { .. }
             | WindowEvent::Restacked { .. }
             | WindowEvent::ScrollRequested { .. }

@@ -36,7 +36,9 @@ coherence and translation domain, so it carves every buffer itself: a
 DMA-capable engine with `shm_create_dma` under its own node's `Dma` grant (in
 the device's IOMMU domain where it has one), a CPU-blit framebuffer with plain
 shared memory. The display service grants each to the presenting client with
-`shm_grant_peer`, and the client maps it. A buffer belongs to the
+`shm_grant_peer`, and the client maps it. Whoever maps one caches it, and where the
+engine snoops no cache what was drawn is settled to memory before a present names it
+(`RtDeviceMemory`, `plans/GPU.md` GD12). A buffer belongs to the
 configuration that allocated it and dies with it; a stale id is `NotFound`.
 Each driver bounds what one configuration may hold by a budget derived from
 the memory its device reaches, and a request past it fails closed (`NoSpace`).
@@ -113,11 +115,14 @@ A driver whose hardware composites a stack of planes also implements
 |------------------|---------|
 | `accel_caps`     | `AccelCaps { max_layers, max_width_px, max_height_px, per_layer_opacity, hw_scaling, band_free_blend }` |
 | `present_layers` | show a bottom-first `AccelLayer` stack over opaque black, as `present` answers; no layer shows the black alone |
+| `lends`          | whether it lends frames of its own; by default not |
+| `lend_frames`    | a set of `LENT_FRAMES` (3) output-sized buffers for one window's client to draw in ([below](#frames-lent-to-a-window)) |
 
 An `AccelLayer` names a buffer the driver allocated: the part of it shown
 (`src`), where it lands (`dst_x`, `dst_y`, which may be negative) and at what
-size (`src`'s unless `hw_scaling`), and a constant `opacity` (`255` unless
-`per_layer_opacity`). `AccelLayer::validate` checks it against the caps and
+size (`src`'s unless `hw_scaling`), a constant `opacity` (`255` unless
+`per_layer_opacity`), and whether it is `opaque`, every pixel shown so whatever
+alpha it carries. `AccelLayer::validate` checks it against the caps and
 its buffer's extent. A stack the engine cannot take is refused whole; the
 compositor then presents the frame in software instead, never a partial
 hardware frame.
@@ -130,6 +135,34 @@ the compositor hands every engine a window's translucent content on a free
 layer (`plans/GPU.md` decision 10). A driver states it only where `blendcheck`
 (`userland/apps/blendcheck`) shows its blend matching the dithered one on the
 real panel, as the HVS's does on a Pi 4 with its output dither on.
+
+### Frames lent to a window
+
+A window that covers the screen is one layer, and its client's GPU can draw what
+that layer shows with no CPU between the two. A display engine with no
+translation unit reads only what its driver allocated, so the client is lent the
+driver's memory rather than the engine shown the client's (`plans/GPU.md`
+GP9.18): `lend_frames` allocates a set, zeroed, which the presenter names in a
+layer as it does any other buffer and has scanned for nothing else.
+
+- **The client reaches them with a device and nothing else.** The desktop passes
+  each region on `Lent` ([syscalls](../architecture/syscalls.md)): its client
+  maps it nowhere and passes it to its GPU's driver, whose translated device
+  maps it. So what a client writes there is its own picture, read by nobody
+  else, and no program it hands the region to can keep it.
+- **One set is out at a time, until its memory has returned from everyone.** What
+  a client's device was mapped the driver cannot take back, and the kernel frees
+  only once it is gone. The driver therefore refuses another set (`Busy`) while
+  any region of the last is alive (`LendingMemory::lives`), whoever holds it and
+  whichever presenter it was lent through, and budgets the set apart from the
+  presenter's own buffers. The most a client gains by keeping one is that the
+  next window is presented by copying.
+- **A layer showing one is `opaque`.** No CPU has looked at what the client drew,
+  so a translucent pixel in it shows as an opaque one, and nothing beneath is
+  owed.
+
+Of the shipped drivers `bcm2711_hvs` lends frames. How the desktop offers them to
+a window and has them back is [the window manager's](../desktop/wm.md#frames-the-display-lends).
 
 ### The cursor plane
 
@@ -146,7 +179,8 @@ A compositor names none of these traits. It presents through
 `tairix_display::Presenter` — the mode, whether a present may go now
 (`ready`), `present(frame, damage)`, `present_drawn(damage, draw)` for a
 caller that draws the frame in place, `set_power` — and, where the device has
-them, `LayerPresenter` (the caps, layer buffers it bakes into, and
+them, `LayerPresenter` (the caps, layer buffers it bakes into and settles, the
+frames it is lent and whether the display reads one still, and
 `present_layers` over the output frame as the bottom layer — a `Base` at an
 opacity of its own, its frame copied in, `BaseFrame::Copied`, or drawn in
 place, `BaseFrame::Drawn` — or over the engine's black where neither base nor
@@ -155,7 +189,9 @@ layer is given) and `CursorPlane`.
 it maps the frames the driver granted at `Configure`, copies each present's
 damage into the frame the device does not read — or hands that frame to the
 caller's draw, showing nothing should it refuse — together with whatever that
-frame missed while others were shown, and names it by id. What each frame
+frame missed while others were shown, settles the rows drawn
+(`MappedBuffer::settle`: `shm_sync`, which does nothing for a device that snoops),
+and names it by id. What each frame
 missed is `tairix_geometry::StaleFrames`, the one record a window's own two
 frames are kept current by as well (`tairix_display::stale_frames`). How the
 desktop uses the layers and the plane is [the window manager's](../desktop/wm.md).
@@ -207,9 +243,8 @@ stays write-back cacheable. A true CPU-written display aperture requests the
 separate write-combining page attribute; a port that cannot encode WC refuses
 that mapping rather than silently substituting Device or WB memory. On
 aarch64, WC is Normal Non-Cacheable and remains distinct from bidirectional
-coherent DMA in the software PTE metadata. The HVS software fallback and its
-plane uploads use one bounds-checked bulk transfer rather than millions of
-individually checked volatile word stores.
+coherent DMA in the software PTE metadata. Each span goes there in one
+bounds-checked bulk transfer rather than a volatile store a word.
 
 No current backend advertises y-wrap: a console may wrap its scan-out only
 where the hardware reports wrapping and the visible and virtual heights align
@@ -225,9 +260,10 @@ serves the `lib/display` protocol from a wait-set park that also holds the
 kernel's display-lease notice: every request that acts *for a seat* —
 `Query` included — is gated on the in-flight caller's live seat lease
 through `call_peer_seat`. `Configure` allocates the configuration's output
-frames and `AllocBuffer` one more buffer, each granted to the calling process
-alone (`shm_grant_peer`); a `Present` names a buffer by id, so no frame byte
-ever crosses the IPC.
+frames, `AllocBuffer` one more buffer and `LendFrames` a set to lend a window's
+client, each granted to the calling process alone (`shm_grant_peer`) and the set
+named by its regions too, which the caller passes on; a `Present` names a buffer
+by id, so no frame byte ever crosses the IPC.
 
 `QueryStats` is the one operation that acts for no seat: it describes the
 *device* this service drives, for the monitor that draws graphics
@@ -710,7 +746,9 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
   while the channel is stopped, so its caps state `band_free_blend`.
 - **Presents write no pixel.** The engine carves every buffer its presenter
   fills in memory the HVS reaches, under the node's DMA window, and the
-  display service grants it. A present writes each running channel a list
+  display service grants it. The HVS reads past every cache, so whoever draws in
+  one does it through its caches and settles it before a present names it, as the
+  engine does the pointer's images. A present writes each running channel a list
   naming the buffers — the output frame or one plane per layer, bottom first,
   cut where a layer runs off the surface and scaled by the HVS's filters, and
   the pointer on a plane of its own above, over the channel's background
@@ -745,6 +783,12 @@ driven over [`encoder-v1`](../lib/encoder.md) by its own driver.
   channel composites or latches next names it is kept until none does:
   unmapping it tells the kernel the HVS has stopped reading it. The valves
   raise their interrupts only while something waits on them.
+- **It lends frames.** The HVS has no translation unit and reads nothing above
+  1 GiB, so a full-screen window's client is lent three frames carved as the
+  presenter's buffers are, within a budget of their own as large as the
+  presenter's. A layer naming one marked opaque takes its alpha as full
+  (`Alpha::Opaque`), so the GPU's copy is the last anyone makes of a frame. No
+  other set is lent until every region of the last has returned to the kernel.
 - **Where the screen goes.** While the seat shows text the outputs show the
   boot console's surface scaled to fit; while another presenter takes over
   they show black, and a departed presenter's buffers are never shown

@@ -174,7 +174,8 @@ mod program {
             let Backing::Created(created) = &self.mappings[slot].backing else {
                 return Err(Errno::PermissionDenied);
             };
-            let granted = tairix_rt::shm_grant(created.id(), endpoint);
+            let granted =
+                tairix_rt::shm_grant(created.id(), endpoint, tairix_abi::ShareTerms::Open);
             if granted < 0 {
                 return Err(Errno::from_syscall(granted));
             }

@@ -9,6 +9,8 @@ dibuja una de ellas, y un kernel de cómputo propio
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -93,6 +95,18 @@ una vez por fotograma hasta que se pulse Escape o se cierre la ventana,
 y luego imprime cuántos fotogramas presentó, qué los dibujó y si la
 pantalla los mostró todos.
 
+Con `--time`, la orden mide en su lugar cuánto tarda cada GPU: en
+rellenar y copiar 8 MiB de memoria; en copiar una imagen de 1920 por
+1080 píxeles a la memoria, desde la memoria y a otra imagen, y en borrar
+una; en poner una superficie translúcida sobre otra, como hace el
+escritorio, y en dibujar una imagen sobre otra; y en hacer el menor
+trabajo que existe, que es lo que cuesta cualquier trabajo. De cada cosa
+imprime cuánto tarda una, la mediana de cinco medidas, y cuánto supone
+eso por segundo; nombra lo que una GPU no ejecuta. Ningún tiempo es
+incorrecto: sirven para comparar una GPU con otra, o la misma de una
+versión del sistema a la siguiente. Los demás programas que dibujen
+mientras tanto comparten la GPU y alargan los tiempos.
+
 Con `--shader`, la orden ejecuta en su lugar un programa propio: el
 kernel de cómputo contenido en FILE, escrito en WGSL o compilado a
 SPIR-V, formas que se distinguen por cómo empieza el archivo. El WGSL se
@@ -118,6 +132,8 @@ haberlo abandonado.
 
 - `--present` — mostrar la imagen a pantalla completa y comprobar que la
   pantalla mostró cada fotograma presentado.
+- `--time` — medir cuánto tarda cada GPU servida en rellenar, copiar,
+  borrar y dibujar.
 - `--shader FILE` — ejecutar el kernel de cómputo contenido en FILE,
   código fuente WGSL o un módulo SPIR-V, en cada GPU servida y en el
   dispositivo de software.
@@ -130,6 +146,7 @@ haberlo abandonado.
 - `gpucheck` — comprobar cada GPU servida.
 - `gpucheck --present` — mostrar la imagen a pantalla completa; pulsar
   Escape para terminar.
+- `gpucheck --time` — medir los tiempos de cada GPU servida.
 - `gpucheck --shader double.wgsl` — ejecutar un kernel WGSL sobre
   256 palabras en cada GPU servida.
 - `gpucheck --shader kernel.spv --words 4096` — ejecutar un kernel
@@ -139,15 +156,17 @@ haberlo abandonado.
 
 - `0` — cada GPU servida coincidió con el dispositivo de software; con
   `--present`, la pantalla mostró cada fotograma presentado; con
-  `--shader`, cada GPU servida coincidió con el dispositivo de software
-  en el kernel.
+  `--time`, se midieron los tiempos de cada GPU servida; con `--shader`,
+  cada GPU servida coincidió con el dispositivo de software en el
+  kernel.
 - `1` — una GPU difirió o no se pudo alcanzar, no se sirve ninguna GPU,
   no se pudieron enumerar las GPU servidas, o el dispositivo de
   software no pudo ejecutar el trabajo; con `--present`, un fotograma no
   se mostró, no se presentó ninguno, o la ventana o el dispositivo
-  rechazó un paso; con `--shader`, no se pudo leer el archivo, se
-  rechazó el kernel, o una GPU difirió. Una línea de órdenes no
-  comprendida también termina con `1`.
+  rechazó un paso; con `--time`, una GPU rechazó parte del trabajo; con
+  `--shader`, no se pudo leer el archivo, se rechazó el kernel, o una
+  GPU difirió. Una línea de órdenes no comprendida también termina con
+  `1`.
 
 ## ENVIRONMENT
 

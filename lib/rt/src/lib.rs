@@ -60,7 +60,7 @@ extern crate alloc;
 
 use core::sync::atomic::AtomicU32;
 use tairix_abi::cpufreq::{CpuFreqLimits, CpuFreqTarget};
-use tairix_abi::driver::{DmaAccess, DmaReach, RegionCaching};
+use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach, RegionCaching};
 use tairix_abi::elevate::{elevate_endpoint, ElevateReply, ElevateRequest, ELEVATE_MAX_REQUEST};
 use tairix_abi::fs::{
     Access, AtFlags, LinkFlags, NodeExpect, PathAt, RenameFlags, UnlinkFlags, FD_CWD,
@@ -74,8 +74,8 @@ use tairix_abi::{
     BootFacts, BootId, BootSession, CapabilityId, Errno, FileStat, HwNode, HwRemoveFlags,
     InputMode, LimitKind, LockConflict, LockFlags, LockMode, LockRange, MapFlags, OpenFlags,
     Origin, PeerWatchOp, PortWidth, PowerAction, ProcId, RandomFlags, ReaddirFrom, ResourceLimit,
-    SchedPriority, Signal, SignalIntakeOp, SyscallNumber, TerminalSize, Time64, TimesChange,
-    TimesKept, WaitFlags, WaitStatus, WallClockReading, WallTimeState, BOOT_ID_LEN,
+    SchedPriority, ShareTerms, Signal, SignalIntakeOp, SyscallNumber, TerminalSize, Time64,
+    TimesChange, TimesKept, WaitFlags, WaitStatus, WallClockReading, WallTimeState, BOOT_ID_LEN,
     CONSOLE_INHERIT, ORIGIN_WIRE_LEN, READDIR_BATCH_MAX, SPAWN_UID_INHERIT, STDIN,
     TERMINAL_SIZE_WIRE_LEN,
 };
@@ -253,6 +253,8 @@ const NUM_DMA_REGION_MAP: u64 = SyscallNumber::DMA_REGION_MAP.as_u16() as u64;
 const NUM_DMA_REGION_UNMAP: u64 = SyscallNumber::DMA_REGION_UNMAP.as_u16() as u64;
 /// `shm_sync` syscall number (as above).
 const NUM_SHM_SYNC: u64 = SyscallNumber::SHM_SYNC.as_u16() as u64;
+/// `shm_lives` syscall number (as above).
+const NUM_SHM_LIVES: u64 = SyscallNumber::SHM_LIVES.as_u16() as u64;
 
 /// `shm_grant_peer` syscall number (as above).
 const NUM_SHM_GRANT_PEER: u64 = SyscallNumber::SHM_GRANT_PEER.as_u16() as u64;
@@ -5569,16 +5571,15 @@ pub fn shm_unmap(base: u64) -> i64 {
     ret as i64
 }
 
-/// Grant the serving task of call endpoint `endpoint` the right to map the
-/// shared-memory region `region` the caller owns
-/// (`SyscallNumber::SHM_GRANT`, `plans/DISPLAY.md` D7a — the display client
-/// hands its frame buffer to the display service), returning the minted
-/// grant handle (≥ 1) or `-errno`.
+/// Grant the serving task of call endpoint `endpoint` the shared-memory region
+/// `region` the caller holds, on `terms` (`SyscallNumber::SHM_GRANT`,
+/// `plans/DISPLAY.md` D7a — the display client hands its frame buffer to the
+/// display service), returning the minted grant handle (≥ 1) or `-errno`.
 ///
-/// The kernel requires `CAP_SHM`, confirms the caller itself holds a
-/// `Shared` grant covering `region` (delegation never widens authority),
-/// resolves the **live serving task** of `endpoint` at grant time — never a
-/// caller-supplied (recyclable) PID — and mints that task its own
+/// The kernel requires `CAP_SHM`, confirms the caller itself holds a `Shared`
+/// grant of `region` that passes `terms` on (delegation never widens
+/// authority), resolves the **live serving task** of `endpoint` at grant time —
+/// never a caller-supplied (recyclable) PID — and mints that task its own
 /// unforgeable handle for the region; the mint is audited. The caller
 /// forwards the returned handle in-band (an IPC request field); it resolves
 /// only when presented by the recipient task's own [`shm_map_from`] naming
@@ -5587,11 +5588,16 @@ pub fn shm_unmap(base: u64) -> i64 {
 /// (`NotFound`).
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 handle-or-errno encoding (handle ≥ 1, else -errno).
-pub fn shm_grant(region: u64, endpoint: u64) -> i64 {
+pub fn shm_grant(region: u64, endpoint: u64, terms: ShareTerms) -> i64 {
     // SAFETY: `raw_syscall` is always safe to invoke — the call carries no
     // pointers, and the kernel validates `CAP_SHM`, the caller's own region
     // grant, and the endpoint before minting anything.
-    let ret = unsafe { raw_syscall(NUM_SHM_GRANT, [region, endpoint, 0, 0, 0, 0]) };
+    let ret = unsafe {
+        raw_syscall(
+            NUM_SHM_GRANT,
+            [region, endpoint, terms.as_u32().into(), 0, 0, 0],
+        )
+    };
     ret as i64
 }
 
@@ -5895,13 +5901,12 @@ pub fn call_peer_port(endpoint: u64, ticket: u64, port: u64) -> Result<(), Errno
 }
 
 /// Carve a shared region a DMA master driving `reach` address bits may reach
-/// with `access` under the caller's `Dma` grant `handle`
-/// (`SyscallNumber::SHM_CREATE_DMA`).
+/// with `access` under the caller's `Dma` grant `handle`, which the processes that
+/// map it cache as `caching` says (`SyscallNumber::SHM_CREATE_DMA`).
 ///
-/// Returns the base virtual address of the caller's coherent mapping, or
-/// `-errno`. On success the region id and the region's device address —
-/// translated through the grant's bus window — are written to `id_out` and
-/// `device_out`. The kernel demands `CAP_MEM_DMA`,
+/// Returns the base virtual address of the caller's mapping, or `-errno`. On
+/// success `out` holds the region id and the region's device address —
+/// translated through the grant's bus window. The kernel demands `CAP_MEM_DMA`,
 /// `CAP_SHM`, and a caller loaded for a node, whose quarantine the region
 /// binds, and refuses a read-only region to a device no unit translates.
 #[must_use]
@@ -5910,16 +5915,13 @@ pub fn shm_create_dma(
     handle: u64,
     len: usize,
     reach: DmaReach,
-    access: DmaAccess,
-    id_out: &mut u64,
-    device_out: &mut u64,
+    (access, caching): (DmaAccess, DmaCaching),
+    out: &mut [u64; 2],
 ) -> i64 {
-    let id_ptr = core::ptr::from_mut::<u64>(id_out) as usize as u64;
-    let device_ptr = core::ptr::from_mut::<u64>(device_out) as usize as u64;
     // SAFETY: `raw_syscall` is always safe to invoke — the kernel validates
-    // the call on the far side of the trap. Both outputs are live exclusive
-    // `&mut u64`s for the call's duration, which the kernel validates against
-    // the caller's own address space before writing.
+    // the call on the far side of the trap. The output is a live exclusive
+    // reference for the call's duration, exactly the bytes the kernel writes,
+    // which it validates against the caller's own address space before writing.
     let ret = unsafe {
         raw_syscall(
             NUM_SHM_CREATE_DMA,
@@ -5928,8 +5930,8 @@ pub fn shm_create_dma(
                 len as u64,
                 u64::from(reach.bits()),
                 u64::from(access.as_u32()),
-                id_ptr,
-                device_ptr,
+                u64::from(caching.as_u32()),
+                out.as_mut_ptr() as u64,
             ],
         )
     };
@@ -5999,6 +6001,17 @@ pub fn shm_sync(base: u64, offset: u64, len: usize) -> i64 {
     ret as i64
 }
 
+/// Whether shared region `region`, which the caller carved for its device,
+/// still holds its memory (`SyscallNumber::SHM_LIVES`): something maps it or
+/// some device reaches it, whether or not the caller does.
+#[must_use]
+pub fn shm_lives(region: u64) -> bool {
+    // SAFETY: `raw_syscall` is always safe to invoke; the kernel looks
+    // `region` up among those the caller carved and changes nothing.
+    let ret = unsafe { raw_syscall(NUM_SHM_LIVES, [region, 0, 0, 0, 0, 0]) };
+    ret == 0
+}
+
 /// Grant the task whose call `ticket` on `endpoint` the caller is serving the
 /// right to map shared region `region` (`SyscallNumber::SHM_GRANT_PEER`),
 /// returning the minted handle (≥ 1) or `-errno`.
@@ -6018,8 +6031,8 @@ pub fn shm_grant_peer(region: u64, endpoint: u64, ticket: u64) -> i64 {
     ret as i64
 }
 
-/// Grant the process instance `recipient` the right to map shared region
-/// `region` (`SyscallNumber::SHM_GRANT_TO`), returning the minted handle (≥ 1)
+/// Grant the process instance `recipient` shared region `region`, on `terms`
+/// (`SyscallNumber::SHM_GRANT_TO`), returning the minted handle (≥ 1)
 /// or `-errno`.
 ///
 /// The sibling of [`shm_grant`] and [`shm_grant_peer`] for a recipient that
@@ -6027,14 +6040,14 @@ pub fn shm_grant_peer(region: u64, endpoint: u64, ticket: u64) -> i64 {
 /// `ProcId` read from an `Origin` ([`child_origin`], `call_peer_origin`),
 /// resolved as the grant is minted, so an instance no live process holds
 /// receives nothing (`NotFound`). The kernel demands `CAP_SHM` and the
-/// caller's own grant for the region, and refuses a fresh grant once the
-/// caller already has [`tairix_abi::SHM_GRANT_TO_MAX`] regions with that
-/// recipient (`LimitExceeded`); the mint is audited. The caller forwards the
-/// handle in-band; it maps only through the recipient's [`shm_map_from`]
-/// naming the caller.
+/// caller's own grant for the region, passing `terms` on, and refuses a fresh
+/// grant once the caller already has [`tairix_abi::SHM_GRANT_TO_MAX`] regions
+/// with that recipient (`LimitExceeded`); the mint is audited. The caller
+/// forwards the handle in-band; it maps only through the recipient's
+/// [`shm_map_from`] naming the caller.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)] // The kernel guarantees the i64 handle-or-errno encoding (handle ≥ 1, else -errno).
-pub fn shm_grant_to(region: u64, recipient: ProcId) -> i64 {
+pub fn shm_grant_to(region: u64, recipient: ProcId, terms: ShareTerms) -> i64 {
     let instance = recipient.to_le_bytes();
     // SAFETY: `raw_syscall` is always safe to invoke. The one pointer is to
     // this frame's `instance` array, live across the call and exactly the
@@ -6047,7 +6060,7 @@ pub fn shm_grant_to(region: u64, recipient: ProcId) -> i64 {
                 region,
                 instance.as_ptr() as u64,
                 instance.len() as u64,
-                0,
+                terms.as_u32().into(),
                 0,
                 0,
             ],
@@ -10553,14 +10566,14 @@ mod tests {
     }
 
     #[test]
-    fn shm_grant_marshals_the_region_and_endpoint() {
-        let (number, args) = capture(5, || {
-            assert_eq!(shm_grant(42, 0xD15_1001), 5);
-        });
-        assert_eq!(number, NUM_SHM_GRANT);
-        assert_eq!(args[0], 42);
-        assert_eq!(args[1], 0xD15_1001);
-        assert_eq!(&args[2..], &[0, 0, 0, 0]);
+    fn shm_grant_marshals_the_region_the_endpoint_and_the_terms() {
+        for terms in ShareTerms::ALL {
+            let (number, args) = capture(5, || {
+                assert_eq!(shm_grant(42, 0xD15_1001, terms), 5);
+            });
+            assert_eq!(number, NUM_SHM_GRANT);
+            assert_eq!(args, [42, 0xD15_1001, terms.as_u32().into(), 0, 0, 0]);
+        }
     }
 
     #[test]
@@ -10570,7 +10583,7 @@ mod tests {
         let want = tairix_abi::Errno::NotFound.to_syscall();
         let neg = u64::from_ne_bytes(want.to_ne_bytes());
         let (_, _) = capture(neg, || {
-            assert_eq!(shm_grant(42, 0xD15_1001), want);
+            assert_eq!(shm_grant(42, 0xD15_1001, ShareTerms::Open), want);
         });
     }
 
@@ -10587,26 +10600,18 @@ mod tests {
     }
 
     #[test]
-    fn shm_create_dma_marshals_the_grant_length_reach_access_and_both_out_pointers() {
-        let mut id = 0u64;
-        let mut device = 0u64;
-        let (number, args) = capture(0x7000, || {
-            assert_eq!(
-                shm_create_dma(
-                    3,
-                    0x2000,
-                    DmaReach::of::<32>(),
-                    DmaAccess::Read,
-                    &mut id,
-                    &mut device
-                ),
-                0x7000
-            );
-        });
-        assert_eq!(number, NUM_SHM_CREATE_DMA);
-        assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
-        assert_eq!(args[4], core::ptr::addr_of_mut!(id) as usize as u64);
-        assert_eq!(args[5], core::ptr::addr_of_mut!(device) as usize as u64);
+    fn shm_create_dma_marshals_the_grant_its_terms_and_the_out_pointer() {
+        for caching in DmaCaching::ALL {
+            let mut out = [0u64; 2];
+            let (number, args) = capture(0x7000, || {
+                let how = (DmaAccess::Read, caching);
+                let base = shm_create_dma(3, 0x2000, DmaReach::of::<32>(), how, &mut out);
+                assert_eq!(base, 0x7000);
+            });
+            assert_eq!(number, NUM_SHM_CREATE_DMA);
+            assert_eq!(args[..5], [3, 0x2000, 32, 1, caching.as_u32().into()]);
+            assert_eq!(args[5], out.as_ptr() as usize as u64);
+        }
     }
 
     #[test]
@@ -10631,6 +10636,10 @@ mod tests {
         });
         assert_eq!(number, NUM_SHM_SYNC);
         assert_eq!(args, [0x7000, 0x40, 0x2000, 0, 0, 0]);
+        let (number, args) = capture(0, || assert!(shm_lives(42)));
+        assert_eq!((number, args), (NUM_SHM_LIVES, [42, 0, 0, 0, 0, 0]));
+        let gone = u64::from_ne_bytes(tairix_abi::Errno::NotFound.to_syscall().to_ne_bytes());
+        capture(gone, || assert!(!shm_lives(42)));
     }
 
     #[test]
@@ -10662,7 +10671,7 @@ mod tests {
     fn shm_grant_to_names_the_region_and_a_whole_instance() {
         let recipient = ProcId::from_raw([0x5A; tairix_abi::PROC_ID_LEN]);
         let (number, args) = capture(4, || {
-            assert_eq!(shm_grant_to(42, recipient), 4);
+            assert_eq!(shm_grant_to(42, recipient, ShareTerms::Lent), 4);
         });
         assert_eq!(number, NUM_SHM_GRANT_TO);
         assert_eq!(args[0], 42);
@@ -10672,7 +10681,7 @@ mod tests {
             u64::try_from(tairix_abi::PROC_ID_LEN).expect("fits"),
             "the whole instance, never a prefix"
         );
-        assert_eq!(&args[3..], &[0, 0, 0]);
+        assert_eq!(&args[3..], &[u64::from(ShareTerms::Lent.as_u32()), 0, 0]);
     }
 
     #[test]

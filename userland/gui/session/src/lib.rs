@@ -207,6 +207,7 @@ pub mod keyboard;
 pub mod launch;
 pub mod launcher;
 pub mod layer;
+pub mod lend;
 pub mod library;
 pub mod lock;
 pub mod menu;
@@ -313,6 +314,7 @@ pub use layer::{
     LAYER_FEEDS_STOPPED_MESSAGE, LAYER_OPENED, LAYER_OPENED_MESSAGE, LAYER_REFUSED,
     LAYER_REFUSED_MESSAGE, LAYER_RETIRED, LAYER_RETIRED_MESSAGE,
 };
+pub use lend::{FrameCopy, FrameLender, LendingHost};
 pub use library::{catalogued, load_library, load_programs, LoadedLibrary, LoadedPrograms};
 pub use lock::{LockOutcome, ScreenLock, UnlockAnswer, UnlockAsk};
 pub use notify::{

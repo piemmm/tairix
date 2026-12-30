@@ -13,6 +13,7 @@ use tairix_abi::driver::display::{
 use tairix_abi::driver::encoder::{Phase, PipeLimits};
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::DriverError;
+use tairix_display::LendingMemory;
 use tairix_drvrt::testkit::Records;
 use tairix_inline::ArrayVec;
 
@@ -1266,6 +1267,117 @@ fn buffers_that_cannot_be_had_are_refused_and_nothing_new_is_shown() {
     assert_eq!(budgeted.model.scanned(0), Some(CONSOLE.bus));
 }
 
+/// The frames lent are the output's, zeroed and apart, and no other set is lent
+/// until all of their memory is back: while the presenter holds one, while a list
+/// still names one it gave back, and while the client it was lent to keeps one.
+#[test]
+fn a_set_is_lent_only_once_all_the_last_one_s_memory_is_back() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    let mode = engine.output().expect("an output");
+    assert!(engine.lends());
+    let lent = engine.lend_frames().expect("lent");
+    for (at, frame) in lent.iter().enumerate() {
+        assert_eq!(frame.stride_bytes, mode.stride_bytes);
+        assert!(lent[..at].iter().all(|other| other.id != frame.id));
+    }
+    assert_eq!(engine.lend_frames().err(), Some(DriverError::Busy));
+    let shown_opaque = AccelLayer {
+        opaque: true,
+        ..layer(lent[1].id, 0, 0, mode.width_px, mode.height_px)
+    };
+    engine.present_layers(&[shown_opaque]).expect("queued");
+    let bus = rig.buffers.bus_of(lent[1].region);
+    assert_eq!(shown(&rig, &mut engine, 0), Some(bus), "where it lies");
+    rig.buffers.kept.borrow_mut().insert(lent[0].region);
+    for frame in &lent {
+        engine.free_buffer(frame.id).expect("given back");
+    }
+    assert!(rig.buffers.live(bus), "the HVS reads it still");
+    assert_eq!(engine.lend_frames().err(), Some(DriverError::Busy));
+    let desktop = filled(&rig, &mut engine, &mode, 0x22);
+    engine
+        .present(desktop.id, &[DamageRect::full(&mode)])
+        .expect("queued");
+    let next = rig.buffers.bus_of(desktop.region);
+    assert_eq!(shown(&rig, &mut engine, 0), Some(next));
+    assert!(!rig.buffers.live(bus));
+    assert_eq!(
+        engine.lend_frames().err(),
+        Some(DriverError::Busy),
+        "its client keeps one"
+    );
+    rig.buffers.kept.borrow_mut().clear();
+    let again = engine.lend_frames().expect("lent once it is all back");
+    assert!(again.iter().all(|frame| rig.buffers.lives(frame.region)));
+}
+
+/// What is lent is held to a budget of its own, so a client keeping its frames
+/// takes nothing from what the desktop's own next mode needs, nor the desktop's
+/// from it; and a set is had whole or not at all.
+#[test]
+fn a_lent_set_has_a_budget_of_its_own_and_is_had_whole_or_not_at_all() {
+    let mode = mode(1920, 1080);
+    let frame = mode.stride_bytes as usize * mode.height_px as usize;
+    let rig = Rig {
+        budget: 3 * frame,
+        ..Rig::new()
+    };
+    let mut engine = rig.open().expect("opened");
+    let lent = engine.lend_frames().expect("within its budget");
+    for _ in 0..3 {
+        engine
+            .alloc_buffer(mode.width_px, mode.height_px)
+            .expect("within the presenter's");
+    }
+    assert_eq!(
+        engine.alloc_buffer(16, 16).err(),
+        Some(DriverError::NoSpace)
+    );
+    for buffer in &lent {
+        engine.free_buffer(buffer.id).expect("given back");
+    }
+    assert_eq!(
+        engine.alloc_buffer(16, 16).err(),
+        Some(DriverError::NoSpace),
+        "lending counts for nothing of the presenter's"
+    );
+    assert!(engine.lend_frames().is_ok());
+
+    let small = Rig {
+        budget: 3 * frame - 1,
+        ..Rig::new()
+    };
+    let mut engine = small.open().expect("opened");
+    assert_eq!(engine.lend_frames().err(), Some(DriverError::NoSpace));
+
+    let short = Rig {
+        buffers: ModelBuffers {
+            limit: Some(2),
+            ..ModelBuffers::default()
+        },
+        ..Rig::new()
+    };
+    let mut engine = short.open().expect("opened");
+    assert_eq!(engine.lend_frames().err(), Some(DriverError::OutOfMemory));
+    let regions: Vec<u64> = short
+        .buffers
+        .carved
+        .borrow()
+        .iter()
+        .map(|(_, region, _)| *region)
+        .collect();
+    assert_eq!(regions.len(), 2, "two were had before the third was not");
+    assert!(regions.iter().all(|&region| !short.buffers.lives(region)));
+
+    let dark = Rig {
+        hdmi0: Encoders::new(40, false, FULL_HD, Phase::Off),
+        ..Rig::new()
+    };
+    let mut engine = dark.open().expect("opened");
+    assert_eq!(engine.lend_frames().err(), Some(DriverError::Stale));
+}
+
 /// A layer showing all of `buffer` at `(dst_x, dst_y)`, unscaled.
 const fn layer(buffer: BufferId, dst_x: i32, dst_y: i32, width: u32, height: u32) -> AccelLayer {
     AccelLayer {
@@ -1276,6 +1388,7 @@ const fn layer(buffer: BufferId, dst_x: i32, dst_y: i32, width: u32, height: u32
         dst_width_px: width,
         dst_height_px: height,
         opacity: u8::MAX,
+        opaque: false,
     }
 }
 
@@ -1330,6 +1443,39 @@ fn layers_are_planes_bottom_first_cut_to_the_surface_with_the_pointer_last() {
     assert_eq!(
         engine.present_layers(&too_deep),
         Err(DriverError::LengthOutOfRange)
+    );
+}
+
+/// A layer stated opaque is a plane whose alpha the HVS takes as full, and any
+/// other blends by its pixels' own.
+#[test]
+fn an_opaque_layer_is_scanned_with_its_alpha_taken_as_full() {
+    let rig = Rig::new();
+    let mut engine = rig.open().expect("opened");
+    let mode = engine.output().expect("an output");
+    let frame = filled(&rig, &mut engine, &mode, 0x10);
+    let blended = layer(frame.id, 0, 0, mode.width_px, mode.height_px);
+    let opaque = AccelLayer {
+        opaque: true,
+        ..blended
+    };
+    assert_eq!(
+        engine.present_layers(&[opaque, blended]),
+        Ok(Presented::Queued)
+    );
+    let first = slot(0, List::Stack(0));
+    let second = first + plane_len(&rig, first);
+    assert_eq!(rig.model.list_word(first + 2), 0x4000_FFF0);
+    assert_eq!(rig.model.list_word(second + 2), 0x2000_FFF0);
+    let faded = AccelLayer {
+        opacity: 128,
+        ..opaque
+    };
+    rig.model.next_frame(0);
+    engine.service_events().expect("serviced");
+    assert_eq!(
+        engine.present_layers(&[faded]),
+        Err(DriverError::Unsupported)
     );
 }
 

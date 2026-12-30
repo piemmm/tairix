@@ -4,21 +4,23 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use tairix_abi::display_ipc::{
-    decode_buffer_reply, decode_configure_reply, decode_mode_reply, decode_planes_reply,
-    decode_present_reply, decode_stats_reply, ConfiguredFrames, DisplayEvent, DisplayRequest,
-    GrantedBuffer, LayerList, Planes, PresentReply, DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES,
+    decode_buffer_reply, decode_configure_reply, decode_lent_reply, decode_mode_reply,
+    decode_planes_reply, decode_present_reply, decode_stats_reply, ConfiguredFrames, DisplayEvent,
+    DisplayRequest, GrantedBuffer, LayerList, LentFrames, Planes, PresentReply,
+    DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES,
 };
 use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, AcceleratedDisplay, AllocatedBuffer, BufferId, CursorCaps, DamageList,
     DamageRect, Display, DisplayFormat, DisplayMemory, DisplayMode, DisplayPower, HardwareCursor,
-    OutputMode, Presented, RefreshRate, Serviced,
+    OutputMode, Presented, RefreshRate, Serviced, LENT_FRAMES,
 };
 use tairix_abi::ipc::IPC_MEMORY_RETRY_NS;
 use tairix_abi::reply::decode_status_reply;
@@ -27,7 +29,9 @@ use tairix_abi::time::MonotonicClock;
 use tairix_abi::{CapabilityId, DriverError, Errno, ProcId, PROC_ID_LEN};
 use tairix_geometry::{Rect, Region};
 
-use crate::client::{BufferMapper, DisplayClient, DisplayTransport, OnScreen, RemoteDisplay};
+use crate::client::{
+    BufferMapper, DisplayClient, DisplayTransport, MappedBuffer, OnScreen, RemoteDisplay,
+};
 use crate::driver_error_from_errno;
 use crate::presenter::{Base, BaseFrame, Presenter};
 use crate::server::{
@@ -121,21 +125,25 @@ impl PeerFacts for MockSeat {
 struct MockDelivery {
     grants: Vec<(u64, u64)>,
     refuse_grant: Option<Errno>,
+    /// The grants minted before the first [refused](Self::refuse_grant).
+    spared: usize,
     posts: Vec<(u64, DisplayEvent)>,
     refuse_post: Option<Errno>,
+    /// The driver instance answering, where [`DRIVER`] is it no more.
+    replaced_by: Option<ProcId>,
 }
 
 impl Delivery for MockDelivery {
     fn grant(&mut self, region: u64, ticket: u64) -> Result<u64, Errno> {
         if let Some(err) = self.refuse_grant {
-            return Err(err);
+            self.spared = self.spared.checked_sub(1).ok_or(err)?;
         }
         self.grants.push((region, ticket));
         Ok(region + GRANT_TAG)
     }
 
     fn grantor(&self) -> ProcId {
-        DRIVER
+        self.replaced_by.unwrap_or(DRIVER)
     }
 
     fn post(&mut self, port: u64, event: &DisplayEvent) -> Result<(), Errno> {
@@ -207,6 +215,9 @@ struct MockDisplay {
     powered: Vec<DisplayPower>,
     power_refusal: Option<DriverError>,
     accel: Option<AccelCaps>,
+    /// What its compositor answers when asked to lend frames: their stride, or a
+    /// refusal; `None` for one that lends none.
+    lends: Option<Result<u32, DriverError>>,
     cursor: Option<CursorCaps>,
     cursor_ops: Vec<CursorOp>,
     memory: DisplayMemory,
@@ -247,6 +258,7 @@ impl MockDisplay {
             powered: Vec::new(),
             power_refusal: None,
             accel: None,
+            lends: None,
             cursor: None,
             cursor_ops: Vec::new(),
             memory: DisplayMemory::NONE,
@@ -389,6 +401,23 @@ impl AcceleratedDisplay for MockDisplay {
         self.layers.push(layers.to_vec());
         Ok(self.outcome())
     }
+
+    fn lends(&self) -> bool {
+        self.lends.is_some()
+    }
+
+    fn lend_frames(&mut self) -> Result<[AllocatedBuffer; LENT_FRAMES], DriverError> {
+        let stride_bytes = self.lends.ok_or(DriverError::Unsupported)??;
+        let (width, height) = (MODE.width_px, MODE.height_px);
+        let mut lent = [self.alloc_buffer(width, height)?; LENT_FRAMES];
+        for slot in &mut lent[1..] {
+            *slot = self.alloc_buffer(width, height)?;
+        }
+        Ok(lent.map(|buffer| AllocatedBuffer {
+            stride_bytes,
+            ..buffer
+        }))
+    }
 }
 
 impl HardwareCursor for MockDisplay {
@@ -420,6 +449,15 @@ struct Rig {
     display: MockDisplay,
     seat: MockSeat,
     delivery: MockDelivery,
+    memory: Rc<RefCell<Memory>>,
+}
+
+/// What the display's device reads of each buffer granted, by its grant, and every
+/// run of bytes settled there: the grant, where, and how many.
+#[derive(Default)]
+struct Memory {
+    buffers: BTreeMap<u64, Vec<u8>>,
+    settled: Vec<(u64, usize, usize)>,
 }
 
 impl Rig {
@@ -431,7 +469,20 @@ impl Rig {
             display: MockDisplay::new(),
             seat: MockSeat::live(1),
             delivery: MockDelivery::default(),
+            memory: Rc::default(),
         }
+    }
+
+    /// The runs settled since last asked: where in its buffer each is, and its bytes.
+    fn take_settled(&self) -> Vec<(usize, usize)> {
+        let settled = core::mem::take(&mut self.memory.borrow_mut().settled);
+        settled.into_iter().map(|(_, at, len)| (at, len)).collect()
+    }
+
+    /// What the device reads of buffer `id`.
+    fn read_by_device(&self, id: BufferId) -> Vec<u8> {
+        let grant = u64::from(id.get()) * 0x10 + GRANT_TAG;
+        self.memory.borrow().buffers[&grant].clone()
     }
 
     fn serve(&mut self, request: &DisplayRequest) -> Vec<u8> {
@@ -500,6 +551,10 @@ impl Rig {
         }))
     }
 
+    fn lend(&mut self) -> Result<LentFrames, Errno> {
+        decode_lent_reply(&self.serve(&DisplayRequest::LendFrames { seat_id: SEAT }))
+    }
+
     fn free(&mut self, buffer: BufferId) -> Result<(), Errno> {
         self.status(&DisplayRequest::FreeBuffer {
             seat_id: SEAT,
@@ -554,6 +609,7 @@ fn layer(buffer: BufferId, width_px: u32, height_px: u32) -> AccelLayer {
         dst_width_px: width_px,
         dst_height_px: height_px,
         opacity: u8::MAX,
+        opaque: false,
     }
 }
 
@@ -1045,6 +1101,85 @@ fn buffers_beyond_the_frames_are_the_configurations_to_free() {
     assert!(rig.display.freed.contains(&granted.grant.buffer));
 }
 
+/// Frames are lent to the live configuration alone, each granted to the caller
+/// with the region it passes on, and are its buffers from then on: shown in a
+/// layer, freed one by one, and freed with it.
+#[test]
+fn frames_are_lent_to_the_configuration_as_buffers_of_its_own() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.lends = Some(Ok(20));
+    assert_eq!(
+        rig.lend().err(),
+        Some(Errno::NotFound),
+        "nothing configured"
+    );
+    let _ = rig.frames();
+    rig.seat.answer = Err(Errno::SeatNotOwner);
+    assert_eq!(rig.lend().err(), Some(Errno::SeatNotOwner));
+    rig.seat.answer = Ok(1);
+    let before = rig.delivery.grants.len();
+    let lent = rig.lend().expect("lent");
+    assert_eq!((lent.stride_bytes, lent.grantor), (20, DRIVER));
+    let granted: Vec<(u64, u64)> = lent
+        .frames
+        .iter()
+        .map(|frame| (frame.region, TICKET))
+        .collect();
+    assert_eq!(rig.delivery.grants[before..], granted);
+    for frame in &lent.frames {
+        assert_eq!(frame.grant.grant, frame.region + GRANT_TAG);
+    }
+    let [first, second, third] = lent.frames.map(|frame| frame.grant.buffer);
+    assert!(first != second && second != third && third != first);
+    let shown = AccelLayer {
+        opaque: true,
+        ..layer(first, MODE.width_px, MODE.height_px)
+    };
+    assert!(rig.present_layers(&[shown]).is_ok());
+    assert_eq!(rig.display.layers, vec![vec![shown]]);
+    assert_eq!(rig.free(second), Ok(()));
+    assert_eq!(rig.free(second).err(), Some(Errno::NotFound));
+    rig.lease_moved(DisplayLease::ended(1, ReleaseSurface::Text));
+    assert!(rig.display.live.is_empty(), "the rest go with the lease");
+}
+
+/// A set is lent whole or not at all: whatever refuses, nothing of it stays
+/// allocated, and a buffer more is still the configuration's to have.
+#[test]
+fn a_set_that_cannot_be_lent_whole_leaves_nothing_allocated() {
+    let mut rig = Rig::new();
+    let _ = rig.frames();
+    assert_eq!(rig.lend().err(), Some(Errno::NotSupported), "no compositor");
+    rig.display.accel = Some(CAPS);
+    assert_eq!(
+        rig.lend().err(),
+        Some(Errno::NotSupported),
+        "one that lends none"
+    );
+    let live = rig.display.live.len();
+    rig.display.lends = Some(Err(DriverError::Busy));
+    assert_eq!(rig.lend().err(), Some(Errno::WouldBlock));
+    rig.display.lends = Some(Ok(16));
+    rig.delivery.refuse_grant = Some(Errno::OutOfMemory);
+    for spared in 0..LENT_FRAMES {
+        rig.delivery.spared = spared;
+        assert_eq!(rig.lend().err(), Some(Errno::OutOfMemory));
+    }
+    rig.delivery.refuse_grant = None;
+    rig.display.output = Some(NARROW);
+    assert_eq!(rig.lend().err(), Some(Errno::Stale), "the output moved");
+    rig.display.output = Some(MODE);
+    assert_eq!(rig.display.live.len(), live);
+    while rig.display.live.len() + LENT_FRAMES <= DISPLAY_MAX_BUFFERS {
+        assert!(rig.alloc(1, 1).is_ok());
+    }
+    let freed = rig.display.freed.len();
+    assert_eq!(rig.lend().err(), Some(Errno::NoSpace), "no room for a set");
+    assert_eq!(rig.display.freed.len(), freed, "none was allocated");
+    assert!(rig.alloc(1, 1).is_ok(), "one buffer more there is room for");
+}
+
 #[test]
 fn a_configuration_holds_no_more_buffers_than_its_table() {
     let mut rig = Rig::new();
@@ -1189,18 +1324,23 @@ fn planes_report_what_the_device_draws_in_hardware() {
         rig.planes(),
         Ok(Planes {
             accel: None,
-            cursor: None
+            cursor: None,
+            lends: false
         })
     );
     rig.display.accel = Some(CAPS);
     rig.display.cursor = Some(CURSOR);
-    assert_eq!(
-        rig.planes(),
-        Ok(Planes {
-            accel: Some(CAPS),
-            cursor: Some(CURSOR)
-        })
-    );
+    for lends in [None, Some(Err(DriverError::Busy)), Some(Ok(16))] {
+        rig.display.lends = lends;
+        assert_eq!(
+            rig.planes(),
+            Ok(Planes {
+                accel: Some(CAPS),
+                cursor: Some(CURSOR),
+                lends: lends.is_some()
+            })
+        );
+    }
     rig.seat.answer = Err(Errno::SeatNotOwner);
     assert_eq!(rig.planes().err(), Some(Errno::SeatNotOwner));
 }
@@ -1338,23 +1478,60 @@ impl DisplayTransport for Loopback {
 #[derive(Default)]
 struct MockMapper {
     mapped: Rc<RefCell<Vec<(ProcId, u64, usize)>>>,
+    memory: Rc<RefCell<Memory>>,
+}
+
+/// A buffer as its presenter maps it, through caches the device goes past.
+struct Mapped {
+    grant: u64,
+    bytes: Vec<u8>,
+    memory: Rc<RefCell<Memory>>,
+}
+
+impl AsMut<[u8]> for Mapped {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl MappedBuffer for Mapped {
+    fn settle(&mut self, at: usize, len: usize) -> Result<(), Errno> {
+        let drawn = self.bytes.get(at..at + len);
+        let drawn = drawn.ok_or(Errno::LengthOutOfRange)?;
+        let mut memory = self.memory.borrow_mut();
+        memory.settled.push((self.grant, at, len));
+        let held = memory.buffers.get_mut(&self.grant).expect("mapped");
+        held[at..at + len].copy_from_slice(drawn);
+        Ok(())
+    }
 }
 
 impl BufferMapper for MockMapper {
-    type Mapping = Vec<u8>;
+    type Mapping = Mapped;
 
-    fn map(&mut self, grantor: ProcId, grant: u64, least: usize) -> Result<Vec<u8>, Errno> {
+    fn map(&mut self, grantor: ProcId, grant: u64, least: usize) -> Result<Mapped, Errno> {
         if grant < GRANT_TAG {
             return Err(Errno::NotFound);
         }
         self.mapped.borrow_mut().push((grantor, grant, least));
-        Ok(vec![0u8; least])
+        let bytes = vec![0u8; least];
+        let buffers = &mut self.memory.borrow_mut().buffers;
+        buffers.insert(grant, bytes.clone());
+        Ok(Mapped {
+            grant,
+            bytes,
+            memory: Rc::clone(&self.memory),
+        })
     }
 }
 
 type Remote = RemoteDisplay<MockMapper, Loopback>;
 
 fn remote(rig: Rig) -> (Rc<RefCell<Rig>>, Remote) {
+    let mapper = MockMapper {
+        memory: Rc::clone(&rig.memory),
+        ..MockMapper::default()
+    };
     let rig = Rc::new(RefCell::new(rig));
     let client = DisplayClient::new(
         Loopback {
@@ -1362,8 +1539,7 @@ fn remote(rig: Rig) -> (Rc<RefCell<Rig>>, Remote) {
         },
         SEAT,
     );
-    let remote =
-        RemoteDisplay::configure(client, MockMapper::default(), MODE, PORT).expect("configured");
+    let remote = RemoteDisplay::configure(client, mapper, MODE, PORT).expect("configured");
     (rig, remote)
 }
 
@@ -1627,6 +1803,114 @@ fn a_latch_refused_for_room_or_budget_reaches_its_presenter_on_the_room_wake() {
         let event = rig.borrow().delivery.posts[0].1;
         assert!(remote.latched(event), "{refused:?}");
         assert!(remote.present(&[1u8; FRAME_LEN], &[full()]).is_ok());
+    }
+}
+
+/// Whatever of a frame changed, and however it is drawn, the frame the device shows
+/// holds the whole of it in memory: nothing waits in a cache for a later present.
+#[test]
+fn the_device_reads_every_frame_whole_as_it_is_shown() {
+    let (rig, mut remote) = remote(Rig::new());
+    let mut frame = vec![0u8; FRAME_LEN];
+    remote.present(&frame, &[full()]).expect("shown");
+    let corners =
+        |end: u32| (0..end).flat_map(move |from| (from + 1..=end).map(move |to| (from, to)));
+    let mut shade = 0u8;
+    for (left, right) in corners(MODE.width_px) {
+        for (top, bottom) in corners(MODE.height_px) {
+            shade = shade.wrapping_add(7);
+            for y in top..bottom {
+                let row = (y * MODE.stride_bytes) as usize;
+                frame[row + left as usize * 4..row + right as usize * 4].fill(shade);
+            }
+            let changed = DamageRect {
+                x: left,
+                y: top,
+                width_px: right - left,
+                height_px: bottom - top,
+            };
+            if shade.is_multiple_of(2) {
+                remote.present(&frame, &[changed]).expect("shown");
+            } else {
+                let damage = Region::from(Rect::new(
+                    i32::try_from(left).expect("small"),
+                    i32::try_from(top).expect("small"),
+                    right - left,
+                    bottom - top,
+                ));
+                let mut draw = |bytes: &mut [u8], _: u32, lacks: &Region| {
+                    for rect in lacks.rects() {
+                        let at = |x: i32, y: i32| usize::try_from(y * 16 + x * 4).expect("in it");
+                        for y in rect.top()..rect.bottom() {
+                            let row = at(rect.left(), y)..at(rect.right(), y);
+                            bytes[row.clone()].copy_from_slice(&frame[row]);
+                        }
+                    }
+                    Ok(())
+                };
+                remote.present_drawn(&damage, &mut draw).expect("shown");
+            }
+            let shown = rig.borrow().display.shown.last().expect("one").0;
+            assert_eq!(rig.borrow().read_by_device(shown), frame, "{changed:?}");
+        }
+    }
+}
+
+/// What is drawn in a layer reaches the device a run of rows at a time, and no other
+/// row with it.
+#[test]
+fn a_layer_is_settled_by_the_rows_drawn() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    let (rig, mut remote) = remote(rig);
+    let layers = remote.layers().expect("a compositor");
+    let buffer = layers.alloc(4, 8).expect("a layer");
+    let (pixels, stride) = layers.pixels(buffer).expect("mapped");
+    assert_eq!(stride, 16);
+    pixels.fill(0x5A);
+    let mut drawn = Region::new();
+    // Two bands that touch, and one the rows between them and it part from both.
+    for (x, y, width, height) in [(0, 1, 1, 2), (3, 3, 1, 1), (1, 6, 2, 1)] {
+        drawn.add(Rect::new(x, y, width, height));
+    }
+    rig.borrow().take_settled();
+    layers.settle(buffer, drawn.rects()).expect("settled");
+    let rows = |rows: core::ops::Range<usize>| (rows.start * 16, rows.len() * 16);
+    assert_eq!(rig.borrow().take_settled(), [rows(1..4), rows(6..7)]);
+    let read = rig.borrow().read_by_device(buffer);
+    for (y, row) in read.chunks(16).enumerate() {
+        let drawn = (1..4).contains(&y) || y == 6;
+        assert_eq!(row, [if drawn { 0x5A } else { 0 }; 16], "row {y}");
+    }
+    let unknown = BufferId::new(99).expect("an id");
+    let refused = layers.settle(unknown, drawn.rects());
+    assert_eq!(refused, Err(DriverError::NotFound));
+    assert_eq!(layers.settle(buffer, &[]), Ok(()));
+    // One further up than the last starts a run of its own.
+    let up = [Rect::new(0, 6, 1, 1), Rect::new(0, 2, 1, 2)];
+    layers.settle(buffer, &up).expect("settled");
+    assert_eq!(rig.borrow().take_settled(), [rows(6..7), rows(2..4)]);
+}
+
+/// A pointer image is in memory before the driver is told of it.
+#[test]
+fn a_pointer_s_image_is_settled_before_it_is_set() {
+    let mut rig = Rig::new();
+    rig.display.cursor = Some(CURSOR);
+    let (rig, mut remote) = remote(rig);
+    let cursor = remote.cursor().expect("a cursor plane");
+    cursor
+        .show(&[0xFF; 2 * 2 * 4], 2, 2, 8, 0, 0)
+        .expect("shown");
+    let CursorOp::Set(buffer, ..) = rig.borrow().display.cursor_ops[0] else {
+        panic!("no image set");
+    };
+    let read = rig.borrow().read_by_device(buffer);
+    let stride = read.len() / CURSOR.max_height_px as usize;
+    for (y, row) in read.chunks(stride).enumerate() {
+        let (image, clear) = row.split_at(if y < 2 { 2 * 4 } else { 0 });
+        assert!(image.iter().all(|byte| *byte == 0xFF), "row {y}");
+        assert!(clear.iter().all(|byte| *byte == 0), "row {y}");
     }
 }
 
@@ -1998,6 +2282,145 @@ fn a_remote_display_holds_only_the_layers_it_allocated_and_knows_its_pointer() {
     assert!(cursor.showing());
     cursor.hide().expect("hidden");
     assert!(!cursor.showing());
+}
+
+/// A presenter holds the frames it was lent as buffers of its own until it frees
+/// them, mapping none, and one set at a time.
+#[test]
+fn a_remote_display_holds_the_frames_it_was_lent() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    let (none, mut lending_none) = remote(rig);
+    let engine = lending_none.layers().expect("a compositor");
+    assert!(!engine.lends());
+    let asked = none.borrow().seat.asked.len();
+    assert_eq!(engine.lend().err(), Some(DriverError::Unsupported));
+    assert_eq!(none.borrow().seat.asked.len(), asked, "nor is it asked");
+    let live = none.borrow().display.live.len();
+
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.lends = Some(Ok(16));
+    let (rig, mut remote) = remote(rig);
+    let engine = remote.layers().expect("a compositor");
+    assert!(engine.lends());
+    let lent = engine.lend().expect("lent");
+    let ids = lent.frames.map(|frame| frame.grant.buffer);
+    for id in ids {
+        assert!(engine.holds(id) && !engine.reads(id));
+        assert!(engine.pixels(id).is_none(), "nothing here maps it");
+    }
+    assert_eq!(engine.lend().err(), Some(DriverError::Busy), "one set");
+    for id in ids {
+        engine.free(id).expect("freed");
+        assert!(!engine.holds(id));
+        assert_eq!(engine.free(id), Err(DriverError::NotFound));
+    }
+    assert_eq!(rig.borrow().display.live.len(), live);
+    assert!(engine.lend().is_ok(), "another once the last is freed");
+}
+
+/// Frames laid out as no frame of the output's can be are given back unused.
+#[test]
+fn a_remote_display_gives_back_frames_it_cannot_show() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.lends = Some(Ok(MODE.width_px * 4 - 1));
+    let (rig, mut remote) = remote(rig);
+    let live = rig.borrow().display.live.len();
+    let engine = remote.layers().expect("a compositor");
+    assert_eq!(engine.lend().err(), Some(DriverError::LengthOutOfRange));
+    assert_eq!(rig.borrow().display.live.len(), live);
+}
+
+/// What another instance of the driver granted is no buffer of this configuration's,
+/// and goes back unused.
+#[test]
+fn a_remote_display_takes_nothing_another_instance_granted() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.lends = Some(Ok(MODE.stride_bytes));
+    let (rig, mut remote) = remote(rig);
+    let live = rig.borrow().display.live.len();
+    rig.borrow_mut().delivery.replaced_by = Some(ProcId::from_raw([0xEE; 16]));
+    let engine = remote.layers().expect("a compositor");
+    assert_eq!(engine.alloc(2, 2), Err(DriverError::LengthOutOfRange));
+    assert_eq!(engine.lend().err(), Some(DriverError::LengthOutOfRange));
+    assert_eq!(rig.borrow().display.live.len(), live);
+}
+
+/// What the display reads is what the newest present named, and what the one
+/// before it did until the newest latches: a buffer is free to be drawn in only
+/// once neither names it.
+#[test]
+fn a_buffer_is_read_until_a_present_without_it_has_latched() {
+    let mut rig = Rig::new();
+    rig.display.accel = Some(CAPS);
+    rig.display.queues = true;
+    let (rig, mut remote) = remote(rig);
+    let latch = |rig: &Rc<RefCell<Rig>>, remote: &mut Remote| {
+        assert_eq!(rig.borrow_mut().latch(), Latch::Posted);
+        let event = rig.borrow().delivery.posts.last().expect("posted").1;
+        assert!(remote.latched(event));
+    };
+    let engine = remote.layers().expect("a compositor");
+    let [one, two] = [(); 2].map(|()| engine.alloc(2, 2).expect("a layer"));
+    let show = |remote: &mut Remote, id| {
+        let engine = remote.layers().expect("a compositor");
+        engine
+            .present_layers(None, &[layer(id, 2, 2)])
+            .expect("queued");
+    };
+    let reads = |remote: &mut Remote| {
+        let engine = remote.layers().expect("a compositor");
+        [engine.reads(one), engine.reads(two)]
+    };
+    assert_eq!(reads(&mut remote), [false, false]);
+    show(&mut remote, one);
+    assert_eq!(reads(&mut remote), [true, false]);
+    latch(&rig, &mut remote);
+    assert_eq!(reads(&mut remote), [true, false], "it is on screen");
+    show(&mut remote, two);
+    assert_eq!(reads(&mut remote), [true, true], "one is on screen still");
+    latch(&rig, &mut remote);
+    assert_eq!(reads(&mut remote), [false, true]);
+    // A frame presented alone names neither, and one laid beneath a layer names
+    // both itself and the layer.
+    remote
+        .present(&[0u8; FRAME_LEN], &[full()])
+        .expect("queued");
+    assert_eq!(reads(&mut remote), [false, true]);
+    latch(&rig, &mut remote);
+    assert_eq!(reads(&mut remote), [false, false]);
+    let frame = [0u8; FRAME_LEN];
+    let base = Base {
+        frame: BaseFrame::Copied {
+            frame: &frame,
+            damage: &[full()],
+        },
+        opacity: u8::MAX,
+    };
+    remote
+        .layers()
+        .expect("a compositor")
+        .present_layers(Some(base), &[layer(one, 2, 2)])
+        .expect("queued");
+    let based = rig.borrow().display.layers.last().expect("shown")[0].buffer;
+    assert_eq!(reads(&mut remote), [true, false]);
+    assert!(remote.layers().expect("a compositor").reads(based));
+    // One shown at once leaves nothing else read, and a refused one changes
+    // nothing.
+    latch(&rig, &mut remote);
+    rig.borrow_mut().display.queues = false;
+    show(&mut remote, two);
+    assert_eq!(reads(&mut remote), [false, true]);
+    rig.borrow_mut().seat.answer = Err(Errno::SeatRevoked);
+    let refused = remote
+        .layers()
+        .expect("a compositor")
+        .present_layers(None, &[layer(one, 2, 2)]);
+    assert_eq!(refused, Err(DriverError::SeatRevoked));
+    assert_eq!(reads(&mut remote), [false, true]);
 }
 
 #[test]

@@ -91,6 +91,12 @@ pub(crate) fn fullscreenable(output: DisplayMode) -> (Compositor, WindowId) {
 /// A client's mapped frame region.
 pub(crate) struct FrameBytes(alloc::vec::Vec<u8>);
 
+impl FrameBytes {
+    pub(crate) const fn of(bytes: alloc::vec::Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
 impl FrameRegion for FrameBytes {
     fn bytes(&self) -> &[u8] {
         &self.0

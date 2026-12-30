@@ -19,15 +19,15 @@
 //! written.
 
 use tairix_abi::display_ipc::{
-    decode_buffer_reply, decode_configure_reply, decode_mode_reply, decode_planes_reply,
-    decode_present_reply, ConfiguredFrames, DisplayEvent, DisplayRequest, GrantedBuffer, LayerList,
-    Planes, PresentReply, DISPLAY_BUFFER_REPLY_LEN, DISPLAY_CONFIGURE_REPLY_LEN,
-    DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES, DISPLAY_MODE_REPLY_LEN, DISPLAY_PLANES_REPLY_LEN,
-    DISPLAY_PRESENT_REPLY_LEN,
+    decode_buffer_reply, decode_configure_reply, decode_lent_reply, decode_mode_reply,
+    decode_planes_reply, decode_present_reply, ConfiguredFrames, DisplayEvent, DisplayRequest,
+    GrantedBuffer, LayerList, LentFrames, Planes, PresentReply, DISPLAY_BUFFER_REPLY_LEN,
+    DISPLAY_CONFIGURE_REPLY_LEN, DISPLAY_LENT_REPLY_LEN, DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES,
+    DISPLAY_MODE_REPLY_LEN, DISPLAY_PLANES_REPLY_LEN, DISPLAY_PRESENT_REPLY_LEN,
 };
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageList, DamageRect, DisplayMode, DisplayPower,
-    OutputMode, Presented, MAX_ACCEL_LAYERS,
+    OutputMode, Presented, LENT_FRAMES, MAX_ACCEL_LAYERS,
 };
 use tairix_abi::reply::{decode_status_reply, STATUS_REPLY_LEN};
 use tairix_abi::{DriverError, Errno, ProcId};
@@ -50,10 +50,21 @@ pub trait DisplayTransport {
     fn call(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize, Errno>;
 }
 
+/// A buffer a display driver granted this presenter, mapped until it is dropped.
+pub trait MappedBuffer: AsMut<[u8]> {
+    /// Have the display's device read what was written of the `len` bytes at `at`:
+    /// one that snoops no cache does only then.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    fn settle(&mut self, at: usize, len: usize) -> Result<(), Errno>;
+}
+
 /// Maps a buffer a display driver granted this presenter.
 pub trait BufferMapper {
-    /// A mapped buffer, unmapped when dropped.
-    type Mapping: AsMut<[u8]>;
+    /// A mapped buffer.
+    type Mapping: MappedBuffer;
 
     /// Map the region `grantor` granted as `grant`, which must hold at least
     /// `len` bytes and span no more pages than `len` does.
@@ -153,6 +164,20 @@ impl<T: DisplayTransport> DisplayClient<T> {
         let mut reply = [0u8; DISPLAY_BUFFER_REPLY_LEN];
         let len = self.call(&request, &mut reply)?;
         decode_buffer_reply(&reply[..len])
+    }
+
+    /// Take the frames the display lends for one window to be drawn in.
+    ///
+    /// # Errors
+    ///
+    /// The service's refusal, or a malformed reply.
+    pub fn lend_frames(&mut self) -> Result<LentFrames, Errno> {
+        let request = DisplayRequest::LendFrames {
+            seat_id: self.seat_id,
+        };
+        let mut reply = [0u8; DISPLAY_LENT_REPLY_LEN];
+        let len = self.call(&request, &mut reply)?;
+        decode_lent_reply(&reply[..len])
     }
 
     /// Free a buffer allocated beyond the frames.
@@ -282,8 +307,11 @@ struct Extra<B> {
 }
 
 /// Most layer buffers a presenter holds: what the configuration's table leaves
-/// beside its frames and the pointer image.
-const LAYER_BUFFERS: usize = DISPLAY_MAX_BUFFERS - DISPLAY_MAX_FRAMES as usize - 1;
+/// beside its frames, the pointer image and the frames it is lent.
+const LAYER_BUFFERS: usize = DISPLAY_MAX_BUFFERS - DISPLAY_MAX_FRAMES as usize - 1 - LENT_FRAMES;
+
+/// The buffers one present names.
+type NamedBuffers = ArrayVec<BufferId, MAX_ACCEL_LAYERS>;
 
 /// A present the display reported on screen, and when it got there.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -332,8 +360,13 @@ pub struct RemoteDisplay<M: BufferMapper, T: DisplayTransport> {
     in_flight: Option<u64>,
     /// The newest present the display reported on screen.
     on_screen: Option<OnScreen>,
+    /// The buffers the newest present named, and those the one before it did
+    /// while the newest is [in flight](Self::in_flight): what the display reads.
+    named: [NamedBuffers; 2],
     planes: Planes,
     layers: ArrayVec<Extra<M::Mapping>, LAYER_BUFFERS>,
+    /// The frames the display lent, which nothing here maps.
+    lent: ArrayVec<BufferId, LENT_FRAMES>,
     /// The pointer image, which the device has taken by the time a show
     /// returns.
     cursor: Option<Extra<M::Mapping>>,
@@ -399,8 +432,10 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
             back: 0,
             in_flight: None,
             on_screen: None,
+            named: [ArrayVec::new(), ArrayVec::new()],
             planes,
             layers: ArrayVec::new(),
+            lent: ArrayVec::new(),
             cursor: None,
             cursor_shown: false,
             shown: None,
@@ -415,6 +450,7 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
         let DisplayEvent::Presented { seq, at_ns } = event;
         if self.in_flight == Some(seq) {
             self.in_flight = None;
+            self.named[1].clear();
             self.on_screen = Some(OnScreen { seq, at_ns });
             return true;
         }
@@ -434,9 +470,11 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
         self.in_flight
     }
 
-    /// Note how a present ended: one shown is on screen, and one the device
-    /// queued holds the next.
-    fn settle(&mut self, reply: PresentReply) {
+    /// Note how a present naming `named` ended: one shown is on screen, and one
+    /// the device queued holds the next, the display still reading what the one
+    /// before it named.
+    fn note_ended(&mut self, reply: PresentReply, named: NamedBuffers) {
+        let before = core::mem::replace(&mut self.named[0], named);
         match reply.presented {
             Presented::Shown => {
                 self.on_screen = Some(OnScreen {
@@ -444,7 +482,10 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
                     at_ns: reply.at_ns,
                 });
             }
-            Presented::Queued => self.in_flight = Some(reply.seq),
+            Presented::Queued => {
+                self.named[1] = before;
+                self.in_flight = Some(reply.seq);
+            }
         }
     }
 
@@ -489,14 +530,16 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
         } = self;
         let back = frames.get_mut(index).ok_or(DriverError::OutOfRange)?;
         stale.bring_up_to_date(index, changed, DriverError::OutOfRange, |refresh| {
-            draw(back.memory.as_mut(), *stride, refresh)
+            draw(back.memory.as_mut(), *stride, refresh)?;
+            settle_rows(&mut back.memory, *stride, refresh.rects())
         })?;
         Ok(back.id)
     }
 
-    /// The staged back frame went to the display, so the next is drawn into.
-    fn rotate(&mut self, reply: PresentReply) {
-        self.settle(reply);
+    /// The staged back frame went to the display in a present naming `named`, so
+    /// the next is drawn into.
+    fn rotate(&mut self, reply: PresentReply, named: NamedBuffers) {
+        self.note_ended(reply, named);
         self.shown = Some(self.back);
         self.back = (self.back + 1) % self.frames.len();
     }
@@ -511,6 +554,13 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
         self.layers.iter_mut().find(|layer| layer.id == id)
     }
 
+    /// Whether what `grantor` granted is the driver instance's configured, its rows
+    /// `stride_bytes` apart with room for `width_px` pixels.
+    fn admits(&self, width_px: u32, (stride_bytes, grantor): (u32, ProcId)) -> bool {
+        let scanline = u64::from(width_px) * u64::from(self.mode.format.bytes_per_pixel());
+        u64::from(stride_bytes) >= scanline && grantor == self.grantor
+    }
+
     /// Map a buffer the driver granted beyond the frames.
     fn take(
         &mut self,
@@ -520,8 +570,7 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
     ) -> Result<Extra<M::Mapping>, Errno> {
         let len = usize::try_from(u64::from(granted.stride_bytes) * u64::from(height_px))
             .map_err(|_| Errno::LengthOutOfRange)?;
-        let scanline = u64::from(width_px) * u64::from(self.mode.format.bytes_per_pixel());
-        if u64::from(granted.stride_bytes) < scanline || granted.grantor != self.grantor {
+        if !self.admits(width_px, (granted.stride_bytes, granted.grantor)) {
             let _ = self.client.free_buffer(granted.grant.buffer);
             return Err(Errno::LengthOutOfRange);
         }
@@ -541,9 +590,57 @@ impl<M: BufferMapper, T: DisplayTransport> RemoteDisplay<M, T> {
     }
 }
 
+/// The buffers `ids`, as a present names them.
+fn naming(ids: impl IntoIterator<Item = BufferId>) -> NamedBuffers {
+    let mut named = NamedBuffers::new();
+    for id in ids {
+        // A present names no more than the list it crosses in holds.
+        let _ = named.try_push(id);
+    }
+    named
+}
+
+/// Have the device read what was drawn of `buffer`, whose rows lie `stride` bytes apart:
+/// every row `drawn` reaches whole, as a row's bytes nobody wrote cost next to nothing,
+/// each run of them in one call where they come down the buffer in turn, as a
+/// [`Region`]'s do.
+fn settle_rows<B: MappedBuffer>(
+    buffer: &mut B,
+    stride: u32,
+    drawn: &[Rect],
+) -> Result<(), DriverError> {
+    let mut settle = |run: Option<(i32, i32)>| {
+        let Some((top, bottom)) = run else {
+            return Ok(());
+        };
+        let place = |row: i32| {
+            usize::try_from(row.max(0))
+                .ok()?
+                .checked_mul(stride as usize)
+        };
+        let span = place(top).zip(place(bottom));
+        let (at, end) = span.ok_or(DriverError::OutOfRange)?;
+        let len = end.saturating_sub(at);
+        buffer.settle(at, len).map_err(driver_error_from_errno)
+    };
+    let mut run: Option<(i32, i32)> = None;
+    for rect in drawn {
+        run = match run {
+            Some((top, bottom)) if (top..=bottom).contains(&rect.top()) => {
+                Some((top, bottom.max(rect.bottom())))
+            }
+            ended => {
+                settle(ended)?;
+                Some((rect.top(), rect.bottom()))
+            }
+        };
+    }
+    settle(run)
+}
+
 /// Copy `height_px` rows of `row` bytes of `image`, `stride_bytes` apart, into
 /// the pointer buffer `held`.
-fn draw_image<B: AsMut<[u8]>>(
+fn draw_image<B: MappedBuffer>(
     held: &mut Extra<B>,
     image: &[u8],
     stride_bytes: u32,
@@ -551,15 +648,18 @@ fn draw_image<B: AsMut<[u8]>>(
     height_px: u32,
 ) -> Result<(), DriverError> {
     // Whatever a larger pointer left beyond this one is cleared.
-    held.memory.as_mut().fill(0);
+    let memory = held.memory.as_mut();
+    memory.fill(0);
     copy_rows(
         image,
         stride_bytes as usize,
-        held.memory.as_mut(),
+        memory,
         held.stride_bytes as usize,
         row as usize,
         height_px as usize,
-    )
+    )?;
+    let len = memory.len();
+    held.memory.settle(0, len).map_err(driver_error_from_errno)
 }
 
 /// Copy `rect` of `source`, laid out as `mode`, into `memory`, whose rows lie
@@ -607,7 +707,7 @@ impl<M: BufferMapper, T: DisplayTransport> Presenter for RemoteDisplay<M, T> {
             .client
             .present(id, damage)
             .map_err(driver_error_from_errno)?;
-        self.rotate(reply);
+        self.rotate(reply, naming([id]));
         Ok(())
     }
 
@@ -634,7 +734,7 @@ impl<M: BufferMapper, T: DisplayTransport> Presenter for RemoteDisplay<M, T> {
             .client
             .present(id, listed.rects())
             .map_err(driver_error_from_errno)?;
-        self.rotate(reply);
+        self.rotate(reply, naming([id]));
         Ok(())
     }
 
@@ -693,20 +793,48 @@ impl<M: BufferMapper, T: DisplayTransport> LayerPresenter for RemoteDisplay<M, T
     }
 
     fn free(&mut self, id: BufferId) -> Result<(), DriverError> {
-        let at = self
-            .layers
-            .iter()
-            .position(|layer| layer.id == id)
-            .ok_or(DriverError::NotFound)?;
+        if !self.holds(id) {
+            return Err(DriverError::NotFound);
+        }
         self.client
             .free_buffer(id)
             .map_err(driver_error_from_errno)?;
-        self.layers.swap_remove(at);
+        self.layers.retain(|layer| layer.id != id);
+        self.lent.retain(|lent| *lent != id);
         Ok(())
     }
 
     fn holds(&self, id: BufferId) -> bool {
-        self.layers.iter().any(|layer| layer.id == id)
+        self.layers.iter().any(|layer| layer.id == id) || self.lent.contains(&id)
+    }
+
+    fn reads(&self, id: BufferId) -> bool {
+        self.named.iter().any(|named| named.contains(&id))
+    }
+
+    fn lends(&self) -> bool {
+        self.planes.lends
+    }
+
+    fn lend(&mut self) -> Result<LentFrames, DriverError> {
+        if !self.planes.lends {
+            return Err(DriverError::Unsupported);
+        }
+        if !self.lent.is_empty() {
+            return Err(DriverError::Busy);
+        }
+        let lent = self.client.lend_frames().map_err(driver_error_from_errno)?;
+        if !self.admits(self.mode.width_px, (lent.stride_bytes, lent.grantor)) {
+            for frame in &lent.frames {
+                let _ = self.client.free_buffer(frame.grant.buffer);
+            }
+            return Err(DriverError::LengthOutOfRange);
+        }
+        for frame in &lent.frames {
+            // Room for a set was made, and none was held.
+            let _ = self.lent.try_push(frame.grant.buffer);
+        }
+        Ok(lent)
     }
 
     fn pixels(&mut self, id: BufferId) -> Option<(&mut [u8], u32)> {
@@ -714,6 +842,11 @@ impl<M: BufferMapper, T: DisplayTransport> LayerPresenter for RemoteDisplay<M, T
             let stride = layer.stride_bytes;
             (layer.memory.as_mut(), stride)
         })
+    }
+
+    fn settle(&mut self, id: BufferId, drawn: &[Rect]) -> Result<(), DriverError> {
+        let layer = self.layer(id).ok_or(DriverError::NotFound)?;
+        settle_rows(&mut layer.memory, layer.stride_bytes, drawn)
     }
 
     fn present_layers(
@@ -729,7 +862,7 @@ impl<M: BufferMapper, T: DisplayTransport> LayerPresenter for RemoteDisplay<M, T
                 .client
                 .present_layers(layers)
                 .map_err(driver_error_from_errno)?;
-            self.settle(reply);
+            self.note_ended(reply, naming(layers.iter().map(|layer| layer.buffer)));
             return Ok(());
         };
         // A base with nothing new is the frame on screen, named again; before
@@ -750,6 +883,7 @@ impl<M: BufferMapper, T: DisplayTransport> LayerPresenter for RemoteDisplay<M, T
             dst_width_px: whole.width_px,
             dst_height_px: whole.height_px,
             opacity: base.opacity,
+            opaque: false,
         };
         for layer in core::iter::once(&frame).chain(layers) {
             stack
@@ -781,10 +915,11 @@ impl<M: BufferMapper, T: DisplayTransport> LayerPresenter for RemoteDisplay<M, T
             .client
             .present_layers(&stack)
             .map_err(driver_error_from_errno)?;
+        let named = naming(stack.iter().map(|layer| layer.buffer));
         if unchanged.is_some() {
-            self.settle(reply);
+            self.note_ended(reply, named);
         } else {
-            self.rotate(reply);
+            self.rotate(reply, named);
         }
         Ok(())
     }

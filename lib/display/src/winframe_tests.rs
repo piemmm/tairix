@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use tairix_abi::driver::display::{DamageRect, DisplayFormat, DisplayMode};
+use tairix_abi::driver::display::{BufferId, DamageRect, DisplayFormat, DisplayMode};
 use tairix_abi::Errno;
 use tairix_geometry::{Rect, Region};
 use tairix_parallel::{JobRunner, Reversed, SERIAL};
@@ -194,6 +194,48 @@ fn a_row_answers_where_it_is_opaque() {
         assert_eq!(held.row(3).translucent_ends(), None);
         assert_eq!(row.within(35..99).len(), 5, "as many as it has");
         assert!(row.within(99..120).is_empty());
+    }
+}
+
+/// A frame the display lent is shown opaque whatever alpha its client wrote, so
+/// every way of reading it says so: one picture, wherever it is shown from.
+#[test]
+fn a_lent_frame_reads_opaque_whatever_alpha_it_carries() {
+    let source = painted();
+    for format in [DisplayFormat::Rgba8888, DisplayFormat::Bgra8888] {
+        let mode = packed(format);
+        let mut bytes = frame_for(&mode);
+        encode(&source, &mut bytes, &mode, whole(), &SERIAL).expect("encode");
+        let len = bytes.len();
+        let buffer = BufferId::new(3).expect("an id");
+        let lent = SharedFrame::lent(Arc::new(Held(bytes)), len, buffer).expect("held");
+        let frame = ClientFrame::new(lent, &mode).expect("a whole frame");
+        assert_eq!(frame.frame().lies_in(), Some(buffer));
+        for y in 0..HEIGHT {
+            let row = frame.row(y);
+            let opaque: Vec<Pixel> = (0..WIDTH)
+                .map(|x| Pixel {
+                    a: u8::MAX,
+                    ..sample(x, y)
+                })
+                .collect();
+            assert_eq!(read(row), opaque, "{format:?} row {y}");
+            assert_eq!(row.pixel(5), Some(opaque[5]));
+            assert_eq!(row.leading_opaque(), WIDTH as usize);
+            assert_eq!(row.leading_translucent(), 0);
+            assert_eq!(row.translucent_ends(), None);
+            assert_eq!(row.within(3..9).leading_opaque(), 6);
+        }
+        let mut laid = frame_for(&mode);
+        let order = ChannelOrder::for_format(format).expect("an order");
+        let target = (laid.as_mut_slice(), mode.stride_bytes as usize, order);
+        let region = Region::from(Rect::new(0, 0, WIDTH, HEIGHT));
+        assert_eq!(frame.lay_judged_into(target, &region, &SERIAL), Ok(true));
+        assert!(laid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&[_, _, _, a]| a == u8::MAX));
     }
 }
 

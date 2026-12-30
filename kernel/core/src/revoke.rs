@@ -26,7 +26,7 @@
 
 use alloc::sync::Arc;
 
-use tairix_abi::hwtree::{HwResource, HwResourceKind};
+use tairix_abi::hwtree::{HwResourceKind, ShareTerms};
 use tairix_abi::{Errno, IrqHandle, Signal};
 use tairix_kernel_irq::{IrqController, IrqTable, ReleaseOutcome};
 use tairix_kernel_sec::ProcessId;
@@ -163,24 +163,26 @@ impl Revoker<'_> {
     }
 
     /// Settle `holder`'s revoked grant for shared region `region`, returning
-    /// whether its mappings were left in place. One that cannot be withdrawn
-    /// stops none of the others being.
+    /// whether its mappings were left in place, as each is whose kind a grant
+    /// it still holds allows. One that cannot be withdrawn stops none of the
+    /// others being.
     fn withdraw_region(
         &self,
         holder: ProcessId,
         space: Option<&ProcessSpace>,
         region: u64,
     ) -> Result<bool, Errno> {
-        let (live, covered) = {
+        let (live, maps, maps_into_device) = {
             let aspaces = self.aspaces.read();
-            let covered = aspaces.grant_covers(holder, &HwResource::shared(region));
-            (aspaces.region_conferred_live(region), covered)
+            let holds = |allow: fn(ShareTerms) -> bool| aspaces.holds_region(holder, region, allow);
+            (
+                aspaces.region_conferred_live(region),
+                holds(ShareTerms::maps),
+                holds(ShareTerms::maps_into_device),
+            )
         };
         if !live {
             crate::sharedreg::retire(region);
-            return Ok(true);
-        }
-        if covered {
             return Ok(true);
         }
         let mut outcome = Ok(true);
@@ -191,12 +193,14 @@ impl Revoker<'_> {
         };
         // Its device goes on reading and writing the region where it is mapped
         // one, whatever becomes of the holder's own memory.
-        let mut after = None;
-        while let Some(place) = crate::sharedreg::next_device_place(holder, region, after) {
-            withdrawn(self.unmap_device(holder, place));
-            after = Some(place);
+        if !maps_into_device {
+            let mut after = None;
+            while let Some(place) = crate::sharedreg::next_device_place(holder, region, after) {
+                withdrawn(self.unmap_device(holder, place));
+                after = Some(place);
+            }
         }
-        if let Some(space) = space {
+        if let Some(space) = space.filter(|_| !maps) {
             while let Some(base) = crate::sharedreg::mapping_of(holder, region) {
                 withdrawn(self.unmap_mapping(holder, space, base, region));
             }
@@ -849,6 +853,42 @@ mod tests {
         assert_eq!(unmapped, Err(Errno::DeviceFault));
         assert_eq!(*fx.kills.0.lock().unwrap(), [m.holder]);
         let_go(m, machine);
+    }
+
+    /// A grant for a device alone keeps what its holder's device was mapped,
+    /// and the region its node confers from being retired, while the holder's
+    /// own mapping goes with the grant that allowed it.
+    #[test]
+    fn a_region_still_held_for_a_device_is_withdrawn_from_its_holder_alone() {
+        let fx = Fixture::new();
+        let m = map_through_node_7(&fx);
+        let machine = Machine::new();
+        let place = crate::sharedreg::map_device(
+            &m.holder_fac,
+            m.holder,
+            (m.region, 1),
+            machine.device(1, tairix_abi::DmaCoherence::Snooped),
+            (0, tairix_abi::driver::DmaAccess::ReadWrite),
+        )
+        .expect("mapped");
+        let for_a_device = HwResource::shared_on(m.region, ShareTerms::Device);
+        fx.aspaces
+            .write()
+            .mint_node_grant(m.holder, for_a_device, 8)
+            .expect("recorded");
+
+        assert_eq!(fx.revoker(&m.holder_fac).revoke(&[7]).killed, 1);
+        assert_eq!(crate::sharedreg::mapping_of(m.holder, m.region), None);
+        assert!(!translates(&m.holder_space, m.holder_va));
+        assert_eq!(
+            crate::sharedreg::next_device_place(m.holder, m.region, None),
+            Some(place)
+        );
+        assert!(!crate::sharedreg::is_retired(m.region));
+
+        assert_eq!(fx.revoker(&m.holder_fac).revoke(&[8]).killed, 0);
+        assert!(crate::sharedreg::is_retired(m.region), "nothing confers it");
+        let_go(&m, machine);
     }
 
     #[test]

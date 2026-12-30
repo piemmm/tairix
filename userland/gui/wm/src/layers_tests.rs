@@ -27,7 +27,7 @@ use crate::tests::{
 use crate::window::Window;
 use crate::{Compositor, Presentation, WindowFrame, WindowId, WindowSizeState};
 
-use super::Source;
+use super::{Backing, Baked, Layer, Source};
 
 const BLUE: Color = Color::rgb(0, 0, 255);
 const RED: Color = Color::rgb(255, 0, 0);
@@ -37,7 +37,10 @@ struct Buffer {
     id: BufferId,
     width: u32,
     height: u32,
+    /// As the CPUs that draw in it have it.
     bytes: Vec<u8>,
+    /// As the engine reads it, past their caches.
+    memory: Vec<u8>,
 }
 
 /// What a mock cursor plane refuses.
@@ -63,27 +66,31 @@ enum PlaneOp {
 
 /// A layer engine that composites each stack it is handed over the frame,
 /// premultiplied *over* at the scan-out's 8 bits, as a device does.
-struct MockEngine {
+pub(crate) struct MockEngine {
     mode: DisplayMode,
-    caps: AccelCaps,
+    pub(crate) caps: AccelCaps,
     cursor: Option<CursorCaps>,
     ready: bool,
     next: u32,
-    room: usize,
+    pub(crate) room: usize,
     buffers: Vec<Buffer>,
     frame: Vec<u8>,
-    screen: Vec<u8>,
+    pub(crate) screen: Vec<u8>,
     stacks: Vec<(bool, Vec<AccelLayer>)>,
     /// The base's damage the last layered present carried.
     base_damage: Vec<DamageRect>,
     frames: usize,
-    refusal: Option<DriverError>,
+    pub(crate) refusal: Option<DriverError>,
+    /// What was settled of its buffers, in turn, where a test asks.
+    settled: Option<Vec<Vec<Rect>>>,
+    /// How many settlings it refuses yet.
+    refusals: usize,
     /// Most layers over the base it composites at once.
-    deepest: usize,
+    pub(crate) deepest: usize,
     /// Stacks it was asked to show, taken or not.
     stacks_asked: usize,
     /// Buffers it was asked for, given or not.
-    allocs_asked: usize,
+    pub(crate) allocs_asked: usize,
 
     plane: Vec<PlaneOp>,
     plane_up: bool,
@@ -107,7 +114,7 @@ const CAPS: AccelCaps = AccelCaps {
 };
 
 impl MockEngine {
-    fn new(mode: DisplayMode) -> Self {
+    pub(crate) fn new(mode: DisplayMode) -> Self {
         let len = (mode.stride_bytes * mode.height_px) as usize;
         Self {
             mode,
@@ -123,6 +130,8 @@ impl MockEngine {
             base_damage: Vec::new(),
             frames: 0,
             refusal: None,
+            settled: None,
+            refusals: 0,
             deepest: usize::MAX,
             stacks_asked: 0,
             allocs_asked: 0,
@@ -144,11 +153,36 @@ impl MockEngine {
     }
 
     /// Frames shown so far, composited or stacked.
-    fn shown(&self) -> usize {
+    pub(crate) fn shown(&self) -> usize {
         self.frames + self.stacks.len()
     }
 
-    fn with_cursor(mut self) -> Self {
+    /// A buffer of its own holding `bytes`, as wide as its output: what it lends a
+    /// client to draw in.
+    pub(crate) fn lend(&mut self, bytes: Vec<u8>) -> BufferId {
+        let id = BufferId::new(self.next).expect("an id");
+        self.next += 1;
+        self.buffers.push(Buffer {
+            id,
+            width: self.mode.width_px,
+            height: self.mode.height_px,
+            memory: bytes.clone(),
+            bytes,
+        });
+        id
+    }
+
+    /// Buffers it holds, lent ones among them.
+    pub(crate) fn held(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// Whether the last stack lay over a base.
+    pub(crate) fn based(&self) -> bool {
+        self.stacks.last().is_some_and(|(based, _)| *based)
+    }
+
+    pub(crate) fn with_cursor(mut self) -> Self {
         self.cursor = Some(CursorCaps {
             max_width_px: 64,
             max_height_px: 64,
@@ -175,7 +209,7 @@ impl MockEngine {
     }
 
     /// The last stack, without the base.
-    fn layers(&self) -> &[AccelLayer] {
+    pub(crate) fn layers(&self) -> &[AccelLayer] {
         let (based, stack) = self.stacks.last().expect("a layered present");
         if *based {
             &stack[1..]
@@ -199,7 +233,7 @@ impl MockEngine {
         let Some(buffer) = self.buffer(layer.buffer) else {
             panic!("a layer names a buffer the engine never allocated");
         };
-        let (bw, bytes) = (buffer.width as usize, buffer.bytes.clone());
+        let (bw, bytes) = (buffer.width as usize, buffer.memory.clone());
         let stride = self.mode.stride_bytes as usize;
         for ly in 0..layer.dst_height_px {
             for lx in 0..layer.dst_width_px {
@@ -213,11 +247,14 @@ impl MockEngine {
                 }
                 let sx = (layer.src.x + lx * layer.src.width_px / layer.dst_width_px) as usize;
                 let sy = (layer.src.y + ly * layer.src.height_px / layer.dst_height_px) as usize;
-                let src = bytes[(sy * bw + sx) * 4..(sy * bw + sx) * 4 + 4]
-                    .iter()
-                    .map(|&channel| faded(channel, layer.opacity));
+                let texel = (sy * bw + sx) * 4;
+                let mut src: [u8; 4] = bytes[texel..texel + 4].try_into().expect("a pixel");
+                if layer.opaque {
+                    src[3] = u8::MAX;
+                }
+                let src = src.map(|channel| faded(channel, layer.opacity));
                 let at = y as usize * stride + x as usize * 4;
-                let keep = 255 - u32::from(faded(bytes[(sy * bw + sx) * 4 + 3], layer.opacity));
+                let keep = 255 - u32::from(src[3]);
                 for (under, laid) in self.screen[at..at + 4].iter_mut().zip(src) {
                     let blended = u32::from(laid) + (u32::from(*under) * keep + 127) / 255;
                     *under = u8::try_from(blended.min(255)).expect("a channel");
@@ -289,11 +326,13 @@ impl LayerPresenter for MockEngine {
         }
         let id = BufferId::new(self.next).ok_or(DriverError::NoSpace)?;
         self.next += 1;
+        let zeroed = vec![0; (width_px * height_px * 4) as usize];
         self.buffers.push(Buffer {
             id,
             width: width_px,
             height: height_px,
-            bytes: vec![0; (width_px * height_px * 4) as usize],
+            memory: zeroed.clone(),
+            bytes: zeroed,
         });
         Ok(id)
     }
@@ -312,11 +351,40 @@ impl LayerPresenter for MockEngine {
         self.buffer(id).is_some()
     }
 
+    fn reads(&self, id: BufferId) -> bool {
+        let named =
+            |(_, stack): &(bool, Vec<AccelLayer>)| stack.iter().any(|layer| layer.buffer == id);
+        self.stacks.last().is_some_and(named)
+    }
+
     fn pixels(&mut self, id: BufferId) -> Option<(&mut [u8], u32)> {
         self.buffers
             .iter_mut()
             .find(|buffer| buffer.id == id)
             .map(|buffer| (buffer.bytes.as_mut_slice(), buffer.width * 4))
+    }
+
+    fn settle(&mut self, id: BufferId, drawn: &[Rect]) -> Result<(), DriverError> {
+        let buffer = self.buffers.iter_mut().find(|buffer| buffer.id == id);
+        let buffer = buffer.ok_or(DriverError::NotFound)?;
+        if let Some(left) = self.refusals.checked_sub(1) {
+            self.refusals = left;
+            return Err(DriverError::DeviceFault);
+        }
+        let at = |x: i32, y: i32| {
+            let (x, y) = (usize::try_from(x), usize::try_from(y));
+            (y.expect("within it") * buffer.width as usize + x.expect("within it")) * 4
+        };
+        for rect in drawn {
+            for y in rect.top()..rect.bottom() {
+                let row = at(rect.left(), y)..at(rect.right(), y);
+                buffer.memory[row.clone()].copy_from_slice(&buffer.bytes[row]);
+            }
+        }
+        if let Some(settled) = &mut self.settled {
+            settled.push(drawn.to_vec());
+        }
+        Ok(())
     }
 
     fn present_layers(
@@ -339,6 +407,10 @@ impl LayerPresenter for MockEngine {
             let buffer = self
                 .buffer(layer.buffer)
                 .expect("a buffer the engine allocated");
+            assert!(
+                buffer.bytes == buffer.memory,
+                "drawn in and never settled: {layer:?}"
+            );
             layer.validate(&self.caps, buffer.width, buffer.height)?;
         }
         self.base_damage.clear();
@@ -394,6 +466,7 @@ impl LayerPresenter for MockEngine {
                 dst_width_px: self.mode.width_px,
                 dst_height_px: self.mode.height_px,
                 opacity,
+                opaque: false,
             });
         }
         stack.extend_from_slice(layers);
@@ -483,9 +556,17 @@ fn composited(
     c
 }
 
+/// `layer`'s own buffers, where it is baked into them.
+fn baked(layer: &Layer) -> &Baked {
+    match &layer.backing {
+        Backing::Baked(baked) => baked,
+        Backing::Named(_) => panic!("a layer naming a frame has none"),
+    }
+}
+
 /// Every channel of `shown` within `slack` of `expected`: an engine blends
 /// without the dither the software composite rounds with.
-fn assert_close(shown: &[u8], expected: &[u8], slack: u8) {
+pub(crate) fn assert_close(shown: &[u8], expected: &[u8], slack: u8) {
     assert_eq!(shown.len(), expected.len());
     for (at, (a, b)) in shown.iter().zip(expected).enumerate() {
         assert!(
@@ -811,13 +892,14 @@ fn a_flattened_layer_is_encoded_by_the_pass_that_composes_it() {
                 .find(|layer| layer.window() == Some(top))
         })
         .expect("the flattened layer");
-    let next = layer.target().expect("a buffer to show next");
+    let baked = baked(layer);
+    let next = baked.target().expect("a buffer to show next");
     assert!(
-        layer.held[next].stale.is_empty(),
+        baked.held[next].stale.is_empty(),
         "the composed pixel is already in the buffer shown next"
     );
     assert!(
-        layer.held[1 - next].stale.contains(Point::new(1, 4)),
+        baked.held[1 - next].stale.contains(Point::new(1, 4)),
         "and owed to the buffer on screen"
     );
 }
@@ -2708,6 +2790,115 @@ fn a_refused_layered_frame_is_owed_to_the_next_present() {
     );
 }
 
+/// Paint `at` of a client's picture in `colour`, which is all that changes of it.
+fn fill(colour: Color, at: Rect) -> impl FnOnce(&mut Surface, &mut Region) {
+    move |picture, changed| {
+        let (left, top) = (at.left().unsigned_abs(), at.top().unsigned_abs());
+        picture.with_clip(left, top, at.width, at.height, |tile| tile.fill(colour));
+        changed.add(at);
+    }
+}
+
+/// A layer is settled where a present drew in the buffer it names and nowhere else: what
+/// that buffer lacked, with what it missed while the other was shown.
+#[test]
+fn a_layer_is_settled_where_it_was_drawn_and_nowhere_else() {
+    let output = mode(32, 24);
+    let mut c = new_compositor(output, BLUE).expect("compositor");
+    let window = add_client_window(&mut c, Point::new(4, 4), &opaque(10, 10, RED));
+    let mut engine = MockEngine::new(output);
+    engine.settled = Some(Vec::new());
+    c.present(&mut engine).expect("presents");
+    let places = [
+        Rect::new(1, 1, 3, 3),
+        Rect::new(6, 6, 3, 3),
+        Rect::new(0, 5, 2, 2),
+    ];
+    for place in places {
+        present_sized(&mut c, window, (10, 10), fill(GREEN, place)).expect("shown");
+        c.present(&mut engine).expect("presents");
+    }
+    c.present(&mut engine).expect("presents nothing");
+    let both = |first: Rect, second: Rect| {
+        let mut both = Region::from(first);
+        both.add(second);
+        both.rects().to_vec()
+    };
+    let whole = vec![Rect::new(0, 0, 10, 10)];
+    let wanted = vec![
+        whole.clone(),
+        whole,
+        both(places[0], places[1]),
+        both(places[1], places[2]),
+    ];
+    assert_eq!(engine.settled, Some(wanted));
+}
+
+/// What was drawn in a layer and could not be settled is not shown: the display goes on
+/// with what it reads, and the frame is owed whole to the next present.
+#[test]
+fn a_frame_drawn_and_not_settled_is_owed_to_the_next_present() {
+    let output = mode(32, 24);
+    let mut c = new_compositor(output, BLUE).expect("compositor");
+    let window = add_client_window(&mut c, Point::new(4, 4), &opaque(10, 10, RED));
+    let mut engine = MockEngine::new(output);
+    c.present(&mut engine).expect("presents");
+    let before = engine.screen.clone();
+    engine.refusals = usize::MAX;
+    let (first, second) = (Rect::new(1, 1, 3, 3), Rect::new(6, 6, 3, 3));
+    present_sized(&mut c, window, (10, 10), fill(GREEN, first)).expect("shown");
+    assert_eq!(c.present(&mut engine), Err(DriverError::DeviceFault));
+    assert_eq!(engine.stacks.len(), 1);
+    assert_eq!(engine.screen, before);
+    assert!(c.has_damage(), "the frame is still owed");
+    present_sized(&mut c, window, (10, 10), fill(BLUE, second)).expect("shown");
+    assert_eq!(c.present(&mut engine), Err(DriverError::DeviceFault));
+
+    engine.refusals = 0;
+    c.present(&mut engine).expect("presents");
+    assert!(!c.has_damage());
+    let at = |x, y| pixel(&engine.screen, output, x, y);
+    assert_eq!(
+        at(4 + 2, 4 + 2),
+        [0, 255, 0, 255],
+        "drawn before the first refusal"
+    );
+    assert_eq!(at(4 + 7, 4 + 7), [0, 0, 255, 255], "and before the second");
+    assert_eq!(at(4 + 5, 4 + 5), [255, 0, 0, 255]);
+}
+
+/// A piece of a flattened layer not settled as it was composed is settled with the rest
+/// of the layer, for the same frame.
+#[test]
+fn a_piece_not_settled_as_it_is_composed_is_settled_with_the_rest() {
+    let output = mode(32, 24);
+    let scene = |c: &mut Compositor| {
+        let under = add_client_window(c, Point::new(2, 2), &opaque(20, 14, GREEN));
+        let over = c.add_window(Point::new(6, 5), opaque(10, 10, RED));
+        assert!(c.set_opacity(over, 128));
+        under
+    };
+    let change = |c: &mut Compositor, under| {
+        let paint = fill(BLUE, Rect::new(5, 5, 4, 4));
+        present_sized(c, under, (20, 14), paint).expect("shown");
+    };
+    let mut c = new_compositor(output, BLUE).expect("compositor");
+    let under = scene(&mut c);
+    let mut engine = MockEngine::new(output);
+    c.present(&mut engine).expect("presents");
+    for refusals in [0, 1] {
+        change(&mut c, under);
+        engine.refusals = refusals;
+        c.present(&mut engine).expect("presents");
+        assert_eq!(engine.refusals, 0);
+        let expected = software(output, BLUE, |c| {
+            let under = scene(c);
+            change(c, under);
+        });
+        assert_close(&engine.screen, &expected, 1);
+    }
+}
+
 #[test]
 fn a_layered_frame_settles_a_frame_the_display_refused() {
     let output = mode(8, 8);
@@ -2917,9 +3108,12 @@ fn a_layer_with_nothing_baked_refuses_the_present_it_would_be_missing_from() {
         .iter_mut()
         .find(|layer| layer.window() == Some(wide))
         .expect("the wide window's layer");
-    (layer.staged, layer.shown) = (None, None);
     layer.dirty_all();
-    let held: Vec<BufferId> = layer.held.iter().map(|held| held.id).collect();
+    let Backing::Baked(baked) = &mut layer.backing else {
+        panic!("a window of its own pixels is baked");
+    };
+    (baked.staged, baked.shown) = (None, None);
+    let held: Vec<BufferId> = baked.held.iter().map(|held| held.id).collect();
     engine.buffers.retain(|buffer| !held.contains(&buffer.id));
     let plan = c.plan_layers(&engine.caps, false).expect("a plan");
     assert_eq!(
@@ -3103,8 +3297,8 @@ fn a_bake_takes_nothing_from_the_heap() {
         })
     );
     tairix_fuzzseed::meter::refusing_above(0, || {
-        c.bake_free(&mut engine);
-        c.bake_pointer(&mut engine);
+        c.bake_free(&mut engine).expect("settled");
+        c.bake_pointer(&mut engine).expect("settled");
     });
     for source in [Source::Window(id, super::Role::Free), Source::Pointer] {
         let layer = c
@@ -3113,8 +3307,9 @@ fn a_bake_takes_nothing_from_the_heap() {
             .flat_map(|stack| &stack.layers)
             .find(|layer| layer.source == source)
             .expect("its layer");
-        assert!(layer.staged.is_some(), "{source:?} staged");
-        assert_eq!(layer.target(), None, "{source:?} owes nothing");
+        let baked = baked(layer);
+        assert!(baked.staged.is_some(), "{source:?} staged");
+        assert_eq!(baked.target(), None, "{source:?} owes nothing");
     }
 }
 
@@ -3162,7 +3357,7 @@ fn a_free_layer_baked_in_bands_holds_what_a_whole_bake_does() {
         for layer in c.layers.iter_mut().flat_map(|stack| &mut stack.layers) {
             layer.dirty_all();
         }
-        c.bake_free(&mut engine);
+        c.bake_free(&mut engine).expect("settled");
         (snapshot(&engine), runner.dispatches() - before)
     };
     let (whole, _) = baked(1);
@@ -3331,7 +3526,7 @@ fn a_new_scale_leaves_both_buffers_of_a_free_layer_owing_a_whole_bake() {
         })
         .expect("the window keeps its free layer");
     let whole = Rect::new(0, 0, layer.at.width, layer.at.height);
-    for held in &layer.held {
+    for held in &baked(layer).held {
         assert_eq!(held.stale.rects(), [whole]);
     }
 }

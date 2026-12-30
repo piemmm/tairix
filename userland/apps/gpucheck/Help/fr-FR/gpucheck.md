@@ -9,6 +9,8 @@ l'un d'eux, et votre propre noyau de calcul
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -96,6 +98,19 @@ présente une fois par trame jusqu'à ce qu'on appuie sur Échap ou que la
 fenêtre soit fermée, puis indique combien de trames elle a présentées,
 ce qui les a dessinées et si l'écran les a toutes affichées.
 
+Avec `--time`, la commande mesure à la place le temps que met chaque
+GPU : à remplir et à copier 8 MiB de mémoire ; à copier une image de
+1920 sur 1080 pixels vers la mémoire, depuis la mémoire et vers une
+autre image, et à en effacer une ; à poser une surface translucide sur
+une autre, comme le fait le bureau, et à dessiner une image par-dessus
+une autre ; et à faire le plus petit travail possible, soit ce que coûte
+n'importe quel travail. Pour chaque chose, elle affiche combien de temps
+en prend une, la médiane de cinq mesures, et ce que cela fait par
+seconde ; elle nomme ce qu'un GPU n'exécute pas. Aucun temps n'est
+faux : ils servent à comparer un GPU à un autre, ou le même d'une
+version du système à la suivante. Les autres programmes qui dessinent
+pendant ce temps partagent le GPU et rallongent ces temps.
+
 Avec `--shader`, la commande exécute à la place votre propre programme :
 le noyau de calcul contenu dans FILE, écrit en WGSL ou compilé en
 SPIR-V, les deux formes se distinguant par le début du fichier. Le WGSL
@@ -121,6 +136,8 @@ n'a plus rien servi après l'avoir abandonné.
 
 - `--present` — afficher l'image en plein écran et vérifier que l'écran
   a affiché chaque trame présentée.
+- `--time` — mesurer le temps que met chaque GPU servi à remplir,
+  copier, effacer et dessiner.
 - `--shader FILE` — exécuter le noyau de calcul contenu dans FILE, code
   source WGSL ou module SPIR-V, sur chaque GPU servi et sur le
   périphérique logiciel.
@@ -133,6 +150,7 @@ n'a plus rien servi après l'avoir abandonné.
 - `gpucheck` — vérifier chaque GPU servi.
 - `gpucheck --present` — afficher l'image en plein écran ; appuyer sur
   Échap pour arrêter.
+- `gpucheck --time` — mesurer les temps de chaque GPU servi.
 - `gpucheck --shader double.wgsl` — exécuter sur chaque GPU servi un
   noyau WGSL portant sur 256 mots.
 - `gpucheck --shader kernel.spv --words 4096` — exécuter un noyau
@@ -141,16 +159,18 @@ n'a plus rien servi après l'avoir abandonné.
 ## EXIT STATUS
 
 - `0` — chaque GPU servi a concordé avec le périphérique logiciel ; avec
-  `--present`, l'écran a affiché chaque trame présentée ; avec
-  `--shader`, chaque GPU servi a concordé avec le périphérique logiciel
-  sur le noyau.
+  `--present`, l'écran a affiché chaque trame présentée ; avec `--time`,
+  les temps de chaque GPU servi ont été mesurés ; avec `--shader`,
+  chaque GPU servi a concordé avec le périphérique logiciel sur le
+  noyau.
 - `1` — un GPU a différé ou n'a pas pu être joint, aucun GPU n'est
   servi, les GPU servis n'ont pas pu être listés, ou le périphérique
   logiciel n'a pas pu exécuter le travail ; avec `--present`, une trame
   n'a pas été affichée, aucune n'a été présentée, ou la fenêtre ou le
-  périphérique a refusé une étape ; avec `--shader`, le fichier n'a pas
-  pu être lu, le noyau a été refusé, ou un GPU a différé. Une ligne de
-  commande non comprise sort aussi avec `1`.
+  périphérique a refusé une étape ; avec `--time`, un GPU a refusé une
+  partie du travail ; avec `--shader`, le fichier n'a pas pu être lu, le
+  noyau a été refusé, ou un GPU a différé. Une ligne de commande non
+  comprise sort aussi avec `1`.
 
 ## ENVIRONMENT
 

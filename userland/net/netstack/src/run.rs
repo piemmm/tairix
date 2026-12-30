@@ -1322,7 +1322,7 @@ mod program {
         let region: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(base_addr as *mut u8, region_len) };
 
-        let granted = tairix_rt::shm_grant(region_id, endpoint_id);
+        let granted = tairix_rt::shm_grant(region_id, endpoint_id, tairix_abi::ShareTerms::Open);
         // A negative return is the `-errno` encoding; a non-negative one is
         // the minted grant handle.
         let Ok(grant) = u64::try_from(granted) else {

@@ -169,7 +169,13 @@ context's to import (`Error::Usage`). Where the device cannot have the memory �
 it states no such type, or does not reach the region's frames
 (`Error::Unsupported`) — the caller is handed it back, and copies as it would on
 any device. Only a device its driver serves is lent one; the software device and
-Venus state none.
+Venus state none. The driver is granted the region for its device alone
+(`ShareTerms::Device`), so it reads none of it itself.
+
+`Context::map_lent` makes the same of a region the caller was only lent and cannot
+map: a frame of the display's own ([display drivers](../drivers/display.md#frames-lent-to-a-window)).
+It is named rather than handed over, so it answers an `Allocation` with no bytes
+to read, charged, bounded and refused as `map_client`'s is.
 
 A `Buffer` is a span of one allocation, at an offset that is a multiple of the
 device's `buffer_alignment`, made for the `BufferUsage` it states:
@@ -620,12 +626,24 @@ charged to its limit.
   the loop waiting; the worker goes with the swapchain.
 - `idle` says every present made has been finished: none is being filled,
   waits to go, or awaits its fate.
+- A window with the screen to itself may be offered frames of the display's own
+  (`WindowEvent::FramesOffered`), which `event` takes up where the device writes a
+  client's memory: the worker asks the session for them and has the context map
+  each, and from then on presents' copies land in those, in a ring of their own,
+  at the display's own stride. They name the frames after the window's own, and
+  `shown_in_place` says the last presented was one. Taken back
+  (`WindowEvent::FramesTaken`), given another size or released, the window lets
+  them go on the worker, drops what it had drawn in them and not presented, and
+  goes on in its own frames, which lack all of the picture. A device that cannot
+  reach them gives them straight back. The renderer draws in the one image
+  throughout and sees none of it.
 
 A frame reaches its window with the device's own copy and no CPU's where the
 device writes the frames in place, and with one more, the driver's, where it
 does not; the session's decode is the one copy out of the window
 (`docs/src/desktop/session.md`) — made straight into the buffer the display
-scans where the window is promoted (`docs/src/desktop/wm.md`). `gpucheck
+scans where the window is promoted (`docs/src/desktop/wm.md`). In a frame the
+display lent there is none: the device's copy is the last. `gpucheck
 --present` shows a stated scene full screen through a swapchain and checks
 every frame it presented was shown (`docs/src/userland/utilities.md`).
 

@@ -1,17 +1,19 @@
 use super::{
-    decode_buffer_reply, decode_configure_reply, decode_mode_reply, decode_planes_reply,
-    decode_present_reply, decode_stats_reply, encode_buffer_reply, encode_configure_reply,
-    encode_mode_reply, encode_planes_reply, encode_present_reply, encode_stats_reply, BufferGrant,
-    ConfiguredFrames, DamageList, DisplayEvent, DisplayRequest, DisplayStats, GrantedBuffer,
-    LayerList, Planes, PresentReply, BODY_AT, DAMAGE_RECT_LEN, DISPLAY_BUFFER_REPLY_LEN,
-    DISPLAY_CONFIGURE_REPLY_LEN, DISPLAY_EVENT_MAGIC, DISPLAY_MAX_FRAMES, DISPLAY_MODE_REPLY_LEN,
-    DISPLAY_PLANES_REPLY_LEN, DISPLAY_PRESENT_REPLY_LEN, DISPLAY_REQUEST_MAGIC,
-    DISPLAY_STATS_REPLY_LEN, LAYERS_AT, LAYER_LEN, NO_RECT, PRESENT_RECTS_AT, QUERY_REFRESH_AT,
+    decode_buffer_reply, decode_configure_reply, decode_lent_reply, decode_mode_reply,
+    decode_planes_reply, decode_present_reply, decode_stats_reply, encode_buffer_reply,
+    encode_configure_reply, encode_lent_reply, encode_mode_reply, encode_planes_reply,
+    encode_present_reply, encode_stats_reply, BufferGrant, ConfiguredFrames, DamageList,
+    DisplayEvent, DisplayRequest, DisplayStats, GrantedBuffer, LayerList, LentFrame, LentFrames,
+    Planes, PresentReply, BODY_AT, DAMAGE_RECT_LEN, DISPLAY_BUFFER_REPLY_LEN,
+    DISPLAY_CONFIGURE_REPLY_LEN, DISPLAY_EVENT_MAGIC, DISPLAY_LENT_REPLY_LEN, DISPLAY_MAX_FRAMES,
+    DISPLAY_MODE_REPLY_LEN, DISPLAY_PLANES_REPLY_LEN, DISPLAY_PRESENT_REPLY_LEN,
+    DISPLAY_REQUEST_MAGIC, DISPLAY_STATS_REPLY_LEN, LAYERS_AT, LAYER_LEN, NO_RECT,
+    PRESENT_RECTS_AT, QUERY_REFRESH_AT,
 };
 use crate::driver::clock::ClockRate;
 use crate::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageRect, DisplayDeviceReport, DisplayFormat,
-    DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, MAX_ACCEL_LAYERS,
+    DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, LENT_FRAMES, MAX_ACCEL_LAYERS,
     MAX_DAMAGE_RECTS,
 };
 use crate::origin::ProcId;
@@ -84,6 +86,7 @@ fn layer(raw: u32) -> AccelLayer {
         dst_width_px: 60,
         dst_height_px: 80,
         opacity: 200,
+        opaque: false,
     }
 }
 
@@ -117,6 +120,7 @@ fn requests_round_trip() {
             width_px: 64,
             height_px: 32,
         },
+        DisplayRequest::LendFrames { seat_id: 3 },
         DisplayRequest::FreeBuffer {
             seat_id: 3,
             buffer: id(9),
@@ -280,7 +284,7 @@ fn decode_fails_closed_on_malformed_framing() {
         DisplayRequest::from_bytes(&bad_version),
         Err(Errno::AbiVersionUnsupported)
     );
-    for op in [0u8, 13, u8::MAX] {
+    for op in [0u8, 14, u8::MAX] {
         let mut bad_op = good;
         bad_op[6] = op;
         assert_eq!(DisplayRequest::from_bytes(&bad_op), Err(Errno::OutOfRange));
@@ -297,6 +301,7 @@ fn decode_refuses_dirty_reserved_tails() {
         (sample_present(), PRESENT_RECTS_AT + DAMAGE_RECT_LEN),
         (DisplayRequest::QueryStats, 8),
         (DisplayRequest::QueryPlanes { seat_id: 0 }, BODY_AT),
+        (DisplayRequest::LendFrames { seat_id: 0 }, BODY_AT),
         (
             DisplayRequest::AllocBuffer {
                 seat_id: 0,
@@ -316,7 +321,7 @@ fn decode_refuses_dirty_reserved_tails() {
         (sample_layers(0), LAYERS_AT),
         (sample_layers(1), BODY_AT + 4),
         (sample_layers(1), LAYERS_AT + LAYER_LEN),
-        (sample_layers(1), LAYERS_AT + 37),
+        (sample_layers(1), LAYERS_AT + 38),
         (
             DisplayRequest::SetCursor {
                 seat_id: 0,
@@ -401,6 +406,35 @@ fn a_layer_list_is_bounded_and_every_layer_whole() {
             Err(refused),
             "the second layer's field at {at}"
         );
+    }
+}
+
+/// Whether a layer is shown opaque crosses as one byte of two values, and the two
+/// bytes after it stay nought.
+#[test]
+fn a_layer_says_whether_it_is_opaque() {
+    for opaque in [false, true] {
+        let shown = AccelLayer {
+            opacity: u8::MAX,
+            opaque,
+            ..layer(1)
+        };
+        let request = DisplayRequest::PresentLayers {
+            seat_id: 4,
+            layers: LayerList::new(&[shown]).expect("one layer"),
+        };
+        let bytes = request.to_le_bytes();
+        assert_eq!(bytes[LAYERS_AT + 37], u8::from(opaque));
+        assert_eq!(DisplayRequest::from_bytes(&bytes), Ok(request));
+        for (at, value, refused) in [
+            (LAYERS_AT + 37, 2, Errno::OutOfRange),
+            (LAYERS_AT + 38, 1, Errno::BadMagic),
+            (LAYERS_AT + 39, 1, Errno::BadMagic),
+        ] {
+            let mut broken = bytes;
+            broken[at] = value;
+            assert_eq!(DisplayRequest::from_bytes(&broken), Err(refused), "{at}");
+        }
     }
 }
 
@@ -606,6 +640,57 @@ fn buffer_replies_round_trip_and_fail_closed() {
     assert_eq!(decode_buffer_reply(&no_buffer), Err(Errno::OutOfRange));
 }
 
+fn lent() -> LentFrames {
+    LentFrames {
+        stride_bytes: 7680,
+        grantor: grantor(),
+        frames: core::array::from_fn(|index| {
+            let raw = u32::try_from(index).expect("small") + 20;
+            LentFrame {
+                grant: BufferGrant {
+                    buffer: id(raw),
+                    grant: 0x100 + u64::from(raw),
+                },
+                region: 0x9_0000_0000 + u64::from(raw),
+            }
+        }),
+    }
+}
+
+#[test]
+fn lent_replies_round_trip_and_fail_closed() {
+    let good = encode_lent_reply(Ok(lent()));
+    assert_eq!(decode_lent_reply(&good), Ok(lent()));
+    for refused in [Errno::Busy, Errno::NotSupported] {
+        assert_eq!(
+            decode_lent_reply(&encode_lent_reply(Err(refused))),
+            Err(refused)
+        );
+    }
+    assert_eq!(
+        decode_lent_reply(&good[..DISPLAY_LENT_REPLY_LEN - 1]),
+        Err(Errno::BufferTooSmall)
+    );
+    let zeroed = |at: usize, len: usize| {
+        let mut broken = good;
+        broken[at..at + len].fill(0);
+        decode_lent_reply(&broken)
+    };
+    assert_eq!(zeroed(4, 4), Err(Errno::LengthOutOfRange), "no stride");
+    for index in 0..LENT_FRAMES {
+        let at = 8 + 16 + index * 24;
+        assert_eq!(zeroed(at, 4), Err(Errno::OutOfRange), "frame {index}'s id");
+        assert_eq!(zeroed(at + 8, 8), Err(Errno::OutOfRange), "its grant");
+        assert_eq!(zeroed(at + 16, 8), Err(Errno::OutOfRange), "its region");
+        let mut dirty = good;
+        dirty[at + 4] = 1;
+        assert_eq!(decode_lent_reply(&dirty), Err(Errno::BadMagic));
+    }
+    let mut kernel = good;
+    kernel[8..24].copy_from_slice(&ProcId::KERNEL.to_le_bytes());
+    assert_eq!(decode_lent_reply(&kernel), Err(Errno::OutOfRange));
+}
+
 #[test]
 fn present_replies_round_trip_and_fail_closed() {
     for presented in [Presented::Shown, Presented::Queued] {
@@ -661,10 +746,17 @@ fn planes_replies_round_trip_every_shape() {
         Planes {
             accel: Some(caps()),
             cursor: Some(CURSOR),
+            lends: true,
+        },
+        Planes {
+            accel: Some(caps()),
+            cursor: Some(CURSOR),
+            lends: false,
         },
         Planes {
             accel: None,
             cursor: Some(CURSOR),
+            lends: false,
         },
         Planes {
             accel: Some(AccelCaps {
@@ -674,10 +766,12 @@ fn planes_replies_round_trip_every_shape() {
                 ..caps()
             }),
             cursor: None,
+            lends: false,
         },
         Planes {
             accel: None,
             cursor: None,
+            lends: false,
         },
     ] {
         assert_eq!(
@@ -692,13 +786,14 @@ fn a_planes_reply_decode_fails_closed() {
     let good = encode_planes_reply(Ok(Planes {
         accel: Some(caps()),
         cursor: Some(CURSOR),
+        lends: false,
     }));
     assert_eq!(
         decode_planes_reply(&good[..DISPLAY_PLANES_REPLY_LEN - 1]),
         Err(Errno::BufferTooSmall)
     );
     let mut unknown = good;
-    unknown[4] |= 1 << 5;
+    unknown[4] |= 1 << 6;
     assert_eq!(decode_planes_reply(&unknown), Err(Errno::BadMagic));
     for (at, value) in [
         (8usize, 0u32),
@@ -724,10 +819,11 @@ fn a_planes_reply_decode_fails_closed() {
     let none = Planes {
         accel: None,
         cursor: None,
+        lends: false,
     };
     let bare = encode_planes_reply(Ok(none));
     assert_eq!(decode_planes_reply(&bare), Ok(none));
-    for orphan in [1u8 << 1, 1 << 2, 1 << 4] {
+    for orphan in [1u8 << 1, 1 << 2, 1 << 4, 1 << 5] {
         let mut stray = bare;
         stray[4] |= orphan;
         assert_eq!(

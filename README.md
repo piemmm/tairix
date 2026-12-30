@@ -91,6 +91,7 @@ for filesystems, the feature section below.
 | Native display engine (mode setting, several outputs, hotplug, HDMI 2.0 scrambling) | ◐ virtio-gpu | ◐ Pi 4 HVS + HDMI | ◐ virtio-gpu | — |
 | GPU served to programs (`gpu-v1` device channel) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D transfers, images, compute, drawing | ▢ | — |
 | A GPU's picture written straight into the window that shows it, no CPU copying it (`plans/GPU.md` GP9.17) | — | ◐ Pi 4 V3D | — | — |
+| A full-screen GPU picture scanned from where it was drawn, in frames the display lends (`plans/GPU.md` GP9.18) | — | ◐ Pi 4 V3D + HVS | — | — |
 | Shaders a program supplies at run time (WGSL compiled in the sandbox, SPIR-V validated and guarded, held to the software device by `gpucheck --shader` and its differential corpus) | ✓ virtio-gpu Venus | ◐ Pi 4 V3D compute, drawing | ▢ | — |
 | Sandboxed font service (`fontd`, glyph rendering) | ✓ floor | ✓ store | ✓ floor | ▢ |
 | Graphical login screen (`greeter.app`) | ◐ | ◐ | ◐ | ▢ |

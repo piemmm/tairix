@@ -50,10 +50,12 @@ pub mod testkit;
 pub mod winframe;
 
 pub use client::{
-    BufferMapper, DisplayClient, DisplayTransport, FrameRing, OnScreen, RemoteDisplay,
+    BufferMapper, DisplayClient, DisplayTransport, FrameRing, MappedBuffer, OnScreen, RemoteDisplay,
 };
 pub use framebuffer::{Framebuffer, FramebufferConfig};
-pub use memory::{copy_rows, frames_budget, BufferIds, BufferMemory, DeviceBuffer, SharedBuffer};
+pub use memory::{
+    copy_rows, frames_budget, BufferIds, BufferMemory, DeviceBuffer, LendingMemory, SharedBuffer,
+};
 pub use presenter::{Base, BaseFrame, CursorPlane, DrawInPlace, LayerPresenter, Presenter};
 pub use region::{FrameRegion, SharedFrame, ShmMapper};
 #[cfg(feature = "rt")]

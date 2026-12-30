@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tairix_abi::driver::{DmaAccess, DmaReach};
+use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach};
 
 use crate::devres::{DmaAllocFacility, DmaBacking, DmaCarve, MmioMapFacility};
 
@@ -214,12 +214,13 @@ fn a_mapping_undone_leaves_nothing_a_sibling_put_in_the_snapshot() {
             .with_dma_alloc_facility(sibling)
             .with_dma_quarantine(&QUARANTINE);
 
-    let (full, access) = (DmaReach::FULL, DmaAccess::ReadWrite);
+    let full = DmaReach::FULL;
+    let how = (DmaAccess::ReadWrite, DmaCaching::Coherent);
     let calls: [(&str, &dyn Fn() -> SyscallResult); 4] = [
         ("shm_create", &|| h.shm_create(&ctx, 1, 0x2000)),
         ("shm_map", &|| h.shm_map(&ctx, region, 0x2000)),
         ("shm_create_dma", &|| {
-            h.shm_create_dma(&ctx, window, 1, full, access, 0x2000, 0x2008)
+            h.shm_create_dma(&ctx, window, 1, full, how, 0x2000)
         }),
         ("dma_alloc", &|| h.dma_alloc(&ctx, window, 1, full, 0x2000)),
     ];

@@ -7,6 +7,7 @@ use core::cell::Cell;
 use std::vec::Vec;
 
 use tairix_abi::hwlink::{LinkDuty, LinkRequest, LinkRole};
+use tairix_abi::ShareTerms;
 use tairix_fuzzseed::Prng;
 
 use super::*;
@@ -34,7 +35,7 @@ fn resource(rng: &mut Prng) -> HwResource {
     let id = some_id(rng);
     let at = u64::from(id);
     match rng.below(9) {
-        0 | 1 => HwResource::shared(at),
+        0 | 1 => HwResource::shared_on(at, ShareTerms::ALL[rng.below(3)]),
         2 => HwResource::endpoint(endpoint(id)),
         3 => HwResource::request(&LinkRequest::new(endpoint(id), 0, &[], b"tx").unwrap()),
         4 => HwResource::duty(&LinkDuty::new(endpoint(id), None).unwrap()),
@@ -102,6 +103,10 @@ impl Pair {
         let kind = asked.kind().unwrap();
         self.alike(self.table.of_kind(kind), |held| {
             held.resource.kind() == Some(kind)
+        });
+        let region = asked.base();
+        self.alike(self.table.of_region(region), |held| {
+            held.region() == Some(region)
         });
         let id = |kind| matches!(kind, HwResourceKind::Shared | HwResourceKind::Endpoint);
         self.alike(self.table.beside_ids(), |held| {

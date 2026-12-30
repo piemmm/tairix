@@ -13,7 +13,7 @@
 
 use tairix_abi::display_ipc::{DisplayEvent, DISPLAY_ENDPOINT};
 use tairix_abi::driver::display::DisplayMode;
-use tairix_abi::driver::{DmaAccess, DmaReach};
+use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach};
 use tairix_abi::{DriverError, Errno, ProcId, ORIGIN_WIRE_LEN};
 use tairix_rt::shm::{MappedGrant, SharedRegion};
 use tairix_rt::PrivatePort;
@@ -22,9 +22,9 @@ use tairix_abi::driver::display::{DamageRect, DisplayPower};
 use tairix_geometry::Region;
 
 use crate::client::{
-    BufferMapper, DisplayClient, DisplayTransport, FrameRing, OnScreen, RemoteDisplay,
+    BufferMapper, DisplayClient, DisplayTransport, FrameRing, MappedBuffer, OnScreen, RemoteDisplay,
 };
-use crate::memory::{BufferMemory, DeviceBuffer, SharedBuffer};
+use crate::memory::{BufferMemory, DeviceBuffer, LendingMemory, SharedBuffer};
 use crate::presenter::{CursorPlane, DrawInPlace, LayerPresenter, Presenter};
 use crate::region::{FrameRegion, ShmMapper};
 
@@ -34,6 +34,10 @@ pub struct RtShmRegion(MappedGrant);
 impl FrameRegion for RtShmRegion {
     fn bytes(&self) -> &[u8] {
         self.0.bytes()
+    }
+
+    fn settle(&self) -> Result<(), Errno> {
+        self.0.sync(0, self.0.len())
     }
 }
 
@@ -54,6 +58,12 @@ pub struct RtMapping(MappedGrant);
 impl AsMut<[u8]> for RtMapping {
     fn as_mut(&mut self) -> &mut [u8] {
         self.0.bytes_mut()
+    }
+}
+
+impl MappedBuffer for RtMapping {
+    fn settle(&mut self, at: usize, len: usize) -> Result<(), Errno> {
+        self.0.sync(at, len)
     }
 }
 
@@ -97,7 +107,9 @@ impl BufferMemory for RtBufferMemory {
 
 /// Shared memory a display device reads where it lies, carved under its
 /// node's `Dma` grant for a device driving `reach` address bits: the
-/// `shm_create_dma`-backed [`BufferMemory`].
+/// `shm_create_dma`-backed [`BufferMemory`]. Every process that maps it caches it,
+/// since CPUs draw in it, and settles what it drew before a device that snoops none
+/// of them reads it.
 pub struct RtDeviceMemory {
     grant: u64,
     reach: DmaReach,
@@ -115,10 +127,16 @@ impl BufferMemory for RtDeviceMemory {
     type Region = RtDeviceBuffer;
 
     fn create(&mut self, len: usize) -> Result<RtDeviceBuffer, DriverError> {
-        let (region, device) =
-            SharedRegion::create_dma(self.grant, len, self.reach, DmaAccess::ReadWrite)
-                .map_err(DriverError::from_errno)?;
+        let how = (DmaAccess::ReadWrite, DmaCaching::Settled);
+        let (region, device) = SharedRegion::create_dma(self.grant, len, self.reach, how)
+            .map_err(DriverError::from_errno)?;
         Ok(RtDeviceBuffer { region, device })
+    }
+}
+
+impl LendingMemory for RtDeviceMemory {
+    fn lives(&self, id: u64) -> bool {
+        tairix_rt::shm_lives(id)
     }
 }
 
@@ -144,7 +162,10 @@ impl DeviceBuffer for RtDeviceBuffer {
     }
 
     fn with_bytes_mut<R>(&mut self, write: impl FnOnce(&mut [u8]) -> R) -> R {
-        write(self.region.bytes_mut())
+        let written = write(self.region.bytes_mut());
+        // Its own mapping, whole, which the kernel refuses nothing of.
+        let _ = self.region.sync(0, self.region.len());
+        written
     }
 }
 

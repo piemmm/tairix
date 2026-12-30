@@ -648,6 +648,7 @@ const SHAPES: &[&str] = &[
     "2*3+4*5-6 DIV 4 MOD 3^2",
     "-2^2+-A%*-1",
     "1<<2+1>>1",
+    "COSRND(7)*FALSE",
 ];
 
 /// Whether the first operand of `expression` is certainly a string, none
@@ -826,13 +827,26 @@ fn worked(expressions: &[Compared], called: bool) -> String {
     program
 }
 
-/// What `line` prints of a nought whatever its sign, which adding one to it
-/// loses in BASIC VI.
+/// `line` with a nought in it whatever its sign, which adding one to it loses in
+/// BASIC VI: in the number stored and in the one printed each alone, as an `RND`
+/// makes them two draws.
 fn unsigned(line: &str) -> String {
-    match line.strip_prefix("80000000 0 ") {
-        Some(printed) => format!("0 0 {}", printed.trim_start_matches('-')),
-        None => line.to_string(),
+    let stored = line.strip_prefix("80000000 0 ");
+    let line = stored.map_or_else(|| line.to_string(), |printed| format!("0 0 {printed}"));
+    match line.strip_suffix(" -0") {
+        Some(stored) => format!("{stored} 0"),
+        None => line,
     }
+}
+
+#[test]
+fn a_nought_loses_its_sign_in_either_number_alone() {
+    for line in ["0 0 0", "0 0 -0", "80000000 0 0", "80000000 0 -0"] {
+        assert_eq!(unsigned(line), "0 0 0", "{line}");
+    }
+    assert_eq!(unsigned("80000000 0 -3"), "0 0 -3");
+    assert_eq!(unsigned("C0080000 0 -0"), "C0080000 0 0");
+    assert_eq!(unsigned("80000000 1 -10"), "80000000 1 -10");
 }
 
 /// `expressions` worked out in place and by the machine held to one answer.

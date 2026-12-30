@@ -134,9 +134,9 @@ exit let them go, a mapping going once no copy holds it.
 
 ## Memory of the client's own
 
-`MapClient` maps a further region of the client's own, granted to the channel
-as an attachment's is, into one of its contexts, as memory the device itself
-reads and writes: a device whose description states a memory type for it alone.
+`MapClient` maps a further region of the client's own, or one it was only lent,
+granted to the channel's driver for its device alone (`ShareTerms::Device`), into
+one of its contexts, as memory the device itself reads and writes: a device whose description states a memory type for it alone.
 It answers an allocation's id, over which the client makes buffers that
 transfer, so a frame is copied from an image straight into the window that shows
 it, and the server neither copies it nor maps it. It is charged to the context,

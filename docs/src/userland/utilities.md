@@ -1480,9 +1480,10 @@ line: `44001` for one that agrees, at `Info`; `44002` for each thing one differs
 in, at `Error`, each with the GPU's `node` and the text whole in `said`, and
 `said_2` on where one field holds less; `44003` or `44004` where the screen
 showed every frame of `--present` or did not, `in_place` saying whether the
-device wrote every one in the window's own memory; and `44005` with the reason a
-check stopped short. A command line or a kernel's file refused is the caller's
-own, and is only printed.
+device wrote every one in the window's own memory or the display's, and `lent` how
+many were the display's own frames, shown where they were drawn; `44005` with the
+reason a check stopped short; and `44006` for each thing `--time` timed one at. A
+command line or a kernel's file refused is the caller's own, and is only printed.
 
 `gpucheck --present` shows a stated scene instead (`tairix_gpucheck::Scene`):
 an opaque blue ground, a band of colours, a row of checked tiles and the first
@@ -1494,6 +1495,19 @@ frame is shown at another size. The swapchain fills its frames, `Fifo`, until
 `Escape` or a close, the frames' fates are counted, and once the last present
 is finished (`Swapchain::idle`) it prints how many frames it presented and on
 what, and whether every one was shown (`plans/GPU.md` GP6.5).
+
+`gpucheck --time` times each served GPU at stated work instead
+(`tairix_gpucheck::time`, `plans/GPU.md` GP9.19): 8 MiB filled and copied; a
+1920×1080 picture copied out to memory, in from it and to another, and one
+cleared; the desktop's own translucent lay (`tairix_shaders::compose`) over a
+surface that size; one picture drawn over another; and a word filled, waited for
+each time, which is what any work costs from being asked for to being known done.
+A round is as many of one as last 50 ms in one submission, so what asking for them
+and reading the clock cost is little of it. The rounds finding how many that is are
+left out, since a GPU's clocks may still be rising, and the middle of five more is
+told: how long one takes, and the bytes or pixels a second that is. What a GPU
+states it does not run is named. No time is held to be wrong: they compare one GPU,
+or one build of its driver, with another on the same machine.
 
 `gpucheck --shader FILE [--words N]` runs a kernel of the caller's own
 (`plans/GPU.md` GP8): WGSL source, compiled in `lib/sandbox`'s `wgsl` worker,
@@ -1537,10 +1551,13 @@ tairix-gpucheck` holds:
   neighbour's word, each family's workgroup memory to what lowering measures, a
   device whose limits cannot hold a family's workgroups not held to it, and each
   input to answering alike on every device;
+- each thing timed to doing all it says and nothing else, and what is told of it to
+  clocks of the tests' own;
 - each record to the bounds the system log holds it to.
 
 `tests/integration/v3d_check` holds the V3D's driver, run over its GPU model, to
-the whole work and its shapes to every tiling the V3D lays out. The Venus
+the whole work, its shapes to every tiling the V3D lays out, and the driver to
+being timed at everything. The Venus
 verticals hold the virtio-gpu driver's Venus backend to the same comparison,
 every step stated, with no translation unit and behind one translating the GPU,
 and the `gpucheck --shader` vertical hands it an honest kernel in WGSL and
@@ -1553,9 +1570,10 @@ display is a virtio GPU to the scene drawn on the host, its window promoted.
 Manifest: `CAP_GPU`, `CAP_SHM`, `CAP_CONSOLE_WRITE`, `CAP_FS_ACCESS`,
 `CAP_SANDBOX_SPAWN` and `CAP_LOG_EMIT`, all within the session baseline. Exit
 status: `0` every served GPU agreed, with `--present` every frame presented
-was shown, or with `--shader` every served GPU agreed on the kernel; `1` one
-differed or could not be reached, none is served, the list or the software
-device failed, a frame was not shown or none was presented, a step of the
+was shown, with `--time` every served GPU was timed at all it runs, or with
+`--shader` every served GPU agreed on the kernel; `1` one differed, refused some
+of what it was timed at or could not be reached, none is served, the list or the
+software device failed, a frame was not shown or none was presented, a step of the
 window or the device was refused, the kernel's file could not be read or the
 kernel was refused, or a usage error.
 

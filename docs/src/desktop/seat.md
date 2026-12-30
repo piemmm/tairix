@@ -382,7 +382,7 @@ are live (stage D7b):
   `CAP_IPC_BIND_PRIVILEGED`) serving fixed-width, fail-closed requests:
   `Query` (→ the mode and the rate it scans at), `Configure { mode, events port }`,
   `Present { buffer, damage }`, and the layer and pointer requests
-  (`QueryPlanes`, `AllocBuffer`, `FreeBuffer`, `PresentLayers`,
+  (`QueryPlanes`, `AllocBuffer`, `LendFrames`, `FreeBuffer`, `PresentLayers`,
   `SetCursor`, `MoveCursor`, `HideCursor`). Requests carry the seat id
   in-protocol; every reserved tail is zero-checked, and the decoders are
   fuzzed alongside the other ABI decoders.

@@ -352,7 +352,7 @@ fn depths() -> Vec<u8> {
 
 /// The shape of a two-dimensional image a module samples or stores of
 /// `component`.
-const fn flat(component: tairix_spirv::Component, format: ImageFormat) -> ImageShape {
+pub(crate) const fn flat(component: tairix_spirv::Component, format: ImageFormat) -> ImageShape {
     ImageShape {
         dim: Dim::DIM_2D,
         arrayed: false,

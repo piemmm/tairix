@@ -88,7 +88,7 @@ pub mod virtio_mmio;
 pub mod virtio_pci;
 pub mod wlan_channel;
 
-pub use dma::{DmaAccess, DmaHost, DmaReach, DmaSlab, PoolId, SlabEnd, SlabFreeFn};
+pub use dma::{DmaAccess, DmaCaching, DmaHost, DmaReach, DmaSlab, PoolId, SlabEnd, SlabFreeFn};
 pub use exit::{DriverEnding, DriverExit};
 pub use i2c::{I2cAddress, I2cPort};
 pub use mailbox::MailboxChannel;
@@ -1984,6 +1984,11 @@ mod tests {
 
     #[test]
     fn a_dma_access_is_read_or_read_write_and_nothing_else_decodes() {
+        assert_eq!(DmaCaching::ALL.map(DmaCaching::as_u32), [0, 1]);
+        for caching in DmaCaching::ALL {
+            assert_eq!(DmaCaching::from_u32(caching.as_u32()), Some(caching));
+        }
+        assert_eq!(DmaCaching::from_u32(2), None);
         assert_eq!(DmaAccess::ALL.map(DmaAccess::as_u32), [1, 3]);
         for access in DmaAccess::ALL {
             assert_eq!(DmaAccess::from_u32(access.as_u32()), Some(access));

@@ -2347,6 +2347,8 @@ mod program {
                 | WindowEvent::Minimized { .. }
                 | WindowEvent::Shown { .. }
                 | WindowEvent::FramePresented { .. }
+                | WindowEvent::FramesOffered { .. }
+                | WindowEvent::FramesTaken { .. }
                 | WindowEvent::OpenRequested
                 | WindowEvent::FilePicked { .. }
                 | WindowEvent::PickCancelled { .. }
@@ -2443,6 +2445,8 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::AlternateCloseRequested { .. }
             | WindowEvent::AppBarDefault
             | WindowEvent::AppBarMenu { .. }

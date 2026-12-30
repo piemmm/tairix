@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use tairix_abi::gpu::{
     decode_reply, GpuOp, GpuRequest, GpuStatus, RegionSpan, GPU_MAX_REPLY, GPU_MAX_REQUEST,
 };
-use tairix_abi::{Duration64, Errno};
+use tairix_abi::{Duration64, Errno, ShareTerms};
 use tairix_collections::Key;
 use tairix_rt::sync::Mutex;
 use tairix_spirv::{Admitted, SpecValue};
@@ -52,9 +52,9 @@ pub(crate) trait Link: Send + Sync {
     fn write_region(&self, at: usize, data: &[u8]);
     /// Copy `out.len()` bytes at `at` out of the region.
     fn read_region(&self, at: usize, out: &mut [u8]);
-    /// Grant the device the shared region `region` names, answering the
-    /// grant's handle.
-    fn grant(&self, region: u64) -> Result<u64, Errno>;
+    /// Grant the device's driver the shared region `region` names, on `terms`,
+    /// answering the grant's handle.
+    fn grant(&self, region: u64, terms: ShareTerms) -> Result<u64, Errno>;
 }
 
 /// A served device's channel and the client's region.
@@ -142,11 +142,11 @@ impl Remote {
 }
 
 impl Channel {
-    /// Grant the device the shared region `region` names, of the caller's own:
-    /// memory only this process reaches cannot be mapped by the device's.
-    fn grant(&self, region: Option<u64>) -> Result<u64, Error> {
+    /// Grant the device's driver the shared region `region` names, on `terms`:
+    /// memory only this process reaches cannot be mapped by another's.
+    fn grant(&self, region: Option<u64>, terms: ShareTerms) -> Result<u64, Error> {
         let region = region.ok_or(Error::Unsupported)?;
-        self.link.grant(region).map_err(|errno| match errno {
+        self.link.grant(region, terms).map_err(|errno| match errno {
             Errno::OutOfMemory => Error::OutOfMemory,
             _ => Error::Stale,
         })
@@ -491,7 +491,7 @@ impl Host for Remote {
     }
 
     fn attach(&self, region: Option<u64>, len: usize) -> Result<Option<u32>, Error> {
-        let grant = self.channel.grant(region)?;
+        let grant = self.channel.grant(region, ShareTerms::Open)?;
         let ops::Attached { attachment } = self.channel.call(
             GpuOp::Attach,
             &ops::Attach {
@@ -515,7 +515,8 @@ impl Host for Remote {
         region: Option<u64>,
         len: usize,
     ) -> Result<AllocationKey, Error> {
-        let grant = self.channel.grant(region)?;
+        // The device's to use, and never its driver's to read.
+        let grant = self.channel.grant(region, ShareTerms::Device)?;
         self.channel
             .call::<ops::Made>(
                 GpuOp::MapClient,

@@ -487,6 +487,11 @@ fn state_edges_of_different_kinds_are_each_owed() {
             at_ns: 1,
             shown: true,
         },
+        WindowEvent::FramesTaken {
+            window_id: WINDOW,
+            set: 1,
+        },
+        WindowEvent::FramesOffered { window_id: WINDOW },
     ];
     for edge in edges {
         let _ = hold(&mut held, edge);
@@ -518,6 +523,24 @@ fn a_held_shown_edge_is_owed_as_it_last_stood() {
             shown: true,
         }]
     );
+}
+
+/// A window behind on its events as it wins and loses the screen again and again is
+/// owed one offer of the display's frames and one word of those taken: the newest
+/// set, every one before which had gone already.
+#[test]
+fn what_a_window_is_owed_of_lent_frames_does_not_grow() {
+    let mut held = HoldBack::new();
+    let offered = WindowEvent::FramesOffered { window_id: WINDOW };
+    let taken = |set| WindowEvent::FramesTaken {
+        window_id: WINDOW,
+        set,
+    };
+    for set in 1..=3 {
+        let _ = hold(&mut held, taken(set));
+        let _ = hold(&mut held, offered);
+    }
+    assert_eq!(drain_events(&mut held), vec![taken(3), offered]);
 }
 
 /// A window behind on its events is owed one frame's fate however many frames

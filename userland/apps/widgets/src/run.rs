@@ -298,6 +298,8 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::Resized { .. }
             | WindowEvent::RedrawRequested { .. }
             | WindowEvent::ContentReleased { .. }

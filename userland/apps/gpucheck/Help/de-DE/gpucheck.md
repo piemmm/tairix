@@ -9,6 +9,8 @@ was eine davon zeichnet, und einen eigenen Compute-Kernel
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -97,6 +99,19 @@ einmal pro Frame, bis Escape gedrückt oder das Fenster geschlossen wird,
 und gibt dann aus, wie viele Frames er präsentiert hat, womit sie
 gezeichnet wurden und ob der Bildschirm sie alle gezeigt hat.
 
+Mit `--time` misst der Befehl stattdessen, wie lange jede GPU braucht:
+um 8 MiB Speicher zu füllen und zu kopieren; um ein Bild von 1920 mal
+1080 Pixeln in den Speicher, aus dem Speicher und in ein anderes Bild zu
+kopieren und um eines zu löschen; um eine durchscheinende Fläche über
+eine andere zu legen, wie es der Desktop tut, und ein Bild über ein
+anderes zu zeichnen; und für die kleinste Arbeit, die es gibt, also das,
+was jede Arbeit kostet. Für jedes davon gibt er aus, wie lange eines
+dauert, den Median aus fünf Messungen, und wie viel das in der Sekunde
+ergibt; was eine GPU nicht ausführt, nennt er. Keine Zeit ist falsch:
+Die Zeiten dienen dazu, eine GPU mit einer anderen zu vergleichen oder
+dieselbe von einer Systemversion zur nächsten. Andere Programme, die
+währenddessen zeichnen, teilen sich die GPU und verlängern die Zeiten.
+
 Mit `--shader` führt der Befehl stattdessen ein eigenes Programm aus:
 den Compute-Kernel in FILE, in WGSL geschrieben oder zu SPIR-V
 kompiliert, unterschieden daran, wie die Datei beginnt. WGSL wird in
@@ -123,6 +138,8 @@ Anfrage mehr bediente, nachdem sie ihn aufgegeben hatte.
 
 - `--present` — das Bild im Vollbild anzeigen und prüfen, ob der
   Bildschirm alle präsentierten Frames gezeigt hat.
+- `--time` — messen, wie lange jede bereitgestellte GPU zum Füllen,
+  Kopieren, Löschen und Zeichnen braucht.
 - `--shader FILE` — den Compute-Kernel in FILE, WGSL-Quelltext oder ein
   SPIR-V-Modul, auf jeder bereitgestellten GPU und auf dem
   Software-Gerät ausführen.
@@ -135,6 +152,7 @@ Anfrage mehr bediente, nachdem sie ihn aufgegeben hatte.
 - `gpucheck` — jede bereitgestellte GPU prüfen.
 - `gpucheck --present` — das Bild im Vollbild anzeigen; zum Beenden
   Escape drücken.
+- `gpucheck --time` — die Zeiten jeder bereitgestellten GPU messen.
 - `gpucheck --shader double.wgsl` — einen WGSL-Kernel über 256 Wörter
   auf jeder bereitgestellten GPU ausführen.
 - `gpucheck --shader kernel.spv --words 4096` — einen kompilierten
@@ -144,16 +162,17 @@ Anfrage mehr bediente, nachdem sie ihn aufgegeben hatte.
 
 - `0` — jede bereitgestellte GPU stimmte mit dem Software-Gerät überein;
   mit `--present` zeigte der Bildschirm alle präsentierten Frames; mit
+  `--time` wurden die Zeiten jeder bereitgestellten GPU gemessen; mit
   `--shader` stimmte jede bereitgestellte GPU beim Kernel mit dem
   Software-Gerät überein.
 - `1` — eine GPU wich ab oder war nicht erreichbar, keine GPU wird
   bereitgestellt, die bereitgestellten GPUs konnten nicht aufgelistet
   werden, oder das Software-Gerät konnte die Arbeit nicht ausführen;
   mit `--present` wurde ein Frame nicht gezeigt, keiner präsentiert,
-  oder das Fenster oder das Gerät lehnte einen Schritt ab; mit
-  `--shader` konnte die Datei nicht gelesen werden, der Kernel wurde
-  abgelehnt, oder eine GPU wich ab. Eine nicht verstandene Befehlszeile
-  endet ebenfalls mit `1`.
+  oder das Fenster oder das Gerät lehnte einen Schritt ab; mit `--time`
+  lehnte eine GPU einen Teil der Arbeit ab; mit `--shader` konnte die
+  Datei nicht gelesen werden, der Kernel wurde abgelehnt, oder eine GPU
+  wich ab. Eine nicht verstandene Befehlszeile endet ebenfalls mit `1`.
 
 ## ENVIRONMENT
 

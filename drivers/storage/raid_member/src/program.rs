@@ -91,7 +91,11 @@ fn offer(transport: &Transport, node: u32) -> Result<u64, Errno> {
         return Err(Errno::from_syscall(granted));
     }
     let request = transport.offer(
-        tairix_rt::shm_grant(transport.window, RAID_REGISTRY_ENDPOINT),
+        tairix_rt::shm_grant(
+            transport.window,
+            RAID_REGISTRY_ENDPOINT,
+            tairix_abi::ShareTerms::Open,
+        ),
         node,
     )?;
     let mut frame = [0u8; MemberOffer::WIRE_LEN];

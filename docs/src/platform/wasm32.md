@@ -315,4 +315,5 @@ node tests/integration/kernel_arch_boot_wasm32/web/harness.mjs \
 ```
 
 The harness launches the Chrome the pinned puppeteer installed; `--chrome`
-or `PUPPETEER_EXECUTABLE_PATH` names another binary.
+or `PUPPETEER_EXECUTABLE_PATH` names another binary. The gate runs none of them on a
+puppeteer of another version, nor on one Node would find in a folder above.

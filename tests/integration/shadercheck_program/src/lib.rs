@@ -1,7 +1,7 @@
 //! The `shadercheck` fixture's shared vocabulary (`plans/GPU.md` GP8, MG3):
 //! the command word it installs under, the kernels its disk plants and what
-//! `gpucheck --shader` must answer each, and the record the vertical's guest
-//! gate waits on.
+//! `gpucheck --shader` must answer each, what `gpucheck --time` must time, and
+//! the record the vertical's guest gate waits on.
 //!
 //! The fixture, the guest kernel's sink and `tools/xtask` all read this
 //! module, so the kernels planted, the answers expected and the record
@@ -15,10 +15,12 @@ use tairix_log::{EventId, Level};
 /// The command word the fixture bundle is installed under.
 pub const COMMAND: &str = "shadercheck";
 
-/// The record the fixture logs once every kernel was answered as it must be.
+/// The record the fixture logs once every kernel was answered as it must be, and
+/// every GPU timed.
 pub const PASSED: EventId = EventId(4600);
 
-/// The record the fixture logs naming the first kernel answered otherwise.
+/// The record the fixture logs naming the first kernel answered otherwise, or the
+/// timing.
 pub const FAILED: EventId = EventId(4601);
 
 /// [`PASSED`]'s message, which the vertical's script waits on.
@@ -185,6 +187,33 @@ pub const AGREES: &str = "agrees with the software device";
 /// deadline and served on.
 pub const LOST: &str = "each lost the kernel as it ran past its deadline, and served on";
 
+/// What `gpucheck --time` must time every served GPU at, in order.
+pub const TIMED: [&str; 9] = [
+    "the least work there is",
+    "memory filled",
+    "memory copied",
+    "a picture copied out to memory",
+    "a picture copied in from memory",
+    "a picture copied to another",
+    "a picture cleared",
+    "a translucent surface laid over another",
+    "a picture drawn over another",
+];
+
+/// Whether `answer` times each GPU it tells of, and it tells of one, at everything
+/// [`TIMED`] names.
+#[must_use]
+pub fn times_everything(answer: &str) -> bool {
+    let mut told = 0;
+    for line in answer.lines().filter(|line| line.starts_with("gpu ")) {
+        if !(line.contains(TIMED[told % TIMED.len()]) && line.contains(" ms")) {
+            return false;
+        }
+        told += 1;
+    }
+    told > 0 && told.is_multiple_of(TIMED.len())
+}
+
 /// `list`'s words, each little-endian.
 const fn words<const W: usize, const B: usize>(list: [u32; W]) -> [u8; B] {
     let mut bytes = [0; B];
@@ -204,7 +233,25 @@ const fn words<const W: usize, const B: usize>(list: [u32; W]) -> [u8; B] {
 mod tests {
     extern crate std;
 
-    use super::{Expect, CASES, REFUSED_SPIRV};
+    use std::string::String;
+
+    use super::{times_everything, Expect, CASES, REFUSED_SPIRV, TIMED};
+
+    #[test]
+    fn a_gpu_not_timed_at_everything_is_told() {
+        let line = |gpu: u32, what: &str| std::format!("gpu {gpu}: {what}, 1920x1080: 3.025 ms\n");
+        let whole = |gpu| -> String { TIMED.iter().map(|what| line(gpu, what)).collect() };
+        assert!(times_everything(&whole(4)));
+        assert!(times_everything(&(whole(4) + &whole(7))));
+        assert!(!times_everything(""));
+        assert!(!times_everything("gpucheck: no GPU is served\n"));
+        let one_short: String = TIMED[1..].iter().map(|what| line(4, what)).collect();
+        assert!(!times_everything(&one_short));
+        let most: String = TIMED[..8].iter().map(|what| line(4, what)).collect();
+        assert!(!times_everything(&most));
+        let untimed = std::format!("{most}gpu 4: not timed at {}\n", TIMED[8]);
+        assert!(!times_everything(&untimed));
+    }
 
     #[test]
     fn the_refused_module_is_a_module_the_validator_refuses_by_its_capability() {

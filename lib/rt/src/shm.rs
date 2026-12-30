@@ -77,6 +77,25 @@ impl Mapping {
     fn base(&self) -> u64 {
         self.base.as_ptr().addr() as u64
     }
+
+    /// Settle `len` bytes at `at` ([`shm_sync`](crate::shm_sync)).
+    fn sync(&self, at: usize, len: usize) -> Result<(), tairix_abi::Errno> {
+        let end = at
+            .checked_add(len)
+            .filter(|&end| end <= self.len)
+            .ok_or(tairix_abi::Errno::LengthOutOfRange)?;
+        let mut at = at;
+        while at < end {
+            let done = crate::shm_sync(self.base(), at as u64, end - at);
+            let done = usize::try_from(tairix_abi::Errno::syscall_result(done)?).ok();
+            // One that settled nothing would be asked for ever.
+            at = done
+                .filter(|&done| done > 0)
+                .and_then(|done| at.checked_add(done))
+                .ok_or(tairix_abi::Errno::BadMagic)?;
+        }
+        Ok(())
+    }
 }
 
 /// What a map call established, when the kernel did not refuse it.
@@ -142,12 +161,13 @@ impl SharedRegion {
     }
 
     /// Carve and map a `len`-byte region a DMA master driving `reach` address
-    /// bits may reach with `access`, under this driver's `Dma` grant `handle`
-    /// ([`shm_create_dma`](crate::shm_create_dma)), with the address the
+    /// bits may reach with the access `how` says, under this driver's `Dma` grant
+    /// `handle` ([`shm_create_dma`](crate::shm_create_dma)), with the address the
     /// device reaches it at.
     ///
-    /// The mapping's memory type is the device's coherence, for every task
-    /// the region is granted to: no cache maintenance is owed to it.
+    /// Every task the region is granted to caches it as `how` says too: one that is
+    /// coherent is owed no cache maintenance, and one that is settled a
+    /// [`sync`](Self::sync) of what was written before the device reads it.
     /// Dropping the region unmaps it, which tells the kernel the device no
     /// longer reaches it, so it is dropped only once the device has stopped.
     ///
@@ -159,10 +179,14 @@ impl SharedRegion {
         handle: u64,
         len: usize,
         reach: tairix_abi::driver::DmaReach,
-        access: tairix_abi::driver::DmaAccess,
+        how: (
+            tairix_abi::driver::DmaAccess,
+            tairix_abi::driver::DmaCaching,
+        ),
     ) -> Result<(Self, u64), tairix_abi::Errno> {
-        let (mut id, mut device) = (0u64, 0u64);
-        let base = crate::shm_create_dma(handle, len, reach, access, &mut id, &mut device);
+        let mut made = [0; 2];
+        let base = crate::shm_create_dma(handle, len, reach, how, &mut made);
+        let [id, device] = made;
         if base < 0 {
             return Err(tairix_abi::Errno::from_syscall(base));
         }
@@ -223,21 +247,7 @@ impl SharedRegion {
     /// [`tairix_abi::Errno::LengthOutOfRange`] past the region's end, and the
     /// kernel's refusal otherwise.
     pub fn sync(&mut self, at: usize, len: usize) -> Result<(), tairix_abi::Errno> {
-        let end = at
-            .checked_add(len)
-            .filter(|&end| end <= self.mapping.len)
-            .ok_or(tairix_abi::Errno::LengthOutOfRange)?;
-        let mut at = at;
-        while at < end {
-            let done = crate::shm_sync(self.mapping.base(), at as u64, end - at);
-            let done = usize::try_from(tairix_abi::Errno::syscall_result(done)?).ok();
-            // One that settled nothing would be asked for ever.
-            at = done
-                .filter(|&done| done > 0)
-                .and_then(|done| at.checked_add(done))
-                .ok_or(tairix_abi::Errno::BadMagic)?;
-        }
-        Ok(())
+        self.mapping.sync(at, len)
     }
 }
 
@@ -331,6 +341,18 @@ impl MappedGrant {
     /// The mapped bytes, for writing.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.mapping.bytes_mut()
+    }
+
+    /// Settle `len` bytes at `at` as [`SharedRegion::sync`] does. What a device
+    /// wrote there is then what [`bytes`](Self::bytes) reads: the grantor and its
+    /// devices write the region at any moment, so no borrow of it rests on what it
+    /// holds.
+    ///
+    /// # Errors
+    ///
+    /// As [`SharedRegion::sync`].
+    pub fn sync(&self, at: usize, len: usize) -> Result<(), tairix_abi::Errno> {
+        self.mapping.sync(at, len)
     }
 }
 
@@ -578,7 +600,10 @@ mod tests {
             1,
             4096,
             tairix_abi::driver::DmaReach::of::<32>(),
-            tairix_abi::driver::DmaAccess::ReadWrite
+            (
+                tairix_abi::driver::DmaAccess::ReadWrite,
+                tairix_abi::driver::DmaCaching::Settled
+            )
         )
         .is_err());
     }

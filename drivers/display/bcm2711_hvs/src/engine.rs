@@ -14,13 +14,13 @@ use tairix_abi::driver::clock::{self, ClockRate, ClockState};
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, AcceleratedDisplay, AllocatedBuffer, BufferId, CursorCaps, DamageRect,
     Display, DisplayFormat, DisplayMode, DisplayPower, HardwareCursor, Presented, RefreshRate,
-    Scan, Serviced, Timing, MAX_ACCEL_LAYERS,
+    Scan, Serviced, Timing, LENT_FRAMES, MAX_ACCEL_LAYERS,
 };
 use tairix_abi::driver::encoder::{Connector, EncoderOp, Phase, PipeLimits};
 use tairix_abi::driver::mmio::RegisterBlock;
 use tairix_abi::seat::ReleaseSurface;
 use tairix_abi::{Delay, DriverError};
-use tairix_display::{copy_rows, BufferMemory, DeviceBuffer, SharedBuffer};
+use tairix_display::{copy_rows, BufferMemory, DeviceBuffer, LendingMemory, SharedBuffer};
 use tairix_drvrt::Recorder;
 use tairix_inline::ArrayVec;
 use tairix_linkclient::{ClockClient, EncoderClient, LinkCall};
@@ -179,8 +179,8 @@ pub struct Parts<H, V, C: LinkCall, A, D, L> {
     pub console: Option<Surface>,
     /// Where scan-out frames come from.
     pub alloc: A,
-    /// Most bytes one presenter's buffers may hold together: a share of the
-    /// memory the HVS reaches.
+    /// Most bytes one presenter's buffers may hold together, and the frames lent
+    /// beside them: a share of the memory the HVS reaches for each.
     pub budget: usize,
     /// The timed waits a mode set takes.
     pub delay: D,
@@ -196,6 +196,18 @@ struct Shown {
     src: DamageRect,
     dst: (i32, i32, u32, u32),
     opacity: u8,
+    opaque: bool,
+}
+
+impl Shown {
+    /// How its plane blends over those before it.
+    const fn alpha(&self) -> Alpha {
+        if self.opaque {
+            Alpha::Opaque
+        } else {
+            Alpha::Premultiplied(self.opacity)
+        }
+    }
 }
 
 /// A stack's list for one output, built and not yet written.
@@ -253,7 +265,7 @@ pub struct Engine<H, V, C: LinkCall, A: BufferMemory, D, L> {
     refresh: Option<RefreshRate>,
     buffers: Buffers<A::Region>,
     alloc: A,
-    /// Most bytes the presenter's buffers may hold together.
+    /// Most bytes the presenter's buffers may hold together, and the frames lent.
     budget: usize,
     console: Option<Surface>,
     shows: Shows,
@@ -637,12 +649,7 @@ where
                 return Err(DriverError::OutOfRange);
             }
             planes
-                .try_push(plane(
-                    &source,
-                    &place,
-                    (kernel_at()?, base),
-                    Alpha::Premultiplied(layer.opacity),
-                )?)
+                .try_push(plane(&source, &place, (kernel_at()?, base), layer.alpha())?)
                 .map_err(|_| DriverError::OutOfRange)?;
             named
                 .try_push(layer.buffer)
@@ -1389,7 +1396,7 @@ where
     H: RegisterBlock,
     V: RegisterBlock,
     C: LinkCall,
-    A: BufferMemory,
+    A: LendingMemory,
     A::Region: DeviceBuffer,
     D: Delay,
     L: Recorder<Record>,
@@ -1509,6 +1516,7 @@ where
                 src: whole,
                 dst: (0, 0, mode.width_px, mode.height_px),
                 opacity: u8::MAX,
+                opaque: false,
             })
             .map_err(|_| DriverError::OutOfRange)?;
         self.present_stack(stack)
@@ -1574,7 +1582,7 @@ where
     H: RegisterBlock,
     V: RegisterBlock,
     C: LinkCall,
-    A: BufferMemory,
+    A: LendingMemory,
     A::Region: DeviceBuffer,
     D: Delay,
     L: Recorder<Record>,
@@ -1619,10 +1627,22 @@ where
                         layer.dst_height_px,
                     ),
                     opacity: layer.opacity,
+                    opaque: layer.opaque,
                 })
                 .map_err(|_| DriverError::LengthOutOfRange)?;
         }
         self.present_stack(stack)
+    }
+
+    fn lends(&self) -> bool {
+        true
+    }
+
+    fn lend_frames(&mut self) -> Result<[AllocatedBuffer; LENT_FRAMES], DriverError> {
+        let mode = self.surface.ok_or(DriverError::Stale)?;
+        let size = (mode.width_px, mode.height_px);
+        self.buffers
+            .lend(&mut self.alloc, size, mode.stride_bytes, self.budget)
     }
 }
 

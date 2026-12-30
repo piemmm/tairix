@@ -40,7 +40,8 @@
 //! needs to know rather than to how long it was away:
 //!
 //! * A **state edge** (`Focus`, `Resized`, `RedrawRequested`,
-//!   `CloseRequested`, `Minimized`) is a value the app converges on, not an
+//!   `CloseRequested`, `Minimized`, `Shown`, `FramePresented`,
+//!   `FramesOffered`, `FramesTaken`) is a value the app converges on, not an
 //!   occurrence it must witness. A later one overwrites the held one where
 //!   it stands, so one window owes at most one of each.
 //! * A **position sample** (a `Pointer`, or a guest drag's `HostedDrag`,
@@ -104,7 +105,7 @@
 //! is never told is over; the only end left without its press ends one
 //! already delivered, and a key or button is down at most once.
 //!
-//! Folding therefore leaves a window owing at most: six state edges, one
+//! Folding therefore leaves a window owing at most: nine state edges, one
 //! move, one place, one pick conclusion and one authorisation's (a second of
 //! either is refused before it reaches the sink), one move's end, one pointer
 //! lock's start or end, the ends of presses already delivered, of a save
@@ -745,6 +746,8 @@ const fn is_state_edge(event: &WindowEvent) -> bool {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
     )
 }
 

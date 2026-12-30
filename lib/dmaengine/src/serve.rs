@@ -6,7 +6,7 @@
 //! the engine to [`serve`]. Every failure ends the driver with a stable exit
 //! code and its reason logged.
 
-use tairix_abi::driver::dma::{DmaAccess, DmaHost, DmaReach};
+use tairix_abi::driver::dma::{DmaAccess, DmaCaching, DmaHost, DmaReach};
 use tairix_abi::driver::dmaengine::{
     DmaEngine, DmaEngineOp, DMA_ENGINE_MAX_REPLY, DMA_ENGINE_MAX_REQUEST,
 };
@@ -287,15 +287,15 @@ struct Kernel {
 impl ControllerHost for Kernel {
     fn carve(&mut self, bytes: u32) -> Result<Buffer, Errno> {
         let len = usize::try_from(bytes).map_err(|_| Errno::LengthOutOfRange)?;
-        let (mut region, mut bus) = (0, 0);
+        let mut made = [0; 2];
         let base = Errno::syscall_result(tairix_rt::shm_create_dma(
             self.memory,
             len,
             self.reach,
-            DmaAccess::ReadWrite,
-            &mut region,
-            &mut bus,
+            (DmaAccess::ReadWrite, DmaCaching::Coherent),
+            &mut made,
         ))?;
+        let [region, bus] = made;
         Ok(Buffer {
             region,
             base,

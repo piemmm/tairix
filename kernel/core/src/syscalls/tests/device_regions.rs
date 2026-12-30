@@ -1,7 +1,7 @@
 //! Regions another process delegated, mapped into a driver's device.
 
 use tairix_abi::driver::{DmaAccess, DmaReach};
-use tairix_abi::{DmaCoherence, HwResource};
+use tairix_abi::{DmaCoherence, HwResource, ShareTerms};
 use tairix_kernel_iommu_api::conformance::TranslationProbe;
 use tairix_kernel_iommu_api::model::{Behaviour, ModelUnit};
 
@@ -353,6 +353,37 @@ fn a_region_is_mapped_into_a_device_only_as_its_grantor_delegated_it() {
         assert_eq!(answer, Err(refusal), "{what}");
     }
     assert_eq!(world.mapped(), None);
+}
+
+/// A region passed for a device maps into one, and one lent into none: its
+/// holder passes it on.
+#[test]
+fn a_region_is_mapped_into_a_device_only_on_terms_that_allow_it() {
+    let world = World::new();
+    let on = |terms| {
+        let (client, driver) = (ProcessId(world.client), ProcessId(world.driver));
+        let wanted = HwResource::shared_on(world.id, terms);
+        let region = {
+            let mut aspaces = world.aspaces.write();
+            let grantor = ProcId::from_raw(GRANTOR);
+            aspaces.delegate_grant(client, grantor, driver, wanted)
+        }
+        .expect("delegated");
+        let (ctx, context) = (world.ctx(), world.context);
+        world.h.dma_region_map(
+            &ctx,
+            context,
+            region,
+            NAMED,
+            LEN,
+            REACH,
+            DmaAccess::ReadWrite,
+        )
+    };
+    assert_eq!(on(ShareTerms::Lent), Err(Errno::PermissionDenied));
+    assert_eq!(world.mapped(), None);
+    let device = on(ShareTerms::Device).expect("mapped");
+    assert_eq!(world.reaches(device, true), Some(LAID_AT));
 }
 
 /// A region is mapped whole or not at all, at the length its grantor says it

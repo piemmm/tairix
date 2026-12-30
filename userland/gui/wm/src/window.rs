@@ -2,13 +2,13 @@
 
 use core::ops::Range;
 
-use tairix_abi::driver::display::RefreshRate;
+use tairix_abi::driver::display::{BufferId, RefreshRate};
 use tairix_abi::window_ipc::{KeyboardMode, WindowFurniture, WindowView};
 use tairix_abi::Errno;
 use tairix_controls::{
     FrameInsets, FrameRim, TitleBarEvent, WindowActivationState, WindowFrame, WindowSizeState,
 };
-use tairix_display::{ChannelOrder, ClientFrame, FrameRow};
+use tairix_display::{ChannelOrder, ClientFrame, FrameRow, SharedFrame};
 use tairix_icon::IconKind;
 use tairix_input::{InputEvent, Key};
 use tairix_raster::{Body, PixelRows, RoundRect, ShadowRow};
@@ -1087,6 +1087,38 @@ impl Window {
         match &self.content {
             Some(Content::Client(frame)) => Some(frame),
             _ => None,
+        }
+    }
+
+    /// Its client's newest frame, where that lies in memory the display lent.
+    pub(crate) fn lent_frame(&self) -> Option<&SharedFrame> {
+        self.client_frame()
+            .map(ClientFrame::frame)
+            .filter(|frame| frame.is_lent())
+    }
+
+    /// The display's buffer its client's newest frame is, where the display may
+    /// show it as it lies.
+    pub(crate) fn lies_in(&self) -> Option<BufferId> {
+        self.lent_frame().and_then(SharedFrame::lies_in)
+    }
+
+    /// The display shows its client's newest frame where it lies no more.
+    pub(crate) const fn take_lent_back(&mut self) {
+        if let Some(Content::Client(frame)) = &mut self.content {
+            frame.take_back();
+        }
+    }
+
+    /// Show `copy` in place of `of`, its client's newest frame and the same
+    /// picture: nothing where it shows another since.
+    pub(crate) fn replace_lent(&mut self, of: &SharedFrame, copy: SharedFrame) {
+        let same = self.lent_frame().is_some_and(|frame| frame.is_same(of));
+        let Some(Content::Client(frame)) = self.content.as_mut().filter(|_| same) else {
+            return;
+        };
+        if let Ok(moved) = frame.moved_to(copy) {
+            *frame = moved;
         }
     }
 

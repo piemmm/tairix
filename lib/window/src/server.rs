@@ -41,8 +41,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use tairix_abi::desktop::DesktopInfo;
+use tairix_abi::display_ipc::LentFrames;
 use tairix_abi::driver::display::{
-    DamageList, DamageRect, DisplayFormat, DisplayMode, MAX_DAMAGE_RECTS,
+    BufferId, DamageList, DamageRect, DisplayFormat, DisplayMode, LENT_FRAMES, MAX_DAMAGE_RECTS,
 };
 use tairix_abi::origin::{AppIdentity, ProcId};
 use tairix_abi::reply::{encode_status_reply, write_status_reply, STATUS_REPLY_LEN};
@@ -70,6 +71,7 @@ use tairix_abi::window_ipc::{
     WINDOW_OPEN_TARGET_REPLY_MAX, WINDOW_PATH_REPLY_MAX, WINDOW_PICKED_FILE_REPLY_MAX,
     WINDOW_PICKED_NAME_REPLY_MAX, WINDOW_TERRAIN_REPLY_MAX, WINDOW_WALLPAPERS_REPLY_MAX,
 };
+use tairix_abi::window_ipc::{encode_lent_regions_reply, LentRegions, WINDOW_LENT_REPLY_LEN};
 use tairix_abi::window_ipc::{
     encode_riscos_applications_reply, encode_riscos_seen_reply, KeyboardMode, LandingStep,
     RegisteredApplication, RiscOsChoices, RiscOsChoicesChange, RiscOsRole, WindowView,
@@ -108,7 +110,10 @@ pub const WINDOW_REPLY_MAX: usize = {
     }
     wider(
         wider(
-            wider(STATUS_REPLY_LEN, WINDOW_CONNECT_REPLY_LEN),
+            wider(
+                wider(STATUS_REPLY_LEN, WINDOW_LENT_REPLY_LEN),
+                WINDOW_CONNECT_REPLY_LEN,
+            ),
             wider(
                 WINDOW_RISCOS_APPLICATIONS_REPLY_MAX,
                 WINDOW_RISCOS_SEEN_REPLY_LEN,
@@ -160,10 +165,48 @@ pub enum Served {
     /// Answer the call now with this many bytes of the reply buffer.
     Reply(usize),
     /// The answer is withheld: a present whose window holds a frame the
-    /// desktop has yet to show, answered through
-    /// [`WindowServer::send_answers`] once that frame is shown or refused, or
-    /// something supersedes it.
+    /// desktop has yet to show, or whose client may not draw yet into the frame it
+    /// hands over, answered through [`WindowServer::send_answers`] once neither is
+    /// so or something supersedes it; or a client asking for frames of the
+    /// display's, answered with [`WindowServer::lend_frames`].
     Withheld,
+}
+
+/// A client's call for the frames its window was offered, which the host answers,
+/// once: it holds the display they are lent from.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "its caller waits until it is answered"]
+pub struct FramesAsked {
+    /// The window.
+    pub window_id: u64,
+    /// The application whose window it is, which they are granted to.
+    pub owner: ProcId,
+    ticket: u64,
+}
+
+impl FramesAsked {
+    /// Answer it that no frames are lent, for `refused`, carried to its caller
+    /// through `reply`.
+    pub fn refuse(self, refused: Errno, reply: impl FnOnce(u64, &[u8])) {
+        self.answer(Err(refused), reply);
+    }
+
+    fn answer(self, outcome: Result<LentRegions, Errno>, reply: impl FnOnce(u64, &[u8])) {
+        reply(self.ticket, &encode_lent_regions_reply(outcome));
+    }
+}
+
+/// Frames of the display's own lent to a window, which its presents name as the
+/// frames after its region's last.
+struct Lent<R> {
+    set: u64,
+    /// The window's shape at their stride.
+    surface: DisplayMode,
+    frame_len: usize,
+    /// The region each is, and which of the display's buffers.
+    frames: [(Arc<R>, BufferId); LENT_FRAMES],
+    /// Which the display may read still.
+    read: [bool; LENT_FRAMES],
 }
 
 /// Where a carried drag is, as the host reports it ([`WindowServer::report_drag`]).
@@ -1847,10 +1890,18 @@ struct Pending {
     refused: bool,
     /// A frame was refused since the window last showed one.
     reported: bool,
-    /// The ticket of the present that replaced an unshown frame, its answer
-    /// held until the frame it named is shown or refused, or something
-    /// supersedes it.
-    withheld: Option<u64>,
+    /// The present whose answer is held: until the frame it named is shown or
+    /// refused and the one it hands over is read no more, or something supersedes
+    /// it.
+    withheld: Option<Held>,
+}
+
+/// A held present.
+#[derive(Clone, Copy)]
+struct Held {
+    ticket: u64,
+    /// The frame its answer hands its client to draw into.
+    hands: u32,
 }
 
 impl Pending {
@@ -1988,23 +2039,23 @@ impl Outbox {
             .map_err(|_| Errno::OutOfMemory)
     }
 
-    /// Hold `ticket`, `owner`'s present to the window `pending` belongs to,
-    /// the answer it held before falling due now. Answers whether it is held:
-    /// with no room kept for its answer it is not, and is answered at once.
-    fn hold(&mut self, pending: &mut Pending, owner: ProcId, ticket: u64) -> bool {
+    /// Hold `held`, `owner`'s present to the window `pending` belongs to, the
+    /// answer it held before falling due now. Answers whether it is held: with no
+    /// room kept for its answer it is not, and is answered at once.
+    fn hold(&mut self, pending: &mut Pending, owner: ProcId, held: Held) -> bool {
         let room = self.due.capacity() - self.due.len() > self.held;
         self.release(pending, owner);
         if !room {
             return false;
         }
-        pending.withheld = Some(ticket);
+        pending.withheld = Some(held);
         self.held = self.held.saturating_add(1);
         true
     }
 
     /// The answer `pending`, a window of `owner`'s, holds falls due.
     fn release(&mut self, pending: &mut Pending, owner: ProcId) {
-        if let Some(ticket) = pending.withheld.take() {
+        if let Some(Held { ticket, .. }) = pending.withheld.take() {
             self.held = self.held.saturating_sub(1);
             // Room was kept for every held answer, so this never allocates.
             self.due.push_back(Answer { owner, ticket });
@@ -2581,6 +2632,8 @@ struct WindowRecord<R> {
     /// The frame the host shows, until it is shown a later one, or a resize or
     /// a release takes the region it lies in.
     shown: Option<u32>,
+    /// The frames of the display's it was lent, while it has them.
+    lent: Option<Lent<R>>,
     /// A `PickFile` was accepted for this purpose and its conclusion
     /// (`FilePicked`, `FolderPicked`, `PathPicked` or `PickCancelled`) has not been
     /// delivered yet. At most one pick is pending per window; the engine sets
@@ -2659,6 +2712,7 @@ impl<R> WindowRecord<R> {
             placed: false,
             pending: Pending::new(),
             shown: None,
+            lent: None,
             pick_pending: None,
             picked_name: None,
             picked_path: None,
@@ -2901,22 +2955,52 @@ impl<R> WindowRecord<R> {
     }
 
     /// Bytes that stay mapped past a resize of the window, until the host is shown
-    /// a frame of the new region.
+    /// a frame of the new region: those of a region of its own it is shown one of.
     fn kept_by_a_resize(&self) -> u64 {
-        if self.shown.is_some() {
+        if self.shown.is_some_and(|shown| shown < self.frame_count) {
             self.mapped_bytes()
         } else {
             self.replaced_bytes()
         }
     }
 
-    /// Whether the host shows the frame after `named`, the one a present of
-    /// `named` has its client draw into next.
-    fn shows_after(&self, named: u32) -> bool {
+    /// The frame a present of `named` has its client draw into next: the one after
+    /// it of the window's own, or of those it was lent, whichever `named` is one of.
+    fn after(&self, named: u32) -> u32 {
+        let first = if named < self.frame_count {
+            0
+        } else {
+            self.frame_count
+        };
+        let count = if first == 0 {
+            self.frame_count
+        } else {
+            LENT_COUNT
+        };
         let next = named.saturating_add(1);
-        self.shown == Some(if next < self.frame_count { next } else { 0 })
+        if next < first.saturating_add(count) {
+            next
+        } else {
+            first
+        }
+    }
+
+    /// Which of the frames it was lent frame `index` is, where it is one.
+    fn lent_at(&self, index: u32) -> Option<(&Lent<R>, usize)> {
+        let lent = self.lent.as_ref()?;
+        let at = usize::try_from(index.checked_sub(self.frame_count)?).ok()?;
+        (at < LENT_FRAMES).then_some((lent, at))
+    }
+
+    /// Whether the display may read frame `index` still, one it was lent.
+    fn display_reads(&self, index: u32) -> bool {
+        self.lent_at(index).is_some_and(|(lent, at)| lent.read[at])
     }
 }
+
+/// [`LENT_FRAMES`], as frames are counted on the wire.
+#[allow(clippy::cast_possible_truncation)] // A handful.
+const LENT_COUNT: u32 = LENT_FRAMES as u32;
 
 /// The window-channel engine: one instance serves one desktop session.
 pub struct WindowServer<M: ShmMapper> {
@@ -2990,6 +3074,13 @@ pub struct WindowServer<M: ShmMapper> {
     /// The answers to presents held behind a frame not yet shown, and those
     /// due, which [`Self::send_answers`] sends.
     answers: Outbox,
+    /// The window the display's frames were last lent to, which has them while its
+    /// record says so.
+    lent_to: Option<u64>,
+    /// The calls for frames the host is yet to answer, oldest first.
+    frames_asked: VecDeque<FramesAsked>,
+    /// The window whose client last gave the display's frames back.
+    frames_declined: Option<u64>,
 }
 
 impl<M: ShmMapper> WindowServer<M> {
@@ -3017,6 +3108,9 @@ impl<M: ShmMapper> WindowServer<M> {
             client_frame_max,
             unshown: Unshown::NONE,
             answers: Outbox::new(),
+            lent_to: None,
+            frames_asked: VecDeque::new(),
+            frames_declined: None,
         }
     }
 
@@ -3136,13 +3230,19 @@ impl<M: ShmMapper> WindowServer<M> {
                 Err(err) => Served::Reply(write_status_reply(Err(err), reply)),
             };
         }
+        if let WindowRequest::TakeFrames { window_id } = decoded {
+            return match self.ask_frames((caller, ticket), window_id) {
+                Ok(()) => Served::Withheld,
+                Err(err) => Served::Reply(write_status_reply(Err(err), reply)),
+            };
+        }
         let len = self.serve_attested(host, sink, identity, (caller, ticket), &decoded, reply);
         Served::Reply(len)
     }
 
     /// Serve `decoded`, a request from the attested `caller` behind `ticket`
-    /// answered as it is served — every request but a present — writing the
-    /// encoded reply into `reply` and returning its length.
+    /// answered as it is served — every request but a present and a call for
+    /// frames — writing the encoded reply into `reply` and returning its length.
     fn serve_attested(
         &mut self,
         host: &mut dyn WindowHost,
@@ -3343,6 +3443,9 @@ impl<M: ShmMapper> WindowServer<M> {
             }
             WindowRequest::Close { window_id } => {
                 write_status_reply(self.close(host, sink, caller, window_id), reply)
+            }
+            WindowRequest::ReturnFrames { window_id, set } => {
+                write_status_reply(self.return_frames(host, caller, window_id, set), reply)
             }
             WindowRequest::TakeOpenTarget => {
                 let taken = self.take_open_target(caller);
@@ -3930,6 +4033,8 @@ impl<M: ShmMapper> WindowServer<M> {
             | WindowRequest::EndMenu { .. }
             | WindowRequest::OpenAlert { .. }
             | WindowRequest::Present { .. }
+            | WindowRequest::TakeFrames { .. }
+            | WindowRequest::ReturnFrames { .. }
             | WindowRequest::Authorise { .. }
             | WindowRequest::TakeAuthorisedOutput { .. }
             | WindowRequest::Close { .. }
@@ -4569,6 +4674,8 @@ impl<M: ShmMapper> WindowServer<M> {
             record.frame_len = frame_len;
             record.region = Some(Arc::new(region));
             record.shown = None;
+            // Lent for the shape it had.
+            record.lent = None;
             // What was pending named a frame of the region just dropped, and
             // the present held behind it was recorded, so it is answered.
             self.unshown.count_out(&record.pending);
@@ -4589,7 +4696,9 @@ impl<M: ShmMapper> WindowServer<M> {
     /// is held while the host shows that one, until the frame named is shown or
     /// refused, or something supersedes it. One replacing an unshown frame is
     /// held as long, so a client drawing faster than the desktop shows frames
-    /// draws at most two a desktop frame rather than frames nobody sees.
+    /// draws at most two a desktop frame rather than frames nobody sees. A frame
+    /// the window was lent is handed over only once the display reads it no more
+    /// either ([`Self::lent_frames_read`]).
     fn present(
         &mut self,
         (caller, ticket): (ProcId, u64),
@@ -4598,7 +4707,8 @@ impl<M: ShmMapper> WindowServer<M> {
         damage: &DamageList,
     ) -> Result<bool, Errno> {
         let record = owned_window_mut(&mut self.windows, caller, window_id)?;
-        if frame_index >= record.frame_count || serial <= record.pending.serial {
+        let lent = record.lent_at(frame_index).is_some();
+        if !(lent || frame_index < record.frame_count) || serial <= record.pending.serial {
             return Err(Errno::OutOfRange);
         }
         for rect in damage.rects() {
@@ -4613,10 +4723,13 @@ impl<M: ShmMapper> WindowServer<M> {
         // A window whose frames the session released holds no pixels to
         // present. Refusing typed is what lets a client re-attach on its next
         // paint instead of writing into a mapping neither side has.
-        if record.region.is_none() {
+        if record.region.is_none() && !lent {
             return Err(Errno::NotAttached);
         }
-        let held = record.pending.frame.is_some() || record.shows_after(frame_index);
+        let hands = record.after(frame_index);
+        let held = record.pending.frame.is_some()
+            || record.shown == Some(hands)
+            || record.display_reads(hands);
         self.unshown.count_out(&record.pending);
         record.pending.record(
             (frame_index, serial),
@@ -4625,7 +4738,8 @@ impl<M: ShmMapper> WindowServer<M> {
             record.view.as_ref(),
         );
         self.unshown.count_in(&record.pending);
-        Ok(held && self.answers.hold(&mut record.pending, caller, ticket))
+        let answer = Held { ticket, hands };
+        Ok(held && self.answers.hold(&mut record.pending, caller, answer))
     }
 
     /// Show every window's newest presented frame through `host`: once a desktop
@@ -4633,7 +4747,8 @@ impl<M: ShmMapper> WindowServer<M> {
     /// client is held to the same pace with it dark as lit and never stalls
     /// behind it. A refused frame is tried again with each, until it shows or a
     /// later present replaces it. Either way the present held behind the frame
-    /// falls due: it was recorded.
+    /// falls due: it was recorded, unless the display still reads the frame it
+    /// hands over.
     pub fn latch(&mut self, host: &mut dyn FrameHost) {
         if self.unshown.is_empty() {
             return;
@@ -4654,7 +4769,10 @@ impl<M: ShmMapper> WindowServer<M> {
                         }
                     }
                 }
-                self.answers.release(&mut record.pending, record.owner);
+                let hands = record.pending.withheld.map(|held| held.hands);
+                if !hands.is_some_and(|hands| record.display_reads(hands)) {
+                    self.answers.release(&mut record.pending, record.owner);
+                }
             }
             unshown.count_in(&record.pending);
         }
@@ -4670,7 +4788,10 @@ impl<M: ShmMapper> WindowServer<M> {
         (frame, index): (&SharedFrame, u32),
     ) -> Result<(), Errno> {
         let pending = &record.pending;
-        host.window_presented(window_id, &record.surface, frame, &pending.damage)?;
+        let surface = record
+            .lent_at(index)
+            .map_or(&record.surface, |(lent, _)| &lent.surface);
+        host.window_presented(window_id, surface, frame, &pending.damage)?;
         record.shown = Some(index);
         if let Some(view) = record
             .view
@@ -4727,6 +4848,11 @@ impl<M: ShmMapper> WindowServer<M> {
         record: &WindowRecord<M::Region>,
         frame_index: u32,
     ) -> Result<SharedFrame, Errno> {
+        if let Some((lent, at)) = record.lent_at(frame_index) {
+            let (region, buffer) = &lent.frames[at];
+            let region: Arc<dyn FrameRegion> = region.clone();
+            return SharedFrame::lent(region, lent.frame_len, *buffer);
+        }
         let region: Arc<dyn FrameRegion> = record.region.clone().ok_or(Errno::NotAttached)?;
         let base = (frame_index as usize)
             .checked_mul(record.frame_len)
@@ -5862,6 +5988,205 @@ impl<M: ShmMapper> WindowServer<M> {
         closed
     }
 
+    /// Record `caller`'s call `ticket` for the frames its window `window_id` was
+    /// offered, for the host to answer.
+    fn ask_frames(&mut self, (caller, ticket): (ProcId, u64), window_id: u64) -> Result<(), Errno> {
+        let record = owned_window(&self.windows, caller, window_id)?;
+        if record.lent.is_some()
+            || self
+                .frames_asked
+                .iter()
+                .any(|ask| ask.window_id == window_id)
+        {
+            return Err(Errno::AlreadyExists);
+        }
+        self.frames_asked
+            .try_reserve(1)
+            .map_err(|_| Errno::OutOfMemory)?;
+        self.frames_asked.push_back(FramesAsked {
+            window_id,
+            owner: caller,
+            ticket,
+        });
+        Ok(())
+    }
+
+    /// The oldest call for frames the host has yet to answer. The host takes them
+    /// after every serve, each answered with [`Self::lend_frames`] or
+    /// [`FramesAsked::refuse`], so a caller waits on nothing else.
+    pub fn take_frames_asked(&mut self) -> Option<FramesAsked> {
+        self.frames_asked.pop_front()
+    }
+
+    /// Answer `asked` with `lent`, frames of the display's laid out as `surface`
+    /// but for their stride, which the window's presents may name from now on as set
+    /// `set`: the answer carried to its caller through `reply`. The host has granted
+    /// each frame's region to the window's owner.
+    ///
+    /// # Errors
+    ///
+    /// Why they were not lent, which `reply` is told too: the window closed or
+    /// changed shape since it asked, another window has the display's frames, or
+    /// they could not be mapped.
+    pub fn lend_frames(
+        &mut self,
+        asked: FramesAsked,
+        (set, lent): (u64, &LentFrames),
+        surface: &DisplayMode,
+        reply: impl FnOnce(u64, &[u8]),
+    ) -> Result<(), Errno> {
+        let outcome = self.lend((asked.window_id, asked.owner), (set, lent), surface);
+        asked.answer(outcome, reply);
+        outcome.map(|_| ())
+    }
+
+    /// [`Self::lend_frames`] to window `window_id` of `owner`, answering what its
+    /// caller is told.
+    fn lend(
+        &mut self,
+        (window_id, owner): (u64, ProcId),
+        (set, lent): (u64, &LentFrames),
+        surface: &DisplayMode,
+    ) -> Result<LentRegions, Errno> {
+        if self.frames_lent().is_some() {
+            return Err(Errno::Busy);
+        }
+        owned_window(&self.windows, owner, window_id)?;
+        if !self.shaped_as(window_id, surface) {
+            return Err(Errno::Stale);
+        }
+        let surface = DisplayMode {
+            stride_bytes: lent.stride_bytes,
+            ..*surface
+        };
+        let frame_len = frame_bytes(&surface, None)?;
+        let mut map = |frame: &tairix_abi::display_ipc::LentFrame| {
+            let grant = &frame.grant;
+            let region = self.mapper.map(lent.grantor, grant.grant, frame_len)?;
+            Ok::<_, Errno>((Arc::new(region), grant.buffer))
+        };
+        let [first, second, third] = &lent.frames;
+        let frames = [map(first)?, map(second)?, map(third)?];
+        let record = owned_window_mut(&mut self.windows, owner, window_id)?;
+        record.lent = Some(Lent {
+            set,
+            surface,
+            frame_len,
+            frames,
+            read: [false; LENT_FRAMES],
+        });
+        self.lent_to = Some(window_id);
+        Ok(LentRegions {
+            set,
+            stride_bytes: lent.stride_bytes,
+            regions: lent.frames.map(|frame| frame.region),
+        })
+    }
+
+    /// The window the display's frames are lent to and the set they are: none once
+    /// it closed, changed shape, gave them back or had them taken.
+    #[must_use]
+    pub fn frames_lent(&self) -> Option<(u64, u64)> {
+        let window_id = self.lent_to?;
+        let set = self.windows.get(&window_id)?.lent.as_ref()?.set;
+        Some((window_id, set))
+    }
+
+    /// Take the display's frames back from the window that has them, telling its
+    /// client so: a present naming one is refused from now on, and one that was yet
+    /// to be shown is dropped unseen, its window and serial answered for the host to
+    /// tell its fate.
+    pub fn take_frames_back(&mut self, sink: &mut dyn EventSink) -> Option<(u64, u64)> {
+        let (window_id, set) = self.frames_lent()?;
+        let dropped = self.end_loan(window_id);
+        // A client that takes no event has gone, or is torn down for it.
+        let _ = self.deliver_event(sink, &WindowEvent::FramesTaken { window_id, set });
+        dropped.map(|serial| (window_id, serial))
+    }
+
+    /// Take `caller`'s window `window_id`'s set `set` of the display's frames as it
+    /// gives them back.
+    fn return_frames(
+        &mut self,
+        host: &mut dyn WindowHost,
+        caller: ProcId,
+        window_id: u64,
+        set: u64,
+    ) -> Result<(), Errno> {
+        let record = owned_window(&self.windows, caller, window_id)?;
+        if record.lent.as_ref().is_none_or(|lent| lent.set != set) {
+            return Err(Errno::NotFound);
+        }
+        self.frames_declined = Some(window_id);
+        if let Some(serial) = self.end_loan(window_id) {
+            host.frames_dropped(window_id, serial);
+        }
+        Ok(())
+    }
+
+    /// The window whose client gave the display's frames back since last asked: its
+    /// device does not draw in them.
+    pub fn take_frames_declined(&mut self) -> Option<u64> {
+        self.frames_declined.take()
+    }
+
+    /// Whether window `window_id`'s frames are ones the display could show as they
+    /// lie, laid out as `mode`: of its size and encoding, carrying no view.
+    #[must_use]
+    pub fn shaped_as(&self, window_id: u64, mode: &DisplayMode) -> bool {
+        let shape = |mode: &DisplayMode| (mode.width_px, mode.height_px, mode.format);
+        self.windows
+            .get(&window_id)
+            .is_some_and(|record| record.view.is_none() && shape(&record.surface) == shape(mode))
+    }
+
+    /// Window `window_id` has none of the display's frames any more: the present
+    /// naming one that was yet to be shown, by its serial, is dropped, and any answer
+    /// held behind them falls due.
+    fn end_loan(&mut self, window_id: u64) -> Option<u64> {
+        self.lent_to = None;
+        let record = self.windows.get_mut(&window_id)?;
+        record.lent = None;
+        let own = record.frame_count;
+        let lent = |index: Option<u32>| index.is_some_and(|index| index >= own);
+        if lent(record.shown) {
+            record.shown = None;
+        }
+        if lent(record.pending.withheld.map(|held| held.hands)) {
+            self.answers.release(&mut record.pending, record.owner);
+        }
+        if !lent(record.pending.frame) {
+            return None;
+        }
+        self.unshown.count_out(&record.pending);
+        let dropped = record.pending.dropped();
+        record.pending.clear();
+        dropped
+    }
+
+    /// Bring which of the lent frames the display may read still up to date, as
+    /// `reads` answers for the buffer each is: after every present it is handed and
+    /// every latch it reports, so a frame is handed to the client that draws in it
+    /// only once the display is done with it.
+    pub fn lent_frames_read(&mut self, reads: impl Fn(BufferId) -> bool) {
+        let Some(record) = self.lent_to.and_then(|id| self.windows.get_mut(&id)) else {
+            return;
+        };
+        let Some(lent) = &mut record.lent else {
+            return;
+        };
+        for (read, (_, buffer)) in lent.read.iter_mut().zip(&lent.frames) {
+            *read = reads(*buffer);
+        }
+        // One refused is tried again with a frame the desktop composes, which its
+        // client's next present may be what brings.
+        let unshown = record.pending.frame.is_some() && !record.pending.refused;
+        let hands = record.pending.withheld.map(|held| held.hands);
+        if !unshown && hands.is_some_and(|hands| !record.display_reads(hands)) {
+            self.answers.release(&mut record.pending, record.owner);
+        }
+    }
+
     /// Unmap window `window_id`'s frame region, keeping the window itself:
     /// the bytes given back, or zero if it holds none (or the id is unknown).
     ///
@@ -5887,6 +6212,7 @@ impl<M: ShmMapper> WindowServer<M> {
         // Dropping the region is the unmap: the mapper owns that side.
         record.region = None;
         record.shown = None;
+        record.lent = None;
         self.unshown.count_out(&record.pending);
         let dropped = record.pending.dropped();
         record.pending.clear();
@@ -5914,6 +6240,7 @@ impl<M: ShmMapper> WindowServer<M> {
         }
         // Its calls ended with it, so nothing it was owed has anyone to take it.
         self.answers.forget(client);
+        self.frames_asked.retain(|asked| asked.owner != client);
         if self.ranges_held.remove(&client).is_some() {
             self.ranges.retain(|_, (owner, _)| *owner != client);
         }

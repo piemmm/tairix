@@ -324,8 +324,7 @@ fn cached_memory_is_cleaned_before_a_device_that_snoops_none_can_read_it() {
         region.client,
         machine.blind(),
         3,
-        0,
-        DmaAccess::ReadWrite,
+        (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
         &mut Unpublished,
     )
     .expect("carved");
@@ -445,6 +444,28 @@ fn an_unconfirmed_unmap_is_kept_for_a_later_one_to_confirm() {
         assert_eq!(machine.freed(), 2, "by its driver's end: {by_end}");
         assert_eq!(machine.reserved.load(Ordering::Relaxed), 0);
     }
+}
+
+/// A carve its driver let go of lasts until its unit confirms the device lost it.
+#[test]
+fn a_carve_let_go_of_lives_until_its_unit_confirms_it_gone() {
+    let machine = Machine::new();
+    let driver = process();
+    let made = create_dma(
+        machine,
+        driver,
+        machine.blind(),
+        1,
+        (0, DmaAccess::ReadWrite, DmaCaching::Coherent),
+        &mut Unpublished,
+    )
+    .expect("carved");
+    machine.confirms(false);
+    drop(unmap(machine, driver, made.base_va, &mut Unpublished).expect("unmapped"));
+    assert_eq!((lives(driver, made.id), machine.freed()), (true, 0));
+    machine.confirms(true);
+    retry_unconfirmed(machine, driver);
+    assert_eq!((lives(driver, made.id), machine.freed()), (false, 1));
 }
 
 /// A driver whose end its unit cannot confirm leaves what its device may reach
@@ -601,6 +622,42 @@ fn what_a_device_wrote_is_settled_where_it_lies() {
     assert_eq!(reclaim_process(machine, region.driver), 0);
     drop(unmap(machine, region.client, region.base, &mut Unpublished).expect("unmapped"));
     assert_eq!(machine.freed(), 2, "each settling gave its hold back");
+}
+
+/// A carve its processes cache is settled for the device it was made for by whichever of
+/// them drew in it. Where the device snoops, or none of them caches it, there is nothing
+/// to settle.
+#[test]
+fn a_carve_its_processes_cache_is_settled_for_its_own_device() {
+    for (coherence, caching, settles) in [
+        (DmaCoherence::Unsnooped, DmaCaching::Settled, true),
+        (DmaCoherence::Unsnooped, DmaCaching::Coherent, false),
+        (DmaCoherence::Snooped, DmaCaching::Settled, false),
+    ] {
+        let machine = Machine::new();
+        let (driver, presenter) = (process(), process());
+        let made = create_dma(
+            machine,
+            driver,
+            machine.device(1, coherence),
+            2,
+            (0, DmaAccess::ReadWrite, caching),
+            &mut Unpublished,
+        )
+        .expect("carved");
+        let (base, _) =
+            map(machine, presenter, made.id, usize::MAX, &mut Unpublished).expect("mapped");
+        machine.taken();
+        for (process, base) in [(presenter, base), (driver, made.base_va)] {
+            assert_eq!(sync(machine, process, base, (PAGE, PAGE)), Ok(PAGE));
+            let cleaned = settles.then_some(Event::Cleaned(DRAWN_AT + PAGE, PAGE_SIZE));
+            let wanted: Vec<Event> = cleaned.into_iter().collect();
+            assert_eq!(machine.taken(), wanted, "{coherence:?} {caching:?}");
+        }
+        assert_eq!(reclaim_process(machine, presenter), 0);
+        drop(unmap(machine, driver, made.base_va, &mut Unpublished).expect("unmapped"));
+        assert_eq!(machine.freed(), 1);
+    }
 }
 
 /// A device's writes lie past the caches however long it is gone: its driver
@@ -996,8 +1053,7 @@ fn a_carve_its_unit_could_not_confirm_gone_is_freed_once_it_can() {
             driver,
             machine.blind(),
             3,
-            0,
-            access,
+            (0, access, DmaCaching::Coherent),
             &mut Unpublished,
         )
         .expect("carved");
@@ -1034,8 +1090,7 @@ fn a_driver_s_end_finds_the_carve_its_unit_is_being_asked_for() {
         driver,
         machine.blind(),
         3,
-        0,
-        access,
+        (0, access, DmaCaching::Coherent),
         &mut Unpublished,
     )
     .expect("carved");
@@ -1063,8 +1118,7 @@ fn a_carve_let_go_on_a_full_heap_is_freed() {
         driver,
         machine.blind(),
         3,
-        0,
-        access,
+        (0, access, DmaCaching::Coherent),
         &mut Unpublished,
     )
     .expect("carved");

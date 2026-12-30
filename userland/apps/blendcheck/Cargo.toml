@@ -28,6 +28,8 @@ path = "src/run.rs"
 tairix-abi = { path = "../../../lib/abi", version = "=0.0.0" }
 # The scan-out byte order and the presenter a display is driven through.
 tairix-display = { path = "../../../lib/display", version = "=0.0.0" }
+# The area the glass is drawn in, as the display is told of it.
+tairix-geometry = { path = "../../../lib/geometry", version = "=0.0.0" }
 # The desktop's own blend and dither, so the software panes are the
 # compositor's arithmetic rather than a copy of it.
 tairix-raster = { path = "../../../lib/raster", version = "=0.0.0" }

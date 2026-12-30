@@ -214,6 +214,7 @@ impl Pattern {
             dst_width_px: pane.width_px,
             dst_height_px: pane.height_px,
             opacity: u8::MAX,
+            opaque: false,
         }
     }
 }

@@ -2139,13 +2139,13 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::SHM_GRANT,
         name: "shm_grant",
-        arg_count: 2,
+        arg_count: 3,
         args: [
-            // The shared-region id the caller owns, then the call-endpoint
-            // id whose serving task receives the map grant.
+            // The shared-region id the caller holds, the call-endpoint id
+            // whose serving task receives the grant, and its `ShareTerms`.
             AbiType::Handle,
             AbiType::IpcEndpoint,
-            AbiType::Unit,
+            AbiType::U32,
             AbiType::Unit,
             AbiType::Unit,
             AbiType::Unit,
@@ -3215,13 +3215,14 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         arg_count: 6,
         args: [
             // The `Dma` grant handle, the byte length, the address bits the
-            // device drives, the device's access (`DmaAccess`), then the out
-            // pointers for the region id and the device address.
+            // device drives, the device's access (`DmaAccess`), how the
+            // region's mappings are cached (`DmaCaching`), then the out
+            // pointer for the region id and the device address.
             AbiType::Handle,
             AbiType::Len,
             AbiType::U32,
             AbiType::U32,
-            AbiType::UserPtr,
+            AbiType::U32,
             AbiType::UserPtr,
         ],
         // The base virtual address of the caller's mapping, or `-errno`.
@@ -4112,15 +4113,16 @@ pub const SYSCALLS: &[SyscallSpec] = &[
     SyscallSpec {
         number: SyscallNumber::SHM_GRANT_TO,
         name: "shm_grant_to",
-        arg_count: 3,
+        arg_count: 4,
         args: [
-            // The region id, then the recipient's attested `ProcId` and its
-            // length: a process that binds no endpoint is reached only by
-            // naming it, and an instance names one process for all time.
+            // The region id, the recipient's attested `ProcId` and its
+            // length, then its `ShareTerms`: a process that binds no endpoint
+            // is reached only by naming it, and an instance names one process
+            // for all time.
             AbiType::Handle,
             AbiType::UserPtr,
             AbiType::Len,
-            AbiType::Unit,
+            AbiType::U32,
             AbiType::Unit,
             AbiType::Unit,
         ],
@@ -4509,6 +4511,23 @@ pub const SYSCALLS: &[SyscallSpec] = &[
         // The bytes settled, or `-errno`.
         ret: AbiType::U64,
         // Only the caller's own mapping, as `shm_unmap`, once a frame.
+        required_capability: None,
+        audit: false,
+    },
+    SyscallSpec {
+        number: SyscallNumber::SHM_LIVES,
+        name: "shm_lives",
+        arg_count: 1,
+        args: [
+            AbiType::Handle,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+            AbiType::Unit,
+        ],
+        ret: AbiType::Errno,
+        // A query of the caller's own carves, which decides nothing.
         required_capability: None,
         audit: false,
     },

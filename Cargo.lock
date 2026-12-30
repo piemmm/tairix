@@ -1281,6 +1281,7 @@ dependencies = [
  "tairix-abi",
  "tairix-buildcfg",
  "tairix-display",
+ "tairix-geometry",
  "tairix-help",
  "tairix-raster",
  "tairix-rt",

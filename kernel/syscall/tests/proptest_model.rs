@@ -451,7 +451,13 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
-    fn shm_grant(&self, _c: &CallerContext<'_>, _region: u64, _endpoint: u64) -> SyscallResult {
+    fn shm_grant(
+        &self,
+        _c: &CallerContext<'_>,
+        _region: u64,
+        _endpoint: u64,
+        _terms: tairix_abi::ShareTerms,
+    ) -> SyscallResult {
         self.bump();
         Ok(0)
     }
@@ -528,9 +534,11 @@ impl SyscallHandlers for CountingHandlers {
         _handle: u64,
         _len: usize,
         _reach: tairix_abi::driver::DmaReach,
-        _access: tairix_abi::driver::DmaAccess,
-        _id_out: u64,
-        _device_out: u64,
+        _how: (
+            tairix_abi::driver::DmaAccess,
+            tairix_abi::driver::DmaCaching,
+        ),
+        _out: u64,
     ) -> SyscallResult {
         self.bump();
         Ok(0)
@@ -567,6 +575,10 @@ impl SyscallHandlers for CountingHandlers {
         self.bump();
         Ok(0)
     }
+    fn shm_lives(&self, _c: &CallerContext<'_>, _region: u64) -> SyscallResult {
+        self.bump();
+        Ok(0)
+    }
     fn shm_grant_peer(
         &self,
         _c: &CallerContext<'_>,
@@ -583,6 +595,7 @@ impl SyscallHandlers for CountingHandlers {
         _region: u64,
         _recipient: u64,
         _recipient_len: usize,
+        _terms: tairix_abi::ShareTerms,
     ) -> SyscallResult {
         self.bump();
         Ok(0)

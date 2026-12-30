@@ -19,16 +19,22 @@
 //! `tests/integration/package-lock.json` pins, with the Chrome it installs;
 //! a host lacking either fails loudly before the matrix rather than skipping.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::Context;
 
 /// Rust target every wasm32 vertical is built for.
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
-/// Loads puppeteer and checks the browser the harnesses launch can be run:
-/// the one `PUPPETEER_EXECUTABLE_PATH` names, else the one puppeteer installed.
-const BROWSER_PROBE: &str = "import { accessSync, constants } from 'node:fs'; \
+/// Checks that the puppeteer beside the harnesses is the one their lockfile pins —
+/// Node would take another from any directory above — and that the browser they launch
+/// can be run: the one `PUPPETEER_EXECUTABLE_PATH` names, else the one it installed.
+const BROWSER_PROBE: &str = "import { accessSync, constants, readFileSync } from 'node:fs'; \
+     const read = (path) => JSON.parse(readFileSync(path, 'utf8')); \
+     const { version } = read('node_modules/puppeteer/package.json'); \
+     const pinned = read('package-lock.json').packages['node_modules/puppeteer'].version; \
+     if (version !== pinned) throw new Error(`puppeteer ${version}, where ${pinned} is pinned`); \
      const { default: puppeteer } = await import('puppeteer'); \
      accessSync(process.env.PUPPETEER_EXECUTABLE_PATH || await puppeteer.executablePath(), \
      constants.X_OK);";
@@ -110,6 +116,15 @@ pub(crate) const VERTICALS: &[Vertical] = &[
     },
 ];
 
+/// The [`BROWSER_PROBE`] of the harnesses in `dir`, resolving what they do.
+fn browser_probe(dir: &Path) -> Command {
+    let mut probe = Command::new("node");
+    probe
+        .current_dir(dir)
+        .args(["--input-type=module", "-e", BROWSER_PROBE]);
+    probe
+}
+
 /// The wasm32 verticals and the triple they build for.
 ///
 /// The lint gate (`super::target_clippy`) reads the same enrolment table the
@@ -133,14 +148,9 @@ pub fn prepare(ctx: &Context) -> Result<(), String> {
              ones the puppeteer tests/integration/package-lock.json pins"
         )
     })?;
-    // Resolved as the harnesses resolve it, from beside them, down to the
-    // browser they launch, so a missing one fails here with its remedy rather
-    // than mid-matrix.
-    let mut puppeteer = std::process::Command::new("node");
-    puppeteer
-        .current_dir(ctx.workspace_root.join("tests").join("integration"))
-        .args(["--input-type=module", "-e", BROWSER_PROBE]);
-    ctx.run("test --wasm (puppeteer)", puppeteer)
+    // A missing one fails here with its remedy rather than mid-matrix.
+    let harnesses = ctx.workspace_root.join("tests").join("integration");
+    ctx.run("test --wasm (puppeteer)", browser_probe(&harnesses))
         .map_err(|why| {
             format!(
                 "{why}; the browser harnesses need the puppeteer \
@@ -186,13 +196,13 @@ fn run_harness(ctx: &Context, vertical: &Vertical) -> Result<(), String> {
 }
 
 /// The harness command that runs `vertical` against its built module.
-pub(crate) fn harness_command(ctx: &Context, vertical: &Vertical) -> std::process::Command {
+pub(crate) fn harness_command(ctx: &Context, vertical: &Vertical) -> Command {
     let wasm: PathBuf = ctx
         .target_dir()
         .join(WASM_TARGET)
         .join("debug")
         .join(vertical.artifact);
-    let mut cmd = std::process::Command::new("node");
+    let mut cmd = Command::new("node");
     cmd.current_dir(&ctx.workspace_root)
         .arg(ctx.workspace_root.join(vertical.harness))
         .arg("--wasm")
@@ -202,8 +212,54 @@ pub(crate) fn harness_command(ctx: &Context, vertical: &Vertical) -> std::proces
 
 #[cfg(test)]
 mod tests {
-    use super::VERTICALS;
+    use std::fs;
+
+    use super::{browser_probe, VERTICALS};
     use crate::commands::feature_lane::workspace_manifests;
+
+    /// The harnesses run on the puppeteer their lockfile pins, installed beside them:
+    /// another version, or one Node would find further up, is refused.
+    #[test]
+    fn only_the_pinned_puppeteer_beside_the_harnesses_will_do() {
+        for (version, beside, passes) in [
+            ("2.1.0", true, true),
+            ("2.0.9", true, false),
+            ("2.1.0", false, false),
+        ] {
+            let above = tairix_fuzzseed::scratch::Scratch::under(
+                &std::env::temp_dir(),
+                "xtask-wasm-browser",
+            );
+            let harnesses = above.path().join("harnesses");
+            let holder = if beside { &harnesses } else { above.path() };
+            let held = holder.join("node_modules/puppeteer");
+            fs::create_dir_all(&harnesses).expect("the harnesses' folder");
+            fs::create_dir_all(&held).expect("a package's folder");
+            let write = |path: std::path::PathBuf, text: String| {
+                fs::write(path, text).expect("written");
+            };
+            let pin = r#"{"packages":{"node_modules/puppeteer":{"version":"2.1.0"}}}"#;
+            write(harnesses.join("package-lock.json"), pin.to_owned());
+            write(
+                held.join("package.json"),
+                format!(
+                    r#"{{"name":"puppeteer","version":"{version}","type":"module","main":"index.js"}}"#
+                ),
+            );
+            let browser = "export default { executablePath: () => process.execPath };";
+            write(held.join("index.js"), browser.to_owned());
+            let probed = browser_probe(&harnesses)
+                .env_remove("PUPPETEER_EXECUTABLE_PATH")
+                .output()
+                .expect("node runs");
+            assert_eq!(
+                probed.status.success(),
+                passes,
+                "{version}, beside: {beside}: {}",
+                String::from_utf8_lossy(&probed.stderr)
+            );
+        }
+    }
 
     /// Every wasm32 vertical crate is enrolled, so none is linted and run by
     /// no stage.

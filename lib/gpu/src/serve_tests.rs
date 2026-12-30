@@ -15,7 +15,7 @@ use tairix_abi::gpu::{
     MAX_CLIENT_CONTEXTS,
 };
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::{Duration64, Errno, ProcId};
+use tairix_abi::{Duration64, Errno, ProcId, ShareTerms};
 
 use super::{Channel, Region, Server};
 use crate::device_tests::{buffer, contents, context, memory, over, queue, region, submit};
@@ -330,7 +330,7 @@ impl Link for TestLink {
         self.bytes.read(at, out);
     }
 
-    fn grant(&self, region: u64) -> Result<u64, Errno> {
+    fn grant(&self, region: u64, _: ShareTerms) -> Result<u64, Errno> {
         Ok(region)
     }
 }

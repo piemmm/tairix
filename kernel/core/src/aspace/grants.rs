@@ -296,6 +296,11 @@ impl TaskGrants {
             .filter(|grant| grant.resource.covers(wanted))
     }
 
+    /// The live grants of shared region `region`, on whatever terms.
+    pub(super) fn of_region(&self, region: u64) -> impl Iterator<Item = &Grant> + '_ {
+        self.standing([named(HwResourceKind::Shared, region)])
+    }
+
     /// The live grants of `kind`.
     pub(super) fn of_kind(&self, kind: HwResourceKind) -> impl Iterator<Item = &Grant> + '_ {
         self.standing([whole(kind as u16)])

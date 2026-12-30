@@ -8,7 +8,9 @@
 //!
 //! * **Free** — a window baked alone over nothing: content, furniture, corner
 //!   coverage and shadow. The engine blends whatever of it is not opaque, and
-//!   moving it is a new destination, not a composite.
+//!   moving it is a new destination, not a composite. Where its client drew its
+//!   newest frame in memory the display lent it, the layer is that frame, named
+//!   where it lies.
 //! * **Frost** — beneath a frosted window's free layer, opaque, what its own
 //!   pixels are blended over: its retained field, the blur over a rectangle
 //!   larger than the window, with the window's shape mixed at its corners, of
@@ -32,6 +34,7 @@
 //! baked into the other, so it never reads a buffer being written. A frame
 //! with nothing new presents nothing.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use tairix_abi::driver::display::{
@@ -70,6 +73,9 @@ enum Role {
     /// layer: the engine enlarges it from the picture's size, which the layer
     /// holds, to the placement it shows.
     View,
+    /// The window's newest frame, in memory the display lent its client: named
+    /// where it lies, opaque.
+    AsItLies,
 }
 
 impl Role {
@@ -125,6 +131,65 @@ impl Shape {
 struct Held {
     id: BufferId,
     stale: Region,
+}
+
+/// Where the engine reads a layer's pixels.
+enum Backing {
+    /// Buffers of the layer's own.
+    Baked(Box<Baked>),
+    /// A frame its window's client drew.
+    Named(BufferId),
+}
+
+/// A layer's own two buffers, baked into in turn.
+struct Baked {
+    held: [Held; 2],
+    /// The buffer the engine shows, once one was presented.
+    shown: Option<usize>,
+    /// The buffer baked for the next present, while it is not yet shown.
+    staged: Option<usize>,
+}
+
+impl Baked {
+    /// The buffer the next present names.
+    const fn current(&self) -> Option<usize> {
+        match self.staged {
+            Some(staged) => Some(staged),
+            None => self.shown,
+        }
+    }
+
+    /// The buffer to bake into before the next present; `None` when the one
+    /// it names already holds everything. Never the buffer the engine shows.
+    fn target(&self) -> Option<usize> {
+        match self.current() {
+            Some(current) if self.held[current].stale.is_empty() => None,
+            _ => Some(self.shown.map_or(0, |shown| 1 - shown)),
+        }
+    }
+}
+
+/// The buffer a layer at `at` is baked into for the next present.
+struct Baking<'l> {
+    at: Rect,
+    held: &'l mut Held,
+    target: usize,
+    staged: &'l mut Option<usize>,
+}
+
+impl Baking<'_> {
+    /// Everything it lacked was drawn into it: `engine`'s display is to read it, and
+    /// the next present to name it.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal, which leaves it lacking what it did.
+    fn done(self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
+        engine.settle(self.held.id, self.held.stale.rects())?;
+        self.held.stale.clear();
+        *self.staged = Some(self.target);
+        Ok(())
+    }
 }
 
 /// The least side the pointer's layer is given: a cursor alone fits.
@@ -219,11 +284,7 @@ struct Layer {
     corners: [Rect; 4],
     /// Its buffers' size: a window's own, or what the pointer's is cut from.
     capacity: (u32, u32),
-    held: [Held; 2],
-    /// The buffer the engine shows, once one was presented.
-    shown: Option<usize>,
-    /// The buffer baked for the next present, while it is not yet shown.
-    staged: Option<usize>,
+    backing: Backing,
     /// Where the layer was last presented.
     presented_at: Option<Point>,
     /// The pointer overlay's shape a pointer layer holds.
@@ -249,18 +310,37 @@ impl Layer {
             stale.add(Rect::new(0, 0, at.width, at.height));
             Held { id, stale }
         };
-        Ok(Self {
+        let baked = Baked {
+            held: [all_stale(first), all_stale(second)],
+            shown: None,
+            staged: None,
+        };
+        let backing = Backing::Baked(Box::new(baked));
+        Ok(Self::backed(source, (at, shows), capacity, backing))
+    }
+
+    /// A layer of `source` at `at` showing `shows` of it: `frame`, where it lies.
+    const fn named(source: Source, (at, shows): (Rect, Rect), frame: BufferId) -> Self {
+        let capacity = (at.width, at.height);
+        Self::backed(source, (at, shows), capacity, Backing::Named(frame))
+    }
+
+    const fn backed(
+        source: Source,
+        (at, shows): (Rect, Rect),
+        capacity: (u32, u32),
+        backing: Backing,
+    ) -> Self {
+        Self {
             source,
             at,
             shows,
             corners: [Rect::EMPTY; 4],
             capacity,
-            held: [all_stale(first), all_stale(second)],
-            shown: None,
-            staged: None,
+            backing,
             presented_at: None,
             shape: None,
-        })
+        }
     }
 
     const fn window(&self) -> Option<WindowId> {
@@ -275,6 +355,11 @@ impl Layer {
             Source::Window(_, role) => Some(role),
             Source::Pointer | Source::Desktop => None,
         }
+    }
+
+    /// Whether it is its window alone over nothing, baked or as it lies.
+    const fn is_free(&self) -> bool {
+        matches!(self.role(), Some(Role::Free | Role::AsItLies))
     }
 
     /// Whether the layer's buffers show `at` as they are: a window's exactly,
@@ -292,9 +377,40 @@ impl Layer {
         }
     }
 
+    /// Give its buffers back: a frame it named is another's to free.
     fn free(self, engine: &mut dyn LayerPresenter) {
-        for held in self.held {
-            let _ = engine.free(held.id);
+        if let Backing::Baked(baked) = self.backing {
+            for held in baked.held {
+                let _ = engine.free(held.id);
+            }
+        }
+    }
+
+    /// Owe the engine a change to what it shows: `lacks` adds it to what each of the
+    /// layer's own buffers lacks, and a frame it names is to be named again.
+    fn owe(&mut self, mut lacks: impl FnMut(&mut Region)) {
+        match &mut self.backing {
+            Backing::Baked(baked) => {
+                for held in &mut baked.held {
+                    lacks(&mut held.stale);
+                }
+            }
+            Backing::Named(_) => self.presented_at = None,
+        }
+    }
+
+    /// Whether `engine` holds what the layer's pixels are read from.
+    fn held_by(&self, engine: &dyn LayerPresenter) -> bool {
+        match &self.backing {
+            Backing::Baked(baked) => baked.held.iter().all(|held| engine.holds(held.id)),
+            Backing::Named(frame) => engine.holds(*frame),
+        }
+    }
+
+    /// Name `newest` from the next present on, where it names a frame.
+    const fn name(&mut self, newest: BufferId) {
+        if let Backing::Named(frame) = &mut self.backing {
+            *frame = newest;
         }
     }
 
@@ -310,9 +426,7 @@ impl Layer {
             hit.width,
             hit.height,
         );
-        for held in &mut self.held {
-            held.stale.add(local);
-        }
+        self.owe(|stale| stale.add(local));
     }
 
     /// [`dirty`](Self::dirty) for every pixel of `region`, worked out in
@@ -324,50 +438,63 @@ impl Layer {
             self.at.left().saturating_neg(),
             self.at.top().saturating_neg(),
         );
-        for held in &mut self.held {
-            held.stale.add_region(local);
+        if !local.is_empty() {
+            self.owe(|stale| stale.add_region(local));
         }
     }
 
     fn dirty_all(&mut self) {
         let whole = Rect::new(0, 0, self.at.width, self.at.height);
-        for held in &mut self.held {
-            held.stale.clear();
-            held.stale.add(whole);
-        }
+        self.owe(|stale| {
+            stale.clear();
+            stale.add(whole);
+        });
     }
 
-    /// The buffer the next present names.
-    const fn current(&self) -> Option<usize> {
-        match self.staged {
-            Some(staged) => Some(staged),
-            None => self.shown,
-        }
+    /// The buffer to bake into before the next present, `None` where the one it
+    /// names lacks nothing.
+    fn baking(&mut self) -> Option<Baking<'_>> {
+        let Backing::Baked(baked) = &mut self.backing else {
+            return None;
+        };
+        let target = baked.target()?;
+        Some(Baking {
+            at: self.at,
+            held: &mut baked.held[target],
+            target,
+            staged: &mut baked.staged,
+        })
     }
 
-    /// The buffer to bake into before the next present; `None` when the one
-    /// it names already holds everything. Never the buffer the engine shows.
-    fn target(&self) -> Option<usize> {
-        match self.current() {
-            Some(current) if self.held[current].stale.is_empty() => None,
-            _ => Some(self.shown.map_or(0, |shown| 1 - shown)),
-        }
+    /// Whether the next present is to bake it.
+    fn lacks(&self) -> bool {
+        matches!(&self.backing, Backing::Baked(baked) if baked.target().is_some())
     }
 
     /// Whether a present would change what the engine shows of this layer.
     fn owes(&self) -> bool {
-        self.target().is_some()
-            || self.staged.is_some()
-            || self.presented_at != Some(self.at.origin)
+        let baked = match &self.backing {
+            Backing::Baked(baked) => baked.target().is_some() || baked.staged.is_some(),
+            Backing::Named(_) => false,
+        };
+        baked || self.presented_at != Some(self.at.origin)
+    }
+
+    /// The buffer the next present names, `None` before one was baked.
+    fn names(&self) -> Option<BufferId> {
+        match &self.backing {
+            Backing::Baked(baked) => Some(baked.held.get(baked.current()?)?.id),
+            Backing::Named(frame) => Some(*frame),
+        }
     }
 
     /// The layer as the engine is to show it at `opacity`, `output` the
     /// screen a desktop layer is scaled onto.
     fn as_accel(&self, output: (u32, u32), opacity: u8) -> Option<AccelLayer> {
-        let held = self.held.get(self.current()?)?;
+        let buffer = self.names()?;
         if self.role() == Some(Role::View) {
             return Some(AccelLayer {
-                buffer: held.id,
+                buffer,
                 src: DamageRect {
                     x: 0,
                     y: 0,
@@ -379,6 +506,7 @@ impl Layer {
                 dst_width_px: self.shows.width,
                 dst_height_px: self.shows.height,
                 opacity,
+                opaque: false,
             });
         }
         let shows = self.shows.intersection(&self.at);
@@ -387,8 +515,12 @@ impl Layer {
             Source::Window(..) | Source::Pointer => (shows.width, shows.height),
         };
         let offset = |from: i32, to: i32| u32::try_from(to.saturating_sub(from)).ok();
+        // Its client may write any alpha into a frame no CPU reads. Short of full
+        // opacity it is a fade's lone layer, over nothing but the engine's black,
+        // where alpha shows nothing.
+        let opaque = self.role() == Some(Role::AsItLies) && opacity == u8::MAX;
         Some(AccelLayer {
-            buffer: held.id,
+            buffer,
             src: DamageRect {
                 x: offset(self.at.left(), shows.left())?,
                 y: offset(self.at.top(), shows.top())?,
@@ -400,13 +532,16 @@ impl Layer {
             dst_width_px,
             dst_height_px,
             opacity,
+            opaque,
         })
     }
 
     /// The present naming this layer reached the display.
     fn presented(&mut self) {
-        self.shown = self.current();
-        self.staged = None;
+        if let Backing::Baked(baked) = &mut self.backing {
+            baked.shown = baked.current();
+            baked.staged = None;
+        }
         self.presented_at = Some(self.at.origin);
     }
 }
@@ -493,10 +628,7 @@ impl Stack {
     /// Whether `engine` holds every buffer, which a display since replaced
     /// does not.
     fn held_by(&self, engine: &dyn LayerPresenter) -> bool {
-        self.layers
-            .iter()
-            .flat_map(|layer| &layer.held)
-            .all(|held| engine.holds(held.id))
+        self.layers.iter().all(|layer| layer.held_by(engine))
     }
 
     fn free(self, engine: &mut dyn LayerPresenter) {
@@ -547,7 +679,7 @@ impl Compositor {
         let Some(at) = stack
             .layers
             .iter()
-            .position(|layer| layer.source == Source::Window(id, Role::Free))
+            .position(|layer| layer.window() == Some(id) && layer.is_free())
         else {
             return false;
         };
@@ -679,7 +811,7 @@ impl Compositor {
                 continue;
             };
             let depth = match role {
-                Role::Free | Role::View => continue,
+                Role::Free | Role::View | Role::AsItLies => continue,
                 Role::Flattened => Depth::Below(index.saturating_add(1)),
                 Role::Frost => Depth::Frost(index),
             };
@@ -859,6 +991,14 @@ impl Compositor {
         Ok(false)
     }
 
+    /// Owe the display a frame naming none of window `id`'s, where it shows one.
+    pub(super) fn owe_named(&mut self, id: WindowId) {
+        let layers = self.layers.iter_mut().flat_map(|stack| &mut stack.layers);
+        for layer in layers.filter(|layer| layer.source == Source::Window(id, Role::AsItLies)) {
+            layer.presented_at = None;
+        }
+    }
+
     /// A view on a layer of its own, as its refusal records it.
     fn layered_view(&self) -> Option<RefusedView> {
         self.layers
@@ -1034,9 +1174,9 @@ impl Compositor {
         let based = planned.filter(|_| plan.shape == Shape::Based);
         let layers = self.bake_composited(engine, changed).and_then(|()| {
             self.lay_promoted_layer(engine)?;
-            self.bake_free(engine);
-            self.bake_views(engine);
-            self.bake_pointer(engine);
+            self.bake_free(engine)?;
+            self.bake_views(engine)?;
+            self.bake_pointer(engine)?;
             self.accel_layers()
         });
         let layers = match layers {
@@ -1204,41 +1344,39 @@ impl Compositor {
                 .and_then(|stack| stack.layers.get_mut(layer))
                 .and_then(|laid| {
                     laid.dirty(piece);
-                    let target = laid.target()?;
-                    Some((target, laid.held.get(target)?.id, laid.at))
+                    laid.baking().map(|baking| (baking.held.id, baking.at))
                 }),
             Depth::Frost(_) => None,
         };
-        let held = match (laid, engine) {
-            (Some((target, id, at)), Some(engine)) => {
-                engine.pixels(id).map(|pixels| (target, at, pixels))
-            }
-            _ => None,
-        };
-        let Some((target, at, (bytes, stride))) = held else {
-            self.recompose_piece(piece, shown_by, planned, hits, None);
+        let mut into = laid.zip(engine);
+        let mut scanout = into.as_mut().and_then(|((id, at), engine)| {
+            let (bytes, stride) = engine.pixels(*id)?;
+            Some(Scanout {
+                bytes,
+                stride: usize::try_from(stride).unwrap_or(usize::MAX),
+                origin: at.origin,
+                reveal: u8::MAX,
+            })
+        });
+        self.recompose_piece(piece, shown_by, planned, hits, scanout.as_mut());
+        let Some(((id, at), engine)) = into else {
             return;
         };
-        let mut scanout = Scanout {
-            bytes,
-            stride: usize::try_from(stride).unwrap_or(usize::MAX),
-            origin: at.origin,
-            reveal: u8::MAX,
-        };
-        self.recompose_piece(piece, shown_by, planned, hits, Some(&mut scanout));
         let local = Rect::new(
             piece.left().saturating_sub(at.left()),
             piece.top().saturating_sub(at.top()),
             piece.width,
             piece.height,
         );
-        let held = self
+        let baking = self
             .layers
             .as_mut()
             .and_then(|stack| stack.layers.get_mut(layer))
-            .and_then(|laid| laid.held.get_mut(target));
-        if let Some(held) = held {
-            held.stale.subtract(local);
+            .and_then(Layer::baking);
+        // Unsettled, as one with nothing to draw in is, it is lacking still, and
+        // baked with the rest.
+        if let Some(baking) = baking.filter(|_| engine.settle(id, &[local]).is_ok()) {
+            baking.held.stale.subtract(local);
         }
     }
 
@@ -1386,7 +1524,8 @@ impl Compositor {
             return None;
         }
         let mut windows = ArrayVec::new();
-        let _ = windows.try_push((cover.id(), Laid::showing(Role::Free, footprint)));
+        let alone = Self::alone_as(cover, footprint);
+        let _ = windows.try_push((cover.id(), Laid::showing(alone, footprint)));
         if let Some(view) = self
             .view_laid(cover, self.screen_rect())
             .filter(|view| scales && fits(view.holds))
@@ -1482,7 +1621,7 @@ impl Compositor {
             {
                 let _ = laid.try_push(view);
             }
-            let _ = laid.try_push(Laid::showing(Role::Free, footprint));
+            let _ = laid.try_push(Laid::showing(Self::alone_as(window, footprint), footprint));
         } else if whole && window.is_retained() && left >= 2 {
             let _ = laid.try_push(Laid::showing(Role::Free, footprint));
             let _ = laid.try_push(Laid {
@@ -1497,6 +1636,23 @@ impl Compositor {
             ));
         }
         laid
+    }
+
+    /// How a window alone over nothing, laid over `footprint`, reaches its layer:
+    /// its client's newest frame named where it lies, where the display lent it
+    /// that memory and the frame is all the window shows, else baked.
+    fn alone_as(window: &Window, footprint: Rect) -> Role {
+        let named = window.lies_in().is_some()
+            && window.client_rect() == footprint
+            && window.content_size() == Some((footprint.width, footprint.height))
+            && window.shape().is_none()
+            && window.view().is_none()
+            && !window.is_decorated();
+        if named {
+            Role::AsItLies
+        } else {
+            Role::Free
+        }
     }
 
     /// The layer `window`'s view would ride, where the engine may enlarge it:
@@ -1605,8 +1761,11 @@ impl Compositor {
                 }
                 layer.at = at;
                 layer.shows = shows;
+                if let Some(frame) = self.named_by(source) {
+                    layer.name(frame);
+                }
                 layer
-            } else if let Ok(layer) = Layer::new(engine, source, (at, shows), capacity) {
+            } else if let Ok(layer) = self.layer_of(engine, source, (at, shows), capacity) {
                 stack.presented_at = None;
                 if let Source::Window(..) = source {
                     // The window leaves the base, or its footprint starts to
@@ -1643,6 +1802,30 @@ impl Compositor {
         }
         self.adopt(engine, stack, kept, plan);
         true
+    }
+
+    /// The frame a layer of `source` names, where it names one its window's client
+    /// drew.
+    fn named_by(&self, source: Source) -> Option<BufferId> {
+        match source {
+            Source::Window(id, Role::AsItLies) => self.window(id)?.lies_in(),
+            _ => None,
+        }
+    }
+
+    /// A new layer of `source` at `at` showing `shows` of it, its buffers of
+    /// `capacity` taken from `engine` unless it names a frame.
+    fn layer_of(
+        &self,
+        engine: &mut dyn LayerPresenter,
+        source: Source,
+        (at, shows): (Rect, Rect),
+        capacity: (u32, u32),
+    ) -> Result<Layer, DriverError> {
+        match self.named_by(source) {
+            Some(frame) => Ok(Layer::named(source, (at, shows), frame)),
+            None => Layer::new(engine, source, (at, shows), capacity),
+        }
     }
 
     /// Make `kept`, the layers taken top down, the stack `plan` shows: what no
@@ -1757,7 +1940,7 @@ impl Compositor {
     ///
     /// [`DriverError::OutOfMemory`] where a frost layer's field is no longer
     /// retained, which leaves nothing to bake it from: the frame carries the
-    /// scene instead.
+    /// scene instead. Otherwise the engine's refusal to settle one.
     fn bake_composited(
         &mut self,
         engine: &mut dyn LayerPresenter,
@@ -1792,18 +1975,18 @@ impl Compositor {
                         composed,
                         engine,
                         (*order, *runner),
-                    );
+                    )?;
                 }
                 Source::Desktop => {
                     layer.dirty_region(composed, routed);
-                    bake_stale(layer, back, engine, (*order, *runner));
+                    bake_stale(layer, back, engine, (*order, *runner))?;
                 }
                 // Staled, and its composed pixels encoded, as its zone was
                 // composed.
                 Source::Window(_, Role::Flattened) => {
-                    bake_stale(layer, back, engine, (*order, *runner));
+                    bake_stale(layer, back, engine, (*order, *runner))?;
                 }
-                Source::Window(_, Role::Free | Role::View) | Source::Pointer => {}
+                Source::Window(_, Role::Free | Role::View | Role::AsItLies) | Source::Pointer => {}
             }
         }
         Ok(())
@@ -1856,7 +2039,11 @@ impl Compositor {
     }
 
     /// Bake every view layer's changed pixels from its window's picture.
-    fn bake_views(&mut self, engine: &mut dyn LayerPresenter) {
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal to settle one.
+    fn bake_views(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
         let Self {
             layers,
             windows,
@@ -1872,9 +2059,10 @@ impl Compositor {
                 .find(|window| window.id() == id)
                 .and_then(Window::view);
             if let Some(view) = view {
-                bake_view(layer, view, engine, *order);
+                bake_view(layer, view, engine, *order)?;
             }
         }
+        Ok(())
     }
 
     /// Lay the promoted window's layer straight from its client's frame: what the
@@ -1886,6 +2074,7 @@ impl Compositor {
     ///
     /// [`DriverError::OutOfMemory`] for a window short of opaque: the frame
     /// carries the scene this once, and the next is planned knowing it.
+    /// Otherwise the engine's refusal to settle it.
     fn lay_promoted_layer(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
         let promoted = self
             .layers
@@ -1916,7 +2105,7 @@ impl Compositor {
             );
             let laid = self.lay_straight(engine, (id, covered), (&mut regions.0, &mut regions.1));
             (self.direct_changed, self.present_changes) = regions;
-            match laid {
+            match laid.transpose()? {
                 None => return Ok(()),
                 Some(true) => {
                     self.found_opaque(id);
@@ -1939,13 +2128,14 @@ impl Compositor {
 
     /// Lay what window `id`'s free layer lacks of its client's frame into it,
     /// answering whether every pixel was opaque but those its view, on a layer
-    /// above, has `covered`: [`None`] where nothing was laid.
+    /// above, has `covered`, or the engine's refusal to settle it: [`None`] where
+    /// nothing was laid.
     fn lay_straight(
         &mut self,
         engine: &mut dyn LayerPresenter,
         (id, covered): (WindowId, Option<Rect>),
         (seen, beneath): (&mut Region, &mut Region),
-    ) -> Option<bool> {
+    ) -> Option<Result<bool, DriverError>> {
         let Self {
             layers,
             windows,
@@ -1962,13 +2152,12 @@ impl Compositor {
             .layers
             .iter_mut()
             .find(|layer| layer.source == Source::Window(id, Role::Free))?;
-        let target = layer.target()?;
-        let held = &mut layer.held[target];
-        let (bytes, stride) = engine.pixels(held.id)?;
-        seen.clone_from(&held.stale);
+        let baking = layer.baking()?;
+        let (bytes, stride) = engine.pixels(baking.held.id)?;
+        seen.clone_from(&baking.held.stale);
         beneath.clear();
         if let Some(covered) = covered {
-            beneath.clone_from(&held.stale);
+            beneath.clone_from(&baking.held.stale);
             beneath.clip(covered);
             seen.subtract(covered);
         }
@@ -1978,25 +2167,26 @@ impl Compositor {
         };
         let _ = lay(beneath)?;
         let opaque = lay(seen)?;
-        if opaque {
-            held.stale.clear();
-            layer.staged = Some(target);
-        }
-        Some(opaque)
+        let settled = if opaque { baking.done(engine) } else { Ok(()) };
+        Some(settled.map(|()| opaque))
     }
 
     /// Bake every free layer's changed pixels from its window alone.
-    fn bake_free(&mut self, engine: &mut dyn LayerPresenter) {
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal to settle one.
+    fn bake_free(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
         let mut wanted: ArrayVec<WindowId, MAX_ACCEL_LAYERS> = ArrayVec::new();
         for layer in self.layers.iter().flat_map(|stack| &stack.layers) {
-            if let (Some(id), Some(Role::Free), Some(_)) =
-                (layer.window(), layer.role(), layer.target())
+            if let (Some(id), Some(Role::Free), true) =
+                (layer.window(), layer.role(), layer.lacks())
             {
                 let _ = wanted.try_push(id);
             }
         }
         if wanted.is_empty() {
-            return;
+            return Ok(());
         }
         let fallback = self.ensure_chrome(|window| wanted.contains(&window.id()));
         self.ensure_shadow_tiles();
@@ -2011,35 +2201,38 @@ impl Compositor {
             ..
         } = self;
         for layer in layers.iter_mut().flat_map(|stack| &mut stack.layers) {
-            let (Some(id), Some(Role::Free), Some(target)) =
-                (layer.window(), layer.role(), layer.target())
-            else {
+            let (Some(id), Some(Role::Free)) = (layer.window(), layer.role()) else {
                 continue;
             };
             let Some(window) = windows.iter().find(|window| window.id() == id) else {
                 continue;
             };
-            let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
+            let Some(baking) = layer.baking() else {
                 continue;
             };
-            let at = layer.at;
+            let Some((bytes, stride)) = engine.pixels(baking.held.id) else {
+                continue;
+            };
             let source = (window, resolve_chrome(chrome, &epoch, id, &fallback));
-            let held = &mut layer.held[target];
-            for &local in held.stale.rects() {
+            for &local in baking.held.stale.rects() {
                 let target = (&mut *bytes, stride);
-                bake_window(source, shadow, (at, local), target, *order, *runner);
+                bake_window(source, shadow, (baking.at, local), target, *order, *runner);
             }
-            held.stale.clear();
-            layer.staged = Some(target);
+            baking.done(engine)?;
         }
+        Ok(())
     }
 
     /// Follow the pointer with its layer, baking the layer again only where
     /// the pointer's shape changed.
-    fn bake_pointer(&mut self, engine: &mut dyn LayerPresenter) {
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal to settle it.
+    fn bake_pointer(&mut self, engine: &mut dyn LayerPresenter) -> Result<(), DriverError> {
         let shape = self.pointer.shape();
         let Some(bounds) = self.pointer.sprite_bounds() else {
-            return;
+            return Ok(());
         };
         let sprites = self.pointer.sprites();
         let (order, runner) = (self.order, self.runner);
@@ -2049,22 +2242,21 @@ impl Compositor {
             .flat_map(|stack| &mut stack.layers)
             .find(|layer| layer.source == Source::Pointer && layer.fits(bounds))
         else {
-            return;
+            return Ok(());
         };
         layer.at = bounds;
         if layer.shape != Some(shape) {
             layer.dirty_all();
             layer.shape = Some(shape);
         }
-        let Some(target) = layer.target() else {
-            return;
+        let Some(baking) = layer.baking() else {
+            return Ok(());
         };
-        let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
-            return;
+        let Some((bytes, stride)) = engine.pixels(baking.held.id) else {
+            return Ok(());
         };
         bake_sprites(&sprites, bounds, (bytes, stride), order, runner);
-        layer.held[target].stale.clear();
-        layer.staged = Some(target);
+        baking.done(engine)
     }
 
     /// Give the pointer to the display's cursor plane where it can ride it,
@@ -2207,50 +2399,59 @@ fn encode_cursor(image: &Surface, order: ChannelOrder, bytes: &mut Vec<u8>) -> O
 
 /// Encode what the buffer `layer` shows next lacks from the back buffer
 /// `back`, and stage it.
+///
+/// # Errors
+///
+/// The engine's refusal to settle it.
 fn bake_stale(
     layer: &mut Layer,
     back: &Surface,
     engine: &mut dyn LayerPresenter,
     (order, runner): (ChannelOrder, &dyn JobRunner),
-) {
-    let Some(target) = layer.target() else {
-        return;
+) -> Result<(), DriverError> {
+    let Some(baking) = layer.baking() else {
+        return Ok(());
     };
-    let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
-        return;
+    let Some((bytes, stride)) = engine.pixels(baking.held.id) else {
+        return Ok(());
     };
-    let at = layer.at;
-    let held = &mut layer.held[target];
-    for &local in held.stale.rects() {
+    for &local in baking.held.stale.rects() {
         encode_from(
             (back, Point::ORIGIN),
-            at,
+            baking.at,
             local,
             (&mut *bytes, stride),
             order,
             runner,
         );
     }
-    held.stale.clear();
-    layer.staged = Some(target);
+    baking.done(engine)
 }
 
 /// Bake what `layer`'s buffer lacks of `view`'s picture, opaque RGBA8 written
 /// in the engine's channel `order`.
-fn bake_view(layer: &mut Layer, view: &View, engine: &mut dyn LayerPresenter, order: ChannelOrder) {
-    let Some(target) = layer.target() else {
-        return;
+///
+/// # Errors
+///
+/// The engine's refusal to settle it.
+fn bake_view(
+    layer: &mut Layer,
+    view: &View,
+    engine: &mut dyn LayerPresenter,
+    order: ChannelOrder,
+) -> Result<(), DriverError> {
+    let Some(baking) = layer.baking() else {
+        return Ok(());
     };
-    let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
-        return;
+    let Some((bytes, stride)) = engine.pixels(baking.held.id) else {
+        return Ok(());
     };
     let (Ok(stride), Ok(width)) = (usize::try_from(stride), usize::try_from(view.size().0)) else {
-        return;
+        return Ok(());
     };
     let pitch = width.saturating_mul(4);
     let picture = view.pixels();
-    let held = &mut layer.held[target];
-    for local in held.stale.rects() {
+    for local in baking.held.stale.rects() {
         let (Ok(x), Ok(y)) = (usize::try_from(local.left()), usize::try_from(local.top())) else {
             continue;
         };
@@ -2281,8 +2482,7 @@ fn bake_view(layer: &mut Layer, view: &View, engine: &mut dyn LayerPresenter, or
             }
         }
     }
-    held.stale.clear();
-    layer.staged = Some(target);
+    baking.done(engine)
 }
 
 /// Hand `visit` each row of the `local` part of a layer's `bytes`, `stride`
@@ -2364,6 +2564,10 @@ fn encode_from(
 ///
 /// The corners the layer holds follow the window: where they left and where
 /// they arrived are staled, and so is what `composed` changed beneath them.
+///
+/// # Errors
+///
+/// The engine's refusal to settle it.
 fn bake_frost(
     layer: &mut Layer,
     window: &Window,
@@ -2372,7 +2576,7 @@ fn bake_frost(
     composed: &Region,
     engine: &mut dyn LayerPresenter,
     (order, runner): (ChannelOrder, &dyn JobRunner),
-) {
+) -> Result<(), DriverError> {
     let corners = frost::corners(window.bounds(), window.shape())
         .map(|corner| corner.intersection(&layer.shows));
     if layer.corners != corners {
@@ -2386,15 +2590,14 @@ fn bake_frost(
             layer.dirty(rect.intersection(&corner));
         }
     }
-    let Some(target) = layer.target() else {
-        return;
+    let Some(baking) = layer.baking() else {
+        return Ok(());
     };
-    let Some((bytes, stride)) = engine.pixels(layer.held[target].id) else {
-        return;
+    let Some((bytes, stride)) = engine.pixels(baking.held.id) else {
+        return Ok(());
     };
-    let at = layer.at;
-    let held = &mut layer.held[target];
-    for &local in held.stale.rects() {
+    let at = baking.at;
+    for &local in baking.held.stale.rects() {
         encode_from(
             (field.pixels(), at.origin),
             at,
@@ -2430,8 +2633,7 @@ fn bake_frost(
             );
         }
     }
-    held.stale.clear();
-    layer.staged = Some(target);
+    baking.done(engine)
 }
 
 /// Columns a bake blends at a time, in a row of its own on the stack: enough
@@ -2527,4 +2729,4 @@ fn each_piece(row: &mut [u8], left: i32, mut bake: impl FnMut(&mut [Pixel], &mut
 
 #[cfg(test)]
 #[path = "layers_tests.rs"]
-mod tests;
+pub(super) mod tests;

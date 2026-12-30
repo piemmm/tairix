@@ -135,7 +135,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 |  79 | `pointer_read` | `u64 seat`, `user_ptr` (buf), `len`     | `u64` (bytes) | `CAP_INPUT_READ` | no    |
 |  80 | `volume_attach` | `user_ptr` (request), `len`            | `errno`       | `CAP_FS_MOUNT`  | yes   |
 |  81 | `volume_detach` | `user_ptr` (request), `len`            | `i32` (`0`, `VOLUME_LEFT_IN_USE`, or `-errno`) | — (in-service: `CAP_FS_MOUNT`, a network or disk-image volume's owner, or the user at the seat for a removable volume's plain detach) | yes |
-|  82 | `shm_grant`    | `Handle` (region), `IpcEndpoint`        | `u64` (handle) | `CAP_SHM`      | yes   |
+|  82 | `shm_grant`    | `Handle` (region), `IpcEndpoint`, `u32` (`ShareTerms`) | `u64` (handle) | `CAP_SHM`      | yes   |
 |  83 | `call_peer_seat` | `IpcEndpoint`, `Handle` (ticket), `u64 seat` | `u64` (generation) | —     | no    |
 |  84 | `fs_attr_get`  | `u32 fd`, `user_ptr` (key), `len`, `user_ptr` (out), `len` | `u64` (bytes) | — (in-handler: `CAP_FS_ACCESS` of the identity a byte read through a readable descriptor acts as, else the caller's) | no |
 |  85 | `fs_attr_set`  | `u32 fd`, `user_ptr` (key), `len`, `user_ptr` (value), `len` | `errno` | — (in-handler: `CAP_FS_ACCESS` of a writing grant's identity, else the caller's) | yes |
@@ -179,7 +179,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 124 | `notice_read`  | `u32 topic`, `user_ptr`, `len`          | `u64` (bytes) | —                       | no      |
 | 125 | `notice_publish` | `u32 topic`, `user_ptr`, `len`        | `errno`       | — (per-topic authority) | yes     |
 | 126 | `dma_quiesced` | —                                       | `u64` (bytes freed) | `CAP_MEM_DMA`     | yes     |
-| 127 | `shm_create_dma` | `Handle` (`Dma` grant), `len`, `u32` (reach), `u32` (access), `user_ptr` (id out), `user_ptr` (device address out) | `u64` (base VA) | `CAP_MEM_DMA` | yes |
+| 127 | `shm_create_dma` | `Handle` (`Dma` grant), `len`, `u32` (reach), `u32` (access), `u32` (caching), `user_ptr` (id, then device address out) | `u64` (base VA) | `CAP_MEM_DMA` | yes |
 | 128 | `shm_grant_peer` | `Handle` (region), `IpcEndpoint`, `Handle` (ticket) | `u64` (handle) | `CAP_SHM`    | yes     |
 | 129 | `call_peer_holds` | `IpcEndpoint`, `Handle` (ticket), `user_ptr` (resource) | `errno` | —              | no      |
 | 130 | `peer_watch`   | `u32 op`, `user_ptr` (instance), `len`  | `errno`       | —                       | no      |
@@ -223,7 +223,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 168 | `volume_retitle` | `user_ptr` (`VolumeRetitleRequest`), `len` | `errno` | — (in-service: a disk image's owner, `CAP_FS_MOUNT` for a device's volume, or the user at the seat for a removable one whose root they may write) | yes |
 | 169 | `volume_replay` | `user_ptr` (`VolumeReplayRequest`), `len` | `errno` (`ReadOnly`: the writes were not written, the medium no longer proving unmutated) | — (in-service, for a volume awaiting the answer: `CAP_FS_MOUNT` for any, or the process holding the seat, with `CAP_DISPLAY`, for a removable one) | yes |
 | 170 | `child_origin` | `i64 pid`, `user_ptr` (origin out), `len` | `u64` (bytes) | — | no |
-| 171 | `shm_grant_to` | `Handle` (region), `*const ProcId recipient`, `usize len` | `u64` (handle) | `CAP_SHM` | yes |
+| 171 | `shm_grant_to` | `Handle` (region), `*const ProcId recipient`, `usize len`, `u32` (`ShareTerms`) | `u64` (handle) | `CAP_SHM` | yes |
 | 172 | `code_install` | `i64 compiler`, `i64 target`, `u64 base` (in the compiler's space), `len` | `u64` (address in the target) | `CAP_JIT_MAP_EXEC` | yes |
 | 173 | `fs_set_times` | `u32 dirfd`, `user_ptr?` (path), `len`, `user_ptr` (`TimesChange`), `len`, `u32 flags` | `u64` (`TimesKept`) | — (in-handler: `CAP_FS_ACCESS` of the acting identity) | yes |
 | 174 | `fs_volume_stats` | `u32 fd`, `user_ptr` (out), `len` | `u64` (bytes) | — (in-handler, as `fs_stat`) | no |
@@ -244,6 +244,7 @@ release onward the table is frozen and new behaviour ships as `abi-v2`.
 | 189 | `dma_region_map` | `Handle` (`Dma` grant or context), `Handle` (region), `user_ptr` (grantor), `len`, `u32` (reach), `u32` (access) | `u64` (device address) | `CAP_MEM_DMA` | yes |
 | 190 | `dma_region_unmap` | `Handle` (`Dma` grant or context), `u64` (device address) | `errno` | `CAP_MEM_DMA` | no |
 | 191 | `shm_sync` | `u64 base`, `u64 offset`, `len` | `u64` (bytes settled) | — (the caller's own mapping) | no |
+| 192 | `shm_lives` | `Handle` (region) | `errno` | — (the caller's own carve) | no |
 
 The table in `lib/abi/src/syscalls.rs` is the source of truth, and
 `cargo xtask abi-check` is what enforces it.
@@ -1304,7 +1305,9 @@ confers (a transport its parent republished on the removed child): a holder's
 mappings of it are withdrawn, shot down on every CPU before its frames can be
 freed, and taken from its device where it mapped the region into one, and the
 holder is killed, since its pointers into the region could otherwise alias
-whatever is mapped there next. A holder whose access cannot be
+whatever is mapped there next. What another grant it still holds lets it do with
+the region is left it: a mapping of its own by one on `Open` terms, its device's
+by one for a `Device` too. A holder whose access cannot be
 torn down is killed too.
 
 A driver admitted while its node is being removed checks the tree after its
@@ -1603,6 +1606,19 @@ per-endpoint grant a restricted one demands), so no bystander can grow the
 server's grant table; a donor that may not is refused (`PermissionDenied`),
 as is a region retired by a node's removal, here and at the map.
 
+**A region is granted on terms** (`ShareTerms`), which say what its recipient may
+do with it. On `Open` ones it maps the region and passes it on, on any. One
+`Lent` maps it nowhere, neither into its own memory nor its device's, and passes
+it on for a `Device` alone: what the desktop grants a full-screen application of
+the display's own memory, whose GPU draws in it (`plans/GPU.md` GP9.18). One for
+a `Device` maps it into a device whose traffic the kernel translates
+(`dma_region_map`) and passes it to nobody. A caller passes on no more than it
+holds — terms its own grant does not pass on answer `NotFound`, as a region it
+holds nothing of does — so a region lent stays with the devices of whoever its
+borrower asks to draw in it, and ends with their mappings of it. Terms there are
+not are refused (`OutOfRange`) at dispatch. The region's maker, a node's driver,
+and the recipient of `shm_grant_peer` hold it on `Open` ones.
+
 **A delegated region maps only as its grantor's.** Every grant records the
 process instance that delegated it, and every client's delegations land in the
 recipient's one table under small handle numbers, so a handle alone cannot say
@@ -1675,7 +1691,7 @@ waits for the locks both are looked up under.
 buffer the controller reaches, and check the client's claim to a device FIFO,
 without the client ever naming an address.
 
-`shm_create_dma(handle, len, reach, access, id_out, device_out)` is
+`shm_create_dma(handle, len, reach, access, caching, out)` is
 `shm_create` for memory a DMA master reaches, which the device may only read
 (`DmaAccess::Read`) or read and write (`ReadWrite`). A translated node maps a
 read-only region so that every device write to it faults, keeping code and
@@ -1687,13 +1703,17 @@ region is the request's pages from its base, the rest of the block mapped
 nowhere and cleared with it when the block is freed — or, on a
 translated node, the request's pages wherever frames are free, mapped end to
 end at one IOVA — has it read as zeros, in memory too for a device that does
-not snoop, maps it as `dma_alloc`
-maps a carve for the same device (`SharedMemory::dma`: marked `DMA`, and
-`DMA_COHERENT` for one that does not snoop) — as it maps it in every process that later maps it, so
-no mapping can hold a line the device never sees — and writes out the region
-id and the region's
-**device** address, translated through the grant's bus window. A block the
-window cannot name is released before anything is written. The dispatcher
+not snoop, maps it, marked `DMA`, as it maps it in every process that later maps
+it, and writes out the region id and then the region's **device** address,
+translated through the grant's bus window. A block the
+window cannot name is released before anything is written. `caching`
+(`DmaCaching`) says how those processes reach it where the device snoops no cache
+(`SharedMemory::dma`): `Coherent` past every cache (`DMA_COHERENT`), so no mapping
+can hold a line the device never sees and nothing is owed; or `Settled` through
+their caches, as they reach memory of their own, each side seeing what the other
+wrote once it is settled (`shm_sync`, below) — what a CPU draws a great deal in
+wants. A device that snoops sees what a process does whichever is asked for. The
+dispatcher
 demands `CAP_MEM_DMA` and the handler `CAP_SHM`, and only a driver loaded for a
 hardware node may carve, and not once that node's device is gone
 (`DeviceOffline`), because the region reserves room in that node's DMA
@@ -1732,7 +1752,8 @@ driver to do without. The dispatcher demands `CAP_MEM_DMA` and the handler
 `CAP_SHM`; the map is audited, as every other that widens a device's reach is,
 and the unmap, which gives one up, is not.
 
-The region stays cached in every process that maps it, which a device that
+The region stays cached in every process that maps it, as one carved `Settled` is,
+which a device that
 snoops no cache goes past. One is therefore cleaned to memory before such a
 device is given it, so the device never reads what its frames held before; a
 port with nothing to clean its caches with gives such a device none
@@ -1754,10 +1775,19 @@ needs no capability and is not audited. The kernel's own holds on a region read
 through the cacheable direct map, so it holds none such a device was given, and
 gives such a device none that it holds (`Busy`).
 
-Wrappers `tairix_rt::dma_region_map`, `dma_region_unmap` and `shm_sync`, owned
-by `tairix_rt::shm`'s `DeviceGrant` and `SharedRegion`; C stubs
-`tairix_sys_dma_region_map`, `tairix_sys_dma_region_unmap` and
-`tairix_sys_shm_sync`.
+`shm_lives(region)` (no. 192) tells a driver whether a region it carved
+(`shm_create_dma`) still holds its memory: `0` while anything maps it or any
+device reaches it, the driver itself or not, and `NotFound` once nothing does.
+A driver that lends a client memory cannot take it back from that client's
+device, so it counts what it lent against its own bound until this says the
+memory has returned. It answers for the caller's own carves alone, and any other
+region as one there is not, so it needs no capability and is not audited.
+
+Wrappers `tairix_rt::dma_region_map`, `dma_region_unmap`, `shm_sync` and
+`shm_lives`, the first three owned by `tairix_rt::shm`'s `DeviceGrant` and
+`SharedRegion`; C stubs `tairix_sys_dma_region_map`,
+`tairix_sys_dma_region_unmap`, `tairix_sys_shm_sync` and
+`tairix_sys_shm_lives`.
 
 `shm_grant_peer(region, endpoint, ticket)` is `shm_grant` pointed the other
 way: it mints the region to the task whose call the server is serving, named by
@@ -1771,7 +1801,7 @@ pid. A DMA-engine driver uses it to return the buffer it
 carved for a client inside its `Prepare` reply. Audited as `shm_grant`.
 Wrapper `tairix_rt::shm_grant_peer`; C stub `tairix_sys_shm_grant_peer`.
 
-`shm_grant_to(region, recipient, len)` (no. 171) names the recipient itself, as
+`shm_grant_to(region, recipient, len, terms)` (no. 171) names the recipient itself, as
 `fd_grant` does: the attested `ProcId` the grantor read from an `Origin`
 (`child_origin`, or a broker's reply carrying one), for a process that binds no
 endpoint and has no call in service — the desktop session handing its capture
@@ -3221,12 +3251,13 @@ re-validates arguments — the dispatcher does that first.
 | `dma_alloc`     | resolves `handle` against the caller (same owner-checked per-task grant table) — a `DmaContext` grant to the grant it was made from, the carve mapping into that context — validates the grant is a DMA constraint (`devres::dma_constraint`), rejects a zero / over-the-grant-maximum `len`, narrows the grant's CPU-side `addr_limit` to the stated `reach` (`devres::carve_limit`), then carves a physically-contiguous, zeroed, coherent `RW` buffer below it (`FrameAllocator::alloc_order_under_user`) — on a translated node the pages wherever frames are free (`FrameAllocator::alloc_chunks_user`), mapped end to end below it in the domain — into the caller's own address space through the installed `DmaAllocFacility` (`with_dma_alloc_facility`; default `NULL_DMA_ALLOC_FACILITY`), resolves the device-visible base via `devres::translate_device_addr` (CPU-physical for a coherent constraint, re-based onto the far side for a translating inbound viewport, `HwResource::dma_translated`), and copies it out to `device_out`, returning the buffer's base virtual address (`plans/PI.md` P10 chunk 5d-0) | Unknown / non-owned handle, or a context whose grant is gone → `NotFound`. Non-DMA grant, or an address-space limit that cannot hold the first domain of a unit inside the device → `OutOfRange`. A context on an untranslated node → `NotSupported`. `len == 0` → `LengthOutOfRange`. Over-max, a reach of no bits or more than 64, a reach short of a translating viewport's bus side, a limit no RAM lies below, or a carve escaping a translating viewport → `OutOfRange`. No DMA facility wired → `NotImplemented`. No free block below the limit, or frames the machine cannot spare past the kernel reserve and every commitment → `OutOfMemory`. Faulting `device_out` → `BadAddress`. Otherwise `Ok(base)`. |
 | `dma_free`      | the symmetric free for `dma_alloc`: resolves `handle` against the caller (same owner-checked per-task grant table), validates the grant — for a `DmaContext` grant the one it was made from — is a DMA constraint (`devres::dma_constraint`), then releases the buffer based at `cpu_va` from the caller's own address space through the same `DmaAllocFacility` (`free`), zeroing every backing byte (zero-on-free, `AGENTS.md` §4) before its frames return to the allocator, and drops the buffer's own pages from the caller's address-space snapshot (the allocator reports the extent it released, so the drop costs the buffer, not the whole space). Only `cpu_va` is taken from the caller; the buffer's extent is the allocator's authoritative record. A long-running driver reclaims each transfer's bounce buffers through this rather than leaking DMA frames until it exits (`plans/PI.md` P10) | Unknown / non-owned handle, or a context whose grant is gone → `NotFound`. Non-DMA grant → `OutOfRange`. `cpu_va` not the base of a live carve in the caller's DMA window (covers a stale, double, or cross-task free) → `OutOfRange`. No DMA facility wired → `NotImplemented`. Otherwise `Ok(0)`. |
 | `dma_quiesced`  | reads the caller's own load record (hardware-tree node and admission generation, kernel-attested; no argument crosses the trap) and has the installed `DmaQuarantineFacility` (`with_dma_quarantine`; default `NULL_DMA_QUARANTINE`) free, scrubbed, every block the node's quarantine holds from an earlier generation, auditing `DMA_QUARANTINE_RELEASED` with `cause=reset` when it freed anything (D167); a translated node has no quarantine, so its driver's call touches none and records nothing | No load record → `NotFound`. A translated node → `Ok(0)`. No quarantine wired → `NotImplemented`. Otherwise `Ok(bytes freed)`. |
-| `shm_create_dma` | demands `CAP_SHM` in the handler, resolves `handle` against the caller (owner-checked per-task grant table) — a `DmaContext` grant to the grant it was made from, the region mapping into that context — validates the grant is a DMA constraint (`devres::dma_constraint`) and `len` against it, requires the caller's load record, narrows the grant's `addr_limit` to the stated `reach` (`devres::carve_limit`), then has `sharedreg::create_dma` bind the node's quarantine and the installed `SharedMemFacility` carve one block below it (`alloc_dma_region`, `DmaBacking::Contiguous`, `FrameAllocator::alloc_order_under_user`) — on a translated node the pages wherever frames are free (`DmaBacking::Scattered`, `FrameAllocator::alloc_chunks_user`), mapped end to end below it in the domain with the `access` the caller asked for — and map it as its device snoops (`SharedMemory::dma`); translates the region's device address through `devres::translate_device_addr`, publishes the mapping, copies the id and device address out, and mints the caller the region's `Shared` grant | An `access` other than `Read` or `ReadWrite` → `OutOfRange` (at dispatch). No `CAP_SHM`, or no load record → `PermissionDenied`. Unknown / non-owned handle, or a context whose grant is gone → `NotFound`. A context on an untranslated node, `Read` on one, or a device that snoops no cache on a port that cannot clean its own → `NotSupported`, before anything is drawn. Non-DMA grant, over-the-grant-maximum `len`, a reach of no bits or more than 64 or short of the window's bus side, a limit no RAM lies below, a block the window cannot name, or an address-space limit that cannot hold the first domain of a unit inside the device → `OutOfRange`. `len == 0`, or past the largest contiguous block on an untranslated node → `LengthOutOfRange`. No quarantine or no DMA-capable facility wired → `NotImplemented`. A window with no room for the region, no free block below the limit, or frames the machine cannot spare past the kernel reserve and every commitment → `OutOfMemory`, the window's refused before any frame is drawn. Faulting out pointer → `BadAddress` (the region released). A grant the heap cannot record → `OutOfMemory`, the region released. Otherwise `Ok(base)`. |
-| `dma_region_map` | demands `CAP_SHM` in the handler, copies the grantor's identity in and resolves `region` against the caller as that process's delegation (`AddressSpaceRegistry::grant_from`), then `context`, the caller's load and the limit `reach` leaves as `shm_create_dma` does; `sharedreg::map_device` takes a place in the node's custody and a reference on the region, cleans it for a device that snoops no cache (`SharedMemFacility::clean_region`), giving the CPU up between turns, maps its pages end to end into the domain with `access`, and files the mapping under the caller; a region grant revoked meanwhile takes it back | An `access` other than `Read` or `ReadWrite`, or a reach of no bits or more than 64 → `OutOfRange` (at dispatch). No `CAP_SHM`, or no load record → `PermissionDenied`. A faulting `grantor` → `BadAddress`. A region handle the named process did not delegate, one revoked as it was mapped, a region gone, or an unknown context → `NotFound`. A handle for anything but a region → `OutOfRange`. An untranslated node, or a non-snooping device on a port that cannot clean its caches → `NotSupported`. A retired region → `PermissionDenied`. A `len` of none, or spanning other than the region's pages → `LengthOutOfRange`. A non-snooping device while the kernel holds the region, or a node whose isolation group another owner holds → `Busy`. A node gone from the tree → `DeviceOffline`. Frames the unit cannot name, or an address-space limit that cannot hold the first domain of a unit inside the device → `OutOfRange`. No room in the domain, the custody or the heap → `OutOfMemory`. Pages the kernel cannot reach to clean → `BadAddress`. A unit that refuses the map → `DeviceFault`. Otherwise `Ok(device address)`. |
+| `shm_create_dma` | demands `CAP_SHM` in the handler, resolves `handle` against the caller (owner-checked per-task grant table) — a `DmaContext` grant to the grant it was made from, the region mapping into that context — validates the grant is a DMA constraint (`devres::dma_constraint`) and `len` against it, requires the caller's load record, narrows the grant's `addr_limit` to the stated `reach` (`devres::carve_limit`), then has `sharedreg::create_dma` bind the node's quarantine and the installed `SharedMemFacility` carve one block below it (`alloc_dma_region`, `DmaBacking::Contiguous`, `FrameAllocator::alloc_order_under_user`) — on a translated node the pages wherever frames are free (`DmaBacking::Scattered`, `FrameAllocator::alloc_chunks_user`), mapped end to end below it in the domain with the `access` the caller asked for — and map it as its device snoops and the caller asked for it to be cached (`SharedMemory::dma`); translates the region's device address through `devres::translate_device_addr`, publishes the mapping, copies the id and device address out, and mints the caller the region's `Shared` grant | An `access` other than `Read` or `ReadWrite`, or a `caching` other than `Coherent` or `Settled` → `OutOfRange` (at dispatch). No `CAP_SHM`, or no load record → `PermissionDenied`. Unknown / non-owned handle, or a context whose grant is gone → `NotFound`. A context on an untranslated node, `Read` on one, or a device that snoops no cache on a port that cannot clean its own → `NotSupported`, before anything is drawn. Non-DMA grant, over-the-grant-maximum `len`, a reach of no bits or more than 64 or short of the window's bus side, a limit no RAM lies below, a block the window cannot name, or an address-space limit that cannot hold the first domain of a unit inside the device → `OutOfRange`. `len == 0`, or past the largest contiguous block on an untranslated node → `LengthOutOfRange`. No quarantine or no DMA-capable facility wired → `NotImplemented`. A window with no room for the region, no free block below the limit, or frames the machine cannot spare past the kernel reserve and every commitment → `OutOfMemory`, the window's refused before any frame is drawn. Faulting out pointer → `BadAddress` (the region released). A grant the heap cannot record → `OutOfMemory`, the region released. Otherwise `Ok(base)`. |
+| `dma_region_map` | demands `CAP_SHM` in the handler, copies the grantor's identity in and resolves `region` against the caller as that process's delegation (`AddressSpaceRegistry::grant_from`), then `context`, the caller's load and the limit `reach` leaves as `shm_create_dma` does; `sharedreg::map_device` takes a place in the node's custody and a reference on the region, cleans it for a device that snoops no cache (`SharedMemFacility::clean_region`), giving the CPU up between turns, maps its pages end to end into the domain with `access`, and files the mapping under the caller; a region grant revoked meanwhile takes it back | An `access` other than `Read` or `ReadWrite`, or a reach of no bits or more than 64 → `OutOfRange` (at dispatch). No `CAP_SHM`, or no load record → `PermissionDenied`. A faulting `grantor` → `BadAddress`. A region handle the named process did not delegate, one revoked as it was mapped, a region gone, or an unknown context → `NotFound`. A handle for anything but a region → `OutOfRange`. An untranslated node, or a non-snooping device on a port that cannot clean its caches → `NotSupported`. A retired region → `PermissionDenied`. A region held `Lent` → `PermissionDenied`. A `len` of none, or spanning other than the region's pages → `LengthOutOfRange`. A non-snooping device while the kernel holds the region, or a node whose isolation group another owner holds → `Busy`. A node gone from the tree → `DeviceOffline`. Frames the unit cannot name, or an address-space limit that cannot hold the first domain of a unit inside the device → `OutOfRange`. No room in the domain, the custody or the heap → `OutOfMemory`. Pages the kernel cannot reach to clean → `BadAddress`. A unit that refuses the map → `DeviceFault`. Otherwise `Ok(device address)`. |
 | `dma_region_unmap` | resolves `context` against the caller, then has `sharedreg::unmap_device` take the mapping filed there for the caller out of the domain and give back its reference and its place in the custody once the unit confirms the device lost it | An unknown context, or none of the caller's mappings at that address in it → `NotFound`. An untranslated node → `NotSupported`. Another call taking it away → `Busy`. A unit that cannot confirm it → `DeviceFault`, the region mapped still and tried again by the kernel at the device's reset, its context's end and the driver's (`sharedreg::retry_unconfirmed`). Otherwise `Ok(0)`. |
-| `shm_sync` | finds the region the caller maps at `base` and, where a device that snoops no cache was ever given it and CPUs cache it, holds it by a reference while it cleans and invalidates the bytes through the direct map (`SharedMemFacility::clean_region`), at most 1 MiB and 16 separate blocks of it a call | No mapping of the caller's at `base` → `NotFound`. A range past the region's end → `LengthOutOfRange`. Bytes the kernel cannot reach → `BadAddress`. Otherwise `Ok(bytes settled)`. |
+| `shm_sync` | finds the region the caller maps at `base` and, where a device that snoops no cache was ever given it, or it was carved for one, and CPUs cache it, holds it by a reference while it cleans and invalidates the bytes through the direct map (`SharedMemFacility::clean_region`), at most 1 MiB and 16 separate blocks of it a call | No mapping of the caller's at `base` → `NotFound`. A range past the region's end → `LengthOutOfRange`. Bytes the kernel cannot reach → `BadAddress`. Otherwise `Ok(bytes settled)`. |
+| `shm_lives` | looks `region` up in the registry (`sharedreg::lives`) and answers for one the caller carved for its device | A region it did not carve, or one every mapping and hold of has gone → `NotFound`. Otherwise `Ok(0)`. |
 | `shm_grant_peer` | checks the caller's own `Shared` grant for the region, resolves the endpoint and gates the caller against its `recv_caps` and owner, resolves the ticket to the kernel-recorded poster (`CallEndpoint::peer_origin`), then, under the capability table's read lock, the poster's instance to its live process (`CapTable::process_of_instance`), and mints that process the region grant (`AddressSpaceRegistry::delegate_grant`, which carries the covering grant's origin) | Unheld region, unknown endpoint or ticket, or an ended recipient → `NotFound`. Not the endpoint's server, or a retired region → `PermissionDenied`. A grant the heap cannot record → `OutOfMemory`. Otherwise `Ok(handle)`. |
-| `shm_grant_to` | checks the caller's own `Shared` grant for the region and that it is not retired, copies the recipient's attested instance in, then, under the capability table's read lock, resolves it to its live process (`CapTable::process_of_instance`), sweeps that process's table of released regions once it has doubled (`AddressSpaceRegistry::sweep_released`), and mints it the region grant within the grantor's bound (`AddressSpaceRegistry::delegate_bounded_region`, which carries the covering grant's origin) | Unheld or released region, or an instance no live process holds (the sentinel and an ended recipient included) → `NotFound`. A retired region → `PermissionDenied`. A length short of an identity → `BufferTooSmall`; a faulting one → `BadAddress`. A grantor already holding `SHM_GRANT_TO_MAX` live regions with the recipient → `LimitExceeded`. A grant the heap cannot record → `OutOfMemory`. Otherwise `Ok(handle)`. |
+| `shm_grant_to` | checks the caller's own `Shared` grant for the region, on terms that pass those named on, and that it is not retired, copies the recipient's attested instance in, then, under the capability table's read lock, resolves it to its live process (`CapTable::process_of_instance`), sweeps that process's table of released regions once it has doubled (`AddressSpaceRegistry::sweep_released`), and mints it the region grant within the grantor's bound (`AddressSpaceRegistry::delegate_bounded_region`, which carries the covering grant's origin) | Terms there are not → `OutOfRange` (at dispatch). A released region, one unheld or held on terms that do not pass those on, or an instance no live process holds (the sentinel and an ended recipient included) → `NotFound`. A retired region → `PermissionDenied`. A length short of an identity → `BufferTooSmall`; a faulting one → `BadAddress`. A grantor already holding `SHM_GRANT_TO_MAX` live regions with the recipient → `LimitExceeded`. A grant the heap cannot record → `OutOfMemory`. Otherwise `Ok(handle)`. |
 | `call_peer_holds` | resolves the endpoint and gates the caller against its `recv_caps` and owner, then its `LinkDuty` for the endpoint (`AddressSpaceRegistry::holds_link_duty`), resolves the ticket to the kernel-recorded poster, copies the `HwResource` record in and decodes it canonically, admits only a `LinkRequest` naming the endpoint or, for a DMA controller's endpoint, an `Mmio` window, then tests the grants of the poster's live process under the capability table's read lock, so the answer is about that instance and never a successor under its number | Unknown endpoint or ticket, or a poster no longer live → `NotFound`. Not the endpoint's server, no duty for it, or no covering grant → `PermissionDenied`. Any other record → `OutOfRange`. Faulting pointer → `BadAddress`. Undecodable record → its decode error. Otherwise `Ok(0)`. |
 | `call_peer_node` | resolves the endpoint and gates the caller against its `recv_caps` and owner, checks the buffer holds a whole node, resolves the ticket to the kernel-recorded poster, then, under the capability table's read lock, the poster's instance to its live process (`CapTable::process_of_instance`) and that process's loaded node (`AddressSpaceRegistry::loaded_node`), and finds the node in the live tree | Not the endpoint's server → `PermissionDenied`. Buffer short of one record → `BufferTooSmall`. Unknown endpoint or ticket, a poster no longer live or loaded for no node, or a node gone from the tree → `NotFound`. Faulting pointer → `BadAddress`. Otherwise the record's length. |
 

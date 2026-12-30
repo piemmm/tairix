@@ -102,8 +102,9 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GP9.15 | Whole pictures copied out by the tile buffer: a frame of no draws, each tile loaded from the image in its tiling and stored to the buffer in rows, lying beside what comes after it; the dispatch that moves a texel a lane keeps every other region and format | done |
 | GP9.16 | Whole pictures copied in, copied across and cleared by the tile buffer, as GP9.15 copies them out: frames of no draws; the dispatch that moves a texel a lane keeps every other region and format | done |
 | GP9.17 | A presented picture written where the desktop reads it: a window's own frames mapped by the kernel into its client's GPU context, so the frame's copy out lands in them and no CPU reads the GPU's memory | done |
-| GP9.18 | A promoted window's frame scanned as it lies: frames the display's driver allocated lent to the window's client while it covers the screen, written by the GPU and read by the display engine with no CPU between | planned |
-| GP10 | The application-facing GPU library and its generated C surface — what a ported game links | planned |
+| GP9.18 | A promoted window's frame scanned as it lies: frames the display's driver allocated lent to the window's client while it covers the screen, written by the GPU and read by the display engine with no CPU between | done |
+| GP9.19 | `gpucheck --time`: how long each served GPU takes over stated work, printed and recorded, so a board's GPU is timed by the image it runs | done |
+| GP10 | The application-facing GPU library and its generated C surface — what a ported game links | blocked: no program can load a system library at run time yet (`plans/RUST.md` R2), and §9's first amendment is unsigned |
 | GD1 | The base presents only what it shows: nothing a composite layer covers is copied into the display's frame | done |
 | GD3 | Band-free blending as an engine capability: `AccelCaps` states it, every translucent window that reads no backdrop rides a free layer, the metal comparison, and the HVS's output dither | done |
 | GD4 | A frosted window as two planes, its frost and its own pixels | done |
@@ -112,9 +113,10 @@ sandboxing), §24 and §26 (scalability and the operating-conditions floor), §2
 | GD2 | The composite writes where the engine reads: a flattened layer baked by the pass that composes it, and the base composed into the display's own frame | done |
 | GD5 | The screen fade as a lone layer's opacity | done |
 | GD10 | Black as no layer: a solid black window over the screen is the engine's own background, nothing written, baked or held | done |
+| GD12 | Display memory the CPUs cache: what the desktop draws for an engine that snoops no cache is drawn through the caches and settled to memory before it is shown | done |
 | GD6 | The desktop's frost, dithered blend, copy, fill and encode as pinned compute passes (`lib/shaders`), `lib/raster`'s arithmetic to the bit | done |
 | GD7 | Copy engines as `lib/gpu`'s transfer queue: each family's transfers held to Vulkan's rules for it, a copy engine's granularity, Venus stating the host's copy engine, `gpucheck` holding every family that transfers | done |
-| GD11 | The desktop's compositing engine on a device: GD6's passes drawing its frost and flattened layers where the session is given hardware, `lib/raster` everywhere else | planned |
+| GD11 | The desktop's compositing engine on a device: GD6's passes drawing its frost and flattened layers where the session is given hardware, `lib/raster` everywhere else | blocked: what a drawn pass costs a Pi 4's GPU, which GP9.19 times there |
 
 Items are built in ledger order. An item is complete — tests, docs, and a green
 whole-project gate — before the next begins. Several items additionally wait on
@@ -136,7 +138,7 @@ proceed past a milestone whose criterion is unmet.
 | **MG3 — untrusted shaders** | GP8 | A shader module supplied at run time by an unprivileged process is compiled in a sandbox, admitted, executed, and cannot read another context's memory; a malicious module is refused or contained, and the fuzz corpus is clean. |
 | **MG4 — native silicon** | GP9 | The Pi's V3D executes the pinned set from TAIRiX-generated ISA, conformant against the software reference. |
 | **MG5 — a ported game runs** | GP10 | A third-party application, built against the published surface and linking no TAIRiX source, renders and presents. |
-| **MD — the display engine carries the desktop** | GD1–GD5, GD8–GD10 | A frosted window's drag blurs nothing inside its field and writes into display memory only its corners and the strip it uncovered; every translucent window that reads no backdrop moves as a layer; what the HVS states of its blend is what its metal comparison showed. |
+| **MD — the display engine carries the desktop** | GD1–GD5, GD8–GD10, GD12 | A frosted window's drag blurs nothing inside its field and writes into display memory only its corners and the strip it uncovered; every translucent window that reads no backdrop moves as a layer; what the HVS states of its blend is what its metal comparison showed. |
 
 MG2 is the milestone that proves or kills the strategy: it is the first point at
 which arbitrary shader code runs on a real GPU, and it is reachable **without
@@ -2682,8 +2684,8 @@ for each layer too. Its settled decisions (`pictures`):
    gives; it would be a second engine to bring up, wait on and reset for nothing
    gained.
 
-Its run on a Pi 4 is still to come: `gpucheck` for the pictures, `gpucheck --time`
-for what each takes.
+**On a Pi 4** `gpucheck` agrees with the software device, pictures copied in, across
+and cleared so among its work. What each takes there is still to be timed, by GP9.19.
 
 **GP9.17 — a presented picture written where the desktop reads it.** A frame
 copied into the context's own memory has then to be read into the window's by
@@ -2729,41 +2731,78 @@ nothing would take back what it was pointed at. So the client is lent what it
 can scan:
 
 1. **The display's driver still allocates every buffer its hardware reads**
-   (`plans/FIX-DISPLAY-ACCELERATION.md` decision 1). As a window is promoted the
-   session asks it for a set of frames for that window alone, and lends each to
-   the client, which maps them into its context as it does its own (GP9.17).
+   (`plans/FIX-DISPLAY-ACCELERATION.md` decision 1). A window promoted is offered
+   frames (`WindowEvent::FramesOffered`), and as its client asks for them
+   (`WindowRequest::TakeFrames`) the session has the driver make a set of three for
+   that window alone (`AcceleratedDisplay::lend_frames`) and lends each to the
+   client, which maps them into its context as it does its own (GP9.17).
    They are zeroed as they are allocated and never scanned for anything else, so
    a client neither reads what the desktop drew nor writes where it draws. A
-   driver with no memory for them leaves the window presented as it is now.
+   driver with no memory for them, and a client that asks for none, leave the
+   window presented as it is now; only a client that asked is offered them again.
 2. **Nothing trusted is drawn in a frame a client was lent.** What must cover a
    promoted window — a prompt, the lock screen, a menu — is a layer over it or
    the desktop's own frame, in memory no client holds, and is on screen before
    the lent frames are let go. A client changing a frame it has presented alters
    its own picture and no other.
-3. **One set is out at a time, and nobody passes it on.** Demoted, the client
-   draws into its own frames again and gives the set up, and the kernel frees it
-   once the client, its GPU context and the display's driver have each let go,
-   each confirmed. A client may keep it: so the driver counts the set until its
-   memory has returned, whoever holds it, lends no other meanwhile, and keeps
-   what the desktop's own next mode needs apart from it; and a lent grant is its
-   holder's alone, which the kernel refuses to delegate, so no helper of the
+3. **One set is out at a time, and nobody passes it on.** Told it has the set no
+   more, the client
+   draws into its own frames again and gives it up, and the kernel frees it
+   once the client's GPU context, the session and the display's driver have each
+   let go, each confirmed. A client may keep it: so the driver counts the set until
+   its memory has returned, whoever holds it (`shm_lives`), lends no other
+   meanwhile, and budgets it apart from what the desktop's own next mode needs. A
+   region is granted on terms (`ShareTerms`): lent, its holder maps it nowhere and
+   passes it on for a device alone, and one passed for a device is passed on no
+   further, so the client's GPU driver maps it into its device and no helper of the
    client's holds a set past its end. The most a client gains by keeping one is
-   that the next window promoted is laid by the CPU.
+   that the next window promoted is laid by the CPU, and by giving each back and
+   asking for more, one set made a second.
 4. **The compositor judges what it promotes, as it does now, and tells the
    display to read no alpha.** A layer the session states opaque
    (`AccelLayer`) is scanned with its alpha taken as full, so a translucent
    pixel in a frame no CPU looked at shows as an opaque one and nothing beneath
    it is ever owed. The client claims nothing.
-5. **A demoted window is composed from a copy.** The frames are uncached to the
-   CPUs, so composing from one would cost 48 ms and more of the desktop's loop a
-   frame, for as long as its client presented no other. As a window is demoted,
-   or the screen is captured, its newest frame is copied once, off that loop,
-   into memory of the session's, and composed from there until the client
-   presents one of its own.
-6. **A lent frame is named only while it is lent.** The window is told as it is
-   demoted, and a present naming a frame of a set taken back is refused as one
-   naming no frame of the window is, with the damage the client's own frames
-   then lack counted whole.
+5. **The desktop reads a lent frame where it lies.** It is cached memory to the CPUs
+   (GD12), settled as one of them first reads what was presented in it, so
+   composing from it costs what composing from the client's own does: the window
+   keeps its set while others lie over it, while a blur or a recording reads it, and
+   while the engine refuses it a layer. The loan ends as the window leaves the
+   display: hidden, or beneath another that has the screen to itself. It ends as well
+   as the screen goes dark, when the display lets go of nothing it reads and a client
+   drawing in its frames would wait on it. The window's newest picture is then copied
+   out of the set, off the desktop's loop and with nothing waiting for it, so that
+   the memory can be lent again.
+6. **A lent frame is named only while it is lent**, as the frames after the
+   window's own, whose region it keeps. The window is told as they are taken back
+   (`FramesTaken`), and a present naming a frame of a set taken back is refused as
+   one naming no frame of the window is, its client's own frames then lacking all of
+   the picture. A lent frame is handed back to its client only once the display
+   reads it no more, by the answer to the present that hands it over.
+
+Its run on a Pi 4 is still to come: `gpucheck --present`, whose verdict counts the
+frames shown where they were drawn and how far apart they came.
+
+**GP9.19 — a GPU timed by the image it runs.** What a Pi 4's GPU takes over a copy
+or a lay was read from images built for one measurement. `gpucheck --time` reads it
+from the image the board runs, so one build is compared with another by running
+both. Its settled decisions (`tairix_gpucheck::time`):
+
+1. **What the desktop and a presented frame ask of a GPU, at a screen's size**: a
+   picture copied out, in and across and cleared, the desktop's translucent lay, a
+   picture drawn over another, memory filled and copied, and the least work there
+   is. A device is timed at what it states it runs, and the rest is named.
+2. **A round is as many as last 50 ms**, in one submission but for the least work,
+   which is waited for each time. The rounds that find how many are left out, since
+   the clocks may still be rising, and the middle of five is told, so a round
+   something else ran through moves nothing.
+3. **No time is wrong.** It judges none, keeps none and compares none; only a
+   refusal fails it. Each is recorded (`44006`), so a run is read from a board's
+   serial line.
+
+Each job is held on the software device to what it says it does, and the V3D's model
+runs them all. The MG3 vertical runs the command itself on a Venus GPU, and passes
+only where it tells a time for every job.
 
 ## 4. GP6 — presentation
 
@@ -3323,6 +3362,28 @@ and the scaled desktop, whose black it equals.
   plane alone over the channel's background, so a hardware pointer stays over
   the black; an output coming up while it stands is given it.
 
+**GD12 — display memory the CPUs cache.** The Pi 4's display engine snoops no cache.
+Its buffers mapped past the caches cost every store the desktop makes in one a trip
+to memory: a 1080p frame laid so takes 16 ms of every core of a Pi 4, where one core
+copies as much between memory it caches in 6.
+- **How a carve is cached is its driver's to say** (`DmaCaching`, stated to
+  `shm_create_dma`): `Coherent`, past every cache in every process, for what CPU and
+  device pass to and fro in words; `Settled`, through them, for what a CPU draws a
+  great deal in, as every display driver's buffers are (`RtDeviceMemory`). It holds
+  for every process that maps the carve, so no two mappings of it disagree. On a
+  device that snoops there is one kind, and settling is nothing.
+- **Whoever draws settles, before the present that names it**, by a call that names
+  the bytes (`shm_sync`): the presenter the rows of its own frame and its pointer's
+  image, the compositor what it drew in each layer (`LayerPresenter::settle`), the
+  driver what it writes itself. A settling refused shows nothing. Rows are settled
+  whole: a row's bytes nobody wrote cost next to nothing, and a run of rows is one
+  call. Settling the whole of a 1080p frame takes 0.43 ms.
+- **A frame lent to a client is settled by whoever first reads it**, once a present,
+  since its client's device draws there past the caches; one the display shows and no
+  CPU reads is never settled (GP9.18).
+
+What it gains on a Pi 4 is still to be measured there.
+
 **GD6 — the desktop's passes on a GPU.** The frost's passes — `frost_reduce`,
 `frost_blur` along each axis, `frost_spread` and `frost_mix` — and the
 compositor's dithered premultiplied `over`, `copy`, `fill` and channel-order
@@ -3400,11 +3461,14 @@ GD6's conformance cases hold them to the bit. The `lib/gpu` software device is
 never the compositing engine: interpreting a pass the CPU already draws natively
 would only be slower, so a session given no hardware composes through
 `lib/raster` (User-delegated ruling, 2026-11-10). The device channel (GP11) and a
-hardware backend (GP5) serve it. What it waits on is GP9.17 shown on the Pi: the
-display's frames, which its driver allocates and grants the session, mapped into
-the session's context as a window's are into its client's, so the device copies
-what it drew into the buffer the display scans. Copied there by a CPU, every
-pixel it changes would cost a copy GD2 removed, besides its window's upload.
+hardware backend (GP5) serve it. The display's frames, which its driver allocates
+and grants the session, are mapped into the session's context as a window's are
+into its client's (GP9.17), so the device copies what it drew into the buffer the
+display scans: copied there by a CPU, every pixel it changes would cost a copy GD2
+removed, besides its window's upload. What it waits on is GP9.19 read on a Pi 4: a
+dispatch there writes a screen's pixels in 44 ms or more where the tile buffer
+stores them in 3, so GD6's passes are worth running on it only as fragment stages,
+and what one costs is what it is timed at.
 
 ## 8. Refused by name
 
@@ -3439,7 +3503,8 @@ Each needs sign-off before the item that depends on it; none is assumed.
    *dynamically*, so one security update covers every consumer. §16.4's set is
    closed and lists no graphics-device class. Until GP10 the seam is statically
    linked by first-party consumers and no amendment is needed; GP10 cannot land
-   without one. **Blocks GP10.**
+   without one, nor before a program can load a library at all (`plans/RUST.md`
+   R2). **Blocks GP10.**
 2. **A new capability gating GPU context creation. Signed off.** Against
    §5.2's three tests: it guards a class of resources rather than one object
    (all device-memory allocation, submission, and DMA-capable mapping); no
@@ -3504,6 +3569,12 @@ Each needs sign-off before the item that depends on it; none is assumed.
   composes what the general blend does and fills over everything beneath it;
   the display ABI carries an empty stack and the HVS shows it as the pointer
   over black, to an output coming up too.
+- **GD12**: a carve says how it is cached and every process that maps it, its creator
+  among them, caches it so, a settled one cleaned as it is made; every present of a
+  presenter whose device goes past its caches, however its frame was drawn, shows
+  that device the whole frame; a layer is settled where it was drawn and nowhere
+  else, one settled short or not at all failing every layered test there is; a
+  settling refused shows nothing and owes the frame.
 - **GP1**: binds by discovery-match under `devmgr` on aarch64 `virt`, riscv64
   `virt` and x86_64 q35; resource create/transfer/flush/flip; flip completion
   parks on the interrupt; the display seam drives it end to end.

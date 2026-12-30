@@ -90,6 +90,14 @@ pub trait BufferMemory {
     fn create(&mut self, len: usize) -> Result<Self::Region, DriverError>;
 }
 
+/// Shared memory a display engine may lend out of: whoever it lent a region to
+/// may hold it past the engine's own letting go, and it can tell.
+pub trait LendingMemory: BufferMemory {
+    /// Whether region `id`, one this memory created, still holds its memory:
+    /// anyone maps it, or any device reaches it.
+    fn lives(&self, id: u64) -> bool;
+}
+
 /// A shared region a display engine allocated.
 pub trait SharedBuffer {
     /// The kernel's id for the region, which the display service grants.
@@ -108,7 +116,8 @@ pub trait DeviceBuffer: SharedBuffer {
     /// a translation unit, else its bus address.
     fn device_addr(&self) -> u64;
 
-    /// Write the region's bytes, as the engine maps them.
+    /// Write the region's bytes, as the engine maps them: what `write` leaves is
+    /// what the device reads once this returns.
     fn with_bytes_mut<R>(&mut self, write: impl FnOnce(&mut [u8]) -> R) -> R;
 }
 

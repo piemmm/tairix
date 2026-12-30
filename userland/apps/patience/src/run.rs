@@ -320,6 +320,20 @@ mod program {
             }
         }
 
+        /// Give `game` the key `pressed`.
+        fn pressed(
+            &mut self,
+            game: &mut Game,
+            pressed: KeyInput,
+            now_ns: u64,
+            damage: &mut Region,
+        ) {
+            game.set_visible(true, now_ns);
+            if let InputEvent::KeyPressed { key, modifiers } = key_input_event(pressed) {
+                let _ = game.on_key(key, modifiers, now_ns, &mut self.rng, damage);
+            }
+        }
+
         /// Apply one delivered event.
         fn apply(
             &mut self,
@@ -357,12 +371,7 @@ mod program {
                 WindowEvent::Key {
                     key: pressed @ KeyInput::Pressed { .. },
                     ..
-                } => {
-                    game.set_visible(true, now_ns);
-                    if let InputEvent::KeyPressed { key, modifiers } = key_input_event(pressed) {
-                        let _ = game.on_key(key, modifiers, now_ns, &mut self.rng, damage);
-                    }
-                }
+                } => self.pressed(game, pressed, now_ns, damage),
                 WindowEvent::Pointer { x, y, action, .. } => {
                     game.set_visible(true, now_ns);
                     for input in pointer_input_events(action, pointer_point(x, y)) {
@@ -439,6 +448,8 @@ mod program {
                 | WindowEvent::PointerMotion { .. }
                 | WindowEvent::PointerLock { .. }
                 | WindowEvent::FramePresented { .. }
+                | WindowEvent::FramesOffered { .. }
+                | WindowEvent::FramesTaken { .. }
                 | WindowEvent::ToolMoved { .. } => {}
             }
             concluded

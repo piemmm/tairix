@@ -3,7 +3,7 @@
 //! links, and the register windows it maps and gives back around each reset.
 
 use tairix_abi::driver::clock::ClockState;
-use tairix_abi::driver::{DmaAccess, DmaReach};
+use tairix_abi::driver::{DmaAccess, DmaCaching, DmaReach};
 use tairix_abi::waitset::WaitSourceKind;
 use tairix_abi::{DriverError, Errno, RegisterWindow};
 use tairix_drvrt::{Recorder, RtGrantSyscalls, WindowGrant};
@@ -393,8 +393,9 @@ impl Platform for RtPlatform {
         len: usize,
         access: DmaAccess,
     ) -> Result<RtCarve, DriverError> {
-        let (region, device) = SharedRegion::create_dma(domain.0, len, REACH, access)
-            .map_err(DriverError::from_errno)?;
+        let how = (access, DmaCaching::Coherent);
+        let (region, device) =
+            SharedRegion::create_dma(domain.0, len, REACH, how).map_err(DriverError::from_errno)?;
         let address = u32::try_from(device).map_err(|_| DriverError::OutOfRange)?;
         Ok(RtCarve {
             region: Carved::new(region),

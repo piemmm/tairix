@@ -570,22 +570,35 @@ fn window_room_is_what_a_map_could_claim() {
         .expect("the room it reported");
 }
 
+/// Every page of a shared region is mapped as its memory is: a device's marked so, and
+/// past the caches only where nothing settles it.
 #[test]
-fn window_map_chunks_maps_a_dma_region_coherent_on_every_page() {
-    let mut space = borrowed_space();
-    let mut win = window(16);
-    let region = win
-        .map_chunks_into(&mut space, &[(0x1000_0000, 2)], SharedMemory::DmaCoherent)
-        .expect("chunk maps");
-    let base = region.virt().as_u64();
-    for i in 0..2u64 {
-        let va = VirtAddr::new(base + i * PAGE_SIZE as u64);
-        let (_, flags) = space
-            .translate(Page::from_addr(va).unwrap())
-            .expect("window page mapped");
-        assert!(flags.contains(MapFlags::DMA_COHERENT), "page {i}");
-        assert!(flags.contains(MapFlags::READ | MapFlags::WRITE | MapFlags::USER));
-        assert!(!flags.contains(MapFlags::EXEC));
+fn window_map_chunks_maps_each_kind_of_memory_on_every_page() {
+    for (memory, device, coherent) in [
+        (SharedMemory::Cacheable, false, false),
+        (SharedMemory::DmaSnooped, true, false),
+        (SharedMemory::DmaSettled, true, false),
+        (SharedMemory::DmaCoherent, true, true),
+    ] {
+        let mut space = borrowed_space();
+        let region = window(16)
+            .map_chunks_into(&mut space, &[(0x1000_0000, 2)], memory)
+            .expect("chunk maps");
+        let base = region.virt().as_u64();
+        for i in 0..2u64 {
+            let va = VirtAddr::new(base + i * PAGE_SIZE as u64);
+            let (_, flags) = space
+                .translate(Page::from_addr(va).unwrap())
+                .expect("window page mapped");
+            assert_eq!(flags.contains(MapFlags::DMA), device, "{memory:?} {i}");
+            assert_eq!(
+                flags.contains(MapFlags::DMA_COHERENT),
+                coherent,
+                "{memory:?} {i}"
+            );
+            assert!(flags.contains(MapFlags::READ | MapFlags::WRITE | MapFlags::USER));
+            assert!(!flags.contains(MapFlags::EXEC));
+        }
     }
 }
 

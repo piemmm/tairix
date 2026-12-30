@@ -1525,7 +1525,7 @@ Mesa's and the GPL-2.0+ `v3d` driver's, so the Pi, not the model, is the oracle.
   side of its reads, and both filtered formats sampled within the precision it
   states; its pictures leave the binner short of memory and use the early
   depth buffer. What the V3D states nothing of, 64-bit numbers, is all it goes
-  unasked. A nudge wakes an engine parked on the model, and one given a nudge it
+  unasked. It runs all `gpucheck --time` times too, none of it refused. A nudge wakes an engine parked on the model, and one given a nudge it
   has not seen answers at once.
 - `gpucheck` holds a device to what it states: the V3D to its transfers, its
   dispatches, the pinned set, its image work, the corpus and its drawing on the

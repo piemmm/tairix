@@ -1517,8 +1517,11 @@ mod program {
                     shell.mark_picture_refused(wanted.subject);
                     return;
                 };
-                let grant =
-                    tairix_rt::shm_grant(region.id(), tairix_abi::window_ipc::WINDOW_ENDPOINT);
+                let grant = tairix_rt::shm_grant(
+                    region.id(),
+                    tairix_abi::window_ipc::WINDOW_ENDPOINT,
+                    tairix_abi::ShareTerms::Open,
+                );
                 let Some(grant) = u64::try_from(grant).ok().filter(|grant| *grant >= 1) else {
                     app::report(
                         APP_NAME,
@@ -1963,6 +1966,17 @@ mod program {
         Quit,
     }
 
+    /// Re-map `surface`'s frames for a client `width_px` by `height_px`: the extent
+    /// the shell lays out to whether or not the session took them.
+    fn resized(surface: &mut SettingsWindow, (width_px, height_px): (u32, u32)) {
+        let mode = app::mode_for(width_px, height_px);
+        match surface.window.resize(mode) {
+            app::Fitted::Adopted => surface.mode = mode,
+            app::Fitted::Deferred => {}
+            app::Fitted::Kept => app::report(APP_NAME, app::SIZE_KEPT),
+        }
+    }
+
     /// Apply one delivered event to the shell.
     fn apply_event(
         surface: &mut SettingsWindow,
@@ -1987,14 +2001,7 @@ mod program {
                 height_px,
                 ..
             } => {
-                let mode = app::mode_for(*width_px, *height_px);
-                match surface.window.resize(mode) {
-                    app::Fitted::Adopted => surface.mode = mode,
-                    app::Fitted::Deferred => {}
-                    app::Fitted::Kept => app::report(APP_NAME, app::SIZE_KEPT),
-                }
-                // The reported client extent is what the shell lays out to
-                // either way, so the whole window is redrawn regardless.
+                resized(surface, (*width_px, *height_px));
                 shell.lay_out(surface.viewport(), scale, theme);
                 Acted::Whole
             }
@@ -2077,6 +2084,8 @@ mod program {
             | WindowEvent::Minimized { .. }
             | WindowEvent::Shown { .. }
             | WindowEvent::FramePresented { .. }
+            | WindowEvent::FramesOffered { .. }
+            | WindowEvent::FramesTaken { .. }
             | WindowEvent::Moved { .. }
             | WindowEvent::Restacked { .. }
             | WindowEvent::ScrollRequested { .. }

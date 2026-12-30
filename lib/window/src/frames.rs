@@ -23,6 +23,7 @@
 
 use tairix_abi::driver::display::DisplayMode;
 use tairix_abi::window_ipc::{WindowView, WINDOW_ENDPOINT};
+use tairix_abi::ShareTerms;
 use tairix_rt::shm::SharedRegion;
 #[cfg(any(test, freestanding))]
 use {
@@ -118,7 +119,7 @@ impl WindowFrames {
 /// the grant's handle; `None` when the kernel refused either.
 pub(crate) fn granted_region(len: usize) -> Option<(SharedRegion, u64)> {
     let region = SharedRegion::create(len)?;
-    let grant = tairix_rt::shm_grant(region.id(), WINDOW_ENDPOINT);
+    let grant = tairix_rt::shm_grant(region.id(), WINDOW_ENDPOINT, ShareTerms::Open);
     if grant < 1 {
         // Dropping the region unmaps it, so a grant refusal never leaves
         // pinned memory behind.
@@ -169,6 +170,8 @@ pub fn frame_shape(mode: &DisplayMode, view: Option<&WindowView>) -> Option<Disp
 /// frame the next present is drawn into, and what each lacks of the picture.
 #[cfg(any(test, freestanding))]
 pub(crate) struct FrameRing {
+    /// Whether they are frames the window was lent rather than its own.
+    lent: bool,
     stale: StaleFrames,
     /// What each frame lacks of the view's picture, in the view's pixels.
     view_stale: StaleFrames,
@@ -187,6 +190,7 @@ impl FrameRing {
     /// The ring of a fresh region shaped as `mode`, carrying `view`.
     pub(crate) fn new(mode: &DisplayMode, view: Option<&WindowView>) -> Self {
         Self {
+            lent: false,
             stale: stale_frames(FRAME_COUNT as usize, mode),
             view_stale: StaleFrames::new(
                 FRAME_COUNT as usize,
@@ -195,6 +199,16 @@ impl FrameRing {
             ),
             back: 0,
             changed: Region::new(),
+        }
+    }
+
+    /// The ring of the frames a window shaped as `mode` was lent, which a present
+    /// names after its own.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn of_lent(mode: &DisplayMode) -> Self {
+        Self {
+            lent: true,
+            ..Self::new(mode, None)
         }
     }
 
@@ -299,7 +313,11 @@ impl FrameRing {
         damage: DamageList,
     ) -> Result<u64, Errno> {
         let frame = u32::try_from(index).map_err(|_| Errno::OutOfRange)?;
-        let serial = client.present(window, frame, damage)?;
+        let serial = if self.lent {
+            client.present_lent(window, FRAME_COUNT + frame, damage)?
+        } else {
+            client.present(window, frame, damage)?
+        };
         if index == self.back {
             self.back = (index + 1) % FRAME_COUNT as usize;
         }

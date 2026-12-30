@@ -33,16 +33,17 @@ use tairix_abi::appdata_ipc::{
 };
 use tairix_abi::desktop::CURSOR_SET_NAME_MAX;
 use tairix_abi::display_ipc::{
-    decode_buffer_reply, decode_configure_reply, decode_mode_reply, decode_planes_reply,
-    decode_present_reply, decode_stats_reply, encode_buffer_reply, encode_configure_reply,
-    encode_mode_reply, encode_planes_reply, encode_present_reply, encode_stats_reply, BufferGrant,
-    ConfiguredFrames, DisplayEvent, DisplayRequest, DisplayStats, GrantedBuffer, LayerList, Planes,
+    decode_buffer_reply, decode_configure_reply, decode_lent_reply, decode_mode_reply,
+    decode_planes_reply, decode_present_reply, decode_stats_reply, encode_buffer_reply,
+    encode_configure_reply, encode_lent_reply, encode_mode_reply, encode_planes_reply,
+    encode_present_reply, encode_stats_reply, BufferGrant, ConfiguredFrames, DisplayEvent,
+    DisplayRequest, DisplayStats, GrantedBuffer, LayerList, LentFrame, LentFrames, Planes,
     PresentReply,
 };
 use tairix_abi::driver::clock::ClockRate;
 use tairix_abi::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageList, DamageRect, DisplayDeviceReport,
-    DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate,
+    DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, LENT_FRAMES,
 };
 use tairix_abi::driver::net_channel::{
     decode_facts_reply, decode_service_reply, NetChannelNotify, NetChannelRequest,
@@ -1213,6 +1214,9 @@ fn exercise_display_ipc(bytes: &[u8]) {
             decode_buffer_reply(&encode_buffer_reply(Ok(granted))),
             Ok(granted)
         );
+    }
+    if let Ok(lent) = decode_lent_reply(bytes) {
+        assert_eq!(decode_lent_reply(&encode_lent_reply(Ok(lent))), Ok(lent));
     }
     if let Ok(reply) = decode_present_reply(bytes) {
         assert_eq!(
@@ -3652,7 +3656,7 @@ fn display_caps() -> (AccelCaps, CursorCaps) {
 }
 
 /// One well-formed seed per display-service request.
-fn display_request_seeds() -> [DisplayRequest; 13] {
+fn display_request_seeds() -> [DisplayRequest; 14] {
     let rect = DamageRect {
         x: 4,
         y: 8,
@@ -3667,6 +3671,7 @@ fn display_request_seeds() -> [DisplayRequest; 13] {
         dst_width_px: 32,
         dst_height_px: 64,
         opacity: 128,
+        opaque: false,
     };
     [
         DisplayRequest::Query { seat_id: 1 },
@@ -3693,6 +3698,7 @@ fn display_request_seeds() -> [DisplayRequest; 13] {
             width_px: 64,
             height_px: 64,
         },
+        DisplayRequest::LendFrames { seat_id: 1 },
         DisplayRequest::FreeBuffer {
             seat_id: 1,
             buffer: buffer(2),
@@ -3767,6 +3773,15 @@ fn display_reply_seeds() -> Vec<Vec<u8>> {
             grantor,
         }))
         .to_vec(),
+        encode_lent_reply(Ok(LentFrames {
+            stride_bytes: 2560,
+            grantor,
+            frames: [LentFrame {
+                grant,
+                region: 0x9_0000_0001,
+            }; LENT_FRAMES],
+        }))
+        .to_vec(),
         encode_present_reply(Ok(PresentReply {
             presented: Presented::Queued,
             seq: 7,
@@ -3776,6 +3791,7 @@ fn display_reply_seeds() -> Vec<Vec<u8>> {
         encode_planes_reply(Ok(Planes {
             accel: Some(caps),
             cursor: Some(cursor),
+            lends: true,
         }))
         .to_vec(),
         encode_stats_reply(Ok(stats)).to_vec(),

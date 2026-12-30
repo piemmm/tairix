@@ -4,15 +4,15 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tairix_abi::time::MonotonicClock;
+use tairix_abi::time::{MonotonicClock, NANOS_PER_SEC_U64};
 use tairix_abi::{ProcId, PROC_ID_LEN};
 use tairix_drv_display_v3d::engine::{Engine, Record};
 use tairix_drv_display_v3d::gpu_model::{Lent, Model};
 use tairix_drv_display_v3d::platform::Platform;
 use tairix_drvrt::Recorder;
 use tairix_gpu::testing::Loopback;
-use tairix_gpu::{Aspects, ClientRegion, Format, FormatFeatures, FormatTable};
-use tairix_gpucheck::{InPlace, Rendered, Subject};
+use tairix_gpu::{Aspects, ClientRegion, Device, Format, FormatFeatures, FormatTable};
+use tairix_gpucheck::{InPlace, Rendered, Size, Subject, Task};
 
 /// The machine the V3D is opened on: a Pi 4's smallest.
 const RAM: u64 = 1 << 30;
@@ -40,6 +40,16 @@ impl Drop for Passing<'_> {
     fn drop(&mut self) {
         let Moved(now) = self.0;
         now.store(u64::MAX / 2, Ordering::Release);
+    }
+}
+
+/// A clock a second on at each reading: one of anything lasts long enough to time.
+#[derive(Default)]
+struct Seconds(AtomicU64);
+
+impl MonotonicClock for Seconds {
+    fn now_ns(&self) -> u64 {
+        self.0.fetch_add(NANOS_PER_SEC_U64, Ordering::Relaxed)
     }
 }
 
@@ -77,9 +87,21 @@ fn drive(engine: &mut Engine<Model, Kept>, model: &Model, clock: &Moved, stop: &
     }
 }
 
-#[test]
-fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
-    let (model, kept, clock) = (Model::new(), Kept::default(), Arc::new(Moved::default()));
+/// Ends the engine's thread when dropped, however the work it serves ended.
+struct Stopping<'a>(&'a AtomicBool, &'a Model);
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        let Self(stop, model) = self;
+        stop.store(true, Ordering::Release);
+        model.nudge();
+    }
+}
+
+/// What `work` leaves of the V3D over `model`, its engine stepped on a thread of its
+/// own meanwhile and no rule of the hardware's broken.
+fn on_the_v3d<T>(model: &Model, kept: &Kept, work: impl FnOnce(&Device) -> T) -> T {
+    let clock = Arc::new(Moved::default());
     let (v3d, mut engine) = tairix_drv_display_v3d::open(
         model.clone(),
         kept.clone(),
@@ -87,20 +109,28 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         Arc::clone(&clock) as Arc<dyn MonotonicClock + Send + Sync>,
     )
     .expect("the GPU opens");
-    let width = tairix_gpucheck::reference_width(v3d.info());
-    let reference =
-        tairix_gpucheck::reference(width, Arc::new(Moved::default())).expect("the software device");
-    let expected = tairix_gpucheck::work(&reference).expect("the software device's work");
     let stop = AtomicBool::new(false);
-    let answered = std::thread::scope(|scope| {
-        scope.spawn(|| drive(&mut engine, &model, &clock, &stop));
-        let answered = tairix_gpucheck::work(&v3d);
-        stop.store(true, Ordering::Release);
-        model.nudge();
-        answered
+    let left = std::thread::scope(|scope| {
+        scope.spawn(|| drive(&mut engine, model, &clock, &stop));
+        let _stopping = Stopping(&stop, model);
+        work(&v3d)
     });
     // First: a rule broken says why a picture differs.
     assert_eq!(model.breaches(), []);
+    left
+}
+
+#[test]
+fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
+    let (model, kept) = (Model::new(), Kept::default());
+    let (expected, answered, formats) = on_the_v3d(&model, &kept, |v3d| {
+        let width = tairix_gpucheck::reference_width(v3d.info());
+        let reference = tairix_gpucheck::reference(width, Arc::new(Moved::default()))
+            .expect("the software device");
+        let expected = tairix_gpucheck::work(&reference).expect("the software device's work");
+        let formats = v3d.info().formats.clone();
+        (expected, tairix_gpucheck::work(v3d), formats)
+    });
     {
         let records = kept.0.lock().expect("the records");
         assert!(
@@ -118,7 +148,6 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
         ["the corpus's wide numbers"]
     );
     let images = answered.images.as_ref().expect("the image work held");
-    let formats = &v3d.info().formats;
     let sampled: Vec<Format> = Format::ALL
         .iter()
         .copied()
@@ -144,7 +173,7 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     assert_eq!(filtered, [Format::Rgba8Unorm, Format::Rgba16Float]);
     drawn_as_stated(
         answered.render.as_ref().expect("the render work held"),
-        formats,
+        &formats,
     );
     // What only pictures of many tiles and thousands of cells ask of it, and
     // what a Pi 4 may do once a program has written depths.
@@ -153,6 +182,23 @@ fn gpucheck_s_work_on_the_v3d_s_model_agrees_with_the_software_device() {
     assert!(counts.early_draws > 0, "no early depth");
     assert!(counts.spared > 0, "no quad hidden before it is shaded");
     assert!(counts.untested > 0, "no fragments run before their tests");
+}
+
+/// What `gpucheck --time` asks the V3D runs whole, over pictures a few supertiles
+/// across.
+#[test]
+fn the_v3d_s_model_is_timed_at_everything() {
+    let size = Size {
+        picture: (160, 96),
+        memory: 64 << 10,
+    };
+    let mut told = Vec::new();
+    let untimed = on_the_v3d(&Model::new(), &Kept::default(), |v3d| {
+        let clock = Seconds::default();
+        tairix_gpucheck::time(v3d, &clock, size, |timed| told.push(timed.task))
+    });
+    assert_eq!(untimed, Ok(Vec::new()));
+    assert_eq!(told, Task::ALL);
 }
 
 /// Every format the V3D states as a target or a depth is drawn into in each

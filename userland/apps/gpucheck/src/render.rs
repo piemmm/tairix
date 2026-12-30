@@ -460,7 +460,7 @@ pub(crate) const ONE_SAMPLE: Multisample = Multisample {
 };
 
 /// An interface variable of `ty` in `class` at `location`.
-fn located(
+pub(crate) fn located(
     b: &mut Builder,
     (class, ty): (StorageClass, Id),
     location: u32,
@@ -761,7 +761,7 @@ const CULLED: Rasterization = Rasterization {
 };
 
 /// The same, neither face culled.
-const UNCULLED: Rasterization = Rasterization {
+pub(crate) const UNCULLED: Rasterization = Rasterization {
     cull: CullMode::None,
     ..CULLED
 };

@@ -81,6 +81,16 @@ fn each_thing_found_is_a_record_of_its_own_kind() {
             &[("said", differs)]
         )
     );
+    let took = "memory copied, 8 MiB: 2.345 ms, 3.5 GB/s";
+    assert_eq!(
+        records(|sink| timed(sink, 71, took)),
+        one(
+            Level::Info,
+            TIMED,
+            TIMED_MESSAGE,
+            &[("node", "71"), ("said", took)]
+        )
+    );
     let agrees = "agrees with the software device";
     assert_eq!(
         records(|sink| agreed(sink, 71, agrees)),
@@ -93,22 +103,22 @@ fn each_thing_found_is_a_record_of_its_own_kind() {
     );
     let every = "9 frames presented on gpu 71, every one shown";
     assert_eq!(
-        records(|sink| presented(sink, (true, true), every)),
+        records(|sink| presented(sink, (true, true, 8), every)),
         one(
             Level::Info,
             SHOWN,
             SHOWN_MESSAGE,
-            &[("in_place", "true"), ("said", every)]
+            &[("in_place", "true"), ("lent", "8"), ("said", every)]
         )
     );
     let fewer = "9 frames presented on gpu 71, 8 shown";
     assert_eq!(
-        records(|sink| presented(sink, (false, false), fewer)),
+        records(|sink| presented(sink, (false, false, 0), fewer)),
         one(
             Level::Error,
             UNSEEN,
             UNSEEN_MESSAGE,
-            &[("in_place", "false"), ("said", fewer)]
+            &[("in_place", "false"), ("lent", "0"), ("said", fewer)]
         )
     );
     let why = "no GPU is served";

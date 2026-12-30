@@ -27,6 +27,7 @@ mod program {
     use tairix_display::{
         establish_display, Base, BaseFrame, DisplayClient, Presenter, RtDisplayTransport,
     };
+    use tairix_geometry::Rect;
     use tairix_help::HelpOnly;
     use tairix_rt::io::{write_stderr_line, Stdout, Write};
 
@@ -134,7 +135,9 @@ mod program {
         let laid = engine
             .pixels(buffer)
             .is_some_and(|(bytes, stride)| pattern.lay_glass(bytes, stride));
+        let whole = Rect::new(0, 0, pane.width_px, pane.height_px);
         let shown = laid
+            && engine.settle(buffer, &[whole]).is_ok()
             && engine
                 .present_layers(
                     Some(Base {

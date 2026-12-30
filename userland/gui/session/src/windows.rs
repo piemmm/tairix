@@ -4666,7 +4666,7 @@ pub fn desktop_info(compositor: &Compositor, shell: &DesktopShell) -> Result<Des
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tairix_abi::driver::display::{
         DamageList, DamageRect, DisplayFormat, DisplayMode, DisplayPower,
@@ -5354,7 +5354,7 @@ mod tests {
         let own = AttestedApp::new("os.tairix.desktop", publisher).expect("identity");
         bench.shell.set_own_app(Some(own));
         let files = AttestedApp::new(crate::systask::FILES_BUNDLE, publisher).expect("identity");
-        let mut server = tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX);
+        let mut server = tairix_window::WindowServer::new(Mapper(0), window_owner(0x5D), u64::MAX);
         let mut prompt = AuthorisePrompt::new();
         let mut elevator = CountingElevator::default();
         let eject = SystemTask::Eject(
@@ -7004,9 +7004,9 @@ mod tests {
         assert_eq!(shell.router().focused(), Some(wm), "and gives it focus");
     }
 
-    /// A frame region: what an engine under test maps, zeroes of the length
-    /// asked, or the frame a test shows.
-    struct MappedRegion(Vec<u8>);
+    /// A frame region: what an engine under test maps, of the length asked, or
+    /// the frame a test shows.
+    pub(crate) struct MappedRegion(Vec<u8>);
 
     impl tairix_display::FrameRegion for MappedRegion {
         fn bytes(&self) -> &[u8] {
@@ -7020,13 +7020,13 @@ mod tests {
         SharedFrame::new(region, 0, bytes.len()).expect("the whole region")
     }
 
-    /// A mapper handing an engine under test zeroed regions.
-    struct Mapper;
+    /// A mapper handing an engine under test regions filled with the byte it holds.
+    pub(crate) struct Mapper(u8);
 
     impl tairix_display::ShmMapper for Mapper {
         type Region = MappedRegion;
         fn map(&mut self, _: ProcId, _: u64, min_len: usize) -> Result<MappedRegion, Errno> {
-            Ok(MappedRegion(vec![0; min_len]))
+            Ok(MappedRegion(vec![self.0; min_len]))
         }
     }
 
@@ -7055,21 +7055,31 @@ mod tests {
         }
     }
 
-    /// `request`, sent by `caller`, served by `server` over `host`: its reply.
+    /// `request`, sent by `caller`, served by `server` over `host`: its reply,
+    /// unless that is withheld.
+    fn asked(
+        server: &mut tairix_window::WindowServer<Mapper>,
+        host: &mut ShellWindowHost<'_>,
+        caller: &mut dyn tairix_window::CallerIdentity,
+        request: &tairix_abi::window_ipc::WindowRequest,
+    ) -> Option<Vec<u8>> {
+        let mut wire = [0u8; tairix_abi::window_ipc::WindowRequest::MAX_WIRE_LEN];
+        let len = request.encode(&mut wire).expect("encodes");
+        let mut reply = [0u8; tairix_window::WINDOW_REPLY_MAX];
+        match server.serve(host, &mut Sink, caller, 1, &wire[..len], &mut reply) {
+            tairix_window::Served::Reply(n) => Some(reply[..n].to_vec()),
+            tairix_window::Served::Withheld => None,
+        }
+    }
+
+    /// [`asked`], answered at once.
     fn served(
         server: &mut tairix_window::WindowServer<Mapper>,
         host: &mut ShellWindowHost<'_>,
         caller: &mut dyn tairix_window::CallerIdentity,
         request: &tairix_abi::window_ipc::WindowRequest,
     ) -> Vec<u8> {
-        let mut wire = [0u8; tairix_abi::window_ipc::WindowRequest::MAX_WIRE_LEN];
-        let len = request.encode(&mut wire).expect("encodes");
-        let mut reply = [0u8; tairix_window::WINDOW_REPLY_MAX];
-        let answered = server.serve(host, &mut Sink, caller, 1, &wire[..len], &mut reply);
-        let tairix_window::Served::Reply(n) = answered else {
-            panic!("only a present whose next frame is on show is withheld");
-        };
-        reply[..n].to_vec()
+        asked(server, host, caller, request).expect("answered at once")
     }
 
     /// Every call of an engine under test from process `self.0`, running no
@@ -7108,7 +7118,7 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = SessionPicker::new(|| EmptyFolders);
         let m = mode(8, 8, DisplayFormat::Rgba8888);
-        let mut server = tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX);
+        let mut server = tairix_window::WindowServer::new(Mapper(0), window_owner(0x5D), u64::MAX);
         let pickers: Vec<WindowId> = {
             let mut absent = Absent::new();
             let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
@@ -7179,7 +7189,7 @@ mod tests {
         let mut windows = SessionWindows::new();
         let mut picker = RecordingSlot::default();
         let m = mode(4, 4, DisplayFormat::Rgba8888);
-        let mut server = tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX);
+        let mut server = tairix_window::WindowServer::new(Mapper(0), window_owner(0x5D), u64::MAX);
         let id = {
             let mut absent = Absent::new();
             let mut host = absent.host(&mut shell, &mut compositor, &mut windows, &mut picker);
@@ -7235,14 +7245,14 @@ mod tests {
         );
     }
 
-    /// A session serving two windows, for the frame-fate tests: what one
-    /// serve pass borrows, the engine, and the windows' frame shape.
-    struct FateRig {
+    /// A session serving two windows, for tests of what becomes of their frames:
+    /// what one serve pass borrows, the engine, and the windows' frame shape.
+    pub(crate) struct FateRig {
         shell: DesktopShell,
-        compositor: Compositor,
-        windows: SessionWindows,
+        pub(crate) compositor: Compositor,
+        pub(crate) windows: SessionWindows,
         picker: RecordingSlot,
-        server: tairix_window::WindowServer<Mapper>,
+        pub(crate) server: tairix_window::WindowServer<Mapper>,
         mode: DisplayMode,
         /// The frame each window presents next.
         next: BTreeMap<u64, u32>,
@@ -7251,14 +7261,24 @@ mod tests {
     impl FateRig {
         /// The rig, connected, with windows `a` and `b` open.
         fn opened() -> (Self, u64, u64) {
+            Self::shaped(mode(4, 4, DisplayFormat::Rgba8888), 0)
+        }
+
+        /// The rig, its windows' frames shaped as `mode` and every byte of them
+        /// `fill`.
+        pub(crate) fn shaped(mode: DisplayMode, fill: u8) -> (Self, u64, u64) {
             let (shell, compositor) = desktop();
             let mut rig = Self {
                 shell,
                 compositor,
                 windows: SessionWindows::new(),
                 picker: RecordingSlot::default(),
-                server: tairix_window::WindowServer::new(Mapper, window_owner(0x5D), u64::MAX),
-                mode: mode(4, 4, DisplayFormat::Rgba8888),
+                server: tairix_window::WindowServer::new(
+                    Mapper(fill),
+                    window_owner(0x5D),
+                    u64::MAX,
+                ),
+                mode,
                 next: BTreeMap::new(),
             };
             let connected = rig.serve(&tairix_abi::window_ipc::WindowRequest::Connect);
@@ -7277,7 +7297,7 @@ mod tests {
                     stride_bytes: rig.mode.stride_bytes,
                     format: rig.mode.format,
                     title: tairix_abi::window_ipc::WindowTitle::new("w").expect("a title"),
-                    sizing: WindowSizing::default(),
+                    sizing: RESIZABLE,
                 };
                 let opened = rig.serve(&create);
                 assert_eq!(tairix_abi::reply::decode_status_reply(&opened), Ok(()));
@@ -7286,7 +7306,15 @@ mod tests {
         }
 
         /// `request`'s reply, served over a bridge of the rig's parts.
-        fn serve(&mut self, request: &tairix_abi::window_ipc::WindowRequest) -> Vec<u8> {
+        pub(crate) fn serve(&mut self, request: &tairix_abi::window_ipc::WindowRequest) -> Vec<u8> {
+            self.ask(request).expect("answered at once")
+        }
+
+        /// [`Self::serve`], unless the reply is withheld.
+        pub(crate) fn ask(
+            &mut self,
+            request: &tairix_abi::window_ipc::WindowRequest,
+        ) -> Option<Vec<u8>> {
             let mut absent = Absent::new();
             let mut host = absent.host(
                 &mut self.shell,
@@ -7294,12 +7322,12 @@ mod tests {
                 &mut self.windows,
                 &mut self.picker,
             );
-            served(&mut self.server, &mut host, &mut Caller(None), request)
+            asked(&mut self.server, &mut host, &mut Caller(None), request)
         }
 
         /// Window `window_id` presents `serial`, and the desktop's next frame
         /// latches it.
-        fn present(&mut self, window_id: u64, serial: u64) {
+        pub(crate) fn present(&mut self, window_id: u64, serial: u64) {
             let next = self.next.entry(window_id).or_default();
             let frame_index = *next;
             *next = (*next + 1) % tairix_window::frames::FRAME_COUNT;
@@ -7310,6 +7338,11 @@ mod tests {
                 damage: whole(&self.mode),
             };
             tairix_abi::reply::decode_status_reply(&self.serve(&request)).expect("recorded");
+            self.latch();
+        }
+
+        /// Show every window's newest present.
+        pub(crate) fn latch(&mut self) {
             self.server.latch(&mut FrameShow {
                 shell: &mut self.shell,
                 compositor: &mut self.compositor,

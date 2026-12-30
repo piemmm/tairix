@@ -9351,10 +9351,11 @@ static TESTS: &[QemuTest] = &[
     // fixture, which hands `gpucheck --shader` an honest kernel in WGSL and
     // compiled, one reaching past every memory, one that never ends, and one
     // the front end and one the validator refuse, each planted in the
-    // account's home. PASS on the shell's exit after the fixture's, typed
-    // once it logged every kernel answered as it must be. Its budget is the
-    // longest the guest may fall silent: the endless kernel holds each
-    // device to its ten-second deadline.
+    // account's home, and then has `gpucheck --time` time the GPU. PASS on
+    // the shell's exit after the fixture's, typed once it logged every kernel
+    // answered as it must be. Its budget is the longest the guest may fall
+    // silent: the endless kernel holds each device to its ten-second
+    // deadline.
     QemuTest {
         package: "tairix-test-gpucheck-shader-qemu-x86-64",
         binary: "tairix-test-gpucheck-shader-qemu-x86-64",

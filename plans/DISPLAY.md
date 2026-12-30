@@ -631,19 +631,17 @@ is the only difference).
 
 **Design (binding).** The shape is deliberately DRM/Wayland-grade:
 
-- **Zero-copy frames.** The session creates one `shm_create` region
-  holding two frames (double buffer), renders into the back frame, and
-  presents by *index* — no frame bytes ever cross the IPC. The display
-  service maps the region **once** at configure time; the hot path
-  (present) does no mapping, no allocation, and no copy other than the
-  driver's own blit to scanout (a direct-scanout driver may eliminate
-  even that by scanning out the granted region itself — the region stays
-  mapped, so the protocol already permits it).
+- **Zero-copy frames.** The driver allocates every frame as it is configured and
+  grants it to the session (`plans/FIX-DISPLAY-ACCELERATION.md`), which maps each
+  once, draws in the one the device does not read, and presents it by id — no
+  frame bytes ever cross the IPC. The hot path (present) does no mapping and no
+  allocation, and copies nothing but where a driver fills a linear surface: one
+  whose device scans the frame where it lies writes no pixel.
 - **Framebuffer memory policy is discovered, never guessed.** A linear
   framebuffer resource carries `WriteBack` for coherent RAM (QEMU `ramfb`)
   or `WriteCombine` for a CPU-written aperture. The kernel preserves that
-  policy into the page-table mapping; unsupported WC fails closed. The HVS
-  fallback and plane uploads use one bulk transfer. Scanout y-wrap remains
+  policy into the page-table mapping; unsupported WC fails closed. Each span is
+  written there in one bulk transfer. Scanout y-wrap remains
   disabled unless a backend explicitly proves wrap or bounded-pan semantics;
   neither current `ramfb` nor the Pi mailbox does.
 - **The lease is checked kernel-side, per present, with no oracle.** The

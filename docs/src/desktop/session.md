@@ -1734,7 +1734,8 @@ conclusion is *accepted*.
   owner's windows round-robin, so one window's backlog cannot starve a
   sibling's resize.
 - **Folding by what the quantity means.** A state edge (`Focus`, `Resized`,
-  `RedrawRequested`, `CloseRequested`, `Minimized`, `Shown`, `FramePresented`)
+  `RedrawRequested`, `CloseRequested`, `Minimized`, `Shown`, `FramePresented`,
+  `FramesOffered`, `FramesTaken`)
   is a value the app converges on, so a later one replaces the held one where it stands and a
   window owes at most one of each. A position is
   level-triggered (newest wins) and a wheel run is additive (a reversal ends
@@ -1761,7 +1762,7 @@ conclusion is *accepted*.
   that took the pointer's): a held press is shed together with its own
   release, so an app learns of neither rather than holding a press for ever,
   and alone where a cancel follows it, since the cancel also ends every press
-  the window was told of before. Folding leaves at most six state edges, one
+  the window was told of before. Folding leaves at most nine state edges, one
   pick conclusion (a window has one pick at a time), one authorisation's, one
   tool-window move's end, one pointer lock's start or end, the ends of presses
   already delivered, and of a save offer's ends and an items offer's each one
@@ -3061,6 +3062,42 @@ unseen, the display they wait on having been replaced. A window closed first is
 told nothing. The serials live on the session's own window records, so
 tracking a frame's fate allocates nothing; each window is told its fates in
 serial order, and a later serial answers for every one before it.
+
+### Lending a window the display's frames
+
+A window promoted to the whole screen is offered frames the display's driver
+allocated, where the display lends any, shows the window on a layer and they fit
+it, so its client's GPU draws what the display scans (`lend::FrameLender`,
+`plans/GPU.md` GP9.18). The lender runs once a turn of the loop, after the turn's
+frame went:
+
+- **Offered, then asked for.** The session tells the window `FramesOffered`, and
+  asks the display for nothing until its client answers `TakeFrames`: a client that
+  never does, or whose device cannot draw in them and gives them back, is not
+  offered them again, and one that asked and could be lent none is, a second later
+  at the soonest. No more than one set is made in a second, however often a client
+  gives one back and asks for another.
+- **Granted for a device.** Each region is granted to the window's process on
+  `Lent` terms, so it reaches them with its GPU alone. The session holds its own
+  mapping, which it reads as it reads the client's own frames.
+- **Kept while the window is on the display.** Others over it, a blur or a recording
+  take nothing from it: the desktop composes from the frames where they lie
+  ([the window manager](wm.md#frames-the-display-lends)). The loan ends once the
+  window is hidden or another has the display to itself, as the display goes dark or
+  is lost, and at the client's own resize. A dark display lets go of nothing it
+  reads, so a client left drawing in its frames would wait on it until the screen is
+  lit. The client is told `FramesTaken`, a present naming one of them is refused
+  from then on, one not yet shown is owed its fate unseen, and each buffer is freed
+  once the display reads it no more.
+- **Its picture is copied out for that memory to be lent again**, off the loop: a
+  thread copies the window's newest frame into the session's memory, and the window
+  shows the copy from then on. Nothing waits for it. A window that presents a frame
+  of its own first needs none. Where no memory is to be had the picture stays where
+  it lies and the copy is tried again a second later, no other set being lent
+  meanwhile.
+- **A frame is the client's again once the display is done with it.** The answer to
+  a present is held while the display may read the frame it hands over, and sent
+  as the flip that let go of it is reported.
 
 ## One composite per frame deadline
 

@@ -7,7 +7,8 @@
 //! presenter that asked (`shm_grant_peer`), so a present names a buffer by id
 //! and no pixel crosses the IPC. `Configure` answers the output frames the
 //! presenter rotates through; `AllocBuffer` answers a further buffer, for a
-//! layer or the pointer. Every request that acts *for a seat* carries that
+//! layer or the pointer, and `LendFrames` a set for one window's client to draw
+//! in. Every request that acts *for a seat* carries that
 //! seat's id, and the service gates each one, `Query` included, on the
 //! caller's live seat lease (`call_peer_seat`), so only the seat owner learns
 //! the mode, holds buffers, or scans out.
@@ -29,8 +30,8 @@ use core::ops::RangeInclusive;
 use crate::driver::clock::ClockRate;
 use crate::driver::display::{
     AccelCaps, AccelLayer, BufferId, CursorCaps, DamageList, DamageRect, DisplayDeviceReport,
-    DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, MAX_ACCEL_LAYERS,
-    MAX_DAMAGE_RECTS, NO_RECT,
+    DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, RefreshRate, LENT_FRAMES,
+    MAX_ACCEL_LAYERS, MAX_DAMAGE_RECTS, NO_RECT,
 };
 use crate::le::{put_i32, put_u16, put_u32, put_u64, read_i32, read_u16, read_u32, read_u64};
 use crate::origin::{ProcId, PROC_ID_LEN};
@@ -64,10 +65,11 @@ pub const DISPLAY_VERSION_V1: u16 = 1;
 pub const DISPLAY_MAX_FRAMES: u32 = 4;
 
 /// Most buffers one configuration holds: its frames, two for each layer the
-/// engine shows, and the pointer image. A containment bound on the table the
-/// service keeps for a presenter, not what memory the device reaches, which
-/// bounds them first.
-pub const DISPLAY_MAX_BUFFERS: usize = DISPLAY_MAX_FRAMES as usize + 2 * MAX_ACCEL_LAYERS + 1;
+/// engine shows, the pointer image, and the frames lent. A containment bound on
+/// the table the service keeps for a presenter, not what memory the device
+/// reaches, which bounds them first.
+pub const DISPLAY_MAX_BUFFERS: usize =
+    DISPLAY_MAX_FRAMES as usize + 2 * MAX_ACCEL_LAYERS + 1 + LENT_FRAMES;
 
 /// Maximum request, in bytes, the [`DISPLAY_ENDPOINT`] accepts: exactly
 /// one fixed-width [`DisplayRequest`].
@@ -91,6 +93,7 @@ const UNUSED_LAYER: AccelLayer = AccelLayer {
     dst_width_px: 0,
     dst_height_px: 0,
     opacity: 0,
+    opaque: false,
 };
 
 impl LayerList {
@@ -193,6 +196,14 @@ pub enum DisplayRequest {
         /// Height in pixels.
         height_px: u32,
     },
+    /// Allocate frames the output's size for the presenter to lend to one
+    /// window's client, for its own device to draw in
+    /// ([`AcceleratedDisplay::lend_frames`](crate::driver::display::AcceleratedDisplay::lend_frames)):
+    /// each a buffer of the configuration's.
+    LendFrames {
+        /// The seat the frames are for.
+        seat_id: u64,
+    },
     /// Free a buffer the configuration allocated.
     FreeBuffer {
         /// The seat the buffer is for.
@@ -259,6 +270,8 @@ const OP_SET_CURSOR: u16 = 10;
 const OP_MOVE_CURSOR: u16 = 11;
 /// Wire operation discriminant of [`DisplayRequest::HideCursor`].
 const OP_HIDE_CURSOR: u16 = 12;
+/// Wire operation discriminant of [`DisplayRequest::LendFrames`].
+const OP_LEND_FRAMES: u16 = 13;
 
 /// Offset of the operation block, after the magic, version, op and seat.
 const BODY_AT: usize = 16;
@@ -273,8 +286,8 @@ const LAYERS_AT: usize = 24;
 const DAMAGE_RECT_LEN: usize = DamageRect::WIRE_LEN;
 
 /// Encoded size of one layer: the buffer (4), its source rectangle (16), the
-/// destination origin (8) and size (8), the opacity (1) and a reserved tail
-/// (3).
+/// destination origin (8) and size (8), the opacity (1), whether it is opaque
+/// (1) and a reserved tail (2).
 const LAYER_LEN: usize = 40;
 
 impl DisplayRequest {
@@ -333,6 +346,7 @@ impl DisplayRequest {
                 put_u32(&mut out, BODY_AT + 4, height_px);
                 (OP_ALLOC_BUFFER, seat_id)
             }
+            Self::LendFrames { seat_id } => (OP_LEND_FRAMES, seat_id),
             Self::FreeBuffer { seat_id, buffer } => {
                 put_u32(&mut out, BODY_AT, buffer.get());
                 (OP_FREE_BUFFER, seat_id)
@@ -380,8 +394,8 @@ impl DisplayRequest {
     /// * [`Errno::BufferTooSmall`] — `bytes` cannot hold a whole request.
     /// * [`Errno::BadMagic`] — wrong magic or a dirty reserved tail.
     /// * [`Errno::AbiVersionUnsupported`] — not `display-v1`.
-    /// * [`Errno::OutOfRange`] — an operation, pixel format or power state
-    ///   outside the closed set, or a zero buffer id.
+    /// * [`Errno::OutOfRange`] — an operation, pixel format, power state or
+    ///   layer opacity outside the closed set, or a zero buffer id.
     /// * [`Errno::LengthOutOfRange`] — a zero extent, an empty or overlong
     ///   damage or layer list, or an empty rectangle.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Errno> {
@@ -428,6 +442,10 @@ impl DisplayRequest {
                     width_px,
                     height_px,
                 })
+            }
+            OP_LEND_FRAMES => {
+                reserved_zero(bytes, BODY_AT)?;
+                Ok(Self::LendFrames { seat_id })
             }
             OP_FREE_BUFFER => {
                 reserved_zero(bytes, BODY_AT + 4)?;
@@ -549,15 +567,21 @@ fn put_layer(out: &mut [u8], at: usize, layer: &AccelLayer) {
     put_u32(out, at + 28, layer.dst_width_px);
     put_u32(out, at + 32, layer.dst_height_px);
     out[at + 36] = layer.opacity;
+    out[at + 37] = u8::from(layer.opaque);
 }
 
 /// Read one layer from `at`: a real buffer, a non-empty source and a
 /// non-empty destination. Whether the device admits it is the server's to
 /// decide.
 fn read_layer(bytes: &[u8], at: usize) -> Result<AccelLayer, Errno> {
-    if bytes[at + 37..at + LAYER_LEN].iter().any(|&b| b != 0) {
+    if bytes[at + 38..at + LAYER_LEN].iter().any(|&b| b != 0) {
         return Err(Errno::BadMagic);
     }
+    let opaque = match bytes[at + 37] {
+        0 => false,
+        1 => true,
+        _ => return Err(Errno::OutOfRange),
+    };
     let src = DamageRect::from_bytes(&bytes[at + 4..])?;
     if src.width_px == 0 || src.height_px == 0 {
         return Err(Errno::LengthOutOfRange);
@@ -571,6 +595,7 @@ fn read_layer(bytes: &[u8], at: usize) -> Result<AccelLayer, Errno> {
         dst_width_px,
         dst_height_px,
         opacity: bytes[at + 36],
+        opaque,
     })
 }
 
@@ -910,6 +935,99 @@ pub fn decode_buffer_reply(bytes: &[u8]) -> Result<GrantedBuffer, Errno> {
     })
 }
 
+/// One frame a `LendFrames` answered: the buffer and the presenter's handle for
+/// it, and the shared region it lies in, which the presenter passes on to the
+/// client that draws in it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LentFrame {
+    /// The buffer, and the presenter's handle for it.
+    pub grant: BufferGrant,
+    /// The kernel's id of its region.
+    pub region: u64,
+}
+
+/// The frames a `LendFrames` answered, the output's size each.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LentFrames {
+    /// Bytes from one row to the next of every frame.
+    pub stride_bytes: u32,
+    /// The driver instance that granted them.
+    pub grantor: ProcId,
+    /// The frames.
+    pub frames: [LentFrame; LENT_FRAMES],
+}
+
+/// Offset of a `LendFrames` reply's grantor.
+const LENT_GRANTOR_AT: usize = 8;
+/// Offset of a `LendFrames` reply's first frame.
+const LENT_FRAMES_AT: usize = LENT_GRANTOR_AT + PROC_ID_LEN;
+/// Encoded size of one lent frame: its grant and its region (8).
+const LENT_FRAME_LEN: usize = BufferGrant::WIRE_LEN + 8;
+
+/// Reply length, in bytes, of a `LendFrames`: the status word, the stride (4),
+/// the grantor (16) and each frame's grant and region (24).
+pub const DISPLAY_LENT_REPLY_LEN: usize = LENT_FRAMES_AT + LENT_FRAMES * LENT_FRAME_LEN;
+
+/// Encode a `LendFrames` outcome; a refusal is the zero-padded status word.
+#[must_use]
+pub fn encode_lent_reply(result: Result<LentFrames, Errno>) -> [u8; DISPLAY_LENT_REPLY_LEN] {
+    let mut out = [0u8; DISPLAY_LENT_REPLY_LEN];
+    match result {
+        Ok(lent) => {
+            put_u32(&mut out, 4, lent.stride_bytes);
+            out[LENT_GRANTOR_AT..LENT_FRAMES_AT].copy_from_slice(&lent.grantor.to_le_bytes());
+            for (index, frame) in lent.frames.iter().enumerate() {
+                let at = LENT_FRAMES_AT + index * LENT_FRAME_LEN;
+                frame.grant.put(&mut out, at);
+                put_u64(&mut out, at + BufferGrant::WIRE_LEN, frame.region);
+            }
+        }
+        Err(err) => put_status(&mut out, Err(err)),
+    }
+    out
+}
+
+/// Decode a `LendFrames` reply frame.
+///
+/// # Errors
+///
+/// As [`decode_configure_reply`], for every frame, and [`Errno::OutOfRange`] for
+/// a zero region.
+pub fn decode_lent_reply(bytes: &[u8]) -> Result<LentFrames, Errno> {
+    if bytes.len() < DISPLAY_LENT_REPLY_LEN {
+        return Err(Errno::BufferTooSmall);
+    }
+    crate::reply::decode_status_reply(&bytes[..4])?;
+    let stride_bytes = read_u32(bytes, 4);
+    if stride_bytes == 0 {
+        return Err(Errno::LengthOutOfRange);
+    }
+    let grantor = ProcId::from_bytes(&bytes[LENT_GRANTOR_AT..LENT_FRAMES_AT])?;
+    if grantor.is_kernel() {
+        return Err(Errno::OutOfRange);
+    }
+    let frame = |index: usize| {
+        let at = LENT_FRAMES_AT + index * LENT_FRAME_LEN;
+        let region = read_u64(bytes, at + BufferGrant::WIRE_LEN);
+        if region == 0 {
+            return Err(Errno::OutOfRange);
+        }
+        Ok(LentFrame {
+            grant: BufferGrant::read(bytes, at)?,
+            region,
+        })
+    };
+    let mut frames = [frame(0)?; LENT_FRAMES];
+    for (index, slot) in frames.iter_mut().enumerate().skip(1) {
+        *slot = frame(index)?;
+    }
+    Ok(LentFrames {
+        stride_bytes,
+        grantor,
+        frames,
+    })
+}
+
 /// What a `Present` or `PresentLayers` answered: whether the frame is shown or
 /// queued, the present's sequence number within its configuration, which a
 /// queued present's [`DisplayEvent::Presented`] carries, and when.
@@ -988,6 +1106,8 @@ pub struct Planes {
     pub accel: Option<AccelCaps>,
     /// The cursor plane, if any.
     pub cursor: Option<CursorCaps>,
+    /// Whether the driver lends frames for a layer to show as they lie.
+    pub lends: bool,
 }
 
 /// Set when a planes reply carries a layer compositor.
@@ -1000,15 +1120,18 @@ const PLANES_HW_SCALING: u32 = 1 << 2;
 const PLANES_CURSOR: u32 = 1 << 3;
 /// Set when the compositor blends a translucent layer without banding.
 const PLANES_BAND_FREE_BLEND: u32 = 1 << 4;
+/// Set when the driver lends frames for the compositor to show as they lie.
+const PLANES_LENDS: u32 = 1 << 5;
 /// Every flag this ABI defines.
 const PLANES_KNOWN: u32 = PLANES_ACCEL
     | PLANES_PER_LAYER_OPACITY
     | PLANES_HW_SCALING
     | PLANES_CURSOR
-    | PLANES_BAND_FREE_BLEND;
+    | PLANES_BAND_FREE_BLEND
+    | PLANES_LENDS;
 /// The flags that describe the compositor, and so need [`PLANES_ACCEL`].
 const PLANES_ACCEL_ONLY: u32 =
-    PLANES_PER_LAYER_OPACITY | PLANES_HW_SCALING | PLANES_BAND_FREE_BLEND;
+    PLANES_PER_LAYER_OPACITY | PLANES_HW_SCALING | PLANES_BAND_FREE_BLEND | PLANES_LENDS;
 
 /// Reply length, in bytes, of a `QueryPlanes`: the status word, the flags
 /// (4), the compositor's limits (12) and the cursor plane's (8), each block
@@ -1032,6 +1155,9 @@ pub fn encode_planes_reply(result: Result<Planes, Errno>) -> [u8; DISPLAY_PLANES
                 }
                 if caps.band_free_blend {
                     flags |= PLANES_BAND_FREE_BLEND;
+                }
+                if planes.lends {
+                    flags |= PLANES_LENDS;
                 }
                 put_u32(&mut out, 8, caps.max_layers);
                 put_u32(&mut out, 12, caps.max_width_px);
@@ -1106,7 +1232,11 @@ pub fn decode_planes_reply(bytes: &[u8]) -> Result<Planes, Errno> {
         }
         None
     };
-    Ok(Planes { accel, cursor })
+    Ok(Planes {
+        accel,
+        cursor,
+        lends: flags & PLANES_LENDS != 0,
+    })
 }
 
 /// What the service posts to a configuration's port.

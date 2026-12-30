@@ -52,7 +52,11 @@ asks (§15.7).
    frame, its per-window copy rebuilt from the app's frame before the
    compositor reads it again (`plans/GPU.md` GP6.4, User ruling 2026-11-24).
    The compositor composes the desktop straight into one too (`plans/GPU.md`
-   GD2).
+   GD2). And while a window has the screen to itself its client may be lent a set of
+   frames this driver allocated for it, which its GPU draws in and the engine scans
+   as they lie, with no copy at all: the driver's memory lent to the application,
+   never the application's shown to the hardware (`plans/GPU.md` GP9.18, User
+   ruling 2026-12-29).
 2. **`gpu_virtio` is an honest 2D driver and reports no layer compositor.**
    virtio-gpu's scanouts are separate monitors, not overlay planes: a device
    has one primary plane per scanout and one cursor. Its zero-copy path is the
@@ -212,7 +216,8 @@ layout moves into one `kernel/tairix-kernel` module every port calls.
 - **One memory seam.** `tairix_display::BufferMemory`/`SharedBuffer` for every
   engine, `DeviceBuffer` for one whose device reads a buffer where it lies,
   and `RtDeviceMemory`, the one `shm_create_dma`-backed allocator the HVS and
-  `gpu_virtio` share.
+  `gpu_virtio` share: its presenter caches what it carves and settles what it draws
+  there (`plans/GPU.md` GD12).
 - **The compositor presents through `tairix_display::Presenter`**: the mode,
   `present(frame, damage)`, `set_power`, `layers()` → `LayerPresenter`
   (caps, buffer allocation and the mapped pixels, `present_layers`), and
@@ -232,8 +237,9 @@ read unless the caller holds that seat's live lease.
 |---|---|
 | `Query` | the output's mode and the rate it scans at, or none |
 | `Configure { mode, events port }` | the frame count, the stride, one `RegionGrant` per frame, the grantor; the port must be the caller's (`call_peer_port`) and admit this endpoint |
-| `QueryPlanes` | `AccelCaps` or none, `CursorCaps` or none |
+| `QueryPlanes` | `AccelCaps` or none, `CursorCaps` or none, and whether the driver lends frames |
 | `AllocBuffer { width, height }` / `FreeBuffer { id }` | the buffer's id, stride and grant / status |
+| `LendFrames` | three output-sized buffers' ids, grants and regions, and their stride (`plans/GPU.md` GP9.18) |
 | `Present { buffer, damage }` | status, and whether it is shown or queued |
 | `PresentLayers { count, layers }` | as `Present`; `count ≤ max_layers ≤ MAX_ACCEL_LAYERS` |
 | `SetCursor { buffer, hot spot }` / `HideCursor` / `MoveCursor { x, y }` | status; the image is the buffer's size |
@@ -343,7 +349,9 @@ calls `move_to`.
 ## H — `bcm2711_hvs` as an `AcceleratedDisplay`
 
 - Frames and layer buffers are `shm_create_dma` carves below the HVS's reach,
-  scanned out where they lie: a present writes no pixel.
+  scanned out where they lie: a present writes no pixel. Whoever draws in one caches
+  it and settles it before the present, since the HVS snoops nothing
+  (`plans/GPU.md` GD12).
 - `present_layers` writes a display list of one plane per layer — position,
   source crop, scaled size where `src ≠ dst`, per-plane alpha (premultiplied,
   with the constant `opacity` where `per_layer_opacity`) — into a free list

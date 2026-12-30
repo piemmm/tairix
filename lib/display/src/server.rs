@@ -37,15 +37,16 @@
 //!   present latching answers for every one before it.
 
 use tairix_abi::display_ipc::{
-    encode_buffer_reply, encode_configure_reply, encode_mode_reply, encode_planes_reply,
-    encode_present_reply, encode_stats_reply, BufferGrant, ConfiguredFrames, DisplayEvent,
-    DisplayRequest, DisplayStats, GrantedBuffer, Planes, PresentReply, DISPLAY_BUFFER_REPLY_LEN,
-    DISPLAY_CONFIGURE_REPLY_LEN, DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES, DISPLAY_MODE_REPLY_LEN,
-    DISPLAY_PLANES_REPLY_LEN, DISPLAY_PRESENT_REPLY_LEN, DISPLAY_STATS_REPLY_LEN,
+    encode_buffer_reply, encode_configure_reply, encode_lent_reply, encode_mode_reply,
+    encode_planes_reply, encode_present_reply, encode_stats_reply, BufferGrant, ConfiguredFrames,
+    DisplayEvent, DisplayRequest, DisplayStats, GrantedBuffer, LentFrame, LentFrames, Planes,
+    PresentReply, DISPLAY_BUFFER_REPLY_LEN, DISPLAY_CONFIGURE_REPLY_LEN, DISPLAY_LENT_REPLY_LEN,
+    DISPLAY_MAX_BUFFERS, DISPLAY_MAX_FRAMES, DISPLAY_MODE_REPLY_LEN, DISPLAY_PLANES_REPLY_LEN,
+    DISPLAY_PRESENT_REPLY_LEN, DISPLAY_STATS_REPLY_LEN,
 };
 use tairix_abi::driver::display::{
-    AccelLayer, BufferId, DamageList, DamageRect, Display, DisplayDeviceReport, DisplayFormat,
-    DisplayMode, DisplayPower, OutputMode, Presented, Serviced,
+    AccelLayer, AllocatedBuffer, BufferId, DamageList, DamageRect, Display, DisplayDeviceReport,
+    DisplayFormat, DisplayMode, DisplayPower, OutputMode, Presented, Serviced, LENT_FRAMES,
 };
 use tairix_abi::ipc::{Reoffer, SendRefusal};
 use tairix_abi::reply::{encode_status_reply, STATUS_REPLY_LEN};
@@ -59,7 +60,10 @@ use tairix_log::Doubling;
 pub const DISPLAY_REPLY_MAX: usize = max(
     max(DISPLAY_STATS_REPLY_LEN, DISPLAY_CONFIGURE_REPLY_LEN),
     max(
-        max(DISPLAY_MODE_REPLY_LEN, DISPLAY_BUFFER_REPLY_LEN),
+        max(
+            DISPLAY_LENT_REPLY_LEN,
+            max(DISPLAY_MODE_REPLY_LEN, DISPLAY_BUFFER_REPLY_LEN),
+        ),
         max(DISPLAY_PRESENT_REPLY_LEN, DISPLAY_PLANES_REPLY_LEN),
     ),
 );
@@ -319,10 +323,7 @@ impl<C: MonotonicClock> DisplayServer<C> {
                 frame(reply, &encode_configure_reply(result))
             }
             DisplayRequest::QueryPlanes { seat_id } => {
-                let result = leased(peer, ticket, seat_id).map(|_| Planes {
-                    accel: display.as_accelerated().map(|accel| accel.accel_caps()),
-                    cursor: display.hardware_cursor().map(|cursor| cursor.cursor_caps()),
-                });
+                let result = leased(peer, ticket, seat_id).map(|_| planes(display));
                 frame(reply, &encode_planes_reply(result))
             }
             DisplayRequest::AllocBuffer {
@@ -334,6 +335,11 @@ impl<C: MonotonicClock> DisplayServer<C> {
                     self.alloc(display, delivery, ticket, lease, width_px, height_px)
                 });
                 frame(reply, &encode_buffer_reply(result))
+            }
+            DisplayRequest::LendFrames { seat_id } => {
+                let result = leased(peer, ticket, seat_id)
+                    .and_then(|lease| self.lend(display, delivery, ticket, lease));
+                frame(reply, &encode_lent_reply(result))
             }
             DisplayRequest::FreeBuffer { seat_id, buffer } => {
                 let result = leased(peer, ticket, seat_id)
@@ -707,6 +713,63 @@ impl<C: MonotonicClock> DisplayServer<C> {
         })
     }
 
+    /// Allocate the frames `lease`'s presenter lends to one window, each held and
+    /// granted as its further buffers are: all of them, or none.
+    fn lend(
+        &mut self,
+        display: &mut dyn Display,
+        delivery: &mut dyn Delivery,
+        ticket: u64,
+        lease: (u64, u64),
+    ) -> Result<LentFrames, Errno> {
+        let grantor = delivery.grantor();
+        let output = display.output();
+        let configured = self.configured(lease)?;
+        if output != Some(configured.mode) {
+            return Err(Errno::Stale);
+        }
+        let held = configured.buffers.len();
+        if held + LENT_FRAMES > DISPLAY_MAX_BUFFERS {
+            return Err(Errno::NoSpace);
+        }
+        let lending = display.as_accelerated().filter(|accel| accel.lends());
+        let buffers = lending
+            .ok_or(Errno::NotSupported)?
+            .lend_frames()
+            .map_err(DriverError::as_errno)?;
+        let stride_bytes = buffers[0].stride_bytes;
+        let size = (configured.mode.width_px, configured.mode.height_px);
+        let mut frames = buffers.map(|buffer| LentFrame {
+            grant: BufferGrant {
+                buffer: buffer.id,
+                grant: 0,
+            },
+            region: buffer.region,
+        });
+        let granted = frames
+            .iter_mut()
+            .zip(&buffers)
+            .try_for_each(|(frame, buffer)| {
+                if buffer.stride_bytes != stride_bytes {
+                    return Err(Errno::DeviceFault);
+                }
+                frame.grant.grant = hold(delivery, ticket, configured, buffer, (size, false))?;
+                Ok(())
+            });
+        if let Err(refused) = granted {
+            configured.buffers.truncate(held);
+            for buffer in &buffers {
+                let _ = display.free_buffer(buffer.id);
+            }
+            return Err(refused);
+        }
+        Ok(LentFrames {
+            stride_bytes,
+            grantor,
+            frames,
+        })
+    }
+
     /// Free a buffer `lease`'s configuration allocated beyond its frames.
     fn free(
         &mut self,
@@ -924,20 +987,8 @@ fn grant_buffer(
     let allocated = display
         .alloc_buffer(width_px, height_px)
         .map_err(DriverError::as_errno)?;
-    let granted = delivery.grant(allocated.region, ticket);
-    let held = Held {
-        id: allocated.id,
-        width_px,
-        height_px,
-        frame,
-    };
-    match granted.and_then(|grant| {
-        configured
-            .buffers
-            .try_push(held)
-            .map(|()| grant)
-            .map_err(|_| Errno::NoSpace)
-    }) {
+    let size = (width_px, height_px);
+    match hold(delivery, ticket, configured, &allocated, (size, frame)) {
         Ok(grant) => Ok((
             BufferGrant {
                 buffer: allocated.id,
@@ -949,6 +1000,40 @@ fn grant_buffer(
             let _ = display.free_buffer(allocated.id);
             Err(err)
         }
+    }
+}
+
+/// Grant `buffer`, of `size` pixels and an output frame where `frame` says so, to
+/// the caller `ticket` and hold it in `configured`, answering the caller's handle.
+fn hold(
+    delivery: &mut dyn Delivery,
+    ticket: u64,
+    configured: &mut Configured,
+    buffer: &AllocatedBuffer,
+    ((width_px, height_px), frame): ((u32, u32), bool),
+) -> Result<u64, Errno> {
+    let grant = delivery.grant(buffer.region, ticket)?;
+    let held = Held {
+        id: buffer.id,
+        width_px,
+        height_px,
+        frame,
+    };
+    configured
+        .buffers
+        .try_push(held)
+        .map_err(|_| Errno::NoSpace)?;
+    Ok(grant)
+}
+
+/// What `display` composites and draws in hardware, and whether it lends frames.
+fn planes(display: &mut dyn Display) -> Planes {
+    let accel = display.as_accelerated();
+    let accel = accel.map(|accel| (accel.accel_caps(), accel.lends()));
+    Planes {
+        accel: accel.map(|(caps, _)| caps),
+        cursor: display.hardware_cursor().map(|cursor| cursor.cursor_caps()),
+        lends: accel.is_some_and(|(_, lends)| lends),
     }
 }
 

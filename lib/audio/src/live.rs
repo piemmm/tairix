@@ -236,7 +236,8 @@ impl LiveStream {
         .map_err(OpenFailure::Ring)?;
         let region = SharedRegion::create(geometry.region_len())
             .ok_or(OpenFailure::Ring(Errno::OutOfMemory))?;
-        let granted = tairix_rt::shm_grant(region.id(), AUDIO_ENDPOINT);
+        let granted =
+            tairix_rt::shm_grant(region.id(), AUDIO_ENDPOINT, tairix_abi::ShareTerms::Open);
         let handle =
             u64::try_from(granted).map_err(|_| OpenFailure::Ring(Errno::from_syscall(granted)))?;
         client

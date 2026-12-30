@@ -38,6 +38,7 @@
 use core::fmt;
 use core::ptr::NonNull;
 
+use tairix_abi::driver::DmaCaching;
 use tairix_abi::DmaCoherence;
 use tairix_collections::RangeMap;
 
@@ -155,16 +156,20 @@ pub enum SharedMemory {
     /// coherent in every process so no mapping can hold a line the device
     /// never sees, and marked [`MapFlags::DMA`].
     DmaCoherent,
+    /// A buffer a DMA master that does not snoop reads or writes, which every
+    /// process caches and settles: ordinary RAM, marked [`MapFlags::DMA`].
+    DmaSettled,
 }
 
 impl SharedMemory {
     /// The memory a buffer shared with a DMA master whose accesses are
-    /// `coherence` is.
+    /// `coherence` is, cached by the processes that map it as `caching` says.
     #[must_use]
-    pub const fn dma(coherence: DmaCoherence) -> Self {
-        match coherence {
-            DmaCoherence::Snooped => Self::DmaSnooped,
-            DmaCoherence::Unsnooped => Self::DmaCoherent,
+    pub const fn dma(coherence: DmaCoherence, caching: DmaCaching) -> Self {
+        match (coherence, caching) {
+            (DmaCoherence::Snooped, _) => Self::DmaSnooped,
+            (DmaCoherence::Unsnooped, DmaCaching::Coherent) => Self::DmaCoherent,
+            (DmaCoherence::Unsnooped, DmaCaching::Settled) => Self::DmaSettled,
         }
     }
 
@@ -172,7 +177,7 @@ impl SharedMemory {
         let data = MapFlags::READ | MapFlags::WRITE | MapFlags::USER;
         match self {
             Self::Cacheable => data,
-            Self::DmaSnooped => data | MapFlags::DMA,
+            Self::DmaSnooped | Self::DmaSettled => data | MapFlags::DMA,
             Self::DmaCoherent => data | MapFlags::DMA | MapFlags::DMA_COHERENT,
         }
     }

@@ -9,6 +9,8 @@ un yn ei luniadu, a chnewyllyn cyfrifo o'ch eiddo eich hun
 
 `gpucheck --present`
 
+`gpucheck --time`
+
 `gpucheck --shader FILE [--words N]`
 
 ## DESCRIPTION
@@ -89,6 +91,18 @@ llun unwaith bob ffrâm nes pwyso Escape neu gau'r ffenestr, ac yna'n
 argraffu sawl ffrâm a gyflwynodd, beth a'u lluniadodd, ac a ddangosodd y
 sgrin bob un.
 
+Gyda `--time` mae'r gorchymyn yn amseru pob GPU yn lle hynny: wrth lenwi
+a chopïo 8 MiB o gof; wrth gopïo llun 1920 wrth 1080 picsel allan i'r
+cof, i mewn o'r cof ac i lun arall, a chlirio un; wrth osod arwyneb
+tryleu dros un arall, fel y gwna'r bwrdd gwaith, a lluniadu llun dros un
+arall; ac wrth wneud y gwaith lleiaf posibl, sef cost unrhyw waith. Ar
+gyfer pob peth mae'n argraffu faint o amser y mae un yn ei gymryd,
+canolrif pum mesuriad, a faint yw hynny mewn eiliad; mae'n enwi'r hyn
+nad yw GPU yn ei redeg. Nid oes amser anghywir: diben yr amserau yw
+cymharu un GPU ag un arall, neu'r un GPU o un fersiwn o'r system i'r
+nesaf. Mae rhaglenni eraill sy'n lluniadu yn y cyfamser yn rhannu'r GPU
+ac yn hwyhau'r amserau.
+
 Gyda `--shader` mae'r gorchymyn yn rhedeg rhaglen o'ch eiddo eich hun yn
 lle hynny: y cnewyllyn cyfrifo yn FILE, wedi'i ysgrifennu yn WGSL neu
 wedi'i grynhoi i SPIR-V, a dechrau'r ffeil sy'n dangos pa un ydyw. Caiff
@@ -115,6 +129,8 @@ neu GPU na weinyddodd ddim byd ar ôl rhoi'r gorau iddo.
 
 - `--present` — dangos y llun ar sgrin lawn, a gwirio bod y sgrin wedi
   dangos pob ffrâm a gyflwynwyd.
+- `--time` — amseru pob GPU a weinyddir wrth lenwi, copïo, clirio a
+  lluniadu.
 - `--shader FILE` — rhedeg y cnewyllyn cyfrifo yn FILE, cod ffynhonnell
   WGSL neu fodiwl SPIR-V, ar bob GPU a weinyddir ac ar y ddyfais
   feddalwedd.
@@ -127,6 +143,7 @@ neu GPU na weinyddodd ddim byd ar ôl rhoi'r gorau iddo.
 - `gpucheck` — gwirio pob GPU a weinyddir.
 - `gpucheck --present` — dangos y llun ar sgrin lawn; pwyso Escape i
   stopio.
+- `gpucheck --time` — amseru pob GPU a weinyddir.
 - `gpucheck --shader double.wgsl` — rhedeg cnewyllyn WGSL dros 256 gair
   ar bob GPU a weinyddir.
 - `gpucheck --shader kernel.spv --words 4096` — rhedeg cnewyllyn wedi'i
@@ -135,16 +152,17 @@ neu GPU na weinyddodd ddim byd ar ôl rhoi'r gorau iddo.
 ## EXIT STATUS
 
 - `0` — cytunodd pob GPU a weinyddir â'r ddyfais feddalwedd; gyda
-  `--present`, dangosodd y sgrin bob ffrâm a gyflwynwyd; gyda
-  `--shader`, cytunodd pob GPU a weinyddir â'r ddyfais feddalwedd ar y
-  cnewyllyn.
+  `--present`, dangosodd y sgrin bob ffrâm a gyflwynwyd; gyda `--time`,
+  amserwyd pob GPU a weinyddir; gyda `--shader`, cytunodd pob GPU a
+  weinyddir â'r ddyfais feddalwedd ar y cnewyllyn.
 - `1` — roedd GPU yn wahanol neu ni ellid ei gyrraedd, ni weinyddir
   unrhyw GPU, ni ellid rhestru'r GPUau a weinyddir, neu ni allai'r
   ddyfais feddalwedd redeg y gwaith; gyda `--present`, roedd ffrâm na
   ddangoswyd, ni chyflwynwyd yr un, neu fe wrthododd y ffenestr neu'r
-  ddyfais gam; gyda `--shader`, ni ellid darllen y ffeil, gwrthodwyd y
-  cnewyllyn, neu roedd GPU yn wahanol. Mae llinell orchymyn na ddeallwyd
-  hefyd yn gorffen â `1`.
+  ddyfais gam; gyda `--time`, gwrthododd GPU ran o'r gwaith; gyda
+  `--shader`, ni ellid darllen y ffeil, gwrthodwyd y cnewyllyn, neu
+  roedd GPU yn wahanol. Mae llinell orchymyn na ddeallwyd hefyd yn
+  gorffen â `1`.
 
 ## ENVIRONMENT
 

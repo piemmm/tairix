@@ -18,7 +18,7 @@ use tairix_abi::driver::mmio::RegisterBlock;
 use tairix_abi::hwlink::LinkRequest;
 use tairix_abi::hwtree::HwResource;
 use tairix_abi::{Delay, DriverError, Errno, ProcId, PROC_ID_LEN};
-use tairix_display::{BufferMemory, DeviceBuffer, SharedBuffer};
+use tairix_display::{BufferMemory, DeviceBuffer, LendingMemory, SharedBuffer};
 use tairix_drvrt::testkit::{FakeKernel, Records};
 use tairix_drvrt::Supplier;
 use tairix_encoder::{EncoderServer, Record as EncoderRecord};
@@ -222,6 +222,8 @@ pub struct ModelBuffers {
     pub carved: Carved,
     /// Buffers the allocator gives before it runs out.
     pub limit: Option<usize>,
+    /// Regions a client holds, whatever the engine has given back.
+    pub kept: Rc<RefCell<BTreeSet<u64>>>,
 }
 
 /// Where the model's buffers start on the bus: the legacy alias of RAM.
@@ -264,6 +266,17 @@ impl BufferMemory for ModelBuffers {
         let bytes = Rc::new(RefCell::new(vec![0; len]));
         carved.push((bus, region, bytes.clone()));
         Ok(ModelBuffer { bus, region, bytes })
+    }
+}
+
+impl LendingMemory for ModelBuffers {
+    fn lives(&self, id: u64) -> bool {
+        self.kept.borrow().contains(&id)
+            || self
+                .carved
+                .borrow()
+                .iter()
+                .any(|(_, region, bytes)| *region == id && !bytes.borrow().is_empty())
     }
 }
 

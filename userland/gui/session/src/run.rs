@@ -113,8 +113,8 @@ mod program {
         SlotPress, WindowEvent, WINDOW_ENDPOINT, WINDOW_MAX_REQUEST,
     };
     use tairix_abi::{
-        CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, WaitFlags, WaitSetOp,
-        WaitSourceKind, WaitStatus, DATETIME_RUN_PATH, ENV_SHOWN_NAME, FILES_RUN_PATH,
+        CapabilityId, Errno, FdWire, Notice, NoticeTopic, Origin, ProcId, ShareTerms, WaitFlags,
+        WaitSetOp, WaitSourceKind, WaitStatus, DATETIME_RUN_PATH, ENV_SHOWN_NAME, FILES_RUN_PATH,
         NO_TIMEOUT_NS, ORIGIN_WIRE_LEN, SETTINGS_RUN_PATH, STDIN, WAIT_PID_ANY,
     };
     use tairix_appdata::RtHost;
@@ -196,33 +196,34 @@ mod program {
         DesktopAction, DesktopActivation, DesktopDrop, DesktopEnd, DesktopOutcome, DesktopShell,
         DeviceInputSource, DocumentAuthority, DocumentRelay, DragEnd, DragPlace, DragSurface,
         DropRefusal, ElevateAsk, Elevation, Elevator, FileManagerFound, FileManagerHand,
-        FileManagerKeeper, FileOffer, FrameContent, FrameOutcome, FramePacer, FrameReportGate,
-        FrameShow, FrameStatsPublisher, FrameStatsSink, GestureRefusal, HangTracker, HeldTarget,
-        HoldBack, IdleAction, IdleClock, IdlePolicy, InputPolicy, ItemsOffer, ItemsOfferEnd,
-        KeyboardInputSource, Launch, LaunchDocument, LaunchHost, LaunchTable, LaunchTarget,
-        LayerDecision, LayerFeed, Listing as Authorisers, LoadedPrograms, MachineWatch, OfferEnd,
-        OwedReport, OwnPick, OwnerBundleGate, OwnerWindow, PickAccess, PickEnd, PickStep,
-        PinboardApplied, PinboardCall, PinboardRefusal, PlacedItem, Prepared, PresentedOwners,
-        PreviewBudget, PreviewDone, PreviewJob, PreviewRequest, PreviewRun, PreviewTarget,
-        PromptOutcome, Publication, Requester, ResizedRecord, ResolutionAsk, ResolutionPrompt,
-        Routed, SaveEnd, SaveOffer, SaverContext, SaverEnd, SaverLaunch, SaverLauncher, SaverSetup,
-        ScreenFade, ScreenLock, Screensaver, Seat, SeatDrain, SeatEventReader, SeatInputChannel,
-        SeatRouter, SeatWake, SessionFileReader, SessionPicker, SessionWindows, ShellWindowHost,
-        SizedRecord, SlideWant, SlotAnswer, SlotKey, SoundCall, SwitchboardMailbox,
-        SwitchboardOutcome, SwitchboardServe, Timed, Trial, TrialEnd, TrialOutcome, Typing,
-        UnlockAnswer, UnlockAsk, WallpaperDesk, WallpaperJob, WallpaperService, WallpaperSource,
-        WindowUnder, APP_ATTACH, APP_BAR_SETTLED, APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN,
-        APP_BAR_SLOT_SHOWN_MESSAGE, CONTENT_RELEASED, CONTENT_RELEASED_MESSAGE, DESKTOP_RESIZED,
-        DESKTOP_RESIZED_MESSAGE, DESKTOP_RESTYLED, DESKTOP_RESTYLED_MESSAGE, ELEVATE_PROMPT_SHOWN,
-        ELEVATE_PROMPT_SHOWN_MESSAGE, FILES_LABEL, LAYER_FEEDS, LAYER_FEEDS_RESUMED_MESSAGE,
-        LAYER_FEEDS_STOPPED_MESSAGE, LAYER_OPENED, LAYER_OPENED_MESSAGE, LAYER_REFUSED,
-        LAYER_REFUSED_MESSAGE, LAYER_RETIRED, LAYER_RETIRED_MESSAGE, LIBRARY_SHOWN,
-        LIBRARY_SHOWN_MESSAGE, MENU_SHOWN, MENU_SHOWN_MESSAGE, MIN_FRAME_PUBLISH_INTERVAL_NS,
-        NOTICES_LEFT, NOTICES_LEFT_MESSAGE, PICKER_SHOWN, PICKER_SHOWN_MESSAGE, PINBOARD_SETTLED,
-        PINBOARD_SETTLED_MESSAGE, SETTINGS_LABEL, SET_TIME_PURPOSE, SWITCHBOARD_CALL_REFUSED,
-        SWITCHBOARD_LABEL, SWITCHBOARD_RUN_PATH, TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE,
-        TRIAL_SHOWN, TRIAL_SHOWN_MESSAGE, USAGE, WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE,
-        WINDOW_SHOWN, WINDOW_SHOWN_MESSAGE, WINDOW_SIZED, WINDOW_SIZED_MESSAGE,
+        FileManagerKeeper, FileOffer, FrameContent, FrameCopy, FrameLender, FrameOutcome,
+        FramePacer, FrameReportGate, FrameShow, FrameStatsPublisher, FrameStatsSink,
+        GestureRefusal, HangTracker, HeldTarget, HoldBack, IdleAction, IdleClock, IdlePolicy,
+        InputPolicy, ItemsOffer, ItemsOfferEnd, KeyboardInputSource, Launch, LaunchDocument,
+        LaunchHost, LaunchTable, LaunchTarget, LayerDecision, LayerFeed, LendingHost,
+        Listing as Authorisers, LoadedPrograms, MachineWatch, OfferEnd, OwedReport, OwnPick,
+        OwnerBundleGate, OwnerWindow, PickAccess, PickEnd, PickStep, PinboardApplied, PinboardCall,
+        PinboardRefusal, PlacedItem, Prepared, PresentedOwners, PreviewBudget, PreviewDone,
+        PreviewJob, PreviewRequest, PreviewRun, PreviewTarget, PromptOutcome, Publication,
+        Requester, ResizedRecord, ResolutionAsk, ResolutionPrompt, Routed, SaveEnd, SaveOffer,
+        SaverContext, SaverEnd, SaverLaunch, SaverLauncher, SaverSetup, ScreenFade, ScreenLock,
+        Screensaver, Seat, SeatDrain, SeatEventReader, SeatInputChannel, SeatRouter, SeatWake,
+        SessionFileReader, SessionPicker, SessionWindows, ShellWindowHost, SizedRecord, SlideWant,
+        SlotAnswer, SlotKey, SoundCall, SwitchboardMailbox, SwitchboardOutcome, SwitchboardServe,
+        Timed, Trial, TrialEnd, TrialOutcome, Typing, UnlockAnswer, UnlockAsk, WallpaperDesk,
+        WallpaperJob, WallpaperService, WallpaperSource, WindowUnder, APP_ATTACH, APP_BAR_SETTLED,
+        APP_BAR_SETTLED_MESSAGE, APP_BAR_SLOT_SHOWN, APP_BAR_SLOT_SHOWN_MESSAGE, CONTENT_RELEASED,
+        CONTENT_RELEASED_MESSAGE, DESKTOP_RESIZED, DESKTOP_RESIZED_MESSAGE, DESKTOP_RESTYLED,
+        DESKTOP_RESTYLED_MESSAGE, ELEVATE_PROMPT_SHOWN, ELEVATE_PROMPT_SHOWN_MESSAGE, FILES_LABEL,
+        LAYER_FEEDS, LAYER_FEEDS_RESUMED_MESSAGE, LAYER_FEEDS_STOPPED_MESSAGE, LAYER_OPENED,
+        LAYER_OPENED_MESSAGE, LAYER_REFUSED, LAYER_REFUSED_MESSAGE, LAYER_RETIRED,
+        LAYER_RETIRED_MESSAGE, LIBRARY_SHOWN, LIBRARY_SHOWN_MESSAGE, MENU_SHOWN,
+        MENU_SHOWN_MESSAGE, MIN_FRAME_PUBLISH_INTERVAL_NS, NOTICES_LEFT, NOTICES_LEFT_MESSAGE,
+        PICKER_SHOWN, PICKER_SHOWN_MESSAGE, PINBOARD_SETTLED, PINBOARD_SETTLED_MESSAGE,
+        SETTINGS_LABEL, SET_TIME_PURPOSE, SWITCHBOARD_CALL_REFUSED, SWITCHBOARD_LABEL,
+        SWITCHBOARD_RUN_PATH, TRIAL_CONCLUDED, TRIAL_CONCLUDED_MESSAGE, TRIAL_SHOWN,
+        TRIAL_SHOWN_MESSAGE, USAGE, WINDOW_RETITLED, WINDOW_RETITLED_MESSAGE, WINDOW_SHOWN,
+        WINDOW_SHOWN_MESSAGE, WINDOW_SIZED, WINDOW_SIZED_MESSAGE,
     };
     use tairix_desktop_session::{
         fade_to_black, preview_source, resolution_ask, slide_positions, slide_source,
@@ -231,7 +232,7 @@ mod program {
     use tairix_desktop_session::{machine_zone_place, moves_machine_zone, read_machine_zone};
     use tairix_display::{
         DisplayClient, FrameRing, FramesRefused, Presenter, RtDisplay, RtDisplayTransport,
-        RtShmMapper, SwitchedOff,
+        RtShmMapper, SharedFrame, SwitchedOff,
     };
     use tairix_greeter::AccountTile;
     use tairix_greeter::{Asking, Courier, Ticket, Tickets, Verdict};
@@ -508,7 +509,7 @@ mod program {
 
     /// Every fixed wait-set token, which a pick's watch token stays clear of,
     /// no two alike.
-    const FIXED_TOKENS: [u64; 37] = [
+    const FIXED_TOKENS: [u64; 38] = [
         SEAT_TOKEN,
         WINDOW_TOKEN,
         CHILD_TOKEN,
@@ -546,6 +547,7 @@ mod program {
         WIFI_TOKEN,
         WIRELESS_TOKEN,
         HELD_WRITES_TOKEN,
+        FRAME_COPY_TOKEN,
     ];
 
     const _: () = {
@@ -581,6 +583,10 @@ mod program {
     /// The wait-set token of the held-writes worker's wake: it read which
     /// volumes await the seat's answer, or the kernel took an answer.
     const HELD_WRITES_TOKEN: u64 = 48;
+
+    /// The wake of the thread that copies a window's picture out of the display's
+    /// memory ([`FrameCopier`]).
+    const FRAME_COPY_TOKEN: u64 = 49;
 
     /// The key the desktop's own capture notices go by, so each replaces the
     /// last rather than stacking.
@@ -3319,6 +3325,23 @@ mod program {
             ),
         }
         let _font_guard = tairix_rt::work::WorkerGuard::new(&font_worker);
+        // A window's picture left in the display's memory is copied out of it
+        // off the loop, for that memory to be lent again.
+        let frame_copier: alloc::sync::Arc<FrameCopier> = alloc::sync::Arc::new(Worker::new(
+            copy_frame,
+            (),
+            tairix_rt::sync::WorkerWake::create(),
+        ));
+        if let Err(reason) = Worker::start(&frame_copier) {
+            app::report(
+                APP_NAME,
+                format_args!(
+                    "no frame thread ({reason:?}); a fullscreen window's picture is copied on the serve loop"
+                ),
+            );
+        }
+        let _frame_guard = tairix_rt::work::WorkerGuard::new(&frame_copier);
+        let mut lender = FrameLender::new();
         // A saver's font calls wait on the font service off the loop, on a
         // thread of their own so none waits behind a picture being written.
         let saver_fonts: alloc::sync::Arc<SaverFontWorker> = alloc::sync::Arc::new(Worker::new(
@@ -3969,6 +3992,11 @@ mod program {
                 capture_files.wake().read_end(),
                 CAPTURE_FILE_TOKEN,
                 "capture file wake wait refused",
+            ),
+            (
+                frame_copier.wake().read_end(),
+                FRAME_COPY_TOKEN,
+                "frame copy wake wait refused",
             ),
             (
                 held_writes.wake().read_end(),
@@ -6283,6 +6311,9 @@ mod program {
             } else if token == SAVER_FONT_TOKEN {
                 saver_fonts.wake().drain();
                 collect_saver_fonts(&saver_fonts, &mut saver, &mut compositor);
+            } else if token == FRAME_COPY_TOKEN {
+                // Taken by the lender's own turn, before the next wait.
+                frame_copier.wake().drain();
             } else if token == CAPTURE_FILE_TOKEN {
                 // Adopted by the capture's own turn, before the next wait.
                 capture_files.wake().drain();
@@ -6709,6 +6740,31 @@ mod program {
                 ),
                 now_ns,
             );
+            // What the display shows of the frames it lent, and what a client waits
+            // on of them, as the frame just handed over leaves it.
+            let lit = presentable(&saver, &lock, &compositor);
+            let dropped = lender.turn(
+                (&mut server, &mut sink),
+                (&mut compositor, &mut windows),
+                display.as_mut().and_then(Presenter::layers),
+                &mut RtLending {
+                    copier: &frame_copier,
+                },
+                (now_ns, lit),
+            );
+            answer_presents(&mut server);
+            if dropped {
+                deliver_owed_events(
+                    &mut server,
+                    &mut sink,
+                    &mut shell,
+                    &mut compositor,
+                    &mut windows,
+                    &mut picker,
+                    &mut apps.service,
+                    &mut menu,
+                );
+            }
             // What that frame cost, for the monitor's Resources page. After
             // the present, so the counts describe pixels already on screen,
             // and silent unless they moved, unless the rate limiter is still
@@ -10658,7 +10714,11 @@ mod program {
             len: usize,
         ) -> Result<(u64, alloc::boxed::Box<dyn SaverMemory>), Errno> {
             let region = tairix_rt::shm::SharedRegion::create(len).ok_or(Errno::OutOfMemory)?;
-            let handle = Errno::syscall_result(tairix_rt::shm_grant_to(region.id(), recorder))?;
+            let handle = Errno::syscall_result(tairix_rt::shm_grant_to(
+                region.id(),
+                recorder,
+                tairix_abi::ShareTerms::Open,
+            ))?;
             Ok((handle, alloc::boxed::Box::new(OwnRegion(region))))
         }
     }
@@ -15813,6 +15873,41 @@ mod program {
             Some(DesktopAction::Refuse(refusal)) => return Err(refusal),
             None => false,
         })
+    }
+
+    /// The thread that copies a window's picture out of the display's memory.
+    type FrameCopier = Worker<(), SharedFrame, FrameCopy>;
+
+    /// Copy `frame`.
+    fn copy_frame((): &mut (), frame: &mut SharedFrame) -> FrameCopy {
+        (frame.clone(), frame.copied().ok())
+    }
+
+    /// Lending's reach: the kernel's grants and replies, and the thread that copies.
+    struct RtLending<'a> {
+        copier: &'a FrameCopier,
+    }
+
+    impl LendingHost for RtLending<'_> {
+        fn grant(&mut self, region: u64, to: ProcId) -> Result<(), Errno> {
+            let handle = tairix_rt::shm_grant_to(region, to, ShareTerms::Lent);
+            if handle < 1 {
+                return Err(Errno::from_syscall(handle));
+            }
+            Ok(())
+        }
+
+        fn reply(&mut self, ticket: u64, reply: &[u8]) {
+            reply_call(WINDOW_ENDPOINT, ticket, reply);
+        }
+
+        fn copy(&mut self, frame: SharedFrame) {
+            let _ = self.copier.submit(frame);
+        }
+
+        fn copied(&mut self) -> Option<FrameCopy> {
+            self.copier.collect()
+        }
     }
 
     /// The thread that reads which volumes await the seat's answer for their

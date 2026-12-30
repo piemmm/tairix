@@ -1320,6 +1320,8 @@ mod program {
                 | WindowEvent::Minimized { .. }
                 | WindowEvent::Shown { .. }
                 | WindowEvent::FramePresented { .. }
+                | WindowEvent::FramesOffered { .. }
+                | WindowEvent::FramesTaken { .. }
                 | WindowEvent::FilePicked { .. }
                 | WindowEvent::PickCancelled { .. }
                 | WindowEvent::FolderPicked { .. }

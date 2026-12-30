@@ -25,6 +25,9 @@
 //! A device that writes its clients' own memory where it lies is held besides,
 //! before the work, to what this program then reads there (`in_place`): the
 //! reference writes none so.
+//!
+//! How long a device takes over a few stated jobs is timed apart from all of that
+//! (`timing`).
 
 #![no_std]
 #![deny(missing_docs)]
@@ -46,6 +49,7 @@ pub mod record;
 mod render;
 mod scene;
 mod shader;
+mod timing;
 
 pub use corpus::{Held, Output, Ran, SUBGROUPS};
 pub use images::shapes::{place as shape_place, SHAPES};
@@ -56,6 +60,7 @@ pub use shader::{
     compare_kernel, lost, marked_at, run_kernel, Answered, Kernel, KernelDifference, KernelError,
     Outcome, Source, DEFAULT_WORDS, MAX_FILE_BYTES, MAX_WORDS,
 };
+pub use timing::{time, Size, Task, Timed};
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -80,7 +85,8 @@ use tairix_util::getopt::{Arg, Opt, Order, Scan, Takes};
 use tairix_util::quote::quote;
 
 /// The usage line the short help shows.
-pub const USAGE: &str = "usage: gpucheck [--present | --shader FILE [--words N]] [-h | -?]";
+pub const USAGE: &str =
+    "usage: gpucheck [--present | --time | --shader FILE [--words N]] [-h | -?]";
 
 /// What a `gpucheck` command line asks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +96,8 @@ pub enum Command<'a> {
     /// Show the present scene full screen through a swapchain, and check
     /// every frame presented was shown.
     Present,
+    /// Time every served GPU over stated work.
+    Time,
     /// Run the kernel `file` holds over a buffer of `words` on every served
     /// GPU and on the software device.
     Shader {
@@ -113,8 +121,8 @@ pub enum CommandError {
     Words(String),
     /// A word count without a kernel to run over them.
     WordsWithoutShader,
-    /// Both `--present` and `--shader`.
-    PresentAndShader,
+    /// Two options, each asking for something else instead of the check.
+    Exclusive(&'static str, &'static str),
 }
 
 impl fmt::Display for CommandError {
@@ -130,7 +138,7 @@ impl fmt::Display for CommandError {
                 count = quote(count)
             ),
             Self::WordsWithoutShader => f.write_str("--words is given only with --shader"),
-            Self::PresentAndShader => f.write_str("--present and --shader exclude each other"),
+            Self::Exclusive(one, other) => write!(f, "{one} and {other} exclude each other"),
         }
     }
 }
@@ -140,6 +148,7 @@ impl fmt::Display for CommandError {
 enum Asked {
     Help,
     Present,
+    Time,
     Shader,
     Words,
 }
@@ -149,6 +158,7 @@ const OPTIONS: &[Opt<Asked>] = &[
     Opt::flag('h', &["help"], Asked::Help),
     Opt::letter('?', Takes::Nothing, Asked::Help),
     Opt::long(&["present"], Takes::Nothing, Asked::Present),
+    Opt::long(&["time"], Takes::Nothing, Asked::Time),
     Opt::long(&["shader"], Takes::Value, Asked::Shader),
     Opt::long(&["words"], Takes::Value, Asked::Words),
 ];
@@ -161,14 +171,15 @@ const OPTIONS: &[Opt<Asked>] = &[
 /// [`CommandError::Option`] for an option `getopt` refuses,
 /// [`CommandError::ExtraOperand`] for an operand, [`CommandError::Words`]
 /// for a word count out of range, and [`CommandError::WordsWithoutShader`]
-/// or [`CommandError::PresentAndShader`] for options that do not go
-/// together.
+/// or [`CommandError::Exclusive`] for options that do not go together.
 pub fn command<'a>(args: &'a [&'a str]) -> Result<Command<'a>, CommandError> {
-    let (mut present, mut file, mut words, mut operand) = (false, None, None, None);
+    let (mut present, mut time) = (false, false);
+    let (mut file, mut words, mut operand) = (None, None, None);
     for arg in Scan::new(OPTIONS, args, Order::Permute) {
         match arg.map_err(CommandError::Option)? {
             Arg::Opt(Asked::Help, _) => return Ok(Command::Help),
             Arg::Opt(Asked::Present, _) => present = true,
+            Arg::Opt(Asked::Time, _) => time = true,
             Arg::Opt(Asked::Shader, value) => file = value,
             Arg::Opt(Asked::Words, value) => words = value,
             Arg::Operand(found) => {
@@ -179,12 +190,21 @@ pub fn command<'a>(args: &'a [&'a str]) -> Result<Command<'a>, CommandError> {
     if let Some(operand) = operand {
         return Err(CommandError::ExtraOperand(String::from(operand)));
     }
-    match (present, file, words) {
-        (true, Some(_), _) => Err(CommandError::PresentAndShader),
-        (_, None, Some(_)) => Err(CommandError::WordsWithoutShader),
-        (true, None, None) => Ok(Command::Present),
-        (false, None, None) => Ok(Command::Check),
-        (false, Some(file), words) => {
+    let instead = [
+        ("--present", present),
+        ("--time", time),
+        ("--shader", file.is_some()),
+    ];
+    let mut instead = instead.iter().filter(|(_, asked)| *asked);
+    if let (Some(&(one, _)), Some(&(other, _))) = (instead.next(), instead.next()) {
+        return Err(CommandError::Exclusive(one, other));
+    }
+    match (file, words) {
+        (None, Some(_)) => Err(CommandError::WordsWithoutShader),
+        (None, None) if present => Ok(Command::Present),
+        (None, None) if time => Ok(Command::Time),
+        (None, None) => Ok(Command::Check),
+        (Some(file), words) => {
             let words = match words {
                 None => DEFAULT_WORDS,
                 Some(count) => count
@@ -820,6 +840,12 @@ fn near(device: &Device) -> Result<u32, Error> {
     memory.ok_or(Error::NoSuchMemoryType)
 }
 
+/// The first memory type `device` keeps to itself, where it has any.
+fn own_memory(device: &Device) -> Option<u32> {
+    let shared = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::CLIENT);
+    device.info().memory_where(|kind| !kind.intersects(shared))
+}
+
 /// Whether `device` states each use `uses` names of its format.
 fn states_uses(device: &Device, uses: &[(Format, FormatFeatures)]) -> bool {
     let formats = &device.info().formats;
@@ -982,10 +1008,7 @@ fn passes(device: &Device, (near, compute): (u32, u32)) -> Result<Vec<Vec<Vec<u3
 /// `near`: the bytes they leave, and how the fill past its buffer was
 /// refused.
 fn transfers(device: &Device, (near, family): (u32, u32)) -> Result<Transferred, Error> {
-    // Memory the device keeps to itself, where it has any.
-    let shared = MemoryProperties::HOST_VISIBLE.with(MemoryProperties::CLIENT);
-    let kept = device.info().memory_where(|kind| !kind.intersects(shared));
-    let far = kept.unwrap_or(near);
+    let far = own_memory(device).unwrap_or(near);
     let context = device.create_context(&ContextDesc::default())?;
     let copies = BufferUsage::TRANSFER_SRC.with(BufferUsage::TRANSFER_DST);
     let (memory, staging) = buffer(&context, (near, BYTES), copies)?;

@@ -1,3 +1,6 @@
+extern crate std;
+
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -7,7 +10,7 @@ use core::cell::RefCell;
 use tairix_abi::driver::display::DamageRect;
 use tairix_abi::gpu::{GpuOp, GpuRequest};
 use tairix_abi::time::MonotonicClock;
-use tairix_abi::window_ipc::CursorShape;
+use tairix_abi::window_ipc::{CursorShape, LentRegions};
 
 use tairix_gpu::testing::{Granted, Loopback as ServedGpu, Step};
 use tairix_gpu::{ContextDesc, NoThreads, QueueCapabilities, SoftwareDesc, DEFAULT_SUBGROUP_SIZE};
@@ -15,7 +18,7 @@ use tairix_parallel::Serial;
 
 use super::*;
 use crate::client::PayloadRegion;
-use crate::tests::{connected, Client, Loopback, TestRegions, EVENTS_A};
+use crate::tests::{connected, lent, Client, Loopback, TestRegions, EVENTS_A};
 
 /// A clock that never moves: no deadline in these tests is reached.
 struct Still;
@@ -187,6 +190,7 @@ fn worked(
 /// to the worker's answer: no worker runs here to be in the midst of it.
 fn filling(chain: &mut Swapchain<TestRegions>) {
     let drawn = Drawn {
+        lent: false,
         index: chain.ring.after(chain.drawn.len()),
         damage: whole(),
         filled: false,
@@ -231,6 +235,40 @@ const APP: u8 = 1;
 struct Served {
     window: Rc<RefCell<Loopback>>,
     gpu: Arc<ServedGpu>,
+}
+
+/// The shapes a window lent frames has here.
+const SHAPES: [(u32, u32); 3] = [SIZE, (4, 3), (5, 2)];
+/// Bytes from one row to the next of the frames the display lends.
+const LENT_STRIDE: u32 = 64;
+/// Bytes of one, of [`SIZE`]'s rows.
+const LENT: usize = 64 * 4;
+
+/// The session's side of the calls a window's worker makes for the display's
+/// frames: on the thread of the test, which does the worker's jobs.
+struct Lender {
+    session: Rc<RefCell<Loopback>>,
+    /// The regions of every set made, in turn.
+    lent: Vec<[u64; LENT_FRAMES]>,
+    /// The sets given back.
+    given_back: Vec<u64>,
+}
+
+std::thread_local! {
+    static LENDER: RefCell<Option<Lender>> = const { RefCell::new(None) };
+}
+
+impl Lender {
+    /// Answer `window`'s client with a new set, its regions `gpu`'s.
+    fn lend(&mut self, gpu: &ServedGpu, window: u64) -> Result<LentRegions, Errno> {
+        let shapes = SHAPES.map(|size| frames_mode(size, SPEC.format).expect("a shape"));
+        let mode = lent::shape_of(&self.session, window, shapes).ok_or(Errno::Stale)?;
+        let rows = usize::try_from(mode.height_px).expect("small");
+        let regions = core::array::from_fn(|_| gpu.grant(APP, 64 * rows));
+        self.lent.push(regions);
+        let set = u64::try_from(self.lent.len()).expect("small");
+        lent::ask_and_lend(&self.session, window, (set, LENT_STRIDE, regions), &mode)
+    }
 }
 
 impl PayloadRegion for Granted {
@@ -280,6 +318,21 @@ impl RegionSource for ServedRegions {
     fn grant_region(&mut self, len: usize) -> Result<(Granted, u64), Errno> {
         let (_, handle) = self.window.grant_region(len)?;
         Ok((Granted::new(&self.gpu, APP, len), handle))
+    }
+
+    fn take_frames(&mut self, window: u64) -> Result<LentRegions, Errno> {
+        LENDER.with_borrow_mut(|lender| {
+            let lender = lender.as_mut().ok_or(Errno::NotSupported)?;
+            lender.lend(&self.gpu, window)
+        })
+    }
+
+    fn return_frames(&mut self, window: u64, set: u64) -> Result<(), Errno> {
+        LENDER.with_borrow_mut(|lender| {
+            let lender = lender.as_mut().ok_or(Errno::NotSupported)?;
+            lender.given_back.push(set);
+            lent::give_back(&lender.session, window, set)
+        })
     }
 }
 
@@ -360,7 +413,7 @@ fn framed<R: RegionSource<Region: Attachable>>(
 fn filled(done: &Done) -> Result<(), Error> {
     match done {
         Done::Filled(filled) => *filled,
-        Done::Made(_) | Done::Settled => panic!("no fill"),
+        Done::Made(_) | Done::Taken(_) | Done::Settled => panic!("no fill"),
     }
 }
 
@@ -378,10 +431,8 @@ fn a_fill_reads_the_rows_a_frame_lacks_straight_from_the_image_into_the_frame() 
     let regions = Loopback::with_regions(&[]).regions();
     let (target, mut filler, mode) = framed((&device, &context), regions);
     draw(&context, &queue, &target.image, &picture(9));
-    let shape = (&target, &mode, deadline());
-    let queued = |frame, staging| {
-        fill_job(shape, (frame, staging), (&context, &queue)).expect("the copy queued")
-    };
+    let (shape, on) = ((&target, &mode), (&*context, &queue, deadline()));
+    let queued = |frame, staging| fill_job(shape, (frame, staging), on).expect("the copy queued");
     let mut middle = queued((1, (1, 3)), 1);
     // The next is drawn over the picture, and copied, before that is read.
     draw(&context, &queue, &target.image, &picture(7));
@@ -421,8 +472,8 @@ fn a_fill_lands_in_the_frame_itself_where_the_device_maps_it() {
     let grant = newest(&gpu);
     draw(&context, &queue, &target.image, &picture(9));
     asked(&gpu);
-    let shape = (&target, &mode, deadline());
-    let mut middle = fill_job(shape, ((1, (1, 3)), 0), (&context, &queue)).expect("queued");
+    let on = (&*context, &queue, deadline());
+    let mut middle = fill_job((&target, &mode), ((1, (1, 3)), 0), on).expect("queued");
     let mut want = vec![0u8; REGION];
     assert_eq!(
         seen(&gpu, grant),
@@ -450,9 +501,9 @@ fn a_copy_that_fails_leaves_the_frame_it_was_to_land_in_unfilled() {
     let (target, mut filler, mode) = framed((&device, &context), mapped_by(&gpu));
     let grant = newest(&gpu);
     draw(&context, &queue, &target.image, &picture(9));
-    let shape = (&target, &mode, deadline());
+    let on = (&*context, &queue, deadline());
     let rows = (0, mode.height_px);
-    let mut whole = fill_job(shape, ((1, rows), 0), (&context, &queue)).expect("queued");
+    let mut whole = fill_job((&target, &mode), ((1, rows), 0), on).expect("queued");
     // Its device is gone before the worker looks, as a lost one is.
     gpu.exit(APP);
     assert!(filled(&work(&mut filler, &mut whole)).is_err());
@@ -558,7 +609,7 @@ fn a_second_frame_is_drawn_ahead_only_where_the_session_reads_neither() {
         let rows = (0, chain.mode.height_px);
         let second = chain.ring.after(0);
         let room = chain.staging;
-        assert_eq!(chain.fill((second, rows), &queue), Ok(true));
+        assert_eq!(chain.fill((false, second, rows), &queue), Ok(true));
         assert_ne!(chain.staging, room, "the next is copied out beside it");
         filling(&mut chain);
         assert!(chain.acquire(&mut client).is_none(), "two are under way");
@@ -631,7 +682,7 @@ fn released_frames_draw_nothing_until_reattached_and_a_resize_drops_a_fill_in_fl
     // No worker runs here, so a fill is in flight only as one is between its
     // answer landing and the loop collecting it.
     let rows = (0, chain.mode.height_px);
-    assert_eq!(chain.fill((0, rows), &queue), Ok(true));
+    assert_eq!(chain.fill((false, 0, rows), &queue), Ok(true));
     filling(&mut chain);
     chain.resize((4, 3)).expect("a size");
     assert_eq!(
@@ -735,7 +786,7 @@ fn a_failed_fill_keeps_the_next_frame_off_the_one_the_session_holds() {
     // lands.
     let rows = (0, chain.mode.height_px);
     for index in [FRAME_COUNT as usize, chain.ring.after(1)] {
-        assert_eq!(chain.fill((index, rows), &queue), Ok(true));
+        assert_eq!(chain.fill((false, index, rows), &queue), Ok(true));
         filling(&mut chain);
     }
     assert!(
@@ -1129,5 +1180,481 @@ fn a_swapchain_ends_as_it_was_last_asked_whatever_was_asked_before() {
             assert_eq!((mode.width_px, mode.height_px), size, "seed {seed}");
             assert!(chain.acquire(&mut client).is_some(), "seed {seed}");
         }
+    }
+}
+
+/// The picture of `salt` as a lent frame holds it.
+fn laid(salt: u8) -> Vec<u8> {
+    let mut bytes = vec![0; LENT];
+    for (row, pixels) in bytes.chunks_mut(64).zip(picture(salt).chunks(STRIDE)) {
+        row[..STRIDE].copy_from_slice(pixels);
+    }
+    bytes
+}
+
+/// A window of a session whose display has frames to lend it, its worker's jobs done
+/// as the test has it.
+struct OnScreen {
+    gpu: Arc<ServedGpu>,
+    context: Arc<Context>,
+    queue: Queue,
+    session: Rc<RefCell<Loopback>>,
+    client: WindowClient<Served>,
+    chain: Swapchain<ServedRegions>,
+}
+
+impl OnScreen {
+    /// One whose device writes a client's memory where it lies.
+    fn new() -> Self {
+        Self::paced(PresentMode::Mailbox)
+    }
+
+    fn paced(present_mode: PresentMode) -> Self {
+        let gpu = ServedGpu::mapping_clients(1 << 26).expect("served");
+        Self::on(gpu, present_mode)
+    }
+
+    fn on(gpu: Arc<ServedGpu>, present_mode: PresentMode) -> Self {
+        let (device, context, queue) = on(gpu.connect(APP, 1 << 20).expect("connected"));
+        let own = (0..1024).map(|nth| (FIRST_GRANT + nth, 4096));
+        let display = (0..LENT_FRAMES).map(|at| (lent::granted(at), LENT));
+        let session = lent::roomy(&own.chain(display).collect::<Vec<_>>());
+        LENDER.set(Some(Lender {
+            session: Rc::clone(&session),
+            lent: Vec::new(),
+            given_back: Vec::new(),
+        }));
+        let mut client = WindowClient::new(Served {
+            window: Rc::clone(&session),
+            gpu: Arc::clone(&gpu),
+        });
+        client.connect().expect("connected");
+        let with = (&SPEC, present_mode);
+        let chain = Swapchain::opened(&mut client, (&device, &context), with).expect("opened");
+        Self {
+            gpu,
+            context,
+            queue,
+            session,
+            client,
+            chain,
+        }
+    }
+
+    /// Tell the window it is offered the display's frames.
+    fn offer(&mut self) {
+        let window_id = self.chain.window();
+        let offered = WindowEvent::FramesOffered { window_id };
+        assert!(self.chain.event(&offered), "its own window's");
+    }
+
+    /// Take the display's frames back, and tell the window so.
+    fn take_back(&mut self) {
+        let told = lent::take_back(&self.session).expect("a set was out");
+        assert!(self.chain.event(&told), "its own window's");
+    }
+
+    /// Take in what the worker answered, and present what may go.
+    fn service(&mut self) {
+        let sent = self.chain.service(&mut self.client, false);
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+
+    /// Everything the worker was asked done and taken in, and what that asked.
+    fn turn(&mut self) {
+        while self.chain.worker.serve_one() {}
+        self.service();
+        while self.chain.worker.serve_one() {}
+    }
+
+    /// The regions of every set made for the window, in turn.
+    fn lent() -> Vec<[u64; LENT_FRAMES]> {
+        LENDER.with_borrow(|lender| lender.as_ref().expect("its own").lent.clone())
+    }
+
+    /// The sets it gave back.
+    fn given_back() -> Vec<u64> {
+        LENDER.with_borrow(|lender| lender.as_ref().expect("its own").given_back.clone())
+    }
+
+    /// Lend the window a set: its regions.
+    fn lend(&mut self) -> [u64; LENT_FRAMES] {
+        self.offer();
+        self.turn();
+        assert!(self.chain.loan.lending.is_some());
+        *Self::lent().last().expect("one was lent")
+    }
+
+    /// Draw the picture of `salt` and present `damage` of it.
+    fn draw(&mut self, salt: u8, damage: DamageList) {
+        let canvas = self.chain.acquire(&mut self.client);
+        let image = canvas.expect("a frame to draw").image;
+        draw(&self.context, &self.queue, image, &picture(salt));
+        let queued = self.chain.present(&mut self.client, &self.queue, damage);
+        assert_eq!(queued, Ok(false), "the worker's to land");
+    }
+
+    /// Show the picture of `salt`.
+    fn show(&mut self, salt: u8) {
+        self.draw(salt, whole());
+        self.turn();
+        self.client.reap_posted();
+    }
+
+    /// The newest frame the session took reached the screen.
+    fn flip(&mut self) {
+        let shown = WindowEvent::FramePresented {
+            window_id: self.chain.window(),
+            serial: *latched(&self.session).last().expect("one was shown"),
+            at_ns: 1,
+            shown: true,
+        };
+        assert!(self.chain.event(&shown), "its own window's");
+    }
+
+    /// What the display reads of lent region `region`, past every cache.
+    fn scanned(&self, region: u64) -> Vec<u8> {
+        self.gpu
+            .settle_region(region, 0, LENT)
+            .expect("no cache wrote it");
+        let mut read = vec![0; LENT];
+        self.gpu.read_region(region, 0, &mut read);
+        read
+    }
+
+    /// The display's buffer the session was last shown, where it is one.
+    fn shown_in(&self) -> Option<tairix_abi::driver::display::BufferId> {
+        let host = &self.session.borrow().host;
+        host.shown.get(&self.chain.window())?.lies_in()
+    }
+
+    /// How many mappings the device keeps of `regions`.
+    fn held(&self, regions: [u64; LENT_FRAMES]) -> usize {
+        let holders = |&region| self.gpu.region_holders(region);
+        regions.iter().map(holders).sum()
+    }
+}
+
+/// A window lent the display's frames has each picture copied straight into one, its
+/// rows as far apart as the display's are, and presents that: its own frames are
+/// written no more.
+#[test]
+fn a_window_draws_in_the_frames_it_was_lent() {
+    let mut screen = OnScreen::new();
+    screen.show(1);
+    assert!(!screen.chain.shown_in_place());
+    let own = newest(&screen.gpu);
+    let held = seen(&screen.gpu, own);
+    let regions = screen.lend();
+    asked(&screen.gpu);
+    for (salt, (at, region)) in (2..).zip(regions.into_iter().enumerate()) {
+        screen.show(salt);
+        assert_eq!(screen.scanned(region), laid(salt), "{salt}");
+        assert_eq!(screen.shown_in(), Some(lent::buffer(at)));
+        assert!(screen.chain.shown_in_place());
+    }
+    assert_eq!(seen(&screen.gpu, own), held);
+    let asked = asked(&screen.gpu);
+    assert!(!asked.contains(&GpuOp::ReadInto), "{asked:?}");
+}
+
+/// What a lent frame lacks is copied with what changed, as its own frames' is.
+#[test]
+fn a_lent_frame_is_brought_up_to_date_as_the_window_s_own_are() {
+    let mut screen = OnScreen::new();
+    let regions = screen.lend();
+    for salt in 1..=3 {
+        screen.show(salt);
+    }
+    let row = DamageList::new(&[DamageRect {
+        x: 0,
+        y: 2,
+        width_px: SIZE.0,
+        height_px: 1,
+    }])
+    .expect("a row");
+    screen.draw(3, row);
+    screen.turn();
+    assert_eq!(screen.scanned(regions[0]), laid(3), "it held the first");
+    for region in &regions[1..] {
+        screen.draw(3, row);
+        screen.turn();
+        assert_eq!(screen.scanned(*region), laid(3));
+    }
+    // Each lacks that row alone by now, and is given no other.
+    screen.draw(4, row);
+    screen.turn();
+    let mut wanted = laid(3);
+    let changed = 2 * 64..3 * 64;
+    wanted[changed.clone()].copy_from_slice(&laid(4)[changed]);
+    assert_eq!(screen.scanned(regions[0]), wanted);
+}
+
+/// Taken back, the frames are let go, what was drawn in them and not yet presented
+/// goes to nobody, and the window draws in its own, which lack all of the picture.
+#[test]
+fn a_window_draws_in_its_own_once_those_it_was_lent_are_taken_back() {
+    let mut screen = OnScreen::new();
+    let pixel = DamageList::new(&[DamageRect {
+        x: 1,
+        y: 1,
+        width_px: 1,
+        height_px: 1,
+    }])
+    .expect("a pixel");
+    // Each of its own then holds the same picture but for the pixel.
+    screen.show(1);
+    for _ in 1..FRAME_COUNT {
+        screen.draw(1, pixel);
+        screen.turn();
+    }
+    let own = newest(&screen.gpu);
+    let regions = screen.lend();
+    screen.show(2);
+    let presented = latched(&screen.session).len();
+    screen.draw(3, whole());
+    screen.take_back();
+    assert!(!screen.chain.shown_in_place());
+    screen.turn();
+    assert_eq!(latched(&screen.session).len(), presented);
+    assert_eq!(screen.held(regions), 0);
+    assert!(OnScreen::given_back().is_empty(), "the session knows");
+
+    screen.draw(4, pixel);
+    screen.turn();
+    assert_eq!(latched(&screen.session).len(), presented + 1);
+    assert_eq!(screen.shown_in(), None);
+    let frames = seen(&screen.gpu, own);
+    let whole = |frame: &&[u8; FRAME]| frame[..] == picture(4)[..];
+    assert_eq!(frames.as_chunks().0.iter().filter(whole).count(), 1);
+}
+
+/// The present of a frame taken back as it was made is refused, which its
+/// application is not told of: the frames' end is, and it draws on, waiting for no
+/// word of that one.
+#[test]
+fn a_frame_taken_back_as_it_is_presented_is_no_fault_of_its_client_s() {
+    for present_mode in [PresentMode::Mailbox, PresentMode::Fifo] {
+        let mut screen = OnScreen::paced(present_mode);
+        screen.lend();
+        screen.show(1);
+        screen.flip();
+        let told = lent::take_back(&screen.session).expect("a set was out");
+        screen.show(2);
+        assert!(screen.client.take_owed().is_none());
+        assert!(screen.chain.event(&told));
+        screen.turn();
+        screen.show(3);
+        assert_eq!(screen.shown_in(), None, "{present_mode:?}");
+        assert!(screen.client.take_owed().is_none());
+    }
+}
+
+/// A window's own frame the session was still showing as it was lent others, and as
+/// those are taken back, is not drawn in: nobody told the window it is shown no more.
+#[test]
+fn a_frame_still_shown_as_lent_ones_come_and_go_is_not_drawn_in() {
+    let mut screen = OnScreen::paced(PresentMode::Fifo);
+    screen.show(1);
+    screen.flip();
+    screen.show(2);
+    let unseen = WindowEvent::FramePresented {
+        window_id: screen.chain.window(),
+        serial: *latched(&screen.session).last().expect("taken"),
+        at_ns: 1,
+        shown: false,
+    };
+    assert!(screen.chain.event(&unseen));
+    screen.lend();
+    screen.show(3);
+    screen.take_back();
+    screen.turn();
+    screen.draw(4, whole());
+    assert!(screen.chain.acquire(&mut screen.client).is_none());
+}
+
+/// One frame may be drawn behind another as the window goes from its own frames to
+/// those it was lent and back: each is filled and presented in the order drawn.
+#[test]
+fn a_frame_drawn_as_the_window_is_lent_others_is_presented_before_them() {
+    let mut screen = OnScreen::new();
+    screen.draw(1, whole());
+    screen.offer();
+    screen.turn();
+    screen.client.reap_posted();
+    assert_eq!(screen.shown_in(), None, "drawn in its own");
+    let regions = OnScreen::lent()[0];
+    screen.show(2);
+    assert_eq!(screen.scanned(regions[0]), laid(2));
+    assert_eq!(screen.shown_in(), Some(lent::buffer(0)));
+}
+
+/// A window whose device writes no client's memory has no use for the display's, and
+/// asks for none.
+#[test]
+fn a_window_whose_device_reaches_no_client_s_memory_takes_no_offer() {
+    let gpu = ServedGpu::new(1 << 26, Arc::new(Serial), None).expect("served");
+    let mut screen = OnScreen::on(gpu, PresentMode::Mailbox);
+    screen.offer();
+    assert_eq!(screen.chain.loan.taking, Taking::No);
+    assert!(!screen.chain.worker.outstanding());
+}
+
+/// Frames the device cannot reach go straight back, whichever of them it was.
+#[test]
+fn frames_the_device_cannot_reach_go_back() {
+    let mut screen = OnScreen::new();
+    screen.gpu.put_out_of_reach();
+    screen.offer();
+    screen.turn();
+    assert!(screen.chain.loan.lending.is_none());
+    assert_eq!(OnScreen::given_back(), [1]);
+    assert_eq!(screen.held(OnScreen::lent()[0]), 0);
+    assert_eq!(lent::set_out(&screen.session), None);
+    screen.show(1);
+    assert_eq!(screen.shown_in(), None);
+}
+
+/// A set taken back before the window heard it had it is none of its own, and those
+/// it was offered since are asked for once the worker is done with that.
+#[test]
+fn a_set_taken_back_before_it_was_had_makes_way_for_the_next() {
+    let mut screen = OnScreen::new();
+    screen.offer();
+    assert!(screen.chain.worker.serve_one(), "the taking");
+    screen.take_back();
+    screen.offer();
+    assert_eq!(
+        OnScreen::lent().len(),
+        1,
+        "the worker is not done with those"
+    );
+    screen.turn();
+    assert!(screen.chain.loan.lending.is_none());
+    screen.turn();
+    let set = screen
+        .chain
+        .loan
+        .lending
+        .as_ref()
+        .map(|lending| lending.lent.set);
+    assert_eq!(set, Some(2), "asked again");
+    let [first, second] = OnScreen::lent()[..] else {
+        panic!("two sets were made");
+    };
+    assert_eq!(screen.held(first), 0);
+    screen.show(1);
+    assert_eq!(screen.scanned(second[0]), laid(1));
+}
+
+/// Frames are lent for one shape: a window that takes another, or lets its frames go,
+/// lets them go too.
+#[test]
+fn a_window_of_another_shape_or_none_lets_the_frames_it_was_lent_go() {
+    for released in [false, true] {
+        let mut screen = OnScreen::new();
+        let regions = screen.lend();
+        screen.show(1);
+        if released {
+            lent::release(&screen.session, screen.chain.window());
+            screen.chain.release();
+        } else {
+            screen.chain.resize((4, 3)).expect("a size");
+        }
+        for _ in 0..2 {
+            screen.turn();
+        }
+        assert!(screen.chain.loan.lending.is_none(), "released: {released}");
+        assert_eq!(screen.held(regions), 0, "released: {released}");
+        assert_eq!(lent::set_out(&screen.session), None);
+    }
+}
+
+/// Frames lent for the shape a window had as it asked are no use to it once it has
+/// another: they go back, and it asks for others.
+#[test]
+fn frames_lent_for_a_shape_since_changed_go_back_for_others() {
+    let mut screen = OnScreen::new();
+    screen.chain.resize((4, 3)).expect("a size");
+    screen.offer();
+    assert!(screen.chain.worker.serve_one(), "the making");
+    screen.service();
+    assert_eq!(screen.chain.mode().width_px, 4);
+    assert_eq!(screen.chain.loan.taking, Taking::Unwanted);
+    screen.turn();
+    assert_eq!(OnScreen::given_back(), [1]);
+    screen.turn();
+    assert!(screen.chain.loan.lending.is_some());
+    let [first, second] = OnScreen::lent()[..] else {
+        panic!("two sets were made");
+    };
+    assert_eq!((screen.held(first), screen.held(second)), (0, LENT_FRAMES));
+}
+
+/// Whatever becomes of a window as it is offered frames, lent them and has them taken
+/// back, and in whatever order its worker and its session come to it, its device
+/// holds those it has and no others, and it draws on.
+#[test]
+fn a_window_holds_the_frames_it_has_and_no_others_whatever_happens() {
+    for seed in 0..40 {
+        let mut rng = tairix_fuzzseed::Prng::new(seed);
+        let mut screen = OnScreen::new();
+        // What the session has told the window and it has yet to hear.
+        let mut told = VecDeque::new();
+        let window_id = screen.chain.window();
+        for _ in 0..200 {
+            match rng.below(15) {
+                0 | 1 if lent::set_out(&screen.session).is_none() => {
+                    told.push_back(WindowEvent::FramesOffered { window_id });
+                }
+                0 | 1 => told.extend(lent::take_back(&screen.session)),
+                2 | 3 => {
+                    if let Some(event) = told.pop_front() {
+                        screen.chain.event(&event);
+                    }
+                }
+                4 => {
+                    let size = SHAPES[rng.below(SHAPES.len())];
+                    screen.chain.resize(size).expect("a size");
+                }
+                5 => {
+                    lent::release(&screen.session, window_id);
+                    screen.chain.release();
+                }
+                6 => screen.chain.reattach(),
+                7..=9 => {
+                    let went = screen
+                        .chain
+                        .present(&mut screen.client, &screen.queue, whole());
+                    let busy = Err(Refused::Window(Errno::WouldBlock));
+                    assert!(went == Ok(false) || went == busy, "seed {seed}: {went:?}");
+                }
+                10..=12 => {
+                    screen.chain.worker.serve_one();
+                }
+                _ => screen.service(),
+            }
+        }
+        for event in told {
+            screen.chain.event(&event);
+        }
+        screen.chain.reattach();
+        for _ in 0..6 {
+            screen.turn();
+        }
+        assert!(!screen.chain.worker.outstanding(), "seed {seed}");
+        assert_eq!(screen.chain.discarded, 0, "seed {seed}");
+        let lending = screen.chain.loan.lending.as_ref();
+        let has = lending.map(|lending| lending.lent.set);
+        assert_eq!(has, lent::set_out(&screen.session), "seed {seed}");
+        for (set, regions) in (1..).zip(OnScreen::lent()) {
+            let held = if has == Some(set) { LENT_FRAMES } else { 0 };
+            assert_eq!(screen.held(regions), held, "seed {seed}: set {set}");
+        }
+        screen.client.reap_posted();
+        assert!(
+            screen.chain.acquire(&mut screen.client).is_some(),
+            "seed {seed}"
+        );
     }
 }

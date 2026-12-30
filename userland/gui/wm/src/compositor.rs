@@ -77,6 +77,8 @@ mod layers;
 
 #[path = "capture.rs"]
 mod capture;
+#[path = "lent.rs"]
+mod lent;
 
 #[path = "direct.rs"]
 mod direct;
@@ -2377,7 +2379,7 @@ impl Compositor {
         damage: &Region,
     ) -> Result<(), Errno> {
         let frame = ClientFrame::new(frame, mode)?;
-        let judged = self.judged_as_laid(id);
+        let judged = self.judged_as_laid(id) && !frame.frame().is_opaque();
         let index = self.index_of(id).ok_or(Errno::NotFound)?;
         let window = self.windows.get_mut(index).ok_or(Errno::NotFound)?;
         let whole = Rect::new(0, 0, mode.width_px, mode.height_px);

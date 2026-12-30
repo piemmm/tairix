@@ -482,9 +482,9 @@ where
     /// pieces of it to a task it is owed to. For a device that does not snoop
     /// each piece is cleaned to memory too, known clear or not: its zeros may
     /// lie in a cache, to be written back over what the device writes later.
-    fn cleared(&self, drawn: Pooled<Chunks>, memory: SharedMemory) -> Result<Chunks, Errno> {
+    fn cleared(&self, drawn: Pooled<Chunks>, coherence: DmaCoherence) -> Result<Chunks, Errno> {
         let settle = |base, len| {
-            if memory == SharedMemory::DmaCoherent {
+            if coherence == DmaCoherence::Unsnooped {
                 self.physmap.clean_invalidate(base, len);
             }
             let _ = crate::preempt::yield_if_owed();
@@ -505,7 +505,7 @@ where
         &self,
         class: MemoryClass,
         pages: u64,
-        memory: SharedMemory,
+        coherence: DmaCoherence,
         ceiling: Option<PhysAddr>,
     ) -> Result<Vec<SharedChunk>, Errno> {
         if pages == 0 {
@@ -521,7 +521,7 @@ where
             let _ = self.frames.free(drawn);
             return Err(Errno::OutOfMemory);
         }
-        let blocks = self.cleared(drawn, memory)?;
+        let blocks = self.cleared(drawn, coherence)?;
         let mut start = 0;
         chunks.extend(blocks.iter().map(|&FrameBlock { frame, order }| {
             let chunk = SharedChunk {
@@ -551,7 +551,7 @@ where
     }
 
     fn alloc_region(&self, pages: u64) -> Result<Vec<SharedChunk>, Errno> {
-        self.chunks(MemoryClass::UserAnon, pages, SharedMemory::Cacheable, None)
+        self.chunks(MemoryClass::UserAnon, pages, DmaCoherence::Snooped, None)
     }
 
     fn alloc_dma_region(
@@ -560,16 +560,15 @@ where
         backing: DmaBacking,
         coherence: DmaCoherence,
     ) -> Result<Vec<SharedChunk>, Errno> {
-        let memory = SharedMemory::dma(coherence);
         // The device would read what the frames held before, their zeros still
         // in a cache.
-        if memory == SharedMemory::DmaCoherent && !self.physmap.cleans_caches() {
+        if coherence == DmaCoherence::Unsnooped && !self.physmap.cleans_caches() {
             return Err(Errno::NotSupported);
         }
         let limit = match backing {
             DmaBacking::Scattered { output_limit } => {
                 let ceiling = (output_limit != u64::MAX).then_some(PhysAddr::new(output_limit));
-                return self.chunks(MemoryClass::Dma, pages, memory, ceiling);
+                return self.chunks(MemoryClass::Dma, pages, coherence, ceiling);
             }
             DmaBacking::Contiguous { limit } => limit,
         };
@@ -595,7 +594,7 @@ where
             pages,
             start: 0,
         };
-        self.cleared(block.into_chunks(), memory)?;
+        self.cleared(block.into_chunks(), coherence)?;
         chunks.push(chunk);
         Ok(chunks)
     }

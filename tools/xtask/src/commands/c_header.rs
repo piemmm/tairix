@@ -3226,6 +3226,7 @@ fn generate_syscall() -> String {
     emit_dir_watch_contract(&mut out);
     emit_grant_contract(&mut out);
     emit_dma_contract(&mut out);
+    emit_share_contract(&mut out);
     emit_call_contract(&mut out);
     emit_filelock_contract(&mut out);
     emit_lease_contract(&mut out);
@@ -4210,10 +4211,10 @@ fn emit_grant_contract(out: &mut String) {
     out.push('\n');
 }
 
-/// Emit the `shm_create_dma()` access values into `tairix_syscall.h`.
+/// Emit the `shm_create_dma()` access and caching values into `tairix_syscall.h`.
 fn emit_dma_contract(out: &mut String) {
     use std::fmt::Write as _;
-    use tairix_abi::driver::DmaAccess;
+    use tairix_abi::driver::{DmaAccess, DmaCaching};
     out.push_str(
         "/* shm_create_dma() access: what the device may do to the region. A region\n\
          * the device may only read needs a unit translating it, and is refused\n\
@@ -4225,6 +4226,45 @@ fn emit_dma_contract(out: &mut String) {
             DmaAccess::ReadWrite => "READ_WRITE",
         };
         let _ = writeln!(out, "#define TAIRIX_DMA_ACCESS_{name} {}u", access.as_u32());
+    }
+    out.push_str(
+        "/* shm_create_dma() caching: how every process that maps the region reaches it,\n\
+         * where the device snoops no cache. Coherent, past the caches; settled, through\n\
+         * them, each side seeing what the other wrote once shm_sync() settled it. Any\n\
+         * other value is refused TAIRIX_E_OUT_OF_RANGE. */\n",
+    );
+    for caching in DmaCaching::ALL {
+        let name = match caching {
+            DmaCaching::Coherent => "COHERENT",
+            DmaCaching::Settled => "SETTLED",
+        };
+        let _ = writeln!(
+            out,
+            "#define TAIRIX_DMA_CACHING_{name} {}u",
+            caching.as_u32()
+        );
+    }
+    out.push('\n');
+}
+
+/// Emit the `shm_grant()` and `shm_grant_to()` terms into `tairix_syscall.h`.
+fn emit_share_contract(out: &mut String) {
+    use std::fmt::Write as _;
+    use tairix_abi::ShareTerms;
+    out.push_str(
+        "/* shm_grant() and shm_grant_to() terms (uint32_t): what the recipient may do\n\
+         * with the region. OPEN maps it, and passes it on on any terms; LENT maps it\n\
+         * nowhere, and passes it on as DEVICE alone; DEVICE maps it into a device whose\n\
+         * traffic is translated, and passes it to nobody. A caller passes on no more\n\
+         * than it holds; any other value is refused TAIRIX_E_OUT_OF_RANGE. */\n",
+    );
+    for terms in ShareTerms::ALL {
+        let name = match terms {
+            ShareTerms::Open => "OPEN",
+            ShareTerms::Lent => "LENT",
+            ShareTerms::Device => "DEVICE",
+        };
+        let _ = writeln!(out, "#define TAIRIX_SHARE_TERMS_{name} {}u", terms.as_u32());
     }
     out.push('\n');
 }

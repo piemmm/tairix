@@ -169,6 +169,8 @@ const NUM_DMA_REGION_MAP: u64 = SyscallNumber::DMA_REGION_MAP.as_u16() as u64;
 const NUM_DMA_REGION_UNMAP: u64 = SyscallNumber::DMA_REGION_UNMAP.as_u16() as u64;
 /// `shm_sync` syscall number (as above).
 const NUM_SHM_SYNC: u64 = SyscallNumber::SHM_SYNC.as_u16() as u64;
+/// `shm_lives` syscall number (as above).
+const NUM_SHM_LIVES: u64 = SyscallNumber::SHM_LIVES.as_u16() as u64;
 
 /// `shm_grant_peer` syscall number (as above).
 const NUM_SHM_GRANT_PEER: u64 = SyscallNumber::SHM_GRANT_PEER.as_u16() as u64;
@@ -3275,11 +3277,11 @@ pub extern "C" fn sys_shm_unmap(base: u64) -> i32 {
 /// bystander. Audited.
 #[must_use]
 #[export_name = "tairix_sys_shm_grant"]
-pub extern "C" fn sys_shm_grant(region: u64, endpoint: u64) -> u64 {
+pub extern "C" fn sys_shm_grant(region: u64, endpoint: u64, terms: u32) -> u64 {
     // SAFETY: see `sys_yield`. No user pointer is dereferenced; the kernel
     // validates the capability, the caller's own region grant, and the
     // endpoint before minting anything.
-    unsafe { raw_syscall(NUM_SHM_GRANT, [region, endpoint, 0, 0, 0, 0]) }
+    unsafe { raw_syscall(NUM_SHM_GRANT, [region, endpoint, terms.into(), 0, 0, 0]) }
 }
 
 /// `call_grant`: grant the serving task of call endpoint `recipient` the
@@ -3350,12 +3352,13 @@ pub extern "C" fn sys_call_peer_port(endpoint: u64, ticket: u64, port: u64) -> i
 
 /// `shm_create_dma`: carve a shared region a DMA master driving `reach`
 /// address bits may reach with `access` (a `TAIRIX_DMA_ACCESS_*`) under the
-/// caller's `Dma` grant `handle` (`SyscallNumber::SHM_CREATE_DMA`). Returns
-/// the base **user virtual address** of the caller's coherent mapping, or a
-/// `TAIRIX_E_*` code reinterpreted into the result. The region id and the
-/// region's device address are written to `id_out` and `device_out`, both
-/// untouched on failure. Gated kernel-side on `TAIRIX_CAP_MEM_DMA` and
-/// `TAIRIX_CAP_SHM`, for a caller loaded for a node.
+/// caller's `Dma` grant `handle`, which the processes that map it cache as
+/// `caching` (a `TAIRIX_DMA_CACHING_*`) says (`SyscallNumber::SHM_CREATE_DMA`).
+/// Returns the base **user virtual address** of the caller's mapping, or a
+/// `TAIRIX_E_*` code reinterpreted into the result. The region id and then the
+/// region's device address, a `uint64_t` each, are written to `out`, untouched on
+/// failure. Gated kernel-side on `TAIRIX_CAP_MEM_DMA` and `TAIRIX_CAP_SHM`, for a
+/// caller loaded for a node.
 #[must_use]
 #[export_name = "tairix_sys_shm_create_dma"]
 pub extern "C" fn sys_shm_create_dma(
@@ -3363,11 +3366,11 @@ pub extern "C" fn sys_shm_create_dma(
     len: usize,
     reach: u32,
     access: u32,
-    id_out: *mut c_void,
-    device_out: *mut c_void,
+    caching: u32,
+    out: *mut c_void,
 ) -> u64 {
-    // SAFETY: see `sys_dma_alloc`; the kernel validates both out pointers
-    // against the caller's address space before writing to them.
+    // SAFETY: see `sys_dma_alloc`; the kernel validates the out pointer
+    // against the caller's address space before writing to it.
     unsafe {
         raw_syscall(
             NUM_SHM_CREATE_DMA,
@@ -3376,8 +3379,8 @@ pub extern "C" fn sys_shm_create_dma(
                 len as u64,
                 u64::from(reach),
                 u64::from(access),
-                ptr_arg(id_out),
-                ptr_arg(device_out),
+                u64::from(caching),
+                ptr_arg(out),
             ],
         )
     }
@@ -3447,6 +3450,18 @@ pub extern "C" fn sys_shm_sync(base: u64, offset: u64, len: usize) -> u64 {
     unsafe { raw_syscall(NUM_SHM_SYNC, [base, offset, len as u64, 0, 0, 0]) }
 }
 
+/// `shm_lives`: whether shared region `region`, which the caller carved for its
+/// device, still holds its memory (`SyscallNumber::SHM_LIVES`): something maps
+/// it or some device reaches it, whether or not the caller does. Returns `0`
+/// while it does, else a negative `TAIRIX_E_*`: `TAIRIX_E_NOT_FOUND` once it
+/// does not, or for one the caller did not carve.
+#[must_use]
+#[export_name = "tairix_sys_shm_lives"]
+pub extern "C" fn sys_shm_lives(region: u64) -> i32 {
+    // SAFETY: see `sys_yield`; the kernel looks `region` up and changes nothing.
+    unsafe { ret_i32(raw_syscall(NUM_SHM_LIVES, [region, 0, 0, 0, 0, 0])) }
+}
+
 /// `shm_grant_peer`: grant the task whose call `ticket` on `endpoint` the
 /// caller is serving the right to map shared region `region`
 /// (`SyscallNumber::SHM_GRANT_PEER`). Returns the minted handle, or a
@@ -3478,6 +3493,7 @@ pub extern "C" fn sys_shm_grant_to(
     region: u64,
     recipient: *mut c_void,
     recipient_len: usize,
+    terms: u32,
 ) -> u64 {
     // SAFETY: see `sys_ipc_send`; the kernel validates `(recipient,
     // recipient_len)` against the caller's address space, along with the
@@ -3485,7 +3501,14 @@ pub extern "C" fn sys_shm_grant_to(
     unsafe {
         raw_syscall(
             NUM_SHM_GRANT_TO,
-            [region, ptr_arg(recipient), recipient_len as u64, 0, 0, 0],
+            [
+                region,
+                ptr_arg(recipient),
+                recipient_len as u64,
+                terms.into(),
+                0,
+                0,
+            ],
         )
     }
 }
@@ -4834,8 +4857,9 @@ mod tests {
         (NUM_DMA_REGION_MAP, "dma_region_map", 6),
         (NUM_DMA_REGION_UNMAP, "dma_region_unmap", 2),
         (NUM_SHM_SYNC, "shm_sync", 3),
+        (NUM_SHM_LIVES, "shm_lives", 1),
         (NUM_SHM_GRANT_PEER, "shm_grant_peer", 3),
-        (NUM_SHM_GRANT_TO, "shm_grant_to", 3),
+        (NUM_SHM_GRANT_TO, "shm_grant_to", 4),
         (NUM_CALL_PEER_HOLDS, "call_peer_holds", 3),
         (NUM_CALL_PEER_NODE, "call_peer_node", 4),
         (NUM_RESOURCE_GRANTS, "resource_grants", 2),
@@ -4861,7 +4885,7 @@ mod tests {
         (NUM_SHM_CREATE, "shm_create", 2),
         (NUM_SHM_MAP, "shm_map", 2),
         (NUM_SHM_UNMAP, "shm_unmap", 1),
-        (NUM_SHM_GRANT, "shm_grant", 2),
+        (NUM_SHM_GRANT, "shm_grant", 3),
         (NUM_CALL_GRANT, "call_grant", 2),
         (NUM_CALL_PEER_SEAT, "call_peer_seat", 3),
         (NUM_WAITSET_CREATE, "waitset_create", 0),
@@ -5987,12 +6011,10 @@ mod tests {
     #[test]
     fn shm_grant_marshals_region_and_endpoint() {
         let (number, args) = capture(5, || {
-            assert_eq!(sys_shm_grant(42, 0xD15_1001), 5);
+            assert_eq!(sys_shm_grant(42, 0xD15_1001, 2), 5);
         });
         assert_eq!(number, NUM_SHM_GRANT);
-        assert_eq!(args[0], 42);
-        assert_eq!(args[1], 0xD15_1001);
-        assert_eq!(&args[2..], &[0, 0, 0, 0]);
+        assert_eq!(args, [42, 0xD15_1001, 2, 0, 0, 0]);
     }
 
     #[test]
@@ -6123,21 +6145,14 @@ mod tests {
     }
 
     #[test]
-    fn shm_create_dma_marshals_the_grant_length_reach_access_and_both_out_pointers() {
-        let mut id = 0u64;
-        let mut device = 0u64;
-        let id_ptr = core::ptr::addr_of_mut!(id).cast::<c_void>();
-        let device_ptr = core::ptr::addr_of_mut!(device).cast::<c_void>();
+    fn shm_create_dma_marshals_the_grant_its_terms_and_the_out_pointer() {
+        let mut out = [0u64; 2];
+        let ptr = out.as_mut_ptr().cast::<c_void>();
         let (number, args) = capture(0x7000, || {
-            assert_eq!(
-                sys_shm_create_dma(3, 0x2000, 32, 1, id_ptr, device_ptr),
-                0x7000
-            );
+            assert_eq!(sys_shm_create_dma(3, 0x2000, 32, 3, 1, ptr), 0x7000);
         });
         assert_eq!(number, NUM_SHM_CREATE_DMA);
-        assert_eq!(&args[..4], &[3, 0x2000, 32, 1]);
-        assert_eq!(args[4], id_ptr as usize as u64);
-        assert_eq!(args[5], device_ptr as usize as u64);
+        assert_eq!(args, [3, 0x2000, 32, 3, 1, ptr as usize as u64]);
     }
 
     #[test]
@@ -6159,6 +6174,8 @@ mod tests {
         });
         assert_eq!(number, NUM_SHM_SYNC);
         assert_eq!(args, [0x7000, 0x40, 0x2000, 0, 0, 0]);
+        let (number, args) = capture(0, || assert_eq!(sys_shm_lives(42), 0));
+        assert_eq!((number, args), (NUM_SHM_LIVES, [42, 0, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -6176,13 +6193,13 @@ mod tests {
         let mut instance = [0x5Fu8; tairix_abi::PROC_ID_LEN];
         let ptr = instance.as_mut_ptr().cast::<c_void>();
         let (number, args) = capture(4, || {
-            assert_eq!(sys_shm_grant_to(42, ptr, instance.len()), 4);
+            assert_eq!(sys_shm_grant_to(42, ptr, instance.len(), 1), 4);
         });
         assert_eq!(number, NUM_SHM_GRANT_TO);
         assert_eq!(args[0], 42);
         assert_eq!(args[1], ptr as usize as u64);
         assert_eq!(args[2], tairix_abi::PROC_ID_LEN as u64);
-        assert_eq!(&args[3..], &[0, 0, 0]);
+        assert_eq!(&args[3..], &[1, 0, 0]);
     }
 
     #[test]

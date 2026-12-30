@@ -400,31 +400,40 @@ impl Context {
     /// [`Error::Stale`] where the region could not be granted; and
     /// [`allocate`](Self::allocate)'s.
     pub fn map_client<B: Attachable>(&self, memory: B) -> Result<ClientMemory<B>, (Error, B)> {
-        let len = memory.bytes().len();
-        let mapped = self
-            .host
-            .info()
-            .client_memory()
-            .ok_or(Error::Unsupported)
-            .and_then(|memory_type| {
-                let key = self.host.map_client(self.key, memory.region(), len)?;
-                Ok((memory_type, key))
-            });
-        let (memory_type, key) = match mapped {
-            Ok(mapped) => mapped,
-            Err(error) => return Err((error, memory)),
-        };
-        Ok(ClientMemory {
-            allocation: Allocation {
-                host: Arc::clone(&self.host),
-                context: self.key,
-                key,
-                desc: AllocationDesc {
-                    size: len as u64,
-                    memory_type,
-                },
+        match self.map_region(memory.region(), memory.bytes().len()) {
+            Ok(allocation) => Ok(ClientMemory { allocation, memory }),
+            Err(error) => Err((error, memory)),
+        }
+    }
+
+    /// Shared region `region`, of `len` bytes, which this process was lent for a
+    /// device alone ([`ShareTerms::Lent`](tairix_abi::ShareTerms)), as memory of
+    /// this context: what a display lends for a device to draw a frame it scans
+    /// in, which no process maps. Charged and counted as
+    /// [`map_client`](Self::map_client)'s, and let go with the allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`map_client`](Self::map_client)'s, [`Error::Stale`] too once the region
+    /// was taken back.
+    pub fn map_lent(&self, region: u64, len: usize) -> Result<Allocation, Error> {
+        self.map_region(Some(region), len)
+    }
+
+    /// Shared region `region`, of `len` bytes, where this process holds one, as
+    /// memory of this context the device reaches where it lies.
+    fn map_region(&self, region: Option<u64>, len: usize) -> Result<Allocation, Error> {
+        let memory_type = self.host.info().client_memory();
+        let memory_type = memory_type.ok_or(Error::Unsupported)?;
+        let key = self.host.map_client(self.key, region, len)?;
+        Ok(Allocation {
+            host: Arc::clone(&self.host),
+            context: self.key,
+            key,
+            desc: AllocationDesc {
+                size: len as u64,
+                memory_type,
             },
-            memory,
         })
     }
 
